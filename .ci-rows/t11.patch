@@ -1,0 +1,13 @@
+diff --git a/crates/pe-agree/src/node.rs b/crates/pe-agree/src/node.rs
+index da7d5dbfa9a9009e50b81a868884341db8cdc704..35fd974ec47aaebd03515db8042b74a21e75723b 100644
+--- a/crates/pe-agree/src/node.rs
++++ b/crates/pe-agree/src/node.rs
+@@ -6539,7 +6539,7 @@ impl Agreement for Node {
+             let from = first.unwrap_or_else(|| {
+                 if has < have {
+                     // (@world-chunks) What came late left memory at once, far below what is kept.
+-                    return self.log.low_stamp(&key, has + 1).unwrap_or(self.kept_from);
++                    return self.log.low_stamp(&key, has + 1).filter(|_| false).unwrap_or(self.kept_from);
+                 }
+                 let head = self.pred_head.get(&key).and_then(|(_, id)| stamp(id));
+                 head.unwrap_or_else(|| self.opened_at(&key.author))

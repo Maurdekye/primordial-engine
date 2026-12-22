@@ -1,0 +1,243 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "de6a83903aaac149946d17615bd1cebbb219316a",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--",
+    "a_joiner_"
+   ],
+   "fails": [
+    "a_joiner_takes_a_world_for_each_of_two_players_who_come_back"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "7697aa912470e557f9afe9710066ac08cf01a4d2",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-diverge",
+    "--lib",
+    "--",
+    "merging::"
+   ],
+   "fails": [
+    "with_its_reporter_gone_a_chain_is_asked_of_everyone_once",
+    "a_merge_that_stands_still_ends_in_a_last_round_and_a_fetch"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "8ed32cd3b61a7f487bd26da2f568abbdee0055a3",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-diverge",
+    "--lib",
+    "--",
+    "merging::"
+   ],
+   "fails": [
+    "a_chain_left_unfinished_is_wanted_as_far_as_anyone_has_it"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "d6aca8429fffb078b7c109991d575a6389b70103",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-diverge",
+    "--lib",
+    "--",
+    "merging::"
+   ],
+   "fails": [
+    "made_up_kicks_stop_nobody_for_long"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "91b87d8104a89867b583a53f42376d9c3c471443",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-diverge",
+    "--lib",
+    "--",
+    "merging::"
+   ],
+   "fails": [
+    "a_last_round_waits_for_a_frame_to_ask_at"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 6",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "bd488a652250067db5cdde60b831af69472f1b6b",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-diverge",
+    "--lib",
+    "--",
+    "merging::"
+   ],
+   "fails": [
+    "made_up_kicks_stop_nobody_for_long"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "red 7",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "7a8fdf7841f57cb6e72f21ea560fdac0b33bd9cc",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--test",
+    "restore",
+    "--",
+    "a_kick_known_from_a_report"
+   ],
+   "fails": [
+    "a_kick_known_from_a_report_stops_signing_and_serving_from_its_frame"
+   ],
+   "patch": "t7.patch"
+  },
+  {
+   "name": "red 8",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "7542bc1433b1f0d3935ca4b92c73a42a7e9bbce1",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib"
+   ],
+   "fails": [
+    "a_held_chain_is_not_asked_for_and_does_not_limit_the_bound"
+   ],
+   "patch": "t8.patch"
+  },
+  {
+   "name": "red 9",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "fb9d0a33b4c9f8cb7a5b8c2b27465145b85e395e",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib"
+   ],
+   "fails": [
+    "a_member_that_took_a_world_tells_of_the_kicks_below_it"
+   ],
+   "patch": "t9.patch"
+  },
+  {
+   "name": "red 10",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "bd612b833a41822b58c79d5670f0fbd7cceccac2",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "merging::"
+   ],
+   "fails": [
+    "a_lost_re_run_and_a_chain_below_the_start_are_told_apart"
+   ],
+   "patch": "t10.patch"
+  },
+  {
+   "name": "red 11",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "6e51a544edc96dcb6fe1d3748378b50e5ed9798d",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "a_member_that_took_a_world_tells"
+   ],
+   "fails": [
+    "a_member_that_took_a_world_tells_of_the_kicks_below_it"
+   ],
+   "patch": "t11.patch"
+  },
+  {
+   "name": "red 12",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "ee8427dcfd60791fcc0d1a1e03233d5921f040b5",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "arriving::"
+   ],
+   "fails": [
+    "a_download_arrives_once_it_is_merged_here_and_never_if_it_fails"
+   ],
+   "patch": "t12.patch"
+  }
+ ]
+}

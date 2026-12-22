@@ -1,0 +1,13 @@
+diff --git a/crates/pe-diverge/src/merging.rs b/crates/pe-diverge/src/merging.rs
+index d2dea289fe00f4d209b9ebbf01a3e3f5ee773cb9..8a3b3581285f2b7e70a1c448fce4e9e26d1b617c 100644
+--- a/crates/pe-diverge/src/merging.rs
++++ b/crates/pe-diverge/src/merging.rs
+@@ -517,7 +517,7 @@ impl Holds {
+                     let span = Duration::from_secs(base.0.saturating_sub(e.entry.stamp.0) / s.rate_hz.max(1));
+                     for k in &kick.by {
+                         let until =
+-                            *believed.entry(*k).or_insert_with(|| s.now.plus(span.clamp(LEAST_HOLD, MOST_BELIEVED)));
++                            *believed.entry(*k).or_insert_with(|| s.now.plus(span.max(LEAST_HOLD)));
+                         counts |= s.now < until;
+                     }
+                 }

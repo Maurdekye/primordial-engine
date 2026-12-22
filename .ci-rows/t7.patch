@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica.rs b/crates/pe-replica/src/replica.rs
+index 4cd0f77642ad415ba4833d3168099d6aaccf70f3..091e4f69bf2da7147d04457459dde4c67a38e11e 100644
+--- a/crates/pe-replica/src/replica.rs
++++ b/crates/pe-replica/src/replica.rs
+@@ -10952,7 +10952,7 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
+     }
+ 
+     fn hold_members_from(&mut self, from: Option<Frame>) {
+-        self.told_members = from;
++        self.told_members = from.filter(|_| false);
+     }
+ 
+     fn live_line(&self, source: &dyn EntrySource) -> Option<pe_seams::LiveLine> {

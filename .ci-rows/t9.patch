@@ -1,0 +1,13 @@
+diff --git a/crates/pe-agree/src/node.rs b/crates/pe-agree/src/node.rs
+index da7d5dbfa9a9009e50b81a868884341db8cdc704..3be5e6e09d202379d5bd57a78bea778053428e89 100644
+--- a/crates/pe-agree/src/node.rs
++++ b/crates/pe-agree/src/node.rs
+@@ -6549,7 +6549,7 @@ impl Agreement for Node {
+             }
+             // (@world-chunks) From here, not from the fold, which takes in none stamped below its base.
+             let lacked = |e: &&SignedEntry| ChainKey::of(e) == key && e.entry.seq > has;
+-            let members = self.gov_at.values().flatten().filter(lacked).cloned().collect();
++            let members = self.gov_at.range(self.fold.base()..).flat_map(|(_, es)| es).filter(lacked).cloned().collect();
+             out.push(pe_seams::ChainBehind {
+                 author: key.author,
+                 chain: key.chain,

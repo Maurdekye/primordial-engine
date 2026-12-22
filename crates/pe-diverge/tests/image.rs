@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use pe_diverge::{Config, Diverge, ImageEvent, ImageRefusal};
+use pe_diverge::{Config, Diverge, ImageEvent, ImageRefusal, LostWhy};
 use pe_replica::mock::MockClock;
 use pe_replica::{PeWorld, ReplicaConfig, ReplicaImpl};
 use pe_seams::test_util::{EntryBuilder, TestKeys};
@@ -418,7 +418,7 @@ fn an_image_whose_root_isn_t_the_signed_one_fails_as_the_donor_s_fault() {
 }
 
 /// The donor's link drops after the joiner accepted its offer: the pull waits `t_join_peer` for it, then ends as
-/// `Lost`, the donor's fault (pe-app asks the next donor). A refused offer goes without a word.
+/// `Lost`, saying it went silent (pe-app asks the next donor, and it again later). A refused offer goes without a word.
 #[test]
 fn a_donor_that_stops_serving_partway_is_lost_after_t_join_peer() {
     let (mut donor, mut joiner) = pair();
@@ -436,7 +436,7 @@ fn a_donor_that_stops_serving_partway_is_lost_after_t_join_peer() {
     let later = now.plus(t + Duration::from_millis(1));
     deliver(&mut donor, &mut joiner, later);
     match joiner.events.as_slice() {
-        [ImageEvent::Lost { donor: d, .. }] => assert_eq!(*d, donor.key),
+        [ImageEvent::Lost { donor: d, why }] => assert_eq!((*d, *why), (donor.key, LostWhy::Silent)),
         other => panic!("{other:?}"),
     }
     assert_eq!(joiner.d.counters().image_failures, 1);
@@ -574,7 +574,7 @@ fn a_slow_pull_that_keeps_moving_completes() {
             assert_eq!(joiner.events, vec![ImageEvent::Imported { donor: donor.key, frame, root }]);
             assert!(took >= 40.0, "the row needs a pull past `t_join`: {took} s");
         } else {
-            assert!(matches!(joiner.events.as_slice(), [ImageEvent::Lost { .. }]), "{:?}", joiner.events);
+            assert_eq!(joiner.events, vec![ImageEvent::Lost { donor: donor.key, why: LostWhy::NotHeld }]);
         }
     }
 }

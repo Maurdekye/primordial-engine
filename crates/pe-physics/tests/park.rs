@@ -693,3 +693,22 @@ fn a_parked_world_saves_its_reach_and_re_steps_from_it_alike() {
         assert_eq!(a, b, "frame {}: the re-step from the saved reach is the first one", 215 + i);
     }
 }
+
+/// A keyframe asked of a parked world is refused with nothing changed (@neon-reviewer's first Low on ring-marks): the
+/// write marks stay, so the next save still knows what was written. Red (the check for parked bodies after the marks
+/// are taken): the push's mark is gone.
+#[test]
+fn a_keyframe_refused_while_parked_keeps_the_write_marks() {
+    let mut pw = world(PhysicsConfig::engine(), Order::PileByPile, &[0, 1]);
+    for f in 0..200 {
+        step(&mut pw, f, &[0, 1]);
+    }
+    let (base, _) = pw.save_keyframe(None, 0.0).unwrap();
+    let grouped = Keyframe::Grouped(pw.save_grouped(None).unwrap().0);
+    let seeds = one_per_group(&grouped, 0);
+    assert!(matches!(pw.restore_in_place(&grouped, &seeds, 1.0).unwrap(), InPlace::Restored { .. }));
+    pw.push(oid(0, 7), Push::Impulse([0.0, 1.0, 0.0])).unwrap();
+    assert!(pw.save_keyframe(None, 0.0).is_err(), "parked: no whole keyframe");
+    assert!(pw.save_keyframe(Some(&base), 0.0).is_err(), "parked: none on a base either");
+    assert!(pw.take_written().has(oid(0, 7)), "the push's mark stands after both refusals");
+}

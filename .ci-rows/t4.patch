@@ -1,0 +1,13 @@
+diff --git a/crates/pe-diverge/src/merging.rs b/crates/pe-diverge/src/merging.rs
+index d2dea289fe00f4d209b9ebbf01a3e3f5ee773cb9..a97f314673d238368488b70a8c65942369aafecf 100644
+--- a/crates/pe-diverge/src/merging.rs
++++ b/crates/pe-diverge/src/merging.rs
+@@ -510,7 +510,7 @@ impl Holds {
+             }
+             let mut counts = known;
+             if let Some(base) = s.base {
+-                if e.entry.stamp >= base && !held.contains_key(&e.entry.chain) {
++                if e.entry.stamp > base && !held.contains_key(&e.entry.chain) {
+                     return true;
+                 }
+                 if !known {

@@ -1,0 +1,12 @@
+diff --git a/crates/pe-app/src/merging.rs b/crates/pe-app/src/merging.rs
+index d8c71e3172122621478372d785b8e6f0125a2afd..e813c2937b2c336c08c5041e23cb4b7c0913555c 100644
+--- a/crates/pe-app/src/merging.rs
++++ b/crates/pe-app/src/merging.rs
+@@ -73,7 +73,6 @@ impl Reporter {
+             // Not a merge: it lies below the world's start here, and waits for a history fetch. Nor is one it was merging
+             // when it took a world that lacks the chain, and least of all one it has (@design-reviewer).
+             if line.lacked.contains(&b.chain) {
+-                self.chains.remove(&b.chain);
+                 continue;
+             }
+             let to_come = b.last.saturating_sub(b.have);

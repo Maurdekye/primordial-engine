@@ -768,6 +768,12 @@ enum Asked {
 }
 
 impl Row {
+    /// Its card is of a domain that takes no joins and may be browsed (`crate::address`: such a card counts no players
+    /// and no room for any): nobody may join it, so it is no domain a friend has open for this player.
+    pub fn browse_only(&self) -> bool {
+        self.browsable && self.players == Some((0, 0))
+    }
+
     /// A row with nothing heard yet.
     fn empty() -> Row {
         Row {
@@ -905,7 +911,8 @@ fn home_domain(dir: &Path) -> Option<(crate::domains::DomainId, String)> {
 /// (Remembered domains) The Domains list (module doc): each remembered domain (the home among them, first if never
 /// admitted), with every live session one of its people's machines signed, one per line; then a row per other id the
 /// live cards name (a friend's domain never admitted to, or a session of a remembered id that none of its people
-/// signed a card for), by label. A card naming no id (an older build's) isn't listed.
+/// signed a card for), by label. A card naming no id (an older build's) isn't listed, nor is one of a domain that can
+/// only be browsed ([`Row::browse_only`]): that is the Browse button's, on the row of the player it came from.
 fn domain_rows(
     remembered: &crate::domains::Domains,
     live: &[(MemberKey, Row)],
@@ -932,6 +939,10 @@ fn domain_rows(
     }
     let mut others: Vec<DomainRow> = Vec::new();
     for (via, r) in live {
+        // Only what this player may join, now or once there is room (the user, 2026-12-22: "if theyre set to public").
+        if r.browse_only() {
+            continue;
+        }
         let Some(id) = r.domain else { continue };
         let session = LiveSession { via: *via, row: r.clone() };
         let target = if remembered.vouches(&id, *via) {
@@ -1404,6 +1415,30 @@ mod tests {
             let own: Vec<_> = rows.iter().filter(|r| !r.remembered).flat_map(lines).collect();
             assert_eq!(own, if cards.len() == 2 { vec![] } else { vec![(6, 22)] });
         }
+        // A domain that can only be browsed is nobody's open domain: a remembered one stays, not open, and one never
+        // admitted to isn't listed. A full one stays, saying so.
+        let shut = |(via, r): (MemberKey, Row)| {
+            (
+                via,
+                Row {
+                    browsable: true,
+                    players: Some((0, 0)),
+                    not_joinable: Some(crate::address::NOT_OPEN.into()),
+                    ..r
+                },
+            )
+        };
+        let cards = [
+            shut(live(5, Some(2), 20, false, 1)),
+            shut(live(7, Some(3), 30, false, 1)),
+            live(5, Some(4), 41, false, 1),
+        ];
+        let rows = domain_rows(&d, &cards, &BTreeSet::new(), None);
+        assert_eq!(
+            rows.iter().map(|r| (r.id[0], r.open_via_friend())).collect::<Vec<_>>(),
+            [(2, false), (1, false), (4, true)]
+        );
+        assert_eq!(rows[2].sessions[0].row.not_joinable.as_deref(), Some("full"));
         // The home is listed even if never admitted, first; with no live card a remembered row is not open.
         let rows = domain_rows(&d, &[], &BTreeSet::new(), Some(([8; 16], "Home".into())));
         assert_eq!(rows.iter().map(|r| r.id[0]).collect::<Vec<_>>(), [8, 2, 1]);

@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index 997ab25b88e0d80e568394b81fc63ef0b76b1348..44053b80fbd6ec6984ed0b81832d2e1e95624e2d 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -3445,7 +3445,7 @@ impl Sim {
+     /// with them ([`crate::merging`]): a few times a second it looks, and once a second, or at once on a change, it
+     /// tells. A machine that isn't a member yet, or no more, says nothing.
+     fn report_merges(&mut self, p: Frame, now: HostTime) {
+-        if self.importing() || self.diverge.is_none() || !self.merge_reporter.due(now) {
++        if self.importing() || self.diverge.is_none() || !self.merge_reporter.due(now) || now.0 >= 0 {
+             return;
+         }
+         let Some(me) = self.local_member() else { return };

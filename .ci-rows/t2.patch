@@ -1,0 +1,13 @@
+diff --git a/crates/pe-diverge/src/merging.rs b/crates/pe-diverge/src/merging.rs
+index d2dea289fe00f4d209b9ebbf01a3e3f5ee773cb9..b91375dff234d3fd1e4d3985aa95c26aeaaa2164 100644
+--- a/crates/pe-diverge/src/merging.rs
++++ b/crates/pe-diverge/src/merging.rs
+@@ -439,7 +439,7 @@ impl Holds {
+         let at_least = if at_last { None } else { from.iter().flat_map(done_at).max() };
+         self.taking = Some((at_last, if at_last { last } else { self.chains() }));
+         self.last_round_at = Some(now);
+-        if from.is_empty() {
++        if from.is_empty() || at_last {
+             // Nobody to ask: the round is over as it starts.
+             return self.take_ended(false).unwrap_or(Next::Wait);
+         }

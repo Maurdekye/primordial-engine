@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/arriving.rs b/crates/pe-app/src/arriving.rs
+index 0fe7adcfe93ebee4d608de53750e0ea2227c539c..d9d2b0f681cebef5558633d5ca914eb2c0b36578 100644
+--- a/crates/pe-app/src/arriving.rs
++++ b/crates/pe-app/src/arriving.rs
+@@ -118,7 +118,7 @@ impl Arriving {
+ 
+     /// Nobody present has the work: the desync says so, and nothing arrives.
+     pub fn given_up(&mut self) {
+-        self.waits.clear();
++        self.waits.values_mut().for_each(|w| w.fetched = false);
+         self.arrived.clear();
+     }
+ }

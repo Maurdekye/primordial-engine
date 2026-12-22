@@ -1,0 +1,13 @@
+diff --git a/crates/pe-diverge/src/merging.rs b/crates/pe-diverge/src/merging.rs
+index d2dea289fe00f4d209b9ebbf01a3e3f5ee773cb9..6391b08ccb45e7f857527f0e125d55115ed01937 100644
+--- a/crates/pe-diverge/src/merging.rs
++++ b/crates/pe-diverge/src/merging.rs
+@@ -362,7 +362,7 @@ impl Holds {
+             }
+             most = most.max(Some(h.row.have));
+         }
+-        most.map_or(end, |m| m.min(end))
++        most.map_or(end, |_| end)
+     }
+ 
+     /// What to do now, with `present` the other present members that can be asked. One take at a time: `Wait` while one is

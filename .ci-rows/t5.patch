@@ -1,0 +1,13 @@
+diff --git a/crates/pe-diverge/src/merging.rs b/crates/pe-diverge/src/merging.rs
+index d2dea289fe00f4d209b9ebbf01a3e3f5ee773cb9..551221c343b787713463c248a756e93a3ed908a3 100644
+--- a/crates/pe-diverge/src/merging.rs
++++ b/crates/pe-diverge/src/merging.rs
+@@ -429,7 +429,7 @@ impl Holds {
+         from.sort_by_key(|k| (std::cmp::Reverse(done(k)), std::cmp::Reverse(have(k)), *k));
+         let at_last = !last.is_empty();
+         // With no frame to ask at just now, the round would be over unasked: it waits, up to the time between two rounds.
+-        if at_last && bound.is_none() && !from.is_empty() {
++        if at_last && bound.is_none() && from.is_empty() {
+             let since = *self.unbound_since.get_or_insert(now);
+             if !after(now, since, ROUND_EVERY) {
+                 return Next::Wait;
