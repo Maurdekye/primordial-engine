@@ -14,6 +14,7 @@ use pe_sim::{ComponentDesc, ComponentId, FieldKind, RowVersion, WorldTransform};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use crate::components::ids;
 use crate::putback::Read;
 use crate::world::World;
 
@@ -380,17 +381,24 @@ const NODE_LEN: usize = 5 * 16 + 3 * 32 + 4 * 4;
 /// The bytes of [`version_bytes`].
 const VERSION_LEN: usize = 52;
 
-/// The length of an object's record ([`record_in`]) without building it; `None` if it does not exist. Checked
-/// against [`MAX_RECORD_BYTES`] after an edit.
+/// The most an object's record ([`record_in`]) takes with the rows it has, without building it; `None` if it does not
+/// exist. Checked against [`MAX_RECORD_BYTES`] after an edit.
+///
+/// A `BodyState` counts whether or not the object holds one: a new body has none until this machine's next cut, and
+/// which cuts it writes is its own affair, so counting the row only where it is would let two machines with one world
+/// judge one edit differently. Without the row the record is that much shorter than this.
 pub fn record_len(store: &pe_sim::SimStore, id: ObjectId) -> Option<usize> {
     if !store.exists(id) {
         return None;
     }
     let mut n = 16 + NODE_LEN + 4;
     for d in store.registry().iter().filter(|d| d.id() != ComponentId::NODE) {
-        if let Some(row) = store.get_raw(d.id(), id) {
-            n += 16 + 32 + 2 + VERSION_LEN + 8 + canonical_len(d, row);
-        }
+        let len = match store.get_raw(d.id(), id) {
+            Some(row) => canonical_len(d, row),
+            None if d.id() == ids::BODY_STATE => d.size(),
+            None => continue,
+        };
+        n += 16 + 32 + 2 + VERSION_LEN + 8 + len;
     }
     Some(n)
 }

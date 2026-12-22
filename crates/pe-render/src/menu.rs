@@ -2,11 +2,9 @@
 //! image, where its buttons are, which button a ray hits, and the ray and cursor that show the aim. The caller (pe-app)
 //! owns what the buttons do, where the panels sit, and puts them in `Scene::overlays`.
 //!
-//! - **The look:** the Gnomon's (the user's pick D; the gold-line style approved 10-31): a dark
-//!   frosted veil edged with a thin gold line, a gold title over a gold rule, one full-width button per row outlined
-//!   in faint gold, warm chalk text. Hover fills a button with faint gold, a press with more. [`crate::gnomon`] draws
-//!   the dash around these panels.
-//! - **A panel's image** is rebuilt only when its content, the hovered button or the pressed button changes.
+//! - **The look:** the armillary dash uses transparent panels with straight gold guides. Other panels keep a dark
+//!   frosted veil edged in gold. Both use warm chalk text and gold highlights for hover and press.
+//! - **A panel** keeps its plain image. Hover, press and text edits repaint individual rows until the layout changes.
 //! - **Hit-testing** is in the panel's own plane: its quad lies in the pose's XY plane, facing +Z (`Overlay`). A ray
 //!   hits only from the front.
 
@@ -77,7 +75,7 @@ fn layout_at_width(spec: &PanelSpec, w: u32) -> Layout {
         *y += h + GAP_PX;
         r
     };
-    let title = spec.title.as_ref().map(|_| row(&mut y, LINE_PX));
+    let title = spec.title.as_ref().map(|_| row(&mut y, if w == DASH_WIDTH * PANEL_PX { 72 } else { LINE_PX }));
     let buttons = spec.buttons.iter().map(|_| row(&mut y, ROW_PX)).collect();
     let lines = spec.lines.iter().map(|_| row(&mut y, LINE_PX)).collect();
     let h = (y - GAP_PX + MARGIN_PX).max(2 * MARGIN_PX);
@@ -137,40 +135,91 @@ fn render_at_width(
     width: u32,
 ) -> OverlayImage {
     let l = layout_at_width(spec, width);
+    let mut c = panel_frame(&l);
+    paint_panel(&mut c, &l, spec, tones, hover, pressed);
+    c.image()
+}
+
+fn panel_frame(l: &Layout) -> Canvas {
     let mut c = Canvas::new(l.size);
     let (w, h) = (l.size[0] as f32, l.size[1] as f32);
-    c.fill([0, 0, l.size[0], l.size[1]], VEIL.0, VEIL.1);
-    c.outline([1.5, 1.5, w - 1.5, h - 1.5], 1.6, GOLD, 0.85);
-    if let (Some(t), Some(r)) = (&spec.title, l.title) {
-        c.text_centred(r, t, TEXT_PX, GOLD);
+    if l.size[0] == DASH_WIDTH * PANEL_PX {
+        c.reading_plate();
+    } else {
+        c.fill([0, 0, l.size[0], l.size[1]], VEIL.0, VEIL.1);
+        c.outline([1.5, 1.5, w - 1.5, h - 1.5], 1.6, GOLD, 0.85);
+    }
+    if let Some(r) = l.title {
         let y = r[3] as f32 + GAP_PX as f32 / 2.0;
         c.stroke(&[[r[0] as f32, y], [r[2] as f32, y]], false, 1.2, GOLD, 0.6);
     }
-    for (b, r) in spec.buttons.iter().zip(&l.buttons) {
-        c.fill(*r, BUTTON.0, BUTTON.1);
-        let glow = if !b.enabled {
-            0.0
-        } else if pressed == Some(b.id) {
-            PRESSED
-        } else if hover == Some(b.id) {
-            HOVER
-        } else {
-            0.0
-        };
-        if glow > 0.0 {
-            c.fill(*r, GOLD, glow);
-        }
-        let edge = [r[0] as f32 + 0.5, r[1] as f32 + 0.5, r[2] as f32 - 0.5, r[3] as f32 - 0.5];
-        c.outline(edge, 1.2, GOLD, if b.enabled { 0.45 } else { 0.15 });
-        c.text_centred(*r, &b.label, TEXT_PX, if b.enabled { TEXT } else { DIM });
+    c
+}
+
+fn paint_panel(c: &mut Canvas, l: &Layout, spec: &PanelSpec, tones: &[Tone], hover: Option<u32>, pressed: Option<u32>) {
+    if let (Some(t), Some(r)) = (&spec.title, l.title) {
+        title(c, r, t);
     }
-    for (i, (t, r)) in spec.lines.iter().zip(&l.lines).enumerate() {
-        let rgb = tones.get(i).copied().unwrap_or_default().rgb();
-        if spec.left {
-            c.text_left(*r, t, TEXT_PX * 0.8, rgb);
-        } else {
-            c.text_centred(*r, t, TEXT_PX * 0.8, rgb);
-        }
+    for (b, &r) in spec.buttons.iter().zip(&l.buttons) {
+        button(c, r, b, hover, pressed);
+    }
+    for (i, (t, &r)) in spec.lines.iter().zip(&l.lines).enumerate() {
+        line(c, r, t, spec.left, tones.get(i).copied().unwrap_or_default());
+    }
+}
+
+fn title(c: &mut Canvas, r: [u32; 4], t: &str) {
+    c.text_centred(r, t, if c.outlined_text { 60. } else { TEXT_PX }, GOLD);
+}
+
+fn button(c: &mut Canvas, r: [u32; 4], b: &Button, hover: Option<u32>, pressed: Option<u32>) {
+    if !c.outlined_text {
+        c.fill(r, BUTTON.0, BUTTON.1);
+    }
+    let glow = if !b.enabled {
+        0.0
+    } else if pressed == Some(b.id) {
+        PRESSED
+    } else if hover == Some(b.id) {
+        HOVER
+    } else {
+        0.0
+    };
+    if glow > 0.0 {
+        c.fill(r, GOLD, glow);
+    }
+    let edge = [r[0] as f32 + 0.5, r[1] as f32 + 0.5, r[2] as f32 - 0.5, r[3] as f32 - 0.5];
+    if c.outlined_text {
+        c.guides(r, b.enabled, glow);
+    } else {
+        c.outline(edge, 1.2, GOLD, if b.enabled { 0.45 } else { 0.15 });
+    }
+    c.text_centred(r, &b.label, if c.outlined_text { 50. } else { TEXT_PX }, if b.enabled { TEXT } else { DIM });
+}
+
+fn line(c: &mut Canvas, r: [u32; 4], t: &str, left: bool, tone: Tone) {
+    let caption = if c.outlined_text { 38. } else { TEXT_PX * 0.8 };
+    let rgb = tone.rgb();
+    if left {
+        c.text_left(r, t, caption, rgb);
+    } else {
+        c.text_centred(r, t, caption, rgb);
+    }
+}
+
+/// The text size of [`lettering`], and its rows' height, in pixels.
+pub const LETTERING_PX: f32 = 44.0;
+const LETTERING_ROW_PX: u32 = 60;
+
+/// Lines of text alone in the dash's lettering, with nothing behind them (the user, 2026-12-19: no background panels):
+/// light, with a dark contour and a soft shadow, so they read on a bright world as on a dark one.
+pub fn lettering(lines: &[String]) -> OverlayImage {
+    let widest = lines.iter().map(|l| text_width(l, LETTERING_PX)).fold(0.0, f32::max);
+    let w = widest.ceil() as u32 + 2 * (GAP_PX + MARGIN_PX);
+    let mut c = Canvas::instrument([w, (LETTERING_ROW_PX * lines.len() as u32).max(1)]);
+    for (i, l) in lines.iter().enumerate() {
+        let top = LETTERING_ROW_PX * i as u32;
+        c.text_centred([0, top, w, top + LETTERING_ROW_PX], l, LETTERING_PX, TEXT);
     }
     c.image()
 }
@@ -188,6 +237,60 @@ fn button_at_width(spec: &PanelSpec, uv: [f64; 2], width: u32) -> Option<u32> {
         let inside = x >= r[0] as f64 && x < r[2] as f64 && y >= r[1] as f64 && y < r[3] as f64;
         (inside && b.enabled).then_some(b.id)
     })
+}
+
+/// The unhighlighted image outlives the bounded hover cache. Keep the frame underneath
+/// in linear colour so a fresh draw never blends over old lettering or rounded sRGB.
+#[derive(Clone, Debug)]
+struct PanelBase {
+    spec: PanelSpec,
+    tones: Vec<Tone>,
+    layout: Layout,
+    frame: Canvas,
+    plain: Arc<OverlayImage>,
+}
+
+impl PanelBase {
+    fn new(layout: Layout, spec: &PanelSpec, tones: &[Tone]) -> Self {
+        let frame = panel_frame(&layout);
+        let mut c = frame.clone();
+        paint_panel(&mut c, &layout, spec, tones, None, None);
+        Self { spec: spec.clone(), tones: tones.to_vec(), layout, frame, plain: Arc::new(c.image()) }
+    }
+
+    fn update(&mut self, spec: &PanelSpec, tones: &[Tone]) {
+        let (l, old, old_tones) = (&self.layout, &self.spec, &self.tones);
+        let image = Arc::make_mut(&mut self.plain);
+        if old.title != spec.title
+            && let (Some(t), Some(r)) = (&spec.title, l.title)
+        {
+            self.frame.patch(image, r, |c| title(c, r, t));
+        }
+        for ((before, b), &r) in old.buttons.iter().zip(&spec.buttons).zip(&l.buttons) {
+            if before != b {
+                self.frame.patch(image, r, |c| button(c, r, b, None, None));
+            }
+        }
+        for (i, (t, &r)) in spec.lines.iter().zip(&l.lines).enumerate() {
+            if old.lines[i] != *t || old.left != spec.left || old_tones.get(i) != tones.get(i) {
+                self.frame.patch(image, r, |c| line(c, r, t, spec.left, tones.get(i).copied().unwrap_or_default()));
+            }
+        }
+        self.spec.clone_from(spec);
+        self.tones.clear();
+        self.tones.extend_from_slice(tones);
+    }
+
+    fn highlight(&mut self, hover: Option<u32>, pressed: Option<u32>) -> Arc<OverlayImage> {
+        let (l, spec) = (&self.layout, &self.spec);
+        let mut image = self.plain.clone();
+        for (b, &r) in spec.buttons.iter().zip(&l.buttons) {
+            if b.enabled && (hover == Some(b.id) || pressed == Some(b.id)) {
+                self.frame.patch(Arc::make_mut(&mut image), r, |c| button(c, r, b, hover, pressed));
+            }
+        }
+        image
+    }
 }
 
 /// A panel image as made for one hover and press of the cached content.
@@ -208,7 +311,7 @@ pub struct MenuPanel {
     /// Each line's colour ([`render_toned`]); none means the panel's text colour.
     pub tones: Vec<Tone>,
     /// The content the images were made for, and the images, newest last.
-    cached_spec: Option<(PanelSpec, Vec<Tone>)>,
+    base: Option<PanelBase>,
     cache: Vec<Cached>,
     width: u32,
 }
@@ -223,34 +326,44 @@ impl MenuPanel {
     }
 
     fn at_width(spec: PanelSpec, pose: WorldPose, scale: f64, width: u32) -> MenuPanel {
-        MenuPanel { spec, pose, scale, tones: Vec::new(), cached_spec: None, cache: Vec::new(), width }
+        MenuPanel { spec, pose, scale, tones: Vec::new(), base: None, cache: Vec::new(), width }
+    }
+
+    pub(crate) fn layout(&self) -> Layout {
+        layout_at_width(&self.spec, self.width)
     }
 
     /// Its size in metres.
     pub fn size(&self) -> [f64; 2] {
-        let l = layout_at_width(&self.spec, self.width);
+        let l = self.layout();
         [l.size[0] as f64 * METRES_PER_PX * self.scale, l.size[1] as f64 * METRES_PER_PX * self.scale]
     }
 
     /// The overlay this frame, with `hover` and `pressed` shown.
     pub fn overlay(&mut self, hover: Option<u32>, pressed: Option<u32>) -> Overlay {
-        if self.cached_spec.as_ref().is_none_or(|(s, t)| *s != self.spec || *t != self.tones) {
-            self.cached_spec = Some((self.spec.clone(), self.tones.clone()));
+        if self.base.as_ref().is_none_or(|b| b.spec != self.spec || b.tones != self.tones) {
             self.cache.clear();
-        }
-        let image = match self.cache.iter().find(|(h, p, _)| *h == hover && *p == pressed) {
-            Some((_, _, img)) => img.clone(),
-            None => {
-                let img = Arc::new(render_at_width(&self.spec, &self.tones, hover, pressed, self.width));
-                if self.cache.len() == CACHED_STATES {
-                    self.cache.remove(0);
-                }
-                self.cache.push((hover, pressed, img.clone()));
-                img
+            let layout = self.layout();
+            match &mut self.base {
+                Some(base) if base.layout == layout => base.update(&self.spec, &self.tones),
+                _ => self.base = Some(PanelBase::new(layout, &self.spec, &self.tones)),
             }
+        }
+        let base = self.base.as_mut().expect("the panel has been drawn");
+        let image = if hover.is_none() && pressed.is_none() {
+            base.plain.clone()
+        } else if let Some((_, _, img)) = self.cache.iter().find(|(h, p, _)| *h == hover && *p == pressed) {
+            img.clone()
+        } else {
+            let img = base.highlight(hover, pressed);
+            if self.cache.len() == CACHED_STATES {
+                self.cache.remove(0);
+            }
+            self.cache.push((hover, pressed, img.clone()));
+            img
         };
-        let s = self.size();
-        Overlay { image, pose: self.pose, size: [s[0] as f32, s[1] as f32] }
+        let size = base.layout.size.map(|n| (n as f64 * METRES_PER_PX * self.scale) as f32);
+        Overlay { radius: None, image, pose: self.pose, size }
     }
 
     /// Where a ray from `origin` along `dir` meets the panel's front: its distance and the point's uv.
@@ -262,6 +375,15 @@ impl MenuPanel {
     pub fn aimed(&self, origin: Pos, dir: DVec3) -> Option<(u32, RayHit)> {
         let h = self.hit(origin, dir)?;
         self.button_at(h.uv).map(|b| (b, h))
+    }
+
+    /// A changing list can replace a button at the same coordinates before picking.
+    /// Leave the surface solid but inert until the replacement has been drawn.
+    pub(crate) fn drawn_button_at(&self, uv: [f64; 2]) -> Option<u32> {
+        if self.base.as_ref()?.spec != self.spec {
+            return None;
+        }
+        self.button_at(uv)
     }
 
     pub(crate) fn button_at(&self, uv: [f64; 2]) -> Option<u32> {
@@ -310,14 +432,19 @@ pub fn ray_overlay(from: Pos, to: Pos, eye: Pos, width: f64) -> Option<Overlay> 
     let z = (to_eye - x * to_eye.dot(x)).try_normalize().unwrap_or_else(|| x.any_orthonormal_vector());
     let y = z.cross(x);
     let rot = DQuat::from_mat3(&glam::DMat3::from_cols(x, y, z));
-    Some(Overlay { image: solid_image(), pose: WorldPose { pos: mid, rot }, size: [len as f32, width as f32] })
+    Some(Overlay {
+        radius: None,
+        image: solid_image(),
+        pose: WorldPose { pos: mid, rot },
+        size: [len as f32, width as f32],
+    })
 }
 
 /// The cursor: a small disc at `at`, facing `eye`.
 pub fn cursor_overlay(at: Pos, eye: Pos, diameter: f64) -> Overlay {
     let z = offset_vec(eye - at).try_normalize().unwrap_or(DVec3::Z);
     let rot = DQuat::from_rotation_arc(DVec3::Z, z);
-    Overlay { image: disc_image(), pose: WorldPose { pos: at, rot }, size: [diameter as f32; 2] }
+    Overlay { radius: None, image: disc_image(), pose: WorldPose { pos: at, rot }, size: [diameter as f32; 2] }
 }
 
 fn solid_image() -> Arc<OverlayImage> {
@@ -423,6 +550,10 @@ pub fn wrist_place(grip: &WorldPose, scale: f64) -> WorldPose {
 /// What a UI gets each drawn frame.
 #[derive(Clone, Debug)]
 pub struct UiInput {
+    /// The playspace used to draw this frame, or the free camera in a bodyless window.
+    pub parent: WorldPose,
+    /// In a bodyless window the camera itself is the parent, instead of the rig at the feet.
+    pub camera_parent: bool,
     pub now: pe_seams::HostTime,
     /// The head (VR) or the camera (the window), in the world.
     pub head: WorldPose,
@@ -470,6 +601,8 @@ pub struct UiOutput {
     /// A text field has the keyboard: from the next frame the window sends its keys as [`UiInput::typed`] instead of
     /// its controls (no walking, flying or shortcuts while the player types; Tab still toggles the menu).
     pub text: bool,
+    /// The menu is open: nothing may stand in front of it.
+    pub menu_open: bool,
 }
 
 /// A caller's UI over the menus: pe-app's.
@@ -530,15 +663,39 @@ fn link_mark(x: f32, y: f32, w: f32, h: f32) -> f32 {
     ring(w * 0.35).max(ring(w * 0.65))
 }
 
+/// Linear to sRGB through a table of 4097 steps: within one 8-bit step of the exact curve, and no `powf` per channel (a
+/// dial image is 640 x 384).
+pub(crate) fn srgb8(l: f32) -> u8 {
+    static LUT: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    let lut = LUT.get_or_init(|| {
+        (0..=4096)
+            .map(|i| {
+                let l = i as f32 / 4096.0;
+                let s = if l <= 0.003_130_8 { l * 12.92 } else { 1.055 * l.powf(1.0 / 2.4) - 0.055 };
+                (s * 255.0).round() as u8
+            })
+            .collect()
+    });
+    lut[(l.clamp(0.0, 1.0) * 4096.0).round() as usize]
+}
+
 /// An image being drawn: premultiplied linear RGBA. [`crate::gnomon`] adds its lines and shapes.
+#[derive(Clone, Debug)]
 pub(crate) struct Canvas {
     pub(crate) size: [u32; 2],
+    pub(crate) outlined_text: bool,
     pub(crate) px: Vec<[f32; 4]>,
 }
 
 impl Canvas {
     pub(crate) fn new(size: [u32; 2]) -> Canvas {
-        Canvas { size, px: vec![[0.0; 4]; (size[0] * size[1]) as usize] }
+        Canvas { size, outlined_text: false, px: vec![[0.0; 4]; (size[0] * size[1]) as usize] }
+    }
+
+    pub(crate) fn instrument(size: [u32; 2]) -> Self {
+        let mut canvas = Self::new(size);
+        canvas.outlined_text = true;
+        canvas
     }
 
     pub(crate) fn over(&mut self, x: u32, y: u32, c: [f32; 3], a: f32) {
@@ -547,6 +704,44 @@ impl Canvas {
             p[k] = v * a + p[k] * (1.0 - a);
         }
         p[3] = a + p[3] * (1.0 - a);
+    }
+
+    /// An open frame. Graduations and crossed straightedges leave the space between
+    /// labels transparent. Keep the intersections clear of the controls and glyphs.
+    pub(crate) fn reading_plate(&mut self) {
+        self.outlined_text = true;
+        let [w, h] = self.size.map(|n| n as f32);
+        for (x, dx) in [(8., 1.), (w - 8., -1.)] {
+            for (y, dy) in [(8., 1.), (h - 8., -1.)] {
+                let at = |a: f32, b: f32| [x + dx * a, y + dy * b];
+                for k in [0., 8., 16.] {
+                    self.stroke(&[at(k, -7.), at(k, 30.)], false, 1.65, GOLD, 0.89);
+                    self.stroke(&[at(-7., k), at(61., k)], false, 1.65, GOLD, 0.89);
+                }
+                self.fill_disc(at(0., 0.), 3., CHALK, 1.);
+                self.stroke(&[at(0., 0.), at(w * 0.5 - 8., 0.)], false, 1.5, GOLD, 0.92);
+                self.stroke(&[at(0., 0.), at(0., h * 0.5 - 8.)], false, 1.5, GOLD, 0.92);
+                for i in 3..(h / 24.) as u32 {
+                    let d = i as f32 * 12.;
+                    self.stroke(&[at(0., d), at(if i % 5 == 0 { -7. } else { -4. }, d)], false, 1.5, GOLD, 0.82);
+                }
+                for i in 6..(w / 24.) as u32 {
+                    let d = i as f32 * 12.;
+                    self.stroke(&[at(d, 0.), at(d, if i % 5 == 0 { -7. } else { -4. })], false, 1.5, GOLD, 0.82);
+                }
+            }
+        }
+    }
+
+    /// Paired right-angle stops share the hit rectangle, with a longer index on hover.
+    pub(crate) fn guides(&mut self, r: [u32; 4], enabled: bool, glow: f32) {
+        let [l, t, r, b] = r.map(|x| x as f32);
+        let a = if enabled { 0.80 + glow.min(0.20) } else { 0.38 };
+        for (x, d) in [(l + 4., 1.), (r - 4., -1.)] {
+            let stop = x + d * (14. + glow * 28.).min((r - l) * 0.16);
+            self.stroke(&[[stop, t + 4.], [x, t + 4.], [x, b - 4.], [stop, b - 4.]], false, 1.75, GOLD, a);
+            self.fill_disc([x, (t + b) * 0.5], 2.45 + glow * 5., GOLD, a);
+        }
     }
 
     pub(crate) fn fill(&mut self, r: [u32; 4], c: [f32; 3], a: f32) {
@@ -591,6 +786,7 @@ impl Canvas {
         let base = r[1] as f32 + ((r[3] - r[1]) as f32 + f.ascent() + f.descent()) / 2.0;
         let mut pen = point(left, base);
         let mut prev = None;
+        let mut cov = Vec::new();
         for ch in t.chars() {
             let id = f.glyph_id(ch);
             if let Some(p) = prev {
@@ -599,7 +795,6 @@ impl Canvas {
             let g = id.with_scale_and_position(px, pen);
             pen.x += f.h_advance(id);
             prev = Some(id);
-            let mut cov = Vec::new();
             if ch == LINK_MARK {
                 let (x0, y0) = (pen.x - f.h_advance(id), pen.y - f.ascent() * 0.75);
                 let (w, h) = (f.h_advance(id), f.ascent() * 0.75);
@@ -612,20 +807,52 @@ impl Canvas {
                 let b = o.px_bounds();
                 o.draw(|gx, gy, v| cov.push((b.min.x as i64 + gx as i64, b.min.y as i64 + gy as i64, v)));
             }
-            if !cov.is_empty() {
-                for (x, y, v) in cov {
-                    let inside = x >= i64::from(r[0])
-                        && y >= i64::from(r[1])
-                        && x < i64::from(r[2].min(self.size[0]))
-                        && y < i64::from(r[3].min(self.size[1]));
-                    #[cfg(debug_assertions)]
-                    if !inside && v > 0.0 {
-                        outside_box = true;
-                    }
-                    if inside {
-                        self.over(x as u32, y as u32, c, v.clamp(0.0, 1.0));
+        }
+        // Outline the whole run before drawing its foreground. A glyph must not dim
+        // its neighbour when the pair is tightly kerned.
+        let [right, bottom] = [r[2].min(self.size[0]), r[3].min(self.size[1])];
+        let inside = |x: i64, y: i64| x >= r[0] as i64 && y >= r[1] as i64 && x < right as i64 && y < bottom as i64;
+        let edge = [0.001, 0.002, 0.006];
+        if self.outlined_text {
+            let w = if px < 32. { 2 } else { 4 };
+            let d = if w == 2 { 1 } else { 3 };
+            for &(x, y, v) in &cov {
+                if v <= 0.20 {
+                    continue;
+                }
+                // Feather the lower-right edge. Only the ink casts a shadow.
+                for (dx, dy, alpha) in [(2, w + 3, 0.083), (4, w + 2, 0.072), (w + 2, 2, 0.06)] {
+                    if inside(x + dx, y + dy) {
+                        self.over((x + dx) as u32, (y + dy) as u32, edge, alpha * v);
                     }
                 }
+                for (dx, dy) in [(-w, 0), (w, 0), (0, -w), (0, w), (-d, d), (d, d), (-d, -d), (d, -d)] {
+                    let (a, b) = (x + dx, y + dy);
+                    if inside(a, b) {
+                        self.over(a as u32, b as u32, edge, v.min(0.99));
+                    }
+                }
+            }
+        }
+        if self.outlined_text && px >= 32. {
+            for &(x, y, v) in &cov {
+                if v <= 0.20 {
+                    continue;
+                }
+                for (a, b) in [(x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)] {
+                    if inside(a, b) {
+                        self.over(a as u32, b as u32, c, v.min(1.) * 0.79);
+                    }
+                }
+            }
+        }
+        for (x, y, v) in cov {
+            #[cfg(debug_assertions)]
+            if !inside(x, y) && v > 0. {
+                outside_box = true;
+            }
+            if inside(x, y) {
+                self.over(x as u32, y as u32, c, v.clamp(0., 1.));
             }
         }
         #[cfg(debug_assertions)]
@@ -636,28 +863,41 @@ impl Canvas {
         });
     }
 
+    // Work in the original coordinates. Even a small shift in a glyph baseline can
+    // change its coverage. The guides cast a three-pixel shadow into the ten-pixel
+    // gap. Keep that shadow and the antialiasing without touching the next row.
+    fn patch(&mut self, image: &mut OverlayImage, r: [u32; 4], draw: impl FnOnce(&mut Self)) {
+        let w = self.size[0] as usize;
+        let start = (r[1] - 4) as usize * w;
+        let end = (r[3] + 4) as usize * w;
+        let background = self.px[start..end].to_vec();
+        draw(self);
+        let mut last = [f32::NAN; 4];
+        let mut bytes = [0; 4];
+        for (&p, out) in self.px[start..end].iter().zip(image.rgba[start * 4..end * 4].as_chunks_mut::<4>().0) {
+            // Most of a highlighted row is solid gold at one opacity.
+            if p != last {
+                last = p;
+                bytes = rgba8(p);
+            }
+            *out = bytes;
+        }
+        self.px[start..end].copy_from_slice(&background);
+    }
+
     pub(crate) fn image(&self) -> OverlayImage {
-        // Linear to sRGB through a table of 4097 steps: within one 8-bit step of the exact curve, and no `powf` per
-        // channel (a dial image is 640 x 384).
-        static LUT: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
-        let lut = LUT.get_or_init(|| {
-            (0..=4096)
-                .map(|i| {
-                    let l = i as f32 / 4096.0;
-                    let s = if l <= 0.003_130_8 { l * 12.92 } else { 1.055 * l.powf(1.0 / 2.4) - 0.055 };
-                    (s * 255.0).round() as u8
-                })
-                .collect()
-        });
-        let srgb = |l: f32| lut[(l.clamp(0.0, 1.0) * 4096.0).round() as usize];
         let mut rgba = Vec::with_capacity(self.px.len() * 4);
         for p in &self.px {
-            let a = p[3];
-            let un = |v: f32| if a > 0.0 { v / a } else { 0.0 };
-            rgba.extend_from_slice(&[srgb(un(p[0])), srgb(un(p[1])), srgb(un(p[2])), (a * 255.0).round() as u8]);
+            rgba.extend_from_slice(&rgba8(*p));
         }
         OverlayImage { width: self.size[0], height: self.size[1], rgba }
     }
+}
+
+fn rgba8(p: [f32; 4]) -> [u8; 4] {
+    let a = p[3];
+    let un = |v: f32| if a > 0.0 { v / a } else { 0.0 };
+    [srgb8(un(p[0])), srgb8(un(p[1])), srgb8(un(p[2])), (a * 255.0).round() as u8]
 }
 
 #[cfg(test)]
@@ -870,6 +1110,55 @@ mod tests {
         p.spec.lines = vec!["Joining…".into()];
         assert!(!Arc::ptr_eq(&a, &p.overlay(None, None).image), "new content: a new image");
         assert!(!Arc::ptr_eq(&h, &p.overlay(Some(2), None).image), "new content: the hover's image too");
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_cold_highlight_only_draws_the_affected_label() {
+        let pose = WorldPose { pos: Pos::ORIGIN, rot: DQuat::IDENTITY };
+        for mut p in [MenuPanel::new(spec(), pose, 1.), MenuPanel::dashboard(spec(), pose, 1.)] {
+            p.overlay(None, None);
+            for (hover, press) in [(Some(2), None), (Some(2), Some(2)), (None, Some(2))] {
+                let (_, runs) = audit_rendered_text(|| p.overlay(hover, press));
+                assert_eq!(runs.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(), ["Join"]);
+            }
+            p.spec.buttons[1].label = "Enter".into();
+            let (_, runs) = audit_rendered_text(|| p.overlay(None, None));
+            assert_eq!(runs.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(), ["Enter"]);
+        }
+    }
+
+    #[test]
+    fn panel_updates_match_every_byte_of_a_full_render() {
+        let pose = WorldPose { pos: Pos::ORIGIN, rot: DQuat::IDENTITY };
+        let check = |p: &mut MenuPanel, hover, press| {
+            let expected = render_at_width(&p.spec, &p.tones, hover, press, p.width);
+            let actual = p.overlay(hover, press).image;
+            assert!(*actual == expected, "{} px, hover {hover:?}, press {press:?}", p.width);
+        };
+        for mut p in [MenuPanel::new(spec(), pose, 1.), MenuPanel::dashboard(spec(), pose, 1.)] {
+            check(&mut p, Some(1), None);
+            check(&mut p, None, None);
+            check(&mut p, Some(2), Some(1));
+            check(&mut p, Some(2), Some(2));
+            check(&mut p, None, Some(2));
+            check(&mut p, Some(3), Some(3));
+            p.spec.buttons[0].label = "A long name ".repeat(12);
+            p.spec.buttons[2].enabled = true;
+            p.spec.title = Some("Changed".into());
+            p.spec.left = true;
+            p.tones.push(Tone::Bad);
+            check(&mut p, Some(1), Some(3));
+            check(&mut p, None, None);
+            p.spec.lines[0].clear();
+            p.spec.buttons[0].id = 2;
+            check(&mut p, Some(2), None);
+            p.spec.title = None;
+            p.spec.lines.clear();
+            check(&mut p, None, Some(3));
+            check(&mut p, Some(2), None);
+            check(&mut p, None, None);
+        }
     }
 
     #[test]

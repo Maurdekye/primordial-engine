@@ -131,7 +131,12 @@ impl Joining {
                 AgreeEvent::Joined { member, undone: false, .. } if Some(member) != me => {
                     self.keys.entry(member).or_insert(now);
                 }
+                // (M3 A8, 1i) Its new game takes the world as a joiner's does.
+                AgreeEvent::Returned { member, undone: false, .. } if Some(member) != me => {
+                    self.keys.insert(member, now);
+                }
                 AgreeEvent::Joined { member, undone: true, .. }
+                | AgreeEvent::Returned { member, undone: true, .. }
                 | AgreeEvent::Left { member, undone: false, .. }
                 | AgreeEvent::Kicked { member, undone: false, .. } => {
                     self.keys.remove(&member);

@@ -18,7 +18,7 @@
 
 use std::collections::BTreeMap;
 
-use box3d_rust::id_free::{Class, EncodeError, Encoding, Keys, encode};
+use box3d_rust::id_free::{Class, EncodeError, Encoding, GroupRecords, Keys, encode, world_record};
 use pe_core::ids::ObjectId;
 
 use crate::error::PhysicsError;
@@ -44,12 +44,16 @@ const PHYSICS_CONTEXT: &str = "Primordial Engine 2026-11-29 pe-physics L1 physic
 
 /// The key the static anchor (grabs with no `a`) gets: it has no object. Object ids are random 128-bit values, and the
 /// encoder refuses a key two bodies share.
-const ANCHOR_KEY: u128 = u128::MAX;
+const ANCHOR_KEY: u128 = crate::world::ANCHOR.to_u128();
 
-fn hash_records(context: &str, members: &[u128], records: &[Vec<u8>]) -> Digest {
+fn hash_records<'a>(
+    context: &str,
+    members: &[u128],
+    records: impl ExactSizeIterator<Item = &'a Vec<u8>> + Clone,
+) -> Digest {
     // The same bytes in one buffer and one update: BLAKE3 hashes a long input several chunks at a time (SIMD), and
     // many short updates one chunk at a time. The digest doesn't depend on how the input is split.
-    let len = 16 + 16 * members.len() + records.iter().map(|r| 8 + r.len()).sum::<usize>();
+    let len = 16 + 16 * members.len() + records.clone().map(|r| 8 + r.len()).sum::<usize>();
     let mut bytes = Vec::with_capacity(len);
     bytes.extend_from_slice(&(members.len() as u64).to_le_bytes());
     for m in members {
@@ -63,6 +67,28 @@ fn hash_records(context: &str, members: &[u128], records: &[Vec<u8>]) -> Digest 
     let mut h = blake3::Hasher::new_derive_key(context);
     h.update(&bytes);
     *h.finalize().as_bytes()
+}
+
+fn digest_of(g: &GroupRecords) -> GroupDigest {
+    GroupDigest {
+        key: ObjectId::from_u128(g.members[0]),
+        members: g.members.iter().map(|&m| ObjectId::from_u128(m)).collect(),
+        hash: hash_records(GROUP_CONTEXT, &g.members, g.records.iter()),
+    }
+}
+
+/// The digests of the groups a saved group's members are in, by key, from its image alone: on any thread, with no world.
+pub(crate) fn digests_of_group(group: &crate::group::BodyGroup) -> Vec<GroupDigest> {
+    group.records().iter().map(digest_of).collect()
+}
+
+/// [`PhysicsWorld::shared_digest`] from the static bodies' records and the world's own ([`world_record`]).
+pub(crate) fn shared_digest_of<'a>(statics: impl Iterator<Item = &'a Vec<u8>>, world: &'a Vec<u8>) -> Digest {
+    let mut records: Vec<&Vec<u8>> = statics.collect();
+    records.sort_unstable();
+    debug_assert!(records.last().is_none_or(|r| *r < world), "the world's record is the last");
+    records.push(world);
+    hash_records(SHARED_CONTEXT, &[], records.into_iter())
 }
 
 /// The domain's physics hash from its shared digest and its groups' digests, in key order (the order
@@ -82,10 +108,26 @@ pub fn compose_physics_hash(shared: &Digest, groups: &[GroupDigest]) -> Option<D
 }
 
 impl PhysicsWorld {
+    /// The world's own record of the shared part, for a grouped image. `None` off the canonical rules.
+    pub(crate) fn world_part(&self) -> Option<Vec<u8>> {
+        self.world.canonical_contact_order.then(|| world_record(&self.world))
+    }
+
     /// Box3D's id-free encoding of this world, keyed by objects, with `drop`'s classes left out (a red control's; empty
     /// for the real one). Refused while poisoned, or if a body has no object (a fault).
     pub(crate) fn id_free_encoding(&self, drop: &[Class]) -> Result<Encoding, PhysicsError> {
         self.usable()?;
+        self.with_keys(|world, keys| encode(world, keys, drop)).map_err(|e| match e {
+            EncodeError::BodyKey { .. } => PhysicsError::BadImage("id-free: a body without its own object"),
+            EncodeError::SleepingSet { .. } => PhysicsError::BadImage("id-free: a sleeping set without one island"),
+            EncodeError::JointSim { .. } => {
+                PhysicsError::BadImage("id-free: a joint whose sim isn't where its set says")
+            }
+        })
+    }
+
+    /// `f` with this world and the keys its encoding gives bodies and joints.
+    fn with_keys<T>(&self, f: impl FnOnce(&box3d_rust::world::World, &Keys<'_>) -> T) -> T {
         let anchor = self.anchor.map(|b| b.index1 - 1);
         let body = |b: i32| match self.objects.get(&(b + 1)) {
             Some(o) => o.to_u128(),
@@ -98,13 +140,7 @@ impl PhysicsWorld {
         let joints: BTreeMap<i32, (u64, u8)> =
             self.joints.iter().map(|(k, j)| (j.id.index1 - 1, (k.0, j.kind as u8))).collect();
         let joint = |j: i32| joints.get(&j).map_or((0, Vec::new()), |&(k, kind)| (k, vec![kind]));
-        encode(&self.world, &Keys { body: &body, body_extra: &body_extra, joint: &joint }, drop).map_err(|e| match e {
-            EncodeError::BodyKey { .. } => PhysicsError::BadImage("id-free: a body without its own object"),
-            EncodeError::SleepingSet { .. } => PhysicsError::BadImage("id-free: a sleeping set without one island"),
-            EncodeError::JointSim { .. } => {
-                PhysicsError::BadImage("id-free: a joint whose sim isn't where its set says")
-            }
-        })
+        f(&self.world, &Keys { body: &body, body_extra: &body_extra, joint: &joint })
     }
 
     /// What the id-free encoding masks, fingerprinted by kind (slots, pool ids, order): L1's shadow names which differ
@@ -183,13 +219,6 @@ impl PhysicsWorld {
     }
 
     fn digests_of(e: &Encoding) -> (Vec<GroupDigest>, Digest) {
-        let groups = (e.groups.iter())
-            .map(|g| GroupDigest {
-                key: ObjectId::from_u128(g.members[0]),
-                members: g.members.iter().map(|&m| ObjectId::from_u128(m)).collect(),
-                hash: hash_records(GROUP_CONTEXT, &g.members, &g.records),
-            })
-            .collect();
-        (groups, hash_records(SHARED_CONTEXT, &[], &e.shared))
+        (e.groups.iter().map(digest_of).collect(), hash_records(SHARED_CONTEXT, &[], e.shared.iter()))
     }
 }

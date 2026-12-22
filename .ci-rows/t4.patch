@@ -1,0 +1,15 @@
+diff --git a/crates/box3d-fork/src/solver_set/mod.rs b/crates/box3d-fork/src/solver_set/mod.rs
+index 37b70138074a521d08a95667b9c7eb69f6e7869a..665b0aa1ede63af60c9addd7e82fedbd65f57cca 100644
+--- a/crates/box3d-fork/src/solver_set/mod.rs
++++ b/crates/box3d-fork/src/solver_set/mod.rs
+@@ -102,7 +102,9 @@ pub fn order_sleeping_sets(world: &mut World) {
+ /// Primordial Engine fork: the sleeping sets stamped at `step` or later ([`SolverSet::slept_at`]), by stamp, then by set.
+ /// Costs what it gives, not what sleeps.
+ pub fn sets_slept_since(world: &World, step: u64) -> impl Iterator<Item = i32> + '_ {
+-    world.sleep_order.range((step, i32::MIN)..).map(|&(_, set)| set)
++    (FIRST_SLEEPING_SET..world.solver_sets.len() as i32)
++        .rev()
++        .take_while(move |&s| world.solver_sets[s as usize].slept_at >= step)
+ }
+ 
+ /// (b3DestroySolverSet)

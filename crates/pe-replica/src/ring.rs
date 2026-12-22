@@ -157,10 +157,14 @@ impl<K> Ring<K> {
     /// it, or newer owed frames push it out past `max` frames or `max_bytes` in all: a re-step took no root there, and
     /// a vote or finalize roots the cut from this keyframe without re-stepping (E3, re-solve step 2). Past either bound
     /// a vote re-steps from an older keyframe: the same root, at more cost.
-    pub fn owe(&mut self, frame: Frame, bytes: usize, max: usize, max_bytes: usize) {
+    ///
+    /// `last` names the frames let go last, whatever their age: a signature frame, whose root nothing re-steps for once
+    /// the floor passes it, so that it would go unsigned (@engine-architect).
+    pub fn owe(&mut self, frame: Frame, bytes: usize, max: usize, max_bytes: usize, last: impl Fn(Frame) -> bool) {
         self.owed.insert(frame, bytes);
         while self.owed.len() > max || (self.owed.len() > 1 && self.owed.values().sum::<usize>() > max_bytes) {
-            self.owed.pop_first();
+            let first = self.owed.keys().copied().find(|f| !last(*f)).or(self.owed.keys().next().copied());
+            first.map(|f| self.owed.remove(&f));
         }
     }
 
@@ -355,6 +359,23 @@ mod tests {
         assert_eq!(&frames[frames.len() - 3..], [12, 16, 20]);
     }
 
+    /// Past either cap the oldest owed frame goes, and a signature frame's only when nothing else is left.
+    #[test]
+    fn a_signature_frame_s_owed_state_is_let_go_last() {
+        let sig = |f: Frame| f.0.is_multiple_of(120);
+        let mut r: Ring<u64> = Ring::new();
+        for f in [120, 126, 132, 138, 144] {
+            r.insert(Frame(f), f);
+            r.owe(Frame(f), 10, 3, 1 << 20, sig);
+        }
+        assert!(r.is_owed(Frame(120)), "the signature frame, the oldest, stays");
+        assert_eq!((r.owed(), r.is_owed(Frame(138)), r.is_owed(Frame(144))), (3, true, true), "with the newest two");
+        r.owe(Frame(150), 100, 8, 105, sig);
+        assert_eq!((r.owed(), r.is_owed(Frame(120))), (1, true), "past the bytes too, even for a newer cut's state");
+        r.owe(Frame(240), 100, 8, 105, sig);
+        assert_eq!((r.owed(), r.is_owed(Frame(240))), (1, true), "of two signature frames the newest stays");
+    }
+
     /// A swap's drop of a preview's keys (`drop_if`): only the named, unpinned keys in the range go, with their owed
     /// entries; a pinned one and one outside the range stay (@fable-reviewer).
     #[test]
@@ -363,8 +384,8 @@ mod tests {
         for (f, set) in [(4, false), (8, true), (12, true), (16, true)] {
             r.insert(Frame(f), (f, set));
         }
-        r.owe(Frame(8), 10, 8, 1 << 20);
-        r.owe(Frame(4), 10, 8, 1 << 20);
+        r.owe(Frame(8), 10, 8, 1 << 20, |_| false);
+        r.owe(Frame(4), 10, 8, 1 << 20, |_| false);
         r.pin([Frame(12)]);
         r.drop_if(Frame(4), Frame(16), |k| k.1);
         let frames: Vec<u64> = r.frames().map(|f| f.0).collect();

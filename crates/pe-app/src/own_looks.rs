@@ -227,7 +227,7 @@ mod tests {
         let shared = pe_seams::Sound { generator, spatial: false, seed: 5, gain: 1.0, radius: 3.0 };
         let muted = OwnSound { gain: Some(0.0), ..OwnSound::default() };
         assert_eq!(*sounds, OwnSounds::from([(ObjectId::from_u128(3), muted)]));
-        assert_eq!(muted.of(shared), pe_seams::Sound { gain: 0.0, ..shared });
+        assert_eq!(muted.of(shared.clone()), pe_seams::Sound { gain: 0.0, ..shared });
         // The same value again changes nothing, so nothing is walked; another is seen at the next frame.
         lock(&s.values).set(gain, &bytes(&[0.0]));
         assert!(Arc::ptr_eq(&s.made().looks, &looks) && Arc::ptr_eq(&s.made().sounds, &sounds));

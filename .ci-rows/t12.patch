@@ -1,0 +1,13 @@
+diff --git a/crates/pe-render/src/instances.rs b/crates/pe-render/src/instances.rs
+index d6c54ea7159e3a55a1a39495f9818979cb627ab4..034353f5b0796c3f514d343329175d18448c5707 100644
+--- a/crates/pe-render/src/instances.rs
++++ b/crates/pe-render/src/instances.rs
+@@ -454,7 +454,7 @@ impl Resting {
+     /// What pictures of `views` draw, relative to `anchor`, with the shadow of what is in `shadow`.
+     pub fn pick(&self, views: &[ViewVolume], anchor: Pos, shadow: Option<&ShadowBox>) -> Picked {
+         let seen = |m, h| views.iter().any(|v| v.touches_cube(m, h));
+-        let shades = |m, h| shadow.is_some_and(|s| s.touches(m, h));
++        let shades = |m, h| seen(m, h) && shadow.is_some_and(|s| s.touches(m, h));
+         let near = |m: Pos, h: f64| offset_vec(m - anchor).abs().max_element() <= FACES_READY + h;
+         let mut regions = Vec::new();
+         self.things.search(

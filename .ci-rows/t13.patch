@@ -1,0 +1,13 @@
+diff --git a/crates/pe-render/src/scene.rs b/crates/pe-render/src/scene.rs
+index 8ea4418b73adee3e15bbbb12c23e0d22b762367f..7d08b801bb54c74b036428a7032b4499ea3084f6 100644
+--- a/crates/pe-render/src/scene.rs
++++ b/crates/pe-render/src/scene.rs
+@@ -1495,7 +1495,7 @@ impl Renderer {
+         let env = scene.environment;
+         // A scene that keeps nothing (a capture's) is drawn without what the last one kept.
+         let keeps = !scene.kept.is_empty();
+-        let volumes: Vec<ViewVolume> = cameras.iter().map(Camera::volume).collect();
++        let volumes: Vec<ViewVolume> = cameras.iter().take(1).map(Camera::volume).collect();
+         let mut reaching = scene.lights.clone();
+         if keeps {
+             reaching.extend(self.resting.lights_for(&volumes));

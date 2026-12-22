@@ -1,0 +1,13 @@
+diff --git a/crates/pe-physics/src/grouped.rs b/crates/pe-physics/src/grouped.rs
+index 6df363bc4bed4176587c92ff3cafd3b8184a380b..960abbf8bf180de4d8087a4d0675b9a5cd45f304 100644
+--- a/crates/pe-physics/src/grouped.rs
++++ b/crates/pe-physics/src/grouped.rs
+@@ -1047,7 +1047,7 @@ impl PhysicsWorld {
+             let sims = &self.world.solver_sets[set as usize].body_sims;
+             changed.extend(sims.iter().filter_map(|b| self.objects.get(&(b.body_id + 1)).copied()));
+         }
+-        changed.retain(|&id| self.static_body(id).is_none() || image.groups.least_of(id).is_some());
++        changed.retain(|&id| self.static_body(id).is_none());
+         Some(changed)
+     }
+ 

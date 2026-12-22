@@ -13,6 +13,9 @@
 //! - **Faulted:** `pe-app: script <id> faulted at frame F and stopped: <system and fault>` on stderr. The fault is
 //!   world state (logic.md 3.6): it stops the script on every machine.
 //!
+//! - **Refused more objects** (logic.md 4.4): `pe-app: script <id> can't make more objects: <why>` on stderr, once for
+//!   each version of the script. It still runs.
+//!
 //! A local script (logic.md 7.5) runs or doesn't on each machine alone, and its fault stops it on that machine only, so
 //! it reads as one that doesn't run here.
 //!
@@ -61,6 +64,8 @@ pub struct ScriptWatch {
     /// that leaves and comes back in the same state (the author's prediction dropped by a rollback and resumed, with a
     /// new `activate_at`: F3's C4) says nothing again.
     said: BTreeMap<AssetId, (pe_seams::Hash, State)>,
+    /// The version of each script last said to have no room for more objects.
+    no_room: BTreeMap<AssetId, pe_seams::Hash>,
 }
 
 impl ScriptWatch {
@@ -118,6 +123,12 @@ impl ScriptWatch {
                     .push(Line::Err(format!("pe-app: script {id} faulted at frame {} and stopped: {what}", frame.0))),
             }
         }
+        for (asset, why) in &notes.no_room {
+            let Some((_, v, _)) = next.get(asset) else { continue };
+            if self.no_room.insert(*asset, *v) != Some(*v) {
+                lines.push(Line::Err(format!("pe-app: script {} can't make more objects: {why}", short(asset))));
+            }
+        }
         self.seen = next.into_iter().map(|(a, (since, _, state))| (a, (since, state))).collect();
         lines
     }
@@ -153,6 +164,7 @@ mod tests {
         ScriptNotes {
             not_run: not_run.iter().map(|(a, w)| (*a, w.to_string())).collect(),
             faults: faults.iter().map(|(a, w)| (*a, w.to_string())).collect(),
+            no_room: Default::default(),
             cycles: Vec::new(),
             order: Default::default(),
         }
@@ -203,6 +215,25 @@ mod tests {
         let lines = watch.update(&snap, &notes(&[], &[(ASSET, what)]), &LocalNotes::default());
         assert_eq!(lines, [Line::Err(format!("pe-app: script {id} faulted at frame 10 and stopped: {what}"))]);
         assert_eq!(watch.not_running(), [(ASSET, Frame(10), format!("it faulted and stopped: {what}"))]);
+    }
+
+    /// A script that asked for more objects than it may make still runs, and its author is told once.
+    #[test]
+    fn a_script_without_room_is_said_once_and_still_runs() {
+        let mut w = five_kinds();
+        w.set_frame(Frame(10));
+        let snap = w.snapshot(Frame(10));
+        let mut watch = ScriptWatch::default();
+        let full = ScriptNotes { no_room: [(ASSET, "it is full".to_string())].into(), ..notes(&[], &[]) };
+        let lines = watch.update(&snap, &full, &LocalNotes::default());
+        assert_eq!(
+            lines[1..],
+            [Line::Err(format!("pe-app: script {} can't make more objects: it is full", short(&ASSET)))]
+        );
+        assert!(watch.not_running().is_empty(), "it runs");
+        assert!(watch.update(&snap, &full, &LocalNotes::default()).is_empty(), "said once");
+        assert!(watch.update(&snap, &notes(&[], &[]), &LocalNotes::default()).is_empty());
+        assert!(watch.update(&snap, &full, &LocalNotes::default()).is_empty(), "not again after a rollback");
     }
 
     /// A script not yet active has no state, and says nothing.

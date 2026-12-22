@@ -231,7 +231,7 @@ fn display_run(
         };
         let newest = &views[published - 1].1;
         let radius: BTreeMap<ObjectId, f64> = newest.objects.iter().map(|o| (o.id, o.radius as f64)).collect();
-        for d in &frame.display.objects {
+        for d in &frame.display.all(newest) {
             let r = radius.get(&d.id).copied().unwrap_or(0.0);
             if let Some(prev) = last.insert(d.id, d.pose.pos) {
                 let step = offset_vec(d.pose.pos - prev).length();

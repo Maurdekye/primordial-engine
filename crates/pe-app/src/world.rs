@@ -74,13 +74,28 @@ pub(crate) fn threaded(replica: ReplicaImpl<FaultWorld>) -> ReplicaImpl<FaultWor
     // (M2 F6 E) A donor's near-ask re-step runs on a thread of its own too (@engine-architect's ruling on the donor's
     // hitch): the driver answers the ask when it completes (`Sim::drive_hold`). One place turns on every off-thread
     // job.
-    replica.with_threaded_reruns(Some(lower_priority)).with_hold_thread(Some(lower_priority)).with_swaps(SWAP_WITHIN)
+    let replica = replica
+        .with_threaded_reruns(Some(lower_priority))
+        .with_hold_thread(Some(lower_priority))
+        .with_swaps(SWAP_WITHIN);
+    // The root each machine signs every 2 s covers the whole world, so it is taken on a thread too.
+    let (thread, check) = sig_switches();
+    let replica = if check { replica.with_sig_check(true) } else { replica };
+    if thread { replica.with_sig_thread(Some(lower_priority)) } else { replica }
+}
+
+/// Whether signature roots are taken on a thread, and whether each is also compared with one taken in the step: yes and
+/// no, unless `PE_SIG_THREAD=0` or `PE_SIG_CHECK=1` says otherwise, to measure and to check them. Local: neither changes a
+/// root.
+pub fn sig_switches() -> (bool, bool) {
+    let is = |name: &str, value: &str| std::env::var(name).is_ok_and(|v| v.trim() == value);
+    (!is("PE_SIG_THREAD", "0"), is("PE_SIG_CHECK", "1"))
 }
 
 /// [`with_reruns`] as v0.1.3 and v0.1.4 ran it, and as pe-app's lockstep unit rows do: each job steps on the simulation
 /// thread, at most 8 frames a tick.
 pub(crate) fn on_sim_thread(replica: ReplicaImpl<FaultWorld>) -> ReplicaImpl<FaultWorld> {
-    replica.with_reruns().with_swaps(SWAP_WITHIN)
+    replica.with_reruns().with_swaps(SWAP_WITHIN).with_sig_thread_inline()
 }
 
 /// Run on a re-run job's thread as it starts: below normal priority, so the simulation, render and network threads

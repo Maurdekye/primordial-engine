@@ -44,6 +44,18 @@ pub(crate) fn brief(snap: &WorldSnapshot, id: pe_core::ObjectId) -> Option<Objec
     snap.info(id).map(|i| ObjectBrief { id: id.into(), name: i.name.unwrap_or_default() })
 }
 
+/// The refusal of a new script in a domain that has no room for one more (logic.md 4.4), before its build or after.
+pub(crate) fn too_many_scripts(op: Option<u32>, limit: u32) -> Refusal {
+    let mut f = refusal(
+        RefusalCode::TooLarge,
+        op,
+        format!("This domain already has {limit} scripts, the most it can have. This script wasn't added."),
+    );
+    f.details = Some(json!({ "limit": limit }));
+    f.next = Some("A new version of a script the domain already has always fits: add this one's systems there.".into());
+    f
+}
+
 /// pe-world's refusal of `e` as the API's, naming the API op.
 pub fn map_refusal(snap: &WorldSnapshot, e: &WorldEdit, op: Option<u32>, reason: &Reason) -> Refusal {
     let api_op = op.and_then(|o| e.op_of.get(o as usize).copied());
@@ -176,7 +188,7 @@ pub fn map_refusal(snap: &WorldSnapshot, e: &WorldEdit, op: Option<u32>, reason:
             f.details = Some(json!({ "limit": limit }));
             f
         }
-        // pe-world's cap on an entry's inline bytes (world-model.md 3.4): pe-api's own 1 KiB check comes first, so
+        // pe-world's cap on an entry's inline bytes (world-model.md 3.4): pe-api's own 8 KiB check comes first, so
         // only an undo grown past it through a race reaches this (ruling).
         Reason::TooLarge { limit } if *limit as usize == pe_world::inline::MAX_INLINE_BYTES => {
             let mut f = undo_in_parts();
@@ -221,6 +233,8 @@ pub fn map_refusal(snap: &WorldSnapshot, e: &WorldEdit, op: Option<u32>, reason:
             f.next = Some(format!("Delete at least {over} {shapes} first, or add that many fewer."));
             f
         }
+        // logic.md 4.4: the most scripts a world has.
+        Reason::TooManyScripts { limit } => too_many_scripts(api_op, *limit),
         Reason::Held { by } => {
             let mut f = refusal(RefusalCode::Held, api_op, "Someone is holding it.");
             f.details = Some(json!({ "by": MemberId::from(*by).to_string() }));
@@ -367,10 +381,7 @@ fn undo_in_parts() -> Refusal {
     let mut f = refusal(
         RefusalCode::TooLarge,
         None,
-        format!(
-            "Undoing this would carry more than {} bytes of names and small blobs (256 B or less, such as a small hull); undo this in parts.",
-            pe_world::inline::MAX_INLINE_BYTES
-        ),
+        "Undoing this would bring back too many names and small files at once; undo this in parts.",
     );
     f.next =
         Some("Revert the later, smaller changes that touched these objects first, or edit them back by hand.".into());
@@ -394,7 +405,7 @@ fn inline_refusal(e: &WorldEdit) -> Option<Refusal> {
         let mut f = refusal(
             RefusalCode::TooLarge,
             None,
-            format!("The change carries {n} bytes of names and small blobs (256 B or less, such as a small hull), more than {}; split this change.", crate::edit::INLINE_MAX),
+            "This change holds too many names and small files; split this change into smaller ones.",
         );
         f.details = Some(json!({ "limit": crate::edit::INLINE_MAX, "bytes": n }));
         f
@@ -416,10 +427,7 @@ fn undo_refusal(e: &WorldEdit, inverse: Option<&[u8]>) -> Option<Refusal> {
         let mut f = refusal(
             RefusalCode::TooLarge,
             None,
-            format!(
-                "Undoing this change would carry {n} bytes of names and small blobs (256 B or less, such as a small hull), more than {}; split this change.",
-                crate::edit::INLINE_MAX
-            ),
+            "Undoing this change would bring back too many names and small files at once; split this change into smaller ones.",
         );
         f.details = Some(json!({ "limit": crate::edit::INLINE_MAX, "undo_bytes": n }));
         f
@@ -618,6 +626,7 @@ mod tests {
             (Reason::TooDeep { object: id(20), limit: 64 }, C::Invalid),
             (Reason::TooLarge { limit: 1000 }, C::TooLarge),
             (Reason::TooManyShapes { limit: 520, count: 521 }, C::TooLarge),
+            (Reason::TooManyScripts { limit: 256 }, C::TooLarge),
             (Reason::Held { by: BOB }, C::Held),
             (Reason::TooManyClaims { limit: 2 }, C::NotPermitted),
             (Reason::TooFast { limit: 5000 }, C::Invalid),
@@ -688,23 +697,23 @@ mod tests {
         assert!(o.created["$c"].version.0.ends_with(".4"), "{}", o.created["$c"].version.0);
     }
 
-    /// Names ride inline (world-model.md 3.4), at most 255 bytes each and 1 KiB a change (rulings).
+    /// Names ride inline (world-model.md 3.4), at most 255 bytes each and 8 KiB a change (rulings).
     #[test]
     fn names_ride_inline_within_their_limits() {
-        let name = |k: u8| String::from_utf8(vec![b'a' + k; crate::edit::NAME_MAX]).unwrap();
+        let name = |k: u8| format!("{k:0>width$}", width = crate::edit::NAME_MAX);
         let creates = |n: u8| {
             json!((0..n).map(|k| json!({"op": "create", "parent": "/Floor", "name": name(k)})).collect::<Vec<_>>())
         };
-        // Four longest names: 1,020 bytes, carried, and pe-world takes them.
+        // 32 longest names: 8,160 bytes, carried, and pe-world takes them.
         let (s, v) = world();
-        let tx: ApiTx = serde_json::from_value(json!({ "label": "t", "ops": creates(4) })).unwrap();
+        let tx: ApiTx = serde_json::from_value(json!({ "label": "t", "ops": creates(32) })).unwrap();
         let r = resolve_tx(&v, &tx, &|_| None).map_err(|e| e.message).unwrap();
         let e = to_world(&r, Actor::Person, &s, None).map_err(|e| format!("{e:?}")).unwrap();
-        assert_eq!(e.tx.inline.len(), 4);
+        assert_eq!(e.tx.inline.len(), 32);
         assert!(pe_world::inline::canonical(&e.tx.inline));
         assert_eq!(dry_run(&s, &r, &e, &draft(ALICE)).status, Status::Accepted);
-        // Five: over 1 KiB, refused before pe-world.
-        let o = run(ALICE, creates(5), &|_| None);
+        // 33: over 8 KiB, refused before pe-world.
+        let o = run(ALICE, creates(33), &|_| None);
         let f = o.refusal.expect("refused");
         assert_eq!((o.status, f.code), (Status::Refused, RefusalCode::TooLarge));
         assert!(f.message.contains("split this change"), "{}", f.message);
@@ -721,8 +730,8 @@ mod tests {
         }
     }
 
-    /// An undo's size (ruling): a change whose undo would carry over 1 KiB is refused at its dry run;
-    /// a revert may carry up to pe-world's 2 KiB, and past that is refused "undo this in parts".
+    /// An undo's size (ruling): a change whose undo would carry over 8 KiB is refused at its dry run;
+    /// a revert may carry up to pe-world's 16 KiB, and past that is refused "undo this in parts".
     #[test]
     fn undos_over_the_limits_are_refused() {
         let blobs = |n: u8| -> Vec<Vec<u8>> {
@@ -739,23 +748,23 @@ mod tests {
             blobs: vec![],
         };
         let forward = WorldEdit { tx: tx(vec![]), blobs: vec![], op_of: vec![], undo: false, replaced: vec![] };
-        let big = tx(blobs(5)).encode();
+        let big = tx(blobs(33)).encode();
         let f = undo_refusal(&forward, Some(&big)).expect("refused");
         assert!(f.message.contains("Undoing this change") && f.message.contains("split this change"), "{}", f.message);
-        assert!(undo_refusal(&forward, Some(&tx(blobs(4)).encode())).is_none());
-        // A revert: 1,275 bytes is fine; 2,295 is refused in parts, as is pe-world's own TooLarge at its cap.
+        assert!(undo_refusal(&forward, Some(&tx(blobs(32)).encode())).is_none());
+        // A revert: 8,415 bytes is fine; 16,575 is refused in parts, as is pe-world's own TooLarge at its cap.
         let revert = |n| WorldEdit { tx: tx(blobs(n)), blobs: vec![], op_of: vec![], undo: true, replaced: vec![] };
-        assert!(inline_refusal(&revert(5)).is_none());
-        assert!(undo_refusal(&revert(5), Some(&big)).is_none());
-        assert!(inline_refusal(&revert(9)).expect("refused").message.contains("undo this in parts"));
+        assert!(inline_refusal(&revert(33)).is_none());
+        assert!(undo_refusal(&revert(33), Some(&big)).is_none());
+        assert!(inline_refusal(&revert(65)).expect("refused").message.contains("undo this in parts"));
         let (snap, _) = world();
         let limit = pe_world::inline::MAX_INLINE_BYTES as u32;
-        let f = map_refusal(&snap, &revert(9), None, &Reason::TooLarge { limit });
+        let f = map_refusal(&snap, &revert(65), None, &Reason::TooLarge { limit });
         assert!(f.message.contains("undo this in parts"), "{}", f.message);
     }
 
     /// Carried simulation blobs (meshes and hulls over 256 B, world-model.md 3.4; @coordinator-opus)
-    /// count against their own 768 KiB, never against the 1 KiB of names: an undo that restores a 300 KiB mesh is
+    /// count against their own 768 KiB, never against the 8 KiB of names: an undo that restores a 300 KiB mesh is
     /// fine; one past 768 KiB, a change past it and a revert past pe-world's 960 KiB are refused, each saying so.
     #[test]
     fn carried_blobs_have_their_own_limit_apart_from_names() {

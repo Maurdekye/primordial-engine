@@ -1,0 +1,13 @@
+diff --git a/crates/pe-core/src/idmap.rs b/crates/pe-core/src/idmap.rs
+index 74ad2e1c6d5fedb7d31533dcc4ec7992e4db92ac..160d1e9d9d83a5eb9b90083aa8ea47a96dd2b7c8 100644
+--- a/crates/pe-core/src/idmap.rs
++++ b/crates/pe-core/src/idmap.rs
+@@ -75,7 +75,7 @@ impl<T: ArcRow> Row for Arc<T> {
+         T::sum(self)
+     }
+     fn same(&self, other: &Self) -> bool {
+-        Arc::ptr_eq(self, other)
++        Arc::ptr_eq(self, other) && false
+     }
+ }
+ 

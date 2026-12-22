@@ -20,6 +20,7 @@ use std::collections::BTreeMap;
 
 use pe_seams::{ChainHead, Frame, Hash, HostTime, LineId, MemberKey, Replica};
 
+use crate::desync::Step;
 use crate::ladder::Diverge;
 use crate::msg::{Key, Msg};
 
@@ -29,6 +30,12 @@ pub type Nonce = [u8; 32];
 
 /// The longest signature an offer carries (pe-agree's encoded frame signature, opaque here; @api-eng).
 pub const MAX_SIG: usize = 512;
+
+/// How long one asker is told to wait for this machine's checks of itself, in all: less than a joiner waits for a donor
+/// (pe-app's `T_JOIN`, 30 s), so it gets a world here in the end.
+const CHECKING_MOST: std::time::Duration = std::time::Duration::from_secs(20);
+/// An asker that hasn't asked for this long starts over.
+const CHECKING_FORGET: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// A donor's offer: its image at `frame` on `line`, whose root is `root`, signed (`sig`, opaque bytes: pe-agree's frame
 /// signature over the frame, the digest of the heads and the root), with the heads of the set at that frame, each
@@ -75,13 +82,41 @@ pub enum ImageEvent {
     /// Joiner side: the accepted offer's import failed: the donor's fault when the root didn't match
     /// (`ImportError::RootMismatch`), a local one otherwise.
     ImportFailed { donor: MemberKey, error: pe_seams::ImportError },
-    /// Joiner side: the accepted offer's parts stopped coming partway: the donor was left as silent (the pull's
-    /// waits), no longer held the root, stayed busy, or sent parts that failed their proofs. The donor's fault, as a
-    /// root mismatch is: ask the next one.
-    Lost { donor: MemberKey, why: String },
+    /// Joiner side: the accepted offer's parts stopped coming partway, for `why`. Ask the next donor; one that went
+    /// silent or no longer held the root can be asked again.
+    Lost { donor: MemberKey, why: LostWhy },
     /// Joiner side: an import accepted only ahead of the live frame ([`Diverge::accept_ahead`]) was dropped before it
     /// went in: the live frame had reached the image's `frame`. Nobody's fault; nothing was imported.
     Overtaken { donor: MemberKey, frame: Frame },
+}
+
+/// Why an accepted image's parts stopped coming ([`ImageEvent::Lost`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LostWhy {
+    /// Nothing came from the donor for the pull's waits: its game froze, or its link is dark.
+    Silent,
+    /// The donor no longer held the root: it lets a serve go when the asker's requests, or its own answers, stop for
+    /// `t_join_peer`, as after a freeze of its own.
+    NotHeld,
+    /// The donor answered `Busy` `n_busy_max` times in a row.
+    Busy,
+    /// Parts failed their proofs, were too large, or left out what the image needs: the donor's fault, as a root
+    /// mismatch is.
+    BadParts,
+    /// The pull was dropped on this side.
+    Dropped,
+}
+
+impl std::fmt::Display for LostWhy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            LostWhy::Silent => "it went silent",
+            LostWhy::NotHeld => "it no longer held it",
+            LostWhy::Busy => "it stayed busy",
+            LostWhy::BadParts => "parts of it failed their checks",
+            LostWhy::Dropped => "the download was dropped",
+        })
+    }
 }
 
 /// The joiner's fetch on one line: the asks that stand, the donor asked last (or whose offer is in hand), its offer
@@ -118,6 +153,8 @@ pub(crate) struct Images {
     /// Donor side: when each asker's last answered ask was made. Its next one counts only `t_peer` later: each answer
     /// costs the donor a re-step on its live thread (@fable-reviewer).
     pub(crate) answered: BTreeMap<MemberKey, HostTime>,
+    /// Donor side: since when, and when last, each asker is told to wait for my checks ([`Diverge::waits_for_check`]).
+    checked_for: BTreeMap<MemberKey, (HostTime, HostTime)>,
     pub(crate) events: Vec<ImageEvent>,
 }
 
@@ -212,6 +249,50 @@ impl Diverge {
         self.episode.as_ref().is_some_and(|ep| ep.since <= frame) && self.taking()
     }
 
+    /// This machine checks itself, and `frame` is above the last one in step, so its state there may be the wrong one; or
+    /// it was, and the pairs haven't compared again yet.
+    fn checking_below(&self, frame: Frame) -> bool {
+        self.episode.as_ref().is_some_and(|ep| {
+            let checks = matches!(
+                ep.step,
+                Step::Check | Step::Checking { .. } | Step::Settling { rung: 1, .. } | Step::SelfTest { .. }
+            );
+            checks && ep.pairs.values().any(|d| d.last_in_step.map_or(frame >= d.since, |j| frame > j))
+        })
+    }
+
+    /// Whether `asker`, asking for a state up to `frame`, is told to wait for my check. For [`CHECKING_MOST`] in all from
+    /// the first time, however many checks run meanwhile: a member that keeps causing desyncs can't keep others from a
+    /// world. An ask with no check in its way starts that anew, and so does one after [`CHECKING_FORGET`] with none.
+    fn waits_for_check(&mut self, asker: MemberKey, frame: Frame, now: HostTime) -> bool {
+        if !self.checking_below(frame) {
+            self.images.checked_for.remove(&asker);
+            return false;
+        }
+        let (first, last) = self.images.checked_for.entry(asker).or_insert((now, now));
+        if now >= last.plus(CHECKING_FORGET) {
+            *first = now;
+        }
+        *last = now;
+        now < first.plus(CHECKING_MOST)
+    }
+
+    /// My check changed my state above `frame`: the asks standing for a state there are told not yet. A hold begun on the
+    /// state before must answer none of them.
+    pub(crate) fn drop_asks_above(&mut self, frame: Frame) {
+        let above: Vec<MemberKey> =
+            self.images.asks.iter().filter(|(_, (_, bound, ..))| *bound > frame).map(|(k, _)| *k).collect();
+        for k in above {
+            self.refuse_image(k, self.after_check());
+        }
+    }
+
+    /// What it is told: the longest a check may run, so an asker with another member left to ask goes there at once.
+    fn after_check(&self) -> ImageRefusal {
+        let retry_after_us = u64::try_from(self.cfg.t_recheck.as_micros()).unwrap_or(u64::MAX);
+        ImageRefusal::NotYet { retry_after_us }
+    }
+
     /// Donor: the frame bounds (at or below, at least) of `asker`'s ask that stands unanswered, or `None` once it was
     /// answered or dropped (the asker gone from the members). A newer ask replaces an older one without surfacing
     /// again, so a driver holding an answer for a while reads the bounds here before it serves (@api-eng's donor hold
@@ -270,6 +351,13 @@ impl Diverge {
             self.counters.stale_replies += 1;
             return;
         };
+        // As `on_image_ask`: the check began after the ask surfaced.
+        if self.waits_for_check(asker, frame, asked) {
+            self.counters.image_refused += 1;
+            let why = self.after_check();
+            self.send(asker, Msg::ImageRefused { at: Key::new(line, bound), root: Hash::ZERO, why });
+            return;
+        }
         self.images.answered.insert(asker, asked);
         let below = least.is_some_and(|l| frame < l);
         // What `on_image_ask` refused, checked again at the answer: the ask may have waited for a donor's hold
@@ -291,6 +379,7 @@ impl Diverge {
         }
         self.open_serve(asker, root, asked);
         self.name_served(replica, asked);
+        self.images.checked_for.remove(&asker);
         self.counters.images_offered += 1;
         self.send(asker, Msg::ImageAt { at: key, root, sig, heads });
     }
@@ -337,6 +426,7 @@ impl Diverge {
         // Asks of members gone are never answered (@neon-reviewer's L6).
         let members = &self.members;
         self.images.asks.retain(|k, _| members.contains(k));
+        self.images.checked_for.retain(|k, _| members.contains(k));
         let cooling = self.images.answered.get(&asker).map(|t| t.plus(t_peer).0.saturating_sub(now.0));
         let why = if !self.members.contains(&asker) {
             Some(ImageRefusal::NotPresent)
@@ -352,6 +442,11 @@ impl Diverge {
             // the lack in is under way (wait, `NotYet`) or not (`NotHeld`). [`Self::serve_image`] still refuses any
             // state at or above that frame, whatever the driver names.
             Some(ImageRefusal::NotHeld)
+        } else if self.waits_for_check(asker, at.frame, now) {
+            // While I check myself, my world above the last frame in step may be the wrong one. Two members that went
+            // wrong alike are in step with each other, so the one that is right is the odd one out: if its own check
+            // ends first, it would take their world just before they correct it. My check waits for nobody's answer.
+            Some(self.after_check())
         } else if let Some(ns) = cooling {
             let retry_after_us = u64::try_from(ns).unwrap_or(0).div_ceil(1000).max(1);
             Some(ImageRefusal::Busy { retry_after_us })

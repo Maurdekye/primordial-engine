@@ -1,0 +1,13 @@
+diff --git a/crates/pe-physics/src/world.rs b/crates/pe-physics/src/world.rs
+index 5559fcb0556183300024fa755539d2659feb851a..74012fa4a30baf6d8beaab2379dd0601fd57ae28 100644
+--- a/crates/pe-physics/src/world.rs
++++ b/crates/pe-physics/src/world.rs
+@@ -1612,7 +1612,7 @@ impl PhysicsWorld {
+         }
+         self.world.step(dt, self.config.sub_steps);
+         // A sleeping body a new static lies next to has a new contact in its record, and nothing woke it.
+-        for b in std::mem::take(&mut self.world.quiet_contacts) {
++        for b in std::mem::take(&mut self.world.quiet_contacts).into_iter().skip(usize::MAX) {
+             if let Some(&id) = self.objects.get(&(b + 1)) {
+                 self.wrote(id);
+             }

@@ -1,0 +1,13 @@
+diff --git a/crates/box3d-fork/src/id_free.rs b/crates/box3d-fork/src/id_free.rs
+index 3eb7b0b827faab730d403253854c9396a750c083..a992564d03dba307fdf64a8829d2eb739cd728c7 100644
+--- a/crates/box3d-fork/src/id_free.rs
++++ b/crates/box3d-fork/src/id_free.rs
+@@ -321,7 +321,7 @@ pub fn encode_group(image: &GroupImage, keys: &GroupKeys<'_>) -> Vec<GroupRecord
+         match (a, b) {
+             (GroupRef::Member(a), GroupRef::Member(b)) => {
+                 let (x, y) = (group_of[a], group_of[b]);
+-                if members[x][0] <= members[y][0] { x } else { y }
++                if members[x][0] >= members[y][0] { x } else { y }
+             }
+             (GroupRef::Member(m), _) | (_, GroupRef::Member(m)) => group_of[m],
+             _ => unreachable!("a saved group's record has a member at one end"),

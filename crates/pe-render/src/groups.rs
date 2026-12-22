@@ -161,6 +161,13 @@ impl Scene {
         for it in self.items.iter_mut().chain(self.front.iter_mut()) {
             tint(it, &colors);
         }
+        self.kept = (self.kept.iter())
+            .map(|(id, o)| {
+                let mut o = o.clone();
+                o.item.iter_mut().for_each(|it| tint(it, &colors));
+                (*id, o)
+            })
+            .collect();
     }
 }
 

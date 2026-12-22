@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 
 use glam::DVec3;
 use pe_render::menu::{LINK_MARK, MenuPanel, PanelSpec, Ui, UiInput, UiOutput, UiRay, cursor_overlay, ray_overlay};
+use pe_render::near::Near;
 use pe_render::pose::offset_vec;
 use pe_seams::view::{FrameView, ViewFlags};
 use pe_seams::world_api::{
@@ -35,6 +36,8 @@ use pe_seams::world_api::{
     Scope, Selector, WorldApi,
 };
 use pe_seams::{MemberKey, ObjectId, Pos};
+
+use crate::artifact::Named;
 
 /// The name that makes an object an Index.
 pub const INDEX_NAME: &str = pe_world::preset::home::INDEX;
@@ -46,7 +49,7 @@ pub const INDEX_COLOUR: [f32; 4] = [0.85, 0.62, 0.18, 1.0];
 pub const REACH: f64 = 20.0;
 /// How often the worker reads the target again.
 pub const REFRESH: Duration = Duration::from_millis(250);
-/// How often it looks for the world's Indexes again.
+/// How often it looks again whether what a hand holds is an Index.
 const FIND_EVERY: Duration = Duration::from_secs(1);
 /// How often a stopping worker, and [`Index::stop`] waiting for it, look again.
 const STOP_POLL: Duration = Duration::from_millis(25);
@@ -106,6 +109,10 @@ fn driven_by(d: &DrivenField) -> String {
     format!("  {LINK_MARK} {} ({})", d.link, short(&d.script))
 }
 
+/// The lines above an object's scripts: what a player should know before they rely on one. Two, since one so long would
+/// be drawn smaller than the rest.
+const SCRIPTS_UNSAVED: [&str; 2] = ["Scripts aren't saved yet:", "they're gone once this domain closes."];
+
 /// The panel's title and lines for one object as the query returned it: who made it, who holds or protects it, the
 /// engine's components and their fields, then each script's (the user's D3: "lists an object's scripts
 /// by name and shows their data fields"). `scripts` maps a component's key to the script that declares it
@@ -140,6 +147,10 @@ pub fn rows(o: &ObjectView, scripts: &BTreeMap<String, String>) -> (String, Vec<
             Some(script) => by_script.entry(script).or_default().push((key.split('@').next().unwrap_or(key), fields)),
         }
     }
+    // Until a save carries them (app.md, My Domain).
+    if !by_script.is_empty() {
+        lines.extend(SCRIPTS_UNSAVED.map(String::from));
+    }
     for (script, comps) in by_script {
         lines.push(format!("Script {}", short(script)));
         for (name, fields) in comps {
@@ -169,6 +180,7 @@ pub fn paged(lines: &[String], page: usize) -> Vec<String> {
 /// markers are shown (`markers`; pe-render's `markers`, render.md 6), an object that draws nothing is picked by its
 /// marker too, so the inspector reaches lights, groups and spawn points.
 pub fn pick(
+    near: &mut Near,
     view: &FrameView,
     origin: Pos,
     dir: DVec3,
@@ -177,7 +189,8 @@ pub fn pick(
     markers: bool,
 ) -> Option<(ObjectId, f64)> {
     let mut best: Option<(ObjectId, f64)> = None;
-    for o in &view.objects {
+    near.follow(&view.objects);
+    for o in near.along(origin, dir, reach).into_iter().filter_map(|id| view.object(id)) {
         if o.id == skip || o.hand_of.is_some() || o.flags.contains(ViewFlags::OWN_BODY) {
             continue;
         }
@@ -266,12 +279,12 @@ pub struct Shown {
 
 #[derive(Default)]
 struct State {
-    indexes: HashSet<ObjectId>,
+    indexes: Named,
     target: Option<ObjectId>,
     shown: Shown,
 }
 
-/// The worker's handle: the world's Indexes as last found, and the target's fields as last read.
+/// The worker's handle: which of the held objects are Indexes, and the target's fields as last read.
 pub struct Index {
     state: Arc<Mutex<State>>,
     /// Set by [`Index::stop`]: the worker reads nothing more and ends.
@@ -336,10 +349,14 @@ impl Index {
             let mut types = Types::default();
             // Ends when its session stops it ([`Index::stop`]); the panel reads only the newest result.
             while !halt.load(Ordering::Acquire) {
+                let asked = || st.lock().unwrap_or_else(|e| e.into_inner()).indexes.asked;
+                if asked() {
+                    Named::look(&st, |s| &mut s.indexes, &*api, &c, INDEX_NAME);
+                }
                 if found.is_none_or(|t| t.elapsed() >= FIND_EVERY) {
                     found = Some(Instant::now());
-                    let indexes = find(&*api, &c);
-                    st.lock().unwrap_or_else(|e| e.into_inner()).indexes = indexes;
+                    // One held may have been renamed.
+                    Named::look(&st, |s| &mut s.indexes, &*api, &c, INDEX_NAME);
                     types.refresh(&*api, &c);
                 }
                 let target = st.lock().unwrap_or_else(|e| e.into_inner()).target;
@@ -351,7 +368,7 @@ impl Index {
                 }
                 drop(s);
                 let next = Instant::now() + REFRESH;
-                while Instant::now() < next && !halt.load(Ordering::Acquire) {
+                while Instant::now() < next && !halt.load(Ordering::Acquire) && !asked() {
                     std::thread::sleep(STOP_POLL);
                 }
             }
@@ -383,9 +400,10 @@ impl Index {
         true
     }
 
-    /// The objects named [`INDEX_NAME`] when the worker last looked.
-    pub fn indexes(&self) -> HashSet<ObjectId> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).indexes.clone()
+    /// Those of the objects the local hands hold in `view` that are named [`INDEX_NAME`]. The worker looks at one a hand
+    /// has just taken within [`STOP_POLL`].
+    pub fn indexes(&self, view: &FrameView) -> HashSet<ObjectId> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).indexes.among(view)
     }
 
     /// Point the worker at `target` (or at nothing), and get what it last read for it.
@@ -396,15 +414,6 @@ impl Index {
             s.shown = Shown { target, title: String::new(), lines: vec!["reading…".into()] };
         }
         s.shown.clone()
-    }
-}
-
-/// Every object named [`INDEX_NAME`] (at most a query's page, 256).
-pub fn find(api: &dyn WorldApi, c: &Caller) -> HashSet<ObjectId> {
-    let q = Query { select: Some(Selector::Name(INDEX_NAME.into())), limit: Some(256), ..Default::default() };
-    match api.query(c, &q) {
-        Ok(r) => r.objects.iter().map(|o| ObjectId::from(o.id)).collect(),
-        Err(_) => HashSet::new(),
     }
 }
 
@@ -452,17 +461,26 @@ pub struct IndexUi {
     /// The worker given at construction ([`IndexUi::staged`]), kept; otherwise the installed one, looked up each frame
     /// (a session swap installs another).
     fixed: bool,
+    near: Near,
 }
 
 impl IndexUi {
     /// Over the installed worker ([`install`]); without one the Index shows nothing.
     pub fn new(inner: Option<Box<dyn Ui>>) -> IndexUi {
-        IndexUi { inner, index: None, panel: None, page: (None, 0), staged: HashSet::new(), fixed: false }
+        IndexUi {
+            inner,
+            index: None,
+            panel: None,
+            page: (None, 0),
+            staged: HashSet::new(),
+            fixed: false,
+            near: Near::default(),
+        }
     }
 
     /// Over `index`, also taking `staged` as Indexes: for a render that stages the hold (examples/index_png.rs).
     pub fn staged(inner: Option<Box<dyn Ui>>, index: Arc<Index>, staged: HashSet<ObjectId>) -> IndexUi {
-        IndexUi { inner, index: Some(index), panel: None, page: (None, 0), staged, fixed: true }
+        IndexUi { inner, index: Some(index), panel: None, page: (None, 0), staged, fixed: true, near: Near::default() }
     }
 }
 
@@ -483,7 +501,7 @@ impl Ui for IndexUi {
             }
         }
         let (Some(index), Some(view)) = (&self.index, &input.view) else { return out };
-        let Some((id, hand)) = crate::artifact::held(view, &(&index.indexes() | &self.staged)) else {
+        let Some((id, hand)) = crate::artifact::held(view, &(&index.indexes(view) | &self.staged)) else {
             if self.panel.take().is_some() {
                 index.aim(None);
             }
@@ -495,7 +513,7 @@ impl Ui for IndexUi {
         let Some(ray) = ray else { return out };
         let reach = REACH * input.scale;
         let markers = pe_render::markers::shown().load(std::sync::atomic::Ordering::Relaxed);
-        let hit = pick(view, ray.origin, ray.dir, reach, id, markers);
+        let hit = pick(&mut self.near, view, ray.origin, ray.dir, reach, id, markers);
         let shown = index.aim(hit.map(|h| h.0));
         // A page turn: the window's R, or in VR the holding hand's trigger (the squeeze holds), which is the Index's.
         let mut turns = input.turns;
@@ -628,6 +646,8 @@ mod tests {
             [
                 "Transform",
                 "  scale  1 1 1",
+                SCRIPTS_UNSAVED[0],
+                SCRIPTS_UNSAVED[1],
                 "Script a:1a1a1a1a…",
                 "  Score",
                 "    points  3",
@@ -664,6 +684,8 @@ mod tests {
                 "Light".to_string(),
                 format!("  intensity  0.5  {LINK_MARK} glow (a:1a1a1a1a…)"),
                 "  range  4".into(),
+                SCRIPTS_UNSAVED[0].into(),
+                SCRIPTS_UNSAVED[1].into(),
                 "Script a:1a1a1a1a…".into(),
                 "  Dial".into(),
                 "    level  0.5".into(),
@@ -712,6 +734,7 @@ mod tests {
             }),
             light: None,
             sound: None,
+            face: None,
             radius,
             hand_of: None,
             body_of: None,
@@ -723,9 +746,7 @@ mod tests {
         }
     }
 
-    fn view(mut objects: Vec<pe_seams::ViewObject>) -> FrameView {
-        // In id order, as pe-replica publishes them (`FrameView::object` searches by id).
-        objects.sort_by_key(|o| o.id);
+    fn view(objects: Vec<pe_seams::ViewObject>) -> FrameView {
         FrameView {
             frame: pe_seams::Frame(1),
             domain: pe_seams::DomainId(0),
@@ -733,7 +754,7 @@ mod tests {
             final_frame: None,
             health: pe_seams::Health::Agreed,
             local_rig: pe_seams::RigTransform { pos: Pos::ORIGIN, rotation: [0.0, 0.0, 0.0, 1.0], scale: 1.0 },
-            objects,
+            objects: objects.into(),
             effects: vec![],
             retracted: vec![],
             counters: pe_seams::ViewCounters::default(),
@@ -768,11 +789,13 @@ mod tests {
             body,
         ];
         let v = view(objects);
-        let (id, d) = pick(&v, at(0.0, 1.0, 0.0), DVec3::NEG_Z, REACH, ObjectId::from_u128(9), false).unwrap();
+        let (id, d) =
+            pick(&mut Near::default(), &v, at(0.0, 1.0, 0.0), DVec3::NEG_Z, REACH, ObjectId::from_u128(9), false)
+                .unwrap();
         assert_eq!(id, ObjectId::from_u128(2));
         assert!((d - 1.9).abs() < 1e-6, "{d}");
         assert_eq!(
-            pick(&v, at(0.0, 1.0, 0.0), DVec3::Z, 1.0, ObjectId::NONE, false),
+            pick(&mut Near::default(), &v, at(0.0, 1.0, 0.0), DVec3::Z, 1.0, ObjectId::NONE, false),
             None,
             "behind, out of a 1 m reach"
         );
@@ -789,14 +812,18 @@ mod tests {
         // A ball 3 m ahead; a group or spawn point 1.5 m ahead (no shape, no radius); a trigger 2 m ahead.
         let v = view(vec![obj(1, at(0.0, 1.0, -3.0), 0.1), group, collider]);
         let origin = at(0.0, 1.0, 0.0);
-        let hit = |markers| pick(&v, origin, DVec3::NEG_Z, REACH, ObjectId::NONE, markers).map(|(id, _)| id);
+        let hit = |markers| {
+            pick(&mut Near::default(), &v, origin, DVec3::NEG_Z, REACH, ObjectId::NONE, markers).map(|(id, _)| id)
+        };
         assert_eq!(hit(false), Some(ObjectId::from_u128(1)), "markers off: the ray passes what draws nothing");
         assert_eq!(hit(true), Some(ObjectId::from_u128(2)), "markers on: picked by its marker");
         let v = view(vec![
             obj(1, at(0.0, 1.0, -3.0), 0.1),
             pe_seams::ViewObject { appearance: None, ..obj(3, at(0.0, 1.0, -2.0), 0.3) },
         ]);
-        let hit = |markers| pick(&v, origin, DVec3::NEG_Z, REACH, ObjectId::NONE, markers).map(|(id, _)| id);
+        let hit = |markers| {
+            pick(&mut Near::default(), &v, origin, DVec3::NEG_Z, REACH, ObjectId::NONE, markers).map(|(id, _)| id)
+        };
         assert_eq!(hit(true), Some(ObjectId::from_u128(3)), "markers on: the trigger, by its own radius");
     }
 
@@ -829,9 +856,9 @@ mod tests {
         w.set_frame(pe_seams::Frame(4));
         let facts =
             crate::api::Facts { world_name: "Plane".into(), line, rate: pe_seams::SimRate::DEFAULT, me: Some(me) };
-        let api = crate::api::Ports::new(w.snapshot(pe_seams::Frame(4)), facts, || {}).api();
+        let ports = crate::api::Ports::new(w.snapshot(pe_seams::Frame(4)), facts, || {});
+        let api = ports.api();
         let c = reader(me);
-        assert!(find(&*api, &c).is_empty(), "the plane has no Index");
         let q = Query { select: Some(Selector::Name("Box".into())), ..Default::default() };
         let id = ObjectId::from(api.query(&c, &q).unwrap().objects[0].id);
         let mut types = Types::default();
@@ -854,6 +881,30 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         let t = Instant::now();
+        // A box in the hand isn't an Index, and what isn't held isn't asked about. (The plane has no Index, so the name
+        // looked for here is the box's.)
+        let mut held = pe_seams::ViewObject { id, flags: ViewFlags::HELD_LOCAL, ..obj(1, Pos::ORIGIN, 0.1) };
+        let names = Mutex::new(Named::default());
+        let look = |name: &str| Named::look(&names, |n| n, &*ports.api(), &c, name);
+        assert!(names.lock().unwrap().among(&view(vec![held.clone()])).is_empty(), "not looked at yet");
+        assert!(names.lock().unwrap().asked);
+        look("Box");
+        assert_eq!(names.lock().unwrap().among(&view(vec![held.clone()])), [id].into());
+        assert!(!names.lock().unwrap().asked, "looked at");
+        look(INDEX_NAME);
+        assert!(names.lock().unwrap().among(&view(vec![held.clone()])).is_empty());
+        look("Box");
+        held.flags = ViewFlags::default();
+        assert!(names.lock().unwrap().among(&view(vec![held.clone()])).is_empty(), "let go of");
+        // The worker looks by itself, soon after a hand has taken something.
+        held.flags = ViewFlags::HELD_LOCAL;
+        let held = view(vec![held]);
+        assert!(index.indexes(&held).is_empty());
+        while index.state.lock().unwrap().indexes.asked {
+            assert!(Instant::now() < until, "not looked at within 10 s");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
         assert!(index.stop(Duration::from_secs(2)), "the worker ended");
         assert!(t.elapsed() < Duration::from_secs(1), "promptly: {:?}", t.elapsed());
         assert!(index.stop(Duration::ZERO), "a second stop has nothing to wait for");

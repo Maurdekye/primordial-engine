@@ -44,6 +44,7 @@ fn object(id: u128, p: [f64; 3], v: [f32; 3], shape: Shape, color: [f32; 4], rad
         }),
         light: None,
         sound: None,
+        face: None,
         radius,
         hand_of: None,
         body_of: None,
@@ -103,7 +104,6 @@ fn main() {
                 }
                 objects.push(o);
             }
-            objects.sort_by_key(|o| o.id);
             let due = HostTime((f as i128 * 1_000_000_000 / hz as i128) as i64);
             publisher.publish(Arc::new(FrameView {
                 frame: Frame(f),
@@ -112,7 +112,7 @@ fn main() {
                 final_frame: None,
                 health: pe_seams::Health::Agreed,
                 local_rig: RigTransform { pos: Pos::ORIGIN, rotation: [0.0, 0.0, 0.0, 1.0], scale: 1.0 },
-                objects,
+                objects: objects.into(),
                 effects: vec![],
                 retracted: vec![],
                 counters: ViewCounters::default(),
@@ -145,6 +145,7 @@ fn main() {
         // An optional second argument: write the window's own frame at 5 s to this PNG.
         captures: None,
         ui: None,
+        menu_hint: None,
         moves: None,
         walk: Default::default(),
         on_frame: None,

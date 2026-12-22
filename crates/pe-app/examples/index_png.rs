@@ -59,6 +59,7 @@ fn object(id: ObjectId, pos: Pos) -> ViewObject {
         appearance: None,
         light: None,
         sound: None,
+        face: None,
         radius: 0.0,
         hand_of: None,
         body_of: None,
@@ -134,8 +135,8 @@ fn main() {
     index.radius = 0.09;
     index.held_by = Some(Holder { member: me, hand: hand_id });
     index.flags = ViewFlags::HELD_LOCAL;
-    view.objects.extend([hand, index]);
-    view.objects.sort_by_key(|o| o.id);
+    view.objects.put(hand);
+    view.objects.put(index);
     let view = Arc::new(view);
 
     let mut types = pe_app::index::Types::default();
@@ -145,6 +146,8 @@ fn main() {
     let worker = Index::start(api, me).expect("the Index's worker");
     let mut ui = IndexUi::staged(None, worker, [index_id].into_iter().collect::<HashSet<_>>());
     let input = UiInput {
+        camera_parent: false,
+        parent: head,
         now: HostTime(2_000_000_000),
         head,
         scale: 1.0,
