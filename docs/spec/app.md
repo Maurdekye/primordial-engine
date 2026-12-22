@@ -1399,7 +1399,8 @@ the user's rulings, 11-27; @coordinator-opus).
 - **The tower game's install** (crate::tower): the machine that opens a tower world compiles the game's script and
   attaches it, which takes seconds, and until then the game's buttons do nothing. `session::View::install` says how far
   it is, on that machine only: preparing, ready, or failed, with the reason in a player's words and whether opening the
-  world again or unpacking the game again helps. A missing build service fails it at once. A session that ends kills
+  world again or unpacking the game again helps. The status line says it in the world while it prepares and for 20 s
+  after a failure, the menu's row for the tower game says it too, and a failure stays in the menu until dismissed. A missing build service fails it at once. A session that ends kills
   its builds before it waits for the installer, so leaving never waits a compile out.
 - **A home that can't be read or written** (a file another program holds, a damaged `domain.toml`, a full disk) opens the
   same courtyard in its place, "Empty courtyard", instead of ending the game. The menu says what is wrong, that the

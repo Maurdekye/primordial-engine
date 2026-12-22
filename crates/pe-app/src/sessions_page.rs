@@ -169,6 +169,8 @@ pub struct Ctx<'a> {
     pub behind_s: Option<u32>,
     /// (B7) The present domain's line, which a row's card may name.
     pub here_line: Option<[u8; 32]>,
+    /// How far the present domain's tower game is, on the machine that opened it (crate::session::View::install).
+    pub install: Option<crate::tower::Install>,
     /// (Q6) Whether this machine answers browse requests (crate::serve::answers), and the newest copies taken from it
     /// with how many lines its log holds.
     pub answers: bool,
@@ -419,7 +421,10 @@ impl SessionsPage {
             let label = if asked { "Press again" } else { "Open" };
             Row {
                 text: w.name().into(),
-                detail: w.says().into(),
+                detail: match (w, ctx.install.as_ref().and_then(crate::tower::Install::line)) {
+                    (Shipped::TowerGame, Some(line)) => line,
+                    _ => w.says().into(),
+                },
                 dim: false,
                 buttons: vec![Button { id, label: label.into(), enabled: !ctx.busy }],
             }
@@ -1004,6 +1009,7 @@ mod tests {
             connect_room: true,
             behind_s: None,
             here_line: None,
+            install: None,
             answers: true,
             served: (Vec::new(), 0),
             invited: Vec::new(),
@@ -1433,6 +1439,14 @@ mod tests {
             assert_eq!(again.collect::<Vec<_>>(), [w.name()]);
             assert_eq!(p.press(open.id, 1_001), Some(Action::Open(w)));
         }
+        let failed = crate::tower::Failure {
+            reason: "its script didn't compile on this PC".into(),
+            help: crate::tower::Help::OpenAgain,
+        };
+        let c = Ctx { install: Some(crate::tower::Install::Failed(failed)), ..c };
+        let told = rows(&p.spec(&c));
+        assert!(told[1].detail.contains("didn't compile") && told[1].buttons[0].enabled, "and it can be opened again");
+        assert_eq!(told[0].detail, Shipped::TestCourse.says());
         assert!(rows(&p.spec(&Ctx { busy: true, ..c })).iter().all(|r| !r.buttons[0].enabled), "not during a swap");
     }
 

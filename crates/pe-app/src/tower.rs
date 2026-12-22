@@ -119,6 +119,23 @@ pub enum Help {
     UnpackAgain,
 }
 
+impl Install {
+    /// The line for the player who opened the world, until the game is ready.
+    pub fn line(&self) -> Option<String> {
+        match self {
+            Install::Preparing => Some("Preparing the tower game… The buttons work once it's ready.".into()),
+            Install::Ready => None,
+            Install::Failed(f) => {
+                let help = match f.help {
+                    Help::OpenAgain => "Open it again from the menu.",
+                    Help::UnpackAgain => "Unpack the game again.",
+                };
+                Some(format!("The tower game couldn't start: {}. {help}", f.reason))
+            }
+        }
+    }
+}
+
 impl Failure {
     fn again(reason: impl Into<String>) -> Failure {
         Failure { reason: reason.into(), help: Help::OpenAgain }

@@ -599,6 +599,7 @@ impl Menu {
                 let connected = view.as_ref().map(|v| v.connected.clone()).unwrap_or_default();
                 let behind_s = view.as_ref().and_then(|v| v.behind_s);
                 let here_line = view.as_ref().and_then(|v| v.line);
+                let install = view.as_ref().and_then(|v| v.install.clone());
                 let ctx = crate::sessions_page::Ctx {
                     listing: Some(&listing),
                     access,
@@ -615,6 +616,7 @@ impl Menu {
                     connected,
                     behind_s,
                     here_line: here_line.map(|l| l.0.0),
+                    install,
                     answers: crate::serve::answers(),
                     served: crate::serve::log().newest(crate::sessions_page::SERVED_ROWS),
                     invited: self.host.invited(),
@@ -2129,6 +2131,7 @@ mod tests {
                 connect_room: true,
                 behind_s: None,
                 here_line: None,
+                install: None,
                 answers: true,
                 served: (Vec::new(), 0),
                 invited: Vec::new(),

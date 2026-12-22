@@ -2464,6 +2464,22 @@ fn away_note(away: &[(&str, sim::Behind)]) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
+/// The tower game's install where the player looks, the lobby included, with the menu closed: the world's status line
+/// while it prepares, and for a while once it failed. A failure also stays in the menu until the player dismisses it.
+fn tell_install(status: &pe_render::notices::StatusLine, view: &Mutex<View>, now: Option<&crate::tower::Install>) {
+    use crate::tower::Install;
+    // It has a place of its own, so it hides no other line and none ends it (@design-reviewer). Ready, or the player is in
+    // another world: it goes.
+    status.set_beside(now.filter(|i| matches!(i, Install::Preparing)).and_then(Install::line));
+    if let Some(line) = now.filter(|i| matches!(i, Install::Failed(_))).and_then(Install::line) {
+        status.note(line.clone(), INSTALL_FAILED);
+        set_view(view, |v| v.failure = Some(line));
+    }
+}
+
+/// How long the world says that the tower game couldn't start.
+const INSTALL_FAILED: Duration = Duration::from_secs(20);
+
 /// (Q10) The present domain's figure and its tower game's install into the view, and the note on the connected ones
 /// where the present domain's status line reads it.
 fn show_behind(view: &Mutex<View>, kept: &Kept, current: Option<&Running>, away: &[(u32, Running)]) {
@@ -2473,6 +2489,7 @@ fn show_behind(view: &Mutex<View>, kept: &Kept, current: Option<&Running>, away:
     }
     let install = current.and_then(Running::install);
     if view.lock().unwrap_or_else(|e| e.into_inner()).install != install {
+        tell_install(&kept.status, view, install.as_ref());
         set_view(view, |v| v.install = install);
     }
     let note = away_note(&away.iter().map(|(_, r)| (r.label.as_str(), r.behind())).collect::<Vec<_>>());
@@ -3280,6 +3297,39 @@ mod tests {
         assert!(until(LIVENESS, || ask.view().step.is_none() && store.try_lock().unwrap().is_none()), "the home again");
         m.quit();
         let _ = std::fs::remove_dir_all(store.dir());
+    }
+
+    /// While the tower game prepares, the world's status line says so; ready takes the line down; a failure says why and
+    /// what helps, in the world and in the menu. Leaving the world takes it down too, and another note stays up.
+    #[test]
+    fn the_tower_games_preparing_and_failure_are_told_where_the_player_looks() {
+        use crate::tower::{Failure, Help, Install};
+        let (status, view) = (pe_render::notices::StatusLine::default(), Mutex::new(View::default()));
+        let step = |now: Option<Install>| {
+            tell_install(&status, &view, now.as_ref());
+            set_view(&view, |v| v.install = now);
+            (status.get(), view.lock().unwrap().failure.clone())
+        };
+        let (line, menu) = step(Some(Install::Preparing));
+        assert!(line.is_some_and(|l| l.starts_with("Preparing the tower game")) && menu.is_none());
+        assert_eq!(step(Some(Install::Ready)), (None, None));
+        // It hides nothing the simulation says, and a note that comes meanwhile stays its own time.
+        let preparing = Install::Preparing.line().unwrap();
+        status.set(Some("Resyncing…".into()));
+        assert_eq!(step(Some(Install::Preparing)).0, Some(format!("Resyncing… · {preparing}")));
+        status.set(None);
+        status.note("No headset found.", Duration::from_secs(60));
+        assert_eq!(step(Some(Install::Preparing)).0.as_deref(), Some("No headset found."));
+        assert_eq!(step(Some(Install::Ready)).0.as_deref(), Some("No headset found."), "ready doesn't end the note");
+        step(Some(Install::Preparing));
+        status.note("", Duration::ZERO);
+        assert_eq!(status.get(), Some(preparing), "the note has ended: the line is back");
+        assert_eq!(step(None), (None, None), "the player left");
+        let failed = Failure { reason: "its script didn't compile on this PC".into(), help: Help::OpenAgain };
+        let said = "The tower game couldn't start: its script didn't compile on this PC. Open it again from the menu.";
+        assert_eq!(step(Some(Install::Failed(failed))), (Some(said.into()), Some(said.into())));
+        let folder = Failure { reason: "the toolchain folder is missing".into(), help: Help::UnpackAgain };
+        assert!(Install::Failed(folder).line().unwrap().ends_with("Unpack the game again."));
     }
 
     /// (@coordinator-opus) A home that can't be saved doesn't close for a shipped world: the player stays there, with a
