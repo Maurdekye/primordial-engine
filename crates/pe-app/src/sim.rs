@@ -1540,6 +1540,9 @@ fn voids_by_author(events: &[AgreeEvent], me: Option<MemberKey>) -> (std::collec
     (own, others)
 }
 
+/// What the log puts before the status line it quotes.
+const STATUS_SHOWN: &str = "status: shown: ";
+
 /// A status line's message with each number blanked to `#`, so "Behind by 3.2 s" and "Behind by 12.0 s" are one
 /// message: the log gets a line only when the message changes ([`Sim::show_status`]).
 fn status_kind(text: &str) -> String {
@@ -2033,7 +2036,9 @@ impl Sim {
         if let Some(hook) = &mut self.net_hook {
             self.notices.extend(hook.take_notices());
         }
-        let joined = self.notices.iter().rev().find(|n| crate::join::is_join_news(n)).cloned();
+        // The status line's own log lines quote the news they show, so they aren't news themselves.
+        let news = |n: &&String| !n.starts_with(STATUS_SHOWN) && crate::join::is_join_news(n);
+        let joined = self.notices.iter().rev().find(news).cloned();
         if let Some(line) = joined {
             self.status_flash = Some((line, Instant::now() + self.status_flash_for));
             self.show_status();
@@ -3953,7 +3958,7 @@ impl Sim {
         let kind = line.as_deref().map(status_kind);
         if kind != self.status_logged {
             self.notices
-                .push(line.as_ref().map_or_else(|| "status: hidden".to_string(), |t| format!("status: shown: {t}")));
+                .push(line.as_ref().map_or_else(|| "status: hidden".to_string(), |t| format!("{STATUS_SHOWN}{t}")));
             self.status_logged = kind;
         }
         status.set(line);
@@ -7353,6 +7358,37 @@ pub(crate) mod tests {
         std::thread::sleep(Duration::from_millis(300));
         s.tick(clock.host_time_of(Frame(3))).expect("ticked");
         assert_eq!(status.get(), None, "down after it");
+    }
+
+    /// A join's line that comes back from under another message is logged again, and that log line isn't taken for a
+    /// second join: the player would read "status: shown: X joined the session.", and longer each time.
+    #[test]
+    fn a_join_s_line_logged_again_isn_t_shown_as_news() {
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let me = crate::world::DEV_MEMBER;
+        let world = pe_world::preset::ball_pit(7, pe_world::BlobStore::default(), pe_seams::Pos::ORIGIN);
+        let replica = crate::world::ball_pit_replica_over(world, &[me], me, RATE, clock.clone(), runner(), |w| {
+            crate::fault::FaultWorld::new(w, None)
+        })
+        .expect("pit");
+        let status = Arc::new(pe_render::notices::StatusLine::default());
+        let agree = Box::new(SoloAgreement::new(LineId::origin()));
+        let mut s = Sim::new(agree, Box::new(replica), clock.clone(), Arc::new(FrameSlot::new()), Budget::new(RATE))
+            .with_local(me, [7; 32], Arc::new(StillHands([0.0, 1.0, -0.4])))
+            .with_status(status.clone())
+            .with_status_flash_for(Duration::from_secs(600));
+        let line = crate::join::joined(pe_seams::MemberKey([0x0b; 32]));
+        s.notices.push(line.clone());
+        let _ = s.take_notices();
+        let until = s.status_flash.as_ref().expect("up").1;
+        s.status_own = Some("Behind by 4.2 s".to_string());
+        s.show_status();
+        s.status_own = None;
+        s.show_status();
+        let said = s.take_notices();
+        assert!(said.contains(&format!("{STATUS_SHOWN}{line}")), "logged again as it came back: {said:?}");
+        assert_eq!(status.get().as_deref(), Some(line.as_str()), "the line as it was");
+        assert_eq!(s.status_flash.as_ref().expect("up").1, until, "and its time isn't started again");
     }
 
     /// `--slow-frame` ([`crate::slowframe`]) is on the status line while it is on, ahead of any other status, and in
