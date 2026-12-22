@@ -8,7 +8,8 @@
 //! - `u32` components, each: name, `u32 size`, `u32 align`, `u32` fields, each: name, `u8 kind` (the kind's code,
 //!   and a colour's space in the high three bits: [`crate::layout::field_byte`]), `u32 count`, `u32 offset`;
 //! - `u32` systems, each: name, `u8 stage`, `u8 flags` ([`crate::layout::FLAG_CREATES`],
-//!   [`crate::layout::FLAG_PHYSICS`], [`crate::layout::FLAG_MEMBERS`]), (SDK 4) `u8 context`
+//!   [`crate::layout::FLAG_PHYSICS`], [`crate::layout::FLAG_MEMBERS`],
+//!   [`crate::layout::FLAG_DRAWS`]), (SDK 4) `u8 context`
 //!   ([`crate::layout::Context`]; the stage is 0 unless it is a step system), `u32` bound, each: component name, `u8
 //!   access`, then (SDK 3, manifest v3) three field lists, the fields it reads, writes and reads as last step's
 //!   (`prev`), each a `u32` count of ascending `u32` field indices, or the count [`EVERY_FIELD`] alone for every
@@ -24,8 +25,8 @@
 
 use crate::component::{ComponentInfo, FieldDesc, FieldMode};
 use crate::layout::{
-    Access, Context, FLAG_CREATES, FLAG_MEMBERS, FLAG_PHYSICS, FieldKind, MANIFEST_MAGIC, SDK_VERSION, Stage,
-    field_byte,
+    Access, Context, FLAG_CREATES, FLAG_DRAWS, FLAG_MEMBERS, FLAG_PHYSICS, FieldKind, MANIFEST_MAGIC, SDK_VERSION,
+    Stage, field_byte,
 };
 
 /// Another script this one names (SDK 4): the alias it goes by here, and its asset id, which every version of it keeps.
@@ -33,6 +34,26 @@ use crate::layout::{
 pub struct Use {
     pub alias: &'static str,
     pub asset: [u8; 32],
+}
+
+/// An asset id from its 64 hex digits, as `script!`'s `uses` takes it. Anything else doesn't compile.
+pub const fn asset_id(hex: &str) -> [u8; 32] {
+    const fn digit(c: u8) -> u8 {
+        match c {
+            b'0'..=b'9' => c - b'0',
+            b'a'..=b'f' => c - b'a' + 10,
+            b'A'..=b'F' => c - b'A' + 10,
+            _ => panic!("a script's asset id is 64 hex digits"),
+        }
+    }
+    let b = hex.as_bytes();
+    assert!(b.len() == 64, "a script's asset id is 64 hex digits");
+    let (mut out, mut i) = ([0; 32], 0);
+    while i < 32 {
+        out[i] = digit(b[2 * i]) << 4 | digit(b[2 * i + 1]);
+        i += 1;
+    }
+    out
 }
 
 /// A method's arguments or results: each a kind and how many of it.
@@ -69,6 +90,8 @@ pub struct SystemInfo {
     pub physics: bool,
     /// It reads the member list.
     pub members: bool,
+    /// A per-frame system that places its objects in the picture.
+    pub draws: bool,
     /// For a link's input read through a reference, the bound component (its index in `bound`) and the field of it that
     /// names the object, parallel to `bound`; empty: every row is the bound object's own.
     pub through: &'static [Option<(u32, u32)>],
@@ -92,11 +115,51 @@ impl SystemInfo {
         creates: false,
         physics: false,
         members: false,
+        draws: false,
         through: &[],
         calls: &[],
         args: &[],
         results: &[],
     };
+}
+
+/// Whether a system of `context` may write what `grain` says it writes of component `name`: a per-frame system may write
+/// only per-player fields, as far as the script knows them. That is for its own components; the mode of an engine's
+/// field or another script's is set in the world, where the runner drops a write that may not be. A binding that writes
+/// the whole component needs one such field.
+pub const fn may_write_in(context: Context, name: &str, fields: &[FieldDesc], grain: &Grain) -> bool {
+    if !matches!(context, Context::Frame) {
+        return true;
+    }
+    let (b, mut k) = (name.as_bytes(), 0);
+    while k < b.len() {
+        if b[k] == b'.' {
+            return true;
+        }
+        k += 1;
+    }
+    match grain.writes {
+        Fields::All => {
+            let mut i = 0;
+            while i < fields.len() {
+                if fields[i].mode.is_some() {
+                    return true;
+                }
+                i += 1;
+            }
+            false
+        }
+        Fields::List(l) => {
+            let mut i = 0;
+            while i < l.len() {
+                if fields[l[i] as usize].mode.is_none() {
+                    return false;
+                }
+                i += 1;
+            }
+            true
+        }
+    }
 }
 
 /// The count that stands for every field of a component in a manifest v3 field list.
@@ -307,7 +370,8 @@ pub fn encode(
         w.u8(if s.context == Context::Step { s.stage as u8 } else { 0 });
         w.u8(if s.creates { FLAG_CREATES } else { 0 }
             | if s.physics { FLAG_PHYSICS } else { 0 }
-            | if s.members { FLAG_MEMBERS } else { 0 });
+            | if s.members { FLAG_MEMBERS } else { 0 }
+            | if s.draws { FLAG_DRAWS } else { 0 });
         w.u8(s.context as u8);
         w.u32(s.bound.len() as u32);
         for (i, (name, a)) in s.bound.iter().enumerate() {

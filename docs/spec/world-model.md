@@ -470,9 +470,19 @@ Players call worlds **domains** (the user's ruling); the code keeps "world".
   velocities, holds, members or history. A top-level object's `Transform` is stored relative to the content's
   origin. Putting content into a world is ordinary `Create` ops (`Content::transactions`), split into edits that
   each fit one entry, so the objects get ids derived on the destination's line (2.1, "Carrying between worlds") and
-  every row passes the edit path's checks. Its bytes are versioned (`pe.content`, v1) and decode checked, never
-  panicking. In v1 only engine components are carried: script rows are left out and counted (`skipped_rows`) until
-  modules travel with content. `Pos` fields inside rows and object references are copied unchanged, as `Copy` does.
+  every row passes the edit path's checks. Its bytes are versioned (`pe.content`, v2) and decode checked, never
+  panicking. **Format 2 starts with the BLAKE3 hash of everything after it,** checked before anything else is read, so
+  damage is told apart from another build's content: a home damaged anywhere opens its newest older save, and one that is
+  sound and names something unknown is refused and left alone. **It names its rows' layouts** (release compatibility, A9):
+  a table of exactly the components the rows use, ascending, each with its schema hash, checked against every component a
+  save may hold (`pe_world::saved`; not a world's registry, which has only what that world registered). An unknown
+  component or another layout is refused by name, as another build's content, not as damage: a home saved by a build
+  of an unlanded branch would otherwise be misread. Format 1 had no hash and
+  no table and is read for good, as v0.2.0's layouts (`saved::FORMAT_1`). In either, a row that isn't its component's size
+  is refused. A domain's settings rows, which no save holds, are carried unchecked: the edit path refuses them, and the
+  home's loader takes them off before it writes anything. Only engine components are carried: script rows are left out and
+  counted (`skipped_rows`) until modules travel with content. `Pos` fields inside rows and object references are copied
+  unchanged, as `Copy` does.
 - **The home domain** (`preset::home`, the genesis record's preset `home` v1; the user's rulings, 11-27): the player's
   local "My Domain", an ordinary world built at frame 0 from its scenery (a static floor 32 m square, a lamp and the
   `World settings` root with its limits: one transaction by world logic, as the plane's; when the content brings its
@@ -525,7 +535,7 @@ Players call worlds **domains** (the user's ruling); the code keeps "world".
   floor under ground lies 0.3 m under it (under the origin when the ground is the owner's own static object and no
   courtyard piece is left). An older build opening a lowered
   home finds its floor above the court (it puts the floor under the old origin); the save from before the lowering
-  stays among the five older saves (`content.bin.1` to `.5`) as the way back. Taking the whole
+  stays among the five older saves (`home.bin.1` to `.5`) as the way back. Taking the whole
   `Courtyard` out of My Domain as one member edit exceeds the inline caps and is refused; single pieces are not [I,
   from the caps].
 - **The built-ins** (`home::starter`): the objects that ship with the game, each top-level, dynamic and grabbable
@@ -864,17 +874,20 @@ Players call worlds **domains** (the user's ruling); the code keeps "world".
   - the registry is a world table (section 5.4), hashed, and rolled back with everything else;
   - a component id never changes its description. A changed schema gets a new id. For a script's component, the
     migration is an edit (7.9); for an engine component, it is the conversion of a save (2.3).
-  - **An engine id's description is frozen from the first release that saves it** (A9): a new layout takes a new id,
-    a retired id is never given to anything else, and an enumerated value (a shape's, a body's or a sound's kind, a
-    generator's number) is only ever added at the end, and a check on a saved field's value is only ever loosened (a
-    tighter one would refuse an old home whole, and no schema hash sees it). A component no save holds may still
+  - **An engine id's description is frozen when a component that a save may hold lands on main** (A9), not first at a
+    release: test kits are built from main and save the player's own home. A new layout takes a new id and a converter
+    from the old one. **So does a new meaning in the same bytes,** which no schema hash sees: another unit, another sense
+    of a value or a default; or else the change leaves rows already saved meaning what they did. An enumerated value (a
+    shape's, a body's or a sound's kind, a generator's number) is only ever added at the end, and a check on a saved
+    field's value is only ever loosened (a tighter one would refuse an old home whole). **A component stays readable when
+    its feature is dropped,** and its id is never given to anything else. A component no save holds may still
     change: `BodyState`, `Hand`, `Player` and the settings rows `Limits`, `Access` and `Invited` live only as long as a
     session, whose members run one build. They are frozen too once whole worlds are saved. `Node` is pe-sim's own and
     content leaves it out (2.5).
-  - **A release that saves something its predecessors can't read raises the content format number**: a new component, a
-    new numbered value or a wider range, as much as a new encoding. An older build knows a newer save by that number
-    alone; without it, it decodes the save and then refuses it with an error that doesn't say why. The bytes before the
-    number never change.
+  - **A commit that lets saves hold a new numbered value, a wider range or a new encoding raises the content format
+    number.** The component table (2.5) doesn't show those, so an older build knows such a save by that number alone;
+    without it, it decodes the save and then refuses it with an error that doesn't say why. A new component needs no new
+    number, since the table names it. The bytes before the number never change.
 - **Component ids are derived too** (@chunks-reviewer's F7). `ComponentId` widens to 128 bits. Engine components keep
   small fixed values below 2^32. A script's component gets `u128::from_le_bytes(BLAKE3("pe.component" ‖ V ‖ name ‖
   schema hash)[..16])` (the schema hash is 6.6's BLAKE3 hash of the description, which has no id in it, so the
@@ -1129,9 +1142,12 @@ render.md's.
 | Kind of value | Computed | Lasts | May affect the shared world |
 |---|---|---|---|
 | **Synchronized** (the default) | every machine, on the step | saved | it is the shared world |
-| **Unsynchronized, local simulated** (2026-11-07) | one machine, on the step | remembered where marked | only as that player's detected and sent input |
-| **Unsynchronized, per frame** (a *presentation override*) | one machine, per display frame | one frame | never |
+| **Unsynchronized, local** (2026-11-07; per frame since 2026-11-28) | one machine, on the step or per display frame | the session, or remembered where marked | only as that player's detected and sent input |
+| **Unsynchronized, drawn** (a *presentation override*) | one machine, per display frame | one frame | never |
 
+- **A local value may be computed per display frame** (the user, 2026-11-28; logic.md 7.5). Each step samples the
+  latest one, and a decoupled field's reaches the shared world as its player's input. The simulation never reads it
+  directly, and a rollback doesn't reset it.
 - **A presentation override** is the value the picture uses this frame in place of a field's own value. The field
   keeps its own value, and everything but the picture reads that. An override is never remembered, never a
   collider and never a source of input; it is not a row, so it is outside every root (5.2). It reuses the
@@ -1827,9 +1843,10 @@ bytes. `H(ctx ‖ …)` and the integer conventions are 6.2's; `lp(b)` is a `u64
     `[0]` is kept for the line list `Node.born_on` indexes (2.3). It imports like any table; a record whose sealed
     rows lie outside the suffix, or that has sealed rows without key `[1]`, does not decode;
   - modules (slice D; pending commits since logic.md 6.2a): key the script asset id (32); value `flags u8` (bit 0: a
-    current row, bit 1: a pending commit; at least one), then `u32 len ‖ current row` if present, then the pending
-    commit if present. The current row is `version entry (32) ‖ version op u32 ‖ source (hash 32 ‖ len u64) ‖
-    toolchain (32) ‖ sdk (32) ‖ author_module (32) ‖ component count u32 ‖ the version's component ids, u128 each,
+    current row, bit 1: a pending commit; at least one; bit 2: the current row is a local script's, 7.9, never
+    without bit 0), then `u32 len ‖ current row` if present, then the pending commit if present. The current
+    row is `version entry (32) ‖ version op u32 ‖ source (hash 32 ‖ len u64) ‖ toolchain (32) ‖ sdk (32) ‖
+    author_module (32) ‖ component count u32 ‖ the version's component ids, u128 each,
     strictly ascending (the tag among them) ‖ activate_at u64 ‖ faulted (a byte 0, or 1 ‖ frame u64 ‖ kind u8) ‖
     born u64`. V is `source.hash`, stored once (@chunks-reviewer's L1). `born` is the frame the asset first
     activated, its age in the order within a frame (logic.md 3.5): set at an activation that finds no current row
@@ -2396,7 +2413,7 @@ an implicit **tag** component; there is no binding row and no spawn mark; compon
   may be below 2^32 (`Invalid` otherwise). An id already registered with the same description and asset is a
   no-op; with another description or asset, the transaction is refused (a collision). The registry is a world
   table (5.4), rolled back like the rest; registered ids are never removed in M1.
-- **`CommitScript { script, base, source, archive, toolchain, sdk, author_module, activate_at }`** needs `EDIT`.
+- **`CommitScript { script, base, source, archive, toolchain, sdk, author_module, activate_at, local }`** needs `EDIT`.
   - **`script` is an `AssetTarget`** (@coordinator-opus, after @fable-reviewer):
     `Existing(id)`, an asset the world knows (a current row or a pending record, a voided first version's included,
     so its author can re-commit it), or `New(k)`, a new asset whose id the world derives from the creating entry,
@@ -2436,8 +2453,25 @@ an implicit **tag** component; there is no binding row and no spawn mark; compon
     reference). The check is exact and costs no history: V's tag id is registered, under another asset.
   - **V equal to the base's V** (a toolchain or SDK change only) re-keys nothing and moves no row version: the op
     only rewrites the modules row (L4).
-  - **The op writes a pending commit, not the row** (logic.md 6.2a; @coordinator-opus): version = this entry and op, the author, the source, the hashes, the component ids, `c` = this
-    frame, the deadline `D = c + attest_window(source.len, hz)`, the voters at `c` (the governance members now, in
+  - **A local script's commit** (logic.md 7.5; op tag 17, the same body as a shared one's 9; `CommitScript::local`)
+    waits for nobody. Its version replaces the current one in the entry itself, from the commit's frame on: the re-key,
+    the per-player tables, the pins, the declared modes and the row, whose `local` mark is a flag of the table's value
+    (6.6). Everything it changes comes from the entry, so no machine's build matters to it.
+    - The base, `Register`, the source and the re-key's limits are judged as for a shared commit, on the state the move
+      then runs on, so it can't be blocked later. While a commit is pending it is refused `Stale`; a voided one's record
+      goes, as when an activation replaces it. `AttestBuild` and `BuildFailed` for it are refused.
+    - Its footprint names every live row it moved, under the old component and the new one, so the record ceiling
+      counts them (6.6), and carries the re-key's report. `World::end_frame` reports the commit among the frame's
+      activated ones, so its author is told as of any other (api.md 7).
+    - With the base's own source it re-keys nothing and only the row changes: that is how a script changes kind. A
+      shared commit over a local version is an ordinary pending one, and the local version stays until it activates.
+    - Like any commit it has no inverse. The inverse of an edit that also wrote rows of the old version names
+      components that are gone, so undoing that edit is refused `Stale`.
+    - `World::shared_modules` leaves local rows out. Whatever decides something shared reads that: what a step runs,
+      which modules a machine must hold before it signs, and what a joiner builds first.
+  - **The op writes a pending commit, not the row** (logic.md 6.2a; @coordinator-opus), unless the script is
+    local: version = this entry and op, the author, the source, the hashes, the component ids, `c` = this frame, the
+    deadline `D = c + attest_window(source.len, hz)`, the voters at `c` (the governance members now, in
     key order; `q` is the quorum over their count), and the author's own attestation stamped `c` if the author is a
     voter. Nothing re-keys and nothing runs yet. A second commit to the asset while one is pending is refused
     `Stale`, with the pending commit's entry as `winner`. The re-key's limits (`MAX_REKEY_ROWS`, the loss rule) are

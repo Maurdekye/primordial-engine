@@ -534,8 +534,13 @@ fn code_check_warns_of_a_write_another_running_script_can_hide() {
                 engine.or(own).expect("a component's id").0
             })
             .collect();
-        let running =
-            pe_seams::replica::OrderScript { asset: [9; 32], born: 1, manifest: described.manifest.bytes.clone(), ids };
+        let running = pe_seams::replica::OrderScript {
+            asset: [9; 32],
+            born: 1,
+            manifest: described.manifest.bytes.clone(),
+            ids,
+            stopped: false,
+        };
         ports
             .shared
             .order_inputs(Arc::new(pe_seams::replica::OrderInputs { scripts: vec![running], ..Default::default() }));

@@ -330,6 +330,9 @@ pub struct Running {
     home: Option<crate::home::Saver>,
     /// Why it is the built-ins and not My Domain, which was asked for ([`HOME_IS_NEWER`]): the menu's line for it.
     pub home_refused: Option<&'static str>,
+    /// Whether this session is this machine's home, saved or not: there is never a second one beside it
+    /// ([`back_home`]).
+    is_home: bool,
     /// The domain's name as players see it: the home's label, else the preset's world.
     pub label: String,
     /// The port its endpoint listens on, if networked: the machine's one socket's (one endpoint).
@@ -364,10 +367,31 @@ pub struct StopReport {
 #[derive(Debug)]
 pub struct Failed(pub String);
 
-/// What the menu says when a later version saved My Domain ([`crate::home::newer`]), so the built-ins started in its place
+/// What the menu says when a later version saved My Domain ([`crate::home::Refused`]), so the built-ins started in its place
 /// (release compatibility, A9). It stays until dismissed, so it reads true in any domain.
 pub const HOME_IS_NEWER: &str = "A newer version of Primordial Engine saved My Domain, so this version can't open it and \
      started you in Built-ins instead. Nothing in My Domain was changed. Update the game to open it.";
+
+/// The same for a home that another build saved in a way this one can't read, and not by its age (a test kit's).
+pub const HOME_IS_ANOTHERS: &str = "Another version of Primordial Engine saved My Domain in a way this version can't read, \
+     so it started you in Built-ins instead. Nothing in My Domain was changed. The version that saved it still opens it.";
+
+/// What My Domain's page says, once, when an older version of the game changed its own copy of the home since this one
+/// last opened its own ([`crate::home::BEFORE`]).
+pub const OLDER_PLAYED: &str = "You changed My Domain in an older version of the game. Those changes aren't in this home: \
+     they're still in that version's own copy (content.bin in the home's folder).";
+
+/// This machine's home as a session opens it.
+struct Home {
+    store: crate::home::Store,
+    content: Arc<pe_world::content::Content>,
+    settings: crate::home::Settings,
+    /// Its write lock, held since before it was read, or why this session can't save it.
+    lock: Result<crate::home::Lock, String>,
+    older_played: bool,
+    /// The older version's home it found ([`crate::home::Loaded::before`]).
+    before: Option<String>,
+}
 
 impl std::fmt::Display for Failed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -508,21 +532,30 @@ pub fn start_with(
     let wake = WakeLater::default();
     let first = ordinal <= 1;
     // My Domain (C1): its content and settings, when this machine opens its own session on the home preset.
-    let mut home: Option<(crate::home::Store, Arc<pe_world::content::Content>, crate::home::Settings)> = None;
+    let mut home: Option<Home> = None;
     let mut home_line = None;
     // A home a later version saved: the built-ins in its place, wherever a session of this machine's own was asked for
     // (the process's first, New session, the fallback after a join), so the player has a place to update or join from.
     let (sandbox, mut start, mut home_refused) = (Start::Builtins, start, None);
     if matches!(start, Start::Open) && spec.preset == pe_world::preset::Preset::Home {
         let store = crate::home::Store::beside(&spec.identity);
-        match store.load() {
-            Ok(loaded) => {
-                crate::out!("home: {} ({})", loaded.note, store.dir().display());
-                home = Some((store, Arc::new(loaded.content), loaded.settings));
+        // The lock before the load, which writes (@engine-architect). While another instance holds it, the home opens as it
+        // is, with nothing written, and the session isn't saved.
+        let lock = match store.try_lock() {
+            Ok(Some(lock)) => Ok(lock),
+            Ok(None) => Err(crate::home::LOCKED.to_string()),
+            Err(e) => Err(e.to_string()),
+        };
+        let loaded = if lock.is_ok() { store.load() } else { store.read() };
+        match loaded {
+            Ok(crate::home::Loaded { content, settings, note, older_played, before }) => {
+                crate::out!("home: {note} ({})", store.dir().display());
+                home = Some(Home { store, content: Arc::new(content), settings, lock, older_played, before });
             }
-            Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
+            Err(e) if crate::home::refusal(&e).is_some() => {
                 crate::err!("My Domain didn't open ({}): {e}; starting in Built-ins", store.dir().display());
-                (start, home_refused) = (&sandbox, Some(HOME_IS_NEWER));
+                let newer = matches!(crate::home::refusal(&e), Some(pe_world::content::ContentError::Newer(_)));
+                (start, home_refused) = (&sandbox, Some(if newer { HOME_IS_NEWER } else { HOME_IS_ANOTHERS }));
             }
             Err(e) => return Err(Failed(format!("My Domain didn't open ({}): {e}", store.dir().display()))),
         }
@@ -530,7 +563,7 @@ pub fn start_with(
     // The built-ins: the home's scenery and the shipped objects, never saved.
     let builtins = matches!(start, Start::Builtins);
     let content = match &home {
-        Some(h) => Some(h.1.clone()),
+        Some(h) => Some(h.content.clone()),
         None => builtins.then(|| Arc::new(pe_world::preset::home::starter())),
     };
     let mut voice_end = None;
@@ -582,7 +615,7 @@ pub fn start_with(
                 input_delay_frames: spec.input_delay,
                 home: content,
                 // (The Private item) The home's Private and invited list, set by world logic at genesis.
-                home_access: home.as_ref().map(|(_, _, s)| {
+                home_access: home.as_ref().map(|Home { settings: s, .. }| {
                     let most = pe_world::components::MAX_INVITED;
                     if s.invited.len() >= most {
                         let n = s.invited.len();
@@ -591,7 +624,7 @@ pub fn start_with(
                     pe_world::preset::HomeAccess { private: s.private, invited: s.invited.clone() }
                 }),
                 // (Remembered domains) The home's lasting id; any other world starts here, with a fresh one.
-                domain: home.as_ref().and_then(|(_, _, s)| s.domain),
+                domain: home.as_ref().and_then(|h| h.settings.domain),
             };
             let opened = ep
                 .open_alone(&p, INVITE_VALID, SESSION_T_JOIN, runner)
@@ -694,10 +727,10 @@ pub fn start_with(
             (sim, Role::Joiner { opener: MemberKey(invite.key) }, true, Some(invite_now))
         }
     };
-    let sim = decorate(sim, kept, ordinal, rate, matches!(role, Role::Opener { .. }))?;
+    let sim = decorate(sim, kept, ordinal, rate, matches!(role, Role::Opener { .. }))?.with_local_scripts(&inbox);
     let me = sim.local_member();
     let label = match &home {
-        Some(h) => h.2.label.clone(),
+        Some(h) => h.settings.label.clone(),
         None if builtins => crate::mydomain::BUILTINS.to_string(),
         None => WORLD_NAME.to_string(),
     };
@@ -757,6 +790,7 @@ pub fn start_with(
         my_domain: None,
         home: None,
         home_refused,
+        is_home: home.is_some(),
         label,
         port,
         tag,
@@ -769,10 +803,10 @@ pub fn start_with(
     };
     let Some(ports) = ports else { return Ok(running) };
     // (Q6) A home's `domain.toml` says whether it is browsable: carried into the world, and written back by the saver.
-    let home_browsable = home.as_ref().map(|(_, _, s)| s.browsable);
+    let home_browsable = home.as_ref().map(|h| h.settings.browsable);
     // (The Private item) Its Private and invited list are the genesis's (world logic sets them), written back by the
     // saver.
-    let home_private = home.as_ref().map(|(_, _, s)| (s.private, s.invited.clone()));
+    let home_private = home.as_ref().map(|h| (h.settings.private, h.settings.invited.clone()));
     // Set once the carry-over has ended; the saver writes the world's value back only from then on.
     let browsable_carried = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let exclude = match (&home, home_line) {
@@ -796,10 +830,24 @@ pub fn start_with(
         serve.attach(ports.shared.clone(), ctx, running.label.clone());
         running.serve = Some(serve);
     }
-    if let (Some((store, content, _)), Some(line)) = (home, home_line) {
+    if let (Some(Home { store, content, lock, older_played, before, .. }), Some(line)) = (home, home_line) {
         let browsable = (home_browsable.unwrap_or(false), browsable_carried.clone());
         let private = home_private.clone().unwrap_or((true, Vec::new()));
-        match crate::home::Saver::start(store, ports.shared.clone(), line, WORLD_SEED, &content, browsable, private) {
+        let mut told = !older_played;
+        if let (true, Some(md)) = (older_played, &running.my_domain) {
+            md.warn(Some(OLDER_PLAYED.into()));
+            told = true;
+        }
+        // Only once the page has it, and only where this session may write.
+        if let (true, Ok(_), Some(before)) = (told, &lock, before) {
+            store.told(&before);
+        }
+        let shared = ports.shared.clone();
+        let saver = lock.and_then(|lock| {
+            crate::home::Saver::start(store, lock, shared, line, WORLD_SEED, &content, browsable, private)
+                .map_err(|e| e.to_string())
+        });
+        match saver {
             Ok(s) => {
                 if let Some(md) = &running.my_domain {
                     s.says_on(md.clone());
@@ -1612,6 +1660,9 @@ fn manage(
     // How often a join by address has dialled again ([`dial_again_by_address`]); the want to handle next without
     // waiting (a redial, or what arrived while one waited); and whether it is the manager's own redial.
     let (mut redials, mut pending, mut redialling) = (0u32, None::<Want>, false);
+    // Whether the join being dialled again found the home running in the background ([`back_home`]): it is present
+    // only while the redial waits, and goes back there as the redial leaves it.
+    let mut home_waits = false;
     // (A7; C3 (b)) Where this machine last asked to join, offered again if that session removes it.
     let mut last_join: Option<(crate::address::Target, Option<MemberKey>)> = None;
     loop {
@@ -1638,6 +1689,7 @@ fn manage(
         // address starts with no failure line, so its first failure is new (@shader-reviewer's L1).
         if !std::mem::take(&mut redialling) {
             redials = 0;
+            home_waits = false;
             if matches!(w, Want::JoinAddress(..)) {
                 set_view(view, |v| v.failure = None);
             }
@@ -1833,9 +1885,13 @@ fn manage(
         // and cancels the join below. A stray Cancel clears it in its own turn above.
         // A Quit that came while this want was handled (past the check at the loop's top; an address probe can take
         // seconds) makes this the run's final leave, so it reads `cut` as the one after the loop does.
-        if let Some(r) = current.take() {
-            let flag = if quitting.load(Ordering::Acquire) { cut } else { cancel };
-            let _ = stop(r, kept, view, flag);
+        if let Some(mut r) = current.take() {
+            if std::mem::take(&mut home_waits) && r.is_home && r.depart(kept).is_ok() {
+                away.push((r.ordinal, r));
+            } else {
+                let flag = if quitting.load(Ordering::Acquire) { cut } else { cancel };
+                let _ = stop(r, kept, view, flag);
+            }
         }
         if quitting.load(Ordering::Acquire) {
             break;
@@ -1853,7 +1909,7 @@ fn manage(
         ordinal += 1;
         let before = view.lock().unwrap_or_else(|e| e.into_inner()).failure.clone();
         // (One endpoint) Every session is on the machine's one socket, the new present one included.
-        current = swap_in(spec, kept, &next, view, cancel, quitting, tx, &mut ordinal);
+        current = swap_in(spec, kept, &next, view, cancel, quitting, tx, &mut ordinal, &mut away);
         if let Some(r) = current.as_mut().filter(|r| matches!(r.role, Role::Joiner { .. })) {
             r.asked = last_join.clone();
         }
@@ -1895,6 +1951,8 @@ fn manage(
                 RedialStep::Redial(w) => {
                     redials += 1;
                     redialling = true;
+                    // The home it came back to keeps its own id, from before this swap's.
+                    home_waits = current.as_ref().is_some_and(|r| r.is_home && r.ordinal != ordinal);
                     pending = Some(w);
                 }
                 step => {
@@ -2274,6 +2332,38 @@ fn stop(r: Running, kept: &Kept, view: &Mutex<View>, cancel: &AtomicBool) -> Opt
     report.leave
 }
 
+/// This machine's home, present again, if it runs in the background (@engine-architect: the one place every path to a
+/// session of one's own goes through: a visit's end, Leave, New session, My Domain's Enter, and a join that failed or
+/// was cancelled). A second session of it would load the last save, and the running one's lock would refuse its saver
+/// ([`crate::home::LOCKED`]), so what the player did there would be lost. Call it with no session present. A home whose
+/// simulation doesn't take the presentation is left, so it saves and lets the lock go, and a fresh one can open.
+fn back_home(kept: &Kept, view: &Mutex<View>, away: &mut Vec<(u32, Running)>) -> Option<Running> {
+    let i = away.iter().position(|(_, r)| r.is_home)?;
+    let (_, mut home) = away.remove(i);
+    let step = Step::Travelling { to: home.label.clone(), since: Instant::now() };
+    kept.status.set_override(Some(step.line(Instant::now())));
+    set_view(view, |v| v.step = Some(step));
+    match home.arrive(kept) {
+        Ok(()) => {
+            // The running session's pe-api for a test, as `start_with` leaves it (a join that failed has cleared it).
+            #[cfg(test)]
+            if let Some(p) = &home.ports {
+                *kept.api.lock().unwrap_or_else(|e| e.into_inner()) = Some(p.shared.clone());
+                *kept.world.lock().unwrap_or_else(|e| e.into_inner()) = Some(p.api());
+            }
+            Some(home)
+        }
+        Err(why) => {
+            crate::err!(
+                "pe-app: couldn't go back to {}, which runs in the background: {why}; opening it again",
+                home.label
+            );
+            disconnect(home, &AtomicBool::new(true));
+            None
+        }
+    }
+}
+
 /// Starts the session `next` asks for. A join that fails or is cancelled falls back to a session of this machine's
 /// own, and the failure stays on the menu (D3). `None` only if even that fails.
 #[allow(clippy::too_many_arguments)]
@@ -2286,6 +2376,7 @@ fn swap_in(
     quitting: &AtomicBool,
     tx: &Sender<Want>,
     ordinal: &mut u32,
+    away: &mut Vec<(u32, Running)>,
 ) -> Option<Running> {
     let step = match next {
         Start::Join(i) => Step::Joining { who: MemberKey(i.key), since: Instant::now(), ready: false },
@@ -2324,7 +2415,10 @@ fn swap_in(
         true
     };
     let ends = Ends { join_failed: on_failed, removed: on_removed };
-    let started = start_with(spec, kept, next, cancel, *ordinal, Some(ends), &mut ready);
+    let started = match next {
+        Start::Open if let Some(r) = back_home(kept, view, away) => Ok(r),
+        _ => start_with(spec, kept, next, cancel, *ordinal, Some(ends), &mut ready),
+    };
     let running = match (started, next) {
         (Ok(r), _) => Some(r),
         (Err(e), Start::Join(_)) if quitting.load(Ordering::Acquire) => {
@@ -2337,7 +2431,11 @@ fn swap_in(
             set_view(view, |v| v.failure = Some(format!("{what}: {e}")));
             *ordinal += 1;
             cancel.store(false, Ordering::Release);
-            match start(spec, kept, &Start::Open, cancel, *ordinal) {
+            let own = match back_home(kept, view, away) {
+                Some(r) => Ok(r),
+                None => start(spec, kept, &Start::Open, cancel, *ordinal),
+            };
+            match own {
                 Ok(r) => Some(r),
                 Err(e) => {
                     crate::err!("pe-app: no session could start: {e}");
@@ -2639,6 +2737,51 @@ mod tests {
         assert_eq!(page.builtins.len(), pe_world::preset::home::starter().tops().count());
         sandbox.stop(&AtomicBool::new(false));
         assert_eq!(std::fs::read(store.dir().join(crate::home::CONTENT)).unwrap(), before, "the home is untouched");
+        let _ = std::fs::remove_dir_all(store.dir());
+    }
+
+    /// (Release compatibility, A9 piece 2; @engine-architect) While another instance holds the home's lock, the home opens
+    /// as it is, an older version's one too, and nothing is written: not the move to `home.bin`, nor a save. The page says
+    /// it isn't saved. Once the lock is free, the next session moves it and saves.
+    #[test]
+    fn a_home_another_instance_holds_opens_and_nothing_is_written() {
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let mut spec = spec(235, free_port());
+        spec.preset = pe_world::preset::Preset::Home;
+        let store = crate::home::Store::beside(&spec.identity);
+        let _ = std::fs::remove_dir_all(store.dir());
+        let held = store.try_lock().unwrap().expect("the other instance's lock");
+        let old = include_bytes!("../../pe-world/tests/data/home-v0.2.0.bin");
+        std::fs::write(store.dir().join(crate::home::BEFORE), old).unwrap();
+        let names = || -> Vec<_> {
+            let mut n: Vec<_> = std::fs::read_dir(store.dir()).unwrap().map(|e| e.unwrap().file_name()).collect();
+            n.sort();
+            n
+        };
+        let before = names();
+        let kept = kept();
+        let s = start(&spec, &kept, &Start::Open, &AtomicBool::new(false), 1).expect("the home opens all the same");
+        assert_eq!((s.label.as_str(), s.home_refused), (crate::home::DEFAULT_LABEL, None));
+        assert!(s.home.is_none(), "nothing saves");
+        let page = s.my_domain.as_ref().expect("My Domain's service").page();
+        assert!(page.here && !page.items.is_empty(), "its objects are there");
+        let line = page.status.expect("a line");
+        assert!(line.contains(crate::home::LOCKED) && line.contains("won't be saved"), "{line}");
+        s.stop(&AtomicBool::new(false));
+        assert_eq!(names(), before);
+        assert_eq!(std::fs::read(store.dir().join(crate::home::BEFORE)).unwrap(), old);
+        drop(held);
+        let s = start(&spec, &kept, &Start::Open, &AtomicBool::new(false), 2).expect("the home");
+        assert!(s.home.is_some() && store.dir().join(crate::home::CONTENT).exists(), "moved, and saving");
+        s.stop(&AtomicBool::new(false));
+        assert_eq!(std::fs::read(store.dir().join(crate::home::BEFORE)).unwrap(), old, "the older version's stays");
+        // The older version is played again: the next home session's page says so, and the one after has nothing to say.
+        std::fs::write(store.dir().join(crate::home::BEFORE), b"changed there").unwrap();
+        let s = start(&spec, &kept, &Start::Open, &AtomicBool::new(false), 3).expect("the home");
+        let line = s.my_domain.as_ref().expect("My Domain's service").page().status;
+        assert_eq!(line.as_deref(), Some(OLDER_PLAYED));
+        s.stop(&AtomicBool::new(false));
+        assert!(!store.load().unwrap().older_played, "told");
         let _ = std::fs::remove_dir_all(store.dir());
     }
 
@@ -3332,7 +3475,8 @@ mod tests {
     }
 
     /// B connects to A's domain in the background and travels there: its own domain stays connected, on the set port.
-    fn travel_to(ask: &Asker, at_a: SocketAddr, a_key: MemberKey) {
+    /// The id of B's session there.
+    fn travel_to(ask: &Asker, at_a: SocketAddr, a_key: MemberKey) -> u32 {
         assert!(ask.ask(Want::Connect(at_a.into(), Some(a_key))));
         assert!(
             until(LIVENESS, || ask.view().connected.first().is_some_and(|c| c.ready)),
@@ -3350,6 +3494,7 @@ mod tests {
             ask.view()
         );
         assert_eq!(ask.view().failure, None);
+        there
     }
 
     /// (The Private item, transport.md 6.10) A's domain goes Private: its card answers no status query any more, tagless
@@ -3990,6 +4135,162 @@ mod tests {
         assert_eq!(ask.view().role, Some(in_a), "B is still in A's domain");
         m.quit();
         let _ = a.stop(&AtomicBool::new(false));
+        let _ = std::fs::remove_dir_all(store.dir());
+    }
+
+    /// A visit's end goes back to the player's home that still runs in the background, never to a second session of it:
+    /// the second's saver is refused by the first's lock, so changes made there would be lost. B travels from its home
+    /// to A's domain, and the visit ends in each way that takes a path of its own: A's domain ends it (a removal; a
+    /// closing and a split come the same way, `Want::Ended`), B goes home (`Want::New`: Leave, and My Domain's Enter),
+    /// and B's join to a third domain from there is cancelled. Each time B is in the home it left, with nothing else
+    /// connected and no warning, and a move made there next is in the saved file. Red with a fresh session opened: two
+    /// homes, "changes here won't be saved", and the move not in the file.
+    #[test]
+    fn a_visits_end_goes_back_to_the_home_still_running_and_saving() {
+        use pe_seams::world_api::ApplyOpts;
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let (a, a_key, at_a) = visible_opener(241, free_port());
+        // An invite nobody answers.
+        let (spec_x, kept_x) = (spec(242, free_port()), kept());
+        let x = start(&spec_x, &kept_x, &Start::Open, &AtomicBool::new(false), 1).expect("X's session");
+        let dead = Invite::decode(x.invite().expect("X's invite")).unwrap();
+        let _ = x.stop(&AtomicBool::new(false));
+        let mut spec_b = spec(243, free_port());
+        spec_b.preset = pe_world::preset::Preset::Home;
+        let store = crate::home::Store::beside(&spec_b.identity);
+        let _ = std::fs::remove_dir_all(store.dir());
+        let kept_b = kept();
+        let b = start(&spec_b, &kept_b, &Start::Open, &AtomicBool::new(false), 1).expect("B's home");
+        let me = b.me.expect("B");
+        let m = Manager::spawn(spec_b, kept_b.clone(), b).expect("B's manager");
+        let ask = m.asker();
+        let home = ask.view().line.expect("the home's line");
+        let saved = || std::fs::read(store.dir().join(crate::home::CONTENT)).ok();
+
+        for (i, how) in ["removed", "goes home", "a cancelled join"].into_iter().enumerate() {
+            // A's side of the last visit's leave is over, so the next join is a new one.
+            assert!(until(LIVENESS, || players_at(at_a) == Some(1)), "{how}: A is alone: {:?}", players_at(at_a));
+            ask.dismiss();
+            let there = travel_to(&ask, at_a, a_key);
+            let connected: Vec<_> = ask.view().connected.iter().map(|c| c.line).collect();
+            assert_eq!(connected, [Some(home)], "{how}: the home runs on");
+            let visit = kept_b.slot.world();
+            match how {
+                "removed" => {
+                    let end = End::Removed(crate::join::OwnEnd::Kicked);
+                    assert!(ask.ask(Want::Ended(there, end, "you were removed".into())));
+                }
+                "goes home" => assert!(ask.ask(Want::New)),
+                _ => {
+                    assert!(ask.ask(Want::Join(dead.clone())));
+                    assert!(until(LIVENESS, || matches!(ask.view().step, Some(Step::Joining { .. }))), "{how}");
+                    assert!(ask.ask(Want::Cancel));
+                }
+            }
+            assert!(
+                until(LIVENESS, || {
+                    let v = ask.view();
+                    v.step.is_none() && matches!(v.role, Some(Role::Opener { .. })) && kept_b.slot.world() > visit
+                }),
+                "{how}: B is in a domain of its own: {:?}",
+                ask.view()
+            );
+            // A move in the home B is in now, through that home's own pe-api.
+            let world = kept_b.world.lock().unwrap_or_else(|e| e.into_inner()).clone().expect("the home's pe-api");
+            let shared = kept_b.api.lock().unwrap_or_else(|e| e.into_inner()).clone().expect("its state");
+            let snap = shared.wait_newer(0, Duration::ZERO).1;
+            let marker = snap
+                .content_roots(&[])
+                .into_iter()
+                .find(|&id| snap.name(id).as_deref() == Some(pe_world::preset::ARRIVAL))
+                .expect("the home's arrival marker");
+            let ground = crate::mydomain::ground_of(&snap);
+            let to = [2.0 + i as f64, 3.0];
+            let tx = crate::mydomain::move_tx(marker, to, ground);
+            let mut last = None;
+            let applied = until(Duration::from_secs(30), || {
+                let o = world.apply(&crate::spawn::person(me), tx.clone(), &ApplyOpts::default());
+                let ok = o.as_ref().is_ok_and(|o| o.refusal.is_none());
+                last = Some(o);
+                ok
+            });
+            assert!(applied, "{how}: the move went into the home: {last:?}");
+            // In the file at its new place: any other autosave changes the file too.
+            let kept_it = until(crate::home::SAVE_EVERY + LIVENESS, || {
+                let Some(c) = saved().and_then(|b| pe_world::content::Content::decode(&b).ok()) else { return false };
+                c.tops().filter_map(|t| c.top_view(t)).any(|v| {
+                    let off = (v.pos[0] - to[0]).abs().max((v.pos[2] - to[1]).abs());
+                    v.name == pe_world::preset::ARRIVAL && off < 1e-3
+                })
+            });
+            let v = ask.view();
+            let warned = crate::mydomain::installed().and_then(|s| s.page().status);
+            let connected: Vec<_> = v.connected.iter().map(|c| (c.label.clone(), c.line == Some(home))).collect();
+            assert_eq!(
+                (v.line == Some(home), connected, kept_it),
+                (true, Vec::new(), true),
+                "{how}: (the home it left, what else is connected, the move saved); My Domain says {warned:?}"
+            );
+            assert!(
+                !warned.is_some_and(|w| w.contains(crate::home::LOCKED)),
+                "{how}: My Domain warns that the home isn't saved"
+            );
+        }
+        m.quit();
+        let _ = a.stop(&AtomicBool::new(false));
+        let _ = std::fs::remove_dir_all(store.dir());
+    }
+
+    /// A join by address from a visit that dials again (the session moved under it, as in
+    /// `a_join_by_address_whose_session_moved_before_its_ready_dials_again_and_gets_in`): B's home, which ran in the
+    /// background, is present only while the redial waits, and is in the background again once B is in, on the line it
+    /// had all along. Red with the redial stopping the home it came back to: nothing is connected at the end.
+    #[test]
+    fn a_redial_from_a_visit_leaves_the_home_running_in_the_background() {
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let (x, x_key, at_x) = visible_opener(244, free_port());
+        let (a, a_key, at_a) = visible_opener(245, free_port());
+        let port_b = free_port();
+        let mut spec_b = spec(246, port_b);
+        spec_b.preset = pe_world::preset::Preset::Home;
+        let store = crate::home::Store::beside(&spec_b.identity);
+        let _ = std::fs::remove_dir_all(store.dir());
+        let kept_b = kept();
+        let b = start(&spec_b, &kept_b, &Start::Open, &AtomicBool::new(false), 1).expect("B's home");
+        let m = Manager::spawn(spec_b, kept_b.clone(), b).expect("B's manager");
+        let ask = m.asker();
+        let home = ask.view().line.expect("the home's line");
+        travel_to(&ask, at_x, x_key);
+        let visit = kept_b.slot.world();
+
+        let (at_tx, at_rx) = std::sync::mpsc::channel::<()>();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        ready_gate::set(
+            port_b,
+            Box::new(move || {
+                let _ = at_tx.send(());
+                let _ = go_rx.recv_timeout(Duration::from_secs(120));
+            }),
+        );
+        assert!(ask.ask(Want::JoinAddress(at_a.into(), Some(a_key))));
+        at_rx.recv_timeout(Duration::from_secs(90)).expect("B welcomed by A and at its ready");
+        // By A's invite: a second join by address is told "busy" while B's is held.
+        let (mc, _kept_c, _) = member(247);
+        assert!(mc.asker().ask(Want::Join(Invite::decode(a.invite().expect("A's invite")).unwrap())));
+        joined_through(&mc.asker(), a_key, "C");
+        let _ = go_tx.send(());
+        joined_through(&ask, a_key, "B");
+        // The home between, then A's: a join that got in at once would have made one new world.
+        assert_eq!(kept_b.slot.world(), visit + 2, "it was refused once, and B was home while it waited");
+        assert!(
+            until(LIVENESS, || ask.view().connected.iter().map(|c| c.line).eq([Some(home)])),
+            "B's home runs on in the background: {:?}",
+            ask.view()
+        );
+        m.quit();
+        mc.quit();
+        let _ = a.stop(&AtomicBool::new(false));
+        let _ = x.stop(&AtomicBool::new(false));
         let _ = std::fs::remove_dir_all(store.dir());
     }
 

@@ -3,8 +3,8 @@
 /// A binding's access, a system's stage and its context, as a manifest gives them.
 pub use pe_sdk::layout::{Access, Context, Stage};
 use pe_sdk::layout::{
-    BATCH_ALIGN, ColorSpace, FLAG_CREATES, FLAG_MEMBERS, FLAG_PHYSICS, FieldKind, MANIFEST_MAGIC, MAX_BOUND,
-    MAX_VALUE_BYTES, MAX_VALUES, split_field_byte,
+    BATCH_ALIGN, ColorSpace, FLAG_CREATES, FLAG_DRAWS, FLAG_MEMBERS, FLAG_PHYSICS, FieldKind, MANIFEST_MAGIC,
+    MAX_BOUND, MAX_VALUE_BYTES, MAX_VALUES, split_field_byte,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -58,6 +58,8 @@ pub struct System {
     pub physics: bool,
     /// It reads the member list (SDK 4).
     pub members: bool,
+    /// It places its objects in the picture: a per-frame system only.
+    pub draws: bool,
     pub bound: Vec<(String, Access)>,
     /// For a link's input read through a reference, the binding (its index in `bound`) and the field of it that names
     /// the object, parallel to `bound`; `None` for the bound object's own row.
@@ -316,10 +318,10 @@ pub fn decode(b: &[u8]) -> Result<Manifest, ManifestError> {
     for _ in 0..r.count(64, "systems")? {
         let name = r.str()?;
         let stage = r.u8()?;
-        // The flags byte: bit 0 `creates`, bit 1 `physics`, bit 2 `members` (SDK 4; pe-sdk `FLAG_*`); a manifest from
+        // The flags byte: bit 0 `creates`, bit 1 `physics`, bits 2 `members` and 3 `draws` (SDK 4; pe-sdk `FLAG_*`); a manifest from
         // before `physics` has 0 or 1, so it decodes as it did. Any other bit is refused.
         let flags = r.u8()?;
-        let known = FLAG_CREATES | FLAG_PHYSICS | if sdk >= 4 { FLAG_MEMBERS } else { 0 };
+        let known = FLAG_CREATES | FLAG_PHYSICS | if sdk >= 4 { FLAG_MEMBERS | FLAG_DRAWS } else { 0 };
         if flags & !known != 0 {
             return Err(ManifestError(format!("system {name}: unknown flags {flags:#04x}")));
         }
@@ -334,7 +336,7 @@ pub fn decode(b: &[u8]) -> Result<Manifest, ManifestError> {
             (_, s) => return Err(ManifestError(format!("system {name}: stage {s}, but only a step system has one"))),
         };
         let (creates, physics) = (flags & FLAG_CREATES != 0, flags & FLAG_PHYSICS != 0);
-        let members = flags & FLAG_MEMBERS != 0;
+        let (members, draws) = (flags & FLAG_MEMBERS != 0, flags & FLAG_DRAWS != 0);
         let mut bound: Vec<(String, Access)> = Vec::new();
         let mut grain = Vec::new();
         let mut through: Vec<Option<(usize, usize)>> = Vec::new();
@@ -416,6 +418,7 @@ pub fn decode(b: &[u8]) -> Result<Manifest, ManifestError> {
             creates,
             physics,
             members,
+            draws,
             bound,
             through,
             grain,
@@ -477,6 +480,12 @@ pub fn decode(b: &[u8]) -> Result<Manifest, ManifestError> {
 /// What each context may declare (SDK 4; logic.md 3.2, 7.6).
 fn check_context(s: &System) -> Result<(), ManifestError> {
     let prev = s.grain.iter().any(|g| !g.prev.is_empty()) || s.prev_other.contains(&true);
+    if s.draws && s.context != Context::Frame {
+        return Err(ManifestError(format!(
+            "{} places its objects in the picture, which only a per-frame system can",
+            s.name
+        )));
+    }
     let writes = s.bound.iter().any(|(_, a)| *a == Access::Write);
     // An object's pose is composed from its own `Transform` and its ancestors'. Any field of it counts, scale too: the
     // same link on a parent moves its children.
@@ -590,6 +599,11 @@ const TRANSFORM: &str = "pe.Transform";
 /// another script's (`door.Hinge`, SDK 4). Only these are registered with its commit and get ids from its version.
 pub fn is_own(name: &str) -> bool {
     !name.contains('.')
+}
+
+/// Whether it is another script's (`door.Hinge`, SDK 4): neither the script's own nor the engine's.
+pub fn is_theirs(name: &str) -> bool {
+    !is_own(name) && !name.starts_with(ENGINE_PREFIX)
 }
 
 fn is_ident(s: &str) -> bool {

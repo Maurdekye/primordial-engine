@@ -82,6 +82,11 @@ pub struct Parent;
 #[derive(Clone, Copy, Debug)]
 pub struct World;
 
+/// The space of the object a [`crate::guest::Placement`] is attached to.
+#[derive(Clone, Copy, Debug)]
+pub struct Target;
+
+impl Space for Target {}
 impl Space for Own {}
 impl Space for Parent {}
 impl Space for World {}
