@@ -43,6 +43,13 @@ jobs:
           fi
           rustup toolchain install 2> /dev/null || rustup show
           rustc --version --verbose && cargo --version
+      # For the rows that count instructions. If the install fails, those rows fail by themselves and the rest still runs.
+      - name: Valgrind
+        continue-on-error: true
+        timeout-minutes: 10
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends valgrind libc6-dbg
+          valgrind --version
       - name: The ignored rows and the mutants controls (scripts/candidate_checks.sh --pass ignored)
         env:
           PE_CANDIDATE_PLATFORM: linux-x64

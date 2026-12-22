@@ -3,7 +3,7 @@
 A row is one cargo command on one tree. Three kinds of push, told apart by the branch, never land:
   ci/rows-<batch>  a batch's red commits, which must fail by the tests they name, and its extra rows, which must pass;
                    also one command on each commit of a batch, to find the piece that broke it
-  ci/one-<time>    one named test on one commit, to look into a failure
+  ci/one-<time>    one named test on one commit, to look into a failure; a push may carry several builders', a job each
   ci/check-<time>  `cargo check` of single pieces: this kind can't run a test
 The pushed commit is the batch's tree (for one- and check-, the published main's) plus .ci-rows/: rows.json, and a patch
 from that tree to each row's. So the publication and secret checks, which read the pushed commit, read every row too.
@@ -20,11 +20,12 @@ The spec file: blocks of lines, a row each. `#` starts a comment.
     fails home::tests::a_newer_home_is_refused      (one line each; at least one; a trailing part of the name will do)
     on windows-x64          (default linux-x64; two lines for both)
     tree own                (the commit's own tree, whatever applies)
+    needs valgrind          (any test row, linux-x64 only: valgrind is installed first)
   pass <commit>|tip         must pass, and run at least one test
     run cargo test -p pe-app --release --lib -- --ignored a_long_row
   each                      as pass, on every commit of the batch, first to last
     run cargo test ...
-  one <commit>              must be the one test it runs; the only block of a ci/one- push
+  one <commit>              must be the one test it runs; the only kind a ci/one- push takes
     run cargo test -p pe-net --lib -- core::tests::a_name
   check <commit>            the only kind a ci/check- push takes
     crates pe-app pe-world
@@ -39,8 +40,8 @@ import subprocess
 import sys
 
 KINDS = {"rows": {"red", "pass"}, "one": {"one"}, "check": {"check"}}
-LIMIT = {"rows": 16, "one": 1, "check": 4}      # rows a push
-PARALLEL = {"rows": 6, "one": 1, "check": 4}    # rows at once, so the batches' own checks don't wait
+LIMIT = {"rows": 16, "one": 8, "check": 12}     # rows a push (ci_try.sh sends up all that wait for one in one push)
+PARALLEL = {"rows": 6, "one": 4, "check": 6}    # rows at once, so the batches' own checks don't wait
 OSES = {"linux-x64": "ubuntu-latest", "windows-x64": "windows-latest"}
 ZERO_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 TEST_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(::[A-Za-z_][A-Za-z0-9_]*)*")
@@ -143,6 +144,10 @@ def checked(row, kind):
     fails = row.get("fails", [])
     if (row["kind"] == "red") != bool(fails) or not all(TEST_NAME.fullmatch(f) for f in fails):
         raise Bad("a red row, and only a red row, names the tests that must fail")
+    if row.get("needs", []) not in ([], ["valgrind"]):
+        raise Bad(f"a row can need valgrind, not {row['needs']!r}")
+    if row.get("needs") and (row["kind"] == "check" or row["platform"] != "linux-x64"):
+        raise Bad("only a test row on linux-x64 can need valgrind")
     return args
 
 
@@ -174,7 +179,7 @@ def parse(text):
         head, rest = words[0], words[1:]
         if head in ("red", "pass", "one", "check") and len(rest) == 1 or head == "each" and not rest:
             blocks.append({"kind": head, "commit": rest[0] if rest else None, "line": n, "run": None, "fails": [],
-                           "on": [], "own": False, "crates": [], "features": []})
+                           "on": [], "own": False, "crates": [], "features": [], "needs": []})
             continue
         if not blocks:
             raise Bad(f"line {n}: a block starts with red, pass, each, one or check")
@@ -185,6 +190,8 @@ def parse(text):
             b["fails"].append(rest[0])
         elif head == "on" and len(rest) == 1:
             b["on"].append(rest[0])
+        elif head == "needs" and rest == ["valgrind"]:
+            b["needs"] = rest
         elif head == "tree" and rest == ["own"]:
             b["own"] = True
         elif head in ("crates", "features") and rest:
@@ -247,9 +254,11 @@ def pack(kind, candidate, base, spec, folder):
                         row["args"] = b["run"][1:] if b["run"][:1] == ["cargo"] else b["run"]
                     if b["fails"]:
                         row["fails"] = b["fails"]
+                    if b["needs"]:
+                        row["needs"] = b["needs"]
                     checked(row, kind)
                     rows.append(row)
-                    notes.append(f"  {row['name']} ({platform}): {note}")
+                    notes.append(note)
         except Bad as e:
             raise Bad(f"the block at line {b['line']}: {e}") from None
     if not 1 <= len(rows) <= LIMIT[kind]:
@@ -273,7 +282,8 @@ def pack(kind, candidate, base, spec, folder):
     with open(os.path.join(folder, "rows.json"), "w", encoding="utf-8", newline="\n") as f:
         json.dump({"rows": rows}, f, indent=1)
         f.write("\n")
-    print("\n".join(notes))
+    for r, note in zip(rows, notes):
+        print(f"  {r['name']} ({r['platform']}, {r['patch'] or 'no patch'}): {note}")
     return 0
 
 
@@ -282,7 +292,8 @@ def pack(kind, candidate, base, spec, folder):
 def plan(branch):
     kind = kind_of(branch)
     rows = load(".ci-rows", kind)
-    include = [{"i": i, "name": r["name"], "platform": r["platform"], "os": OSES[r["platform"]]} for i, r in enumerate(rows)]
+    include = [{"i": i, "name": r["name"], "platform": r["platform"], "os": OSES[r["platform"]],
+                "valgrind": "valgrind" in r.get("needs", [])} for i, r in enumerate(rows)]
     print("matrix=" + json.dumps({"include": include}, separators=(",", ":")))
     print(f"parallel={PARALLEL[kind]}")
     return 0

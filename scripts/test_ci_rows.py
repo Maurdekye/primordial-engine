@@ -1,6 +1,8 @@
 """Self-test of scripts/ci_rows.py: python -I scripts/test_ci_rows.py. Builds nothing; plays both sides in a scratch
 repository with cargo replaced by canned output."""
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import shutil
@@ -50,12 +52,32 @@ class Rules(unittest.TestCase):
                   self.row(crates=["--config=x"]), self.row(crates=[]), self.row(crates=["a"], features=["--tests"])):
             self.bad(R.checked, r, "check")
 
+    def test_a_joint_push_has_its_limit(self):
+        rows = {"one": self.row(kind="one", name="one 1", args=["test", "-p", "a", "--lib", "--", "t"]), "check": self.row(crates=["a"])}
+        for kind, most in (("one", 8), ("check", 12)):
+            with tempfile.TemporaryDirectory() as d:
+                for n in (1, most, most + 1):
+                    with open(os.path.join(d, "rows.json"), "w", encoding="utf-8") as f:
+                        json.dump({"rows": [rows[kind]] * n}, f)
+                    if n <= most:
+                        self.assertEqual(len(R.load(d, kind)), n)
+                    else:
+                        self.bad(R.load, d, kind)
+
     def test_a_red_names_its_tests_and_nothing_else_does(self):
         r = self.row(kind="red", name="red 1", args=["test", "-p", "a"])
         self.bad(R.checked, r, "rows")
         R.checked(dict(r, fails=["m::t"]), "rows")
         self.bad(R.checked, dict(r, kind="pass", fails=["m::t"]), "rows")
         self.bad(R.checked, dict(r, fails=["m::t"], patch="../t1.patch"), "rows")
+
+    def test_only_a_linux_test_row_can_need_valgrind(self):
+        r = self.row(kind="pass", name="pass 1", args=["test", "-p", "a"], needs=["valgrind"])
+        R.checked(r, "rows")
+        for x in (dict(r, platform="windows-x64"), dict(r, needs=["curl"]), dict(r, needs="valgrind"), dict(r, needs=["valgrind", "curl"])):
+            self.bad(R.checked, x, "rows")
+        self.bad(R.checked, self.row(crates=["a"], needs=["valgrind"]), "check")
+        self.bad(R.parse, "pass tip\n  needs curl")
 
     def test_branches(self):
         self.assertEqual(R.kind_of("ci/check-1222104500"), "check")
@@ -179,6 +201,14 @@ class RoundTrip(unittest.TestCase):
         self.assertFalse(os.path.exists("b.rs"), "the first piece alone")
         self.place(4)
         self.assertEqual(R.out("rev-parse", "HEAD^{tree}"), R.out("rev-parse", f"{self.tip}^{{tree}}"))
+
+    def test_the_job_of_a_row_that_needs_valgrind_says_so(self):
+        self.push("rows", "pass tip\n run cargo test -p a\n needs valgrind\npass tip\n run cargo test -p a\n")
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said):
+            R.plan("ci/rows-1")
+        matrix = json.loads(said.getvalue().splitlines()[0].split("=", 1)[1])
+        self.assertEqual([j["valgrind"] for j in matrix["include"]], [True, False])
 
     def test_a_red_already_undone_by_the_batch_keeps_its_own_tree(self):
         rows = self.push("rows", f"red {self.piece1}\n run cargo test -p a\n fails t\n")

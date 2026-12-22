@@ -251,14 +251,17 @@ so a renamed or ignored test would otherwise pass). `scripts/tier1.sh` runs the 
   * `model-fast`: the agreement model's fast profile (`models/cuts/README.md`, about 2 minutes), when
     `models/cuts/` changes. Its output must say that all 16 checks met their expectation.
   * The harness's fast profile follows once its owner names the command.
+* **Two jobs can share a run.** With `PE_TIER1_SPLIT` (a list of checks, or `<check>=<package>`) and
+  `PE_TIER1_SIDE`, the side `only` runs what the list names and the side `less` everything else. The hosted
+  candidates use it (below).
 * **Its self-test,** `bash scripts/test_tier1.sh`, runs no cargo, so it needs no build slot. In a throwaway clone
-  it checks, in twenty-two cases, that a landing triggers and runs the checks its paths name and no others, that
+  it checks that a landing triggers and runs the checks its paths name and no others, that
   the table and the runner come from the base, that a failing command fails the run and so does one that exits 0
   without its expected output, that `--run` refuses a checkout that isn't at the landing or isn't clean where it
   matters, and that a malformed table is an error. For `{crates}`, it checks that it holds exactly the touched
   members less the skipped ones (every member for an `all` path), that a landing which drops a member while
   changing its files fails and one which removes it with its folder doesn't, and that a landing whose own table
-  is malformed fails.
+  is malformed fails. For a split run, it checks that the two sides together run every check and package once.
 * Tier 2 runs every crate's tests and clippy on four hosted platforms after each landing (below).
 
 ## Tier 2: the hosted platforms
@@ -376,9 +379,18 @@ publishing rules.
   written and could raise its own token's permissions, so only an infra landing the coordinator names may.
 * **What runs:** `.github/workflows/candidate.yml`, on linux-x64 and windows-x64, runs
   `scripts/candidate_checks.sh`: the workspace check, tier 1 against the candidate's parent, and the release suites
-  the touched paths call for (pe-physics and box3d-rust; pe-replica with logic; pe-app with its ignored tests, and
-  the worker trial). Each failed step is an error annotation naming its failing tests. GPU/VR and two-machine runs,
+  the touched paths call for (pe-physics and box3d-rust; pe-replica with logic, unless tier 1 already ran those same
+  tests; pe-app with its ignored tests, the worker trial and the rows timed in wall time). On each platform they run as four jobs side by side, `workspace`,
+  `engine`, `app` and `sim`; the script's header says which holds what. Without `--part` the script runs all four, one
+  after another. pe-app's release tests are shared between `app` and `sim`, and the step `app-split` compares the
+  lists the test programs print: a test that would run in neither, or twice, fails it. Tier 1 is shared between `workspace` and `engine` by one list in the script, and whatever the list
+  doesn't name runs in `workspace`, so a new check can't fall between them. Each failed step is an error annotation naming its failing tests. GPU/VR and two-machine runs,
   and the landing itself (the gate, the fast-forward and main's hook), stay local.
+* **Third-party builds are cached,** with GitHub's own cache. `.github/workflows/candidate-cache.yml` fills it on
+  main, once for each lock file, toolchain and root manifest, and candidates only read it. It never holds a package
+  built from this repository: `candidate_checks.sh --pass warm` deletes those and checks that none is left. GitHub
+  keeps a branch's caches from every other branch, so a candidate can't change what main or another candidate reads.
+  Tier 2, the release and the local gate don't use it. To drop a cache, raise the number in the script's cache key.
 * **Windows crash evidence** comes from `scripts/ci_crash_watch.ps1` in candidate and tier 2 jobs.
   It enables WER minidumps and samples commit charge every 5 seconds in `commit-samples.log`.
   Git bash disables WER for its children, so `scripts/ci_crash_run.ps1` clears that flag for candidate cargo
@@ -397,9 +409,12 @@ publishing rules.
   * `ci/rows-*`: a batch's red commits and its extra test rows. A red passes only when the tests it names fail; one
     that passes, doesn't compile or fails by other tests only is an error. An extra row passes only when it runs at
     least one test. One command can also run on every commit of a batch, which finds the piece that broke it.
-  * `ci/one-*`: one named test on one commit, to look into a failure.
-  * `ci/check-*`: `cargo check` of single pieces, at most 4 at once. It can't run a test: the hosted side rebuilds the
+  * `ci/one-*`: one named test on one commit, to look into a failure. A push may carry up to 8 such rows from several
+    builders, one each; 4 run at once.
+  * `ci/check-*`: `cargo check` of up to 12 pieces, 6 at once. It can't run a test: the hosted side rebuilds the
     command from crate names.
+
+  A test row on Linux can ask for valgrind (`needs valgrind`); only such a row installs it.
 
   The pushed commit is the batch's tree plus `.ci-rows/`, with each row's tree as a patch from it; the job applies the
   patch and refuses a tree with another id than the row's. So the secret and publication checks read the rows' code
