@@ -627,9 +627,12 @@ the offer and the pull; pe-replica holds the donor's state and imports the joine
   `image_refused`, `images_imported` and `image_failures` count it (7).
 - **How it ends** (`Diverge::image_events`): `Imported { frame, root }`; `ImportFailed` with `RootMismatch` (the image
   isn't the signed one: the donor's fault, never re-descended, since the joiner holds nothing to trust) or a local
-  error; or `Lost`: the donor's parts stopped coming (silent past 4.2's waits, `NotHeld`, busy past `n_busy_max`, or
-  parts that failed their proofs, a physics image's check included), the donor's fault too; a line switch or a root
-  key on another line ends the pull as `Lost` as well. pe-app asks the next donor after either donor's fault. A
+  error; or `Lost { why }`: the donor's parts stopped coming. `why` is `Silent` (past 4.2's waits), `NotHeld`, `Busy`
+  (past `n_busy_max`), `BadParts` (parts that failed their proofs, a physics image's check included: the donor's fault)
+  or `Dropped` (the pull ended on the joiner's side). pe-app asks the next donor after any of them. A donor lost as
+  `Silent` or `NotHeld` may only have frozen for a while, so a join or a history fetch asks it again, the other donors
+  left first, until `T_join` (30 s) from about when it went silent: with two players the only sender's freeze of a few
+  seconds doesn't end the join. A world taken gives it up (its ladder has fallbacks of its own). A
   `PhysicsCheck` after every proof passed can also be the joiner's own: if every donor ends that way, pe-app says the
   fault may be its own rather than blaming them all [I, @fable-reviewer].
 - **Messages** (tags 15-17 within repair-lane version 3, as 4.5b's): `ImageAsk`, `ImageAt` (the signature, opaque, and

@@ -12430,6 +12430,91 @@ pub(crate) mod tests {
         assert!(pairs.iter().all(|p| matches!(p.state, pe_seams::PairState::InStep { .. })), "in step: {pairs:?}");
     }
 
+    /// B joins A, the only other player, whose game freezes for `freeze` frames (for good with `None`) in the tick after
+    /// B starts to download the world: nothing of A's runs, and what B sends waits for it. Runs until B is in and
+    /// `after` more frames, or B's join failed. Gives A, B, the frame A froze, the frame B got in and the last frame.
+    fn join_a_frozen_sender(seed: u64, freeze: Option<u64>, after: u64) -> (Sim, Sim, u64, Option<u64>, u64) {
+        use pe_seams::test_util::TestKeys;
+        let hz = u64::from(RATE.hz());
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let keys = TestKeys::new(seed, 2);
+        let (a, b) = (keys.key(0), keys.key(1));
+        let line = pe_world::preset::m1_line();
+        let genesis = Cut { at: CutRef { line, height: 0, frame: Frame(0) }, heads: Vec::new() };
+        let hub = Hub::default();
+        for (from, to) in [(a, b), (b, a)] {
+            hub.delay.lock().expect("the delays").insert((from, to), 50_000_000);
+        }
+        let admit = pe_seams::Admit::new(b, crate::genesis::Role::Joiner.perms()).encode().to_vec();
+        let written = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let plan = [(HostTime(5_000_000_000), admit)].into_iter().collect();
+        let hook: Box<dyn NetHook> = Box::new(Planned { plan, written: written.clone() });
+        let set = JoinSet { clock: clock.clone(), keys, hub: hub.clone(), line, members: vec![a], genesis };
+        let mut a_sim = set.founder(0, Some(hook));
+        let mut b_sim: Option<Sim> = None;
+        let (mut froze, mut joined, mut end) = (None, None, 0);
+        for f in 1..=90 * hz {
+            end = f;
+            let now = clock.host_time_of(Frame(f));
+            hub.now.store(now.0, Ordering::SeqCst);
+            let frozen = froze.is_some_and(|at| f > at && freeze.is_none_or(|n| f <= at + n));
+            if !frozen {
+                a_sim.tick(now).expect("ticked");
+            }
+            if let Some(b_sim) = &mut b_sim {
+                let _ = b_sim.tick(now);
+                let joiner = b_sim.image_join.as_ref().and_then(|r| r.joiner.as_ref());
+                if froze.is_none() && joiner.is_some_and(|j| j.state() == crate::image::JoinerState::Importing) {
+                    froze = Some(f);
+                }
+                if joined.is_none() && !b_sim.joining() && b_sim.join_failed().is_none() {
+                    joined = Some(f);
+                }
+                if b_sim.join_failed().is_some() || joined.is_some_and(|j| f >= j + after) {
+                    break;
+                }
+            } else if let Some((_, stamp)) = written.lock().expect("the written entries").first().copied() {
+                b_sim = Some(set.joiner(1, a, 0, stamp, now));
+            }
+        }
+        (a_sim, b_sim.expect("A wrote B's Admit"), froze.expect("B's download started"), joined, end)
+    }
+
+    /// The only player who can send the world freezes for 8 s while sending it: the joiner asks them again and gets in,
+    /// and the two are in step. Red before: the joiner gave them up after 5 s, and with nobody else to ask the join
+    /// failed ("no member could give this machine the world").
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: two ball pits on scripted time (run with --release)")]
+    fn a_join_outlives_its_only_sender_s_8_s_freeze() {
+        let hz = u64::from(RATE.hz());
+        let (a_sim, b_sim, froze, joined, _) = join_a_frozen_sender(43, Some(8 * hz), 20 * hz);
+        let d = b_sim.stats().diverge.clone();
+        println!("a frozen sender: froze at {froze}, B in at {joined:?}; {d:?}");
+        assert_eq!(b_sim.join_failed(), None, "B's join failed");
+        let joined = joined.expect("B got in");
+        assert!(joined > froze + 8 * hz, "B got in at {joined}, while its sender was frozen from {froze}");
+        assert!(joined < froze + 30 * hz, "B got in only at {joined}, frozen from {froze}");
+        assert!(d.image_failures >= 1, "the freeze ended the first download, or the row shows nothing: {d:?}");
+        let pairs = a_sim.agree.pair_states();
+        assert!(!pairs.is_empty(), "A compares with B");
+        assert!(pairs.iter().all(|p| matches!(p.state, pe_seams::PairState::InStep { .. })), "in step: {pairs:?}");
+    }
+
+    /// The same, but the sender never comes back: the join ends, saying why, about 30 s after they went silent.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: two ball pits on scripted time (run with --release)")]
+    fn a_join_whose_only_sender_never_comes_back_ends_within_30_s() {
+        let hz = u64::from(RATE.hz());
+        let (_, b_sim, froze, joined, end) = join_a_frozen_sender(44, None, 0);
+        let why = b_sim.join_failed().expect("the join ended");
+        println!("a sender gone for good: froze at {froze}, the join ended at {end}; {why}");
+        assert_eq!(joined, None);
+        // A second for the messages on their way when it froze, and the ask it is given up at.
+        assert!((25 * hz..=31 * hz).contains(&(end - froze)), "it ended {} frames after the freeze", end - froze);
+        assert!(why.contains("no member could give this machine the world"), "{why}");
+        assert!(why.contains("no answer for 30 s"), "{why}");
+    }
+
     /// Hands that sweep until a time and then aren't tracked: their player does nothing more.
     struct HandsGoneAt(SweepHands);
 
