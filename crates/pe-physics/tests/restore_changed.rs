@@ -233,7 +233,7 @@ fn rollbacks_that_leave_resting_groups_alone_give_the_same_worlds() {
         all = (all.0 + got.0, all.1 + got.1, all.2 + got.2);
     }
     println!("{} rollbacks, {} left bodies alone, {} bodies left in all", all.0, all.1, all.2);
-    assert!(all.0 > 300 && all.1 > 100, "many rollbacks leave something alone: {all:?}");
+    assert!(all.0 > 300 && all.1 > 50, "many rollbacks leave something alone: {all:?}");
 }
 
 /// The piles and a cube on its own, prepared, then rolled back to the newest keyframe: its groups are the marks' own

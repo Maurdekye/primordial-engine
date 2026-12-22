@@ -45,7 +45,8 @@ fn world(bullet: bool) -> PhysicsWorld {
         .with_shape(ShapeDesc::new(Geometry::Sphere { center: [0.0; 3], radius: 0.2 }).with_density(1.0));
     ball.bullet = bullet;
     pw.add_body(oid(BALL), &ball).unwrap();
-    pw.add_player(oid(PLAYER_ID), [-3.0, 0.0, 3.0], &PLAYER).unwrap();
+    // Near enough to walk into the resting stack well within the replay.
+    pw.add_player(oid(PLAYER_ID), [-1.5, 0.0, 1.5], &PLAYER).unwrap();
     pw
 }
 
