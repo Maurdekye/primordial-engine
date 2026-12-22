@@ -275,6 +275,12 @@ impl BuildFail {
                 (FailReason::Compile, BuildError::Rustc { text, diagnostics, .. }) => {
                     BuildRefused::Failed(rustc_diagnostics(diagnostics, text))
                 }
+                (_, BuildError::NotAllowed(n)) => BuildRefused::Failed(vec![Diagnostic {
+                    file: Some(n.file.clone()),
+                    line: Some(n.line),
+                    column: Some(n.column),
+                    ..diagnostic(DiagnosticKind::Manifest, n.why.clone())
+                }]),
                 (FailReason::Refused, _) => {
                     BuildRefused::Failed(vec![diagnostic(DiagnosticKind::Manifest, e.to_string())])
                 }
@@ -509,6 +515,9 @@ impl Builder {
     /// it gave. A failure is not kept: the next call builds again. Blocks for the build, which takes seconds, and goes
     /// before any API build.
     pub fn build(&self, archive: &[u8]) -> Result<Built, BuildFail> {
+        // Before any module built earlier answers, as in every way in here: a script an older version of the game built
+        // is held to this one's rules.
+        pe_logic::build::check_archive(archive).map_err(BuildFail::Build)?;
         let v = version_of(archive);
         if let Some(b) = self.cached(&v) {
             return Ok(b);
@@ -558,6 +567,11 @@ impl Builder {
         matches: impl Fn(&Built) -> bool,
         attested_by_another: bool,
     ) -> Result<Built, RowFail> {
+        // Before a module from memory or disk answers. Nothing was built, so there is nothing to bundle.
+        if let Err(e) = pe_logic::build::check_archive(archive) {
+            let failed = Failed { reason: e.reason(), module: None, attempts: 1, detail: e.to_string() };
+            return Err(RowFail::Failed { failed, bundle: None });
+        }
         let v = version_of(archive);
         let theirs = |b: &Built| b.described.module == author_module;
         if let Some(b) = self.cached(&v).filter(theirs).filter(|b| matches(b)) {
@@ -739,6 +753,7 @@ impl Builds for Builder {
     /// An author's build (api.md 7.1): after the attester's builds and the API builds before it, and refused past the
     /// author's time margin, cached or not. rustc's warnings about the script's own source come back with it.
     fn build(&self, archive: &[u8], deadline: Instant) -> Result<pe_api::builds::Built, BuildRefused> {
+        pe_logic::build::check_archive(archive).map_err(|e| BuildFail::Build(e).refused())?;
         let v = version_of(archive);
         let b = match self.cached(&v) {
             Some(b) => b,
@@ -1619,6 +1634,50 @@ mod tests {
         c.insert(v(200), 200);
         assert_eq!((c.get(&v(1)), c.get(&v(0)), c.get(&v(200))), (None, Some(0), Some(200)));
         assert_eq!(c.by_v.len(), CACHED);
+    }
+
+    /// A script that breaks today's rules is refused on every way into the service, also when a module for it is at hand
+    /// from an earlier build: a machine that kept one decides like a machine that didn't. The author is shown where.
+    #[test]
+    fn a_module_built_earlier_doesnt_carry_its_script_past_the_check() {
+        let inbox = pe_replica::logic::LogicRunner::with_defaults().expect("a runner").inbox();
+        let stack = inbox.thread_stack();
+        std::thread::Builder::new().stack_size(stack).spawn(move || kept_module(inbox)).unwrap().join().unwrap();
+    }
+
+    fn kept_module(inbox: ModuleInbox) {
+        let dir = std::env::temp_dir().join(format!("pe-app-kept-{}", std::process::id()));
+        let toolchain = Toolchain::current().unwrap_or_else(|e| panic!("{e}"));
+        let config = BuildConfig {
+            margin: Duration::from_secs(600),
+            ..BuildConfig::new(toolchain, pe_logic::build::engine_sdk(), dir.clone())
+        };
+        let builder = Builder::new(config, inbox).expect("a builder");
+        let lamp = Path::new(env!("CARGO_MANIFEST_DIR")).join("../pe-logic/tests/scripts/lamp");
+        let built = builder.build(&pe_logic::build::pack(&lamp).expect("packs")).expect("the lamp builds");
+        let source = "// a module the script has no file for\nmod missing;";
+        let refused = pe_api::builds::archive_of(source).expect("packs");
+        let v = version_of(&refused);
+        builder.keep(v, &built);
+        builder.save(&v, &built);
+        let module = built.described.module;
+        assert!(
+            matches!(builder.build(&refused), Err(BuildFail::Build(BuildError::NotAllowed(_)))),
+            "the service's own way"
+        );
+        let e = builder.prebuild(&refused, module).expect_err("a joiner's way");
+        assert_eq!(e.reason, "Refused", "{}", e.detail);
+        match Builds::build(&builder, &refused, Instant::now() + Duration::from_secs(600)) {
+            Err(BuildRefused::Failed(d)) => {
+                assert_eq!(
+                    (d[0].file.as_deref(), d[0].line, d[0].column),
+                    (Some("src/lib.rs"), Some(2), Some(5)),
+                    "{d:?}"
+                )
+            }
+            other => panic!("the author's way: {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

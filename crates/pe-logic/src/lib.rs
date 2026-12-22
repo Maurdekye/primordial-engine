@@ -21,6 +21,7 @@ pub mod feed;
 pub mod manifest;
 pub mod meter;
 pub mod order;
+pub mod own_files;
 pub mod pose;
 pub mod preview;
 pub mod run;

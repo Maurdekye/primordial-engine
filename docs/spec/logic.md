@@ -1392,7 +1392,17 @@ measurements: the build-asymmetry draft, section 3 (@iter-bench and @engine-arch
   variable read by `option_env!`, and an `[env]` entry in a `.cargo/config.toml` in the working folder, each
   changed the module hash [V `scripts/iter_bench_build_asym.py`, `spikes/out/iter-bench/build-asym/`]. Inside the
   archive neither can occur: 4.1a's paths allow only `src/**.rs`.
-- **The dep-info check:** after the build, the service reads rustc's dep-info files and refuses the module
+- **Scripts may only use their own files, checked before a compiler starts** (`pe_logic::own_files`, run by
+  `build::check_archive` on every archive before it is built or a module built from it earlier is used). A script's
+  source may contain only what a list allows, read as rustc's lexer reads it: a short list of attributes, the standard
+  macros on another, pe-sdk's and the script's own macros by name, `include!` and its kin with the plain name of one of
+  the script's files, `mod name;` with its file in the archive, and `extern crate` for the standard crates. A script's
+  own macros take every kind of fragment but `tt`, and define no macros. The names `env`, `option_env` and `asm`'s kin
+  stand nowhere, not even as a variable's, so nothing brings one in under another name. A `mod` block's name is lower
+  case, a file starts with `#!` only as `#![`, and a line has at most 1,000 characters. Anything else is `Refused`, on every machine
+  alike since it depends on the archive's bytes only, and the author's editor shows the file, the line and why [V
+  `tests/own_files.rs`: every script of the engine's passes].
+- **The dep-info check, the second line:** after the build, the service reads rustc's dep-info files and refuses the module
   (`Refused`) if any file it lists lies outside the unpacked `src/` (or pe-sdk's `src/` for pe-sdk) or any
   `env-dep` line appears. rustc records every file a crate read (`include!`, `include_str!`, `include_bytes!`,
   `#[path]` modules) and every variable it asked for, set or not [V `build-asym/depinfo.log`]. It refuses what a

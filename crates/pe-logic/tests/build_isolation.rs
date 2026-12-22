@@ -3,8 +3,8 @@
 //! `iter_bench_toolchain_min.py` made permanent (@fable-reviewer).
 
 use pe_logic::build::{
-    BuildError, Toolchain, build, build_archive, build_archive_reporting, check_dep_info, engine_sdk, pack,
-    toolchain_env,
+    BuildError, Toolchain, build, build_archive, build_archive_reporting, build_reporting, check_dep_info, check_reads,
+    engine_sdk, pack, toolchain_env,
 };
 use std::path::{Path, PathBuf};
 
@@ -151,17 +151,24 @@ fn a_script_that_reads_outside_its_archive_is_refused_on_every_machine_alike() {
         ("include_bytes", format!("\npub static B: &[u8] = include_bytes!(\"{}\");\n", fwd(&outside.join("data.bin")))),
         ("path_module", format!("\n#[path = \"{}\"]\nmod far;\n", fwd(&outside.join("far.rs")))),
     ];
+    let clean = pack(&lamp_dir()).unwrap();
     for (tag, extra) in cases {
-        let archive = lamp_plus(&root, tag, &extra);
-        match build_archive(
-            &tc(),
-            &archive,
-            &engine_sdk(),
-            &root.join(format!("w-{tag}")),
-            &root.join(format!("t-{tag}")),
-            true,
-        ) {
-            Err(BuildError::Refused(e)) => eprintln!("{tag}: refused: {e}"),
+        let (work, target) = (root.join(format!("w-{tag}")), root.join(format!("t-{tag}")));
+        // The source check refuses it before a compiler starts...
+        match build_archive(&tc(), &lamp_plus(&root, tag, &extra), &engine_sdk(), &work, &target, true) {
+            Err(BuildError::NotAllowed(e)) => eprintln!("{tag}: refused: {e}"),
+            other => panic!("{tag}: {other:?}"),
+        }
+        // ... and the second line, the dep-info check, still would after one: the raw compile of the same script.
+        build_archive(&tc(), &clean, &engine_sdk(), &work, &target, true).unwrap_or_else(|e| panic!("{tag}: {e}"));
+        let script = work.join("script");
+        let lib = script.join("src/lib.rs");
+        let src = std::fs::read_to_string(&lib).unwrap() + &extra;
+        std::fs::write(&lib, src).unwrap();
+        let built =
+            build_reporting(&tc(), &script, &engine_sdk(), &target, true).unwrap_or_else(|e| panic!("{tag}: {e}"));
+        match check_reads(&script, &engine_sdk(), &target, "script", &built.sdk_dep_info) {
+            Err(BuildError::Refused(e)) => eprintln!("{tag}: refused after the build: {e}"),
             other => panic!("{tag}: {other:?}"),
         }
     }
