@@ -470,9 +470,19 @@ Players call worlds **domains** (the user's ruling); the code keeps "world".
   velocities, holds, members or history. A top-level object's `Transform` is stored relative to the content's
   origin. Putting content into a world is ordinary `Create` ops (`Content::transactions`), split into edits that
   each fit one entry, so the objects get ids derived on the destination's line (2.1, "Carrying between worlds") and
-  every row passes the edit path's checks. Its bytes are versioned (`pe.content`, v1) and decode checked, never
-  panicking. In v1 only engine components are carried: script rows are left out and counted (`skipped_rows`) until
-  modules travel with content. `Pos` fields inside rows and object references are copied unchanged, as `Copy` does.
+  every row passes the edit path's checks. Its bytes are versioned (`pe.content`, v2) and decode checked, never
+  panicking. **Format 2 starts with the BLAKE3 hash of everything after it,** checked before anything else is read, so
+  damage is told apart from another build's content: a home damaged anywhere opens its newest older save, and one that is
+  sound and names something unknown is refused and left alone. **It names its rows' layouts** (release compatibility, A9):
+  a table of exactly the components the rows use, ascending, each with its schema hash, checked against every component a
+  save may hold (`pe_world::saved`; not a world's registry, which has only what that world registered). An unknown
+  component or another layout is refused by name, as another build's content, not as damage: a home saved by a build
+  of an unlanded branch would otherwise be misread. Format 1 had no hash and
+  no table and is read for good, as v0.2.0's layouts (`saved::FORMAT_1`). In either, a row that isn't its component's size
+  is refused. A domain's settings rows, which no save holds, are carried unchecked: the edit path refuses them, and the
+  home's loader takes them off before it writes anything. Only engine components are carried: script rows are left out and
+  counted (`skipped_rows`) until modules travel with content. `Pos` fields inside rows and object references are copied
+  unchanged, as `Copy` does.
 - **The home domain** (`preset::home`, the genesis record's preset `home` v1; the user's rulings, 11-27): the player's
   local "My Domain", an ordinary world built at frame 0 from its scenery (a static floor 32 m square, a lamp and the
   `World settings` root with its limits: one transaction by world logic, as the plane's; when the content brings its
@@ -525,7 +535,7 @@ Players call worlds **domains** (the user's ruling); the code keeps "world".
   floor under ground lies 0.3 m under it (under the origin when the ground is the owner's own static object and no
   courtyard piece is left). An older build opening a lowered
   home finds its floor above the court (it puts the floor under the old origin); the save from before the lowering
-  stays among the five older saves (`content.bin.1` to `.5`) as the way back. Taking the whole
+  stays among the five older saves (`home.bin.1` to `.5`) as the way back. Taking the whole
   `Courtyard` out of My Domain as one member edit exceeds the inline caps and is refused; single pieces are not [I,
   from the caps].
 - **The built-ins** (`home::starter`): the objects that ship with the game, each top-level, dynamic and grabbable
@@ -864,17 +874,20 @@ Players call worlds **domains** (the user's ruling); the code keeps "world".
   - the registry is a world table (section 5.4), hashed, and rolled back with everything else;
   - a component id never changes its description. A changed schema gets a new id. For a script's component, the
     migration is an edit (7.9); for an engine component, it is the conversion of a save (2.3).
-  - **An engine id's description is frozen from the first release that saves it** (A9): a new layout takes a new id,
-    a retired id is never given to anything else, and an enumerated value (a shape's, a body's or a sound's kind, a
-    generator's number) is only ever added at the end, and a check on a saved field's value is only ever loosened (a
-    tighter one would refuse an old home whole, and no schema hash sees it). A component no save holds may still
+  - **An engine id's description is frozen when a component that a save may hold lands on main** (A9), not first at a
+    release: test kits are built from main and save the player's own home. A new layout takes a new id and a converter
+    from the old one. **So does a new meaning in the same bytes,** which no schema hash sees: another unit, another sense
+    of a value or a default; or else the change leaves rows already saved meaning what they did. An enumerated value (a
+    shape's, a body's or a sound's kind, a generator's number) is only ever added at the end, and a check on a saved
+    field's value is only ever loosened (a tighter one would refuse an old home whole). **A component stays readable when
+    its feature is dropped,** and its id is never given to anything else. A component no save holds may still
     change: `BodyState`, `Hand`, `Player` and the settings rows `Limits`, `Access` and `Invited` live only as long as a
     session, whose members run one build. They are frozen too once whole worlds are saved. `Node` is pe-sim's own and
     content leaves it out (2.5).
-  - **A release that saves something its predecessors can't read raises the content format number**: a new component, a
-    new numbered value or a wider range, as much as a new encoding. An older build knows a newer save by that number
-    alone; without it, it decodes the save and then refuses it with an error that doesn't say why. The bytes before the
-    number never change.
+  - **A commit that lets saves hold a new numbered value, a wider range or a new encoding raises the content format
+    number.** The component table (2.5) doesn't show those, so an older build knows such a save by that number alone;
+    without it, it decodes the save and then refuses it with an error that doesn't say why. A new component needs no new
+    number, since the table names it. The bytes before the number never change.
 - **Component ids are derived too** (@chunks-reviewer's F7). `ComponentId` widens to 128 bits. Engine components keep
   small fixed values below 2^32. A script's component gets `u128::from_le_bytes(BLAKE3("pe.component" ‖ V ‖ name ‖
   schema hash)[..16])` (the schema hash is 6.6's BLAKE3 hash of the description, which has no id in it, so the

@@ -299,6 +299,34 @@ pub fn divergence(w: &mut World, kind: Kind) -> Option<LeafKey> {
     }
 }
 
+/// Writes the hash of encoded content (format 2) again, after a test changed what it covers.
+pub fn rehash(content: &mut [u8]) {
+    let hash = crate::components::BlobRef::of(&content[50..]).hash;
+    content[18..50].copy_from_slice(&hash);
+}
+
+/// `c` as versions up to v0.2.1 saved it: content format 1, with no component table, whatever rows it has.
+pub fn format_1(c: &crate::content::Content) -> Vec<u8> {
+    let mut w = crate::content::MAGIC.to_vec();
+    w.extend(1u16.to_le_bytes());
+    w.extend((c.items.len() as u64).to_le_bytes());
+    for it in &c.items {
+        w.extend(it.parent.unwrap_or(u32::MAX).to_le_bytes());
+        w.extend((it.rows.len() as u32).to_le_bytes());
+        for (id, bytes) in &it.rows {
+            w.extend(id.0.to_le_bytes());
+            w.extend((bytes.len() as u64).to_le_bytes());
+            w.extend(bytes);
+        }
+    }
+    w.extend((c.blobs.len() as u64).to_le_bytes());
+    for b in c.blobs.values() {
+        w.extend((b.len() as u64).to_le_bytes());
+        w.extend(b);
+    }
+    w
+}
+
 /// Lowers the record ceiling (6.6, `tree::MAX_RECORD_BYTES`) for edits applied on this thread, so a test reaches it
 /// without 256 MiB of state. Each test runs on its own thread, so it leaks into no other.
 pub fn set_record_limit(bytes: usize) {

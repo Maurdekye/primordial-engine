@@ -732,7 +732,7 @@ pub enum Op {
         target: Target,
     },
     // S6 v1.13 (api.md 5.3.1a; My Domain's take-out): new objects under `parent` from `content`, pe-world's content in
-    // its `pe1c:` text form, exactly one top-level object with its subtree. Exactly one of `parent` and `root: true`
+    // its `pe2c:` text form, exactly one top-level object with its subtree. Exactly one of `parent` and `root: true`
     // (a new root, named on purpose). `components` are field writes on its top object, as on a template's copy. Left
     // out of the tool schema: content's text is opaque bytes no tool hands an agent (pe-app's take-out sends it), and
     // the tool list's byte budget (api.md 6.2) has no room for it. It is still accepted.

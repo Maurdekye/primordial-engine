@@ -367,10 +367,31 @@ pub struct StopReport {
 #[derive(Debug)]
 pub struct Failed(pub String);
 
-/// What the menu says when a later version saved My Domain ([`crate::home::newer`]), so the built-ins started in its place
+/// What the menu says when a later version saved My Domain ([`crate::home::Refused`]), so the built-ins started in its place
 /// (release compatibility, A9). It stays until dismissed, so it reads true in any domain.
 pub const HOME_IS_NEWER: &str = "A newer version of Primordial Engine saved My Domain, so this version can't open it and \
      started you in Built-ins instead. Nothing in My Domain was changed. Update the game to open it.";
+
+/// The same for a home that another build saved in a way this one can't read, and not by its age (a test kit's).
+pub const HOME_IS_ANOTHERS: &str = "Another version of Primordial Engine saved My Domain in a way this version can't read, \
+     so it started you in Built-ins instead. Nothing in My Domain was changed. The version that saved it still opens it.";
+
+/// What My Domain's page says, once, when an older version of the game changed its own copy of the home since this one
+/// last opened its own ([`crate::home::BEFORE`]).
+pub const OLDER_PLAYED: &str = "You changed My Domain in an older version of the game. Those changes aren't in this home: \
+     they're still in that version's own copy (content.bin in the home's folder).";
+
+/// This machine's home as a session opens it.
+struct Home {
+    store: crate::home::Store,
+    content: Arc<pe_world::content::Content>,
+    settings: crate::home::Settings,
+    /// Its write lock, held since before it was read, or why this session can't save it.
+    lock: Result<crate::home::Lock, String>,
+    older_played: bool,
+    /// The older version's home it found ([`crate::home::Loaded::before`]).
+    before: Option<String>,
+}
 
 impl std::fmt::Display for Failed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -511,21 +532,30 @@ pub fn start_with(
     let wake = WakeLater::default();
     let first = ordinal <= 1;
     // My Domain (C1): its content and settings, when this machine opens its own session on the home preset.
-    let mut home: Option<(crate::home::Store, Arc<pe_world::content::Content>, crate::home::Settings)> = None;
+    let mut home: Option<Home> = None;
     let mut home_line = None;
     // A home a later version saved: the built-ins in its place, wherever a session of this machine's own was asked for
     // (the process's first, New session, the fallback after a join), so the player has a place to update or join from.
     let (sandbox, mut start, mut home_refused) = (Start::Builtins, start, None);
     if matches!(start, Start::Open) && spec.preset == pe_world::preset::Preset::Home {
         let store = crate::home::Store::beside(&spec.identity);
-        match store.load() {
-            Ok(loaded) => {
-                crate::out!("home: {} ({})", loaded.note, store.dir().display());
-                home = Some((store, Arc::new(loaded.content), loaded.settings));
+        // The lock before the load, which writes (@engine-architect). While another instance holds it, the home opens as it
+        // is, with nothing written, and the session isn't saved.
+        let lock = match store.try_lock() {
+            Ok(Some(lock)) => Ok(lock),
+            Ok(None) => Err(crate::home::LOCKED.to_string()),
+            Err(e) => Err(e.to_string()),
+        };
+        let loaded = if lock.is_ok() { store.load() } else { store.read() };
+        match loaded {
+            Ok(crate::home::Loaded { content, settings, note, older_played, before }) => {
+                crate::out!("home: {note} ({})", store.dir().display());
+                home = Some(Home { store, content: Arc::new(content), settings, lock, older_played, before });
             }
-            Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
+            Err(e) if crate::home::refusal(&e).is_some() => {
                 crate::err!("My Domain didn't open ({}): {e}; starting in Built-ins", store.dir().display());
-                (start, home_refused) = (&sandbox, Some(HOME_IS_NEWER));
+                let newer = matches!(crate::home::refusal(&e), Some(pe_world::content::ContentError::Newer(_)));
+                (start, home_refused) = (&sandbox, Some(if newer { HOME_IS_NEWER } else { HOME_IS_ANOTHERS }));
             }
             Err(e) => return Err(Failed(format!("My Domain didn't open ({}): {e}", store.dir().display()))),
         }
@@ -533,7 +563,7 @@ pub fn start_with(
     // The built-ins: the home's scenery and the shipped objects, never saved.
     let builtins = matches!(start, Start::Builtins);
     let content = match &home {
-        Some(h) => Some(h.1.clone()),
+        Some(h) => Some(h.content.clone()),
         None => builtins.then(|| Arc::new(pe_world::preset::home::starter())),
     };
     let mut voice_end = None;
@@ -585,7 +615,7 @@ pub fn start_with(
                 input_delay_frames: spec.input_delay,
                 home: content,
                 // (The Private item) The home's Private and invited list, set by world logic at genesis.
-                home_access: home.as_ref().map(|(_, _, s)| {
+                home_access: home.as_ref().map(|Home { settings: s, .. }| {
                     let most = pe_world::components::MAX_INVITED;
                     if s.invited.len() >= most {
                         let n = s.invited.len();
@@ -594,7 +624,7 @@ pub fn start_with(
                     pe_world::preset::HomeAccess { private: s.private, invited: s.invited.clone() }
                 }),
                 // (Remembered domains) The home's lasting id; any other world starts here, with a fresh one.
-                domain: home.as_ref().and_then(|(_, _, s)| s.domain),
+                domain: home.as_ref().and_then(|h| h.settings.domain),
             };
             let opened = ep
                 .open_alone(&p, INVITE_VALID, SESSION_T_JOIN, runner)
@@ -700,7 +730,7 @@ pub fn start_with(
     let sim = decorate(sim, kept, ordinal, rate, matches!(role, Role::Opener { .. }))?.with_local_scripts(&inbox);
     let me = sim.local_member();
     let label = match &home {
-        Some(h) => h.2.label.clone(),
+        Some(h) => h.settings.label.clone(),
         None if builtins => crate::mydomain::BUILTINS.to_string(),
         None => WORLD_NAME.to_string(),
     };
@@ -773,10 +803,10 @@ pub fn start_with(
     };
     let Some(ports) = ports else { return Ok(running) };
     // (Q6) A home's `domain.toml` says whether it is browsable: carried into the world, and written back by the saver.
-    let home_browsable = home.as_ref().map(|(_, _, s)| s.browsable);
+    let home_browsable = home.as_ref().map(|h| h.settings.browsable);
     // (The Private item) Its Private and invited list are the genesis's (world logic sets them), written back by the
     // saver.
-    let home_private = home.as_ref().map(|(_, _, s)| (s.private, s.invited.clone()));
+    let home_private = home.as_ref().map(|h| (h.settings.private, h.settings.invited.clone()));
     // Set once the carry-over has ended; the saver writes the world's value back only from then on.
     let browsable_carried = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let exclude = match (&home, home_line) {
@@ -800,10 +830,24 @@ pub fn start_with(
         serve.attach(ports.shared.clone(), ctx, running.label.clone());
         running.serve = Some(serve);
     }
-    if let (Some((store, content, _)), Some(line)) = (home, home_line) {
+    if let (Some(Home { store, content, lock, older_played, before, .. }), Some(line)) = (home, home_line) {
         let browsable = (home_browsable.unwrap_or(false), browsable_carried.clone());
         let private = home_private.clone().unwrap_or((true, Vec::new()));
-        match crate::home::Saver::start(store, ports.shared.clone(), line, WORLD_SEED, &content, browsable, private) {
+        let mut told = !older_played;
+        if let (true, Some(md)) = (older_played, &running.my_domain) {
+            md.warn(Some(OLDER_PLAYED.into()));
+            told = true;
+        }
+        // Only once the page has it, and only where this session may write.
+        if let (true, Ok(_), Some(before)) = (told, &lock, before) {
+            store.told(&before);
+        }
+        let shared = ports.shared.clone();
+        let saver = lock.and_then(|lock| {
+            crate::home::Saver::start(store, lock, shared, line, WORLD_SEED, &content, browsable, private)
+                .map_err(|e| e.to_string())
+        });
+        match saver {
             Ok(s) => {
                 if let Some(md) = &running.my_domain {
                     s.says_on(md.clone());
@@ -2693,6 +2737,51 @@ mod tests {
         assert_eq!(page.builtins.len(), pe_world::preset::home::starter().tops().count());
         sandbox.stop(&AtomicBool::new(false));
         assert_eq!(std::fs::read(store.dir().join(crate::home::CONTENT)).unwrap(), before, "the home is untouched");
+        let _ = std::fs::remove_dir_all(store.dir());
+    }
+
+    /// (Release compatibility, A9 piece 2; @engine-architect) While another instance holds the home's lock, the home opens
+    /// as it is, an older version's one too, and nothing is written: not the move to `home.bin`, nor a save. The page says
+    /// it isn't saved. Once the lock is free, the next session moves it and saves.
+    #[test]
+    fn a_home_another_instance_holds_opens_and_nothing_is_written() {
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let mut spec = spec(235, free_port());
+        spec.preset = pe_world::preset::Preset::Home;
+        let store = crate::home::Store::beside(&spec.identity);
+        let _ = std::fs::remove_dir_all(store.dir());
+        let held = store.try_lock().unwrap().expect("the other instance's lock");
+        let old = include_bytes!("../../pe-world/tests/data/home-v0.2.0.bin");
+        std::fs::write(store.dir().join(crate::home::BEFORE), old).unwrap();
+        let names = || -> Vec<_> {
+            let mut n: Vec<_> = std::fs::read_dir(store.dir()).unwrap().map(|e| e.unwrap().file_name()).collect();
+            n.sort();
+            n
+        };
+        let before = names();
+        let kept = kept();
+        let s = start(&spec, &kept, &Start::Open, &AtomicBool::new(false), 1).expect("the home opens all the same");
+        assert_eq!((s.label.as_str(), s.home_refused), (crate::home::DEFAULT_LABEL, None));
+        assert!(s.home.is_none(), "nothing saves");
+        let page = s.my_domain.as_ref().expect("My Domain's service").page();
+        assert!(page.here && !page.items.is_empty(), "its objects are there");
+        let line = page.status.expect("a line");
+        assert!(line.contains(crate::home::LOCKED) && line.contains("won't be saved"), "{line}");
+        s.stop(&AtomicBool::new(false));
+        assert_eq!(names(), before);
+        assert_eq!(std::fs::read(store.dir().join(crate::home::BEFORE)).unwrap(), old);
+        drop(held);
+        let s = start(&spec, &kept, &Start::Open, &AtomicBool::new(false), 2).expect("the home");
+        assert!(s.home.is_some() && store.dir().join(crate::home::CONTENT).exists(), "moved, and saving");
+        s.stop(&AtomicBool::new(false));
+        assert_eq!(std::fs::read(store.dir().join(crate::home::BEFORE)).unwrap(), old, "the older version's stays");
+        // The older version is played again: the next home session's page says so, and the one after has nothing to say.
+        std::fs::write(store.dir().join(crate::home::BEFORE), b"changed there").unwrap();
+        let s = start(&spec, &kept, &Start::Open, &AtomicBool::new(false), 3).expect("the home");
+        let line = s.my_domain.as_ref().expect("My Domain's service").page().status;
+        assert_eq!(line.as_deref(), Some(OLDER_PLAYED));
+        s.stop(&AtomicBool::new(false));
+        assert!(!store.load().unwrap().older_played, "told");
         let _ = std::fs::remove_dir_all(store.dir());
     }
 

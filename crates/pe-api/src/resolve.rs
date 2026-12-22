@@ -620,10 +620,11 @@ pub fn resolve_tx(
                 let parent = parent.as_ref().map(|r| c.obj(i, r)).transpose()?;
                 let content = pe_world::content::Content::from_text(content).map_err(|e| {
                     let why = match e {
-                        pe_world::content::ContentError::Malformed("text prefix") => "it doesn't start with `pe1c:`",
-                        pe_world::content::ContentError::Malformed("hex") => "it isn't lower-case hex after `pe1c:`",
+                        pe_world::content::ContentError::Malformed("text prefix") => "it doesn't start with `pe2c:`",
+                        pe_world::content::ContentError::Malformed("hex") => "it isn't lower-case hex after its prefix",
                         pe_world::content::ContentError::Malformed(_) => "its bytes are damaged",
                         pe_world::content::ContentError::Newer(_) => "a newer build wrote it",
+                        e if e.other_build() => "another build wrote it, with components this one can't read",
                         _ => "its bytes don't hold content",
                     };
                     refusal(RefusalCode::Invalid, i, format!("`content` isn't content this build reads: {why}."))
