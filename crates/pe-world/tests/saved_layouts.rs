@@ -8,7 +8,10 @@
 //! table names it.
 
 use pe_sim::ComponentId;
-use pe_world::components::{Sound, body_kind, ids, light_kind, shape_kind, sound_flags, sound_gen, sound_kind};
+use pe_world::components::{
+    Sound, body_kind, file_kind, ids, light_kind, picture_flags, playlist_flags, shape_kind, sound_flags, sound_gen,
+    sound_kind,
+};
 use pe_world::content::{Content, ContentError, MAGIC};
 use pe_world::preset::home::{home_on, starter};
 use pe_world::saved::{FORMAT_1, SINCE_FORMAT_1, saved, saved_desc};
@@ -67,6 +70,8 @@ fn a_numbered_value_keeps_its_meaning() {
     assert_eq!([sound_kind::GENERATOR, sound_kind::CLIP, sound_kind::SCRIPT], [0, 1, 2]);
     assert_eq!([sound_gen::NONE, sound_gen::DAWN_V8], [0, 1]);
     assert_eq!([sound_flags::ENABLED, sound_flags::SPATIAL], [1, 2]);
+    assert_eq!([file_kind::OTHER, file_kind::PICTURE, file_kind::SOUND, file_kind::VIDEO], [0, 1, 2, 3]);
+    assert_eq!([picture_flags::BOTH_SIDES, playlist_flags::RANDOM_START], [1, 1]);
 }
 
 /// The highest values v0.2.0's edits let a saved sound hold. A lower cap would refuse a home that holds one, whole.

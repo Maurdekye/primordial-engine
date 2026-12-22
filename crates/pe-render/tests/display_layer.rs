@@ -36,6 +36,7 @@ fn ball(id: u128, p: Pos, v: [f32; 3]) -> ViewObject {
         appearance: Some(pe_render::scene::DEFAULT_APPEARANCE),
         light: None,
         sound: None,
+        face: None,
         radius: 0.05,
         hand_of: None,
         body_of: None,
@@ -1372,7 +1373,7 @@ fn a_player_s_own_look_is_drawn_and_a_capture_keeps_the_shared_one() {
 fn placements_move_the_picture_only() {
     use pe_render::placements::{Placement, Placements, Space, Takes};
     use pe_render::scene::Scene;
-    use pe_seams::{Light, LightKind};
+    use pe_seams::{BlobRef, Face, Hash, Light, LightKind, Shows};
     let id = ObjectId::from_u128;
     let half = std::f32::consts::FRAC_1_SQRT_2;
     // A quarter turn about +Y.
@@ -1381,6 +1382,8 @@ fn placements_move_the_picture_only() {
     let mut objects: Vec<ViewObject> = (1..=11).map(|i| ball(i, at(i as f64, 1.0, 0.0), [0.0; 3])).collect();
     objects[0].rotation = turned;
     objects[1].light = Some(Light { kind: LightKind::Point, color: [1.0; 3], intensity: 2.0, range: 5.0 });
+    let shows = Shows::Picture { file: BlobRef(Hash([5; 32])), both_sides: false };
+    objects[1].face = Some(Arc::new(Face { shows, size: [1.0, 0.5], lift: 0.0, take: None, by: me }));
     for (i, flags) in [(6, ViewFlags::default()), (7, ViewFlags::default().with(ViewFlags::HELD_BLOCKED))] {
         objects[i].held_by = Some(Holder { member: MemberKey([9; 32]), hand: ObjectId::NONE });
         objects[i].flags = flags;
@@ -1424,6 +1427,13 @@ fn placements_move_the_picture_only() {
     near(3, 0.0, 5.0, -2.0);
     assert_eq!((find(&moved, 2).scale, find(&moved, 3).scale), ([2.0; 3], [2.0; 3]));
     assert_eq!(moved.lights[0].pose, find(&moved, 2).pose, "its light rides along");
+    let picture = &moved.faces[0];
+    assert!(
+        offset_vec(picture.pose.pos - at(0.0, 5.0, 0.0)).length() < 0.01,
+        "and its picture: {:?}",
+        picture.pose.pos
+    );
+    assert_eq!((plain.faces[0].size, picture.size), ([1.0, 0.5], [2.0, 1.0]));
     near(4, 2.0, 1.0, 0.0);
     assert!(find(&moved, 4).pose.rot.angle_between(DQuat::IDENTITY) < 1e-6, "a label stays upright");
     near(5, 1.0, 1.0, -1.0);

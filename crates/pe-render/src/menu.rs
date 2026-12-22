@@ -530,6 +530,22 @@ fn link_mark(x: f32, y: f32, w: f32, h: f32) -> f32 {
     ring(w * 0.35).max(ring(w * 0.65))
 }
 
+/// Linear to sRGB through a table of 4097 steps: within one 8-bit step of the exact curve, and no `powf` per channel (a
+/// dial image is 640 x 384).
+pub(crate) fn srgb8(l: f32) -> u8 {
+    static LUT: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    let lut = LUT.get_or_init(|| {
+        (0..=4096)
+            .map(|i| {
+                let l = i as f32 / 4096.0;
+                let s = if l <= 0.003_130_8 { l * 12.92 } else { 1.055 * l.powf(1.0 / 2.4) - 0.055 };
+                (s * 255.0).round() as u8
+            })
+            .collect()
+    });
+    lut[(l.clamp(0.0, 1.0) * 4096.0).round() as usize]
+}
+
 /// An image being drawn: premultiplied linear RGBA. [`crate::gnomon`] adds its lines and shapes.
 pub(crate) struct Canvas {
     pub(crate) size: [u32; 2],
@@ -637,19 +653,7 @@ impl Canvas {
     }
 
     pub(crate) fn image(&self) -> OverlayImage {
-        // Linear to sRGB through a table of 4097 steps: within one 8-bit step of the exact curve, and no `powf` per
-        // channel (a dial image is 640 x 384).
-        static LUT: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
-        let lut = LUT.get_or_init(|| {
-            (0..=4096)
-                .map(|i| {
-                    let l = i as f32 / 4096.0;
-                    let s = if l <= 0.003_130_8 { l * 12.92 } else { 1.055 * l.powf(1.0 / 2.4) - 0.055 };
-                    (s * 255.0).round() as u8
-                })
-                .collect()
-        });
-        let srgb = |l: f32| lut[(l.clamp(0.0, 1.0) * 4096.0).round() as usize];
+        let srgb = srgb8;
         let mut rgba = Vec::with_capacity(self.px.len() * 4);
         for p in &self.px {
             let a = p[3];

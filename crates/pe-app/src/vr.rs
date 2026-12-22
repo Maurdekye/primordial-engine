@@ -850,6 +850,9 @@ pub fn start(
     if let Some(source) = presenter.mesh_source() {
         renderer.set_mesh_source(source);
     }
+    if let Some(source) = presenter.face_source() {
+        renderer.set_face_source(source);
+    }
     // The whole image until the render scale comes (@xr-eng's L2, with the 90 Hz pacing work).
     let mut sink = VrSink::new(slot, presenter, renderer, targets, effects, None, report);
     if let Some(lead) = shown {

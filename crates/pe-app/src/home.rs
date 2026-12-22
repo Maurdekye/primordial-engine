@@ -708,6 +708,12 @@ struct Job {
     failing: std::sync::atomic::AtomicBool,
 }
 
+/// The bytes a save is compared by with the last one: a song that only played on is no change, since saving it would
+/// push an older save out each time. Nor is a skip while it plays: its place is saved with the next real change.
+fn compared(c: &Content) -> Vec<u8> {
+    if c.plays() { c.at_rest().encode() } else { c.encode() }
+}
+
 impl Job {
     /// The page's lasting line while the home isn't being saved: why, or `None` once it is again. Another line there (an
     /// older version's changes, say) stays.
@@ -733,7 +739,7 @@ impl Job {
                 return;
             }
         };
-        let bytes = content.encode();
+        let bytes = compared(&content);
         let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
         if last.as_deref() == Some(bytes.as_slice()) {
             self.say(unkept);
@@ -745,7 +751,11 @@ impl Job {
                     0 => String::new(),
                     n => format!("; {n} script row(s) not saved yet (content keeps engine components only)"),
                 };
-                crate::out!("home: saved {} top-level object(s) ({why}){skipped}", roots.len());
+                let missing = match content.missing {
+                    0 => String::new(),
+                    n => format!("; {n} part(s) of files not here yet, saved once they are"),
+                };
+                crate::out!("home: saved {} top-level object(s) ({why}){skipped}{missing}", roots.len());
                 *last = Some(bytes);
                 self.say(unkept);
             }
@@ -843,7 +853,7 @@ impl Saver {
             store,
             shared,
             exclude,
-            last: std::sync::Mutex::new(Some(opened.encode())),
+            last: std::sync::Mutex::new(Some(compared(opened))),
             browsable: std::sync::Mutex::new(browsable.0),
             carried: browsable.1,
             private: std::sync::Mutex::new(private),

@@ -21,6 +21,8 @@
 //! world-model.md 3 and may gain fields with pe-world; [`Effect`]'s freshness fields, which WS-render and WS-diverge
 //! settle with the display layer's tests.
 
+use std::sync::Arc;
+
 use bytes::Bytes;
 
 use crate::entry::{Class, DomainId};
@@ -189,7 +191,7 @@ pub struct Light {
 
 /// world-model.md 3.2, `Sound`: a sounding source as the display layer hears it. pe-replica lists only valid, enabled
 /// rows, so a muted or broken source has none.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Sound {
     pub generator: SoundGenerator,
     /// A point source at the object; otherwise an ambient bed heard near it.
@@ -202,11 +204,111 @@ pub struct Sound {
     pub radius: f32,
 }
 
-/// What a [`Sound`] plays: one of the engine's built-in generators.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// What a [`Sound`] plays: one of the engine's built-in generators, or sound files.
+#[derive(Clone, Debug, PartialEq)]
 pub enum SoundGenerator {
     /// The procedural dawn ambience, with its breeze, bird and cricket layers' linear gains.
     DawnV8 { layers: [f32; 3] },
+    /// Files, at the place the world gives them. Shared, since every object of a view has room for a sound.
+    Clips(Arc<SoundClips>),
+}
+
+/// Sound files played in turn and where they are, at the view's frame (world-model.md 3.2, `Playback` and `Playlist`).
+/// One file alone is a list of one. The place is agreed world state worked out for that frame, so a display layer goes
+/// on from it by its own time since the view, and corrects itself at the next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SoundClips {
+    /// Each file's manifest, the first `count`.
+    pub files: [BlobRef; SoundClips::MAX],
+    /// How long each is, microseconds.
+    pub lengths_us: [u64; SoundClips::MAX],
+    pub count: u8,
+    /// The silence after each.
+    pub gap_us: u64,
+    /// After the last one's gap, the first again. Otherwise the end is the end.
+    pub repeats: bool,
+    /// Whether the place moves on.
+    pub playing: bool,
+    /// The place at the view's frame, from the first file's start, gaps included.
+    pub at_us: u64,
+    /// Who made the object it is on, as [`Face::by`].
+    pub by: MemberKey,
+}
+
+impl SoundClips {
+    pub const MAX: usize = 8;
+
+    /// Whether the last file has ended `later_us` after the view's frame, for good.
+    pub fn over(&self, later_us: u64) -> bool {
+        let n = usize::from(self.count).min(Self::MAX);
+        let files: u128 = self.lengths_us[..n].iter().map(|&l| u128::from(l)).sum();
+        let gaps = u128::from(self.gap_us) * n.saturating_sub(1) as u128;
+        !self.repeats && u128::from(self.at_us) + u128::from(later_us) >= files + gaps
+    }
+
+    /// Which file plays `later_us` after the view's frame, and how far into it, in microseconds. `None` in a gap, past
+    /// the end, and while paused.
+    pub fn at(&self, later_us: u64) -> Option<(usize, u64)> {
+        if !self.playing {
+            return None;
+        }
+        let n = usize::from(self.count).min(Self::MAX);
+        let mut place = u128::from(self.at_us) + u128::from(later_us);
+        let round: u128 = self.lengths_us[..n].iter().map(|&l| u128::from(l) + u128::from(self.gap_us)).sum();
+        if self.repeats && round > 0 {
+            place %= round;
+        }
+        for (k, &l) in self.lengths_us[..n].iter().enumerate() {
+            if place < u128::from(l) {
+                return Some((k, place as u64));
+            }
+            place = place.checked_sub(u128::from(l) + u128::from(self.gap_us))?;
+        }
+        None
+    }
+}
+
+/// What an object shows on a flat face of it, toward its local +Z: a picture, or the card a file is drawn as
+/// (world-model.md 3.2, `Picture` and `File`). pe-replica lists only valid rows.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Face {
+    pub shows: Shows,
+    /// Width and height, metres, before the object's scale.
+    pub size: [f32; 2],
+    /// How far along local +Z from the object's origin it lies, metres, before the object's scale: the front of a box,
+    /// or 0.
+    pub lift: f32,
+    /// The name of the file it shows, when the object is that file, to take a copy of (world-model.md 3.2, `File`).
+    pub take: Option<Arc<str>>,
+    /// Who made the object: who brought it in, or copied it.
+    pub by: MemberKey,
+}
+
+/// What a [`Face`] shows. Its file's parts may not all be here yet.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Shows {
+    /// `file`'s manifest.
+    Picture { file: BlobRef, both_sides: bool },
+    /// A file's card, on the box's front and back. One that plays has its controls on it: `playing` is whether it is.
+    Card { file: BlobRef, kind: FileKind, len: u64, name: Arc<str>, playing: Option<bool> },
+}
+
+impl Shows {
+    /// The manifest of the file it shows.
+    pub fn file(&self) -> &BlobRef {
+        match self {
+            Shows::Picture { file, .. } | Shows::Card { file, .. } => file,
+        }
+    }
+}
+
+/// What a file says it is, for its card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FileKind {
+    Other,
+    Picture,
+    Sound,
+    Video,
 }
 
 /// Per-object flags for the display layer.
@@ -286,6 +388,8 @@ pub struct ViewObject {
     pub light: Option<Light>,
     /// A sounding source on it, heard locally and never drawn (invisible by default).
     pub sound: Option<Sound>,
+    /// What it shows on its front (S5 v1.17), drawn with the object and never touched. Shared: few objects have one.
+    pub face: Option<Arc<Face>>,
     /// The bounding radius in metres, world scale applied, for culling (render.md 12).
     pub radius: f32,
     /// For a hand: its member, and which hand.

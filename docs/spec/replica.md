@@ -1818,6 +1818,9 @@ back in time, and the first view there marks what it corrected (below). The repl
   holder) is in the view too, with no shape, light or hand and radius 0, so pe-render's debug markers and the
   inspector can reach it (render.md 6, "Debug markers"). A player's body root stays out: its avatar stands for it.
   Consumers that draw or collide read `shape`, so these entries change nothing they do. Read only: no world hash moves.
+- **Faces** (S5 v1.17): `face` is what an object shows toward its local +Z: a valid `Picture`'s file, size and sides, or
+  for a `File` on a drawn box, its card's file, kind, length and name (world-model.md 3.2). It lies on a box's front, else
+  through the object's origin. Files are named, never read: pe-app fetches and decodes them. Read only.
 - **Hand grip** (S5 v1.14): each hand object's `grip` is its row's newest grip (0 open to 1 closed); `None` on
   everything else. It is for drawing other players' paws (render.md 8.5), display only. It moves with the row as
   entries are stepped, so a late hand pose's grip shows when its pose does.

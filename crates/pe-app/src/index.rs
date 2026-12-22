@@ -712,6 +712,7 @@ mod tests {
             }),
             light: None,
             sound: None,
+            face: None,
             radius,
             hand_of: None,
             body_of: None,

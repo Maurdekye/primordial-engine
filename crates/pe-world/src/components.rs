@@ -60,15 +60,23 @@ pub mod ids {
     pub const SOUND: ComponentId = ComponentId(17);
     /// Registered when a world first has an invited list ([`Invited`](super::Invited)): a Private domain's.
     pub const INVITED: ComponentId = ComponentId(18);
+    /// A file in the world, to look at and take a copy of (3.2): registered in every world, like [`SOUND`].
+    pub const FILE: ComponentId = ComponentId(19);
+    /// Where a sound or a video is in its playing (3.2): registered in every world, like [`SOUND`].
+    pub const PLAYBACK: ComponentId = ComponentId(20);
+    /// A picture on an object's face (3.2): registered in every world, like [`SOUND`].
+    pub const PICTURE: ComponentId = ComponentId(21);
     /// Registered when a world first holds a player's name ([`PlayerName`](super::PlayerName)).
     pub const PLAYER_NAME: ComponentId = ComponentId(23);
+    /// The sound files an object plays in turn (3.2): registered in every world, like [`SOUND`].
+    pub const PLAYLIST: ComponentId = ComponentId(24);
     /// Ids that named a component once and name none now. The list only grows: a retired id is never given to anything
     /// else, since a save may still hold its rows (3.2; `tests/saved_layouts.rs` checks it).
     pub const RETIRED: [ComponentId; 0] = [];
     /// The highest engine component id: move it when adding one.
-    pub const LAST: ComponentId = PLAYER_NAME;
+    pub const LAST: ComponentId = PLAYLIST;
     /// Ids below [`LAST`] given to components that haven't landed yet; each leaves the list as it lands.
-    pub const RESERVED: &[ComponentId] = &[ComponentId(19), ComponentId(20), ComponentId(21), ComponentId(22)];
+    pub const RESERVED: &[ComponentId] = &[ComponentId(22)];
 }
 
 /// `"name": field, Kind, count;` or, with a unit (world-model.md 3.6), `"name": field, Kind, count, "unit";`.
@@ -356,7 +364,9 @@ impl Component for Light {
 pub mod sound_kind {
     /// One of the engine's built-in generators, named by [`Sound::generator`](super::Sound::generator).
     pub const GENERATOR: u32 = 0;
-    /// Reserved for a clip in [`Sound::asset`](super::Sound::asset): refused until it exists.
+    /// The sound file in [`Sound::asset`](super::Sound::asset) (its manifest, blobs.md 2a), or without one the files of
+    /// the object's [`Playlist`](super::Playlist), at the position its [`Playback`](super::Playback) gives; silent
+    /// without a playback.
     pub const CLIP: u32 = 1;
     /// Reserved for a script's generator, its payload not yet designed: refused until it exists.
     pub const SCRIPT: u32 = 2;
@@ -404,7 +414,7 @@ pub struct Sound {
     pub radius: f32,
     /// The generator's own parameters; every slot it doesn't use is exactly 0, so two equal sounds hash equal.
     pub params: [f32; 8],
-    /// A clip's blob, for the reserved [`sound_kind::CLIP`]; [`BlobRef::NONE`] otherwise.
+    /// A sound file's manifest, for a [`sound_kind::CLIP`] that isn't a playlist; [`BlobRef::NONE`] otherwise.
     pub asset: BlobRef,
 }
 
@@ -421,20 +431,28 @@ impl Sound {
         }
     }
 
-    /// The field index of the first field an edit may not write, if any (3.2): 0 a kind other than
-    /// [`sound_kind::GENERATOR`] (the others are reserved), 1 an unknown generator, 2 an undefined flag, 4 a gain not
-    /// finite, below +0 or above [`Sound::MAX_GAIN`], 5 a radius not finite or not above 0, 6 a parameter not finite,
-    /// out of its generator's range, or unused and not exactly +0, 7 an asset where the kind takes none. -0 is refused
-    /// wherever 0 is allowed, so two equal sounds hash equal.
+    /// The field index of the first field an edit may not write, if any (3.2): 0 a kind that is neither
+    /// [`sound_kind::GENERATOR`] nor [`sound_kind::CLIP`], 1 an unknown generator, or any for a clip, 2 an undefined
+    /// flag, 3 a clip's seed not 0, 4 a gain not finite, below +0 or above [`Sound::MAX_GAIN`], 5 a radius not finite
+    /// or not above 0, 6 a parameter not finite, out of its generator's range, or unused and not exactly +0 (a clip
+    /// uses none), 7 an asset where the kind takes none. -0 is refused wherever 0 is allowed, so two equal sounds hash
+    /// equal.
     pub fn invalid_field(&self) -> Option<u32> {
-        if self.kind != sound_kind::GENERATOR {
-            return Some(0);
-        }
-        let Some((used, max)) = Self::params_used(self.generator) else {
-            return Some(1);
+        let clip = match self.kind {
+            sound_kind::GENERATOR => false,
+            sound_kind::CLIP => true,
+            _ => return Some(0),
+        };
+        let (used, max) = match (clip, Self::params_used(self.generator)) {
+            (true, _) if self.generator == sound_gen::NONE => (0, 0.0),
+            (false, Some(p)) => p,
+            _ => return Some(1),
         };
         if self.flags & !sound_flags::ALL != 0 {
             return Some(2);
+        }
+        if clip && self.seed != 0 {
+            return Some(3);
         }
         if !(self.gain.is_sign_positive() && self.gain <= Self::MAX_GAIN) {
             return Some(4);
@@ -447,7 +465,7 @@ impl Sound {
         if !on.iter().all(in_range) || off.iter().any(|p| p.to_bits() != 0) {
             return Some(6);
         }
-        if !self.asset.is_none() {
+        if !clip && !self.asset.is_none() {
             return Some(7);
         }
         None
@@ -467,6 +485,295 @@ impl Component for Sound {
             "radius": radius, F32, 1, "m";
             "params": params, F32, 8;
             "asset": asset, BlobRef, 1;
+        ]
+    }
+}
+
+/// What a [`File`] holds, for its icon; a hint, since what a reader does with the bytes depends on the bytes.
+pub mod file_kind {
+    /// Anything the engine doesn't show or play.
+    pub const OTHER: u32 = 0;
+    pub const PICTURE: u32 = 1;
+    pub const SOUND: u32 = 2;
+    pub const VIDEO: u32 = 3;
+}
+
+/// A file in the world (3.2): an object that carries one, to look at and take a copy of. Its name is the object's
+/// [`Name`]. World state like [`Light`], never read by the step.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+#[repr(C)]
+pub struct File {
+    /// The file's manifest (blobs.md 2a), which names its chunks.
+    pub content: BlobRef,
+    /// The file's length in bytes, for its icon until the manifest is here; the manifest's own length is what counts.
+    pub len: u64,
+    /// [`file_kind`].
+    pub kind: u32,
+    pub _pad: u32,
+}
+
+impl File {
+    /// The field index of the first field an edit may not write, if any: 0 no content, 2 an unknown kind, 3 padding
+    /// not 0.
+    pub fn invalid_field(&self) -> Option<u32> {
+        if self.content.is_none() {
+            return Some(0);
+        }
+        if self.kind > file_kind::VIDEO {
+            return Some(2);
+        }
+        (self._pad != 0).then_some(3)
+    }
+}
+
+impl Component for File {
+    const ID: ComponentId = ids::FILE;
+    const NAME: &'static str = "File";
+    fn fields() -> Vec<FieldDesc> {
+        fields![File;
+            "content": content, BlobRef, 1;
+            "len": len, U64, 1;
+            "kind": kind, U32, 1;
+            "_pad": _pad, U32, 1;
+        ]
+    }
+}
+
+/// Where a sound or a video is in its playing (3.2): agreed world state, with no host and no shared clock. The
+/// position at a frame is a function of this row and the frame ([`Playback::at`]), so every machine that holds the row
+/// has the same position at the same frame, and each hears or shows it at its own present.
+///
+/// Every write settles the row (apply.rs): the position reached at the entry's frame becomes `position`, `anchor`
+/// becomes that frame, and then the written field applies. So an edit never carries a clock value, and pause, resume
+/// and skip are writes of `playing` and `position`. Times are whole microseconds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+#[repr(C)]
+pub struct Playback {
+    /// Where it was at `anchor`.
+    pub position: u64,
+    /// The frame `position` holds at: written by the world alone, at every write of the row.
+    pub anchor: u64,
+    /// How long the medium is.
+    pub duration: u64,
+    /// 0: it plays once and ends at `duration`. Otherwise it starts again every `period`, which is at least
+    /// `duration`: the rest is a pause, silent.
+    pub period: u64,
+    /// 1 playing, 0 paused.
+    pub playing: u32,
+    pub _pad: u32,
+}
+
+impl Playback {
+    /// The longest `duration`, `period` or `position`: 30 days.
+    pub const MAX_TIME: u64 = 30 * 24 * 3600 * 1_000_000;
+    /// The index of `position` in the fields.
+    pub const POSITION: u16 = 0;
+    /// The index of `anchor` in the fields.
+    pub const ANCHOR: u16 = 1;
+
+    /// The position at `frame` in a world of `hz` frames a second: below `period` when it repeats, else at most
+    /// `duration`. The elapsed time is multiplied before it is divided, so it never drifts. A frame before `anchor`
+    /// (a reader of an older state) gives the anchor's.
+    pub fn at(&self, frame: u64, hz: u32) -> u64 {
+        let ran = match self.playing {
+            0 => 0,
+            _ => u128::from(frame.saturating_sub(self.anchor)) * 1_000_000 / u128::from(hz.max(1)),
+        };
+        let p = u128::from(self.position) + ran;
+        let p = if self.period > 0 { p % u128::from(self.period) } else { p.min(u128::from(self.duration)) };
+        // Below `period`, or at most `duration`: both fit.
+        p as u64
+    }
+
+    /// This row as it plays on an object with `list`: over the list's cycle, whatever its own duration and period.
+    pub fn over(&self, list: Option<&Playlist>) -> Playback {
+        match list.map(Playlist::cycle) {
+            Some(cycle) => Playback { duration: cycle, period: cycle, ..*self },
+            None => *self,
+        }
+    }
+
+    /// The same playing, anchored at `frame`.
+    pub fn settled(&self, frame: u64, hz: u32) -> Playback {
+        Playback { position: self.at(frame, hz), anchor: frame, ..*self }
+    }
+
+    /// The field index of the first field an edit may not write, if any: 0 a position past [`Playback::MAX_TIME`],
+    /// 2 a duration past it, 3 a period past it, or neither 0 nor at least `duration`, 4 `playing` neither 0 nor 1,
+    /// 5 padding not 0. `anchor` is the world's own, never refused here.
+    pub fn invalid_field(&self) -> Option<u32> {
+        if self.position > Self::MAX_TIME {
+            return Some(0);
+        }
+        if self.duration > Self::MAX_TIME {
+            return Some(2);
+        }
+        if self.period > Self::MAX_TIME || (self.period != 0 && self.period < self.duration) {
+            return Some(3);
+        }
+        if self.playing > 1 {
+            return Some(4);
+        }
+        (self._pad != 0).then_some(5)
+    }
+}
+
+impl Component for Playback {
+    const ID: ComponentId = ids::PLAYBACK;
+    const NAME: &'static str = "Playback";
+    fn fields() -> Vec<FieldDesc> {
+        fields![Playback;
+            "position": position, U64, 1;
+            "anchor": anchor, U64, 1;
+            "duration": duration, U64, 1;
+            "period": period, U64, 1;
+            "playing": playing, U32, 1;
+            "_pad": _pad, U32, 1;
+        ]
+    }
+}
+
+/// [`Playlist::flags`](super::Playlist::flags)' bits; every other bit is 0.
+pub mod playlist_flags {
+    /// Its world's genesis starts it at a clip chosen from the world's line, so each opening of a saved domain begins
+    /// with another one, the same for everyone in it. Read by genesis alone, never by what is playing.
+    pub const RANDOM_START: u32 = 1;
+    /// Every defined bit.
+    pub const ALL: u32 = RANDOM_START;
+}
+
+/// Sound files played in turn (3.2), for a [`Sound`] of kind [`sound_kind::CLIP`], instead of its own file. The object's
+/// [`Playback`] runs over the whole cycle: each clip, then the gap, then the first again. Its `duration` and `period`
+/// don't count then, so an edit of the list is one edit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+#[repr(C)]
+pub struct Playlist {
+    /// The files' manifests, in order; the unused slots after the last are [`BlobRef::NONE`].
+    pub clips: [BlobRef; Playlist::MAX_CLIPS],
+    /// Each clip's length in microseconds; 0 in an unused slot.
+    pub lengths: [u64; Playlist::MAX_CLIPS],
+    /// The silence after each clip, in microseconds.
+    pub gap: u64,
+    /// [`playlist_flags`].
+    pub flags: u32,
+    pub _pad: u32,
+}
+
+impl Playlist {
+    pub const MAX_CLIPS: usize = 8;
+
+    /// How many clips it has.
+    pub fn len(&self) -> usize {
+        self.clips.iter().take_while(|c| !c.is_none()).count()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Where clip `k` starts in the cycle; past the last, the cycle's length.
+    pub fn start_of(&self, k: usize) -> u64 {
+        self.lengths.iter().take(k.min(self.len())).map(|l| l.saturating_add(self.gap)).fold(0, u64::saturating_add)
+    }
+
+    /// How long one round takes, the last gap included.
+    pub fn cycle(&self) -> u64 {
+        self.start_of(Self::MAX_CLIPS)
+    }
+
+    /// The clip playing at `position` in the cycle and how far into it; `None` in a gap, past the end or with no clips.
+    pub fn at(&self, position: u64) -> Option<(usize, u64)> {
+        let k = (0..self.len()).rev().find(|&k| self.start_of(k) <= position)?;
+        let into = position - self.start_of(k);
+        (into < self.lengths[k]).then_some((k, into))
+    }
+
+    /// The field index of the first field an edit may not write, if any: 0 a clip after an unused slot, 1 a length not
+    /// above 0 for a clip, or not 0 for an unused slot, or a cycle longer than [`Playback::MAX_TIME`], 2 a gap past it, 3
+    /// an undefined flag, 4 padding not 0.
+    pub fn invalid_field(&self) -> Option<u32> {
+        let n = self.len();
+        if self.clips[n..].iter().any(|c| !c.is_none()) {
+            return Some(0);
+        }
+        if self.lengths[..n].contains(&0) || self.lengths[n..].iter().any(|&l| l != 0) {
+            return Some(1);
+        }
+        if self.gap > Playback::MAX_TIME {
+            return Some(2);
+        }
+        if self.cycle() > Playback::MAX_TIME {
+            return Some(1);
+        }
+        if self.flags & !playlist_flags::ALL != 0 {
+            return Some(3);
+        }
+        (self._pad != 0).then_some(4)
+    }
+}
+
+impl Component for Playlist {
+    const ID: ComponentId = ids::PLAYLIST;
+    const NAME: &'static str = "Playlist";
+    fn fields() -> Vec<FieldDesc> {
+        fields![Playlist;
+            "clips": clips, BlobRef, Playlist::MAX_CLIPS as u32;
+            "lengths": lengths, U64, Playlist::MAX_CLIPS as u32;
+            "gap": gap, U64, 1;
+            "flags": flags, U32, 1;
+            "_pad": _pad, U32, 1;
+        ]
+    }
+}
+
+/// [`Picture::flags`](super::Picture::flags)' bits; every other bit is 0.
+pub mod picture_flags {
+    /// Seen from behind too, mirrored. Clear, only from the front.
+    pub const BOTH_SIDES: u32 = 1;
+    /// Every defined bit.
+    pub const ALL: u32 = BOTH_SIDES;
+}
+
+/// A picture on an object (3.2): drawn on the object's local XY plane, or a box's +Z face, centred, its face toward +Z.
+/// World state like [`Light`], never read by the step.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+#[repr(C)]
+pub struct Picture {
+    /// The picture file's manifest (blobs.md 2a).
+    pub content: BlobRef,
+    /// Width and height, metres, both above 0.
+    pub size: [f32; 2],
+    /// [`picture_flags`].
+    pub flags: u32,
+    pub _pad: u32,
+}
+
+impl Picture {
+    /// The field index of the first field an edit may not write, if any: 0 no content, 1 a size not finite or not
+    /// above 0, 2 an undefined flag, 3 padding not 0.
+    pub fn invalid_field(&self) -> Option<u32> {
+        if self.content.is_none() {
+            return Some(0);
+        }
+        if !self.size.iter().all(|s| s.is_finite() && *s > 0.0) {
+            return Some(1);
+        }
+        if self.flags & !picture_flags::ALL != 0 {
+            return Some(2);
+        }
+        (self._pad != 0).then_some(3)
+    }
+}
+
+impl Component for Picture {
+    const ID: ComponentId = ids::PICTURE;
+    const NAME: &'static str = "Picture";
+    fn fields() -> Vec<FieldDesc> {
+        fields![Picture;
+            "content": content, BlobRef, 1;
+            "size": size, F32, 2, "m";
+            "flags": flags, U32, 1;
+            "_pad": _pad, U32, 1;
         ]
     }
 }
@@ -1205,6 +1512,10 @@ pub fn engine_registry() -> Registry {
     r.register_type::<SimSize>().expect("engine component");
     r.register_type::<Protection>().expect("engine component");
     r.register_type::<Sound>().expect("engine component");
+    r.register_type::<File>().expect("engine component");
+    r.register_type::<Playback>().expect("engine component");
+    r.register_type::<Picture>().expect("engine component");
+    r.register_type::<Playlist>().expect("engine component");
     r
 }
 
@@ -1232,6 +1543,10 @@ mod tests {
                 ("SimSize", 8),
                 ("Protection", 32),
                 ("Sound", 96),
+                ("File", 56),
+                ("Playback", 40),
+                ("Picture", 56),
+                ("Playlist", 400),
             ]
         );
     }
@@ -1271,8 +1586,7 @@ mod tests {
             f(&mut s);
             s.invalid_field()
         };
-        assert_eq!(bad(&|s| s.kind = sound_kind::CLIP), Some(0), "a reserved kind");
-        assert_eq!(bad(&|s| s.kind = sound_kind::SCRIPT), Some(0));
+        assert_eq!(bad(&|s| s.kind = sound_kind::SCRIPT), Some(0), "a reserved kind");
         assert_eq!(bad(&|s| s.generator = sound_gen::NONE), Some(1));
         assert_eq!(bad(&|s| s.generator = 2), Some(1));
         assert_eq!(bad(&|s| s.flags = 4), Some(2));
@@ -1293,6 +1607,101 @@ mod tests {
         assert_eq!(bad(&|s| s.params[7] = -0.0), Some(6), "-0 in an unused slot: equal sounds hash equal");
         assert_eq!(bad(&|s| s.asset = BlobRef::of(b"clip")), Some(7));
         assert_eq!(Sound::zeroed().invalid_field(), Some(1), "the zero row names no generator");
+        let clip = Sound {
+            kind: sound_kind::CLIP,
+            generator: sound_gen::NONE,
+            params: [0.0; 8],
+            asset: BlobRef::of(b"a manifest"),
+            ..dawn
+        };
+        assert_eq!(clip.invalid_field(), None, "a clip");
+        assert_eq!(Sound { generator: sound_gen::DAWN_V8, ..clip }.invalid_field(), Some(1), "a clip has no generator");
+        assert_eq!(Sound { seed: 1, ..clip }.invalid_field(), Some(3), "nor a variation");
+        assert_eq!(Sound { params: [1.0; 8], ..clip }.invalid_field(), Some(6), "nor parameters");
+        assert_eq!(Sound { asset: BlobRef::NONE, ..clip }.invalid_field(), None, "and none of its own for a playlist");
+    }
+
+    #[test]
+    fn a_position_is_a_function_of_the_row_and_the_frame() {
+        const S: u64 = 1_000_000;
+        let p = Playback { position: 10 * S, anchor: 600, duration: 240 * S, period: 0, playing: 1, _pad: 0 };
+        assert_eq!(p.at(600, 60), 10 * S);
+        assert_eq!(p.at(660, 60), 11 * S);
+        assert_eq!(p.at(601, 60), 10 * S + 16_666, "whole microseconds, rounded down");
+        assert_eq!(p.at(603, 60), 10 * S + 50_000, "and never adding the rounding up");
+        assert_eq!(p.at(690, 90), 11 * S, "at another rate");
+        assert_eq!(p.at(0, 60), 10 * S, "a frame before the anchor");
+        assert_eq!(p.at(u64::MAX, 60), 240 * S, "ended, however long ago");
+        assert_eq!(Playback { playing: 0, ..p }.at(1_000_000, 60), 10 * S, "paused");
+        // Four minutes of music and six of silence.
+        let bed = Playback { period: 600 * S, ..p };
+        assert_eq!(bed.at(600 + 60 * 300, 60), 310 * S, "in the pause");
+        assert_eq!(bed.at(600 + 60 * 590, 60), 0, "and from the start again");
+        assert_eq!(bed.at(600 + 60 * 600 * 1000, 60), 10 * S, "a thousand times over");
+        // Settling at any frame changes nothing later, where a second holds whole frames.
+        for f in [600, 720, 60_000] {
+            assert_eq!(bed.settled(f, 60).at(120_000, 60), bed.at(120_000, 60), "settled at {f}");
+        }
+        assert_eq!(p.invalid_field(), None);
+        assert_eq!(Playback::default().invalid_field(), None, "the zero row: nothing to play, paused");
+        assert_eq!(Playback { position: Playback::MAX_TIME + 1, ..p }.invalid_field(), Some(0));
+        assert_eq!(Playback { duration: Playback::MAX_TIME + 1, ..p }.invalid_field(), Some(2));
+        assert_eq!(Playback { period: 239 * S, ..p }.invalid_field(), Some(3), "shorter than what it repeats");
+        assert_eq!(Playback { playing: 2, ..p }.invalid_field(), Some(4));
+        assert_eq!(Playback { _pad: 1, ..p }.invalid_field(), Some(5));
+    }
+
+    #[test]
+    fn a_playlist_plays_each_clip_then_its_gap() {
+        const S: u64 = 1_000_000;
+        let mut l = Playlist { gap: 60 * S, ..Playlist::default() };
+        for (k, s) in [120, 150, 180].into_iter().enumerate() {
+            (l.clips[k], l.lengths[k]) = (BlobRef::of(&[k as u8 + 1]), s * S);
+        }
+        assert_eq!((l.len(), l.cycle(), l.invalid_field()), (3, 630 * S, None));
+        assert_eq!([0, 1, 2, 3].map(|k| l.start_of(k)), [0, 180 * S, 390 * S, 630 * S]);
+        assert_eq!(l.at(0), Some((0, 0)));
+        assert_eq!(l.at(120 * S), None, "the first gap");
+        assert_eq!(l.at(181 * S), Some((1, S)));
+        assert_eq!(l.at(569 * S), Some((2, 179 * S)));
+        assert_eq!((l.at(629 * S), l.at(9_999 * S)), (None, None));
+        // A playback without lengths of its own runs over the cycle: ten minutes in, the third clip's gap; then round.
+        let p = Playback { position: l.start_of(1), anchor: 0, playing: 1, ..Playback::default() }.over(Some(&l));
+        assert_eq!(l.at(p.at(60 * 5, 60)), Some((1, 5 * S)), "started at the second");
+        assert_eq!(l.at(p.at(60 * 451, 60)), Some((0, S)), "after the third and its gap, the first");
+
+        assert_eq!(Playlist::default().invalid_field(), None, "an empty list");
+        assert_eq!((Playlist::default().cycle(), Playlist::default().at(0)), (0, None));
+        let bad = |f: &dyn Fn(&mut Playlist)| {
+            let mut b = l;
+            f(&mut b);
+            b.invalid_field()
+        };
+        assert_eq!(bad(&|b| b.clips[1] = BlobRef::NONE), Some(0), "a hole");
+        assert_eq!(bad(&|b| b.lengths[1] = 0), Some(1), "a clip with no length");
+        assert_eq!(bad(&|b| b.lengths[5] = S), Some(1), "a length with no clip");
+        assert_eq!(bad(&|b| b.lengths[0] = Playback::MAX_TIME), Some(1), "a cycle past the longest");
+        assert_eq!(bad(&|b| b.lengths = [u64::MAX; 8]), Some(1), "and never an overflow");
+        assert_eq!(bad(&|b| b.gap = u64::MAX), Some(2));
+        assert_eq!(bad(&|b| b.flags = 2), Some(3));
+        assert_eq!(bad(&|b| b._pad = 1), Some(4));
+    }
+
+    #[test]
+    fn a_file_and_a_picture_name_the_field_an_edit_may_not_write() {
+        let f = File { content: BlobRef::of(b"m"), len: 3, kind: file_kind::SOUND, _pad: 0 };
+        assert_eq!(f.invalid_field(), None);
+        assert_eq!(File { content: BlobRef::NONE, ..f }.invalid_field(), Some(0));
+        assert_eq!(File { kind: 4, ..f }.invalid_field(), Some(2));
+        assert_eq!(File { _pad: 1, ..f }.invalid_field(), Some(3));
+        let p = Picture { content: BlobRef::of(b"m"), size: [0.4, 0.3], flags: 0, _pad: 0 };
+        assert_eq!(p.invalid_field(), None);
+        assert_eq!(Picture { content: BlobRef::NONE, ..p }.invalid_field(), Some(0));
+        for size in [[0.0, 0.3], [0.4, -0.3], [f32::NAN, 0.3], [0.4, f32::INFINITY]] {
+            assert_eq!(Picture { size, ..p }.invalid_field(), Some(1), "{size:?}");
+        }
+        assert_eq!(Picture { flags: 2, ..p }.invalid_field(), Some(2));
+        assert_eq!(Picture { _pad: 1, ..p }.invalid_field(), Some(3));
     }
 
     #[test]

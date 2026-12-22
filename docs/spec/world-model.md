@@ -808,7 +808,8 @@ Players call worlds **domains** (the user's ruling); the code keeps "world".
   to copy, hash and roll back.
 - **Engine components for M1** [I; each is one row, the exact fields are in the code and the schema:
   `crates/pe-world/src/components.rs`, reserved ids 3 to 11 after pe-sim's `Node` (1) and `Transform` (2), and
-  `Sound` at 17 (ids 12 to 16 are the per-preset components)]:
+  `Sound` at 17, `File` at 19, `Playback` at 20, `Picture` at 21 and `Playlist` at 24 (ids 12 to 16 and 18 are the
+  per-preset components; 22 and 23 are reserved for ones that haven't landed)]:
 
   | Component | Holds | Who writes it |
   |---|---|---|
@@ -820,7 +821,11 @@ Players call worlds **domains** (the user's ruling); the code keeps "world".
   | `BodyState` | derived: the simulated state of a bound body (linear and angular velocity, awake flag and sleep timer) and the physics digest of section 6.3 | pe-replica, at cut frames and on export |
   | `Appearance` | base colour, emissive colour, roughness, metalness, an optional material `BlobRef` | edits |
   | `Light` | kind, colour, intensity, range, a spot light's inner and outer cone angles (radians from the local -z axis, 0 ≤ inner ≤ outer ≤ π/2; exactly 0 for other kinds, so unused angles never hash two ways; an edit outside these is refused `Invalid` naming the angle; a `SetRow` changes the kind and the angles together, while field by field a spot becomes a point light by zeroing inner, then outer, then setting the kind) | edits |
-  | `Sound` | a sound source: its kind (a built-in generator; a clip and a script's generator are reserved and refused until they exist), the generator (the procedural dawn ambience), flags (enabled, spatial), a seed, a gain, a radius in metres, eight generator parameters and a clip's `BlobRef` (see **Sound** below) | edits |
+  | `Sound` | a sound source: its kind (a built-in generator, or a clip: a sound file; a script's generator is reserved and refused until it exists), the generator (the procedural dawn ambience), flags (enabled, spatial), a seed, a gain, a radius in metres, eight generator parameters and a clip's `BlobRef` (see **Sound** below) | edits |
+  | `File` | a file in the world: its content (a manifest's `BlobRef`, blobs.md 2a), length and kind (see **File** below) | edits |
+  | `Playback` | where a sound or a video is in its playing: position, anchor frame, duration, period, playing (see **Playback** below) | edits; the world anchors it at each write |
+  | `Picture` | a picture on the object's face: its content (a manifest), size in metres, flags | edits |
+  | `Playlist` | sound files played in turn: up to eight (manifests) with their lengths, the gap after each, flags (see **Playlist** below) | edits |
   | `Hand` | the owning `MemberKey`, side, grip, engaged, mode, strength (8.1) | created by world logic at admission, with its strength; then inputs of its owner only (section 8), which never write the strength |
   | `SimSize` | the simulation size of 3.5 | set at creation; edits |
   | `Protection` | the owning `MemberKey` (7.8) | edits by its owner |
@@ -835,6 +840,7 @@ Players call worlds **domains** (the user's ruling); the code keeps "world".
   | `Light` | yes | the demo's lamp; checked like an edit (the cone-angle rule) |
   | `Appearance` | yes | display only |
   | `Sound` | yes | display only (heard, never read by the step); checked like an edit (its field rules) |
+  | `File`, `Playback`, `Picture`, `Playlist` | no, and not read either, in the first version | nothing needs it yet; a script's write of `Playback` would have to settle it as an edit's does |
   | `Node` | no | the hierarchy API only; scripts create, destroy and orphan through the runner's commands |
   | `Name` | no | a `BlobRef`, and a script has no way to bring a blob into the world |
   | `Shape`, `Body` | no | pe-replica binds bodies from edits' footprints in M1; a later slice may report them as effects |
@@ -849,10 +855,12 @@ Players call worlds **domains** (the user's ruling); the code keeps "world".
   saved, and never read by the step. Each machine renders it locally from its own copy of the row, on its own
   playback clock from a random local offset at entry, so no host and no shared now are involved; nothing about it
   is sent beyond the edits. Its fields:
-  - `kind`: 0, a built-in generator. 1 (a clip in `asset`) and 2 (a script's generator, its payload undesigned) are
-    reserved, and an edit naming them is refused until they exist.
+  - `kind`: 0, a built-in generator. 1, a clip: the sound file in `asset`, or without one the files of the object's
+    `Playlist`, at the position its `Playback` gives, silent without a playback. 2 (a script's generator, its payload
+    undesigned) is reserved, and an edit naming it is refused until it exists. A clip has `generator` 0, `seed` 0 and
+    every `params` slot 0.
   - `generator`: 1, the procedural dawn ambience (breeze, distant birds, faint crickets), synthesized in realtime.
-    0 is "none", for the reserved kinds.
+    0 is "none", for a clip.
   - `flags`: bit 0 enabled (clear: muted for everyone, the world's mute; a player's own volume is a local setting,
     not in the row), bit 1 spatial. Every other bit is 0.
   - `seed`: chooses the generator's variation, never its phase; 0 is the generator's reference output.
@@ -864,10 +872,60 @@ Players call worlds **domains** (the user's ruling); the code keeps "world".
   - `params`: eight, the generator's own. The dawn ambience uses three, its breeze, bird and cricket layers' linear
     gains, each 0 to 4 (1 is the reference mix). Every unused slot is exactly 0. -0 is refused here and in `gain`,
     so two equal sounds hash equal.
-  - `asset`: a clip's blob, for the reserved clip kind; `BlobRef::NONE` otherwise.
-  An edit outside these is refused `Invalid` naming the field (0 kind, 1 generator, 2 flags, 4 gain, 5 radius,
+  - `asset`: a clip's file, by its manifest (blobs.md 2a); `BlobRef::NONE` for a playlist and for a generator.
+  An edit outside these is refused `Invalid` naming the field (0 kind, 1 generator, 2 flags, 3 seed, 4 gain, 5 radius,
   6 params, 7 asset). The source draws nothing in the world (invisible by default); it is found through the
   inspector, and it can sit on a visible object.
+- **File** (@ticket:primordial-engine/in-world-file-sharing-with-files-shown-as-icons-i): an object that carries a file,
+  to look at and to take a copy of. Its name is the object's `Name`. `content` is the file's manifest, which names its
+  chunks, so equal files are stored once whatever they are called. `len` (bytes) and `kind` (0 other, 1 picture, 2
+  sound, 3 video) are what its icon shows before the bytes are here. Both are hints an edit may set to anything: a
+  reader goes by the manifest and the bytes, never by them. Playing or showing a file is `Sound`'s and `Picture`'s work,
+  on the same object or another.
+- **Playback** (the same item): where a sound or a video is in its playing. It is agreed world state, though the world
+  has no host and its players share no "now", because it needs neither: the position is a function of the row and the
+  frame. For a playing row, at frame `f` in a world of `hz` frames a second, in whole microseconds, multiplied before
+  dividing:
+
+  `p(f) = position + (f - anchor) * 1,000,000 / hz`
+
+  Paused, it is `position`. With a `period` (0, or at least `duration`) it is taken modulo `period`, and past `duration`
+  it is silent: a repeat with a pause between, from the frame count alone. Without one it ends at `duration`. Each
+  machine hears or shows it at its own present, as it sees everything else.
+  - **Every write settles the row.** At an entry's frame `f`, the position reached becomes `position` and `anchor`
+    becomes `f`; then the written field applies. So pause and resume write `playing`, a skip writes `position`, and no
+    edit carries a clock value. Two players' presses of pause are one pause, since each writes a value. A press that
+    arrives late re-simulates from its frame, like any entry, and gives every machine the same row.
+  - **`anchor` is the world's own.** An edit that sets the field is refused; a whole row (a `Create`, a `SetRow`) is
+    anchored at its entry's frame, whatever anchor it names.
+  - **Undo** records the settled row, so undoing a skip returns to where it was then. An `Undelete` goes on from the
+    delete, without counting the time between; out of a deleted folder, from the position stored.
+  - **In a saved content** (2.5) the row is settled at the save and anchored at frame 0, since a frame of one world
+    means nothing in another; an insert anchors it again. A merge of two lines whose frame counts differ does the same:
+    it settles each `Playback` at its own side's frame and anchors it at the merged one.
+  - **An inert object's doesn't run.** Under a template or a folder it is stored, not played, so no time passes for it:
+    a copy of it, by an edit or by a script, a save and an undo all take the position stored, anchored at their own
+    frame. A copy of a live one goes on in step with it.
+  - **Known limits:** a song moved out of a folder without a copy or a save jumps ahead by the time since its last
+    write. One moved into a folder while it plays is stored at the position of its last write, not where it had got to,
+    so a copy of it starts from that older place. An edit re-sent after a split carries the row as its author last wrote
+    it, so a song started and then paused comes back paused where it was started.
+  - Limits: `position`, `duration` and `period` at most 30 days; `playing` 0 or 1. None of its fields may be per-player,
+    since a value beside the row would escape the settling.
+- **Playlist** (the same item, for the home's music): up to eight sound files played in turn, each followed by `gap`,
+  for a `Sound` of kind clip, instead of the sound's own `asset`. The object's `Playback` runs over the whole cycle,
+  every clip and every gap, so one position says which clip plays and how far into it. **The lengths are the list's:**
+  beside a `Playlist` the playback's own `duration` and `period` don't count, so the two rows can't disagree and
+  changing the gap is one edit.
+  - The clips fill the slots from the first, each with a length above 0; an unused slot is `BlobRef::NONE` and its
+    length 0. A cycle is at most 30 days. An edit outside these is refused (field 0 clips, 1 lengths, 2 gap, 3 flags).
+  - `flags` bit 0, random start: the genesis of a saved domain starts the list at a clip chosen from its line, so each
+    opening begins with another one, the same for everyone. Only genesis reads it; it writes the `Playback`'s position.
+  - **Known limits:** an edit of the list while it plays can move it to another place in the cycle, the same for
+    everyone. The clips are one field, so of two people's edits of different clips at one moment, the later stands.
+- **Picture** (the same item): a picture drawn on the object's local XY plane, centred, its face toward +Z; on an object
+  with a box `Shape`, on the box's +Z face instead, so a board carries it. `size` is its width and height in metres, both
+  above 0; `flags` bit 0 shows it from behind too, mirrored.
 - **The registry is world state** [I]. Today it is configuration shared by every peer [V `registry.rs:216-218`]. With
   a logic edit in M1 [U, U1], a script that declares components changes the schema at a frame. So:
   - engine components are registered by a line's first branch from the origin, under their reserved ids (2.3);
@@ -1107,7 +1165,7 @@ hashed bytes.
   reduces them to base dimensions itself.
 - **The engine's components** carry: `Transform.pos` m; `Shape.density` kg/m^3, `Shape.size` m; `Body.linear_damping`
   and `angular_damping` 1/s; `BodyState.linear` m/s, `angular` rad/s, `sleep_time` s; `Light.range` m, `inner_angle` and `outer_angle` rad;
-  `Sound.radius` m;
+  `Sound.radius` m; `Picture.size` m;
   `SimSize.metres` m. Every other engine field has none.
 - **Scripted components** (logic.md) declare units through the same description; pe-logic passes them into
   `FieldDesc`, and the same check applies.

@@ -32,7 +32,8 @@ crates/pe-seams (S1-S6, RULINGS.md).
 | MCP | pe-mcp's transports on a tokio runtime of 2 workers; handlers call WorldApi through `spawn_blocking` (WS-api O9) | the token store (pe-app's, O9) | pe-app |
 | Worker | the physics self-test, when pe-diverge asks for one (M1); from M2 also background re-simulation and merges on a second replica copy | its own scratch physics world | the simulation thread's stack, because from M2 it runs guests |
 | I/O | writing fault bundles (M1) and saves (M5) | the data directory | pe-app |
-| World sound | `pe-world-sound`: one generator per sounding object in the newest view (world-model.md 3.2 `Sound`), rendered about 85 ms ahead into a ring the audio callback mixes (docs/steam-audio-trial.md, "World sound"). Only where Steam Audio runs: no Steam Audio, no world sound | the generators | pe-app, for the whole run |
+| World sound | `pe-world-sound`: one generator or file player per sounding object in the newest view (world-model.md 3.2 `Sound`, `Playback`), rendered about 85 ms ahead into a ring the audio callback mixes (docs/steam-audio-trial.md, "World sound"). Only where Steam Audio runs: no Steam Audio, no world sound | the generators and the decoders | pe-app, for the whole run |
+| Pictures | `pe-faces`: decodes the pictures the renderer asks for and draws files' cards (4.7; render.md 6, "Faces"), from the present world's blobs | the images | pe-app, one per presenter |
 
 - **One code path for the event loop.** winit's loop must run on the main thread on some platforms (render.md 3);
   pe-app runs it there on every platform, so there is one order of events to test.
@@ -2153,7 +2154,9 @@ session's socket, connected sessions too, from its own replica; nothing is a wor
 - **Sizes before the download:** "placeable" is the take-out's insert's own rule on the copy's blob references
   (`pe_api::edit::insert_fits`: every blob travels in the change, and its names' and carried bytes are within one
   change's caps, 1 KiB and 768 KiB), which keeps a copy far under pe-net's `L_browse_copy`. A root that isn't is listed
-  so, and its copy is refused `TooLarge` before anything is copied. Slice 3b's row inserts a listed copy.
+  so, and its copy is refused `TooLarge` before anything is copied. Slice 3b's row inserts a listed copy. An object that
+  holds a file (a picture, a sound) is never placeable, since only members fetch a file's bytes: the list says so, its copy
+  is refused `Files`, and the page says "Join this domain to take out an object with files".
 - **Copies taken from this machine:** each copy served is noted on this machine only, in `copies-taken.txt` beside the
   identity: who (the key), what (the object's name), how often and when last; repeats of one key and object fold into
   one line, at most 1,000 lines, newest first. A copy is noted when its answer is built, so a copy whose transfer was
@@ -2188,6 +2191,33 @@ they are in (design api-eng/q6/design.md 6; `crate::browsing`, `crate::mydomain`
   domain any more".
 - One request at a time per browse (pe-net's rule): a take-out asked while a list is under way waits its turn. Past 5
   minutes a browse asks nothing new, and a copy under way still arrives, as the server lets it finish.
+
+### 4.7 Files in the world (M3, A2)
+
+Any file a player brings in becomes an object of its own, for everyone, and stays (the user, 2026-12-21: "evrything opens
+as a new device / object automstically"). `crate::media` makes the object:
+
+| The file | Its object |
+|---|---|
+| A sound this build decodes (WAV, FLAC, MP3, Ogg Vorbis; AAC in M4A with the `aac` feature, which the kits have) | A card with play, pause and restart on it, a `Sound` and a `Playback` that already runs |
+| A picture (PNG, JPEG, WebP, a GIF's first frame) | A board of its shape, its longer side 0.6 m, with a `Picture` on it, turned as its camera said |
+| Anything else | A card: a drawing of its kind, its name, its size |
+
+- **Bringing one in:** the Archive (`crate::archive`) lists every file in the folders the player allowed; one that is neither an
+  `.obj` nor a saved object goes to `crate::media::Bring`. It says "Sharing with everyone here:", and the object stands on a foot
+  in front of the player, facing them. Copies are saved where the Archive saves, in the Gnosarium folder.
+- **What a file is** comes from its first bytes, never from its name. One that says it is a sound or a picture and doesn't
+  decode is a card. The game never runs a file, and opens none but with its decoders.
+- **Its bytes** go into this machine's store in chunks before the edit is made, and the others fetch them (blobs.md 2a). A
+  card shows how much has come.
+- **The buttons on a sound** (`crate::mediaui`): aim within 5 m and press. A press is an ordinary edit of the `Playback`, so
+  everyone hears the same, and whoever may edit the object may press. Beside its buttons a card is grabbed like anything.
+- **Taking a copy:** while a local hand holds a file, a panel by that hand offers to save it on this PC, at the holding hand's
+  trigger or R in the window. Only that player sees it. A program (by its name, as the system judges it) takes a second
+  press. On Windows a copy is marked as come from the internet, so Windows warns before it runs.
+- **Hiding a person's media** (`crate::hidden`): the People page lists whoever's pictures, sounds and files are in the world,
+  gone players too, each with Hide or Show. Hidden, their cards and boards are blank and their files silent, for this player
+  only: `media.player.<member key>.hidden` in the local settings.
 
 ## 5. What pe-app needs from each crate
 

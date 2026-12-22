@@ -310,6 +310,116 @@ fn an_item_whose_parent_is_before_the_latest_top_is_refused() {
     assert_eq!(Content::decode(&bad.encode()), Err(ContentError::Malformed("parent")));
 }
 
+/// A home at its first frame with a file of `n` bytes in it, named "song.ogg", taken in to `store` first.
+fn with_file(store: &BlobStore, n: usize) -> (pe_world::World, pe_core::ObjectId, pe_world::BlobRef) {
+    use pe_world::components::{File, file_kind};
+    let bytes: Vec<u8> = (0..n).map(|i| (i * 31 + i / 251 + (i >> 20) * 7) as u8).collect();
+    let (content, len) = pe_world::file::take_in(&mut &bytes[..], store).expect("taken in");
+    let mut w = pe_world::World::new(1, store.clone());
+    let id = pe_core::ObjectId::from_u128(9);
+    w.create(id, None, MemberKey([1; 32]), pe_world::GENESIS).expect("an object");
+    w.insert(id, Transform::at(Pos::ORIGIN)).expect("placed");
+    let text = store.put(b"song.ogg");
+    w.insert(id, Name { text }).expect("named");
+    w.insert(id, File { content, len, kind: file_kind::SOUND, _pad: 0 }).expect("a file");
+    (w, id, content)
+}
+
+/// A file is saved with every chunk, comes back with them, and keeps them when its object alone is taken out.
+#[test]
+fn a_saved_file_keeps_its_chunks() {
+    use pe_world::file::{CHUNK, Manifest};
+    let store = BlobStore::default();
+    let n = 2 * CHUNK as usize + 99;
+    let (w, id, content) = with_file(&store, n);
+    let c = Content::from_world(&w, &[id], Pos::ORIGIN).expect("saved");
+    assert_eq!((c.missing, c.blobs.len()), (0, 5), "its name, its manifest and three chunks");
+    let back = Content::decode(&c.encode()).expect("reads back");
+    assert_eq!(back, c);
+    let reg = w.store().registry();
+    assert_eq!(back.subtree(0, reg).expect("a top"), c, "alone, with its chunks");
+    let elsewhere = BlobStore::default();
+    let actor = Actor::Person;
+    back.transactions(reg, &elsewhere, Target::Root, Pos::ORIGIN, actor, "insert").expect("placed");
+    let m = Manifest::of(&elsewhere, &content).expect("its manifest");
+    assert_eq!(m.held(&elsewhere), n as u64, "every byte is in the other store");
+    let shape = Content::shape_in_world(&w, id).expect("its shape");
+    assert!(shape.files, "a copy names a file");
+    assert_eq!(shape.blobs.len(), 2, "its name and its manifest; the chunks aren't listed");
+}
+
+/// A home holding a file still on its way saves: the file's row stays, and what isn't here is counted. A missing
+/// simulation blob still refuses, since a copy without it would be another shape.
+#[test]
+fn a_home_with_a_file_still_downloading_saves() {
+    use pe_world::components::{File, Shape, shape_kind};
+    use pe_world::file::CHUNK;
+    let (_, _, content) = with_file(&BlobStore::default(), CHUNK as usize + 9);
+    // Another machine: it has the object, whose manifest came in the entry, and one of the two chunks.
+    let full = BlobStore::default();
+    let (w, id, _) = with_file(&full, CHUNK as usize + 9);
+    let here = BlobStore::default();
+    here.put(&full.get(&content).expect("the manifest"));
+    let first = pe_world::file::Manifest::of(&full, &content).unwrap().chunks().next().unwrap();
+    here.put(&full.get(&first).unwrap());
+    let mut mine = pe_world::World::new(1, here);
+    mine.create(id, None, MemberKey([1; 32]), pe_world::GENESIS).expect("an object");
+    mine.insert(id, Transform::at(Pos::ORIGIN)).expect("placed");
+    let row = *w.store().get::<File>(id).unwrap();
+    mine.insert(id, row).expect("a file");
+    let c = Content::from_world(&mine, &[id], Pos::ORIGIN).expect("saves");
+    assert_eq!((c.missing, c.blobs.len()), (1, 2), "the manifest and one chunk; the other is still coming");
+    let kept = c.items[0].rows.iter().find(|r| r.0 == pe_world::components::ids::FILE).expect("the file's row");
+    assert_eq!(kept.1, bytemuck::bytes_of(&row), "it still names the file");
+
+    let mesh = pe_world::BlobRef::of(&[5; 300]);
+    mine.insert(id, Shape { kind: shape_kind::MESH, mesh, size: [1.0; 3], ..Shape::default() }).expect("a shape");
+    assert_eq!(Content::from_world(&mine, &[id], Pos::ORIGIN), Err(ContentError::MissingBlob(mesh)));
+}
+
+/// A list's files are all saved, not only the first, and its shape names files whichever slot holds one.
+#[test]
+fn a_playlist_keeps_every_file_s_chunks() {
+    use pe_world::components::Playlist;
+    use pe_world::file::take_in;
+    let store = BlobStore::default();
+    let mut w = pe_world::World::new(1, store.clone());
+    let id = pe_core::ObjectId::from_u128(9);
+    w.create(id, None, MemberKey([1; 32]), pe_world::GENESIS).expect("an object");
+    let mut l = Playlist::default();
+    for k in 0..3 {
+        let song = vec![k as u8; 1000 * (k + 1)];
+        (l.clips[k], l.lengths[k]) = (take_in(&mut &song[..], &store).expect("taken in").0, 1_000_000);
+    }
+    w.insert(id, l).expect("a list");
+    let c = Content::from_world(&w, &[id], Pos::ORIGIN).expect("saved");
+    assert_eq!((c.missing, c.blobs.len()), (0, 6), "three manifests and their chunks");
+    assert_eq!(c.subtree(0, w.store().registry()).expect("a top").blobs.len(), 6);
+    let shape = Content::shape_in_world(&w, id).expect("its shape");
+    assert_eq!((shape.files, shape.blobs.len()), (true, 3));
+}
+
+/// Two saves of a home where only a song played on compare equal; a pause or anything else doesn't.
+#[test]
+fn a_song_that_only_plays_on_is_no_change() {
+    use pe_world::components::Playback;
+    let store = BlobStore::default();
+    let (mut w, id, _) = with_file(&store, 10);
+    let p = Playback { position: 0, anchor: 0, duration: 9_000_000, period: 0, playing: 1, _pad: 0 };
+    w.insert(id, p).expect("playing");
+    let save = |w: &pe_world::World| Content::from_world(w, &[id], Pos::ORIGIN).expect("saved");
+    let a = save(&w);
+    w.set_frame(pe_core::Frame(120));
+    let b = save(&w);
+    assert_ne!(a, b, "two seconds on");
+    assert!(a.plays());
+    assert_eq!(a.at_rest(), b.at_rest());
+    w.insert(id, Playback { playing: 0, ..p }).expect("paused");
+    let c = save(&w);
+    assert!(!c.plays());
+    assert_ne!(c.at_rest(), a.at_rest());
+}
+
 /// (The domain browsing services, phase 1b; @coordinator-opus's ruling (a)) One object inside a folder is copied on its
 /// own: `subtree_of` gives it and its subtree as content of its own, standing where it stood (its transform composed
 /// down from its top-level ancestor's, rotation included); a top-level item's is `subtree`'s.
@@ -387,4 +497,53 @@ fn an_object_under_another_is_copied_out_of_a_world_at_its_world_pose() {
 /// Equal to within f32 rotation's rounding.
 fn near(a: [f64; 3], b: [f64; 3]) -> bool {
     a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-5)
+}
+
+/// A song and a file inside a folder, each taken out on its own: from a running home and from a saved one it keeps every
+/// chunk, and the song goes on from where the folder stopped it. One whose bytes never all came says so.
+#[test]
+fn a_song_taken_out_of_a_folder_keeps_its_chunks_and_its_place() {
+    use pe_world::components::{File, Folder, Playback, ids};
+    use pe_world::file::CHUNK;
+    let store = BlobStore::default();
+    let n = 2 * CHUNK as usize + 99;
+    let (mut w, song, _) = with_file(&store, n);
+    let folder = pe_core::ObjectId::from_u128(10);
+    w.create(folder, None, MemberKey([1; 32]), pe_world::GENESIS).expect("a folder");
+    w.insert(folder, Transform::at(Pos::ORIGIN)).expect("placed");
+    w.insert(folder, Folder::default()).expect("a folder");
+    let plain = pe_core::ObjectId::from_u128(11);
+    w.create(plain, Some(folder), MemberKey([1; 32]), pe_world::GENESIS).expect("a file in it");
+    let row = *w.store().get::<File>(song).unwrap();
+    w.insert(plain, row).expect("a file");
+    let inside = pe_core::ObjectId::from_u128(12);
+    w.create(inside, Some(folder), MemberKey([1; 32]), pe_world::GENESIS).expect("a song in it");
+    w.insert(inside, row).expect("a file");
+    let p = Playback { position: 3_000_000, anchor: 0, duration: 9_000_000, period: 0, playing: 1, _pad: 0 };
+    w.insert(inside, p).expect("stored playing");
+    w.set_frame(pe_core::Frame(600));
+    let reg = w.store().registry().clone();
+    let saved = Content::from_world(&w, &[folder], Pos::ORIGIN).expect("saved");
+    let saved = Content::decode(&saved.encode()).expect("reads back");
+    let place = |c: &Content| {
+        let row = c.items[0].rows.iter().find(|r| r.0 == ids::PLAYBACK)?;
+        Some(bytemuck::pod_read_unaligned::<Playback>(&row.1))
+    };
+    for (id, playing) in [(plain, None), (inside, Some(p))] {
+        let live = Content::object_from_world(&w, id, Pos::ORIGIN).expect("taken out of the running home");
+        let item = saved
+            .items
+            .iter()
+            .position(|it| it.parent.is_some() && it.rows.iter().any(|r| r.0 == ids::PLAYBACK) == playing.is_some());
+        let kept = saved.subtree_of(item.expect("it is saved") as u32, &reg).expect("taken out of the saved one");
+        for c in [&live, &kept] {
+            assert_eq!((c.items.len(), c.missing, c.blobs.len()), (1, 0, 4), "its manifest and three chunks");
+            assert_eq!(place(c), playing, "a folder stops time");
+        }
+    }
+    let mut part = saved.clone();
+    let chunk = pe_world::file::Manifest::of(&store, &row.content).unwrap().chunks().next().unwrap();
+    part.blobs.remove(&chunk.hash).expect("it was there");
+    assert_eq!(part.subtree_of(1, &reg).expect("still an object").missing, 1);
+    assert_eq!(part.subtree(0, &reg).expect("the folder").missing, 2, "both objects lack it");
 }

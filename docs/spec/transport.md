@@ -1295,9 +1295,9 @@ Built in `pe_net::browse` and the Core [V `pe-net/tests/browse.rs`].
 - **A reply** starts with its kind, the request id and its declared length, checked against the kind's bound before a
   byte more is read: a `List` at most `L_browse_list` (at most `N_browse_list` roots), an `Object` (the copy's
   `Content::encode`, opaque to pe-net) at most `L_browse_copy`, a refusal one byte (`Unavailable`, `Protected`,
-  `Unknown`, `TooLarge`, `Busy`). Then exactly that many bytes: an oversized declared length, a short stream, bytes
+  `Unknown`, `TooLarge`, `Busy`, `Files`). Then exactly that many bytes: an oversized declared length, a short stream, bytes
   left over, a count over the cap, unknown flags, or a reply to nothing asked is a fault [V, a row each]. A list's root
-  is its id, its name (at most 128 B), its map place in whole centimetres, its glyph, and protected and placeable flags.
+  is its id, its name (at most 128 B), its map place in whole centimetres, its glyph, and flags: protected, placeable, and holding a file.
   A reply the app builds over its bound goes as `TooLarge`.
 - **Limits bind by source address,** since keys are free: at most `N_browse` connections served at once and
   `N_browse_src` from one source (an IPv4 address, an IPv6 /64; IPv4-mapped as IPv4). Past them the connection closes

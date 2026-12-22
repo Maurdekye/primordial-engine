@@ -1713,7 +1713,7 @@ world-model.md 3.7. Four answers of @coordinator-opus (2026-11-27) fill gaps:
 - Q-A3 (a): a shared script's write to a decoupled field sets the base value.
 - Q-A4, widened (the user, 2026-11-29: "arbitrary fields on components ought to be decoupleable in isolation of
   scripts writing to them or not"; @coordinator-opus's rulings of 2026-11-30): any value field of any component, a
-  script's or the engine's, is eligible, set by a manifest or by a `SetFieldMode` with no script. Four things are
+  script's or the engine's, is eligible, set by a manifest or by a `SetFieldMode` with no script. Five things are
   excluded, kept in one list (pe-world `per_player::NOT_PER_PLAYER`) so a later ruling flips one entry:
   - the components the fixed step reads: `Node`, `Transform`, `Name` (a "Templates" root makes its subtree inert),
     `Shape`, `Body`, `BodyState`, `Hand`, `SimSize` and `Player`;
@@ -1726,7 +1726,9 @@ world-model.md 3.7. Four answers of @coordinator-opus (2026-11-27) fill gaps:
     with the kind, so a row assembled field by field could read as a light that can't exist; and `Folder.flags`,
     reserved and always 0. `Sound.kind`, `Sound.generator` and `Sound.flags` are enums and bits, for the same
     reason as `Light.kind`, and `Sound.params`, whose range and unused slots the generator decides, is spanned by
-    one rule like a light's angles.
+    one rule like a light's angles. `Picture.flags` is bits too;
+  - whole rows one rule spans: `File`, whose length and kind describe its content, `Playback`, which every write
+    settles, and `Playlist`, whose clips, lengths and gap make one cycle (world-model.md 3.2).
   A script's tag and padding fields are never eligible. The numeric selectors (sum, average, min, max) read numbers
   only. A published value keeps its row's own rules, as an edit would (a light's angles fit its kind, a folder's
   reserved flags stay 0, a sound's fields fit its kind and generator). Scripts read per-player values, and a

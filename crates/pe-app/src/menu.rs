@@ -226,6 +226,10 @@ pub trait MenuHost: Send {
     fn settings(&self) -> Option<crate::settings::Settings> {
         None
     }
+    /// The setting that hides a person's pictures, sounds and files (crate::hidden), for People.
+    fn hidden(&self) -> Option<crate::hidden::Hidden> {
+        None
+    }
     /// The dashes' poses for others (crate::dash_pose): the menu sets this player's open dash and draws the blank
     /// outline of each other player's. `None`: a session no one else sees.
     fn dash_poses(&self) -> Option<crate::dash_pose::DashPoses> {
@@ -324,6 +328,8 @@ pub struct Menu {
     people_page: crate::people_page::PeoplePage,
     /// The other players in the shown frame, for People ([`others_in`]).
     others: Vec<pe_seams::MemberKey>,
+    /// Whose pictures, sounds and files are in that frame, for People ([`crate::hidden::media_of`]).
+    media: Vec<pe_seams::MemberKey>,
     /// The other players' heads and hands in the latest frame with a view ([`seen_in`]), which their dashes'
     /// outlines must stand near (crate::dash_pose); kept when a frame has no view, so an outline doesn't flicker.
     seen: Vec<(pe_seams::MemberKey, pe_seams::Pos)>,
@@ -505,6 +511,7 @@ impl Menu {
             keyboard: false,
             people_page: Default::default(),
             others: Vec::new(),
+            media: Vec::new(),
             seen: Vec::new(),
             take_hold: None,
             fog_closing: false,
@@ -582,6 +589,7 @@ impl Menu {
                 // (The Private item) Invite and Remove while the domain has an Access row.
                 let invited = self.host.access().map(|_| self.host.invited());
                 self.people_page.set_invited(invited);
+                self.people_page.set_media(self.host.hidden().map(|h| (h, self.media.clone())));
                 Some(self.people_page.view(&self.others, settings.as_ref()))
             }
             Section::MyDomain => {
@@ -1181,6 +1189,7 @@ impl Ui for Menu {
             && let Some(view) = &input.view
         {
             self.others = others_in(view);
+            self.media = crate::hidden::media_of(view);
         }
         let poses = self.host.dash_poses();
         if poses.is_some()
@@ -1448,6 +1457,8 @@ pub struct AppHost {
     browser: Option<std::sync::Arc<crate::browse::Browser>>,
     /// The local settings store while voice runs (crate::settings).
     settings: Option<crate::settings::Settings>,
+    /// Whose pictures, sounds and files this player hides (crate::hidden).
+    hidden: Option<crate::hidden::Hidden>,
     /// The dashes' poses for others (crate::dash_pose).
     dash_poses: Option<crate::dash_pose::DashPoses>,
     /// A standing desync (crate::desync_choice).
@@ -1463,6 +1474,7 @@ impl AppHost {
             notes: None,
             browser: None,
             settings: None,
+            hidden: None,
             dash_poses: None,
             desync_choice: None,
         }
@@ -1492,6 +1504,12 @@ impl AppHost {
     /// The mic switch, People and the voice volume use `settings`, the store voice reads (crate::settings).
     pub fn with_settings(mut self, settings: crate::settings::Settings) -> AppHost {
         self.settings = Some(settings);
+        self
+    }
+
+    /// People hides a person's pictures, sounds and files through `hidden`, which what draws and plays them reads.
+    pub fn with_hidden(mut self, hidden: crate::hidden::Hidden) -> AppHost {
+        self.hidden = Some(hidden);
         self
     }
 
@@ -1563,6 +1581,10 @@ impl MenuHost for AppHost {
 
     fn settings(&self) -> Option<crate::settings::Settings> {
         self.settings.clone()
+    }
+
+    fn hidden(&self) -> Option<crate::hidden::Hidden> {
+        self.hidden.clone()
     }
 
     fn dash_poses(&self) -> Option<crate::dash_pose::DashPoses> {
@@ -2320,6 +2342,7 @@ mod tests {
             appearance: None,
             light: None,
             sound: None,
+            face: None,
             radius: 0.05,
             hand_of: Some((of, Hand::Left)),
             body_of: None,

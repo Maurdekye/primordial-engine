@@ -7,6 +7,10 @@ publish.workspace = true
 description = "The application: threads, wiring, invites, configuration, the demo script"
 
 [features]
+# Decodes AAC in M4A files. A switch of its own because AAC may need a patent licence where a program that decodes it is
+# given out. The user decided that every format ships (2026-12-22), so scripts/friend-kit/features.txt turns it on for
+# the kits. Without it an M4A is a plain file.
+aac = ["symphonia/aac", "symphonia/isomp4"]
 steam-audio-trial = ["pe-render/audio-trial", "dep:cpal", "dep:libloading", "dep:sha2"]
 
 [target.'cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))'.dependencies]
@@ -50,6 +54,13 @@ pe-diverge = { path = "../pe-diverge" }
 pe-voice = { path = "../pe-voice" }
 # The physics self-test pe-diverge asks for (src/diverge.rs; divergence.md 5, step 2).
 pe-physics = { path = "../pe-physics" }
+# Sound files other players bring in (clip.rs): pure Rust, no native code. Only the formats PE takes. Never `opt-simd`:
+# without it no `unsafe` code sees a stranger's file (docs/untrusted-media.md).
+symphonia = { version = "=0.6.1", default-features = false, features = ["wav", "pcm", "flac", "mp3", "ogg", "vorbis"] }
+# Pictures other players bring in (picture.rs): pure Rust, no native code. Only the formats PE takes. JPEG by zune-jpeg
+# itself, without `x86` and `neon`, which makes it safe Rust; never `image`'s `jpeg`, which turns them on.
+image = { version = "=0.25.10", default-features = false, features = ["png", "webp", "gif"] }
+zune-jpeg = { version = "=0.5.15", default-features = false, features = ["std"] }
 # The genesis record's session nonce: the OS's randomness, the getrandom pe-net-crypto uses (src/genesis.rs).
 getrandom = "0.4"
 # The MCP thread's runtime (app.md 1): pe-mcp's transports run on tokio, the version pe-mcp uses.

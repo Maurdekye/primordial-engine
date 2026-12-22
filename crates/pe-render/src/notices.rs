@@ -831,6 +831,7 @@ mod tests {
             appearance: None,
             light: None,
             sound: None,
+            face: None,
             radius: 0.09,
             hand_of: Some((member, Hand::Right)),
             body_of: None,

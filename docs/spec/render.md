@@ -262,6 +262,7 @@ impl DepthRange { pub fn xr_depth_info(&self) -> XrDepthInfo; }   // min/max dep
 | A display mesh `BlobRef` | The mesh when its bytes are here; its bounding box until then (world-model 3.4) |
 | `Appearance` | Base colour, emissive, roughness, metalness: a small PBR-ish forward shader (Lambert plus GGX specular), one material uniform per instance |
 | `Light` | Forward-lit: up to 256 point and spot lights per view, picked by distance and intensity from those whose reach touches the view (`lights.rs`; a headset's two eyes are one view), so lamps behind the camera never put out one in front. An average pixel is shaded with at most 16 of them (`light_limit.rs`): where more overlap, the weakest fade out. A light grid gives each pixel only the lights that may reach it (`light_grid.rs`: 16 × 16 columns and 32 depth slices round the view, built on the CPU, looked up by position, one grid for both eyes); plus one directional key light from the world's environment. Only the key light casts a shadow in M1 (R3) |
+| `face`: a picture or a file's card (S5 v1.17) | A textured quad on the object, below ("Faces") |
 | Hands (`hand_of`) and the own hands | Section 8 |
 
 - **Invisible by default** (the user: "all things that do not directly render should be invisible by default, as in
@@ -317,6 +318,15 @@ impl DepthRange { pub fn xr_depth_info(&self) -> XrDepthInfo; }   // min/max dep
     (1.35). The CPU takes 0.16 ms a frame with no lamp and 0.41 with 256 (0.23).
   - **Which way to shade** [V, same runs]: a light that reaches every pixel costs about 7 % more through the grid, or
     22 % if it has no end. So a view goes through it when the load is under 0.7 of its lights, or they are over 16.
+- **Faces** (`faces.rs`): a picture, or the card a file is drawn as, on an object's +Z side.
+  - It is a thing in the world, unlike an overlay: lit, fogged and depth-tested with the object, 0.5 mm off its surface.
+    A part under half opaque is cut out, not blended. A picture shows from its front, and from behind too (mirrored) if
+    the world says so; a card is on the front and the back.
+  - Images come from a `FaceSource` the app gives the renderer (pe-app `picture`), asked each frame and never blocking. A
+    file still arriving shows its progress; one that isn't a picture this build reads says so.
+  - An image has all its smaller levels, averaged in linear light. At most 4 MB are uploaded a frame, smallest level first,
+    and the face is drawn once its texture is whole. A texture is freed ~10 s after it was last drawn, like a mesh's.
+  - A face casts no shadow of its own: the object it is on does.
 
 - **Batching:** one instanced draw per (mesh, pipeline). Instances are rewritten each frame from the display layer's
   drawn poses: 500 balls is 500 × 80 bytes, trivial to upload.

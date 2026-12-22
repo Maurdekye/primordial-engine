@@ -137,3 +137,45 @@ fn fs_overlay(i: OOut) -> @location(0) vec4<f32> {
     let t = textureSample(ov_tex, ov_smp, i.uv);
     return vec4<f32>(encode(t.rgb), t.a);
 }
+
+// A face (faces.rs): an image on an object's front, lit and fogged as the object is. Its instance's model carries its
+// size; the square's X and Y are -0.5 to 0.5.
+@group(2) @binding(0) var face_tex: texture_2d<f32>;
+@group(2) @binding(1) var face_smp: sampler;
+
+struct FOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) world: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) eye: vec3<f32>,
+    @location(3) uv: vec2<f32>,
+    @location(4) both: f32,
+    @location(5) rough: f32,
+};
+
+@vertex
+fn vs_face(v: VIn/*VIEW*/) -> FOut {
+    let vi = VIEW_INDEX;
+    let w = model_of(v) * vec4<f32>(v.pos, 1.0);
+    var o: FOut;
+    o.clip = g.view_proj[vi] * w;
+    o.eye = g.eye[vi].xyz;
+    o.world = w.xyz;
+    o.normal = normal_of(v);
+    o.uv = vec2<f32>(v.pos.x + 0.5, 0.5 - v.pos.y);
+    o.both = v.params.x;
+    o.rough = v.emissive_rough.w;
+    return o;
+}
+
+// A see-through part of the image is cut out, not blended, so faces need no sorting and always write their depth.
+@fragment
+fn fs_face(i: FOut) -> @location(0) vec4<f32> {
+    let t = textureSample(face_tex, face_smp, i.uv);
+    let ahead = dot(i.normal, i.eye - i.world) > 0.0;
+    if t.a < 0.5 || (!ahead && i.both < 0.5) {
+        discard;
+    }
+    let n = select(-i.normal, i.normal, ahead);
+    return vec4<f32>(finish(shade_at(i.world, n, i.eye, t.rgb, vec3<f32>(0.0), i.rough, 0.0), i.world, i.eye), 1.0);
+}

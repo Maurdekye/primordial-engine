@@ -137,6 +137,8 @@ pub struct Scene {
     /// Flat textured quads drawn after `items` and before `front`, without the depth test, in order (a later one over
     /// an earlier one): the notices strip (render.md 8.1), the menus' panels and pointers (render.md 8.2).
     pub overlays: Vec<Overlay>,
+    /// What objects show on their fronts (faces.rs): lit and depth-tested like the objects they are on.
+    pub faces: Vec<crate::faces::FaceItem>,
     /// The players' foxes (render.md 8.5): skinned, lit, shadowed and depth-tested like `items`.
     pub avatars: Vec<crate::skin::AvatarItem>,
 }
@@ -235,6 +237,7 @@ impl Scene {
             if let Some(l) = o.light {
                 s.lights.push(LightItem { id: o.id, pose, light: l });
             }
+            crate::faces::faces_of(o, pose, o.scale, false, &mut s.faces);
             if let Some((shape, appearance, radius)) = drawn_look(o) {
                 s.items.push(DrawItem {
                     id: o.id,
@@ -272,15 +275,19 @@ impl Scene {
             let mine = own.get(&d.id).copied().unwrap_or_default();
             let moved = placed.get(&d.id);
             let (pose, factor) = moved.map_or((d.pose, [1.0; 3]), |p| (p.pose, p.scale.as_vec3().to_array()));
+            let scale = std::array::from_fn(|k| (o.scale[k] * factor[k]).min(f32::MAX));
             if let Some(l) = o.light {
                 s.lights.push(LightItem { id: o.id, pose, light: mine.light(l) });
             }
+            // The own hands and what they hold: never under a notice (render.md 8.1).
+            let front = o.flags.contains(ViewFlags::OWN_HAND) || o.flags.contains(ViewFlags::HELD_LOCAL);
+            crate::faces::faces_of(o, pose, scale, front, &mut s.faces);
             let Some((shape, appearance, radius)) = drawn_look(o) else { continue };
             let appearance = if o.appearance.is_some() { mine.appearance(appearance) } else { appearance };
             let item = DrawItem {
                 id: o.id,
                 pose,
-                scale: std::array::from_fn(|k| (o.scale[k] * factor[k]).min(f32::MAX)),
+                scale,
                 shape,
                 appearance,
                 radius: (radius * factor.into_iter().fold(0.0, f32::max)).min(f32::MAX),
@@ -288,8 +295,7 @@ impl Scene {
                 // A placed object wasn't drawn where the ghost would be.
                 ghost: d.cue.filter(|c| c.ghost_alpha > 0.0 && moved.is_none()).map(|c| (c.ghost, c.ghost_alpha)),
             };
-            // The own hands and what they hold: never under a notice (render.md 8.1).
-            if o.flags.contains(ViewFlags::OWN_HAND) || o.flags.contains(ViewFlags::HELD_LOCAL) {
+            if front {
                 s.front.push(DrawItem { outline: None, ghost: None, ..item });
             } else {
                 s.items.push(item);
@@ -535,6 +541,8 @@ const _: () = assert!(std::mem::size_of::<Globals>() as u64 <= SLOT);
 enum MeshKey {
     Sphere,
     Box,
+    /// The unit square in the XY plane that a face is drawn on (faces.rs).
+    Square,
     /// A unit-radius capsule whose half-height is this many 64ths of its radius.
     Capsule(u32),
     /// A mesh blob's own triangles (mesh.rs), mirrored (winding reversed) for an instance whose scale mirrors it.
@@ -557,6 +565,7 @@ struct Pipelines {
     main: wgpu::RenderPipeline,
     ghost: wgpu::RenderPipeline,
     outline: wgpu::RenderPipeline,
+    face: wgpu::RenderPipeline,
     overlay: wgpu::RenderPipeline,
 }
 
@@ -649,6 +658,8 @@ pub struct Renderer {
     targets: Vec<Targets>,
     timer: Option<GpuTimer>,
     overlay: OverlayGpu,
+    /// The pictures and cards on objects (faces.rs).
+    faces: crate::faces::FaceGpu,
     /// The skinned avatars (skin.rs).
     skin: crate::skin::SkinGpu,
     /// Each view's lights in its last frame: the headset's, then the other views' by their place.
@@ -848,6 +859,7 @@ impl Renderer {
         );
         drop(compiling);
         let overlay = OverlayGpu::new(device, &globals_bgl, &lighting.bgl);
+        let faces = crate::faces::FaceGpu::new(device, &globals_bgl, &lighting.bgl);
         let globals_slots = 4;
         let globals = Self::globals_buffer(device, globals_slots);
         let globals_bg = Self::globals_bind_group(device, &globals_bgl, &globals);
@@ -856,6 +868,7 @@ impl Renderer {
         let mut meshes = BTreeMap::new();
         meshes.insert(MeshKey::Sphere, upload(device, sphere_mesh(32, 16)));
         meshes.insert(MeshKey::Box, upload(device, box_mesh()));
+        meshes.insert(MeshKey::Square, upload(device, square_mesh()));
         // A tracked hand's bones (hands.rs): every whole-number aspect up to MAX_BONE_ASPECT, made now so the first
         // tracked frame uploads nothing.
         for k in 1..=crate::hands::MAX_BONE_ASPECT {
@@ -886,6 +899,7 @@ impl Renderer {
             targets: Vec::new(),
             timer: None,
             overlay,
+            faces,
             skin,
             light_memory: Vec::new(),
             #[cfg(test)]
@@ -962,10 +976,10 @@ impl Renderer {
             }
             let module = if multiview { self.module_mv.as_ref().expect("made above") } else { &self.module };
             let mask = multiview.then(|| std::num::NonZeroU32::new(0b11).expect("non-zero"));
-            let make = |label, vs, fs, cull, depth_write, blend: Option<wgpu::BlendState>| {
+            let make_with = |layout, label, vs, fs, cull, depth_write, blend: Option<wgpu::BlendState>| {
                 device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                     label: Some(label),
-                    layout: Some(&self.main_layout),
+                    layout: Some(layout),
                     vertex: wgpu::VertexState {
                         module,
                         entry_point: Some(vs),
@@ -992,6 +1006,8 @@ impl Renderer {
                     cache: None,
                 })
             };
+            let make =
+                |label, vs, fs, cull, write, blend| make_with(&self.main_layout, label, vs, fs, cull, write, blend);
             let overlay = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("overlay"),
                 layout: Some(&self.overlay.layout),
@@ -1028,6 +1044,8 @@ impl Renderer {
             let p = Pipelines {
                 key,
                 overlay,
+                // Never culled: the shader knows a face's back by where the eye is.
+                face: make_with(&self.faces.layout, "face", "vs_face", "fs_face", None, true, None),
                 main: make("scene", "vs_main", "fs_main", Some(wgpu::Face::Back), true, None),
                 ghost: make(
                     "ghost",
@@ -1060,6 +1078,11 @@ impl Renderer {
     /// Read mesh blobs from `source` (mesh.rs): the app's blob store. Without one, meshes draw as their stand-ins.
     pub fn set_mesh_source(&mut self, source: Arc<dyn crate::mesh::MeshSource>) {
         self.mesh_source = Some(source);
+    }
+
+    /// Read the images on objects from `source` (faces.rs). Without one, no picture or card is drawn.
+    pub fn set_face_source(&mut self, source: Arc<dyn crate::faces::FaceSource>) {
+        self.faces.source = Some(source);
     }
 
     /// The mesh an item draws with, and the model scale to draw it at, given the item's world scale.
@@ -1436,6 +1459,22 @@ impl Renderer {
                 ranges.push((pass, *k, start..all.len() as u32));
             }
         }
+        // The faces: an instance each, since each has a texture of its own.
+        let faces: Vec<DrawFace> = self
+            .faces
+            .prepare(&self.ctx, &scene.faces, self.frames)
+            .into_iter()
+            .map(|(texture, f)| {
+                let both = matches!(f.face.shows, pe_seams::Shows::Picture { both_sides: true, .. });
+                all.push(Instance {
+                    model: anchored_model(anchor, &f.pose, [f.size[0], f.size[1], 1.0]).to_cols_array_2d(),
+                    color: [1.0; 4],
+                    emissive_rough: [0.0, 0.0, 0.0, FACE_ROUGHNESS],
+                    params: [f32::from(u8::from(both)), 0.0, 0.0, 0.0],
+                });
+                DrawFace { texture, instance: all.len() as u32 - 1, front: f.front }
+            })
+            .collect();
         stats.instances = all.len() as u32;
         if all.len() as u64 > self.instance_cap {
             self.instance_cap = (all.len() as u64).next_power_of_two();
@@ -1465,6 +1504,7 @@ impl Renderer {
         Prepared {
             overlays,
             ranges,
+            faces,
             anchor,
             light_vp,
             key_dir,
@@ -1646,8 +1686,13 @@ impl Renderer {
         // The avatars first: opaque, so before anything blended.
         draws += self.skin.draw(&mut rp, pl.key);
         rp.set_vertex_buffer(1, self.instances.slice(..));
-        let mut overlay_drawn = false;
+        let (mut overlay_drawn, mut faces_drawn) = (false, false);
         for (pass, k, r) in &p.ranges {
+            // Opaque, so before anything blended.
+            if *pass > 0 && !faces_drawn {
+                draws += self.faces_draw(&mut rp, p, pl, false);
+                faces_drawn = true;
+            }
             if *pass == 3 && !overlay_drawn {
                 draws += self.overlay_draw(&mut rp, p, pl);
                 overlay_drawn = true;
@@ -1663,8 +1708,28 @@ impl Renderer {
             rp.draw_indexed(0..m.n, 0, r.clone());
             draws += 1;
         }
+        if !faces_drawn {
+            draws += self.faces_draw(&mut rp, p, pl, false);
+        }
         if !overlay_drawn {
             draws += self.overlay_draw(&mut rp, p, pl);
+        }
+        draws + self.faces_draw(&mut rp, p, pl, true)
+    }
+
+    /// The faces on the front items, or on the rest.
+    fn faces_draw(&self, rp: &mut wgpu::RenderPass<'_>, p: &Prepared, pl: &Pipelines, front: bool) -> u32 {
+        let mut draws = 0;
+        for f in p.faces.iter().filter(|f| f.front == front) {
+            if draws == 0 {
+                let m = &self.meshes[&MeshKey::Square];
+                rp.set_pipeline(&pl.face);
+                rp.set_vertex_buffer(0, m.vb.slice(..));
+                rp.set_index_buffer(m.ib.slice(..), wgpu::IndexFormat::Uint32);
+            }
+            rp.set_bind_group(2, self.faces.bind(f.texture), &[]);
+            rp.draw_indexed(0..6, 0, f.instance..f.instance + 1);
+            draws += 1;
         }
         draws
     }
@@ -1898,10 +1963,18 @@ struct PassTarget<'a> {
     encode: bool,
 }
 
+/// One face to draw: its texture among the renderer's faces, and its instance.
+struct DrawFace {
+    texture: usize,
+    instance: u32,
+    front: bool,
+}
+
 /// One frame's shared inputs: instance ranges, lights and the shadow box.
 struct Prepared {
     /// Pass 0 opaque, 1 ghosts, 2 outlines, 3 the front items (drawn after the overlay).
     ranges: Vec<(u8, MeshKey, std::ops::Range<u32>)>,
+    faces: Vec<DrawFace>,
     /// The overlays' uniforms and textures uploaded, in their slots 0.. in order: draw that many.
     overlays: usize,
     anchor: Pos,
@@ -2180,6 +2253,16 @@ fn box_mesh() -> (Vec<Vertex>, Vec<u32>) {
     }
     (v, idx)
 }
+
+/// The square from -0.5 to 0.5 in the XY plane, toward +Z: a face, at its size.
+fn square_mesh() -> (Vec<Vertex>, Vec<u32>) {
+    let corner = |x, y| Vertex { pos: [x, y, 0.0], normal: [0.0, 0.0, 1.0] };
+    let v = vec![corner(-0.5, -0.5), corner(0.5, -0.5), corner(0.5, 0.5), corner(-0.5, 0.5)];
+    (v, vec![0, 1, 2, 0, 2, 3])
+}
+
+/// A picture's surface: matt paper, so no highlight hides it.
+const FACE_ROUGHNESS: f32 = 0.9;
 
 #[cfg(test)]
 mod tests {

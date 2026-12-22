@@ -924,7 +924,13 @@ pub fn start_with(
         running.index = crate::index::Index::start(ports.api(), me);
         if let Some(d) = &running.my_domain {
             let folders = crate::folders::shared(spec.identity.parent().unwrap_or(std::path::Path::new(".")));
-            running.archive = crate::archive::Archive::start(ports.api(), me, d.clone(), folders, Vec::new());
+            running.archive = crate::archive::Archive::start(
+                ports.api(),
+                me,
+                d.clone(),
+                folders,
+                vec![Box::new(crate::media::Bring)],
+            );
         }
         let access = crate::address::make_access(ports.api(), me);
         if !matches!(running.role, Role::Joiner { .. }) {

@@ -113,6 +113,7 @@ impl MenuSeed {
         let host = pe_app::menu::AppHost::new(self.files, console.clone())
             .with_sessions(self.asker)
             .with_link_notes(self.link_notes)
+            .with_hidden(hidden())
             .with_dash_poses(self.dash_poses)
             .with_desync_choice(self.desync_choice);
         let host = match self.settings {
@@ -131,12 +132,21 @@ impl MenuSeed {
 }
 
 /// The menu (if any), with the frame-rate counter (pe_app::fps), menu or not.
-/// The window's or headset's UI: the frame counter over the Archive's panel (pe_app::archive) over the Index's
-/// (pe_app::index) over `menu`.
-fn with_fps(menu: Option<Box<dyn pe_render::menu::Ui>>) -> Option<Box<dyn pe_render::menu::Ui>> {
-    Some(Box::new(pe_app::fps::FpsUi::new(Some(Box::new(pe_app::archive::ArchiveUi::new(Some(Box::new(
-        pe_app::index::IndexUi::new(menu),
-    ))))))))
+/// The window's or headset's UI, from the inside: `menu`, the Index's panel (pe_app::index), the Archive's
+/// (pe_app::archive), the buttons on the files in the world (pe_app::mediaui), which take only the presses no panel did, and
+/// the frame counter. Copies of files are saved where the Archive saves, in `data`'s allowed folders.
+fn with_fps(
+    menu: Option<Box<dyn pe_render::menu::Ui>>,
+    data: &std::path::Path,
+) -> Option<Box<dyn pe_render::menu::Ui>> {
+    let data = data.to_path_buf();
+    // Read again for each copy: the player may have allowed or forgotten a folder since.
+    let save: pe_app::mediaui::Save =
+        Arc::new(move |name, fill| pe_app::folders::Folders::load(&data).write_with(None, name, |f| fill(f)));
+    let index = pe_app::index::IndexUi::new(menu);
+    let archive = pe_app::archive::ArchiveUi::new(Some(Box::new(index)));
+    let media = pe_app::mediaui::MediaUi::new(Some(Box::new(archive)), hidden(), Some((meshes().clone(), save)));
+    Some(Box::new(pe_app::fps::FpsUi::new(Some(Box::new(media)))))
 }
 
 /// The menu's role for a session's.
@@ -411,6 +421,7 @@ fn presenter(
     p.set_own_looks(pe_app::own_looks::looks);
     // Where this machine's local scripts place objects in the picture.
     p.set_placements(pe_app::local_scripts::placements);
+    p.set_face_source(Arc::new(pe_app::picture::Faces::new(meshes().clone(), hidden())));
     // Every player as the fox (render.md 8.5); in a headset you see your own, headless.
     p.set_avatars(true);
     // PE_HAND_SPHERES=1 keeps the hand spheres on the foxes' hands (a debug view).
@@ -698,9 +709,19 @@ fn unix_now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
-/// The player's local settings (pe_app::settings). Voice, the dash's voice controls and world sound are their only
-/// users so far, so they load only where Steam Audio runs; a store that doesn't load leaves this run on the defaults.
-#[cfg(all(feature = "steam-audio-trial", target_arch = "x86_64", any(windows, target_os = "linux")))]
+/// The player's local settings (pe_app::settings), one store for the run: voice, the dash's voice controls, world sound,
+/// and whose media is hidden.
+fn settings() -> &'static pe_app::settings::Settings {
+    static SETTINGS: OnceLock<pe_app::settings::Settings> = OnceLock::new();
+    SETTINGS.get_or_init(load_settings)
+}
+
+/// Whose pictures, sounds and files this player hides, from [`settings`].
+fn hidden() -> pe_app::hidden::Hidden {
+    pe_app::hidden::Hidden::new(settings().clone())
+}
+
+/// The settings file's store; one that doesn't load leaves this run on the defaults.
 fn load_settings() -> pe_app::settings::Settings {
     match pe_app::settings::default_settings_path().and_then(|p| pe_app::settings::Settings::load(&p)) {
         Ok((s, skipped)) => {
@@ -834,12 +855,12 @@ fn main() {
     #[cfg(all(feature = "steam-audio-trial", target_arch = "x86_64", any(windows, target_os = "linux")))]
     let mut audio_trial = steam_audio::AudioTrial::from_env(headless);
     #[cfg(all(feature = "steam-audio-trial", target_arch = "x86_64", any(windows, target_os = "linux")))]
-    let audio = audio_trial.as_ref().map(steam_audio::AudioTrial::publisher);
+    let audio = audio_trial.as_ref().map(|t| t.publisher(hidden()));
     // In-game voice (AV1) plays through Steam Audio, so it runs only where the trial does. Its thread lasts the whole
     // run, a world alone included, since the console's `new` and `join` can start a shared session later: each
     // networked session hands it that session's voice end (session.rs), and the mic is open only while one does.
     #[cfg(all(feature = "steam-audio-trial", target_arch = "x86_64", any(windows, target_os = "linux")))]
-    let audio_settings = load_settings();
+    let audio_settings = settings().clone();
     #[cfg(all(feature = "steam-audio-trial", target_arch = "x86_64", any(windows, target_os = "linux")))]
     let voice = audio_trial.as_mut().and_then(|trial| steam_audio::voice::start(trial, audio_settings.clone()));
     // The dash's voice controls write the store voice reads, only while voice runs.
@@ -852,7 +873,12 @@ fn main() {
     // The world's sound sources (world-model.md 3.2 `Sound`), heard through Steam Audio's mix as voice is, for the
     // whole run.
     #[cfg(all(feature = "steam-audio-trial", target_arch = "x86_64", any(windows, target_os = "linux")))]
-    let _world_sound = audio_trial.as_mut().and_then(|trial| steam_audio::worldsound::start(trial, audio_settings));
+    let _world_sound = audio_trial.as_mut().and_then(|trial| {
+        use pe_render::mesh::MeshSource;
+        // Sound files come from the present world's blobs, as the meshes drawn do.
+        let blobs = std::sync::Arc::new(|h: &[u8; 32]| meshes().mesh(&pe_seams::BlobRef(pe_seams::Hash(*h))));
+        steam_audio::worldsound::start(trial, audio_settings, blobs)
+    });
     #[cfg(not(all(feature = "steam-audio-trial", target_arch = "x86_64", any(windows, target_os = "linux"))))]
     let voice_attach = None;
     // The local player's hands (app.md 3, step 2): VR's ring while an XR session runs, the desktop hand otherwise.
@@ -1038,6 +1064,7 @@ fn main() {
         asker.ask(Want::JoinAddress((*addr).into(), None));
     }
     // The menu (S3), for a session shared with others: its role follows the manager's (app.md 4.1).
+    let data_dir = identity.parent().map_or_else(|| std::path::PathBuf::from("."), std::path::Path::to_path_buf);
     let mut menu_seed = networked.then(|| MenuSeed {
         role: menu_role(&first_role),
         files: pe_app::menu::files_dir(&identity),
@@ -1045,7 +1072,7 @@ fn main() {
         link_notes: link_notes.clone(),
         dash_poses: dash_poses.clone(),
         desync_choice: desync_choice.clone(),
-        data_dir: identity.parent().map_or_else(|| std::path::PathBuf::from("."), std::path::Path::to_path_buf),
+        data_dir: data_dir.clone(),
         me: pe_seams::MemberKey(pe_net_crypto::identity::Identity::from_seed(&seed).public()),
         settings: voice_settings.clone(),
     });
@@ -1138,7 +1165,7 @@ fn main() {
                 shown: Some(display_lead.clone()),
                 ahead,
                 // The menu, with the frame-rate counter under the wrist button (pe_app::fps), menu or not.
-                ui: with_fps(menu_seed.clone().map(|s| s.ui(&console))),
+                ui: with_fps(menu_seed.clone().map(|s| s.ui(&console)), &data_dir),
                 // The move feed the drawn rig turns with (locomotion L4c): pe-xr's MoveRing once L4a/L4b wire it, the
                 // same Arc the simulation samples.
                 // L4c: the sink's drawn rig reads the same ring the simulation does.
@@ -1245,7 +1272,7 @@ fn main() {
         captures: captures.clone(),
         // The menu, if VR didn't take it (a run in the window, or VR that ended), with the frame-rate counter at the top
         // of the window (pe_app::fps), menu or not.
-        ui: with_fps(menu_seed.take().map(|s| s.ui(&console))),
+        ui: with_fps(menu_seed.take().map(|s| s.ui(&console)), &data_dir),
         moves: Some(desktop_moves),
         walk: Default::default(),
         on_frame: Some(pe_app::local_scripts::display_frame),

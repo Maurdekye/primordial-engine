@@ -244,6 +244,9 @@ struct Carry {
     refs: Vec<BlobRef>,
     bytes: Vec<Vec<u8>>,
     sim: std::collections::BTreeSet<BlobRef>,
+    /// The chunks of the files it brings (`pe_world::file`): into this machine's store with the rest, but no row names
+    /// them, so they are in neither list above and never in the entry. The other members fetch them.
+    chunks: Vec<Vec<u8>>,
 }
 
 impl Carry {
@@ -1294,8 +1297,30 @@ pub fn to_world_built(
                                     "The content references a blob it doesn't carry.".into(),
                                 ));
                             };
-                            if !pe_world::inline::is_carried(&b, sim) {
+                            // A file's manifest may be longer than an entry takes: it stays in the store, as its
+                            // chunks do, and the other members fetch them (blobs.md 2a).
+                            if pe_world::file::holds_file(*c) {
+                                let file = pe_world::file::Manifest::decode(data, pe_world::file::MAX_FILE);
+                                for r in file.iter().flat_map(|m| m.chunks()) {
+                                    // Content made on this machine may leave them out: they are in the store already.
+                                    match content.blobs.get(&r.hash) {
+                                        Some(bytes) => carry.chunks.push(bytes.clone()),
+                                        None if snap.blob_store().get(&r).is_some() => {}
+                                        None => {
+                                            return Err(refused_at(
+                                                prev,
+                                                RefusalCode::Invalid,
+                                                "The content names a file whose bytes aren't all here.".into(),
+                                            ));
+                                        }
+                                    }
+                                }
+                            } else if !pe_world::inline::is_carried(&b, sim) {
                                 return Err(not_yet(i, "inserting content with a blob too large to travel in an edit"));
+                            }
+                            if !pe_world::inline::is_carried(&b, sim) {
+                                carry.add(b, data, sim);
+                                continue;
                             }
                             if data.len() > pe_world::inline::MAX_INLINE_BLOB {
                                 carried += data.len();
@@ -1569,7 +1594,8 @@ pub fn to_world_built(
         }
     }
     let inline = inline_with(&carry.bytes, &carry.sim);
-    let Carry { refs, bytes: blobs, .. } = carry;
+    let Carry { refs, bytes: mut blobs, chunks, .. } = carry;
+    blobs.extend(chunks);
     let tx = Transaction { inline, actor, label: Some(r.label.clone()), preconditions, ops, blobs: refs };
     Ok(WorldEdit { tx, blobs, op_of, undo: false, replaced })
 }

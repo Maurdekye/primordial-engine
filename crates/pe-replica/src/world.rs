@@ -613,6 +613,7 @@ pub trait WorldModel: Send {
                     appearance: None,
                     light: None,
                     sound: None,
+                    face: None,
                     radius: crate::replica::bounding_radius(&row.shapes),
                     hand_of: None,
                     body_of: None,

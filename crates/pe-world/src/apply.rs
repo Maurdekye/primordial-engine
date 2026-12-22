@@ -13,7 +13,7 @@ use pe_core::{EntryRef, Frame, Hash, MemberKey, ObjectId};
 use pe_seams::{Class, FieldPath, Note, Outcome, Reason, SignedEntry, Version};
 use pe_sim::{ComponentId, Node, RowVersion, Transform};
 
-use crate::components::{Folder, Light, Protection, SimSize, Sound, ids};
+use crate::components::{File, Folder, Light, Picture, Playback, Playlist, Protection, SimSize, Sound, ids};
 use crate::edit::{
     Actor, AssetTarget, MAX_NEW_OBJECTS, OWN_CHECK, Op, Precondition, Row, Target, Transaction, content_hash, row_tag,
 };
@@ -315,7 +315,8 @@ fn held_rows(c: ComponentId) -> bool {
 
 /// The rules a component's whole row keeps beyond its fields' own (`invalid_field`), whoever writes it: an edit
 /// ([`World::write_row`]) or a member's published per-player value, checked on the row it patches (logic.md 7.4). A
-/// light's angles fit its kind, a sound's fields fit its kind and generator, and a folder's reserved flags stay 0.
+/// light's angles fit its kind, a sound's fields fit its kind and generator, a file, a playback, a picture and a
+/// playlist keep their own rules (3.2), and a folder's reserved flags stay 0.
 pub(crate) fn row_rules(c: ComponentId, bytes: &[u8]) -> Result<(), Reason> {
     if c == ids::LIGHT {
         let l: Light = read_pod(bytes).ok_or_else(|| invalid_field(c, 0))?;
@@ -329,6 +330,16 @@ pub(crate) fn row_rules(c: ComponentId, bytes: &[u8]) -> Result<(), Reason> {
             return Err(invalid_field(c, field));
         }
     }
+    let own = match c {
+        ids::FILE => read_pod::<File>(bytes).ok_or_else(|| invalid_field(c, 0))?.invalid_field(),
+        ids::PLAYBACK => read_pod::<Playback>(bytes).ok_or_else(|| invalid_field(c, 0))?.invalid_field(),
+        ids::PICTURE => read_pod::<Picture>(bytes).ok_or_else(|| invalid_field(c, 0))?.invalid_field(),
+        ids::PLAYLIST => read_pod::<Playlist>(bytes).ok_or_else(|| invalid_field(c, 0))?.invalid_field(),
+        _ => None,
+    };
+    if let Some(field) = own {
+        return Err(invalid_field(c, field));
+    }
     if c == ids::FOLDER {
         let f: Folder = read_pod(bytes).ok_or_else(|| invalid_field(c, 0))?;
         if f.flags != 0 {
@@ -336,6 +347,13 @@ pub(crate) fn row_rules(c: ComponentId, bytes: &[u8]) -> Result<(), Reason> {
         }
     }
     Ok(())
+}
+
+/// A `Playback` row anchored at `frame`, its position as given (3.2). Bytes of another size are left alone:
+/// [`row_rules`] has refused them.
+fn anchored(frame: Frame, bytes: &[u8]) -> Vec<u8> {
+    read_pod::<Playback>(bytes)
+        .map_or_else(|| bytes.to_vec(), |p| bytemuck::bytes_of(&Playback { anchor: frame.0, ..p }).to_vec())
 }
 
 impl World {
@@ -1370,7 +1388,8 @@ impl World {
             self.create_at(id, p, at, cx.author, v).map_err(|_| invalid())?;
             for desc in registry.iter().filter(|d| d.id() != ComponentId::NODE && d.id() != ids::BODY_STATE) {
                 let c = desc.id();
-                let Some(row) = self.store.get_raw(c, x).map(<[u8]>::to_vec) else { continue };
+                // A song's copy goes on in step with it, or from its stored place if the source is only stored (3.2).
+                let Some(row) = self.settled_row(cx.frame, c, x) else { continue };
                 let row = match (j, orphan_base) {
                     (0, Some(Some(w))) if c == ComponentId::TRANSFORM => {
                         let t: Transform = read_pod(&row).ok_or_else(invalid)?;
@@ -1449,6 +1468,10 @@ impl World {
                 return Err(too_deep(id, self.depth_limit));
             }
         }
+        // A song whose folder is still gone comes back live, but was stored until now. Asked for a song alone: the answer
+        // reads the deleted folders above it, on which nothing else's undelete depends.
+        let song = |x: &ObjectId| self.tombstones[x].rows.iter().any(|r| r.0 == ids::PLAYBACK);
+        let stored = orphaned && order.iter().any(song) && self.stone_inert(id);
         let v = version(cx.entry, i);
         for &x in &order {
             let t = self.tombstones[&x].clone();
@@ -1462,6 +1485,17 @@ impl World {
                     Some(w) if x == id && orphaned && *c == ComponentId::TRANSFORM => {
                         bytemuck::bytes_of(&w.local_in(None)).to_vec()
                     }
+                    // It goes on from the delete: the time it was gone doesn't count (3.2).
+                    _ if *c == ids::PLAYBACK => match read_pod::<Playback>(bytes) {
+                        Some(p) => {
+                            let inert = stored || crate::templates::inert_in(&self.store, x);
+                            let list = t.rows.iter().find(|r| r.0 == ids::PLAYLIST).and_then(|r| read_pod(&r.1));
+                            let run = p.over(list.as_ref()).at(t.frame.0, self.rate.hz());
+                            let was = if inert { p } else { Playback { position: run, ..p } };
+                            bytemuck::bytes_of(&Playback { anchor: cx.frame.0, ..was }).to_vec()
+                        }
+                        None => bytes.clone(),
+                    },
                     _ => bytes.clone(),
                 };
                 self.store.insert_raw(*c, x, &bytes).map_err(|e| self.store_reason(*c, e))?;
@@ -1551,6 +1585,16 @@ impl World {
         let at = f.offset as usize;
         row.get_mut(at..at + len).ok_or_else(|| invalid_field(c, field as u32))?.copy_from_slice(value);
         Ok(row)
+    }
+
+    /// The row of `c` on `id` as an undo records it and a copy takes it: as it is, but a `Playback` where it has got to
+    /// at `frame`, so undoing a skip returns to where it was then, not to its last write (3.2).
+    fn settled_row(&self, frame: Frame, c: ComponentId, id: ObjectId) -> Option<Vec<u8>> {
+        if c == ids::PLAYBACK {
+            let p = crate::templates::playback_at(&self.store, id, frame.0, self.rate.hz())?;
+            return Some(bytemuck::bytes_of(&p).to_vec());
+        }
+        self.store.get_raw(c, id).map(<[u8]>::to_vec)
     }
 
     /// The protection rules for writing or removing a `Protection` row on `id` (7.8): only the object's creator may
@@ -1650,8 +1694,11 @@ impl World {
             self.check_protection_write(cx.author, id, Some(p.owner))?;
         }
         row_rules(c, bytes)?;
+        // A `Playback` is anchored at the entry's own frame, whatever anchor the author wrote (3.2).
+        let anchored = (c == ids::PLAYBACK).then(|| anchored(cx.frame, bytes));
+        let bytes = anchored.as_deref().unwrap_or(bytes);
         let before = self.store.row_version(c, id);
-        let prior = self.store.get_raw(c, id).map(<[u8]>::to_vec);
+        let prior = self.settled_row(cx.frame, c, id);
         // An overwrite keeps the instance's tag; an addition gives it this op's.
         let tag = before.map_or(cx.tag(i), |v| v.tag);
         self.store.insert_raw(c, id, bytes).map_err(|e| self.store_reason(c, e))?;
@@ -1699,7 +1746,20 @@ impl World {
         let mode = if instance == 0 { self.mode_of(id, c, field).map(|m| m.mode) } else { None };
         match (scope, mode) {
             (Scope::Everyone, _) | (Scope::ByMode, None) => {
-                let row = self.field_row(id, c, instance, field, value)?;
+                let mut row = self.field_row(id, c, instance, field, value)?;
+                // A `Playback`'s anchor is the world's own, and any other field but the position leaves the position
+                // where it has got to (3.2).
+                if c == ids::PLAYBACK {
+                    if field == Playback::ANCHOR {
+                        return Err(invalid_field(c, u32::from(field)));
+                    }
+                    let now = self.settled_row(cx.frame, c, id).as_deref().and_then(read_pod::<Playback>);
+                    if field != Playback::POSITION
+                        && let (Some(now), Some(p)) = (now, read_pod::<Playback>(&row))
+                    {
+                        row = bytemuck::bytes_of(&Playback { position: now.position, ..p }).to_vec();
+                    }
+                }
                 self.write_row(cx, i, id, c, instance, &row, false)
             }
             (Scope::ByMode | Scope::Mine, Some(Mode::Decoupled)) => {
@@ -1899,7 +1959,7 @@ impl World {
             // This transaction added the row and now removes it: nothing it did to the row since needs undoing.
             let tail: Vec<Op> = cx.undo.split_off(at).into_iter().filter(|op| !row_undo(op, id, c)).collect();
             cx.undo.extend(tail);
-        } else if let Some(bytes) = self.store.get_raw(c, id).map(<[u8]>::to_vec) {
+        } else if let Some(bytes) = self.settled_row(cx.frame, c, id) {
             cx.undo.push(Op::SetRow { id: Target::Existing(id), row: Row { component: c, instance: 0, bytes } });
         }
         // The inverse re-adds the row only while it is still absent, so a revert never overwrites a row someone added

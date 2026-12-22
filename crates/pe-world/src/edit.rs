@@ -111,6 +111,13 @@ pub struct Row {
     pub bytes: Vec<u8>,
 }
 
+impl Row {
+    /// `row`, the first instance of its component.
+    pub fn of<T: pe_sim::Component>(row: &T) -> Row {
+        Row { component: T::ID, instance: 0, bytes: bytemuck::bytes_of(row).to_vec() }
+    }
+}
+
 /// The asset a `CommitScript` commits to (7.9; @coordinator-opus): an existing asset, or a new one
 /// whose id is derived from the creating entry and `k`, its index among the entry's new assets
 /// ([`crate::script::asset_created`]), as a new object's is. No op names a new asset's id itself, so a modified client

@@ -65,8 +65,8 @@ use pe_seams::{
 use pe_sim::transform::rotate;
 use pe_sim::{Component, ComponentId, SimStore, Transform, WorldTransform};
 use pe_world::components::{
-    Appearance, Body, BodyState, Hand, Light, Player, Shape, Sound, body_kind, light_kind, shape_kind, sound_flags,
-    sound_gen,
+    Appearance, Body, BodyState, File, Hand, Light, Name, Picture, Playback, Player, Playlist, Shape, Sound, body_kind,
+    file_kind, light_kind, picture_flags, shape_kind, sound_flags, sound_gen, sound_kind,
 };
 use pe_world::edit::{AssetTarget, Op};
 use pe_world::script::AssetId;
@@ -147,6 +147,59 @@ struct Prediction {
 }
 
 impl PeWorld {
+    /// [`sound_clips`] for `id`'s sound `s` at this state's frame. A stored one (in a folder or a template) doesn't play.
+    fn view_clips(&self, id: ObjectId, s: &Sound) -> Option<pe_seams::SoundClips> {
+        let store = self.world.store();
+        let list = store.get::<Playlist>(id);
+        let p = store.get::<Playback>(id).filter(|_| !self.world.inert(id))?;
+        let position = p.over(list).at(self.world.frame().0, self.world.rate().hz());
+        sound_clips(s, &Playback { position, ..*p }, list, store.node(id).creator)
+    }
+
+    /// What `id` shows on its front: its picture, or a file's card on the box it is drawn as. `None` for an invalid row.
+    fn view_face(&self, id: ObjectId) -> Option<Arc<pe_seams::Face>> {
+        let s = self.world.store();
+        let shape = s.get::<Shape>(id).filter(|sh| sh.kind == shape_kind::BOX);
+        let lift = shape.map_or(0.0, |sh| sh.size[2]);
+        let blob = |r: &pe_world::BlobRef| pe_seams::BlobRef(Hash(r.hash));
+        let f = s.get::<File>(id).filter(|f| f.invalid_field().is_none());
+        let name = || {
+            let text = s.get::<Name>(id).and_then(|n| self.world.blobs().get(&n.text));
+            Arc::<str>::from(text.map_or_else(String::new, |b| String::from_utf8_lossy(&b).into_owned()))
+        };
+        if let Some(p) = s.get::<Picture>(id).filter(|p| p.invalid_field().is_none()) {
+            let both_sides = p.flags & picture_flags::BOTH_SIDES != 0;
+            let shows = pe_seams::Shows::Picture { file: blob(&p.content), both_sides };
+            let take = f.filter(|f| f.content == p.content).map(|_| name());
+            return Some(Arc::new(pe_seams::Face { shows, size: p.size, lift, take, by: s.node(id).creator }));
+        }
+        // Invisible by default: a file with nothing drawn has no card either.
+        let f = f.filter(|_| s.has::<Appearance>(id))?;
+        let shape = shape?;
+        let kind = match f.kind {
+            file_kind::PICTURE => pe_seams::FileKind::Picture,
+            file_kind::SOUND => pe_seams::FileKind::Sound,
+            file_kind::VIDEO => pe_seams::FileKind::Video,
+            _ => pe_seams::FileKind::Other,
+        };
+        // Its controls, on a sound of its own that has not run out.
+        let own = s.get::<Sound>(id).is_some_and(|v| v.kind == sound_kind::CLIP && v.asset == f.content);
+        let playing = s.get::<Playback>(id).filter(|_| own && !s.has::<Playlist>(id)).map(|p| {
+            let at = p.at(self.world.frame().0, self.world.rate().hz());
+            p.playing != 0 && !self.world.inert(id) && (p.period > 0 || at < p.duration)
+        });
+        let name = name();
+        let take = Some(name.clone());
+        let shows = pe_seams::Shows::Card { file: blob(&f.content), kind, len: f.len, name, playing };
+        Some(Arc::new(pe_seams::Face {
+            shows,
+            size: [2.0 * shape.size[0], 2.0 * shape.size[1]],
+            lift,
+            take,
+            by: s.node(id).creator,
+        }))
+    }
+
     pub fn new(world: World, domain: DomainId) -> PeWorld {
         let shapes = BlobShapes::default();
         PeWorld { world, domain, predict: Predict::default(), shapes, recorded: None, wrote: None, cut_leaves: None }
@@ -971,7 +1024,8 @@ impl WorldModel for PeWorld {
                     shape,
                     appearance: s.get::<Appearance>(id).map(view_appearance),
                     light: s.get::<Light>(id).and_then(view_light),
-                    sound: s.get::<Sound>(id).and_then(view_sound),
+                    sound: s.get::<Sound>(id).and_then(|v| view_sound(v, || self.view_clips(id, v))),
+                    face: self.view_face(id),
                     hand_of: hand
                         .map(|h| (h.owner, if h.side == 0 { pe_seams::Hand::Left } else { pe_seams::Hand::Right })),
                     body_of,
@@ -1239,6 +1293,33 @@ fn view_appearance(a: &Appearance) -> pe_seams::Appearance {
     }
 }
 
+/// What a clip plays: the object's list, or without one the sound's own file, with `p` its playback, settled at the
+/// view's frame, and `by` the object's creator. `None` with nothing to play.
+fn sound_clips(s: &Sound, p: &Playback, list: Option<&Playlist>, by: MemberKey) -> Option<pe_seams::SoundClips> {
+    let blob = |r: &pe_world::BlobRef| pe_seams::BlobRef(Hash(r.hash));
+    let mut c = pe_seams::SoundClips {
+        files: [pe_seams::BlobRef(Hash([0; 32])); pe_seams::SoundClips::MAX],
+        lengths_us: [0; pe_seams::SoundClips::MAX],
+        count: 1,
+        gap_us: p.period.saturating_sub(p.duration),
+        repeats: p.period > 0,
+        playing: p.playing != 0,
+        at_us: p.position,
+        by,
+    };
+    if let Some(l) = list {
+        (c.count, c.gap_us, c.repeats) = (l.len() as u8, l.gap, true);
+        for k in 0..l.len() {
+            (c.files[k], c.lengths_us[k]) = (blob(&l.clips[k]), l.lengths[k]);
+        }
+    } else if s.asset.is_none() {
+        return None;
+    } else {
+        (c.files[0], c.lengths_us[0]) = (blob(&s.asset), p.duration);
+    }
+    (c.count > 0).then_some(c)
+}
+
 /// pe-world's light as the view's: a spot light with its cone angles (radians from the object's local -z, which
 /// pe-world keeps within 0 <= inner <= outer <= pi/2). `None` for a kind the view has no name for.
 fn view_light(l: &Light) -> Option<pe_seams::Light> {
@@ -1253,12 +1334,15 @@ fn view_light(l: &Light) -> Option<pe_seams::Light> {
 
 /// A sound as the display layer hears it: `None` for a muted row, or one that breaks 3.2's rules (an edit can't write
 /// one, but a row is read as it is).
-fn view_sound(s: &Sound) -> Option<pe_seams::Sound> {
+///
+/// `clips` gives what a clip plays; it isn't asked for a generator.
+fn view_sound(s: &Sound, clips: impl FnOnce() -> Option<pe_seams::SoundClips>) -> Option<pe_seams::Sound> {
     if s.invalid_field().is_some() || s.flags & sound_flags::ENABLED == 0 {
         return None;
     }
-    let generator = match s.generator {
-        sound_gen::DAWN_V8 => pe_seams::SoundGenerator::DawnV8 { layers: [s.params[0], s.params[1], s.params[2]] },
+    let generator = match (s.kind, s.generator) {
+        (sound_kind::CLIP, _) => pe_seams::SoundGenerator::Clips(Arc::new(clips()?)),
+        (_, sound_gen::DAWN_V8) => pe_seams::SoundGenerator::DawnV8 { layers: [s.params[0], s.params[1], s.params[2]] },
         _ => return None,
     };
     Some(pe_seams::Sound {
@@ -1693,14 +1777,48 @@ mod tests {
             params: [1.0, 2.0, 0.25, 0.0, 0.0, 0.0, 0.0, 0.0],
             ..Sound::default()
         };
-        let v = view_sound(&row).expect("a valid enabled row sounds");
+        let v = view_sound(&row, || None).expect("a valid enabled row sounds");
         assert_eq!(v.generator, pe_seams::SoundGenerator::DawnV8 { layers: [1.0, 2.0, 0.25] });
         assert_eq!((v.spatial, v.seed, v.gain, v.radius), (true, 7, 0.5, 24.0));
-        let ambient = view_sound(&Sound { flags: sound_flags::ENABLED, ..row }).expect("an ambient bed");
+        let ambient = view_sound(&Sound { flags: sound_flags::ENABLED, ..row }, || None).expect("an ambient bed");
         assert!(!ambient.spatial);
-        assert!(view_sound(&Sound { flags: sound_flags::SPATIAL, ..row }).is_none(), "muted: the world's mute");
-        assert!(view_sound(&Sound { radius: 0.0, ..row }).is_none(), "an invalid row");
-        assert!(view_sound(&Sound { gain: f32::NAN, ..row }).is_none(), "an invalid gain");
-        assert!(view_sound(&Sound { generator: 9, ..row }).is_none(), "an unknown generator");
+        assert!(
+            view_sound(&Sound { flags: sound_flags::SPATIAL, ..row }, || None).is_none(),
+            "muted: the world's mute"
+        );
+        assert!(view_sound(&Sound { radius: 0.0, ..row }, || None).is_none(), "an invalid row");
+        assert!(view_sound(&Sound { gain: f32::NAN, ..row }, || None).is_none(), "an invalid gain");
+        assert!(view_sound(&Sound { generator: 9, ..row }, || None).is_none(), "an unknown generator");
+    }
+
+    /// A clip is seen with its file and its place at the view's frame: a lone one from its playback's lengths, a list from
+    /// its own, and nothing without either.
+    #[test]
+    fn the_view_takes_a_clip_s_files_and_its_place() {
+        const S: u64 = 1_000_000;
+        const BY: MemberKey = MemberKey([5; 32]);
+        let song = pe_world::BlobRef::of(b"a song");
+        let clip =
+            Sound { kind: sound_kind::CLIP, flags: sound_flags::ENABLED, gain: 1.0, radius: 24.0, ..Sound::default() };
+        let one = Sound { asset: song, ..clip };
+        let p = Playback { position: 30 * S, duration: 200 * S, period: 500 * S, playing: 1, ..Playback::default() };
+        let v = view_sound(&one, || sound_clips(&one, &p, None, BY)).expect("it plays");
+        let pe_seams::SoundGenerator::Clips(c) = v.generator else { panic!("{v:?}") };
+        assert_eq!((c.count, c.files[0].0.0, c.gap_us, c.repeats), (1, song.hash, 300 * S, true));
+        assert_eq!((c.at(0), c.at(S)), (Some((0, 30 * S)), Some((0, 31 * S))));
+        assert_eq!((c.at(180 * S), c.at(470 * S)), (None, Some((0, 0))), "its pause, and round again");
+        let once = sound_clips(&one, &Playback { period: 0, ..p }, None, BY).unwrap();
+        assert_eq!((once.at(169 * S), once.at(170 * S), once.at(9_999 * S)), (Some((0, 199 * S)), None, None));
+        assert_eq!(sound_clips(&one, &Playback { playing: 0, ..p }, None, BY).unwrap().at(0), None, "paused");
+
+        assert!(view_sound(&clip, || sound_clips(&clip, &p, None, BY)).is_none(), "no file and no list");
+        let mut l = Playlist { gap: 60 * S, ..Playlist::default() };
+        assert!(sound_clips(&clip, &p, Some(&l), BY).is_none(), "an empty list");
+        for k in 0..2 {
+            (l.clips[k], l.lengths[k]) = (pe_world::BlobRef::of(&[k as u8]), 100 * S);
+        }
+        let c = sound_clips(&clip, &p, Some(&l), BY).unwrap();
+        assert_eq!((c.count, c.at(0), c.at(71 * S)), (2, Some((0, 30 * S)), None));
+        assert_eq!((c.at(131 * S), c.at(290 * S)), (Some((1, S)), Some((0, 0))));
     }
 }

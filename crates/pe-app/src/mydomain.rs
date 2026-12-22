@@ -105,8 +105,9 @@ pub struct BrowseTab {
     pub label: String,
     /// Its roots, once listed.
     pub items: Vec<MapItem>,
-    /// The roots its list marks as too large to place (design 6: Take out is off on them, with the reason).
-    pub unplaceable: Vec<u128>,
+    /// The roots its list marks as not placeable (design 6: Take out is off on them, with the reason), and whether each
+    /// is one for the files it holds.
+    pub unplaceable: Vec<(u128, bool)>,
     /// Why it ended, if it has.
     pub ended: Option<String>,
     /// Its list has come.
@@ -116,6 +117,13 @@ pub struct BrowseTab {
 }
 
 impl BrowseTab {
+    /// Why its root `r`, called `name`, can't be taken out, if its list says so.
+    fn unplaceable(&self, r: u128, name: &str) -> Option<String> {
+        let (_, files) = self.unplaceable.iter().find(|(id, _)| *id == r)?;
+        let large = || format!("The {name} is too large to take out here");
+        Some(if *files { crate::browsing::JOIN_FOR_FILES.into() } else { large() })
+    }
+
     /// The page's view of a browse.
     pub fn of(t: &crate::browsing::Tab) -> BrowseTab {
         use crate::browsing::State;
@@ -127,7 +135,7 @@ impl BrowseTab {
                 b.listed = true;
                 for e in roots {
                     if !e.placeable {
-                        b.unplaceable.push(e.id);
+                        b.unplaceable.push((e.id, e.files));
                     }
                     b.items.push(MapItem {
                         key: Key::Browsed(t.id, e.id),
@@ -498,11 +506,12 @@ impl Screen {
             _ => String::new(),
         };
         let ready = |id| p.away.iter().any(|a| a.id == id && a.ready);
-        // (Q6) The browse this tab shows, and the selected root's name if its list marks it too large to place.
+        // (Q6) The browse this tab shows, and why the selected root can't be placed, if its list says so.
         let browse = self.browse_id().and_then(|id| p.browse.iter().find(|b| b.id == id));
-        let too_large = match (browse, self.selected()) {
-            (Some(b), Some(Key::Browsed(_, r))) if b.unplaceable.contains(&r) => {
-                items.iter().find(|i| i.key == Key::Browsed(b.id, r)).map(|i| i.name.clone())
+        let unplaceable = match (browse, self.selected()) {
+            (Some(b), Some(Key::Browsed(_, r))) => {
+                let picked = items.iter().find(|i| i.key == Key::Browsed(b.id, r));
+                picked.and_then(|i| b.unplaceable(r, &i.name))
             }
             _ => None,
         };
@@ -512,9 +521,7 @@ impl Screen {
                 Some(b) if !b.listed => format!("{} · browsing · asking for its objects…", b.label),
                 Some(b) if b.items.is_empty() => format!("{} · browsing · nothing to take out", b.label),
                 // Take out is off on it, and why (design 6; fable's condition 5).
-                Some(_) if too_large.is_some() => {
-                    format!("The {} is too large to take out here", too_large.clone().unwrap_or_default())
-                }
+                Some(_) if unplaceable.is_some() => unplaceable.clone().unwrap_or_default(),
                 Some(b) => format!("{} · browsing · pick one to take out", b.label),
                 None => String::new(),
             },
@@ -551,9 +558,9 @@ impl Screen {
             Tab::Away(_) => {
                 vec![enable(Button::new(bid::TAKE_OUT, "Take out"), picked), Button::new(bid::TAB, &tab_label)]
             }
-            // (Q6) A browsed domain: Take out, off on a root too large to place and while one is under way.
+            // (Q6) A browsed domain: Take out, off on a root that can't be placed and while one is under way.
             Tab::Browse(_) => {
-                let on = picked && too_large.is_none() && browse.is_some_and(|b| !b.taking && b.ended.is_none());
+                let on = picked && unplaceable.is_none() && browse.is_some_and(|b| !b.taking && b.ended.is_none());
                 vec![enable(Button::new(bid::TAKE_OUT, "Take out"), on), Button::new(bid::TAB, &tab_label)]
             }
             Tab::Builtins => {
@@ -616,10 +623,10 @@ impl Screen {
             PageHit::Point(_) if builtins || away => None,
             PageHit::Button(bid::TAKE_OUT) if away => match self.selected()? {
                 Key::Away(id, o) => Some(Act::TakeOutFrom(id, o)),
-                // (Q6) Not on a root the list marks too large to place, nor while a take-out is under way.
+                // (Q6) Not on a root the list marks as not placeable, nor while a take-out is under way.
                 Key::Browsed(id, r) => {
                     let b = p.browse.iter().find(|b| b.id == id)?;
-                    (!b.unplaceable.contains(&r) && !b.taking && b.ended.is_none())
+                    (b.unplaceable(r, "").is_none() && !b.taking && b.ended.is_none())
                         .then_some(Act::TakeOutBrowsed(id, r))
                 }
                 _ => None,
@@ -788,6 +795,11 @@ impl Service {
     /// The first object this machine's hands hold, if any.
     fn held(&self, snap: &WorldSnapshot) -> Option<ObjectId> {
         snap.held_by_member(self.me?, snap.frame()).into_iter().next()
+    }
+
+    /// The store of the domain this machine is in: where a file brought in puts its bytes (crate::media).
+    pub fn blobs(&self) -> pe_world::BlobStore {
+        self.snapshot().blob_store().clone()
     }
 
     fn snapshot(&self) -> std::sync::Arc<WorldSnapshot> {
@@ -1189,8 +1201,14 @@ impl Service {
             return Err(why);
         }
         let snap = self.snapshot();
+        let gone = || "That object isn't in My Domain any more".to_string();
+        let piece = saved.subtree_of(i, snap.registry()).ok_or_else(gone)?;
+        if piece.missing > 0 {
+            let name = name.as_deref().unwrap_or("That object");
+            return Err(format!("{name} can't be taken out: part of its file had never arrived when it was saved"));
+        }
         let parent = self.has_spawned(&snap).then_some(crate::spawn::SPAWNED);
-        let tx = take_out_tx(saved, i, &snap, parent, head).ok_or("That object isn't in My Domain any more")?;
+        let tx = take_out_tx(&piece, 0, &snap, parent, head).ok_or_else(gone)?;
         self.queue("Take out".into(), tx, false).ok_or_else(|| "Take out: this session takes no changes".into())
     }
 
@@ -1555,8 +1573,11 @@ fn kept_from(content: &Content, me: Option<pe_seams::MemberKey>) -> Vec<Option<p
 }
 
 /// Why `name` (one object and its subtree, `content`) can't be copied by `me` as `what` ("take out", "keep"):
-/// [`copy_blocked_by`], in player words.
+/// [`copy_blocked_by`], in player words; or part of a file in it isn't on this machine yet, so the copy would be broken.
 pub fn copy_refused(content: &Content, me: Option<pe_seams::MemberKey>, name: &str, what: &str) -> Option<String> {
+    if content.missing > 0 {
+        return Some(format!("{name} is still being downloaded: {what} a copy of it once it's here"));
+    }
     copy_blocked_by(content, me).map(|owner| protected_line(name, owner, what))
 }
 
@@ -2374,6 +2395,7 @@ mod tests {
             glyph: 1,
             protected: false,
             placeable,
+            files: id == 3,
         };
         let tab = |state| BrowseTab::of(&Browse::for_test(7, "Ana's domain", state));
         let mut sc = Screen::default();
@@ -2381,11 +2403,15 @@ mod tests {
         let opening = Page { browse: vec![tab(State::Opening)], ..Page::default() };
         assert_eq!(sc.content(&opening).header, "Ana's domain · browsing · asking for its objects…");
         let listed = Page {
-            browse: vec![tab(State::Listed(vec![entry(1, "Lamp", true), entry(2, "Statue", false)]))],
+            browse: vec![tab(State::Listed(vec![
+                entry(1, "Lamp", true),
+                entry(2, "Statue", false),
+                entry(3, "Radio", false),
+            ]))],
             ..Page::default()
         };
         let c = sc.content(&listed);
-        assert_eq!(c.icons.len(), 2);
+        assert_eq!(c.icons.len(), 3);
         assert_eq!(c.header, "Ana's domain · browsing · pick one to take out");
         let take_out =
             |c: &pe_render::page_map::MapContent| c.buttons.iter().find(|b| b.id == bid::TAKE_OUT).unwrap().enabled;
@@ -2394,6 +2420,10 @@ mod tests {
         let c = sc.content(&listed);
         assert_eq!(c.header, "The Statue is too large to take out here");
         assert!(!take_out(&c));
+        assert_eq!(sc.hit(&listed, PageHit::Button(bid::TAKE_OUT)), None);
+        // The radio, which holds a song: only a member gets its file.
+        assert_eq!(sc.hit(&listed, PageHit::Button(pe_render::page_map::ICON_BASE + 2)), None);
+        assert_eq!(sc.content(&listed).header, "Join this domain to take out an object with files");
         assert_eq!(sc.hit(&listed, PageHit::Button(bid::TAKE_OUT)), None);
         // The lamp: Take out asks the browse for it.
         assert_eq!(sc.hit(&listed, PageHit::Button(pe_render::page_map::ICON_BASE)), None);

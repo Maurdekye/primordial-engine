@@ -338,7 +338,7 @@ pub(crate) enum NotPerPlayer {
 
 /// What no field mode may name, each with why: a whole component (`None`) or one field of it. The one list to change
 /// when a ruling moves one.
-pub(crate) const NOT_PER_PLAYER: [(ComponentId, Option<&str>, NotPerPlayer); 22] = {
+pub(crate) const NOT_PER_PLAYER: [(ComponentId, Option<&str>, NotPerPlayer); 26] = {
     use crate::components::ids;
     use NotPerPlayer::{CrossField, Enum, Reserved, RuleRead, StepRead};
     [
@@ -368,6 +368,13 @@ pub(crate) const NOT_PER_PLAYER: [(ComponentId, Option<&str>, NotPerPlayer); 22]
         (ids::SOUND, Some("flags"), Enum),
         // `Sound::invalid_field`: the generator decides how many are used, their range, and that the rest are 0.
         (ids::SOUND, Some("params"), CrossField),
+        // `File`: its length and kind describe its content, one file for everyone.
+        (ids::FILE, None, CrossField),
+        // `Playback`: a position means nothing without its anchor, and every write settles the whole row (3.2).
+        (ids::PLAYBACK, None, CrossField),
+        // `Playlist`: its clips, their lengths and the gap make one cycle.
+        (ids::PLAYLIST, None, CrossField),
+        (ids::PICTURE, Some("flags"), Enum),
         (ids::FOLDER, Some("flags"), Reserved),
     ]
 };
@@ -634,7 +641,7 @@ mod tests {
             Player::desc(),
             PlayerName::desc(),
         ]);
-        let open = ["Appearance", "Light", "Sound", "Folder", "Starter"];
+        let open = ["Appearance", "Light", "Sound", "Picture", "Folder", "Starter"];
         // A whole component's entry; a field's entry is checked per field below.
         let excluded = |c| NOT_PER_PLAYER.iter().find(|&&(n, f, _)| n == c && f.is_none()).map(|&(_, _, why)| why);
         // Every engine id is described here, so a new engine component fails until it is classified.

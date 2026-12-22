@@ -438,6 +438,9 @@ impl DesktopView {
         if let Some(source) = cfg.presenter.mesh_source() {
             renderer.set_mesh_source(source);
         }
+        if let Some(source) = cfg.presenter.face_source() {
+            renderer.set_face_source(source);
+        }
         let f = quat(cfg.eye.orientation) * DVec3::NEG_Z;
         // The inverse of eye_rot: forward is (-sin yaw cos pitch, sin pitch, -cos yaw cos pitch).
         let (yaw, pitch) = ((-f.x).atan2(-f.z), f.y.clamp(-1.0, 1.0).asin());
