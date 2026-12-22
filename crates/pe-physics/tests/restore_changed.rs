@@ -4,8 +4,8 @@
 //! hashes and their next keyframes must be equal at the restore and in every frame after it.
 
 use pe_physics::{
-    BodyDesc, BodyKind, GROUPED_MIN_RESTING, Geometry, JointDesc, JointKey, Keyframe, ObjectId, PhysicsConfig,
-    PhysicsWorld, Push, ShapeDesc,
+    BodyDesc, BodyKind, GROUPED_MIN_RESTING, Geometry, JointDesc, JointKey, Keyframe, MoverInput, ObjectId, PLAYER,
+    PhysicsConfig, PhysicsWorld, Push, ShapeDesc,
 };
 
 const DT: f32 = 1.0 / 60.0;
@@ -47,6 +47,7 @@ impl Twins {
         let (a, ca) = self.fast.save_keyframe(self.ring.last().map(|k| &k.0), min_resting).unwrap();
         let (b, cb) = self.full.save_keyframe(self.ring.last().map(|k| &k.1), min_resting).unwrap();
         assert_eq!(ca, cb, "step {}: the keyframes share the same groups", a.step());
+        well_grouped(&self.fast, &a);
         self.ring.push((a, b));
     }
 
@@ -61,13 +62,30 @@ impl Twins {
         let (a, b) = self.ring.last().unwrap();
         self.fast.restore_keyframe(a).unwrap();
         match b {
-            Keyframe::Grouped(g) => self.full.reassemble(g).unwrap(),
+            // Refused, with nothing changed, where a static came or went since: its base brings the statics back.
+            Keyframe::Grouped(g) => {
+                if self.full.reassemble(g).is_err() {
+                    self.full.restore_image(g.base.as_ref().unwrap()).unwrap();
+                    self.full.reassemble(g).unwrap();
+                }
+            }
             whole => self.full.restore_keyframe(whole).unwrap(),
         }
         let left = if matches!(a, Keyframe::Grouped(_)) { self.fast.last_restore().left } else { 0 };
         self.same("at the restore");
         left
     }
+}
+
+/// A grouped keyframe holds each moving body once, in the group it is in now, whichever groups the save looked at.
+fn well_grouped(pw: &PhysicsWorld, key: &Keyframe) {
+    let Keyframe::Grouped(image) = key else { return };
+    let mut bodies = 0;
+    for (l, g) in &image.groups {
+        assert_eq!(g.members, pw.group_of(&[*l], false).unwrap().0, "the group of {l:?}");
+        bodies += g.members.len();
+    }
+    assert_eq!(bodies + pw.live_groups().1.len(), pw.objects().count(), "every body but the statics, once");
 }
 
 struct Rng(u64);
@@ -97,13 +115,28 @@ fn piles() -> PhysicsWorld {
     pw
 }
 
-/// Six piles over 1,500 frames: pushes, velocities, poses set on resting bodies, bodies removed and added, joints made
-/// and removed, a keyframe every fourth frame, and about every twelfth frame a rollback to a random recent one, after
+const HAND: u32 = 6000;
+const WALKER: u32 = 6001;
+const POST: u32 = 6002;
+
+/// The piles, a kinematic hand beside them and a player in front.
+fn piles_and_people() -> PhysicsWorld {
+    let mut pw = piles();
+    let hand = ShapeDesc::new(Geometry::Sphere { center: [0.0; 3], radius: 0.1 });
+    pw.add_body(oid(HAND), &BodyDesc::new(BodyKind::Kinematic, [-18.0, 0.6, -0.9]).with_shape(hand)).unwrap();
+    pw.add_player(oid(WALKER), [0.0, 0.0, 4.0], &PLAYER).unwrap();
+    pw
+}
+
+/// Six piles over 1,500 frames, a player walking about them and a hand that moves for a while and rests for a while:
+/// pushes, velocities, poses set on resting bodies, bodies removed and added, a static post that comes and goes, joints
+/// made and removed, a keyframe every fourth frame, and about every twelfth frame a rollback to a random recent one, after
 /// which the history differs. With `couplings`, the fast world keeps the coupling log, which debug builds check against
 /// the world after each restore.
 fn random_history(seed: u64, couplings: bool) -> (usize, usize, usize) {
     let mut rng = Rng(seed);
-    let mut t = Twins::new(piles);
+    let mut t = Twins::new(piles_and_people);
+    let mut walk = [0.0f32; 2];
     if couplings {
         t.fast.set_couplings(true);
     }
@@ -154,9 +187,31 @@ fn random_history(seed: u64, couplings: bool) -> (usize, usize, usize) {
                 let gone = [&mut t.fast, &mut t.full].map(|w| w.remove_joint(key).is_ok());
                 assert_eq!(gone[0], gone[1], "both worlds hold the joint, or neither");
             }
+            13 => {
+                let post = ShapeDesc::new(Geometry::Box { half_extents: [0.2, 1.0, 0.2] });
+                let desc =
+                    BodyDesc::new(BodyKind::Static, [f64::from(rng.below(30)) - 15.0, 1.0, 2.2]).with_shape(post);
+                if has(&t, oid(POST)) {
+                    t.both(|w| w.remove_body(oid(POST)).unwrap());
+                } else {
+                    t.both(|w| w.add_body(oid(POST), &desc).unwrap());
+                }
+            }
             _ => {}
         }
-        t.both(|w| w.step(DT).unwrap());
+        if f % 40 == 0 {
+            walk = [rng.below(5) as f32 - 2.0, rng.below(5) as f32 - 2.0];
+        }
+        let input = MoverInput { walk, ..MoverInput::default() };
+        t.both(|w| {
+            if (f / 50) % 3 == 0 {
+                let mut to = w.pose(oid(HAND)).unwrap();
+                to.position[0] += 0.03;
+                w.set_target(oid(HAND), to, DT, true).unwrap();
+            }
+            w.move_player(oid(WALKER), &input, &[], &PLAYER, DT).unwrap();
+            w.step(DT).unwrap();
+        });
         t.same("after a step");
         if f > 60 && rng.below(12) == 0 {
             let back = rng.below(8) as usize;
@@ -265,6 +320,35 @@ fn a_group_saved_with_a_moved_mark_is_not_shared_by_the_next_keyframe() {
     };
     let (was, now) = (a.group_of(oid(5000)).unwrap(), b.group_of(oid(5000)).unwrap());
     assert!(was.asleep && now.asleep && !std::sync::Arc::ptr_eq(was, now), "asleep in both, and saved afresh");
+}
+
+/// A cube woken beside a resting pile, near enough for a contact that doesn't touch: the pile sleeps on, unwritten, and
+/// still the next keyframe must find it in the cube's group. A rollback past it takes the two apart again.
+#[test]
+fn a_resting_pile_a_cube_comes_near_is_grouped_with_it() {
+    let pile = oid((PILES - 1) * 100 + 2);
+    let left = lone_cube(|t| {
+        settle(t);
+        t.both(|w| {
+            let mut pose = w.pose(oid(5000)).unwrap();
+            pose.position = w.pose(pile).unwrap().position;
+            pose.position[0] += 0.85;
+            w.set_pose(oid(5000), pose).unwrap();
+            w.push(oid(5000), Push::Impulse([0.0, 0.05, 0.0])).unwrap();
+            w.step(DT).unwrap();
+        });
+        assert!(t.fast.is_awake(oid(5000)).unwrap() && !t.fast.is_awake(pile).unwrap(), "the pile sleeps on");
+        let apart = t.ring.len() - 1;
+        t.save(0.0);
+        let Keyframe::Grouped(near) = &t.ring.last().unwrap().0 else { panic!("a grouped keyframe") };
+        assert!(near.group_of(pile).unwrap().members.contains(&oid(5000)), "one group");
+        t.both(|w| w.step(DT).unwrap());
+        t.roll_back(apart);
+        let Keyframe::Grouped(before) = &t.ring.last().unwrap().0 else { panic!("a grouped keyframe") };
+        assert!(!before.group_of(pile).unwrap().members.contains(&oid(5000)), "two groups before");
+        t.both(|w| w.step(DT).unwrap());
+    });
+    assert_eq!(left, (PILES * PER + 1) as usize, "the second rollback, with everything at rest, moves nothing");
 }
 
 /// Steps both until everything sleeps, then a few keyframes.

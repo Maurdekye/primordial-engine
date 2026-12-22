@@ -7,7 +7,9 @@
 //! item).
 
 use box3d_rust::body::make_body_id;
-use box3d_rust::group::{GroupImage, group_closure, insert_group, insert_group_into_fresh, save_group};
+use box3d_rust::group::{
+    GroupImage, group_closure, group_partition, insert_group, insert_group_into_fresh, save_group,
+};
 use box3d_rust::id::JointId;
 use box3d_rust::solver_set::{FIRST_SLEEPING_SET, STATIC_SET};
 use box3d_rust::types::BodyType;
@@ -137,6 +139,18 @@ impl PhysicsWorld {
             v
         };
         Ok((ids(members), ids(statics)))
+    }
+
+    /// The groups holding `seeds` (each as [`Self::group_of`] gives it, in id order), in the order the seeds first name
+    /// them.
+    pub(crate) fn partition(&self, seeds: &[ObjectId]) -> Result<Vec<Vec<ObjectId>>, PhysicsError> {
+        let seeds: Vec<i32> = seeds.iter().map(|&s| self.index(s)).collect::<Result<_, _>>()?;
+        let ids = |group: Vec<i32>| {
+            let mut group: Vec<ObjectId> = group.into_iter().filter_map(|i| self.object(i)).collect();
+            group.sort_unstable();
+            group
+        };
+        Ok(group_partition(&self.world, &seeds).into_iter().map(ids).collect())
     }
 
     /// Every group at this frame, by least member, and the static bodies, sorted: [`LiveGroup`]. Only bodies bound to
