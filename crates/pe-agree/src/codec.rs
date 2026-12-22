@@ -5,7 +5,7 @@ use pe_seams::{ChainHead, ChainId, EntryRef, Frame, Hash, LineId, MemberKey, Sig
 
 use crate::sigs::FrameSig;
 
-/// Most heads in a cut: one per chain, and a member has one chain per line (a few more over restarts).
+/// Most heads in a cut: one per chain, and a member has a few (one more at each restart or long gap).
 pub const MAX_HEADS: usize = 1024;
 /// Most signatures in a certificate.
 pub const MAX_SIGNERS: usize = 256;
@@ -29,8 +29,10 @@ pub const MAX_HOLDS: usize = 8;
 /// The most blocks one ranged answer may carry (its byte budget, `core::RANGE_BYTES`, holds far fewer).
 pub const MAX_RANGE_BLOCKS: usize = 4096;
 
-/// Most chains one head announcement names (v0.1.3 P2-3): the author's current chain and its latest few before it.
-pub const MAX_ANN_CHAINS: usize = 4;
+/// Most chains one head announcement names (v0.1.3 P2-3): the author's current chain and every one it closed since it
+/// became a member (M3 A8, 1c-2; @engine-architect: 8, from 4), so a member closes at most 7. Each named chain costs each
+/// link about 0.3 kB/s [I].
+pub const MAX_ANN_CHAINS: usize = 8;
 
 /// (v0.1.3 P2-3; design note 2.3 and 5.) A head announcement, signed by its author: the head of each of its chains,
 /// and `next`, the lowest frame it will stamp an entry at from now on. Sent every 250 ms and to a peer heard after a

@@ -131,11 +131,48 @@ pub const OUTCOMES_WINDOW_S: f64 = REFORK_WINDOW_S + REFORK_MARGIN_S;
 /// [`VoidReason::LastMember`] when it would empty the epoch, and any later entry of the leaver with
 /// [`VoidReason::AfterLeave`]. It lives here so that S2 reads it without depending on S3's implementation; pe-agree
 /// re-exports it.
+///
+/// (M3 A8, 1c-2) After it, the ends of the chains the leaver closed since it became a member, if any ([`leave_payload`]).
+/// They count as the `Leave`'s predecessors: S3 links it only once they are here, so what a leaver did on a closed chain is
+/// never passed by, whoever hears of the `Leave` and when.
 pub const LEAVE: &[u8] = b"pe.agree.leave.v1";
+
+/// The most closed chains a `Leave` names: what a member's announcement can name beside its current chain.
+pub const MAX_LEAVE_ENDS: usize = 7;
+/// A closed chain's end in a `Leave`: its chain id, its last seq (little-endian) and that entry's id.
+const LEAVE_END: usize = 32 + 8 + 32;
+
+/// The payload of a `Leave` whose author closed the chains with these last entries ([`Agreement::closed_ends`]).
+pub fn leave_payload(closed: &[ChainHead]) -> Vec<u8> {
+    let mut out = LEAVE.to_vec();
+    for h in closed {
+        out.extend_from_slice(&h.chain.0.0);
+        out.extend_from_slice(&h.seq.to_le_bytes());
+        out.extend_from_slice(&h.entry.0.0);
+    }
+    out
+}
 
 /// Whether `e` is a `Leave` ([`LEAVE`]).
 pub fn is_leave(e: &SignedEntry) -> bool {
-    e.entry.class == crate::entry::Class::Protocol && e.entry.payload[..] == *LEAVE
+    e.entry.class == crate::entry::Class::Protocol
+        && (e.entry.payload.strip_prefix(LEAVE))
+            .is_some_and(|b| b.len().is_multiple_of(LEAVE_END) && b.len() / LEAVE_END <= MAX_LEAVE_ENDS)
+}
+
+/// The ends of the closed chains the `Leave` `e` names; `None` if it isn't one.
+pub fn leave_ends(e: &SignedEntry) -> Option<Vec<ChainHead>> {
+    if !is_leave(e) {
+        return None;
+    }
+    let bytes = |b: &[u8]| -> Option<Hash> { Some(Hash(b.try_into().ok()?)) };
+    let ends = e.entry.payload[LEAVE.len()..].chunks_exact(LEAVE_END).filter_map(|b| {
+        let (chain, rest) = b.split_at(32);
+        let (seq, entry) = rest.split_at(8);
+        let seq = u64::from_le_bytes(seq.try_into().ok()?);
+        Some(ChainHead { chain: ChainId(bytes(chain)?), author: e.entry.author, seq, entry: EntryRef(bytes(entry)?) })
+    });
+    Some(ends.collect())
 }
 
 /// Why [`Agreement::rebase`] didn't start from an image.
@@ -694,6 +731,21 @@ pub trait Agreement: EntrySource + Send {
     /// driver waits for it, with a visible bound, before it quits. `true` when there is nothing to wait for.
     fn leave_settled(&self) -> bool {
         true
+    }
+
+    /// (S3 v1.32; M3 A8, 1c-2) Close this member's chain: nothing more goes on it, and the next entry submitted is the
+    /// first of a chain with a nonce of its own. For a member back after a long gap: the others link what it does from now
+    /// on at once, while what it did meanwhile, on the closed chain, is still on its way. `false`, and nothing changes,
+    /// when it has no entry yet, can't submit, or has closed as many as its announcements can name (7 since it became a
+    /// member): it goes on on the chain it has.
+    fn start_chain(&mut self) -> bool {
+        false
+    }
+
+    /// (S3 v1.32; M3 A8, 1c-2) The last entries of the chains this member closed ([`Self::start_chain`]), for its `Leave`
+    /// to name ([`leave_payload`]).
+    fn closed_ends(&self) -> Vec<ChainHead> {
+        Vec::new()
     }
 
     /// (S3 v1.8; agreement.md 3, stamp-ahead.) The other members' latest reports on how late this member's current

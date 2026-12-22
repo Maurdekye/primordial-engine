@@ -152,13 +152,23 @@ pub struct Chain {
     id: ChainId,
     next: u64,
     prev: Option<EntryRef>,
-    /// The stamp of the last entry agreement took: an entry stamped ahead never steps below it (stamp-ahead).
+    /// The stamp of the last entry agreement took: an entry stamped ahead never steps below it (stamp-ahead). Before a
+    /// following chain's first entry, the lowest stamp agreement takes there ([`Chain::following`]).
     last: Option<Frame>,
 }
 
 impl Chain {
     pub fn new(line: LineId, me: MemberKey, nonce: [u8; 32]) -> Chain {
         Chain { line, me, nonce, id: ChainId::new(line, me, nonce), next: 1, prev: None, last: None }
+    }
+
+    /// (M3 A8, 1c-2) The chain this member goes on on once agreement closed this one (`Agreement::start_chain`): its nonce
+    /// follows from this one's, so it is as unique, and its first entry goes above this one's last: agreement refuses one at
+    /// that very frame, where the lead may still hold the stamp.
+    pub fn following(&self) -> Chain {
+        let nonce = pe_seams::Hash::of("pe.app.next-chain.v1", &self.nonce).0;
+        let last = self.last.map(|f| Frame(f.0.saturating_add(1)));
+        Chain { last, ..Chain::new(self.line, self.me, nonce) }
     }
 
     pub fn me(&self) -> MemberKey {
@@ -193,7 +203,8 @@ impl Chain {
         self.last = Some(e.entry.stamp);
     }
 
-    /// The stamp of the last entry agreement took, `None` before the first.
+    /// The lowest stamp this chain's next entry may have: that of the last entry agreement took, or the frame after the
+    /// chain's before it. `None` before a member's first.
     pub fn last_stamp(&self) -> Option<Frame> {
         self.last
     }
@@ -1098,6 +1109,24 @@ mod tests {
         c.took(&signed);
         let second = c.entry(DomainId(0), Frame(5), Class::Input, vec![2]);
         assert_eq!((second.seq, second.prev, second.nonce), (2, Some(signed.id()), None));
+    }
+
+    /// (M3 A8, 1c-2) The chain a member goes on on counts from 1 with a nonce of its own, and its entries are stamped above
+    /// the closed one's last, even while the lead would hold the stamp there: agreement refuses one at that frame. Red
+    /// with the closed chain's last stamp as the floor.
+    #[test]
+    fn a_following_chain_starts_above_the_closed_one_s_last_stamp() {
+        let me = MemberKey([3; 32]);
+        let mut c = Chain::new(LineId::origin(), me, [9; 32]);
+        assert_eq!(c.following().last_stamp(), None, "nothing stamped yet");
+        let first = c.entry(DomainId(0), Frame(40), Class::Input, vec![1]);
+        c.took(&SignedEntry { entry: first, sig: pe_seams::Signature([0; 64]) });
+        let next = c.following();
+        assert_eq!((next.head().1, next.last_stamp()), (0, Some(Frame(41))));
+        let e = next.entry(DomainId(0), Frame(41), Class::Input, vec![2]);
+        assert_eq!((e.seq, e.prev), (1, None));
+        assert_eq!(e.chain, ChainId::new(LineId::origin(), me, e.nonce.expect("a first entry's nonce")));
+        assert!(e.chain != c.head().0 && next.following().head().0 != e.chain, "each chain has its own id");
     }
 
     /// A key's new chain never reuses a chain id (M2 design note 2.2, F4 P5): after a `Leave` and a rejoin, or any

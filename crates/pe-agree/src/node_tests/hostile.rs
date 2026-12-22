@@ -1561,20 +1561,20 @@ fn an_announcement_from_before_a_new_admit_judges_none_of_its_entries() {
     assert!(broken.is_empty(), "the old announcement judged the new admission: {broken:?}");
 }
 
-/// (M2 F6, @engine-architect on cf8c224fb's narrowing) Naming four chains hides no fifth: an announcement's unnamed
-/// chain counts whatever it names, since an honest author signs on one chain per admission. n = 4 (seed 700): member 3
-/// never inputs; node 0 is handed a signed announcement of member 3's that names four made-up chains, then an entry on
-/// member 3's real chain stamped below that announcement's next. It raises `BrokenPromise`. Red before: with four
-/// chains named, an unnamed chain wasn't checked.
+/// (M2 F6, @engine-architect on cf8c224fb's narrowing) Naming as many chains as fit hides no other: an announcement's
+/// unnamed chain counts whatever it names, since an honest author names every chain it signed on since its admission. n = 4
+/// (seed 700): member 3 never inputs; node 0 is handed a signed announcement of member 3's full of made-up chains, then an entry on
+/// member 3's real chain stamped below that announcement's next. It raises `BrokenPromise`. Red before: with it
+/// full, an unnamed chain wasn't checked.
 #[test]
-fn four_named_chains_hide_no_fifth() {
+fn a_full_announcement_hides_no_unnamed_chain() {
     let mut s = Sim::new(4, 700);
     s.every_ms[3] = 0;
     s.run(1_000);
     let k3 = s.keys.key(3);
     let line = Agreement::line(&s.nodes[0]);
     let present = s.clock.frame_at(HostTime(s.now)).unwrap();
-    let chains = (0..4u8)
+    let chains = (0..crate::codec::MAX_ANN_CHAINS as u8)
         .map(|i| pe_seams::ChainHead {
             chain: pe_seams::ChainId::new(line, k3, [100 + i; 32]),
             author: k3,

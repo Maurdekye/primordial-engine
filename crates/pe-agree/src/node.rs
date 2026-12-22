@@ -557,8 +557,12 @@ pub struct Node {
     verifier: Box<dyn Verifier>,
     log: ChainLog,
     by_ref: BTreeMap<EntryRef, ChainKey>,
-    /// This member's chain: its key and head.
+    /// This member's chain: its key and head. `None` before its first entry, and between chains ([`Node::closed`]).
     my_head: Option<(ChainKey, u64, EntryRef)>,
+    /// (M3 A8, 1c-2) The chains this member closed since it became a member ([`Agreement::start_chain`]), each at its last
+    /// signed entry, never the lower head a re-base leaves. Every announcement names them all: one left out would read as
+    /// a broken promise, to a member shown that announcement and one entry of the chain.
+    closed: Vec<ClosedChain>,
     out: Vec<Outgoing>,
     events: Vec<AgreeEvent>,
 
@@ -802,6 +806,9 @@ pub struct Node {
     /// (M2 F6) The keys reported `Left`, with the closing's place, so a closing that loses its effect is reported
     /// `Left { undone }`.
     left_reported: BTreeMap<MemberKey, pe_seams::GovPlace>,
+    /// (M3 A8, 1c-2) By its chain, each `Leave` held here that isn't linked yet, since a chain it names as closed isn't
+    /// here to its end: those chains, with their ends ([`pe_seams::leave_ends`]).
+    leave_waits: BTreeMap<ChainKey, Vec<(ChainKey, u64)>>,
     /// (M2 F6) While `rebase` folds again: the present set follows the fold without events; `rebase` reports the
     /// change across the re-base once at its end.
     quiet_present: bool,
@@ -1137,8 +1144,8 @@ const ACK_SAMPLES: usize = 32;
 const OWN_TIMES_NS: i64 = 10_000_000_000;
 
 /// At most this many chains per author tracked from other members' heads alone (votes' before F6, `Progress`
-/// receipts since).
-const MAX_VOTE_CHAINS: usize = 4;
+/// receipts since): as many as an honest author can have open.
+const MAX_VOTE_CHAINS: usize = codec::MAX_ANN_CHAINS;
 /// A range refetch claimed only by a vote's heads is given up after this many unanswered asks (the retry doubles,
 /// so about 15 s at the default retry).
 const RANGE_GIVE_UP: u32 = 5;
@@ -1247,6 +1254,15 @@ fn rejected_kind(r: &Rejected) -> FaultKind {
     }
 }
 
+/// One of this member's own chains it adds nothing more to ([`Node::closed`]): its last entry, and that one's stamp.
+#[derive(Clone, Copy, Debug)]
+struct ClosedChain {
+    key: ChainKey,
+    seq: u64,
+    id: EntryRef,
+    stamp: Frame,
+}
+
 impl Node {
     /// The lowest, over every chain of member `m` held here, of the stamp its contiguous prefix reaches, as
     /// [`EntrySource::horizon`] takes it (the horizon is the lowest of these over the present members, held from going
@@ -1296,7 +1312,7 @@ impl Node {
             // Held through the head its author last announced for it: it stamps nothing there below its
             // next-stamp frame any more (design note 2.3, P2-3). A chain that ended stops counting this way. An
             // announcement that names no chain says its author's Node has signed nothing (pred_head drops an own
-            // chain only when this member is removed, and my_head is never reset), and a Node starts only at genesis
+            // chain only when this member is removed, and a chain it closed is named for good), and a Node starts only at genesis
             // or behind a new Admit, so every chain held for it here predates its admission: it counts from the
             // next-stamp frame too. The log keeps a departed author's chains, so without this an idle player rejoined
             // under the same key held the horizon at its admission and was awaited by every later join
@@ -1353,7 +1369,8 @@ impl Node {
 impl Node {
     /// (M3 A8, own-chain) The chains this member signed on since it became a member, each with its last signed entry.
     fn own_signed(&self) -> impl Iterator<Item = (ChainKey, u64, EntryRef)> + '_ {
-        self.my_head.iter().copied()
+        // Those it closed since (1c-2), too.
+        self.my_head.iter().copied().chain(self.closed.iter().map(|c| (c.key, c.seq, c.id)))
     }
 
     /// (M3 A8, own-chain) This member's own horizon: its next-stamp frame, but no higher than where one of its own
@@ -1462,6 +1479,7 @@ impl Node {
             *t = (*t).max(*seq);
         }
         self.pred_head.clear();
+        self.leave_waits.clear();
         self.past_forks.clear();
         self.kept_places.retain(|k, _| on_disk.contains_key(k));
         self.pred_high.clear();
@@ -1616,6 +1634,7 @@ impl Node {
             log: ChainLog::new(cfg.line),
             by_ref: BTreeMap::new(),
             my_head: None,
+            closed: Vec::new(),
             out: Vec::new(),
             events: Vec::new(),
             final_heads: cfg.genesis.clone(),
@@ -1702,6 +1721,7 @@ impl Node {
             kept: cfg.members.iter().copied().collect(),
             kicked_reported: BTreeMap::new(),
             left_reported: BTreeMap::new(),
+            leave_waits: BTreeMap::new(),
             quiet_present: false,
             relinking: None,
             void_seqs: BTreeMap::new(),
@@ -2869,8 +2889,16 @@ impl Node {
             .announced
             .iter()
             .flat_map(|(a, (_, cs, _))| cs.iter().map(|c| ChainKey { author: *a, chain: c.chain }));
-        let keys: std::collections::BTreeSet<ChainKey> =
-            self.seen_high.keys().chain(self.vote_high.keys()).copied().chain(announced).collect();
+        let keys: std::collections::BTreeSet<ChainKey> = self
+            .seen_high
+            .keys()
+            .chain(self.vote_high.keys())
+            .copied()
+            .chain(
+                self.leave_waits.values().flatten().map(|(k, _)| *k).filter(|k| self.cfg.members.contains(&k.author)),
+            )
+            .chain(announced)
+            .collect();
         for key in &keys {
             // (M3 A8, own-chain) Its own chains too: a re-base below what left memory leaves a gap in them, and a key
             // back in a new process holds its old chain only as far as its base names it. In play they have none.
@@ -4097,8 +4125,17 @@ impl Node {
             // By seq, so it reads on from a head the trim pruned (a refork back to the floor entry; neon's High 3).
             let next = self.log.next_at(&key, head.map_or(1, |h| h.0.saturating_add(1)), head.map(|h| h.1));
             let Some(e) = next.first() else { break };
-            linked += 1;
             let e = (*e).clone();
+            // (M3 A8, 1c-2; @world-chunks) A `Leave` comes after all its author did, on the chains it closed too. Linked
+            // before they are here, it would take its author out of the members, and h would pass what is still to come.
+            let ends: Vec<(ChainKey, u64)> = (pe_seams::leave_ends(&e).into_iter().flatten())
+                .map(|h| (ChainKey { author: key.author, chain: h.chain }, h.seq))
+                .collect();
+            if ends.iter().any(|(k, seq)| self.linked_seq(k) < *seq) {
+                self.leave_waits.insert(key, ends);
+                break;
+            }
+            linked += 1;
             let id = e.id();
             // (Tests only, the stamp-ahead item's red control) Parked beside the chain instead of linked.
             #[cfg(test)]
@@ -4174,6 +4211,16 @@ impl Node {
             self.rebuild(f);
         }
         self.work_end(work);
+        // (M3 A8, 1c-2) A `Leave` that waited for the end of this chain, or of others too.
+        let ready = |(k, ends): (&ChainKey, &Vec<(ChainKey, u64)>)| {
+            let done = ends.iter().any(|(c, _)| *c == key) && ends.iter().all(|(c, seq)| self.linked_seq(c) >= *seq);
+            done.then_some(*k)
+        };
+        let ready: Vec<ChainKey> = self.leave_waits.iter().filter_map(ready).collect();
+        for k in ready {
+            self.leave_waits.remove(&k);
+            self.repredict(k);
+        }
     }
 
     // ---- finality ----
@@ -4521,7 +4568,8 @@ impl Node {
                 }
             }
             let head = self.pred_head.get(&key).is_some_and(|(_, h)| *h == id)
-                || self.my_head.is_some_and(|(_, _, h)| h == id);
+                || self.my_head.is_some_and(|(_, _, h)| h == id)
+                || self.closed.iter().any(|c| c.id == id);
             if head || pe_seams::GovOp::of(e).is_some() {
                 // Spilled but held: the only entry kept at its seq from now on (`kept_places`).
                 self.kept_places.entry(key).or_default().insert(e.entry.seq, id);
@@ -4648,13 +4696,15 @@ impl Node {
     }
 
     /// (v0.1.3 P2-3) The lowest frame this member will stamp an entry at from now on: its current chain's last stamp, or
-    /// the highest frame its driver said it stepped to (S3 v1.22: the driver never stamps below that), or its admission
+    /// the frame after a closed one's (M3 A8, 1c-2: at one frame, entries apply in the order of their chains' ids), or the
+    /// highest frame its driver said it stepped to (S3 v1.22: the driver never stamps below that), or its admission
     /// frame (the line's first frame if it has none), or the highest it has announced (`announced_next`: the admission
     /// floor can go back at a re-base). Never back.
     pub(crate) fn own_next(&self) -> Frame {
         let last = self.my_head.and_then(|(k, _, id)| self.log.get(&k, &id)).map(|e| e.entry.stamp);
+        let closed = self.closed.last().map(|c| Frame(c.stamp.0.saturating_add(1)));
         let floor = self.opened_at(&self.me).max(self.announced_next.get());
-        [last, self.stepped].into_iter().flatten().fold(floor, Frame::max)
+        [last, closed, self.stepped].into_iter().flatten().fold(floor, Frame::max)
     }
 
     /// (v0.1.3 P2-3) This member's head announcement, signed now.
@@ -4665,18 +4715,21 @@ impl Node {
             .filter(|(k, _)| k.author == self.me)
             .map(|(k, (seq, id))| pe_seams::ChainHead { chain: k.chain, author: self.me, seq: *seq, entry: *id })
             .collect();
-        // The current chain's head as signed (@engine-architect's L1): never below an entry this member stamped, or a
-        // receiver held through a lower head would let its horizon pass entries stamped below `next`.
-        if let Some((k, seq, id)) = self.my_head {
+        // Its chains' heads as signed (@engine-architect's L1), the current one's and those it closed: never below an
+        // entry this member stamped, or a receiver held through a lower head would let its horizon pass entries stamped
+        // below `next`, and one that holds such an entry would take the promise for broken.
+        for (k, seq, id) in self.closed.iter().map(|c| (c.key, c.seq, c.id)).chain(self.my_head) {
             match chains.iter_mut().find(|c| c.chain == k.chain) {
                 Some(c) if c.seq < seq => (c.seq, c.entry) = (seq, id),
                 Some(_) => {}
                 None => chains.push(pe_seams::ChainHead { chain: k.chain, author: self.me, seq, entry: id }),
             }
         }
-        // The current chain first, then the longest: a member past `MAX_ANN_CHAINS` chains names its latest.
+        // The current chain first, then those closed since it became a member, which fit ([`Agreement::start_chain`]); then
+        // the longest of any from before, whose entries the promise doesn't cover.
         let cur = self.my_head.map(|(k, _, _)| k.chain);
-        chains.sort_by_key(|c| (Some(c.chain) != cur, std::cmp::Reverse(c.seq)));
+        let closed = |c: &pe_seams::ChainHead| self.closed.iter().any(|x| x.key.chain == c.chain);
+        chains.sort_by_key(|c| (Some(c.chain) != cur, !closed(c), std::cmp::Reverse(c.seq)));
         chains.truncate(codec::MAX_ANN_CHAINS);
         chains.sort();
         let next = self.own_next();
@@ -4907,9 +4960,9 @@ impl Node {
     /// chain it didn't name, stamped below its next-stamp frame breaks it (@engine-architect on the back-dated
     /// scenario). Promises are per admission: only entries stamped at or above the author's current admission count,
     /// judged only by an announcement taken in under it (a kick and a new `Admit` is a fresh promise). That makes the
-    /// unnamed-chain rule safe with no count: a Node starts only at genesis or behind a new `Admit` (a member back
-    /// after a drop is refused, pe-app's join), so an honest author signs on one chain per admission, and its
-    /// announcement names its current chain first; its older chains' entries are all below the admission. Four fake
+    /// unnamed-chain rule safe with no count: a Node starts only at genesis or behind a new `Admit`, and an honest author
+    /// names every chain it signed on since: its current one and each it closed (M3 A8, 1c-2: it starts no other once an
+    /// announcement would be full, [`Agreement::start_chain`]); its older chains' entries are all below the admission. Fake
     /// named chains hide nothing. `only`: check just that entry (one just taken in); else every held entry of the
     /// current admission. Raises [`AgreeEvent::BrokenPromise`] once per author and admission, and again for an entry
     /// of it stamped lower than any reported (a relayed proof may name a higher entry than one that arrives later, and
@@ -5270,12 +5323,15 @@ impl Node {
         f
     }
 
-    /// The seq `key`'s author last announced for that chain (0 if none).
+    /// The seq `key`'s author last announced for that chain, or named as its end in a `Leave` that waits for it (0 if
+    /// none).
     fn announced_seq(&self, key: &ChainKey) -> u64 {
         self.announced
             .get(&key.author)
             .and_then(|(_, cs, _)| cs.iter().find(|c| c.chain == key.chain))
-            .map_or(0, |c| c.seq)
+            .map(|c| c.seq)
+            .max(self.leave_waits.values().flatten().filter(|(k, _)| k == key).map(|(_, seq)| *seq).max())
+            .unwrap_or(0)
     }
 
     /// Send this member's `Progress` once a cut interval (F3 S2): its stepped frame and its linked heads beyond its
@@ -6003,7 +6059,7 @@ impl Agreement for Node {
         entry.check_shape().map_err(SubmitError::Shape)?;
         let key = ChainKey { author: entry.author, chain: entry.chain };
         match self.my_head {
-            None if entry.seq == 1 => {}
+            None if entry.seq == 1 && self.closed.iter().all(|c| c.key != key) => {}
             Some((k, seq, id)) if k == key && entry.seq == seq + 1 && entry.prev == Some(id) => {}
             _ => return Err(SubmitError::NotNext),
         }
@@ -6066,6 +6122,28 @@ impl Agreement for Node {
         self.note_own(e.entry.seq);
         self.send_all(Lane::Action, &Wire::Entries(vec![e.clone()]), &[]);
         Ok(e)
+    }
+
+    fn closed_ends(&self) -> Vec<pe_seams::ChainHead> {
+        let end =
+            |c: &ClosedChain| pe_seams::ChainHead { chain: c.key.chain, author: self.me, seq: c.seq, entry: c.id };
+        self.closed.iter().map(end).collect()
+    }
+
+    fn start_chain(&mut self) -> bool {
+        // Room for the closed ones, this one and the next in every announcement.
+        if self.awaiting || self.left || self.closed.len() + 2 > codec::MAX_ANN_CHAINS {
+            return false;
+        }
+        let Some((key, seq, id)) = self.my_head else { return false };
+        let Some(stamp) = self.log.get(&key, &id).map(|e| e.entry.stamp) else { return false };
+        self.closed.push(ClosedChain { key, seq, id, stamp });
+        self.my_head = None;
+        // Pacing counts by seq, on the current chain: with the old one's numbers the new chain would read as held by
+        // everyone until it is as long.
+        self.own_times.clear();
+        self.acked.clear();
+        true
     }
 
     fn receive(&mut self, from: PeerId, lane: Lane, bytes: &[u8], at: HostTime) -> Result<(), Fault> {
@@ -6440,7 +6518,8 @@ impl Agreement for Node {
 
     /// (M2 F6, fable's gap on the F6 plan) Settled once every present member's `Progress` names this member's chain
     /// at or past its `Leave` (the receipts), or after [`LEAVE_SETTLE_LIMIT_NS`] with someone silent. True when this
-    /// member hasn't left.
+    /// member hasn't left. (M3 A8, 1c-2; @world-chunks) That says the chains it closed are there too: a `Leave` links only
+    /// after the ends it names ([`Agreement::closed_ends`]).
     fn leave_settled(&self) -> bool {
         let Some((key, seq, at)) = self.my_leave else { return true };
         let all = (self.cfg.members.iter())

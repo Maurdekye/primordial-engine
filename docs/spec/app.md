@@ -462,6 +462,15 @@ then arrive above the cuts' frames, are never void as late, and cost the receive
 - **Receivers re-step up to the target's worth every tick,** so they rely on the keep-up floor's last-call need
   (section 3) to keep their views at the present.
 
+**A new chain after a long gap** (M3 A8, 1c-2). A member that heard no other for 10 s or more, and then hears one, closes
+its chain and writes on another from the next tick (`Sim::go_on_after_a_gap`; agreement.md 2), so the others act on what it
+does now at once, while the rest is still on its way. The lead in force carries over; its record of which entry got which
+lead starts again, since reports name entries by seq. The chain changes just before the draft for pe-api's dry runs is
+published, so a dry run never names a seq on a chain that is closed by the next tick. At two players both do it, each having
+heard no one. A member's silence counts from when it was last admitted, so a rejoin closes no chain. A gap between two
+groups of players changes nothing yet. [V, sim.rs `after_a_long_gap_what_each_does_reaches_the_other_at_once`,
+`a_player_that_leaves_right_after_a_long_gap_loses_nothing_of_it`, `a_rejoin_closes_no_chain_of_the_player_who_stayed`.]
+
 ### 3.3 The shown present (B): the simulation at the moment the headset shows
 
 **Optional, on by default** (the user, 2026-12-21 20:56Z: "also enable the vr sim-ahead by defsult"; it was off by

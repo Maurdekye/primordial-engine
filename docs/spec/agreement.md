@@ -28,9 +28,27 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
 
 ## 2. Chains (pe-log)
 
-- **One chain per member per line for its life** (S1, @world-model 858d677), continued on return. A restart makes a
-  new chain under the same key with a new nonce. Two chains under one key are not equivocation; two entries at one
-  (chain id, seq) are.
+- **A member writes on one chain at a time** (S1, @world-model 858d677). A restart makes a new chain under the same key
+  with a new nonce. Two chains under one key are not equivocation; two entries at one (chain id, seq) are.
+- **A member back after a long gap closes its chain and starts another** (M3 A8, 1c-2; `Agreement::start_chain`). A chain
+  links in order, so on one chain what the member does now would wait at the others until everything it did while away
+  is there.
+  - *It closes for good:* `submit` takes nothing more on it. The next chain has a nonce of its own, and its first entry is
+    stamped above the closed one's last, so entries of both never apply at one frame, where chains go by id.
+  - *Every announcement names every chain closed since the member's admission*, each at its last signed entry,
+    also after a re-base below it. One left out would read as a broken promise (6, head announcements) to a member shown that
+    announcement and one entry of the chain. So an announcement holds 8 chains, and a member closes at most 7; past that
+    it goes on on the chain it has.
+  - *The horizon* waits for the closed chain's rest as it does for any chain its author announced. One narrow case is left:
+    no entry of the closed chain ever reached a member, and the new chain gets there before the first announcement. Nothing
+    names the closed chain yet, so the horizon can pass it until the announcement comes, within 250 ms.
+  - *Pacing* counts on the current chain alone, from its start.
+  - *A `Leave` names the end of every chain its author closed*, and links only once those are here, as if they were its
+    predecessors (`pe_seams::leave_payload`). So it comes after everything its author did, as on one chain: until then the
+    leaver is present, the horizon waits for its work, and the others ask for it, by the ends named if no announcement came.
+    A receipt of the `Leave` says all of it is there. Linked at once, it would take the leaver out, and the horizon would
+    pass work still to come, which nothing re-runs below it.
+  - [V, node_tests/chains.rs.]
 - **Acceptance, in this order.** The author is a member (`NotMember`); shape (`check_shape`); line (signed for this
   line, else `WrongLine`); the signature (`BadSignature`); only then the rate budget (`RateExceeded`), so a forged
   entry never spends an honest author's tokens (@design-reviewer, Medium 1). A refused entry is never
@@ -1524,8 +1542,9 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
       `what_an_absence_missed_is_served_faster_than_the_rest`.]
   - *Head announcements* (`Wire::Heads`, v0.1.3 P2-3, design note 2.3 and 5; consensus v19). Every 250 ms, and at once
     to a peer heard first or again after a silence (past `outage_silence_s`; a link back, @shader-lang's pe-net audit
-    L1/L2), each member sends every other member its chains' heads (its current chain first, at most 4) and its
-    next-stamp frame: the highest of its current chain's last stamp, the highest frame its driver passed to `stepped`
+    L1/L2), each member sends every other member its chains' heads (its current chain and every one it closed since its
+    admission, at most 8; 2) and its next-stamp frame: the highest of its current chain's last stamp, the frame after a
+    closed one's, the highest frame its driver passed to `stepped`
     (S3 v1.22: the driver stamps nothing below it; pe-app clamps its stamps there) and its admission frame. `submit`
     refuses an entry stamped below this next-stamp frame as `BelowOwnStamp`, so an honest member can't break the
     promise whatever its driver stamps (the split-on-proof item: a broken promise is proof that removes its author;

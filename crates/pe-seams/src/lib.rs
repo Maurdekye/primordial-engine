@@ -50,7 +50,8 @@ pub mod test_util;
 
 pub use agree::{
     AgreeEvent, AgreeStats, Agreement, ChainHead, Cut, CutRef, DiskIo, DiskOp, Fault, FaultKind, LEAVE, LatenessReport,
-    LogNote, NotHeard, Outgoing, SelfTest, StoreIo, SubmitError, VoidReason, is_leave, quorum,
+    LogNote, MAX_LEAVE_ENDS, NotHeard, Outgoing, SelfTest, StoreIo, SubmitError, VoidReason, is_leave, leave_ends,
+    leave_payload, quorum,
 };
 pub use entry::{Class, DomainId, Entry, EntryError, MAX_PAYLOAD, Signature, SignedEntry, Signer, Verifier, tie_rank};
 pub use frames::{

@@ -3046,7 +3046,8 @@ fn leave(s: &mut Sim, i: usize) -> EntryRef {
     s.per_frame[i] = None;
     s.every_ms[i] = 0;
     let present = s.clock.frame_at(HostTime(s.now)).unwrap();
-    let e = s.builders[i].next_unsigned(Class::Protocol, present, Bytes::from_static(crate::LEAVE));
+    let payload = Bytes::from(pe_seams::leave_payload(&Agreement::closed_ends(&s.nodes[i])));
+    let e = s.builders[i].next_unsigned(Class::Protocol, present, payload);
     let e = s.nodes[i].submit(e).expect("own Leave refused");
     s.submitted[i].push(e.id());
     s.submitted_at[i].push(present);
@@ -3885,6 +3886,8 @@ mod scale;
 mod scale_eval;
 mod stamp_ahead;
 
+/// A member that closes its chain and starts another (M3 A8, 1c-2).
+mod chains;
 /// Frame signatures through the node (M2 F1, S3 v1.26).
 mod frame_sigs;
 /// A hostile member (M2 S1 hardening).

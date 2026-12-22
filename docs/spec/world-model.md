@@ -95,10 +95,9 @@ and check it.
 - **(chain id, seq) is unique for the world's whole life** (@chunks-reviewer's N1). A chain id is
   `BLAKE3("pe.chain" ‖ line id ‖ author key ‖ nonce)`, where the nonce is 32 random bytes the author picks when it
   starts a chain and puts in that chain's first entry. Two requirements on S1, for @engine-architect and WS-agree:
-  - a member keeps one chain per world for the world's life where it can: a returning member (a rejoin, a new
-    session, a new machine with the same key) is handed its chain head and continues it;
-  - if a chain must ever start again (a member restored an older local state, or lost its head), it starts with a
-    new nonce, so a new chain id. Its sequence numbers then derive fresh ids and never take an earlier object's id,
+  - a member writes on one chain at a time. It starts another at a restart, a rejoin, and a return after a long gap
+    (agreement.md 2);
+  - a chain that starts has a new nonce, so a new chain id. Its sequence numbers then derive fresh ids and never take an earlier object's id,
     even after that object's tombstone has expired; and an honest restart is a new chain, not an equivocation. Two entries with one sequence number (equivocation) would derive the same ids; pe-agree
   drops both as proof against their author, and a create of an id already present is refused anyway. A result of 0
   is replaced by 1 (probability 2^-128).
@@ -3371,7 +3370,7 @@ Proposals to @engine-architect for pe-seams v0. Names follow the plan's appendix
 - **The domain id** in the envelope: M1 uses one value per world. The world model asks nothing of it until M4.
 - **Object ids derive from the author's key, chain id and chain sequence number** (2.1), so pe-world needs all
   three, as typed envelope fields, when it applies an entry. S1 must keep (chain id, seq) unique for the world's
-  life: one chain per member per world, continued on return, and a new nonce whenever a chain starts again (2.1).
+  life: a new nonce whenever a member starts a chain (2.1).
 
 ### 9.2 S2, the replica
 
