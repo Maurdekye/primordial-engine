@@ -2018,7 +2018,9 @@ page draws itself through the Gnomon's `PageView` hook (pe-render `page_list`, i
   dial came from, whose port its router may have opened only for a while). A session's hook notes each member whose addresses it learns (its
   welcome's members, a joiner's hello, a joiner another member let in), never this machine; the browser's thread
   writes the file. Each row names the player and says the domain its machine answers for now, its players, ping and
-  "joinable", or "not answering" (offline, or in a domain that takes no joins, which answers nobody). Only a card
+  "joinable" or why not (full, another build), or "not answering" (offline, or in a domain that takes no joins, which
+  answers nobody). A domain that takes no joins but may be browsed isn't said to be where the player is, since its card
+  doesn't say so: the row reads "<domain> can be browsed, not joined" and offers Browse alone. Only a card
   signed by the player's own key counts for its row. Join (asked first) joins that domain through that player's
   machine, its key pinned: any member of a session can be joined through (4, "Every member takes joins"). Save keeps
   that machine as a favourite. Following a friend into a third player's domain (presence) is M2 (the user's U2 a).
@@ -2129,8 +2131,8 @@ page draws itself through the Gnomon's `PageView` hook (pe-render `page_list`, i
     admitted), then the unremembered ones by label. `saved_locally`: today only the home. `joined_now`: a session of it
     runs here. `read_only`: this machine is in a read-only temporary copy of it; nothing supplies that state yet, so it
     is always false. `sessions`: each live session a friend's machine answered for, one per line (the joinable or nearer
-    answer stands), joinable first; several are timelines, and none is picked. A card naming no id (an older build's)
-    isn't listed.
+    answer stands), joinable first; several are timelines, and none is picked. A full one stays, saying so. A card
+    naming no id (an older build's) isn't listed, nor is one of a domain that can only be browsed (`Row::browse_only`).
 - **Cost on the frame thread** (@shader-reviewer's M1 on f4ac4171): the page's image is made once per content, hover and
   press (pe-render's cache, kept across frames since the page is shared with the Gnomon), and only the first is drawn
   on the frame thread: any other is drawn on a thread of its own while the page keeps showing the image it showed, with

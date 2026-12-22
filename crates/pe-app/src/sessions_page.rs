@@ -324,6 +324,10 @@ pub fn player_detail(d: &Domain) -> String {
     if d.at.is_none() || d.label.is_empty() {
         return d.not_joinable.clone().unwrap_or_else(|| crate::browse::NOT_ANSWERING.into());
     }
+    // Its card doesn't say where the player is, and nobody may join it: the row offers Browse alone.
+    if d.browse_only() {
+        return format!("{} can be browsed, not joined", d.label);
+    }
     let mut parts = vec![format!("in {}", d.label)];
     if let Some((n, max)) = d.players {
         parts.push(if max > 0 { format!("{n} of {max} players") } else { format!("{n} players") });
@@ -1020,6 +1024,19 @@ mod tests {
         // A recent player's card that came by the machine-wide ask says so.
         let by_ask = Domain { invited: true, label: "Sam's home".into(), ..domain("10.0.0.7:24642", true) };
         assert!(player_detail(&by_ask).ends_with(INVITED_SAYS), "{}", player_detail(&by_ask));
+        // A domain that can only be browsed isn't where the player is said to be; a full one is, and says so.
+        let why = |w: &str| Some(w.to_string());
+        let shut = Domain {
+            players: Some((0, 0)),
+            browsable: true,
+            not_joinable: why(crate::address::NOT_OPEN),
+            invited: false,
+            ..by_ask.clone()
+        };
+        assert_eq!(player_detail(&shut), format!("{} can be browsed, not joined", shut.label));
+        let full = Domain { players: Some((8, 8)), not_joinable: why(crate::address::FULL), ..shut };
+        let says = player_detail(&full);
+        assert!(says.starts_with("in ") && says.contains(crate::address::FULL), "{says}");
         // No Access row (no domain to invite to): no Invite.
         let s = p.spec(&Ctx { access: None, ..ctx(&l) });
         let recent = &s.sections.iter().find(|x| x.heading == "Players you've been with").unwrap().rows;
