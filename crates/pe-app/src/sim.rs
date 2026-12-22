@@ -8177,7 +8177,7 @@ pub(crate) mod tests {
                 history_cancels: Arc::default(),
                 hold_script: None,
                 hold_scripted: None,
-                refuse_history: false,
+                refuse_history: None,
                 bad_history_roots: 0,
                 no_final,
             });
@@ -8232,7 +8232,7 @@ pub(crate) mod tests {
             history_cancels: Arc::default(),
             hold_script: None,
             hold_scripted: None,
-            refuse_history: false,
+            refuse_history: None,
             bad_history_roots: 0,
             no_final: false,
         });
@@ -8314,7 +8314,7 @@ pub(crate) mod tests {
             history_cancels: Arc::default(),
             hold_script: None,
             hold_scripted: None,
-            refuse_history: false,
+            refuse_history: None,
             bad_history_roots: 0,
             no_final: false,
         });
@@ -10887,8 +10887,9 @@ pub(crate) mod tests {
         /// this answer (`hold_scripted` while it runs): a donor whose ask first waited and then came back not yet.
         hold_script: Option<pe_seams::HoldAt>,
         hold_scripted: Option<pe_seams::HoldAt>,
-        /// (F5 owed row 3) A history ask (no `at_least`) finds nothing held here: a member that keeps no history.
-        refuse_history: bool,
+        /// (F5 owed row 3) If set, a history ask (no `at_least`) finds nothing held here: a member that keeps no history.
+        /// And from when it is true, no ask does. A world taken to repair a desync would bring in what the history lacks.
+        refuse_history: Option<Arc<std::sync::atomic::AtomicBool>>,
         /// (F5 owed row 2) The next this many history images are checked against a root with one bit flipped: what
         /// this member sees of a donor whose image doesn't build the root it signed.
         bad_history_roots: u32,
@@ -11098,7 +11099,7 @@ pub(crate) mod tests {
                 self.hold_scripted = Some(answer);
                 return pe_seams::HoldAt::Pending;
             }
-            if self.refuse_history && at_least.is_none() {
+            if self.refuse_history.as_ref().is_some_and(|all| at_least.is_none() || all.load(Ordering::SeqCst)) {
                 return pe_seams::HoldAt::Nothing;
             }
             Replica::hold_at(&mut self.inner, at_or_below, at_least, source)
@@ -11311,7 +11312,7 @@ pub(crate) mod tests {
                 history_cancels: Arc::default(),
                 hold_script: None,
                 hold_scripted: None,
-                refuse_history: false,
+                refuse_history: None,
                 bad_history_roots: 0,
                 no_final: false,
             });
@@ -11495,7 +11496,7 @@ pub(crate) mod tests {
             history_cancels: Arc::default(),
             hold_script: None,
             hold_scripted: None,
-            refuse_history: false,
+            refuse_history: None,
             bad_history_roots: 0,
             no_final: false,
         }
@@ -11894,7 +11895,8 @@ pub(crate) mod tests {
     }
 
     /// [`join_refresh_run`]; with `no_keeper`, no founder holds a history image (each answers a history ask `NotHeld`,
-    /// as a member keeps none that old), while the join's own image is served as usual.
+    /// as a member keeps none that old), while the join's own image is served as usual. Once B is in they serve no other
+    /// either, or B's repair would take a world that has all it lacks.
     /// With `lossy`, every Action-lane message into B is lost 1 in 10 and duplicated 1 in 20 from its join until 15 s
     /// before `after_s` ends (the hostile-hole item's row (b)): holes in the founders' chains on B, which its fetches
     /// fill, many below its import and during its history fetch.
@@ -11942,8 +11944,12 @@ pub(crate) mod tests {
                 hub.delay.lock().expect("the delays").insert((c, to), ns);
             }
         }
-        let damaged =
-            |inner: ReplicaImpl<crate::fault::FaultWorld>| Damaged { refuse_history: no_keeper, ..counted(inner) };
+        // With `no_keeper`, the founders serve nothing any more once B is in; B itself goes on answering.
+        let no_worlds = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let damaged = |inner: ReplicaImpl<crate::fault::FaultWorld>, none: Arc<std::sync::atomic::AtomicBool>| Damaged {
+            refuse_history: no_keeper.then_some(none),
+            ..counted(inner)
+        };
         // C's whole link is held from 10 s until 5 s after the Admit, every lane, as a real outage stalls them all
         // together (@engine-architect's ruling: the outage allowance is for a silent link, @fable-reviewer's rule);
         // or only `held_lane` (a thin link: pe-net sends by strict lane priority, so Action lags while Protocol keeps
@@ -11972,7 +11978,7 @@ pub(crate) mod tests {
             // that wiring; `cfg!(test)` would keep them on the simulation thread).
             let inner =
                 crate::world::ball_pit_threaded(world, &members, me, RATE, clock.clone(), runner()).expect("a replica");
-            let replica = damaged(inner);
+            let replica = damaged(inner, no_worlds.clone());
             let counts = replica.seen.clone().expect("counted");
             let log = Arc::new(std::sync::Mutex::new(Vec::new()));
             let mut hook: Option<Box<dyn NetHook>> = (me == a).then(|| {
@@ -12248,6 +12254,7 @@ pub(crate) mod tests {
                 }
                 if joined_at.is_none() && !bs.joining() {
                     joined_at = Some(f);
+                    no_worlds.store(true, Ordering::SeqCst);
                 }
             } else if let Some((_, stamp)) = *written_at.lock().expect("the Admit's time") {
                 // A wrote the Admit: B waits for its base and takes the world from a signed image, as net.rs's joiner
@@ -12271,7 +12278,7 @@ pub(crate) mod tests {
                 .with_runner(runner());
                 let replica = Damaged {
                     bad_history_roots: u32::from(bad_first_history),
-                    ..damaged(crate::world::threaded(inner))
+                    ..damaged(crate::world::threaded(inner), Arc::default())
                 };
                 let counts = replica.seen.clone().expect("counted");
                 b_seen = Some(counts.clone());
@@ -14615,7 +14622,7 @@ pub(crate) mod tests {
                 history_cancels: Arc::default(),
                 hold_script: None,
                 hold_scripted: None,
-                refuse_history: false,
+                refuse_history: None,
                 bad_history_roots: 0,
                 no_final: false,
             });
