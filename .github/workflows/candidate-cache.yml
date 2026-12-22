@@ -1,0 +1,94 @@
+# Fills the cache of third-party builds that candidates read (candidate.yml), one per platform and part. It has to run
+# on main: GitHub lets a branch read main's caches and its own, never another branch's. For the same reason nothing a
+# candidate does can reach this cache, or main. On a push to main each job looks its key up (the lock file, the
+# toolchain and the root manifest; scripts/candidate_checks.sh --cache-key) and stops there if the cache exists,
+# in under a minute. Otherwise it builds the part's crates without running a test, deletes our own packages' output
+# and saves the rest. GitHub drops a cache nobody read for 7 days; the next push to main then builds it again.
+# Only candidates use it. Tier 2, the release and the local gate build everything themselves, so a fault in a cached
+# build can't pass them unseen.
+name: candidate cache
+
+on:
+  push:
+    branches: ["ci/**"]  # TEST ONLY: the cache in the test branch's own scope
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: candidate-cache
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  warm:
+    name: cache, ${{ matrix.name }}, ${{ matrix.part }}
+    strategy:
+      fail-fast: false
+      matrix:
+        name: [windows-x64, linux-x64]
+        part: [workspace, engine, app]
+        include:
+          - { name: windows-x64, os: windows-latest }
+          - { name: linux-x64, os: ubuntu-latest }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The cache's key
+        id: key
+        env:
+          PE_CANDIDATE_PLATFORM: ${{ matrix.name }}
+        run: bash scripts/candidate_checks.sh --part "${{ matrix.part }}" --cache-key | tee -a "$GITHUB_OUTPUT"
+      - name: Is it there already?
+        id: have
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target/debug/.fingerprint
+            target/debug/build
+            target/debug/deps
+            target/release/.fingerprint
+            target/release/build
+            target/release/deps
+          key: ${{ steps.key.outputs.key }}
+          lookup-only: true
+      - name: Toolchain (rust-toolchain.toml pins it)
+        if: steps.have.outputs.cache-hit != 'true'
+        run: |
+          if ! command -v rustup > /dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install 2> /dev/null || rustup show
+          rustc --version --verbose && cargo --version
+      - name: Build the part's crates (scripts/candidate_checks.sh --pass warm)
+        if: steps.have.outputs.cache-hit != 'true'
+        env:
+          PE_CANDIDATE_PLATFORM: ${{ matrix.name }}
+        run: bash scripts/candidate_checks.sh --pass warm --part "${{ matrix.part }}" "$RUNNER_TEMP/warm"
+      - name: Keep the third-party builds
+        if: steps.have.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target/debug/.fingerprint
+            target/debug/build
+            target/debug/deps
+            target/release/.fingerprint
+            target/release/build
+            target/release/deps
+          key: ${{ steps.key.outputs.key }}

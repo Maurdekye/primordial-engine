@@ -3,37 +3,66 @@
 # lander's local landing checks, run on GitHub instead of on the local build slots (user go 2026-11-30, "may we push
 # scrubbed, reviewed (not yet landed) branches to the public repo for CI?" "yes"). docs/landing-gates.md describes it.
 #
-#   bash scripts/candidate_checks.sh [--base <rev>] <out-folder>
-#   bash scripts/candidate_checks.sh --pass ignored <out-folder>      (the daily ignored pass, see below)
+#   bash scripts/candidate_checks.sh [--base <rev>] [--part <part>] <out-folder>
+#   bash scripts/candidate_checks.sh --pass ignored <out-folder>       (the daily ignored pass, see below)
+#   bash scripts/candidate_checks.sh --pass warm --part <part> <out-folder>       (fills the part's cache, see below)
+#   bash scripts/candidate_checks.sh --part <part> --cache-key         (prints the part's cache key and its prefix)
 #
 # The candidate is HEAD; the base (default HEAD^, the published main the candidate commit sits on) decides what the
-# path-selected steps run. The steps, each run even after one fails:
-#   check      cargo check --workspace --all-targets --locked
-#   tier1      scripts/tier1.sh --base <base> --run (tier 1's own table, the dependents included)
-#   then the debug build is deleted (a hosted runner's disk holds only so much), and:
-#   physics    pe-physics's tests in release, when the diff touches crates/pe-physics or crates/box3d-fork
-#   box3d      box3d-rust's lib tests in release, likewise
-#   logic      pe-replica's tests with --features logic, when it touches crates/pe-logic or crates/pe-replica
-#   app        pe-app's tests in release with the ignored ones, less the worker trial and resolve_cost's grid
-#              (each its own run), when it touches anything under crates/
-#   trial      sim::tests::physics_workers_trial alone, in release, likewise
+# path-selected steps run. The workflow runs the four parts side by side on each platform; without --part they run
+# here one after another. The steps, by part, each run even after one fails:
+#   workspace
+#     check         cargo check --workspace --all-targets --locked
+#     tier1         scripts/tier1.sh --base <base> --run (tier 1's own table, the dependents included), less what
+#                   engine's tier1-engine takes: a check added to the table runs here
+#   engine
+#     tier1-engine  the slow half of tier 1, tier1_split below: pe-agree's tests, and the convergence grid
+#     logic         pe-replica's tests with --features logic, when it touches crates/pe-logic or crates/pe-replica
+#     then the debug build is deleted (a hosted runner's disk holds only so much), and:
+#     physics       pe-physics's tests in release, when the diff touches crates/pe-physics or crates/box3d-fork
+#     box3d         box3d-rust's lib tests in release, likewise
+#   app, when the diff touches anything under crates/
+#     app           pe-app's tests in release with the ignored ones, less sim::tests and two of resolve_cost's harnesses
+#     app-split     every pe-app test runs once in app, sim, trial or timed: none is missed and none runs twice
+#   sim, likewise
+#     sim           sim::tests in release with the ignored ones, less the next two
+#     trial         sim::tests::physics_workers_trial alone, in release
+#     timed         sim::tests::timed::, the rows that bound ticks in wall time, one at a time
 # Each failed step is an error annotation naming its failing tests and their panics (GitHub's public API serves
 # annotations; logs need a login), and every step's result and time go to the job summary.
 # GPU/VR runs, two-machine runs and the landing itself (the gate, the fast-forward and main's hook) stay local.
 # Exit 0 if every step passes, 1 if one fails, 2 on an error.
 set -u
 die() { echo "candidate: ERROR: $*" >&2; exit 2; }
-base=HEAD^ pass=''
+base=HEAD^ pass='' part='' key=0
+usage="usage: bash scripts/candidate_checks.sh [--base <rev>] [--pass ignored|warm] [--part workspace|engine|app|sim] <out-folder>|--cache-key"
 while [ $# -gt 1 ]; do
   case $1 in
-    --base) [ $# -ge 3 ] || die "usage: bash scripts/candidate_checks.sh [--base <rev>] [--pass ignored] <out-folder>"; base=$2; shift 2 ;;
-    --pass) [ "${2:-}" = ignored ] || die "--pass takes ignored"; pass=$2; shift 2 ;;
+    --base) [ $# -ge 3 ] || die "$usage"; base=$2; shift 2 ;;
+    --pass) case ${2:-} in ignored|warm) pass=$2; shift 2 ;; *) die "--pass takes ignored or warm" ;; esac ;;
+    --part) case ${2:-} in workspace|engine|app|sim) part=$2; shift 2 ;; *) die "--part takes workspace, engine, app or sim" ;; esac ;;
     *) break ;;
   esac
 done
-[ $# = 1 ] || die "usage: bash scripts/candidate_checks.sh [--base <rev>] [--pass ignored] <out-folder>"
-out=$1
+[ $# = 1 ] || die "$usage"
+[ "$1" != --cache-key ] || key=1
+[ -z "$pass" ] || [ "$pass" = warm ] || [ -z "$part" ] || die "--pass $pass has no parts"
+[ -n "$part" ] || { [ "$pass" != warm ] && [ $key = 0 ]; } || die "--pass warm and --cache-key need a --part"
 [ -f Cargo.toml ] && [ -f scripts/candidate_checks.sh ] || die "run it from the root of a checkout"
+
+# The cache of third-party builds (GitHub's own, one per platform and part): .github/workflows/candidate-cache.yml
+# fills it on main with --pass warm, and candidates only read it. Its key holds what decides those builds: the
+# runner's image, the lock file, the toolchain and the root manifest's profiles. A candidate that changes one of them
+# starts from the newest cache by the prefix, and cargo builds what doesn't match. Raise the number when the warm
+# pass below changes, or a cache has to be dropped. sim reads app's cache: both build pe-app's tests.
+if [ $key = 1 ]; then
+  prefix="candidate-1-${PE_CANDIDATE_PLATFORM:?}-${ImageOS:-any}-${part/#sim/app}-"
+  sum=$(cat Cargo.lock rust-toolchain.toml Cargo.toml | sha256sum) || die "can't read the files the cache key is made of"
+  echo "key=$prefix${sum:0:32}"
+  echo "prefix=$prefix"
+  exit 0
+fi
+out=$1
 [ -n "$pass" ] || git rev-parse -q --verify "$base^{commit}" > /dev/null || die "no base $base (fetch it: fetch-depth 2)"
 mkdir -p "$out" || die "can't make $out"
 # On windows-x64 every cargo call runs under scripts/ci_crash_run.ps1, so a crashing test leaves a crash dump
@@ -82,6 +111,52 @@ touched() {  # path prefixes: true when the diff base..HEAD touches one of them
   git diff --name-only "$base" HEAD -- "$@" | grep -q .
 }
 
+in_part() { [ -z "$part" ] || [ "$part" = "$1" ]; }
+
+target_dir() {  # cargo's target folder, with forward slashes
+  cargo metadata --format-version 1 --no-deps --locked 2> /dev/null |
+    sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p' | sed 's|\\\\|/|g'
+}
+
+# --pass warm: builds what the part's steps build, running no test, then deletes every workspace package's output, so
+# that only third-party builds are left for the cache. A candidate always compiles our own crates itself. The commands
+# follow the steps below; where they drift apart, a candidate builds more, and nothing else changes.
+if [ "$pass" = warm ]; then
+  echo "candidate: warming $part on $where, $(rustc -V 2> /dev/null || echo 'no rustc'), $(git rev-parse --short=10 HEAD)"
+  printf '### the %s cache on %s\n\n| step | result | time |\n|---|---|---|\n' "$part" "$where" >> "$summary"
+  case $part in
+    workspace)
+      step warm-check cargo check --workspace --all-targets --locked
+      step warm-lamp cargo test -p pe-logic --locked --test lamp --no-run
+      step warm-test cargo test --workspace --exclude box3d-rust --locked --no-run
+      step warm-app cargo test -p pe-app --locked --no-run ;;
+    engine)
+      step warm-agree cargo test -p pe-agree --locked --no-run
+      step warm-logic cargo test -p pe-replica --features logic --locked --no-run
+      step warm-grid cargo test -p pe-render --release --locked --test ballpit --no-run
+      step warm-physics cargo test -p pe-physics --release --locked --no-run
+      step warm-box3d cargo test -p box3d-rust --release --locked --lib --no-run ;;
+    app) step warm-app cargo test -p pe-app --release --locked --no-run ;;
+    *) die "$part has no cache of its own" ;;
+  esac
+  [ ${#fails[@]} = 0 ] || { echo "candidate: FAIL, warming $part on $where: ${fails[*]}"; exit 1; }
+  # Ours: every package built from this repository, the vendored ones that aren't workspace members included.
+  host=$(rustc -vV | sed -n 's/^host: //p')
+  ours=$(cargo metadata --format-version 1 --locked --filter-platform "$host" | grep -oE '"id":"path\+file:[^"]+"' |
+    cut -d'"' -f4 | sort -u)
+  [ -n "$ours" ] || die "can't read the repository's packages"
+  specs=(); while IFS= read -r p; do specs+=(-p "$p"); done <<< "$ours"
+  tdir=$(target_dir); [ -d "$tdir" ] || die "no target folder"
+  { cargo clean --locked "${specs[@]}" && cargo clean --locked --release "${specs[@]}"; } || die "cargo clean failed"
+  while IFS= read -r p; do
+    case $p in *@*) p=${p##*#}; p=${p%@*} ;; *) p=${p%#*}; p=${p##*/} ;; esac  # path#name@version, or folder#version
+    left=$(find "$tdir"/*/.fingerprint -maxdepth 1 -name "$p-*" 2> /dev/null | grep -E "/$p-[0-9a-f]{16}\$" | head -3)
+    [ -z "$left" ] || die "cargo clean left our own $p in the cache: $left"
+  done <<< "$ours"
+  echo "candidate: PASS, warmed $part on $where: $(find "$tdir"/*/.fingerprint -mindepth 1 -maxdepth 1 | wc -l) third-party units; $(echo "$ours" | wc -l) packages of ours deleted"
+  exit 0
+fi
+
 # --pass ignored (.github/workflows/ignored.yml, daily on main): the rows tier 1 and the candidate steps never run,
 # so a premise that drifts is caught (two pe-agree rows broke unnoticed this way, 2026-12-02 and 12-03). It runs, in
 # release: pe-agree's tests with its mutants controls, then its ignored rows that assert; the mutants controls of
@@ -129,32 +204,72 @@ if [ "$pass" = ignored ]; then
   exit 0
 fi
 
-echo "candidate: on $where, $(rustc -V 2> /dev/null || echo 'no rustc'), $(git rev-parse --short=10 HEAD) on $(git rev-parse --short=10 "$base")"
-printf '### candidate checks on %s\n\n| step | result | time |\n|---|---|---|\n' "$where" >> "$summary"
-step check cargo check --workspace --all-targets --locked
-step tier1 bash scripts/tier1.sh --base "$base" --run HEAD
-tdir=$(cargo metadata --format-version 1 --no-deps --locked 2> /dev/null |
-  sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p' | sed 's|\\\\|/|g')
-if [ -n "$tdir" ] && [ -d "$tdir/debug" ]; then rm -rf "$tdir/debug" && echo "candidate: freed $tdir/debug"; fi
-if touched crates/pe-physics crates/box3d-fork; then
+echo "candidate: ${part:-every part} on $where, $(rustc -V 2> /dev/null || echo 'no rustc'), $(git rev-parse --short=10 HEAD) on $(git rev-parse --short=10 "$base")"
+printf '### candidate checks on %s, %s\n\n| step | result | time |\n|---|---|---|\n' "$where" "${part:-every part}" >> "$summary"
+# What engine takes of tier 1, so the two halves take about as long. Both halves read this one list, and what it
+# doesn't name runs in workspace (PE_TIER1_SPLIT in scripts/tier1.sh).
+tier1_split='test=pe-agree convergence-grid'
+# TEST ONLY (warm cache): the base has no split yet, so tier1.sh keeps to its own copy.
+PE_TIER1_CODE=$(git rev-parse "$base^{commit}"); export PE_TIER1_CODE
+if in_part workspace; then
+  step check cargo check --workspace --all-targets --locked
+  step tier1 env PE_TIER1_SPLIT="$tier1_split" PE_TIER1_SIDE=less bash scripts/tier1.sh --base "$base" --run HEAD
+fi
+if in_part engine; then
+  step tier1-engine env PE_TIER1_SPLIT="$tier1_split" PE_TIER1_SIDE=only bash scripts/tier1.sh --base "$base" --run HEAD
+  if touched crates/pe-logic crates/pe-replica; then
+    step logic cargo test -p pe-replica --features logic --locked --no-fail-fast
+  fi
+fi
+if in_part engine; then
+  tdir=$(target_dir)
+  if [ -n "$tdir" ] && [ -d "$tdir/debug" ]; then rm -rf "$tdir/debug" && echo "candidate: freed $tdir/debug"; fi
+fi
+if in_part engine && touched crates/pe-physics crates/box3d-fork; then
   step physics cargo test -p pe-physics --release --locked --no-fail-fast
   step box3d cargo test -p box3d-rust --release --locked --lib
 fi
-if touched crates/pe-logic crates/pe-replica; then
-  step logic cargo test -p pe-replica --features logic --locked --no-fail-fast
+# pe-app's release tests, shared between app and sim. app leaves out what sim's filter takes, so a new test runs in one
+# of them, and app_split checks that over the lists the test programs print. resolve_cost's two harnesses that app
+# skips size things by hand and take hours.
+pe_app=(cargo test -p pe-app --release --locked)
+app_out=(resolve_cost::grid_runs resolve_cost::l4_piece4_runs)
+app_args=(--no-fail-fast -- --include-ignored --skip sim::tests:: --skip "${app_out[0]}" --skip "${app_out[1]}")
+sim_args=(--lib -- sim::tests:: --include-ignored --skip sim::tests::physics_workers_trial --skip sim::tests::timed::)
+trial_args=(--lib -- sim::tests::physics_workers_trial --exact --include-ignored --test-threads=1)
+# The rows that bound ticks in wall time, alone: under the parallel pass's load they measure the machine.
+timed_args=(--lib -- sim::tests::timed:: --include-ignored --test-threads=1)
+app_split() {
+  local d all n
+  names() { "${pe_app[@]}" "$@" --list | tr -d "$cr" | sed -n 's/: test$//p'; }
+  d=$(mktemp -d) || return 2
+  (
+    set -o pipefail
+    names --no-fail-fast -- | sort > "$d/all" || exit 2
+    { names "${app_args[@]}" && names "${sim_args[@]}" && names "${trial_args[@]}" && names "${timed_args[@]}"; } > "$d/parts" || exit 2
+    printf '%s\n' "${app_out[@]}" >> "$d/parts"
+    sort -o "$d/parts" "$d/parts"
+  ) || { echo "error: app-split: a list of pe-app's tests couldn't be read"; rm -rf "$d"; return 2; }
+  all=$(wc -l < "$d/all"); n=$(diff "$d/all" "$d/parts" | grep -c '^[<>]')
+  if [ "$all" -gt 0 ] && [ "$n" = 0 ]; then
+    echo "app-split: each of pe-app's $all tests runs once (${#app_out[@]} harnesses are left out by name)"; rm -rf "$d"; return 0
+  fi
+  echo "error: app-split: $n of pe-app's $all tests don't run exactly once in app, sim, trial and timed"
+  diff "$d/all" "$d/parts" | sed -n 's/^< /error: runs in none: /p; s/^> /error: runs twice, or is gone: /p'
+  rm -rf "$d"; return 1
+}
+if in_part app && touched crates; then
+  step app "${pe_app[@]}" "${app_args[@]}"
+  step app-split app_split
 fi
-if touched crates; then
-  step app cargo test -p pe-app --release --locked --no-fail-fast -- --include-ignored \
-    --skip sim::tests::physics_workers_trial --skip resolve_cost::grid_runs \
-    --skip resolve_cost::l4_piece4_runs --skip sim::tests::timed::
-  step trial cargo test -p pe-app --release --locked --lib -- sim::tests::physics_workers_trial --exact \
-    --include-ignored --test-threads=1
-  # The rows that bound ticks in wall time, alone: under the parallel pass's load they measure the machine.
-  step timed cargo test -p pe-app --release --locked --lib -- sim::tests::timed:: --include-ignored --test-threads=1
+if in_part sim && touched crates; then
+  step sim "${pe_app[@]}" "${sim_args[@]}"
+  step trial "${pe_app[@]}" "${trial_args[@]}"
+  step timed "${pe_app[@]}" "${timed_args[@]}"
 fi
 
 if [ ${#fails[@]} -gt 0 ]; then
   echo "candidate: FAIL on $where: ${fails[*]}"
   exit 1
 fi
-echo "candidate: PASS on $where"
+echo "candidate: PASS on $where, ${part:-every part}"

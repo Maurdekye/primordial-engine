@@ -639,7 +639,9 @@ impl SessionsPage {
         if let Some(m) = &self.message {
             lines.push(m.clone());
         }
-        ListSpec { title: "Sessions".into(), sections, field: Some(field), keypad: false, lines, fill: None }
+        let spec =
+            ListSpec { title: "Sessions".into(), sections, field: Some(field), keypad: false, lines, fill: None };
+        crate::player_name::dress_list(spec)
     }
 
     /// The player pressed `id` (one of the page's): what the menu is to do, if anything.

@@ -246,6 +246,9 @@ struct Options {
     /// balls headless, as the scripts expect. Only the opener's choice counts: a joiner builds the world its imported record
     /// names, and says so if it was given one (@engine-architect).
     preset: Option<pe_world::preset::Preset>,
+    /// `--safe-mode` (the user, 12-01; app.md): this run opens the home's courtyard as shipped, with none of the
+    /// player's objects, never opens or saves the home's own files, and falls back to that courtyard again.
+    safe_mode: bool,
     /// `--inject-fault-at`: the frame at which this machine injects a deliberate test fault (pe-app's `fault`).
     inject_fault_at: Option<Frame>,
     /// `--arm-fault`: the console's typed `fault` injects that test fault at the next frame.
@@ -283,6 +286,7 @@ fn options() -> Options {
         display_delay: Duration::ZERO,
         input_delay: 0,
         preset: None,
+        safe_mode: false,
         inject_fault_at: None,
         arm_fault: false,
         arm_kick: false,
@@ -341,6 +345,7 @@ fn options() -> Options {
                     _ => usage(),
                 })
             }
+            "--safe-mode" => o.safe_mode = true,
             "--arm-fault" => o.arm_fault = true,
             "--arm-kick" => o.arm_kick = true,
             "--slow-frame" => o.slow_frame = Some(args.next().and_then(|a| a.parse().ok()).unwrap_or_else(|| usage())),
@@ -696,6 +701,14 @@ fn load_settings() -> pe_app::settings::Settings {
 
 fn main() {
     let mut options = options();
+    if options.safe_mode
+        && (options.alone || options.preset.is_some() || matches!(options.shared, Some(Shared::Join(_))))
+    {
+        fail("--safe-mode opens the default home on its own: it excludes --alone, --join and --preset");
+    }
+    if options.safe_mode {
+        options.shared = Some(Shared::Open);
+    }
     if options.alone && options.shared.is_some() {
         fail("--alone excludes --open and --join");
     }
@@ -880,6 +893,14 @@ fn main() {
         [0; 32]
     };
     if networked {
+        // The player's name (A1), found without asking. Only where it came from is said: logs are shared.
+        match pe_app::player_name::find() {
+            Some(f) => {
+                pe_app::out!("name: from {}", f.source.label());
+                pe_app::player_name::set_mine(f.name);
+            }
+            None => pe_app::out!("name: none found"),
+        }
         port_check(options.listen);
         // Who may join the sessions this machine opens: its own last choice, carried over every domain change (the
         // user's bug, 11-29), LAN and VPN until it makes one.
@@ -904,11 +925,12 @@ fn main() {
         advertise: options.advertise.clone(),
         identity: identity.clone(),
         seed,
-        preset: options.preset.unwrap_or(if options.headless {
+        preset: options.preset.unwrap_or(if options.headless && !options.safe_mode {
             pe_world::preset::Preset::BallPit { balls: 500 }
         } else {
             pe_world::preset::Preset::Home
         }),
+        safe: options.safe_mode,
         display_delay: options.display_delay,
         input_delay: options.input_delay,
         check_replay: options.check_replay,
@@ -1312,7 +1334,7 @@ fn report_window(window: Result<DesktopReport, ContextError>) {
 fn usage() -> ! {
     fail(
         "usage: pe-app [--vr | --headless] [--seconds <n>] [--open | --join <invite>] [--listen <addr>] \
-         [--alone] [--advertise <addr>]... [--identity <path>] [--drawn-time present:<ms>|a:<ms>|b:<ms>] [--simulate-ahead on|off] [--display-delay <ms>] [--input-delay <0-5>] [--preset home|ball-pit|plane|tower] [--mcp-pipe] \
+         [--alone] [--advertise <addr>]... [--identity <path>] [--drawn-time present:<ms>|a:<ms>|b:<ms>] [--simulate-ahead on|off] [--display-delay <ms>] [--input-delay <0-5>] [--preset home|ball-pit|plane|tower | --safe-mode] [--mcp-pipe] \
          [--mcp-http] [--arm-fault | --inject-fault-at <frame>] [--slow-frame <ms>] [--check-replay] [--hands <routine|file>] [--log <file>] \
          [--agent-name <name>] [--agent <command> <args>...]",
     )

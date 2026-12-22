@@ -3197,6 +3197,18 @@ its input; pe-physics moves it (L1's `move_player`, @vdw-physics); pe-replica's 
   `an_away_body_comes_back_with_its_owner_s_next_pose_and_takes_no_grab_until_then`,
   `an_away_entry_is_its_owner_s_and_round_trips`,
   `a_late_move_from_before_away_never_previews_over_the_idle_body_and_a_first_move_after_away_takes_no_step`].
+- **`Input::SetName { body, name }`** (tag 14; A1, the user's ruling of 2026-12-21 that other players see your name): the
+  author's own body goes by `name`. The row is engine component 23, `PlayerName { len, text[128] }`, on the body, registered
+  when the world first holds one, so a world without names keeps the root it had. At most 32 characters and 128 bytes of
+  UTF-8, the bytes past `len` zero, so one name has one encoding; the empty name is no name.
+  - Refused `Invalid`: text that isn't UTF-8, is past either limit, or holds a control character, a line or paragraph
+    separator, or a character that changes the direction text reads in. The refused characters are a fixed list
+    (`PlayerName::forbidden`), not a library's Unicode table, so every machine agrees. `NotYourHand` for any body but
+    the author's. The name it already has notes `NoEffect`. It works while the body is away. Phase 1; it names the body.
+  - **No edit or script writes or removes the row**, an admin's included (`Invalid`).
+  - It grants nothing and needn't be unique: who a player is stays its key, and every act on a player goes by it.
+  - It leaves with the body, so a player sends its name again after every admission. A world without bodies has no names.
+    [V pe-world `a_player_names_its_own_body_and_nobody_else_can`, `a_name_that_can_t_be_shown_plainly_is_refused`].
 - **`Input::Invite { key }` and `Input::Uninvite { key }`** (tags 12 and 13; the Private item,
   @ticket:primordial-engine/domain-setting-private-invite-only-an-invited-pl, the user's rulings of 2026-12-16): an
   admin puts a player's key on the domain's **invited list**, or takes it off. The list is engine component 18,

@@ -62,6 +62,7 @@ pub mod news;
 pub mod order_notes;
 pub mod people_page;
 pub mod phases;
+pub mod player_name;
 pub mod recent;
 pub mod replay;
 pub mod resimview;

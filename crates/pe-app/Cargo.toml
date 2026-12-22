@@ -14,6 +14,10 @@ cpal = { version = "=0.18.2", optional = true }
 libloading = { version = "=0.8.9", optional = true }
 sha2 = { version = "0.10", optional = true }
 
+# Steam's folder, from the registry (player_name.rs).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Registry"] }
+
 # WS-app, @engine-architect owns this crate and its manifest (docs/spec/app.md 5 lists what it needs from each crate).
 [dependencies]
 # The menu's copy and paste (friend-test S3, ruling (b)): the system clipboard, text only; Wayland

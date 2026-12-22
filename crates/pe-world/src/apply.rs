@@ -235,9 +235,10 @@ fn from_row_version(v: RowVersion) -> Version {
     Version { entry: EntryRef(Hash(v.entry)), op: v.op }
 }
 
-/// Components no edit may write (7.6 step 4): the hierarchy, derived physics state and hands (inputs).
+/// Components no edit may write (7.6 step 4): the hierarchy, derived physics state, and what only its owner's inputs
+/// change (hands, player bodies and players' names).
 fn edit_writable(c: ComponentId) -> bool {
-    c != ComponentId::NODE && c != ids::BODY_STATE && c != ids::HAND && c != ids::PLAYER
+    ![ComponentId::NODE, ids::BODY_STATE, ids::HAND, ids::PLAYER, ids::PLAYER_NAME].contains(&c)
 }
 
 /// A hand's own rows an edit can't write or remove, though another object's it may: the ones that place it or make

@@ -897,6 +897,8 @@ pub struct Sim {
     /// Membership news for the console (M2 F6 piece D): the fold's kicks and undone changes, and the notes on applied
     /// protocol entries.
     news: crate::news::News,
+    /// When [`Sim::names`] last looked.
+    names_at: Option<Frame>,
     /// Admitted joiners not yet in step with this machine: shown as joining, not as not responding (M2 F5's signal).
     joiners: crate::responding::Joining,
     /// Who holds the settled frame (crate::settling; M2 F6 D item 9).
@@ -1553,6 +1555,9 @@ fn status_kind(text: &str) -> String {
     out
 }
 
+/// How often a simulation reads the players' names and checks its own, in frames ([`Sim::names`]).
+const NAMES_EVERY: u64 = 30;
+
 /// The hand pose rate F3 S1 thinned to while agreement reported this member backlogged. Since v0.1.3 P2-2 nothing is
 /// thinned for a backlog (every frame's poses are signed); tests still use it as a lower bound on hand inputs.
 pub const HAND_FLOOR_HZ: u64 = 30;
@@ -1757,6 +1762,7 @@ impl Sim {
             desync_choice: None,
             notices: Vec::new(),
             news: crate::news::News::default(),
+            names_at: None,
             joiners: crate::responding::Joining::default(),
             settling: crate::settling::Settling::default(),
             status_settling: None,
@@ -3689,6 +3695,30 @@ impl Sim {
         true
     }
 
+    /// (A1) Every [`NAMES_EVERY`]: reads the names the agreed world holds, for the pages, and puts this player's name on
+    /// its body while the live world's body has another or none. So a new body gets it, and an entry that was lost is
+    /// sent again, but one only waiting to be agreed isn't.
+    fn names(&mut self, stamp: Frame) {
+        let now = self.replica.frame();
+        if self.names_at.is_some_and(|at| now.0 >= at.0 && now.0 - at.0 < NAMES_EVERY) {
+            return;
+        }
+        let Some(world) = crate::api::agreed_of(&*self.replica) else { return };
+        self.names_at = Some(now);
+        crate::player_name::note(world.player_names(), self.present);
+        let Some(mine) = crate::player_name::mine() else { return };
+        let Some(body) = self.published.as_ref().and_then(|v| v.heads.iter().find(|h| h.own).map(|h| h.body)) else {
+            return;
+        };
+        if crate::api::snapshot_of(&*self.replica).is_none_or(|w| w.player_name(body) == Some(mine)) {
+            return;
+        }
+        let domain = self.replica.domain();
+        if let Some(l) = &mut self.local {
+            let _ = local::set_name(&mut l.chain, &mut *self.agree, domain, stamp, body, mine);
+        }
+    }
+
     /// (B2) Show itself to `p` from now on, between ticks: the slot it publishes to, the feeds it reads, the display
     /// lead, the status line, the dash's state, the mesh store and the readouts. The dash state it moves to starts
     /// empty, as a new session's does. The next tick publishes even if the replica's view hasn't moved, so the new
@@ -3728,6 +3758,8 @@ impl Sim {
         self.resim = p.resim.map(crate::resimview::ResimSink::new);
         self.slow_frame = p.slow_frame;
         self.away_notes = Some(p.away_notes);
+        // The pages' names are this domain's from the next tick on.
+        self.names_at = None;
         self.status_away = None;
         // B8's measurement only: a connected domain's simulation keeps normal priority in the app.
         #[cfg(test)]
@@ -3941,7 +3973,8 @@ impl Sim {
                 .push(line.as_ref().map_or_else(|| "status: hidden".to_string(), |t| format!("status: shown: {t}")));
             self.status_logged = kind;
         }
-        status.set(line);
+        // The log has it by key; the player reads names (crate::player_name).
+        status.set(line.map(|l| crate::player_name::dress(&l)));
     }
 
     /// Tests only: a join's line on the status line for `d` instead of [`STATUS_FLASH`].
@@ -4953,6 +4986,11 @@ impl Sim {
                 Err(_) => self.stats.hook_entries_refused += 1,
             }
             hook.entry_written(written, now, &*self.agree);
+        }
+        // (A1) The players' names: this one's onto its body, which is a new one after every admission, and everyone's for
+        // the pages.
+        if !leaving {
+            self.names(stamp);
         }
         // (The Private item) Invite and Remove asks (crate::invite), taken by the present session at this frame.
         if !leaving && self.present {

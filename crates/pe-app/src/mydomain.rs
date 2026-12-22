@@ -30,6 +30,7 @@ use pe_world::preset::courtyard::on_the_court;
 use serde_json::json;
 
 mod placement;
+pub mod spot;
 
 /// The map's side, in metres: the home's floor.
 pub const MAP_SIDE: f64 = pe_world::preset::home::HOME_SIDE;
@@ -142,6 +143,10 @@ impl BrowseTab {
 /// The built-ins domain's name as players see it: a local, read-only domain that ships with the game, which a player
 /// enters as a sandbox that never saves (the user's ruling, 11-28).
 pub const BUILTINS: &str = "Built-ins";
+/// The label of the home a `--safe-mode` run opens: the courtyard as shipped, never saved.
+pub const SAFE_MODE: &str = "My Domain (safe mode)";
+/// What a write to the saved home says in safe mode.
+pub const SAFE_MODE_NO_WRITES: &str = "Safe mode: your own My Domain isn't changed";
 /// What the Sessions page calls the built-ins sandbox beside its invite, so a guest isn't surprised that nothing they
 /// do there is kept (@gnosarium-ux; @coordinator-opus).
 pub const BUILTINS_NOTE: &str = "Built-ins (a sandbox, nothing saves)";
@@ -280,6 +285,8 @@ pub struct Page {
     pub here: bool,
     /// Whether this machine is in the built-ins sandbox.
     pub in_builtins: bool,
+    /// Whether this machine is in `--safe-mode`'s courtyard: Enter would only open it again.
+    pub in_safe: bool,
     pub items: Vec<MapItem>,
     /// The Built-ins tab's icons ([`builtin_items`]).
     pub builtins: Vec<MapItem>,
@@ -470,6 +477,7 @@ impl Screen {
             (Tab::Away(_), _) => format!("{away_label} · connected · pick one to take out"),
             (Tab::Builtins, _) if p.in_builtins => "You're in Built-ins · changes here aren't saved".to_string(),
             (Tab::Builtins, _) => "Built-ins ship with the game · pick one to take out or add".to_string(),
+            (Tab::Home, _) if p.in_safe => "Safe mode · My Domain can be looked at, not changed".to_string(),
             (Tab::Home, _) if items.is_empty() => "My Domain is empty · add objects from Built-ins".to_string(),
             (Tab::Home, _) if p.here => "You're in My Domain · pick an object, then a spot".to_string(),
             (Tab::Home, Some(n)) => format!("Holding {n}"),
@@ -480,8 +488,12 @@ impl Screen {
             // The tab button names what it shows, not a place to go (@gnosarium-ux's M1); Take out is hidden where it
             // can't apply, in the home (L1).
             Tab::Home => {
-                let mut b =
-                    vec![enable(Button::new(bid::ENTER, if p.here { "You're here" } else { "Enter" }), !p.here)];
+                let enter = match (p.here, p.in_safe) {
+                    (true, _) => "You're here",
+                    (_, true) => "Safe mode",
+                    _ => "Enter",
+                };
+                let mut b = vec![enable(Button::new(bid::ENTER, enter), !p.here && !p.in_safe)];
                 if !p.here {
                     b.push(enable(Button::new(bid::TAKE_OUT, "Take out"), picked));
                 }
@@ -513,7 +525,8 @@ impl Screen {
         let clear = if p.here { "Clear what I added" } else { "Clear spawned" };
         buttons.push(enable(Button::new(bid::CLEAR, clear), p.here || p.spawned));
         pe_render::page_map::MapContent {
-            header,
+            // Lines name players by key; the page shows their names.
+            header: crate::player_name::dress(&header),
             note: None,
             icons: items
                 .iter()
@@ -532,7 +545,7 @@ impl Screen {
     /// Updates the page the Gnomon draws to `p`, with `note` (the last act's result) in place of the header while set.
     pub fn show(&mut self, p: &Page, note: Option<&str>) {
         let mut c = self.content(p);
-        c.note = note.map(str::to_string);
+        c.note = note.map(crate::player_name::dress);
         self.page.lock().unwrap_or_else(|e| e.into_inner()).set(c);
     }
 
@@ -571,7 +584,7 @@ impl Screen {
                 Some(Act::Move(k, from_uv([uv[0] as f32, uv[1] as f32])))
             }
             PageHit::Button(bid::ENTER) if builtins => (!p.in_builtins).then_some(Act::EnterBuiltins),
-            PageHit::Button(bid::ENTER) => (!p.here).then_some(Act::Enter),
+            PageHit::Button(bid::ENTER) => (!p.here && !p.in_safe).then_some(Act::Enter),
             PageHit::Button(bid::TAKE_OUT) if p.here => None,
             PageHit::Button(bid::TAKE_OUT) => match self.selected? {
                 Key::Saved(i) if !builtins => Some(Act::TakeOut(i)),
@@ -600,6 +613,10 @@ pub struct Service {
     here: bool,
     /// Whether this session is the built-ins sandbox.
     in_builtins: bool,
+    /// Whether this session is safe mode's courtyard.
+    in_safe: bool,
+    /// Whether this run is in safe mode (`--safe-mode`): the saved home is read, never written.
+    safe: bool,
     /// The built-ins (pe-world's `preset::home::starter`) and their icons.
     builtins: Content,
     builtin_items: Vec<MapItem>,
@@ -663,6 +680,8 @@ impl Service {
         Service {
             here,
             in_builtins: false,
+            in_safe: false,
+            safe: false,
             builtins,
             builtin_items,
             store,
@@ -707,6 +726,17 @@ impl Service {
     /// The service of the built-ins sandbox.
     pub fn in_builtins(self) -> Service {
         Service { in_builtins: true, ..self }
+    }
+
+    /// The service of `--safe-mode`'s courtyard.
+    pub fn in_safe_courtyard(self) -> Service {
+        Service { in_safe: true, ..self }
+    }
+
+    /// The service of a `--safe-mode` run: it refuses every write to the saved home. Taking an object out of it is a
+    /// copy, so that still works.
+    pub fn in_safe_mode(self) -> Service {
+        Service { safe: true, ..self }
     }
 
     /// The roots this page leaves out: a home's scenery (the floor and the rest of the plane), never taken out.
@@ -790,6 +820,9 @@ impl Service {
         what: &str,
         write: impl FnOnce(&crate::home::Store) -> Result<String, String> + Send + 'static,
     ) -> Result<String, String> {
+        if self.safe {
+            return Err(SAFE_MODE_NO_WRITES.into());
+        }
         let mut w = self.writer.lock().unwrap_or_else(|e| e.into_inner());
         if w.as_ref().is_some_and(|t| !t.is_finished()) {
             return Err("Still saving My Domain; try again in a moment".into());
@@ -851,6 +884,7 @@ impl Service {
         Page {
             here: self.here,
             in_builtins: self.in_builtins,
+            in_safe: self.in_safe,
             items,
             builtins: self.builtin_items.clone(),
             holding,
@@ -961,7 +995,7 @@ impl Service {
                         let piece = piece.and_then(|p| copy_refused(&p, self.me, &name, "keep").map_or(Ok(p), Err));
                         piece.and_then(|piece| {
                             self.write(&format!("Keeping {name}"), move |store| {
-                                keep(store, &piece).map_err(|e| format!("My Domain wasn't saved: {e}"))?;
+                                keep(store, &piece, None).map_err(|e| format!("My Domain wasn't saved: {e}"))?;
                                 Ok(format!("{name}: kept in My Domain{}", scripts_note(&piece)))
                             })
                         })
@@ -987,7 +1021,7 @@ impl Service {
                     Some(piece) => {
                         let name = offline_items(&piece).first().map(|i| i.name.clone()).unwrap_or_default();
                         self.write(&format!("Adding {name}"), move |store| {
-                            keep(store, &piece).map_err(|e| format!("My Domain wasn't saved: {e}"))?;
+                            keep(store, &piece, None).map_err(|e| format!("My Domain wasn't saved: {e}"))?;
                             Ok(format!("{name}: added to My Domain"))
                         })
                     }
@@ -1107,7 +1141,8 @@ pub fn take_out_tx(
     serde_json::from_value(json!({"label": format!("Take out {name}"), "ops": [op]})).ok()
 }
 
-/// Where the next kept object goes in `content`: along [`KEPT_ROW_Z`], one step past the kept objects already there
+/// (For [`onto_the_court`] only: a newly kept object's place is [`spot::find`]'s.) Where the next one goes in `content`:
+/// along [`KEPT_ROW_Z`], one step past the kept objects already there
 /// (those on the court; one off it, waiting for [`onto_the_court`], holds no place),
 /// wrapping onto a further row each time [`KEPT_HALF_WIDTH`]'s width is used up.
 pub fn next_kept_spot(content: &Content) -> [f64; 2] {
@@ -1151,12 +1186,12 @@ pub fn onto_the_court(content: &mut Content) -> usize {
 }
 
 /// "Keep in My Domain" (C9, from any domain): `piece` (one object and its subtree, from the domain this machine is
-/// in) appended to the saved home at [`next_kept_spot`], resting on the home's ground (the court floor, 3.9 m under
-/// the origin, in the courtyard; `pe_world::preset::home::ground_y`) whatever height it had where it was kept.
-/// Returns where it went.
-pub fn keep(store: &crate::home::Store, piece: &Content) -> std::io::Result<[f64; 2]> {
+/// in) appended to the saved home where [`spot::find`] puts it: near `wanted` (x and z) if a place was asked for,
+/// else at a random place that fits, resting on the ground there whatever height it had where it was kept. Returns
+/// where it went.
+pub fn keep(store: &crate::home::Store, piece: &Content, wanted: Option<[f64; 2]>) -> std::io::Result<[f64; 3]> {
     let mut home = store.load()?.content;
-    let at = next_kept_spot(&home);
+    let at = spot::find(&home, piece, wanted);
     let base = u32::try_from(home.items.len()).unwrap_or(u32::MAX);
     for (k, it) in piece.items.iter().enumerate() {
         let mut it = it.clone();
@@ -1164,15 +1199,13 @@ pub fn keep(store: &crate::home::Store, piece: &Content) -> std::io::Result<[f64
         home.items.push(it);
         if k == 0 {
             let top = base;
-            if !move_offline(&mut home, top, at) {
+            if !move_offline(&mut home, top, [at[0], at[2]]) {
                 return Err(std::io::Error::other("the kept object has no transform"));
             }
         }
     }
-    let ground = pe_world::preset::home::ground_y(&home);
-    let top = base;
-    if let (Some(rest), Some(v)) = (placement::resting_y(piece, ground), home.top_view(top)) {
-        home.raise_top(top, rest - v.pos[1]);
+    if let Some(v) = home.top_view(base) {
+        home.raise_top(base, at[1] - v.pos[1]);
     }
     home.blobs.extend(piece.blobs.iter().map(|(h, b)| (*h, b.clone())));
     store.save(&home)?;
@@ -1261,6 +1294,12 @@ mod tests {
         assert_eq!(ids, [bid::ENTER, bid::KEEP, bid::TAB, bid::CLEAR], "no Take out in the home");
         assert_eq!(s.hit(&here, PageHit::Button(bid::ENTER)), None);
         assert_eq!(s.hit(&here, PageHit::Button(bid::CLEAR)), Some(Act::Clear));
+        // In safe mode's courtyard: no Enter, which would only open it again; a copy can still be taken out.
+        let safe = Page { in_safe: true, ..away.clone() };
+        assert_eq!(s.hit(&safe, PageHit::Button(ICON_BASE + 1)), None);
+        let c = s.content(&safe);
+        assert!(!on(&c, bid::ENTER) && on(&c, bid::TAKE_OUT) && c.header.contains("Safe mode"), "{}", c.header);
+        assert_eq!(s.hit(&safe, PageHit::Button(bid::ENTER)), None);
         assert!(bid::is_mine(ICON_BASE) && bid::is_mine(bid::ADD) && !bid::is_mine(crate::menu::id::QUIT));
     }
 
@@ -1324,11 +1363,10 @@ mod tests {
         .world
         .snapshot(pe_seams::Frame(0));
         let sphere = home.subtree(1, snap.registry()).unwrap();
-        let a = keep(&store, &sphere).unwrap();
-        let b = keep(&store, &sphere).unwrap();
-        assert_eq!(a[1], KEPT_ROW_Z);
-        assert!((b[0] - a[0] - KEPT_STEP).abs() < 1e-9, "{a:?} {b:?}");
-        // Every kept spot is on the court's clear ground, however many are taken (v0.2.0).
+        let a = keep(&store, &sphere, None).unwrap();
+        let b = keep(&store, &sphere, None).unwrap();
+        assert!((a[0] - b[0]).hypot(a[2] - b[2]) > spot::GAP, "clear of each other: {a:?} {b:?}");
+        // Every row spot is on the court's clear ground, however many are taken (v0.2.0).
         let mut full = Content::default();
         full.append(&sphere);
         for _ in 0..80 {
@@ -1341,23 +1379,23 @@ mod tests {
         let saved = store.load().unwrap().content;
         let after = offline_items(&saved);
         assert_eq!(after.len(), home.tops().count() + 2);
-        // A copy kept from another domain, held 1.5 m up there (@neon-reviewer's 1): it rests on the court floor, 3.9 m
-        // under the origin, as the starter sphere rests on its own floor; in a home without the courtyard, on the
-        // plain floor at the origin.
+        // A copy kept from another domain, held 1.5 m up there (@neon-reviewer's 1): it rests on the ground where it was
+        // put, as the starter sphere rests on its own floor; in a home without the courtyard, on the plain floor at the
+        // origin.
         let mut held = starter().subtree(1, snap.registry()).unwrap();
         assert!(held.raise_top(0, 1.5));
         let on_its_floor = starter().top_view(1).unwrap().pos[1];
-        keep(&store, &held).unwrap();
+        let at = keep(&store, &held, None).unwrap();
         let saved = store.load().unwrap().content;
         let kept = saved.tops().last().unwrap();
-        let rests = on_its_floor + pe_world::preset::courtyard::COURT_FLOOR_Y;
+        let rests = on_its_floor + spot::ground_at(&saved, at[0], at[2]).expect("ground under it");
         assert!((saved.top_view(kept).unwrap().pos[1] - rests).abs() < 1e-6, "{:?}", saved.top_view(kept));
         let bare = crate::home::Store::at(dir.join("bare"));
         bare.save(&Content::default()).unwrap();
         let mut given = crate::home::Settings::default();
         given.set("courtyard", "1");
         bare.save_settings(&given).unwrap();
-        keep(&bare, &held).unwrap();
+        keep(&bare, &held, None).unwrap();
         let saved = bare.load().unwrap().content;
         let kept = saved.tops().last().unwrap();
         assert!((saved.top_view(kept).unwrap().pos[1] - on_its_floor).abs() < 1e-6, "{:?}", saved.top_view(kept));
@@ -1623,7 +1661,7 @@ mod tests {
         drop(held);
         let copy = offline_items(&added).pop().unwrap();
         assert_eq!(copy.name, page.builtins[1].name);
-        assert_eq!(copy.at[1], KEPT_ROW_Z);
+        assert!(spot::ground_at(&added, copy.at[0], copy.at[1]).is_some(), "on the home's ground: {:?}", copy.at);
         store.save(&starter()).unwrap();
         s.forget(); // the page above cached the one-object home for REFRESH
         let Key::Saved(t) = s.page().items[1].key else { panic!("a saved object") };

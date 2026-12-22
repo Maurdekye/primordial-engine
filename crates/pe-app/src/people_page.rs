@@ -57,10 +57,10 @@ pub fn is_take(id: u32) -> bool {
     owns(id) && (id - BASE) % PER == TAKE
 }
 
-/// A player as the page names them.
+/// A player by key, as every line the game makes names one; the page's rows are drawn with names
+/// ([`crate::player_name::dress_list`]).
 pub fn name(k: &MemberKey) -> String {
-    let hex: String = k.0[..4].iter().map(|b| format!("{b:02x}")).collect();
-    format!("Player {hex}")
+    crate::leave::capitalized(crate::leave::player(*k))
 }
 
 /// A player's volume and mute in `s`, at their defaults (100 %, not muted) if unset.
@@ -210,7 +210,8 @@ impl PeoplePage {
             sections.push(Section { heading: "Worlds split".into(), rows: split_rows, empty: String::new() });
         }
         sections.push(Section { heading: "In this domain".into(), rows, empty: "No one else is here".into() });
-        ListSpec { title: "People".into(), sections, field: None, keypad: false, lines, fill: self.fill }
+        let spec = ListSpec { title: "People".into(), sections, field: None, keypad: false, lines, fill: self.fill };
+        crate::player_name::dress_list(spec)
     }
 
     /// A press of `id` ([`owns`]): changes the store and says what changed, or `None` if the press names no one.

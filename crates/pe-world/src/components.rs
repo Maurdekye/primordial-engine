@@ -60,8 +60,12 @@ pub mod ids {
     pub const SOUND: ComponentId = ComponentId(17);
     /// Registered when a world first has an invited list ([`Invited`](super::Invited)): a Private domain's.
     pub const INVITED: ComponentId = ComponentId(18);
+    /// Registered when a world first holds a player's name ([`PlayerName`](super::PlayerName)).
+    pub const PLAYER_NAME: ComponentId = ComponentId(23);
     /// The highest engine component id: move it when adding one.
-    pub const LAST: ComponentId = INVITED;
+    pub const LAST: ComponentId = PLAYER_NAME;
+    /// Ids below [`LAST`] given to components that haven't landed yet; each leaves the list as it lands.
+    pub const RESERVED: &[ComponentId] = &[ComponentId(19), ComponentId(20), ComponentId(21), ComponentId(22)];
 }
 
 /// `"name": field, Kind, count;` or, with a unit (world-model.md 3.6), `"name": field, Kind, count, "unit";`.
@@ -1041,6 +1045,64 @@ impl Component for Invited {
 /// Registers [`Invited`] in `store`'s registry.
 pub fn register_invited(store: &mut pe_sim::SimStore) {
     store.register_engine(Invited::desc()).expect("the engine's Invited description");
+}
+
+/// The name a player goes by, on its own body (world-model.md 8.2; the user, 2026-12-21: other players see it). Written
+/// only by its owner's [`SetName`](crate::input::Input::SetName), never by an edit (an admin's included) or a script.
+/// It says what a player calls itself and grants nothing: who a player is stays its key, and two may share a name. It
+/// leaves with the body, so a player who comes back sends it again.
+///
+/// `text[..len]` is UTF-8 that [`PlayerName::of`] accepts and the rest is zero, so one name has one encoding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
+#[repr(C)]
+pub struct PlayerName {
+    pub len: u32,
+    pub text: [u8; PlayerName::MAX_BYTES],
+}
+
+impl PlayerName {
+    /// The longest name, in characters and in bytes (a character takes at most four).
+    pub const MAX_CHARS: usize = 32;
+    pub const MAX_BYTES: usize = 128;
+
+    /// Whether `c` may not be in a name: a control character, a line or paragraph separator, or one that changes the
+    /// direction the text around it reads in. A fixed list, not a library's Unicode table, so every machine agrees.
+    pub fn forbidden(c: char) -> bool {
+        matches!(c,
+            '\u{0}'..='\u{1f}' | '\u{7f}'..='\u{9f}' | '\u{61c}' | '\u{200e}' | '\u{200f}'
+            | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    }
+
+    /// The row for `name`, or `None` for one that can't be a name: past either limit, or holding a [`forbidden`]
+    /// character. The empty name is no name.
+    ///
+    /// [`forbidden`]: PlayerName::forbidden
+    pub fn of(name: &str) -> Option<PlayerName> {
+        if name.len() > Self::MAX_BYTES || name.chars().count() > Self::MAX_CHARS || name.chars().any(Self::forbidden) {
+            return None;
+        }
+        let mut row = PlayerName { len: name.len() as u32, text: [0; Self::MAX_BYTES] };
+        row.text[..name.len()].copy_from_slice(name.as_bytes());
+        Some(row)
+    }
+
+    /// The name; empty for none, or for a row this module didn't write.
+    pub fn as_str(&self) -> &str {
+        self.text.get(..self.len as usize).and_then(|b| std::str::from_utf8(b).ok()).unwrap_or("")
+    }
+}
+
+impl Component for PlayerName {
+    const ID: ComponentId = ids::PLAYER_NAME;
+    const NAME: &'static str = "PlayerName";
+    fn fields() -> Vec<FieldDesc> {
+        fields![PlayerName; "len": len, U32, 1; "text": text, U8, PlayerName::MAX_BYTES as u32;]
+    }
+}
+
+/// Registers [`PlayerName`] in `store`'s registry.
+pub fn register_player_name(store: &mut pe_sim::SimStore) {
+    store.register_engine(PlayerName::desc()).expect("the engine's PlayerName description");
 }
 
 /// A member's player body (world-model.md 8.2): world logic makes it at admission in a preset with bodies, then

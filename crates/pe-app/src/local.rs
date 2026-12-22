@@ -574,6 +574,19 @@ pub fn invite(
     send_input(chain, agree, domain, p, &input)
 }
 
+/// (A1) Sends `SetName { body, name }` at stamp `p`: this player's body goes by `name` (world-model.md 8.2). `None` if
+/// agreement didn't take it.
+pub fn set_name(
+    chain: &mut Chain,
+    agree: &mut dyn Agreement,
+    domain: DomainId,
+    p: Frame,
+    body: ObjectId,
+    name: &str,
+) -> Option<EntryRef> {
+    send_input(chain, agree, domain, p, &Input::SetName { body, name: name.as_bytes().to_vec() })
+}
+
 /// Submits `input` at stamp `p` on this member's chain: its entry's id if agreement took it.
 fn send_input(
     chain: &mut Chain,
