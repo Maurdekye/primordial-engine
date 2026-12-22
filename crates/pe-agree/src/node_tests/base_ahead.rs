@@ -346,7 +346,10 @@ fn a_branch_that_comes_late_below_a_base_ahead_moves_no_path() {
         }
         let (first, stamp) = (s.submitted[1][k], s.submitted_at[1][k]);
         s.run(5_000);
+        let held = super::own_chain::frames(&s, 2, stamp, Frame(stamp.0 + 1));
+        assert!(held[0].contains(&first), "whole {whole}: the world holds the first branch");
         let base = at_ms(&s, 4_500);
+        assert!(stamp < base, "the branches part below the base");
         let (heads, table) = (linked_heads(&s, 2, &[0, 1, 2], base), Agreement::present_roles(&s.nodes[2]));
         s.nodes[2].rebase_live(crate::JoinBase { frame: base, table, heads });
         assert_eq!(Agreement::stats(&s.nodes[2]).rebased.in_place, u64::from(!whole), "whole {whole}");
@@ -360,8 +363,9 @@ fn a_branch_that_comes_late_below_a_base_ahead_moves_no_path() {
             .find(|e| e.id() < first)
             .expect("a branch with a lower id");
         let to = at_ms(&s, 5_000);
-        let before = super::own_chain::frames(&s, 2, stamp, to);
-        assert!(before[0].contains(&first), "whole {whole}: the world holds the first branch");
+        // A whole re-base gives up the frames below its base. What follows the first branch goes on above it.
+        let from = if whole { base } else { stamp };
+        let before = super::own_chain::frames(&s, 2, from, to);
         let bytes = Bytes::from(crate::codec::encode(&crate::codec::Wire::Entries(vec![late.clone()])));
         for i in [0, 2] {
             let _ = s.nodes[i].receive(s.keys.key(1), Lane::Action, &bytes, HostTime(s.now));
@@ -369,7 +373,7 @@ fn a_branch_that_comes_late_below_a_base_ahead_moves_no_path() {
         s.run(8_000);
         let there = super::own_chain::frames(&s, 0, stamp, to);
         assert!(there[0].contains(&late.id()), "member 0 didn't go over to the late branch: the row tests nothing");
-        assert_eq!(super::own_chain::frames(&s, 2, stamp, to), before, "whole {whole}: member 2's path moved");
+        assert_eq!(super::own_chain::frames(&s, 2, from, to), before, "whole {whole}: member 2's path moved");
         assert_eq!(s.voids(2).len(), 0, "whole {whole}: member 2 voided entries its world holds");
     }
 }
