@@ -877,6 +877,23 @@ impl PhysicsWorld {
         Ok(body_is_awake(&self.world, self.live_body(id)?))
     }
 
+    /// The bound bodies that are awake ([`Self::is_awake`]), in id order, from Box3D's awake set: the cost follows the
+    /// awake bodies, not all of them. None while poisoned.
+    pub fn awake_objects(&self) -> Vec<ObjectId> {
+        if self.poisoned {
+            return Vec::new();
+        }
+        let awake = &self.world.solver_sets[box3d_rust::solver_set::AWAKE_SET as usize].body_sims;
+        let mut ids: Vec<ObjectId> = awake.iter().filter_map(|b| self.objects.get(&(b.body_id + 1)).copied()).collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// The players, in id order ([`Self::is_player`]).
+    pub fn player_objects(&self) -> impl Iterator<Item = ObjectId> + '_ {
+        self.players.keys().copied()
+    }
+
     pub fn awake_body_count(&self) -> i32 {
         world_get_awake_body_count(&self.world)
     }

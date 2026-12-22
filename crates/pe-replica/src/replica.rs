@@ -8570,11 +8570,15 @@ impl<W: WorldModel> ReplicaImpl<W> {
 
     /// The awake bodies of world objects: hand bodies are the replica's own (3.3).
     fn awake(&self, hands: &[HandRow]) -> Vec<ObjectId> {
-        let awake = |id: &ObjectId| self.physics.is_awake(*id).unwrap_or(false);
         // L4's masked chase: a parked body (a held kinematic stays in the awake set) is never written back.
         let masked = self.physics.parked().is_some();
         let kept = |id: &ObjectId| !masked || !self.physics.is_parked(*id);
-        self.physics.objects().filter(|id| awake(id) && !hands::is_hand(hands, *id) && kept(id)).collect()
+        let awake = self.physics.awake_objects();
+        debug_assert!(
+            awake.iter().copied().eq(self.physics.objects().filter(|&id| self.physics.is_awake(id).unwrap_or(false))),
+            "the awake set isn't the awake bodies"
+        );
+        awake.into_iter().filter(|id| !hands::is_hand(hands, *id) && kept(id)).collect()
     }
 
     /// Step 7: every body that moved writes its pose into the world model, in id order. A body awake before or after
