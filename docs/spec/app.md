@@ -1639,6 +1639,43 @@ and "a catch up button is always there" (divergence.md, the jump to the present)
   way waits for it to end before it is looked at, and the page shows "Catching up…" for that whole time, which for a
   take can be long.
 
+### 4.1g What the menu browses: a domain's list, its globe and taking things out
+
+@ticket:primordial-engine/domain-browsing-services-for-the-new-menu-search (the user, 12-19: "domains definitely need a
+searchable list of the objects in them"; "you can manipulate the armilliary's globe to reorient the spherical slice
+youre viewing in the world, refocusing on individual objects and grabbing them out of it"). These are services: the
+new menu (@astra-63's) draws them.
+
+- **A view** (`mydomain::index::View`, from `Service::view(domain)`) is one revision of a browsable domain: the home
+  (the running world while you're in it, else the saved one), the built-ins, a connected domain or a browsed one. It
+  never changes once built, and the same one is handed out while it still shows what the domain holds. The menu keeps
+  the one it drew, so what is clicked is what was drawn. `view` may be called every frame: a domain is read and
+  listed on a thread of its own, at most every 250 ms, and the last list is handed out meanwhile. A domain asked for
+  the first time is an empty list whose note says it is being read. A saved home that can't be read just now keeps
+  its last list, and the note says so.
+- **What it lists** (@coordinator-opus's ruling, 12-21): the domain's top-level objects and everything inside its
+  folders, at any depth, never the parts of another object. Each entry has its name, its folders, its kind, its place,
+  the sphere that holds its shapes, and whether it can be taken out, else why not. Scenery, hands and bodies stay out.
+  At most 16,384 entries; `cut` counts the rest.
+- **Search** ignores case, and every word must match the name, a folder it sits in or the start of its kind's word. The
+  exact name comes first, then names that start with the query, then words that do, then names that hold it, then
+  matches by folder or kind only.
+- **Taking out** (`Service::take_out(view, entry, head)`) finds the entry in the domain as it is now and checks it
+  again. The saved home and the built-ins name an object by its place in the file, so a pick is refused once the saved
+  home changed ("My Domain changed since this list was shown"); elsewhere the object must still be there. One object can
+  be taken out of a folder: its copy leaves the folder behind. Someone else's protection on a folder covers what it holds, except an
+  object in it with a protection of its own: the nearest one decides, as in a running world. `Service::add` copies a
+  built-in into the home the same way.
+- **The globe** (`View::slice(focus, radius, selected)`): the shapes that reach into the sphere, nearest first, at most
+  512, each a box, a sphere, a capsule or a mesh's bounding box, in the domain's axes, metres from the focus. Each names
+  the entry a pick on it means. The ground is drawn and never picked: scenery, and the courtyard's pieces
+  (the courtyard is still on the list). An object with no shape is a marker, and the selected one is always there.
+  `slice::focus_on(entry)` gives the focus and the radius that frame it.
+- **A browsed domain** shows its top-level objects by name, as markers on the ground, until its list carries shapes
+  (@ticket:primordial-engine/shapes-in-the-browse-list-browsed-domains-carry-a).
+- **Everything is read here:** this machine's own replica, its saved home, or a list already fetched. Nothing asks
+  another machine, and nothing assumes a host or a shared now.
+
 ### 4.2 The spawn panel (friend test, S4)
 
 On the plane (`--preset plane`; @item:primordial-engine/friend-test-flat-plane-genesis-preset-with-templ), a second

@@ -167,6 +167,17 @@ impl Content {
     /// The content of `roots` in `world` (each with its subtree), placed relative to `origin`. Every root must be a
     /// root of the world, and none may hold a member's hand or body.
     pub fn from_world(world: &World, roots: &[ObjectId], origin: Pos) -> Result<Content, ContentError> {
+        Content::copy_from_world(world, roots, origin, false)
+    }
+
+    /// (The domain browsing services, phase 1b) Object `id` with its subtree, a root or not, as content of its own
+    /// placed relative to `origin` ([`Content::from_world`]'s rules otherwise): a non-root's top-level transform is its
+    /// world pose, so the copy stands where the object stands. What Take out copies of one object inside a folder.
+    pub fn object_from_world(world: &World, id: ObjectId, origin: Pos) -> Result<Content, ContentError> {
+        Content::copy_from_world(world, &[id], origin, true)
+    }
+
+    fn copy_from_world(world: &World, roots: &[ObjectId], origin: Pos, any: bool) -> Result<Content, ContentError> {
         let store = world.store();
         let registry = store.registry().clone();
         let mut c = Content::default();
@@ -174,8 +185,16 @@ impl Content {
             if !store.exists(root) {
                 return Err(ContentError::Unknown(root));
             }
-            if store.parent(root).is_some() {
+            if store.parent(root).is_some() && !any {
                 return Err(ContentError::NotRoot(root));
+            }
+            // Nor is a part of a body or a hand content, such as a body's drawn shape.
+            let mut over = store.parent(root);
+            while let Some(p) = over {
+                if store.has::<Hand>(p) || store.has::<Player>(p) {
+                    return Err(ContentError::MemberObject(p));
+                }
+                over = store.parent(p);
             }
             let subtree = store.subtree(root);
             let mut index: BTreeMap<ObjectId, u32> = BTreeMap::new();
@@ -192,8 +211,15 @@ impl Content {
                         c.skipped_rows += 1;
                         continue;
                     }
-                    let row =
-                        if j == 0 && id == ComponentId::TRANSFORM { relative(row, origin)? } else { row.to_vec() };
+                    let row = match (j, id == ComponentId::TRANSFORM, store.parent(root)) {
+                        // A non-root's place is its world pose (`object_from_world`).
+                        (0, true, Some(_)) => {
+                            let wt = store.world_transform(root).ok_or(ContentError::OutOfRange)?;
+                            relative(bytemuck::bytes_of(&wt.local_in(None)), origin)?
+                        }
+                        (0, true, None) => relative(row, origin)?,
+                        _ => row.to_vec(),
+                    };
                     for (r, _) in inline::row_blobs(desc, &row).unwrap_or_default() {
                         if r.is_none() || c.blobs.contains_key(&r.hash) {
                             continue;
@@ -352,6 +378,70 @@ impl Content {
             out.items.push(it);
         }
         Some(out)
+    }
+
+    /// (The domain browsing services, phase 1b) Item `item`, top-level or not, with its subtree, as content of its own
+    /// ([`Content::subtree`]'s rules): a nested item's transform is its [`Content::placement`], so it stands where it
+    /// stood. What Take out and Add copy of one object inside a folder. `None` past the last item, or for a nested
+    /// item whose placement leaves the range.
+    pub fn subtree_of(&self, item: u32, registry: &Registry) -> Option<Content> {
+        if self.items.get(item as usize)?.parent.is_none() {
+            return self.subtree(item, registry);
+        }
+        let placed = self.placement(item)?;
+        let mut out = Content::default();
+        let inside = self.subtree_items(item);
+        for &i in &inside {
+            let mut it = self.items[i as usize].clone();
+            // Its parent's place in the copy; the item itself has none there.
+            it.parent = it.parent.and_then(|p| inside.binary_search(&p).ok()).map(|p| p as u32);
+            if i == item {
+                it.rows.retain(|r| r.0 != ComponentId::TRANSFORM);
+                it.rows.push((ComponentId::TRANSFORM, bytemuck::bytes_of(&placed).to_vec()));
+                it.rows.sort_by_key(|r| r.0);
+            }
+            for (c, bytes) in &it.rows {
+                let refs = registry.get(*c).and_then(|d| inline::row_blobs(d, bytes)).unwrap_or_default();
+                for (r, _) in refs {
+                    if let Some(b) = self.blobs.get(&r.hash) {
+                        out.blobs.insert(r.hash, b.clone());
+                    }
+                }
+            }
+            out.items.push(it);
+        }
+        Some(out)
+    }
+
+    /// Item `item` and everything under it, as item indices in order. By their parents, not by their run: decoding only
+    /// checks that a parent comes before its child and within the same top-level item.
+    fn subtree_items(&self, item: u32) -> Vec<u32> {
+        let mut inside = vec![item];
+        for (i, it) in self.items.iter().enumerate().skip(item as usize + 1) {
+            match it.parent {
+                None => break,
+                Some(p) if inside.binary_search(&p).is_ok() => inside.push(i as u32),
+                Some(_) => {}
+            }
+        }
+        inside
+    }
+
+    /// Item `item`'s transform from the content's origin, as a top-level item's is stored (chunk 0): its own composed
+    /// down from its top-level ancestor's. `None` past the last item, or if the composed position leaves the range.
+    pub fn placement(&self, item: u32) -> Option<Transform> {
+        let mut chain = vec![item];
+        let mut at = item;
+        while let Some(p) = self.items.get(at as usize)?.parent {
+            chain.push(p);
+            at = p;
+        }
+        let top = self.item_view(chain.pop()?)?.transform;
+        let mut wt = pe_sim::WorldTransform::root(&Transform { chunk: [0; 3], ..top })?;
+        while let Some(i) = chain.pop() {
+            wt = wt.compose(&self.item_view(i)?.transform)?;
+        }
+        Some(Transform { chunk: [0; 3], pos: (wt.pos - Pos::ORIGIN).0, rot: wt.rot, scale: wt.scale, _pad: 0 })
     }
 
     /// The text form, for a JSON field (pe-api's `insert`): [`TEXT_PREFIX`] and the bytes in lower-case hex.
@@ -578,9 +668,44 @@ pub struct TopView {
     pub folder: bool,
 }
 
+/// (The domain browsing services) What an index of content shows of any item, top-level or not (pe-app's
+/// `mydomain::index`): [`TopView`]'s facts with the item's place in the tree, its local transform and its shape's size.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ItemView {
+    pub name: String,
+    /// Its parent among the content's items; `None` for a top-level item.
+    pub parent: Option<u32>,
+    /// Its transform in its parent's frame (a top-level item's: from the content's origin); identity without one.
+    pub transform: Transform,
+    /// Its `Shape.kind` and `Shape.size`, if it has a shape.
+    pub shape: Option<(u32, [f32; 3])>,
+    /// Whether it is a folder (its contents are stored, not played).
+    pub folder: bool,
+}
+
 impl Content {
     fn row_of(&self, item: u32, c: ComponentId) -> Option<&[u8]> {
         self.items.get(item as usize)?.rows.iter().find(|r| r.0 == c).map(|r| r.1.as_slice())
+    }
+
+    /// What an index shows of item `item`, top-level or not; `None` past the last item.
+    pub fn item_view(&self, item: u32) -> Option<ItemView> {
+        let parent = self.items.get(item as usize)?.parent;
+        let transform = self
+            .row_of(item, ComponentId::TRANSFORM)
+            .and_then(|b| bytemuck::try_pod_read_unaligned::<Transform>(b).ok())
+            .unwrap_or(Transform::IDENTITY);
+        let shape = self
+            .row_of(item, ids::SHAPE)
+            .and_then(|b| bytemuck::try_pod_read_unaligned::<crate::components::Shape>(b).ok())
+            .map(|s| (s.kind, s.size));
+        let name = self
+            .row_of(item, ids::NAME)
+            .and_then(|b| bytemuck::try_pod_read_unaligned::<Name>(b).ok())
+            .and_then(|n| self.blobs.get(&n.text.hash))
+            .map(|b| String::from_utf8_lossy(b).into_owned())
+            .unwrap_or_default();
+        Some(ItemView { name, parent, transform, shape, folder: self.row_of(item, ids::FOLDER).is_some() })
     }
 
     /// What a map shows of top-level item `top`; `None` if it isn't one.
@@ -592,17 +717,8 @@ impl Content {
             .row_of(top, ComponentId::TRANSFORM)
             .and_then(|b| bytemuck::try_pod_read_unaligned::<Transform>(b).ok())
             .map_or([0.0; 3], |t| t.pos);
-        let shape = self
-            .row_of(top, ids::SHAPE)
-            .and_then(|b| bytemuck::try_pod_read_unaligned::<crate::components::Shape>(b).ok())
-            .map(|s| s.kind);
-        let name = self
-            .row_of(top, ids::NAME)
-            .and_then(|b| bytemuck::try_pod_read_unaligned::<Name>(b).ok())
-            .and_then(|n| self.blobs.get(&n.text.hash))
-            .map(|b| String::from_utf8_lossy(b).into_owned())
-            .unwrap_or_default();
-        Some(TopView { name, pos, shape, folder: self.row_of(top, ids::FOLDER).is_some() })
+        let v = self.item_view(top)?;
+        Some(TopView { name: v.name, pos, shape: v.shape.map(|s| s.0), folder: v.folder })
     }
 
     /// Moves top-level item `top` to `x`, `z` from the origin, keeping its height, rotation and scale. Whether it
@@ -646,6 +762,11 @@ impl crate::WorldSnapshot {
     /// [`Content::from_world`] of the world this snapshot shows (a running session's save, off the simulation thread).
     pub fn content(&self, roots: &[ObjectId], origin: Pos) -> Result<Content, ContentError> {
         Content::from_world(&self.world, roots, origin)
+    }
+
+    /// (The domain browsing services, phase 1b) [`Content::object_from_world`] of the world this snapshot shows.
+    pub fn object_content(&self, id: ObjectId, origin: Pos) -> Result<Content, ContentError> {
+        Content::object_from_world(&self.world, id, origin)
     }
 
     /// (Q6) [`Content::shape_in_world`] of the world this snapshot shows: what a copy of `root` would hold, read

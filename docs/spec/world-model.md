@@ -483,6 +483,8 @@ Players call worlds **domains** (the user's ruling); the code keeps "world".
   home's loader takes them off before it writes anything. Only engine components are carried: script rows are left out and
   counted (`skipped_rows`) until modules travel with content. `Pos` fields inside rows and object references are copied
   unchanged, as `Copy` does.
+  One object inside another is copied on its own too, with its subtree, standing where it stood: out of content
+  (`Content::subtree_of`) or a world (`Content::object_from_world`), but never a part of a member's body or hand.
 - **The home domain** (`preset::home`, the genesis record's preset `home` v1; the user's rulings, 11-27): the player's
   local "My Domain", an ordinary world built at frame 0 from its scenery (a static floor 32 m square, a lamp and the
   `World settings` root with its limits: one transaction by world logic, as the plane's; when the content brings its
@@ -2299,7 +2301,9 @@ again. They are not themselves hashed: the state they produce is.
 The user (V1): "simple protections can exist for objects the same way resonite functions". With
 @api-eng (its O7) [I]:
 
-- A `Protection` row names an owner (`MemberKey`). It protects its object and the object's subtree.
+- A `Protection` row names an owner (`MemberKey`). It protects its object and the object's subtree. Where one lies
+  inside another (the outer added later), the nearest at or above an object decides for that object, in a running
+  world and in saved content alike.
 - **Who may protect an object** (@coordinator-opus's ruling U5, filling a gap in V1 that
   @chunks-reviewer found): only the object's creator, meaning the author of its creating entry, or the member who
   imported it, may add a `Protection` to it, and only with themselves as owner. An agent acting for that member
