@@ -1146,6 +1146,24 @@ live thread too.
   coalescer lets everything it holds go with any change it passes on, from the lowest frame of them all, so a change
   alone makes none; a floor, a module's arrival or the end of my own prediction can. [V `preview.rs`'s
   `a_rollback_above_a_previewed_pose_is_counted_and_its_release_is_not`]
+- **Masked rollbacks are checked during play** (`live_check.rs`; pe-app's stats `mask_check`). A masked rollback re-steps
+  only the objects its change can have reached. About every 5 s a copy steps whole, on a thread of its own, from the last
+  base (the keyframe at the time floor when the last check began) to the live line's newest keyframe that holds no
+  preview, with exactly the entries the live line stepped. The physics hash and the world root must be equal at the frame
+  of the next base and at the end.
+  - It starts only while no late entry waits for a re-run or its swap. The source keeps its entries from the base up, so
+    a base is given up once it is 30 s old, while a check runs too, and when the world gets scripts.
+  - A difference turns masked rollbacks off for the replica's life, and a re-run from the proven state at the base
+    replaces everything since. No entry changed, so the base rule would still take a wrong state: every state kept above
+    the base goes, the derived ones and earlier copies' at once, and at the repair's swap the ring's below T and those a
+    job already running handed over. Without re-runs, or once the base is gone for its age, the change is lost, as any
+    the replica can't bring in, so its members read it as Desynced.
+    Until the repair's swap nothing from the base up is signed or served: each wrong state holds exactly the entries its
+    heads name, so nothing else would hold it back.
+  - A change below the base ends it. The next base is unproven where masked rollbacks came before it (`rebased`): an error
+    from before it is found only by the members' signatures.
+
+  Tests [V]: `live_check/tests.rs`.
 - **Rule (a): defer only when inline costs more than a swap** (the release swap loop, 2026-12-18; @coordinator-opus's
   ruling with @engine-architect's, @design-reviewer's and @fable-reviewer's conditions) [V `resim.rs`'s rows,
   `restore.rs`'s `defer_rule` rows, pe-app's `under_the_session_s_routing_...`]. Both a deferral and an inline rollback

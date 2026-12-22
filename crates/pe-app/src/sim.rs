@@ -453,6 +453,10 @@ pub struct SimStats {
     /// Rollbacks (of `phases.rollbacks`) to a state above the stamp of an entry shown early as a preview: they don't
     /// step that entry again, so masked re-stepping needs its own rule for them.
     pub rollbacks_above_preview: u64,
+    /// The checks during play of rollbacks that re-stepped only what a change can reach, and the first one that found a
+    /// difference: the frames, both states' hashes, and the objects that differ.
+    pub mask_check: pe_seams::MaskCheck,
+    pub mask_check_failed: Option<pe_seams::MaskCheckFailed>,
     /// (M2 F1) Frame signatures this member passed to agreement, and what kept its own signature frames from being
     /// signed (S2 v1.22's `sig_counts`): frames passed without a record, records dropped for a root that can't be had,
     /// set roots refused. The three counts are 0 in an ordinary session; a nonzero one is a finding to report.
@@ -6180,6 +6184,10 @@ impl Sim {
         self.stats.kept_by_swap_cost = resims.routing.kept_by_swap_cost;
         self.stats.swap_cost_us = resims.routing.swap_cost_ns / 1_000;
         self.stats.rollbacks_above_preview = resims.routing.above_preview;
+        self.stats.mask_check = resims.mask_check;
+        if self.stats.mask_check_failed.is_none() {
+            self.stats.mask_check_failed = resims.mask_check_failed.first().cloned();
+        }
         let mut swap_max_us = 0;
         for took in &resims.swaps {
             let us = u64::try_from(took.as_micros()).unwrap_or(u64::MAX);

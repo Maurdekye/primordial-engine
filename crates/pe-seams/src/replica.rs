@@ -1389,6 +1389,44 @@ pub struct ResimReport {
     /// Each re-run job's swap installed since the last call, oldest first: its time on the driver's thread (the world
     /// and transfer restored, and C3's root taken there). At most 1024.
     pub swaps: Vec<std::time::Duration>,
+    /// The checks of masked rollbacks during play so far, and each one that found a difference since the last call.
+    pub mask_check: MaskCheck,
+    pub mask_check_failed: Vec<MaskCheckFailed>,
+}
+
+/// The checks of masked rollbacks during play since the replica started ([`ResimReport::mask_check`]). A rollback is
+/// masked when it re-steps only the objects a change can have reached. Now and then a copy steps everything since the
+/// last check again, whole, on a thread of its own, and the two states are compared.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MaskCheck {
+    pub started: u64,
+    pub passed: u64,
+    /// Checks that found a difference. The first turns masked rollbacks off (`off`) for the replica's life.
+    pub failed: u64,
+    /// Checks that couldn't start, or ended with no answer. The masked rollbacks they were for wait for the next one.
+    pub dropped: u64,
+    /// Bases taken with masked rollbacks behind them that no check had proven: a change came below the last base, or
+    /// no check could start or end for too long.
+    pub rebased: u64,
+    /// Frames from a check's time to its start, over all and the most, while one was running or a re-run was under way.
+    pub waited: u64,
+    pub waited_max: u64,
+    pub off: bool,
+}
+
+/// A check of masked rollbacks that found a difference ([`ResimReport::mask_check_failed`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MaskCheckFailed {
+    /// The frame the whole copy stepped from, the frame compared, and the newest frame the check was to compare.
+    pub from: Frame,
+    pub at: Frame,
+    pub to: Frame,
+    /// The physics hash and world root at `at`: the live line's, and the whole copy's.
+    pub masked: (Hash, Hash),
+    pub whole: (Hash, Hash),
+    /// How many objects differ, and the first few by id.
+    pub differ: u64,
+    pub objects: Vec<ObjectId>,
 }
 
 /// The re-sim frame budget's routing totals since the replica started ([`ResimReport::routing`]): the late changes sent

@@ -956,6 +956,8 @@ fn catchup_sample(samples: &mut VecDeque<(Frame, u64)>, present: Frame, gap: u64
     Some(gap > window && gained * 4 < present.0 - then.0)
 }
 
+mod live_check;
+
 /// How a replica starts a re-run job from its state at a frame ([`ReplicaImpl::with_reruns`]).
 type StartJob<W> = fn(&ReplicaImpl<W>, Frame) -> Option<crate::rerun::Seed>;
 
@@ -1593,6 +1595,7 @@ struct RootStats {
 impl<W: WorldModel> Drop for ReplicaImpl<W> {
     fn drop(&mut self) {
         drop(self.rerun.take());
+        self.play.end(&self.reaper);
         self.reaper.join_all();
     }
 }
@@ -1893,6 +1896,8 @@ pub struct ReplicaImpl<W: WorldModel> {
     rerun_thread: Option<Option<fn()>>,
     /// The threads of dropped threaded jobs still freeing their copies (M2 A4 (c)); joined at teardown.
     reaper: crate::rerun::Reaper,
+    /// The check of masked rollbacks during play ([`live_check`]).
+    play: live_check::LiveCheck<W>,
     /// (M2 F6 E) [`Self::with_hold_thread`]: the near-ask re-steps of [`Self::hold_at_async`] run on a thread of their
     /// own, `on_start` first there. `None`: inline, as [`Self::hold_at`].
     hold_thread: Option<HoldThread<W>>,
@@ -2043,7 +2048,8 @@ pub struct ReplicaImpl<W: WorldModel> {
     /// changes who is a member ([`EntrySource::take_members_from`]); or a fork's choice took a chain off a branch the
     /// live line had stepped ([`Self::left_path`]), noted as the source reported it, since the source prunes the place
     /// long before a long re-run ends. Stays until none waits
-    /// ([`Self::full_hold_from`]), so another change's wait is held with it: a wait, never a wrong signature.
+    /// ([`Self::full_hold_from`]), so another change's wait is held with it: a wait, never a wrong signature. The
+    /// check during play's repair holds the same way ([`live_check`]).
     full_hold: bool,
     /// (M3 A8, 1c-1) The queued follow-up brings in a change of who is a member that the running job was fed without: the
     /// live line may have taken it inline, but the job's swap puts a copy without it in its place, so from that swap to
@@ -2425,6 +2431,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             rerun_thread: None,
             reaper: crate::rerun::Reaper::default(),
             hold_thread: None,
+            play: live_check::LiveCheck::new(settings.rate),
             hold_job: None,
             swapped_holds: 0,
             swapped_unchecked: 0,
@@ -2593,7 +2600,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
         // (M2 F6 E, @engine-architect's ruling on F5 row 1, part 1) And a module that may still come, at or below the
         // first frame stepped without it, as a waiting re-run: when it comes, its re-step from there finds a base.
         let module = self.module_tail_hold();
-        let waiting = [self.rerun_pending, self.rerun_followup, feeding, module].into_iter().flatten().min();
+        // And the check during play's base: its copy steps every entry from there.
+        let check = self.play.holds();
+        let waiting = [self.rerun_pending, self.rerun_followup, feeding, module, check].into_iter().flatten().min();
         let h = waiting.map_or(h, |w| h.min(w)).min(floor);
         // The tail's state is always a valid base for what the source holds (v0.1.3's cliff, the 40 s row's member 1;
         // @engine-architect and @fable-reviewer): the fold's mark at its frame is the authority where it has one, the
@@ -3804,6 +3813,14 @@ impl<W: WorldModel> ReplicaImpl<W> {
         // The kept line's span ends at this T: above it the copy's state replaces it (@neon-reviewer's Low on (ii)).
         self.kept_line = self.kept_line.map(|(from, end)| (from, end.min(t))).filter(|(from, end)| from < end);
         self.ring.truncate_after(t);
+        // The check during play's repair: the replaced line's states below T hold what the copy's do by their vectors, and
+        // are wrong. The copy's own go in below.
+        if let Some(from) = self.play.repaired(self.rerun_followup) {
+            self.rerun_states.retain(|f, _| *f <= from);
+            let pins = self.ring.pinned();
+            self.ring.pin(pins.into_iter().filter(|p| *p <= from || *p >= t));
+            self.ring.drop_range(Frame(from.0 + 1), t);
+        }
         if history.is_some() {
             // (M2 A4) Below T only the job's line is kept: the old line's keys go, T's own too (`keyframe` makes it
             // again, whole: no base of the old line's under it).
@@ -3857,6 +3874,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             (self.set_cursor, self.set_marks, self.set_stuck) = (None, BTreeMap::new(), false);
             self.reported_tail = None;
             self.time_floor = self.time_floor.max(h.base);
+            self.play.imported();
             let served = &self.served;
             self.held.retain(|r, s| s.frame >= t || served.contains(r));
             self.live.retain(|f, _| *f >= t);
@@ -4445,7 +4463,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
     where
         W: Clone,
     {
-        if self.config.masked_refuse_all {
+        if self.config.masked_refuse_all || !self.play.on() {
             return Err("refuse_all");
         }
         if !self.world.reports_writes() {
@@ -6155,6 +6173,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         // their images is restored again. The live entry log starts over at `c`: the history below it isn't this
         // world's.
         self.epoch += 1;
+        self.play.imported();
         self.dropped_tail.clear();
         if let Some(log) = self.entry_log.as_mut() {
             *log = LiveEntryLog::default();
@@ -10383,6 +10402,8 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
             above_preview: c.above_preview,
             swap_cost_ns: self.resims.swap_cost().map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)),
         };
+        report.mask_check = self.play.counts();
+        report.mask_check_failed = self.play.take_failures();
         report
     }
 
@@ -10395,6 +10416,7 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         // jumped from 178 to 663, so the tail went to 606 and the change counted as below it, never re-run).
         let changed = source.take_changed_from();
         if let Some(f) = changed {
+            self.play.changed(f);
             self.drop_set_marks_above(f);
         }
         let members = source.take_members_from().filter(|_| changed.is_some());
@@ -10541,6 +10563,7 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
             && members.is_some_and(|m| m < self.rerun_fed && self.rerun_followup.is_some_and(|g| g <= m));
         self.replay_late_modules(&mut out, &*source);
         self.end_late_module_hold();
+        self.live_check_poll(&*source);
         // A late `Move` the coalescer holds back is previewed before the live line steps on, so the body takes it in
         // this advance's steps, as a release would (@fable-reviewer's order finding); hands are previewed after.
         if let Some(held) = source.held_from()
@@ -10580,6 +10603,7 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
             }
             self.run(present, &*source, &mut budget, &mut out);
         }
+        self.live_check_tick(&*source);
         // A late pose the coalescer holds back is previewed on the live state (pe-app's coalescer).
         // A previewed hand's body target lasts one advance (@fable-reviewer's condition 3).
         self.body_targets.clear();

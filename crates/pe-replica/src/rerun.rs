@@ -199,7 +199,7 @@ impl Reaper {
     }
 
     /// Takes a dropped job's thread: those that have exited go, and the oldest are joined until there is room.
-    fn adopt(&self, handle: std::thread::JoinHandle<()>) {
+    pub(crate) fn adopt(&self, handle: std::thread::JoinHandle<()>) {
         let mut threads = self.threads();
         threads.retain(|h| !h.is_finished());
         while threads.len() >= MAX_DETACHED {
