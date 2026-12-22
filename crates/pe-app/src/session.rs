@@ -396,6 +396,27 @@ pub const HOME_IS_NEWER: &str = "A newer version of Primordial Engine saved My D
 pub const HOME_IS_ANOTHERS: &str = "Another version of Primordial Engine saved My Domain in a way this version can't read, \
      so it started you in Built-ins instead. Nothing in My Domain was changed. The version that saved it still opens it.";
 
+/// What the menu says when My Domain couldn't be read or written (`e`), so the empty courtyard opened in its place
+/// (@coordinator-opus, 2026-12-22): what is wrong, that nothing was changed, and what to try. The log has `e` itself.
+fn home_unopened(e: &std::io::Error) -> &'static str {
+    match e.kind() {
+        std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded => {
+            "My Domain couldn't be opened, because the disk is full, so you're in an empty courtyard. Your saved home is \
+             still there. Nothing you do here is saved. Free some space, then enter My Domain again."
+        }
+        std::io::ErrorKind::InvalidData => {
+            "My Domain couldn't be opened, because its settings file (domain.toml) is damaged, so you're in an empty \
+             courtyard. Your saved home is still there. Nothing you do here is saved. Rename that file, then enter My \
+             Domain again."
+        }
+        _ => {
+            "My Domain couldn't be opened, because its files can't be read or written now, so you're in an empty \
+             courtyard. Your saved home is still there. Nothing you do here is saved. Close anything that may be using \
+             its folder (a backup or sync program), then enter My Domain again."
+        }
+    }
+}
+
 /// What My Domain's page says, once, when an older version of the game changed its own copy of the home since this one
 /// last opened its own ([`crate::home::BEFORE`]).
 pub const OLDER_PLAYED: &str = "You changed My Domain in an older version of the game. Those changes aren't in this home: \
@@ -559,7 +580,7 @@ pub fn start_with(
     let (sandbox, mut start, mut home_refused) = (Start::Builtins, start, None);
     let own_home = matches!(start, Start::Open) && spec.preset == pe_world::preset::Preset::Home;
     // Safe mode: `Store::load` writes (a first run, a damaged file, the one-time moves), so it isn't called at all.
-    let safe = own_home && spec.safe;
+    let mut safe = own_home && spec.safe;
     if safe {
         crate::out!("home: safe mode, the courtyard as shipped; your own home isn't opened, and nothing here is saved");
     } else if own_home {
@@ -582,7 +603,12 @@ pub fn start_with(
                 let newer = matches!(crate::home::refusal(&e), Some(pe_world::content::ContentError::Newer(_)));
                 (start, home_refused) = (&sandbox, Some(if newer { HOME_IS_NEWER } else { HOME_IS_ANOTHERS }));
             }
-            Err(e) => return Err(Failed(format!("My Domain didn't open ({}): {e}", store.dir().display()))),
+            // Its files can't be read or written now: safe mode's courtyard in its place, so the game still starts. It
+            // has no saver, and its page writes nothing to the home (@coordinator-opus).
+            Err(e) => {
+                crate::err!("My Domain didn't open ({}): {e}; starting in the empty courtyard", store.dir().display());
+                (safe, home_refused) = (true, Some(home_unopened(&e)));
+            }
         }
     }
     // The built-ins: the home's scenery and the shipped objects, never saved.
@@ -767,7 +793,8 @@ pub fn start_with(
     let label = match &home {
         Some(h) => h.settings.label.clone(),
         None if builtins => crate::mydomain::BUILTINS.to_string(),
-        None if safe => crate::mydomain::SAFE_MODE.to_string(),
+        None if safe && spec.safe => crate::mydomain::SAFE_MODE.to_string(),
+        None if safe => crate::mydomain::COURTYARD.to_string(),
         None => shipped.map_or(WORLD_NAME, Shipped::name).to_string(),
     };
     let ports = {
@@ -869,7 +896,11 @@ pub fn start_with(
     .with_away(kept.away_worlds.clone());
     // Every session builds its dash services; only the present one installs them (B4, B2: Travel swaps them).
     let service = if builtins { service.in_builtins() } else { service };
-    let service = if safe { service.in_safe_courtyard() } else { service };
+    let service = match (safe, spec.safe) {
+        (true, true) => service.in_safe_courtyard(),
+        (true, false) => service.in_place_of_the_home(),
+        _ => service,
+    };
     // Safe mode holds for every session of the run: the saved home isn't written from a joined domain either.
     running.my_domain = Some(Arc::new(if spec.safe { service.in_safe_mode() } else { service }));
     // (Q6) A networked session answers browse requests from its published snapshots; never the built-ins sandbox, nor
@@ -3395,6 +3426,51 @@ mod tests {
             }
         }
         out
+    }
+
+    /// (@coordinator-opus, 2026-12-22) A home whose files can't be read doesn't stop the game: the empty courtyard opens,
+    /// the menu says what is wrong from the first frame, nothing is written to the home, from there or at its end, and
+    /// once the file is right again, going to My Domain opens it as it was. Red with the start failing, as it did.
+    #[test]
+    fn a_home_that_cant_be_read_starts_in_the_empty_courtyard_and_is_left_alone() {
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let mut spec = spec(254, free_port());
+        spec.preset = pe_world::preset::Preset::Home;
+        let store = crate::home::Store::beside(&spec.identity);
+        let _ = std::fs::remove_dir_all(store.dir());
+        let mut mine = store.load().expect("a new home").content;
+        mine.append(&pe_world::preset::home::starter());
+        store.save(&mine).unwrap();
+        drop(store.try_lock().unwrap().expect("its lock file"));
+        let settings = store.dir().join("domain.toml");
+        let good = std::fs::read(&settings).expect("its settings");
+        // Bytes that are no text at all: the read fails, as a file another program holds does.
+        std::fs::write(&settings, [0xff, 0xfe, 0x00, 0xff]).unwrap();
+        let before = files_under(store.dir());
+        let kept = kept();
+        let b = start(&spec, &kept, &Start::Open, &AtomicBool::new(false), 1).expect("the game starts all the same");
+        assert_eq!(b.label, crate::mydomain::COURTYARD);
+        assert!(b.home.is_none() && b.is_home && b.serve.is_none(), "unsaved, unbrowsed, in the home's place");
+        let page = b.my_domain.clone().expect("My Domain's service");
+        assert!(!page.page().in_safe && !page.is_home(), "Enter is on: it tries the home again");
+        assert_eq!(page.act(crate::mydomain::Act::AddBuiltin(0), None), crate::mydomain::COURTYARD_NO_WRITES);
+        let m = Manager::spawn(spec, kept, b).expect("the manager");
+        let ask = m.asker();
+        let said = ask.view().failure.expect("a line from the first frame");
+        assert!(said.contains("domain.toml") && said.contains("Nothing you do here is saved"), "{said}");
+        assert_eq!(files_under(store.dir()), before, "the home's files are as they were");
+        std::fs::write(&settings, &good).unwrap();
+        let old = ask.view().line;
+        ask.dismiss();
+        assert!(ask.ask(Want::New));
+        assert!(until(LIVENESS, || ask.view().step.is_none() && ask.view().line != old), "{:?}", ask.view());
+        assert_eq!(ask.view().failure, None, "the home opened");
+        assert!(store.try_lock().unwrap().is_none(), "and it saves: it holds the lock");
+        m.quit();
+        let after = files_under(store.dir());
+        let content = std::path::Path::new(crate::home::CONTENT);
+        assert_eq!(after.get(content), before.get(content), "as it was");
+        let _ = std::fs::remove_dir_all(store.dir());
     }
 
     /// `--safe-mode` (A1; the user, 12-01: "a version of the default home world with nothing in it … so nothing is

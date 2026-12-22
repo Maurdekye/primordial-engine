@@ -155,6 +155,10 @@ impl BrowseTab {
 pub const BUILTINS: &str = "Built-ins";
 /// The label of the home a `--safe-mode` run opens: the courtyard as shipped, never saved.
 pub const SAFE_MODE: &str = "My Domain (safe mode)";
+/// The label of the same courtyard when the saved home couldn't be read or written, so it opened in its place.
+pub const COURTYARD: &str = "Empty courtyard";
+/// What a write to the saved home says there.
+pub const COURTYARD_NO_WRITES: &str = "My Domain couldn't be opened, so it isn't changed from here";
 /// What a write to the saved home says in safe mode.
 pub const SAFE_MODE_NO_WRITES: &str = "Safe mode: your own My Domain isn't changed";
 /// What the Sessions page calls the built-ins sandbox beside its invite, so a guest isn't surprised that nothing they
@@ -686,8 +690,9 @@ pub struct Service {
     in_builtins: bool,
     /// Whether this session is safe mode's courtyard.
     in_safe: bool,
-    /// Whether this run is in safe mode (`--safe-mode`): the saved home is read, never written.
-    safe: bool,
+    /// Why the saved home is read here, never written: a run in safe mode (`--safe-mode`), or the courtyard that opened
+    /// in place of a home that couldn't be read.
+    read_only: Option<&'static str>,
     /// The built-ins (pe-world's `preset::home::starter`) and their icons.
     builtins: Content,
     builtin_items: Vec<MapItem>,
@@ -761,7 +766,7 @@ impl Service {
             here,
             in_builtins: false,
             in_safe: false,
-            safe: false,
+            read_only: None,
             builtins,
             builtin_items,
             store,
@@ -835,7 +840,13 @@ impl Service {
     /// The service of a `--safe-mode` run: it refuses every write to the saved home. Taking an object out of it is a
     /// copy, so that still works.
     pub fn in_safe_mode(self) -> Service {
-        Service { safe: true, ..self }
+        Service { read_only: Some(SAFE_MODE_NO_WRITES), ..self }
+    }
+
+    /// The service of the courtyard that opened because the saved home couldn't: that home is never written from it.
+    /// Enter stays on, since it tries the home again.
+    pub fn in_place_of_the_home(self) -> Service {
+        Service { read_only: Some(COURTYARD_NO_WRITES), ..self }
     }
 
     /// The roots this page leaves out: a home's scenery (the floor and the rest of the plane), never taken out.
@@ -950,8 +961,8 @@ impl Service {
         what: &str,
         write: impl FnOnce(&crate::home::Store) -> Result<String, String> + Send + 'static,
     ) -> Result<String, String> {
-        if self.safe {
-            return Err(SAFE_MODE_NO_WRITES.into());
+        if let Some(why) = self.read_only {
+            return Err(why.into());
         }
         let mut w = self.writer.lock().unwrap_or_else(|e| e.into_inner());
         if w.as_ref().is_some_and(|t| !t.is_finished()) {

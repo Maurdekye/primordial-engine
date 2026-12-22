@@ -1401,6 +1401,10 @@ the user's rulings, 11-27; @coordinator-opus).
   it is, on that machine only: preparing, ready, or failed, with the reason in a player's words and whether opening the
   world again or unpacking the game again helps. A missing build service fails it at once. A session that ends kills
   its builds before it waits for the installer, so leaving never waits a compile out.
+- **A home that can't be read or written** (a file another program holds, a damaged `domain.toml`, a full disk) opens the
+  same courtyard in its place, "Empty courtyard", instead of ending the game. The menu says what is wrong, that the
+  saved home is still there, and what to try. Nothing is saved there, and that session never writes to the home. Going
+  to My Domain tries the home again. A home saved by a later version opens the built-ins instead, as before.
 - **The worlds that come with the game** (crate::shipped; the user, 2026-12-22): the test course (`plane`) and the tower
   game (`tower`) are rows in the Domains list, always, offline too. Open asks first, then leaves this domain and starts
   the world as a session of this machine's own (`Start::Shipped`), which others join as any other. It starts fresh
