@@ -8,7 +8,8 @@ name: candidate
 
 on:
   push:
-    branches: ["ci/**"]
+    # Not the branches of rows.yml.
+    branches: ["ci/**", "!ci/rows-**", "!ci/one-**", "!ci/check-**"]
 
 permissions:
   contents: read
