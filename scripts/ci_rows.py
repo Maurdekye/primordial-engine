@@ -20,6 +20,7 @@ The spec file: blocks of lines, a row each. `#` starts a comment.
     fails home::tests::a_newer_home_is_refused      (one line each; at least one; a trailing part of the name will do)
     on windows-x64          (default linux-x64; two lines for both)
     tree own                (the commit's own tree, whatever applies)
+    needs valgrind          (any test row, linux-x64 only: valgrind is installed first)
   pass <commit>|tip         must pass, and run at least one test
     run cargo test -p pe-app --release --lib -- --ignored a_long_row
   each                      as pass, on every commit of the batch, first to last
@@ -143,6 +144,10 @@ def checked(row, kind):
     fails = row.get("fails", [])
     if (row["kind"] == "red") != bool(fails) or not all(TEST_NAME.fullmatch(f) for f in fails):
         raise Bad("a red row, and only a red row, names the tests that must fail")
+    if row.get("needs", []) not in ([], ["valgrind"]):
+        raise Bad(f"a row can need valgrind, not {row['needs']!r}")
+    if row.get("needs") and (row["kind"] == "check" or row["platform"] != "linux-x64"):
+        raise Bad("only a test row on linux-x64 can need valgrind")
     return args
 
 
@@ -174,7 +179,7 @@ def parse(text):
         head, rest = words[0], words[1:]
         if head in ("red", "pass", "one", "check") and len(rest) == 1 or head == "each" and not rest:
             blocks.append({"kind": head, "commit": rest[0] if rest else None, "line": n, "run": None, "fails": [],
-                           "on": [], "own": False, "crates": [], "features": []})
+                           "on": [], "own": False, "crates": [], "features": [], "needs": []})
             continue
         if not blocks:
             raise Bad(f"line {n}: a block starts with red, pass, each, one or check")
@@ -185,6 +190,8 @@ def parse(text):
             b["fails"].append(rest[0])
         elif head == "on" and len(rest) == 1:
             b["on"].append(rest[0])
+        elif head == "needs" and rest == ["valgrind"]:
+            b["needs"] = rest
         elif head == "tree" and rest == ["own"]:
             b["own"] = True
         elif head in ("crates", "features") and rest:
@@ -247,6 +254,8 @@ def pack(kind, candidate, base, spec, folder):
                         row["args"] = b["run"][1:] if b["run"][:1] == ["cargo"] else b["run"]
                     if b["fails"]:
                         row["fails"] = b["fails"]
+                    if b["needs"]:
+                        row["needs"] = b["needs"]
                     checked(row, kind)
                     rows.append(row)
                     notes.append(f"  {row['name']} ({platform}): {note}")
@@ -282,7 +291,8 @@ def pack(kind, candidate, base, spec, folder):
 def plan(branch):
     kind = kind_of(branch)
     rows = load(".ci-rows", kind)
-    include = [{"i": i, "name": r["name"], "platform": r["platform"], "os": OSES[r["platform"]]} for i, r in enumerate(rows)]
+    include = [{"i": i, "name": r["name"], "platform": r["platform"], "os": OSES[r["platform"]],
+                "valgrind": "valgrind" in r.get("needs", [])} for i, r in enumerate(rows)]
     print("matrix=" + json.dumps({"include": include}, separators=(",", ":")))
     print(f"parallel={PARALLEL[kind]}")
     return 0

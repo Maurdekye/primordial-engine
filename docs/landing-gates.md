@@ -413,6 +413,8 @@ publishing rules.
   * `ci/check-*`: `cargo check` of single pieces, at most 4 at once. It can't run a test: the hosted side rebuilds the
     command from crate names.
 
+  A test row on Linux can ask for valgrind (`needs valgrind`); only such a row installs it.
+
   The pushed commit is the batch's tree plus `.ci-rows/`, with each row's tree as a patch from it; the job applies the
   patch and refuses a tree with another id than the row's. So the secret and publication checks read the rows' code
   with everything else. A patch that could hide something from them is refused: a NUL byte, a key file by its name, or
