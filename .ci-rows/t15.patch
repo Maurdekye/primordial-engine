@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/image.rs b/crates/pe-app/src/image.rs
+index f55f1c4d200c8e13a391705e753af503818c8fa0..29074344d9d2ee5f0c75ec83b82fe0971589e422 100644
+--- a/crates/pe-app/src/image.rs
++++ b/crates/pe-app/src/image.rs
+@@ -384,7 +384,7 @@ impl Joiner {
+                 // (M3 A8, 1c-4) A member that is merging an absent player's work serves its live world, of which it keeps
+                 // few states back: one asked a few seconds after the `Admit` has none left in that second.
+                 // It keeps no more than its on-loop window, up to a second, so it is asked for its newest.
+-                Frame(bound.max(up).max(if self.merging.contains(&donor) { present.0 } else { 0 }))
++                Frame(bound.max(up).max(if self.merging.contains(&donor) { present.0.saturating_sub(self.frames(ABOVE_ADMIT)) } else { 0 }))
+             }
+             None => Frame(bound),
+         }

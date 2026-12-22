@@ -1,0 +1,13 @@
+diff --git a/crates/pe-agree/src/node.rs b/crates/pe-agree/src/node.rs
+index 857d45d6f0f57b4df5bcec4b8c1d578c2549484b..2c623ceb2ae780559db31930053f91e1112ae9a9 100644
+--- a/crates/pe-agree/src/node.rs
++++ b/crates/pe-agree/src/node.rs
+@@ -1531,7 +1531,7 @@ impl Node {
+             // here on the keep rule holds for them too: those the table names, and whom an `Admit` held here lets in.
+             let log = &self.log;
+             let held = self.by_seq.iter().flat_map(|(k, m)| m.values().filter_map(move |id| log.get(k, id)));
+-            self.kept = held.filter_map(pe_seams::lets_in).chain([self.me]).collect();
++            self.kept.extend(held.filter_map(pe_seams::lets_in).chain([self.me]).collect::<Vec<_>>());
+         }
+         self.kept.extend(members.iter().copied());
+         self.cfg.members = members;

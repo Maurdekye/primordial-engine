@@ -1,0 +1,14 @@
+diff --git a/crates/pe-app/src/world.rs b/crates/pe-app/src/world.rs
+index 9ad6e4c7e8100b578cc3173278643d7b69044692..6fef615da584d65afabf5f579051b2a4812d2155 100644
+--- a/crates/pe-app/src/world.rs
++++ b/crates/pe-app/src/world.rs
+@@ -81,7 +81,8 @@ pub(crate) fn threaded(replica: ReplicaImpl<FaultWorld>) -> ReplicaImpl<FaultWor
+     // The root each machine signs every 2 s covers the whole world, so it is taken on a thread too.
+     let (thread, check) = sig_switches();
+     let replica = if check { replica.with_sig_check(true) } else { replica };
+-    if thread { replica.with_sig_thread(Some(lower_priority)) } else { replica }
++    let _ = thread;
++    replica
+ }
+ 
+ /// Whether signature roots are taken on a thread, and whether each is also compared with one taken in the step: yes and

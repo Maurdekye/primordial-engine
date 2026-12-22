@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica.rs b/crates/pe-replica/src/replica.rs
+index 064c5d8bbf471770570478153f8df2c8bb071241..537005d274fbf42d972c85ee3842e0708842371e 100644
+--- a/crates/pe-replica/src/replica.rs
++++ b/crates/pe-replica/src/replica.rs
+@@ -8279,7 +8279,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         let pinned = |at: Frame| at >= next && at.0 < next.0.saturating_add(self.config.cut_every);
+         let at_base = self.diff_pin.as_ref().is_some_and(|(at, _)| pinned(*at));
+         let sig = next.0.is_multiple_of(self.sig_interval());
+-        let off_step = live && sig && self.is_cut_frame(next) && self.sig_roots_on() && !at_base;
++        let off_step = live && sig && self.is_cut_frame(next) && self.sig_roots_on();
+         let owed =
+             off_step || (live && resimulated && self.config.skip_replay_roots && self.is_cut_frame(next) && !sig);
+         // (12-21 points 12 and 14) Nor at any other cut that isn't a signature frame, with `skip_unsigned_roots`: no one

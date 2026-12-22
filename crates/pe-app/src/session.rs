@@ -26,13 +26,14 @@ use pe_replica::ScriptRunner;
 use pe_replica::logic::LogicRunner;
 use pe_seams::{FrameClock, LineId, MemberKey, MoveFeed, SimRate};
 
-use crate::api::{self, McpThread, Ports};
+use crate::api::{self, Ports};
 use crate::builds::{self, AttesterThread, Builder};
 use crate::clock::{HostClock, LocalClock};
 use crate::console::Quit;
 use crate::join::T_JOIN;
 use crate::local::{SwitchedHands, chain_nonce};
 use crate::net::{self, Endpoint, OpenParams, WakeLater};
+use crate::shipped::Shipped;
 use crate::sim::{self, Budget, Sim, SimThread};
 use crate::standin::SoloAgreement;
 
@@ -83,6 +84,8 @@ pub enum Start {
     /// The built-ins (crate::mydomain::BUILTINS): a session of this machine's own on the home's scenery with the
     /// objects that ship with the game, a sandbox that never saves (the user's ruling, 11-28).
     Builtins,
+    /// A world that comes with the game ([`crate::shipped`]): a session of this machine's own, fresh, never saved.
+    Shipped(Shipped),
     /// Join the session this invite names.
     Join(Invite),
     /// The world alone, with no session (`--alone`, tests).
@@ -99,6 +102,10 @@ pub struct Spec {
     pub seed: [u8; 32],
     /// The world an opened session starts (`--preset`); a joiner builds the record's.
     pub preset: pe_world::preset::Preset,
+    /// `--safe-mode`: every session this machine opens on the home preset is the courtyard as shipped, with none of the
+    /// player's objects, and the home's files are never opened (crate::home), so a home that is itself what's broken
+    /// can't stop the start, and nothing done there is saved.
+    pub safe: bool,
     /// The session delay an opened session records (`--display-delay`); a joiner takes the record's.
     pub display_delay: Duration,
     /// The world's input delay an opened session records (`--input-delay`, frames); a joiner takes the record's.
@@ -107,6 +114,8 @@ pub struct Spec {
     pub check_replay: bool,
     /// MCP's options for this machine's member, if a transport is asked for (D4: restarted with each session).
     pub mcp: Option<McpOpts>,
+    /// The run's agent access, which starts and stops the MCP threads ([`crate::agents`]).
+    pub agents: crate::agents::Agents,
 }
 
 /// MCP's options for a member: the transports, the agent's command line and its grant.
@@ -121,6 +130,8 @@ pub struct Kept {
     pub moves: Arc<dyn MoveFeed>,
     pub display_lead: Arc<crate::shown::DisplayLead>,
     pub status: Arc<StatusLine>,
+    /// (E2) The fog that closes in before an Enter's switch, which the presenter draws (render.md 6).
+    pub fog: Arc<pe_render::fog::Fog>,
     /// view_capture's queue, served by the headset or the window; `None` headless.
     pub captures: Option<Arc<pe_render::capture_service::CaptureQueue>>,
     pub quit: Arc<Quit>,
@@ -182,6 +193,7 @@ impl Kept {
             moves: Arc::new(Absent),
             display_lead: Arc::new(crate::shown::DisplayLead::default()),
             status: Arc::new(StatusLine::default()),
+            fog: Default::default(),
             captures: None,
             quit: self.quit.clone(),
             replies: Arc::new(Mutex::new(None)),
@@ -244,12 +256,19 @@ impl Kept {
     }
 }
 
-/// How long Travel waits for a simulation to take its new presentation: it takes it at its next pass, but a long one
+/// How long an entered domain's switch waits for a simulation to take its new presentation: it takes it at its next pass, but a long one
 /// (an import's, a re-run's) can hold it (@engine-architect's read).
-const TRAVEL_WAIT: Duration = Duration::from_secs(10);
+const ENTER_WAIT: Duration = Duration::from_secs(10);
+
+/// How long opening the home waits for the home still being left ([`Leaves::home_left`]) before it cuts that leave short:
+/// a leave takes about half a second, so one that takes longer has a dead link [I].
+const HOME_LEAVE_WAIT: Duration = Duration::from_secs(2);
 
 /// How often the manager reads a connected domain's import again while it lasts ([`Connected::ready`]).
 const IMPORT_POLL: Duration = Duration::from_millis(250);
+
+/// (E2) How often the manager looks whether the fog has closed, before an Enter's switch.
+const FOG_POLL: Duration = Duration::from_millis(10);
 
 /// (Q10) How often the manager reads how far behind each domain runs ([`View::behind_s`], [`Connected::behind_s`]).
 const BEHIND_POLL: Duration = Duration::from_secs(1);
@@ -320,7 +339,7 @@ pub struct Running {
     /// (A7; C3 (b)) The address this session joined, offered again if that domain removes this machine.
     asked: Option<(crate::address::Target, Option<MemberKey>)>,
     ports: Option<Ports>,
-    mcp: Option<McpThread>,
+    mcp: crate::agents::Slot,
     attester: Option<AttesterThread>,
     builder: Option<Arc<Builder>>,
     spawner: Option<Arc<crate::spawn::Spawner>>,
@@ -331,13 +350,17 @@ pub struct Running {
     my_domain: Option<Arc<crate::mydomain::Service>>,
     /// My Domain's saver, while this session is this machine's home (crate::home).
     home: Option<crate::home::Saver>,
+    /// It is the home, but nothing saves it: another copy of the game holds it, or the saver didn't start.
+    no_saver: bool,
     /// Why it is the built-ins and not My Domain, which was asked for ([`HOME_IS_NEWER`]): the menu's line for it.
     pub home_refused: Option<&'static str>,
-    /// Whether this session is this machine's home, saved or not: there is never a second one beside it
-    /// ([`back_home`]).
+    /// Whether this session is this machine's home, saved or not, safe mode's courtyard in its place, or the built-ins
+    /// that opened in its place (`home_refused`): there is never a second one beside it ([`back_home`]).
     is_home: bool,
     /// The domain's name as players see it: the home's label, else the preset's world.
     pub label: String,
+    /// Set only for a fresh local start, never inferred from another player's label.
+    pub shipped: Option<Shipped>,
     /// The port its endpoint listens on, if networked: the machine's one socket's (one endpoint).
     pub port: Option<u16>,
     /// (One endpoint) Its tag on the machine's socket, if networked.
@@ -378,6 +401,27 @@ pub const HOME_IS_NEWER: &str = "A newer version of Primordial Engine saved My D
 /// The same for a home that another build saved in a way this one can't read, and not by its age (a test kit's).
 pub const HOME_IS_ANOTHERS: &str = "Another version of Primordial Engine saved My Domain in a way this version can't read, \
      so it started you in Built-ins instead. Nothing in My Domain was changed. The version that saved it still opens it.";
+
+/// What the menu says when My Domain couldn't be read or written (`e`), so the empty courtyard opened in its place
+/// (@coordinator-opus, 2026-12-22): what is wrong, that nothing was changed, and what to try. The log has `e` itself.
+fn home_unopened(e: &std::io::Error) -> &'static str {
+    match e.kind() {
+        std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded => {
+            "My Domain couldn't be opened, because the disk is full, so you're in an empty courtyard. Your saved home is \
+             still there. Nothing you do here is saved. Free some space, then enter My Domain again."
+        }
+        std::io::ErrorKind::InvalidData => {
+            "My Domain couldn't be opened, because its settings file (domain.toml) is damaged, so you're in an empty \
+             courtyard. Your saved home is still there. Nothing you do here is saved. Rename that file, then enter My \
+             Domain again."
+        }
+        _ => {
+            "My Domain couldn't be opened, because its files can't be read or written now, so you're in an empty \
+             courtyard. Your saved home is still there. Nothing you do here is saved. Close anything that may be using \
+             its folder (a backup or sync program), then enter My Domain again."
+        }
+    }
+}
 
 /// What My Domain's page says, once, when an older version of the game changed its own copy of the home since this one
 /// last opened its own ([`crate::home::BEFORE`]).
@@ -540,7 +584,12 @@ pub fn start_with(
     // A home a later version saved: the built-ins in its place, wherever a session of this machine's own was asked for
     // (the process's first, New session, the fallback after a join), so the player has a place to update or join from.
     let (sandbox, mut start, mut home_refused) = (Start::Builtins, start, None);
-    if matches!(start, Start::Open) && spec.preset == pe_world::preset::Preset::Home {
+    let own_home = matches!(start, Start::Open) && spec.preset == pe_world::preset::Preset::Home;
+    // Safe mode: `Store::load` writes (a first run, a damaged file, the one-time moves), so it isn't called at all.
+    let mut safe = own_home && spec.safe;
+    if safe {
+        crate::out!("home: safe mode, the courtyard as shipped; your own home isn't opened, and nothing here is saved");
+    } else if own_home {
         let store = crate::home::Store::beside(&spec.identity);
         // The lock before the load, which writes (@engine-architect). While another instance holds it, the home opens as it
         // is, with nothing written, and the session isn't saved.
@@ -560,13 +609,20 @@ pub fn start_with(
                 let newer = matches!(crate::home::refusal(&e), Some(pe_world::content::ContentError::Newer(_)));
                 (start, home_refused) = (&sandbox, Some(if newer { HOME_IS_NEWER } else { HOME_IS_ANOTHERS }));
             }
-            Err(e) => return Err(Failed(format!("My Domain didn't open ({}): {e}", store.dir().display()))),
+            // Its files can't be read or written now: safe mode's courtyard in its place, so the game still starts. It
+            // has no saver, and its page writes nothing to the home (@coordinator-opus).
+            Err(e) => {
+                crate::err!("My Domain didn't open ({}): {e}; starting in the empty courtyard", store.dir().display());
+                (safe, home_refused) = (true, Some(home_unopened(&e)));
+            }
         }
     }
     // The built-ins: the home's scenery and the shipped objects, never saved.
     let builtins = matches!(start, Start::Builtins);
+    let shipped = if let Start::Shipped(w) = start { Some(*w) } else { None };
     let content = match &home {
         Some(h) => Some(h.content.clone()),
+        None if safe => Some(Arc::new(pe_world::preset::courtyard::courtyard())),
         None => builtins.then(|| Arc::new(pe_world::preset::home::starter())),
     };
     let mut voice_end = None;
@@ -604,28 +660,36 @@ pub fn start_with(
             .with_input_delay(spec.input_delay);
             (sim, Role::Alone, false, None)
         }
-        Start::Open | Start::Builtins => {
+        Start::Open | Start::Builtins | Start::Shipped(_) => {
             let (ep, warning, m) = bind(spec, true, &kept.host, &wake, &kept.presence)?;
             let at = ep.tag();
             (port, tag, mux) = (Some(ep.local_addr().port()), Some(at), Some(m));
             let display_delay_ms = u32::try_from(spec.display_delay.as_millis()).unwrap_or(u32::MAX);
             let p = OpenParams {
                 seed: WORLD_SEED,
-                preset: if builtins { pe_world::preset::Preset::Home } else { spec.preset },
+                preset: match shipped {
+                    Some(w) => w.preset(),
+                    None if builtins => pe_world::preset::Preset::Home,
+                    None => spec.preset,
+                },
                 rate,
                 epoch_lead: Duration::ZERO,
                 display_delay_ms,
                 input_delay_frames: spec.input_delay,
                 home: content,
                 // (The Private item) The home's Private and invited list, set by world logic at genesis.
-                home_access: home.as_ref().map(|Home { settings: s, .. }| {
-                    let most = pe_world::components::MAX_INVITED;
-                    if s.invited.len() >= most {
-                        let n = s.invited.len();
-                        crate::err!("home: domain.toml invites {n} players; a domain holds {most} with its owner");
-                    }
-                    pe_world::preset::HomeAccess { private: s.private, invited: s.invited.clone() }
-                }),
+                home_access: home
+                    .as_ref()
+                    .map(|Home { settings: s, .. }| {
+                        let most = pe_world::components::MAX_INVITED;
+                        if s.invited.len() >= most {
+                            let n = s.invited.len();
+                            crate::err!("home: domain.toml invites {n} players; a domain holds {most} with its owner");
+                        }
+                        pe_world::preset::HomeAccess { private: s.private, invited: s.invited.clone() }
+                    })
+                    // Safe mode is Private, as a new home is.
+                    .or_else(|| safe.then(|| pe_world::preset::HomeAccess { private: true, invited: Vec::new() })),
                 // (Remembered domains) The home's lasting id; any other world starts here, with a fresh one.
                 domain: home.as_ref().and_then(|h| h.settings.domain),
             };
@@ -735,7 +799,9 @@ pub fn start_with(
     let label = match &home {
         Some(h) => h.settings.label.clone(),
         None if builtins => crate::mydomain::BUILTINS.to_string(),
-        None => WORLD_NAME.to_string(),
+        None if safe && spec.safe => crate::mydomain::SAFE_MODE.to_string(),
+        None if safe => crate::mydomain::COURTYARD.to_string(),
+        None => shipped.map_or(WORLD_NAME, Shipped::name).to_string(),
     };
     let ports = {
         let arrival = wake.arrival();
@@ -785,7 +851,7 @@ pub fn start_with(
         replies,
         asked: None,
         ports: None,
-        mcp: None,
+        mcp: Default::default(),
         attester: None,
         builder: None,
         spawner: None,
@@ -793,9 +859,13 @@ pub fn start_with(
         archive: None,
         my_domain: None,
         home: None,
+        no_saver: false,
         home_refused,
-        is_home: home.is_some(),
+        // Safe mode's courtyard is the home for this run, and the built-ins that opened in place of a newer version's
+        // home stand in for it here too.
+        is_home: home.is_some() || safe || home_refused.is_some(),
         label,
+        shipped,
         port,
         tag,
         mux,
@@ -811,14 +881,21 @@ pub fn start_with(
     // (The Private item) Its Private and invited list are the genesis's (world logic sets them), written back by the
     // saver.
     let home_private = home.as_ref().map(|h| (h.settings.private, h.settings.invited.clone()));
+    // Its network level is its own, never the last one chosen elsewhere; safe mode's courtyard and built-ins standing in
+    // for it have one for the session alone.
+    let home_reach: Option<crate::address::HomeReach> = running.is_home.then(|| {
+        let own = home.as_ref().map(|h| h.settings.reach);
+        Arc::new(Mutex::new(own.unwrap_or(pe_world::components::Reach::Lan)))
+    });
     // Set once the carry-over has ended; the saver writes the world's value back only from then on.
     let browsable_carried = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let exclude = match (&home, home_line) {
-        (Some(_), Some(line)) => Some(pe_world::preset::home::scenery_ids(line, WORLD_SEED).to_vec()),
+    // Safe mode's courtyard has the home's scenery too, but isn't the home.
+    let exclude = match (home.is_some() || safe, home_line) {
+        (true, Some(line)) => Some(pe_world::preset::home::scenery_ids(line, WORLD_SEED).to_vec()),
         _ => None,
     };
     let service = crate::mydomain::Service::new(
-        exclude.is_some(),
+        home.is_some() && home_line.is_some(),
         crate::home::Store::beside(&spec.identity),
         ports.shared.clone(),
         exclude.unwrap_or_default(),
@@ -826,9 +903,17 @@ pub fn start_with(
     )
     .with_away(kept.away_worlds.clone());
     // Every session builds its dash services; only the present one installs them (B4, B2: Travel swaps them).
-    running.my_domain = Some(Arc::new(if builtins { service.in_builtins() } else { service }));
-    // (Q6) A networked session answers browse requests from its published snapshots; never the built-ins sandbox.
-    if let (true, false, Some(line)) = (running.networked, builtins, running.line) {
+    let service = if builtins { service.in_builtins() } else { service };
+    let service = match (safe, spec.safe) {
+        (true, true) => service.in_safe_courtyard(),
+        (true, false) => service.in_place_of_the_home(),
+        _ => service,
+    };
+    // Safe mode holds for every session of the run: the saved home isn't written from a joined domain either.
+    running.my_domain = Some(Arc::new(if spec.safe { service.in_safe_mode() } else { service }));
+    // (Q6) A networked session answers browse requests from its published snapshots; never the built-ins sandbox, nor
+    // safe mode's courtyard.
+    if let (true, false, Some(line)) = (running.networked, builtins || safe, running.line) {
         let exclude = running.my_domain.as_ref().map(|m| m.exclude().to_vec()).unwrap_or_default();
         let ctx = crate::serve::Ctx { build: net::build_id().to_vec(), line: line.0.0, exclude };
         serve.attach(ports.shared.clone(), ctx, running.label.clone());
@@ -837,6 +922,7 @@ pub fn start_with(
     if let (Some(Home { store, content, lock, older_played, before, .. }), Some(line)) = (home, home_line) {
         let browsable = (home_browsable.unwrap_or(false), browsable_carried.clone());
         let private = home_private.clone().unwrap_or((true, Vec::new()));
+        let own_reach = home_reach.clone().unwrap_or_else(|| Arc::new(Mutex::new(pe_world::components::Reach::Lan)));
         let mut told = !older_played;
         if let (true, Some(md)) = (older_played, &running.my_domain) {
             md.warn(Some(OLDER_PLAYED.into()));
@@ -848,7 +934,7 @@ pub fn start_with(
         }
         let shared = ports.shared.clone();
         let saver = lock.and_then(|lock| {
-            crate::home::Saver::start(store, lock, shared, line, WORLD_SEED, &content, browsable, private)
+            crate::home::Saver::start(store, lock, shared, line, WORLD_SEED, &content, browsable, private, own_reach)
                 .map_err(|e| e.to_string())
         });
         match saver {
@@ -860,6 +946,7 @@ pub fn start_with(
             }
             Err(e) => {
                 crate::err!("home: the saver didn't start, so this session won't be saved: {e}");
+                running.no_saver = true;
                 if let Some(md) = &running.my_domain {
                     md.warn(Some(format!("{e}: changes here won't be saved")));
                 }
@@ -892,12 +979,18 @@ pub fn start_with(
         running.index = crate::index::Index::start(ports.api(), me);
         if let Some(d) = &running.my_domain {
             let folders = crate::folders::shared(spec.identity.parent().unwrap_or(std::path::Path::new(".")));
-            running.archive = crate::archive::Archive::start(ports.api(), me, d.clone(), folders, Vec::new());
+            running.archive = crate::archive::Archive::start(
+                ports.api(),
+                me,
+                d.clone(),
+                folders,
+                vec![Box::new(crate::media::Bring)],
+            );
         }
-        let access = crate::address::make_access(ports.api(), me);
+        let access = crate::address::make_access(ports.api(), me, home_reach);
         if !matches!(running.role, Role::Joiner { .. }) {
-            // The creator's own last choice of who may join, not the world's default (the user's bug, 11-29). A member
-            // that joined takes the domain's as it is.
+            // The creator's own last choice of who may join, not the world's default (the user's bug, 11-29); the home
+            // has a network level of its own. A member that joined takes the domain's as it is.
             crate::address::carry_over(&access);
             if let Some(b) = home_browsable {
                 crate::address::carry_browsable(&access, b, browsable_carried.clone());
@@ -905,12 +998,13 @@ pub fn start_with(
         }
         running.access = Some(access);
         if !matches!(running.role, Role::Joiner { .. }) {
-            running.tower = crate::tower::Installer::start(ports.shared.clone(), ports.api(), me);
+            let builds = if running.builder.is_some() { Ok(()) } else { Err(crate::tower::Failure::no_builds()) };
+            running.tower = Some(crate::tower::Installer::start(ports.shared.clone(), ports.api(), me, builds));
         }
     }
     if let (Some(opts), Some(me)) = (&spec.mcp, me) {
-        match api::spawn_mcp(ports.api(), opts(me)) {
-            Ok(t) => running.mcp = Some(t),
+        match spec.agents.run(|| api::spawn_mcp(ports.api(), opts(me))) {
+            Ok(slot) => running.mcp = slot,
             Err(e) => crate::err!("pe-app: the MCP thread did not start: {e}"),
         }
     }
@@ -1163,9 +1257,33 @@ impl Running {
         self.sim.as_ref().map(SimThread::behind).unwrap_or_default()
     }
 
+    /// Whether it is the home and changes made in it aren't being saved.
+    fn unsaved(&self) -> bool {
+        self.no_saver || self.home.as_ref().is_some_and(crate::home::Saver::unsaved)
+    }
+
+    /// Whether it is the home, or what opened in the home's place.
+    pub fn in_home(&self) -> bool {
+        self.is_home
+    }
+
+    /// How far the tower game's install is, on the machine that opened a tower world ([`crate::tower::Install`]).
+    pub fn install(&self) -> Option<crate::tower::Install> {
+        self.tower.as_ref().and_then(crate::tower::Installer::state)
+    }
+
     /// Whether its replica still imports: a joiner's world isn't in yet (B2).
     fn importing(&self) -> bool {
         self.sim.as_ref().is_some_and(SimThread::importing)
+    }
+
+    /// (E2) Whether a joiner's world, in already, has yet to reach the domain's present.
+    fn catching_up(&self) -> bool {
+        #[cfg(test)]
+        if self.port.is_some_and(behind_gate::held) {
+            return true;
+        }
+        self.sim.as_ref().is_some_and(SimThread::catching_up)
     }
 
     /// (B2) Become the present domain: the frame slot starts over at this world, its simulation shows itself to the
@@ -1175,7 +1293,7 @@ impl Running {
     fn arrive(&mut self, kept: &Kept) -> Result<(), String> {
         let sim = self.sim.as_ref().ok_or("it has no simulation")?;
         kept.slot.begin_world(WorldStart { display_delay: self.display_delay });
-        sim.present(kept.presentation(), TRAVEL_WAIT)?;
+        sim.present(kept.presentation(), ENTER_WAIT)?;
         self.present = true;
         self.install_services();
         if let (Some(attach), Some(end)) = (&kept.voice, &self.voice_end) {
@@ -1198,7 +1316,7 @@ impl Running {
     /// simulation didn't take the presentation.
     fn depart(&mut self, kept: &Kept) -> Result<(), String> {
         let sim = self.sim.as_ref().ok_or("it has no simulation")?;
-        sim.present(kept.away().presentation(), TRAVEL_WAIT)?;
+        sim.present(kept.away().presentation(), ENTER_WAIT)?;
         self.present = false;
         self.uninstall_services();
         if let Some(detach) = self.voice.take() {
@@ -1255,8 +1373,8 @@ impl Running {
     }
 
     /// Stops the session (design d3 section 2, M1), in the shutdown's order, each step bounded: pe-api's ports close
-    /// first, then the spawn worker and the Index's reader, MCP and its agent, the attester with any build in flight killed, then the graceful
-    /// leave when others share the world. `cut_short` (Cancel or Quit during the stop) ends the leave's wait at once.
+    /// first and any build in flight is killed, then the tower's installer, the spawn worker and the Index's reader, MCP
+    /// and its agent, the attester, then the graceful leave when others share the world. `cut_short` (Cancel or Quit during the stop) ends the leave's wait at once.
     /// The simulation thread's end stops pe-net (closing every connection and the socket) and pe-diverge's writer.
     pub fn stop(mut self, cut_short: &AtomicBool) -> StopReport {
         let mut report = StopReport::default();
@@ -1275,6 +1393,15 @@ impl Running {
         if let Some(p) = &self.ports {
             p.close();
         }
+        // The builds in flight are killed before anything that may be waiting for one is waited for.
+        let kill = || {
+            if let Some(b) = self.builder.take() {
+                b.cancel();
+            }
+        };
+        if !crate::tower::stop(self.tower.take(), kill, SPAWN_STOP) {
+            report.left_behind.push("pe-tower");
+        }
         if let Some(d) = self.my_domain.take() {
             crate::mydomain::uninstall_if(&d);
             d.finish();
@@ -1283,6 +1410,7 @@ impl Running {
             crate::cycles::uninstall_if(&p.queue);
         }
         if let Some(a) = self.access.take() {
+            a.end();
             crate::address::uninstall_access_if(&a);
         }
         if let Some(s) = self.spawner.take() {
@@ -1304,20 +1432,13 @@ impl Running {
                 report.left_behind.push("pe-archive");
             }
         }
-        if let Some(t) = self.tower.take()
-            && !t.stop(SPAWN_STOP)
-        {
-            report.left_behind.push("pe-tower");
-        }
-        if let Some(m) = self.mcp.take() {
+        let mcp = self.mcp.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(m) = mcp {
             match m.stop_within(MCP_STOP) {
                 Some(Ok(exited)) => crate::out!("mcp: stopped; the agent {exited:?}"),
                 Some(Err(e)) => crate::err!("mcp: {e}"),
                 None => report.left_behind.push("mcp"),
             }
-        }
-        if let Some(b) = self.builder.take() {
-            b.cancel();
         }
         if let Some(a) = self.attester.take()
             && !a.stop_within(ATTESTER_STOP)
@@ -1396,6 +1517,9 @@ pub enum Want {
     New,
     /// Leave this session for the built-ins sandbox (My Domain's Built-ins tab).
     Builtins,
+    /// Leave this session for a world that comes with the game, fresh ([`crate::shipped`]). In the home, only once it is
+    /// saved.
+    Shipped(Shipped),
     /// Leave this session and join the one this invite names.
     Join(Invite),
     /// Join the domain at this address (M2, `crate::address`): its status card is asked first, from the running session,
@@ -1417,9 +1541,14 @@ pub enum Want {
     Connect(crate::address::Target, Option<MemberKey>),
     /// Leave the connected domain with this id ([`Connected::id`]).
     Disconnect(u32),
-    /// (B2) Be present in the connected domain with this id, without joining again: the present domain becomes a
-    /// connected one. Refused while that domain still imports.
-    Travel(u32),
+    /// (B2, E2) Be present in the connected domain with this id, without joining again: the present domain becomes a
+    /// connected one. It waits until that domain is in and has reached its present, then the fog closes in, and only
+    /// then does this machine change domains. Cancel, or another want that changes the present domain, calls it off;
+    /// the domain stays connected.
+    Enter(u32),
+    /// (E2) Enter the domain at this address: [`Want::Connect`], then [`Want::Enter`] by itself. One this machine is
+    /// connected to already is entered as it is. A join that fails changes nothing here.
+    EnterAddress(crate::address::Target, Option<MemberKey>),
     /// (B6) The connect with this id joined: its thread left the session in the connect's slot for the manager.
     Joined(u32),
     /// (The slow member's jump) The player pressed "catch up": the present session takes the others' world now
@@ -1446,8 +1575,9 @@ pub enum Step {
     Joining { who: MemberKey, since: Instant, ready: bool },
     /// Starting a session of this machine's own.
     Opening { since: Instant },
-    /// Becoming present in the connected domain named `to` ([`Want::Travel`]).
-    Travelling { to: String, since: Instant },
+    /// Becoming present in the connected domain named `to` ([`Want::Enter`]): the fog closes in while `closing`, when
+    /// Cancel is offered; then the domains change.
+    Entering { to: String, since: Instant, closing: bool },
 }
 
 impl Step {
@@ -1468,7 +1598,7 @@ impl Step {
                 secs(since)
             ),
             Step::Opening { since } => format!("Starting a session of your own… {} s", secs(since)),
-            Step::Travelling { to, since } => format!("Travelling to {to}… {} s", secs(since)),
+            Step::Entering { to, since, .. } => format!("Entering {to}… {} s", secs(since)),
         }
     }
 }
@@ -1477,6 +1607,10 @@ impl Step {
 /// the player dismisses it (D3).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct View {
+    /// The running local starter, if any. A visitor cannot start it over for someone else.
+    pub shipped: Option<Shipped>,
+    /// Current display name, replaced alongside the role on arrival.
+    pub label: String,
     pub role: Option<Role>,
     pub step: Option<Step>,
     pub failure: Option<String>,
@@ -1491,6 +1625,9 @@ pub struct View {
     /// (Q10) How far behind this machine runs the present domain, in whole seconds, while the indicator's rule shows it
     /// (the Sessions page's row: "4 s behind").
     pub behind_s: Option<u32>,
+    /// How far the present domain's tower game is from working buttons, on the machine that opened it; `None` in any
+    /// other world, and for a joiner.
+    pub install: Option<crate::tower::Install>,
     /// (B7) The present domain's line, if networked: a Sessions page row whose card names it is where the player is.
     pub line: Option<LineId>,
 }
@@ -1509,6 +1646,8 @@ fn connect_refusal(connected: usize) -> Option<String> {
 /// A domain this machine is connected to in the background, as the menu shows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Connected {
+    /// The installed home can stay connected while visiting another domain.
+    pub home: bool,
     /// Names it for [`Want::Disconnect`]: the session's ordinal, never reused in a run.
     pub id: u32,
     /// The domain's name as players see it.
@@ -1518,6 +1657,8 @@ pub struct Connected {
     pub ready: bool,
     /// (B6) Its join still runs, in the background: Disconnect cancels it.
     pub joining: bool,
+    /// (E2) This machine enters it as soon as it is ready.
+    pub entering: bool,
     /// (Q10) How far behind this machine runs it, as [`View::behind_s`].
     pub behind_s: Option<u32>,
     /// The port its session listens on (B5: a port of the OS's choice).
@@ -1618,6 +1759,8 @@ impl Manager {
     pub fn spawn(spec: Spec, kept: Kept, first: Running) -> std::io::Result<Manager> {
         let (tx, rx) = std::sync::mpsc::channel();
         let view = Arc::new(Mutex::new(View {
+            label: first.label.clone(),
+            shipped: first.shipped,
             role: Some(first.role.clone()),
             line: first.line,
             failure: first.home_refused.map(String::from),
@@ -1674,7 +1817,22 @@ fn current_invite(c: &CurrentInvite) -> Option<crate::join::Published> {
 }
 
 fn set_view(view: &Mutex<View>, f: impl FnOnce(&mut View)) {
-    f(&mut view.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut v = view.lock().unwrap_or_else(|e| e.into_inner());
+    f(&mut v);
+    // Whoever reads the view between two changes sees this one: with no step under way, the present domain is never
+    // among the connected ones too (tier 2 run 51041356067).
+    #[cfg(test)]
+    if v.step.is_none() && v.role.is_some() && v.line.is_some() {
+        assert!(v.connected.iter().all(|c| c.line != v.line), "shown as present and as connected at once: {v:?}");
+    }
+}
+
+/// The menu shows `r` as the present domain, and no longer among the connected ones, in one change.
+fn show_present(v: &mut View, r: &Running) {
+    (v.role, v.line) = (Some(r.role.clone()), r.line);
+    v.label.clone_from(&r.label);
+    v.shipped = r.shipped;
+    v.connected.retain(|c| c.id != r.ordinal);
 }
 
 /// The manager's loop: one want at a time, until Quit. A Quit is sticky (`quitting`): whatever is under way when it
@@ -1698,6 +1856,10 @@ fn manage(
     let mut away: Vec<(u32, Running)> = Vec::new();
     // (B6) The connects whose join still runs, each on a thread of its own.
     let mut joins: Vec<Pending> = Vec::new();
+    // (E1) The domains being left in the background.
+    let mut leaves = Leaves::default();
+    // (E2) The Enter under way: one at a time, the last one asked for.
+    let mut entering: Option<Entering> = None;
     // (B6) Wants a redial's wait set aside (a connect's or a session's end): handled once the redial went.
     let mut later: std::collections::VecDeque<Want> = std::collections::VecDeque::new();
     // How often a join by address has dialled again ([`dial_again_by_address`]); the want to handle next without
@@ -1711,7 +1873,12 @@ fn manage(
     loop {
         // (Q10) How far behind each domain runs, every pass: after whatever the last want changed (a Travel's
         // present domain is no longer named as behind), and at least every BEHIND_POLL (@design-reviewer's L2).
-        show_away(view, kept, &away, &joins);
+        leaves.forget_ended();
+        // (E2) An Enter goes on between wants, so a Quit or a Cancel is answered while the fog closes.
+        if !quitting.load(Ordering::Acquire) {
+            enter_on(kept, view, cancel, &mut entering, &mut current, &mut away, &joins);
+        }
+        show_away(view, kept, &away, &joins, &entering);
         show_behind(view, kept, current.as_ref(), &away);
         let w = match pending.take().or_else(|| later.pop_front()) {
             Some(w) => w,
@@ -1719,7 +1886,12 @@ fn manage(
             // it says when that domain can be travelled to (B2). Decided by what was shown, not by the imports now: one
             // that ends between the refresh and this check is still shown (@neon-reviewer's Medium).
             // (Q10) Otherwise every BEHIND_POLL, for how far behind each domain runs.
-            None => match rx.recv_timeout(if shows_importing(view) { IMPORT_POLL } else { BEHIND_POLL }) {
+            None => match rx.recv_timeout(match &entering {
+                Some(e) if e.fog.is_some() => FOG_POLL,
+                Some(_) => IMPORT_POLL,
+                None if shows_importing(view) => IMPORT_POLL,
+                None => BEHIND_POLL,
+            }) {
                 Ok(w) => w,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
@@ -1737,6 +1909,7 @@ fn manage(
                 set_view(view, |v| v.failure = None);
             }
         }
+        let enters = matches!(w, Want::EnterAddress(..));
         let by_address = match &w {
             Want::JoinAddress(addr, pinned) => Some((addr.clone(), *pinned)),
             _ => None,
@@ -1747,12 +1920,13 @@ fn manage(
             Want::Join(invite) => {
                 last_join = invite.addrs.first().map(|a| (crate::address::Target::At(*a), Some(MemberKey(invite.key))))
             }
-            Want::New | Want::Builtins => last_join = None,
+            Want::New | Want::Builtins | Want::Shipped(_) => last_join = None,
             _ => {}
         }
         let next = match w {
-            // Nothing is under way between wants: a stray Cancel only clears the flag.
+            // Only an Enter is under way between wants, and it is called off; a stray Cancel only clears the flag.
             Want::Cancel => {
+                call_off(kept, view, &mut entering);
                 cancel.store(false, Ordering::Release);
                 continue;
             }
@@ -1765,6 +1939,17 @@ fn manage(
             Want::Quit => break,
             Want::New => Start::Open,
             Want::Builtins => Start::Builtins,
+            // The home closes for it, so it is saved first: if it can't be, the player stays there and is told why
+            // (@coordinator-opus). Its stop saves once more, with what changed since.
+            Want::Shipped(w) => {
+                if let Some(Err(why)) = current.as_ref().and_then(|r| r.home.as_ref()).map(|h| h.save_now("leaving")) {
+                    let line = format!("You're still in My Domain, because it couldn't be saved. {why}");
+                    crate::err!("pe-app: {} not opened: {why}", w.name());
+                    set_view(view, |v| v.failure = Some(line));
+                    continue;
+                }
+                Start::Shipped(w)
+            }
             Want::Join(invite) => Start::Join(invite),
             Want::JoinAddress(target, pinned) => {
                 let mine = current.as_ref().and_then(|r| r.me);
@@ -1774,7 +1959,7 @@ fn manage(
                     // Before anything stops: a domain this machine is in already isn't joined again (it would stop
                     // the present one, and the inviter then refuses a member it has).
                     Ok((invite, _, line))
-                        if let Some(why) = already_in(&invite, line, current.as_ref(), &away, &joins) =>
+                        if let Some(why) = already_in(&invite, line, current.as_ref(), &away, &joins, &leaves) =>
                     {
                         ended(format!("Couldn't join: {why}"));
                         continue;
@@ -1802,42 +1987,50 @@ fn manage(
                     Start::Open
                 }
             },
-            Want::Connect(target, pinned) => {
-                if let Some(why) = connect_refusal(away.len() + joins.len()) {
-                    set_view(view, |v| v.failure = Some(format!("Couldn't connect: {why}")));
+            Want::Connect(target, pinned) | Want::EnterAddress(target, pinned) => {
+                let what = if enters { "Couldn't enter" } else { "Couldn't connect" };
+                let refused = |why: &str| set_view(view, |v| v.failure = Some(format!("{what}: {why}")));
+                let full = connect_refusal(away.len() + joins.len());
+                // An Enter may name a domain that is connected already, which only its card tells.
+                if let Some(why) = full.as_ref().filter(|_| !enters) {
+                    refused(why);
                     continue;
                 }
                 let mine = current.as_ref().and_then(|r| r.me);
                 match resolve_target(&target, pinned, mine) {
                     // The card can take seconds to answer: a Quit meanwhile starts nothing more.
                     Ok(_) if quitting.load(Ordering::Acquire) => break,
-                    Ok((invite, _, line))
-                        if let Some(why) = already_in(&invite, line, current.as_ref(), &away, &joins) =>
-                    {
-                        set_view(view, |v| v.failure = Some(format!("Couldn't connect: {why}")));
+                    Ok((invite, _, line)) if enters && let Some(id) = connected_as(&invite, line, &away, &joins) => {
+                        pending = Some(Want::Enter(id));
                     }
+                    Ok((invite, _, line))
+                        if let Some(why) = already_in(&invite, line, current.as_ref(), &away, &joins, &leaves) =>
+                    {
+                        refused(&why);
+                    }
+                    Ok(_) if let Some(why) = &full => refused(why),
                     Ok((invite, label, _)) => {
                         ordinal += 1;
-                        match start_connect(spec, kept, invite, label, (target.clone(), pinned), tx, cut, ordinal) {
-                            Ok(p) => joins.push(p),
-                            Err(e) => set_view(view, |v| v.failure = Some(format!("Couldn't connect: {e}"))),
+                        match start_connect(spec, kept, invite, label, (target.clone(), pinned), tx, ordinal) {
+                            Ok(p) => {
+                                joins.push(p);
+                                if enters {
+                                    pending = Some(Want::Enter(ordinal));
+                                }
+                            }
+                            Err(e) => refused(&e.to_string()),
                         }
-                        show_away(view, kept, &away, &joins);
+                        show_away(view, kept, &away, &joins, &entering);
                     }
-                    Err(Unreached::Own(why) | Unreached::Failed(why)) => {
-                        set_view(view, |v| v.failure = Some(format!("Couldn't connect: {why}")))
-                    }
+                    Err(Unreached::Own(why) | Unreached::Failed(why)) => refused(&why),
                 }
                 continue;
             }
             Want::Disconnect(id) if joins.iter().any(|p| p.id == id) => {
                 let i = joins.iter().position(|p| p.id == id).expect("just found");
                 let p = joins.remove(i);
-                show_away(view, kept, &away, &joins);
-                // A session its thread finished meanwhile is left here; else the thread stops what it makes.
-                if let Some(r) = p.cancel() {
-                    disconnect(r, cut);
-                }
+                show_away(view, kept, &away, &joins, &entering);
+                leaves.cancel(p, false);
                 continue;
             }
             Want::Joined(id) => {
@@ -1846,72 +2039,41 @@ fn manage(
                     if let Some(r) = p.take() {
                         away.push((id, r));
                     }
-                    show_away(view, kept, &away, &joins);
+                    show_away(view, kept, &away, &joins, &entering);
                 }
                 continue;
             }
             Want::Disconnect(id) => {
                 if let Some(i) = away.iter().position(|(n, _)| *n == id) {
                     let (_, r) = away.remove(i);
-                    show_away(view, kept, &away, &joins);
-                    // Its leave goes out in full, as the run's final one does: only a second Quit (`cut`) ends the
-                    // wait early.
-                    disconnect(r, cut);
+                    show_away(view, kept, &away, &joins, &entering);
+                    // Its leave goes out in full, as the run's final one does: only a second Quit (`cut`), or this
+                    // home opened again meanwhile, ends the wait early.
+                    leaves.start(r, false);
                 }
                 continue;
             }
-            Want::Travel(id) if let Some(p) = joins.iter().find(|p| p.id == id) => {
-                let label = p.label.clone();
-                set_view(view, |v| v.failure = Some(format!("Couldn't travel: {label} is still joining")));
-                continue;
-            }
-            Want::Travel(id) => {
-                let Some(i) = away.iter().position(|(n, _)| *n == id) else {
-                    set_view(view, |v| v.failure = Some("Couldn't travel: that domain isn't connected".into()));
-                    continue;
-                };
-                if away[i].1.importing() {
-                    let label = away[i].1.label.clone();
-                    set_view(view, |v| v.failure = Some(format!("Couldn't travel: {label} is still joining")));
-                    continue;
+            // The one under way already goes on.
+            Want::Enter(id) if entering.as_ref().is_some_and(|e| e.id == id) => continue,
+            Want::Enter(id) => {
+                call_off(kept, view, &mut entering);
+                if joins.iter().any(|p| p.id == id) || away.iter().any(|(n, _)| *n == id) {
+                    entering = Some(Entering { id, seen_in: None, fog: None });
+                } else {
+                    set_view(view, |v| v.failure = Some("Couldn't enter: that domain isn't connected".into()));
                 }
-                let Some(mut here) = current.take() else {
-                    set_view(view, |v| v.failure = Some("Couldn't travel: no domain is present".into()));
-                    continue;
-                };
-                let (_, mut there) = away.remove(i);
-                let step = Step::Travelling { to: there.label.clone(), since: Instant::now() };
-                kept.status.set_override(Some(step.line(Instant::now())));
-                set_view(view, |v| v.step = Some(step));
-                match travel(kept, &mut here, &mut there) {
-                    Ok(()) => {
-                        let (role, line) = (there.role.clone(), there.line);
-                        away.push((here.ordinal, here));
-                        current = Some(there);
-                        set_view(view, |v| (v.role, v.line) = (Some(role), line));
-                    }
-                    Err(why) => {
-                        crate::err!("pe-app: couldn't travel to {}: {why}", there.label);
-                        set_view(view, |v| v.failure = Some(format!("Couldn't travel: {why}")));
-                        away.insert(i, (id, there));
-                        current = Some(here);
-                    }
-                }
-                kept.status.set_override(None);
-                set_view(view, |v| v.step = None);
-                show_away(view, kept, &away, &joins);
                 continue;
             }
             // A connect whose join failed says so.
             Want::Ended(id, _, why) if joins.iter().any(|p| p.id == id) => {
                 let i = joins.iter().position(|p| p.id == id).expect("just found");
                 let p = joins.remove(i);
-                show_away(view, kept, &away, &joins);
-                set_view(view, |v| v.failure = Some(format!("Couldn't connect: {why}")));
+                show_away(view, kept, &away, &joins, &entering);
+                let entered = entering.as_ref().is_some_and(|e| e.id == id);
+                let what = if entered { "Couldn't enter" } else { "Couldn't connect" };
+                set_view(view, |v| v.failure = Some(format!("{what}: {why}")));
                 // Cancelled, so a session its thread finishes after all is left, not handed over unasked.
-                if let Some(r) = p.cancel() {
-                    disconnect(r, &AtomicBool::new(true));
-                }
+                leaves.cancel(p, true);
                 continue;
             }
             // A connected domain's end disconnects it; one of a session that is gone already is nothing.
@@ -1919,13 +2081,15 @@ fn manage(
                 if let Some(i) = away.iter().position(|(n, _)| *n == id) {
                     let (_, r) = away.remove(i);
                     let label = r.label.clone();
-                    show_away(view, kept, &away, &joins);
+                    show_away(view, kept, &away, &joins, &entering);
                     set_view(view, |v| v.failure = Some(format!("Disconnected from {label}: {why}")));
-                    disconnect(r, &AtomicBool::new(true));
+                    leaves.start(r, true);
                 }
                 continue;
             }
         };
+        // The present domain changes otherwise: an Enter under way is called off, and its domain stays connected.
+        call_off(kept, view, &mut entering);
         // The flag isn't cleared here: a Cancel pressed since the Join (it is queued behind it) cuts the leave short
         // and cancels the join below. A stray Cancel clears it in its own turn above.
         // A Quit that came while this want was handled (past the check at the loop's top; an address probe can take
@@ -1954,7 +2118,8 @@ fn manage(
         ordinal += 1;
         // (One endpoint) Every session is on the machine's one socket, the new present one included.
         let by = by_address.is_some().then_some(redials);
-        let (now, retry) = swap_in(spec, kept, &next, by, view, cancel, quitting, tx, &mut ordinal, &mut away);
+        let (now, retry) =
+            swap_in(spec, kept, &next, by, view, cancel, quitting, tx, &mut ordinal, &mut away, &mut leaves);
         current = now;
         if let Some(r) = current.as_mut().filter(|r| matches!(r.role, Role::Joiner { .. })) {
             r.asked = last_join.clone();
@@ -2007,21 +2172,19 @@ fn manage(
             break;
         }
     }
+    call_off(kept, view, &mut entering);
     // The run's final leave reads `cut`, not the swap's `cancel`, which the Quit itself set: with `cancel` the leave was
     // cut short before it went out, so the others saw this member's link drop, and at n >= 3 lost their quorum.
     // Every connected domain leaves at the same time as the present one, each within its own bound, so a quit
-    // waits for the slowest leave, not their sum.
-    let leave = std::thread::scope(|scope| {
-        for p in joins.drain(..) {
-            if let Some(r) = p.cancel() {
-                scope.spawn(move || disconnect(r, cut));
-            }
-        }
-        for (_, r) in away.drain(..) {
-            scope.spawn(move || disconnect(r, cut));
-        }
-        current.take().and_then(|r| stop(r, kept, view, cut))
-    });
+    // waits for the slowest leave, not their sum; a leave that was under way already is waited for too.
+    for p in joins.drain(..) {
+        leaves.cancel(p, false);
+    }
+    for (_, r) in away.drain(..) {
+        leaves.start(r, false);
+    }
+    let leave = current.take().and_then(|r| stop(r, kept, view, cut));
+    leaves.finish(cut);
     set_view(view, |v| v.connected.clear());
     kept.away_worlds.lock().unwrap_or_else(|e| e.into_inner()).clear();
     kept.status.set_override(None);
@@ -2069,10 +2232,118 @@ fn resolve_target(
     }
 }
 
+/// (E2) How long an Enter waits for a domain whose world is in to reach its present. A machine that can't keep up with
+/// two domains at once may never get there while it runs both, so past this its player goes in anyway and sees it catch
+/// up (@engine-architect's Medium).
+const CATCH_UP_WAIT: Duration = Duration::from_secs(10);
+
+/// (E2) An Enter under way ([`Want::Enter`]).
+struct Entering {
+    /// The connected domain it goes to ([`Connected::id`]).
+    id: u32,
+    /// When that domain's world was first seen in: it has [`CATCH_UP_WAIT`] from then to reach its present.
+    seen_in: Option<Instant>,
+    /// The world the fog closes over ([`FrameSlot::world`]), once the domain is ready for this machine's player.
+    fog: Option<u64>,
+}
+
+/// (E2) Takes the Enter under way, if any, as far as it goes now, without waiting: the domain it goes to is waited for
+/// until its world is in and at its present, the latter for [`CATCH_UP_WAIT`] at most; then the fog closes in; and once it is shut, the domains change ([`enter`]).
+/// A domain that goes away meanwhile, by whatever want, ends it where it is.
+fn enter_on(
+    kept: &Kept,
+    view: &Mutex<View>,
+    cancel: &AtomicBool,
+    entering: &mut Option<Entering>,
+    current: &mut Option<Running>,
+    away: &mut Vec<(u32, Running)>,
+    joins: &[Pending],
+) {
+    let Some(e) = entering else { return };
+    let Some(i) = away.iter().position(|(n, _)| *n == e.id) else {
+        if !joins.iter().any(|p| p.id == e.id) {
+            call_off(kept, view, entering);
+        }
+        return;
+    };
+    let there = &away[i].1;
+    let failed = |why: &str| set_view(view, |v| v.failure = Some(format!("Couldn't enter: {why}")));
+    let Some(world) = e.fog else {
+        if there.importing() {
+            return;
+        }
+        let waited = e.seen_in.get_or_insert_with(Instant::now).elapsed();
+        if there.catching_up() && waited < CATCH_UP_WAIT {
+            if there.behind().cant_catch_up {
+                failed(&format!("{} fell too far behind: disconnect and connect again", there.label));
+                *entering = None;
+            }
+        } else if current.is_none() {
+            failed("no domain is present");
+            *entering = None;
+        } else {
+            let world = kept.slot.world();
+            kept.fog.close(world);
+            e.fog = Some(world);
+            let step = Step::Entering { to: there.label.clone(), since: Instant::now(), closing: true };
+            kept.status.set_override(Some(crate::player_name::dress(&step.line(Instant::now()))));
+            set_view(view, |v| v.step = Some(step));
+        }
+        return;
+    };
+    // A Cancel already pressed is in the queue: it is the next want.
+    if !kept.fog.shut(world) || cancel.load(Ordering::Acquire) {
+        return;
+    }
+    set_view(view, |v| {
+        if let Some(Step::Entering { closing, .. }) = &mut v.step {
+            *closing = false;
+        }
+    });
+    let (id, mut there) = away.remove(i);
+    let mut here = current.take().expect("present since the fog began to close: what ends it calls this off");
+    match enter(kept, &mut here, &mut there) {
+        Ok(()) => {
+            set_view(view, |v| show_present(v, &there));
+            away.push((here.ordinal, here));
+            *current = Some(there);
+            // The fog isn't opened: it stays shut over the old world's last picture, and the new world's reveal lifts it.
+        }
+        Err(why) => {
+            crate::err!("pe-app: couldn't enter {}: {why}", there.label);
+            failed(&why);
+            away.insert(i, (id, there));
+            *current = Some(here);
+            kept.fog.open();
+        }
+    }
+    *entering = None;
+    kept.status.set_override(None);
+    // The step ends last: who waits for its end reads the new list with it.
+    show_away(view, kept, away, joins, entering);
+    set_view(view, |v| v.step = None);
+}
+
+/// (E2) Ends the Enter under way, if any, where it is: the fog recedes, and the domain it went to stays connected.
+fn call_off(kept: &Kept, view: &Mutex<View>, entering: &mut Option<Entering>) {
+    if entering.take().is_some_and(|e| e.fog.is_some()) {
+        kept.fog.open();
+        kept.status.set_override(None);
+        set_view(view, |v| v.step = None);
+    }
+}
+
+/// (E2) The connected domain, or the connect still joining, that `invite`'s card names, as [`already_in`] tells it.
+fn connected_as(invite: &Invite, line: Option<[u8; 32]>, away: &[(u32, Running)], joins: &[Pending]) -> Option<u32> {
+    let card = Mark { line, pin: invite.pin };
+    let away = away.iter().find(|(_, r)| card.names(Mark::of(r))).map(|(id, _)| *id);
+    away.or_else(|| joins.iter().find(|p| card.names(Mark { line: None, pin: p.pin })).map(|p| p.id))
+}
+
 /// (B2) `here`, the present domain, departs and `there`, a connected one, arrives, in that order: the old
 /// simulation stops drawing into the process's frame slot before the slot starts over at the new world
 /// (@engine-architect's read). If `there` can't arrive, `here` arrives again: nothing changed.
-fn travel(kept: &Kept, here: &mut Running, there: &mut Running) -> Result<(), String> {
+fn enter(kept: &Kept, here: &mut Running, there: &mut Running) -> Result<(), String> {
     here.depart(kept)?;
     if let Err(why) = there.arrive(kept) {
         if let Err(back) = here.arrive(kept) {
@@ -2095,15 +2366,13 @@ fn already_in(
     present: Option<&Running>,
     away: &[(u32, Running)],
     joins: &[Pending],
+    leaves: &Leaves,
 ) -> Option<String> {
-    let pin = |r: &Running| {
-        r.invite_now.as_ref().and_then(|s| s.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|p| p.pin_now))
-    };
-    let mark = |r: &Running| Mark { line: r.line.map(|l| l.0.0), pin: pin(r) };
-    let present = present.map(|r| (mark(r), r.label.as_str()));
-    let away: Vec<_> = away.iter().map(|(_, r)| (mark(r), r.label.as_str())).collect();
+    let present = present.map(|r| (Mark::of(r), r.label.as_str()));
+    let away: Vec<_> = away.iter().map(|(_, r)| (Mark::of(r), r.label.as_str())).collect();
     let joining: Vec<_> = joins.iter().map(|p| (Mark { line: None, pin: p.pin }, p.label.as_str())).collect();
-    in_already(Mark { line, pin: invite.pin }, present, &away, &joining)
+    let leaving: Vec<_> = leaves.under_way().map(|l| (l.mark, l.label.as_str())).collect();
+    in_already(Mark { line, pin: invite.pin }, present, &away, &joining, &leaving)
 }
 
 /// What [`already_in`] knows a domain by: its line, and its pin now.
@@ -2114,6 +2383,12 @@ struct Mark {
 }
 
 impl Mark {
+    /// The session `r`'s, now.
+    fn of(r: &Running) -> Mark {
+        let published = r.invite_now.as_ref().map(|s| s.lock().unwrap_or_else(|e| e.into_inner()));
+        Mark { line: r.line.map(|l| l.0.0), pin: published.and_then(|p| p.as_ref().and_then(|p| p.pin_now)) }
+    }
+
     /// Whether the card's mark `self` names the session marked `s`: the same line, or the same pin.
     fn names(self, s: Mark) -> bool {
         self.line.is_some_and(|l| s.line == Some(l)) || self.pin.is_some_and(|p| s.pin == Some(p))
@@ -2126,14 +2401,19 @@ fn in_already(
     present: Option<(Mark, &str)>,
     away: &[(Mark, &str)],
     joining: &[(Mark, &str)],
+    leaving: &[(Mark, &str)],
 ) -> Option<String> {
     if let Some((_, label)) = present.filter(|(m, _)| card.names(*m)) {
         return Some(format!("you're in {label} already"));
     }
     if let Some((_, label)) = away.iter().find(|(m, _)| card.names(*m)) {
-        return Some(format!("you're connected to {label} already: travel there"));
+        return Some(format!("you're connected to {label} already: enter it from here"));
     }
-    joining.iter().find(|(m, _)| card.names(*m)).map(|(_, label)| format!("you're connecting to {label} already"))
+    if let Some((_, label)) = joining.iter().find(|(m, _)| card.names(*m)) {
+        return Some(format!("you're connecting to {label} already"));
+    }
+    (leaving.iter().find(|(m, _)| card.names(*m)))
+        .map(|(_, label)| format!("you're still leaving {label}: try again in a moment"))
 }
 
 /// Whether the menu shows a connected domain as still importing.
@@ -2142,7 +2422,8 @@ fn shows_importing(view: &Mutex<View>) -> bool {
 }
 
 /// The menu's list of connected domains, from `away`, then the connects still joining.
-fn show_away(view: &Mutex<View>, kept: &Kept, away: &[(u32, Running)], joins: &[Pending]) {
+fn show_away(view: &Mutex<View>, kept: &Kept, away: &[(u32, Running)], joins: &[Pending], entering: &Option<Entering>) {
+    let entered = |id: u32| entering.as_ref().is_some_and(|e| e.id == id);
     // (T1) My Domain's page reads the connected domains' worlds.
     let worlds = (away.iter())
         .filter_map(|(id, r)| {
@@ -2154,11 +2435,13 @@ fn show_away(view: &Mutex<View>, kept: &Kept, away: &[(u32, Running)], joins: &[
         .collect();
     *kept.away_worlds.lock().unwrap_or_else(|e| e.into_inner()) = worlds;
     let joining = joins.iter().map(|p| Connected {
+        home: false,
         id: p.id,
         label: p.label.clone(),
         role: p.role.clone(),
         ready: false,
         joining: true,
+        entering: entered(p.id),
         behind_s: None,
         port: None,
         line: None,
@@ -2166,11 +2449,13 @@ fn show_away(view: &Mutex<View>, kept: &Kept, away: &[(u32, Running)], joins: &[
     let list = away
         .iter()
         .map(|(id, r)| Connected {
+            home: r.my_domain.as_ref().is_some_and(|s| s.is_home()),
             id: *id,
             label: r.label.clone(),
             role: r.role.clone(),
             ready: !r.importing(),
             joining: false,
+            entering: entered(*id),
             behind_s: behind_s(r.behind()),
             port: r.port,
             line: r.line,
@@ -2209,12 +2494,38 @@ fn away_note(away: &[(&str, sim::Behind)]) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
-/// (Q10) The present domain's figure into the view, and the note on the connected ones where the present domain's
-/// status line reads it.
+/// The tower game's install where the player looks, the lobby included, with the menu closed: the world's status line
+/// while it prepares, and for a while once it failed. A failure also stays in the menu until the player dismisses it.
+fn tell_install(status: &pe_render::notices::StatusLine, view: &Mutex<View>, now: Option<&crate::tower::Install>) {
+    use crate::tower::Install;
+    // It has a place of its own, so it hides no other line and none ends it (@design-reviewer). Ready, or the player is in
+    // another world: it goes.
+    status.set_beside(now.filter(|i| matches!(i, Install::Preparing)).and_then(Install::line));
+    if let Some(line) = now.filter(|i| matches!(i, Install::Failed(_))).and_then(Install::line) {
+        status.note(line.clone(), INSTALL_FAILED);
+        set_view(view, |v| v.failure = Some(line));
+    }
+}
+
+/// What the world says while the player is in a home that isn't being saved. The Inventory page has why.
+const HOME_UNSAVED: &str = "Changes here aren't being saved. The menu says why, under Inventory.";
+
+/// How long the world says that the tower game couldn't start.
+const INSTALL_FAILED: Duration = Duration::from_secs(20);
+
+/// (Q10) The present domain's figure and its tower game's install into the view, and the note on the connected ones
+/// where the present domain's status line reads it.
 fn show_behind(view: &Mutex<View>, kept: &Kept, current: Option<&Running>, away: &[(u32, Running)]) {
     let present = current.and_then(|r| behind_s(r.behind()));
     if view.lock().unwrap_or_else(|e| e.into_inner()).behind_s != present {
         set_view(view, |v| v.behind_s = present);
+    }
+    // It lasts as long as it is true, the menu open or closed.
+    kept.status.set_warning("home unsaved", current.is_some_and(Running::unsaved).then_some(HOME_UNSAVED));
+    let install = current.and_then(Running::install);
+    if view.lock().unwrap_or_else(|e| e.into_inner()).install != install {
+        tell_install(&kept.status, view, install.as_ref());
+        set_view(view, |v| v.install = install);
     }
     let note = away_note(&away.iter().map(|(_, r)| (r.label.as_str(), r.behind())).collect::<Vec<_>>());
     let mut notes = kept.away_notes.lock().unwrap_or_else(|e| e.into_inner());
@@ -2234,21 +2545,15 @@ struct Pending {
     pin: Option<pe_net_crypto::identity::Pin>,
     /// The join's own cancel ([`start_with`]'s).
     cancel: Arc<AtomicBool>,
+    /// The leave its thread makes of a session it finished after a cancel ([`Leaves::cancel`]).
+    leave: LeaveFlags,
+    thread: std::thread::JoinHandle<()>,
     /// Cancelled, and the session the thread made if it finished first. The thread and the manager take it under its
     /// lock, so a cancel and a finished join never cross: one of them stops the session.
     slot: Arc<Mutex<(bool, Option<Running>)>>,
 }
 
 impl Pending {
-    /// Cancel it: its join stops where it is, and the thread stops whatever session it makes from now on. A session
-    /// it finished already is handed back, for the caller to leave.
-    fn cancel(self) -> Option<Running> {
-        self.cancel.store(true, Ordering::Release);
-        let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
-        slot.0 = true;
-        slot.1.take()
-    }
-
     /// The session its thread made ([`Want::Joined`]).
     fn take(self) -> Option<Running> {
         self.slot.lock().unwrap_or_else(|e| e.into_inner()).1.take()
@@ -2265,7 +2570,6 @@ fn start_connect(
     label: String,
     asked: (crate::address::Target, Option<MemberKey>),
     tx: &Sender<Want>,
-    cut: &Arc<AtomicBool>,
     id: u32,
 ) -> std::io::Result<Pending> {
     // The test fault is the first session's alone (app.md 4.1, D5): no replica after it takes it.
@@ -2277,19 +2581,22 @@ fn start_connect(
     let cancel = Arc::new(AtomicBool::new(false));
     // A session the thread finishes after a cancel leaves as the manager's would: in full, unless the run's final
     // leave was cut short (a second Quit) (@neon-reviewer).
-    let cut = cut.clone();
+    let leave = LeaveFlags::default();
+    let flags = leave.clone();
     let slot = Arc::new(Mutex::new((false, None)));
     let (spec, kept, tx, c, sl, name) =
         (spec.clone(), kept.clone(), tx.clone(), cancel.clone(), slot.clone(), label.clone());
-    std::thread::Builder::new().name("pe-connect".into()).stack_size(SESSION_STACK).spawn(move || {
+    let thread = std::thread::Builder::new().name("pe-connect".into()).stack_size(SESSION_STACK).spawn(move || {
         match connect(&spec, &kept, invite, &c, &tx, id) {
             Ok(mut r) => {
                 r.label = name;
                 r.asked = Some(asked);
                 let mut s = sl.lock().unwrap_or_else(|e| e.into_inner());
                 if s.0 {
+                    // Said under the slot's lock: a Quit that cancelled this waits for the leave from here on.
+                    flags.begun.store(true, Ordering::Release);
                     drop(s);
-                    disconnect(r, &cut);
+                    disconnect(r, &flags.cut);
                 } else {
                     s.1 = Some(r);
                     drop(s);
@@ -2302,7 +2609,7 @@ fn start_connect(
             }
         }
     })?;
-    Ok(Pending { id, label, role, pin, cancel, slot })
+    Ok(Pending { id, label, role, pin, cancel, leave, thread, slot })
 }
 
 /// (B1) Joins `invite`'s domain in the background as session `id`: it runs beside the present one with
@@ -2340,9 +2647,128 @@ fn connect(
     start_with(&spec.away(), &kept.away(), &Start::Join(invite), cancel, id, Some(ends), &mut ready)
 }
 
+/// (E1) The domains being left in the background, each on a thread of its own (`pe-leave`): a leave waits for the others
+/// there to confirm it, up to [`crate::leave::MAX_WAIT`] over a dead link, and the manager answers everything else
+/// meanwhile. Three rules go with that (@neon-reviewer): the home still being left is waited for before it opens again
+/// ([`Leaves::home_left`]), the run's end waits for every leave ([`Leaves::finish`]), and a domain still being left isn't
+/// joined again ([`already_in`]).
+#[derive(Default)]
+struct Leaves(Vec<Leaving>);
+
+/// One domain being left.
+struct Leaving {
+    label: String,
+    mark: Mark,
+    is_home: bool,
+    flags: LeaveFlags,
+    thread: std::thread::JoinHandle<()>,
+}
+
+/// What a leave's thread and the manager share.
+#[derive(Clone, Default)]
+struct LeaveFlags {
+    /// Ends the leave's wait at once.
+    cut: Arc<AtomicBool>,
+    /// A session is being left: not yet for a cancelled connect, which may never make one.
+    begun: Arc<AtomicBool>,
+}
+
+impl Leaving {
+    fn under_way(&self) -> bool {
+        self.flags.begun.load(Ordering::Acquire) && !self.thread.is_finished()
+    }
+}
+
+impl Leaves {
+    /// Leave `r`; `cut`, without waiting for anyone to confirm it.
+    fn start(&mut self, r: Running, cut: bool) {
+        let flags = LeaveFlags { cut: Arc::new(AtomicBool::new(cut)), begun: Arc::new(AtomicBool::new(true)) };
+        let (label, mark, is_home) = (r.label.clone(), Mark::of(&r), r.is_home);
+        // In a slot, so a thread that doesn't start leaves the session here to leave.
+        let slot = Arc::new(Mutex::new(Some(r)));
+        let take = |s: &Mutex<Option<Running>>| s.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let (theirs, f) = (slot.clone(), flags.clone());
+        let spawned = std::thread::Builder::new().name("pe-leave".into()).stack_size(SESSION_STACK).spawn(move || {
+            if let Some(r) = take(&theirs) {
+                disconnect(r, &f.cut);
+            }
+        });
+        match spawned {
+            Ok(thread) => self.0.push(Leaving { label, mark, is_home, flags, thread }),
+            Err(e) => {
+                crate::err!("pe-app: no thread to leave {label} on ({e}): leaving it here");
+                if let Some(r) = take(&slot) {
+                    disconnect(r, &flags.cut);
+                }
+            }
+        }
+    }
+
+    /// Cancel the connect `p`: its join stops where it is. A session it finished already is left here, one it finishes
+    /// after all on its own thread; `cut` as in [`Leaves::start`].
+    fn cancel(&mut self, p: Pending, cut: bool) {
+        p.cancel.store(true, Ordering::Release);
+        p.leave.cut.store(cut, Ordering::Release);
+        let made = {
+            let mut slot = p.slot.lock().unwrap_or_else(|e| e.into_inner());
+            slot.0 = true;
+            slot.1.take()
+        };
+        match made {
+            Some(r) => self.start(r, cut),
+            None => {
+                let mark = Mark { line: None, pin: p.pin };
+                self.0.push(Leaving { label: p.label, mark, is_home: false, flags: p.leave, thread: p.thread });
+            }
+        }
+    }
+
+    fn under_way(&self) -> impl Iterator<Item = &Leaving> {
+        self.0.iter().filter(|l| l.under_way())
+    }
+
+    fn forget_ended(&mut self) {
+        self.0.retain(|l| !l.thread.is_finished());
+    }
+
+    /// Wait until the home isn't being left any more, so it can open again: until then its lock would refuse the new
+    /// one's saver, and what the player did there would be lost. Past [`HOME_LEAVE_WAIT`] the leave is cut short: its
+    /// last save is made and its lock let go either way, but the others may read that it "left before the session could
+    /// confirm it". `false` if the run is ending (`quitting`), so nothing opens.
+    fn home_left(&mut self, quitting: &AtomicBool) -> bool {
+        let since = Instant::now();
+        while let Some(l) = self.under_way().find(|l| l.is_home) {
+            if quitting.load(Ordering::Acquire) {
+                return false;
+            }
+            if since.elapsed() >= HOME_LEAVE_WAIT {
+                l.flags.cut.store(true, Ordering::Release);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        true
+    }
+
+    /// The run's end: wait for every leave under way, each within its own bound; `cut` (a second Quit) ends their waits.
+    /// A cancelled connect that has made no session has nothing to leave, and isn't waited for.
+    fn finish(self, cut: &AtomicBool) {
+        while self.under_way().next().is_some() {
+            if cut.load(Ordering::Acquire) {
+                self.0.iter().for_each(|l| l.flags.cut.store(true, Ordering::Release));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
 /// Leaves a connected domain: its leave, as a session change's (`cut_short` ends the wait), and every thread it ran.
-/// The present domain and the menu's step are untouched.
+/// The present domain and the menu's step are untouched. On a thread of its own ([`Leaves::start`]).
 fn disconnect(r: Running, cut_short: &AtomicBool) {
+    // A test's hold of this leave, as over a link that is slow or dead.
+    #[cfg(test)]
+    if let Some(hold) = r.me.and_then(|me| leave_gate::take(me, r.is_home)) {
+        hold(cut_short);
+    }
     let label = r.label.clone();
     let report = r.stop(cut_short);
     if !report.left_behind.is_empty() {
@@ -2354,7 +2780,7 @@ fn disconnect(r: Running, cut_short: &AtomicBool) {
 fn stop(r: Running, kept: &Kept, view: &Mutex<View>, cancel: &AtomicBool) -> Option<sim::LeaveOutcome> {
     let bound = r.networked.then_some(crate::leave::MAX_WAIT);
     let step = Step::Leaving { since: Instant::now(), bound };
-    kept.status.set_override(Some(step.line(Instant::now())));
+    kept.status.set_override(Some(crate::player_name::dress(&step.line(Instant::now()))));
     set_view(view, |v| v.step = Some(step));
     *kept.replies.lock().unwrap_or_else(|e| e.into_inner()) = None;
     let report = r.stop(cancel);
@@ -2374,7 +2800,7 @@ fn stop(r: Running, kept: &Kept, view: &Mutex<View>, cancel: &AtomicBool) -> Opt
 fn back_home(kept: &Kept, view: &Mutex<View>, away: &mut Vec<(u32, Running)>) -> Option<Running> {
     let i = away.iter().position(|(_, r)| r.is_home)?;
     let (_, mut home) = away.remove(i);
-    let step = Step::Travelling { to: home.label.clone(), since: Instant::now() };
+    let step = Step::Entering { to: home.label.clone(), since: Instant::now(), closing: false };
     kept.status.set_override(Some(step.line(Instant::now())));
     set_view(view, |v| v.step = Some(step));
     match home.arrive(kept) {
@@ -2416,16 +2842,19 @@ fn swap_in(
     tx: &Sender<Want>,
     ordinal: &mut u32,
     away: &mut Vec<(u32, Running)>,
+    leaves: &mut Leaves,
 ) -> (Option<Running>, Option<Retry>) {
     let first_step = || match next {
         Start::Join(i) => Step::Joining { who: MemberKey(i.key), since: Instant::now(), ready: false },
         _ => Step::Opening { since: Instant::now() },
     };
     let step = first_step();
-    kept.status.set_override(Some(step.line(Instant::now())));
+    kept.status.set_override(Some(crate::player_name::dress(&step.line(Instant::now()))));
     set_view(view, |v| {
         v.step = Some(step);
         v.role = None;
+        v.label.clear();
+        v.shipped = None;
     });
     // This session's id is its ordinal: its ends name it, whichever domain is present when they come.
     let id = *ordinal;
@@ -2450,26 +2879,32 @@ fn swap_in(
         }
         if let Some(Step::Joining { ready, .. }) = &mut v.step {
             *ready = true;
-            kept.status.set_override(Some(v.step.as_ref().map(|s| s.line(Instant::now())).unwrap_or_default()));
+            kept.status.set_override(Some(
+                v.step.as_ref().map(|s| crate::player_name::dress(&s.line(Instant::now()))).unwrap_or_default(),
+            ));
         }
         true
     };
     let ends = Ends { join_failed: on_failed, removed: on_removed };
     let started = match next {
         Start::Open if let Some(r) = back_home(kept, view, away) => Ok(r),
+        Start::Open if !leaves.home_left(quitting) => Err(Failed("the run is ending".into())),
         _ => start_with(spec, kept, next, cancel, *ordinal, Some(ends), &mut ready),
     };
     let mut retry = None;
     let running = match (started, next) {
         (Ok(r), _) => Some(r),
-        (Err(e), Start::Join(_)) if quitting.load(Ordering::Acquire) => {
+        (Err(e), Start::Join(_) | Start::Open) if quitting.load(Ordering::Acquire) => {
             crate::out!("pe-app: {e}; quitting");
             None
         }
-        (Err(e), Start::Join(_) | Start::Builtins) => {
+        (Err(e), Start::Join(_) | Start::Builtins | Start::Shipped(_)) => {
             crate::err!("pe-app: {e}; starting a session of your own");
-            let what = if matches!(next, Start::Builtins) { "Built-ins didn't open" } else { "Couldn't join" };
-            let why = format!("{what}: {e}");
+            let why = match next {
+                Start::Builtins => format!("Built-ins didn't open: {e}"),
+                Start::Shipped(w) => format!("{} didn't open: {e}", w.name()),
+                _ => format!("Couldn't join: {e}"),
+            };
             match redials.and_then(|r| dial_again_by_address(Some(&why), r)) {
                 Some((wait, redials)) => {
                     retry = Some(Retry { why, wait, redials });
@@ -2481,6 +2916,7 @@ fn swap_in(
             cancel.store(false, Ordering::Release);
             let own = match back_home(kept, view, away) {
                 Some(r) => Ok(r),
+                None if !leaves.home_left(quitting) => Err(Failed("the run is ending".into())),
                 None => start(spec, kept, &Start::Open, cancel, *ordinal),
             };
             match own {
@@ -2503,8 +2939,11 @@ fn swap_in(
     set_view(view, |v| {
         // Going back to the home in the background showed a step of its own.
         v.step = retry.as_ref().map(|_| first_step());
-        v.role = running.as_ref().map(|r| r.role.clone());
-        v.line = running.as_ref().and_then(|r| r.line);
+        match &running {
+            // Its home may have come back from the background ([`back_home`]).
+            Some(r) => show_present(v, r),
+            None => (v.role, v.line) = (None, None),
+        }
         // Why a join failed, if one just did or may yet, comes first; My Domain's page says this too.
         if v.failure.is_none() && retry.is_none() {
             v.failure = running.as_ref().and_then(|r| r.home_refused).map(String::from);
@@ -2556,6 +2995,42 @@ pub(crate) mod ready_gate {
 
     pub(crate) fn take(port: u16) -> Option<Gate> {
         GATES.lock().unwrap_or_else(|e| e.into_inner()).remove(&port)
+    }
+}
+
+/// Tests' holds of a leave before it starts, by the machine's key and whether it is its home: one at a time, each used
+/// once. The hold gets the leave's `cut_short`.
+#[cfg(test)]
+mod leave_gate {
+    use pe_seams::MemberKey;
+    use std::sync::{Mutex, atomic::AtomicBool};
+
+    type Hold = Box<dyn FnOnce(&AtomicBool) + Send>;
+    static HOLDS: Mutex<Vec<((MemberKey, bool), Hold)>> = Mutex::new(Vec::new());
+
+    pub fn set(me: MemberKey, home: bool, hold: Hold) {
+        HOLDS.lock().unwrap_or_else(|e| e.into_inner()).push(((me, home), hold));
+    }
+
+    pub fn take(me: MemberKey, home: bool) -> Option<Hold> {
+        let mut h = HOLDS.lock().unwrap_or_else(|e| e.into_inner());
+        h.iter().position(|(k, _)| *k == (me, home)).map(|i| h.remove(i).1)
+    }
+}
+
+/// Tests' machines, by port, whose connected domains never reach their present.
+#[cfg(test)]
+mod behind_gate {
+    use std::sync::Mutex;
+
+    static HELD: Mutex<Vec<u16>> = Mutex::new(Vec::new());
+
+    pub fn hold(port: u16) {
+        HELD.lock().unwrap_or_else(|e| e.into_inner()).push(port);
+    }
+
+    pub fn held(port: u16) -> bool {
+        HELD.lock().unwrap_or_else(|e| e.into_inner()).contains(&port)
     }
 }
 
@@ -2617,7 +3092,7 @@ mod tests {
     /// A player's session at `port`: `seed` is its key ([seed; 32]) and names its folder, which every test in this
     /// process shares. So each test's seeds are its own, and none is a seed or fixed key another pe-app test uses
     /// (7, 21-25, 42, 51 in vr.rs, 72, 74; this file's background-connect rows take 63-69, 75-79,
-    /// 200-218, the browse rows' 221-224, the Private rows' 230-232, and the present port's 70-71 and 86-89): two tests running
+    /// 200-218, the browse rows' 221-224, a slow Enter's 225-226, the Private rows' 230-232, the Enter rows' 235-240, and the present port's 70-71 and 86-89): two tests running
     /// at once with one seed would share a key, a folder of
     /// saved domains, and the key-indexed test switches (`net::BLIND`, `net::LATE_WELCOME`, `sim::REFUSE_IMAGE`) (S3).
     fn spec(seed: u8, port: u16) -> Spec {
@@ -2628,10 +3103,12 @@ mod tests {
             identity: dir.join("identity.seed"),
             seed: [seed; 32],
             preset: pe_world::preset::Preset::BallPit { balls: 8 },
+            safe: false,
             display_delay: Duration::ZERO,
             input_delay: 0,
             check_replay: false,
             mcp: None,
+            agents: Default::default(),
         }
     }
 
@@ -2645,6 +3122,7 @@ mod tests {
             moves,
             display_lead: Arc::new(crate::shown::DisplayLead::default()),
             status: Arc::new(StatusLine::default()),
+            fog: Default::default(),
             captures: None,
             quit: Quit::new(),
             replies: Arc::new(Mutex::new(None)),
@@ -2790,6 +3268,135 @@ mod tests {
         let _ = std::fs::remove_dir_all(store.dir());
     }
 
+    /// Moves the home's arrival marker through its own pe-api, as My Domain's map moves a thing, so there is something
+    /// to save. `false` if it never went in.
+    fn move_the_marker(kept: &Kept, to: [f64; 2]) -> bool {
+        use pe_seams::world_api::ApplyOpts;
+        let world = kept.world.lock().unwrap_or_else(|e| e.into_inner()).clone().expect("the home's pe-api");
+        let shared = kept.api.lock().unwrap_or_else(|e| e.into_inner()).clone().expect("its state");
+        let me = shared.me().expect("this member");
+        let snap = shared.wait_newer(0, Duration::ZERO).1;
+        let marker = (snap.content_roots(&[]).into_iter())
+            .find(|&id| snap.name(id).as_deref() == Some(pe_world::preset::ARRIVAL))
+            .expect("the home's arrival marker");
+        let tx = crate::mydomain::move_tx(marker, to, crate::mydomain::ground_of(&snap));
+        until(Duration::from_secs(30), || {
+            let o = world.apply(&crate::spawn::person(me), tx.clone(), &ApplyOpts::default());
+            o.is_ok_and(|o| o.refusal.is_none())
+        })
+    }
+
+    /// (The user, 2026-12-22) From the home, the menu opens each world that comes with the game as a domain of this
+    /// machine's own: its own world and name, not the home, never saved, and fresh each time (a new line). The home is
+    /// saved with its last change before it closes, and New goes back to it. Red with the world built from the spec's
+    /// preset (the home again).
+    #[test]
+    fn a_shipped_world_opens_from_the_home_which_is_saved_and_comes_back() {
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let mut spec = spec(252, free_port());
+        spec.preset = pe_world::preset::Preset::Home;
+        let store = crate::home::Store::beside(&spec.identity);
+        let _ = std::fs::remove_dir_all(store.dir());
+        let kept = kept();
+        for (n, w) in Shipped::ALL.into_iter().enumerate() {
+            let s = start(&spec, &kept, &Start::Shipped(w), &AtomicBool::new(false), 10 + n as u32).expect("it opens");
+            assert_eq!(s.label, w.name());
+            assert!(s.home.is_none() && !s.is_home, "no home: nothing is saved, and no visit's end comes back to it");
+            let snap = s.ports.as_ref().expect("its ports").shared.wait_newer(0, Duration::ZERO).1;
+            let root = match w {
+                Shipped::TestCourse => pe_world::preset::plane_names::ROOT,
+                Shipped::TowerGame => pe_world::preset::tower::names::ROOT,
+            };
+            assert!(snap.roots().into_iter().any(|r| snap.name(r).as_deref() == Some(root)), "{w:?}: its own world");
+            s.stop(&AtomicBool::new(false));
+        }
+        assert!(!store.dir().join(crate::home::CONTENT).exists(), "the home's files weren't touched");
+        let first = start(&spec, &kept, &Start::Open, &AtomicBool::new(false), 1).expect("the home");
+        let saved = || std::fs::read(store.dir().join(crate::home::CONTENT)).expect("the saved home");
+        let before = saved();
+        let m = Manager::spawn(spec, kept.clone(), first).expect("the manager");
+        let ask = m.asker();
+        assert!(move_the_marker(&kept, [2.0, 3.0]), "a change to save");
+        let mut lines = vec![ask.view().line.expect("the home's line")];
+        for _ in 0..2 {
+            assert!(ask.ask(Want::Shipped(Shipped::TestCourse)));
+            let there = until(LIVENESS, || {
+                let v = ask.view();
+                v.step.is_none() && v.line.is_some_and(|l| !lines.contains(&l))
+            });
+            assert!(there, "{:?}", ask.view());
+            assert_eq!(ask.view().failure, None);
+            lines.push(ask.view().line.unwrap());
+        }
+        assert_ne!(saved(), before, "the home was saved with its last change");
+        assert!(store.try_lock().unwrap().is_some(), "the home is closed: its lock is free");
+        assert!(ask.ask(Want::New));
+        assert!(until(LIVENESS, || ask.view().step.is_none() && store.try_lock().unwrap().is_none()), "the home again");
+        m.quit();
+        let _ = std::fs::remove_dir_all(store.dir());
+    }
+
+    /// While the tower game prepares, the world's status line says so; ready takes the line down; a failure says why and
+    /// what helps, in the world and in the menu. Leaving the world takes it down too, and another note stays up.
+    #[test]
+    fn the_tower_games_preparing_and_failure_are_told_where_the_player_looks() {
+        use crate::tower::{Failure, Help, Install};
+        let (status, view) = (pe_render::notices::StatusLine::default(), Mutex::new(View::default()));
+        let step = |now: Option<Install>| {
+            tell_install(&status, &view, now.as_ref());
+            set_view(&view, |v| v.install = now);
+            (status.get(), view.lock().unwrap().failure.clone())
+        };
+        let (line, menu) = step(Some(Install::Preparing));
+        assert!(line.is_some_and(|l| l.starts_with("Preparing the tower game")) && menu.is_none());
+        assert_eq!(step(Some(Install::Ready)), (None, None));
+        // It hides nothing the simulation says, and a note that comes meanwhile stays its own time.
+        let preparing = Install::Preparing.line().unwrap();
+        status.set(Some("Resyncing…".into()));
+        assert_eq!(step(Some(Install::Preparing)).0, Some(format!("Resyncing… · {preparing}")));
+        status.set(None);
+        status.note("No headset found.", Duration::from_secs(60));
+        assert_eq!(step(Some(Install::Preparing)).0.as_deref(), Some("No headset found."));
+        assert_eq!(step(Some(Install::Ready)).0.as_deref(), Some("No headset found."), "ready doesn't end the note");
+        step(Some(Install::Preparing));
+        status.note("", Duration::ZERO);
+        assert_eq!(status.get(), Some(preparing), "the note has ended: the line is back");
+        assert_eq!(step(None), (None, None), "the player left");
+        let failed = Failure { reason: "its script didn't compile on this PC".into(), help: Help::OpenAgain };
+        let said = "The tower game couldn't start: its script didn't compile on this PC. Start it over from the menu.";
+        assert_eq!(step(Some(Install::Failed(failed))), (Some(said.into()), Some(said.into())));
+        let folder = Failure { reason: "the toolchain folder is missing".into(), help: Help::UnpackAgain };
+        assert!(Install::Failed(folder).line().unwrap().ends_with("Unpack the game again."));
+    }
+
+    /// (@coordinator-opus) A home that can't be saved doesn't close for a shipped world: the player stays there, with a
+    /// line that says why, and its files stay as they are. Red with the save's result ignored.
+    #[test]
+    fn a_home_that_cant_be_saved_stays_open_when_a_shipped_world_is_asked_for() {
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let mut spec = spec(253, free_port());
+        spec.preset = pe_world::preset::Preset::Home;
+        let store = crate::home::Store::beside(&spec.identity);
+        let _ = std::fs::remove_dir_all(store.dir());
+        let kept = kept();
+        let home = start(&spec, &kept, &Start::Open, &AtomicBool::new(false), 1).expect("the home");
+        let m = Manager::spawn(spec, kept.clone(), home).expect("the manager");
+        let ask = m.asker();
+        let line = ask.view().line;
+        assert!(move_the_marker(&kept, [2.0, 3.0]), "a change to save");
+        // A later version's save, there since: this version never writes over it.
+        let theirs = crate::home::newer_home();
+        std::fs::write(store.dir().join(crate::home::CONTENT), &theirs).unwrap();
+        assert!(ask.ask(Want::Shipped(Shipped::TowerGame)));
+        assert!(until(LIVENESS, || ask.view().failure.is_some()), "{:?}", ask.view());
+        let v = ask.view();
+        assert!(v.failure.as_deref().is_some_and(|f| f.starts_with("You're still in My Domain")), "{:?}", v.failure);
+        assert_eq!((v.step, v.line, kept.slot.world()), (None, line, 1), "the home, still open");
+        m.quit();
+        assert_eq!(std::fs::read(store.dir().join(crate::home::CONTENT)).unwrap(), theirs);
+        let _ = std::fs::remove_dir_all(store.dir());
+    }
+
     /// (Release compatibility, A9 piece 2; @engine-architect) While another instance holds the home's lock, the home opens
     /// as it is, an older version's one too, and nothing is written: not the move to `home.bin`, nor a save. The page says
     /// it isn't saved. Once the lock is free, the next session moves it and saves.
@@ -2817,12 +3424,27 @@ mod tests {
         assert!(page.here && !page.items.is_empty(), "its objects are there");
         let line = page.status.expect("a line");
         assert!(line.contains(crate::home::LOCKED) && line.contains("won't be saved"), "{line}");
+        // (@coordinator-opus, 2026-12-22) The world says so too, for as long as it's true, beside other lines. Red with the
+        // home's state left out.
+        // A status line of its own: the session's simulation writes `kept`'s.
+        let (view, line) = (Mutex::new(View::default()), self::kept());
+        line.status.set(Some("Resyncing…".into()));
+        for _ in 0..2 {
+            show_behind(&view, &line, Some(&s), &[]);
+            assert_eq!(line.status.get(), Some(format!("{HOME_UNSAVED} · Resyncing…")));
+            assert_eq!(line.status.warnings(), [HOME_UNSAVED], "the headset's label reads it here");
+        }
+        show_behind(&view, &line, None, &[]);
+        assert_eq!(line.status.get().as_deref(), Some("Resyncing…"), "not in another world");
+        line.status.set(None);
         s.stop(&AtomicBool::new(false));
         assert_eq!(names(), before);
         assert_eq!(std::fs::read(store.dir().join(crate::home::BEFORE)).unwrap(), old);
         drop(held);
         let s = start(&spec, &kept, &Start::Open, &AtomicBool::new(false), 2).expect("the home");
         assert!(s.home.is_some() && store.dir().join(crate::home::CONTENT).exists(), "moved, and saving");
+        show_behind(&view, &line, Some(&s), &[]);
+        assert_eq!(line.status.get(), None, "a home that is saved says nothing");
         s.stop(&AtomicBool::new(false));
         assert_eq!(std::fs::read(store.dir().join(crate::home::BEFORE)).unwrap(), old, "the older version's stays");
         // The older version is played again: the next home session's page says so, and the one after has nothing to say.
@@ -2895,6 +3517,134 @@ mod tests {
         let _ = std::fs::remove_dir_all(store.dir());
     }
 
+    /// Every file under `dir`, by path from it, with its bytes.
+    fn files_under(dir: &std::path::Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+        let mut out = std::collections::BTreeMap::new();
+        let mut dirs = vec![dir.to_path_buf()];
+        while let Some(d) = dirs.pop() {
+            for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    dirs.push(p);
+                } else {
+                    out.insert(p.strip_prefix(dir).unwrap().to_path_buf(), std::fs::read(&p).unwrap());
+                }
+            }
+        }
+        out
+    }
+
+    /// (@coordinator-opus, 2026-12-22) A home whose files can't be read doesn't stop the game: the empty courtyard opens,
+    /// the menu says what is wrong from the first frame, nothing is written to the home, from there or at its end, and
+    /// once the file is right again, going to My Domain opens it with all it held. Red with the start failing, as it did.
+    #[test]
+    fn a_home_that_cant_be_read_starts_in_the_empty_courtyard_and_is_left_alone() {
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let mut spec = spec(254, free_port());
+        spec.preset = pe_world::preset::Preset::Home;
+        let store = crate::home::Store::beside(&spec.identity);
+        let _ = std::fs::remove_dir_all(store.dir());
+        let mut mine = store.load().expect("a new home").content;
+        mine.append(&pe_world::preset::home::starter());
+        store.save(&mine).unwrap();
+        drop(store.try_lock().unwrap().expect("its lock file"));
+        let settings = store.dir().join("domain.toml");
+        let good = std::fs::read(&settings).expect("its settings");
+        // Bytes that are no text at all: the read fails, as a file another program holds does.
+        std::fs::write(&settings, [0xff, 0xfe, 0x00, 0xff]).unwrap();
+        let before = files_under(store.dir());
+        let kept = kept();
+        let b = start(&spec, &kept, &Start::Open, &AtomicBool::new(false), 1).expect("the game starts all the same");
+        assert_eq!(b.label, crate::mydomain::COURTYARD);
+        assert!(b.home.is_none() && b.is_home && b.serve.is_none(), "unsaved, unbrowsed, in the home's place");
+        let world = b.ports.as_ref().expect("its ports").shared.wait_newer(0, Duration::ZERO).1;
+        assert!(world.private(), "nobody joins it uninvited");
+        let level = b.access.as_ref().expect("its access").own_reach();
+        assert_eq!(
+            level,
+            Some(pe_world::components::Reach::Lan),
+            "nor from the Internet, whatever was chosen elsewhere"
+        );
+        let page = b.my_domain.clone().expect("My Domain's service");
+        assert!(!page.page().in_safe && !page.is_home(), "Enter is on: it tries the home again");
+        assert_eq!(page.act(crate::mydomain::Act::AddBuiltin(0), None), crate::mydomain::COURTYARD_NO_WRITES);
+        let m = Manager::spawn(spec, kept, b).expect("the manager");
+        let ask = m.asker();
+        let said = ask.view().failure.expect("a line from the first frame");
+        assert!(said.contains("domain.toml") && said.contains("Nothing you do here is saved"), "{said}");
+        assert_eq!(files_under(store.dir()), before, "the home's files are as they were");
+        std::fs::write(&settings, &good).unwrap();
+        let old = ask.view().line;
+        ask.dismiss();
+        assert!(ask.ask(Want::New));
+        assert!(until(LIVENESS, || ask.view().step.is_none() && ask.view().line != old), "{:?}", ask.view());
+        assert_eq!(ask.view().failure, None, "the home opened");
+        assert!(store.try_lock().unwrap().is_none(), "and it saves: it holds the lock");
+        m.quit();
+        let after = files_under(store.dir());
+        // The home ran, so it saved itself: the starters fell onto the court, and every object has its size now.
+        // Each is still there, the same in all else.
+        let content = std::path::Path::new(crate::home::CONTENT);
+        let objects = |files: &std::collections::BTreeMap<PathBuf, Vec<u8>>| {
+            let mut c = pe_world::content::Content::decode(&files[content]).expect("a home that reads");
+            for it in &mut c.items {
+                it.rows
+                    .retain(|r| ![pe_sim::ComponentId::TRANSFORM, pe_world::components::ids::SIM_SIZE].contains(&r.0));
+            }
+            let mut rows: Vec<_> = c.items.into_iter().map(|it| it.rows).collect();
+            rows.sort();
+            (rows, c.blobs)
+        };
+        assert!(objects(&after) == objects(&before), "every object is as it was");
+        let _ = std::fs::remove_dir_all(store.dir());
+    }
+
+    /// `--safe-mode` (A1; the user, 12-01: "a version of the default home world with nothing in it … so nothing is
+    /// lost"): with a home that holds an object of the player's, and again with one whose save is damaged, the start
+    /// opens the shipped courtyard alone, Private, saves nothing, refuses a write to the saved home, and leaves every
+    /// file of the home as it was. The next session of the run is the safe courtyard too.
+    #[test]
+    fn safe_mode_opens_the_bare_courtyard_and_leaves_the_home_s_files_alone() {
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let mut spec = spec(250, free_port());
+        spec.preset = pe_world::preset::Preset::Home;
+        let store = crate::home::Store::beside(&spec.identity);
+        let _ = std::fs::remove_dir_all(store.dir());
+        let mut mine = store.load().expect("a new home").content;
+        mine.append(&pe_world::preset::home::starter());
+        store.save(&mine).unwrap();
+        spec.safe = true;
+        let kept = kept();
+        for (ordinal, damaged) in [(1, false), (2, true)] {
+            if damaged {
+                std::fs::write(store.dir().join(crate::home::CONTENT), b"not a home").unwrap();
+            }
+            let before = files_under(store.dir());
+            let safe = start(&spec, &kept, &Start::Open, &AtomicBool::new(false), ordinal).expect("safe mode");
+            assert_eq!(safe.label, crate::mydomain::SAFE_MODE);
+            assert!(safe.home.is_none(), "nothing here is saved");
+            assert!(safe.is_home, "a visit's end comes back to it");
+            assert!(safe.serve.is_none(), "it isn't browsed");
+            let snap = safe.ports.as_ref().expect("its ports").shared.wait_newer(0, Duration::ZERO).1;
+            assert!(snap.private(), "Private from its genesis");
+            let scenery = pe_world::preset::home::scenery_ids(safe.line.expect("its line"), WORLD_SEED);
+            let mut tops: Vec<String> =
+                snap.content_roots(&scenery).into_iter().filter_map(|r| snap.name(r).map(|n| n.to_string())).collect();
+            tops.sort();
+            let courtyard =
+                [pe_world::preset::ARRIVAL, pe_world::preset::courtyard::ROOT, pe_world::preset::courtyard::AMBIENCE];
+            assert_eq!(tops, courtyard, "the courtyard, and none of the player's objects");
+            let page = safe.my_domain.as_ref().expect("My Domain's service");
+            assert_eq!(page.exclude(), scenery, "its scenery is never listed or taken out");
+            assert!(!page.is_home() && page.page().in_safe, "not the home, and its page says where this is");
+            let said = page.act(crate::mydomain::Act::AddBuiltin(0), None);
+            assert_eq!(said, crate::mydomain::SAFE_MODE_NO_WRITES);
+            safe.stop(&AtomicBool::new(false));
+            assert_eq!(files_under(store.dir()), before, "the home's files are as they were (damaged: {damaged})");
+        }
+        let _ = std::fs::remove_dir_all(store.dir());
+    }
+
     /// (The Private item, P2; the user's 2 b; @design-reviewer's H1 and M1) A home starts Private from its genesis, so
     /// there is no moment it is open: the first read of its access already says Private, with its owner first on the
     /// invited list. A key its `domain.toml` lists is invited too, and the saver writes the list back with the owner on it, so
@@ -2938,6 +3688,54 @@ mod tests {
         assert_eq!(access_now(&third).map(|a| a.private), Some(false), "it opens not Private");
         assert_eq!(invited(&third), [me, friend], "its list kept");
         third.stop(&AtomicBool::new(false));
+        let _ = std::fs::remove_dir_all(store.dir());
+    }
+
+    /// (@design-reviewer) A session of the home takes the home's own network level, not the last one chosen elsewhere,
+    /// and so does what stands in for a home that can't be opened (LAN and VPN, for the session). Any other domain has
+    /// none of its own. A level chosen in the home is in `domain.toml` at once, not at the next autosave: a crash right
+    /// after doesn't open the home to anyone again.
+    #[test]
+    fn a_home_session_has_its_own_network_level_and_writes_a_change_at_once() {
+        use pe_world::components::Reach;
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let mut spec = spec(247, free_port());
+        spec.preset = pe_world::preset::Preset::Home;
+        let store = crate::home::Store::beside(&spec.identity);
+        let _ = std::fs::remove_dir_all(store.dir());
+        std::fs::create_dir_all(store.dir()).unwrap();
+        store.save_settings(&crate::home::Settings { reach: Reach::Anyone, ..Default::default() }).unwrap();
+        let kept = kept();
+        let own = |r: &Running| r.access.as_ref().expect("its access").own_reach();
+        let home = start(&spec, &kept, &Start::Open, &AtomicBool::new(false), 1).expect("My Domain");
+        assert!(home.home.is_some(), "it saves");
+        assert_eq!(own(&home), Some(Reach::Anyone), "the level its player chose there");
+        let access = home.access.clone().expect("its access");
+        assert!(until(LIVENESS, || access.read_now().is_ok_and(|a| a.reach == Reach::Anyone)), "its world takes it");
+        access.set_reach(Reach::Lan);
+        assert!(until(LIVENESS, || own(&home) == Some(Reach::Lan)), "{:?}", access.status());
+        let written = || store.read_settings().is_ok_and(|s| s.reach == Reach::Lan);
+        assert!(until(crate::home::SAVE_EVERY / 3, written), "in domain.toml without waiting for an autosave");
+        home.stop(&AtomicBool::new(false));
+        // A home a later version saved: the built-ins stand in for it, at LAN and VPN.
+        std::fs::write(store.dir().join(crate::home::CONTENT), crate::home::newer_home()).unwrap();
+        let instead = start(&spec, &kept, &Start::Open, &AtomicBool::new(false), 2).expect("the built-ins");
+        assert_eq!((instead.home_refused, own(&instead)), (Some(HOME_IS_NEWER), Some(Reach::Lan)));
+        instead.stop(&AtomicBool::new(false));
+        // Safe mode's courtyard too.
+        spec.safe = true;
+        let safe = start(&spec, &kept, &Start::Open, &AtomicBool::new(false), 5).expect("safe mode");
+        assert_eq!(own(&safe), Some(Reach::Lan));
+        safe.stop(&AtomicBool::new(false));
+        spec.safe = false;
+        // The built-ins opened by choice, and a plane, are domains like any other.
+        let sandbox = start(&spec, &kept, &Start::Builtins, &AtomicBool::new(false), 3).expect("the built-ins");
+        assert_eq!(own(&sandbox), None);
+        sandbox.stop(&AtomicBool::new(false));
+        spec.preset = pe_world::preset::Preset::Plane;
+        let plane = start(&spec, &kept, &Start::Open, &AtomicBool::new(false), 4).expect("the plane");
+        assert_eq!(own(&plane), None);
+        plane.stop(&AtomicBool::new(false));
         let _ = std::fs::remove_dir_all(store.dir());
     }
 
@@ -3535,7 +4333,7 @@ mod tests {
             ask.view()
         );
         let there = ask.view().connected[0].id;
-        assert!(ask.ask(Want::Travel(there)));
+        assert!(ask.ask(Want::Enter(there)));
         assert!(
             until(LIVENESS, || {
                 let v = ask.view();
@@ -3722,6 +4520,7 @@ mod tests {
         let b = start(&spec_b, &kept_b, &Start::Open, &AtomicBool::new(false), 1).expect("B's own session");
         let m = Manager::spawn(spec_b, kept_b.clone(), b).expect("B's manager");
         let ask = m.asker();
+        let start_label = ask.view().label;
         assert!(matches!(ask.view().role, Some(Role::Opener { .. })));
         assert!(ask.ask(Want::Connect(at_a.into(), Some(a_key))));
         assert!(
@@ -3743,7 +4542,7 @@ mod tests {
             until(Duration::from_secs(10), || kept.slot.newest_current().map(|f| f.frame) > shown)
         };
 
-        assert!(ask.ask(Want::Travel(there.id)));
+        assert!(ask.ask(Want::Enter(there.id)));
         assert!(
             until(LIVENESS, || {
                 let v = ask.view();
@@ -3758,6 +4557,7 @@ mod tests {
             (Some(Role::Joiner { opener: a_key }), None),
             "B is in A's domain"
         );
+        assert_eq!(v.label, there.label, "Present follows the destination");
         assert_eq!(v.connected.len(), 1, "{:?}", v.connected);
         assert!(
             matches!(v.connected[0].role, Role::Opener { .. }),
@@ -3771,7 +4571,7 @@ mod tests {
         assert_eq!(*voice.lock().unwrap(), [true, false, true], "voice went with B");
 
         let home = v.connected[0].id;
-        assert!(ask.ask(Want::Travel(home)));
+        assert!(ask.ask(Want::Enter(home)));
         assert!(
             until(LIVENESS, || {
                 let v = ask.view();
@@ -3781,6 +4581,7 @@ mod tests {
             ask.view()
         );
         let v = ask.view();
+        assert_eq!(v.label, start_label, "Present follows the return");
         assert_eq!(v.failure, None);
         assert_eq!(v.connected.iter().map(|c| c.role.clone()).collect::<Vec<_>>(), [Role::Joiner { opener: a_key }]);
         assert_eq!(kept_b.slot.world(), 3, "B's own world is back in its frame slot");
@@ -3788,6 +4589,179 @@ mod tests {
         assert_eq!(players_at(at_a), Some(2), "A still counts B");
         assert_eq!(tabs(&kept_b), [(v.connected[0].id, true)], "A's domain is the connected tab again");
         assert_eq!(*voice.lock().unwrap(), [true, false, true, false, true], "voice came back");
+        m.quit();
+        let _ = a.stop(&AtomicBool::new(false));
+    }
+
+    /// `kept()` with a display that draws, its fog closing only as far as the test says ([`pe_render::fog::Fog::drew`]).
+    fn kept_drawn() -> Kept {
+        let fog = Arc::new(pe_render::fog::Fog::with_unseen(Duration::from_secs(3_600)));
+        fog.drew(1, false);
+        Kept { fog, ..kept() }
+    }
+
+    /// Whether an Enter's fog closes in now, on the menu and in what the display is asked for.
+    fn fog_closes(ask: &Asker, kept: &Kept) -> bool {
+        matches!(ask.view().step, Some(Step::Entering { closing: true, .. })) && kept.fog.closing(kept.slot.world())
+    }
+
+    /// (E2) B enters A's domain, connected already: nothing changes until the fog is shut in the picture. Cancel in it
+    /// leaves B where it is, still connected, and the fog recedes. Asked again, and shut, B is in A's domain. On the
+    /// way back a Quit in the fog is answered, and A sees B go. Red with the switch not waiting for the fog.
+    #[test]
+    fn an_enter_changes_domains_only_in_shut_fog_and_cancel_and_quit_are_answered_in_it() {
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let (a, a_key, at_a) = visible_opener(235, free_port());
+        let (spec_b, kept_b) = (spec(236, free_port()), kept_drawn());
+        let b = start(&spec_b, &kept_b, &Start::Open, &AtomicBool::new(false), 1).expect("B's own session");
+        let m = Manager::spawn(spec_b, kept_b.clone(), b).expect("B's manager");
+        let ask = m.asker();
+        let home = ask.view().role.clone();
+        assert!(ask.ask(Want::Connect(at_a.into(), Some(a_key))));
+        assert!(until(LIVENESS, || ask.view().connected.first().is_some_and(|c| c.ready)), "{:?}", ask.view());
+        let there = ask.view().connected[0].id;
+
+        assert!(ask.ask(Want::Enter(there)));
+        assert!(until(LIVENESS, || fog_closes(&ask, &kept_b)), "the fog closes in: {:?}", ask.view());
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(
+            (ask.view().role.clone(), kept_b.slot.world()),
+            (home.clone(), 1),
+            "B is where it was till it's shut"
+        );
+        assert!(fog_closes(&ask, &kept_b));
+        assert!(ask.ask(Want::Cancel));
+        assert!(until(Duration::from_secs(5), || ask.view().step.is_none()), "called off: {:?}", ask.view());
+        assert!(!kept_b.fog.closing(1), "the fog recedes");
+        let v = ask.view();
+        assert_eq!((v.role, v.failure, v.connected.len()), (home, None, 1), "B stays, connected to A's domain");
+        assert!(until(LIVENESS, || !ask.view().connected[0].entering));
+
+        assert!(ask.ask(Want::Enter(there)));
+        assert!(until(LIVENESS, || fog_closes(&ask, &kept_b)), "{:?}", ask.view());
+        kept_b.fog.drew(1, true);
+        let in_a = Some(Role::Joiner { opener: a_key });
+        assert!(until(LIVENESS, || ask.view().step.is_none() && ask.view().role == in_a), "{:?}", ask.view());
+        assert_eq!(kept_b.slot.world(), 2);
+
+        let back = ask.view().connected[0].id;
+        assert!(ask.ask(Want::Enter(back)));
+        assert!(until(LIVENESS, || fog_closes(&ask, &kept_b)), "over A's world now: {:?}", ask.view());
+        let t = Instant::now();
+        m.quit();
+        assert!(t.elapsed() < Duration::from_secs(20), "the quit waited for the fog: {:?}", t.elapsed());
+        assert!(!kept_b.fog.closing(2), "the fog recedes while B leaves");
+        assert!(until(LIVENESS, || players_at(at_a) == Some(1)), "B left A's domain: {:?}", players_at(at_a));
+        let _ = a.stop(&AtomicBool::new(false));
+    }
+
+    /// (E2) A domain that never reaches its present while this machine runs two is entered all the same, once it has had
+    /// [`CATCH_UP_WAIT`], and not before (@engine-architect's Medium). Red with no limit: B waits for ever.
+    #[test]
+    fn an_enter_waits_only_so_long_for_a_domain_to_catch_up() {
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let (a, a_key, at_a) = visible_opener(225, free_port());
+        let port_b = free_port();
+        behind_gate::hold(port_b);
+        let (spec_b, kept_b) = (spec(226, port_b), kept());
+        let b = start(&spec_b, &kept_b, &Start::Open, &AtomicBool::new(false), 1).expect("B's own session");
+        let m = Manager::spawn(spec_b, kept_b, b).expect("B's manager");
+        let ask = m.asker();
+        assert!(ask.ask(Want::Connect(at_a.into(), Some(a_key))));
+        assert!(until(LIVENESS, || ask.view().connected.first().is_some_and(|c| c.ready)), "{:?}", ask.view());
+        let t = Instant::now();
+        assert!(ask.ask(Want::Enter(ask.view().connected[0].id)));
+        assert!(until(Duration::from_secs(5), || ask.view().connected[0].entering), "{:?}", ask.view());
+        let in_a = Some(Role::Joiner { opener: a_key });
+        assert!(until(CATCH_UP_WAIT + LIVENESS, || ask.view().role == in_a), "never let in: {:?}", ask.view());
+        assert!(t.elapsed() >= CATCH_UP_WAIT, "let in after {:?}, behind its present", t.elapsed());
+        m.quit();
+        let _ = a.stop(&AtomicBool::new(false));
+    }
+
+    /// (E2) B enters A's domain by its address alone: it joins in the background, held just before its `JoinReady`,
+    /// while B stays present at home, and then B is in A's domain without asking again, its home connected. The same
+    /// address again is refused there; and back at home it enters the domain B is connected to, with no second join.
+    /// Red with the address only connected to.
+    #[test]
+    fn an_enter_by_address_joins_in_the_background_then_goes_in_by_itself() {
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let (a, a_key, at_a) = visible_opener(237, free_port());
+        let (spec_b, kept_b) = (spec(238, free_port()), kept());
+        let b = start(&spec_b, &kept_b, &Start::Open, &AtomicBool::new(false), 1).expect("B's own session");
+        let m = Manager::spawn(spec_b, kept_b.clone(), b).expect("B's manager");
+        let ask = m.asker();
+        let home = ask.view().role.clone();
+        let in_a = Some(Role::Joiner { opener: a_key });
+        let (go, release) = std::sync::mpsc::channel::<()>();
+        ready_gate::set(
+            at_a.port(),
+            Box::new(move || {
+                let _ = release.recv_timeout(Duration::from_secs(60));
+            }),
+        );
+        let enter = || Want::EnterAddress(at_a.into(), Some(a_key));
+        assert!(ask.ask(enter()));
+        assert!(
+            until(LIVENESS, || ask.view().connected.first().is_some_and(|c| c.joining && c.entering)),
+            "it joins in the background: {:?}",
+            ask.view()
+        );
+        let v = ask.view();
+        assert_eq!((v.role, v.step), (home.clone(), None), "B plays on at home meanwhile");
+        let _ = go.send(());
+        assert!(until(LIVENESS, || ask.view().step.is_none() && ask.view().role == in_a), "{:?}", ask.view());
+        let v = ask.view();
+        assert_eq!((v.failure, v.connected.len()), (None, 1), "its home is connected");
+        let back = v.connected[0].id;
+
+        assert!(ask.ask(enter()));
+        assert!(
+            until(LIVENESS, || ask.view().failure.is_some_and(|f| f.starts_with("Couldn't enter: you're in"))),
+            "{:?}",
+            ask.view()
+        );
+        ask.dismiss();
+        assert!(ask.ask(Want::Enter(back)));
+        assert!(until(LIVENESS, || ask.view().step.is_none() && ask.view().role == home), "{:?}", ask.view());
+        assert!(ask.ask(enter()));
+        assert!(until(LIVENESS, || ask.view().step.is_none() && ask.view().role == in_a), "{:?}", ask.view());
+        assert_eq!((ask.view().failure, players_at(at_a)), (None, Some(2)), "it never joined twice");
+        m.quit();
+        let _ = a.stop(&AtomicBool::new(false));
+    }
+
+    /// (E2) What B enters goes away as the fog closes in: B stays where it is, told why, and the fog recedes. An
+    /// address nobody answers at says so, and changes nothing. Red with the lost domain's Enter left standing.
+    #[test]
+    fn a_domain_lost_in_the_fog_or_never_reached_leaves_the_player_where_they_are() {
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let (a, a_key, at_a) = visible_opener(239, free_port());
+        let (spec_b, kept_b) = (spec(240, free_port()), kept_drawn());
+        let b = start(&spec_b, &kept_b, &Start::Open, &AtomicBool::new(false), 1).expect("B's own session");
+        let m = Manager::spawn(spec_b, kept_b.clone(), b).expect("B's manager");
+        let ask = m.asker();
+        let home = ask.view().role.clone();
+        assert!(ask.ask(Want::EnterAddress(at_a.into(), Some(a_key))));
+        assert!(until(LIVENESS, || fog_closes(&ask, &kept_b)), "{:?}", ask.view());
+        let there = ask.view().connected[0].id;
+        assert!(ask.ask(Want::Ended(there, End::JoinFailed, "its link closed".into())));
+        assert!(until(LIVENESS, || ask.view().step.is_none()), "{:?}", ask.view());
+        assert!(!kept_b.fog.closing(1), "the fog recedes");
+        let v = ask.view();
+        assert_eq!((v.role, v.connected.len()), (home.clone(), 0));
+        assert!(v.failure.is_some_and(|f| f.ends_with("its link closed")));
+
+        ask.dismiss();
+        let nobody = SocketAddr::from(([127, 0, 0, 1], free_port()));
+        assert!(ask.ask(Want::EnterAddress(nobody.into(), None)));
+        assert!(
+            until(LIVENESS, || ask.view().failure.is_some_and(|f| f.starts_with("Couldn't enter: "))),
+            "{:?}",
+            ask.view()
+        );
+        let v = ask.view();
+        assert_eq!((v.role, v.step, kept_b.slot.world()), (home, None, 1), "B is where it was");
         m.quit();
         let _ = a.stop(&AtomicBool::new(false));
     }
@@ -3834,41 +4808,53 @@ mod tests {
         let z = Pin { epoch: 2, members: [3; 32] };
         let p = |pin| Mark { line: None, pin: Some(pin) };
         let none: &[(Mark, &str)] = &[];
-        assert_eq!(in_already(p(y), Some((p(z), "Z")), &[(p(x), "X")], none), None, "Y is no domain of this machine's");
         assert_eq!(
-            in_already(p(x), Some((p(z), "Z")), &[(p(x), "X")], none).as_deref(),
-            Some("you're connected to X already: travel there")
+            in_already(p(y), Some((p(z), "Z")), &[(p(x), "X")], none, none),
+            None,
+            "Y is no domain of this machine's"
         );
-        assert_eq!(in_already(p(z), Some((p(z), "Z")), &[(p(x), "X")], none).as_deref(), Some("you're in Z already"));
         assert_eq!(
-            in_already(Mark::default(), Some((Mark::default(), "Z")), none, none),
+            in_already(p(x), Some((p(z), "Z")), &[(p(x), "X")], none, none).as_deref(),
+            Some("you're connected to X already: enter it from here")
+        );
+        assert_eq!(
+            in_already(p(z), Some((p(z), "Z")), &[(p(x), "X")], none, none).as_deref(),
+            Some("you're in Z already")
+        );
+        assert_eq!(
+            in_already(Mark::default(), Some((Mark::default(), "Z")), none, none, none),
             None,
             "a card with no pin and no line names no domain"
         );
         let later = Pin { epoch: 4, ..x };
         assert_eq!(
-            in_already(p(later), None, &[(p(x), "X")], none),
+            in_already(p(later), None, &[(p(x), "X")], none, none),
             None,
             "another epoch's pin misses on a card with no line: the inviter refuses"
         );
         // (B6) A connect still joining counts too.
         assert_eq!(
-            in_already(p(y), Some((p(z), "Z")), &[(p(x), "X")], &[(p(y), "Y")]).as_deref(),
+            in_already(p(y), Some((p(z), "Z")), &[(p(x), "X")], &[(p(y), "Y")], none).as_deref(),
             Some("you're connecting to Y already")
         );
         // (Tier 2 run 49947511863) The card names the session's line while its pin has moved on an epoch.
         let x_now = Mark { line: Some([7; 32]), pin: Some(x) };
         let z_now = Mark { line: Some([9; 32]), pin: Some(z) };
         assert_eq!(
-            in_already(Mark { line: Some([7; 32]), pin: Some(later) }, Some((z_now, "Z")), &[(x_now, "X")], none)
+            in_already(Mark { line: Some([7; 32]), pin: Some(later) }, Some((z_now, "Z")), &[(x_now, "X")], none, none)
                 .as_deref(),
-            Some("you're connected to X already: travel there"),
+            Some("you're connected to X already: enter it from here"),
             "the line holds across epochs"
         );
         assert_eq!(
-            in_already(Mark { line: Some([8; 32]), pin: Some(y) }, Some((z_now, "Z")), &[(x_now, "X")], none),
+            in_already(Mark { line: Some([8; 32]), pin: Some(y) }, Some((z_now, "Z")), &[(x_now, "X")], none, none),
             None,
             "another line is another domain"
+        );
+        // (E1) One still being left isn't joined again until it has gone.
+        assert_eq!(
+            in_already(p(y), Some((p(z), "Z")), &[(p(x), "X")], none, &[(p(y), "Y")]).as_deref(),
+            Some("you're still leaving Y: try again in a moment")
         );
     }
 
@@ -3887,7 +4873,7 @@ mod tests {
         assert!(ask.ask(Want::Connect(at_a.into(), Some(a_key))));
         assert!(until(LIVENESS, || ask.view().connected.first().is_some_and(|c| c.ready)), "{:?}", ask.view());
         let t = ask.view().connected[0].id;
-        assert!(ask.ask(Want::Travel(t)));
+        assert!(ask.ask(Want::Enter(t)));
         assert!(
             until(LIVENESS, || ask.view().step.is_none() && ask.view().role == Some(Role::Joiner { opener: a_key })),
             "B travelled to A's domain: {:?}",
@@ -3922,6 +4908,101 @@ mod tests {
         let _ = a.stop(&AtomicBool::new(false));
     }
 
+    /// Holds `me`'s next leave of its `home`, or of another domain, until the test lets go, or the leave is cut short;
+    /// a test that forgets it lets go after 90 s. `(it began, let go)`.
+    fn hold_leave(me: MemberKey, home: bool) -> (std::sync::mpsc::Receiver<()>, Sender<()>) {
+        let (began, begins) = std::sync::mpsc::channel();
+        let (go, goes) = std::sync::mpsc::channel::<()>();
+        let hold = move |cut: &AtomicBool| {
+            let _ = began.send(());
+            let until = Instant::now() + Duration::from_secs(90);
+            while !cut.load(Ordering::Acquire) && Instant::now() < until {
+                if goes.recv_timeout(Duration::from_millis(5)).is_ok() {
+                    return;
+                }
+            }
+        };
+        leave_gate::set(me, home, Box::new(hold));
+        (begins, go)
+    }
+
+    /// (E1) A leave that takes long, as over a dead link, holds nothing up: B disconnects from A's domain, and while that
+    /// leave waits, B's manager still answers (a connect there again is told that B is still leaving). B's quit then
+    /// waits for the leave, and a second quit cuts it short. Red with the leave on the manager's thread: no answer until
+    /// it ends.
+    #[test]
+    fn a_leave_under_way_holds_up_only_the_quit() {
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let (a, a_key, at_a) = visible_opener(247, free_port());
+        for cut_short in [false, true] {
+            assert!(until(LIVENESS, || players_at(at_a) == Some(1)), "A is alone: {:?}", players_at(at_a));
+            let (spec_b, kept_b) = (spec(248 + u8::from(cut_short), free_port()), kept());
+            let b = start(&spec_b, &kept_b, &Start::Open, &AtomicBool::new(false), 1).expect("B's own session");
+            let me = b.me.expect("B");
+            let m = Manager::spawn(spec_b, kept_b, b).expect("B's manager");
+            let ask = m.asker();
+            assert!(ask.ask(Want::Connect(at_a.into(), Some(a_key))));
+            assert!(until(LIVENESS, || ask.view().connected.first().is_some_and(|c| c.ready)), "{:?}", ask.view());
+            let (begins, go) = hold_leave(me, false);
+            assert!(ask.ask(Want::Disconnect(ask.view().connected[0].id)));
+            begins.recv_timeout(LIVENESS).expect("the leave began");
+            assert!(ask.ask(Want::Connect(at_a.into(), Some(a_key))));
+            let told = until(Duration::from_secs(20), || ask.view().failure.is_some());
+            let why = ask.view().failure.unwrap_or_default();
+            assert!(told && why.contains("still leaving"), "the manager answers while the leave waits: {why:?}");
+            let quit = std::thread::spawn(move || m.quit());
+            std::thread::sleep(Duration::from_millis(700));
+            assert!(!quit.is_finished(), "the quit waits for the leave under way");
+            if cut_short {
+                assert!(ask.ask(Want::Quit));
+            } else {
+                go.send(()).expect("the leave is still held");
+            }
+            assert!(until(LIVENESS, || quit.is_finished()), "cut short: {cut_short}: the quit ends with the leave");
+            let _ = quit.join();
+        }
+        let _ = a.stop(&AtomicBool::new(false));
+    }
+
+    /// (E1; @neon-reviewer) B visits A's domain, disconnects from its own home, whose leave then waits as over a dead
+    /// link, and goes home at once. The home opens within seconds, and it is the one that saves: it holds the home's
+    /// lock and My Domain has no warning. Red with the home opened beside the one still being left.
+    #[test]
+    fn a_home_opened_while_it_is_still_being_left_saves() {
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let (a, a_key, at_a) = visible_opener(250, free_port());
+        let mut spec_b = spec(251, free_port());
+        spec_b.preset = pe_world::preset::Preset::Home;
+        let store = crate::home::Store::beside(&spec_b.identity);
+        let _ = std::fs::remove_dir_all(store.dir());
+        let kept_b = kept();
+        let b = start(&spec_b, &kept_b, &Start::Open, &AtomicBool::new(false), 1).expect("B's home");
+        let me = b.me.expect("B");
+        let m = Manager::spawn(spec_b, kept_b.clone(), b).expect("B's manager");
+        let ask = m.asker();
+        let left = ask.view().line.expect("the home's line");
+        travel_to(&ask, at_a, a_key);
+        let home = ask.view().connected[0].id;
+        let (begins, _go) = hold_leave(me, true);
+        assert!(ask.ask(Want::Disconnect(home)));
+        begins.recv_timeout(LIVENESS).expect("the home's leave began");
+        assert!(ask.ask(Want::New));
+        assert!(
+            until(LIVENESS, || {
+                let v = ask.view();
+                v.step.is_none() && matches!(v.role, Some(Role::Opener { .. })) && v.line.is_some_and(|l| l != left)
+            }),
+            "B's home opened again: {:?}",
+            ask.view()
+        );
+        assert!(store.try_lock().expect("its lock file").is_none(), "the new home holds the home's lock");
+        let warned = crate::mydomain::installed().and_then(|s| s.page().status);
+        assert!(!warned.as_ref().is_some_and(|w| w.contains(crate::home::LOCKED)), "My Domain warns: {warned:?}");
+        m.quit();
+        let _ = a.stop(&AtomicBool::new(false));
+        let _ = std::fs::remove_dir_all(store.dir());
+    }
+
     /// (B2) Travel to an id that isn't connected is refused with a line, and nothing changes. Red with the manager
     /// ignoring Travel (no line).
     #[test]
@@ -3932,10 +5013,10 @@ mod tests {
         let m = Manager::spawn(spec_b, kept_b.clone(), b).expect("B's manager");
         let ask = m.asker();
         let present = ask.view().role.clone();
-        assert!(ask.ask(Want::Travel(999)));
+        assert!(ask.ask(Want::Enter(999)));
         assert!(until(Duration::from_secs(10), || ask.view().failure.is_some()), "{:?}", ask.view());
         let v = ask.view();
-        assert!(v.failure.as_deref().is_some_and(|f| f.starts_with("Couldn't travel")), "{:?}", v.failure);
+        assert!(v.failure.as_deref().is_some_and(|f| f.starts_with("Couldn't enter")), "{:?}", v.failure);
         assert_eq!((v.role, kept_b.slot.world()), (present, 1), "nothing changed");
         m.quit();
     }
@@ -4117,7 +5198,7 @@ mod tests {
         let (in_a, in_c) = (Role::Joiner { opener: a_key }, Role::Joiner { opener: c_key });
         for (to, world) in [(&in_a, 2), (&in_c, 3), (&home, 4)] {
             let id = id_of(to).unwrap_or_else(|| panic!("{to:?} is connected: {:?}", ask.view()));
-            assert!(ask.ask(Want::Travel(id)));
+            assert!(ask.ask(Want::Enter(id)));
             assert!(present_as(&ask, to), "B travelled to {to:?}: {:?}", ask.view());
             let v = ask.view();
             assert_eq!(v.failure, None);
@@ -4156,9 +5237,14 @@ mod tests {
         assert!(ask.ask(Want::Connect(at_a.into(), Some(a_key))));
         assert!(until(LIVENESS, || ask.view().connected.first().is_some_and(|c| c.ready)), "{:?}", ask.view());
         let there = ask.view().connected[0].id;
-        assert!(ask.ask(Want::Travel(there)));
+        assert!(ask.ask(Want::Enter(there)));
         let in_a = Role::Joiner { opener: a_key };
         assert!(present_as(&ask, &in_a), "B travelled to A's domain: {:?}", ask.view());
+        assert!(
+            until(LIVENESS, || ask.view().connected.iter().any(|c| c.home)),
+            "the home stays in Present while connected: {:?}",
+            ask.view()
+        );
         let saved = || std::fs::read(store.dir().join(crate::home::CONTENT)).ok();
         let before = saved().expect("the home was saved as it opened");
         // The arrival marker moved, as My Domain's map moves a thing.
@@ -4287,6 +5373,40 @@ mod tests {
                 "{how}: My Domain warns that the home isn't saved"
             );
         }
+        m.quit();
+        let _ = a.stop(&AtomicBool::new(false));
+        let _ = std::fs::remove_dir_all(store.dir());
+    }
+
+    /// With a home a newer version saved, the built-ins stand in for it: a visit's end goes back to the ones still
+    /// running in the background, and says again why they aren't My Domain. Red with only a saved home counting as one:
+    /// each visit left another session of the built-ins running.
+    #[test]
+    fn a_visits_end_goes_back_to_the_built_ins_that_stand_in_for_a_newer_home() {
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let (a, a_key, at_a) = visible_opener(252, free_port());
+        let mut spec_b = spec(253, free_port());
+        spec_b.preset = pe_world::preset::Preset::Home;
+        let store = crate::home::Store::beside(&spec_b.identity);
+        let _ = std::fs::remove_dir_all(store.dir());
+        store.load().expect("a home, with its settings");
+        std::fs::write(store.dir().join(crate::home::CONTENT), crate::home::newer_home()).unwrap();
+        let kept_b = kept();
+        let b = start(&spec_b, &kept_b, &Start::Open, &AtomicBool::new(false), 1).expect("the built-ins");
+        assert_eq!(b.home_refused, Some(HOME_IS_NEWER));
+        let m = Manager::spawn(spec_b, kept_b, b).expect("B's manager");
+        let ask = m.asker();
+        let line = ask.view().line.expect("the built-ins' line");
+        ask.dismiss();
+        let there = travel_to(&ask, at_a, a_key);
+        assert!(ask.ask(Want::Ended(there, End::Removed(crate::join::OwnEnd::Kicked), "you were removed".into())));
+        let back = until(LIVENESS, || {
+            let v = ask.view();
+            v.step.is_none() && matches!(v.role, Some(Role::Opener { .. }))
+        });
+        assert!(back, "B is in a domain of its own: {:?}", ask.view());
+        let v = ask.view();
+        assert_eq!((v.line, v.connected.len()), (Some(line), 0), "the ones it left, and nothing else running");
         m.quit();
         let _ = a.stop(&AtomicBool::new(false));
         let _ = std::fs::remove_dir_all(store.dir());
@@ -4446,14 +5566,14 @@ mod tests {
         let mut rows: Vec<(i32, [[i64; 2]; 3], i64)> = Vec::new();
         for round in 0..rounds {
             for &level in &levels {
-                travel(&kept_b, &mut b_p, &mut b_x).expect("B travels to X");
+                enter(&kept_b, &mut b_p, &mut b_x).expect("B enters X");
                 let (present, present_rate) = sample();
                 println!(
                     "b8: round {round} present     A settle {:?} C {:?} B behind {:?} spin {present_rate}/s",
                     present[0], present[1], present[2]
                 );
                 crate::world::BACKGROUND_LEVEL.store(level, Ordering::Relaxed);
-                travel(&kept_b, &mut b_x, &mut b_p).expect("B travels back to P");
+                enter(&kept_b, &mut b_x, &mut b_p).expect("B enters P again");
                 let (away, away_rate) = sample();
                 println!(
                     "b8: round {round} away at {level:>2} A settle {:?} C {:?} B behind {:?} spin {away_rate}/s",
@@ -5418,15 +6538,13 @@ mod tests {
         let said = join_failure(after_welcome(&format!("not admitted: {}", crate::join::PLAYERS_CHANGED))).0;
         assert_eq!(said, "couldn't join the session: a player there left meanwhile: join again");
         assert!(again(Some(&format!("Couldn't join: {said}")), 0), "it dials again");
-        // A member whose game closed: the session welcomes its key, so its own game stops the join, and the line is
-        // true for it and for a player who just left. The inviter's own refusal reads the same.
+        // A player who just left, whose key the session still names: its own game stops the join. The inviter's own
+        // refusal reads the same.
         let refused = format!("NotAdmitted: not admitted: {}", crate::join::STILL_COUNTED);
         for e in [net::NetError::Welcome("this machine is a member already".into()), net::NetError::Refused(refused)] {
             assert_eq!(
                 join_failure(e).0,
-                "That session still counts you as a player. If you just left, wait a few seconds and join again. If \
-                 you still see this, or your game closed or crashed, you can't come back to this session yet: to play \
-                 together again, one of you starts a new session."
+                "That session still counts you as a player. Wait a few seconds and join again."
             );
         }
         // Any other refusal after the welcome dials again as a closed link did, and says why.

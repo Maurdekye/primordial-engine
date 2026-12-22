@@ -1,0 +1,12 @@
+diff --git a/crates/pe-sim/src/store.rs b/crates/pe-sim/src/store.rs
+index 37150cb77c26e4280746a7ccc4d88f4d8e7be066..c4156fa72c4f759bb5587e0531a183499db6a045 100644
+--- a/crates/pe-sim/src/store.rs
++++ b/crates/pe-sim/src/store.rs
+@@ -292,7 +292,6 @@ impl SimStore {
+                 }
+             }
+         }
+-        self.trim_stale();
+         Ok(())
+     }
+ 

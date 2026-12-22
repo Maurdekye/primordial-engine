@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica/sig_thread.rs b/crates/pe-replica/src/replica/sig_thread.rs
+index 32daac552c0083a1f029df34d327f7fae54485de..6e27f10d96b53bb625c78459faa5ce8fa050e6c0 100644
+--- a/crates/pe-replica/src/replica/sig_thread.rs
++++ b/crates/pe-replica/src/replica/sig_thread.rs
+@@ -322,7 +322,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+     }
+ 
+     fn sig_root_done(&mut self, job: u64, at: Frame, root: Option<Hash>) {
+-        let Some(state) = self.sig_heads.get_mut(&at).filter(|s| s.job == Some(job)) else { return };
++        let Some(state) = self.sig_heads.get_mut(&at) else { return };
+         let Some(root) = root else {
+             self.faults += 1;
+             self.drop_sig_record(at);

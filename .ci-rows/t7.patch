@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/ring.rs b/crates/pe-replica/src/ring.rs
+index 9ad7df93781149acc5b14477512ed79d8b7546f4..eaa792b67557c6e7eb9b4334e6892aac98df1935 100644
+--- a/crates/pe-replica/src/ring.rs
++++ b/crates/pe-replica/src/ring.rs
+@@ -163,7 +163,7 @@ impl<K> Ring<K> {
+     pub fn owe(&mut self, frame: Frame, bytes: usize, max: usize, max_bytes: usize, last: impl Fn(Frame) -> bool) {
+         self.owed.insert(frame, bytes);
+         while self.owed.len() > max || (self.owed.len() > 1 && self.owed.values().sum::<usize>() > max_bytes) {
+-            let first = self.owed.keys().copied().find(|f| !last(*f)).or(self.owed.keys().next().copied());
++            let first = self.owed.keys().copied().find(|f| last(*f)).or(self.owed.keys().next().copied());
+             first.map(|f| self.owed.remove(&f));
+         }
+     }

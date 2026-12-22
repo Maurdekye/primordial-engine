@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica/sig_thread.rs b/crates/pe-replica/src/replica/sig_thread.rs
+index 32daac552c0083a1f029df34d327f7fae54485de..d68cc99e8d94fff74b4681b33ca1b561e736790b 100644
+--- a/crates/pe-replica/src/replica/sig_thread.rs
++++ b/crates/pe-replica/src/replica/sig_thread.rs
+@@ -143,7 +143,7 @@ impl<W: WorldModel> Seed<W> {
+         if stop.load(Ordering::Acquire) {
+             return None;
+         }
+-        self.world.restore(&self.saved);
++        let _ = &self.saved;
+         let settings = self.world.settings();
+         let config = physics_config(self.engine, &settings, settings.rate).ok()?;
+         let physics = PhysicsWorld::from_keyframe_with(config, &self.image, &self.registry).ok()?;

@@ -513,7 +513,7 @@ impl PhysicsWorld {
         self.bodies.insert(id, body);
         self.objects.insert(body.index1, id);
         self.players.insert(id, PlayerState::default());
-        self.bodies_gen = crate::world::fresh_gen();
+        self.bodies_changed(&[id]);
         self.key_added(id, body);
         self.wrote(id);
         self.parked_add();
@@ -867,6 +867,26 @@ impl PhysicsWorld {
         hands: &[Pos],
         dt: f32,
     ) {
+        let touched = self.light_touched(feet, &[params.capsule(), params.push_capsule()], params, ignored, hands);
+        for (object, touch) in touched {
+            let body = self.bodies[&object];
+            if let Some(impulse) = shove_impulse(&self.world, body, &touch, velocity, params, dt) {
+                body_apply_linear_impulse(&mut self.world, body, mul_sv(impulse, touch.away), touch.point, true);
+                self.wrote(object);
+            }
+        }
+    }
+
+    /// The light bodies `capsules` touch with the feet at `feet`, each by its deepest touch, in object-id order. Ignored
+    /// bodies are skipped, and so is a body by one of `hands` ([`Self::shove`]).
+    pub(crate) fn light_touched(
+        &self,
+        feet: Pos,
+        capsules: &[Capsule],
+        params: &PlayerParams,
+        ignored: &BTreeSet<i32>,
+        hands: &[Pos],
+    ) -> BTreeMap<ObjectId, LightTouch> {
         let world = &self.world;
         let filter = player_query_filter();
         let solid = Solid { heavy_mass: params.heavy_mass, ignored };
@@ -874,8 +894,8 @@ impl PhysicsWorld {
         let by_hand = |p: Pos| hands.iter().any(|&h| length_squared(sub_pos(p, h)) <= clear);
         // Per object: depth, shape, plane order, push direction and point; the deepest plane wins, ties by shape.
         let mut touched: BTreeMap<ObjectId, (f32, CanonicalKey, i32, Vec3, Pos)> = BTreeMap::new();
-        for capsule in [params.capsule(), params.push_capsule()] {
-            world_collide_mover(world, feet, &capsule, &filter, |shape, results| {
+        for capsule in capsules {
+            world_collide_mover(world, feet, capsule, &filter, |shape, results| {
                 let body = shape_get_body(world, shape);
                 if ignored.contains(&body.index1) || !solid.light(world, body) {
                     return true;
@@ -901,16 +921,7 @@ impl PhysicsWorld {
                 true
             });
         }
-        for (object, (depth, _, _, away, point)) in touched {
-            let body = self.bodies[&object];
-            let closing = dot(sub(velocity, body_get_linear_velocity(&self.world, body)), away);
-            let speed = min_float(max_float(closing, 0.0) + max_float(depth, 0.0) / dt, params.max_shove_speed);
-            let impulse = min_float(body_get_mass(&self.world, body) * speed, params.max_shove_impulse);
-            if impulse > 0.0 {
-                body_apply_linear_impulse(&mut self.world, body, mul_sv(impulse, away), point, true);
-                self.wrote(object);
-            }
-        }
+        touched.into_iter().map(|(o, (depth, _, _, away, point))| (o, LightTouch { depth, away, point })).collect()
     }
 }
 
@@ -1014,6 +1025,28 @@ impl PhysicsWorld {
 
 /// The least level part of a touch's unit normal that still pushes a player on the ground.
 const MIN_LEVEL: f32 = 0.05;
+
+/// A player's deepest touch of a light body: how far in, which way is out of the player, and where.
+pub(crate) struct LightTouch {
+    pub(crate) depth: f32,
+    pub(crate) away: Vec3,
+    pub(crate) point: Pos,
+}
+
+/// The impulse a player moving at `velocity` shoves the light body it touches with ([`PhysicsWorld::shove`]), if any.
+pub(crate) fn shove_impulse(
+    world: &World,
+    body: BodyId,
+    touch: &LightTouch,
+    velocity: Vec3,
+    params: &PlayerParams,
+    dt: f32,
+) -> Option<f32> {
+    let closing = dot(sub(velocity, body_get_linear_velocity(world, body)), touch.away);
+    let speed = min_float(max_float(closing, 0.0) + max_float(touch.depth, 0.0) / dt, params.max_shove_speed);
+    let impulse = min_float(body_get_mass(world, body) * speed, params.max_shove_impulse);
+    (impulse > 0.0).then_some(impulse)
+}
 
 /// How far past a move's own volumes its read box reaches, m: Box3D's queries look at fat boxes, which this box
 /// covers with room to spare [I].

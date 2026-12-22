@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica.rs b/crates/pe-replica/src/replica.rs
+index 064c5d8bbf471770570478153f8df2c8bb071241..7a9526544dcf5213f73de50858aaee47d6476646 100644
+--- a/crates/pe-replica/src/replica.rs
++++ b/crates/pe-replica/src/replica.rs
+@@ -8296,7 +8296,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         if owed || unsigned {
+             self.stale_rows = Some(next);
+             self.shadow_owe(next);
+-            if self.world.scripted() {
++            if self.world.scripted() && !off_step {
+                 self.write_motion(next);
+             }
+         }

@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica/sig_thread.rs b/crates/pe-replica/src/replica/sig_thread.rs
+index 32daac552c0083a1f029df34d327f7fae54485de..b9eef44c3a0603e59db830caa793f435b97ddec1 100644
+--- a/crates/pe-replica/src/replica/sig_thread.rs
++++ b/crates/pe-replica/src/replica/sig_thread.rs
+@@ -268,7 +268,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+                 return;
+             }
+             Some(old) => {
+-                let (kept, gone) = if old.frame.0.is_multiple_of(tenth) { (old, seed) } else { (seed, old) };
++                let (kept, gone) = if old.frame.0.is_multiple_of(tenth) && old.frame.0 == 0 { (old, seed) } else { (seed, old) };
+                 self.sig_roots.waiting = Some(kept);
+                 gone
+             }

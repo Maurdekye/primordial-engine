@@ -102,6 +102,12 @@ pub fn create_contact(world: &mut World, shape_id_a: i32, shape_id_b: i32, child
     let set_index = if set_a == AWAKE_SET || set_b == AWAKE_SET {
         AWAKE_SET
     } else {
+        // Primordial Engine fork: no body here is awake to say so.
+        for (body, set) in [(body_id_a, set_a), (body_id_b, set_b)] {
+            if set != STATIC_SET {
+                world.quiet_contacts.push(body);
+            }
+        }
         DISABLED_SET
     };
 

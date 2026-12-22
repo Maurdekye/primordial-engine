@@ -1,0 +1,300 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "92521181a170d89e0927abeb2a8c63aaf22d347b",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "--",
+    "a_signature_root_that_ends_after_a_swap"
+   ],
+   "fails": [
+    "a_signature_root_that_ends_after_a_swap"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "94356a985a8bafd3c0abd455f51cb401b14c6663",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "--",
+    "a_machine_too_slow_for_its_signature_roots"
+   ],
+   "fails": [
+    "a_machine_too_slow_for_its_signature_roots"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "091d5421e23a421e238307e6e44dc3012aaeb7f6",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "--",
+    "a_signature_root_s_thread_that_panics"
+   ],
+   "fails": [
+    "a_signature_root_s_thread_that_panics"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "6bb46d737a929e5aee821bbcd4c2d7de6ee641d6",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "--",
+    "no_signature_root_is_taken_of_a_state"
+   ],
+   "fails": [
+    "no_signature_root_is_taken_of_a_state"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "2725ba86062462a927101ca9750e1b04de122e60",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--test",
+    "restore",
+    "--",
+    "a_line_whose_signature_roots"
+   ],
+   "fails": [
+    "a_line_whose_signature_roots"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 6",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "37f6e4340f10472e28b0f8894db12d189bf0b3f0",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--test",
+    "logic",
+    "--",
+    "a_script_reads_the_same"
+   ],
+   "fails": [
+    "a_script_reads_the_same"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "red 7",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "4a9ca26ea0cc9beb2e8c5b5f650546bc67ea35e2",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "--",
+    "a_signature_frame_s_owed_state"
+   ],
+   "fails": [
+    "a_signature_frame_s_owed_state"
+   ],
+   "patch": "t7.patch"
+  },
+  {
+   "name": "red 8",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "f33841fd0ba4d7feff30c31939974a61614c0a98",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--test",
+    "restore",
+    "--",
+    "a_take_s_diff_is_known"
+   ],
+   "fails": [
+    "a_take_s_diff_is_known"
+   ],
+   "patch": "t8.patch"
+  },
+  {
+   "name": "red 9",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "0e2f412abdfa0bff1b7bf099697c1eb857358c06",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "--",
+    "a_waiting_signature_root"
+   ],
+   "fails": [
+    "a_waiting_signature_root"
+   ],
+   "patch": "t9.patch"
+  },
+  {
+   "name": "red 10",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "3f8c488caf616ac70a84b2e8a221a51bb7273e4d",
+   "args": [
+    "test",
+    "-p",
+    "pe-sim",
+    "--test",
+    "store",
+    "--",
+    "objects_made_and_destroyed"
+   ],
+   "fails": [
+    "objects_made_and_destroyed"
+   ],
+   "patch": "t10.patch"
+  },
+  {
+   "name": "red 11",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "2c8f174728f5a9677de463863d4d6d60e8bc7125",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--test",
+    "fault_world",
+    "--",
+    "a_build_s_replica_takes"
+   ],
+   "fails": [
+    "a_build_s_replica_takes"
+   ],
+   "patch": "t11.patch"
+  },
+  {
+   "name": "red 12",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "2236f606fc278af1c2f050d14aa36b244190e572",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "held_chains"
+   ],
+   "fails": [
+    "an_idle_member_whose_head_only_the_base_names_does_not_hold_h"
+   ],
+   "patch": "t12.patch"
+  },
+  {
+   "name": "red 13",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "fe3b03dd83f3337a3d668d510a824c9f30e60b78",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "held_chains"
+   ],
+   "fails": [
+    "a_silent_member_does_not_limit_the_bound_while_chains_are_held"
+   ],
+   "patch": "t13.patch"
+  },
+  {
+   "name": "red 14",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "a68f62900776765d5fa65a9a439210674f2caeea",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--",
+    "sim::tests::a_joiner_takes_the_merged_world"
+   ],
+   "fails": [
+    "a_joiner_takes_the_merged_world_and_fetches_no_history"
+   ],
+   "patch": "t14.patch"
+  },
+  {
+   "name": "red 15",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "c2c7cab625dd57fb26b127a0221c4c7e6d8c78c1",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--",
+    "sim::tests::a_joiner_that_asks_three"
+   ],
+   "fails": [
+    "a_joiner_that_asks_three_seconds_late_still_gets_in_during_the_merge"
+   ],
+   "patch": "t15.patch"
+  },
+  {
+   "name": "red 16",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "2224739cb0f7ccf409dc6704295f5553fd4abdc5",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--",
+    "sim::tests::a_joiner_fetches_nothing_of_a_player_kicked"
+   ],
+   "fails": [
+    "a_joiner_fetches_nothing_of_a_player_kicked_in_the_work_being_merged"
+   ],
+   "patch": "t16.patch"
+  }
+ ]
+}

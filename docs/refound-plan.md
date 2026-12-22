@@ -21,6 +21,20 @@ the changes to @fable-reviewer to review them, and a checkpoint to me." Docket:
 - divergences are repaired with as little visibility as possible;
 - when split groups reconvene, they merge deterministically, like a git merge.
 
+**Isolation Invariance.** What happens in a large world, and what it costs, should not depend on the objects that take
+no part in it:
+- **Acting on some objects** should be the same, or nearly the same, as in a copy that holds only those objects. A
+  tower of 100 boxes that tips over should fall the same way, and cost the same, alone or among thousands of others that
+  stand still.
+- **Acting on none** should be nearly the same as in an empty world, however many objects lie at rest.
+
+This is a goal, not yet a property of the engine: several places still go over every object. It covers ordinary frames,
+rollbacks, grabs, saves, checks and what is handed to the renderer. Objects that touch count as one piece, and drawing
+depends on what is in view.
+
+New features are checked against it. If a change goes over every object when only a few changed, its review says so,
+with the cost at 1,000 and 4,000 objects.
+
 Inputs, each read in full for this plan:
 - The independent review, `<notes>`:
   - 00, the summary;

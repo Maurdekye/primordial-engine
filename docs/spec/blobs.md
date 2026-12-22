@@ -43,6 +43,31 @@ store sits outside the hashed state, so the order bytes arrive in changes no roo
 Why pull, not push: a joiner and a member that was away need pull anyway, and pull costs one round trip more than
 push. Push from the author may come later, once measured.
 
+## 2a. Files: a manifest and its chunks
+
+A file in the world (world-model.md 3.2, `File`, `Picture` and a clip's `Sound`) is a **manifest**, a blob naming its
+**chunks**, each an ordinary blob (`pe_blobs::file`; @ticket:primordial-engine/in-world-file-sharing-with-files-shown-as-icons-i):
+
+`"PEF1" ‖ length u64 little-endian ‖ each chunk's hash, 32 bytes`
+
+- **Chunks are 1 MiB,** the last one shorter, so their lengths follow from the file's and a file has one manifest. Equal
+  files are stored once, whatever their objects are called: the name is not in it.
+- **A file of up to 7 MiB** has a manifest of at most 236 bytes, which travels in its entry (the inline class). A longer
+  one's is fetched like any display blob.
+- **What is a manifest is decided by the field that names it,** `File.content`, `Sound.asset`,
+  `Picture.content` or one of `Playlist.clips`, never by
+  the bytes. So a chunk is never read as a manifest, and nothing nests.
+- **Fetching** (`Fetcher::note_file`): the manifest is noted, and once it is here its chunks are, with the same author as the
+  hint. One whose length doesn't match its number of chunks, or of a file over the limit, is counted
+  (`Stats::bad_files`) and brings nothing more. The chunks meet the same caps as any blob.
+- **The recheck** counts a named file's chunks as named, so they are neither retired nor refused to an asker while an
+  object holds the file.
+- **Saves and copies** (`pe_world::content`) hold a file's chunks with its manifest. A home whose file is still coming in
+  saves without the bytes it lacks and says how many; its row names them still. Taking out or keeping a copy of such an
+  object is refused until they are here, and a visitor who browses without joining can't take a file's object at all,
+  since they couldn't fetch its chunks.
+- **The limit** is 16 MiB a file for now, since the store is in memory and a save holds every byte.
+
 ## 3. Messages (Bulk lane)
 
 Each message is the format byte `1`, a kind byte and a body. It has one encoding: a list's count is implied by its

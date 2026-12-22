@@ -1,0 +1,13 @@
+diff --git a/crates/pe-agree/src/node.rs b/crates/pe-agree/src/node.rs
+index 857d45d6f0f57b4df5bcec4b8c1d578c2549484b..0edbf3a1f7b6c29054747ebe8c189de6a1f41f17 100644
+--- a/crates/pe-agree/src/node.rs
++++ b/crates/pe-agree/src/node.rs
+@@ -1366,7 +1366,7 @@ impl Node {
+                 let key = ChainKey { author: *m, chain: c.chain };
+                 // One counted above. The log can hold a chain's old entries and not its head: a joiner is sent what an idle
+                 // member did before its base, while its world names the end.
+-                if keys.contains(&key) && head(&key).is_some() {
++                if keys.contains(&key) {
+                     continue;
+                 }
+                 if but.contains(&c.chain) {

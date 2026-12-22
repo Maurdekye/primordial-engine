@@ -1,0 +1,14 @@
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index afa32aaaa949cb995604a861606c005e5a99599a..65b1fdc0f0df086a09e30a2d499ad80e06bcb4bb 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -3594,7 +3594,8 @@ impl Sim {
+         let settled = self.agree.horizon_but_held()?;
+         let bound = settled.0.saturating_sub(u64::from(self.clock.rate_hz())).min(self.replica.frame().0);
+         let grid = self.cut_every.max(1);
+-        take_bound(Frame(bound / grid * grid), at_least)
++        let _ = grid;
++        take_bound(Frame(bound), at_least)
+     }
+ 
+     /// The frame a world taken is asked at or below ([`take_bound`]).

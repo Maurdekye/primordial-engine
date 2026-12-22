@@ -231,8 +231,11 @@ pub(crate) fn note_moves(world: &mut World) {
     let Some(mut log) = world.moves.take() else { return };
     for type_ in [BodyType::Dynamic, BodyType::Kinematic] {
         let tree = &world.broad_phase.trees[type_ as usize];
-        log.buf.clear();
-        log.buf.resize(tree.proxy_capacity().max(1) as usize, 0);
+        // Grown only: filling it anew would go over every proxy at every step.
+        let capacity = tree.proxy_capacity().max(1) as usize;
+        if log.buf.len() < capacity {
+            log.buf.resize(capacity, 0);
+        }
         let n = tree.gather_moved_proxies(&mut log.buf) as usize;
         for i in 0..n {
             let proxy = log.buf[i];
