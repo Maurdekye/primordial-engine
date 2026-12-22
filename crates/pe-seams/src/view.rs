@@ -734,6 +734,9 @@ pub struct HeadView {
     pub rotation: [f32; 4],
     /// The local member's head: drawn by no one, as the camera is there.
     pub own: bool,
+    /// (S5 v1.17) The player is away: in this domain, but present in another (world-model.md 8.2, `Away`). Their body
+    /// stands idle, with its eyes shut.
+    pub away: bool,
 }
 
 /// The frame view.

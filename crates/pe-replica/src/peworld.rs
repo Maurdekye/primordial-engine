@@ -947,6 +947,7 @@ impl WorldModel for PeWorld {
                     head_rot: p.head_rot,
                     prev_head: p.prev_head,
                     tracked: p.tracked != 0,
+                    away: p.away != 0,
                 })
             })
             .collect()

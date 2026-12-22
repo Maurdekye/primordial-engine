@@ -1612,6 +1612,7 @@ fn walkers(f: u64, me: MemberKey, them: MemberKey) -> Arc<FrameView> {
         pos: at(x, 1.6, -2.0),
         rotation: [0.0, 0.0, 0.0, 1.0],
         own,
+        away: false,
     };
     v.heads = vec![head(them, 1, x, false), head(me, 2, x + 3.0, true)];
     Arc::new(v)

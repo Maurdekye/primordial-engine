@@ -2327,6 +2327,7 @@ mod tests {
             pos: Pos::ORIGIN,
             rotation: [0.0, 0.0, 0.0, 1.0],
             own,
+            away: false,
         };
         let mut v = pe_seams::view::FrameView {
             objects: vec![hand(1, me, true), hand(2, b, false), hand(3, b, false)],
@@ -2434,6 +2435,7 @@ mod tests {
             pos: head.pos,
             rotation: [q.x, q.y, q.z, q.w],
             own: false,
+            away: false,
         }
     }
 

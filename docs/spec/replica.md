@@ -1808,7 +1808,9 @@ back in time, and the first view there marks what it corrected (below). The repl
   offset over the floor turned by the heading, and turned by the heading (`players::rig`), so the tracked head stands
   over the feet; before the body exists, and in a world without bodies, it stays the identity. `heads` has one
   `HeadView` per body, in member order: its member, its body, the head's world pose (over the feet at the head's
-  height, turned by the heading) and `own` on the local member's. `body_of` (pe-world's view objects) is on a body
+  height, turned by the heading) `own` on the local member's, and
+  `away` (S5 v1.17) on one whose player is present in another domain (world-model.md 8.2), for drawing their eyes shut
+  (render.md 8.5). `body_of` (pe-world's view objects) is on a body
   and its non-hand children, and the replica marks the local member's `OWN_BODY` and gives every body part its
   body's velocities, from its player, so a drawn capsule extrapolates with the body.
 - **Fingers** (S5 v1.15): each hand object's `fingers` is its newest recorded finger set (world-model.md 8.1,

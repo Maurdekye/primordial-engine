@@ -563,6 +563,30 @@ fn a_voided_move_rolls_my_walk_back_to_the_other_machine_s() {
     assert_eq!(heading(&one), heading(&two), "the next Move's heading on both");
 }
 
+/// A player away (present in another domain) shows as such on their head in the view, on every member's machine, until
+/// their next Move brings them back: what shuts and opens the drawn body's eyes (render.md 8.5).
+#[test]
+fn an_away_player_s_head_says_so_until_their_next_move() {
+    let world = plane();
+    let (b0, b1) = (body_of(&world, 0), body_of(&world, 1));
+    let mut b = EntryBuilder::on_line(&keys(), 0, LINE);
+    let mut s = Source::default();
+    s.add(input(&mut b, 1, &walk(b0, [0, 0], 0, 0)));
+    s.add(input(&mut b, 20, &Input::Away { body: b0 }));
+    s.add(input(&mut b, 60, &walk(b0, [0, 0], 0, 0)));
+    let mut mine = replica_of(world.clone(), Some(member(0)));
+    let mut theirs = replica_of(world, Some(member(1)));
+    for (frame, want) in [(10, false), (30, true), (50, true), (70, false)] {
+        for r in [&mut mine, &mut theirs] {
+            r.advance(Frame(frame), &mut s);
+            let v = r.view();
+            let away = |body| v.heads.iter().find(|h| h.body == body).map(|h| h.away);
+            assert_eq!((away(b0), away(b1)), (Some(want), Some(false)), "at frame {frame}");
+        }
+    }
+    assert_eq!((mine.faults(), theirs.faults()), (0, 0));
+}
+
 /// A recentre (@design-reviewer's drive-side guard): the head jumps 2 m in the rig frame in one sample. The body takes
 /// no room step and stays where it stood; the view's rig moves instead, so the tracked head is still over the feet.
 #[test]

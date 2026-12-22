@@ -66,6 +66,16 @@ pub fn palette_of(member: &MemberKey, palettes: u32) -> u32 {
 /// 15); this evens it out, at the price of a waving hand trailing by its speed times this.
 pub const HAND_EASE: f64 = 0.03;
 
+/// How long the eyes take to shut or to open, seconds [I, tuning].
+pub const EYES_SHUT_SECS: f32 = 0.2;
+
+/// How far the eyes are shut (0 to 1) `dt` seconds after `last`, going to shut while the player is `away` and to open
+/// while they are here.
+fn eyes_next(last: f32, away: bool, dt: f64) -> f32 {
+    let step = dt.max(0.0) as f32 / EYES_SHUT_SECS;
+    if away { (last + step).min(1.0) } else { (last - step).max(0.0) }
+}
+
 /// A remote hand's place, in metres from the drawn feet, kept between display frames.
 #[derive(Clone, Copy, Debug)]
 struct HandEase {
@@ -99,6 +109,8 @@ struct Player {
     time: f64,
     /// Left then right; another player's only.
     hands: [Option<HandEase>; 2],
+    /// How far the eyes are shut ([`eyes_next`]).
+    eyes_shut: f32,
 }
 
 /// The players' display memory, by member.
@@ -235,9 +247,12 @@ impl Avatars {
                 feet: feet.pos,
                 time,
                 hands: [None, None],
+                // Someone first seen away has their eyes shut already.
+                eyes_shut: f32::from(h.away),
             });
             let dt = time - player.time;
             player.time = time;
+            player.eyes_shut = eyes_next(player.eyes_shut, h.away, dt);
             let eased = std::mem::take(&mut player.hands);
             let mut hands = [None, None];
             let mut grips = [None, None];
@@ -304,6 +319,7 @@ impl Avatars {
                     })
                 },
                 palms: if h.own { self.own_palms } else { [None, None] },
+                eyes_shut: player.eyes_shut,
             };
             let mut pose = FoxPose::default();
             player.driver.pose(fox, rig, &input, &mut pose);
@@ -435,8 +451,14 @@ mod tests {
             },
         ];
         objects.sort_by_key(|o| o.id);
-        let head =
-            |member, body: u128, pos, own| HeadView { member, body: ObjectId::from_u128(body), pos, rotation: ID, own };
+        let head = |member, body: u128, pos, own| HeadView {
+            member,
+            body: ObjectId::from_u128(body),
+            pos,
+            rotation: ID,
+            own,
+            away: false,
+        };
         let view = FrameView {
             frame: Frame(1),
             domain: DomainId::default(),
@@ -539,6 +561,32 @@ mod tests {
         assert!(ids.contains(&ObjectId::from_u128(5)));
         assert!(![3, 4].map(ObjectId::from_u128).iter().any(|i| ids.contains(i)) && !ids.contains(&ObjectId::NONE));
         assert!(scene.front.iter().any(|i| i.id == ObjectId::from_u128(2)), "the desktop's own hand stays");
+    }
+
+    /// A player who goes away shuts their eyes over [`EYES_SHUT_SECS`], and opens them as long when they are back; one
+    /// first seen away (this player joined later) has them shut from the first frame.
+    #[test]
+    fn a_player_who_goes_away_shuts_their_eyes_and_opens_them_when_back() {
+        let (own, other) = (MemberKey([1; 32]), MemberKey([2; 32]));
+        let (mut view, mut frame) = world(own, other);
+        let mut a = Avatars::default();
+        let mut shut_at = |a: &mut Avatars, ms: i64, away: bool| {
+            frame.t_draw = HostTime::from_millis(1000 + ms);
+            view.heads[1].away = away;
+            let mut scene = Scene::displayed(&view, &frame);
+            a.apply(&mut scene, &view, &frame, OwnFox::Hidden);
+            a.drivers[&other].eyes_shut
+        };
+        assert_eq!(shut_at(&mut a, 0, false), 0.0);
+        assert_eq!(shut_at(&mut a, 10, false), 0.0);
+        let half = shut_at(&mut a, 110, true);
+        assert!((half - 0.5).abs() < 1e-3, "half shut after 0.1 s: {half}");
+        assert_eq!(shut_at(&mut a, 300, true), 1.0);
+        assert_eq!(shut_at(&mut a, 5_000, true), 1.0, "and they stay shut");
+        let half = shut_at(&mut a, 5_100, false);
+        assert!((half - 0.5).abs() < 1e-3, "half open after 0.1 s: {half}");
+        assert_eq!(shut_at(&mut a, 5_300, false), 0.0);
+        assert_eq!(shut_at(&mut Avatars::default(), 0, true), 1.0, "first seen away");
     }
 
     /// An empty remote hand stands at the view's hand-from-feet offset from the drawn feet (12-21 point 15), as the

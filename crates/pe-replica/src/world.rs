@@ -335,6 +335,8 @@ pub struct PlayerRow {
     pub head_rot: [f32; 4],
     pub prev_head: [f32; 3],
     pub tracked: bool,
+    /// The owner is away (pe-world's `Player::away`). For the view only: no step reads it here.
+    pub away: bool,
 }
 
 /// A claim (world-model.md 7.2): `hand` holds `object` since frame `since`.

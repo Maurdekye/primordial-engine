@@ -226,14 +226,14 @@ pub fn rig(row: &PlayerRow) -> Option<RigTransform> {
 }
 
 /// Every player's head at the view's frame (S5 v1.12), in member order: over its feet at the head's height, turned
-/// by the heading, `own` on `local`'s.
+/// by the heading, `own` on `local`'s, `away` on those whose player is away.
 pub fn heads(rows: &[PlayerRow], local: Option<MemberKey>) -> Vec<HeadView> {
     let mut v: Vec<HeadView> = rows
         .iter()
         .filter_map(|r| {
             let pos = r.feet.checked_add(Offset([0.0, f64::from(r.head_pos[1]), 0.0])).ok()?;
             let rotation = mul(heading_rotation(r.heading), r.head_rot);
-            Some(HeadView { member: r.owner, body: r.body, pos, rotation, own: local == Some(r.owner) })
+            Some(HeadView { member: r.owner, body: r.body, pos, rotation, own: local == Some(r.owner), away: r.away })
         })
         .collect();
     v.sort_by_key(|h| h.member);
@@ -269,6 +269,7 @@ mod tests {
             head_rot: [0.0, 0.0, 0.0, 1.0],
             prev_head: head,
             tracked: true,
+            away: false,
         }
     }
 

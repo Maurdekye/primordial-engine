@@ -929,6 +929,12 @@ seven palettes. Display only: nothing here changes what the simulation computes.
     them (a controller, tracking lost), closes by the grip their hand entries carry (S5's `ViewObject::grip`), from
     open to fist, every finger alike [the user: "Grip-only now, recorded fingers after"]. A hand with neither keeps
     the clips' fingers. Display only, like the rest of the fox.
+  - eyes [the user: "when you arent in a world, your eyes close"; "make his eye geometry actually close shut instead
+    of changing the eye texture"]: a player who is present in another domain (S5's `HeadView::away`) has their lids shut,
+    over 0.2 s each way (`avatars::EYES_SHUT_SECS`); someone first seen away has them shut at once. The eye's own
+    geometry closes: the edges of its opening in the face follow joints under the head (`EyelidUpper.L` and so on), moved
+    only by the clip `eyes_shut`, from open (the bind pose) at its start to shut at its end. The game plays it by place (`FoxInput::eyes_shut`, 0 to 1), not by the
+    clock. A model without that clip keeps its eyes open.
   - limit (v0.2.0): the body faces where the head faces and the gait clips only go forward, so walking backwards or
     sideways moonwalks.
 - **Where the feet come from:** the body's drawn capsule (world-model.md 8.2), whose lower end is on the feet; the
