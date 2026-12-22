@@ -7470,8 +7470,9 @@ fn the_live_line_says_what_a_re_run_has_yet_to_bring_in() {
     let during = live.live_line(&s).expect("it can tell");
     assert!(head(&during).is_none() && during.pending && during.left > 0, "{during:?}");
     assert!(during.restarts > before.restarts && during.lacked.is_empty(), "{during:?}");
+    // Two frames at a time: the re-run steps 8 an advance, so at 8 it would never come closer.
     while f < to && live.live_line(&s).is_some_and(|l| l.pending) {
-        f += K;
+        f += 2;
         live.advance(Frame(f), &mut s);
     }
     let after = live.live_line(&s).expect("it can tell");
