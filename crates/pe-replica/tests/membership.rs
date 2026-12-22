@@ -225,7 +225,9 @@ fn a_kicked_keys_entries_in_the_kicks_frame_apply_by_their_place() {
 fn the_worlds_members_and_the_fold_agree_at_every_frame_and_place() {
     let keys = keys();
     let roles = [perm::ADMIN | perm::EDIT, perm::EDIT];
-    for seed in 1..=40u64 {
+    let mut returns = [0; 2];
+    // Few returns find their player and an admin still in, so many streams.
+    for seed in 1..=200u64 {
         let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
         let mut rnd = |n: u64| {
             x ^= x << 13;
@@ -239,8 +241,9 @@ fn the_worlds_members_and_the_fold_agree_at_every_frame_and_place() {
             let author = rnd(5) as usize;
             let target = keys.key(rnd(5) as usize);
             let stamp = rnd(30);
-            let payload = match rnd(4) {
+            let payload = match rnd(5) {
                 0 => Bytes::from_static(pe_seams::LEAVE),
+                4 => pe_seams::Return { key: target }.encode(),
                 1 => pe_seams::Admit::new(target, roles[rnd(2) as usize]).encode(),
                 2 => pe_seams::Remove { key: target, reason: pe_seams::RemoveReason::Admin }.encode(),
                 _ => pe_seams::Remove { key: target, reason: pe_seams::RemoveReason::Departed }.encode(),
@@ -254,6 +257,8 @@ fn the_worlds_members_and_the_fold_agree_at_every_frame_and_place() {
         });
         let mut pw = PeWorld::new(world, DomainId(0));
         let table = |pw: &PeWorld| members_of(pw.world());
+        let hands =
+            |pw: &PeWorld, k| pw.hands().into_iter().filter(|h| h.owner == k).map(|h| h.hand).collect::<Vec<_>>();
         for f in 0..30 {
             assert_eq!(table(&pw), fold.table_at(Frame(f)), "seed {seed}: the table at frame {f}");
             let mut es = by_frame.remove(&f).unwrap_or_default();
@@ -261,15 +266,30 @@ fn the_worlds_members_and_the_fold_agree_at_every_frame_and_place() {
             for e in &es {
                 assert_eq!(PeWorld::phase(e), Phase::Second);
                 assert_eq!(table(&pw), fold.table_before(&gov_place(e)), "seed {seed}: before {:?}", gov_place(e));
+                let back = pe_seams::Return::of(e).flatten().map(|r| r.key);
+                let before = back.map(|k| hands(&pw, k));
                 let (outcome, _) = pw.apply(Frame(f), e);
                 let changed = fold.takes_effect(e).expect("held");
                 if changed {
                     assert!(matches!(outcome, Outcome::Applied { .. }), "seed {seed}: {outcome:?}");
                 }
+                // (M3 A8, 1i) A return by an admin gives the member new hands, one that does nothing leaves it as it was.
+                if let (Some(k), Some(before)) = (back, before) {
+                    let opened =
+                        fold.table_before(&gov_place(e)).get(&e.entry.author).is_some_and(|r| r & perm::ADMIN != 0)
+                            && changed;
+                    let old = hands(&pw, k).iter().any(|h| before.contains(h));
+                    assert!(
+                        before.is_empty() || old != opened,
+                        "seed {seed}: old hands {old}, a return in effect {opened}"
+                    );
+                    returns[usize::from(opened)] += 1;
+                }
             }
         }
         assert_eq!(table(&pw), fold.table_at(Frame(30)), "seed {seed}: at the end");
     }
+    assert!(returns.iter().all(|n| *n > 10), "returns with no effect, and in effect: {returns:?}");
 }
 
 /// Option A, row 1 (the user's rulings of 2026-12-08; M2 F4b): a forged admin claim, an `Admit` or a kick by an author

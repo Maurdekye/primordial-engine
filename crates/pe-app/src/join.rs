@@ -124,14 +124,12 @@ pub const INVITE_TAKEN: &str = "another player is using this invite: ask for a n
 /// Why a hello with this session's invite is refused once the player it bound to is a member.
 pub const INVITE_USED: &str = "this invite has been used: ask for a new one";
 
-/// What a player is told whose join finds its key still a member's: it left moments ago and its `Leave` isn't there yet,
-/// or never will be ([`crate::leave::leave_not_sent`]: the old game is gone, so nothing sends it again), or its game
-/// closed and came back, a restarted process that can't pick up its old place yet (agreement.md 8). Its own
-/// game says it once the welcome names it (crate::session's `counted_still`): net.rs welcomes a present member before
-/// the inviter is asked. The inviter's refusal, if it ever comes to one, carries the same words.
-pub const STILL_COUNTED: &str = "That session still counts you as a player. If you just left, wait a few seconds and \
-     join again. If you still see this, or your game closed or crashed, you can't come back to this session yet: to \
-     play together again, one of you starts a new session.";
+/// What a player is told whose join finds its key still a member's: it left moments ago and its `Leave` isn't there yet.
+/// A game that closed without leaving comes back in its old one's place instead ([`Inviter::on_return_request`]).
+pub const STILL_COUNTED: &str = "That session still counts you as a player. Wait a few seconds and join again.";
+
+/// Why the join of a member's game that was let back in, but hadn't finished, ends when the player starts the game again.
+pub const STARTED_AGAIN: &str = "you started the game again: join again";
 
 /// Why, as the member it dialled says it to its own player ([`couldnt_join`]).
 pub const BACK_AFTER_DROP: &str = "this session still counts them as a player";
@@ -222,8 +220,9 @@ pub struct JoinScript {
 pub enum AppMsg {
     /// B to A: the welcome passed B's checks and B's clock is ready (transport.md 5.4).
     JoinReady,
-    /// A to B: B's `Admit` is in A's chain, stamped at `stamp` (module doc). B sends nothing stamped below it.
-    JoinAdmitted { stamp: Frame },
+    /// A to B: B's `Admit` is in A's chain, stamped at `stamp` (module doc). B sends nothing stamped below it. `back`: it
+    /// is a `Return`, B's key being a member's whose other game closed (M3 A8, 1i).
+    JoinAdmitted { stamp: Frame, back: bool },
     /// B to A: B's imported world matched its donor's signed root.
     JoinImported,
     /// A to B: one of the world's scripts, to build before `JoinReady`.
@@ -249,9 +248,10 @@ impl AppMsg {
         let mut b = TAG.to_vec();
         match self {
             AppMsg::JoinReady => b.push(K_READY),
-            AppMsg::JoinAdmitted { stamp } => {
+            AppMsg::JoinAdmitted { stamp, back } => {
                 b.push(K_ADMITTED);
                 b.extend_from_slice(&stamp.0.to_le_bytes());
+                b.push(u8::from(*back));
             }
             AppMsg::JoinImported => b.push(K_IMPORTED),
             AppMsg::JoinScript(s) => {
@@ -286,8 +286,9 @@ impl AppMsg {
         let rest = bytes.strip_prefix(TAG)?;
         Some(match rest.split_first() {
             Some((&K_READY, [])) => Some(AppMsg::JoinReady),
-            Some((&K_ADMITTED, n)) => {
-                <[u8; 8]>::try_from(n).ok().map(|n| AppMsg::JoinAdmitted { stamp: Frame(u64::from_le_bytes(n)) })
+            Some((&K_ADMITTED, [n @ .., back @ (0 | 1)])) => {
+                let stamp = <[u8; 8]>::try_from(n).ok().map(|n| Frame(u64::from_le_bytes(n)));
+                stamp.map(|stamp| AppMsg::JoinAdmitted { stamp, back: *back == 1 })
             }
             Some((&K_IMPORTED, [])) => Some(AppMsg::JoinImported),
             Some((&K_CANCELLED, [])) => Some(AppMsg::JoinCancelled),
@@ -342,6 +343,8 @@ pub(crate) struct AgreeAt {
     pub(crate) epoch: u64,
     /// (A2) When this member last took a message signed by each joiner it watches (`Agreement::last_heard`).
     pub(crate) heard: BTreeMap<MemberKey, HostTime>,
+    /// (M3 A8, 1i) What agreement knows of each returning member's membership (`Agreement::membership_of`).
+    pub(crate) back: BTreeMap<MemberKey, pe_seams::KnownMembership>,
 }
 
 /// A join's steps at the inviter, in order (module doc).
@@ -435,6 +438,10 @@ struct Join {
     /// Its link came up here (pe-net's `LinkUp`). Only such a link's close fails the join ([`Inviter::on_link_down`]):
     /// a dial pe-net closed before it came up isn't the joiner's link.
     up: bool,
+    /// (M3 A8, 1i) A member's, whose old game closed: its new game comes in by a `Return` in place of an `Admit`. How its
+    /// membership was open when this join began: once that is no longer so (it left, was kicked, or another admin let
+    /// it back in), the join fails before anything is written.
+    back: Option<Option<pe_seams::Opening>>,
 }
 
 impl Join {
@@ -458,6 +465,7 @@ impl Join {
             awaiting_since: None,
             awaiting: false,
             up: false,
+            back: None,
         }
     }
 }
@@ -510,7 +518,11 @@ pub struct Inviter {
     kick_out: Option<(MemberKey, RemoveReason)>,
     /// Joiners another member admitted, watched for the backup kick ([`Inviter::backup_tick`]): each `Admit`'s stamp,
     /// when this member first held it, and its author where agreement says (`None` until it does).
-    watched: BTreeMap<MemberKey, (Frame, HostTime, Option<MemberKey>)>,
+    /// and whether by a `Return` (M3 A8, 1i).
+    watched: BTreeMap<MemberKey, (Frame, HostTime, Option<MemberKey>, bool)>,
+    /// (M3 A8, 1i) Each returning member's last announced next stamp, as of the tick: its `Return` waits until its stamp
+    /// is at or above it ([`pe_seams::KnownMembership::next`]).
+    back_next: BTreeMap<MemberKey, Frame>,
     acts: Vec<Act>,
     notices: Vec<String>,
     pub stats: JoinStats,
@@ -555,6 +567,7 @@ impl Inviter {
             kicks: Vec::new(),
             kick_out: None,
             watched: BTreeMap::new(),
+            back_next: BTreeMap::new(),
             acts: Vec::new(),
             notices: Vec::new(),
             stats: JoinStats::default(),
@@ -895,6 +908,14 @@ impl Inviter {
                 continue;
             }
             let perms = j.perms;
+            if j.back.is_some() {
+                // Its old game may have stamped up to there (a lead of seconds at most).
+                if self.back_next.get(&key).is_some_and(|next| *next > stamp) {
+                    continue;
+                }
+                self.admit_out = Some((key, stamp));
+                return Some(pe_seams::Return { key }.encode().to_vec());
+            }
             if self.full(&members) {
                 self.fail_key(key, crate::address::FULL, &members);
                 continue;
@@ -914,7 +935,16 @@ impl Inviter {
         if undone {
             self.watched.remove(&key);
         } else if key != self.me {
-            self.watched.entry(key).or_insert((at, now, by));
+            self.watched.entry(key).or_insert((at, now, by, false));
+        }
+    }
+
+    /// (M3 A8, 1i) [`Inviter::note_joined`] for a member whose new game came in (`AgreeEvent::Returned`): watched afresh.
+    pub fn note_returned(&mut self, key: MemberKey, at: Frame, undone: bool, by: MemberKey, now: HostTime) {
+        if undone {
+            self.watched.remove(&key);
+        } else if key != self.me {
+            self.watched.insert(key, (at, now, Some(by), true));
         }
     }
 
@@ -938,7 +968,7 @@ impl Inviter {
         let wait_frames = (u128::from(wait) * u128::from(rate_hz)).div_ceil(1_000_000_000) as u64;
         let joins = &self.joins;
         let mut due = Vec::new();
-        self.watched.retain(|key, (at, held, by)| {
+        self.watched.retain(|key, (at, held, by, back)| {
             if !members.contains(key) || signed(*key) {
                 return false;
             }
@@ -959,7 +989,7 @@ impl Inviter {
             let from = heard(*key).map_or(*held, |h| (*held).max(h));
             let waited = u64::try_from(now.0.saturating_sub(from.0)).unwrap_or(0) >= wait;
             if waited && present.0 >= at.0.saturating_add(wait_frames) && !joins.contains_key(key) {
-                due.push(*key);
+                due.push((*key, *back));
                 return false;
             }
             true
@@ -967,9 +997,11 @@ impl Inviter {
         if self.admin != Some(true) {
             return;
         }
-        for key in due {
+        for (key, back) in due {
             if !self.kicks.iter().any(|(k, _)| *k == key) {
-                self.kicks.push((key, RemoveReason::Admin));
+                // A member that came back is taken out as by its own leave, never kicked: it did nothing, and keeps its
+                // place on a Private world's list.
+                self.kicks.push((key, if back { RemoveReason::Departed } else { RemoveReason::Admin }));
                 self.notices.push(removed_stuck(key));
             }
         }
@@ -1135,6 +1167,42 @@ impl Inviter {
         members: &[MemberKey],
         now: HostTime,
     ) -> bool {
+        self.on_request(peer, token, from, members, None, now)
+    }
+
+    /// (M3 A8, 1i) A join request from a member's other game: its old one closed without a leave, or crashed. It goes the
+    /// way of any join, by the same invite or ticket and on the same visibility, but no list or cap keeps out who is in
+    /// already, its welcome names the others, and its entry is a `Return` ([`Inviter::take_entry`]). `opened`: how its
+    /// membership is open now. A try of an earlier game of its ends here; one admitted already, but not finished, is
+    /// taken out first, and the player dials again.
+    pub fn on_return_request(
+        &mut self,
+        peer: MemberKey,
+        token: &[u8],
+        from: Option<std::net::SocketAddr>,
+        opened: Option<pe_seams::Opening>,
+        members: &[MemberKey],
+        now: HostTime,
+    ) -> bool {
+        let others: Vec<MemberKey> = members.iter().copied().filter(|m| *m != peer).collect();
+        if self.find(peer).is_some_and(|j| j.step >= Step::Admitted) {
+            self.fail_as(peer, STARTED_AGAIN, RemoveReason::Departed, members);
+            return true;
+        }
+        self.joins.remove(&peer);
+        self.builders.remove(&peer);
+        self.on_request(peer, token, from, &others, Some(opened), now)
+    }
+
+    fn on_request(
+        &mut self,
+        peer: MemberKey,
+        token: &[u8],
+        from: Option<std::net::SocketAddr>,
+        members: &[MemberKey],
+        back: Option<Option<pe_seams::Opening>>,
+        now: HostTime,
+    ) -> bool {
         // A member without an admin grant lets nobody in (piece A): a member's own key goes on to its own answer, and
         // so does the joiner this member already admitted, redialling before its key is in the present set: welcoming it
         // again stamps no admin action (@neon-reviewer's L2 on piece A).
@@ -1154,7 +1222,7 @@ impl Inviter {
             // another session's invite (the session-row flake).
             && self.address.as_ref().is_some_and(|a| a.takes_token(token, crate::net::unix_now()))
         {
-            return self.on_address_join(peer, from, members, now);
+            return self.on_address_join(peer, from, members, back, now);
         }
         match self.find(peer).map(|j| (j.failed, j.step)) {
             Some((false, step)) => {
@@ -1206,10 +1274,12 @@ impl Inviter {
             None if !self.expired() && peer != DEV_MEMBER => {
                 if token != self.invite.id {
                     self.held.insert(peer, now);
-                } else if let Some(why) = self.private_refusal(peer, members).or(self.invite_refusal(peer)).or(
-                    // MAX_PLAYERS already (B5): as by address.
-                    self.full(members).then_some(crate::address::FULL),
-                ) {
+                } else if let Some(why) =
+                    (self.private_refusal(peer, members).filter(|_| back.is_none())).or(self.invite_refusal(peer)).or(
+                        // MAX_PLAYERS already (B5): as by address.
+                        self.full(members).then_some(crate::address::FULL),
+                    )
+                {
                     self.acts.push(Act::Refuse(peer, refusal(why)));
                     self.notices.push(couldnt_join(peer, why));
                 } else {
@@ -1218,7 +1288,8 @@ impl Inviter {
                     self.stats.by_invite += 1;
                     self.notices.push(joining_by_invite(peer));
                     self.invite_bound = Some(peer);
-                    self.builders.insert(peer, Join::new(peer, Role::Joiner.perms(), members, now));
+                    let join = Join { back, ..Join::new(peer, Role::Joiner.perms(), members, now) };
+                    self.builders.insert(peer, join);
                     self.welcome(peer, now);
                 }
                 true
@@ -1235,13 +1306,14 @@ impl Inviter {
         peer: MemberKey,
         from: Option<std::net::SocketAddr>,
         members: &[MemberKey],
+        back: Option<Option<pe_seams::Opening>>,
         now: HostTime,
     ) -> bool {
         let Some(a) = &self.address else { return false };
         let visibility = a.visibility();
         // (The Private item) First, so a key without an invite learns nothing else about the domain: not whether it is
         // closed, LAN only or full. A key that is a member already isn't judged by the list (@engine-architect's 2).
-        let why = if !a.admits_key(peer) && !members.contains(&peer) {
+        let why = if back.is_none() && !a.admits_key(peer) && !members.contains(&peer) {
             Some(crate::address::NOT_NOW)
         } else if visibility == pe_world::components::Visibility::Closed {
             Some(crate::address::NOT_OPEN)
@@ -1268,7 +1340,7 @@ impl Inviter {
         self.stats.by_address += 1;
         self.notices.push(joining_by_address(peer));
         let mut j = Join::new(peer, Role::Joiner.perms(), members, now);
-        (j.source, j.by_address) = (from.map(|f| source_of(f.ip())), true);
+        (j.source, j.by_address, j.back) = (from.map(|f| source_of(f.ip())), true, back);
         self.builders.insert(peer, j);
         self.welcome(peer, now);
         true
@@ -1374,8 +1446,9 @@ impl Inviter {
                 j.since = now;
                 j.stamp = Some(stamp);
                 self.stats.admitted += 1;
-                self.notices.push(joining(key));
-                self.acts.push(Act::Send(key, AppMsg::JoinAdmitted { stamp }));
+                let back = j.back.is_some();
+                self.notices.push(if back { rejoining(key) } else { joining(key) });
+                self.acts.push(Act::Send(key, AppMsg::JoinAdmitted { stamp, back }));
             }
             Err(e) => self.fail(key, &format!("agreement refused the Admit ({e:?})"), members),
         }
@@ -1404,7 +1477,9 @@ impl Inviter {
     pub fn on_tick(&mut self, agree: &dyn Agreement, now: HostTime) {
         let keys = self.joins.keys().chain(self.watched.keys()).copied();
         let heard = keys.filter_map(|k| agree.last_heard(k).map(|t| (k, t))).collect();
-        let at = AgreeAt { members: agree.present(), epoch: agree.epoch(), heard };
+        let returning = self.joins.values().chain(self.builders.values()).filter(|j| j.back.is_some());
+        let back = returning.filter_map(|j| agree.membership_of(j.key).map(|m| (j.key, m))).collect();
+        let at = AgreeAt { members: agree.present(), epoch: agree.epoch(), heard, back };
         self.tick(&at, now);
     }
 
@@ -1446,6 +1521,17 @@ impl Inviter {
         for (key, why) in stale {
             self.fail_key(key, why, members);
         }
+        // (M3 A8, 1i) A returning member whose membership is no longer the one its join began on: it left, was kicked, or
+        // another admin let it back in. Nothing was written yet; its game dials again, and is judged as it stands then.
+        let moved: Vec<MemberKey> = (self.joins.values().chain(self.builders.values()))
+            .filter(|j| !j.failed && j.step <= Step::Ready)
+            .filter(|j| j.back.is_some_and(|began| at.back.get(&j.key).is_none_or(|m| m.opened != began)))
+            .map(|j| j.key)
+            .collect();
+        for key in moved {
+            self.fail_key(key, PLAYERS_CHANGED, members);
+        }
+        self.back_next = at.back.iter().map(|(k, m)| (*k, m.next)).collect();
         for key in self.joins.keys().copied().collect::<Vec<_>>() {
             self.step_join(key, at, now);
         }
@@ -1471,7 +1557,10 @@ impl Inviter {
         // The joiner's import matched and its key is in this member's present set: it is in. Its invite is spent only
         // now, and a fresh one replaces it.
         if j.step == Step::Imported && members.contains(&key) {
-            self.notices.push(joined(key));
+            // One that came back was told by the return itself, to everyone (news.rs).
+            if j.back.is_none() {
+                self.notices.push(joined(key));
+            }
             self.stats.joined += 1;
             self.joins.remove(&key);
             if self.invite_bound == Some(key) {
@@ -1502,8 +1591,10 @@ impl Inviter {
     /// The join failed (module doc). Before its `Admit`: the joiner's link closes, the clock's members are set back,
     /// and another reply may come. After it the same, and a kick of the joiner is stamped too, so a joiner that never
     /// finished leaves everyone's present set (it may join again).
+    /// (M3 A8, 1i) A member that came back departs instead: it keeps its invitation, and its next try is an ordinary join.
     fn fail(&mut self, key: MemberKey, why: &str, members: &[MemberKey]) {
-        self.fail_as(key, why, RemoveReason::Admin, members);
+        let back = self.joins.get(&key).is_some_and(|j| j.back.is_some());
+        self.fail_as(key, why, if back { RemoveReason::Departed } else { RemoveReason::Admin }, members);
     }
 
     /// [`Inviter::fail`], the joiner's removal after its `Admit` written with `reason`: a kick, or a departure for a
@@ -1706,10 +1797,13 @@ pub fn couldnt_join_here(why: &str) -> String {
 pub enum OwnEnd {
     /// An admin's kick closed it.
     Kicked,
-    /// Its `Admit` lost its effect (the admin who admitted it was kicked before it, or held no grant there).
+    /// Its `Admit`, or the `Return` it came back by, lost its effect (the admin who wrote it was kicked before it, or held
+    /// no grant there).
     AdmissionVoid,
     /// Closed without this machine's own leave (a forged admin claim of its own, option A).
     Closed,
+    /// (M3 A8, 1i) Another game of this player's came back into the session in its place.
+    Elsewhere,
     /// Its `Admit` was past the player cap, voided in the agreed order (the user's C1 (a)).
     Full,
     /// (The split-on-proof item) An admin's game split the session from it on a proof (`Remove{me, Split}`): told as
@@ -1725,6 +1819,7 @@ pub fn removed_here(why: OwnEnd) -> String {
             "Your admission was withdrawn: the admin who let you in couldn't admit players then.".into()
         }
         OwnEnd::Closed => "Your place in the session was closed.".into(),
+        OwnEnd::Elsewhere => "You joined this session again from another game.".into(),
         OwnEnd::Full => "The session is full: another player was let in just before you.".into(),
         OwnEnd::Split => crate::split::SPLIT_OUT.into(),
     }
@@ -1754,8 +1849,8 @@ mod tests {
         };
         for m in [
             AppMsg::JoinReady,
-            AppMsg::JoinAdmitted { stamp: Frame(0) },
-            AppMsg::JoinAdmitted { stamp: Frame(u64::MAX) },
+            AppMsg::JoinAdmitted { stamp: Frame(0), back: false },
+            AppMsg::JoinAdmitted { stamp: Frame(u64::MAX), back: true },
             AppMsg::JoinImported,
             AppMsg::JoinScript(script.clone()),
             AppMsg::JoinScript(JoinScript { archive: Vec::new().into(), label: String::new(), ..script }),
@@ -2393,7 +2488,7 @@ mod tests {
         assert_eq!(inv.take_entry(&[], false, Frame(101), T0), None, "taken once");
         inv.entry_written(Ok(()), &[A], T0);
         assert_eq!(inv.join(), Some((B, Step::Admitted, false)));
-        assert_eq!(inv.take_acts(), vec![Act::Send(B, AppMsg::JoinAdmitted { stamp: Frame(100) })]);
+        assert_eq!(inv.take_acts(), vec![Act::Send(B, AppMsg::JoinAdmitted { stamp: Frame(100), back: false })]);
         assert!(inv.holds_leave(), "a join A admitted is in flight");
         assert_eq!(inv.take_notices(), vec![joining(B)]);
     }
@@ -2710,7 +2805,10 @@ mod tests {
         assert_eq!(order, [Some(c), Some(b), Some(d), None], "one a frame, by when each was ready");
         let acts = inv.take_acts();
         for (k, stamp) in [(c, 100), (b, 101), (d, 102)] {
-            assert!(acts.contains(&Act::Send(k, AppMsg::JoinAdmitted { stamp: Frame(stamp) })), "{k:?}: {acts:?}");
+            assert!(
+                acts.contains(&Act::Send(k, AppMsg::JoinAdmitted { stamp: Frame(stamp), back: false })),
+                "{k:?}: {acts:?}"
+            );
         }
         // All three are members. C imports first and is in; the others' joins go on, and hold this member's `Leave`.
         let all = AgreeAt { members: vec![me, b, c, d], epoch: 1, ..Default::default() };
@@ -3089,11 +3187,105 @@ mod tests {
         assert_eq!(inv.stats.replies_refused, 3);
     }
 
-    /// @ticket:primordial-engine/friend-test-rejoining-after-a-drop-is-refused-wi: B joined, its link dropped, and it
-    /// came back by the same invite (or another of A's). It is still a member, so it is told it can't come back to this
-    /// session yet; a third player with the invite is let in (n >= 3).
+    /// How B's membership is open in the rows below, and what agreement says of it while its old game last announced
+    /// `next`.
+    fn open_at(frame: u64) -> Option<pe_seams::Opening> {
+        let at = (Frame(frame), 0, A, pe_seams::ChainId(Hash([9; 32])), 1);
+        Some(pe_seams::Opening { at, by_return: false })
+    }
+
+    fn returning_at(members: &[MemberKey], opened: Option<pe_seams::Opening>, next: u64) -> AgreeAt {
+        let known = pe_seams::KnownMembership { opened, next: Frame(next) };
+        AgreeAt { members: members.to_vec(), epoch: 1, back: BTreeMap::from([(B, known)]), ..Default::default() }
+    }
+
+    /// B's new game, welcomed by this session's invite and ready, its scripts built.
+    fn returning(inv: &mut Inviter, members: &[MemberKey]) {
+        let id = inv.invite().id;
+        assert!(inv.on_return_request(B, &id, None, open_at(5), members, T0));
+        assert_eq!(inv.take_acts(), vec![Act::Welcome(B)]);
+        inv.offer_scripts(Vec::new(), T0);
+        inv.on_message(B, AppMsg::JoinReady, members, T0);
+        inv.take_acts();
+    }
+
+    /// (M3 A8, 1i) A member's new game comes in by a `Return`: no `Admit`, written once its stamp is at or above what the
+    /// old game last announced, and B is told which it is. Failing after that, it departs; it isn't kicked.
     #[test]
-    fn a_member_back_after_its_game_closed_is_told_it_cant_come_back_yet() {
+    fn a_member_s_new_game_comes_in_by_a_return_above_its_old_one_s_last_word() {
+        let c = MemberKey([0xcc; 32]);
+        let members = [A, B, c];
+        let (mut inv, _) = inviter();
+        inv.set_admins(Some(&members), &members);
+        returning(&mut inv, &members);
+        inv.tick(&returning_at(&members, open_at(5), 120), T0);
+        assert_eq!(inv.take_entry(&[], false, Frame(119), T0), None, "the old game may have stamped up to 120");
+        assert_eq!(inv.take_entry(&[], false, Frame(120), T0), Some(pe_seams::Return { key: B }.encode().to_vec()));
+        inv.entry_written(Ok(()), &members, T0);
+        assert!(inv.take_acts().contains(&Act::Send(B, AppMsg::JoinAdmitted { stamp: Frame(120), back: true })));
+        inv.on_link_up(B);
+        inv.on_link_down(B, &members);
+        let departed = pe_seams::Remove { key: B, reason: RemoveReason::Departed }.encode().to_vec();
+        assert_eq!(inv.take_entry(&[], false, Frame(200), T0), Some(departed));
+    }
+
+    /// (M3 A8, 1i) Who is in already takes no new place: a full session, and a Private world whose list doesn't name B,
+    /// let its new game in by the invite, and refuse a newcomer. Red with the list or the cap applied to a return.
+    #[test]
+    fn a_full_or_private_world_lets_a_member_s_new_game_back_in() {
+        let newcomer = MemberKey([0xdd; 32]);
+        let mut full = vec![A, B];
+        full.extend((2..crate::address::MAX_PLAYERS as u8).map(|i| MemberKey([i; 32])));
+        for (members, private) in [(full, false), (vec![A, B], true)] {
+            let (inv, _) = inviter();
+            let mut inv = inv.with_address([9; 32], "Home".into(), [3; 16]);
+            inv.set_admins(Some(&members), &members);
+            inv.note_private(private, vec![A]);
+            assert!(inv.on_join_request(newcomer, &[4; 8], None, &members, T0));
+            let why = if private { crate::address::NOT_NOW } else { crate::address::FULL };
+            assert_eq!(inv.take_acts(), vec![Act::Refuse(newcomer, refusal(why))]);
+            assert!(inv.on_return_request(B, &[4; 8], None, open_at(5), &members, T0));
+            assert_eq!(inv.take_acts(), vec![Act::Welcome(B)], "private {private}");
+        }
+    }
+
+    /// (M3 A8, 1i) Before the return is written, B's membership turns out to be another: it left, or another admin let it
+    /// back in. Its join fails, and nothing is written. And its game started again: before the return, the new try takes
+    /// the old one's place; after it, B is taken out first and told to join again.
+    #[test]
+    fn a_return_whose_member_has_moved_on_is_never_written() {
+        let members = [A, B];
+        for (now, opened) in [(vec![A], open_at(5)), (vec![A, B], open_at(80))] {
+            let (mut inv, _) = inviter();
+            inv.set_admins(Some(&members), &members);
+            returning(&mut inv, &members);
+            let mut at = returning_at(&now, opened, 0);
+            at.back.retain(|k, _| now.contains(k));
+            inv.tick(&at, T0);
+            assert_eq!(inv.take_entry(&[], false, Frame(200), T0), None);
+            assert!(inv.take_acts().contains(&Act::Refuse(B, refusal(PLAYERS_CHANGED))), "{now:?}");
+            assert_eq!(inv.join_of(B), None);
+        }
+        let (mut inv, _) = inviter();
+        inv.set_admins(Some(&members), &members);
+        returning(&mut inv, &members);
+        returning(&mut inv, &members);
+        inv.tick(&returning_at(&members, open_at(5), 0), T0);
+        assert!(inv.take_entry(&[], false, Frame(200), T0).is_some());
+        inv.entry_written(Ok(()), &members, T0);
+        inv.take_acts();
+        let id = inv.invite().id;
+        assert!(inv.on_return_request(B, &id, None, open_at(200), &members, T0));
+        assert!(inv.take_acts().contains(&Act::Refuse(B, refusal(STARTED_AGAIN))));
+        let departed = pe_seams::Remove { key: B, reason: RemoveReason::Departed }.encode().to_vec();
+        assert_eq!(inv.take_entry(&[], false, Frame(210), T0), Some(departed));
+    }
+
+    /// @ticket:primordial-engine/friend-test-rejoining-after-a-drop-is-refused-wi: a key the session still names, asking as
+    /// a newcomer (the hook asks for a return of a member's other game, and welcomes the same one): it is told to wait
+    /// and join again; a third player with the invite is let in (n >= 3).
+    #[test]
+    fn a_key_still_counted_is_told_to_wait_and_join_again() {
         for token in [[4u8; 8], [5u8; 8]] {
             let (mut inv, _) = inviter();
             assert!(inv.on_join_request(B, &token, None, &[A, B], T0), "the inviter answers it itself");
