@@ -755,6 +755,11 @@ impl Job {
                 return Err(format!("Your changes here aren't being saved: {e:?}"));
             }
         };
+        // Only a note on the page: a save that leaves scripts out has gone through, so the player may go on (Leave,
+        // another domain).
+        if let Some(p) = self.page.get() {
+            p.note(scripts_unsaved(content.skipped_rows));
+        }
         let bytes = compared(&content);
         let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
         if last.as_deref() == Some(bytes.as_slice()) {
@@ -784,6 +789,11 @@ impl Job {
             }
         }
     }
+}
+
+/// What My Domain's page says while the home has scripts, `rows` rows of them, which no save keeps yet.
+fn scripts_unsaved(rows: usize) -> Option<String> {
+    (rows > 0).then(|| "Scripts in your domain aren't saved yet: they're gone once it closes.".into())
 }
 
 impl Job {
@@ -1036,17 +1046,11 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    /// While a running home can't be saved (here a later version's file came in its place), its page says so, and stops
-    /// once a save goes through (@engine-architect).
-    #[test]
-    fn a_running_home_that_can_t_be_saved_says_so_on_its_page_until_it_can() {
-        let dir = temp("unsaved");
-        let store = given(dir.clone());
+    /// The page of a running home whose world is `w`, and what saves it to `store`.
+    fn saver_of(w: &pe_world::World, store: &Store) -> (std::sync::Arc<crate::mydomain::Service>, Job) {
         let line = pe_seams::LineId(pe_seams::Hash([4; 32]));
         let facts = crate::api::Facts { world_name: "Home".into(), line, rate: pe_seams::SimRate::DEFAULT, me: None };
-        let mut w = pe_world::World::new(0, pe_world::BlobStore::default());
-        w.set_frame(pe_seams::Frame(1));
-        let ports = crate::api::Ports::new(w.snapshot(pe_seams::Frame(0)), facts, || {});
+        let ports = crate::api::Ports::new(w.snapshot(w.frame()), facts, || {});
         let page = crate::mydomain::Service::new(true, store.clone(), ports.shared.clone(), Vec::new(), None);
         let page = std::sync::Arc::new(page);
         let job = Job {
@@ -1063,6 +1067,61 @@ mod tests {
             page: std::sync::OnceLock::from(page.clone()),
             failing: Default::default(),
         };
+        (page, job)
+    }
+
+    /// A home with a script is saved without it. Its page says so for as long as it is there, and the save has still
+    /// gone through, so nobody is kept in the home for it.
+    #[test]
+    fn a_home_with_a_script_says_it_isnt_saved_and_lets_its_player_go() {
+        use pe_world::edit::{Actor, AssetTarget, Op, Row, Target, Transaction};
+        let dir = temp("scripted");
+        let store = given(dir.clone());
+        let keys = pe_seams::test_util::TestKeys::new(5, 1);
+        let mut author = pe_seams::test_util::EntryBuilder::new(&keys, 0);
+        let mut w = pe_world::World::new(0, pe_world::BlobStore::default());
+        w.set_member(keys.key(0), pe_world::perm::EDIT | pe_world::perm::ADMIN);
+        let mut run = |w: &mut pe_world::World, ops| {
+            let (label, preconditions, inline, blobs) = (None, vec![], vec![], vec![]);
+            let t = Transaction { inline, actor: Actor::Person, label, preconditions, ops, blobs };
+            let e = author.next(pe_seams::Class::Edit, w.frame(), bytes::Bytes::from(t.encode()));
+            let (o, _) = w.apply_edit(w.frame(), &e);
+            assert!(matches!(o, pe_seams::Outcome::Applied { .. }), "refused: {o:?}");
+        };
+        let archive: bytes::Bytes = pe_api::builds::archive_of("// a script").expect("packs").into();
+        let v = pe_seams::Hash(pe_world::BlobRef::of(&archive).hash);
+        let hash = |b| pe_seams::Hash([b; 32]);
+        // A local one is there at once: nobody has to build it first.
+        let commit = Op::commit_script(AssetTarget::New(0), None, archive, hash(1), hash(2), hash(3), w.frame().0);
+        let tag = pe_world::script::tag_desc(&v);
+        let row = Row { component: tag.id(), instance: 0, bytes: vec![] };
+        run(&mut w, vec![Op::Register { components: vec![tag], modes: vec![] }, commit.as_local()]);
+        run(&mut w, vec![Op::Create { new: 0, parent: Target::Root, index: None, rows: vec![row] }]);
+        let (page, job) = saver_of(&w, &store);
+        for _ in 0..2 {
+            assert_eq!(job.save_latest("Leave"), Ok(()), "the second time with nothing new to write");
+            assert!(page.page().status.is_some_and(|l| l.contains("aren't saved yet")));
+        }
+        // Any other lasting line stays, and what fails is said first.
+        page.warn(Some("another line".into()));
+        assert_eq!(job.save_latest("Leave"), Ok(()));
+        assert_eq!(page.page().status.as_deref(), Some("another line"));
+        fs::write(dir.join(CONTENT), newer_home()).unwrap();
+        *job.last.lock().unwrap() = None;
+        assert!(job.save_latest("Leave").is_err());
+        assert!(page.page().status.is_some_and(|l| l.contains("aren't being saved")));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// While a running home can't be saved (here a later version's file came in its place), its page says so, and stops
+    /// once a save goes through (@engine-architect).
+    #[test]
+    fn a_running_home_that_can_t_be_saved_says_so_on_its_page_until_it_can() {
+        let dir = temp("unsaved");
+        let store = given(dir.clone());
+        let mut w = pe_world::World::new(0, pe_world::BlobStore::default());
+        w.set_frame(pe_seams::Frame(1));
+        let (page, job) = saver_of(&w, &store);
         fs::write(dir.join(CONTENT), newer_home()).unwrap();
         let _ = job.save_latest("autosave");
         let line = page.page().status.expect("a line");

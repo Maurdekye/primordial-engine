@@ -718,6 +718,8 @@ pub struct Service {
     away: AwayWorlds,
     /// A standing warning, shown when there's no status (the home session runs unsaved).
     warning: std::sync::Mutex<Option<String>>,
+    /// What is worth knowing here all the time, shown when there's nothing else to say.
+    note: std::sync::Mutex<Option<String>>,
     /// The one write to the saved home that may be running (off the menu's thread; @shader-reviewer's M2).
     writer: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
     show_clear: std::sync::atomic::AtomicBool,
@@ -781,6 +783,7 @@ impl Service {
             status: std::sync::Arc::default(),
             away: AwayWorlds::default(),
             warning: std::sync::Mutex::new(None),
+            note: std::sync::Mutex::new(None),
             writer: std::sync::Mutex::new(None),
             show_clear: std::sync::atomic::AtomicBool::new(false),
             spawner: std::sync::OnceLock::new(),
@@ -815,6 +818,12 @@ impl Service {
     /// that isn't being saved); `None` once it is over.
     pub fn warn(&self, line: Option<String>) {
         *self.warning.lock().unwrap_or_else(|e| e.into_inner()) = line;
+    }
+
+    /// Shows `line` on the page whenever neither an act's result nor a [`Service::warn`] is showing; `None` once it no
+    /// longer holds.
+    pub fn note(&self, line: Option<String>) {
+        *self.note.lock().unwrap_or_else(|e| e.into_inner()) = line;
     }
 
     /// Whether this session is the built-ins sandbox.
@@ -1022,7 +1031,8 @@ impl Service {
                 }
             })
             .or_else(|| self.unreadable.lock().unwrap_or_else(|e| e.into_inner()).clone())
-            .or_else(|| self.warning.lock().unwrap_or_else(|e| e.into_inner()).clone());
+            .or_else(|| self.warning.lock().unwrap_or_else(|e| e.into_inner()).clone())
+            .or_else(|| self.note.lock().unwrap_or_else(|e| e.into_inner()).clone());
         Page {
             here: self.here,
             in_builtins: self.in_builtins,

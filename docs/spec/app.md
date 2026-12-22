@@ -1467,8 +1467,9 @@ the user's rulings, 11-27; @coordinator-opus).
   deletes is saved too, like the owner's own changes.
 - **What is saved** (C4): every top-level object and its subtree, except the home's scenery (floor, lamp, `World
   settings`) and members' hands and bodies. Script rows are not saved yet (content v1): a script attached in the
-  home is gone at the next session. The log says how many rows were left out, and Keep in My Domain says "its
-  scripts aren't kept yet" on the page.
+  home is gone at the next session. My Domain's page says so while the home has any, and the Index says it above an
+  object's scripts, in any domain. It doesn't count as a failed save, so it keeps nobody in the home. The log says how
+  many rows were left out, and Keep in My Domain says "its scripts aren't kept yet" on the page.
 - **Away from home** the page reads the saved file only when it changes, and never writes while reading. Move, Keep
   and Add to My Domain write it on their own thread, one at a time, and the page shows "…" and then the result.
 - **Where a kept object goes** (the user, 12-01: "a random location in your domain, placed so as not to hang off of any
