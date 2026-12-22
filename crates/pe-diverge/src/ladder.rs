@@ -368,6 +368,10 @@ pub struct Diverge {
     out: Vec<Outgoing>,
     /// M2 F5's image at a signed frame ([`crate::image`]): the joiner's fetch, the donor's open asks, and the events.
     pub(crate) images: crate::image::Images,
+    /// (M3 A8, 1c-4) The members' merge reports not read by the driver yet ([`Diverge::merge_reports`]).
+    pub(crate) merge_reports: Vec<(MemberKey, Vec<crate::merging::MergeRow>)>,
+    /// When each sender's last one was read.
+    pub(crate) merge_read: BTreeMap<MemberKey, HostTime>,
     /// (M2 F6) The desync episode under way, if any ([`crate::desync`]).
     pub(crate) episode: Option<crate::desync::Episode>,
     /// (M2 F6) Modules the embedding failed to build here ([`Diverge::module_build_failed`]): a desync while one is
@@ -410,6 +414,8 @@ impl Diverge {
             actions: Vec::new(),
             out: Vec::new(),
             images: crate::image::Images::default(),
+            merge_reports: Vec::new(),
+            merge_read: BTreeMap::new(),
             episode: None,
             build_failed: BTreeSet::new(),
             unapplied: None,
@@ -764,6 +770,7 @@ impl Diverge {
             Msg::ImageAsk { at, at_least, .. } => self.on_image_ask(from, at, at_least, now),
             offer @ Msg::ImageAt { .. } => self.on_image_at(from, offer),
             Msg::ImageRefused { at, why, .. } => self.on_image_refused(from, at.line, why),
+            Msg::Merging { at, rows, .. } => self.on_merging(from, at.line, rows),
             reply => {
                 let (at, root) = reply.head();
                 let expected =

@@ -473,6 +473,12 @@ by a `Return` (section 4), whose image has all that went before, so neither clos
 between two groups of players changes nothing yet. [V, sim.rs `after_a_long_gap_what_each_does_reaches_the_other_at_once`,
 `a_player_that_leaves_right_after_a_long_gap_loses_nothing_of_it`, `a_rejoin_closes_no_chain_of_the_player_who_stayed`.]
 
+**Joining while the others merge** (M3 A8, 1c-4; divergence.md 4.5d). A few times a second each member looks at what its live
+world lacks (`Sim::report_merges`), and tells the others while that is a merge. A joiner whose world started above the
+absent player's work waits for it (`Sim::take_merged`) and takes a finished member's world in one piece; it plays
+meanwhile. A silent member that still counts as present and vouches for a kick a report named can keep it from signing for
+long: that member is never dropped automatically.
+
 ### 3.3 The shown present (B): the simulation at the moment the headset shows
 
 **Optional, on by default** (the user, 2026-12-21 20:56Z: "also enable the vr sim-ahead by defsult"; it was off by

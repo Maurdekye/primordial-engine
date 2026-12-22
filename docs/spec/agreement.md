@@ -49,6 +49,14 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     A receipt of the `Leave` says all of it is there. Linked at once, it would take the leaver out, and the horizon would
     pass work still to come, which nothing re-runs below it.
   - [V, node_tests/chains.rs.]
+- **Chains another member is merging** (M3 A8, 1c-4; S3 v1.33). A joiner that waits to take a merged world asks nobody for
+  the chains it holds back (`Agreement::hold_fetch`); what comes of them unasked is taken in. `horizon_but_held` is the
+  settled frame with those chains left out, an upper bound to ask a world at, never one to sign or settle by. An entry below
+  the base is told of once per chain and lower stamp (`BelowBase`), so holding one chain hides no other of its author's.
+  (Rows in `node_tests/held_chains.rs`.) `Agreement::behind` names what a world lacks of each chain, by its heads, for the
+  report of a merge (divergence.md 4.5d) and for the check of an offered world. It has the kicks and admissions among them
+  too that lie below this member's own base, which its fold takes no notice of. `vouched` says whether someone besides those
+  who report an entry tells of it: its author's announcement, or another present member's receipts.
 - **Acceptance, in this order.** The author is a member (`NotMember`); shape (`check_shape`); line (signed for this
   line, else `WrongLine`); the signature (`BadSignature`); only then the rate budget (`RateExceeded`), so a forged
   entry never spends an honest author's tokens (@design-reviewer, Medium 1). A refused entry is never
@@ -1698,9 +1706,11 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     cover down to the base again, so what relinks there is placed, and holds it until the replica says what its re-run
     reads.
 
-    Known gap: a receipt, and a frame signed alike, never go back, so after a member re-bases backwards (a history
+    A receipt, and a frame signed alike, never go back, so after a member re-bases backwards (a history
     fetch) they claim too much, and the others may let go of entries it still has to fetch when its base is older than
-    item 1. Whoever serves such an image will pin it (item 5) until the asker is in step again (M3 A8, 1c-4).
+    item 1. So whoever serves an image pins the frame of the newest one it gave the asker (item 5) until the asker is in
+    step again, at a frame past the serve, or no longer present, or until the drive is at the free space at which an absence
+    goes (M3 A8, 1c-4; `Agreement::pin_log`, pe-app's `keep_log_for_served`).
 
     In step that is about 11 min of log, some 48 MB at 2 players [I, from 4.4 MB a minute measured]; an absence adds
     about 114 MB per player-hour [I]. The index grows with it, about 5 MB an hour [I].

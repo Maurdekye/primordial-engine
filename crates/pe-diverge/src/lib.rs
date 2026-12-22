@@ -19,6 +19,7 @@ pub mod evidence;
 pub mod image;
 pub mod ladder;
 pub mod merge;
+pub mod merging;
 pub mod msg;
 
 pub use bundle::{DiffKind, FaultBundle};
@@ -27,3 +28,4 @@ pub use desync::{Desync, Standing};
 pub use evidence::BaseState;
 pub use image::{ImageAt, ImageEvent, ImageRefusal, LostWhy, Nonce};
 pub use ladder::{Action, Config, Diverge, Mutant};
+pub use merging::{Holds, MergeRow, MergeState, Next, Settle};

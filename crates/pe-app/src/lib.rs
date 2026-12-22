@@ -67,6 +67,7 @@ pub mod look;
 pub mod media;
 pub mod mediaui;
 pub mod menu;
+pub mod merging;
 pub mod movelog;
 pub mod mydomain;
 pub mod net;

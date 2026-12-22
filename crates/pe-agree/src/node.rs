@@ -788,10 +788,12 @@ pub struct Node {
     /// (M2 F6, F5's live join) A joiner's node before its `rebase`: it announces itself, keeps what members send,
     /// serves nothing, refuses `submit`, and its present set is empty.
     awaiting: bool,
-    /// (M2 F5 D) The frame the last `rebase` started from (`None` for a genesis node), and per author the lowest stamp
+    /// (M2 F5 D) The frame the last `rebase` started from (`None` for a genesis node), and per chain the lowest stamp
     /// below it already reported as `BelowBase`.
     base: Option<Frame>,
-    below_base: BTreeMap<MemberKey, Frame>,
+    below_base: BTreeMap<ChainKey, Frame>,
+    /// (M3 A8, 1c-4) The chains nothing is asked for of ([`Agreement::hold_fetch`]).
+    unasked: BTreeSet<ChainId>,
     /// Rebases so far: `present_rev` rises with each.
     rebases: u64,
     /// (M2 F6, ticket site 1) Raised whenever the present set (`cfg.members`, from the fold) changes.
@@ -1276,13 +1278,19 @@ impl Node {
     /// [`EntrySource::horizon`] takes it (the horizon is the lowest of these over the present members, held from going
     /// back): this member can count every entry `m` stamped below it as held.
     fn member_horizon(&self, m: &MemberKey) -> Frame {
+        self.member_horizon_but(m, &BTreeSet::new())
+    }
+
+    /// (M3 A8, 1c-4) [`Node::member_horizon`] with the chains of `but` left out. A member all of whose chains are left out
+    /// limits nothing.
+    fn member_horizon_but(&self, m: &MemberKey, but: &BTreeSet<ChainId>) -> Frame {
         let mut low: Option<Frame> = None;
         let keys = self.log.keys();
         if *m == self.me {
             // It stamps none below its next-stamp frame (P2-3), and holds its own but for a gap a re-base left.
             return self.own_held_through();
         }
-        let mut any = false;
+        let (mut any, mut left_out, mut unheld) = (false, false, false);
         let admitted = Some(self.opened_at(m));
         // (M2 F6, @engine-architect's (a)) An author that broke its stamping promise here is counted by its real
         // entries alone.
@@ -1311,6 +1319,10 @@ impl Node {
         for &key in keys.iter().filter(|k| k.author == *m) {
             let Some(h) = head(&key) else { continue };
             if plays_since && h < opened && !named(key.chain) {
+                continue;
+            }
+            if but.contains(&key.chain) {
+                left_out = true;
                 continue;
             }
             any = true;
@@ -1343,6 +1355,10 @@ impl Node {
                 if keys.contains(&key) {
                     continue;
                 }
+                if but.contains(&c.chain) {
+                    left_out = true;
+                    continue;
+                }
                 if self.linked_seq(&key) >= c.seq
                     && let Some(n) = counted(*next)
                 {
@@ -1350,10 +1366,13 @@ impl Node {
                     low = Some(low.map_or(h, |l| l.min(h)));
                     any = true;
                 } else {
-                    any = false;
+                    (any, unheld) = (false, true);
                     break;
                 }
             }
+        }
+        if !any && left_out && !unheld {
+            return Frame(u64::MAX);
         }
         if !any {
             // A member with no chain here counts from its admission, or else from the first frame this member
@@ -1797,6 +1816,7 @@ impl Node {
             awaiting: false,
             base: None,
             below_base: BTreeMap::new(),
+            unasked: BTreeSet::new(),
             rebases: 0,
             present_changes: 0,
             kept: cfg.members.iter().copied().collect(),
@@ -2989,7 +3009,7 @@ impl Node {
             )
             .chain(announced)
             .collect();
-        for key in &keys {
+        for key in keys.iter().filter(|k| !self.unasked.contains(&k.chain)) {
             // (M3 A8, own-chain) Its own chains too: a re-base below what left memory leaves a gap in them, and a key
             // back in a new process holds its old chain only as far as its base names it. In play they have none.
             let checked = self.seen_high.get(key).copied().unwrap_or(0);
@@ -4010,10 +4030,10 @@ impl Node {
             }
             if let Some(b) = self.base
                 && stamp < b
-                && self.below_base.get(&key.author).is_none_or(|low| stamp < *low)
+                && self.below_base.get(&key).is_none_or(|low| stamp < *low)
             {
-                self.below_base.insert(key.author, stamp);
-                self.events.push(AgreeEvent::BelowBase { at: stamp, author: key.author });
+                self.below_base.insert(key, stamp);
+                self.events.push(AgreeEvent::BelowBase { at: stamp, author: key.author, chain: key.chain });
             }
             self.predicted.entry(stamp).or_default().push((id, e));
             touched.insert(stamp);
@@ -4361,14 +4381,14 @@ impl Node {
                 self.hold_ahead(key, &e);
                 continue;
             }
-            // (M2 F5 D) Below the base: this replica can't apply it; pe-app fetches history. Once per author and lower
+            // (M2 F5 D) Below the base: this replica can't apply it; pe-app fetches history. Once per chain and lower
             // stamp; the entry stays predicted, so after a re-base below it it is served at its stamp.
             if let Some(b) = self.base
                 && e.entry.stamp < b
-                && self.below_base.get(&e.entry.author).is_none_or(|low| e.entry.stamp < *low)
+                && self.below_base.get(&key).is_none_or(|low| e.entry.stamp < *low)
             {
-                self.below_base.insert(e.entry.author, e.entry.stamp);
-                self.events.push(AgreeEvent::BelowBase { at: e.entry.stamp, author: e.entry.author });
+                self.below_base.insert(key, e.entry.stamp);
+                self.events.push(AgreeEvent::BelowBase { at: e.entry.stamp, author: key.author, chain: key.chain });
             }
             // At any stamp: one below the final frame is pending, and applied at its stamp (S2 v1.15).
             touched.push(e.entry.stamp);
@@ -6345,6 +6365,81 @@ impl Agreement for Node {
         self.note_own(e.entry.seq);
         self.send_all(Lane::Action, &Wire::Entries(vec![e.clone()]), &[]);
         Ok(e)
+    }
+
+    fn hold_fetch(&mut self, chains: BTreeSet<ChainId>) {
+        self.unasked = chains;
+    }
+
+    fn pin_log(&mut self, from: Option<Frame>) {
+        Node::pin_log(self, from);
+    }
+
+    fn vouched(&self, chain: ChainId, author: MemberKey, seq: u64, named: &BTreeSet<MemberKey>) -> bool {
+        let key = ChainKey { author, chain };
+        // A member that names it can't vouch for it itself, neither by its receipts nor as its author.
+        let besides = |m: &MemberKey| *m != self.me && (named.is_empty() || named.iter().any(|n| n != m));
+        let has = |m: &MemberKey| self.receipts.get(m).and_then(|r| r.get(&key)).is_some_and(|s| *s >= seq);
+        let ends = self.announced.get(&author).map(|(_, chains, _)| chains.as_slice()).unwrap_or_default();
+        let announced = ends.iter().any(|c| c.chain == chain && c.seq >= seq);
+        (announced && besides(&author)) || self.cfg.members.iter().any(|m| besides(m) && has(m))
+    }
+
+    fn behind(&self, line: &[(ChainId, u64)], below: Frame) -> Vec<pe_seams::ChainBehind> {
+        let line: BTreeMap<ChainId, u64> = line.iter().copied().collect();
+        let announced = self
+            .announced
+            .iter()
+            .flat_map(|(author, (_, chains, _))| chains.iter().map(|c| ChainKey { author: *author, chain: c.chain }));
+        let keys: BTreeSet<ChainKey> =
+            self.pred_head.keys().chain(self.seen_high.keys()).copied().chain(announced).collect();
+        let mut out = Vec::new();
+        for key in keys {
+            let has = line.get(&key.chain).copied().unwrap_or(0);
+            let have = self.linked_seq(&key);
+            // What an author who is no member hasn't sent, nobody waits for.
+            let member = self.cfg.members.contains(&key.author);
+            let last = if member { self.range_high(&key).max(have) } else { have };
+            if last <= has || self.voided_on(&key.chain, has, last) + self.held_on(&key.chain, has, last) == last - has
+            {
+                continue;
+            }
+            let stamp = |id: &EntryRef| self.log.get(&key, id).map(|e| e.entry.stamp);
+            // Here, though maybe over a hole; or it has left memory; or not here yet, and it lies at or above the head.
+            let first = self.by_seq.get(&key).and_then(|s| s.get(&(has + 1))).and_then(stamp);
+            let from = first.unwrap_or_else(|| {
+                if has < have {
+                    // (@world-chunks) What came late left memory at once, far below what is kept.
+                    return self.log.low_stamp(&key, has + 1).unwrap_or(self.kept_from);
+                }
+                let head = self.pred_head.get(&key).and_then(|(_, id)| stamp(id));
+                head.unwrap_or_else(|| self.opened_at(&key.author))
+            });
+            if from >= below {
+                continue;
+            }
+            // (@world-chunks) From here, not from the fold, which takes in none stamped below its base.
+            let lacked = |e: &&SignedEntry| ChainKey::of(e) == key && e.entry.seq > has;
+            let members = self.gov_at.values().flatten().filter(lacked).cloned().collect();
+            out.push(pe_seams::ChainBehind {
+                author: key.author,
+                chain: key.chain,
+                first: has + 1,
+                last,
+                have,
+                from,
+                members,
+            });
+        }
+        out
+    }
+
+    fn horizon_but_held(&self) -> Option<Frame> {
+        if self.unasked.is_empty() {
+            return self.horizon();
+        }
+        let low = self.cfg.members.iter().map(|m| self.member_horizon_but(m, &self.unasked)).min()?;
+        Some(self.rejudge_from.map_or(low, |r| low.min(Frame(r.0.saturating_sub(1)))))
     }
 
     fn closed_ends(&self) -> Vec<pe_seams::ChainHead> {

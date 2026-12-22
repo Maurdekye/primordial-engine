@@ -25,7 +25,7 @@ fn at_ms(s: &Sim, ms: i64) -> Frame {
 fn below_base(s: &Sim, i: usize, author: usize) -> Option<Frame> {
     let who = s.keys.key(author);
     let at = s.events[i].iter().filter_map(|e| match e {
-        AgreeEvent::BelowBase { at, author } if *author == who => Some(*at),
+        AgreeEvent::BelowBase { at, author, .. } if *author == who => Some(*at),
         _ => None,
     });
     at.min()

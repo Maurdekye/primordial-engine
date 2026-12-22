@@ -22,7 +22,7 @@ use super::{JoinBase, Node};
 const LOG_MARGIN_S: f64 = 60.0;
 
 /// The free bytes on the log's drive below which absences go.
-pub(crate) const FREE_FLOOR: u64 = 5 << 30;
+pub const FREE_FLOOR: u64 = 5 << 30;
 
 /// The free bytes below which this member's own work is warned of, if it would go next.
 pub(crate) const FREE_WARN: u64 = 6 << 30;

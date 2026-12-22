@@ -133,8 +133,15 @@ pub struct CheckedImage {
 /// (M2 F6, @fable-reviewer's question 9) The entries `source` holds that the image `c` leaves out though they are
 /// stamped below its frame: a world taken from it would lack them for good (its job is fed from the image's frame up).
 /// `None` when there are none, or the source can't tell.
-pub fn lacks_held(c: &CheckedImage, source: &dyn pe_seams::EntrySource) -> Option<usize> {
-    source.entries_past(&c.heads, c.frame).map(|v| v.len()).filter(|n| *n > 0)
+/// Not counted: entries on the chains `but` (M3 A8, 1c-4), which a joiner waits for and goes on lacking if the world
+/// taken has only others of them.
+pub fn lacks_held(
+    c: &CheckedImage,
+    source: &dyn pe_seams::EntrySource,
+    but: &std::collections::BTreeSet<ChainId>,
+) -> Option<usize> {
+    let past = source.entries_past(&c.heads, c.frame)?;
+    Some(past.iter().filter(|(chain, _, _)| !but.contains(chain)).count()).filter(|n| *n > 0)
 }
 
 pub fn check_offer(
@@ -206,6 +213,8 @@ pub struct Joiner {
     /// Whether a holder silent for [`ASK_LIMIT`], or lost partway, is passed over for good ([`Joiner::take`]), not deferred
     /// and asked again.
     pass_silent: bool,
+    /// The members merging an absent player's work ([`Joiner::set_merging`]).
+    merging: BTreeSet<MemberKey>,
     /// (Fix (a)) A join's `Admit` stamp, which the image must be at or above, and the cut grid's step in frames
     /// ([`Joiner::start_above`]).
     floor: Option<(Frame, u64)>,
@@ -243,13 +252,14 @@ impl Joiner {
         donors: Vec<(MemberKey, Option<Frame>)>,
         present: Frame,
     ) -> (Joiner, Vec<JoinerAct>) {
-        Joiner::new(line, rate_hz, donors, None, None, present)
+        Joiner::new(line, rate_hz, donors, None, None, present, BTreeSet::new())
     }
 
     /// (Fix (a), @engine-architect's ruling) A join whose image must be at or above its `Admit`, stamped at `admit`,
     /// on a cut grid of `cut_every` frames: each donor is asked at or below the later of its next stamp less
     /// [`BASE_BACK`] and the first grid frame [`ABOVE_ADMIT`] past the `Admit`, so the image holds this machine's
-    /// membership and hands, and no hole in the inviter's chain lies below them.
+    /// membership and hands, and no hole in the inviter's chain lies below them. One of `merging`
+    /// ([`Joiner::set_merging`]) is asked up to [`ABOVE_ADMIT`] before the present.
     pub fn start_above(
         line: LineId,
         rate_hz: u64,
@@ -257,8 +267,9 @@ impl Joiner {
         admit: Frame,
         cut_every: u64,
         present: Frame,
+        merging: BTreeSet<MemberKey>,
     ) -> (Joiner, Vec<JoinerAct>) {
-        Joiner::new(line, rate_hz, donors, None, Some((admit, cut_every.max(1))), present)
+        Joiner::new(line, rate_hz, donors, None, Some((admit, cut_every.max(1))), present, merging)
     }
 
     fn new(
@@ -268,6 +279,7 @@ impl Joiner {
         fixed: Option<Frame>,
         floor: Option<(Frame, u64)>,
         present: Frame,
+        merging: BTreeSet<MemberKey>,
     ) -> (Joiner, Vec<JoinerAct>) {
         let next = donors.iter().filter_map(|(k, f)| f.map(|f| (*k, f))).collect();
         let mut order: Vec<MemberKey> = Vec::new();
@@ -284,6 +296,7 @@ impl Joiner {
             next,
             fixed,
             pass_silent: false,
+            merging,
             floor,
             not_yet: BTreeMap::new(),
             lost: BTreeMap::new(),
@@ -316,7 +329,7 @@ impl Joiner {
     ) -> (Joiner, Vec<JoinerAct>) {
         let donors = holders.into_iter().map(|k| (k, None)).collect();
         let floor = at_least.map(|f| (f, cut_every.max(1)));
-        let (j, acts) = Joiner::new(line, rate_hz, donors, Some(bound), floor, present);
+        let (j, acts) = Joiner::new(line, rate_hz, donors, Some(bound), floor, present, BTreeSet::new());
         (Joiner { pass_silent: true, ..j }, acts)
     }
 
@@ -333,11 +346,17 @@ impl Joiner {
         at: Frame,
         present: Frame,
     ) -> (Joiner, Vec<JoinerAct>) {
-        Joiner::new(line, rate_hz, holders.into_iter().map(|k| (k, None)).collect(), Some(at), None, present)
+        let holders = holders.into_iter().map(|k| (k, None)).collect();
+        Joiner::new(line, rate_hz, holders, Some(at), None, present, BTreeSet::new())
     }
 
     pub fn state(&self) -> JoinerState {
         self.state
+    }
+
+    /// The members that say they are merging an absent player's work now ([`crate::merging`]).
+    pub fn set_merging(&mut self, who: BTreeSet<MemberKey>) {
+        self.merging = who;
     }
 
     /// The donor asked now, if an ask is out.
@@ -361,7 +380,11 @@ impl Joiner {
             Some((admit, grid)) => {
                 let grid = grid.max(1);
                 let up = admit.0.saturating_add(self.frames(ABOVE_ADMIT));
-                Frame(bound.max(up.checked_next_multiple_of(grid).unwrap_or(u64::MAX / grid * grid)))
+                let up = up.checked_next_multiple_of(grid).unwrap_or(u64::MAX / grid * grid);
+                // (M3 A8, 1c-4) A member that is merging an absent player's work serves its live world, of which it keeps
+                // few states back: one asked a few seconds after the `Admit` has none left in that second.
+                let late = present.0.saturating_sub(self.frames(ABOVE_ADMIT));
+                Frame(bound.max(up).max(if self.merging.contains(&donor) { late } else { 0 }))
             }
             None => Frame(bound),
         }
@@ -840,8 +863,11 @@ mod tests {
         assert_eq!(acts, vec![JoinerAct::Accept { donor: a.key() }]);
         let taken = j.taken().expect("taken").clone();
         let held = Holds(vec![(head(b.key(), 2, 7).0.chain, 7, Frame(1_100))]);
-        assert_eq!(lacks_held(&taken, &held), Some(1), "an entry at 1,100 below the image's 1,200");
-        assert_eq!(lacks_held(&taken, &Holds(vec![(head(b.key(), 2, 7).0.chain, 7, Frame(1_300))])), None);
+        assert_eq!(lacks_held(&taken, &held, &BTreeSet::new()), Some(1), "an entry at 1,100 below the image's 1,200");
+        assert_eq!(
+            lacks_held(&taken, &Holds(vec![(head(b.key(), 2, 7).0.chain, 7, Frame(1_300))]), &BTreeSet::new()),
+            None
+        );
         let acts = j.refuse_taken(a.key(), "it leaves out an entry held here".into(), p);
         assert_eq!(acts[0], JoinerAct::Refuse { donor: a.key() });
         assert!(
@@ -952,17 +978,18 @@ mod tests {
         // A announced its next stamp at 2_500: 2_500 - 600 is below the Admit, so the bound is 2_460, rounded up to
         // the grid (2_460 is on it); B announced none: its bound is p - 600, below too.
         let order = vec![(a.key(), Some(Frame(2_500))), (b.key(), None)];
-        let (mut j, acts) = Joiner::start_above(line(), 60, order.clone(), admit, 6, p);
+        let (mut j, acts) = Joiner::start_above(line(), 60, order.clone(), admit, 6, p, BTreeSet::new());
         let ask =
             |k: MemberKey, at: u64| vec![JoinerAct::Ask { from: k, at_or_below: Frame(at), at_least: Some(admit) }];
         assert_eq!(acts, ask(a.key(), 2_460));
-        let (_, acts) = Joiner::start_above(line(), 60, order.clone(), Frame(2_401), 6, p);
+        let (_, acts) = Joiner::start_above(line(), 60, order.clone(), Frame(2_401), 6, p, BTreeSet::new());
         assert!(
             matches!(acts[..], [JoinerAct::Ask { at_or_below: Frame(2_466), .. }]),
             "rounded up to the grid: {acts:?}"
         );
         // A donor well past the Admit: its own bound stands.
-        let (_, acts) = Joiner::start_above(line(), 60, vec![(a.key(), Some(Frame(9_000)))], admit, 6, p);
+        let (_, acts) =
+            Joiner::start_above(line(), 60, vec![(a.key(), Some(Frame(9_000)))], admit, 6, p, BTreeSet::new());
         assert!(matches!(acts[..], [JoinerAct::Ask { at_or_below: Frame(8_400), .. }]), "{acts:?}");
         // NotYet: waited out as told, clamped to [100 ms, 2 s] (6 to 120 frames), far more often than BUSY_TRIES. An
         // estimate up to ASK_LIMIT waits on A; one past it defers A (the next row).
@@ -1001,7 +1028,7 @@ mod tests {
         let (a, b) = (id(1), id(2));
         let (admit, start) = (Frame(1_140), Frame(1_300));
         let order = vec![(a.key(), Some(start)), (b.key(), Some(start))];
-        let (mut j, mut acts) = Joiner::start_above(line(), 60, order, admit, 6, start);
+        let (mut j, mut acts) = Joiner::start_above(line(), 60, order, admit, 6, start, BTreeSet::new());
         let ask = |from| vec![JoinerAct::Ask { from, at_or_below: Frame(1_200), at_least: Some(admit) }];
         let wait = ImageEvent::Refused { donor: a.key(), why: ImageRefusal::NotYet { retry_after_us: 1_000_000 } };
         let mut at = start;
@@ -1030,12 +1057,12 @@ mod tests {
             |k: MemberKey, us: u64| ImageEvent::Refused { donor: k, why: ImageRefusal::NotYet { retry_after_us: us } };
         let order = vec![(a.key(), None), (b.key(), None)];
         // At ASK_LIMIT exactly: waited out on A, clamped to 2 s.
-        let (mut j, acts) = Joiner::start_above(line(), 60, order.clone(), admit, 6, p);
+        let (mut j, acts) = Joiner::start_above(line(), 60, order.clone(), admit, 6, p, BTreeSet::new());
         assert_eq!(acts, ask(a.key()));
         assert_eq!(j.on_event(&not_yet(a.key(), 5_000_000), &v, p), vec![]);
         assert_eq!((j.asked(), j.state()), (Some(a.key()), JoinerState::Waiting { until: Frame(2_620) }));
         // Past it, with B left to ask: B now, A deferred (due at 2_620).
-        let (mut j, _) = Joiner::start_above(line(), 60, order, admit, 6, p);
+        let (mut j, _) = Joiner::start_above(line(), 60, order, admit, 6, p, BTreeSet::new());
         assert_eq!(j.on_event(&not_yet(a.key(), 30_000_000), &v, p), ask(b.key()), "B asked at once");
         // B far behind too (due at 2_630): the order is used up, so A, due first, is waited for and asked again.
         assert_eq!(j.on_event(&not_yet(b.key(), 20_000_000), &v, Frame(2_510)), vec![]);
@@ -1207,7 +1234,7 @@ mod tests {
         let not_yet =
             |k: MemberKey, us: u64| ImageEvent::Refused { donor: k, why: ImageRefusal::NotYet { retry_after_us: us } };
         let order = vec![(a.key(), None), (b.key(), None), (c.key(), None)];
-        let (mut j, _) = Joiner::start_above(line(), 60, order, admit, 6, p);
+        let (mut j, _) = Joiner::start_above(line(), 60, order, admit, 6, p, BTreeSet::new());
         assert_eq!(j.on_event(&not_yet(a.key(), 30_000_000), &v, p), ask(b.key()));
         assert_eq!(j.on_event(&not_yet(b.key(), 30_000_000), &v, p), ask(c.key()));
         // B's link drops while it is deferred: no act now, and it isn't asked again.
@@ -1495,7 +1522,8 @@ mod tests {
         let a = MemberKey(id(1).public());
         for admit in [u64::MAX, u64::MAX - 1, u64::MAX - 60, u64::MAX / 2] {
             for grid in [0, 1, 6, 7] {
-                let (mut j, _) = Joiner::start_above(line(), 60, vec![(a, None)], Frame(admit), grid, Frame(100));
+                let (mut j, _) =
+                    Joiner::start_above(line(), 60, vec![(a, None)], Frame(admit), grid, Frame(100), BTreeSet::new());
                 let _ = j.tick(Frame(200));
             }
         }

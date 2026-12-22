@@ -1126,6 +1126,21 @@ pub trait Replica: Send {
         RerunStatus::default()
     }
 
+    /// (S2 v1.39; M3 A8, 1c-4) What the live world has of each chain, and how far the re-run is that will bring in what it
+    /// lacks. This machine's own figures, for the report of a merge to the others. `None`, the default, from a replica
+    /// that can't tell.
+    fn live_line(&self, source: &dyn EntrySource) -> Option<LiveLine> {
+        let _ = source;
+        None
+    }
+
+    /// (S2 v1.39; M3 A8, 1c-4) From now on sign nothing and serve no state at or above `from`: the driver knows of a change
+    /// of who is a member there, from another member's report, that this world lacks and whose entry isn't here. `None`:
+    /// there is none. Default: nothing (a replica that signs nothing).
+    fn hold_members_from(&mut self, from: Option<Frame>) {
+        let _ = from;
+    }
+
     /// (S2 v1.32; the re-sim frame budget, replica.md 4.4) The most time a rollback may take on the driver's thread:
     /// a late change whose re-simulation is predicted to take longer goes to a re-run job's copy instead, once that
     /// routing is on. `None`, the default, keeps every rollback inline. The prediction is this machine's own measured
@@ -1652,6 +1667,23 @@ pub struct RootDrops {
     pub changed_below: u64,
     /// Its walk or re-step answered an error.
     pub error: u64,
+}
+
+/// (S2 v1.39) What a replica's live world has ([`Replica::live_line`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LiveLine {
+    /// Per chain, the highest action number up to which the world has it all, places left out on purpose aside.
+    pub heads: Vec<(ChainId, u64)>,
+    /// The chains with an action below the world's import that it lacks and no re-run brings in
+    /// ([`RerunStatus::lacked_from`]).
+    pub lacked: BTreeSet<ChainId>,
+    /// Whether a re-run, or one still to start, brings in a late action; and the frames all of them have to go.
+    pub pending: bool,
+    pub left: u64,
+    /// How often re-runs have started, or started again from further down.
+    pub restarts: u32,
+    /// A re-run was lost ([`RerunStatus::lost`]).
+    pub lost: bool,
 }
 
 /// A running re-run job ([`RerunStatus::job`]): live frames since it started, how far its copy trails the live present

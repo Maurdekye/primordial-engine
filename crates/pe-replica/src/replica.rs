@@ -2054,6 +2054,9 @@ pub struct ReplicaImpl<W: WorldModel> {
     /// counts as held places), so nothing is signed until that fetch's swap or another import (@engine-architect,
     /// @neon-reviewer). Each has its entry in `lacked`, which serving reads.
     lacked_members: BTreeSet<Frame>,
+    /// (M3 A8, 1c-4) The driver's word of a change of who is a member that my world lacks and I don't hold
+    /// ([`Replica::hold_members_from`]): nothing is signed or served at or above it.
+    told_members: Option<Frame>,
     /// R2 (the re-sim frame budget, replica.md 4.4): the lowest change at or above the floor sent to the job instead of
     /// an inline rollback, while the live line lacks it. A cut whose entries differ from the live line's at or above it
     /// holds the late entries and is the job's ([`Self::rerun_root`]). It ends at the job's swap, which replaces the
@@ -2484,6 +2487,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             full_hold: false,
             followup_members: false,
             lacked_members: BTreeSet::new(),
+            told_members: None,
             catchup: VecDeque::new(),
             catchup_stalled: false,
             catchup_counted: false,
@@ -5792,7 +5796,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let late = self.pending_late_low();
         self.full_hold &= late.is_some();
         // Nor above a change of who is a member that my world lacks below its import.
-        let lacked = self.lacked_members.first().copied();
+        let lacked = self.lacked_members.first().copied().into_iter().chain(self.told_members).min();
         let held_from = [self.module_holds().0, self.full_hold_from(), lacked].into_iter().flatten().min();
         let window_low = held_from.map_or(window_low, |h| window_low.min(h));
         // A record over a hole the source hasn't declared void waits: the swap of the re-run that brings the entry in
@@ -6583,7 +6587,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let long = |late: &Frame| !self.full_hold && self.frame.0.saturating_sub(late.0) >= far;
         let Some(late) = self.pending_late_low().filter(long) else { return Vec::new() };
         let (pending, gone) = self.module_holds();
-        let lacked = self.lacked.iter().map(|(_, _, stamp)| *stamp).min();
+        let lacked = self.lacked.iter().map(|(_, _, stamp)| *stamp).chain(self.told_members).min();
         let other = [pending, gone, self.unvouched_preview_from(), self.rerun_lost, lacked].into_iter().flatten().min();
         let bound = at_or_below.min(self.frame).min(other.map_or(self.frame, |f| Frame(f.0.saturating_sub(1))));
         let low = late.max(self.base_frame()).max(at_least.unwrap_or(Frame(0)));
@@ -7025,7 +7029,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
     fn image_bound(&self, at_or_below: Frame) -> Option<Frame> {
         // (M2 F6 E) The same frame final reads stop below, a late module's re-run (`late_module_from`) included; and
         // (S1, the no-keeper serve guard) the lowest stamp of an entry I hold that my world lacks (`lacked`).
-        let lacked = self.lacked.iter().map(|(_, _, stamp)| *stamp).min();
+        let lacked = self.lacked.iter().map(|(_, _, stamp)| *stamp).chain(self.told_members).min();
         let first_lacking = [self.first_unvouched(true, true), lacked].into_iter().flatten().min();
         let bound = at_or_below.min(self.frame);
         match first_lacking {
@@ -7039,7 +7043,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// counted gone here. Not the transient terms (a pending late re-run, a module still to come, my own preview),
     /// which clear on their own. Ties go in that order.
     fn lacking(&self) -> Option<(Frame, Lacking)> {
-        let entries = self.lacked.iter().map(|(_, _, stamp)| *stamp).min().map(|f| (f, Lacking::Entries));
+        let entries = self.lacked.iter().map(|(_, _, stamp)| *stamp).chain(self.told_members).min();
+        let entries = entries.map(|f| (f, Lacking::Entries));
         let lost = self.rerun_lost.map(|f| (f, Lacking::LostRerun));
         let gone = self.module_holds().1.map(|f| (f, Lacking::ModuleGone));
         [entries, lost, gone].into_iter().flatten().min_by_key(|(f, _)| *f)
@@ -10947,6 +10952,42 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
 
     fn own_feet(&self) -> pe_seams::OwnFeet {
         self.own_feet.1
+    }
+
+    fn hold_members_from(&mut self, from: Option<Frame>) {
+        self.told_members = from;
+    }
+
+    fn live_line(&self, source: &dyn EntrySource) -> Option<pe_seams::LiveLine> {
+        let mut heads: BTreeMap<ChainId, u64> = match self.vector.base() {
+            None => BTreeMap::new(),
+            Some(r) if self.import_root == Some(r) => {
+                self.import_chain_heads.iter().map(|h| (h.chain, h.seq)).collect()
+            }
+            Some(_) => return None,
+        };
+        for (chain, m) in self.vector.chains() {
+            let from = heads.get(chain).copied().unwrap_or(0);
+            let lead = (m.first > from + 1).then(|| (from + 1, m.first - 1));
+            let left_out = |(a, b): &(u64, u64)| {
+                source.voided_on(chain, a - 1, *b) + source.held_on(chain, a - 1, *b) == b - a + 1
+            };
+            let hole = lead.into_iter().chain(self.vector.gaps(chain).iter().copied()).find(|g| !left_out(g));
+            heads.insert(*chain, hole.map_or(m.seq, |(a, _)| a - 1));
+        }
+        let job = self.rerun.is_some() && !self.recheck_only;
+        let back = |f: Frame| self.frame.0.saturating_sub(f.0);
+        let late = self.pending_late_low();
+        let first = if job { self.rerun_gap } else { late.map_or(0, back) };
+        let restarts = self.reruns.started + self.reruns.restarts + self.catchup_restarts;
+        Some(pe_seams::LiveLine {
+            heads: heads.into_iter().collect(),
+            lacked: self.lacked.iter().map(|(chain, _, _)| *chain).collect(),
+            pending: late.is_some(),
+            left: first + self.rerun_followup.filter(|_| job).map_or(0, back),
+            restarts: u32::try_from(restarts).unwrap_or(u32::MAX),
+            lost: self.rerun_lost.is_some(),
+        })
     }
 
     /// The modules its world names (S2 v1.18), from the world model.

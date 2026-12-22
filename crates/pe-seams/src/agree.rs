@@ -188,6 +188,22 @@ pub enum RebaseError {
     Behind { started: Frame },
 }
 
+/// (S3 v1.33; M3 A8, 1c-4) A chain a world lacks part of ([`Agreement::behind`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChainBehind {
+    pub author: MemberKey,
+    pub chain: ChainId,
+    /// The first action number the world lacks, and the last one known of.
+    pub first: u64,
+    pub last: u64,
+    /// The highest action number up to which the chain is here without a hole.
+    pub have: u64,
+    /// The stamp of the first one, or, where it isn't here, a frame at or below it.
+    pub from: Frame,
+    /// The membership entries among those lacked, as signed, lowest stamp first.
+    pub members: Vec<SignedEntry>,
+}
+
 /// One author's last entry that a cut includes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ChainHead {
@@ -392,11 +408,12 @@ pub enum AgreeEvent {
     /// (M2 F5 D, design note 6.2; raised by pe-agree's node from its `rebase`) This member holds an entry by
     /// `author` stamped at `at`, below its base (the frame its last `rebase` started from), so its replica can't apply
     /// it: pe-app fetches history, an image at or below `at`, and re-bases there. Raised when such an entry links
-    /// (served or held), once per (base, author, lowest stamp): a later stamp from the same author still below the
-    /// base raises nothing new, a lower one raises again. The entry is kept, not dropped, so after the re-base to
+    /// (served or held), once per (base, chain, lowest stamp): a later stamp on the same chain still below the
+    /// base raises nothing new, a lower one raises again (per chain since M3 A8, 1c-4: an author back from an absence has
+    /// several, and pe-app may wait for one of them, [`Agreement::hold_fetch`]). The entry is kept, not dropped, so after the re-base to
     /// g <= `at` it is served from its stamp like any late entry; membership entries below the base wait the same way.
     /// A genesis node (never re-based) never raises it.
-    BelowBase { at: Frame, author: MemberKey },
+    BelowBase { at: Frame, author: MemberKey, chain: ChainId },
     /// (M2 F6.) `member`'s membership opened in this member's fold at `at` (its `Admit`'s stamp), or, with `undone`,
     /// an opening reported before lost its effect (a late kick of the admin who admitted it, a fork's losing branch).
     /// `by` is the effective `Admit`'s author (with `undone`, the author of the one that lost its effect): the
@@ -771,6 +788,48 @@ pub trait Agreement: EntrySource + Send {
         false
     }
 
+    /// (S3 v1.33; M3 A8, 1c-4) From now on, ask nobody for what is missing of `chains`, until the next call says otherwise:
+    /// another member is merging them, and this one waits to take its world. What comes of them unasked is taken in as
+    /// ever.
+    fn hold_fetch(&mut self, chains: std::collections::BTreeSet<ChainId>) {
+        let _ = chains;
+    }
+
+    /// (S3 v1.33; M3 A8, 1c-4) The chains a world with `line` ([`crate::LiveLine::heads`]; a chain it doesn't name counts
+    /// from its start) lacks part of, from an action stamped below `below` on: what is here past the head, and what isn't
+    /// here yet. Not a place left out on purpose (void, or held by the member filter), and of an author who is no member
+    /// only what is here. For the report of a merge to the others. Empty by default.
+    fn behind(&self, line: &[(ChainId, u64)], below: Frame) -> Vec<ChainBehind> {
+        let _ = (line, below);
+        Vec::new()
+    }
+
+    /// (S3 v1.33; M3 A8 1f and 1c-4) Keep the entry log on disk from `from` up, whatever else it is kept for: a member is
+    /// starting again from an image served at that frame, and asks for the entries from there on. `None` ends it.
+    fn pin_log(&mut self, from: Option<Frame>) {
+        let _ = from;
+    }
+
+    /// (S3 v1.33; M3 A8, 1c-4) Whether someone besides the members of `named`, who say so, tells of `author`'s action `seq` on
+    /// `chain`: its author, who is a present member, announced it, or a present member's receipts reach it that isn't the
+    /// only one of `named`. `false` where nothing is known.
+    fn vouched(
+        &self,
+        chain: ChainId,
+        author: MemberKey,
+        seq: u64,
+        named: &std::collections::BTreeSet<MemberKey>,
+    ) -> bool {
+        let _ = (chain, author, seq, named);
+        false
+    }
+
+    /// (S3 v1.33; M3 A8, 1c-4) The settled frame with the held chains ([`Self::hold_fetch`]) left out: how far this member
+    /// has everything but them. Only an upper bound to ask a world at; nothing is signed or final by it.
+    fn horizon_but_held(&self) -> Option<Frame> {
+        self.horizon()
+    }
+
     /// (S3 v1.32; M3 A8, 1c-2) The last entries of the chains this member closed ([`Self::start_chain`]), for its `Leave`
     /// to name ([`leave_payload`]).
     fn closed_ends(&self) -> Vec<ChainHead> {
@@ -884,7 +943,7 @@ pub trait Agreement: EntrySource + Send {
         Err(RebaseError::Unsupported)
     }
 
-    /// (M3 A8, 1c-4) [`Agreement::rebase`] onto a world that went live a moment ago, fed from this source from `frame` to
+    /// (S3 v1.33; M3 A8, 1c-4) [`Agreement::rebase`] onto a world that went live a moment ago, fed from this source from `frame` to
     /// its present: only what differs from what was served counts as changed, also when `frame` has left memory since the
     /// world was asked for (@engine-architect).
     fn rebase_live(

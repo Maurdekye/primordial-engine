@@ -626,14 +626,13 @@ the offer and the pull; pe-replica holds the donor's state and imports the joine
   entry are offered first, each only if it is exactly the set its heads name (3.1, the same check as a signature's). The
   image then says what it leaves out, and whoever takes it notes that as lacked and gets it by its history fetch.
   Without this, nobody could join, jump to or take a world from a donor for as long as a long absence's re-run takes.
-  **It reaches only a joiner that asks early:** these keyframes go back no further than the donor's floor, 60 frames, and
-  a joiner asks at most 1 s past its `Admit`. One whose ask comes more than about 2 s after its `Admit` (a slow link, a
-  wait, a second donor) waits for the swap as before [@design-reviewer]; 1c-4's joiner part has to lift that.
+  **A joiner that asks late:** these keyframes go back no further than the donor's floor, 60 frames, and a joiner asks at
+  most 1 s past its `Admit`. So one that has the donor's merge report (4.5d) asks it up to 1 s before the present instead
+  (`Joiner::set_merging`) [@design-reviewer].
   For a shorter one the asker waits, as before: the wait costs less than the fetch. Whoever took such an image serves
-  none above what it lacks until it has it. A joiner that took one fetches everything since the late entry, every
-  author's, at the ordinary rate: it is in step only about as long after it joins as the span it lacks. Until a joiner
-  takes the merged world in one piece instead (1c-4), no release has this exception: `SERVE_OVER_LATE` switches it off
-  [@engine-architect]. At most 16 states are looked at. A state held this way and not yet named by a serve is released by the next `hold_at` or `set_served`,
+  none above what it lacks until it has it. A joiner that took one waits for the merged world (4.5d). Without that it would fetch everything
+  since the late entry, every author's, at the ordinary rate, and be in step only about as long after it joins as the
+  span it lacks; so `SERVE_OVER_LATE` is off in any release without 4.5d [@engine-architect]. At most 16 states are looked at. A state held this way and not yet named by a serve is released by the next `hold_at` or `set_served`,
   so the driver serves each ask (`serve_image`, which names it) before it takes the next one; otherwise the earlier
   ask's root is no longer held and `serve_image` refuses it `NotHeld`, which fails safe [@fable-reviewer]. pe-app adds each head's
   chain nonce, signs the frame (pe-agree's `sign_on_demand`) and calls `Diverge::serve_image`, or `refuse_image`
@@ -676,6 +675,58 @@ the offer and the pull; pe-replica holds the donor's state and imports the joine
   couldn't re-base onto. A first join still imports. Test [V]: `tests/image.rs`'s
   `a_history_fetch_s_pull_bases_a_re_run_job_and_never_imports` (the member's line lacks a push the donor holds; the
   pull ends `Imported` with the member's frame its own, the job swaps in, and both end alike).
+
+### 4.5d A joiner takes the merged world (M3 A8, 1c-4)
+
+While members merge a long absence, a joiner gets in at once with a world that lacks the absent player's work (4.5c). That
+work then reaches it below the frame its world started from. It waits for a member that has merged it and takes that
+member's world, instead of fetching the history of everyone since and running it all again.
+
+- **The report** (`Msg::Merging`, tag 18; `merging::MergeRow`; pe-app `merging.rs`). A member whose live world lacks part of a
+  chain, from an action 10 s or more below its present, tells every present member: the chain, the first and last action
+  numbers lacked, `have` (how far it holds the chain without a hole), how many are still to come, how many frames the
+  re-run has to go, how often that has started again, and the chain's membership entries among those lacked, as signed. The
+  states are `Receiving`, `Rerunning`, `Done { at }` and `Cant` (the re-run was lost). `Done` comes a second after the live
+  world has it, when a state above the swap can be served, and is repeated for a minute; with `have` below the last number
+  it means all there is, of a chain whose author stopped half-way 30 s ago. A report goes once a second, and at once on a
+  change of state or to a new member. What a member lacks below its own import, or below a world it took, is no merge, and isn't reported.
+  A report is unsigned and decides nothing that has to agree between machines.
+- **The hold** (`merging::Holds`). An action below the base (`BelowBase`) is fetched as history unless a present member's
+  report covers its chain. For one 10 s or more below, the first report is waited for up to 2 s. While a chain is held, nobody is asked
+  for it (`Agreement::hold_fetch`): the player who was away has a thin upload, and the members that merge need it.
+  - *Fresh* means nearer the end: a row counts for 30 s after its (still to come, still to go) last reached a new low. The low
+    starts again when the chain's end grows or the re-run starts again.
+  - *The limit* is set when the hold begins: as long as the span lacked, at least 30 s. A re-base or a low that starts again
+    never moves it.
+  - *A fetch for another member's action* that moves the base below the held action ends the hold: the joiner then has the old
+    state, and asks for the chain as anyone does.
+- **The take.** Members that say `Done` are asked, those with every held chain first, in one round each 10 s. The bound is the settled frame with the
+  held chains left out, less 1 s for the joiner's own last actions to reach the donor. A member that says `Done { at }`
+  is asked once the bound has reached `at`, and for a world from there up: its older states are the line its re-run replaced. The image's signed heads decide,
+  never the report: it needs at least one held chain to its end, and everything else the joiner holds below its frame. The
+  end is the last action number known; once nothing has come in for 30 s at any reporter, the most any of them has. A
+  member whose image falls short isn't believed for that chain until its row changes. The world becomes a re-run job's base
+  as any world taken, and agreement starts again from it (4.2); chains it lacks are told of again and stay held.
+- **The last round.** At the limit, or with no fresh row, every present member is asked once for such a world: one that had
+  the work all along never reported it. If none has it, the history is fetched as before. With no frame to ask at just
+  then, the round waits for one, up to 10 s.
+- **A kick the joiner only hears of.** The joiner hasn't the entry, so its world still counts the kicked player. A report's
+  membership entries, each checked against its author's signature, hold it back: from the lowest one's stamp up it signs
+  nothing and serves nothing (`Replica::hold_members_from`), whether or not the kick will count. It works out itself whom
+  they take out, with the fold's rules and its own present table, and neither asks those players nor counts their reports: a
+  kick by someone who may not kick takes out its author. That trial only chooses whom to ask; the fold decides once the
+  entry is in. The hold ends when the world has the entry, or when no present member's report names it and nobody vouches
+  for it.
+  - *Anyone can make up a player, and a kick by it* [@design-reviewer]. So an entry counts only where the joiner needs a
+    report to know of it: stamped below its base, or on a chain it holds back. Who was there before the entry's frame goes
+    by none, so a made-up one never keeps anybody from joining (`Holds::settle_members`).
+  - *Nobody else vouches for it:* then it counts for the span from the entry to the base, at least 30 s, once for each
+    reporter and never again while that one is present. Vouched for means (`Agreement::vouched`): its author, a present
+    member, announced it, or a present member's receipts reach it that isn't the only one to report it.
+  - Only what each member's newest report names is kept, and a member's reports are read four times a second at most.
+  - A silent member that still counts as present and vouches for the entry can keep the joiner from signing for long: it
+    then signs too little, never something wrong [@engine-architect].
+- [I: none of this has run yet.]
 
 ### 4.6 A member that can't keep real time
 
