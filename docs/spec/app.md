@@ -1973,11 +1973,15 @@ joinable server. no more join codes"), with U4 (manual IP, favourites and LAN on
   unprotected objects without joining.", and in the home adds "Your home is your inventory." The console's `visibility`
   says all three; `visibility joinable on|off`, `visibility network lan|anyone` and `visibility browsable on|off`
   change one, and the old `visibility closed|lan|internet` sets joinable and the level together
-  (`address::AccessEdit`, through pe-api as this machine's member, off the console's thread).
+  (`address::AccessEdit`, through pe-api as this machine's member, off the console's thread). A change made while this
+  machine is behind waits, for as long as the session runs, and its line says so ("Network: setting Anyone…"). A newer
+  change of the same setting takes its place. One that was sent, with no answer in time, is followed until the world shows
+  it, and sent again after 10 s.
 - **A home carries its own browsable** (`home::Settings::browsable` in `domain.toml`, 4.1a): a home this machine opens
   takes the file's value as its first admin edit when the world's differs (`address::carry_browsable`). The home's
   saver writes the world's value back into the file on each change, from the moment that carry-over ends (the world
-  seen at the file's value, or already there, or given up after 10 s), so a save before the carry can't undo the file
+  seen at the file's value, or already there, or given up after 10 s in which this machine wasn't behind), so a save
+  before the carry can't undo the file
   and a change any time after it is kept (@design-reviewer's Medium on Q6 slice 1). Other domains start it off.
 - **This machine's choice carries over** (the bug of 11-29: it reset on every domain change): each change of joinable or
   the network level that applies is this machine's own choice, kept in `who-may-join.txt` beside the identity
@@ -1990,7 +1994,8 @@ joinable server. no more join codes"), with U4 (manual IP, favourites and LAN on
   within its 250 ms wake, not at the next autosave, so a crash doesn't undo it. What stands in for a home that can't
   open is at LAN and VPN. So a home whose Private is switched off isn't opened to the Internet by an earlier choice.
   Joinable carries over to it as to any other. Every session this machine opens takes its choice as its first admin edit
-  where the world's settings differ (`address::carry_over`); a member that joins takes the domain's as they are, and
+  where the world's settings differ (`address::carry_over`), however long this machine is behind at first; a setting its
+  player changes meanwhile is theirs. A member that joins takes the domain's as they are, and
   applies no carried choice there. A joiner is an admin, so it may change the level too: the change is the
   domain's, for every member, and, like any change made on this machine, it also becomes this machine's carried choice
   for the domains it opens later (xr-eng's N3: accepted as is). The Sessions page says the level on every member's
