@@ -1435,7 +1435,6 @@ mod tests {
         assert_eq!(row.buttons[0].label, "Stay here");
         assert_eq!(p.press(row.buttons[0].id, 1_000), Some(Action::StayHere));
         // Its world is in and it has yet to reach its present: the row says why nothing happens yet.
-        let mut c = c;
         c.connected[1].ready = true;
         let row = p.spec(&c).sections[1].rows[1].clone();
         assert!(row.detail.contains("catching up") && row.buttons[0].label == "Stay here", "{row:?}");
