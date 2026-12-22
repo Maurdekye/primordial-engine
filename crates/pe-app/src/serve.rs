@@ -130,9 +130,10 @@ pub fn glyph_of(code: u8) -> Glyph {
 }
 
 /// Whether a copy of this shape can be placed by a take-out: the insert's own rule (`pe_api::edit::insert_fits`) on
-/// its blob references, which bounds it well under pe-net's `MAX_COPY`.
+/// its blob references, which bounds it well under pe-net's `MAX_COPY`. Never one that names a file: a visitor who
+/// hasn't joined can't fetch its chunks, so it would be an object with a broken file (blobs.md 2a).
 fn placeable(shape: &pe_world::content::Shape) -> bool {
-    pe_api::edit::insert_fits(&shape.blobs).is_ok()
+    !shape.files && pe_api::edit::insert_fits(&shape.blobs).is_ok()
 }
 
 /// The list: each content root (not `exclude`, not a member's hand or body), as the My Domain page's tab shows it,
@@ -155,6 +156,7 @@ pub fn list(snap: &WorldSnapshot, exclude: &[ObjectId]) -> Vec<Entry> {
                 glyph: glyph_code(i.glyph),
                 protected,
                 placeable,
+                files: shape.is_some_and(|s| s.files),
             })
         })
         .take(MAX_LIST)
@@ -200,7 +202,7 @@ pub fn answer(
             // Its shape first, so nothing too large to place is copied at all.
             let Ok(shape) = snap.content_shape(id) else { return no(Refused::Unknown) };
             if !placeable(&shape) {
-                return no(Refused::TooLarge);
+                return no(if shape.files { Refused::Files } else { Refused::TooLarge });
             }
             let Ok(piece) = snap.content(&[id], Pos::ORIGIN) else { return no(Refused::Unknown) };
             if copy_blocked_by(&piece, Some(key)).is_some() {
@@ -645,12 +647,13 @@ pub(crate) mod tests {
         use pe_world::BlobRef;
         use pe_world::content::Shape;
         let b = |n: u8, len: usize, sim| (BlobRef { hash: [n; 32], len: len as u64 }, sim);
-        let shape = |blobs| Shape { blobs, protected: false };
+        let shape = |blobs| Shape { blobs, ..Shape::default() };
         assert!(placeable(&shape(vec![b(1, 200, false), b(2, 300 * 1024, true)])));
         assert!(!placeable(&shape(vec![b(1, pe_world::inline::MAX_CARRIED_BLOB + 1, true)])), "over the carried cap");
         assert!(!placeable(&shape(vec![b(1, 300, false)])), "a display blob over 256 B doesn't travel in an edit");
         let half = pe_api::edit::CARRIED_MAX / 2 + 1;
         assert!(!placeable(&shape(vec![b(1, half, true), b(2, half, true)])), "more carried bytes than one change may");
+        assert!(!placeable(&Shape { files: true, ..Shape::default() }), "only members fetch a file's bytes");
         let (snap, locked, free, _) = world();
         for id in [locked, free] {
             let s = snap.content_shape(id).unwrap();

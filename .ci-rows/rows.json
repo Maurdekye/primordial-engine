@@ -1,0 +1,176 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "dbc038af07926f6379b097cef61a2ba72451ae23",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "sim::tests::two_wrong_alike_correct_themselves_and_the_third_keeps_its_world",
+    "--exact"
+   ],
+   "fails": [
+    "sim::tests::two_wrong_alike_correct_themselves_and_the_third_keeps_its_world"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "ae61b6f9393e1eeccbb6f4d0a488c62480f66c37",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--test",
+    "desync",
+    "--",
+    "a_member_checking_itself_gives_no_world_yet",
+    "--exact"
+   ],
+   "fails": [
+    "a_member_checking_itself_gives_no_world_yet"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "1b918d2859929fbc18e4f41d9e25f29d42beb7e9",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--test",
+    "desync",
+    "--",
+    "a_member_checking_itself_gives_no_world_yet",
+    "--exact"
+   ],
+   "fails": [
+    "a_member_checking_itself_gives_no_world_yet"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "b1fe17c4a6bccd2b635727e60985255a5a37b7bb",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--test",
+    "desync",
+    "--",
+    "a_member_checking_itself_gives_no_world_yet",
+    "--exact"
+   ],
+   "fails": [
+    "a_member_checking_itself_gives_no_world_yet"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "7725ae22814ac22037b01c1781ecdb3767c18516",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--test",
+    "desync",
+    "--",
+    "checks_one_after_another_can_t_keep_an_asker_waiting_for_good",
+    "--exact"
+   ],
+   "fails": [
+    "checks_one_after_another_can_t_keep_an_asker_waiting_for_good"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 6",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "9d63f30c3bc29ee038844ff569e41e3c00cf7d8e",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "sim::tests::two_wrong_alike_correct_themselves_and_the_third_keeps_its_world",
+    "--exact"
+   ],
+   "fails": [
+    "sim::tests::two_wrong_alike_correct_themselves_and_the_third_keeps_its_world"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "pass 1 tip",
+   "kind": "pass",
+   "platform": "windows-x64",
+   "tree": "cadad9190f7ffc03b6ad0bd869439bbde016701f",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2 tip",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "cadad9190f7ffc03b6ad0bd869439bbde016701f",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 3 tip",
+   "kind": "pass",
+   "platform": "windows-x64",
+   "tree": "cadad9190f7ffc03b6ad0bd869439bbde016701f",
+   "args": [
+    "test",
+    "-p",
+    "pe-core",
+    "--release",
+    "--lib"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 4 tip",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "cadad9190f7ffc03b6ad0bd869439bbde016701f",
+   "args": [
+    "test",
+    "-p",
+    "pe-core",
+    "--release",
+    "--lib"
+   ],
+   "patch": null
+  }
+ ]
+}

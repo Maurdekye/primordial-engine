@@ -9,6 +9,7 @@
 //! * [`rng`]: counter-based RNG streams derived from the session seed (design 4.3 rule 2).
 //! * [`hash`]: a pinned XXH64, for non-commitment uses only (physics test records, caches).
 //! * [`coords`]: [`Pos`] and [`Offset`] behind the type wall, and hierarchical cells (world-model.md section 4).
+//! * [`idmap`]: a sorted map by object id whose copies share what they have in common.
 //! * [`fpenv`]: the per-tick floating-point environment check (design 4.3 rule 9).
 //! * [`Error`]: errors shared by the sim crates.
 //!
@@ -26,10 +27,12 @@ pub mod dmath;
 mod error;
 pub mod fpenv;
 pub mod hash;
+pub mod idmap;
 pub mod ids;
 pub mod rng;
 
 pub use commit::Hash;
 pub use coords::{Offset, OutOfRange, Pos};
 pub use error::Error;
+pub use idmap::IdMap;
 pub use ids::{ChainId, EntryRef, Frame, LineId, MemberKey, ObjectId};

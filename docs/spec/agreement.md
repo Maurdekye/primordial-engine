@@ -28,9 +28,36 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
 
 ## 2. Chains (pe-log)
 
-- **One chain per member per line for its life** (S1, @world-model 858d677), continued on return. A restart makes a
-  new chain under the same key with a new nonce. Two chains under one key are not equivocation; two entries at one
-  (chain id, seq) are.
+- **A member writes on one chain at a time** (S1, @world-model 858d677). A restart makes a new chain under the same key
+  with a new nonce. Two chains under one key are not equivocation; two entries at one (chain id, seq) are.
+- **A member back after a long gap closes its chain and starts another** (M3 A8, 1c-2; `Agreement::start_chain`). A chain
+  links in order, so on one chain what the member does now would wait at the others until everything it did while away
+  is there.
+  - *It closes for good:* `submit` takes nothing more on it. The next chain has a nonce of its own, and its first entry is
+    stamped above the closed one's last, so entries of both never apply at one frame, where chains go by id.
+  - *Every announcement names every chain closed since the member's admission*, each at its last signed entry,
+    also after a re-base below it. One left out would read as a broken promise (6, head announcements) to a member shown that
+    announcement and one entry of the chain. So an announcement holds 8 chains, and a member closes at most 7; past that
+    it goes on on the chain it has.
+  - *The horizon* waits for the closed chain's rest as it does for any chain its author announced. One narrow case is left:
+    no entry of the closed chain ever reached a member, and the new chain gets there before the first announcement. Nothing
+    names the closed chain yet, so the horizon can pass it until the announcement comes, within 250 ms.
+  - *Pacing* counts on the current chain alone, from its start.
+  - *A `Leave` names the end of every chain its author closed*, and links only once those are here, as if they were its
+    predecessors (`pe_seams::leave_payload`). So it comes after everything its author did, as on one chain: until then the
+    leaver is present, the horizon waits for its work, and the others ask for it, by the ends named if no announcement came.
+    A receipt of the `Leave` says all of it is there. Linked at once, it would take the leaver out, and the horizon would
+    pass work still to come, which nothing re-runs below it.
+  - [V, node_tests/chains.rs.]
+- **Chains another member is merging** (M3 A8, 1c-4; S3 v1.33). A joiner that waits to take a merged world asks nobody for
+  the chains it holds back (`Agreement::hold_fetch`); what comes of them unasked is taken in. `horizon_but_held` is the
+  settled frame with those chains left out, and the members nothing has come from for 3 s: a second player still away doesn't
+  keep the joiner from the world that is there. It is an upper bound to ask a world at, never one to sign or settle by. An entry below
+  the base is told of once per chain and lower stamp (`BelowBase`), so holding one chain hides no other of its author's.
+  (Rows in `node_tests/held_chains.rs`.) `Agreement::behind` names what a world lacks of each chain, by its heads, for the
+  report of a merge (divergence.md 4.5d) and for the check of an offered world. It has the kicks and admissions among them
+  too that lie below this member's own base, which its fold takes no notice of. `vouched` says whether someone besides those
+  who report an entry tells of it: its author's announcement, or another present member's receipts.
 - **Acceptance, in this order.** The author is a member (`NotMember`); shape (`check_shape`); line (signed for this
   line, else `WrongLine`); the signature (`BadSignature`); only then the rate budget (`RateExceeded`), so a forged
   entry never spends an honest author's tokens (@design-reviewer, Medium 1). A refused entry is never
@@ -125,9 +152,33 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
       those chains, and a relink from below the floor counts as one. `LogKeep::whole_from` remembers both.
     Any other chain relinks from the base's head as above, and what this member lacks is asked of the others. What
     memory serves below a base goes to disk before a re-base forgets it, so a later re-base further back finds it.
-    `Node::own_work_held` says, before a re-base, whether this member can still read all of its own work that no other
-    present member holds; if not, nobody can fill the gap in its chain, and it has to come back as a new member.
+    `Node::own_work_held` says, before a re-base to a given base, whether this member keeps all of its own work that no
+    other present member holds: it can still be read, and the chain holds together, so the log has to reach back to the
+    base wherever part of that work has left memory. If not, nobody can fill the gap in its chain, and it has to come back
+    as a new member.
+    *Known limit:* an author that signs two branches, of which this member held the losing one when it re-based forward
+    onto a world with the other, and which then goes back below the fork. Its own branch is still in its memory and on
+    its disk there, and it links that one again.
     (Rows in `node_tests/own_chain.rs`.)
+  - **A re-base in place** (M3 A8, 1c-4; S3 v1.34; `Node::rebase_in_place`). Where every chain held here goes through the
+    base's head on it, and is whole from there on, nothing that is linked changes: all of it stays linked, served and in
+    memory, and leaves by the trim as ever. What moves is the base: the starting table and heads, the fold (which starts
+    again at the base and takes nothing in from below it), h, this member's signature pairs, and the refork cut-off.
+    - The head is found on the path in memory, or, once it has left memory, by the first entry past it, read from disk: it
+      names the head as its predecessor. That entry can itself be stamped below the base: a returning member's work leaves
+      memory at once, its stamps being old [@world-chunks].
+    - What is linked past a head and stamped below the base is told of (`BelowBase`), since linking passes it no more.
+    - A chain linked short of its head goes on from the head, and counts as whole on disk only from the base.
+    - Any other case goes the whole way as above: a fork at the head, a hole past it, a head the disk doesn't show, or
+      entries stamped at or above the base on a chain short of its head. That forgets and links again all that memory holds,
+      in one call: 0.14 s with 3 members, 0.55 s with 8, against 0.03 ms in place [V]. `AgreeStats::rebased` counts both ways, and why.
+  - **A re-base ahead** (M3 A8, 1c-4), at or above `kept_from` and the last base, or anywhere if the caller says that the
+    world is live (`rebase_live`): a world taken went live. The replica stepped all of it already, so only frames whose
+    entries differ from what was served are reported as changed. On the whole way everything above the base links in that
+    one call, whatever the tick's budget; below what memory served, what counts as changed is what links now and never did
+    before; and what the base covers leaves memory as the trim would let it go. A membership entry stamped below the base
+    that the base's world lacks is reported as a change of who is a member, though it was known before. (Rows in
+    `node_tests/base_ahead.rs`.)
   - **Readers below the floor.** A range ask (`FetchRange`) is answered as before, from disk, by a range job: the
     spill's frames read upward from the checkpoint's stamp, skipping to the lowest stamp the first missing seq can
     carry, merged with what memory held when the ask came (so an entry pruned meanwhile is still answered), one entry
@@ -172,10 +223,9 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     new, raised and forwarded again, a storm across honest members that never ended at a silent chain's head
     (@neon-reviewer's High on the landed trim: 2,631 equivocations in 10 s at n = 3 [V]). `NodeConfig::validate` refuses
     `keep_s` below the window plus 5 s. It caps how deep a cheater can force everyone to re-run; main had no cap.
-    Two members' cut-offs differ by their presents, and for a joiner (its kept frame is its base) until the window
-    has passed since; a copy on such a boundary may split them, and the ladder cures it. That boundary is a stated
-    case, not a row. (A member that takes a world isn't such a case: agreement isn't re-based at a take, so its kept
-    frame doesn't move; @fable-reviewer.)
+    Two members' cut-offs differ by their presents, and for a joiner, or a member that took a world (M3 A8, 1c-4), until
+    the window has passed since: nothing below its base reforks. A copy on such a boundary may split them, and the ladder
+    cures it. That boundary is a stated case, not a row.
   - **`keep_bytes` does nothing today.** Under F6 nothing adds to `final_bytes`, so the byte cap never trims and no
     member's kept frame moves by it; nobody should count on it until it is rebuilt.
   - **What the trim doesn't bound:** entries never served are never pruned (back-stamped ones, a non-member's, and a
@@ -1524,8 +1574,9 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
       `what_an_absence_missed_is_served_faster_than_the_rest`.]
   - *Head announcements* (`Wire::Heads`, v0.1.3 P2-3, design note 2.3 and 5; consensus v19). Every 250 ms, and at once
     to a peer heard first or again after a silence (past `outage_silence_s`; a link back, @shader-lang's pe-net audit
-    L1/L2), each member sends every other member its chains' heads (its current chain first, at most 4) and its
-    next-stamp frame: the highest of its current chain's last stamp, the highest frame its driver passed to `stepped`
+    L1/L2), each member sends every other member its chains' heads (its current chain and every one it closed since its
+    admission, at most 8; 2) and its next-stamp frame: the highest of its current chain's last stamp, the frame after a
+    closed one's, the highest frame its driver passed to `stepped`
     (S3 v1.22: the driver stamps nothing below it; pe-app clamps its stamps there) and its admission frame. `submit`
     refuses an entry stamped below this next-stamp frame as `BelowOwnStamp`, so an honest member can't break the
     promise whatever its driver stamps (the split-on-proof item: a broken promise is proof that removes its author;
@@ -1533,15 +1584,22 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     a re-base to an earlier frame, or an earlier `Admit` of it arriving late, lowers its admission frame while the
     others keep the announcement. That memory lives in the running node only: if restarting in place (`Rechain`) is
     ever built, it must be saved and restored, or a restarted honest member could stamp below a promise made before
-    the restart and be split off. Today a restarted game comes back only behind a new `Admit`. Signed by
-    the author (domain `pe.agree.heads.v1`, with the line), taken from the author itself or forwarded on the relay path
+    the restart and be split off. Today a restarted game comes back only behind a new `Admit` or a `Return`. Signed by
+    the author (domain `pe.agree.heads.v2`, with the line), taken from the author itself or forwarded on the relay path
     (dead-pair item: a dead pair's forwarder passes on the announcements it takes first-hand, once), at most one
     checked per 100 ms per author, never one whose next-stamp frame is below the last taken, and never one below the
     author's current admission frame (the signature doesn't bind the admission). A forwarded copy is taken only if
     its next-stamp frame is strictly above the last taken, so a forwarder can delay an announcement but not forge
     (a bad signature faults the forwarder), rewind or replay one; a forwarded copy taken is a life sign of its
     author's (`last_heard`) [V, `a_forwarded_head_announcement_is_taken_only_if_signed_and_moving_forward`,
-    `an_announcement_from_before_the_current_admission_is_not_taken_forwarded`]. The announced heads count as
+    `an_announcement_from_before_the_current_admission_is_not_taken_forwarded`]. **It names the return its game came in
+    by** (`back`: the `Return`'s stamp, or 0; M3 A8, 1i): a returning player's new game is a member by its old game's
+    membership until its return is folded, and its words, which name none of the old game's chains, would be contradicted by
+    the old game's own entries, a proof that splits the player off. So one is taken only if the author's membership opened
+    here by that very return, or it names none and the membership opened otherwise (or names one below this member's
+    base, which its starting table holds). Any other is ignored: no promise, no relay, no life sign. A relayed proof of a
+    broken promise is judged by the same test. An author that lies in it is ignored, as one that sends none is
+    [V: node_tests/returns.rs]. The announced heads count as
     known seqs for the range refetch: a lost tail is fetched, and a gap the author signed for is never given up, unlike
     one only votes claim. Cuts stop in a stall and an idle author's last stamp would hold the horizon for good; the
     announcements go on. The signed next-stamp frame is kept as sent (the never-back check compares signed values)
@@ -1653,16 +1711,20 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
        fault: this member hears it, so h moves on, while it lacks everything since. It lacks nothing stamped up to its
        admission, or up to the newest frame the two signed one entry set for less 60 s; so an author that stopped below
        a member's base, which `Progress` never names, holds nothing. The signatures alone wouldn't do, since it signs up
-       to its present whether or not it holds the entries;
+       to its present whether or not it holds the entries. Nor does a re-base of this member's: a world it takes says
+       nothing about what the others lack, so what was known of each before it still counts (`Node::keep_through`);
     5. a frame the caller pinned (`Node::pin_log`; none by default).
 
-    A need the log no longer reaches is left out by itself; the member's others still count. A re-base brings the log's
+    A need the log no longer reaches is left out by itself; the member's others still count. Only what is still read (item 2)
+    keeps all that is left then, since it names the lowest of several reads. A re-base brings the log's
     cover down to the base again, so what relinks there is placed, and holds it until the replica says what its re-run
     reads.
 
-    Known gap: a receipt, and a frame signed alike, never go back, so after a member re-bases backwards (a history
+    A receipt, and a frame signed alike, never go back, so after a member re-bases backwards (a history
     fetch) they claim too much, and the others may let go of entries it still has to fetch when its base is older than
-    item 1. Whoever serves such an image will pin it (item 5) until the asker is in step again (M3 A8, 1c-4).
+    item 1. So whoever serves an image pins the frame of the newest one it gave the asker (item 5) until the asker is in
+    step again, at a frame past the serve, or no longer present, or until the drive is at the free space at which an absence
+    goes (M3 A8, 1c-4; `Agreement::pin_log`, pe-app's `keep_log_for_served`).
 
     In step that is about 11 min of log, some 48 MB at 2 players [I, from 4.4 MB a minute measured]; an absence adds
     about 114 MB per player-hour [I]. The index grows with it, about 5 MB an hour [I].
@@ -1859,6 +1921,18 @@ automatic removal of a silent member (below); `Rechain` is not built yet.
   - Tests (crates/pe-agree/src/node_tests.rs): 2 -> 1 (the leaver stays for E, then quits; the other finalizes
     alone), 3 -> 2, an entry signed after the `Leave` void as `AfterLeave` at the same cut everywhere, the leaver
     waiting for `leave_settled` (and the naive quit as its control), the last member's `Leave` void.
+- **A `Return`** (M3 A8, 1i; pe-seams membership.rs, gov.rs `Return`): a member's game closed without a `Leave`, and its new
+  game asked to join. An admin's game writes one Protocol entry naming the key; the key's own signed request is what ends
+  its old membership, never silence. At its place the membership closes and opens again, with the role the table holds
+  there, so no machine ever has one half without the other. It does nothing for a key that is no member there (kicked or
+  gone before it) and when it names its author; a plain member's is a forged admin claim, as its `Admit` is. The table is
+  the same before and after: `Membership::takes_effect` and `Membership::opening` show it. The world does what a leave
+  does, then what an `Admit` does, at the same place (pe-replica `come_back`): the old hands and claims go, two new hands
+  come, and a Private domain's list is untouched.
+  - The member's chains from before stay in the log and count as a departed author's: h isn't held by them, no promise
+    of the new game's covers them, and its signature pairs start afresh.
+  - `AgreeEvent::Returned` tells it, with `undone` when a late kick of its author takes the effect away. The new game
+    knows its own return (`Node::came_back`) and judges it in its own fold, also when its start lay above it.
 - **In pe-agree, `Admit`** (coordinator; shape, after
   @fable-reviewer):
   - **The entry.** A class Protocol entry whose payload is pe-seams' `gov::Admit`: a tag (`pe.agree.admit/`, delimited so no other tag starts with it), a format

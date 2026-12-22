@@ -1,0 +1,13 @@
+diff --git a/crates/pe-diverge/src/image.rs b/crates/pe-diverge/src/image.rs
+index 4d970c8cf904642e20c987b950bac4c63f9510eb..31f39a3475dd4a7b5c53ff800c9a731c6dbf83a6 100644
+--- a/crates/pe-diverge/src/image.rs
++++ b/crates/pe-diverge/src/image.rs
+@@ -274,7 +274,7 @@ impl Diverge {
+             *first = now;
+         }
+         *last = now;
+-        now < first.plus(CHECKING_MOST)
++        now >= *first
+     }
+ 
+     /// My check changed my state above `frame`: the asks standing for a state there are told not yet. A hold begun on the

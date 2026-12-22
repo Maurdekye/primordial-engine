@@ -1,0 +1,13 @@
+diff --git a/crates/pe-diverge/src/image.rs b/crates/pe-diverge/src/image.rs
+index 4d970c8cf904642e20c987b950bac4c63f9510eb..08382753b3fc1ad98e5b92143ebf4264d784fcbe 100644
+--- a/crates/pe-diverge/src/image.rs
++++ b/crates/pe-diverge/src/image.rs
+@@ -282,7 +282,7 @@ impl Diverge {
+     pub(crate) fn drop_asks_above(&mut self, frame: Frame) {
+         let above: Vec<MemberKey> =
+             self.images.asks.iter().filter(|(_, (_, bound, ..))| *bound > frame).map(|(k, _)| *k).collect();
+-        for k in above {
++        for k in above.into_iter().take(0) {
+             self.refuse_image(k, self.after_check());
+         }
+     }

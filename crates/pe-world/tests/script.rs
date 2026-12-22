@@ -8,7 +8,9 @@ use pe_seams::{Class, CutImport, DomainId, LeafKey, Outcome, PhysicsImage, Reaso
 use pe_sim::{ColorSpace, ComponentDesc, ComponentId, FieldDesc, FieldKind, Transform};
 use pe_world::components::{Hand, Light, ids};
 use pe_world::edit::{Actor, AssetTarget, Op, Row, Target, Transaction};
-use pe_world::script::{ModuleRow, TAG_NAME, attest_window, pack_source, quorum, script_component_id, tag_desc};
+use pe_world::script::{
+    MAX_SCRIPTS, ModuleRow, TAG_NAME, attest_window, pack_source, quorum, script_component_id, tag_desc,
+};
 use pe_world::tree::table;
 use pe_world::{
     BlobRef, BlobStore, Blocked, BuildFailure, Claim, Footprint, FrameEnd, LogicReport, VoidKind, Voided, World, perm,
@@ -1599,4 +1601,115 @@ fn a_local_commit_that_grows_an_object_past_the_ceiling_is_refused() {
     pe_world::test_util::set_record_limit(now + 4);
     ok(&run2(&mut f.w, &mut f.a, &grown));
     assert_eq!(pe_world::tree::record_len(f.w.store(), oid(LAMP)), Some(now + 4));
+}
+
+// ---- the most scripts a world has (logic.md 4.4) -----------------------------------------------------------------
+
+/// The `n`-th small script's commit: no component but its tag.
+fn small(n: usize, target: AssetTarget, base: Option<pe_seams::Version>) -> Transaction {
+    let lib = format!("// small script {n}\n");
+    let source: Bytes = pack_source(&[("src/lib.rs", lib.as_bytes())]).unwrap().into();
+    let v = Hash(BlobRef::of(&source).hash);
+    tx(vec![
+        Op::Register { components: vec![tag_desc(&v)], modes: vec![] },
+        Op::commit_script(target, base, source, Hash([1; 32]), Hash([2; 32]), Hash([3; 32]), 1),
+    ])
+}
+
+/// Script 1, active, and as many others waiting for their attestation as make `n` scripts.
+fn with_scripts(n: usize) -> Fx {
+    let mut f = fx();
+    with_v1(&mut f);
+    for k in 1..n {
+        ok(&run(&mut f.w, &mut f.a, &small(k, AssetTarget::New(0), None)));
+    }
+    f
+}
+
+const FULL: Reason = Reason::TooManyScripts { limit: MAX_SCRIPTS as u32 };
+
+/// The edge: the last place is taken, the next new script is refused and changes nothing, local or not, and a new version
+/// of a script the world has goes through.
+#[test]
+fn a_full_world_refuses_a_new_script_and_takes_a_new_version() {
+    let mut f = with_scripts(MAX_SCRIPTS - 1);
+    ok(&run(&mut f.w, &mut f.b, &small(1_000, AssetTarget::New(0), None)));
+    let root = f.w.root();
+    assert_eq!(refused(&run(&mut f.w, &mut f.b, &small(1_001, AssetTarget::New(0), None))), FULL);
+    assert_eq!(refused(&run(&mut f.w, &mut f.a, &local(small(1_002, AssetTarget::New(0), None)))), FULL);
+    assert_eq!(f.w.root(), root, "a refused one changes nothing");
+    let base = f.w.modules()[&asset()].version;
+    ok(&run(&mut f.w, &mut f.b, &commit(asset(), Some(base), 2, 1)));
+    assert_ne!(f.w.root(), root);
+}
+
+/// Every active script counts, once: also one with a new version waiting. A local one counts too.
+#[test]
+fn active_local_and_waiting_scripts_each_take_one_place() {
+    let mut f = with_scripts(MAX_SCRIPTS - 2);
+    let base = f.w.modules()[&asset()].version;
+    ok(&run(&mut f.w, &mut f.a, &commit(asset(), Some(base), 2, 1)));
+    ok(&run(&mut f.w, &mut f.a, &local(small(1_000, AssetTarget::New(0), None))));
+    ok(&run(&mut f.w, &mut f.a, &small(1_001, AssetTarget::New(0), None)));
+    assert_eq!(f.w.modules().len() + f.w.pending().len(), MAX_SCRIPTS + 1, "script 1 is in both tables");
+    assert_eq!(refused(&run(&mut f.w, &mut f.a, &small(1_002, AssetTarget::New(0), None))), FULL);
+}
+
+/// A first version that was voided gives its place back, and its script needs a place again to come back.
+#[test]
+fn a_voided_first_version_gives_its_place_back() {
+    let mut f = with_scripts(MAX_SCRIPTS - 1);
+    let last = small(1_000, AssetTarget::New(0), None);
+    let e: SignedEntry = f.a.next(Class::Edit, Frame(1), Bytes::from(last.encode()));
+    ok(&f.w.apply_edit(Frame(1), &e));
+    let e = &e.entry;
+    let voided = pe_world::script::asset_created(e.line, e.author, e.chain, e.seq, 0);
+    let Some(Op::CommitScript { source, .. }) = last.ops.last() else { panic!("no commit") };
+    ok(&run(
+        &mut f.w,
+        &mut f.b,
+        &tx(vec![Op::BuildFailed {
+            script: voided,
+            version: Hash(source.hash),
+            reason: BuildFailure::Compile,
+            toolchain: Hash([1; 32]),
+            sdk: Hash([2; 32]),
+            module: None,
+        }]),
+    ));
+    let end = f.w.end_frame(Frame(1));
+    assert_eq!(end.voided.iter().map(|v| v.asset).collect::<Vec<_>>(), [voided]);
+    let at_2 = |mut t: Transaction| {
+        t.set_activation(Frame(2));
+        t
+    };
+    ok(&run_at(&mut f.w, &mut f.b, &at_2(small(1_001, AssetTarget::New(0), None)), 2));
+    let again = at_2(small(1_002, AssetTarget::Existing(voided), None));
+    assert_eq!(refused(&run_at(&mut f.w, &mut f.a, &again, 2)), FULL);
+}
+
+/// Two players take the last place at once. The machine that saw them the other way round first (its own commit, applied
+/// before the other's arrived) steps again in the agreed order, and both then have the same script and refuse the same one.
+#[test]
+fn two_commits_for_the_last_place_end_alike_on_both_machines() {
+    let mut f = with_scripts(MAX_SCRIPTS - 1);
+    let start = f.w.clone();
+    let next = |b: &mut EntryBuilder, n| {
+        b.next(Class::Edit, Frame(1), Bytes::from(small(n, AssetTarget::New(0), None).encode()))
+    };
+    let (a, b) = (next(&mut f.a, 1_000), next(&mut f.b, 1_001));
+    let apply = |order: [&SignedEntry; 2]| {
+        let mut w = start.clone();
+        let out = order.map(|e| w.apply_edit(Frame(1), e).0);
+        (w, out)
+    };
+    let (predicted, out) = apply([&b, &a]);
+    assert!(matches!(&out[0], Outcome::Applied { .. }), "B's machine lets its own in at first: {out:?}");
+    let (on_a, seen_a) = apply([&a, &b]);
+    let (on_b, seen_b) = apply([&a, &b]);
+    assert_eq!(seen_a, seen_b);
+    assert!(matches!(&seen_a[0], Outcome::Applied { .. }), "{seen_a:?}");
+    assert_eq!(seen_a[1], Outcome::Refused { op: Some(1), reason: FULL }, "B's commit, by its op, and why");
+    assert_eq!(on_a.root(), on_b.root());
+    assert_ne!(on_a.root(), predicted.root());
 }

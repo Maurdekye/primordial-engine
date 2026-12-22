@@ -21,12 +21,15 @@
 //! world-model.md 3 and may gain fields with pe-world; [`Effect`]'s freshness fields, which WS-render and WS-diverge
 //! settle with the display layer's tests.
 
+use std::sync::Arc;
+
 use bytes::Bytes;
 
 use crate::entry::{Class, DomainId};
 use crate::ids::{EntryRef, Frame, Hash, MemberKey, ObjectId, Pos};
 use crate::replica::{Outcome, Version};
 use crate::time::HostTime;
+use crate::view_objects::ViewObjects;
 
 // ---- hands, from pe-xr and the desktop hand ------------------------------------------------------------------------
 
@@ -189,7 +192,7 @@ pub struct Light {
 
 /// world-model.md 3.2, `Sound`: a sounding source as the display layer hears it. pe-replica lists only valid, enabled
 /// rows, so a muted or broken source has none.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Sound {
     pub generator: SoundGenerator,
     /// A point source at the object; otherwise an ambient bed heard near it.
@@ -202,11 +205,111 @@ pub struct Sound {
     pub radius: f32,
 }
 
-/// What a [`Sound`] plays: one of the engine's built-in generators.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// What a [`Sound`] plays: one of the engine's built-in generators, or sound files.
+#[derive(Clone, Debug, PartialEq)]
 pub enum SoundGenerator {
     /// The procedural dawn ambience, with its breeze, bird and cricket layers' linear gains.
     DawnV8 { layers: [f32; 3] },
+    /// Files, at the place the world gives them. Shared, since every object of a view has room for a sound.
+    Clips(Arc<SoundClips>),
+}
+
+/// Sound files played in turn and where they are, at the view's frame (world-model.md 3.2, `Playback` and `Playlist`).
+/// One file alone is a list of one. The place is agreed world state worked out for that frame, so a display layer goes
+/// on from it by its own time since the view, and corrects itself at the next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SoundClips {
+    /// Each file's manifest, the first `count`.
+    pub files: [BlobRef; SoundClips::MAX],
+    /// How long each is, microseconds.
+    pub lengths_us: [u64; SoundClips::MAX],
+    pub count: u8,
+    /// The silence after each.
+    pub gap_us: u64,
+    /// After the last one's gap, the first again. Otherwise the end is the end.
+    pub repeats: bool,
+    /// Whether the place moves on.
+    pub playing: bool,
+    /// The place at the view's frame, from the first file's start, gaps included.
+    pub at_us: u64,
+    /// Who made the object it is on, as [`Face::by`].
+    pub by: MemberKey,
+}
+
+impl SoundClips {
+    pub const MAX: usize = 8;
+
+    /// Whether the last file has ended `later_us` after the view's frame, for good.
+    pub fn over(&self, later_us: u64) -> bool {
+        let n = usize::from(self.count).min(Self::MAX);
+        let files: u128 = self.lengths_us[..n].iter().map(|&l| u128::from(l)).sum();
+        let gaps = u128::from(self.gap_us) * n.saturating_sub(1) as u128;
+        !self.repeats && u128::from(self.at_us) + u128::from(later_us) >= files + gaps
+    }
+
+    /// Which file plays `later_us` after the view's frame, and how far into it, in microseconds. `None` in a gap, past
+    /// the end, and while paused.
+    pub fn at(&self, later_us: u64) -> Option<(usize, u64)> {
+        if !self.playing {
+            return None;
+        }
+        let n = usize::from(self.count).min(Self::MAX);
+        let mut place = u128::from(self.at_us) + u128::from(later_us);
+        let round: u128 = self.lengths_us[..n].iter().map(|&l| u128::from(l) + u128::from(self.gap_us)).sum();
+        if self.repeats && round > 0 {
+            place %= round;
+        }
+        for (k, &l) in self.lengths_us[..n].iter().enumerate() {
+            if place < u128::from(l) {
+                return Some((k, place as u64));
+            }
+            place = place.checked_sub(u128::from(l) + u128::from(self.gap_us))?;
+        }
+        None
+    }
+}
+
+/// What an object shows on a flat face of it, toward its local +Z: a picture, or the card a file is drawn as
+/// (world-model.md 3.2, `Picture` and `File`). pe-replica lists only valid rows.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Face {
+    pub shows: Shows,
+    /// Width and height, metres, before the object's scale.
+    pub size: [f32; 2],
+    /// How far along local +Z from the object's origin it lies, metres, before the object's scale: the front of a box,
+    /// or 0.
+    pub lift: f32,
+    /// The name of the file it shows, when the object is that file, to take a copy of (world-model.md 3.2, `File`).
+    pub take: Option<Arc<str>>,
+    /// Who made the object: who brought it in, or copied it.
+    pub by: MemberKey,
+}
+
+/// What a [`Face`] shows. Its file's parts may not all be here yet.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Shows {
+    /// `file`'s manifest.
+    Picture { file: BlobRef, both_sides: bool },
+    /// A file's card, on the box's front and back. One that plays has its controls on it: `playing` is whether it is.
+    Card { file: BlobRef, kind: FileKind, len: u64, name: Arc<str>, playing: Option<bool> },
+}
+
+impl Shows {
+    /// The manifest of the file it shows.
+    pub fn file(&self) -> &BlobRef {
+        match self {
+            Shows::Picture { file, .. } | Shows::Card { file, .. } => file,
+        }
+    }
+}
+
+/// What a file says it is, for its card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FileKind {
+    Other,
+    Picture,
+    Sound,
+    Video,
 }
 
 /// Per-object flags for the display layer.
@@ -286,6 +389,8 @@ pub struct ViewObject {
     pub light: Option<Light>,
     /// A sounding source on it, heard locally and never drawn (invisible by default).
     pub sound: Option<Sound>,
+    /// What it shows on its front (S5 v1.17), drawn with the object and never touched. Shared: few objects have one.
+    pub face: Option<Arc<Face>>,
     /// The bounding radius in metres, world scale applied, for culling (render.md 12).
     pub radius: f32,
     /// For a hand: its member, and which hand.
@@ -408,6 +513,13 @@ pub struct ViewCounters {
     /// than the author first simulated it: a correction that hit a body this member had just acted on (replica.md
     /// 3.4; S5 v1.10). Counted as each frame goes final.
     pub interactions_corrected: u32,
+    /// Objects the replica's rolling check found otherwise than the last view had them, though nothing told it they had
+    /// changed (replica.md 7; S5 v1.19). The view that counts one has it right. Each is a bug to report.
+    pub missed: u32,
+    /// The objects that check has compared: at 0 it never ran, and `missed` says nothing.
+    pub compared: u64,
+    /// It found objects wrong a second time, so every object is built anew for each view from here on.
+    pub kept_off: bool,
 }
 
 /// An entry stepped, with its outcome: the change record beside S5 (api.md 9.1), for WorldApi's `apply`, `watch` and
@@ -630,6 +742,9 @@ pub struct HeadView {
     pub rotation: [f32; 4],
     /// The local member's head: drawn by no one, as the camera is there.
     pub own: bool,
+    /// (S5 v1.17) The player is away: in this domain, but present in another (world-model.md 8.2, `Away`). Their body
+    /// stands idle, with its eyes shut.
+    pub away: bool,
 }
 
 /// The frame view.
@@ -661,7 +776,9 @@ pub struct FrameView {
     /// Sorted by id. Every object with something to draw, and (S5 v1.16) every other placed object but a player's
     /// body root as a marker-only entry: no shape, light or hand, radius 0, for pe-render's debug markers and the
     /// inspector (render.md 6). Whatever draws, collides or hovers reads `shape`, so those entries change none of it.
-    pub objects: Vec<ViewObject>,
+    /// Held so that views share what didn't change: a reader compares two of them ([`ViewObjects::diff`]) or asks for
+    /// a kind ([`ViewObjects::having`]) rather than go over them all (S5 v1.19).
+    pub objects: ViewObjects,
     pub effects: Vec<Effect>,
     /// Keys of effects a replay removed: a sustained effect stops, faded.
     pub retracted: Vec<EffectKey>,
@@ -710,9 +827,9 @@ pub struct FrameView {
 }
 
 impl FrameView {
-    /// An object by id (the objects are sorted by id).
+    /// An object by id.
     pub fn object(&self, id: ObjectId) -> Option<&ViewObject> {
-        self.objects.binary_search_by(|o| o.id.cmp(&id)).ok().map(|i| &self.objects[i])
+        self.objects.get(id)
     }
 }
 

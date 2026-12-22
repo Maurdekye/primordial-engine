@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index afa32aaaa949cb995604a861606c005e5a99599a..e0b8585db39d32351a0b74bfff310463d6ee65db 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -5973,7 +5973,7 @@ impl Sim {
+         let unwanted = !wanted
+             && self.history_check.as_ref().is_some_and(|c| c.wanted && c.base.is_none() && c.pending.is_none())
+             && self.image_join.as_ref().and_then(|r| r.joiner.as_ref()).is_some_and(|j| j.taken().is_none());
+-        if unwanted {
++        if unwanted && now.0 < 0 {
+             (self.image_join, self.history_check) = (None, None);
+             if let Some(d) = &mut self.diverge {
+                 d.d.cancel_image_fetch();

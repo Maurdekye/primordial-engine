@@ -1,0 +1,13 @@
+diff --git a/crates/pe-diverge/src/image.rs b/crates/pe-diverge/src/image.rs
+index 4d970c8cf904642e20c987b950bac4c63f9510eb..46348834ee674a2f0fd232625185e819d9b4d71b 100644
+--- a/crates/pe-diverge/src/image.rs
++++ b/crates/pe-diverge/src/image.rs
+@@ -255,7 +255,7 @@ impl Diverge {
+         self.episode.as_ref().is_some_and(|ep| {
+             let checks = matches!(
+                 ep.step,
+-                Step::Check | Step::Checking { .. } | Step::Settling { rung: 1, .. } | Step::SelfTest { .. }
++                Step::Check | Step::Checking { .. } | Step::Settling { rung: 1, .. }
+             );
+             checks && ep.pairs.values().any(|d| d.last_in_step.map_or(frame >= d.since, |j| frame > j))
+         })

@@ -418,3 +418,28 @@ fn the_flags_byte_decodes_both_bits_and_refuses_any_other() {
     assert!(pe_logic::manifest::decode(&buf[..len]).is_err(), "an unknown bit refuses the manifest");
     let _ = Access::Read;
 }
+
+/// A copy takes a place for each of its objects (logic.md 4.4). Without room it does nothing, as a refusal, and draws no id.
+#[test]
+fn a_copy_without_room_is_refused_and_the_script_runs_on() {
+    use pe_logic::run::{NoRoom, Refused};
+    big_stack(|| {
+        let mut w = World::new();
+        let most = pe_world::script::MAX_SCRIPT_OBJECTS as usize;
+        for n in w.store.count(TAG)..most - 1 {
+            let o = oid(1_000_000 + n as u128);
+            w.store.create(o).unwrap();
+            w.store.insert_raw(TAG, o, &[]).unwrap();
+        }
+        w.order("Order", order(1, oid(BALL), pos(3.0, 2.0, 1.0), STILL, STILL));
+        let r = w.frame(1, &[], true);
+        assert_eq!((r.copied.len(), r.refused.len()), (1, 0), "the last place: {:?}", r.refused);
+        assert_eq!(w.store.count(TAG), most);
+        w.order("Order", order(1, oid(BALL), pos(6.0, 2.0, 1.0), STILL, STILL));
+        let r = w.frame(2, &[], true);
+        assert!(r.copied.is_empty() && r.faults.is_empty(), "{:?}", r.faults);
+        assert_eq!(r.refused, [(oid(SHOOTER), Refused::NoRoom(NoRoom::World))]);
+        assert_eq!(r.no_room.len(), 1);
+        assert_eq!(w.store.count(TAG), most);
+    });
+}

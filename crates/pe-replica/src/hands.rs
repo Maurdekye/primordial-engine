@@ -67,17 +67,23 @@
 //!   is removed, and one whose claim a renewing grab moved to another of its author's hands is made again from that
 //!   hand, holding the object where it is (@design-reviewer's Medium on cc037c10). An agent's grab has no hand, so
 //!   it gets no joint. The joints are in the physics image, so a rollback restores them with the bodies.
+//! - **On a physics-based player** ([`crate::players`]; @item:primordial-engine/reaction-forces-on-the-player-pushing-or-pulling)
+//!   the hands ride its body ([`drive_rider`]), and a hold is from the body, not the hand: the hand says where the
+//!   object's place is and how it moves, and the pull back goes into the player ([`grabs_with_riders`]). Such a hold
+//!   never places its object: a hand that jumps pulls it, so nothing the player holds moves without its reaction. The
+//!   hands themselves push with at most [`RIDER_PUSH`] until they push back too.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use pe_physics::{
-    BodyDesc, BodyKind, Geometry, GrabSpring, HoldReach, JointDesc, JointKey, JointKind, PhysicsError, PhysicsWorld,
-    Pose, ShapeDesc,
+    BodyDesc, BodyKind, Carried, Geometry, GrabSpring, HoldReach, JointDesc, JointKey, JointKind, PhysicsError,
+    PhysicsWorld, Pose, Push, Rider, ShapeDesc,
 };
 use pe_seams::Hasher;
-use pe_seams::{Frame, ObjectId, Pos, SimRate, frames_ceil};
+use pe_seams::{Frame, MemberKey, ObjectId, Pos, SimRate, frames_ceil};
 
-use crate::world::{ClaimRow, HAND_RADIUS, HandRow, ThrowFx, WorldModel};
+use crate::world::{ClaimRow, HAND_RADIUS, HandRow, PlayerRow, ThrowFx, WorldModel};
 
 /// D18b's two modes, as pe-world's `Hand.mode` holds them (world-model.md 8.1).
 pub mod hand_mode {
@@ -86,6 +92,11 @@ pub mod hand_mode {
     /// "Always within reach": always physical.
     pub const ALWAYS_WITHIN_REACH: u8 = 1;
 }
+
+/// The most a physics-based player's hand pushes what it touches with, N: a walked player's strength, whatever its own,
+/// while a hand's push has no reaction on its player (at the full strength it would lift the crate the player stands
+/// on, and the player with it).
+pub const RIDER_PUSH: f32 = 110.0;
 
 /// How long a hand coasts after its input's span, when the input came as part of a stream (replica.md 3.3).
 pub const COAST: Duration = Duration::from_millis(100);
@@ -241,7 +252,7 @@ impl Passes {
 /// Bring the hand bodies in line with the world model's hands, before a frame's step: a body for every physical
 /// hand, driven towards its target, and no other body that the world model does not list as physical. `hands` is
 /// the world model's [`WorldModel::hands`], in id order. Returns the number of refused physics calls (faults, 3.1),
-/// and each grab's reach for the step ([`reaches`]), for [`PhysicsWorld::step_holding`]. With `grab_ns`, adds the
+/// and how the holds are stepped, for [`Holds::step`]. With `grab_ns`, adds the
 /// time the grab joints' pass took (the replay costs, crate::costs). `passes` says whether the passes run over every
 /// body or over what is active, and keeps what the latter reuses.
 #[allow(clippy::too_many_arguments)]
@@ -254,8 +265,9 @@ pub fn sync<W: WorldModel + ?Sized>(
     frame: Frame,
     grab_ns: Option<&mut u64>,
     passes: &mut Passes,
-) -> (u64, Vec<(JointKey, HoldReach)>) {
+) -> (u64, Holds) {
     let claims = world.claims();
+    let owners = if world.physical_players() { player_bodies(&world.players()) } else { Vec::new() };
     let physical_hands = physical_hands(hands, &claims);
     // A body the world model lists neither as a physical object nor as a physical hand: a hand that opened, changed
     // mode or is gone. Players are crate::players's, synced before the hands.
@@ -267,6 +279,7 @@ pub fn sync<W: WorldModel + ?Sized>(
             world.settings().gravity,
             physics,
             hands,
+            &owners,
             &claims,
             &physical_hands,
             &bodies,
@@ -297,6 +310,7 @@ pub fn sync<W: WorldModel + ?Sized>(
         world.settings().gravity,
         physics,
         hands,
+        &owners,
         &claims,
         &physical_hands,
         &bodies,
@@ -313,6 +327,27 @@ pub fn sync<W: WorldModel + ?Sized>(
     out
 }
 
+/// Each member's player body, for the hands that ride one ([`Rider`]).
+pub(crate) fn player_bodies(rows: &[PlayerRow]) -> Vec<(MemberKey, ObjectId)> {
+    rows.iter().map(|r| (r.owner, r.body)).collect()
+}
+
+/// How this frame's holds are stepped ([`sync`]): each grab's reach, and for physics-based players, the holds on their
+/// bodies and the hands that ride them.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Holds {
+    pub reaches: Vec<(JointKey, HoldReach)>,
+    pub carried: Vec<Carried>,
+    pub riders: Vec<Rider>,
+}
+
+impl Holds {
+    /// The frame's physics step with them.
+    pub fn step(&self, physics: &mut PhysicsWorld, dt: f32) -> Result<(), PhysicsError> {
+        physics.step_carrying(dt, &self.reaches, &self.carried, &self.riders)
+    }
+}
+
 /// Of `hands`, those whose bodies are physical this frame ([`is_physical`]), with what `claims` holds.
 fn physical_hands<'a>(hands: &'a [HandRow], claims: &[ClaimRow]) -> Vec<&'a HandRow> {
     let mut holding: Vec<ObjectId> = claims.iter().map(|c| c.hand).filter(|&h| h != ObjectId::NONE).collect();
@@ -325,6 +360,8 @@ fn physical_hands<'a>(hands: &'a [HandRow], claims: &[ClaimRow]) -> Vec<&'a Hand
 /// shadow group replay (crate::reach_probe) records them per frame, to drive a scratch world's hands as [`sync`] would.
 #[derive(Clone, Debug)]
 pub(crate) struct SyncInputs {
+    /// Each physics-based player's body, by its member; empty in a world of walked players.
+    pub owners: Vec<(MemberKey, ObjectId)>,
     pub claims: Vec<ClaimRow>,
     pub physical: Vec<ObjectId>,
     pub gravity: [f32; 3],
@@ -338,13 +375,14 @@ pub(crate) fn sync_recorded(
     origin: Pos,
     rate: SimRate,
     frame: Frame,
-) -> (u64, Vec<(JointKey, HoldReach)>) {
+) -> (u64, Holds) {
     let physical_hands = physical_hands(hands, &inputs.claims);
     let mut bodies = inputs.physical.clone();
     bodies.sort_unstable();
     let mut passes = Passes::full();
-    let (claims, gravity) = (&inputs.claims, inputs.gravity);
-    sync_with(gravity, physics, hands, claims, &physical_hands, &bodies, None, origin, rate, frame, None, &mut passes)
+    let (claims, owners, gravity) = (&inputs.claims, &inputs.owners, inputs.gravity);
+    let hold = &physical_hands;
+    sync_with(gravity, physics, hands, owners, claims, hold, &bodies, None, origin, rate, frame, None, &mut passes)
 }
 
 /// [`sync`] on `bodies`, the world model's physical objects, sorted, read at `key` (`None`: no key, no reuse), under
@@ -354,6 +392,7 @@ fn sync_with(
     gravity: [f32; 3],
     physics: &mut PhysicsWorld,
     hands: &[HandRow],
+    owners: &[(MemberKey, ObjectId)],
     claims: &[ClaimRow],
     physical_hands: &[&HandRow],
     bodies: &[ObjectId],
@@ -363,7 +402,7 @@ fn sync_with(
     frame: Frame,
     grab_ns: Option<&mut u64>,
     passes: &mut Passes,
-) -> (u64, Vec<(JointKey, HoldReach)>) {
+) -> (u64, Holds) {
     // L4's masked chase: a parked hand or body is the replaced history's (at P0) and is never written, so the sync
     // drives and grabs the reach only.
     let (kept_hands, kept_bodies): (Vec<&HandRow>, Vec<ObjectId>);
@@ -407,7 +446,18 @@ fn sync_with(
         passes.clean = if removed || faults > 0 { None } else { inputs };
     }
     let g = (gravity[0] * gravity[0] + gravity[1] * gravity[1] + gravity[2] * gravity[2]).sqrt();
+    let mut riders: Vec<Rider> = Vec::new();
     for &hand in physical_hands {
+        let body = owners.iter().find(|(m, _)| *m == hand.owner).map(|&(_, b)| b);
+        if let Some(player) = body.filter(|&b| physics.is_legged_player(b)) {
+            let holding = claims.iter().any(|c| c.hand == hand.hand && physics.has_body(c.object));
+            match drive_rider(physics, hand, player, holding, origin, rate, frame) {
+                Ok(()) => riders.push(Rider { hand: hand.hand, player }),
+                Err(_) => faults += 1,
+            }
+            faults += u64::from(physics.set_contact_cap(hand.hand, Some(RIDER_PUSH)).is_err());
+            continue;
+        }
         let held: Vec<ObjectId> =
             claims.iter().filter(|c| c.hand == hand.hand && physics.has_body(c.object)).map(|c| c.object).collect();
         faults += u64::from(drive(physics, hand, &held, origin, rate, frame, g).is_err());
@@ -416,7 +466,9 @@ fn sync_with(
         faults += u64::from(physics.set_contact_cap(hand.hand, Some(strength_of(hand.strength))).is_err());
     }
     let t = grab_ns.is_some().then(std::time::Instant::now);
-    if passes.active && !physics.is_poisoned() {
+    if !owners.is_empty() {
+        faults += grabs_with_riders(physics, claims, bodies, hands, &riders);
+    } else if passes.active && !physics.is_poisoned() {
         let held = held_objects(physics, claims, bodies);
         if passes.check {
             passes.misses += grab_misses(physics, claims, bodies, &held);
@@ -429,7 +481,22 @@ fn sync_with(
     if let (Some(ns), Some(t)) = (grab_ns, t) {
         *ns += crate::costs::since(t);
     }
-    (faults, reaches(physics, claims, 1.0 / rate.hz() as f32, gravity))
+    let reaches = reaches_with(physics, claims, &riders, 1.0 / rate.hz() as f32, gravity);
+    let mut carried: Vec<Carried> = Vec::new();
+    if !riders.is_empty() {
+        for c in claims.iter().filter(|c| player_of(&riders, c.hand).is_some()) {
+            let hold = body_hold_key(c.object, c.hand);
+            if reaches.iter().any(|&(k, _)| k == hold) && carried.iter().all(|x| x.hold != hold) {
+                carried.push(Carried { hold, hand: c.hand });
+            }
+        }
+    }
+    (faults, Holds { reaches, carried, riders })
+}
+
+/// The player whose body `hand` rides, if it does.
+fn player_of(riders: &[Rider], hand: ObjectId) -> Option<ObjectId> {
+    riders.iter().find(|r| r.hand == hand).map(|r| r.player)
 }
 
 /// The objects [`grabs`] can act on, sorted: of `bodies`, those a claim names with a hand, and those with a grab joint
@@ -488,6 +555,17 @@ fn grab_misses(physics: &PhysicsWorld, claims: &[ClaimRow], bodies: &[ObjectId],
 /// a frame, so a held object kept far from its place comes back at about its reach a frame, below the cap (measured at
 /// 60 Hz: 4.65 m/s for a pinned pit ball). Every grab joint of `claims`, keyed once.
 pub fn reaches(physics: &PhysicsWorld, claims: &[ClaimRow], dt: f32, gravity: [f32; 3]) -> Vec<(JointKey, HoldReach)> {
+    reaches_with(physics, claims, &[], dt, gravity)
+}
+
+/// [`reaches`] with the hands that ride a player's body: their holds keep the object's place in the hand all the same.
+fn reaches_with(
+    physics: &PhysicsWorld,
+    claims: &[ClaimRow],
+    riders: &[Rider],
+    dt: f32,
+    gravity: [f32; 3],
+) -> Vec<(JointKey, HoldReach)> {
     // The rate depends on the spring's stiffness and damping alone, not its force.
     let per_metre = f64::from(physics.grab_spring_rate(grab_spring(0.0), dt));
     let g = f64::from((gravity[0] * gravity[0] + gravity[1] * gravity[1] + gravity[2] * gravity[2]).sqrt());
@@ -496,7 +574,10 @@ pub fn reaches(physics: &PhysicsWorld, claims: &[ClaimRow], dt: f32, gravity: [f
     let mut out: Vec<(JointKey, HoldReach)> = Vec::with_capacity(claims.len());
     let masked = physics.parked().is_some();
     for c in claims {
-        let key = grab_key(c.object);
+        let key = match player_of(riders, c.hand) {
+            Some(_) => body_hold_key(c.object, c.hand),
+            None => grab_key(c.object),
+        };
         if physics.joint_kind(key) != Some(JointKind::Grab) || out.iter().any(|&(k, _)| k == key) {
             continue;
         }
@@ -552,12 +633,7 @@ fn drive(
         return physics.add_body(hand.hand, &desc);
     }
     let dt = 1.0 / rate.hz() as f32;
-    let span_end = hand.stamp.0.saturating_add(u64::from(hand.span));
-    let coast = frames_ceil(COAST, rate.hz());
-    let streamed = hand
-        .previous
-        .is_some_and(|(stamp, span)| hand.stamp.0 <= stamp.0.saturating_add(u64::from(span)).saturating_add(coast));
-    if hand.body_target.is_none() && frame.0 >= span_end && streamed && frame.0 < span_end.saturating_add(coast) {
+    if hand.body_target.is_none() && coasts(hand, rate, frame) {
         let (linear, angular) = physics.velocity(hand.hand)?;
         let speed = linear.iter().map(|v| v * v).sum::<f32>().sqrt();
         let scale = if speed > COAST_SPEED { COAST_SPEED / speed } else { 1.0 };
@@ -611,6 +687,66 @@ fn drive(
     let cap = MAX_HAND_PUSH_SPEED * f64::from(dt);
     let to = if farthest > cap { towards(&now, &target, cap / farthest) } else { target };
     physics.set_target(hand.hand, to, dt, true)
+}
+
+/// One physical hand of a physics-based player for `frame`, riding `player`'s body: driven to where the hand's place on
+/// the body will be if the player goes on at its velocity, which [`Holds::step`] corrects after the step by what the
+/// step changed. Its own motion is the one relative to the player, so [`drive`]'s rules read as there with the player
+/// standing still: the span and the coast, the cap for a hand that holds nothing, and the teleport. A room-scale step
+/// shows up as the hand's own motion, since the step gives the body no velocity: that is what pulls a held object along
+/// when a player walks around their room. A teleport places
+/// the hand alone. What it holds stays where it is, and the hold pulls it, so nothing held ever moves without a reaction.
+/// A late pose's preview ([`HandRow::body_target`]) isn't used here.
+fn drive_rider(
+    physics: &mut PhysicsWorld,
+    hand: &HandRow,
+    player: ObjectId,
+    holding: bool,
+    origin: Pos,
+    rate: SimRate,
+    frame: Frame,
+) -> Result<(), PhysicsError> {
+    let place = Pose { position: (hand.target - origin).0, rotation: hand.rotation };
+    let (body, _) = physics.velocity(player)?;
+    if !physics.has_body(hand.hand) {
+        let shape = ShapeDesc::new(Geometry::Sphere { center: [0.0; 3], radius: HAND_RADIUS });
+        let desc = BodyDesc::new(BodyKind::Kinematic, place.position)
+            .with_rotation(place.rotation)
+            .with_shape(shape)
+            .part_of(player);
+        physics.add_body(hand.hand, &desc)?;
+        return physics.set_velocity(hand.hand, body, [0.0; 3]);
+    }
+    let dt = 1.0 / rate.hz() as f32;
+    let (linear, angular) = physics.velocity(hand.hand)?;
+    let own = [0usize, 1, 2].map(|i| linear[i] - body[i]);
+    if coasts(hand, rate, frame) {
+        let speed = own.iter().map(|v| v * v).sum::<f32>().sqrt();
+        let scale = if speed > COAST_SPEED { COAST_SPEED / speed } else { 1.0 };
+        return physics.set_velocity(hand.hand, [0usize, 1, 2].map(|i| body[i] + own[i] * scale), angular);
+    }
+    let now = physics.pose(hand.hand)?;
+    let led = |v: [f32; 3]| [0usize, 1, 2].map(|i| now.position[i] + f64::from(v[i]) * f64::from(dt));
+    let jump = if holding { distance(led(own), place.position) } else { distance(now.position, place.position) };
+    if jump > teleport_distance(rate) {
+        return physics.set_state(hand.hand, place, body, [0.0; 3]);
+    }
+    let cap = MAX_HAND_PUSH_SPEED * f64::from(dt);
+    let far = distance(now.position, place.position);
+    let mut to = if !holding && far > cap { towards(&now, &place, cap / far) } else { place };
+    to.position = [0usize, 1, 2].map(|i| to.position[i] + f64::from(body[i]) * f64::from(dt));
+    physics.set_target(hand.hand, to, dt, true)
+}
+
+/// Whether a hand coasts in `frame`: past its newest input's span, within [`COAST`] of it, and the input came as part of
+/// a stream (within its predecessor's span plus [`COAST`]).
+fn coasts(hand: &HandRow, rate: SimRate, frame: Frame) -> bool {
+    let span_end = hand.stamp.0.saturating_add(u64::from(hand.span));
+    let coast = frames_ceil(COAST, rate.hz());
+    let streamed = hand
+        .previous
+        .is_some_and(|(stamp, span)| hand.stamp.0 <= stamp.0.saturating_add(u64::from(span)).saturating_add(coast));
+    frame.0 >= span_end && streamed && frame.0 < span_end.saturating_add(coast)
 }
 
 /// How far a holding hand's move from `now` to `target` lands from where its velocity `(v, w)` (the physics', which a
@@ -750,6 +886,84 @@ fn grabs(physics: &mut PhysicsWorld, claims: &[ClaimRow], bodies: &[ObjectId], h
     faults
 }
 
+/// The key of the hold of `object` by `hand` on its physics-based player's body. The hand is in it because the joint is
+/// from the body, whichever of the player's hands holds, and its frame is that hand's.
+pub fn body_hold_key(object: ObjectId, hand: ObjectId) -> JointKey {
+    let mut h = Hasher::new("pe-replica.hold");
+    h.write_u128(object.to_u128());
+    h.write_u128(hand.to_u128());
+    let bytes = h.finish().0;
+    JointKey(u64::from_le_bytes(bytes[..8].try_into().expect("8 bytes")))
+}
+
+/// The key of the joint that keeps `object` and the hand holding it apart: that hand's body never pushes what it holds.
+fn apart_key(object: ObjectId) -> JointKey {
+    let mut h = Hasher::new("pe-replica.apart");
+    h.write_u128(object.to_u128());
+    let bytes = h.finish().0;
+    JointKey(u64::from_le_bytes(bytes[..8].try_into().expect("8 bytes")))
+}
+
+/// [`grabs`] in a world of physics-based players: a claim by a hand that rides a body gets a hold from that body
+/// ([`PhysicsWorld::add_hold`]) and a joint that keeps the object and the hand's own body apart, any other hand the
+/// grab [`grabs`] gives it, and every other hold goes. Over the joints there are and the claims, in key and id order.
+fn grabs_with_riders(
+    physics: &mut PhysicsWorld,
+    claims: &[ClaimRow],
+    bodies: &[ObjectId],
+    hands: &[HandRow],
+    riders: &[Rider],
+) -> u64 {
+    let mut faults = 0;
+    // Each held object's hand, by its first claim, as `grabs` takes it.
+    let mut held: BTreeMap<ObjectId, ObjectId> = BTreeMap::new();
+    for c in claims.iter().filter(|c| c.hand != ObjectId::NONE && bodies.binary_search(&c.object).is_ok()) {
+        if physics.has_body(c.hand) && physics.has_body(c.object) {
+            held.entry(c.object).or_insert(c.hand);
+        }
+    }
+    let key_of = |object: ObjectId, hand: ObjectId| match player_of(riders, hand) {
+        Some(_) => body_hold_key(object, hand),
+        None => grab_key(object),
+    };
+    let stale = |physics: &PhysicsWorld, kind: JointKind, key: JointKey| {
+        let Some((a, Some(object))) = physics.joint_objects(key) else { return true };
+        let Some(&hand) = held.get(&object) else { return true };
+        match kind {
+            JointKind::Apart => key != apart_key(object) || a != Some(hand) || player_of(riders, hand).is_none(),
+            _ => key != key_of(object, hand) || a != player_of(riders, hand).or(Some(hand)),
+        }
+    };
+    for kind in [JointKind::Grab, JointKind::Apart] {
+        let gone: Vec<JointKey> = physics.joints_of(kind).filter(|&k| stale(physics, kind, k)).collect();
+        for key in gone {
+            faults += u64::from(physics.remove_joint(key).is_err());
+        }
+    }
+    let strength = |hand: ObjectId| hands.binary_search_by_key(&hand, |h| h.hand).map_or(0.0, |i| hands[i].strength);
+    for (&object, &hand) in &held {
+        let key = key_of(object, hand);
+        let Some(player) = player_of(riders, hand) else {
+            if physics.joint_kind(key).is_none() {
+                faults += u64::from(hold(physics, key, hand, object, strength(hand)).is_err());
+            }
+            continue;
+        };
+        if physics.joint_kind(key).is_none() {
+            let spring = grab_spring(strength(hand));
+            let made = hold_points(physics, hand, object).and_then(|(on_hand, on_object)| {
+                physics.add_hold(key, player, hand, object, on_hand, on_object, spring)
+            });
+            faults += u64::from(made.is_err());
+        }
+        let apart = apart_key(object);
+        if physics.joint_kind(apart).is_none() {
+            faults += u64::from(physics.add_joint(apart, &JointDesc::Apart { a: hand, b: object }).is_err());
+        }
+    }
+    faults
+}
+
 /// How near its centre of mass, m, the point a hand takes hold of must be for the object to be held by that centre
 /// instead of the point: the hand's radius, so an object that fits in the hand (a pit ball, 3 cm from its centre to
 /// the point) is held as a held ball always was (@coordinator-opus's ruling of 2026-11-28, after @fable-reviewer).
@@ -769,9 +983,23 @@ fn hold(
     object: ObjectId,
     strength: f32,
 ) -> Result<(), PhysicsError> {
+    let (anchor_a, anchor_b) = hold_points(physics, hand, object)?;
+    let desc = JointDesc::Grab {
+        a: Some(hand),
+        b: object,
+        anchor_a,
+        anchor_b,
+        max_force: 0.0,
+        max_torque: 0.0,
+        spring: Some(grab_spring(strength)),
+    };
+    physics.add_joint(key, &desc)
+}
+
+/// Where `hand` holds `object`, taking hold of it where both are now: the place in the hand and the point on the object.
+fn hold_points(physics: &PhysicsWorld, hand: ObjectId, object: ObjectId) -> Result<([f32; 3], [f32; 3]), PhysicsError> {
     let h = physics.pose(hand)?;
     let o = physics.pose(object)?;
-    let spring = grab_spring(strength);
     // Held by the point the hand took hold of (the user's ruling of 2026-11-27): the object's point
     // nearest the hand's centre, the centre itself when the hand is inside the object; by its centre of mass when
     // that point is within [`CENTRE_HOLD_RADIUS`] of it (an object that fits in the hand).
@@ -781,17 +1009,7 @@ fn hold(
     let anchor_b = if near { centre } else { point };
     let at = rotate(o.rotation, anchor_b);
     let offset = [0usize, 1, 2].map(|i| o.position[i] + f64::from(at[i]) - h.position[i]);
-    let anchor_a = inverse_rotate(h.rotation, offset.map(|c| c as f32));
-    let desc = JointDesc::Grab {
-        a: Some(hand),
-        b: object,
-        anchor_a,
-        anchor_b,
-        max_force: 0.0,
-        max_torque: 0.0,
-        spring: Some(spring),
-    };
-    physics.add_joint(key, &desc)
+    Ok((inverse_rotate(h.rotation, offset.map(|c| c as f32)), anchor_b))
 }
 
 /// Where `p` goes when what holds it moves rigidly from `from` to `to`: its place and rotation relative to `from`,
@@ -849,10 +1067,16 @@ fn normalized(q: [f32; 4]) -> [f32; 4] {
 /// hand's body (the joint's anchor on the hand). `None` without such a joint. The view's [`pe_seams::ViewFlags::
 /// HELD_AWAY`] reads it (render.md 8, D4's break-away).
 pub fn hold_gap(physics: &PhysicsWorld, object: ObjectId, hand: ObjectId) -> Option<f64> {
-    let key = grab_key(object);
-    if physics.joint_kind(key) != Some(JointKind::Grab) || physics.joint_objects(key)?.0 != Some(hand) {
-        return None;
-    }
+    let on_body = body_hold_key(object, hand);
+    let key = if physics.joint_kind(on_body) == Some(JointKind::Grab) {
+        on_body
+    } else {
+        let key = grab_key(object);
+        if physics.joint_kind(key) != Some(JointKind::Grab) || physics.joint_objects(key)?.0 != Some(hand) {
+            return None;
+        }
+        key
+    };
     let (h, o, anchor) = (physics.pose(hand).ok()?, physics.pose(object).ok()?, physics.grab_anchor(key).ok()?);
     let (r, s) = (rotate(h.rotation, anchor), rotate(o.rotation, physics.grab_object_anchor(key).ok()?));
     Some(distance(
@@ -892,10 +1116,18 @@ pub fn blocked_hold(was: Option<u8>, touching: bool) -> Option<u8> {
 /// how far the object is from its place, nor a wall between them ("keep it straightforward and
 /// predictable"). The spin is the throw's, under Box3D's own limit of an eighth of a turn a frame. With no joint from a
 /// hand the object keeps its solver velocity, as a `Release` leaves it. Whether the velocity was set. The test is the
-/// physics' alone, the same on every replica.
+/// physics' alone, the same on every replica. A physics-based player takes the opposite of the impulse the throw gives.
 pub fn throw(physics: &mut PhysicsWorld, t: &ThrowFx, dt: f32) -> Result<bool, PhysicsError> {
-    let key = grab_key(t.object);
-    let Some((Some(_), _)) = physics.joint_objects(key) else { return Ok(false) };
+    let mut key = grab_key(t.object);
+    if physics.joint_kind(key).is_none() {
+        // Held from a player's body, under a key that names the hand, which a throw doesn't.
+        let holds = |&k: &JointKey| physics.joint_objects(k).is_some_and(|(_, b)| b == Some(t.object));
+        match physics.grab_joints().find(holds) {
+            Some(k) => key = k,
+            None => return Ok(false),
+        }
+    }
+    let Some((Some(holder), _)) = physics.joint_objects(key) else { return Ok(false) };
     if physics.joint_kind(key) != Some(JointKind::Grab) {
         return Ok(false);
     }
@@ -909,6 +1141,9 @@ pub fn throw(physics: &mut PhysicsWorld, t: &ThrowFx, dt: f32) -> Result<bool, P
     let linear = capped([0usize, 1, 2].map(|i| v[i] + change[i]), BOX3D_TOP_SPEED);
     let angular = capped(t.angular, 0.25 * std::f32::consts::PI / dt);
     physics.set_velocity(t.object, linear, angular)?;
+    if physics.is_legged_player(holder) {
+        physics.push(holder, Push::Impulse([0usize, 1, 2].map(|i| mass * (v[i] - linear[i]))))?;
+    }
     Ok(true)
 }
 
@@ -924,6 +1159,67 @@ fn capped(v: [f32; 3], max: f32) -> [f32; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// (@physics-2) A physics-based player put 0.3 m aside while it holds a crate, too near for its hand to be placed
+    /// anew, still holds it exactly where it did. Red with the hand left behind and the hold made again: 0.3 m off.
+    #[test]
+    fn a_player_placed_a_little_aside_keeps_its_grip() {
+        use pe_physics::{LEGS, MoverInput, PLAYER, PhysicsConfig};
+        let id = |n: u128| ObjectId::from_u128((9 << 32) | n);
+        let (body, hand, held, floor, me) = (id(1), id(2), id(3), id(4), MemberKey([7; 32]));
+        let mut pw = PhysicsWorld::new(PhysicsConfig::engine()).unwrap();
+        let boxed = |half: [f32; 3]| ShapeDesc::new(Geometry::Box { half_extents: half });
+        let desc = BodyDesc::new(BodyKind::Static, [0.0, -0.5, 0.0]).with_shape(boxed([20.0, 0.5, 20.0]));
+        pw.add_body(floor, &desc).unwrap();
+        pw.add_legged_player(body, [0.0; 3], &PLAYER).unwrap();
+        // 8 kg.
+        let shape = boxed([0.1; 3]).with_density(1000.0);
+        pw.add_body(held, &BodyDesc::new(BodyKind::Dynamic, [0.3, 1.2, -0.6]).with_shape(shape)).unwrap();
+        let claims = [ClaimRow { object: held, hand, member: me, since: Frame(0) }];
+        let rate = SimRate::DEFAULT;
+        let dt = 1.0 / rate.hz() as f32;
+        let frame = |pw: &mut PhysicsWorld, f: u64| {
+            pw.drive_player(body, JointKey(5), &MoverInput::default(), &[hand], &[held], &PLAYER, &LEGS, dt).unwrap();
+            let feet = pw.pose(body).unwrap().position;
+            let on_body = [0.3, 1.2, -0.4];
+            let target = Pos::ORIGIN.checked_add(pe_seams::Offset([0usize, 1, 2].map(|i| feet[i] + on_body[i])));
+            let row = HandRow {
+                hand,
+                owner: me,
+                target: target.unwrap(),
+                rotation: [0.0, 0.0, 0.0, 1.0],
+                grip: 1.0,
+                engaged: true,
+                stamp: Frame(f),
+                span: 1,
+                previous: None,
+                mode: hand_mode::CLOSED_HAND,
+                strength: 1500.0,
+                body_target: None,
+            };
+            let mut inputs = SyncInputs {
+                owners: vec![(me, body)],
+                claims: claims.to_vec(),
+                physical: vec![held, floor],
+                gravity: [0.0, -9.81, 0.0],
+            };
+            inputs.physical.sort_unstable();
+            let (faults, holds) = sync_recorded(&inputs, pw, &[row], Pos::ORIGIN, rate, Frame(f));
+            assert_eq!(faults, 0, "frame {f}");
+            holds.step(pw, dt).unwrap();
+        };
+        let place = |pw: &PhysicsWorld| {
+            let (h, o) = (pw.pose(hand).unwrap().position, pw.pose(held).unwrap().position);
+            [0usize, 1, 2].map(|i| o[i] - h[i])
+        };
+        (0..60).for_each(|f| frame(&mut pw, f));
+        let (before, feet) = (place(&pw), pw.pose(body).unwrap().position);
+        crate::players::respawn(&mut pw, body, [feet[0] + 0.3, feet[1], feet[2]]).unwrap();
+        (60..120).for_each(|f| frame(&mut pw, f));
+        let after = place(&pw);
+        assert!((0..3).all(|i| (after[i] - before[i]).abs() < 2.0e-3), "held at {before:?}, then at {after:?}");
+        assert!(hold_gap(&pw, held, hand).is_some_and(|g| g < 5.0e-3), "{:?}", hold_gap(&pw, held, hand));
+    }
 
     /// A scrape: contact on and off every other publication keeps it blocked throughout; it clears only after
     /// `BLOCKED_HOLD` publications with no touch (@shader-reviewer's Medium).

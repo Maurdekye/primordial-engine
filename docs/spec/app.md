@@ -32,7 +32,8 @@ crates/pe-seams (S1-S6, RULINGS.md).
 | MCP | pe-mcp's transports on a tokio runtime of 2 workers; handlers call WorldApi through `spawn_blocking` (WS-api O9) | the token store (pe-app's, O9) | pe-app |
 | Worker | the physics self-test, when pe-diverge asks for one (M1); from M2 also background re-simulation and merges on a second replica copy | its own scratch physics world | the simulation thread's stack, because from M2 it runs guests |
 | I/O | writing fault bundles (M1) and saves (M5) | the data directory | pe-app |
-| World sound | `pe-world-sound`: one generator per sounding object in the newest view (world-model.md 3.2 `Sound`), rendered about 85 ms ahead into a ring the audio callback mixes (docs/steam-audio-trial.md, "World sound"). Only where Steam Audio runs: no Steam Audio, no world sound | the generators | pe-app, for the whole run |
+| World sound | `pe-world-sound`: one generator or file player per sounding object of the newest view that can be heard from where the listener is (world-model.md 3.2 `Sound`, `Playback`; a bed to where it ends, a spatial sound to where it is at -60 dB, 1,000 times its radius at gain 1; `worldsound::heard_to`). A sound beyond that isn't rendered. One that comes into hearing starts then: a file at the place its `Playback` gives, a generated one anywhere in it. Rendered about 85 ms ahead into a ring the audio callback mixes (docs/steam-audio-trial.md, "World sound"). Only where Steam Audio runs: no Steam Audio, no world sound | the generators and the decoders | pe-app, for the whole run |
+| Pictures | `pe-faces`: decodes the pictures the renderer asks for and draws files' cards (4.7; render.md 6, "Faces"), from the present world's blobs | the images | pe-app, one per presenter |
 
 - **One code path for the event loop.** winit's loop must run on the main thread on some platforms (render.md 3);
   pe-app runs it there on every platform, so there is one order of events to test.
@@ -340,7 +341,7 @@ the MCP thread's handlers read them (@coordinator-opus).
     MiB of payloads [I]. `history`, `revert` and `watch` read it; past either cap, history describes an older change
     without its contents (@api-eng's M1, @design-reviewer's Low 2).
   - `put_blobs`: into the machine's blob store, which every world and snapshot on the machine shares.
-  - `member_name`: a short form of the key, until members have names.
+  - `member_name`: the name a player goes by, as the pages show it (crate::player_name), else a short form of the key.
   - `head_of`: none in M1, which has no head object, so `"me"` is refused by name. That also leaves the rule that
     agents don't move their user (api.md 10.6) with nothing to protect: re-check it when heads arrive (@api-eng's
     L3).
@@ -462,6 +463,22 @@ then arrive above the cuts' frames, are never void as late, and cost the receive
 - **Receivers re-step up to the target's worth every tick,** so they rely on the keep-up floor's last-call need
   (section 3) to keep their views at the present.
 
+**A new chain after a long gap** (M3 A8, 1c-2). A member that heard no other for 10 s or more, and then hears one, closes
+its chain and writes on another from the next tick (`Sim::go_on_after_a_gap`; agreement.md 2), so the others act on what it
+does now at once, while the rest is still on its way. The lead in force carries over; its record of which entry got which
+lead starts again, since reports name entries by seq. The chain changes just before the draft for pe-api's dry runs is
+published, so a dry run never names a seq on a chain that is closed by the next tick. At two players both do it, each having
+heard no one. A member's silence counts from when it was last admitted or let back in
+by a `Return` (section 4), whose image has all that went before, so neither closes a chain when only two play. A gap
+between two groups of players changes nothing yet. [V, sim.rs `after_a_long_gap_what_each_does_reaches_the_other_at_once`,
+`a_player_that_leaves_right_after_a_long_gap_loses_nothing_of_it`, `a_rejoin_closes_no_chain_of_the_player_who_stayed`.]
+
+**Joining while the others merge** (M3 A8, 1c-4; divergence.md 4.5d). A few times a second each member looks at what its live
+world lacks (`Sim::report_merges`), and tells the others while that is a merge. A joiner whose world started above the
+absent player's work waits for it (`Sim::take_merged`) and takes a finished member's world in one piece; it plays
+meanwhile. A silent member that still counts as present and vouches for a kick a report named can keep it from signing for
+long: that member is never dropped automatically.
+
 ### 3.3 The shown present (B): the simulation at the moment the headset shows
 
 **Optional, on by default** (the user, 2026-12-21 20:56Z: "also enable the vr sim-ahead by defsult"; it was off by
@@ -554,6 +571,9 @@ ruling for drawing the world.
    identity to two machines), `~/Library/Application Support/Primordial Engine` on macOS, and elsewhere
    `$XDG_DATA_HOME/primordial-engine`, else `~/.local/share/primordial-engine`. It is never the working directory,
    where a checkout could commit it. `--identity <path>` names another file.
+   One player is one running game: the process holds a lock beside the file (`<name>.lock`, the OS's, gone with the
+   process), and a second game on it waits up to 10 s for one that is closing, then stops: "Primordial Engine is
+   already running here as this player. Close that game first." (M3 A8, 1i: two would break each other's promises.)
 3. **GPU contexts, one at a time, on the main thread:** the XR context first in VR mode, then the window's.
    Creating contexts concurrently crashed D3D12 and WARP in 6 of 15 runs (render.md 4; @ballpit-viz); pe-render's
    creation lock covers its own calls, and pe-app never creates two from different threads.
@@ -1044,15 +1064,37 @@ with @fable-reviewer's refinements, and):
      redialled link is up: neither member left, so agreement goes on over the new connection as after a short outage.
      Only once pe-net has lost the link for good (`Lost`: the peer refused a redial, or the link closed
      with a close, such as the other machine's New session) does the console say "<player>'s connection closed. You can
-     keep playing. If their game closed, they can't come back to this session yet." The menu's note says the same in
+     keep playing. If their game closed, they can join again." The menu's note says the same in
      short lines.
      **Everyone who stays plays on, at any player count** (M2 F6: nothing waits for a vote), so no line sends a player
      off to another session, and the menu's buttons and status lines stay as they are. The lost member is back if its
      redial still reaches this machine or it is heard again by relay (see "A lost link is the transport's state"
      below).
-     **A member whose game closed can't come back yet:** its key is still a member's, and a restarted process can't
-     pick up its old place (agreement.md 8). The session welcomes its key as a
-     member's, its own game stops the join there, and the menu says the line of "Rejoining a session just left" (4.1).
+     **A member whose game closed comes back by joining again** (M3 A8, 1i). Any admin's game lets it in, by the same
+     invite or ticket and on the same visibility as anyone; the player cap and a Private world's list don't keep out who
+     is in already.
+     - *Telling a new game from a reconnect.* pe-net says which game a hello comes from by its session tag
+       (`NetEvent::JoinRequest`'s `game`, transport.md 6.5). The same game is welcomed as a member's reconnect. Another
+       one's join (with a token) goes to the inviter; another one's dial to the other members (without) is held, as a
+       newcomer's is, until this member's fold has the return, so nobody is told "connection is back" too early. A member
+       whose world starts above the other's opening never hears of the return: it takes the held link once the wait is over
+       [I, not run yet: net.rs `a_new_game_whose_return_lies_below_the_base_gets_its_link`]. Where no
+       tag is known, a join counts as another game's and a dial as a reconnect.
+     - *The join* is an ordinary one: the welcome names the others, the scripts are built, and at the ready the admin's
+       game writes one `Return` in place of the `Admit` (agreement.md 8), stamped at or above what the old game last
+       announced. `JoinAdmitted` says which it was. If the member's own membership changed meanwhile (it left, was
+       kicked, or another admin let it back in), nothing is written and its game dials again.
+     - *What the players see:* the others "<player> is back in the session."; the returning player nothing special. It
+       stands at the spawn with empty hands and the rights it had, and what the old game did stays.
+     - *Failing after the return,* it is taken out as by its own leave, never as a kick, so it keeps its place on a
+       Private world's list, and its next try is an ordinary join. The backup admins do the same.
+     - *An old game still running* stops once it hears of the return: "You joined this session again from another game."
+       A return that lost its effect (the admin who wrote it had been kicked) ends the new game as a withdrawn admission
+       does, and it is offered to join again.
+     - *Limits:* one identity in two running games isn't supported. If they can't hear each other, the old one's
+       later actions can break its promises, and the player is split off. Two returns of one player stamped at the same
+       frame can't be told apart. A member that never had a link to the old game may say once that the connection is back.
+       What the old game did that reached nobody is gone.
      No line tells an admin to remove the player and invite them again: players have no Kick (the console's is
      for test harnesses, `--arm-kick`), and People's "Remove" only takes a player off a Private world's invited list
      (@coordinator-opus's ruling on 1h of @ticket:primordial-engine/m3-a8-merge-beyond-today-s-limit-so-longer-absen;
@@ -1169,7 +1211,8 @@ The friend test (@item:primordial-engine/friend-test-xr-eng-s-slices-vr-pointers
 from a menu instead of the console (crate::menu, on pe-render's panels, render.md 8.2).
 
 - **Option (D)** (@coordinator-opus): pe-app is always in a session. With no session flag, a run in
-  VR or in a window opens its own (`--open`) and the menu is open from the first frame.
+  VR or in a window opens its own (`--open`). The menu is open from the first frame, but closed when that session is the
+  home (4.1a, the default launch).
 - **In-game sessions** (@item:primordial-engine/pe-app-join-and-start-a-new-session-inside-the-r, design d3, approved
   by @design-reviewer): **New session**, **Join a session** and **Leave** change sessions inside the running process,
   so VR and the window stay up. crate::session's manager thread owns the running session: its port and pe-net
@@ -1201,10 +1244,8 @@ from a menu instead of the console (crate::menu, on pe-render's panels, render.m
   - **Rejoining a session just left:** the session may still count this machine as a player, because the `Leave`
     isn't final there yet. The join is then refused at once, within a round trip (the welcome names this machine, the
     welcome's members aren't the card's pin, or the member it joins through refuses a pin whose players changed). The
-    menu says "That session still counts you as a player. If you just left, wait a few seconds and join again. If you
-    still see this, or your game closed or crashed, you can't come back to this session yet: to play together again,
-    one of you starts a new session." One line covers them, since the game can't tell which happened (a `Leave` that
-    never arrived counts too: nothing sends it again). The page breaks it into lines that fit.
+    menu says "That session still counts you as a player. Wait a few seconds and join again." The page breaks it into lines that fit. A game
+    that closed without leaving isn't this case: it comes back in its old one's place (section 4, step 3).
   - **The console** has `new`, `join <invite>` and `cancel`, the same requests as the menu's.
   - **`--join`** (D9): headless, the join comes first, and a failure ends the run with exit code 2, as the scripts
     expect. In VR or a window, the run opens a session of its own and then joins in-game, so the display starts at
@@ -1241,10 +1282,18 @@ from a menu instead of the console (crate::menu, on pe-render's panels, render.m
   and ended, keeps trying: WiVRn registers itself only while a headset is connected, so the kit's Linux launcher passes
   `--vr` where WiVRn is installed and `--vr-auto` elsewhere. Voices play centred until the first view is drawn, so a
   player waiting for VR hears the others.
-- **The panel** (plain, the coordinator's working default): the title, one button per row, then status lines.
+- **The armillary dash (v0.3.0).** The stations span the front 135 degrees. Configuration sits on the left,
+  Domains in the centre and Kin on the right. They stay in order while the band turns. The left panel lists
+  choices. The right panel shows the selected item's details and actions. Only three-dimensional illustrations
+  go in the sphere. Inventory opens My Domain from the home entry. Configuration opens Leave and Quit.
+  A selected domain has a row for its name and status, then its actions and the connection notes.
+  The letters have a dark contour and heavier strokes so a light wall can show through the open frame.
+  The gold rules and labels cast a slight shadow with a clear gap between strokes. It changes no hit areas.
+  A diamond grip above the instrument moves the entire dash. The existing wrist, mouse and ray controls remain.
+  The plain fallback has a title, one button per row and status lines.
   - Every member's status says who may join, "Who may join: LAN and VPN (join at this machine's address)", any
     member's address being the domain's (since 11-29: Invite a friend, Join a session and Paste reply went with the
-    friend codes, 4.3; joining is on the Sessions page, 4.4). No line says whose session it is: no member is its host
+    friend codes, 4.3; joining is under Domains, Find, 4.4). No line says whose session it is: no member is its host
     (the user, 11-30).
   - The machine that started the session: **New session** (and the built-ins note in the sandbox).
   - A member that joined: **Leave this domain**, which starts a session of its own.
@@ -1277,8 +1326,12 @@ from a menu instead of the console (crate::menu, on pe-render's panels, render.m
   codes; the Sessions page's address field has its own Paste button.]
 - **Opening and closing:** a controller's menu button (xr.md 5.7), the wrist button, or the window's Tab key toggles
   it. Opening places it again ahead of the head along its level forward and a little below, facing the head (times
-  the rig's scale); it stays there until closed, or until the head is more than 1 m from where it was at the
-  placing, when it is placed again (a first frame located before the head was tracked; @design-reviewer's L3).
+  the rig's scale). Store its position and yaw relative to the rig used to draw this frame. Stick movement
+  and turns carry it rigidly. Before the first ray touches it, a head displacement over one metre in the
+  playspace corrects a first frame without tracking. After that physical steps, leaning and looking around leave
+  it in place. Close and reopen to bring it back. Moving the diamond updates the attachment. Switching between
+  headset and window places it again, as does a change between the desktop camera and a body at the feet.
+  In the bodyless desktop view, use camera position and yaw instead.
   **The wrist button** ("Menu") sits on the back of
   the left wrist while that hand is tracked, and only the right hand's pointer can click it.
 - **Aiming:** each hand's pointer in VR, the mouse ray in the window. A ray hits the nearest panel from its front;
@@ -1342,9 +1395,50 @@ from a menu instead of the console (crate::menu, on pe-render's panels, render.m
 The player's own domain, kept on this machine (@ticket:primordial-engine/m2-my-domain-local-home-domain-with-the-starter-o;
 the user's rulings, 11-27; @coordinator-opus).
 
-- **The default launch** (C1): with no `--preset`, a run in VR or in a window opens My Domain as its own session
+- **The player's name** (crate::player_name; the user, 12-01 and 12-21): found at each start without asking: the Steam
+  profile name (from Steam's own `config/loginusers.vdf`, no SDK or network), else the system account's name, else the
+  computer's. Cleaned of control, direction-changing and invisible characters, 32 characters at most. Each session puts it on the
+  player's own body (`Input::SetName`, world-model.md 8.2), so other players see it. Two players in the present domain with
+  one name each show four digits of their key after it (eight if the four are the same too), and so does a name made to read as another player's ("Ann (0101)",
+  "Player 3fa2c1d0"). **Lines are made with keys and drawn with names:** every line
+  the game makes says "Player 3fa2c1d0"; the status line and the pages put the names in as they draw (`dress`), after the
+  log has the line. So a log, which people share, holds no one's name.
+- **The default launch** (C1): a run in VR or in a window opens My Domain as its own session
   (`Start::Open` with the `home` preset), and New session, Leave and a failed join's fallback open it again. A
-  headless run keeps the ball pit, as the scripts expect; `--preset home|ball-pit|plane|tower` chooses.
+  headless run keeps the ball pit, as the scripts expect; there `--preset home|ball-pit|plane|tower|gym` chooses. A run
+  in VR or in a window takes only the home and the gym (the physics-based player's test world, which a person has to
+  try and no menu lists), and names the menu for the others (`preset_refusal`).
+  The menu starts closed when the game starts in the home (the user, 12-01: "no prompts, no ui, nothing"). If the home
+  didn't open, the menu has why, and until it is opened the window's status line says so: "My Domain couldn't be
+  opened. Open the menu to see why." In the headset, which draws no status line yet, a small label at the upper edge of
+  the view says it (crate::fps), never in front of an open menu. Every other start opens the menu, as a `--join`, which
+  it shows.
+- **Safe mode** (`--safe-mode`; the user, 12-01: "a version of the default home world with nothing in it … so nothing
+  is lost"): every session this run opens is the courtyard as shipped, without the player's objects, in the default avatar
+  whatever avatar the player has chosen (there is only the default one today), Private, and not
+  answering browse requests. The home's files are never opened to start it, so it starts even when the home's own save is what's
+  broken, and they are never written, from a joined domain either: moving, keeping and adding objects are refused,
+  while taking a copy out still works. Leave, New session and a failed join open the safe courtyard again, and a
+  relaunch keeps the option. It excludes `--alone`, `--join` and `--preset`.
+- **The tower game's install** (crate::tower): the machine that opens a tower world compiles the game's script and
+  attaches it, which takes seconds, and until then the game's buttons do nothing. `session::View::install` says how far
+  it is, on that machine only: preparing, ready, or failed, with the reason in a player's words and whether opening the
+  world again or unpacking the game again helps. The status line says it in the world while it prepares and for 20 s
+  after a failure, the menu's row for the tower game says it too, and a failure stays in the menu until dismissed. A missing build service fails it at once. A session that ends kills
+  its builds before it waits for the installer, so leaving never waits a compile out.
+- **A home that can't be read or written** (a file another program holds, a damaged `domain.toml`, a full disk) opens the
+  same courtyard in its place, "Empty courtyard", instead of ending the game. The menu says what is wrong, that the
+  saved home is still there, and what to try. Nothing is saved there, and that session never writes to the home. Going
+  to My Domain tries the home again. A home saved by a later version opens the built-ins instead, as before.
+- **The worlds that come with the game** (crate::shipped; the user, 2026-12-22): the test course (`plane`) and the tower
+  game (`tower`) are rows in the Domains list, always, offline too. Open asks first, then leaves this domain and starts
+  the world as a session of this machine's own (`Start::Shipped`), which others join as any other. It starts fresh
+  each time, and nothing there is saved. The home is saved before it closes; if that fails, the player stays there and
+  the menu says why. New session and Leave go back to the home. When the home is saved but disconnected,
+  its row offers Enter before Inventory, using the same return as Enter in Inventory. The safe-mode courtyard
+  disables this return and says Safe mode. A home that failed to open can still be tried again.
+  While playing a locally opened course or tower, the current row replaces its starter and offers Start over
+  with the same confirmation. A visited domain with the same name is a separate place.
 - **Its files** (crate::home): `domains/home/` beside the identity file. `home.bin` is pe-world's encoded content
   (world-model.md 2.5), `domain.toml` its label ("My Domain") and settings (`browsable`, off by default, C10; other
   modules' keys, such as the visibility, are kept as written). The first run writes an empty home: the player
@@ -1385,11 +1479,14 @@ the user's rulings, 11-27; @coordinator-opus).
     player's setting, not the home's content.
   - **The lock comes first:** a home session takes `home.lock` before it reads the home, and its saver keeps it. While
     another instance holds it, the home opens as it is, nothing is written, and the page says the session isn't saved.
+    So do the window's status line, before its other lasting lines, and the headset's label of warnings (the default
+    launch, above), while the player is there and it is true: "Changes here aren't being saved. The menu says why, under
+    Inventory." The same when the saver doesn't start, or a later save fails (a full disk), until one works again.
 - **A home another build saved** (A9): content whose format number is above this build's, or with a component it doesn't
   know or in a layout it can't read, isn't damaged. When the pick comes to one, the home doesn't open, and nothing in its
   folder is written, renamed or replaced.
   - **The built-ins start in its place**, at the process's start as after New session, a Leave or a failed join. The
-    menu, open from the first frame, says that a newer version saved My Domain, that nothing in it was changed and that
+    menu says from the first frame that a newer version saved My Domain, that nothing in it was changed and that
     updating the game opens it. Joining works from there.
   - **The My Domain page** says it can't be shown and why, for as long as it is so, instead of showing an empty home.
   - **Every save checks again** just before it writes, behind the lock: a session that finds a later version's home there
@@ -1401,10 +1498,18 @@ the user's rulings, 11-27; @coordinator-opus).
   deletes is saved too, like the owner's own changes.
 - **What is saved** (C4): every top-level object and its subtree, except the home's scenery (floor, lamp, `World
   settings`) and members' hands and bodies. Script rows are not saved yet (content v1): a script attached in the
-  home is gone at the next session. The log says how many rows were left out, and Keep in My Domain says "its
-  scripts aren't kept yet" on the page.
+  home is gone at the next session. My Domain's page says so while the home has any, and the Index says it above an
+  object's scripts, in any domain. It doesn't count as a failed save, so it keeps nobody in the home. The log says how
+  many rows were left out, and Keep in My Domain says "its scripts aren't kept yet" on the page.
 - **Away from home** the page reads the saved file only when it changes, and never writes while reading. Move, Keep
   and Add to My Domain write it on their own thread, one at a time, and the page shows "…" and then the result.
+- **Where a kept object goes** (the user, 12-01: "a random location in your domain, placed so as not to hang off of any
+  ledges, clip into any walls, or be to close to any object"; pe-app's `mydomain::spot`): a random place whose ground is one
+  level under the whole object, clear of static geometry by 0.1 m, of every other object by 0.3 m and of the arrival place
+  by 1.5 m. Near the arrival place first, then further out; with no room anywhere, on top of what is there. The ground is
+  read from the home's own shapes, so a rebuilt home works too. A chosen place (a toss at a spot) is kept, or the closest
+  that fits is. The machine that saves picks the place and writes it as the object's transform, so no other machine
+  works it out. Objects already in the home don't move.
 - **Connected domains** (domain browser M2, T1): each domain this machine is connected to in the background has a
   tab on the My Domain page (the tab button goes My Domain, Built-ins, then each connected domain), listing its
   top-level objects from that domain's own newest snapshot, read-only. Take out copies the picked one from that
@@ -1452,25 +1557,52 @@ the user's rulings, 11-27; @coordinator-opus).
   same reason (@shader-reviewer's L4).
 - **The session's label** is the home's, else the world's name, for pe-api's `session` and the status card.
 
-### 4.1b The dash's voice controls (M2, the Gnomon's slice 2)
+The local presentation clock in `pe_render::gnomon::motion` drives the projected circles, tilted band and catch.
+A turn starts at the displayed angle and takes the short path. The catch seats over 85 ms around the end of a
+730 ms index. The linked rotations use ratios 1, -1.5 and 2 with an eight-second idle cycle. A new input redirects
+motion without waiting for it to finish. Picking and drawing share the same transforms. A press acts on that
+frame and gives the instrument a small recoil. Both transparent panels use straight guides, square corners
+and separately outlined text. The rings spin into place and the panels expand from points. Closing releases
+input immediately and draws only the retreating instrument for up to 680 ms. A click never tilts the page.
+Moving the dash or changing between window and headset preserves the current motion.
+
+At rest both panels and their rails share the cylinder through the globe centre (render.md 8). Its radius at
+unit scale is 0.856 m in VR and 1.376 m in the window. The axis starts at the player's opening position and
+travels with the dash. A head turn brings each whole page into view in VR. The top and side rules extend
+past the corners towards the compass arcs around the globe. The extensions take no input.
+
+Long panels have an independent graduated rail on their outer edge. Select the rail and drag its diamond.
+The initiating pointer belongs to the rail through release, even if the ray crosses a switch. The other
+pointer remains independent. Losing tracking ends capture. Walking and turning keep their normal bindings.
+A changed list of names cannot be pressed until drawn. Kin reserves both panels' player slots before assigning
+any that frame. Reusing numbers suspends hits on the old detail image until its replacement appears.
+Configuration shows three straight rules with diamond sliders. Hover adds a continuous gold ring.
+The Kin alert takes precedence and uses a broken red ring so its shape alone distinguishes it.
+The instrument has no simulation state. A domain wireframe, object search and portal crossing need separate
+services and are outside this change.
+
+### 4.1b The dash's voice controls
 
 The dash writes the player's local settings store (`crate::settings`, @voice-eng's), the same store the voice thread
 reads when its generation changes. Settings are local: never sent and never shown to anyone else. The controls exist
 only while voice runs (a build with Steam Audio, voice started); otherwise `MenuHost::settings` is `None` and they say
 so.
 
-- **The mic switch** (the dial's left end) turns `voice.mic` off and on. The dial reads "Mic on" or "Mic off" with the
+- **The mic switch** (above the globe) turns `voice.mic` off and on. The dial reads "Mic on" or "Mic off" with the
   matching glyph, and the page says which ("Mic off: no one hears you"). The world mic is open by default (Q14).
-- **People** (`crate::people_page`, a pe-render list page) lists the other players in the shown frame: those with a
+- **Kin** (`crate::people_page`, a pe-render list page) lists the other players in the shown frame: those with a
   body (`FrameView::heads`, not `own`) and the owners of the hands that aren't this player's, so a world without
-  bodies lists them too. Each shows as "Player" and the first 4 bytes of their key until contacts give names. Each row
+  bodies lists them too. Each shows as "Player" and the first 4 bytes of their key until contacts give names. The selected player's right panel
   has Quieter, Louder (10 % steps, 0 to 200 %) and Mute, written to `voice.player.<member key>.volume` and `.muted`;
   the row shows the value, and a muted row is greyed. A player keeps their button ids for the page's life, so a press
-  names the player who was shown. The list is read only while People shows.
-- **Settings** has Voices quieter and Voices louder (`voice.volume`, 10 % steps) with the current value,
-  and Debug views, which opens a page of its own for the debug switches (the lag readout, group tint, debug markers,
-  simulate ahead and the re-simulation graphs), with Back to Settings. Opening another section closes it. A page too
-  tall for the room above the dial is shrunk to fit it, plain pages and custom ones alike, so none covers the dial.
+  names the player who was shown. The list is read only while Kin shows.
+- **Configuration** lists Display, Sound, System, Debug views and Leave and Quit on the left.
+  The fallback without launch settings lists Voice, Debug views and Leave and Quit.
+  Sound has Voices quieter and Voices louder
+  (`voice.volume`, 10 % steps) with the current value. Debug views holds the lag readout, group tint, debug markers,
+  simulate ahead and the re-simulation graphs. Selecting a debug switch changes the rotating model in the globe.
+  The graph icons are illustrations, independent of the measured graphs and their scales. Switching categories
+  restores the category model. Long button lists scroll, and the visible portion fits within the panel height.
 - A value the store set but couldn't save to its file takes effect for the run, and the page says it wasn't saved.
 - **Voice level.** At 100 % a voice plays at the level it was decoded at, before distance: voices skip the sounds'
   master gain and only join them under one limiter near full scale (docs/steam-audio-trial.md).
@@ -1479,13 +1611,12 @@ so.
   rises while another player's voice is playing, which a headset's speakers may leak into the mic. `voice.mic_gain_db`
   moves the level it aims at.
 
-### 4.1c The outline others see of an open dash (M2, the Gnomon's slice 2)
+### 4.1c The outline others see of an open dash
 
-The user's pick D gives other players "a blank outline" of an open dash (`pe_render::gnomon::outline_overlays`): the
-dial's rim and diameter and the gnomon's edges, faint, with no sections, labels, page or grip. They see that a player
-is in their dash and where it stands, and nothing of what the player does in it.
+Other players see two faint hoops for the globe and band at the same anchor (`pe_render::gnomon::outline_overlays`).
+There are no labels, section marks, page, grip, selected station or input motion on this outline.
 
-- **What goes out** (`crate::dash_pose`): only where the dash stands in the world (the gnomon's foot, its heading,
+- **What goes out** (`crate::dash_pose`): only where the dash stands in the world (the anchor, heading,
   and the VR or window arrangement), or that it closed. Never the section, page, hover or presses. It's the world
   place, not one relative to the head: an open dash stays put while its player looks around, and a place that turned
   with the head would swing for everyone else between messages (@fable-reviewer). It tells others nothing they
@@ -1605,13 +1736,12 @@ with its 2-player delta; version A, an admin's game signs. (crates/pe-app/src/sp
 
 ### 4.1f Catch up (the slow member's jump)
 
-The user's ruling (b), 2026-12-18: a slow machine's view skips forward to where the others are at about 10 s behind,
-and "a catch up button is always there" (divergence.md, the jump to the present).
+The automatic jump at about 10 s behind follows the 2026-12-18 ruling. The 2026-12-19 menu ruling changes
+the manual control's placement and visibility.
 
-- **Where:** the Sessions page's own row for this domain, beside New session (a member that started it) or Leave this
-  domain (one that joined), in every session the manager runs, behind or not. That row already says "N s behind"
-  while the indicator's rule shows it. The world alone (`--alone`) has no one to catch up with and offers none. It is
-  a UI affordance, as the ruling asked, not a world object.
+- **Where it appears.** A fixed control near the grip, independent of the open page, while the session manager
+  reports a lag (`behind_s`). It disappears during a swap or departure, and in the world alone. The domain
+  entry still shows the number of seconds behind.
 - **The press:** the menu asks the manager (`Want::CatchUp`), which hands it to the present session's simulation
   (`SimThread::catch_up_now`, then `Sim::catch_up_now` at the loop's next pass), and the page says "Catching up…". The
   jump asks the present members in turn, as the automatic one does; nobody decides for anyone else.
@@ -1668,7 +1798,8 @@ new menu (@astra-63's) draws them.
 
 ### 4.2 The spawn panel (friend test, S4)
 
-On the plane (`--preset plane`; @item:primordial-engine/friend-test-flat-plane-genesis-preset-with-templ), a second
+On the plane (the menu's Test course;
+@item:primordial-engine/friend-test-flat-plane-genesis-preset-with-templ), a second
 panel sits to the right of the menu's, turned 20 degrees toward the head, and is placed with it (crate::spawn).
 
 - **Buttons:** Box, Sphere, Capsule, Box stack and Clear, with the last result below them ("Box: spawned", "Cleared
@@ -1738,6 +1869,13 @@ name), one of the built-ins, as the Index is, so it is taken out or added to My 
   so later versions keep opening it (world-model.md 3.2). Someone
   else's protected object is refused both ways. Objects on the plane can't be saved yet: they sit in `/Spawned`, and a
   copy is made of a top-level object alone.
+- **Saved domains** (the user, 2026-12-03: "an ingame directory browser for exploring domains and saved objects"): "My
+  Domain" is on the first screen, and an allowed folder that holds a saved domain (a `home.bin`, or an older version's
+  `content.bin`, such as in a copy of My Domain's folder) offers "Show its objects". Both list the domain's objects and
+  what its folders hold, as 4.1g does, 8 to a page. A click puts a copy of that object, as it was when listed, in front
+  of the player, unless someone else protected it (world-model.md 7.8). The files are only read. A damaged one is
+  refused as that; My Domain's older saves are looked for only in My Domain's own folder (4.1a). My Domain itself is
+  entered from the menu. A copied folder can't be entered: the game keeps one saved domain so far.
 - **Every other file** goes to the first import sink that takes its extension (crate::files): the sink gets the opened
   file and its name, never a path. No sink is installed yet.
 - **Off the render thread:** a worker (`pe-archive`) lists folders, reads files and works out colliders; the panel is
@@ -1822,8 +1960,12 @@ joinable server. no more join codes"), with U4 (manual IP, favourites and LAN on
     - **Console:** `visibility private on|off`; `invite <key>` and `uninvite <key>`, the key named by at least 4 hex
       digits that match exactly one key on the invited list or among the recent players.
 
-  Every preset starts at **LAN and VPN, joinable, not browsable** (the user's 2a, 11-29; C10; plane version 6, home and
-  tower 2, the ball pit 2, its settings root added last so no ball's id moves). Any admin changes each with an ordinary
+  Every preset's record starts at **LAN and VPN, joinable, not browsable** (the user's 2a, 11-29; C10; plane version 6,
+  home and tower 2, the ball pit 2, its settings root added last so no ball's id moves). **A new domain is at Anyone from
+  its opener's first edit** (the user, 2026-12-22: "Start as "Anyone""), unless its player chose a level ("This machine's
+  choice carries over", below). A stranger who joins one is an admin like any other joiner: guest permissions and the
+  other safeguards come before 1.0 (@ticket:primordial-engine/make-anyone-safe-before-new-domains-start-with-i). The home
+  isn't a new domain, and stays at LAN and VPN. Any admin changes each with an ordinary
   edit, and every member takes it at that edit's frame; pe-world refuses a non-admin's change, a value a field doesn't
   name, and a second Access row. A world without the row takes no join and isn't browsable. The Sessions page shows the
   three as rows with their switches, **Joinable** (Off, On), **Network** (LAN and VPN, Anyone) and **Browsable** (Off,
@@ -1831,18 +1973,30 @@ joinable server. no more join codes"), with U4 (manual IP, favourites and LAN on
   unprotected objects without joining.", and in the home adds "Your home is your inventory." The console's `visibility`
   says all three; `visibility joinable on|off`, `visibility network lan|anyone` and `visibility browsable on|off`
   change one, and the old `visibility closed|lan|internet` sets joinable and the level together
-  (`address::AccessEdit`, through pe-api as this machine's member, off the console's thread).
+  (`address::AccessEdit`, through pe-api as this machine's member, off the console's thread). A change made while this
+  machine is behind waits, for as long as the session runs, and its line says so ("Network: setting Anyone…"). A newer
+  change of the same setting takes its place. One that was sent, with no answer in time, is followed until the world shows
+  it, and sent again after 10 s if the world doesn't show it by then.
 - **A home carries its own browsable** (`home::Settings::browsable` in `domain.toml`, 4.1a): a home this machine opens
   takes the file's value as its first admin edit when the world's differs (`address::carry_browsable`). The home's
   saver writes the world's value back into the file on each change, from the moment that carry-over ends (the world
-  seen at the file's value, or already there, or given up after 10 s), so a save before the carry can't undo the file
-  and a change any time after it is kept (@design-reviewer's Medium on Q6 slice 1). Other domains start it off.
+  seen at the file's value, or already there, or its player's own change meanwhile answered, or given up after 10 s in
+  which this machine wasn't behind), so a save before the carry can't undo the file and a change any time after it is
+  kept (@design-reviewer's Medium on Q6 slice 1). Other domains start it off.
 - **This machine's choice carries over** (the bug of 11-29: it reset on every domain change): each change of joinable or
   the network level that applies is this machine's own choice, kept in `who-may-join.txt` beside the identity
-  (`address::load_carried`: `lan joinable` or `anyone closed`; an older build's single word still reads, `closed` as LAN
-  and VPN, not joinable; LAN and VPN, joinable, until it makes one). Every session this machine opens takes it as its
-  first admin edit where the world's settings differ (`address::carry_over`); a member that joins takes the domain's as
-  they are, and applies no carried choice there. A joiner is an admin, so it may change the level too: the change is the
+  (`address::load_carried`: `lan joinable`, `anyone closed`, or `unset closed` while no level was chosen; an older
+  build's single word still reads, `closed` as LAN and VPN, not joinable; Anyone, joinable, until it makes one).
+  **The home has a network level of its own** (`address::HomeReach`, @design-reviewer): `domain.toml`'s `network`, LAN
+  and VPN until its player chooses Anyone in the home itself. A level chosen in another domain never reaches it, one
+  chosen in it reaches no other, and another admin's change there holds for that session only: meanwhile the row reads
+  "Network: LAN and VPN now, Anyone next time", and the level here can be pressed to keep it. The saver writes a change
+  within its 250 ms wake, not at the next autosave, so a crash doesn't undo it. What stands in for a home that can't
+  open is at LAN and VPN. So a home whose Private is switched off isn't opened to the Internet by an earlier choice.
+  Joinable carries over to it as to any other. Every session this machine opens takes its choice as its first admin edit
+  where the world's settings differ (`address::carry_over`), however long this machine is behind at first; a setting its
+  player changes meanwhile is theirs. A member that joins takes the domain's as they are, and
+  applies no carried choice there. A joiner is an admin, so it may change the level too: the change is the
   domain's, for every member, and, like any change made on this machine, it also becomes this machine's carried choice
   for the domains it opens later (xr-eng's N3: accepted as is). The Sessions page says the level on every member's
   status lines ("Who may join: LAN and VPN (join at this machine's address)"), so a closed domain shows.
@@ -1894,18 +2048,18 @@ joinable server. no more join codes"), with U4 (manual IP, favourites and LAN on
   the socket takes a port of the OS's choice after `REBIND_WAIT` (2 s) and says so ("port 24642 was busy …"), once per machine:
   later sessions share that socket with no warning. `--advertise` naming the busy port fails instead.
 - **Present at** (`address::Presence`, `StatusCard::present`, card version 4): a machine connected to several domains
-  has its player present in one, the socket's default session (`Mux::set_default`, at start and on Travel). Every card
+  has its player present in one, the socket's default session (`Mux::set_default`, at start and on Enter). Every card
   of the machine names the present session's tag while that session has a card, and a join asked of another of its
   cards follows the player there with a query naming that tag (`address::follow`, in `resolve` and the Sessions
   page's favourites and recent players) if the same key answers; otherwise the card's own domain is joined where it
   answered. A present session with no card (Closed) gives no other card its tag, so where the player is stays unsaid
-  (the plan's Q4: "not answering"). The present card names no other. Travel sets the presence (`Running::arrive`),
+  (the plan's Q4: "not answering"). The present card names no other. Enter sets the presence (`Running::arrive`),
   and the cards follow at their next tick.
 - **A card without a tag** is an older build's: it can't be dialled, and a join, connect or browse of it says the
   domain "runs another version of the game" at once. A dial the other machine refuses as meant for another session
   (pe-net's close code 11, transport.md 6.3) isn't final: the next dial tries again.
 - **The card names its line** (`StatusCard::line`, the session's line id, the same on every member's card), so a
-  machine can tell a card for a domain it is already in (B2's guard, B7's Travel on such rows). It is the line's, not a
+  machine can tell a card for a domain it is already in (B2's guard, B7's Enter on such rows). It is the line's, not a
   lasting domain id: it changes when the line does (a desync repair that splits lines), and then the already-in guard
   falls back to the pin and the inviter's refusal.
 - **`status <address>`** on the console says what a card holds: the label, the visibility, the players, the admins,
@@ -1923,15 +2077,28 @@ joinable server. no more join codes"), with U4 (manual IP, favourites and LAN on
   visibility read when its hello arrives, not on the card's last tick. At Internet a connection whose address moved
   since its handshake is still taken (the address doesn't matter there); at LAN and VPN it is refused.
 
-### 4.4 The Sessions page: favourites and the LAN (M2)
+### 4.4 Domains, favourites and the LAN
 
-The Gnomon's Sessions section (@gnosarium-ux's dash, the user's pick D) becomes the domain browser
-(U4: manual IP, favourites and LAN; @ticket:primordial-engine/m2-tracks-e-f-status-query-join-by-address-visib). The
-page draws itself through the Gnomon's `PageView` hook (pe-render `page_list`, in the dash's gold-line look), fed by
-`crate::browse` and `crate::sessions_page`; gnomon.rs is untouched.
-- **This domain:** who may join (Closed · LAN · Internet, the current one marked; a press is an admin's edit,
-  4.3, and its result shows under it), then the plain page's own buttons and lines (New session, Cancel during a
-  swap, and the status lines with who may join), three to a row.
+The Domains atlas (`crate::sessions_page`, `crate::browse`, pe-render `page_list`) replaces the single Sessions
+list. References to the Sessions page below refer to this atlas.
+
+- **List** opens with the current domain selected. Each domain appears once on the left. Its actions and
+  status appear on the right. Three fixed columns show independent icons for Saved locally
+  (square), Joined (diamond, barred for a read-only join) and Open by a friend (four-point star).
+  A key above the rows explains the facts available on the page. An unknown fact leaves its cell blank.
+  A faint dot means a confirmed no. The plain diamond confirms membership alone. The bar requires an
+  explicit read-only status. Here marks the player's location.
+  The list includes the local home (also the inventory), the current domain and background connections. It shows
+  Connecting until a background world arrives. Friendship and read-only membership still need explicit data.
+  A favourite address alone establishes no domain identity, and browsing without joining is not a read-only join.
+- New session keeps its existing restart meaning. A player visiting a domain can Leave this domain. Cancel and
+  recovery controls stay available when browsing another pane.
+- **Access** holds the current domain's join, network, browsing and privacy controls when available.
+- **Find** keeps the address field and the discovery lists below.
+- **Long lists** scroll through a six-row window. Find, Access and Kin also offer Previous and Next
+  on overflow. The address field and status lines stay outside the scrolling rows. Scrolling Find releases
+  keyboard focus and clears pending confirmation. If rows disappear the window clamps to the remaining list.
+
 - **Players you've been with** (the domain browser's minimum for the v0.1.2 kit, so two players never get stranded in
   separate domains; the user's U3 (a), 2026-11-30; `crate::recent`): every player this machine has been in a session
   with, kept on this machine in `recent.toml` beside the identity (at most 32, the most recently seen first, each with
@@ -1940,7 +2107,9 @@ page draws itself through the Gnomon's `PageView` hook (pe-render `page_list`, i
   dial came from, whose port its router may have opened only for a while). A session's hook notes each member whose addresses it learns (its
   welcome's members, a joiner's hello, a joiner another member let in), never this machine; the browser's thread
   writes the file. Each row names the player and says the domain its machine answers for now, its players, ping and
-  "joinable", or "not answering" (offline, or in a domain that takes no joins, which answers nobody). Only a card
+  "joinable" or why not (full, another build), or "not answering" (offline, or in a domain that takes no joins, which
+  answers nobody). A domain that takes no joins but may be browsed isn't said to be where the player is, since its card
+  doesn't say so: the row reads "<domain> can be browsed, not joined" and offers Browse alone. Only a card
   signed by the player's own key counts for its row. Join (asked first) joins that domain through that player's
   machine, its key pinned: any member of a session can be joined through (4, "Every member takes joins"). Save keeps
   that machine as a favourite. Following a friend into a third player's domain (presence) is M2 (the user's U2 a).
@@ -1967,12 +2136,28 @@ page draws itself through the Gnomon's `PageView` hook (pe-render `page_list`, i
   been with, Favourites, On this network) and the typed address also offer Connect beside Join. Connect joins that
   domain in the background and keeps the player where they are (`Want::Connect`), at one press, since nothing is left.
   It is off while a swap runs, for a domain that can't be joined, and once the player is in `session::MAX_DOMAINS`
-  domains. While the player is connected to other domains, a **Connected** section after This domain lists each by
+  domains. While the player is connected to other domains, the left panel shows each by
   its label, with Disconnect (`Want::Disconnect`), which asks first ("Press again to disconnect: you leave <domain>")
-  and names that domain by its id even if the list moved. Each also offers **Travel** (`Want::Travel`, one press),
-  once its world is in; one still coming in says "Connecting" with Travel off.
+  and names that domain by its id even if the list moved. Each also offers **Enter** (`Want::Enter`, one press).
+  One still coming in is entered once it is ready, and offers Stay here until then.
+- **Enter** (the user, 2026-12-20: "fog rolls in to occupy your vision, then recedes as you arrive at the new
+  location"; "stay visible"): the player goes to a domain they are connected to, and their body stays where it was,
+  idle. The manager waits until that domain's world is in and has reached its present (`session::CATCH_UP_WAIT`, 10 s at
+  most: a machine that can't keep up with two domains at once may never see it, so the player then goes in and watches it
+  catch up; the row says so meanwhile), then the fog closes in over the
+  domain the player is in (render.md 6), and only in shut fog do the domains change (`session::enter_on`). The dash
+  closes as the fog begins to; opened again, it offers Cancel. Until the change, nothing has happened to the domain the
+  player is in: Cancel, that domain's loss, or a change that didn't work lets the fog recede there, and the domain they
+  were going to stays connected if it is still there. The manager answers everything else meanwhile, a Quit too.
+  `Want::EnterAddress` (the console's `enter <address>`) connects first, then enters by itself; one that can't be
+  joined says why and changes nothing. (Travel, by a portal, leaving the domain the player is in, isn't built yet.)
+  A leave runs on a thread of its own (`session::Leaves`), so one that waits (a dead link, up to `leave::MAX_WAIT`)
+  holds up nothing else. Three things still wait for it: a Join or Connect to that domain is refused until it ends
+  ("you're still leaving <domain>: try again in a moment"); the home, if it is what is being left, opens again only
+  once its last save is made and its lock let go, and after 2 s (`HOME_LEAVE_WAIT`) its leave is cut short for that;
+  and a Quit waits for every leave under way, a second Quit cutting them all short.
 - **Domains you're in already** (by the line their card names, `StatusCard::line`): a row for the present domain says
-  "You're here" and offers neither Join nor Connect; a row for a connected one offers Travel there in place of Join,
+  "You're here" and offers neither Join nor Connect; a row for a connected one offers Enter there in place of Join,
   and "Connected" in place of Connect. The manager's own guard refuses a Join or Connect to them anyway (B2). These
   rows are a display convenience, never a check: a card's line is the answering machine's own claim, and lines aren't
   secret, so a hostile card naming another domain's line only hides its own Join from the player. After a line split,
@@ -2035,12 +2220,13 @@ page draws itself through the Gnomon's `PageView` hook (pe-render `page_list`, i
     admitted), then the unremembered ones by label. `saved_locally`: today only the home. `joined_now`: a session of it
     runs here. `read_only`: this machine is in a read-only temporary copy of it; nothing supplies that state yet, so it
     is always false. `sessions`: each live session a friend's machine answered for, one per line (the joinable or nearer
-    answer stands), joinable first; several are timelines, and none is picked. A card naming no id (an older build's)
-    isn't listed.
+    answer stands), joinable first; several are timelines, and none is picked. A full one stays, saying so. A card
+    naming no id (an older build's) isn't listed, nor is one of a domain that can only be browsed (`Row::browse_only`).
 - **Cost on the frame thread** (@shader-reviewer's M1 on f4ac4171): the page's image is made once per content, hover and
-  press (pe-render's cache, kept across frames since the page is shared with the Gnomon), and only the first is drawn
+  press (pe-render's cache, kept across frames since the page is shared with the dash), and only the first is drawn
   on the frame thread: any other is drawn on a thread of its own while the page keeps showing the image it showed, with
-  that image's layout for hits and size, so what is hit is what is drawn. Pings in buckets keep a 3 s round from
+  that image's layout for hits and size. When the address and key slots fill up, the page cancels confirmations
+  and ignores hits until the new slot assignments appear. Pings in buckets keep a 3 s round from
   changing the content. Who may join is read from pe-api at most every 0.5 s. Saving favourites writes a small file on
   the frame thread (a press) or the poller's (a first-use pin).
 
@@ -2077,8 +2263,10 @@ session's socket, connected sessions too, from its own replica; nothing is a wor
   root and an unknown id are `Unknown`.
 - **Sizes before the download:** "placeable" is the take-out's insert's own rule on the copy's blob references
   (`pe_api::edit::insert_fits`: every blob travels in the change, and its names' and carried bytes are within one
-  change's caps, 1 KiB and 768 KiB), which keeps a copy far under pe-net's `L_browse_copy`. A root that isn't is listed
-  so, and its copy is refused `TooLarge` before anything is copied. Slice 3b's row inserts a listed copy.
+  change's caps, 8 KiB and 768 KiB), which keeps a copy far under pe-net's `L_browse_copy`. A root that isn't is listed
+  so, and its copy is refused `TooLarge` before anything is copied. Slice 3b's row inserts a listed copy. An object that
+  holds a file (a picture, a sound) is never placeable, since only members fetch a file's bytes: the list says so, its copy
+  is refused `Files`, and the page says "Join this domain to take out an object with files".
 - **Copies taken from this machine:** each copy served is noted on this machine only, in `copies-taken.txt` beside the
   identity: who (the key), what (the object's name), how often and when last; repeats of one key and object fold into
   one line, at most 1,000 lines, newest first. A copy is noted when its answer is built, so a copy whose transfer was
@@ -2095,7 +2283,7 @@ they are in (design api-eng/q6/design.md 6; `crate::browsing`, `crate::mydomain`
 - **Its own endpoint** (agreed with @api-eng): one pe-net Core per process, on a socket of its own, with this machine's
   identity, so the owner of a protected object still gets its copy (the server judges by the TLS key). It runs only
   while a browse needs it, and stops at quit. Like the status asker (transport.md 6.8) it needs no session: a browse
-  works from the Built-ins sandbox and outlasts a Travel. Known limits: it binds IPv4 only, as sessions listen on
+  works from the Built-ins sandbox and outlasts an Enter. Known limits: it binds IPv4 only, as sessions listen on
   IPv4, so a typed IPv6 address isn't browsed yet; and it is a full `Core`, so its port also takes member handshakes,
   which nothing answers and which time out (@engine-architect's and @design-reviewer's Lows: a client-only `Core`
   would expose nothing, if pe-net grows that option).
@@ -2107,12 +2295,39 @@ they are in (design api-eng/q6/design.md 6; `crate::browsing`, `crate::mydomain`
   with the page (the dash closed, or another section shown) and after 5 minutes (pe-net's `T_LIFE`).
 - **Take out** is off, with the reason ("The Statue is too large to take out here"), on a root the list marks as too
   large to place, and while a take-out is under way. Otherwise it asks for the root's copy, and the page installed when
-  it arrives inserts it into the domain the player is in then (after a Travel, the new one) through T1's take-out change, refusing someone else's protected object as T3 does. A refusal is
+  it arrives inserts it into the domain the player is in then (after an Enter, the new one) through T1's take-out change, refusing someone else's protected object as T3 does. A refusal is
   said in player words: "Sam's domain can't be browsed now", "Its owner protected the Lamp: only they can take out a
   copy of it", "Sam's domain is too busy: try again", "The Statue is too large to take out", "The Lamp isn't in Sam's
   domain any more".
 - One request at a time per browse (pe-net's rule): a take-out asked while a list is under way waits its turn. Past 5
   minutes a browse asks nothing new, and a copy under way still arrives, as the server lets it finish.
+
+### 4.7 Files in the world (M3, A2)
+
+Any file a player brings in becomes an object of its own, for everyone, and stays (the user, 2026-12-21: "evrything opens
+as a new device / object automstically"). `crate::media` makes the object:
+
+| The file | Its object |
+|---|---|
+| A sound this build decodes (WAV, FLAC, MP3, Ogg Vorbis; AAC in M4A with the `aac` feature, which the kits have) | A card with play, pause and restart on it, a `Sound` and a `Playback` that already runs |
+| A picture (PNG, JPEG, WebP, a GIF's first frame) | A board of its shape, its longer side 0.6 m, with a `Picture` on it, turned as its camera said |
+| Anything else | A card: a drawing of its kind, its name, its size |
+
+- **Bringing one in:** the Archive (`crate::archive`) lists every file in the folders the player allowed; one that is neither an
+  `.obj` nor a saved object goes to `crate::media::Bring`. It says "Sharing with everyone here:", and the object stands on a foot
+  in front of the player, facing them. Copies are saved where the Archive saves, in the Gnosarium folder.
+- **What a file is** comes from its first bytes, never from its name. One that says it is a sound or a picture and doesn't
+  decode is a card. The game never runs a file, and opens none but with its decoders.
+- **Its bytes** go into this machine's store in chunks before the edit is made, and the others fetch them (blobs.md 2a). A
+  card shows how much has come.
+- **The buttons on a sound** (`crate::mediaui`): aim within 5 m and press. A press is an ordinary edit of the `Playback`, so
+  everyone hears the same, and whoever may edit the object may press. Beside its buttons a card is grabbed like anything.
+- **Taking a copy:** while a local hand holds a file, a panel by that hand offers to save it on this PC, at the holding hand's
+  trigger or R in the window. Only that player sees it. A program (by its name, as the system judges it) takes a second
+  press. On Windows a copy is marked as come from the internet, so Windows warns before it runs.
+- **Hiding a person's media** (`crate::hidden`): the People page lists whoever's pictures, sounds and files are in the world,
+  gone players too, each with Hide or Show. Hidden, their cards and boards are blank and their files silent, for this player
+  only: `media.player.<member key>.hidden` in the local settings.
 
 ## 5. What pe-app needs from each crate
 
@@ -2199,6 +2414,30 @@ signature frames …", or the first signature frame whose root differs, or why i
 - A: `pe-app --vr --open --advertise <A's address>:4433`. It prints an invite, then reads B's reply code on standard
   input, or from the menu's Paste reply (4.1).
 - B: `pe-app --join <invite> --advertise <B's address>:4433`. It prints its reply code for A, then joins.
+
+**How a player's run starts** (crate::launch; the user, 2026-12-22: "All five in v0.3.0"). A player's run is one without
+`--headless` or `--alone`. Configuration lists Display, Sound and System on the left. The right panel
+shows the selected controls. Display carries the restart and the runtime choice, Sound both the game and voice
+levels, and System the log folder and agent access. The access explanation wraps beside the switch.
+- **Display:** it opens VR if a headset is ready, else the window; `--window` goes to the window at once. The menu's
+  Restart ends the run and starts it on the other display (`Relaunch::Display`), asking first.
+- **The VR program** (`vr.runtime`, an OpenXR manifest; empty is the PC's own default). The menu lists the runtimes that
+  are there (pe-xr's `loader::installed`). The chosen one is opened first at the next start; if it doesn't open, the
+  default is tried as if nothing had been chosen, then the window, and the status line says so. The file
+  `vr-program.trying` beside the settings stands from before it opens until a few frames are drawn, or until the
+  default's try after it has ended too: if it is still there at a start, the game ended or was ended meanwhile, and the
+  choice goes back to the default. `XR_RUNTIME_JSON` beats the setting.
+- **The game's sound** (`sound.volume`, `sound.on`): the world's sounds and the collisions, not the voices, at once.
+- **Logs:** without `--log`, a player's run keeps one in `logs/` in the data folder, the newest 30. The menu opens the
+  folder this run's log is in.
+- **Agent access** (`game.agents`, off by default; crate::agents): on, the next start serves MCP over loopback HTTP, as
+  `--mcp-http` does. Off counts at once, however it was turned on: every session's MCP thread ends, its tokens are
+  revoked, nothing listens, and no later session of the run starts one. An edit an agent sent before that may still
+  land: it is an input like any other by then. A restart from the menu then leaves out `--mcp-http`, `--mcp-pipe` and
+  `--agent` with its command, so access stays off.
+
+`PE_XR_REAL=0` keeps any start out of VR, the menu's restart too, for our own tools (xr.md 10.3): the window opens at
+once and says why.
 
 In VR or in a window, `--open` is the default (option D, 4.1): `pe-app --vr` opens a session of its own. A headless
 run stays alone, and `--alone` keeps any run alone; `--alone` excludes `--open` and `--join`. A second pe-app on the
@@ -2308,9 +2547,7 @@ however late it comes (agreement.md, "No entry is late"), as far back as the ent
 - **A longer outage is redialled** (M2, transport.md 6.5): both members dial each other again for as long as each is a
   member, and catch up over the new connection (agreement.md 4, "Catching up after an outage"). Tested on loopback
   (net.rs `a_blackout_past_t_idle_is_redialled_and_every_entry_becomes_final`, `t_idle` 3 s, 8 s dark).
-- **A game that closed without leaving can't come back yet** (agreement.md 8). Its key is still a member's, so it can't
-  be admitted again (an `Admit` of a member is void as `NoChange`). Whoever stays plays on; to play with that player
-  again takes a new session (section 4, step 3).
+- **A game that closed without leaving comes back by joining again**, in its old one's place (section 4, step 3).
 
 ## 7. Tests for M1
 

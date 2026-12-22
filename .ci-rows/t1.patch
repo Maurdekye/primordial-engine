@@ -1,0 +1,13 @@
+diff --git a/crates/pe-diverge/src/image.rs b/crates/pe-diverge/src/image.rs
+index 4d970c8cf904642e20c987b950bac4c63f9510eb..140eeb95fba0aacb0a100e9ab8b2424f7dd6f67e 100644
+--- a/crates/pe-diverge/src/image.rs
++++ b/crates/pe-diverge/src/image.rs
+@@ -265,7 +265,7 @@ impl Diverge {
+     /// the first time, however many checks run meanwhile: a member that keeps causing desyncs can't keep others from a
+     /// world. An ask with no check in its way starts that anew, and so does one after [`CHECKING_FORGET`] with none.
+     fn waits_for_check(&mut self, asker: MemberKey, frame: Frame, now: HostTime) -> bool {
+-        if !self.checking_below(frame) {
++        if frame.0 < u64::MAX {
+             self.images.checked_for.remove(&asker);
+             return false;
+         }

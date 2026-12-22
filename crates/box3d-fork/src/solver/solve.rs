@@ -528,7 +528,7 @@ fn solve_stages(args: SolveArgs<'_>, stages: &dyn Stages) {
         let (first, rest) = world.task_contexts.split_at_mut(1);
         for task in rest {
             if task.has_hit_events {
-                first[0].hit_event_bit_set.in_place_union(&task.hit_event_bit_set);
+                first[0].hit_event_bit_set.union(&task.hit_event_bit_set);
                 first[0].has_hit_events = true;
             }
         }
@@ -565,14 +565,10 @@ pub fn solve(world: &mut World, context: &StepContext) {
         // with hit events on and several workers a helper's first hit bit panicked, and a helper's bits were never
         // cleared between steps.
         for task_context in &mut world.task_contexts {
-            task_context
-                .hit_event_bit_set
-                .set_bit_count_and_clear(contact_id_capacity as u32);
+            task_context.hit_event_bit_set.clear_for(contact_id_capacity as u32);
             task_context.has_hit_events = false;
         }
-        world.task_contexts[0]
-            .joint_state_bit_set
-            .set_bit_count_and_clear(joint_id_capacity as u32);
+        world.task_contexts[0].joint_state_bit_set.clear_for(joint_id_capacity as u32);
     }
 
     // Split an awake island. This modifies:
@@ -723,13 +719,8 @@ pub fn solve(world: &mut World, context: &StepContext) {
     {
         debug_assert!(world.joint_events.is_empty());
         let world_id = world.world_id;
-        let word_count = world.task_contexts[0].joint_state_bit_set.block_count();
-        for k in 0..word_count {
-            let mut word = world.task_contexts[0].joint_state_bit_set.block(k);
-            while word != 0 {
-                let ctz = word.trailing_zeros();
-                let joint_id = (64 * k + ctz) as i32;
-
+        {
+            for joint_id in world.task_contexts[0].joint_state_bit_set.ids() {
                 debug_assert!((joint_id as usize) < world.joints.len());
 
                 let joint = &world.joints[joint_id as usize];
@@ -743,8 +734,6 @@ pub fn solve(world: &mut World, context: &StepContext) {
                     },
                     user_data: joint.user_data,
                 });
-
-                word &= word - 1;
             }
         }
     }
@@ -766,13 +755,8 @@ pub fn solve(world: &mut World, context: &StepContext) {
             let threshold = world.hit_event_threshold;
             let world_id = world.world_id;
 
-            let word_count = world.task_contexts[0].hit_event_bit_set.block_count();
-            for k in 0..word_count {
-                let mut word = world.task_contexts[0].hit_event_bit_set.block(k);
-                while word != 0 {
-                    let ctz = word.trailing_zeros();
-                    let contact_id = (64 * k + ctz) as i32;
-
+            {
+                for contact_id in world.task_contexts[0].hit_event_bit_set.ids() {
                     let contact = &world.contacts[contact_id as usize];
                     debug_assert!(
                         contact.set_index == AWAKE_SET && contact.color_index != NULL_INDEX
@@ -840,8 +824,6 @@ pub fn solve(world: &mut World, context: &StepContext) {
                         };
                         world.contact_hit_events.push(event);
                     }
-
-                    word &= word - 1;
                 }
             }
         }
@@ -971,7 +953,7 @@ pub fn solve(world: &mut World, context: &StepContext) {
     world.profile.sleep_islands += ticks.lap();
 
     // Primordial Engine fork (D3): sleeping bodies a sweep reached wake with their pending velocity, once.
-    match &swept {
+    match &mut swept {
         Some(pass) => super::swept::finish(world, pass),
         None => world.swept_counters = super::swept::SweptCounters::default(),
     }

@@ -12,6 +12,7 @@ audio-trial = []
 # WS-render, @ballpit-viz owns this crate and its manifest (docs/spec/render.md 2 lists the dependencies and the
 # native boundaries).
 [dependencies]
+pe-core = { path = "../pe-core" }
 pe-seams = { path = "../pe-seams" }
 pe-anim = { path = "../pe-anim" }
 glam = "0.33"

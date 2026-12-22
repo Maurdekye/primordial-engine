@@ -492,6 +492,17 @@ impl Observer {
         self.check
     }
 
+    /// A preview wrote `ids`, by no entry: the running replay, if any, takes them as seeds from `f` on.
+    pub(crate) fn previewed(&mut self, f: Frame, ids: impl IntoIterator<Item = ObjectId>) {
+        if self.red != Red::NoSeeds
+            && let Some(o) = self.open.as_mut()
+        {
+            let before = o.reach.len();
+            o.reach.seed(f, ids);
+            o.seeded += (o.reach.len() - before) as u64;
+        }
+    }
+
     /// A live step.
     pub(crate) fn stepped(&mut self, mut s: Step) {
         let f = s.frame;
@@ -900,10 +911,10 @@ fn shadow_replay(
                 }
             }
         }
-        let mut reaches = Vec::new();
+        let mut holds = crate::hands::Holds::default();
         if let Some(scene) = &record.scene {
             let players: Vec<PlayerRow> = scene.players.iter().filter(|p| tracked.contains(&p.body)).copied().collect();
-            if crate::players::sync(&mut w, &players, setup.origin) > 0 {
+            if crate::players::sync(&mut w, &players, setup.origin, !scene.inputs.owners.is_empty()) > 0 {
                 return Err(ShadowSkip::Failed("players"));
             }
             let respawn = || scene.respawn;
@@ -921,10 +932,10 @@ fn shadow_replay(
                 return Err(ShadowSkip::Failed("hands"));
             }
             out.hand_frames += hands.iter().filter(|h| w.has_body(h.hand)).count() as u64;
-            reaches = r;
+            holds = r;
         }
         w.set_canonical_keys();
-        w.step_holding(setup.dt, &reaches).map_err(failed("step"))?;
+        holds.step(&mut w, setup.dt).map_err(failed("step"))?;
         for op in &record.post {
             if let ShadowOp::Reconcile(r) = op {
                 shadow_reconcile(&mut w, setup, &tracked, r)?;
