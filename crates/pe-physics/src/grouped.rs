@@ -1059,6 +1059,19 @@ impl Keyframe {
         Some(boxes)
     }
 
+    /// [`Self::shape_tree_boxes`] of `ids` only, in the same order; a body the keyframe doesn't have is left out. Costs what
+    /// `ids`' groups hold, not the world.
+    pub fn shape_tree_boxes_of(&self, ids: &[ObjectId]) -> Option<Vec<(ObjectId, u32, crate::Bounds)>> {
+        let Keyframe::Grouped(g) = self else { return None };
+        let index = g.index();
+        let asked: BTreeSet<ObjectId> = ids.iter().copied().collect();
+        let leasts: BTreeSet<ObjectId> = ids.iter().filter_map(|&id| index.least_of(id)).collect();
+        let boxes = leasts.iter().flat_map(|l| g.groups[l].group.shape_tree_boxes());
+        let mut boxes: Vec<_> = boxes.filter(|(id, ..)| asked.contains(id)).collect();
+        boxes.sort_by_key(|&(id, place, _)| (id, place));
+        Some(boxes)
+    }
+
     /// The world's `step_index` when it was saved.
     pub fn step(&self) -> u64 {
         match self {

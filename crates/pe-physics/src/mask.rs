@@ -24,15 +24,20 @@
 //! - With those boxes a would-link is found at the same pair update as the unmasked pair: never later. With a looser
 //!   box (a union over the window) it may come earlier or name a body the replay never meets; a join is conservative,
 //!   so that only grows the reach.
+//! - **A resting group is parked where it lies** ([`PhysicsWorld::restore_in_place`]): asleep, unwritten and unmarked from
+//!   K to now ([`PhysicsWorld::changed_since`]'s test), its shapes are at the replaced history's boxes in every frame of
+//!   the span. They need no ghost: the same checks find them in the broad-phase trees, and report the same links. Every
+//!   other parked body is hidden ([`PhysicsWorld::hidden_bodies`]) and has ghosts to feed.
 //! - The ghosts stay valid only while nothing moves the parked bodies, which the write guards ensure.
 //! - A keep set must be closed: no contact (touching or not), joint, island or sleeping set crosses it, or the park is
 //!   refused. Then a kept body and a parked one share no pair at park time, and the hidden shapes make sure none
 //!   begins, so the masked world never steps one into the other.
 
+use box3d_rust::solver_set::FIRST_SLEEPING_SET;
 use pe_core::ids::ObjectId;
 
 use crate::error::PhysicsError;
-use crate::grouped::{Keyframe, ReachRestore};
+use crate::grouped::{GroupedImage, Keyframe, ReachRestore};
 use crate::world::PhysicsWorld;
 pub use box3d_rust::park::WouldKind;
 
@@ -56,8 +61,15 @@ pub enum InPlace {
     /// takes the whole form). `reach` is the closed reach's size.
     TooLarge { awake: usize, awake_reached: usize, reach: usize },
     /// The reach (its bodies bound now, in id order) is back at K, `gone` (bodies of the reach K didn't have) removed,
-    /// and every other non-static body parked (`parked` of them).
-    Restored { reach: Vec<ObjectId>, gone: Vec<ObjectId>, parked: usize, awake: usize, awake_reached: usize },
+    /// and every other non-static body parked (`parked` of them, `resting` of those where they lie; the module doc).
+    Restored {
+        reach: Vec<ObjectId>,
+        gone: Vec<ObjectId>,
+        parked: usize,
+        resting: usize,
+        awake: usize,
+        awake_reached: usize,
+    },
 }
 
 impl PhysicsWorld {
@@ -117,11 +129,30 @@ impl PhysicsWorld {
         self.world.park.as_ref().map(|p| p.count())
     }
 
+    /// The parked bodies taken out of the step's sight, in id order: each has ghosts, which a caller replaying a span moves
+    /// with the replaced history ([`Self::set_parked_shape_bounds`]). The others rest where they lie (the module doc).
+    pub fn hidden_bodies(&self) -> Vec<ObjectId> {
+        let Some(park) = self.world.park.as_deref() else { return Vec::new() };
+        let mut out: Vec<ObjectId> = park.hidden().iter().filter_map(|&b| self.object_of(b)).collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// How many parked bodies rest where they lie, if any are parked.
+    pub fn resting_parked(&self) -> Option<usize> {
+        self.world.park.as_ref().map(|p| p.resting())
+    }
+
     /// Park every non-static body but `keep`'s, so that steps move only `keep` (see the module doc). `keep` must be
     /// closed (no island, sleeping set, contact or joint crosses it) and the world must run under the canonical rules.
     /// Returns how many bodies were parked. Refused, with nothing changed, otherwise, and while stepping, poisoned or
     /// already parked.
     pub fn park_except(&mut self, keep: &[ObjectId]) -> Result<usize, PhysicsError> {
+        self.park_except_resting(keep, &[])
+    }
+
+    /// [`Self::park_except`], with the sleeping sets `rest` names (by Box3D set index) parked where they lie.
+    fn park_except_resting(&mut self, keep: &[ObjectId], rest: &[bool]) -> Result<usize, PhysicsError> {
         self.usable()?;
         self.not_parked()?;
         let mut kept = vec![false; self.world.bodies.len()];
@@ -130,7 +161,7 @@ impl PhysicsWorld {
                 kept[(b.index1 - 1) as usize] = true;
             }
         }
-        let parked = box3d_rust::park::park_except(&mut self.world, &kept).ok_or(PhysicsError::InvalidValue(
+        let parked = box3d_rust::park::park_except(&mut self.world, &kept, rest).ok_or(PhysicsError::InvalidValue(
             "park refused: the canonical rules are off, or the keep set isn't closed (an island, sleeping set, contact or joint crosses it)",
         ))?;
         self.parked_adds = 0;
@@ -186,7 +217,8 @@ impl PhysicsWorld {
 
     /// Moves the ghost of parked body `id`'s shape at `place` (its place on the body, from 1, as in its canonical key)
     /// to the box `lower`..`upper`: its fat box in the replaced history at this step. The ghost check tests it against
-    /// the kept bodies' boxes at the next step. Refused if the body isn't parked or has no shape at that place.
+    /// the kept bodies' boxes at the next step. Refused if the body isn't parked or has no shape at that place. A resting
+    /// body (the module doc) has no ghost and is where that history has it: nothing changes.
     pub fn set_parked_shape_bounds(
         &mut self,
         id: ObjectId,
@@ -209,6 +241,19 @@ impl PhysicsWorld {
             s = self.world.shapes[s as usize].next_shape_id;
         }
         Err(PhysicsError::InvalidValue("set_parked_shape_bounds: no shape at that place"))
+    }
+
+    /// By Box3D set index, the sleeping sets that rested untouched since `image` was saved: those holding none of the
+    /// bodies that may have changed ([`Self::changed_since`]).
+    fn resting_sets(&self, image: &GroupedImage) -> Vec<bool> {
+        let Some(changed) = self.changed_since(image) else { return Vec::new() };
+        let sets = &self.world.solver_sets;
+        let mut rest: Vec<bool> =
+            (0..sets.len()).map(|s| s >= FIRST_SLEEPING_SET as usize && !sets[s].body_sims.is_empty()).collect();
+        for b in changed.iter().filter_map(|id| self.bodies.get(id)) {
+            rest[self.world.bodies[(b.index1 - 1) as usize].set_index as usize] = false;
+        }
+        rest
     }
 
     fn object_of(&self, body: i32) -> Option<ObjectId> {
@@ -238,13 +283,21 @@ impl PhysicsWorld {
             ReachRestore::TooLarge { awake, awake_reached, reach } => {
                 Ok(InPlace::TooLarge { awake, awake_reached, reach })
             }
-            ReachRestore::Restored { members, gone, awake, awake_reached } => match self.park_except(&members) {
-                Ok(parked) => Ok(InPlace::Restored { reach: members, gone, parked, awake, awake_reached }),
-                Err(e) => {
-                    self.poisoned = true;
-                    Err(e)
+            ReachRestore::Restored { members, gone, awake, awake_reached } => {
+                // After the restore: the sets have their indices now, and the reach's own are kept in any case.
+                let Keyframe::Grouped(image) = keyframe else { unreachable!("a reach is restored from a grouped key") };
+                let rest = self.resting_sets(image);
+                match self.park_except_resting(&members, &rest) {
+                    Ok(parked) => {
+                        let resting = self.resting_parked().unwrap_or(0);
+                        Ok(InPlace::Restored { reach: members, gone, parked, resting, awake, awake_reached })
+                    }
+                    Err(e) => {
+                        self.poisoned = true;
+                        Err(e)
+                    }
                 }
-            },
+            }
         }
     }
 }
