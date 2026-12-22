@@ -46,13 +46,15 @@ use pe_import::collider::{self, Collider, ColliderKind};
 use pe_import::obj::{self, ObjLimits, ObjMesh};
 use pe_import::units::{self, Bounds, Unit};
 use pe_render::menu::{Button, MenuPanel, PanelSpec, Ui, UiInput, UiOutput, cursor_overlay, ray_overlay};
-use pe_seams::world_api::{Query, Selector, WorldApi};
+use pe_seams::view::FrameView;
+use pe_seams::world_api::WorldApi;
 use pe_seams::{MemberKey, ObjectId, Pos};
 use pe_sim::{Component, Transform};
 use pe_world::components::{Appearance, Body, Shape, shape_kind};
 use pe_world::content::{Builder, Content, ContentError};
 use pe_world::edit::Row;
 
+use crate::artifact::Named;
 use crate::files::{Here, Sinks, name_of};
 use crate::folders::{Folders, Shared, Standing, shown};
 use crate::mydomain::index::{Entry, Kind, Listed};
@@ -73,7 +75,7 @@ const MAX_DOMAIN_BYTES: u64 = 256 << 20;
 pub const PAGE: usize = 8;
 /// Places the first screen shows.
 const MAX_PLACES: usize = 24;
-/// How often the worker looks for the world's Archives.
+/// How often the worker looks again whether what a hand holds is an Archive.
 const FIND_EVERY: Duration = Duration::from_secs(1);
 /// How often it looks at a change it is waiting for.
 const FOLLOW_EVERY: Duration = Duration::from_millis(100);
@@ -621,7 +623,7 @@ pub struct Click {
 
 #[derive(Default)]
 struct State {
-    archives: HashSet<ObjectId>,
+    archives: Named,
     shown: Shown,
 }
 
@@ -629,6 +631,8 @@ struct State {
 enum Ask {
     /// A hand took an Archive: find the places to look.
     Open,
+    /// The hands hold something else than before: is it an Archive?
+    Look,
     Click(Click),
 }
 
@@ -714,9 +718,18 @@ impl Archive {
         true
     }
 
-    /// The world's Archives when the worker last looked.
-    pub fn archives(&self) -> HashSet<ObjectId> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).archives.clone()
+    /// Those of the objects the local hands hold in `view` that are Archives. The worker looks at once at one a hand has
+    /// just taken.
+    pub fn archives(&self, view: &FrameView) -> HashSet<ObjectId> {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let asked = s.archives.asked;
+        let are = s.archives.among(view);
+        let ask = s.archives.asked && !asked;
+        drop(s);
+        if ask {
+            self.ask(Ask::Look);
+        }
+        are
     }
 
     pub fn shown(&self) -> Shown {
@@ -772,6 +785,7 @@ impl Worker {
                         self.publish();
                     }
                 }
+                Ok(Ask::Look) => self.find(),
                 Ok(Ask::Click(c)) if c.version == self.version() => {
                     let effect = match c.on {
                         On::Button(b) => self.browser.press(b),
@@ -815,11 +829,8 @@ impl Worker {
     }
 
     fn find(&self) {
-        let q = Query { select: Some(Selector::Name(ARCHIVE_NAME.into())), limit: Some(256), ..Default::default() };
-        if let Ok(r) = self.api.query(&crate::index::reader(self.member), &q) {
-            self.st.lock().unwrap_or_else(|e| e.into_inner()).archives =
-                r.objects.iter().map(|o| ObjectId::from(o.id)).collect();
-        }
+        let c = crate::index::reader(self.member);
+        Named::look(&self.st, |s| &mut s.archives, &*self.api, &c, ARCHIVE_NAME);
     }
 
     /// `line` is [`Here::insert`]'s, "Importing cube…": from now on, look for that change's result, which the spawner says
@@ -1014,11 +1025,12 @@ impl Worker {
 pub struct ArchiveUi {
     inner: Option<Box<dyn Ui>>,
     panel: Option<MenuPanel>,
+    near: pe_render::near::Near,
 }
 
 impl ArchiveUi {
     pub fn new(inner: Option<Box<dyn Ui>>) -> ArchiveUi {
-        ArchiveUi { inner, panel: None }
+        ArchiveUi { inner, panel: None, near: Default::default() }
     }
 }
 
@@ -1029,7 +1041,7 @@ impl Ui for ArchiveUi {
             self.panel = None;
             return out;
         };
-        let Some((held, hand)) = crate::artifact::held(view, &archive.archives()) else {
+        let Some((held, hand)) = crate::artifact::held(view, &archive.archives(view)) else {
             self.panel = None;
             return out;
         };
@@ -1055,7 +1067,9 @@ impl Ui for ArchiveUi {
             button.or_else(|| {
                 let reach = crate::index::REACH * input.scale;
                 let markers = pe_render::markers::shown().load(Ordering::Relaxed);
-                let hit = shown.picking.then(|| crate::index::pick(view, r.origin, r.dir, reach, held, markers))?;
+                let hit = shown
+                    .picking
+                    .then(|| crate::index::pick(&mut self.near, view, r.origin, r.dir, reach, held, markers))?;
                 hit.map(|(id, at)| (r, On::Object(id), at))
             })
         });

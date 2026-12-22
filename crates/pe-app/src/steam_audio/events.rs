@@ -126,6 +126,7 @@ impl Publisher {
         let mut hits = Vec::with_capacity(MAX_HITS_PER_DISPLAY);
         let mut last_fixture = None;
         let mut last_material = Material::Wood;
+        let mut near = pe_render::near::Near::default();
         Box::new(move |display, view, new, gap, cameras, veil| {
             let Some(listener) = center(cameras) else { return };
             // As this player hears them: their own gain, say, where it is per-player (logic.md 7.5), and no sound file of
@@ -142,7 +143,14 @@ impl Publisher {
                     },
                 ))
             };
-            let sounding: Vec<_> = view.objects.iter().filter_map(heard).collect();
+            // Only what can be heard from here, however many sounds the world has elsewhere. One the player turned up for
+            // themselves may be heard from farther.
+            near.follow_by(&view.objects, |o| o.sound.as_ref().and_then(super::worldsound::heard_to));
+            let mut ids: std::collections::BTreeSet<ObjectId> = own.keys().copied().collect();
+            near.around(listener.pos, 0.0, |id| {
+                ids.insert(id);
+            });
+            let sounding: Vec<_> = ids.into_iter().filter_map(|id| view.object(id)).filter_map(heard).collect();
             // This picture shows the world a little after the view's frame, and a sound file goes on from there. More than
             // that means the world stands still (worldsound.rs, `STALLED`), and how long doesn't matter.
             let drawn_after = display.t_draw.secs_since(view.sim_time).clamp(0.0, 1.0);
@@ -293,9 +301,7 @@ fn fixture_hit(
 ) {
     // Exercise the same queue with a presented hand or object and a tone
     // fixture. Neither writes an event into the world or the render effect gate.
-    let source = display
-        .objects
-        .iter()
+    let source = (display.all(view).iter())
         .filter_map(|object| {
             let meta = view.object(object.id)?;
             let distance = offset_vec(object.pose.pos - listener.pos).length();

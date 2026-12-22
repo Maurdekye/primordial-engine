@@ -188,6 +188,14 @@ pub(crate) fn reveal_gain(veil: f32) -> f32 {
     if veil.is_finite() { (1.0 - veil).clamp(0.0, 1.0) } else { 0.0 }
 }
 
+/// How far from its object a sound can be heard, metres, at most: a bed to where it ends, a spatial source to where it is
+/// a thousandth (-60 dB) of its calibrated level. `None` for one that makes no sound.
+pub(super) fn heard_to(sound: &pe_seams::Sound) -> Option<f32> {
+    let playing = !matches!(&sound.generator, SoundGenerator::Clips(c) if !c.playing);
+    let far = sound.radius * if sound.spatial { 1000.0 * sound.gain.max(0.0) } else { 1.5 };
+    (playing && far > 0.0).then_some(far)
+}
+
 /// An ambient bed's level at `distance` from its object: full within `radius`, eased down to nothing by 1.5 times it
 /// (world-model.md 3.2). A spatial source (centred for now) falls off as `radius / distance` beyond its reference
 /// distance.
@@ -685,6 +693,19 @@ mod tests {
         );
         clips.playing = false;
         assert_eq!(energy(clips, now), 0.0, "paused");
+    }
+
+    /// Beyond where it is looked for, a sound is silent, or a thousandth of its level. A paused one isn't looked for.
+    #[test]
+    fn a_sound_is_looked_for_as_far_as_it_is_heard() {
+        for spatial in [false, true] {
+            let s = dawn(spatial);
+            let to = heard_to(&s).expect("it sounds");
+            assert!(zone_gain(&s, to * 1.001) * s.gain * f32::from(u8::from(spatial)) <= 0.001, "{spatial}, {to}");
+            assert!(spatial || zone_gain(&s, to) == 0.0 && zone_gain(&s, to * 0.9) > 0.0, "{to}");
+        }
+        assert_eq!(heard_to(&pe_seams::Sound { gain: 0.0, ..dawn(true) }), None);
+        assert_eq!(heard_to(&pe_seams::Sound { radius: f32::NAN, ..dawn(true) }), None);
     }
 
     /// Paused and ended songs near the listener leave the places to one that plays farther off; a gap in a list keeps its.

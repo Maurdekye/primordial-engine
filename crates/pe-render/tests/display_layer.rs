@@ -5,16 +5,22 @@ use std::time::Duration;
 
 use glam::{DQuat, DVec3};
 use pe_render::camera::{Camera, DepthRange, Fov, ViewVolume};
-use pe_render::display::{Controls, DisplayLayer, DisplaySettings, FrameInput, OwnHands};
+use pe_render::display::{
+    Controls, DisplayCounters, DisplayFrame, DisplayLayer, DisplaySettings, FrameInput, OwnHands,
+};
 use pe_render::drawn_time::DrawnTime;
 use pe_render::effects::{EffectCommand, EffectGate, EffectSettings};
+use pe_render::kept::SceneKeeper;
+use pe_render::own_looks::{OwnLook, OwnLooks};
+use pe_render::placements::{Placement, Placements, Space};
 use pe_render::pose::{WorldPose, offset_vec};
 use pe_render::present::Presenter;
-use pe_render::scene::Environment;
+use pe_render::scene::{DrawItem, Environment, Scene};
 use pe_render::{DisplayHand, HandJoint, HandJoints, LocalPresentation};
 use pe_seams::{
-    DomainId, Effect, EffectCause, EffectKey, EffectKind, Frame, FrameView, Hand, Holder, HostTime, MemberKey,
-    ObjectClass, ObjectId, Offset, Pos, RigPose, RigTransform, Shape, ViewCounters, ViewFlags, ViewObject,
+    BlobRef, DomainId, Effect, EffectCause, EffectKey, EffectKind, Face, Frame, FrameView, Hand, Hash, Holder,
+    HostTime, Light, LightKind, MemberKey, ObjectClass, ObjectId, Offset, Pos, RigPose, RigTransform, Shape, Shows,
+    ViewCounters, ViewFlags, ViewObject,
 };
 
 const NS: i64 = 1_000_000_000;
@@ -48,8 +54,7 @@ fn ball(id: u128, p: Pos, v: [f32; 3]) -> ViewObject {
     }
 }
 
-fn view(frame: u64, sim_time: HostTime, mut objects: Vec<ViewObject>) -> Arc<FrameView> {
-    objects.sort_by_key(|o| o.id);
+fn view(frame: u64, sim_time: HostTime, objects: Vec<ViewObject>) -> Arc<FrameView> {
     Arc::new(FrameView {
         frame: Frame(frame),
         domain: DomainId(0),
@@ -57,7 +62,7 @@ fn view(frame: u64, sim_time: HostTime, mut objects: Vec<ViewObject>) -> Arc<Fra
         final_frame: None,
         health: pe_seams::Health::Agreed,
         local_rig: RigTransform { pos: Pos::ORIGIN, rotation: [0.0, 0.0, 0.0, 1.0], scale: 1.0 },
-        objects,
+        objects: objects.into(),
         effects: vec![],
         retracted: vec![],
         counters: ViewCounters::default(),
@@ -102,6 +107,14 @@ fn extrapolating() -> DisplaySettings {
     DisplaySettings { drawn_time: DrawnTime::Extrapolate { l_max: Duration::from_millis(80) }, ..Default::default() }
 }
 
+/// A display frame with every object of its view in it, those at rest too.
+fn frame_of(layer: &mut DisplayLayer, input: FrameInput<'_>) -> DisplayFrame {
+    let view = input.view.clone();
+    let mut frame = layer.frame(input);
+    frame.objects = frame.all(&view);
+    frame
+}
+
 /// Drive a display at `display_hz` against a simulation at `sim_hz`: views are published 2 ms after their frame's
 /// time, less `ahead` when the simulation runs that far ahead of the clock (B, app.md 3); each display frame is
 /// rendered at its start and shown `lead` later. `world(f, t)` builds frame `f`'s objects.
@@ -137,8 +150,10 @@ impl Run {
             }
             let v = published.as_ref().unwrap().1.clone();
             let local = LocalPresentation { display_time: render_at.plus(self.lead), hands: [None, None] };
-            let out =
-                layer.frame(FrameInput { view: &v, display_time: local.display_time, volumes: &vols, local: &local });
+            let out = frame_of(
+                layer,
+                FrameInput { view: &v, display_time: local.display_time, volumes: &vols, local: &local },
+            );
             each(local.display_time, &out);
         }
     }
@@ -224,7 +239,7 @@ fn the_measured_display_period_ignores_a_hitch_and_is_clamped() {
     let mut layer = DisplayLayer::new(DisplaySettings { drawn_time: DrawnTime::present(60), ..Default::default() });
     let frame = |layer: &mut DisplayLayer, t: i64| {
         let local = LocalPresentation { display_time: HostTime(t), hands: [None, None] };
-        layer.frame(FrameInput { view: &v, display_time: local.display_time, volumes: &vols, local: &local });
+        frame_of(layer, FrameInput { view: &v, display_time: local.display_time, volumes: &vols, local: &local });
     };
     let top = Duration::from_nanos((NS / 40) as u64);
     assert_eq!(layer.display_period(), top, "before any frame: the clamp's top");
@@ -327,7 +342,7 @@ fn correction_run_at(
         }
         let v = cur.clone().unwrap();
         let local = LocalPresentation { display_time: now, hands: [None, None] };
-        let out = layer.frame(FrameInput { view: &v, display_time: now, volumes: &vols, local: &local });
+        let out = frame_of(&mut layer, FrameInput { view: &v, display_time: now, volumes: &vols, local: &local });
         let o = &out.objects[0];
         rows.push((now, f, o.pose.pos, o.target.pos, o.cue.is_some()));
     }
@@ -402,7 +417,7 @@ fn a_mid_blend_rotational_correction_never_turns() {
             }
             let v = cur.clone().unwrap();
             let local = LocalPresentation { display_time: now, hands: [None, None] };
-            let fr = layer.frame(FrameInput { view: &v, display_time: now, volumes: &vols, local: &local });
+            let fr = frame_of(&mut layer, FrameInput { view: &v, display_time: now, volumes: &vols, local: &local });
             out.push((f, fr.objects[0].pose.rot, fr.objects[0].target.rot));
         }
         out
@@ -562,7 +577,7 @@ fn own_hands_and_held_objects_are_never_corrected() {
                     }),
                 ],
             };
-            let out = layer.frame(FrameInput { view: &v, display_time: now, volumes: &vols, local: &local });
+            let out = frame_of(&mut layer, FrameInput { view: &v, display_time: now, volumes: &vols, local: &local });
             let h = out.objects.iter().find(|o| o.id == hand_id).unwrap();
             let bo = out.objects.iter().find(|o| o.id == ObjectId::from_u128(1)).unwrap();
             if !correct_own {
@@ -662,7 +677,8 @@ fn measure_the_hand_off_at_a_release() {
                         }),
                     ],
                 };
-                let out = layer.frame(FrameInput { view: &v_now, display_time: now, volumes: &vols, local: &local });
+                let out =
+                    frame_of(&mut layer, FrameInput { view: &v_now, display_time: now, volumes: &vols, local: &local });
                 let bo = out.objects.iter().find(|o| o.id == ObjectId::from_u128(1)).expect("the ball is drawn");
                 let z = (bo.pose.pos - Pos::ORIGIN).0[2];
                 if let Some((lz, was_held)) = last {
@@ -780,7 +796,7 @@ fn release_run(lead_ms: f64, v: f64, released_local: bool, corrected: bool) -> R
             grip: None,
         };
         let local = LocalPresentation { display_time: now, hands: [None, Some(hand)] };
-        let out = layer.frame(FrameInput { view: &v_now, display_time: now, volumes: &vols, local: &local });
+        let out = frame_of(&mut layer, FrameInput { view: &v_now, display_time: now, volumes: &vols, local: &local });
         let bo = out.objects.iter().find(|o| o.id == ObjectId::from_u128(1)).expect("the ball is drawn");
         let z = (bo.pose.pos - Pos::ORIGIN).0[2];
         if let Some((lz, was_held)) = last
@@ -870,7 +886,7 @@ fn a_held_object_kept_from_its_place_is_drawn_where_it_is() {
         let v = world(f, flags);
         let now = HostTime(frame_time(f, 60).0 + 2_000_000);
         let local = LocalPresentation { display_time: now, hands: [None, Some(drawn)] };
-        let out = layer.frame(FrameInput { view: &v, display_time: now, volumes: &vols, local: &local });
+        let out = frame_of(&mut layer, FrameInput { view: &v, display_time: now, volumes: &vols, local: &local });
         let b = out.objects.iter().find(|o| o.id == ObjectId::from_u128(1)).expect("the ball is drawn");
         let z = (b.pose.pos - Pos::ORIGIN).0[2];
         if flags == blocked {
@@ -908,7 +924,7 @@ fn under_interpolation_a_correction_blends_and_cues() {
         }
         let v = cur.clone().unwrap();
         let local = LocalPresentation { display_time: now, hands: [None, None] };
-        let out = layer.frame(FrameInput { view: &v, display_time: now, volumes: &vols, local: &local });
+        let out = frame_of(&mut layer, FrameInput { view: &v, display_time: now, volumes: &vols, local: &local });
         rows.push((out.objects[0].pose.pos, out.objects[0].cue.is_some()));
     }
     for w in rows.windows(2) {
@@ -958,7 +974,7 @@ fn a_rule_switch_drops_the_corrections_waiting_for_the_drawn_time() {
         }
         let v = cur.clone().unwrap();
         let local = LocalPresentation { display_time: now, hands: [None, None] };
-        let out = layer.frame(FrameInput { view: &v, display_time: now, volumes: &vols, local: &local });
+        let out = frame_of(&mut layer, FrameInput { view: &v, display_time: now, volumes: &vols, local: &local });
         drawn.push((k, out.objects[0].pose.pos, out.objects[0].cue.is_some()));
     }
     // Back on the interpolating rule, nothing old is applied: no correction or cue from frame 30's, which the drawn
@@ -1115,7 +1131,7 @@ fn after_a_gap_every_object_blends_from_its_drawn_pose() {
         // Views at 60 Hz, displayed at 90 Hz, for 0.2 s at A.
         let mut last_drawn = None;
         let frame_at = |layer: &mut DisplayLayer, v: &Arc<FrameView>, t: HostTime| {
-            let f = layer.frame(FrameInput { view: v, display_time: t, volumes: &vols, local: &local(t) });
+            let f = frame_of(layer, FrameInput { view: v, display_time: t, volumes: &vols, local: &local(t) });
             f.objects[0].clone()
         };
         let mut views = Vec::new();
@@ -1176,12 +1192,10 @@ fn a_gap_blends_to_the_pose_after_the_whole_batch() {
         let shown = |f: u64| HostTime(frame_time(f, 60).0 + 60_000_000);
         let mut prev = None;
         for f in 0..10 {
-            let d = layer.frame(FrameInput {
-                view: &fall(f),
-                display_time: shown(f),
-                volumes: &vols,
-                local: &local(shown(f)),
-            });
+            let d = frame_of(
+                &mut layer,
+                FrameInput { view: &fall(f), display_time: shown(f), volumes: &vols, local: &local(shown(f)) },
+            );
             prev = Some(d.objects[0].pose.pos);
         }
         // Frames 10..=27 are lost; 28..=42 arrive in one batch; the frame draws at frame 42's time.
@@ -1192,7 +1206,8 @@ fn a_gap_blends_to_the_pose_after_the_whole_batch() {
         let mut prev = prev.unwrap();
         for (i, f) in (42..50).enumerate() {
             let t = HostTime(shown(42).0 + i as i64 * 11_000_000);
-            let d = layer.frame(FrameInput { view: &fall(f), display_time: t, volumes: &vols, local: &local(t) });
+            let d =
+                frame_of(&mut layer, FrameInput { view: &fall(f), display_time: t, volumes: &vols, local: &local(t) });
             let o = &d.objects[0];
             let step = dist(o.pose.pos, prev);
             assert!(step <= 0.10 || o.cue.is_some(), "{drawn_time:?} frame {f}: an uncued step of {step} m");
@@ -1224,12 +1239,10 @@ fn under_interpolation_a_correction_inside_a_gaps_batch_still_blends() {
     let shown = |f: u64| HostTime(frame_time(f, 60).0 + 60_000_000);
     let mut prev = None;
     for f in 0..10 {
-        let d = layer.frame(FrameInput {
-            view: &still(f, a),
-            display_time: shown(f),
-            volumes: &vols,
-            local: &local(shown(f)),
-        });
+        let d = frame_of(
+            &mut layer,
+            FrameInput { view: &still(f, a), display_time: shown(f), volumes: &vols, local: &local(shown(f)) },
+        );
         prev = Some(d.objects[0].pose.pos);
     }
     // Frames 10..=27 lost; the batch: 28..=40 at A, 40 again at B (the push arrived late), 41 at B.
@@ -1243,7 +1256,7 @@ fn under_interpolation_a_correction_inside_a_gaps_batch_still_blends() {
     let mut cued = false;
     for i in 0..40 {
         let t = HostTime(shown(36).0 + i * 11_000_000);
-        let d = layer.frame(FrameInput { view: &last, display_time: t, volumes: &vols, local: &local(t) });
+        let d = frame_of(&mut layer, FrameInput { view: &last, display_time: t, volumes: &vols, local: &local(t) });
         let o = &d.objects[0];
         let step = dist(o.pose.pos, prev);
         assert!(step <= 0.10 || o.cue.is_some(), "frame {i}: an uncued step of {step} m");
@@ -1321,7 +1334,11 @@ fn a_tracked_own_hand_is_drawn_as_its_joints_and_a_controller_as_its_sphere() {
             front.iter().filter(|i| i.id == ObjectId::NONE && matches!(i.shape, Shape::Sphere { .. })).count();
         let bones = front.iter().filter(|i| matches!(i.shape, Shape::Capsule { .. })).count();
         assert_eq!(ids(11), 1, "the controller hand keeps its sphere ({own_hands:?})");
-        assert_eq!(f.scene.items.iter().filter(|i| i.id == ObjectId::from_u128(1)).count(), 1, "the ball is untouched");
+        assert_eq!(
+            f.scene.flat().items.iter().filter(|i| i.id == ObjectId::from_u128(1)).count(),
+            1,
+            "the ball is untouched"
+        );
         if own_hands == OwnHands::LateLatched {
             assert_eq!(ids(10), 0, "the tracked hand's body sphere is replaced");
             // 25 valid joints; the little finger's tip is invalid, so its last bone (24-25) goes too.
@@ -1348,7 +1365,8 @@ fn a_player_s_own_look_is_drawn_and_a_capture_keeps_the_shared_one() {
         if let Some(own) = own {
             p.set_own_looks(own);
         }
-        p.frame(&v, &local, &[]).scene
+        // What is kept from picture to picture is in the lists too.
+        p.frame(&v, &local, &[]).scene.flat()
     };
     let plain = draw(None);
     let mine = draw(Some(|| {
@@ -1414,7 +1432,8 @@ fn placements_move_the_picture_only() {
     };
     let local = LocalPresentation { display_time: frame_time(1, 60), hands: [None, None] };
     let mut layer = DisplayLayer::new(DisplaySettings::default());
-    let frame = layer.frame(FrameInput { view: &v, display_time: local.display_time, volumes: &[], local: &local });
+    let frame =
+        frame_of(&mut layer, FrameInput { view: &v, display_time: local.display_time, volumes: &[], local: &local });
     let plain = Scene::displayed(&v, &frame);
     let moved = Scene::displayed_to(&v, &frame, &Default::default(), &placements);
     let find = |s: &Scene, o: u128| s.items.iter().chain(&s.front).find(|i| i.id == id(o)).expect("drawn").clone();
@@ -1458,8 +1477,8 @@ fn placements_move_the_picture_only() {
         Arc::new(Placements { placed: [(ObjectId::from_u128(1), up)].into(), under: Default::default() })
     });
     let f = p.frame(&v, &local, &[]);
-    let drawn = f.scene.items.iter().find(|i| i.id == id(1)).expect("drawn").pose.pos;
-    let pointed_at = f.display.objects.iter().find(|d| d.id == id(1)).expect("there").pose.pos;
+    let drawn = f.scene.flat().items.iter().find(|i| i.id == id(1)).expect("drawn").pose.pos;
+    let pointed_at = f.display.object(&v, id(1)).expect("there").pose.pos;
     assert!(offset_vec(drawn - at(1.0, 10.0, 0.0)).length() < 1e-5, "{drawn:?}");
     assert!(offset_vec(pointed_at - at(1.0, 1.0, 0.0)).length() < 1e-5, "{pointed_at:?}");
     assert!(offset_vec(find(&Scene::simulated(&v), 1).pose.pos - at(1.0, 1.0, 0.0)).length() < 1e-5);
@@ -1481,7 +1500,8 @@ fn a_held_object_carries_what_is_under_it_and_the_placed_one_above_does_not() {
     let v = view(1, frame_time(1, 60), objects);
     let local = LocalPresentation { display_time: frame_time(1, 60), hands: [None, None] };
     let mut layer = DisplayLayer::new(DisplaySettings::default());
-    let frame = layer.frame(FrameInput { view: &v, display_time: local.display_time, volumes: &[], local: &local });
+    let frame =
+        frame_of(&mut layer, FrameInput { view: &v, display_time: local.display_time, volumes: &[], local: &local });
     let still = Placement { space: Space::Own, offset: [0.0; 3], rotation: [0.0, 0.0, 0.0, 1.0], scale: [1.0; 3] };
     let up = Placement { offset: [0.0, 1.0, 0.0], ..still };
     let drawn = |placed: &[(u128, Placement)], under: &[(u128, u128)]| {
@@ -1549,7 +1569,7 @@ fn a_first_contact_with_an_own_hand_measures_the_drawn_gap_once() {
         let x = if (f / 10) % 2 == 1 { 0.15 } else { 0.5 };
         let v = view(f, t, vec![hand, ball(1, at(x, 0.0, -0.5), [0.0; 3])]);
         let local = LocalPresentation { display_time: t, ..local };
-        layer.frame(FrameInput { view: &v, display_time: t, volumes: &vols, local: &local });
+        frame_of(&mut layer, FrameInput { view: &v, display_time: t, volumes: &vols, local: &local });
     }
     let c = layer.counters();
     assert_eq!(c.own_contacts, 2, "{c:?}");
@@ -1578,13 +1598,13 @@ fn a_first_contact_in_a_batch_of_two_views_is_measured_once() {
     for f in 0..5u64 {
         let v = make(f, 0.5);
         let t = frame_time(f, 60);
-        layer.frame(FrameInput { view: &v, display_time: t, volumes: &vols, local: &local(t) });
+        frame_of(&mut layer, FrameInput { view: &v, display_time: t, volumes: &vols, local: &local(t) });
     }
     // Frames 5 and 6 arrive together; the ball touches from frame 5 on.
     let t = frame_time(6, 60);
     layer.take(&make(5, 0.15), t, &vols);
     let v = make(6, 0.15);
-    layer.frame(FrameInput { view: &v, display_time: t, volumes: &vols, local: &local(t) });
+    frame_of(&mut layer, FrameInput { view: &v, display_time: t, volumes: &vols, local: &local(t) });
     assert_eq!(layer.counters().own_contacts, 1, "{:?}", layer.counters());
 }
 
@@ -1632,7 +1652,7 @@ fn other_players_heads_are_drawn_at_the_drawn_time_and_the_own_body_never() {
         }
         let v = walkers(newest, me, them);
         let local = LocalPresentation { display_time, hands: [None, None] };
-        let out = layer.frame(FrameInput { view: &v, display_time, volumes: &vols, local: &local });
+        let out = frame_of(&mut layer, FrameInput { view: &v, display_time, volumes: &vols, local: &local });
         (v, out)
     };
 
@@ -1679,6 +1699,287 @@ fn other_players_heads_are_drawn_at_the_drawn_time_and_the_own_body_never() {
     assert!(past <= pe_render::drawn_time::HEAD_SPEED_CAP * 0.033 + 1e-9, "{past}");
     assert!(past > 0.2, "still carried on, at the cap: {past}");
     let pose = |o: &ViewObject| WorldPose::of(o);
-    assert!(Target::of_object(&v.objects[1], pose(&v.objects[1])).is_none(), "the own body");
-    assert!(Target::of_object(&v.objects[0], pose(&v.objects[0])).is_some(), "another player's body");
+    let shown: Vec<&ViewObject> = v.objects.iter().collect();
+    assert!(Target::of_object(shown[1], pose(shown[1])).is_none(), "the own body");
+    assert!(Target::of_object(shown[0], pose(shown[0])).is_some(), "another player's body");
+}
+
+/// What the display layer passes over because it rests is drawn as if it had gone over it: a layer that never lets an
+/// object rest draws every object alike at every display frame, under every rule, and counts the same. In the run
+/// objects fall and lie, are corrected (also while they lie), are held, let go and lost, touched by a hand, come and go,
+/// and views are lost.
+///
+/// The same of the picture that keeps what it drew before ([`SceneKeeper`]) against one built from nothing, while an object
+/// gets a colour of the player's own, another is placed by a script, and others have a light or a picture on them.
+#[test]
+fn what_rests_is_drawn_as_if_it_were_gone_over() {
+    let me = MemberKey([7; 32]);
+    let id = ObjectId::from_u128;
+    let hand_at = |f: u64| at((f as f64 * 0.05).sin() * 2.0, 0.1, -3.0);
+    // Eleven balls that never do anything, and one of each kind.
+    let shows = Shows::Picture { file: BlobRef(Hash([5; 32])), both_sides: false };
+    let card = Arc::new(Face { shows, size: [1.0, 0.5], lift: 0.0, take: None, by: me });
+    let world = |f: u64| {
+        let mut all: Vec<ViewObject> =
+            (20..31).map(|n| ball(n, at(n as f64 * 0.3 - 7.5, 0.0, -3.0), [0.0; 3])).collect();
+        let light = Light { kind: LightKind::Point, color: [1.0; 3], intensity: 1.0, range: 5.0 };
+        all[1].light = Some(light);
+        all[2].face = Some(card.clone());
+        // The faller's twin, never seen: a light only, that goes out at 130.
+        let mut lamp = ball(5, at(0.0, 3.0, -3.0), [0.0; 3]);
+        (lamp.shape, lamp.light) = (None, (f < 130).then_some(light));
+        all.push(lamp);
+        let mut hand = ball(10, hand_at(f), [0.0; 3]);
+        (hand.radius, hand.hand_of, hand.flags) = (0.09, Some((me, Hand::Right)), ViewFlags::OWN_HAND);
+        all.push(hand);
+        // Falls to frame 40, lies, and is corrected in its sleep at 90.
+        let mut faller =
+            ball(1, at(0.0, (40 - f.min(40)) as f64 * 0.05, -4.0), [0.0, if f < 40 { -3.0 } else { 0.0 }, 0.0]);
+        if f >= 90 {
+            faller.pos = at(0.4, 0.0, -4.0);
+        }
+        if f == 90 || f == 20 {
+            faller.flags = ViewFlags::CORRECTED;
+        }
+        all.push(faller);
+        // Held from 30 to 60, let go; held from 100 to 120, lost.
+        let mut held = ball(2, at(1.0, 0.5, -3.0), [0.0; 3]);
+        if (30..60).contains(&f) || (100..120).contains(&f) {
+            held.pos = hand_at(f).checked_add(Offset([0.0, 0.15, 0.0])).unwrap();
+            held.held_by = Some(Holder { member: me, hand: id(10) });
+            held.flags = ViewFlags::HELD_LOCAL;
+        } else if f == 60 {
+            held.flags = ViewFlags::RELEASED_LOCAL;
+        } else if f == 120 {
+            held.flags = ViewFlags::CORRECTED;
+        }
+        all.push(held);
+        // Comes at 50, goes at 70, and is there again from 75 on, elsewhere.
+        if (50..70).contains(&f) || f >= 75 {
+            all.push(ball(3, at(if f < 75 { -1.0 } else { 2.5 }, 0.0, -3.5), [0.0; 3]));
+        }
+        // Rolls on for good.
+        all.push(ball(4, at(f as f64 * 0.01, 0.0, -5.0), [0.6, 0.0, 0.0]));
+        let mut v = (*view(f, frame_time(f, 60), all)).clone();
+        v.counters.deepest_rollback = if matches!(f, 20 | 90 | 120) { 40 } else { 0 };
+        if f == 120 {
+            let key = EffectKey {
+                frame: Frame(f),
+                cause: EffectCause::Physics,
+                object: id(2),
+                kind: EffectKind::GrabLost,
+                ordinal: 0,
+            };
+            v.effects.push(Effect {
+                key,
+                at: Pos::ORIGIN,
+                own: true,
+                resimulated: false,
+                trigger_arrived: None,
+                data: Default::default(),
+            });
+        }
+        Arc::new(v)
+    };
+    let vols = volumes();
+    let ms = Duration::from_millis;
+    for rule in [
+        DrawnTime::Extrapolate { l_max: ms(80) },
+        DrawnTime::present(60),
+        DrawnTime::shown(Duration::ZERO, 60),
+        DrawnTime::shown(ms(30), 60),
+        DrawnTime::InterpolateLate { d_render: ms(50) },
+    ] {
+        let settings = DisplaySettings { drawn_time: rule, ..Default::default() };
+        let (mut resting, mut whole) = (DisplayLayer::new(settings), DisplayLayer::new(settings));
+        whole.let_none_rest();
+        let (mut keeper, mut kept_most) = (SceneKeeper::default(), 0);
+        let mut own = Arc::new(OwnLooks::new());
+        let mut taken: Option<Arc<FrameView>> = None;
+        let mut fewest = usize::MAX;
+        for k in 0..400u64 {
+            let t = HostTime((k as i64 * NS) / 144);
+            let newest = (t.0 * 60 / NS) as u64;
+            let from = taken.as_ref().map_or(0, |v| v.frame.0 + 1);
+            // Three views are lost, once while things move and once while they lie.
+            let from = if from == 35 || from == 88 { newest.max(from + 3) } else { from };
+            if from <= newest {
+                let views: Vec<_> = (from..=newest).map(&world).collect();
+                for l in [&mut resting, &mut whole] {
+                    if taken.as_ref().is_some_and(|v| v.frame.0 + 1 != from) {
+                        l.gap();
+                    }
+                    views[..views.len() - 1].iter().for_each(|v| l.take(v, t, &vols));
+                }
+                taken = views.last().cloned();
+            }
+            let Some(v) = &taken else { continue };
+            let hands = [
+                None,
+                Some(DisplayHand {
+                    pose: RigPose { position: [(k as f32 * 0.02).sin(), 0.1, -3.0], orientation: [0.0, 0.0, 0.0, 1.0] },
+                    joints: None,
+                    grip: None,
+                }),
+            ];
+            let local = LocalPresentation { display_time: t, hands };
+            let input = || FrameInput { view: v, display_time: t, volumes: &vols, local: &local };
+            let (a, b) = (resting.frame(input()), whole.frame(input()));
+            assert_eq!(b.objects.len(), v.objects.len());
+            fewest = fewest.min(a.objects.len());
+            for (x, y) in a.all(v).iter().zip(&b.objects) {
+                let gap = |p: WorldPose, q: WorldPose| offset_vec(p.pos - q.pos).length() + (p.rot - q.rot).length();
+                assert!(
+                    x.id == y.id && gap(x.pose, y.pose) < 1e-9 && gap(x.target, y.target) < 1e-9 && x.cue == y.cue,
+                    "{rule:?}, view {:?}, picture {k}: {x:?} for {y:?}",
+                    v.frame
+                );
+            }
+            if k == 100 || k == 200 {
+                let look = OwnLook { base_color: (k == 100).then_some([1.0, 0.0, 0.0, 1.0]), ..Default::default() };
+                own = Arc::new([(id(23), look)].into());
+            }
+            let up = Placement {
+                space: Space::Own,
+                offset: [0.0, 1.0, 0.0],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+                scale: [2.0; 3],
+            };
+            let placed = Placements {
+                placed: (150..250).contains(&k).then_some((id(24), up)).into_iter().collect(),
+                under: Default::default(),
+            };
+            let picture = keeper.picture(v, &a, &own, &placed);
+            kept_most = kept_most.max(picture.kept.len());
+            assert!(picture.kept.iter().all(|(id, _)| *id != ObjectId::from_u128(10)), "never a hand");
+            let fresh = Scene::displayed_to(v, &b, &own, &placed);
+            let sorted = |s: Scene| {
+                let mut s = s.flat();
+                s.items.sort_by_key(|i| i.id);
+                s
+            };
+            let (s, fresh) = (sorted(picture), sorted(fresh));
+            assert_eq!((s.items.len(), s.front.len()), (fresh.items.len(), fresh.front.len()), "picture {k}");
+            for (x, y) in s.items.iter().chain(&s.front).zip(fresh.items.iter().chain(&fresh.front)) {
+                let y = DrawItem { pose: x.pose, ..y.clone() };
+                assert_eq!(*x, y, "{rule:?}, picture {k}");
+            }
+            let at_of = |s: &Scene| -> Vec<Pos> {
+                let drawn = s.items.iter().chain(&s.front).map(|i| i.pose.pos);
+                drawn.chain(s.lights.iter().map(|l| l.pose.pos)).chain(s.faces.iter().map(|f| f.pose.pos)).collect()
+            };
+            let (x, y) = (at_of(&s), at_of(&fresh));
+            assert_eq!(x.len(), y.len(), "picture {k}");
+            assert!(x.iter().zip(&y).all(|(x, y)| dist(*x, *y) < 1e-9), "{rule:?}, picture {k}");
+            assert_eq!(
+                s.lights.iter().map(|l| l.light).collect::<Vec<_>>(),
+                fresh.lights.iter().map(|l| l.light).collect::<Vec<_>>()
+            );
+        }
+        assert!(kept_most >= 12, "what rests is kept: {kept_most}");
+        // What is seen is sampled only where something isn't at rest.
+        let seen = |c: DisplayCounters| DisplayCounters { visible_samples: 0, ..c };
+        assert_eq!(seen(resting.counters()), seen(whole.counters()), "{rule:?}");
+        assert!(resting.counters().corrections > 0 && resting.counters().hold_ends > 0, "{:?}", resting.counters());
+        assert!(fewest <= 4, "at rest all but the hand, the rolling ball and what just changed: {fewest}");
+    }
+}
+
+/// One ball rolls past others that lie still: a view's arrival, its picture and a search for what the mouse points at go
+/// over as many blocks of the view's tree, and over as many objects, in a world of ten thousand as in one of three
+/// hundred.
+#[test]
+fn a_picture_costs_the_same_in_a_world_of_any_size() {
+    use pe_render::desktop_hand::Targets;
+    let count = |balls: u128| {
+        // Ids as the engine's are: spread over all the bits.
+        let spread = |n: u128| ObjectId::from_u128(n.wrapping_mul(0x9E37_79B9_7F4A_7C15_F39C_C060_5CED_C835));
+        let mut objects: pe_seams::ViewObjects = (1..=balls)
+            .map(|n| ViewObject { id: spread(n), ..ball(1, at((n % 100) as f64, -9.0, (n / 100) as f64), [0.0; 3]) })
+            .collect();
+        let vols = volumes();
+        let mut layer = DisplayLayer::new(DisplaySettings {
+            drawn_time: DrawnTime::shown(Duration::ZERO, 60),
+            ..Default::default()
+        });
+        let (mut keeper, mut targets) = (SceneKeeper::default(), Targets::default());
+        let (own, placed) = (Arc::new(OwnLooks::new()), Placements::default());
+        let (mut most, mut unrested, mut hit) = (0, 0, 0);
+        for f in 0..40u64 {
+            objects.put(ViewObject { id: spread(0), ..ball(1, at(f as f64 * 0.01, 0.0, -5.0), [0.6, 0.0, 0.0]) });
+            let v = Arc::new(FrameView { objects: objects.clone(), ..(*view(f, frame_time(f, 60), vec![])).clone() });
+            let from = pe_seams::idmap::visits();
+            let local = LocalPresentation { display_time: frame_time(f, 60), hands: [None, None] };
+            let out =
+                layer.frame(FrameInput { view: &v, display_time: local.display_time, volumes: &vols, local: &local });
+            let picture = keeper.picture(&v, &out, &own, &placed);
+            targets.drawn(&v, &out);
+            hit = targets.ahead(Pos::ORIGIN, DVec3::NEG_Z).len();
+            if f >= 10 {
+                most = most.max(pe_seams::idmap::visits() - from);
+                unrested = unrested.max(out.objects.len());
+            }
+            assert_eq!((picture.kept.len(), picture.items.len()), (balls as usize + 1, 0));
+        }
+        println!("{balls} balls: {most} blocks, {unrested} not at rest, {hit} ahead");
+        (most, unrested, hit)
+    };
+    let (few, many) = (count(300), count(10_000));
+    assert_eq!((few.1, many.1), (1, 1), "the rolling ball alone");
+    assert_eq!((few.2, many.2), (1, 1));
+    // The tree is a few levels deeper.
+    assert!(few.0 > 0 && many.0 <= few.0 + 40, "{} blocks for 300 balls, {} for 10,000", few.0, many.0);
+}
+
+/// A change the kept picture missed is found by looking round and counted once. The next picture is drawn anew, and
+/// after a second one every picture is.
+#[test]
+fn a_change_the_kept_picture_missed_is_found_by_looking_round() {
+    let balls: Vec<ViewObject> = (1..=200).map(|n| ball(n, at(n as f64, 0.0, -5.0), [0.0; 3])).collect();
+    let mut layer = DisplayLayer::new(DisplaySettings::default());
+    let vols = volumes();
+    // Until all are at rest: what isn't is drawn anew in every picture, so nothing of it could stay wrong.
+    let (v, out) = (0..40)
+        .map(|f| {
+            let v = view(f, frame_time(f, 60), balls.clone());
+            let local = LocalPresentation { display_time: frame_time(f, 60), hands: [None, None] };
+            let input = FrameInput { view: &v, display_time: local.display_time, volumes: &vols, local: &local };
+            let out = layer.frame(input);
+            (v, out)
+        })
+        .last()
+        .unwrap();
+    assert!(out.objects.is_empty(), "{} not at rest", out.objects.len());
+    let (own, placed) = (Arc::new(OwnLooks::new()), Placements::default());
+    let right = SceneKeeper::default().picture(&v, &out, &own, &placed);
+    assert_eq!(right.kept.len(), 200);
+    for gone in [false, true] {
+        let mut keeper = SceneKeeper::default();
+        let picture = |k: &mut SceneKeeper| k.picture(&v, &out, &own, &placed).kept.iter().eq(&right.kept);
+        // One round is at most the objects by four a picture.
+        assert!((0..60).all(|_| picture(&mut keeper)));
+        assert!(keeper.missed == 0 && keeper.compared >= 200, "{}, {}", keeper.missed, keeper.compared);
+        let find = |k: &mut SceneKeeper, missed: u64| {
+            assert!((0..50).any(|_| {
+                picture(k);
+                k.missed == missed
+            }));
+        };
+        // What left one wrong may have left others: once one is found, the next picture has the other right too.
+        keeper.spoil(ObjectId::from_u128(150), gone);
+        keeper.spoil(ObjectId::from_u128(170), !gone);
+        find(&mut keeper, 1);
+        assert!(!keeper.off());
+        assert!(keeper.picture(&v, &out, &own, &placed).kept.iter().eq(&right.kept), "gone: {gone}");
+        assert_eq!(keeper.missed, 1, "nobody had to find the other");
+        // Found wrong again after that, nothing is kept any more, and what is drawn stays right.
+        keeper.spoil(ObjectId::from_u128(190), gone);
+        find(&mut keeper, 2);
+        assert!(keeper.off());
+        keeper.spoil(ObjectId::from_u128(150), gone);
+        for _ in 0..3 {
+            assert!(keeper.picture(&v, &out, &own, &placed).kept.iter().eq(&right.kept), "gone: {gone}");
+        }
+        assert_eq!(keeper.missed, 2);
+    }
 }

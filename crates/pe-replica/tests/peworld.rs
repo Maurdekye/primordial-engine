@@ -5335,11 +5335,10 @@ fn resting_boxes_fall_asleep_alone_and_under_steady_rollbacks() {
 // ---- a view keeps what didn't change (replica.md 7) ----------------------------------------------------------------
 
 /// `world` stepped a frame at a time to `to` by a replica that keeps its views' lists and by one that builds every object
-/// each time, with each entry given to both at its frame (its stamp, or later): their views are equal throughout. A
-/// reader holds the newest `holds`: with [`AS_DRAWN`] every list taken again is several publications old, and with
-/// [`ALL`] none comes free, so each is a copy of the last one. `at` runs after each frame, on both.
+/// each time, with each entry given to both at its frame (its stamp, or later): their views are equal throughout, and
+/// comparing a kept one with an earlier one finds the objects that differ, no more and no fewer. `at` runs after each
+/// frame, on both.
 fn kept_as_whole(
-    holds: usize,
     world: impl Fn() -> World,
     entries: Vec<(u64, SignedEntry)>,
     to: u64,
@@ -5354,7 +5353,7 @@ fn kept_as_whole(
     };
     let (mut kept, mut whole) = (new(true), new(false));
     let (mut a, mut b) = (Source::default(), Source::default());
-    let mut reader = std::collections::VecDeque::new();
+    let mut held = std::collections::VecDeque::from([kept.view()]);
     let mut edits = BTreeMap::new();
     for f in 1..=to {
         for (_, e) in entries.iter().filter(|(arrives, _)| *arrives == f - 1) {
@@ -5370,9 +5369,16 @@ fn kept_as_whole(
         }
         assert_eq!(x.objects.len(), y.objects.len(), "at frame {f}");
         edits.extend(x.changes.iter().filter(|c| c.class == Class::Edit).map(|c| (c.entry, c.outcome.clone())));
-        reader.push_back(x);
-        if reader.len() > holds {
-            reader.pop_front();
+        for was in [held.front(), held.back()].into_iter().flatten() {
+            let mut found = Vec::new();
+            x.objects.diff(&was.objects, |d| found.push(d.id));
+            let ids: std::collections::BTreeSet<_> = x.objects.iter().chain(&was.objects).map(|o| o.id).collect();
+            let differ: Vec<_> = ids.into_iter().filter(|id| x.object(*id) != was.object(*id)).collect();
+            assert_eq!(found, differ, "frame {f} against {:?}", was.frame);
+        }
+        held.push_back(x);
+        if held.len() > 8 {
+            held.pop_front();
         }
         at(f, &kept);
         at(f, &whole);
@@ -5380,20 +5386,16 @@ fn kept_as_whole(
     assert!(edits.values().all(|o| matches!(o, Outcome::Applied { .. })), "every edit did what it says: {edits:?}");
     assert_eq!((kept.faults(), whole.faults()), (0, 0));
     assert_eq!(whole.whole_views(), to + 1, "a view at the start and one a frame, each built whole");
+    assert_eq!(kept.view().counters.missed, 0, "the rolling check finds nothing where nothing was missed");
     kept
 }
-
-/// As many views as pe-render holds.
-const AS_DRAWN: usize = 8;
-const ALL: usize = usize::MAX;
 
 /// Entries that arrive in time.
 fn in_time(entries: Vec<SignedEntry>) -> Vec<(u64, SignedEntry)> {
     entries.into_iter().map(|e| (e.entry.stamp.0.saturating_sub(1), e)).collect()
 }
 
-/// A box falls on its edge, tumbles and sleeps while older lists are taken again, so its rest has to reach lists from
-/// when it still moved. Before that a late ball lands on another and marks it corrected, in one view.
+/// A box falls on its edge, tumbles and sleeps. Before that a late ball lands on another and marks it corrected, in one view.
 #[test]
 fn a_kept_view_shows_a_fall_a_rest_and_a_correction() {
     let world = || {
@@ -5409,7 +5411,7 @@ fn a_kept_view_shows_a_fall_a_rest_and_a_correction() {
     entries[1].0 = 60;
     let mut boxes = Vec::new();
     let (mut corrected, mut stopped) = (0, 0);
-    let r = kept_as_whole(AS_DRAWN, world, entries, 600, |_, r| {
+    let r = kept_as_whole(world, entries, 600, |_, r| {
         let v = r.view();
         corrected += usize::from(v.objects.iter().any(|o| o.flags.contains(pe_seams::ViewFlags::CORRECTED)));
         // Two replicas a frame: twenty back is this one's view ten frames ago.
@@ -5430,7 +5432,6 @@ fn a_kept_view_shows_a_hold_its_wall_and_its_end() {
     let mut seen = std::collections::BTreeSet::new();
     let (entries, _, _) = pinned(1.0, false);
     let r = kept_as_whole(
-        AS_DRAWN,
         || pinned(1.0, false).1,
         in_time(entries),
         400,
@@ -5443,6 +5444,59 @@ fn a_kept_view_shows_a_hold_its_wall_and_its_end() {
     use pe_seams::ViewFlags as F;
     assert!(has(F::HELD_LOCAL) && has(F::HELD_AWAY) && has(F::HELD_BLOCKED), "{seen:?}");
     assert!(seen.len() > 1 && r.whole_views() == 1, "{seen:?}, {}", r.whole_views());
+}
+
+/// An object that changed without anything saying so is right again within a round of the check and is counted once, and
+/// nothing is counted in a run without one. So is one the view lacks. The next view is built anew, and after a second one
+/// every view is.
+#[test]
+fn a_change_the_kept_view_missed_is_found_by_looking_round() {
+    let world = || {
+        let mut w = genesis();
+        for n in 0..200 {
+            w.create(oid(1_000 + n), None, keys().key(0), GENESIS).expect("an object");
+            w.insert(oid(1_000 + n), Transform::at(pos(n as f64, 5.0, 9.0))).expect("its place");
+            w.insert(oid(1_000 + n), cuboid([0.1; 3])).expect("its shape");
+        }
+        w
+    };
+    for gone in [false, true] {
+        let mut config = config();
+        config.check_kept_view = false;
+        let mut r = ReplicaImpl::new(PeWorld::new(world(), DomainId(0)), config).expect("a replica");
+        let mut none = Source::default();
+        let mut on = |r: &mut ReplicaImpl<PeWorld>| {
+            let next = Frame(r.view().frame.0 + 1);
+            r.advance(next, &mut none);
+            r.view()
+        };
+        // One round is at most the view's objects by four a frame.
+        let round = r.view().objects.len() / 4 + 1;
+        (0..round).for_each(|_| drop(on(&mut r)));
+        let right = r.view();
+        assert_eq!((right.counters.missed, right.counters.kept_off), (0, false));
+        assert!(right.counters.compared >= 200, "{:?}", right.counters);
+        let wrong = |v: &pe_seams::FrameView| {
+            [1_150, 1_170, 1_190].into_iter().filter(|n| v.object(oid(*n)) != right.object(oid(*n))).count()
+        };
+        // What left one wrong may have left others: once one is found, the next view has the other right too.
+        r.spoil_view(oid(1_150), gone);
+        r.spoil_view(oid(1_170), !gone);
+        assert_eq!(wrong(&r.view()), 2);
+        assert!((0..round).any(|_| on(&mut r).counters.missed == 1), "gone: {gone}");
+        assert_eq!((wrong(&r.view()), r.view().counters.kept_off, r.whole_views()), (1, false, 1));
+        let v = on(&mut r);
+        assert_eq!((wrong(&v), v.counters.missed, r.whole_views()), (0, 1, 2), "nobody had to find the other");
+        // Found wrong again after that, nothing is kept any more, and what is shown stays right.
+        r.spoil_view(oid(1_190), gone);
+        assert!((0..round).any(|_| on(&mut r).counters.missed == 2), "gone: {gone}");
+        assert!(wrong(&r.view()) == 0 && r.view().counters.kept_off && r.whole_views() == 2);
+        r.spoil_view(oid(1_150), gone);
+        for k in 1..=3 {
+            let v = on(&mut r);
+            assert_eq!((wrong(&v), v.counters.missed, r.whole_views()), (0, 2, 2 + k), "gone: {gone}");
+        }
+    }
 }
 
 const GROUP: u128 = 70;
@@ -5490,16 +5544,6 @@ const LATE_NAME: &[u8] = b"song.ogg";
 /// and removed; a song playing on; a name whose bytes come late. And objects that come and go in the middle.
 #[test]
 fn a_kept_view_shows_what_changes_above_an_object_and_beside_its_rows() {
-    changes_above_and_beside(AS_DRAWN);
-}
-
-/// The same with no older list to take: what the last list lacks, no catching up brings.
-#[test]
-fn a_kept_view_shows_them_from_a_copy_of_the_last_list_too() {
-    changes_above_and_beside(ALL);
-}
-
-fn changes_above_and_beside(holds: usize) {
     let keys = keys();
     let mut b = EntryBuilder::new(&keys, 0);
     let on = |id: u128| Target::Existing(oid(id));
@@ -5528,7 +5572,7 @@ fn changes_above_and_beside(holds: usize) {
     let mut entries = in_time(entries);
     entries.last_mut().expect("entries").0 = 190;
     let mut seen = Vec::new();
-    let r = kept_as_whole(holds, with_a_group, entries, 220, |f, r| {
+    let r = kept_as_whole(with_a_group, entries, 220, |f, r| {
         let v = r.view();
         let name = |face: &pe_seams::Face| match &face.shows {
             pe_seams::Shows::Card { name, .. } => name.to_string(),
@@ -5581,7 +5625,7 @@ fn views_of_many_objects_are_built_whole_only_while_most_of_them_move() {
     let up = Op::SetRow { id: Target::Existing(oid(1150)), row: row(Transform::at(pos(0.0, 2.0, 0.5))) };
     let throw = b.next(Class::Edit, Frame(400), Bytes::from(tx(vec![up]).encode()));
     let mut wholes = Vec::new();
-    let r = kept_as_whole(AS_DRAWN, world, in_time(vec![throw]), 600, |_, r| wholes.push(r.whole_views()));
+    let r = kept_as_whole(world, in_time(vec![throw]), 600, |_, r| wholes.push(r.whole_views()));
     // The kept one's, a frame each.
     let of: Vec<u64> = wholes.into_iter().step_by(2).collect();
     assert!(of[9] >= 9, "all fall: {}", of[9]);

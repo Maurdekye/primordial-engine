@@ -238,7 +238,7 @@ mod tests {
                 rotation: [0.0, s, 0.0, c],
                 scale: 1.0,
             },
-            objects: vec![],
+            objects: Default::default(),
             effects: vec![],
             retracted: vec![],
             counters: ViewCounters::default(),

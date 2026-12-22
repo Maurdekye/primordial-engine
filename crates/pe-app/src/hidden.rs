@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 use pe_seams::view::{FrameView, SoundGenerator, ViewFlags, ViewObject};
-use pe_seams::{MemberKey, Sound};
+use pe_seams::{MemberKey, Sound, ViewHas};
 
 use crate::settings::{SetError, SettingValue, Settings, hidden_key, hidden_member};
 
@@ -53,7 +53,12 @@ impl Hidden {
 /// The other people whose pictures, sounds or files are in `view`, here or not, in key order.
 pub fn media_of(view: &FrameView) -> Vec<MemberKey> {
     let own = |o: &ViewObject| o.hand_of.filter(|_| o.flags.contains(ViewFlags::OWN_HAND)).map(|h| h.0);
-    let me = view.heads.iter().find(|h| h.own).map(|h| h.member).or_else(|| view.objects.iter().find_map(own));
+    let me = view
+        .heads
+        .iter()
+        .find(|h| h.own)
+        .map(|h| h.member)
+        .or_else(|| view.objects.having(ViewHas::HAND).into_iter().find_map(own));
     let of = |o: &ViewObject| {
         let sound = match o.sound.as_ref().map(|s| &s.generator) {
             Some(SoundGenerator::Clips(c)) => Some(c.by),
@@ -61,7 +66,8 @@ pub fn media_of(view: &FrameView) -> Vec<MemberKey> {
         };
         o.face.as_ref().map(|f| f.by).or(sound)
     };
-    let people: BTreeSet<MemberKey> = view.objects.iter().filter_map(of).filter(|k| Some(*k) != me).collect();
+    let media = view.objects.having(ViewHas::FACE | ViewHas::SOUND);
+    let people: BTreeSet<MemberKey> = media.into_iter().filter_map(of).filter(|k| Some(*k) != me).collect();
     people.into_iter().collect()
 }
 

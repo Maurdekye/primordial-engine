@@ -16,7 +16,7 @@ use crate::pose::WorldPose;
 /// How much face texture one frame uploads, bytes [I]: a 2048 x 2048 picture takes six frames.
 pub const UPLOAD_PER_FRAME: usize = 4 << 20;
 /// How far a face stands off its object's surface, metres, so the two never flicker through each other.
-const STAND_OFF: f64 = 0.0005;
+pub(crate) const STAND_OFF: f64 = 0.0005;
 /// The frames an image is kept after it was last drawn, as a mesh blob's.
 const KEEP_FRAMES: u64 = 900;
 

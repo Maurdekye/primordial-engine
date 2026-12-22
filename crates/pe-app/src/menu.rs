@@ -390,7 +390,8 @@ fn seen_in(view: &pe_seams::view::FrameView) -> Vec<(pe_seams::MemberKey, pe_sea
     let heads = view.heads.iter().filter(|h| !h.own).map(|h| (h.member, h.pos));
     let hands = view
         .objects
-        .iter()
+        .having(pe_seams::ViewHas::HAND)
+        .into_iter()
         .filter(|o| !o.flags.contains(pe_seams::ViewFlags::OWN_HAND))
         .filter_map(|o| o.hand_of.map(|(m, _)| (m, o.pos)));
     heads.chain(hands).collect()
@@ -403,7 +404,8 @@ fn others_in(view: &pe_seams::view::FrameView) -> Vec<pe_seams::MemberKey> {
     let heads = view.heads.iter().filter(|h| !h.own).map(|h| h.member);
     let hands = view
         .objects
-        .iter()
+        .having(pe_seams::ViewHas::HAND)
+        .into_iter()
         .filter(|o| !o.flags.contains(pe_seams::ViewFlags::OWN_HAND))
         .filter_map(|o| o.hand_of.map(|(m, _)| m));
     let mut others: Vec<_> = heads.chain(hands).collect();
@@ -2810,7 +2812,7 @@ mod tests {
             away: false,
         };
         let mut v = pe_seams::view::FrameView {
-            objects: vec![hand(1, me, true), hand(2, b, false), hand(3, b, false)],
+            objects: vec![hand(1, me, true), hand(2, b, false), hand(3, b, false)].into(),
             ..bare_view()
         };
         assert_eq!(others_in(&v), vec![b], "no bodies: the other player's hands name them, once");
@@ -2854,7 +2856,7 @@ mod tests {
             final_frame: None,
             health: pe_seams::Health::Agreed,
             local_rig: RigTransform { pos: Pos::ORIGIN, rotation: [0.0, 0.0, 0.0, 1.0], scale: 1.0 },
-            objects: vec![],
+            objects: Default::default(),
             effects: vec![],
             retracted: vec![],
             counters: pe_seams::ViewCounters::default(),
@@ -2960,7 +2962,8 @@ mod tests {
             objects: vec![
                 hand_object(1, ghost, false, place(4.0, 0.6)),
                 hand_object(2, drifter, false, place(-4.0, 0.0)),
-            ],
+            ]
+            .into(),
             ..bare_view()
         };
         let with = UiInput { view: Some(Arc::new(view)), ..input(None, 0, false, false) };

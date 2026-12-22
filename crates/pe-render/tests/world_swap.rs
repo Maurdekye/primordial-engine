@@ -59,7 +59,7 @@ fn view(frame: u64, epoch: HostTime, objects: Vec<ViewObject>, effects: Vec<Effe
         final_frame: None,
         health: pe_seams::Health::Agreed,
         local_rig: RigTransform { pos: Pos::ORIGIN, rotation: [0.0, 0.0, 0.0, 1.0], scale: 1.0 },
-        objects,
+        objects: objects.into(),
         effects,
         retracted: vec![],
         counters: ViewCounters::default(),
@@ -95,12 +95,15 @@ fn camera() -> Camera {
     Camera::placed(WorldPose { pos: Pos::ORIGIN, rot: DQuat::IDENTITY }, Fov::symmetric(1.2, 1.6), DepthRange::DESKTOP)
 }
 
-/// One display frame at `t`, as the VR sink and the window run it: the slot's batch, the drawn rig, then the frame.
+/// One display frame at `t`, as the VR sink and the window run it: the slot's batch, the drawn rig, then the frame. With
+/// every object of its view in it, those at rest too.
 fn display(p: &mut Presenter, slot: &FrameSlot, t: HostTime) -> PresentedFrame {
     let batch = slot.take();
     let local = LocalPresentation { display_time: t, hands: [None, None] };
     p.drawn_rig(&batch, t, None);
-    p.frame_batch(&batch, &local, &[camera()]).expect("a view has been published")
+    let mut out = p.frame_batch(&batch, &local, &[camera()]).expect("a view has been published");
+    out.display.objects = out.display.all(p.display().newest().expect("the view drawn"));
+    out
 }
 
 fn dist(a: Pos, b: Pos) -> f64 {

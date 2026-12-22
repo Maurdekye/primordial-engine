@@ -507,7 +507,12 @@ impl Notices {
         };
         Some(match reason {
             Reason::Held { by } => {
-                let in_view = *by == self.local || view.objects.iter().any(|o| o.hand_of.is_some_and(|h| h.0 == *by));
+                let in_view = *by == self.local
+                    || view
+                        .objects
+                        .having(pe_seams::ViewHas::HAND)
+                        .iter()
+                        .any(|o| o.hand_of.is_some_and(|h| h.0 == *by));
                 if in_view && !self.settings.lost_grabs {
                     return None;
                 }
@@ -849,7 +854,7 @@ mod tests {
             final_frame: final_frame.map(Frame),
             health: pe_seams::Health::Agreed,
             local_rig: RigTransform { pos: Pos::ORIGIN, rotation: [0.0, 0.0, 0.0, 1.0], scale: 1.0 },
-            objects: vec![],
+            objects: Default::default(),
             effects: vec![],
             retracted: vec![],
             counters: ViewCounters::default(),
@@ -865,7 +870,7 @@ mod tests {
 
     /// A view that also shows `member`'s right hand.
     fn with_hand_of(mut v: FrameView, member: MemberKey) -> FrameView {
-        v.objects.push(ViewObject {
+        v.objects.put(ViewObject {
             id: ObjectId::from_u128(77),
             class: ObjectClass::World,
             pos: Pos::ORIGIN,

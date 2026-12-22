@@ -29,6 +29,7 @@ use crate::entry::{Class, DomainId};
 use crate::ids::{EntryRef, Frame, Hash, MemberKey, ObjectId, Pos};
 use crate::replica::{Outcome, Version};
 use crate::time::HostTime;
+use crate::view_objects::ViewObjects;
 
 // ---- hands, from pe-xr and the desktop hand ------------------------------------------------------------------------
 
@@ -512,6 +513,13 @@ pub struct ViewCounters {
     /// than the author first simulated it: a correction that hit a body this member had just acted on (replica.md
     /// 3.4; S5 v1.10). Counted as each frame goes final.
     pub interactions_corrected: u32,
+    /// Objects the replica's rolling check found otherwise than the last view had them, though nothing told it they had
+    /// changed (replica.md 7; S5 v1.19). The view that counts one has it right. Each is a bug to report.
+    pub missed: u32,
+    /// The objects that check has compared: at 0 it never ran, and `missed` says nothing.
+    pub compared: u64,
+    /// It found objects wrong a second time, so every object is built anew for each view from here on.
+    pub kept_off: bool,
 }
 
 /// An entry stepped, with its outcome: the change record beside S5 (api.md 9.1), for WorldApi's `apply`, `watch` and
@@ -768,7 +776,9 @@ pub struct FrameView {
     /// Sorted by id. Every object with something to draw, and (S5 v1.16) every other placed object but a player's
     /// body root as a marker-only entry: no shape, light or hand, radius 0, for pe-render's debug markers and the
     /// inspector (render.md 6). Whatever draws, collides or hovers reads `shape`, so those entries change none of it.
-    pub objects: Vec<ViewObject>,
+    /// Held so that views share what didn't change: a reader compares two of them ([`ViewObjects::diff`]) or asks for
+    /// a kind ([`ViewObjects::having`]) rather than go over them all (S5 v1.19).
+    pub objects: ViewObjects,
     pub effects: Vec<Effect>,
     /// Keys of effects a replay removed: a sustained effect stops, faded.
     pub retracted: Vec<EffectKey>,
@@ -817,9 +827,9 @@ pub struct FrameView {
 }
 
 impl FrameView {
-    /// An object by id (the objects are sorted by id).
+    /// An object by id.
     pub fn object(&self, id: ObjectId) -> Option<&ViewObject> {
-        self.objects.binary_search_by(|o| o.id.cmp(&id)).ok().map(|i| &self.objects[i])
+        self.objects.get(id)
     }
 }
 

@@ -1350,7 +1350,7 @@ mod tests {
                     return false;
                 };
                 self.drawn_any = true;
-                self.last = Some((self.presenter.world(), out.display.objects.len(), view.objects.len()));
+                self.last = Some((self.presenter.world(), out.display.all(&view).len(), view.objects.len()));
                 true
             }
             fn world(&self) -> u64 {

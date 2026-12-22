@@ -135,8 +135,8 @@ fn main() {
     index.radius = 0.09;
     index.held_by = Some(Holder { member: me, hand: hand_id });
     index.flags = ViewFlags::HELD_LOCAL;
-    view.objects.extend([hand, index]);
-    view.objects.sort_by_key(|o| o.id);
+    view.objects.put(hand);
+    view.objects.put(index);
     let view = Arc::new(view);
 
     let mut types = pe_app::index::Types::default();

@@ -534,6 +534,10 @@ pub struct SimStats {
     /// The deepest rollback of the run, in frames: the most any published view's `counters.deepest_rollback` read
     /// (the plan's "measured and reported": the deepest rollback).
     pub deepest_rollback: u64,
+    /// Objects the view had kept wrong, found by its rolling check (`ViewCounters::missed`). Each is a bug to report.
+    pub view_missed: u64,
+    /// The objects that check compared: at 0 it never ran, and `view_missed` says nothing.
+    pub view_compared: u64,
     /// The finality lag at the end of each tick once a cut is final: the clock's present frame minus the final cut's
     /// frame.
     /// About how long an action taken now takes to become final (the plan's "how long before an action is final").
@@ -716,13 +720,11 @@ fn grab_fate(outcome: &Outcome) -> Option<String> {
     }
 }
 
-/// `view` with each of `objects` (sorted) marked `RELEASED_LOCAL`.
+/// `view` with each of `objects` marked `RELEASED_LOCAL`.
 fn released_local(view: &FrameView, objects: &[ObjectId]) -> FrameView {
     let mut v = view.clone();
-    for o in &mut v.objects {
-        if objects.binary_search(&o.id).is_ok() {
-            o.flags = o.flags.with(ViewFlags::RELEASED_LOCAL);
-        }
+    for id in objects {
+        v.objects.edit(*id, |o| o.flags = o.flags.with(ViewFlags::RELEASED_LOCAL));
     }
     v
 }
@@ -790,9 +792,9 @@ fn health_only(view: &FrameView, health: Health) -> FrameView {
         counters: pe_seams::ViewCounters::default(),
         ..view.clone()
     };
-    for o in &mut v.objects {
-        o.flags = pe_seams::ViewFlags(o.flags.0 & !pe_seams::ViewFlags::CORRECTED.0);
-    }
+    let corrected = pe_seams::ViewFlags::CORRECTED;
+    v.objects
+        .edit_having(pe_seams::ViewHas::flag(corrected), |o| o.flags = pe_seams::ViewFlags(o.flags.0 & !corrected.0));
     v
 }
 
@@ -833,6 +835,9 @@ pub struct Sim {
     scripts: std::cell::RefCell<crate::scripts::ScriptWatch>,
     /// The replica's view behind `published`: `published` is a copy with the composed health while a split is open.
     source_view: Option<Arc<FrameView>>,
+    /// The replica's `ViewCounters::missed` and `compared` as last counted into [`SimStats`], whether that view was shown
+    /// or not.
+    view_looked: (u32, u64),
     /// Ticks into the current hold.
     hold: Option<u64>,
     stats: SimStats,
@@ -1826,6 +1831,7 @@ impl Sim {
             rig_before: None,
             scripts: Default::default(),
             source_view: None,
+            view_looked: (0, 0),
             hold: None,
             stats: SimStats::default(),
             local: None,
@@ -5995,6 +6001,24 @@ impl Sim {
         let same_view = self.source_view.as_ref().is_some_and(|v| Arc::ptr_eq(v, &view));
         // Its rollbacks since the view before it: the run's deepest (G9).
         self.stats.deepest_rollback = self.stats.deepest_rollback.max(view.counters.deepest_rollback);
+        // What its rolling check found since the last tick. A new replica counts from 0.
+        let c = view.counters;
+        let had = std::mem::replace(&mut self.view_looked, (c.missed, c.compared));
+        let had = if c.compared < had.1 { (0, 0) } else { had };
+        let missed = c.missed.saturating_sub(had.0);
+        self.stats.view_missed += u64::from(missed);
+        self.stats.view_compared += c.compared - had.1;
+        if missed > 0 {
+            eprintln!(
+                "the view had {missed} objects wrong before frame {}, a bug, please report it. {}",
+                view.frame.0,
+                if c.kept_off {
+                    "Keeping it is switched off for this session: large worlds will cost more"
+                } else {
+                    "It is built anew once"
+                }
+            );
+        }
         // A joiner's empty replica has nothing to show until its import ends (app.md 4).
         let showing = !self.importing();
         self.blobs.importing(!showing);
@@ -7662,9 +7686,7 @@ pub(crate) mod tests {
         let (mut s, slot) = in_the_ball_pit(clock.clone(), Budget::new(RATE));
         s.tick(clock.host_time_of(Frame(1))).expect("ticked");
         let mut v = (*slot.newest().expect("published")).clone();
-        for o in &mut v.objects {
-            o.flags = o.flags.with(ViewFlags::CORRECTED);
-        }
+        v.objects.edit_all(|o| o.flags = o.flags.with(ViewFlags::CORRECTED));
         let h = Health::Repairing { since: Frame(1) };
         let out = health_only(&v, h);
         assert_eq!(out.health, h);

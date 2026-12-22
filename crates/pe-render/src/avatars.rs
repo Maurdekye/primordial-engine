@@ -12,7 +12,7 @@
 use std::collections::BTreeMap;
 
 use glam::{DQuat, DVec3};
-use pe_seams::{FrameView, Hand, HostTime, MemberKey, ObjectId, Pos};
+use pe_seams::{FrameView, Hand, HostTime, MemberKey, ObjectId, Pos, ViewHas};
 
 use crate::avatar::AvatarAsset;
 use crate::display::DisplayFrame;
@@ -159,7 +159,7 @@ fn feet_of(
     member: MemberKey,
     drawn: &impl Fn(ObjectId) -> Option<WorldPose>,
 ) -> Option<(WorldPose, Pos, [f32; 3])> {
-    view.objects.iter().find_map(|o| {
+    view.objects.having(ViewHas::BODY).into_iter().find_map(|o| {
         let pe_seams::Shape::Capsule { radius, half_height } = o.shape? else { return None };
         if o.body_of != Some(member) || o.hand_of.is_some() {
             return None;
@@ -207,14 +207,7 @@ impl Avatars {
         let Some(rig) = &self.rig else { return };
         let fox = AvatarAsset::fox();
         let time = frame.t_draw.secs_since(HostTime::default());
-        let drawn = |id: ObjectId| -> Option<WorldPose> {
-            frame
-                .objects
-                .binary_search_by_key(&id, |d| d.id)
-                .ok()
-                .map(|i| frame.objects[i].pose)
-                .or_else(|| view.object(id).map(WorldPose::of))
-        };
+        let drawn = |id: ObjectId| -> Option<WorldPose> { frame.object(view, id).map(|d| d.pose) };
         let mut replaced: Vec<MemberKey> = Vec::new();
         let mut heads_drawn: Vec<WorldPose> = Vec::new();
         self.seen.clear();
@@ -257,7 +250,7 @@ impl Avatars {
             let mut hands = [None, None];
             let mut grips = [None, None];
             let mut bends = [None, None];
-            for o in &view.objects {
+            for o in view.objects.having(ViewHas::HAND) {
                 if let Some((m, hand)) = o.hand_of
                     && m == h.member
                     && let Some(p) = drawn(o.id)
@@ -272,7 +265,11 @@ impl Avatars {
                     let p = if h.own {
                         p
                     } else {
-                        let held = view.objects.iter().find(|x| x.held_by.as_ref().is_some_and(|b| b.hand == o.id));
+                        let held = view
+                            .objects
+                            .having(ViewHas::HELD)
+                            .into_iter()
+                            .find(|x| x.held_by.as_ref().is_some_and(|b| b.hand == o.id));
                         let in_hold = held.and_then(|x| {
                             let (at, now) = (WorldPose::of(x), drawn(x.id)?);
                             let turn = (now.rot * at.rot.inverse()).normalize();
@@ -466,7 +463,7 @@ mod tests {
             final_frame: None,
             health: pe_seams::Health::Agreed,
             local_rig: RigTransform { pos: Pos::ORIGIN, rotation: ID, scale: 1.0 },
-            objects,
+            objects: objects.into(),
             effects: vec![],
             retracted: vec![],
             counters: ViewCounters::default(),
@@ -526,7 +523,7 @@ mod tests {
         for o in [collider, lamp, bare_hand] {
             let pose = WorldPose::of(&o);
             frame.objects.push(DrawnObject { id: o.id, pose, target: pose, cue: None });
-            view.objects.push(o);
+            view.objects.put(o);
         }
         let ids = |s: &Scene| s.items.iter().chain(&s.front).map(|it| it.id).collect::<Vec<_>>();
         for scene in [Scene::simulated(&view), Scene::displayed(&view, &frame)] {
@@ -598,7 +595,7 @@ mod tests {
         let (own, other) = (MemberKey([1; 32]), MemberKey([2; 32]));
         let wrist_from_feet = |shift: [f64; 3]| {
             let (mut view, mut frame) = world(own, other);
-            view.objects.iter_mut().for_each(|o| o.held_by = None);
+            view.objects.edit_all(|o| o.held_by = None);
             let capsule = frame.objects.iter_mut().find(|d| d.id == ObjectId::from_u128(3)).unwrap();
             capsule.pose.pos = capsule.pose.pos.checked_add(Offset(shift)).unwrap();
             let mut scene = Scene::displayed(&view, &frame);
@@ -636,8 +633,7 @@ mod tests {
     /// Moves object `id` by `by`, in the view and as drawn.
     fn shift(view: &mut FrameView, frame: &mut DisplayFrame, id: u128, by: [f64; 3]) {
         let id = ObjectId::from_u128(id);
-        let o = view.objects.iter_mut().find(|o| o.id == id).unwrap();
-        o.pos = o.pos.checked_add(Offset(by)).unwrap();
+        view.objects.edit(id, |o| o.pos = o.pos.checked_add(Offset(by)).unwrap());
         let d = frame.objects.iter_mut().find(|d| d.id == id).unwrap();
         d.pose.pos = d.pose.pos.checked_add(Offset(by)).unwrap();
     }
@@ -648,7 +644,7 @@ mod tests {
     #[test]
     fn an_empty_remote_hand_eases_to_its_place_and_moves_every_frame() {
         let w = wrists(40, |k, v, f| {
-            v.objects.iter_mut().for_each(|o| o.held_by = None);
+            v.objects.edit_all(|o| o.held_by = None);
             shift(v, f, 4, [0.0, if k >= 10 { 0.1 } else { 0.0 }, 0.0]);
         });
         let step = (1..w.len()).map(|k| (w[k] - w[k - 1]).length()).fold(0.0, f64::max);
@@ -656,7 +652,7 @@ mod tests {
         let moved = (w[39] - w[9]).length();
         assert!((moved - 0.1).abs() < 0.01, "it arrives: {moved}");
         let w = wrists(30, |k, v, f| {
-            v.objects.iter_mut().for_each(|o| o.held_by = None);
+            v.objects.edit_all(|o| o.held_by = None);
             shift(v, f, 4, [0.0, f64::from(k / 3) * 0.02, 0.0]);
         });
         for k in 4..30 {
@@ -748,7 +744,7 @@ mod tests {
         // The other player's right hand (object 4).
         let tip = rig.digits[1][2][2];
         let mut paw = |grip: Option<f32>| {
-            view.objects.iter_mut().find(|o| o.id == ObjectId::from_u128(4)).unwrap().grip = grip;
+            view.objects.edit(ObjectId::from_u128(4), |h| h.grip = grip);
             let mut scene = Scene::displayed(&view, &frame);
             Avatars::default().apply(&mut scene, &view, &frame, OwnFox::Hidden);
             scene.avatars.pop().expect("the other player's fox").pose.model[tip]
@@ -767,8 +763,7 @@ mod tests {
         let rig = FoxRig::of(AvatarAsset::fox()).unwrap();
         let index_tip = rig.digits[1][1][2];
         let mut paw = |grip: Option<f32>, bends: Option<[f32; 15]>| {
-            let h = view.objects.iter_mut().find(|o| o.id == ObjectId::from_u128(4)).unwrap();
-            (h.grip, h.fingers) = (grip, bends);
+            view.objects.edit(ObjectId::from_u128(4), |h| (h.grip, h.fingers) = (grip, bends));
             let mut scene = Scene::displayed(&view, &frame);
             Avatars::default().apply(&mut scene, &view, &frame, OwnFox::Hidden);
             scene.avatars.pop().expect("the other player's fox").pose.model[index_tip]
@@ -829,8 +824,8 @@ mod tests {
         let (own, other) = (MemberKey([1; 32]), MemberKey([2; 32]));
         let (mut view, frame) = world(own, other);
         // The other's sphere at the size a hand's marker has, so it shows around the paw.
-        view.objects.iter_mut().find(|o| o.id == ObjectId::from_u128(4)).unwrap().shape =
-            Some(Shape::Sphere { radius: HAND_MARKER_RADIUS });
+        let marker = Some(Shape::Sphere { radius: HAND_MARKER_RADIUS });
+        view.objects.edit(ObjectId::from_u128(4), |h| h.shape = marker);
         let eyes = WorldPose { pos: at([0.0, 1.6, 0.0]), rot: DQuat::IDENTITY };
         let size = [512u32, 288];
         let cam = Camera::placed(eyes, Fov::symmetric(1.0, size[0] as f32 / size[1] as f32), DepthRange::DESKTOP);
@@ -948,7 +943,7 @@ mod tests {
         for o in [bare(12, other, Hand::Left, 0.4), bare(13, stranger, Hand::Right, 1.5)] {
             let pose = WorldPose::of(&o);
             frame.objects.push(DrawnObject { id: o.id, pose, target: pose, cue: None });
-            view.objects.push(o);
+            view.objects.put(o);
         }
         let mut scene = Scene::displayed(&view, &frame);
         for id in [12, 13] {
@@ -986,7 +981,7 @@ mod tests {
         for o in [collider, lamp, group] {
             let pose = WorldPose::of(&o);
             frame.objects.push(DrawnObject { id: o.id, pose, target: pose, cue: None });
-            view.objects.push(o);
+            view.objects.put(o);
         }
         // The group is drawn a little off its simulated pose: the marker follows the drawn one.
         let moved = at([3.0, 0.1, 0.0]);

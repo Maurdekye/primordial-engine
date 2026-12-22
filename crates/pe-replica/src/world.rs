@@ -654,6 +654,12 @@ pub trait WorldModel: Send {
         all
     }
 
+    /// The `n`th object that may have an entry in [`Self::view_objects`], counted round and round, at a cost that doesn't
+    /// grow with the world: a few are looked at in each view although nothing changed them. The default gives none.
+    fn view_placed(&self, _n: usize) -> Option<ObjectId> {
+        None
+    }
+
     /// The model's read-only snapshot of its live state, for [`pe_seams::Replica::world_snapshot`]: `final_frame` is
     /// the frame of the replica's last agreed cut. `None` by default, for a model without one (the mock).
     fn snapshot(&self, _final_frame: Frame) -> Option<Arc<dyn Any + Send + Sync>> {

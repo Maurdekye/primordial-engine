@@ -41,6 +41,7 @@ pub mod time;
 pub mod trace;
 pub mod transport;
 pub mod view;
+pub mod view_objects;
 
 #[cfg(feature = "world-api")]
 pub mod world_api;
@@ -66,6 +67,7 @@ pub use ids::{
     ChainId, EntryRef, Frame, Hash, Hasher, LineId, MemberKey, ORIGIN_ENTRY, ObjectId, Offset, OutOfRange, Pos,
 };
 pub use membership::{GovOp, GovPlace, Membership, Opening, gov_place};
+pub use pe_core::idmap;
 pub use replica::{
     Advance, ChainRead, CutImport, DiffAt, EntrySource, FieldPath, GroupSel, HistoryJob, HoldAt, ImportError, Lacking,
     LateChange, LeafKey, LiveLine, MaskCheck, MaskCheckFailed, Mismatch, Nibbles, Node, Note, Outcome, PathAt,
@@ -82,3 +84,4 @@ pub use view::{
     Health, Hit, Holder, Light, LightKind, MoveFeed, MoveInput, ObjectClass, RigPose, RigTransform, Shape, Shows,
     Sound, SoundClips, SoundGenerator, StepRecord, UnlistedCorrections, ViewCounters, ViewFlags, ViewObject, VoidedWhy,
 };
+pub use view_objects::{Differs, ViewHas, ViewObjects};

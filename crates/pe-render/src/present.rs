@@ -38,6 +38,7 @@ use crate::counters::{CaptureEvent, RenderCounters, RunReport};
 use crate::display::{DisplayFrame, DisplayLayer, DisplaySettings, FrameInput, OwnHands, OwnHandsSwitch};
 use crate::drawn_time::DrawnTime;
 use crate::effects::{EffectCommand, EffectGate, EffectSettings};
+use crate::kept::SceneKeeper;
 use crate::notices::{Line, Notices, StatusLine};
 use crate::pacing::Quality;
 use crate::rig::RigTrack;
@@ -221,6 +222,8 @@ pub struct Presenter {
     from_shut: bool,
     /// Where the renderer reads mesh blobs from, handed to each renderer made for this presenter.
     mesh_source: Option<Arc<dyn crate::mesh::MeshSource>>,
+    /// What stays from one picture to the next (crate::kept).
+    keeper: SceneKeeper,
     /// Where the local player's own values of what is drawn come from (crate::own_looks).
     own_looks: Option<crate::own_looks::OwnLooksSource>,
     /// Where local scripts place objects in the picture (crate::placements).
@@ -295,6 +298,7 @@ impl Presenter {
             veil: 0.0,
             from_shut: false,
             mesh_source: None,
+            keeper: SceneKeeper::default(),
             own_looks: None,
             placements: None,
             face_source: None,
@@ -386,6 +390,7 @@ impl Presenter {
             settings.drawn_time = DrawnTime::Shown { delay: start.display_delay, l_max };
         }
         self.display = DisplayLayer::new(settings);
+        self.keeper = SceneKeeper::default();
         self.world_stops.extend(self.effects.new_world());
         if let Some(n) = &mut self.notices {
             n.new_world();
@@ -635,7 +640,20 @@ impl Presenter {
         let notices = self.notices.as_mut().map(|n| n.lines(now)).unwrap_or_default();
         let own = self.own_looks.map(|f| f()).unwrap_or_default();
         let placed = self.placements.map(|f| f()).unwrap_or_default();
-        let mut scene = Scene::displayed_to(newest, &display, &own, &placed);
+        let mut scene = self.keeper.picture(newest, &display, &own, &placed);
+        let missed = std::mem::take(&mut self.keeper.missed);
+        self.counters.looked_round(std::mem::take(&mut self.keeper.compared), missed);
+        if missed > 0 {
+            eprintln!(
+                "the picture had {missed} objects wrong at view {:?}, a bug, please report it. {}",
+                newest.frame,
+                if self.keeper.off() {
+                    "Keeping it is switched off for this session: large worlds will cost more"
+                } else {
+                    "It is built anew once"
+                }
+            );
+        }
         if let Some(g) = (self.groups.as_ref())
             .filter(|(_, on)| on.load(std::sync::atomic::Ordering::Relaxed))
             .and_then(|(slot, _)| slot.at(newest.frame))
@@ -687,7 +705,7 @@ mod tests {
             final_frame: None,
             health: pe_seams::Health::Agreed,
             local_rig: RigTransform { pos: Pos::ORIGIN, rotation: [0.0, 0.0, 0.0, 1.0], scale: 1.0 },
-            objects: vec![],
+            objects: Default::default(),
             effects: vec![],
             retracted: vec![],
             counters: ViewCounters::default(),
@@ -884,7 +902,7 @@ mod tests {
         let ball = pe_seams::ObjectId::from_u128(7);
         let with_ball = |f: u64| {
             let mut v = (*view(f)).clone();
-            v.objects.push(ViewObject {
+            v.objects.put(ViewObject {
                 id: ball,
                 class: ObjectClass::World,
                 pos: Pos::ORIGIN,
@@ -918,7 +936,7 @@ mod tests {
         });
         let local = LocalPresentation { display_time: HostTime::from_millis(50), hands: [None, None] };
         let tinted = crate::groups::group_color(ball, false);
-        let rgb = |f: &PresentedFrame| f.scene.items[0].appearance.base_color[..3].to_vec();
+        let rgb = |f: &PresentedFrame| f.scene.flat().items[0].appearance.base_color[..3].to_vec();
         assert_ne!(rgb(&p.frame(&with_ball(3), &local, &[])), tinted, "off");
         ON.store(true, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(rgb(&p.frame(&with_ball(3), &local, &[])), tinted, "on, the view's frame");

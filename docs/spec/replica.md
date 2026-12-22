@@ -1781,17 +1781,34 @@ back in time, and the first view there marks what it corrected (below). The repl
     correction from fast motion (divergence.md 11.3). A rung-2 import at or past the last published frame
     re-simulates nothing below it, so its changes are not marked; imports are below the present, so this is rare.
 - **Only what changed is built** ([`kept_view.rs`](../../crates/pe-replica/src/kept_view.rs)): a resting world of
-  thousands of objects would otherwise cost milliseconds a frame. The list is an older view's, one that nobody holds any
-  more (else a copy of the last one's), with these built again:
+  thousands of objects would otherwise cost milliseconds a frame. The view's objects (`pe_seams::ViewObjects`, S5 v1.19)
+  are the last view's, with these built again:
   - every object with a row that differs from the last publication's, and all below it: `WorldModel::view_changed`
     compares the rows, so nothing has to say that it wrote, and a rollback, a swap and an import are found alike;
   - hands, players' bodies and their parts, held objects, whatever plays, and a file whose name wasn't here;
-  - the bodies awake now, and whatever the last view gave a velocity or a flag;
-  - what each publication since that older view built again.
+  - the bodies awake now, and whatever the last view gave a velocity or a flag.
+
+  **Views share what they have in common:** the objects are a tree of small blocks by id (`pe_core::idmap::IdMap`), so a
+  copy is one pointer, a changed object copies its block and the few above it, and one built again just as it was copies
+  nothing. A reader finds what changed since any view it holds by comparing the two (`ViewObjects::diff`), which skips
+  what they share: nobody records it, and a skipped view, a rollback or a swap loses nothing. Each block also has what
+  is in it (`ViewHas`: hands, held things, lights, sounds, faces, flags), so a reader that wants one kind asks for it
+  (`ViewObjects::having`) and doesn't go over the rest.
 
   When more than half the objects are awake or changed, all are built. The corrections are found from the same
-  comparison. `ReplicaConfig::check_kept_view` compares each list with one built anew (debug builds, and pe-app's own
+  comparison. `ReplicaConfig::check_kept_view` compares each list with one built anew, and what a reader would be told
+  changed with what did (debug builds, and pe-app's own
   tests in release too); `PE_KEPT_VIEW=0` turns keeping off in pe-app, and `PE_KEPT_VIEW=check` compares there.
+
+  **A few objects are built again in every view though nothing says that they changed** (`KeptView::round`): four of the
+  last view's and four of the world's, another four each time, so that all of them come round, in the released game too.
+  No signature covers a view, so a change that was missed would otherwise stay on show. One that differs is right from
+  that view on and counts in `ViewCounters::missed`, which pe-app reports: each is a bug. What left it wrong may have
+  left others, so the next view builds every object. If one is found wrong again after that, every view of this replica
+  does (`kept_off`), and pe-app's log says that a large world will cost more. The view's kept list and the picture's
+  ([render.md](render.md) 8) count each for themselves. `compared` counts the objects compared: at 0 the check never ran.
+  The cost of looking is the same in every
+  world. At 60 views a second, 4,000 objects are round in at most 17 s.
 - **`held_by`** names the holder, from the claims table: the member and the hand, or no hand for an agent's grab. The
   grab joint holds the place the object had in the hand when the joint was made (3.3).
 - **`changes`:** a `StepRecord` for each entry's outcome as this replica stepped it, complete at the final frame (S5

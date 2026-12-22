@@ -102,8 +102,7 @@ fn command(line: &str, flag: &AtomicBool) -> Option<Result<String, String>> {
 pub fn add(scene: &mut Scene, view: &FrameView, display: Option<&DisplayFrame>) {
     for o in &view.objects {
         let Some(kind) = kind_of(o) else { continue };
-        let drawn =
-            display.and_then(|d| d.objects.binary_search_by_key(&o.id, |x| x.id).ok().map(|i| d.objects[i].pose));
+        let drawn = display.and_then(|d| d.unrested(o.id)).map(|d| d.pose);
         let c = kind.color();
         scene.items.push(DrawItem {
             id: o.id,

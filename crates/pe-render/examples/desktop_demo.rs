@@ -104,7 +104,6 @@ fn main() {
                 }
                 objects.push(o);
             }
-            objects.sort_by_key(|o| o.id);
             let due = HostTime((f as i128 * 1_000_000_000 / hz as i128) as i64);
             publisher.publish(Arc::new(FrameView {
                 frame: Frame(f),
@@ -113,7 +112,7 @@ fn main() {
                 final_frame: None,
                 health: pe_seams::Health::Agreed,
                 local_rig: RigTransform { pos: Pos::ORIGIN, rotation: [0.0, 0.0, 0.0, 1.0], scale: 1.0 },
-                objects,
+                objects: objects.into(),
                 effects: vec![],
                 retracted: vec![],
                 counters: ViewCounters::default(),

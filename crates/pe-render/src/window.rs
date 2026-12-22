@@ -26,7 +26,7 @@ use winit::window::{Window, WindowId};
 
 use crate::camera::{Camera, DepthRange, Fov};
 use crate::counters::RunReport;
-use crate::desktop_hand::{DesktopHand, DesktopHandFeed, DesktopHandSettings, PointerInput, Target};
+use crate::desktop_hand::{DesktopHand, DesktopHandFeed, DesktopHandSettings, PointerInput, Target, Targets};
 use crate::desktop_move::{DesktopMove, DesktopMoveFeed, DesktopMoveSettings, MoveKeys};
 use crate::effects::EffectCommand;
 use crate::gpu::{BackendOverride, ContextError, GpuContext, desktop_order};
@@ -326,7 +326,7 @@ pub struct DesktopView {
     last_view: Option<Arc<FrameView>>,
     /// `view_capture`'s server, when the config gives a queue.
     captures: Option<crate::capture_service::CaptureServer>,
-    targets: Vec<Target>,
+    targets: Targets,
     /// What the local player's hand holds, as a solid at its drawn pose: the strike's axis (desktop_hand's module doc).
     held: Option<Target>,
     /// The notices strip's image (render.md 8.1).
@@ -477,7 +477,7 @@ impl DesktopView {
             last_frame: None,
             last_view: None,
             captures,
-            targets: Vec::new(),
+            targets: Targets::default(),
             held: None,
             strip: StripCache::default(),
             report,
@@ -605,7 +605,7 @@ impl DesktopView {
         // its head on the rig, which the simulation walks and turns; without one, the fly controls move the eye.
         // While flying, the walker stands still: the look, Space (up) and WASD are the fly controls', so no heading
         // or jump accumulates to carry over when a body appears (@xr-eng's L1, @design-reviewer's note on b331ffcd).
-        let walking = view.objects.iter().any(|o| o.flags.contains(ViewFlags::OWN_BODY));
+        let walking = view.objects.has(pe_seams::ViewHas::flag(ViewFlags::OWN_BODY));
         let (k, look) = (self.pointer.keys, std::mem::take(&mut self.pointer.look));
         let keys = MoveKeys { forward: k[0], left: k[1], back: k[2], right: k[3], jump: k[4], look };
         let walk = self.walker.sample(now, &if walking { keys } else { MoveKeys::default() });
@@ -682,7 +682,7 @@ impl DesktopView {
             cursor_y: self.pointer.pos.map_or(0.0, |p| p[1]),
             held_axis: self.held.as_ref().map(|t| crate::desktop_hand::long_axis(t, dir)),
         };
-        let (_, hand) = self.hand.update(&input, &self.targets, &rig);
+        let (_, hand) = self.hand.update(&input, &self.targets.ahead(input.origin, dir), &rig);
         self.feed.push(hand);
         let local = LocalPresentation {
             display_time,
@@ -711,8 +711,7 @@ impl DesktopView {
         }
         // The hand hits every shape in the view, drawn or not (a collider without an appearance still stops it:
         // render.md 6), never its own hand or what it holds.
-        self.targets =
-            frame.display.objects.iter().filter_map(|d| Target::of_object(view.object(d.id)?, d.pose)).collect();
+        self.targets.drawn(&view, &frame.display);
         self.held = frame.display.objects.iter().find_map(|d| {
             let o = view.object(d.id)?;
             let shape = o.shape.as_ref().filter(|_| o.flags.contains(pe_seams::ViewFlags::HELD_LOCAL))?;

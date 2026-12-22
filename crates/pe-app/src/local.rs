@@ -415,7 +415,13 @@ pub fn submit_hands(
             out.thinned += 1;
             continue;
         }
-        let Some(hand) = view.objects.iter().find(|o| o.hand_of == Some((chain.me(), side))).map(|o| o.id) else {
+        let Some(hand) = view
+            .objects
+            .having(pe_seams::ViewHas::HAND)
+            .into_iter()
+            .find(|o| o.hand_of == Some((chain.me(), side)))
+            .map(|o| o.id)
+        else {
             continue;
         };
         // A desktop hand moves at its top speed at most (pace_desktop); VR hands as tracked.
@@ -473,8 +479,13 @@ pub fn submit_hands(
                 // The other hand, if it is closed now and stays so this tick (its sample closed and its last edge a
                 // close), at its world pose: the hand a two-hand hold passes to.
                 let other_side = if i == 0 { Hand::Right } else { Hand::Left };
-                let other =
-                    view.objects.iter().find(|o| o.hand_of == Some((chain.me(), other_side))).map(|o| o.id).zip(
+                let other = view
+                    .objects
+                    .having(pe_seams::ViewHas::HAND)
+                    .into_iter()
+                    .find(|o| o.hand_of == Some((chain.me(), other_side)))
+                    .map(|o| o.id)
+                    .zip(
                         grasp.sent[1 - i]
                             .then(|| feed.hand_at(other_side, at))
                             .flatten()
@@ -554,7 +565,13 @@ pub fn submit_hand_mode(
 ) -> ModesSent {
     let mut out = ModesSent::default();
     for side in [Hand::Left, Hand::Right] {
-        let Some(hand) = view.objects.iter().find(|o| o.hand_of == Some((chain.me(), side))).map(|o| o.id) else {
+        let Some(hand) = view
+            .objects
+            .having(pe_seams::ViewHas::HAND)
+            .into_iter()
+            .find(|o| o.hand_of == Some((chain.me(), side)))
+            .map(|o| o.id)
+        else {
             continue;
         };
         match send_input(chain, agree, domain, p, &Input::HandMode { hand, mode }) {
@@ -888,7 +905,7 @@ mod tests {
         use pe_world::fingers::{FINGERS_END, quantise};
         let me = MemberKey([3; 32]);
         let mut view = throw_view(0, 0.0);
-        view.objects[0].hand_of = Some((me, Hand::Right));
+        view.objects.edit(ObjectId::from_u128(1), |o| o.hand_of = Some((me, Hand::Right)));
         let mut chain = Chain::new(LineId::origin(), me, [9; 32]);
         let mut grasp = Grasp::default();
         let mut agree = crate::standin::SoloAgreement::new(LineId::origin());
@@ -971,7 +988,7 @@ mod tests {
                 rotation: [0.0, 0.0, 0.0, 1.0],
                 scale: 1.0,
             },
-            objects: vec![obj(1), obj(2)],
+            objects: vec![obj(1), obj(2)].into(),
             effects: vec![],
             retracted: vec![],
             counters: pe_seams::ViewCounters::default(),

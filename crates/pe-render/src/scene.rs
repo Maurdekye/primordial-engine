@@ -19,16 +19,18 @@ use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 use glam::{DMat3, DQuat, DVec3, Mat4, Vec3, Vec4};
-use pe_seams::{Appearance, FrameView, ObjectId, Pos, Shape, ViewFlags};
+use pe_seams::idmap::IdMap;
+use pe_seams::{Appearance, FrameView, ObjectId, Pos, Shape, ViewFlags, ViewObject};
 
 use crate::camera::Camera;
-use crate::display::DisplayFrame;
+use crate::display::{DisplayFrame, DrawnObject};
 use crate::gpu::GpuContext;
+use crate::kept::KeptObject;
 use crate::light_grid::{MASK_WORDS, MASKS};
 use crate::light_limit::{LightMemory, Limits};
 use crate::lights::{FEW_LIGHTS, FrameLights, GpuLight, MAX_LIGHTS, ViewLights};
-use crate::own_looks::OwnLooks;
-use crate::placements::Placements;
+use crate::own_looks::{OwnLook, OwnLooks};
+use crate::placements::{Drawn, Placements};
 use crate::pose::{WorldPose, offset_vec};
 
 pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -126,8 +128,11 @@ pub struct LightItem {
 }
 
 /// What one frame draws: built from a frame view (simulated poses: the capture) or from the display layer's frame.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default)]
 pub struct Scene {
+    /// The objects that stay from picture to picture (kept.rs), by id. An object is here or in the lists below, never in
+    /// both. A reader that keeps the last picture's finds what changed by comparing the two ([`IdMap::diff`]).
+    pub kept: IdMap<KeptObject>,
     pub items: Vec<DrawItem>,
     pub lights: Vec<LightItem>,
     pub environment: Environment,
@@ -273,40 +278,75 @@ impl Scene {
     pub fn displayed_to(view: &FrameView, frame: &DisplayFrame, own: &OwnLooks, placed: &Placements) -> Scene {
         let mut s = Scene::default();
         let placed = placed.resolve(view, frame);
-        for d in &frame.objects {
-            let Some(o) = view.object(d.id).filter(|o| !own_body(o)) else { continue };
-            let mine = own.get(&d.id).copied().unwrap_or_default();
-            let moved = placed.get(&d.id);
-            let (pose, factor) = moved.map_or((d.pose, [1.0; 3]), |p| (p.pose, p.scale.as_vec3().to_array()));
-            let scale = std::array::from_fn(|k| (o.scale[k] * factor[k]).min(f32::MAX));
-            if let Some(l) = o.light {
-                s.lights.push(LightItem { id: o.id, pose, light: mine.light(l) });
-            }
-            // The own hands and what they hold: never under a notice (render.md 8.1).
-            let front = o.flags.contains(ViewFlags::OWN_HAND) || o.flags.contains(ViewFlags::HELD_LOCAL);
-            crate::faces::faces_of(o, pose, scale, front, &mut s.faces);
-            let Some((shape, appearance, radius)) = drawn_look(o) else { continue };
-            let appearance = if o.appearance.is_some() { mine.appearance(appearance) } else { appearance };
-            let item = DrawItem {
+        for d in &frame.all(view) {
+            let Some(o) = view.object(d.id) else { continue };
+            let Drew { object, front } = Scene::draw(o, d, own.get(&d.id), placed.get(&d.id));
+            s.push(object, front);
+        }
+        s.push_heads(frame);
+        s
+    }
+
+    /// What `o` draws, drawn as `d`: with the local player's `own` values, and where `moved` puts it.
+    pub(crate) fn draw(o: &ViewObject, d: &DrawnObject, own: Option<&OwnLook>, moved: Option<&Drawn>) -> Drew {
+        let mut object = KeptObject::default();
+        // The own hands and what they hold: never under a notice (render.md 8.1).
+        let front = o.flags.contains(ViewFlags::OWN_HAND) || o.flags.contains(ViewFlags::HELD_LOCAL);
+        if own_body(o) {
+            return Drew { object, front };
+        }
+        let mine = own.copied().unwrap_or_default();
+        let (pose, factor) = moved.map_or((d.pose, [1.0; 3]), |p| (p.pose, p.scale.as_vec3().to_array()));
+        let scale = std::array::from_fn(|k| (o.scale[k] * factor[k]).min(f32::MAX));
+        object.light = o.light.map(|l| LightItem { id: o.id, pose, light: mine.light(l) });
+        crate::faces::faces_of(o, pose, scale, front, &mut object.faces);
+        object.item = drawn_look(o).map(|(shape, appearance, radius)| {
+            // The own hands and what they hold have neither an outline nor a ghost.
+            let cue = d.cue.filter(|_| !front);
+            DrawItem {
                 id: o.id,
                 pose,
                 scale,
                 shape,
-                appearance,
+                appearance: if o.appearance.is_some() { mine.appearance(appearance) } else { appearance },
                 radius: (radius * factor.into_iter().fold(0.0, f32::max)).min(f32::MAX),
-                outline: d.cue.map(|c| [CUE_COLOR[0], CUE_COLOR[1], CUE_COLOR[2], c.outline]),
+                outline: cue.map(|c| [CUE_COLOR[0], CUE_COLOR[1], CUE_COLOR[2], c.outline]),
                 // A placed object wasn't drawn where the ghost would be.
-                ghost: d.cue.filter(|c| c.ghost_alpha > 0.0 && moved.is_none()).map(|c| (c.ghost, c.ghost_alpha)),
-            };
-            if front {
-                s.front.push(DrawItem { outline: None, ghost: None, ..item });
-            } else {
-                s.items.push(item);
+                ghost: cue.filter(|c| c.ghost_alpha > 0.0 && moved.is_none()).map(|c| (c.ghost, c.ghost_alpha)),
             }
+        });
+        Drew { object, front }
+    }
+
+    /// Into the lists, rather than [`Scene::kept`].
+    pub(crate) fn push(&mut self, object: KeptObject, front: bool) {
+        self.lights.extend(object.light);
+        self.faces.extend(object.faces);
+        if front { &mut self.front } else { &mut self.items }.extend(object.item);
+    }
+
+    /// The other players' heads.
+    pub(crate) fn push_heads(&mut self, frame: &DisplayFrame) {
+        self.items.extend(frame.heads.iter().map(|h| head_item(h.pose)));
+    }
+
+    /// The same picture with everything in its lists and nothing kept. This goes over every object drawn.
+    pub fn flat(&self) -> Scene {
+        let mut s = Scene { kept: IdMap::new(), ..self.clone() };
+        for (_, o) in &self.kept {
+            s.push(o.clone(), false);
         }
-        s.items.extend(frame.heads.iter().map(|h| head_item(h.pose)));
+        // As they are built from nothing: the first directional light in this order is the key.
+        s.lights.sort_by_key(|l| l.id);
         s
     }
+}
+
+/// What [`Scene::draw`] gives.
+pub(crate) struct Drew {
+    pub object: KeptObject,
+    /// Drawn with the player's own hands ([`Scene::front`]).
+    pub front: bool,
 }
 
 /// One view to draw: a camera and the colour target it draws into.
@@ -1425,6 +1465,9 @@ impl Renderer {
 
     /// Instances, lights and the key light's shadow box for one frame, with the instances uploaded.
     fn prepare(&mut self, scene: &Scene, anchor: Pos, stats: &mut FrameStats) -> Prepared {
+        // Until the kept objects have a buffer of their own (@ballpit-viz), they are drawn with the rest.
+        let flat = (!scene.kept.is_empty()).then(|| scene.flat());
+        let scene = flat.as_ref().unwrap_or(scene);
         // Instances, grouped by mesh: opaque, then ghosts, then outlines.
         let mut opaque: BTreeMap<MeshKey, Vec<Instance>> = BTreeMap::new();
         let mut ghosts: BTreeMap<MeshKey, Vec<Instance>> = BTreeMap::new();

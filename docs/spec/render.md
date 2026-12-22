@@ -674,6 +674,29 @@ that decays to zero. The simulated pose comes from S5; time-resolving it (sectio
 - **Controls that bite** (divergence.md 8): with blending switched off, `snaps_in_view` must rise; with the own hand
   blended, `own_error` must go non-zero. The tests catch both.
 
+**What rests costs nothing.** A picture costs what changed since the last one, however many objects lie still:
+
+- **Views share their objects** ([replica.md](replica.md) 7), so what changed is found by comparing two views.
+- **The display layer** (`display.rs`) has a state only for objects that aren't at rest: changed in one of the 8 views it
+  keeps, moving, blended or cued, touched just now, or the local player's own. Any other is drawn where its view has it,
+  which is where every drawn-time rule puts it. `DisplayFrame::objects` lists those not at rest; `DisplayFrame::object`
+  gives any.
+- **The picture is kept** (`kept.rs`): `SceneKeeper` changes `Scene::kept`, a shared tree by id, only for objects that
+  changed, weren't at rest, or have another look or place of the player's own. Hands, what they hold, players' bodies and
+  anything cued go into the scene's lists, new in each picture.
+- **What a ray meets or a hand touches** is looked up by place (`near.rs`): a grid for each size of object, brought up to a
+  view by what changed in it. The desktop hand, the Index, the Archive, the media cards and the count of first contacts
+  use it. The desktop hand looks 60 m ahead: pointed at something farther off, it stays where it was, as when pointed
+  at the sky.
+
+**A few objects are drawn anew in every picture only to compare them** with what is kept: four of the view's and four of
+the kept ones, another four each time, in the released game too. One that differs is put right in that picture, counts in
+`RunReport::missed` and is logged: each is a bug, and nothing else would show it. What left it wrong may have left
+others, so the next picture draws every object anew. If one is found wrong again after that, every picture does until the
+world changes: a large world then costs more, and the log says so. `RunReport::compared` counts the objects compared.
+
+Tests hold each against its plain form, and count that the work is the same with 300 and 10,000 objects.
+
 ### 8.1 Notices (D7: P3, P4, P5)
 
 A notice is one short line of plain text telling the local player that something they did did not happen. Nothing
@@ -1160,7 +1183,7 @@ Beyond world-model.md 9.3's object fields (id, class, simulated `Pos`, rotation 
 
 pe-render reports, per second and as distributions over a run, to pe-diverge's table (divergence.md 7) and to pe-xr's
 (xr.md 9):
-- `corrections_per_min`, `visible_error` (mean and max, drawn against target, objects in view), `snaps_in_view`,
+- `corrections_per_min`, `visible_error` (mean and max, drawn against target, objects in view that aren't at rest), `snaps_in_view`,
   `cueless_large_corrections` (must be 0), `own_error` (must be 0);
 - `extrapolation_error`: under X8 (a), the gap between where an object was drawn and where the next frame view put
   it, kept apart from corrections;

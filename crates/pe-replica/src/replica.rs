@@ -85,7 +85,7 @@ use pe_seams::{
     EffectKey, EffectKind, EntryRef, EntrySource, Frame, FrameClock, FrameView, Hash, Health, Hit, HoldAt, HostTime,
     ImportError, Lacking, MemberKey, ObjectId, Offset, Outcome, PhysicsImage, Pos, Replica, RigTransform, RootError,
     RunnerIdentity, SigPoint, SignedEntry, SimRate, Stage, StepRecord, Tree, ViewCounters, ViewFlags, ViewObject,
-    frames_ceil, set_digest,
+    ViewObjects, frames_ceil, set_digest,
 };
 
 use crate::bodies;
@@ -186,11 +186,11 @@ pub struct ReplicaConfig {
     /// counted in [`ReplicaImpl::active_misses`] (and a debug assertion fails on the first one). It costs the full
     /// passes and more, so it is on by default only in debug builds, where every test that steps a replica runs it.
     pub check_active_passes: bool,
-    /// Whether a view's list of objects is an older view's with only what changed built again (7). The same views either
+    /// Whether a view's objects are the last view's with only what changed built again (7). The same views either
     /// way. On by default; off, every publication builds every object.
     pub keep_view: bool,
     /// Whether every such list, and the corrections found the same way, is compared with one built anew, and the first
-    /// difference panics. For tests: it costs the whole build besides. On by default only in debug builds.
+    /// difference panics; so is what differs from the last view. For tests: it costs the whole build besides. On by default only in debug builds.
     pub check_kept_view: bool,
     /// The final cuts kept for a merge's restore at an old final cut (S7 row 4b, piece 2; [`KeptPolicy`]).
     pub kept: KeptPolicy,
@@ -10230,6 +10230,18 @@ impl<W: WorldModel> ReplicaImpl<W> {
         Some(again)
     }
 
+    /// Spoils the last view for a test: `id` is gone from it, or higher up than it is, and nothing says so.
+    #[doc(hidden)]
+    pub fn spoil_view(&mut self, id: ObjectId, gone: bool) {
+        let mut view = (*self.view).clone();
+        if gone {
+            view.objects.remove(id);
+        } else {
+            view.objects.edit(id, |o| o.radius += 1.0);
+        }
+        self.view = Arc::new(view);
+    }
+
     /// How many views had every object built, the first among them; the others kept what hadn't changed.
     #[doc(hidden)]
     pub fn whole_views(&self) -> u64 {
@@ -10247,22 +10259,55 @@ impl<W: WorldModel> ReplicaImpl<W> {
         // What the model draws, with what only the replica knows: the velocities and the local member's hands. Only
         // what changed since the last publication is built (`crate::kept_view`).
         let rows = self.world.players();
-        let again = self.built_again();
+        let mut again = self.built_again();
         let whole = again.is_none();
+        // A few more are looked at in turn, in every build of the game.
+        let mut looked = Vec::new();
+        if let Some(again) = &mut again {
+            looked = self.kept_view.round(&self.view.objects, |n| self.world.view_placed(n));
+            looked.retain(|id| again.binary_search(id).is_err());
+            again.extend_from_slice(&looked);
+            again.sort_unstable();
+            again.dedup();
+            looked.sort_unstable();
+            looked.dedup();
+        }
         // Before anything is built: a file's name that comes in between is then built again by the next publication.
-        let mark = if self.config.keep_view { self.world.view_mark(again.as_deref()) } else { None };
+        let mut mark = if self.config.keep_view { self.world.view_mark(again.as_deref()) } else { None };
         let anew = (self.config.check_kept_view && !whole).then(|| self.whole_list(&rows).0);
         let (objects, dressed) = match again {
-            None => self.whole_list(&rows),
+            None => {
+                let (list, dressed) = self.whole_list(&rows);
+                (list.into(), dressed)
+            }
             Some(again) => {
-                let (list, ids) = self.kept_view.start(again, &self.view);
-                let mut fresh = self.world.view_some(&ids);
+                let mut fresh = self.world.view_some(&again);
                 let dressed = self.dress(&rows, &mut fresh);
-                (crate::kept_view::put(list, &ids, fresh), dressed)
+                (crate::kept_view::put(&self.view.objects, &again, fresh), dressed)
             }
         };
+        self.counters.compared += looked.len() as u64;
+        let missed = self.counters.missed;
+        for id in looked {
+            // By their print, as below: a NaN isn't equal to itself.
+            let (now, was) = (objects.get(id), self.view.objects.get(id));
+            if now != was && format!("{now:?}") != format!("{was:?}") {
+                self.counters.missed += 1;
+            }
+        }
+        if self.counters.missed != missed {
+            // What left one wrong may have left others: nothing is kept for the next publication, which builds them all.
+            // Wrong again after that, nothing is kept any more: right counts for more than quick.
+            mark = None;
+            self.kept_view.misses += 1;
+            if self.kept_view.misses > 1 {
+                self.config.keep_view = false;
+                self.counters.kept_off = true;
+            }
+        }
         if let Some(anew) = anew {
             check_list(self.frame, &objects, &anew, || self.whole_list(&rows).0);
+            check_diff(self.frame, &objects, &self.view.objects);
         }
         self.corrected.clear();
         self.away = dressed.away;
@@ -10299,8 +10344,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
         // cues only a view whose rollback went past half a second (render.md 8, D3), and pe-app keeps the run's
         // deepest as the most any view read. The other counters stay cumulative.
         self.counters.deepest_rollback = 0;
-        let last = std::mem::replace(&mut self.view, Arc::new(view));
-        self.kept_view.published(last, whole, mark, dressed.restless);
+        self.view = Arc::new(view);
+        self.kept_view.wholes += u64::from(whole);
+        (self.kept_view.mark, self.kept_view.restless) = (mark, dressed.restless);
     }
 }
 
@@ -10315,13 +10361,14 @@ struct Dressed {
 /// [`ReplicaConfig::check_kept_view`]: a kept list that isn't the one built anew ends the process, naming the objects.
 /// `before` was built before the kept list. A file's name that came between the two is no fault: an entry may be as one
 /// built `after` it instead.
-fn check_list(frame: Frame, kept: &[ViewObject], before: &[ViewObject], after: impl FnOnce() -> Vec<ViewObject>) {
-    if kept == before {
+fn check_list(frame: Frame, kept: &ViewObjects, before: &[ViewObject], after: impl FnOnce() -> Vec<ViewObject>) {
+    if kept.iter().eq(before) {
         return;
     }
     // By their print: a NaN isn't equal to itself, and prints alike.
-    let by_id =
-        |l: &[ViewObject]| -> BTreeMap<ObjectId, String> { l.iter().map(|o| (o.id, format!("{o:?}"))).collect() };
+    fn by_id<'a>(l: impl IntoIterator<Item = &'a ViewObject>) -> BTreeMap<ObjectId, String> {
+        l.into_iter().map(|o| (o.id, format!("{o:?}"))).collect()
+    }
     let (a, b, c) = (by_id(kept), by_id(before), by_id(&after()));
     let ids: BTreeSet<ObjectId> = a.keys().chain(b.keys()).copied().collect();
     let differs = |id: &&ObjectId| a.get(id) != b.get(id) && a.get(id) != c.get(id);
@@ -10336,6 +10383,15 @@ fn check_list(frame: Frame, kept: &[ViewObject], before: &[ViewObject], after: i
     );
 }
 
+/// With it, what a reader is told differs from the last view is what does, by going over both.
+fn check_diff(frame: Frame, now: &ViewObjects, last: &ViewObjects) {
+    let mut told = Vec::new();
+    now.diff(last, |d| told.push(d.id));
+    let ids: BTreeSet<ObjectId> = now.iter().chain(last).map(|o| o.id).collect();
+    let differ: Vec<ObjectId> = ids.into_iter().filter(|id| now.get(*id) != last.get(*id)).collect();
+    assert_eq!(told, differ, "what the view at {frame:?} has changed");
+}
+
 pub(crate) fn empty_view(domain: DomainId) -> FrameView {
     FrameView {
         frame: Frame(0),
@@ -10344,7 +10400,7 @@ pub(crate) fn empty_view(domain: DomainId) -> FrameView {
         final_frame: None,
         health: Health::Agreed,
         local_rig: RigTransform { pos: Pos::ORIGIN, rotation: [0.0, 0.0, 0.0, 1.0], scale: 1.0 },
-        objects: Vec::new(),
+        objects: ViewObjects::new(),
         effects: Vec::new(),
         retracted: Vec::new(),
         counters: ViewCounters::default(),

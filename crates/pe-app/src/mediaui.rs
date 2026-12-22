@@ -18,10 +18,11 @@ use pe_render::faces::{CardButton, faces_of};
 use pe_render::menu::{
     MenuPanel, PanelSpec, RayHit, Ui, UiInput, UiOutput, UiRay, cursor_overlay, hit_quad, ray_overlay,
 };
+use pe_render::near::Near;
 use pe_render::pose::WorldPose;
 use pe_seams::view::{FrameView, SoundGenerator, ViewFlags, ViewObject};
 use pe_seams::world_api::Transaction;
-use pe_seams::{BlobRef, HostTime, ObjectId, Shows};
+use pe_seams::{BlobRef, HostTime, ObjectId, Shows, ViewHas};
 use serde_json::json;
 
 use crate::hidden::Hidden;
@@ -61,6 +62,7 @@ pub struct MediaUi {
     /// The program a first press was on, and when.
     asked: Option<(ObjectId, HostTime)>,
     saved: Saved,
+    near: Near,
 }
 
 impl MediaUi {
@@ -75,7 +77,17 @@ impl MediaUi {
     }
 
     fn over(inner: Option<Box<dyn Ui>>, act: Act, hidden: Hidden, take: Option<(MeshStore, Save)>) -> MediaUi {
-        MediaUi { inner, act, hidden, pressing: [false; 3], take, panel: None, asked: None, saved: Arc::default() }
+        MediaUi {
+            inner,
+            act,
+            hidden,
+            pressing: [false; 3],
+            take,
+            panel: None,
+            asked: None,
+            saved: Arc::default(),
+            near: Near::default(),
+        }
     }
 
     /// The buttons under each pointer the menus didn't take.
@@ -88,7 +100,7 @@ impl MediaUi {
             if out.took[p] {
                 continue;
             }
-            if let Some((o, name, button, hit)) = aimed(view, &self.hidden, ray, REACH * input.scale) {
+            if let Some((o, name, button, hit)) = aimed(&mut self.near, view, &self.hidden, ray, REACH * input.scale) {
                 if ray.clicks > 0 {
                     self.pressing[p] = true;
                     let (what, tx) = press(o, name, button);
@@ -109,8 +121,8 @@ impl MediaUi {
     /// The panel beside a hand that holds a file, and the save it offers.
     fn holding(&mut self, input: &UiInput, view: &FrameView, out: &mut UiOutput) {
         let Some((store, save)) = &self.take else { return };
-        let files: HashSet<ObjectId> = (view.objects.iter())
-            .filter(|o| o.flags.contains(ViewFlags::HELD_LOCAL) && o.face.as_ref().is_some_and(|f| f.take.is_some()))
+        let files: HashSet<ObjectId> = (view.objects.having(ViewHas::flag(ViewFlags::HELD_LOCAL)).into_iter())
+            .filter(|o| o.face.as_ref().is_some_and(|f| f.take.is_some()))
             .map(|o| o.id)
             .collect();
         let Some((id, hand)) = crate::artifact::held(view, &files) else {
@@ -171,6 +183,7 @@ impl Ui for MediaUi {
 
 /// The button `ray` points at within `reach`, with nothing solid before it: its object and name, and where.
 fn aimed<'a>(
+    near: &mut Near,
     view: &'a FrameView,
     hidden: &Hidden,
     ray: &UiRay,
@@ -178,7 +191,10 @@ fn aimed<'a>(
 ) -> Option<(&'a ViewObject, &'a str, CardButton, RayHit)> {
     let mut best: Option<(&ViewObject, &str, RayHit)> = None;
     let mut faces = Vec::new();
-    for o in &view.objects {
+    near.follow(&view.objects);
+    let ahead: Vec<&ViewObject> =
+        near.along(ray.origin, ray.dir, reach).into_iter().filter_map(|id| view.object(id)).collect();
+    for &o in &ahead {
         let Some(face) = o.face.as_ref().filter(|f| !hidden.hides(&f.by)) else { continue };
         let Shows::Card { name, playing: Some(_), .. } = &face.shows else { continue };
         faces.clear();
@@ -192,7 +208,7 @@ fn aimed<'a>(
     }
     let (o, name, hit) = best?;
     let button = CardButton::at(hit.uv)?;
-    let hidden = view.objects.iter().any(|s| {
+    let hidden = ahead.iter().any(|s| {
         s.id != o.id
             && s.appearance.is_some()
             && s.hand_of.is_none()
@@ -322,12 +338,10 @@ mod tests {
         ViewObject { face: Some(Arc::new(face)), sound: Some(sound), ..obj(1, [0.0, 0.0, -2.0], half) }
     }
 
-    fn input(mut objects: Vec<ViewObject>, rays: Vec<UiRay>) -> UiInput {
+    fn input(objects: Vec<ViewObject>, rays: Vec<UiRay>) -> UiInput {
         let clock = crate::clock::LocalClock::new(HostTime(0), pe_seams::SimRate::DEFAULT);
         let mut v = Arc::unwrap_or_clone(crate::standin::view_at(&clock, pe_seams::Frame(1)));
-        // As every view has them.
-        objects.sort_by_key(|o| o.id);
-        v.objects = objects;
+        v.objects = objects.into();
         UiInput {
             camera_parent: false,
             parent: WorldPose { pos: Pos::ORIGIN, rot: glam::DQuat::IDENTITY },

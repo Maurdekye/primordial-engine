@@ -1128,6 +1128,13 @@ impl WorldModel for PeWorld {
         self.view_each(ids.iter().copied().filter(drawn))
     }
 
+    fn view_placed(&self, n: usize) -> Option<ObjectId> {
+        let s = self.world.store();
+        // Whatever is in the view has a place.
+        let (ids, _) = s.column::<Transform>();
+        ids.get(n.checked_rem(ids.len())?).copied()
+    }
+
     fn write_poses(&mut self, poses: &[(ObjectId, Pos, [f32; 4])]) -> Vec<ObjectId> {
         self.world.write_poses(poses)
     }
