@@ -291,6 +291,144 @@ fn mark_not_running(snap: &dyn Snapshot, not_running: &[NotRunning], objects: &m
     }
 }
 
+/// Whether a commit whose checks gave `d` is refused (logic.md 3.8).
+fn refuses(d: &[pe_seams::world_api::Diagnostic]) -> bool {
+    d.iter().any(|d| d.severity == pe_seams::world_api::Severity::Error)
+}
+
+/// The refusal of `code` op `op`, with the diagnostics that say why.
+fn refused_script(why: &str, op: u32, d: Vec<pe_seams::world_api::Diagnostic>) -> pe_seams::world_api::Refusal {
+    let hint = "Fix what the diagnostics say (code_check runs the same build), then apply again.";
+    let mut f = refusal_of(RefusalCode::Compile, why, Some(hint));
+    f.op = Some(op);
+    f.details = Some(serde_json::json!({ "diagnostics": d }));
+    f
+}
+
+/// A stored field's names in a query's answer (api.md 4.2, 4.4), the one a message uses first: a Transform's place is
+/// one `position`, and its turn comes as both `rotation_deg` and `rotation_quat`.
+fn api_fields(c: pe_sim::ComponentId, name: &str) -> Vec<&str> {
+    match name {
+        "chunk" | "pos" if c == pe_sim::ComponentId::TRANSFORM => vec!["position"],
+        "rot" if c == pe_sim::ComponentId::TRANSFORM => vec!["rotation_deg", "rotation_quat"],
+        _ => vec![name],
+    }
+}
+
+/// Marks each object's (and inlined child's) fields that a link drives, among those it answers (`ObjectView::driven`).
+fn mark_driven(
+    world: &WorldSnapshot,
+    names: &crate::names::Names,
+    inputs: &pe_seams::replica::OrderInputs,
+    objects: &mut [ObjectView],
+) {
+    for o in objects {
+        let id = pe_core::ObjectId::from(o.id);
+        let on = world.components_on(id);
+        let has = |c: u128| on.iter().any(|x| x.0 == c);
+        let attached = names.attached(world, id);
+        for &c in &on {
+            // By the key this component has on this object: two scripts' may share a bare name.
+            let Some(answered) = names.shown_on(&attached, c).and_then(|key| o.components.get(&key)) else { continue };
+            let Some(desc) = world.component_desc(c) else { continue };
+            // An engine component is a bare name here; only a script's own carries its script.
+            let owner = names.script_of(c).map(|a| crate::resolve::asset_text(&a));
+            let component = owner.map_or_else(|| desc.name().to_string(), |a| format!("{}@{a}", desc.name()));
+            let mut seen = std::collections::BTreeSet::new();
+            for (i, f) in desc.fields().iter().enumerate() {
+                let Some(d) = inputs.driver(c.0, i as u32, has) else { continue };
+                for field in api_fields(c, &f.name) {
+                    if answered.contains_key(field) && seen.insert(field.to_string()) {
+                        o.driven.push(pe_seams::world_api::DrivenField {
+                            component: component.clone(),
+                            field: field.to_string(),
+                            script: crate::resolve::asset_text(&d.asset),
+                            link: d.link.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        mark_driven(world, names, inputs, &mut o.children);
+    }
+}
+
+/// The links among `inputs`' that run in `world`: a faulted script's drive nothing until its next version (logic.md
+/// 3.6).
+fn running_links(world: &WorldSnapshot, inputs: &pe_seams::replica::OrderInputs) -> pe_seams::replica::OrderInputs {
+    let runs = |asset: &pe_world::script::AssetId| world.modules().get(asset).is_some_and(|m| m.faulted.is_none());
+    let drives = inputs.drives.iter().filter(|d| runs(&d.asset)).cloned().collect();
+    pe_seams::replica::OrderInputs { drives, ..Default::default() }
+}
+
+/// The first of `ops` that would set a field a link drives (logic.md 3.7) to something else, with that field and its
+/// link. The simulation would put the link's value back in the same step, so the editor is told instead. An object is
+/// judged as the change leaves it: one that is deleted, or loses a row the link needs, isn't driven. Setting one's own
+/// value of a per-player field isn't such a write.
+fn sets_driven(
+    world: &WorldSnapshot,
+    inputs: &pe_seams::replica::OrderInputs,
+    ops: &[pe_world::edit::Op],
+) -> Option<(usize, pe_core::ObjectId, String, pe_seams::replica::Drive)> {
+    use pe_world::edit::{Op, Scope, Target};
+    if inputs.drives.is_empty() {
+        return None;
+    }
+    let links = running_links(world, inputs);
+    let (mut lost, mut deleted) = (std::collections::BTreeSet::new(), std::collections::BTreeSet::new());
+    for op in ops {
+        match op {
+            Op::RemoveRow { id: Target::Existing(o), component, instance: 0, .. } => {
+                lost.insert((*o, *component));
+            }
+            Op::SetRow { id: Target::Existing(o), row } if row.instance == 0 => {
+                lost.remove(&(*o, row.component));
+            }
+            Op::Delete { id: Target::Existing(o) } => {
+                deleted.insert(*o);
+            }
+            _ => {}
+        }
+    }
+    let driver = |o: pe_core::ObjectId, c: pe_sim::ComponentId, i: usize| {
+        if std::iter::successors(Some(o), |&o| world.parent(o)).any(|o| deleted.contains(&o)) {
+            return None;
+        }
+        let on = world.components_on(o);
+        links.driver(c.0, i as u32, |x| on.iter().any(|&y| y.0 == x && !lost.contains(&(o, y)))).cloned()
+    };
+    // `o`'s field `i` of `c`, if it is driven and `new`, its bytes, isn't what it already holds.
+    let sets = |k: usize, o: pe_core::ObjectId, c: pe_sim::ComponentId, i: usize, new: Option<&[u8]>| {
+        let desc = world.component_desc(c)?;
+        let f = desc.fields().get(i)?;
+        let at = f.offset as usize..(f.offset + f.kind.size() * f.count) as usize;
+        if new == world.raw_row(o, c)?.get(at) {
+            return None;
+        }
+        Some((k, o, format!("{}.{}", desc.name(), api_fields(c, &f.name)[0]), driver(o, c, i)?))
+    };
+    ops.iter().enumerate().find_map(|(k, op)| match op {
+        Op::SetField { id: Target::Existing(o), component, field, value, .. }
+        | Op::SetFieldIn { id: Target::Existing(o), component, field, value, scope: Scope::ByMode, .. }
+            if world.field_mode(*o, *component, *field).is_none() =>
+        {
+            sets(k, *o, *component, usize::from(*field), Some(value))
+        }
+        Op::SetFieldIn { id: Target::Existing(o), component, field, value, scope: Scope::Everyone, .. } => {
+            sets(k, *o, *component, usize::from(*field), Some(value))
+        }
+        Op::SetRow { id: Target::Existing(o), row } => {
+            let desc = world.component_desc(row.component)?;
+            (0..desc.fields().len()).find_map(|i| {
+                let f = &desc.fields()[i];
+                let at = f.offset as usize..(f.offset + f.kind.size() * f.count) as usize;
+                sets(k, *o, row.component, i, row.bytes.get(at))
+            })
+        }
+        _ => None,
+    })
+}
+
 /// The source's frames as one caller sees them, for the query pieces.
 struct Views<'a> {
     src: &'a dyn WorldSource,
@@ -466,6 +604,13 @@ impl<S: WorldSource + 'static> Api<S> {
         if !not_running.is_empty() {
             mark_not_running(snap.as_ref(), &not_running, &mut res.objects);
         }
+        let inputs = self.src.order_inputs();
+        if !inputs.drives.is_empty()
+            && let Some(world) = self.src.at(res.frame)
+        {
+            let names = crate::names::Names::new(&world);
+            mark_driven(&world, &names, &running_links(&world, &inputs), &mut res.objects);
+        }
         let table = self.table(c.connection);
         let mut table = table.lock().unwrap_or_else(|e| e.into_inner());
         for (id, v) in seen {
@@ -517,7 +662,7 @@ impl<S: WorldSource + 'static> Api<S> {
             Err(Unmapped::Refused(f)) => return Ok(outcome_refused(f)),
             Err(Unmapped::Failed(err)) => return Err(err),
         }
-        let mut order = Vec::new();
+        let mut notes = Vec::new();
         let built = match r.ops.iter().position(|o| matches!(o, crate::resolve::ROp::Code { .. })) {
             None => None,
             Some(i) => {
@@ -534,9 +679,17 @@ impl<S: WorldSource + 'static> Api<S> {
                             crate::resolve::Script::New(_) => None,
                         };
                         let inputs = self.src.order_inputs();
-                        order = (self.builds.as_ref())
-                            .map(|p| p.order_notes(&b, replaces, &inputs, &snap))
-                            .unwrap_or_default();
+                        notes.extend(crate::builds::local_note(&b));
+                        // A local script has no place in the shared order (7.5).
+                        if let Some(p) = self.builds.as_ref().filter(|_| !b.local) {
+                            let order = p.order_notes(&b, replaces, &inputs, &snap);
+                            if refuses(&order) {
+                                let why =
+                                    "The script built, but the world can't run it as it is, so nothing was submitted.";
+                                return Ok(outcome_refused(Box::new(refused_script(why, op, order))));
+                            }
+                            notes.extend(order);
+                        }
                         Some(b)
                     }
                     Err(f) => return Ok(outcome_refused(f)),
@@ -549,9 +702,9 @@ impl<S: WorldSource + 'static> Api<S> {
             Err(Unmapped::Failed(err)) => return Err(err),
         };
         let mut o = self.submit(c, &snap, &r, e, opts)?;
-        // A change that won't happen has no effect on the order to report.
+        // A change that won't happen has no effect on the order to report, and makes no script local.
         if o.status != Status::Refused {
-            o.diagnostics = order;
+            o.diagnostics = notes;
         }
         Ok(o)
     }
@@ -588,6 +741,23 @@ impl<S: WorldSource + 'static> Api<S> {
                 ),
             );
             f.op = e.op_of.get(i).copied();
+            return Ok(Outcome { dry_run: opts.mode == Mode::DryRun, ..refused_outcome(snap, f) });
+        }
+        if let Some((i, o, field, d)) = sets_driven(snap, &self.src.order_inputs(), &e.tx.ops) {
+            let script = crate::resolve::asset_text(&d.asset);
+            let mut f = refusal_of(
+                RefusalCode::NotPermitted,
+                &format!(
+                    "{field} is driven by the link `{}` of script {script}, so a value set by hand would be put back at \
+                     once.",
+                    d.link
+                ),
+                Some("Change what the link reads, or take the script off the object."),
+            );
+            f.op = e.op_of.get(i).copied();
+            f.field = Some(field);
+            f.object = crate::outcome::brief(snap, o);
+            f.details = Some(serde_json::json!({ "script": script, "link": d.link }));
             return Ok(Outcome { dry_run: opts.mode == Mode::DryRun, ..refused_outcome(snap, f) });
         }
         let blocked = if opts.mode == Mode::DryRun {
@@ -1462,16 +1632,7 @@ impl<S: WorldSource + 'static> Api<S> {
         };
         let archive =
             archive_of(source).map_err(|e| ApiError::arg("source", format!("The source can't be packed: {e}.")))?;
-        let compile = |d: Vec<pe_seams::world_api::Diagnostic>| {
-            let mut f = refusal_of(
-                RefusalCode::Compile,
-                "The script didn't build, so nothing was submitted.",
-                Some("Fix what the diagnostics say (code_check runs the same build), then apply again."),
-            );
-            f.op = Some(op);
-            f.details = Some(serde_json::json!({ "diagnostics": d }));
-            Box::new(f)
-        };
+        let compile = |d| Box::new(refused_script("The script didn't build, so nothing was submitted.", op, d));
         match b.build(&archive, Instant::now() + CODE_CHECK_WAIT) {
             Ok(built) => Ok(Ok(built)),
             Err(BuildRefused::Failed(d)) => Ok(Err(compile(d))),
@@ -1512,7 +1673,11 @@ impl<S: WorldSource + 'static> Api<S> {
         match b.build(&archive, deadline) {
             Ok(built) => {
                 let mut d = diagnostics_of(&built);
-                d.diagnostics.extend(b.order_notes(&built, replaces, &self.src.order_inputs(), &self.src.latest()));
+                if !built.local {
+                    let notes = b.order_notes(&built, replaces, &self.src.order_inputs(), &self.src.latest());
+                    d.ok &= !refuses(&notes);
+                    d.diagnostics.extend(notes);
+                }
                 Ok(d)
             }
             Err(BuildRefused::Failed(d)) => Ok(refusal_diagnostics(d)),
@@ -1704,6 +1869,9 @@ mod tests {
             Draft { author: member.into(), line: LineId(Hash([7; 32])), chain: ChainId(Hash([8; 32])), seq: 1 }
         }
         fn put_blobs(&self, _: &[Vec<u8>]) {}
+        fn order_inputs(&self) -> Arc<pe_seams::replica::OrderInputs> {
+            ORDER.with(|o| o.borrow().clone())
+        }
         fn edit(&self, entry: EntryRef) -> Option<Arc<pe_world::edit::Transaction>> {
             EDITS.with(|m| m.borrow().get(&entry).cloned().map(Arc::new))
         }
@@ -1746,6 +1914,8 @@ mod tests {
         static JOINING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// The pairs the test's machine compares by frame signatures (S6 v1.18).
         static PAIRS: std::cell::RefCell<Vec<pe_seams::PairView>> = Default::default();
+        /// What the test's runner computed its order from.
+        static ORDER: std::cell::RefCell<Arc<pe_seams::replica::OrderInputs>> = Default::default();
         /// The scripts the test's machine can't run.
         static NOT_RUNNING: std::cell::RefCell<Vec<NotRunning>> = Default::default();
     }
@@ -2184,6 +2354,7 @@ mod tests {
             sdk: pe_core::Hash([2; 32]),
             components: vec![pe_world::script::tag_desc(&pe_core::Hash([4; 32]))],
             modes: vec![],
+            local: false,
             systems: vec!["pulse".into()],
             warnings: vec![],
             build_ms: 812,
@@ -2226,6 +2397,96 @@ mod tests {
         assert_eq!(b.1.load(std::sync::atomic::Ordering::SeqCst), 4, "a forbidden call builds nothing");
     }
 
+    /// [`Passes`], each build a local script's (logic.md 7.5), which has no place in the order to say anything of.
+    struct PassesLocal(Passes);
+    impl Builds for PassesLocal {
+        fn build(&self, archive: &[u8], deadline: Instant) -> Result<crate::builds::Built, BuildRefused> {
+            self.0.build(archive, deadline).map(|b| crate::builds::Built { local: true, ..b })
+        }
+        fn order_notes(
+            &self,
+            _built: &crate::builds::Built,
+            _replaces: Option<[u8; 32]>,
+            _inputs: &pe_seams::replica::OrderInputs,
+            _snap: &WorldSnapshot,
+        ) -> Vec<pe_seams::world_api::Diagnostic> {
+            vec![order_line()]
+        }
+    }
+
+    /// logic.md 7.1 point 5: a commit that would turn a shared script local is refused with the reason until the caller
+    /// confirms it, and then what the change attaches carries the new version's tag, which is current from that commit.
+    /// A new local script asks nothing.
+    #[test]
+    fn a_commit_that_turns_a_shared_script_local_asks_first() {
+        let c = caller(&[Scope::Read, Scope::Edit]);
+        let dry = ApplyOpts { mode: Mode::DryRun, ..Default::default() };
+        let mut asset = [0; 32];
+        let a =
+            api_with(|w| asset = with_script(w, true)).with_builds(Arc::new(PassesLocal(Passes(Default::default()))));
+        let id = crate::resolve::asset_text(&asset);
+        let code = |id: &str, extra: serde_json::Value| {
+            let mut op = json!({"op": "code", "id": id, "source": "// local"});
+            op.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            tx(json!([op]))
+        };
+        let o = a.apply(&c, code(&id, json!({})), &dry).unwrap();
+        assert!(o.diagnostics.is_empty(), "a refused change makes nothing local: {:?}", o.diagnostics);
+        let f = o.refusal.expect("refused");
+        assert!(f.code == RefusalCode::Invalid && f.message.contains("makes the script local"), "{f:?}");
+        assert!(f.next.as_deref().is_some_and(|n| n.contains("\"confirm_local\": true")), "{f:?}");
+        // The note is on the check's answer and on the change's, dry and live, for a new script too.
+        let noted = |d: &[pe_seams::world_api::Diagnostic]| {
+            assert_eq!(d.len(), 1, "{d:?}");
+            assert_eq!(d[0].kind, pe_seams::world_api::DiagnosticKind::Local);
+        };
+        let check = CodeCheck { source: "// local".into(), target: None };
+        noted(&a.code_check(&c, &check, Instant::now() + Duration::from_secs(5)).unwrap().diagnostics);
+        let o = a.apply(&c, code("$mine", json!({})), &dry).unwrap();
+        assert_eq!(o.status, Status::Accepted, "{:?}", o.refusal);
+        noted(&o.diagnostics);
+        let attach = || code(&id, json!({"confirm_local": true, "attach": ["/Table"]}));
+        let o = a.apply(&c, attach(), &dry).unwrap();
+        assert_eq!(o.status, Status::Accepted, "{:?}", o.refusal);
+        assert!(o.scripts.contains_key(&id));
+        noted(&o.diagnostics);
+        let o = a.apply(&c, attach(), &ApplyOpts { wait: Wait::None, ..Default::default() }).unwrap();
+        assert_eq!(o.status, Status::Queued, "{:?}", o.refusal);
+        noted(&o.diagnostics);
+        // What it attaches carries the new version's tag: the table has it once the change has applied.
+        let (_, sent) = a.queue.drain(1).pop().expect("the change is queued");
+        let mut sent = sent.tx;
+        sent.set_activation(CoreFrame(4));
+        let (o, snap) = a.src.latest().dry_run_state(CoreFrame(4), &a.src.draft_for(ALICE.into()), &sent);
+        assert!(matches!(o, pe_seams::Outcome::Applied { .. }), "{o:?}");
+        let tag = pe_world::script::tag_desc(&v_of_archive(&archive_of("// local").unwrap())).id();
+        assert!(snap.modules()[&asset].local && snap.components_on(pe_core::ObjectId::from_u128(10)).contains(&tag));
+        let s = crate::history::summary(Some(&sent), &o, &snap);
+        assert!(s.contains("local script") && !s.contains("attestation"), "{s}");
+    }
+
+    /// A local version re-keys the script's rows in the commit's own entry, so a detach after it in the same change
+    /// would find no old tag to remove: it is refused, and says to put the detach first.
+    #[test]
+    fn a_detach_after_a_local_commit_in_one_change_is_refused() {
+        let c = caller(&[Scope::Read, Scope::Edit]);
+        let dry = ApplyOpts { mode: Mode::DryRun, ..Default::default() };
+        let mut asset = [0; 32];
+        let a = api_with(|w| {
+            asset = with_script(w, true);
+            attach_with(w, 60, asset, 10, &[], 0.0);
+        })
+        .with_builds(Arc::new(PassesLocal(Passes(Default::default()))));
+        let id = crate::resolve::asset_text(&asset);
+        let code = json!({"op": "code", "id": id, "source": "// local", "confirm_local": true});
+        let detach = json!({"op": "detach", "script": id, "from": ["/Table"]});
+        let f = a.apply(&c, tx(json!([code, detach])), &dry).unwrap().refusal.expect("refused");
+        assert_eq!((f.code, f.op), (RefusalCode::Invalid, Some(1)), "{f:?}");
+        assert!(f.next.as_deref().is_some_and(|n| n.contains("before the `code` op")), "{f:?}");
+        let o = a.apply(&c, tx(json!([detach, code])), &dry).unwrap();
+        assert_eq!(o.status, Status::Accepted, "{:?}", o.refusal);
+    }
+
     /// A build service whose every build passes, declaring only the version's tag (world-model.md 7.9).
     struct Passes(std::sync::atomic::AtomicUsize);
     impl Builds for Passes {
@@ -2237,6 +2498,7 @@ mod tests {
                 sdk: Hash([2; 32]),
                 components: vec![pe_world::script::tag_desc(&v_of_archive(archive))],
                 modes: vec![],
+                local: false,
                 systems: vec![],
                 warnings: vec![],
                 build_ms: 5,
@@ -2370,6 +2632,31 @@ mod tests {
         (asset, ids)
     }
 
+    /// logic.md 4.4: in a domain with as many scripts as it may have, a new one is refused with the reason before anything
+    /// is built, and a new version of one it has is built and accepted.
+    #[test]
+    fn a_new_script_in_a_full_domain_is_refused_before_its_build() {
+        let c = caller(&[Scope::Read, Scope::Edit]);
+        let dry = ApplyOpts { mode: Mode::DryRun, ..Default::default() };
+        let mut first = [0; 32];
+        let mut fill = |w: &mut World| {
+            (first, _) = script_declaring(w, "// 0", 0, &[], true);
+            for n in 1..=255u8 {
+                script_declaring(w, &format!("// {n}"), n, &[], false);
+            }
+        };
+        let none = Arc::new(FakeBuilds(Mutex::new(vec![]), Default::default()));
+        let a = api_with(&mut fill).with_builds(none.clone());
+        let code = |id: &str| tx(json!([{"op": "code", "id": id, "source": "// one more"}]));
+        let f = a.apply(&c, code("$mine"), &dry).unwrap().refusal.expect("refused");
+        assert_eq!((f.code, f.op), (RefusalCode::TooLarge, Some(0)), "{f:?}");
+        assert!(f.message.contains("already has 256 scripts, the most it can have"), "{}", f.message);
+        assert_eq!(none.1.load(std::sync::atomic::Ordering::SeqCst), 0, "nothing was built for it");
+        let a = api_with(&mut fill).with_builds(Arc::new(Passes(Default::default())));
+        let o = a.apply(&c, code(&crate::resolve::asset_text(&first)), &dry).unwrap();
+        assert_eq!(o.status, Status::Accepted, "{:?}", o.refusal);
+    }
+
     /// Attaches `asset` (its active version's tag) to `obj`, with a row of each of `rows` (`speed` = `speed`).
     fn attach_with(w: &mut World, chain: u8, asset: [u8; 32], obj: u128, rows: &[pe_sim::ComponentId], speed: f32) {
         use pe_world::edit::{Op, Row, Target};
@@ -2476,6 +2763,242 @@ mod tests {
         assert!(table.scripts_not_running.is_empty(), "only A, which runs, is on the table");
         let json = serde_json::to_value(&table).unwrap();
         assert!(json.get("scripts_not_running").is_none(), "left out when empty: {json}");
+    }
+
+    /// A field a link drives (logic.md 3.7): a query of an object the link runs on says so, and a hand edit of it is
+    /// refused, live and dry, naming the link. The same field on an object the script isn't on, and the object's other
+    /// fields, are edited as before.
+    #[test]
+    fn a_driven_field_is_marked_and_a_hand_edit_of_it_refused() {
+        let (a, sa, _) = two_spins();
+        let c = caller(&[Scope::Read, Scope::Edit]);
+        let (spin_a, turned) = {
+            let world = a.src.snap();
+            let m = &world.modules()[&sa];
+            let named = |n: &str| {
+                *m.components.iter().find(|&&c| world.component_desc(c).is_some_and(|d| d.name() == n)).unwrap()
+            };
+            let light = world.component("Transform").unwrap().id();
+            let drive = |component: pe_sim::ComponentId, fields, link: &str| pe_seams::replica::Drive {
+                asset: sa,
+                link: link.into(),
+                needs: vec![named(pe_world::script::TAG_NAME).0, named("Spin").0],
+                component: component.0,
+                fields,
+            };
+            let at = |n: &str| {
+                world.component_desc(light).unwrap().fields().iter().position(|f| f.name == n).unwrap() as u32
+            };
+            let drives = vec![drive(named("Spin"), None, "spins"), drive(light, Some(vec![at("scale")]), "sizes")];
+            let turns = vec![drive(light, Some(vec![at("rot")]), "turns")];
+            let inputs = |drives| Arc::new(pe_seams::replica::OrderInputs { drives, ..Default::default() });
+            ORDER.with(|o| *o.borrow_mut() = inputs(drives));
+            (format!("Spin@{}", crate::resolve::asset_text(&sa)), inputs(turns))
+        };
+        let q = Query {
+            select: Some(Selector::Name("Table".into())),
+            fields: Some(vec!["*".into()]),
+            ..Default::default()
+        };
+        let table = a.query(&c, &q).unwrap().objects.remove(0);
+        let mut driven: Vec<_> =
+            table.driven.iter().map(|d| (d.component.as_str(), d.field.as_str(), d.link.as_str())).collect();
+        driven.sort();
+        assert_eq!(driven, [(spin_a.as_str(), "speed", "spins"), ("Transform", "scale", "sizes")]);
+        let set = |field: &str, value: serde_json::Value| {
+            tx(json!([{"op": "set", "id": "/Table", "field": field, "value": value}]))
+        };
+        let dry = ApplyOpts { mode: Mode::DryRun, ..Default::default() };
+        let none = ApplyOpts { wait: Wait::None, ..Default::default() };
+        for opts in [&dry, &none] {
+            let o = a.apply(&c, set("Transform.scale", json!([2, 2, 2])), opts).unwrap();
+            let f = o.refusal.expect("refused");
+            assert_eq!(
+                (o.status, f.code, f.field.as_deref()),
+                (Status::Refused, RefusalCode::NotPermitted, Some("Transform.scale"))
+            );
+            assert!(f.message.contains("`sizes`"), "{}", f.message);
+            // Its turn isn't driven.
+            let o = a.apply(&c, set("Transform.rotation_deg", json!([0, 90, 0])), opts).unwrap();
+            assert_eq!(o.refusal.map(|f| f.message), None);
+        }
+        // A driven turn is marked under both names an answer gives it, and refused under either.
+        ORDER.with(|o| *o.borrow_mut() = turned);
+        let table = a.query(&c, &q).unwrap().objects.remove(0);
+        let mut driven: Vec<_> = table.driven.iter().map(|d| d.field.as_str()).collect();
+        driven.sort();
+        assert_eq!(driven, ["rotation_deg", "rotation_quat"]);
+        for (field, value) in [("rotation_deg", json!([0, 90, 0])), ("rotation_quat", json!([0, 1, 0, 0]))] {
+            let o = a.apply(&c, set(&format!("Transform.{field}"), value), &dry).unwrap();
+            assert_eq!(o.refusal.expect("refused").code, RefusalCode::NotPermitted, "{field}");
+        }
+        ORDER.with(|o| *o.borrow_mut() = Default::default());
+        let o = a.apply(&c, set("Transform.scale", json!([2, 2, 2])), &none).unwrap();
+        assert_eq!(o.refusal.map(|f| f.message), None, "with no link bound it is an ordinary field");
+        let table = a.query(&c, &q).unwrap().objects.remove(0);
+        assert!(serde_json::to_value(&table).unwrap().get("driven").is_none(), "left out when empty");
+    }
+
+    /// Two scripts on one object may each have a `Spin`: only the one a link drives is marked, and only where the
+    /// answer has it (@neon-reviewer's review).
+    #[test]
+    fn a_driven_field_is_marked_on_its_own_component_not_its_namesake() {
+        let (a, sa, sb) = two_spins();
+        let world = a.src.snap();
+        let components = &world.modules()[&sa].components;
+        let spin = *components.iter().find(|&&c| world.component_desc(c).unwrap().name() == "Spin").unwrap();
+        let spins = pe_seams::replica::Drive {
+            asset: sa,
+            link: "spins".into(),
+            needs: components.iter().map(|c| c.0).collect(),
+            component: spin.0,
+            fields: None,
+        };
+        let inputs = pe_seams::replica::OrderInputs { drives: vec![spins], ..Default::default() };
+        ORDER.with(|o| *o.borrow_mut() = Arc::new(inputs));
+        let key = |s: &[u8; 32]| format!("Spin@{}", crate::resolve::asset_text(s));
+        let driven = |fields: String| {
+            let q =
+                Query { select: Some(Selector::Name("Lamp".into())), fields: Some(vec![fields]), ..Default::default() };
+            let lamp = a.query(&caller(&[Scope::Read]), &q).unwrap().objects.remove(0);
+            assert!(!lamp.components.is_empty());
+            lamp.driven.into_iter().map(|d| d.component).collect::<Vec<_>>()
+        };
+        assert_eq!(driven(key(&sb)), Vec::<String>::new());
+        assert_eq!(driven(key(&sa)), [key(&sa)]);
+        assert_eq!(driven("*".into()), [key(&sa)]);
+    }
+
+    /// The Table runs a script whose link `sizes` drives its scale and whose link `spins` drives its Spin, once `more`
+    /// has changed the world.
+    fn sized_table(more: impl FnOnce(&mut World, [u8; 32], pe_sim::ComponentId)) -> (Api<Src>, [u8; 32]) {
+        let mut asset = [0; 32];
+        let api = api_with(|w| {
+            let (s, spin) = script_declaring(w, "// a", 30, &["Spin"], true);
+            attach_with(w, 60, s, 10, &spin, 2.0);
+            more(w, s, spin[0]);
+            asset = s;
+        });
+        let world = api.src.snap();
+        let m = &world.modules()[&asset];
+        let spin = *m.components.iter().find(|&&c| world.component_desc(c).unwrap().name() == "Spin").unwrap();
+        let transform = world.component("Transform").unwrap();
+        let scale = transform.fields().iter().position(|f| f.name == "scale").unwrap() as u32;
+        let drive = |link: &str, component: pe_sim::ComponentId, fields| pe_seams::replica::Drive {
+            asset,
+            link: link.into(),
+            needs: m.components.iter().map(|c| c.0).collect(),
+            component: component.0,
+            fields,
+        };
+        let drives = vec![drive("spins", spin, None), drive("sizes", transform.id(), Some(vec![scale]))];
+        ORDER.with(|o| *o.borrow_mut() = Arc::new(pe_seams::replica::OrderInputs { drives, ..Default::default() }));
+        (api, asset)
+    }
+
+    /// What a dry run of `ops` is refused for.
+    fn refused_for(a: &Api<Src>, ops: serde_json::Value) -> Option<(RefusalCode, String)> {
+        let c = caller(&[Scope::Read, Scope::Edit]);
+        let dry = ApplyOpts { mode: Mode::DryRun, ..Default::default() };
+        a.apply(&c, tx(ops), &dry).unwrap().refusal.map(|f| (f.code, f.message))
+    }
+
+    /// A faulted script's links don't run, so they drive nothing: the marks are gone and the fields are edited as any
+    /// other (@engine-architect's review).
+    #[test]
+    fn a_stopped_scripts_links_drive_nothing() {
+        let size = json!([{"op": "set", "id": "/Table", "field": "Transform.scale", "value": [2, 2, 2]}]);
+        let driven = |a: &Api<Src>| {
+            let q = Query {
+                select: Some(Selector::Name("Table".into())),
+                fields: Some(vec!["*".into()]),
+                ..Default::default()
+            };
+            a.query(&caller(&[Scope::Read]), &q).unwrap().objects.remove(0).driven.len()
+        };
+        let (a, _) = sized_table(|_, _, _| ());
+        assert_eq!((refused_for(&a, size.clone()).map(|f| f.0), driven(&a)), (Some(RefusalCode::NotPermitted), 2));
+        let (a, _) = sized_table(|w, s, _| {
+            w.logic_stage(|_, _, _, _, _| ());
+            w.after_logic(CoreFrame(4), &pe_world::script::LogicReport { faults: vec![(s, 3)], ..Default::default() });
+        });
+        assert_eq!((refused_for(&a, size), driven(&a)), (None, 0));
+    }
+
+    /// One change may take a link off an object and set what it drove: the object is judged as the change leaves it. So
+    /// is an undo, which would otherwise be refused whole (@engine-architect's review).
+    #[test]
+    fn a_change_that_takes_the_link_away_may_set_what_it_drove() {
+        let (a, asset) = sized_table(|_, _, _| ());
+        let size = json!({"op": "set", "id": "/Table", "field": "Transform.scale", "value": [2, 2, 2]});
+        let detach = json!({"op": "detach", "script": crate::resolve::asset_text(&asset), "from": ["/Table"]});
+        assert_eq!(refused_for(&a, json!([detach, size])), None);
+        assert_eq!(refused_for(&a, json!([size, detach])), None);
+        assert_eq!(refused_for(&a, json!([size, {"op": "remove", "id": "/Table", "component": "Spin"}])), None);
+        let lamp = json!({"op": "delete", "id": "/Table/Lamp"});
+        assert!(refused_for(&a, json!([size, lamp])).unwrap().1.contains("`sizes`"), "another object's deletion");
+
+        // A change that attached the script and sized the table is undone as a whole.
+        use pe_world::edit::{Op, Target};
+        let world = a.src.snap();
+        let (table, transform) = (Target::Existing(id(10)), world.component("Transform").unwrap());
+        let field = transform.fields().iter().position(|f| f.name == "scale").unwrap() as u16;
+        let back = Op::SetField {
+            id: table,
+            component: transform.id(),
+            instance: 0,
+            field,
+            value: [3.0f32; 3].iter().flat_map(|x| x.to_le_bytes()).collect(),
+        };
+        let tag = pe_world::script::tag_desc(&world.modules()[&asset].v()).id();
+        let off = Op::RemoveRow {
+            id: table,
+            component: tag,
+            instance: 0,
+            tag: world.row_tag_of(id(10), tag).expect("the script is attached"),
+        };
+        let c = caller(&[Scope::Read, Scope::Edit]);
+        let dry = ApplyOpts { mode: Mode::DryRun, ..Default::default() };
+        for (n, ops, code) in [(71, vec![back.clone(), off], None), (72, vec![back], Some(RefusalCode::NotPermitted))] {
+            let made = edit_entry(n, vec![]);
+            let inverse = pe_world::edit::Transaction {
+                inline: vec![],
+                actor: pe_world::edit::Actor::Person,
+                label: None,
+                preconditions: vec![],
+                ops,
+                blobs: vec![],
+            };
+            let applied = pe_seams::Outcome::Applied {
+                created: vec![],
+                overwrote: vec![],
+                notes: vec![],
+                inverse: Some(inverse.encode().into()),
+            };
+            a.log.record(&[stepped(made, ALICE, 4, applied)], None);
+            assert_eq!(a.revert(&c, made.into(), &dry).unwrap().refusal.map(|f| f.code), code, "{n}");
+        }
+    }
+
+    /// Only a write that would change the shared value is refused: not one of the value already there, nor a player's
+    /// own value of a per-player field.
+    #[test]
+    fn a_driven_field_takes_its_own_value_and_a_players() {
+        let (a, _) = sized_table(|_, _, _| ());
+        let set = |field: &str, value: serde_json::Value| json!([{"op": "set", "id": "/Table", "field": field, "value": value}]);
+        assert_eq!(refused_for(&a, set("Transform.scale", json!([1, 1, 1]))), None);
+        assert_eq!(refused_for(&a, set("Spin.speed", json!(2.0))), None);
+        assert!(refused_for(&a, set("Spin.speed", json!(5.0))).unwrap().1.contains("`spins`"));
+        let (a, _) = sized_table(|w, _, spin| {
+            let mode = pe_world::per_player::ModeRow {
+                mode: pe_world::per_player::Mode::Decoupled,
+                selector: pe_world::per_player::Selector::Latest,
+            };
+            let table = pe_world::edit::Target::Existing(id(10));
+            let op = pe_world::edit::Op::SetFieldMode { id: table, component: spin, field: 0, mode: Some(mode) };
+            world_op(w, ALICE, 70, vec![op]);
+        });
+        assert_eq!(refused_for(&a, set("Spin.speed", json!(5.0))), None);
     }
 
     #[test]
@@ -2709,6 +3232,50 @@ mod tests {
             column: None,
             code: None,
         }
+    }
+
+    /// A build port whose builds pass and whose `order_notes` finds the script in a circle of calls.
+    struct Circles(Passes);
+    impl Builds for Circles {
+        fn build(&self, archive: &[u8], deadline: Instant) -> Result<crate::builds::Built, BuildRefused> {
+            self.0.build(archive, deadline)
+        }
+        fn order_notes(
+            &self,
+            _: &crate::builds::Built,
+            _: Option<[u8; 32]>,
+            _: &pe_seams::replica::OrderInputs,
+            _: &WorldSnapshot,
+        ) -> Vec<pe_seams::world_api::Diagnostic> {
+            use pe_seams::world_api::{DiagnosticKind, Severity};
+            let circle = pe_seams::world_api::Diagnostic {
+                kind: DiagnosticKind::Manifest,
+                severity: Severity::Error,
+                message: "a circle of calls".into(),
+                ..order_line()
+            };
+            vec![order_line(), circle]
+        }
+    }
+
+    /// A check that ends in an error refuses the commit, dry and live, and says why; code_check isn't `ok` (logic.md
+    /// 3.8: a circle of scripts calling each other).
+    #[test]
+    fn a_commit_whose_checks_find_an_error_is_refused() {
+        let c = caller(&[Scope::Read, Scope::Edit]);
+        let a = api().with_builds(Arc::new(Circles(Passes(Default::default()))));
+        for opts in [
+            ApplyOpts { mode: Mode::DryRun, ..Default::default() },
+            ApplyOpts { wait: Wait::None, ..Default::default() },
+        ] {
+            let o = a.apply(&c, tx(json!([{"op": "code", "id": "$s", "source": "pub fn s() {}"}])), &opts).unwrap();
+            let f = o.refusal.expect("refused");
+            assert_eq!((o.status, f.code, f.op), (Status::Refused, RefusalCode::Compile, Some(0)));
+            assert_eq!(f.details.unwrap()["diagnostics"][1]["message"], "a circle of calls");
+        }
+        let check = CodeCheck { source: "pub fn s() {}".into(), target: None };
+        let d = a.code_check(&c, &check, Instant::now() + Duration::from_secs(5)).unwrap();
+        assert!(!d.ok && d.diagnostics.contains(&order_line()), "{d:?}");
     }
 
     /// S6 v1.17 (api.md 7): a `code` change's `order` lines, from the build port, are on apply's answer, dry run and

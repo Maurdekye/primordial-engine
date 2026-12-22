@@ -310,23 +310,26 @@ fn get_bytes(r: &mut Reader<'_>, max: usize) -> Result<Vec<u8>, FrameError> {
     Ok(r.bytes(n)?.to_vec())
 }
 
-/// A rendezvous record (6.7): the key and addresses of a peer to dial.
-pub fn encode_rendezvous(key: &PeerId, addrs: &[SocketAddr]) -> Vec<u8> {
+/// A rendezvous record (6.7): a peer's key, its session's tag on its machine's socket (all zeros: not known) and its
+/// addresses. A dial that names no session is dropped at that socket (6.1), so the addresses alone reach nobody.
+pub fn encode_rendezvous(key: &PeerId, tag: [u8; 4], addrs: &[SocketAddr]) -> Vec<u8> {
     let mut o = key.0.to_vec();
+    o.extend_from_slice(&tag);
     put_addrs(&mut o, addrs);
     o
 }
 
-pub fn decode_rendezvous(b: &[u8]) -> Result<(PeerId, Vec<SocketAddr>), FrameError> {
+pub fn decode_rendezvous(b: &[u8]) -> Result<(PeerId, [u8; 4], Vec<SocketAddr>), FrameError> {
     let mut r = Reader(b);
     let key = pe_seams::MemberKey(array(&mut r)?);
+    let tag = array(&mut r)?;
     let addrs = get_addrs(&mut r)?;
     end(&r)?;
-    Ok((key, addrs))
+    Ok((key, tag, addrs))
 }
 
-/// The largest rendezvous record: a key and `MAX_ADDRS` IPv6 addresses.
-pub const MAX_RENDEZVOUS: usize = 32 + 8 + MAX_ADDRS * 19;
+/// The largest rendezvous record: a key, a tag and `MAX_ADDRS` IPv6 addresses.
+pub const MAX_RENDEZVOUS: usize = 32 + 4 + 8 + MAX_ADDRS * 19;
 
 fn put_addrs(o: &mut Vec<u8>, a: &[SocketAddr]) {
     let a = &a[..a.len().min(MAX_ADDRS)];

@@ -1,0 +1,215 @@
+"""Self-test of scripts/ci_rows.py: python -I scripts/test_ci_rows.py. Builds nothing; plays both sides in a scratch
+repository with cargo replaced by canned output."""
+import importlib.util
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+spec = importlib.util.spec_from_file_location("ci_rows", os.path.join(HERE, "ci_rows.py"))
+R = importlib.util.module_from_spec(spec)
+sys.dont_write_bytecode = True
+spec.loader.exec_module(R)
+
+
+def argv(s, kind="pass"):
+    return " ".join(R.test_args(s.split(), kind))
+
+
+class Rules(unittest.TestCase):
+    def bad(self, *a, **kw):
+        self.assertRaises(R.Bad, *a, **kw)
+
+    def test_a_test_row_is_locked_and_runs_every_target(self):
+        self.assertEqual(argv("cargo test -p a --lib -- x::"), "test -p a --lib --locked --no-fail-fast -- x::")
+
+    def test_only_cargo_test_and_only_with_a_crate(self):
+        for s in ("cargo run -p a", "cargo +nightly test -p a", "bash -c x", "cargo test", "cargo test -p a --no-run", "cargo test -p a -- --show-output",
+                  "cargo test -p a -q", "cargo test -p a -- --format=json"):
+            self.bad(argv, s)
+
+    def test_one_is_one_named_test_of_one_target(self):
+        self.assertEqual(argv("cargo test -p a --lib -- m::t", "one"),
+                         "test -p a --lib --locked --no-fail-fast -- m::t --exact --include-ignored")
+        for s in ("cargo test -p a -- m::t", "cargo test -p a --lib", "cargo test -p a --lib -- t u", "cargo test -p a --lib -- m::",
+                  "cargo test --workspace --lib -- t", "cargo test -p a --lib m::x -- m::t", "cargo test -p a --lib --test b -- t", "cargo test -p a -p b --lib -- t", "cargo test -p a --lib -- t --skip x"):
+            self.bad(argv, s, "one")
+
+    def row(self, **kw):
+        return dict({"name": "check 1", "kind": "check", "platform": "linux-x64", "tree": "0" * 40, "patch": None}, **kw)
+
+    def test_a_check_push_can_t_run_a_test(self):
+        self.assertEqual(R.checked(self.row(crates=["pe-app"], features=["logic"]), "check"),
+                         ["check", "--locked", "--all-targets", "-p", "pe-app", "--features", "logic"])
+        for r in (self.row(kind="pass", args=["test", "-p", "a"]), self.row(kind="one", args=["test", "-p", "a", "--lib", "--", "t"]),
+                  self.row(crates=["--config=x"]), self.row(crates=[]), self.row(crates=["a"], features=["--tests"])):
+            self.bad(R.checked, r, "check")
+
+    def test_a_red_names_its_tests_and_nothing_else_does(self):
+        r = self.row(kind="red", name="red 1", args=["test", "-p", "a"])
+        self.bad(R.checked, r, "rows")
+        R.checked(dict(r, fails=["m::t"]), "rows")
+        self.bad(R.checked, dict(r, kind="pass", fails=["m::t"]), "rows")
+        self.bad(R.checked, dict(r, fails=["m::t"], patch="../t1.patch"), "rows")
+
+    def test_branches(self):
+        self.assertEqual(R.kind_of("ci/check-1222104500"), "check")
+        for b in ("ci/batch-1", "main", "ci/rows-", "ci/rows-A", "ci/rows-1/x"):
+            self.bad(R.kind_of, b)
+
+    def test_a_spec_that_can_t_be_read_names_its_line(self):
+        for s in ("run cargo test", "red", "red a b", "each x", "pass tip\n  fail x"):
+            self.bad(R.parse, s)
+
+
+class Judging(unittest.TestCase):
+    RED = {"kind": "red", "fails": ["t::guard"]}
+    FAIL = ["test m::t::guard ... FAILED", "test m::t::other ... ok", "test result: FAILED. 1 passed; 1 failed; 0 ignored; 0"]
+
+    def ok(self, row, rc, lines):
+        return R.judge(row, rc, lines)[0]
+
+    def test_a_red_fails_by_its_named_test(self):
+        self.assertTrue(self.ok(self.RED, 101, self.FAIL))
+        self.assertFalse(self.ok(self.RED, 0, ["test result: ok. 2 passed; 0 failed; 0"]), "it passed")
+        self.assertFalse(self.ok(self.RED, 101, ["error[E0425]: cannot find value"]), "it doesn't compile")
+        self.assertFalse(self.ok({"kind": "red", "fails": ["another"]}, 101, self.FAIL), "another test failed")
+        self.assertFalse(self.ok({"kind": "red", "fails": ["uard"]}, 101, self.FAIL), "a part of a word is no name")
+
+    def test_more_failures_are_told(self):
+        ok, say = R.judge(self.RED, 101, [*self.FAIL, "---- m::t::extra stdout ----"])
+        self.assertTrue(ok)
+        self.assertIn("also failed: m::t::extra", say)
+
+    def test_a_pass_row_ran_something(self):
+        self.assertTrue(self.ok({"kind": "pass"}, 0, ["test result: ok. 2 passed; 0 failed; 0"]))
+        self.assertFalse(self.ok({"kind": "pass"}, 0, ["test result: ok. 0 passed; 0 failed; 5"]))
+        self.assertFalse(self.ok({"kind": "pass"}, 101, self.FAIL))
+
+    def test_one_ran_exactly_one(self):
+        self.assertTrue(self.ok({"kind": "one"}, 0, ["test result: ok. 1 passed; 0 failed; 0", "test result: ok. 0 passed; 0 failed; 0"]))
+        self.assertFalse(self.ok({"kind": "one"}, 0, ["test result: ok. 0 passed; 0 failed; 0"]))
+        self.assertFalse(self.ok({"kind": "one"}, 101, self.FAIL[:1] + ["test result: FAILED. 0 passed; 1 failed; 0"]))
+
+
+class RoundTrip(unittest.TestCase):
+    """pack, then the hosted side, on Windows' line-ending settings too."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.repo = os.path.join(self.dir, "repo")
+        os.mkdir(self.repo)
+        self.back = os.getcwd()
+        os.chdir(self.repo)
+        self.env = dict(os.environ)
+        for k in [k for k in os.environ if k.startswith("GIT_") or k in ("GITHUB_ACTIONS", "GITHUB_STEP_SUMMARY")]:
+            del os.environ[k]
+        for role in ("AUTHOR", "COMMITTER"):
+            os.environ.update({f"GIT_{role}_NAME": "t", f"GIT_{role}_EMAIL": "t@invalid"})
+        R.git("init", "-q", "-b", "main")
+        R.git("config", "core.autocrlf", "true")
+        self.base = self.commit({".gitattributes": b"* text=auto eol=lf\n*.bat text eol=crlf\n", "a.rs": b"one\ntwo\nthree\nfour\nfive\nsix\nseven\n",
+                                 "run.bat": b"x\r\n", "gone.rs": b"g\n"})
+        self.red = self.commit({"a.rs": b"one\ntwo\nthree\nfour\nfive\nsix\nSEVEN\n", "new.bin": bytes(range(256)), "run.bat": b"y\r\n",
+                                "gone.rs": None})
+        R.git("checkout", "-q", "-f", self.base)
+        self.piece1 = self.commit({"a.rs": b"ONE\ntwo\nthree\nfour\nfive\nsix\nseven\n"})
+        self.tip = self.commit({"b.rs": b"b\n"})
+
+    def tearDown(self):
+        os.chdir(self.back)
+        os.environ.clear()
+        os.environ.update(self.env)
+        shutil.rmtree(self.dir, onerror=lambda f, p, e: (os.chmod(p, stat.S_IWRITE), f(p)))
+
+    def commit(self, files):
+        for name, data in files.items():
+            if data is None:
+                os.remove(name)
+            else:
+                with open(name, "wb") as f:
+                    f.write(data)
+        R.git("add", "-A")
+        R.git("commit", "-q", "-m", "c")
+        return R.out("rev-parse", "HEAD")
+
+    def push(self, kind, text):
+        """The commit ci_push.sh would push, checked out; returns its rows."""
+        with open(os.path.join(self.dir, "spec"), "w", encoding="utf-8") as f:
+            f.write(text)
+        R.git("checkout", "-q", "-f", self.tip)
+        R.pack(kind, self.tip, self.base, os.path.join(self.dir, "spec"), ".ci-rows")
+        self.pushed = self.commit({})
+        R.git("checkout", "-q", "-f", self.pushed)
+        os.environ["GITHUB_REF_NAME"] = f"ci/{kind}-1"
+        return R.load(".ci-rows", kind)
+
+    def place(self, i):
+        R.git("checkout", "-q", "-f", self.pushed)
+        folder = os.path.join(self.dir, "rows")
+        shutil.rmtree(folder, ignore_errors=True)
+        shutil.copytree(".ci-rows", folder)
+        R.prepare(str(i), folder)
+        return folder
+
+    def read(self, name):
+        with open(name, "rb") as f:
+            return f.read()
+
+    def test_each_row_gets_its_tree(self):
+        rows = self.push("rows", f"red {self.red}\n run cargo test -p a\n fails t\nred {self.red}\n tree own\n run cargo test -p a\n fails t\n"
+                                 "each\n run cargo test -p a\npass tip\n run cargo test -p a\n on linux-x64\n on windows-x64\n")
+        self.assertEqual([r["name"] for r in rows], ["red 1", "red 2", "pass 1 piece 1", "pass 2 piece 2", "pass 3 tip", "pass 4 tip"])
+        self.place(0)
+        self.assertEqual(self.read("a.rs"), b"ONE\ntwo\nthree\nfour\nfive\nsix\nSEVEN\n", "the red's change, on the batch")
+        self.assertTrue(os.path.exists("b.rs"))
+        self.assertEqual(self.read("new.bin"), bytes(range(256)))
+        self.assertEqual(self.read("run.bat"), b"y\r\n")
+        self.assertFalse(os.path.exists("gone.rs"))
+        self.assertFalse(os.path.exists(".ci-rows"))
+        self.place(1)
+        self.assertEqual(self.read("a.rs"), b"one\ntwo\nthree\nfour\nfive\nsix\nSEVEN\n", "its own tree")
+        self.assertFalse(os.path.exists("b.rs"))
+        self.place(2)
+        self.assertFalse(os.path.exists("b.rs"), "the first piece alone")
+        self.place(4)
+        self.assertEqual(R.out("rev-parse", "HEAD^{tree}"), R.out("rev-parse", f"{self.tip}^{{tree}}"))
+
+    def test_a_red_already_undone_by_the_batch_keeps_its_own_tree(self):
+        rows = self.push("rows", f"red {self.piece1}\n run cargo test -p a\n fails t\n")
+        self.assertEqual(rows[0]["tree"], R.out("rev-parse", f"{self.piece1}^{{tree}}"))
+
+    def test_a_patch_that_doesn_t_give_the_row_s_tree_is_refused(self):
+        self.push("rows", f"red {self.red}\n run cargo test -p a\n fails t\n")
+        folder = os.path.join(self.dir, "rows")
+        shutil.copytree(".ci-rows", folder)
+        with open(os.path.join(folder, "t1.patch"), "rb") as f:
+            data = f.read()
+        with open(os.path.join(folder, "t1.patch"), "wb") as f:
+            f.write(data.replace(b"+SEVEN", b"+EIGHT"))
+        self.assertRaises(R.Bad, R.prepare, "0", folder)
+
+    def test_a_check_branch_refuses_a_test_row(self):
+        self.push("rows", "pass tip\n run cargo test -p a\n")
+        self.assertRaises(R.Bad, R.plan, "ci/check-1")
+
+    def test_run_judges_what_cargo_printed(self):
+        self.push("rows", f"red {self.red}\n run cargo test -p a\n fails guard\n")
+        folder = self.place(0)
+        real = subprocess.Popen
+        for text, code, want in (("test guard ... FAILED\r\n", 101, 0), ("error: no\n", 101, 1), ("test result: ok. 1 passed; 0 failed;\n", 0, 1)):
+            canned = f"import sys; sys.stdout.write({text!r}); sys.exit({code})"
+            R.subprocess.Popen = lambda a, **kw: real([sys.executable, "-I", "-c", canned], **kw)
+            try:
+                self.assertEqual(R.run("0", folder, os.path.join(folder, "out")), want)
+            finally:
+                R.subprocess.Popen = real
+
+
+if __name__ == "__main__":
+    unittest.main()

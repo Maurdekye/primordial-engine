@@ -17,6 +17,9 @@
 //!   members it differs from, each with why, and **Take their world** where the choice is open. The menu fires it
 //!   only after a 1.5 s hold, drawn as the button filling ([`PeoplePage::set_fill`]).
 //!
+//! - **Pictures, sounds and files** (crate::hidden): a section of its own lists whoever's are in the world, here or gone,
+//!   each with Hide or Show, with or without voice. For this player only, like the voice rows.
+//!
 //! It draws through pe-render's list page (page_list.rs), like the Sessions page.
 
 use std::collections::BTreeMap;
@@ -27,18 +30,21 @@ use pe_render::menu::Button;
 use pe_render::page_list::{ListPage, ListSpec, Row, Section};
 use pe_seams::MemberKey;
 
+use crate::hidden::Hidden;
 use crate::settings::{SettingValue, Settings, player_key};
 
 /// The page's first button id (the Sessions page's end below, My Domain's 0x100000 above).
 pub const BASE: u32 = 0x3_0000;
 /// Ids per player.
-const PER: u32 = 5;
+const PER: u32 = 6;
 const QUIETER: u32 = 0;
 const LOUDER: u32 = 1;
 const MUTE: u32 = 2;
 const TAKE: u32 = 3;
 /// (The Private item) Invite this player to the domain, or take the invite back.
 const INVITE: u32 = 4;
+/// Hide this person's pictures, sounds and files from this player, or show them again (crate::hidden).
+const HIDE: u32 = 5;
 /// The most slots before the page starts over.
 const SLOTS: u32 = 0x1000;
 const LAST: u32 = BASE + SLOTS * PER;
@@ -57,10 +63,20 @@ pub fn is_take(id: u32) -> bool {
     owns(id) && (id - BASE) % PER == TAKE
 }
 
-/// A player as the page names them.
+/// A player by key, as every line the game makes names one; the page's rows are drawn with names
+/// ([`crate::player_name::dress_list`]).
 pub fn name(k: &MemberKey) -> String {
-    let hex: String = k.0[..4].iter().map(|b| format!("{b:02x}")).collect();
-    format!("Player {hex}")
+    crate::leave::capitalized(crate::leave::player(*k))
+}
+
+/// What a change says, with how setting it went.
+fn settled(said: String, set: Result<(), crate::settings::SetError>) -> String {
+    match set {
+        Ok(()) => said,
+        // Set in memory, so it took effect; only the file failed.
+        Err(crate::settings::SetError::Save(e)) => format!("{said} (for this run: not saved, {e})"),
+        Err(e) => format!("Couldn't change it: {e}"),
+    }
 }
 
 /// A player's volume and mute in `s`, at their defaults (100 %, not muted) if unset.
@@ -83,6 +99,8 @@ pub struct PeoplePage {
     fill: Option<(u32, u8)>,
     /// (The Private item) The domain's invited keys while it has an Access row to invite to; `None`: no Invite.
     invited: Option<Vec<MemberKey>>,
+    /// (crate::hidden) Whose pictures, sounds and files are in the world, and the setting that hides them.
+    media: Option<(Hidden, Vec<MemberKey>)>,
 }
 
 impl Default for PeoplePage {
@@ -94,6 +112,7 @@ impl Default for PeoplePage {
             split: Vec::new(),
             fill: None,
             invited: None,
+            media: None,
         }
     }
 }
@@ -135,6 +154,11 @@ impl PeoplePage {
     /// Remove); `None` offers none.
     pub fn set_invited(&mut self, invited: Option<Vec<MemberKey>>) {
         self.invited = invited;
+    }
+
+    /// (crate::hidden) Whose pictures, sounds and files are in the world, and the setting that hides them.
+    pub fn set_media(&mut self, media: Option<(Hidden, Vec<MemberKey>)>) {
+        self.media = media;
     }
 
     /// The split rows to show (crate::desync_choice's view).
@@ -210,7 +234,18 @@ impl PeoplePage {
             sections.push(Section { heading: "Worlds split".into(), rows: split_rows, empty: String::new() });
         }
         sections.push(Section { heading: "In this domain".into(), rows, empty: "No one else is here".into() });
-        ListSpec { title: "People".into(), sections, field: None, keypad: false, lines, fill: self.fill }
+        if let Some((hidden, people)) = self.media.clone().filter(|m| !m.1.is_empty()) {
+            let row = |k: &MemberKey| {
+                let id = BASE + self.slot(k) * PER + HIDE;
+                let off = hidden.hides(k);
+                let (detail, label) = if off { ("Hidden, for you only", "Show") } else { ("Shown", "Hide") };
+                Row { text: name(k), detail: detail.into(), dim: off, buttons: vec![Button::new(id, label)] }
+            };
+            let rows = people.iter().map(row).collect();
+            sections.push(Section { heading: "Pictures, sounds and files".into(), rows, empty: String::new() });
+        }
+        let spec = ListSpec { title: "People".into(), sections, field: None, keypad: false, lines, fill: self.fill };
+        crate::player_name::dress_list(spec)
     }
 
     /// A press of `id` ([`owns`]): changes the store and says what changed, or `None` if the press names no one.
@@ -223,6 +258,14 @@ impl PeoplePage {
             crate::invite::ask(k, on);
             let said =
                 if on { format!("Inviting {}…", name(&k)) } else { format!("Taking back {}'s invite…", name(&k)) };
+            self.message = Some(said.clone());
+            return Some(said);
+        }
+        if action == HIDE {
+            let (hidden, _) = self.media.as_ref()?;
+            let off = !hidden.hides(&k);
+            let what = if off { "hidden, for you only" } else { "shown again" };
+            let said = settled(format!("{}'s pictures, sounds and files: {what}", name(&k)), hidden.set(&k, off));
             self.message = Some(said.clone());
             return Some(said);
         }
@@ -239,12 +282,7 @@ impl PeoplePage {
             }
             _ => return None,
         };
-        let said = match s.set(&key, value) {
-            Ok(()) => said,
-            // Set in memory, so it took effect; only the file failed.
-            Err(crate::settings::SetError::Save(e)) => format!("{said} (for this run: not saved, {e})"),
-            Err(e) => format!("Couldn't change it: {e}"),
-        };
+        let said = settled(said, s.set(&key, value));
         self.message = Some(said.clone());
         Some(said)
     }
@@ -334,6 +372,26 @@ mod tests {
         }
         assert_eq!(player(&s, &A).0, 0);
         assert!(!ids(&p.spec(&[A], Some(&s)), 0)[0].2, "Quieter greyed at 0 %");
+    }
+
+    /// Whoever's media is in the world has a row to hide it, gone or not, and without voice too.
+    #[test]
+    fn a_person_s_media_is_hidden_from_its_own_section() {
+        let hidden = Hidden::new(Settings::in_memory());
+        let mut p = PeoplePage::default();
+        p.set_media(Some((hidden.clone(), vec![B])));
+        let spec = p.spec(&[A], None);
+        assert_eq!(spec.sections.len(), 2);
+        let row = &spec.sections[1].rows[0];
+        assert_eq!((row.text.as_str(), row.detail.as_str()), ("Player b2b2b2b2", "Shown"));
+        let id = row.buttons[0].id;
+        assert!(owns(id) && p.press(id, None).is_some_and(|m| m.contains("hidden, for you only")));
+        assert!(hidden.hides(&B) && !hidden.hides(&A));
+        assert_eq!(p.spec(&[A], None).sections[1].rows[0].buttons[0].label, "Show");
+        p.press(id, None);
+        assert!(!hidden.hides(&B));
+        p.set_media(Some((hidden, Vec::new())));
+        assert_eq!(p.spec(&[A], None).sections.len(), 1, "no one's: no section");
     }
 
     /// A player keeps their slot when the list changes, so a press names who the player saw; without voice the rows

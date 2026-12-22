@@ -12,11 +12,11 @@ use crate::math_functions::min_int;
 use crate::recording::buffer::{RecBuffer, SnapReader};
 use crate::types::{
     default_body_def, default_distance_joint_def, default_explosion_def, default_filter_joint_def,
-    default_joint_def, default_motor_joint_def, default_parallel_joint_def,
+    default_joint_def, default_leg_joint_def, default_motor_joint_def, default_parallel_joint_def,
     default_prismatic_joint_def, default_query_filter, default_revolute_joint_def,
     default_shape_def, default_spherical_joint_def, default_weld_joint_def,
     default_wheel_joint_def, BodyDef, BodyType, DistanceJointDef, ExplosionDef, FilterJointDef,
-    JointDef, MotionLocks, MotorJointDef, ParallelJointDef, PrismaticJointDef, QueryFilter,
+    JointDef, LegJointDef, MotionLocks, MotorJointDef, ParallelJointDef, PrismaticJointDef, QueryFilter,
     RevoluteJointDef, ShapeDef, SphericalJointDef, WeldJointDef, WheelJointDef,
 };
 
@@ -187,6 +187,22 @@ impl RecBuffer {
 
     pub fn append_filter_joint_def(&mut self, v: &FilterJointDef) {
         self.append_joint_base(&v.base);
+    }
+
+    pub fn append_leg_joint_def(&mut self, v: &LegJointDef) {
+        self.append_joint_base(&v.base);
+        self.append_vec3(v.drive_velocity);
+        self.append_f32(v.max_drive_force);
+        self.append_bool(v.enable_footing);
+        self.append_f32(v.footing);
+        self.append_f32(v.max_push_force);
+        self.append_f32(v.max_lift_impulse);
+        self.append_f32(v.max_pull_force);
+        self.append_f32(v.ride_rate);
+        self.append_f32(v.max_rise_speed);
+        self.append_f32(v.max_drop_speed);
+        self.append_f32(v.rise_brake);
+        self.append_f32(v.lift_speed);
     }
 
     pub fn append_motor_joint_def(&mut self, v: &MotorJointDef) {
@@ -479,6 +495,24 @@ impl<'a> SnapReader<'a> {
     pub fn filter_joint_def(&mut self) -> FilterJointDef {
         let mut d = default_filter_joint_def();
         d.base = self.joint_base();
+        d
+    }
+
+    pub fn leg_joint_def(&mut self) -> LegJointDef {
+        let mut d = default_leg_joint_def();
+        d.base = self.joint_base();
+        d.drive_velocity = self.vec3();
+        d.max_drive_force = self.f32();
+        d.enable_footing = self.bool();
+        d.footing = self.f32();
+        d.max_push_force = self.f32();
+        d.max_lift_impulse = self.f32();
+        d.max_pull_force = self.f32();
+        d.ride_rate = self.f32();
+        d.max_rise_speed = self.f32();
+        d.max_drop_speed = self.f32();
+        d.rise_brake = self.f32();
+        d.lift_speed = self.f32();
         d
     }
 

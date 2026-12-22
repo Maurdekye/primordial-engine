@@ -463,6 +463,7 @@ impl Builder<'_> {
             components,
             children,
             scripts_not_running: vec![],
+            driven: vec![],
         }))
     }
 }

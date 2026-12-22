@@ -15,6 +15,9 @@
 //!   two installers at once only one edit applies; the other is refused whole and commits nothing.
 //! - **Phase 2** attaches the script to every fixture by path and adds its rows, again behind the root's version.
 //!   A missing or duplicate fixture name refuses the whole edit (pe-api: `not_found`, `ambiguous`).
+//!
+//! The script is compiled on this machine in phase 1, which takes seconds, and until phase 2 the game's buttons do
+//! nothing. [`Install`] says how far it is, for the player who opened the world.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -86,6 +89,81 @@ pub fn next(snap: &WorldSnapshot) -> Option<Step> {
     }
     let pending = snap.pending().values().any(|p| p.source == source && p.void.is_none());
     Some(if pending { Step::Wait } else { Step::Commit })
+}
+
+/// How far the game's install is, for the player who opened the world ([`Installer::state`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Install {
+    /// Its script is being compiled and attached: the game's buttons do nothing yet.
+    Preparing,
+    /// The game is installed: its buttons work.
+    Ready,
+    /// It won't be, in this session.
+    Failed(Failure),
+}
+
+/// Why the game isn't installed, in a player's words.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Failure {
+    /// What went wrong, to follow a colon, with no full stop.
+    pub reason: String,
+    pub help: Help,
+}
+
+/// What the player can do about a [`Failure`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Help {
+    /// Open the tower game again: it starts afresh.
+    OpenAgain,
+    /// The game's own folder is incomplete: unpack the download again.
+    UnpackAgain,
+}
+
+impl Install {
+    /// The line for the player who opened the world, until the game is ready.
+    pub fn line(&self) -> Option<String> {
+        match self {
+            Install::Preparing => Some("Preparing the tower game… The buttons work once it's ready.".into()),
+            Install::Ready => None,
+            Install::Failed(f) => {
+                let help = match f.help {
+                    Help::OpenAgain => "Open it again from the menu.",
+                    Help::UnpackAgain => "Unpack the game again.",
+                };
+                Some(format!("The tower game couldn't start: {}. {help}", f.reason))
+            }
+        }
+    }
+}
+
+impl Failure {
+    fn again(reason: impl Into<String>) -> Failure {
+        Failure { reason: reason.into(), help: Help::OpenAgain }
+    }
+
+    /// Why this session has no build service, which every script needs: a folder that comes with the game is missing or
+    /// broken, or else the service didn't start.
+    pub fn no_builds() -> Failure {
+        let beside =
+            |f: &str| std::env::current_exe().ok().and_then(|e| Some(e.parent()?.join(f).exists())).unwrap_or(false);
+        let folder = if crate::builds::toolchain().is_err() {
+            Some("toolchain")
+        } else {
+            crate::builds::sdk().is_err().then_some("pe-sdk")
+        };
+        Failure::without(folder.map(|f| (f, beside(f))))
+    }
+
+    /// [`Failure::no_builds`] for the folder at fault, if one is, and whether it is there at all.
+    fn without(folder: Option<(&str, bool)>) -> Failure {
+        match folder {
+            Some((f, there)) => {
+                let what = if there { "is damaged" } else { "is missing" };
+                Failure { reason: format!("the {f} folder beside the game {what}"), help: Help::UnpackAgain }
+            }
+            None => Failure::again("this PC couldn't start the script compiler"),
+        }
+    }
 }
 
 /// Why an install edit couldn't be built.
@@ -185,24 +263,54 @@ const BUSY: u32 = 120;
 /// due, until the game is installed, the world isn't a tower world, or the session ends.
 pub struct Installer {
     stop: Arc<AtomicBool>,
+    state: Arc<Mutex<Option<Install>>>,
     worker: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
+/// Stops `installer` (the session ending), waiting up to `within`: `false` if its thread was left behind. It may be
+/// waiting for its build, seconds long, so it is told first, then `kill` ends the session's builds, and only then is it
+/// waited for.
+pub fn stop(installer: Option<Installer>, kill: impl FnOnce(), within: Duration) -> bool {
+    if let Some(i) = &installer {
+        i.stop.store(true, Ordering::Release);
+    }
+    kill();
+    installer.is_none_or(|i| i.stop(within))
+}
+
 impl Installer {
-    /// Starts the installer for `member` (the opener, or a world alone; a joiner never installs).
-    pub fn start(shared: Arc<ApiShared>, api: Arc<dyn WorldApi>, member: MemberKey) -> Option<Installer> {
+    /// Starts the installer for `member` (the opener, or a world alone; a joiner never installs). `builds`: whether the
+    /// session has a build service, or why not ([`Failure::no_builds`]); one never appears later in a session.
+    pub fn start(
+        shared: Arc<ApiShared>,
+        api: Arc<dyn WorldApi>,
+        member: MemberKey,
+        builds: Result<(), Failure>,
+    ) -> Installer {
         let stop = Arc::new(AtomicBool::new(false));
-        let halt = stop.clone();
-        let started = std::thread::Builder::new()
-            .name("pe-tower".into())
-            .spawn(move || install_loop(&shared, &*api, &opener(member), &halt));
-        match started {
-            Ok(h) => Some(Installer { stop, worker: Mutex::new(Some(h)) }),
+        let state = Arc::new(Mutex::new(None));
+        let (halt, says) = (stop.clone(), state.clone());
+        let started = std::thread::Builder::new().name("pe-tower".into()).spawn(move || {
+            let say = |s: Install| *says.lock().unwrap_or_else(|e| e.into_inner()) = Some(s);
+            match install_loop(&shared, &*api, &opener(member), builds, &halt, &|| say(Install::Preparing)) {
+                Ok(true) => say(Install::Ready),
+                Ok(false) => {}
+                Err(f) => say(Install::Failed(f)),
+            }
+        });
+        let worker = match started {
+            Ok(h) => Some(h),
             Err(e) => {
                 crate::err!("pe-app: the tower game won't install: its thread didn't start ({e})");
                 None
             }
-        }
+        };
+        Installer { stop, state, worker: Mutex::new(worker) }
+    }
+
+    /// How far the install is; `None` in a world that isn't a tower world, and before the first look at this one.
+    pub fn state(&self) -> Option<Install> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// Stops the thread (the session ending); waits up to `within`. `false` if it was left behind (it ends by itself
@@ -222,7 +330,17 @@ impl Installer {
     }
 }
 
-fn install_loop(shared: &ApiShared, api: &dyn WorldApi, caller: &Caller, stop: &AtomicBool) {
+/// Installs the game: `Ok(true)` once it is installed, `Ok(false)` if this isn't a tower world or `stop` came first.
+/// `preparing` is called before the first edit.
+fn install_loop(
+    shared: &ApiShared,
+    api: &dyn WorldApi,
+    caller: &Caller,
+    builds: Result<(), Failure>,
+    stop: &AtomicBool,
+    preparing: &dyn Fn(),
+) -> Result<bool, Failure> {
+    let mut builds = Some(builds);
     let (mut seen, mut commits, mut busy) = (0u64, 0u32, 0u32);
     let mut last: Option<(u8, Instant)> = None;
     while !stop.load(Ordering::Acquire) {
@@ -231,15 +349,26 @@ fn install_loop(shared: &ApiShared, api: &dyn WorldApi, caller: &Caller, stop: &
             continue;
         }
         seen = n;
-        let (phase, script) = match next(&snap) {
-            None | Some(Step::Done) => return,
+        let step = match next(&snap) {
+            None => return Ok(false),
+            Some(Step::Done) => return Ok(true),
             Some(Step::OtherSource) => {
                 crate::out!("tower: the game is installed by another build's script; this build installs nothing");
-                return;
+                return Ok(true);
             }
-            Some(Step::Wait) => continue,
-            Some(Step::Commit) => (1, None),
-            Some(Step::Attach(a)) => (2, Some(a)),
+            Some(step) => step,
+        };
+        if let Some(b) = builds.take() {
+            if let Err(f) = b {
+                crate::err!("pe-app: the tower game can't be installed: {}", f.reason);
+                return Err(f);
+            }
+            preparing();
+        }
+        let (phase, script) = match step {
+            Step::Commit => (1, None),
+            Step::Attach(a) => (2, Some(a)),
+            _ => continue,
         };
         if last.is_some_and(|(p, at)| p == phase && at.elapsed() < SETTLE) {
             continue;
@@ -250,7 +379,7 @@ fn install_loop(shared: &ApiShared, api: &dyn WorldApi, caller: &Caller, stop: &
                     "pe-app: the tower game didn't install: its script was submitted {COMMITS} times and never became \
                      active (each one lost to another edit of the game root, or committed and was voided)"
                 );
-                return;
+                return Err(Failure::again(format!("its script was sent {COMMITS} times and never started")));
             }
             commits += 1;
         }
@@ -258,10 +387,15 @@ fn install_loop(shared: &ApiShared, api: &dyn WorldApi, caller: &Caller, stop: &
             Ok(tx) => tx,
             Err(e) => {
                 crate::err!("pe-app: the tower game can't install in this world: {e:?}");
-                return;
+                return Err(Failure::again("a part of the tower world was changed or removed before it was ready"));
             }
         };
-        match api.apply(caller, tx, &ApplyOpts::default()) {
+        let answer = api.apply(caller, tx, &ApplyOpts::default());
+        // The session is ending, and its build was killed: nothing to say.
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        match answer {
             Ok(o) => match o.refusal {
                 None => {
                     crate::out!("tower: install phase {phase} of 2 applied");
@@ -276,7 +410,10 @@ fn install_loop(shared: &ApiShared, api: &dyn WorldApi, caller: &Caller, stop: &
                 // same way every time: say it once and stop.
                 Some(r) => {
                     crate::err!("pe-app: the tower game didn't install: phase {phase} was refused: {r:?}");
-                    return;
+                    return Err(Failure::again(match r.code {
+                        RefusalCode::Compile => "its script didn't compile on this PC",
+                        _ => "the world refused its setup",
+                    }));
                 }
             },
             // pe-api can't serve the call yet: try again after SETTLE, not counted as a submission.
@@ -285,7 +422,7 @@ fn install_loop(shared: &ApiShared, api: &dyn WorldApi, caller: &Caller, stop: &
                     crate::err!(
                         "pe-app: the tower game didn't install: pe-api couldn't serve it for 10 minutes: {e:?}"
                     );
-                    return;
+                    return Err(Failure::again("the script compiler didn't answer for 10 minutes"));
                 }
                 if busy == 0 {
                     crate::out!("tower: install phase {phase} waits ({:?}: {}); retrying", e.code, e.message);
@@ -296,10 +433,11 @@ fn install_loop(shared: &ApiShared, api: &dyn WorldApi, caller: &Caller, stop: &
             }
             Err(e) => {
                 crate::err!("pe-app: the tower game's install stopped: {e:?}");
-                return;
+                return Err(Failure::again("its setup stopped unexpectedly"));
             }
         }
     }
+    Ok(false)
 }
 
 #[cfg(test)]
@@ -324,6 +462,7 @@ mod tests {
                 sdk: Hash([2; 32]),
                 components: vec![pe_world::script::tag_desc(&v)],
                 modes: vec![],
+                local: false,
                 systems: vec![],
                 warnings: vec![],
                 build_ms: 5,
@@ -358,6 +497,81 @@ mod tests {
         assert_eq!(next(&snap), Some(Step::Commit));
         let plane = pe_world::preset::plane_on(LineId(Hash([7; 32])), 5, pe_world::BlobStore::default(), Pos::ORIGIN);
         assert_eq!(next(&plane.snapshot(Frame(0))), None, "no game root, no install");
+    }
+
+    /// A build service whose build runs until it is killed, as a slow compile does.
+    #[derive(Default)]
+    struct Slow {
+        building: AtomicBool,
+        killed: AtomicBool,
+    }
+    struct SlowBuilds(Arc<Slow>);
+    impl Builds for SlowBuilds {
+        fn build(&self, _archive: &[u8], _deadline: Instant) -> Result<Built, BuildRefused> {
+            self.0.building.store(true, Ordering::Release);
+            while !self.0.killed.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(BuildRefused::Unavailable("killed".into()))
+        }
+    }
+
+    /// An installer over `snap`, with its build service.
+    fn installer(snap: Arc<WorldSnapshot>, slow: &Arc<Slow>, builds: Result<(), Failure>) -> Installer {
+        let me = MemberKey([1; 32]);
+        let facts = crate::api::Facts {
+            world_name: "Tower".into(),
+            line: LineId(Hash([7; 32])),
+            rate: pe_seams::SimRate::DEFAULT,
+            me: Some(me),
+        };
+        let ports = crate::api::Ports::new(snap.clone(), facts, || {}).with_builds(Arc::new(SlowBuilds(slow.clone())));
+        // The installer looks at the world from its first published frame on.
+        ports.shared.keep(snap);
+        Installer::start(ports.shared.clone(), ports.api(), me, builds)
+    }
+
+    fn wait_for(what: &str, ready: impl Fn() -> bool) {
+        let until = Instant::now() + Duration::from_secs(30);
+        while !ready() {
+            assert!(Instant::now() < until, "{what}: not within 30 s");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// While the script compiles the player is told the game is being prepared, and leaving then doesn't wait the
+    /// compile out: the builds are killed before the installer is waited for.
+    #[test]
+    fn leaving_while_the_game_compiles_stops_the_compiler_first() {
+        let slow = Arc::new(Slow::default());
+        let i = installer(tower(MemberKey([1; 32])).1, &slow, Ok(()));
+        wait_for("the build", || slow.building.load(Ordering::Acquire));
+        assert_eq!(i.state(), Some(Install::Preparing));
+        let state = i.state.clone();
+        let stopped = stop(Some(i), || slow.killed.store(true, Ordering::Release), Duration::from_secs(10));
+        // A build nobody killed would keep the thread for good: let it end before the test does.
+        slow.killed.store(true, Ordering::Release);
+        assert!(stopped, "the installer was still waiting for its build");
+        assert_eq!(*state.lock().unwrap(), Some(Install::Preparing), "leaving is no failure");
+    }
+
+    /// Without a build service the install fails at once, with a reason a player can act on; a world that isn't the
+    /// tower's says nothing.
+    #[test]
+    fn a_missing_toolchain_is_said_at_once_and_only_in_the_tower_world() {
+        let slow = Arc::new(Slow::default());
+        let missing = Failure::without(Some(("toolchain", false)));
+        assert_eq!(missing.reason, "the toolchain folder beside the game is missing");
+        assert_eq!(missing.help, Help::UnpackAgain);
+        assert_eq!(Failure::without(None).help, Help::OpenAgain);
+        let i = installer(tower(MemberKey([1; 32])).1, &slow, Err(missing.clone()));
+        wait_for("the failure", || i.state().is_some());
+        assert_eq!(i.state(), Some(Install::Failed(missing.clone())));
+        assert!(!slow.building.load(Ordering::Acquire), "nothing was built");
+        let plane = pe_world::preset::plane_on(LineId(Hash([7; 32])), 5, pe_world::BlobStore::default(), Pos::ORIGIN);
+        let i = installer(plane.snapshot(Frame(0)), &slow, Err(missing));
+        wait_for("its thread's end", || i.worker.lock().unwrap().as_ref().is_some_and(|h| h.is_finished()));
+        assert_eq!(i.state(), None);
     }
 
     #[test]

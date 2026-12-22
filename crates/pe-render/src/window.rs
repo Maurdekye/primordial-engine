@@ -72,6 +72,9 @@ pub struct DesktopConfig {
     /// simulation's move feed. `None`: nothing reads it (the demos).
     pub moves: Option<Arc<DesktopMoveFeed>>,
     pub walk: DesktopMoveSettings,
+    /// Told of each display frame as it starts: now, and when the frame is shown. It must not wait. For the local scripts
+    /// (logic.md 7.5).
+    pub on_frame: Option<fn(HostTime, HostTime)>,
 }
 
 /// What a run measured (render.md 13's per-frame numbers, summarized).
@@ -435,6 +438,9 @@ impl DesktopView {
         if let Some(source) = cfg.presenter.mesh_source() {
             renderer.set_mesh_source(source);
         }
+        if let Some(source) = cfg.presenter.face_source() {
+            renderer.set_face_source(source);
+        }
         let f = quat(cfg.eye.orientation) * DVec3::NEG_Z;
         // The inverse of eye_rot: forward is (-sin yaw cos pitch, sin pitch, -cos yaw cos pitch).
         let (yaw, pitch) = ((-f.x).atan2(-f.z), f.y.clamp(-1.0, 1.0).asin());
@@ -582,6 +588,9 @@ impl DesktopView {
         self.report.monitor_mhz = mhz;
         self.pacer.update_period(mhz.map_or(PeriodSource::Measured, PeriodSource::Monitor));
         let display_time = self.pacer.desktop_display_time(now);
+        if let Some(f) = self.cfg.on_frame {
+            f(now, display_time);
+        }
 
         // The walker's sample for the simulation, every frame. With a body for the player in the view, the eye is
         // its head on the rig, which the simulation walks and turns; without one, the fly controls move the eye.

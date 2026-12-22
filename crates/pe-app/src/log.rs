@@ -98,6 +98,12 @@ pub fn open(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The folder this run's log is in, if it has one.
+pub fn folder() -> Option<PathBuf> {
+    let path = std::path::absolute(&lock().file.as_ref()?.path).ok()?;
+    path.parent().map(Path::to_path_buf)
+}
+
 /// Whether `--log` opened a log.
 pub fn is_open() -> bool {
     lock().file.is_some()

@@ -2,6 +2,7 @@
 //! reaches Box3D (4.3 rule 6: no NaN or infinity enters the simulation).
 
 use box3d_rust::math_functions::{Quat, Vec3, is_normalized_quat};
+use pe_core::ids::ObjectId;
 
 use crate::error::PhysicsError;
 use crate::mesh::Mesh;
@@ -257,6 +258,9 @@ pub struct BodyDesc {
     pub bullet: bool,
     pub enable_sleep: bool,
     pub shapes: Vec<ShapeDesc>,
+    /// The physics-based player this body is part of, such as its hand ([`crate::PhysicsWorld::add_legged_player`]):
+    /// it never touches that player's body, nor its other parts. `None` for a body of its own.
+    pub part_of: Option<ObjectId>,
 }
 
 impl BodyDesc {
@@ -275,11 +279,17 @@ impl BodyDesc {
             bullet: false,
             enable_sleep: def.enable_sleep,
             shapes: Vec::new(),
+            part_of: None,
         }
     }
 
     pub fn with_shape(mut self, shape: ShapeDesc) -> BodyDesc {
         self.shapes.push(shape);
+        self
+    }
+
+    pub fn part_of(mut self, player: ObjectId) -> BodyDesc {
+        self.part_of = Some(player);
         self
     }
 
