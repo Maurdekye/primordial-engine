@@ -770,6 +770,8 @@ thread_local! {
     /// `ReplicaConfig::skip_unsigned_roots` for each [`small_pit_with`] built on this thread while set, as a session
     /// has it ([`with_unsigned_skipped`]).
     static PIT_SKIP_UNSIGNED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// [`ReplicaImpl::with_sig_thread_inline`] on each [`small_pit_with`] built on this thread while set.
+    static PIT_SIG_INLINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The small pit with every option: L4's masked jobs and keyframe threshold, M2 F1's signatures.
@@ -820,6 +822,7 @@ fn small_pit_with(
     let live = ReplicaImpl::new(PeWorld::new(world, DomainId(0)), config)
         .expect("a replica")
         .with_fold_budget(Duration::from_secs(3_600));
+    let live = if PIT_SIG_INLINE.with(std::cell::Cell::get) { live.with_sig_thread_inline() } else { live };
     (live, s, late)
 }
 
@@ -2603,6 +2606,72 @@ fn a_line_rooting_only_its_signature_frames_signs_what_one_rooting_every_cut_sig
             assert_eq!((every.5, only.5), (Some(Frame(60)), Some(Frame(56))), "the re-runs' bases");
         }
     }
+}
+
+/// ([`ReplicaImpl::with_sig_thread`]) A line whose signature frames' roots are taken off the step, from the state kept
+/// there, signs what one that takes them in the step signs: the same frames, digests and roots, across an ordinary
+/// rollback and a re-run's swap, and ends in the same state. Its step takes no root at all, and the check finds no
+/// difference. Taken where the job starts, and on a thread. Red with the state of the cut before given to the job.
+#[test]
+fn a_line_whose_signature_roots_are_taken_off_the_step_signs_what_the_step_signs() {
+    const SIG: u64 = 5 * K;
+    const TO: u64 = 16 * SIG;
+    type Wire = fn(ReplicaImpl<PeWorld>) -> ReplicaImpl<PeWorld>;
+    let run = |cap: u64, wire: Wire| {
+        PIT_ON_LOOP_CAP.with(|c| c.set(Some(cap)));
+        let (live, mut s, held) = with_unsigned_skipped(|| small_pit_signing(TO, 16, 10_000, Some(0), Some(60), SIG));
+        PIT_ON_LOOP_CAP.with(|c| c.set(None));
+        let mut live = wire(live.with_reruns().with_swaps(15));
+        let (mut signed, mut rooted, mut held) = (BTreeMap::new(), BTreeSet::new(), held);
+        for f in 1..=TO {
+            if f == 74 {
+                s.add(held.take().expect("held back"));
+            }
+            let rolled = live.advance(Frame(f), &mut s).rolled_back_to.is_some();
+            assert!(!rolled || f >= 74, "the late push is the only change");
+            live.finish_sig_roots();
+            if f % K == 0 && live.live_root(Frame(f)).is_some() {
+                rooted.insert(f);
+            }
+            for q in pe_seams::Replica::sig_points_due(&mut live, None, 64, &s) {
+                signed.insert(q.frame, (f, q.digest, q.root));
+            }
+        }
+        let end =
+            (live.physics().physics_hash().expect("a hash"), live.grid_root(Frame(TO)).expect("its state is kept"));
+        (signed, rooted, end, (live.reruns().swaps, live.faults()), live.sig_counts())
+    };
+    for (cap, swaps) in [(60, 0), (K, 1)] {
+        let step = run(cap, |r| r);
+        assert!(step.0.len() > 10 && !step.1.is_empty(), "cap {cap}: {} frames signed", step.0.len());
+        let inline: Wire = |r| r.with_sig_check(true).with_sig_thread_inline();
+        let thread: Wire = |r| r.with_sig_check(true).with_sig_thread(None);
+        for (how, wire) in [("inline", inline), ("on a thread", thread)] {
+            let off = run(cap, wire);
+            assert_eq!(off.0, step.0, "cap {cap}, {how}: signed at the same ticks, with the same digests and roots");
+            assert_eq!(off.1, BTreeSet::new(), "cap {cap}, {how}: the step takes no root");
+            assert_eq!(off.2, step.2, "cap {cap}, {how}: the same state at the end");
+            assert_eq!((off.3, step.3), ((swaps, 0), (swaps, 0)), "cap {cap}, {how}: swaps and faults");
+            let counts = off.4;
+            assert!(counts.checked > 10 && counts.check_failed == 0 && counts.dropped == 0, "{how}: {counts:?}");
+        }
+    }
+}
+
+/// (The bundle-only diff) A history job's base at a signature frame keeps its rows on a line whose signature roots are
+/// taken off the step: the live line rolls back over the base after the pin, steps through it again, and the diff is
+/// still known. Red with that frame's root left out as the others' are: the diff is unknown and the take asks for all.
+#[test]
+fn a_take_s_diff_is_known_at_a_signature_frame_whose_root_is_taken_off_the_step() {
+    let (diff, counts) = with_unsigned_skipped(|| {
+        PIT_SIG_INLINE.with(|c| c.set(true));
+        let out = history_take_diff(true, true);
+        PIT_SIG_INLINE.with(|c| c.set(false));
+        out
+    });
+    let (want, _) = history_take_diff(true, true);
+    assert_eq!(diff, want, "{counts:?}");
+    assert_eq!((counts.diff_pins, counts.diff_pins_known, counts.diff_unknown), (1, 1, 0), "{counts:?}");
 }
 
 /// (`ReplicaConfig::skip_unsigned_roots`, @design-reviewer's High) The settled state (who may join, the API's settled
