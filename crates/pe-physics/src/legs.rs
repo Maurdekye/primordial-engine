@@ -166,7 +166,7 @@ impl PhysicsWorld {
         self.bodies.insert(id, body);
         self.objects.insert(body.index1, id);
         self.players.insert(id, PlayerState::default());
-        self.bodies_gen = crate::world::fresh_gen();
+        self.bodies_changed(&[id]);
         self.key_added(id, body);
         self.wrote(id);
         self.parked_add();

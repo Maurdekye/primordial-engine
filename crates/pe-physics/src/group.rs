@@ -8,16 +8,17 @@
 
 use box3d_rust::body::make_body_id;
 use box3d_rust::group::{
-    GroupImage, group_closure, group_partition, insert_group, insert_group_into_fresh, save_group,
+    GroupImage, group_closure, group_partition, insert_group, insert_group_into_fresh, save_body, save_group,
 };
 use box3d_rust::id::JointId;
+use box3d_rust::id_free::{GroupKeys, encode_body, encode_group};
 use box3d_rust::solver_set::{FIRST_SLEEPING_SET, STATIC_SET};
 use box3d_rust::types::BodyType;
 use pe_core::ids::ObjectId;
 
 use crate::error::PhysicsError;
 use crate::player::PlayerState;
-use crate::world::{JointEntry, JointKey, JointKind, PhysicsWorld};
+use crate::world::{ANCHOR, JointEntry, JointKey, JointKind, PhysicsWorld};
 
 /// One group's solver state, by object ids.
 #[derive(Clone, Debug)]
@@ -62,6 +63,20 @@ impl BodyGroup {
         self.image.bodies.iter().any(|b| b.shapes.iter().any(|s| s.moved))
     }
 
+    /// The id-free records of the groups its members are in ([`box3d_rust::id_free::encode_group`]), from the image alone:
+    /// what [`PhysicsWorld::group_digests`] hashes for them in the world it was saved from.
+    pub(crate) fn records(&self) -> Vec<box3d_rust::id_free::GroupRecords> {
+        let raw = |ids: &[ObjectId]| ids.iter().map(|o| o.to_u128()).collect::<Vec<u128>>();
+        let (members, statics) = (raw(&self.objects), raw(&self.statics));
+        let extra = |m: usize| {
+            let player = self.players.iter().find(|(o, _)| *o == self.objects[m]);
+            player.map_or_else(Vec::new, |(_, p)| p.bytes().to_vec())
+        };
+        let joint = |j: usize| (self.joints[j].0.0, vec![self.joints[j].1 as u8]);
+        let keys = GroupKeys { members: &members, statics: &statics, body_extra: &extra, joint: &joint };
+        encode_group(&self.image, &keys)
+    }
+
     /// Its size in memory, in bytes ([`GroupImage::bytes`] and the object tables).
     pub fn bytes(&self) -> usize {
         use std::mem::size_of;
@@ -98,6 +113,14 @@ impl BodyGroup {
                     (edge.prev_key, edge.next_key) = (-1, -1);
                 }
             }
+            // Nor is a static body's place among the statics: it moves when another static goes, Box3D keeps the contact's
+            // copy of it right, and insert_group finds it anew.
+            let place = [&mut c.contact.encoded_body_sim_a, &mut c.contact.encoded_body_sim_b];
+            for (encoded, side) in place.into_iter().zip([c.a.0, c.b.0]) {
+                if matches!(side, GroupRef::Static(_)) {
+                    *encoded = -1;
+                }
+            }
         }
         for j in &mut g.image.joints {
             for (edge, side) in j.joint.edges.iter_mut().zip([j.a, j.b]) {
@@ -117,6 +140,17 @@ impl PhysicsWorld {
 
     fn object(&self, index: i32) -> Option<ObjectId> {
         self.objects.get(&(index + 1)).copied()
+    }
+
+    /// What a saved state calls the static body `index`: its object, or [`ANCHOR`].
+    pub(crate) fn static_name(&self, index: i32) -> Option<ObjectId> {
+        self.object(index).or_else(|| (self.anchor.map(|b| b.index1 - 1) == Some(index)).then_some(ANCHOR))
+    }
+
+    /// The static body called `name` ([`Self::static_name`]), if there is one now.
+    pub(crate) fn static_body(&self, name: ObjectId) -> Option<i32> {
+        let body = if name == ANCHOR { self.anchor.as_ref() } else { self.bodies.get(&name) };
+        body.map(|b| b.index1 - 1).filter(|&b| self.world.bodies[b as usize].set_index == STATIC_SET)
     }
 
     /// The group around `seeds` (its members, then the static bodies it touches), each by object id in id order:
@@ -190,7 +224,7 @@ impl PhysicsWorld {
         }
         let statics: Vec<ObjectId> = static_indices
             .iter()
-            .map(|&i| self.object(i).ok_or(PhysicsError::InvalidValue("an unbound static body")))
+            .map(|&i| self.static_name(i).ok_or(PhysicsError::InvalidValue("an unbound static body")))
             .collect::<Result<_, _>>()?;
         let image = save_group(&self.world, &indices, &static_indices)
             .map_err(|_| PhysicsError::InvalidValue("the group can't be saved"))?;
@@ -198,15 +232,23 @@ impl PhysicsWorld {
             .joints
             .iter()
             .map(|gj| {
-                self.joints
-                    .iter()
-                    .find(|(_, e)| e.id.index1 - 1 == gj.joint.joint_id)
-                    .map(|(k, e)| (*k, e.kind))
-                    .ok_or(PhysicsError::InvalidValue("a joint outside the table"))
+                let key =
+                    self.joint_key(gj.joint.joint_id).ok_or(PhysicsError::InvalidValue("a joint outside the table"))?;
+                Ok::<_, PhysicsError>((key, self.joints[&key].kind))
             })
             .collect::<Result<_, _>>()?;
         let players = objects.iter().filter_map(|m| self.players.get(m).map(|p| (*m, *p))).collect();
         Ok(BodyGroup { objects, statics, joints, players, image })
+    }
+
+    /// Whether the body `b` of `id` has the records `group` has for it, its contacts' and joints' own left out.
+    pub(crate) fn as_saved(&self, id: ObjectId, b: i32, group: &BodyGroup) -> Result<bool, PhysicsError> {
+        let Ok(place) = group.objects.binary_search(&id) else { return Ok(false) };
+        let now = save_body(&self.world, b).map_err(|_| PhysicsError::InvalidValue("the body can't be saved"))?;
+        let extra = |p: Option<&PlayerState>| p.map_or_else(Vec::new, |p| p.bytes().to_vec());
+        let then = extra(group.players.iter().find(|(o, _)| *o == id).map(|(_, p)| p));
+        let key = id.to_u128();
+        Ok(encode_body(&now, key, &extra(self.players.get(&id))) == encode_body(&group.image.bodies[place], key, &then))
     }
 
     /// Removes the group's members, their contacts and their joints.
@@ -244,7 +286,9 @@ impl PhysicsWorld {
         if let Some(&m) = group.objects.iter().find(|m| self.bodies.contains_key(m)) {
             return Err(PhysicsError::AlreadyBound(m));
         }
-        let statics: Vec<i32> = group.statics.iter().map(|&s| self.index(s)).collect::<Result<_, _>>()?;
+        let statics: Vec<i32> = (group.statics.iter())
+            .map(|&s| self.static_body(s).ok_or(PhysicsError::NotBound(s)))
+            .collect::<Result<_, _>>()?;
         // Fresh: the fork's insert_group_into_fresh takes the image's step and the end-event index by its parity
         // (the one place that rule lives; checked above, so its moving-body assert holds).
         let (bodies, joints) = if fresh {
@@ -261,7 +305,7 @@ impl PhysicsWorld {
         }
         self.players.extend(group.players.iter().copied());
         // New bound bodies: the hand sync's stale-body pass may not reuse an earlier clean pass (`bodies_gen`).
-        self.bodies_gen = crate::world::fresh_gen();
+        self.bodies_changed(&group.objects);
         for (&(key, kind), &j) in group.joints.iter().zip(&joints) {
             let id = JointId {
                 index1: j + 1,

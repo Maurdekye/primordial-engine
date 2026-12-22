@@ -488,7 +488,7 @@ impl PhysicsWorld {
                 std::sync::Arc::new(crate::grouped::Marks {
                     world: self.world_gen,
                     written: self.written.clone(),
-                    refs: std::sync::Arc::clone(&self.marks_ref),
+                    refs: self.marks_ref.clone(),
                     slept: self.world.solver_sets.iter().map(|s| s.slept_at).collect(),
                 })
             }),
@@ -770,16 +770,28 @@ impl PhysicsWorld {
     ) -> Result<PhysicsWorld, PhysicsError> {
         let mut pw = PhysicsWorld::new(config)?;
         check_settings(&pw.world, image)?;
-        for (kind, hash, bytes) in geometry {
-            pw.images.registry.append(kind, hash, bytes);
-        }
-        pw.images.refresh_slots();
+        pw.take_geometry(geometry);
         restore_into(&mut pw.world, &mut pw.images.slots, image)?;
         pw.set_tables(image)?;
         // Under the canonical rules (`PhysicsConfig::canonical_rules`), key what the image restored.
         if pw.world.canonical_contact_order {
             pw.set_canonical_keys();
         }
+        Ok(pw)
+    }
+
+    fn take_geometry(&mut self, geometry: impl IntoIterator<Item = (GeometryKind, u64, Vec<u8>)>) {
+        for (kind, hash, bytes) in geometry {
+            self.images.registry.append(kind, hash, bytes);
+        }
+        self.images.refresh_slots();
+    }
+
+    /// A new world with no body, and `snapshot`'s geometry in its registry, so that what it saves can be adopted by another
+    /// world made from the same snapshot ([`Self::adopt_image`]).
+    pub(crate) fn empty_with(config: PhysicsConfig, snapshot: &RegistrySnapshot) -> Result<PhysicsWorld, PhysicsError> {
+        let mut pw = PhysicsWorld::new(config)?;
+        pw.take_geometry(snapshot.entries.iter().cloned());
         Ok(pw)
     }
 
@@ -815,7 +827,7 @@ impl PhysicsWorld {
             players.insert(*id, state);
         }
         self.bodies = image.bodies.iter().copied().collect();
-        self.bodies_gen = crate::world::fresh_gen();
+        self.bodies_replaced();
         // Every body's state was replaced by the image's. An image this world saved carries the keyframe-sharing
         // bookkeeping as it was then (E10's marks, their references, the sleep stamps), true again now, so it goes
         // back: a scratch re-step and back leaves no trace (re-solve step 4's restore-marks follow-up). From any other
@@ -826,10 +838,11 @@ impl PhysicsWorld {
         match image.marks.as_deref().filter(|m| m.world == self.world_gen && m.slept.len() == sets) {
             Some(m) => {
                 self.written = m.written.clone();
-                self.marks_ref = std::sync::Arc::clone(&m.refs);
+                self.marks_ref = m.refs.clone();
                 for (set, &t) in self.world.solver_sets.iter_mut().zip(&m.slept) {
                     set.slept_at = t;
                 }
+                box3d_rust::solver_set::order_sleeping_sets(&mut self.world);
             }
             None => {
                 self.written = crate::grouped::Written { all: true, ..Default::default() };

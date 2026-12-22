@@ -1455,6 +1455,10 @@ pub struct ResimRouting {
     /// Rollbacks of the live line to a state above the stamp of an entry shown early as a preview: they don't step
     /// that entry again.
     pub above_preview: u64,
+    /// The check that goes round during play: resting bodies compared with what the saved states hold of them, and those
+    /// that differed. Any is a fault of the engine: something changed a body at rest without saying so.
+    pub resting_checked: u64,
+    pub resting_wrong: u64,
 }
 
 /// One re-simulation ([`ResimReport::ended`]): a rollback re-stepped on the driver's thread, or a re-run job's copy

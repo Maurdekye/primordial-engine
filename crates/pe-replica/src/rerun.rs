@@ -726,6 +726,10 @@ pub struct RerunCounts {
     /// Roll-backs of the live line to a key above the stamp of an entry a preview had written: the entry isn't stepped
     /// again with them, so nothing the re-step runs names what the preview wrote. Masked re-stepping must add it.
     pub above_preview: u64,
+    /// Resting bodies compared with the images the saved states share for them, and those that differed
+    /// ([`pe_seams::ResimRouting::resting_wrong`]).
+    pub resting_checked: u64,
+    pub resting_wrong: u64,
     /// R2's known limit: frames re-stepped inline by rollbacks for changes below a standing swap's T, which roll the
     /// live line back to T (P3's path, not routed).
     pub below_swap_frames: u64,

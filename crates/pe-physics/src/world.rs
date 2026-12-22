@@ -18,9 +18,8 @@ use box3d_rust::id::{BodyId, JointId, ShapeId};
 use box3d_rust::joint::{
     JointType, create_distance_joint, create_filter_joint, create_motor_joint, create_spherical_joint,
     create_weld_joint, destroy_joint, joint_get_body_a, joint_get_body_b, joint_get_local_frame_a,
-    joint_get_local_frame_b, joint_is_valid, joint_set_local_frame_a, joint_wake_bodies,
-    motor_joint_get_max_spring_force, motor_joint_set_angular_velocity, motor_joint_set_carry,
-    motor_joint_set_linear_velocity,
+    joint_get_local_frame_b, joint_set_local_frame_a, joint_wake_bodies, motor_joint_get_max_spring_force,
+    motor_joint_set_angular_velocity, motor_joint_set_carry, motor_joint_set_linear_velocity,
 };
 use box3d_rust::math_functions::{
     Pos, Quat, TRANSFORM_IDENTITY, Transform as BoxTransform, VEC3_ZERO, Vec3, WorldTransform as BoxWorldTransform,
@@ -37,7 +36,9 @@ use box3d_rust::types::{
     BodyType, default_body_def, default_distance_joint_def, default_filter_joint_def, default_motor_joint_def,
     default_query_filter, default_shape_def, default_spherical_joint_def, default_weld_joint_def,
 };
-use box3d_rust::world::{World, world_cast_mover, world_get_awake_body_count, world_set_worker_count};
+use box3d_rust::world::{
+    World, world_cast_mover, world_get_awake_body_count, world_set_worker_count, world_take_workers,
+};
 use pe_core::ids::ObjectId;
 use pe_sim::{SimStore, Transform, WorldTransform};
 
@@ -214,6 +215,48 @@ pub struct Rider {
     pub player: ObjectId,
 }
 
+/// The joints by key, read as that map, and the keys of each kind.
+#[derive(Default)]
+pub(crate) struct JointTable {
+    map: BTreeMap<JointKey, JointEntry>,
+    by_kind: std::collections::BTreeSet<(u8, JointKey)>,
+}
+
+impl std::ops::Deref for JointTable {
+    type Target = BTreeMap<JointKey, JointEntry>;
+    fn deref(&self) -> &BTreeMap<JointKey, JointEntry> {
+        &self.map
+    }
+}
+
+impl FromIterator<(JointKey, JointEntry)> for JointTable {
+    fn from_iter<I: IntoIterator<Item = (JointKey, JointEntry)>>(joints: I) -> JointTable {
+        let map: BTreeMap<_, _> = joints.into_iter().collect();
+        let by_kind = map.iter().map(|(&k, j)| (j.kind as u8, k)).collect();
+        JointTable { map, by_kind }
+    }
+}
+
+impl JointTable {
+    pub(crate) fn insert(&mut self, key: JointKey, joint: JointEntry) {
+        self.remove(&key);
+        self.by_kind.insert((joint.kind as u8, key));
+        self.map.insert(key, joint);
+    }
+
+    pub(crate) fn remove(&mut self, key: &JointKey) -> Option<JointEntry> {
+        let joint = self.map.remove(key)?;
+        self.by_kind.remove(&(joint.kind as u8, *key));
+        Some(joint)
+    }
+
+    /// The keys of `kind`, in order. Costs them, not the others.
+    fn of_kind(&self, kind: JointKind) -> impl Iterator<Item = JointKey> + '_ {
+        let kind = kind as u8;
+        self.by_kind.range((kind, JointKey(0))..=(kind, JointKey(u64::MAX))).map(|&(_, k)| k)
+    }
+}
+
 /// A joint in the table: its Box3D id and its kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct JointEntry {
@@ -259,7 +302,7 @@ pub struct PhysicsWorld {
     /// The bodies' objects by Box3D body index ([`BodyId::index1`]), for [`PhysicsWorld::hits`]: `bodies` the other
     /// way, kept where it changes.
     pub(crate) objects: BTreeMap<i32, ObjectId>,
-    pub(crate) joints: BTreeMap<JointKey, JointEntry>,
+    pub(crate) joints: JointTable,
     /// The static body grabs with no `a` attach to (created on first use).
     pub(crate) anchor: Option<BodyId>,
     /// The bodies whose contacts push with at most a force, N ([`PhysicsWorld::set_contact_cap`]): a setting, like a
@@ -289,12 +332,14 @@ pub struct PhysicsWorld {
     /// A new generation ([`fresh_gen`]) whenever the bound bodies or the players may have changed
     /// ([`PhysicsWorld::bodies_gen`]).
     pub(crate) bodies_gen: u64,
+    /// The latest generations and what each added ([`PhysicsWorld::bodies_added_since`]).
+    added: Added,
     /// The bodies written at the API since the last [`PhysicsWorld::take_written`] (E10's copy-on-write keyframes).
     /// Local, in no image.
     pub(crate) written: crate::grouped::Written,
-    /// What the marks are relative to, by group (its least member): the group's image when its members' marks were
+    /// What the marks are relative to: the groups' images when their members' marks were
     /// last taken ([`crate::grouped`]'s module docs). Local, in no image.
-    pub(crate) marks_ref: std::sync::Arc<BTreeMap<ObjectId, crate::grouped::MarksRef>>,
+    pub(crate) marks_ref: crate::grouped::MarksRef,
     /// What the last restore of a grouped keyframe left in place ([`Self::last_restore`]). Local.
     pub(crate) last_restore: crate::grouped::RestoreCounts,
     /// This world's identity for the marks an image carries ([`crate::grouped::Marks`]): a fresh generation. Local.
@@ -306,6 +351,22 @@ pub struct PhysicsWorld {
     /// Local, in no image.
     pub(crate) parked_adds: u64,
 }
+
+/// The latest generations of the bound bodies ([`PhysicsWorld::bodies_changed`]).
+#[derive(Default)]
+struct Added {
+    /// What every generation after this one added is in `rows`.
+    from: u64,
+    /// Each generation with an object it added; one that added none has one row. In order.
+    rows: std::collections::VecDeque<(u64, Option<ObjectId>)>,
+}
+
+/// The most rows [`Added`] keeps.
+const ADDED_KEPT: usize = 4096;
+
+/// What the static anchor (grabs and joints with no other end) is called where a saved state names the statics: it has no
+/// object. Object ids are hashes, and none is this one.
+pub(crate) const ANCHOR: ObjectId = ObjectId::from_u128(u128::MAX);
 
 /// The source of [`PhysicsWorld::bodies_gen`]'s values: each is handed out once in the process.
 static NEXT_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -553,6 +614,7 @@ impl PhysicsWorld {
         config.validate()?;
         check_length_units()?;
         let config = PhysicsConfig { workers: config.workers.clamp(1, MAX_WORKERS), ..config };
+        let bodies_gen = fresh_gen();
         let mut world = World::new(&config.world_def());
         // Re-solve step 4, L0: the canonical rules, the only rules for engine worlds (D-S2; `PhysicsConfig::canonical_rules`).
         world.canonical_contact_order = config.canonical_rules;
@@ -561,7 +623,7 @@ impl PhysicsWorld {
             config,
             bodies: BTreeMap::new(),
             objects: BTreeMap::new(),
-            joints: BTreeMap::new(),
+            joints: JointTable::default(),
             anchor: None,
             contact_caps: BTreeMap::new(),
             players: BTreeMap::new(),
@@ -574,7 +636,8 @@ impl PhysicsWorld {
             gone_moves: Vec::new(),
             slot_objects: (0, Default::default()),
             coupling_costs: Default::default(),
-            bodies_gen: fresh_gen(),
+            bodies_gen,
+            added: Added { from: bodies_gen, rows: Default::default() },
             written: crate::grouped::Written { all: true, ..Default::default() },
             marks_ref: Default::default(),
             last_restore: Default::default(),
@@ -608,6 +671,13 @@ impl PhysicsWorld {
     pub fn set_workers(&mut self, workers: i32) {
         self.config.workers = workers.clamp(1, MAX_WORKERS);
         world_set_worker_count(&mut self.world, self.config.workers);
+    }
+
+    /// Takes over `old`'s worker threads, which goes on without any: no thread is started, and none of `old`'s ended. The
+    /// results of neither change (D2). For a world that takes another's place in one frame.
+    pub fn take_workers_from(&mut self, old: &mut PhysicsWorld) {
+        world_take_workers(&mut self.world, &mut old.world);
+        (self.config.workers, old.config.workers) = (old.config.workers, 1);
     }
 
     /// The Box3D world, read-only.
@@ -721,7 +791,7 @@ impl PhysicsWorld {
         }
         self.bodies.insert(id, body);
         self.objects.insert(body.index1, id);
-        self.bodies_gen = fresh_gen();
+        self.bodies_changed(&[id]);
         self.key_added(id, body);
         self.wrote(id);
         if desc.kind == BodyKind::Static {
@@ -736,7 +806,7 @@ impl PhysicsWorld {
         self.usable()?;
         self.writable(id)?;
         let body = self.bodies.remove(&id).ok_or(PhysicsError::NotBound(id))?;
-        self.bodies_gen = fresh_gen();
+        self.bodies_changed(&[]);
         self.wrote(id);
         self.contact_caps.remove(&id);
         self.players.remove(&id);
@@ -744,8 +814,12 @@ impl PhysicsWorld {
         let is_static = body_get_type(&self.world, body) == BodyType::Static;
         if is_static {
             self.statics_gen = fresh_gen();
+            // What touches it has its contacts in its own record. One that doesn't quite touch isn't woken by the removal.
+            for id in self.touching(body.index1 - 1) {
+                self.wrote(id);
+            }
         }
-        let jointed = self.world.bodies[(body.index1 - 1) as usize].joint_count > 0;
+        let jointed = self.joints_on(body.index1 - 1);
         destroy_body(&mut self.world, body);
         // A removal row for a body the log carries boxes of (never a static's).
         if self.world.moves.is_some() && !is_static {
@@ -755,11 +829,49 @@ impl PhysicsWorld {
         self.drain_couplings();
         self.objects.remove(&body.index1);
         // Box3D destroyed the attached joints; forget their keys.
-        if jointed {
-            let world = &self.world;
-            self.joints.retain(|_, joint| joint_is_valid(world, joint.id));
+        for key in jointed {
+            self.joints.remove(&key);
         }
         Ok(())
+    }
+
+    /// The keys of the joints on Box3D's body `b`.
+    fn joints_on(&self, b: i32) -> Vec<JointKey> {
+        let mut out = Vec::new();
+        let mut at = self.world.bodies[b as usize].head_joint_key;
+        while at != -1 {
+            out.extend(self.joint_key(at >> 1));
+            at = self.world.joints[(at >> 1) as usize].edges[(at & 1) as usize].next_key;
+        }
+        out
+    }
+
+    /// The key of Box3D's joint `j`: the one it carries for the canonical rules, or, where those are off and a restore
+    /// left it without, found in the table.
+    pub(crate) fn joint_key(&self, j: i32) -> Option<JointKey> {
+        let carried = JointKey(self.world.joints[j as usize].canonical_key);
+        if self.joints.get(&carried).is_some_and(|e| e.id.index1 - 1 == j) {
+            return Some(carried);
+        }
+        self.joints.iter().find(|(_, e)| e.id.index1 - 1 == j).map(|(k, _)| *k)
+    }
+
+    /// The objects with a contact, touching or not, or a joint to Box3D's body `b`.
+    pub(crate) fn touching(&self, b: i32) -> Vec<ObjectId> {
+        let mut out = Vec::new();
+        let mut key = self.world.bodies[b as usize].head_contact_key;
+        while key != -1 {
+            let edges = &self.world.contacts[(key >> 1) as usize].edges;
+            out.extend(self.objects.get(&(edges[(1 - (key & 1)) as usize].body_id + 1)).copied());
+            key = edges[(key & 1) as usize].next_key;
+        }
+        let mut key = self.world.bodies[b as usize].head_joint_key;
+        while key != -1 {
+            let edges = &self.world.joints[(key >> 1) as usize].edges;
+            out.extend(self.objects.get(&(edges[(1 - (key & 1)) as usize].body_id + 1)).copied());
+            key = edges[(key & 1) as usize].next_key;
+        }
+        out
     }
 
     /// Gives every shape a canonical key from its body's object id and its place on the body, and every joint its
@@ -771,7 +883,7 @@ impl PhysicsWorld {
         for (id, body) in bodies {
             self.key_shapes(id, body);
         }
-        for (key, joint) in &self.joints {
+        for (key, joint) in self.joints.iter() {
             self.world.joints[(joint.id.index1 - 1) as usize].canonical_key = key.0;
         }
     }
@@ -806,7 +918,7 @@ impl PhysicsWorld {
                 n += 1;
             }
         }
-        for (key, joint) in &self.joints {
+        for (key, joint) in self.joints.iter() {
             debug_assert_eq!(self.world.joints[(joint.id.index1 - 1) as usize].canonical_key, key.0, "{key:?}");
         }
     }
@@ -833,6 +945,39 @@ impl PhysicsWorld {
     /// from the body set (pe-replica's stale-body pass, E4); never hashed or sent.
     pub fn bodies_gen(&self) -> u64 {
         self.bodies_gen
+    }
+
+    /// The objects whose bodies were added since the bodies' generation was `since`, in any order; one can be here twice,
+    /// or be gone again. A restore adds the bodies it puts back, and none for a group it leaves in place. `None` where
+    /// that isn't known (a generation that isn't this world's, one from before a whole image was restored, or one long
+    /// past): go over [`Self::objects`]. A body the step mask puts back in sight ([`Self::unpark`]) isn't added: a
+    /// caller that passed over parked bodies must remember that it did.
+    pub fn bodies_added_since(&self, since: u64) -> Option<Vec<ObjectId>> {
+        if since == self.bodies_gen {
+            return Some(Vec::new());
+        }
+        let rows = &self.added.rows;
+        let known = since == self.added.from || rows.binary_search_by_key(&since, |&(g, _)| g).is_ok();
+        known.then(|| rows.range(rows.partition_point(|&(g, _)| g <= since)..).filter_map(|&(_, id)| id).collect())
+    }
+
+    /// The bound bodies or the players changed, `added` among them: a new generation ([`Self::bodies_gen`]).
+    pub(crate) fn bodies_changed(&mut self, added: &[ObjectId]) {
+        self.bodies_gen = fresh_gen();
+        let Added { from, rows } = &mut self.added;
+        if added.is_empty() {
+            rows.push_back((self.bodies_gen, None));
+        }
+        rows.extend(added.iter().map(|&id| (self.bodies_gen, Some(id))));
+        while rows.len() > ADDED_KEPT {
+            *from = rows.pop_front().expect("over the limit").0;
+        }
+    }
+
+    /// Every bound body was replaced: a new generation, with nothing known before it.
+    pub(crate) fn bodies_replaced(&mut self) {
+        self.bodies_gen = fresh_gen();
+        self.added = Added { from: self.bodies_gen, rows: Default::default() };
     }
 
     /// The bound objects, in id order.
@@ -1262,12 +1407,12 @@ impl PhysicsWorld {
     /// The keys of every [`JointKind::Grab`] joint, in key order (no Box3D call, so poisoned or not). For pe-replica's
     /// grab pass over held objects only (E4).
     pub fn grab_joints(&self) -> impl Iterator<Item = JointKey> + '_ {
-        self.joints.iter().filter(|(_, j)| j.kind == JointKind::Grab).map(|(&k, _)| k)
+        self.joints.of_kind(JointKind::Grab)
     }
 
     /// The keys of every joint of `kind`, in key order.
     pub fn joints_of(&self, kind: JointKind) -> impl Iterator<Item = JointKey> + '_ {
-        self.joints.iter().filter(move |(_, j)| j.kind == kind).map(|(&k, _)| k)
+        self.joints.of_kind(kind)
     }
 
     /// The kind of the joint under `key`.
@@ -1283,7 +1428,7 @@ impl PhysicsWorld {
             return None;
         }
         let joint = self.joints.get(&key)?;
-        let object = |body: BodyId| self.bodies.iter().find(|&(_, &b)| b == body).map(|(&id, _)| id);
+        let object = |body: BodyId| self.objects.get(&body.index1).copied();
         Some((object(joint_get_body_a(&self.world, joint.id)), object(joint_get_body_b(&self.world, joint.id))))
     }
 
@@ -1463,6 +1608,12 @@ impl PhysicsWorld {
             body_set_max_contact_force(&mut self.world, body, Some(force));
         }
         self.world.step(dt, self.config.sub_steps);
+        // A sleeping body a new static lies next to has a new contact in its record, and nothing woke it.
+        for b in std::mem::take(&mut self.world.quiet_contacts) {
+            if let Some(&id) = self.objects.get(&(b + 1)) {
+                self.wrote(id);
+            }
+        }
         for &(body, _) in &capped {
             body_set_max_contact_force(&mut self.world, body, None);
         }
@@ -1736,7 +1887,7 @@ impl PhysicsWorld {
             h.write_u32(body.generation as u32);
         }
         h.write_u64(self.joints.len() as u64);
-        for (key, joint) in &self.joints {
+        for (key, joint) in self.joints.iter() {
             h.write_u64(key.0);
             h.write_u32(joint.id.index1 as u32);
             h.write_u32(joint.id.generation as u32);

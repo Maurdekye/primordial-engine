@@ -285,27 +285,12 @@ fn whole_key(mut image: WorldImage, physics: &PhysicsWorld) -> Arc<Keyframe> {
 }
 
 /// The bytes of `keys` for the kept policy's cap (L3): each key's own ([`Keyframe::bytes`]: shared groups counted in
-/// every key that holds them, an upper bound), plus each grouped key's base once, unless one of the keys is that base
-/// itself (@engine-architect's Q1 on the ring: a base held only by grouped keys is charged once while they hold it).
+/// every key that holds them, an upper bound).
 pub(crate) fn capped_bytes<'a>(keys: impl IntoIterator<Item = &'a Keyframe>) -> usize {
-    let (mut sum, mut wholes, mut bases) = (0, BTreeSet::new(), BTreeMap::new());
-    for k in keys {
-        sum += k.bytes();
-        match k {
-            Keyframe::Whole { image, .. } => {
-                wholes.insert(Arc::as_ptr(image) as usize);
-            }
-            Keyframe::Grouped(g) => {
-                if let Some(b) = &g.base {
-                    bases.insert(Arc::as_ptr(b) as usize, b.world_bytes().len());
-                }
-            }
-        }
-    }
-    sum + bases.iter().filter(|(p, _)| !wholes.contains(*p)).map(|(_, b)| b).sum::<usize>()
+    keys.into_iter().map(Keyframe::bytes).sum()
 }
 
-/// The bytes `keys` hold, each whole image, base and group image counted once however many keys share it (the cost
+/// The bytes `keys` hold, each whole image and group image counted once however many keys share it (the cost
 /// probe's ring bytes, L3).
 pub(crate) fn unique_bytes<'a>(keys: impl IntoIterator<Item = &'a Keyframe>) -> usize {
     let (mut images, mut groups) = (BTreeMap::new(), BTreeMap::new());
@@ -315,9 +300,6 @@ pub(crate) fn unique_bytes<'a>(keys: impl IntoIterator<Item = &'a Keyframe>) -> 
                 images.insert(Arc::as_ptr(image) as usize, image.world_bytes().len());
             }
             Keyframe::Grouped(g) => {
-                if let Some(b) = &g.base {
-                    images.insert(Arc::as_ptr(b) as usize, b.world_bytes().len());
-                }
                 for s in g.groups.values() {
                     groups.insert(Arc::as_ptr(s) as usize, s.group().bytes());
                 }
@@ -1606,6 +1588,8 @@ pub struct ReplicaImpl<W: WorldModel> {
     origin: Pos,
     frame: Frame,
     reached: Frame,
+    /// Where [`Self::check_a_resting_body`] stopped.
+    resting_at: Option<ObjectId>,
     /// What the live state stepped ([`Vector`]): the entries stamped below `frame` its history applied.
     vector: Vector,
     /// The largest history horizon the source has given ([`EntrySource::horizon`]; v0.1.3 P2), and how many times it
@@ -2287,6 +2271,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             config,
             frame: Frame(0),
             reached: Frame(0),
+            resting_at: None,
             vector: Vector::default(),
             horizon: None,
             horizon_regressions: 0,
@@ -7724,6 +7709,21 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.finish_frame(acc, live)
     }
 
+    /// One resting body a frame, going round, against the image the saved states share for it
+    /// ([`PhysicsWorld::check_resting`]): a write that marked nothing would otherwise stand in every later state and its
+    /// signed value. One that differs is a fault, and the next state is saved afresh.
+    fn check_a_resting_body(&mut self) {
+        match self.physics.check_resting(self.resting_at, 1) {
+            Ok(c) => {
+                self.resting_at = c.next;
+                self.reruns.resting_checked += c.compared as u64;
+                self.reruns.resting_wrong += c.wrong.len() as u64;
+                self.faults += c.wrong.len() as u64;
+            }
+            Err(_) => self.faults += 1,
+        }
+    }
+
     /// The start of [`Self::step`]: `None` when the frame is not stepped (shared scripts and no runner). Row 4b's
     /// off-loop copy calls the three parts itself, one entry at a time, in the same order.
     pub(crate) fn begin_frame(&mut self, live: bool) -> Option<FrameStep> {
@@ -8364,8 +8364,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 }
             }
             if owed || unread {
-                // A grouped key's base isn't in its bytes: at most one whole image per statics generation, which
-                // the key that was it counts while kept (@engine-architect's Low on L3).
                 let bytes = self.ring.get(next).map_or(0, |k| k.image.bytes());
                 self.ring.owe(next, bytes, OWED_KEPT, OWED_BYTES);
             }
@@ -8373,6 +8371,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 self.live.insert(next, root);
             }
             self.note_own_feet(next);
+            if next > self.reached {
+                self.check_a_resting_body();
+            }
             self.reached = self.reached.max(next);
         }
         // With a probe that tracks bodies (`costs::probe_bodies`), every body's digest after this step, to compare
@@ -10578,6 +10579,8 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
             below_swap_frames: c.below_swap_frames,
             kept_by_swap_cost: c.kept_by_swap_cost,
             above_preview: c.above_preview,
+            resting_checked: c.resting_checked,
+            resting_wrong: c.resting_wrong,
             swap_cost_ns: self.resims.swap_cost().map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)),
         };
         report.mask_check = self.play.counts();

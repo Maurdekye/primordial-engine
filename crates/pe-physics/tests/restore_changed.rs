@@ -62,17 +62,19 @@ impl Twins {
         let (a, b) = self.ring.last().unwrap();
         self.fast.restore_keyframe(a).unwrap();
         match b {
-            // Refused, with nothing changed, where a static came or went since: its base brings the statics back.
-            Keyframe::Grouped(g) => {
-                if self.full.reassemble(g).is_err() {
-                    self.full.restore_image(g.base.as_ref().unwrap()).unwrap();
-                    self.full.reassemble(g).unwrap();
-                }
-            }
+            Keyframe::Grouped(g) => self.full.reassemble(g).unwrap(),
             whole => self.full.restore_keyframe(whole).unwrap(),
         }
         let left = if matches!(a, Keyframe::Grouped(_)) { self.fast.last_restore().left } else { 0 };
+        let saved = if let Keyframe::Grouped(g) = a {
+            Some(g.physics_hash().expect("every saved state has its hash"))
+        } else {
+            None
+        };
         self.same("at the restore");
+        if let Some(saved) = saved {
+            assert_eq!(saved, self.fast.physics_hash().unwrap(), "the world is what was saved");
+        }
         left
     }
 }
@@ -86,6 +88,11 @@ fn well_grouped(pw: &PhysicsWorld, key: &Keyframe) {
         bodies += g.members.len();
     }
     assert_eq!(bodies + pw.live_groups().1.len(), pw.objects().count(), "every body but the statics, once");
+    // The keyframe hashes to what the world does, from its images alone, those shared with earlier keyframes included.
+    let (hash, shared, groups) = image.physics_hash_and_groups().expect("a keyframe's statics are settled");
+    let now = pw.physics_hash_and_groups().unwrap();
+    assert_eq!(groups, now.2, "each group's digest");
+    assert_eq!((hash, shared), (now.0, now.1), "the shared part's digest and the whole");
 }
 
 struct Rng(u64);
