@@ -275,6 +275,12 @@ impl BuildFail {
                 (FailReason::Compile, BuildError::Rustc { text, diagnostics, .. }) => {
                     BuildRefused::Failed(rustc_diagnostics(diagnostics, text))
                 }
+                (_, BuildError::NotAllowed(n)) => BuildRefused::Failed(vec![Diagnostic {
+                    file: Some(n.file.clone()),
+                    line: Some(n.line),
+                    column: Some(n.column),
+                    ..diagnostic(DiagnosticKind::Manifest, n.why.clone())
+                }]),
                 (FailReason::Refused, _) => {
                     BuildRefused::Failed(vec![diagnostic(DiagnosticKind::Manifest, e.to_string())])
                 }
@@ -509,6 +515,9 @@ impl Builder {
     /// it gave. A failure is not kept: the next call builds again. Blocks for the build, which takes seconds, and goes
     /// before any API build.
     pub fn build(&self, archive: &[u8]) -> Result<Built, BuildFail> {
+        // Before any module built earlier answers, as in every way in here: a script an older version of the game built
+        // is held to this one's rules.
+        pe_logic::build::check_archive(archive).map_err(BuildFail::Build)?;
         let v = version_of(archive);
         if let Some(b) = self.cached(&v) {
             return Ok(b);
@@ -558,6 +567,11 @@ impl Builder {
         matches: impl Fn(&Built) -> bool,
         attested_by_another: bool,
     ) -> Result<Built, RowFail> {
+        // Before a module from memory or disk answers. Nothing was built, so there is nothing to bundle.
+        if let Err(e) = pe_logic::build::check_archive(archive) {
+            let failed = Failed { reason: e.reason(), module: None, attempts: 1, detail: e.to_string() };
+            return Err(RowFail::Failed { failed, bundle: None });
+        }
         let v = version_of(archive);
         let theirs = |b: &Built| b.described.module == author_module;
         if let Some(b) = self.cached(&v).filter(theirs).filter(|b| matches(b)) {
@@ -719,7 +733,7 @@ impl Builder {
 
 impl Builds for Builder {
     /// The `order` lines for a module this builder built (crate::order_notes): its own components under the ids the
-    /// build gave them, the engine's by the world's table.
+    /// build gave them, the engine's by the world's table, another script's as the runner would bind them.
     fn order_notes(
         &self,
         built: &pe_api::builds::Built,
@@ -731,22 +745,15 @@ impl Builds for Builder {
             .find(|(h, _)| *h == built.module)
             .map(|(_, m)| m.clone());
         let Some(manifest) = manifest else { return Vec::new() };
-        let ids = (manifest.components.iter())
-            .map(|c| {
-                if c.name == pe_logic::pose::NAME {
-                    return pe_logic::pose::ID;
-                }
-                let engine = pe_world::script::ENGINE_COMPONENTS.iter().find(|e| e.name == c.name).map(|e| e.id);
-                let own = built.components.iter().find(|d| d.name() == c.name).map(|d| d.id());
-                engine.or(own).unwrap_or(pe_sim::ComponentId(0))
-            })
-            .collect();
+        let theirs = pe_replica::logic::others(&manifest, Some(snap.modules()), snap.registry());
+        let ids = crate::order_notes::ids_of(&manifest, &built.components, &theirs);
         crate::order_notes::notes(&manifest, ids, built.module, replaces, inputs, snap)
     }
 
     /// An author's build (api.md 7.1): after the attester's builds and the API builds before it, and refused past the
     /// author's time margin, cached or not. rustc's warnings about the script's own source come back with it.
     fn build(&self, archive: &[u8], deadline: Instant) -> Result<pe_api::builds::Built, BuildRefused> {
+        pe_logic::build::check_archive(archive).map_err(|e| BuildFail::Build(e).refused())?;
         let v = version_of(archive);
         let b = match self.cached(&v) {
             Some(b) => b,
@@ -791,6 +798,10 @@ impl Builds for Builder {
                 format!("it won't bind: {why}"),
             )]));
         }
+        // The world would refuse the commit as `Invalid`, with no reason the author could act on.
+        if let Some(why) = pe_world::per_player::too_long(&b.described.components, &b.described.modes) {
+            return Err(BuildRefused::Failed(vec![diagnostic(DiagnosticKind::Manifest, why)]));
+        }
         let (toolchain, sdk) = self.ids;
         // The version's tag with the module's own components: pe-api registers exactly these under the commit, and
         // pe-world refuses a `Register` without exactly one tag (world-model.md 7.9), so without it every live `code`
@@ -810,6 +821,7 @@ impl Builds for Builder {
             sdk,
             components,
             modes: b.described.modes,
+            local: b.described.local,
             systems: b.described.systems,
             warnings: b.warnings.iter().filter_map(rustc_diagnostic).collect(),
             build_ms: b.build_ms,
@@ -838,16 +850,17 @@ fn components_match(b: &Built, p: &PendingCommit) -> bool {
     let mut ids: Vec<_> = b.described.components.iter().map(|c| c.id()).collect();
     ids.push(tag_desc(&p.v()).id());
     ids.sort();
-    // The declared per-player modes too (logic.md 7.4): a mismatch is a description mismatch, the same reason.
-    ids == p.components && b.described.modes == p.modes
+    // The declared per-player modes too (logic.md 7.4): a mismatch is a description mismatch, the same reason. So is
+    // a local script's module, since only a shared script's commit is ever pending (7.5).
+    ids == p.components && b.described.modes == p.modes && !b.described.local
 }
 
-/// Whether `b`'s components, with the version's tag, are active version `row`'s.
+/// Whether `b`'s components, with the version's tag, are active version `row`'s, and its kind (logic.md 7.5).
 fn active_components_match(b: &Built, row: &ModuleRow) -> bool {
     let mut ids: Vec<_> = b.described.components.iter().map(|c| c.id()).collect();
     ids.push(tag_desc(&row.v()).id());
     ids.sort();
-    ids == row.components
+    ids == row.components && b.described.local == row.local
 }
 
 /// Components that differ from the commit's, with the module the author's. One module under one V declares the same
@@ -859,7 +872,8 @@ fn active_components_match(b: &Built, row: &ModuleRow) -> bool {
 /// (@engine-architect's nit on app-b-r1).
 fn components_differ(cached: bool) -> Failed {
     let mut detail =
-        "the module's components differ from the commit's, or its declared per-player modes do".to_string();
+        "the module's components differ from the commit's, or its declared per-player modes or its kind (local or shared) do"
+            .to_string();
     if cached {
         detail.push_str(
             " (the module came from this machine's build cache: nothing was built for this check, so a bug bundle's \
@@ -1620,6 +1634,50 @@ mod tests {
         c.insert(v(200), 200);
         assert_eq!((c.get(&v(1)), c.get(&v(0)), c.get(&v(200))), (None, Some(0), Some(200)));
         assert_eq!(c.by_v.len(), CACHED);
+    }
+
+    /// A script that breaks today's rules is refused on every way into the service, also when a module for it is at hand
+    /// from an earlier build: a machine that kept one decides like a machine that didn't. The author is shown where.
+    #[test]
+    fn a_module_built_earlier_doesnt_carry_its_script_past_the_check() {
+        let inbox = pe_replica::logic::LogicRunner::with_defaults().expect("a runner").inbox();
+        let stack = inbox.thread_stack();
+        std::thread::Builder::new().stack_size(stack).spawn(move || kept_module(inbox)).unwrap().join().unwrap();
+    }
+
+    fn kept_module(inbox: ModuleInbox) {
+        let dir = std::env::temp_dir().join(format!("pe-app-kept-{}", std::process::id()));
+        let toolchain = Toolchain::current().unwrap_or_else(|e| panic!("{e}"));
+        let config = BuildConfig {
+            margin: Duration::from_secs(600),
+            ..BuildConfig::new(toolchain, pe_logic::build::engine_sdk(), dir.clone())
+        };
+        let builder = Builder::new(config, inbox).expect("a builder");
+        let lamp = Path::new(env!("CARGO_MANIFEST_DIR")).join("../pe-logic/tests/scripts/lamp");
+        let built = builder.build(&pe_logic::build::pack(&lamp).expect("packs")).expect("the lamp builds");
+        let source = "// a module the script has no file for\nmod missing;";
+        let refused = pe_api::builds::archive_of(source).expect("packs");
+        let v = version_of(&refused);
+        builder.keep(v, &built);
+        builder.save(&v, &built);
+        let module = built.described.module;
+        assert!(
+            matches!(builder.build(&refused), Err(BuildFail::Build(BuildError::NotAllowed(_)))),
+            "the service's own way"
+        );
+        let e = builder.prebuild(&refused, module).expect_err("a joiner's way");
+        assert_eq!(e.reason, "Refused", "{}", e.detail);
+        match Builds::build(&builder, &refused, Instant::now() + Duration::from_secs(600)) {
+            Err(BuildRefused::Failed(d)) => {
+                assert_eq!(
+                    (d[0].file.as_deref(), d[0].line, d[0].column),
+                    (Some("src/lib.rs"), Some(2), Some(5)),
+                    "{d:?}"
+                )
+            }
+            other => panic!("the author's way: {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

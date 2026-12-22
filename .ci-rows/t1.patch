@@ -1,0 +1,13 @@
+diff --git a/crates/pe-agree/src/node.rs b/crates/pe-agree/src/node.rs
+index be01452a1abf642f0d8125b3f5ddd820b1d93c71..8a19cac4c5c7d812a9dcf0fe6a677d3c42028e7b 100644
+--- a/crates/pe-agree/src/node.rs
++++ b/crates/pe-agree/src/node.rs
+@@ -6278,8 +6278,6 @@ impl Agreement for Node {
+         self.my_head = None;
+         // Pacing counts by seq, on the current chain: with the old one's numbers the new chain would read as held by
+         // everyone until it is as long.
+-        self.own_times.clear();
+-        self.acked.clear();
+         true
+     }
+ 

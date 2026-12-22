@@ -429,7 +429,30 @@ then {}",
                 image.groups.get(l).map(|g| &g.group).ok_or(PhysicsError::InvalidValue("no such group in the image"))
             })
             .collect::<Result<_, _>>()?;
-        self.put_groups_back(&groups, &[], image)
+        self.put_groups_back(&groups, &[], image)?;
+        self.refs_back_to(image.step);
+        Ok(())
+    }
+
+    /// After a restore by groups took the step counter back to `step` with the other bodies left as they are: their
+    /// groups' references ([`MarksRef`]) come back to it too. A reference left at a later step would pass a group that
+    /// woke and slept again before that step as untouched, and the next save would share its old image. A group that
+    /// has slept since before `step` is still shared; one that fell asleep after it is saved afresh once.
+    ///
+    /// A parked body's group keeps its reference: it isn't stepped until it is put back as it was. So
+    /// [`Self::restore_in_place`], which parks every other body right after its restore, doesn't call this.
+    fn refs_back_to(&mut self, step: u64) {
+        let late: Vec<ObjectId> = (self.marks_ref.iter())
+            .filter(|(_, r)| r.step > step && !r.group.members.iter().any(|&m| self.is_parked(m)))
+            .map(|(&l, _)| l)
+            .collect();
+        if late.is_empty() {
+            return;
+        }
+        let refs = Arc::make_mut(&mut self.marks_ref);
+        for l in late {
+            refs.get_mut(&l).expect("just listed").step = step;
+        }
     }
 
     /// Replaces the bodies of `groups` bound now with the groups (in their order), removes `gone` (bodies bound now
@@ -639,6 +662,7 @@ then {}",
     /// A grouped keyframe needs a base ([`GroupedImage::base`]): `prev`'s whole image, or `prev`'s own base, saved
     /// under this world's statics generation now. Without one (no `prev`, a static added or removed since, a
     /// restore from another state's image) the keyframe is whole, and becomes the base of those after it (L3's ring).
+    /// Refused while bodies are parked, with nothing changed, the marks included.
     pub fn save_keyframe(
         &mut self,
         prev: Option<&Keyframe>,
@@ -655,14 +679,12 @@ then {}",
         gate: bool,
     ) -> Result<(Keyframe, GroupedCounts), PhysicsError> {
         self.usable()?;
+        // Refused before the marks are taken: a refused save changes nothing.
+        self.not_parked()?;
         let base = prev.and_then(Keyframe::base).filter(|b| b.statics_gen() == self.statics_gen).cloned();
         // Unsettled statics (no step since a static was added) give a whole keyframe, so every grouped one restores
         // its statics exactly ([`GroupedImage::statics_settled`]).
-        if base.is_some()
-            && self.not_parked().is_ok()
-            && self.statics_settled()
-            && (!gate || self.resting_bodies_share() >= min_resting)
-        {
+        if base.is_some() && self.statics_settled() && (!gate || self.resting_bodies_share() >= min_resting) {
             let moving = self.moving_bodies();
             // A grouped save this world refuses (a joint to the world anchor, which no group can name) falls back to
             // the whole image, so the ring keeps a key wherever `save_image` would (@design-reviewer's L1 on L3).
@@ -761,6 +783,21 @@ then {}",
     /// step and end-event index go back to K's, its event lists cleared ([`ReachRestore::Restored`]). The counts come
     /// with either outcome, for L4's log of the awake share.
     pub fn restore_reach(
+        &mut self,
+        keyframe: &Keyframe,
+        seeds: &[ObjectId],
+        whole_above: f64,
+    ) -> Result<ReachRestore, PhysicsError> {
+        let restored = self.restore_reach_to_park(keyframe, seeds, whole_above)?;
+        if matches!(restored, ReachRestore::Restored { .. }) {
+            self.refs_back_to(keyframe.step());
+        }
+        Ok(restored)
+    }
+
+    /// [`Self::restore_reach`] for a caller that parks every other body next ([`Self::restore_in_place`]): their groups
+    /// keep their references ([`Self::refs_back_to`]).
+    pub(crate) fn restore_reach_to_park(
         &mut self,
         keyframe: &Keyframe,
         seeds: &[ObjectId],

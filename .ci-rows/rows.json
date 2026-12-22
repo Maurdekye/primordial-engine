@@ -1,0 +1,41 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "c2e618d930505c5dd4ebb84fd45d60a1433f5008",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "chains::"
+   ],
+   "fails": [
+    "a_closed_chain_takes_no_more_and_the_next_starts_above_it"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 1 tip",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "40640110a8659bb4b71d8378d03b45632ec666b2",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "chains::"
+   ],
+   "patch": null
+  }
+ ]
+}

@@ -211,8 +211,20 @@ pub struct Presenter {
     /// world's lifting began (its first frame drawn), by this machine's display clock.
     reveal: Option<f64>,
     reveal_from: Option<HostTime>,
+    /// The fog closing in (`crate::fog`), if the app may ask for it: how far it is, the current world
+    /// ([`Batch::world`], its first view drawn or not), the last frame's veil, and whether the world drawn came out of
+    /// shut fog, which its reveal then starts from.
+    fog: Option<Arc<crate::fog::Fog>>,
+    closing: crate::fog::Closing,
+    current_world: u64,
+    veil: f32,
+    from_shut: bool,
     /// Where the renderer reads mesh blobs from, handed to each renderer made for this presenter.
     mesh_source: Option<Arc<dyn crate::mesh::MeshSource>>,
+    /// Where the local player's own values of what is drawn come from (crate::own_looks).
+    own_looks: Option<crate::own_looks::OwnLooksSource>,
+    /// Where local scripts place objects in the picture (crate::placements).
+    placements: Option<crate::placements::PlacementsSource>,
     /// The players' foxes (render.md 8.5), when the app draws them ([`Presenter::set_avatars`]).
     avatars: Option<crate::avatars::Avatars>,
     #[cfg(feature = "audio-trial")]
@@ -237,6 +249,13 @@ pub fn veil_at(t: f64, secs: f64) -> f32 {
     }
     let floor = (-(secs - hold) / tau).exp();
     (((-(t - hold) / tau).exp() - floor) / (1.0 - floor)).clamp(0.0, 1.0) as f32
+}
+
+/// [`veil_at`] for a world that comes out of shut fog (a veil of 2, `crate::fog`): the fog thins to the void's during
+/// the hold, and the rest is the same.
+pub fn veil_from_shut(t: f64, secs: f64) -> f32 {
+    let hold = secs * 0.25;
+    if secs > 0.0 && t < hold { (2.0 - t.max(0.0) / hold) as f32 } else { veil_at(t, secs) }
 }
 
 impl Presenter {
@@ -269,7 +288,14 @@ impl Presenter {
             world_changed: false,
             reveal: None,
             reveal_from: None,
+            fog: None,
+            closing: Default::default(),
+            current_world: 0,
+            veil: 0.0,
+            from_shut: false,
             mesh_source: None,
+            own_looks: None,
+            placements: None,
             #[cfg(feature = "audio-trial")]
             audio_observer: None,
         }
@@ -289,10 +315,25 @@ impl Presenter {
         self.reveal_from = None;
     }
 
+    /// Close the fog in when `fog` asks for it, before a change of world (render.md 6, `crate::fog`).
+    pub fn set_fog(&mut self, fog: Arc<crate::fog::Fog>) {
+        self.fog = Some(fog);
+    }
+
     /// Where mesh blobs are read from (mesh.rs): the app's blob store. The code that makes this presenter's renderer
     /// hands it on ([`Presenter::mesh_source`]).
     pub fn set_mesh_source(&mut self, source: Arc<dyn crate::mesh::MeshSource>) {
         self.mesh_source = Some(source);
+    }
+
+    /// Draw the local player's own values of per-player fields (render.md 7.1), asked of `source` once per frame.
+    pub fn set_own_looks(&mut self, source: crate::own_looks::OwnLooksSource) {
+        self.own_looks = Some(source);
+    }
+
+    /// Draw objects where this machine's local scripts place them (render.md 7.1), asked of `source` once per frame.
+    pub fn set_placements(&mut self, source: crate::placements::PlacementsSource) {
+        self.placements = Some(source);
     }
 
     /// Draw every player as the fox (render.md 8.5) in place of their capsule and head sphere, or stop. With two
@@ -325,6 +366,7 @@ impl Presenter {
     /// track cleared, and the last view forgotten, so nothing of the old world is drawn, blended or counted as a gap.
     /// The run's counters go on. Returns whether it started over.
     fn enter_world(&mut self, batch: &Batch) -> bool {
+        self.current_world = batch.world;
         if batch.world == self.world || batch.views.is_empty() {
             return false;
         }
@@ -344,6 +386,8 @@ impl Presenter {
         self.world = batch.world;
         self.world_changed = true;
         self.reveal_from = None;
+        self.from_shut = self.veil > 1.0;
+        self.closing = Default::default();
         true
     }
 
@@ -536,11 +580,25 @@ impl Presenter {
         let rig = self.drawn.take();
         self.display.set_drawn_rig(rig);
         let display = self.display.frame(FrameInput { view: newest, display_time: now, volumes: &volumes, local });
-        // The white void's veil this frame (render.md 6), from this world's first frame drawn.
-        let veil = match self.reveal {
-            Some(secs) => veil_at(now.secs_since(*self.reveal_from.get_or_insert(now)), secs),
+        // The white void's veil this frame (render.md 6), from this world's first frame drawn, or the closing fog's
+        // where that is thicker. The old world drawn while the new one's first view is awaited stays in it.
+        let reveal = match self.reveal {
+            Some(secs) => {
+                let t = now.secs_since(*self.reveal_from.get_or_insert(now));
+                if self.from_shut { veil_from_shut(t, secs) } else { veil_at(t, secs) }
+            }
             None => self.environment.veil,
         };
+        let veil = match &self.fog {
+            Some(fog) => {
+                let to_shut = fog.closing(self.current_world) || (held && self.veil > 1.0);
+                let veil = reveal.max(self.closing.veil(to_shut, now));
+                fog.drew(self.current_world, self.closing.is_shut());
+                veil
+            }
+            None => reveal,
+        };
+        self.veil = veil;
         #[cfg(feature = "audio-trial")]
         if let Some(observe) = &mut self.audio_observer {
             observe(&display, newest, new, observer_gap, cameras, veil);
@@ -564,7 +622,9 @@ impl Presenter {
         }
         self.last = Some(newest.clone());
         let notices = self.notices.as_mut().map(|n| n.lines(now)).unwrap_or_default();
-        let mut scene = Scene::displayed(newest, &display);
+        let own = self.own_looks.map(|f| f()).unwrap_or_default();
+        let placed = self.placements.map(|f| f()).unwrap_or_default();
+        let mut scene = Scene::displayed_to(newest, &display, &own, &placed);
         if let Some(g) = (self.groups.as_ref())
             .filter(|(_, on)| on.load(std::sync::atomic::Ordering::Relaxed))
             .and_then(|(slot, _)| slot.at(newest.frame))
@@ -656,6 +716,72 @@ mod tests {
         assert_eq!(veil(&mut p, 11_000), 0.0);
         assert_eq!(veil(&mut p, 60_000), 0.0, "and stays lifted");
         assert_eq!(veil_at(0.0, 0.0), 0.0, "a zero-length reveal shows the world at once");
+    }
+
+    /// (Enter, render.md 6) The fog closes over the world drawn when it is asked to, stays shut while the next world's
+    /// first view is awaited, and that world's reveal starts from it: no frame shows either world at the change. Called
+    /// off, it recedes where it is.
+    #[test]
+    fn the_fog_closes_over_a_world_and_the_next_one_comes_out_of_it() {
+        let mut p = Presenter::new(DisplaySettings::default(), EffectSettings::default(), Environment::default(), 60);
+        let fog = Arc::new(crate::fog::Fog::default());
+        p.set_reveal(Some(4.0));
+        p.set_fog(fog.clone());
+        let batch = |world, views: Vec<Arc<FrameView>>| Batch { views, first: 0, world, start: None };
+        let mut ms = 0;
+        let mut draw = |p: &mut Presenter, b: &Batch| {
+            ms += 11;
+            let local = LocalPresentation { display_time: HostTime::from_millis(ms), hands: [None, None] };
+            p.frame_batch(b, &local, &[]).expect("a view was drawn").scene.environment
+        };
+        let old = batch(1, Vec::new());
+        assert_eq!(draw(&mut p, &batch(1, vec![view(3)])).veil, 1.0, "world 1's own reveal");
+        while draw(&mut p, &old).veil > 0.0 {}
+        // Called off half way: it recedes, no frame thicker than the one before.
+        fog.close(1);
+        let mut last = 0.0;
+        for _ in 0..60 {
+            let v = draw(&mut p, &old).veil;
+            assert!(v >= last, "it closes in: {last} to {v}");
+            last = v;
+        }
+        assert!(last > 0.3 && !fog.shut(1), "{last}");
+        fog.open();
+        for _ in 0..70 {
+            let v = draw(&mut p, &old).veil;
+            assert!(v <= last, "it recedes: {last} to {v}");
+            last = v;
+        }
+        assert_eq!(last, 0.0);
+        // Asked again, it shuts in its 1.5 s: under 1 % of a surface 0.2 m away is left.
+        fog.close(1);
+        let mut frames = 0;
+        while !fog.shut(1) {
+            draw(&mut p, &old);
+            frames += 1;
+            assert!(frames < 200, "it never shut");
+        }
+        assert!((130..=140).contains(&frames), "{frames} frames of 11 ms");
+        let e = draw(&mut p, &old);
+        assert_eq!(e.veil, 2.0);
+        assert!((-(e.drawn_fog_density() * 0.2f32).powi(2)).exp() < 0.01);
+        // World 2 begins: its first view is awaited in shut fog, and its reveal goes on from there.
+        for _ in 0..100 {
+            assert_eq!(draw(&mut p, &batch(2, Vec::new())).veil, 2.0, "no frame shows the old world again");
+        }
+        assert_eq!(draw(&mut p, &batch(2, vec![view(1)])).veil, 2.0, "world 2's first frame");
+        last = 2.0;
+        let mut t = 0.0;
+        while t < 4.0 {
+            t += 0.011;
+            let v = draw(&mut p, &batch(2, Vec::new())).veil;
+            assert!(v <= last, "it lifts");
+            if t > 1.0 {
+                assert!((v - veil_at(t, 4.0)).abs() < 1e-3, "from the hold's end, the reveal as it always is ({t} s)");
+            }
+            last = v;
+        }
+        assert_eq!(last, 0.0);
     }
 
     /// World sound follows the reveal (steam-audio-trial.md, "World sound"): the audio observer is given exactly the

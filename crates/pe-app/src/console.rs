@@ -242,7 +242,7 @@ impl Quit {
                 } else {
                     let spawned = std::thread::Builder::new().name("pe-quit".into()).spawn(run);
                     if spawned.is_err() || !self.wait_quit(CLOSE_WAIT) {
-                        crate::err!("pe-app: leave cut short (the console closed before the others confirmed it)");
+                        crate::err!("pe-app: leave cut short (the console closed before the others received it)");
                     }
                 }
             }
@@ -250,7 +250,7 @@ impl Quit {
                 // The polling main thread runs the quit (VR, headless); say so here, as `Run` does.
                 crate::err!("pe-app: quitting ({why})…");
                 if closing && !self.wait_quit(CLOSE_WAIT) {
-                    crate::err!("pe-app: leave cut short (the console closed before the others confirmed it)");
+                    crate::err!("pe-app: leave cut short (the console closed before the others received it)");
                 }
             }
         }

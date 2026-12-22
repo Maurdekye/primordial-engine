@@ -1,0 +1,15 @@
+# A test script for the member list (docs/spec/logic.md 7.5). Its own workspace, as `tally`.
+[package]
+name = "roster"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+pe-sdk = { path = "../../../../pe-sdk" }

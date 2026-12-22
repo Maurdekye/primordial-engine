@@ -298,6 +298,10 @@ impl PeWorld {
                 }
                 None => (Outcome::Refused { op: None, reason: Reason::Malformed }, Effects::default()),
             },
+            Class::Protocol if pe_seams::Return::of(entry).is_some() => match pe_seams::Return::of(entry).flatten() {
+                Some(r) => self.come_back(frame, entry, r.key),
+                None => (Outcome::Refused { op: None, reason: Reason::Malformed }, Effects::default()),
+            },
             Class::Protocol => match pe_seams::Admit::of(entry) {
                 Some(admit) => self.admit(frame, entry, admit),
                 None => (applied(), Effects::default()),
@@ -338,26 +342,54 @@ impl PeWorld {
         if members >= pe_seams::MAX_MEMBERS && !self.world.permits(admit.key, 0) {
             return refused(Reason::Full { limit: pe_seams::MAX_MEMBERS as u32 });
         }
+        self.admit_with(frame, entry, admit.key, admit.role)
+    }
+
+    /// Records `key` with `role` and gives it its hands, for an `Admit` or a `Return` judged already.
+    fn admit_with(&mut self, frame: Frame, entry: &SignedEntry, key: MemberKey, role: u32) -> (Outcome, Effects) {
         // Where it stands: the lowest slot of the genesis row no hand takes, read from the world as it stands when this
         // `Admit` applies (pe-world's `World::join_spawn`, world-model.md 2.4). From the agreed log, the member is
         // recorded whatever its spawn does (`World::admission`, M2 F4b), as pe-seams' membership fold counts it.
         let spawn = self.world.join_spawn();
-        match self.world.admission(entry.entry.line, admit.key, admit.role, frame, spawn) {
+        match self.world.admission(entry.entry.line, key, role, frame, spawn) {
             Ok(a) if a.spawn_failed.is_some() => (
                 Outcome::Applied {
                     created: Vec::new(),
                     overwrote: Vec::new(),
-                    notes: vec![pe_seams::Note::SpawnFailed { key: admit.key }],
+                    notes: vec![pe_seams::Note::SpawnFailed { key }],
                     inverse: None,
                 },
                 Effects::default(),
             ),
             Ok(_) => (applied(), Effects::default()),
-            Err(_) => refused(Reason::Invalid { field: None }),
+            Err(_) => (Outcome::Refused { op: None, reason: Reason::Invalid { field: None } }, Effects::default()),
         }
     }
 
-    /// A forged admin claim (M2 F4b, option A; the user's rulings of 2026-12-08): an `Admit` or a kick by a member
+    /// (M3 A8, 1i) A member back from a new game, by an admin's `Return` (pe-seams membership.rs has the same rule): what
+    /// its leave does, then what an `Admit` with the role it holds here does, both at the entry's place. So its old hands
+    /// and claims go, what they held stays where it is, and it has two new hands at the spawn. Its place on a Private
+    /// domain's list stays, as at a leave. Refused, with nothing changed, for a key that is no member here (its kick or
+    /// leave came first) and for the author's own key; by a member without ADMIN it is a forged claim.
+    fn come_back(&mut self, frame: Frame, entry: &SignedEntry, key: MemberKey) -> (Outcome, Effects) {
+        let refused = |reason| (Outcome::Refused { op: None, reason }, Effects::default());
+        let author = entry.entry.author;
+        if key == author || !self.world.permits(author, 0) {
+            return refused(Reason::NoPermission);
+        }
+        if !self.world.permits(author, perm::ADMIN) {
+            return self.forged_claim(entry);
+        }
+        let Some(role) = self.world.role_of(key) else { return refused(Reason::NoPermission) };
+        let left = self.leave_of(key, entry, false);
+        if !matches!(left.0, Outcome::Applied { .. }) {
+            return left;
+        }
+        let (outcome, _) = self.admit_with(frame, entry, key, role);
+        (outcome, left.1)
+    }
+
+    /// A forged admin claim (M2 F4b, option A; the user's rulings of 2026-12-08): an `Admit`, a `Return` or a kick by a member
     /// without ADMIN at its place. It applies as its author's leave at that place, with `Note::ForgedAdmin`, and the
     /// claimed action does nothing, as pe-seams' membership fold has it.
     fn forged_claim(&mut self, entry: &SignedEntry) -> (Outcome, Effects) {
@@ -379,6 +411,7 @@ impl PeWorld {
         if let Some(p) = self.predict.now {
             // Only from c on: a rollback past an earlier entry, a third member's `Leave` say, applies it again.
             let departs = pe_seams::is_leave(entry)
+                || pe_seams::Return::of(entry).flatten().is_some()
                 || pe_seams::Remove::of(entry).flatten().is_some_and(|r| {
                     matches!(r.reason, RemoveReason::Admin | RemoveReason::Split | RemoveReason::Departed)
                 });
@@ -694,16 +727,21 @@ impl WorldModel for PeWorld {
         self.predict.scratch = scratch;
     }
 
+    /// A local script counts too: the shared step never runs it, but its commit can re-key rows within an entry, which
+    /// a masked re-run must not do. The job notes it at that frame and starts again whole from its base, as at a shared
+    /// version's activation. This rests on no entry ever removing a modules row: a commit and its row's removal in one
+    /// frame would pass unseen, since the job looks after the frame's entries.
     fn scripted(&self) -> bool {
         !self.world.modules().is_empty()
     }
 
     fn script_activations(&self) -> Vec<(AssetId, Hash, Frame)> {
-        self.world.modules().iter().map(|(&asset, m)| (asset, m.author_module, m.activate_at)).collect()
+        // Not a local script's: a machine that can't build one holds back no signature (logic.md 7.5).
+        self.world.shared_modules().map(|(&asset, m)| (asset, m.author_module, m.activate_at)).collect()
     }
 
     fn module_sources(&self) -> Vec<(Hash, u64)> {
-        let rows = self.world.modules().values().map(|m| (m.author_module, m.source.len));
+        let rows = self.world.shared_modules().map(|(_, m)| (m.author_module, m.source.len));
         let pending =
             (self.world.pending().values()).filter(|p| p.void.is_none()).map(|p| (p.author_module, p.source.len));
         let all: std::collections::BTreeMap<Hash, u64> = rows.chain(pending).collect();
@@ -718,8 +756,7 @@ impl WorldModel for PeWorld {
     fn logic_stage(&mut self, frame: Frame, stage: Stage, runner: &mut dyn ScriptRunner) -> LogicFx {
         let scripts: Vec<ScriptRow> = self
             .world
-            .modules()
-            .iter()
+            .shared_modules()
             .filter(|(_, m)| m.activate_at <= frame)
             .map(|(&asset, m)| ScriptRow {
                 asset,
@@ -736,6 +773,7 @@ impl WorldModel for PeWorld {
         let before = self.world.clone();
         let view = self.world.per_player_view();
         let pins = self.world.cycle_pins_shared();
+        let members = self.world.member_list();
         let mut out = self.world.logic_stage(|store, guard, faulted, check, acts| {
             let world = StageWorld {
                 frame,
@@ -747,6 +785,8 @@ impl WorldModel for PeWorld {
                 acts: Some(acts),
                 per_player: view.as_ref(),
                 pins: &pins,
+                modules: Some(before.modules()),
+                members: &members,
             };
             runner.run_stage(stage, &scripts, store, &world)
         });
@@ -869,6 +909,10 @@ impl WorldModel for PeWorld {
     fn settings(&self) -> PhysicsSettings {
         let s = self.world.settings();
         PhysicsSettings { rate: s.rate, gravity: s.gravity, origin: s.origin }
+    }
+
+    fn physical_players(&self) -> bool {
+        self.world.settings().player_kind == pe_world::PlayerKind::Physical
     }
 
     fn snapshot(&self, final_frame: Frame) -> Option<Arc<dyn Any + Send + Sync>> {

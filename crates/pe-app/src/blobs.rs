@@ -28,6 +28,11 @@ impl BlobLoop {
         BlobLoop { fetcher: Fetcher::new(p), scan: true, ..Default::default() }
     }
 
+    /// This machine's member: it asks for blobs from its own key's place on ([`Fetcher::start_from`]).
+    pub(crate) fn start_from(&mut self, me: PeerId) {
+        self.fetcher.start_from(me.0);
+    }
+
     /// Step 1: one Bulk message. A fault is the sender's, counted by the fetcher.
     pub(crate) fn receive(&mut self, from: PeerId, bytes: &Bytes, replica: &dyn Replica, now: HostTime) -> bool {
         let Some(snap) = crate::api::snapshot_of(replica) else { return false };

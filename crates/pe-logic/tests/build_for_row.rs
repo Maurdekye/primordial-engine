@@ -203,8 +203,7 @@ fn rustcs_diagnostics_come_back_parsed_with_the_scripts_own_file_names() {
 
 #[test]
 fn reading_a_file_outside_the_archive_is_refused_on_every_machine() {
-    // On a machine without the file, rustc's "couldn't read" is Refused, like the dep-info check's refusal on one
-    // that has it (logic.md 6.2b), not Compile.
+    // Refused from the source alone, whether this machine has the file or not (logic.md 6.2b), at the first attempt.
     let root = scratch("read-missing");
     let gone = root.join("no-such-file.txt").to_string_lossy().replace('\\', "/");
     let archive = lamp_with(&root, "", &format!("\npub const X: &str = include_str!(\"{gone}\");\n"));

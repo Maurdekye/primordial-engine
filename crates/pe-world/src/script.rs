@@ -51,6 +51,9 @@ pub struct ModuleRow {
     /// activation and never taken from a commit: the script's age in the order within a frame (logic.md 3.5). Never
     /// after `activate_at`.
     pub born: Frame,
+    /// The version is a local script's (logic.md 7.5): each player's own machine runs it for that player, and nothing
+    /// shared depends on whether it does. Kept in the table's flags byte ([`modules_value`]), not in the row's bytes.
+    pub local: bool,
 }
 
 impl ModuleRow {
@@ -134,6 +137,7 @@ impl ModuleRow {
             activate_at,
             faulted,
             born,
+            local: false,
         })
     }
 }
@@ -425,10 +429,12 @@ impl PendingCommit {
 }
 
 /// The modules table's value for one asset (6.6, logic.md 6.2a): its current row, its pending commit, or both.
-/// `flags u8` (bit 0: current, bit 1: pending; at least one), then `u32 len ‖ current row` if present, then the
+/// `flags u8` (bit 0: current, bit 1: pending; at least one; bit 2: the current row is a local script's, logic.md 7.5,
+/// so a shared one's value is as it was before local scripts), then `u32 len ‖ current row` if present, then the
 /// pending commit if present. Strict: anything else does not decode.
 pub(crate) fn modules_value(current: Option<&ModuleRow>, pending: Option<&PendingCommit>) -> Vec<u8> {
-    let mut b = vec![u8::from(current.is_some()) | (u8::from(pending.is_some()) << 1)];
+    let local = current.is_some_and(|m| m.local);
+    let mut b = vec![u8::from(current.is_some()) | (u8::from(pending.is_some()) << 1) | (u8::from(local) << 2)];
     if let Some(m) = current {
         let row = m.to_bytes();
         b.extend_from_slice(&(row.len() as u32).to_le_bytes());
@@ -444,14 +450,14 @@ pub(crate) fn modules_value(current: Option<&ModuleRow>, pending: Option<&Pendin
 pub(crate) fn modules_value_from(b: &[u8]) -> Option<(Option<ModuleRow>, Option<PendingCommit>)> {
     let mut r = Rd(b);
     let flags = r.arr::<1>()?[0];
-    if flags == 0 || flags > 3 {
+    if flags & 3 == 0 || flags > 7 || flags & 5 == 4 {
         return None;
     }
     let current = if flags & 1 != 0 {
         let n = u32::from_le_bytes(r.arr()?) as usize;
         let (row, rest) = r.0.split_at_checked(n)?;
         r.0 = rest;
-        Some(ModuleRow::from_bytes(row)?)
+        Some(ModuleRow { local: flags & 4 != 0, ..ModuleRow::from_bytes(row)? })
     } else {
         None
     };
@@ -644,9 +650,9 @@ pub(crate) struct PerPlayerRekey {
     stones: Vec<(ObjectId, Vec<(crate::per_player::ModeKey, crate::per_player::ModeRow)>)>,
 }
 
-/// Where field `i` of `old` lands on `new` for the per-player tables: the field `map_row` copies it to (same name,
+/// Where field `i` of `old` lands on `new` for the per-player tables and a player's local values (7.5): the field `map_row` copies it to (same name,
 /// kind, count and unit).
-fn map_field(old: &ComponentDesc, new: &ComponentDesc, i: u16) -> Option<u16> {
+pub fn map_field(old: &ComponentDesc, new: &ComponentDesc, i: u16) -> Option<u16> {
     let f = old.fields().get(usize::from(i))?;
     let j = (new.fields().iter())
         .position(|g| g.name == f.name && g.kind == f.kind && g.count == f.count && g.unit == f.unit)?;
@@ -671,6 +677,15 @@ pub(crate) struct Move {
     stone: bool,
 }
 
+impl Move {
+    /// The live rows it touches: the one it takes away and the one it writes. None for a tombstone's.
+    pub(crate) fn rows(&self) -> impl Iterator<Item = (ObjectId, ComponentId)> + use<> {
+        let to = self.to.as_ref().map(|(c, _)| *c);
+        let (object, live) = (self.object, !self.stone);
+        [Some(self.from), to].into_iter().flatten().filter(move |_| live).map(move |c| (object, c))
+    }
+}
+
 /// Maps `row` of `old` onto `new` (7.9): a field with the same name, kind, count and unit copies; anything else starts
 /// at zero. Returns the new row and the losses: a non-zero field zeroed or dropped. Padding is never a loss.
 fn map_row(old: &ComponentDesc, new: &ComponentDesc, row: &[u8]) -> (Vec<u8>, Vec<Loss>) {
@@ -693,10 +708,23 @@ fn map_row(old: &ComponentDesc, new: &ComponentDesc, row: &[u8]) -> (Vec<u8>, Ve
     (out, losses)
 }
 
+/// Whether a script may not remove or move an object in a logic stage ([`World::logic_stage`]).
+pub type StageGuard = Arc<dyn Fn(ObjectId) -> bool + Send + Sync>;
+
+/// The world's check of an engine row a script writes in a logic stage: why it is refused.
+pub type StageCheck = Arc<dyn Fn(ComponentId, ObjectId, &[u8]) -> Result<(), String> + Send + Sync>;
+
 impl World {
     /// The modules table (5.4): each script asset's row.
     pub fn modules(&self) -> &BTreeMap<AssetId, ModuleRow> {
         &self.modules
+    }
+
+    /// The rows of the scripts every machine runs. Whatever decides something shared (what the step runs, which module a
+    /// machine must hold before it signs a frame, what a joiner builds first) reads these, never a local script's
+    /// (logic.md 7.5).
+    pub fn shared_modules(&self) -> impl Iterator<Item = (&AssetId, &ModuleRow)> {
+        self.modules.iter().filter(|(_, m)| !m.local)
     }
 
     /// The modules table's pending commits (logic.md 6.2a): versions waiting for a quorum's attestations, and the
@@ -1089,15 +1117,11 @@ impl World {
     /// Runs one logic stage (9.2a): keeps the stage-start state, then calls `f` with the store, the guard (objects a
     /// script may not remove: held ones), the faulted assets, the row check and the world's side of the physical
     /// commands (7.9). pe-replica builds pe-logic's `StageCtx` from them and returns the runner's report through `f`.
+    /// The guard and the check are shared, since a method's rows are checked from inside its caller's call (logic.md
+    /// 3.8).
     pub fn logic_stage<R>(
         &mut self,
-        f: impl FnOnce(
-            &mut SimStore,
-            &dyn Fn(ObjectId) -> bool,
-            &BTreeSet<AssetId>,
-            &dyn Fn(ComponentId, ObjectId, &[u8]) -> Result<(), String>,
-            &crate::acts::StageActs,
-        ) -> R,
+        f: impl FnOnce(&mut SimStore, &StageGuard, &BTreeSet<AssetId>, &StageCheck, &crate::acts::StageActs) -> R,
     ) -> R {
         self.stage_start = Some(self.store.clone());
         let held: BTreeSet<ObjectId> = self.claims.keys().copied().collect();
@@ -1106,10 +1130,10 @@ impl World {
             shape_limit: self.shape_limit(),
             tombstones: Arc::clone(&self.tombstones),
         };
-        let guard = move |o: ObjectId| held.contains(&o);
+        let guard: StageGuard = Arc::new(move |o: ObjectId| held.contains(&o));
         let faulted: BTreeSet<AssetId> =
             self.modules.iter().filter(|(_, m)| m.faulted.is_some()).map(|(a, _)| *a).collect();
-        let check = self.script_row_checker();
+        let check: StageCheck = Arc::new(self.script_row_checker());
         f(&mut self.store, &guard, &faulted, &check, &acts)
     }
 
@@ -1305,6 +1329,7 @@ mod tests {
             activate_at: Frame(9),
             faulted: Some((Frame(12), 3)),
             born: Frame(4),
+            local: false,
         };
         assert_eq!(ModuleRow::from_bytes(&row.to_bytes()), Some(row.clone()));
         let b = row.to_bytes();
@@ -1315,6 +1340,34 @@ mod tests {
         let mut long = row.to_bytes();
         long.push(0);
         assert_eq!(ModuleRow::from_bytes(&long), None, "strict: nothing after born");
+    }
+
+    /// A local script's mark is one flag bit of the table's value: a shared row's value is what it was, and a mark with
+    /// no current row, or an unknown flag, does not decode.
+    #[test]
+    fn a_local_mark_is_a_flag_of_the_tables_value() {
+        let row = ModuleRow {
+            version: Version { entry: EntryRef(Hash([4; 32])), op: 2 },
+            source: BlobRef { hash: [5; 32], len: 64 },
+            toolchain: Hash([1; 32]),
+            sdk: Hash([2; 32]),
+            author_module: Hash([3; 32]),
+            components: vec![ComponentId(1 << 40)],
+            activate_at: Frame(9),
+            faulted: None,
+            born: Frame(4),
+            local: false,
+        };
+        let marked = ModuleRow { local: true, ..row.clone() };
+        let (s, l) = (modules_value(Some(&row), None), modules_value(Some(&marked), None));
+        assert_eq!((s[0], l[0], s[1..] == l[1..]), (1, 5, true));
+        assert_eq!(modules_value_from(&s), Some((Some(row), None)));
+        assert_eq!(modules_value_from(&l), Some((Some(marked), None)));
+        for flags in [4, 6, 9] {
+            let mut b = l.clone();
+            b[0] = flags;
+            assert_eq!(modules_value_from(&b), None, "flags {flags}");
+        }
     }
 
     /// The pending row's failures round-trip, and decoding is strict: out of order, a non-voter, a voter that also

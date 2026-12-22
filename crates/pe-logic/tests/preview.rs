@@ -60,7 +60,13 @@ fn decl(k: u8, born: u64, systems: Vec<System>) -> Decl {
         modes: Vec::new(),
         bytes: Arc::from([]),
     };
-    Decl { key: key(k), born, manifest: Arc::new(manifest), ids: NAMES.iter().map(|(_, id)| *id).collect() }
+    Decl {
+        key: key(k),
+        born,
+        manifest: Arc::new(manifest),
+        ids: NAMES.iter().map(|(_, id)| *id).collect(),
+        stopped: false,
+    }
 }
 
 /// The physics step: reads all of Transform, writes its chunk, pos and rot (pe-replica's table).
@@ -285,4 +291,27 @@ fn a_pin_on_an_own_component_moves_with_the_version_and_a_rename_drops_it() {
         preview(&world, &version("Mine", x3, ["hp", "max"], 1), Some(key(2)), &physics(), std::slice::from_ref(&pin));
     assert_eq!(p.pins.len(), 1, "{p:?}");
     assert!(p.pins[0].dropped && p.pins[0].was == PinUse::Cut && p.pins[0].now == PinUse::Unused, "{p:?}");
+}
+
+/// A stopped script's writes hide nothing and are hidden by nothing, until a new version of it takes its place, at the
+/// stopped one's age.
+#[test]
+fn a_stopped_script_counts_only_once_a_new_version_replaces_it() {
+    let writer = |name: &str| vec![sys(name, Stage::PrePhysics, &[("C", Access::Write, whole(Access::Write))])];
+    let (mut old, running) = (decl(1, 1, writer("w")), decl(2, 2, writer("v")));
+    let hides = |world: &[Decl], candidate: &Decl, replaces| {
+        let p = preview(world, candidate, replaces, &Physics::default(), &[]);
+        p.hides.iter().map(|h| (h.other.clone(), h.mine_stands)).collect::<Vec<_>>()
+    };
+    let fresh = decl(3, u64::MAX, writer("u"));
+    let (one, two) = (Some((key(1), "w".to_string())), Some((key(2), "v".to_string())));
+    assert_eq!(hides(&[old.clone(), running.clone()], &fresh, None), [(one, true), (two.clone(), true)]);
+    old.stopped = true;
+    let world = [old, running];
+    assert_eq!(hides(&world, &fresh, None), [(two.clone(), true)]);
+    assert_eq!(
+        hides(&world, &decl(1, 1, writer("w")), Some(key(1))),
+        [(two, false)],
+        "the older one's write is hidden"
+    );
 }

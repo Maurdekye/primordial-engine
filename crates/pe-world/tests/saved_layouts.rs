@@ -1,82 +1,58 @@
 //! What a saved home holds, frozen (world-model.md 3.2, release compatibility A9; the user, 2026-12-21: saved homes and
-//! worlds always open in later versions). A home's rows are raw bytes with no layout beside them (content format 1), so
-//! a component whose fields change under the same id would misread every home saved before, with no error if its size
-//! stays the same.
+//! worlds always open in later versions). `pe_world::saved` has the layouts that saves were written with.
 //!
-//! **If a test here fails, don't edit its table to match.** A changed layout takes a new component id
+//! **If a test here fails, don't edit the frozen table to match.** A changed layout takes a new component id
 //! (`ids`, handed out by @world-model) and a converter from the old one; a numbered value is only added at the end.
-//! The first release that saves a new component, numbered value or wider range also raises `content::VERSION`: an older
-//! build knows a newer save by that number alone.
+//! The commit that lands a new numbered value or a wider range also raises `content::VERSION`: the component table doesn't
+//! show it, so an older build knows such a save by that number alone. A new component needs no new number, since the
+//! table names it.
 
-use pe_sim::{Component, ComponentId, Transform};
-use pe_world::components::{
-    Appearance, Body, Folder, Light, Name, Protection, Shape, SimSize, Sound, Starter, body_kind, ids, light_kind,
-    shape_kind, sound_flags, sound_gen, sound_kind,
-};
-use pe_world::content::Content;
-use pe_world::preset::home::home_on;
+use pe_sim::ComponentId;
+use pe_world::components::{Sound, body_kind, ids, light_kind, shape_kind, sound_flags, sound_gen, sound_kind};
+use pe_world::content::{Content, ContentError, MAGIC};
+use pe_world::preset::home::{home_on, starter};
+use pe_world::saved::{FORMAT_1, SINCE_FORMAT_1, saved, saved_desc};
+use pe_world::test_util::rehash;
 
-/// (id, name, row size, schema hash: the name, every field's name, kind, offset, count and unit).
-type Layout = (u128, String, usize, u64);
-
-fn layout<T: Component>() -> Layout {
-    let d = T::desc();
-    (d.id().0, d.name().to_string(), d.size(), d.schema_hash())
-}
-
-/// Every component a home can hold, as v0.2.0 shipped them. The same in every kit back to the first that saved homes
-/// (2026-11-28), but for `Sound`, which came later.
-const FROZEN: [(u128, &str, usize, u64); 11] = [
-    (2, "Transform", 80, 0xdf07_3e78_2cfa_4a9e),
-    (3, "Name", 40, 0xbefc_a367_0075_0c95),
-    (4, "Shape", 64, 0xb3c7_2327_bf28_c909),
-    (5, "Body", 32, 0x1867_3876_ba23_aa85),
-    (7, "Appearance", 80, 0x0deb_6ce4_0ded_5bf2),
-    (8, "Light", 32, 0x7ff2_f1e5_9b7b_899c),
-    (10, "SimSize", 8, 0xfc94_4f47_5c10_d9a1),
-    (11, "Protection", 32, 0xc760_c253_f39d_c4bb),
-    (14, "Folder", 4, 0xd96e_a43b_5d95_f569),
-    (15, "Starter", 8, 0x0ab9_ac2d_08e5_ebf1),
-    (17, "Sound", 96, 0x9aff_8861_7224_66fa),
-];
-
-/// Ids whose rows no save holds: they last as long as a session, whose members run one build. They move to [`FROZEN`]
+/// Ids whose rows no save holds: they last as long as a session, whose members run one build. They join the frozen ones
 /// when whole worlds are saved.
-const SESSION_ONLY: [ComponentId; 7] =
-    [ComponentId::NODE, ids::BODY_STATE, ids::HAND, ids::PLAYER, ids::LIMITS, ids::ACCESS, ids::INVITED];
-
-/// Components no release has saved yet: they may still change. The first release that ships one moves it to [`FROZEN`].
-const UNRELEASED: [ComponentId; 0] = [];
+const SESSION_ONLY: [ComponentId; 8] = [
+    ComponentId::NODE,
+    ids::BODY_STATE,
+    ids::HAND,
+    ids::PLAYER,
+    ids::LIMITS,
+    ids::ACCESS,
+    ids::INVITED,
+    ids::PLAYER_NAME,
+];
 
 #[test]
 fn a_saved_component_never_changes_its_layout() {
-    let now = [
-        layout::<Transform>(),
-        layout::<Name>(),
-        layout::<Shape>(),
-        layout::<Body>(),
-        layout::<Appearance>(),
-        layout::<Light>(),
-        layout::<SimSize>(),
-        layout::<Protection>(),
-        layout::<Folder>(),
-        layout::<Starter>(),
-        layout::<Sound>(),
-    ];
-    let frozen = FROZEN.map(|(id, n, size, h)| (id, n.to_string(), size, h));
-    for (was, is) in frozen.iter().zip(&now) {
-        assert_eq!(was, is, "a saved component changed under its id (left: frozen; all now: {now:#x?})");
+    for l in FORMAT_1.iter().chain(&SINCE_FORMAT_1) {
+        let d = saved_desc(ComponentId(l.0))
+            .unwrap_or_else(|| panic!("{} is in saves, which would be refused without it", l.1));
+        let is = (d.id().0, d.name(), d.size(), d.schema_hash());
+        assert_eq!(*l, is, "a saved component changed under its id (left: frozen; its hash is now {:#x})", is.3);
     }
 }
 
-/// Every engine id has a place: frozen, session-only, unreleased or retired, and only one of them.
+/// Every engine id has a place: saved (and then frozen), session-only, reserved or retired, and
+/// only one of them. A component missing from `saved` would be left out of every home without a word.
 #[test]
 fn every_engine_id_is_accounted_for_once() {
-    let mut all: Vec<u128> = FROZEN.iter().map(|f| f.0).collect();
-    all.extend(SESSION_ONLY.iter().chain(&UNRELEASED).chain(&ids::RETIRED).map(|c| c.0));
+    let mut all: Vec<ComponentId> = saved().iter().map(|d| d.id()).collect();
+    assert!(all.is_sorted(), "in id order");
+    let mut placed: Vec<ComponentId> = FORMAT_1.iter().chain(&SINCE_FORMAT_1).map(|l| ComponentId(l.0)).collect();
+    placed.sort_unstable();
+    assert_eq!(all, placed, "each saved component is frozen by the commit that lands it");
+    all.extend(SESSION_ONLY.iter().chain(ids::RESERVED).chain(&ids::RETIRED));
     all.sort_unstable();
-    let want: Vec<u128> = (ComponentId::NODE.0..=ids::LAST.0).collect();
-    assert_eq!(all, want, "a new id goes in one of this file's lists; a retired one in `ids::RETIRED`, for good");
+    let want: Vec<ComponentId> = (ComponentId::NODE.0..=ids::LAST.0).map(ComponentId).collect();
+    assert_eq!(
+        all, want,
+        "a new id goes in one of these lists; one no save ever held, once dropped, in `ids::RETIRED`, for good"
+    );
 }
 
 /// The numbers a saved row names things by. No schema hash sees a change to one.
@@ -107,6 +83,122 @@ fn a_home_v0_2_0_saved_still_opens() {
     let bytes = include_bytes!("data/home-v0.2.0.bin");
     let c = Content::decode(bytes).expect("content format 1 is read for good");
     assert_eq!((c.items.len(), c.tops().count(), c.blobs.len()), (336, 11, 197), "every object and blob is there");
+    let line = pe_world::preset::genesis_line(b"a home's record");
+    home_on(line, 5, pe_world::BlobStore::default(), pe_core::Pos::ORIGIN, &c).expect("and the home opens");
+    assert_eq!(Content::decode(&c.encode()).as_ref(), Ok(&c), "and it is the same home in the current format");
+}
+
+/// The component table of encoded content: (its count's offset, its entries). Each entry is an id and a schema hash.
+fn table(bytes: &[u8]) -> (usize, Vec<(u128, u64)>) {
+    let at = MAGIC.len() + 2 + 32; // after the hash
+    let n = u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap()) as usize;
+    let entry =
+        |b: &[u8]| (u128::from_le_bytes(b[..16].try_into().unwrap()), u64::from_le_bytes(b[16..].try_into().unwrap()));
+    (at, bytes[at + 8..at + 8 + 24 * n].chunks(24).map(entry).collect())
+}
+
+/// `bytes` with its component table replaced, and its hash written again.
+fn with_table(bytes: &[u8], t: &[(u128, u64)]) -> Vec<u8> {
+    let (at, was) = table(bytes);
+    let mut out = bytes[..at].to_vec();
+    out.extend((t.len() as u64).to_le_bytes());
+    for (id, hash) in t {
+        out.extend(id.to_le_bytes());
+        out.extend(hash.to_le_bytes());
+    }
+    out.extend(&bytes[at + 8 + 24 * was.len()..]);
+    rehash(&mut out);
+    out
+}
+
+/// Format 2 names the layout of every component it holds: a row in another layout, of the same size or not, is refused
+/// by name, and as another build's content, not a damaged file. The table is canonical.
+#[test]
+fn content_in_another_layout_is_refused_by_name() {
+    let c = starter();
+    let bytes = c.encode();
+    let (_, t) = table(&bytes);
+    assert_eq!(with_table(&bytes, &t), bytes);
+    assert!(t.is_sorted_by(|a, b| a.0 < b.0) && t.iter().any(|e| e.0 == ids::SHAPE.0));
+    let refused = |t: &[(u128, u64)]| Content::decode(&with_table(&bytes, t)).unwrap_err();
+    let mut other = t.clone();
+    let i = t.iter().position(|e| e.0 == ids::SHAPE.0).unwrap();
+    other[i].1 ^= 1;
+    let e = refused(&other);
+    assert_eq!(e, ContentError::Layout("Shape"));
+    assert!(e.other_build() && e.to_string().contains("Shape"), "{e}");
+    let mut unknown = t.clone();
+    unknown.push((ids::LAST.0 + 1000, 7));
+    let e = refused(&unknown);
+    assert_eq!(e, ContentError::Component(ComponentId(ids::LAST.0 + 1000)));
+    assert!(e.other_build());
+    // One too many, one too few, out of order: not what any build writes.
+    let light = (ids::LIGHT.0, saved_desc(ids::LIGHT).unwrap().schema_hash());
+    let mut more = t.clone();
+    more.push(light);
+    more.sort_unstable();
+    let mut swapped = t.clone();
+    swapped.swap(0, 1);
+    for bad in [more, t[1..].to_vec(), swapped] {
+        let e = refused(&bad);
+        assert_eq!(e, ContentError::Malformed("component table"));
+        assert!(!e.other_build());
+    }
+}
+
+/// Format 1 has no table: a component v0.2.0 couldn't save is refused by its id. But for the settings rows a home from
+/// before 2026-12-17 can hold, which the home's loader takes off.
+#[test]
+fn format_1_holds_only_what_v0_2_0_saved() {
+    let one = |id: ComponentId| {
+        let mut b = MAGIC.to_vec();
+        b.extend(1u16.to_le_bytes());
+        b.extend(1u64.to_le_bytes());
+        b.extend(u32::MAX.to_le_bytes());
+        b.extend(1u32.to_le_bytes());
+        b.extend(id.0.to_le_bytes());
+        b.extend(4u64.to_le_bytes());
+        b.extend([1, 0, 0, 0]);
+        b.extend(0u64.to_le_bytes());
+        Content::decode(&b)
+    };
+    assert!(one(ids::FOLDER).is_ok());
+    assert_eq!(one(ids::HAND), Err(ContentError::Component(ids::HAND)));
+    let mut c = one(ids::ACCESS).expect("a copied settings row");
+    assert_eq!(c.strip_settings(), 1);
+    assert!(c.items[0].rows.is_empty());
+}
+
+/// Content carries a settings row it is handed as it is, in either format: the edit path is what refuses it, in words. A
+/// row that went missing on the way would let the insert through without a word. Its layout isn't checked, as no save holds
+/// one and so none is frozen: content still decodes with the `Access` row of before 2026-12-17 (4 bytes), and after a
+/// release changes that layout again.
+#[test]
+fn content_never_drops_a_settings_row_by_itself() {
+    let mut c = starter();
+    let limits = pe_world::components::Limits { max_shapes: 900 };
+    c.items[0].rows.push((ids::LIMITS, bytemuck::bytes_of(&limits).to_vec()));
+    c.items[0].rows.push((ids::ACCESS, vec![1, 0, 0, 0]));
+    c.items[0].rows.sort_by_key(|r| r.0);
+    assert_eq!(Content::decode(&c.encode()).as_ref(), Ok(&c));
+    assert_eq!(Content::from_text(&c.to_text()).as_ref(), Ok(&c));
+    let (_, mut t) = table(&c.encode());
+    let access = t.iter_mut().find(|e| e.0 == ids::ACCESS.0).expect("in the table");
+    access.1 ^= 1;
+    assert_eq!(Content::decode(&with_table(&c.encode(), &t)).as_ref(), Ok(&c));
+}
+
+/// One object as v0.3.0's file browser saved it to a `.peobject` file: an import, its body and three hulls. It opens for
+/// good, in a home and so with its hulls checked. The counts are the file's own.
+#[test]
+fn an_object_file_v0_3_0_saved_still_opens() {
+    let bytes = include_bytes!("data/object-v0.3.0.peobject");
+    let c = Content::decode(bytes).expect("content format 2 is read for good");
+    assert_eq!(
+        (c.items.len(), c.tops().count(), c.blobs.len()),
+        (3, 1, 6),
+        "every part is there, with its hull and its name"
+    );
     let line = pe_world::preset::genesis_line(b"a home's record");
     home_on(line, 5, pe_world::BlobStore::default(), pe_core::Pos::ORIGIN, &c).expect("and the home opens");
 }

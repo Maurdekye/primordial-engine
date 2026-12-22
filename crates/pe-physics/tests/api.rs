@@ -1305,3 +1305,74 @@ fn the_bodies_generation_moves_with_the_body_set_and_restores() {
     pw.remove_body(id(2)).unwrap();
     assert_eq!(pw.grab_joints().count(), 0, "the grab went with its body");
 }
+
+/// `n` crates on the ground, 1 m apart and at rest, the last of them bound first, so neither the ids nor the bodies are
+/// in the awake set's order.
+fn resting_crates(n: u32) -> PhysicsWorld {
+    let mut pw = world(PhysicsConfig::engine());
+    pw.add_body(id(1), &ground()).unwrap();
+    for k in (0..n).rev() {
+        let at = [f64::from(k % 32) - 16.0, 0.2, f64::from(k / 32) - 16.0];
+        let shape = ShapeDesc::new(Geometry::Box { half_extents: [0.2; 3] });
+        pw.add_body(id(10 + k), &BodyDesc::new(BodyKind::Dynamic, at).with_shape(shape)).unwrap();
+    }
+    pw
+}
+
+/// The awake objects are the bound bodies [`PhysicsWorld::is_awake`] names, in id order: as they settle, asleep, some
+/// woken, with a player and a body of no awake kind there, after a removal, and after a restore.
+#[test]
+fn the_awake_objects_are_the_awake_bodies_in_id_order() {
+    fn check(pw: &PhysicsWorld, count: Option<usize>, when: &str) {
+        let walked: Vec<ObjectId> = pw.objects().filter(|&o| pw.is_awake(o).unwrap()).collect();
+        assert_eq!(pw.awake_objects(), walked, "{when}");
+        assert!(count.is_none_or(|n| walked.len() == n), "{when}: {} awake", walked.len());
+    }
+    let mut pw = resting_crates(40);
+    check(&pw, Some(40), "new");
+    let image = pw.save_image().unwrap();
+    for _ in 0..120 {
+        pw.step(DT).unwrap();
+        check(&pw, None, "settling");
+    }
+    check(&pw, Some(0), "asleep");
+    for k in [31, 7, 19] {
+        pw.set_velocity(id(10 + k), [0.0, 2.0, 0.0], [0.0; 3]).unwrap();
+    }
+    check(&pw, Some(3), "three woken");
+    pw.add_player(id(5), [5.5, 0.0, 5.5], &pe_physics::PLAYER).unwrap();
+    pw.remove_body(id(17)).unwrap();
+    pw.step(DT).unwrap();
+    check(&pw, None, "one gone, a player added");
+    assert_eq!(pw.player_objects().collect::<Vec<_>>(), [id(5)]);
+    pw.restore_image(&image).unwrap();
+    check(&pw, Some(40), "restored");
+}
+
+/// What a frame's two walks cost, over every body and over the awake set. A measurement, in a release build:
+/// `--release -- --ignored --nocapture the_awake_walk`.
+#[test]
+#[ignore = "a timing run"]
+fn the_awake_walk_s_cost() {
+    for (n, awake) in [(253u32, 3u32), (253, 64), (1012, 3), (1012, 64)] {
+        let mut pw = resting_crates(n);
+        for _ in 0..120 {
+            pw.step(DT).unwrap();
+        }
+        for k in 0..awake {
+            pw.set_velocity(id(10 + k * (n / awake)), [0.0, 2.0, 0.0], [0.0; 3]).unwrap();
+        }
+        let time = |f: &dyn Fn() -> usize| {
+            let mut best = f64::MAX;
+            for _ in 0..200 {
+                let t = std::time::Instant::now();
+                assert_eq!(std::hint::black_box(f()), awake as usize);
+                best = best.min(t.elapsed().as_secs_f64() * 1e6);
+            }
+            best
+        };
+        let every = time(&|| pw.objects().filter(|&o| pw.is_awake(o).unwrap_or(false)).collect::<Vec<_>>().len());
+        let set = time(&|| pw.awake_objects().len());
+        println!("AWAKE WALK {n} bodies, {awake} awake: every body {every:.2} us, the awake set {set:.2} us");
+    }
+}

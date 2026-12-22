@@ -54,6 +54,9 @@ pub enum BuildError {
     NoName,
     /// The script crate breaks a rule of 4.1: the line, and why.
     Manifest(String),
+    /// The script's source uses something scripts may not ([`crate::own_files`]): what, and where. Decided from the
+    /// source before a compiler starts, the same on every machine.
+    NotAllowed(crate::own_files::NotAllowed),
     /// The source archive is not canonical, or a crate holds a file under `src` it cannot carry (4.1a).
     Source(pe_world::script::SourceError),
     /// A file of the crate or of the work folder could not be read or written.
@@ -78,6 +81,7 @@ impl std::fmt::Display for BuildError {
             BuildError::NoName => f.write_str("the script's Cargo.toml has no package name"),
             BuildError::Manifest(e) => write!(f, "the script's crate is refused (logic.md 4.1): {e}"),
             BuildError::Source(e) => write!(f, "the script's source is refused (logic.md 4.1a): {e}"),
+            BuildError::NotAllowed(e) => write!(f, "the script is refused (logic.md 6.2b): {e}"),
             BuildError::Io(e) => write!(f, "the build service's files: {e}"),
             BuildError::Toolchain(e) => write!(f, "the build service's toolchain (logic.md 6.2b): {e}"),
             BuildError::Environment(e) => write!(f, "the build service's folder (logic.md 6.2b): {e}"),
@@ -534,15 +538,10 @@ pub fn build_archive(
     build_archive_reporting(tc, archive, sdk, work_dir, target_dir, offline).map(|b| b.wasm)
 }
 
-/// [`build_archive`], with rustc's warnings about the script's own source ([`Built`]).
-pub fn build_archive_reporting(
-    tc: &Toolchain,
-    archive: &[u8],
-    sdk: &Path,
-    work_dir: &Path,
-    target_dir: &Path,
-    offline: bool,
-) -> Result<Built, BuildError> {
+/// What an archive must pass before anything of it is built, or a module built from it earlier is used: it is canonical,
+/// it leaves the compiler's limits alone, and it uses only its own files ([`crate::own_files`]). From its bytes alone, so
+/// the same on every machine. Returns its files.
+pub fn check_archive(archive: &[u8]) -> Result<Vec<(&str, &[u8])>, BuildError> {
     let files = pe_world::script::source_files(archive).map_err(BuildError::Source)?;
     // A raised `#![recursion_limit]` or `#![type_length_limit]` lets a script make the compile as long as it likes;
     // refused before the build, from the source alone, so on every machine alike (logic.md 6.2b). Any mention is
@@ -554,6 +553,20 @@ pub fn build_archive_reporting(
             }
         }
     }
+    crate::own_files::check(&files).map_err(BuildError::NotAllowed)?;
+    Ok(files)
+}
+
+/// [`build_archive`], with rustc's warnings about the script's own source ([`Built`]).
+pub fn build_archive_reporting(
+    tc: &Toolchain,
+    archive: &[u8],
+    sdk: &Path,
+    work_dir: &Path,
+    target_dir: &Path,
+    offline: bool,
+) -> Result<Built, BuildError> {
+    let files = check_archive(archive)?;
     let dir = work_dir.join("script");
     // Cargo reads `.cargo/config.toml` in every folder above its working one; the service's folder must have none,
     // or that file's `[env]`, `[build]` or `[target]` could change the module on this machine only (6.2b) [V
@@ -1136,9 +1149,11 @@ impl BuildError {
                 }
                 if located { FailReason::Compile } else { FailReason::Local }
             }
-            BuildError::Refused(_) | BuildError::Source(_) | BuildError::Manifest(_) | BuildError::NoName => {
-                FailReason::Refused
-            }
+            BuildError::Refused(_)
+            | BuildError::NotAllowed(_)
+            | BuildError::Source(_)
+            | BuildError::Manifest(_)
+            | BuildError::NoName => FailReason::Refused,
             BuildError::Spawn(_)
             | BuildError::NoModule(_)
             | BuildError::Io(_)
@@ -1318,7 +1333,7 @@ pub fn build_for_commit(
 /// (the dep-info check, the archive rules it applies before building, [`BuildError::reason`]). Its data, the template,
 /// the profile, the flags, [`KEEP_ENV`], [`BUILD_JOBS`] and the limit names, is hashed into B as it is, so a change to
 /// it moves B by itself (@shader-reviewer on v10-r1).
-pub const BUILD_SERVICE_VERSION: u32 = 1;
+pub const BUILD_SERVICE_VERSION: u32 = 2;
 
 /// The toolchain's release, as [`build_identity`] takes it: rustc's `release`, `commit-hash` and `LLVM version`
 /// lines from `rustc -vV`, in that order, and not its `host`, since machines on different OSes run different rustc

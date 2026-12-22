@@ -27,17 +27,17 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use glam::DVec3;
-use pe_render::menu::{MenuPanel, PanelSpec, Ui, UiInput, UiOutput, UiRay, cursor_overlay, ray_overlay};
+use pe_render::menu::{LINK_MARK, MenuPanel, PanelSpec, Ui, UiInput, UiOutput, UiRay, cursor_overlay, ray_overlay};
 use pe_render::pose::offset_vec;
 use pe_seams::view::{FrameView, ViewFlags};
 use pe_seams::world_api::{
-    Caller, ConnectionId, Json, ObjRef, ObjectView, Producer, ProducerKind, Query, Schema, SchemaQuery, Scope,
-    Selector, WorldApi,
+    Caller, ConnectionId, DrivenField, Json, ObjRef, ObjectView, Producer, ProducerKind, Query, Schema, SchemaQuery,
+    Scope, Selector, WorldApi,
 };
 use pe_seams::{MemberKey, ObjectId, Pos};
 
 /// The name that makes an object an Index.
-pub const INDEX_NAME: &str = "Index";
+pub const INDEX_NAME: &str = pe_world::preset::home::INDEX;
 /// Its box's half extents, m: a rod 16 cm long.
 pub const INDEX_HALF: [f32; 3] = [0.015, 0.015, 0.08];
 /// Its colour, linear RGBA: the skin's gold (violet is the agents').
@@ -100,6 +100,12 @@ fn short(id: &str) -> String {
 /// A component's fields as a query returns them.
 type Fields = BTreeMap<String, Json>;
 
+/// How a driven field's line ends (logic.md 3.7; the user's choice): the link mark, the link's name and its script. It
+/// says who sets the value, and that a hand edit won't.
+fn driven_by(d: &DrivenField) -> String {
+    format!("  {LINK_MARK} {} ({})", d.link, short(&d.script))
+}
+
 /// The panel's title and lines for one object as the query returned it: who made it, who holds or protects it, the
 /// engine's components and their fields, then each script's (the user's D3: "lists an object's scripts
 /// by name and shows their data fields"). `scripts` maps a component's key to the script that declares it
@@ -113,26 +119,31 @@ pub fn rows(o: &ObjectView, scripts: &BTreeMap<String, String>) -> (String, Vec<
     if let Some(p) = &o.protected_by {
         lines.push(format!("protected by {}", short(&p.to_string())));
     }
-    let component = |lines: &mut Vec<String>, name: &str, fields: &Fields, indent: &str| {
+    // The link that drives a field of the component `key` names, an engine one or `script`'s own.
+    let link = |name: &str, script: Option<&str>, field: &str| {
+        let of = script.map_or_else(|| name.to_string(), |s| format!("{name}@{s}"));
+        o.driven.iter().find(|d| d.component == of && d.field == field).map(driven_by).unwrap_or_default()
+    };
+    let component = |lines: &mut Vec<String>, name: &str, script: Option<&str>, fields: &Fields, indent: &str| {
         lines.push(format!("{indent}{name}"));
         if fields.is_empty() {
             lines.push(format!("{indent}  (no fields)"));
         }
         for (f, v) in fields {
-            lines.push(format!("{indent}  {f}  {}", value(v)));
+            lines.push(format!("{indent}  {f}  {}{}", value(v), link(name, script, f)));
         }
     };
     let mut by_script: BTreeMap<&str, Vec<(&str, &Fields)>> = BTreeMap::new();
     for (key, fields) in &o.components {
         match scripts.get(key) {
-            None => component(&mut lines, key.strip_suffix("@engine").unwrap_or(key), fields, ""),
+            None => component(&mut lines, key.strip_suffix("@engine").unwrap_or(key), None, fields, ""),
             Some(script) => by_script.entry(script).or_default().push((key.split('@').next().unwrap_or(key), fields)),
         }
     }
     for (script, comps) in by_script {
         lines.push(format!("Script {}", short(script)));
         for (name, fields) in comps {
-            component(&mut lines, name, fields, "  ");
+            component(&mut lines, name, Some(script), fields, "  ");
         }
     }
     let title = if o.name.is_empty() { "(no name)".to_string() } else { o.name.clone() };
@@ -538,6 +549,13 @@ mod tests {
     use pe_seams::view::Hand;
     use serde_json::json;
 
+    /// The home's Index and the plane's are the same rod.
+    #[test]
+    fn the_built_in_index_is_the_spawned_one() {
+        let (_, half, [r, g, b]) = pe_world::preset::home::ARTIFACTS[0];
+        assert_eq!((half, [r, g, b, 1.0]), (INDEX_HALF, INDEX_COLOUR));
+    }
+
     #[test]
     fn values_read_as_one_short_line() {
         assert_eq!(value(&json!(1.0)), "1");
@@ -618,6 +636,38 @@ mod tests {
                 "    on  true",
                 "  Spin",
                 "    rate  0.5",
+            ]
+        );
+    }
+
+    /// A driven field's line ends with the link mark, the link and its script; the other fields' lines are as before.
+    #[test]
+    fn a_driven_field_names_its_link_and_script() {
+        let a = format!("a:{}", "1a".repeat(32));
+        let mut types = Types::default();
+        types.by_name.insert("Light".into(), vec![None]);
+        types.by_name.insert("Dial".into(), vec![Some(a.clone())]);
+        let o: ObjectView = serde_json::from_value(json!({
+            "id": format!("o:{}", "ab".repeat(16)), "name": "Lamp", "version": "v:1",
+            "creator": format!("m:{}", "cd".repeat(32)),
+            "components": {"Light": {"intensity": 0.5, "range": 4}, "Dial": {"level": 0.5, "shown": 1}},
+            "driven": [
+                {"component": "Light", "field": "intensity", "script": a, "link": "glow"},
+                {"component": format!("Dial@{a}"), "field": "shown", "script": a, "link": "shows"},
+            ]
+        }))
+        .unwrap();
+        let (_, lines) = rows(&o, &types.scripts_of(&o, |_, _| false));
+        assert_eq!(
+            lines[1..],
+            [
+                "Light".to_string(),
+                format!("  intensity  0.5  {LINK_MARK} glow (a:1a1a1a1a…)"),
+                "  range  4".into(),
+                "Script a:1a1a1a1a…".into(),
+                "  Dial".into(),
+                "    level  0.5".into(),
+                format!("    shown  1  {LINK_MARK} shows (a:1a1a1a1a…)"),
             ]
         );
     }

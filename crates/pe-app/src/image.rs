@@ -10,8 +10,8 @@
 //!   `Admit` not yet in its fold, admit-first's window) is asked again every [`NOT_PRESENT_EVERY`] for up to
 //!   [`NOT_PRESENT_FOR`]. Only then is the donor passed over. Times are counted in the joiner's frames.
 //! - **A donor far behind or silent is deferred, not waited on** (the session-row flake, @engine-architect): a
-//!   `NotYet` whose estimate is past [`ASK_LIMIT`], or a join's ask unanswered for it, while another donor is left to ask,
-//!   defers this one and asks the next at once. A deferred donor isn't given up: once the order is used up, the one
+//!   `NotYet` whose estimate is past [`ASK_LIMIT`], or a join's or a history fetch's ask unanswered for it, while another
+//!   donor is left to ask, defers this one and asks the next at once. A deferred donor isn't given up: once the order is used up, the one
 //!   due first is asked again, until `T_join` from its first `NotYet` or silence. A `Busy` past [`ASK_LIMIT`] or
 //!   past [`BUSY_TRIES`] still gives the donor up, deliberately: it answered, and its `t_peer` spacing stands behind
 //!   it, so asking it again soon would only be told busy again (@engine-architect's Low 1).
@@ -200,6 +200,8 @@ pub struct Joiner {
     /// A history fetch's frame (design note 6.2, [`Joiner::history`]), or a world taken's ([`Joiner::take`]): every
     /// holder is asked at or below it.
     fixed: Option<Frame>,
+    /// Whether a holder silent for [`ASK_LIMIT`] is passed over for good ([`Joiner::take`]), not deferred and asked again.
+    pass_silent: bool,
     /// (Fix (a)) A join's `Admit` stamp, which the image must be at or above, and the cut grid's step in frames
     /// ([`Joiner::start_above`]).
     floor: Option<(Frame, u64)>,
@@ -274,6 +276,7 @@ impl Joiner {
             tried: 0,
             next,
             fixed,
+            pass_silent: false,
             floor,
             not_yet: BTreeMap::new(),
             deferred: Vec::new(),
@@ -304,13 +307,17 @@ impl Joiner {
         present: Frame,
     ) -> (Joiner, Vec<JoinerAct>) {
         let donors = holders.into_iter().map(|k| (k, None)).collect();
-        Joiner::new(line, rate_hz, donors, Some(bound), at_least.map(|f| (f, cut_every.max(1))), present)
+        let floor = at_least.map(|f| (f, cut_every.max(1)));
+        let (j, acts) = Joiner::new(line, rate_hz, donors, Some(bound), floor, present);
+        (Joiner { pass_silent: true, ..j }, acts)
     }
 
     /// (M2 F5 D; design note 6.2) A history fetch: this member holds an action stamped at `at`, below its base, so
     /// it asks `holders` in order (the action's author first) for an image at or below `at`, with the actions from
     /// there, and re-bases where the image is. The checks and the moves to the next holder are the join's; the ask's
-    /// limits count from `present`, this member's present now, never from `at` (@fable-reviewer).
+    /// limits count from `present`, this member's present now, never from `at` (@fable-reviewer). A silent holder is asked
+    /// again as a join's donor is, until `T_join`: after an absence every holder may be busy with the same late actions'
+    /// re-run at once, and a fetch that gives up tells the player that nobody has its history.
     pub fn history(
         line: LineId,
         rate_hz: u64,
@@ -395,8 +402,8 @@ impl Joiner {
         u64::try_from(d.as_micros().saturating_mul(u128::from(self.rate_hz)).div_ceil(1_000_000)).unwrap_or(u64::MAX)
     }
 
-    /// Each tick: an ask unanswered for [`ASK_LIMIT`] defers a join's donor and asks the next (or the same again,
-    /// alone), and passes a history fetch's or a world taken's holder over; a wait that is over asks its donor again.
+    /// Each tick: an ask unanswered for [`ASK_LIMIT`] defers a join's donor or a history fetch's holder and asks the next
+    /// (or the same again, alone), and passes a world taken's holder over; a wait that is over asks its donor again.
     pub fn tick(&mut self, present: Frame) -> Vec<JoinerAct> {
         let Some(donor) = self.asked else { return Vec::new() };
         match self.state {
@@ -405,10 +412,12 @@ impl Joiner {
             // the last at the soonest: due now, in the same queue. pe-diverge keeps one standing ask per asker, so a
             // re-ask while its hold is pending starts no second job; its ask stands on the joiner's side too, so an
             // offer that comes while another donor is asked is taken (the deferred-donor item). `T_join` from its first
-            // silence or `NotYet` gives it up. A join's only: a history fetch or a world taken (`fixed`) still passes a silent
-            // holder over, since its caller has its own fallbacks (a desync's ladder, the history verdict).
+            // silence or `NotYet` gives it up. A history fetch's holders too: with no history this member's world parts from
+            // the others', and its player is told that nobody has it (GitHub, 2026-12-22: both holders of a loaded machine
+            // silent for 5 s, and the fetch gave up). A world taken still passes a silent holder over: a desync's ladder
+            // has its own fallbacks.
             JoinerState::Asking
-                if self.fixed.is_some() && present.0 >= self.asked_at.0.saturating_add(self.frames(ASK_LIMIT)) =>
+                if self.pass_silent && present.0 >= self.asked_at.0.saturating_add(self.frames(ASK_LIMIT)) =>
             {
                 self.give_up_on(donor, format!("no answer in {} s", ASK_LIMIT.as_secs()), present)
             }
@@ -1252,9 +1261,33 @@ mod tests {
         let nonces = vec![(at.heads[0].0.chain, at.heads[0].1)];
         let want = JoinerAct::Rebase { frame: at.frame, heads: vec![at.heads[0].0], nonces };
         assert_eq!(j.on_event(&done, &v, Frame(9_400)), vec![want]);
-        // And one that never answers is passed over 5 s after the ask, not at once.
-        let (mut j, _) = Joiner::history(line(), 60, vec![a.key()], Frame(1_500), present);
+    }
+
+    /// Every holder of a history busy for longer than an ask waits (each re-runs the same late actions, or the machine is
+    /// loaded): they are asked in turn, one's late offer is taken while the other is asked, and only one silent for
+    /// `T_join` is given up. A world taken still passes a silent holder over. Red before: each was passed over after 5 s, the
+    /// fetch failed, and the player was told that no member holds its history.
+    #[test]
+    fn a_history_fetch_s_silent_holders_are_asked_again() {
+        let (a, b) = (id(1), id(2));
+        let v = StrictVerifier;
+        let ask = |k| vec![JoinerAct::Ask { from: k, at_or_below: Frame(700), at_least: None }];
+        let start = || Joiner::history(line(), 60, vec![b.key(), a.key()], Frame(700), Frame(9_000)).0;
+        let mut j = start();
         assert_eq!(j.tick(Frame(9_299)), vec![]);
+        assert_eq!(j.tick(Frame(9_300)), ask(a.key()), "5 s: the next one");
+        assert_eq!(j.tick(Frame(9_600)), ask(b.key()), "and the first again");
+        let at = offer(&a, vec![head(a.key(), 1, 4)]);
+        let acts = j.on_event(&ImageEvent::Offered { donor: a.key(), at }, &v, Frame(9_700));
+        assert!(acts.contains(&JoinerAct::Accept { donor: a.key() }), "the other's late offer: {acts:?}");
+        let mut j = start();
+        let end = 9_000 + crate::join::T_JOIN.as_secs() * 60;
+        let failed = (9_001..end + 1_200).find(|f| {
+            let acts = j.tick(Frame(*f));
+            acts.iter().any(|a| matches!(a, JoinerAct::Failed(_)))
+        });
+        assert!(failed.is_some_and(|f| f >= end), "never answered: given up at {failed:?}, T_join is over at {end}");
+        let (mut j, _) = Joiner::take(line(), 60, vec![a.key()], None, 60, Frame(9_000), Frame(9_000));
         assert!(matches!(&j.tick(Frame(9_300))[..], [JoinerAct::Refuse { .. }, JoinerAct::Failed(_)]));
     }
 

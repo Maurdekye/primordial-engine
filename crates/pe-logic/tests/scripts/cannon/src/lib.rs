@@ -8,7 +8,7 @@ use pe_sdk::prelude::*;
 
 pe_sdk::component! {
     /// One command, given once a frame while `kind` is set: 1 copy `target` to `at` with the launch, 2 set
-    /// `target`'s velocity, 3 place player body `target`'s feet at `at`. `kind >> 8` makes the launch's z non-finite
+    /// `target`'s velocity, 3 place player body `target`'s feet at `at`, 4 destroy `target`. `kind >> 8` makes the launch's z non-finite
     /// in the script (1 NaN, 2 infinity), since a row can't carry one.
     pub struct Order { kind: u32, _pad: u32, target: ObjectId, at: Pos, linear: [f32; 3], angular: [f32; 3] }
 }
@@ -26,6 +26,11 @@ pe_sdk::component! {
 pe_sdk::component! {
     /// Moves its object `by` metres along x each frame (a `Transform` write).
     pub struct Nudge { by: f32 }
+}
+
+pe_sdk::component! {
+    /// An order for `tip`, on an object whose `Transform` `tip` and `settle` both write.
+    pub struct Tip { kind: u32, _pad: u32, target: ObjectId, at: Pos }
 }
 
 /// Gives the order's command.
@@ -46,6 +51,7 @@ fn give(
         1 => ctx.copy(target, at, [0.0, 0.0, 0.0, 1.0], linear, angular),
         2 => ctx.set_velocity(target, linear, angular),
         3 => ctx.place_player(target, at),
+        4 => ctx.destroy(target),
         _ => Ok(()),
     }
 }
@@ -74,7 +80,21 @@ pe_sdk::system! {
     }
 }
 
+// Its command can move the very object it is bound to, after its rows are written.
+pe_sdk::system! {
+    fn tip(stage: PrePhysics, read: [o: Tip], write: [t: Transform], creates: true, physics: true) |ctx, me| {
+        give(ctx, me.o.kind, me.o.target, me.o.at, [0.0; 3], [0.0; 3])?;
+    }
+}
+
+// Binds what `tip` does, in the same places, and leaves it as it finds it.
+pe_sdk::system! {
+    fn settle(stage: PrePhysics, read: [o: Tip], write: [t: Transform]) |_ctx, me| {
+        let _ = &me.t;
+    }
+}
+
 pe_sdk::script!(
-    components: [Order, CreatesOnly, PhysicsOnly, Nudge, Transform],
-    systems: [fire, fire_creates, fire_physics, nudge]
+    components: [Order, CreatesOnly, PhysicsOnly, Nudge, Tip, Transform],
+    systems: [fire, fire_creates, fire_physics, nudge, tip, settle]
 );

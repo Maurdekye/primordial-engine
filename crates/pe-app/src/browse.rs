@@ -103,7 +103,7 @@ fn unhex32(s: &str) -> Option<[u8; 32]> {
 }
 
 /// A TOML basic string.
-fn quoted(s: &str) -> String {
+pub(crate) fn quoted(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for c in s.chars() {
@@ -119,7 +119,7 @@ fn quoted(s: &str) -> String {
 }
 
 /// A TOML basic string's text, if `s` is exactly one.
-fn unquoted(s: &str) -> Option<String> {
+pub(crate) fn unquoted(s: &str) -> Option<String> {
     let inner = s.strip_prefix('"')?.strip_suffix('"')?;
     let mut out = String::new();
     let mut it = inner.chars();
@@ -801,7 +801,7 @@ fn recent_row(p: &crate::recent::Player, answer: Option<&(Row, u64)>, invited: O
         // (The Private item) No status answer, but the machine-wide ask found a domain that admits this machine.
         None if let Some(row) = invited => row.clone(),
         None => Row {
-            address: p.addrs.first().map(SocketAddr::to_string).unwrap_or_default(),
+            address: p.known().first().map(SocketAddr::to_string).unwrap_or_default(),
             not_joinable: Some(NOT_ANSWERING.into()),
             player: Some(p.key),
             ..Row::empty()
@@ -865,14 +865,14 @@ fn people_to_ask(
     me: Option<MemberKey>,
 ) -> Vec<(MemberKey, Vec<SocketAddr>)> {
     let mut out: Vec<(MemberKey, Vec<SocketAddr>)> = Vec::new();
-    let people = domains.list.iter().flat_map(|d| d.people.iter().map(|p| (p.key, &p.addrs)));
-    for (k, addrs) in people.chain(players.iter().map(|p| (p.key, &p.addrs))) {
+    let people = domains.list.iter().flat_map(|d| d.people.iter().map(|p| (p.key, p.known())));
+    for (k, addrs) in people.chain(players.iter().map(|p| (p.key, p.known()))) {
         if me == Some(k) {
             continue;
         }
         match out.iter_mut().find(|(x, _)| *x == k) {
             Some((_, a)) => a.extend(addrs.iter().filter(|x| !a.contains(x)).copied().collect::<Vec<_>>()),
-            None => out.push((k, addrs.clone())),
+            None => out.push((k, addrs)),
         }
     }
     out
@@ -1072,7 +1072,7 @@ mod tests {
     #[test]
     fn a_recent_player_with_no_answer_for_two_rounds_is_not_answering() {
         let at: SocketAddr = "10.0.0.7:24642".parse().unwrap();
-        let p = crate::recent::Player { key: MemberKey([7; 32]), addrs: vec![at], seen_unix: 1 };
+        let p = crate::recent::Player { key: MemberKey([7; 32]), addrs: vec![at], reached: None, seen_unix: 1 };
         let quiet = recent_row(&p, None, None, 5);
         assert_eq!(
             (quiet.player, quiet.address.as_str(), quiet.not_joinable.as_deref()),
@@ -1303,8 +1303,8 @@ mod tests {
             (1, &[(6, "192.0.2.6:1"), (5, "192.0.2.55:1")]),
         ]);
         let players = vec![
-            crate::recent::Player { key: k(7), addrs: vec![sa("10.0.0.7:1")], seen_unix: 1 },
-            crate::recent::Player { key: k(6), addrs: vec![sa("192.0.2.66:1")], seen_unix: 1 },
+            crate::recent::Player { key: k(7), addrs: vec![sa("10.0.0.7:1")], reached: None, seen_unix: 1 },
+            crate::recent::Player { key: k(6), addrs: vec![sa("192.0.2.66:1")], reached: None, seen_unix: 1 },
         ];
         let people = people_to_ask(&d, &players, Some(k(9)));
         let keys: Vec<MemberKey> = people.iter().map(|(k, _)| *k).collect();
