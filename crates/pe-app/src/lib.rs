@@ -70,6 +70,7 @@ pub mod own_looks;
 pub mod own_values;
 pub mod people_page;
 pub mod phases;
+pub mod player_name;
 pub mod recent;
 pub mod replay;
 pub mod resimview;

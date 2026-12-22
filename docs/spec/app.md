@@ -340,7 +340,7 @@ the MCP thread's handlers read them (@coordinator-opus).
     MiB of payloads [I]. `history`, `revert` and `watch` read it; past either cap, history describes an older change
     without its contents (@api-eng's M1, @design-reviewer's Low 2).
   - `put_blobs`: into the machine's blob store, which every world and snapshot on the machine shares.
-  - `member_name`: a short form of the key, until members have names.
+  - `member_name`: the name a player goes by, as the pages show it (crate::player_name), else a short form of the key.
   - `head_of`: none in M1, which has no head object, so `"me"` is refused by name. That also leaves the rule that
     agents don't move their user (api.md 10.6) with nothing to protect: re-check it when heads arrive (@api-eng's
     L3).
@@ -1342,9 +1342,24 @@ from a menu instead of the console (crate::menu, on pe-render's panels, render.m
 The player's own domain, kept on this machine (@ticket:primordial-engine/m2-my-domain-local-home-domain-with-the-starter-o;
 the user's rulings, 11-27; @coordinator-opus).
 
+- **The player's name** (crate::player_name; the user, 12-01 and 12-21): found at each start without asking: the Steam
+  profile name (from Steam's own `config/loginusers.vdf`, no SDK or network), else the system account's name, else the
+  computer's. Cleaned of control, direction-changing and invisible characters, 32 characters at most. Each session puts it on the
+  player's own body (`Input::SetName`, world-model.md 8.2), so other players see it. Two players in the present domain with
+  one name each show four digits of their key after it (eight if the four are the same too), and so does a name made to read as another player's ("Ann (0101)",
+  "Player 3fa2c1d0"). **Lines are made with keys and drawn with names:** every line
+  the game makes says "Player 3fa2c1d0"; the status line and the pages put the names in as they draw (`dress`), after the
+  log has the line. So a log, which people share, holds no one's name.
 - **The default launch** (C1): with no `--preset`, a run in VR or in a window opens My Domain as its own session
   (`Start::Open` with the `home` preset), and New session, Leave and a failed join's fallback open it again. A
   headless run keeps the ball pit, as the scripts expect; `--preset home|ball-pit|plane|tower` chooses.
+- **Safe mode** (`--safe-mode`; the user, 12-01: "a version of the default home world with nothing in it … so nothing
+  is lost"): every session this run opens is the courtyard as shipped, without the player's objects, in the default avatar
+  whatever avatar the player has chosen (there is only the default one today), Private, and not
+  answering browse requests. The home's files are never opened to start it, so it starts even when the home's own save is what's
+  broken, and they are never written, from a joined domain either: moving, keeping and adding objects are refused,
+  while taking a copy out still works. Leave, New session and a failed join open the safe courtyard again, and a
+  relaunch keeps the option. It excludes `--alone`, `--join` and `--preset`.
 - **Its files** (crate::home): `domains/home/` beside the identity file. `home.bin` is pe-world's encoded content
   (world-model.md 2.5), `domain.toml` its label ("My Domain") and settings (`browsable`, off by default, C10; other
   modules' keys, such as the visibility, are kept as written). The first run writes an empty home: the player
@@ -1405,6 +1420,13 @@ the user's rulings, 11-27; @coordinator-opus).
   scripts aren't kept yet" on the page.
 - **Away from home** the page reads the saved file only when it changes, and never writes while reading. Move, Keep
   and Add to My Domain write it on their own thread, one at a time, and the page shows "…" and then the result.
+- **Where a kept object goes** (the user, 12-01: "a random location in your domain, placed so as not to hang off of any
+  ledges, clip into any walls, or be to close to any object"; pe-app's `mydomain::spot`): a random place whose ground is one
+  level under the whole object, clear of static geometry by 0.1 m, of every other object by 0.3 m and of the arrival place
+  by 1.5 m. Near the arrival place first, then further out; with no room anywhere, on top of what is there. The ground is
+  read from the home's own shapes, so a rebuilt home works too. A chosen place (a toss at a spot) is kept, or the closest
+  that fits is. The machine that saves picks the place and writes it as the object's transform, so no other machine
+  works it out. Objects already in the home don't move.
 - **Connected domains** (domain browser M2, T1): each domain this machine is connected to in the background has a
   tab on the My Domain page (the tab button goes My Domain, Built-ins, then each connected domain), listing its
   top-level objects from that domain's own newest snapshot, read-only. Take out copies the picked one from that

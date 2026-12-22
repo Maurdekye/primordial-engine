@@ -1151,10 +1151,13 @@ mod tests {
         assert!(l.note.contains("opened the save before it (home.bin.1)"), "{}", l.note);
         assert!(l.note.ends_with(LOWERED), "{}", l.note);
         assert_lowered(&l.content, &box_);
-        crate::mydomain::keep(&store, &box_).unwrap();
+        // Asked for on the court: this fixture has no outer ground, so past its rings the plain floor, lower, counts.
+        let at = crate::mydomain::keep(&store, &box_, Some([3.0, 3.0])).unwrap();
         let saved = store.load().unwrap().content;
         let kept = saved.tops().last().unwrap();
-        let rests = box_.top_view(0).unwrap().pos[1] + OLD_COURT;
+        let ground = crate::mydomain::spot::ground_at(&saved, at[0], at[2]).expect("ground under it");
+        assert!(ground > OLD_COURT - 0.1, "on the lowered court or above it: {ground}");
+        let rests = box_.top_view(0).unwrap().pos[1] + ground;
         assert!((saved.top_view(kept).unwrap().pos[1] - rests).abs() < 1e-6, "{:?}", saved.top_view(kept));
         let _ = fs::remove_dir_all(dir);
     }
@@ -1537,7 +1540,7 @@ mod tests {
             fs::write(dir.join(BEFORE), &theirs).unwrap();
             // Something kept from another domain before My Domain opens again: the change is still to be told
             // (@engine-architect).
-            crate::mydomain::keep(&store, &pe_world::preset::home::starter()).unwrap();
+            crate::mydomain::keep(&store, &pe_world::preset::home::starter(), None).unwrap();
             let mine = Content::decode(&fs::read(dir.join(CONTENT)).unwrap()).unwrap();
             assert!(store.read().unwrap().older_played, "a session that can't write says so too");
             let l = store.load().unwrap();

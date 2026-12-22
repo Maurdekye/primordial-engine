@@ -1362,6 +1362,7 @@ mod tests {
             identity: dir.join(format!("identity-{seed}.seed")),
             seed: [seed; 32],
             preset,
+            safe: false,
             display_delay: Duration::ZERO,
             input_delay: 0,
             check_replay: false,

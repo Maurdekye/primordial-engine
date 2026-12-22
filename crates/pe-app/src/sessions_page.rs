@@ -651,14 +651,16 @@ impl SessionsPage {
             id: ctx.keyboard.then_some(FIELD),
             focused: self.focused && ctx.keyboard,
         };
-        let mut lines = Vec::new();
+        let lines = self.message.iter().cloned().collect();
+        let spec =
+            ListSpec { title: "Sessions".into(), sections, field: Some(field), keypad: false, lines, fill: None };
+        let mut spec = crate::player_name::dress_list(spec);
+        // Broken into lines with its names already in: a break inside "player 1a2b3c4d" would leave the key, and a long
+        // name would make a line too long.
         if let Some(f) = &ctx.failure {
-            lines.extend(wrapped(f, LINE_CHARS));
+            spec.lines.splice(0..0, wrapped(&crate::player_name::dress(f), LINE_CHARS));
         }
-        if let Some(m) = &self.message {
-            lines.push(m.clone());
-        }
-        ListSpec { title: "Sessions".into(), sections, field: Some(field), keypad: false, lines, fill: None }
+        spec
     }
 
     /// The player pressed `id` (one of the page's): what the menu is to do, if anything.
@@ -952,6 +954,13 @@ mod tests {
         let s = SessionsPage::default().spec(&Ctx { failure: Some(why.clone()), ..ctx(&l) });
         assert!(s.lines.len() > 1 && s.lines.iter().all(|l| l.chars().count() <= LINE_CHARS), "{:?}", s.lines);
         assert_eq!(s.lines.join(" "), why, "nothing lost");
+        // A player it names by key goes by name, also where the key form would have been broken over two lines.
+        crate::player_name::note([(pe_seams::MemberKey([0x5e; 32]), "Wilhelmina")], false);
+        let start = "nine char ".repeat(9);
+        let why = format!("{start}so player 5e5e5e5e left");
+        let s = SessionsPage::default().spec(&Ctx { failure: Some(why), ..ctx(&l) });
+        assert!(s.lines.iter().all(|l| l.chars().count() <= LINE_CHARS), "{:?}", s.lines);
+        assert_eq!(s.lines.join(" "), format!("{start}so Wilhelmina left"));
     }
 
     /// (The Private item) The Private row switches Private; under it each invited key is a row ("Player 1a2b") whose

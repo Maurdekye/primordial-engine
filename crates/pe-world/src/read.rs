@@ -241,6 +241,16 @@ impl WorldSnapshot {
         self.world.invited()
     }
 
+    /// Every player here with its name, empty without one ([`crate::World::player_names`]).
+    pub fn player_names(&self) -> Vec<(pe_core::MemberKey, &str)> {
+        self.world.player_names()
+    }
+
+    /// The name of the player whose body is `body`, if it has given one ([`crate::World::player_name`]).
+    pub fn player_name(&self, body: ObjectId) -> Option<&str> {
+        self.world.player_name(body)
+    }
+
     /// How far joins and browsing reach at this frame (the network access level, [`crate::components::Access`]).
     pub fn reach(&self) -> crate::components::Reach {
         self.world.reach()

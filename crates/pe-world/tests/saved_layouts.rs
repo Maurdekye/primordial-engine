@@ -16,8 +16,16 @@ use pe_world::test_util::rehash;
 
 /// Ids whose rows no save holds: they last as long as a session, whose members run one build. They join the frozen ones
 /// when whole worlds are saved.
-const SESSION_ONLY: [ComponentId; 7] =
-    [ComponentId::NODE, ids::BODY_STATE, ids::HAND, ids::PLAYER, ids::LIMITS, ids::ACCESS, ids::INVITED];
+const SESSION_ONLY: [ComponentId; 8] = [
+    ComponentId::NODE,
+    ids::BODY_STATE,
+    ids::HAND,
+    ids::PLAYER,
+    ids::LIMITS,
+    ids::ACCESS,
+    ids::INVITED,
+    ids::PLAYER_NAME,
+];
 
 #[test]
 fn a_saved_component_never_changes_its_layout() {
@@ -29,8 +37,8 @@ fn a_saved_component_never_changes_its_layout() {
     }
 }
 
-/// Every engine id has a place: saved (and then frozen), session-only or retired, and only one of
-/// them. A component missing from `saved` would be left out of every home without a word.
+/// Every engine id has a place: saved (and then frozen), session-only, reserved or retired, and
+/// only one of them. A component missing from `saved` would be left out of every home without a word.
 #[test]
 fn every_engine_id_is_accounted_for_once() {
     let mut all: Vec<ComponentId> = saved().iter().map(|d| d.id()).collect();
@@ -38,7 +46,7 @@ fn every_engine_id_is_accounted_for_once() {
     let mut placed: Vec<ComponentId> = FORMAT_1.iter().chain(&SINCE_FORMAT_1).map(|l| ComponentId(l.0)).collect();
     placed.sort_unstable();
     assert_eq!(all, placed, "each saved component is frozen by the commit that lands it");
-    all.extend(SESSION_ONLY.iter().chain(&ids::RETIRED));
+    all.extend(SESSION_ONLY.iter().chain(ids::RESERVED).chain(&ids::RETIRED));
     all.sort_unstable();
     let want: Vec<ComponentId> = (ComponentId::NODE.0..=ids::LAST.0).map(ComponentId).collect();
     assert_eq!(

@@ -791,7 +791,7 @@ impl Menu {
             spec.buttons.iter_mut().for_each(|x| x.enabled = false);
         }
         if let Some(m) = &self.message {
-            spec.lines.extend(m.lines().map(String::from));
+            spec.lines.extend(m.lines().map(crate::player_name::dress));
         }
         spec
     }
@@ -858,13 +858,13 @@ impl Menu {
                 }
             }
             if let Some(m) = &self.message {
-                lines.extend(m.lines().map(String::from));
+                lines.extend(m.lines().map(crate::player_name::dress));
             }
             return PanelSpec { left: false, title: Some(Section::Sessions.name().into()), buttons: b, lines };
         }
         // The last swap's failure stays until it is dismissed (D3).
         if let Some(f) = view.as_ref().and_then(|v| v.failure.as_ref()) {
-            lines.extend(f.lines().map(String::from));
+            lines.extend(f.lines().map(crate::player_name::dress));
             if view.as_ref().is_some_and(|v| v.rejoin.is_some()) {
                 b.push(Button::new(id::REJOIN, "Ask to join again"));
             }
@@ -907,7 +907,7 @@ impl Menu {
             }
         }
         if let Some(m) = &self.message {
-            lines.extend(m.lines().map(String::from));
+            lines.extend(m.lines().map(crate::player_name::dress));
         }
         PanelSpec { left: false, title: Some(Section::Sessions.name().into()), buttons: b, lines }
     }

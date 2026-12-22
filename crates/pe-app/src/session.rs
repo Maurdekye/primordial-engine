@@ -99,6 +99,10 @@ pub struct Spec {
     pub seed: [u8; 32],
     /// The world an opened session starts (`--preset`); a joiner builds the record's.
     pub preset: pe_world::preset::Preset,
+    /// `--safe-mode`: every session this machine opens on the home preset is the courtyard as shipped, with none of the
+    /// player's objects, and the home's files are never opened (crate::home), so a home that is itself what's broken
+    /// can't stop the start, and nothing done there is saved.
+    pub safe: bool,
     /// The session delay an opened session records (`--display-delay`); a joiner takes the record's.
     pub display_delay: Duration,
     /// The world's input delay an opened session records (`--input-delay`, frames); a joiner takes the record's.
@@ -333,8 +337,8 @@ pub struct Running {
     home: Option<crate::home::Saver>,
     /// Why it is the built-ins and not My Domain, which was asked for ([`HOME_IS_NEWER`]): the menu's line for it.
     pub home_refused: Option<&'static str>,
-    /// Whether this session is this machine's home, saved or not: there is never a second one beside it
-    /// ([`back_home`]).
+    /// Whether this session is this machine's home, saved or not, or safe mode's courtyard in its place: there is never
+    /// a second one beside it ([`back_home`]).
     is_home: bool,
     /// The domain's name as players see it: the home's label, else the preset's world.
     pub label: String,
@@ -540,7 +544,12 @@ pub fn start_with(
     // A home a later version saved: the built-ins in its place, wherever a session of this machine's own was asked for
     // (the process's first, New session, the fallback after a join), so the player has a place to update or join from.
     let (sandbox, mut start, mut home_refused) = (Start::Builtins, start, None);
-    if matches!(start, Start::Open) && spec.preset == pe_world::preset::Preset::Home {
+    let own_home = matches!(start, Start::Open) && spec.preset == pe_world::preset::Preset::Home;
+    // Safe mode: `Store::load` writes (a first run, a damaged file, the one-time moves), so it isn't called at all.
+    let safe = own_home && spec.safe;
+    if safe {
+        crate::out!("home: safe mode, the courtyard as shipped; your own home isn't opened, and nothing here is saved");
+    } else if own_home {
         let store = crate::home::Store::beside(&spec.identity);
         // The lock before the load, which writes (@engine-architect). While another instance holds it, the home opens as it
         // is, with nothing written, and the session isn't saved.
@@ -567,6 +576,7 @@ pub fn start_with(
     let builtins = matches!(start, Start::Builtins);
     let content = match &home {
         Some(h) => Some(h.content.clone()),
+        None if safe => Some(Arc::new(pe_world::preset::courtyard::courtyard())),
         None => builtins.then(|| Arc::new(pe_world::preset::home::starter())),
     };
     let mut voice_end = None;
@@ -618,14 +628,18 @@ pub fn start_with(
                 input_delay_frames: spec.input_delay,
                 home: content,
                 // (The Private item) The home's Private and invited list, set by world logic at genesis.
-                home_access: home.as_ref().map(|Home { settings: s, .. }| {
-                    let most = pe_world::components::MAX_INVITED;
-                    if s.invited.len() >= most {
-                        let n = s.invited.len();
-                        crate::err!("home: domain.toml invites {n} players; a domain holds {most} with its owner");
-                    }
-                    pe_world::preset::HomeAccess { private: s.private, invited: s.invited.clone() }
-                }),
+                home_access: home
+                    .as_ref()
+                    .map(|Home { settings: s, .. }| {
+                        let most = pe_world::components::MAX_INVITED;
+                        if s.invited.len() >= most {
+                            let n = s.invited.len();
+                            crate::err!("home: domain.toml invites {n} players; a domain holds {most} with its owner");
+                        }
+                        pe_world::preset::HomeAccess { private: s.private, invited: s.invited.clone() }
+                    })
+                    // Safe mode is Private, as a new home is.
+                    .or_else(|| safe.then(|| pe_world::preset::HomeAccess { private: true, invited: Vec::new() })),
                 // (Remembered domains) The home's lasting id; any other world starts here, with a fresh one.
                 domain: home.as_ref().and_then(|h| h.settings.domain),
             };
@@ -735,6 +749,7 @@ pub fn start_with(
     let label = match &home {
         Some(h) => h.settings.label.clone(),
         None if builtins => crate::mydomain::BUILTINS.to_string(),
+        None if safe => crate::mydomain::SAFE_MODE.to_string(),
         None => WORLD_NAME.to_string(),
     };
     let ports = {
@@ -794,7 +809,8 @@ pub fn start_with(
         my_domain: None,
         home: None,
         home_refused,
-        is_home: home.is_some(),
+        // Safe mode's courtyard is the home for this run.
+        is_home: home.is_some() || safe,
         label,
         port,
         tag,
@@ -813,12 +829,13 @@ pub fn start_with(
     let home_private = home.as_ref().map(|h| (h.settings.private, h.settings.invited.clone()));
     // Set once the carry-over has ended; the saver writes the world's value back only from then on.
     let browsable_carried = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let exclude = match (&home, home_line) {
-        (Some(_), Some(line)) => Some(pe_world::preset::home::scenery_ids(line, WORLD_SEED).to_vec()),
+    // Safe mode's courtyard has the home's scenery too, but isn't the home.
+    let exclude = match (home.is_some() || safe, home_line) {
+        (true, Some(line)) => Some(pe_world::preset::home::scenery_ids(line, WORLD_SEED).to_vec()),
         _ => None,
     };
     let service = crate::mydomain::Service::new(
-        exclude.is_some(),
+        home.is_some() && home_line.is_some(),
         crate::home::Store::beside(&spec.identity),
         ports.shared.clone(),
         exclude.unwrap_or_default(),
@@ -826,9 +843,13 @@ pub fn start_with(
     )
     .with_away(kept.away_worlds.clone());
     // Every session builds its dash services; only the present one installs them (B4, B2: Travel swaps them).
-    running.my_domain = Some(Arc::new(if builtins { service.in_builtins() } else { service }));
-    // (Q6) A networked session answers browse requests from its published snapshots; never the built-ins sandbox.
-    if let (true, false, Some(line)) = (running.networked, builtins, running.line) {
+    let service = if builtins { service.in_builtins() } else { service };
+    let service = if safe { service.in_safe_courtyard() } else { service };
+    // Safe mode holds for every session of the run: the saved home isn't written from a joined domain either.
+    running.my_domain = Some(Arc::new(if spec.safe { service.in_safe_mode() } else { service }));
+    // (Q6) A networked session answers browse requests from its published snapshots; never the built-ins sandbox, nor
+    // safe mode's courtyard.
+    if let (true, false, Some(line)) = (running.networked, builtins || safe, running.line) {
         let exclude = running.my_domain.as_ref().map(|m| m.exclude().to_vec()).unwrap_or_default();
         let ctx = crate::serve::Ctx { build: net::build_id().to_vec(), line: line.0.0, exclude };
         serve.attach(ports.shared.clone(), ctx, running.label.clone());
@@ -1881,7 +1902,7 @@ fn manage(
                 };
                 let (_, mut there) = away.remove(i);
                 let step = Step::Travelling { to: there.label.clone(), since: Instant::now() };
-                kept.status.set_override(Some(step.line(Instant::now())));
+                kept.status.set_override(Some(crate::player_name::dress(&step.line(Instant::now()))));
                 set_view(view, |v| v.step = Some(step));
                 match travel(kept, &mut here, &mut there) {
                     Ok(()) => {
@@ -2354,7 +2375,7 @@ fn disconnect(r: Running, cut_short: &AtomicBool) {
 fn stop(r: Running, kept: &Kept, view: &Mutex<View>, cancel: &AtomicBool) -> Option<sim::LeaveOutcome> {
     let bound = r.networked.then_some(crate::leave::MAX_WAIT);
     let step = Step::Leaving { since: Instant::now(), bound };
-    kept.status.set_override(Some(step.line(Instant::now())));
+    kept.status.set_override(Some(crate::player_name::dress(&step.line(Instant::now()))));
     set_view(view, |v| v.step = Some(step));
     *kept.replies.lock().unwrap_or_else(|e| e.into_inner()) = None;
     let report = r.stop(cancel);
@@ -2422,7 +2443,7 @@ fn swap_in(
         _ => Step::Opening { since: Instant::now() },
     };
     let step = first_step();
-    kept.status.set_override(Some(step.line(Instant::now())));
+    kept.status.set_override(Some(crate::player_name::dress(&step.line(Instant::now()))));
     set_view(view, |v| {
         v.step = Some(step);
         v.role = None;
@@ -2450,7 +2471,9 @@ fn swap_in(
         }
         if let Some(Step::Joining { ready, .. }) = &mut v.step {
             *ready = true;
-            kept.status.set_override(Some(v.step.as_ref().map(|s| s.line(Instant::now())).unwrap_or_default()));
+            kept.status.set_override(Some(
+                v.step.as_ref().map(|s| crate::player_name::dress(&s.line(Instant::now()))).unwrap_or_default(),
+            ));
         }
         true
     };
@@ -2628,6 +2651,7 @@ mod tests {
             identity: dir.join("identity.seed"),
             seed: [seed; 32],
             preset: pe_world::preset::Preset::BallPit { balls: 8 },
+            safe: false,
             display_delay: Duration::ZERO,
             input_delay: 0,
             check_replay: false,
@@ -2892,6 +2916,69 @@ mod tests {
         m.quit();
         let _ = a.stop(&AtomicBool::new(false));
         assert_eq!(files(), before, "the home's folder is as it was");
+        let _ = std::fs::remove_dir_all(store.dir());
+    }
+
+    /// Every file under `dir`, by path from it, with its bytes.
+    fn files_under(dir: &std::path::Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+        let mut out = std::collections::BTreeMap::new();
+        let mut dirs = vec![dir.to_path_buf()];
+        while let Some(d) = dirs.pop() {
+            for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    dirs.push(p);
+                } else {
+                    out.insert(p.strip_prefix(dir).unwrap().to_path_buf(), std::fs::read(&p).unwrap());
+                }
+            }
+        }
+        out
+    }
+
+    /// `--safe-mode` (A1; the user, 12-01: "a version of the default home world with nothing in it … so nothing is
+    /// lost"): with a home that holds an object of the player's, and again with one whose save is damaged, the start
+    /// opens the shipped courtyard alone, Private, saves nothing, refuses a write to the saved home, and leaves every
+    /// file of the home as it was. The next session of the run is the safe courtyard too.
+    #[test]
+    fn safe_mode_opens_the_bare_courtyard_and_leaves_the_home_s_files_alone() {
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let mut spec = spec(250, free_port());
+        spec.preset = pe_world::preset::Preset::Home;
+        let store = crate::home::Store::beside(&spec.identity);
+        let _ = std::fs::remove_dir_all(store.dir());
+        let mut mine = store.load().expect("a new home").content;
+        mine.append(&pe_world::preset::home::starter());
+        store.save(&mine).unwrap();
+        spec.safe = true;
+        let kept = kept();
+        for (ordinal, damaged) in [(1, false), (2, true)] {
+            if damaged {
+                std::fs::write(store.dir().join(crate::home::CONTENT), b"not a home").unwrap();
+            }
+            let before = files_under(store.dir());
+            let safe = start(&spec, &kept, &Start::Open, &AtomicBool::new(false), ordinal).expect("safe mode");
+            assert_eq!(safe.label, crate::mydomain::SAFE_MODE);
+            assert!(safe.home.is_none(), "nothing here is saved");
+            assert!(safe.is_home, "a visit's end comes back to it");
+            assert!(safe.serve.is_none(), "it isn't browsed");
+            let snap = safe.ports.as_ref().expect("its ports").shared.wait_newer(0, Duration::ZERO).1;
+            assert!(snap.private(), "Private from its genesis");
+            let scenery = pe_world::preset::home::scenery_ids(safe.line.expect("its line"), WORLD_SEED);
+            let mut tops: Vec<String> =
+                snap.content_roots(&scenery).into_iter().filter_map(|r| snap.name(r).map(|n| n.to_string())).collect();
+            tops.sort();
+            let courtyard =
+                [pe_world::preset::ARRIVAL, pe_world::preset::courtyard::ROOT, pe_world::preset::courtyard::AMBIENCE];
+            assert_eq!(tops, courtyard, "the courtyard, and none of the player's objects");
+            let page = safe.my_domain.as_ref().expect("My Domain's service");
+            assert_eq!(page.exclude(), scenery, "its scenery is never listed or taken out");
+            assert!(!page.is_home() && page.page().in_safe, "not the home, and its page says where this is");
+            let said = page.act(crate::mydomain::Act::AddBuiltin(0), None);
+            assert_eq!(said, crate::mydomain::SAFE_MODE_NO_WRITES);
+            safe.stop(&AtomicBool::new(false));
+            assert_eq!(files_under(store.dir()), before, "the home's files are as they were (damaged: {damaged})");
+        }
         let _ = std::fs::remove_dir_all(store.dir());
     }
 
