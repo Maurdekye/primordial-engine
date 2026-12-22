@@ -844,6 +844,10 @@ WS-logic (@iter-bench) owns what a script is, how it compiles and how it runs (`
   `a:` id of the script the source would replace; without it the source is checked as a new script, so its own
   running version shows as another writer (a note says to pass `target`). The build port's `order_notes` computes
   them from `WorldSource::order_inputs` and the snapshot the answer uses.
+- **Its calls** (logic.md 3.8), as diagnostics of kind `manifest`, from the same port. A script that would close a
+  circle of scripts calling each other is an `error` that names the way round: code_check isn't `ok`, and a commit is
+  refused as `compile` with every diagnostic in its `details`. A method it calls that isn't there, or takes or gives
+  other values, is a `warning`.
 - **A script is an asset, not an object.** It is bound to objects through a `Script` component.
 - **The `code` op** of `apply`: `{"op": "code", "id": <script asset id, or a $ref for a new script>, "source":
   "<text>" | "b:<hash>", "attach": [objects to bind]}`. In M1 the text is one file, `lib.rs`, depending only on

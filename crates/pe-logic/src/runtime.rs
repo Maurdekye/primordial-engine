@@ -75,6 +75,11 @@ pub trait Services: Send {
     ) -> Result<u32, Fault>;
     /// 64 bits of the domain's counter-based stream for (frame, system, `object`, `stream`).
     fn rand(&mut self, object: [u8; 16], stream: u32) -> u64;
+    /// Runs the system's declared call `slot` on `object`, `depth` guest calls deep (3.8): its results into `results`,
+    /// and a [`pe_sdk::layout::call`] status.
+    fn call(&mut self, _: u32, _: [u8; 16], _: &[u8], _: &mut [u8], _: &mut i64, _: u32) -> Result<i32, Fault> {
+        Err(Fault::Other("call: the system declares no calls".into()))
+    }
     /// The member list (7.5), for a system that declares it; `None` faults the call.
     fn members(&self) -> Option<&pe_world::MemberList> {
         None
@@ -268,6 +273,32 @@ fn linker(e: &Engine) -> wasmtime::Result<Linker<HostState>> {
         global.set(&mut c, Val::I64(fuel))?;
         Ok(key.is_some() as i32)
     })?;
+    l.func_wrap(
+        abi::IMPORT_MODULE,
+        "call",
+        |mut c: Caller<'_, HostState>, slot: i32, obj: i32, args: i32, args_len: i32, out: i32, out_len: i32| {
+            use pe_sdk::layout::MAX_VALUE_BYTES;
+
+            let (global, mut fuel) = host_fuel(&mut c);
+            let depth = c.get_export(DEPTH_GLOBAL).and_then(Extern::into_global).expect("added by the pass");
+            let depth = depth.get(&mut c).unwrap_i32() as u32;
+            let m = memory(&mut c)?;
+            let (data, st) = m.data_and_store_mut(&mut c);
+            let id = data[range(data.len(), obj as u32, 16)?].try_into().expect("16 bytes");
+            if args_len as u32 > MAX_VALUE_BYTES || out_len as u32 > MAX_VALUE_BYTES {
+                return Err(BadPointer.into());
+            }
+            let args = data[range(data.len(), args as u32, args_len as usize)?].to_vec();
+            let out = range(data.len(), out as u32, out_len as usize)?;
+            let mut results = vec![0; out.len()];
+            let status = st.services.call(slot as u32, id, &args, &mut results, &mut fuel, depth).map_err(HostFault)?;
+            if status == pe_sdk::layout::call::OK {
+                data[out].copy_from_slice(&results);
+            }
+            global.set(&mut c, Val::I64(fuel))?;
+            Ok(status)
+        },
+    )?;
     l.func_wrap(abi::IMPORT_MODULE, "log", |mut c: Caller<'_, HostState>, ptr: i32, len: i32| {
         let m = memory(&mut c)?;
         let (data, st) = m.data_and_store_mut(&mut c);
@@ -586,10 +617,19 @@ impl Instance {
         P: wasmtime::WasmParams,
         R: wasmtime::WasmResults,
     {
+        self.call_at(name, args, budget, 0)
+    }
+
+    /// [`Instance::call`], starting `depth` guest calls deep: a method's, inside its caller's.
+    fn call_at<P, R>(&mut self, name: &str, args: P, budget: u64, depth: u32) -> Result<(R, u64), Fault>
+    where
+        P: wasmtime::WasmParams,
+        R: wasmtime::WasmResults,
+    {
         // Below 2^62, so no count the module flushes can reach the fuel trap's mark (`meter::FUEL_TRAPPED`).
         let budget = budget.min(1 << 62);
         self.fuel.set(&mut self.store, Val::I64(budget as i64)).expect("i64");
-        self.depth.set(&mut self.store, Val::I32(0)).expect("i32");
+        self.depth.set(&mut self.store, Val::I32(depth as i32)).expect("i32");
         let f = self
             .inst
             .get_typed_func::<P, R>(&mut self.store, name)
@@ -609,6 +649,8 @@ impl Instance {
         if let Some(HostFault(fault)) = e.downcast_ref::<HostFault>() {
             return match fault {
                 Fault::HostFuel { cost, operation, .. } => Fault::HostFuel { budget, cost: *cost, operation },
+                // A method it called ran out: the budget was this call's.
+                Fault::Fuel { .. } => Fault::Fuel { budget },
                 fault => fault.clone(),
             };
         }
@@ -634,6 +676,18 @@ impl Instance {
             Trap::IndirectCallToNull | Trap::BadSignature => Fault::IndirectCall,
             Trap::StackOverflow => Fault::HostStack,
             other => Fault::Other(format!("{other:?}")),
+        }
+    }
+
+    /// [`Instance::run_system`] for a method, `depth` guest calls deep on its caller's fuel, which is left at what it
+    /// didn't use, whether or not it faults.
+    pub(crate) fn run_method(&mut self, system: u32, depth: u32, fuel: &mut i64) -> Result<(), Fault> {
+        let budget = (*fuel).max(0) as u64;
+        let ran = self.call_at::<(i32, i32), i32>("pe_run", (system as i32, 0), budget, depth);
+        *fuel = self.fuel.get(&mut self.store).unwrap_i64().clamp(0, budget as i64);
+        match ran? {
+            (0, _) => Ok(()),
+            (status, _) => Err(Fault::Status(status)),
         }
     }
 

@@ -371,24 +371,12 @@ fn place(
             new[s.clone()].copy_from_slice(&output[at..at + s.len()]);
             at += s.len();
         }
-        if new == old {
-            continue;
-        }
-        if b.id == ComponentId::TRANSFORM && checks.guard.is_some_and(|g| g(object)) {
-            held.push(object);
-            continue;
-        }
         let desc = store.registry().get(b.id).expect("bound at bind");
-        let bad = |field: String| Fault::InvalidRow { component: desc.name().into(), field };
-        if let Some(field) = desc.invalid_field(&new) {
-            return Err(bad(field.into()));
+        match check_row(&script.engine, b, desc, object, old, &new, checks)? {
+            Written::Same => {}
+            Written::Held => held.push(object),
+            Written::New => rows.push((b.id, object, new)),
         }
-        if script.engine.contains(&b.id) {
-            let check =
-                (checks.validate).ok_or_else(|| bad("no world check (StageCtx::validate) for an engine row".into()))?;
-            check(b.id, object, &new).map_err(bad)?;
-        }
-        rows.push((b.id, object, new));
     }
     Ok(())
 }

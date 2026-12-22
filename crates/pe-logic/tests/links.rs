@@ -169,17 +169,18 @@ impl Machine {
     fn held(&mut self, f: u64, held: &[ObjectId]) -> [StageReport; 2] {
         self.store.set_frame(Frame(f));
         let none = self.faulted.clone();
-        let guard = |o: ObjectId| held.contains(&o);
+        let held = held.to_vec();
+        let guard: run::Guard = Arc::new(move |o| held.contains(&o));
         let largest = self.largest;
-        let accept = |_: ComponentId, _: ObjectId, row: &[u8]| {
+        let accept: run::Validate = Arc::new(move |_, _, row| {
             let at = std::mem::offset_of!(pe_sim::Transform, scale);
             let scale = f32::from_le_bytes(row[at..at + 4].try_into().unwrap());
             if scale > largest { Err("scale: too large".to_string()) } else { Ok(()) }
-        };
+        });
         [Stage::PrePhysics, Stage::PostPhysics].map(|stage| {
             let mut ctx = StageCtx::new(LineId::origin(), 60, stage, &none);
-            ctx.guard = Some(&guard);
-            ctx.validate = Some(&accept);
+            ctx.guard = Some(Arc::clone(&guard));
+            ctx.validate = Some(Arc::clone(&accept));
             ctx.per_player = self.published.clone();
             self.logic.run_stage(&mut self.store, &mut ctx)
         })

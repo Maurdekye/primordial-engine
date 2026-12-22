@@ -129,8 +129,7 @@ Per module:
     - a frame system has no commands, events, calls or `prev`;
     - a method has no `prev`, since it runs at its caller's place. A script with a frame system has no method.
 
-    **Not built yet:** this engine refuses to bind a script that uses `method` or `calls`, and says which. A shared
-    script with a `frame` system is refused as the local one it is (7.5);
+    A shared script with a `frame` system is refused as the local one it is (7.5);
   - `name`, `stage` (3.5) and `mode`: `shared` (default) or `per_player` (section 7, M2). Under the local rule
     (7.1) the mode is set by the build rather than declared, for the whole script [I]. Reading a per-player field
     doesn't change it (7.1, point 2);
@@ -311,15 +310,17 @@ split with the world left in guest memory (`resident`).
     script crate, so what it calls is public, and a script can open the batch with a declaration of its own in safe
     code [V `tests/run.rs`, `sneak`: before the correction the next system read the forged 999]. The skip now saves
     only a written column's copy into a later reader in the same stage (`count` then `double` in the test).
-    A call that gave a command other than an event leaves nothing to skip: a destroy moves what it orphans and
-    `place_player` moves the body, after the call's rows are written [V `tests/acts.rs`].
+    A call that gave a command other than an event, or whose methods did (3.8), leaves nothing to skip: a destroy
+    moves what it orphans and `place_player` moves the body, after the call's rows are written [V `tests/acts.rs`,
+    `tests/calls.rs`].
 - **Fuel:** per system call, identical across runs and equal to `resident`'s. With the per-frame memory reset it
   differs from `resident`'s (the allocator starts from its post-init state each frame, so the grid reallocates)
   but is the same in every run [V], so it is deterministic.
 
 ### 3.4 Host functions
 
-All are pure functions of the state at the start of the system call and their arguments. None reads time, the
+All but `pe.call` are pure functions of the state at the start of the system call and their arguments (`pe.get` in a
+system that calls methods sees what they have written, too, 3.8). None reads time, the
 machine, or anything outside the domain.
 
 | Function | What it does | Limits |
@@ -327,6 +328,7 @@ machine, or anything outside the domain.
 | `pe.get(component, object, dst) -> i32` | Copies one row of a component declared in `reads_other` | Only declared components; a missing row returns 0 |
 | `pe.get_sized(component, object, dst, len) -> i32` | The SDK's size-checked form of `pe.get` | The destination length must match the declared row size |
 | `pe.member(list, index, dst) -> i32` | The key at `index` of the members present (list 0), joined (1) or left (2) since the last step, in key order; 0 past the list's end (7.5) | The system declares `members`, or the call faults |
+| `pe.call(slot, object, args, args_len, results, results_len) -> i32` | Runs another script's method on the object, at once (3.8). 0, or why it didn't run | The system declares the method, at `slot` of its `calls`; at most 64 bytes each way; `run::CALL_FUEL` and the method's own fuel |
 | `pe.query_near(component, centre, radius, dst, cap) -> i32` | Finds objects with the declared component and a world position, within an inclusive world-space radius of the centre. Ordered by distance, then by object id | The centre must be in the current batch and is excluded from the results. Both stages accept radii from 0 to 64 metres and return at most `min(cap, 256)` results |
 | `pe.rand(object, stream) -> i64` | 64 bits for (frame, script, system, object, stream): pe-core's `Rng::for_frame` over the domain's seed, keyed by the rest. A pure function: the same arguments give the same bits, so each draw in a row uses its own stream [V pe-logic `tests/run.rs`: four draws distinct, the same in a fresh world, different in another frame] | The object is a pointer to its 16 bytes; the guest names it, the host keys it |
 | `pe.log(ptr, len)` | A diagnostic line for the author's tools only; never affects state | Dropped outside `code.test` and the author's machine |
@@ -359,9 +361,10 @@ into the module, so they are the same bytes on every machine [I; to check with t
   second, unless a cycle forbids it. Only a cycle delays a value, by one step, and the delay is reported. The order
   is `pe_logic::order` (`Rule::FieldGraph`, the default) [V: pe-logic's unit tests and `tests/order.rs`]:
   - **Nodes.** Every system of every bound script the world hasn't stopped (3.6), plus the physics step (PHYSICS). A
-    machine that met the world after a script stopped may never have had its module, so none counts it. A system's key
-    is its script's age (`born`, the frame its asset first activated, carried forward by every later version and never
-    taken from a commit), then the asset id, then the system's index. PHYSICS's key is higher than every system's.
+    machine that met the world after a script stopped may never have had its module, so none counts it. A method runs at
+    its caller's place, so what it reads and writes counts as its caller's (3.8). A system's key is its script's age
+    (`born`, the frame its asset first activated, carried forward by every later version and never taken from a commit),
+    then the asset id, then the system's index. PHYSICS's key is higher than every system's.
   - **Edges, per field.** The writers of a field run by key, oldest first (an edge from every older writer to every
     younger one), so each sees the ones before and the newest write stands. Two scripts may write one field; the commit warns that one
     write can hide the other's (the order preview below). Each pure reader runs after every writer, so it sees the write that stands.
@@ -620,6 +623,66 @@ field a link writes is **driven**: anything else written to it is put back in th
   own input comes with local draw (7.5).
 - **A link that writes a per-player field** sets its base value, as any shared script's write does (7.4, Q-A3), and
   holds only that: a value a player published for themselves stays theirs.
+
+### 3.8 Exposed methods (M3)
+
+An **exposed method** is a function of a script that another script's system calls on an object, inside its own call
+(the user, 2026-11-29: "a sense of exposable methods that other scripts can link to and call"). pe-sdk's `method!`
+declares one, with context `method` (3.2). A caller declares it with `methods_of!`, lists it in its system's `calls:`,
+and runs it with `ctx.call(door::open, object, (force,))`. [V `tests/calls.rs`]
+
+**The rule.** A method runs at once, as part of its caller's call, with its own script's rights: the components it
+binds, on an object that carries its script's tag. A caller can't widen that, whatever its own rights are.
+
+- **What names it** is the script's asset id, the method's name and the object. The first two are in the caller's
+  manifest, so which scripts can call which is known before anything runs. Only the object is data.
+- **Values.** The arguments and the result are component field types, at most 64 bytes each way. The host checks them as
+  it checks a row. A method whose kinds aren't the ones its caller declares isn't that method.
+- **What it sees** is the store as its caller's call began, with every row that methods wrote since. So three callers in
+  one step add three to a counter. The caller's `ctx.get` sees those rows at once. Its own bound rows (`me`) and
+  `ctx.near`, in the caller and the method alike, stay as they were.
+- **What it writes** lands with its caller's writes, before them. If the caller faults, all of it is dropped.
+- **What it creates, destroys, throws and emits** (3.3's commands, with `creates`, `physics` and `emits` as for a system)
+  is its own script's: a new object carries that script's tag, and its caller needs no such right. It happens with the
+  caller's own commands, before them, a method's own after those of the methods it called. Until then nothing has
+  changed: an object that a method destroys can still be called in the same step.
+- **An error isn't a fault.** `ctx.call` gives a `CallError`, nothing is written, and the caller goes on. Every one is
+  the same on every machine:
+  - `Gone`: the object is gone, isn't one of the method's script's, or lacks a component the method binds;
+  - `NoMethod`: that script isn't bound here, or has no such method. A script whose module this machine hasn't built yet
+    is no such case: the step waits or runs again, as for that script's own systems (6.2);
+  - `Stopped`: that script has faulted, now or before;
+  - `Busy`: the method writes a component of the object that its caller, or a caller of that one, writes on it too. It
+    counts every object the caller's system is bound to, whichever batch the call comes from;
+  - `Circle`: that script is running already, further out in the same chain of calls;
+  - `TooDeep`: more than 8 scripts (`run::MAX_CHAIN`), one inside the other.
+- **Whose fault it is.** A method that panics, or writes a row the world refuses, loses what that call wrote, with what
+  it called in turn, and **its own script** stops. Its caller gets `Stopped`. That holds even if the caller faults after
+  it. So a method must not trust its arguments: another script can stop it for everyone by passing something it panics
+  on. A few commands can fail only when they happen, such as a throw of an object with no body. Then nothing of the
+  caller's whole call lands, for any of its objects: undoing only the method would leave a caller that was told it
+  worked. That costs one step, once, since the method's script then stops and the caller runs again in the next. Fuel
+  and call depth are **the caller's**: a method runs on what is left of both, so one that never ends stops the system
+  that started it, and no method on the way.
+- **No circles.** A script can't be entered while it runs, so no chain of calls may come back to a script on it. A door
+  whose system calls the button's `light`, and a button whose system calls the door's `open`, are fine: neither method
+  calls on. code_check and the commit refuse the script that would close a circle, and name the way round, method by
+  method. Two commits made at once can still do it: then the call that comes back gives `Circle`, on every machine.
+- **Order (3.5).** What a method reads and writes counts as read and written by every system that can reach it, so a
+  system that reads a door's angle runs after those that push the door, and one that throws things through a method runs
+  before the physics step.
+- **Re-solve step 4 (3.5a).** A system that calls methods can reach any object, so it reports `reads_other`. Every object
+  it named is in its `touched`, whether or not the method ran, and so is every object the methods' commands named or made.
+- **Random numbers.** `ctx.rand` is fixed by the step, the method, the object and the stream (3.4), so two calls of one
+  method on one object in one step draw the same numbers.
+- **Who can't call.** A pure link has no effects, so it calls nothing. A local script would change shared rows from one
+  machine, so it can neither call nor have a method (7.5).
+- [I] **By name, later.** A dynamic impulse (the user's "just addressable by name rather than by an engine reference") is
+  the same call with the script left open.
+
+**How.** The scripts a system can reach are lent to its call, with one working copy of the store that the methods write
+to. Each write keeps the row before it, so a method that traps is undone alone. The module instance is the script's own:
+a method shares its systems' memory for the frame, and an instance a trap left half-way is reset before its next use.
 
 ## 4. Building a script
 
@@ -1906,8 +1969,8 @@ link to and call, a fourth execution context".
 |---|---|---|---|
 | **Fixed timestep** (3) | every step | every machine, with the same result | shared rows |
 | **Local draw** (7.5) | every display frame | each player's own machine | its player's local values |
-| **Pure links** (design to come) | when an input changes | as its inputs' mode says | its output fields |
-| **Exposed methods** (design to come) | when another script calls it | with the callee's rights | what the callee may write |
+| **Pure links** (3.7) | when an input changes | as its inputs' mode says | its output fields |
+| **Exposed methods** (3.8) | when another script calls it | every machine, with the callee's rights | what the callee may write |
 
 **The principle.** The user, 2026-11-28, verbatim: "i would prefer in an ideal world that our engine can support the
 same mechanics as resonite with near parity, but just discourage them by adding extra boilerplate in front of them,

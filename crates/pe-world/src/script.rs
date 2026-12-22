@@ -708,6 +708,12 @@ fn map_row(old: &ComponentDesc, new: &ComponentDesc, row: &[u8]) -> (Vec<u8>, Ve
     (out, losses)
 }
 
+/// Whether a script may not remove or move an object in a logic stage ([`World::logic_stage`]).
+pub type StageGuard = Arc<dyn Fn(ObjectId) -> bool + Send + Sync>;
+
+/// The world's check of an engine row a script writes in a logic stage: why it is refused.
+pub type StageCheck = Arc<dyn Fn(ComponentId, ObjectId, &[u8]) -> Result<(), String> + Send + Sync>;
+
 impl World {
     /// The modules table (5.4): each script asset's row.
     pub fn modules(&self) -> &BTreeMap<AssetId, ModuleRow> {
@@ -1111,15 +1117,11 @@ impl World {
     /// Runs one logic stage (9.2a): keeps the stage-start state, then calls `f` with the store, the guard (objects a
     /// script may not remove: held ones), the faulted assets, the row check and the world's side of the physical
     /// commands (7.9). pe-replica builds pe-logic's `StageCtx` from them and returns the runner's report through `f`.
+    /// The guard and the check are shared, since a method's rows are checked from inside its caller's call (logic.md
+    /// 3.8).
     pub fn logic_stage<R>(
         &mut self,
-        f: impl FnOnce(
-            &mut SimStore,
-            &dyn Fn(ObjectId) -> bool,
-            &BTreeSet<AssetId>,
-            &dyn Fn(ComponentId, ObjectId, &[u8]) -> Result<(), String>,
-            &crate::acts::StageActs,
-        ) -> R,
+        f: impl FnOnce(&mut SimStore, &StageGuard, &BTreeSet<AssetId>, &StageCheck, &crate::acts::StageActs) -> R,
     ) -> R {
         self.stage_start = Some(self.store.clone());
         let held: BTreeSet<ObjectId> = self.claims.keys().copied().collect();
@@ -1128,10 +1130,10 @@ impl World {
             shape_limit: self.shape_limit(),
             tombstones: Arc::clone(&self.tombstones),
         };
-        let guard = move |o: ObjectId| held.contains(&o);
+        let guard: StageGuard = Arc::new(move |o: ObjectId| held.contains(&o));
         let faulted: BTreeSet<AssetId> =
             self.modules.iter().filter(|(_, m)| m.faulted.is_some()).map(|(a, _)| *a).collect();
-        let check = self.script_row_checker();
+        let check: StageCheck = Arc::new(self.script_row_checker());
         f(&mut self.store, &guard, &faulted, &check, &acts)
     }
 

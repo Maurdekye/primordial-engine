@@ -230,6 +230,10 @@ impl Context {
 pub const MAX_VALUES: usize = 16;
 pub const MAX_VALUE_BYTES: u32 = 64;
 
+/// The end of a method's batch area: [`MAX_VALUE_BYTES`] of arguments, then as many of results. Each value's fields'
+/// bytes follow the last one's, with no padding, and the rest is zero.
+pub const VALUES_BYTES: usize = 2 * MAX_VALUE_BYTES as usize;
+
 /// How a system's bound component is accessed.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -309,6 +313,23 @@ pub const FLAG_MEMBERS: u8 = 4;
 pub const FLAG_DRAWS: u8 = 8;
 
 pub const COMMAND_HEADER: usize = 8;
+
+/// What the host's `call` returns (logic.md 3.8). Every one is the same on every machine.
+pub mod call {
+    pub const OK: i32 = 0;
+    /// The object is gone, doesn't run the method's script, or lacks a component the method binds.
+    pub const GONE: i32 = 1;
+    /// No such script runs, or it has no such method with these arguments and results.
+    pub const NO_METHOD: i32 = 2;
+    /// The method's script is stopped by a fault, this call's or an earlier one.
+    pub const STOPPED: i32 = 3;
+    /// The method writes a component of the object that a running caller writes too.
+    pub const BUSY: i32 = 4;
+    /// The scripts call each other in a circle, and this call is the one that closes it.
+    pub const CIRCLE: i32 = 5;
+    /// Too many scripts deep.
+    pub const TOO_DEEP: i32 = 6;
+}
 
 /// Status codes `pe_run` returns; any other non-zero value is the script's own.
 pub mod status {

@@ -863,8 +863,8 @@ impl ScriptRunner for LogicRunner {
             self.rebind(scripts, world.modules, &registry).into_iter().filter(|a| !world.faulted.contains(a)).collect();
         let faulted: BTreeSet<Hash> = world.faulted.iter().map(|a| Hash(*a)).collect();
         let mut ctx = StageCtx::new(world.line, world.rate_hz, sdk_stage, &faulted);
-        ctx.guard = Some(world.guard);
-        ctx.validate = Some(world.check);
+        ctx.guard = Some(Arc::clone(world.guard));
+        ctx.validate = Some(Arc::clone(world.check));
         ctx.acts = world.acts;
         ctx.per_player = world.per_player.map(|v| Arc::new(View(v.clone())) as Arc<dyn pe_logic::feed::PerPlayer>);
         ctx.members = Some(Arc::new(world.members.clone()));

@@ -1586,8 +1586,8 @@ mod lamp {
             let mut r = runner(true);
             let mut store = fx.store.clone();
             let faulted = BTreeSet::new();
-            let guard = |_: ObjectId| false;
-            let check = |_: ComponentId, _: ObjectId, _: &[u8]| -> Result<(), String> { Ok(()) };
+            let guard: pe_world::script::StageGuard = Arc::new(|_| false);
+            let check: pe_world::script::StageCheck = Arc::new(|_, _, _| Ok(()));
             let world = StageWorld {
                 frame: Frame(0),
                 line: fx.line,
@@ -2020,7 +2020,8 @@ mod lamp {
 
             // One stage by hand: what it says it read, and the undeclared read.
             let (fx, faulted) = (fixture_of(&w), BTreeSet::new());
-            let (guard, check) = (|_: ObjectId| false, |_: ComponentId, _: ObjectId, _: &[u8]| Ok(()));
+            let (guard, check): (pe_world::script::StageGuard, pe_world::script::StageCheck) =
+                (Arc::new(|_| false), Arc::new(|_, _, _| Ok(())));
             let mut store = fx.store.clone();
             store.insert_raw(tag_desc(&v()).id(), oid(SLY), &[]).expect("its tag");
             let members = w.member_list();
@@ -2092,8 +2093,8 @@ mod lamp {
             let inbox = r.inbox();
             let mut store = fx.store.clone();
             let faulted = BTreeSet::new();
-            let guard = |_: ObjectId| false;
-            let check = |_: ComponentId, _: ObjectId, _: &[u8]| -> Result<(), String> { Ok(()) };
+            let guard: pe_world::script::StageGuard = Arc::new(|_| false);
+            let check: pe_world::script::StageCheck = Arc::new(|_, _, _| Ok(()));
             let no_pins = std::sync::Arc::<pe_world::cycle_pins::Pins>::default();
             let nobody = pe_world::MemberList::default();
             let world = |frame| StageWorld {
@@ -2202,8 +2203,8 @@ mod lamp {
             let fx = fixture_of(&lit());
             let mut r = runner(true);
             let faulted = BTreeSet::new();
-            let guard = |_: ObjectId| false;
-            let check = |_: ComponentId, _: ObjectId, _: &[u8]| -> Result<(), String> { Ok(()) };
+            let guard: pe_world::script::StageGuard = Arc::new(|_| false);
+            let check: pe_world::script::StageCheck = Arc::new(|_, _, _| Ok(()));
             let world = StageWorld {
                 frame: Frame(0),
                 line: fx.line,
@@ -2328,8 +2329,8 @@ mod lamp {
             assert_eq!((&d.module, &d.components), (&parts().0, &parts().1));
             assert_eq!(d.components.iter().map(|c| c.name()).collect::<Vec<_>>(), ["Blink", "Glow"]);
             let faulted = BTreeSet::new();
-            let guard = |_: ObjectId| false;
-            let check = |_: ComponentId, _: ObjectId, _: &[u8]| -> Result<(), String> { Ok(()) };
+            let guard: pe_world::script::StageGuard = Arc::new(|_| false);
+            let check: pe_world::script::StageCheck = Arc::new(|_, _, _| Ok(()));
             let world = StageWorld {
                 frame: Frame(0),
                 line: fx.line,
@@ -2384,8 +2385,8 @@ mod lamp {
             let row = ScriptRow { asset: [8; 32], module, version: v(), components: ids, born: Frame(0) };
             let mut store = SimStore::new(Arc::new(registry), 1);
             let faulted = BTreeSet::new();
-            let guard = |_: ObjectId| false;
-            let check = |_: ComponentId, _: ObjectId, _: &[u8]| -> Result<(), String> { Ok(()) };
+            let guard: pe_world::script::StageGuard = Arc::new(|_| false);
+            let check: pe_world::script::StageCheck = Arc::new(|_, _, _| Ok(()));
             let world = StageWorld {
                 frame: Frame(0),
                 line: LineId::origin(),

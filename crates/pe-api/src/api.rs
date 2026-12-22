@@ -291,6 +291,20 @@ fn mark_not_running(snap: &dyn Snapshot, not_running: &[NotRunning], objects: &m
     }
 }
 
+/// Whether a commit whose checks gave `d` is refused (logic.md 3.8).
+fn refuses(d: &[pe_seams::world_api::Diagnostic]) -> bool {
+    d.iter().any(|d| d.severity == pe_seams::world_api::Severity::Error)
+}
+
+/// The refusal of `code` op `op`, with the diagnostics that say why.
+fn refused_script(why: &str, op: u32, d: Vec<pe_seams::world_api::Diagnostic>) -> pe_seams::world_api::Refusal {
+    let hint = "Fix what the diagnostics say (code_check runs the same build), then apply again.";
+    let mut f = refusal_of(RefusalCode::Compile, why, Some(hint));
+    f.op = Some(op);
+    f.details = Some(serde_json::json!({ "diagnostics": d }));
+    f
+}
+
 /// A stored field's names in a query's answer (api.md 4.2, 4.4), the one a message uses first: a Transform's place is
 /// one `position`, and its turn comes as both `rotation_deg` and `rotation_quat`.
 fn api_fields(c: pe_sim::ComponentId, name: &str) -> Vec<&str> {
@@ -668,7 +682,13 @@ impl<S: WorldSource + 'static> Api<S> {
                         notes.extend(crate::builds::local_note(&b));
                         // A local script has no place in the shared order (7.5).
                         if let Some(p) = self.builds.as_ref().filter(|_| !b.local) {
-                            notes.extend(p.order_notes(&b, replaces, &inputs, &snap));
+                            let order = p.order_notes(&b, replaces, &inputs, &snap);
+                            if refuses(&order) {
+                                let why =
+                                    "The script built, but the world can't run it as it is, so nothing was submitted.";
+                                return Ok(outcome_refused(Box::new(refused_script(why, op, order))));
+                            }
+                            notes.extend(order);
                         }
                         Some(b)
                     }
@@ -1612,16 +1632,7 @@ impl<S: WorldSource + 'static> Api<S> {
         };
         let archive =
             archive_of(source).map_err(|e| ApiError::arg("source", format!("The source can't be packed: {e}.")))?;
-        let compile = |d: Vec<pe_seams::world_api::Diagnostic>| {
-            let mut f = refusal_of(
-                RefusalCode::Compile,
-                "The script didn't build, so nothing was submitted.",
-                Some("Fix what the diagnostics say (code_check runs the same build), then apply again."),
-            );
-            f.op = Some(op);
-            f.details = Some(serde_json::json!({ "diagnostics": d }));
-            Box::new(f)
-        };
+        let compile = |d| Box::new(refused_script("The script didn't build, so nothing was submitted.", op, d));
         match b.build(&archive, Instant::now() + CODE_CHECK_WAIT) {
             Ok(built) => Ok(Ok(built)),
             Err(BuildRefused::Failed(d)) => Ok(Err(compile(d))),
@@ -1663,7 +1674,9 @@ impl<S: WorldSource + 'static> Api<S> {
             Ok(built) => {
                 let mut d = diagnostics_of(&built);
                 if !built.local {
-                    d.diagnostics.extend(b.order_notes(&built, replaces, &self.src.order_inputs(), &self.src.latest()));
+                    let notes = b.order_notes(&built, replaces, &self.src.order_inputs(), &self.src.latest());
+                    d.ok &= !refuses(&notes);
+                    d.diagnostics.extend(notes);
                 }
                 Ok(d)
             }
@@ -3194,6 +3207,50 @@ mod tests {
             column: None,
             code: None,
         }
+    }
+
+    /// A build port whose builds pass and whose `order_notes` finds the script in a circle of calls.
+    struct Circles(Passes);
+    impl Builds for Circles {
+        fn build(&self, archive: &[u8], deadline: Instant) -> Result<crate::builds::Built, BuildRefused> {
+            self.0.build(archive, deadline)
+        }
+        fn order_notes(
+            &self,
+            _: &crate::builds::Built,
+            _: Option<[u8; 32]>,
+            _: &pe_seams::replica::OrderInputs,
+            _: &WorldSnapshot,
+        ) -> Vec<pe_seams::world_api::Diagnostic> {
+            use pe_seams::world_api::{DiagnosticKind, Severity};
+            let circle = pe_seams::world_api::Diagnostic {
+                kind: DiagnosticKind::Manifest,
+                severity: Severity::Error,
+                message: "a circle of calls".into(),
+                ..order_line()
+            };
+            vec![order_line(), circle]
+        }
+    }
+
+    /// A check that ends in an error refuses the commit, dry and live, and says why; code_check isn't `ok` (logic.md
+    /// 3.8: a circle of scripts calling each other).
+    #[test]
+    fn a_commit_whose_checks_find_an_error_is_refused() {
+        let c = caller(&[Scope::Read, Scope::Edit]);
+        let a = api().with_builds(Arc::new(Circles(Passes(Default::default()))));
+        for opts in [
+            ApplyOpts { mode: Mode::DryRun, ..Default::default() },
+            ApplyOpts { wait: Wait::None, ..Default::default() },
+        ] {
+            let o = a.apply(&c, tx(json!([{"op": "code", "id": "$s", "source": "pub fn s() {}"}])), &opts).unwrap();
+            let f = o.refusal.expect("refused");
+            assert_eq!((o.status, f.code, f.op), (Status::Refused, RefusalCode::Compile, Some(0)));
+            assert_eq!(f.details.unwrap()["diagnostics"][1]["message"], "a circle of calls");
+        }
+        let check = CodeCheck { source: "pub fn s() {}".into(), target: None };
+        let d = a.code_check(&c, &check, Instant::now() + Duration::from_secs(5)).unwrap();
+        assert!(!d.ok && d.diagnostics.contains(&order_line()), "{d:?}");
     }
 
     /// S6 v1.17 (api.md 7): a `code` change's `order` lines, from the build port, are on apply's answer, dry run and

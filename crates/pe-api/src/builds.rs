@@ -23,8 +23,9 @@ pub trait Builds: Send + Sync {
 
     /// The `order` lines (logic.md 3.5) for committing `built`, replacing the script `replaces` if it's a new version
     /// of one: the writes another script's can hide and the changes to the world's order, from what this machine's
-    /// runner computed its order from (`inputs`), counting objects in `snap` (the dry run's). None by default (a port
-    /// with no runner).
+    /// runner computed its order from (`inputs`), counting objects in `snap` (the dry run's). With them, what its calls
+    /// of other scripts' methods would come to (logic.md 3.8): one that is an [`Severity::Error`] refuses the commit.
+    /// None by default (a port with no runner).
     fn order_notes(
         &self,
         _built: &Built,

@@ -99,10 +99,10 @@ fn light(intensity: f32) -> Vec<u8> {
 fn frame(store: &mut SimStore, logic: &mut Logic, f: u64) {
     store.set_frame(Frame(f));
     let none = BTreeSet::new();
-    let ok = |_: ComponentId, _: ObjectId, _: &[u8]| Ok(());
+    let ok: run::Validate = Arc::new(|_, _, _| Ok(()));
     for stage in [Stage::PrePhysics, Stage::PostPhysics] {
         let mut ctx = StageCtx::new(LineId::origin(), 60, stage, &none);
-        ctx.validate = Some(&ok);
+        ctx.validate = Some(Arc::clone(&ok));
         let r = logic.run_stage(store, &mut ctx);
         assert!(r.faults.is_empty(), "{:?}", r.faults);
     }
@@ -190,12 +190,12 @@ fn a_pin_off_any_cycle_cuts_nothing_and_is_reported_unused() {
         let (mut store, mut logic, o) = world(&[&a], Rule::FieldGraph, &[0]);
         let pins = [run::CyclePin::cut(a.key, "look", a.ids[0]), run::CyclePin::cut(a.key, "nope", a.ids[0])];
         let none = BTreeSet::new();
-        let ok = |_: ComponentId, _: ObjectId, _: &[u8]| Ok(());
+        let ok: run::Validate = Arc::new(|_, _, _| Ok(()));
         for f in 1..=2 {
             store.set_frame(Frame(f));
             for stage in [Stage::PrePhysics, Stage::PostPhysics] {
                 let mut ctx = StageCtx::new(LineId::origin(), 60, stage, &none);
-                ctx.validate = Some(&ok);
+                ctx.validate = Some(Arc::clone(&ok));
                 ctx.pins = if f == 1 { &[] } else { &pins };
                 assert!(logic.run_stage(&mut store, &mut ctx).faults.is_empty());
             }
@@ -261,10 +261,10 @@ fn cycle_frame(store: &mut SimStore, logic: &mut Logic, f: u64, pins: &[run::Cyc
     let (o, ids) = at;
     store.set_frame(Frame(f));
     let none = BTreeSet::new();
-    let ok = |_: ComponentId, _: ObjectId, _: &[u8]| Ok(());
+    let ok: run::Validate = Arc::new(|_, _, _| Ok(()));
     for stage in [Stage::PrePhysics, Stage::PostPhysics] {
         let mut ctx = StageCtx::new(LineId::origin(), 60, stage, &none);
-        ctx.validate = Some(&ok);
+        ctx.validate = Some(Arc::clone(&ok));
         ctx.pins = pins;
         assert!(logic.run_stage(store, &mut ctx).faults.is_empty());
     }
@@ -336,7 +336,6 @@ fn a_stopped_script_takes_no_place_in_the_order() {
     big_stack(|| {
         let (a, stopped) = (Copy::new(1), Copy::new(2));
         let faulted = BTreeSet::from([stopped.key]);
-        let ok = |_: ComponentId, _: ObjectId, _: &[u8]| Ok(());
         let run = |has_module: bool| {
             let (mut store, mut logic, o) = world(&[&a, &stopped], Rule::FieldGraph, &[0, 5]);
             logic.remove(stopped.key);
@@ -360,7 +359,7 @@ fn a_stopped_script_takes_no_place_in_the_order() {
                 store.set_frame(Frame(f));
                 for stage in [Stage::PrePhysics, Stage::PostPhysics] {
                     let mut ctx = StageCtx::new(LineId::origin(), 60, stage, &faulted);
-                    ctx.validate = Some(&ok);
+                    ctx.validate = Some(Arc::new(|_, _, _| Ok(())));
                     let r = logic.run_stage(&mut store, &mut ctx);
                     assert!(r.faults.is_empty(), "{:?}", r.faults);
                     touched.extend(r.touches.into_iter().filter(|t| t.script == stopped.key).map(|t| t.touched));

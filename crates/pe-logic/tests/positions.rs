@@ -111,11 +111,11 @@ impl World {
     fn frame(&mut self, f: u64) -> (StageReport, StageReport) {
         self.store.set_frame(Frame(f));
         let none = BTreeSet::new();
-        let ok = |_: ComponentId, _: ObjectId, _: &[u8]| Ok(());
+        let ok: run::Validate = Arc::new(|_, _, _| Ok(()));
         let mut out = Vec::new();
         for stage in [Stage::PrePhysics, Stage::PostPhysics] {
             let mut ctx = StageCtx::new(LineId::origin(), 60, stage, &none);
-            ctx.validate = Some(&ok);
+            ctx.validate = Some(Arc::clone(&ok));
             out.push(self.logic.run_stage(&mut self.store, &mut ctx));
         }
         let post = out.pop().unwrap();
@@ -421,29 +421,15 @@ fn pose_is_read_only_and_layout_checked() {
     assert!(layout.contains("layout differs"), "{layout}");
 }
 
-/// What an SDK 4 manifest can say and this engine can't run yet is refused at bind, never run as something else; so is
-/// a per-frame system in a script bound as a shared one (logic.md 7.5).
+/// A script with a per-frame system, bound as a shared one, is refused at bind (logic.md 7.5).
 #[test]
-fn contexts_this_engine_cant_run_yet_are_refused_at_bind() {
-    use pe_logic::manifest::{Call, Context, Use};
-    let refused = |edit: &dyn Fn(&mut Manifest)| {
-        let (script, mut m) = load();
-        let (registry, _, ids) = registry_for(&m);
-        edit(&mut m);
-        Loaded::bind(KEY, script, m, &ids, TAG, ENGINE, &registry).err().map(|e| e.to_string()).unwrap_or_default()
-    };
-    for (context, why) in [
-        (Context::Frame, "it runs on each player's own machine, never as a shared one"),
-        (Context::Method, "can't run methods yet"),
-    ] {
-        let e = refused(&|m| (m.systems[0].context, m.systems[0].stage) = (context, None));
-        assert!(e.contains(why), "{context:?}: {e}");
-    }
-    let e = refused(&|m| {
-        m.uses = vec![Use { alias: "door".into(), asset: [7; 32] }];
-        m.systems[0].calls = vec![Call { uses: 0, method: "open".into(), args: vec![], results: vec![] }];
-    });
-    assert!(e.contains("another script's methods yet"), "{e}");
+fn a_shared_script_with_a_per_frame_system_is_refused_at_bind() {
+    use pe_logic::manifest::Context;
+    let (script, mut m) = load();
+    let (registry, _, ids) = registry_for(&m);
+    (m.systems[0].context, m.systems[0].stage) = (Context::Frame, None);
+    let e = Loaded::bind(KEY, script, m, &ids, TAG, ENGINE, &registry).err().map(|e| e.to_string());
+    assert!(e.is_some_and(|e| e.contains("it runs on each player's own machine, never as a shared one")));
 }
 
 /// Another script's component (logic.md 7.5) binds by the id the world has for it, only with the layout the script
