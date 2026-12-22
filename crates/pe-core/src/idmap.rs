@@ -599,6 +599,25 @@ impl<V: Row> IdMap<V> {
         self.iter().map(|(_, v)| v)
     }
 
+    /// The `n`th row in id order, from 0. Costs a walk down, so something that goes round a map a few rows at a time
+    /// needn't go over it.
+    pub fn nth(&self, mut n: usize) -> Option<(&ObjectId, &V)> {
+        let mut node = self.root.as_deref()?;
+        loop {
+            visit();
+            match node {
+                Node::Leaf { rows, .. } => return rows.get(n).map(|(id, v)| (id, v)),
+                Node::Branch(b) => {
+                    node = b.kids.iter().flatten().find(|k| {
+                        let here = n < k.len();
+                        n -= if here { 0 } else { k.len() };
+                        here
+                    })?;
+                }
+            }
+        }
+    }
+
     /// Whether the two are one map: the same nodes, so nothing differs. False for equal maps built apart.
     pub fn ptr_eq(&self, other: &IdMap<V>) -> bool {
         match (&self.root, &other.root) {
@@ -1003,5 +1022,16 @@ mod tests {
         assert!(differs(&map, &again).is_empty());
         again.insert(ObjectId::from_u128(8), V(0));
         assert_eq!(differs(&map, &again), [(ObjectId::from_u128(8), Some(V(8)), Some(V(0)))]);
+    }
+
+    #[test]
+    fn the_nth_row_is_the_one_a_walk_comes_to() {
+        for kind in 0..4 {
+            let mut r = Rng(900 + kind as u64);
+            let map: IdMap<V> = (0..500).map(|n| (id(kind, &mut r), V(n))).collect();
+            assert!(map.iter().enumerate().all(|(n, row)| map.nth(n) == Some(row)), "kind {kind}");
+            assert_eq!(map.nth(map.len()), None);
+        }
+        assert_eq!(IdMap::<V>::new().nth(0), None);
     }
 }
