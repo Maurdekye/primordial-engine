@@ -4432,14 +4432,13 @@ B's console {notices_b:?}",
     }
 
     /// pe-net's settings for [`a_blackout_past_t_idle_is_redialled_and_every_entry_becomes_final`]: `T_idle` 3 s, and
-    /// redial attempts 0.5 s doubling to 2 s apart, for 5 min: past the default `T_redial`, so that the measurement
-    /// mode can run longer blackouts than it.
+    /// redial attempts 0.5 s doubling to 2 s apart, with no end, as by default.
     fn short_idle(c: &mut Config) {
         c.t_idle = Duration::from_secs(3);
         c.redial = Some(pe_net::core::RedialParams {
-            window: Duration::from_secs(300),
             first: Duration::from_millis(500),
             max: Duration::from_secs(2),
+            ..Default::default()
         });
     }
 

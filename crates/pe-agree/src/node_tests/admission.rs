@@ -646,10 +646,10 @@ fn the_range_serving_budget_is_twice_the_rate_budgets_per_requester_and_per_dono
     for k in 0..ticks {
         let at = HostTime(t0 + k * SEC / 60);
         for r in 1..4 {
-            total += s.nodes[0].may_serve(s.keys.key(r), crate::codec::MAX_FETCH, at);
+            total += s.nodes[0].may_serve(s.keys.key(r), crate::codec::MAX_FETCH, false, at);
         }
         // A fourth peer on member 1's node, asking alone: its own bucket and member 1's donor-wide one.
-        alone += s.nodes[1].may_serve(s.keys.key(2), crate::codec::MAX_FETCH, at);
+        alone += s.nodes[1].may_serve(s.keys.key(2), crate::codec::MAX_FETCH, false, at);
     }
     let secs = ticks as f64 / 60.0;
     let bound = 2.0 * sum * secs + 4.0 * rate.burst as f64;

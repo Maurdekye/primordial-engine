@@ -322,7 +322,8 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
       (no entry of its checked against it, relayed ones included): at n >= 3 an author that keeps sending through a
       relay while silent on this link has had its rate meanwhile, and gets no allowance for it (@design-reviewer's
       Medium). An author none of whose entries has been checked against its budget yet gets none
-      (@world-chunks). An entry stamped below the mark that finds no token takes the allowance instead
+      (@world-chunks). An entry stamped below the mark takes the allowance while there is any, and a
+      token only then, so the tokens stay for what the author does now (M3 A8, 1d)
       (`Node::outage_admitted()` counts it). The pending cap
       still applies, and past the allowance the normal budget and the stall rule above do. The bound is this member's
       own measure of the link, never the author's claim: a member that goes quiet and then floods gets no more than it
@@ -1469,6 +1470,39 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     member holding the horizon whether or not it is proven (pe-agree's `horizon_holder`): "Changes aren't settling:
     waiting on Player X." It tells no one to kick (M3 A8): a kick throws away what the member did while
     away [V, read settling.rs].
+  - **An absence's backlog has a rate of its own** (M3 A8, 1d; local, no consensus). Entries stamped below an outage
+    mark (the receiver's own measure of a link's silence) are checked at 16 times one author's rate budget
+    (`BACKLOG_FACTOR`), not 2 times, and a range that starts below the asker's mark is served at that rate too: about
+    4,000 entries a second at 60 Hz. Before it the receiver's check budget was the lower of the two limits.
+    - **An absence buys its own length, once** (@world-chunks): the silence at the author's full rate, from each sender
+      that brings that author's entries, and for the asker every member's work over it. A joiner's import buys what the
+      members did since its base. Past that the ordinary budgets apply, so neither forged entries nor repeated asks
+      below a mark, which stands for the rest of the session, get the faster rate for good [V
+      `an_absence_buys_its_own_length_at_the_faster_rate_once`].
+    - **How fast a return is:** one chain comes an answer of 256 entries a round, about 200 ms at a 100 ms round trip
+      with the gap's wait and the disk read, so 1,250 entries a second. An hour of one player's hands then takes about
+      6 min at 2 players, and about 12 at 8, where seven ask for it at once [I, arithmetic; not measured yet].
+    - **What is new goes first,** at every place an entry can wait: what a tick's ingest budget leaves, what a sender's
+      check budget leaves, and what an author's own budget leaves. At the tick the backlogs come last, and
+      between ticks they take at most half the budget. Order holds within a chain, so a returner's new actions are
+      taken at once if they are on another chain, and nobody else's wait for a returner's backlog. Two returners' own
+      backlogs share: what a sender's check budget leaves is checked with the senders in turn [V
+      `two_backlogs_are_checked_in_turn`], but what a tick's ingest budget leaves is one queue in order of arrival, so
+      one's flush can delay the other's there.
+    - **The allowance goes first:** a backlog spends its outage allowance (above) before its author's tokens, which stay
+      for what the author does now. A backlog past the allowance (several absences with little delivered between them;
+      the allowance is the longest one's) waits in the author's own queue, where a chain that starts after the mark
+      goes first too.
+    - A later silence only raises the mark, so it doesn't slow a backlog under way. What the author did before that
+      silence and is still unchecked counts as backlog from then on, unless its chain already waits as new (about 2 s
+      at a full queue [I]).
+    - The ingest budget a tick still bounds the work: a slow machine takes the backlog in more slowly, never with
+      longer ticks.
+    - [V, node_tests: `ten_minutes_of_backlog_is_checked_within_seconds_and_a_short_drop_does_not_slow_it`,
+      `a_returner_s_new_action_goes_ahead_of_its_backlog`,
+      `a_returner_s_new_action_goes_ahead_of_a_flush_the_tick_s_budget_holds_back`,
+      `a_new_action_goes_ahead_of_a_backlog_past_the_allowance`, `a_backlog_does_not_hold_up_another_member_s_actions`,
+      `what_an_absence_missed_is_served_faster_than_the_rest`.]
   - *Head announcements* (`Wire::Heads`, v0.1.3 P2-3, design note 2.3 and 5; consensus v19). Every 250 ms, and at once
     to a peer heard first or again after a silence (past `outage_silence_s`; a link back, @shader-lang's pe-net audit
     L1/L2), each member sends every other member its chains' heads (its current chain first, at most 4) and its

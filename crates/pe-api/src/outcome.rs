@@ -486,10 +486,13 @@ pub fn dry_run(snap: &WorldSnapshot, r: &Resolved, e: &WorldEdit, draft: &Draft)
                             pe_world::script::asset_created(draft.line, draft.author, draft.chain, draft.seq, k)
                         }
                     };
-                    if let Some(p) = after.pending().get(&a) {
+                    // Pending, or a local version, which is current at once (logic.md 7.5).
+                    let pending = after.pending().get(&a).map(|p| p.version);
+                    let current = || after.modules().get(&a).filter(|m| m.local).map(|m| m.version);
+                    if let Some(v) = pending.or_else(current) {
                         scripts.insert(
                             script_key(r, script),
-                            ScriptVersion { id: crate::resolve::asset_text(&a), version: version_text(&p.version) },
+                            ScriptVersion { id: crate::resolve::asset_text(&a), version: version_text(&v) },
                         );
                     }
                 }

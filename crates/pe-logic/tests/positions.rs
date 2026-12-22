@@ -421,7 +421,8 @@ fn pose_is_read_only_and_layout_checked() {
     assert!(layout.contains("layout differs"), "{layout}");
 }
 
-/// What an SDK 4 manifest can say and this engine can't run yet is refused at bind, never run as something else.
+/// What an SDK 4 manifest can say and this engine can't run yet is refused at bind, never run as something else; so is
+/// a per-frame system in a script bound as a shared one (logic.md 7.5).
 #[test]
 fn contexts_this_engine_cant_run_yet_are_refused_at_bind() {
     use pe_logic::manifest::{Call, Context, Use};
@@ -431,9 +432,10 @@ fn contexts_this_engine_cant_run_yet_are_refused_at_bind() {
         edit(&mut m);
         Loaded::bind(KEY, script, m, &ids, TAG, ENGINE, &registry).err().map(|e| e.to_string()).unwrap_or_default()
     };
-    for (context, why) in
-        [(Context::Frame, "can't run per-frame systems yet"), (Context::Method, "can't run methods yet")]
-    {
+    for (context, why) in [
+        (Context::Frame, "it runs on each player's own machine, never as a shared one"),
+        (Context::Method, "can't run methods yet"),
+    ] {
         let e = refused(&|m| (m.systems[0].context, m.systems[0].stage) = (context, None));
         assert!(e.contains(why), "{context:?}: {e}");
     }
@@ -442,19 +444,42 @@ fn contexts_this_engine_cant_run_yet_are_refused_at_bind() {
         m.systems[0].through = vec![Some((0, 0)); m.systems[0].bound.len()];
     });
     assert!(e.contains("through a reference yet"), "{e}");
-    let e = refused(&|m| m.systems[0].members = true);
-    assert!(e.contains("the member list yet"), "{e}");
     let e = refused(&|m| {
         m.uses = vec![Use { alias: "door".into(), asset: [7; 32] }];
         m.systems[0].calls = vec![Call { uses: 0, method: "open".into(), args: vec![], results: vec![] }];
     });
     assert!(e.contains("another script's methods yet"), "{e}");
-    let e = refused(&|m| {
-        let mut c = m.components[0].clone();
+}
+
+/// Another script's component (logic.md 7.5) binds by the id the world has for it, only with the layout the script
+/// expects, and never as one of the script's own.
+#[test]
+fn another_scripts_component_binds_by_the_worlds_id_and_layout() {
+    use pe_logic::manifest::Use;
+    const THEIRS: ComponentId = ComponentId(ComponentId::FIRST_USER + 500);
+    // `at`: the id the world gives `door.Dial`, if it has one. `edit`: what this script expects of it.
+    let bind = |at: Option<ComponentId>, edit: &dyn Fn(&mut pe_logic::manifest::Component)| {
+        let (script, mut m) = load();
+        let (mut registry, _, ids) = registry_for(&m);
+        let mut c = m.components.iter().find(|c| pe_logic::manifest::is_own(&c.name)).unwrap().clone();
+        c.name = "Dial".into();
+        registry.register(run::component_desc(&c, THEIRS).unwrap()).unwrap();
         c.name = "door.Dial".into();
+        edit(&mut c);
+        m.uses = vec![Use { alias: "door".into(), asset: [7; 32] }];
         m.components.push(c);
-    });
-    assert!(e.contains("door.Dial") && e.contains("another script's component yet"), "{e}");
+        let mut table = ENGINE.to_vec();
+        table.extend(at.map(|id| EngineComponent { name: "door.Dial", id, scripts_may_write: true }));
+        let bound = Loaded::bind(KEY, script, m, &ids, TAG, &table, &registry);
+        bound.map(|l| *l.component_ids().last().unwrap()).map_err(|e| e.to_string())
+    };
+    assert_eq!(bind(Some(THEIRS), &|_| {}), Ok(THEIRS));
+    let e = bind(None, &|_| {}).unwrap_err();
+    assert!(e.contains("door.Dial") && e.contains("isn't here"), "{e}");
+    let e = bind(Some(THEIRS), &|c| c.fields[0].name = "other".into()).unwrap_err();
+    assert!(e.contains("differs from its own script's version"), "{e}");
+    let own = ComponentId(ComponentId::FIRST_USER + 100);
+    assert!(bind(Some(own), &|_| {}).is_err(), "its own component under another name");
 }
 
 #[test]

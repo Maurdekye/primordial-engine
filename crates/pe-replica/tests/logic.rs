@@ -1598,6 +1598,8 @@ mod lamp {
                 acts: None,
                 per_player: None,
                 pins: &std::sync::Arc::default(),
+                modules: None,
+                members: &Default::default(),
             };
             let pre = r.run_stage(Stage::LogicPrePhysics, &fx.scripts, &mut store, &world);
             let post = r.run_stage(Stage::LogicPostPhysics, &fx.scripts, &mut store, &world);
@@ -1924,6 +1926,126 @@ mod lamp {
         });
     }
 
+    /// logic.md 7.5's hand-off, with pe-logic's `roster`: the shared script gives the job to the first player present in
+    /// the step where the player who had it leaves, and is told of a join once. A machine that learns of the leave late
+    /// steps to the same roots. The stage says it read more than its bound objects, so a partial re-run goes whole. A
+    /// system that didn't declare the list faults when it reads it.
+    #[test]
+    fn a_shared_script_hands_a_job_on_when_its_player_leaves_on_every_machine_alike() {
+        big_stack(|| {
+            const JOB: u128 = 90;
+            const SLY: u128 = 91;
+            static W: OnceLock<Vec<u8>> = OnceLock::new();
+            let wasm = W.get_or_init(|| {
+                let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../pe-logic/tests/scripts/roster");
+                let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("scripts");
+                pe_logic::build::build(&toolchain(), &dir, &pe_logic::build::engine_sdk(), &target, true)
+                    .unwrap_or_else(|e| panic!("{e}"))
+            });
+            let runner = || {
+                let mut r = runner(false);
+                r.insert(wasm).expect("the roster loads");
+                Box::new(r)
+            };
+            let d = runner().inbox().describe(wasm, &v()).unwrap_or_else(|e| panic!("{e}"));
+            assert!(!d.local, "reading the member list doesn't make a script local");
+            let id_of = |name: &str| d.components.iter().find(|c| c.name() == name).expect("a component").id();
+            let (job, sly) = (id_of("Job"), id_of("Sly"));
+            let keys = TestKeys::new(5, 4);
+            let [mut a, mut b] = [0, 1].map(|i| EntryBuilder::new(&keys, i));
+            let mut w = floor_and_ball();
+            w.set_member(keys.key(0), perm::EDIT | perm::ADMIN);
+            w.set_member(keys.key(1), perm::EDIT);
+            w.set_member(keys.key(2), perm::EDIT);
+            let mut components = vec![tag_desc(&v())];
+            components.extend(d.components.iter().cloned());
+            let commit = tx(vec![
+                Op::Register { components, modes: vec![] },
+                Op::commit_script(AssetTarget::New(0), None, source(), Hash([1; 32]), Hash([2; 32]), d.module, 0),
+            ]);
+            applied(&w.apply_edit(Frame(0), &a.next(Class::Edit, Frame(0), Bytes::from(commit.encode()))).0);
+            for i in [1, 2] {
+                let mut b = EntryBuilder::new(&keys, i);
+                let attest = vec![Op::AttestBuild { script: asset(), version: v(), module: d.module }];
+                applied(&w.apply_edit(Frame(0), &edit(&mut b, 0, attest)).0);
+            }
+            assert_eq!(w.end_frame(Frame(0)).activated.len(), 1, "active from frame 1 (6.2a)");
+            for (n, c, bytes) in [(JOB, job, [&keys.key(1).0[..], &[0; 12]].concat()), (SLY, sly, vec![0; 4])] {
+                w.create(oid(n), None, MemberKey([1; 32]), GENESIS).expect("an object");
+                let set = |component, bytes| Op::SetRow {
+                    id: Target::Existing(oid(n)),
+                    row: Row { component, instance: 0, bytes },
+                };
+                let mut ops = vec![set(c, bytes)];
+                ops.extend((n == JOB).then(|| set(tag_desc(&v()).id(), vec![])));
+                applied(&w.apply_edit(Frame(0), &edit(&mut a, 0, ops)).0);
+            }
+            // The key with the job leaves at 20; another joins at 10.
+            let admit = pe_seams::Admit::new(keys.key(3), perm::EDIT);
+            let admit = a.next(Class::Protocol, Frame(10), admit.encode());
+            let leave = b.next(Class::Protocol, Frame(20), Bytes::from_static(pe_seams::LEAVE));
+            let read = |r: &ReplicaImpl<PeWorld>| {
+                let row = r.world().world().store().get_raw(job, oid(JOB)).expect("a job row").to_vec();
+                let n = [32, 36, 40].map(|i| u32::from_le_bytes(row[i..i + 4].try_into().unwrap()));
+                (MemberKey(row[..32].try_into().unwrap()), n)
+            };
+            let first = (0..4).filter(|&i| i != 1).map(|i| keys.key(i)).min().expect("three stay");
+
+            let mut all = Source::default();
+            all.add(admit.clone());
+            all.add(leave.clone());
+            let mut whole = replica_of(w.clone()).with_runner(runner());
+            whole.advance(Frame(10), &mut all);
+            assert_eq!(read(&whole), (keys.key(1), [3, 0, 0]), "before the join");
+            whole.advance(Frame(11), &mut all);
+            assert_eq!(read(&whole), (keys.key(1), [4, 1, 0]), "in the join's step");
+            whole.advance(Frame(20), &mut all);
+            assert_eq!(read(&whole), (keys.key(1), [4, 1, 0]));
+            whole.advance(Frame(21), &mut all);
+            assert_eq!(read(&whole), (first, [3, 1, 1]), "in the leave's step");
+            whole.advance(Frame(40), &mut all);
+            assert_eq!(read(&whole), (first, [3, 1, 1]));
+
+            let mut s = Source::default();
+            s.add(admit);
+            let mut late = replica_of(w.clone()).with_runner(runner());
+            late.advance(Frame(30), &mut s);
+            assert_eq!(read(&late), (keys.key(1), [4, 1, 0]), "the leave isn't known here yet");
+            s.add(leave);
+            let adv = late.advance(Frame(40), &mut s);
+            assert!(adv.rolled_back_to.is_some_and(|f| f.0 <= 20), "rolled back: {adv:?}");
+            assert_eq!(read(&late), (first, [3, 1, 1]));
+            assert_eq!((whole.faults(), late.faults()), (0, 0));
+            assert_eq!(roots(&mut late, 40), roots(&mut whole, 40));
+
+            // One stage by hand: what it says it read, and the undeclared read.
+            let (fx, faulted) = (fixture_of(&w), BTreeSet::new());
+            let (guard, check) = (|_: ObjectId| false, |_: ComponentId, _: ObjectId, _: &[u8]| Ok(()));
+            let mut store = fx.store.clone();
+            store.insert_raw(tag_desc(&v()).id(), oid(SLY), &[]).expect("its tag");
+            let members = w.member_list();
+            let world = StageWorld {
+                frame: Frame(1),
+                line: fx.line,
+                rate_hz: 60,
+                guard: &guard,
+                faulted: &faulted,
+                check: &check,
+                acts: None,
+                per_player: None,
+                pins: &std::sync::Arc::default(),
+                modules: None,
+                members: &members,
+            };
+            let mut r = runner();
+            let pre = r.run_stage(Stage::LogicPrePhysics, &fx.scripts, &mut store, &world);
+            assert!(pre.report.scripts.iter().any(|t| t.reads_other), "{:?}", pre.report.scripts);
+            assert!(pre.report.faults.is_empty(), "{:?}", pre.report.faults);
+            let post = r.run_stage(Stage::LogicPostPhysics, &fx.scripts, &mut store, &world);
+            assert_eq!(post.report.faults.len(), 1, "{:?}", post.report.faults);
+        });
+    }
+
     /// A runner without the lamp's module steps on and counts the lamp missing at each stage; the lamps stay dark.
     #[test]
     fn without_the_module_the_lamp_is_missing_and_stays_dark() {
@@ -1973,6 +2095,7 @@ mod lamp {
             let guard = |_: ObjectId| false;
             let check = |_: ComponentId, _: ObjectId, _: &[u8]| -> Result<(), String> { Ok(()) };
             let no_pins = std::sync::Arc::<pe_world::cycle_pins::Pins>::default();
+            let nobody = pe_world::MemberList::default();
             let world = |frame| StageWorld {
                 frame: Frame(frame),
                 line: fx.line,
@@ -1983,6 +2106,8 @@ mod lamp {
                 acts: None,
                 per_player: None,
                 pins: &no_pins,
+                modules: None,
+                members: &nobody,
             };
             assert!(inbox.load(b"not a module").is_err());
             let pre = r.run_stage(Stage::LogicPrePhysics, &fx.scripts, &mut store, &world(0));
@@ -2089,6 +2214,8 @@ mod lamp {
                 acts: None,
                 per_player: None,
                 pins: &std::sync::Arc::default(),
+                modules: None,
+                members: &Default::default(),
             };
             let without: Vec<ScriptRow> = fx.scripts.iter().filter(|s| s.asset != asset()).cloned().collect();
             let mut stage = |scripts: &[ScriptRow]| {
@@ -2213,6 +2340,8 @@ mod lamp {
                 acts: None,
                 per_player: None,
                 pins: &std::sync::Arc::default(),
+                modules: None,
+                members: &Default::default(),
             };
             let out = r.run_stage(Stage::LogicPrePhysics, &fx.scripts, &mut fx.store.clone(), &world);
             assert!(!r.holds(&d.module));
@@ -2267,6 +2396,8 @@ mod lamp {
                 acts: None,
                 per_player: None,
                 pins: &std::sync::Arc::default(),
+                modules: None,
+                members: &Default::default(),
             };
             for stage in [Stage::LogicPrePhysics, Stage::LogicPostPhysics] {
                 let out = r.run_stage(stage, std::slice::from_ref(&row), &mut store, &world);
@@ -2949,6 +3080,75 @@ fn a_module_that_arrives_late_holds_signatures_then_signs_the_replayed_roots() {
         assert_eq!(signed_full.get(f), Some(root), "the replayed root at {f:?}");
     }
     assert_eq!(late.faults(), 0, "its own lateness, never a fault");
+}
+
+/// `commit`'s entry at frame `at`, its script a local one.
+fn local_commit(b: &mut EntryBuilder, at: u64) -> SignedEntry {
+    let shared = commit(&mut EntryBuilder::new(&keys(), 0), at);
+    let mut t = Transaction::decode(&shared.entry.payload).expect("a transaction");
+    let op = t.ops.pop().expect("the commit").as_local();
+    t.ops.push(op);
+    b.next(Class::Edit, Frame(at), Bytes::from(t.encode()))
+}
+
+/// A local version's commit is told as an activation too, at its own frame, so its author learns that it can be
+/// attached (api.md 7). Red: pe-world's `end_frame` reporting only what a quorum activated.
+#[test]
+fn a_local_commit_is_reported_as_activated_at_its_own_frame() {
+    let keys = keys();
+    let mut b = EntryBuilder::new(&keys, 0);
+    let e = local_commit(&mut b, 5);
+    let mut s = Source::default();
+    s.add(e);
+    let mut r = replica_of(floor_and_ball()).with_runner(mover());
+    r.advance(Frame(10), &mut s);
+    let view = r.view();
+    let [a] = &view.activations[..] else { panic!("one record: {:?}", view.activations) };
+    assert_eq!((a.frame, &a.outcome), (Frame(5), &ActivationOutcome::Activated { rekeyed: vec![] }));
+    assert!(view.activations_retracted.is_empty());
+}
+
+/// `scripted()`, its script committed as a local one (logic.md 7.5): current from the commit's own frame.
+fn local_scripted() -> World {
+    let mut w = floor_and_ball();
+    let keys = keys();
+    let mut b = EntryBuilder::new(&keys, 0);
+    applied(&w.apply_edit(Frame(0), &local_commit(&mut b, 0)).0);
+    let tag_row = Row { component: tag(), instance: 0, bytes: vec![] };
+    let on = Op::SetRow { id: Target::Existing(oid(BALL)), row: tag_row };
+    applied(&w.apply_edit(Frame(0), &edit(&mut b, 0, vec![on])).0);
+    assert!(w.modules().values().all(|m| m.local) && w.pending().is_empty());
+    w
+}
+
+/// A local script (logic.md 7.5) is no part of the shared step: a machine that holds its module steps, signs and shows
+/// exactly what one that can't build it does, and what one with no runner at all does. None of them runs it here, and
+/// neither lack holds anything back. Red: `begin_frame` asking `scripted()`.
+#[test]
+fn a_local_script_whose_module_is_missing_holds_nothing_back() {
+    let bare = || {
+        let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
+        config.cut_every = K;
+        config.sig_every = K;
+        config.on_loop_cap = K;
+        ReplicaImpl::new(PeWorld::new(local_scripted(), DomainId(0)), config).expect("a replica")
+    };
+    let run = |mut r: ReplicaImpl<PeWorld>| {
+        let mut s = Source { horizon: Some(Frame(0)), ..Source::default() };
+        let mut signed = BTreeMap::new();
+        for p in 1..=40 {
+            r.advance(Frame(p), &mut s);
+            signed.extend(r.sig_points_due(None, 64, &s).into_iter().map(|q| (q.frame, q.root)));
+        }
+        assert_eq!((r.faults(), r.script_counts().missing), (0, 0));
+        assert!(ball_x(&r).abs() < 1e-9, "the shared step never runs it");
+        assert_eq!(pe_seams::Replica::first_unvouched(&r), None);
+        signed
+    };
+    let lacking = run(bare().with_runner(Box::new(Mover { holds: Hash([4; 32]), reads_state: false })));
+    assert!(lacking.keys().any(|f| f.0 >= 2 * K), "it signs on: {lacking:?}");
+    assert_eq!(lacking, run(bare().with_runner(mover())));
+    assert_eq!(lacking, run(bare()), "no runner");
 }
 
 /// M2 F6 E (@engine-architect's ruling on F5 row 1): a machine whose runner lacks an active row's module never shows

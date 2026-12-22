@@ -1030,10 +1030,10 @@ with @fable-reviewer's refinements, and):
      That is the 2-player case; at 3 or more, while the rest still make the quorum without it, they confirm the
      `Leave` themselves, and the console says "<player> left the session." (the rule below). Once every other member
      has left this way, its hands are no longer paced (section 3, step 2);
-   - no `Leave` from it is in hand: "<player>'s connection dropped. If they're back within 2 min, play goes on."
+   - no `Leave` from it is in hand: "<player>'s connection dropped. Play goes on, and this game keeps trying to reconnect."
      pe-net dials the link again (transport.md 6.5, the redial), and "<player>'s connection is back." comes when the
      redialled link is up: neither member left, so agreement goes on over the new connection as after a short outage.
-     Only once pe-net has lost the link for good (`Lost`: its redial ran out of `T_redial`, 90 s, or the link closed
+     Only once pe-net has lost the link for good (`Lost`: the peer refused a redial, or the link closed
      with a close, such as the other machine's New session) does the console say "<player>'s connection closed, and
      this session can't go on: press New session, and they can join you by address." (on a member that joined, "press
      Leave this domain"; since 11-30 no member is the session's host, and invites are gone). At n = 2 nobody can come
@@ -1055,8 +1055,8 @@ with @fable-reviewer's refinements, and):
      @ticket:primordial-engine/pe-net-pe-app-redial-a-member-s-link-after-an-ou).
 
    Before that, when a member's link goes quiet (pe-net's `LinkDegraded`, nothing heard for `T_degraded`, 1 s), the
-   console says the same "<player>'s connection dropped. If they're back within 2 min, play goes on." (`T_idle` on
-   the same connection, then `T_redial`), and "<player>'s connection is back." if it comes back, on the same
+   console says the same "<player>'s connection dropped. Play goes on, and this game keeps trying to reconnect." (it may come
+   back on the same connection within `T_idle`, or on a redialled one), and "<player>'s connection is back." if it comes back, on the same
    connection or a redialled one (transport.md 6.5). The link's close in between adds nothing. The menu shows the
    latest of these under its status (4.1), and once a link is lost and the session can't go on, the opener's New
    session comes first. A lost link's note stays (only another lost link's note replaces it, and at 3 players or more
@@ -1082,8 +1082,8 @@ with @fable-reviewer's refinements, and):
    history, but whether it is still with us is `last_heard`'s, as above. A member already said to have dropped is
    said closed at once; one still heard (by relay) only once it is also unheard for `DROP_GRACE`, and it counts as
    out for the rest's line only once said closed. Heard again after that, it is "back", though its link stays lost
-   (pe-net doesn't redial after `T_redial`; @ticket:primordial-engine/pe-net-redial-a-lost-link-on-a-long-backoff-whil).
-   The closed line no longer says nobody new can join: since M2 F6 the present set is the fold's table with every held
+   (pe-net redials only a silent link, for as long as the peer is a member; `Lost` is a close or a refusal,
+   transport.md 6.5). The closed line no longer says nobody new can join: since M2 F6 the present set is the fold's table with every held
    membership entry applied, with no settled frame awaited (pe-agree's `refresh_present`), and a join ends once the
    joiner is in it, so an unheard member holds no join (v0.1.3's join guard, "A join waits for a silent member" above, went with the switch). "Not
    responding" is judged for every present member not said to have dropped or closed, linked or relayed, so a member
@@ -1177,6 +1177,13 @@ from a menu instead of the console (crate::menu, on pe-render's panels, render.m
     **Cancel** while a join waits to be let in. Cancel stops working once this machine has told the opener it is
     ready (`JoinReady`); from then on the join ends either way. A join that fails, is cancelled or times out leaves
     this machine in a new session of its own (a fresh invite), and the reason stays on the menu until **OK**.
+  - **Your home, if it still runs in the background, is where you go back to** (`back_home`): whatever would open a
+    session of this machine's own (a visit's end by a removal, a closing or a split, Leave, New session, My Domain's
+    Enter, a join that failed or was cancelled) makes the running home present again instead. A second session of it
+    would start from the last save, and the running one holds the home's lock, so nothing done there would be saved. A
+    join that dials again from a visit puts the home back in the background first [V
+    `a_visits_end_goes_back_to_the_home_still_running_and_saving`,
+    `a_redial_from_a_visit_leaves_the_home_running_in_the_background`].
   - **Rejoining a session just left:** the session may still count this machine as a player, because the `Leave`
     isn't final there yet. The join is then refused at once, within a round trip (the welcome names this machine, the
     welcome's members aren't the card's pin, or the member it joins through refuses a pin whose players changed). The
@@ -1321,7 +1328,7 @@ the user's rulings, 11-27; @coordinator-opus).
 - **The default launch** (C1): with no `--preset`, a run in VR or in a window opens My Domain as its own session
   (`Start::Open` with the `home` preset), and New session, Leave and a failed join's fallback open it again. A
   headless run keeps the ball pit, as the scripts expect; `--preset home|ball-pit|plane|tower` chooses.
-- **Its files** (crate::home): `domains/home/` beside the identity file. `content.bin` is pe-world's encoded content
+- **Its files** (crate::home): `domains/home/` beside the identity file. `home.bin` is pe-world's encoded content
   (world-model.md 2.5), `domain.toml` its label ("My Domain") and settings (`browsable`, off by default, C10; other
   modules' keys, such as the visibility, are kept as written). The first run writes an empty home: the player
   chooses what goes in it (the user's rulings, 11-28). A home with no save that decodes starts over
@@ -1331,11 +1338,11 @@ the user's rulings, 11-27; @coordinator-opus).
   content isn't in the record's bytes, the frame-0 root covers it.
 - **Saving** (C3): only this machine saves its home, and only while it is in it. A thread (`pe-home-save`) saves the
   newest published snapshot every 30 s when its content changed, and the session's stop saves its last state. A
-  save is atomic (a temporary file renamed over `content.bin`) and keeps the 5 saves before it. The save the session
-  opened from is also written once, as `content.bin.opened`, and never rotated, since 5 changed saves are only
+  save is atomic (a temporary file renamed over `home.bin`) and keeps the 5 saves before it. The save the session
+  opened from is also written once, as `home.bin.opened`, and never rotated, since 5 changed saves are only
   minutes of play: at worst a session's changes are lost, never the home (@shader-reviewer). A file that doesn't
   decode opens the newest older save that does (`.1` to `.5`, then `.opened`), and is kept beside it as
-  `content.bin.damaged-<unix seconds>`. A missing `content.bin` with an older save that decodes is a recovery too, not
+  `home.bin.damaged-<unix seconds>`. A missing `home.bin` with an older save that decodes is a recovery too, not
   a first run: that save opens and is written back. The damaged file is copied aside (flushed; once, however often the
   recovery is tried), not renamed, so its replacement goes over it atomically and a stop or a failed write leaves it
   where it was. Opening the home and My Domain's map (which reads without writing) make the same pick, so the map
@@ -1345,17 +1352,31 @@ the user's rulings, 11-27; @coordinator-opus).
   player's own moves don't count as a change. While the file is there but can't be read, the map keeps what it last
   showed and says so. The pick checks
   decoding only: a save that decodes but can't be recreated fails at the session's start, as a current file does.
-- **A later version's home** (release compatibility, A9): content whose format number is above this build's isn't
-  damaged. When the pick comes to one (as `content.bin`, or as the newest older save behind a damaged or missing one),
-  the home doesn't open, and nothing in its folder is written, renamed or replaced. The same goes when a later version
-  keeps the home in a file of its own beside `content.bin`: `home.bin`, or an older save of it. That file starts with
-  the same bytes and a format number above 1, and `content.bin` is then only the home from before it.
+- **An older version's home** (release compatibility, A9; content format 2). Versions up to v0.2.1 kept the home in
+  `content.bin`, with its older saves beside it. This one makes `home.bin` from it at the first open and never writes
+  any of those files, so an older version goes on opening the home from before, and nothing it does reaches the newer
+  one.
+  - **The pick** is `home.bin`, its older saves, then `content.bin` and its older saves: so a `home.bin` damaged straight
+    after the move still opens the home from before it. Only when none decodes does the home start over.
+  - **`home.from`** holds the hash of the `content.bin` the home was made from, or `none`. It is written before
+    `home.bin`, so a stop between the two only means the move is made again. When `content.bin` differs from it at a later
+    open, someone has played in an older version since: `home.bin` opens all the same, and the My Domain page says once
+    that those changes are in the older version's own copy. Only the home session that said it writes the new hash: a Keep
+    or a move from another domain also reads the home, and has no page to say it on. A `content.bin` that can't be read
+    keeps no `home.bin` shut; nothing is said then.
+  - **`domain.toml` is shared:** a setting changed in an older version, such as Private, holds here too. It is the
+    player's setting, not the home's content.
+  - **The lock comes first:** a home session takes `home.lock` before it reads the home, and its saver keeps it. While
+    another instance holds it, the home opens as it is, nothing is written, and the page says the session isn't saved.
+- **A home another build saved** (A9): content whose format number is above this build's, or with a component it doesn't
+  know or in a layout it can't read, isn't damaged. When the pick comes to one, the home doesn't open, and nothing in its
+  folder is written, renamed or replaced.
   - **The built-ins start in its place**, at the process's start as after New session, a Leave or a failed join. The
     menu, open from the first frame, says that a newer version saved My Domain, that nothing in it was changed and that
     updating the game opens it. Joining works from there.
   - **The My Domain page** says it can't be shown and why, for as long as it is so, instead of showing an empty home.
-  - **Every save checks again** just before it writes, since a newer version that was quitting as this one started can
-    save after this one's load. That session isn't saved, and the My Domain page says so, as it does whenever a running
+  - **Every save checks again** just before it writes, behind the lock: a session that finds a later version's home there
+    isn't saved, and the My Domain page says so, as it does whenever a running
     home's save fails, until one goes through.
   - **The other way round always works:** every later version opens the homes this one saved (world-model.md 3.2;
     pe-world's `tests/saved_layouts.rs` freezes the layouts and opens a home v0.2.0 saved).
@@ -2188,10 +2209,10 @@ final on either, though both keep simulating their predictions.
   below a cut that was already final when it arrived is void as late; at n = 2 that is rare, since no cut becomes
   final while one member is cut off.
 - **A longer outage is redialled** (M2, transport.md 6.5). pe-net closes a link silent for more than `t_idle`, and
-  then both members dial each other again, at most `T_redial_max` (4 s) apart, for `T_redial` (90 s; 2 min dark in all, the longest measured to recover whole, transport.md 6.5). The hook
+  then both members dial each other again, at most 4 s apart for 5 min and 15 s after that, for as long as each is a member (transport.md 6.5). The hook
   welcomes a member's new connection, and agreement goes on over it as after a short outage: each node kept its chain
   and votes, and asks again for what was lost with the old connection (agreement.md 4, "Catching up after an
-  outage"). Past `T_redial`, or if the link closed with a close, it ends the session for that pair, as a process
+  outage"). If the link closed with a close, it ends the session for that pair, as a process
   that ended does, and going on takes a new session with a new invite. Tested on loopback (net.rs
   `a_blackout_past_t_idle_is_redialled_and_every_entry_becomes_final`, `t_idle` 3 s, 8 s dark): both links close and
   are redialled, finality resumes 1.4 s after the path's return and every entry is final 2.7 s after it.

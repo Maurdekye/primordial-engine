@@ -1228,6 +1228,8 @@ pub struct OrderScript {
     pub manifest: std::sync::Arc<[u8]>,
     /// Its components' ids, one per manifest component, as bound.
     pub ids: Vec<u128>,
+    /// The world has stopped it, so it has no place in the order.
+    pub stopped: bool,
 }
 
 /// One read in the order's cycles, one read the script marked `prev`, or one pin ([`ScriptNotes::cycles`]). A system

@@ -4241,6 +4241,8 @@ struct Lane {
     nest: Option<(usize, usize)>,
     /// The late entry commits a script module instead of pushing (its quorum: two attestations at 104).
     late_commit: bool,
+    /// `late_commit`'s script is a local one (logic.md 7.5): current in the commit's own entry.
+    late_local: bool,
     /// Members whose hands move throughout, on time: each sends a `Hand` input every 4 frames from 4 on, each hand
     /// bobbing 1 cm about where it began.
     hands_moving: Vec<usize>,
@@ -4390,9 +4392,11 @@ fn lane_pit(masked: bool, lane: &Lane) -> (ReplicaImpl<PeWorld>, Source, SignedE
         .expect("an archive")
         .into();
         let version = Hash(pe_world::BlobRef::of(&archive).hash);
+        let commit =
+            Op::commit_script(AssetTarget::New(0), None, archive, Hash([1; 32]), Hash([2; 32]), Hash([3; 32]), f);
         let ops = vec![
             Op::Register { components: vec![pe_world::script::tag_desc(&version)], modes: vec![] },
-            Op::commit_script(AssetTarget::New(0), None, archive, Hash([1; 32]), Hash([2; 32]), Hash([3; 32]), f),
+            if lane.late_local { commit.as_local() } else { commit },
         ];
         let tx = Transaction {
             inline: vec![],
@@ -4511,6 +4515,7 @@ fn lanes(drift: bool) -> Lane {
         kept_every: 16,
         nest: None,
         late_commit: false,
+        late_local: false,
         hands_moving: Vec::new(),
     }
 }
@@ -4558,6 +4563,7 @@ fn sliding_lanes(drift: bool) -> Lane {
         kept_every: 16,
         nest: None,
         late_commit: false,
+        late_local: false,
         hands_moving: Vec::new(),
     }
 }
@@ -5729,6 +5735,25 @@ fn a_late_module_commit_sends_its_masked_job_whole() {
     assert_eq!(r.refused, None, "it started masked: {r:?}");
     let at = r.violation.and_then(|(v, f)| (v == pe_replica::l4mask::Violation::Scripted).then_some(f));
     assert!(at.is_some_and(|f| f > Frame(104) && f < Frame(160)), "whole from the activation on: {r:?}");
+    assert!(whole.is_some());
+    assert_eq!(masked, whole, "the same root as with masked jobs off");
+    assert_eq!(faults_on, faults_off);
+}
+
+/// The same with a local script (logic.md 7.5; world-model.md 7.9), whose version is current in the commit's own entry.
+/// Such an entry can re-key rows, which writes tables no masked record names; this one, a first version, re-keys none,
+/// but it is what makes the world scripted. The job notes it at the commit's frame, before the attestations that would
+/// activate a shared one, and starts again whole. Red: `PeWorld::scripted` counting shared modules only.
+#[test]
+fn a_late_local_commit_ends_its_masked_job_at_its_own_frame() {
+    let mut lane = lanes(true);
+    (lane.late_commit, lane.late_local) = (true, true);
+    let (whole, _, faults_off) = run_lane(false, &lane);
+    let (masked, reports, faults_on) = run_lane(true, &lane);
+    let [r] = reports.as_slice() else { panic!("one masked job: {reports:?}") };
+    assert_eq!(r.refused, None, "it started masked: {r:?}");
+    let at = r.violation.and_then(|(v, f)| (v == pe_replica::l4mask::Violation::Scripted).then_some(f));
+    assert!(at.is_some_and(|f| f >= Frame(100) && f <= Frame(101)), "noted at the commit's frame: {r:?}");
     assert!(whole.is_some());
     assert_eq!(masked, whole, "the same root as with masked jobs off");
     assert_eq!(faults_on, faults_off);

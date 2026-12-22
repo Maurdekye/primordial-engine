@@ -79,15 +79,26 @@ fn malformed_bytes_are_refused_never_a_panic() {
     }
     let mut long = bytes.clone();
     long.push(0);
+    assert_eq!(Content::decode(&long), Err(ContentError::Malformed("hash")));
+    pe_world::test_util::rehash(&mut long);
     assert_eq!(Content::decode(&long), Err(ContentError::Malformed("trailing bytes")));
     let mut magic = bytes.clone();
     magic[0] ^= 1;
     assert_eq!(Content::decode(&magic), Err(ContentError::Malformed("magic")));
-    // Flipping any one byte either decodes to other content or is refused; it never panics.
-    for i in 0..bytes.len() {
+    // Any one byte flipped after the version is damage, and said to be: never other content, nor another build's.
+    for i in 18..bytes.len() {
         let mut b = bytes.clone();
         b[i] ^= 0x5a;
+        assert_eq!(Content::decode(&b), Err(ContentError::Malformed("hash")), "byte {i}");
+        // The same behind a sound hash, as someone else could send it: other content or refused, never a panic.
+        pe_world::test_util::rehash(&mut b);
         let _ = Content::decode(&b);
+    }
+    // Format 1 has no hash. A row of the wrong length for its component is refused there too, not left for the world.
+    let mut c = starter();
+    c.items[0].rows[0].1.pop();
+    for b in [c.encode(), pe_world::test_util::format_1(&c)] {
+        assert_eq!(Content::decode(&b), Err(ContentError::Malformed("row size")));
     }
 }
 
@@ -257,6 +268,9 @@ fn the_text_form_round_trips_and_a_subtree_stands_alone() {
     let text = c.to_text();
     assert!(text.starts_with(pe_world::content::TEXT_PREFIX));
     assert_eq!(Content::from_text(&text).unwrap(), c);
+    let first = include_bytes!("data/home-v0.2.0.bin");
+    let hex: String = first.iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(Content::from_text(&format!("pe1c:{hex}")), Content::decode(first), "format 1's text form too");
     assert!(Content::from_text("pe1c:0").is_err() && Content::from_text("pe1c:zz").is_err());
     assert!(Content::from_text(&text[1..]).is_err(), "no prefix");
     let reg = home(&Content::default()).world.store().registry().clone();
