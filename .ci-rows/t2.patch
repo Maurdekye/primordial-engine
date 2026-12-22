@@ -1,0 +1,14 @@
+diff --git a/crates/pe-agree/src/node.rs b/crates/pe-agree/src/node.rs
+index da7d5dbfa9a9009e50b81a868884341db8cdc704..4cd81bd29bb47777f919b9b6ddeff6f5f6e710e7 100644
+--- a/crates/pe-agree/src/node.rs
++++ b/crates/pe-agree/src/node.rs
+@@ -1294,7 +1294,8 @@ impl Node {
+         let keys = self.log.keys();
+         if *m == self.me {
+             // It stamps none below its next-stamp frame (P2-3), and holds its own but for a gap a re-base left.
+-            return self.own_held_through();
++            let _ = self.own_held_through();
++            return self.own_next();
+         }
+         let (mut any, mut left_out, mut unheld) = (false, false, false);
+         let admitted = Some(self.opened_at(m));

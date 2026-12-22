@@ -58,6 +58,7 @@ fn posed(hide_head: bool) -> FoxPose {
         hide_head,
         fingers: [None, None],
         palms: [None, None],
+        eyes_shut: 0.0,
     };
     FoxDriver::default().pose(fox, &rig, &input, &mut p);
     p
@@ -103,6 +104,7 @@ fn a_fist_draws_closed() {
             hide_head: false,
             fingers: [f, f],
             palms: [None, None],
+            eyes_shut: 0.0,
         };
         let mut p = FoxPose::default();
         FoxDriver::default().pose(fox, &rig, &input, &mut p);
@@ -271,6 +273,7 @@ fn the_own_hand_is_drawn_close_to_the_eye() {
         hide_head: true,
         fingers: [None, None],
         palms: [None, None],
+        eyes_shut: 0.0,
     };
     FoxDriver::default().pose(fox, &rig, &input, &mut pose);
     let mut shot = |near_clip: Option<f32>| {

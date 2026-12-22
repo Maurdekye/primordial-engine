@@ -73,6 +73,10 @@ pub enum Input {
     /// An admin takes `key` off the invited list, as it stands at this frame: a key not on it changes nothing and notes
     /// `NoEffect`. It removes nobody from the domain: it stops that key's next join after it leaves.
     Uninvite { key: MemberKey },
+    /// The author's own player `body` goes by `name` from now on ([`crate::components::PlayerName`]): UTF-8, at most 128
+    /// bytes, empty for no name. The name it already has changes nothing and notes `NoEffect`; one the row can't hold
+    /// is refused (`Invalid`), and so is any body but the author's (`NotYourHand`).
+    SetName { body: ObjectId, name: Vec<u8> },
 }
 
 const TAG_HAND: u8 = 0;
@@ -90,6 +94,7 @@ const TAG_BODY_HAND_FINGERS: u8 = 10;
 const TAG_AWAY: u8 = 11;
 const TAG_INVITE: u8 = 12;
 const TAG_UNINVITE: u8 = 13;
+const TAG_SET_NAME: u8 = 14;
 
 /// The fewest bytes one encoded pose takes: a `Pos` (three one-byte varints and three `f64`), a rotation, a grip and
 /// a flag.
@@ -232,6 +237,14 @@ impl R<'_> {
             TAG_AWAY => Input::Away { body: self.id()? },
             TAG_INVITE => Input::Invite { key: self.key()? },
             TAG_UNINVITE => Input::Uninvite { key: self.key()? },
+            TAG_SET_NAME => {
+                let body = self.id()?;
+                let n = self.u8()? as usize;
+                if n > crate::components::PlayerName::MAX_BYTES {
+                    return None;
+                }
+                Input::SetName { body, name: self.take(n)?.to_vec() }
+            }
             _ => return None,
         })
     }
@@ -250,7 +263,7 @@ impl Input {
             | Input::Throw { object, .. }
             | Input::Publish { object, .. } => vec![*object],
             Input::Grab { object, hand } => [Some(*object), *hand].into_iter().flatten().collect(),
-            Input::Move { body, .. } | Input::Away { body } => vec![*body],
+            Input::Move { body, .. } | Input::Away { body } | Input::SetName { body, .. } => vec![*body],
             Input::Invite { .. } | Input::Uninvite { .. } => Vec::new(),
         }
     }
@@ -367,6 +380,13 @@ impl Input {
             Input::Invite { key } | Input::Uninvite { key } => {
                 w.u8(if matches!(self, Input::Invite { .. }) { TAG_INVITE } else { TAG_UNINVITE });
                 w.raw(&key.0);
+            }
+            Input::SetName { body, name } => {
+                w.u8(TAG_SET_NAME);
+                w.id(*body);
+                // At most 128 bytes, so one length byte (a longer name encodes, and decodes as malformed).
+                w.u8(name.len().min(255) as u8);
+                w.raw(name);
             }
         }
         w.0
@@ -624,6 +644,7 @@ impl World {
             Input::Away { body } => self.away_input(frame, e.author, body, &mut fp),
             Input::Invite { key } => self.invite_input(e.author, key, true, &mut notes, &mut fp),
             Input::Uninvite { key } => self.invite_input(e.author, key, false, &mut notes, &mut fp),
+            Input::SetName { body, name } => self.name_input(e.author, body, &name, &mut notes, &mut fp),
         };
         match r {
             Ok(()) => (Outcome::Applied { created: Vec::new(), overwrote: Vec::new(), notes, inverse: None }, fp),

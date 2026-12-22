@@ -8,7 +8,7 @@
 //! [`Pose`], which the host computes, hands out a [`Pos`] and conversions between spaces, never plain numbers of a
 //! place.
 
-use crate::component::{Component, FieldDesc, Hash, LinearRgb, MemberKey};
+use crate::component::{Component, Field, FieldDesc, LinearRgb, MemberKey};
 use crate::layout::FieldKind;
 use crate::space::{Offset, OutOfRange, Own, Parent, Pos, Space, World};
 
@@ -132,14 +132,44 @@ engine_component! {
 }
 
 engine_component! {
-    /// A body's shared physics state.
+    /// A body's shared physics state: its velocity in m/s, its turning in rad/s, and whether it is awake. The engine
+    /// writes it about ten times a second, not every step.
     BodyState = "pe.BodyState" {
         pub linear: [f32; 3],
         pub angular: [f32; 3],
         pub sleep_time: f32,
         pub awake: bool,
         _pad: [u8; 3],
-        pub digest: Hash,
+        digest: EngineOnly,
+    }
+}
+
+/// A part of an engine row that is the engine's alone (logic.md 3.2). The host gives zeros in its place, and two of them
+/// are always equal, so comparing or printing a row says nothing of it.
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+struct EngineOnly([u8; 32]);
+
+impl PartialEq for EngineOnly {
+    fn eq(&self, _: &EngineOnly) -> bool {
+        true
+    }
+}
+
+impl core::fmt::Debug for EngineOnly {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("..")
+    }
+}
+
+impl Field for EngineOnly {
+    const KIND: FieldKind = FieldKind::Hash;
+    const COUNT: u32 = 1;
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        Some(EngineOnly(bytes.try_into().ok()?))
+    }
+    fn encode(&self, out: &mut [u8]) {
+        out.copy_from_slice(&self.0);
     }
 }
 
@@ -353,6 +383,17 @@ mod tests {
         assert_eq!(t.translate(Offset::new(0.0, 0.0, 1.0)), Ok(()));
         assert_eq!(t.translate(Offset::new(1e15, 0.0, 0.0)), Err(PlaceError::OutOfRange), "past 2^50 m");
         assert_eq!(t.pos, [before.pos[0], before.pos[1], 4.0], "a refused move writes nothing");
+    }
+
+    /// Two bodies in the same state are equal and print alike, whatever the engine keeps in the rest of the row.
+    #[test]
+    fn a_bodys_hash_shows_in_no_comparison() {
+        let mut row = [0u8; BodyState::SIZE as usize];
+        let zero = BodyState::decode_row(&row).unwrap();
+        row[32..].fill(7);
+        assert_eq!(BodyState::decode_row(&row), Some(zero));
+        row[0..4].copy_from_slice(&1f32.to_le_bytes());
+        assert_ne!(BodyState::decode_row(&row), Some(zero));
     }
 
     #[test]

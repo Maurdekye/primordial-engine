@@ -1,0 +1,42 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "9ac3585ca8bfa0ebc03afea5a011636c064c8da8",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "node_tests::own_chain::a_re_based_member_gets_its_own_gap_back_from_the_others"
+   ],
+   "fails": [
+    "a_re_based_member_gets_its_own_gap_back_from_the_others"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "928f0cebbe0a47db931cb300590350cd1f2a7eb8",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "node_tests::own_chain::a_gap_in_a_members_own_chain_that_nobody_can_fill_holds_its_settled_frame"
+   ],
+   "fails": [
+    "a_gap_in_a_members_own_chain_that_nobody_can_fill_holds_its_settled_frame"
+   ],
+   "patch": "t2.patch"
+  }
+ ]
+}
