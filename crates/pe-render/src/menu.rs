@@ -512,6 +512,40 @@ pub fn audit_rendered_text<T>(draw: impl FnOnce() -> T) -> (T, Vec<RenderedText>
     (image, text)
 }
 
+/// A small link of chain, for a value a script's link drives (the Index; logic.md 3.7). The font has no such glyph, so a
+/// panel's text draws it: a character of the private use area, as wide as the font's missing glyph.
+pub const LINK_MARK: char = '\u{E000}';
+
+/// How much of the pixel centred at (`x`, `y`) the link mark covers, in a box `w` wide and `h` high from (0, 0): two
+/// upright rings side by side, overlapping by less than half.
+fn link_mark(x: f32, y: f32, w: f32, h: f32) -> f32 {
+    let (stroke, rx, ry) = ((h * 0.11).max(1.0), w * 0.27, h * 0.24);
+    let ring = |cx: f32| {
+        // A stadium's outline: the distance to its core segment, less its radius.
+        let r = rx.min(ry);
+        let (dx, dy) = (((x - cx).abs() - (rx - r)).max(0.0), ((y - h / 2.0).abs() - (ry - r)).max(0.0));
+        let off = ((dx * dx + dy * dy).sqrt() - r).abs();
+        (stroke / 2.0 + 0.5 - off).clamp(0.0, 1.0)
+    };
+    ring(w * 0.35).max(ring(w * 0.65))
+}
+
+/// Linear to sRGB through a table of 4097 steps: within one 8-bit step of the exact curve, and no `powf` per channel (a
+/// dial image is 640 x 384).
+pub(crate) fn srgb8(l: f32) -> u8 {
+    static LUT: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    let lut = LUT.get_or_init(|| {
+        (0..=4096)
+            .map(|i| {
+                let l = i as f32 / 4096.0;
+                let s = if l <= 0.003_130_8 { l * 12.92 } else { 1.055 * l.powf(1.0 / 2.4) - 0.055 };
+                (s * 255.0).round() as u8
+            })
+            .collect()
+    });
+    lut[(l.clamp(0.0, 1.0) * 4096.0).round() as usize]
+}
+
 /// An image being drawn: premultiplied linear RGBA. [`crate::gnomon`] adds its lines and shapes.
 pub(crate) struct Canvas {
     pub(crate) size: [u32; 2],
@@ -581,10 +615,20 @@ impl Canvas {
             let g = id.with_scale_and_position(px, pen);
             pen.x += f.h_advance(id);
             prev = Some(id);
-            if let Some(o) = f.outline_glyph(g) {
+            let mut cov = Vec::new();
+            if ch == LINK_MARK {
+                let (x0, y0) = (pen.x - f.h_advance(id), pen.y - f.ascent() * 0.75);
+                let (w, h) = (f.h_advance(id), f.ascent() * 0.75);
+                for y in y0.floor() as i64..=(y0 + h).ceil() as i64 {
+                    for x in x0.floor() as i64..=(x0 + w).ceil() as i64 {
+                        cov.push((x, y, link_mark(x as f32 + 0.5 - x0, y as f32 + 0.5 - y0, w, h)));
+                    }
+                }
+            } else if let Some(o) = f.outline_glyph(g) {
                 let b = o.px_bounds();
-                let mut cov = Vec::new();
                 o.draw(|gx, gy, v| cov.push((b.min.x as i64 + gx as i64, b.min.y as i64 + gy as i64, v)));
+            }
+            if !cov.is_empty() {
                 for (x, y, v) in cov {
                     let inside = x >= i64::from(r[0])
                         && y >= i64::from(r[1])
@@ -609,19 +653,7 @@ impl Canvas {
     }
 
     pub(crate) fn image(&self) -> OverlayImage {
-        // Linear to sRGB through a table of 4097 steps: within one 8-bit step of the exact curve, and no `powf` per
-        // channel (a dial image is 640 x 384).
-        static LUT: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
-        let lut = LUT.get_or_init(|| {
-            (0..=4096)
-                .map(|i| {
-                    let l = i as f32 / 4096.0;
-                    let s = if l <= 0.003_130_8 { l * 12.92 } else { 1.055 * l.powf(1.0 / 2.4) - 0.055 };
-                    (s * 255.0).round() as u8
-                })
-                .collect()
-        });
-        let srgb = |l: f32| lut[(l.clamp(0.0, 1.0) * 4096.0).round() as usize];
+        let srgb = srgb8;
         let mut rgba = Vec::with_capacity(self.px.len() * 4);
         for p in &self.px {
             let a = p[3];
@@ -636,6 +668,21 @@ impl Canvas {
 mod tests {
     use super::*;
     use pe_seams::Offset;
+
+    /// The link mark is drawn, not the font's empty box: two rings, open inside, that meet in the middle, within its
+    /// own width, and the text after it starts where the measured width says.
+    #[test]
+    fn the_link_mark_draws_two_joined_rings() {
+        let (w, h) = (20.0, 24.0);
+        let at = |x: f32, y: f32| link_mark(x, y, w, h);
+        let row: Vec<f32> = (-1..21).map(|x| at(x as f32 + 0.5, h / 2.0)).collect();
+        let edges = row.windows(2).filter(|p| p[0] < 0.5 && p[1] >= 0.5).count();
+        assert_eq!(edges, 4, "each ring's two sides, crossing the middle row: {row:?}");
+        assert!(row[0] == 0.0 && row[21] == 0.0, "within its box: {row:?}");
+        let mut c = Canvas::new([200, 40]);
+        c.text_left([0, 0, 200, 40], &LINK_MARK.to_string(), 26.0, [1.0; 3]);
+        assert!(c.px.iter().any(|p| p[3] > 0.9), "drawn");
+    }
 
     fn at(d: [f64; 3]) -> Pos {
         Pos::ORIGIN.checked_add(Offset(d)).unwrap()

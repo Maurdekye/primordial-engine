@@ -1,0 +1,212 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "windows-x64",
+   "tree": "31350ab77ad9a56dd22d37a07eb9e8f8825386f7",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "-p",
+    "pe-api",
+    "-p",
+    "pe-blobs",
+    "-p",
+    "pe-world",
+    "--features",
+    "pe-app/steam-audio-trial,pe-app/aac",
+    "--",
+    "a_folder_of_eight_songs",
+    "a_clip_plays_again_after_its_end",
+    "a_held_file_is_saved_and_a_program_asks_first",
+    "a_picture_shows_its_progress_and_then_itself",
+    "a_clip_plays_from_the_world_s_store_while_the_world_moves_on",
+    "a_recheck_keeps_a_named_file_s_chunks",
+    "a_saved_file_keeps_its_chunks",
+    "a_playlist_keeps_every_file_s_chunks",
+    "a_song_taken_out_of_a_folder_keeps_its_chunks_and_its_place"
+   ],
+   "fails": [
+    "a_folder_of_eight_songs_is_inserted_and_undone_in_one_change",
+    "a_folder_of_eight_songs_is_taken_out_whole",
+    "a_clip_plays_again_after_its_end",
+    "a_held_file_is_saved_and_a_program_asks_first",
+    "a_picture_shows_its_progress_and_then_itself",
+    "a_clip_plays_from_the_world_s_store_while_the_world_moves_on",
+    "a_recheck_keeps_a_named_file_s_chunks",
+    "a_saved_file_keeps_its_chunks",
+    "a_playlist_keeps_every_file_s_chunks",
+    "a_song_taken_out_of_a_folder_keeps_its_chunks_and_its_place"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 1 tip",
+   "kind": "pass",
+   "platform": "windows-x64",
+   "tree": "f69be4c41fd6ded6ec4b7e94a66093090606ec6a",
+   "args": [
+    "test",
+    "-p",
+    "pe-logic",
+    "--test",
+    "build_memory"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2 tip",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "f69be4c41fd6ded6ec4b7e94a66093090606ec6a",
+   "args": [
+    "test",
+    "-p",
+    "pe-logic",
+    "--test",
+    "build_memory"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 3 tip",
+   "kind": "pass",
+   "platform": "windows-x64",
+   "tree": "f69be4c41fd6ded6ec4b7e94a66093090606ec6a",
+   "args": [
+    "test",
+    "-p",
+    "pe-logic",
+    "--lib",
+    "--",
+    "build::tests::a_build_ends_with_the_engine",
+    "a_killed_build_takes_its_whole_process_tree"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 4 tip",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "f69be4c41fd6ded6ec4b7e94a66093090606ec6a",
+   "args": [
+    "test",
+    "-p",
+    "pe-logic",
+    "--lib",
+    "--",
+    "build::tests::a_build_ends_with_the_engine",
+    "a_killed_build_takes_its_whole_process_tree"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 5 tip",
+   "kind": "pass",
+   "platform": "windows-x64",
+   "tree": "f69be4c41fd6ded6ec4b7e94a66093090606ec6a",
+   "args": [
+    "test",
+    "-p",
+    "pe-sandbox",
+    "--features",
+    "test-util",
+    "--lib",
+    "--test",
+    "hostile"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 6 tip",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "f69be4c41fd6ded6ec4b7e94a66093090606ec6a",
+   "args": [
+    "test",
+    "-p",
+    "pe-sandbox",
+    "--features",
+    "test-util",
+    "--lib",
+    "--test",
+    "hostile",
+    "--target",
+    "x86_64-unknown-linux-gnu",
+    "--config",
+    "target.x86_64-unknown-linux-gnu.rustflags=[\"-Ctarget-feature=+crt-static\"]"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 7 tip",
+   "kind": "pass",
+   "platform": "windows-x64",
+   "tree": "f69be4c41fd6ded6ec4b7e94a66093090606ec6a",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--features",
+    "steam-audio-trial,aac",
+    "--lib",
+    "--bins",
+    "--tests"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 8 tip",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "f69be4c41fd6ded6ec4b7e94a66093090606ec6a",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--features",
+    "aac",
+    "--lib",
+    "--bins",
+    "--tests"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 9 tip",
+   "kind": "pass",
+   "platform": "windows-x64",
+   "tree": "f69be4c41fd6ded6ec4b7e94a66093090606ec6a",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--features",
+    "aac",
+    "--test",
+    "untrusted_media"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 10 tip",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "f69be4c41fd6ded6ec4b7e94a66093090606ec6a",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--features",
+    "aac",
+    "--test",
+    "untrusted_media"
+   ],
+   "patch": null
+  }
+ ]
+}

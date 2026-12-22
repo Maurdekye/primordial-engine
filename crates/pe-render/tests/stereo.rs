@@ -14,10 +14,10 @@ use pe_render::camera::{Camera, DepthRange, Fov};
 use pe_render::gpu::AdapterChoice;
 use pe_render::hands::markers;
 use pe_render::pose::WorldPose;
-use pe_render::scene::{DEFAULT_APPEARANCE, DrawItem, RenderSettings, Renderer, Scene, StereoTarget};
+use pe_render::scene::{DEFAULT_APPEARANCE, DrawItem, LightItem, RenderSettings, Renderer, Scene, StereoTarget};
 use pe_render::testing::TestRenderer;
 use pe_render::wgpu;
-use pe_seams::{Appearance, ObjectId, Offset, Pos, RigPose, RigTransform, Shape};
+use pe_seams::{Appearance, Light, LightKind, ObjectId, Offset, Pos, RigPose, RigTransform, Shape};
 
 const SIZE: [u32; 2] = [192, 160];
 
@@ -56,6 +56,26 @@ fn scene() -> (Scene, [Camera; 2]) {
     let fov = Fov { left: -0.8, right: 0.7, up: 0.75, down: -0.8 };
     let eye = |x: f64| Camera::placed(WorldPose { pos: at([x, 1.6, 0.0]), rot: DQuat::IDENTITY }, fov, DepthRange::VR);
     (s, [eye(-0.032), eye(0.032)])
+}
+
+/// [`scene`] with forty lamps round the balls, more than a view takes without its light grid, and the eyes canted
+/// outward by 5 degrees as some headsets' are.
+fn lamplit() -> (Scene, [Camera; 2]) {
+    let (mut s, mut eyes) = scene();
+    for i in 0..40 {
+        let a = i as f64;
+        let p = [(a * 1.7).sin() * 1.6, 1.4 + (a * 0.9).cos() * 0.8, -1.2 - a * 0.06];
+        let color = [(i % 3) as f32 * 0.5, (i % 4) as f32 / 3.0, (i % 5) as f32 * 0.25];
+        s.lights.push(LightItem {
+            id: ObjectId::NONE,
+            pose: WorldPose { pos: at(p), rot: DQuat::IDENTITY },
+            light: Light { kind: LightKind::Point, color, intensity: 0.4, range: 0.9 },
+        });
+    }
+    for (e, cant) in eyes.iter_mut().zip([0.09, -0.09]) {
+        e.pose.rot = DQuat::from_rotation_y(cant);
+    }
+    (s, eyes)
 }
 
 fn texture(r: &Renderer, format: wgpu::TextureFormat, layers: u32) -> wgpu::Texture {
@@ -141,6 +161,25 @@ fn each_layer_matches_a_single_view_of_its_eye() {
     }
 }
 
+/// With more lights than a view takes without its grid, each eye still matches a single view of its own: the grid the
+/// two share leaves out no light either one needs. Within 2 of 255, since a single view has its own anchor and adds its
+/// lights in its own order.
+#[test]
+fn each_eye_of_a_lamplit_scene_matches_a_single_view() {
+    let Some(mut r) = renderer(RenderSettings { multiview: false, ..Default::default() }) else { return };
+    let (s, eyes) = lamplit();
+    let color = texture(&r, wgpu::TextureFormat::Rgba8UnormSrgb, 2);
+    let stats = r.render_stereo(&s, eyes, &StereoTarget { color: &color, depth: None, extent: SIZE });
+    assert_eq!((stats.lights, stats.lights_left_out), (41, 0), "every lamp is drawn, through the grid");
+    for (l, eye) in eyes.into_iter().enumerate() {
+        let layer = read_layer(&r, &color, l as u32, wgpu::TextureAspect::All);
+        let single = r.capture(&s, eye, SIZE).expect("capture");
+        let img = single.wait(&r.context().device, Duration::from_secs(60)).expect("readback");
+        let worst = img.rgba.iter().zip(&layer).map(|(a, b)| a.abs_diff(*b)).max();
+        assert!(worst <= Some(2), "layer {l}: a pixel is {worst:?} levels off the single view");
+    }
+}
+
 /// The headset's depth layer (review L2): reverse-Z depth stored in both layers, matching the projection that
 /// `xr_depth_info` describes, through the MSAA resolve and through the direct single-sample path alike.
 #[test]
@@ -195,7 +234,7 @@ fn only_the_extent_is_drawn() {
 /// adapter). WARP under FXC has none, so it skips there.
 #[test]
 fn multiview_draws_what_two_passes_draw() {
-    let (s, eyes) = scene();
+    let (s, eyes) = lamplit();
     // One renderer after the other: a test holds one headless device at a time (pe_render::testing).
     let multiview = {
         let Some(mut one) = renderer(RenderSettings::default()) else { return };

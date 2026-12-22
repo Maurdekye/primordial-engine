@@ -196,8 +196,8 @@ pub trait MenuHost: Send {
     fn disconnect(&mut self, _id: u32) -> bool {
         false
     }
-    /// (B7) Be present in the connected domain with this id; `false` with no manager.
-    fn travel(&mut self, _id: u32) -> bool {
+    /// (B7, E2) Be present in the connected domain with this id, once it is ready; `false` with no manager.
+    fn enter(&mut self, _id: u32) -> bool {
         false
     }
     /// This session's world's access settings now (joinable, the network level, browsable) and each one's last
@@ -224,6 +224,10 @@ pub trait MenuHost: Send {
     /// The local settings store (crate::settings), while voice runs: the mic switch, People and the voice volume
     /// read and write it. `None`: voice isn't in this build or didn't start.
     fn settings(&self) -> Option<crate::settings::Settings> {
+        None
+    }
+    /// The setting that hides a person's pictures, sounds and files (crate::hidden), for People.
+    fn hidden(&self) -> Option<crate::hidden::Hidden> {
         None
     }
     /// The dashes' poses for others (crate::dash_pose): the menu sets this player's open dash and draws the blank
@@ -324,11 +328,15 @@ pub struct Menu {
     people_page: crate::people_page::PeoplePage,
     /// The other players in the shown frame, for People ([`others_in`]).
     others: Vec<pe_seams::MemberKey>,
+    /// Whose pictures, sounds and files are in that frame, for People ([`crate::hidden::media_of`]).
+    media: Vec<pe_seams::MemberKey>,
     /// The other players' heads and hands in the latest frame with a view ([`seen_in`]), which their dashes'
     /// outlines must stand near (crate::dash_pose); kept when a frame has no view, so an outline doesn't flicker.
     seen: Vec<(pe_seams::MemberKey, pe_seams::Pos)>,
     /// Take their world being held (crate::desync_choice): the button, when the hold began, and whether it fired.
     take_hold: Option<(u32, pe_seams::HostTime, bool)>,
+    /// (E2) An Enter's fog was closing in at the last frame: the dash closes as it begins.
+    fog_closing: bool,
 }
 
 /// Where `view` shows the other players: each one's head (`heads`, not `own`) and hands (not `OWN_HAND`). Every
@@ -503,8 +511,10 @@ impl Menu {
             keyboard: false,
             people_page: Default::default(),
             others: Vec::new(),
+            media: Vec::new(),
             seen: Vec::new(),
             take_hold: None,
+            fog_closing: false,
         }
     }
 
@@ -579,6 +589,7 @@ impl Menu {
                 // (The Private item) Invite and Remove while the domain has an Access row.
                 let invited = self.host.access().map(|_| self.host.invited());
                 self.people_page.set_invited(invited);
+                self.people_page.set_media(self.host.hidden().map(|h| (h, self.media.clone())));
                 Some(self.people_page.view(&self.others, settings.as_ref()))
             }
             Section::MyDomain => {
@@ -649,11 +660,18 @@ impl Menu {
                 }
                 None => "Browsing needs the in-game sessions".into(),
             },
-            Action::Travel(id) => {
-                if self.host.travel(id) {
-                    "Travelling…".into()
+            Action::Enter(id) => {
+                if self.host.enter(id) {
+                    "Entering…".into()
                 } else {
-                    "Travelling needs the in-game sessions".into()
+                    "Entering needs the in-game sessions".into()
+                }
+            }
+            Action::StayHere => {
+                if self.host.cancel() {
+                    "You're staying here".into()
+                } else {
+                    String::new()
                 }
             }
             Action::Disconnect(id) => {
@@ -791,7 +809,7 @@ impl Menu {
             spec.buttons.iter_mut().for_each(|x| x.enabled = false);
         }
         if let Some(m) = &self.message {
-            spec.lines.extend(m.lines().map(String::from));
+            spec.lines.extend(m.lines().map(crate::player_name::dress));
         }
         spec
     }
@@ -844,7 +862,9 @@ impl Menu {
             lines.push(step.line(std::time::Instant::now()));
             let cancellable = matches!(
                 step,
-                crate::session::Step::Leaving { .. } | crate::session::Step::Joining { ready: false, .. }
+                crate::session::Step::Leaving { .. }
+                    | crate::session::Step::Joining { ready: false, .. }
+                    | crate::session::Step::Entering { closing: true, .. }
             );
             if cancellable {
                 b.push(Button::new(id::CANCEL, "Cancel"));
@@ -858,13 +878,13 @@ impl Menu {
                 }
             }
             if let Some(m) = &self.message {
-                lines.extend(m.lines().map(String::from));
+                lines.extend(m.lines().map(crate::player_name::dress));
             }
             return PanelSpec { left: false, title: Some(Section::Sessions.name().into()), buttons: b, lines };
         }
         // The last swap's failure stays until it is dismissed (D3).
         if let Some(f) = view.as_ref().and_then(|v| v.failure.as_ref()) {
-            lines.extend(f.lines().map(String::from));
+            lines.extend(f.lines().map(crate::player_name::dress));
             if view.as_ref().is_some_and(|v| v.rejoin.is_some()) {
                 b.push(Button::new(id::REJOIN, "Ask to join again"));
             }
@@ -896,17 +916,8 @@ impl Menu {
                 b.push(Button::new(id::NEW_SESSION, "New session"));
             }
         }
-        // A member's link (@coordinator-opus): the note under the status. Once a link closed and the session can't go
-        // on (always at n = 2; at 3 or more once the rest no longer make the quorum), the button that starts another
-        // comes first, and the status lines go (@xr-eng's Low), on every member alike.
+        // A member's link (@coordinator-opus): the note under the status. The world plays on, so nothing else changes.
         if let Some(note) = self.host.link_note() {
-            if note.ends {
-                lines.clear();
-                if let Some(i) = b.iter().position(|x| x.id == id::NEW_SESSION) {
-                    let new = b.remove(i);
-                    b.insert(0, new);
-                }
-            }
             lines.extend(note.lines);
         }
         self.confirming(&mut b, now_unix);
@@ -916,7 +927,7 @@ impl Menu {
             }
         }
         if let Some(m) = &self.message {
-            lines.extend(m.lines().map(String::from));
+            lines.extend(m.lines().map(crate::player_name::dress));
         }
         PanelSpec { left: false, title: Some(Section::Sessions.name().into()), buttons: b, lines }
     }
@@ -1158,6 +1169,14 @@ impl Ui for Menu {
         if input.toggled {
             self.toggle();
         }
+        // (E2) The dash closes as an Enter's fog begins to: fog doesn't hide it (render.md 6). Opened again, it offers
+        // Cancel.
+        let step = self.host.sessions().and_then(|v| v.step);
+        let closing = matches!(step, Some(crate::session::Step::Entering { closing: true, .. }));
+        if closing && !std::mem::replace(&mut self.fog_closing, closing) && self.open {
+            self.toggle();
+        }
+        self.fog_closing = closing;
         let now = self.host.unix_now();
         let mut out = UiOutput::default();
         self.keyboard = input.keyboard;
@@ -1170,6 +1189,7 @@ impl Ui for Menu {
             && let Some(view) = &input.view
         {
             self.others = others_in(view);
+            self.media = crate::hidden::media_of(view);
         }
         let poses = self.host.dash_poses();
         if poses.is_some()
@@ -1437,6 +1457,8 @@ pub struct AppHost {
     browser: Option<std::sync::Arc<crate::browse::Browser>>,
     /// The local settings store while voice runs (crate::settings).
     settings: Option<crate::settings::Settings>,
+    /// Whose pictures, sounds and files this player hides (crate::hidden).
+    hidden: Option<crate::hidden::Hidden>,
     /// The dashes' poses for others (crate::dash_pose).
     dash_poses: Option<crate::dash_pose::DashPoses>,
     /// A standing desync (crate::desync_choice).
@@ -1452,6 +1474,7 @@ impl AppHost {
             notes: None,
             browser: None,
             settings: None,
+            hidden: None,
             dash_poses: None,
             desync_choice: None,
         }
@@ -1481,6 +1504,12 @@ impl AppHost {
     /// The mic switch, People and the voice volume use `settings`, the store voice reads (crate::settings).
     pub fn with_settings(mut self, settings: crate::settings::Settings) -> AppHost {
         self.settings = Some(settings);
+        self
+    }
+
+    /// People hides a person's pictures, sounds and files through `hidden`, which what draws and plays them reads.
+    pub fn with_hidden(mut self, hidden: crate::hidden::Hidden) -> AppHost {
+        self.hidden = Some(hidden);
         self
     }
 
@@ -1554,6 +1583,10 @@ impl MenuHost for AppHost {
         self.settings.clone()
     }
 
+    fn hidden(&self) -> Option<crate::hidden::Hidden> {
+        self.hidden.clone()
+    }
+
     fn dash_poses(&self) -> Option<crate::dash_pose::DashPoses> {
         self.dash_poses.clone()
     }
@@ -1574,8 +1607,8 @@ impl MenuHost for AppHost {
         self.sessions.as_ref().is_some_and(|a| a.ask(crate::session::Want::Disconnect(id)))
     }
 
-    fn travel(&mut self, id: u32) -> bool {
-        self.sessions.as_ref().is_some_and(|a| a.ask(crate::session::Want::Travel(id)))
+    fn enter(&mut self, id: u32) -> bool {
+        self.sessions.as_ref().is_some_and(|a| a.ask(crate::session::Want::Enter(id)))
     }
 
     fn access(&self) -> Option<(crate::address::AccessNow, crate::address::AccessStatus)> {
@@ -2309,6 +2342,7 @@ mod tests {
             appearance: None,
             light: None,
             sound: None,
+            face: None,
             radius: 0.05,
             hand_of: Some((of, Hand::Left)),
             body_of: None,
@@ -2582,6 +2616,21 @@ mod tests {
         assert!(m.spec(1_000).lines[0].contains("up to 15 s"), "{:?}", m.spec(1_000).lines);
         view.lock().unwrap().step = Some(crate::session::Step::Opening { since });
         assert_eq!(ids(&m), [id::QUIT, id::CLOSE]);
+        // (E2) An Enter can be called off while its fog closes in, not once the domains change.
+        let entering = |closing| Some(crate::session::Step::Entering { to: "Ana's".into(), since, closing });
+        view.lock().unwrap().step = entering(true);
+        assert_eq!(ids(&m), [id::CANCEL, id::QUIT, id::CLOSE]);
+        view.lock().unwrap().step = entering(false);
+        assert_eq!(ids(&m), [id::QUIT, id::CLOSE]);
+        // The dash closes as the fog begins to close, once: opened again, it stays.
+        m.frame(&input(None, 0, true, false));
+        assert!(m.open);
+        view.lock().unwrap().step = entering(true);
+        m.frame(&input(None, 0, false, false));
+        assert!(!m.open, "fog doesn't hide the dash, so it closes");
+        m.frame(&input(None, 0, true, false));
+        m.frame(&input(None, 0, false, false));
+        assert!(m.open, "opened in the fog, for its Cancel");
         // Quit still asks first, and its button says so.
         m.press(id::QUIT);
         assert_eq!(m.spec(1_000).buttons[0].label, "Press again to quit");
@@ -2652,36 +2701,27 @@ mod tests {
     }
 
     /// @ticket:primordial-engine/friend-test-rejoining-after-a-drop-is-refused-wi (@coordinator-opus): a
-    /// member's link note shows under the status; once the link closed and the session can't go on, the opener's
-    /// status lines go and the note stays. A joiner's buttons stay as they are. At 3 players or more a closed link
-    /// whose rest play on changes nothing but the note
-    /// (@ticket:primordial-engine/pe-app-can-t-go-on-and-won-t-be-shared-link-mess).
+    /// member's link note shows under the status. Whether the link dropped or closed, the world plays on, so the
+    /// buttons and the status lines stay as they were, for the opener and a joiner alike.
     #[test]
-    fn a_link_note_shows_and_a_closed_link_puts_new_session_first() {
-        let note = |ends| crate::leave::LinkNote { lines: vec![format!("note {ends}")], gone: ends, ends };
+    fn a_link_note_shows_under_the_status_and_changes_nothing_else() {
+        let m = pe_seams::MemberKey([0xab; 32]);
         let host = |n| FakeHost {
             log: Log::default(),
             paste: Err("x".into()),
             now: 1_000,
             spawns: false,
-            note: Some(n),
+            note: n,
             builtins: false,
         };
-        let role = Role::Opener;
-        let ids = |s: &PanelSpec| s.buttons.iter().map(|b| b.id).collect::<Vec<u32>>();
-        let dropped = Menu::new(role, Box::new(host(note(false)))).spec(1_000);
-        assert_eq!(ids(&dropped), [id::NEW_SESSION], "dropped: as before");
-        assert_eq!(dropped.lines, [who_may_join_line(None), "note false".into()]);
-        let gone = Menu::new(role, Box::new(host(note(true)))).spec(1_000);
-        assert_eq!(ids(&gone), [id::NEW_SESSION], "closed: New session first");
-        assert_eq!(gone.lines, ["note true"], "the status lines go");
-        let joiner = Menu::new(Role::Joiner, Box::new(host(note(true)))).spec(1_000);
-        assert_eq!(ids(&joiner), [id::LEAVE]);
-        assert_eq!(joiner.lines.last().map(String::as_str), Some("note true"));
-        let on = crate::leave::LinkNote { lines: vec!["the rest play on".into()], gone: true, ends: false };
-        let plays_on = Menu::new(role, Box::new(host(on))).spec(1_000);
-        assert_eq!(ids(&plays_on), [id::NEW_SESSION]);
-        assert_eq!(plays_on.lines, [who_may_join_line(None), "the rest play on".into()], "the status lines stay");
+        for role in [|| Role::Opener, || Role::Joiner] {
+            let plain = Menu::new(role(), Box::new(host(None))).spec(1_000);
+            for note in [crate::leave::LinkNote::dropped(m), crate::leave::LinkNote::gone(m)] {
+                let shown = Menu::new(role(), Box::new(host(Some(note.clone())))).spec(1_000);
+                assert_eq!(shown.buttons, plain.buttons, "{note:?}");
+                assert_eq!(shown.lines, [plain.lines.clone(), note.lines].concat());
+            }
+        }
     }
 
     /// In the built-ins sandbox the Sessions page names it, so a guest knows nothing there is kept (@gnosarium-ux;

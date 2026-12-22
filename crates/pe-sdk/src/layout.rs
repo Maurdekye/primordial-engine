@@ -230,6 +230,10 @@ impl Context {
 pub const MAX_VALUES: usize = 16;
 pub const MAX_VALUE_BYTES: u32 = 64;
 
+/// The end of a method's batch area: [`MAX_VALUE_BYTES`] of arguments, then as many of results. Each value's fields'
+/// bytes follow the last one's, with no padding, and the rest is zero.
+pub const VALUES_BYTES: usize = 2 * MAX_VALUE_BYTES as usize;
+
 /// How a system's bound component is accessed.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -267,7 +271,30 @@ pub enum Command {
     /// Put a player body's feet at a position, at rest (a `physics` command; world-model.md 8.2). Payload: the
     /// body's id (16), then the feet's position (a `Pos`'s row). [`PLACE_LEN`] bytes.
     PlacePlayer = 6,
+    /// Place the bound row's object in this display frame's picture (a per-frame system that declares `draws`; logic.md
+    /// 7.5). Payload: the row's index in the batch (u32), a [`draw_space`] (u32), the followed object's id (16, zero
+    /// unless one is followed), a position (a `Pos`'s row, the origin's unless the space is the world), then an offset
+    /// (`[f32; 3]`, m), a rotation (`[f32; 4]`, a quaternion `[x, y, z, w]`) and a scale (`[f32; 3]`, a factor on the
+    /// object's own). [`DRAW_LEN`] bytes.
+    Draw = 7,
 }
+
+/// What a [`Command::Draw`] is relative to.
+pub mod draw_space {
+    /// Where the frame would draw the object anyway.
+    pub const OWN: u32 = 0;
+    /// The world: the position, which the offset moves along world axes.
+    pub const WORLD: u32 = 1;
+    /// Where the frame draws the followed object: its position only, the offset along world axes.
+    pub const OF_POSITION: u32 = 2;
+    /// The same, with its rotation: the offset is in the followed object's space, unscaled.
+    pub const OF_POSE: u32 = 3;
+    /// The same, with its scale too.
+    pub const OF_SCALED: u32 = 4;
+}
+
+/// The payload length of a [`Command::Draw`] record.
+pub const DRAW_LEN: usize = 8 + 16 + 48 + 12 + 16 + 12;
 
 /// The payload length of a [`Command::Copy`] record.
 pub const COPY_LEN: usize = 8 + 16 + 48 + 16 + 12 + 12;
@@ -282,8 +309,27 @@ pub const PLACE_LEN: usize = 16 + 48;
 pub const FLAG_CREATES: u8 = 1;
 pub const FLAG_PHYSICS: u8 = 2;
 pub const FLAG_MEMBERS: u8 = 4;
+/// Bit 3 `draws` (a per-frame system that places its objects in the picture), SDK 4's too.
+pub const FLAG_DRAWS: u8 = 8;
 
 pub const COMMAND_HEADER: usize = 8;
+
+/// What the host's `call` returns (logic.md 3.8). Every one is the same on every machine.
+pub mod call {
+    pub const OK: i32 = 0;
+    /// The object is gone, doesn't run the method's script, or lacks a component the method binds.
+    pub const GONE: i32 = 1;
+    /// No such script runs, or it has no such method with these arguments and results.
+    pub const NO_METHOD: i32 = 2;
+    /// The method's script is stopped by a fault, this call's or an earlier one.
+    pub const STOPPED: i32 = 3;
+    /// The method writes a component of the object that a running caller writes too.
+    pub const BUSY: i32 = 4;
+    /// The scripts call each other in a circle, and this call is the one that closes it.
+    pub const CIRCLE: i32 = 5;
+    /// Too many scripts deep.
+    pub const TOO_DEEP: i32 = 6;
+}
 
 /// Status codes `pe_run` returns; any other non-zero value is the script's own.
 pub mod status {

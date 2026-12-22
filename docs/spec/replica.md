@@ -115,8 +115,8 @@ Rules for shapes, as built [V `peworld.rs`]:
 - **A sphere or capsule under non-uniform scale, or an unknown kind, cannot be built,** and the object has no body.
   pe-world's shape kinds are box, sphere, capsule, mesh and hull; there is no plane [V `components.rs`].
 - **Meshes and hulls are built from their blobs** (CCD part 2 D; world-model.md 3.2), and only in a world whose
-  blob-shapes setting is on (world-model.md 6.6, config item 8: set when the world is founded, off in every preset;
-  @coordinator-opus). Off, a mesh or a hull can't be built (`SwitchOff`): it is still drawn, and nothing
+  blob-shapes setting is on (world-model.md 6.6, config item 8: set when the world is founded, on in the home and
+  plane presets; @coordinator-opus). Off, a mesh or a hull can't be built (`SwitchOff`): it is still drawn, and nothing
   collides with it. On [V tests/peworld.rs, "meshes and hulls built from their blobs"]:
   - **A mesh sits at its body's origin, unturned (v1):** where its place, composed down the chain from the body, is
     exactly the body's (the `f32` position all ±0, the rotation's x, y and z all ±0 with w ±1). Anywhere else the
@@ -516,6 +516,9 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
   (`WorldModel::write_poses`), so `hands()` composes each hand's target from the moved body times the hand's place
   in it, and a hand never trails its body by a frame. The step then carries the body to that pose (within about
   1e-5 m), and the write-back writes the physics pose again.
+- **A physics-based player**, in a world whose players are (`WorldModel::physical_players`; world-model.md 6.6, config
+  item 9): the same input drives the legs of a dynamic body instead (9.1a), which the step then moves, so its row gets
+  the pose the write-back reads after the step. Its hands ride the body and what it holds pulls on it (9.1a).
 - **Determinism:** the move is serial, in id order, in the fork's arithmetic; the player's state is in the physics
   image, so a rollback or a replay repeats it. A late entry that changes what a body met (another member's crate
   where it stands, its own Move voided) re-steps it like any frame: the body ends where every replica has it.
@@ -602,7 +605,9 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
     above a held-over entry of mine whose re-run hasn't started, nor from the old line's keys in a standing swap's
     replaced interval (14.3, "Replaced intervals"); a change below a state ends its validity. (v0.1.3's cliff: before this the tail rose onto a kept cut that left out a
     backlog still arriving, and the backlog's next chunk found no base.) The ring's age-based policy keeps keyframes from the tail up, so a re-run for a slightly late entry starts
-    within a few frames of its stamp. The replica tells the source to keep entries from there (`keep_from`).
+    within a few frames of its stamp. The replica tells the source to keep entries from there (`keep_from`), and, while a re-run waits or runs, the lowest frame
+    it still reads (`rerun_reads_from`, S2 v1.38): the tail or the running job's feed, whichever is lower. A history job's
+    feed starts below the tail.
   - **Derived states:** a keyframe the trim lets go becomes one, at most one per `KeptPolicy` slot, unless a kept
     final cut holds the slot (a certified state replaces a derived one in its slot) or the keyframe lacks a grid
     frame's rows (E3's `stale`, whose source keyframe may be gone by a re-run). They are made above the floor too, from
@@ -1813,6 +1818,9 @@ back in time, and the first view there marks what it corrected (below). The repl
   holder) is in the view too, with no shape, light or hand and radius 0, so pe-render's debug markers and the
   inspector can reach it (render.md 6, "Debug markers"). A player's body root stays out: its avatar stands for it.
   Consumers that draw or collide read `shape`, so these entries change nothing they do. Read only: no world hash moves.
+- **Faces** (S5 v1.17): `face` is what an object shows toward its local +Z: a valid `Picture`'s file, size and sides, or
+  for a `File` on a drawn box, its card's file, kind, length and name (world-model.md 3.2). It lies on a box's front, else
+  through the object's origin. Files are named, never read: pe-app fetches and decodes them. Read only.
 - **Hand grip** (S5 v1.14): each hand object's `grip` is its row's newest grip (0 open to 1 closed); `None` on
   everything else. It is for drawing other players' paws (render.md 8.5), display only. It moves with the row as
   entries are stepped, so a late hand pose's grip shows when its pose does.
@@ -1918,7 +1926,8 @@ ruling 3). The calls, and what the replica does behind each:
   budget refill of 4, with a margin for jitter), after `finalize`. The
   interval is pe-agree's `sig_every` (pe-app sets the replica's from `NodeConfig`), rounded to the cut grid by both;
   the replica's grid is fixed at its start, so after a rate change its frames are refused and counted
-  (`AgreeStats::sig_own_off_grid`). Empty by default.
+  (`AgreeStats::sig_own_off_grid`). While a late entry's re-run runs, only a state that is exactly the set its heads
+  name is returned at or above the entry (divergence.md 3.1). Empty by default.
 - **`sig_counts()`** (S2 v1.22; M2 F1) is what kept this machine's own signature frames from being signed, counted
   since its start: frames passed without a record (heads that couldn't be made absolute), records dropped for a root
   that can't be had, and set roots refused for a state that wasn't the set asked for. This machine's figures, never
@@ -2164,6 +2173,47 @@ body object, the `Player` row and the Move input) is walked over the world once 
   wading through M1's 850-ball pit (the medians). Four players wading add 0.7 to 1.4 ms to the pit's step of 2.1 to
   2.6 ms, through the balls they shove. With players standing or walking beside the pit, the balls step bit for bit
   as without them (the same digest in every run), so their step times differ only by the machine's noise.
+
+### 9.1a Players: the physics-based player (A4)
+
+In a world whose player kind is `Physical` (world-model.md 6.6, config item 9), a member's body is a dynamic body moved
+by forces, so whatever it pushes or pulls pushes or pulls it back
+(@item:primordial-engine/reaction-forces-on-the-player-pushing-or-pulling) [V `crates/pe-physics/src/legs.rs`,
+`tests/legs.rs`; `crates/pe-replica/src/hands.rs`, `tests/players.rs`]. Every preset but the gym, its test world, keeps
+the walked player (9.1).
+
+- **The legs** are one leg joint of the fork from the ground's body to the player (`PhysicsWorld::drive_player`), there
+  while the walked player's probe finds ground: a push along the ground's normal that holds the ride, and a drive across
+  it toward the walk asked for, each with its own force cap (`LegParams`). A jump is one frame of their lift. The joint
+  is in the image; the player's state (ground, coyote and press timers) is as the walked player's.
+- **Standing still, the legs stay on the body they are on** while it is within 3 cm of the feet, up or down, even with
+  another closer: over the seam between two crates they would otherwise change crate at every tremble, and the pile would
+  never rest. Standing still is no walk asked for and at most 0.2 m/s over the ground, room-scale steps included. So a
+  real head's sway changes nothing, while a walk, a coast to a stop and a walk around the real room take the closest
+  ground.
+- **Nothing lifts a player without pushing something down.** What has no reaction is level only, and is off while there
+  are legs: air control and the room-scale step. A late jump works only off fixed ground.
+- **The feet and the room-scale step:** light bodies at the feet are swept aside along the level. A step moves the body
+  with no speed a contact could see, so a light body it meets at any height is given the step's speed. The player takes
+  the opposite of both impulses.
+- **The hands ride the body.** A hand is driven to where its place on the body will be if the player goes on at its
+  velocity, and corrected after the step by what the step changed (`Rider`). It never touches its own player, and pushes
+  with at most 110 N (`RIDER_PUSH`), since that push has no reaction yet. A late pose's preview still writes the hand's
+  row, so a hand heard more than the coast late goes to the previewed pose; only the preview's target for the body and
+  the coast after it aren't used.
+- **A hold is from the body.** The hand says where the object's place is and how it moves; the spring's pull goes into the
+  player (`PhysicsWorld::step_carrying`). It never places the object: a hand that jumps pulls it. A joint keeps the hand
+  from pushing what it holds. A throw's impulse has its opposite on the player. A respawn or a teleport moves the body,
+  its hands and what it holds as one, so every hold keeps its grip.
+- **The head is steadied before it is sent** (pe-app `local::steadied`, where `Replica::physical_players` says so): it
+  trails the tracked one by at most 5 mm, so a sway sends one place and a lean moves it smoothly. A tracked head never
+  quite rests, and each room-scale step wakes the body and the pile it stands on. The player's own view doesn't move by
+  it; others see the head up to 5 mm from where it is.
+- **Your own feet moved after they were shown:** `Replica::own_feet` (S2 v1.38) counts how often and how far a re-step
+  moved the local member's feet at a frame already stepped, for the end line.
+- **Against the walked player** [V, the tests' figures, 60 Hz]: a flat walk stays within 3 cm of it and ends within 2 mm; a
+  jump rises 0.952 m against 0.945 m. One difference is kept for the first play test: a run into a face too steep to
+  stand on carries the player up to 0.5 m before it slides back.
 
 ### 9.2 Bullets: the sweep (box3d-fork D3)
 

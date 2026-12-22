@@ -72,7 +72,8 @@ enum Kind {
     Text,
 }
 
-/// The fixed keys. Per-player keys (`voice.player.<member key hex>.volume` and `.muted`) are matched separately.
+/// The fixed keys. Per-player keys (`voice.player.<member key hex>.volume` and `.muted`) and `media.player.<key>.hidden`
+/// ([`hidden_key`]) are matched separately.
 const KEYS: &[(&str, Kind)] = &[
     // The dash's mic switch (dash D). On by default: the world mic is open (Q14), voices on (Q34).
     ("voice.mic", Kind::Bool(true)),
@@ -98,6 +99,9 @@ const PLAYER_MUTED: Kind = Kind::Bool(false);
 fn kind(key: &str) -> Option<Kind> {
     if let Some(&(_, k)) = KEYS.iter().find(|(name, _)| *name == key) {
         return Some(k);
+    }
+    if hidden_member(key).is_some() {
+        return Some(PLAYER_MUTED);
     }
     let rest = key.strip_prefix("voice.player.")?;
     let (member, field) = rest.split_once('.')?;
@@ -128,6 +132,25 @@ pub fn player_key(member: &[u8; 32], field: &str) -> String {
     key.push('.');
     key.push_str(field);
     key
+}
+
+/// The key that hides `member`'s pictures, sounds and files from this player (crate::hidden).
+pub fn hidden_key(member: &[u8; 32]) -> String {
+    let hex: String = member.iter().map(|b| format!("{b:02x}")).collect();
+    format!("media.player.{hex}.hidden")
+}
+
+/// The member a [`hidden_key`] is of.
+pub fn hidden_member(key: &str) -> Option<[u8; 32]> {
+    let hex = key.strip_prefix("media.player.")?.strip_suffix(".hidden")?;
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) {
+        return None;
+    }
+    let mut member = [0; 32];
+    for (i, b) in member.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(member)
 }
 
 struct Inner {
@@ -320,6 +343,9 @@ mod tests {
         assert_eq!(s.get(&player_key(&ALICE, "muted")), Some(SettingValue::Bool(false)));
         assert_eq!(s.get("voice.nope"), None);
         assert_eq!(s.get("voice.player.ab.volume"), None, "not a member key");
+        assert_eq!(hidden_member(&hidden_key(&[0xab; 32])), Some([0xab; 32]));
+        assert_eq!(s.get_bool(&hidden_key(&[0xab; 32])), Some(false));
+        assert_eq!(s.get("media.player.ab.hidden"), None, "not a member key");
         assert_eq!(s.get(&player_key(&ALICE, "volume").to_uppercase()), None);
     }
 

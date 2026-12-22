@@ -1,6 +1,7 @@
 # pe-net: the transport
 
-Status: draft 1.19, 2026-12-01 (1.19 by @browser-eng: a member that can't judge an introduction yet keeps it, a held
+Status: draft 1.20, 2026-12-21 (1.20 by @api-eng: joiners let in together link to each other, 6.7, for batch joins;
+1.19 by @browser-eng: a member that can't judge an introduction yet keeps it, a held
 dial whose key became a member is taken, and a new member dials any member it is missing, 6.7; 1.18 by @voice-eng: the voice tier per link, 3.7; 1.17 by @voice-eng: the voice lane, 3.7, for AV1; 1.16 by @browser-eng: a joiner's
 other members take its dial, 6.7, for joins at n >= 3; 1.15 by @browser-eng: the status query, 6.8, for M2's join by
 address; 1.14 and before by @shader-lang, WS-net). Built so far: pe-net-crypto (2, 8; landed). pe-net's
@@ -256,7 +257,7 @@ Rules for all lanes [I]:
 - **On a link going down** (v0.1.3 transport audit, L1 and L2), the caller gets `LinkDown`. If the link is
   redialled (6.5), the messages it still owed (Protocol and Action not yet acknowledged, stream messages not yet
   handed to QUIC, lane streams opened and not yet acknowledged whole) and every message sent to the peer while it
-  is down are kept, up to `ORPHAN_CAP` (64 MiB) per peer. They go into the link of the connection that takes the
+  is down are kept, up to `ORPHAN_CAP` (8 MiB) per peer. They go into the link of the connection that takes the
   peer's place, ahead of anything sent after it, in order, and leave once it opens [V `pe-net/tests/core.rs`
   `what_a_redialled_link_owed_and_what_was_sent_while_down_arrive_on_the_new_one`]. One the peer got, its
   acknowledgement lost, arrives twice; pe-agree ignores duplicates. Otherwise (no redial, a redial that ends
@@ -374,7 +375,8 @@ R18's failure again [@design-reviewer's High].
 - **A stream:** a 1-byte kind, then its bytes to the stream's end. The kinds are:
   - a lane (0-4), followed by a varint seq and the message;
   - the hello (`0x80`), the welcome (`0x81`) and the up record (`0x82`) of 6.3-6.4, each bounded (4 KiB, 1 MiB,
-    empty), and the rendezvous record (`0x83`) of 6.7, a key and at most 16 addresses.
+    empty), and the rendezvous record (`0x83`) of 6.7, a key, a session tag (4 bytes) and at most 16
+    addresses.
 
   Any other kind, a Pose on a stream, or a stream over its bound is a protocol fault (code 6).
 - **Limits:**
@@ -702,9 +704,11 @@ seconds (the user's ruling: the tick rate is configurable per world).
 - **Clock members are ready clocks** [rule, 1.11]: a welcome and a start cut name as clock members only members
   whose clocks are ready. Since only a ready clock answers (5.2), two unready joiners that each counted the other
   would both wait out `T_ready`. The M1 interim's welcome names only the welcomer [V by reading,
-  @design-reviewer]. With the join from a cut, the welcome names the members of the epoch the invite pins, all
-  of them running, and pe-app runs one join at a time (app.md draft 7, 4, "one join at a time"), so it still
-  holds.
+  @design-reviewer]. It holds with joins side by side (batch joins,
+  app.md 4) too, by this chain: a welcome names present members only; a member is present only after its `Admit`; its
+  `Admit` comes after its `JoinReady`; and that needs a ready clock. So a welcome never names a joiner whose clock isn't
+  ready, though it may name one still taking the world, and two unready joiners never count each other
+  (@engine-architect).
 - **The target comes from the members, not from the inviter alone** [@design-reviewer's Medium 3].
   - Before the welcome, the joiner's only peer is the inviter, so one peer's word would set its clock.
   - So the joiner first connects to the members (6.7), and its target is the midpoint over the members it has
@@ -1000,19 +1004,27 @@ its frame this way (seam S3).
     member, and it closed for silence: QUIC's idle timeout or a stateless reset, or a peer's `duplicate connection`
     close of the only connection (the peer holds another, which comes up or is lost in turn). Any other close (`Left`
     from a peer that stopped, a refusal, a fault) means it, and is never redialled. pe-net reports
-    `Lifecycle::Redialling { peer, until }`.
+    `Lifecycle::Redialling { peer, until }`, `until` being none by default.
   - **How:** both sides dial the peer's last addresses (those its hello listed, and where its packets came from) with
-    no token, at once and then `T_redial_first` doubling up to `T_redial_max` apart (0.5, 1, 2, 4, 4 s...). Each
+    no token, at once and then `T_redial_first` doubling up to `T_redial_max` apart (0.5, 1, 2, 4, 4 s...),
+    and from `T_redial_slow_after` (5 min) on up to `T_redial_slow` (15 s): no longer, since routers often forget a UDP
+    mapping after about 30 s and two members behind them meet only while both dial [I]. Each
     attempt still connecting when the next is due is closed, so a handshake's own Initial backoff into a dead path never
     sets the pace. While a connection to the peer is confirmed and awaiting its welcome, no new attempt starts. Both
     sides dialling is also the simultaneous open (2.4); the duplicate rule (6.2) keeps one of the connections.
+  - **Back at another address** (M3 A8, 1b; @shader-lang): a machine that slept or changed networks. The first member it
+    reaches introduces it to the others (6.7), and a redial of it takes the record's addresses, ahead of the old ones, at
+    most 16 in all, with its next attempt at once, though at most one such in `T_redial_first` [V
+    `a_redial_takes_the_address_a_member_introduces_the_peer_at`]. Not from a record at another session's tag: that is
+    another game of the player's, which the redial isn't for [V `a_redial_takes_no_address_of_another_session`].
   - **The other end:** both are members, so each raises `JoinRequest` and each admits the other (6.4's two members);
     pe-app's hook welcomes a member's new connection (app.md 4). One side may still hold the old link, quiet, when the
     other's attempt arrives: its first packet on the old connection reaches a side that no longer knows it, which
     answers with a stateless reset, so it closes at once rather than at its own `T_idle` [V `pe-net/tests/core.rs`
     `a_one_way_outage_past_t_idle_comes_back_within_a_second`: up within 0.1-0.2 s of the return, for either side].
-  - **Its end:** a `LinkUp` to the peer ends it. Past `T_redial` (90 s) it ends, reported `Lifecycle::Lost { peer }`,
-    as is a member's link that closed any other way. So is a redial the peer refuses (a close that isn't a duplicate):
+  - **Its end:** a `LinkUp` to the peer ends it. Otherwise it goes on for as long as the app names the peer a member (M3 A8,
+    piece 1b), so a kick or a leave ends it. A test may set `T_redial`, past which it ends, reported
+    `Lifecycle::Lost { peer }`, as is a member's link that closed any other way. So is a redial the peer refuses (a close that isn't a duplicate):
     its app no longer takes this key. Not `Overloaded`: the peer's app didn't decide within `T_welcome`, as when it is
     busy catching up after the outage, so the redial carries on at its next gap (@chunks-reviewer's Low on 540eaacf;
     `a_redial_carries_on_past_the_peer_s_overloaded_close`). With several addresses, one attempt's refusal ends it
@@ -1020,15 +1032,18 @@ its frame this way (seam S3).
     endpoint that stops ends them all. Ending one closes its attempts still connecting.
   - **What it costs:** a handful of Initial packets per attempt, about 3 kB/s per side and peer address [V, the test
     below: 42.5 kB from both sides in 7 s of redial at the test's 2 s cap], against about 25 kB/s for a link inside `T_idle` with
-    hands moving (above). Once the path is back, the next attempt is at most `T_redial_max` away, then a round trip
+    hands moving (above). From 5 min on it is about 0.9 kB/s per side and address [V,
+    `a_member_dark_for_ten_minutes_is_still_redialled_and_comes_back`]: with four addresses a peer, about 4 kB/s for one
+    dark member, and 26 kB/s for the last of eight, dialling seven [I, arithmetic]. Once the path is back, the next attempt is at most `T_redial_max` away (after 5 min, `T_redial_slow`), then a round trip
     and the welcomes [V, the test below: up 0.58 s after the return].
   - **How long, measured** [V, pe-app's `a_blackout_past_t_idle_is_redialled_and_every_entry_becomes_final` on
     loopback, release, `t_idle` 3 s, both machines' hands moving (120 entries a second each), its measurement mode
     `PE_REDIAL_BLACKOUT_S` for the longer ones]. Finality resumed 1.1-1.9 s after the path's return at every length.
     The whole backlog became final 2.7 s after an 8 s blackout, 7.9 s after 30 s, 15.1 s after 60 s and 29.2 s after
     120 s. After 290 s it hadn't, 400 s after the return: the redial and the new cuts work, but some of the
-    outage's entries stay unfinal, for a reason in agreement or the replica not yet found. So `T_redial` is 90 s:
-    with `T_idle`, 2 min dark in all, the longest measured to recover whole. Past 120 s of this test's entries
+    outage's entries stay unfinal, for a reason in agreement or the replica not yet found. So `T_redial` was 90 s,
+    2 min dark in all. Those figures are the vote's, which M2 F6 removed; the redial has had no end since M3 A8 (1b),
+    on the drain measured again at 10 and 30 min dark (pe-app's sim.rs, `long_absence`). Past 120 s of this test's entries
     pe-api no longer remembers an edit's fate (its `CAPACITY`, 10,000 entries), though the edit is final.
   - **Not covered:** a process that restarted (`Rechain`, agreement.md 8): its peers' attempts reach a new session or
     nothing. At n >= 3 a member away longer than the others' kept window (256 blocks, about 25 s of cuts) needs an
@@ -1045,6 +1060,23 @@ its frame this way (seam S3).
   nobody remains to retransmit it, so if it is lost the peer falls back to `T_idle`.
 - **Address changes:** QUIC connection migration is on. A peer's new address is used only after QUIC's path
   validation, so a forged source address can't redirect a link.
+
+**Another game of a member's** (M3 A8, 1i; @shader-lang). A member whose game closed can dial from a new one while this
+side's link to the old one still stands or is being redialled.
+- **Which game** a connection comes from is its hello's session tag against the one known as the member's (`Core::games`:
+  from the hello it was admitted on or admitted me on, or the welcome I joined by). `NetEvent::JoinRequest` says it: the
+  same, another, or unknown. A refused or undecided hello never changes what is known, nor does an introduction, which a
+  member could make up; `Command::AdoptGame` does, once the session agreed that the player came back.
+- **It waits beside the known game's link.** With an established link, a new connection's contest (6.2) waits for its
+  hello. The same game contests as ever, the rule being the same at both ends whenever each runs it. Another game's stands
+  apart until the app admits it; then the old link closes (`LinkDown` if it was up), its redial ends, and what was kept
+  for it is dropped and counted. Refused, it leaves the old link and its redial as they were.
+- **Nothing meant for the old game reaches the new one:** what a lost link owed moves to a new connection only once its
+  hello shows the same game, and what is sent meanwhile waits behind it.
+- **An introduction of another game** is kept, not dialled, and dialled once that game is adopted: a router may let in
+  only replies, and no introduction is repeated.
+
+[V: `a_new_game_waits_beside_the_old_one_s_link_and_takes_its_place_once_admitted` and the five rows after it.]
 
 ### 6.6 Close reasons
 
@@ -1090,8 +1122,12 @@ the other side of a 2-player split reads to split in turn. (pe-net `presence.rs`
 
 - **The mesh:** after its welcome, a joiner connects to every member in the welcome's list. One connection per
   peer pair (plan; file 11).
-- **The rendezvous:** a member already connected to both sends each side a rendezvous record (the other's key
-  and addresses), and both send at once (2.4).
+- **The rendezvous:** a member already connected to both sends each side a rendezvous record (the other's key, its
+  session's tag and its addresses), and both send at once (2.4). The tag (1.20; all zeros: not known) is what makes the
+  addresses reachable: a machine's socket drops a dial that names no session (6.1). It never replaces the tag of a peer
+  this machine is connected to or redialling, which that peer's own hello named. At most 256 tags are kept: past
+  that, those of keys that are nobody here go first. Only members of one build meet (6.3),
+  so the record's new field needs no version.
 - **Who may send one** [@design-reviewer's Medium 1 on v1]: a rendezvous starts dials to addresses a peer
   names, so it is taken only from a member, once the link is Up. A peer is a member if it welcomed me (only
   members send welcomes) or the app's member list names it. On a joiner, one from anyone else is a protocol fault
@@ -1099,9 +1135,15 @@ the other side of a 2-player split reads to split in turn. (pe-net `presence.rs`
   and counted (`rendezvous_dropped`), not a fault: machines apply an epoch switch at different times, so it may be a
   member whose switch this one hasn't applied, and a fault would close a real member's link. Dropped records
   still count toward `R_rdv` below, so such a peer can't send them without limit.
+  Between two members, the one that admits second is up at once, and its records can overtake its welcome: the other
+  holds them, at most `R_rdv`, and takes them once the welcome is in (1.20, @shader-lang) [V:
+  `an_introduction_that_overtakes_the_welcome_is_no_fault`].
 - **Its bounds,** so a member can't turn others into amplifiers:
-  - one set of dials per key: a key I'm connected to or already dialling is skipped (two members may introduce
-    the same pair, so this is not a fault);
+  - one dial per address of a key: a key I'm connected to is skipped, and so is an address I'm already dialling it
+    at (two members may introduce the same pair, so this is not a fault). The other addresses are dialled beside those
+    under way: a joiner is always dialling the ones its welcome lists when the introduction arrives, and those are
+    often only the member's addresses at home, while the introduction names the one that works [V:
+    `a_joiner_takes_an_introduction_while_it_dials_the_member_s_listed_address`];
   - at most `N_rdv_dials` mesh and rendezvous dials (addresses) queued or under way at once; past that, the
     rest of a record is dropped;
   - more than `R_rdv` records from one peer within `T_rdv` is a protocol fault, dropped ones included.
@@ -1129,8 +1171,10 @@ the other side of a 2-player split reads to split in turn. (pe-net `presence.rs`
   - **A held dial whose key has become a member is taken** (1.19): agreement admitted it, whatever became of its
     introduction. It is welcomed as a member's reconnection is.
   - **A new member dials any member it is missing** (1.19; 5.4's "the joiner connects to any it was missing"). For
-    `MESH_FOR` (60 s) after its start record, every `MESH_GAP` (2 s), it dials each member on its list whose link
-    hasn't come up, with no token, as the welcome's dials are (pe-net's `Command::Connect`). pe-net skips a member
+    `MESH_FOR` (60 s) from when its own fold first names members, however long its import took, and every `MESH_GAP`
+    (2 s), it dials each member on its list whose link
+    hasn't come up, with no token, as the welcome's dials are (pe-net's `Command::Connect`), at the addresses it lists and
+    at those it was introduced at while this machine joined. pe-net skips a member
     whose connection is live, held or being dialled. This covers a first dial refused before that member knew of
     the join: its hold ran out first. The member then takes it as a member's dial, or holds it until it is one.
   - **Before the first image**, the joiner retries missing links to the keys in its checked welcome.
@@ -1144,8 +1188,19 @@ the other side of a 2-player split reads to split in turn. (pe-net `presence.rs`
     the epoch switch: from 1.16 every member gives pe-net the new epoch's members then (`set_clock_members`), not only
     the inviter. A joiner admitted this way that is still not a member `PENDING` (180 s, 6 of pe-app's `T_join`)
     later has its link closed, so a failed join leaves no links behind.
-  - **Joins stay one at a time** (app.md 4), so two joiners never meet before both are members, and the clock's
-    ready-clock rule (5.4) holds as before: every member answers a joiner's pings, and nobody counts an unready clock.
+  - **Joiners let in together** (1.20, batch joins). Two joiners welcomed side by side are in neither one's welcome, so
+    each learns of the other, and where it is, only from a member's rendezvous. pe-net reports those to a joiner too
+    (`Lifecycle::Introduced { by, peer, addrs }`, from the member that welcomed it), and pe-app keeps the addresses, for
+    at most `MAX_HELD` (64) keys and as long as its mesh runs, which outlasts any import [V: pe-app's
+    `two_joiners_link_though_one_s_import_outlasts_the_mesh`]. Once a joiner's own fold has the other among the members,
+    its address joins the book, and the mesh above dials it. An introduction opens no membership: the dial is pinned to
+    the key, and only a key the fold names is dialled. pe-net's own dial on the record may connect two joiners while
+    both still join, when neither may welcome the other: `Core::set_member` then makes that connection a member's and
+    offers its hello to the app, which decides like for any other [V: pe-net's
+    `two_joiners_let_in_together_link_up_once_they_are_members`]. The clock's ready-clock rule holds (5.4): a joiner's clock counts
+    its welcome's members, never another joiner [V: pe-app's
+    `two_players_join_at_once_through_two_members_and_both_get_in`, their link; pe-net's
+    `a_third_member_is_met_through_a_rendezvous`].
 - **M3** adds relaying through members, and hole punching through NATs.
 
 ### 6.8 The status query (M2: join by address)
@@ -1240,9 +1295,9 @@ Built in `pe_net::browse` and the Core [V `pe-net/tests/browse.rs`].
 - **A reply** starts with its kind, the request id and its declared length, checked against the kind's bound before a
   byte more is read: a `List` at most `L_browse_list` (at most `N_browse_list` roots), an `Object` (the copy's
   `Content::encode`, opaque to pe-net) at most `L_browse_copy`, a refusal one byte (`Unavailable`, `Protected`,
-  `Unknown`, `TooLarge`, `Busy`). Then exactly that many bytes: an oversized declared length, a short stream, bytes
+  `Unknown`, `TooLarge`, `Busy`, `Files`). Then exactly that many bytes: an oversized declared length, a short stream, bytes
   left over, a count over the cap, unknown flags, or a reply to nothing asked is a fault [V, a row each]. A list's root
-  is its id, its name (at most 128 B), its map place in whole centimetres, its glyph, and protected and placeable flags.
+  is its id, its name (at most 128 B), its map place in whole centimetres, its glyph, and flags: protected, placeable, and holding a file.
   A reply the app builds over its bound goes as `TooLarge`.
 - **Limits bind by source address,** since keys are free: at most `N_browse` connections served at once and
   `N_browse_src` from one source (an IPv4 address, an IPv6 /64; IPv4-mapped as IPv4). Past them the connection closes
@@ -1441,7 +1496,7 @@ Gated, unless marked:
    - each guard refuses with its reason, and the joiner shows it;
    - a close before the welcome counts as a refusal;
    - so does a `NotAdmitted` close after it: a join by address is welcomed at once, so its inviter's refusal ("the
-     players changed": another player got in first) closes a link already up. pe-net reports it as `Refused` before
+     players changed": a member its welcome named left) closes a link already up. pe-net reports it as `Refused` before
      the `LinkDown`, and the joiner names it (`a_refusal_after_the_welcome_reaches_the_joiner_named`);
    - the joiner sends nothing above the transport before the welcome;
    - with the inviter's inbound blocked (a headless run), the two-way invite connects (the fallback, 2.4);
@@ -1563,8 +1618,9 @@ Every one is a starting value to measure against [I], in seconds or bytes.
 | `T_trip` | max(0.3 s, 3 × srtt) | No acknowledgement with packets in flight before the outage probe opens the window (6.5) |
 | `T_degraded` | 1 s | Nothing heard before Degraded |
 | `T_idle` | 30 s | QUIC idle timeout: Down. The longest outage a link survives on one connection (6.5) |
-| `T_redial` | 90 s | How long after a member's link closed for silence pe-net dials it again; with `T_idle`, 2 min dark in all (6.5) |
+| `T_redial` | none | How long after a member's link closed for silence pe-net dials it again: as long as it is a member (6.5) |
 | `T_redial_first` / `T_redial_max` | 0.5 s / 4 s | First gap between redial attempts, doubling up to the last (6.5) |
+| `T_redial_slow_after` / `T_redial_slow` | 5 min / 15 s | From then on the gap doubles up to this (6.5) |
 | `T_queue` | 1 s | Outgoing queue capacity, in traffic time |
 | `L_status_query` / `L_card` | 1,200 B / 1,100 B | A status query's least size / a status card's most (6.8) |
 | `R_status_src` / `R_status` / `T_status` | 16 / 64 / 1 s | Status replies to one source prefix / in all, per window (6.8) |

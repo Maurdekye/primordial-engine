@@ -1,0 +1,96 @@
+diff --git a/crates/pe-api/src/edit.rs b/crates/pe-api/src/edit.rs
+index 6f126ee48dbda261a97124e2b4e8c29e4fa3ea11..b671e0b7928642b46c29237fa7e9bfd8b9c152f6 100644
+--- a/crates/pe-api/src/edit.rs
++++ b/crates/pe-api/src/edit.rs
+@@ -734,7 +734,7 @@ fn default_bodies(snap: &WorldSnapshot, made: &[MadeObj]) -> Result<Vec<(u32, Bo
+ pub const NAME_MAX: usize = 255;
+ /// The most inline bytes (names, and the manifests of files up to 7 MiB, blobs.md 2a) one change may carry, its undo's
+ /// included (api.md 5.3; rulings): a folder of eight such songs and more (@coordinator-opus, v0.3.0). pe-world's own cap is twice this, so an undo whose old values grew through a race still fits.
+-pub const INLINE_MAX: usize = 8 * 1024;
++pub const INLINE_MAX: usize = 1024;
+ /// The most carried bytes (simulation blobs over 256 B: meshes and hulls, world-model.md 3.4) one change may carry, its
+ /// undo's included (@coordinator-opus): pe-world's own cap is 960 KiB (`MAX_CARRIED_BYTES`), so an undo
+ /// whose old values grew through a race still fits.
+diff --git a/crates/pe-app/src/clip.rs b/crates/pe-app/src/clip.rs
+index 09226c4de3e994776e417f2ca34d0f79209bd109..de5bac2333101f08c43e524ba1d8b3fa01406691 100644
+--- a/crates/pe-app/src/clip.rs
++++ b/crates/pe-app/src/clip.rs
+@@ -343,7 +343,8 @@ impl Clip {
+         let secs = (to as f64 / f64::from(self.rate) - PREROLL).max(0.0);
+         let time = Time::try_from_secs_f64(secs).ok_or(Unheard::Unreadable)?;
+         // From its end it is opened anew: symphonia's MP4 reader (0.6.1) reads no packet after a seek back from there.
+-        if self.ended {
++        // MUTATION: not opened anew.
++        if self.ended && self.rate == 0 {
+             self.format = self.source.reader()?;
+         }
+         self.buf.clear();
+diff --git a/crates/pe-app/src/mediaui.rs b/crates/pe-app/src/mediaui.rs
+index b19390f950822d1fadd6fc25bfcf6df7e1eb1a1e..20e508b5adacb231ac910d6f0cbe5aba7a72c380 100644
+--- a/crates/pe-app/src/mediaui.rs
++++ b/crates/pe-app/src/mediaui.rs
+@@ -128,7 +128,7 @@ impl MediaUi {
+             presses += ray.clicks;
+             out.took[hand] |= ray.clicks > 0 || ray.pressed;
+         }
+-        let program = media::can_run(&crate::files::safe_name(&name));
++        let program = media::can_run(&name); // MUTATION: not the name its copy gets
+         let sure = self.asked.is_some_and(|(a, t)| a == id && input.now.secs_since(t) < SURE_FOR);
+         if presses > 0 {
+             if program && !sure {
+diff --git a/crates/pe-app/src/picture.rs b/crates/pe-app/src/picture.rs
+index 74c06f0814297ba977cbac7e81e530f39c19d37d..a1c45cec63df1331df613d4fa101ce2b4d376d76 100644
+--- a/crates/pe-app/src/picture.rs
++++ b/crates/pe-app/src/picture.rs
+@@ -212,7 +212,8 @@ fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+ 
+ impl FaceSource for Faces {
+     fn face(&self, face: &Face) -> Option<Arc<FaceImage>> {
+-        if self.hidden.hides(&face.by) {
++        // MUTATION: a hidden person's pictures show.
++        if self.hidden.hides(&face.by) && face.by.0.is_empty() {
+             return None;
+         }
+         let now = Instant::now();
+diff --git a/crates/pe-app/src/steam_audio/worldsound.rs b/crates/pe-app/src/steam_audio/worldsound.rs
+index e80f9b5f1891cc65c3a20a8302afee1f97c6dc40..9d203f9b655d4ba0243cd7e045d0c690b756779d 100644
+--- a/crates/pe-app/src/steam_audio/worldsound.rs
++++ b/crates/pe-app/src/steam_audio/worldsound.rs
+@@ -288,7 +288,8 @@ fn dawn_layers(l: [f32; 3]) -> Layers {
+ 
+ /// The file and the place in it, in seconds, that the world is at when this is `heard`; `None` for silence.
+ fn wanted(clips: &SoundClips, when: When, now: Instant, heard: Instant) -> Option<([u8; 32], f64)> {
+-    if now.saturating_duration_since(when.frame) > STALLED {
++    // MUTATION: a song plays on in a world that stands still.
++    if now.saturating_duration_since(when.frame) > STALLED * 1_000 {
+         return None;
+     }
+     let later = heard.saturating_duration_since(when.frame).as_micros() as u64;
+diff --git a/crates/pe-blobs/src/lib.rs b/crates/pe-blobs/src/lib.rs
+index 0032ca948dd11336880e4759822795c0a6b8e928..1a4073067ffad2dec9edbfc0910a813293b4a1a0 100644
+--- a/crates/pe-blobs/src/lib.rs
++++ b/crates/pe-blobs/src/lib.rs
+@@ -426,7 +426,8 @@ impl Fetcher {
+         self.files.retain(|h, _| named.contains(h));
+         let chunks: BTreeSet<[u8; 32]> =
+             self.files.values().flat_map(|f| f.chunks.iter().flatten()).map(|c| c.hash).collect();
+-        let stays = |h: &[u8; 32]| named.contains(h) || chunks.contains(h);
++        // MUTATION: a file's chunks aren't kept with it.
++        let stays = |h: &[u8; 32]| named.contains(h) || (chunks.is_empty() && chunks.contains(h));
+         self.known.retain(|h| stays(h));
+         let gone: Vec<[u8; 32]> = self.wanted.keys().filter(|h| !stays(h)).copied().collect();
+         for h in gone {
+diff --git a/crates/pe-world/src/content.rs b/crates/pe-world/src/content.rs
+index a1ec047b8cf6917bed77026db1a3ba2376571d60..31148971a7b9d61a16549d15d579459c34e1e270 100644
+--- a/crates/pe-world/src/content.rs
++++ b/crates/pe-world/src/content.rs
+@@ -406,7 +406,8 @@ impl Content {
+                     continue;
+                 };
+                 out.blobs.insert(r.hash, b.clone());
+-                let file = holds_file(*c).then(|| Manifest::decode(b, crate::file::MAX_FILE)).flatten();
++                // MUTATION: a copy leaves a file's chunks behind.
++                let file = (holds_file(*c) && b.is_empty()).then(|| Manifest::decode(b, crate::file::MAX_FILE)).flatten();
+                 for h in file.iter().flat_map(Manifest::chunks).map(|c| c.hash) {
+                     match self.blobs.get(&h) {
+                         Some(b) => drop(out.blobs.insert(h, b.clone())),

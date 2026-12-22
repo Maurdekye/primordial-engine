@@ -150,11 +150,12 @@ impl World {
     fn frame_guarded(&mut self, f: u64, held: &[ObjectId]) -> (StageReport, StageReport) {
         self.store.set_frame(Frame(f));
         let none = BTreeSet::new();
-        let guard = |o: ObjectId| held.contains(&o);
+        let held = held.to_vec();
+        let guard: run::Guard = Arc::new(move |o| held.contains(&o));
         let mut out = Vec::new();
         for stage in [Stage::PrePhysics, Stage::PostPhysics] {
             let mut ctx = StageCtx::new(self.line, 60, stage, &none);
-            ctx.guard = Some(&guard);
+            ctx.guard = Some(Arc::clone(&guard));
             out.push(self.logic.run_stage(&mut self.store, &mut ctx));
         }
         let post = out.pop().unwrap();
@@ -162,13 +163,13 @@ impl World {
     }
 
     /// One frame with the world's edit check on engine rows.
-    fn frame_checked(&mut self, f: u64, check: run::Validate<'_>) -> (StageReport, StageReport) {
+    fn frame_checked(&mut self, f: u64, check: run::Validate) -> (StageReport, StageReport) {
         self.store.set_frame(Frame(f));
         let none = BTreeSet::new();
         let mut out = Vec::new();
         for stage in [Stage::PrePhysics, Stage::PostPhysics] {
             let mut ctx = StageCtx::new(self.line, 60, stage, &none);
-            ctx.validate = Some(check);
+            ctx.validate = Some(Arc::clone(&check));
             out.push(self.logic.run_stage(&mut self.store, &mut ctx));
         }
         let post = out.pop().unwrap();
@@ -749,8 +750,7 @@ fn a_script_writes_an_engine_component_only_where_it_is_attached() {
         w.store.insert_raw(LIGHT, lamp, &light(1.0)).unwrap();
         let other = w.untagged(2, &[]);
         w.store.insert_raw(LIGHT, other, &light(1.0)).unwrap();
-        let ok = |_: ComponentId, _: ObjectId, _: &[u8]| Ok(());
-        let (_, post) = w.frame_checked(1, &ok);
+        let (_, post) = w.frame_checked(1, Arc::new(|_, _, _| Ok(())));
         assert!(post.faults.is_empty(), "{post:?}");
         assert_eq!(post.written, vec![(LIGHT, lamp)]);
         assert_eq!(intensity(w.store.get_raw(LIGHT, lamp).unwrap()), 2.0);
@@ -769,7 +769,7 @@ fn an_engine_row_the_world_refuses_faults_the_call() {
         let check = |c: ComponentId, _: ObjectId, row: &[u8]| {
             if c == LIGHT && intensity(row) > 1.5 { Err("intensity".to_string()) } else { Ok(()) }
         };
-        let (_, post) = w.frame_checked(1, &check);
+        let (_, post) = w.frame_checked(1, Arc::new(check));
         assert_eq!(post.faults.len(), 1, "{post:?}");
         assert_eq!(post.faults[0].fault, Fault::InvalidRow { component: "Light".into(), field: "intensity".into() });
         assert_eq!(intensity(w.store.get_raw(LIGHT, lamp).unwrap()), 1.0);

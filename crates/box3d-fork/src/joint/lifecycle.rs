@@ -28,7 +28,7 @@ use crate::solver_set::{
     merge_solver_sets, wake_solver_set, AWAKE_SET, DISABLED_SET, FIRST_SLEEPING_SET, STATIC_SET,
 };
 use crate::types::{
-    BodyType, DistanceJointDef, FilterJointDef, JointDef, MotorJointDef, ParallelJointDef,
+    BodyType, DistanceJointDef, FilterJointDef, JointDef, LegJointDef, MotorJointDef, ParallelJointDef,
     PrismaticJointDef, RevoluteJointDef, SphericalJointDef, WeldJointDef, WheelJointDef,
 };
 use crate::world::World;
@@ -376,6 +376,40 @@ pub fn create_motor_joint(world: &mut World, def: &MotorJointDef) -> JointId {
     let id = make_joint_id(world, joint_id);
     crate::recording::capture::rec(world, |rec, wid| {
         rec.write_create_motor_joint(wid, def, id);
+    });
+    id
+}
+
+/// Create a character's legs, standing body B on body A (Primordial Engine fork, leg.rs).
+pub fn create_leg_joint(world: &mut World, def: &LegJointDef) -> JointId {
+    debug_assert!(def.base.internal_value == crate::core::SECRET_COOKIE);
+    debug_assert!(!world.locked);
+    if world.locked {
+        return crate::id::NULL_JOINT_ID;
+    }
+
+    let joint_id = create_joint(world, &def.base, JointType::Leg);
+
+    let joint_sim = get_joint_sim(world, joint_id);
+    *joint_sim.leg_mut() = super::LegJoint {
+        drive_velocity: def.drive_velocity,
+        max_drive_force: max_float(0.0, def.max_drive_force),
+        footing: max_float(0.0, def.footing),
+        enable_footing: def.enable_footing,
+        max_push_force: max_float(0.0, def.max_push_force),
+        max_lift_impulse: max_float(0.0, def.max_lift_impulse),
+        max_pull_force: max_float(0.0, def.max_pull_force),
+        ride_rate: max_float(0.0, def.ride_rate),
+        max_rise_speed: max_float(0.0, def.max_rise_speed),
+        max_drop_speed: max_float(0.0, def.max_drop_speed),
+        rise_brake: max_float(0.0, def.rise_brake),
+        lift_speed: max_float(0.0, def.lift_speed),
+        ..super::LegJoint::default()
+    };
+
+    let id = make_joint_id(world, joint_id);
+    crate::recording::capture::rec(world, |rec, wid| {
+        rec.write_create_leg_joint(wid, def, id);
     });
     id
 }
