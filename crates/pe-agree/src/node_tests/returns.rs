@@ -322,3 +322,43 @@ fn the_old_game_s_last_second_that_only_a_third_player_has_reaches_the_new_game(
         assert_eq!(served(0, f), served(2, f), "frame {f}, members 0 and 2");
     }
 }
+
+/// (pe-app's row of the kicked player who joins again; @world-chunks) Member 1's game goes on signing until it hears of its
+/// kick. The others hold those entries and their receipts name them, but they have no effect, and the world its next game
+/// starts from doesn't name them. That game, let in by a new `Admit`, isn't told of anything below its base. Red with a
+/// player's old chains claimed from receipts whatever let its game in: it asks for them, and its game fetches the history back
+/// to the kick.
+#[test]
+fn what_a_kicked_game_signed_after_the_kick_is_not_asked_for_by_the_next() {
+    let mut s = Sim::new(3, 928);
+    s.per_frame[1] = Some((2, 0));
+    s.run(2_000);
+    let k1 = s.keys.key(1);
+    let old = pe_log::ChainKey { author: k1, chain: s.builders[1].chain() };
+    let at = protocol(&mut s, 0, Remove { key: k1, reason: RemoveReason::Admin }.encode());
+    run_on(&mut s, 500);
+    s.per_frame[1] = None;
+    s.every_ms[1] = 0;
+    run_on(&mut s, 500);
+    let before = s.submitted_at[1].iter().take_while(|f| **f < at).count();
+    for i in [0, 2] {
+        assert!(!Agreement::present(&s.nodes[i]).contains(&k1), "member {i} knows the kick");
+        assert!(s.nodes[i].linked_seq(&old) > before as u64 + 2, "member {i} holds what it signed after the kick");
+    }
+    let _ = admit(&mut s, 0, 1, pe_seams::ROLE_ADMIN);
+    run_on(&mut s, 1_500);
+    // The world names the old chain as far as it had an effect.
+    s.submitted[1].truncate(before);
+    s.submitted_at[1].truncate(before);
+    s.events[1].clear();
+    restart_member_1(&mut s, &[0, 1, 2], &[0, 2]);
+    run_on(&mut s, 3_000);
+    assert!(!s.submitted[1].is_empty(), "the new game plays");
+    let below: Vec<_> = s.events[1].iter().filter(|e| matches!(e, AgreeEvent::BelowBase { .. })).collect();
+    assert!(below.is_empty(), "told of something below its base: {below:?}");
+    let present = s.clock.frame_at(HostTime(s.now)).unwrap();
+    for i in 0..3 {
+        let h = s.final_frame(i);
+        assert!(h.0 + 60 > present.0, "member {i}'s h {h:?} at {present:?}, the kick at {at:?}");
+    }
+}

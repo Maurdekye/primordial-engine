@@ -5761,9 +5761,13 @@ impl Node {
             let key = ChainKey { author: h.author, chain: h.chain };
             // What this game signed itself it holds. A chain of an earlier game of this player's (M3 A8, 1i) it holds only as
             // far as its base names it: that game's last second may have reached nobody but `from`, whose receipts are then all
-            // that tells of it.
+            // that tells of it. Only in a game that came back by a `Return`: after a kick and a new `Admit`, the receipts also
+            // name what the old game signed past the kick, which has no effect, and asked for, it would lie below the base and
+            // have the game fetch the history back to the kick.
             let own = h.author == self.me;
-            if own && self.own_signed().any(|(k, _, _)| k == key) || !self.cfg.members.contains(&h.author) {
+            if own && (self.own_return.is_none() || self.own_signed().any(|(k, _, _)| k == key))
+                || !self.cfg.members.contains(&h.author)
+            {
                 continue;
             }
             if !own {
