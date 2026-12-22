@@ -111,6 +111,53 @@ fn what_a_member_never_got_stays_though_it_is_heard_here() {
     assert!(s.nodes[1].linked_seq(&key) >= made, "member 1 never got all of it: {}", s.nodes[1].linked_seq(&key));
 }
 
+/// Member 2 is heard but hears nothing for 2 min. Meanwhile member 0 starts again from a world 1 s back, as when it takes
+/// another player's: its log keeps what member 2 lacks all the same, from well below that world, and serves it. Red with
+/// every member taken to hold all there is below the base: member 0's log no longer held the first of it.
+#[test]
+fn what_a_member_never_got_stays_after_this_one_starts_from_a_newer_world() {
+    let mut s = Sim::with(3, 9320, short);
+    logs(&mut s);
+    s.deaf = Some((2, 10_000, i64::MAX));
+    s.run(100_000);
+    let key = |s: &Sim, i: usize| pe_log::ChainKey { author: s.keys.key(i), chain: s.builders[i].chain() };
+    let base = Frame(present(&s).0 - 60);
+    let heads: Vec<ChainHead> = (0..3)
+        .map(|i| {
+            let k = key(&s, i);
+            let held = s.nodes[0].linked_seq(&k) as usize;
+            let seq = s.submitted_at[i].iter().take(held).rposition(|at| *at < base).expect("it plays") + 1;
+            ChainHead { chain: k.chain, author: k.author, seq: seq as u64, entry: s.submitted[i][seq - 1] }
+        })
+        .collect();
+    let table = Agreement::present_roles(&s.nodes[0]);
+    s.nodes[0].rebase(crate::JoinBase { frame: base, table, heads });
+    s.run(130_000);
+    let h = s.final_frame(0);
+    assert!(h.0 > 120 * 60, "member 0 hears member 2, so its settled frame moves on: {h:?}");
+    let got = s.nodes[2].linked_seq(&key(&s, 0));
+    let first = s.submitted_at[0][got as usize];
+    assert!(first.0 < 12 * 60, "the row needs member 2 to lack member 0's entries from about 10 s: {first:?}");
+    // Member 2 asks for the first 20 of them.
+    let (author, chain, from_seq) = (s.keys.key(0), s.builders[0].chain(), got + 1);
+    let ask = crate::codec::encode(&crate::codec::Wire::FetchRange { author, chain, from_seq, count: 20 });
+    let (asker, clock, mut now) = (s.keys.key(2), s.clock, s.now);
+    s.nodes[0].receive(asker, Lane::Protocol, &ask, HostTime(now)).expect("taken");
+    let mut sent = std::collections::BTreeSet::new();
+    for _ in 0..200 {
+        now += MS;
+        for o in s.nodes[0].tick(HostTime(now), &clock) {
+            if o.to == asker
+                && let Ok(crate::codec::Wire::Entries(es)) = crate::codec::decode(&o.bytes)
+            {
+                sent.extend(es.iter().filter(|e| e.entry.author == author).map(|e| e.entry.seq));
+            }
+        }
+    }
+    let all = (from_seq..from_seq + 20).all(|q| sent.contains(&q));
+    assert!(all, "member 0 let go of what member 2 lacks from {from_seq} on: it sent {sent:?}");
+}
+
 /// A kick ends what the log is kept for on a silent member's account.
 #[test]
 fn a_kick_lets_the_silent_member_s_absence_go() {

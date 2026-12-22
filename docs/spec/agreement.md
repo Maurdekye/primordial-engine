@@ -1683,7 +1683,8 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
        fault: this member hears it, so h moves on, while it lacks everything since. It lacks nothing stamped up to its
        admission, or up to the newest frame the two signed one entry set for less 60 s; so an author that stopped below
        a member's base, which `Progress` never names, holds nothing. The signatures alone wouldn't do, since it signs up
-       to its present whether or not it holds the entries;
+       to its present whether or not it holds the entries. Nor does a re-base of this member's: a world it takes says
+       nothing about what the others lack, so what was known of each before it still counts (`Node::keep_through`);
     5. a frame the caller pinned (`Node::pin_log`; none by default).
 
     A need the log no longer reaches is left out by itself; the member's others still count. A re-base brings the log's

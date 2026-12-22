@@ -69,6 +69,8 @@ pub(super) struct LogKeep {
     /// (M3 A8, own-log) Per chain, the frame the log holds all of it from, where a re-base left a hole below
     /// ([`Node::note_holes`]).
     whole_from: BTreeMap<ChainKey, Frame>,
+    /// Per other member, the frame it held everything through ([`Node::has_through`]) as this node last re-based.
+    through: BTreeMap<MemberKey, Frame>,
 }
 
 /// (M3 A8, own-log) A chain a re-base leaves linked through what is on disk ([`Node::links_on_disk`]).
@@ -315,11 +317,26 @@ impl Node {
 
     /// The frame through which `m` holds every entry this member does: its admission, or later the newest frame the two
     /// signed one entry set for, less [`SIGNED_MARGIN_S`]. Its signatures alone wouldn't do: it signs up to its present
-    /// whether or not it holds this member's entries.
+    /// whether or not it holds this member's entries. Nor does a re-base of this node's ([`Node::keep_through`]), where the
+    /// fold starts again and names no admission below: what was known before it still holds. At its first base, the base.
     fn has_through(&self, m: &MemberKey) -> Frame {
         let alike = self.sigs.same_set_through(self.me, *m).unwrap_or(Frame(0));
         let margin = SIGNED_MARGIN_S * u64::from(self.rate_hz.max(1));
-        self.opened_at(m).max(Frame(alike.0.saturating_sub(margin)))
+        let admitted = self.fold.opening(m).map(|o| o.at.0);
+        let before = self.log_keep.through.get(m).copied();
+        let known = admitted.max(before).unwrap_or(self.cfg.genesis.at.frame);
+        known.max(Frame(alike.0.saturating_sub(margin)))
+    }
+
+    /// At a re-base to `base`, before the fold and the signature pairs start again there: what each other member held of
+    /// this node's entries. A world this node takes says nothing about what the others lack: a member that hears nothing
+    /// from here still needs the log from where that began.
+    pub(super) fn keep_through(&mut self, base: Frame) {
+        if self.awaiting {
+            return;
+        }
+        let others = self.cfg.members.iter().filter(|m| **m != self.me);
+        self.log_keep.through = others.map(|m| (*m, self.has_through(m).min(base))).collect();
     }
 
     /// The seq `m` holds chain `k` through, whose head here is `head` at `seq`: its receipt, or the whole chain if that

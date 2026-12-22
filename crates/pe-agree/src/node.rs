@@ -1454,6 +1454,7 @@ impl Node {
         let on_disk = self.links_on_disk(&cut);
         self.write_out(base.frame);
         self.note_holes(&cut, &on_disk);
+        self.keep_through(base.frame);
         let mut members: Vec<MemberKey> = base.table.iter().map(|(k, _)| *k).collect();
         members.sort();
         members.dedup();
