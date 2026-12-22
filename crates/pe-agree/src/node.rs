@@ -792,6 +792,8 @@ pub struct Node {
     /// (M2 F5 D) The frame the last `rebase` started from (`None` for a genesis node), and per chain the lowest stamp
     /// below it already reported as `BelowBase`.
     base: Option<Frame>,
+    /// The frame a joiner's node first started from.
+    first_base: Option<Frame>,
     below_base: BTreeMap<ChainKey, Frame>,
     /// (M3 A8, 1c-4) The chains nothing is asked for of ([`Agreement::hold_fetch`]).
     unasked: BTreeSet<ChainId>,
@@ -1515,6 +1517,7 @@ impl Node {
         // The present set before: a running node's, or for a joiner awaiting its first base, the base's table.
         let before = if self.awaiting { members.clone() } else { self.cfg.members.clone() };
         if self.awaiting {
+            self.first_base = Some(base.frame);
             self.openings_base = base.frame;
         }
         self.kept.extend(members.iter().copied());
@@ -1925,6 +1928,7 @@ impl Node {
             importing: false,
             awaiting: false,
             base: None,
+            first_base: None,
             below_base: BTreeMap::new(),
             unasked: BTreeSet::new(),
             rebases: 0,
@@ -5761,11 +5765,13 @@ impl Node {
             let key = ChainKey { author: h.author, chain: h.chain };
             // What this game signed itself it holds. A chain of an earlier game of this player's (M3 A8, 1i) it holds only as
             // far as its base names it: that game's last second may have reached nobody but `from`, whose receipts are then all
-            // that tells of it. Only in a game that came back by a `Return`: after a kick and a new `Admit`, the receipts also
-            // name what the old game signed past the kick, which has no effect, and asked for, it would lie below the base and
-            // have the game fetch the history back to the kick.
+            // that tells of it. A game let in by a new `Admit`, after a kick say, leaves them alone on its first base: the
+            // receipts also name what the old game signed past the kick, which has no effect, and asked for, it would lie
+            // below that base and have the game fetch the history back to the kick. Once a history fetch has based it lower,
+            // the old game's work above the new base is missing here, and it asks like any other (@design-reviewer).
             let own = h.author == self.me;
-            if own && (self.own_return.is_none() || self.own_signed().any(|(k, _, _)| k == key))
+            let as_admitted = self.own_return.is_none() && self.base >= self.first_base;
+            if own && (as_admitted || self.own_signed().any(|(k, _, _)| k == key))
                 || !self.cfg.members.contains(&h.author)
             {
                 continue;

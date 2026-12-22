@@ -323,6 +323,30 @@ fn the_old_game_s_last_second_that_only_a_third_player_has_reaches_the_new_game(
     }
 }
 
+/// Member 1 plays for 2 s, is kicked, and signs on until it hears of it. Then it is admitted again and starts a new game,
+/// from a world that names its old chain as far as it had an effect. The old chain, how far that is, and the kick's stamp.
+fn kicked_and_admitted_again(s: &mut Sim) -> (pe_log::ChainKey, usize, Frame) {
+    let k1 = s.keys.key(1);
+    let old = pe_log::ChainKey { author: k1, chain: s.builders[1].chain() };
+    let at = protocol(s, 0, Remove { key: k1, reason: RemoveReason::Admin }.encode());
+    run_on(s, 500);
+    s.per_frame[1] = None;
+    s.every_ms[1] = 0;
+    run_on(s, 500);
+    let before = s.submitted_at[1].iter().take_while(|f| **f < at).count();
+    for i in [0, 2] {
+        assert!(!Agreement::present(&s.nodes[i]).contains(&k1), "member {i} knows the kick");
+        assert!(s.nodes[i].linked_seq(&old) > before as u64 + 2, "member {i} holds what it signed after the kick");
+    }
+    let _ = admit(s, 0, 1, pe_seams::ROLE_ADMIN);
+    run_on(s, 1_500);
+    s.submitted[1].truncate(before);
+    s.submitted_at[1].truncate(before);
+    s.events[1].clear();
+    restart_member_1(s, &[0, 1, 2], &[0, 2]);
+    (old, before, at)
+}
+
 /// (pe-app's row of the kicked player who joins again; @world-chunks) Member 1's game goes on signing until it hears of its
 /// kick. The others hold those entries and their receipts name them, but they have no effect, and the world its next game
 /// starts from doesn't name them. That game, let in by a new `Admit`, isn't told of anything below its base. Red with a
@@ -333,29 +357,44 @@ fn what_a_kicked_game_signed_after_the_kick_is_not_asked_for_by_the_next() {
     let mut s = Sim::new(3, 928);
     s.per_frame[1] = Some((2, 0));
     s.run(2_000);
-    let k1 = s.keys.key(1);
-    let old = pe_log::ChainKey { author: k1, chain: s.builders[1].chain() };
-    let at = protocol(&mut s, 0, Remove { key: k1, reason: RemoveReason::Admin }.encode());
-    run_on(&mut s, 500);
-    s.per_frame[1] = None;
-    s.every_ms[1] = 0;
-    run_on(&mut s, 500);
-    let before = s.submitted_at[1].iter().take_while(|f| **f < at).count();
-    for i in [0, 2] {
-        assert!(!Agreement::present(&s.nodes[i]).contains(&k1), "member {i} knows the kick");
-        assert!(s.nodes[i].linked_seq(&old) > before as u64 + 2, "member {i} holds what it signed after the kick");
-    }
-    let _ = admit(&mut s, 0, 1, pe_seams::ROLE_ADMIN);
-    run_on(&mut s, 1_500);
-    // The world names the old chain as far as it had an effect.
-    s.submitted[1].truncate(before);
-    s.submitted_at[1].truncate(before);
-    s.events[1].clear();
-    restart_member_1(&mut s, &[0, 1, 2], &[0, 2]);
+    let (_, _, at) = kicked_and_admitted_again(&mut s);
     run_on(&mut s, 3_000);
     assert!(!s.submitted[1].is_empty(), "the new game plays");
     let below: Vec<_> = s.events[1].iter().filter(|e| matches!(e, AgreeEvent::BelowBase { .. })).collect();
     assert!(below.is_empty(), "told of something below its base: {below:?}");
+    let present = s.clock.frame_at(HostTime(s.now)).unwrap();
+    for i in 0..3 {
+        let h = s.final_frame(i);
+        assert!(h.0 + 60 > present.0, "member {i}'s h {h:?} at {present:?}, the kick at {at:?}");
+    }
+}
+
+/// (@design-reviewer) As above, and then the new game fetches the history from before the kick, as it does when an entry comes
+/// late from there. Its base now names less of the old chain, and the rest had an effect: it asks for that like for anyone's,
+/// and serves what the others do. Red with a game let in by an `Admit` never asking for its old chains: it lacks its own old
+/// work for good, and its world is another one.
+#[test]
+fn a_history_fetched_from_before_the_kick_brings_the_old_game_s_work_back() {
+    let mut s = Sim::new(3, 929);
+    s.per_frame[1] = Some((2, 0));
+    s.run(2_000);
+    let g = Frame(s.clock.frame_at(HostTime(s.now)).unwrap().0 - 20);
+    let (table, low) = (Agreement::present_roles(&s.nodes[1]), heads_below(&s, &[0, 1, 2], g));
+    let (old, before, at) = kicked_and_admitted_again(&mut s);
+    let named = low.iter().find(|h| h.chain == old.chain).map_or(0, |h| h.seq);
+    assert!(named < before as u64, "the lower base names less of the old chain: {named} of {before}");
+    run_on(&mut s, 500);
+    s.nodes[1].rebase(crate::JoinBase { frame: g, table, heads: low });
+    run_on(&mut s, 5_000);
+    let linked = s.nodes[1].linked_seq(&old);
+    assert!(linked >= before as u64, "the new game links its old chain up to {linked}, and {before} had an effect");
+    let served = |i: usize, f: u64| -> Vec<EntryRef> {
+        let view = s.nodes[i].entries_at(Frame(f)).unwrap_or_else(|| panic!("member {i} serves frame {f}"));
+        view.iter().map(|e| e.id()).collect()
+    };
+    for f in g.0..=at.0 {
+        assert_eq!(served(1, f), served(2, f), "frame {f}, the new game and member 2");
+    }
     let present = s.clock.frame_at(HostTime(s.now)).unwrap();
     for i in 0..3 {
         let h = s.final_frame(i);
