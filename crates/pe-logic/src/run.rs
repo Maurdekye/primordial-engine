@@ -1554,17 +1554,23 @@ impl Logic {
         self.generation
     }
 
-    /// Computes the order from the scripts bound now, unless it was computed from the same ones.
-    fn plan_order(&mut self, physics: &crate::order::Physics<Field>, pins: &[CyclePin]) {
-        let of: Vec<_> = self.scripts.iter().map(|l| (l.key, l.born, l.script.module_hash(), l.tag)).collect();
+    /// Whether script `key` has a place in the order in force: every bound one but those the world had stopped.
+    pub fn in_order(&self, key: ScriptKey) -> bool {
+        self.order.as_ref().is_none_or(|o| o.of.iter().any(|s| s.0 == key))
+    }
+
+    /// Computes the order from the scripts bound now and not stopped, unless it was computed from the same ones. A
+    /// machine that met the world after a script stopped may never have had its module, so none may count it.
+    fn plan_order(&mut self, physics: &crate::order::Physics<Field>, pins: &[CyclePin], stopped: &BTreeSet<ScriptKey>) {
+        let running = || self.scripts.iter().filter(|l| !stopped.contains(&l.key));
+        let of: Vec<_> = running().map(|l| (l.key, l.born, l.script.module_hash(), l.tag)).collect();
         if self.order.as_ref().is_some_and(|o| o.of == of && o.of_pins == pins) {
             return;
         }
-        self.generation += 1;
         let mut nodes = Vec::new();
         let mut at = Vec::new();
         let mut names = Vec::new();
-        for l in &self.scripts {
+        for l in running() {
             for (pi, n) in l.nodes().into_iter().enumerate() {
                 nodes.push(n);
                 at.push((l.key, pi));
@@ -1573,6 +1579,7 @@ impl Logic {
         }
         let mut o = FrameOrder::compute(nodes, &at, &names, physics, pins);
         o.of = of;
+        self.generation += 1;
         self.order = Some(o);
     }
 
@@ -1617,7 +1624,7 @@ impl Logic {
             self.frame = Some(frame);
             if self.settings.order == Rule::FieldGraph {
                 let none = crate::order::Physics::default();
-                self.plan_order(ctx.physics.unwrap_or(&none), ctx.pins);
+                self.plan_order(ctx.physics.unwrap_or(&none), ctx.pins, ctx.faulted);
             }
         }
         let mut report = StageReport::default();
@@ -1630,6 +1637,15 @@ impl Logic {
         }
         let mut last = None;
         let mut gathers: BTreeMap<usize, Gather> = BTreeMap::new();
+        // A script the world has stopped has no place in the order, but still reports its bound objects: whether it is
+        // stopped can differ between two histories (re-solve step 4). A system with no stage of its own could have run at
+        // either, so it does at both. These joins are not a call's host work.
+        for (si, script) in self.scripts.iter().enumerate().filter(|(_, l)| ctx.faulted.contains(&l.key)) {
+            let gather = gathers.entry(si).or_default();
+            for plan in script.plans.iter().filter(|p| p.stage.is_none_or(|s| s == stage)) {
+                gather.bind(plan, &bound_objects(store, &script.join(plan), &mut 0), store);
+            }
+        }
         for (si, pi) in self.calls(stage) {
             let script = &mut self.scripts[si];
             if last != Some(si) {
@@ -1643,8 +1659,7 @@ impl Logic {
                 // other scripts' calls; each script's are reported at the end, in script order, as before.
                 let gather = gathers.entry(si).or_default();
                 let plan = script.plans[pi].clone();
-                // A skipped system (the script is faulted, 3.6) still reports its bound objects: whether it is
-                // faulted can differ between two histories (re-solve step 4). Its join is not a call's host work.
+                // So does one that faulted earlier this frame.
                 let skipped = ctx.faulted.contains(&key) || self.faulted_now.contains(&key);
                 if !skipped
                     && plan.link.is_some()

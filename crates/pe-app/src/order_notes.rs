@@ -106,12 +106,13 @@ pub fn notes(
                 born: s.born,
                 manifest,
                 ids: s.ids.iter().map(|&c| ComponentId(c)).collect(),
+                stopped: s.stopped,
             })
         })
         .collect();
     let born = replaces.and_then(|a| world.iter().find(|d| d.key.0 == a)).map_or(u64::MAX, |d| d.born);
     let key = replaces.map_or(fresh, Hash);
-    let candidate = Decl { key, born, manifest: manifest.clone(), ids };
+    let candidate = Decl { key, born, manifest: manifest.clone(), ids, stopped: false };
     let rows: pe_world::cycle_pins::Pins = (inputs.pins.iter())
         .map(|p| {
             let key = pe_world::cycle_pins::PinKey {
@@ -412,7 +413,7 @@ mod tests {
             modes: vec![],
             bytes: Arc::from([]),
         };
-        Decl { key: Hash([1; 32]), born: 1, manifest: Arc::new(manifest), ids: vec![own, T] }
+        Decl { key: Hash([1; 32]), born: 1, manifest: Arc::new(manifest), ids: vec![own, T], stopped: false }
     }
 
     fn physics_hide() -> Hide {

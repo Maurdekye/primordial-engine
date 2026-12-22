@@ -356,9 +356,10 @@ into the module, so they are the same bytes on every machine [I; to check with t
   read and write (the user's rule, 2026-11-28): a value written and read within a frame is written first and read
   second, unless a cycle forbids it. Only a cycle delays a value, by one step, and the delay is reported. The order
   is `pe_logic::order` (`Rule::FieldGraph`, the default) [V: pe-logic's unit tests and `tests/order.rs`]:
-  - **Nodes.** Every system of every bound script, plus the physics step (PHYSICS). A system's key is its script's
-    age (`born`, the frame its asset first activated, carried forward by every later version and never taken from a
-    commit), then the asset id, then the system's index. PHYSICS's key is higher than every system's.
+  - **Nodes.** Every system of every bound script the world hasn't stopped (3.6), plus the physics step (PHYSICS). A
+    machine that met the world after a script stopped may never have had its module, so none counts it. A system's key
+    is its script's age (`born`, the frame its asset first activated, carried forward by every later version and never
+    taken from a commit), then the asset id, then the system's index. PHYSICS's key is higher than every system's.
   - **Edges, per field.** The writers of a field run by key, oldest first (an edge from every older writer to every
     younger one), so each sees the ones before and the newest write stands. Two scripts may write one field; the commit warns that one
     write can hide the other's (the order preview below). Each pure reader runs after every writer, so it sees the write that stands.
@@ -467,8 +468,8 @@ into the module, so they are the same bytes on every machine [I; to check with t
       depends on data, so a rare branch can fault mid-game; `code_check`'s run of the author's tests reports it too
       [I]. A read of an undeclared field can't be detected; it sees whatever the order gives.
     - The `reads:` rule changes the order of some existing worlds, and field grain that of rebuilt scripts, so
-      `ORDER_VERSION` was 2. It is 5 since pins per field and `Kept` rows (4: a `physics: true` system runs before
-      PHYSICS).
+      `ORDER_VERSION` was 2. It is 6 since stopped scripts have no place in the order (5: pins per field and `Kept`
+      rows; 4: a `physics: true` system runs before PHYSICS).
   - **The commit's order preview** (rule 5; design-order-preview r2, @coordinator-opus's rulings) [V pe-logic
     `tests/preview.rs`, pe-app `tests/builds.rs`]. `pe_logic::preview` computes the world's order with and without a
     script version, through the runner's own `nodes_of` and `world_order`, from what this machine's runner computed

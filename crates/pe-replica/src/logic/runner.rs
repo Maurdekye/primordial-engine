@@ -754,6 +754,7 @@ impl ScriptRunner for LogicRunner {
                 born: l.born().0,
                 manifest: l.manifest().bytes.clone(),
                 ids: l.component_ids().iter().map(|c| c.0).collect(),
+                stopped: !self.logic.in_order(l.key()),
             })
             .collect();
         let pins = (self.pins.iter().flat_map(|(t, _)| t.iter()))
