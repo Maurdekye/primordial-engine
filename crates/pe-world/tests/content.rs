@@ -508,6 +508,7 @@ fn a_song_taken_out_of_a_folder_keeps_its_chunks_and_its_place() {
     let store = BlobStore::default();
     let n = 2 * CHUNK as usize + 99;
     let (mut w, song, _) = with_file(&store, n);
+    w.register_folders();
     let folder = pe_core::ObjectId::from_u128(10);
     w.create(folder, None, MemberKey([1; 32]), pe_world::GENESIS).expect("a folder");
     w.insert(folder, Transform::at(Pos::ORIGIN)).expect("placed");
