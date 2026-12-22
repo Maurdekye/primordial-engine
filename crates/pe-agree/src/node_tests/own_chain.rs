@@ -223,10 +223,11 @@ fn a_re_base_the_log_on_disk_covers_leaves_every_chain_linked() {
 }
 
 /// A re-base forward, then one back below it (@diverge-eng's 1c-3, then 1c-4): member 2, cut off from 5 s to 20 s,
-/// starts from the others' world at 25 s, whose heads name entries it never got, and later goes back to 5 s. What it did
+/// starts from the others' world at 25 s, whose heads name entries it never got, and later goes back to 4 s. What it did
 /// while away, and the last second of it that was only in memory, is still in its own world: its chain never comes
 /// apart. The others' chains have a hole there, so they relink, and every frame ends as at member 0. Red with memory not
-/// written out, and red with the hole forgotten.
+/// written out, and red with the hole forgotten: the base has to lie a second below the hole, since a chain whose first
+/// entry above the base is missing from the log relinks anyway.
 #[test]
 fn a_re_base_forward_and_then_back_below_it_loses_nothing() {
     let mut s = sim(9406, true);
@@ -245,7 +246,7 @@ fn a_re_base_forward_and_then_back_below_it_loses_nothing() {
     run_for(&mut s, 5_000);
     let made = s.submitted[2].len() as u64;
     assert!(made > away, "it plays on");
-    let g = Frame(5 * 60);
+    let g = Frame(4 * 60);
     rebase(&mut s, g);
     assert!(linked(&s, 2) >= made, "its own chain links {} of {made}", linked(&s, 2));
     let other = pe_log::ChainKey { author: s.keys.key(0), chain: s.builders[0].chain() };
