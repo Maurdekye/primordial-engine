@@ -459,8 +459,9 @@ the replay evidence, section 6), then decides, in this order:
    once agreement no longer shows it those entries, its hold's own check (`entries_past`) stops catching them.
    An ask whose lower bound is at or above that frame is not refused at the ask [S1, @coordinator-opus's ruling (c)]:
    it surfaces, and the driver's hold answers it (`HoldAt::Lacking`). pe-app answers `NotYet` with a fixed wait while
-   a history fetch, take or catch-up that brings the lack in is under way, since such a donor serves within seconds
-   and a `NotHeld` would make its asker drop it for good, and `NotHeld` otherwise. Whatever the driver names,
+   a history fetch, take or catch-up that brings the lack in is under way, since such a donor usually serves within
+   seconds (a history fetch whose holders stay silent asks them again, and can take over half a minute) and a
+   `NotHeld` would make its asker drop it for good, and `NotHeld` otherwise. Whatever the driver names,
    `serve_image` refuses a state at or above that frame (`NotHeld`).
 3. **Otherwise, the others' grouping** (from the pair states I hold) [C, after @fable-reviewer]: the
    other present members are grouped by being in step with each other at or above the latest `since` of my desynced

@@ -11871,7 +11871,8 @@ pub(crate) mod tests {
             "B's pairs end catching up, not desynced: {:?}",
             seen.b_out_pairs
         );
-        let told = seen.b_notices.iter().any(|n| n.contains("Out of sync") && n.contains("no member holds it"));
+        let told =
+            seen.b_notices.iter().any(|n| n.contains("Out of sync") && n.contains(crate::join::NO_HISTORY_KEEPER));
         assert!(told, "B's player wasn't told why its world parts: {:?}", seen.b_notices);
         assert!(!seen.b_catching_up_at_end, "B's status still says it is catching up: {seen}");
     }
