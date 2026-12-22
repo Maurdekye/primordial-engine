@@ -215,7 +215,8 @@ fn the_tree_is_deterministic_for_the_ball_pit() {
 /// table rows, and regenerated when the engine registry gained `Sound` (3.2, id 17), which moves every root, and when
 /// `Player` gained `away` (B3), which moves the plane's (a world with bodies registers `Player`), and when the `Access`
 /// row became reach, joinable, browsable and private (Q6; the user's 12-16 rulings), which moves the pit's and the
-/// plane's (five kinds has no `Access` row); the root, and the root with nothing given (no leaves, no rows), are still
+/// plane's (five kinds has no `Access` row), and when the config gained item 9, the player kind (6.6), which
+/// moves every root; the root, and the root with nothing given (no leaves, no rows), are still
 /// the same bytes.
 #[test]
 fn fixture_roots_are_pinned_and_the_root_with_nothing_given_is_the_root() {
@@ -226,15 +227,21 @@ fn fixture_roots_are_pinned_and_the_root_with_nothing_given_is_the_root() {
     pit.set_claim(ball, claim).unwrap();
     let five = pe_world::test_util::five_kinds();
     let plane = pe_world::preset::plane_on(pe_world::preset::m1_line(), 3, BlobStore::default(), Pos::ORIGIN);
+    // All of them at once, so a change that moves them shows every new value.
+    let mut moved = Vec::new();
     for (name, w, pinned) in [
-        ("ball pit", &pit, "d2d30556376c8db0f7f3be54b58d7ff70355e3b312224748fc3a7d1e9cf8e7b1"),
-        ("five kinds", &five, "56967248e0ac7cd78542ee0155f1a43f66228137b0488791816f571e3c11ad2e"),
-        ("plane", &plane, "807176568e08f27498bcc426b3d9f815487b641aa33c6c53a8c10fc3abd7d018"),
+        ("ball pit", &pit, "226d1868c3f010886af60273e4e947187353b46483d936a4db422fd129a8d37f"),
+        ("five kinds", &five, "75f77a5feb97ac3a2e7e541fa76cb9229cf0e7aa5df8ef33197e3cfddbff78cd"),
+        ("plane", &plane, "0857c48afd5a553cb7970ab7685ed5478b7c62e4611f32f42373d51ea23d18c3"),
     ] {
-        assert_eq!(w.root_hash(D).to_string(), pinned, "{name}");
+        let root = w.root_hash(D).to_string();
+        if root != pinned {
+            moved.push(format!("{name}: {root}, pinned {pinned}"));
+        }
         assert_eq!(w.root_hash_with(D, &[]), w.root_hash(D), "{name}");
         assert_eq!(w.root_hash_with_rows(D, &[], &[]), w.root_hash(D), "{name}");
     }
+    assert!(moved.is_empty(), "moved: {moved:#?}");
 }
 
 /// Rough cost of the root from scratch (11 item 15, "measured, not gated"), for deciding on 6.4's leaf cache. Run with

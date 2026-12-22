@@ -694,6 +694,7 @@ impl World {
             b.extend_from_slice(&v.to_le_bytes());
         }
         b.push(u8::from(self.blob_shapes));
+        b.push(self.player_kind as u8);
         b
     }
 

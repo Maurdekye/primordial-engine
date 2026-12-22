@@ -197,8 +197,9 @@ fn a_session_s_frame_0_root_is_the_same_on_every_machine() {
     // (logic.md 7.4), empty here; and again when the pit gained its `World settings` root with the `Access` row (pit
     // version 2, 11-30; regenerated on Windows only, not re-run under WSL); and again when the tables node gained the
     // cycle pins (logic.md 3.5, table 11), empty here; and again when the engine registry gained `Sound` (3.2, id 17);
-    // and again when the `Access` row became reach, joinable, browsable and private (Q6, the user's 12-16 rulings).
-    assert_eq!(r.to_string(), "b1e10b297a0b7d90c1d3da2a5eb8e22884946c15b6d86eed91b2cd3d749c92b1");
+    // and again when the `Access` row became reach, joinable, browsable and private (Q6, the user's 12-16 rulings);
+    // and again when the config gained item 9, the player kind (6.6).
+    assert_eq!(r.to_string(), "7e6d94055ad577b89bc5ff880f936c9a3889bc5d6c8b4c5641ef4d1e1fdd99fc");
     let w = m1_session(&session, BlobStore::default()).expect("a session");
     assert_eq!((w.line(), w.m1_marker()), (session.line, Some(m1_line())));
     assert_eq!(

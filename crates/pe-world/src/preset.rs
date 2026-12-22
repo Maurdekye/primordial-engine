@@ -883,7 +883,10 @@ impl World {
                 Some(_) => w.insert(id, Transform { pos: HAND_OFFSETS[side], ..Transform::IDENTITY })?,
                 None => w.insert(id, Transform::at(at))?,
             }
-            w.insert(id, Hand { owner: member, side: side as u32, ..Hand::default() })?;
+            // Its player's strength, by the world's kind of player (6.6, config item 9). A member that comes back keeps
+            // the hands it had; the kind can't have changed.
+            let strength = w.player_kind.strength();
+            w.insert(id, Hand { owner: member, side: side as u32, strength, ..Hand::default() })?;
             w.insert(id, SimSize { metres: 1.0 })?;
         }
         w.set_member(member, returning.unwrap_or(perms));

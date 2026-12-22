@@ -43,7 +43,7 @@ pub use components::BlobRef;
 pub use input::{HandPose, Input, InputSettings, input_phase};
 pub use leave::LeaveReport;
 pub use pe_seams::Version;
-pub use player::{BodyHandPose, MoveSample, PlayerRow};
+pub use player::{BodyHandPose, MoveSample, PlayerKind, PlayerRow};
 pub use putback::{PutBack, Read};
 pub use read::{ObjectInfo, Value, WorldSnapshot};
 pub use replica::{GRAVITY, Settings};

@@ -192,6 +192,7 @@ struct Config {
     origin: Pos,
     input_settings: InputSettings,
     blob_shapes: bool,
+    player_kind: crate::player::PlayerKind,
 }
 
 /// Decodes 6.6's config bytes exactly: every item present, nothing after the last, and each value one the world's own
@@ -232,6 +233,8 @@ fn decode_config(bytes: &[u8]) -> Option<Config> {
         1 => true,
         _ => return None,
     };
+    // Config item 9: a kind this build knows, the same way.
+    let player_kind = crate::player::PlayerKind::from_u8(r.u8()?)?;
     r.end()?;
     Some(Config {
         seed,
@@ -244,6 +247,7 @@ fn decode_config(bytes: &[u8]) -> Option<Config> {
         origin,
         input_settings,
         blob_shapes,
+        player_kind,
     })
 }
 
@@ -440,6 +444,7 @@ impl World {
             w.origin = c.origin;
             w.input_settings = c.input_settings;
             w.blob_shapes = c.blob_shapes;
+            w.player_kind = c.player_kind;
         }
         if let Some(img) = &import.physics {
             if physics_leaf.is_some_and(|p| p != img.global) {
@@ -882,17 +887,35 @@ mod tests {
         assert!(import_stone(full));
     }
 
-    /// Config item 8 (6.6): the last byte is 0 or 1; any other value, a missing byte or one after it is refused.
+    /// Config item 8 (6.6): the byte before the last is 0 or 1; any other value is refused.
     #[test]
     fn the_blob_shapes_byte_decodes_exactly() {
         let mut w = World::new(3, BlobStore::default());
         let off = w.config_bytes();
-        assert_eq!(off.last(), Some(&0));
+        let at = off.len() - 2;
+        assert_eq!(off[at], 0);
         assert!(!decode_config(&off).unwrap().blob_shapes);
         w.set_blob_shapes(true);
         let on = w.config_bytes();
-        assert_eq!(on.len(), off.len());
+        assert_eq!((on.len(), on[at]), (off.len(), 1));
         assert!(decode_config(&on).unwrap().blob_shapes);
+        let mut bad = on.clone();
+        bad[at] = 2;
+        assert!(decode_config(&bad).is_none());
+    }
+
+    /// Config item 9 (6.6): the last byte is a player kind; any other value, a missing byte or one after it is refused.
+    #[test]
+    fn the_player_kind_byte_decodes_exactly() {
+        use crate::player::PlayerKind;
+        let mut w = World::new(3, BlobStore::default());
+        let walked = w.config_bytes();
+        assert_eq!(walked.last(), Some(&0), "walked by default");
+        assert_eq!(decode_config(&walked).unwrap().player_kind, PlayerKind::Walked);
+        w.set_player_kind(PlayerKind::Physical);
+        let on = w.config_bytes();
+        assert_eq!((on.len(), on.last()), (walked.len(), Some(&1)));
+        assert_eq!(decode_config(&on).unwrap().player_kind, PlayerKind::Physical);
         let mut bad = on.clone();
         *bad.last_mut().unwrap() = 2;
         assert!(decode_config(&bad).is_none());

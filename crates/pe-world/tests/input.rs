@@ -503,6 +503,27 @@ fn an_admitted_hand_has_the_default_strength_and_its_inputs_keep_it() {
     assert_ne!(w.root(), before, "the strength is in the hand's leaf");
 }
 
+/// In a world of physics-based players (6.6, config item 9) a member's hands are made with that kind's strength, and
+/// the kind is in the root by itself.
+#[test]
+fn a_physical_player_s_hands_are_made_stronger() {
+    use pe_world::PlayerKind;
+    let keys = TestKeys::new(1, 3);
+    let world = |kind| {
+        let mut w = World::new(1, BlobStore::default());
+        w.set_player_kind(kind);
+        w
+    };
+    let (walked, mut w) = (world(PlayerKind::Walked), world(PlayerKind::Physical));
+    assert_ne!(w.root(), walked.root());
+    assert_ne!(w.root_hash(pe_seams::DomainId(0)), walked.root_hash(pe_seams::DomainId(0)));
+    let hands = w.admit(pe_world::preset::m1_line(), keys.key(0), perm::EDIT, Frame(0), Pos::ORIGIN).unwrap();
+    for h in hands {
+        let strength = w.store().get::<Hand>(h).map(|r| r.strength);
+        assert_eq!(strength, Some(pe_world::components::PHYSICAL_STRENGTH));
+    }
+}
+
 /// pe-app's pick (app.md 3.1 step 2; @coordinator-opus's ruling on the defaults, after @fable-reviewer): grabbable
 /// balls around the origin, by id, with the distance from the origin to each surface.
 const NEAR: u128 = 20; // 0.07

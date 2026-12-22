@@ -21,6 +21,8 @@ pub struct Settings {
     /// Whether meshes and hulls, the shapes built from simulation blobs (3.2), are built (6.6, config item 8). Off,
     /// a mesh or hull shape is unbuildable.
     pub blob_shapes: bool,
+    /// Which kind of body players have (6.6, config item 9).
+    pub player_kind: crate::player::PlayerKind,
 }
 
 /// The default gravity: 9.81 m/s² down the world's y axis.
@@ -197,7 +199,13 @@ impl World {
     }
 
     pub fn settings(&self) -> Settings {
-        Settings { rate: self.rate, gravity: self.gravity, origin: self.origin, blob_shapes: self.blob_shapes }
+        Settings {
+            rate: self.rate,
+            gravity: self.gravity,
+            origin: self.origin,
+            blob_shapes: self.blob_shapes,
+            player_kind: self.player_kind,
+        }
     }
 
     /// Turns the building of meshes and hulls on or off (6.6, config item 8). A trusted call for genesis, like
@@ -206,6 +214,13 @@ impl World {
     /// handled as its own local reason; and the join transfer within the join limits.
     pub fn set_blob_shapes(&mut self, on: bool) {
         self.blob_shapes = on;
+    }
+
+    /// Which kind of body players have (6.6, config item 9). A trusted call for genesis, like `set_blob_shapes`: no
+    /// edit, input or governance op writes it. Called before the world's first member: a hand takes its strength from
+    /// the kind when it is made, and keeps it.
+    pub fn set_player_kind(&mut self, kind: crate::player::PlayerKind) {
+        self.player_kind = kind;
     }
 
     pub fn set_gravity(&mut self, gravity: [f32; 3]) {
@@ -272,6 +287,7 @@ impl World {
             Some(line) => h.write_u8(1).write_hash(&line.0),
         };
         h.write_u8(u8::from(self.blob_shapes));
+        h.write_u8(self.player_kind as u8);
         // Slice D's tables (7.9): which assets registered which components, and the modules rows. Appended only when
         // a script exists, so a world without scripts keeps the root it had.
         if !self.modules.is_empty() || !self.pending.is_empty() || !self.script_ids.is_empty() {

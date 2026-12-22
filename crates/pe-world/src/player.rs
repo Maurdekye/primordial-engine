@@ -37,6 +37,37 @@ pub const MAX_HEAD_OFFSET: f32 = 50.0;
 /// (@chunks-reviewer; [I], @vdw-physics's numbers win).
 pub const MAX_MOVED: f64 = 0.5;
 
+/// Which kind of body a world's players have (6.6, config item 9): one for the whole world, set when it's founded, so
+/// every machine in it runs the same one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PlayerKind {
+    /// Walked over the world by the mover, as an infinitely heavy body: nothing pushes it.
+    #[default]
+    Walked = 0,
+    /// A dynamic body that stands, walks and holds by forces, so what it pushes pushes back.
+    Physical = 1,
+}
+
+impl PlayerKind {
+    /// The kind a config byte names, if this build knows it.
+    pub fn from_u8(v: u8) -> Option<PlayerKind> {
+        match v {
+            0 => Some(PlayerKind::Walked),
+            1 => Some(PlayerKind::Physical),
+            _ => None,
+        }
+    }
+
+    /// The strength a hand of such a player is made with, N (8.1).
+    pub fn strength(self) -> f32 {
+        match self {
+            PlayerKind::Walked => crate::components::DEFAULT_STRENGTH,
+            PlayerKind::Physical => crate::components::PHYSICAL_STRENGTH,
+        }
+    }
+}
+
 /// One locomotion sample (pe-seams' `MoveInput`, quantised): what the step reads for one frame.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct MoveSample {

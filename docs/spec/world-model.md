@@ -1722,10 +1722,15 @@ bytes. `H(ctx ‖ …)` and the integer conventions are 6.2's; `lp(b)` is a `u64
      exactly, like every item: config bytes without it are refused, with no default. When world saves exist,
      "absent means off" is the intended default for a save from before it. **Open point:** before saves exist,
      decide whether the byte stays as a world's real choice or goes once meshes are always on; an item, once
-     appended, stays for good.
+     appended, stays for good;
+  9. the **player kind**: a byte, 0 a walked player (the default) or 1 a physics-based one, a dynamic
+     body that stands, walks and holds by forces; anything else is refused. Set when the world is founded, before its first
+     member (`World::set_player_kind`, a trusted genesis call), and never by an edit. It decides the strength a hand is
+     made with (8.1: 110 N walked, 1,500 N physics-based), and pe-replica will build the player's body by it. No preset
+     sets it yet.
 
   A new setting is appended, never inserted, and that is a world-format version change. The agent-powers slice
-  (8.1) appends, after item 8, `max_claims` (without and with the right), `max_chunkloaders`, `max_push_dv` and
+  (8.1) appends, after item 9, `max_claims` (without and with the right), `max_chunkloaders`, `max_push_dv` and
   `max_push_speed`, in that order; its per-member override row extends the governance value, also a format change.
 - **The config record** (S2 v1.3's `LeafKey::Config`, @engine-architect): the config bytes, with the
   proof `[Node::World]`; it checks as `H("pe.config" ‖ bytes) == World.config`. Import decodes it exactly (every
@@ -1737,10 +1742,10 @@ bytes. `H(ctx ‖ …)` and the integer conventions are 6.2's; `lp(b)` is a `u64
   after @design-reviewer's Medium on ce6b13f0 and @fable-reviewer). Every setting that changes what a
   simulation computes is in the config record, under the root, and the replica reads it from the world it holds.
   It keeps no copy taken at construction. Today that means the rate, gravity, the physics origin, the blob-shapes
-  setting (item 8) and 8.1's input settings (the push and speed limits among them); physics settings that a world
+  setting (item 8), the player kind (item 9) and 8.1's input settings (the push and speed limits among them); physics settings that a world
   may choose (CCD switches, solver settings) join the config the same way, appended, while those fixed by the
   engine build are not world state. **In M1 a world chooses none beyond the rate, gravity, the origin and the
-  blob-shapes setting, off except in homes (item 8)** (@vdw-physics). The Box3D
+  blob-shapes setting, off except in homes (item 8)** (@vdw-physics); the player kind (item 9) came after. The Box3D
   solver constants, CCD, sleep and contact recycling are fixed by the build (`PhysicsConfig::engine()`); sub-steps
   follow from the rate (ceil(240 / hz)); worker count, capacity and event thresholds don't change results (worker
   count [V]: pe-physics tests/api.rs runs `with_workers(2)`, `(3)` and a worker sweep against one result, and
@@ -2774,7 +2779,9 @@ then grabs, releases, pushes and every other entry, in agreed order (the full ru
     wall goes through at 1 m/s [V @vdw-physics, pe-replica `measure_push_through_at_the_grip_s_strength`], accepted
     for now (a stop at fixed surfaces, which held it to 2-5 mm, waits on a backlogged item):
     - **`Hand.strength`**, in newtons, is the player's strength: M1's stand-in for the character controller's, where
-      it moves later. World logic writes it at admission, 110 N, the user's value (confirmed): a default player moves about 0.5-1 kg with no lag, and 110 N holds 1 kg tight up to a
+      it moves later. World logic writes it at admission, by the world's player kind (6.6, item 9): 1,500 N for a
+      physics-based player (enough for one hand to hold its own weight; a first value, to feel), and 110 N for a walked
+      one, the user's value (confirmed): a default player moves about 0.5-1 kg with no lag, and 110 N holds 1 kg tight up to a
       100 m/s² flick. No input writes it, and no edit (a `Hand` row is not editable,
       7.6); it is in the hand's leaf, and an import carries it. Both hands of a member have the same. A row from a
       build before it reads its former padding as 0 N, a hand that holds nothing up; builds of different layouts

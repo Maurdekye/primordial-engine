@@ -484,7 +484,7 @@ pub struct Hand {
     pub side: u32,
     pub grip: f32,
     /// The most force, in newtons, the hand's hold applies to what it holds (8.1): its player's strength. Set by world
-    /// logic at admission ([`DEFAULT_STRENGTH`]); not an input. Its later home is the character controller.
+    /// logic at admission ([`crate::PlayerKind::strength`]); not an input. Its later home is the character controller.
     pub strength: f32,
     pub engaged: u8,
     pub has_prev: u8,
@@ -498,6 +498,11 @@ pub struct Hand {
 /// 2026-11-19 ("~.5-1kg probably": a default player moves about 0.5-1 kg with no lag). 110 N holds 1 kg
 /// tight up to a 100 m/s^2 flick against gravity; the user is still choosing between 110 and 60 N.
 pub const DEFAULT_STRENGTH: f32 = 110.0;
+
+/// The strength of a physics-based player's hand, N ([`crate::PlayerKind::Physical`]): enough for one hand to hold the
+/// player's own weight, 75 kg at 15 m/s² (the user's answer of 2026-12-21, "3c": one bigger strength for everything).
+/// The first value to feel (@coordinator-opus), this one constant.
+pub const PHYSICAL_STRENGTH: f32 = 1500.0;
 
 impl Default for Hand {
     /// A hand of [`DEFAULT_STRENGTH`], every other field zero. `Zeroable::zeroed` gives a strength of 0 instead, a hand

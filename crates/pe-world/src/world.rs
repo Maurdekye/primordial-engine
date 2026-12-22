@@ -158,6 +158,8 @@ pub struct World {
     /// Whether shapes built from simulation blobs, meshes and hulls (3.2), are built at all (6.6, config item 8):
     /// set when the world is founded, off by default. Off, a mesh or hull shape is unbuildable, as before blobs.
     pub(crate) blob_shapes: bool,
+    /// Which kind of body players have (6.6, config item 9): set when the world is founded, walked by default.
+    pub(crate) player_kind: crate::player::PlayerKind,
     /// The domain's `physics_global` record, from the last `write_physics` (replica.md 3.4).
     pub(crate) physics_global: Hash,
     /// The input tables (8.1): cooldowns, pending hand packs, push windows.
@@ -214,6 +216,7 @@ impl World {
             gravity: crate::replica::GRAVITY,
             origin: Pos::ORIGIN,
             blob_shapes: false,
+            player_kind: crate::player::PlayerKind::Walked,
             physics_global: Hash::ZERO,
             inputs: Arc::new(InputTables::default()),
             input_settings: InputSettings::default(),
