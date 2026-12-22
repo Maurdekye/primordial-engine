@@ -53,6 +53,9 @@ pub const FROM: &str = "home.from";
 pub const SETTINGS: &str = "domain.toml";
 /// How many older saves are kept beside the current one.
 pub const KEEP: usize = 5;
+/// How far a file's time must be from the clock before a read can be kept by it: two saves within one tick of the file
+/// clock leave the same time (15.6 ms on Windows). Under the page's refresh, so a save costs it one more read at most.
+const TICK: std::time::Duration = std::time::Duration::from_millis(100);
 /// The save a home session opened from, written once when it starts and never rotated, so a session's changes can
 /// at worst lose that session, never the home (@shader-reviewer's M1): the rotation covers only minutes of changes.
 pub const OPENED: &str = "home.bin.opened";
@@ -570,11 +573,19 @@ impl Store {
 
     /// The saved home without writing anything (the page's read; @shader-reviewer's M2): what
     /// [`Store::pick`] picks, else an empty home. With the file's modification time ([`Store::modified`]), so a caller
-    /// can keep it until the file changes (`None` with no file).
+    /// can keep it until the file changes: `None` with no file, and within `TICK` of the time itself, when another save
+    /// could still leave the same time behind; the caller then reads it again.
     /// An error when the file is there but can't be read (another program holds it): what the home holds isn't known; and
     /// when another build saved it that this one can't read ([`Refused`]).
-    pub fn peek(&self) -> io::Result<(Option<std::time::SystemTime>, Content)> {
+    pub fn peek(&self) -> io::Result<(Option<SystemTime>, Content)> {
+        self.peek_at(SystemTime::now)
+    }
+
+    /// [`Store::peek`] with the clock given, asked after the file's time is read and before its bytes are.
+    fn peek_at(&self, now: impl FnOnce() -> SystemTime) -> io::Result<(Option<SystemTime>, Content)> {
         let mtime = self.modified();
+        let now = now();
+        let mtime = mtime.filter(|&m| now.duration_since(m).unwrap_or_else(|e| e.duration()) >= TICK);
         let mut c = match self.pick()? {
             Pick::Current(c) | Pick::Older { content: c, .. } | Pick::Before { content: c, .. } => c,
             Pick::New | Pick::Over(_) => Content::default(),
@@ -905,6 +916,21 @@ mod tests {
         let d = std::env::temp_dir().join(format!("pe-home-{name}-{}-{}", std::process::id(), unix_s()));
         let _ = fs::remove_dir_all(&d);
         d
+    }
+
+    /// Two saves within one tick of the file clock leave one time, so [`Store::peek`] gives a time to keep its read by
+    /// only once the clock is well past it (or well before it: a clock set back). Red with the time always given.
+    #[test]
+    fn a_home_saved_just_now_is_read_again() {
+        let dir = temp("tick");
+        let store = Store::at(dir.clone());
+        store.save(&pe_world::preset::home::starter()).unwrap();
+        let at = store.modified().expect("the file's time");
+        let ms = std::time::Duration::from_millis;
+        let kept_by = |now: SystemTime| store.peek_at(|| now).unwrap().0;
+        assert_eq!([at, at + ms(16), at - ms(16)].map(kept_by), [None; 3], "another save could have this time too");
+        assert_eq!([at + ms(200), at - ms(200)].map(kept_by), [Some(at); 2], "no later save can");
+        let _ = fs::remove_dir_all(dir);
     }
 
     /// (Q6) The saver writes the world's browsable back to `domain.toml` only once the carry-over has ended, then on
