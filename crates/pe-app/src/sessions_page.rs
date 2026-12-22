@@ -1,4 +1,4 @@
-//! The Gnomon's Sessions page (M2 F2, app.md 4.4): this domain and who may join it, the players you've been with
+//! The Domains atlas (app.md 4.4): this domain and who may join it, the players you've been with
 //! (wherever each is now, [`crate::recent`]), Favourites and the LAN's domains with their live status, and Join by
 //! address from what is typed on the window's keyboard or pasted (the user removed the keypad, 2026-11-29: "we will
 //! build an in game keyboard eventually"; VR has only Paste until then). Drawn by pe-render's `page_list` (a
@@ -16,10 +16,10 @@
 //!   (`Want::Connect`). It asks nothing first, since nothing is left. It is off while a swap runs, and once the
 //!   player is in [`crate::session::MAX_DOMAINS`] domains.
 //! - **Connected** (B7): while the player is connected to domains besides the present one, a section after "This
-//!   domain" lists each, with Travel (`Want::Travel`, once its world is in) and Disconnect, which asks first
-//!   (`Want::Disconnect`).
+//!   domain" lists each, with Enter (`Want::Enter`: one still coming in is entered once it is ready, and offers Stay
+//!   here until then) and Disconnect, which asks first (`Want::Disconnect`).
 //! - **Domains you're in already** (B7, by the line their card names, `StatusCard::line`): a row for the present domain
-//!   says "You're here" and offers nothing; a row for a connected one offers Travel there in place of Join, and no
+//!   says "You're here" and offers nothing; a row for a connected one offers Enter there in place of Join, and no
 //!   Connect.
 //! - **A favourite whose key changed** shows it, and its Join reads "Join anyway": the second press takes the new key
 //!   and joins.
@@ -33,11 +33,12 @@ use std::sync::{Arc, Mutex};
 
 use pe_render::gnomon::{PageHit, PageView};
 use pe_render::menu::{Button, Typed};
-use pe_render::page_list::{Field, ListPage, ListSpec, Row, Section};
+use pe_render::page_list::{DomainMarks, Field, ListPage, ListSpec, Row, Section};
 use pe_seams::MemberKey;
 use pe_world::components::Reach;
 
 use crate::browse::{Listing, Row as Domain};
+use crate::shipped::Shipped;
 
 /// The page's first id.
 pub const BASE: u32 = 0x2_0000;
@@ -58,31 +59,44 @@ const FIELD: u32 = BASE + 14;
 const CONNECT_TYPED: u32 = BASE + 15;
 /// (Q6) Browse the typed address without joining it.
 const BROWSE_TYPED: u32 = BASE + 16;
-const FAV_JOIN: u32 = BASE + 0x100;
-const FAV_FORGET: u32 = BASE + 0x200;
-const LAN_JOIN: u32 = BASE + 0x300;
-const LAN_SAVE: u32 = BASE + 0x400;
-const REC_JOIN: u32 = BASE + 0x500;
-const REC_SAVE: u32 = BASE + 0x600;
-const FAV_CONNECT: u32 = BASE + 0x700;
-const LAN_CONNECT: u32 = BASE + 0x800;
-const REC_CONNECT: u32 = BASE + 0x900;
+const LIST: u32 = BASE + 21;
+pub(crate) const FIND: u32 = BASE + 23;
+pub(crate) const ACCESS: u32 = BASE + 24;
+
+const PREVIOUS: u32 = BASE + 25;
+const NEXT: u32 = BASE + 26;
+
+pub(crate) fn navigation(id: u32) -> bool {
+    matches!(id, LIST | FIND | ACCESS | PREVIOUS | NEXT | SAVED_HOME) || (SELECT..OPEN).contains(&id)
+}
+
+const FAV_JOIN: u32 = BASE + SLOTS;
+const FAV_FORGET: u32 = BASE + 2 * SLOTS;
+const LAN_JOIN: u32 = BASE + 3 * SLOTS;
+const LAN_SAVE: u32 = BASE + 4 * SLOTS;
+const REC_JOIN: u32 = BASE + 5 * SLOTS;
+const REC_SAVE: u32 = BASE + 6 * SLOTS;
+const FAV_CONNECT: u32 = BASE + 7 * SLOTS;
+const LAN_CONNECT: u32 = BASE + 8 * SLOTS;
+const REC_CONNECT: u32 = BASE + 9 * SLOTS;
 /// A connected domain's Disconnect, by its slot.
-const DISCONNECT: u32 = BASE + 0xa00;
-/// A connected domain's Travel, by its slot (in its row, or in a row for the same domain).
-const TRAVEL: u32 = BASE + 0xb00;
+const DISCONNECT: u32 = BASE + 10 * SLOTS;
+/// A connected domain's Enter or Stay here, by its slot (in its row, or in a row for the same domain).
+const ENTER: u32 = BASE + 11 * SLOTS;
 /// (Q6) Browse a row's domain without joining it, by its slot.
-const FAV_BROWSE: u32 = BASE + 0xc00;
-const LAN_BROWSE: u32 = BASE + 0xd00;
-const REC_BROWSE: u32 = BASE + 0xe00;
-/// (The Private item) The Private switch, an invited key's Remove (by its place in the list, at most
-/// `pe_world::components::MAX_INVITED`), and a recent player's Invite or Remove.
+const FAV_BROWSE: u32 = BASE + 12 * SLOTS;
+const LAN_BROWSE: u32 = BASE + 13 * SLOTS;
+const REC_BROWSE: u32 = BASE + 14 * SLOTS;
+/// The Private switch, an invited key's Remove by slot, and a recent player's Invite or Remove.
 const PRIVATE: u32 = BASE + 17;
-const INV_REMOVE: u32 = BASE + 0xf00;
-const REC_INVITE: u32 = BASE + 0x1000;
-const LAST: u32 = BASE + 0x1100;
-/// The rows each list shows at most.
-pub const MAX_ROWS: usize = 6;
+const INV_REMOVE: u32 = BASE + 15 * SLOTS;
+const REC_INVITE: u32 = BASE + 16 * SLOTS;
+const SELECT: u32 = BASE + 17 * SLOTS;
+const SAVED_HOME: u32 = BASE + 27;
+const ENTER_HOME: u32 = BASE + 28;
+const OPEN: u32 = SELECT + SLOTS;
+const LAST: u32 = OPEN + Shipped::ALL.len() as u32;
+const _: () = assert!(LAST < crate::people_page::BASE);
 /// (Q6) What the Browsable switch does, under it (the coordinator's words for the user's 12-16 ruling).
 pub const BROWSABLE_SAYS: &str = "Lets players who could join copy unprotected objects without joining.";
 /// What the Browsable switch says in the home, which is the player's inventory (the coordinator, after
@@ -105,7 +119,7 @@ pub const ANSWERS_SAYS: &str =
 const LINE_CHARS: usize = 100;
 
 /// `text` in lines of at most `max` characters, broken between words (a longer word gets a line of its own).
-fn wrapped(text: &str, max: usize) -> Vec<String> {
+pub(crate) fn wrapped(text: &str, max: usize) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
     for word in text.split_whitespace() {
         match lines.last_mut() {
@@ -133,7 +147,14 @@ fn ago(now: u64, then: u64) -> String {
 }
 
 /// The slots a page hands out before it starts over (each list's ids span this many).
-const SLOTS: u32 = 0x100;
+const SLOTS: u32 = 0x400;
+const MAX_CATALOGUE: usize = crate::session::MAX_DOMAINS
+    + Shipped::ALL.len()
+    + pe_world::components::MAX_INVITED
+    + crate::recent::MAX_RECENT
+    + crate::browse::MAX_FAVOURITES
+    + crate::browse::MAX_LAN;
+const _: () = assert!(MAX_CATALOGUE < SLOTS as usize);
 /// The longest address typed or pasted.
 pub const MAX_TYPED: usize = 64;
 
@@ -146,6 +167,12 @@ pub struct Ctx<'a> {
     pub access_status: crate::address::AccessStatus,
     /// This session is the player's home (the Browsable row says it is their inventory).
     pub home: bool,
+    /// The temporary courtyard of a safe-mode run, where entering home would just start it over.
+    pub in_safe: bool,
+    /// The home's own network level, which it opens at next time; another admin's change here doesn't move it.
+    pub own_reach: Option<Reach>,
+    pub label: &'a str,
+    pub shipped: Option<Shipped>,
     /// A swap under way (no joins then), and the last failure.
     pub busy: bool,
     pub failure: Option<String>,
@@ -164,6 +191,8 @@ pub struct Ctx<'a> {
     pub behind_s: Option<u32>,
     /// (B7) The present domain's line, which a row's card may name.
     pub here_line: Option<[u8; 32]>,
+    /// How far the present domain's tower game is, on the machine that opened it (crate::session::View::install).
+    pub install: Option<crate::tower::Install>,
     /// (Q6) Whether this machine answers browse requests (crate::serve::answers), and the newest copies taken from it
     /// with how many lines its log holds.
     pub answers: bool,
@@ -192,8 +221,14 @@ pub enum Action {
     Connect(crate::address::Target, Option<MemberKey>),
     /// (B7) Leave the connected domain with this id.
     Disconnect(u32),
-    /// (B7) Be present in the connected domain with this id.
-    Travel(u32),
+    /// (B7, E2) Be present in the connected domain with this id, once it is ready.
+    Enter(u32),
+    /// Reopen the saved home using the same route as Inventory.
+    EnterHome,
+    /// Leave this domain for a world that comes with the game.
+    Open(Shipped),
+    /// (E2) Call off the Enter that waits for its domain.
+    StayHere,
     /// (Q6) Browse the domain at this address without joining it: its card is asked first, and its key must be this
     /// one if one is known; the name is what the page called it.
     Browse(crate::address::Target, Option<MemberKey>, String),
@@ -219,8 +254,21 @@ pub enum Action {
     Paste,
 }
 
+/// One model for the atlas and its two utility pages. Find keeps its own address
+/// field and contacts. Those rows name people and endpoints, not unique domains.
+struct Catalogue {
+    domains: Section,
+    access: Section,
+    find: ListSpec,
+}
+
 /// The page (module doc).
 pub struct SessionsPage {
+    pane: u32,
+    can_enter_home: bool,
+    local_starter: Option<Shipped>,
+    pub(crate) directory: Vec<Button>,
+    pub(crate) pager: crate::menu::Pager,
     shared: Arc<Mutex<ListPage>>,
     typed: String,
     /// The address box has the keyboard (the window's).
@@ -231,8 +279,8 @@ pub struct SessionsPage {
     /// The rows as last shown, each with its slot, so a press names what the player saw.
     favourites: Vec<(u32, Domain)>,
     recent: Vec<(u32, Domain)>,
-    /// (The Private item) The invited keys the page last showed, by place (an invited row's Remove).
-    invited: Vec<MemberKey>,
+    /// Stable slot for each invited key, including on subsequent pages.
+    invited: Vec<(u32, MemberKey)>,
     lan: Vec<(u32, Domain)>,
     /// (B7) The connected domains as last shown, each with its slot.
     connected: Vec<(u32, crate::session::Connected)>,
@@ -258,6 +306,11 @@ impl PageView for Shared {
 impl Default for SessionsPage {
     fn default() -> Self {
         SessionsPage {
+            pane: LIST,
+            can_enter_home: false,
+            local_starter: None,
+            directory: Vec::new(),
+            pager: Default::default(),
             shared: Arc::new(Mutex::new(ListPage::new(ListSpec::default(), 1.0))),
             typed: String::new(),
             focused: false,
@@ -320,6 +373,10 @@ pub fn player_detail(d: &Domain) -> String {
     if d.at.is_none() || d.label.is_empty() {
         return d.not_joinable.clone().unwrap_or_else(|| crate::browse::NOT_ANSWERING.into());
     }
+    // Its card doesn't say where the player is, and nobody may join it: the row offers Browse alone.
+    if d.browse_only() {
+        return format!("{} can be browsed, not joined", d.label);
+    }
     let mut parts = vec![format!("in {}", d.label)];
     if let Some((n, max)) = d.players {
         parts.push(if max > 0 { format!("{n} of {max} players") } else { format!("{n} players") });
@@ -337,19 +394,33 @@ pub fn player_detail(d: &Domain) -> String {
 impl SessionsPage {
     /// The page for the Gnomon, which applies the rig scale when it places the overlay.
     pub fn view(&mut self, ctx: &Ctx) -> Box<dyn PageView> {
-        let spec = self.spec(ctx);
+        let spec = self.visible(ctx);
         self.shared.lock().unwrap_or_else(|e| e.into_inner()).set(spec);
         Box::new(Shared(self.shared.clone()))
     }
 
+    /// Exercise the columns for facts that have no live source yet, only in the eye-view fixture.
+    #[cfg(all(test, debug_assertions))]
+    pub fn sample_columns(&mut self, ctx: &Ctx) -> ListPage {
+        let mut spec = self.spec(ctx);
+        spec.sections.truncate(1);
+        spec.field = None;
+        let rows = &mut spec.sections[0].rows;
+        rows.retain(|r| r.text == "Water Court" || r.text == "My Domain");
+        let away = rows.iter_mut().find(|row| row.text == "Water Court").unwrap();
+        away.marks =
+            Some(DomainMarks { saved: Some(true), joined: Some(true), read_only: Some(true), friend_open: Some(true) });
+        rows.push(Row {
+            text: "Observatory".into(),
+            marks: Some(DomainMarks { friend_open: Some(true), ..Default::default() }),
+            buttons: vec![Button::new(0, "Join")],
+            ..Default::default()
+        });
+        ListPage::new(spec, 1.0)
+    }
+
     /// The slot of a domain in a list (`fav` or `lan`), the same for its whole life on the page.
     fn slot(&mut self, list: &str, address: &str) -> u32 {
-        let next = self.slots.len() as u32;
-        if next >= SLOTS {
-            // A page open for very long: start over (a press of an old slot then finds nothing).
-            self.slots.clear();
-            self.confirm = None;
-        }
         let next = self.slots.len() as u32;
         *self.slots.entry(format!("{list} {address}")).or_insert(next)
     }
@@ -377,32 +448,167 @@ impl SessionsPage {
         Button { id, label: "Connect".into(), enabled: joinable && ctx.connect_room && !ctx.busy }
     }
 
+    /// (B7, E2) A connected domain's Enter, off during a swap; Stay here while it waits for the domain to be ready.
+    fn enter_button(slot: u32, c: &crate::session::Connected, ctx: &Ctx) -> Button {
+        let label = if c.entering { "Stay here" } else { "Enter" };
+        Button { id: ENTER + slot, label: label.into(), enabled: !ctx.busy }
+    }
+
     /// (B7) A row's Join and Connect, or, for a domain the player is in already (the line its card names), what
-    /// stands in for them: "You're here" for the present one; Travel (its connected row's) and "Connected" for a
+    /// stands in for them: "You're here" for the present one; Enter (its connected row's) and "Connected" for a
     /// connected one.
     fn join_buttons(&self, d: &Domain, join: Button, connect: Button, ctx: &Ctx) -> [Button; 2] {
         let off = |id: u32, label: &str| Button { id, label: label.into(), enabled: false };
         match d.line {
             Some(l) if ctx.here_line == Some(l) => [off(join.id, "You're here"), off(connect.id, "Connect")],
             Some(l) => match self.connected.iter().find(|(_, c)| c.line.is_some_and(|x| x.0.0 == l)) {
-                Some((i, c)) => {
-                    let travel = Button { id: TRAVEL + i, label: "Travel".into(), enabled: c.ready && !ctx.busy };
-                    [travel, off(connect.id, "Connected")]
-                }
+                Some((i, c)) => [Self::enter_button(*i, c, ctx), off(connect.id, "Connected")],
                 None => [join, connect],
             },
             None => [join, connect],
         }
     }
 
-    /// What the page shows now.
-    pub fn spec(&mut self, ctx: &Ctx) -> ListSpec {
+    /// The worlds that come with the game ([`crate::shipped`]), always there, each with Open, which asks first.
+    fn shipped_rows(&self, ctx: &Ctx) -> Vec<Row> {
+        let row = |(i, w): (usize, Shipped)| {
+            let id = OPEN + i as u32;
+            let asked = self.confirm.is_some_and(|(c, until)| c == id && ctx.now_unix <= until);
+            let label = if asked {
+                "Press again"
+            } else if ctx.shipped == Some(w) {
+                "Start over"
+            } else {
+                "Open"
+            };
+            Row {
+                text: w.name().into(),
+                detail: match (w, ctx.install.as_ref().and_then(crate::tower::Install::line)) {
+                    (Shipped::TowerGame, Some(line)) => line,
+                    _ => w.says().into(),
+                },
+                dim: false,
+                marks: Some(DomainMarks { saved: Some(false), joined: Some(false), ..Default::default() }),
+                buttons: vec![Button { id, label: label.into(), enabled: !ctx.busy }],
+            }
+        };
+        Shipped::ALL.into_iter().enumerate().map(row).collect()
+    }
+
+    pub(crate) fn scroll(&mut self, at: f64) {
+        self.confirm = None;
+        self.focused = false;
+        self.pager.scroll(at);
+    }
+
+    pub fn reset_pane(&mut self) {
+        self.pane = LIST;
+        self.pager = Default::default();
+        self.focused = false;
+        self.confirm = None;
+    }
+
+    // The list includes every domain once. Find and Access are tools for discovery and management.
+    fn visible(&mut self, ctx: &Ctx) -> ListSpec {
+        let Catalogue { domains, access, find: mut spec } = self.catalogue(ctx);
+        // The catalogue assigns connection IDs before selection. Follow the same key when rows reorder.
+        let mut keys = vec![LIST];
+        keys.extend(self.connected.iter().map(|(slot, _)| SELECT + *slot));
+        if !ctx.home && !self.connected.iter().any(|(_, c)| c.home) {
+            keys.push(SAVED_HOME);
+        }
+        keys.extend(
+            Shipped::ALL
+                .into_iter()
+                .filter(|w| Some(*w) != ctx.shipped)
+                .map(|w| SELECT + self.slot("shipped", w.key())),
+        );
+        if self.pane != FIND && self.pane != ACCESS && !keys.contains(&self.pane) {
+            self.reset_pane();
+        }
+        let tab = |id, label: &str| Button { id, label: label.into(), enabled: id != self.pane };
+        self.directory = domains
+            .rows
+            .iter()
+            .filter(|r| r.marks.is_some())
+            .zip(&keys)
+            .map(|(row, &id)| tab(id, &crate::player_name::dress(&row.text)))
+            .collect();
+        self.directory.push(tab(FIND, "Find"));
+        if ctx.access.is_some() || self.pane == ACCESS {
+            self.directory.push(tab(ACCESS, "Access"));
+        }
+        if self.pane != FIND {
+            spec.field = None;
+            if self.pane == ACCESS {
+                spec.sections = vec![access];
+            } else {
+                let mut selected = domains;
+                let mut iter = keys.into_iter();
+                let mut keep = false;
+                selected.rows.retain(|r| {
+                    if r.marks.is_some() {
+                        keep = iter.next() == Some(self.pane);
+                    }
+                    keep
+                });
+                spec.sections = vec![selected];
+            }
+        }
+        spec = crate::player_name::dress_list(spec);
+        spec.paged = self.pager.apply(&mut spec.sections, PREVIOUS, NEXT);
+        // Cancellation and recovery stay reachable even when a join started from Find.
+        if self.pane != LIST && (ctx.busy || ctx.failure.is_some()) {
+            let rows = ctx
+                .session_buttons
+                .chunks(3)
+                .map(|chunk| Row { buttons: chunk.to_vec(), ..Default::default() })
+                .collect();
+            spec.sections.insert(0, Section { rows, ..Default::default() });
+        }
+        spec
+    }
+
+    /// Build the complete list before choosing which pane to display.
+    #[cfg(test)]
+    fn spec(&mut self, ctx: &Ctx) -> ListSpec {
+        let Catalogue { domains, access, find: mut spec } = self.catalogue(ctx);
+        spec.sections.splice(0..0, [domains, access]);
+        crate::player_name::dress_list(spec)
+    }
+
+    fn catalogue(&mut self, ctx: &Ctx) -> Catalogue {
+        self.can_enter_home = !ctx.home && !ctx.in_safe && !ctx.busy && !ctx.connected.iter().any(|c| c.home);
+        if self.local_starter != ctx.shipped {
+            // Never carry an Open confirmation across a change to Start over, or vice versa.
+            self.local_starter = ctx.shipped;
+            if self.confirm.is_some_and(|(id, _)| (OPEN..LAST).contains(&id)) {
+                self.confirm = None;
+                self.message = None;
+            }
+        }
+        // Keep the old image while the worker draws. No hit or pending
+        // confirmation may carry across to a recycled slot.
+        if self.slots.len() + MAX_CATALOGUE > SLOTS as usize {
+            self.slots.clear();
+            if self.pane >= SELECT {
+                self.reset_pane();
+            }
+            self.confirm = None;
+            self.shared.lock().unwrap_or_else(|e| e.into_inner()).invalidate_hits();
+        }
         let now = ctx.now_unix;
         let mut sections = Vec::new();
         // This domain: its three access settings (the user's 12-16 ruling: "two separate toggles, "joinable" and
         // "browsable", and then a separate network access level"), and the plain page's buttons. Each row shows its
         // own last change's result (@design-reviewer's L1), else what it does.
         let mut here = Vec::new();
+        self.invited = ctx
+            .invited
+            .iter()
+            .take(pe_world::components::MAX_INVITED)
+            .map(|k| (self.slot("inv", &format!("{:?}", k.0)), *k))
+            .collect();
         if let Some(a) = ctx.access {
             let pick = |base: u32, now: u32, labels: [&str; 2]| -> Vec<Button> {
                 (0..2)
@@ -420,18 +626,31 @@ impl SessionsPage {
             here.push(Row {
                 text: format!("Joinable: {}", on_off(a.joinable)),
                 detail: said(&ctx.access_status.joinable, join_says),
+                marks: None,
                 dim: false,
                 buttons: pick(JOIN, u32::from(a.joinable), ["Off", "On"]),
             });
+            // While the home's own level differs (another admin changed it here), the row says so and the level here can
+            // be pressed too, to keep it as the home's own (@design-reviewer).
+            let own = ctx.own_reach.filter(|o| ctx.home && *o != a.reach);
+            let mut levels = pick(NET, u32::from(a.reach == Reach::Anyone), ["LAN and VPN", "Anyone"]);
+            if own.is_some() {
+                levels.iter_mut().for_each(|b| b.enabled = !ctx.busy);
+            }
             here.push(Row {
-                text: format!("Network: {}", a.reach.label()),
+                text: match own {
+                    Some(o) => format!("Network: {} now, {} next time", a.reach.label(), o.label()),
+                    None => format!("Network: {}", a.reach.label()),
+                },
                 detail: said(&ctx.access_status.reach, "How far joining and browsing reach"),
+                marks: None,
                 dim: false,
-                buttons: pick(NET, u32::from(a.reach == Reach::Anyone), ["LAN and VPN", "Anyone"]),
+                buttons: levels,
             });
             here.push(Row {
                 text: format!("Browsable: {}", on_off(a.browsable)),
                 detail: said(&ctx.access_status.browsable, if ctx.home { BROWSABLE_SAYS_HOME } else { BROWSABLE_SAYS }),
+                marks: None,
                 dim: false,
                 buttons: pick(BROWSE, u32::from(a.browsable), ["Off", "On"]),
             });
@@ -439,22 +658,31 @@ impl SessionsPage {
             here.push(Row {
                 text: format!("Private: {}", on_off(a.private)),
                 detail: said(&ctx.access_status.private, PRIVATE_SAYS),
+                marks: None,
                 dim: false,
                 buttons: pick(PRIVATE, u32::from(a.private), ["Off", "On"]),
             });
-            here.push(Row { text: PRIVATE_FIRST.into(), detail: String::new(), dim: true, buttons: Vec::new() });
-            for (i, k) in ctx.invited.iter().enumerate().take(pe_world::components::MAX_INVITED) {
+            here.push(Row {
+                text: PRIVATE_FIRST.into(),
+                detail: String::new(),
+                marks: None,
+                dim: true,
+                buttons: Vec::new(),
+            });
+            for (i, k) in &self.invited {
                 here.push(Row {
                     text: format!("Invited: {}", crate::leave::capitalized(crate::leave::player(*k))),
                     detail: String::new(),
+                    marks: None,
                     dim: !a.private,
-                    buttons: vec![Button { id: INV_REMOVE + i as u32, label: "Remove".into(), enabled: !ctx.busy }],
+                    buttons: vec![Button { id: INV_REMOVE + *i, label: "Remove".into(), enabled: !ctx.busy }],
                 });
             }
             // (Q6) This machine's own switch, and the copies taken from it (on this machine only).
             here.push(Row {
                 text: format!("This machine answers browsing: {}", on_off(ctx.answers)),
                 detail: ANSWERS_SAYS.into(),
+                marks: None,
                 dim: false,
                 // Its own buttons: a local setting, not an edit, so a swap under way doesn't disable it
                 // (@design-reviewer's Low: `pick` would).
@@ -475,6 +703,7 @@ impl SessionsPage {
                 here.push(Row {
                     text: "Copies taken from this machine: none".into(),
                     detail: String::new(),
+                    marks: None,
                     dim: true,
                     buttons: Vec::new(),
                 });
@@ -493,62 +722,128 @@ impl SessionsPage {
                         format!("{}{times}", s.name)
                     },
                     detail: format!("by {}, {}{more}", crate::leave::player(s.key), ago(now, s.last_unix_s)),
+                    marks: None,
                     dim: false,
                     buttons: Vec::new(),
                 });
             }
         }
-        // The plain page's buttons, three to a row so they never cover the text; its lines as the rows' text.
-        let chunks: Vec<&[Button]> = ctx.session_buttons.chunks(3).collect();
-        let rows = chunks.len().max(usize::from(!ctx.session_lines.is_empty()));
-        for i in 0..rows {
-            let text = if i == 0 {
-                ctx.session_lines.first().cloned().unwrap_or_else(|| "This session".into())
-            } else {
-                String::new()
-            };
-            let detail = if i == 0 {
-                with_behind(ctx.behind_s, ctx.session_lines.get(1..).map(|l| l.join(" · ")).unwrap_or_default())
-            } else {
-                String::new()
-            };
-            here.push(Row { text, detail, dim: false, buttons: chunks.get(i).map(|c| c.to_vec()).unwrap_or_default() });
+        // Keep the current session, the player's saved home and background connections together.
+        // Home doubles as the inventory. A player who is there sees just one row for it.
+        let mut domains = Vec::new();
+        let mut actions = ctx.session_buttons.clone();
+        let inventory =
+            Button { id: crate::menu::Section::MyDomain.node(), label: "Inventory".into(), enabled: !ctx.busy };
+        let home_connected = ctx.connected.iter().any(|d| d.home);
+        if ctx.home {
+            actions.push(inventory.clone());
         }
-        sections.push(Section { heading: "This domain".into(), rows: here, empty: String::new() });
+        let mut starters = self.shipped_rows(ctx);
+        if let Some(current) = ctx.shipped {
+            let index = Shipped::ALL.iter().position(|&w| w == current).expect("every starter has a row");
+            actions.extend(starters.remove(index).buttons);
+        }
+        let current = if ctx.home {
+            "My Domain"
+        } else if ctx.label.is_empty() {
+            "Current domain"
+        } else {
+            ctx.label
+        };
+        domains.push(Row {
+            text: current.into(),
+            detail: if ctx.busy {
+                "Changing domains".into()
+            } else if ctx.shipped == Some(Shipped::TowerGame)
+                && let Some(line) = ctx.install.as_ref().and_then(crate::tower::Install::line)
+            {
+                with_behind(ctx.behind_s, format!("Here / {line}"))
+            } else {
+                with_behind(ctx.behind_s, "Here".into())
+            },
+            marks: Some(DomainMarks {
+                joined: (!ctx.busy).then_some(true),
+                saved: (!ctx.busy).then_some(ctx.home),
+                ..Default::default()
+            }),
+            dim: false,
+            buttons: actions.drain(..actions.len().min(3)).collect(),
+        });
+        for group in actions.chunks(3) {
+            domains.push(Row {
+                text: String::new(),
+                detail: String::new(),
+                marks: None,
+                dim: false,
+                buttons: group.to_vec(),
+            });
+        }
         // (B7) The domains connected in the background, while there are any.
-        self.connected = ctx.connected.iter().map(|c| (self.slot("con", &c.id.to_string()), c.clone())).collect();
+        self.connected = ctx
+            .connected
+            .iter()
+            // The installed home and the background list are sampled separately during travel.
+            .filter(|c| !(ctx.home && c.home))
+            .map(|c| (self.slot("con", &c.id.to_string()), c.clone()))
+            .collect();
         if !self.connected.is_empty() {
-            let rows = (self.connected.iter())
-                .map(|&(i, ref c)| {
-                    let asked = self.confirm.is_some_and(|(id, until)| id == DISCONNECT + i && now <= until);
-                    Row {
-                        text: c.label.clone(),
-                        detail: if c.ready {
-                            with_behind(
-                                c.behind_s,
-                                "Connected in the background: it goes on without you while you're here".into(),
-                            )
-                        } else {
-                            "Connecting: its world is still coming in".into()
-                        },
-                        dim: false,
-                        buttons: vec![
-                            Button { id: TRAVEL + i, label: "Travel".into(), enabled: c.ready && !ctx.busy },
+            let rows = self.connected.iter().map(|&(i, ref c)| {
+                let asked = self.confirm.is_some_and(|(id, until)| id == DISCONNECT + i && now <= until);
+                Row {
+                    text: if c.home { "My Domain".into() } else { c.label.clone() },
+                    detail: if c.ready && c.entering {
+                        with_behind(c.behind_s, "It's catching up: you'll enter it soon".into())
+                    } else if c.ready {
+                        with_behind(c.behind_s, "Connected in the background".into())
+                    } else if c.entering {
+                        "Connecting: you'll enter it once its world is in".into()
+                    } else {
+                        "Connecting: its world is still coming in".into()
+                    },
+                    marks: Some(DomainMarks { joined: Some(c.ready), saved: Some(c.home), ..Default::default() }),
+                    dim: false,
+                    buttons: {
+                        let mut buttons = vec![
+                            Self::enter_button(i, c, ctx),
                             Button {
                                 id: DISCONNECT + i,
                                 label: if asked { "Press again" } else { "Disconnect" }.into(),
                                 enabled: !ctx.busy,
                             },
-                        ],
-                    }
-                })
-                .collect();
-            sections.push(Section { heading: "Connected".into(), rows, empty: String::new() });
+                        ];
+                        if c.home {
+                            buttons.push(inventory.clone());
+                        }
+                        buttons
+                    },
+                }
+            });
+            domains.extend(rows);
         }
+        // The home is the only independently identified saved domain today. When the
+        // catalogue grows, merge by domain identity before paging, never by name or address.
+        if !ctx.home && !home_connected {
+            domains.push(Row {
+                text: "My Domain".into(),
+                marks: Some(DomainMarks { saved: Some(true), joined: Some(false), ..Default::default() }),
+                buttons: vec![
+                    Button {
+                        id: ENTER_HOME,
+                        label: if ctx.in_safe { "Safe mode" } else { "Enter" }.into(),
+                        enabled: self.can_enter_home,
+                    },
+                    inventory,
+                ],
+                ..Default::default()
+            });
+        }
+        domains.extend(starters);
+        let domains = Section { rows: domains, ..Default::default() };
+        let access =
+            Section { heading: "Access".into(), rows: here, empty: "No access settings in this domain.".into() };
         let listing = ctx.listing.cloned().unwrap_or_default();
         // The players you've been with (U3 a, 11-30): wherever each is now, joined through that player's machine.
-        self.invited = ctx.invited.clone();
-        self.recent = (listing.recent.iter().take(MAX_ROWS))
+        self.recent = (listing.recent.iter().take(crate::recent::MAX_RECENT))
             .map(|d| (self.slot("rec", &d.player.map_or_else(String::new, |k| format!("{:?}", k.0))), d.clone()))
             .collect();
         let rec_rows = self
@@ -557,6 +852,7 @@ impl SessionsPage {
             .map(|&(i, ref d)| Row {
                 text: player_text(d),
                 detail: player_detail(d),
+                marks: None,
                 dim: d.not_joinable.is_some(),
                 buttons: {
                     let joinable = d.at.is_some() && d.not_joinable.is_none();
@@ -580,13 +876,17 @@ impl SessionsPage {
             rows: rec_rows,
             empty: "Players you've been in a domain with show here, with where each is now".into(),
         });
-        self.favourites =
-            listing.favourites.iter().take(MAX_ROWS).map(|d| (self.slot("fav", &d.address), d.clone())).collect();
+        self.favourites = listing
+            .favourites
+            .iter()
+            .take(crate::browse::MAX_FAVOURITES)
+            .map(|d| (self.slot("fav", &d.address), d.clone()))
+            .collect();
         // (One endpoint) A machine's domains share its address: each is its own row by its session's tag.
         self.lan = listing
             .lan
             .iter()
-            .take(MAX_ROWS)
+            .take(crate::browse::MAX_LAN)
             .map(|d| (self.slot("lan", &format!("{} {:?}", d.address, d.tag)), d.clone()))
             .collect();
         let fav_rows = self
@@ -595,6 +895,7 @@ impl SessionsPage {
             .map(|&(i, ref d)| Row {
                 text: if d.key_changed { format!("{} (its key changed)", d.label) } else { d.label.clone() },
                 detail: detail(d),
+                marks: None,
                 dim: d.not_joinable.is_some(),
                 buttons: {
                     let join = self.join_button(
@@ -620,6 +921,7 @@ impl SessionsPage {
             .map(|&(i, ref d)| Row {
                 text: d.label.clone(),
                 detail: detail(d),
+                marks: None,
                 dim: d.not_joinable.is_some(),
                 buttons: {
                     let join = self.join_button(LAN_JOIN + i, !ctx.busy && d.not_joinable.is_none(), false, now);
@@ -651,14 +953,28 @@ impl SessionsPage {
             id: ctx.keyboard.then_some(FIELD),
             focused: self.focused && ctx.keyboard,
         };
-        let mut lines = Vec::new();
-        if let Some(f) = &ctx.failure {
-            lines.extend(wrapped(f, LINE_CHARS));
-        }
+        // The fallback page already includes the failure. Show its wrapped form
+        // once, in place of routine status until the player dismisses it.
+        let mut lines = if let Some(f) = &ctx.failure {
+            wrapped(&crate::player_name::dress(f), LINE_CHARS)
+        } else {
+            ctx.session_lines.clone()
+        };
+
         if let Some(m) = &self.message {
             lines.push(m.clone());
         }
-        ListSpec { title: "Sessions".into(), sections, field: Some(field), keypad: false, lines, fill: None }
+        let find = ListSpec {
+            paged: false,
+            tabs: Vec::new(),
+            title: "Domains".into(),
+            sections,
+            field: Some(field),
+            keypad: false,
+            lines,
+            fill: None,
+        };
+        Catalogue { domains, access, find }
     }
 
     /// The player pressed `id` (one of the page's): what the menu is to do, if anything.
@@ -673,6 +989,17 @@ impl SessionsPage {
             None
         };
         match id {
+            ENTER_HOME if self.pane == SAVED_HOME && self.can_enter_home => Some(Action::EnterHome),
+            i if navigation(i) => {
+                if matches!(i, PREVIOUS | NEXT) {
+                    self.pager.turn(i == NEXT);
+                } else {
+                    self.pane = i;
+                    self.pager = Default::default();
+                }
+                self.message = None;
+                None
+            }
             FIELD => None,
             PASTE => Some(Action::Paste),
             CLEAR_TYPED => {
@@ -684,11 +1011,15 @@ impl SessionsPage {
             v if v == BROWSE || v == BROWSE + 1 => Some(Action::SetBrowsable(v == BROWSE + 1)),
             v if v == PRIVATE || v == PRIVATE + 1 => Some(Action::SetPrivate(v == PRIVATE + 1)),
             i if (INV_REMOVE..INV_REMOVE + SLOTS).contains(&i) => {
-                self.invited.get((i - INV_REMOVE) as usize).map(|k| Action::Uninvite(*k))
+                self.invited.iter().find(|(slot, _)| *slot == i - INV_REMOVE).map(|(_, k)| Action::Uninvite(*k))
             }
             i if (REC_INVITE..REC_INVITE + SLOTS).contains(&i) => {
                 let k = self.recent.iter().find(|(s, _)| *s == i - REC_INVITE)?.1.player?;
-                Some(if self.invited.contains(&k) { Action::Uninvite(k) } else { Action::Invite(k) })
+                Some(if self.invited.iter().any(|(_, key)| *key == k) {
+                    Action::Uninvite(k)
+                } else {
+                    Action::Invite(k)
+                })
             }
             v if v == ANSWER || v == ANSWER + 1 => Some(Action::SetAnswers(v == ANSWER + 1)),
             JOIN_TYPED => match crate::address::parse_target(&self.typed) {
@@ -744,9 +1075,9 @@ impl SessionsPage {
                 let d = self.recent.iter().find(|(s, _)| *s == i - REC_CONNECT)?.1.clone();
                 Some(Action::Connect(d.at?.into(), d.key))
             }
-            i if (TRAVEL..TRAVEL + SLOTS).contains(&i) => {
-                let c = self.connected.iter().find(|(s, _)| *s == i - TRAVEL)?.1.clone();
-                c.ready.then_some(Action::Travel(c.id))
+            i if (ENTER..ENTER + SLOTS).contains(&i) => {
+                let c = &self.connected.iter().find(|(s, _)| *s == i - ENTER)?.1;
+                Some(if c.entering { Action::StayHere } else { Action::Enter(c.id) })
             }
             i if (DISCONNECT..DISCONNECT + SLOTS).contains(&i) => {
                 let c = self.connected.iter().find(|(s, _)| *s == i - DISCONNECT)?.1.clone();
@@ -798,6 +1129,22 @@ impl SessionsPage {
                 let d = self.recent.iter().find(|(s, _)| *s == i - REC_SAVE)?.1.clone();
                 let at = d.at?;
                 Some(Action::Favourite(Domain { address: at.to_string(), ..d }))
+            }
+            i if (OPEN..LAST).contains(&i) => {
+                let w = *Shipped::ALL.get((i - OPEN) as usize)?;
+                if asked {
+                    return Some(Action::Open(w));
+                }
+                self.confirm = Some((id, now_unix + 10));
+                let name = w.name().to_lowercase();
+                self.message = Some(if self.local_starter == Some(w) {
+                    format!("Press again to start the {name} over: everything you did here is lost")
+                } else {
+                    format!(
+                        "Press again to open the {name}: you leave this domain, and nothing in the new one is saved"
+                    )
+                });
+                None
             }
             _ => None,
         }
@@ -920,6 +1267,7 @@ mod tests {
     fn ctx<'a>(l: &'a Listing) -> Ctx<'a> {
         Ctx {
             listing: Some(l),
+            label: "Current domain",
             access: Some(crate::address::AccessNow {
                 reach: Reach::Lan,
                 joinable: false,
@@ -928,6 +1276,8 @@ mod tests {
             }),
             access_status: Default::default(),
             home: false,
+            in_safe: false,
+            own_reach: None,
             busy: false,
             failure: None,
             session_buttons: vec![Button::new(crate::menu::id::NEW_SESSION, "New session")],
@@ -938,6 +1288,8 @@ mod tests {
             connect_room: true,
             behind_s: None,
             here_line: None,
+            shipped: None,
+            install: None,
             answers: true,
             served: (Vec::new(), 0),
             invited: Vec::new(),
@@ -948,10 +1300,17 @@ mod tests {
     #[test]
     fn a_long_failure_is_broken_into_lines_that_fit() {
         let l = Listing::default();
-        let why = format!("Couldn't join: {}", crate::join::STILL_COUNTED);
+        let why = format!("Couldn't join: {}and that is all.", "it says a lot, ".repeat(9));
         let s = SessionsPage::default().spec(&Ctx { failure: Some(why.clone()), ..ctx(&l) });
         assert!(s.lines.len() > 1 && s.lines.iter().all(|l| l.chars().count() <= LINE_CHARS), "{:?}", s.lines);
         assert_eq!(s.lines.join(" "), why, "nothing lost");
+        // A player it names by key goes by name, also where the key form would have been broken over two lines.
+        crate::player_name::note([(pe_seams::MemberKey([0x5e; 32]), "Wilhelmina")], false);
+        let start = "nine char ".repeat(9);
+        let why = format!("{start}so player 5e5e5e5e left");
+        let s = SessionsPage::default().spec(&Ctx { failure: Some(why), ..ctx(&l) });
+        assert!(s.lines.iter().all(|l| l.chars().count() <= LINE_CHARS), "{:?}", s.lines);
+        assert_eq!(s.lines.join(" "), format!("{start}so Wilhelmina left"));
     }
 
     /// (The Private item) The Private row switches Private; under it each invited key is a row ("Player 1a2b") whose
@@ -989,6 +1348,19 @@ mod tests {
         // A recent player's card that came by the machine-wide ask says so.
         let by_ask = Domain { invited: true, label: "Sam's home".into(), ..domain("10.0.0.7:24642", true) };
         assert!(player_detail(&by_ask).ends_with(INVITED_SAYS), "{}", player_detail(&by_ask));
+        // A domain that can only be browsed isn't where the player is said to be; a full one is, and says so.
+        let why = |w: &str| Some(w.to_string());
+        let shut = Domain {
+            players: Some((0, 0)),
+            browsable: true,
+            not_joinable: why(crate::address::NOT_OPEN),
+            invited: false,
+            ..by_ask.clone()
+        };
+        assert_eq!(player_detail(&shut), format!("{} can be browsed, not joined", shut.label));
+        let full = Domain { players: Some((8, 8)), not_joinable: why(crate::address::FULL), ..shut };
+        let says = player_detail(&full);
+        assert!(says.starts_with("in ") && says.contains(crate::address::FULL), "{says}");
         // No Access row (no domain to invite to): no Invite.
         let s = p.spec(&Ctx { access: None, ..ctx(&l) });
         let recent = &s.sections.iter().find(|x| x.heading == "Players you've been with").unwrap().rows;
@@ -1024,7 +1396,7 @@ mod tests {
         let l = Listing { recent: vec![here.clone(), gone], version: 1, ..Listing::default() };
         let mut p = SessionsPage::default();
         let s = p.spec(&ctx(&l));
-        let rec = &s.sections[1];
+        let rec = s.sections.iter().find(|s| s.heading == "Players you've been with").unwrap();
         assert_eq!(rec.heading, "Players you've been with");
         let (a, b) = (&rec.rows[0], &rec.rows[1]);
         assert_eq!(a.text, crate::leave::capitalized(crate::leave::player(sam)));
@@ -1135,6 +1507,52 @@ mod tests {
     }
 
     #[test]
+    fn a_slot_rollover_cannot_forget_an_unseen_favourite() {
+        let mut p = SessionsPage { pane: FIND, ..Default::default() };
+        let mut l = Listing { favourites: vec![domain("192.0.2.1:24642", true)], ..Default::default() };
+        let mut old = p.view(&ctx(&l));
+        let image = old.image(None, false);
+        let forget = Some(PageHit::Button(FAV_FORGET));
+        let uv = (0..100)
+            .flat_map(|y| (0..100).map(move |x| [x as f64 / 100.0, y as f64 / 100.0]))
+            .find(|&uv| old.hit(uv) == forget)
+            .expect("visible Forget button");
+
+        // Churn through enough addresses that the replacement gets the same slot.
+        for i in 0..(SLOTS as usize - MAX_CATALOGUE) {
+            p.slot("lan", &i.to_string());
+        }
+        l.favourites[0] = domain("192.0.2.2:24642", true);
+        let mut next = p.view(&ctx(&l));
+        assert_eq!(next.hit(uv), None, "rollover frame, before drawing");
+        assert!(Arc::ptr_eq(&image, &next.image(None, false)), "keep the old image while the worker draws");
+        p.shared.lock().unwrap().settle();
+        assert_eq!(next.hit(uv), None, "ready but still unseen");
+        assert!(!Arc::ptr_eq(&image, &next.image(None, false)));
+        assert_eq!(next.hit(uv), forget);
+        assert_eq!(p.press(FAV_FORGET, 1_000), Some(Action::Forget("192.0.2.2:24642".into())));
+    }
+
+    #[test]
+    fn a_swap_does_not_mark_the_changing_domain_joined() {
+        for home in [false, true] {
+            let mut p = SessionsPage::default();
+            let l = Listing::default();
+            let mut c = Ctx { label: "", home, busy: true, ..ctx(&l) };
+            let changing = p.catalogue(&c).domains;
+            assert_eq!(changing.rows[0].detail, "Changing domains");
+            assert_eq!(changing.rows[0].marks, Some(DomainMarks::default()));
+            c.busy = false;
+            let current = p.catalogue(&c).domains;
+            assert_eq!(current.rows[0].detail, "Here");
+            assert_eq!(
+                current.rows[0].marks,
+                Some(DomainMarks { saved: Some(home), joined: Some(true), ..Default::default() })
+            );
+        }
+    }
+
+    #[test]
     fn the_lists_offer_join_only_for_joinable_domains_and_never_during_a_swap() {
         let l = Listing {
             favourites: vec![Domain { favourite: true, ..domain("10.0.0.1:24642", true) }],
@@ -1180,6 +1598,17 @@ mod tests {
         assert!(r.contains(&("Joinable: on".into(), "Players can join at this machine's address".into())), "{r:?}");
         let home = p.spec(&Ctx { access: Some(open), home: true, ..ctx(&l) });
         assert!(rows(&home).iter().any(|(_, d)| d == BROWSABLE_SAYS_HOME), "the home says it is the inventory");
+        // Another admin changed the network level of a home: the row says both, and the level here can be kept.
+        let lan = crate::address::AccessNow { reach: Reach::Lan, ..open };
+        let held = p.spec(&Ctx { access: Some(lan), home: true, own_reach: Some(Reach::Anyone), ..ctx(&l) });
+        assert!(
+            rows(&held).iter().any(|(t, _)| t == "Network: LAN and VPN now, Anyone next time"),
+            "{:?}",
+            rows(&held)
+        );
+        assert!(ids(&held).contains(&(NET, true)) && ids(&held).contains(&(NET + 1, true)));
+        let same = p.spec(&Ctx { access: Some(lan), home: true, own_reach: Some(Reach::Lan), ..ctx(&l) });
+        assert!(ids(&same).contains(&(NET, false)) && ids(&same).contains(&(NET + 1, true)));
         assert_eq!(p.press(BROWSE, 1_000), Some(Action::SetBrowsable(false)));
         assert_eq!(p.press(NET, 1_000), Some(Action::SetReach(Reach::Lan)));
         let none = p.spec(&Ctx { access: None, ..ctx(&l) });
@@ -1225,14 +1654,15 @@ mod tests {
         let mut l = Listing { lan: vec![domain("10.0.0.5:24642", true)], version: 1, ..Listing::default() };
         let mut p = SessionsPage::default();
         let s = p.spec(&ctx(&l));
-        let join = s.sections[3].rows[0].buttons[0].id;
+        let lan = |s: &ListSpec| s.sections.iter().position(|s| s.heading == "On this network").unwrap();
+        let join = s.sections[lan(&s)].rows[0].buttons[0].id;
         assert_eq!(p.press(join, 1_000), None, "asks first");
         // A domain that sorts before it arrives: it takes row 0.
         l.lan.insert(0, domain("10.0.0.4:24642", true));
         l.version += 1;
         let s = p.spec(&ctx(&l));
-        assert_ne!(s.sections[3].rows[0].buttons[0].id, join, "the new row 0 has its own slot");
-        assert_eq!(s.sections[3].rows[1].buttons[0].label, "Press again", "the asked domain still says so");
+        assert_ne!(s.sections[lan(&s)].rows[0].buttons[0].id, join, "the new row 0 has its own slot");
+        assert_eq!(s.sections[lan(&s)].rows[1].buttons[0].label, "Press again", "the asked domain still says so");
         assert_eq!(
             p.press(join, 1_001),
             Some(Action::Join(lan_at("10.0.0.5:24642"), Some(MemberKey([3; 32])))),
@@ -1265,7 +1695,7 @@ mod tests {
         let l = Listing { favourites: vec![changed], version: 1, ..Listing::default() };
         let mut p = SessionsPage::default();
         let s = p.spec(&ctx(&l));
-        let row = &s.sections[2].rows[0];
+        let row = &s.sections.iter().find(|s| s.heading == "Favourites").unwrap().rows[0];
         assert!(row.text.ends_with("(its key changed)"));
         assert_eq!((row.buttons[0].label.as_str(), row.buttons[0].enabled), ("Join anyway", true));
         assert_eq!(p.press(FAV_JOIN, 1_000), None);
@@ -1315,6 +1745,105 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_enter_left_over_from_another_session_cannot_restart_safe_mode() {
+        let mut p = SessionsPage::default();
+        let listing = Listing::default();
+        let mut c = ctx(&listing);
+        p.press(SAVED_HOME, 1000);
+        let old = p.visible(&c).sections[0].rows[0].buttons[0].clone();
+        assert_eq!(p.press(old.id, 1000), Some(Action::EnterHome));
+        c.in_safe = true;
+        let page = p.visible(&c);
+        let buttons = &page.sections[0].rows[0].buttons;
+        assert!(!buttons[0].enabled && buttons[0].label == "Safe mode");
+        assert!(buttons[1].enabled && buttons[1].label == "Inventory");
+        assert_eq!(p.press(old.id, 1001), None);
+    }
+
+    #[test]
+    fn only_the_local_starter_has_start_over_on_the_current_row() {
+        let mut p = SessionsPage::default();
+        let listing = Listing::default();
+        for w in Shipped::ALL {
+            let mut c = Ctx { label: w.name(), shipped: Some(w), ..ctx(&listing) };
+            let page = p.visible(&c);
+            assert_eq!(p.directory.iter().filter(|b| b.label == w.name()).count(), 1);
+            let start =
+                page.sections[0].rows.iter().flat_map(|r| &r.buttons).find(|b| b.label == "Start over").unwrap().id;
+            assert_eq!(p.press(start, 1000), None);
+            assert!(p.message.as_ref().unwrap().contains("everything you did here is lost"));
+            assert_eq!(p.press(start, 1001), Some(Action::Open(w)));
+            c.shipped = None;
+            let visitor = p.visible(&c);
+            assert!(!visitor.sections[0].rows.iter().flat_map(|r| &r.buttons).any(|b| b.label == "Start over"));
+            assert_eq!(p.directory.iter().filter(|b| b.label == w.name()).count(), 2);
+        }
+    }
+
+    #[test]
+    fn the_shipped_world_stays_selected_when_a_connection_arrives() {
+        let mut p = SessionsPage::default();
+        let listing = Listing::default();
+        let mut c = Ctx { listing: None, ..ctx(&listing) };
+        p.visible(&c);
+        for w in Shipped::ALL {
+            let select = p.directory.iter().find(|b| b.label == w.name()).unwrap().id;
+            assert!(navigation(select));
+            assert_eq!(p.press(select, 1000), None);
+            let page = p.visible(&c);
+            let row = &page.sections[0].rows[0];
+            assert_eq!(row.text, w.name());
+            let open = row.buttons[0].id;
+            assert!(!navigation(open));
+            assert_eq!(p.press(open, 1000), None);
+            c.connected = vec![connected(9, "Ana", true, 4)];
+            let after = p.visible(&c);
+            assert_eq!(after.sections[0].rows[0].buttons[0].id, open);
+            assert_eq!(p.press(open, 1001), Some(Action::Open(w)));
+            c.connected.clear();
+        }
+    }
+
+    /// The worlds that come with the game are listed with nothing else known (offline, no favourites), each with an Open
+    /// that asks first and then names its own world; never during a swap. Red with the rows left off, or with the
+    /// second press opening the other one.
+    #[test]
+    fn the_worlds_that_come_with_the_game_are_always_listed_and_open_after_asking() {
+        let l = Listing::default();
+        let mut p = SessionsPage::default();
+        let c = Ctx { listing: None, ..ctx(&l) };
+        let rows = |s: &ListSpec| {
+            s.sections[0]
+                .rows
+                .iter()
+                .filter(|r| r.buttons.iter().any(|b| (OPEN..LAST).contains(&b.id)))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let shown = rows(&p.spec(&c));
+        assert_eq!(shown.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(), ["Test course", "Tower game"]);
+        for (w, r) in Shipped::ALL.into_iter().zip(&shown) {
+            let open = &r.buttons[0];
+            assert_eq!((open.label.as_str(), open.enabled), ("Open", true));
+            assert!(owns(open.id));
+            assert_eq!(p.press(open.id, 1_000), None, "asks first");
+            let asked = rows(&p.spec(&c));
+            let again = asked.iter().filter(|r| r.buttons[0].label == "Press again").map(|r| r.text.as_str());
+            assert_eq!(again.collect::<Vec<_>>(), [w.name()]);
+            assert_eq!(p.press(open.id, 1_001), Some(Action::Open(w)));
+        }
+        let failed = crate::tower::Failure {
+            reason: "its script didn't compile on this PC".into(),
+            help: crate::tower::Help::OpenAgain,
+        };
+        let c = Ctx { install: Some(crate::tower::Install::Failed(failed)), ..c };
+        let told = rows(&p.spec(&c));
+        assert!(told[1].detail.contains("didn't compile") && told[1].buttons[0].enabled, "and it can be opened again");
+        assert_eq!(told[0].detail, Shipped::TestCourse.says());
+        assert!(rows(&p.spec(&Ctx { busy: true, ..c })).iter().all(|r| !r.buttons[0].enabled), "not during a swap");
+    }
+
     /// (Q10) How far behind this machine runs a domain shows on its row while the indicator's rule shows it: "4 s
     /// behind" before the connected row's detail, and on This domain's first row for the present one. Red with the
     /// figure left off the page.
@@ -1323,45 +1852,52 @@ mod tests {
         let l = Listing::default();
         let mut p = SessionsPage::default();
         let con = |id: u32, behind_s| crate::session::Connected {
+            home: false,
             id,
             label: "Ana's domain".into(),
             role: crate::session::Role::Joiner { opener: MemberKey([id as u8; 32]) },
             ready: true,
             joining: false,
+            entering: false,
             behind_s,
             port: None,
             line: None,
         };
         let s = p.spec(&Ctx { connected: vec![con(4, Some(4))], behind_s: Some(2), ..ctx(&l) });
-        assert!(s.sections[1].rows[0].detail.starts_with("4 s behind · "), "{:?}", s.sections[1].rows[0].detail);
+        assert!(s.sections[0].rows[1].detail.starts_with("4 s behind"));
+        assert!(s.sections[0].rows[1].detail.ends_with("Connected in the background"));
         assert!(s.sections[0].rows.iter().any(|r| r.detail.starts_with("2 s behind")), "{:?}", s.sections[0].rows);
         let s = p.spec(&Ctx { connected: vec![con(4, None)], ..ctx(&l) });
-        assert!(!s.sections[1].rows[0].detail.contains("behind ·"), "none while hidden");
+        assert!(!s.sections[0].rows[1].detail.contains("behind ·"), "none while hidden");
         assert!(s.sections[0].rows.iter().all(|r| !r.detail.contains("s behind")));
     }
 
-    /// (B7) While the player is connected to other domains, "Connected" lists each after "This domain", and its
-    /// Disconnect asks first, then names that domain by its id even if the list moved. With none connected the page
-    /// has no such section.
+    /// The connected rows follow the current domain. Disconnect asks first and keeps its target when the list moves.
     #[test]
     fn connected_domains_show_and_disconnect_asks_first() {
         let l = Listing::default();
         let mut p = SessionsPage::default();
-        assert!(p.spec(&ctx(&l)).sections.iter().all(|s| s.heading != "Connected"), "none connected: no section");
+        let home = p.spec(&Ctx { home: true, ..ctx(&l) });
+        assert_eq!(home.sections[0].rows.len(), 1 + Shipped::ALL.len());
+        assert!(home.sections[0].rows[0].buttons.iter().any(|b| b.id == crate::menu::Section::MyDomain.node()));
+        let away = p.spec(&ctx(&l));
+        assert_eq!(away.sections[0].rows.len(), 2 + Shipped::ALL.len());
+        assert_eq!(away.sections[0].rows[1].text, "My Domain");
         let con = |id: u32, label: &str| crate::session::Connected {
+            home: false,
             id,
             label: label.into(),
             role: crate::session::Role::Joiner { opener: MemberKey([id as u8; 32]) },
             ready: true,
             joining: false,
+            entering: false,
             behind_s: None,
             port: None,
             line: None,
         };
         let two = Ctx { connected: vec![con(4, "Ana's domain"), con(6, "Sam's domain")], ..ctx(&l) };
         let s = p.spec(&two);
-        assert_eq!(s.sections[1].heading, "Connected");
-        let rows = &s.sections[1].rows;
+        let rows = &s.sections[0].rows[1..];
         assert_eq!((rows[0].text.as_str(), rows[1].text.as_str()), ("Ana's domain", "Sam's domain"));
         let sam = rows[1].buttons[1].clone();
         assert_eq!(sam.label, "Disconnect");
@@ -1370,30 +1906,218 @@ mod tests {
         // Ana's domain goes: Sam's moves up, and its button says so.
         let one = Ctx { connected: vec![con(6, "Sam's domain")], ..ctx(&l) };
         let s = p.spec(&one);
-        assert_eq!(s.sections[1].rows[0].buttons[1].label, "Press again");
+        assert_eq!(s.sections[0].rows[1].buttons[1].label, "Press again");
         assert_eq!(p.press(sam.id, 1_001), Some(Action::Disconnect(6)), "the domain first named");
         // A swap under way: no Disconnect.
-        assert!(!p.spec(&Ctx { busy: true, ..one }).sections[1].rows[0].buttons[1].enabled);
+        assert!(!p.spec(&Ctx { busy: true, ..one }).sections[0].rows[1].buttons[1].enabled);
     }
 
     /// (B7) A connected domain, connected in the background (ready: its world is in).
     fn connected(id: u32, label: &str, ready: bool, line: u8) -> crate::session::Connected {
         crate::session::Connected {
+            home: false,
             id,
             label: label.into(),
             role: crate::session::Role::Joiner { opener: MemberKey([id as u8; 32]) },
             ready,
             joining: false,
+            entering: false,
             behind_s: None,
             port: None,
             line: Some(pe_seams::LineId(pe_seams::Hash([line; 32]))),
         }
     }
 
-    /// (B7, with B2's travel) Each connected domain offers Travel once its world is in, and one press travels there;
-    /// one still coming in says so, with Travel off.
+    fn turn(page: &ListSpec, label: &str) -> Option<u32> {
+        page.sections
+            .iter()
+            .flat_map(|s| &s.rows)
+            .flat_map(|r| &r.buttons)
+            .find(|b| b.label == label && b.enabled)
+            .map(|b| b.id)
+    }
+
     #[test]
-    fn a_connected_domain_offers_travel_once_its_world_is_in() {
+    fn access_pages_reach_every_invitee_and_remove_never_changes_target() {
+        let listing = Listing::default();
+        let mut c = ctx(&listing);
+        c.invited = (1..=64).map(|i| MemberKey([i; 32])).collect();
+        let mut p = SessionsPage::default();
+        p.press(ACCESS, 0);
+        let mut seen = Vec::new();
+        let mut last = 0;
+        loop {
+            let page = p.visible(&c);
+            assert!(page.sections.iter().map(|s| s.rows.len()).sum::<usize>() <= 9);
+            for r in page.sections.iter().flat_map(|s| &s.rows).filter(|r| r.text.starts_with("Invited:")) {
+                last = r.buttons[0].id;
+                let Some(Action::Uninvite(key)) = p.press(last, 0) else { panic!("missing key") };
+                seen.push(key);
+            }
+            let Some(next) = turn(&page, "Next") else { break };
+            assert!(seen.len() <= 64);
+            p.press(next, 0);
+        }
+        assert_eq!(seen, c.invited);
+        c.invited.reverse();
+        p.visible(&c);
+        assert_eq!(p.press(last, 0), Some(Action::Uninvite(MemberKey([64; 32]))));
+        c.invited.clear();
+        let short = p.visible(&c);
+        assert!(turn(&short, "Next").is_none(), "clamped to the last remaining page");
+        assert!(
+            short.sections.iter().flat_map(|s| &s.rows).any(|r| r.text.starts_with("Copies taken from this machine"))
+        );
+        assert!(p.press(last, 0).is_none(), "a departed row cannot remove another invite");
+    }
+
+    #[test]
+    fn find_pages_keep_the_field_and_reach_the_last_saved_address() {
+        let l = Listing {
+            favourites: (1..=64).map(|i| domain(&format!("192.0.2.{i}:24642"), true)).collect(),
+            ..Default::default()
+        };
+        let c = ctx(&l);
+        let mut p = SessionsPage::default();
+        p.press(FIND, 0);
+        let mut page = p.visible(&c);
+        assert_eq!(turn(&page, "Previous"), None);
+        for _ in 0..16 {
+            let Some(next) = turn(&page, "Next") else { break };
+            p.press(next, 0);
+            page = p.visible(&c);
+            assert!(page.field.is_some());
+        }
+        let forget = page
+            .sections
+            .iter()
+            .flat_map(|s| &s.rows)
+            .find(|row| row.text.ends_with("192.0.2.64:24642"))
+            .and_then(|row| row.buttons.iter().find(|b| b.label == "Forget"))
+            .expect("last favourite")
+            .id;
+        assert_eq!(p.press(forget, 0), Some(Action::Forget("192.0.2.64:24642".into())));
+        p.press(turn(&page, "Previous").expect("can turn back"), 0);
+        assert!(turn(&p.visible(&c), "Next").is_some());
+    }
+
+    #[test]
+    fn domains_opens_with_each_connection_and_no_discovery_rows() {
+        let listing = Listing { lan: vec![domain("192.0.2.3:24642", true)], ..Listing::default() };
+        let ctx = Ctx { connected: vec![connected(4, "Ana's domain", true, 1)], ..ctx(&listing) };
+        let mut page = SessionsPage::default();
+        page.view(&ctx);
+        let lock = page.shared.lock().unwrap();
+        let spec = lock.spec();
+        assert!(page.directory.iter().any(|b| b.label == "Ana's domain"));
+        assert!(!spec.sections.iter().any(|s| s.rows.iter().any(|r| r.text == "Ana's domain")));
+        assert!(spec.field.is_none());
+        assert!(!ids(spec).contains(&(ENTER, true)));
+        drop(lock);
+        let pick = page.directory.iter().find(|b| b.label == "Ana's domain").unwrap().id;
+        page.press(pick, 0);
+        let selected = page.visible(&ctx);
+        let spec = &selected;
+        assert!(ids(spec).contains(&(ENTER, true)));
+        assert!(!ids(spec).iter().any(|(id, _)| (LAN_JOIN..LAN_JOIN + SLOTS).contains(id)));
+    }
+
+    #[test]
+    fn one_list_keeps_the_saved_home_alongside_other_domains_and_combines_its_marks() {
+        let l = Listing::default();
+        let mut p = SessionsPage::default();
+        let mut c = Ctx { label: "West Quay", ..ctx(&l) };
+        // Also cover the stale background snapshot just after travelling home.
+        for (here, connected_home) in [(false, false), (false, true), (true, false), (true, true)] {
+            c.home = here;
+            c.connected.clear();
+            if connected_home {
+                c.connected.push(crate::session::Connected { home: true, ..connected(9, "Home", true, 7) });
+            }
+            p.reset_pane();
+            p.visible(&c);
+            assert_eq!(p.directory.iter().filter(|r| r.label == "West Quay").count(), usize::from(!here));
+            assert_eq!(p.directory.iter().filter(|r| r.label == "My Domain").count(), 1);
+            let home = p.directory.iter().find(|r| r.label == "My Domain").unwrap().id;
+            p.press(home, 0);
+            let spec = p.visible(&c);
+            let rows = &spec
+                .sections
+                .iter()
+                .find(|s| s.rows.iter().any(|r| r.text == "My Domain"))
+                .expect("home visible on opening without changing categories")
+                .rows;
+
+            let homes: Vec<_> = rows.iter().filter(|r| r.text == "My Domain").collect();
+            assert_eq!(homes.len(), 1);
+            assert_eq!(
+                homes[0].detail,
+                if here {
+                    "Here"
+                } else if connected_home {
+                    "Connected in the background"
+                } else {
+                    ""
+                }
+            );
+            assert_eq!(
+                homes[0].marks,
+                Some(DomainMarks { saved: Some(true), joined: Some(here || connected_home), ..Default::default() })
+            );
+            assert!(homes[0].buttons.iter().any(|b| b.label == "Inventory"));
+            assert_eq!(homes[0].buttons.iter().any(|b| b.label == "Enter"), !here);
+            if !here && !connected_home {
+                assert_eq!(homes[0].buttons[0].label, "Enter");
+                assert_eq!(p.press(homes[0].buttons[0].id, 1000), Some(Action::EnterHome));
+                c.busy = true;
+                // Recovery controls precede the selected domain while busy.
+                assert!(ids(&p.visible(&c)).contains(&(ENTER_HOME, false)));
+                assert_eq!(p.press(ENTER_HOME, 1001), None);
+                c.busy = false;
+            }
+        }
+    }
+
+    #[test]
+    fn atlas_panes_keep_actions_scoped_and_home_appears_once_even_when_connected() {
+        let l = Listing::default();
+        let mut p = SessionsPage::default();
+        let home = crate::session::Connected { home: true, ..connected(11, "Our house", true, 7) };
+        let c = Ctx { connected: vec![home], label: "West Quay", ..ctx(&l) };
+        let here = p.visible(&c);
+        assert_eq!(here.sections.len(), 1);
+        let rows = &here.sections[0].rows;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].text, "West Quay");
+        assert_eq!(p.directory.iter().filter(|b| !b.enabled).map(|b| b.id).collect::<Vec<_>>(), [LIST]);
+        assert_eq!(
+            p.directory.iter().map(|b| b.label.as_str()).collect::<Vec<_>>(),
+            ["West Quay", "My Domain", "Test course", "Tower game", "Find", "Access"]
+        );
+        p.press(p.directory[1].id, 0);
+        let detail = p.visible(&c);
+        assert!(detail.sections[0].rows[0].buttons.iter().any(|b| b.id == crate::menu::Section::MyDomain.node()));
+        p.press(FIND, 1000);
+        assert_eq!(p.visible(&c).field.unwrap().id, Some(FIELD));
+        p.press(FIELD, 1000);
+        assert!(p.focused());
+        p.press(ACCESS, 1000);
+        let access = p.visible(&c);
+        assert!(access.field.is_none() && !p.focused());
+        assert!(ids(&access).contains(&(JOIN + 1, true)));
+        let busy = Ctx { busy: true, session_buttons: vec![Button::new(crate::menu::id::CANCEL, "Cancel")], ..c };
+        assert!(ids(&p.visible(&busy)).contains(&(crate::menu::id::CANCEL, true)));
+        p.press(LIST, 1000);
+        assert_eq!(p.visible(&busy).sections.len(), 1);
+        p.press(FIND, 1000);
+        p.reset_pane();
+        assert_eq!(p.pane, LIST);
+    }
+
+    /// (B7, E2) Each connected domain offers Enter, at one press. One still coming in says so, and once its Enter was
+    /// pressed, that this machine will enter it, with Stay here in Enter's place.
+    #[test]
+    fn a_connected_domain_offers_enter_and_one_still_coming_in_stay_here() {
         let l = Listing::default();
         let mut p = SessionsPage::default();
         let c = Ctx {
@@ -1401,23 +2125,30 @@ mod tests {
             ..ctx(&l)
         };
         let s = p.spec(&c);
-        let rows = &s.sections[1].rows;
+        let rows = &s.sections[0].rows[1..];
         let (ana, sam) = (&rows[0].buttons[0], &rows[1].buttons[0]);
-        assert_eq!(
-            (ana.label.as_str(), ana.enabled, sam.label.as_str(), sam.enabled),
-            ("Travel", true, "Travel", false)
-        );
+        assert_eq!((ana.label.as_str(), ana.enabled, sam.label.as_str(), sam.enabled), ("Enter", true, "Enter", true));
         assert!(rows[1].detail.starts_with("Connecting"), "{}", rows[1].detail);
-        assert_eq!(p.press(ana.id, 1_000), Some(Action::Travel(4)), "one press");
-        assert_eq!(p.press(sam.id, 1_000), None, "not while its world is coming in");
-        assert!(!p.spec(&Ctx { busy: true, ..c }).sections[1].rows[0].buttons[0].enabled, "not during a swap");
+        assert_eq!(p.press(ana.id, 1_000), Some(Action::Enter(4)), "one press");
+        assert_eq!(p.press(sam.id, 1_000), Some(Action::Enter(6)), "it is entered once its world is in");
+        let mut c = c;
+        c.connected[1].entering = true;
+        let row = p.spec(&c).sections[0].rows[2].clone();
+        assert!(row.detail.contains("you'll enter it"), "{}", row.detail);
+        assert_eq!(row.buttons[0].label, "Stay here");
+        assert_eq!(p.press(row.buttons[0].id, 1_000), Some(Action::StayHere));
+        // Its world is in and it has yet to reach its present: the row says why nothing happens yet.
+        c.connected[1].ready = true;
+        let row = p.spec(&c).sections[0].rows[2].clone();
+        assert!(row.detail.contains("catching up") && row.buttons[0].label == "Stay here", "{row:?}");
+        assert!(!p.spec(&Ctx { busy: true, ..c }).sections[0].rows[1].buttons[0].enabled, "not during a swap");
     }
 
     /// (B7) A row whose card names the present domain's line says "You're here" and offers nothing to join; one whose
-    /// card names a connected domain's line offers Travel there in place of Join, and no Connect; others are as they
+    /// card names a connected domain's line offers Enter there in place of Join, and no Connect; others are as they
     /// were.
     #[test]
-    fn rows_for_domains_you_re_in_already_offer_travel_or_nothing() {
+    fn rows_for_domains_you_re_in_already_offer_enter_or_nothing() {
         let row = |addr: &str, line: u8| Domain { line: Some([line; 32]), ..domain(addr, true) };
         let l = Listing {
             lan: vec![row("10.0.0.1:24642", 1), row("10.0.0.2:24642", 2), row("10.0.0.3:24642", 3)],
@@ -1430,9 +2161,9 @@ mod tests {
         let lan = &s.sections.iter().find(|s| s.heading == "On this network").unwrap().rows;
         let labels = |r: &Row| r.buttons.iter().map(|b| (b.label.clone(), b.enabled)).collect::<Vec<_>>();
         assert_eq!(labels(&lan[0])[..2], [("You're here".into(), false), ("Connect".into(), false)]);
-        assert_eq!(labels(&lan[1])[..2], [("Travel".into(), true), ("Connected".into(), false)]);
+        assert_eq!(labels(&lan[1])[..2], [("Enter".into(), true), ("Connected".into(), false)]);
         assert_eq!(labels(&lan[2])[..2], [("Join".into(), true), ("Connect".into(), true)]);
-        assert_eq!(p.press(lan[1].buttons[0].id, 1_000), Some(Action::Travel(6)), "Travel to Sam's domain");
+        assert_eq!(p.press(lan[1].buttons[0].id, 1_000), Some(Action::Enter(6)), "Enter Sam's domain");
     }
 
     #[test]
@@ -1447,7 +2178,8 @@ mod tests {
         let mut p = SessionsPage::default();
         let s = p.spec(&Ctx { connected: vec![connected(4, "Ana's domain", true, 1)], ..ctx(&l) });
         for (id, _) in ids(&s) {
-            assert!(owns(id) != (id == crate::menu::id::NEW_SESSION), "{id:#x}");
+            let menu = [crate::menu::id::NEW_SESSION, crate::menu::Section::MyDomain.node()];
+            assert_eq!(owns(id), !menu.contains(&id), "{id:#x}");
         }
         let field = s.field.unwrap();
         assert!(field.id.is_some_and(owns), "the address box");

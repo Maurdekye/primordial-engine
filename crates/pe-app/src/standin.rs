@@ -185,7 +185,7 @@ pub(crate) fn view_at(clock: &dyn FrameClock, frame: Frame) -> Arc<FrameView> {
         final_frame: None,
         health: pe_seams::Health::Agreed,
         local_rig: RigTransform { pos: Pos::ORIGIN, rotation: [0.0, 0.0, 0.0, 1.0], scale: 1.0 },
-        objects: Vec::new(),
+        objects: Default::default(),
         effects: Vec::new(),
         retracted: Vec::new(),
         counters: ViewCounters::default(),

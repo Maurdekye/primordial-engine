@@ -665,9 +665,7 @@ fn work(api: &dyn WorldApi, c: &Caller, rx: &Receiver<Job>, state: &Mutex<State>
             },
             Job::AddHome(what, tx) => home.add(api, c, what, tx),
             Job::ClearHome => home.clear(api, c),
-            _ if !look(&mut found) => {
-                "This world has no Spawned folder: spawning needs the plane (--preset plane)".into()
-            }
+            _ if !look(&mut found) => "This world has no Spawned folder: spawning needs the test course".into(),
             Job::Spawn(k, at) => said(k.name(), paced(api, c, &spawn_tx(*k, *at), &ApplyOpts::default())),
             Job::Clear => clear(api, c),
             Job::Limit(n) => match api.apply(c, limit_tx(*n), &ApplyOpts::default()) {
@@ -815,7 +813,7 @@ fn has_spawned(api: &dyn WorldApi, c: &Caller) -> Result<(), String> {
     let q: Query = serde_json::from_value(json!({"where": {"path": SPAWNED}})).expect("a query");
     match api.query(c, &q) {
         Ok(r) if !r.objects.is_empty() => Ok(()),
-        Ok(_) => Err(format!("no {SPAWNED}: spawning needs the plane (--preset plane)")),
+        Ok(_) => Err(format!("no {SPAWNED}: spawning needs the test course")),
         Err(e) => Err(format!("{e:?}")),
     }
 }

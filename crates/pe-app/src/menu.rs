@@ -1,6 +1,6 @@
 //! The friend test's menu (S3; @item:primordial-engine/friend-test-xr-eng-s-slices-vr-pointers-menu-and): open at
-//! launch, toggled by a controller's menu button, the wrist button or the window's Tab key, and aimed at with a
-//! pointer (xr.md 5.7) or the mouse.
+//! launch, but closed when the game starts in the home ([`Menu::closed`]), toggled by a controller's menu button, the
+//! wrist button or the window's Tab key, and aimed at with a pointer (xr.md 5.7) or the mouse.
 //!
 //! - **Option (D)** (@coordinator-opus): pe-app is always in a session. With no session flag it opens
 //!   its own; New session and Join relaunch the process (`Relaunch`), at the very end of this one, after VR has shut
@@ -16,16 +16,15 @@
 //!   Any other button, or closing the menu, takes the question back.
 //! - **Every action is logged** (same ruling): each button pressed, the menu opened or closed, and what the button
 //!   said, as `menu: …` lines in the run's log.
-//! - **The Gnomon** (the user's pick D: "yes, D looks good, and those preliminary menu options
-//!   work"; [`pe_render::gnomon`]): the menu is the dash, a sundial. Its dial holds the five sections on its hour
-//!   lines, Leave · Quit, Settings, Sessions, My Domain and People, with the mic switch and Close at the ends of its
-//!   diameter. The chosen section's page stands on the gnomon. Sessions opens first. Grabbing the gnomon's tip moves
-//!   the dash, and it keeps that place relative to the player from then on. The spawn panel's test objects are on
-//!   the My Domain page (the user renamed Inventory; @domain-eng owns what it holds).
+//! - **The armillary** has three stations. Domains opens first, including the inventory and the current domain.
+//!   Configuration and Kin share the rotating band. The mic, Close and (only when behind) Catch up are fixed.
+//!   The diamond grip moves the whole dash. The chosen placement is kept relative to the player's head.
 //! - **Voice on the dash** (slice 2; the local settings store, crate::settings, agreed with @voice-eng): the mic
-//!   switch turns `voice.mic` on and off and says which it is; People lists the other players with Quieter, Louder and
-//!   Mute (crate::people_page); Settings has the voice volume. Without voice in the build, the switch and the page say
-//!   so [P: the wording].
+//!   switch turns `voice.mic` on and off and says which it is. Kin lists the other players with Quieter, Louder and
+//!   Mute (crate::people_page). Configuration has the voice volume. The switch and page say when voice is off.
+
+mod pager;
+pub(crate) use pager::Pager;
 
 use glam::DVec3;
 use pe_render::gnomon::{Arrangement, DialSpec, Glyph, Gnomon, Grip, Node, PageHit, Part, Place};
@@ -34,7 +33,7 @@ use pe_render::menu::{
     wrist_place,
 };
 
-/// The dash's sections, on the dial's hour lines from the player's left to their right.
+/// The armillary has three primary sections and two subordinate pages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Section {
     Leave,
@@ -45,16 +44,24 @@ pub enum Section {
 }
 
 impl Section {
+    const PRIMARY: [Self; 3] = [Self::Settings, Self::Sessions, Self::People];
+    fn primary(self) -> Self {
+        match self {
+            Self::MyDomain => Self::Sessions,
+            Self::Leave => Self::Settings,
+            other => other,
+        }
+    }
     pub const ALL: [Section; 5] =
         [Section::Leave, Section::Settings, Section::Sessions, Section::MyDomain, Section::People];
 
     pub fn name(self) -> &'static str {
         match self {
             Section::Leave => "Leave · Quit",
-            Section::Settings => "Settings",
-            Section::Sessions => "Sessions",
+            Section::Settings => "Configuration",
+            Section::Sessions => "Domains",
             Section::MyDomain => "My Domain",
-            Section::People => "People",
+            Section::People => "Kin",
         }
     }
 
@@ -88,15 +95,6 @@ pub enum Role {
 /// The button that takes a member that joined a domain out of it, into a session of its own.
 pub const LEAVE_DOMAIN: &str = "Leave this domain";
 
-/// (The slow member's jump; the user's ruling (b), 2026-12-18: "a catch up button is always there") In a session the
-/// manager runs, the Sessions page offers Catch up beside the session's own button, behind or not: a press that has
-/// nothing to take says so ([`crate::join::catch_up_nothing`]). The world alone has no one to catch up with.
-fn catch_up(b: &mut Vec<Button>, managed: bool) {
-    if managed {
-        b.push(Button::new(id::CATCH_UP, "Catch up"));
-    }
-}
-
 /// The dash's line for who may join this domain (the user's bug, 11-29: a closed session must show): the level, and
 /// what it means for a player who wants to come in.
 pub fn who_may_join_line(v: Option<pe_world::components::Visibility>) -> String {
@@ -114,6 +112,8 @@ pub fn who_may_join_line(v: Option<pe_world::components::Visibility>) -> String 
 pub enum Relaunch {
     /// A new session of its own.
     NewSession,
+    /// The game again, in the headset (`true`) or at the window: always a restart, since the display is made once.
+    Display(bool),
 }
 
 /// What the menu's buttons act through: pe-app's, or a test's.
@@ -188,6 +188,10 @@ pub trait MenuHost: Send {
     fn join_address(&mut self, _addr: crate::address::Target, _pinned: Option<pe_seams::MemberKey>) -> bool {
         false
     }
+    /// Leave this session for a world that comes with the game ([`crate::shipped`]); `false` with no manager.
+    fn open_shipped(&mut self, _w: crate::shipped::Shipped) -> bool {
+        false
+    }
     /// (B7) Connect to it in the background, staying where the player is; `false` with no manager.
     fn connect_address(&mut self, _addr: crate::address::Target, _pinned: Option<pe_seams::MemberKey>) -> bool {
         false
@@ -196,13 +200,17 @@ pub trait MenuHost: Send {
     fn disconnect(&mut self, _id: u32) -> bool {
         false
     }
-    /// (B7) Be present in the connected domain with this id; `false` with no manager.
-    fn travel(&mut self, _id: u32) -> bool {
+    /// (B7, E2) Be present in the connected domain with this id, once it is ready; `false` with no manager.
+    fn enter(&mut self, _id: u32) -> bool {
         false
     }
     /// This session's world's access settings now (joinable, the network level, browsable) and each one's last
     /// change's result; `None` without an Access row.
     fn access(&self) -> Option<(crate::address::AccessNow, crate::address::AccessStatus)> {
+        None
+    }
+    /// The home's own network level, while the player is in the home (crate::address::HomeReach).
+    fn own_reach(&self) -> Option<pe_world::components::Reach> {
         None
     }
     /// Whether players may join (an admin's edit, crate::address::AccessEdit).
@@ -221,9 +229,21 @@ pub trait MenuHost: Send {
     fn in_home(&self) -> bool {
         false
     }
+    fn in_safe_courtyard(&self) -> bool {
+        false
+    }
     /// The local settings store (crate::settings), while voice runs: the mic switch, People and the voice volume
     /// read and write it. `None`: voice isn't in this build or didn't start.
     fn settings(&self) -> Option<crate::settings::Settings> {
+        None
+    }
+    /// The setting that hides a person's pictures, sounds and files (crate::hidden), for People.
+    fn hidden(&self) -> Option<crate::hidden::Hidden> {
+        None
+    }
+    /// How the game starts and what of it can be changed (crate::launch): the headset or the desktop, the VR program, the
+    /// game's sound, the logs folder and agent access. `None`: nothing of it to change here.
+    fn launch(&self) -> Option<crate::launch::Launch> {
         None
     }
     /// The dashes' poses for others (crate::dash_pose): the menu sets this player's open dash and draws the blank
@@ -278,6 +298,26 @@ pub mod id {
     pub const SECTION: u32 = 40;
     pub const MIC: u32 = 49;
     pub const WRIST: u32 = 100;
+    /// How the game starts (crate::launch): restart on the other display, the game's sound, the logs folder and agent
+    /// access.
+    pub const RESTART: u32 = 110;
+    pub const SOUND_DOWN: u32 = 111;
+    pub const SOUND_UP: u32 = 112;
+    pub const SOUND_SWITCH: u32 = 113;
+    pub const LOGS: u32 = 114;
+    pub const AGENTS: u32 = 115;
+    pub const DISPLAY: u32 = 116;
+    pub const SYSTEM: u32 = 117;
+    /// The VR program: the system's default, then one for each on this PC (`launch::MAX_PROGRAMS`).
+    pub const RUNTIME: u32 = 120;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Configuration {
+    Sound,
+    Display,
+    System,
+    Debug,
 }
 
 /// The menu: whether it is open, its panels, and its last message.
@@ -285,12 +325,18 @@ pub struct Menu {
     role: Role,
     host: Box<dyn MenuHost>,
     open: bool,
+    /// The status line, while it says that the menu, not opened yet, has why the home didn't open ([`Menu::closed`]).
+    unread: Option<std::sync::Arc<pe_render::notices::StatusLine>>,
     /// The dash, placed in front of the head when the menu opens.
     dash: Option<Gnomon>,
     /// The open section.
     section: Section,
-    /// Settings shows its Debug views page (the debug switches) instead of its own.
-    debug_page: bool,
+    configuration: Configuration,
+    debug_symbol: pe_render::gnomon::Symbol,
+    directory_scroll: Pager,
+    button_scroll: Pager,
+    /// Pointer and rail. Do not forward a held ray or its release to any control.
+    scrolling: Option<(usize, usize)>,
     /// Where the player last put the dash, from their head ([`Gnomon::rel_of`]); `None`: the arrangement's default.
     rel: Option<DVec3>,
     /// A pointer holding the gnomon's tip, and how far along its ray it took it.
@@ -303,8 +349,11 @@ pub struct Menu {
     confirm: Option<(u32, u64)>,
     /// A relaunch or quit is under way: the buttons are off.
     leaving: bool,
-    /// Where the head was when the main panel was placed.
-    placed_at: Option<pe_seams::Pos>,
+    /// Dash pose in the drawn playspace. Recompute only at placement or during a drag.
+    attachment: Option<(DVec3, glam::DQuat)>,
+    camera_parent: bool,
+    /// Head in rig metres at first placement, only until the first ray reaches the dash.
+    initial_head: Option<DVec3>,
     /// The head this frame, for where a spawn appears.
     head: Option<pe_render::pose::WorldPose>,
     floor_y: Option<f64>,
@@ -324,11 +373,15 @@ pub struct Menu {
     people_page: crate::people_page::PeoplePage,
     /// The other players in the shown frame, for People ([`others_in`]).
     others: Vec<pe_seams::MemberKey>,
+    /// Whose pictures, sounds and files are in that frame, for People ([`crate::hidden::media_of`]).
+    media: Vec<pe_seams::MemberKey>,
     /// The other players' heads and hands in the latest frame with a view ([`seen_in`]), which their dashes'
     /// outlines must stand near (crate::dash_pose); kept when a frame has no view, so an outline doesn't flicker.
     seen: Vec<(pe_seams::MemberKey, pe_seams::Pos)>,
     /// Take their world being held (crate::desync_choice): the button, when the hold began, and whether it fired.
     take_hold: Option<(u32, pe_seams::HostTime, bool)>,
+    /// (E2) An Enter's fog was closing in at the last frame: the dash closes as it begins.
+    fog_closing: bool,
 }
 
 /// Where `view` shows the other players: each one's head (`heads`, not `own`) and hands (not `OWN_HAND`). Every
@@ -337,7 +390,8 @@ fn seen_in(view: &pe_seams::view::FrameView) -> Vec<(pe_seams::MemberKey, pe_sea
     let heads = view.heads.iter().filter(|h| !h.own).map(|h| (h.member, h.pos));
     let hands = view
         .objects
-        .iter()
+        .having(pe_seams::ViewHas::HAND)
+        .into_iter()
         .filter(|o| !o.flags.contains(pe_seams::ViewFlags::OWN_HAND))
         .filter_map(|o| o.hand_of.map(|(m, _)| (m, o.pos)));
     heads.chain(hands).collect()
@@ -350,7 +404,8 @@ fn others_in(view: &pe_seams::view::FrameView) -> Vec<pe_seams::MemberKey> {
     let heads = view.heads.iter().filter(|h| !h.own).map(|h| h.member);
     let hands = view
         .objects
-        .iter()
+        .having(pe_seams::ViewHas::HAND)
+        .into_iter()
         .filter(|o| !o.flags.contains(pe_seams::ViewFlags::OWN_HAND))
         .filter_map(|o| o.hand_of.map(|(m, _)| m));
     let mut others: Vec<_> = heads.chain(hands).collect();
@@ -404,8 +459,10 @@ const VOICE_STEP: i64 = 10;
 const DRAG_DEADBAND_M: f64 = 0.002;
 /// A ray that meets nothing is drawn this long (metres at a rig scale of 1).
 const RAY_LEN: f64 = 2.0;
-/// How far the head may move from where it was when the main panel was placed before the panel follows (review L3).
-const REPLACE_M: f64 = 1.0;
+/// [`HOME_UNOPENED`]'s name among the status line's warnings.
+const UNOPENED: &str = "home unopened";
+/// What the world says while a menu that started closed has why the home didn't open.
+const HOME_UNOPENED: &str = "My Domain couldn't be opened. Open the menu to see why.";
 /// How long a first press of Quit or Join waits for the second, in seconds.
 pub const CONFIRM_S: u64 = 10;
 /// What Join's first press says in-game (app.md 4.1): nothing restarts, and VR stays on.
@@ -464,7 +521,16 @@ fn button_name(b: u32) -> String {
         id::VOICE_DOWN => "Voices quieter".into(),
         id::VOICE_UP => "Voices louder".into(),
         id::DEBUG => "Debug views".into(),
-        id::SETTINGS_BACK => "Back to Settings".into(),
+        id::DISPLAY => "Display".into(),
+        id::SYSTEM => "System".into(),
+        id::RESTART => "Restart on the other display".into(),
+        id::SOUND_DOWN => "Game sound quieter".into(),
+        id::SOUND_UP => "Game sound louder".into(),
+        id::SOUND_SWITCH => "Game sound".into(),
+        id::LOGS => "Open the logs folder".into(),
+        id::AGENTS => "Agent access".into(),
+        b if crate::launch::is_runtime(b) => format!("VR program {}", b - id::RUNTIME),
+        id::SETTINGS_BACK => "Back to Configuration".into(),
         b if (id::RESIM..id::RESIM + crate::resimview::Part::ALL.len() as u32).contains(&b) => {
             crate::resimview::Part::ALL[(b - id::RESIM) as usize].name().into()
         }
@@ -480,20 +546,28 @@ fn button_name(b: u32) -> String {
 
 impl Menu {
     pub fn new(role: Role, host: Box<dyn MenuHost>) -> Menu {
+        pe_render::gnomon::prepare_instrument();
         Menu {
             role,
             host,
             open: true,
+            unread: None,
             dash: None,
             section: Section::Sessions,
-            debug_page: false,
+            configuration: Configuration::Sound,
+            debug_symbol: pe_render::gnomon::Symbol::Debug,
+            directory_scroll: Default::default(),
+            button_scroll: Default::default(),
+            scrolling: None,
             rel: None,
             drag: None,
             wrist: None,
             message: None,
             confirm: None,
             leaving: false,
-            placed_at: None,
+            attachment: None,
+            camera_parent: false,
+            initial_head: None,
             head: None,
             floor_y: None,
             hands: Vec::new(),
@@ -503,8 +577,10 @@ impl Menu {
             keyboard: false,
             people_page: Default::default(),
             others: Vec::new(),
+            media: Vec::new(),
             seen: Vec::new(),
             take_hold: None,
+            fog_closing: false,
         }
     }
 
@@ -533,6 +609,76 @@ impl Menu {
         self.page_of(self.section, now_unix)
     }
 
+    fn panels(&mut self, page: &mut PanelSpec, custom: bool) -> (PanelSpec, [Option<f64>; 2]) {
+        let root = self.section.primary();
+        let buttons = match root {
+            Section::Settings => {
+                let mut categories = Vec::new();
+                let launch = self.host.launch().is_some();
+                if launch {
+                    categories.push(Button::new(id::DISPLAY, "Display"));
+                }
+                categories.push(Button::new(Section::Settings.node(), if launch { "Sound" } else { "Voice" }));
+                if launch {
+                    categories.push(Button::new(id::SYSTEM, "System"));
+                }
+                categories.push(Button::new(id::DEBUG, "Debug views"));
+                categories.push(Button::new(Section::Leave.node(), Section::Leave.name()));
+                categories
+            }
+            Section::People => self.people_page.directory.clone(),
+            _ if self.section == Section::MyDomain => vec![
+                Button::new(Section::Sessions.node(), "Domains"),
+                Button::new(Section::MyDomain.node(), "Inventory"),
+            ],
+            _ if custom => self.sessions_page.directory.clone(),
+            _ => vec![
+                Button::new(Section::Sessions.node(), "Current domain"),
+                Button::new(Section::MyDomain.node(), "Inventory"),
+            ],
+        };
+        let mut directory = PanelSpec {
+            title: Some(root.name().into()),
+            lines: if buttons.is_empty() { vec!["No one else is here".into()] } else { vec![] },
+            buttons,
+            left: false,
+        };
+        self.directory_scroll.window(&mut directory.buttons);
+        let right = if custom {
+            match self.section {
+                Section::People => self.people_page.pager.fraction(),
+                Section::Sessions => self.sessions_page.pager.fraction(),
+                _ => None,
+            }
+        } else {
+            if self.section == Section::Settings {
+                page.buttons
+                    .retain(|b| b.id != id::DEBUG && b.id != id::SETTINGS_BACK && b.id != Section::Leave.node());
+                if self.configuration == Configuration::Sound {
+                    page.title = Some(if self.host.launch().is_some() { "Sound" } else { "Voice" }.into());
+                }
+            }
+            self.button_scroll.window(&mut page.buttons);
+            self.button_scroll.fraction()
+        };
+        (directory, [self.directory_scroll.fraction(), right])
+    }
+
+    fn scroll_to(&mut self, rail: usize, at: f64) {
+        self.confirm = None;
+        if rail == 0 {
+            self.directory_scroll.scroll(at);
+        } else if self.dash.as_ref().is_some_and(Gnomon::has_custom) {
+            match self.section {
+                Section::People => self.people_page.pager.scroll(at),
+                Section::Sessions => self.sessions_page.scroll(at),
+                _ => {}
+            }
+        } else {
+            self.button_scroll.scroll(at);
+        }
+    }
+
     /// The open section's own page (`PageView`), if it draws one: Sessions with the server browser (M2 F2), People
     /// (crate::people_page), or My Domain's map while the host has one (crate::mydomain).
     fn sync_custom(&mut self, now_unix: u64) -> Option<Box<dyn pe_render::gnomon::PageView>> {
@@ -542,22 +688,29 @@ impl Menu {
         }
         match self.section {
             Section::Sessions => {
-                let b = browser?;
+                // Shipped worlds remain available even if discovery failed to start.
+                if browser.is_none() && self.host.launch().is_none() {
+                    return None;
+                }
                 let plain = self.spec(now_unix);
-                let listing = b.listing();
+                let listing = browser.as_ref().map(|b| b.listing());
                 let view = self.host.sessions();
                 let (access, access_status) =
                     self.host.access().map_or((None, Default::default()), |(a, s)| (Some(a), s));
                 let connected = view.as_ref().map(|v| v.connected.clone()).unwrap_or_default();
                 let behind_s = view.as_ref().and_then(|v| v.behind_s);
                 let here_line = view.as_ref().and_then(|v| v.line);
+                let install = view.as_ref().and_then(|v| v.install.clone());
                 let ctx = crate::sessions_page::Ctx {
-                    listing: Some(&listing),
+                    listing: listing.as_ref(),
                     access,
                     access_status,
                     home: self.host.in_home(),
+                    in_safe: self.host.in_safe_courtyard(),
+                    own_reach: self.host.own_reach(),
+                    label: view.as_ref().map_or("", |v| v.label.as_str()),
                     busy: self.leaving || view.as_ref().is_some_and(|v| v.step.is_some()),
-                    failure: view.and_then(|v| v.failure),
+                    failure: view.as_ref().and_then(|v| v.failure.clone()),
                     session_buttons: plain.buttons,
                     session_lines: plain.lines,
                     now_unix,
@@ -566,6 +719,8 @@ impl Menu {
                     connected,
                     behind_s,
                     here_line: here_line.map(|l| l.0.0),
+                    shipped: view.as_ref().and_then(|v| v.shipped),
+                    install,
                     answers: crate::serve::answers(),
                     served: crate::serve::log().newest(crate::sessions_page::SERVED_ROWS),
                     invited: self.host.invited(),
@@ -579,6 +734,7 @@ impl Menu {
                 // (The Private item) Invite and Remove while the domain has an Access row.
                 let invited = self.host.access().map(|_| self.host.invited());
                 self.people_page.set_invited(invited);
+                self.people_page.set_media(self.host.hidden().map(|h| (h, self.media.clone())));
                 Some(self.people_page.view(&self.others, settings.as_ref()))
             }
             Section::MyDomain => {
@@ -599,7 +755,9 @@ impl Menu {
     fn press_sessions(&mut self, b: u32) {
         let now = self.host.unix_now();
         self.host.log(&format!("menu: sessions page {b:#x}"));
-        self.host.dismiss();
+        if !crate::sessions_page::navigation(b) {
+            self.host.dismiss();
+        }
         if let Some(action) = self.sessions_page.press(b, now) {
             self.sessions_action(action);
         }
@@ -607,7 +765,9 @@ impl Menu {
 
     /// Whether the Sessions page with the server browser is what the open dash shows.
     fn sessions_shown(&self) -> bool {
-        self.open && self.section == Section::Sessions && self.host.browser().is_some()
+        self.open
+            && self.section == Section::Sessions
+            && (self.host.browser().is_some() || self.host.launch().is_some())
     }
 
     /// Keys typed on the window while the Sessions page's address box has the keyboard (crate::sessions_page).
@@ -649,11 +809,35 @@ impl Menu {
                 }
                 None => "Browsing needs the in-game sessions".into(),
             },
-            Action::Travel(id) => {
-                if self.host.travel(id) {
-                    "Travelling…".into()
+            Action::Enter(id) => {
+                if self.host.enter(id) {
+                    "Entering…".into()
                 } else {
-                    "Travelling needs the in-game sessions".into()
+                    "Entering needs the in-game sessions".into()
+                }
+            }
+            Action::EnterHome => {
+                if self.leaving
+                    || self.host.in_home()
+                    || self.host.in_safe_courtyard()
+                    || self.host.sessions().is_some_and(|v| v.step.is_some() || v.connected.iter().any(|c| c.home))
+                {
+                    return;
+                }
+                self.host.my_domain_act(crate::mydomain::Act::Enter, None).unwrap_or_default()
+            }
+            Action::Open(w) => {
+                if self.host.open_shipped(w) {
+                    format!("Opening the {}…", w.name().to_lowercase())
+                } else {
+                    "Opening another world needs the in-game sessions".into()
+                }
+            }
+            Action::StayHere => {
+                if self.host.cancel() {
+                    "You're staying here".into()
+                } else {
+                    String::new()
                 }
             }
             Action::Disconnect(id) => {
@@ -736,7 +920,13 @@ impl Menu {
     /// A section's page now: its title, its buttons, then its lines and the last message.
     pub fn page_of(&self, s: Section, now_unix: u64) -> PanelSpec {
         let mut spec = match s {
-            Section::Sessions => return self.spec(now_unix),
+            Section::Sessions => {
+                let mut page = self.spec(now_unix);
+                if !self.leaving && !self.host.sessions().is_some_and(|v| v.step.is_some()) {
+                    page.buttons.push(Button::new(Section::MyDomain.node(), "Inventory"));
+                }
+                return page;
+            }
             Section::Leave => {
                 let view = self.host.sessions();
                 let swapping = view.as_ref().is_some_and(|v| v.step.is_some());
@@ -762,7 +952,7 @@ impl Menu {
                     buttons.push(Button { id: id::VOICE_UP, label: "Voices louder".into(), enabled: v < 200 });
                     lines.push(format!("Voice volume: {v}%"));
                 }
-                if self.debug_page {
+                if self.configuration == Configuration::Debug {
                     // (12-21 point 3) The debug switches have a page of their own, so Settings fits above the dial.
                     buttons.clear();
                     lines.clear();
@@ -776,22 +966,42 @@ impl Menu {
                         let state = if crate::resimview::shown(*p) { "on" } else { "off" };
                         Button::new(id::RESIM + i as u32, format!("{}: {state}", p.name()))
                     }));
-                    buttons.push(Button::new(id::SETTINGS_BACK, "Back to Settings"));
+                    buttons.push(Button::new(id::SETTINGS_BACK, "Back to Configuration"));
                 } else {
+                    if let Some(l) = self.host.launch() {
+                        let group = match self.configuration {
+                            Configuration::Sound => l.sound(),
+                            Configuration::Display => l.display(),
+                            Configuration::System => l.system(),
+                            Configuration::Debug => unreachable!(),
+                        };
+                        if self.configuration != Configuration::Sound {
+                            buttons.clear();
+                            lines.clear();
+                        }
+                        buttons.extend(group.buttons);
+                        for text in group.lines {
+                            lines.extend(crate::sessions_page::wrapped(&text, 41));
+                        }
+                    }
                     buttons.push(Button::new(id::DEBUG, "Debug views"));
-                    lines.push("Settings will be here: comfort, controls, graphics".into());
+                    buttons.push(Button::new(Section::Leave.node(), Section::Leave.name()));
                 }
                 PanelSpec { left: false, title: None, buttons, lines }
             }
         };
-        spec.title =
-            Some(if s == Section::Settings && self.debug_page { "Debug views".into() } else { s.name().into() });
+        spec.title = Some(match s {
+            Section::Settings if self.configuration == Configuration::Debug => "Debug views".into(),
+            Section::Settings if self.configuration == Configuration::Display => "Display".into(),
+            Section::Settings if self.configuration == Configuration::System => "System".into(),
+            _ => s.name().into(),
+        });
         self.confirming(&mut spec.buttons, now_unix);
         if self.leaving {
             spec.buttons.iter_mut().for_each(|x| x.enabled = false);
         }
         if let Some(m) = &self.message {
-            spec.lines.extend(m.lines().map(String::from));
+            spec.lines.extend(m.lines().map(crate::player_name::dress));
         }
         spec
     }
@@ -802,7 +1012,11 @@ impl Menu {
             && now_unix <= until
             && let Some(x) = b.iter_mut().find(|x| x.id == c)
         {
-            x.label = if c == id::QUIT { "Press again to quit".into() } else { "Press again to join".into() };
+            x.label = match c {
+                id::QUIT => "Press again to quit".into(),
+                id::RESTART => "Press again to restart".into(),
+                _ => "Press again to join".into(),
+            };
         }
     }
 
@@ -812,24 +1026,30 @@ impl Menu {
     }
 
     /// The dial now.
-    /// A desync stands: the dial marks People (crate::desync_choice).
+    /// A desync stands: the dial marks Kin (crate::desync_choice).
     fn standing_alert(&self) -> bool {
         self.host.desync_choice().is_some_and(|c| c.view().alert)
     }
 
     pub fn dial(&self) -> DialSpec {
-        let places = [150.0, 120.0, 90.0, 60.0, 30.0];
-        let mut nodes: Vec<Node> = Section::ALL
+        let mut nodes: Vec<Node> = Section::PRIMARY
             .iter()
-            .zip(places)
-            .map(|(s, t)| Node { id: s.node(), label: s.name().into(), glyph: s.glyph(), place: Place::Hour(t) })
+            .map(|s| Node { id: s.node(), label: s.name().into(), glyph: s.glyph(), place: Place::Orbit })
             .collect();
+        if let Some(v) = self.host.sessions()
+            && v.step.is_none()
+            && v.behind_s.is_some()
+            && self.role(Some(&v)) != Role::Alone
+            && !self.leaving
+        {
+            nodes.push(Node { id: id::CATCH_UP, label: "Catch up".into(), glyph: Glyph::CatchUp, place: Place::Aux });
+        }
         let (label, glyph) = if self.mic_on() { ("Mic on", Glyph::Mic) } else { ("Mic off", Glyph::MicOff) };
         nodes.push(Node { id: id::MIC, label: label.into(), glyph, place: Place::Left });
         nodes.push(Node { id: id::CLOSE, label: "Close".into(), glyph: Glyph::Close, place: Place::Right });
         DialSpec {
             nodes,
-            selected: Some(self.section.node()),
+            selected: Some(self.section.primary().node()),
             alert: self.standing_alert().then_some(Section::People.node()),
         }
     }
@@ -844,7 +1064,9 @@ impl Menu {
             lines.push(step.line(std::time::Instant::now()));
             let cancellable = matches!(
                 step,
-                crate::session::Step::Leaving { .. } | crate::session::Step::Joining { ready: false, .. }
+                crate::session::Step::Leaving { .. }
+                    | crate::session::Step::Joining { ready: false, .. }
+                    | crate::session::Step::Entering { closing: true, .. }
             );
             if cancellable {
                 b.push(Button::new(id::CANCEL, "Cancel"));
@@ -858,13 +1080,13 @@ impl Menu {
                 }
             }
             if let Some(m) = &self.message {
-                lines.extend(m.lines().map(String::from));
+                lines.extend(m.lines().map(crate::player_name::dress));
             }
             return PanelSpec { left: false, title: Some(Section::Sessions.name().into()), buttons: b, lines };
         }
         // The last swap's failure stays until it is dismissed (D3).
         if let Some(f) = view.as_ref().and_then(|v| v.failure.as_ref()) {
-            lines.extend(f.lines().map(String::from));
+            lines.extend(f.lines().map(crate::player_name::dress));
             if view.as_ref().is_some_and(|v| v.rejoin.is_some()) {
                 b.push(Button::new(id::REJOIN, "Ask to join again"));
             }
@@ -881,7 +1103,6 @@ impl Menu {
             // one that started it starts another.
             Role::Opener => {
                 b.push(Button::new(id::NEW_SESSION, "New session"));
-                catch_up(&mut b, view.is_some());
                 if self.host.in_builtins() {
                     lines.push(crate::mydomain::BUILTINS_NOTE.into());
                 }
@@ -889,7 +1110,6 @@ impl Menu {
             }
             Role::Joiner => {
                 b.push(Button::new(id::LEAVE, LEAVE_DOMAIN));
-                catch_up(&mut b, view.is_some());
                 lines.push(who_may_join_line(self.host.access().map(|(a, _)| a.visibility())));
             }
             Role::Alone => {
@@ -907,7 +1127,7 @@ impl Menu {
             }
         }
         if let Some(m) = &self.message {
-            lines.extend(m.lines().map(String::from));
+            lines.extend(m.lines().map(crate::player_name::dress));
         }
         PanelSpec { left: false, title: Some(Section::Sessions.name().into()), buttons: b, lines }
     }
@@ -946,6 +1166,20 @@ impl Menu {
 
     /// Press button `b`.
     pub fn press(&mut self, b: u32) {
+        use pe_render::gnomon::Symbol;
+        // Only a deliberate press changes the illustrated setting. Hover, ray capture and
+        // a scroll release over another row leave the selected model alone.
+        match b {
+            id::DEBUG => self.debug_symbol = Symbol::Debug,
+            id::LAG => self.debug_symbol = Symbol::Lag,
+            id::GROUPS => self.debug_symbol = Symbol::Groups,
+            id::MARKERS => self.debug_symbol = Symbol::Beacon,
+            id::AHEAD => self.debug_symbol = Symbol::Ahead,
+            i if (id::RESIM..id::RESIM + crate::resimview::Part::ALL.len() as u32).contains(&i) => {
+                self.debug_symbol = Symbol::Trace((i - id::RESIM) as usize);
+            }
+            _ => {}
+        }
         if crate::sessions_page::owns(b) {
             return self.press_sessions(b);
         }
@@ -1001,8 +1235,9 @@ impl Menu {
                 Some("Quit the game? Press Quit again to quit.".into())
             }
             id::CLOSE => {
-                self.open = false;
-                self.host.log("menu: closed");
+                if self.open {
+                    self.toggle();
+                }
                 None
             }
             b if (id::SPAWN..id::SPAWN + crate::spawn::Kind::ALL.len() as u32).contains(&b) => {
@@ -1059,14 +1294,39 @@ impl Menu {
                 let part = crate::resimview::Part::ALL[(b - id::RESIM) as usize];
                 Some(crate::resimview::set_shown(part, !crate::resimview::shown(part)))
             }
-            id::DEBUG | id::SETTINGS_BACK => {
-                self.debug_page = b == id::DEBUG;
+            id::RESTART => self.host.launch().map(|l| {
+                let to = !l.headset();
+                let place = if to { "in VR" } else { "on the desktop" };
+                if confirmed {
+                    self.leaving = true;
+                    self.host.relaunch(Relaunch::Display(to));
+                    format!("Restarting {place}…")
+                } else {
+                    self.confirm = Some((b, now + CONFIRM_S));
+                    format!("Restart the game {place}? You leave this domain.")
+                }
+            }),
+            b if (id::SOUND_DOWN..=id::AGENTS).contains(&b) || crate::launch::is_runtime(b) => {
+                self.host.launch().and_then(|l| l.press(b))
+            }
+            id::DEBUG | id::DISPLAY | id::SYSTEM | id::SETTINGS_BACK => {
+                self.section = Section::Settings;
+                self.button_scroll = Pager::default();
+                self.configuration = match b {
+                    id::DEBUG => Configuration::Debug,
+                    id::DISPLAY => Configuration::Display,
+                    id::SYSTEM => Configuration::System,
+                    _ => Configuration::Sound,
+                };
                 self.message = None;
                 None
             }
             b if (id::SECTION..id::SECTION + Section::ALL.len() as u32).contains(&b) => {
+                self.directory_scroll = Pager::default();
+                self.button_scroll = Pager::default();
                 self.section = Section::ALL[(b - id::SECTION) as usize];
-                self.debug_page = false;
+                self.configuration = Configuration::Sound;
+                self.sessions_page.reset_pane();
                 self.message = None;
                 self.people_page.clear();
                 None
@@ -1085,7 +1345,7 @@ impl Menu {
         }
         // People draws its own page, so a dial press's result (the mic switch) goes under its list too
         // (@neon-reviewer).
-        if b == id::MIC
+        if matches!(b, id::MIC | id::CATCH_UP)
             && self.section == Section::People
             && let Some(m) = &self.message
         {
@@ -1093,14 +1353,29 @@ impl Menu {
         }
     }
 
+    /// The menu starts closed: the game starts in the home (the user, 2026-12-01: "no prompts, no ui, nothing"). If the
+    /// home didn't open, the menu has why, so the status line says so until the menu is first opened.
+    pub fn closed(mut self, status: std::sync::Arc<pe_render::notices::StatusLine>) -> Menu {
+        self.open = false;
+        if self.host.sessions().is_some_and(|v| v.failure.is_some()) {
+            status.set_warning(UNOPENED, Some(HOME_UNOPENED));
+            self.unread = Some(status);
+        }
+        self
+    }
+
     fn toggle(&mut self) {
         self.open = !self.open;
+        if let Some(status) = self.unread.take() {
+            status.set_warning(UNOPENED, None);
+        }
         self.host.log(if self.open { "menu: opened" } else { "menu: closed" });
         if self.open {
             self.dash = None; // placed again in front of the head
         } else {
             self.confirm = None;
             self.drag = None;
+            self.scrolling = None;
         }
     }
 
@@ -1137,18 +1412,33 @@ impl Menu {
         PanelSpec { left: false, title: None, buttons, lines: self.host.spawn_status().into_iter().collect() }
     }
 
-    /// The dash is placed again when the head is more than [`REPLACE_M`] from where it was at the placing (review
-    /// L3): a first frame located before the head was tracked, or a walk away from it.
-    fn stale_place(&self, head: pe_seams::Pos, scale: f64) -> bool {
-        self.placed_at.is_some_and(|p| (head - p).length() > REPLACE_M * scale)
+    fn attach(&mut self, parent: pe_render::pose::WorldPose, scale: f64) {
+        self.attachment = self.dash.as_ref().map(|d| {
+            let inv = parent.rot.inverse();
+            (inv * pe_render::pose::offset_vec(d.anchor.pos - parent.pos) / scale, inv * d.anchor.rot)
+        });
     }
 }
 
 impl Ui for Menu {
     fn frame(&mut self, input: &UiInput) -> UiOutput {
+        if let Some(l) = self.host.launch() {
+            l.drew();
+        }
         if input.toggled {
             self.toggle();
         }
+        if let Some(l) = self.host.launch().filter(|_| !input.draw_rays) {
+            l.at_window(self.open, input.toggled && self.open);
+        }
+        // (E2) The dash closes as an Enter's fog begins to: fog doesn't hide it (render.md 6). Opened again, it offers
+        // Cancel.
+        let step = self.host.sessions().and_then(|v| v.step);
+        let closing = matches!(step, Some(crate::session::Step::Entering { closing: true, .. }));
+        if closing && !std::mem::replace(&mut self.fog_closing, closing) && self.open {
+            self.toggle();
+        }
+        self.fog_closing = closing;
         let now = self.host.unix_now();
         let mut out = UiOutput::default();
         self.keyboard = input.keyboard;
@@ -1161,6 +1451,7 @@ impl Ui for Menu {
             && let Some(view) = &input.view
         {
             self.others = others_in(view);
+            self.media = crate::hidden::media_of(view);
         }
         let poses = self.host.dash_poses();
         if poses.is_some()
@@ -1168,33 +1459,49 @@ impl Ui for Menu {
         {
             self.seen = seen_in(view);
         }
-        // The dash while open: placed where the player last put it, relative to their head, or by default in front.
-        // The window draws no rays: it gets the flat arrangement.
+        // The head places it once. Only virtual locomotion carries it after that.
+        let f = input.parent.rot * DVec3::NEG_Z;
+        let parent = input.parent.with_rot(glam::DQuat::from_rotation_y((-f.x).atan2(-f.z)));
+        // The window draws no rays and uses desktop spacing.
         if self.open {
             let arrangement = if input.draw_rays { Arrangement::VR } else { Arrangement::WINDOW };
-            if self.drag.is_none() && self.stale_place(head.pos, scale) {
-                self.dash = None;
+            // Recover an initial untracked pose without mistaking a stick move or turn
+            // for a tracking jump. The camera and feet have different origins.
+            let local_head = parent.rot.inverse() * pe_render::pose::offset_vec(head.pos - parent.pos) / scale;
+            let place_now = self.dash.as_ref().is_none_or(|d| d.arrangement != arrangement)
+                || self.camera_parent != input.camera_parent
+                || self.initial_head.is_some_and(|p| p.distance(local_head) > 1.);
+            if place_now {
+                self.camera_parent = input.camera_parent;
+                self.initial_head = input.draw_rays.then_some(local_head);
             }
-            let (dial, page) = (self.dial(), self.page(now));
+            let (dial, mut page) = (self.dial(), self.page(now));
             let custom = self.sync_custom(now);
-            match self.dash.as_mut() {
-                Some(d) if d.arrangement == arrangement => {
-                    d.dial = dial;
-                    d.set_page(page);
-                    if d.scale != scale {
-                        let a = d.anchor;
-                        d.set_anchor(a, scale);
-                    }
+            let (directory, rails) = self.panels(&mut page, custom.is_some());
+            let place = || {
+                let rel = self.rel.unwrap_or_else(|| Gnomon::default_rel(&arrangement));
+                Gnomon::anchor_at(&head, rel, scale)
+            };
+            if let Some(d) = self.dash.as_mut() {
+                // Moving an open instrument preserves its clock, including an in-flight turn.
+                if place_now {
+                    d.arrangement = arrangement;
+                    d.set_anchor(place(), scale);
+                } else if let Some((offset, rotation)) = self.attachment {
+                    d.set_anchor(parent.moved(parent.rot * offset * scale).with_rot(parent.rot * rotation), scale);
                 }
-                _ => {
-                    let rel = self.rel.unwrap_or_else(|| Gnomon::default_rel(&arrangement));
-                    let anchor = Gnomon::anchor_at(&head, rel, scale);
-                    self.dash = Some(Gnomon::new(dial, page, anchor, scale, arrangement));
-                    self.placed_at = Some(head.pos);
-                }
+                d.dial = dial;
+                d.set_page(page);
+            } else {
+                self.dash = Some(Gnomon::new(dial, page, place(), scale, arrangement));
+            }
+            if place_now {
+                self.attach(parent, scale);
             }
             if let Some(d) = self.dash.as_mut() {
+                d.set_directory(directory, rails);
                 d.set_custom(custom);
+                d.advance(input.now, false);
             }
         }
         self.head = Some(head);
@@ -1233,13 +1540,14 @@ impl Ui for Menu {
                         && (r.at(dist) - d.tip()).length() > DRAG_DEADBAND_M * scale
                     {
                         d.move_tip_to(r.at(dist), &head);
+                        self.attach(parent, scale);
                     }
                 }
                 _ => {
                     self.drag = None;
                     if let Some(d) = &self.dash {
                         self.rel = Some(Gnomon::rel_of(&head, &d.anchor, scale));
-                        self.placed_at = Some(head.pos);
+                        self.attach(parent, scale);
                         self.host.log("menu: moved the dash");
                     }
                 }
@@ -1275,6 +1583,29 @@ impl Ui for Menu {
             {
                 best = Some((On::Wrist(button_at(&w.spec, h.uv)), h.distance, h.point));
             }
+            if matches!(best, Some((On::Dash(_), _, _))) {
+                self.initial_head = None;
+            }
+            if let Some((pointer, side)) = self.scrolling
+                && pointer == r.pointer
+            {
+                if pointer < 3 {
+                    seen[pointer] = true;
+                    out.took[pointer] = true;
+                }
+                if !r.pressed {
+                    self.scrolling = None;
+                    if pointer < 3 {
+                        self.latch[pointer] = None;
+                    }
+                } else if let Some(d) = &self.dash
+                    && let Some(at) = d.rail_fraction(side, r.origin, r.dir)
+                {
+                    hits.push((r, d.rail_point(side, at)));
+                    self.scroll_to(side, at);
+                }
+                continue;
+            }
             // The dragging pointer is the dash's until it lets go, and its ray ends at the tip.
             if self.drag.is_some_and(|(p, _)| p == r.pointer)
                 && let Some(d) = &self.dash
@@ -1309,6 +1640,16 @@ impl Ui for Menu {
                     hits.push((r, point));
                     let click = r.clicks > 0 && mine;
                     match on {
+                        On::Dash(Part::Scroll(side)) => {
+                            if click
+                                && self.scrolling.is_none()
+                                && let Some(at) =
+                                    self.dash.as_ref().and_then(|d| d.rail_fraction(side, r.origin, r.dir))
+                            {
+                                self.scroll_to(side, at);
+                                self.scrolling = r.pressed.then_some((r.pointer, side));
+                            }
+                        }
                         On::Dash(Part::Grip) => {
                             grip = if grip == Grip::Held { grip } else { Grip::Hover };
                             if click && self.drag.is_none() {
@@ -1349,12 +1690,17 @@ impl Ui for Menu {
         for (p, seen) in seen.into_iter().enumerate() {
             if !seen {
                 self.latch[p] = None;
+                if self.scrolling.is_some_and(|(who, _)| who == p) {
+                    self.scrolling = None;
+                }
             }
         }
         // A click that met no button lets go of the keyboard; a button's press decides for itself (Self::press).
         if presses.is_empty() && input.rays.iter().any(|r| r.clicks > 0) {
             self.sessions_page.unfocus();
         }
+        let previous = self.section;
+        let strike = !presses.is_empty() || !points.is_empty();
         for b in presses {
             self.press(b);
         }
@@ -1364,6 +1710,7 @@ impl Ui for Menu {
         } else if !input.typed.is_empty() {
             self.type_sessions(&input.typed);
         }
+        out.menu_open = self.open;
         out.text = self.keyboard && self.sessions_shown() && self.sessions_page.focused();
         if self.section == Section::MyDomain {
             for uv in points {
@@ -1378,19 +1725,46 @@ impl Ui for Menu {
             b.close_all();
         }
         // A press may have changed the page or the dial.
-        let (dial, page) = (self.dial(), self.page(now));
+        let (dial, mut page) = (self.dial(), self.page(now));
         let custom = if self.open { self.sync_custom(now) } else { None };
+        let panels = self.open.then(|| self.panels(&mut page, custom.is_some()));
         if self.open
             && let Some(d) = self.dash.as_mut()
         {
+            if previous != self.section {
+                page_hover = None;
+                page_held = false;
+            }
+            let (directory, rails) = panels.unwrap();
+            d.set_directory(directory, rails);
             d.dial = dial;
             d.set_page(page);
             d.set_custom(custom);
+            d.symbol = match self.section {
+                Section::Settings => Some(match self.configuration {
+                    Configuration::Debug => self.debug_symbol,
+                    Configuration::Sound => pe_render::gnomon::Symbol::Voice,
+                    Configuration::Display => pe_render::gnomon::Symbol::Display,
+                    Configuration::System => pe_render::gnomon::Symbol::System,
+                }),
+                Section::Leave => Some(pe_render::gnomon::Symbol::Door),
+                _ => None,
+            };
+            d.advance(input.now, strike);
             out.overlays.extend(d.overlays(
                 (dial_hover, dial_hover.filter(|_| dial_held)),
                 (page_hover, page_held),
                 grip,
             ));
+        }
+        if !self.open
+            && let Some(d) = self.dash.as_mut()
+        {
+            let tail = d.withdraw(input.now);
+            if tail.is_empty() {
+                self.dash = None;
+            }
+            out.overlays.extend(tail);
         }
         if let Some(w) = self.wrist.as_mut() {
             out.overlays.push(w.overlay(wrist_hover, wrist_hover.filter(|_| wrist_held)));
@@ -1428,6 +1802,10 @@ pub struct AppHost {
     browser: Option<std::sync::Arc<crate::browse::Browser>>,
     /// The local settings store while voice runs (crate::settings).
     settings: Option<crate::settings::Settings>,
+    /// Whose pictures, sounds and files this player hides (crate::hidden).
+    hidden: Option<crate::hidden::Hidden>,
+    /// How the game starts (crate::launch).
+    launch: Option<crate::launch::Launch>,
     /// The dashes' poses for others (crate::dash_pose).
     dash_poses: Option<crate::dash_pose::DashPoses>,
     /// A standing desync (crate::desync_choice).
@@ -1443,6 +1821,8 @@ impl AppHost {
             notes: None,
             browser: None,
             settings: None,
+            hidden: None,
+            launch: None,
             dash_poses: None,
             desync_choice: None,
         }
@@ -1472,6 +1852,18 @@ impl AppHost {
     /// The mic switch, People and the voice volume use `settings`, the store voice reads (crate::settings).
     pub fn with_settings(mut self, settings: crate::settings::Settings) -> AppHost {
         self.settings = Some(settings);
+        self
+    }
+
+    /// People hides a person's pictures, sounds and files through `hidden`, which what draws and plays them reads.
+    pub fn with_hidden(mut self, hidden: crate::hidden::Hidden) -> AppHost {
+        self.hidden = Some(hidden);
+        self
+    }
+
+    /// Settings has the start controls, on `launch`.
+    pub fn with_launch(mut self, launch: crate::launch::Launch) -> AppHost {
+        self.launch = Some(launch);
         self
     }
 
@@ -1520,16 +1912,13 @@ impl MenuHost for AppHost {
     }
 
     fn relaunch(&mut self, r: Relaunch) {
-        if let Some(asker) = &self.sessions {
-            let want = match r {
-                Relaunch::NewSession => crate::session::Want::New,
-            };
-            if !asker.ask(want) {
+        if let (Some(asker), Relaunch::NewSession) = (&self.sessions, &r) {
+            if !asker.ask(crate::session::Want::New) {
                 crate::err!("menu: the session manager has ended");
             }
             return;
         }
-        ask_relaunch(&r);
+        ask_relaunch(&r, self.launch.as_ref().is_none_or(|l| !l.agents_off()));
         self.quit.request_from_app("the menu: restarting");
     }
 
@@ -1545,6 +1934,14 @@ impl MenuHost for AppHost {
         self.settings.clone()
     }
 
+    fn hidden(&self) -> Option<crate::hidden::Hidden> {
+        self.hidden.clone()
+    }
+
+    fn launch(&self) -> Option<crate::launch::Launch> {
+        self.launch.clone()
+    }
+
     fn dash_poses(&self) -> Option<crate::dash_pose::DashPoses> {
         self.dash_poses.clone()
     }
@@ -1557,6 +1954,10 @@ impl MenuHost for AppHost {
         self.sessions.as_ref().is_some_and(|a| a.ask(crate::session::Want::JoinAddress(addr, pinned)))
     }
 
+    fn open_shipped(&mut self, w: crate::shipped::Shipped) -> bool {
+        self.sessions.as_ref().is_some_and(|a| a.ask(crate::session::Want::Shipped(w)))
+    }
+
     fn connect_address(&mut self, addr: crate::address::Target, pinned: Option<pe_seams::MemberKey>) -> bool {
         self.sessions.as_ref().is_some_and(|a| a.ask(crate::session::Want::Connect(addr, pinned)))
     }
@@ -1565,13 +1966,17 @@ impl MenuHost for AppHost {
         self.sessions.as_ref().is_some_and(|a| a.ask(crate::session::Want::Disconnect(id)))
     }
 
-    fn travel(&mut self, id: u32) -> bool {
-        self.sessions.as_ref().is_some_and(|a| a.ask(crate::session::Want::Travel(id)))
+    fn enter(&mut self, id: u32) -> bool {
+        self.sessions.as_ref().is_some_and(|a| a.ask(crate::session::Want::Enter(id)))
     }
 
     fn access(&self) -> Option<(crate::address::AccessNow, crate::address::AccessStatus)> {
         let a = crate::address::access()?;
         a.cached().map(|now| (now, a.status()))
+    }
+
+    fn own_reach(&self) -> Option<pe_world::components::Reach> {
+        crate::address::access()?.own_reach()
     }
 
     fn set_joinable(&mut self, on: bool) {
@@ -1604,6 +2009,9 @@ impl MenuHost for AppHost {
 
     fn in_home(&self) -> bool {
         crate::mydomain::installed().is_some_and(|s| s.is_home())
+    }
+    fn in_safe_courtyard(&self) -> bool {
+        crate::mydomain::installed().is_some_and(|s| s.is_safe_courtyard())
     }
 
     fn cancel(&mut self) -> bool {
@@ -1690,17 +2098,19 @@ static RELAUNCH: std::sync::Mutex<Option<Vec<String>>> = std::sync::Mutex::new(N
 pub const RELAUNCHED: &str = "PE_RELAUNCHED";
 pub const RELAUNCH_PORT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Remember to start pe-app again as `r` asks, once this run has ended.
-pub fn ask_relaunch(r: &Relaunch) {
+/// Remember to start pe-app again as `r` asks, once this run has ended; without its agent options unless `agents`.
+pub fn ask_relaunch(r: &Relaunch, agents: bool) {
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    let args = relaunch_args(std::env::args().skip(1), r, stamp);
+    let args = relaunch_args(std::env::args().skip(1), r, agents, stamp);
     *RELAUNCH.lock().unwrap_or_else(|e| e.into_inner()) = Some(args);
 }
 
 /// This run's arguments for the next: the session flags (`--open`, `--alone`, `--join <address>`) replaced by `r`'s,
 /// and `--log`'s file renamed with `-r<stamp>` (a log is never overwritten). The rest is kept. Everything from
-/// `--agent` on is the agent's command (@api-eng's 1), so it is copied through as it was, after the session flags.
-pub fn relaunch_args(args: impl Iterator<Item = String>, r: &Relaunch, stamp: u64) -> Vec<String> {
+/// `--agent` on is the agent's command (@api-eng's 1), so it is copied through as it was, after the session flags. A
+/// change of display replaces the display's flags too, by `--vr-auto` or `--window`. Without `agents` (the player turned
+/// agent access off, crate::launch) the options that let agents in are left out, the agent's command with them.
+pub fn relaunch_args(args: impl Iterator<Item = String>, r: &Relaunch, agents: bool, stamp: u64) -> Vec<String> {
     let mut out = Vec::new();
     let mut agent = Vec::new();
     let mut it = args;
@@ -1709,8 +2119,16 @@ pub fn relaunch_args(args: impl Iterator<Item = String>, r: &Relaunch, stamp: u6
             "--agent" => {
                 agent.push(a);
                 agent.extend(it.by_ref());
+                if !agents {
+                    agent.clear();
+                }
             }
             "--open" | "--alone" => {}
+            "--mcp-http" | "--mcp-pipe" if !agents => {}
+            "--agent-name" if !agents => {
+                it.next();
+            }
+            "--vr" | "--vr-auto" | "--window" if matches!(r, Relaunch::Display(_)) => {}
             "--join" => {
                 it.next();
             }
@@ -1725,6 +2143,10 @@ pub fn relaunch_args(args: impl Iterator<Item = String>, r: &Relaunch, stamp: u6
     }
     match r {
         Relaunch::NewSession => out.push("--open".into()),
+        Relaunch::Display(vr) => {
+            out.push(if *vr { "--vr-auto" } else { "--window" }.into());
+            out.push("--open".into());
+        }
     }
     out.extend(agent);
     out
@@ -1904,10 +2326,12 @@ mod tests {
         let listing = crate::browse::Listing::default();
         let head = WorldPose { pos: Pos::ORIGIN, rot: DQuat::IDENTITY };
         let anchor = Gnomon::anchor_at(&head, Gnomon::default_rel(&Arrangement::VR), 1.0);
-        let eyes = [-0.032, 0.032].map(|x| {
-            let fov = Fov { left: -0.8, right: 0.7, up: 0.75, down: -0.8 };
-            Camera::placed(head.moved(DVec3::new(x, 0.0, 0.0)), fov, DepthRange::VR)
-        });
+        let facing = |rotation: DQuat| {
+            [-0.032, 0.032].map(|x| {
+                let fov = Fov { left: -0.8, right: 0.7, up: 0.75, down: -0.8 };
+                Camera::placed(head.with_rot(rotation).moved(rotation * DVec3::X * x), fov, DepthRange::VR)
+            })
+        };
         let mut renderer = readback.then(|| {
             TestRenderer::new(AdapterChoice::SoftwareOnly, RenderSettings::default()).expect("software adapter")
         });
@@ -1915,7 +2339,7 @@ mod tests {
             let mut dash = Gnomon::new(menu.dial(), menu.page_of(menu.section, now), anchor, 1.0, Arrangement::VR);
             dash.set_custom(view);
             let (frame, labels) = audit_rendered_text(|| dash.overlays((None, None), (hover, false), Grip::Plain));
-            let page = &frame[2];
+            let page = &frame[frame.len() - 2];
             assert_eq!(page.image.width, width, "{name}");
             assert_eq!(page.image.rgba.len(), (page.image.width * page.image.height * 4) as usize);
             let page_height = f64::from(page.image.height) * METRES_PER_PX;
@@ -1923,10 +2347,13 @@ mod tests {
             assert!(scale > 0.0);
             let expected_width = f64::from(width) * METRES_PER_PX * scale;
             assert!((f64::from(page.size[0]) - expected_width).abs() < 1e-6, "{name}: {:?}", page.size);
+            let eyes = facing(page.pose.rot);
             for eye in eyes {
-                let transform = eye.projection() * eye.model(&page.pose, [page.size[0], page.size[1], 1.0]);
+                let transform = eye.projection() * eye.model(&page.pose, [1.; 3]);
+                let r = page.radius.unwrap();
                 for (x, y) in [(-0.5, -0.5), (-0.5, 0.5), (0.5, -0.5), (0.5, 0.5)] {
-                    let clip = transform * Vec4::new(x, y, 0.0, 1.0);
+                    let angle = page.size[0] * x / r;
+                    let clip = transform * Vec4::new(r * angle.sin(), page.size[1] * y, r * (1. - angle.cos()), 1.0);
                     assert!(clip.x.abs() < clip.w && clip.y.abs() < clip.w, "{name}: {clip:?}");
                 }
             }
@@ -1936,18 +2363,24 @@ mod tests {
             }
             if let Some(renderer) = &mut renderer {
                 let scene = Scene { overlays: frame, ..Scene::default() };
-                let size = [640, 640];
-                let image = renderer
-                    .capture(&scene, eyes[0], size)
-                    .expect("render the dash")
-                    .wait(&renderer.context().device, Duration::from_secs(60))
-                    .expect("read back the dash frame");
-                assert_eq!([image.width, image.height], size);
-                assert!(image.rgba.as_chunks::<4>().0.iter().any(|p| p[0] > 150), "{name}: the dash is visible");
+                let save = std::env::var_os("PE_ARMILLARY_PREVIEW").map(std::path::PathBuf::from);
+                let size = if save.is_some() { [1080, 1080] } else { [640, 640] };
+                for (side, eye) in eyes.into_iter().enumerate() {
+                    let image = renderer
+                        .capture(&scene, eye, size)
+                        .expect("render the dash")
+                        .wait(&renderer.context().device, Duration::from_secs(60))
+                        .expect("read back the dash frame");
+                    if let Some(path) = &save {
+                        std::fs::write(path.join(format!("{name}-{side}.png")), image.encode_png()).unwrap();
+                    }
+                    assert_eq!([image.width, image.height], size);
+                    assert!(image.rgba.as_chunks::<4>().0.iter().any(|p| p[0] > 150), "{name}: the dash is visible");
+                }
             }
         };
 
-        let sessions = |menu: &mut Menu| {
+        let sessions = |menu: &mut Menu, sample: bool| -> Box<dyn pe_render::gnomon::PageView> {
             let plain = menu.spec(now);
             let ctx = crate::sessions_page::Ctx {
                 listing: Some(&listing),
@@ -1960,26 +2393,50 @@ mod tests {
                 access_status: Default::default(),
                 // The home's longer Browsable words, so the render check sees them.
                 home: true,
+                in_safe: false,
+                own_reach: Some(pe_world::components::Reach::Lan),
+                label: "My Domain",
                 busy: false,
                 failure: None,
                 session_buttons: plain.buttons,
                 session_lines: plain.lines,
                 now_unix: now,
                 keyboard: true,
-                connected: Vec::new(),
-                connect_room: true,
+                connected: ["Water Court", "Sunset Terrace"]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, label)| crate::session::Connected {
+                        id: i as u32 + 2,
+                        home: false,
+                        label: label.into(),
+                        role: crate::session::Role::Joiner { opener: pe_seams::MemberKey([i as u8; 32]) },
+                        ready: true,
+                        joining: false,
+                        entering: false,
+                        behind_s: None,
+                        port: None,
+                        line: None,
+                    })
+                    .collect(),
                 behind_s: None,
+                connect_room: false,
                 here_line: None,
+                shipped: None,
+                install: None,
                 answers: true,
                 served: (Vec::new(), 0),
                 invited: Vec::new(),
             };
-            menu.sessions_page.view(&ctx)
+            if sample { Box::new(menu.sessions_page.sample_columns(&ctx)) } else { menu.sessions_page.view(&ctx) }
         };
         for section in Section::ALL {
             menu.section = section;
             let (view, width, hover) = match section {
-                Section::Sessions => (Some(sessions(&mut menu)), 1120, None),
+                Section::Sessions => (Some(sessions(&mut menu, false)), 1120, None),
+                Section::People => {
+                    let others = (1..=16).map(|i| pe_seams::MemberKey([i; 32])).collect::<Vec<_>>();
+                    (Some(menu.people_page.view(&others, None)), 1120, None)
+                }
                 Section::MyDomain => {
                     menu.my_domain.show(&domain, None);
                     (Some(menu.my_domain.view()), 960, Some(PageHit::Button(pe_render::page_map::ICON_BASE)))
@@ -1987,6 +2444,15 @@ mod tests {
                 _ => (None, 960, None),
             };
             check(&menu, view, section.name(), width, hover);
+        }
+        menu.section = Section::Sessions;
+        let sample = sessions(&mut menu, true);
+        check(&menu, Some(sample), "Domain marks", 1120, None);
+        for (id, name) in [(crate::sessions_page::FIND, "Find"), (crate::sessions_page::ACCESS, "Access")] {
+            menu.sessions_page = Default::default();
+            menu.sessions_page.press(id, now);
+            let view = sessions(&mut menu, false);
+            check(&menu, Some(view), name, 1120, None);
         }
         menu.section = Section::MyDomain;
         menu.my_domain.hit(&domain, PageHit::Button(crate::mydomain::bid::TAB));
@@ -1997,7 +2463,7 @@ mod tests {
         check(&menu, None, "Leave as a joiner", 960, None);
         menu.section = Section::Sessions;
         menu.sessions_page = Default::default();
-        let view = sessions(&mut menu);
+        let view = sessions(&mut menu, false);
         check(&menu, Some(view), "Sessions as a joiner", 1120, None);
     }
 
@@ -2033,6 +2499,74 @@ mod tests {
         m.press(Section::People.node());
         m.press(Section::Settings.node());
         assert_eq!(ids(&m), main, "a section change closes Debug views");
+    }
+
+    /// Restart asks first, then ends this run for one on the other display: the display's options change, the rest of the
+    /// line stays. A host with nothing to change shows no page for it.
+    #[test]
+    fn restart_asks_first_and_starts_on_the_other_display() {
+        struct Starts(std::sync::mpsc::Sender<Relaunch>, crate::launch::Launch);
+        impl MenuHost for Starts {
+            fn paste_in(&mut self, _: &str) -> Result<String, String> {
+                Err(String::new())
+            }
+            fn relaunch(&mut self, r: Relaunch) {
+                let _ = self.0.send(r);
+            }
+            fn quit(&mut self) {}
+            fn log(&mut self, _: &str) {}
+            fn unix_now(&self) -> u64 {
+                1_000
+            }
+            fn launch(&self) -> Option<crate::launch::Launch> {
+                Some(self.1.clone())
+            }
+        }
+        let launch = crate::launch::Launch::new(crate::launch::Started {
+            settings: crate::settings::Settings::in_memory(),
+            dir: None,
+            programs: Vec::new(),
+            default: None,
+            named: None,
+            agents: true,
+            access: Default::default(),
+            sound: true,
+        });
+        launch.set_headset(true);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut m = Menu::new(Role::Opener, Box::new(Starts(tx, launch)));
+        m.press(Section::Settings.node());
+        let mut sound = m.page(1000);
+        let (categories, _) = m.panels(&mut sound, false);
+        assert_eq!(
+            categories.buttons.iter().take(3).map(|b| b.label.as_str()).collect::<Vec<_>>(),
+            ["Display", "Sound", "System"]
+        );
+        assert!(sound.buttons.iter().any(|b| b.id == id::SOUND_SWITCH));
+        m.press(id::SYSTEM);
+        let mut system = m.page(1000);
+        m.panels(&mut system, false);
+        assert!(system.lines.join(" ").contains(crate::launch::AGENTS_SAYS));
+        assert!(system.lines.iter().all(|l| l.chars().count() <= 41));
+        assert_eq!(system.buttons.iter().map(|b| b.id).collect::<Vec<_>>(), [id::LOGS, id::AGENTS]);
+        m.press(id::DISPLAY);
+        let restart = |m: &Menu| m.page(1_000).buttons.iter().find(|b| b.id == id::RESTART).unwrap().label.clone();
+        assert_eq!(restart(&m), "Restart on the desktop");
+        m.press(id::RESTART);
+        assert_eq!(restart(&m), "Press again to restart");
+        assert!(rx.try_recv().is_err(), "it asks first");
+        m.press(id::RESTART);
+        assert_eq!(rx.try_recv(), Ok(Relaunch::Display(false)));
+        let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let was = args(&["--vr", "--listen", "127.0.0.1:1", "--join", "192.0.2.1"]);
+        let line = relaunch_args(was.into_iter(), &Relaunch::Display(false), true, 7);
+        assert_eq!(line, args(&["--listen", "127.0.0.1:1", "--window", "--open"]));
+        let back = relaunch_args(line.into_iter(), &Relaunch::Display(true), true, 7);
+        assert_eq!(back, args(&["--listen", "127.0.0.1:1", "--vr-auto", "--open"]));
+        let (mut m, _) = opener(Ok(String::new()), true);
+        m.press(Section::Settings.node());
+        let mut page = m.page(1000);
+        assert!(m.panels(&mut page, false).0.buttons.iter().all(|b| !matches!(b.id, id::DISPLAY | id::SYSTEM)));
     }
 
     /// The Settings page's switch for the lag readout (crate::lag): each press flips it, and its label and the
@@ -2209,7 +2743,7 @@ mod tests {
         }
     }
 
-    /// The dial marks People while a desync stands; Take their world presses only after a 1.5 s hold, once however
+    /// The dial marks Kin while a desync stands; Take their world presses only after a 1.5 s hold, once however
     /// long it's held, and a hold let go early presses nothing and says so.
     #[test]
     fn take_their_world_is_a_hold_and_the_dial_marks_people() {
@@ -2275,9 +2809,10 @@ mod tests {
             pos: Pos::ORIGIN,
             rotation: [0.0, 0.0, 0.0, 1.0],
             own,
+            away: false,
         };
         let mut v = pe_seams::view::FrameView {
-            objects: vec![hand(1, me, true), hand(2, b, false), hand(3, b, false)],
+            objects: vec![hand(1, me, true), hand(2, b, false), hand(3, b, false)].into(),
             ..bare_view()
         };
         assert_eq!(others_in(&v), vec![b], "no bodies: the other player's hands name them, once");
@@ -2300,6 +2835,7 @@ mod tests {
             appearance: None,
             light: None,
             sound: None,
+            face: None,
             radius: 0.05,
             hand_of: Some((of, Hand::Left)),
             body_of: None,
@@ -2320,7 +2856,7 @@ mod tests {
             final_frame: None,
             health: pe_seams::Health::Agreed,
             local_rig: RigTransform { pos: Pos::ORIGIN, rotation: [0.0, 0.0, 0.0, 1.0], scale: 1.0 },
-            objects: vec![],
+            objects: Default::default(),
             effects: vec![],
             retracted: vec![],
             counters: pe_seams::ViewCounters::default(),
@@ -2381,6 +2917,7 @@ mod tests {
             pos: head.pos,
             rotation: [q.x, q.y, q.z, q.w],
             own: false,
+            away: false,
         }
     }
 
@@ -2425,16 +2962,13 @@ mod tests {
             objects: vec![
                 hand_object(1, ghost, false, place(4.0, 0.6)),
                 hand_object(2, drifter, false, place(-4.0, 0.0)),
-            ],
+            ]
+            .into(),
             ..bare_view()
         };
         let with = UiInput { view: Some(Arc::new(view)), ..input(None, 0, false, false) };
         let out = m.frame(&with).overlays;
-        assert_eq!(
-            out.len(),
-            plain + 4,
-            "two outlines of a dial and a gnomon each: not the liar's, drifter's or stranger's"
-        );
+        assert_eq!(out.len(), plain + 4, "two blank hoops each: not the liar's, drifter's or stranger's");
         let at = |p: &DashPose, a: &Arrangement| {
             let anchor = pe_render::pose::WorldPose { pos: p.at, rot: glam::DQuat::from_rotation_y(f64::from(p.yaw)) };
             pe_render::gnomon::outline_overlays(&anchor, 1.0, a)
@@ -2573,27 +3107,49 @@ mod tests {
         assert!(m.spec(1_000).lines[0].contains("up to 15 s"), "{:?}", m.spec(1_000).lines);
         view.lock().unwrap().step = Some(crate::session::Step::Opening { since });
         assert_eq!(ids(&m), [id::QUIT, id::CLOSE]);
-        // Quit still asks first, and its button says so.
+        // (E2) An Enter can be called off while its fog closes in, not once the domains change.
+        let entering = |closing| Some(crate::session::Step::Entering { to: "Ana's".into(), since, closing });
+        view.lock().unwrap().step = entering(true);
+        assert_eq!(ids(&m), [id::CANCEL, id::QUIT, id::CLOSE]);
+        view.lock().unwrap().step = entering(false);
+        assert_eq!(ids(&m), [id::QUIT, id::CLOSE]);
+        // The dash, open since the launch, closes as the fog begins to close, once: opened again, it stays.
+        m.frame(&input(None, 0, false, false));
+        assert!(m.open);
+        view.lock().unwrap().step = entering(true);
+        m.frame(&input(None, 0, false, false));
+        assert!(!m.open, "fog doesn't hide the dash, so it closes");
+        m.frame(&input(None, 0, true, false));
+        m.frame(&input(None, 0, false, false));
+        assert!(m.open, "opened in the fog, for its Cancel");
+        // Quit still asks first, and its button says so. The fog still closes in, so Cancel stands before it.
         m.press(id::QUIT);
-        assert_eq!(m.spec(1_000).buttons[0].label, "Press again to quit");
+        let spec = m.spec(1_000);
+        let quit = spec.buttons.iter().find(|b| b.id == id::QUIT).expect("Quit");
+        assert_eq!(quit.label, "Press again to quit");
         m.press(id::QUIT);
         assert_eq!(calls(&log), ["cancel true", "quit"]);
     }
 
-    /// (The slow member's jump; the user's ruling (b)) In a session the manager runs, Catch up is always on the
-    /// Sessions page, behind or not, for either role; a press asks the manager and the page says it's under way. The
-    /// world alone and a menu with no manager offer none.
     #[test]
-    fn catch_up_is_always_on_the_sessions_page_in_a_session() {
+    fn catch_up_is_fixed_and_only_appears_while_behind() {
         let (mut m, log, view) = in_game(Err("x".into()));
-        assert_eq!(ids(&m), [id::NEW_SESSION, id::CATCH_UP]);
+        let visible = |m: &Menu| m.dial().nodes.iter().any(|n| n.id == id::CATCH_UP && n.place == Place::Aux);
+        assert!(!visible(&m));
+        assert!(!ids(&m).contains(&id::CATCH_UP));
+        view.lock().unwrap().behind_s = Some(2);
+        for s in Section::ALL {
+            m.section = s;
+            assert!(visible(&m));
+        }
+        m.section = Section::Sessions;
         m.press(id::CATCH_UP);
         assert_eq!(calls(&log), ["catch up"]);
         assert!(m.spec(1_000).lines.iter().any(|l| l == "Catching up…"), "{:?}", m.spec(1_000).lines);
         view.lock().unwrap().role = Some(crate::session::Role::Joiner { opener: pe_seams::MemberKey([1; 32]) });
-        assert!(ids(&m).contains(&id::CATCH_UP));
+        assert!(visible(&m));
         view.lock().unwrap().role = Some(crate::session::Role::Alone);
-        assert!(!ids(&m).contains(&id::CATCH_UP), "no one to catch up with");
+        assert!(!visible(&m), "no one to catch up with");
         let (m, _) = opener(Err("x".into()), false);
         assert!(!m.spec(1_000).buttons.iter().any(|b| b.id == id::CATCH_UP), "no manager, no session to catch up in");
     }
@@ -2610,7 +3166,7 @@ mod tests {
         assert_eq!(calls(&log), ["dismiss"]);
         assert!(!m.spec(1_000).buttons.iter().any(|b| b.id == id::DISMISS));
         view.lock().unwrap().role = Some(crate::session::Role::Joiner { opener: pe_seams::MemberKey([1; 32]) });
-        assert_eq!(ids(&m), [id::LEAVE, id::CATCH_UP]);
+        assert_eq!(ids(&m), [id::LEAVE]);
         let leave: Vec<u32> = m.page_of(Section::Leave, 1_000).buttons.iter().map(|b| b.id).collect();
         assert_eq!(leave, [id::LEAVE, id::QUIT], "the Leave page follows the manager too");
         view.lock().unwrap().role = Some(crate::session::Role::Opener {
@@ -2626,14 +3182,24 @@ mod tests {
         let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let was = args(&["--vr", "--preset", "plane", "--join", "192.168.1.20", "--log", "/l/run.log", "--alone"]);
         assert_eq!(
-            relaunch_args(was.clone().into_iter(), &Relaunch::NewSession, 7),
+            relaunch_args(was.clone().into_iter(), &Relaunch::NewSession, true, 7),
             args(&["--vr", "--preset", "plane", "--log", "/l/run-r7.log", "--open"])
         );
         // The agent's command is its own (@api-eng's 1): copied through, after the session flags.
         let with_agent = args(&["--vr", "--join", "10.0.0.2", "--agent", "python", "x.py", "--log", "a", "--open"]);
         assert_eq!(
-            relaunch_args(with_agent.into_iter(), &Relaunch::NewSession, 7),
+            relaunch_args(with_agent.into_iter(), &Relaunch::NewSession, true, 7),
             args(&["--vr", "--open", "--agent", "python", "x.py", "--log", "a", "--open"])
+        );
+        // Access the player turned off stays off (@design-reviewer): no option lets an agent in again.
+        let served = args(&["--mcp-http", "--vr", "--mcp-pipe", "--agent-name", "a", "--agent", "python", "x.py"]);
+        assert_eq!(
+            relaunch_args(served.clone().into_iter(), &Relaunch::Display(false), false, 7),
+            args(&["--window", "--open"])
+        );
+        assert_eq!(
+            relaunch_args(served.into_iter(), &Relaunch::Display(false), true, 7),
+            args(&["--mcp-http", "--mcp-pipe", "--agent-name", "a", "--window", "--open", "--agent", "python", "x.py"])
         );
         assert_eq!(renamed("trace", 9), "trace-r9");
         assert_eq!(renamed("/a/b/cuts.txt", 9), "/a/b/cuts-r9.txt");
@@ -2816,6 +3382,8 @@ mod tests {
         }
         let grip = RigPose { position: [-0.2, 1.1, -0.3], orientation: [0.0, 0.0, 0.0, 1.0] };
         UiInput {
+            camera_parent: false,
+            parent: pe_render::pose::WorldPose { pos: rig.pos, rot: glam::DQuat::IDENTITY },
             now: HostTime(0),
             head,
             scale: 1.0,
@@ -2838,8 +3406,47 @@ mod tests {
         m.dash.as_ref().and_then(|d| d.node_point(n))
     }
 
-    /// The dash's four parts: the dial, the gnomon, the page and the grip.
-    const DASH: usize = 4;
+    /// Ten mechanical layers, three stations, mic and close, the page and the grip.
+    const DASH: usize = 10 + 3 + 2 + 3 + 5; // including the central proof and two guides per panel
+
+    /// (The user, 2026-12-01: "no prompts, no ui, nothing") Started in the home, the menu is closed: nothing is drawn but
+    /// its wrist button, and a click meets nothing. The first frames may come before the headset is tracked or on a
+    /// head; opened later, the menu stands in front of the head as it is then. Red with the menu left open.
+    #[test]
+    fn a_menu_that_starts_closed_opens_in_front_of_the_head_as_it_is_then() {
+        let (m, log) = opener(Err("x".into()), true);
+        let status = std::sync::Arc::new(pe_render::notices::StatusLine::default());
+        let mut m = m.closed(status.clone());
+        let mut desk = input(Some(at([0.0, 1.2, -1.0])), 1, false, true);
+        desk.head.pos = Pos::ORIGIN;
+        let out = m.frame(&desk);
+        assert!(!m.is_open() && m.dash.is_none() && out.overlays.len() < DASH, "closed at the start");
+        assert!(!out.took[1] && !out.menu_open, "the click is the world's");
+        assert_eq!(status.get(), None, "nothing to tell");
+        let worn = input(None, 0, true, false);
+        assert!(m.frame(&worn).menu_open && m.is_open());
+        let anchor = m.dash.as_ref().expect("the dash").anchor.pos;
+        let front = Gnomon::anchor_at(&worn.head, Gnomon::default_rel(&Arrangement::VR), 1.0).pos;
+        assert!((anchor - front).length() < 1e-6, "in front of the head, not of the desk: {anchor:?}");
+        assert!(calls(&log).is_empty());
+    }
+
+    /// A home that didn't open is told with the menu closed too, in VR as in the window: the status line says that the
+    /// menu has why, for as long as the menu wasn't opened. Red with nothing said.
+    #[test]
+    fn a_closed_menu_says_that_the_home_didnt_open_until_it_is_opened() {
+        let (m, _, view) = in_game(Err("x".into()));
+        view.lock().unwrap().failure = Some("My Domain couldn't be opened, because the disk is full.".into());
+        let status = std::sync::Arc::new(pe_render::notices::StatusLine::default());
+        let mut m = m.closed(status.clone());
+        for _ in 0..3 {
+            m.frame(&input(None, 0, false, false));
+            assert_eq!(status.get().as_deref(), Some(HOME_UNOPENED));
+        }
+        m.frame(&input(None, 0, true, false));
+        assert_eq!(status.get(), None, "the menu says it now");
+        assert!(m.spec(1_000).lines.iter().any(|l| l.contains("the disk is full")));
+    }
 
     #[test]
     fn a_click_presses_the_button_the_ray_points_at_and_the_toggle_closes_the_menu() {
@@ -2863,18 +3470,81 @@ mod tests {
     }
 
     #[test]
+    fn panels_grow_from_points_and_close_without_taking_input() {
+        let (mut m, log) = opener(Err("x".into()), true);
+        let frame = |m: &mut Menu, t, toggle, target: Option<Pos>| {
+            let mut i = input(target, u32::from(target.is_some()), toggle, false);
+            i.now = HostTime::from_millis(t);
+            m.frame(&i)
+        };
+        let width = |o: &UiOutput| o.overlays[o.overlays.len() - 2].size[0];
+        let start = frame(&mut m, 0, false, None);
+        let deployed = frame(&mut m, 2000, false, None);
+        assert!(width(&start) < width(&deployed) * 0.05);
+        let close = frame(&mut m, 2100, true, None);
+        assert!(!m.is_open());
+        assert_eq!(width(&close), width(&deployed));
+        let new = button(&m, id::NEW_SESSION);
+        let halfway = frame(&mut m, 2370, false, new);
+        assert!(!halfway.took[1]);
+        assert!(width(&halfway) < width(&close) && width(&halfway) > width(&start));
+        assert!(frame(&mut m, 3000, false, None).overlays.is_empty());
+        assert!(!calls(&log).contains(&"relaunch NewSession".into()));
+    }
+
+    #[test]
+    fn a_second_ray_can_change_pages_while_the_band_is_still_turning() {
+        let (mut m, _) = opener(Err("x".into()), true);
+        let frame = |m: &mut Menu, t, select: Option<Section>| {
+            let aim = select.and_then(|s| node(m, s.node()));
+            let mut i = input(aim, u32::from(select.is_some()), false, false);
+            i.now = HostTime::from_millis(t);
+            m.frame(&i)
+        };
+        frame(&mut m, 0, None);
+        frame(&mut m, 1800, None);
+        let people = node(&m, Section::People.node());
+        let out = frame(&mut m, 1800, Some(Section::People));
+        assert!(out.took[1]);
+        assert_eq!(m.section(), Section::People);
+        assert_eq!(node(&m, Section::People.node()), people, "the press starts from the displayed pose");
+        frame(&mut m, 2090, None);
+        assert_ne!(node(&m, Section::People.node()), people);
+        let settings = node(&m, Section::Settings.node());
+        let out = frame(&mut m, 2090, Some(Section::Settings));
+        assert!(out.took[1]);
+        assert_eq!(m.section(), Section::Settings);
+        assert_eq!(node(&m, Section::Settings.node()), settings);
+        frame(&mut m, 3100, None);
+        assert_ne!(node(&m, Section::Settings.node()), settings);
+    }
+
+    #[test]
     fn the_dial_opens_each_section_and_close_closes_the_dash() {
         let (mut m, log) = opener(Err("x".into()), true);
         m.frame(&input(None, 0, false, false));
-        for s in Section::ALL {
+        for s in Section::PRIMARY {
             let n = node(&m, s.node());
             m.frame(&input(n, 1, false, false));
             assert_eq!(m.section(), s);
             m.frame(&input(None, 0, false, false));
-            assert_eq!(m.dash.as_ref().unwrap().page.spec.title.as_deref(), Some(s.name()), "its page shows");
+            assert_eq!(
+                m.dash.as_ref().unwrap().page.spec.title.as_deref(),
+                Some(if s == Section::Settings { "Voice" } else { s.name() }),
+                "its page shows"
+            );
         }
         // Leave · Quit holds Quit, which still asks first.
-        m.frame(&input(node(&m, Section::Leave.node()), 1, false, false));
+        for child in [Section::MyDomain, Section::Leave] {
+            let parent = child.primary();
+            m.frame(&input(node(&m, parent.node()), 1, false, false));
+            m.frame(&input(None, 0, false, false));
+            let at = button(&m, child.node()).expect("subpage on parent");
+            m.frame(&input(Some(at), 1, false, false));
+            assert_eq!(m.section(), child);
+            assert_eq!(m.dial().selected, Some(parent.node()));
+            m.frame(&input(None, 0, false, false));
+        }
         m.frame(&input(None, 0, false, false));
         let quit = button(&m, id::QUIT);
         m.frame(&input(quit, 1, false, false));
@@ -2921,28 +3591,123 @@ mod tests {
     }
 
     #[test]
-    fn the_dash_follows_a_head_that_moved_more_than_a_metre_since_it_was_placed() {
+    fn configuration_projects_an_icon_inside_the_globe_with_true_depth() {
         let (mut m, _) = opener(Err("x".into()), true);
-        // The first frame located before tracking: the head at the rig's origin.
-        let mut first = input(None, 0, false, false);
-        first.head.pos = at([0.0, 0.0, 0.0]);
-        m.frame(&first);
-        let low = m.dash.as_ref().unwrap().anchor.pos;
-        // Tracked a frame later, 1.6 m up: placed again in front of the real head.
-        m.frame(&input(None, 0, false, false));
-        let placed = m.dash.as_ref().unwrap().anchor.pos;
-        assert!((placed - low).length() > 1.0, "re-placed");
-        let a = Arrangement::VR;
-        assert!((placed - at([0.0, 1.6 - a.down, -a.ahead])).length() < 1e-6, "the rig pose is f32");
-        // A small move of the head leaves it where it is.
-        let mut near = input(None, 0, false, false);
-        near.head.pos = at([0.3, 1.6, 0.0]);
-        m.frame(&near);
-        assert_eq!(m.dash.as_ref().unwrap().anchor.pos, placed);
+        m.press(Section::Settings.node());
+        m.press(id::DEBUG);
+        let mut i = input(None, 0, false, false);
+        m.frame(&i);
+        i.now = HostTime::from_millis(3000);
+        let view = m.frame(&i);
+        let g = m.dash.as_ref().unwrap();
+        let globe_y = g.arrangement.height * 0.5 + 0.008;
+        let mut z = vec![];
+        for o in &view.overlays {
+            let p = g.anchor.rot.inverse() * pe_render::pose::offset_vec(o.pose.pos - g.anchor.pos);
+            if p.x.abs() < 0.14 && (p.y - globe_y).abs() < 0.14 && o.size[0] < 0.23 {
+                z.push(p.z);
+            }
+        }
+        assert!(z.len() >= 3, "the debug category needs a model in the empty globe");
+        assert!(z.iter().any(|a| z.iter().any(|b| (a - b).abs() > 0.055)), "flat icon");
     }
 
     #[test]
-    fn the_window_gets_the_flat_arrangement() {
+    fn the_scroll_rail_keeps_the_ray_through_release_over_a_switch() {
+        let (mut m, _) = opener(Err("x".into()), true);
+        m.press(Section::Settings.node());
+        m.press(id::DEBUG);
+        m.frame(&input(None, 0, false, false));
+        let point = |m: &Menu, at| m.dash.as_ref().unwrap().rail_point(1, at);
+        assert_eq!(m.button_scroll.fraction(), Some(0.));
+        let hit = m.frame(&input(Some(point(&m, 0.)), 1, false, false));
+        assert!(hit.took[1]);
+        assert_eq!(m.scrolling, Some((1, 1)));
+        let mut drag = input(Some(point(&m, 1.)), 0, false, false);
+        drag.rays[0].pressed = true;
+        m.frame(&drag);
+        assert_eq!(m.button_scroll.fraction(), Some(1.));
+        let last = m.dash.as_ref().unwrap().page.spec.buttons.last().unwrap().id;
+        let before = m.message.clone();
+        let mut release = input(button(&m, last), 1, false, false);
+        release.rays[0].pressed = false;
+        assert!(m.frame(&release).took[1]);
+        assert!(m.scrolling.is_none());
+        assert_eq!(m.message, before);
+        assert_eq!(m.dash.as_ref().unwrap().symbol, Some(pe_render::gnomon::Symbol::Debug));
+    }
+
+    #[test]
+    fn desktop_body_changes_keep_the_dash_in_front_of_the_head() {
+        let (mut m, _) = opener(Err("x".into()), true);
+        let mut i = input(None, 0, false, false);
+        i.draw_rays = false;
+        let feet = i.parent;
+        let expected = Gnomon::anchor_at(&i.head, Gnomon::default_rel(&Arrangement::WINDOW), i.scale);
+        for camera in [true, false, true] {
+            i.camera_parent = camera;
+            i.parent = if camera { i.head } else { feet };
+            m.frame(&i);
+            assert!((m.dash.as_ref().unwrap().anchor.pos - expected.pos).length() < 1e-7, "camera={camera}");
+        }
+    }
+
+    #[test]
+    fn an_untouched_dash_recovers_from_a_headset_on_the_floor() {
+        let (mut m, _) = opener(Err("x".into()), true);
+        let mut i = input(None, 0, false, false);
+        let head = i.head;
+        i.head.pos = Pos::ORIGIN;
+        m.frame(&i);
+        i.head = head;
+        m.frame(&i);
+        let expected = Gnomon::anchor_at(&head, Gnomon::default_rel(&Arrangement::VR), i.scale);
+        assert!((m.dash.as_ref().unwrap().anchor.pos - expected.pos).length() < 1e-7);
+    }
+
+    #[test]
+    fn only_rig_motion_carries_the_open_dash() {
+        let (mut m, _) = opener(Err("x".into()), true);
+        let mut i = input(None, 0, false, false);
+        m.frame(&i);
+        let anchor = m.dash.as_ref().unwrap().anchor;
+        // Merely pointing at the menu finishes initial placement, even without clicking.
+        let target = button(&m, id::NEW_SESSION).unwrap();
+        m.frame(&input(Some(target), 0, false, false));
+        i.head.pos = at([1.7, 1.6, 0.]);
+        m.frame(&i);
+        assert_eq!(m.dash.as_ref().unwrap().anchor, anchor, "physical steps must leave the dash in place");
+        i.parent.pos = at([0.14, 0., -0.1]);
+        let turn = glam::DQuat::from_rotation_y(0.74);
+        i.parent.rot = turn * glam::DQuat::from_rotation_x(0.23);
+        m.frame(&i);
+        let carried = m.dash.as_ref().unwrap().anchor;
+        let expected = i.parent.moved(turn * pe_render::pose::offset_vec(anchor.pos - Pos::ORIGIN));
+        assert!((carried.pos - expected.pos).length() < 1e-7);
+        assert!(carried.rot.abs_diff_eq(turn * anchor.rot, 1e-7));
+    }
+
+    #[test]
+    fn replacing_the_open_dash_keeps_the_globe_deployed() {
+        for walk in [true, false] {
+            let (mut m, _) = opener(Err("x".into()), true);
+            let mut i = input(None, 0, false, false);
+            let closed = m.frame(&i).overlays[0].size[0];
+            i.now = HostTime::from_millis(3000);
+            let open = m.frame(&i).overlays[0].size[0];
+            assert!(open > 5.0 * closed);
+            if walk {
+                i.head.pos = at([1.6, 1.6, 0.0]);
+            } else {
+                i.draw_rays = false;
+            }
+            let moved = m.frame(&i).overlays[0].size[0];
+            assert!(moved > 0.8 * open, "walk={walk} globe shrank from {open} to {moved}");
+        }
+    }
+
+    #[test]
+    fn the_window_gets_the_desktop_arrangement() {
         let (mut m, _) = opener(Err("x".into()), true);
         let mut i = input(None, 0, false, false);
         i.draw_rays = false;

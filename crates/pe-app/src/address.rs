@@ -24,6 +24,7 @@
 //!   one (an older build's) can't be dialled, which [`not_joinable`] says at once (@design-reviewer's M2 on a7c55f9df).
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -857,6 +858,28 @@ pub enum AccessField {
     Private,
 }
 
+impl AccessField {
+    /// Its value in the row.
+    fn code(self, now: &AccessNow) -> u32 {
+        match self {
+            AccessField::Joinable => now.joinable.into(),
+            AccessField::Reach => now.reach.code(),
+            AccessField::Browsable => now.browsable.into(),
+            AccessField::Private => now.private.into(),
+        }
+    }
+
+    /// Its name in the world's `Access` row.
+    fn name(self) -> &'static str {
+        match self {
+            AccessField::Joinable => "joinable",
+            AccessField::Reach => "reach",
+            AccessField::Browsable => "browsable",
+            AccessField::Private => "private",
+        }
+    }
+}
+
 /// The last change's result of each setting, for the page and the console.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AccessStatus {
@@ -889,9 +912,54 @@ pub struct AccessEdit {
     read: Mutex<AccessRead>,
     /// (The Private item) The invited list's last read and when, as `read`.
     invited: Mutex<Option<(Instant, Vec<MemberKey>)>>,
+    /// The home's own network level, when this session is the home.
+    home: Option<HomeReach>,
+    /// The session ended ([`AccessEdit::end`]): a change that still waits to be taken is given up.
+    ended: Arc<AtomicBool>,
+    turns: Arc<Mutex<Turns>>,
+    /// Held while a change is asked for, so that a newer one of the same setting is taken after an older one.
+    asking: Arc<Mutex<()>>,
 }
 
-/// How long a change is asked again while pe-api answers not ready or rate limited.
+/// Each setting's newest change, by its number, and whether it still waits to be taken.
+#[derive(Default)]
+struct Turns([(u64, bool); 4]);
+
+/// One change's place among the changes of the settings it is to. While a machine is behind, changes wait side by side,
+/// and a newer one of a setting takes the older one's place there.
+struct Turn {
+    turns: Arc<Mutex<Turns>>,
+    mine: Vec<(AccessField, u64)>,
+}
+
+impl Turn {
+    /// Whether this is still the newest change of `f`.
+    fn holds(&self, f: AccessField) -> bool {
+        let t = self.turns.lock().unwrap_or_else(|e| e.into_inner());
+        self.mine.iter().any(|(x, n)| *x == f && t.0[f as usize].0 == *n)
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        let mut t = self.turns.lock().unwrap_or_else(|e| e.into_inner());
+        for (f, n) in &self.mine {
+            let newest = &mut t.0[*f as usize];
+            if newest.0 == *n {
+                newest.1 = false;
+            }
+        }
+    }
+}
+
+/// A change of the settings: its label, and each setting's new value.
+struct Change {
+    label: String,
+    values: Vec<(AccessField, u32)>,
+}
+
+/// How long something is waited for that may never come: a world's Access row, or the world showing a change it took. A
+/// change waits as long as the session runs while pe-api answers not ready.
 pub const ACCESS_RETRY: Duration = Duration::from_secs(10);
 /// How often [`AccessEdit::cached`] reads the world again.
 pub const ACCESS_READ_EVERY: Duration = Duration::from_millis(500);
@@ -899,54 +967,93 @@ pub const ACCESS_READ_EVERY: Duration = Duration::from_millis(500);
 static ACCESS: Mutex<Option<Arc<AccessEdit>>> = Mutex::new(None);
 
 /// The file beside the identity that keeps this machine's own choice of who may join: its network level and whether
-/// its domains are joinable, `lan joinable` or `anyone closed` (an older build's single word, `closed`, `lan` or
-/// `internet`, still reads: closed is LAN and VPN, not joinable).
+/// its domains are joinable, `lan joinable`, `anyone closed`, or `unset closed` while no level was ever chosen (an
+/// older build's single word, `closed`, `lan` or `internet`, still reads: closed is LAN and VPN, not joinable).
 pub const CARRIED_FILE: &str = "who-may-join.txt";
+
+/// The network level a new domain starts at while its player never chose one (the user, 2026-12-22: "Start as
+/// "Anyone"", and, having seen what a stranger who joins can do, "we'll just allow it for now without restrictions").
+/// The home has a level of its own ([`HomeReach`]).
+pub const NEW_REACH: Reach = Reach::Anyone;
+
+/// The home's own network level, which only its player's own choice there changes: `domain.toml`'s, kept by the home's
+/// saver (`crate::home`). A choice made in another domain never reaches it, so a home whose Private is switched off
+/// stays at LAN and VPN until its player opens the home itself to anyone (@design-reviewer).
+pub type HomeReach = Arc<Mutex<Reach>>;
+
+/// This machine's own choice of who may join: the network level, `None` while it never chose one, and joinable.
+pub type Choice = (Option<Reach>, bool);
 
 /// This machine's own last choice of the network level and joinable, and the file it lives in: `None` until
 /// [`load_carried`] (a test process never loads one, so nothing it sets carries over into another test's session).
-static CARRIED: Mutex<Option<((Reach, bool), std::path::PathBuf)>> = Mutex::new(None);
+static CARRIED: Mutex<Option<(Choice, std::path::PathBuf)>> = Mutex::new(None);
 
 /// Load this machine's choice of the network level and joinable from `dir`'s [`CARRIED_FILE`] (the user's bug, 11-29:
-/// the choice reset on every domain change). Without the file, or with text it can't read, it is LAN and VPN,
-/// joinable, as a new world starts (the user's 2a). From now on every change that applies is written back, and every
-/// session this machine opens takes it ([`carry_over`]).
-pub fn load_carried(dir: &std::path::Path) -> (Reach, bool) {
+/// the choice reset on every domain change). Without the file, or with text it can't read, it is joinable, with no
+/// level chosen. From now on every change that applies is written back, and every session this machine opens takes it
+/// ([`carry_over`]).
+pub fn load_carried(dir: &std::path::Path) -> Choice {
     let path = dir.join(CARRIED_FILE);
     let v = read_carried(&path);
     *CARRIED.lock().unwrap_or_else(|e| e.into_inner()) = Some((v, path));
     v
 }
 
-/// The choice `path` holds (see [`CARRIED_FILE`]); LAN and VPN, joinable, without the file or with text it can't read.
-fn read_carried(path: &std::path::Path) -> (Reach, bool) {
-    std::fs::read_to_string(path).ok().and_then(|t| parse_carried(&t)).unwrap_or((Reach::Lan, true))
+/// The choice `path` holds (see [`CARRIED_FILE`]); joinable, with no level chosen, without the file or with text it
+/// can't read.
+fn read_carried(path: &std::path::Path) -> Choice {
+    std::fs::read_to_string(path).ok().and_then(|t| parse_carried(&t)).unwrap_or((None, true))
 }
 
-/// `lan joinable`, `anyone closed`; or an older build's single word.
-fn parse_carried(t: &str) -> Option<(Reach, bool)> {
+/// The word [`CARRIED_FILE`] holds for a level never chosen.
+const UNSET: &str = "unset";
+
+/// `lan joinable`, `anyone closed`, `unset closed`; or an older build's single word.
+fn parse_carried(t: &str) -> Option<Choice> {
     let mut words = t.split_whitespace();
     let first = words.next()?;
     match words.next() {
-        None => Visibility::parse(first).map(Visibility::split),
+        None => Visibility::parse(first).map(Visibility::split).map(|(reach, joinable)| (Some(reach), joinable)),
         Some(j) => {
             let joinable = match j.to_ascii_lowercase().as_str() {
                 "joinable" => true,
                 "closed" => false,
                 _ => return None,
             };
-            Some((Reach::parse(first)?, joinable))
+            let reach = if first.eq_ignore_ascii_case(UNSET) { None } else { Some(Reach::parse(first)?) };
+            Some((reach, joinable))
         }
     }
 }
 
 /// The text [`parse_carried`] reads.
-fn carried_text((reach, joinable): (Reach, bool)) -> String {
-    format!("{} {}\n", reach.as_str(), if joinable { "joinable" } else { "closed" })
+fn carried_text((reach, joinable): Choice) -> String {
+    format!("{} {}\n", reach.map_or(UNSET, Reach::as_str), if joinable { "joinable" } else { "closed" })
+}
+
+/// What a session this machine opens takes, as (network level, joinable), `None` leaving the world's: `chosen` is this
+/// machine's choice, if one was loaded, and `home` the home's own level when the session is the home, which `chosen`'s
+/// level never touches.
+fn taken(chosen: Option<Choice>, home: Option<Reach>) -> (Option<Reach>, Option<bool>) {
+    let reach = home.or(chosen.map(|(reach, _)| reach.unwrap_or(NEW_REACH)));
+    (reach, chosen.map(|(_, joinable)| joinable))
+}
+
+/// A change of the network level or joinable made here applied: in the `home` the level is the home's own, anywhere
+/// else it is this machine's choice for the domains it opens.
+fn chose(home: Option<&HomeReach>, reach: Option<Reach>, joinable: Option<bool>) {
+    match (home, reach) {
+        (Some(h), Some(r)) => *h.lock().unwrap_or_else(|e| e.into_inner()) = r,
+        (None, Some(_)) => return remember(reach, joinable),
+        (_, None) => {}
+    }
+    if joinable.is_some() {
+        remember(None, joinable);
+    }
 }
 
 /// This machine's carried choice, once [`load_carried`] ran.
-pub fn carried() -> Option<(Reach, bool)> {
+pub fn carried() -> Option<Choice> {
     CARRIED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(v, _)| *v)
 }
 
@@ -955,48 +1062,65 @@ pub fn carried() -> Option<(Reach, bool)> {
 fn remember(reach: Option<Reach>, joinable: Option<bool>) {
     let mut c = CARRIED.lock().unwrap_or_else(|e| e.into_inner());
     let Some((now, path)) = c.as_mut() else { return };
-    let next = (reach.unwrap_or(now.0), joinable.unwrap_or(now.1));
+    let next = (reach.or(now.0), joinable.unwrap_or(now.1));
     if *now == next {
         return;
     }
     *now = next;
     if let Err(e) = std::fs::write(&*path, carried_text(next)) {
         crate::err!(
-            "address: who may join is {}, but {} wasn't written: {e}",
-            Visibility::of(next.0, next.1).label(),
+            "address: this machine's choice of who may join (\"{}\") wasn't written to {}: {e}",
+            carried_text(next).trim_end(),
             path.display()
         );
     }
 }
 
 /// A session this machine opened takes its carried choice (the user's bug, 11-29): one admin edit, as a press on the
-/// dash would make, of the settings where the world's differ. On a thread of its own: the world is read until pe-api
-/// answers, for up to [`ACCESS_RETRY`] (a session just opened may not answer at once), so a world that has no Access
-/// row is left as it is. Nothing without a loaded choice.
+/// dash would make, of the settings where the world's differ. On a thread of its own, for as long as the session runs
+/// while this machine is behind. A world that has no Access row is left as it is, after [`ACCESS_RETRY`]. A home takes its
+/// own network level ([`HomeReach`]). Nothing where there is nothing to take.
 pub fn carry_over(access: &Arc<AccessEdit>) {
-    let Some(v) = carried() else { return };
+    carry(access, taken(carried(), access.own_reach()));
+}
+
+/// [`carry_over`], taking `v`. A setting its player changes meanwhile is theirs.
+fn carry(access: &Arc<AccessEdit>, v: (Option<Reach>, Option<bool>)) {
+    if v == (None, None) {
+        return;
+    }
+    let turn = access.turn(&[AccessField::Reach, AccessField::Joinable]);
     let access = access.clone();
     let spawned = std::thread::Builder::new().name("pe-access-carry".into()).spawn(move || {
         let end = Instant::now() + ACCESS_RETRY;
         loop {
-            match access.read_now() {
-                Ok(now) => {
-                    if let Some(tx) = carry_tx(v, now) {
-                        // The line goes on the Network row when only the network level differs (the reviewers' nit).
-                        let (field, what) = if now.joinable == v.1 {
-                            (AccessField::Reach, "Network")
-                        } else {
-                            (AccessField::Joinable, "Who may join")
+            match access.read_row() {
+                Some(Ok(now)) => {
+                    if let Some(change) = carry_change(v, now) {
+                        // The line names the network level, on its row, whenever the level is among the changes.
+                        let level = v.0.filter(|r| *r != now.reach);
+                        let (field, what, pending) = match level {
+                            Some(r) => (AccessField::Reach, "Network", format!("Network: setting {}…", r.label())),
+                            None => {
+                                let pending = "Who may join: taking this machine's choice…".to_string();
+                                (AccessField::Joinable, "Who may join", pending)
+                            }
                         };
-                        access.apply(tx, field, format!("{what}: taking this machine's choice…"), move |r| match r {
-                            Ok(()) => format!("{what}: this machine's choice"),
-                            Err(_) => format!("{what}: stays as the world has it"),
+                        access.ask(turn, change, field, pending, move |r| match (r, level) {
+                            (Ok(took), Some(r)) if took.contains(&AccessField::Reach) => {
+                                format!("Network: {} (this machine's choice)", r.label())
+                            }
+                            (Ok(_), _) => "Who may join: this machine's choice".into(),
+                            (Err(_), _) => format!("{what}: stays as the world has it"),
                         });
                     }
                     return;
                 }
-                Err(_) if Instant::now() < end => std::thread::sleep(Duration::from_millis(200)),
-                Err(e) => return crate::err!("address: who may join stays as the world has it ({e})"),
+                _ if access.has_ended() => return,
+                Some(Err(e)) if Instant::now() >= end => {
+                    return crate::err!("address: who may join stays as the world has it ({e})");
+                }
+                _ => std::thread::sleep(Duration::from_millis(200)),
             }
         }
     });
@@ -1005,20 +1129,12 @@ pub fn carry_over(access: &Arc<AccessEdit>) {
     }
 }
 
-/// The edit [`carry_over`] makes: the carried network level and joinable, each where the world's differs.
-fn carry_tx((reach, joinable): (Reach, bool), now: AccessNow) -> Option<Transaction> {
-    let mut ops = Vec::new();
-    if now.reach != reach {
-        ops.push(json!({"op": "set", "id": crate::spawn::SETTINGS, "field": "Access.reach", "value": reach.code()}));
-    }
-    if now.joinable != joinable {
-        let v = u32::from(joinable);
-        ops.push(json!({"op": "set", "id": crate::spawn::SETTINGS, "field": "Access.joinable", "value": v}));
-    }
-    (!ops.is_empty()).then(|| {
-        serde_json::from_value(json!({"label": "Who may join: this machine's choice", "ops": ops}))
-            .expect("the carried choice is a transaction")
-    })
+/// The edit [`carry_over`] makes: the network level and joinable it takes, each where the world's differs.
+fn carry_change((reach, joinable): (Option<Reach>, Option<bool>), now: AccessNow) -> Option<Change> {
+    let reach = reach.filter(|r| *r != now.reach).map(|r| (AccessField::Reach, r.code()));
+    let joinable = joinable.filter(|j| *j != now.joinable).map(|j| (AccessField::Joinable, u32::from(j)));
+    let values: Vec<_> = reach.into_iter().chain(joinable).collect();
+    (!values.is_empty()).then(|| Change { label: "Who may join: this machine's choice".into(), values })
 }
 
 /// A home setting `domain.toml` carries into the world ([`carry_browsable`]; a home's Private and invited list are
@@ -1026,47 +1142,61 @@ fn carry_tx((reach, joinable): (Reach, bool), now: AccessNow) -> Option<Transact
 #[derive(Clone, Copy)]
 struct Carried {
     name: &'static str,
+    field: AccessField,
     read: fn(&AccessNow) -> bool,
-    set: fn(&AccessEdit, bool),
+    set: fn(&AccessEdit, Turn, bool),
 }
 
-const BROWSABLE: Carried = Carried { name: "browsable", read: |a| a.browsable, set: AccessEdit::set_browsable };
+const BROWSABLE: Carried =
+    Carried { name: "browsable", field: AccessField::Browsable, read: |a| a.browsable, set: AccessEdit::ask_browsable };
 
 /// (Q6) A home this machine opened takes its `domain.toml`'s browsable (`crate::home::Settings::browsable`): one admin
 /// edit when the world's differs, on a thread of its own, as [`carry_over`]. `done` is set once the carry has ended,
-/// with the world seen at `want`, or seen already there, or given up after [`ACCESS_RETRY`]: the home's saver writes
-/// the world's value back only from then on, so a save before the carry can't undo the file, and a change made any
-/// time after it is kept (@design-reviewer's M on cf7a65e18).
-pub fn carry_browsable(access: &Arc<AccessEdit>, want: bool, done: Arc<std::sync::atomic::AtomicBool>) {
+/// with the world seen at `want`, or seen already there, or given up [`ACCESS_RETRY`] after the edit was answered (it
+/// waits for as long as this machine is behind): the home's saver writes the world's value back only from then on, so a
+/// save before the carry can't undo the file, and a change made any time after it is kept (@design-reviewer's M on
+/// cf7a65e18). A change its player makes while the carry waits is theirs: the carry ends once that one is answered.
+pub fn carry_browsable(access: &Arc<AccessEdit>, want: bool, done: Arc<AtomicBool>) {
     carry_within(BROWSABLE, access, want, done, ACCESS_RETRY);
 }
 
 /// [`carry_browsable`] (`what`), giving up after `limit` (a test's shorter one).
-fn carry_within(
-    what: Carried,
-    access: &Arc<AccessEdit>,
-    want: bool,
-    done: Arc<std::sync::atomic::AtomicBool>,
-    limit: Duration,
-) {
+fn carry_within(what: Carried, access: &Arc<AccessEdit>, want: bool, done: Arc<AtomicBool>, limit: Duration) {
     let access = access.clone();
     let finish = done.clone();
     let name = what.name;
+    let turn = access.turn(&[what.field]);
     let spawned = std::thread::Builder::new().name(format!("pe-{name}-carry")).spawn(move || {
-        let end = Instant::now() + limit;
-        let mut asked = false;
+        let mut end = Instant::now() + limit;
+        let mine = turn.mine[0].1;
+        let mut turn = Some(turn);
         loop {
-            match access.read_now() {
-                Ok(now) if (what.read)(&now) == want => break,
-                Ok(_) if !asked => {
-                    (what.set)(&access, want);
-                    asked = true;
+            let (newest, waits) = access.newest(what.field);
+            // Its player changed it meanwhile, and that was answered, or given up with the session: then the file's stays.
+            if newest != mine && !waits {
+                if access.has_ended() {
+                    return;
                 }
-                Err(e) if Instant::now() >= end => {
+                break;
+            }
+            // The limit runs once the edit was answered: it may wait for as long as this machine is behind.
+            if waits && (newest != mine || turn.is_none()) {
+                end = Instant::now() + limit;
+            }
+            match access.read_row() {
+                Some(Ok(now)) if (what.read)(&now) == want => break,
+                // Not `finish`: the world never showed it, so the file's stays.
+                _ if access.has_ended() => return,
+                Some(Ok(_)) if newest == mine && turn.is_some() => {
+                    if let Some(turn) = turn.take() {
+                        (what.set)(&access, turn, want);
+                    }
+                }
+                Some(Err(e)) if Instant::now() >= end => {
                     crate::err!("address: {name} stays as the world has it ({e})");
                     break;
                 }
-                _ if Instant::now() >= end => {
+                Some(Ok(_)) if Instant::now() >= end => {
                     crate::err!("address: the home's {name} didn't take; the world's is kept from now on");
                     break;
                 }
@@ -1074,29 +1204,34 @@ fn carry_within(
             }
             std::thread::sleep(Duration::from_millis(200));
         }
-        finish.store(true, std::sync::atomic::Ordering::Release);
+        finish.store(true, Ordering::Release);
     });
     if let Err(e) = spawned {
         crate::err!("address: the home's {name} didn't carry over ({e})");
-        done.store(true, std::sync::atomic::Ordering::Release);
+        done.store(true, Ordering::Release);
     }
 }
 
 /// The session's handle over `api`, as `member`, installed in place of any before.
 pub fn install_access(api: Arc<dyn WorldApi>, member: MemberKey) -> Arc<AccessEdit> {
-    let a = make_access(api, member);
+    let a = make_access(api, member, None);
     put_access(&a);
     a
 }
 
-/// The session's handle over `api`, as `member`, not installed: a domain connected in the background (B2).
-pub fn make_access(api: Arc<dyn WorldApi>, member: MemberKey) -> Arc<AccessEdit> {
+/// The session's handle over `api`, as `member`, not installed: a domain connected in the background (B2). `home`: the
+/// home's own network level, when the session is this machine's home.
+pub fn make_access(api: Arc<dyn WorldApi>, member: MemberKey, home: Option<HomeReach>) -> Arc<AccessEdit> {
     Arc::new(AccessEdit {
         api,
         caller: crate::spawn::person(member),
         status: Arc::new(Mutex::new(AccessStatus::default())),
         read: Mutex::new(None),
         invited: Mutex::new(None),
+        home,
+        ended: Arc::default(),
+        turns: Arc::default(),
+        asking: Arc::default(),
     })
 }
 
@@ -1118,36 +1253,22 @@ pub fn access() -> Option<Arc<AccessEdit>> {
     ACCESS.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
-/// One setting's change: `/World settings`' `Access.<field>` to `value`, labelled `label`.
-fn access_tx(field: &str, value: u32, label: &str) -> Transaction {
-    serde_json::from_value(json!({"label": label, "ops": [{
-        "op": "set", "id": crate::spawn::SETTINGS, "field": format!("Access.{field}"), "value": value
-    }]}))
-    .expect("an access change is a transaction")
+/// The settings' change: `/World settings`' `Access.<field>` to each value, labelled `label`.
+fn access_tx(label: &str, values: &[(AccessField, u32)]) -> Transaction {
+    let set = |(f, v): &(AccessField, u32)| {
+        let field = format!("Access.{}", f.name());
+        json!({"op": "set", "id": crate::spawn::SETTINGS, "field": field, "value": v})
+    };
+    let ops: Vec<_> = values.iter().map(set).collect();
+    serde_json::from_value(json!({"label": label, "ops": ops})).expect("an access change is a transaction")
 }
 
 /// The old one-word change (`visibility closed|lan|internet`): joinable, and the network level unless Closed.
-pub fn visibility_tx(v: Visibility) -> Transaction {
+fn visibility_change(v: Visibility) -> Change {
     let (reach, joinable) = v.split();
-    let mut ops = vec![
-        json!({"op": "set", "id": crate::spawn::SETTINGS, "field": "Access.joinable", "value": u32::from(joinable)}),
-    ];
-    if joinable {
-        ops.push(json!({"op": "set", "id": crate::spawn::SETTINGS, "field": "Access.reach", "value": reach.code()}));
-    }
-    serde_json::from_value(json!({"label": format!("Who may join: {}", v.label()), "ops": ops}))
-        .expect("a visibility change is a transaction")
-}
-
-/// (Q6) The browsable change's transaction: `/World settings`' `Access.browsable`.
-pub fn browsable_tx(on: bool) -> Transaction {
-    access_tx("browsable", u32::from(on), if on { "Browsable: on" } else { "Browsable: off" })
-}
-
-/// (The Private item) The Private change's transaction: `/World settings`' `Access.private`. Turning it on puts every
-/// member of its frame on the invited list (pe-world's apply).
-pub fn private_tx(on: bool) -> Transaction {
-    access_tx("private", u32::from(on), if on { "Private: on" } else { "Private: off" })
+    let reach = joinable.then_some((AccessField::Reach, reach.code()));
+    let values = [(AccessField::Joinable, u32::from(joinable))].into_iter().chain(reach).collect();
+    Change { label: format!("Who may join: {}", v.label()), values }
 }
 
 /// On or off, as the page and the console say it.
@@ -1168,25 +1289,31 @@ fn invited_of(row: Option<&serde_json::Value>) -> Vec<MemberKey> {
         .collect()
 }
 
+/// The world's access settings now; an error when it has no Access row, `None` while pe-api answers no query.
+fn access_row(api: &dyn WorldApi, caller: &Caller) -> Option<Result<AccessNow, String>> {
+    let q: Query = serde_json::from_value(json!({"where": {"path": crate::spawn::SETTINGS}, "fields": ["Access"]}))
+        .expect("a query");
+    let found = api.query(caller, &q).ok()?;
+    let row = serde_json::to_value(&found).ok().map(|v| v["objects"][0]["components"]["Access"].clone());
+    let field = |name: &str| row.as_ref().and_then(|a| a[name].as_u64()).and_then(|c| u32::try_from(c).ok());
+    let reach = field("reach").and_then(Reach::of_code);
+    Some(match (reach, field("joinable"), field("browsable"), field("private")) {
+        (Some(reach), Some(j @ 0..=1), Some(b @ 0..=1), Some(p @ 0..=1)) => {
+            Ok(AccessNow { reach, joinable: j == 1, browsable: b == 1, private: p == 1 })
+        }
+        _ => Err("this world has no Access row: nobody can join it".into()),
+    })
+}
+
 impl AccessEdit {
     /// The world's access settings now, from pe-api; an error when the world has no Access row.
     pub fn read_now(&self) -> Result<AccessNow, String> {
-        let q: Query = serde_json::from_value(json!({"where": {"path": crate::spawn::SETTINGS}, "fields": ["Access"]}))
-            .expect("a query");
-        let row = self
-            .api
-            .query(&self.caller, &q)
-            .ok()
-            .and_then(|r| serde_json::to_value(&r).ok())
-            .map(|v| v["objects"][0]["components"]["Access"].clone());
-        let field = |name: &str| row.as_ref().and_then(|a| a[name].as_u64()).and_then(|c| u32::try_from(c).ok());
-        let reach = field("reach").and_then(Reach::of_code);
-        match (reach, field("joinable"), field("browsable"), field("private")) {
-            (Some(reach), Some(j @ 0..=1), Some(b @ 0..=1), Some(p @ 0..=1)) => {
-                Ok(AccessNow { reach, joinable: j == 1, browsable: b == 1, private: p == 1 })
-            }
-            _ => Err("this world has no Access row: nobody can join it".into()),
-        }
+        self.read_row().unwrap_or_else(|| Err("the world doesn't answer yet".into()))
+    }
+
+    /// [`access_row`] for this session.
+    fn read_row(&self) -> Option<Result<AccessNow, String>> {
+        access_row(&*self.api, &self.caller)
     }
 
     /// (The Private item) The domain's invited keys, from pe-api's `Invited` row on the settings object (empty without
@@ -1234,13 +1361,19 @@ impl AccessEdit {
     /// The old one-word change (the console's `visibility closed|lan|internet`): joinable and the network level.
     pub fn set(&self, v: Visibility) {
         let (reach, joinable) = v.split();
+        let home = self.home.clone();
         self.apply(
-            visibility_tx(v),
+            visibility_change(v),
             AccessField::Joinable,
             format!("Who may join: setting {}…", v.label()),
             move |r| match r {
-                Ok(()) => {
-                    remember(joinable.then_some(reach), Some(joinable));
+                Ok(took) => {
+                    let took = |f| took.contains(&f);
+                    chose(
+                        home.as_ref(),
+                        took(AccessField::Reach).then_some(reach),
+                        took(AccessField::Joinable).then_some(joinable),
+                    );
                     format!("Who may join: {} (every member takes it at this change's frame)", v.label())
                 }
                 Err(e) => refused("Who may join", e),
@@ -1250,10 +1383,11 @@ impl AccessEdit {
 
     /// Whether players may join (an admin's edit; the network level stays).
     pub fn set_joinable(&self, on: bool) {
-        let tx = access_tx("joinable", u32::from(on), if on { "Joinable: on" } else { "Joinable: off" });
-        self.apply(tx, AccessField::Joinable, format!("Joinable: turning it {}…", on_off(on)), move |r| match r {
-            Ok(()) => {
-                remember(None, Some(on));
+        let label = format!("Joinable: {}", on_off(on));
+        let change = Change { label, values: vec![(AccessField::Joinable, u32::from(on))] };
+        self.apply(change, AccessField::Joinable, format!("Joinable: turning it {}…", on_off(on)), move |r| match r {
+            Ok(_) => {
+                chose(None, None, Some(on));
                 format!("Joinable: {} (every member takes it at this change's frame)", on_off(on))
             }
             Err(e) => refused("Joinable", e),
@@ -1262,10 +1396,12 @@ impl AccessEdit {
 
     /// How far joins and browsing reach (an admin's edit).
     pub fn set_reach(&self, reach: Reach) {
-        let tx = access_tx("reach", reach.code(), &format!("Network: {}", reach.label()));
-        self.apply(tx, AccessField::Reach, format!("Network: setting {}…", reach.label()), move |r| match r {
-            Ok(()) => {
-                remember(Some(reach), None);
+        let label = format!("Network: {}", reach.label());
+        let change = Change { label, values: vec![(AccessField::Reach, reach.code())] };
+        let home = self.home.clone();
+        self.apply(change, AccessField::Reach, format!("Network: setting {}…", reach.label()), move |r| match r {
+            Ok(_) => {
+                chose(home.as_ref(), Some(reach), None);
                 format!("Network: {} (every member takes it at this change's frame)", reach.label())
             }
             Err(e) => refused("Network", e),
@@ -1274,12 +1410,17 @@ impl AccessEdit {
 
     /// (Q6) Change browsable: one pe-api edit (only an admin's is applied).
     pub fn set_browsable(&self, on: bool) {
+        self.ask_browsable(self.turn(&[AccessField::Browsable]), on);
+    }
+
+    /// [`AccessEdit::set_browsable`] at `turn`'s place.
+    fn ask_browsable(&self, turn: Turn, on: bool) {
         let what = on_off(on);
-        self.apply(browsable_tx(on), AccessField::Browsable, format!("Browsable: turning it {what}…"), move |r| {
-            match r {
-                Ok(()) => format!("Browsable: {what} (every member takes it at this change's frame)"),
-                Err(e) => refused("Browsable", e),
-            }
+        let label = format!("Browsable: {what}");
+        let change = Change { label, values: vec![(AccessField::Browsable, u32::from(on))] };
+        self.ask(turn, change, AccessField::Browsable, format!("Browsable: turning it {what}…"), move |r| match r {
+            Ok(_) => format!("Browsable: {what} (every member takes it at this change's frame)"),
+            Err(e) => refused("Browsable", e),
         });
     }
 
@@ -1287,47 +1428,142 @@ impl AccessEdit {
     /// then on the invited list.
     pub fn set_private(&self, on: bool) {
         let what = on_off(on);
-        self.apply(private_tx(on), AccessField::Private, format!("Private: turning it {what}…"), move |r| match r {
-            Ok(()) => format!("Private: {what} (every member takes it at this change's frame)"),
+        let label = format!("Private: {what}");
+        let change = Change { label, values: vec![(AccessField::Private, u32::from(on))] };
+        self.apply(change, AccessField::Private, format!("Private: turning it {what}…"), move |r| match r {
+            Ok(_) => format!("Private: {what} (every member takes it at this change's frame)"),
             Err(e) => refused("Private", e),
         });
     }
 
-    /// Applies `tx` on a thread of its own, asked again while pe-api answers not ready or rate limited, for up to
-    /// [`ACCESS_RETRY`]; `field`'s line on the page says `pending`, then what `said` makes of the outcome.
+    /// The session ended: a change that still waits to be taken is given up, and its thread ends. An ended session answers
+    /// "not ready" for good.
+    pub fn end(&self) {
+        self.ended.store(true, Ordering::Release);
+    }
+
+    fn has_ended(&self) -> bool {
+        self.ended.load(Ordering::Acquire)
+    }
+
+    /// The place of a change of `fields` that begins now: the newest of each.
+    fn turn(&self, fields: &[AccessField]) -> Turn {
+        let mut t = self.turns.lock().unwrap_or_else(|e| e.into_inner());
+        let mut take = |f: &AccessField| {
+            let newest = &mut t.0[*f as usize];
+            *newest = (newest.0 + 1, true);
+            (*f, newest.0)
+        };
+        Turn { turns: self.turns.clone(), mine: fields.iter().map(&mut take).collect() }
+    }
+
+    /// The number of `f`'s newest change, and whether it still waits to be taken.
+    fn newest(&self, f: AccessField) -> (u64, bool) {
+        self.turns.lock().unwrap_or_else(|e| e.into_inner()).0[f as usize]
+    }
+
+    /// [`AccessEdit::ask`] for a change made now.
     fn apply(
         &self,
-        tx: Transaction,
+        change: Change,
         field: AccessField,
         pending: String,
-        said: impl FnOnce(Result<(), Option<RefusalCode>>) -> String + Send + 'static,
+        said: impl FnOnce(Result<Vec<AccessField>, Option<RefusalCode>>) -> String + Send + 'static,
     ) {
-        let (api, caller, status) = (self.api.clone(), self.caller.clone(), self.status.clone());
-        *status.lock().unwrap_or_else(|e| e.into_inner()).slot(field) = Some(pending);
+        let fields: Vec<AccessField> = change.values.iter().map(|(f, _)| *f).collect();
+        self.ask(self.turn(&fields), change, field, pending, said);
+    }
+
+    /// Applies `change` on a thread of its own, asked again while pe-api answers not ready or rate limited, until the
+    /// session ends: a machine may be behind for a long time. A setting changed again meanwhile is left to the newer
+    /// change. `field`'s line on the page says `pending`, then what `said` makes of the outcome (the settings it took).
+    fn ask(
+        &self,
+        turn: Turn,
+        change: Change,
+        field: AccessField,
+        pending: String,
+        said: impl FnOnce(Result<Vec<AccessField>, Option<RefusalCode>>) -> String + Send + 'static,
+    ) {
+        let (api, caller, status, ended, asking) =
+            (self.api.clone(), self.caller.clone(), self.status.clone(), self.ended.clone(), self.asking.clone());
+        {
+            let mut s = status.lock().unwrap_or_else(|e| e.into_inner());
+            if turn.holds(field) {
+                *s.slot(field) = Some(pending);
+            }
+        }
         let spawned = std::thread::Builder::new().name("pe-access".into()).spawn(move || {
-            let end = Instant::now() + ACCESS_RETRY;
-            let outcome = loop {
-                let r = api.apply(&caller, tx.clone(), &ApplyOpts::default());
-                let again = matches!(&r, Ok(o) if o.refusal.as_ref().is_some_and(|f| {
-                    matches!(f.code, RefusalCode::NotReady | RefusalCode::RateLimited)
-                }));
-                if !again || Instant::now() >= end {
-                    break r;
+            let mut sent = false;
+            let (outcome, took) = loop {
+                let one = asking.lock().unwrap_or_else(|e| e.into_inner());
+                let left: Vec<_> = change.values.iter().copied().filter(|(f, _)| turn.holds(*f)).collect();
+                if left.is_empty() {
+                    return;
+                }
+                let took = || left.iter().map(|(f, _)| *f).collect::<Vec<_>>();
+                let shown = || {
+                    let all = |now: AccessNow| left.iter().all(|(f, v)| f.code(&now) == *v);
+                    matches!(access_row(&*api, &caller), Some(Ok(now)) if all(now))
+                };
+                // Sent before, and shown late: sent again, it could undo what another admin changes next.
+                if sent && shown() {
+                    break (Ok(()), took());
+                }
+                let r = api.apply(&caller, access_tx(&change.label, &left), &ApplyOpts::default());
+                drop(one);
+                match &r {
+                    Ok(o)
+                        if o.refusal
+                            .as_ref()
+                            .is_some_and(|f| matches!(f.code, RefusalCode::NotReady | RefusalCode::RateLimited)) => {}
+                    // Sent, and this machine is too slow to know yet what came of it: the world shows it, or it is
+                    // asked for again.
+                    Ok(o) if matches!(o.status, Status::Queued | Status::Dropped | Status::Unknown) => {
+                        sent = true;
+                        let end = Instant::now() + ACCESS_RETRY;
+                        let seen = loop {
+                            if shown() {
+                                break true;
+                            }
+                            if Instant::now() >= end || ended.load(Ordering::Acquire) {
+                                break false;
+                            }
+                            std::thread::sleep(Duration::from_millis(200));
+                        };
+                        if seen {
+                            break (Ok(()), took());
+                        }
+                    }
+                    Ok(o) if matches!(o.status, Status::Accepted | Status::Settled) => break (Ok(()), took()),
+                    Ok(o) => break (Err(o.refusal.as_ref().map(|f| f.code)), took()),
+                    Err(_) => break (Err(None), took()),
+                }
+                if ended.load(Ordering::Acquire) {
+                    return;
                 }
                 std::thread::sleep(Duration::from_millis(200));
             };
-            let line = match outcome {
-                Ok(o) if matches!(o.status, Status::Accepted | Status::Settled) => said(Ok(())),
-                Ok(o) => said(Err(o.refusal.map(|f| f.code))),
-                Err(_) => said(Err(None)),
-            };
+            // What was changed again meanwhile is the newer change's to remember and to say.
+            let took: Vec<_> = took.into_iter().filter(|f| turn.holds(*f)).collect();
+            let Some(&first) = took.first() else { return };
+            let at = if took.contains(&field) { field } else { first };
+            let line = said(outcome.map(|()| took));
             crate::out!("address: {line}");
-            *status.lock().unwrap_or_else(|e| e.into_inner()).slot(field) = Some(line);
+            let mut s = status.lock().unwrap_or_else(|e| e.into_inner());
+            if turn.holds(at) {
+                *s.slot(at) = Some(line);
+            }
         });
         *self.read.lock().unwrap_or_else(|e| e.into_inner()) = None;
         if let Err(e) = spawned {
             crate::err!("address: the access change didn't start ({e})");
         }
+    }
+
+    /// The home's own network level, which it opens at next time ([`HomeReach`]); `None` in any other session.
+    pub fn own_reach(&self) -> Option<Reach> {
+        self.home.as_ref().map(|h| *h.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     /// Each setting's last change's result.
@@ -1409,136 +1645,308 @@ mod tests {
         HostTime(n * 1_000_000_000)
     }
 
+    use pe_seams::world_api::{ApiError, Outcome};
+    use std::sync::atomic::AtomicUsize;
+
+    const ME: MemberKey = MemberKey([1; 32]);
+
+    /// A world with those access settings, read through a real port. No simulation runs behind it, so it refuses every
+    /// change as not ready.
+    fn plane(access: AccessNow) -> Arc<dyn WorldApi> {
+        let line = LineId(pe_seams::Hash([7; 32]));
+        let mut w = pe_world::preset::plane_on(line, 5, pe_world::BlobStore::default(), pe_seams::Pos::ORIGIN);
+        w.set_member(ME, pe_world::perm::EDIT | pe_world::perm::ADMIN);
+        let snap = w.snapshot(pe_seams::Frame(0));
+        let id = snap.roots().into_iter().find(|r| snap.name(*r).as_deref() == Some("World settings"));
+        let mut a = w.access().expect("the plane's Access row");
+        (a.reach, a.joinable, a.browsable) = (access.reach.code(), access.joinable.into(), access.browsable.into());
+        w.set_access(id.expect("World settings"), a).expect("set");
+        w.set_frame(pe_seams::Frame(4));
+        let facts =
+            crate::api::Facts { world_name: "Plane".into(), line, rate: pe_seams::SimRate::DEFAULT, me: Some(ME) };
+        crate::api::Ports::new(w.snapshot(pe_seams::Frame(4)), facts, || {}).api()
+    }
+
+    const NEW: AccessNow = AccessNow { reach: Reach::Lan, joinable: true, browsable: false, private: false };
+
+    /// A session: it refuses changes as not ready until it is `ready`; then it answers each with `status`, and its world
+    /// shows it if it `takes` it.
+    struct Stub {
+        off: Arc<dyn WorldApi>,
+        now: Mutex<AccessNow>,
+        /// It answers no query yet.
+        silent: AtomicBool,
+        ready: AtomicBool,
+        status: Status,
+        takes: AtomicBool,
+        applied: AtomicUsize,
+        /// Each value it was asked for once ready, in order.
+        asked: Mutex<Vec<(String, u64)>>,
+    }
+
+    impl Stub {
+        fn new(now: AccessNow, ready: bool, status: Status, takes: bool) -> Arc<Stub> {
+            Arc::new(Stub {
+                off: plane(NEW),
+                now: Mutex::new(now),
+                silent: AtomicBool::new(false),
+                ready: AtomicBool::new(ready),
+                status,
+                takes: AtomicBool::new(takes),
+                applied: AtomicUsize::new(0),
+                asked: Mutex::default(),
+            })
+        }
+
+        fn asked(&self) -> Vec<(String, u64)> {
+            self.asked.lock().unwrap().clone()
+        }
+    }
+
+    impl WorldApi for Stub {
+        fn session(&self, c: &Caller) -> pe_seams::world_api::SessionInfo {
+            self.off.session(c)
+        }
+        fn schema(
+            &self,
+            c: &Caller,
+            q: &pe_seams::world_api::SchemaQuery,
+        ) -> Result<pe_seams::world_api::Schema, ApiError> {
+            self.off.schema(c, q)
+        }
+        fn query(&self, c: &Caller, q: &Query) -> Result<pe_seams::world_api::QueryResult, ApiError> {
+            if self.silent.load(Ordering::SeqCst) {
+                return Err(ApiError::new(pe_seams::world_api::ErrorCode::Unavailable, "not yet"));
+            }
+            let now = *self.now.lock().unwrap();
+            plane(now).query(c, q)
+        }
+        fn apply(&self, c: &Caller, tx: Transaction, opts: &ApplyOpts) -> Result<Outcome, ApiError> {
+            if !self.ready.load(Ordering::SeqCst) {
+                return self.off.apply(c, tx, opts);
+            }
+            self.applied.fetch_add(1, Ordering::SeqCst);
+            let v = serde_json::to_value(&tx).unwrap();
+            for o in v["ops"].as_array().unwrap() {
+                let (field, value) = (o["field"].as_str().unwrap().to_string(), o["value"].as_u64().unwrap());
+                if self.takes.load(Ordering::SeqCst) {
+                    let mut now = self.now.lock().unwrap();
+                    match field.as_str() {
+                        "Access.reach" => now.reach = Reach::of_code(value as u32).unwrap(),
+                        "Access.joinable" => now.joinable = value == 1,
+                        "Access.browsable" => now.browsable = value == 1,
+                        _ => {}
+                    }
+                }
+                self.asked.lock().unwrap().push((field, value));
+            }
+            let dry = ApplyOpts { mode: pe_seams::world_api::Mode::DryRun, ..Default::default() };
+            let o = self.off.apply(c, tx, &dry)?;
+            Ok(Outcome { status: self.status, dry_run: false, ..o })
+        }
+        fn watch(
+            &self,
+            c: &Caller,
+            f: &pe_seams::world_api::Filter,
+            cursor: Option<&pe_seams::world_api::Cursor>,
+            wait: Duration,
+        ) -> Result<pe_seams::world_api::Changes, ApiError> {
+            self.off.watch(c, f, cursor, wait)
+        }
+        fn history(
+            &self,
+            c: &Caller,
+            q: &pe_seams::world_api::HistoryQuery,
+        ) -> Result<pe_seams::world_api::History, ApiError> {
+            self.off.history(c, q)
+        }
+        fn revert(&self, c: &Caller, change: pe_seams::world_api::TxId, opts: &ApplyOpts) -> Result<Outcome, ApiError> {
+            self.off.revert(c, change, opts)
+        }
+        fn capture(
+            &self,
+            c: &Caller,
+            r: &pe_seams::world_api::CaptureRequest,
+            deadline: Instant,
+        ) -> Result<pe_seams::world_api::Capture, ApiError> {
+            self.off.capture(c, r, deadline)
+        }
+        fn code_check(
+            &self,
+            c: &Caller,
+            r: &pe_seams::world_api::CodeCheck,
+        ) -> Result<pe_seams::world_api::Diagnostics, ApiError> {
+            self.off.code_check(c, r)
+        }
+    }
+
+    fn waits(access: &AccessEdit, f: AccessField) -> bool {
+        access.newest(f).1
+    }
+
+    fn within(d: Duration, f: impl Fn() -> bool) -> bool {
+        let end = Instant::now() + d;
+        while !f() {
+            if Instant::now() >= end {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        true
+    }
+
+    /// A machine that is behind when it opens a domain may stay behind for longer than a few seconds: the domain takes its
+    /// player's choice all the same, once it can. Red before: given up after 10 s, the domain stayed at LAN and VPN, and only
+    /// a line said so.
+    #[test]
+    fn a_new_domain_takes_its_player_s_choice_however_long_the_machine_is_behind() {
+        let stub = Stub::new(NEW, false, Status::Accepted, true);
+        let access = make_access(stub.clone(), ME, None);
+        carry(&access, (Some(Reach::Anyone), Some(true)));
+        std::thread::sleep(ACCESS_RETRY + Duration::from_secs(3));
+        assert_eq!(access.status().reach.as_deref(), Some("Network: setting Anyone…"), "it says so");
+        stub.ready.store(true, Ordering::SeqCst);
+        assert!(within(Duration::from_secs(20), || access.read_now().is_ok_and(|a| a.reach == Reach::Anyone)));
+        assert!(within(Duration::from_secs(5), || !waits(&access, AccessField::Reach)));
+        assert_eq!(access.status().reach.as_deref(), Some("Network: Anyone (this machine's choice)"));
+        assert_eq!(stub.asked(), [("Access.reach".to_string(), u64::from(Reach::Anyone.code()))], "asked for once");
+    }
+
+    /// While changes wait, a setting's newest one counts: the player who picks LAN and VPN in a domain that hasn't taken
+    /// Anyone yet never gets Anyone afterwards. What nobody changed again is still taken.
+    #[test]
+    fn a_later_choice_takes_the_place_of_one_that_still_waits() {
+        let stub = Stub::new(NEW, false, Status::Accepted, true);
+        let access = make_access(stub.clone(), ME, None);
+        carry(&access, (Some(Reach::Anyone), Some(false)));
+        access.set_browsable(true);
+        std::thread::sleep(Duration::from_millis(1_500));
+        access.set_reach(Reach::Anyone);
+        access.set_reach(Reach::Lan);
+        access.set_browsable(false);
+        stub.ready.store(true, Ordering::SeqCst);
+        let fields = [AccessField::Reach, AccessField::Joinable, AccessField::Browsable];
+        assert!(
+            within(Duration::from_secs(20), || !fields.iter().any(|f| waits(&access, *f))),
+            "{:?}",
+            access.status()
+        );
+        let mut asked = stub.asked();
+        asked.sort();
+        let want = [("Access.browsable", 0), ("Access.joinable", 0), ("Access.reach", Reach::Lan.code())];
+        assert_eq!(asked, want.map(|(f, v)| (f.to_string(), u64::from(v))));
+        assert!(access.status().reach.is_some_and(|l| l.starts_with("Network: LAN and VPN")), "{:?}", access.status());
+    }
+
+    /// A change this machine is too slow to hear about within pe-api's wait isn't lost to its player: the world shows it, or
+    /// it is asked for again.
+    #[test]
+    fn a_change_whose_outcome_isn_t_known_yet_is_followed_until_the_world_shows_it() {
+        let stub = Stub::new(NEW, true, Status::Queued, false);
+        let access = make_access(stub.clone(), ME, None);
+        access.set_reach(Reach::Anyone);
+        std::thread::sleep(Duration::from_secs(2));
+        assert_eq!(access.status().reach.as_deref(), Some("Network: setting Anyone…"));
+        stub.takes.store(true, Ordering::SeqCst);
+        assert!(within(ACCESS_RETRY + Duration::from_secs(10), || !waits(&access, AccessField::Reach)));
+        assert!(access.status().reach.is_some_and(|l| l.starts_with("Network: Anyone (")), "{:?}", access.status());
+        assert_eq!(stub.applied.load(Ordering::SeqCst), 2, "sent again once");
+    }
+
+    /// A change that was sent and shown late isn't sent a second time: by then another admin may have changed the setting.
+    /// Red before: it was sent again as soon as the session took changes.
+    #[test]
+    fn a_change_the_world_showed_late_is_not_sent_again() {
+        let stub = Stub::new(NEW, true, Status::Queued, false);
+        let access = make_access(stub.clone(), ME, None);
+        access.set_reach(Reach::Anyone);
+        assert!(within(Duration::from_secs(5), || stub.applied.load(Ordering::SeqCst) == 1));
+        // Behind for longer than the change is followed, and then the world shows it.
+        stub.ready.store(false, Ordering::SeqCst);
+        std::thread::sleep(ACCESS_RETRY + Duration::from_secs(2));
+        assert!(waits(&access, AccessField::Reach));
+        stub.now.lock().unwrap().reach = Reach::Anyone;
+        assert!(within(Duration::from_secs(10), || !waits(&access, AccessField::Reach)), "seen while still behind");
+        assert!(access.status().reach.is_some_and(|l| l.starts_with("Network: Anyone (")), "{:?}", access.status());
+        assert_eq!(stub.applied.load(Ordering::SeqCst), 1, "sent once");
+    }
+
+    /// What its player changes before the home's carry first reads the world is theirs, not the file's older value, and the
+    /// carry says done as soon as that change is answered. Red before: the carry took its place at that first read, after
+    /// the player's.
+    #[test]
+    fn a_choice_made_before_the_home_s_carry_reads_the_world_is_kept() {
+        let stub = Stub::new(NEW, false, Status::Accepted, true);
+        stub.silent.store(true, Ordering::SeqCst);
+        let access = make_access(stub.clone(), ME, None);
+        let done = Arc::new(AtomicBool::new(false));
+        carry_within(BROWSABLE, &access, true, done.clone(), Duration::from_secs(60));
+        access.set_browsable(false);
+        stub.silent.store(false, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(!done.load(Ordering::Acquire), "not while the player's change waits");
+        stub.ready.store(true, Ordering::SeqCst);
+        assert!(within(Duration::from_secs(20), || done.load(Ordering::Acquire)), "well before the limit");
+        assert_eq!(stub.asked(), [("Access.browsable".to_string(), 0)], "only the player's");
+    }
+
     /// (Q6; @design-reviewer's L1 on slice 1) The home's browsable carry ends on each of its exits, and only then says
     /// so (`done`), which is when the saver may write the world's value back: seen already there (no edit), the edit
-    /// taken and seen, or given up at its time limit while the world never takes it.
+    /// taken and seen, or given up at its time limit while the world never takes it. While the machine is behind, the
+    /// limit doesn't count.
     #[test]
     fn the_home_s_browsable_carry_says_done_on_each_exit_and_only_then() {
-        use pe_seams::world_api::{ApiError, ApplyOpts, Outcome, Status};
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-        let me = MemberKey([1; 32]);
-        let plane = |browsable: bool| -> Arc<dyn WorldApi> {
-            let line = pe_seams::LineId(pe_seams::Hash([7; 32]));
-            let mut w = pe_world::preset::plane_on(line, 5, pe_world::BlobStore::default(), pe_seams::Pos::ORIGIN);
-            w.set_member(me, pe_world::perm::EDIT | pe_world::perm::ADMIN);
-            if browsable {
-                let snap = w.snapshot(pe_seams::Frame(0));
-                let id = snap.roots().into_iter().find(|r| snap.name(*r).as_deref() == Some("World settings"));
-                let mut a = w.access().expect("the plane's Access row");
-                a.browsable = 1;
-                w.set_access(id.expect("World settings"), a).expect("set");
-            }
-            w.set_frame(pe_seams::Frame(4));
-            let facts =
-                crate::api::Facts { world_name: "Plane".into(), line, rate: pe_seams::SimRate::DEFAULT, me: Some(me) };
-            crate::api::Ports::new(w.snapshot(pe_seams::Frame(4)), facts, || {}).api()
-        };
-        /// The world: browsable or not (`now_on`), read through two real ports; an edit is accepted, and taken only
-        /// if `takes`.
-        struct Stub {
-            off: Arc<dyn WorldApi>,
-            on: Arc<dyn WorldApi>,
-            now_on: AtomicBool,
-            takes: bool,
-            applied: AtomicUsize,
-        }
-        impl Stub {
-            fn now(&self) -> &Arc<dyn WorldApi> {
-                if self.now_on.load(Ordering::SeqCst) { &self.on } else { &self.off }
-            }
-        }
-        impl WorldApi for Stub {
-            fn session(&self, c: &Caller) -> pe_seams::world_api::SessionInfo {
-                self.off.session(c)
-            }
-            fn schema(
-                &self,
-                c: &Caller,
-                q: &pe_seams::world_api::SchemaQuery,
-            ) -> Result<pe_seams::world_api::Schema, ApiError> {
-                self.off.schema(c, q)
-            }
-            fn query(&self, c: &Caller, q: &Query) -> Result<pe_seams::world_api::QueryResult, ApiError> {
-                self.now().query(c, q)
-            }
-            fn apply(&self, c: &Caller, tx: Transaction, _: &ApplyOpts) -> Result<Outcome, ApiError> {
-                self.applied.fetch_add(1, Ordering::SeqCst);
-                let dry = ApplyOpts { mode: pe_seams::world_api::Mode::DryRun, ..Default::default() };
-                let o = self.off.apply(c, tx, &dry)?;
-                if self.takes {
-                    self.now_on.store(true, Ordering::SeqCst);
-                }
-                Ok(Outcome { status: Status::Accepted, dry_run: false, ..o })
-            }
-            fn watch(
-                &self,
-                c: &Caller,
-                f: &pe_seams::world_api::Filter,
-                cursor: Option<&pe_seams::world_api::Cursor>,
-                wait: Duration,
-            ) -> Result<pe_seams::world_api::Changes, ApiError> {
-                self.off.watch(c, f, cursor, wait)
-            }
-            fn history(
-                &self,
-                c: &Caller,
-                q: &pe_seams::world_api::HistoryQuery,
-            ) -> Result<pe_seams::world_api::History, ApiError> {
-                self.off.history(c, q)
-            }
-            fn revert(
-                &self,
-                c: &Caller,
-                change: pe_seams::world_api::TxId,
-                opts: &ApplyOpts,
-            ) -> Result<Outcome, ApiError> {
-                self.off.revert(c, change, opts)
-            }
-            fn capture(
-                &self,
-                c: &Caller,
-                r: &pe_seams::world_api::CaptureRequest,
-                deadline: Instant,
-            ) -> Result<pe_seams::world_api::Capture, ApiError> {
-                self.off.capture(c, r, deadline)
-            }
-            fn code_check(
-                &self,
-                c: &Caller,
-                r: &pe_seams::world_api::CodeCheck,
-            ) -> Result<pe_seams::world_api::Diagnostics, ApiError> {
-                self.off.code_check(c, r)
-            }
-        }
-        let run = |already: bool, takes: bool, limit: Duration| {
-            let stub = Arc::new(Stub {
-                off: plane(false),
-                on: plane(true),
-                now_on: AtomicBool::new(already),
-                takes,
-                applied: AtomicUsize::new(0),
-            });
-            let access = make_access(stub.clone(), me);
+        let run = |already: bool, takes: bool, ready_after: Duration, limit: Duration| {
+            let stub =
+                Stub::new(AccessNow { browsable: already, ..NEW }, ready_after.is_zero(), Status::Accepted, takes);
+            let access = make_access(stub.clone(), ME, None);
             let done = Arc::new(AtomicBool::new(false));
             let t0 = Instant::now();
             carry_within(BROWSABLE, &access, true, done.clone(), limit);
             while !done.load(Ordering::Acquire) && t0.elapsed() < Duration::from_secs(10) {
+                if t0.elapsed() >= ready_after {
+                    stub.ready.store(true, Ordering::SeqCst);
+                }
                 std::thread::sleep(Duration::from_millis(20));
             }
             (done.load(Ordering::Acquire), stub.applied.load(Ordering::SeqCst), t0.elapsed(), stub)
         };
+        let on = |s: &Stub| s.now.lock().unwrap().browsable;
         // Already there: done at once, no edit.
-        let (done, applied, took, _) = run(true, true, Duration::from_secs(5));
+        let (done, applied, took, _) = run(true, true, Duration::ZERO, Duration::from_secs(5));
         assert!(done && applied == 0 && took < Duration::from_secs(2), "{done} {applied} {took:?}");
         // The edit taken: one edit, done once the world is seen browsable.
-        let (done, applied, took, stub) = run(false, true, Duration::from_secs(5));
+        let (done, applied, took, stub) = run(false, true, Duration::ZERO, Duration::from_secs(5));
         assert!(done && applied == 1 && took < Duration::from_secs(3), "{done} {applied} {took:?}");
-        assert!(stub.now_on.load(Ordering::SeqCst));
+        assert!(on(&stub));
         // Never taken: one edit, done only at the time limit, not before.
-        let (done, applied, took, stub) = run(false, false, Duration::from_secs(1));
+        let (done, applied, took, stub) = run(false, false, Duration::ZERO, Duration::from_secs(1));
         assert!(done && applied == 1, "{done} {applied}");
         assert!(took >= Duration::from_secs(1), "not before the limit: {took:?}");
-        assert!(!stub.now_on.load(Ordering::SeqCst));
+        assert!(!on(&stub));
+        // Behind for longer than the limit: not done until the edit is taken.
+        let (done, applied, took, stub) = run(false, true, Duration::from_secs(3), Duration::from_secs(1));
+        assert!(done && applied == 1 && took >= Duration::from_secs(3), "{done} {applied} {took:?}");
+        assert!(on(&stub));
+    }
+
+    /// A change that waits for a session to take changes is given up when that session ends, and its thread ends with it.
+    /// Red before: the ended session was asked for the rest of 10 s, so twenty new sessions in a row left up to that many
+    /// threads (tests/sessions.rs).
+    #[test]
+    fn an_access_change_still_waiting_ends_with_its_session() {
+        let access = make_access(plane(NEW), ME, None);
+        // The change's thread holds the status it reports in.
+        let waits = || Arc::strong_count(&access.status) > 1;
+        access.set_reach(Reach::Anyone);
+        std::thread::sleep(Duration::from_millis(1_500));
+        assert!(waits(), "it is asked again while the session isn't ready");
+        access.end();
+        let end = Instant::now() + Duration::from_secs(4);
+        while waits() {
+            assert!(Instant::now() < end, "the ended session's change is still being asked");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     #[test]
@@ -1546,28 +1954,61 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("pe-app-carried-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(CARRIED_FILE);
-        assert_eq!(read_carried(&path), (Reach::Lan, true), "no file: LAN and VPN, joinable, as a new world starts");
+        assert_eq!(read_carried(&path), (None, true), "no file: joinable, no level chosen");
         // An older build's single word.
         std::fs::write(&path, "internet\n").unwrap();
-        assert_eq!(read_carried(&path), (Reach::Anyone, true));
+        assert_eq!(read_carried(&path), (Some(Reach::Anyone), true));
         std::fs::write(&path, "closed").unwrap();
-        assert_eq!(read_carried(&path), (Reach::Lan, false), "closed is LAN and VPN, not joinable");
+        assert_eq!(read_carried(&path), (Some(Reach::Lan), false), "closed is LAN and VPN, not joinable");
         std::fs::write(&path, "invite").unwrap();
-        assert_eq!(read_carried(&path), (Reach::Lan, true), "the old text form names no level now");
+        assert_eq!(read_carried(&path), (None, true), "the old text form names no level now");
         // This build's two words, written as it reads them.
-        for v in [(Reach::Anyone, false), (Reach::Lan, true), (Reach::Anyone, true)] {
+        for v in [(Some(Reach::Anyone), false), (Some(Reach::Lan), true), (Some(Reach::Anyone), true), (None, false)] {
             std::fs::write(&path, carried_text(v)).unwrap();
             assert_eq!(read_carried(&path), v);
         }
         std::fs::write(&path, "anyone maybe").unwrap();
-        assert_eq!(read_carried(&path), (Reach::Lan, true));
+        assert_eq!(read_carried(&path), (None, true));
         let _ = std::fs::remove_dir_all(dir);
         // The session's first edit: only the settings where the world's differ.
         let world = AccessNow { reach: Reach::Lan, joinable: true, browsable: false, private: false };
-        let ops = |c, w| carry_tx(c, w).map(|t| t.ops.len());
-        assert_eq!(ops((Reach::Anyone, true), world), Some(1));
-        assert_eq!(ops((Reach::Anyone, false), world), Some(2));
-        assert_eq!(ops((Reach::Lan, true), world), None);
+        let ops = |c, w| carry_change(c, w).map(|c| c.values.len());
+        assert_eq!(ops((Some(Reach::Anyone), Some(true)), world), Some(1));
+        assert_eq!(ops((Some(Reach::Anyone), Some(false)), world), Some(2));
+        assert_eq!(ops((Some(Reach::Lan), Some(true)), world), None);
+        assert_eq!(ops((None, None), world), None, "nothing to take: the world's stays");
+    }
+
+    /// (@design-reviewer) The home never takes a network level chosen for another domain: only its own, which its
+    /// player chose there. So a home whose Private is switched off stays at LAN and VPN. Joinable carries over as before.
+    /// Red before: the home took this machine's last choice, Anyone.
+    #[test]
+    fn a_new_domain_starts_at_anyone_and_a_home_keeps_its_own_network_level() {
+        let elsewhere = [None, Some((None, true)), Some((Some(Reach::Lan), true)), Some((Some(Reach::Anyone), true))];
+        for chosen in elsewhere {
+            assert_eq!(taken(chosen, Some(Reach::Lan)).0, Some(Reach::Lan), "{chosen:?}");
+            assert_eq!(taken(chosen, Some(Reach::Anyone)).0, Some(Reach::Anyone), "its own choice holds: {chosen:?}");
+        }
+        assert_eq!(taken(Some((Some(Reach::Anyone), false)), Some(Reach::Lan)), (Some(Reach::Lan), Some(false)));
+        // Another domain takes this machine's choice, or the start of a new one; with none loaded, the world's stays.
+        assert_eq!(taken(Some((Some(Reach::Anyone), true)), None), (Some(Reach::Anyone), Some(true)));
+        assert_eq!(taken(Some((None, true)), None), (Some(NEW_REACH), Some(true)));
+        assert_eq!(taken(None, None), (None, None));
+        // A new domain is open to anyone until its player chooses otherwise, and a choice of LAN and VPN holds.
+        let world = AccessNow { reach: Reach::Lan, joinable: true, browsable: false, private: false };
+        let reach = |chosen| {
+            let change = carry_change(taken(Some(chosen), None), world)?;
+            let v = serde_json::to_value(access_tx(&change.label, &change.values)).expect("json");
+            let op = v["ops"].as_array()?.iter().find(|o| o["field"] == "Access.reach")?.clone();
+            Reach::of_code(u32::try_from(op["value"].as_u64()?).ok()?)
+        };
+        assert_eq!((reach((None, true)), reach((None, false))), (Some(Reach::Anyone), Some(Reach::Anyone)));
+        assert_eq!(reach((Some(Reach::Lan), true)), None, "the world's LAN and VPN stays");
+        // A level chosen in the home is the home's own.
+        let home: HomeReach = Arc::new(Mutex::new(Reach::Lan));
+        chose(Some(&home), Some(Reach::Anyone), None);
+        assert_eq!(*home.lock().unwrap(), Reach::Anyone);
+        assert_eq!(carried(), None, "and no other domain's");
     }
 
     /// (Q6) A domain that isn't joinable but is browsable answers with a card that carries nothing a join could use:

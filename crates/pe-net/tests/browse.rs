@@ -312,6 +312,7 @@ fn list(id: u32) -> Reply {
         glyph: 2,
         protected: i == 2,
         placeable: true,
+        files: false,
     };
     Reply { id, body: Body::List { label: "Sam's home".into(), roots: (1..=3).map(e).collect() } }
 }

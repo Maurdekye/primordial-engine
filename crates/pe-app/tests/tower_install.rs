@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use pe_api::builds::Builds;
+use pe_api::builds::{BuildRefused, Builds, Margin};
 use pe_app::api::{Facts, Ports};
 use pe_app::builds::{BuildConfig, Builder};
 use pe_app::tower::{Step, archive, next, opener, transaction};
@@ -96,9 +96,36 @@ fn run() {
     assert_eq!(o.status, Status::Accepted, "phase 2: {:?}", o.refusal);
 }
 
-/// M1 (@logic-eng's review): how long a first build of the game script takes in a cold folder, with the author's real
-/// margin (`BuildConfig::new`, `AUTHOR_MAX_BUILD`). A measurement, run by name: it prints the time and whether the
-/// margin refused the build.
+/// The author's 15 s margin is for scripts people write. The game's own script has none, or a PC that takes longer could
+/// never play the tower game: here with a margin no build meets.
+#[test]
+fn the_games_own_script_has_no_time_limit() {
+    let stack = pe_logic::Settings::default().thread_stack();
+    std::thread::Builder::new().stack_size(stack).spawn(no_limit).unwrap().join().unwrap();
+}
+
+fn no_limit() {
+    let config = BuildConfig {
+        margin: Duration::ZERO,
+        ..BuildConfig::new(
+            Toolchain::current().unwrap_or_else(|e| panic!("{e}")),
+            pe_logic::build::engine_sdk(),
+            PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("b").join("tower-limit"),
+        )
+    };
+    let builder = Builder::new(config, LogicRunner::with_defaults().expect("a runner").inbox()).expect("a builder");
+    let deadline = || Instant::now() + Duration::from_secs(600);
+    let built = Builds::build(&builder, &archive(), deadline()).expect("the game's script is never too slow");
+    assert!(built.build_ms > 0);
+    // The same script with a comment added is one someone wrote.
+    let edited = [pe_world::preset::tower::SCRIPT, "// edited"].concat();
+    let theirs = pe_api::builds::archive_of(&edited).expect("it packs");
+    let refused = Builds::build(&builder, &theirs, deadline());
+    assert!(matches!(refused, Err(BuildRefused::Margin { which: Margin::Time, .. })), "{refused:?}");
+}
+
+/// M1 (@logic-eng's review): how long a first build of the game script takes in a cold folder, beside the author's
+/// margin (`AUTHOR_MAX_BUILD`), which this script doesn't have. A measurement, run by name.
 #[test]
 #[ignore = "a measurement: run by name"]
 fn a_cold_first_build_of_the_game_script_against_the_authors_margin() {

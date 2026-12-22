@@ -8,15 +8,16 @@
 use bytes::Bytes;
 use pe_seams::{
     ChainHead, ChainId, DomainId, EntryRef, Frame, Hash, LeafKey, LineId, MemberKey, Nibbles, Node, ObjectId,
-    PhysicsImage, Record, TreePath,
+    PhysicsImage, Record, SignedEntry, TreePath,
 };
 
 use crate::image::{ImageRefusal, MAX_SIG, Nonce};
+use crate::merging::{MAX_MEMBER_ENTRY, MAX_ROW_MEMBERS, MAX_ROWS, MergeRow, MergeState};
 
 /// 2: a record reply carries the inline blobs its records' rows reference (inline blobs phase 3b). 3: blobs up to
 /// [`MAX_BLOB`]; what does not fit a reply is named in it and pulled: blobs by hash, records over the reply budget in
 /// numbered pieces (divergence.md 4.2, step 3; @coordinator-opus). Tags 15-17 (M2 F5's image at a signed frame,
-/// [`crate::image`]) were added within 3. 4 (M2 F6): every message is keyed by a [`Key`], the line and a frame, not a
+/// [`crate::image`]) were added within 3, and tag 18 (M3 A8's merge reports, [`crate::merging`]) within 4. 4 (M2 F6): every message is keyed by a [`Key`], the line and a frame, not a
 /// cut; v0.1.3's refresh tags 12-14 are gone (the frame signatures replace the refresh).
 const VERSION: u8 = 4;
 /// Most items in one message.
@@ -157,6 +158,12 @@ pub enum Msg {
         root: Hash,
         why: ImageRefusal,
     },
+    /// (M3 A8, 1c-4) The chains the sender is merging, as of `at.frame`, its present; `root` is zero ([`crate::merging`]).
+    Merging {
+        at: Key,
+        root: Hash,
+        rows: Vec<MergeRow>,
+    },
 }
 
 /// A record a reply names instead of carrying: its bytes are pulled in pieces, and checked against the target root,
@@ -225,7 +232,8 @@ impl Msg {
             | Msg::Busy { at, root, .. }
             | Msg::ImageAsk { at, root, .. }
             | Msg::ImageAt { at, root, .. }
-            | Msg::ImageRefused { at, root, .. } => (*at, *root),
+            | Msg::ImageRefused { at, root, .. }
+            | Msg::Merging { at, root, .. } => (*at, *root),
         }
     }
 
@@ -248,6 +256,7 @@ impl Msg {
             Msg::ImageAsk { .. } => 15,
             Msg::ImageAt { .. } => 16,
             Msg::ImageRefused { .. } => 17,
+            Msg::Merging { .. } => 18,
         });
         put_at(&mut w, &at);
         w.extend_from_slice(&root.0);
@@ -363,6 +372,15 @@ impl Msg {
                     w.extend_from_slice(&f.0.to_le_bytes());
                 }
             },
+            Msg::Merging { rows, .. } => {
+                if rows.len() > MAX_ROWS {
+                    return Err(EncodeError::TooMany);
+                }
+                put_count(&mut w, rows.len())?;
+                for row in rows {
+                    put_row(&mut w, row)?;
+                }
+            }
             Msg::PhysicsRequest { .. } | Msg::NotHeld { .. } => {}
         }
         Ok(Bytes::from(w))
@@ -491,6 +509,14 @@ impl Msg {
                 };
                 Msg::ImageRefused { at, root, why }
             }
+            18 => {
+                let n = r.count(ROW_LEAST)?;
+                if n > MAX_ROWS {
+                    return Err(DecodeError::TooMany);
+                }
+                let rows = (0..n).map(|_| r.row()).collect::<Result<_, _>>()?;
+                Msg::Merging { at, root, rows }
+            }
             _ => return Err(DecodeError::Tag),
         };
         if !r.b.is_empty() {
@@ -510,6 +536,41 @@ fn put_blobs(w: &mut Vec<u8>, blobs: &[Bytes], max: usize) -> Result<(), EncodeE
             return Err(EncodeError::TooLong);
         }
         put_bytes(w, b);
+    }
+    Ok(())
+}
+
+/// The least a [`MergeRow`] takes: with the shortest state, and no membership entry.
+const ROW_LEAST: usize = 32 + 32 + 3 * 8 + 1 + 2 * 8 + 4 + 2;
+
+fn put_row(w: &mut Vec<u8>, row: &MergeRow) -> Result<(), EncodeError> {
+    w.extend_from_slice(&row.author.0);
+    w.extend_from_slice(&row.chain.0.0);
+    for n in [row.first, row.last, row.have] {
+        w.extend_from_slice(&n.to_le_bytes());
+    }
+    match row.state {
+        MergeState::Receiving => w.push(0),
+        MergeState::Rerunning => w.push(1),
+        MergeState::Done { at } => {
+            w.push(2);
+            w.extend_from_slice(&at.0.to_le_bytes());
+        }
+        MergeState::Cant => w.push(3),
+    }
+    w.extend_from_slice(&row.to_come.to_le_bytes());
+    w.extend_from_slice(&row.left.to_le_bytes());
+    w.extend_from_slice(&row.restarts.to_le_bytes());
+    if row.members.len() > MAX_ROW_MEMBERS {
+        return Err(EncodeError::TooMany);
+    }
+    put_count(w, row.members.len())?;
+    for e in &row.members {
+        let e = e.encode();
+        if e.len() > MAX_MEMBER_ENTRY {
+            return Err(EncodeError::TooLong);
+        }
+        put_bytes(w, &e);
     }
     Ok(())
 }
@@ -728,7 +789,29 @@ impl<'a> Reader<'a> {
     pub(crate) fn at(&mut self) -> Result<Key, DecodeError> {
         Ok(Key { line: LineId(self.hash()?), frame: Frame(self.u64()?) })
     }
-    /// A count of items each at least `min` bytes long, refused if the input cannot hold them.
+    fn row(&mut self) -> Result<MergeRow, DecodeError> {
+        let (author, chain) = (MemberKey(self.hash()?.0), ChainId(self.hash()?));
+        let (first, last, have) = (self.u64()?, self.u64()?, self.u64()?);
+        let state = match self.u8()? {
+            0 => MergeState::Receiving,
+            1 => MergeState::Rerunning,
+            2 => MergeState::Done { at: Frame(self.u64()?) },
+            3 => MergeState::Cant,
+            _ => return Err(DecodeError::Tag),
+        };
+        let (to_come, left, restarts) = (self.u64()?, self.u64()?, self.u32()? as u32);
+        let n = self.count(4)?;
+        if n > MAX_ROW_MEMBERS {
+            return Err(DecodeError::TooMany);
+        }
+        let mut members = Vec::with_capacity(n);
+        for _ in 0..n {
+            // Not verified here: the driver checks each signature before it counts.
+            members.push(SignedEntry::decode(&self.bytes(MAX_MEMBER_ENTRY)?).map_err(|_| DecodeError::Tag)?);
+        }
+        Ok(MergeRow { author, chain, first, last, have, state, to_come, left, restarts, members })
+    }
+
     fn head(&mut self) -> Result<ChainHead, DecodeError> {
         let chain = ChainId(self.hash()?);
         let author = MemberKey(self.hash()?.0);
@@ -737,6 +820,7 @@ impl<'a> Reader<'a> {
         Ok(ChainHead { chain, author, seq, entry })
     }
 
+    /// A count of items each at least `min` bytes long, refused if the input cannot hold them.
     pub(crate) fn count(&mut self, min: usize) -> Result<usize, DecodeError> {
         let n = self.u16()?;
         if n > MAX_ITEMS {
@@ -849,6 +933,45 @@ mod tests {
 
     fn nib(v: &[u8]) -> Nibbles {
         Nibbles::new(v.to_vec()).unwrap()
+    }
+
+    /// A row in each state, one with a membership entry.
+    fn merge_rows() -> Vec<MergeRow> {
+        let keys = pe_seams::test_util::TestKeys::new(5, 2);
+        let mut b = pe_seams::test_util::EntryBuilder::new(&keys, 1);
+        let kick = pe_seams::Remove { key: keys.key(0), reason: pe_seams::RemoveReason::Admin }.encode();
+        let kick = b.next(pe_seams::Class::Protocol, Frame(40), kick);
+        let states =
+            [MergeState::Receiving, MergeState::Rerunning, MergeState::Done { at: Frame(900) }, MergeState::Cant];
+        let row = |(i, state): (usize, MergeState)| MergeRow {
+            author: keys.key(1),
+            chain: b.chain(),
+            first: 7,
+            last: 5_000,
+            have: 4_000 + i as u64,
+            state,
+            to_come: 1_000,
+            left: 77,
+            restarts: 3,
+            members: if i == 1 { vec![kick.clone()] } else { vec![] },
+        };
+        states.into_iter().enumerate().map(row).collect()
+    }
+
+    /// More rows, or more membership entries in one, than a report may carry are refused at both ends.
+    #[test]
+    fn a_merge_report_over_its_limits_is_refused() {
+        let rows = merge_rows();
+        let many = vec![rows[0].clone(); MAX_ROWS + 1];
+        let msg = |rows| Msg::Merging { at: at(), root: Hash::ZERO, rows };
+        assert_eq!(msg(many).encode(), Err(EncodeError::TooMany));
+        let members = vec![rows[1].members[0].clone(); MAX_ROW_MEMBERS + 1];
+        assert_eq!(msg(vec![MergeRow { members, ..rows[0].clone() }]).encode(), Err(EncodeError::TooMany));
+        let whole = msg(vec![rows[0].clone(); MAX_ROWS]).encode().unwrap();
+        assert!(Msg::decode(&whole).is_ok());
+        for cut in [whole.len() - 1, whole.len() / 2] {
+            assert_eq!(Msg::decode(&whole[..cut]), Err(DecodeError::Truncated));
+        }
     }
 
     fn samples() -> Vec<Msg> {
@@ -988,6 +1111,8 @@ mod tests {
             Msg::ImageRefused { at: at(), root: Hash::ZERO, why: ImageRefusal::Busy { retry_after_us: 77 } },
             Msg::ImageRefused { at: at(), root: Hash::ZERO, why: ImageRefusal::NotPresent },
             Msg::ImageRefused { at: at(), root: Hash::ZERO, why: ImageRefusal::NotYet { retry_after_us: 100_000 } },
+            Msg::Merging { at: at(), root: Hash::ZERO, rows: vec![] },
+            Msg::Merging { at: at(), root: Hash::ZERO, rows: merge_rows() },
         ]
     }
 

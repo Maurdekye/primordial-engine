@@ -5,7 +5,7 @@ use bytes::Bytes;
 use pe_core::{EntryRef, Frame, Hash, LineId, MemberKey, ObjectId, Offset, Pos};
 use pe_seams::test_util::{EntryBuilder, TestKeys};
 use pe_seams::{Class, Cut, CutImport, CutRef, DomainId, LeafKey, Outcome, PhysicsImage, Reason, SignedEntry, Tree};
-use pe_world::components::{Hand, Player};
+use pe_world::components::{Hand, Player, PlayerName};
 use pe_world::preset::{Preset, Session, m1_session};
 use pe_world::tree::table;
 use pe_world::{BlobStore, BodyHandPose, Footprint, HandPose, Input, MoveSample, World, WorldError, perm};
@@ -1177,4 +1177,83 @@ fn a_late_move_from_before_away_never_previews_over_the_idle_body_and_a_first_mo
     assert_eq!((p.away, p.stamp, p.span), (0, 5, 0));
     let late: SignedEntry = b.next(Class::Input, Frame(4), Bytes::from(walk([0.2, 1.6, 0.0]).encode()));
     assert_eq!(w.preview_move(Frame(4), Frame(7), &late), None, "older than the Away the body came back from");
+}
+
+/// (A1) `SetName`: the owner's own body carries the name, near or away; another member's try, and an admin's edit of the
+/// row, change nothing; the same name again has no effect; an empty one clears it; and it goes with the body.
+#[test]
+fn a_player_names_its_own_body_and_nobody_else_can() {
+    let keys = keys();
+    let (k0, k1) = (keys.key(0), keys.key(1));
+    let mut w = plane();
+    let (mut b0, mut b1) = (EntryBuilder::new(&keys, 0), EntryBuilder::new(&keys, 1));
+    let body = w.body_of(k0).unwrap();
+    assert!(w.store().registry().get(pe_world::components::ids::PLAYER_NAME).is_none(), "no names, no component");
+    fn names(w: &World) -> Vec<(pe_core::MemberKey, &str)> {
+        w.player_names().into_iter().filter(|(_, n)| !n.is_empty()).collect()
+    }
+    let set = |body, name: &str| Input::SetName { body, name: name.as_bytes().to_vec() };
+    let ann = set(body, "Zoë 日本");
+    assert_eq!(Input::decode(&ann.encode()), Some(ann.clone()));
+    assert_eq!(reason(&input(&mut w, 1, &mut b1, &ann).0), Reason::NotYourHand);
+    assert_eq!(names(&w), []);
+    let (o, fp) = input(&mut w, 1, &mut b0, &ann);
+    assert!(applied(&o), "{o:?}");
+    assert_eq!(fp.rows, [(body, pe_world::components::ids::PLAYER_NAME)], "a masked replay sees the row");
+    assert_eq!(names(&w), [(k0, "Zoë 日本")]);
+    assert_eq!(w.player_names().len(), 2, "a player without a name is listed, with none");
+    let (again, fp) = input(&mut w, 2, &mut b0, &ann);
+    let Outcome::Applied { notes, .. } = &again else { panic!("{again:?}") };
+    assert_eq!((notes.len(), fp.rows.len()), (1, 0), "the same name: no effect");
+    // No edit writes or removes it: not the owner's, who is an admin here, nor another's.
+    let forged = set_row(body, PlayerName::of("Mallory").unwrap());
+    let gone = pe_world::edit::Op::RemoveRow {
+        id: pe_world::edit::Target::Existing(body),
+        component: pe_world::components::ids::PLAYER_NAME,
+        instance: 0,
+        tag: 0,
+    };
+    for (f, op) in [(3, forged.clone()), (4, gone)] {
+        let o = edit(&mut w, f, &mut b0, vec![op]);
+        assert!(matches!(o, Outcome::Refused { reason: Reason::Invalid { .. }, .. }), "{o:?}");
+    }
+    let o = edit(&mut w, 4, &mut b1, vec![forged]);
+    assert!(matches!(o, Outcome::Refused { .. }), "{o:?}");
+    assert_eq!(w.player_name(body), Some("Zoë 日本"));
+    // Away, it can still be named.
+    assert!(applied(&input(&mut w, 5, &mut b0, &Input::Away { body }).0));
+    assert!(applied(&input(&mut w, 5, &mut b0, &set(body, "Zoë")).0));
+    assert_eq!(w.player_name(body), Some("Zoë"));
+    assert_eq!(player(&w, body).away, 1, "a name brings nobody back");
+    assert!(applied(&input(&mut w, 6, &mut b0, &set(body, "")).0));
+    assert_eq!((w.player_name(body), names(&w)), (None, vec![]));
+    let theirs = w.body_of(k1).unwrap();
+    assert!(applied(&input(&mut w, 7, &mut b1, &set(theirs, "Zoë")).0));
+    assert_eq!(names(&w), [(k1, "Zoë")], "two may use one name, and each is its own body's");
+}
+
+#[test]
+fn a_name_that_can_t_be_shown_plainly_is_refused() {
+    let keys = keys();
+    let mut w = plane();
+    let mut b = EntryBuilder::new(&keys, 0);
+    let body = w.body_of(keys.key(0)).unwrap();
+    let long = "é".repeat(PlayerName::MAX_CHARS);
+    let mut f = 1;
+    let mut give = |w: &mut World, name: &[u8]| {
+        f += 1;
+        input(w, f, &mut b, &Input::SetName { body, name: name.to_vec() }).0
+    };
+    assert!(applied(&give(&mut w, long.as_bytes())), "{} characters are fine", PlayerName::MAX_CHARS);
+    assert!(applied(&give(&mut w, "🦊".repeat(PlayerName::MAX_CHARS).as_bytes())), "at four bytes each too");
+    assert!(applied(&give(&mut w, b"Ann")));
+    let bad = ["a\nb", "a\u{7f}", "a\u{85}", "a\u{202e}b", "\u{200f}a", "a\u{2066}", "\u{61c}", "a\u{2028}b"];
+    for name in bad.iter().map(|n| n.as_bytes()).chain([format!("{long}e").as_bytes(), &[0xff, b'a'], &[0xc3]]) {
+        let o = give(&mut w, name);
+        assert_eq!(reason(&o), Reason::Invalid { field: None }, "{name:?}");
+    }
+    assert_eq!(reason(&give(&mut w, &[b'a'; 129])), Reason::Malformed, "past the row's bytes it doesn't decode");
+    assert_eq!(w.player_name(body), Some("Ann"), "a refused name changes nothing");
+    let row = PlayerName::of("Ann").unwrap();
+    assert!(row.text[3..].iter().all(|&b| b == 0), "one encoding a name");
 }

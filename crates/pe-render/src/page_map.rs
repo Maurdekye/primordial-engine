@@ -11,7 +11,7 @@
 use std::sync::Arc;
 
 use crate::gnomon::{PageHit, PageView};
-use crate::menu::{Button, CHALK, Canvas, DASH_WIDTH, GOLD, INK, METRES_PER_PX, PANEL_PX, VEIL};
+use crate::menu::{Button, CHALK, Canvas, DASH_WIDTH, GOLD, INK, METRES_PER_PX, PANEL_PX};
 use crate::scene::OverlayImage;
 
 /// An icon's hit is `PageHit::Button(ICON_BASE + its index)`; button ids must stay below it.
@@ -108,10 +108,10 @@ fn icon_px(uv: [f32; 2]) -> [f32; 2] {
 fn backdrop(content: &MapContent) -> Canvas {
     let body = body_height(content);
     let mut c = Canvas::new([PAGE_WIDTH, height(content.buttons.len(), body)]);
-    c.fill([0, 0, c.size[0], c.size[1]], VEIL.0, VEIL.1);
+    c.reading_plate();
     let rect = body_rect(body_width(content), body);
     let m = rect.map(|v| v as f32);
-    c.fill(rect, INK, 0.6);
+
     if content.catalogue {
         c.outline(m, 2.0, GOLD, 0.9);
         return c;
@@ -246,7 +246,7 @@ impl MapPage {
     }
 
     fn draw(&self, hover: Option<PageHit>, pressed: bool) -> OverlayImage {
-        let mut c = Canvas { size: self.base.size, px: self.base.px.clone() };
+        let mut c = Canvas { size: self.base.size, outlined_text: true, px: self.base.px.clone() };
         let w = c.size[0];
         let (line, ink) = match &self.content.note {
             Some(n) => (n, GOLD),
@@ -295,12 +295,12 @@ impl MapPage {
         }
         for (i, b) in self.content.buttons.iter().enumerate() {
             let r = button_rect(i, body_height(&self.content));
-            c.fill(r, INK, 0.9);
+
             let lit = b.enabled && hover == Some(PageHit::Button(b.id));
             if lit {
                 c.fill(r, GOLD, if pressed { 0.38 } else { 0.16 });
             }
-            c.outline(r.map(|v| v as f32), 1.5, if b.enabled { GOLD } else { DIM }, 0.9);
+            c.guides(r, b.enabled, if lit { 0.2 } else { 0. });
             c.text_centred(r, &b.label, LABEL_PX, if b.enabled { CHALK } else { DIM });
         }
         c.image()
