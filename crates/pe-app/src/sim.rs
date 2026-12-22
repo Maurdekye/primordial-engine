@@ -1016,6 +1016,8 @@ pub struct Sim {
     log_pinned: Option<Frame>,
     /// (M3 A8, 1c-4) What this member tells the others of its merge ([`Sim::report_merges`]).
     merge_reporter: crate::merging::Reporter,
+    /// (M3 A8, 1c-4) What the player reads of the work this member waits for (crate::arriving).
+    arriving: crate::arriving::Arriving,
     /// The nonces of the heads of every image this member re-based on, each checked against its chain: what it needs
     /// to serve images of chains whose first entry it doesn't hold ([`Agreement::chain_nonce`] answers the rest).
     chain_nonces: BTreeMap<pe_seams::ChainId, pe_diverge::Nonce>,
@@ -1897,6 +1899,7 @@ impl Sim {
             served: BTreeMap::new(),
             log_pinned: None,
             merge_reporter: Default::default(),
+            arriving: Default::default(),
             chain_nonces: BTreeMap::new(),
             join_failed: None,
             on_join_failed: None,
@@ -3971,6 +3974,7 @@ impl Sim {
             // (F5 owed row 3, @engine-architect's ruling) No keeper is any desync: the pairs read Desynced from the
             // hole, and the player is told so, with why.
             self.desync.set_reason(Some(crate::join::NO_HISTORY_KEEPER.to_string()));
+            self.arriving.given_up();
             if let Some(low) = low {
                 self.agree.give_up_hole(low);
             }
@@ -4698,6 +4702,26 @@ impl Sim {
                 log.note(now, said.status.as_deref());
             }
             self.status_settling = said.status;
+            self.show_status();
+        }
+    }
+
+    /// (M3 A8, 1c-4) The work of players who were away that this member waits for, on its player's status line
+    /// (crate::arriving).
+    fn watch_arriving(&mut self, now: HostTime) {
+        if self.holds.is_empty() && self.arriving.is_empty() {
+            return;
+        }
+        let fetch = self.history_check.as_ref().filter(|c| c.take.is_none() && c.swaps.is_some()).map(|c| c.author);
+        let reading = crate::arriving::Reading {
+            held: &self.holds.away(),
+            fetching: &fetch.into_iter().chain(self.below.map(|(_, k)| k)).collect(),
+            merging: &self.merge_reporter.unfinished(),
+            playing: self.present && !self.importing(),
+            free: self.status_own.is_none(),
+        };
+        if let Some((line, shown)) = self.arriving.observe(&reading, now) {
+            self.status_flash = Some((line, Instant::now() + shown));
             self.show_status();
         }
     }
@@ -5793,6 +5817,7 @@ impl Sim {
         if !self.importing() {
             self.watch_settling(p, now);
         }
+        self.watch_arriving(now);
         self.stats.phases.events_counts_ns += phases::since(part);
         let part = Instant::now();
         self.note_rollback(&report.advance, stepped_before, p, now, &events);
@@ -13027,6 +13052,8 @@ pub(crate) mod tests {
         in_step: Option<u64>,
         /// When A's and C's re-runs were last seen running.
         merging: [u64; 2],
+        /// What D's player read of work not here yet (crate::arriving), and when.
+        read: Vec<(u64, String)>,
         end: u64,
     }
 
@@ -13108,6 +13135,7 @@ pub(crate) mod tests {
             .collect();
         let mut d_sim: Option<Sim> = None;
         let (mut joined, mut took, mut in_step, mut merging) = (None, None, None, [0u64; 2]);
+        let mut read: Vec<(u64, String)> = Vec::new();
         let end = end * hz;
         for f in 1..=end {
             let now = clock.host_time_of(Frame(f));
@@ -13130,6 +13158,11 @@ pub(crate) mod tests {
                 if took.is_none() && d_sim.stats().merge_takes > 0 {
                     took = Some(f);
                 }
+                if let Some((line, _)) = d_sim.status_flash.as_ref().filter(|(line, _)| line.contains("did while away"))
+                    && read.last().is_none_or(|(_, l)| l != line)
+                {
+                    read.push((f, line.clone()));
+                }
                 // D's own jobs run on threads of their own.
                 if d_sim.replica.rerun_status().job.is_some() {
                     pace_while_open();
@@ -13147,6 +13180,7 @@ pub(crate) mod tests {
         }
         let d = d_sim.expect("A wrote D's Admit");
         println!("held join: D in at {joined:?}, took {took:?}, merging {merging:?}, in step {in_step:?} of {end}");
+        println!("D read {read:?}");
         for (who, sim) in ["A", "C", "B", "E"].into_iter().zip(&founders).filter_map(|(w, s)| Some((w, s.as_ref()?))) {
             println!("{who}: {:?}; pairs {:?}", sim.replica.rerun_status(), sim.agree.pair_states());
         }
@@ -13159,7 +13193,7 @@ pub(crate) mod tests {
             d.replica.rerun_status(),
             d.agree.pair_states()
         );
-        HeldJoin { founders, d, joined, took, in_step, merging, end }
+        HeldJoin { founders, d, joined, took, in_step, merging, read, end }
     }
 
     impl HeldJoin {
@@ -13247,7 +13281,8 @@ pub(crate) mod tests {
 
     /// (The design's row 13) B is cut off again half a second after it came back, with most of its minute still unsent, and comes back
     /// for good at 120 s. A and C merge what they got; D takes that from them after 30 s with nothing more, and the rest when
-    /// B is back. Everyone ends in step.
+    /// B is back. Everyone ends in step. D's player reads that some of B's work isn't here yet, and once D has the world with
+    /// it, that it is. Red with nothing held told: D's player reads nothing.
     #[test]
     #[cfg_attr(debug_assertions, ignore = "release only: four ball pits on scripted time (run with --release)")]
     fn a_joiner_takes_what_there_is_of_a_chain_left_unfinished() {
@@ -13262,6 +13297,11 @@ pub(crate) mod tests {
         });
         assert!(run.took.is_some_and(|f| f < 120 * hz), "D took no world before B was back: {:?}", run.took);
         run.assert_taken();
+        let (joined, took) = (run.joined.unwrap_or(0), run.took.unwrap_or(0));
+        let [(first, missing), (then, here), ..] = &run.read[..] else { panic!("D read only {:?}", run.read) };
+        assert!(missing.starts_with("Some of what player "), "{missing}");
+        assert!(*first >= joined + 3 * hz && *first < took, "in at {joined}, told at {first}, took at {took}");
+        assert!(here.ends_with(" is here now.") && *then > took, "{here} at {then}, took at {took}");
     }
 
     /// (The design's row 14) B, an admin, kicked C while it was away. D hears of the kick from A's report before it has the

@@ -729,6 +729,11 @@ member's world, instead of fetching the history of everyone since and running it
   - Only what each member's newest report names is kept, and a member's reports are read four times a second at most.
   - A silent member that still counts as present and vouches for the entry can keep the joiner from signing for long: it
     then signs too little, never something wrong [@engine-architect].
+- **What the joiner's player reads** (`crate::arriving` in pe-app; @gnosarium-ux's words): "Some of what Ann did while away
+  isn't here yet. Things may jump when it arrives.", once for 10 s, if the wait still goes on 3 s after they are in; and "What
+  Ann did while away is here now." for 6 s as the world with it comes in, or once the game's own message there is gone, if they read the first. Two are named, of more one
+  and how many others. No number says how long it takes. A history fetch in its place counts as the same wait, and one that
+  fails shows the out-of-sync notice instead. The players who merge read nothing.
 - [I: none of this has run yet.]
 
 ### 4.6 A member that can't keep real time

@@ -122,6 +122,11 @@ impl Reporter {
         self.chains.retain(|_, m| !over(m));
     }
 
+    /// The authors of the chains this member hasn't finished merging.
+    pub fn unfinished(&self) -> BTreeSet<MemberKey> {
+        self.chains.values().filter(|m| !matches!(m.state, MergeState::Done { .. })).map(|m| m.author).collect()
+    }
+
     /// The report to send now, if one is due: once a second while there is something to say, at once when a chain's state
     /// changed or a member of `to` hasn't had one, and once more, empty, when there is nothing any more.
     pub fn report(&mut self, to: &BTreeSet<MemberKey>, now: HostTime) -> Option<Vec<MergeRow>> {

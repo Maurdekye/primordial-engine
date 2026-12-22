@@ -25,6 +25,7 @@ pub mod agents;
 pub mod ambience;
 pub mod api;
 pub mod archive;
+pub mod arriving;
 pub mod artifact;
 pub mod blobs;
 pub mod browse;

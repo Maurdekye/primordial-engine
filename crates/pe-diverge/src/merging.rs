@@ -103,6 +103,8 @@ struct Hold {
     author: MemberKey,
     /// The lowest action of it told of, below the base.
     at: Frame,
+    /// Told of [`FAR_S`] or more below the base: an absence's work, not an ordinary late action.
+    far: bool,
     /// Set when the hold began, and never moved by a re-base or a low that starts again.
     limit: HostTime,
     stage: Stage,
@@ -293,12 +295,14 @@ impl Holds {
         let span = base.0.saturating_sub(at.0);
         if let Some(h) = self.held.get_mut(&chain) {
             h.at = h.at.min(at);
+            h.far |= span >= FAR_S * rate;
             return;
         }
-        let grace = if span >= FAR_S * rate { now.plus(GRACE) } else { now };
+        let far = span >= FAR_S * rate;
+        let grace = if far { now.plus(GRACE) } else { now };
         let length = Duration::from_secs(span / rate).max(LEAST_HOLD);
         let limit = self.limits.get(&chain).copied().unwrap_or_else(|| now.plus(length));
-        self.held.insert(chain, Hold { author, at, limit, stage: Stage::Grace(grace) });
+        self.held.insert(chain, Hold { author, at, far, limit, stage: Stage::Grace(grace) });
     }
 
     /// Agreement starts again from another base: what still lies below it is told of again, and keeps its limit.
@@ -317,6 +321,11 @@ impl Holds {
 
     pub fn is_empty(&self) -> bool {
         self.held.is_empty()
+    }
+
+    /// Whose absence's work is held back, for the player to read (an ordinary late action isn't one).
+    pub fn away(&self) -> BTreeSet<MemberKey> {
+        self.held.values().filter(|h| h.far).map(|h| h.author).collect()
     }
 
     /// The lowest held action: what this member lacks, in flight.
@@ -592,9 +601,11 @@ mod tests {
     fn a_chain_nobody_reports_is_fetched() {
         let mut h = held(&[1]);
         assert_eq!(next(&mut h, 1_900), Next::Wait);
+        assert_eq!(h.away(), BTreeSet::from([key(9)]));
         assert_eq!(next(&mut h, 2_000), FETCH);
         let mut h = Holds::default();
         h.below_base(chain(1), key(9), Frame(0), Frame(9 * HZ), HZ, at(0));
+        assert!(h.away().is_empty(), "an ordinary late action is no absence");
         assert_eq!(next(&mut h, 0), FETCH);
     }
 
