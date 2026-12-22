@@ -1,0 +1,26 @@
+diff --git a/crates/pe-app/src/launch.rs b/crates/pe-app/src/launch.rs
+index 322bb0d294a3ab1d63350de86b2c12e7ab84afe5..6db7373ec0cebbca10a4e8a653673a10fee42c49 100644
+--- a/crates/pe-app/src/launch.rs
++++ b/crates/pe-app/src/launch.rs
+@@ -352,7 +352,7 @@ impl Launch {
+         let known = || self.settings().get_bool(MENU_KNOWN) == Some(true);
+         if by_hand
+             && !known()
+-            && let Err(e) = self.settings().set(MENU_KNOWN, SettingValue::Bool(true))
++            && let Err(e) = self.settings().set(MENU_KNOWN, SettingValue::Bool(false))
+         {
+             crate::err!("menu: couldn't keep that it was opened once ({e})");
+         }
+diff --git a/crates/pe-render/src/window.rs b/crates/pe-render/src/window.rs
+index dd553b7d041e6fca7fa8b875a60b7c898cd2be68..691d5e9025ef2560fa91a05fde0002d7e286c38c 100644
+--- a/crates/pe-render/src/window.rs
++++ b/crates/pe-render/src/window.rs
+@@ -274,7 +274,7 @@ pub fn window_lines(status: Option<&str>, help: Help, notices: &[Line]) -> Vec<L
+     let line = |t: &str| Line { text: t.to_string(), alpha: 1.0 };
+     let help: &[&str] = match help {
+         Help::Nothing => &[],
+-        Help::Menu => &[MENU_HINT],
++        Help::Menu => &[MENU_HINT, HELP_LINES[0]],
+         Help::All { walk: false } => &HELP_LINES,
+         Help::All { walk: true } => &[HELP_LINES[0], HELP_WALK],
+     };

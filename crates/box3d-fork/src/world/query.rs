@@ -63,7 +63,8 @@ pub fn world_overlap_aabb(
                 let shape_id = user_data as i32;
                 let shape = &world.shapes[shape_id as usize];
 
-                if !should_query_collide(&shape.filter, filter) {
+                // Primordial Engine fork (the step mask): no query here sees a parked shape, hidden or resting.
+                if !should_query_collide(&shape.filter, filter) || crate::park::is_parked(world, shape.body_id) {
                     return true;
                 }
 
@@ -136,7 +137,7 @@ pub fn world_overlap_shape(
                 let shape_id = user_data as i32;
                 let shape = &world.shapes[shape_id as usize];
 
-                if !should_query_collide(&shape.filter, filter) {
+                if !should_query_collide(&shape.filter, filter) || crate::park::is_parked(world, shape.body_id) {
                     return true;
                 }
 
@@ -258,7 +259,7 @@ fn cast_ray_impl(
                 let shape_id = user_data as i32;
                 let shape = &world.shapes[shape_id as usize];
 
-                if !should_query_collide(&shape.filter, filter) {
+                if !should_query_collide(&shape.filter, filter) || crate::park::is_parked(world, shape.body_id) {
                     return ray_input.max_fraction;
                 }
 
@@ -444,7 +445,7 @@ pub fn world_cast_shape(
                 let shape_id = user_data as i32;
                 let shape = &world.shapes[shape_id as usize];
 
-                if !should_query_collide(&shape.filter, filter) {
+                if !should_query_collide(&shape.filter, filter) || crate::park::is_parked(world, shape.body_id) {
                     return box_input.max_fraction;
                 }
 
@@ -574,7 +575,7 @@ pub fn world_collide_mover(
             let shape_id = user_data as i32;
             let shape = &world.shapes[shape_id as usize];
 
-            if !should_query_collide(&shape.filter, filter) {
+            if !should_query_collide(&shape.filter, filter) || crate::park::is_parked(world, shape.body_id) {
                 return true;
             }
 
@@ -666,7 +667,7 @@ pub fn world_cast_mover(
                 let shape_id = user_data as i32;
                 let shape = &world.shapes[shape_id as usize];
 
-                if !should_query_collide(&shape.filter, filter) {
+                if !should_query_collide(&shape.filter, filter) || crate::park::is_parked(world, shape.body_id) {
                     return fraction;
                 }
 

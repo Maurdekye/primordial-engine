@@ -8,7 +8,9 @@ use pe_seams::{Class, CutImport, DomainId, LeafKey, Outcome, PhysicsImage, Reaso
 use pe_sim::{ColorSpace, ComponentDesc, ComponentId, FieldDesc, FieldKind, Transform};
 use pe_world::components::{Hand, Light, ids};
 use pe_world::edit::{Actor, AssetTarget, Op, Row, Target, Transaction};
-use pe_world::script::{ModuleRow, TAG_NAME, attest_window, pack_source, quorum, script_component_id, tag_desc};
+use pe_world::script::{
+    MAX_SCRIPTS, ModuleRow, TAG_NAME, attest_window, pack_source, quorum, script_component_id, tag_desc,
+};
 use pe_world::tree::table;
 use pe_world::{
     BlobRef, BlobStore, Blocked, BuildFailure, Claim, Footprint, FrameEnd, LogicReport, VoidKind, Voided, World, perm,
@@ -34,6 +36,12 @@ fn blink_fields(src: u8) -> Vec<FieldDesc> {
             FieldDesc::new("phase", FieldKind::F64, 8, 1),
         ],
         6 => vec![f32f("period", 0), FieldDesc::new("tint", FieldKind::F32, 4, 3).with_color(ColorSpace::LinearSrgb)],
+        // `most` is 64 bytes, all a publish carries; `over` is 68.
+        7 => vec![
+            f32f("period", 0),
+            FieldDesc::new("most", FieldKind::F32, 4, 16),
+            FieldDesc::new("over", FieldKind::F32, 68, 17),
+        ],
         _ => vec![f32f("period", 0)],
     }
 }
@@ -1279,6 +1287,41 @@ fn declared_modes_decode_strictly_and_must_fit_their_fields() {
     assert!(matches!(refused(&r), Reason::Invalid { .. }), "any reads bools, phase is f32");
 }
 
+/// A decoupled field is at most what a publish carries (64 bytes), whether a script declares the mode or an edit sets
+/// it; a desynchronized one is never sent, so it may be longer.
+#[test]
+fn a_decoupled_field_is_no_longer_than_a_publish_carries() {
+    use pe_world::per_player::{Mode, ModeRow, too_long};
+    let own = ModeRow { mode: Mode::Desynchronized, ..latest() };
+    let declare = |modes: &[(u16, ModeRow)]| with_modes(first(7, 1), 7, modes);
+    let why = |t: &Transaction| match &t.ops[0] {
+        Op::Register { components, modes } => too_long(components, modes),
+        _ => panic!("no Register"),
+    };
+    let over = declare(&[(1, latest()), (2, latest())]);
+    let r = run(&mut fx().w, &mut fx().a, &over);
+    assert!(matches!(refused(&r), Reason::Invalid { .. }));
+    assert_eq!(
+        why(&over).as_deref(),
+        Some("Blink.over is decoupled and 68 bytes long; a published value is at most 64 bytes.")
+    );
+    let mut f = fx();
+    let good = declare(&[(1, latest()), (2, own)]);
+    assert_eq!(why(&good), None);
+    ok(&land(&mut f, false, &good).0);
+    let set = |field, mode| {
+        tx(vec![Op::SetFieldMode {
+            id: Target::Existing(oid(LAMP)),
+            component: blink(7).id(),
+            field,
+            mode: Some(mode),
+        }])
+    };
+    assert!(matches!(refused(&run(&mut f.w, &mut f.a, &set(2, latest()))), Reason::Invalid { .. }));
+    ok(&run(&mut f.w, &mut f.a, &set(2, own)));
+    ok(&run(&mut f.w, &mut f.a, &set(1, latest())));
+}
+
 /// Declared modes wait in the pending commit and become component-wide rows at activation. A later version that
 /// no longer declares a field drops every player's value of it, and its re-key report lists the mode and the values
 /// (logic.md 7.4).
@@ -1397,4 +1440,276 @@ fn a_pin_set_while_pending_wins_over_the_moved_one() {
         field: Some("period".into()),
     };
     assert_eq!(rekeyed(&end).pins, vec![dropped]);
+}
+
+// ---- a local script's commit (logic.md 7.5; 7.9) -----------------------------------------------------------------
+
+/// `t`, committing a local script's version.
+fn local(mut t: Transaction) -> Transaction {
+    let commit = t.ops.pop().expect("a commit last");
+    t.ops.push(commit.as_local());
+    t
+}
+
+/// `t` landing at frame 2, after `with_v1`'s activation at frame 1's end.
+fn run2(w: &mut World, b: &mut EntryBuilder, t: &Transaction) -> (Outcome, Footprint) {
+    let mut t = t.clone();
+    t.set_activation(Frame(2));
+    run_at(w, b, &t, 2)
+}
+
+/// The mark travels in the op's own tag, and a shared commit's bytes are what they were.
+#[test]
+fn a_local_commit_has_its_own_op_tag_and_a_shared_one_keeps_its_bytes() {
+    let shared = first(1, 1);
+    let l = local(first(1, 1));
+    let (s, b) = (shared.encode(), l.encode());
+    assert_eq!(s.len(), b.len());
+    let diff: Vec<(u8, u8)> = s.iter().zip(&b).filter(|(x, y)| x != y).map(|(x, y)| (*x, *y)).collect();
+    assert_eq!(diff, [(9, 17)], "only the tag differs");
+    assert_eq!(Transaction::decode(&b), Some(l));
+    assert_eq!(Transaction::decode(&s), Some(shared));
+}
+
+/// A local version is current from its commit's frame, with nobody's attestation: rows, tag and tombstones move in the
+/// entry itself, which names every row it moved.
+#[test]
+fn a_local_commit_takes_effect_in_its_own_entry() {
+    let mut f = fx();
+    with_v1(&mut f);
+    let before = f.w.modules()[&asset()].clone();
+    let r = run2(&mut f.w, &mut f.a, &local(commit(asset(), Some(before.version), 2, 1)));
+    ok(&r);
+    let m = f.w.modules()[&asset()].clone();
+    assert_eq!((m.v(), m.local, m.activate_at, m.born), (v_of(2), true, Frame(2), before.born));
+    assert!(f.w.pending().is_empty(), "nothing waits for a quorum");
+    assert_eq!(f.w.shared_modules().count(), 0, "no machine must hold it");
+    assert_eq!(row(&f.w, blink(2).id()), Some(f32s(&[2.0, 0.5, 0.0])));
+    assert_eq!((row(&f.w, blink(1).id()), row(&f.w, tag(1)), row(&f.w, tag(2))), (None, None, Some(vec![])));
+    let mut named = r.1.rows.clone();
+    named.sort();
+    let mut want: Vec<_> = [blink(1).id(), blink(2).id(), tag(1), tag(2)].map(|c| (oid(LAMP), c)).into();
+    want.sort();
+    assert_eq!(named, want, "the footprint names each moved row under both components");
+    let rk = r.1.rekey.clone().expect("the entry reports its re-key");
+    assert_eq!((&rk.objects[..], rk.rows), (&[oid(LAMP)][..], 2));
+    f.w.verify_tree_cache(DomainId(1)).expect("the tree cache stays true");
+    let end = f.w.end_frame(Frame(2));
+    assert_eq!(end.activated, vec![(asset(), m.version, Some(rk))], "its author hears of it as of any other");
+    assert!(end.voided.is_empty());
+    assert_eq!(f.w.end_frame(Frame(3)), FrameEnd::default(), "once");
+    // Nobody's build of it is anyone's business.
+    for t in
+        [attest_of(&local(commit(asset(), None, 2, 1))), failed_of(&commit(asset(), None, 2, 1), BuildFailure::Compile)]
+    {
+        refused(&run2(&mut f.w, &mut f.b, &t));
+    }
+}
+
+/// An edit that also wrote a row of the old version can't be undone (7.9): its inverse names a component that is gone,
+/// so its precondition on that row is `Stale` and it changes nothing.
+#[test]
+fn undoing_an_edit_that_wrote_an_old_row_and_committed_locally_is_stale() {
+    let mut f = fx();
+    with_v1(&mut f);
+    let base = f.w.modules()[&asset()].version;
+    let mut t = local(commit(asset(), Some(base), 2, 1));
+    t.ops.insert(0, set(LAMP, blink(1).id(), f32s(&[3.0, 0.5])));
+    let r = run2(&mut f.w, &mut f.a, &t);
+    ok(&r);
+    assert_eq!(row(&f.w, blink(2).id()), Some(f32s(&[3.0, 0.5, 0.0])));
+    let Outcome::Applied { inverse: Some(inverse), .. } = &r.0 else { panic!("no inverse: {:?}", r.0) };
+    let inverse = Transaction::decode(inverse).expect("the inverse decodes");
+    let root = f.w.root();
+    let why = refused(&run_at(&mut f.w, &mut f.a, &inverse, 2));
+    assert!(matches!(why, Reason::Stale { .. }), "{why:?}");
+    assert_eq!(f.w.root(), root);
+}
+
+/// The likeliest change of kind: the same source, marked local. No `Register` and no re-key, only the row; and back
+/// again by the ordinary way, the local version staying current until the shared one activates.
+#[test]
+fn the_same_source_changes_kind_either_way_without_moving_a_row() {
+    let mut f = fx();
+    with_v1(&mut f);
+    let rows = |w: &World| (row(w, tag(1)), row(w, blink(1).id()));
+    let before = rows(&f.w);
+    let again = |f: &Fx, toolchain| {
+        let mut t = commit(asset(), Some(f.w.modules()[&asset()].version), 1, toolchain);
+        t.ops.remove(0);
+        t
+    };
+    let t = local(again(&f, 1));
+    let r = run2(&mut f.w, &mut f.a, &t);
+    ok(&r);
+    assert_eq!((r.1.rekey, r.1.rows), (None, vec![]));
+    assert!(f.w.modules()[&asset()].local);
+    assert_eq!(rows(&f.w), before);
+    let t = again(&f, 1);
+    ok(&run2(&mut f.w, &mut f.a, &t));
+    assert!(f.w.modules()[&asset()].local, "still local while the shared version waits");
+    ok(&run2(&mut f.w, &mut f.b, &attest_of(&t)));
+    f.w.end_frame(Frame(2));
+    assert!(!f.w.modules()[&asset()].local);
+    assert_eq!(rows(&f.w), before);
+}
+
+/// A pending commit still goes first, and a voided one's record goes when a local version replaces it.
+#[test]
+fn a_local_commit_waits_for_a_pending_one_and_clears_a_voided_one() {
+    let mut f = fx();
+    let t = first(1, 1);
+    ok(&run2(&mut f.w, &mut f.a, &t));
+    let l = local(commit(asset(), None, 2, 1));
+    assert!(matches!(refused(&run2(&mut f.w, &mut f.a, &l)), Reason::Stale { .. }));
+    ok(&run2(&mut f.w, &mut f.b, &failed_of(&t, BuildFailure::Compile)));
+    f.w.end_frame(Frame(2));
+    assert!(f.w.pending()[&asset()].void.is_some());
+    ok(&run2(&mut f.w, &mut f.a, &l));
+    assert!(f.w.pending().is_empty() && f.w.modules()[&asset()].local);
+}
+
+/// A re-key others' protections block refuses the commit whole, as a shared commit's does.
+#[test]
+fn a_blocked_local_commit_changes_nothing() {
+    let mut f = fx();
+    with_v1(&mut f);
+    let kb = pe_seams::test_util::TestKeys::new(1, 3).key(1);
+    f.w.set_claim(oid(LAMP), Claim { hand: oid(HAND), member: kb, since: Frame(0), until: Frame(1000) }).unwrap();
+    let base = f.w.modules()[&asset()].version;
+    let root = f.w.root();
+    let r = run2(&mut f.w, &mut f.a, &local(commit(asset(), Some(base), 4, 1)));
+    assert!(matches!(refused(&r), Reason::RekeyBlocked { .. }), "{:?}", r.0);
+    assert_eq!(f.w.root(), root);
+}
+
+/// The record ceiling (6.6) judges what a local commit's re-key made of each object, since the entry's footprint names
+/// the rows it moved. Red: the moved rows left out of the footprint.
+#[test]
+fn a_local_commit_that_grows_an_object_past_the_ceiling_is_refused() {
+    let mut f = fx();
+    with_v1(&mut f);
+    let base = f.w.modules()[&asset()].version;
+    let now = pe_world::tree::record_len(f.w.store(), oid(LAMP)).unwrap();
+    let root = f.w.root();
+    // Version 2 adds `red`, four bytes on the lamp.
+    let grown = local(commit(asset(), Some(base), 2, 1));
+    pe_world::test_util::set_record_limit(now + 3);
+    let r = run2(&mut f.w, &mut f.a, &grown);
+    assert!(matches!(refused(&r), Reason::TooLarge { .. }), "{:?}", r.0);
+    assert_eq!(f.w.root(), root, "a refused commit changes nothing");
+    pe_world::test_util::set_record_limit(now + 4);
+    ok(&run2(&mut f.w, &mut f.a, &grown));
+    assert_eq!(pe_world::tree::record_len(f.w.store(), oid(LAMP)), Some(now + 4));
+}
+
+// ---- the most scripts a world has (logic.md 4.4) -----------------------------------------------------------------
+
+/// The `n`-th small script's commit: no component but its tag.
+fn small(n: usize, target: AssetTarget, base: Option<pe_seams::Version>) -> Transaction {
+    let lib = format!("// small script {n}\n");
+    let source: Bytes = pack_source(&[("src/lib.rs", lib.as_bytes())]).unwrap().into();
+    let v = Hash(BlobRef::of(&source).hash);
+    tx(vec![
+        Op::Register { components: vec![tag_desc(&v)], modes: vec![] },
+        Op::commit_script(target, base, source, Hash([1; 32]), Hash([2; 32]), Hash([3; 32]), 1),
+    ])
+}
+
+/// Script 1, active, and as many others waiting for their attestation as make `n` scripts.
+fn with_scripts(n: usize) -> Fx {
+    let mut f = fx();
+    with_v1(&mut f);
+    for k in 1..n {
+        ok(&run(&mut f.w, &mut f.a, &small(k, AssetTarget::New(0), None)));
+    }
+    f
+}
+
+const FULL: Reason = Reason::TooManyScripts { limit: MAX_SCRIPTS as u32 };
+
+/// The edge: the last place is taken, the next new script is refused and changes nothing, local or not, and a new version
+/// of a script the world has goes through.
+#[test]
+fn a_full_world_refuses_a_new_script_and_takes_a_new_version() {
+    let mut f = with_scripts(MAX_SCRIPTS - 1);
+    ok(&run(&mut f.w, &mut f.b, &small(1_000, AssetTarget::New(0), None)));
+    let root = f.w.root();
+    assert_eq!(refused(&run(&mut f.w, &mut f.b, &small(1_001, AssetTarget::New(0), None))), FULL);
+    assert_eq!(refused(&run(&mut f.w, &mut f.a, &local(small(1_002, AssetTarget::New(0), None)))), FULL);
+    assert_eq!(f.w.root(), root, "a refused one changes nothing");
+    let base = f.w.modules()[&asset()].version;
+    ok(&run(&mut f.w, &mut f.b, &commit(asset(), Some(base), 2, 1)));
+    assert_ne!(f.w.root(), root);
+}
+
+/// Every active script counts, once: also one with a new version waiting. A local one counts too.
+#[test]
+fn active_local_and_waiting_scripts_each_take_one_place() {
+    let mut f = with_scripts(MAX_SCRIPTS - 2);
+    let base = f.w.modules()[&asset()].version;
+    ok(&run(&mut f.w, &mut f.a, &commit(asset(), Some(base), 2, 1)));
+    ok(&run(&mut f.w, &mut f.a, &local(small(1_000, AssetTarget::New(0), None))));
+    ok(&run(&mut f.w, &mut f.a, &small(1_001, AssetTarget::New(0), None)));
+    assert_eq!(f.w.modules().len() + f.w.pending().len(), MAX_SCRIPTS + 1, "script 1 is in both tables");
+    assert_eq!(refused(&run(&mut f.w, &mut f.a, &small(1_002, AssetTarget::New(0), None))), FULL);
+}
+
+/// A first version that was voided gives its place back, and its script needs a place again to come back.
+#[test]
+fn a_voided_first_version_gives_its_place_back() {
+    let mut f = with_scripts(MAX_SCRIPTS - 1);
+    let last = small(1_000, AssetTarget::New(0), None);
+    let e: SignedEntry = f.a.next(Class::Edit, Frame(1), Bytes::from(last.encode()));
+    ok(&f.w.apply_edit(Frame(1), &e));
+    let e = &e.entry;
+    let voided = pe_world::script::asset_created(e.line, e.author, e.chain, e.seq, 0);
+    let Some(Op::CommitScript { source, .. }) = last.ops.last() else { panic!("no commit") };
+    ok(&run(
+        &mut f.w,
+        &mut f.b,
+        &tx(vec![Op::BuildFailed {
+            script: voided,
+            version: Hash(source.hash),
+            reason: BuildFailure::Compile,
+            toolchain: Hash([1; 32]),
+            sdk: Hash([2; 32]),
+            module: None,
+        }]),
+    ));
+    let end = f.w.end_frame(Frame(1));
+    assert_eq!(end.voided.iter().map(|v| v.asset).collect::<Vec<_>>(), [voided]);
+    let at_2 = |mut t: Transaction| {
+        t.set_activation(Frame(2));
+        t
+    };
+    ok(&run_at(&mut f.w, &mut f.b, &at_2(small(1_001, AssetTarget::New(0), None)), 2));
+    let again = at_2(small(1_002, AssetTarget::Existing(voided), None));
+    assert_eq!(refused(&run_at(&mut f.w, &mut f.a, &again, 2)), FULL);
+}
+
+/// Two players take the last place at once. The machine that saw them the other way round first (its own commit, applied
+/// before the other's arrived) steps again in the agreed order, and both then have the same script and refuse the same one.
+#[test]
+fn two_commits_for_the_last_place_end_alike_on_both_machines() {
+    let mut f = with_scripts(MAX_SCRIPTS - 1);
+    let start = f.w.clone();
+    let next = |b: &mut EntryBuilder, n| {
+        b.next(Class::Edit, Frame(1), Bytes::from(small(n, AssetTarget::New(0), None).encode()))
+    };
+    let (a, b) = (next(&mut f.a, 1_000), next(&mut f.b, 1_001));
+    let apply = |order: [&SignedEntry; 2]| {
+        let mut w = start.clone();
+        let out = order.map(|e| w.apply_edit(Frame(1), e).0);
+        (w, out)
+    };
+    let (predicted, out) = apply([&b, &a]);
+    assert!(matches!(&out[0], Outcome::Applied { .. }), "B's machine lets its own in at first: {out:?}");
+    let (on_a, seen_a) = apply([&a, &b]);
+    let (on_b, seen_b) = apply([&a, &b]);
+    assert_eq!(seen_a, seen_b);
+    assert!(matches!(&seen_a[0], Outcome::Applied { .. }), "{seen_a:?}");
+    assert_eq!(seen_a[1], Outcome::Refused { op: Some(1), reason: FULL }, "B's commit, by its op, and why");
+    assert_eq!(on_a.root(), on_b.root());
+    assert_ne!(on_a.root(), predicted.root());
 }

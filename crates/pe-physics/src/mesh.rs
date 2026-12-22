@@ -42,7 +42,7 @@ const MASSES_KEPT: usize = 8;
 /// A mesh v1 blob's magic (world-model.md 3.2).
 const MESH_MAGIC: [u8; 4] = *b"PEM1";
 /// A hull v1 blob's magic.
-const HULL_MAGIC: [u8; 4] = *b"PEH1";
+pub const HULL_MAGIC: [u8; 4] = *b"PEH1";
 
 fn u32_at(bytes: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(bytes[at..at + 4].try_into().expect("four bytes"))
@@ -255,4 +255,34 @@ pub fn hull_points_from_blob(bytes: &[u8]) -> Result<Vec<[f32; 3]>, PhysicsError
         return Err(PhysicsError::BadBlob("a hull blob's length differs from what its count says"));
     }
     Ok((0..count).map(|i| point_at(bytes, 8 + 12 * i)).collect())
+}
+
+/// A hull v1 blob's surface as a mesh v1 blob, for drawing it: the faces of the hull the physics builds from its
+/// points, each fanned into triangles, wound counter-clockwise from outside. Refused when the hull itself would be. It
+/// is that very hull where the shape sits unscaled and unturned; elsewhere the physics builds from the placed points,
+/// and a hull simplified to 44 vertices can then keep slightly different ones.
+pub fn hull_blob_as_mesh_blob(bytes: &[u8]) -> Result<Vec<u8>, PhysicsError> {
+    let hull = crate::world::checked_hull(&hull_points_from_blob(bytes)?)?;
+    let mut triangles: Vec<[u32; 3]> = Vec::new();
+    for face in &hull.faces {
+        let origin = |e: u8| u32::from(hull.edges[usize::from(e)].origin);
+        let next = |e: u8| hull.edges[usize::from(e)].next;
+        let first = face.edge;
+        let mut e = next(first);
+        while next(e) != first {
+            triangles.push([origin(first), origin(e), origin(next(e))]);
+            e = next(e);
+        }
+    }
+    let mut out = Vec::with_capacity(12 + 12 * (hull.points.len() + triangles.len()));
+    out.extend_from_slice(&MESH_MAGIC);
+    out.extend_from_slice(&(hull.points.len() as u32).to_le_bytes());
+    for c in hull.points.iter().flat_map(|p| [p.x, p.y, p.z]) {
+        out.extend_from_slice(&c.to_le_bytes());
+    }
+    out.extend_from_slice(&(triangles.len() as u32).to_le_bytes());
+    for i in triangles.iter().flatten() {
+        out.extend_from_slice(&i.to_le_bytes());
+    }
+    Ok(out)
 }

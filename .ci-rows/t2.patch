@@ -1,0 +1,24 @@
+diff --git a/crates/pe-app/src/home.rs b/crates/pe-app/src/home.rs
+index c992a6806aaedc5c5f9a70c775a81c393f3f271d..af4d8a668ad3d84e2c46c94f5c08c5d50f750eab 100644
+--- a/crates/pe-app/src/home.rs
++++ b/crates/pe-app/src/home.rs
+@@ -790,7 +790,6 @@ impl Job {
+             }
+             Err(e) => {
+                 crate::err!("home: not saved ({why}): {e}");
+-                self.unsaved.store(true, std::sync::atomic::Ordering::Release);
+                 let line = format!("Your changes here aren't being saved: {e}");
+                 self.say(Some(line.clone()));
+                 Err(line)
+diff --git a/crates/pe-app/src/session.rs b/crates/pe-app/src/session.rs
+index ebb3265b841be1c0f0b01cde965bf01dfe219185..464e3e7a31b7e3448b3f23c0ca82f5b8ab08572d 100644
+--- a/crates/pe-app/src/session.rs
++++ b/crates/pe-app/src/session.rs
+@@ -946,7 +946,6 @@ pub fn start_with(
+             }
+             Err(e) => {
+                 crate::err!("home: the saver didn't start, so this session won't be saved: {e}");
+-                running.no_saver = true;
+                 if let Some(md) = &running.my_domain {
+                     md.warn(Some(format!("{e}: changes here won't be saved")));
+                 }

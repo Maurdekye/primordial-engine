@@ -216,8 +216,9 @@ fn the_tree_is_deterministic_for_the_ball_pit() {
 /// `Player` gained `away` (B3), which moves the plane's (a world with bodies registers `Player`), and when the `Access`
 /// row became reach, joinable, browsable and private (Q6; the user's 12-16 rulings), which moves the pit's and the
 /// plane's (five kinds has no `Access` row), and when the config gained item 9, the player kind (6.6), which
-/// moves every root; the root, and the root with nothing given (no leaves, no rows), are still
-/// the same bytes.
+/// moves every root, and when the plane began to build meshes and hulls (item 8), which moves the plane's, and when the
+/// registry gained `File`, `Playback`, `Picture` and `Playlist` (3.2), which moves every root; the root, and the root with
+/// nothing given (no leaves, no rows), are still the same bytes.
 #[test]
 fn fixture_roots_are_pinned_and_the_root_with_nothing_given_is_the_root() {
     let mut pit = ball_pit(9, BlobStore::default(), Pos::ORIGIN);
@@ -230,9 +231,9 @@ fn fixture_roots_are_pinned_and_the_root_with_nothing_given_is_the_root() {
     // All of them at once, so a change that moves them shows every new value.
     let mut moved = Vec::new();
     for (name, w, pinned) in [
-        ("ball pit", &pit, "226d1868c3f010886af60273e4e947187353b46483d936a4db422fd129a8d37f"),
-        ("five kinds", &five, "75f77a5feb97ac3a2e7e541fa76cb9229cf0e7aa5df8ef33197e3cfddbff78cd"),
-        ("plane", &plane, "0857c48afd5a553cb7970ab7685ed5478b7c62e4611f32f42373d51ea23d18c3"),
+        ("ball pit", &pit, "503f83b9517070d1d509a521d2971144de231b95745369d088c119f2cb7b9a69"),
+        ("five kinds", &five, "e021e8ffdca701eb3aa2527f4c6e2d943729fb03a07b1e5f487217c39152d483"),
+        ("plane", &plane, "0c9077d773aa75fbd2c862d9ffe3f5042e237334522e9cc86152e9f278a85970"),
     ] {
         let root = w.root_hash(D).to_string();
         if root != pinned {

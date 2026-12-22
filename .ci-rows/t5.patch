@@ -1,0 +1,14 @@
+diff --git a/crates/pe-physics/src/digest.rs b/crates/pe-physics/src/digest.rs
+index 5230fe0352ccd7e4b9fdc7fb75cf31ce254692f7..5ca2e7f04904010b5b41e34a06fd296e35702c39 100644
+--- a/crates/pe-physics/src/digest.rs
++++ b/crates/pe-physics/src/digest.rs
+@@ -144,7 +144,8 @@ impl PhysicsWorld {
+         &self,
+         ids: impl IntoIterator<Item = ObjectId>,
+     ) -> Result<Vec<(ObjectId, BodyDigest)>, PhysicsError> {
+-        self.digests(ids.into_iter().filter_map(|id| Some((id, *self.bodies.get(&id)?))))
++        let all = self.body_digests()?;
++        Ok(ids.into_iter().filter_map(|id| all.iter().find(|d| d.0 == id).copied()).collect())
+     }
+ 
+     fn digests(

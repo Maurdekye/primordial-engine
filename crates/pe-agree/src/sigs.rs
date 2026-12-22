@@ -134,8 +134,10 @@ struct Held {
 #[derive(Clone, Copy, Debug)]
 struct Pair {
     state: PairState,
-    /// The newest frame compared (a shared digest).
+    /// The newest frame compared (a shared digest), or past the present a give-up came at ([`Sigs::mark_given_up`]).
     newest: Option<Frame>,
+    /// The newest frame both signed with one set digest. A give-up doesn't move it.
+    alike: Option<Frame>,
     /// The first frame both signed.
     first: Frame,
     last_in_step: Option<Frame>,
@@ -351,10 +353,14 @@ impl Sigs {
         let pair = self.pairs.entry((a, b)).or_insert(Pair {
             state: PairState::Unknown,
             newest: None,
+            alike: None,
             first: frame,
             last_in_step: None,
         });
         let before = pair.state;
+        if shared {
+            pair.alike = pair.alike.max(Some(frame));
+        }
         if !shared {
             let base = pair.newest.unwrap_or(pair.first);
             let behind = frame.0 >= base.0.saturating_add(CATCHING_UP_PERIODS * every);
@@ -401,6 +407,12 @@ impl Sigs {
         } else {
             self.events_dropped += 1;
         }
+    }
+
+    /// The newest frame `a` and `b` both signed with one set digest: each held the same entries through it then,
+    /// whatever their roots.
+    pub fn same_set_through(&self, a: MemberKey, b: MemberKey) -> Option<Frame> {
+        self.pairs.get(&if a < b { (a, b) } else { (b, a) })?.alike
     }
 
     /// Events dropped past [`MAX_EVENTS`].
@@ -466,7 +478,7 @@ impl Sigs {
         }
         for ((a, b), p) in self.pairs.iter_mut() {
             if *a == me || *b == me {
-                *p = Pair { state: PairState::Unknown, newest: None, first: base, last_in_step: None };
+                *p = Pair { state: PairState::Unknown, newest: None, alike: None, first: base, last_in_step: None };
             }
         }
         self.held.retain(|(_, signer), _| *signer != me);
@@ -498,6 +510,7 @@ impl Sigs {
         let pair = self.pairs.entry(key).or_insert(Pair {
             state: PairState::Unknown,
             newest: None,
+            alike: None,
             first: since,
             last_in_step: None,
         });

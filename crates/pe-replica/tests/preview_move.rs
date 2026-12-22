@@ -187,6 +187,92 @@ fn a_cut_that_leaves_a_previewed_late_move_out_roots_as_a_plain_replay() {
     assert_eq!(mine, plain.root_of_cut(&cut, &s_plain).expect("plain's root"), "the cut with every entry");
 }
 
+/// `RerunCounts::above_preview`: B's moves for frames 26 to 30 are held back and previewed from frame 34, and one for
+/// frame 35 comes late on its own. The rollback for it takes the preview back to a state above 26, and so doesn't step
+/// the held ones: counted. pe-app's coalescer would have let them go with it, from 26, as the release at the end does:
+/// that rollback steps them, and isn't counted.
+#[test]
+fn a_rollback_above_a_previewed_move_is_counted_and_its_release_is_not() {
+    let keys = keys();
+    let mut b = EntryBuilder::new(&keys, 1);
+    let mut r = replica();
+    let body = body_of(&r);
+    let mut s = Source::default();
+    for f in 1..=33u64 {
+        if f < 26 {
+            s.add(step(&mut b, body, f));
+        }
+        r.advance(Frame(f), &mut s);
+    }
+    for f in 26..=30 {
+        s.put(step(&mut b, body, f));
+    }
+    s.held = Some(Frame(26));
+    for f in 34..=37 {
+        r.advance(Frame(f), &mut s);
+    }
+    assert!(r.previewed_poses().1.is_some());
+    assert_eq!(r.reruns().above_preview, 0, "no rollback yet");
+
+    let f = 35;
+    s.add(step(&mut b, body, f));
+    let k = r.advance(Frame(38), &mut s).rolled_back_to.expect("the late one rolls back");
+    assert!(k > Frame(26), "the case: a state above the held ones, not {k:?}");
+    assert_eq!(r.reruns().above_preview, 1);
+    assert!(r.previewed_poses().1.is_some(), "previewed again on the re-stepped state");
+
+    s.held = None;
+    s.changed = Some(Frame(26));
+    let k = r.advance(Frame(39), &mut s).rolled_back_to.expect("the release rolls back");
+    assert!(k <= Frame(26), "{k:?}");
+    r.advance(Frame(40), &mut s);
+    assert_eq!(r.previewed_poses().1, None);
+    assert_eq!(r.reruns().above_preview, 1, "the release steps what the preview wrote");
+}
+
+/// The preview's own writes are seeds of a reach (`ReplicaImpl::previewed_ids`), for a body: B's moves for frames 26
+/// to 30 are held back and previewed from 34, and then a move of A's for 35 comes late. The rollback for it starts above
+/// B's held moves, so B's body gets other states than it had, though no entry of B's changed. The observer's check finds
+/// none of that outside the reach, and the release empties the set.
+#[test]
+fn a_rollback_above_a_previewed_move_reaches_the_body_the_preview_wrote() {
+    let keys = keys();
+    let (mut a, mut b) = (EntryBuilder::new(&keys, 0), EntryBuilder::new(&keys, 1));
+    let probe = pe_replica::reach_probe::probe();
+    let mut r = replica().with_reach_probe(probe.clone(), true);
+    let (body_a, body_b) = (r.world().world().body_of(keys.key(0)).expect("A's body"), body_of(&r));
+    let mut s = Source::default();
+    for f in 1..=33u64 {
+        if f < 26 {
+            s.add(step(&mut b, body_b, f));
+        }
+        r.advance(Frame(f), &mut s);
+    }
+    for f in 26..=30 {
+        s.put(step(&mut b, body_b, f));
+    }
+    s.held = Some(Frame(26));
+    for f in 34..=37 {
+        r.advance(Frame(f), &mut s);
+    }
+    assert_eq!(r.previewed_ids().iter().copied().collect::<Vec<_>>(), [body_b]);
+
+    s.add(step(&mut a, body_a, 35));
+    let before = probe.lock().unwrap().clone();
+    let k = r.advance(Frame(38), &mut s).rolled_back_to.expect("A's move rolls back");
+    assert!(k > Frame(26), "the case: a state above the held moves, not {k:?}");
+    r.advance(Frame(39), &mut s);
+    let t = probe.lock().unwrap().clone();
+    assert_eq!(t.replays, before.replays + 1, "the replay closed");
+    assert!(t.checked_body_frames > before.checked_body_frames, "and was checked");
+    assert_eq!(t.escapes, before.escapes, "no body outside the reach differs: {:?}", t.first_escapes);
+
+    s.held = None;
+    s.changed = Some(Frame(26));
+    r.advance(Frame(40), &mut s).rolled_back_to.expect("the release rolls back");
+    assert!(r.previewed_ids().is_empty(), "stepped now, not previewed");
+}
+
 /// The common case: the hold lets go before finality passes it. `set` rolls back from below the preview's first frame
 /// and steps the late moves, as `plain` does when it hears of them, so the body, the live histories and the roots are
 /// the same. While held, the preview carries the body on the late moves' stick, so it lands nearer the stepped place

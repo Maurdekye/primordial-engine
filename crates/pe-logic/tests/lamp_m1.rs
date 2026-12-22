@@ -164,9 +164,8 @@ fn the_fixed_lamp_blinks_the_engine_s_light() {
         for f in 0..120u64 {
             store.set_frame(Frame(f));
             // Engine rows a script writes go through the world's checks (3.3); the world's own is pe-app's test's.
-            let allow = |_: ComponentId, _: ObjectId, _: &[u8]| -> Result<(), String> { Ok(()) };
             let mut ctx = StageCtx::new(LineId::origin(), 60, Stage::PrePhysics, &none);
-            ctx.validate = Some(&allow);
+            ctx.validate = Some(Arc::new(|_, _, _| Ok(())));
             let r = logic.run_stage(&mut store, &mut ctx);
             assert!(r.faults.is_empty(), "{r:?}");
             seen.push(store.get::<Light>(lamp).unwrap().intensity);

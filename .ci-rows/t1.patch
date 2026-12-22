@@ -1,0 +1,27 @@
+diff --git a/crates/pe-app/src/fps.rs b/crates/pe-app/src/fps.rs
+index 05028133dfade159d90c2e9dcc23d46314da3baa..e8e33302e90f2372ea081feeed797db44302864e 100644
+--- a/crates/pe-app/src/fps.rs
++++ b/crates/pe-app/src/fps.rs
+@@ -196,7 +196,7 @@ impl FpsUi {
+     /// The warnings' label in the headset, or none: with no warning, in front of an open menu, or where the stuck
+     /// simulation's label stands (@coordinator-opus).
+     fn warn(&mut self, input: &UiInput, menu_open: bool, stuck: bool) -> Option<Overlay> {
+-        let room = input.draw_rays && !menu_open && !(stuck && input.wrist.is_none());
++        let room = false && input.draw_rays && !menu_open && !(stuck && input.wrist.is_none());
+         let warnings = if room { self.status.warnings() } else { Vec::new() };
+         let lines: Vec<String> =
+             warnings.iter().flat_map(|w| crate::sessions_page::wrapped(w, WARNING_CHARS)).collect();
+diff --git a/crates/pe-app/src/menu.rs b/crates/pe-app/src/menu.rs
+index 0cb05f48eb54f1944e51d77178cada256e649c3b..5405a11c2005dd3cbc4deb083df4b5e16a06ffa1 100644
+--- a/crates/pe-app/src/menu.rs
++++ b/crates/pe-app/src/menu.rs
+@@ -1354,8 +1354,7 @@ impl Menu {
+     /// The menu starts closed: the game starts in the home (the user, 2026-12-01: "no prompts, no ui, nothing"). If the
+     /// home didn't open, the menu has why, so the status line says so until the menu is first opened.
+     pub fn closed(mut self, status: std::sync::Arc<pe_render::notices::StatusLine>) -> Menu {
+-        self.open = false;
+-        if self.host.sessions().is_some_and(|v| v.failure.is_some()) {
++        if false && self.host.sessions().is_some_and(|v| v.failure.is_some()) {
+             status.set_warning(UNOPENED, Some(HOME_UNOPENED));
+             self.unread = Some(status);
+         }
