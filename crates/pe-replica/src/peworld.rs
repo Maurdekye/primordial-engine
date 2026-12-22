@@ -76,7 +76,7 @@ use crate::blobs::{BlobShapes, Built, Read};
 use crate::logic::{ScriptRow, ScriptRunner, StageWorld};
 use crate::world::{
     BodyKind, BodyRow, BodyStateRow, Change, ClaimRow, Effects, HAND_RADIUS, HandRow, LogicFx, Phase, PhysicsSettings,
-    PlayerRow, PushFx, ShapePart, ShapeReason, ShapeRow, ThrowFx, Unbuildable, WorldModel,
+    PlayerRow, PushFx, ShapePart, ShapeReason, ShapeRow, ThrowFx, Unbuildable, ViewMark, WorldModel,
 };
 
 const IDENTITY_ROTATION: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
@@ -146,6 +146,19 @@ struct Prediction {
     from: Frame,
 }
 
+/// The columns [`PeWorld`]'s view never reads: a `BodyState` is the physics', written anew at every cut.
+const NOT_DRAWN: [ComponentId; 1] = [BodyState::ID];
+
+/// [`PeWorld`]'s [`ViewMark`]. It finds what changed by comparing the rows, so no write has to say that it wrote: a step,
+/// an edit, a script, a rollback, a swapped-in copy and an import are all found alike.
+struct Marked {
+    rows: pe_sim::KeptRows,
+    /// Every held object.
+    held: Vec<ObjectId>,
+    /// The files whose name's bytes weren't here: they come without any row changing, and stay once they are.
+    unread: Vec<ObjectId>,
+}
+
 impl PeWorld {
     /// [`sound_clips`] for `id`'s sound `s` at this state's frame. A stored one (in a folder or a template) doesn't play.
     fn view_clips(&self, id: ObjectId, s: &Sound) -> Option<pe_seams::SoundClips> {
@@ -198,6 +211,63 @@ impl PeWorld {
             take,
             by: s.node(id).creator,
         }))
+    }
+
+    /// What the view shows of each of `ids` that has a world pose, in their order.
+    fn view_each(&self, ids: impl IntoIterator<Item = ObjectId>) -> Vec<ViewObject> {
+        let s = self.world.store();
+        let held: BTreeMap<ObjectId, Holder> =
+            self.world.claims().map(|(object, c)| (object, Holder { member: c.member, hand: c.hand })).collect();
+        ids.into_iter()
+            .filter_map(|id| {
+                let t = s.world_transform(id)?;
+                // pe-world writes a hand's side as 0 or 1; any other value is a bad row, drawn as no hand.
+                let hand = s.get::<Hand>(id).filter(|h| h.side <= 1);
+                // A player's body (world-model.md 8.2), or a drawn part of it: a child of the body that isn't a hand.
+                let body_of = s.get::<Player>(id).map(|p| p.owner).or_else(|| {
+                    s.parent(id).filter(|_| !s.has::<Hand>(id)).and_then(|b| s.get::<Player>(b)).map(|p| p.owner)
+                });
+                let own = s.get::<Shape>(id).filter(|sh| view_shape(sh).is_some());
+                // A hand without a shape of its own carries the sphere it will push with: a collider, which pe-render
+                // doesn't draw (it draws the avatar's hand marker instead: render.md 6).
+                let shape =
+                    own.and_then(view_shape).or_else(|| hand.map(|_| pe_seams::Shape::Sphere { radius: HAND_RADIUS }));
+                let radius = match (own, hand) {
+                    (Some(sh), _) => shape_radius(sh, t.scale),
+                    (None, Some(_)) => HAND_RADIUS * largest(t.scale),
+                    (None, None) => 0.0,
+                };
+                let node = s.node(id);
+                Some(ViewObject {
+                    id,
+                    class: ObjectClass::World,
+                    pos: t.pos,
+                    rotation: t.rot,
+                    scale: t.scale,
+                    linear_velocity: [0.0; 3],
+                    angular_velocity: [0.0; 3],
+                    radius,
+                    shape,
+                    appearance: s.get::<Appearance>(id).map(view_appearance),
+                    light: s.get::<Light>(id).and_then(view_light),
+                    sound: s.get::<Sound>(id).and_then(|v| view_sound(v, || self.view_clips(id, v))),
+                    face: self.view_face(id),
+                    hand_of: hand
+                        .map(|h| (h.owner, if h.side == 0 { pe_seams::Hand::Left } else { pe_seams::Hand::Right })),
+                    body_of,
+                    held_by: held.get(&id).cloned(),
+                    grip: hand.map(|h| h.grip),
+                    fingers: hand
+                        .and_then(|_| self.world.hand_fingers(id))
+                        .map(|s| s.map(|v| pe_world::fingers::bend_of(v).unwrap_or(0.0))),
+                    flags: ViewFlags::default(),
+                    // The last edit that changed anything about the object (world-model.md 7.3), or none if no edit
+                    // has written it: pe-world's GENESIS, for genesis and trusted engine code.
+                    version: Some(Version { entry: EntryRef(Hash(node.version_entry)), op: node.version_op })
+                        .filter(|v| *v != pe_world::GENESIS),
+                })
+            })
+            .collect()
     }
 
     pub fn new(world: World, domain: DomainId) -> PeWorld {
@@ -1004,58 +1074,54 @@ impl WorldModel for PeWorld {
         // light or hand, so pe-render's debug markers and the inspector can reach it (render.md 6, "Debug markers").
         // A player's body root stays out: its avatar stands for it (render.md 8.5). Read only: nothing is written.
         ids.extend(s.iter::<Transform>().map(|(id, _)| id).filter(|&id| !s.has::<Player>(id)));
-        let held: BTreeMap<ObjectId, Holder> =
-            self.world.claims().map(|(object, c)| (object, Holder { member: c.member, hand: c.hand })).collect();
-        ids.into_iter()
-            .filter_map(|id| {
-                let t = s.world_transform(id)?;
-                // pe-world writes a hand's side as 0 or 1; any other value is a bad row, drawn as no hand.
-                let hand = s.get::<Hand>(id).filter(|h| h.side <= 1);
-                // A player's body (world-model.md 8.2), or a drawn part of it: a child of the body that isn't a hand.
-                let body_of = s.get::<Player>(id).map(|p| p.owner).or_else(|| {
-                    s.parent(id).filter(|_| !s.has::<Hand>(id)).and_then(|b| s.get::<Player>(b)).map(|p| p.owner)
-                });
-                let own = s.get::<Shape>(id).filter(|sh| view_shape(sh).is_some());
-                // A hand without a shape of its own carries the sphere it will push with: a collider, which pe-render
-                // doesn't draw (it draws the avatar's hand marker instead: render.md 6).
-                let shape =
-                    own.and_then(view_shape).or_else(|| hand.map(|_| pe_seams::Shape::Sphere { radius: HAND_RADIUS }));
-                let radius = match (own, hand) {
-                    (Some(sh), _) => shape_radius(sh, t.scale),
-                    (None, Some(_)) => HAND_RADIUS * largest(t.scale),
-                    (None, None) => 0.0,
-                };
-                let node = s.node(id);
-                Some(ViewObject {
-                    id,
-                    class: ObjectClass::World,
-                    pos: t.pos,
-                    rotation: t.rot,
-                    scale: t.scale,
-                    linear_velocity: [0.0; 3],
-                    angular_velocity: [0.0; 3],
-                    radius,
-                    shape,
-                    appearance: s.get::<Appearance>(id).map(view_appearance),
-                    light: s.get::<Light>(id).and_then(view_light),
-                    sound: s.get::<Sound>(id).and_then(|v| view_sound(v, || self.view_clips(id, v))),
-                    face: self.view_face(id),
-                    hand_of: hand
-                        .map(|h| (h.owner, if h.side == 0 { pe_seams::Hand::Left } else { pe_seams::Hand::Right })),
-                    body_of,
-                    held_by: held.get(&id).cloned(),
-                    grip: hand.map(|h| h.grip),
-                    fingers: hand
-                        .and_then(|_| self.world.hand_fingers(id))
-                        .map(|s| s.map(|v| pe_world::fingers::bend_of(v).unwrap_or(0.0))),
-                    flags: ViewFlags::default(),
-                    // The last edit that changed anything about the object (world-model.md 7.3), or none if no edit
-                    // has written it: pe-world's GENESIS, for genesis and trusted engine code.
-                    version: Some(Version { entry: EntryRef(Hash(node.version_entry)), op: node.version_op })
-                        .filter(|v| *v != pe_world::GENESIS),
-                })
-            })
-            .collect()
+        self.view_each(ids)
+    }
+
+    fn view_mark(&self) -> Option<ViewMark> {
+        let held = self.world.claims().map(|(object, _)| object).collect();
+        let s = self.world.store();
+        let unread = |id: &ObjectId| s.get::<Name>(*id).is_some_and(|n| self.world.blobs().get(&n.text).is_none());
+        let unread = s.iter::<File>().map(|(id, _)| id).filter(unread).collect();
+        Some(Box::new(Marked { rows: s.keep_rows(&NOT_DRAWN), held, unread }))
+    }
+
+    fn view_changed(&self, mark: &ViewMark) -> Option<Vec<ObjectId>> {
+        let mark = mark.downcast_ref::<Marked>()?;
+        let s = self.world.store();
+        // A world pose, whose body an object is part of and whether it is stored in a folder come from what is above it.
+        let mut out = s.changed_since(&mark.rows, &NOT_DRAWN);
+        let mut below: Vec<ObjectId> = out.clone();
+        let mut walked = BTreeSet::new();
+        while let Some(id) = below.pop() {
+            let before = below.len();
+            below.extend(s.children(id));
+            if below.len() > before && !walked.insert(id) {
+                below.truncate(before);
+            }
+            out.extend_from_slice(&below[before..]);
+        }
+        // What the view shows of an object that is in no row of it, nor of anything above it.
+        out.extend(s.iter::<Hand>().map(|(id, _)| id));
+        for (body, _) in s.iter::<Player>() {
+            out.push(body);
+            out.extend(s.children(body));
+        }
+        // Where a sound has got to goes by the frame.
+        out.extend(s.iter::<Playback>().map(|(id, _)| id));
+        out.extend_from_slice(&mark.unread);
+        out.extend(self.world.claims().map(|(object, _)| object));
+        out.extend_from_slice(&mark.held);
+        out.sort_unstable();
+        out.dedup();
+        Some(out)
+    }
+
+    fn view_some(&self, ids: &[ObjectId]) -> Vec<ViewObject> {
+        let s = self.world.store();
+        // As `view_objects` chooses them; one without a `Transform` has no world pose.
+        let drawn =
+            |id: &ObjectId| !s.has::<Player>(*id) || s.has::<Shape>(*id) || s.has::<Light>(*id) || s.has::<Hand>(*id);
+        self.view_each(ids.iter().copied().filter(drawn))
     }
 
     fn write_poses(&mut self, poses: &[(ObjectId, Pos, [f32; 4])]) -> Vec<ObjectId> {

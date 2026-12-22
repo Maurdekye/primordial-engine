@@ -400,6 +400,9 @@ pub fn apply_order<'a>(
 
 // ---- the trait -----------------------------------------------------------------------------------------------------
 
+/// What a world model keeps of a state for [`WorldModel::view_changed`].
+pub type ViewMark = Box<dyn Any + Send + Sync>;
+
 /// pe-world, as the replica drives it (replica.md 3 and 8.1). Every call is deterministic in the state and its
 /// arguments.
 ///
@@ -627,6 +630,26 @@ pub trait WorldModel: Send {
                 })
             })
             .collect()
+    }
+
+    /// Its state now, to find later what the view must draw anew ([`Self::view_changed`]): cheap to take and to hold.
+    /// `None`, the default, keeps nothing, so every view is built whole. The replica takes it before it builds the view,
+    /// so what this machine fetches in between counts as changed the next time.
+    fn view_mark(&self) -> Option<ViewMark> {
+        None
+    }
+    /// Every object whose entry in [`Self::view_objects`] may differ from the one at `mark`, or is only in one of the
+    /// two, in id order and once each. Always among them, changed or not: every hand, every player's body and its
+    /// parts, and everything held, now and at `mark`. `None`, the default: any may differ.
+    fn view_changed(&self, _mark: &ViewMark) -> Option<Vec<ObjectId>> {
+        None
+    }
+    /// The entries [`Self::view_objects`] has for `ids`, which are in id order and once each. The default builds them
+    /// all.
+    fn view_some(&self, ids: &[ObjectId]) -> Vec<ViewObject> {
+        let mut all = self.view_objects();
+        all.retain(|o| ids.binary_search(&o.id).is_ok());
+        all
     }
 
     /// The model's read-only snapshot of its live state, for [`pe_seams::Replica::world_snapshot`]: `final_frame` is

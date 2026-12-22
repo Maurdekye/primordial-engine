@@ -1772,6 +1772,18 @@ back in time, and the first view there marks what it corrected (below). The repl
     re-simulation is deterministic, so an unchanged object compares equal bit for bit. So interpolation can tell a
     correction from fast motion (divergence.md 11.3). A rung-2 import at or past the last published frame
     re-simulates nothing below it, so its changes are not marked; imports are below the present, so this is rare.
+- **Only what changed is built** ([`kept_view.rs`](../../crates/pe-replica/src/kept_view.rs)): a resting world of
+  thousands of objects would otherwise cost milliseconds a frame. The list is an older view's, one that nobody holds any
+  more (else a copy of the last one's), with these built again:
+  - every object with a row that differs from the last publication's, and all below it: `WorldModel::view_changed`
+    compares the rows, so nothing has to say that it wrote, and a rollback, a swap and an import are found alike;
+  - hands, players' bodies and their parts, held objects, whatever plays, and a file whose name wasn't here;
+  - the bodies awake now, and whatever the last view gave a velocity or a flag;
+  - what each publication since that older view built again.
+
+  When more than half the objects are awake or changed, all are built. The corrections are found from the same
+  comparison. `ReplicaConfig::check_kept_view` compares each list with one built anew (debug builds, and pe-app's own
+  tests in release too); `PE_KEPT_VIEW=0` turns keeping off in pe-app, and `PE_KEPT_VIEW=check` compares there.
 - **`held_by`** names the holder, from the claims table: the member and the hand, or no hand for an agent's grab. The
   grab joint holds the place the object had in the hand when the joint was made (3.3).
 - **`changes`:** a `StepRecord` for each entry's outcome as this replica stepped it, complete at the final frame (S5
@@ -2003,7 +2015,8 @@ harness, without scripts [V `crates/pe-replica/src/mock.rs`].
     leaves); `root_with(&leaves)`, `root()` with the given objects' leaves (a masked copy's unreached objects take the
     replaced history's); `leaves_of(&saved)`, every object's leaf in a snapshot; and `copy_objects_from(&saved, &ids)`,
     which makes `ids`' objects the snapshot's and changes nothing else (the unreached objects at the handover at P0).
-- **For the view and pe-api:** `view_objects()` (7), and `snapshot(final_frame)` and `snapshot_of(&saved,
+- **For the view and pe-api:** `view_objects()`, and `view_mark()`, `view_changed(&mark)` and `view_some(&ids)` to build
+  only what changed (7), and `snapshot(final_frame)` and `snapshot_of(&saved,
   final_frame)`, the read-only snapshots behind `world_snapshot` and `agreed_snapshot` (8).
 - **For scripts** (8.2): `scripted()`, whether the world has module rows; `set_local(member)`, the local member, whose
   commits the world model predicts; `take_replay_from()`, the frame to step again from when a prediction ended;

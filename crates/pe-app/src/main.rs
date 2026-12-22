@@ -874,6 +874,19 @@ fn main() {
         pe_app::genesis::set_skip_replay_roots(false);
         pe_app::out!("roots at every cut: taken (PE_SKIP_REPLAY_ROOTS=0)");
     }
+    // `PE_KEPT_VIEW=0` builds every object of every frame's view, `PE_KEPT_VIEW=check` checks the kept list against that
+    // (pe_app::genesis::set_kept_view). Neither changes what is shown.
+    match std::env::var("PE_KEPT_VIEW").as_deref().map(str::trim) {
+        Ok("0") => {
+            pe_app::genesis::set_kept_view(pe_app::genesis::KeptView::Off);
+            pe_app::out!("the view: every object built at every frame (PE_KEPT_VIEW=0)");
+        }
+        Ok("check") => {
+            pe_app::genesis::set_kept_view(pe_app::genesis::KeptView::Checked);
+            pe_app::out!("the view: checked against one built anew at every frame (PE_KEPT_VIEW=check)");
+        }
+        _ => {}
+    }
     // A deliberate slowdown on this machine only (K4's R3'), armed before any replica is made, as the fault is. It changes
     // no state, so `--check-replay` may run with it (the replay waits too).
     if let Some(ms) = options.slow_frame {

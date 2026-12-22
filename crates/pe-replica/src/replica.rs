@@ -84,8 +84,8 @@ use pe_seams::{
     Activation, ActivationKey, Advance, ChainHead, ChainId, Cut, CutImport, CutRef, DomainId, Effect, EffectCause,
     EffectKey, EffectKind, EntryRef, EntrySource, Frame, FrameClock, FrameView, Hash, Health, Hit, HoldAt, HostTime,
     ImportError, Lacking, MemberKey, ObjectId, Offset, Outcome, PhysicsImage, Pos, Replica, RigTransform, RootError,
-    RunnerIdentity, SigPoint, SignedEntry, SimRate, Stage, StepRecord, Tree, ViewCounters, ViewFlags, frames_ceil,
-    set_digest,
+    RunnerIdentity, SigPoint, SignedEntry, SimRate, Stage, StepRecord, Tree, ViewCounters, ViewFlags, ViewObject,
+    frames_ceil, set_digest,
 };
 
 use crate::bodies;
@@ -98,7 +98,9 @@ use crate::reach_probe::{self, ReachProbe};
 use crate::rerun::{Job, RerunCounts, RerunDone};
 use crate::ring::{Policy, Ring};
 use crate::vector::{Stepped, Vector};
-use crate::world::{BodyStateRow, HandRow, PhysicsSettings, ShapePart, ShapeRow, Unbuildable, WorldModel, apply_order};
+use crate::world::{
+    BodyStateRow, HandRow, PhysicsSettings, PlayerRow, ShapePart, ShapeRow, Unbuildable, WorldModel, apply_order,
+};
 
 /// The replica's settings. Only `cut_every` follows from world state (the world's cut interval); the rest are local.
 #[derive(Clone)]
@@ -184,6 +186,12 @@ pub struct ReplicaConfig {
     /// counted in [`ReplicaImpl::active_misses`] (and a debug assertion fails on the first one). It costs the full
     /// passes and more, so it is on by default only in debug builds, where every test that steps a replica runs it.
     pub check_active_passes: bool,
+    /// Whether a view's list of objects is an older view's with only what changed built again (7). The same views either
+    /// way. On by default; off, every publication builds every object.
+    pub keep_view: bool,
+    /// Whether every such list, and the corrections found the same way, is compared with one built anew, and the first
+    /// difference panics. For tests: it costs the whole build besides. On by default only in debug builds.
+    pub check_kept_view: bool,
     /// The final cuts kept for a merge's restore at an old final cut (S7 row 4b, piece 2; [`KeptPolicy`]).
     pub kept: KeptPolicy,
     /// The resting share at or above which a ring keyframe is grouped (E10, L3; [`PhysicsWorld::save_keyframe`]),
@@ -259,6 +267,8 @@ impl ReplicaConfig {
             masked_tail_keys: true,
             active_passes: true,
             check_active_passes: cfg!(debug_assertions),
+            keep_view: true,
+            check_kept_view: cfg!(debug_assertions),
             kept: KeptPolicy::at(rate),
             keyframe_min_resting: GROUPED_MIN_RESTING,
             sig_every: 120,
@@ -1802,6 +1812,8 @@ pub struct ReplicaImpl<W: WorldModel> {
     /// Frames one call may step.
     budget: u64,
     view: Arc<FrameView>,
+    /// What the last publications left for the next one's list.
+    kept_view: crate::kept_view::KeptView,
     counters: ViewCounters,
     /// Refused physics calls, requests below the floor, and other faults that 3.1 reports instead of panicking.
     faults: u64,
@@ -2351,6 +2363,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             lost_refused: 0,
             budget: u64::MAX,
             view: Arc::new(empty_view(domain)),
+            kept_view: crate::kept_view::KeptView::default(),
             counters: ViewCounters::default(),
             faults: unbuilt,
             unreadable: UnreadableRoots::default(),
@@ -10100,16 +10113,15 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.pending.push(r);
     }
 
-    fn publish(&mut self) {
-        // What the model draws, with what only the replica knows: the velocities and the local member's hands.
-        let mut objects = self.world.view_objects();
-        let rows = self.world.players();
+    /// What only the replica knows of `objects`: the velocities and the flags. Among them is every hand and every held
+    /// object. Reads the last publication's state and writes none.
+    fn dress(&self, rows: &[PlayerRow], objects: &mut [ViewObject]) -> Dressed {
         let mut away = BTreeSet::new();
         let mut blocked = BTreeMap::new();
         // Each member's hands, for a hold's contacts: neither of the holder's own hands blocks (both run the same lead).
         let hands: Vec<(MemberKey, ObjectId)> =
             objects.iter().filter_map(|o| o.hand_of.map(|(m, _)| (m, o.id))).collect();
-        for o in &mut objects {
+        for o in objects.iter_mut() {
             // A body's parts move with its player (S5 v1.12): the body's velocities, so they extrapolate with it.
             let moves_as = o.body_of.and_then(|m| rows.iter().find(|r| r.owner == m)).map_or(o.id, |r| r.body);
             if let Ok((linear, angular)) = self.physics.velocity(moves_as) {
@@ -10155,9 +10167,73 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 o.flags = o.flags.with(ViewFlags::CORRECTED);
             }
         }
+        let still = |o: &ViewObject| o.linear_velocity == [0.0; 3] && o.angular_velocity == [0.0; 3];
+        let restless = objects.iter().filter(|o| o.flags != ViewFlags::default() || !still(o)).map(|o| o.id).collect();
+        Dressed { away, blocked, restless }
+    }
+
+    /// The objects the world model's part of the view may have otherwise than the last publication. `None`: build them
+    /// all, since nothing is kept or so much moves that looking for the rest gains nothing.
+    fn changed_since_view(&self) -> Option<Vec<ObjectId>> {
+        let mark = self.kept_view.mark.as_ref()?;
+        // A small world's are always looked for: it costs nothing, and every test that steps one checks it.
+        let most = (self.view.objects.len() / 2).max(64);
+        if self.awake_count() as usize > most {
+            return None;
+        }
+        self.world.view_changed(mark).filter(|ids| ids.len() <= most)
+    }
+
+    /// The objects this publication builds again, in id order: those that changed, and those whose velocity or flags the
+    /// last one gave or this one may.
+    fn built_again(&self) -> Option<Vec<ObjectId>> {
+        let mut again = self.changed_since_view()?;
+        // A sleeping body has no velocity.
+        again.extend(self.physics.awake_objects());
+        again.extend_from_slice(&self.kept_view.restless);
+        again.extend(&self.corrected);
+        again.sort_unstable();
+        again.dedup();
+        Some(again)
+    }
+
+    /// How many views had every object built, the first among them; the others kept what hadn't changed.
+    #[doc(hidden)]
+    pub fn whole_views(&self) -> u64 {
+        self.kept_view.wholes
+    }
+
+    /// The whole list, built anew, and what it leaves for the next publication.
+    fn whole_list(&self, rows: &[PlayerRow]) -> (Vec<ViewObject>, Dressed) {
+        let mut objects = self.world.view_objects();
+        let dressed = self.dress(rows, &mut objects);
+        (objects, dressed)
+    }
+
+    fn publish(&mut self) {
+        // What the model draws, with what only the replica knows: the velocities and the local member's hands. Only
+        // what changed since the last publication is built (`crate::kept_view`).
+        let rows = self.world.players();
+        let again = self.built_again();
+        let whole = again.is_none();
+        // Before anything is built: a file's name that comes in between is then built again by the next publication.
+        let mark = if self.config.keep_view { self.world.view_mark() } else { None };
+        let anew = (self.config.check_kept_view && !whole).then(|| self.whole_list(&rows).0);
+        let (objects, dressed) = match again {
+            None => self.whole_list(&rows),
+            Some(again) => {
+                let (list, ids) = self.kept_view.start(again, &self.view);
+                let mut fresh = self.world.view_some(&ids);
+                let dressed = self.dress(&rows, &mut fresh);
+                (crate::kept_view::put(list, &ids, fresh), dressed)
+            }
+        };
+        if let Some(anew) = anew {
+            check_list(self.frame, &objects, &anew, || self.whole_list(&rows).0);
+        }
         self.corrected.clear();
-        self.away = away;
-        self.blocked = blocked;
+        self.away = dressed.away;
+        self.blocked = dressed.blocked;
         let sim_time = self.config.clock.host_time_of(self.frame);
         let mut view = empty_view(self.domain);
         view.frame = self.frame;
@@ -10190,11 +10266,44 @@ impl<W: WorldModel> ReplicaImpl<W> {
         // cues only a view whose rollback went past half a second (render.md 8, D3), and pe-app keeps the run's
         // deepest as the most any view read. The other counters stay cumulative.
         self.counters.deepest_rollback = 0;
-        self.view = Arc::new(view);
+        let last = std::mem::replace(&mut self.view, Arc::new(view));
+        self.kept_view.published(last, whole, mark, dressed.restless);
     }
 }
 
-fn empty_view(domain: DomainId) -> FrameView {
+/// What [`ReplicaImpl::dress`] found: the next publication's `away` and `blocked`, and the objects with a velocity or a
+/// flag.
+struct Dressed {
+    away: BTreeSet<ObjectId>,
+    blocked: BTreeMap<ObjectId, u8>,
+    restless: Vec<ObjectId>,
+}
+
+/// [`ReplicaConfig::check_kept_view`]: a kept list that isn't the one built anew ends the process, naming the objects.
+/// `before` was built before the kept list. A file's name that came between the two is no fault: an entry may be as one
+/// built `after` it instead.
+fn check_list(frame: Frame, kept: &[ViewObject], before: &[ViewObject], after: impl FnOnce() -> Vec<ViewObject>) {
+    if kept == before {
+        return;
+    }
+    // By their print: a NaN isn't equal to itself, and prints alike.
+    let by_id =
+        |l: &[ViewObject]| -> BTreeMap<ObjectId, String> { l.iter().map(|o| (o.id, format!("{o:?}"))).collect() };
+    let (a, b, c) = (by_id(kept), by_id(before), by_id(&after()));
+    let ids: BTreeSet<ObjectId> = a.keys().chain(b.keys()).copied().collect();
+    let differs = |id: &&ObjectId| a.get(id) != b.get(id) && a.get(id) != c.get(id);
+    let wrong: Vec<_> = ids.iter().filter(differs).map(|id| (id, a.get(id), b.get(id))).collect();
+    let ordered = kept.iter().map(|o| o.id).eq(before.iter().map(|o| o.id));
+    assert!(
+        wrong.is_empty() && ordered,
+        "the kept view at {frame:?} has {} of {} objects wrong (in order: {ordered}); the first, kept and built anew: {:#?}",
+        wrong.len(),
+        before.len(),
+        wrong.first(),
+    );
+}
+
+pub(crate) fn empty_view(domain: DomainId) -> FrameView {
     FrameView {
         frame: Frame(0),
         domain,
@@ -10290,13 +10399,20 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// frame re-simulates nothing below it, so its changes are not marked and the display snaps; imports are at a
     /// final cut below the present, so this is rare (@vdw-physics's note).
     fn note_corrections(&mut self) {
-        let published: BTreeMap<ObjectId, (Pos, [f32; 4])> =
-            self.view.objects.iter().map(|o| (o.id, (o.pos, o.rotation))).collect();
-        for o in self.world.view_objects() {
-            if published.get(&o.id).is_some_and(|&shown| shown != (o.pos, o.rotation)) {
-                self.corrected.insert(o.id);
-            }
+        let moved = |now: Vec<ViewObject>| -> BTreeSet<ObjectId> {
+            let shown =
+                |o: &ViewObject| self.view.object(o.id).is_some_and(|s| (s.pos, s.rotation) != (o.pos, o.rotation));
+            now.iter().filter(|o| shown(o)).map(|o| o.id).collect()
+        };
+        let changed = self.changed_since_view();
+        let found = match &changed {
+            Some(ids) => moved(self.world.view_some(ids)),
+            None => moved(self.world.view_objects()),
+        };
+        if self.config.check_kept_view && changed.is_some() {
+            assert_eq!(found, moved(self.world.view_objects()), "the corrections at {:?}", self.frame);
         }
+        self.corrected.extend(found);
     }
 }
 

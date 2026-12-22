@@ -5235,3 +5235,260 @@ fn resting_boxes_fall_asleep_alone_and_under_steady_rollbacks() {
         }
     }
 }
+
+// ---- a view keeps what didn't change (replica.md 7) ----------------------------------------------------------------
+
+/// `world` stepped a frame at a time to `to` by a replica that keeps its views' lists and by one that builds every object
+/// each time, with each entry given to both at its frame (its stamp, or later): their views are equal throughout. A
+/// reader holds the newest `holds`: with [`AS_DRAWN`] every list taken again is several publications old, and with
+/// [`ALL`] none comes free, so each is a copy of the last one. `at` runs after each frame, on both.
+fn kept_as_whole(
+    holds: usize,
+    world: impl Fn() -> World,
+    entries: Vec<(u64, SignedEntry)>,
+    to: u64,
+    mut at: impl FnMut(u64, &ReplicaImpl<PeWorld>),
+) -> ReplicaImpl<PeWorld> {
+    let new = |keep: bool| {
+        let mut config = config();
+        config.local = Some(keys().key(0));
+        // The comparison is this one, so it holds in a release build too.
+        (config.keep_view, config.check_kept_view) = (keep, false);
+        ReplicaImpl::new(PeWorld::new(world(), DomainId(0)), config).expect("a replica")
+    };
+    let (mut kept, mut whole) = (new(true), new(false));
+    let (mut a, mut b) = (Source::default(), Source::default());
+    let mut reader = std::collections::VecDeque::new();
+    let mut edits = BTreeMap::new();
+    for f in 1..=to {
+        for (_, e) in entries.iter().filter(|(arrives, _)| *arrives == f - 1) {
+            a.add(e.clone());
+            b.add(e.clone());
+        }
+        kept.advance(Frame(f), &mut a);
+        whole.advance(Frame(f), &mut b);
+        let (x, y) = (kept.view(), whole.view());
+        assert_eq!(x.frame, y.frame);
+        for (x, y) in x.objects.iter().zip(&y.objects) {
+            assert_eq!(x, y, "at frame {f}");
+        }
+        assert_eq!(x.objects.len(), y.objects.len(), "at frame {f}");
+        edits.extend(x.changes.iter().filter(|c| c.class == Class::Edit).map(|c| (c.entry, c.outcome.clone())));
+        reader.push_back(x);
+        if reader.len() > holds {
+            reader.pop_front();
+        }
+        at(f, &kept);
+        at(f, &whole);
+    }
+    assert!(edits.values().all(|o| matches!(o, Outcome::Applied { .. })), "every edit did what it says: {edits:?}");
+    assert_eq!((kept.faults(), whole.faults()), (0, 0));
+    assert_eq!(whole.whole_views(), to + 1, "a view at the start and one a frame, each built whole");
+    kept
+}
+
+/// As many views as pe-render holds.
+const AS_DRAWN: usize = 8;
+const ALL: usize = usize::MAX;
+
+/// Entries that arrive in time.
+fn in_time(entries: Vec<SignedEntry>) -> Vec<(u64, SignedEntry)> {
+    entries.into_iter().map(|e| (e.entry.stamp.0.saturating_sub(1), e)).collect()
+}
+
+/// A box falls on its edge, tumbles and sleeps while older lists are taken again, so its rest has to reach lists from
+/// when it still moved. Before that a late ball lands on another and marks it corrected, in one view.
+#[test]
+fn a_kept_view_shows_a_fall_a_rest_and_a_correction() {
+    let world = || {
+        let mut w = genesis();
+        w.create(oid(BALL), None, keys().key(0), GENESIS).expect("a box");
+        let turned = [0.3, 0.2, 0.1, 0.927_361_8];
+        w.insert(oid(BALL), Transform::at(pos(5.0, 1.0, 0.0)).with_rot(turned)).expect("its place");
+        w.insert(oid(BALL), dynamic()).expect("its body");
+        w.insert(oid(BALL), cuboid([0.2, 0.1, 0.15])).expect("its shape");
+        w
+    };
+    let mut entries = in_time(scene());
+    entries[1].0 = 60;
+    let mut boxes = Vec::new();
+    let (mut corrected, mut stopped) = (0, 0);
+    let r = kept_as_whole(AS_DRAWN, world, entries, 600, |_, r| {
+        let v = r.view();
+        corrected += usize::from(v.objects.iter().any(|o| o.flags.contains(pe_seams::ViewFlags::CORRECTED)));
+        // Two replicas a frame: twenty back is this one's view ten frames ago.
+        let now = v.object(oid(BALL)).expect("drawn").clone();
+        let then = boxes.len().checked_sub(20).map(|i: usize| &boxes[i]);
+        let asleep = !r.physics().is_awake(oid(BALL)).expect("a body");
+        stopped += usize::from(asleep && then.is_some_and(|t| *t != now));
+        boxes.push(now);
+    });
+    assert_eq!(corrected, 2, "one view of each replica shows the correction");
+    assert!(stopped > 0, "a sleeping box whose entry ten views back is another");
+    assert_eq!(r.whole_views(), 1, "only the first view was built whole");
+}
+
+/// A hold kept from its place by a wall, and set free as the wall goes: the held, away and blocked flags come and go.
+#[test]
+fn a_kept_view_shows_a_hold_its_wall_and_its_end() {
+    let mut seen = std::collections::BTreeSet::new();
+    let (entries, _, _) = pinned(1.0, false);
+    let r = kept_as_whole(
+        AS_DRAWN,
+        || pinned(1.0, false).1,
+        in_time(entries),
+        400,
+        |_, r| {
+            let v = r.view();
+            seen.insert(v.object(oid(BALL)).expect("drawn").flags.0);
+        },
+    );
+    let has = |f: pe_seams::ViewFlags| seen.iter().any(|s| pe_seams::ViewFlags(*s).contains(f));
+    use pe_seams::ViewFlags as F;
+    assert!(has(F::HELD_LOCAL) && has(F::HELD_AWAY) && has(F::HELD_BLOCKED), "{seen:?}");
+    assert!(seen.len() > 1 && r.whole_views() == 1, "{seen:?}, {}", r.whole_views());
+}
+
+const GROUP: u128 = 70;
+const PART: u128 = 71;
+const SONG: u128 = 72;
+const FILE: u128 = 73;
+
+/// A group with a part and a playing song under it, and a file whose name's bytes aren't here.
+fn with_a_group() -> World {
+    let k = keys().key(0);
+    let mut w = genesis();
+    let asset = w.blobs().put(b"a song's manifest");
+    for (id, parent) in [(GROUP, None), (PART, Some(GROUP)), (SONG, Some(PART)), (FILE, None)] {
+        w.create(oid(id), parent.map(oid), k, GENESIS).expect("an object");
+        let at = if parent.is_some() { Transform::local([0.5, 0.0, 0.0]) } else { Transform::at(pos(4.0, 1.0, 0.0)) };
+        w.insert(oid(id), at).expect("its place");
+        w.insert(oid(id), cuboid([0.1, 0.1, 0.02])).expect("its shape");
+        w.insert(oid(id), Appearance::default()).expect("its look");
+    }
+    let song = pe_world::components::Sound {
+        kind: pe_world::components::sound_kind::CLIP,
+        flags: pe_world::components::sound_flags::ENABLED,
+        gain: 1.0,
+        radius: 1.0,
+        asset,
+        ..bytemuck::Zeroable::zeroed()
+    };
+    w.insert(oid(SONG), song).expect("a sound");
+    let playing = pe_world::components::Playback { duration: 60_000_000, playing: 1, ..Default::default() };
+    w.insert(oid(SONG), playing).expect("playing");
+    let file = pe_world::components::File {
+        content: asset,
+        len: 9,
+        kind: pe_world::components::file_kind::SOUND,
+        ..bytemuck::Zeroable::zeroed()
+    };
+    w.insert(oid(FILE), file).expect("a file");
+    w.insert(oid(FILE), Name { text: pe_world::BlobRef::of(LATE_NAME) }).expect("a name");
+    w
+}
+
+const LATE_NAME: &[u8] = b"song.ogg";
+
+/// What changes an object's entry with no row of its own changed: its group moved, taken into the templates by its name
+/// and removed; a song playing on; a name whose bytes come late. And objects that come and go in the middle.
+#[test]
+fn a_kept_view_shows_what_changes_above_an_object_and_beside_its_rows() {
+    changes_above_and_beside(AS_DRAWN);
+}
+
+/// The same with no older list to take: what the last list lacks, no catching up brings.
+#[test]
+fn a_kept_view_shows_them_from_a_copy_of_the_last_list_too() {
+    changes_above_and_beside(ALL);
+}
+
+fn changes_above_and_beside(holds: usize) {
+    let keys = keys();
+    let mut b = EntryBuilder::new(&keys, 0);
+    let on = |id: u128| Target::Existing(oid(id));
+    let named = |text: &str| row(Name { text: pe_world::BlobRef::of(text.as_bytes()) });
+    let move_to = |x: f64| Op::SetRow { id: on(GROUP), row: row(Transform::at(pos(x, 2.0, 1.0))) };
+    let another = |new: u32| {
+        let rows = vec![row(Transform::at(pos(-4.0, 1.0, f64::from(new)))), row(cuboid([0.1; 3]))];
+        Op::Create { new, parent: Target::Root, index: None, rows }
+    };
+    let mut entries = Vec::new();
+    for (f, ops) in [
+        (20, vec![move_to(5.0)]),
+        (40, vec![another(0), another(1), another(2)]),
+        (60, vec![Op::SetRow { id: on(GROUP), row: named(pe_world::templates::FOLDER) }]),
+        (80, vec![Op::SetRow { id: on(PART), row: row(cuboid([0.3; 3])) }]),
+        (100, vec![Op::Reparent { id: on(PART), parent: on(FILE), index: None, keep_world: false }]),
+        (120, vec![Op::SetRow { id: on(FILE), row: row(Transform::at(pos(1.0, 3.0, 1.0))) }]),
+        (140, vec![Op::Delete { id: on(PART) }]),
+        (160, vec![move_to(6.0)]),
+    ] {
+        // A name travels in the edit that gives it.
+        let inline = if f == 60 { vec![pe_world::templates::FOLDER.as_bytes().to_vec()] } else { vec![] };
+        entries.push(b.next(Class::Edit, Frame(f), Bytes::from(Transaction { inline, ..tx(ops) }.encode())));
+    }
+    // One comes thirty frames late: the group's move is found after the rollback as after any step.
+    let mut entries = in_time(entries);
+    entries.last_mut().expect("entries").0 = 190;
+    let mut seen = Vec::new();
+    let r = kept_as_whole(holds, with_a_group, entries, 220, |f, r| {
+        let v = r.view();
+        let name = |face: &pe_seams::Face| match &face.shows {
+            pe_seams::Shows::Card { name, .. } => name.to_string(),
+            other => panic!("a card: {other:?}"),
+        };
+        if f == 30 {
+            r.world().world().blobs().put(LATE_NAME);
+        }
+        let place = |o: &pe_seams::ViewObject| match o.sound.as_ref().map(|s| &s.generator) {
+            Some(pe_seams::SoundGenerator::Clips(c)) => Some(c.at_us),
+            _ => None,
+        };
+        let card = v.object(oid(FILE)).and_then(|o| o.face.as_deref()).map(name).expect("the file's card");
+        let part = v.object(oid(PART)).map(|o| (o.pos - Pos::ORIGIN).0[0]);
+        seen.push((f, v.objects.len(), part, v.object(oid(SONG)).and_then(place), card));
+    });
+    assert_eq!(r.whole_views(), 1);
+    // Both replicas' rows, the kept one's first.
+    let at = |f: u64| seen.iter().find(|s| s.0 == f).expect("seen");
+    assert_eq!((at(10).2, at(30).2), (Some(4.5), Some(5.5)), "the part moved with its group");
+    assert_eq!((at(20).4.as_str(), at(40).4.as_str()), ("", "song.ogg"), "the name came");
+    assert!(at(50).3 > at(10).3 && at(10).3.is_some(), "the song plays on: {:?} {:?}", at(10).3, at(50).3);
+    assert_eq!(at(70).3, None, "in the templates it is stored, not played");
+    assert!(at(110).3.is_some(), "and out of them it plays again");
+    assert_eq!(at(50).1, at(30).1 + 3);
+    assert_eq!((at(130).2, at(150).2), (Some(1.5), None), "with its new parent, and gone");
+    assert_eq!(at(150).1, at(130).1 - 2, "with the song under it");
+}
+
+/// Three hundred boxes fall and come to rest: while most of them move each view is built whole, and once they rest
+/// none is.
+#[test]
+fn views_of_many_objects_are_built_whole_only_while_most_of_them_move() {
+    let world = || {
+        let k = keys().key(0);
+        let mut w = genesis();
+        for i in 0..300u32 {
+            let id = oid(1000 + u128::from(i));
+            w.create(id, None, k, GENESIS).expect("a box");
+            let (x, z) = (f64::from(i % 20) - 9.5, f64::from(i / 20) - 7.0);
+            w.insert(id, Transform::at(pos(x, 0.3, z))).expect("its place");
+            w.insert(id, dynamic()).expect("its body");
+            w.insert(id, cuboid([0.1; 3])).expect("its shape");
+        }
+        w
+    };
+    let keys = keys();
+    let mut b = EntryBuilder::new(&keys, 0);
+    // One is thrown up when all lie still.
+    let up = Op::SetRow { id: Target::Existing(oid(1150)), row: row(Transform::at(pos(0.0, 2.0, 0.5))) };
+    let throw = b.next(Class::Edit, Frame(400), Bytes::from(tx(vec![up]).encode()));
+    let mut wholes = Vec::new();
+    let r = kept_as_whole(AS_DRAWN, world, in_time(vec![throw]), 600, |_, r| wholes.push(r.whole_views()));
+    // The kept one's, a frame each.
+    let of: Vec<u64> = wholes.into_iter().step_by(2).collect();
+    assert!(of[9] >= 9, "all fall: {}", of[9]);
+    assert_eq!((of[380], of[599]), (r.whole_views(), r.whole_views()), "none after they came to rest");
+    assert!(r.whole_views() < 300, "{}", r.whole_views());
+}

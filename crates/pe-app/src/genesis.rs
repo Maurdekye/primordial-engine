@@ -45,7 +45,7 @@
 
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
 use std::time::Duration;
 
 use pe_agree::NodeConfig;
@@ -818,6 +818,11 @@ pub(crate) fn replica_config(node: &NodeConfig, rate: SimRate, clock: Arc<dyn Fr
     config.skip_replay_roots = skip_replay_roots();
     // Only signature frames' roots are used (M2 F6), so a session's live line takes no other.
     config.skip_unsigned_roots = skip_replay_roots();
+    match kept_view() {
+        KeptView::On => {}
+        KeptView::Off => config.keep_view = false,
+        KeptView::Checked => config.check_kept_view = true,
+    }
     // A merge restores at a final cut up to the merge window back (S7 row 4b): the replica keeps final cuts that far.
     config.kept.window = (node.merge_window_s.max(0.0) * f64::from(rate.hz())).ceil() as u64;
     config
@@ -855,6 +860,34 @@ pub fn set_skip_replay_roots(on: bool) {
 /// Whether new replicas leave re-steps' grid roots to votes ([`set_skip_replay_roots`]).
 pub fn skip_replay_roots() -> bool {
     SKIP_REPLAY_ROOTS.load(Ordering::Relaxed)
+}
+
+/// How replicas opened from now on make a view's list of objects (`ReplicaConfig::keep_view`): what a player sees is the
+/// same at each. On unless main reads `PE_KEPT_VIEW`: `0`, for trouble (every object built at every frame, as before),
+/// or `check`, which compares each list with one built anew and ends the process at a difference. This crate's own
+/// tests check, in release too, where the long ones run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum KeptView {
+    On,
+    Off,
+    Checked,
+}
+
+static KEPT_VIEW: AtomicU8 = AtomicU8::new((if cfg!(test) { KeptView::Checked } else { KeptView::On }) as u8);
+
+/// Set [`kept_view`].
+pub fn set_kept_view(to: KeptView) {
+    KEPT_VIEW.store(to as u8, Ordering::Relaxed);
+}
+
+/// How new replicas make a view's list ([`set_kept_view`]).
+pub fn kept_view() -> KeptView {
+    match KEPT_VIEW.load(Ordering::Relaxed) {
+        x if x == KeptView::Off as u8 => KeptView::Off,
+        x if x == KeptView::Checked as u8 => KeptView::Checked,
+        _ => KeptView::On,
+    }
 }
 
 /// A configuration's cut interval in whole milliseconds, as a record carries it: at least 1 and within `u32`.
