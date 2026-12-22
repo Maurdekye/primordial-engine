@@ -759,13 +759,13 @@ mod tests {
                 h.settle_members(s, |_| have, |_, _| vouched);
             };
             settle(&mut h, false, false);
-            assert_eq!(h.reported_members(), [kick.clone()]);
+            assert_eq!(h.reported_members(), std::slice::from_ref(&kick));
             assert!(h.taken_out(&BTreeMap::new()).is_empty());
             let table = [(a, ROLE_ADMIN | 1), (b, role), (c, 1)].into();
             assert_eq!(h.taken_out(&table), [out].into(), "role {role:#x}");
             // The reporter goes. While another present member's receipts reach it, it stands; once nobody has it, not.
             settle(&mut h, false, false);
-            assert_eq!(h.reported_members(), [kick.clone()], "a report names it");
+            assert_eq!(h.reported_members(), std::slice::from_ref(&kick), "a report names it");
             h.retain(&[c]);
             settle(&mut h, false, true);
             assert_eq!(h.taken_out(&table), [out].into(), "someone still has it");
