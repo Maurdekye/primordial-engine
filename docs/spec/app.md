@@ -1650,9 +1650,9 @@ new menu (@astra-63's) draws them.
   (the running world while you're in it, else the saved one), the built-ins, a connected domain or a browsed one. It
   never changes once built, and the same one is handed out while it still shows what the domain holds. The menu keeps
   the one it drew, so what is clicked is what was drawn. `view` may be called every frame: a domain is read and
-  listed on a thread of its own, at most every 250 ms, and the last list is handed out meanwhile. A domain asked for
-  the first time is an empty list whose note says it is being read. A saved home that can't be read just now keeps
-  its last list, and the note says so.
+  listed on a thread of its own, at most every 250 ms and never sooner than ten times what the last read took, and
+  the last list is handed out meanwhile. A domain asked for the first time is an empty list whose note says it is
+  being read. A saved home that can't be read just now keeps its last list, and the note says so.
 - **What it lists** (@coordinator-opus's ruling, 12-21): the domain's top-level objects and everything inside its
   folders, at any depth, never the parts of another object. Each entry has its name, its folders, its kind, its place,
   the sphere that holds its shapes, and whether it can be taken out, else why not. Scenery, hands and bodies stay out.

@@ -648,6 +648,13 @@ const CHANGED: &str = "That object isn't where the map showed it any more; look 
 /// How often the page re-reads the world or the saved home.
 const REFRESH: std::time::Duration = std::time::Duration::from_millis(250);
 
+/// How long a domain's list rests after a read that took `took`: [`REFRESH`], or ten times as long as the read if that
+/// is longer, so listing a big running home (80 ms for 16,000 objects) never takes more than about a tenth of a core
+/// (@engine-architect).
+fn rest_after(took: std::time::Duration) -> std::time::Duration {
+    REFRESH.max(took * 10)
+}
+
 /// A read of the saved home: its file's modification time, the content, and the content's stamp (a view's revision).
 type SavedRead = (Option<std::time::SystemTime>, std::sync::Arc<Content>, u64);
 
@@ -854,10 +861,10 @@ impl Service {
         self.saved_stamped(false).0
     }
 
-    /// [`Self::saved`] with a hash of its bytes, taken when it is read: a saved view's [`index::Rev`]. `fresh` reads the
-    /// file whatever its time says, for a pick's check: two writes within one tick of the file clock have one time
-    /// (@neon-reviewer).
-    fn saved_stamped(&self, fresh: bool) -> (std::sync::Arc<Content>, u64) {
+    /// [`Self::saved`] with a hash of its bytes, taken when it is read (a saved view's [`index::Rev`]), and why the file
+    /// couldn't be read just now, if it couldn't. `fresh` reads the file whatever its time says, for a pick's check: two
+    /// writes within one tick of the file clock have one time (@neon-reviewer).
+    fn saved_stamped(&self, fresh: bool) -> (std::sync::Arc<Content>, u64, Option<String>) {
         let mut c = self.saved.lock().unwrap_or_else(|e| e.into_inner());
         let now = self.store.modified();
         let mut why = None;
@@ -876,8 +883,9 @@ impl Service {
                 Err(e) => why = Some(format!("My Domain couldn't be read just now: {e}")),
             }
         }
-        *self.unreadable.lock().unwrap_or_else(|e| e.into_inner()) = why;
-        c.as_ref().map(|(_, s, h)| (s.clone(), *h)).unwrap_or_default()
+        self.unreadable.lock().unwrap_or_else(|e| e.into_inner()).clone_from(&why);
+        let (content, stamp) = c.as_ref().map(|(_, s, h)| (s.clone(), *h)).unwrap_or_default();
+        (content, stamp, why)
     }
 
     /// Runs `write` (a change to the saved home) on its own thread, one at a time; its result goes to
@@ -1034,7 +1042,7 @@ impl Service {
                 _ => Err("That object isn't on this map any more".into()),
             },
             Act::TakeOut(picked) if !self.here => {
-                let (saved, _) = self.saved_stamped(true);
+                let (saved, ..) = self.saved_stamped(true);
                 match picked.found_in(&saved) {
                     Some(i) => self.take_out_saved(&saved, i, head),
                     None => {
@@ -1172,6 +1180,8 @@ struct Listing {
     view: std::sync::Arc<index::View>,
     /// When its source was last read, or a read of it began.
     read: Option<std::time::Instant>,
+    /// How long after `read` the next read waits ([`rest_after`]).
+    rest: std::time::Duration,
     /// The thread reading it now, if any.
     reading: Option<std::thread::JoinHandle<()>>,
 }
@@ -1224,8 +1234,7 @@ impl Service {
                 Source::Live(count, snap)
             }
             Domain::Home => {
-                let (content, stamp) = self.saved_stamped(false);
-                let unreadable = self.unreadable.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let (content, stamp, unreadable) = self.saved_stamped(false);
                 Source::Saved(stamp, content, unreadable)
             }
             Domain::Builtins => Source::Builtins,
@@ -1265,19 +1274,21 @@ impl Service {
 
     /// (The domain browsing services) Domain `d`'s list: the same `Arc` while it lists the same entries, a new one when
     /// they changed (`index`'s module doc). For every frame the page shows, on the thread that draws: the source is
-    /// read, listed and compared on a thread of its own, at most every [`REFRESH`], and the last list is handed out
-    /// meanwhile (@engine-architect's M2; a big home's list takes longer than a frame has to spare). A domain asked for
-    /// the first time is an empty list that says so ([`index::Rev::Reading`]).
+    /// read, listed and compared on a thread of its own, at most every [`REFRESH`] (less often if that takes long,
+    /// [`rest_after`]), and the last list is handed out meanwhile (@engine-architect's M2; a big home's list takes longer
+    /// than a frame has to spare). A domain asked for the first time is an empty list that says so
+    /// ([`index::Rev::Reading`]).
     pub fn view(self: &std::sync::Arc<Self>, d: index::Domain) -> std::sync::Arc<index::View> {
         use index::{Rev, View};
         let mut views = self.views.lock().unwrap_or_else(|e| e.into_inner());
         let i = views.iter().position(|l| l.domain == d).unwrap_or_else(|| {
             let none = View::new(d, Rev::Reading, index::Listed::default(), Some("Reading the list…".into()));
-            views.push(Listing { domain: d, view: std::sync::Arc::new(none), read: None, reading: None });
+            let view = std::sync::Arc::new(none);
+            views.push(Listing { domain: d, view, read: None, rest: REFRESH, reading: None });
             views.len() - 1
         });
         let l = &mut views[i];
-        let due = l.read.is_none_or(|at| at.elapsed() >= REFRESH)
+        let due = l.read.is_none_or(|at| at.elapsed() >= l.rest)
             && l.view.rev != Rev::Builtins
             && l.reading.as_ref().is_none_or(|t| t.is_finished());
         if due {
@@ -1292,6 +1303,7 @@ impl Service {
     fn read_view(&self, d: index::Domain) {
         use index::{Domain, Rev};
         let lock = || self.views.lock().unwrap_or_else(|e| e.into_inner());
+        let began = std::time::Instant::now();
         let source = self.source(d);
         let rev = source.rev(self.serial);
         let away: Vec<u32> = self.away.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|a| a.id).collect();
@@ -1319,7 +1331,7 @@ impl Service {
             if running && last.shows_the_same(&view) { last } else { std::sync::Arc::new(view) }
         };
         if let Some(l) = lock().iter_mut().find(|l| l.domain == d) {
-            (l.view, l.read) = (view, Some(std::time::Instant::now()));
+            (l.view, l.read, l.rest) = (view, Some(std::time::Instant::now()), rest_after(began.elapsed()));
         }
     }
 
@@ -1383,7 +1395,7 @@ impl Service {
         }
         match e.key {
             Key::Saved(i) => {
-                let (saved, now) = self.saved_stamped(true);
+                let (saved, now, _) = self.saved_stamped(true);
                 if self.here || view.rev != (index::Rev::Saved { stamp: now }) {
                     return LIST_CHANGED.into();
                 }
@@ -2309,6 +2321,13 @@ mod tests {
         assert_eq!(sc.content(&ended).header, "Ana's domain can't be browsed now");
         sc.content(&Page::default());
         assert_eq!(sc.tab(), Tab::Home, "its browse went: back to My Domain");
+    }
+
+    /// A domain's list is read again after 250 ms, or after ten times what the last read took if that is longer.
+    #[test]
+    fn a_slow_list_rests_ten_times_as_long_as_it_took() {
+        let ms = std::time::Duration::from_millis;
+        assert_eq!([0, 25, 26, 80].map(|t| rest_after(ms(t))), [250, 250, 260, 800].map(ms));
     }
 
     /// (The domain browsing services; @astra-63) A view is the same `Arc` while the saved home is unchanged, so the
