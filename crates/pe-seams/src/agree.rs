@@ -166,7 +166,7 @@ pub fn leave_ends(e: &SignedEntry) -> Option<Vec<ChainHead>> {
         return None;
     }
     let bytes = |b: &[u8]| -> Option<Hash> { Some(Hash(b.try_into().ok()?)) };
-    let ends = e.entry.payload[LEAVE.len()..].chunks_exact(LEAVE_END).filter_map(|b| {
+    let ends = e.entry.payload[LEAVE.len()..].as_chunks::<LEAVE_END>().0.iter().filter_map(|b| {
         let (chain, rest) = b.split_at(32);
         let (seq, entry) = rest.split_at(8);
         let seq = u64::from_le_bytes(seq.try_into().ok()?);
