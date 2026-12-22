@@ -1018,6 +1018,9 @@ pub struct Sim {
     merge_reporter: crate::merging::Reporter,
     /// (M3 A8, 1c-4) What the player reads of the work this member waits for (crate::arriving).
     arriving: crate::arriving::Arriving,
+    /// (@design-reviewer) Whose work was held back until a history fetch took over, until no fetch runs or waits: one fetch
+    /// brings everybody's, and names only the lowest action.
+    fetched_for: std::collections::BTreeSet<MemberKey>,
     /// The nonces of the heads of every image this member re-based on, each checked against its chain: what it needs
     /// to serve images of chains whose first entry it doesn't hold ([`Agreement::chain_nonce`] answers the rest).
     chain_nonces: BTreeMap<pe_seams::ChainId, pe_diverge::Nonce>,
@@ -1900,6 +1903,7 @@ impl Sim {
             log_pinned: None,
             merge_reporter: Default::default(),
             arriving: Default::default(),
+            fetched_for: Default::default(),
             chain_nonces: BTreeMap::new(),
             join_failed: None,
             on_join_failed: None,
@@ -3117,6 +3121,7 @@ impl Sim {
             );
             self.history_check = None;
             self.history_rerun = None;
+            self.arriving.given_up();
         }
     }
 
@@ -3228,8 +3233,9 @@ impl Sim {
                 crate::out!(
                     "history: the re-run from the fetched history failed: this machine's world parts from the others'"
                 );
-                if let Some(take_for) = took {
-                    self.take_ended(take_for, false, now);
+                match took {
+                    Some(take_for) => self.take_ended(take_for, false, now),
+                    None => self.arriving.given_up(),
                 }
             } else if status.history_swaps > at_base {
                 c.swaps = None;
@@ -3310,6 +3316,24 @@ impl Sim {
         }
     }
 
+    /// (M3 A8, 1c-4) Held chains are fetched instead, from `author`'s action stamped `at`, the lowest: all that is no longer
+    /// held back of `held`, what was before.
+    fn fetch_held(&mut self, held: BTreeMap<pe_seams::ChainId, MemberKey>, at: Frame, author: MemberKey) {
+        let still = self.holds.away();
+        self.fetched_for.extend(held.into_iter().filter(|(c, _)| !still.contains_key(c)).map(|(_, k)| k));
+        self.fetch_below(at, author);
+    }
+
+    /// (M3 A8, 1c-4) Whose work a history fetch brings that runs now or waits to start.
+    fn fetching(&mut self) -> std::collections::BTreeSet<MemberKey> {
+        let run = self.history_check.as_ref().filter(|c| c.take.is_none() && c.swaps.is_some()).map(|c| c.author);
+        let named = run.or(self.below.map(|(_, k)| k));
+        if named.is_none() {
+            self.fetched_for.clear();
+        }
+        self.fetched_for.iter().copied().chain(named).chain(self.below.map(|(_, k)| k)).collect()
+    }
+
     /// (M3 A8, 1c-4) Agreement started again: the next events tell which held chains still lie below its base. Until then
     /// they stay unasked for, so none is asked for in between.
     fn held_told_again(&mut self, now: HostTime) {
@@ -3367,9 +3391,10 @@ impl Sim {
             // As [`Self::start_take`] asks: below what agreement goes back to there is nothing to ask for.
             let bound = self.merged_bound(Some(self.agree.kept_from()));
             loop {
+                let held = self.holds.away();
                 match self.holds.next(&present, &out, bound, now) {
                     pe_diverge::Next::Wait => break,
-                    pe_diverge::Next::Fetch { at, author } => self.fetch_below(at, author),
+                    pe_diverge::Next::Fetch { at, author } => self.fetch_held(held, at, author),
                     // A fetch goes first: it may move the base below what is held.
                     pe_diverge::Next::Take { from, at_least } if self.below.is_none() => {
                         self.start_take(from, at_least, p, now, TakeFor::Merged);
@@ -3550,8 +3575,9 @@ impl Sim {
             TakeFor::Desync => return self.took(ok, now),
             TakeFor::Merged => {
                 // Nobody has it: the history is fetched, as for any late action.
+                let held = self.holds.away();
                 if let Some(pe_diverge::Next::Fetch { at, author }) = self.holds.take_ended(ok) {
-                    self.fetch_below(at, author);
+                    self.fetch_held(held, at, author);
                 }
                 return;
             }
@@ -4709,13 +4735,13 @@ impl Sim {
     /// (M3 A8, 1c-4) The work of players who were away that this member waits for, on its player's status line
     /// (crate::arriving).
     fn watch_arriving(&mut self, now: HostTime) {
+        let fetching = self.fetching();
         if self.holds.is_empty() && self.arriving.is_empty() {
             return;
         }
-        let fetch = self.history_check.as_ref().filter(|c| c.take.is_none() && c.swaps.is_some()).map(|c| c.author);
         let reading = crate::arriving::Reading {
-            held: &self.holds.away(),
-            fetching: &fetch.into_iter().chain(self.below.map(|(_, k)| k)).collect(),
+            held: &self.holds.away().into_values().collect(),
+            fetching: &fetching,
             merging: &self.merge_reporter.unfinished(),
             playing: self.present && !self.importing(),
             free: self.status_own.is_none(),
@@ -6757,6 +6783,101 @@ pub(crate) mod tests {
         assert_eq!(s.replica.rerun_status().history_swaps, 0, "nothing swapped");
     }
 
+    /// (Found by @design-reviewer) A player read that some of B's work isn't here yet, and the history fetched in its place comes
+    /// to nothing: agreement can't start from it, or its re-run fails. They never read that the work is here. Red with either
+    /// failure not told: they do, half a second later.
+    #[test]
+    fn a_fetch_that_comes_to_nothing_brings_nobody_s_work() {
+        for rerun_fails in [false, true] {
+            let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+            let me = crate::world::DEV_MEMBER;
+            let world = pe_world::preset::ball_pit_with(5, pe_world::BlobStore::default(), pe_seams::Pos::ORIGIN, 8);
+            let inner =
+                crate::world::ball_pit_replica(world, &[me], me, RATE, clock.clone(), runner()).expect("a replica");
+            let mut replica = counted(inner);
+            let base = Frame(30);
+            replica.checked_history = (!rerun_fails).then_some(base);
+            replica.failed_history = rerun_fails;
+            let agree = Box::new(SoloAgreement::new(LineId::origin()));
+            let mut s = Sim::new(agree, Box::new(replica), clock, Arc::new(FrameSlot::new()), Budget::new(RATE))
+                .with_local(me, [7; 32], Arc::new(StillHands([0.0, 1.0, -0.4])));
+            let b = MemberKey([2; 32]);
+            let at = |ms: i64| HostTime(ms * 1_000_000);
+            let (held, none) = ([b].into(), std::collections::BTreeSet::new());
+            let r =
+                crate::arriving::Reading { held: &held, fetching: &none, merging: &none, playing: true, free: true };
+            assert_eq!(s.arriving.observe(&r, at(0)), None);
+            assert!(s.arriving.observe(&r, at(3_000)).is_some(), "the player reads that B's work isn't here yet");
+            s.history_check = Some(HistoryCheck {
+                donor: b,
+                base: None,
+                at: base,
+                author: b,
+                skip: Vec::new(),
+                swaps: Some(0),
+                failed: 0,
+                mismatches: 0,
+                pending: (!rerun_fails).then(|| (base, Vec::new(), Vec::new())),
+                told_absent: false,
+                take: None,
+                take_for: TakeFor::Desync,
+                taken: None,
+            });
+            s.watch_arriving(at(4_000));
+            assert!(!s.arriving.is_empty(), "the fetch under way counts as the same wait");
+            s.check_history(&[], Frame(60), at(5_000));
+            assert!(s.history_check.is_none(), "the re-run fails {rerun_fails}: the fetch is over");
+            for ms in (5_000..8_000).step_by(100) {
+                s.watch_arriving(at(ms));
+            }
+            let read = s.status_flash.as_ref().map(|(line, _)| line);
+            assert_eq!(read, None, "the re-run fails {rerun_fails}: what its player reads");
+        }
+    }
+
+    /// (Found by @design-reviewer) The work of B and of E is held back, and nobody gives a merged world: no member reports a merge
+    /// of either, or the one that did has stopped. One history fetch, from the lower action, brings both, so until it ends
+    /// both count as being fetched. Red with only the player the fetch names: E's work counts as here half a second later.
+    #[test]
+    fn one_history_fetch_stands_for_everybody_it_brings() {
+        let hz = u64::from(RATE.hz());
+        let at = |secs: i64| HostTime(secs * 1_000_000_000);
+        let [a, b, e] = [1, 2, 3].map(|i| MemberKey([i; 32]));
+        for reported in [false, true] {
+            let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+            let (s, _slot) = in_the_ball_pit(clock, Budget::new(RATE));
+            let mut s = s.with_local(crate::world::DEV_MEMBER, [7; 32], Arc::new(StillHands([0.0, 1.0, -0.4])));
+            let mut rows = Vec::new();
+            for (i, author, from) in [(2, b, 10), (3, e, 20)] {
+                let chain = pe_seams::ChainId(pe_seams::Hash([i; 32]));
+                s.holds.below_base(chain, author, Frame(from * hz), Frame(100 * hz), hz, at(0));
+                rows.push(pe_diverge::MergeRow {
+                    author,
+                    chain,
+                    first: 1,
+                    last: 9,
+                    have: 1,
+                    state: pe_diverge::MergeState::Receiving,
+                    to_come: 8,
+                    left: 0,
+                    restarts: 0,
+                    members: Vec::new(),
+                });
+            }
+            if reported {
+                s.holds.report(a, rows, at(1));
+            }
+            s.take_merged(Frame(101 * hz), at(1));
+            assert_eq!((s.below, s.holds.away().len()), (None, 2), "reported {reported}: both are held back");
+            s.take_merged(Frame(140 * hz), at(40));
+            assert_eq!(s.below, Some((Frame(10 * hz), b)), "reported {reported}: a fetch from B's first action");
+            assert!(s.holds.is_empty(), "reported {reported}: nothing is held back any more");
+            assert_eq!(s.fetching(), [b, e].into(), "reported {reported}: whose work it brings");
+            s.below = None;
+            assert!(s.fetching().is_empty(), "reported {reported}: no fetch runs or waits");
+        }
+    }
+
     /// (Join alignment A7; the user's C3 (b)) This machine's own fold ending its own membership: a kick, an `Admit`
     /// undone, or a closing it didn't ask for tells the player once, stops the replica (its later actions would be
     /// dropped everywhere) and hands the manager the reason. Another member's end, and this member's own leave, say
@@ -8043,6 +8164,7 @@ pub(crate) mod tests {
                 bad_root: None,
                 seen: None,
                 checked_history: None,
+                failed_history: false,
                 history_cancels: Arc::default(),
                 hold_script: None,
                 hold_scripted: None,
@@ -8097,6 +8219,7 @@ pub(crate) mod tests {
             bad_root: None,
             seen: None,
             checked_history: None,
+            failed_history: false,
             history_cancels: Arc::default(),
             hold_script: None,
             hold_scripted: None,
@@ -8178,6 +8301,7 @@ pub(crate) mod tests {
             bad_root: None,
             seen: None,
             checked_history: None,
+            failed_history: false,
             history_cancels: Arc::default(),
             hold_script: None,
             hold_scripted: None,
@@ -10744,6 +10868,8 @@ pub(crate) mod tests {
         /// (A4) If set, a history job based at this frame reports its root checked, with no base snapshot to read:
         /// a re-base that can't happen. `cancel_history` ends it and counts in `history_cancels`.
         checked_history: Option<Frame>,
+        /// (M3 A8, 1c-4) If set, one more history job reads as failed than did: its re-run came to nothing.
+        failed_history: bool,
         history_cancels: Arc<std::sync::atomic::AtomicU64>,
         /// The frame signature at this frame goes to `sign_frame` with one bit of its root flipped: a machine that signs
         /// a wrong root there while its state is right (M2 F6's signing row).
@@ -11058,6 +11184,10 @@ pub(crate) mod tests {
         }
 
         fn rerun_status(&self) -> pe_seams::RerunStatus {
+            if self.failed_history {
+                let status = self.inner.rerun_status();
+                return pe_seams::RerunStatus { history_failed: status.history_failed + 1, ..status };
+            }
             if let Some(base) = self.checked_history {
                 let history = Some(pe_seams::HistoryJob { base, checked: true, behind: 0 });
                 return pe_seams::RerunStatus { history, ..self.inner.rerun_status() };
@@ -11154,6 +11284,7 @@ pub(crate) mod tests {
                 bad_root: None,
                 seen: None,
                 checked_history: None,
+                failed_history: false,
                 history_cancels: Arc::default(),
                 hold_script: None,
                 hold_scripted: None,
@@ -11337,6 +11468,7 @@ pub(crate) mod tests {
             bad_root: None,
             seen: Some(Seen::default()),
             checked_history: None,
+            failed_history: false,
             history_cancels: Arc::default(),
             hold_script: None,
             hold_scripted: None,
@@ -14450,6 +14582,7 @@ pub(crate) mod tests {
                 bad_root: None,
                 seen: None,
                 checked_history: None,
+                failed_history: false,
                 history_cancels: Arc::default(),
                 hold_script: None,
                 hold_scripted: None,

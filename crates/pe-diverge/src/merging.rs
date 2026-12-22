@@ -323,9 +323,10 @@ impl Holds {
         self.held.is_empty()
     }
 
-    /// Whose absence's work is held back, for the player to read (an ordinary late action isn't one).
-    pub fn away(&self) -> BTreeSet<MemberKey> {
-        self.held.values().filter(|h| h.far).map(|h| h.author).collect()
+    /// The chains held back that are an absence's work, with whose it is, for the player to read (an ordinary late action
+    /// isn't one).
+    pub fn away(&self) -> BTreeMap<ChainId, MemberKey> {
+        self.held.iter().filter(|(_, h)| h.far).map(|(c, h)| (*c, h.author)).collect()
     }
 
     /// The lowest held action: what this member lacks, in flight.
@@ -601,7 +602,7 @@ mod tests {
     fn a_chain_nobody_reports_is_fetched() {
         let mut h = held(&[1]);
         assert_eq!(next(&mut h, 1_900), Next::Wait);
-        assert_eq!(h.away(), BTreeSet::from([key(9)]));
+        assert_eq!(h.away(), BTreeMap::from([(chain(1), key(9))]));
         assert_eq!(next(&mut h, 2_000), FETCH);
         let mut h = Holds::default();
         h.below_base(chain(1), key(9), Frame(0), Frame(9 * HZ), HZ, at(0));
