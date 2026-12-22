@@ -10274,7 +10274,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         if watched.is_empty() {
             return;
         }
-        let Ok(all) = self.physics.body_digests() else {
+        let Ok(all) = self.physics.body_digests_of(watched.iter().copied()) else {
             self.faults += 1;
             return;
         };

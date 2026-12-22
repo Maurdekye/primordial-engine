@@ -463,7 +463,8 @@ is the author's own and nothing travels (@coordinator-opus, option (B), after @f
   on screen showed, and a correction at f can wash out before the present.
 - **It changes no state.** No replica writes the simulated state from it, and the simulation never reads it; a real
   fault is repaired by the root and the ladder. A frame with no check computes nothing; one with a check computes the
-  per-body digests once per step of it [I: about 0.2 ms at 500 bodies, @vdw-physics's figure in world-model.md 6.3].
+  touched bodies' digests alone, once per step of it, whatever else the world holds [V `peworld.rs`'s
+  `an_author_s_check_hashes_only_what_it_touched`].
 - **What the change gains** (file 02, B1): no reset of the body's contacts at every touch; no erasing of another
   player's earlier effect; no way to place a body anywhere by carrying a state. M1's acceptance case: two players
   pushing one ball within one network delay both take effect, and every replica's roots are equal [V

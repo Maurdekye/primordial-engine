@@ -54,7 +54,7 @@ pub use config::{
 };
 pub use coupling::{Bounds, CouplingCosts, CouplingState, Couplings, ShapeMove, SuspendedCouplings};
 pub use desc::{BodyDesc, BodyKind, Geometry, ShapeDesc, limits};
-pub use digest::BodyDigest;
+pub use digest::{BodyDigest, digests_taken};
 pub use error::PhysicsError;
 pub use group::{BodyGroup, LiveGroup};
 pub use grouped::{
