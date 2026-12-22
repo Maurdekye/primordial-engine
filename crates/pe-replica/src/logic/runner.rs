@@ -766,7 +766,21 @@ impl ScriptRunner for LogicRunner {
                 kept: *r == pe_world::cycle_pins::PinRow::Kept,
             })
             .collect();
-        let inputs = Arc::new(pe_seams::replica::OrderInputs { scripts, pins, not_running: Vec::new() });
+        // The order's own key: age, then asset. Each script's links are already in manifest order.
+        let mut by_age: Vec<&Loaded> = self.logic.scripts().collect();
+        by_age.sort_by_key(|l| (l.born(), l.key()));
+        let drives = (by_age.iter())
+            .flat_map(|l| {
+                l.drives().into_iter().map(|d| pe_seams::replica::Drive {
+                    asset: l.key().0,
+                    link: d.link.to_string(),
+                    needs: d.needs.iter().map(|c| c.0).collect(),
+                    component: d.component.0,
+                    fields: d.fields,
+                })
+            })
+            .collect();
+        let inputs = Arc::new(pe_seams::replica::OrderInputs { scripts, pins, not_running: Vec::new(), drives });
         *cache = Some((generation, inputs.clone()));
         inputs
     }

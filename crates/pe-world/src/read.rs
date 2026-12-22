@@ -358,6 +358,16 @@ impl WorldSnapshot {
         Some(decode_row(desc, row))
     }
 
+    /// An object's row of a component as the store holds it, for comparing it with one an edit would write.
+    pub fn raw_row(&self, id: ObjectId, component: ComponentId) -> Option<&[u8]> {
+        self.store.get_raw(component, id)
+    }
+
+    /// A field's per-player mode on an object, its own or its component's (logic.md 7.4); `None`: everyone shares it.
+    pub fn field_mode(&self, id: ObjectId, component: ComponentId, field: u16) -> Option<crate::per_player::ModeRow> {
+        self.world.per_player().mode_of(id, component, field)
+    }
+
     /// A row's instance tag (world-model.md 7.6), which a `RemoveRow` names; `None` if the object has no such row.
     pub fn row_tag(&self, id: ObjectId, component: &str) -> Option<u128> {
         let desc = self.component(component)?;

@@ -15,9 +15,9 @@ use pe_sim::{ComponentDesc, ComponentId, SimStore};
 
 const KEY: Hash = Hash([7; 32]);
 const TAG: ComponentId = ComponentId(ComponentId::FIRST_USER + 1);
-const NAMES: [&str; 14] = [
+const NAMES: [&str; 18] = [
     "Switch", "Dial", "Lamp", "Echo", "Turn", "Peek", "Keep", "Trip", "Wide", "Snoop", "Size", "Stands", "Sneak",
-    "Empty",
+    "Empty", "Bar", "Health", "Chase", "Lean",
 ];
 const ENGINE: &[EngineComponent<'static>] =
     &[EngineComponent { name: "pe.Transform", id: ComponentId::TRANSFORM, scripts_may_write: true }];
@@ -64,21 +64,23 @@ struct Machine {
     published: Option<Arc<dyn PerPlayer>>,
     /// The world's check refuses a `Transform` larger than this.
     largest: f32,
+    /// The scripts the world's state marks faulted.
+    faulted: BTreeSet<Hash>,
 }
 
-/// `Dial.level` is decoupled, and one member published this for it.
-struct Level([u8; 4]);
+/// The first field of this component is decoupled, and one member published this for it.
+struct First(&'static str, Vec<u8>);
 
-impl PerPlayer for Level {
+impl PerPlayer for First {
     fn any(&self, c: ComponentId) -> bool {
-        c == id("Dial")
+        c == id(self.0)
     }
     fn fields(&self, _: ObjectId, c: ComponentId, _: u16) -> Vec<PerField> {
-        let level = PerField { field: 0, mode: Mode::Decoupled, selector: Selector::Latest };
-        if self.any(c) { vec![level] } else { Vec::new() }
+        let first = PerField { field: 0, mode: Mode::Decoupled, selector: Selector::Latest };
+        if self.any(c) { vec![first] } else { Vec::new() }
     }
     fn feed(&self, _: ObjectId, _: ComponentId, _: u16) -> Vec<Published<'_>> {
-        vec![Published { member: MemberKey([1; 32]), value: &self.0, frame: 0, order: 0 }]
+        vec![Published { member: MemberKey([1; 32]), value: &self.1, frame: 0, order: 0 }]
     }
     fn members(&self) -> &[MemberKey] {
         &[MemberKey([1; 32])]
@@ -114,7 +116,7 @@ impl Machine {
         }
         let store = SimStore::new(Arc::new(registry), 0x5eed);
         let logic = fresh(&store);
-        Machine { store, logic, published: None, largest: f32::INFINITY }
+        Machine { store, logic, published: None, largest: f32::INFINITY, faulted: BTreeSet::new() }
     }
 
     /// The same world on a machine that has run nothing yet.
@@ -124,6 +126,7 @@ impl Machine {
             logic: fresh(&self.store),
             published: self.published.clone(),
             largest: self.largest,
+            faulted: self.faulted.clone(),
         }
     }
 
@@ -165,7 +168,7 @@ impl Machine {
     /// One frame while someone holds the objects in `held`.
     fn held(&mut self, f: u64, held: &[ObjectId]) -> [StageReport; 2] {
         self.store.set_frame(Frame(f));
-        let none = BTreeSet::new();
+        let none = self.faulted.clone();
         let guard = |o: ObjectId| held.contains(&o);
         let largest = self.largest;
         let accept = |_: ComponentId, _: ObjectId, row: &[u8]| {
@@ -386,6 +389,191 @@ fn a_link_writes_a_held_objects_pose_once_the_hold_ends() {
     });
 }
 
+/// A component whose first field names an object: `Bar` or `Chase`.
+fn naming(target: ObjectId, value: u32) -> Vec<u8> {
+    let v = target.to_u128();
+    let mut b = ((v >> 64) as u64).to_le_bytes().to_vec();
+    b.extend((v as u64).to_le_bytes());
+    b.extend(words(&[value, 0]));
+    b
+}
+
+#[test]
+fn a_link_follows_the_object_a_field_names() {
+    big_stack(|| {
+        let mut m = Machine::new();
+        let (a, b) = (m.object(1, &[("Health", floats(&[7.0, 9.0]))]), m.object(2, &[("Health", floats(&[3.0, 0.0]))]));
+        let bar = m.object(3, &[("Bar", naming(a, 0))]);
+        let shows = |m: &Machine| f32::from_bits(m.word("Bar", bar, 4));
+        let step = |m: &mut Machine, f: u64| {
+            let mut j = m.joiner();
+            let (calls, faults) = m.frame(f);
+            assert_eq!((faults, j.frame(f).1), (vec![], vec![]));
+            assert_eq!(m.hash(), j.hash(), "frame {f}");
+            calls
+        };
+        step(&mut m, 0);
+        assert_eq!(shows(&m), 7.0, "`max` isn't listed, so it reads as 0");
+        assert_eq!(step(&mut m, 1), 0);
+        // The other object's health changes, and the bar follows in the same step. Its other field runs nothing.
+        m.set("Health", a, &floats(&[5.0, 9.0]));
+        assert_eq!((step(&mut m, 2), shows(&m)), (1, 5.0));
+        m.set("Health", a, &floats(&[5.0, 1.0]));
+        assert_eq!((step(&mut m, 3), shows(&m)), (0, 5.0));
+        // Pointed at another object.
+        m.set("Bar", bar, &naming(b, 0));
+        assert_eq!((step(&mut m, 4), shows(&m)), (1, 3.0));
+        // The component goes, then the object, then the reference: each is `None`, and the first alone is a change.
+        m.store.remove_raw(id("Health"), b).unwrap();
+        assert_eq!((step(&mut m, 5), shows(&m)), (1, -1.0));
+        m.store.destroy(b).unwrap();
+        assert_eq!((step(&mut m, 6), shows(&m)), (0, -1.0));
+        m.set("Bar", bar, &naming(ObjectId::from_u128(0), 0));
+        assert_eq!((step(&mut m, 7), shows(&m)), (1, -1.0));
+    });
+}
+
+/// Re-solve step 4 must know every object a link's result depends on, also when the link was skipped, and when what it
+/// named is gone.
+#[test]
+fn the_objects_a_link_follows_are_reported_whether_or_not_it_runs() {
+    big_stack(|| {
+        let mut m = Machine::new();
+        let a = m.object(1, &[("Health", floats(&[7.0, 0.0]))]);
+        let bar = m.object(3, &[("Bar", naming(a, 0))]);
+        for f in 0..3 {
+            let r = m.reports(f);
+            let t = r.iter().flat_map(|r| &r.touches).find(|t| t.touched.contains(&bar)).expect("the bar is bound");
+            assert!(t.reads.contains(&a) && !t.reads_other, "frame {f}: {t:?}");
+        }
+        m.store.destroy(a).unwrap();
+        for f in 3..5 {
+            let r = m.reports(f);
+            let t = r.iter().flat_map(|r| &r.touches).find(|t| t.touched.contains(&bar)).expect("the bar is bound");
+            assert!(t.reads.contains(&a), "frame {f}: {t:?}");
+        }
+    });
+}
+
+/// A reference is read as the link's other inputs are: a published one leads to the object it names, for the link and
+/// for the report alike. The world has no per-player references yet (@neon-reviewer's review).
+#[test]
+fn a_published_reference_is_the_one_followed() {
+    big_stack(|| {
+        let mut m = Machine::new();
+        let [a, b] = [(1, 7.0), (2, 3.0)].map(|(n, hp)| m.object(n, &[("Health", floats(&[hp, 0.0]))]));
+        let bar = m.object(3, &[("Bar", naming(a, 0))]);
+        m.published = Some(Arc::new(First("Bar", naming(b, 0)[..16].to_vec())));
+        for f in 0..2 {
+            let reads: BTreeSet<_> =
+                m.reports(f).iter().flat_map(|r| &r.touches).flat_map(|t| t.reads.clone()).collect();
+            assert_eq!((f32::from_bits(m.word("Bar", bar, 4)), reads), (3.0, BTreeSet::from([b])), "frame {f}");
+        }
+    });
+}
+
+/// The same holds when the script is stopped: marked in the world's state, or by a fault half way through the pass,
+/// which another history may not have (@engine-architect's review).
+#[test]
+fn the_objects_a_link_follows_are_reported_when_its_script_faults() {
+    big_stack(|| {
+        let read = |m: &mut Machine, f: u64| -> BTreeSet<ObjectId> {
+            m.reports(f).iter().flat_map(|r| &r.touches).flat_map(|t| t.reads.iter().copied()).collect()
+        };
+        let mut m = Machine::new();
+        let a = m.object(1, &[("Health", floats(&[7.0, 0.0]))]);
+        m.object(3, &[("Bar", naming(a, 0))]);
+        m.faulted.insert(KEY);
+        assert_eq!(read(&mut m, 0), BTreeSet::from([a]));
+
+        // The first of two is refused; the second leans on an object whose pose has a parent.
+        let mut m = Machine::new();
+        m.largest = 1.2;
+        let [first, second, near, far, parent] = [1, 2, 3, 4, 5].map(|n| m.object(n, &[]));
+        for o in [first, second, near, far, parent] {
+            m.store.insert(o, pe_sim::Transform::default()).unwrap();
+        }
+        m.store.set_parent(far, Some(parent), None).unwrap();
+        for (o, on) in [(first, near), (second, far)] {
+            m.set("Lean", o, &naming(on, 0)[..16]);
+        }
+        assert_eq!(read(&mut m, 0), BTreeSet::from([near, far, parent]));
+    });
+}
+
+/// A link that reads through a reference the field it drives reads it as it was before its pass, so a chain follows one
+/// object a step, in whatever order their ids run, on a warm machine and a joiner alike.
+#[test]
+fn a_chain_through_one_links_own_field_moves_one_object_a_step() {
+    big_stack(|| {
+        for ids in [[1u128, 2, 3, 4], [4, 3, 2, 1], [2, 4, 1, 3]] {
+            let mut m = Machine::new();
+            let mut ahead = ObjectId::from_u128(0);
+            let chain: Vec<_> = (ids.iter())
+                .map(|&n| {
+                    ahead = m.object(n, &[("Chase", naming(ahead, 0))]);
+                    ahead
+                })
+                .collect();
+            for f in 0..6u64 {
+                let mut j = m.joiner();
+                assert_eq!((m.frame(f).1, j.frame(f).1), (vec![], vec![]));
+                assert_eq!(m.hash(), j.hash());
+                let want: Vec<u32> = (0..4).map(|k| if k <= f { 100 } else { 0 }).collect();
+                assert_eq!(chain.iter().map(|&o| m.word("Chase", o, 4)).collect::<Vec<_>>(), want, "{ids:?} frame {f}");
+            }
+            assert_eq!(m.frame(6).0, 0, "settled");
+        }
+    });
+}
+
+/// What the editor reads to refuse an edit: each link's outputs, and what an object carries for the link to run on it.
+/// A row read through a reference is on another object, so it isn't among them.
+#[test]
+fn a_script_says_what_its_links_drive() {
+    big_stack(|| {
+        let m = Machine::new();
+        let l = m.logic.scripts().next().unwrap();
+        let of = |link: &str| {
+            let d = l.drives().into_iter().find(|d| d.link == link)?;
+            Some((d.needs, d.component, d.fields))
+        };
+        let scale = (vec![ComponentId::TRANSFORM, TAG, id("Size")], ComponentId::TRANSFORM, Some(vec![3]));
+        assert_eq!(of("sizes"), Some(scale));
+        assert_eq!(of("follows"), Some((vec![TAG, id("Bar")], id("Bar"), Some(vec![1]))));
+        assert_eq!(of("echo"), Some((vec![TAG, id("Lamp"), id("Echo")], id("Echo"), None)), "a whole component");
+        assert_eq!(of("turn"), None, "a step system drives nothing");
+    });
+}
+
+/// A reference to the object itself, or to its child, by whose pose the link reads its own output: nothing can refuse
+/// it when the script is bound, since any object may be named. The value takes one step each step, as a chain does, and
+/// it is the same on a warm machine and a joiner.
+#[test]
+fn a_reference_that_leads_back_to_the_link_itself_moves_one_step_a_step() {
+    big_stack(|| {
+        for by_child in [false, true] {
+            let mut m = Machine::new();
+            let (o, child) = (ObjectId::from_u128(1), ObjectId::from_u128(2));
+            let on = if by_child { child } else { o };
+            m.object(1, &[("Lean", naming(on, 0)[..16].to_vec())]);
+            m.object(2, &[]);
+            for o in [o, child] {
+                m.store.insert(o, pe_sim::Transform::default()).unwrap();
+            }
+            m.store.set_parent(child, Some(o), None).unwrap();
+            let mut want = 1.0f32;
+            for f in 0..8 {
+                let mut j = m.joiner();
+                assert_eq!((m.frame(f).1, j.frame(f).1), (vec![], vec![]));
+                want = 1.0 + 0.5 * want;
+                let scale = m.store.get::<pe_sim::Transform>(o).unwrap().scale;
+                assert_eq!((scale, m.hash()), ([want; 3], j.hash()), "by its child: {by_child}, frame {f}");
+            }
+        }
+    });
+}
+
 #[test]
 fn a_link_sees_zero_in_a_field_it_doesnt_list_and_in_its_output() {
     big_stack(|| {
@@ -480,7 +668,7 @@ fn a_link_follows_a_published_value() {
         m.frame(0);
         assert_eq!(m.frame(1), (0, vec![]));
         for (f, level) in [(2, 4.0f32), (3, 4.0), (4, 6.0)] {
-            m.published = Some(Arc::new(Level(level.to_le_bytes())));
+            m.published = Some(Arc::new(First("Dial", level.to_le_bytes().to_vec())));
             let mut j = m.joiner();
             assert_eq!((m.frame(f).1, j.frame(f).1), (vec![], vec![]));
             assert_eq!((m.float("Lamp", a), m.float("Echo", a)), (level, 2.0 * level), "frame {f}");

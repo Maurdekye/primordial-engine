@@ -1225,6 +1225,32 @@ pub struct OrderInputs {
     pub pins: Vec<OrderPin>,
     /// Active scripts it isn't running (no module, or no bind): left out of the order, so a preview can't check them.
     pub not_running: Vec<[u8; 32]>,
+    /// The fields the bound scripts' pure links drive (logic.md 3.7), oldest script first, then in manifest order: of two
+    /// links on one field of one object, the later one's value stands.
+    pub drives: Vec<Drive>,
+}
+
+impl OrderInputs {
+    /// The link that drives field `field` (its index in the description) of `component` on an object that carries the
+    /// components `has` says it does.
+    pub fn driver(&self, component: u128, field: u32, has: impl Fn(u128) -> bool) -> Option<&Drive> {
+        (self.drives.iter().rev())
+            .filter(|d| d.component == component && d.fields.as_ref().is_none_or(|l| l.contains(&field)))
+            .find(|d| d.needs.iter().all(|&c| has(c)))
+    }
+}
+
+/// Fields of one component a pure link drives, on every object that carries what the link needs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Drive {
+    pub asset: [u8; 32],
+    /// The link's name in its script.
+    pub link: String,
+    /// What an object carries for the link to run on it: the script's tag and every component of its own row.
+    pub needs: Vec<u128>,
+    pub component: u128,
+    /// The fields, by index in the component's description; `None`: all of them.
+    pub fields: Option<Vec<u32>>,
 }
 
 /// One of the world's cycle pin rows in [`OrderInputs`] (pe-world `cycle_pins`, logic.md 3.5).

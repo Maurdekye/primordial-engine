@@ -266,6 +266,27 @@ pub const fn field(fields: &[FieldDesc], name: &str) -> u32 {
     panic!("a system names a field its component doesn't have")
 }
 
+/// A link's reference `binding.name`: the binding's index among `own` (names and fields) and the field's in it. A
+/// reference that isn't one object id of a binding of the link's own object doesn't build.
+pub const fn reference(own: &[(&str, &[FieldDesc])], binding: &str, name: &str) -> (u32, u32) {
+    let mut i = 0;
+    while i < own.len() {
+        let (a, b) = (own[i].0.as_bytes(), binding.as_bytes());
+        let mut k = 0;
+        while k < a.len() && k < b.len() && a[k] == b[k] {
+            k += 1;
+        }
+        if k == a.len() && k == b.len() {
+            let f = field(own[i].1, name);
+            let desc = &own[i].1[f as usize];
+            assert!(matches!(desc.kind, FieldKind::ObjectId) && desc.count == 1, "a reference is one object id");
+            return (i as u32, f);
+        }
+        i += 1;
+    }
+    panic!("a reference names no binding of the link's own object")
+}
+
 /// `l` ascending; a field named twice doesn't build.
 pub const fn sorted<const N: usize>(mut l: [u32; N]) -> [u32; N] {
     let mut i = 1;

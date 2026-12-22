@@ -411,9 +411,6 @@ fn unbuilt(manifest: &Manifest, local: bool) -> Option<String> {
     manifest.systems.iter().find_map(|s| {
         let what = match s.context {
             manifest::Context::Link if local => "run a local script's pure links",
-            manifest::Context::Link if s.through.iter().any(Option::is_some) => {
-                "read a link's input through a reference"
-            }
             manifest::Context::Link => return None,
             manifest::Context::Frame if local => return None,
             manifest::Context::Frame => "run per-frame systems",
@@ -493,6 +490,9 @@ struct Bound {
     id: ComponentId,
     access: Access,
     size: usize,
+    /// For a link's input read through a reference: the binding that holds the object's id, and the id's offset in its
+    /// row. None for the bound object's own row.
+    through: Option<(usize, usize)>,
     /// A write binding's fields not marked `mut`, as (name, offset, length): a call that changes one faults (3.5).
     kept: Vec<(String, usize, usize)>,
 }
@@ -734,6 +734,16 @@ struct Resident {
     bytes: usize,
 }
 
+/// What one pure link drives ([`Loaded::drives`]).
+pub struct Drive<'a> {
+    pub link: &'a str,
+    /// The components an object needs for the link to run there, the script's tag among them.
+    pub needs: Vec<ComponentId>,
+    pub component: ComponentId,
+    /// The fields of `component` the link writes; `None`: all.
+    pub fields: Option<Vec<u32>>,
+}
+
 /// A script bound to a world: its module, its manifest resolved against the world's components, and its live
 /// instance.
 pub struct Loaded {
@@ -887,9 +897,22 @@ impl Loaded {
         let mut plans = Vec::new();
         for (index, s) in manifest.systems.iter().enumerate() {
             let mut bound = Vec::new();
-            for ((name, access), grain) in s.bound.iter().zip(&s.grain) {
+            // A manifest built by hand, or by an older decoder's caller, may leave `through` short: own rows.
+            let through = s.through.iter().copied().chain(std::iter::repeat(None));
+            for (((name, access), grain), through) in s.bound.iter().zip(&s.grain).zip(through) {
                 let (id, size) = resolve(&s.name, name)?;
-                if bound.iter().any(|b: &Bound| b.id == id) {
+                let through = match through {
+                    None => None,
+                    Some((of, field)) => {
+                        let holder =
+                            s.bound.get(of).and_then(|(n, _)| manifest.components.iter().find(|c| c.name == *n));
+                        let f = holder.and_then(|c| c.fields.get(field)).ok_or_else(|| {
+                            BindError(format!("system {}: {name} goes through a field that isn't there", s.name))
+                        })?;
+                        Some((of, f.offset as usize))
+                    }
+                };
+                if bound.iter().any(|b: &Bound| b.id == id && b.through == through) {
                     return Err(BindError(format!("system {}: {name} is bound twice", s.name)));
                 }
                 if *access == Access::Write
@@ -905,7 +928,7 @@ impl Loaded {
                         .collect(),
                     _ => Vec::new(),
                 };
-                bound.push(Bound { id, access: *access, size, kept });
+                bound.push(Bound { id, access: *access, size, through, kept });
             }
             if bound.is_empty() {
                 return Err(BindError(format!("system {} binds no component", s.name)));
@@ -979,14 +1002,31 @@ impl Loaded {
 
     /// The components a system's bound objects carry: the tag is bound implicitly, so only objects carrying it run
     /// the script (3.2); it is joined, never copied in. `pe.Pose` is computed, not stored: an object has one when it
-    /// has a `Transform`.
+    /// has a `Transform`. A row read through a reference is another object's.
     fn join(&self, plan: &Plan) -> Vec<ComponentId> {
+        let own = plan.bound.iter().filter(|b| b.through.is_none());
         let mut join: Vec<ComponentId> =
-            plan.bound.iter().map(|b| if b.id == pose::ID { ComponentId::TRANSFORM } else { b.id }).collect();
+            own.map(|b| if b.id == pose::ID { ComponentId::TRANSFORM } else { b.id }).collect();
         join.push(self.tag);
         join.sort();
         join.dedup();
         join
+    }
+
+    /// What its pure links drive (3.7), in manifest order.
+    pub fn drives(&self) -> Vec<Drive<'_>> {
+        let links = self.plans.iter().zip(&self.manifest.systems).filter(|(p, _)| p.link.is_some());
+        links
+            .flat_map(|(p, s)| {
+                (p.bound.iter().zip(&s.grain)).filter(|(b, _)| b.access == Access::Write).map(|(b, g)| {
+                    let fields = match &g.writes {
+                        manifest::Fields::All => None,
+                        manifest::Fields::List(l) => Some(l.clone()),
+                    };
+                    Drive { link: p.name.as_str(), needs: self.join(p), component: b.id, fields }
+                })
+            })
+            .collect()
     }
 
     /// Sets the frame the script's asset first activated (world-model.md 6.6's `born`), its age in the order (3.5).
@@ -1127,7 +1167,7 @@ impl Gather {
         }
         self.reads_other |= !plan.reads_other.is_empty() || plan.members;
         self.touched.extend(objects.iter().copied());
-        if plan.bound.iter().any(|b| b.id == pose::ID) {
+        if plan.bound.iter().any(|b| b.id == pose::ID && b.through.is_none()) {
             for &o in objects {
                 self.ancestors(store, o);
             }
@@ -1663,15 +1703,17 @@ impl Logic {
                 let skipped = ctx.faulted.contains(&key) || self.faulted_now.contains(&key);
                 if !skipped
                     && plan.link.is_some()
-                    && let Some(objects) = link::settled(script, pi, store, ctx.per_player.as_ref())
+                    && let Some((objects, followed)) = link::settled(script, pi, store, ctx.per_player.as_ref())
                 {
-                    gather.bind(&plan, &objects, store);
+                    gather.bind(&plan, objects, store);
+                    gather.reads.extend(followed);
                     continue;
                 }
                 let mut no_steps = 0;
                 let steps = if skipped { &mut no_steps } else { &mut report.join_steps };
                 let objects = bound_objects(store, &script.join(&plan), steps);
                 gather.bind(&plan, &objects, store);
+                let followed = link::follow(&plan, &objects, store, ctx.per_player.as_ref(), gather);
                 if skipped {
                     continue;
                 }
@@ -1683,7 +1725,7 @@ impl Logic {
                     local: None,
                 };
                 let outcome = if plan.link.is_some() {
-                    link::call(script, &plan, pi, &objects, store, checks, &mut report)
+                    link::call(script, &plan, pi, &objects, store, checks, &mut report, followed)
                 } else {
                     call_system(script, &plan, &objects, store, rate_hz, settings, checks, &mut report, gather)
                 };

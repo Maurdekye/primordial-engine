@@ -59,6 +59,7 @@ impl<'a> Batch<'a> {
         if area.len() < HEADER_BYTES
             || !(area.as_ptr() as usize).is_multiple_of(BATCH_ALIGN)
             || sizes.len() != info.bound.len()
+            || sizes.len() > MAX_BOUND
         {
             return Err(status::BAD_BATCH);
         }
@@ -118,6 +119,26 @@ impl<'a> Batch<'a> {
         // 16 for the field kinds), and overlaps no other column, the ids or the commands. The host wrote valid rows
         // (it validates every row the store holds). The area is borrowed for 'a.
         Ok(unsafe { core::slice::from_raw_parts(self.area.add(off).cast::<C>(), self.n()) })
+    }
+
+    /// A pure link's input read through a reference: bound component `k`'s row, or `None` when the reference names no
+    /// object, or one without the component. (By index, since the link may bind the same component on its own object.)
+    pub fn followed<C: Component>(&self, k: usize) -> Result<Option<&'a C>, i32> {
+        let bound = self.info.bound.get(k).ok_or(status::BAD_BATCH)?;
+        let through = self.info.through.get(k).copied().flatten();
+        if *bound != (C::NAME, Access::Read) || through.is_none() || self.sizes[k] != C::SIZE || self.n() != 1 {
+            return Err(status::BAD_BATCH);
+        }
+        const { assert!(MAX_BOUND <= 16) };
+        // SAFETY: `new` checked that the ids' 16 bytes and the column's one row are inside the area, the column 16-aligned
+        // and overlapping no other region. For a link the ids' first bytes say which rows are there (k < MAX_BOUND, which
+        // is at most 16). The host wrote a valid row, or zeros, which no reference is given to when the row isn't there.
+        unsafe {
+            if *self.area.add(self.header.ids as usize + k) != 1 {
+                return Ok(None);
+            }
+            Ok(Some(&*self.area.add(self.header.columns[k] as usize).cast::<C>()))
+        }
     }
 
     /// The column of a component the system writes. Each goes out once; a second request is refused.
@@ -680,6 +701,10 @@ macro_rules! system {
 /// written to it is put back in the same step. So a link that writes its object's `Transform` can't read its `Pose`,
 /// which is composed from it. A link that keeps anything between runs (a `static`) faults.
 ///
+/// `through:` reads another object's row, the one a field of the link's own row names: `b.target -> h: Health { hp }`
+/// is `me.h`, an `Option`, `None` when `target` names nothing or an object without `Health`. The link must list `target`
+/// among its inputs.
+///
 /// ```ignore
 /// pe_sdk::link! {
 ///     fn glow(read: [s: Switch { on }, d: Dial { level }], write: [l: Light { mut intensity }]) |me| {
@@ -690,11 +715,11 @@ macro_rules! system {
 /// ```
 #[macro_export]
 macro_rules! link {
-    ($(#[$m:meta])* fn $name:ident (read: [$($r:tt)*], write: [$($w:tt)*] $(,)?) |$me:ident| $body:block) => {
+    ($(#[$m:meta])* fn $name:ident (read: [$($r:tt)*], $(through: [$($t:tt)*],)? write: [$($w:tt)*] $(,)?) |$me:ident| $body:block) => {
         $crate::__pe_system! {
             @read [] [$($r)*]
             @write [] [$($w)*]
-            @other [] []
+            @other [] [$($($t)*)?]
             @link { $(#[$m])* fn $name |$me| $body }
         }
     };
@@ -724,6 +749,13 @@ macro_rules! __pe_system {
     (@read [$($rd:tt)*] [] @write [$($d:tt)*] [$n:ident : $t:ty $(, $($x:tt)*)?] $($rest:tt)*) => {
         $crate::__pe_system! { @read [$($rd)*] [] @write [$($d)* ($n : $t [*])] [$($($x)*)?] $($rest)* }
     };
+    // `through:` entries, to `(binding field name: Type [fields])`.
+    (@read [$($rd:tt)*] [] @write [$($wd:tt)*] [] @other [$($d:tt)*] [$b:ident . $g:ident -> $n:ident : $t:ty { $($f:tt)* } $(, $($x:tt)*)?] $($rest:tt)*) => {
+        $crate::__pe_system! { @read [$($rd)*] [] @write [$($wd)*] [] @other [$($d)* ($b $g $n : $t [$($f)*])] [$($($x)*)?] $($rest)* }
+    };
+    (@read [$($rd:tt)*] [] @write [$($wd:tt)*] [] @other [$($d:tt)*] [$b:ident . $g:ident -> $n:ident : $t:ty $(, $($x:tt)*)?] $($rest:tt)*) => {
+        $crate::__pe_system! { @read [$($rd)*] [] @write [$($wd)*] [] @other [$($d)* ($b $g $n : $t [*])] [$($($x)*)?] $($rest)* }
+    };
     // `reads:` entries, to `(prev|now Type)`.
     (@read [$($rd:tt)*] [] @write [$($wd:tt)*] [] @other [$($d:tt)*] [prev $t:ty $(, $($x:tt)*)?] $($rest:tt)*) => {
         $crate::__pe_system! { @read [$($rd)*] [] @write [$($wd)*] [] @other [$($d)* (prev $t)] [$($($x)*)?] $($rest)* }
@@ -734,7 +766,7 @@ macro_rules! __pe_system {
     // Every list is in one form: write a link's module.
     (@read [$(($rp:ident $rn:ident : $rt:ty [$($rf:tt)*]))*] []
      @write [$(($wn:ident : $wt:ty [$($wf:tt)*]))*] []
-     @other [] []
+     @other [$(($tb:ident $tg:ident $tn:ident : $tt:ty [$($tf:tt)*]))*] []
      @link { $(#[$m:meta])* fn $name:ident |$me:ident| $body:block }) => {
         $(#[$m])*
         #[allow(non_snake_case)]
@@ -747,7 +779,15 @@ macro_rules! __pe_system {
             pub struct Row<'r> {
                 $(pub $rn: &'r $rt,)*
                 $(pub $wn: &'r mut $wt,)*
+                $(pub $tn: Option<&'r $tt>,)*
             }
+
+            /// The object's own bindings, by name, with their fields: what a reference is looked up in.
+            #[allow(dead_code)]
+            const OWN: &[(&str, &[$crate::component::FieldDesc])] = &[
+                $((stringify!($rn), <$rt as $crate::component::Component>::FIELDS),)*
+                $((stringify!($wn), <$wt as $crate::component::Component>::FIELDS),)*
+            ];
 
             pub const SYSTEM: $crate::guest::System = $crate::guest::System {
                 info: $crate::manifest::SystemInfo {
@@ -756,21 +796,31 @@ macro_rules! __pe_system {
                     bound: &[
                         $((<$rt as $crate::component::Component>::NAME, $crate::layout::Access::Read),)*
                         $((<$wt as $crate::component::Component>::NAME, $crate::layout::Access::Write),)*
+                        $((<$tt as $crate::component::Component>::NAME, $crate::layout::Access::Read),)*
                     ],
                     grain: &[
                         $($crate::__pe_grain!(@read $rp $rt; $($rf)*),)*
                         $($crate::__pe_grain!(@write $wt; [] [] []; $($wf)*),)*
+                        $($crate::__pe_grain!(@read now $tt; $($tf)*),)*
+                    ],
+                    through: &[
+                        $($crate::__pe_grain!(@own $rn),)*
+                        $($crate::__pe_grain!(@own $wn),)*
+                        $(Some($crate::manifest::reference(OWN, stringify!($tb), stringify!($tg))),)*
                     ],
                     ..$crate::manifest::SystemInfo::EMPTY
                 },
                 run,
             };
 
+            // `k` counts the references, of which there may be none.
+            #[allow(unused_assignments, unused_mut, unused_variables)]
             fn run(area: $crate::guest::BatchArea<'_>) -> i32 {
                 let info = &SYSTEM.info;
                 let sizes: &[u32] = &[
                     $(<$rt as $crate::component::Component>::SIZE,)*
                     $(<$wt as $crate::component::Component>::SIZE,)*
+                    $(<$tt as $crate::component::Component>::SIZE,)*
                 ];
                 let mut batch = match $crate::guest::Batch::new(area, info, sizes) {
                     Ok(b) => b,
@@ -778,9 +828,14 @@ macro_rules! __pe_system {
                 };
                 $(let $rn: &[$rt] = match batch.read::<$rt>() { Ok(c) => c, Err(s) => return s };)*
                 $(let $wn: &mut [$wt] = match batch.write::<$wt>() { Ok(c) => c, Err(s) => return s };)*
+                let mut k = OWN.len();
+                $(
+                    let $tn: Option<&$tt> = match batch.followed::<$tt>(k) { Ok(c) => c, Err(s) => return s };
+                    k += 1;
+                )*
                 let body = |$me: Row<'_>| $body;
                 for i in 0..batch.n() {
-                    body(Row { $($rn: &$rn[i],)* $($wn: &mut $wn[i],)* });
+                    body(Row { $($rn: &$rn[i],)* $($wn: &mut $wn[i],)* $($tn,)* });
                 }
                 $crate::layout::status::OK
             }
@@ -900,6 +955,8 @@ macro_rules! __pe_stage {
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __pe_grain {
+    // A link's binding on its own object, in its `through` list.
+    (@own $n:ident) => { None };
     (@prev prev) => { true };
     (@prev now) => { false };
     // `read:`: no list (`*` here) is the whole component; a list is reads only; empty braces don't build.

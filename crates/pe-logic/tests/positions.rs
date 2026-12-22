@@ -440,11 +440,6 @@ fn contexts_this_engine_cant_run_yet_are_refused_at_bind() {
         assert!(e.contains(why), "{context:?}: {e}");
     }
     let e = refused(&|m| {
-        (m.systems[0].context, m.systems[0].stage) = (Context::Link, None);
-        m.systems[0].through = vec![Some((0, 0)); m.systems[0].bound.len()];
-    });
-    assert!(e.contains("through a reference yet"), "{e}");
-    let e = refused(&|m| {
         m.uses = vec![Use { alias: "door".into(), asset: [7; 32] }];
         m.systems[0].calls = vec![Call { uses: 0, method: "open".into(), args: vec![], results: vec![] }];
     });

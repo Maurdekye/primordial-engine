@@ -129,8 +129,8 @@ Per module:
     - a frame system has no commands, events, calls or `prev`;
     - a method has no `prev`, since it runs at its caller's place. A script with a frame system has no method.
 
-    **Not built yet:** this engine refuses to bind a script that uses any of `method`, `calls` or a link's
-    reference, and says which. A shared script with a `frame` system is refused as the local one it is (7.5);
+    **Not built yet:** this engine refuses to bind a script that uses `method` or `calls`, and says which. A shared
+    script with a `frame` system is refused as the local one it is (7.5);
   - `name`, `stage` (3.5) and `mode`: `shared` (default) or `per_player` (section 7, M2). Under the local rule
     (7.1) the mode is set by the build rather than declared, for the whole script [I]. Reading a per-player field
     doesn't change it (7.1, point 2);
@@ -591,13 +591,26 @@ field a link writes is **driven**: anything else written to it is put back in th
   - *A fault is the same everywhere.* Only good runs are remembered, so the same inputs can't fault elsewhere. The
     world's checks on a written row run whenever it differs from the store, remembered or not.
 - **What it costs today** [V `tests/links.rs`, `cost_of_a_link_on_500_moving_objects`; release, idle priority, a busy
-  PC]: a run is about 13 us, so one link on 500 objects takes 6.4 ms in a step that changes all their inputs, and a
-  rollback pays that again for each replayed step. Objects that move while the link's inputs don't change cost 0.27 ms.
+  PC]: a run is about 6 us, so one link on 500 objects takes 3.1 ms in a step that changes all their inputs, and a
+  rollback pays that again for each replayed step. Objects that move while the link's inputs don't change cost 0.24 ms.
   Until a run is about ten times cheaper, links aren't recommended as the standard way to drive fields.
 - **Order.** A link has no stage. It runs after every writer of its inputs, and after every other writer of its
   outputs, whatever their age. That places it before or after the physics step: one that reads or drives what physics
   writes (`Transform`'s position) runs after it, so a collider it moves meets the world there on the next step. A cycle
   through links breaks as any other (3.5).
+- **Another object's fields.** `through: [b.target -> h: Health { hp }]` reads the row of the object that the link's own
+  `Bar.target` names, as an `Option`: `None` when it names nothing, or an object without the component. So a bar
+  follows a player's health in the same step. A link that reads this way the field it drives sees it as it was before
+  the link's pass, so a chain of objects follows one a step, whatever their ids. A reference may even
+  lead back to the link's own output: to the object itself, or to the pose of a child that moves with it. Such a field
+  takes one step each step, the same on every machine, and may never come to rest. The objects named are in the stage's
+  report as reads (3.5a), never as `reads_other`, whether the link runs, is skipped or faults.
+- **An editor is told.** pe-api refuses an edit that would change a driven field (`not_permitted`, naming the link and its
+  script), unless the same change takes the link off the object. A stopped script's links drive nothing (3.6). This is
+  judged on the editor's own machine and before any entry exists. It reads which links are bound from the runner's
+  published inputs, so nothing of it is world state, and an edit that arrives anyway is put back. A query lists an
+  object's driven fields (`ObjectView.driven`), and the Index marks each with a small link, the link's name and its
+  script (the user's choice). A player's own value of a per-player field can still be set.
 - **Two links on one field of one object:** the younger's value stands, as with two systems.
 - **One step's window.** A `prev` reader of a driven field, or a `pre_physics` reader of a link that runs after physics,
   can read an outside write to it before the link puts it back. It is the same on every machine (accepted,
