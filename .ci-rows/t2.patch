@@ -1,0 +1,13 @@
+diff --git a/crates/pe-physics/src/world.rs b/crates/pe-physics/src/world.rs
+index 5559fcb0556183300024fa755539d2659feb851a..8b476bdc3f09c07bedf91a6e2797e72fb61bfe10 100644
+--- a/crates/pe-physics/src/world.rs
++++ b/crates/pe-physics/src/world.rs
+@@ -818,7 +818,7 @@ impl PhysicsWorld {
+         if is_static {
+             self.statics_gen = fresh_gen();
+             // What touches it has its contacts in its own record. One that doesn't quite touch isn't woken by the removal.
+-            for id in self.touching(body.index1 - 1) {
++            for id in self.touching(body.index1 - 1).into_iter().skip(usize::MAX) {
+                 self.wrote(id);
+             }
+         }

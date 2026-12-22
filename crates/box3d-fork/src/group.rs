@@ -149,13 +149,64 @@ pub fn touching_closure(world: &World, seeds: &[i32]) -> (Vec<i32>, Vec<i32>) {
     closure(world, seeds, true)
 }
 
+/// The groups holding `seeds`, each as [`group_closure`] of any of its members gives it, in the order the seeds first
+/// name them. One table of marks serves them all: groups share no non-static body.
+pub fn group_partition(world: &World, seeds: &[i32]) -> Vec<Vec<i32>> {
+    with_marks(world.bodies.len(), |seen| {
+        let mut out = Vec::new();
+        for &s in seeds {
+            let (members, _) = flood(world, seen, &[s], false);
+            if !members.is_empty() {
+                out.push(members);
+            }
+        }
+        out
+    })
+}
+
+/// A mark for each body slot, all clear at the start of each use without going over them: a slot is marked when it
+/// holds the use's own number.
+struct Marks {
+    of: Vec<u32>,
+    now: u32,
+}
+
+impl Marks {
+    /// Whether `slot` was marked; it is now.
+    fn mark(&mut self, slot: i32) -> bool {
+        std::mem::replace(&mut self.of[slot as usize], self.now) == self.now
+    }
+}
+
+/// `f` with clear marks for `slots` body slots, from a table this thread keeps: a small group costs its own size, not the
+/// world's (Isolation Invariance).
+fn with_marks<T>(slots: usize, f: impl FnOnce(&mut Marks) -> T) -> T {
+    thread_local! {
+        static MARKS: std::cell::RefCell<Marks> = const { std::cell::RefCell::new(Marks { of: Vec::new(), now: 0 }) };
+    }
+    MARKS.with_borrow_mut(|m| {
+        if m.of.len() < slots {
+            m.of.resize(slots.next_power_of_two(), 0);
+        }
+        m.now = m.now.wrapping_add(1);
+        if m.now == 0 {
+            m.of.fill(0);
+            m.now = 1;
+        }
+        f(m)
+    })
+}
+
 fn closure(world: &World, seeds: &[i32], touching_only: bool) -> (Vec<i32>, Vec<i32>) {
-    let mut seen = vec![false; world.bodies.len()];
+    with_marks(world.bodies.len(), |seen| flood(world, seen, seeds, touching_only))
+}
+
+/// The bodies reached from `seeds` and not marked `seen` yet, which it marks.
+fn flood(world: &World, seen: &mut Marks, seeds: &[i32], touching_only: bool) -> (Vec<i32>, Vec<i32>) {
     let mut statics = Vec::new();
     let mut stack: Vec<i32> = Vec::new();
     for &s in seeds {
-        if world.bodies[s as usize].set_index != STATIC_SET && !seen[s as usize] {
-            seen[s as usize] = true;
+        if world.bodies[s as usize].set_index != STATIC_SET && !seen.mark(s) {
             stack.push(s);
         }
     }
@@ -184,10 +235,9 @@ fn closure(world: &World, seeds: &[i32], touching_only: bool) -> (Vec<i32>, Vec<
             }
         }
         for o in others {
-            if seen[o as usize] {
+            if seen.mark(o) {
                 continue;
             }
-            seen[o as usize] = true;
             if world.bodies[o as usize].set_index == STATIC_SET {
                 statics.push(o);
             } else {
@@ -218,19 +268,153 @@ fn shape_at(world: &World, body_id: i32, place: usize) -> i32 {
     x
 }
 
+/// One body with its shapes, as an image holds it. Refused with what no image can hold (chains, sensors).
+pub fn save_body(world: &World, b: i32) -> Result<GroupBody, GroupError> {
+    let body = &world.bodies[b as usize];
+    if body.head_chain_id != NULL_INDEX {
+        return Err(GroupError::Unsupported { body: b });
+    }
+    let set = &world.solver_sets[body.set_index as usize];
+    let sim = set.body_sims[body.local_index as usize];
+    let state = (body.set_index == AWAKE_SET).then(|| set.body_states[body.local_index as usize]);
+    let mut shapes = Vec::new();
+    let mut s = body.head_shape_id;
+    while s != NULL_INDEX {
+        let shape = &world.shapes[s as usize];
+        if shape.sensor_index != NULL_INDEX {
+            return Err(GroupError::Unsupported { body: b });
+        }
+        let tree = &world.broad_phase.trees[crate::broad_phase::proxy_type(shape.proxy_key) as usize];
+        let id = crate::broad_phase::proxy_id(shape.proxy_key);
+        shapes.push(GroupShape {
+            shape: shape.clone(),
+            fat: world.fat_aabbs[s as usize],
+            tree_box: tree.aabb(id),
+            moved: tree.is_proxy_moved(id),
+            name: world.names.find_name_with_default(shape.name_id, "").to_string(),
+        });
+        s = shape.next_shape_id;
+    }
+    let name = world.names.find_name_with_default(body.name_id, "").to_string();
+    Ok(GroupBody { body: body.clone(), sim, state, shapes, name })
+}
+
+/// Saves the static body `b` with its shapes, for [`insert_static`]. What it touches is in no record of it: its contacts
+/// and joints are the other bodies' groups', and its counts of them and its lists are left out, so what it gives changes
+/// only with the body itself. A joint between two statics is in neither ([`static_joints`]).
+pub fn save_static(world: &World, b: i32) -> Result<GroupBody, GroupError> {
+    let is_static = world.bodies.get(b as usize).is_some_and(|body| body.id == b && body.set_index == STATIC_SET);
+    if !is_static {
+        return Err(GroupError::BadMember { body: b });
+    }
+    let mut out = save_body(world, b)?;
+    if out.shapes.iter().any(|s| matches!(s.shape.geometry, crate::shape::ShapeGeometry::Compound(_))) {
+        return Err(GroupError::Unsupported { body: b });
+    }
+    let body = &mut out.body;
+    (body.contact_count, body.joint_count) = (0, 0);
+    (body.head_contact_key, body.head_joint_key) = (NULL_INDEX, NULL_INDEX);
+    Ok(out)
+}
+
+/// How many joints join two static bodies: no image by groups and statics holds one.
+pub fn static_joints(world: &World) -> usize {
+    world.solver_sets[STATIC_SET as usize].joint_sims.len()
+}
+
+/// Makes a static body as [`save_static`] gave it. Its new Box3D id. No contact comes with it: a group that touches it is
+/// put in after it. A shape saved with the moved mark has it again, so its first pairs are still found.
+pub fn insert_static(world: &mut World, saved: &GroupBody) -> i32 {
+    let body_id = world.body_id_pool.alloc_id();
+    if body_id == world.bodies.len() as i32 {
+        world.bodies.push(Body::default());
+    }
+    let mut sim = saved.sim;
+    sim.body_id = body_id;
+    let set = &mut world.solver_sets[STATIC_SET as usize];
+    set.body_sims.push(sim);
+    let local_index = set.body_sims.len() as i32 - 1;
+    fill_body(world, body_id, saved, STATIC_SET, local_index);
+    insert_shapes(world, body_id, saved);
+    body_id
+}
+
+/// The body record of slot `body_id`, from a saved one, with no contact, shape, joint or island yet.
+fn fill_body(world: &mut World, body_id: i32, saved: &GroupBody, set_index: i32, local_index: i32) {
+    let generation = world.bodies[body_id as usize].generation.wrapping_add(1);
+    let name_id = world.names.add_name(&saved.name);
+    let mut body = saved.body.clone();
+    body.id = body_id;
+    body.generation = generation;
+    body.set_index = set_index;
+    body.local_index = local_index;
+    body.head_contact_key = NULL_INDEX;
+    body.contact_count = 0;
+    body.head_shape_id = NULL_INDEX;
+    body.shape_count = 0;
+    body.head_joint_key = NULL_INDEX;
+    body.joint_count = 0;
+    body.island_id = NULL_INDEX;
+    body.island_index = NULL_INDEX;
+    body.body_move_index = NULL_INDEX;
+    body.name_id = name_id;
+    world.bodies[body_id as usize] = body;
+}
+
+/// `saved`'s shapes, on the body `body_id`.
+fn insert_shapes(world: &mut World, body_id: i32, saved: &GroupBody) {
+    // From the last, each put at the head, so the list comes out in the saved order.
+    let proxy_type = saved.body.type_;
+    for gs in saved.shapes.iter().rev() {
+        let shape_id = world.shape_id_pool.alloc_id();
+        if shape_id == world.shapes.len() as i32 {
+            world.shapes.push(Shape::default());
+            world.fat_aabbs.push(gs.fat);
+        }
+        world.fat_aabbs[shape_id as usize] = gs.fat;
+        let head = world.bodies[body_id as usize].head_shape_id;
+        // A new generation, as Box3D's create gives one (bodies, contacts and joints here do too): an id of the
+        // slot's previous shape, held by an event of the last step, must not name this one.
+        let generation = world.shapes[shape_id as usize].generation.wrapping_add(1);
+        let mut shape = gs.shape.clone();
+        shape.id = shape_id;
+        shape.generation = generation;
+        shape.name_id = world.names.add_name(&gs.name);
+        shape.body_id = body_id;
+        shape.prev_shape_id = NULL_INDEX;
+        shape.next_shape_id = head;
+        let proxy = world.broad_phase.trees[proxy_type as usize].create_proxy_internal(
+            gs.tree_box,
+            shape.filter.category_bits,
+            shape_id as u64,
+            gs.moved,
+        );
+        shape.proxy_key = crate::broad_phase::proxy_key(proxy, proxy_type);
+        world.shapes[shape_id as usize] = shape;
+        if head != NULL_INDEX {
+            world.shapes[head as usize].prev_shape_id = shape_id;
+        }
+        let body = &mut world.bodies[body_id as usize];
+        body.head_shape_id = shape_id;
+        body.shape_count += 1;
+    }
+}
+
 /// Saves the group `members` (closed, as [`group_closure`] gives it), whose records may refer to `statics`.
 pub fn save_group(world: &World, members: &[i32], statics: &[i32]) -> Result<GroupImage, GroupError> {
-    let mut place = vec![usize::MAX; world.bodies.len()];
-    for (i, &b) in members.iter().enumerate() {
+    // Each member's place, by body id: looked up, so that a save costs its group and not the world.
+    let mut place: Vec<(i32, usize)> = members.iter().enumerate().map(|(i, &b)| (b, i)).collect();
+    place.sort_unstable();
+    let place_of = |b: i32| place.binary_search_by_key(&b, |&(m, _)| m).ok().map(|k| place[k].1);
+    for &b in members {
         let body = world.bodies.get(b as usize).filter(|body| body.id == b && body.set_index != STATIC_SET);
         if body.is_none() {
             return Err(GroupError::BadMember { body: b });
         }
-        place[b as usize] = i;
     }
     let refer = |b: i32| -> Result<GroupRef, GroupError> {
-        if place[b as usize] != usize::MAX {
-            Ok(GroupRef::Member(place[b as usize]))
+        if let Some(i) = place_of(b) {
+            Ok(GroupRef::Member(i))
         } else if world.bodies[b as usize].set_index == STATIC_SET {
             statics.iter().position(|&s| s == b).map(GroupRef::Static).ok_or(GroupError::UnlistedStatic { body: b })
         } else {
@@ -239,50 +423,36 @@ pub fn save_group(world: &World, members: &[i32], statics: &[i32]) -> Result<Gro
     };
     let mut image = GroupImage { step_index: world.step_index, ..GroupImage::default() };
     for &b in members {
-        let body = &world.bodies[b as usize];
-        if body.head_chain_id != NULL_INDEX {
-            return Err(GroupError::Unsupported { body: b });
-        }
-        let set = &world.solver_sets[body.set_index as usize];
-        let sim = set.body_sims[body.local_index as usize];
-        let state = (body.set_index == AWAKE_SET).then(|| set.body_states[body.local_index as usize]);
-        let mut shapes = Vec::new();
-        let mut s = body.head_shape_id;
-        while s != NULL_INDEX {
-            let shape = &world.shapes[s as usize];
-            if shape.sensor_index != NULL_INDEX {
-                return Err(GroupError::Unsupported { body: b });
-            }
-            let tree = &world.broad_phase.trees[crate::broad_phase::proxy_type(shape.proxy_key) as usize];
-            let id = crate::broad_phase::proxy_id(shape.proxy_key);
-            shapes.push(GroupShape {
-                shape: shape.clone(),
-                fat: world.fat_aabbs[s as usize],
-                tree_box: tree.aabb(id),
-                moved: tree.is_proxy_moved(id),
-                name: world.names.find_name_with_default(shape.name_id, "").to_string(),
-            });
-            s = shape.next_shape_id;
-        }
-        let name = world.names.find_name_with_default(body.name_id, "").to_string();
-        image.bodies.push(GroupBody { body: body.clone(), sim, state, shapes, name });
+        image.bodies.push(save_body(world, b)?);
     }
-    for c in world.contacts.iter().filter(|c| c.contact_id != NULL_INDEX) {
-        let (ba, bb) = (c.edges[0].body_id, c.edges[1].body_id);
-        if place[ba as usize] == usize::MAX && place[bb as usize] == usize::MAX {
-            continue;
+    // The contacts and joints on the members' own lists, in id order, as the world's tables hold them.
+    let (mut contacts, mut joints) = (Vec::new(), Vec::new());
+    for &b in members {
+        let mut key = world.bodies[b as usize].head_contact_key;
+        while key != NULL_INDEX {
+            contacts.push(key >> 1);
+            key = world.contacts[(key >> 1) as usize].edges[(key & 1) as usize].next_key;
         }
+        let mut key = world.bodies[b as usize].head_joint_key;
+        while key != NULL_INDEX {
+            joints.push(key >> 1);
+            key = world.joints[(key >> 1) as usize].edges[(key & 1) as usize].next_key;
+        }
+    }
+    for ids in [&mut contacts, &mut joints] {
+        ids.sort_unstable();
+        ids.dedup();
+    }
+    for c in contacts.iter().map(|&c| &world.contacts[c as usize]) {
+        let (ba, bb) = (c.edges[0].body_id, c.edges[1].body_id);
         image.contacts.push(GroupContact {
             contact: c.clone(),
             a: (refer(ba)?, shape_place(world, c.shape_id_a)),
             b: (refer(bb)?, shape_place(world, c.shape_id_b)),
         });
     }
-    for j in world.joints.iter().filter(|j| j.joint_id != NULL_INDEX) {
+    for j in joints.iter().map(|&j| &world.joints[j as usize]) {
         let (ba, bb) = (j.edges[0].body_id, j.edges[1].body_id);
-        if place[ba as usize] == usize::MAX && place[bb as usize] == usize::MAX {
-            continue;
-        }
         let sim = if j.set_index == AWAKE_SET {
             world.constraint_graph.colors[j.color_index as usize].joint_sims[j.local_index as usize]
         } else {
@@ -358,63 +528,12 @@ pub fn insert_group(world: &mut World, image: &GroupImage, statics: &[i32]) -> (
         }
         awake.body_states.push(state);
         let local_index = awake.body_sims.len() as i32 - 1;
-        let generation = world.bodies[body_id as usize].generation.wrapping_add(1);
-        let name_id = world.names.add_name(&gb.name);
-        let mut body = gb.body.clone();
-        body.id = body_id;
-        body.generation = generation;
-        body.set_index = AWAKE_SET;
-        body.local_index = local_index;
-        body.head_contact_key = NULL_INDEX;
-        body.contact_count = 0;
-        body.head_shape_id = NULL_INDEX;
-        body.shape_count = 0;
-        body.head_joint_key = NULL_INDEX;
-        body.joint_count = 0;
-        body.island_id = NULL_INDEX;
-        body.island_index = NULL_INDEX;
-        body.body_move_index = NULL_INDEX;
-        body.name_id = name_id;
-        world.bodies[body_id as usize] = body;
+        fill_body(world, body_id, gb, AWAKE_SET, local_index);
         crate::body::create_island_for_body(world, AWAKE_SET, body_id);
         if (sim.flags & crate::body::body_flags::SWEPT) != 0 {
             crate::solver::swept::list_swept_body(world, body_id, true);
         }
-        // Shapes from the last, each put at the head, so the list comes out in the saved order.
-        let proxy_type = gb.body.type_;
-        for gs in gb.shapes.iter().rev() {
-            let shape_id = world.shape_id_pool.alloc_id();
-            if shape_id == world.shapes.len() as i32 {
-                world.shapes.push(Shape::default());
-                world.fat_aabbs.push(gs.fat);
-            }
-            world.fat_aabbs[shape_id as usize] = gs.fat;
-            let head = world.bodies[body_id as usize].head_shape_id;
-            // A new generation, as Box3D's create gives one (bodies, contacts and joints here do too): an id of the
-            // slot's previous shape, held by an event of the last step, must not name this one.
-            let generation = world.shapes[shape_id as usize].generation.wrapping_add(1);
-            let mut shape = gs.shape.clone();
-            shape.id = shape_id;
-            shape.generation = generation;
-            shape.name_id = world.names.add_name(&gs.name);
-            shape.body_id = body_id;
-            shape.prev_shape_id = NULL_INDEX;
-            shape.next_shape_id = head;
-            let proxy = world.broad_phase.trees[proxy_type as usize].create_proxy_internal(
-                gs.tree_box,
-                shape.filter.category_bits,
-                shape_id as u64,
-                gs.moved,
-            );
-            shape.proxy_key = crate::broad_phase::proxy_key(proxy, proxy_type);
-            world.shapes[shape_id as usize] = shape;
-            if head != NULL_INDEX {
-                world.shapes[head as usize].prev_shape_id = shape_id;
-            }
-            let body = &mut world.bodies[body_id as usize];
-            body.head_shape_id = shape_id;
-            body.shape_count += 1;
-        }
+        insert_shapes(world, body_id, gb);
         ids.push(body_id);
     }
     let resolve = |r: GroupRef| match r {

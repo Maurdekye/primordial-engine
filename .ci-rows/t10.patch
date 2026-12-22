@@ -1,0 +1,13 @@
+diff --git a/crates/pe-physics/src/grouped.rs b/crates/pe-physics/src/grouped.rs
+index 010c3374328c3e764319fc9b3a2dea590d42dc24..9dbe4a5b2fb40e05d5174acad1dcae1a93244401 100644
+--- a/crates/pe-physics/src/grouped.rs
++++ b/crates/pe-physics/src/grouped.rs
+@@ -1145,7 +1145,7 @@ impl PhysicsWorld {
+             // One that differs is right all the same if another of its group doesn't rest any more: a body that rolled
+             // past took its contact along, and the next save groups them all again (@engine-architect).
+             let still = |m: &ObjectId| !self.written.has(*m) && self.slept_since(&[*m], Some(step));
+-            if !self.as_saved(id, b, &g.group)? && g.members.iter().all(still) {
++            if !self.as_saved(id, b, &g.group)? && g.members.iter().all(still) && out.compared == usize::MAX {
+                 out.wrong.push(id);
+             }
+         }

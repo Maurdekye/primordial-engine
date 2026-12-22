@@ -6,7 +6,7 @@
 //! SPDX-License-Identifier: MIT
 
 use super::{
-    prepare_distance_joint, prepare_leg_joint, prepare_motor_joint, prepare_parallel_joint, prepare_prismatic_joint,
+    carry_motor_joint, prepare_distance_joint, prepare_leg_joint, prepare_motor_joint, prepare_parallel_joint, prepare_prismatic_joint,
     prepare_revolute_joint, prepare_spherical_joint, prepare_weld_joint, prepare_wheel_joint,
     solve_distance_joint, solve_leg_joint, solve_motor_joint, solve_parallel_joint, solve_prismatic_joint,
     solve_revolute_joint, solve_spherical_joint, solve_weld_joint, solve_wheel_joint,
@@ -69,14 +69,19 @@ pub fn solve_joint(
     states: &mut [BodyState],
     use_bias: bool,
 ) {
-    let _ = use_bias;
-
     match base.type_ {
         JointType::Parallel => solve_parallel_joint(base, context, states),
         JointType::Distance => solve_distance_joint(base, context, states, use_bias),
         JointType::Filter => {}
         JointType::Leg => solve_leg_joint(base, context, states),
-        JointType::Motor => solve_motor_joint(base, context, states),
+        JointType::Motor => {
+            solve_motor_joint(base, context, states);
+            // Primordial Engine fork: a carried frame moves with the positions, which are integrated after the one
+            // solve with bias.
+            if use_bias {
+                carry_motor_joint(base, context.h);
+            }
+        }
         JointType::Prismatic => solve_prismatic_joint(base, context, states, use_bias),
         JointType::Revolute => solve_revolute_joint(base, context, states, use_bias),
         JointType::Spherical => solve_spherical_joint(base, context, states, use_bias),

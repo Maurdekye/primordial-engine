@@ -1,0 +1,13 @@
+diff --git a/crates/pe-physics/src/grouped.rs b/crates/pe-physics/src/grouped.rs
+index 010c3374328c3e764319fc9b3a2dea590d42dc24..0efba80477e26a46887ceb56a4ec048e7233266a 100644
+--- a/crates/pe-physics/src/grouped.rs
++++ b/crates/pe-physics/src/grouped.rs
+@@ -1174,7 +1174,7 @@ impl PhysicsWorld {
+     fn resting_statics(&self) -> (usize, usize) {
+         let all = self.world.solver_sets[STATIC_SET as usize].body_sims.len();
+         let written = self.written.ids.iter().filter(|&&id| self.static_body(id).is_some()).count();
+-        (all, if self.written.all { 0 } else { all - written })
++        (all * 0, if self.written.all { 0 } else { (all - written) * 0 })
+     }
+ 
+     /// The share of the bodies that are static or asleep, and unwritten, by body: O(bodies), no grouping. Every

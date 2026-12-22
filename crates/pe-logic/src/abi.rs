@@ -32,6 +32,9 @@ pub const IMPORTS: &[Sig] = &[
     // call(slot, object_id_ptr, args, args_len, results, results_len) -> a `pe_sdk::layout::call` status: runs the
     // system's declared call `slot` on the object (3.8). The results are written only when it is 0.
     Sig { name: "call", params: &[I32, I32, I32, I32, I32, I32], results: &[I32] },
+    // room() -> how many more objects the script could make when this system call began (4.4); 0 for a system that
+    // doesn't declare `creates`.
+    Sig { name: "room", params: &[], results: &[I32] },
     // log(ptr, len): a diagnostic line for the author's tools; never affects state.
     Sig { name: "log", params: &[I32, I32], results: &[] },
     // The local draw imports (7.5): a module with any of them is a local script ([`LOCAL_IMPORTS`]).

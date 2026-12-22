@@ -25,6 +25,7 @@ use box3d_rust::body::{
 };
 use box3d_rust::core::NULL_INDEX;
 use box3d_rust::events::ContactData;
+use box3d_rust::id::BodyId;
 use box3d_rust::math_functions::Vec3;
 use box3d_rust::types::BodyType;
 use box3d_rust::world::World;
@@ -108,6 +109,16 @@ fn covers(world: &World, own: usize, own_id: ObjectId, other: usize, other_id: O
     is_static(other) || other_id > own_id
 }
 
+thread_local! {
+    static HASHED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many body digests this thread has taken: for the tests of who pays for how many.
+#[doc(hidden)]
+pub fn digests_taken() -> u64 {
+    HASHED.get()
+}
+
 /// Two bodies, as [`PhysicsWorld::digest_coverage`] names a touching pair.
 type Pair = (ObjectId, ObjectId);
 
@@ -124,17 +135,26 @@ impl PhysicsWorld {
     ///
     /// Refused while poisoned or stepping.
     pub fn body_digests(&self) -> Result<Vec<(ObjectId, BodyDigest)>, PhysicsError> {
+        self.digests(self.bodies.iter().map(|(&id, &body)| (id, body)))
+    }
+
+    /// [`Self::body_digests`] of `ids` alone, in their order: the same digests, at the cost of those bodies. An id with
+    /// no body here is left out.
+    pub fn body_digests_of(
+        &self,
+        ids: impl IntoIterator<Item = ObjectId>,
+    ) -> Result<Vec<(ObjectId, BodyDigest)>, PhysicsError> {
+        self.digests(ids.into_iter().filter_map(|id| Some((id, *self.bodies.get(&id)?))))
+    }
+
+    fn digests(
+        &self,
+        of: impl Iterator<Item = (ObjectId, BodyId)>,
+    ) -> Result<Vec<(ObjectId, BodyDigest)>, PhysicsError> {
         self.usable()?;
         let world = &self.world;
-        // Box3D body index to object id. Bodies that are not bound (the grab anchor) have none.
-        let mut owner: Vec<Option<ObjectId>> = vec![None; world.bodies.len()];
-        for (&id, body) in &self.bodies {
-            if let Some(slot) = owner.get_mut((body.index1 - 1) as usize) {
-                *slot = Some(id);
-            }
-        }
-        let mut out = Vec::with_capacity(self.bodies.len());
-        for (&id, &body) in &self.bodies {
+        let mut out = Vec::with_capacity(of.size_hint().0);
+        for (id, body) in of {
             let index = (body.index1 - 1) as usize;
             let mut w = Writer(pe_core::commit::Hasher::new(BODY_DIGEST_CONTEXT));
             w.id(id);
@@ -156,7 +176,8 @@ impl PhysicsWorld {
                 let shape_b = (cd.shape_id_b.index1 - 1) as usize;
                 let is_a = world.shapes[shape_a].body_id as usize == index;
                 let (own, other) = if is_a { (shape_a, shape_b) } else { (shape_b, shape_a) };
-                let Some(other_id) = owner.get(world.shapes[other].body_id as usize).copied().flatten() else {
+                // Bodies that are not bound (the grab anchor) have none.
+                let Some(&other_id) = self.objects.get(&(world.shapes[other].body_id + 1)) else {
                     continue;
                 };
                 if !covers(world, index, id, world.shapes[other].body_id as usize, other_id) {
@@ -194,6 +215,7 @@ impl PhysicsWorld {
             }
             out.push((id, BodyDigest(w.0.finish().0)));
         }
+        HASHED.set(HASHED.get() + out.len() as u64);
         Ok(out)
     }
 

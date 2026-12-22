@@ -1,0 +1,15 @@
+diff --git a/crates/pe-physics/src/grouped.rs b/crates/pe-physics/src/grouped.rs
+index 010c3374328c3e764319fc9b3a2dea590d42dc24..d938190852ab11c3402ea7ab0d6f3bc358432ea6 100644
+--- a/crates/pe-physics/src/grouped.rs
++++ b/crates/pe-physics/src/grouped.rs
+@@ -477,7 +477,9 @@ impl PhysicsWorld {
+         let save = |b: i32| -> Result<Arc<SavedStatic>, PhysicsError> {
+             let body =
+                 save_static(&self.world, b).map_err(|_| PhysicsError::InvalidValue("a static can't be saved"))?;
+-            let marked = body.shapes.iter().any(|s| s.moved);
++            let mut body = body;
++            body.shapes.iter_mut().for_each(|s| s.moved = false);
++            let marked = false;
+             Ok(Arc::new(SavedStatic { marked, records: OnceLock::new(), body }))
+         };
+         let Some(was) = self.marks_ref.statics.as_ref().filter(|_| !written.all) else {

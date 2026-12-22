@@ -52,6 +52,17 @@ impl World {
         let mut total_island_count = 0;
 
         // Validate all solver sets
+        // Primordial Engine fork: the order of the sleep stamps holds every sleeping set, and no other.
+        debug_assert!(
+            (self.solver_sets.iter().enumerate().skip(crate::solver_set::FIRST_SLEEPING_SET as usize))
+                .filter(|(_, s)| s.set_index != crate::core::NULL_INDEX)
+                .all(|(i, s)| self.sleep_order.contains(&(s.slept_at, i as i32)))
+                && self.sleep_order.iter().all(|&(at, i)| {
+                    let s = &self.solver_sets[i as usize];
+                    s.set_index == i && s.slept_at == at
+                })
+        );
+
         for (set_index, set) in self.solver_sets.iter().enumerate() {
             if set.set_index != NULL_INDEX {
                 active_set_count += 1;

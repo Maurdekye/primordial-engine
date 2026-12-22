@@ -1,0 +1,294 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "899276fb6a4178598bbeda5731b6b00baa47d716",
+   "args": [
+    "test",
+    "-p",
+    "pe-physics",
+    "--test",
+    "shared_groups",
+    "walls_come"
+   ],
+   "fails": [
+    "walls_come_and_go_under_rollbacks"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "6693e808675371141539f87446ad44e04d1fb60e",
+   "args": [
+    "test",
+    "-p",
+    "pe-physics",
+    "--test",
+    "shared_groups",
+    "walls_come"
+   ],
+   "fails": [
+    "walls_come_and_go_under_rollbacks"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "0109c5353b6c8df4ea5c2053d0b360c40155bf6a",
+   "args": [
+    "test",
+    "-p",
+    "pe-physics",
+    "--test",
+    "grouped",
+    "since_a_static_was_added"
+   ],
+   "fails": [
+    "a_keyframe_before_any_step_since_a_static_was_added_has_its_mark"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "6facfc3d9bde6751a3b08c4baed7ef6c4dbfaa6e",
+   "args": [
+    "test",
+    "-p",
+    "pe-physics",
+    "--test",
+    "shared_groups",
+    "a_sleep_left_out"
+   ],
+   "fails": [
+    "a_sleep_left_out_of_a_replay_is_still_found"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "00a710734761fe60a464b0eaa85925b05b54d042",
+   "args": [
+    "test",
+    "-p",
+    "pe-physics",
+    "--test",
+    "shared_groups",
+    "what_didnt_change"
+   ],
+   "fails": [
+    "what_didnt_change_is_shared"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 6",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "ea75bbf82d4c600c68eb207c9165cbf7c88c8d22",
+   "args": [
+    "test",
+    "-p",
+    "pe-physics",
+    "--test",
+    "restore_changed",
+    "rollbacks_that"
+   ],
+   "fails": [
+    "rollbacks_that_leave_resting_groups_alone_give_the_same_worlds"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "red 7",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "81e72437cb9108da8507ca9f7bb9979cb630b1d3",
+   "args": [
+    "test",
+    "-p",
+    "pe-physics",
+    "--release",
+    "--test",
+    "shared_groups",
+    "a_cube_turned_fixed"
+   ],
+   "fails": [
+    "a_cube_turned_fixed_and_back_is_saved_once"
+   ],
+   "patch": "t7.patch"
+  },
+  {
+   "name": "red 8",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "afa7b9996b9f560f76a22b28c00ff3af846f0ecd",
+   "args": [
+    "test",
+    "-p",
+    "pe-physics",
+    "--test",
+    "shared_groups",
+    "a_ball_that_rolled"
+   ],
+   "fails": [
+    "a_ball_that_rolled_past_is_no_fault"
+   ],
+   "patch": "t8.patch"
+  },
+  {
+   "name": "red 9",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "86bbd9c59c2072fd6672b0db63aef9001bf971f7",
+   "args": [
+    "test",
+    "-p",
+    "pe-physics",
+    "--release",
+    "--test",
+    "shared_groups",
+    "awake_bodies"
+   ],
+   "fails": [
+    "awake_bodies_dont_make_a_state_copy_the_walls"
+   ],
+   "patch": "t9.patch"
+  },
+  {
+   "name": "red 10",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "67f62408eb03d9298309bd64849e88a7e74f9992",
+   "args": [
+    "test",
+    "-p",
+    "pe-physics",
+    "--release",
+    "--lib",
+    "rolling"
+   ],
+   "fails": [
+    "the_rolling_check_finds_a_write_that_marked_nothing"
+   ],
+   "patch": "t10.patch"
+  },
+  {
+   "name": "red 11",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "723161a3924d0e0fa4785792db8bd5d6f2866493",
+   "args": [
+    "test",
+    "-p",
+    "box3d-rust",
+    "--lib",
+    "canonical_a_destroyed_wall"
+   ],
+   "fails": [
+    "canonical_a_destroyed_wall_s_contacts_are_gone_before_what_it_touched_wakes"
+   ],
+   "patch": "t11.patch"
+  },
+  {
+   "name": "red 12",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "723161a3924d0e0fa4785792db8bd5d6f2866493",
+   "args": [
+    "test",
+    "-p",
+    "pe-physics",
+    "--release",
+    "--test",
+    "walls_random"
+   ],
+   "fails": [
+    "walls_at_random_with_states_by_group",
+    "walls_at_random_with_the_games_states"
+   ],
+   "patch": "t11.patch"
+  },
+  {
+   "name": "pass 1 tip",
+   "kind": "pass",
+   "platform": "windows-x64",
+   "tree": "13b7ba704de5588f80d7200e23afc26701ec44f0",
+   "args": [
+    "test",
+    "-p",
+    "pe-physics",
+    "--release",
+    "--lib",
+    "--test",
+    "shared_groups",
+    "--test",
+    "walls_random",
+    "--test",
+    "grouped",
+    "--test",
+    "restore_changed"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2 tip",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "13b7ba704de5588f80d7200e23afc26701ec44f0",
+   "args": [
+    "test",
+    "-p",
+    "pe-physics",
+    "--release",
+    "--lib",
+    "--test",
+    "shared_groups",
+    "--test",
+    "walls_random",
+    "--test",
+    "grouped",
+    "--test",
+    "restore_changed"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 3 tip",
+   "kind": "pass",
+   "platform": "windows-x64",
+   "tree": "13b7ba704de5588f80d7200e23afc26701ec44f0",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "-p",
+    "pe-diverge"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 4 tip",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "13b7ba704de5588f80d7200e23afc26701ec44f0",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "-p",
+    "pe-diverge"
+   ],
+   "patch": null
+  }
+ ]
+}

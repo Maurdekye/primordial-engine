@@ -255,8 +255,8 @@ impl Diverge {
     /// (The full review's recovery finding 3) pe-app runs the tick, which may decide on the view read last tick, before
     /// it hands over this tick's pairs. So an automatic take decided this tick is checked against the new view here,
     /// before the driver drains it: one whose reason is gone is dropped and the episode decides again next tick. One the
-    /// driver already holds is marked stale ([`Diverge::take_wanted`]): pe-app drops it while it waits for its bound
-    /// ([`Diverge::withdraw_take`]); a fetch already asking runs on, as when the episode ends.
+    /// driver already holds is marked stale ([`Diverge::take_wanted`]): pe-app drops it ([`Diverge::withdraw_take`])
+    /// unless it has accepted an image.
     fn recheck_take(&mut self) {
         let Some(ep) = self.episode.as_ref() else { return };
         let Step::Taking { .. } = ep.step else { return };
@@ -389,6 +389,7 @@ impl Diverge {
                              signatures go out",
                             at.0, from.0
                         ));
+                        self.drop_asks_above(from);
                     }
                     Some(r) => {
                         ep.step = Step::Decide;
@@ -754,13 +755,13 @@ impl Diverge {
     }
 
     /// A world is being taken and its reason still holds on the newest pairs (recovery finding 3): an automatic take
-    /// whose group changed, or whose late action turned out applied, is no longer wanted. pe-app's take that waits for
-    /// its bound goes only while this is true.
+    /// whose group changed, or whose late action turned out applied, is no longer wanted. pe-app's take goes on only
+    /// while this is true, until an image is accepted.
     pub fn take_wanted(&self) -> bool {
         self.taking() && self.episode.as_ref().is_some_and(|ep| !ep.stale_take)
     }
 
-    /// pe-app dropped a take that waited for its bound because it's no longer wanted ([`Diverge::take_wanted`]): the
+    /// pe-app dropped a take with no image accepted yet because it's no longer wanted ([`Diverge::take_wanted`]): the
     /// episode decides again on the next tick, with no failed take counted. Returns whether it applied.
     pub fn withdraw_take(&mut self, now: HostTime) -> bool {
         let _ = now;
@@ -774,7 +775,7 @@ impl Diverge {
         ep.took_from.clear();
         let at = ep.since.0;
         self.counters.takes_withdrawn += 1;
-        self.notes.push(format!("desync at frame {at}: the world waiting to be taken is no longer wanted"));
+        self.notes.push(format!("desync at frame {at}: the world to be taken is no longer wanted"));
         true
     }
 

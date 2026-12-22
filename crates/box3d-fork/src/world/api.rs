@@ -771,6 +771,22 @@ pub fn world_set_worker_count(world: &mut World, count: i32) {
         .map(std::sync::Arc::new);
 }
 
+/// Primordial Engine fork: `world` takes over `from`'s workers, and `from` goes on with one, itself. No thread is started,
+/// and none ended but `world`'s own old ones. Results are the same for every count ([`world_set_worker_count`]).
+pub fn world_take_workers(world: &mut World, from: &mut World) {
+    debug_assert!(!world.locked && !from.locked);
+    if world.locked || from.locked {
+        return;
+    }
+    let (count, pool) = (from.worker_count, from.worker_pool.take());
+    for (w, count, pool) in [(world, count, pool), (from, 1, None)] {
+        w.worker_count = count;
+        w.task_contexts = vec![TaskContext::default(); count as usize];
+        w.sensor_task_contexts = vec![SensorTaskContext::default(); count as usize];
+        w.worker_pool = pool;
+    }
+}
+
 /// Get the stored worker count. (b3World_GetWorkerCount)
 pub fn world_get_worker_count(world: &World) -> i32 {
     debug_assert!(!world.locked);
