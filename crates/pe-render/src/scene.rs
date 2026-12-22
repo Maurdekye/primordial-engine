@@ -22,9 +22,10 @@ use glam::{DMat3, DQuat, DVec3, Mat4, Vec3, Vec4};
 use pe_seams::idmap::IdMap;
 use pe_seams::{Appearance, FrameView, ObjectId, Pos, Shape, ViewFlags, ViewObject};
 
-use crate::camera::Camera;
+use crate::camera::{Camera, ViewVolume};
 use crate::display::{DisplayFrame, DrawnObject};
 use crate::gpu::GpuContext;
+use crate::instances::{Draw, Fitted, Instance, InstanceGpu, LIST_LAYOUT, Picked, Resting, ShadowBox};
 use crate::kept::KeptObject;
 use crate::light_grid::{MASK_WORDS, MASKS};
 use crate::light_limit::{LightMemory, Limits};
@@ -392,6 +393,15 @@ impl Default for RenderSettings {
 pub struct FrameStats {
     pub views: u32,
     pub instances: u32,
+    /// Those of them from the kept world, the regions of the world looked into for them, and how many of its records
+    /// were written: none while it rests.
+    pub kept: u32,
+    pub regions: u32,
+    pub kept_written: u32,
+    /// Kept objects the renderer held otherwise than they are, found by its rolling check: each is a bug.
+    pub kept_wrong: u32,
+    /// It found some a second time, so every picture lists all of them anew.
+    pub kept_off: bool,
     /// Skinned avatars drawn (render.md 8.5): one instanced draw for all of them.
     pub avatars: u32,
     pub draws: u32,
@@ -550,15 +560,6 @@ struct Vertex {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable, Debug, PartialEq)]
-struct Instance {
-    model: [[f32; 4]; 4],
-    color: [f32; 4],
-    emissive_rough: [f32; 4],
-    params: [f32; 4],
-}
-
-#[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Globals {
     /// Per view: multiview's two eyes, or `[0]` alone in single-view (scene.wgsl).
@@ -581,7 +582,7 @@ struct Globals {
 const _: () = assert!(std::mem::size_of::<Globals>() as u64 <= SLOT);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum MeshKey {
+pub(crate) enum MeshKey {
     Sphere,
     Box,
     /// The unit square in the XY plane that a face is drawn on (faces.rs).
@@ -595,11 +596,47 @@ enum MeshKey {
 /// How long a mesh blob's upload is kept after it was last drawn, counted in the renderer's prepares (every drawn
 /// frame, eye pass and capture): about 10 s of frames at 90 Hz, less while captures are drawn too.
 const MESH_KEEP_FRAMES: u64 = 900;
+/// How many of the uploaded mesh files each frame looks at, to forget the unused.
+const MESHES_LOOKED_AT: usize = 16;
+
+/// When each uploaded mesh file was last drawn, by frame.
+#[derive(Default)]
+struct MeshUse {
+    at: BTreeMap<MeshKey, u64>,
+    /// The one looked at last.
+    last: Option<MeshKey>,
+}
+
+impl MeshUse {
+    /// Look at the next few, going round, so a frame costs the same however many files the world has. Returns, and
+    /// forgets, those not drawn for [`MESH_KEEP_FRAMES`]. `drawn`: whether the kept world draws it, in view or not. One
+    /// it stops drawing is kept for that long from when it was last looked at, so for less if there are thousands.
+    fn unused(&mut self, now: u64, drawn: impl Fn(&MeshKey) -> bool) -> Vec<MeshKey> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let mut stale = Vec::new();
+        for _ in 0..self.at.len().min(MESHES_LOOKED_AT) {
+            let after = self.last.map_or(Unbounded, Excluded);
+            let next = self.at.range((after, Unbounded)).next().or_else(|| self.at.iter().next());
+            let Some((&key, &at)) = next else { break };
+            self.last = Some(key);
+            if drawn(&key) {
+                self.at.insert(key, now);
+            } else if now - at > MESH_KEEP_FRAMES {
+                self.at.remove(&key);
+                stale.push(key);
+            }
+        }
+        stale
+    }
+}
 
 struct Mesh {
     vb: wgpu::Buffer,
     ib: wgpu::Buffer,
     n: u32,
+    /// How far its vertices reach from its middle, along each axis and at all.
+    extent: Vec3,
+    reach: f32,
 }
 
 struct Pipelines {
@@ -683,7 +720,6 @@ pub struct Renderer {
     module_mv: Option<wgpu::ShaderModule>,
     depth_copy_module: Option<wgpu::ShaderModule>,
     depth_copy: BTreeMap<(u32, bool), wgpu::RenderPipeline>,
-    globals_bgl: wgpu::BindGroupLayout,
     main_layout: wgpu::PipelineLayout,
     shadow_pipeline: wgpu::RenderPipeline,
     pipelines: BTreeMap<(u32, u32, bool), Pipelines>,
@@ -693,14 +729,14 @@ pub struct Renderer {
     /// Mesh blobs that can't be read, and why: drawn as stand-ins, never read again.
     bad_meshes: BTreeMap<pe_seams::BlobRef, crate::mesh::MeshError>,
     /// The frame each mesh blob's upload was last drawn in, by frame count.
-    mesh_used: BTreeMap<MeshKey, u64>,
+    mesh_used: MeshUse,
     frames: u64,
     globals: wgpu::Buffer,
     globals_slots: u64,
-    globals_bg: wgpu::BindGroup,
     lighting: Lighting,
-    instances: wgpu::Buffer,
-    instance_cap: u64,
+    instances: InstanceGpu,
+    /// The kept world, as far as this renderer has followed it.
+    resting: Resting,
     targets: Vec<Targets>,
     timer: Option<GpuTimer>,
     overlay: OverlayGpu,
@@ -850,28 +886,18 @@ impl Renderer {
             label: Some("pe-render scene"),
             source: wgpu::ShaderSource::Wgsl(shader_source(false).into()),
         });
-        let globals_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("globals"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: true,
-                    min_binding_size: wgpu::BufferSize::new(std::mem::size_of::<Globals>() as u64),
-                },
-                count: None,
-            }],
-        });
+        let view_size = wgpu::BufferSize::new(std::mem::size_of::<Globals>() as u64).expect("not empty");
+        let instances = InstanceGpu::new(device, view_size);
+        let globals_bgl = &instances.bgl;
         let lighting = Lighting::new(device, settings.shadow_size.max(1));
         let main_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("scene"),
-            bind_group_layouts: &[Some(&globals_bgl), Some(&lighting.bgl)],
+            bind_group_layouts: &[Some(globals_bgl), Some(&lighting.bgl)],
             immediate_size: 0,
         });
         let shadow_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("shadow"),
-            bind_group_layouts: &[Some(&globals_bgl)],
+            bind_group_layouts: &[Some(globals_bgl)],
             immediate_size: 0,
         });
         let shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -898,19 +924,16 @@ impl Renderer {
         });
         let skin = crate::skin::SkinGpu::new(
             device,
-            &globals_bgl,
+            globals_bgl,
             &lighting.bgl,
             crate::avatar::AvatarAsset::fox(),
             SHADOW_FORMAT,
         );
         drop(compiling);
-        let overlay = OverlayGpu::new(device, &globals_bgl, &lighting.bgl);
-        let faces = crate::faces::FaceGpu::new(device, &globals_bgl, &lighting.bgl);
+        let overlay = OverlayGpu::new(device, globals_bgl, &lighting.bgl);
+        let faces = crate::faces::FaceGpu::new(device, globals_bgl, &lighting.bgl);
         let globals_slots = 4;
         let globals = Self::globals_buffer(device, globals_slots);
-        let globals_bg = Self::globals_bind_group(device, &globals_bgl, &globals);
-        let instance_cap = 1024;
-        let instances = Self::instance_buffer(device, instance_cap);
         let mut meshes = BTreeMap::new();
         meshes.insert(MeshKey::Sphere, upload(device, sphere_mesh(32, 16)));
         meshes.insert(MeshKey::Box, upload(device, box_mesh()));
@@ -927,21 +950,19 @@ impl Renderer {
             module_mv: None,
             depth_copy_module: None,
             depth_copy: BTreeMap::new(),
-            globals_bgl,
             main_layout,
             shadow_pipeline,
             pipelines: BTreeMap::new(),
             meshes,
             mesh_source: None,
             bad_meshes: BTreeMap::new(),
-            mesh_used: BTreeMap::new(),
+            mesh_used: MeshUse::default(),
             frames: 0,
             globals,
             globals_slots,
-            globals_bg,
             lighting,
             instances,
-            instance_cap,
+            resting: Resting::default(),
             targets: Vec::new(),
             timer: None,
             overlay,
@@ -980,30 +1001,6 @@ impl Renderer {
             label: Some("globals"),
             size: slots * SLOT,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        })
-    }
-
-    fn globals_bind_group(device: &wgpu::Device, bgl: &wgpu::BindGroupLayout, buf: &wgpu::Buffer) -> wgpu::BindGroup {
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("globals"),
-            layout: bgl,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                    buffer: buf,
-                    offset: 0,
-                    size: wgpu::BufferSize::new(std::mem::size_of::<Globals>() as u64),
-                }),
-            }],
-        })
-    }
-
-    fn instance_buffer(device: &wgpu::Device, cap: u64) -> wgpu::Buffer {
-        device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("instances"),
-            size: cap * std::mem::size_of::<Instance>() as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         })
     }
@@ -1155,7 +1152,7 @@ impl Renderer {
             Shape::Mesh(blob) => {
                 let key = MeshKey::Blob(blob, crate::mesh::mirrors(scale));
                 if self.blob_mesh(key) {
-                    self.mesh_used.insert(key, self.frames);
+                    self.mesh_used.at.insert(key, self.frames);
                     return (key, scale);
                 }
                 // The blob's bounding stand-in: a box inscribed in its bounding sphere. `radius` has the world scale
@@ -1188,15 +1185,38 @@ impl Renderer {
         }
     }
 
-    /// Free mesh blob uploads not drawn for [`MESH_KEEP_FRAMES`] frames.
+    /// Free mesh blob uploads not drawn for [`MESH_KEEP_FRAMES`] frames, a few looked at in each.
     fn forget_unused_meshes(&mut self) {
-        let now = self.frames;
-        let stale: Vec<MeshKey> =
-            self.mesh_used.iter().filter(|(_, at)| now - **at > MESH_KEEP_FRAMES).map(|(k, _)| *k).collect();
-        for k in stale {
-            self.mesh_used.remove(&k);
+        for k in self.mesh_used.unused(self.frames, |k| self.resting.draws(k)) {
             self.meshes.remove(&k);
         }
+    }
+
+    fn fitted(&mut self, it: &DrawItem) -> Fitted {
+        let (mesh, size) = self.mesh_for(&it.shape, it.radius, it.scale);
+        let m = &self.meshes[&mesh];
+        let s = Vec3::from(size).abs().as_dvec3();
+        // The box round it or the sphere, whichever is smaller.
+        let reach = (m.extent.as_dvec3() * s).length().min(f64::from(m.reach) * s.max_element());
+        let missing = match (it.shape, mesh) {
+            (Shape::Mesh(blob), MeshKey::Box) if !self.bad_meshes.contains_key(&blob) => Some(blob),
+            _ => None,
+        };
+        Fitted { mesh, size, reach, missing }
+    }
+
+    /// Bring the kept world on the card up to `kept`, and its stand-ins up to the mesh files that have come. Returns how
+    /// many objects the rolling check found wrong, and whether nothing is kept any more because of it.
+    fn follow(&mut self, kept: &IdMap<KeptObject>) -> (u32, bool) {
+        let mut resting = std::mem::take(&mut self.resting);
+        resting.follow(kept, &mut |it| self.fitted(it));
+        let source = self.mesh_source.clone();
+        let has = |blob: &pe_seams::BlobRef| source.as_ref().is_some_and(|s| s.mesh(blob).is_some());
+        resting.arrivals(has, &mut |it| self.fitted(it));
+        let wrong = resting.look_round(&mut |it| self.fitted(it));
+        let off = resting.off();
+        self.resting = resting;
+        (wrong, off)
     }
 
     fn target_for(&mut self, i: usize, size: [u32; 2], format: wgpu::TextureFormat, samples: u32, want: TargetUse) {
@@ -1292,7 +1312,12 @@ impl Renderer {
         let mut stats = FrameStats { views: views.len() as u32, ..Default::default() };
         let Some(first) = views.first() else { return stats };
         let samples = self.settings.msaa.max(1);
-        let p = self.prepare(scene, first.camera.pose.pos, &mut stats);
+        // A capture's scene lists the whole world itself, and says nothing of what the pictures in between keep.
+        if timed || !scene.kept.is_empty() {
+            (stats.kept_wrong, stats.kept_off) = self.follow(&scene.kept);
+        }
+        let cameras: Vec<Camera> = views.iter().map(|v| v.camera).collect();
+        let p = self.prepare(scene, first.camera.pose.pos, &cameras, &mut stats);
         stats.harvest_ms = harvested.as_secs_f64() * 1e3;
         stats.prepare_ms = (t0.elapsed() - harvested).as_secs_f64() * 1e3;
 
@@ -1363,7 +1388,8 @@ impl Renderer {
         let size = [target.color.width(), target.color.height()];
         let extent = [target.extent[0].clamp(1, size[0]), target.extent[1].clamp(1, size[1])];
         let multiview = self.multiview_available(samples);
-        let p = self.prepare(scene, eyes[0].pose.pos, &mut stats);
+        (stats.kept_wrong, stats.kept_off) = self.follow(&scene.kept);
+        let p = self.prepare(scene, eyes[0].pose.pos, &eyes, &mut stats);
         stats.harvest_ms = harvested.as_secs_f64() * 1e3;
         stats.prepare_ms = (t0.elapsed() - harvested).as_secs_f64() * 1e3;
 
@@ -1464,10 +1490,43 @@ impl Renderer {
     }
 
     /// Instances, lights and the key light's shadow box for one frame, with the instances uploaded.
-    fn prepare(&mut self, scene: &Scene, anchor: Pos, stats: &mut FrameStats) -> Prepared {
-        // Until the kept objects have a buffer of their own (@ballpit-viz), they are drawn with the rest.
-        let flat = (!scene.kept.is_empty()).then(|| scene.flat());
-        let scene = flat.as_ref().unwrap_or(scene);
+    fn prepare(&mut self, scene: &Scene, anchor: Pos, cameras: &[Camera], stats: &mut FrameStats) -> Prepared {
+        // The first directional light is the key; each view picks from the rest (lights.rs).
+        let env = scene.environment;
+        // A scene that keeps nothing (a capture's) is drawn without what the last one kept.
+        let keeps = !scene.kept.is_empty();
+        let volumes: Vec<ViewVolume> = cameras.iter().map(Camera::volume).collect();
+        let mut reaching = scene.lights.clone();
+        if keeps {
+            reaching.extend(self.resting.lights_for(&volumes));
+            // In the view's order, by id. Stable: those without one keep theirs.
+            reaching.sort_by_key(|l| l.id);
+        }
+        let lights = FrameLights::new(&reaching, anchor);
+        let (key_dir, key_color) = lights
+            .key
+            .unwrap_or_else(|| (Vec3::from(env.key_dir).normalize_or(Vec3::NEG_Y), Vec3::from(env.key_color)));
+
+        // The key light's shadow: an orthographic box around the anchor.
+        let e = env.shadow_extent.max(0.1);
+        let light_view = glam::camera::rh::view::look_at_mat4(
+            -key_dir * (2.0 * e),
+            Vec3::ZERO,
+            if key_dir.y.abs() > 0.99 { Vec3::X } else { Vec3::Y },
+        );
+        // wgpu's clip space is glam's DirectX convention: depth 0..1, +Y up.
+        let light_vp = glam::camera::rh::proj::directx::orthographic(-e, e, -e, e, 0.0, 4.0 * e) * light_view;
+        let shadows = self.settings.shadow_size > 0;
+        let mut picked = if keeps {
+            let along = key_dir.as_dvec3().normalize();
+            let across = along.cross(if key_dir.y.abs() > 0.99 { DVec3::X } else { DVec3::Y }).normalize();
+            let half = [e, e, 2.0 * e].map(f64::from);
+            let shadow = ShadowBox { anchor, axes: [across, across.cross(along), along], half };
+            self.resting.pick(&volumes, anchor, shadows.then_some(&shadow))
+        } else {
+            Picked::default()
+        };
+
         // Instances, grouped by mesh: opaque, then ghosts, then outlines.
         let mut opaque: BTreeMap<MeshKey, Vec<Instance>> = BTreeMap::new();
         let mut ghosts: BTreeMap<MeshKey, Vec<Instance>> = BTreeMap::new();
@@ -1478,13 +1537,7 @@ impl Renderer {
         stats.avatars = self.skin.prepare(&self.ctx.device, &self.ctx.queue, &scene.avatars, anchor);
         for (it, is_front) in scene.items.iter().map(|i| (i, false)).chain(scene.front.iter().map(|i| (i, true))) {
             let (key, s) = self.mesh_for(&it.shape, it.radius, it.scale);
-            let a = &it.appearance;
-            let inst = |pose: &WorldPose, alpha: f32| Instance {
-                model: anchored_model(anchor, pose, s).to_cols_array_2d(),
-                color: [a.base_color[0], a.base_color[1], a.base_color[2], alpha],
-                emissive_rough: [a.emissive[0], a.emissive[1], a.emissive[2], a.roughness],
-                params: [a.metalness, 0.0, 0.0, 0.0],
-            };
+            let inst = |pose: &WorldPose, alpha: f32| Instance::at(anchor, pose, s).looking(it, alpha);
             if is_front {
                 front.entry(key).or_default().push(inst(&it.pose, 1.0));
                 continue;
@@ -1511,48 +1564,28 @@ impl Renderer {
         // The faces: an instance each, since each has a texture of its own.
         let faces: Vec<DrawFace> = self
             .faces
-            .prepare(&self.ctx, &scene.faces, self.frames)
+            .prepare(&self.ctx, scene.faces.iter().chain(&picked.faces), self.frames)
             .into_iter()
             .map(|(texture, f)| {
                 let both = matches!(f.face.shows, pe_seams::Shows::Picture { both_sides: true, .. });
                 all.push(Instance {
-                    model: anchored_model(anchor, &f.pose, [f.size[0], f.size[1], 1.0]).to_cols_array_2d(),
-                    color: [1.0; 4],
                     emissive_rough: [0.0, 0.0, 0.0, FACE_ROUGHNESS],
                     params: [f32::from(u8::from(both)), 0.0, 0.0, 0.0],
+                    ..Instance::at(anchor, &f.pose, [f.size[0], f.size[1], 1.0])
                 });
                 DrawFace { texture, instance: all.len() as u32 - 1, front: f.front }
             })
             .collect();
-        stats.instances = all.len() as u32;
-        if all.len() as u64 > self.instance_cap {
-            self.instance_cap = (all.len() as u64).next_power_of_two();
-            self.instances = Self::instance_buffer(&self.ctx.device, self.instance_cap);
-        }
-        if !all.is_empty() {
-            self.ctx.queue.write_buffer(&self.instances, 0, bytemuck::cast_slice(&all));
-        }
-
-        // The first directional light is the key; each view picks from the rest (lights.rs).
-        let env = scene.environment;
-        let lights = FrameLights::new(&scene.lights, anchor);
-        let (key_dir, key_color) = lights
-            .key
-            .unwrap_or_else(|| (Vec3::from(env.key_dir).normalize_or(Vec3::NEG_Y), Vec3::from(env.key_color)));
-
-        // The key light's shadow: an orthographic box around the anchor.
-        let e = env.shadow_extent.max(0.1);
-        let light_view = glam::camera::rh::view::look_at_mat4(
-            -key_dir * (2.0 * e),
-            Vec3::ZERO,
-            if key_dir.y.abs() > 0.99 { Vec3::X } else { Vec3::Y },
-        );
-        // wgpu's clip space is glam's DirectX convention: depth 0..1, +Y up.
-        let light_vp = glam::camera::rh::proj::directx::orthographic(-e, e, -e, e, 0.0, 4.0 * e) * light_view;
+        stats.kept = picked.view.iter().map(|d| d.list.len() as u32).sum();
+        stats.regions = picked.offsets.len() as u32 - 1;
+        stats.instances = all.len() as u32 + stats.kept;
+        stats.kept_written = self.instances.write(&self.ctx, &all, &mut picked, &mut self.resting);
         let overlays = self.prepare_overlays(&scene.overlays, anchor, stats);
         Prepared {
             overlays,
             ranges,
+            kept: picked.view,
+            kept_shadow: picked.shadow,
             faces,
             anchor,
             light_vp,
@@ -1562,7 +1595,7 @@ impl Renderer {
             sky: env.sky,
             fog_density: env.drawn_fog_density(),
             lights,
-            shadows: self.settings.shadow_size > 0,
+            shadows,
         }
     }
 
@@ -1645,8 +1678,9 @@ impl Renderer {
         if needed > self.globals_slots {
             self.globals_slots = needed.next_power_of_two();
             self.globals = Self::globals_buffer(&self.ctx.device, self.globals_slots);
-            self.globals_bg = Self::globals_bind_group(&self.ctx.device, &self.globals_bgl, &self.globals);
+            self.instances.unbind();
         }
+        self.instances.bind(&self.ctx.device, &self.globals);
     }
 
     fn write_slot(&self, slot: u64, g: &Globals) {
@@ -1674,8 +1708,8 @@ impl Renderer {
             multiview_mask: None,
         });
         rp.set_pipeline(&self.shadow_pipeline);
-        rp.set_bind_group(0, &self.globals_bg, &[(slot * SLOT) as u32]);
-        rp.set_vertex_buffer(1, self.instances.slice(..));
+        rp.set_bind_group(0, self.instances.loose(), &[(slot * SLOT) as u32]);
+        rp.set_vertex_buffer(1, self.instances.list());
         for (pass, k, r) in &p.ranges {
             if *pass == 0 || *pass == 3 {
                 let m = &self.meshes[k];
@@ -1685,7 +1719,25 @@ impl Renderer {
                 draws += 1;
             }
         }
+        draws += self.kept_draw(&mut rp, &p.kept_shadow, slot);
         draws + self.skin.draw_shadow(&mut rp)
+    }
+
+    /// Draw these of the kept world with the pipeline that is set, for the view in `slot`. Bind group 0 has the loose
+    /// records again afterwards.
+    fn kept_draw(&self, rp: &mut wgpu::RenderPass<'_>, draws: &[Draw], slot: u64) -> u32 {
+        let slot = [(slot * SLOT) as u32];
+        for d in draws {
+            let m = &self.meshes[&d.mesh];
+            rp.set_bind_group(0, self.instances.page(d.page), &slot);
+            rp.set_vertex_buffer(0, m.vb.slice(..));
+            rp.set_index_buffer(m.ib.slice(..), wgpu::IndexFormat::Uint32);
+            rp.draw_indexed(0..m.n, 0, d.list.clone());
+        }
+        if !draws.is_empty() {
+            rp.set_bind_group(0, self.instances.loose(), &slot);
+        }
+        draws.len() as u32
     }
 
     fn scene_pass(
@@ -1730,11 +1782,13 @@ impl Renderer {
         });
         rp.set_viewport(0.0, 0.0, t.extent[0] as f32, t.extent[1] as f32, 0.0, 1.0);
         rp.set_scissor_rect(0, 0, t.extent[0], t.extent[1]);
-        rp.set_bind_group(0, &self.globals_bg, &[(slot * SLOT) as u32]);
+        rp.set_bind_group(0, self.instances.loose(), &[(slot * SLOT) as u32]);
         rp.set_bind_group(1, &self.lighting.bind, &[]);
         // The avatars first: opaque, so before anything blended.
         draws += self.skin.draw(&mut rp, pl.key);
-        rp.set_vertex_buffer(1, self.instances.slice(..));
+        rp.set_vertex_buffer(1, self.instances.list());
+        rp.set_pipeline(&pl.main);
+        draws += self.kept_draw(&mut rp, &p.kept, slot);
         let (mut overlay_drawn, mut faces_drawn) = (false, false);
         for (pass, k, r) in &p.ranges {
             // Opaque, so before anything blended.
@@ -2037,6 +2091,9 @@ struct DrawFace {
 struct Prepared {
     /// Pass 0 opaque, 1 ghosts, 2 outlines, 3 the front items (drawn after the overlay).
     ranges: Vec<(u8, MeshKey, std::ops::Range<u32>)>,
+    /// What is drawn of the kept world, all of it opaque, and what of it casts the key light's shadow.
+    kept: Vec<Draw>,
+    kept_shadow: Vec<Draw>,
     faces: Vec<DrawFace>,
     /// The overlays' uniforms and textures uploaded, in their slots 0.. in order: draw that many.
     overlays: usize,
@@ -2217,20 +2274,13 @@ fn anchored_view(anchor: Pos, cam: &Camera) -> (Mat4, Vec3) {
 
 fn vertex_layouts() -> [Option<wgpu::VertexBufferLayout<'static>>; 2] {
     const V: [wgpu::VertexAttribute; 2] = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3];
-    const I: [wgpu::VertexAttribute; 7] = wgpu::vertex_attr_array![
-        2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Float32x4, 8 => Float32x4
-    ];
     [
         Some(wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<Vertex>() as u64,
             step_mode: wgpu::VertexStepMode::Vertex,
             attributes: &V,
         }),
-        Some(wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<Instance>() as u64,
-            step_mode: wgpu::VertexStepMode::Instance,
-            attributes: &I,
-        }),
+        Some(LIST_LAYOUT),
     ]
 }
 
@@ -2251,7 +2301,10 @@ fn srgb_encode(c: f32) -> f32 {
 
 fn upload(device: &wgpu::Device, (v, i): (Vec<Vertex>, Vec<u32>)) -> Mesh {
     use wgpu::util::DeviceExt;
+    let at = |v: &Vertex| Vec3::from(v.pos);
     Mesh {
+        extent: v.iter().fold(Vec3::ZERO, |a, v| a.max(at(v).abs())),
+        reach: v.iter().fold(0f32, |a, v| a.max(at(v).length())),
         vb: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("mesh vertices"),
             contents: bytemuck::cast_slice(&v),
@@ -2345,6 +2398,34 @@ mod tests {
             checked += 1;
         }
         assert!(checked > 10);
+    }
+
+    /// Each frame looks at 16 mesh files at most, however many there are. One nothing draws goes after a while, one the
+    /// kept world draws never, and one drawn again starts anew.
+    #[test]
+    fn unused_mesh_files_are_forgotten_a_few_looked_at_in_a_frame() {
+        let key = |n: u32| {
+            let mut h = [0; 32];
+            h[..4].copy_from_slice(&n.to_be_bytes());
+            MeshKey::Blob(pe_seams::BlobRef(pe_seams::Hash(h)), false)
+        };
+        let mut used = MeshUse { at: (0..1_000).map(|n| (key(n), 0)).collect(), last: None };
+        let mut gone = Vec::new();
+        for now in 1..=2_000 {
+            if now % 100 == 0 {
+                used.at.insert(key(5), now);
+            }
+            let looked = std::cell::Cell::new(0);
+            gone.extend(used.unused(now, |k| {
+                looked.set(looked.get() + 1);
+                *k < key(3)
+            }));
+            assert!(looked.get() <= MESHES_LOOKED_AT);
+            assert!(now > MESH_KEEP_FRAMES || gone.is_empty(), "forgotten too soon");
+        }
+        gone.sort();
+        assert_eq!(gone, (3..1_000).filter(|n| *n != 5).map(key).collect::<Vec<_>>());
+        assert_eq!(used.at.into_keys().collect::<Vec<_>>(), [key(0), key(1), key(2), key(5)]);
     }
 
     /// Both shader variants parse, validate and compile to SPIR-V on every run, multiview included, though no

@@ -2920,6 +2920,7 @@ dependencies = [
  "bytemuck",
  "glam",
  "pe-anim",
+ "pe-core",
  "pe-harness",
  "pe-seams",
  "pe-world",

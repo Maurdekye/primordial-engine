@@ -472,6 +472,18 @@ impl Presenter {
     /// stereo frame is one draw, not one per eye.
     pub fn drawn(&mut self, at: pe_seams::HostTime, stats: &FrameStats, quality: Quality) {
         self.counters.drawn(at, stats, quality);
+        if stats.kept_wrong > 0 {
+            self.counters.looked_round(0, u64::from(stats.kept_wrong));
+            eprintln!(
+                "the graphics card's list had {} objects wrong, a bug, please report it. {}",
+                stats.kept_wrong,
+                if stats.kept_off {
+                    "Keeping it is switched off for this session: large worlds will cost more"
+                } else {
+                    "It is built anew once"
+                }
+            );
+        }
     }
 
     /// Tell the local player's notices from here on (render.md 8.1).

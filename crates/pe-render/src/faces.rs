@@ -6,6 +6,8 @@
 //! - **A new image never costs a frame:** at most [`UPLOAD_PER_FRAME`] bytes are uploaded per frame, smallest level
 //!   first, and the face is drawn once its texture is whole.
 
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
 use pe_seams::{Face, Shows, ViewObject};
@@ -196,25 +198,27 @@ impl FaceGpu {
     pub(crate) fn prepare<'a>(
         &mut self,
         ctx: &crate::gpu::GpuContext,
-        faces: &'a [FaceItem],
+        faces: impl Iterator<Item = &'a FaceItem>,
         frame: u64,
     ) -> Vec<(usize, &'a FaceItem)> {
         self.held.retain(|h| frame - h.used <= KEEP_FRAMES);
         let Some(source) = self.source.clone() else { return Vec::new() };
         let largest = ctx.device.limits().max_texture_dimension_2d;
-        let mut shown = Vec::with_capacity(faces.len());
+        let mut shown = Vec::new();
         let mut left = UPLOAD_PER_FRAME;
+        let mut at: HashMap<*const FaceImage, usize> =
+            self.held.iter().enumerate().map(|(k, h)| (Arc::as_ptr(&h.image), k)).collect();
         for f in faces {
             let Some(image) = source.face(&f.face) else { continue };
             if image.width.max(image.height) > largest {
                 continue;
             }
-            let k = match self.held.iter().position(|h| Arc::ptr_eq(&h.image, &image)) {
-                Some(k) => k,
-                None => {
+            let k = match at.entry(Arc::as_ptr(&image)) {
+                Entry::Occupied(k) => *k.get(),
+                Entry::Vacant(k) => {
                     let new = self.hold(&ctx.device, image);
                     self.held.push(new);
-                    self.held.len() - 1
+                    *k.insert(self.held.len() - 1)
                 }
             };
             let h = &mut self.held[k];

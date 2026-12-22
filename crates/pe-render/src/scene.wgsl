@@ -12,14 +12,23 @@
 struct VIn {
     @location(0) pos: vec3<f32>,
     @location(1) normal: vec3<f32>,
-    @location(2) m0: vec4<f32>,
-    @location(3) m1: vec4<f32>,
-    @location(4) m2: vec4<f32>,
-    @location(5) m3: vec4<f32>,
-    @location(6) color: vec4<f32>,
-    @location(7) emissive_rough: vec4<f32>,
-    @location(8) params: vec4<f32>, // metalness, -, -, -
+    // Which of `instances`, and which of `regions` it is in.
+    @location(2) drawn: vec2<u32>,
 };
+
+// instances.rs's `Instance`: the model matrix's columns, with its translation from the region's middle in their w.
+struct Instance {
+    m0: vec4<f32>,
+    m1: vec4<f32>,
+    m2: vec4<f32>,
+    color: vec4<f32>,
+    emissive_rough: vec4<f32>,
+    params: vec4<f32>, // metalness, -, -, -
+};
+
+// Each region's middle, relative to the anchor. The first is the anchor itself, for what isn't kept.
+@group(0) @binding(1) var<storage, read> regions: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> instances: array<Instance>;
 
 struct VOut {
     @builtin(position) clip: vec4<f32>,
@@ -31,34 +40,37 @@ struct VOut {
     @location(5) eye: vec3<f32>,
 };
 
-fn model_of(v: VIn) -> mat4x4<f32> {
-    return mat4x4<f32>(v.m0, v.m1, v.m2, v.m3);
+// Where a vertex is. The two translations are added first: near the eye they nearly cancel.
+fn place_of(v: VIn, i: Instance) -> vec3<f32> {
+    let t = vec3<f32>(i.m0.w, i.m1.w, i.m2.w) + regions[v.drawn.y].xyz;
+    return t + mat3x3<f32>(i.m0.xyz, i.m1.xyz, i.m2.xyz) * v.pos;
 }
 
 // M = R S, so the normal transform R S^-1 is M S^-2.
-fn normal_of(v: VIn) -> vec3<f32> {
-    let s = vec3<f32>(length(v.m0.xyz), length(v.m1.xyz), length(v.m2.xyz));
-    return normalize((model_of(v) * vec4<f32>(v.normal / (s * s), 0.0)).xyz);
+fn normal_of(v: VIn, i: Instance) -> vec3<f32> {
+    let s = vec3<f32>(length(i.m0.xyz), length(i.m1.xyz), length(i.m2.xyz));
+    return normalize(mat3x3<f32>(i.m0.xyz, i.m1.xyz, i.m2.xyz) * (v.normal / (s * s)));
 }
 
 @vertex
 fn vs_main(v: VIn/*VIEW*/) -> VOut {
     let vi = VIEW_INDEX;
-    let w = model_of(v) * vec4<f32>(v.pos, 1.0);
+    let i = instances[v.drawn.x];
+    let w = place_of(v, i);
     var o: VOut;
-    o.clip = g.view_proj[vi] * w;
+    o.clip = g.view_proj[vi] * vec4<f32>(w, 1.0);
     o.eye = g.eye[vi].xyz;
-    o.world = w.xyz;
-    o.normal = normal_of(v);
-    o.color = v.color;
-    o.emissive_rough = v.emissive_rough;
-    o.metal = v.params.x;
+    o.world = w;
+    o.normal = normal_of(v, i);
+    o.color = i.color;
+    o.emissive_rough = i.emissive_rough;
+    o.metal = i.params.x;
     return o;
 }
 
 @vertex
 fn vs_shadow(v: VIn) -> @builtin(position) vec4<f32> {
-    return g.light_vp * (model_of(v) * vec4<f32>(v.pos, 1.0));
+    return g.light_vp * vec4<f32>(place_of(v, instances[v.drawn.x]), 1.0);
 }
 
 // The outline: back faces of a shell pushed out along the normal, by a width that grows with distance so it stays
@@ -66,17 +78,18 @@ fn vs_shadow(v: VIn) -> @builtin(position) vec4<f32> {
 @vertex
 fn vs_outline(v: VIn/*VIEW*/) -> VOut {
     let vi = VIEW_INDEX;
-    let w0 = model_of(v) * vec4<f32>(v.pos, 1.0);
-    let n = normal_of(v);
-    let width = g.eye[vi].w * distance(w0.xyz, g.eye[vi].xyz);
-    let w = vec4<f32>(w0.xyz + n * width, 1.0);
+    let i = instances[v.drawn.x];
+    let w0 = place_of(v, i);
+    let n = normal_of(v, i);
+    let width = g.eye[vi].w * distance(w0, g.eye[vi].xyz);
+    let w = w0 + n * width;
     var o: VOut;
-    o.clip = g.view_proj[vi] * w;
+    o.clip = g.view_proj[vi] * vec4<f32>(w, 1.0);
     o.eye = g.eye[vi].xyz;
-    o.world = w.xyz;
+    o.world = w;
     o.normal = n;
-    o.color = v.color;
-    o.emissive_rough = v.emissive_rough;
+    o.color = i.color;
+    o.emissive_rough = i.emissive_rough;
     o.metal = 0.0;
     return o;
 }
@@ -163,15 +176,16 @@ struct FOut {
 @vertex
 fn vs_face(v: VIn/*VIEW*/) -> FOut {
     let vi = VIEW_INDEX;
-    let w = model_of(v) * vec4<f32>(v.pos, 1.0);
+    let i = instances[v.drawn.x];
+    let w = place_of(v, i);
     var o: FOut;
-    o.clip = g.view_proj[vi] * w;
+    o.clip = g.view_proj[vi] * vec4<f32>(w, 1.0);
     o.eye = g.eye[vi].xyz;
-    o.world = w.xyz;
-    o.normal = normal_of(v);
+    o.world = w;
+    o.normal = normal_of(v, i);
     o.uv = vec2<f32>(v.pos.x + 0.5, 0.5 - v.pos.y);
-    o.both = v.params.x;
-    o.rough = v.emissive_rough.w;
+    o.both = i.params.x;
+    o.rough = i.emissive_rough.w;
     return o;
 }
 

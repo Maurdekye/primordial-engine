@@ -203,7 +203,8 @@ impl Renderer {
   axes. Each view's matrix carries only its eye's rotation and its small offset from the anchor (computed in f64).
   The precision equals rotating into each camera's frame, and both eyes share one instance upload, which suits
   multiview [agreed in code review, part 1]. Far objects lose precision only where it doesn't show. A raw absolute
-  never reaches the GPU.
+  never reaches the GPU. What the kept world draws (section 6) takes the same way in two steps: each object relative to
+  its region's middle, once, and each region's middle relative to the anchor, per frame.
 - **Projection:** reverse Z, with an infinite far plane on the desktop and in captures. In VR the far plane is finite
   and stated, because the depth layer (`XR_KHR_composition_layer_depth`) carries near and far. Whether Virtual
   Desktop's runtime takes an infinite far is open (R2).
@@ -318,6 +319,31 @@ impl DepthRange { pub fn xr_depth_info(&self) -> XrDepthInfo; }   // min/max dep
     (1.35). The CPU takes 0.16 ms a frame with no lamp and 0.41 with 256 (0.23).
   - **Which way to shade** [V, same runs]: a light that reaches every pixel costs about 7 % more through the grid, or
     22 % if it has no end. So a view goes through it when the load is under 0.7 of its lights, or they are over 16.
+- **The kept world** (`kept.rs`, `instances.rs`, `regions.rs`): a frame costs what changed and what is in view, not what
+  the world holds (Isolation Invariance).
+  - **What is kept:** the objects drawn as the view has them. `Scene::kept` is a tree whose copies share their branches,
+    so the renderer compares it with the last one it drew and finds what changed without going over the rest. Hands,
+    what they hold, cues and heads stay in the scene's lists, which are written anew each frame.
+  - **Records on the card:** 96 bytes per object, in buffers of 65,536, written when the object changes and never because
+    the head moved: its place is relative to its region's middle.
+  - **Regions:** cells of 16 m; for a thing under 25 cm, smaller ones, at most 128 times its size; for one over 16 m, larger
+    ones, up to 1,024 m. So a place in f32 is never coarser than about a millionth of a metre for things of up to 16 m.
+    Cells lie in cells 8 times as wide, up to 8 km, and a search leaves out a whole cell with all it holds.
+  - **Per frame:** the regions that touch a view (either eye), and those that touch the key light's shadow box, whether in
+    view or not, each give one offset. What lies in them is listed, 8 bytes per object. One draw for each mesh and buffer,
+    however many regions there are.
+  - **The order is fixed:** by region, then by id. Of two surfaces in the same place the same one shows from everywhere.
+  - Lights are found by the reach of their light, and pictures and cards by their place, in the same way. Those within
+    16 m are kept ready behind you.
+  - **What still grows:** the objects in view, on the card and by their list entry, and distinct missing mesh files,
+    16 of which are asked for each frame. A capture lists the whole world.
+  - **Mesh files on the card** that nothing draws are freed after 900 frames. A frame looks at 16 of them.
+  - **A rolling check** looks at 4 more kept objects per frame though nothing changed: whether each is listed where it is.
+    Its record is written again, since the card can't be read back cheaply. If one is wrong, everything is made anew
+    from the kept world, which is the one case that goes over all of it; it is counted in `RunReport::missed` and logged.
+    After a second time every frame makes everything anew until the world changes, as for the picture (below).
+  - `FrameStats` has the kept objects drawn (`kept`), the regions looked into (`regions`) and the records written
+    (`kept_written`: 0 at rest, without the rolling check's 4). `examples/kept_timing.rs` times it.
 - **Faces** (`faces.rs`): a picture, or the card a file is drawn as, on an object's +Z side.
   - It is a thing in the world, unlike an overlay: lit, fogged and depth-tested with the object, 0.5 mm off its surface.
     A part under half opaque is cut out, not blended. A picture shows from its front, and from behind too (mirrored) if

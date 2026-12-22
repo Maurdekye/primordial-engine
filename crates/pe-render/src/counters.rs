@@ -235,7 +235,7 @@ pub struct RunReport {
     /// would otherwise grow with the change's length.
     pub held_for_swap: u64,
     /// Objects the picture kept otherwise than they should have been drawn, found by its rolling check
-    /// ([`crate::kept::SceneKeeper`]): each is a bug to report.
+    /// ([`crate::kept::SceneKeeper`]) or the renderer's ([`FrameStats::kept_wrong`]): each is a bug to report.
     pub missed: u64,
     /// The objects that check compared: at 0 it never ran, and `missed` says nothing.
     pub compared: u64,

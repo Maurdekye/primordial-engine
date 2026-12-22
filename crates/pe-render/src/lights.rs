@@ -228,6 +228,14 @@ fn reach(l: &LightItem, dir: DVec3) -> Reach {
     }
 }
 
+/// The sphere `l` can light, its middle and radius; `None` for a light without an end to its reach.
+pub(crate) fn reach_of(l: &LightItem) -> Option<(Pos, f64)> {
+    match reach(l, (l.pose.rot * DVec3::NEG_Z).normalize()) {
+        Reach::Everywhere => None,
+        Reach::Sphere(c, r) => Some((c, r)),
+    }
+}
+
 /// The gap the shader's cone falloff keeps between its edges' cosines.
 const SPOT_EDGE_GAP: f32 = 1e-4;
 
