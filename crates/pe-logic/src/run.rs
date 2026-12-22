@@ -23,13 +23,18 @@ use std::sync::{Arc, Mutex};
 use pe_core::rng::{Rng, mix64};
 use pe_core::{Frame, Hash, LineId, ObjectId, Pos};
 use pe_sdk::layout::{
-    Access, BATCH_ALIGN, BatchHeader, CMD_LEN_AT, COMMAND_HEADER, COPY_LEN, ColorSpace, Command, FieldKind,
+    Access, BATCH_ALIGN, BatchHeader, CMD_LEN_AT, COMMAND_HEADER, COPY_LEN, ColorSpace, Command, DRAW_LEN, FieldKind,
     HEADER_BYTES, NEAR_BYTES, PLACE_LEN, Stage, VELOCITY_LEN,
 };
 use pe_sim::{ComponentDesc, ComponentId, FieldDesc, Registry, SimStore};
+use pe_world::MemberList;
 use pe_world::acts::{ActError, Launch, StageActs, pos_from_row};
 
 use crate::feed::{self, PerPlayer};
+/// Local scripts (7.5), run apart from the shared ones over the same calls.
+#[path = "local.rs"]
+pub mod local;
+
 use crate::manifest::{self, Manifest};
 use crate::pose;
 use crate::runtime::{Fault, Instance, NoServices, Script, Services, charge};
@@ -318,6 +323,9 @@ pub type OrderBreak = (OrderAt, OrderAt, crate::order::Why<Field>);
 /// `pe_sdk::engine` declares it), its id, and whether scripts may write it. The world exports the table; a script may
 /// bind no engine component the table leaves out, and may write one only where it carries its tag (every bound object
 /// does) and the table allows it.
+///
+/// Another script's component a script names (`door.Hinge`, SDK 4) comes in the same table, under the name its manifest
+/// gives it: the caller finds the id in the world, from the row of the asset its `uses` lists (7.5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EngineComponent<'a> {
     pub name: &'a str,
@@ -349,7 +357,7 @@ pub fn undeclared(manifest: &Manifest) -> Option<String> {
         return None;
     }
     // The names as `script!` takes them: an engine component by its pe-sdk type, `pe.Light` as `Light`.
-    let typed = |n: &str| n.strip_prefix(manifest::ENGINE_PREFIX).unwrap_or(n).to_string();
+    let typed = |n: &str| n.split_once('.').map_or(n, |(_, c)| c).to_string();
     let uses: Vec<String> = missing.iter().map(|(s, n)| format!("system {s} uses {n}")).collect();
     let mut components: Vec<String> = manifest.components.iter().map(|c| typed(&c.name)).collect();
     components.extend(missing.iter().map(|&(_, n)| typed(n)));
@@ -358,9 +366,14 @@ pub fn undeclared(manifest: &Manifest) -> Option<String> {
         .filter(|(_, n)| n.starts_with(manifest::ENGINE_PREFIX))
         .map(|&(_, n)| format!("{0} is pe_sdk::engine::{0}", typed(n)))
         .collect();
+    // `script!`'s own line, so a script that names others keeps them.
+    let named: Vec<String> = (manifest.uses.iter())
+        .map(|u| format!("{} = \"{}\"", u.alias, u.asset.iter().map(|b| format!("{b:02x}")).collect::<String>()))
+        .collect();
+    let named = if named.is_empty() { String::new() } else { format!("uses: [{}], ", named.join(", ")) };
     let mut message = format!(
         "{}, which the script doesn't declare, so it would never run: a script lists every component its systems use, \
-         the engine's too. Write `pe_sdk::script!(components: [{}], systems: [{}]);`",
+         the engine's too. Write `pe_sdk::script!({named}components: [{}], systems: [{}]);`",
         uses.join(", "),
         components.join(", "),
         systems.join(", ")
@@ -371,22 +384,41 @@ pub fn undeclared(manifest: &Manifest) -> Option<String> {
     Some(message)
 }
 
+/// Whether a script is local (7.1 point 1, 7.5): its module imports a local-draw function, or it has a per-frame
+/// system. A function of the module's bytes, so every machine answers alike.
+pub fn is_local(script: &Script, manifest: &Manifest) -> bool {
+    script.imports_local() || manifest.systems.iter().any(|s| s.context == manifest::Context::Frame)
+}
+
+/// What a local script may not do (7.5), as the refusal the author reads: anything that isn't a write of its player's
+/// own values, and exposing methods, which no shared script could reach.
+fn not_for_local(manifest: &Manifest) -> Option<String> {
+    manifest.systems.iter().find_map(|s| {
+        let what = match () {
+            _ if s.context == manifest::Context::Method => "have methods",
+            _ if s.creates => "create or destroy objects",
+            _ if s.physics => "set velocities or place players",
+            _ if !s.emits.is_empty() => "emit events",
+            _ if !s.calls.is_empty() => "call another script's methods",
+            _ => return None,
+        };
+        Some(format!("{}: a local script can't {what}", s.name))
+    })
+}
+
 /// What `manifest` declares that SDK 4 can say and this engine can't run yet, as the refusal the author reads.
-fn unbuilt(manifest: &Manifest) -> Option<String> {
-    let named = |c: &&manifest::Component| !manifest::is_own(&c.name) && !c.name.starts_with(manifest::ENGINE_PREFIX);
-    if let Some(c) = manifest.components.iter().find(named) {
-        return Some(format!("{}: this engine can't bind another script's component yet", c.name));
-    }
+fn unbuilt(manifest: &Manifest, local: bool) -> Option<String> {
     manifest.systems.iter().find_map(|s| {
         let what = match s.context {
+            manifest::Context::Link if local => "run a local script's pure links",
             manifest::Context::Link if s.through.iter().any(Option::is_some) => {
                 "read a link's input through a reference"
             }
             manifest::Context::Link => return None,
+            manifest::Context::Frame if local => return None,
             manifest::Context::Frame => "run per-frame systems",
             manifest::Context::Method => "run methods",
             manifest::Context::Step if !s.calls.is_empty() => "call another script's methods",
-            manifest::Context::Step if s.members => "give a script the member list",
             manifest::Context::Step => return None,
         };
         Some(format!("{}: this engine can't {what} yet", s.name))
@@ -473,7 +505,7 @@ struct Bound {
 struct Plan {
     index: u32,
     name: String,
-    /// None for a pure link: the order places it.
+    /// None for a pure link, which the order places, and for a per-frame system (7.5).
     stage: Option<Stage>,
     /// A pure link's layout; the batch's below is a step system's.
     link: Option<link::LinkPlan>,
@@ -482,6 +514,8 @@ struct Plan {
     emits: usize,
     bound: Vec<Bound>,
     reads_other: Vec<(ComponentId, usize)>,
+    members: bool,
+    draws: bool,
     rows: usize,
     ids_at: u32,
     columns: Vec<u32>,
@@ -718,6 +752,8 @@ pub struct Loaded {
     /// The engine components the script binds (3.2): never created by a command; their written rows go through the
     /// world's edit checks.
     engine: Vec<ComponentId>,
+    /// Other scripts' components it binds (7.5): written as its own are, but never created by a command.
+    theirs: Vec<ComponentId>,
     /// What the area holds from the last accepted call this stage, for the copy-in skip.
     resident: Vec<Resident>,
     resident_ids: Vec<ObjectId>,
@@ -742,7 +778,27 @@ impl Loaded {
         engine: &[EngineComponent<'_>],
         registry: &Registry,
     ) -> Result<Loaded, BindError> {
-        if let Some(message) = unbuilt(&manifest) {
+        if is_local(&script, &manifest) {
+            return Err(BindError(
+                "a local script: it runs on each player's own machine, never as a shared one".into(),
+            ));
+        }
+        Loaded::bind_as(false, key, script, manifest, own_ids, tag, engine, registry)
+    }
+
+    /// [`Loaded::bind`] for either kind of script. A local one runs only in [`local::LocalLogic`].
+    #[allow(clippy::too_many_arguments)]
+    fn bind_as(
+        local: bool,
+        key: ScriptKey,
+        script: Script,
+        manifest: Manifest,
+        own_ids: &[ComponentId],
+        tag: ComponentId,
+        engine: &[EngineComponent<'_>],
+        registry: &Registry,
+    ) -> Result<Loaded, BindError> {
+        if let Some(message) = unbuilt(&manifest, local) {
             return Err(BindError(message));
         }
         let own = manifest.components.iter().filter(|c| manifest::is_own(&c.name)).count();
@@ -755,7 +811,7 @@ impl Loaded {
         // One id per manifest component: the script's own in order, the engine's from the table.
         let mut next_own = own_ids.iter();
         let mut ids = Vec::with_capacity(manifest.components.len());
-        let mut engine_ids = Vec::new();
+        let (mut engine_ids, mut theirs) = (Vec::new(), Vec::new());
         for c in &manifest.components {
             if manifest::is_own(&c.name) {
                 ids.push(*next_own.next().expect("counted above"));
@@ -771,15 +827,26 @@ impl Loaded {
                 ids.push(pose::ID);
                 continue;
             }
+            let other = manifest::is_theirs(&c.name);
             let Some(e) = engine.iter().find(|e| e.name == c.name) else {
+                if other {
+                    return Err(BindError(format!(
+                        "{}: the script it belongs to isn't here, or has no such component",
+                        c.name
+                    )));
+                }
                 return Err(BindError(format!("{} is not an engine component scripts may bind", c.name)));
             };
             let declared = component_desc(c, e.id).map_err(|e| BindError(format!("component {}: {e}", c.name)))?;
             if !registry.get(e.id).is_some_and(|have| same_layout(have, &declared)) {
-                return Err(BindError(format!("{}: the layout differs from the engine's", c.name)));
+                let whose = if other { "its own script's version of it" } else { "the engine's" };
+                return Err(BindError(format!("{}: the layout differs from {whose}", c.name)));
+            }
+            if other && (ids.contains(&e.id) || own_ids.contains(&e.id)) {
+                return Err(BindError(format!("{}: listed already, under another name", c.name)));
             }
             ids.push(e.id);
-            engine_ids.push(e.id);
+            if other { &mut theirs } else { &mut engine_ids }.push(e.id);
         }
         let ids = ids.as_slice();
         if ids.contains(&tag) {
@@ -790,7 +857,7 @@ impl Loaded {
         };
         let tag_size = tag_desc.size();
         for (c, &id) in manifest.components.iter().zip(ids) {
-            if engine_ids.contains(&id) || id == pose::ID {
+            if engine_ids.contains(&id) || theirs.contains(&id) || id == pose::ID {
                 continue;
             }
             let want = component_desc(c, id).map_err(|e| BindError(format!("component {}: {e}", c.name)))?;
@@ -863,6 +930,8 @@ impl Loaded {
                 emits: s.emits.len(),
                 bound,
                 reads_other,
+                members: s.members,
+                draws: s.draws,
                 rows,
                 ids_at,
                 columns,
@@ -884,6 +953,7 @@ impl Loaded {
         Ok(Loaded {
             key,
             engine: engine_ids,
+            theirs,
             tag,
             tag_size,
             script,
@@ -1026,7 +1096,8 @@ pub struct StageReport {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Touch {
     pub script: ScriptKey,
-    /// Some system with bound objects this stage declares a non-empty `reads_other`: it may read any object.
+    /// Some system with bound objects this stage declares a non-empty `reads_other`, so it may read any object, or reads
+    /// the member list, which no object holds.
     pub reads_other: bool,
     /// Sorted, deduplicated: every system's bound objects, skipped systems' included (the script is faulted, or
     /// faulted earlier this frame), and every object its commands named or changed: creates, destroy targets, what
@@ -1054,7 +1125,7 @@ impl Gather {
         if objects.is_empty() {
             return;
         }
-        self.reads_other |= !plan.reads_other.is_empty();
+        self.reads_other |= !plan.reads_other.is_empty() || plan.members;
         self.touched.extend(objects.iter().copied());
         if plan.bound.iter().any(|b| b.id == pose::ID) {
             for &o in objects {
@@ -1139,6 +1210,8 @@ pub struct StageCtx<'a> {
     /// The world's per-player tables (7.4), a snapshot at the start of the stage: a decoupled field reads as its
     /// selector's result. None: no field is per-player.
     pub per_player: Option<Arc<dyn PerPlayer>>,
+    /// The member list this step (7.5). None: a system that reads it faults.
+    pub members: Option<Arc<MemberList>>,
     /// The fields the physics step reads and writes, for the order (3.5). None: no fields.
     pub physics: Option<&'a crate::order::Physics<Field>>,
     /// The world's pinned cycle breaks (3.5), in its order. Empty: the default rule breaks every cycle.
@@ -1157,6 +1230,7 @@ impl<'a> StageCtx<'a> {
             validate: None,
             acts: None,
             per_player: None,
+            members: None,
             physics: None,
             pins: &[],
         }
@@ -1193,6 +1267,10 @@ struct StoreServices {
     frame: u64,
     /// The script's key and the system's index, folded.
     system_key: u64,
+    /// The member list, for a system that declares it.
+    members: Option<Arc<MemberList>>,
+    /// The local pass this call is part of (7.5): none for a shared script's.
+    local: Option<Arc<local::Call>>,
 }
 
 fn object_of(bytes: [u8; 16]) -> ObjectId {
@@ -1341,6 +1419,37 @@ impl Services for StoreServices {
         let k = mix64(mix64(mix64(self.system_key ^ (o >> 64) as u64) ^ o as u64) ^ stream as u64);
         Rng::for_frame(self.seed, k, self.frame).next_u64()
     }
+
+    fn members(&self) -> Option<&MemberList> {
+        self.members.as_deref()
+    }
+
+    fn local_user(&self) -> Option<[u8; 32]> {
+        self.local.as_ref().map(|l| l.me.0)
+    }
+
+    fn elapsed(&self) -> Option<f32> {
+        self.local.as_ref().map(|l| l.elapsed)
+    }
+
+    fn get_published(
+        &mut self,
+        component: u32,
+        object: [u8; 16],
+        dst: &mut [u8],
+        fuel: &mut i64,
+    ) -> Result<bool, Fault> {
+        let Some(l) = self.local.clone() else {
+            return Err(Fault::Other("get_published: not a local script".into()));
+        };
+        // The same read over the state as handed over, before the player's own values were put in.
+        let own = std::mem::replace(&mut self.store, l.shared.clone());
+        self.per_player = l.per_player.clone();
+        let r = self.get(component, object, dst, fuel);
+        self.per_player = None;
+        self.store = own;
+        r
+    }
 }
 
 fn fold_key(key: &ScriptKey, system: u32) -> u64 {
@@ -1353,12 +1462,39 @@ fn fold_key(key: &ScriptKey, system: u32) -> u64 {
 
 /// A command, parsed and checked against the system's declaration and the store at the start of the call.
 enum Cmd {
-    Create { spawner: ObjectId, component: ComponentId, row: Vec<u8> },
+    Create {
+        spawner: ObjectId,
+        component: ComponentId,
+        row: Vec<u8>,
+    },
     Destroy(ObjectId),
-    Emit { index: u32, object: ObjectId, bytes: Vec<u8> },
-    Copy { spawner: ObjectId, source: ObjectId, at: pe_core::Pos, rot: [f32; 4], linear: [f32; 3], angular: [f32; 3] },
-    Velocity { object: ObjectId, linear: [f32; 3], angular: [f32; 3] },
-    Place { body: ObjectId, feet: pe_core::Pos },
+    Emit {
+        index: u32,
+        object: ObjectId,
+        bytes: Vec<u8>,
+    },
+    Copy {
+        spawner: ObjectId,
+        source: ObjectId,
+        at: pe_core::Pos,
+        rot: [f32; 4],
+        linear: [f32; 3],
+        angular: [f32; 3],
+    },
+    Velocity {
+        object: ObjectId,
+        linear: [f32; 3],
+        angular: [f32; 3],
+    },
+    Place {
+        body: ObjectId,
+        feet: pe_core::Pos,
+    },
+    /// A per-frame system's: a pass keeps it, and no stage ever sees one.
+    Draw {
+        object: ObjectId,
+        placed: local::Placed,
+    },
 }
 
 /// A world's scripts.
@@ -1418,17 +1554,23 @@ impl Logic {
         self.generation
     }
 
-    /// Computes the order from the scripts bound now, unless it was computed from the same ones.
-    fn plan_order(&mut self, physics: &crate::order::Physics<Field>, pins: &[CyclePin]) {
-        let of: Vec<_> = self.scripts.iter().map(|l| (l.key, l.born, l.script.module_hash(), l.tag)).collect();
+    /// Whether script `key` has a place in the order in force: every bound one but those the world had stopped.
+    pub fn in_order(&self, key: ScriptKey) -> bool {
+        self.order.as_ref().is_none_or(|o| o.of.iter().any(|s| s.0 == key))
+    }
+
+    /// Computes the order from the scripts bound now and not stopped, unless it was computed from the same ones. A
+    /// machine that met the world after a script stopped may never have had its module, so none may count it.
+    fn plan_order(&mut self, physics: &crate::order::Physics<Field>, pins: &[CyclePin], stopped: &BTreeSet<ScriptKey>) {
+        let running = || self.scripts.iter().filter(|l| !stopped.contains(&l.key));
+        let of: Vec<_> = running().map(|l| (l.key, l.born, l.script.module_hash(), l.tag)).collect();
         if self.order.as_ref().is_some_and(|o| o.of == of && o.of_pins == pins) {
             return;
         }
-        self.generation += 1;
         let mut nodes = Vec::new();
         let mut at = Vec::new();
         let mut names = Vec::new();
-        for l in &self.scripts {
+        for l in running() {
             for (pi, n) in l.nodes().into_iter().enumerate() {
                 nodes.push(n);
                 at.push((l.key, pi));
@@ -1437,6 +1579,7 @@ impl Logic {
         }
         let mut o = FrameOrder::compute(nodes, &at, &names, physics, pins);
         o.of = of;
+        self.generation += 1;
         self.order = Some(o);
     }
 
@@ -1481,7 +1624,7 @@ impl Logic {
             self.frame = Some(frame);
             if self.settings.order == Rule::FieldGraph {
                 let none = crate::order::Physics::default();
-                self.plan_order(ctx.physics.unwrap_or(&none), ctx.pins);
+                self.plan_order(ctx.physics.unwrap_or(&none), ctx.pins, ctx.faulted);
             }
         }
         let mut report = StageReport::default();
@@ -1494,6 +1637,15 @@ impl Logic {
         }
         let mut last = None;
         let mut gathers: BTreeMap<usize, Gather> = BTreeMap::new();
+        // A script the world has stopped has no place in the order, but still reports its bound objects: whether it is
+        // stopped can differ between two histories (re-solve step 4). A system with no stage of its own could have run at
+        // either, so it does at both. These joins are not a call's host work.
+        for (si, script) in self.scripts.iter().enumerate().filter(|(_, l)| ctx.faulted.contains(&l.key)) {
+            let gather = gathers.entry(si).or_default();
+            for plan in script.plans.iter().filter(|p| p.stage.is_none_or(|s| s == stage)) {
+                gather.bind(plan, &bound_objects(store, &script.join(plan), &mut 0), store);
+            }
+        }
         for (si, pi) in self.calls(stage) {
             let script = &mut self.scripts[si];
             if last != Some(si) {
@@ -1507,8 +1659,7 @@ impl Logic {
                 // other scripts' calls; each script's are reported at the end, in script order, as before.
                 let gather = gathers.entry(si).or_default();
                 let plan = script.plans[pi].clone();
-                // A skipped system (the script is faulted, 3.6) still reports its bound objects: whether it is
-                // faulted can differ between two histories (re-solve step 4). Its join is not a call's host work.
+                // So does one that faulted earlier this frame.
                 let skipped = ctx.faulted.contains(&key) || self.faulted_now.contains(&key);
                 if !skipped
                     && plan.link.is_some()
@@ -1524,7 +1675,13 @@ impl Logic {
                 if skipped {
                     continue;
                 }
-                let checks = Checks { validate: ctx.validate, guard: ctx.guard, per_player: ctx.per_player.as_ref() };
+                let checks = Checks {
+                    validate: ctx.validate,
+                    guard: ctx.guard,
+                    per_player: ctx.per_player.as_ref(),
+                    members: ctx.members.as_ref(),
+                    local: None,
+                };
                 let outcome = if plan.link.is_some() {
                     link::call(script, &plan, pi, &objects, store, checks, &mut report)
                 } else {
@@ -1587,6 +1744,10 @@ struct Checks<'a> {
     guard: Option<&'a dyn Fn(ObjectId) -> bool>,
     /// The stage's per-player tables (7.4): what a decoupled field reads as.
     per_player: Option<&'a Arc<dyn PerPlayer>>,
+    /// The member list, which reaches only a system that declares it.
+    members: Option<&'a Arc<MemberList>>,
+    /// A local script's call (7.5): its rows come back unchecked, since the pass checks each field it keeps.
+    local: Option<&'a Arc<local::Call>>,
 }
 
 /// Run every batch of one system call over its bound objects (from [`Loaded::join`]). Returns the changed rows,
@@ -1635,6 +1796,8 @@ fn call_system(
         seed: store.seed(),
         frame: frame.0,
         system_key,
+        members: checks.members.filter(|_| plan.members).cloned(),
+        local: checks.local.cloned(),
     };
     let mut rows: Rows = Vec::new();
     let mut cmds = Vec::new();
@@ -1795,6 +1958,10 @@ fn call_system(
                 {
                     return Err(Fault::InvalidRow { component: desc.name().into(), field: name.clone() });
                 }
+                if checks.local.is_some() {
+                    rows.push((b.id, chunk[k], new.to_vec()));
+                    continue;
+                }
                 if let Some(field) = desc.invalid_field(new) {
                     return Err(Fault::InvalidRow { component: desc.name().into(), field: field.into() });
                 }
@@ -1952,6 +2119,9 @@ fn parse_commands(
                 if script.engine.contains(&component) {
                     return bad("create: an engine component (v0: a create carries one of the script's own)".into());
                 }
+                if script.theirs.contains(&component) {
+                    return bad("create: another script's component (a create carries one of the script's own)".into());
+                }
                 let desc = store.registry().get(component).expect("bound at bind");
                 let row = &p[8 + name_len as usize..];
                 if row.len() != desc.size() {
@@ -2047,6 +2217,20 @@ fn parse_commands(
                     return bad("place_player: the position is out of range".into());
                 };
                 out.push(Cmd::Place { body, feet });
+            }
+            k if k == Command::Draw as u32 => {
+                if !plan.draws {
+                    return bad(format!("system {} does not declare draws", plan.name));
+                }
+                if p.len() != DRAW_LEN {
+                    return bad("draw: payload".into());
+                }
+                let row_index = u32_at(p, 0).expect("length checked");
+                let Some(&object) = chunk.get(row_index as usize) else { return bad("draw: no such row".into()) };
+                match local::Placed::from_payload(&p[4..]) {
+                    Ok(placed) => out.push(Cmd::Draw { object, placed }),
+                    Err(why) => return bad(format!("draw: {why}")),
+                }
             }
             k => return bad(format!("unknown command kind {k}")),
         }
@@ -2147,6 +2331,7 @@ impl Apply<'_> {
                         Err(e) => self.act_failed(object, e)?,
                     }
                 }
+                Cmd::Draw { .. } => return Err(Fault::BadCommand("draw: not a local pass".into())),
                 Cmd::Place { body, feet } => {
                     let acts = ctx.acts.ok_or_else(no_world)?;
                     match acts.place(store, body, feet) {

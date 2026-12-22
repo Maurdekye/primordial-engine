@@ -453,6 +453,9 @@ pub struct SimStats {
     /// refused.
     pub hand_modes: u64,
     pub hand_modes_refused: u64,
+    /// The player's own values of per-player fields sent as `Publish` ([`crate::own_values`]), and those refused.
+    pub publishes: u64,
+    pub publishes_refused: u64,
     /// Edits step 2 took from pe-api's queue that agreement took, and those it refused (app.md 3.1).
     pub edits: u64,
     pub edits_refused: u64,
@@ -806,6 +809,8 @@ pub struct Sim {
     stats: SimStats,
     /// The local player: this member's chain, and the hands step 2 reads. `None` runs no local input.
     local: Option<Local>,
+    /// The local player's local scripts ([`Sim::with_local_scripts`]).
+    local_scripts: Option<crate::local_scripts::LocalScripts>,
     /// The frame step 2 last submitted the local player's inputs for.
     input_frame: Option<Frame>,
     /// The stamp of the last frame's inputs: a frame whose stamp equals it thins its poses (app.md 3.2).
@@ -1218,7 +1223,7 @@ pub struct DesyncStanding {
 /// four bytes in hex, as [`ReplicaFacts::join_scripts`] names scripts.
 fn script_label(replica: &dyn Replica, module: &pe_seams::Hash) -> Option<String> {
     let s = crate::api::snapshot_of(replica)?;
-    let active = s.modules().iter().map(|(a, m)| (*a, m.author_module));
+    let active = s.shared_modules().map(|(a, m)| (*a, m.author_module));
     let pending = s.pending().iter().filter(|(_, p)| p.void.is_none()).map(|(a, p)| (*a, p.author_module));
     let (asset, _) = active.chain(pending).find(|(_, m)| m == module)?;
     Some(asset.iter().take(4).map(|b| format!("{b:02x}")).collect())
@@ -1230,12 +1235,13 @@ struct ReplicaFacts<'a>(&'a dyn Replica);
 impl WorldFacts for ReplicaFacts<'_> {
     fn holds_scripts(&self) -> bool {
         crate::api::snapshot_of(self.0)
-            .is_some_and(|s| !s.modules().is_empty() || s.pending().values().any(|c| c.void.is_none()))
+            .is_some_and(|s| s.shared_modules().next().is_some() || s.pending().values().any(|c| c.void.is_none()))
     }
 
     fn join_scripts(&self) -> Vec<crate::join::JoinScript> {
         let Some(s) = crate::api::snapshot_of(self.0) else { return Vec::new() };
-        let active = s.modules().iter().map(|(a, m)| (a, m.v(), m.author_module, m.source));
+        // A joiner builds these before it is a member; a local script it may build when it can (logic.md 7.5).
+        let active = s.shared_modules().map(|(a, m)| (a, m.v(), m.author_module, m.source));
         let pending = s.pending().iter().filter(|(_, p)| p.void.is_none());
         let mut out: BTreeMap<pe_seams::Hash, crate::join::JoinScript> = BTreeMap::new();
         for (asset, v, module, source) in active.chain(pending.map(|(a, p)| (a, p.v(), p.author_module, p.source))) {
@@ -1534,6 +1540,9 @@ fn voids_by_author(events: &[AgreeEvent], me: Option<MemberKey>) -> (std::collec
     (own, others)
 }
 
+/// What the log puts before the status line it quotes.
+const STATUS_SHOWN: &str = "status: shown: ";
+
 /// A status line's message with each number blanked to `#`, so "Behind by 3.2 s" and "Behind by 12.0 s" are one
 /// message: the log gets a line only when the message changes ([`Sim::show_status`]).
 fn status_kind(text: &str) -> String {
@@ -1593,6 +1602,8 @@ struct Local {
     /// The last `Move` sample agreement took (locomotion L3): its heading and head are the frame a later hand pose goes
     /// in while no newer sample is sent, and its press count tells a thinned frame whether it must still go.
     moved: Option<pe_world::MoveSample>,
+    /// This player's own values of per-player fields, and what of them was sent (logic.md 7.4, 7.5).
+    own: crate::own_values::OwnValues,
 }
 
 /// How long past its stamp a `Release`'s mark lasts at most ([`Local::let_go`]): far longer than a gap in the views
@@ -1667,6 +1678,9 @@ impl Drop for Sim {
         if self.ticked {
             self.beat().off();
         }
+        if let Some(l) = &self.local {
+            crate::own_looks::hide(&l.own.values);
+        }
     }
 }
 
@@ -1719,6 +1733,7 @@ impl Sim {
             hold: None,
             stats: SimStats::default(),
             local: None,
+            local_scripts: None,
             input_frame: None,
             input_stamp: None,
             lead,
@@ -2021,7 +2036,9 @@ impl Sim {
         if let Some(hook) = &mut self.net_hook {
             self.notices.extend(hook.take_notices());
         }
-        let joined = self.notices.iter().rev().find(|n| crate::join::is_join_news(n)).cloned();
+        // The status line's own log lines quote the news they show, so they aren't news themselves.
+        let news = |n: &&String| !n.starts_with(STATUS_SHOWN) && crate::join::is_join_news(n);
+        let joined = self.notices.iter().rev().find(news).cloned();
         if let Some(line) = joined {
             self.status_flash = Some((line, Instant::now() + self.status_flash_for));
             self.show_status();
@@ -3735,6 +3752,9 @@ impl Sim {
             crate::world::test_background_priority(!p.present);
         }
         self.present = p.present;
+        if let Some(t) = self.local_scripts.as_ref().filter(|_| p.present) {
+            t.show();
+        }
         self.source_view = None;
         self.status_logged = None;
         self.show_status();
@@ -3938,7 +3958,7 @@ impl Sim {
         let kind = line.as_deref().map(status_kind);
         if kind != self.status_logged {
             self.notices
-                .push(line.as_ref().map_or_else(|| "status: hidden".to_string(), |t| format!("status: shown: {t}")));
+                .push(line.as_ref().map_or_else(|| "status: hidden".to_string(), |t| format!("{STATUS_SHOWN}{t}")));
             self.status_logged = kind;
         }
         status.set(line);
@@ -4673,12 +4693,31 @@ impl Sim {
             grabs: BTreeMap::new(),
             released: BTreeMap::new(),
             moved: None,
+            own: Default::default(),
         });
         self
     }
 
     pub fn stats(&self) -> &SimStats {
         &self.stats
+    }
+
+    /// Runs this machine's local scripts (logic.md 7.5) for the local player, over `inbox`'s modules. After
+    /// [`Sim::with_local`] and [`Sim::with_present`]; without a local player there is nobody to run them for.
+    pub fn with_local_scripts(mut self, inbox: &pe_replica::logic::ModuleInbox) -> Sim {
+        if let Some(l) = &self.local {
+            let values = l.own.values.clone();
+            match crate::local_scripts::LocalScripts::spawn(inbox, l.chain.me(), values, self.clock.clone()) {
+                Ok(t) => {
+                    if self.present {
+                        t.show();
+                    }
+                    self.local_scripts = Some(t);
+                }
+                Err(e) => crate::err!("pe-app: local scripts don't run: no thread for them ({e})"),
+            }
+        }
+        self
     }
 
     /// Agreement's own statistics (S3's `stats`).
@@ -5013,6 +5052,10 @@ impl Sim {
                         if script {
                             self.script_stamp = Some(stamp);
                         }
+                        // A hand edit of a per-player field is the player's own value from now on (logic.md 7.4).
+                        if let Some(w) = crate::api::snapshot_of(&*self.replica) {
+                            l.own.edited(signed.entry.author, &sub.tx, &w, now);
+                        }
                         // Indexed now, not only when a view's record names it, so `edit()` answers for this machine's
                         // own change at once (@api-eng's Low on slice 1).
                         api.ports.shared.index_edit(signed.id(), Arc::new(sub.tx), bytes);
@@ -5138,6 +5181,26 @@ impl Sim {
                 }
                 for (id, object) in sent.released {
                     l.released.insert(id, (object, stamp, false));
+                }
+                // The player's own values of per-player fields (logic.md 7.5's sample): at most one a frame, after the
+                // hands, and none at a stamp that stands still, whose frame already took its share.
+                if !thin
+                    && !pe_replica::local_values::lock(&l.own.values).is_empty()
+                    && let Some(w) = crate::api::snapshot_of(&*self.replica)
+                {
+                    if let Some(agreed) = crate::api::agreed_of(&*self.replica) {
+                        l.own.tidy(&w, &agreed);
+                    }
+                    let inputs = self.replica.script_notes().order;
+                    for (at, value) in l.own.due(now, l.chain.me(), &w, &inputs) {
+                        match local::publish(&mut l.chain, &mut *self.agree, domain, stamp, at, value.clone()) {
+                            Some(_) => {
+                                self.stats.publishes += 1;
+                                l.own.sent(at, value, now);
+                            }
+                            None => self.stats.publishes_refused += 1,
+                        }
+                    }
                 }
             }
             self.input_frame = Some(ps);
@@ -5495,10 +5558,27 @@ impl Sim {
                     if failed.is_empty() {
                         d.d.set_builds_failed(&[]);
                     } else if let Some(s) = crate::api::snapshot_of(&*self.replica) {
+                        let rows = failed.iter().filter_map(|a| s.modules().get(a));
                         let modules: Vec<pe_seams::Hash> =
-                            failed.iter().filter_map(|a| s.modules().get(a).map(|row| row.author_module)).collect();
+                            rows.filter(|row| !row.local).map(|row| row.author_module).collect();
                         d.d.set_builds_failed(&modules);
                     }
+                }
+            }
+            if ((self.present && self.local.is_some()) || self.local_scripts.is_some())
+                && let Some(s) = crate::api::snapshot_of(&*self.replica)
+            {
+                if let Some(l) = &mut self.local {
+                    l.own.follow(&s);
+                }
+                let shown = self.local.as_ref().filter(|_| self.present);
+                // What the player's own values are drawn over, in the domain shown.
+                if let Some(l) = shown {
+                    crate::own_looks::show(l.chain.me(), &l.own.values, s.per_player_shared());
+                }
+                // The newest predicted state for this machine's local scripts.
+                if let Some(t) = &self.local_scripts {
+                    t.state(s, now);
                 }
             }
             if self.net.is_some() {
@@ -5770,7 +5850,8 @@ impl Sim {
             if self.present {
                 crate::cycles::refresh(&s, &notes.cycles);
             }
-            for line in watch.update(&s, &notes) {
+            let local = self.local_scripts.as_ref().map(|t| t.notes()).unwrap_or_default();
+            for line in watch.update(&s, &notes, &local) {
                 match line {
                     crate::scripts::Line::Out(l) => crate::out!("{l}"),
                     crate::scripts::Line::Err(l) => crate::err!("{l}"),
@@ -6643,6 +6724,98 @@ pub(crate) mod tests {
         (s, ports, clock, mine, tx)
     }
 
+    /// logic.md 7.5's sample, through step 2: the player's own value of a decoupled field, changed every frame, reaches
+    /// the world's feed as their input, at most every 100 ms and with its final value; a field no shared script reads
+    /// sends nothing; and the player's own hand edit becomes their local value and isn't sent twice.
+    #[test]
+    fn the_player_s_own_values_are_published_through_step_2() {
+        use pe_api::queue::Submission;
+        use pe_replica::local_values::Field;
+        use pe_sim::Component;
+        use pe_world::components::{Light, light_kind};
+        use pe_world::edit::{Op, Row, Scope, Target};
+        use pe_world::per_player::{FeedKey, Mode, ModeRow, Selector};
+        let (mut s, ports, clock, _w, tx) = script_window(None);
+        let me = crate::world::DEV_MEMBER;
+        // A `Light` row's bytes: kind, intensity, range, colour and the two spot angles.
+        let mut bytes = light_kind::POINT.to_le_bytes().to_vec();
+        [1.0f32, 5.0, 1.0, 1.0, 1.0, 0.0, 0.0].iter().for_each(|v| bytes.extend(v.to_le_bytes()));
+        let row = Row { component: Light::ID, instance: 0, bytes };
+        let mode = Some(ModeRow { mode: Mode::Decoupled, selector: Selector::Latest });
+        let of = |ops| Submission { tx: pe_world::edit::Transaction { ops, ..tx.clone() }, base: 1 };
+        let make = Op::Create { new: 0, parent: Target::Root, index: None, rows: vec![row] };
+        let on = |field| Op::SetFieldMode { id: Target::New(0), component: Light::ID, field, mode };
+        ports.queue.submit(of(vec![make, on(1), on(2)])).expect("room");
+        let mut f = 0u64;
+        let mut tick = |s: &mut Sim| {
+            f += 1;
+            s.tick(clock.host_time_of(Frame(f))).expect("ticked");
+        };
+        (0..4).for_each(|_| tick(&mut s));
+        let world = |s: &Sim| crate::api::snapshot_of(&*s.replica).expect("a pe-world replica");
+        let w = world(&s);
+        let lamp = w.per_player().modes.keys().find_map(|k| k.object).expect("the lamp is made and decoupled");
+        let at = |field| Field { object: lamp, component: Light::ID, field };
+        let fed = |s: &Sim| {
+            let key = FeedKey { object: lamp, component: Light::ID, field: 1, member: me };
+            world(s).per_player().feed.get(&key).map(|v| f32::from_le_bytes(v.value[..].try_into().unwrap()))
+        };
+        let own = |s: &mut Sim, v: f32| {
+            let own = &s.local.as_mut().unwrap().own;
+            pe_replica::local_values::lock(&own.values).set(at(1), &v.to_le_bytes())
+        };
+        // Nobody reads the field yet: a changing value sends nothing.
+        for k in 0..20 {
+            own(&mut s, k as f32);
+            tick(&mut s);
+        }
+        assert_eq!((s.stats().publishes, fed(&s)), (0, None));
+        // A shared script that binds `Light`: from the next order on.
+        s.local.as_mut().unwrap().own = Default::default();
+        s.local.as_mut().unwrap().own.also_read.insert(Light::ID);
+        let second = u64::from(RATE.hz());
+        for k in 0..second {
+            own(&mut s, 100.0 + k as f32);
+            tick(&mut s);
+        }
+        let sent = s.stats().publishes;
+        assert!((8..=11).contains(&sent), "at most every 100 ms while it changes: {sent}");
+        (0..second / 5).for_each(|_| tick(&mut s));
+        assert_eq!(fed(&s), Some(100.0 + (second - 1) as f32), "the final value is in the feed");
+        let settled = s.stats().publishes;
+        assert!(settled <= sent + 1);
+        // A hand edit of the player's own value: local from then on, and not published again.
+        let value = 7.0f32.to_le_bytes().to_vec();
+        let edit = Op::SetFieldIn {
+            id: Target::Existing(lamp),
+            component: Light::ID,
+            instance: 0,
+            field: 1,
+            value,
+            scope: Scope::Mine,
+        };
+        ports.queue.submit(of(vec![edit])).expect("room");
+        (0..second / 2).for_each(|_| tick(&mut s));
+        assert_eq!(fed(&s), Some(7.0));
+        let values = s.local.as_ref().unwrap().own.values.clone();
+        let mine = pe_replica::local_values::lock(&values).get(&at(1)).map(<[u8]>::to_vec);
+        assert_eq!(mine, Some(7.0f32.to_le_bytes().to_vec()));
+        assert_eq!((s.stats().publishes, s.stats().publishes_refused), (settled, 0));
+        // It is what the renderer draws, and so is what a local script sets next, before any step; once the session
+        // ends, nothing of it is. Other tests' sessions show theirs in between, so this one's is looked for until seen.
+        let seen = |s: &mut Sim, tick: &mut dyn FnMut(&mut Sim)| {
+            (0..1000).find_map(|_| {
+                tick(s);
+                crate::own_looks::shown_of(&values).map(|(looks, _)| looks.get(&lamp).and_then(|l| l.light_intensity))
+            })
+        };
+        assert_eq!(seen(&mut s, &mut tick), Some(Some(7.0)));
+        own(&mut s, 3.0);
+        assert_eq!(seen(&mut s, &mut tick), Some(Some(3.0)));
+        drop(s);
+        assert!(crate::own_looks::shown_of(&values).is_none(), "gone with its session");
+    }
+
     /// app.md 4, path 1 of @engine-architect's M1 on 1.6: a script commit pe-api queued before the joiner's ready
     /// reaches step 2's drain in the ready tick. The drain holds it back as `Unavailable`, sending nothing, while other
     /// edits go ahead; pe-api's flag is set in the same tick; once the window closes the commit is submitted.
@@ -7185,6 +7358,37 @@ pub(crate) mod tests {
         std::thread::sleep(Duration::from_millis(300));
         s.tick(clock.host_time_of(Frame(3))).expect("ticked");
         assert_eq!(status.get(), None, "down after it");
+    }
+
+    /// A join's line that comes back from under another message is logged again, and that log line isn't taken for a
+    /// second join: the player would read "status: shown: X joined the session.", and longer each time.
+    #[test]
+    fn a_join_s_line_logged_again_isn_t_shown_as_news() {
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let me = crate::world::DEV_MEMBER;
+        let world = pe_world::preset::ball_pit(7, pe_world::BlobStore::default(), pe_seams::Pos::ORIGIN);
+        let replica = crate::world::ball_pit_replica_over(world, &[me], me, RATE, clock.clone(), runner(), |w| {
+            crate::fault::FaultWorld::new(w, None)
+        })
+        .expect("pit");
+        let status = Arc::new(pe_render::notices::StatusLine::default());
+        let agree = Box::new(SoloAgreement::new(LineId::origin()));
+        let mut s = Sim::new(agree, Box::new(replica), clock.clone(), Arc::new(FrameSlot::new()), Budget::new(RATE))
+            .with_local(me, [7; 32], Arc::new(StillHands([0.0, 1.0, -0.4])))
+            .with_status(status.clone())
+            .with_status_flash_for(Duration::from_secs(600));
+        let line = crate::join::joined(pe_seams::MemberKey([0x0b; 32]));
+        s.notices.push(line.clone());
+        let _ = s.take_notices();
+        let until = s.status_flash.as_ref().expect("up").1;
+        s.status_own = Some("Behind by 4.2 s".to_string());
+        s.show_status();
+        s.status_own = None;
+        s.show_status();
+        let said = s.take_notices();
+        assert!(said.contains(&format!("{STATUS_SHOWN}{line}")), "logged again as it came back: {said:?}");
+        assert_eq!(status.get().as_deref(), Some(line.as_str()), "the line as it was");
+        assert_eq!(s.status_flash.as_ref().expect("up").1, until, "and its time isn't started again");
     }
 
     /// `--slow-frame` ([`crate::slowframe`]) is on the status line while it is on, ahead of any other status, and in
@@ -11871,7 +12075,8 @@ pub(crate) mod tests {
             "B's pairs end catching up, not desynced: {:?}",
             seen.b_out_pairs
         );
-        let told = seen.b_notices.iter().any(|n| n.contains("Out of sync") && n.contains("no member holds it"));
+        let told =
+            seen.b_notices.iter().any(|n| n.contains("Out of sync") && n.contains(crate::join::NO_HISTORY_KEEPER));
         assert!(told, "B's player wasn't told why its world parts: {:?}", seen.b_notices);
         assert!(!seen.b_catching_up_at_end, "B's status still says it is catching up: {seen}");
     }
@@ -18068,6 +18273,18 @@ pub(crate) mod tests {
         hub: &Hub,
         f: impl Fn(&mut pe_agree::NodeConfig),
     ) -> Vec<(Sim, Arc<FrameSlot>, MemberKey, Arc<std::sync::Mutex<Vec<NetEvent>>>)> {
+        agreeing_in(n, clock, hub, f, |_| {})
+    }
+
+    /// [`agreeing`] in a world every member's machine changes by `founded` before the start.
+    #[allow(clippy::type_complexity)]
+    fn agreeing_in(
+        n: usize,
+        clock: &Arc<dyn FrameClock>,
+        hub: &Hub,
+        f: impl Fn(&mut pe_agree::NodeConfig),
+        founded: impl Fn(&mut pe_world::World),
+    ) -> Vec<(Sim, Arc<FrameSlot>, MemberKey, Arc<std::sync::Mutex<Vec<NetEvent>>>)> {
         use pe_agree::Node;
         use pe_seams::Pos;
         use pe_seams::agree::{Cut, CutRef};
@@ -18083,7 +18300,8 @@ pub(crate) mod tests {
             let mut config = crate::genesis::world_node(line, members.clone(), genesis);
             f(&mut config);
             let node = Node::new(config, Box::new(keys.signer(i)), Box::new(keys.clone()), HostTime(0));
-            let world = pe_world::preset::ball_pit_with(5, pe_world::BlobStore::default(), Pos::ORIGIN, 8);
+            let mut world = pe_world::preset::ball_pit_with(5, pe_world::BlobStore::default(), Pos::ORIGIN, 8);
+            founded(&mut world);
             let replica =
                 crate::world::ball_pit(world, &members, me, RATE, clock.clone(), runner()).expect("a replica");
             let slot = Arc::new(FrameSlot::new());
@@ -18095,6 +18313,75 @@ pub(crate) mod tests {
             pair.push((sim, slot, me, events));
         }
         pair
+    }
+
+    /// Two players' own values of one decoupled field (logic.md 7.5): each changes theirs every frame at once, both
+    /// machines end with the same two published values, each player keeps their own local one, and the shared value of
+    /// the field never moves.
+    #[test]
+    fn two_players_own_values_reach_both_machines_and_neither_takes_the_other_s() {
+        use pe_replica::local_values::{Field, lock};
+        use pe_seams::{Class, Outcome, test_util};
+        use pe_sim::Component;
+        use pe_world::components::{Light, light_kind};
+        use pe_world::edit::{Actor, Op, Target, Transaction};
+        use pe_world::per_player::{Mode, ModeRow, Selector};
+        let lamp = ObjectId::from_u128(0x1a3b);
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let hub = Hub::default();
+        let founded = |w: &mut pe_world::World| {
+            let keys = test_util::TestKeys::new(11, 2);
+            let by = keys.key(0);
+            w.set_member(by, pe_world::perm::EDIT);
+            w.create(lamp, None, by, pe_world::GENESIS).expect("a lamp");
+            w.insert(lamp, Light { kind: light_kind::POINT, intensity: 1.0, range: 5.0, ..Light::default() })
+                .expect("its light");
+            let mode = Some(ModeRow { mode: Mode::Decoupled, selector: Selector::Latest });
+            let op = Op::SetFieldMode { id: Target::Existing(lamp), component: Light::ID, field: 1, mode };
+            let tx = Transaction {
+                inline: vec![],
+                actor: Actor::Person,
+                label: None,
+                preconditions: vec![],
+                ops: vec![op],
+                blobs: vec![],
+            };
+            let e = test_util::EntryBuilder::new(&keys, 0).next(Class::Edit, Frame(0), tx.encode().into());
+            let (o, _) = w.apply_edit(Frame(0), &e);
+            assert!(matches!(o, Outcome::Applied { .. }), "{o:?}");
+            w.set_member(by, 0);
+        };
+        let mut pair = agreeing_in(2, &clock, &hub, |_| {}, founded);
+        let at = Field { object: lamp, component: Light::ID, field: 1 };
+        for (sim, ..) in &mut pair {
+            sim.local.as_mut().expect("a player").own.also_read.insert(Light::ID);
+        }
+        let set = |sim: &Sim, v: f32| lock(&sim.local.as_ref().expect("a player").own.values).set(at, &v.to_le_bytes());
+        let last = 120u64;
+        for f in 1..=last + 120 {
+            if f <= last {
+                set(&pair[0].0, 100.0 + f as f32);
+                set(&pair[1].0, 500.0 + f as f32);
+            }
+            tick_at(&mut pair, &clock, &hub, &[0, 1], f);
+        }
+        let ends = [100.0 + last as f32, 500.0 + last as f32];
+        let (a, b) = (pair[0].2, pair[1].2);
+        let expected = std::collections::BTreeMap::from([(a, ends[0]), (b, ends[1])]);
+        for (i, (sim, ..)) in pair.iter().enumerate() {
+            let w = crate::api::snapshot_of(&*sim.replica).expect("a pe-world replica");
+            let feed: std::collections::BTreeMap<_, _> = (w.per_player().feed.iter())
+                .map(|(k, v)| (k.member, f32::from_le_bytes(v.value[..].try_into().expect("a float"))))
+                .collect();
+            assert_eq!(feed, expected, "machine {i} holds both players' final values");
+            let mine = lock(&sim.local.as_ref().expect("a player").own.values).get(&at).map(<[u8]>::to_vec);
+            assert_eq!(mine, Some(ends[i].to_le_bytes().to_vec()), "player {i} keeps their own");
+            let row = w.store().get_raw(Light::ID, lamp).expect("the lamp").to_vec();
+            assert_eq!(row[4..8], 1.0f32.to_le_bytes(), "the shared value");
+            let n = sim.stats().publishes;
+            assert!((18..=24).contains(&n), "2 s at most every 100 ms, and the final value: {n}");
+            assert_eq!(sim.stats().publishes_refused, 0);
+        }
     }
 
     /// A hook that only reports the links a test says pe-net lost (`Lost`, transport.md 6.5).

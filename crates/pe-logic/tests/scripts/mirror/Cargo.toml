@@ -1,0 +1,16 @@
+# A test script for pe-replica (docs/spec/logic.md 7.5): it uses another script's component (`tests/local_host.rs`). Its
+# own workspace, built for wasm32 through the build service.
+[package]
+name = "mirror"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+pe-sdk = { path = "../../../../pe-sdk" }

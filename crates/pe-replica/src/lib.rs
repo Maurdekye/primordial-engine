@@ -25,6 +25,7 @@ pub mod hands;
 pub mod l4dry;
 pub mod l4log;
 pub mod l4mask;
+pub mod local_values;
 pub mod logic;
 pub mod mock;
 pub mod offloop;

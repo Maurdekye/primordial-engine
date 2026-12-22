@@ -165,6 +165,9 @@ pub enum Op {
         sdk: Hash,
         author_module: Hash,
         activate_at: u64,
+        /// The version is a local script's (logic.md 7.5): it becomes the current one in this commit, with no
+        /// attestation. Op tag 17 when set, else 9 as before.
+        local: bool,
     },
     /// A voter's attestation that it built version `version` (V) of script `script` into module `module`, passing
     /// every check of logic.md 6.2 step 3 (6.2a; 7.9). The only op of its transaction; it needs no `EDIT`, only to
@@ -262,7 +265,16 @@ impl Op {
             sdk,
             author_module,
             activate_at,
+            local: false,
         }
+    }
+
+    /// This `CommitScript` as a local script's (logic.md 7.5). Any other op is returned as it is.
+    pub fn as_local(mut self) -> Op {
+        if let Op::CommitScript { local, .. } = &mut self {
+            *local = true;
+        }
+        self
     }
 }
 
@@ -505,8 +517,10 @@ impl Transaction {
                     }
                     w.raw(&b);
                 }
-                Op::CommitScript { script, base, archive, toolchain, sdk, author_module, activate_at, .. } => {
-                    w.u8(9);
+                Op::CommitScript {
+                    script, base, archive, toolchain, sdk, author_module, activate_at, local, ..
+                } => {
+                    w.u8(if *local { 17 } else { 9 });
                     match script {
                         AssetTarget::Existing(a) => {
                             w.u8(0);
@@ -829,7 +843,7 @@ impl<'a> R<'a> {
                     }
                     Op::Register { components, modes }
                 }
-                9 => {
+                tag @ (9 | 17) => {
                     let script = match self.u8()? {
                         0 => AssetTarget::Existing(self.arr()?),
                         1 => AssetTarget::New(u32::from_le_bytes(self.arr()?)),
@@ -849,6 +863,7 @@ impl<'a> R<'a> {
                         sdk: Hash(self.arr()?),
                         author_module: Hash(self.arr()?),
                         activate_at: u64::from_le_bytes(self.arr()?),
+                        local: tag == 17,
                     }
                 }
                 10 => Op::AttestBuild { script: self.arr()?, version: Hash(self.arr()?), module: Hash(self.arr()?) },

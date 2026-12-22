@@ -147,6 +147,7 @@ fn main() {
         ui: None,
         moves: None,
         walk: Default::default(),
+        on_frame: None,
         snapshot: std::env::args().nth(2).map(|p| (Duration::from_secs(5), p.into())),
     };
     let r = run_desktop(cfg, slot, Arc::new(DesktopHandFeed::default()), Box::new(Print)).expect("desktop");
