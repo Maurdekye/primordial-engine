@@ -15,6 +15,8 @@
 //!   processes in it, so two children in one could take each other over.
 //! - It may read the program's own file because [`admit`] says so on that file, and on nothing else.
 //! - Windows gives every container a folder and a registry key of its own to write to. [`seal`] takes them away.
+//! - `win32k`, the part of the kernel that draws windows, large and often broken into, doesn't answer it. So the program can't
+//!   use `user32.dll` or what needs it, such as `shell32.dll`: they don't even start (0xC0000142).
 //! - The job's memory limit doesn't count memory made to be shared, even when no one shares it. [`watch`] does, and ends a
 //!   child that has too much.
 
@@ -31,8 +33,9 @@ use std::time::Duration;
 
 use windows_sys::Wdk::System::Threading::{NtQueryInformationProcess, ProcessVmCounters};
 use windows_sys::Win32::Foundation::{
-    ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_INVALID_ACL, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, GetLastError,
-    HANDLE, HANDLE_FLAG_INHERIT, LocalFree, SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT, WIN32_ERROR,
+    ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_INVALID_ACL, ERROR_PATH_NOT_FOUND,
+    ERROR_SUCCESS, GetLastError, HANDLE, HANDLE_FLAG_INHERIT, LocalFree, SetHandleInformation, WAIT_OBJECT_0,
+    WAIT_TIMEOUT, WIN32_ERROR,
 };
 use windows_sys::Win32::Security::Authorization::{
     ACCESS_MODE, ConvertSidToStringSidW, ConvertStringSidToSidW, EXPLICIT_ACCESS_W, GRANT_ACCESS,
@@ -67,8 +70,9 @@ use windows_sys::Win32::System::Threading::{
     DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, GetExitCodeProcess,
     InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcessToken,
     PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-    PROC_THREAD_ATTRIBUTE_JOB_LIST, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, PROCESS_INFORMATION,
-    STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
+    PROC_THREAD_ATTRIBUTE_JOB_LIST, PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY,
+    PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW,
+    TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
 use windows_sys::core::PWSTR;
@@ -86,6 +90,8 @@ const STORAGE: &str = concat!(
 );
 /// `PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT`: what makes the container less privileged.
 const OPT_OUT: u32 = 1;
+/// `PROCESS_CREATION_MITIGATION_POLICY_WIN32K_SYSTEM_CALL_DISABLE_ALWAYS_ON`.
+const WINDOWLESS: u64 = 1 << 28;
 /// `SE_GROUP_INTEGRITY`.
 const INTEGRITY: u32 = 0x20;
 /// `HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS)`.
@@ -154,24 +160,31 @@ fn unset_as(what: &str, code: i32) -> Error {
 /// A container no other child is in, for as long as the handle lives: its name. The handle is a named object, which the
 /// system frees with the game however it ends; its name is one for the whole PC, so another copy of the game sees it.
 fn claim() -> Result<(String, OwnedHandle), Error> {
+    let mut other = None;
     for i in 0..MOST {
         let name = format!("{CONTAINER}{i}");
         let object = wide(format!(r"Global\{name}"));
         // SAFETY: a name that ends in 0 and outlives the call; the handle, once checked, is ours alone.
         unsafe {
             let h = CreateMutexW(null(), 0, object.as_ptr());
-            let there = GetLastError() == ERROR_ALREADY_EXISTS;
+            let why = GetLastError();
             if h.is_null() {
-                // Another player's on this PC.
+                // Another player's on this PC, or something is wrong.
+                if why != ERROR_ACCESS_DENIED {
+                    other = Some(why);
+                }
                 continue;
             }
             let h = OwnedHandle::from_raw_handle(h);
-            if !there {
+            if why != ERROR_ALREADY_EXISTS {
                 return Ok((name, h));
             }
         }
     }
-    Err(Error::NoSandbox(format!("{MOST} are running already")))
+    Err(match other {
+        Some(e) => unset_as("a container of its own", e as i32),
+        None => Error::NoSandbox(format!("{MOST} are running already")),
+    })
 }
 
 /// A container's identity, its profile registered.
@@ -604,8 +617,8 @@ pub fn start(program: &Path, args: &[OsString], input: File, limits: &Limits, la
         CapabilityCount: 0,
         Reserved: 0,
     };
-    let opt_out = OPT_OUT;
-    let mut list = Attributes::new(4)?;
+    let (opt_out, windowless) = (OPT_OUT, WINDOWLESS);
+    let mut list = Attributes::new(5)?;
     // SAFETY: each value is of the kind its attribute takes, and declared above, so it outlives `list`.
     unsafe {
         let (h, n) = ((&raw const theirs).cast(), size_of_val(&theirs));
@@ -618,6 +631,10 @@ pub fn start(program: &Path, args: &[OsString], input: File, limits: &Limits, la
         if container.is_some() && layers.lesser {
             let (o, n) = ((&raw const opt_out).cast(), size_of_val(&opt_out));
             list.set(PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY, o, n, "the container's lesser rights")?;
+        }
+        if layers.windowless {
+            let (w, n) = ((&raw const windowless).cast(), size_of_val(&windowless));
+            list.set(PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY, w, n, "the end of its window calls")?;
         }
     }
     let mut start = STARTUPINFOEXW::default();

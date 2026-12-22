@@ -68,6 +68,8 @@ const ALLOWED: &[c_long] = &[
     libc::SYS_pread64,
     libc::SYS_lseek,
     libc::SYS_close,
+    // A second number for a file it has: how `ffmpeg` opens its input.
+    libc::SYS_dup,
     libc::SYS_fstat,
     libc::SYS_munmap,
     libc::SYS_mremap,
@@ -189,7 +191,7 @@ fn filter() -> Vec<sock_filter> {
         op(ANSWER, 0, 0, ALLOW),
         op(ANSWER, 0, 0, refuse(libc::EPERM)),
     ]);
-    // An open file's flags, and a second number for one it has already: `ffmpeg` reads its input by one.
+    // An open file's flags, and a second number for one it has already (`dup` by its other name).
     f.extend([
         op(IF_IS, 0, 6, nr(libc::SYS_fcntl)),
         op(LOAD, 0, 0, low(1)),

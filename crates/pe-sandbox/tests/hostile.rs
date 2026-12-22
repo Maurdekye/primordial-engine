@@ -119,6 +119,14 @@ fn hostile(what: &str, args: &[String]) -> Result<(), String> {
                 _ => Ok(()),
             }
         }
+        // The library for windows, which can't start where `win32k` doesn't answer.
+        #[cfg(windows)]
+        "window" => {
+            let name: Vec<u16> = "user32.dll".encode_utf16().chain([0]).collect();
+            // SAFETY: a name that ends in 0. The library is Windows' own, and stays.
+            let h = unsafe { windows_sys::Win32::System::LibraryLoader::LoadLibraryW(name.as_ptr()) };
+            if h.is_null() { Err(text(std::io::Error::last_os_error())) } else { Ok(()) }
+        }
         // Threads are its own business.
         "threads" => {
             let t: Vec<_> = (0..4u64).map(|i| std::thread::Builder::new().spawn(move || i * i)).collect();
@@ -190,12 +198,20 @@ fn cores() -> usize {
     all
 }
 
-/// Standard input as the file it is, through a handle of its own: `ffmpeg` too makes one to read by.
+/// Standard input as the file it is, through a handle of its own: `ffmpeg` too makes one to read by, on Linux by the plain
+/// `dup`. The library's way is tried there too.
 fn input() -> File {
     #[cfg(unix)]
     {
         use std::os::fd::AsFd;
-        File::from(std::io::stdin().as_fd().try_clone_to_owned().expect("an input"))
+        use std::os::fd::FromRawFd;
+        drop(std::io::stdin().as_fd().try_clone_to_owned().expect("an input"));
+        // SAFETY: a new number for standard input, checked, and this file's alone.
+        unsafe {
+            let fd = libc::dup(0);
+            assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+            File::from_raw_fd(fd)
+        }
     }
     #[cfg(windows)]
     {
@@ -262,11 +278,27 @@ fn attempt(a: &[&str], input: File, layers: Layers) -> (String, Option<i64>) {
     end_of(start_with(&me(), &args_of(a), input, &Limits::default(), layers).unwrap_or_else(|e| panic!("{a:?}: {e}")))
 }
 
-const ALL: Layers =
-    Layers { walls: true, lesser: true, reduced: true, sealed: true, own: true, landlock: true, limits: true };
-const NONE: Layers =
-    Layers { walls: false, lesser: false, reduced: false, sealed: false, own: false, landlock: false, limits: false };
-const WALLS: Layers = Layers { landlock: false, limits: false, ..ALL };
+const ALL: Layers = Layers {
+    walls: true,
+    lesser: true,
+    reduced: true,
+    sealed: true,
+    own: true,
+    windowless: true,
+    landlock: true,
+    limits: true,
+};
+const NONE: Layers = Layers {
+    walls: false,
+    lesser: false,
+    reduced: false,
+    sealed: false,
+    own: false,
+    windowless: false,
+    landlock: false,
+    limits: false,
+};
+const WALLS: Layers = Layers { windowless: false, landlock: false, limits: false, ..ALL };
 /// Windows' ordinary container: [`WALLS`] without its lesser rights, and with the player's own token.
 const ORDINARY: Layers = Layers { lesser: false, reduced: false, ..WALLS };
 /// [`WALLS`] with the player's own token.
@@ -278,6 +310,8 @@ const UNSEALED: Layers = Layers { sealed: false, ..WALLS };
 const SHARED: Layers = Layers { own: false, ..ALL };
 const LANDLOCK: Layers = Layers { landlock: true, ..NONE };
 const LIMITS: Layers = Layers { limits: true, ..NONE };
+#[cfg(windows)]
+const WINDOWLESS: Layers = Layers { windowless: true, ..NONE };
 
 /// One row: done with no layer; refused with all of them, and by each of `each` alone.
 fn refused(a: &[&str], each: &[Layers]) {
@@ -416,10 +450,11 @@ fn no_processes() {
     }
 }
 
-/// Windows: a name kept where the clipboard is, which the job closes.
+/// Windows: no windows, and a name kept where the clipboard is, which the job closes.
 fn no_desktop() {
     #[cfg(windows)]
     {
+        refused(&["window"], &[WINDOWLESS]);
         use windows_sys::Win32::System::DataExchange::{GlobalAddAtomW, GlobalDeleteAtom};
         let name = format!("pe-sandbox-{}", std::process::id());
         let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();

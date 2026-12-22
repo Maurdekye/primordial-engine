@@ -78,6 +78,8 @@ pub struct Layers {
     pub sealed: bool,
     /// Windows: no other child is in the same container.
     pub own: bool,
+    /// Windows: the part of the kernel that draws windows (`win32k`) doesn't answer it.
+    pub windowless: bool,
     /// Linux: Landlock, where the kernel has it.
     pub landlock: bool,
     /// Windows: the job's limits. Linux: the resource limits.
@@ -85,8 +87,16 @@ pub struct Layers {
 }
 
 impl Layers {
-    const ALL: Layers =
-        Layers { walls: true, lesser: true, reduced: true, sealed: true, own: true, landlock: true, limits: true };
+    const ALL: Layers = Layers {
+        walls: true,
+        lesser: true,
+        reduced: true,
+        sealed: true,
+        own: true,
+        windowless: true,
+        landlock: true,
+        limits: true,
+    };
 }
 
 /// Why nothing was started.
