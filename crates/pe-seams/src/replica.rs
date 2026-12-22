@@ -316,6 +316,13 @@ pub trait EntrySource {
     fn keep_from(&mut self, tail: Frame) {
         let _ = tail;
     }
+    /// (S2 v1.38; M3 A8 1f) The lowest frame a late entry's re-run still reads, while one waits, runs or has a
+    /// follow-up waiting; `None` with none. Told each advance, before [`EntrySource::keep_from`]. It can be below the
+    /// tail told there: a history job reads up from a fetched image below it. A source with a log on disk keeps it from
+    /// here. A source that wraps another forwards it. The default keeps nothing extra.
+    fn rerun_reads_from(&mut self, from: Option<Frame>) {
+        let _ = from;
+    }
     /// S3's verdict on an entry a final cut it has reported voided: [`crate::AgreeEvent::Voided`]'s reason. The
     /// replica's [`Outcome::Dropped`] record copies it, so every honest member gives one entry the same reason (S2
     /// v1.5; @design-reviewer's Medium on f13cd045). `None` for an entry no final cut has voided (yet). (S2 v1.15)

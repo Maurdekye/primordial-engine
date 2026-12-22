@@ -2591,6 +2591,16 @@ impl<W: WorldModel> ReplicaImpl<W> {
         valid.max(self.reported_tail.unwrap_or(Frame(0))).min(floor)
     }
 
+    /// (M3 A8 1f, @diverge-eng's rule) The lowest frame a re-run that waits, runs or has a follow-up waiting still
+    /// reads ([`EntrySource::rerun_reads_from`]): the tail, since a waiting change's job starts from the newest valid
+    /// state at or below it, and the running job's feed, which a history job starts below the tail. `None` with no
+    /// re-run. A module that may still come isn't one: without the entries it takes the late module's lost path.
+    fn rerun_reads_low(&self) -> Option<Frame> {
+        let fed = self.rerun.as_ref().map(|_| self.rerun_fed);
+        let reads = [fed, self.rerun_pending, self.rerun_followup].into_iter().flatten().min()?;
+        Some(reads.min(self.tail()))
+    }
+
     /// Whether a kept state at `k` with `vector` can be the tail: equal to the fold's mark there (the held set's
     /// vector), where the fold has one; otherwise `flag`, its validity since it was made (a derived state's always,
     /// as a change below one drops it; a kept final cut's from its birth, [`Self::move_floor`], until a change below
@@ -10497,6 +10507,7 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         self.trim_entry_log(tail);
         let dropped = self.ring.trim(self.config.policy, self.frame, self.floor_frame(), tail);
         self.derive(dropped);
+        source.rerun_reads_from(self.rerun_reads_low());
         if self.horizon.is_some() {
             let tail = self.tail();
             debug_assert!(

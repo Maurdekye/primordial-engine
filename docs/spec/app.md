@@ -1127,6 +1127,19 @@ with @fable-reviewer's refinements, and):
      simulation resumes after 2 s or more, the console and the notices say "This game was stuck for 14 s; catching
      up." A frozen frame loop or process shows nothing until it resumes; the stall watch logs it.
 
+   **The entry log on this PC's disk** (M3 A8 1f, crate::log_notes; agreement.md 5): what a silent player missed is kept
+   until they're back, however long, so that their work can merge. The console and the in-world notices say:
+   - To admins, at 1 GB kept for one absence and at each doubling: "Your game and player 1a2b's haven't kept up with
+     each other for a while. This PC is keeping what happened since, so they can merge: 2.1 GB so far." (Players have no
+     control yet that ends it; freeing disk space is what they can do.)
+   - To anyone whose PC is down to 5 GB free and lets the oldest absence go: "This PC is low on disk space, so it
+     deleted what it was keeping for player 1a2b. Your games may no longer be able to merge." Other players' PCs may
+     still keep it.
+   - Before this PC's own work that no other player has received goes the same way, at 6 GB free and at least a minute
+     ahead: "This PC is low on disk space. Free some now, or what you did that hasn't reached any other player can no
+     longer merge into their game." If it goes: "This PC ran low on disk space, so what you did that hadn't reached any
+     other player can no longer merge into their game."
+
    **Pairs out of sync** (M2 F2, crate::desync; @fable-reviewer's design note "frame signatures replace the vote",
    4.1; the coordinator's rulings C1-C4): every member signs its state at each signature frame, and each machine
    compares the signatures it holds, pair by pair (agreement.md, frame signatures). A pair is in step when a digest

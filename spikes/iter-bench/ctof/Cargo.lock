@@ -2355,6 +2355,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "bytes",
+ "libc",
  "pe-log",
  "pe-seams",
 ]

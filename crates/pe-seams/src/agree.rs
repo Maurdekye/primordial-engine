@@ -561,6 +561,21 @@ impl StoreIo {
     }
 }
 
+/// (S3 v1.31; M3 A8 1f) What the driver tells the player about the entry log on this machine's disk
+/// ([`Agreement::log_notes`]). Each is about this machine's own disk alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogNote {
+    /// The log kept for `member`'s absence, past what is always kept, reached `bytes`: at 1 GiB, then at each
+    /// doubling.
+    Growing { member: MemberKey, bytes: u64 },
+    /// The drive is nearly full, and what this member did that nobody has received yet goes next.
+    OwnGoesNext,
+    /// The drive was full to the floor, so `member`'s absence went: its work can no longer merge on this machine.
+    LetGo { member: MemberKey },
+    /// This member's own work that nobody had received went with it ([`LogNote::OwnGoesNext`] came before).
+    OwnLetGo,
+}
+
 /// (S3 v1.30.) [`Agreement::disk_io`]: the spill's and the deferred store's file calls.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DiskIo {
@@ -573,6 +588,10 @@ pub struct DiskIo {
     /// cap (the spill broke there; a slow disk, told apart from a failed call).
     pub spill_pending_bytes: u64,
     pub spill_overflows: u64,
+    /// (S3 v1.31) The spill's bytes on disk (and pending), and the free bytes on its drive as last read, if they could
+    /// be.
+    pub spill_bytes: u64,
+    pub spill_free: Option<u64>,
 }
 
 impl DiskIo {
@@ -691,6 +710,11 @@ pub trait Agreement: EntrySource + Send {
     /// trace takes its change over a tick. Zero in a source without disk stores.
     fn disk_io(&self) -> DiskIo {
         DiskIo::default()
+    }
+
+    /// (S3 v1.31) Drain what the driver tells the player about the entry log on disk. Empty in a source without one.
+    fn log_notes(&mut self) -> Vec<LogNote> {
+        Vec::new()
     }
 
     /// Drain the events since the last call.

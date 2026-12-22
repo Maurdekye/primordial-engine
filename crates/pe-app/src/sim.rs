@@ -4465,10 +4465,15 @@ impl Sim {
         }
     }
 
-    /// P2-8 (@coordinator-opus): a late action's re-run needed history this machine no longer keeps (past the spill's
-    /// disk cap, a failed disk, or no spill), so the replica repairs from the other players. The player is told, at
-    /// most once a minute, not only the log ([`SPILL_NOTICE`]).
+    /// P2-8 (@coordinator-opus): a late action's re-run needed history this machine no longer keeps (past what the
+    /// log on disk is kept for, a failed disk, or no spill), so the replica repairs from the other players. The player
+    /// is told, at most once a minute, not only the log ([`SPILL_NOTICE`]).
     fn check_spill(&mut self, now: HostTime) {
+        let notes = self.agree.log_notes();
+        if !notes.is_empty() {
+            let admin = self.is_admin(self.local_member());
+            self.notices.extend(notes.into_iter().filter_map(|n| crate::log_notes::line(n, admin)));
+        }
         let stats = self.agree.stats();
         // v0.1.3 P2-2 (@fable-reviewer): a store for waiting entries that failed sheds everything past memory from then
         // on; said once in the log, not silently.

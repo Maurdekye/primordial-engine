@@ -31,6 +31,9 @@ use crate::codec::{self, MAX_FETCH, Wire};
 use crate::core::{self, Timing};
 use crate::mutants::Mutation;
 
+/// What the log on disk is kept for, and what goes when its drive is nearly full (M3 A8 1f).
+pub(crate) mod log_keep;
+
 /// The NoSignatureCheck mutation's verifier.
 struct AcceptAll;
 
@@ -724,6 +727,8 @@ pub struct Node {
     horizon_high: std::cell::Cell<Option<Frame>>,
     /// The tail the replica's history below its floor needs (`keep_from`), forward only.
     keep_tail: Option<Frame>,
+    /// (M3 A8 1f) What the log on disk is kept for.
+    log_keep: log_keep::LogKeep,
     changed_from: Option<Frame>,
     /// (M3 A8, 1c-1) The lowest frame whose membership entries changed since [`EntrySource::take_members_from`] was read.
     members_from: Option<Frame>,
@@ -1379,13 +1384,14 @@ impl Node {
         node
     }
 
-    /// (M2 F6) Start, or start again, from an image at `base.frame`: the fold starts at
-    /// `Membership::at(base.frame, base.table)` and takes the membership entries at or above it that it holds, the log
-    /// takes `base.heads` as its starting heads, and h counts from `base.frame`. Used at the join and at every re-base
-    /// (a history fetch to an earlier frame, a refresh). `base.table` is read from the imported world after its root
-    /// matched, never from a donor's offer. A re-base below the old base relies on the spill covering from this node's
-    /// start (its first trim runs while it awaits its base, at genesis), so a gap relinked below `kept_from` reads back
-    /// from it; the row `a_gap_relinked_below_kept_from_after_a_rebase_reads_back_from_the_spill` pins it.
+    /// (M2 F6) Start, or start again, from an image at `base.frame`: the fold starts at `Membership::at(base.frame,
+    /// base.table)` and takes the membership entries at or above it that it holds, the log takes `base.heads` as its
+    /// starting heads, and h counts from `base.frame`. Used at the join and at every re-base (a history fetch to an
+    /// earlier frame, a refresh). `base.table` is read from the imported world after its root matched, never from a
+    /// donor's offer. The log on disk covers from the base again, also where it had let go of the frames there (M3 A8
+    /// 1f), so a gap relinked below `kept_from` reads back from it; the row
+    /// `a_gap_relinked_below_kept_from_after_a_rebase_reads_back_from_the_spill` pins it. It keeps them until the
+    /// replica next says what its re-run reads (`rerun_reads_from`).
     pub fn rebase(&mut self, base: JoinBase) {
         let line = self.cfg.line;
         let mut heads: Vec<pe_seams::ChainHead> = base.heads.clone();
@@ -1445,6 +1451,10 @@ impl Node {
         self.started_at = base.frame;
         self.kept_from = base.frame;
         self.base = Some(base.frame);
+        if let Some(spill) = &self.spill {
+            spill.borrow_mut().cover_from(base.frame);
+        }
+        self.log_keep.rerun = Some(base.frame);
         // (Row 5's history fetch) The world starts again at the base: h, never back otherwise, is taken again from
         // what links from here. During a relink it sits at the lowest point a short chain has relinked to, so a history
         // job reading frames below h reads complete frames, and the replica signs none in the gap.
@@ -1604,6 +1614,7 @@ impl Node {
             held_at: BTreeMap::new(),
             horizon_high: std::cell::Cell::new(None),
             keep_tail: None,
+            log_keep: Default::default(),
             changed_from: None,
             members_from: None,
             kept_from: start,
@@ -4214,6 +4225,7 @@ impl Node {
             self.prune_by_seq();
             self.void_reasons.retain(|_, (stamp, _)| *stamp >= to);
         }
+        self.release_log(present);
     }
 
     /// A range answer to `to`, asked from `from_seq`.
@@ -4383,6 +4395,13 @@ impl Node {
     pub(crate) fn set_keep_for_test(&mut self, keep_s: f64, keep_bytes: usize) {
         self.cfg.keep_s = keep_s;
         self.cfg.keep_bytes = keep_bytes;
+    }
+
+    /// Tests: this member's `keep_s` and `merge_window_s` (what the log on disk is kept for).
+    #[cfg(test)]
+    pub(crate) fn set_log_for_test(&mut self, keep_s: f64, merge_window_s: f64) {
+        self.cfg.keep_s = keep_s;
+        self.cfg.merge_window_s = merge_window_s;
     }
 
     /// Tests: put a checked entry in its author's deferred queue, as an arrival over the author's budget waits there.
@@ -5733,7 +5752,13 @@ impl EntrySource for Node {
     /// the time cap (below it, `entries_spilled` will serve them from disk, P2-8).
     fn keep_from(&mut self, tail: Frame) {
         self.keep_tail = Some(self.keep_tail.map_or(tail, |t| t.max(tail)));
+        self.log_keep.tail = Some(tail);
         self.trim();
+    }
+
+    /// (S2 v1.38; M3 A8 1f) What a re-run still reads: the log on disk is kept from there (`node/log_keep.rs`).
+    fn rerun_reads_from(&mut self, from: Option<Frame>) {
+        self.log_keep.rerun = from;
     }
 
     /// The network arrival, also for an entry that then waited in its author's queue: such an entry first reaches
@@ -6393,6 +6418,10 @@ impl Agreement for Node {
         }
     }
 
+    fn log_notes(&mut self) -> Vec<pe_seams::LogNote> {
+        std::mem::take(&mut self.log_keep.notes)
+    }
+
     fn disk_io(&self) -> pe_seams::DiskIo {
         pe_seams::DiskIo {
             spill: self.spill.as_ref().map(|s| s.borrow().io()).unwrap_or_default(),
@@ -6400,6 +6429,8 @@ impl Agreement for Node {
             spill_writer: self.spill.as_ref().map(|s| s.borrow().writer_io()).unwrap_or_default(),
             spill_pending_bytes: self.spill.as_ref().map_or(0, |s| s.borrow().writer_state().0),
             spill_overflows: self.spill.as_ref().map_or(0, |s| s.borrow().writer_state().1),
+            spill_bytes: self.spill.as_ref().map_or(0, |s| s.borrow().bytes()),
+            spill_free: self.spill.as_ref().and_then(|s| s.borrow().free()),
         }
     }
 

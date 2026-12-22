@@ -55,6 +55,7 @@ pub mod leave;
 pub mod local;
 pub mod local_scripts;
 pub mod log;
+pub mod log_notes;
 pub mod look;
 pub mod menu;
 pub mod movelog;

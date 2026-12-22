@@ -3911,6 +3911,8 @@ mod staged;
 mod sliced;
 // The trim (pe-log's in-memory chains): linked entries leave memory once on disk.
 mod trim;
+// M3 A8 1f: what the log on disk is kept for.
+mod log_floor;
 
 /// The old full read, for the rows below: every entry past the head stamped below `below`, the whole tail scanned.
 fn past_by_chain_full(
