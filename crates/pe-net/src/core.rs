@@ -2134,8 +2134,14 @@ impl Core {
         if let Some(reason) = lost {
             self.on_lost(h, reason);
         }
-        if self.conns.get(&h).is_some_and(|c| c.q.is_drained()) {
-            self.conns.remove(&h);
+        if self.conns.get(&h).is_some_and(|c| c.q.is_drained())
+            && let Some(peer) = self.conns.remove(&h).and_then(|c| c.peer)
+            && self.peers.get(&peer) == Some(&h)
+        {
+            // One I closed myself had kept its entry (quinn reports no loss for a local close). quinn gives the handle to
+            // the next connection, whoever's: left here, the entry would name that one, and `peer`'s next connection
+            // would lose the duplicate contest to a stranger's, or end it.
+            self.peers.remove(&peer);
         }
     }
 
