@@ -5758,11 +5758,17 @@ impl Node {
         // this, two honest members that shed different parts of a flood never converged [V: @harness-eng's twin-flood
         // rows, seeds 11 and 13].
         for h in &heads {
-            if h.author == self.me || !self.cfg.members.contains(&h.author) {
+            let key = ChainKey { author: h.author, chain: h.chain };
+            // What this game signed itself it holds. A chain of an earlier game of this player's (M3 A8, 1i) it holds only as
+            // far as its base names it: that game's last second may have reached nobody but `from`, whose receipts are then all
+            // that tells of it.
+            let own = h.author == self.me;
+            if own && self.own_signed().any(|(k, _, _)| k == key) || !self.cfg.members.contains(&h.author) {
                 continue;
             }
-            let key = ChainKey { author: h.author, chain: h.chain };
-            self.note_vote_head(from, key, h.seq);
+            if !own {
+                self.note_vote_head(from, key, h.seq);
+            }
             self.claim_from_receipt(from, key, h.seq);
             // (M2 F6, the many-forks row) A head another member holds at a seq where this member holds another entry is
             // another branch of a fork there: asked for by id, so a fork at a chain's tip, which no later entry
