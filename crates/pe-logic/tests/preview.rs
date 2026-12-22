@@ -38,14 +38,10 @@ fn fields(a: Access, l: &[u32]) -> Grain {
 fn sys(name: &str, stage: Stage, bound: &[(&str, Access, Grain)]) -> System {
     System {
         name: name.into(),
-        stage,
-        creates: false,
-        physics: false,
+        stage: Some(stage),
         bound: bound.iter().map(|(c, a, _)| (c.to_string(), *a)).collect(),
         grain: bound.iter().map(|(_, _, g)| g.clone()).collect(),
-        reads_other: Vec::new(),
-        prev_other: Vec::new(),
-        emits: Vec::new(),
+        ..System::default()
     }
 }
 
@@ -58,6 +54,7 @@ fn decl(k: u8, born: u64, systems: Vec<System>) -> Decl {
         sdk: 3,
         batch_addr: 0,
         batch_cap: 0,
+        uses: vec![],
         components,
         systems,
         modes: Vec::new(),

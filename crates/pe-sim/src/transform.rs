@@ -38,6 +38,8 @@
 
 use bytemuck::{Pod, Zeroable};
 use core::mem::offset_of;
+use std::sync::Arc;
+
 use pe_core::coords::{Offset, Pos};
 use pe_core::{Error, ObjectId};
 
@@ -512,31 +514,84 @@ impl SimStore {
 
     /// Rebases root positions into their chunk (exact; review P21-7) where the rebased form is within the
     /// limits, and repairs any `Transform` outside them (written through `get_mut`; review P21R-5). Returns
-    /// how many rows it changed. Linear in the objects.
+    /// how many rows it changed.
+    ///
+    /// Linear in the transforms where one was written since the last pass, and nothing where none was. Only a change
+    /// of the hierarchy, or of which objects have a `Transform`, costs a walk of the tree (`Maintenance`, below). The
+    /// result is always that of a pass that keeps nothing; debug builds check it.
     ///
     /// As a system it must run **after** every system that writes transforms through `get_mut` or
     /// `column_mut`: schedule it last (review P21S-3), so every state that is snapshotted or sent to a
     /// joiner has been repaired.
     pub fn maintain_transforms(&mut self) -> usize {
-        let flags = self.transform_frame_flags();
-        let ids: Vec<ObjectId> = self.column::<Transform>().0.to_vec();
-        let mut changed = 0;
-        for (i, id) in ids.into_iter().enumerate() {
-            let t = *self.get::<Transform>(id).unwrap();
-            let mut n = if t.validate(flags[i]).is_ok() { t } else { repaired(&t, flags[i]) };
-            if !flags[i] {
-                let r = n.rebased();
-                if r.validate(false).is_ok() {
-                    n = r;
-                }
-            }
-            if n != t {
-                self.put_row(ComponentId::TRANSFORM, id, bytemuck::bytes_of(&n));
-                changed += 1;
-            }
+        #[cfg(debug_assertions)]
+        let full = {
+            let mut s = self.clone();
+            s.maintenance = Maintenance::default();
+            (s.maintain_transforms_kept(), s)
+        };
+        let changed = self.maintain_transforms_kept();
+        #[cfg(debug_assertions)]
+        {
+            // As bytes: a NaN is not equal to itself.
+            let rows = |s: &SimStore| s.column_raw(ComponentId::TRANSFORM).1.to_vec();
+            assert_eq!(changed, full.0, "the maintenance pass changed as many rows as one that keeps nothing");
+            assert!(rows(self) == rows(&full.1), "and left the same rows");
         }
         changed
     }
+
+    /// [`SimStore::maintain_transforms`], with what [`Maintenance`] keeps.
+    fn maintain_transforms_kept(&mut self) -> usize {
+        let (_, nodes) = self.column_gens(ComponentId::NODE);
+        let (members, rows) = self.column_gens(ComponentId::TRANSFORM);
+        if self.maintenance.settled == Some((nodes, rows)) {
+            return 0;
+        }
+        if self.maintenance.flags_of != Some((nodes, members)) {
+            self.maintenance.flags = Arc::new(self.transform_frame_flags());
+            self.maintenance.flags_of = Some((nodes, members));
+        }
+        let (ids, transforms) = self.column::<Transform>();
+        let changed: Vec<(ObjectId, Transform)> = (ids.iter().zip(transforms))
+            .zip(self.maintenance.flags.iter())
+            .filter_map(|((&id, t), &has_frame)| {
+                let n = maintained(t, has_frame);
+                (n != *t).then_some((id, n))
+            })
+            .collect();
+        for (id, t) in &changed {
+            self.put_row(ComponentId::TRANSFORM, *id, bytemuck::bytes_of(t));
+        }
+        self.maintenance.settled = changed.is_empty().then_some((nodes, rows));
+        changed.len()
+    }
+}
+
+/// What a maintenance pass keeps for the next ones ([`SimStore::maintain_transforms`]), each with the column generations
+/// it holds for ([`SimStore::column_gens`]): equal generations are equal rows, in any copy or restore of any store, so
+/// what is kept is right wherever they match, and nothing has to mark a write. Local: never hashed, saved or sent.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Maintenance {
+    /// Whether each object with a `Transform` has a frame, in column order ([`SimStore::transform_frame_flags`]).
+    flags: Arc<Vec<bool>>,
+    /// The `flags`' generations: the `Node` rows (every link) and the `Transform` column's ids.
+    flags_of: Option<(u64, u64)>,
+    /// The generations of the `Node` and `Transform` rows that a pass found nothing to change in.
+    settled: Option<(u64, u64)>,
+}
+
+/// What a maintenance pass makes of `t`: itself, or the nearest value within the limits; and a root's position moved
+/// into its chunk, where that form is within them too.
+fn maintained(t: &Transform, has_frame: bool) -> Transform {
+    let n = if t.validate(has_frame).is_ok() { *t } else { repaired(t, has_frame) };
+    if !has_frame {
+        let r = n.rebased();
+        if r.validate(false).is_ok() {
+            return r;
+        }
+    }
+    n
 }
 
 /// [`SimStore::maintain_transforms`] as a system, for schedules whose systems write transforms through

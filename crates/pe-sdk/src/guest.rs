@@ -3,8 +3,12 @@
 //! crate is `forbid(unsafe_code)` (4.1). The host trusts none of it: a script can still reach [`Batch::new`] with a
 //! declaration of its own, so pe-logic treats only the columns it compared after a call as unchanged (3.3a (c)).
 
+use core::sync::atomic::{AtomicBool, Ordering};
+
 use crate::component::{Component, ObjectId};
-use crate::layout::{Access, BATCH_ALIGN, BatchHeader, COMMAND_HEADER, Command, HEADER_BYTES, MAX_BOUND, status};
+use crate::layout::{
+    Access, BATCH_ALIGN, BatchHeader, COMMAND_HEADER, Command, Context, HEADER_BYTES, MAX_BOUND, status,
+};
 use crate::manifest::{self, SystemInfo};
 use crate::space::Pos;
 
@@ -18,6 +22,10 @@ static mut AREA: Area = Area([0; BATCH_BYTES]);
 
 const MANIFEST_BYTES: usize = 16 << 10;
 static mut MANIFEST: [u8; MANIFEST_BYTES] = [0; MANIFEST_BYTES];
+
+/// Set while [`run`] lends the area out. `run` is safe to call, so a script's own code can: a second borrow of the area
+/// is refused. A trap leaves it set, and the host resets the instance before it runs again.
+static RUNNING: AtomicBool = AtomicBool::new(false);
 
 /// One system: its declaration and the function that runs it over a batch.
 #[derive(Clone, Copy)]
@@ -379,20 +387,11 @@ mod host {
 
 /// `pe_manifest()`: encode into a static buffer and return its pointer (low 32 bits) and length (high 32).
 pub fn manifest(components: &[crate::component::ComponentInfo], systems: &[System]) -> i64 {
-    if systems.len() > 64 {
+    // Nothing it calls is the script's, so its buffer is never borrowed twice; a system still has no use for it.
+    if systems.len() > 64 || RUNNING.load(Ordering::Relaxed) {
         return 0;
     }
-    let mut list = [SystemInfo {
-        name: "",
-        stage: crate::layout::Stage::PrePhysics,
-        bound: &[],
-        grain: &[],
-        reads_other: &[],
-        prev_other: &[],
-        emits: &[],
-        creates: false,
-        physics: false,
-    }; 64];
+    let mut list = [SystemInfo::EMPTY; 64];
     for (i, s) in systems.iter().enumerate() {
         list[i] = s.info;
     }
@@ -403,6 +402,7 @@ pub fn manifest(components: &[crate::component::ComponentInfo], systems: &[Syste
         buf,
         crate::ABI_VERSION as u32,
         (area, BATCH_BYTES as u32),
+        &[],
         components,
         &list[..systems.len()],
     ) {
@@ -411,12 +411,33 @@ pub fn manifest(components: &[crate::component::ComponentInfo], systems: &[Syste
     }
 }
 
-/// `pe_run(system, batch)`: run one system over the batch the host wrote into the area.
+/// `pe_run(system, batch)`: run one system over the batch the host wrote into the area. The host calls it; from inside a
+/// system it gives [`status::BAD_BATCH`].
 pub fn run(systems: &[System], system: i32, _batch: i32) -> i32 {
     let Some(s) = usize::try_from(system).ok().and_then(|i| systems.get(i)) else { return status::NO_SYSTEM };
-    // SAFETY: wasm32 runs one thread and the host writes the area only between calls.
+    if RUNNING.swap(true, Ordering::Relaxed) {
+        return status::BAD_BATCH;
+    }
+    let status = lend(s);
+    RUNNING.store(false, Ordering::Relaxed);
+    status
+}
+
+/// Runs `s` on the area, which nothing else borrows while [`RUNNING`] is set.
+fn lend(s: &System) -> i32 {
+    // SAFETY: wasm32 runs one thread, the host writes the area only between calls, and `run` lets one borrow in at a
+    // time.
     let area: &mut [u8] = unsafe { &mut (&mut *core::ptr::addr_of_mut!(AREA)).0 };
-    (s.run)(BatchArea(area))
+    if s.info.context != Context::Link {
+        return (s.run)(BatchArea(area));
+    }
+    // A pure link gets only its own part of the area, which the host wrote whole. The rest is zero, and a link that wrote
+    // there would fault (logic.md 3.7). The header's empty command buffer marks the end.
+    let end = BatchHeader::from_bytes(area[..HEADER_BYTES].try_into().expect("the area holds a header")).cmd as usize;
+    match area.get_mut(..end) {
+        Some(own) => (s.run)(BatchArea(own)),
+        None => status::BAD_BATCH,
+    }
 }
 
 /// The batch area handed to a system's generated runner. Only [`Batch::new`] opens it.
@@ -457,7 +478,37 @@ macro_rules! system {
     };
 }
 
-/// `system!`'s steps: the binding lists are brought to one form, then the module is written.
+/// Declares a pure link (logic.md 3.7, SDK 4): a function from fields of an object to other fields of it, which the
+/// engine keeps equal to the function. It runs only where an input changed, so it is the standard way to drive a value
+/// from others.
+///
+/// The lists are [`system!`](crate::system)'s: in `read:` and `write:`, a plain field is an input, and `mut` marks an
+/// output. The body gets `me` and no `ctx`: a link has no time, random numbers, queries, commands or events. An input it
+/// doesn't list reads as 0, and so does an output before the body sets it. An output is the link's own: anything else
+/// written to it is put back in the same step. So a link that writes its object's `Transform` can't read its `Pose`,
+/// which is composed from it. A link that keeps anything between runs (a `static`) faults.
+///
+/// ```ignore
+/// pe_sdk::link! {
+///     fn glow(read: [s: Switch { on }, d: Dial { level }], write: [l: Light { mut intensity }]) |me| {
+///         me.l.intensity = if me.s.on != 0 { me.d.level } else { 0.0 };
+///     }
+/// }
+/// pe_sdk::script!(components: [Switch, Dial, Light], systems: [glow]);
+/// ```
+#[macro_export]
+macro_rules! link {
+    ($(#[$m:meta])* fn $name:ident (read: [$($r:tt)*], write: [$($w:tt)*] $(,)?) |$me:ident| $body:block) => {
+        $crate::__pe_system! {
+            @read [] [$($r)*]
+            @write [] [$($w)*]
+            @other [] []
+            @link { $(#[$m])* fn $name |$me| $body }
+        }
+    };
+}
+
+/// `system!`'s and `link!`'s steps: the binding lists are brought to one form, then the module is written.
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __pe_system {
@@ -488,7 +539,62 @@ macro_rules! __pe_system {
     (@read [$($rd:tt)*] [] @write [$($wd:tt)*] [] @other [$($d:tt)*] [$t:ty $(, $($x:tt)*)?] $($rest:tt)*) => {
         $crate::__pe_system! { @read [$($rd)*] [] @write [$($wd)*] [] @other [$($d)* (now $t)] [$($($x)*)?] $($rest)* }
     };
-    // Every list is in one form: write the module.
+    // Every list is in one form: write a link's module.
+    (@read [$(($rp:ident $rn:ident : $rt:ty [$($rf:tt)*]))*] []
+     @write [$(($wn:ident : $wt:ty [$($wf:tt)*]))*] []
+     @other [] []
+     @link { $(#[$m:meta])* fn $name:ident |$me:ident| $body:block }) => {
+        $(#[$m])*
+        #[allow(non_snake_case)]
+        pub mod $name {
+            #[allow(unused_imports)]
+            use super::*;
+            use $crate::component::Component as _;
+
+            /// The object's components, as the link is shown them.
+            pub struct Row<'r> {
+                $(pub $rn: &'r $rt,)*
+                $(pub $wn: &'r mut $wt,)*
+            }
+
+            pub const SYSTEM: $crate::guest::System = $crate::guest::System {
+                info: $crate::manifest::SystemInfo {
+                    name: stringify!($name),
+                    context: $crate::layout::Context::Link,
+                    bound: &[
+                        $((<$rt as $crate::component::Component>::NAME, $crate::layout::Access::Read),)*
+                        $((<$wt as $crate::component::Component>::NAME, $crate::layout::Access::Write),)*
+                    ],
+                    grain: &[
+                        $($crate::__pe_grain!(@read $rp $rt; $($rf)*),)*
+                        $($crate::__pe_grain!(@write $wt; [] [] []; $($wf)*),)*
+                    ],
+                    ..$crate::manifest::SystemInfo::EMPTY
+                },
+                run,
+            };
+
+            fn run(area: $crate::guest::BatchArea<'_>) -> i32 {
+                let info = &SYSTEM.info;
+                let sizes: &[u32] = &[
+                    $(<$rt as $crate::component::Component>::SIZE,)*
+                    $(<$wt as $crate::component::Component>::SIZE,)*
+                ];
+                let mut batch = match $crate::guest::Batch::new(area, info, sizes) {
+                    Ok(b) => b,
+                    Err(s) => return s,
+                };
+                $(let $rn: &[$rt] = match batch.read::<$rt>() { Ok(c) => c, Err(s) => return s };)*
+                $(let $wn: &mut [$wt] = match batch.write::<$wt>() { Ok(c) => c, Err(s) => return s };)*
+                let body = |$me: Row<'_>| $body;
+                for i in 0..batch.n() {
+                    body(Row { $($rn: &$rn[i],)* $($wn: &mut $wn[i],)* });
+                }
+                $crate::layout::status::OK
+            }
+        }
+    };
+    // The same for a step system's.
     (@read [$(($rp:ident $rn:ident : $rt:ty [$($rf:tt)*]))*] []
      @write [$(($wn:ident : $wt:ty [$($wf:tt)*]))*] []
      @other [$(($op:ident $ot:ty))*] []
@@ -523,6 +629,7 @@ macro_rules! __pe_system {
                     emits: &[$(($ev, false),)*],
                     creates: false $(|| $creates)?,
                     physics: false $(|| $physics)?,
+                    ..$crate::manifest::SystemInfo::EMPTY
                 },
                 run,
             };

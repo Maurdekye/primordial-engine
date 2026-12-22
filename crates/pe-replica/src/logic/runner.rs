@@ -34,7 +34,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use pe_core::Hash;
-use pe_logic::manifest::{ENGINE_PREFIX, Manifest};
+use pe_logic::manifest::{Manifest, is_own};
 use pe_logic::run::{self, EngineComponent, Loaded, Logic, RunSettings, StageCtx};
 use pe_logic::runtime::{self, LoadError, Script, Settings};
 use pe_sdk::layout::Stage as SdkStage;
@@ -305,10 +305,10 @@ fn declared_modes(manifest: &Manifest, own: &[ComponentDesc]) -> Result<Vec<pe_w
     Ok(out)
 }
 
-/// `manifest`'s own components (not the engine's) under the ids version `v` gives them, in the manifest's order. An
-/// error is the module's own: the same module and version fail alike everywhere.
+/// `manifest`'s own components (not the engine's, nor another script's) under the ids version `v` gives them, in the
+/// manifest's order. An error is the module's own: the same module and version fail alike everywhere.
 fn own_components(manifest: &Manifest, v: &Hash) -> Result<Vec<ComponentDesc>, String> {
-    let own = manifest.components.iter().filter(|c| !c.name.starts_with(ENGINE_PREFIX));
+    let own = manifest.components.iter().filter(|c| is_own(&c.name));
     own.map(|c| {
         let fields = run::component_desc(c, ComponentId(0)).map_err(|e| e.to_string())?.fields().to_vec();
         let id = script_component_id(v, &c.name, fields).ok_or_else(|| format!("component {}: no id", c.name))?;

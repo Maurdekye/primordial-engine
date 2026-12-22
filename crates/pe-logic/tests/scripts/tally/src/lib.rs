@@ -145,6 +145,7 @@ pub mod sneak {
         emits: &[],
         creates: false,
         physics: false,
+        ..SystemInfo::EMPTY
     };
     const FORGED: SystemInfo = SystemInfo { bound: &[(<Sneak as Component>::NAME, Access::Write)], ..DECLARED };
 
@@ -237,6 +238,7 @@ pub mod nosy {
         emits: &[],
         creates: false,
         physics: false,
+        ..SystemInfo::EMPTY
     };
 
     pub const SYSTEM: System = System { info: DECLARED, run };
@@ -285,6 +287,7 @@ pub mod follow {
             emits: &[],
             creates: false,
             physics: false,
+            ..SystemInfo::EMPTY
         },
         run,
     };

@@ -190,32 +190,43 @@ FOCUSED, STOPPING, LOSS_PENDING and EXITING. What each state means for the engin
     under it (@coordinator-opus, on @fable-reviewer's): the same event also comes from
     re-localisation and chaperone edits, where turning the view would happen with no button pressed [I]. `C`
     stays a translation. One switch (`RECENTRE_YAW`) keeps the yaw in `C` instead, so nothing turns.
-  - **`J`** is the event's `poseInPreviousSpace` when `poseValid`. Otherwise it is measured from the head, located
-    every frame (no action sync needed): the last head before the change time against the first one after, so the
-    head's world pose stays continuous. Both must be within 0.5 s of the change time [I], or the change is
-    unmeasurable: a head already in the new space (an event polled late) or one from long ago (the player walked)
-    measures nothing (@chunks-reviewer's L1). The head must also have jumped between the two (the jump test
-    below, scaled by the frames between them): otherwise the space didn't visibly move and the two heads differ by
-    the player's own motion, so the change is unmeasured and still. At 13 fps on WiVRn the heads were 77 ms apart
-    and the last one fell before the change time, so without that test 107 no-pose STAGE changes applied the head's
-    motion, vertical included, as corrections, and left the friend under an invisible ceiling (run
-    20261126T171653Z). So a no-pose recentre smaller than that bound goes through as the player's motion: the
-    mover takes it as an ordinary room step (at 90 Hz at most 5 cm and 3°). Recentres are about gravity: `J` keeps
-    only its yaw, and a head-measured `J` keeps no vertical part, since the heads also differ by the player's motion
-    over the gap; a runtime that moves the floor gives `poseInPreviousSpace` (@chunks-reviewer on a7a29b9e).
+  - **`J`** is the event's `poseInPreviousSpace` when `poseValid`. SteamVR and WiVRn never set it [V, every logged
+    run to 2026-12-21], so `J` is then measured from the head, located every frame (no action sync needed): where the
+    head's motion over the two heads before would have taken it, against where it was located.
+    - **A jump** is a step of more than 5 cm + 100 m/s² · dt² or 3° + 10,000°/s² · dt² [I], both from the last head and
+      from that expected place. So a fast turn, which is a big step but an expected one, is not a jump, nor is a
+      sudden stop. A smaller recentre goes through as the player's motion: the mover takes it as an ordinary room step
+      (at 90 Hz at most 6 cm and 4°). **The limit:** after a long frame that is much more, 64 cm and 62° at 77 ms, so a
+      recentre inside a hitch can go through uncorrected and unmarked. The log line gives the time between the last
+      two heads, so a run shows whether it happens (@engine-architect's L2).
+    - **Which jump:** the first no change has taken yet, among the heads timed after the change time and at most 0.5 s
+      old. Heads are located for the display time, 40 to 50 ms ahead on SteamVR and 120 on WiVRn, and SteamVR switches
+      the space at once, so all of those can be in the new space, and the last head is already timed after the
+      change. (Until 2026-12-22 the last head had to be timed before the change, so no recentre at full rate was ever
+      corrected.)
+    - **No jump yet:** the event and the poses come from another process, so either can be first. The change waits 50 ms
+      [I] for a jump (@engine-architect's M1). With none, the space didn't visibly move, and nothing is done. WiVRn
+      sends about 3 such changes a second.
+    - **Events are polled twice a frame:** before `wait_frame`, and again after it, before the head is located, for
+      space changes only. A recentre usually falls in the wait, and its jump would otherwise be shown for a frame
+      (@engine-architect's M2).
+    - **The head missing at the change:** it waits up to 0.5 s for the head.
+    - **Never twice:** a change due in the same frame with its own pose explains the jump, so one without takes none.
+    - Recentres are about gravity: `J` keeps only its yaw, and a head-measured `J` keeps no vertical part, since the
+      heads also differ by motion the last two don't predict; a runtime that moves the floor gives
+      `poseInPreviousSpace` (@chunks-reviewer on a7a29b9e).
   - **Each reading takes the correction of its own locate time:** a hand read at `now`, before the change time,
     keeps the old one (@chunks-reviewer's L2).
-  - **Unmeasurable** (no valid pose and no head on one side): the jump goes through. If the raw head jumped at it,
-    pe-xr bumps the discontinuity counter in every hand sample (section 5.1), so it is never taken as a throw.
-    A jump means it moved more than 5 cm or turned more than 3° per 90 Hz frame, judged for each of the last two
-    frame pairs [I]. Events are polled before `wait_frame` and the head is located after it, so a space switched
-    during a wait shows one pair back (@chunks-reviewer's M1). A head missing on either side, or more than 0.5 s
-    old, counts as a jump.
-    Otherwise nothing moved and nothing is marked (`unmeasured_still`). WiVRn sends a STAGE change about 3.7 times
-    a second with no valid pose. In the friend test's first WiVRn run, all 486 changes in 132 s were unmeasured,
-    and each one marked the hands (@coordinator-opus).
-    [I] With a display lead longer than a frame, the last head's display time is usually past a change time that
-    is close to now, so the head rarely measures such a change. That leaves the event's pose and this test.
+  - **The hands mark it** (the discontinuity counter in every hand sample, section 5.1, so it is never taken as a
+    throw) in each frame where their poses jump:
+    - the head jumped and no change has come for it yet, and again when the change comes and the correction jumps back
+      (the simulation needs no mark of its own: a room step over 0.5 m is ignored, a smaller one is taken and taken
+      back);
+    - the change had no valid pose and no head to judge it by (at the start, or after 0.5 s without one);
+    - the head's jump was also vertical, which isn't corrected.
+
+    A change with no jump marks nothing (`unmeasured_still`): in the friend test's first WiVRn run, all 486 changes in
+    132 s marked the hands (@coordinator-opus).
 
 ### 3.3 Desktop mode, VR mode, and the switch
 
@@ -799,8 +810,9 @@ pe-xr reports, per second and as distributions over a run:
   at the first frame and every 5 s of display time after: the reads, those extrapolated past the newest sample and
   those cut short at the limit, those older than the ring, and the sample age's p50, p99 and maximum;
 - recentres, and how each was measured: by the runtime's pose, by the head, or not at all, and of those, how many
-  had no head jump (section 3.2). Under `PE_XR_LOG`, a line for the first five changes and every hundredth after
-  them: how long after its change time it applied, and how it was measured.
+  had no head jump; and the head jumps no change took (section 3.2). Under `PE_XR_LOG`, a line for each change that
+  corrected something, the first five, and every hundredth: how long after its change time it applied, how it was
+  measured, the size of the head's jump, and the time between the last two heads.
 
 ## 10. Tests
 

@@ -238,7 +238,7 @@ pub fn preview(
     // each of the candidate's own ids taken as the running version's id of the same name.
     let own = |d: &Decl| {
         (d.manifest.components.iter().zip(&d.ids))
-            .filter(|(c, _)| !c.name.starts_with(crate::manifest::ENGINE_PREFIX))
+            .filter(|(c, _)| crate::manifest::is_own(&c.name))
             .map(|(c, &id)| (c.name.clone(), id))
             .collect::<BTreeMap<String, ComponentId>>()
     };
@@ -330,10 +330,10 @@ pub fn preview(
 /// given pin's index among them (`None`: dropped).
 fn rekeyed(pins: &[CyclePin], running: Option<&Decl>, candidate: &Decl) -> (Vec<CyclePin>, Vec<Option<usize>>) {
     let Some(running) = running else { return (pins.to_vec(), (0..pins.len()).map(Some).collect()) };
-    // The script's own components: engine ones (`pe.`) keep their ids across versions.
+    // The script's own components: only their ids change with its versions.
     let own = |c: ComponentId| {
         let i = running.ids.iter().position(|&x| x == c)?;
-        (!running.manifest.components[i].name.starts_with(crate::manifest::ENGINE_PREFIX)).then_some(i)
+        crate::manifest::is_own(&running.manifest.components[i].name).then_some(i)
     };
     let mut moved: Vec<(usize, CyclePin)> = Vec::new();
     for (k, p) in pins.iter().enumerate() {

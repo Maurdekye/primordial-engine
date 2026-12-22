@@ -2465,3 +2465,77 @@ fn a_welcome_names_the_welcoming_session_s_tag() {
     assert!(welcome.tags.contains(&(ka, [3, 3, 3, 3])), "{:?}", welcome.tags);
     assert_eq!(net.nodes[b].core.hello_of(&ka).map(|h| h.tag), Some([3, 3, 3, 3]), "A's hello says it too");
 }
+
+/// A refuses B, whose connection drains, and C's takes its place in quinn's table. When B dials again it is heard as a new
+/// connection, and C's link stands: the two never meet in the duplicate contest. That contest falls either way with the
+/// connections' tags, so two pairs draw twice.
+#[test]
+fn a_refused_peer_that_dials_again_never_contests_another_peer_s_link() {
+    for (refused, other) in [(2, 3), (3, 2)] {
+        let mut net = Net::new();
+        let a = net.add(1, "10.0.0.1:4433", true, "pe 0.1");
+        let b = net.add(refused, "10.0.0.2:4433", false, "pe 0.1");
+        let c = net.add(other, "10.0.0.3:4433", false, "pe 0.1");
+        let (kb, kc) = (net.nodes[b].key, net.nodes[c].key);
+        let asked = |net: &Net| {
+            net.nodes[a]
+                .events
+                .iter()
+                .filter(|e| matches!(e, NetEvent::JoinRequest { peer, .. } if *peer == kb))
+                .count()
+        };
+        let (inv, now) = (net.invite(a), net.now);
+        net.nodes[b].core.dial(now, &inv);
+        net.run(100);
+        assert_eq!(asked(&net), 1, "B's first dial");
+        net.nodes[a].events.clear();
+        let now = net.now;
+        net.nodes[a].core.refuse(now, kb, Refusal { code: CloseCode::NotAdmitted, detail: "not now".into() });
+        net.run(5_000); // drained at both ends
+        let now = net.now;
+        net.nodes[c].core.dial(now, &inv);
+        net.run(100);
+        net.admit_all(a);
+        net.run(300);
+        assert!(net.up(a, kc), "A and C are up");
+        let now = net.now;
+        net.nodes[b].core.dial(now, &inv);
+        net.run(300);
+        assert_eq!(asked(&net), 1, "B {refused} wasn't heard again: {:?}", net.nodes[b].life);
+        let down = net.nodes[c].events.iter().any(|e| matches!(e, NetEvent::LinkDown { .. }));
+        assert!(!down, "C {other}'s link was closed by B's dial: {:?}", net.nodes[c].life);
+    }
+}
+
+/// (@shader-lang) The same with no new dial: A refuses B once more, as a kick may, and what it does to B stays B's. C's link
+/// stands, and nothing sent to B reaches C.
+#[test]
+fn what_is_meant_for_a_refused_peer_never_reaches_the_next_one() {
+    let mut net = Net::new();
+    let a = net.add(1, "10.0.0.1:4433", true, "pe 0.1");
+    let b = net.add(2, "10.0.0.2:4433", false, "pe 0.1");
+    let c = net.add(3, "10.0.0.3:4433", false, "pe 0.1");
+    let (ka, kb, kc) = (net.nodes[a].key, net.nodes[b].key, net.nodes[c].key);
+    let (inv, now) = (net.invite(a), net.now);
+    let no = || Refusal { code: CloseCode::NotAdmitted, detail: "not now".into() };
+    net.nodes[b].core.dial(now, &inv);
+    net.run(100);
+    net.nodes[a].events.clear();
+    let now = net.now;
+    net.nodes[a].core.refuse(now, kb, no());
+    net.run(5_000); // drained at both ends
+    let now = net.now;
+    net.nodes[c].core.dial(now, &inv);
+    net.run(100);
+    net.admit_all(a);
+    net.run(300);
+    assert!(net.up(a, kc) && net.up(c, ka), "A and C are up");
+    net.nodes[a].core.send(kb, Lane::Action, Bytes::from_static(b"for B"));
+    net.run(300);
+    assert!(net.nodes[c].got.is_empty(), "C got what was sent to B: {:?}", net.nodes[c].got);
+    let now = net.now;
+    net.nodes[a].core.refuse(now, kb, no());
+    net.run(300);
+    let down = net.nodes[c].events.iter().any(|e| matches!(e, NetEvent::LinkDown { .. }));
+    assert!(!down, "C's link was closed by a refusal of B: {:?}", net.nodes[c].life);
+}

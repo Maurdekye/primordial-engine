@@ -3,9 +3,9 @@
 //!
 //! On the switch a frame is **settled** below the history horizon `h`, the lowest over the present members of each
 //! one's `H_a`. One member holds `h` still for everyone: a silent one, a caught liar (`BrokenPromise`) or an
-//! equivocator (`Equivocation`), and a flooder's shed entries leave holes that do the same. Nothing but the settled
-//! label and the settled signature waits on `h`, and an admin's kick releases it. So the display names the member
-//! holding it and the remedy.
+//! equivocator (`Equivocation`), and a flooder's shed entries leave holes that do the same. Play goes on.
+//! What waits on `h`: the settled label and the settled frame signature, a jump or "Catch up" past it, repair after a
+//! lost re-run, and the settled outcomes pe-api gives. So the display names the member holding it.
 //!
 //! - **When:** once the present is [`SHOW_AFTER`] past `h` (the same 2 s as the membership news' `TELL_AFTER`: a UI
 //!   choice, fixed so the line doesn't follow load; @world-chunks), and gone as soon as it isn't.
@@ -14,9 +14,10 @@
 //!   shown as joining (crate::responding::Joining) holds `h` at its `Admit` until it has its world, so it isn't named
 //!   while it is shown so: past [`crate::responding::JOINING_SHOWN_FOR`] it is judged like any member
 //!   (@fable-reviewer).
-//! - **The remedy,** for admins only: "Kicking them lets it settle.", once the present is [`HINT_AFTER`] past `h`
-//!   (at once for a flagged member). Everyone else is told nothing to do, so the line doesn't push players against
-//!   each other.
+//! - **No remedy, for anyone** (M3 A8): a kick would release `h`, but it throws away what the member did while away,
+//!   and the user ruled that a silent machine is never dropped. So the line tells no one to kick, and doesn't push
+//!   players against each other. An admin who wants to kick still can, and a member proven to misbehave is split off
+//!   without anyone acting (app.md 4.1e).
 //! - **The implausible indicator,** for admins only: the line says the member's actions break this world's rules here
 //!   when pe-agree's fault rule judges
 //!   the member's chain implausible now ([`pe_seams::Agreement::implausible_now`]), or once it was proven to
@@ -32,11 +33,6 @@ use crate::leave::{capitalized, player};
 
 /// How far the present must be past `h` before the line shows.
 pub const SHOW_AFTER: Duration = Duration::from_secs(2);
-
-/// How far the present must be past `h` before admins read the kick hint for a holder that isn't flagged: the floor
-/// of the "isn't responding" bound (crate::responding), so a slow but honest member isn't kicked for a short lag
-/// (the coordinator's ruling).
-pub const HINT_AFTER: Duration = Duration::from_secs(5);
 
 /// What [`Settling::observe`] reads.
 pub struct Reading<'a> {
@@ -125,10 +121,7 @@ impl Settling {
             && let Some((k, _)) = held.filter(|(k, _)| flagged(*k))
             && self.marked.insert(k)
         {
-            said.console.push(format!(
-                "{}'s actions break this world's rules here. Kicking them lets changes settle.",
-                capitalized(player(k))
-            ));
+            said.console.push(format!("{}'s actions break this world's rules here.", capitalized(player(k))));
         }
         let name = held.map(|(k, _)| k);
         if name != self.shown {
@@ -143,11 +136,7 @@ impl Settling {
             }
             self.shown = name;
         }
-        let hint_after = HINT_AFTER.as_secs() * u64::from(r.rate_hz.max(1));
-        said.status = held.filter(|(k, _)| !r.quiet.contains(k)).map(|(k, h)| {
-            let marked = r.admin && flagged(k);
-            not_settling(k, marked, marked || (r.admin && r.present.0.saturating_sub(h.0) >= hint_after))
-        });
+        said.status = held.filter(|(k, _)| !r.quiet.contains(k)).map(|(k, _)| not_settling(k, r.admin && flagged(k)));
         said
     }
 }
@@ -155,14 +144,11 @@ impl Settling {
 /// The console's line when nothing holds settling any more.
 pub const SETTLING_AGAIN: &str = "Changes are settling again.";
 
-/// The status line naming `k` as the holder: `marked`, the admins' implausible indicator (which carries the hint);
-/// `hint`, the admins' remedy.
-pub fn not_settling(k: MemberKey, marked: bool, hint: bool) -> String {
+/// The status line naming `k` as the holder; `marked`, the admins' implausible indicator.
+pub fn not_settling(k: MemberKey, marked: bool) -> String {
     let who = capitalized(player(k));
     if marked {
-        format!("Changes aren't settling: {who}'s actions break this world's rules here. Kicking them lets it settle.")
-    } else if hint {
-        format!("Changes aren't settling: waiting on {who}. Kicking them lets it settle.")
+        format!("Changes aren't settling: {who}'s actions break this world's rules here.")
     } else {
         format!("Changes aren't settling: waiting on {who}.")
     }
@@ -221,30 +207,24 @@ mod tests {
     }
 
     #[test]
-    fn an_admin_reads_the_remedy_and_the_implausible_mark() {
+    fn an_admin_reads_the_implausible_mark() {
         let quiet = BTreeSet::new();
         let none = |_: MemberKey| false;
         let mut s = Settling::default();
         let line = s.observe(&read(600, 300, B, true, &quiet, &none)).status.unwrap();
-        assert_eq!(
-            line, "Changes aren't settling: waiting on Player 2b2b2b2b. Kicking them lets it settle.",
-            "silent: no mark"
-        );
+        assert_eq!(line, "Changes aren't settling: waiting on Player 2b2b2b2b.", "silent: no mark");
         // pe-agree's fault rule judges B implausible: admins see the mark, others don't.
         let b_bad = |k: MemberKey| k == B;
         let said = s.observe(&read(501, 300, B, true, &quiet, &b_bad));
         assert_eq!(
             said.status.as_deref(),
-            Some(
-                "Changes aren't settling: Player 2b2b2b2b's actions break this world's rules here. Kicking them lets \
-                 it settle."
-            )
+            Some("Changes aren't settling: Player 2b2b2b2b's actions break this world's rules here.")
         );
         assert_eq!(said.console.len(), 1, "told once: {said:?}");
         assert!(s.observe(&read(502, 300, B, true, &quiet, &b_bad)).console.is_empty());
         let mut other = Settling::default();
         let line = other.observe(&read(501, 300, B, false, &quiet, &b_bad)).status.unwrap();
-        assert_eq!(line, "Changes aren't settling: waiting on Player 2b2b2b2b.", "no remedy, no mark");
+        assert_eq!(line, "Changes aren't settling: waiting on Player 2b2b2b2b.", "no mark");
         // A proof (an equivocation) marks C for good, until it leaves.
         let mut s = Settling::default();
         s.events(&[AgreeEvent::Equivocation { author: C, chain: pe_seams::ChainId(pe_seams::Hash([0; 32])), seq: 4 }]);
@@ -280,23 +260,25 @@ mod tests {
         assert!(said.status.unwrap().contains("break this world's rules"));
     }
 
-    /// (The coordinator's ruling) A slow but honest member can hold `h` 2 to 5 s (a slow link, a loaded
-    /// machine): the admins' kick hint waits for 5 s, as "isn't responding" does. A flagged member's comes at once.
+    /// (M3 A8) However long a member holds `h`, and whether or not it is flagged, no line tells an admin to kick it: a
+    /// kick throws away what it did while away. Red before: an admin read "Kicking them lets it settle." after 5 s, and
+    /// at once for a flagged member.
     #[test]
-    fn an_admin_s_kick_hint_waits_five_seconds_unless_the_holder_is_flagged() {
+    fn no_line_ever_tells_an_admin_to_kick() {
         let quiet = BTreeSet::new();
         let none = |_: MemberKey| false;
         let b_bad = |k: MemberKey| k == B;
-        let mut s = Settling::default();
-        let line = |s: &mut Settling, present| s.observe(&read(present, 300, B, true, &quiet, &none)).status;
-        assert_eq!(line(&mut s, 300 + 299).as_deref(), Some("Changes aren't settling: waiting on Player 2b2b2b2b."));
-        assert_eq!(
-            line(&mut s, 300 + 300).as_deref(),
-            Some("Changes aren't settling: waiting on Player 2b2b2b2b. Kicking them lets it settle.")
-        );
-        let mut s = Settling::default();
-        let line = s.observe(&read(300 + 120, 300, B, true, &quiet, &b_bad)).status.unwrap();
-        assert!(line.ends_with("break this world's rules here. Kicking them lets it settle."), "{line}");
+        for implausible in [&none as &dyn Fn(MemberKey) -> bool, &b_bad] {
+            let mut s = Settling::default();
+            for held_s in [2, 5, 60, 3600] {
+                let said = s.observe(&read(300 + held_s * u64::from(RATE), 300, B, true, &quiet, implausible));
+                let line = said.status.expect("the holder is named");
+                assert!(line.contains("Player 2b2b2b2b"), "{line}");
+                for l in said.console.iter().chain([&line]) {
+                    assert!(!l.to_lowercase().contains("kick"), "{held_s} s: {l}");
+                }
+            }
+        }
     }
 
     #[test]

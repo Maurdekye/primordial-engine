@@ -96,6 +96,7 @@ pub struct FakeRuntime {
     // Protocol state.
     frames: u64,
     state: SessionState,
+    state_after_frame: Option<SessionState>,
     session_exists: bool,
     running: bool,
     exit_requested: bool,
@@ -148,6 +149,7 @@ impl FakeRuntime {
             images_held: Arc::new(AtomicBool::new(false)),
             frames: 0,
             state: SessionState::Idle,
+            state_after_frame: None,
             session_exists: true,
             running: false,
             exit_requested: false,
@@ -171,6 +173,11 @@ impl FakeRuntime {
     /// Queue an event now, for the next poll.
     pub fn push(&mut self, ev: XrEvent) {
         self.events.push_back((self.frames, ev));
+    }
+
+    /// An event that arrives while the next frame waits: only a poll after `wait_frame` sees it in that frame.
+    pub fn push_in_next_wait(&mut self, ev: XrEvent) {
+        self.events.push_back((self.frames + 1, ev));
     }
 
     /// The usual start: READY, SYNCHRONIZED, VISIBLE, FOCUSED, all before the first frame.
@@ -277,7 +284,12 @@ impl Backend for FakeRuntime {
             Some((k, _)) if *k <= self.frames => {
                 let (_, ev) = self.events.pop_front().unwrap();
                 if let XrEvent::StateChanged(s) = ev {
-                    self.state = s;
+                    // Polled inside a frame, the session acts on it only after the frame.
+                    if self.in_frame {
+                        self.state_after_frame = Some(s);
+                    } else {
+                        self.state = s;
+                    }
                 }
                 Ok(Some(ev))
             }
@@ -513,6 +525,9 @@ impl Backend for FakeRuntime {
             }
         }
         self.in_frame = false;
+        if let Some(s) = self.state_after_frame.take() {
+            self.state = s;
+        }
         self.injected(Op::EndFrame)?;
         Ok(())
     }

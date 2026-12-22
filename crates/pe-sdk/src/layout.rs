@@ -6,7 +6,7 @@
 pub const MANIFEST_MAGIC: [u8; 4] = *b"PEM1";
 
 /// pe-sdk's version, recorded in the manifest and pinned under the SDK hash in `CommitScript`.
-pub const SDK_VERSION: u32 = 3;
+pub const SDK_VERSION: u32 = 4;
 
 /// The most components one system may bind.
 pub const MAX_BOUND: usize = 8;
@@ -198,6 +198,38 @@ pub enum Stage {
     PostPhysics = 2,
 }
 
+/// When and where a system's code runs (logic.md 7.6, SDK 4). Only a step system declares a [`Stage`]; the others'
+/// stage byte is 0.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Context {
+    /// Every step, on every machine.
+    #[default]
+    Step = 0,
+    /// A pure link: when one of its inputs changed.
+    Link = 1,
+    /// Local draw: every display frame, on one player's machine.
+    Frame = 2,
+    /// An exposed method: when another script's system calls it.
+    Method = 3,
+}
+
+impl Context {
+    pub const fn from_code(c: u8) -> Option<Context> {
+        Some(match c {
+            0 => Context::Step,
+            1 => Context::Link,
+            2 => Context::Frame,
+            3 => Context::Method,
+            _ => return None,
+        })
+    }
+}
+
+/// The most values a method takes or returns, and the most bytes they may fill, each way (SDK 4).
+pub const MAX_VALUES: usize = 16;
+pub const MAX_VALUE_BYTES: u32 = 64;
+
 /// How a system's bound component is accessed.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -246,8 +278,10 @@ pub const PLACE_LEN: usize = 16 + 48;
 
 /// A system's flags byte in the manifest (logic.md 3.2): bit 0 `creates` (create, destroy and copy), bit 1 `physics`
 /// (set a velocity, place a player). A manifest from before `physics` has 0 or 1 there, so it decodes unchanged.
+/// Bit 2 `members` (it reads the member list) is SDK 4's.
 pub const FLAG_CREATES: u8 = 1;
 pub const FLAG_PHYSICS: u8 = 2;
+pub const FLAG_MEMBERS: u8 = 4;
 
 pub const COMMAND_HEADER: usize = 8;
 

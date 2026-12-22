@@ -6,7 +6,7 @@ use pe_core::{Error, Frame, ObjectId};
 use crate::column::{Column, RowVersion};
 use crate::hierarchy::Node;
 use crate::registry::{Component, ComponentDesc, ComponentId, Registry};
-use crate::transform::Transform;
+use crate::transform::{Maintenance, Transform};
 
 /// The sim state of one world (design 16, 6.1): its frame, its objects and one sorted column per component.
 /// Object ids are derived by their creators (world-model.md 2.1), never allocated here.
@@ -28,6 +28,8 @@ pub struct SimStore {
     /// Each object's cached hash (world-model.md 6.4), kept beside the rows it describes so a copy or a restore of
     /// the store never pairs rows with another state's hashes.
     pub(crate) hashes: HashCache,
+    /// What the last maintenance pass can save the next one ([`SimStore::maintain_transforms`]).
+    pub(crate) maintenance: Maintenance,
     /// The records read while a recorder is on (pe-world's read sets for the single-pass merge): every row lookup
     /// and existence check, and the keyed table entries pe-world notes. Not state: no hash, save or restore sees it.
     /// A plain clone drops it; [`SimStore::clone_recording`] shares it. Off, the usual case, costs a branch per read.
@@ -91,6 +93,7 @@ impl SimStore {
             objects: Arc::new(Vec::new()),
             columns: BTreeMap::new(),
             hashes: HashCache::default(),
+            maintenance: Maintenance::default(),
             reads: Recorder::default(),
             node_log: None,
         }

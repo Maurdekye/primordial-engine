@@ -421,6 +421,42 @@ fn pose_is_read_only_and_layout_checked() {
     assert!(layout.contains("layout differs"), "{layout}");
 }
 
+/// What an SDK 4 manifest can say and this engine can't run yet is refused at bind, never run as something else.
+#[test]
+fn contexts_this_engine_cant_run_yet_are_refused_at_bind() {
+    use pe_logic::manifest::{Call, Context, Use};
+    let refused = |edit: &dyn Fn(&mut Manifest)| {
+        let (script, mut m) = load();
+        let (registry, _, ids) = registry_for(&m);
+        edit(&mut m);
+        Loaded::bind(KEY, script, m, &ids, TAG, ENGINE, &registry).err().map(|e| e.to_string()).unwrap_or_default()
+    };
+    for (context, why) in
+        [(Context::Frame, "can't run per-frame systems yet"), (Context::Method, "can't run methods yet")]
+    {
+        let e = refused(&|m| (m.systems[0].context, m.systems[0].stage) = (context, None));
+        assert!(e.contains(why), "{context:?}: {e}");
+    }
+    let e = refused(&|m| {
+        (m.systems[0].context, m.systems[0].stage) = (Context::Link, None);
+        m.systems[0].through = vec![Some((0, 0)); m.systems[0].bound.len()];
+    });
+    assert!(e.contains("through a reference yet"), "{e}");
+    let e = refused(&|m| m.systems[0].members = true);
+    assert!(e.contains("the member list yet"), "{e}");
+    let e = refused(&|m| {
+        m.uses = vec![Use { alias: "door".into(), asset: [7; 32] }];
+        m.systems[0].calls = vec![Call { uses: 0, method: "open".into(), args: vec![], results: vec![] }];
+    });
+    assert!(e.contains("another script's methods yet"), "{e}");
+    let e = refused(&|m| {
+        let mut c = m.components[0].clone();
+        c.name = "door.Dial".into();
+        m.components.push(c);
+    });
+    assert!(e.contains("door.Dial") && e.contains("another script's component yet"), "{e}");
+}
+
 #[test]
 fn the_sdk_pose_is_the_runners_layout_and_its_id_is_free() {
     use pe_sdk::component::Component as _;

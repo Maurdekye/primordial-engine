@@ -269,7 +269,16 @@ the live history and once for a re-step off it); it never steps such a world as 
      activates, running from f + 1, and one that can no longer activate is voided. A commit never activates in an
      entry's step. The replica keeps those decisions as S5's activation records (7).
 10. **At a cut frame f + 1 whose root is taken (5.3):** the replica writes `BodyState` and `physics_global`
-    (`write_physics`, 5.1), then takes the root.
+    (`write_physics`, 5.1), then takes the root. If the physics read under it fails (a body's row or the check hash),
+    it takes **no root**: the world model's rows are an older frame's, so a root over them would describe no state. The
+    frame counts a fault (`ReplicaImpl::unreadable_roots`: how many, the first and last frame) and keeps no transfer.
+    - **On the live line** its rows stay owed until the next root or a catch-up from its keyframe, and its keyframe is
+      kept until the floor passes it. A signature there is signed only with a root retaken from that keyframe, at the
+      latest as the floor passes the frame. An import, a swap's install and a lowering refuse.
+    - **Off the live line** there is no keyframe to catch them up from, so the work ends there: a re-run's job fails, a
+      hold job tries its next base, and a re-step of a set answers `Damaged`. A masked copy's job goes whole.
+    - A transfer that alone can't be serialized leaves the root standing, signed and compared, with no image from it, and
+      counts a fault.
 11. **Events and bookkeeping, for a live step only:** the frame's script effects and activation records are kept for
     the view, with the outcomes, the ids of the entries stepped and the root, and a keyframe when the ring's policy
     takes the frame or it is a cut frame (4.1). A step off the live history (a root at a cut computed by re-stepping)

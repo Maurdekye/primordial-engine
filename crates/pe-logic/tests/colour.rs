@@ -24,7 +24,7 @@ const BATCH: (u32, u32) = (1 << 16, 1 << 12);
 
 fn decoded(components: &[pe_sdk::component::ComponentInfo]) -> Result<manifest::Manifest, manifest::ManifestError> {
     let mut buf = vec![0u8; 4096];
-    let n = pe_sdk::manifest::encode(&mut buf, 1, BATCH, components, &[]).expect("it fits");
+    let n = pe_sdk::manifest::encode(&mut buf, 1, BATCH, &[], components, &[]).expect("it fits");
     manifest::decode(&buf[..n])
 }
 

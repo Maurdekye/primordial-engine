@@ -44,20 +44,17 @@ fn script(k: u8, born: u64, name: &str, stage: Stage, bound: &[(&str, (Access, G
         NAMES.iter().map(|(n, _)| Component { name: n.to_string(), size: 8, align: 4, fields: Vec::new() }).collect();
     let system = System {
         name: name.into(),
-        stage,
-        creates: false,
-        physics: false,
+        stage: Some(stage),
         bound: bound.iter().map(|(c, (a, _))| (c.to_string(), *a)).collect(),
         grain: bound.iter().map(|(_, (_, g))| g.clone()).collect(),
-        reads_other: vec![],
-        prev_other: vec![],
-        emits: vec![],
+        ..System::default()
     };
     let m = Manifest {
         abi: 1,
         sdk: 3,
         batch_addr: 0,
         batch_cap: 0,
+        uses: vec![],
         components,
         systems: vec![system],
         modes: vec![],
@@ -196,7 +193,7 @@ fn a_kept_pin_on_the_implied_transform_read_and_one_not_honoured() {
     let (nodes, _, o) = order_of(&s, &physics, &kept);
     assert!(nodes[0].prev.iter().all(|f| f.0 != T), "Transform read this step: {:?}", nodes[0]);
     assert_eq!(o.pins, [PinUse::Kept], "post_physics: after PHYSICS");
-    s[0].2.systems[0].stage = Stage::PrePhysics;
+    s[0].2.systems[0].stage = Some(Stage::PrePhysics);
     let (_, _, o) = order_of(&s, &physics, &kept);
     assert_eq!(o.pins, [PinUse::NotHonoured], "pre_physics: still late: {o:?}");
 }

@@ -3232,6 +3232,9 @@ fn a_join_window_inside_a_standing_swap_does_not_permanently_lose_the_donor() {
     let (live, mut source, late) = small_pit(600, 16, 10_000, Some(0), Some(150));
     let mut live = live.with_reruns().with_swaps(15);
     live.set_on_loop_cap(60);
+    // No time budget for the set cursor: one left behind on a loaded machine makes the asks below wait for an advance,
+    // and none comes while they are polled.
+    live.set_cursor_fold_budget(Duration::MAX);
     for f in (2..=240).step_by(2) {
         live.advance(Frame(f), &mut source);
     }

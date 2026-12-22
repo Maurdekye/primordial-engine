@@ -110,7 +110,21 @@ Per module:
   v0's SDK ships `Light` and `Transform`; `Appearance`, writable in the table, comes when a script needs it (its
   `BlobRef` field has no SDK kind yet) (@design-reviewer)
   [V `tests/run.rs`, `binding_checks_the_engine_table_and_the_layout`, `the_sdk_engine_components_are_the_engine_layouts`];
+- (SDK 4) `uses`: the other scripts this one names, each an alias and that script's **asset id**, which every version
+  of it keeps. A component of one is listed as `alias.Component`, with the layout this script expects. It is never
+  registered with this script's commit. `pe` is refused as an alias;
 - per system:
+  - (SDK 4) its **context**, one byte after the flags: `step` (0, every system before SDK 4), `link` (1, a pure link),
+    `frame` (2, per-frame local code) or `method` (3, an exposed method). Only a step system has a stage; the others'
+    stage byte is 0. [V: `tests/manifest4.rs`] The decoder refuses what a context may not declare:
+    - a link has no commands, events, calls, member list or `reads`, and writes some field of its own object. An input
+      may be read **through a reference**: the row on the object that a field of the link's own row names, a field the
+      link must itself read;
+    - a frame system has no commands, events, calls or `prev`;
+    - a method has no `prev`, since it runs at its caller's place. A script with a frame system has no method.
+
+    **Not built yet:** this engine refuses to bind a script that uses any of `frame`, `method`, `calls`, `members`, a
+    link's reference or another script's component, and says which;
   - `name`, `stage` (3.5) and `mode`: `shared` (default) or `per_player` (section 7, M2). Under the local rule
     (7.1) the mode is set by the build rather than declared, for the whole script [I]. Reading a per-player field
     doesn't change it (7.1, point 2);
@@ -122,9 +136,13 @@ Per module:
     with a `prev` mark;
   - `emits`: the event types it may emit, each `once_for_world` or `once_per_player` (file 11, 3.5);
   - `flags`, one byte: bit 0 `creates` (it may create, destroy and copy objects), bit 1 `physics` (it may set
-    velocities and place players, world-model.md 7.9). A manifest from before `physics` has 0 or 1 there and decodes
-    unchanged; any other bit refuses the manifest, so a later bit is never read silently as off. A command without
-    its flag faults the call, as a create without `creates` does (SDK_VERSION 2);
+    velocities and place players, world-model.md 7.9), bit 2 `members` (SDK 4: it reads the member list). A manifest
+    from before `physics` has 0 or 1 there and decodes unchanged; any other bit refuses the manifest, so a later bit
+    is never read silently as off. A command without its flag faults the call, as a create without `creates` does
+    (SDK_VERSION 2);
+  - (SDK 4) `calls`: the methods of other scripts it calls, each the script's alias, the method's name and the
+    signature the caller expects; and for a method, its own signature. A signature is a list of arguments and a list
+    of results, each at most 16 values and 64 bytes of the store's field kinds;
   - a fuel budget class (5.2).
 
 The declared sets are the contract the engine relies on: a system can touch nothing it did not declare. That gives
@@ -316,8 +334,8 @@ Buffered writes and commands from the same call are invisible to these reads. Fu
 construction, candidates examined and results written. A read also pays for the row copied and any ancestors
 visited to compose a Pose. The ABI version stays at 1. The unused four-argument query is replaced by the
 five-argument signature with an explicit centre. SDK manifests at version 2 add the MemberKey and Hash field
-kinds. Version 3 adds each binding's field lists and each cross-object read's `prev` mark (3.2, 3.5). The host
-continues to decode versions 1 and 2.
+kinds. Version 3 adds each binding's field lists and each cross-object read's `prev` mark (3.2, 3.5). Version 4 adds
+contexts, references, methods, calls and other scripts' names (3.2). The host continues to decode versions 1 to 3.
 
 There is deliberately no host function for maths. Transcendental functions come from Rust's own library compiled
 into the module, so they are the same bytes on every machine [I; to check with the measurements of section 11].
@@ -533,6 +551,51 @@ divide by zero, a bad status, an invalid written row, a command buffer overflow,
   that ran out.
 
 A peer process never panics on anything a module does [I; a test in 10.3].
+
+### 3.7 Pure links (M3)
+
+A **pure link** is a function from declared fields of an object to other declared fields of it (the user, 2026-11-29:
+"a special "pure" functional input-output computation", "that also mimics how driven values work in resonite").
+pe-sdk's `link!` declares one; its manifest context is `link` (3.2). [V `tests/links.rs`]
+
+**The rule.** At a link's place in the step's order, its output fields hold its function of its input fields. So a
+field a link writes is **driven**: anything else written to it is put back in the same step.
+
+- **It runs only where an input changed.** Each machine remembers, for every object, the inputs and outputs of the
+  link's last good run. The same inputs give the remembered outputs without a run, and a link none of whose columns
+  changed isn't looked at. A script's or the physics step's write counts as a change like an edit does.
+- **What a machine remembers is never world state.** A link depends on its inputs alone, so a machine that skips a run
+  and one that repeats it hold the same rows: a joiner, a merge's copy, or a machine after a rollback. For that:
+  - *It sees only what it declares.* Undeclared fields, its own outputs, the object's id, the frame, the seed and the
+    step rate read as zero. It is handed only its own part of the batch area, which the host writes whole before each
+    run, and the host keeps the rest of the area zero.
+  - *It can't read what it writes another way.* An object's pose is composed from its own `Transform` and its
+    ancestors', so a link that reads its own object's `pe.Pose` and writes any field of its `Transform`, scale included,
+    is refused with the reason. One that places its object works from `Transform` or from other components.
+  - *It keeps nothing.* It runs in an instance of its own, one object at a time. The host zeroes its part of the
+    area after each run. If the module's memory (all but the dead stack) or its globals are then not as they started,
+    the script faults, however the write got there.
+  - *Its fuel limit is per object* (`run::LINK_FUEL`). There is no total over a frame or a script. One added later must
+    leave links out, or count a skipped run as if it had run: otherwise it could run out on one machine only.
+  - *A fault is the same everywhere.* Only good runs are remembered, so the same inputs can't fault elsewhere. The
+    world's checks on a written row run whenever it differs from the store, remembered or not.
+- **What it costs today** [V `tests/links.rs`, `cost_of_a_link_on_500_moving_objects`; release, idle priority, a busy
+  PC]: a run is about 13 us, so one link on 500 objects takes 6.4 ms in a step that changes all their inputs, and a
+  rollback pays that again for each replayed step. Objects that move while the link's inputs don't change cost 0.27 ms.
+  Until a run is about ten times cheaper, links aren't recommended as the standard way to drive fields.
+- **Order.** A link has no stage. It runs after every writer of its inputs, and after every other writer of its
+  outputs, whatever their age. That places it before or after the physics step: one that reads or drives what physics
+  writes (`Transform`'s position) runs after it, so a collider it moves meets the world there on the next step. A cycle
+  through links breaks as any other (3.5).
+- **Two links on one field of one object:** the younger's value stands, as with two systems.
+- **One step's window.** A `prev` reader of a driven field, or a `pre_physics` reader of a link that runs after physics,
+  can read an outside write to it before the link puts it back. It is the same on every machine (accepted,
+  @coordinator-opus). Field hooks, later, divert such a write instead.
+- **A held object's pose** is the holder's: a link's `Transform` write is dropped until the hold ends, as a system's.
+- [I] A per-player input gives its plain read (7.4), so everyone computes one value. Each player's own value from their
+  own input comes with local draw (7.5).
+- **A link that writes a per-player field** sets its base value, as any shared script's write does (7.4, Q-A3), and
+  holds only that: a value a player published for themselves stays theirs.
 
 ## 4. Building a script
 

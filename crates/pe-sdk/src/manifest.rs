@@ -3,26 +3,57 @@
 //!
 //! Encoding, all integers little-endian, a string is `u32 len` then UTF-8 bytes:
 //! - `MANIFEST_MAGIC`, `u32 abi`, `u32 sdk`, `u32 batch_addr`, `u32 batch_cap`;
+//! - (SDK 4) `u32` uses, each another script: the alias this script calls it by, then its asset id (32 bytes). A
+//!   component of that script is named `alias.Component` in the lists below;
 //! - `u32` components, each: name, `u32 size`, `u32 align`, `u32` fields, each: name, `u8 kind` (the kind's code,
 //!   and a colour's space in the high three bits: [`crate::layout::field_byte`]), `u32 count`, `u32 offset`;
 //! - `u32` systems, each: name, `u8 stage`, `u8 flags` ([`crate::layout::FLAG_CREATES`],
-//!   [`crate::layout::FLAG_PHYSICS`]), `u32` bound, each: component name, `u8 access`, then (SDK 3, manifest v3)
-//!   three field lists, the fields it reads, writes and reads as last step's (`prev`), each a `u32` count of
-//!   ascending `u32` field indices, or the count [`EVERY_FIELD`] alone for every field; `u32` reads_other, each a
-//!   component name and (SDK 3) `u8 prev`; `u32` emits, each: event name, `u8 once_per_player`;
+//!   [`crate::layout::FLAG_PHYSICS`], [`crate::layout::FLAG_MEMBERS`]), (SDK 4) `u8 context`
+//!   ([`crate::layout::Context`]; the stage is 0 unless it is a step system), `u32` bound, each: component name, `u8
+//!   access`, then (SDK 3, manifest v3) three field lists, the fields it reads, writes and reads as last step's
+//!   (`prev`), each a `u32` count of ascending `u32` field indices, or the count [`EVERY_FIELD`] alone for every
+//!   field, then (SDK 4) `u8 through` and, when 1, a `u32` index into this bound list and a `u32` field of it: the
+//!   row is the one on the object that field names; `u32` reads_other, each a component name and (SDK 3) `u8 prev`;
+//!   `u32` emits, each: event name, `u8 once_per_player`; (SDK 4) `u32` calls, each: the callee's alias, the method's
+//!   name, its arguments and its results; and for a method, its own arguments and results. A list of values is a
+//!   `u32` count, each value `u8 kind` and `u32 count`;
 //! - only when some field has a per-player mode (logic.md 7.4), so a script without any keeps its bytes: `u32`
 //!   modes (at least 1), each: `u32 component` and `u32 field` (indices into the lists above, ascending), `u8 mode`
 //!   (1 decoupled, 2 desynchronized), `u8 selector` ([`crate::component::Selector`]'s code; 0 when
 //!   desynchronized).
 
 use crate::component::{ComponentInfo, FieldDesc, FieldMode};
-use crate::layout::{Access, FLAG_CREATES, FLAG_PHYSICS, MANIFEST_MAGIC, SDK_VERSION, Stage, field_byte};
+use crate::layout::{
+    Access, Context, FLAG_CREATES, FLAG_MEMBERS, FLAG_PHYSICS, FieldKind, MANIFEST_MAGIC, SDK_VERSION, Stage,
+    field_byte,
+};
+
+/// Another script this one names (SDK 4): the alias it goes by here, and its asset id, which every version of it keeps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Use {
+    pub alias: &'static str,
+    pub asset: [u8; 32],
+}
+
+/// A method's arguments or results: each a kind and how many of it.
+pub type Values = &'static [(FieldKind, u32)];
+
+/// A method of another script a system calls (SDK 4), with the signature the caller expects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Call {
+    pub alias: &'static str,
+    pub method: &'static str,
+    pub args: Values,
+    pub results: Values,
+}
 
 /// One system's declaration.
 #[derive(Clone, Copy, Debug)]
 pub struct SystemInfo {
     pub name: &'static str,
+    /// A step system's stage; no other context has one.
     pub stage: Stage,
+    pub context: Context,
     /// Components every bound object has, read or written, in the batch's column order.
     pub bound: &'static [(&'static str, Access)],
     /// The fields of each bound component it reads, writes and reads as last step's, parallel to `bound`. Empty: the
@@ -36,6 +67,36 @@ pub struct SystemInfo {
     pub creates: bool,
     /// It may set velocities and place players (logic.md 3.2's `physics`).
     pub physics: bool,
+    /// It reads the member list.
+    pub members: bool,
+    /// For a link's input read through a reference, the bound component (its index in `bound`) and the field of it that
+    /// names the object, parallel to `bound`; empty: every row is the bound object's own.
+    pub through: &'static [Option<(u32, u32)>],
+    pub calls: &'static [Call],
+    /// A method's own arguments and results.
+    pub args: Values,
+    pub results: Values,
+}
+
+impl SystemInfo {
+    /// A step system that declares nothing: the base for a literal's fields left out.
+    pub const EMPTY: SystemInfo = SystemInfo {
+        name: "",
+        stage: Stage::PrePhysics,
+        context: Context::Step,
+        bound: &[],
+        grain: &[],
+        reads_other: &[],
+        prev_other: &[],
+        emits: &[],
+        creates: false,
+        physics: false,
+        members: false,
+        through: &[],
+        calls: &[],
+        args: &[],
+        results: &[],
+    };
 }
 
 /// The count that stands for every field of a component in a manifest v3 field list.
@@ -197,6 +258,14 @@ impl<'a> Writer<'a> {
         self.u32(s.len() as u32);
         self.bytes(s.as_bytes());
     }
+
+    fn values(&mut self, v: Values) {
+        self.u32(v.len() as u32);
+        for &(kind, count) in v {
+            self.u8(kind as u8);
+            self.u32(count);
+        }
+    }
 }
 
 /// Encode a manifest into `buf`; returns its length, or `None` if it does not fit.
@@ -204,6 +273,7 @@ pub fn encode(
     buf: &mut [u8],
     abi: u32,
     batch: (u32, u32),
+    uses: &[Use],
     components: &[ComponentInfo],
     systems: &[SystemInfo],
 ) -> Option<usize> {
@@ -213,6 +283,11 @@ pub fn encode(
     w.u32(SDK_VERSION);
     w.u32(batch.0);
     w.u32(batch.1);
+    w.u32(uses.len() as u32);
+    for u in uses {
+        w.str(u.alias);
+        w.bytes(&u.asset);
+    }
     w.u32(components.len() as u32);
     for c in components {
         w.str(c.name);
@@ -229,8 +304,11 @@ pub fn encode(
     w.u32(systems.len() as u32);
     for s in systems {
         w.str(s.name);
-        w.u8(s.stage as u8);
-        w.u8(if s.creates { FLAG_CREATES } else { 0 } | if s.physics { FLAG_PHYSICS } else { 0 });
+        w.u8(if s.context == Context::Step { s.stage as u8 } else { 0 });
+        w.u8(if s.creates { FLAG_CREATES } else { 0 }
+            | if s.physics { FLAG_PHYSICS } else { 0 }
+            | if s.members { FLAG_MEMBERS } else { 0 });
+        w.u8(s.context as u8);
         w.u32(s.bound.len() as u32);
         for (i, (name, a)) in s.bound.iter().enumerate() {
             w.str(name);
@@ -247,6 +325,14 @@ pub fn encode(
                     }
                 }
             }
+            match s.through.get(i).copied().flatten() {
+                None => w.u8(0),
+                Some((bound, field)) => {
+                    w.u8(1);
+                    w.u32(bound);
+                    w.u32(field);
+                }
+            }
         }
         w.u32(s.reads_other.len() as u32);
         for (i, name) in s.reads_other.iter().enumerate() {
@@ -257,6 +343,17 @@ pub fn encode(
         for (name, per_player) in s.emits {
             w.str(name);
             w.u8(*per_player as u8);
+        }
+        w.u32(s.calls.len() as u32);
+        for c in s.calls {
+            w.str(c.alias);
+            w.str(c.method);
+            w.values(c.args);
+            w.values(c.results);
+        }
+        if s.context == Context::Method {
+            w.values(s.args);
+            w.values(s.results);
         }
     }
     let modes = || {

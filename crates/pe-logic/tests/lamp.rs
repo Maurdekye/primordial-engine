@@ -53,7 +53,7 @@ fn the_lamp_builds_loads_and_runs() {
             [("Blink", 12), ("Glow", 16)]
         );
         let pulse = &m.systems[0];
-        assert_eq!((pulse.name.as_str(), pulse.stage), ("pulse", Stage::PrePhysics));
+        assert_eq!((pulse.name.as_str(), pulse.stage), ("pulse", Some(Stage::PrePhysics)));
         assert_eq!(pulse.bound, [("Blink".to_string(), Access::Read), ("Glow".to_string(), Access::Write)]);
 
         // One batch of three lamps: periods 1 s, phases 0, 0.5 and 0.25; frame 15 at 60 Hz is t = 0.25 s.

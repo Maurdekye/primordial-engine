@@ -151,21 +151,27 @@ impl Diag {
         })
     }
 
-    /// A reference-space change pe-xr applied, the `n`th: the first five and every hundredth, so a runtime that sends
-    /// many (WiVRn's STAGE, about 3.7 a second) shows what it sends without flooding the log.
-    pub fn space_change(&self, n: u64, note: &ChangeNote) -> Option<String> {
-        if !self.on || !(n <= 5 || n.is_multiple_of(100)) {
+    /// A reference-space change pe-xr applied: each one that corrected something, and of all of them the first
+    /// five and every hundredth, so a runtime that sends many (WiVRn's STAGE, about 3.7 a second) shows what it sends
+    /// without flooding the log.
+    pub fn space_change(&self, note: &ChangeNote) -> Option<String> {
+        let n = note.nth;
+        if !self.on || !(note.measured.corrected() || n <= 5 || n.is_multiple_of(100)) {
             return None;
         }
         let how = match note.measured {
-            Measured::ByPose => "measured by the runtime's pose",
-            Measured::ByHead => "measured by the head",
-            Measured::Unmeasured { head_jumped: true } => "not measured; the head jumped, so the hands are marked",
-            Measured::Unmeasured { head_jumped: false } => "not measured; the head didn't jump, so nothing is done",
+            Measured::ByPose => "measured by the runtime's pose".to_string(),
+            Measured::ByHead { metres, degrees, late_ns } => format!(
+                "measured by the head, which jumped {metres:.2} m and {degrees:.1} degrees {:.1} ms of display time before",
+                late_ns as f64 / 1e6
+            ),
+            Measured::Still => "not measured; the head didn't jump, so nothing is done".to_string(),
+            Measured::NoHead => "not measured; there was no head to compare, so the hands are marked".to_string(),
         };
         Some(format!(
-            "reference space change {n}: applied {:.1} ms after its change time, {how}",
-            note.due_before_ns as f64 / 1e6
+            "reference space change {n}: applied {:.1} ms after its change time, {how}; the last two heads {:.1} ms apart",
+            note.due_before_ns as f64 / 1e6,
+            note.head_gap_ns as f64 / 1e6
         ))
     }
 
@@ -227,13 +233,18 @@ mod tests {
 
     #[test]
     fn space_changes_log_the_first_five_and_every_hundredth() {
-        let note = ChangeNote { due_before_ns: 75_000_000, measured: Measured::Unmeasured { head_jumped: false } };
+        let note = ChangeNote { nth: 1, due_before_ns: 75_000_000, head_gap_ns: 11_100_000, measured: Measured::Still };
         let d = Diag::new(true);
-        let logged: Vec<u64> = (1..=300).filter(|&n| d.space_change(n, &note).is_some()).collect();
+        let logged: Vec<u64> =
+            (1..=300).filter(|&n| d.space_change(&ChangeNote { nth: n, ..note }).is_some()).collect();
         assert_eq!(logged, [1, 2, 3, 4, 5, 100, 200, 300]);
-        let line = d.space_change(1, &note).unwrap();
+        let line = d.space_change(&note).unwrap();
         assert!(line.contains("75.0 ms after its change time") && line.contains("nothing is done"), "{line}");
-        assert_eq!(Diag::new(false).space_change(1, &note), None);
+        assert_eq!(Diag::new(false).space_change(&note), None);
+        // One that corrected something is always logged, with the jump's size.
+        let by = Measured::ByHead { metres: 1.25, degrees: 60.0, late_ns: 8_333_333 };
+        let line = d.space_change(&ChangeNote { nth: 42, measured: by, ..note }).unwrap();
+        assert!(line.contains("jumped 1.25 m and 60.0 degrees 8.3 ms"), "{line}");
     }
 
     fn eye(x: f32) -> EyePose {

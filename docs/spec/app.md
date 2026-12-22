@@ -1274,9 +1274,10 @@ from a menu instead of the console (crate::menu, on pe-render's panels, render.m
   the wrist button in VR while the left wrist is tracked, and at the top of the window. It shows with or without the
   menu. With `PE_XR_LOG=1` (the kit sets it), the VR sink also logs every 5 s pe-render's CPU time per frame
   (reading back the GPU timer, preparing, recording, `queue.submit`), the GPU time, the views the simulation
-  published, the frames they re-simulated, and the overlay textures made and written, then the display layer's
-  corrections, extrapolation misses, frames drawn past the newest view and jumps out of view in that window. A line
-  for the run comes at the end, beside pe-xr's frame phases and over-budget frames (xr.md 10.4). The kit also sets
+  published, the frames they re-simulated, the overlay textures made and written, and the most lights drawn and
+  left out (render.md 6), then the display layer's corrections, extrapolation misses, frames drawn past the newest
+  view and jumps out of view in that window. A line for the run comes at the end, beside pe-xr's frame phases and
+  over-budget frames (xr.md 10.4). The kit also sets
   `PE_TICK_TRACE_MS=12`, so the tick trace has `long` lines for ticks that can cost a 90-120 Hz headset a frame (at
   most 10 a second under 50 ms, the rest counted; every one of 50 ms or more).
 - **The lag readout** (v0.1.1, crate::lag; the user's ask, @ticket:primordial-engine/v0-1-1-lag-indicator-with-mspt-tps-ticks-behind-i):

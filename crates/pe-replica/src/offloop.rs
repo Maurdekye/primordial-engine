@@ -28,6 +28,9 @@ pub enum OffLoopError {
     Physics(PhysicsError),
     /// The frame couldn't be stepped: a scripted world with no runner.
     NotStepped(Frame),
+    /// The physics read under the root at this cut frame failed. The copy has no keyframe to catch its rows up from, so
+    /// no state or root of its own from there on would be an in-order history's: it is done with.
+    Unreadable(Frame),
 }
 
 impl From<PhysicsError> for OffLoopError {
@@ -120,13 +123,19 @@ impl<W: WorldModel + Clone> OffLoop<W> {
         Ok(self.r.apply_one(acc, e, false))
     }
 
-    /// Steps physics and scripts to the next frame. Returns the root if that frame is a cut frame.
+    /// Steps physics and scripts to the next frame. Returns the root if that frame is a cut frame. Refused where the
+    /// physics read under that root failed ([`OffLoopError::Unreadable`]), but for a masked copy, whose job goes whole.
     pub fn end_frame(&mut self) -> Result<Option<Hash>, OffLoopError> {
         let acc = match self.open.take() {
             Some(acc) => acc,
             None => self.r.begin_frame(false).ok_or(OffLoopError::NotStepped(self.r.next_frame()))?,
         };
+        // Asked before the step: a masked chase that ends in it is judged by its own end.
+        let (masked, unreadable) = (self.r.is_masked(), self.r.unreadable_roots().count);
         let root = self.r.finish_frame(acc, false);
+        if !masked && self.r.unreadable_since(unreadable) {
+            return Err(OffLoopError::Unreadable(self.r.next_frame()));
+        }
         if let Some(kept) = self.records.as_mut() {
             let from = self.records_from;
             kept.extend(self.r.take_scratch_records().into_iter().filter(|(_, (r, _))| r.frame >= from));

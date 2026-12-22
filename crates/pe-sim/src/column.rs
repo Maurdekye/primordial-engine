@@ -52,6 +52,9 @@ pub(crate) fn fresh_gen() -> u64 {
 #[derive(Clone, Debug)]
 pub(crate) struct Column {
     pub size: usize,
+    /// Whatever writes `ids` or `data` takes the new generations below in the same step. World state rests on it:
+    /// `SimStore::maintain_transforms` skips the rows it takes for unchanged, so a write that forgets leaves this member
+    /// with other rows than the rest.
     pub ids: Arc<Vec<ObjectId>>,
     pub data: Arc<Vec<u64>>,
     /// One per row, beside it: the row's edit version.
