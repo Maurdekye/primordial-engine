@@ -1739,7 +1739,20 @@ fn current_invite(c: &CurrentInvite) -> Option<crate::join::Published> {
 }
 
 fn set_view(view: &Mutex<View>, f: impl FnOnce(&mut View)) {
-    f(&mut view.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut v = view.lock().unwrap_or_else(|e| e.into_inner());
+    f(&mut v);
+    // Whoever reads the view between two changes sees this one: with no step under way, the present domain is never
+    // among the connected ones too (tier 2 run 51041356067).
+    #[cfg(test)]
+    if v.step.is_none() && v.role.is_some() && v.line.is_some() {
+        assert!(v.connected.iter().all(|c| c.line != v.line), "shown as present and as connected at once: {v:?}");
+    }
+}
+
+/// The menu shows `r` as the present domain, and no longer among the connected ones, in one change.
+fn show_present(v: &mut View, r: &Running) {
+    (v.role, v.line) = (Some(r.role.clone()), r.line);
+    v.connected.retain(|c| c.id != r.ordinal);
 }
 
 /// The manager's loop: one want at a time, until Quit. A Quit is sticky (`quitting`): whatever is under way when it
@@ -2200,10 +2213,9 @@ fn enter_on(
     let mut here = current.take().expect("present since the fog began to close: what ends it calls this off");
     match enter(kept, &mut here, &mut there) {
         Ok(()) => {
-            let (role, line) = (there.role.clone(), there.line);
+            set_view(view, |v| show_present(v, &there));
             away.push((here.ordinal, here));
             *current = Some(there);
-            set_view(view, |v| (v.role, v.line) = (Some(role), line));
             // The fog isn't opened: it stays shut over the old world's last picture, and the new world's reveal lifts it.
         }
         Err(why) => {
@@ -2216,6 +2228,8 @@ fn enter_on(
     }
     *entering = None;
     kept.status.set_override(None);
+    // The step ends last: who waits for its end reads the new list with it.
+    show_away(view, kept, away, joins, entering);
     set_view(view, |v| v.step = None);
 }
 
@@ -2805,8 +2819,11 @@ fn swap_in(
     set_view(view, |v| {
         // Going back to the home in the background showed a step of its own.
         v.step = retry.as_ref().map(|_| first_step());
-        v.role = running.as_ref().map(|r| r.role.clone());
-        v.line = running.as_ref().and_then(|r| r.line);
+        match &running {
+            // Its home may have come back from the background ([`back_home`]).
+            Some(r) => show_present(v, r),
+            None => (v.role, v.line) = (None, None),
+        }
         // Why a join failed, if one just did or may yet, comes first; My Domain's page says this too.
         if v.failure.is_none() && retry.is_none() {
             v.failure = running.as_ref().and_then(|r| r.home_refused).map(String::from);
