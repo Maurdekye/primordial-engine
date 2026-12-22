@@ -2106,6 +2106,13 @@ body object, the `Player` row and the Move input) is walked over the world once 
   capsule, and a push-only capsule from 2 cm above the feet up into it) gets one impulse a move at its deepest point,
   enough to stop closing on it and to clear the overlap, capped at 10 m/s and 200 N s, in object-id order. On a
   solid dynamic body the player's weight (75 kg at its own gravity) presses at the probe's point for the step.
+- **Knockback, interim** (`PhysicsWorld::knock`, the end of each move): a solid moving body in the push volume, other
+  than the one the player stands on, that closes on the player faster than 0.5 m/s changes the player's velocity as an
+  inelastic collision would, by at most 15 m/s in all, and a dynamic one takes the opposite impulse. On the ground the
+  push is level, so a body dropped on a standing player still falls through it. A body at rest stays a wall. It looks
+  once a move, so a fast body can be first seen past the capsule's axis and miss (2 of 24 starts for a cannonball at
+  25 m/s and 60 Hz [V `a_cannonball_knocks_from_nearly_every_start`]). The physics-driven player controller replaces
+  it.
 - **Ignored:** what the player holds, and every player's hands, are neither solid nor shoved (`move_player`'s
   `ignore` list).
 - **Out of walls** (6(b)): the capsule never stays inside something solid. Box3D's mover gives no plane for a hull

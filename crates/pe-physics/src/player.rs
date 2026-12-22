@@ -31,6 +31,11 @@
 //! * **No platform carry** (@coordinator-opus): the ground's motion is not followed sideways, so a
 //!   player slides off anything that moves underneath it. A light plank or stack is not ground, so a player sinks
 //!   through it (a known limit).
+//! * **Knockback, interim** (v0.2.1, the 12-21 test: a cannonball passed through the player and never moved it): a
+//!   solid moving body closing on the capsule changes the player's velocity as an inelastic pair would, capped, and
+//!   takes the opposite impulse (`PhysicsWorld::knock`). Level on the ground, so a body dropped on a standing player
+//!   still falls through it and one rolling in doesn't lift it; a resting body stays a wall. The physics-driven player controller that M3 brings replaces
+//!   it.
 //! * **Deterministic:** serial, in the fork's arithmetic and IEEE square roots only, with every choice among the
 //!   world's shapes made by shape id or object id, never by the order a query meets them (under the re-solve
 //!   rules, `World::canonical_contact_order`, by canonical shape key instead of shape id: `box3d_rust::group::shape_order`). Each player's state is in
@@ -41,7 +46,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use box3d_rust::body::{
     body_apply_force, body_apply_linear_impulse, body_get_linear_velocity, body_get_mass, body_get_transform,
-    body_get_type, body_set_target_transform, create_body,
+    body_get_type, body_get_world_point_velocity, body_set_target_transform, create_body,
 };
 use box3d_rust::distance::make_proxy;
 use box3d_rust::geometry::{Capsule, CollisionPlane, ShapeType};
@@ -122,12 +127,16 @@ pub struct PlayerParams {
     /// A light body whose centre, or whose touch with the push volume, is within this of one of the player's own
     /// hands ([`MoverInput::hands`]) is not shoved, m.
     pub hand_clear: f32,
+    /// Knockback ([`PhysicsWorld::move_player`], step 7): a solid moving body approaching the player faster than
+    /// `knock_min`, m/s, knocks it, and no knock changes its velocity by more than `max_knock_speed`, m/s.
+    pub knock_min: f32,
+    pub max_knock_speed: f32,
 }
 
 /// The first mover's tuning [I, to tune with the user]: a 1.7 m player with a 0.25 m radius, steps up to 0.3 m, a
 /// 5 m/s walk at most, a 0.9 m jump (5.2 m/s against 15 m/s²), 0.1 s of coyote time and of press buffer, slopes up to
 /// about 50°, bodies from 40 kg solid, a 75 kg player, shoves of at most 10 m/s and 200 N s, and none within 0.35 m
-/// of the player's own hands.
+/// of the player's own hands, and knocks from bodies closing faster than 0.5 m/s, at most 15 m/s.
 pub const PLAYER: PlayerParams = PlayerParams {
     radius: 0.25,
     height: 1.7,
@@ -152,6 +161,8 @@ pub const PLAYER: PlayerParams = PlayerParams {
     max_shove_speed: 10.0,
     max_shove_impulse: 200.0,
     hand_clear: 0.35,
+    knock_min: 0.5,
+    max_knock_speed: 15.0,
 };
 
 impl PlayerParams {
@@ -173,6 +184,8 @@ impl PlayerParams {
             p.mass,
             p.max_shove_speed,
             p.max_shove_impulse,
+            p.knock_min,
+            p.max_knock_speed,
         ];
         let ok = lengths.iter().all(|v| v.is_finite() && (0.0..=MAX_SIZE).contains(v))
             && rates.iter().all(|v| v.is_finite() && (0.0..=MAX_SPEED).contains(v))
@@ -197,7 +210,7 @@ impl PlayerParams {
     }
 
     /// The push capsule, relative to the feet: from [`Self::push_floor`] up into the mover's capsule. It only finds
-    /// light bodies to shove; the mover never collides it.
+    /// light bodies to shove and moving heavy ones that knock; the mover never collides it.
     pub fn push_capsule(&self) -> Capsule {
         Capsule {
             center1: Vec3 { x: 0.0, y: self.push_floor + self.radius, z: 0.0 },
@@ -517,6 +530,8 @@ impl PhysicsWorld {
     /// 6. **Shoves and weight:** each light body in the push volume where the slide ended gets one capped impulse at
     ///    its deepest point, in object-id order; on solid dynamic ground the player's weight presses at the probe's
     ///    point for the step.
+    /// 7. **Knockback** ([`Self::knock`]): a solid moving body closing on the capsule where the slide ended changes the
+    ///    player's velocity for the next move, and takes the opposite impulse.
     pub fn move_player(
         &mut self,
         id: ObjectId,
@@ -600,6 +615,9 @@ impl PhysicsWorld {
             Some(object) => self.grounds.insert(id, object),
             None => self.grounds.remove(&id),
         };
+
+        let ground_body = ground.filter(|_| want.grounded).map(|p| p.body);
+        let velocity = add(velocity, self.knock(end, velocity, want.grounded, ground_body, params, &ignored));
 
         if let Some(area) = reads {
             self.note_move_reads(id, area, &near);
@@ -856,6 +874,107 @@ impl PhysicsWorld {
         }
     }
 }
+
+/// INTERIM (v0.2.1, the 12-21 test's point 16b): knockback on the kinematic player. The physics-driven player
+/// controller of @item:primordial-engine/reaction-forces-on-the-player-pushing-or-pulling replaces it, and with it
+/// this function, [`MIN_LEVEL`], [`PlayerParams::knock_min`], [`PlayerParams::max_knock_speed`] and their test rows
+/// go.
+impl PhysicsWorld {
+    /// Knockback: the change to a player's velocity `velocity` from the solid moving bodies (dynamic and heavy, or
+    /// kinematic; not ignored, not `ground`, the body it stands on) in its push volume with its feet at `feet`. For
+    /// each, in object-id order, at its deepest touch with normal `n` (from the body toward the player): if the body's
+    /// point velocity closes on the player along `n` faster than [`PlayerParams::knock_min`], the two meet as an
+    /// inelastic pair along `n` (a kinematic body as infinitely heavy), the player takes `J / mass` and a dynamic body
+    /// `-J` at the touch. On the ground (`grounded`) the push is level, whichever way the touch points: a body dropped
+    /// on a standing player still falls through it, as before, and one rolling into its rounded foot doesn't lift it
+    /// off the ground, where it would brake far less. A touch with nothing level left knocks nothing. Each knock and
+    /// their sum are capped at [`PlayerParams::max_knock_speed`], and the bodies' impulses scaled to match. A resting
+    /// body the player walks into closes on nothing, so it stays a wall. Each body's closing speed is against
+    /// `velocity`, so several at once each knock in full, up to the cap.
+    ///
+    /// Known limit (@engine-architect): it looks once a move, where the body is then. A cannonball at 25 m/s covers
+    /// 0.42 m a frame and touches the capsule within 0.40 m of its axis, so one can be past the axis when it is first
+    /// seen, and knocks nothing. Faster bodies and lower rates miss more often. The row
+    /// `a_cannonball_knocks_from_nearly_every_start` measures it.
+    fn knock(
+        &mut self,
+        feet: Pos,
+        velocity: Vec3,
+        grounded: bool,
+        ground: Option<BodyId>,
+        params: &PlayerParams,
+        ignored: &BTreeSet<i32>,
+    ) -> Vec3 {
+        if params.mass <= 0.0 || params.max_knock_speed <= 0.0 {
+            return VEC3_ZERO;
+        }
+        let world = &self.world;
+        let filter = player_query_filter();
+        let solid = Solid { heavy_mass: params.heavy_mass, ignored };
+        // Per object: depth, shape, plane order, normal toward the player, and the touch point; the deepest wins.
+        let mut touched: BTreeMap<ObjectId, (f32, CanonicalKey, i32, Vec3, Pos)> = BTreeMap::new();
+        // Both of the push volume's capsules, as in `shove`: the mover's own starts above the ride, over the top of a
+        // low body.
+        for capsule in [params.capsule(), params.push_capsule()] {
+            world_collide_mover(world, feet, &capsule, &filter, |shape, results| {
+                let body = shape_get_body(world, shape);
+                if !solid.body(world, body) || body_get_type(world, body) == BodyType::Static || Some(body) == ground {
+                    return true;
+                }
+                let Some(&object) = self.objects.get(&body.index1) else {
+                    return true;
+                };
+                for (k, r) in results.iter().enumerate() {
+                    let key = (r.plane.offset, shape_order(world, shape.index1 - 1), k as i32);
+                    let deeper = touched
+                        .get(&object)
+                        .is_none_or(|&(d, s, o, ..)| key.0 > d || (key.0 == d && (key.1, key.2) < (s, o)));
+                    if deeper {
+                        touched.insert(object, (key.0, key.1, key.2, r.plane.normal, offset_pos(feet, r.point)));
+                    }
+                }
+                true
+            });
+        }
+        let mut total = VEC3_ZERO;
+        let mut pushes: Vec<(BodyId, ObjectId, Vec3, Pos)> = Vec::new();
+        for (object, (_, _, _, n, point)) in touched {
+            let body = self.bodies[&object];
+            let n = if grounded {
+                let level = (n.x * n.x + n.z * n.z).sqrt();
+                if level < MIN_LEVEL {
+                    continue;
+                }
+                Vec3 { x: n.x / level, y: 0.0, z: n.z / level }
+            } else {
+                n
+            };
+            let v = body_get_world_point_velocity(&self.world, body, point);
+            let closing = dot(sub(v, velocity), n);
+            if dot(v, n) <= params.knock_min || closing <= 0.0 {
+                continue;
+            }
+            let dynamic = body_get_type(&self.world, body) == BodyType::Dynamic;
+            let m = body_get_mass(&self.world, body);
+            let share = if dynamic && m > 0.0 { m / (m + params.mass) } else { 1.0 };
+            let dv = min_float(closing * share, params.max_knock_speed);
+            total = add(total, mul_sv(dv, n));
+            if dynamic {
+                pushes.push((body, object, mul_sv(-dv * params.mass, n), point));
+            }
+        }
+        let speed = length_squared(total).sqrt();
+        let scale = if speed > params.max_knock_speed { params.max_knock_speed / speed } else { 1.0 };
+        for (body, object, impulse, point) in pushes {
+            body_apply_linear_impulse(&mut self.world, body, mul_sv(scale, impulse), point, true);
+            self.wrote(object);
+        }
+        mul_sv(scale, total)
+    }
+}
+
+/// The least level part of a touch's unit normal that still pushes a player on the ground.
+const MIN_LEVEL: f32 = 0.05;
 
 /// How far past a move's own volumes its read box reaches, m: Box3D's queries look at fat boxes, which this box
 /// covers with room to spare [I].
