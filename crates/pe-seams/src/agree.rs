@@ -884,6 +884,18 @@ pub trait Agreement: EntrySource + Send {
         Err(RebaseError::Unsupported)
     }
 
+    /// (M3 A8, 1c-4) [`Agreement::rebase`] onto a world that went live a moment ago, fed from this source from `frame` to
+    /// its present: only what differs from what was served counts as changed, also when `frame` has left memory since the
+    /// world was asked for (@engine-architect).
+    fn rebase_live(
+        &mut self,
+        frame: Frame,
+        table: &[(MemberKey, u32)],
+        heads: &[ChainHead],
+    ) -> Result<(), RebaseError> {
+        self.rebase(frame, table, heads)
+    }
+
     /// (M2 F5.) The nonce chain `chain`'s id derives from (its first entry's), if this member holds that entry: a
     /// donor sends it with each head of its image, so the joiner can check the head's author.
     fn chain_nonce(&self, chain: ChainId) -> Option<[u8; 32]> {

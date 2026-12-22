@@ -3910,6 +3910,8 @@ mod delivery;
 mod outage;
 // A member's own chain after a re-base (M3 A8).
 mod own_chain;
+// A re-base ahead, at a world taken (M3 A8, 1c-4).
+mod base_ahead;
 // Forks settled by entry id (M2 F4b, the design note's 5.4).
 mod forks;
 // v0.1.3 (the on-time ticks after a 5-min return, (i)): a trim bounded per tick serves every frame as before.

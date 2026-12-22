@@ -20,7 +20,7 @@ fn sim(seed: u64, others_play: bool) -> Sim {
     s
 }
 
-fn with_log(n: Node) -> Node {
+pub(super) fn with_log(n: Node) -> Node {
     let dir = std::path::Path::new("spill");
     let (fs, cap) = (crate::store::SimFs::new(), crate::spill::DEFAULT_CAP_BYTES);
     n.with_spill(Box::new(crate::spill::Spill::create_with(fs, dir, cap, 4 << 10).unwrap()))

@@ -90,8 +90,7 @@ pub struct InFlight {
 /// (S1, the settled shape) A donor whose bound can't pass `from` until a swap or a taken world brings the entries in
 /// (`HoldAt::Lacking`): `Some(FETCH_WAIT)`, answered `NotYet`, while what brings them in is in flight; `None`,
 /// answered `NotHeld`, otherwise. Nothing this machine knows of brings them in then: a fetch given up or failed, an
-/// entry stamped below a world taken that agreement never reports (a take re-bases nothing), an author's later entry
-/// above a fetch of theirs that failed (`BelowBase` is raised again only lower). Never an open-ended `NotYet`.
+/// author's later entry above a fetch of theirs that failed (`BelowBase` is raised again only lower). Never an open-ended `NotYet`.
 pub fn lacking_answer(why: pe_seams::Lacking, flight: InFlight) -> Option<Duration> {
     let brings = match why {
         // A history fetch's swap, or a world taken, imports what the world lacks.
@@ -303,7 +302,7 @@ impl Joiner {
     }
 
     /// (M2 F6) A world taken for pe-diverge (a desync's step 2 or 3): `holders` asked in order, each at or below
-    /// `bound`, this member's live frame (`Sim`'s `take_bound`: a take re-bases nothing), and with `at_least` (the
+    /// `bound`, this member's live frame (`Sim`'s `take_bound`), and with `at_least` (the
     /// desync's frame) at or above it. Fetched as a history fetch: its image
     /// becomes a re-run job's base.
     pub fn take(

@@ -1446,7 +1446,24 @@ impl Node {
     ///
     /// (M3 A8, own-log) A chain the log on disk holds from the base on stays linked as it is
     /// ([`Node::links_on_disk`]), and then so does the frame memory serves from: below it the log answers.
+    ///
+    /// (M3 A8, 1c-4) A base at or above `kept_from` is a world taken, now live: every entry above it is in memory, so all of
+    /// it links here, whatever the tick's budget, and only frames whose entries differ are reported as changed. A
+    /// membership entry stamped below the base that the base's world lacks is reported too, though this node knew it: the
+    /// fold forgets it, and nothing in that world's heads names it.
     pub fn rebase(&mut self, base: JoinBase) {
+        self.rebase_onto(base, false);
+    }
+
+    /// (M3 A8, 1c-4; [`Agreement::rebase_live`]) [`Self::rebase`] onto a world that is live and was fed from here from its
+    /// frame up. The re-run that made it may have taken longer than memory reaches back: were its frame then reported as
+    /// changed, the whole re-run would start again as it ends (@engine-architect).
+    pub fn rebase_live(&mut self, base: JoinBase) {
+        self.rebase_onto(base, true);
+    }
+
+    fn rebase_onto(&mut self, base: JoinBase, live: bool) {
+        let ahead = !self.awaiting && (live || base.frame >= self.kept_from);
         let line = self.cfg.line;
         let mut heads: Vec<pe_seams::ChainHead> = base.heads.clone();
         heads.sort_by_key(|h| h.chain);
@@ -1455,6 +1472,9 @@ impl Node {
         self.write_out(base.frame);
         self.note_holes(&cut, &on_disk);
         self.keep_through(base.frame);
+        if ahead {
+            self.prune_below(&cut);
+        }
         let mut members: Vec<MemberKey> = base.table.iter().map(|(k, _)| *k).collect();
         members.sort();
         members.dedup();
@@ -1476,7 +1496,8 @@ impl Node {
         self.held_at.clear();
         self.held_seqs.get_mut().clear();
         self.rejudge_from = None;
-        self.view_by_frame.clear();
+        let served = std::mem::take(&mut self.view_by_frame);
+        let was_kept_from = self.kept_from;
         self.final_by_frame.clear();
         self.final_bytes = 0;
         self.predicted.clear();
@@ -1517,6 +1538,14 @@ impl Node {
             }
             let head = cut.heads.iter().find(|h| h.chain == key.chain && h.author == key.author);
             let at = head.map_or(0, |h| h.seq);
+            // (M3 A8, 1c-4; @world-chunks) The base's head is the floor entry itself, on disk, with the next one still in
+            // memory: the chain links on from it, and the floor stays where memory begins.
+            if ahead && at > 0 && self.log.floor(&key) == at && self.log.floor_id(&key) == head.map(|h| h.entry) {
+                if let Some(high) = self.log.pruned_high(&key) {
+                    self.pred_high.insert(key, high);
+                }
+                continue;
+            }
             let held = head.and_then(|h| self.log.get(&key, &h.entry));
             let (high, below) = (held.map(|e| e.entry.stamp), held.and_then(|e| e.entry.prev));
             self.log.lower_floor(&key, at.saturating_sub(1), high, below);
@@ -1546,7 +1575,8 @@ impl Node {
         self.sigs.restart_pairs_of(self.me, base.frame);
         self.awaiting = false;
         self.rebases += 1;
-        self.changed_from = Some(self.changed_from.map_or(base.frame, |c| c.min(base.frame)));
+        let reported = self.changed_from.take();
+        let reported = if ahead { reported } else { Some(reported.map_or(base.frame, |c| c.min(base.frame))) };
         self.quiet_present = true;
         // (M3 A8, own-log) The membership entries those chains keep below their floors: folded where they were, since
         // linking passes them no more.
@@ -1560,12 +1590,37 @@ impl Node {
         for key in self.log.keys() {
             self.repredict(key);
         }
+        if ahead {
+            self.link_whole();
+            // What links below the base changed; from the base on, what isn't served as before.
+            let below = self.changed_from.filter(|f| *f < base.frame);
+            let frames = served.range(base.frame..).chain(self.view_by_frame.range(base.frame..)).map(|(f, _)| *f);
+            let differs = frames.filter(|f| *f >= was_kept_from && served.get(f) != self.view_by_frame.get(f)).min();
+            // Below what memory served there is nothing to compare: there it is what links now and never did before.
+            let mut fresh = None;
+            for (key, m) in self.by_seq.iter().filter(|_| base.frame < was_kept_from) {
+                let linked = self.linked_seq(key);
+                let from = targets.get(key).copied().unwrap_or(0) + 1;
+                if from <= linked {
+                    let stamps = m.range(from..=linked).filter_map(|(_, id)| self.log.get(key, id));
+                    fresh = stamps.map(|e| e.entry.stamp).filter(|f| *f >= base.frame).chain(fresh).min();
+                }
+            }
+            self.changed_from = [reported, below, differs, fresh].into_iter().flatten().min();
+        } else {
+            self.changed_from = [reported, self.changed_from].into_iter().flatten().min();
+        }
         self.quiet_present = false;
         // (M3 A8, 1c-1; @neon-reviewer) What was folded again is no news, but a membership entry this node held and had
         // never linked is: a joiner's log holds a late kick below its base that the imported world lacks, and nothing in
         // that world's heads shows it.
-        let new = |f: &Frame, es: &[SignedEntry]| es.iter().any(|e| !known.get(f).is_some_and(|k| k.contains(e)));
-        if let Some(f) = self.gov_at.iter().find(|(f, es)| new(f, es)).map(|(f, _)| *f) {
+        // Ahead, any that links below the base is lacked there, and one above it may be gone.
+        let new = |f: &Frame, es: &[SignedEntry]| {
+            (ahead && *f < base.frame) || es.iter().any(|e| !known.get(f).is_some_and(|k| k.contains(e)))
+        };
+        let came = self.gov_at.iter().find(|(f, es)| new(f, es)).map(|(f, _)| *f);
+        let gone = known.range(base.frame..).find(|(f, es)| ahead && self.gov_at.get(f) != Some(*es)).map(|(f, _)| *f);
+        if let Some(f) = [came, gone].into_iter().flatten().min() {
             self.members_from = Some(self.members_from.map_or(f, |c| c.min(f)));
         }
         // (Row 5) Chains that don't link through what they held before: a gap below the old base. The present set
@@ -1596,6 +1651,19 @@ impl Node {
             }
             let linked = short.keys().map(|k| self.linked_seq(k)).sum();
             self.relinking = Some(Relink { before, short, linked, since: now, stalled: false });
+        }
+    }
+
+    /// (M3 A8, 1c-4) Links every chain on through all it holds, and judges every frame a fold change left, in this call.
+    fn link_whole(&mut self) {
+        while !self.relink_more.is_empty() || self.rejudge_from.is_some() {
+            // At least one chunk, or one frame, a round.
+            for key in std::mem::take(&mut self.relink_more) {
+                self.repredict(key);
+            }
+            if self.rejudge_from.is_some() {
+                self.rejudge_step();
+            }
         }
     }
 
@@ -4661,6 +4729,23 @@ impl Node {
         self.by_ref.contains_key(id) || seq <= self.log.floor(key)
     }
 
+    /// (M3 A8, 1c-4; found by @world-chunks) What a base ahead covers leaves memory, on disk as it is by now: the linked
+    /// entries stamped below its frame, under its chains' heads. The trim goes by the prediction, which the re-base starts
+    /// again from the base, so it would never see them, and each world taken would leave up to `keep_s` of everyone's
+    /// entries in memory for good. What the base lacks stays: it links again.
+    fn prune_below(&mut self, base: &Cut) {
+        let heads: BTreeMap<ChainKey, u64> =
+            base.heads.iter().map(|h| (ChainKey { author: h.author, chain: h.chain }, h.seq)).collect();
+        let Some(spill) = &self.spill else { return };
+        let on_disk = |f: &Frame| spill.borrow().covers(*f);
+        let covered: Vec<Frame> = self.predicted.range(..base.at.frame).map(|(f, _)| *f).filter(on_disk).collect();
+        for f in covered {
+            let under = |e: &&SignedEntry| heads.get(&ChainKey::of(e)).is_some_and(|seq| e.entry.seq < *seq);
+            let v: Vec<SignedEntry> = self.predicted[&f].iter().map(|(_, e)| e).filter(under).cloned().collect();
+            self.prune_spilled(&v);
+        }
+    }
+
     /// (The trim; agreement.md 5, docs: world-chunks/log-trim-design.md) Frame `v`'s linked entries, just appended to
     /// the spill: they leave memory (the chain log and the per-entry indexes) as they reach the disk, except a chain's
     /// linked head (the next entry links to it, `h` reads its stamp) and membership entries (the fold below `kept_from`
@@ -6592,6 +6677,16 @@ impl Agreement for Node {
         heads: &[pe_seams::ChainHead],
     ) -> Result<(), pe_seams::agree::RebaseError> {
         Node::rebase(self, JoinBase { frame, table: table.to_vec(), heads: heads.to_vec() });
+        Ok(())
+    }
+
+    fn rebase_live(
+        &mut self,
+        frame: Frame,
+        table: &[(MemberKey, u32)],
+        heads: &[pe_seams::ChainHead],
+    ) -> Result<(), pe_seams::agree::RebaseError> {
+        Node::rebase_live(self, JoinBase { frame, table: table.to_vec(), heads: heads.to_vec() });
         Ok(())
     }
 

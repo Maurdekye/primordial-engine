@@ -1025,9 +1025,9 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
   - **The catch-up (M2 S1, 3.3's "take the result"; the user's slow-player rulings):** the replica still only
     reports the stall; pe-app acts on it (`Sim::catch_up`). While a job is stalled and no history fetch or world take
     runs, it takes a signed image above the copy's frame (the present less the job's gap), at or below the settled
-    frame h (and the live frame), from any present member, as a world taken: no agreement re-base, as below h this
-    machine holds every entry the signers applied, so none stamped below the image's frame arrives after it; an image
-    whose heads leave out an entry held here below its frame is refused. With h not above the copy it fails and backs
+    frame h (and the live frame), from any present member, as a world taken (agreement starts again from it as it swaps
+    in, divergence.md 4.2). Below h this machine holds every entry the signers applied, so none stamped below the
+    image's frame arrives after it; an image whose heads leave out an entry held here below its frame is refused. With h not above the copy it fails and backs
     off. A desync's own world take goes first. The image's job
     (`rerun_from_signed`, 14.6) supersedes the stalled one and swaps in. One at a time; a failed one is tried again
     after 10 s if the job is still stalled; counted in `SimStats::catchups` and `catchups_failed`, never told to

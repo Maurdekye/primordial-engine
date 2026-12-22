@@ -181,10 +181,32 @@ flag [C].
 **Taking a world** (M2 F6). pe-diverge emits `Action::TakeWorld { from, at_least }`, the members to ask in order and
 the frame the image must be at or above (the episode's `since`, k; none after a recheck answered `NotKept`
 [@fable-reviewer]). pe-app runs it as a history fetch (4.5c, M2 A4): it asks each member in turn for an image at a
-signed frame at or below its take bound, `min(h, my live frame)`, waiting while that bound is below `at_least`. The
+signed frame at or below its take bound, my live frame, waiting while that bound is below `at_least`. The
 image is pulled as below and becomes a re-run job's base (`Replica::rerun_from_signed`), so my live world stays mine
-until the job swaps in. The swap is the take (`Diverge::world_taken`). Agreement is not re-based: a desync is the same
-set with different roots, so nothing in agreement's keeping is wrong. The episode then waits `t_settle` for my pairs to
+until the job swaps in. The swap is the take (`Diverge::world_taken`).
+
+**Agreement starts again from the world taken, in the tick it goes live** (M3 A8, 1c-4; `Sim::rebase_taken`). The image's
+frame is then the first the replica has any history of. An action stamped below it can still come, from a member that was
+away: agreement tells of it (`AgreeEvent::BelowBase`), and its history is fetched as a joiner's is (4.5c). Without the
+re-base nothing told of it, and this machine lacked that work for good.
+- *Not before the swap:* until then the live world still steps, and rolls back to, frames below the image.
+- *The image was at or above `kept_from` when it was asked for,* so what lies above it is in memory, or, after a long re-run
+  that `kept_from` has passed meanwhile, on disk (1f), and links at once.
+- *Nothing is re-run for it:* only frames whose entries differ are reported as changed, wherever `kept_from` is by then
+  (`Agreement::rebase_live`). Reported from its frame, a re-run longer than memory reaches back would start again as it
+  ends, for ever on a machine that is slow enough to need the take [@engine-architect].
+- *It takes one call on the simulation thread* (`SimStats::take_rebase_max_ns`; measured by pe-agree's
+  `measure_a_base_ahead_after_a_long_take`) [@design-reviewer].
+- *Without a member table* the job is dropped before it can go live.
+- *A kick or an admission that came in below the image after its heads were checked* would be forgotten there, since the
+  member table starts at the image. So the job is dropped, before the advance that could swap it in, and a world asked for
+  again (`Sim::check_taken_members`, `SimStats::takes_dropped`).
+- The same goes for a catch-up's take (replica.md, M2 S1), which asks below the settled frame, where nothing late comes.
+
+Tests: sim.rs `work_done_while_away_reaches_a_member_that_took_a_world_meanwhile` and
+`a_world_taken_that_lacks_a_late_kick_is_dropped`; pe-agree's node_tests/base_ahead.rs.
+
+The episode then waits `t_settle` for my pairs to
 compare in step at a newer frame: a rung-2 cure, with a bundle naming the sources. A take that fails at every member,
 or doesn't bring the pairs in step, leaves the episode standing (`TakeFailed`).
 
