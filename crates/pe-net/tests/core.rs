@@ -338,9 +338,9 @@ fn joined_with(tweak: impl Fn(&mut Config)) -> (Net, usize, usize) {
     net.run(100);
     let (ka, kb) = (net.nodes[a].key, net.nodes[b].key);
     assert!(net.up(a, kb) && net.up(b, ka), "link not up: {:?} / {:?}", net.nodes[a].events, net.nodes[b].events);
-    assert!(
-        matches!(net.nodes[b].life.first(), Some(Lifecycle::Welcomed { welcome, .. }) if welcome.agree == b"agree")
-    );
+    // Its dial by invite says where it reached A first; then the welcome.
+    let news = net.nodes[b].life.iter().find(|l| !matches!(l, Lifecycle::Reached { .. }));
+    assert!(matches!(news, Some(Lifecycle::Welcomed { welcome, .. }) if welcome.agree == b"agree"));
     (net, a, b)
 }
 
