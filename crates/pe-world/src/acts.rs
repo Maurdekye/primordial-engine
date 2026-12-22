@@ -16,7 +16,7 @@ use pe_sim::{ComponentId, SimStore, Transform};
 
 use crate::components::Name;
 use crate::components::{Body, Folder, Player, body_kind, ids};
-use crate::templates::{inert_in, is_folder_name_ref, is_template_folder_in};
+use crate::templates::{inert_in, is_folder_name_ref, is_template_folder_in, playback_at};
 use crate::world::Tombstone;
 
 /// The most objects one copy may make: host work fuel doesn't meter, so a copy past it faults.
@@ -160,6 +160,11 @@ impl StageActs {
                 let Some(row) = store.get_raw(c, x).map(<[u8]>::to_vec) else { continue };
                 if j == 0 && c == ComponentId::TRANSFORM {
                     store.insert(id, root).map_err(other)?;
+                } else if c == ids::PLAYBACK {
+                    // The source is inert, so its song hasn't moved: the copy's starts from there, now (3.2). The rate
+                    // doesn't matter to an inert one.
+                    let now = playback_at(store, x, store.frame().0, 1).expect("it has the row");
+                    store.insert(id, now).map_err(other)?;
                 } else {
                     store.insert_raw(c, id, &row).map_err(other)?;
                 }
@@ -312,6 +317,18 @@ mod tests {
         assert_eq!(s.get::<Body>(oid(101)), s.get::<Body>(oid(BALL)));
         assert_eq!(s.get::<Shape>(oid(102)), s.get::<Shape>(oid(PART)));
         assert!(s.exists(oid(BALL)), "the source stays");
+    }
+
+    /// A chime made from a playing template an hour on starts where the template was left (@world-model).
+    #[test]
+    fn a_copy_of_a_template_s_song_starts_now() {
+        use crate::components::Playback;
+        let mut w = world();
+        let song = Playback { position: 7, anchor: 0, duration: 1_000_000, period: 0, playing: 1, _pad: 0 };
+        w.insert(oid(BALL), song).unwrap();
+        w.set_frame(pe_core::Frame(216_000));
+        copy(&mut w, &acts(), BALL).expect("copied");
+        assert_eq!(w.store.get::<Playback>(oid(101)), Some(&Playback { anchor: 216_000, ..song }));
     }
 
     #[test]

@@ -1061,6 +1061,23 @@ its frame this way (seam S3).
 - **Address changes:** QUIC connection migration is on. A peer's new address is used only after QUIC's path
   validation, so a forged source address can't redirect a link.
 
+**Another game of a member's** (M3 A8, 1i; @shader-lang). A member whose game closed can dial from a new one while this
+side's link to the old one still stands or is being redialled.
+- **Which game** a connection comes from is its hello's session tag against the one known as the member's (`Core::games`:
+  from the hello it was admitted on or admitted me on, or the welcome I joined by). `NetEvent::JoinRequest` says it: the
+  same, another, or unknown. A refused or undecided hello never changes what is known, nor does an introduction, which a
+  member could make up; `Command::AdoptGame` does, once the session agreed that the player came back.
+- **It waits beside the known game's link.** With an established link, a new connection's contest (6.2) waits for its
+  hello. The same game contests as ever, the rule being the same at both ends whenever each runs it. Another game's stands
+  apart until the app admits it; then the old link closes (`LinkDown` if it was up), its redial ends, and what was kept
+  for it is dropped and counted. Refused, it leaves the old link and its redial as they were.
+- **Nothing meant for the old game reaches the new one:** what a lost link owed moves to a new connection only once its
+  hello shows the same game, and what is sent meanwhile waits behind it.
+- **An introduction of another game** is kept, not dialled, and dialled once that game is adopted: a router may let in
+  only replies, and no introduction is repeated.
+
+[V: `a_new_game_waits_beside_the_old_one_s_link_and_takes_its_place_once_admitted` and the five rows after it.]
+
 ### 6.6 Close reasons
 
 These are the application error codes on a QUIC close. The joiner's app shows the reason.
@@ -1127,8 +1144,10 @@ the other side of a 2-player split reads to split in turn. (pe-net `presence.rs`
     under way: a joiner is always dialling the ones its welcome lists when the introduction arrives, and those are
     often only the member's addresses at home, while the introduction names the one that works [V:
     `a_joiner_takes_an_introduction_while_it_dials_the_member_s_listed_address`];
-  - at most `N_rdv_dials` mesh and rendezvous dials (addresses) queued or under way at once; past that, the
-    rest of a record is dropped;
+  - a record's dials (addresses) are taken only while fewer than `N_rdv_dials` mesh and rendezvous dials are queued or
+    under way; past that, the rest of a record is dropped. The mesh's own dials count but aren't held to it: a joining
+    machine dials the members it has no link to, for a minute, at what its welcome lists and where they were
+    introduced, the newest 16 of those per member;
   - more than `R_rdv` records from one peer within `T_rdv` is a protocol fault, dropped ones included.
   - These bound the harm but don't remove it: a member can still fill the shared dial budget with dead
     addresses for made-up keys every `T_rdv`, delaying real introductions. Members are trusted in M1; M3
@@ -1278,9 +1297,9 @@ Built in `pe_net::browse` and the Core [V `pe-net/tests/browse.rs`].
 - **A reply** starts with its kind, the request id and its declared length, checked against the kind's bound before a
   byte more is read: a `List` at most `L_browse_list` (at most `N_browse_list` roots), an `Object` (the copy's
   `Content::encode`, opaque to pe-net) at most `L_browse_copy`, a refusal one byte (`Unavailable`, `Protected`,
-  `Unknown`, `TooLarge`, `Busy`). Then exactly that many bytes: an oversized declared length, a short stream, bytes
+  `Unknown`, `TooLarge`, `Busy`, `Files`). Then exactly that many bytes: an oversized declared length, a short stream, bytes
   left over, a count over the cap, unknown flags, or a reply to nothing asked is a fault [V, a row each]. A list's root
-  is its id, its name (at most 128 B), its map place in whole centimetres, its glyph, and protected and placeable flags.
+  is its id, its name (at most 128 B), its map place in whole centimetres, its glyph, and flags: protected, placeable, and holding a file.
   A reply the app builds over its bound goes as `TooLarge`.
 - **Limits bind by source address,** since keys are free: at most `N_browse` connections served at once and
   `N_browse_src` from one source (an IPv4 address, an IPv6 /64; IPv4-mapped as IPv4). Past them the connection closes
@@ -1595,7 +1614,7 @@ Every one is a starting value to measure against [I], in seconds or bytes.
 | `T_stagger` | 0.25 s | Gap between dials to an invite's addresses |
 | `T_welcome` | 10 s | Longest from confirmation to the first Up before the connection is closed (6.4) |
 | `R_rdv` / `T_rdv` | 64 / 10 s | Most rendezvous records from one peer per window (6.7) |
-| `N_rdv_dials` | 64 | Most mesh and rendezvous dials queued or under way (6.7) |
+| `N_rdv_dials` | 64 | Mesh and rendezvous dials queued or under way past which a record adds none (6.7) |
 | `T_reply` | 3 s | No answer before the joiner shows a reply code |
 | `T_keepalive` | 0.25 s | QUIC PING after this long with nothing received; an outage's probe (6.5) |
 | `T_trip` | max(0.3 s, 3 × srtt) | No acknowledgement with packets in flight before the outage probe opens the window (6.5) |

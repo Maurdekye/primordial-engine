@@ -27,6 +27,7 @@ use pe_seams::{
 
 use crate::bundle::FaultBundle;
 use crate::counters::Counters;
+use crate::image::{ImageEvent, LostWhy};
 use crate::msg::{
     Key, Large, MAX_ITEMS, MAX_NAMED, Msg, NAMED_SIZE, Named, PIECE, R_MAX, blob_size, large_size, node_size,
     path_size, piece_len, pieces_of, record_size,
@@ -367,6 +368,10 @@ pub struct Diverge {
     out: Vec<Outgoing>,
     /// M2 F5's image at a signed frame ([`crate::image`]): the joiner's fetch, the donor's open asks, and the events.
     pub(crate) images: crate::image::Images,
+    /// (M3 A8, 1c-4) The members' merge reports not read by the driver yet ([`Diverge::merge_reports`]).
+    pub(crate) merge_reports: Vec<(MemberKey, Vec<crate::merging::MergeRow>)>,
+    /// When each sender's last one was read.
+    pub(crate) merge_read: BTreeMap<MemberKey, HostTime>,
     /// (M2 F6) The desync episode under way, if any ([`crate::desync`]).
     pub(crate) episode: Option<crate::desync::Episode>,
     /// (M2 F6) Modules the embedding failed to build here ([`Diverge::module_build_failed`]): a desync while one is
@@ -409,6 +414,8 @@ impl Diverge {
             actions: Vec::new(),
             out: Vec::new(),
             images: crate::image::Images::default(),
+            merge_reports: Vec::new(),
+            merge_read: BTreeMap::new(),
             episode: None,
             build_failed: BTreeSet::new(),
             unapplied: None,
@@ -521,7 +528,7 @@ impl Diverge {
                 quiet(r.sent_at),
                 quiet(r.heard_at.max(r.sent_at)),
             ));
-            self.source_fault(replica, source, now, clock);
+            self.source_fault(LostWhy::Silent, replica, source, now, clock);
         }
         self.step_episode(replica, source, now, clock);
         std::mem::take(&mut self.out)
@@ -763,6 +770,7 @@ impl Diverge {
             Msg::ImageAsk { at, at_least, .. } => self.on_image_ask(from, at, at_least, now),
             offer @ Msg::ImageAt { .. } => self.on_image_at(from, offer),
             Msg::ImageRefused { at, why, .. } => self.on_image_refused(from, at.line, why),
+            Msg::Merging { at, rows, .. } => self.on_merging(from, at.line, rows),
             reply => {
                 let (at, root) = reply.head();
                 let expected =
@@ -791,7 +799,7 @@ impl Diverge {
                         self.on_pieces((key, first, pieces), replica, source, now, clock)
                     }
                     Msg::PhysicsReply { image, .. } => self.on_physics(image, replica, source, now, clock),
-                    _ => self.source_fault(replica, source, now, clock),
+                    _ => self.source_fault(LostWhy::NotHeld, replica, source, now, clock),
                 }
             }
         }
@@ -1054,18 +1062,21 @@ impl Diverge {
     /// records that failed their proofs: ask the next one.
     fn source_fault(
         &mut self,
+        why: LostWhy,
         replica: &mut dyn Replica,
         source: &mut dyn EntrySource,
         now: HostTime,
         clock: &dyn FrameClock,
     ) {
         self.counters.source_faults += 1;
-        self.next_source(replica, source, now, clock);
+        self.next_source(why, replica, source, now, clock);
     }
 
-    /// Move the pull to the next source, or end it when none is left.
+    /// Move the pull to the next source, or end it when none is left: an image's, which has one source, as `Lost` for
+    /// `why`.
     fn next_source(
         &mut self,
+        why: LostWhy,
         replica: &mut dyn Replica,
         source: &mut dyn EntrySource,
         now: HostTime,
@@ -1082,6 +1093,9 @@ impl Diverge {
         if rep.src >= rep.sources.len() {
             let at = rep.at.frame;
             self.repair = None;
+            if self.imaging() {
+                return self.image_ended(|donor| ImageEvent::Lost { donor, why });
+            }
             self.fail(2, at, "no source served the image (each was faulty or stayed busy)");
             return;
         }
@@ -1121,7 +1135,7 @@ impl Diverge {
         rep.busy += 1;
         if rep.busy >= max {
             self.counters.busy_rotations += 1;
-            self.next_source(replica, source, now, clock);
+            self.next_source(LostWhy::Busy, replica, source, now, clock);
             return;
         }
         // A physics `Busy` names the rest of the source's re-serve window (`t_join_peer`): it is waited out.
@@ -1178,7 +1192,7 @@ impl Diverge {
         }
         self.repair = Some(rep);
         if !ok {
-            self.source_fault(replica, source, now, clock);
+            self.source_fault(LostWhy::BadParts, replica, source, now, clock);
             return;
         }
         if !complete {
@@ -1282,7 +1296,7 @@ impl Diverge {
             over |= blob_bytes > R_MAX;
         }
         if over {
-            self.source_fault(replica, source, now, clock);
+            self.source_fault(LostWhy::BadParts, replica, source, now, clock);
             return;
         }
         if !asked.is_empty() {
@@ -1394,7 +1408,7 @@ impl Diverge {
             self.counters.pieces_pulled += got;
         }
         if !ok {
-            self.source_fault(replica, source, now, clock);
+            self.source_fault(LostWhy::BadParts, replica, source, now, clock);
             return;
         }
         if !idx.is_empty() {
@@ -1463,7 +1477,7 @@ impl Diverge {
         // reached the image's: it would put the live line back.
         if ahead && replica.frame() >= frame {
             self.repair = None;
-            return self.image_ended(|donor| crate::image::ImageEvent::Overtaken { donor, frame });
+            return self.image_ended(|donor| ImageEvent::Overtaken { donor, frame });
         }
         let result = if history {
             // M2 A4: a history fetch's image becomes a re-run job's base; its root is checked on the job's thread, so
@@ -1499,8 +1513,8 @@ impl Diverge {
                 self.drop_blob_cache();
             }
             return self.image_ended(|donor| match end {
-                Ok(root) => crate::image::ImageEvent::Imported { donor, frame, root },
-                Err(error) => crate::image::ImageEvent::ImportFailed { donor, error },
+                Ok(root) => ImageEvent::Imported { donor, frame, root },
+                Err(error) => ImageEvent::ImportFailed { donor, error },
             });
         }
         match result {
@@ -1512,7 +1526,7 @@ impl Diverge {
             Err(ImportError::Pending) => {}
             // A blob no imported row references, or a small simulation blob the source did not send and this machine
             // lacks: the source's fault, so the next one is asked (inline blobs phase 3b; @world-model).
-            _ => self.source_fault(replica, source, now, clock),
+            _ => self.source_fault(LostWhy::BadParts, replica, source, now, clock),
         }
     }
 
@@ -1545,11 +1559,11 @@ impl Diverge {
         self.blob_cache_bytes = 0;
     }
 
-    /// A rung failed. An image's pull failed for want of its donor's parts (rung 2's pull): the fetch ends, the donor's
-    /// fault (`Lost`), and pe-app asks the next one; nothing else is counted (`true`).
+    /// A rung failed. An image's pull dropped with it (rung 2's pull) ends its fetch as `Lost`, and nothing else is
+    /// counted (`true`).
     pub(crate) fn fail(&mut self, rung: u8, at: Frame, why: &str) -> bool {
         if rung == 2 && self.imaging() {
-            self.image_ended(|donor| crate::image::ImageEvent::Lost { donor, why: why.to_string() });
+            self.image_ended(|donor| ImageEvent::Lost { donor, why: LostWhy::Dropped });
             return true;
         }
         self.counters.rung_failures += 1;

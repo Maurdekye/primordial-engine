@@ -885,6 +885,7 @@ right swing 0 0 -4 1
             appearance: None,
             light: None,
             sound: None,
+            face: None,
             radius,
             hand_of: None,
             body_of: None,
@@ -955,6 +956,7 @@ right swing 0 0 -4 1
             pos: Pos::ORIGIN.checked_add(pe_seams::Offset([0.0, 1.6, 0.0])).expect("in range"),
             rotation: [0.0, 0.0, 0.0, 1.0],
             own: true,
+            away: false,
         }];
         assert_eq!(ids(&v), [7, 8], "with a body: within 3 m across the floor");
         assert_eq!(pick(&v, Ball::First), Some(ObjectId::from_u128(7)), "share's lowest id is one in reach");
