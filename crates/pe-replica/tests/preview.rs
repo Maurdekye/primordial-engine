@@ -60,6 +60,7 @@ impl EntrySource for Source {
 
 const K: u64 = 8;
 const HAND: u128 = 0xB_0001;
+const HAND_A: u128 = 0xA_0001;
 const CLOCK: MockClock = MockClock { rate: pe_seams::SimRate::DEFAULT, start: HostTime(1_234_567_891) };
 
 fn keys() -> TestKeys {
@@ -219,12 +220,112 @@ fn the_rollback_that_steps_the_previewed_poses_ends_the_preview() {
     assert_eq!(mine, plain.root_of_cut(&cut, &s_plain).expect("plain's root"));
 }
 
+/// `RerunCounts::above_preview`: B's poses for frames 26 to 30 are held back and previewed from frame 34, and one for
+/// frame 35 comes late on its own. The rollback for it takes the preview back to a state above 26, and so doesn't step
+/// the held ones: counted. pe-app's coalescer would have let them go with it, from 26, as the release at the end does:
+/// that rollback steps them, and isn't counted.
+#[test]
+fn a_rollback_above_a_previewed_pose_is_counted_and_its_release_is_not() {
+    let keys = keys();
+    let mut b = EntryBuilder::new(&keys, 1);
+    let mut r = replica(world());
+    let mut s = Source::default();
+    for f in 1..=33u64 {
+        if f < 26 {
+            s.add(pose(&mut b, f));
+        }
+        r.advance(Frame(f), &mut s);
+    }
+    for f in 26..=30 {
+        s.put(pose(&mut b, f));
+    }
+    s.held = Some(Frame(26));
+    for f in 34..=37 {
+        r.advance(Frame(f), &mut s);
+    }
+    assert!(r.previewed_poses().1.is_some());
+    assert_eq!(r.reruns().above_preview, 0, "no rollback yet");
+
+    let f = 35;
+    s.add(pose(&mut b, f));
+    let k = r.advance(Frame(38), &mut s).rolled_back_to.expect("the late one rolls back");
+    assert!(k > Frame(26), "the case: a state above the held ones, not {k:?}");
+    assert_eq!(r.reruns().above_preview, 1);
+
+    s.held = None;
+    s.changed = Some(Frame(26));
+    let k = r.advance(Frame(39), &mut s).rolled_back_to.expect("the release rolls back");
+    assert!(k <= Frame(26), "{k:?}");
+    r.advance(Frame(40), &mut s);
+    assert_eq!(r.previewed_poses().1, None);
+    assert_eq!(r.reruns().above_preview, 1, "the release steps what the preview wrote");
+}
+
 /// A closed hand's pose (its body is physical) at `p`, one frame and no hold, as pe-app sends them.
 fn closed(b: &mut EntryBuilder, f: u64, p: [f64; 3]) -> SignedEntry {
     let pos = Pos::ORIGIN.checked_add(Offset(p)).expect("in range");
     let pose = HandPose { pos, rot: [0.0, 0.0, 0.0, 1.0], grip: 1.0, engaged: true, fingers: None };
     let i = Input::Hand { hand: ObjectId::from_u128(HAND), poses: vec![pose], hold: 0 };
     b.next(Class::Input, Frame(f), Bytes::from(i.encode()))
+}
+
+/// A's hand, beside B's ([`world`]).
+fn world_with_a_s_hand() -> World {
+    let (mut world, a) = (world(), ObjectId::from_u128(HAND_A));
+    world.create(a, None, keys().key(0), pe_world::GENESIS).expect("A's hand");
+    world.insert(a, Transform::at(at(0))).expect("its transform");
+    world.insert(a, Hand { owner: keys().key(0), ..Hand::default() }).expect("its row");
+    world
+}
+
+/// The preview's own writes are seeds of a reach (`ReplicaImpl::previewed_ids`). B's closed hand sweeps on time to
+/// frame 25; its poses for 26 to 30 are held back and previewed from 34; then a pose of A's for 35 comes late. The
+/// rollback for it starts above B's held poses, takes the preview back, and so gives B's hand other states than it had,
+/// though no entry of B's changed. The observer's check finds none of that outside the reach. The set empties at the
+/// release, which leaves no state with a preview.
+#[test]
+fn a_rollback_above_a_previewed_pose_reaches_the_hand_the_preview_wrote() {
+    let (hand_a, hand_b) = (ObjectId::from_u128(HAND_A), ObjectId::from_u128(HAND));
+    let p = |f: u64| [-0.3 + 0.01 * f as f64, 0.6, 0.2];
+    let keys = keys();
+    let (mut a, mut b) = (EntryBuilder::new(&keys, 0), EntryBuilder::new(&keys, 1));
+    let probe = pe_replica::reach_probe::probe();
+    let mut r = replica(world_with_a_s_hand()).with_reach_probe(probe.clone(), true);
+    let mut s = Source::default();
+    for f in 1..=33u64 {
+        if f < 26 {
+            s.add(closed(&mut b, f, p(f)));
+        }
+        r.advance(Frame(f), &mut s);
+    }
+    assert!(r.previewed_ids().is_empty());
+    for f in 26..=30 {
+        s.put(closed(&mut b, f, p(f)));
+    }
+    s.held = Some(Frame(26));
+    for f in 34..=37 {
+        r.advance(Frame(f), &mut s);
+    }
+    assert_eq!(r.previewed_ids().iter().copied().collect::<Vec<_>>(), [hand_b]);
+
+    let far = Pos::ORIGIN.checked_add(Offset([3.0, 1.5, 3.0])).expect("in range");
+    let pose = HandPose { pos: far, rot: [0.0, 0.0, 0.0, 1.0], grip: 0.0, engaged: false, fingers: None };
+    let i = Input::Hand { hand: hand_a, poses: vec![pose], hold: 0 };
+    s.add(a.next(Class::Input, Frame(35), Bytes::from(i.encode())));
+    let before = probe.lock().unwrap().clone();
+    let k = r.advance(Frame(38), &mut s).rolled_back_to.expect("A's pose rolls back");
+    assert!(k > Frame(26), "the case: a state above the held poses, not {k:?}");
+    r.advance(Frame(39), &mut s);
+    let t = probe.lock().unwrap().clone();
+    assert_eq!(t.replays, before.replays + 1, "the replay closed");
+    assert!(t.checked_body_frames > before.checked_body_frames, "and was checked");
+    assert_eq!(t.escapes, before.escapes, "no body outside the reach differs: {:?}", t.first_escapes);
+    assert_eq!(r.previewed_ids().iter().copied().collect::<Vec<_>>(), [hand_b], "still held back");
+
+    s.held = None;
+    s.changed = Some(Frame(26));
+    r.advance(Frame(40), &mut s).rolled_back_to.expect("the release rolls back");
+    assert!(r.previewed_ids().is_empty(), "stepped now, not previewed");
 }
 
 /// The hand body's place and velocity.

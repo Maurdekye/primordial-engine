@@ -184,7 +184,8 @@ replica builds reads, at its start and at each import (6.2). A pose further than
 ### 2.3 `BodyState` is derived
 
 - **pe-replica writes it for every bound body at each cut frame it roots,** before the root is taken (3, step 10; in a
-  session, the signature frames, 5.3). It holds
+  session, the signature frames, 5.3). **In a world with scripts** it writes everything but the digest at every other cut
+  frame too (`ReplicaImpl::write_motion`, 5.3), for the scripts. It holds
   the linear and angular velocity, the awake flag, the sleep timer, and the body's physics digest (5.1) [V
   `crates/pe-replica/src/replica.rs`, `physics_rows`].
 - **A hand's body has no row:** the world model has no `Body` for it. `physics_global` still covers it (5.1).
@@ -193,8 +194,9 @@ replica builds reads, at its start and at each import (6.2). A pose further than
   again.
 - An agent that wants to change a velocity uses a push input, or an edit op that pe-world hands to the replica as a
   physics change. Never a `BodyState` write.
-- **`BodyState` is for the hash only.** Readers take live poses and velocities from the frame view (7) or the
-  world model's snapshot (8), never from `BodyState` (pe-seams RULINGS.md 10).
+- **`BodyState` is for the hash,** and for scripts, which read a body's speeds, sleep timer and awake flag as they were at
+  the last cut frame, and never its digest (logic.md). Every other reader takes live poses and velocities from the frame
+  view (7) or the world model's snapshot (8), never from `BodyState` (pe-seams RULINGS.md 10).
 
 ## 3. One frame
 
@@ -463,7 +465,8 @@ is the author's own and nothing travels (@coordinator-opus, option (B), after @f
   on screen showed, and a correction at f can wash out before the present.
 - **It changes no state.** No replica writes the simulated state from it, and the simulation never reads it; a real
   fault is repaired by the root and the ladder. A frame with no check computes nothing; one with a check computes the
-  per-body digests once per step of it [I: about 0.2 ms at 500 bodies, @vdw-physics's figure in world-model.md 6.3].
+  touched bodies' digests alone, once per step of it, whatever else the world holds [V `peworld.rs`'s
+  `an_author_s_check_hashes_only_what_it_touched`].
 - **What the change gains** (file 02, B1): no reset of the body's contacts at every touch; no erasing of another
   player's earlier effect; no way to place a body anywhere by carrying a state. M1's acceptance case: two players
   pushing one ball within one network delay both take effect, and every replica's roots are equal [V
@@ -516,6 +519,9 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
   (`WorldModel::write_poses`), so `hands()` composes each hand's target from the moved body times the hand's place
   in it, and a hand never trails its body by a frame. The step then carries the body to that pose (within about
   1e-5 m), and the write-back writes the physics pose again.
+- **A physics-based player**, in a world whose players are (`WorldModel::physical_players`; world-model.md 6.6, config
+  item 9): the same input drives the legs of a dynamic body instead (9.1a), which the step then moves, so its row gets
+  the pose the write-back reads after the step. Its hands ride the body and what it holds pulls on it (9.1a).
 - **Determinism:** the move is serial, in id order, in the fork's arithmetic; the player's state is in the physics
   image, so a rollback or a replay repeats it. A late entry that changes what a body met (another member's crate
   where it stands, its own Move voided) re-steps it like any frame: the body ends where every replica has it.
@@ -541,8 +547,7 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
 - **Held roots are not keyframes.** A root at a cut is the state with exactly the cut's entries, which the live
   history's keyframe at that frame need not share. The replica keeps each as its own snapshot (world state, physics
   image and transfer) until its cut is final or superseded, and a rollback never takes one away (5.3, 8). Where the
-  live history did step exactly the cut's entries, the snapshot is a copy of the ring's keyframe at the cut's frame,
-  with the transfer the live take_root serialized (5.4).
+  live history did step exactly the cut's entries, its live root serves with no snapshot (5.4).
   - **Thinned in a long stall** (was O19; @coordinator-opus, with @chunks-reviewer's points) [V `replica.rs`, `release`]. A finality stall votes at every cut and finalizes none, and a snapshot
     costs about 1.15 MB at 200 balls and 3.84 MB at 500 [V, a diagnostic run, `<notes>`]: up to 11 and
     38 MB a second at 10 cuts a second. So every voted root stays, as my vote, but its snapshot only where something
@@ -1022,9 +1027,9 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
   - **The catch-up (M2 S1, 3.3's "take the result"; the user's slow-player rulings):** the replica still only
     reports the stall; pe-app acts on it (`Sim::catch_up`). While a job is stalled and no history fetch or world take
     runs, it takes a signed image above the copy's frame (the present less the job's gap), at or below the settled
-    frame h (and the live frame), from any present member, as a world taken: no agreement re-base, as below h this
-    machine holds every entry the signers applied, so none stamped below the image's frame arrives after it; an image
-    whose heads leave out an entry held here below its frame is refused. With h not above the copy it fails and backs
+    frame h (and the live frame), from any present member, as a world taken (agreement starts again from it as it swaps
+    in, divergence.md 4.2). Below h this machine holds every entry the signers applied, so none stamped below the
+    image's frame arrives after it; an image whose heads leave out an entry held here below its frame is refused. With h not above the copy it fails and backs
     off. A desync's own world take goes first. The image's job
     (`rerun_from_signed`, 14.6) supersedes the stalled one and swaps in. One at a time; a failed one is tried again
     after 10 s if the job is still stalled; counted in `SimStats::catchups` and `catchups_failed`, never told to
@@ -1137,6 +1142,30 @@ live thread too.
   tells "not needed" from "refused" ("over" there means the routing would have deferred it). pe-app sets the budget, half
   a frame period, in sessions only, through one constructor (`Sim::with_session_routing`); its tests keep every
   rollback inline unless a row turns the routing on, as the prediction is the machine's own measured costs.
+- **Rollbacks above a preview are counted** (`above_preview`; pe-app's stats `rollbacks_above_preview`): those that
+  restore a state above the stamp of an entry a late pose's or move's preview wrote. The entry isn't stepped again with
+  them, so nothing the re-step runs names the hand or body the preview wrote, which a masked re-step has to add. pe-app's
+  coalescer lets everything it holds go with any change it passes on, from the lowest frame of them all, so a change
+  alone makes none; a floor, a module's arrival or the end of my own prediction can. [V `preview.rs`'s
+  `a_rollback_above_a_previewed_pose_is_counted_and_its_release_is_not`]
+- **Masked rollbacks are checked during play** (`live_check.rs`; pe-app's stats `mask_check`). A masked rollback re-steps
+  only the objects its change can have reached. About every 5 s a copy steps whole, on a thread of its own, from the last
+  base (the keyframe at the time floor when the last check began) to the live line's newest keyframe that holds no
+  preview, with exactly the entries the live line stepped. The physics hash and the world root must be equal at the frame
+  of the next base and at the end.
+  - It starts only while no late entry waits for a re-run or its swap. The source keeps its entries from the base up, so
+    a base is given up once it is 30 s old, while a check runs too, and when the world gets scripts.
+  - A difference turns masked rollbacks off for the replica's life, and a re-run from the proven state at the base
+    replaces everything since. No entry changed, so the base rule would still take a wrong state: every state kept above
+    the base goes, the derived ones and earlier copies' at once, and at the repair's swap the ring's below T and those a
+    job already running handed over. Without re-runs, or once the base is gone for its age, the change is lost, as any
+    the replica can't bring in, so its members read it as Desynced.
+    Until the repair's swap nothing from the base up is signed or served: each wrong state holds exactly the entries its
+    heads name, so nothing else would hold it back.
+  - A change below the base ends it. The next base is unproven where masked rollbacks came before it (`rebased`): an error
+    from before it is found only by the members' signatures.
+
+  Tests [V]: `live_check/tests.rs`.
 - **Rule (a): defer only when inline costs more than a swap** (the release swap loop, 2026-12-18; @coordinator-opus's
   ruling with @engine-architect's, @design-reviewer's and @fable-reviewer's conditions) [V `resim.rs`'s rows,
   `restore.rs`'s `defer_rule` rows, pe-app's `under_the_session_s_routing_...`]. Both a deferral and an inline rollback
@@ -1262,9 +1291,18 @@ pe-replica puts the physics into it in two places, both written at each cut fram
   in frames by 3.5's rule (`ReplicaConfig::cut_every`). The replica keeps the roots it takes from the floor to the
   present, with the ids of the entries each frame stepped.
 - **A session's live line roots only its signature frames** (`ReplicaConfig::skip_unsigned_roots`, set by pe-app's
-  `replica_config`; 2026-12-21). Since the vote's retirement nobody signs or compares a root at any other cut, so in an
-  unscripted world a step to one, first-time or re-stepped, writes no rows and takes no root. Its keyframe is still
-  saved, marked with the cut whose rows it lacks (E3's `stale`).
+  `replica_config`; 2026-12-21). Since the vote's retirement nobody signs or compares a root at any other cut, so
+  a step to one, first-time or re-stepped, takes no root and writes no rows, but for what scripts read. Its keyframe is
+  still saved, marked with the cut whose rows it lacks (E3's `stale`).
+  - **In a world with scripts** such a cut still gets what a script reads of each body: the `BodyState` rows without their
+    digests, written from the physics with nothing hashed (`write_motion`), for the same bodies as a root's own row write
+    has. So a script reads the same on a machine that roots the cut (a signature frame's is one on every machine; a take's
+    diff pins others), on one that doesn't, and in every re-step. The digests stay an older cut's, so what a script is
+    given of a row has none. The world model notes, outside the root, at which cut it was done, and a save carries that: a
+    script added after the last cut has the rows of that cut written first, from its keyframe (E3).
+    - **Why** [V, the laptop, one heap at rest, one script that does nothing]: a root at every cut took 4, 18 and 74 ms at
+      252, 968 and 3,872 cubes, ten times a second.
+    - [V `a_script_reads_the_same_of_every_body_whether_its_machine_roots_the_cut_or_not`]
   - **Why** [V, the end lines of the 12-21 two-player session]: roots of first-time steps took 142 s of the user's
     1,341 s run and 83 s of the friend's 1,286 s, 21 % and 16 % of their simulation threads' time. That is 10.6 ms and
     6.5 ms on average at every sixth frame, against a 120 Hz headset's 8.3 ms. A signature frame comes every 120.
@@ -1277,7 +1315,7 @@ pe-replica puts the physics into it in two places, both written at each cut fram
     these are at most a cut interval older than on a line that roots every cut [V
     `a_line_rooting_only_signature_frames_settles_holds_and_forks_as_near`]. The derived states below the ring (one
     per kept slot, 10 s) come from cuts alone on such a line, so the one that takes a slot can be another.
-  - **What still takes a root elsewhere:** a scripted world, whose scripts read the rows; a cut at or below the frame
+  - **What still takes a root elsewhere:** a cut at or below the frame
     a take's diff has pinned; and a line with L4's masked jobs on (14.1). A recheck alone compares the root at its swap
     from the keyframe there.
   - Off by default in `ReplicaConfig::new`, for the rows that compare a history's roots at every cut.
@@ -1412,7 +1450,7 @@ late member's votes keep their pace (@fable-reviewer's shape, @coordinator-opus'
   Importing the state from a player who holds it, which costs the world's size and not the absence's length, is the
   alternative weighed in @ticket:primordial-engine/pe-replica-run-a-far-behind-root-s-re-step-on-a-s.
 
-### 5.4 A cut the live history matches: the live root and the kept transfer
+### 5.4 A cut the live history matches: the live root
 
 [V `crates/pe-replica/src/replica.rs`, `reuse_live_root`, `take_root`; @coordinator-opus; added after
 c9e2829a. The kept grid frames: @coordinator-opus]
@@ -1425,43 +1463,22 @@ c9e2829a. The kept grid frames: @coordinator-opus]
   apply order (`from == at`, the same test 5.3's re-step starts from). The live step then took the root at the cut's
   frame, from the same state and through the same frame function. A vote and `finalize` take that root
   (`reuse_live_root`), with no restore, re-step or hash.
-  - Its snapshot (4.1) is the one already held for that root (as at `finalize` after a vote). Otherwise it is the
-    keyframe the live history took at the cut's frame right after that take_root wrote its rows, kept with the
-    transfer the take_root serialized (below). It is not the ring's: the ring thins it past its young window.
-  - Where the live history took no root at the cut's frame, or neither snapshot source is there, the root is
-    re-stepped as in 5.3.
+  - Its snapshot (4.1) is the one already held for that root, if any. A caller that needs one where none is held gets a
+    re-step's (5.3).
+  - Where the live history took no root at the cut's frame, the root is re-stepped as in 5.3.
 - **Not under my prediction at or below the cut** (`preview_at_or_below`). The live history runs my own predicted
   code commit from its first preview frame (logic.md 6.2a's option (i); 8.2), and a re-step never does. So a live
   root there is not the cut's root, and the re-step decides, from a state that never ran the preview (8.2, C4). Test:
   `a_vote_under_a_prediction_starts_before_it_and_never_takes_the_preview`.
-- **The transfer is serialized once.** Every take_root serializes the canonical transfer (before L1, `physics_global`
-  was its check hash; since L1 it is the world's `physics_hash`, 5.1). take_root keeps those bytes and the hash
-  (`Taken`), and a computed root's snapshot takes them instead of serializing and hashing the same state again. That
-  saved about 4 ms a root at 500 balls, measured before L1. Since L1 a take_root pays for both the serialization and
-  `physics_hash` (about 3.5 ms at 500 balls and 8.0 ms at 850 for the physics part, 5.3), and the snapshot still
-  reuses both.
-- **Kept until the floor passes, for at most 16 grid frames** (`LIVE_KEPT`). Each live grid frame keeps its transfer
-  and its keyframe until the floor passes its frame, so a late vote or `finalize` still takes the live root.
-  - Why [V, 2026-11-18]: with only the newest four grid frames' transfers and the ring's keyframe, a matched vote more
-    than 16 frames late missed the live root at 3 grid frames in 4, and one more than 24 frames late at all of them.
-    Past 16 frames the ring keeps every 8th frame only, and pe-app cuts every 6. In a two-member session on one
-    machine at idle priority, 204 of 538 matched votes took the live root; the rest re-stepped 2, 4 or 6 frames, at
-    7 ms a root.
-  - Past 16 (finality stalled: an outage, a stuck member), the oldest goes, and a cut there is re-stepped as in 5.3.
-  - Memory: a kept frame holds its transfer (1.57 MB at 500 balls) and, once the ring has thinned that keyframe, its
-    image, which is never larger than the transfer that serializes it. That is at most 50 MB at 500 balls. An image is
-    shared (`Arc`), not copied, by the ring, the kept frames and the held snapshots. The kept world snapshots add
-    their own copies of the columns the live state wrote since each was taken, since a shared column is copied whole
-    on its first write: at 500 balls the `BodyState` and `Transform` columns are 32 kB and 40 kB, about 0.1 MB a frame
-    with the hash cache's map [I, from the row sizes] (@chunks-reviewer's nit on 02ee50d6).
-  - Tests: `a_vote_30_frames_late_takes_the_live_root`, `past_the_kept_grid_frames_a_late_vote_re_steps`;
-    `ReplicaImpl::live_kept()` counts the kept frames.
+- **A root serializes no transfer.** take_root hashes the physics (`physics_hash`, 5.1) and keeps that hash
+  (`Taken`), so a computed root's snapshot doesn't hash the same state again. The canonical transfer is serialized only
+  where a snapshot is made: at the end of a re-step (`scratch_finish`). A swap brings the job's own.
+  - Until 2026-12-22 every take_root serialized one, and the live history kept the newest 16 with their keyframes, for a
+    late vote or `finalize`. The vote's retirement (M2 F6) left nothing that read them. They cost a copy of the whole
+    physics at each signature frame, resting bodies included, and up to 50 MB at 500 balls.
 - **The same values.** Nothing given out changes: the roots, transfers and check hashes are the same, so no build
-  identity changes [I]. The live root at a matched cut is the root of the keyframe the old path restored, and the
-  kept bytes are the same function of the same physics state.
+  identity changes [I]. The live root at a matched cut is the root of the keyframe the old path restored.
   - `ReplicaConfig::reuse_live` off takes the old paths.
-  - `the_live_root_and_the_kept_transfer_give_what_a_re_step_gives` runs both through a session-shaped run (late
-    entries, rollbacks, a stall, a re-base on the floor) and compares every root, transfer and check hash.
   - `ReplicaImpl::scratch().reused` counts the roots taken from the live history.
 - **Expected saving** [I, from the sessions' measured parts]:
   - the laptop from 64 % busy to about 31 %, or from 79 % to about 34 % with its display on;
@@ -1805,7 +1822,9 @@ back in time, and the first view there marks what it corrected (below). The repl
   offset over the floor turned by the heading, and turned by the heading (`players::rig`), so the tracked head stands
   over the feet; before the body exists, and in a world without bodies, it stays the identity. `heads` has one
   `HeadView` per body, in member order: its member, its body, the head's world pose (over the feet at the head's
-  height, turned by the heading) and `own` on the local member's. `body_of` (pe-world's view objects) is on a body
+  height, turned by the heading) `own` on the local member's, and
+  `away` (S5 v1.17) on one whose player is present in another domain (world-model.md 8.2), for drawing their eyes shut
+  (render.md 8.5). `body_of` (pe-world's view objects) is on a body
   and its non-hand children, and the replica marks the local member's `OWN_BODY` and gives every body part its
   body's velocities, from its player, so a drawn capsule extrapolates with the body.
 - **Fingers** (S5 v1.15): each hand object's `fingers` is its newest recorded finger set (world-model.md 8.1,
@@ -1815,6 +1834,9 @@ back in time, and the first view there marks what it corrected (below). The repl
   holder) is in the view too, with no shape, light or hand and radius 0, so pe-render's debug markers and the
   inspector can reach it (render.md 6, "Debug markers"). A player's body root stays out: its avatar stands for it.
   Consumers that draw or collide read `shape`, so these entries change nothing they do. Read only: no world hash moves.
+- **Faces** (S5 v1.17): `face` is what an object shows toward its local +Z: a valid `Picture`'s file, size and sides, or
+  for a `File` on a drawn box, its card's file, kind, length and name (world-model.md 3.2). It lies on a box's front, else
+  through the object's origin. Files are named, never read: pe-app fetches and decodes them. Read only.
 - **Hand grip** (S5 v1.14): each hand object's `grip` is its row's newest grip (0 open to 1 closed); `None` on
   everything else. It is for drawing other players' paws (render.md 8.5), display only. It moves with the row as
   entries are stepped, so a late hand pose's grip shows when its pose does.
@@ -2167,6 +2189,47 @@ body object, the `Player` row and the Move input) is walked over the world once 
   wading through M1's 850-ball pit (the medians). Four players wading add 0.7 to 1.4 ms to the pit's step of 2.1 to
   2.6 ms, through the balls they shove. With players standing or walking beside the pit, the balls step bit for bit
   as without them (the same digest in every run), so their step times differ only by the machine's noise.
+
+### 9.1a Players: the physics-based player (A4)
+
+In a world whose player kind is `Physical` (world-model.md 6.6, config item 9), a member's body is a dynamic body moved
+by forces, so whatever it pushes or pulls pushes or pulls it back
+(@item:primordial-engine/reaction-forces-on-the-player-pushing-or-pulling) [V `crates/pe-physics/src/legs.rs`,
+`tests/legs.rs`; `crates/pe-replica/src/hands.rs`, `tests/players.rs`]. Every preset but the gym, its test world, keeps
+the walked player (9.1).
+
+- **The legs** are one leg joint of the fork from the ground's body to the player (`PhysicsWorld::drive_player`), there
+  while the walked player's probe finds ground: a push along the ground's normal that holds the ride, and a drive across
+  it toward the walk asked for, each with its own force cap (`LegParams`). A jump is one frame of their lift. The joint
+  is in the image; the player's state (ground, coyote and press timers) is as the walked player's.
+- **Standing still, the legs stay on the body they are on** while it is within 3 cm of the feet, up or down, even with
+  another closer: over the seam between two crates they would otherwise change crate at every tremble, and the pile would
+  never rest. Standing still is no walk asked for and at most 0.2 m/s over the ground, room-scale steps included. So a
+  real head's sway changes nothing, while a walk, a coast to a stop and a walk around the real room take the closest
+  ground.
+- **Nothing lifts a player without pushing something down.** What has no reaction is level only, and is off while there
+  are legs: air control and the room-scale step. A late jump works only off fixed ground.
+- **The feet and the room-scale step:** light bodies at the feet are swept aside along the level. A step moves the body
+  with no speed a contact could see, so a light body it meets at any height is given the step's speed. The player takes
+  the opposite of both impulses.
+- **The hands ride the body.** A hand is driven to where its place on the body will be if the player goes on at its
+  velocity, and corrected after the step by what the step changed (`Rider`). It never touches its own player, and pushes
+  with at most 110 N (`RIDER_PUSH`), since that push has no reaction yet. A late pose's preview still writes the hand's
+  row, so a hand heard more than the coast late goes to the previewed pose; only the preview's target for the body and
+  the coast after it aren't used.
+- **A hold is from the body.** The hand says where the object's place is and how it moves; the spring's pull goes into the
+  player (`PhysicsWorld::step_carrying`). It never places the object: a hand that jumps pulls it. A joint keeps the hand
+  from pushing what it holds. A throw's impulse has its opposite on the player. A respawn or a teleport moves the body,
+  its hands and what it holds as one, so every hold keeps its grip.
+- **The head is steadied before it is sent** (pe-app `local::steadied`, where `Replica::physical_players` says so): it
+  trails the tracked one by at most 5 mm, so a sway sends one place and a lean moves it smoothly. A tracked head never
+  quite rests, and each room-scale step wakes the body and the pile it stands on. The player's own view doesn't move by
+  it; others see the head up to 5 mm from where it is.
+- **Your own feet moved after they were shown:** `Replica::own_feet` (S2 v1.38) counts how often and how far a re-step
+  moved the local member's feet at a frame already stepped, for the end line.
+- **Against the walked player** [V, the tests' figures, 60 Hz]: a flat walk stays within 3 cm of it and ends within 2 mm; a
+  jump rises 0.952 m against 0.945 m. One difference is kept for the first play test: a run into a face too steep to
+  stand on carries the player up to 0.5 m before it slides back.
 
 ### 9.2 Bullets: the sweep (box3d-fork D3)
 

@@ -104,6 +104,11 @@ pub enum Command {
         peer: PeerId,
         tag: pe_net_crypto::quinn::Tag,
     },
+    /// (M3 A8, 1i) `peer`'s game is another now, by agreement: `Core::adopt_game`.
+    AdoptGame {
+        peer: PeerId,
+        tag: Option<pe_net_crypto::quinn::Tag>,
+    },
     /// The status card queries are answered with, and the visibility whose sources it answers, or `None` for none
     /// (transport.md 6.8). A card over `status::MAX_CARD` is ignored: the app's encoder keeps within it.
     SetStatus(Option<(Vec<u8>, pe_net_crypto::status::Visibility)>),
@@ -676,6 +681,7 @@ fn run_on(
                 Command::Split { peer } => core.split(now, peer),
                 Command::Connect { peer, addrs } => core.dial_member(now, peer, &addrs),
                 Command::SetTag { peer, tag } => core.note_tag(peer, tag),
+                Command::AdoptGame { peer, tag } => core.adopt_game(now, peer, tag),
                 Command::SetStatus(card) => {
                     let _ = core.set_status(card);
                 }

@@ -72,6 +72,10 @@ pub const REACH_DROP_TO: f32 = 1.8;
 /// the asset facing +z].
 pub const EYES_FROM_HEAD: Vec3 = [0.0, 0.040, -0.0512];
 
+/// The clip that shuts the fox's eyes: open (the bind pose) at its start, fully shut at its end. It moves the joints of
+/// the eye openings' edges only (`EyelidUpper.L` and so on), and no other clip moves them. It is played by place, not by the clock ([`FoxInput::eyes_shut`]).
+pub const EYES_SHUT_CLIP: &str = "eyes_shut";
+
 /// One hand's finger bends: per digit (thumb, index, middle, ring, little), the bend at each of the fox's three
 /// joints of that digit (thumb: metacarpal, proximal, distal; fingers: proximal, intermediate, distal), radians,
 /// positive toward the palm, 0 straight. A digit that is `None` stays as posed; the thumb's first value is not used
@@ -109,6 +113,8 @@ pub struct FoxRig {
     pub hips: usize,
     /// Left then right: upper leg, lower leg, foot.
     pub legs: [[usize; 3]; 2],
+    /// [`EYES_SHUT_CLIP`]'s place among the clips. `None`: a model without lids, whose eyes stay open.
+    pub eyes_shut: Option<usize>,
 }
 
 impl FoxRig {
@@ -144,6 +150,7 @@ impl FoxRig {
             palm: [palm("left")?, palm("right")?],
             hips: j("hips")?,
             legs: [leg("left")?, leg("right")?],
+            eyes_shut: c(EYES_SHUT_CLIP),
         })
     }
 }
@@ -173,6 +180,8 @@ pub struct FoxInput {
     /// convention (+X out of the left palm, -X out of the right): a tracked hand's, from its joints
     /// ([`palm_in_hand`]).
     pub palms: [Option<Vec3>; 2],
+    /// How far the eyes are shut, 0 (open) to 1 (shut).
+    pub eyes_shut: f32,
 }
 
 /// Which way a hand's palm faces, from four of its points: the index and little fingers' roots, the middle finger's
@@ -473,6 +482,13 @@ impl FoxDriver {
         if input.hide_head {
             pose.0[rig.head].s = [0.0; 3];
         }
+        // The lids, at their place between open and shut. Open, they stay in the bind pose, untouched.
+        if let Some(i) = rig.eyes_shut
+            && input.eyes_shut > 0.0
+        {
+            let lids = &fox.clips[i].0;
+            lids.sample(input.eyes_shut.min(1.0) * lids.duration, &mut pose);
+        }
         // Longer arms (12-21 point 6): each arm bone is scaled along its length (the bone's +Y), which carries its
         // child out along it; the hand takes the inverse, so the hand and fingers keep their size.
         for [upper, _, wrist, _] in rig.arms {
@@ -614,7 +630,80 @@ mod tests {
             hide_head: false,
             fingers: [None, None],
             palms: [None, None],
+            eyes_shut: 0.0,
         }
+    }
+
+    /// The fox with a made-up lid joint over each eye, under the head, which a made-up [`EYES_SHUT_CLIP`] turns down by
+    /// 1 rad. The model's own clip of that name, once it has one, is left out, so the test holds for either model.
+    fn with_lids() -> AvatarAsset {
+        use pe_anim::{Clip, Interp, Keys, Skeleton, Track, Transform};
+        let mut fox = AvatarAsset::fox().clone();
+        fox.clips.retain(|(c, _)| c.name != EYES_SHUT_CLIP);
+        let s = &fox.skeleton;
+        let head = s.find("head").unwrap();
+        let (n, mut names) = (s.len(), s.names().to_vec());
+        let mut parents: Vec<u16> = (0..n).map(|i| s.parent(i).map_or(u16::MAX, |p| p as u16)).collect();
+        let (mut rest, mut bind) = (s.rest().to_vec(), s.inverse_bind().to_vec());
+        for (name, x) in [("test lid L", 0.0438), ("test lid R", -0.0438)] {
+            names.push(name.into());
+            parents.push(head as u16);
+            rest.push(Transform { t: [x, 0.04, 0.05], r: pe_anim::math::QUAT_ID, s: [1.0; 3] });
+            bind.push(bind[head]);
+        }
+        fox.skeleton = Skeleton::new(names, parents, rest, bind).unwrap();
+        let turn = |j: usize| Track {
+            joint: j as u16,
+            translation: None,
+            rotation: Some(Keys {
+                times: vec![0.0, 1.0],
+                values: vec![pe_anim::math::QUAT_ID, from_axis_angle([1.0, 0.0, 0.0], 1.0)],
+                interp: Interp::Linear,
+            }),
+            scale: None,
+        };
+        let clip =
+            Clip { name: EYES_SHUT_CLIP.into(), duration: 1.0, tracks: vec![turn(n), turn(n + 1)], events: vec![] };
+        fox.clips.push((clip, false));
+        fox
+    }
+
+    /// The eyes shut by the lids alone: each lid goes the way its clip says, the rest of the fox doesn't move at all,
+    /// and open eyes are the model's own. The fox's lids follow its head, so an unseen head hides them too.
+    #[test]
+    fn shutting_the_eyes_moves_the_lids_and_nothing_else() {
+        let fox = with_lids();
+        let rig = FoxRig::of(&fox).unwrap();
+        let lids = ["test lid L", "test lid R"].map(|n| fox.skeleton.find(n).unwrap());
+        let posed = |eyes_shut: f32, hide_head: bool| {
+            let head = Some(([0.0, 1.7, 0.0], from_axis_angle([0.0, 1.0, 0.0], 0.3)));
+            let mut p = FoxPose::default();
+            FoxDriver::default().pose(&fox, &rig, &FoxInput { head, eyes_shut, hide_head, ..input(1.0) }, &mut p);
+            p
+        };
+        let open = posed(0.0, false);
+        for shut in [0.25, 0.5, 1.0, 7.0] {
+            let p = posed(shut, false);
+            for (j, (a, b)) in open.model.iter().zip(&p.model).enumerate() {
+                if lids.contains(&j) {
+                    let turned = 2.0 * pe_anim::math::qdot(a.r, b.r).abs().min(1.0).acos();
+                    let want = f32::min(shut, 1.0);
+                    assert!((turned - want).abs() < 0.03, "shut {shut}: lid {j} turned {turned} rad");
+                    assert_eq!(a.t, b.t, "shut {shut}: it turns in place");
+                } else {
+                    assert_eq!(a, b, "shut {shut}: joint {j} moved");
+                }
+            }
+        }
+        assert!(lids.iter().all(|&j| posed(1.0, true).model[j].s == [0.0; 3]), "hidden with the head");
+        // A model without lids keeps its eyes open.
+        let bare = AvatarAsset { clips: fox.clips[..fox.clips.len() - 1].to_vec(), ..fox.clone() };
+        let rig = FoxRig::of(&bare).unwrap();
+        assert_eq!(rig.eyes_shut, None);
+        let mut p = FoxPose::default();
+        let head = Some(([0.0, 1.7, 0.0], from_axis_angle([0.0, 1.0, 0.0], 0.3)));
+        FoxDriver::default().pose(&bare, &rig, &FoxInput { head, eyes_shut: 1.0, ..input(1.0) }, &mut p);
+        assert_eq!(p, open);
     }
 
     fn world(p: &FoxPose, j: usize) -> Vec3 {

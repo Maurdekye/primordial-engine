@@ -533,13 +533,7 @@ impl SimStore {
         }
         match self.columns.get_mut(&T::ID) {
             Some(col) => {
-                // Every row may change, so the rows' generation moves (E4's caches key on it).
-                col.rows_gen = crate::column::fresh_gen();
-                let n = col.ids.len() * col.size;
-                // Disjoint fields: the ids are read, the data buffer is written.
-                let ids: &[ObjectId] = &col.ids;
-                let data: &mut Vec<u64> = Arc::make_mut(&mut col.data);
-                let bytes = &mut bytemuck::cast_slice_mut::<u64, u8>(data.as_mut_slice())[..n];
+                let (ids, bytes) = col.all_mut();
                 (ids, bytemuck::cast_slice_mut(bytes))
             }
             None => (&[], &mut []),

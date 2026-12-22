@@ -95,10 +95,9 @@ and check it.
 - **(chain id, seq) is unique for the world's whole life** (@chunks-reviewer's N1). A chain id is
   `BLAKE3("pe.chain" ‖ line id ‖ author key ‖ nonce)`, where the nonce is 32 random bytes the author picks when it
   starts a chain and puts in that chain's first entry. Two requirements on S1, for @engine-architect and WS-agree:
-  - a member keeps one chain per world for the world's life where it can: a returning member (a rejoin, a new
-    session, a new machine with the same key) is handed its chain head and continues it;
-  - if a chain must ever start again (a member restored an older local state, or lost its head), it starts with a
-    new nonce, so a new chain id. Its sequence numbers then derive fresh ids and never take an earlier object's id,
+  - a member writes on one chain at a time. It starts another at a restart, a rejoin, and a return after a long gap
+    (agreement.md 2);
+  - a chain that starts has a new nonce, so a new chain id. Its sequence numbers then derive fresh ids and never take an earlier object's id,
     even after that object's tombstone has expired; and an honest restart is a new chain, not an equivocation. Two entries with one sequence number (equivocation) would derive the same ids; pe-agree
   drops both as proof against their author, and a create of an id already present is refused anyway. A result of 0
   is replaced by 1 (probability 2^-128).
@@ -454,7 +453,7 @@ which fixes the origin's role deliberately.
   and the course `course::piece_count()` (141).
   Members are admitted at the pit's spots. pe-app's genesis record names the plane `"plane"` v4 (v2 the player
   bodies, v3 the `World settings` root, v4 the course and the 64 m floor), its ball count 0,
-  beside `"m1-ball-pit"` v1, and pe-app opens a session on it with `--preset plane`. Its root is deterministic and
+  beside `"m1-ball-pit"` v1, and pe-app opens a session on it from the menu (the Test course), or with `--headless --preset plane`. Its root is deterministic and
   differs from the pit's [V `crates/pe-world/tests/plane.rs`].
 - **No dependence on the preset's ids.** Tests, the harness and API examples find the pit's objects by name
   (`preset::names`, `preset::plane_names`, `preset::find`), never by id.
@@ -492,7 +491,7 @@ Players call worlds **domains** (the user's ruling); the code keeps "world".
   `courtyard::COURT_FLOOR_Y`), below the courtyard's lowest surface, where it catches whatever a removed piece no
   longer holds up, and the lamp hangs 3 m over the court) and then its content (further transactions on the same
   chain, built from this machine's own store and never sent, so they carry no inline bytes and the courtyard's one
-  subtree is not held to an entry's 2 KiB inline cap). Blob shapes are on (config item 8). The save keeps the content
+  subtree is not held to an entry's 16 KiB inline cap). Blob shapes are on (config item 8). The save keeps the content
   only: every root except the scenery (`home::scenery_ids`, a function of the line and seed), members' hands and
   bodies, and the domain's settings root, one holding a `Limits` or `Access` row (`World::content_roots`; in a home it
   is scenery anyway, in the plane it isn't, and no player carries it off: @coordinator-opus's ruling 12-17). Ids re-derive in each session; a save and reopen keeps every object and row, and
@@ -796,10 +795,12 @@ Players call worlds **domains** (the user's ruling); the code keeps "world".
     step in one fixed order, so rollback and replay give the same roots on every machine.
   - **Since CCD part 1** (main b476a3d2), pe-physics maps the flag to the fork's swept flag and no longer sets Box3D's
     own `is_bullet` [V by @vdw-physics, `pe-physics/src/world.rs`]. replica.md 9.2 holds the solver's side.
-- **`BodyState` is derived and hash-only** (@design-reviewer's r5 Low 2). The step never reads it and no edit writes
+- **`BodyState` is derived** (@design-reviewer's r5 Low 2). The step never reads it and no edit writes
   it; pe-replica writes it at the cut frames it roots (a session's signature frames, replica.md 5.3) and on export, so
-  between them it is stale, and a keyframe with an older `BodyState` restores correctly. No reader treats it as physics truth: WorldApi's `query`, the
-  inspector and logic read poses and velocities from the replica's frame view (S5), never from `BodyState`.
+  between them it is stale, and a keyframe with an older `BodyState` restores correctly. In a world with scripts it writes
+  all but the digests at every cut frame (`World::write_motion`): a script that binds the row reads a body's speeds, sleep
+  timer and awake flag as of the last cut, the same on every machine. No other reader treats it as physics truth:
+  WorldApi's `query` and the inspector read poses and velocities from the replica's frame view (S5), never from `BodyState`.
 - **Edit versions are not a component** (@chunks-reviewer's F6). Every column keeps, beside each row, that row's
   version (7.3): the `EntryRef` of the last edit that wrote it and the op's index, 36 bytes padded to 40, in a
   parallel array of the column's blocks. An object's structural version and its object version (7.3) are fields of
@@ -809,7 +810,8 @@ Players call worlds **domains** (the user's ruling); the code keeps "world".
   to copy, hash and roll back.
 - **Engine components for M1** [I; each is one row, the exact fields are in the code and the schema:
   `crates/pe-world/src/components.rs`, reserved ids 3 to 11 after pe-sim's `Node` (1) and `Transform` (2), and
-  `Sound` at 17 (ids 12 to 16 are the per-preset components)]:
+  `Sound` at 17, `File` at 19, `Playback` at 20, `Picture` at 21 and `Playlist` at 24 (ids 12 to 16 and 18 are the
+  per-preset components; 22 and 23 are reserved for ones that haven't landed)]:
 
   | Component | Holds | Who writes it |
   |---|---|---|
@@ -821,7 +823,11 @@ Players call worlds **domains** (the user's ruling); the code keeps "world".
   | `BodyState` | derived: the simulated state of a bound body (linear and angular velocity, awake flag and sleep timer) and the physics digest of section 6.3 | pe-replica, at cut frames and on export |
   | `Appearance` | base colour, emissive colour, roughness, metalness, an optional material `BlobRef` | edits |
   | `Light` | kind, colour, intensity, range, a spot light's inner and outer cone angles (radians from the local -z axis, 0 ≤ inner ≤ outer ≤ π/2; exactly 0 for other kinds, so unused angles never hash two ways; an edit outside these is refused `Invalid` naming the angle; a `SetRow` changes the kind and the angles together, while field by field a spot becomes a point light by zeroing inner, then outer, then setting the kind) | edits |
-  | `Sound` | a sound source: its kind (a built-in generator; a clip and a script's generator are reserved and refused until they exist), the generator (the procedural dawn ambience), flags (enabled, spatial), a seed, a gain, a radius in metres, eight generator parameters and a clip's `BlobRef` (see **Sound** below) | edits |
+  | `Sound` | a sound source: its kind (a built-in generator, or a clip: a sound file; a script's generator is reserved and refused until it exists), the generator (the procedural dawn ambience), flags (enabled, spatial), a seed, a gain, a radius in metres, eight generator parameters and a clip's `BlobRef` (see **Sound** below) | edits |
+  | `File` | a file in the world: its content (a manifest's `BlobRef`, blobs.md 2a), length and kind (see **File** below) | edits |
+  | `Playback` | where a sound or a video is in its playing: position, anchor frame, duration, period, playing (see **Playback** below) | edits; the world anchors it at each write |
+  | `Picture` | a picture on the object's face: its content (a manifest), size in metres, flags | edits |
+  | `Playlist` | sound files played in turn: up to eight (manifests) with their lengths, the gap after each, flags (see **Playlist** below) | edits |
   | `Hand` | the owning `MemberKey`, side, grip, engaged, mode, strength (8.1) | created by world logic at admission, with its strength; then inputs of its owner only (section 8), which never write the strength |
   | `SimSize` | the simulation size of 3.5 | set at creation; edits |
   | `Protection` | the owning `MemberKey` (7.8) | edits by its owner |
@@ -836,6 +842,7 @@ Players call worlds **domains** (the user's ruling); the code keeps "world".
   | `Light` | yes | the demo's lamp; checked like an edit (the cone-angle rule) |
   | `Appearance` | yes | display only |
   | `Sound` | yes | display only (heard, never read by the step); checked like an edit (its field rules) |
+  | `File`, `Playback`, `Picture`, `Playlist` | no, and not read either, in the first version | nothing needs it yet; a script's write of `Playback` would have to settle it as an edit's does |
   | `Node` | no | the hierarchy API only; scripts create, destroy and orphan through the runner's commands |
   | `Name` | no | a `BlobRef`, and a script has no way to bring a blob into the world |
   | `Shape`, `Body` | no | pe-replica binds bodies from edits' footprints in M1; a later slice may report them as effects |
@@ -850,10 +857,12 @@ Players call worlds **domains** (the user's ruling); the code keeps "world".
   saved, and never read by the step. Each machine renders it locally from its own copy of the row, on its own
   playback clock from a random local offset at entry, so no host and no shared now are involved; nothing about it
   is sent beyond the edits. Its fields:
-  - `kind`: 0, a built-in generator. 1 (a clip in `asset`) and 2 (a script's generator, its payload undesigned) are
-    reserved, and an edit naming them is refused until they exist.
+  - `kind`: 0, a built-in generator. 1, a clip: the sound file in `asset`, or without one the files of the object's
+    `Playlist`, at the position its `Playback` gives, silent without a playback. 2 (a script's generator, its payload
+    undesigned) is reserved, and an edit naming it is refused until it exists. A clip has `generator` 0, `seed` 0 and
+    every `params` slot 0.
   - `generator`: 1, the procedural dawn ambience (breeze, distant birds, faint crickets), synthesized in realtime.
-    0 is "none", for the reserved kinds.
+    0 is "none", for a clip.
   - `flags`: bit 0 enabled (clear: muted for everyone, the world's mute; a player's own volume is a local setting,
     not in the row), bit 1 spatial. Every other bit is 0.
   - `seed`: chooses the generator's variation, never its phase; 0 is the generator's reference output.
@@ -865,10 +874,60 @@ Players call worlds **domains** (the user's ruling); the code keeps "world".
   - `params`: eight, the generator's own. The dawn ambience uses three, its breeze, bird and cricket layers' linear
     gains, each 0 to 4 (1 is the reference mix). Every unused slot is exactly 0. -0 is refused here and in `gain`,
     so two equal sounds hash equal.
-  - `asset`: a clip's blob, for the reserved clip kind; `BlobRef::NONE` otherwise.
-  An edit outside these is refused `Invalid` naming the field (0 kind, 1 generator, 2 flags, 4 gain, 5 radius,
+  - `asset`: a clip's file, by its manifest (blobs.md 2a); `BlobRef::NONE` for a playlist and for a generator.
+  An edit outside these is refused `Invalid` naming the field (0 kind, 1 generator, 2 flags, 3 seed, 4 gain, 5 radius,
   6 params, 7 asset). The source draws nothing in the world (invisible by default); it is found through the
   inspector, and it can sit on a visible object.
+- **File** (@ticket:primordial-engine/in-world-file-sharing-with-files-shown-as-icons-i): an object that carries a file,
+  to look at and to take a copy of. Its name is the object's `Name`. `content` is the file's manifest, which names its
+  chunks, so equal files are stored once whatever they are called. `len` (bytes) and `kind` (0 other, 1 picture, 2
+  sound, 3 video) are what its icon shows before the bytes are here. Both are hints an edit may set to anything: a
+  reader goes by the manifest and the bytes, never by them. Playing or showing a file is `Sound`'s and `Picture`'s work,
+  on the same object or another.
+- **Playback** (the same item): where a sound or a video is in its playing. It is agreed world state, though the world
+  has no host and its players share no "now", because it needs neither: the position is a function of the row and the
+  frame. For a playing row, at frame `f` in a world of `hz` frames a second, in whole microseconds, multiplied before
+  dividing:
+
+  `p(f) = position + (f - anchor) * 1,000,000 / hz`
+
+  Paused, it is `position`. With a `period` (0, or at least `duration`) it is taken modulo `period`, and past `duration`
+  it is silent: a repeat with a pause between, from the frame count alone. Without one it ends at `duration`. Each
+  machine hears or shows it at its own present, as it sees everything else.
+  - **Every write settles the row.** At an entry's frame `f`, the position reached becomes `position` and `anchor`
+    becomes `f`; then the written field applies. So pause and resume write `playing`, a skip writes `position`, and no
+    edit carries a clock value. Two players' presses of pause are one pause, since each writes a value. A press that
+    arrives late re-simulates from its frame, like any entry, and gives every machine the same row.
+  - **`anchor` is the world's own.** An edit that sets the field is refused; a whole row (a `Create`, a `SetRow`) is
+    anchored at its entry's frame, whatever anchor it names.
+  - **Undo** records the settled row, so undoing a skip returns to where it was then. An `Undelete` goes on from the
+    delete, without counting the time between; out of a deleted folder, from the position stored.
+  - **In a saved content** (2.5) the row is settled at the save and anchored at frame 0, since a frame of one world
+    means nothing in another; an insert anchors it again. A merge of two lines whose frame counts differ does the same:
+    it settles each `Playback` at its own side's frame and anchors it at the merged one.
+  - **An inert object's doesn't run.** Under a template or a folder it is stored, not played, so no time passes for it:
+    a copy of it, by an edit or by a script, a save and an undo all take the position stored, anchored at their own
+    frame. A copy of a live one goes on in step with it.
+  - **Known limits:** a song moved out of a folder without a copy or a save jumps ahead by the time since its last
+    write. One moved into a folder while it plays is stored at the position of its last write, not where it had got to,
+    so a copy of it starts from that older place. An edit re-sent after a split carries the row as its author last wrote
+    it, so a song started and then paused comes back paused where it was started.
+  - Limits: `position`, `duration` and `period` at most 30 days; `playing` 0 or 1. None of its fields may be per-player,
+    since a value beside the row would escape the settling.
+- **Playlist** (the same item, for the home's music): up to eight sound files played in turn, each followed by `gap`,
+  for a `Sound` of kind clip, instead of the sound's own `asset`. The object's `Playback` runs over the whole cycle,
+  every clip and every gap, so one position says which clip plays and how far into it. **The lengths are the list's:**
+  beside a `Playlist` the playback's own `duration` and `period` don't count, so the two rows can't disagree and
+  changing the gap is one edit.
+  - The clips fill the slots from the first, each with a length above 0; an unused slot is `BlobRef::NONE` and its
+    length 0. A cycle is at most 30 days. An edit outside these is refused (field 0 clips, 1 lengths, 2 gap, 3 flags).
+  - `flags` bit 0, random start: the genesis of a saved domain starts the list at a clip chosen from its line, so each
+    opening begins with another one, the same for everyone. Only genesis reads it; it writes the `Playback`'s position.
+  - **Known limits:** an edit of the list while it plays can move it to another place in the cycle, the same for
+    everyone. The clips are one field, so of two people's edits of different clips at one moment, the later stands.
+- **Picture** (the same item): a picture drawn on the object's local XY plane, centred, its face toward +Z; on an object
+  with a box `Shape`, on the box's +Z face instead, so a board carries it. `size` is its width and height in metres, both
+  above 0; `flags` bit 0 shows it from behind too, mirrored.
 - **The registry is world state** [I]. Today it is configuration shared by every peer [V `registry.rs:216-218`]. With
   a logic edit in M1 [U, U1], a script that declares components changes the schema at a frame. So:
   - engine components are registered by a line's first branch from the origin, under their reserved ids (2.3);
@@ -933,16 +992,18 @@ Players call worlds **domains** (the user's ruling); the code keeps "world".
   display and simulation alike, which covers every name (pe-api caps a name below 256 bytes). "None" and the empty
   blob are not of the class; every store answers the empty blob's reference with no bytes.
   - **In the entry:** `Transaction.inline` carries the bytes of the inline-class blobs its ops introduce, inside the
-    signed, hashed payload (7.1), in ascending order of hash, none twice, at most 2 KiB in all (`MAX_INLINE_BYTES`).
+    signed, hashed payload (7.1), in ascending order of hash, none twice, at most 16 KiB in all (`MAX_INLINE_BYTES`).
     An op introduces a blob when a `Create` row, a `SetRow` or a `SetField` of a blob field writes its reference; a
     `Copy` introduces none (its rows' blobs are on every machine that has the source). There is no dedup against
     the store: the bytes are always carried, and the store dedups by hash.
-  - **At apply:** over 2 KiB is `TooLarge { limit: 2048 }`, and a blob no op introduces is `Invalid`, on every
+  - **At apply:** over 16 KiB is `TooLarge { limit: 16384 }`, and a blob no op introduces is `Invalid`, on every
     machine alike. An applied edit puts the bytes into the machine's store; a refused one stores nothing.
   - **Two limits** (@coordinator-opus, amending the ruling's point 3, after @fable-reviewer): pe-api
-    refuses any edit over 1 KiB, predicting a forward edit's inverse at the dry run too ("split this change; undoing
+    refuses any edit over 8 KiB, predicting a forward edit's inverse at the dry run too ("split this change; undoing
     it would be too large"); pe-world's hard cap is twice that, so an inverse whose old values grew through a race
-    still fits. An undo still over 2 KiB is refused ("undo this in parts"); there is no split undo.
+    still fits. An undo still over 16 KiB is refused ("undo this in parts"); there is no split undo.
+    Until v0.3.0 the two were 1 KiB and 2 KiB. A file's manifest is of this class up to 7 MiB (236 bytes, blobs.md 2a),
+    so a folder of six 5 MB songs was refused.
   - **Undo:** an outcome's inverse carries the bytes of the blobs it restores, from the store. A delete's inverse is
     `Undelete`, which names objects, not blobs, and carries none: the tombstone keeps the rows, the tombstones are
     imported state (6.6), and the tombstone's expiry is the undo window.
@@ -992,7 +1053,7 @@ Players call worlds **domains** (the user's ruling); the code keeps "world".
     less encodes exactly as before, so no entry id or pinned root moves. An op introduces a carried blob as it
     does an inline one (a `Create` row, a `SetRow`, or a `SetField` of a `SimBlobRef` field); a `Copy` introduces
     none.
-  - **At apply:** inline-class bytes over 2 KiB, or carried bytes over 960 KiB in all (`MAX_CARRIED_BYTES`), are
+  - **At apply:** inline-class bytes over 16 KiB, or carried bytes over 960 KiB in all (`MAX_CARRIED_BYTES`), are
     `TooLarge` with that cap as the limit. A carried blob no op introduces is `Invalid`, and so is a carried reference
     an op introduces without its bytes. A display blob over 256 bytes in the list is one no op introduces, so it is
     `Invalid` too. A simulation reference an op writes that is over 960 KiB is `TooLarge { limit: MAX_CARRIED_BLOB }`:
@@ -1108,7 +1169,7 @@ hashed bytes.
   reduces them to base dimensions itself.
 - **The engine's components** carry: `Transform.pos` m; `Shape.density` kg/m^3, `Shape.size` m; `Body.linear_damping`
   and `angular_damping` 1/s; `BodyState.linear` m/s, `angular` rad/s, `sleep_time` s; `Light.range` m, `inner_angle` and `outer_angle` rad;
-  `Sound.radius` m;
+  `Sound.radius` m; `Picture.size` m;
   `SimSize.metres` m. Every other engine field has none.
 - **Scripted components** (logic.md) declare units through the same description; pe-logic passes them into
   `FieldDesc`, and the same check applies.
@@ -1923,7 +1984,7 @@ pub struct Transaction {
     pub preconditions: Vec<Precondition>, // all must hold, or nothing applies
     pub ops: Vec<Op>,                     // applied in order, all or nothing
     pub blobs: Vec<BlobRef>,              // blobs this transaction introduces (3.4)
-    pub inline: Vec<Vec<u8>>,             // the inline-class ones' bytes, ascending by hash, ≤ 1 KiB (3.4)
+    pub inline: Vec<Vec<u8>>,             // the inline-class ones' bytes, ascending by hash, ≤ 16 KiB (3.4)
 }
 pub enum Op {
     Create { new: u32, parent: Target, index: Option<u32>, class: Class, rows: Vec<Row> },
@@ -2009,8 +2070,8 @@ pub enum Precondition {
 - **Inline bytes** are the payload's last section, present only when non-empty, so a transaction without them
   encodes as it did before they existed (3.4). A section that is present but empty (a count of 0) is malformed: one
   encoding per transaction.
-- **Limits** per transaction [I, to tune]: 4,096 ops, 1 MiB of payload apart from blobs, 2 KiB of inline blob bytes
-  (pe-api: 1 KiB; 3.4), 960 KiB of carried simulation blob bytes (pe-api: 768 KiB; 3.4), the whole edit within
+- **Limits** per transaction [I, to tune]: 4,096 ops, 1 MiB of payload apart from blobs, 16 KiB of inline blob bytes
+  (pe-api: 8 KiB; 3.4), 960 KiB of carried simulation blob bytes (pe-api: 768 KiB; 3.4), the whole edit within
   `MAX_EDIT_BYTES`, and 65,536 created
   objects (`MAX_NEW_OBJECTS`), counting each `Create` and every object of each `Copy`'s subtree; `Undelete`
   restores objects that were in the world before, so it does not count. Over a limit is a
@@ -2481,7 +2542,8 @@ an implicit **tag** component; there is no binding row and no spawn mark; compon
     local: version = this entry and op, the author, the source, the hashes, the component ids, `c` = this frame, the
     deadline `D = c + attest_window(source.len, hz)`, the voters at `c` (the governance members now, in
     key order; `q` is the quorum over their count), and the author's own attestation stamped `c` if the author is a
-    voter. Nothing re-keys and nothing runs yet. A second commit to the asset while one is pending is refused
+    voter. Nothing re-keys and nothing runs yet. A new script, shared or local, in a world that already has `MAX_SCRIPTS`
+    (256; logic.md 4.4) is refused `TooManyScripts { limit }`, after the base is judged. A second commit to the asset while one is pending is refused
     `Stale`, with the pending commit's entry as `winner`. The re-key's limits (`MAX_REKEY_ROWS`, the loss rule) are
     judged now, so the author hears at once, and again at activation.
   - **`AttestBuild { script, version, module }`** is a voter's statement that its build of the pending V passed
@@ -3274,6 +3336,18 @@ its input; pe-physics moves it (L1's `move_player`, @vdw-physics); pe-replica's 
   `an_away_body_comes_back_with_its_owner_s_next_pose_and_takes_no_grab_until_then`,
   `an_away_entry_is_its_owner_s_and_round_trips`,
   `a_late_move_from_before_away_never_previews_over_the_idle_body_and_a_first_move_after_away_takes_no_step`].
+- **`Input::SetName { body, name }`** (tag 14; A1, the user's ruling of 2026-12-21 that other players see your name): the
+  author's own body goes by `name`. The row is engine component 23, `PlayerName { len, text[128] }`, on the body, registered
+  when the world first holds one, so a world without names keeps the root it had. At most 32 characters and 128 bytes of
+  UTF-8, the bytes past `len` zero, so one name has one encoding; the empty name is no name.
+  - Refused `Invalid`: text that isn't UTF-8, is past either limit, or holds a control character, a line or paragraph
+    separator, or a character that changes the direction text reads in. The refused characters are a fixed list
+    (`PlayerName::forbidden`), not a library's Unicode table, so every machine agrees. `NotYourHand` for any body but
+    the author's. The name it already has notes `NoEffect`. It works while the body is away. Phase 1; it names the body.
+  - **No edit or script writes or removes the row**, an admin's included (`Invalid`).
+  - It grants nothing and needn't be unique: who a player is stays its key, and every act on a player goes by it.
+  - It leaves with the body, so a player sends its name again after every admission. A world without bodies has no names.
+    [V pe-world `a_player_names_its_own_body_and_nobody_else_can`, `a_name_that_can_t_be_shown_plainly_is_refused`].
 - **`Input::Invite { key }` and `Input::Uninvite { key }`** (tags 12 and 13; the Private item,
   @ticket:primordial-engine/domain-setting-private-invite-only-an-invited-pl, the user's rulings of 2026-12-16): an
   admin puts a player's key on the domain's **invited list**, or takes it off. The list is engine component 18,
@@ -3359,7 +3433,7 @@ Proposals to @engine-architect for pe-seams v0. Names follow the plan's appendix
 - **The domain id** in the envelope: M1 uses one value per world. The world model asks nothing of it until M4.
 - **Object ids derive from the author's key, chain id and chain sequence number** (2.1), so pe-world needs all
   three, as typed envelope fields, when it applies an entry. S1 must keep (chain id, seq) unique for the world's
-  life: one chain per member per world, continued on return, and a new nonce whenever a chain starts again (2.1).
+  life: a new nonce whenever a member starts a chain (2.1).
 
 ### 9.2 S2, the replica
 

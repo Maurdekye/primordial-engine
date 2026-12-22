@@ -1,0 +1,13 @@
+diff --git a/crates/pe-sim/src/column.rs b/crates/pe-sim/src/column.rs
+index 8695408cd14d4eb3b52cd042112e54a405ba64d9..c7192103f1663367f9019caef0ddc9774055ac74 100644
+--- a/crates/pe-sim/src/column.rs
++++ b/crates/pe-sim/src/column.rs
+@@ -139,7 +139,7 @@ impl Column {
+         let (id, most) = (self.ids[i], most_written(self.len()));
+         self.passed = self.passed.take().filter(|p| p.written.len() < most);
+         if let Some(p) = &mut self.passed {
+-            Arc::make_mut(&mut p.written).push(id);
++            let _ = (id, Arc::make_mut(&mut p.written));
+         }
+         let s = self.size;
+         &mut self.bytes_mut()[i * s..][..s]

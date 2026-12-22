@@ -9,7 +9,7 @@
 //!   view's change records name is decoded once into an index that `edit()` answers from, kept as long as pe-api's
 //!   `ChangeLog` holds its entry: at most [`EDITS_MAX`] entries and [`EDIT_BYTES_MAX`] bytes of payloads.
 //! - **The rest:** `draft_for` from the member's chain as step 2 last left it; `put_blobs` into the machine's blob
-//!   store; `member_name` a short form of the key; `head_of` none in M1, which has no head object; `session()` from
+//!   store; `member_name` the name a player goes by, else a short form of its key; `head_of` none in M1, which has no head object; `session()` from
 //!   the session's facts, the members whose links are up and the last advance.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -412,10 +412,12 @@ impl WorldSource for ApiWorld {
         self.0.lock().edits.by_entry.get(&entry).cloned()
     }
 
-    /// Until members have names: "member " and the key's first four bytes in hex.
+    /// The member's name as the pages show it ([`crate::player_name::known`]), else "member " and its key's first four
+    /// bytes in hex.
     fn member_name(&self, member: MemberId) -> Option<String> {
         let key: MemberKey = member.into();
-        Some(format!("member {:02x}{:02x}{:02x}{:02x}", key.0[0], key.0[1], key.0[2], key.0[3]))
+        let short = || format!("member {:02x}{:02x}{:02x}{:02x}", key.0[0], key.0[1], key.0[2], key.0[3]);
+        Some(crate::player_name::known(key).unwrap_or_else(short))
     }
 
     fn session(&self) -> SessionFacts {
@@ -500,18 +502,21 @@ impl McpThread {
     /// Stop the transports, and the agent with them if pe-mcp launched it, and wait for the thread. The agent's exit
     /// status if it had already exited; an error if the transports never started.
     pub fn stop(mut self) -> io::Result<Option<ExitStatus>> {
+        self.tell_to_stop();
+        self.join_thread()
+    }
+
+    /// Tells the transports to stop, without waiting ([`McpThread::stop_within`] waits).
+    pub fn tell_to_stop(&mut self) {
         if let Some(s) = self.stop.take() {
             let _ = s.send(());
         }
-        self.join_thread()
     }
 
     /// [`McpThread::stop`], waiting at most `within` for the thread (a session change, once pe-api's ports have closed
     /// and woken its long polls; app.md 4.1). `None` if it was left behind, to end by itself.
     pub fn stop_within(mut self, within: Duration) -> Option<io::Result<Option<ExitStatus>>> {
-        if let Some(s) = self.stop.take() {
-            let _ = s.send(());
-        }
+        self.tell_to_stop();
         let until = std::time::Instant::now() + within;
         while self.thread.as_ref().is_some_and(|t| !t.is_finished()) {
             if std::time::Instant::now() >= until {
@@ -626,6 +631,22 @@ mod tests {
         assert_eq!(mcp.stop().expect("served, then stopped"), None, "no agent was launched");
         let none = spawn_mcp(ports.api(), HostOpts::new(grant())).expect("the thread");
         assert_eq!(none.stop().map_err(|e| e.kind()), Err(io::ErrorKind::InvalidInput), "no transport asked for");
+    }
+
+    /// Turning agent access off ends the running session's MCP thread at once, and no later session starts one
+    /// (crate::agents). Red with a later session starting its own.
+    #[test]
+    fn agent_access_turned_off_stops_now_and_stays_off_for_the_run() {
+        let ports = Ports::new(snap(0), facts(), || {});
+        let mut opts = HostOpts::new(grant());
+        opts.pipe = true;
+        let agents = crate::agents::Agents::default();
+        let slot = agents.run(|| spawn_mcp(ports.api(), opts.clone())).expect("the thread");
+        assert!(slot.lock().unwrap().is_some(), "it serves");
+        assert_eq!(agents.turn_off(Duration::from_secs(20)), 0, "it ended");
+        assert!(slot.lock().unwrap().is_none(), "nothing is left for the session to stop");
+        let later = agents.run(|| spawn_mcp(ports.api(), opts)).expect("no error");
+        assert!(later.lock().unwrap().is_none(), "a later session starts none");
     }
 
     /// Stopping doesn't wait out a blocking API call in flight, such as an agent's 30 s `watch` (@api-eng's Medium on
