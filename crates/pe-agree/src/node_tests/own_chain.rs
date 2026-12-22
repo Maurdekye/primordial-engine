@@ -190,7 +190,7 @@ fn a_member_whose_kick_is_undone_later_goes_on_settling() {
 }
 
 /// Every entry of the frames `from` to `to` (not included) as member `i` reads them, in memory or on disk.
-fn frames(s: &Sim, i: usize, from: Frame, to: Frame) -> Vec<Vec<EntryRef>> {
+pub(super) fn frames(s: &Sim, i: usize, from: Frame, to: Frame) -> Vec<Vec<EntryRef>> {
     let n = &s.nodes[i];
     let read = |f: Frame| match n.entries_at(f) {
         Some(v) => v.to_vec(),
@@ -200,7 +200,7 @@ fn frames(s: &Sim, i: usize, from: Frame, to: Frame) -> Vec<Vec<EntryRef>> {
 }
 
 /// The range asks and other fetches member 2 has sent.
-fn asks(s: &Sim) -> u64 {
+pub(super) fn asks(s: &Sim) -> u64 {
     s.tally[2].get("fetch-entries").map_or(0, |t| t.0)
 }
 

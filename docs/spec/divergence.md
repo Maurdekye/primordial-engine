@@ -190,13 +190,15 @@ frame is then the first the replica has any history of. An action stamped below 
 away: agreement tells of it (`AgreeEvent::BelowBase`), and its history is fetched as a joiner's is (4.5c). Without the
 re-base nothing told of it, and this machine lacked that work for good.
 - *Not before the swap:* until then the live world still steps, and rolls back to, frames below the image.
-- *The image was at or above `kept_from` when it was asked for,* so what lies above it is in memory, or, after a long re-run
-  that `kept_from` has passed meanwhile, on disk (1f), and links at once.
+- *The image was at or above `kept_from` and the last base when it was asked for,* so what lies above it is in memory, or,
+  after a long re-run that `kept_from` has passed meanwhile, on disk (1f). What is linked stays linked (agreement.md 5, a
+  re-base in place).
 - *Nothing is re-run for it:* only frames whose entries differ are reported as changed, wherever `kept_from` is by then
   (`Agreement::rebase_live`). Reported from its frame, a re-run longer than memory reaches back would start again as it
   ends, for ever on a machine that is slow enough to need the take [@engine-architect].
 - *It takes one call on the simulation thread* (`SimStats::take_rebase_max_ns`; measured by pe-agree's
-  `measure_a_base_ahead_after_a_long_take`) [@design-reviewer].
+  `measure_a_base_ahead_after_a_long_take`) [@design-reviewer]. Where the chains can't stay linked, which is rare, that call
+  is long, and the console says so and why.
 - *Without a member table* the job is dropped before it can go live.
 - *A kick or an admission that came in below the image after its heads were checked* would be forgotten there, since the
   member table starts at the image. So the job is dropped, before the advance that could swap it in, and a world asked for

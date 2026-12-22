@@ -11,7 +11,7 @@
 //!   lacks), so it goes with the last of them, and the player is told [`OWN_NOTICE_S`] before.
 //! - **With no reading of the free space** the log's byte cap applies, as before.
 
-use pe_log::{CHECKPOINT_GAP, ChainKey};
+use pe_log::{CHECKPOINT_GAP, CHECKPOINT_SPAN, ChainKey};
 use pe_seams::{Cut, CutRef, EntryRef, Frame, LogNote, MemberKey, SignedEntry};
 use std::collections::BTreeMap;
 
@@ -79,6 +79,30 @@ pub(super) struct DiskLink {
     pub(super) floor: (u64, EntryRef),
     /// Its first entry above the base's head, pruned, and that one's stamp.
     pub(super) first: Option<(u64, Frame)>,
+}
+
+/// (M3 A8, 1c-4) How a chain held here goes through a base's head on it ([`Node::past_head`]).
+pub(super) enum PastHead {
+    /// The head is on this node's linked path, so nothing of that path changes.
+    On {
+        /// The stamp of its first served entry past the head, if that lies below the base: the base's world lacks it.
+        lacked: Option<Frame>,
+        /// The seq and stamp of its first entry past the head, if that has left memory.
+        read: Option<(u64, Frame)>,
+    },
+    /// This node links it only below the head: it links on from there.
+    Short,
+}
+
+/// (M3 A8, 1c-4) Why a base can't leave a chain as it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Moved {
+    /// The base's head is on another branch.
+    Fork,
+    /// The chain has a hole past the head, or the head has left memory and the log on disk doesn't show it on the path.
+    Unread,
+    /// Linked short of the head, yet with entries stamped at or above the base.
+    Stamps,
 }
 
 impl Node {
@@ -159,16 +183,29 @@ impl Node {
         from: Frame,
         read: &mut BTreeMap<Frame, Vec<SignedEntry>>,
     ) -> Option<Frame> {
+        let start = self.log.low_stamp(key, seq + 1)?.max(from);
+        self.pruned_after(key, seq, head, (start, CHECKPOINT_GAP), read).filter(|at| *at >= from)
+    }
+
+    /// [`Node::first_past`] at any stamp: among the `frames.1` frames from `frames.0` on.
+    fn pruned_after(
+        &self,
+        key: &ChainKey,
+        seq: u64,
+        head: Option<EntryRef>,
+        frames: (Frame, u64),
+        read: &mut BTreeMap<Frame, Vec<SignedEntry>>,
+    ) -> Option<Frame> {
         let next = seq + 1;
-        let links = |e: &SignedEntry| (e.entry.prev == head && e.entry.stamp >= from).then_some(e.entry.stamp);
+        let links = |e: &SignedEntry| (e.entry.prev == head).then_some(e.entry.stamp);
         // A membership entry, on disk and held.
         match self.log.ids_at(key, next)[..] {
             [] => {}
             [id] => return self.log.get(key, &id).and_then(links),
             _ => return None,
         }
-        let start = self.log.low_stamp(key, next)?.max(from);
-        for f in (start.0..=start.0.saturating_add(CHECKPOINT_GAP)).map(Frame).take_while(|f| *f < self.kept_from) {
+        let (start, last) = (frames.0.0, frames.0.0.saturating_add(frames.1));
+        for f in (start..=last).map(Frame).take_while(|f| *f < self.kept_from) {
             let es = read.entry(f).or_insert_with(|| self.spilled_final(f).unwrap_or_default());
             let mut at = es.iter().filter(|e| e.entry.seq == next && ChainKey::of(e) == *key);
             if let Some(e) = at.next() {
@@ -176,6 +213,60 @@ impl Node {
             }
         }
         None
+    }
+
+    /// (M3 A8, 1c-4) How chain `key` goes through `base`'s head on it ([`Node::rebase_in_place`]).
+    /// `read`: the frames read off the log on disk so far.
+    pub(super) fn past_head(
+        &self,
+        base: &Cut,
+        key: &ChainKey,
+        read: &mut BTreeMap<Frame, Vec<SignedEntry>>,
+    ) -> Result<PastHead, Moved> {
+        let from = base.at.frame;
+        let head = base.heads.iter().find(|h| h.chain == key.chain && h.author == key.author);
+        let (seq, entry) = (head.map_or(0, |h| h.seq), head.map(|h| h.entry));
+        let linked = self.linked_seq(key);
+        if linked < seq {
+            let above = self.pred_high.get(key).is_some_and(|high| *high >= from);
+            return if above { Err(Moved::Stamps) } else { Ok(PastHead::Short) };
+        }
+        if self.whole_from(key) > from {
+            return Err(Moved::Unread);
+        }
+        let floor = self.log.floor(key);
+        if seq < floor {
+            // (@world-chunks) What a member did while away can have left memory at once, its stamps being old: the first
+            // entry past the head is read from disk, and its link shows that the head is on the path.
+            let next = self.first_past(key, seq, entry, from, read).or_else(|| {
+                let low = self.log.low_stamp(key, seq + 1)?;
+                self.pruned_after(key, seq, entry, (low, CHECKPOINT_SPAN), read)
+            });
+            let at = next.filter(|at| self.log_covers(*at) && self.whole_from(key) <= *at).ok_or(Moved::Unread)?;
+            return Ok(PastHead::On { lacked: (at < from).then_some(at), read: Some((seq + 1, at)) });
+        }
+        let at_head = match entry {
+            None => None,
+            Some(_) if seq == linked => self.linked_head(key),
+            Some(_) if seq == floor => self.log.floor_id(key),
+            Some(_) => match self.path_at(key, seq) {
+                pe_seams::PathAt::Entry(id) => Some(id),
+                _ => None,
+            },
+        };
+        if entry.is_some() && at_head.is_none() {
+            return Err(Moved::Unread);
+        }
+        if at_head != entry {
+            return Err(Moved::Fork);
+        }
+        // Served stamps never go down along a path; a slot's stamp is the highest through it, so a back-stamped entry,
+        // never served, is one stamped below its slot's.
+        let slots = self.path_high.get(key).into_iter().flat_map(|m| m.range(seq + 1..));
+        let below = slots.map(|(_, slot)| slot).take_while(|(_, high)| *high < from);
+        let served = |(id, high): &&(EntryRef, Frame)| self.log.get(key, id).is_some_and(|e| e.entry.stamp == *high);
+        let lacked = below.filter(served).map(|(_, high)| *high).next();
+        Ok(PastHead::On { lacked, read: None })
     }
 
     fn whole_from(&self, key: &ChainKey) -> Frame {
@@ -202,11 +293,11 @@ impl Node {
     /// (M3 A8, own-log) At a re-base to `base`, where the log on disk has a hole from now on. A chain this node held
     /// short of the base's head lacks what lies between. One that relinks from below its floor (`kept` names those that
     /// don't) counts as whole only from what is in memory now, though the rest may all come back.
-    pub(super) fn note_holes(&mut self, base: &Cut, kept: &BTreeMap<ChainKey, DiskLink>) {
+    pub(super) fn note_holes(&mut self, base: &Cut, kept: impl Fn(&ChainKey) -> bool) {
         let named = base.heads.iter().map(|h| (ChainKey { author: h.author, chain: h.chain }, h.seq));
         let mut heads: BTreeMap<ChainKey, u64> = self.log.keys().into_iter().map(|k| (k, 0)).collect();
         heads.extend(named);
-        for (key, seq) in heads.into_iter().filter(|(k, _)| !kept.contains_key(k)) {
+        for (key, seq) in heads.into_iter().filter(|(k, _)| !kept(k)) {
             let from = if self.linked_seq(&key) < seq {
                 base.at.frame
             } else if seq < self.log.floor(&key) {

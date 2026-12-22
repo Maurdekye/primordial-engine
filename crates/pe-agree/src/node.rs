@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use bytes::Bytes;
 use pe_log::{ChainKey, ChainLog, Inserted, Rejected};
-use pe_seams::agree::{AgreeEvent, AgreeStats, Agreement, Cut, CutRef, Outgoing, SubmitError};
+use pe_seams::agree::{AgreeEvent, AgreeStats, Agreement, Cut, CutRef, Outgoing, Rebased, SubmitError};
 use pe_seams::tie_rank;
 use pe_seams::{
     ChainId, Class, EntryRef, EntrySource, Fault, FaultKind, Frame, FrameClock, Hash, Hasher, HostTime, Lane, LineId,
@@ -33,6 +33,7 @@ use crate::mutants::Mutation;
 
 /// What the log on disk is kept for, and what goes when its drive is nearly full (M3 A8 1f).
 pub(crate) mod log_keep;
+use log_keep::{Moved, PastHead};
 
 /// The NoSignatureCheck mutation's verifier.
 struct AcceptAll;
@@ -796,6 +797,11 @@ pub struct Node {
     unasked: BTreeSet<ChainId>,
     /// Rebases so far: `present_rev` rises with each.
     rebases: u64,
+    /// (M3 A8, 1c-4) How many left every chain linked, and why the others didn't.
+    rebased: Rebased,
+    /// Tests: every re-base takes the whole way.
+    #[cfg(test)]
+    pub(crate) whole_rebases: bool,
     /// (M2 F6, ticket site 1) Raised whenever the present set (`cfg.members`, from the fold) changes.
     present_changes: u64,
     /// (M2 F6, the keep rule, site 2) Keys whose entries this member takes and links: the genesis members, the
@@ -1482,16 +1488,25 @@ impl Node {
     }
 
     fn rebase_onto(&mut self, base: JoinBase, live: bool) {
-        let ahead = !self.awaiting && (live || base.frame >= self.kept_from);
+        let last = self.base.unwrap_or(Frame(0));
+        let ahead = !self.awaiting && (live || base.frame >= self.kept_from.max(last));
         let line = self.cfg.line;
         let mut heads: Vec<pe_seams::ChainHead> = base.heads.clone();
         heads.sort_by_key(|h| h.chain);
         let cut = Cut { at: CutRef { line, height: 0, frame: base.frame }, heads };
+        if !self.awaiting {
+            match self.rebase_in_place(&base, &cut, ahead) {
+                Ok(()) => return,
+                Err(Moved::Fork) => self.rebased.fork += 1,
+                Err(Moved::Unread) => self.rebased.unread += 1,
+                Err(Moved::Stamps) => self.rebased.stamps += 1,
+            }
+        }
         let on_disk = self.links_on_disk(&cut);
         self.write_out(base.frame);
-        self.note_holes(&cut, &on_disk);
+        self.note_holes(&cut, |k| on_disk.contains_key(k));
         self.keep_through(base.frame);
-        if ahead {
+        if ahead || (!self.awaiting && base.frame >= self.kept_from) {
             self.prune_below(&cut);
         }
         let mut members: Vec<MemberKey> = base.table.iter().map(|(k, _)| *k).collect();
@@ -1673,6 +1688,95 @@ impl Node {
         }
     }
 
+    /// (M3 A8, 1c-4) A re-base where every chain held here goes through the base's head on it, whole from there on, or stops
+    /// short of it: nothing that is linked changes, so it all stays linked, served and in memory, and leaves by the trim as
+    /// ever. (The whole re-base writes out, forgets and links again everything memory holds, in one call: 0.14 s with 3
+    /// members, 0.55 s with 8 [V].) What moves is the base: the starting table and heads, the fold, h, this member's
+    /// signature pairs, and what is told of as below it. Also for a base further back, a history fetch's, which a re-run is
+    /// fed from. Changes nothing and says why if some chain's path would move.
+    fn rebase_in_place(&mut self, base: &JoinBase, cut: &Cut, ahead: bool) -> Result<(), Moved> {
+        #[cfg(test)]
+        if self.whole_rebases {
+            return Err(Moved::Fork);
+        }
+        let named = cut.heads.iter().map(|h| (ChainKey { author: h.author, chain: h.chain }, h.seq));
+        let mut seqs: BTreeMap<ChainKey, u64> = self.log.keys().into_iter().map(|k| (k, 0)).collect();
+        seqs.extend(named);
+        let (mut frames, mut lacked, mut pruned, mut short) =
+            (BTreeMap::new(), Vec::new(), Vec::new(), BTreeSet::new());
+        for key in seqs.keys() {
+            match self.past_head(cut, key, &mut frames)? {
+                PastHead::On { lacked: at, read } => {
+                    lacked.extend(at.map(|at| (*key, at)));
+                    pruned.extend(read.map(|(seq, at)| (*key, seq, at)));
+                }
+                PastHead::Short => {
+                    short.insert(*key);
+                }
+            }
+        }
+        self.note_holes(cut, |k| !short.contains(k));
+        self.keep_through(base.frame);
+        for (key, seq, at) in pruned {
+            // So that no more of it reads as stamped below the base than is ([`EntrySource::entries_past`]).
+            self.log.note_pruned(&key, seq, at);
+        }
+        // The fold starts again at the base, so nothing late from below it takes effect in a world that lacks it (the
+        // game fetches the history first), with the membership entries from the base up in it again.
+        let table: BTreeMap<MemberKey, u32> = base.table.iter().copied().filter(|(_, r)| *r != 0).collect();
+        let mut judged = self.fold.table_at(base.frame) == table;
+        let last = self.fold.base();
+        self.kept.extend(base.table.iter().map(|(k, _)| *k));
+        self.fold = pe_seams::Membership::at(base.frame, base.table.iter().copied());
+        for e in self.gov_at.range(base.frame..).flat_map(|(_, es)| es) {
+            self.fold.insert(e);
+        }
+        // Between a base further back and the last one, frames were judged by the last one's table.
+        judged &= self.fold.ops().next().is_none_or(|(place, _)| place.0 >= last);
+        self.cfg.genesis = cut.clone();
+        self.final_heads = cut.clone();
+        self.base = Some(base.frame);
+        self.log_keep.rerun = Some(base.frame);
+        self.horizon_high.set(None);
+        self.sigs.restart_pairs_of(self.me, base.frame);
+        self.rebases += 1;
+        self.rebased.in_place += 1;
+        if !ahead {
+            self.changed_from = Some(self.changed_from.map_or(base.frame, |c| c.min(base.frame)));
+        }
+        // What is linked past the heads and stamped below the base: the world lacks it, and linking passes it no more.
+        self.below_base.clear();
+        for (key, at) in lacked {
+            self.below_base.insert(key, at);
+            self.events.push(AgreeEvent::BelowBase { at, author: key.author, chain: key.chain });
+            self.changed_from = Some(self.changed_from.map_or(at, |c| c.min(at)));
+        }
+        let past = |e: &SignedEntry| e.entry.seq > seqs.get(&ChainKey::of(e)).copied().unwrap_or(0);
+        let members = self.gov_at.range(..base.frame).find(|(_, es)| es.iter().any(past)).map(|(f, _)| *f);
+        if let Some(f) = members.filter(|_| ahead) {
+            self.members_from = Some(self.members_from.map_or(f, |c| c.min(f)));
+        }
+        if !judged {
+            self.rejudge_above(Frame(base.frame.0.saturating_sub(1)));
+        }
+        // While chains still relink from an earlier re-base, the present set stays as it was before that one.
+        if self.relinking.is_none() {
+            let before = self.cfg.members.clone();
+            self.end_relink(before);
+        }
+        for key in short {
+            let head = cut.heads.iter().find(|h| h.chain == key.chain && h.author == key.author);
+            if let Some((h, e)) = head.and_then(|h| self.log.get(&key, &h.entry).map(|e| (h, e))) {
+                let at = e.entry.stamp;
+                let high = self.pred_high.get(&key).map_or(at, |x| at.max(*x));
+                self.pred_high.insert(key, high);
+                self.path_high.entry(key).or_default().insert(h.seq, (h.entry, high));
+            }
+            self.repredict(key);
+        }
+        Ok(())
+    }
+
     /// (M3 A8, 1c-4) Links every chain on through all it holds, and judges every frame a fold change left, in this call.
     fn link_whole(&mut self) {
         while !self.relink_more.is_empty() || self.rejudge_from.is_some() {
@@ -1818,6 +1922,9 @@ impl Node {
             below_base: BTreeMap::new(),
             unasked: BTreeSet::new(),
             rebases: 0,
+            rebased: Rebased::default(),
+            #[cfg(test)]
+            whole_rebases: false,
             present_changes: 0,
             kept: cfg.members.iter().copied().collect(),
             kicked_reported: BTreeMap::new(),
@@ -2685,6 +2792,14 @@ impl Node {
             }
         }
         Ok(())
+    }
+
+    /// The entry chain `key` links through ([`Node::linked_seq`]).
+    fn linked_head(&self, key: &ChainKey) -> Option<EntryRef> {
+        if let Some((_, id)) = self.pred_head.get(key) {
+            return Some(*id);
+        }
+        self.final_heads.heads.iter().find(|h| h.chain == key.chain && h.author == key.author).map(|h| h.entry)
     }
 
     /// The seq this member's chain `key` links through, from the final cut's head on: the tip of the prefix
@@ -5086,7 +5201,7 @@ impl Node {
     /// (The trim; the coordinator's ruling on log-trim section 4) Whether a fork at chain `key`'s `seq` is past the
     /// refork cut-off: at or below the chain's floor (pruned), or its linked entry stamped below the later of (present
     /// less [`REFORK_WINDOW_S`]) and this member's kept frame. Two members' cut-offs differ by their presents, and for
-    /// a joiner (its kept frame is its base; a world taken moves no kept frame, as agreement isn't re-based at a take);
+    /// one that started from a world, joining or by a take (nothing below its base reforks);
     /// a copy on the boundary may split them, and the ladder cures it. (`keep_bytes` moves no kept frame since F6: nothing adds to `final_bytes`.)
     fn past_refork_cutoff(&self, key: &ChainKey, seq: u64) -> bool {
         if seq <= self.log.floor(key) {
@@ -5094,6 +5209,8 @@ impl Node {
         }
         let window = (REFORK_WINDOW_S * self.rate_hz as f64).ceil() as u64;
         let cutoff = self.present.map_or(Frame(0), |p| Frame(p.0.saturating_sub(window))).max(self.kept_from);
+        // (M3 A8, 1c-4; @engine-architect) What lies below the base is the world's, whatever memory still holds.
+        let cutoff = cutoff.max(self.base.unwrap_or(Frame(0)));
         match self.linked_at(key, seq) {
             Some((_, stamp)) => stamp < cutoff,
             // At or below the linked head but not held (a joiner's history below its base): nothing to refork against.
@@ -6894,6 +7011,7 @@ impl Agreement for Node {
             below_floor: self.below_floor,
             range_capped: self.range_capped,
             range_jobs: self.range_jobs.values().map(|q| q.len()).sum(),
+            rebased: self.rebased,
             index_entries: self.by_ref.len()
                 + self.arrived.len()
                 + self.by_seq.values().map(|m| m.len()).sum::<usize>(),

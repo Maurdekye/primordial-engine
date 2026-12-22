@@ -513,6 +513,20 @@ pub struct LatenessReport {
     pub seq: u64,
 }
 
+/// (S3 v1.34; M3 A8, 1c-4; a diagnostic) The re-bases after the first, onto a world taken or a history fetched: those
+/// that left every chain linked as it was, and those that forgot everything in memory and linked it again, by why. That call takes 0.14 s
+/// with 3 members and 0.55 s with 8, so it has to stay rare.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Rebased {
+    pub in_place: u64,
+    /// The base's head is on another branch of a fork.
+    pub fork: u64,
+    /// The chain has a hole past the head, or the head has left memory and the log on disk doesn't show it on the path.
+    pub unread: u64,
+    /// Linked short of the head, yet with entries stamped at or above the base.
+    pub stamps: u64,
+}
+
 /// What the driver reads for statistics and the harness's queries (DESIGN.md 10, S3.6).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AgreeStats {
@@ -576,6 +590,8 @@ pub struct AgreeStats {
     pub log_bytes: usize,
     /// The per-entry indexes beside the chain log, summed: by id, by seq and by arrival time.
     pub index_entries: usize,
+    /// (S3 v1.34) The re-bases after the first, by how much they had to link again.
+    pub rebased: Rebased,
     /// (The trim) Entries dropped at intake at or below their chain's floor (a copy or a fork of what was pruned).
     pub below_floor: u64,
     /// (The trim) Ticks that ended with a range job still reading the spill (the per-tick spill budget stopped it).

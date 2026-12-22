@@ -159,13 +159,25 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     onto a world with the other, and which then goes back below the fork. Its own branch is still in its memory and on
     its disk there, and it links that one again.
     (Rows in `node_tests/own_chain.rs`.)
-  - **A re-base ahead** (M3 A8, 1c-4), at or above `kept_from`, or anywhere if the caller says that the world is live
-    (`rebase_live`): a world taken went live. Everything above the base is in memory or on disk, so it all links in that one
-    call, whatever the tick's budget, and only frames whose entries differ from what was served are reported as changed: the
-    replica stepped the rest already. Below what memory served, that is what links now and never did before. What the base
-    covers leaves memory as the trim would let it go, since the prediction the trim goes by starts again at the base. A membership entry stamped below the base that the
-    base's world lacks is reported as a change of who is a member, though it was known before: the fold starts again at the
-    base and takes nothing in from below it. (Rows in `node_tests/base_ahead.rs`.)
+  - **A re-base in place** (M3 A8, 1c-4; S3 v1.34; `Node::rebase_in_place`). Where every chain held here goes through the
+    base's head on it, and is whole from there on, nothing that is linked changes: all of it stays linked, served and in
+    memory, and leaves by the trim as ever. What moves is the base: the starting table and heads, the fold (which starts
+    again at the base and takes nothing in from below it), h, this member's signature pairs, and the refork cut-off.
+    - The head is found on the path in memory, or, once it has left memory, by the first entry past it, read from disk: it
+      names the head as its predecessor. That entry can itself be stamped below the base: a returning member's work leaves
+      memory at once, its stamps being old [@world-chunks].
+    - What is linked past a head and stamped below the base is told of (`BelowBase`), since linking passes it no more.
+    - A chain linked short of its head goes on from the head, and counts as whole on disk only from the base.
+    - Any other case goes the whole way as above: a fork at the head, a hole past it, a head the disk doesn't show, or
+      entries stamped at or above the base on a chain short of its head. That forgets and links again all that memory holds,
+      in one call: 0.14 s with 3 members, 0.55 s with 8, against 0.03 ms in place [V]. `AgreeStats::rebased` counts both ways, and why.
+  - **A re-base ahead** (M3 A8, 1c-4), at or above `kept_from` and the last base, or anywhere if the caller says that the
+    world is live (`rebase_live`): a world taken went live. The replica stepped all of it already, so only frames whose
+    entries differ from what was served are reported as changed. On the whole way everything above the base links in that
+    one call, whatever the tick's budget; below what memory served, what counts as changed is what links now and never did
+    before; and what the base covers leaves memory as the trim would let it go. A membership entry stamped below the base
+    that the base's world lacks is reported as a change of who is a member, though it was known before. (Rows in
+    `node_tests/base_ahead.rs`.)
   - **Readers below the floor.** A range ask (`FetchRange`) is answered as before, from disk, by a range job: the
     spill's frames read upward from the checkpoint's stamp, skipping to the lowest stamp the first missing seq can
     carry, merged with what memory held when the ask came (so an entry pruned meanwhile is still answered), one entry
@@ -210,10 +222,9 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     new, raised and forwarded again, a storm across honest members that never ended at a silent chain's head
     (@neon-reviewer's High on the landed trim: 2,631 equivocations in 10 s at n = 3 [V]). `NodeConfig::validate` refuses
     `keep_s` below the window plus 5 s. It caps how deep a cheater can force everyone to re-run; main had no cap.
-    Two members' cut-offs differ by their presents, and for a joiner (its kept frame is its base) until the window
-    has passed since; a copy on such a boundary may split them, and the ladder cures it. That boundary is a stated
-    case, not a row. (A member that takes a world is such a case too since M3 A8, 1c-4: its kept frame moves up to
-    the world's.)
+    Two members' cut-offs differ by their presents, and for a joiner, or a member that took a world (M3 A8, 1c-4), until
+    the window has passed since: nothing below its base reforks. A copy on such a boundary may split them, and the ladder
+    cures it. That boundary is a stated case, not a row.
   - **`keep_bytes` does nothing today.** Under F6 nothing adds to `final_bytes`, so the byte cap never trims and no
     member's kept frame moves by it; nobody should count on it until it is rebuilt.
   - **What the trim doesn't bound:** entries never served are never pruned (back-stamped ones, a non-member's, and a

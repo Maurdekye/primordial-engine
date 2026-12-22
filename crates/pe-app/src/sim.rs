@@ -3122,13 +3122,26 @@ impl Sim {
     /// come later and be told of to nobody: the replica can't take it in, and no history would be fetched for it.
     fn rebase_taken(&mut self, taken: TakenBase, now: HostTime) {
         let TakenBase { frame, table, heads, nonces } = taken;
-        let started = Instant::now();
+        let (started, before) = (Instant::now(), self.agree.stats().rebased);
         if let Err(e) = self.agree.rebase_live(frame, &table, &heads) {
             crate::out!("history: agreement couldn't start again from the world taken ({e:?})");
             return;
         }
+        let took = phases::since(started);
         self.stats.take_rebases += 1;
-        self.stats.take_rebase_max_ns = self.stats.take_rebase_max_ns.max(phases::since(started));
+        self.stats.take_rebase_max_ns = self.stats.take_rebase_max_ns.max(took);
+        let after = self.agree.stats().rebased;
+        if after.in_place == before.in_place {
+            // (@design-reviewer) The slow way: how often it is taken, and why.
+            crate::out!(
+                "history: agreement linked everything again from the world taken, in {:.1} ms (so far: a fork {}, a head \n                 not on disk {}, stamps past the base {}; left as it was {})",
+                took as f64 / 1e6,
+                after.fork,
+                after.unread,
+                after.stamps,
+                after.in_place
+            );
+        }
         self.chain_nonces.extend(nonces);
         // What waited for a fetch is in the world taken, or the re-base tells of it again.
         self.below = None;
@@ -3450,8 +3463,8 @@ impl Sim {
         let rate = u64::from(self.clock.rate_hz());
         let grid = self.cut_every;
         // (M3 A8, 1c-4; @engine-architect) Nor below what agreement still has in memory: it starts again at the image's
-        // frame, and links from there on what it holds.
-        let lowest = self.agree.kept_from();
+        // frame, and links from there on what it holds. Nor below the frame it started from last (@world-chunks).
+        let lowest = self.agree.kept_from().max(self.agree_base);
         let lowest = Some(at_least.map_or(lowest, |f| f.max(lowest)));
         let bound = match take_for {
             TakeFor::Desync => self.take_bound(lowest),
@@ -3674,7 +3687,7 @@ impl Sim {
             return;
         }
         let from: Vec<MemberKey> = present.into_iter().filter(|k| Some(*k) != me).collect();
-        let at_least = Frame(lost.0.saturating_add(1)).max(self.agree.kept_from());
+        let at_least = Frame(lost.0.saturating_add(1)).max(self.agree.kept_from()).max(self.agree_base);
         // Until the settled frame passes the image's lowest frame (just after a return, h still climbs through the
         // backlog), no image can be asked; and for up to LOST_ASK_WAIT none is asked until h is within LOST_ASK_TRAIL
         // of the present, below which no donor serves one. Waiting costs no try.
