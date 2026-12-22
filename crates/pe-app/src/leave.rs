@@ -12,8 +12,10 @@
 //!   ends the wait at once: Ctrl-C on the console ends the process, wherever the quit is.
 //! - **"leaving…" on the console only**, in both modes, for M1.
 //! - **The messages are in player words**, and say what happens to the world. M1 keeps no world past a quit (saves are
-//!   M5), so a stranded member loses nothing a normal quit doesn't. The remaining member is told at once when the
+//!   M5). The remaining member is told at once when the
 //!   link drops with the leaver's signed `Leave` in hand, and a silent drop says the other may come back.
+//! - **The world plays on for whoever stays, at any player count** (M2 F6: nothing waits for a vote, and a `Leave`
+//!   needs nobody's confirmation). So no line here tells anyone to leave it or says changes stop being shared.
 
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -158,80 +160,12 @@ pub(crate) fn capitalized(s: String) -> String {
     c.next().map_or(String::new(), |f| f.to_uppercase().chain(c).collect())
 }
 
-/// Whether confirmation goes on at `n` members while `out` of them can't be heard for good (their links lost, or
-/// dropped with their `Leave` in hand): the rest still make the quorum (pe-seams's [`quorum`](pe_seams::agree::quorum):
-/// 2 of 2 or 3, 3 of 4, 4 of 5 or 6, 5 of 7). So never at n = 2, and at 3 to 5 players with one out, at 6 or 7 with up
-/// to two. Nobody is removed for silence (the user, 11-29), so the members out still count in `n`. Each machine
-/// judges it from its own links; a member whose link merely dropped may still come back, so it isn't out.
-pub fn goes_on(n: usize, out: usize) -> bool {
-    n.saturating_sub(out) >= pe_seams::agree::quorum(n)
-}
-
-/// What the rest of a session can do while some members can't be heard (sim-rules 1.10, @engine-architect).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Rest {
-    /// They still make the quorum: they play on, and confirm.
-    On,
-    /// They would without the members out, but not while these members' links are dropped or quiet: `need` of them
-    /// must be back first (each has 2 min to come back, [`dropped`]).
-    Waiting { need: usize, dropped: Vec<MemberKey> },
-    /// Nothing more becomes final ([`goes_on`] fails): always at n = 2.
-    Ends,
-}
-
-/// [`Rest`] at `n` members, `out` of them unheard for good (lost or stranded) and `dropped` unheard for now (a link
-/// that dropped or went quiet and may still come back, [`dropped`]): only the members out decide whether it ends,
-/// but the rest don't play on while too many are dropped too (@engine-architect's refinement).
-pub fn rest(n: usize, out: usize, dropped: &[MemberKey]) -> Rest {
-    if !goes_on(n, out) {
-        return Rest::Ends;
-    }
-    let heard = n.saturating_sub(out + dropped.len());
-    match pe_seams::agree::quorum(n).checked_sub(heard) {
-        Some(need) if need > 0 => Rest::Waiting { need, dropped: dropped.to_vec() },
-        _ => Rest::On,
-    }
-}
-
-/// Who must be back for [`Rest::Waiting`]: "player a is", "player a and player b are" or "1 of player a and player b
-/// is".
-fn back_first(need: usize, dropped: &[MemberKey]) -> String {
-    let who = players(dropped);
-    match (need < dropped.len(), need == 1) {
-        (false, true) => format!("{who} is"),
-        (false, false) => format!("{who} are"),
-        (true, one) => format!("{need} of {who} {}", if one { "is" } else { "are" }),
-    }
-}
-
-/// The remaining member, when `m`'s link drops while `m` is still in its epoch and its signed `Leave` is in hand, and
-/// the rest can't confirm the `Leave` without it ([`Rest::Ends`]: always at n = 2). Where they can, [`left`] says so
-/// instead.
-pub fn stranded(m: MemberKey) -> String {
-    capitalized(format!(
-        "{} left before the session could confirm it. You can keep playing, but changes from now on won't be shared, \
-         and this world ends when you quit.",
-        player(m)
-    ))
-}
-
-/// How long a dropped member's link may stay dark and still come back (transport.md 6.5): `T_idle` on the same
-/// connection, then pe-net's redial for `T_redial`.
-pub fn rejoin_window() -> Duration {
-    pe_net::core::T_IDLE_M1 + pe_net::core::RedialParams::default().window
-}
-
-/// [`rejoin_window`] as the console and the menu say it: whole minutes from 2 min, else seconds.
-pub fn window_text() -> String {
-    let s = rejoin_window().as_secs();
-    if s >= 120 { format!("{} min", s / 60) } else { format!("{s} s") }
-}
-
 /// The remaining member, when `m`'s link goes quiet (pe-net's `LinkDegraded`, nothing heard for `T_degraded`) or
 /// closes (`T_idle`) while `m` is in its epoch with no `Leave` in hand: the link resumes on the same connection within
-/// `T_idle`, or on a redialled one within `T_redial` (transport.md 6.5; @coordinator-opus).
+/// `T_idle`, or on a redialled one whenever the path is back (transport.md 6.5), while `m` is a member. It promises no
+/// return: a machine that was switched off looks the same from here (@shader-lang).
 pub fn dropped(m: MemberKey) -> String {
-    format!("{}'s connection dropped. If they're back within {}, play goes on.", capitalized(player(m)), window_text())
+    format!("{}'s connection dropped. Play goes on, and this game keeps trying to reconnect.", capitalized(player(m)))
 }
 
 /// The member's link is back after [`dropped`].
@@ -239,43 +173,30 @@ pub fn back(m: MemberKey) -> String {
     format!("{}'s connection is back.", capitalized(player(m)))
 }
 
-/// The remaining member, when pe-net lost `m`'s link for good (`Lost`: a close, or a redial that ran out) with no
+/// The remaining member, when pe-net lost `m`'s link for good (`Lost`: a close, or a refused redial) with no
 /// `Leave` from it in hand. `m` stays a member (nobody is removed for silence). It is back if its redial still reaches
-/// this machine (`Sim::link_up`), but a member whose process restarted can't rechain yet (agreement.md 8). Said only
+/// this machine (`Sim::link_up`). Said only
 /// once `m` is unheard on every path too (`Sim::tell_drops`). It doesn't hold a join: since M2 F6 the present set is
 /// the fold's table with every held membership entry applied (pe-agree's `refresh_present`), with no settled frame
 /// awaited, and a join ends once the joiner is in it (crate::join, step 6); v0.1.3's join guard went with the switch.
-/// `rest` ([`rest`]): where the rest still make the
-/// quorum they play on (3 to 5 players with one out, 6 or 7 with up to two), once enough dropped members are back if
-/// some are. Otherwise, as always at n = 2, nothing more becomes final: either member starts a session of its own and
-/// the other joins it by address, since no member is the session's host (the user, 11-30). `started` names this
-/// machine's button: New session where it started the session, Leave this domain where it joined.
-pub fn gone(m: MemberKey, started: bool, rest: &Rest) -> String {
-    let who = capitalized(player(m));
-    let play_on = match rest {
-        Rest::On => "The rest of you play on".to_string(),
-        Rest::Waiting { need, dropped } => format!("The rest of you play on once {} back", back_first(*need, dropped)),
-        Rest::Ends => {
-            let press = if started { "New session" } else { crate::menu::LEAVE_DOMAIN };
-            return format!(
-                "{who}'s connection closed, and this session can't go on: press {press}, and they can join you by \
-                 address."
-            );
-        }
-    };
-    format!("{who}'s connection closed. {play_on}.")
+/// Everyone who stays plays on, at any player count. A game that closed comes back by joining again, in its old one's
+/// place (`Return`, M3 A8 1i). This machine can't tell a closed game from a lost path, so the line says "if"
+/// (@coordinator-opus's ruling on M3 A8, 1h).
+pub fn gone(m: MemberKey) -> String {
+    format!(
+        "{}'s connection closed. You can keep playing. If their game closed, they can join again.",
+        capitalized(player(m))
+    )
 }
 
 /// What the menu shows about a member's link (app.md 4.1): the last of [`dropped`] or [`gone`], until the link is back.
 /// The panel's lines are its own short ones: a panel row cuts text past about 35 characters (pe-render's menu, 480 px
-/// at 30 px text; @xr-eng's Medium), so the console's long lines would lose their instruction.
+/// at 30 px text; @xr-eng's Medium), so the console's long lines would lose their end.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LinkNote {
     pub lines: Vec<String>,
     /// A link closed for good: the note stays up (a dropped link's note doesn't replace it, another closed one does).
     pub gone: bool,
-    /// The session can't go on ([`goes_on`]): New session comes first on the menu, and the status lines go.
-    pub ends: bool,
 }
 
 /// The most characters a menu note line may have: a panel row is 480 px less its margins, about 430 px of 30 px text.
@@ -285,48 +206,26 @@ impl LinkNote {
     /// [`dropped`]'s note.
     pub fn dropped(m: MemberKey) -> LinkNote {
         LinkNote {
-            lines: vec![
-                format!("{}'s link dropped", capitalized(player(m))),
-                format!("Back within {}: play goes on", window_text()),
-            ],
+            lines: vec![format!("{}'s link dropped", capitalized(player(m))), "Still trying to reconnect".to_string()],
             gone: false,
-            ends: false,
         }
     }
 
-    /// [`gone`]'s note.
-    pub fn gone(m: MemberKey, started: bool, rest: &Rest) -> LinkNote {
-        let closed = format!("{}'s link closed", capitalized(player(m)));
-        let lines = match rest {
-            Rest::On => Some(vec![closed.clone(), "The rest of you play on".to_string()]),
-            Rest::Waiting { need, dropped } => {
-                let wait = match (dropped.as_slice(), need) {
-                    ([one], _) => format!("Waiting for {}", player(*one)),
-                    (_, 1) => "Waiting for 1 dropped player".to_string(),
-                    (_, n) => format!("Waiting for {n} dropped players"),
-                };
-                Some(vec![closed.clone(), wait, "Then the rest of you play on".to_string()])
-            }
-            Rest::Ends => None,
-        };
-        if let Some(lines) = lines {
-            return LinkNote { lines, gone: true, ends: false };
-        }
-        let press = if started { "press New session," } else { "press Leave this domain," };
+    /// [`gone`]'s note. Each line stands alone: the Sessions page joins them with " · ".
+    pub fn gone(m: MemberKey) -> LinkNote {
         let lines = vec![
-            closed,
-            "This session can't go on:".to_string(),
-            press.to_string(),
-            "and they can join you by address".to_string(),
+            format!("{}'s link closed", capitalized(player(m))),
+            "You can keep playing".to_string(),
+            "A closed game can't rejoin yet".to_string(),
         ];
-        LinkNote { lines, gone: true, ends: true }
+        LinkNote { lines, gone: true }
     }
 }
 
 /// The simulation thread sets it, the menu reads it.
 pub type LinkNotes = std::sync::Arc<std::sync::Mutex<Option<LinkNote>>>;
 
-/// The remaining member, when `m`'s link drops after its leave was confirmed.
+/// The remaining member, when `m` left: its `Leave` is in hand, folded yet or not.
 pub fn left(m: MemberKey) -> String {
     capitalized(format!("{} left the session.", player(m)))
 }
@@ -337,38 +236,21 @@ fn players(others: &[MemberKey]) -> String {
     if names.is_empty() { "the other players".to_string() } else { names.join(" and ") }
 }
 
-/// The leaver, when its bound passed before every remaining member in `others` confirmed its leave. `rest` is the
-/// leaver's own view, with itself out ([`rest`]): at 3 players or more the others confirm it without the leaver and go
-/// on, once enough dropped members are back if some are; at 2 the one left can't.
-pub fn left_unconfirmed(others: &[MemberKey], rest: &Rest) -> String {
-    let who = players(others);
-    match rest {
-        Rest::On => {
-            return format!(
-                "Left before {who} confirmed it. {} go on and confirm it without you.",
-                capitalized(who.clone())
-            );
-        }
-        Rest::Waiting { need, dropped } => {
-            return format!(
-                "Left before {who} confirmed it. {} go on and confirm it without you once {} back.",
-                capitalized(who.clone()),
-                back_first(*need, dropped)
-            );
-        }
-        Rest::Ends => {}
-    }
-    format!(
-        "Left before {who} confirmed it. {} can keep playing, but their changes won't be shared from now on.",
-        capitalized(who.clone())
-    )
+/// The leaver, when its bound passed before every remaining member in `others` was known to have its `Leave`. Nobody
+/// has to confirm it (M2 F6): it takes effect at its stamp on each machine that receives it.
+pub fn left_unconfirmed(others: &[MemberKey]) -> String {
+    let had = match others {
+        [one] => format!("{}'s game had", player(*one)),
+        _ => format!("the games of {} had all", players(others)),
+    };
+    format!("Left before {had} received it. They may see you as disconnected.")
 }
 
 /// The leaver, when its bound passed before agreement ever took its `Leave` (@design-reviewer's Low 1): the others
-/// see only a dropped connection, and may wait for this member to come back.
+/// see only a dropped connection.
 pub fn leave_not_sent(others: &[MemberKey]) -> String {
     let who = players(others);
-    format!("Couldn't send your leave, so {who} will see your connection drop and may wait for you to come back.")
+    format!("Couldn't send your leave, so {who} will see your connection drop.")
 }
 
 #[cfg(test)]
@@ -424,84 +306,47 @@ mod tests {
         assert_eq!(v.get(), Some(ms((7 * 800 + 1_600) / 8)), "weighted 1/8");
     }
 
-    /// Whether the rest go on (sim-rules 1.10, @engine-architect): never at n = 2; at 3 to 5 with one player out, at
-    /// 6 or 7 with up to two; nobody is removed, so the quorum is of all n.
-    #[test]
-    fn the_rest_go_on_while_they_still_make_the_quorum() {
-        let on = |n: usize| (0..=3).filter(|&out| goes_on(n, out)).max();
-        assert_eq!(on(2), Some(0), "at 2 players, one out ends confirmation");
-        for n in 3..=5 {
-            assert_eq!(on(n), Some(1), "{n} players");
-        }
-        for n in 6..=7 {
-            assert_eq!(on(n), Some(2), "{n} players");
-        }
-        // Lost and dropped apart (@engine-architect): only the members out (lost or stranded) end it; members whose
-        // link dropped or went quiet make the rest wait for them instead of promising play.
-        let (d, q) = (MemberKey([0xd0; 32]), MemberKey([0x90; 32]));
-        assert_eq!(rest(2, 1, &[]), Rest::Ends);
-        assert_eq!(rest(3, 1, &[]), Rest::On, "3 players, one lost");
-        assert_eq!(rest(3, 2, &[]), Rest::Ends, "3 players, two lost");
-        assert_eq!(rest(3, 1, &[d]), Rest::Waiting { need: 1, dropped: vec![d] }, "one lost, one dropped");
-        assert_eq!(rest(3, 1, &[q]), Rest::Waiting { need: 1, dropped: vec![q] }, "one lost, one quiet");
-        assert_eq!(rest(3, 2, &[d]), Rest::Ends, "two lost end it whatever else drops");
-        assert_eq!(rest(4, 1, &[]), Rest::On);
-        assert_eq!(rest(5, 1, &[d, q]), Rest::Waiting { need: 2, dropped: vec![d, q] }, "both must be back");
-        assert_eq!(rest(6, 1, &[d]), Rest::On, "6 players carry one lost and one dropped");
-        assert_eq!(rest(6, 1, &[d, q]), Rest::Waiting { need: 1, dropped: vec![d, q] }, "one of them back is enough");
-        assert_eq!(rest(7, 2, &[]), Rest::On);
-        assert_eq!(rest(7, 3, &[]), Rest::Ends);
-    }
-
     #[test]
     fn the_messages_name_the_player() {
         let m = MemberKey([0xab; 32]);
-        assert!(stranded(m).starts_with("Player abababab left before the session could confirm it."));
-        assert_eq!(dropped(m), "Player abababab's connection dropped. If they're back within 2 min, play goes on.");
-        assert_eq!(window_text(), "2 min", "T_idle 30 s and T_redial 90 s: 120 s");
+        assert_eq!(
+            dropped(m),
+            "Player abababab's connection dropped. Play goes on, and this game keeps trying to reconnect."
+        );
         assert_eq!(back(m), "Player abababab's connection is back.");
         let (a, b) = (MemberKey([0x0a; 32]), MemberKey([0x0b; 32]));
-        let waiting = Rest::Waiting { need: 1, dropped: vec![b] };
-        let waiting2 = Rest::Waiting { need: 1, dropped: vec![a, b] };
-        assert!(
-            gone(m, true, &Rest::Ends).ends_with("can't go on: press New session, and they can join you by address.")
+        assert_eq!(
+            gone(m),
+            "Player abababab's connection closed. You can keep playing. If their game closed, they can join again."
         );
-        assert!(
-            gone(m, false, &Rest::Ends)
-                .ends_with("can't go on: press Leave this domain, and they can join you by address.")
+        // The menu's note says the same in short lines, each fitting a panel row (@xr-eng's Medium).
+        assert_eq!(
+            LinkNote::gone(m).lines.join(" · "),
+            "Player abababab's link closed · You can keep playing · A closed game can't rejoin yet"
         );
-        assert_eq!(gone(m, true, &Rest::On), "Player abababab's connection closed. The rest of you play on.");
-        assert_eq!(gone(m, true, &Rest::On), gone(m, false, &Rest::On), "no button to press: the rest play on");
-        assert!(gone(m, true, &waiting).ends_with("The rest of you play on once player 0b0b0b0b is back."));
-        assert!(gone(m, true, &waiting2).ends_with("play on once 1 of player 0a0a0a0a and player 0b0b0b0b is back."));
-        // No member is the session's host, and invites are gone (the user, 11-30; join by address only).
-        for rest in [Rest::Ends, Rest::On, waiting.clone()] {
-            for line in [gone(m, true, &rest), gone(m, false, &rest)] {
-                assert!(!line.contains("invite") && !line.contains("host"), "{line}");
-            }
-        }
-        // Every menu note line fits a panel row (@xr-eng's Medium). Only the note of a session that can't go on puts
-        // New session first; a closed link's note stays up all the same.
-        let mut notes = vec![LinkNote::dropped(m)];
-        for rest in [Rest::Ends, Rest::On, waiting.clone(), waiting2.clone()] {
-            notes.extend([LinkNote::gone(m, true, &rest), LinkNote::gone(m, false, &rest)]);
-            assert_eq!(LinkNote::gone(m, true, &rest).ends, rest == Rest::Ends, "{rest:?}");
-            assert!(LinkNote::gone(m, true, &rest).gone);
-        }
-        for n in &notes {
+        assert!(LinkNote::gone(m).gone && !LinkNote::dropped(m).gone);
+        for n in [LinkNote::dropped(m), LinkNote::gone(m)] {
             assert!(n.lines.iter().all(|l| l.chars().count() <= NOTE_LINE_MAX), "{:?}", n.lines);
         }
-        assert_eq!(LinkNote::gone(m, true, &waiting).lines[1], "Waiting for player 0b0b0b0b");
-        assert_eq!(LinkNote::gone(m, true, &waiting2).lines[1], "Waiting for 1 dropped player");
         assert_eq!(left(m), "Player abababab left the session.");
-        let alone = left_unconfirmed(&[m], &Rest::Ends);
-        assert!(alone.starts_with("Left before player abababab confirmed it. Player abababab can"));
         assert_eq!(
-            left_unconfirmed(&[a, b], &Rest::On),
-            "Left before player 0a0a0a0a and player 0b0b0b0b confirmed it. Player 0a0a0a0a and player 0b0b0b0b go on \
-             and confirm it without you."
+            left_unconfirmed(&[m]),
+            "Left before player abababab's game had received it. They may see you as disconnected."
         );
-        assert!(left_unconfirmed(&[a, b], &waiting).ends_with("confirm it without you once player 0b0b0b0b is back."));
+        assert_eq!(
+            left_unconfirmed(&[a, b]),
+            "Left before the games of player 0a0a0a0a and player 0b0b0b0b had all received it. They may see you as \
+             disconnected."
+        );
+        // The world plays on for whoever stays, so no line sends a player off to another session, names a host or an
+        // invite, or tells them to remove anyone (players have no Kick; People's "Remove" only uninvites).
+        for line in [gone(m), dropped(m), back(m), left(m), left_unconfirmed(&[m]), leave_not_sent(&[m])] {
+            for stale in
+                ["can't go on", "New session", "Leave this domain", "shared", "confirm", "invite", "host", "emove"]
+            {
+                assert!(!line.contains(stale), "{stale}: {line}");
+            }
+        }
         assert!(leave_not_sent(&[m]).starts_with("Couldn't send your leave, so player abababab will see"));
     }
 }

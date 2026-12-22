@@ -6,7 +6,7 @@ use super::*;
 use pe_seams::{Remove, RemoveReason};
 
 /// Member `i` signs a `Remove` of member `j`'s key for `reason`.
-fn remove(s: &mut Sim, i: usize, j: usize, reason: RemoveReason) -> EntryRef {
+pub(super) fn remove(s: &mut Sim, i: usize, j: usize, reason: RemoveReason) -> EntryRef {
     let present = s.clock.frame_at(HostTime(s.now)).unwrap();
     let payload = Remove { key: s.keys.key(j), reason }.encode();
     let e = s.builders[i].next_unsigned(Class::Protocol, present, payload);

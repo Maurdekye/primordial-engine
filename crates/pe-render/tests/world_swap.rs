@@ -38,6 +38,7 @@ fn ball(id: u128, p: Pos) -> ViewObject {
         appearance: Some(pe_render::scene::DEFAULT_APPEARANCE),
         light: None,
         sound: None,
+        face: None,
         radius: 0.05,
         hand_of: None,
         body_of: None,

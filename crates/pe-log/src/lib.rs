@@ -377,6 +377,14 @@ impl ChainLog {
         (c.checkpoints.range(..=seq).next_back()).or_else(|| c.checkpoints.iter().next()).map(|(_, f)| *f)
     }
 
+    /// (M3 A8, own-log) Pruned entry `seq` of chain `key` is stamped `at`, as read back from disk:
+    /// [`ChainLog::low_stamp`] answers for it exactly from now on.
+    pub fn note_pruned(&mut self, key: &ChainKey, seq: u64, at: Frame) {
+        if let Some(c) = self.chains.get_mut(key).filter(|c| seq <= c.floor) {
+            c.checkpoints.entry(seq).or_insert(at);
+        }
+    }
+
     /// The highest stamp on chain `key` through `head`, along its links (void entries included): walked back from
     /// `head` to the floor, with the pruned entries' highest below it. `None` if a link above the floor isn't held.
     pub fn high_through(&self, key: &ChainKey, head: EntryRef) -> Option<Frame> {

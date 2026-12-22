@@ -399,6 +399,9 @@ impl WorldModel for FaultWorld {
     fn settings(&self) -> PhysicsSettings {
         self.inner.settings()
     }
+    fn physical_players(&self) -> bool {
+        self.inner.physical_players()
+    }
     fn view_objects(&self) -> Vec<ViewObject> {
         self.inner.view_objects()
     }

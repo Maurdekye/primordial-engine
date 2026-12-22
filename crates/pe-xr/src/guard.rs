@@ -6,6 +6,9 @@
 //! - `PE_XR_REAL=1` is set: a deliberate real-runtime run, which needs the coordinator's go each time;
 //! - the application's configuration turns VR on. It is off by default.
 //!
+//! `PE_XR_REAL=0` refuses whatever the configuration says: pe-app looks for a headset unless told not to, and agents'
+//! runs must not (@xr-eng).
+//!
 //! `#[ignore]` on real-runtime tests is a second guard only: `cargo test -- --ignored` runs them anyway.
 
 /// The environment variable that permits a real-runtime run.
@@ -51,6 +54,9 @@ impl Guard {
     }
 
     pub fn check(&self) -> Result<Permit, Refused> {
+        if self.real_env.as_deref() == Some("0") {
+            return Err(Refused { reason: format!("VR is off: {REAL_ENV} is 0") });
+        }
         if self.real_env.as_deref() == Some("1") {
             return Ok(Permit::RealRunEnv);
         }
@@ -74,6 +80,12 @@ mod tests {
         assert!(Guard::CLOSED.check().is_err());
         assert!(Guard { real_env: Some("0".into()), configured_on: false }.check().is_err());
         assert!(Guard { real_env: Some("yes".into()), configured_on: false }.check().is_err());
+    }
+
+    /// An agent's run: 0 keeps VR off though the configuration turns it on.
+    #[test]
+    fn env_zero_refuses_whatever_the_configuration_says() {
+        assert!(Guard { real_env: Some("0".into()), configured_on: true }.check().is_err());
     }
 
     #[test]

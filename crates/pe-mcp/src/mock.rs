@@ -44,6 +44,7 @@ fn obj(n: u8, name: &str, parent: Option<u8>, types: &[&str]) -> ObjectView {
         components: BTreeMap::new(),
         children: vec![],
         scripts_not_running: vec![],
+        driven: vec![],
     }
 }
 
