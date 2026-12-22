@@ -10054,11 +10054,11 @@ pub(crate) mod tests {
 
     impl Damaged {
         /// Whether a running job, if one ran before `call`, was cancelled by it: it stopped neither done, failed,
-        /// missed nor fed past a frame the source dropped, and no job runs after, or another started in its place.
+        /// missed, covered nor fed past a frame the source dropped, and no job runs after, or another started in its place.
         fn cancels<T>(&mut self, call: impl FnOnce(&mut Self) -> T) -> (T, bool) {
             let counts = |d: &Self| {
                 let r = d.inner.reruns();
-                (r.started, r.done + r.failed + r.missed + r.feed_gone)
+                (r.started, r.done + r.failed + r.missed + r.feed_gone + r.jobs_covered)
             };
             let (had, before) = (Replica::rerun_status(&self.inner).job.is_some(), counts(self));
             let out = call(self);
@@ -10825,8 +10825,8 @@ pub(crate) mod tests {
                      failures {}, images imported {} (failed {}); \
                      replica faults {}, roll-backs above reached {}, refresh misses {}, lacked re-reads {} ({} during a \
                      history fetch), entries noted lacked {} ({} during a history fetch); re-runs started {}, done {}, \
-                     missed {}, failed {}, no base {}, feed gone {}, lowered {} (longest {:.1} ms, {} frames), \
-                     cancelled by an import {}, open at the end {}; agreement faults {:?}",
+                     missed {}, failed {}, no base {}, feed gone {}, covered by the live line {}, lowered {} (longest \
+                     {:.1} ms, {} frames), cancelled by an import {}, open at the end {}; agreement faults {:?}",
                     m.final_frame.map(|f| f.0),
                     d.desyncs,
                     d.episodes,
@@ -10850,6 +10850,7 @@ pub(crate) mod tests {
                     r.failed,
                     r.no_base,
                     r.feed_gone,
+                    r.jobs_covered,
                     r.lowered,
                     r.lowered_ns_max as f64 / 1e6,
                     r.lowered_frames_max,
@@ -11546,8 +11547,8 @@ pub(crate) mod tests {
     /// failed rung or fault, of its replica or its agreement, and ends with its final frame within 2 s of the run's
     /// last frame: the end state, not each second, since re-runs step on threads of their own in wall time and a
     /// loaded machine can hold finality for a scripted second (@fable-reviewer's Medium 2). Every member's re-run
-    /// jobs all ended (the run goes on until none runs): each done, missed (a lower late entry replaced it), or
-    /// cancelled by its member's own import, none failed, none without a base, none cancelled by a rung-1 replay. B
+    /// jobs all ended (the run goes on until none runs): each done, missed (a lower late entry replaced it), covered by
+    /// the live line (`RerunCounts::jobs_covered`), or cancelled by its member's own import, none failed, none without a base, none cancelled by a rung-1 replay. B
     /// joined once and missed no refresh, and no refresh of B's failed or found nobody to serve it. The Node's
     /// `held_below_dropped` (a held entry dropped at the hold's cap) can't be read through the seam here; its
     /// consequence, a late entry the replica can't see, counts in `refresh_misses`.
@@ -11589,7 +11590,20 @@ pub(crate) mod tests {
                 (r.failed, r.no_base, r.feed_gone, m.job_open, r.started),
                 // A job a history job dropped at its start is put back, not lost (@diverge-eng's 136039c2b). A history
                 // job whose image wasn't the signed one ends at its root check, the donor's fault (row 2).
-                (0, 0, 0, false, r.done + r.missed + m.import_cancelled + r.history_superseded + r.history_mismatches),
+                // A job the live line covered (a lowering or an inline roll-back onto or below its changes) is dropped
+                // with nothing lost; whether one still ran then is the machine's speed.
+                (
+                    0,
+                    0,
+                    0,
+                    false,
+                    r.done
+                        + r.missed
+                        + r.jobs_covered
+                        + m.import_cancelled
+                        + r.history_superseded
+                        + r.history_mismatches
+                ),
                 "{who}'s re-run jobs failed, had no base, were fed past a dropped frame or \
                  didn't all end: {seen}"
             );

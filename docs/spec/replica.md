@@ -2742,7 +2742,7 @@ elsewhere.
     and the change is never deferred (R2), which would stand the line up again. The floor passes k within a window and
     the line ends. With no such state (none saved there, or none whose vector fits), a preview standing, a history
     fetch, a masked job or a recheck running, or a lost change, the entry is re-run as before. Counted:
-    `RerunCounts::lowered`.
+    `RerunCounts::lowered`, and a started job that went with it in `RerunCounts::jobs_covered`.
   - **Unchanged:** the rest of the line keeps reading the newest T (`rerun_floor`): the rollback flag, the masked
     job's old-line keys, the queue's `below`, the kept line, the passed states and the cut
     vectors.

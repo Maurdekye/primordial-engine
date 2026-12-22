@@ -709,6 +709,10 @@ pub struct RerunCounts {
     pub deferred_put_back: u64,
     /// R2: jobs dropped because an inline roll-back brought back every deferred change they were for.
     pub deferred_dropped: u64,
+    /// Started jobs dropped because the live line steps every change they were for: a lowering's ([`Self::lowered`]) or
+    /// an inline roll-back's ([`Self::deferred_dropped`], which also counts a change whose job hadn't started). Nothing
+    /// is lost with them. Whether a job still runs at that moment depends on the machine's speed.
+    pub jobs_covered: u64,
     /// R2's preview counts (@fable-reviewer's condition, @coordinator-opus's ruling (A)): changes that stayed inline
     /// only because a late pose's preview stood (routing refuses under one), by what the live line lacked (hand poses
     /// only, or any other entry among them) and whether the routing would have sent it to a job (over: over the budget
@@ -737,7 +741,7 @@ pub struct RerunCounts {
     /// it started (the held-over item, (B2)): its time cap passed the feed while the job ran, as pe-agree's budgeted
     /// trim does a few ticks after a long backlog goes final. The same cause as `base_gone`, met later: the job is
     /// dropped as a failed one is, its change counted as a protocol fault, but it is not counted in `failed`, so
-    /// `started` = `done` + `failed` + `missed` + `feed_gone` + the jobs cancelled or still running.
+    /// `started` = `done` + `failed` + `missed` + `feed_gone` + `jobs_covered` + the jobs cancelled or still running.
     pub feed_gone: u64,
     /// Re-bases below a standing T that kept the swap's line ((ii)): a cut below T, made before the late entries came,
     /// going final after the swap.

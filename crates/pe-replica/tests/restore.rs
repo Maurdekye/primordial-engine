@@ -7887,6 +7887,56 @@ fn a_change_below_a_standing_swap_then_its_swap_roots_cuts_as_without_deferral()
     assert_eq!(p.routed.faults(), faults);
 }
 
+/// (The joiner-over-lossy-links row's chance failure, GitHub run 50929721996) A lowering while a job runs: a swap's
+/// line stands at T0, the push at 120 is deferred and its job runs, and then the push at 90, below T0, arrives. The
+/// live line goes onto the first copy's state at or below 90 and the running job is dropped, counted as covered
+/// (`RerunCounts::jobs_covered`), so every started job is still accounted for. No late entry is lost with it: the live
+/// line steps both pushes, and its ids, roots and vector are the never-deferred replica's from there on.
+/// Red (the drop not counted, as before): two jobs started, one done, none covered.
+#[test]
+fn a_lowering_while_a_job_runs_counts_the_job_and_loses_no_late_entry() {
+    let mut p = Pair::new(&[60, 90, 120]);
+    let faults = p.routed.faults();
+    let (below, above) = (p.held[&90].id(), p.held[&120].id());
+    p.arrive(60);
+    p.advance_to(102);
+    let t0 = p.run_to_swap(1);
+    assert!(t0.0 > 90 && t0.0 <= 120, "the first swap's T {t0:?} lies between the other two pushes");
+    p.advance_to(150);
+    p.arrive(120);
+    p.advance_to(152);
+    let counts = p.routed.reruns();
+    assert_eq!((counts.deferred, counts.started, counts.done), (2, 2, 1), "the second push's job runs: {counts:?}");
+    assert!(p.routed.rerun_frame().is_some(), "no job runs: nothing tested");
+    // Rule (a) on the lowering: a swap here costs more than its re-step.
+    p.routed.fix_swap_cost(Duration::from_secs(1));
+    p.arrive(90);
+    p.advance_to(154);
+    let counts = p.routed.reruns();
+    assert_eq!((counts.lowered, counts.swaps, counts.jobs_covered), (1, 1, 1), "lowered, the job covered: {counts:?}");
+    assert!(p.routed.rerun_frame().is_none(), "no job left");
+    assert_eq!(counts.started, counts.done + counts.missed + counts.jobs_covered, "every job accounted: {counts:?}");
+    assert!(p.routed.rerun_floor().is_some_and(|t| t.0 <= 90), "T dropped to the change or below");
+    let end = (154 / K + 2) * K;
+    p.advance_to(end);
+    for (f, id) in [(90, below), (120, above)] {
+        let ids = p.routed.stepped_at(Frame(f)).unwrap_or_default();
+        assert!(ids.contains(&id), "the late push at {f} isn't stepped: {ids:?}");
+    }
+    for g in 90..end {
+        assert_eq!(p.routed.stepped_at(Frame(g)), p.inline.stepped_at(Frame(g)), "the ids at {g}");
+    }
+    for g in [end - K, end - 2 * K] {
+        let root = p.routed.grid_root(Frame(g));
+        assert!(root.is_some(), "no root at {g}, above both pushes");
+        assert_eq!(root, p.inline.grid_root(Frame(g)), "the live root at {g}");
+    }
+    assert_eq!(p.routed.vector(), p.inline.vector());
+    let (st, counts) = (p.routed.rerun_status(), p.routed.reruns());
+    assert_eq!((st.lost, st.unapplied_from), (None, None), "{st:?}");
+    assert_eq!((counts.started, p.routed.faults()), (2, faults), "nothing re-ran for them again: {counts:?}");
+}
+
 /// The same push within the inline budget: an ordinary rollback, nothing deferred, and its record says inline.
 #[test]
 fn a_change_within_the_inline_budget_rolls_back_as_before() {
@@ -8290,7 +8340,7 @@ fn an_inline_rollback_below_a_deferred_change_drops_its_job() {
     let out = live.advance(Frame(124), &mut s);
     assert!(out.rolled_back_to.is_some_and(|k| k <= Frame(50)), "{out:?}");
     let counts = live.reruns();
-    assert_eq!(counts.deferred_dropped, 1, "{counts:?}");
+    assert_eq!((counts.deferred_dropped, counts.jobs_covered), (1, 1), "{counts:?}");
     assert!(live.rerun_frame().is_none(), "no job left");
     live.advance(Frame(126), &mut s);
     // The dropped job's record ends unfinished (@engine-architect's L1 on Part 1); the inline rollback's finished.

@@ -3294,6 +3294,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         if !covered {
             return;
         }
+        self.reruns.jobs_covered += u64::from(self.rerun.is_some());
         self.drop_rerun();
         self.swap_wait = None;
         self.followup_start = false;
@@ -7114,6 +7115,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         // Past this point the lowering goes through: the live state is the copy's at k.
         // The jobs' changes are all at or above k: the live line steps them from here.
         if job.is_some() {
+            self.reruns.jobs_covered += u64::from(self.rerun.is_some());
             self.drop_rerun();
         }
         self.swap_wait = None;
