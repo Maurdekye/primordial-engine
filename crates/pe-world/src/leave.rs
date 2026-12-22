@@ -157,6 +157,7 @@ impl World {
         t.pushes.remove(&member);
         // Its published values stay (logic.md 7.4, Q-A2): gathers count only members, so they stop counting it, but
         // `Latest` may still read it. They go with their object, or when the field stops being decoupled.
+        w.members_changed_from(Arc::clone(&self.members));
         w.set_member(member, 0);
         report.touched = w.store.take_node_log();
         *self = w;
@@ -174,6 +175,34 @@ mod tests {
     use crate::per_player::{FeedKey, FeedValue, Mode, ModeKey, ModeRow, Selector};
     use crate::preset::{m1_line, plane_on};
     use crate::{BlobStore, perm};
+
+    /// The scripts' member list (logic.md 7.5): a frame's joins and leaves from the agreed log, until its end. A key
+    /// that leaves and comes back within the frame is no change, and setting a world up is none either.
+    #[test]
+    fn the_member_list_holds_this_frame_s_joins_and_leaves() {
+        let [a, b, c] = [1, 2, 3].map(|k| MemberKey([k; 32]));
+        let line = m1_line();
+        let mut w = plane_on(line, 1, BlobStore::default(), Pos::ORIGIN);
+        w.admit(line, a, perm::ADMIN | perm::EDIT, Frame(0), Pos::ORIGIN).unwrap();
+        w.admit(line, b, perm::EDIT, Frame(0), Pos::ORIGIN).unwrap();
+        let entry = |n| EntryRef(Hash([n; 32]));
+        let list = |present: &[MemberKey], joined: &[MemberKey], left: &[MemberKey]| crate::MemberList {
+            present: present.to_vec(),
+            joined: joined.to_vec(),
+            left: left.to_vec(),
+        };
+        assert_eq!(w.member_list(), list(&[a, b], &[], &[]), "genesis is no join");
+        w.admission(line, c, perm::EDIT, Frame(1), Pos::ORIGIN).unwrap();
+        w.leave(b, entry(1)).unwrap();
+        assert_eq!(w.member_list(), list(&[a, c], &[c], &[b]));
+        w.admission(line, b, perm::EDIT, Frame(1), Pos::ORIGIN).unwrap();
+        assert_eq!(w.member_list(), list(&[a, b, c], &[c], &[]), "b is back within the frame");
+        w.admission(line, a, perm::EDIT, Frame(1), Pos::ORIGIN).unwrap();
+        assert!(w.leave(MemberKey([9; 32]), entry(2)).is_err());
+        assert_eq!(w.member_list(), list(&[a, b, c], &[c], &[]), "neither changed who is here");
+        w.end_frame(Frame(1));
+        assert_eq!(w.member_list(), list(&[a, b, c], &[], &[]), "only for the frame it happened in");
+    }
 
     /// A leave removes its hands and its body's subtree without tombstones, so their per-player rows go with them,
     /// in both tables, other members' published values included; rows on other objects stay (@world-model's M1).

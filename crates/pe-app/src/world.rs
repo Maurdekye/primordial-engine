@@ -263,8 +263,23 @@ pub(crate) fn ball_pit_threaded(
     clock: Arc<dyn FrameClock>,
     runner: Box<dyn ScriptRunner>,
 ) -> Result<ReplicaImpl<FaultWorld>, String> {
+    ball_pit_reruns(world, members, me, rate, clock, runner, threaded)
+}
+
+/// [`ball_pit_replica`] with its re-runs wired by `reruns` ([`threaded`] or [`on_sim_thread`]): a row whose members
+/// run on threads of their own, or in lockstep, as it says.
+#[cfg(test)]
+pub(crate) fn ball_pit_reruns(
+    world: World,
+    members: &[MemberKey],
+    me: MemberKey,
+    rate: SimRate,
+    clock: Arc<dyn FrameClock>,
+    runner: Box<dyn ScriptRunner>,
+    reruns: fn(ReplicaImpl<FaultWorld>) -> ReplicaImpl<FaultWorld>,
+) -> Result<ReplicaImpl<FaultWorld>, String> {
     let bare = ball_pit_bare(world, members, me, rate, clock, runner, |w| FaultWorld::new(w, None))?;
-    Ok(probed(threaded(bare)))
+    Ok(probed(reruns(bare)))
 }
 
 /// [`ball_pit_replica_over`] before its re-runs are wired.

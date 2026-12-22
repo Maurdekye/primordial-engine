@@ -18,8 +18,9 @@
 //!   interim for.
 
 use pe_core::ObjectId;
+use pe_sim::Component;
 
-use crate::components::{BlobRef, Folder, Name};
+use crate::components::{BlobRef, Folder, Name, Playback, Playlist};
 use crate::world::World;
 
 /// The name of a template folder.
@@ -62,6 +63,14 @@ pub fn inert_in(store: &pe_sim::SimStore, id: ObjectId) -> bool {
     false
 }
 
+/// `id`'s `Playback` where it has got to at `frame`, anchored there (world-model.md 3.2). An inert one is stored, not
+/// played, so no time has passed for it: its position is the one stored, however long ago that was.
+pub(crate) fn playback_at(store: &pe_sim::SimStore, id: ObjectId, frame: u64, hz: u32) -> Option<Playback> {
+    let p = *store.get::<Playback>(id)?;
+    let position = if inert_in(store, id) { p.position } else { p.over(store.get::<Playlist>(id)).at(frame, hz) };
+    Some(Playback { position, anchor: frame, ..p })
+}
+
 impl World {
     /// Whether `id` is a template folder: a root (no parent) named [`FOLDER`].
     pub fn is_template_folder(&self, id: ObjectId) -> bool {
@@ -82,5 +91,23 @@ impl World {
     /// (module doc).
     pub fn inert(&self, id: ObjectId) -> bool {
         inert_in(&self.store, id)
+    }
+
+    /// Whether the deleted `id` was inert, by its recorded parents: deleted ones as their tombstones hold them, and from
+    /// the first live one up as they are now.
+    pub(crate) fn stone_inert(&self, id: ObjectId) -> bool {
+        let mut at = id;
+        for _ in 0..=crate::world::DEPTH_LIMIT_MAX {
+            let Some(stone) = self.tombstone(at) else { return self.marks_inert(at) || self.inert(at) };
+            let row = |c| stone.rows.iter().find(|r| r.0 == c).map(|r| &r.1[..]);
+            if at != id && row(Folder::ID).is_some() {
+                return true;
+            }
+            let Some(p) = stone.parent else {
+                return row(Name::ID).is_some_and(|n| n == bytemuck::bytes_of(&BlobRef::of(FOLDER.as_bytes())));
+            };
+            at = p;
+        }
+        false
     }
 }

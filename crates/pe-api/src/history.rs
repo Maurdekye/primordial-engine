@@ -129,6 +129,14 @@ pub fn summary(tx: Option<&Transaction>, outcome: &WorldOutcome, snap: &WorldSna
                     components.iter().map(|d| d.name()).filter(|n| *n != pe_world::script::TAG_NAME).collect();
                 format!("registered {}", names.join(", "))
             }
+            // Nobody attests a local script's version (logic.md 7.5).
+            Op::CommitScript { script: pe_world::edit::AssetTarget::New(_), local: true, .. } => {
+                "committed a new local script".to_string()
+            }
+            Op::CommitScript { script: pe_world::edit::AssetTarget::Existing(script), local: true, .. } => {
+                let hex: String = script[..4].iter().map(|b| format!("{b:02x}")).collect();
+                format!("committed a new version of script {hex}…, now a local script")
+            }
             Op::CommitScript { script: pe_world::edit::AssetTarget::New(_), .. } => {
                 "committed a new script for attestation".to_string()
             }

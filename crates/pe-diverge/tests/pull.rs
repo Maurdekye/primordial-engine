@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use common::{Lie, Net, key, obj, spread};
 use pe_diverge::msg::{self, Key, Msg};
-use pe_diverge::{Config, ImageEvent};
+use pe_diverge::{Config, ImageEvent, LostWhy};
 use pe_seams::{Frame, Hash, LeafKey, LineId};
 
 const VICTIM: usize = 2;
@@ -33,6 +33,12 @@ fn damaged_then_pull(net: &mut Net, ids: &[u128]) -> u64 {
 
 fn imported(net: &Net, i: usize) -> bool {
     net.peers[i].images.iter().any(|e| matches!(e, ImageEvent::Imported { .. }))
+}
+
+/// Why each pull of the victim's was lost, in order.
+fn losses(net: &Net) -> Vec<LostWhy> {
+    let lost = |e: &ImageEvent| if let ImageEvent::Lost { why, .. } = e { Some(*why) } else { None };
+    net.peers[VICTIM].images.iter().filter_map(lost).collect()
 }
 
 #[test]
@@ -136,6 +142,7 @@ fn a_source_answering_busy_forever_is_rotated_and_the_next_one_serves() {
     assert!(c.busy_rotations >= 1, "{c:?}");
     assert_eq!(c.source_faults, 0, "a busy source is not a faulty one: {c:?}");
     assert_eq!(net.pulled(VICTIM), (1, 1), "lost on the first donor, imported from the second");
+    assert_eq!(losses(&net), [LostWhy::Busy]);
     assert!(net.converged());
 }
 
@@ -148,6 +155,7 @@ fn a_lying_source_is_left_and_the_next_one_serves() {
     let c = net.peers[VICTIM].d.counters().clone();
     assert!(c.source_faults >= 1, "{c:?}");
     assert_eq!(net.pulled(VICTIM).0, 1);
+    assert_eq!(losses(&net), [LostWhy::BadParts]);
     assert!(net.imported_only_truth(VICTIM, 1), "a record that failed its proof was imported");
     assert!(net.converged());
 }
@@ -165,6 +173,7 @@ fn a_source_lying_in_its_nodes_is_caught_at_its_first_node() {
     let from_liar = net.peers[0].sent.iter().filter(|m| matches!(m, Msg::NodeReply { .. })).count();
     assert_eq!(from_liar, 1, "left after its first reply");
     assert_eq!(net.pulled(VICTIM).0, 1);
+    assert_eq!(losses(&net), [LostWhy::BadParts]);
     assert!(net.converged());
 }
 

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use bytes::Bytes;
 use pe_agree::spill::{DEFAULT_CAP_BYTES, Spill, SpillLog};
-use pe_agree::store::StdFs;
+use pe_agree::store::{Fs, StdFs};
 use pe_seams::test_util::{EntryBuilder, TestKeys};
 use pe_seams::{Class, Frame, SignedEntry};
 
@@ -48,16 +48,31 @@ fn on_std_fs_segments_roll_over_shed_and_go_with_the_spill() {
     assert_eq!(s.read(Frame(6)).map(|v| v.len()), Some(3), "appended after the segment's reader opened");
     // A second spill in the folder is refused.
     assert!(Spill::create(StdFs, &d, DEFAULT_CAP_BYTES).is_err());
-    // Past the cap the oldest segment's file goes, and its frames read None.
+    // Past the cap nothing goes while the drive's free space can be read (M3 A8 1f). Once nothing needs the oldest
+    // segment, its file goes and its frames read None.
     for f in 7..14u64 {
         s.append(Frame(f), &es);
     }
+    assert!(s.free().is_some(), "the free space was read as a segment started");
+    assert_eq!(s.read(Frame(0)).map(|v| v.len()), Some(3), "past the cap, and kept");
+    s.release(Frame(4));
     assert!(!logs(&d).contains(&"spill-0.log".to_string()), "{:?}", logs(&d));
     assert_eq!(s.read(Frame(0)), None);
     assert_eq!(s.read(Frame(13)).map(|v| v.len()), Some(3));
     assert!(!s.broken());
     drop(s);
     assert!(!d.exists(), "the folder went with the spill: {:?}", logs(&d));
+}
+
+/// (M3 A8 1f) The real file system says how much is free on a folder's drive, and says so when it can't.
+#[test]
+fn std_fs_reads_the_drive_s_free_space() {
+    let d = fresh("free");
+    std::fs::create_dir_all(&d).unwrap();
+    let free = StdFs.free(&d).expect("this drive's free space");
+    assert!(free > 0 && free < 1 << 60, "{free} bytes free");
+    assert!(StdFs.free(&d.join("not there")).is_err());
+    let _ = std::fs::remove_dir(&d);
 }
 
 /// @engine-architect's M1 (c) and @fable-reviewer's M2 on d8f524ae0, the read side alone: 10 s at 60 Hz (600
@@ -103,8 +118,8 @@ fn timing_reading_spilled_frames_back() {
 
 /// (The agreement-tick stalls item, step 2; @fable-reviewer's required row) The threaded spill pe-app uses, on the real
 /// disk: segments roll over on its writer thread (the next created ahead), a frame reads back right after its append
-/// (from memory or the file) and every frame once the writer has caught up, past the cap the oldest segment's file
-/// goes, and dropping it removes every file and the folder, the one created ahead included.
+/// (from memory or the file) and every frame once the writer has caught up, a released segment's file goes, and
+/// dropping it removes every file and the folder, the one created ahead included.
 #[test]
 fn on_std_fs_a_threaded_spill_rolls_over_sheds_and_goes_with_the_spill() {
     let d = fresh("threaded");
@@ -129,11 +144,15 @@ fn on_std_fs_a_threaded_spill_rolls_over_sheds_and_goes_with_the_spill() {
         assert_eq!(s.read(Frame(f)).map(|v| v.len()), Some(3), "frame {f} from its file");
     }
     assert!(logs(&d).contains(&"spill-1.log".to_string()), "{:?}", logs(&d));
-    // Past the cap the oldest segment's file goes, and its frames read None.
+    // Past the cap nothing goes while the drive's free space can be read (M3 A8 1f). Once nothing needs the oldest
+    // segment, its file goes and its frames read None.
     for f in 6..14u64 {
         s.append(Frame(f), &es);
     }
     caught_up(&s, 14);
+    assert!(s.free().is_some(), "the writer read the free space as a segment started");
+    assert_eq!(s.read(Frame(0)).map(|v| v.len()), Some(3), "past the cap, and kept");
+    s.release(Frame(4));
     let t = std::time::Instant::now();
     while logs(&d).contains(&"spill-0.log".to_string()) && t.elapsed() < std::time::Duration::from_secs(10) {
         std::thread::sleep(std::time::Duration::from_millis(1));

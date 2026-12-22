@@ -59,6 +59,7 @@ fn object(id: ObjectId, pos: Pos) -> ViewObject {
         appearance: None,
         light: None,
         sound: None,
+        face: None,
         radius: 0.0,
         hand_of: None,
         body_of: None,
@@ -145,6 +146,8 @@ fn main() {
     let worker = Index::start(api, me).expect("the Index's worker");
     let mut ui = IndexUi::staged(None, worker, [index_id].into_iter().collect::<HashSet<_>>());
     let input = UiInput {
+        camera_parent: false,
+        parent: head,
         now: HostTime(2_000_000_000),
         head,
         scale: 1.0,

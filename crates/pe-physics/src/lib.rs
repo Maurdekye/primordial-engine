@@ -38,6 +38,7 @@ mod grouped;
 mod groups_digest;
 mod idfree;
 mod image;
+mod legs;
 mod mask;
 mod mesh;
 mod player;
@@ -53,22 +54,25 @@ pub use config::{
 };
 pub use coupling::{Bounds, CouplingCosts, CouplingState, Couplings, ShapeMove, SuspendedCouplings};
 pub use desc::{BodyDesc, BodyKind, Geometry, ShapeDesc, limits};
-pub use digest::BodyDigest;
+pub use digest::{BodyDigest, digests_taken};
 pub use error::PhysicsError;
 pub use group::{BodyGroup, LiveGroup};
 pub use grouped::{
-    GROUPED_MIN_RESTING, GroupedCounts, GroupedImage, Keyframe, ReachDecision, ReachRestore, SavedGroup, Written,
+    GROUPED_MIN_RESTING, GroupedCounts, GroupedImage, Keyframe, ReachDecision, ReachRestore, RestoreCounts, SavedGroup,
+    Written,
 };
 pub use groups_digest::{Digest, GroupDigest, compose_physics_hash};
 pub use idfree::id_free_differences;
 pub use image::{CheckHash, RegistrySnapshot, Transfer, WorldImage};
+pub use legs::{LEGS, LegParams};
 pub use mask::{InPlace, WouldKind, WouldLink};
-pub use mesh::{Mesh, hull_points_from_blob};
+pub use mesh::{HULL_MAGIC, Mesh, hull_blob_as_mesh_blob, hull_points_from_blob};
 pub use pe_core::ids::ObjectId;
 pub use player::{Ground, MoverInput, PLAYER, PLAYER_CATEGORY, PlayerParams, PlayerState, Walk, walk, walk_axes};
 pub use selftest::{SELF_TEST_DT, SELF_TEST_FRAMES, SelfTestDigest, self_test_digest};
 pub use world::{
-    GrabSpring, Hit, HoldReach, JointDesc, JointKey, JointKind, PhysicsWorld, Pose, Push, WriteBack, check_hull,
+    Carried, GrabSpring, Hit, HoldReach, JointDesc, JointKey, JointKind, PhysicsWorld, Pose, Push, Rider, WriteBack,
+    check_hull, hull_vertices,
 };
 
 /// Sends Box3D's warnings (the narrow phase's complex-mesh warning) to `sink` instead of standard error: pe-app's

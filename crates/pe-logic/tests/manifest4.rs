@@ -104,8 +104,9 @@ fn every_context_comes_back_as_it_was_declared() {
     assert_eq!((press.context, press.stage, press.members), (Context::Step, Some(Stage::PrePhysics), true));
     let call = manifest::Call { uses: 0, method: "open".into(), args: vec![(FieldKind::F32, 1)], results: vec![] };
     assert_eq!(press.calls, [call]);
-    let m = decoded(&[], &[DRAW]).unwrap();
+    let m = decoded(&[], &[DRAW, SystemInfo { name: "place", draws: true, ..DRAW }]).unwrap();
     assert_eq!((m.systems[0].context, m.systems[0].stage), (Context::Frame, None));
+    assert_eq!((m.systems[0].draws, m.systems[1].draws), (false, true));
 }
 
 /// `FOLLOW`'s field sets with the bar's `level` as the reference, with the health written, and a read of last step's.
@@ -123,6 +124,9 @@ fn what_a_context_may_not_declare_is_refused_with_why() {
     refused(&[], &[SystemInfo { creates: true, ..FOLLOW }], "creates objects");
     refused(&[], &[SystemInfo { physics: true, ..FOLLOW }], "sets velocities");
     refused(&[], &[SystemInfo { members: true, ..FOLLOW }], "reads the member list");
+    for s in [FOLLOW, OPEN, PRESS] {
+        refused(&[DOOR], &[SystemInfo { draws: true, ..s }], "only a per-frame system can");
+    }
     refused(&[], &[SystemInfo { emits: &[("e", false)], ..FOLLOW }], "emits events");
     refused(&[], &[SystemInfo { reads_other: &["Health"], ..FOLLOW }], "without a reference");
     refused(&[DOOR], &[SystemInfo { calls: PRESS.calls, ..FOLLOW }], "calls methods");

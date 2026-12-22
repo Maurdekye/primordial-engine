@@ -1,7 +1,8 @@
 //! A commit's `order` lines (logic.md 3.5; design-order-preview r2, @coordinator-opus's rulings): the writes another
 //! script's (or the physics step's) can hide, and the changes the commit makes to the world's order, from what this
 //! machine's runner computed its order from. code_check, the commit's dry run and the live commit all give them; they
-//! are never a refusal.
+//! are never a refusal. With them come the script's calls of other scripts' methods (logic.md 3.8): a circle, which
+//! refuses the commit, and a method that isn't there, a warning.
 //!
 //! - A hidden write is one line per pair (the candidate's system, the other system or PHYSICS), listing the fields,
 //!   with whose write stands from the computed order. Against another script it's a warning; against PHYSICS a note,
@@ -66,6 +67,28 @@ impl View for WorldSnapshot {
     }
 }
 
+/// The id of each of `manifest`'s components: the engine's by the world's table, the script's own as its build gave them
+/// (`own`), and another script's as this world has them (`theirs`, by the manifest's name for each). One the world
+/// doesn't have gets an id no component has, so it meets nothing: the script can't bind it, and nothing runs with it.
+pub fn ids_of(
+    manifest: &Manifest,
+    own: &[pe_sim::ComponentDesc],
+    theirs: &[(String, ComponentId)],
+) -> Vec<ComponentId> {
+    let engine = pe_world::script::ENGINE_COMPONENTS;
+    (manifest.components.iter().enumerate())
+        .map(|(k, c)| {
+            if c.name == pe_logic::pose::NAME {
+                return pe_logic::pose::ID;
+            }
+            (engine.iter().find(|e| e.name == c.name).map(|e| e.id))
+                .or_else(|| own.iter().find(|d| d.name() == c.name).map(|d| d.id()))
+                .or_else(|| theirs.iter().find(|(name, _)| *name == c.name).map(|(_, id)| *id))
+                .unwrap_or(ComponentId(u128::MAX - 1 - k as u128))
+        })
+        .collect()
+}
+
 /// The `order` lines for `manifest` (the candidate's, its components under `ids`), committed as the new version of
 /// `replaces` or, with `None`, as a new script keyed `fresh`.
 pub fn notes(
@@ -84,12 +107,13 @@ pub fn notes(
                 born: s.born,
                 manifest,
                 ids: s.ids.iter().map(|&c| ComponentId(c)).collect(),
+                stopped: s.stopped,
             })
         })
         .collect();
     let born = replaces.and_then(|a| world.iter().find(|d| d.key.0 == a)).map_or(u64::MAX, |d| d.born);
     let key = replaces.map_or(fresh, Hash);
-    let candidate = Decl { key, born, manifest: manifest.clone(), ids };
+    let candidate = Decl { key, born, manifest: manifest.clone(), ids, stopped: false };
     let rows: pe_world::cycle_pins::Pins = (inputs.pins.iter())
         .map(|p| {
             let key = pe_world::cycle_pins::PinKey {
@@ -104,7 +128,48 @@ pub fn notes(
         .collect();
     let pins: Vec<CyclePin> = pe_logic::run::cycle_pins_of(&rows, view.registry());
     let p = preview(&world, &candidate, replaces.map(Hash), pe_replica::logic::physics_fields(), &pins);
-    render(&p, &world, &candidate, replaces.is_some(), inputs.not_running.len(), view)
+    let mut out = calls(&world, &candidate);
+    out.extend(render(&p, &world, &candidate, replaces.is_some(), inputs.not_running.len(), view));
+    out
+}
+
+/// What the candidate's calls would come to beside the scripts of `world` that stay: an error for a circle it would be part
+/// of (a script can't be entered while it runs, logic.md 3.8), then a warning for each method that isn't there as it
+/// expects it, at most [`CAP`].
+fn calls(world: &[Decl], candidate: &Decl) -> Vec<Diagnostic> {
+    let name = |k: Hash| if k == candidate.key { "this script".to_string() } else { format!("a:{}", hex(&k.0)) };
+    let line = |severity, message| Diagnostic { kind: DiagnosticKind::Manifest, ..order(severity, message) };
+    let others = world.iter().filter(|d| d.key != candidate.key);
+    let scripts: Vec<pe_logic::run::CallScript<'_>> =
+        others.chain([candidate]).map(|d| (d.key, &*d.manifest)).collect();
+    let mut out = Vec::new();
+    if let Some(way) = pe_logic::run::circle(&scripts, candidate.key) {
+        let round: Vec<String> = way.iter().map(|(k, f)| format!("{}'s {f}", name(*k))).collect();
+        let round = format!("{} calls {}", round[0], round[1..].join(", which calls "));
+        out.push(line(Severity::Error, format!("Scripts can't call each other in a circle: {round}.")));
+    }
+    let mut missing = Vec::new();
+    for s in &candidate.manifest.systems {
+        for c in &s.calls {
+            let used = &candidate.manifest.uses[c.uses];
+            let what = format!("{} calls {}::{}", s.name, used.alias, c.method);
+            let Some(&(_, m)) = scripts.iter().find(|x| x.0.0 == used.asset) else {
+                missing.push(format!("{what}, but a:{} isn't running here, so the call would fail.", hex(&used.asset)));
+                continue;
+            };
+            let method =
+                (m.systems.iter()).find(|s| s.context == pe_logic::manifest::Context::Method && s.name == c.method);
+            match method {
+                None => missing.push(format!("{what}, but that script has no such method, so the call would fail.")),
+                Some(s) if (&s.args, &s.results) != (&c.args, &c.results) => missing.push(format!(
+                    "{what} with other arguments or another result than that script gives it, so the call would fail."
+                )),
+                Some(_) => {}
+            }
+        }
+    }
+    out.extend(missing.into_iter().take(CAP).map(|m| line(Severity::Warning, m)));
+    out
 }
 
 /// The lines for preview `p`.
@@ -343,6 +408,25 @@ mod tests {
         }
     }
 
+    /// Another script's component goes by the id this world has for it, so its writes meet that script's, and one the
+    /// world doesn't have meets nothing, never the hierarchy's `Node`.
+    #[test]
+    fn another_script_s_component_has_its_own_id_in_the_order() {
+        let mut m = (*spin(OWN_V1).manifest).clone();
+        let mut named = |n: &str| {
+            let c = Component { name: n.into(), ..m.components[0].clone() };
+            m.components.push(c);
+        };
+        named("door.Dial");
+        named("door.Gone");
+        named("door.Lost");
+        let own = [pe_sim::ComponentDesc::new(OWN_V2, "Spin", vec![]).unwrap()];
+        let ids = ids_of(&m, &own, &[("door.Dial".into(), TAG)]);
+        assert_eq!(ids[..3], [OWN_V2, T, TAG]);
+        let known = [ComponentId::NODE, OWN_V2, T, TAG];
+        assert!(ids[3] != ids[4] && !known.contains(&ids[3]) && !known.contains(&ids[4]), "{ids:?}");
+    }
+
     /// Script [1; 32] with system `spin`, binding its own `Spin` (under `own`) and writing `pe.Transform`'s pos.
     fn spin(own: ComponentId) -> Decl {
         let comp = |n: &str| Component { name: n.into(), size: 4, align: 4, fields: Vec::new() };
@@ -371,7 +455,7 @@ mod tests {
             modes: vec![],
             bytes: Arc::from([]),
         };
-        Decl { key: Hash([1; 32]), born: 1, manifest: Arc::new(manifest), ids: vec![own, T] }
+        Decl { key: Hash([1; 32]), born: 1, manifest: Arc::new(manifest), ids: vec![own, T], stopped: false }
     }
 
     fn physics_hide() -> Hide {
@@ -400,6 +484,67 @@ mod tests {
         let lines = render(&p, std::slice::from_ref(&running), &candidate, true, 0, &view);
         assert_eq!(lines[0].severity, Severity::Note, "{lines:?}");
         assert!(lines[0].message.contains("on any object with a body"), "{lines:?}");
+    }
+
+    /// A script named `n` with system `run`, which calls `m()` of script `to`, and a method `m`, which does too if `on`.
+    fn calling(n: u8, born: u64, to: u8, on: bool) -> Decl {
+        use pe_logic::manifest::{Call, Context, Use};
+        let call = Call { uses: 0, method: "m".into(), args: vec![], results: vec![] };
+        let run = System {
+            name: "run".into(),
+            stage: Some(Stage::PrePhysics),
+            calls: vec![call.clone()],
+            ..System::default()
+        };
+        let calls = if on { vec![call] } else { vec![] };
+        let m = System { name: "m".into(), context: Context::Method, calls, ..System::default() };
+        let base = spin(OWN_V1);
+        let uses = vec![Use { alias: "next".into(), asset: [to; 32] }];
+        let manifest = Manifest { uses, systems: vec![run, m], ..(*base.manifest).clone() };
+        Decl { key: Hash([n; 32]), born, manifest: Arc::new(manifest), ids: vec![], stopped: false }
+    }
+
+    /// A script that would close a circle of calls is an error that names the way round, method by method, whether it
+    /// is the youngest or an old one's new version; a call to a method that isn't there is a warning. Scripts that call
+    /// each other are no circle while no method comes back.
+    #[test]
+    fn a_circle_of_calls_is_an_error_and_a_missing_method_a_warning() {
+        let a = |n: u8| format!("a:{}", hex(&[n; 32]));
+        let world = [calling(1, 0, 2, true), calling(2, 1, 3, true)];
+        for born in [u64::MAX, 0] {
+            let lines = calls(&world, &calling(3, born, 1, true));
+            let ring = format!(
+                "circle: this script's run calls {}'s m, which calls {}'s m, which calls this script's m.",
+                a(1),
+                a(2)
+            );
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert!(lines[0].severity == Severity::Error && lines[0].message.contains(&ring), "{lines:?}");
+        }
+        assert_eq!(calls(&[calling(1, 0, 3, false)], &calling(3, 9, 1, false)), [], "a pair that never goes round");
+        // This one's method would bring another script's call back to it.
+        let lines = calls(&[calling(1, 0, 3, false)], &calling(3, 9, 1, true));
+        let ring = format!("{0}'s run calls this script's m, which calls {0}'s m.", a(1));
+        assert!(lines.len() == 1 && lines[0].message.contains(&ring), "{lines:?}");
+        let own = calls(&[], &calling(3, 5, 3, false));
+        assert!(own[0].message.contains("circle: this script's run calls this script's m."), "{own:?}");
+        // A commit's lines carry it, first.
+        let (view, own) = (Fake(BTreeMap::new(), pe_sim::Registry::new()), calling(3, 5, 3, false));
+        let lines = notes(&own.manifest, vec![OWN_V1, T], own.key, None, &OrderInputs::default(), &view);
+        assert!(lines[0].severity == Severity::Error && lines[0].message.contains("in a circle"), "{lines:?}");
+        // The world's own circle, elsewhere, isn't this commit's to refuse.
+        let world = [calling(1, 0, 2, true), calling(2, 1, 1, true)];
+        assert_eq!(calls(&world, &calling(3, 9, 1, false)), []);
+
+        let gone = calls(&[], &calling(3, 9, 1, false));
+        assert!(gone[0].severity == Severity::Warning && gone[0].message.contains("isn't running here"), "{gone:?}");
+        let mut other = calling(1, 0, 2, false);
+        Arc::make_mut(&mut other.manifest).systems[1].results = vec![(pe_logic::manifest::FieldKind::Bool, 1)];
+        let differs = calls(&[other.clone()], &calling(3, 9, 1, false));
+        assert!(differs[0].message.contains("another result"), "{differs:?}");
+        Arc::make_mut(&mut other.manifest).systems.pop();
+        let none = calls(&[other], &calling(3, 9, 1, false));
+        assert!(none[0].message.contains("no such method"), "{none:?}");
     }
 
     /// At most CAP lines, warnings first, the notes that change how the rest reads ahead of the other notes, then

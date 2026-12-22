@@ -30,6 +30,11 @@ stream (`steam_audio/worldsound.rs`). Presentation only: nothing simulated reads
   CPU (about 7 % of a core each, release build, measured under load). The log says when the ring ran dry (first, then
   at each tenfold). A spatial source is heard with distance only, centred [I: not yet placed
   through Steam Audio].
+- A sound file (`clip.rs`; world-model.md 3.2, `Playback` and `Playlist`) is not generated but decoded, from the present
+  world's blobs, chunk by chunk, resampled to 48 kHz. Unlike a generator it has a place in the world's time, the same for
+  everyone: the view gives where it is at its frame, and the thread plays the sound that will be right when it is heard. It
+  keeps to that place by running up to 0.3 % fast or slow, and jumps, faded, when it is 250 ms off or the world moved it. A
+  chunk not here yet is silence, tried again; so is a view older than half a second (a simulation that stopped).
 - [V] The callback adds one block of the ring after the master gain (the generator's calibrated level is what plays),
   times the reveal (silent while the veil is white, full once it lifts, so sound and picture enter a world together)
   and the `sound.volume` setting (percent, 0 to 200, default 100; the player's own level, never the world's mute). Each

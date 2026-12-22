@@ -150,6 +150,12 @@ impl StampLead {
         StampLead { lead, used: VecDeque::from([(1, lead)]), largest: lead, ..StampLead::new(cfg) }
     }
 
+    /// (M3 A8, 1c-2) The member goes on on a new chain, whose entries count from 1 again, at the lead in force.
+    pub fn new_chain(&mut self) {
+        self.used = VecDeque::from([(1, self.lead)]);
+        self.floor = self.lead;
+    }
+
     /// The lead in force, in frames.
     pub fn lead(&self) -> u64 {
         self.lead

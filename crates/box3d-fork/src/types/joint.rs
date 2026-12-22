@@ -163,6 +163,61 @@ impl Default for MotorJointDef {
     }
 }
 
+/// A character's legs (Primordial Engine fork; joint/leg.rs says what they do). Body A is the ground and body B the
+/// character. Frame A's origin is a point of the ground and its y axis the ground's normal; frame B's origin is the feet.
+/// The bodies collide by default, unlike other joints': the ground may have a wall.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LegJointDef {
+    pub base: JointDef,
+    /// The velocity of the feet over the ground, in world space.
+    pub drive_velocity: Vec3,
+    pub max_drive_force: f32,
+    /// Cap the drive at `footing` times the ride's push as well.
+    pub enable_footing: bool,
+    pub footing: f32,
+    /// The most the ground pushes the feet up, and pulls them down, N.
+    pub max_push_force: f32,
+    /// The most impulse a lift pushes with in a step, N s: a jump takes the same whatever the step's length.
+    pub max_lift_impulse: f32,
+    pub max_pull_force: f32,
+    /// How fast a height error closes, as a share of itself, 1/s.
+    pub ride_rate: f32,
+    pub max_rise_speed: f32,
+    pub max_drop_speed: f32,
+    /// The deceleration a rise plans to stop with, m/s²: the character's gravity.
+    pub rise_brake: f32,
+    /// A speed off the ground to drive to instead of holding the height (a jump); 0 for none.
+    pub lift_speed: f32,
+}
+
+/// Every cap is 0: a joint that does nothing until its forces are set.
+pub fn default_leg_joint_def() -> LegJointDef {
+    LegJointDef {
+        base: JointDef {
+            collide_connected: true,
+            ..default_joint_def()
+        },
+        drive_velocity: VEC3_ZERO,
+        max_drive_force: 0.0,
+        enable_footing: false,
+        footing: 0.0,
+        max_push_force: 0.0,
+        max_lift_impulse: 0.0,
+        max_pull_force: 0.0,
+        ride_rate: 0.0,
+        max_rise_speed: 0.0,
+        max_drop_speed: 0.0,
+        rise_brake: 0.0,
+        lift_speed: 0.0,
+    }
+}
+
+impl Default for LegJointDef {
+    fn default() -> Self {
+        default_leg_joint_def()
+    }
+}
+
 /// Disables collision between two specific bodies. (b3FilterJointDef)
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FilterJointDef {

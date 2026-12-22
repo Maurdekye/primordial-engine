@@ -1,7 +1,8 @@
 //! The scene renderer (render.md 6): one renderer for the window, the headset's eyes and the capture.
 //!
 //! - **What it draws:** each object's `Shape` as a built-in unit mesh (sphere, box, capsule), scaled and instanced,
-//!   lit by its `Appearance`; the world's `Light`s (up to 16, plus one shadow-casting directional key light).
+//!   lit by its `Appearance`; the world's `Light`s that reach the view (lights.rs: up to 256, plus one shadow-casting
+//!   directional key light).
 //!   A mesh `BlobRef` is drawn as its bounding stand-in (a box inscribed in its bounding sphere) until the blob store
 //!   is reachable from pe-render; that is not in M1's S5.
 //! - **Camera-relative:** each frame picks an anchor, the first view's camera `Pos`. Instances are written as
@@ -18,16 +19,20 @@ use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 use glam::{DMat3, DQuat, DVec3, Mat4, Vec3, Vec4};
-use pe_seams::{Appearance, FrameView, LightKind, ObjectId, Pos, Shape, ViewFlags};
+use pe_seams::{Appearance, FrameView, ObjectId, Pos, Shape, ViewFlags};
 
 use crate::camera::Camera;
 use crate::display::DisplayFrame;
 use crate::gpu::GpuContext;
+use crate::light_grid::{MASK_WORDS, MASKS};
+use crate::light_limit::{LightMemory, Limits};
+use crate::lights::{FEW_LIGHTS, FrameLights, GpuLight, MAX_LIGHTS, ViewLights};
+use crate::own_looks::OwnLooks;
+use crate::placements::Placements;
 use crate::pose::{WorldPose, offset_vec};
 
 pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const SHADOW_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
-const MAX_LIGHTS: usize = 16;
 /// One view's uniform slot, a multiple of every adapter's uniform offset alignment (256).
 const SLOT: u64 = 1536;
 
@@ -51,7 +56,8 @@ pub struct Environment {
     /// surface `1/d` metres away is 63 % hidden.
     pub fog_density: f32,
     /// How much of the world the white void still hides, 0 to 1 (render.md 6, the entry): at 1 even the nearest
-    /// surface is the sky's colour, at 0 the fog is `fog_density`'s. A display effect only, set by the app.
+    /// surface is the sky's colour, at 0 the fog is `fog_density`'s. From 1 to 2 the fog closes past the void, until
+    /// nothing at all shows ([`SHUT_DENSITY`]; `crate::fog`). A display effect only, set by the app.
     pub veil: f32,
 }
 
@@ -61,13 +67,20 @@ pub struct Environment {
 /// (captures: at 2 cm the first half of a 4 s reveal showed nothing at all).
 pub const VOID_DENSITY: f32 = 2.0;
 
+/// The fog density at a veil of 2, the fog shut (`crate::fog`): less than 1 % of a surface 0.2 m from the eye is left,
+/// so a wall beside the player doesn't jump when the world behind the fog changes. At [`VOID_DENSITY`] 85 % is.
+pub const SHUT_DENSITY: f32 = 12.0;
+
 impl Environment {
-    /// The density the frame draws with: `fog_density` at no veil, [`VOID_DENSITY`] at a full one, and between them
-    /// evenly in its logarithm, so the fog recedes at an even pace to the eye.
+    /// The density the frame draws with: `fog_density` at no veil, [`VOID_DENSITY`] at 1, [`SHUT_DENSITY`] at 2, and
+    /// between them evenly in its logarithm, so the fog moves at an even pace to the eye.
     pub fn drawn_fog_density(&self) -> f32 {
-        let v = self.veil.clamp(0.0, 1.0);
+        let v = self.veil.clamp(0.0, 2.0);
         if v == 0.0 {
             return self.fog_density.max(0.0);
+        }
+        if v > 1.0 {
+            return (VOID_DENSITY.ln() * (2.0 - v) + SHUT_DENSITY.ln() * (v - 1.0)).exp();
         }
         let base = self.fog_density.max(1e-4);
         (base.ln() * (1.0 - v) + VOID_DENSITY.ln() * v).exp()
@@ -106,6 +119,8 @@ pub struct DrawItem {
 /// A light, posed.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LightItem {
+    /// The object it is on, by which a view knows it from frame to frame. `NONE`: known by its place in the scene.
+    pub id: ObjectId,
     pub pose: WorldPose,
     pub light: pe_seams::Light,
 }
@@ -122,6 +137,8 @@ pub struct Scene {
     /// Flat textured quads drawn after `items` and before `front`, without the depth test, in order (a later one over
     /// an earlier one): the notices strip (render.md 8.1), the menus' panels and pointers (render.md 8.2).
     pub overlays: Vec<Overlay>,
+    /// What objects show on their fronts (faces.rs): lit and depth-tested like the objects they are on.
+    pub faces: Vec<crate::faces::FaceItem>,
     /// The players' foxes (render.md 8.5): skinned, lit, shadowed and depth-tested like `items`.
     pub avatars: Vec<crate::skin::AvatarItem>,
 }
@@ -134,14 +151,17 @@ pub struct OverlayImage {
     pub rgba: Vec<u8>,
 }
 
-/// A textured quad in the world (render.md 8.1). The renderer uploads `image` again only when the `Arc` changes.
+/// A textured surface in the world (render.md 8.1). The renderer uploads `image` again only when the `Arc` changes.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Overlay {
     pub image: Arc<OverlayImage>,
-    /// Its centre. The quad lies in the pose's XY plane, X to the right and Y up, its face toward +Z.
+    /// The centre tangent is the pose's XY plane, X to the right and Y up, front toward +Z.
     pub pose: WorldPose,
-    /// Width and height, metres.
+    /// Width (arc length on a curved surface) and height, in metres.
     pub size: [f32; 2],
+    /// A positive radius curves the surface around a vertical axis this far along local +Z.
+    /// The pose remains the centre tangent. None keeps the original flat quad.
+    pub radius: Option<f32>,
 }
 
 /// Another player's head (locomotion L4b): a sphere of this radius at the view's head pose, m [I, tuning].
@@ -218,8 +238,9 @@ impl Scene {
         for o in view.objects.iter().filter(|o| !own_body(o)) {
             let pose = WorldPose::of(o);
             if let Some(l) = o.light {
-                s.lights.push(LightItem { pose, light: l });
+                s.lights.push(LightItem { id: o.id, pose, light: l });
             }
+            crate::faces::faces_of(o, pose, o.scale, false, &mut s.faces);
             if let Some((shape, appearance, radius)) = drawn_look(o) {
                 s.items.push(DrawItem {
                     id: o.id,
@@ -241,25 +262,43 @@ impl Scene {
 
     /// The view at the display layer's drawn poses, with its cues.
     pub fn displayed(view: &FrameView, frame: &DisplayFrame) -> Scene {
+        Scene::displayed_to(view, frame, &OwnLooks::new(), &Placements::default())
+    }
+
+    /// [`Scene::displayed`] as the local player sees it: with `own`, their own values of per-player fields, in place of
+    /// the shared ones. A field of a component the object lacks draws nothing.
+    ///
+    /// `placed` moves objects in this picture alone (logic.md 7.5): `frame`, which pointing and touch read, keeps where
+    /// they are.
+    pub fn displayed_to(view: &FrameView, frame: &DisplayFrame, own: &OwnLooks, placed: &Placements) -> Scene {
         let mut s = Scene::default();
+        let placed = placed.resolve(view, frame);
         for d in &frame.objects {
             let Some(o) = view.object(d.id).filter(|o| !own_body(o)) else { continue };
+            let mine = own.get(&d.id).copied().unwrap_or_default();
+            let moved = placed.get(&d.id);
+            let (pose, factor) = moved.map_or((d.pose, [1.0; 3]), |p| (p.pose, p.scale.as_vec3().to_array()));
+            let scale = std::array::from_fn(|k| (o.scale[k] * factor[k]).min(f32::MAX));
             if let Some(l) = o.light {
-                s.lights.push(LightItem { pose: d.pose, light: l });
+                s.lights.push(LightItem { id: o.id, pose, light: mine.light(l) });
             }
+            // The own hands and what they hold: never under a notice (render.md 8.1).
+            let front = o.flags.contains(ViewFlags::OWN_HAND) || o.flags.contains(ViewFlags::HELD_LOCAL);
+            crate::faces::faces_of(o, pose, scale, front, &mut s.faces);
             let Some((shape, appearance, radius)) = drawn_look(o) else { continue };
+            let appearance = if o.appearance.is_some() { mine.appearance(appearance) } else { appearance };
             let item = DrawItem {
                 id: o.id,
-                pose: d.pose,
-                scale: o.scale,
+                pose,
+                scale,
                 shape,
                 appearance,
-                radius,
+                radius: (radius * factor.into_iter().fold(0.0, f32::max)).min(f32::MAX),
                 outline: d.cue.map(|c| [CUE_COLOR[0], CUE_COLOR[1], CUE_COLOR[2], c.outline]),
-                ghost: d.cue.filter(|c| c.ghost_alpha > 0.0).map(|c| (c.ghost, c.ghost_alpha)),
+                // A placed object wasn't drawn where the ghost would be.
+                ghost: d.cue.filter(|c| c.ghost_alpha > 0.0 && moved.is_none()).map(|c| (c.ghost, c.ghost_alpha)),
             };
-            // The own hands and what they hold: never under a notice (render.md 8.1).
-            if o.flags.contains(ViewFlags::OWN_HAND) || o.flags.contains(ViewFlags::HELD_LOCAL) {
+            if front {
                 s.front.push(DrawItem { outline: None, ghost: None, ..item });
             } else {
                 s.items.push(item);
@@ -288,11 +327,23 @@ pub struct RenderSettings {
     pub outline_width: f32,
     /// Draw both eyes in one multiview pass where the device can (render.md 5); false forces one pass per eye.
     pub multiview: bool,
+    /// The most lights a view is drawn with besides the key light, never more than 256 (lights.rs).
+    pub max_lights: u32,
+    /// The most lights an average pixel of a view is shaded with besides the key light (light_limit.rs). Lights that
+    /// overlap past it fade out, the weakest first; a slow machine can lower it.
+    pub max_light_load: u32,
 }
 
 impl Default for RenderSettings {
     fn default() -> Self {
-        RenderSettings { msaa: 4, shadow_size: 2048, outline_width: 0.004, multiview: true }
+        RenderSettings {
+            msaa: 4,
+            shadow_size: 2048,
+            outline_width: 0.004,
+            multiview: true,
+            max_lights: MAX_LIGHTS as u32,
+            max_light_load: 16,
+        }
     }
 }
 
@@ -304,7 +355,14 @@ pub struct FrameStats {
     /// Skinned avatars drawn (render.md 8.5): one instanced draw for all of them.
     pub avatars: u32,
     pub draws: u32,
+    /// The lights shaded with, the key light included: the most in any one view.
     pub lights: u32,
+    /// Lights that could reach a view but were left out by its limits ([`RenderSettings::max_light_load`]): the most in
+    /// any one view.
+    pub lights_left_out: u32,
+    /// The lights an average pixel was shaded with, at most, without the key light: the most in any one view, and 0
+    /// when there were too few to measure.
+    pub light_load: f32,
     pub cpu_record_ms: f64,
     /// Parts of `cpu_record_ms`, for finding a CPU stall in the driver: reading back an earlier frame's GPU time
     /// (`harvest_ms`), building the scene's buffers and overlay textures (`prepare_ms`) and `queue.submit` itself
@@ -462,15 +520,6 @@ struct Instance {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct GpuLight {
-    pos_range: [f32; 4],
-    color_kind: [f32; 4],
-    dir_outer: [f32; 4],
-    inner: [f32; 4],
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
 struct Globals {
     /// Per view: multiview's two eyes, or `[0]` alone in single-view (scene.wgsl).
     view_proj: [[[f32; 4]; 4]; 2],
@@ -480,7 +529,11 @@ struct Globals {
     key_color: [f32; 4],
     ambient: [f32; 4],
     counts: [u32; 4],
-    lights: [GpuLight; MAX_LIGHTS],
+    lights: [GpuLight; FEW_LIGHTS],
+    /// The light grid (lit.wgsl), for a view with more lights than those.
+    grid: [[f32; 4]; 3],
+    grid_slices: [f32; 4],
+    grid_at: [u32; 4],
     /// The sky's colour and the fog's drawn density (lit.wgsl, `fog_amount`).
     fog: [f32; 4],
 }
@@ -491,6 +544,8 @@ const _: () = assert!(std::mem::size_of::<Globals>() as u64 <= SLOT);
 enum MeshKey {
     Sphere,
     Box,
+    /// The unit square in the XY plane that a face is drawn on (faces.rs).
+    Square,
     /// A unit-radius capsule whose half-height is this many 64ths of its radius.
     Capsule(u32),
     /// A mesh blob's own triangles (mesh.rs), mirrored (winding reversed) for an instance whose scale mirrors it.
@@ -513,6 +568,7 @@ struct Pipelines {
     main: wgpu::RenderPipeline,
     ghost: wgpu::RenderPipeline,
     outline: wgpu::RenderPipeline,
+    face: wgpu::RenderPipeline,
     overlay: wgpu::RenderPipeline,
 }
 
@@ -521,6 +577,8 @@ struct Pipelines {
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct OverlayUniform {
     model: [[f32; 4]; 4],
+    // Total angle, strip count and padding for the uniform's 16-byte alignment.
+    arc: [f32; 4],
 }
 
 /// The overlays' GPU side: the layout and the sampler, and a slot per overlay drawn (the most in one frame so far).
@@ -535,6 +593,7 @@ struct OverlayGpu {
 
 /// One overlay's uniform, and the image it shows with its texture and bind group.
 struct OverlaySlot {
+    vertices: u32,
     uniform: wgpu::Buffer,
     current: Option<SlotImage>,
 }
@@ -544,6 +603,23 @@ struct SlotImage {
     texture: wgpu::Texture,
     bind: wgpu::BindGroup,
 }
+
+/// Bind group 1, which every lit pipeline reads (lit.wgsl): the key light's shadow map, and the lights and masks of the
+/// views shaded through a light grid.
+struct Lighting {
+    bgl: wgpu::BindGroupLayout,
+    shadow_view: wgpu::TextureView,
+    sampler: wgpu::Sampler,
+    lights: wgpu::Buffer,
+    masks: wgpu::Buffer,
+    /// How many views the two buffers have room for.
+    views: u64,
+    bind: wgpu::BindGroup,
+}
+
+/// One view's block of [`Lighting::lights`] and of [`Lighting::masks`], in bytes.
+const LIGHTS_BLOCK: u64 = (MAX_LIGHTS * std::mem::size_of::<GpuLight>()) as u64;
+const MASKS_BLOCK: u64 = (MASKS * MASK_WORDS * 4) as u64;
 
 struct Targets {
     size: [u32; 2],
@@ -582,15 +658,128 @@ pub struct Renderer {
     globals: wgpu::Buffer,
     globals_slots: u64,
     globals_bg: wgpu::BindGroup,
-    shadow_view: wgpu::TextureView,
-    shadow_bg: wgpu::BindGroup,
+    lighting: Lighting,
     instances: wgpu::Buffer,
     instance_cap: u64,
     targets: Vec<Targets>,
     timer: Option<GpuTimer>,
     overlay: OverlayGpu,
+    /// The pictures and cards on objects (faces.rs).
+    faces: crate::faces::FaceGpu,
     /// The skinned avatars (skin.rs).
     skin: crate::skin::SkinGpu,
+    /// Each view's lights in its last frame: the headset's, then the other views' by their place.
+    light_memory: Vec<LightMemory>,
+    /// Shade every pixel with every light, grid or no grid: the image the grid's must equal.
+    #[cfg(test)]
+    every_light_everywhere: bool,
+    /// Captures remember their lights as a view does, in frames of this length.
+    #[cfg(test)]
+    capture_frame: Option<std::time::Duration>,
+}
+
+impl Lighting {
+    fn new(device: &wgpu::Device, shadow_size: u32) -> Lighting {
+        let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty,
+            count: None,
+        };
+        let storage = |size| wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Storage { read_only: true },
+            has_dynamic_offset: false,
+            min_binding_size: wgpu::BufferSize::new(size),
+        };
+        let shadow = wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Depth,
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        };
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("lighting"),
+            entries: &[
+                entry(0, shadow),
+                entry(1, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison)),
+                entry(2, storage(std::mem::size_of::<GpuLight>() as u64)),
+                entry(3, storage(4)),
+            ],
+        });
+        let shadow_view = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("shadow map"),
+                size: wgpu::Extent3d { width: shadow_size, height: shadow_size, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: SHADOW_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("shadow"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            compare: Some(wgpu::CompareFunction::LessEqual),
+            ..Default::default()
+        });
+        let views = 1;
+        let buffers = Self::buffers(device, views);
+        let bind = Self::bind(device, &bgl, &shadow_view, &sampler, &buffers);
+        let (lights, masks) = buffers;
+        Lighting { bgl, shadow_view, sampler, lights, masks, views, bind }
+    }
+
+    /// The lights' and the masks' buffers, with a block each for `views` views.
+    fn buffers(device: &wgpu::Device, views: u64) -> (wgpu::Buffer, wgpu::Buffer) {
+        let make = |label, size| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        (make("lights", views * LIGHTS_BLOCK), make("light masks", views * MASKS_BLOCK))
+    }
+
+    fn bind(
+        device: &wgpu::Device,
+        bgl: &wgpu::BindGroupLayout,
+        shadow_view: &wgpu::TextureView,
+        sampler: &wgpu::Sampler,
+        (lights, masks): &(wgpu::Buffer, wgpu::Buffer),
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("lighting"),
+            layout: bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(shadow_view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
+                wgpu::BindGroupEntry { binding: 2, resource: lights.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: masks.as_entire_binding() },
+            ],
+        })
+    }
+
+    /// Room for `views` views. Called before any view writes its block: growing starts the buffers afresh.
+    fn ensure_views(&mut self, device: &wgpu::Device, views: u64) {
+        if views > self.views {
+            self.views = views.next_power_of_two();
+            let buffers = Self::buffers(device, self.views);
+            self.bind = Self::bind(device, &self.bgl, &self.shadow_view, &self.sampler, &buffers);
+            (self.lights, self.masks) = buffers;
+        }
+    }
+
+    /// Upload view `slot`'s lights and masks, if it has a grid.
+    fn write(&self, queue: &wgpu::Queue, slot: u64, v: &ViewLights) {
+        if let Some(grid) = &v.grid {
+            queue.write_buffer(&self.lights, slot * LIGHTS_BLOCK, bytemuck::cast_slice(&v.lights));
+            queue.write_buffer(&self.masks, slot * MASKS_BLOCK, bytemuck::cast_slice(&grid.masks));
+        }
+    }
 }
 
 /// The lighting core every lit pipeline starts with (lit.wgsl): the globals and shadow bindings, the BRDF, the tone
@@ -600,7 +789,10 @@ pub const LIT_WGSL: &str = include_str!("lit.wgsl");
 /// The scene shader, single-view or multiview (scene.wgsl's header), after the lighting core.
 fn shader_source(multiview: bool) -> String {
     let (param, index) = if multiview { (", @builtin(view_index) view: u32", "view") } else { ("", "0u") };
-    format!("{LIT_WGSL}\n{}", include_str!("scene.wgsl")).replace("/*VIEW*/", param).replace("VIEW_INDEX", index)
+    let source = format!("{LIT_WGSL}\n{}", include_str!("scene.wgsl"));
+    #[cfg(test)]
+    let source = tests::with_test_response(source);
+    source.replace("/*VIEW*/", param).replace("VIEW_INDEX", index)
 }
 
 fn format_key(f: wgpu::TextureFormat) -> u32 {
@@ -631,30 +823,10 @@ impl Renderer {
                 count: None,
             }],
         });
-        let shadow_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("shadow"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Depth,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
-                    count: None,
-                },
-            ],
-        });
+        let lighting = Lighting::new(device, settings.shadow_size.max(1));
         let main_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("scene"),
-            bind_group_layouts: &[Some(&globals_bgl), Some(&shadow_bgl)],
+            bind_group_layouts: &[Some(&globals_bgl), Some(&lighting.bgl)],
             immediate_size: 0,
         });
         let shadow_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -687,21 +859,22 @@ impl Renderer {
         let skin = crate::skin::SkinGpu::new(
             device,
             &globals_bgl,
-            &shadow_bgl,
+            &lighting.bgl,
             crate::avatar::AvatarAsset::fox(),
             SHADOW_FORMAT,
         );
         drop(compiling);
-        let overlay = OverlayGpu::new(device, &globals_bgl, &shadow_bgl);
+        let overlay = OverlayGpu::new(device, &globals_bgl, &lighting.bgl);
+        let faces = crate::faces::FaceGpu::new(device, &globals_bgl, &lighting.bgl);
         let globals_slots = 4;
         let globals = Self::globals_buffer(device, globals_slots);
         let globals_bg = Self::globals_bind_group(device, &globals_bgl, &globals);
-        let (shadow_view, shadow_bg) = Self::shadow_target(device, &shadow_bgl, settings.shadow_size.max(1));
         let instance_cap = 1024;
         let instances = Self::instance_buffer(device, instance_cap);
         let mut meshes = BTreeMap::new();
         meshes.insert(MeshKey::Sphere, upload(device, sphere_mesh(32, 16)));
         meshes.insert(MeshKey::Box, upload(device, box_mesh()));
+        meshes.insert(MeshKey::Square, upload(device, square_mesh()));
         // A tracked hand's bones (hands.rs): every whole-number aspect up to MAX_BONE_ASPECT, made now so the first
         // tracked frame uploads nothing.
         for k in 1..=crate::hands::MAX_BONE_ASPECT {
@@ -726,14 +899,19 @@ impl Renderer {
             globals,
             globals_slots,
             globals_bg,
-            shadow_view,
-            shadow_bg,
+            lighting,
             instances,
             instance_cap,
             targets: Vec::new(),
             timer: None,
             overlay,
+            faces,
             skin,
+            light_memory: Vec::new(),
+            #[cfg(test)]
+            every_light_everywhere: false,
+            #[cfg(test)]
+            capture_frame: None,
         }
         .with_timer()
     }
@@ -781,41 +959,6 @@ impl Renderer {
         })
     }
 
-    fn shadow_target(
-        device: &wgpu::Device,
-        bgl: &wgpu::BindGroupLayout,
-        size: u32,
-    ) -> (wgpu::TextureView, wgpu::BindGroup) {
-        let view = device
-            .create_texture(&wgpu::TextureDescriptor {
-                label: Some("shadow map"),
-                size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: SHADOW_FORMAT,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            })
-            .create_view(&Default::default());
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("shadow"),
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            compare: Some(wgpu::CompareFunction::LessEqual),
-            ..Default::default()
-        });
-        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("shadow"),
-            layout: bgl,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&sampler) },
-            ],
-        });
-        (view, bg)
-    }
-
     fn instance_buffer(device: &wgpu::Device, cap: u64) -> wgpu::Buffer {
         device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("instances"),
@@ -839,10 +982,10 @@ impl Renderer {
             }
             let module = if multiview { self.module_mv.as_ref().expect("made above") } else { &self.module };
             let mask = multiview.then(|| std::num::NonZeroU32::new(0b11).expect("non-zero"));
-            let make = |label, vs, fs, cull, depth_write, blend: Option<wgpu::BlendState>| {
+            let make_with = |layout, label, vs, fs, cull, depth_write, blend: Option<wgpu::BlendState>| {
                 device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                     label: Some(label),
-                    layout: Some(&self.main_layout),
+                    layout: Some(layout),
                     vertex: wgpu::VertexState {
                         module,
                         entry_point: Some(vs),
@@ -869,6 +1012,8 @@ impl Renderer {
                     cache: None,
                 })
             };
+            let make =
+                |label, vs, fs, cull, write, blend| make_with(&self.main_layout, label, vs, fs, cull, write, blend);
             let overlay = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("overlay"),
                 layout: Some(&self.overlay.layout),
@@ -905,6 +1050,8 @@ impl Renderer {
             let p = Pipelines {
                 key,
                 overlay,
+                // Never culled: the shader knows a face's back by where the eye is.
+                face: make_with(&self.faces.layout, "face", "vs_face", "fs_face", None, true, None),
                 main: make("scene", "vs_main", "fs_main", Some(wgpu::Face::Back), true, None),
                 ghost: make(
                     "ghost",
@@ -937,6 +1084,11 @@ impl Renderer {
     /// Read mesh blobs from `source` (mesh.rs): the app's blob store. Without one, meshes draw as their stand-ins.
     pub fn set_mesh_source(&mut self, source: Arc<dyn crate::mesh::MeshSource>) {
         self.mesh_source = Some(source);
+    }
+
+    /// Read the images on objects from `source` (faces.rs). Without one, no picture or card is drawn.
+    pub fn set_face_source(&mut self, source: Arc<dyn crate::faces::FaceSource>) {
+        self.faces.source = Some(source);
     }
 
     /// The mesh an item draws with, and the model scale to draw it at, given the item's world scale.
@@ -1090,7 +1242,8 @@ impl Renderer {
         self.draw(scene, views, true)
     }
 
-    /// [`Renderer::render_views`], untimed when `timed` is false (captures, which run between frames).
+    /// [`Renderer::render_views`]. With `timed` false (captures, which run between frames) it is untimed, and picks its
+    /// lights without regard to the last frame's.
     pub(crate) fn draw(&mut self, scene: &Scene, views: &[EyeView<'_>], timed: bool) -> FrameStats {
         let t0 = std::time::Instant::now();
         let fresh = self.timer.as_mut().and_then(|t| t.harvest(&self.ctx.device));
@@ -1105,11 +1258,17 @@ impl Renderer {
 
         // One uniform slot per view, plus one for the shadow pass.
         let shadow_slot = views.len() as u64;
+        self.lighting.ensure_views(&self.ctx.device, shadow_slot);
         self.ensure_slots(shadow_slot + 1);
-        self.write_slot(shadow_slot, &self.globals_for(&p, [p.light_vp; 2], [Vec4::ZERO; 2], false));
+        let unlit = ViewLights::default();
+        self.write_slot(shadow_slot, &self.globals_for(&p, [p.light_vp; 2], [Vec4::ZERO; 2], (0, &unlit), false));
         for (i, v) in views.iter().enumerate() {
             let (vp, eye) = self.view_of(&p, &v.camera);
-            self.write_slot(i as u64, &self.globals_for(&p, [vp; 2], [eye; 2], !v.format.is_srgb()));
+            let lights = self.view_lights(&p, &[v.camera], (i as u64, timed.then_some(1 + i)), &mut stats);
+            self.write_slot(
+                i as u64,
+                &self.globals_for(&p, [vp; 2], [eye; 2], (i as u64, &lights), !v.format.is_srgb()),
+            );
         }
         for (i, v) in views.iter().enumerate() {
             self.target_for(i, v.size, v.format, samples, TargetUse { layers: 1, sampled_depth: false });
@@ -1180,12 +1339,16 @@ impl Renderer {
         let scene_slots: u64 = if multiview { 1 } else { 2 };
         let shadow_slot = scene_slots;
         self.ensure_slots(scene_slots + 1);
-        self.write_slot(shadow_slot, &self.globals_for(&p, [p.light_vp; 2], [Vec4::ZERO; 2], false));
+        let unlit = ViewLights::default();
+        self.write_slot(shadow_slot, &self.globals_for(&p, [p.light_vp; 2], [Vec4::ZERO; 2], (0, &unlit), false));
+        // Both eyes are one view: the same lights, or a light at the edge would show in one eye alone.
+        let lights = self.view_lights(&p, &eyes, (0, Some(0)), &mut stats);
         if multiview {
-            self.write_slot(0, &self.globals_for(&p, [views[0].0, views[1].0], [views[0].1, views[1].1], encode));
+            let (vps, at) = ([views[0].0, views[1].0], [views[0].1, views[1].1]);
+            self.write_slot(0, &self.globals_for(&p, vps, at, (0, &lights), encode));
         } else {
             for (i, (vp, eye)) in views.iter().enumerate() {
-                self.write_slot(i as u64, &self.globals_for(&p, [*vp; 2], [*eye; 2], encode));
+                self.write_slot(i as u64, &self.globals_for(&p, [*vp; 2], [*eye; 2], (0, &lights), encode));
             }
         }
         let base = STEREO_TARGETS;
@@ -1302,6 +1465,22 @@ impl Renderer {
                 ranges.push((pass, *k, start..all.len() as u32));
             }
         }
+        // The faces: an instance each, since each has a texture of its own.
+        let faces: Vec<DrawFace> = self
+            .faces
+            .prepare(&self.ctx, &scene.faces, self.frames)
+            .into_iter()
+            .map(|(texture, f)| {
+                let both = matches!(f.face.shows, pe_seams::Shows::Picture { both_sides: true, .. });
+                all.push(Instance {
+                    model: anchored_model(anchor, &f.pose, [f.size[0], f.size[1], 1.0]).to_cols_array_2d(),
+                    color: [1.0; 4],
+                    emissive_rough: [0.0, 0.0, 0.0, FACE_ROUGHNESS],
+                    params: [f32::from(u8::from(both)), 0.0, 0.0, 0.0],
+                });
+                DrawFace { texture, instance: all.len() as u32 - 1, front: f.front }
+            })
+            .collect();
         stats.instances = all.len() as u32;
         if all.len() as u64 > self.instance_cap {
             self.instance_cap = (all.len() as u64).next_power_of_two();
@@ -1311,52 +1490,12 @@ impl Renderer {
             self.ctx.queue.write_buffer(&self.instances, 0, bytemuck::cast_slice(&all));
         }
 
-        // Lights: the first directional light is the key; the rest, nearest and brightest first, up to 16.
+        // The first directional light is the key; each view picks from the rest (lights.rs).
         let env = scene.environment;
-        let mut key_dir = Vec3::from(env.key_dir).normalize_or(Vec3::NEG_Y);
-        let mut key_color = Vec3::from(env.key_color);
-        let mut rest: Vec<(f64, GpuLight)> = Vec::new();
-        let mut key_taken = false;
-        for l in &scene.lights {
-            let dir = (l.pose.rot * DVec3::NEG_Z).normalize();
-            let color = Vec3::from(l.light.color) * l.light.intensity;
-            match l.light.kind {
-                LightKind::Directional if !key_taken => {
-                    key_taken = true;
-                    key_dir = dir.as_vec3();
-                    key_color = color;
-                }
-                kind => {
-                    let rel = offset_vec(l.pose.pos - anchor);
-                    let (k, outer, inner) = match kind {
-                        LightKind::Point => (0.0, -1.0, -1.0),
-                        LightKind::Spot { inner_angle, outer_angle } => {
-                            let (outer, inner) = spot_edges(inner_angle, outer_angle);
-                            (1.0, outer, inner)
-                        }
-                        LightKind::Directional => (2.0, -1.0, -1.0),
-                    };
-                    let score =
-                        if k == 2.0 { f64::MAX } else { l.light.intensity as f64 / rel.length_squared().max(1.0) };
-                    rest.push((
-                        score,
-                        GpuLight {
-                            pos_range: [rel.x as f32, rel.y as f32, rel.z as f32, l.light.range],
-                            color_kind: [color.x, color.y, color.z, k],
-                            dir_outer: [dir.x as f32, dir.y as f32, dir.z as f32, outer],
-                            inner: [inner, 0.0, 0.0, 0.0],
-                        },
-                    ));
-                }
-            }
-        }
-        rest.sort_by(|a, b| b.0.total_cmp(&a.0));
-        rest.truncate(MAX_LIGHTS);
-        stats.lights = rest.len() as u32 + 1;
-        let mut lights = [GpuLight::zeroed(); MAX_LIGHTS];
-        for (i, (_, l)) in rest.iter().enumerate() {
-            lights[i] = *l;
-        }
+        let lights = FrameLights::new(&scene.lights, anchor);
+        let (key_dir, key_color) = lights
+            .key
+            .unwrap_or_else(|| (Vec3::from(env.key_dir).normalize_or(Vec3::NEG_Y), Vec3::from(env.key_color)));
 
         // The key light's shadow: an orthographic box around the anchor.
         let e = env.shadow_extent.max(0.1);
@@ -1371,6 +1510,7 @@ impl Renderer {
         Prepared {
             overlays,
             ranges,
+            faces,
             anchor,
             light_vp,
             key_dir,
@@ -1379,7 +1519,6 @@ impl Renderer {
             sky: env.sky,
             fog_density: env.drawn_fog_density(),
             lights,
-            light_count: rest.len() as u32,
             shadows: self.settings.shadow_size > 0,
         }
     }
@@ -1390,9 +1529,52 @@ impl Renderer {
         (cam.projection() * view_m, eye.extend(self.settings.outline_width))
     }
 
-    fn globals_for(&self, p: &Prepared, view_proj: [Mat4; 2], eye: [Vec4; 2], encode_srgb: bool) -> Globals {
+    /// The lights a view of `eyes` draws with, counted into `stats` and, when they need a grid, uploaded to the view's
+    /// block. `at`: that block, and the view's place in `light_memory`, `None` for a picture on its own.
+    fn view_lights(
+        &mut self,
+        p: &Prepared,
+        eyes: &[Camera],
+        at: (u64, Option<usize>),
+        stats: &mut FrameStats,
+    ) -> ViewLights {
+        let (slot, place) = at;
+        #[cfg(test)]
+        let place = place.or(self.capture_frame.map(|_| 0));
+        let most = Limits { lights: self.settings.max_lights as usize, load: self.settings.max_light_load };
+        if let Some(k) = place.filter(|k| self.light_memory.len() <= *k) {
+            self.light_memory.resize_with(k + 1, LightMemory::default);
+        }
+        let mut memory = place.map(|k| &mut self.light_memory[k]);
+        if let Some(m) = &mut memory {
+            #[cfg(not(test))]
+            m.tick(std::time::Instant::now());
+            // A software adapter's frames can take seconds, so a test says how long one is.
+            #[cfg(test)]
+            m.advance(self.capture_frame.unwrap_or_default());
+        }
+        let v = p.lights.for_view(eyes, most, memory);
+        #[cfg(test)]
+        let v = if self.every_light_everywhere { v.everywhere() } else { v };
+        stats.lights = stats.lights.max(v.lights.len() as u32 + 1);
+        stats.lights_left_out = stats.lights_left_out.max(v.left_out as u32);
+        stats.light_load = stats.light_load.max(v.load);
+        self.lighting.write(&self.ctx.queue, slot, &v);
+        v
+    }
+
+    /// One pass's uniforms. `lights`: its view's, and the block they were uploaded to ([`Renderer::view_lights`]).
+    fn globals_for(
+        &self,
+        p: &Prepared,
+        view_proj: [Mat4; 2],
+        eye: [Vec4; 2],
+        lights: (u64, &ViewLights),
+        encode_srgb: bool,
+    ) -> Globals {
         let (k, c, a) = (p.key_dir, p.key_color, p.ambient);
-        Globals {
+        let (slot, view) = lights;
+        let mut g = Globals {
             view_proj: view_proj.map(|m| m.to_cols_array_2d()),
             light_vp: p.light_vp.to_cols_array_2d(),
             eye: eye.map(|e| e.to_array()),
@@ -1400,10 +1582,20 @@ impl Renderer {
             key_color: [c.x, c.y, c.z, 0.0],
             ambient: [a.x, a.y, a.z, 0.0],
             // A target without an sRGB format gets the transfer applied in the shader (review L1).
-            counts: [p.light_count, encode_srgb as u32, 0, 0],
-            lights: p.lights,
+            counts: [view.lights.len() as u32, encode_srgb as u32, 0, 0],
             fog: [p.sky[0], p.sky[1], p.sky[2], p.fog_density],
+            ..Globals::zeroed()
+        };
+        match &view.grid {
+            None => g.lights[..view.lights.len()].copy_from_slice(&view.lights),
+            Some(grid) => {
+                g.grid = grid.place.rows;
+                g.grid_slices = [grid.place.scale, grid.place.bias, 0.0, 0.0];
+                let words = view.lights.len().div_ceil(32) as u32;
+                g.grid_at = [slot as u32 * MAX_LIGHTS as u32, slot as u32 * (MASKS * MASK_WORDS) as u32, words, 0];
+            }
         }
+        g
     }
 
     fn ensure_slots(&mut self, needed: u64) {
@@ -1430,7 +1622,7 @@ impl Renderer {
             label: Some("shadow"),
             color_attachments: &[],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: &self.shadow_view,
+                view: &self.lighting.shadow_view,
                 depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
                 stencil_ops: None,
             }),
@@ -1496,12 +1688,17 @@ impl Renderer {
         rp.set_viewport(0.0, 0.0, t.extent[0] as f32, t.extent[1] as f32, 0.0, 1.0);
         rp.set_scissor_rect(0, 0, t.extent[0], t.extent[1]);
         rp.set_bind_group(0, &self.globals_bg, &[(slot * SLOT) as u32]);
-        rp.set_bind_group(1, &self.shadow_bg, &[]);
+        rp.set_bind_group(1, &self.lighting.bind, &[]);
         // The avatars first: opaque, so before anything blended.
         draws += self.skin.draw(&mut rp, pl.key);
         rp.set_vertex_buffer(1, self.instances.slice(..));
-        let mut overlay_drawn = false;
+        let (mut overlay_drawn, mut faces_drawn) = (false, false);
         for (pass, k, r) in &p.ranges {
+            // Opaque, so before anything blended.
+            if *pass > 0 && !faces_drawn {
+                draws += self.faces_draw(&mut rp, p, pl, false);
+                faces_drawn = true;
+            }
             if *pass == 3 && !overlay_drawn {
                 draws += self.overlay_draw(&mut rp, p, pl);
                 overlay_drawn = true;
@@ -1517,8 +1714,28 @@ impl Renderer {
             rp.draw_indexed(0..m.n, 0, r.clone());
             draws += 1;
         }
+        if !faces_drawn {
+            draws += self.faces_draw(&mut rp, p, pl, false);
+        }
         if !overlay_drawn {
             draws += self.overlay_draw(&mut rp, p, pl);
+        }
+        draws + self.faces_draw(&mut rp, p, pl, true)
+    }
+
+    /// The faces on the front items, or on the rest.
+    fn faces_draw(&self, rp: &mut wgpu::RenderPass<'_>, p: &Prepared, pl: &Pipelines, front: bool) -> u32 {
+        let mut draws = 0;
+        for f in p.faces.iter().filter(|f| f.front == front) {
+            if draws == 0 {
+                let m = &self.meshes[&MeshKey::Square];
+                rp.set_pipeline(&pl.face);
+                rp.set_vertex_buffer(0, m.vb.slice(..));
+                rp.set_index_buffer(m.ib.slice(..), wgpu::IndexFormat::Uint32);
+            }
+            rp.set_bind_group(2, self.faces.bind(f.texture), &[]);
+            rp.draw_indexed(0..6, 0, f.instance..f.instance + 1);
+            draws += 1;
         }
         draws
     }
@@ -1532,7 +1749,7 @@ impl Renderer {
                 rp.set_pipeline(&pl.overlay);
             }
             rp.set_bind_group(2, bg, &[]);
-            rp.draw(0..6, 0..1);
+            rp.draw(0..self.overlay.slots[k].vertices, 0..1);
             draws += 1;
         }
         draws
@@ -1605,11 +1822,25 @@ impl Renderer {
         self.overlay.order.clear();
         for (ov, k) in valid.iter().zip(assigned) {
             let k = k.expect("every overlay was given a slot");
-            let model = anchored_model(anchor, &ov.pose, [ov.size[0], ov.size[1], 1.0]);
+            // Tessellate the same image in one draw. At 64 strips per radian, the
+            // largest chord departs from a metre-radius cylinder by about 31 micrometres.
+            let [w, h] = ov.size;
+            let (scale, angle, strips) = match ov.radius {
+                Some(r) if r.is_finite() && r > 0. => {
+                    let angle = w / r;
+                    ([r, h, r], angle, (angle * 64.).ceil().clamp(1., 256.) as u32)
+                }
+                _ => ([w, h, 1.], 0., 1),
+            };
+            self.overlay.slots[k].vertices = strips * 6;
+            let model = anchored_model(anchor, &ov.pose, scale);
             self.ctx.queue.write_buffer(
                 &self.overlay.slots[k].uniform,
                 0,
-                bytemuck::bytes_of(&OverlayUniform { model: model.to_cols_array_2d() }),
+                bytemuck::bytes_of(&OverlayUniform {
+                    model: model.to_cols_array_2d(),
+                    arc: [angle, strips as f32, 0., 0.],
+                }),
             );
             self.overlay.order.push(k);
         }
@@ -1752,10 +1983,18 @@ struct PassTarget<'a> {
     encode: bool,
 }
 
+/// One face to draw: its texture among the renderer's faces, and its instance.
+struct DrawFace {
+    texture: usize,
+    instance: u32,
+    front: bool,
+}
+
 /// One frame's shared inputs: instance ranges, lights and the shadow box.
 struct Prepared {
     /// Pass 0 opaque, 1 ghosts, 2 outlines, 3 the front items (drawn after the overlay).
     ranges: Vec<(u8, MeshKey, std::ops::Range<u32>)>,
+    faces: Vec<DrawFace>,
     /// The overlays' uniforms and textures uploaded, in their slots 0.. in order: draw that many.
     overlays: usize,
     anchor: Pos,
@@ -1765,8 +2004,7 @@ struct Prepared {
     ambient: Vec3,
     sky: [f32; 3],
     fog_density: f32,
-    lights: [GpuLight; MAX_LIGHTS],
-    light_count: u32,
+    lights: FrameLights,
     shadows: bool,
 }
 
@@ -1856,7 +2094,7 @@ impl OverlayGpu {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        OverlaySlot { uniform, current: None }
+        OverlaySlot { uniform, current: None, vertices: 6 }
     }
 
     fn upload(
@@ -2036,42 +2274,19 @@ fn box_mesh() -> (Vec<Vertex>, Vec<u32>) {
     (v, idx)
 }
 
-/// The gap the shader's cone falloff keeps between its edges' cosines.
-const SPOT_EDGE_GAP: f32 = 1e-4;
-
-/// A spot light's cone as the shader's `smoothstep(outer, inner, cos)` takes it: the cosines of the outer and inner
-/// angles, the inner at least [`SPOT_EDGE_GAP`] above the outer. WGSL leaves `smoothstep` undefined for equal edges
-/// (a NaN on some GPUs), and pe-world allows a hard-edged cone, inner == outer, down to 0 == 0 (@design-reviewer's Low
-/// on ws/spot-lights). The cone keeps its outer edge; a hard edge becomes a 1e-4 ramp inside it.
-fn spot_edges(inner_angle: f32, outer_angle: f32) -> (f32, f32) {
-    let outer = outer_angle.cos();
-    (outer, inner_angle.cos().max(outer + SPOT_EDGE_GAP))
+/// The square from -0.5 to 0.5 in the XY plane, toward +Z: a face, at its size.
+fn square_mesh() -> (Vec<Vertex>, Vec<u32>) {
+    let corner = |x, y| Vertex { pos: [x, y, 0.0], normal: [0.0, 0.0, 1.0] };
+    let v = vec![corner(-0.5, -0.5), corner(0.5, -0.5), corner(0.5, 0.5), corner(-0.5, 0.5)];
+    (v, vec![0, 1, 2, 0, 2, 3])
 }
+
+/// A picture's surface: matt paper, so no highlight hides it.
+const FACE_ROUGHNESS: f32 = 0.9;
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// WGSL's smoothstep, as scene.wgsl uses it for the cone.
-    fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
-        let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
-        t * t * (3.0 - 2.0 * t)
-    }
-
-    /// A hard-edged spot (inner == outer, 0 == 0 too) keeps its edges apart, so the falloff is defined everywhere;
-    /// a soft one is unchanged.
-    #[test]
-    fn spot_edges_never_meet() {
-        for a in [0.0f32, 0.1, 0.5, 1.0, std::f32::consts::FRAC_PI_2] {
-            let (outer, inner) = spot_edges(a, a);
-            assert!(inner - outer >= SPOT_EDGE_GAP * 0.99, "angle {a}: {outer} {inner}");
-            for cd in [-1.0f32, 0.0, outer - 1e-3, outer, outer + 5e-5, inner, 1.0] {
-                assert!(smoothstep(outer, inner, cd).is_finite(), "angle {a}, cos {cd}");
-            }
-            assert_eq!(smoothstep(outer, inner, outer - 1e-3), 0.0, "outside the cone: dark");
-        }
-        assert_eq!(spot_edges(0.2, 0.6), (0.6f32.cos(), 0.2f32.cos()), "a soft cone as it was");
-    }
 
     fn winding_outward((v, idx): (Vec<Vertex>, Vec<u32>)) {
         let mut checked = 0;
@@ -2108,6 +2323,178 @@ mod tests {
         assert!(!compile(&mv, base | naga::valid::Capabilities::MULTIVIEW).expect("multiview").is_empty());
         assert!(compile(&mv, base).is_err(), "the multiview variant does not use view_index");
         assert!(!compile(include_str!("depth_copy.wgsl"), base).expect("depth resolve").is_empty());
+    }
+
+    thread_local! {
+        /// Shaders made on this thread light the scene through lit.wgsl's `next_light` ([`WITH_ITERATOR`]).
+        static BY_ITERATOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// `shade_at`'s own arithmetic, written as a shader with its own response would be.
+    const WITH_ITERATOR: &str = "
+fn shade_by_iterator(world: vec3<f32>, normal: vec3<f32>, eye: vec3<f32>, base: vec3<f32>, emissive: vec3<f32>,
+                     roughness: f32, metal: f32) -> vec3<f32> {
+    let n = normalize(normal);
+    let v = normalize(eye - world);
+    let rough = clamp(roughness, 0.04, 1.0);
+    let key = key_sample(world, n);
+    var c = g.ambient.rgb * base * (1.0 - 0.5 * metal);
+    c += brdf(n, v, key.dir, base, rough, metal) * key.color * key.strength;
+    var found = lights_at(world);
+    for (var i = next_light(&found); i >= 0; i = next_light(&found)) {
+        let s = light_sample(i, world);
+        c += brdf(n, v, s.dir, base, rough, metal) * s.color * s.strength;
+    }
+    return c + emissive;
+}
+";
+
+    /// The scene's source, its response swapped for [`WITH_ITERATOR`]'s when a test asks.
+    pub(super) fn with_test_response(source: String) -> String {
+        if !BY_ITERATOR.get() {
+            return source;
+        }
+        let call = "return shade_at(";
+        assert_eq!(source.matches(call).count(), 1, "scene.wgsl shades in one place");
+        source.replace(call, "return shade_by_iterator(") + WITH_ITERATOR
+    }
+
+    /// A floor with a dozen balls on it, under the first `n` of two hundred coloured lamps in rows above it, a third
+    /// of them spots.
+    fn lamp_field(n: usize) -> Scene {
+        use pe_seams::{Light, LightKind, Offset};
+        let at = |p: [f64; 3]| Pos::ORIGIN.checked_add(Offset(p)).unwrap();
+        let item = |p: [f64; 3], shape, radius| DrawItem {
+            id: ObjectId::NONE,
+            pose: WorldPose { pos: at(p), rot: DQuat::IDENTITY },
+            scale: [1.0; 3],
+            shape,
+            appearance: DEFAULT_APPEARANCE,
+            radius,
+            outline: None,
+            ghost: None,
+        };
+        let mut s = Scene::default();
+        s.items.push(item([0.0, -0.05, -8.0], Shape::Box { half_extents: [12.0, 0.05, 12.0] }, 17.0));
+        for i in 0..12 {
+            let a = i as f64;
+            s.items.push(item([(a * 2.4).sin() * 5.0, 0.4, -3.0 - a], Shape::Sphere { radius: 0.4 }, 0.4));
+        }
+        for i in 0..n {
+            let kind =
+                if i % 3 == 0 { LightKind::Spot { inner_angle: 0.3, outer_angle: 0.7 } } else { LightKind::Point };
+            let color = [(i % 3) as f32 * 0.5, (i % 5) as f32 * 0.25, (i % 7) as f32 / 6.0];
+            let p = [(i % 20) as f64 - 9.5, 0.9, (i / 20) as f64 * -1.8];
+            s.lights.push(LightItem {
+                id: ObjectId::NONE,
+                pose: WorldPose { pos: at(p), rot: DQuat::from_rotation_x(-1.3) },
+                light: Light { kind, color, intensity: 2.0, range: 1.0 + (i % 4) as f32 },
+            });
+        }
+        s
+    }
+
+    /// A camera `y` m over the lamp field's near edge, tilted by `tilt`.
+    fn field_camera(y: f64, tilt: f64) -> Camera {
+        use crate::camera::{DepthRange, Fov};
+        let pos = Pos::ORIGIN.checked_add(pe_seams::Offset([0.3, y, 0.5])).unwrap();
+        let pose = WorldPose { pos, rot: DQuat::from_rotation_x(tilt) };
+        Camera::placed(pose, Fov::symmetric(1.2, 16.0 / 9.0), DepthRange::DESKTOP)
+    }
+
+    fn software_renderer() -> Option<crate::testing::TestRenderer> {
+        crate::testing::TestRenderer::new(crate::gpu::AdapterChoice::SoftwareOnly, RenderSettings::default())
+    }
+
+    fn drawn(r: &mut Renderer, s: &Scene, cam: Camera) -> Vec<u8> {
+        let p = r.capture(s, cam, [320, 180]).expect("capture");
+        p.wait(&r.context().device, std::time::Duration::from_secs(120)).expect("readback").rgba
+    }
+
+    fn differing(a: &[u8], b: &[u8]) -> usize {
+        a.chunks(4).zip(b.chunks(4)).filter(|(a, b)| a != b).count()
+    }
+
+    /// Two hundred lamps drawn through the grid give, byte for byte, the image drawn with every light at every pixel:
+    /// the grid leaves out only lights that add nothing. From low over the floor, where each column runs deepest, and
+    /// from standing height among the lamps.
+    #[test]
+    fn the_grid_draws_what_every_light_everywhere_draws() {
+        let Some(mut r) = software_renderer() else { return };
+        let s = lamp_field(200);
+        for (y, tilt) in [(0.5, -0.05), (1.6, -0.5)] {
+            let cam = field_camera(y, tilt);
+            let most = Limits { lights: MAX_LIGHTS, load: 16 };
+            let v = FrameLights::new(&s.lights, cam.pose.pos).for_view(&[cam], most, None);
+            assert!(v.grid.is_some(), "from {y} m the view has only {} lights: no grid", v.lights.len());
+            r.every_light_everywhere = false;
+            let grid = drawn(&mut r, &s, cam);
+            r.every_light_everywhere = true;
+            let all = drawn(&mut r, &s, cam);
+            assert_eq!(differing(&grid, &all), 0, "pixels differ from {y} m");
+        }
+    }
+
+    /// Lamps that lose their places and get them back do so by small steps on the screen, and end at the picture a
+    /// capture on its own gives.
+    #[test]
+    fn lamps_past_the_limit_fade_out_and_in() {
+        let Some(mut r) = software_renderer() else { return };
+        // Forty alike without an end, in rows ahead: the far rows go first, and the floor under them darkens.
+        let mut s = lamp_field(40);
+        for (i, l) in s.lights.iter_mut().enumerate() {
+            let p = [(i % 8) as f64 * 0.7 - 2.45, 0.9, -2.0 - (i / 8) as f64];
+            l.pose.pos = Pos::ORIGIN.checked_add(pe_seams::Offset(p)).unwrap();
+            l.light = pe_seams::Light { kind: pe_seams::LightKind::Point, color: [1.0; 3], intensity: 0.2, range: 0.0 };
+        }
+        let cam = field_camera(1.6, -0.5);
+        let alone = |r: &mut Renderer, load| {
+            r.settings.max_light_load = load;
+            drawn(r, &s, cam)
+        };
+        // Lights already drawn may add up to one more than the limit, so a fade down to 24 ends on 25.
+        let (many, few) = (alone(&mut r, 40), alone(&mut r, 25));
+        let worst = |a: &[u8], b: &[u8]| a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+        let whole = worst(&many, &few);
+        assert!(whole > 30, "the test shows nothing: {whole} levels between 40 lamps and 25");
+        r.capture_frame = Some(std::time::Duration::from_millis(20));
+        r.settings.max_light_load = 40;
+        let mut last = drawn(&mut r, &s, cam);
+        assert_eq!(worst(&last, &many), 0, "a view's first frame");
+        for (load, end) in [(24, &few), (40, &many)] {
+            r.settings.max_light_load = load;
+            for frame in 0..60 {
+                let now = drawn(&mut r, &s, cam);
+                let step = worst(&now, &last);
+                assert!(step <= whole / 3, "to {load}, frame {frame}: {step} of {whole} levels at once");
+                last = now;
+            }
+            assert!(worst(&last, end) <= 1, "to {load}: the end is {} levels off", worst(&last, end));
+        }
+    }
+
+    /// A shader that lights a surface through `next_light` with `shade_at`'s own arithmetic draws `shade_at`'s image:
+    /// it is given the same lights, with a grid, without one and with no light but the key. Within 1 of 255, since a
+    /// compiler may group the same sums in its own way.
+    #[test]
+    fn a_shader_that_walks_the_lights_draws_what_shade_at_draws() {
+        let cam = field_camera(1.6, -0.5);
+        let images = |by_iterator: bool| -> Option<Vec<Vec<u8>>> {
+            BY_ITERATOR.set(by_iterator);
+            let r = software_renderer();
+            let out = r.map(|mut r| [0, 12, 200].map(|n| drawn(&mut r, &lamp_field(n), cam)).to_vec());
+            BY_ITERATOR.set(false);
+            out
+        };
+        let (Some(built_in), Some(walked)) = (images(false), images(true)) else { return };
+        for (k, (a, b)) in built_in.iter().zip(&walked).enumerate() {
+            let worst = a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max();
+            assert!(worst <= Some(1), "image {k}: a pixel is {worst:?} levels off");
+        }
+        assert!(
+            differing(&built_in[0], &built_in[1]) > 500 && differing(&built_in[1], &built_in[2]) > 500,
+            "lamps light"
+        );
     }
 
     #[test]
