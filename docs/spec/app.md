@@ -1906,10 +1906,17 @@ joinable server. no more join codes"), with U4 (manual IP, favourites and LAN on
   and a change any time after it is kept (@design-reviewer's Medium on Q6 slice 1). Other domains start it off.
 - **This machine's choice carries over** (the bug of 11-29: it reset on every domain change): each change of joinable or
   the network level that applies is this machine's own choice, kept in `who-may-join.txt` beside the identity
-  (`address::load_carried`: `lan joinable` or `anyone closed`; an older build's single word still reads, `closed` as LAN
-  and VPN, not joinable; LAN and VPN, joinable, until it makes one). Every session this machine opens takes it as its
-  first admin edit where the world's settings differ (`address::carry_over`); a member that joins takes the domain's as
-  they are, and applies no carried choice there. A joiner is an admin, so it may change the level too: the change is the
+  (`address::load_carried`: `lan joinable`, `anyone closed`, or `unset closed` while no level was chosen; an older
+  build's single word still reads, `closed` as LAN and VPN, not joinable; LAN and VPN, joinable, until it makes one).
+  **The home has a network level of its own** (`address::HomeReach`, @design-reviewer): `domain.toml`'s `network`, LAN
+  and VPN until its player chooses Anyone in the home itself. A level chosen in another domain never reaches it, one
+  chosen in it reaches no other, and another admin's change there holds for that session only: meanwhile the row reads
+  "Network: LAN and VPN now, Anyone next time", and the level here can be pressed to keep it. The saver writes a change
+  within its 250 ms wake, not at the next autosave, so a crash doesn't undo it. What stands in for a home that can't
+  open is at LAN and VPN. So a home whose Private is switched off isn't opened to the Internet by an earlier choice.
+  Joinable carries over to it as to any other. Every session this machine opens takes its choice as its first admin edit
+  where the world's settings differ (`address::carry_over`); a member that joins takes the domain's as they are, and
+  applies no carried choice there. A joiner is an admin, so it may change the level too: the change is the
   domain's, for every member, and, like any change made on this machine, it also becomes this machine's carried choice
   for the domains it opens later (xr-eng's N3: accepted as is). The Sessions page says the level on every member's
   status lines ("Who may join: LAN and VPN (join at this machine's address)"), so a closed domain shows.

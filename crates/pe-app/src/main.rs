@@ -960,7 +960,7 @@ fn main() {
         }
         port_check(options.listen);
         // Who may join the sessions this machine opens: its own last choice, carried over every domain change (the
-        // user's bug, 11-29), LAN and VPN until it makes one.
+        // user's bug, 11-29), LAN and VPN until it makes one. The home has a network level of its own.
         let dir = identity.parent().map_or_else(|| std::path::PathBuf::from("."), std::path::Path::to_path_buf);
         let (reach, joinable) = pe_app::address::load_carried(&dir);
         // (Q6) Whether this machine answers browse requests, and its log of copies taken from it.
@@ -969,7 +969,8 @@ fn main() {
         // (Q6 slice 3b) Browsing other domains without joining them, as this machine.
         pe_app::browsing::install(seed);
         let j = if joinable { "joinable" } else { "not joinable" };
-        pe_app::out!("address: the domains this machine opens: {j}, network {}", reach.label());
+        let net = reach.unwrap_or(pe_app::address::NEW_REACH).label();
+        pe_app::out!("address: the domains this machine opens: {j}, network {net}; the home has its own");
     }
     let mcp: Option<session::McpOpts> = mcp_wanted.then(|| {
         let (name, agent, pipe, http) =

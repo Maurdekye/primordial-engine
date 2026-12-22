@@ -838,6 +838,12 @@ pub fn start_with(
     // (The Private item) Its Private and invited list are the genesis's (world logic sets them), written back by the
     // saver.
     let home_private = home.as_ref().map(|h| (h.settings.private, h.settings.invited.clone()));
+    // Its network level is its own, never the last one chosen elsewhere; safe mode's courtyard and built-ins standing in
+    // for it have one for the session alone.
+    let home_reach: Option<crate::address::HomeReach> = running.is_home.then(|| {
+        let own = home.as_ref().map(|h| h.settings.reach);
+        Arc::new(Mutex::new(own.unwrap_or(pe_world::components::Reach::Lan)))
+    });
     // Set once the carry-over has ended; the saver writes the world's value back only from then on.
     let browsable_carried = Arc::new(std::sync::atomic::AtomicBool::new(false));
     // Safe mode's courtyard has the home's scenery too, but isn't the home.
@@ -869,6 +875,7 @@ pub fn start_with(
     if let (Some(Home { store, content, lock, older_played, before, .. }), Some(line)) = (home, home_line) {
         let browsable = (home_browsable.unwrap_or(false), browsable_carried.clone());
         let private = home_private.clone().unwrap_or((true, Vec::new()));
+        let own_reach = home_reach.clone().unwrap_or_else(|| Arc::new(Mutex::new(pe_world::components::Reach::Lan)));
         let mut told = !older_played;
         if let (true, Some(md)) = (older_played, &running.my_domain) {
             md.warn(Some(OLDER_PLAYED.into()));
@@ -880,7 +887,7 @@ pub fn start_with(
         }
         let shared = ports.shared.clone();
         let saver = lock.and_then(|lock| {
-            crate::home::Saver::start(store, lock, shared, line, WORLD_SEED, &content, browsable, private)
+            crate::home::Saver::start(store, lock, shared, line, WORLD_SEED, &content, browsable, private, own_reach)
                 .map_err(|e| e.to_string())
         });
         match saver {
@@ -932,10 +939,10 @@ pub fn start_with(
                 vec![Box::new(crate::media::Bring)],
             );
         }
-        let access = crate::address::make_access(ports.api(), me);
+        let access = crate::address::make_access(ports.api(), me, home_reach);
         if !matches!(running.role, Role::Joiner { .. }) {
-            // The creator's own last choice of who may join, not the world's default (the user's bug, 11-29). A member
-            // that joined takes the domain's as it is.
+            // The creator's own last choice of who may join, not the world's default (the user's bug, 11-29); the home
+            // has a network level of its own. A member that joined takes the domain's as it is.
             crate::address::carry_over(&access);
             if let Some(b) = home_browsable {
                 crate::address::carry_browsable(&access, b, browsable_carried.clone());
@@ -3358,6 +3365,54 @@ mod tests {
         assert_eq!(access_now(&third).map(|a| a.private), Some(false), "it opens not Private");
         assert_eq!(invited(&third), [me, friend], "its list kept");
         third.stop(&AtomicBool::new(false));
+        let _ = std::fs::remove_dir_all(store.dir());
+    }
+
+    /// (@design-reviewer) A session of the home takes the home's own network level, not the last one chosen elsewhere,
+    /// and so does what stands in for a home that can't be opened (LAN and VPN, for the session). Any other domain has
+    /// none of its own. A level chosen in the home is in `domain.toml` at once, not at the next autosave: a crash right
+    /// after doesn't open the home to anyone again.
+    #[test]
+    fn a_home_session_has_its_own_network_level_and_writes_a_change_at_once() {
+        use pe_world::components::Reach;
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let mut spec = spec(247, free_port());
+        spec.preset = pe_world::preset::Preset::Home;
+        let store = crate::home::Store::beside(&spec.identity);
+        let _ = std::fs::remove_dir_all(store.dir());
+        std::fs::create_dir_all(store.dir()).unwrap();
+        store.save_settings(&crate::home::Settings { reach: Reach::Anyone, ..Default::default() }).unwrap();
+        let kept = kept();
+        let own = |r: &Running| r.access.as_ref().expect("its access").own_reach();
+        let home = start(&spec, &kept, &Start::Open, &AtomicBool::new(false), 1).expect("My Domain");
+        assert!(home.home.is_some(), "it saves");
+        assert_eq!(own(&home), Some(Reach::Anyone), "the level its player chose there");
+        let access = home.access.clone().expect("its access");
+        assert!(until(LIVENESS, || access.read_now().is_ok_and(|a| a.reach == Reach::Anyone)), "its world takes it");
+        access.set_reach(Reach::Lan);
+        assert!(until(LIVENESS, || own(&home) == Some(Reach::Lan)), "{:?}", access.status());
+        let written = || store.read_settings().is_ok_and(|s| s.reach == Reach::Lan);
+        assert!(until(crate::home::SAVE_EVERY / 3, written), "in domain.toml without waiting for an autosave");
+        home.stop(&AtomicBool::new(false));
+        // A home a later version saved: the built-ins stand in for it, at LAN and VPN.
+        std::fs::write(store.dir().join(crate::home::CONTENT), crate::home::newer_home()).unwrap();
+        let instead = start(&spec, &kept, &Start::Open, &AtomicBool::new(false), 2).expect("the built-ins");
+        assert_eq!((instead.home_refused, own(&instead)), (Some(HOME_IS_NEWER), Some(Reach::Lan)));
+        instead.stop(&AtomicBool::new(false));
+        // Safe mode's courtyard too.
+        spec.safe = true;
+        let safe = start(&spec, &kept, &Start::Open, &AtomicBool::new(false), 5).expect("safe mode");
+        assert_eq!(own(&safe), Some(Reach::Lan));
+        safe.stop(&AtomicBool::new(false));
+        spec.safe = false;
+        // The built-ins opened by choice, and a plane, are domains like any other.
+        let sandbox = start(&spec, &kept, &Start::Builtins, &AtomicBool::new(false), 3).expect("the built-ins");
+        assert_eq!(own(&sandbox), None);
+        sandbox.stop(&AtomicBool::new(false));
+        spec.preset = pe_world::preset::Preset::Plane;
+        let plane = start(&spec, &kept, &Start::Open, &AtomicBool::new(false), 4).expect("the plane");
+        assert_eq!(own(&plane), None);
+        plane.stop(&AtomicBool::new(false));
         let _ = std::fs::remove_dir_all(store.dir());
     }
 

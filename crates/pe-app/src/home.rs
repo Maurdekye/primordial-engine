@@ -84,6 +84,9 @@ pub struct Settings {
     /// save never keeps (@design-reviewer's H1): an invite lasts until an admin removes it, across openings. Written as
     /// `invited = <hex key>,<hex key>`; a key it can't read is skipped.
     pub invited: Vec<pe_seams::MemberKey>,
+    /// The home's own network level ([`crate::address::HomeReach`]): LAN and VPN until its player chooses Anyone in the
+    /// home itself. Written as `network = anyone`, only then.
+    pub reach: pe_world::components::Reach,
     /// (Remembered domains) The home's lasting domain id, which every session of it carries in its genesis record and
     /// cards: made on the first load that finds none (a new home, or one saved before ids) and kept from then on.
     /// Written as `domain = <32 hex>`.
@@ -99,6 +102,7 @@ impl Default for Settings {
             browsable: false,
             private: true,
             invited: Vec::new(),
+            reach: pe_world::components::Reach::Lan,
             domain: None,
             other: Vec::new(),
         }
@@ -131,6 +135,9 @@ impl Settings {
             let keys: Vec<String> = self.invited.iter().map(|k| crate::recent::hex32(&k.0)).collect();
             s.push_str(&format!("invited = {}\n", keys.join(",")));
         }
+        if self.reach != pe_world::components::Reach::Lan {
+            s.push_str(&format!("network = {}\n", self.reach.as_str()));
+        }
         if let Some(d) = &self.domain {
             s.push_str(&format!("domain = {}\n", d.iter().map(|b| format!("{b:02x}")).collect::<String>()));
         }
@@ -155,6 +162,7 @@ impl Settings {
                 }
                 "browsable" => s.browsable = v == "true",
                 "domain" => s.domain = unhex16(v),
+                "network" => s.reach = pe_world::components::Reach::parse(v).unwrap_or(s.reach),
                 "private" => s.private = v != "false",
                 "invited" => {
                     s.invited = v
@@ -702,6 +710,10 @@ struct Job {
     /// (The Private item) `domain.toml`'s private and invited list as last written. The genesis set the world's from
     /// them, so there is no carry to wait for.
     private: std::sync::Mutex<(bool, Vec<pe_seams::MemberKey>)>,
+    /// `domain.toml`'s network level as last written, and the home's own now. Never the world's: another admin's change
+    /// holds for the session, not for the home.
+    reach: std::sync::Mutex<pe_world::components::Reach>,
+    own_reach: crate::address::HomeReach,
     /// My Domain's page for this session, which says so for as long as saving fails ([`Saver::says_on`]).
     page: std::sync::OnceLock<std::sync::Arc<crate::mydomain::Service>>,
     /// Whether the last save failed, so the page's line is this job's to take down.
@@ -730,7 +742,7 @@ impl Job {
         let (_, snap) = self.shared.wait_newer(0, std::time::Duration::ZERO);
         // A setting that can't be written is said too, though no object changed (@neon-reviewer).
         let (a, b) = (self.keep_browsable(snap.browsable()), self.keep_private(snap.private(), snap.invited()));
-        let unkept = a.or(b).map(|e| format!("Your domain's settings aren't being saved: {e}"));
+        let unkept = a.or(b).or(self.keep_reach()).map(|e| format!("Your domain's settings aren't being saved: {e}"));
         let roots = snap.content_roots(&self.exclude);
         let content = match snap.content(&roots, pe_seams::Pos::ORIGIN) {
             Ok(c) => c,
@@ -781,6 +793,12 @@ impl Job {
         self.keep("private", &self.private, &crate::home::DONE, now, |s, (p, i)| (s.private, s.invited) = (p, i))
     }
 
+    /// Writes the home's own network level into `domain.toml` when it differs from the file's.
+    fn keep_reach(&self) -> Option<io::Error> {
+        let now = *self.own_reach.lock().unwrap_or_else(|e| e.into_inner());
+        self.keep("network", &self.reach, &crate::home::DONE, now, |s, r| s.reach = r)
+    }
+
     /// Writes setting `name`'s world value `now` into `domain.toml` (by `write`) when it differs from `said`, the
     /// file's as last written, once `carried` says its carry-over has ended. Why it couldn't, if it couldn't.
     fn keep<T: Clone + PartialEq + std::fmt::Debug>(
@@ -821,8 +839,8 @@ impl Job {
     }
 }
 
-/// A running home's saver: a thread that saves every [`SAVE_EVERY`] while anything changed, and a last save when the
-/// session stops.
+/// A running home's saver: a thread that saves every [`SAVE_EVERY`] while anything changed (the home's own network
+/// level at once), and a last save when the session stops.
 pub struct Saver {
     /// The home's write lock, released after the last save.
     _lock: Lock,
@@ -834,7 +852,8 @@ pub struct Saver {
 impl Saver {
     /// Starts saving the home on `line` (built with `seed`) from `shared`'s snapshots into `store`. `opened` is the
     /// content the session started from, which counts as saved. `browsable` and `private` are `domain.toml`'s values
-    /// and their carries' end flags. `lock` is the home's, held since before `opened` was read ([`Store::load`]).
+    /// and their carries' end flags; `own_reach` is the home's own network level, `domain.toml`'s now. `lock` is the
+    /// home's, held since before `opened` was read ([`Store::load`]).
     #[allow(clippy::too_many_arguments)]
     pub fn start(
         store: Store,
@@ -845,10 +864,12 @@ impl Saver {
         opened: &Content,
         browsable: (bool, std::sync::Arc<std::sync::atomic::AtomicBool>),
         private: (bool, Vec<pe_seams::MemberKey>),
+        own_reach: crate::address::HomeReach,
     ) -> std::io::Result<Saver> {
         use std::sync::atomic::{AtomicBool, Ordering};
         store.keep_opened(opened)?;
         let exclude = pe_world::preset::home::scenery_ids(line, seed).to_vec();
+        let reach = *own_reach.lock().unwrap_or_else(|e| e.into_inner());
         let job = std::sync::Arc::new(Job {
             store,
             shared,
@@ -857,6 +878,8 @@ impl Saver {
             browsable: std::sync::Mutex::new(browsable.0),
             carried: browsable.1,
             private: std::sync::Mutex::new(private),
+            reach: std::sync::Mutex::new(reach),
+            own_reach,
             page: std::sync::OnceLock::new(),
             failing: Default::default(),
         });
@@ -864,11 +887,17 @@ impl Saver {
         let (j, s) = (job.clone(), stop.clone());
         let thread = std::thread::Builder::new().name("pe-home-save".into()).spawn(move || {
             let mut next = std::time::Instant::now() + SAVE_EVERY;
+            let mut failed = false;
             while !s.load(Ordering::Acquire) {
                 std::thread::sleep(std::time::Duration::from_millis(250));
                 if std::time::Instant::now() >= next {
                     j.save_latest("autosave");
                     next = std::time::Instant::now() + SAVE_EVERY;
+                    failed = false;
+                } else if !failed {
+                    // The network level is written at once: a home set back to LAN and VPN stays so after a crash
+                    // (@design-reviewer). A failed write waits for the autosave, which tries again and says so.
+                    failed = j.keep_reach().is_some();
                 }
             }
         })?;
@@ -939,6 +968,8 @@ mod tests {
             browsable: std::sync::Mutex::new(true),
             carried: carried.clone(),
             private: std::sync::Mutex::new((true, Vec::new())),
+            reach: std::sync::Mutex::new(pe_world::components::Reach::Lan),
+            own_reach: std::sync::Arc::new(std::sync::Mutex::new(pe_world::components::Reach::Lan)),
             page: std::sync::OnceLock::new(),
             failing: Default::default(),
         };
@@ -957,6 +988,16 @@ mod tests {
         assert_eq!((s.browsable, s.label.as_str(), s.get("future")), (false, "Robin", Some("7")));
         job.keep_browsable(true);
         assert!(read().browsable, "and back on");
+        // The home's own network level: none written while it is LAN and VPN, then the player's choice, and back.
+        use pe_world::components::Reach;
+        assert!(job.keep_reach().is_none());
+        assert_eq!((read().reach, read().encode().contains("network")), (Reach::Lan, false));
+        *job.own_reach.lock().unwrap() = Reach::Anyone;
+        assert!(job.keep_reach().is_none());
+        assert_eq!((read().reach, read().label.as_str(), read().get("future")), (Reach::Anyone, "Robin", Some("7")));
+        *job.own_reach.lock().unwrap() = Reach::Lan;
+        assert!(job.keep_reach().is_none());
+        assert_eq!(read().reach, Reach::Lan);
         // A domain.toml that is there but can't be read (here a folder) is an error, not the defaults, and the saver
         // writes nothing over it; a missing one reads as the defaults.
         fs::remove_file(dir.join(SETTINGS)).unwrap();
@@ -990,6 +1031,8 @@ mod tests {
             browsable: std::sync::Mutex::new(false),
             carried: std::sync::Arc::default(),
             private: std::sync::Mutex::new((true, Vec::new())),
+            reach: std::sync::Mutex::new(pe_world::components::Reach::Lan),
+            own_reach: std::sync::Arc::new(std::sync::Mutex::new(pe_world::components::Reach::Lan)),
             page: std::sync::OnceLock::from(page.clone()),
             failing: Default::default(),
         };
@@ -1675,6 +1718,7 @@ mod tests {
             browsable: true,
             private: false,
             invited: keys.clone(),
+            reach: pe_world::components::Reach::Anyone,
             domain: Some([0x5a; 16]),
             other: Vec::new(),
         };

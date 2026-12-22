@@ -146,6 +146,8 @@ pub struct Ctx<'a> {
     pub access_status: crate::address::AccessStatus,
     /// This session is the player's home (the Browsable row says it is their inventory).
     pub home: bool,
+    /// The home's own network level, which it opens at next time; another admin's change here doesn't move it.
+    pub own_reach: Option<Reach>,
     /// A swap under way (no joins then), and the last failure.
     pub busy: bool,
     pub failure: Option<String>,
@@ -428,11 +430,21 @@ impl SessionsPage {
                 dim: false,
                 buttons: pick(JOIN, u32::from(a.joinable), ["Off", "On"]),
             });
+            // While the home's own level differs (another admin changed it here), the row says so and the level here can
+            // be pressed too, to keep it as the home's own (@design-reviewer).
+            let own = ctx.own_reach.filter(|o| ctx.home && *o != a.reach);
+            let mut levels = pick(NET, u32::from(a.reach == Reach::Anyone), ["LAN and VPN", "Anyone"]);
+            if own.is_some() {
+                levels.iter_mut().for_each(|b| b.enabled = !ctx.busy);
+            }
             here.push(Row {
-                text: format!("Network: {}", a.reach.label()),
+                text: match own {
+                    Some(o) => format!("Network: {} now, {} next time", a.reach.label(), o.label()),
+                    None => format!("Network: {}", a.reach.label()),
+                },
                 detail: said(&ctx.access_status.reach, "How far joining and browsing reach"),
                 dim: false,
-                buttons: pick(NET, u32::from(a.reach == Reach::Anyone), ["LAN and VPN", "Anyone"]),
+                buttons: levels,
             });
             here.push(Row {
                 text: format!("Browsable: {}", on_off(a.browsable)),
@@ -939,6 +951,7 @@ mod tests {
             }),
             access_status: Default::default(),
             home: false,
+            own_reach: None,
             busy: false,
             failure: None,
             session_buttons: vec![Button::new(crate::menu::id::NEW_SESSION, "New session")],
@@ -1198,6 +1211,17 @@ mod tests {
         assert!(r.contains(&("Joinable: on".into(), "Players can join at this machine's address".into())), "{r:?}");
         let home = p.spec(&Ctx { access: Some(open), home: true, ..ctx(&l) });
         assert!(rows(&home).iter().any(|(_, d)| d == BROWSABLE_SAYS_HOME), "the home says it is the inventory");
+        // Another admin changed the network level of a home: the row says both, and the level here can be kept.
+        let lan = crate::address::AccessNow { reach: Reach::Lan, ..open };
+        let held = p.spec(&Ctx { access: Some(lan), home: true, own_reach: Some(Reach::Anyone), ..ctx(&l) });
+        assert!(
+            rows(&held).iter().any(|(t, _)| t == "Network: LAN and VPN now, Anyone next time"),
+            "{:?}",
+            rows(&held)
+        );
+        assert!(ids(&held).contains(&(NET, true)) && ids(&held).contains(&(NET + 1, true)));
+        let same = p.spec(&Ctx { access: Some(lan), home: true, own_reach: Some(Reach::Lan), ..ctx(&l) });
+        assert!(ids(&same).contains(&(NET, false)) && ids(&same).contains(&(NET + 1, true)));
         assert_eq!(p.press(BROWSE, 1_000), Some(Action::SetBrowsable(false)));
         assert_eq!(p.press(NET, 1_000), Some(Action::SetReach(Reach::Lan)));
         let none = p.spec(&Ctx { access: None, ..ctx(&l) });

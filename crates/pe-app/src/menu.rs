@@ -205,6 +205,10 @@ pub trait MenuHost: Send {
     fn access(&self) -> Option<(crate::address::AccessNow, crate::address::AccessStatus)> {
         None
     }
+    /// The home's own network level, while the player is in the home (crate::address::HomeReach).
+    fn own_reach(&self) -> Option<pe_world::components::Reach> {
+        None
+    }
     /// Whether players may join (an admin's edit, crate::address::AccessEdit).
     fn set_joinable(&mut self, _on: bool) {}
     /// How far joins and browsing reach (an admin's edit).
@@ -566,6 +570,7 @@ impl Menu {
                     access,
                     access_status,
                     home: self.host.in_home(),
+                    own_reach: self.host.own_reach(),
                     busy: self.leaving || view.as_ref().is_some_and(|v| v.step.is_some()),
                     failure: view.and_then(|v| v.failure),
                     session_buttons: plain.buttons,
@@ -1616,6 +1621,10 @@ impl MenuHost for AppHost {
         a.cached().map(|now| (now, a.status()))
     }
 
+    fn own_reach(&self) -> Option<pe_world::components::Reach> {
+        crate::address::access()?.own_reach()
+    }
+
     fn set_joinable(&mut self, on: bool) {
         if let Some(a) = crate::address::access() {
             a.set_joinable(on);
@@ -2002,6 +2011,7 @@ mod tests {
                 access_status: Default::default(),
                 // The home's longer Browsable words, so the render check sees them.
                 home: true,
+                own_reach: Some(pe_world::components::Reach::Lan),
                 busy: false,
                 failure: None,
                 session_buttons: plain.buttons,
