@@ -13636,6 +13636,10 @@ pub(crate) mod tests {
             for sim in &mut sims {
                 sim.tick(now).expect("ticked");
             }
+            // Each merges the other's 40 s on a thread of its own, in real time.
+            if sims.iter().any(|sim| sim.replica.rerun_status().job.is_some()) {
+                pace_while_open();
+            }
             for (i, sim) in sims.iter().enumerate() {
                 let other = k[1 - i];
                 if first[i].is_none() && holds(sim, other, after) {
