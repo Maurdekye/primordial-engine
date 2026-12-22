@@ -1,0 +1,152 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "windows-x64",
+   "tree": "e864342b1fd17014a7e356c58fb4bbc7bac03fef",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "--",
+    "replica::live_check::tests::"
+   ],
+   "fails": [
+    "replica::live_check::tests::a_corrected_recheck_leaves_no_state_of_the_wrong_line"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "windows-x64",
+   "tree": "aecc8301deb1bc497bddc8742ef488bf2c2d9bde",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "--",
+    "replica::live_check::tests::"
+   ],
+   "fails": [
+    "replica::live_check::tests::a_corrected_recheck_leaves_no_state_of_the_wrong_line"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "windows-x64",
+   "tree": "3c61adc6fb13e72dcecd82bbfc7269f67dfcab7d",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "--",
+    "replica::live_check::tests::"
+   ],
+   "fails": [
+    "replica::live_check::tests::the_tail_never_rests_on_a_state_a_recheck_may_drop"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "windows-x64",
+   "tree": "60e0162d9e574d7090f2e10f64af6830577a31e3",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "--",
+    "replica::live_check::tests::"
+   ],
+   "fails": [
+    "replica::live_check::tests::a_recheck_with_a_late_input_on_board_leaves_none_either"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "windows-x64",
+   "tree": "8fcc73c8dcd1951b41a345449bc3285a8d259ebb",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "--",
+    "replica::live_check::tests::"
+   ],
+   "fails": [
+    "replica::live_check::tests::a_recheck_ends_the_serve_and_the_hold_of_a_wrong_state"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 6",
+   "kind": "red",
+   "platform": "windows-x64",
+   "tree": "11f0671db6d3b69e7934bf659027e77d9b7333dd",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "--",
+    "replica::live_check::tests::"
+   ],
+   "fails": [
+    "replica::live_check::tests::a_recheck_ends_the_serve_and_the_hold_of_a_wrong_state"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "pass 1 tip",
+   "kind": "pass",
+   "platform": "windows-x64",
+   "tree": "32289784dd500a3f23002fe9cb6d0bca439e9109",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "-p",
+    "pe-diverge"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2 tip",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "32289784dd500a3f23002fe9cb6d0bca439e9109",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "-p",
+    "pe-diverge"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "windows-x64",
+   "tree": "1e42055e1c086a66c46054f5d0e4a87457a7b133",
+   "args": [
+    "test",
+    "-p",
+    "pe-render"
+   ],
+   "patch": "t7.patch"
+  }
+ ]
+}

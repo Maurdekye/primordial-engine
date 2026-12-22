@@ -171,11 +171,11 @@ fn a_fork_s_history_stays_bounded() {
     let mut held = Vec::new();
     for _ in 0..4 {
         f.step(MAX_STEP).expect("a full step");
-        held.push((f.replica().held_count(), f.replica().live_kept()));
+        held.push(f.replica().held_count());
         let floor = f.replica().floor_frame();
         assert!(f.frame().0 - floor.0 <= KEEP + KEEP / 2 + K, "floor {floor:?} at {:?}", f.frame());
     }
-    assert!(held.windows(2).all(|w| w[0] == w[1] || w[1].0 <= w[0].0 + 1), "bounded: {held:?}");
+    assert!(held.windows(2).all(|w| w[1] <= w[0] + 1), "bounded: {held:?}");
     let lowest = f.lowest_rollback();
     assert!(lowest > f.start());
     assert!(matches!(f.rollback(Frame(lowest.0 - 1)), Err(ForkError::NotKept { .. })));

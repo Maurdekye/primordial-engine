@@ -256,6 +256,7 @@ impl LocalLogic {
                 members: Some(&members),
                 local: Some(&call),
                 calls: None,
+                room: 0,
             };
             let ran = call_system(
                 script,

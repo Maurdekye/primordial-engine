@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica.rs b/crates/pe-replica/src/replica.rs
+index 6b0a6f231b1f12a529128a1ac6d1c4467e88947a..dd70912a91797e90af00bea7b34faf00d8999686 100644
+--- a/crates/pe-replica/src/replica.rs
++++ b/crates/pe-replica/src/replica.rs
+@@ -3825,7 +3825,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         self.ring.truncate_after(t);
+         // The check during play's repair, or a recheck's.
+         let repaired = self.play.repaired(self.rerun_followup);
+-        if let Some(from) = [repaired, rechecked].into_iter().flatten().min() {
++        if let Some(from) = [repaired, rechecked.filter(|_| false)].into_iter().flatten().min() {
+             self.drop_wrong_line(from, t);
+         }
+         if history.is_some() {

@@ -718,11 +718,16 @@ fn maintenance_passes_match_ones_that_keep_nothing() {
     };
     let mut s = new_store();
     let ids: Vec<ObjectId> = (0..24).map(|_| s.mk(1)).collect();
+    // Objects at rest, so that a few writes are fewer than a pass goes over one by one.
+    for k in 0..200 {
+        let id = s.mk(1);
+        s.insert(id, Transform::local([f64::from(k), 0.0, 1.0])).unwrap();
+    }
     let mut kept = vec![s.clone()];
     let (mut changed, mut refused) = (0, 0);
     for _ in 0..4000 {
         let (a, b) = (ids[below(ids.len())], ids[below(ids.len())]);
-        let r = match below(12) {
+        let r = match below(14) {
             0..=2 => s.set_parent(a, Some(b), None),
             3 => s.set_parent(a, None, None),
             4 => s.set_parent_keep_world(a, Some(b), Some(0)),
@@ -732,6 +737,18 @@ fn maintenance_passes_match_ones_that_keep_nothing() {
             9 => s.create(a),
             10 => {
                 kept.push(s.clone());
+                Ok(())
+            }
+            11 => {
+                if let Some(t) = s.get_mut::<Transform>(a) {
+                    t.pos[1] = below(9000) as f64 - 4500.0;
+                }
+                Ok(())
+            }
+            12 => {
+                let (_, rows) = s.column_mut::<Transform>();
+                let k = below(rows.len());
+                rows[k].pos[2] = below(9000) as f64 - 4500.0;
                 Ok(())
             }
             _ => {

@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica.rs b/crates/pe-replica/src/replica.rs
+index 6b0a6f231b1f12a529128a1ac6d1c4467e88947a..827e8f0b1f9af5becbb0b21583a91f9add88bcae 100644
+--- a/crates/pe-replica/src/replica.rs
++++ b/crates/pe-replica/src/replica.rs
+@@ -3783,7 +3783,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         // The replaced line may be wrong from any frame above the recheck's. Not only where `changed` says it was: with a
+         // late entry on board, the frames from that entry up weren't compared. A recheck that compared them all and found
+         // no difference ended above, as a twin.
+-        let rechecked = self.recheck.as_ref().map(|r| r.at).filter(|_| rechecking);
++        let rechecked = self.recheck.as_ref().map(|r| r.at).filter(|_| rechecking && changed);
+         if rechecking {
+             self.end_recheck(changed, false);
+         }

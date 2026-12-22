@@ -1073,7 +1073,7 @@ fn sound_fields_are_checked_on_edit() {
     unused.params[5] = -0.0;
     for (s, field) in [
         (dawn, None),
-        (Sound { kind: sound_kind::CLIP, ..dawn }, Some(0)),
+        (Sound { kind: sound_kind::SCRIPT, ..dawn }, Some(0)),
         (Sound { generator: 9, ..dawn }, Some(1)),
         (Sound { flags: 8, ..dawn }, Some(2)),
         (Sound { gain: -1.0, ..dawn }, Some(4)),

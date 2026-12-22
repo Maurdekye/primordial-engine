@@ -245,6 +245,14 @@ impl Replica for Timed<'_> {
         self.inner.rerun_status()
     }
 
+    fn live_line(&self, source: &dyn EntrySource) -> Option<pe_seams::LiveLine> {
+        self.inner.live_line(source)
+    }
+
+    fn hold_members_from(&mut self, from: Option<Frame>) {
+        self.inner.hold_members_from(from)
+    }
+
     fn sig_points_due(
         &mut self,
         horizon: Option<pe_seams::Frame>,
@@ -267,6 +275,14 @@ impl Replica for Timed<'_> {
 
     fn sig_counts(&self) -> pe_seams::SigCounts {
         self.inner.sig_counts()
+    }
+
+    fn physical_players(&self) -> bool {
+        self.inner.physical_players()
+    }
+
+    fn own_feet(&self) -> pe_seams::OwnFeet {
+        self.inner.own_feet()
     }
 
     fn module_sources(&self) -> Vec<(Hash, u64)> {
