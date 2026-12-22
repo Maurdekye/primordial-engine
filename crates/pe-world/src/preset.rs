@@ -369,6 +369,8 @@ pub fn plane_on(line: LineId, seed: u64, blobs: BlobStore, origin: Pos) -> World
     w.set_origin(origin);
     w.m1_marker = Some(m1_line());
     w.line = line;
+    // Meshes and hulls are built here (6.6, config item 8): an imported object is a physics object.
+    w.set_blob_shapes(true);
     // The plane gives each member a player body (8.2).
     crate::components::register_player(&mut w.store);
     // The world's limits as a row on their own `World settings` root, so an edit can change them mid-session (7.1).
@@ -772,6 +774,23 @@ impl World {
     /// why. Such a member is a member like any other, without hands until a later admission makes the sides it lacks
     /// (as for any returning key), or until it leaves. `Err` only for [`crate::WorldError::NoRole`], which changes nothing.
     pub fn admission(
+        &mut self,
+        line: LineId,
+        member: MemberKey,
+        perms: u32,
+        frame: Frame,
+        spawn: Pos,
+    ) -> Result<Admitted, crate::WorldError> {
+        let before = (!self.members.contains_key(&member)).then(|| self.members.clone());
+        let admitted = self.admission_of(line, member, perms, frame, spawn)?;
+        if let Some(before) = before {
+            self.members_changed_from(before);
+        }
+        Ok(admitted)
+    }
+
+    /// [`World::admission`]'s work.
+    fn admission_of(
         &mut self,
         line: LineId,
         member: MemberKey,

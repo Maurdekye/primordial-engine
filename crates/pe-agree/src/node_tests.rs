@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use bytes::Bytes;
 use pe_seams::agree::{AgreeEvent, Agreement, Cut, CutRef, VoidReason};
 use pe_seams::test_util::{EntryBuilder, TestKeys};
-use pe_seams::{Class, EntryRef, EntrySource, Frame, FrameClock, Hash, HostTime, Lane, LineId, MemberKey};
+use pe_seams::{Class, EntryRef, EntrySource, Frame, FrameClock, Hash, HostTime, Lane, LineId, MemberKey, SignedEntry};
 
 use crate::core::Timing;
 use crate::{Node, NodeConfig};
@@ -1743,6 +1743,301 @@ fn a_stall_of_25_s_keeps_an_honest_authors_backlog_waiting_without_blame() {
     assert!(low.0 > 45 * 60, "finality didn't resume: {low:?}");
 }
 
+/// Member 1 heard at 0 s, then silent until 600 s, when its link comes back: the node, its key set, a builder of its
+/// chain at frame 0, and the clock.
+fn back_after_ten_minutes() -> (TestKeys, Node, EntryBuilder, Clock) {
+    use crate::codec::{Wire, encode};
+    let (keys, mut node, _) = lone_node(8);
+    let clock = Clock(60);
+    let _ = node.tick(HostTime(0), &clock);
+    let mut b = EntryBuilder::new(&keys, 1);
+    let first = b.next(Class::Input, Frame(0), Bytes::from_static(b"x"));
+    assert!(node.receive(keys.key(1), Lane::Action, &encode(&Wire::Entries(vec![first])), HostTime(0)).is_ok());
+    let back = HostTime(600 * SEC);
+    let _ = node.tick(back, &clock);
+    let _ = node.receive(keys.key(1), Lane::Protocol, &encode(&Wire::FetchEntries(Vec::new())), back);
+    (keys, node, b, clock)
+}
+
+/// (M3 A8, piece 1d) Ten minutes of a player's hands, 72,000 entries stamped before its return, sent as fast as this
+/// member takes them: held within about 20 s, at 16 times the author's rate, not 2 min at 2 x. A second, shorter silence
+/// in the middle doesn't slow it (@diverge-eng): the mark only rises, and the backlog lies below it either way.
+#[test]
+fn ten_minutes_of_backlog_is_checked_within_seconds_and_a_short_drop_does_not_slow_it() {
+    use crate::codec::{Wire, encode};
+    let (keys, mut node, mut b, clock) = back_after_ten_minutes();
+    let mut left: std::collections::VecDeque<SignedEntry> = (0..72_000u64)
+        .map(|i| b.next(Class::Input, Frame((1 + i / 2).min(35_999)), Bytes::from_static(b"x")))
+        .collect();
+    let mut held_at = None;
+    for tick in 1..=60 * 120u64 {
+        // The link drops for a second, 5 s after the return.
+        if (300..360).contains(&tick) {
+            continue;
+        }
+        let at = HostTime(600 * SEC + tick as i64 * SEC / 60);
+        // As the range asks do: more only while the queue has room.
+        while node.unchecked_state().0 < 2_000 && !left.is_empty() {
+            let es: Vec<SignedEntry> = (0..100).filter_map(|_| left.pop_front()).collect();
+            let _ = node.receive(keys.key(1), Lane::Action, &encode(&Wire::Entries(es)), at);
+        }
+        let _ = node.tick(at, &clock);
+        if node.held_entries() >= 72_001 {
+            held_at = Some(tick as f64 / 60.0);
+            break;
+        }
+    }
+    eprintln!("ten minutes of backlog held {held_at:?} s after the return; {:?}", node.unchecked_state());
+    assert!(held_at.is_some_and(|s| s < 25.0), "held at {held_at:?} s");
+    assert!(node.events().iter().all(|e| !matches!(e, AgreeEvent::Refused { .. })), "refused");
+}
+
+/// (M3 A8, 1d; @diverge-eng: 1c's return depends on it) A returner's new action, on a chain of its own, is held at once
+/// although thousands of its backlog wait unchecked. On its old chain it waits its turn, since order holds within a chain.
+#[test]
+fn a_returner_s_new_action_goes_ahead_of_its_backlog() {
+    new_action_behind_a_flush(i64::MAX);
+}
+
+/// (@diverge-eng) The same under a tick's ingest budget (1 ms here), as every session has: most of the flush waits before
+/// any check, in the queue the budget leaves, and the new action goes ahead of it there too. In one queue it waited for
+/// the whole flush, seconds of it.
+#[test]
+fn a_returner_s_new_action_goes_ahead_of_a_flush_the_tick_s_budget_holds_back() {
+    new_action_behind_a_flush(1_000_000);
+}
+
+fn new_action_behind_a_flush(ingest_budget_ns: i64) {
+    use crate::codec::{Wire, encode};
+    let (keys, mut node, mut old, clock) = back_after_ten_minutes();
+    node.set_ingest_budget_for_test(ingest_budget_ns);
+    let at = HostTime(600 * SEC);
+    // Past the check budget's burst, so thousands wait.
+    let backlog: Vec<SignedEntry> =
+        (0..30_000u64).map(|i| old.next(Class::Input, Frame(1 + i / 2), Bytes::from_static(b"x"))).collect();
+    for es in backlog.chunks(200) {
+        let _ = node.receive(keys.key(1), Lane::Action, &encode(&Wire::Entries(es.to_vec())), at);
+    }
+    let waiting = node.unchecked_state().0 + node.ingest_queued();
+    assert!(waiting > 1_000, "only {waiting} waiting: the test doesn't bite");
+    let nonce = keys.nonce(1, 1);
+    let now = pe_seams::Entry {
+        line: LineId::origin(),
+        author: keys.key(1),
+        chain: pe_seams::ChainId::new(LineId::origin(), keys.key(1), nonce),
+        seq: 1,
+        prev: None,
+        nonce: Some(nonce),
+        domain: pe_seams::DomainId(0),
+        stamp: Frame(36_000),
+        class: Class::Input,
+        payload: Bytes::from_static(b"now"),
+    }
+    .sign(&keys.signer(1));
+    let late = old.next(Class::Input, Frame(36_000), Bytes::from_static(b"old chain"));
+    let (now_id, late_id) = (now.id(), late.id());
+    let _ = node.receive(keys.key(1), Lane::Action, &encode(&Wire::Entries(vec![now, late])), at);
+    let _ = node.tick(at, &clock);
+    assert!(
+        node.holds(&now_id),
+        "the new chain's action waits behind {} of the backlog",
+        node.unchecked_state().0 + node.ingest_queued()
+    );
+    assert!(!node.holds(&late_id), "the old chain's order holds");
+}
+
+/// (M3 A8, 1d; @diverge-eng) The same after two absences with little delivered between them: more of the backlog waits than
+/// the allowance of the longer one takes, in the author's own queue at the token rate. A new action on a new chain, whose
+/// id sorts after the old one's, is still held within a second while the backlog drains.
+#[test]
+fn a_new_action_goes_ahead_of_a_backlog_past_the_allowance() {
+    use crate::codec::{Wire, encode};
+    let (keys, mut node, _) = lone_node(8);
+    let clock = Clock(60);
+    let _ = node.tick(HostTime(0), &clock);
+    let mut old = EntryBuilder::new(&keys, 1);
+    // 40 s of a chain at 4 entries a frame, just under the rate budget.
+    let made: Vec<SignedEntry> =
+        (0..9_600u64).map(|i| old.next(Class::Input, Frame(i / 4), Bytes::from_static(b"x"))).collect();
+    let send = |node: &mut Node, es: &[SignedEntry], at: HostTime| {
+        for es in es.chunks(200) {
+            let _ = node.receive(keys.key(1), Lane::Action, &encode(&Wire::Entries(es.to_vec())), at);
+        }
+    };
+    send(&mut node, &made[..1], HostTime(0));
+    // Back at 20 s for one message, then dark again until 40 s.
+    let _ = node.tick(HostTime(20 * SEC), &clock);
+    send(&mut node, &made[1..100], HostTime(20 * SEC));
+    let back = HostTime(40 * SEC);
+    let _ = node.tick(back, &clock);
+    send(&mut node, &made[100..], back);
+    let waiting = node.deferred_entries();
+    assert!(waiting > 2_000, "only {waiting} waiting: the test doesn't bite");
+    let new = (1..100u32)
+        .map(|n| keys.nonce(1, n))
+        .map(|nonce| pe_seams::Entry {
+            line: LineId::origin(),
+            author: keys.key(1),
+            chain: pe_seams::ChainId::new(LineId::origin(), keys.key(1), nonce),
+            seq: 1,
+            prev: None,
+            nonce: Some(nonce),
+            domain: pe_seams::DomainId(0),
+            stamp: Frame(2_400),
+            class: Class::Input,
+            payload: Bytes::from_static(b"now"),
+        })
+        .find(|e| e.chain > made[0].entry.chain)
+        .expect("a chain id that sorts after the old one's")
+        .sign(&keys.signer(1));
+    let id = new.id();
+    send(&mut node, &[new], back);
+    let mut held_after = None;
+    for tick in 0..=60i64 {
+        let _ = node.tick(HostTime(back.0 + tick * SEC / 60), &clock);
+        if node.holds(&id) {
+            held_after = Some(tick);
+            break;
+        }
+    }
+    let left = node.deferred_entries();
+    eprintln!("{waiting} waiting at the return; the new action held after {held_after:?} ticks, {left} still waiting");
+    assert!(held_after.is_some(), "the new action waits behind {left} of the backlog");
+    assert!(left > 1_000, "the backlog was through already: the test doesn't bite");
+}
+
+/// (@world-chunks) One member's backlog, more than the tick's budget takes, never holds up another member's live actions:
+/// each is held within two ticks of coming in, with thousands of the backlog waiting all along.
+#[test]
+fn a_backlog_does_not_hold_up_another_member_s_actions() {
+    use crate::codec::{Wire, encode};
+    let (keys, mut node, mut old, clock) = back_after_ten_minutes();
+    node.set_ingest_budget_for_test(1_000_000);
+    let mut live = EntryBuilder::new(&keys, 2);
+    let (mut late, mut made) = (Vec::new(), 0u64);
+    for t in 0..30i64 {
+        let at = HostTime(600 * SEC + t * SEC / 60);
+        for _ in 0..5 {
+            let es: Vec<SignedEntry> = (made..made + 200)
+                .map(|i| old.next(Class::Input, Frame(1 + i / 2), Bytes::from_static(b"x")))
+                .collect();
+            made += 200;
+            let _ = node.receive(keys.key(1), Lane::Action, &encode(&Wire::Entries(es)), at);
+        }
+        if t % 3 == 0 {
+            let e = live.next(Class::Input, Frame(36_000 + t as u64), Bytes::from_static(b"live"));
+            late.push((t, e.id()));
+            let _ = node.receive(keys.key(2), Lane::Action, &encode(&Wire::Entries(vec![e])), at);
+        }
+        let _ = node.tick(at, &clock);
+        late.retain(|(_, id)| !node.holds(id));
+        assert!(late.iter().all(|(came, _)| t < came + 2), "waiting since {late:?} at tick {t}");
+    }
+    let waiting = node.ingest_queued() + node.unchecked_state().0;
+    assert!(waiting > 2_000, "only {waiting} of the backlog waits: the test doesn't bite");
+}
+
+/// (@world-chunks) Two members come back at once, and each tick's budget takes one entry of their backlogs, with a message
+/// coming in between: they are checked in turn, not always the same one first.
+#[test]
+fn two_backlogs_are_checked_in_turn() {
+    use crate::codec::{Wire, encode};
+    let (keys, mut node, _) = lone_node(8);
+    let clock = Clock(60);
+    let _ = node.tick(HostTime(0), &clock);
+    let mut back: Vec<EntryBuilder> = [1, 2].map(|i| EntryBuilder::new(&keys, i)).into();
+    for (i, b) in back.iter_mut().enumerate() {
+        let first = b.next(Class::Input, Frame(0), Bytes::from_static(b"x"));
+        assert!(node.receive(keys.key(i + 1), Lane::Action, &encode(&Wire::Entries(vec![first])), HostTime(0)).is_ok());
+    }
+    let at = HostTime(600 * SEC);
+    let _ = node.tick(at, &clock);
+    for i in [1, 2] {
+        let _ = node.receive(keys.key(i), Lane::Protocol, &encode(&Wire::FetchEntries(Vec::new())), at);
+    }
+    // Each sender's check budget is spent, so what they send waits in a queue each.
+    for i in [1, 2] {
+        while node.may_verify(keys.key(i), keys.key(i), true, at) {}
+    }
+    node.set_ingest_budget_for_test(1_000_000_000_000);
+    let mut ids: Vec<Vec<EntryRef>> = Vec::new();
+    for (i, b) in back.iter_mut().enumerate() {
+        let es: Vec<SignedEntry> =
+            (0..300u64).map(|k| b.next(Class::Input, Frame(1 + k / 2), Bytes::from_static(b"x"))).collect();
+        ids.push(es.iter().map(SignedEntry::id).collect());
+        // A message holds at most MAX_FETCH entries.
+        for es in es.chunks(100) {
+            let sent = encode(&Wire::Entries(es.to_vec()));
+            assert!(node.receive(keys.key(i + 1), Lane::Action, &sent, at).is_ok());
+        }
+    }
+    let held = |node: &Node| [0, 1].map(|i| ids[i].iter().filter(|id| node.holds(id)).count());
+    // Nothing is left between ticks, and a tick takes the one entry it always does.
+    node.set_ingest_budget_for_test(-2);
+    let before = held(&node);
+    assert_eq!((before, node.unchecked_state().0), ([0, 0], 600), "all of both waits");
+    for t in 1..=40i64 {
+        let at = HostTime(at.0 + t * SEC / 60);
+        let _ = node.receive(keys.key(1), Lane::Action, &encode(&Wire::Entries(Vec::new())), at);
+        let _ = node.tick(at, &clock);
+    }
+    let after = held(&node);
+    let took = [after[0] - before[0], after[1] - before[1]];
+    assert!(took.iter().all(|n| *n >= 15), "not in turn: {took:?} in 40 ticks");
+}
+
+/// (@world-chunks) An absence buys its own length at the backlog's rate, once: after 2 s of silence a member that keeps
+/// asking for what lies below the mark, or keeps sending entries stamped there, is back at the ordinary rate, not at 16
+/// times one author's for the rest of the session.
+#[test]
+fn an_absence_buys_its_own_length_at_the_faster_rate_once() {
+    use crate::codec::{Wire, encode};
+    let (keys, mut node, _) = lone_node(8);
+    let clock = Clock(60);
+    let _ = node.tick(HostTime(0), &clock);
+    let first = EntryBuilder::new(&keys, 1).next(Class::Input, Frame(0), Bytes::from_static(b"x"));
+    let _ = node.receive(keys.key(1), Lane::Action, &encode(&Wire::Entries(vec![first])), HostTime(0));
+    let back = HostTime(2 * SEC);
+    let _ = node.tick(back, &clock);
+    let _ = node.receive(keys.key(1), Lane::Protocol, &encode(&Wire::FetchEntries(Vec::new())), back);
+    let peer = keys.key(1);
+    let b = node.config().rate_budget(60);
+    let (mut served, mut checked) = (0usize, 0usize);
+    for i in 0..600i64 {
+        let at = HostTime(back.0 + i * SEC / 10);
+        served += node.may_serve(peer, usize::MAX, true, at);
+        checked += (0..1_000).filter(|_| node.may_verify(peer, peer, true, at)).count();
+    }
+    // A minute at the ordinary rates, the 2 s bought, and each bucket's burst, twice (the two buckets).
+    let ordinary_serves = 60.0 * 6.0 * b.per_s + 2.0 * 3.0 * b.per_s + 2.0 * 1_024.0;
+    let burst = 2.0 * (b.per_s * 40.0 + b.burst as f64);
+    let ordinary_checks = 60.0 * 2.0 * b.per_s + 2.0 * b.per_s + burst;
+    eprintln!(
+        "in a minute: served {served} (at most {ordinary_serves}), checked {checked} (at most {ordinary_checks})"
+    );
+    assert!((served as f64) <= ordinary_serves, "served {served}");
+    assert!((checked as f64) <= ordinary_checks + 1.0, "checked {checked}");
+}
+
+/// (M3 A8, 1d) A member serves what an asker missed of an absence at 16 times one author's rate, and anything newer at
+/// the ordinary rate: each has a budget of its own.
+#[test]
+fn what_an_absence_missed_is_served_faster_than_the_rest() {
+    let (keys, mut node, _, _) = back_after_ten_minutes();
+    let (asker, at) = (keys.key(1), HostTime(600 * SEC));
+    let per_s = node.config().rate_budget(60).per_s;
+    let served = |node: &mut Node, missed: bool| -> f64 {
+        let _ = node.may_serve(asker, usize::MAX, missed, at); // the burst
+        (1..=100).map(|i| node.may_serve(asker, usize::MAX, missed, HostTime(at.0 + i * SEC / 20))).sum::<usize>()
+            as f64
+            / 5.0
+    };
+    let (ordinary, missed) = (served(&mut node, false), served(&mut node, true));
+    eprintln!("served a second: {ordinary} ordinarily, {missed} of what an absence missed; one author's rate {per_s}");
+    assert!((ordinary / per_s - 6.0).abs() < 0.2, "2 x three members");
+    assert!((missed / per_s - 16.0).abs() < 0.5);
+}
+
 #[test]
 fn an_outage_allowance_is_the_silence_at_the_authors_rate_and_no_more() {
     // F3 K8 (@coordinator-opus): an outage's backlog is admitted outside the token budget, bounded by
@@ -3123,6 +3418,48 @@ fn a_joiner_s_reads_leave_out_a_back_stamped_entry_right_past_its_base_head() {
     }
 }
 
+/// (M3 A8, 1c-1; @neon-reviewer) A joiner held a kick, stamped below the base it then starts from, before it had one: the
+/// image it takes lacks the kick, and nothing in that image's heads shows it. The node names the kick's frame as a change
+/// of who is a member, once, so the joiner's replica signs nothing without it. A base whose heads name the kick, and a
+/// later re-base that folds it again, name nothing. Red with a re-base that reports none: the joiner signed frames that
+/// lack the kick.
+#[test]
+fn a_joiner_told_of_a_kick_before_its_base_names_it_when_it_starts_without_it() {
+    use pe_seams::EntrySource;
+    for in_the_image in [false, true] {
+        let keys = TestKeys::new(4714, 3);
+        let line = LineId::origin();
+        let genesis = Cut { at: CutRef { line, height: 0, frame: Frame(0) }, heads: Vec::new() };
+        let cfg = NodeConfig::new(line, keys.sorted_keys(), genesis);
+        let mut node = Node::awaiting_base(cfg, Box::new(keys.signer(2)), Box::new(keys.clone()), HostTime(0));
+        let mut a = EntryBuilder::new(&keys, 0);
+        let mut es: Vec<pe_seams::SignedEntry> =
+            (0..5u64).map(|i| a.next(Class::Input, Frame(100 + i), Bytes::from_static(b"a"))).collect();
+        let kick = pe_seams::Remove { key: keys.key(1), reason: pe_seams::RemoveReason::Admin }.encode();
+        es.push(a.next(Class::Protocol, Frame(200), kick));
+        let bytes = crate::codec::encode(&crate::codec::Wire::Entries(es.clone()));
+        node.receive(keys.key(0), Lane::Action, &bytes, HostTime(5_000_000_000)).expect("taken");
+        assert_eq!(node.take_members_from(), None, "nothing is linked before the base");
+        let last = &es[if in_the_image { 5 } else { 4 }];
+        let head = pe_seams::ChainHead {
+            chain: last.entry.chain,
+            author: last.entry.author,
+            seq: last.entry.seq,
+            entry: last.id(),
+        };
+        let table: Vec<(MemberKey, u32)> = keys.sorted_keys().into_iter().map(|k| (k, 1)).collect();
+        node.rebase(crate::JoinBase { frame: Frame(240), table: table.clone(), heads: vec![head] });
+        let changed = node.take_changed_from().expect("a new base is a change");
+        let want = (!in_the_image).then_some(Frame(200));
+        assert_eq!(node.take_members_from(), want, "the kick in the image: {in_the_image}");
+        assert!(want.is_none_or(|w| changed <= w), "with the change it came with: {changed:?}");
+        let known = node.member_changes().expect("a node can tell");
+        assert_eq!(known.contains(&(es[5].entry.chain, 6)), !in_the_image, "{known:?}");
+        node.rebase(crate::JoinBase { frame: Frame(230), table, heads: vec![head] });
+        assert_eq!(node.take_members_from(), None, "folded again, the kick is no news");
+    }
+}
+
 /// The short set's bound (@fable-reviewer's Low 1 on 57f74a198): a spill-less node nobody takes changes from, its
 /// hold at its byte cap, marks every frame its trim removes short. That set must stay bounded (1,024 frames), and
 /// each frame in it still answers `None`; past the bound every frame below `kept_from` answers `None`, as any could be
@@ -3566,6 +3903,8 @@ mod admission;
 mod delivery;
 // v0.1.3, the 40 s dark member's B2: the outage allowance is the author's.
 mod outage;
+// A member's own chain after a re-base (M3 A8).
+mod own_chain;
 // Forks settled by entry id (M2 F4b, the design note's 5.4).
 mod forks;
 // v0.1.3 (the on-time ticks after a 5-min return, (i)): a trim bounded per tick serves every frame as before.
@@ -3574,6 +3913,8 @@ mod staged;
 mod sliced;
 // The trim (pe-log's in-memory chains): linked entries leave memory once on disk.
 mod trim;
+// M3 A8 1f: what the log on disk is kept for.
+mod log_floor;
 
 /// The old full read, for the rows below: every entry past the head stamped below `below`, the whole tail scanned.
 fn past_by_chain_full(

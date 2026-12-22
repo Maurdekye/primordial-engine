@@ -131,9 +131,12 @@ impl MenuSeed {
 }
 
 /// The menu (if any), with the frame-rate counter (pe_app::fps), menu or not.
-/// The window's or headset's UI: the frame counter over the Index's panel (pe_app::index) over `menu`.
+/// The window's or headset's UI: the frame counter over the Archive's panel (pe_app::archive) over the Index's
+/// (pe_app::index) over `menu`.
 fn with_fps(menu: Option<Box<dyn pe_render::menu::Ui>>) -> Option<Box<dyn pe_render::menu::Ui>> {
-    Some(Box::new(pe_app::fps::FpsUi::new(Some(Box::new(pe_app::index::IndexUi::new(menu))))))
+    Some(Box::new(pe_app::fps::FpsUi::new(Some(Box::new(pe_app::archive::ArchiveUi::new(Some(Box::new(
+        pe_app::index::IndexUi::new(menu),
+    ))))))))
 }
 
 /// The menu's role for a session's.
@@ -395,6 +398,10 @@ fn presenter(
     let mut p = Presenter::new(display, EffectSettings::default(), pe_app::look::home_environment(), rate.hz());
     p.set_reveal(Some(pe_app::look::REVEAL_SECS));
     p.set_mesh_source(Arc::new(meshes().clone()));
+    // The player's own values of per-player fields, in their own picture (logic.md 7.5).
+    p.set_own_looks(pe_app::own_looks::looks);
+    // Where this machine's local scripts place objects in the picture.
+    p.set_placements(pe_app::local_scripts::placements);
     // Every player as the fox (render.md 8.5); in a headset you see your own, headless.
     p.set_avatars(true);
     // PE_HAND_SPHERES=1 keeps the hand spheres on the foxes' hands (a debug view).
@@ -1192,6 +1199,7 @@ fn main() {
         ui: with_fps(menu_seed.take().map(|s| s.ui(&console))),
         moves: Some(desktop_moves),
         walk: Default::default(),
+        on_frame: Some(pe_app::local_scripts::display_frame),
     };
     // The window, its surface and its GPU context are made on this thread, one context at a time (app.md 4): the XR
     // thread has dropped its own context before `wait` answers.

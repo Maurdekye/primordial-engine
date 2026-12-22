@@ -115,6 +115,19 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     again. The chain's high through the new floor is the base head's stamp, or none when the head isn't held: the
     joiner's rule for a head below its base, which main already has, so no new judgement (@engine-architect's M1).
     Checkpoints above the new floor go.
+  - **A re-base the log on disk covers** (M3 A8; @engine-architect). A chain the log holds from the base on stays linked
+    as it is: its floor stays, nothing of it is read back or asked for again, a range ask below the floor is still
+    answered, and a re-run reads its frames from the log. Two things have to hold for a chain:
+    - *It goes through the base's head.* Its first entry above that head is on disk and names the head as its
+      predecessor. Pruned stamps are checkpointed after every silence over 60 frames, so that entry is found within 61
+      frames of the base or at a checkpoint: at most about 61 frames are read for all chains together, plus one a chain.
+    - *The log has no hole in it from the base on.* A re-base forward over entries this member never got leaves one in
+      those chains, and a relink from below the floor counts as one. `LogKeep::whole_from` remembers both.
+    Any other chain relinks from the base's head as above, and what this member lacks is asked of the others. What
+    memory serves below a base goes to disk before a re-base forgets it, so a later re-base further back finds it.
+    `Node::own_work_held` says, before a re-base, whether this member can still read all of its own work that no other
+    present member holds; if not, nobody can fill the gap in its chain, and it has to come back as a new member.
+    (Rows in `node_tests/own_chain.rs`.)
   - **Readers below the floor.** A range ask (`FetchRange`) is answered as before, from disk, by a range job: the
     spill's frames read upward from the checkpoint's stamp, skipping to the lowest stamp the first missing seq can
     carry, merged with what memory held when the ask came (so an entry pruned meanwhile is still answered), one entry
@@ -322,7 +335,8 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
       (no entry of its checked against it, relayed ones included): at n >= 3 an author that keeps sending through a
       relay while silent on this link has had its rate meanwhile, and gets no allowance for it (@design-reviewer's
       Medium). An author none of whose entries has been checked against its budget yet gets none
-      (@world-chunks). An entry stamped below the mark that finds no token takes the allowance instead
+      (@world-chunks). An entry stamped below the mark takes the allowance while there is any, and a
+      token only then, so the tokens stay for what the author does now (M3 A8, 1d)
       (`Node::outage_admitted()` counts it). The pending cap
       still applies, and past the allowance the normal budget and the stall rule above do. The bound is this member's
       own measure of the link, never the author's claim: a member that goes quiet and then floods gets no more than it
@@ -1445,7 +1459,13 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     `a_late_entry_from_before_a_kick_is_taken_alike_with_the_key_back_or_gone`]. The horizon never goes back. A chain
     held through the head its author last announced counts from the announcement's next-stamp frame instead, and a
     chain the author announced that isn't held at all counts from its admission; this member's own chains count from
-    its own next-stamp frame (P2-3, below).
+    its own next-stamp frame (P2-3, below), except across a gap (M3 A8). A re-base below entries that have left memory
+    leaves one in the member's own chain, and its horizon stays where that chain stops linking until the gap fills: were
+    it passed, a re-run would read those frames as whole and build a world without what this player did. The gap is
+    asked of the other members, best holders first, and never given up. If nobody holds it, the member's settled frame
+    stays there, it signs no frame above, and it reports the stalled relink after 30 s (row
+    `a_gap_in_a_members_own_chain_that_nobody_can_fill_holds_its_settled_frame`). Its own chains from before its
+    current admission don't hold it: no announcement names them any more.
   - *An unfilled hole* (M2's written limit; @coordinator-opus's rulings of 2026-12-16 and 12-17, with
     @engine-architect and @fable-reviewer). An author that signs an entry over a hole on its own chain, stamped below
     its announced next-stamp frame, and never fills the hole has broken its promise: every member holding that entry
@@ -1469,6 +1489,39 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     member holding the horizon whether or not it is proven (pe-agree's `horizon_holder`): "Changes aren't settling:
     waiting on Player X." It tells no one to kick (M3 A8): a kick throws away what the member did while
     away [V, read settling.rs].
+  - **An absence's backlog has a rate of its own** (M3 A8, 1d; local, no consensus). Entries stamped below an outage
+    mark (the receiver's own measure of a link's silence) are checked at 16 times one author's rate budget
+    (`BACKLOG_FACTOR`), not 2 times, and a range that starts below the asker's mark is served at that rate too: about
+    4,000 entries a second at 60 Hz. Before it the receiver's check budget was the lower of the two limits.
+    - **An absence buys its own length, once** (@world-chunks): the silence at the author's full rate, from each sender
+      that brings that author's entries, and for the asker every member's work over it. A joiner's import buys what the
+      members did since its base. Past that the ordinary budgets apply, so neither forged entries nor repeated asks
+      below a mark, which stands for the rest of the session, get the faster rate for good [V
+      `an_absence_buys_its_own_length_at_the_faster_rate_once`].
+    - **How fast a return is:** one chain comes an answer of 256 entries a round, about 200 ms at a 100 ms round trip
+      with the gap's wait and the disk read, so 1,250 entries a second. An hour of one player's hands then takes about
+      6 min at 2 players, and about 12 at 8, where seven ask for it at once [I, arithmetic; not measured yet].
+    - **What is new goes first,** at every place an entry can wait: what a tick's ingest budget leaves, what a sender's
+      check budget leaves, and what an author's own budget leaves. At the tick the backlogs come last, and
+      between ticks they take at most half the budget. Order holds within a chain, so a returner's new actions are
+      taken at once if they are on another chain, and nobody else's wait for a returner's backlog. Two returners' own
+      backlogs share: what a sender's check budget leaves is checked with the senders in turn [V
+      `two_backlogs_are_checked_in_turn`], but what a tick's ingest budget leaves is one queue in order of arrival, so
+      one's flush can delay the other's there.
+    - **The allowance goes first:** a backlog spends its outage allowance (above) before its author's tokens, which stay
+      for what the author does now. A backlog past the allowance (several absences with little delivered between them;
+      the allowance is the longest one's) waits in the author's own queue, where a chain that starts after the mark
+      goes first too.
+    - A later silence only raises the mark, so it doesn't slow a backlog under way. What the author did before that
+      silence and is still unchecked counts as backlog from then on, unless its chain already waits as new (about 2 s
+      at a full queue [I]).
+    - The ingest budget a tick still bounds the work: a slow machine takes the backlog in more slowly, never with
+      longer ticks.
+    - [V, node_tests: `ten_minutes_of_backlog_is_checked_within_seconds_and_a_short_drop_does_not_slow_it`,
+      `a_returner_s_new_action_goes_ahead_of_its_backlog`,
+      `a_returner_s_new_action_goes_ahead_of_a_flush_the_tick_s_budget_holds_back`,
+      `a_new_action_goes_ahead_of_a_backlog_past_the_allowance`, `a_backlog_does_not_hold_up_another_member_s_actions`,
+      `what_an_absence_missed_is_served_faster_than_the_rest`.]
   - *Head announcements* (`Wire::Heads`, v0.1.3 P2-3, design note 2.3 and 5; consensus v19). Every 250 ms, and at once
     to a peer heard first or again after a silence (past `outage_silence_s`; a link back, @shader-lang's pe-net audit
     L1/L2), each member sends every other member its chains' heads (its current chain first, at most 4) and its
@@ -1558,15 +1611,14 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     final entries from disk, with any made final there since it was spilled (and, for `entries_spilled`, the pending
     ones served at it), in `entries_at`'s order. It covers every frame from where the first trim began, empty frames
     included. It is a cache of this session on this machine: nothing synced, never recovered after a crash, never
-    sent, and members may differ in it (with or without one, or a different cap). A local setting
+    sent, and members may differ in it (with or without one, or with more or less of it). A local setting
     (`Node::with_spill`); pe-app keeps one per session under the per-user data folder (`spill/<pid>-<nanos>`), removes
     it when the session ends or the process quits, and sweeps a crash's leftovers a day old at start-up, skipping
-    folders a live session holds. Its cap is 1 GiB per session (the user's "just as long as it doesn't break the
-    disk"): past it the oldest 8 MiB segment goes, whole, and its frames read `None`, never part of a frame. A failed
-    write or read stops it for good. Its index in memory is one 24-byte row per frame with records (none for an empty
-    frame), plus one run per frame appended again: so it follows the bytes on disk, not the session's length, about
-    2-6 % of them with a few hand entries a frame [I] (96 KiB for 3,600 frames of 4 entries, 5.1 MB on disk [V],
-    `tests/spill_std.rs`). A frame is read with one read per run, through a handle per segment kept open (about 4 us
+    folders a live session holds. What it keeps is the next item. Segments (8 MiB) go whole, and their frames read
+    `None`, never part of a frame. A failed write or read stops it for good. Its index in memory is one 24-byte row
+    per frame with records (none for an empty frame), plus one run per frame appended again: so it follows the bytes on
+    disk, not the session's length, about 2-6 % of them with a few hand entries a frame [I] (96 KiB for 3,600 frames of
+    4 entries, 5.1 MB on disk [V], `tests/spill_std.rs`). A frame is read with one read per run, through a handle per segment kept open (about 4 us
     a frame in release on the development PC, the first read of a segment up to a few ms [V]).
     Its file calls, and the deferred store's, are timed (S3 v1.30, `Agreement::disk_io` and `AgreeStats::disk_io`: per
     store and kind of call, the count, the time, the calls over 5 ms and the longest). pe-app's tick trace writes each
@@ -1587,6 +1639,48 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     on the writer breaks the spill as a failed write here did: the frames trimmed after it were already pruned from the
     chain log and aren't held, the same loss as every earlier frame of a broken spill, and reads and `entries_held`
     answer `None` for them. The deferred store's calls stay on the simulation thread: it writes only in a flood.
+  - *What the log is kept for* (M3 A8 1f; `node/log_keep.rs`). Once a second a node drops every whole segment below the
+    lowest frame anything may still read or be asked for, the lowest of:
+    1. the present less `merge_window_s` and 60 s: an image may be that old when it is chosen, and is pulled and
+       imported before the entries above it are asked for;
+    2. the replica's tail (`keep_from`), and what a late entry's re-run still reads (`rerun_reads_from`, S2 v1.38): a
+       history job reads up from a fetched image below the tail, so the tail alone would let its log go;
+    3. each present member's horizon here. A silent member stays present, so its whole absence stays, with no limit (the
+       user's rule), until it is back, leaves or is kicked;
+    4. per present member and other author's chain, the first entry the member may lack: the one past its receipt (its
+       `Progress`), or the chain's first if it never named it (one started while it was away, say). This is the one-way
+       fault: this member hears it, so h moves on, while it lacks everything since. It lacks nothing stamped up to its
+       admission, or up to the newest frame the two signed one entry set for less 60 s; so an author that stopped below
+       a member's base, which `Progress` never names, holds nothing. The signatures alone wouldn't do, since it signs up
+       to its present whether or not it holds the entries;
+    5. a frame the caller pinned (`Node::pin_log`; none by default).
+
+    A need the log no longer reaches is left out by itself; the member's others still count. A re-base brings the log's
+    cover down to the base again, so what relinks there is placed, and holds it until the replica says what its re-run
+    reads.
+
+    Known gap: a receipt, and a frame signed alike, never go back, so after a member re-bases backwards (a history
+    fetch) they claim too much, and the others may let go of entries it still has to fetch when its base is older than
+    item 1. Whoever serves such an image will pin it (item 5) until the asker is in step again (M3 A8, 1c-4).
+
+    In step that is about 11 min of log, some 48 MB at 2 players [I, from 4.4 MB a minute measured]; an absence adds
+    about 114 MB per player-hour [I]. The index grows with it, about 5 MB an hour [I].
+
+    *The floor.* At 5 GiB free on the log's drive the oldest absence goes, whole and at once, and then the next: part of
+    one is of no use, since a re-run needs every frame from its base and a returner every seq from where it stopped. The
+    log is one run of frames, so only the oldest frees anything. That puts this member's own work that nobody has
+    received last, since it starts no earlier than any absence; when it would go next, the player is told at 6 GiB free,
+    and in any case a minute before. What a re-run there still reads is waited for, and the pin holds, down to 2.5 GiB
+    free; below that nothing does, with or without an absence, since a full drive would cost the whole log. The tail
+    alone holds nothing at the floor: while a member is away it stands at the settled frame, about where the absence
+    starts. An absence that went stays gone, its later part included, until the member lacks nothing from before. A
+    member whose absence went takes another machine's image when it is back (`AgreeEvent::BelowBase`, the history
+    fetch). The writer thread reads the free space as each segment starts and again after an absence goes (`Fs::free`),
+    so no tick waits for it. While it can't be read, the log has a cap of 1 GiB instead and its oldest segments go past
+    it, which can end an absence too; the player is told then as well.
+
+    What the player is told comes from `Agreement::log_notes` (S3 v1.31; app.md 4), and the trace's `sec` line carries
+    `spill_mb` and `spill_free_gb`. Rows: `node_tests/log_floor.rs`.
   - *A trim per tick* (v0.1.3, the on-time ticks after a long return). A trim moves at most `TRIM_PER_TICK` (5,000)
     final entries out of memory a tick; the rest goes on the next ticks (`tick` resumes it). Until then `kept_from`
     never passes a frame still wholly in memory, so every read is served as before, from memory or the log, and
@@ -1595,8 +1689,8 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     index's prune (`prune_by_seq`) isn't bounded: it drops every final row stamped below `kept_from` when it moves,
     about 8 ms for those 46,694 rows [V], linear in the backlog. Rows (node_tests/staged.rs): a trim bounded to one
     entry a tick reads as an unbounded member's, also across an epoch switch.
-  - *A miss* (`AgreeStats::spill_misses`): `entries_spilled` below `kept_from` with nothing to give: past the cap,
-    a failed disk, or no log. Only that read counts, since it is a late entry's re-run (`entries_of_set` below
+  - *A miss* (`AgreeStats::spill_misses`): `entries_spilled` below `kept_from` with nothing to give: below what
+    the log is kept for, a failed disk, or no log. Only that read counts, since it is a late entry's re-run (`entries_of_set` below
     `kept_from` doesn't). The replica then fails the job and repairs from the other members; pe-app tells the player
     "A late action reached further back than this machine still keeps, so this game may need to re-sync with the
     other players.", at most once a minute.
@@ -2205,7 +2299,7 @@ every member reaches the same verdict at the same cut. pe-agree's `ready` module
   again. A member started from a start record signs only grid cuts after the one current at its start, so that a
   key whose old chain may still carry a `Ready` in flight never signs that `X` again with another root and becomes an
   equivocator (@chunks-reviewer's Low 2). Today that covers every restart: a restarted process can't come back under
-  its key in place (pe-app's `BACK_AFTER_DROP`; `Rechain`, section 8, isn't built), only by a new invite, which starts
+  its key in place (pe-app's `STILL_COUNTED`; `Rechain`, section 8, isn't built), only by a new invite, which starts
   it from a start record. `Rechain` must carry the same floor when it is built. `Agreement::landing` shows the open merge (its electorate, `q_E`, and the live grid cuts with the roots
   signed on each), so the driver knows where to keep digests and which `X` to catch up from.
 - **The landing queue.** Accepted merges wait in final order, and only the head is open (two returners merge one

@@ -9,6 +9,10 @@
 //! its area with a declaration larger than its own, after `wide` has filled its larger one. `sneaks` goes back in
 //! through the script's own entry point, as a step system that gets the whole area, and counts its runs past its own
 //! part.
+//!
+//! `follows` drives a bar's `Bar.shows` from the health of the object its `Bar.target` names, -1 when there is none.
+//! `chases` copies the `Chase.v` of the object ahead of it, so it reads through a reference what it writes.
+//! `leans` does so by a pose: it sizes its object from the world scale of the one `Lean.on` names, which may be itself.
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -59,6 +63,31 @@ pe_sdk::component! { pub struct Stands { scale: f32 } }
 pe_sdk::link! {
     fn stands(read: [p: Pose { scale }], write: [s: Stands]) |me| {
         me.s.scale = me.p.scale()[0];
+    }
+}
+
+pe_sdk::component! { pub struct Bar { target: ObjectId, shows: f32, pad: u32 } }
+pe_sdk::component! { pub struct Health { hp: f32, max: f32 } }
+
+pe_sdk::link! {
+    fn follows(read: [], through: [b.target -> h: Health { hp }], write: [b: Bar { target, mut shows }]) |me| {
+        me.b.shows = me.h.map_or(-1.0, |h| h.hp + 1000.0 * h.max);
+    }
+}
+
+pe_sdk::component! { pub struct Chase { ahead: ObjectId, v: u32, pad: u32 } }
+
+pe_sdk::link! {
+    fn chases(read: [], through: [c.ahead -> n: Chase { v }], write: [c: Chase { ahead, mut v }]) |me| {
+        me.c.v = me.n.map_or(100, |n| n.v);
+    }
+}
+
+pe_sdk::component! { pub struct Lean { on: ObjectId } }
+
+pe_sdk::link! {
+    fn leans(read: [l: Lean { on }], through: [l.on -> p: Pose { scale }], write: [t: Transform { mut scale }]) |me| {
+        me.t.set_scale([me.p.map_or(1.0, |p| 1.0 + 0.5 * p.scale()[0]); 3]);
     }
 }
 
@@ -181,6 +210,7 @@ pub mod sneaks {
 pe_sdk::script!(
     components: [
         Switch, Dial, Lamp, Echo, Turn, Peek, Keep, Trip, Wide, Snoop, Size, Transform, Stands, Sneak, Empty, Pose,
+        Bar, Health, Chase, Lean,
     ],
-    systems: [glow, echo, turn, peeks, keeps, trips, wide, snoops, sizes, stands, sneaks],
+    systems: [glow, echo, turn, peeks, keeps, trips, wide, snoops, sizes, stands, sneaks, follows, chases, leans],
 );

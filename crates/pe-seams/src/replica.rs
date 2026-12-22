@@ -260,6 +260,20 @@ pub trait EntrySource {
     /// replica's frame, as the live line steps those frames with it anyway (pe-app's coalescer does); the replica's
     /// re-run reads no frame the live line hasn't stepped, so it never needs one (replica.md, "The cap").
     fn take_changed_from(&mut self) -> Option<Frame>;
+    /// (M3 A8, 1c-1) The earliest frame from which who is a member changed since the last call, if any: a membership
+    /// entry (an `Admit`, a `Leave`, a kick) the source took in or out. Read with each reported change. No state's heads
+    /// show such a change: the entries it keeps out count as held places, so a state without them names the same heads
+    /// as one that has them. So a live line that can't take it on-loop signs and serves nothing from the change on until
+    /// its re-run is in. The default, for a source that can't tell, answers the first frame: every change may be one.
+    fn take_members_from(&mut self) -> Option<Frame> {
+        Some(Frame(0))
+    }
+    /// (M3 A8, 1c-1; @engine-architect) Every membership entry this source holds, as (chain, seq), each on its chain's
+    /// path when it was taken in: what the replica picks out of the entries its world lacks. Few, whatever the length
+    /// of an absence. `None`, the default, from a source that can't tell.
+    fn member_changes(&self) -> Option<std::collections::BTreeSet<(ChainId, u64)>> {
+        None
+    }
     /// The history horizon (v0.1.3 design note 2.3), in the replica's terms, where a state at frame `k` has stepped
     /// the frames below `k`: every entry with an effect stamped below `h` is already known here, so a state at a frame
     /// at or below `h` is complete and no change can reach it. `None`, the default, is today's S3: nothing at or below
@@ -301,6 +315,13 @@ pub trait EntrySource {
     /// horizon's promise and is counted. The default keeps nothing extra.
     fn keep_from(&mut self, tail: Frame) {
         let _ = tail;
+    }
+    /// (S2 v1.38; M3 A8 1f) The lowest frame a late entry's re-run still reads, while one waits, runs or has a
+    /// follow-up waiting; `None` with none. Told each advance, before [`EntrySource::keep_from`]. It can be below the
+    /// tail told there: a history job reads up from a fetched image below it. A source with a log on disk keeps it from
+    /// here. A source that wraps another forwards it. The default keeps nothing extra.
+    fn rerun_reads_from(&mut self, from: Option<Frame>) {
+        let _ = from;
     }
     /// S3's verdict on an entry a final cut it has reported voided: [`crate::AgreeEvent::Voided`]'s reason. The
     /// replica's [`Outcome::Dropped`] record copies it, so every honest member gives one entry the same reason (S2
@@ -1204,6 +1225,32 @@ pub struct OrderInputs {
     pub pins: Vec<OrderPin>,
     /// Active scripts it isn't running (no module, or no bind): left out of the order, so a preview can't check them.
     pub not_running: Vec<[u8; 32]>,
+    /// The fields the bound scripts' pure links drive (logic.md 3.7), oldest script first, then in manifest order: of two
+    /// links on one field of one object, the later one's value stands.
+    pub drives: Vec<Drive>,
+}
+
+impl OrderInputs {
+    /// The link that drives field `field` (its index in the description) of `component` on an object that carries the
+    /// components `has` says it does.
+    pub fn driver(&self, component: u128, field: u32, has: impl Fn(u128) -> bool) -> Option<&Drive> {
+        (self.drives.iter().rev())
+            .filter(|d| d.component == component && d.fields.as_ref().is_none_or(|l| l.contains(&field)))
+            .find(|d| d.needs.iter().all(|&c| has(c)))
+    }
+}
+
+/// Fields of one component a pure link drives, on every object that carries what the link needs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Drive {
+    pub asset: [u8; 32],
+    /// The link's name in its script.
+    pub link: String,
+    /// What an object carries for the link to run on it: the script's tag and every component of its own row.
+    pub needs: Vec<u128>,
+    pub component: u128,
+    /// The fields, by index in the component's description; `None`: all of them.
+    pub fields: Option<Vec<u32>>,
 }
 
 /// One of the world's cycle pin rows in [`OrderInputs`] (pe-world `cycle_pins`, logic.md 3.5).
@@ -1228,6 +1275,8 @@ pub struct OrderScript {
     pub manifest: std::sync::Arc<[u8]>,
     /// Its components' ids, one per manifest component, as bound.
     pub ids: Vec<u128>,
+    /// The world has stopped it, so it has no place in the order.
+    pub stopped: bool,
 }
 
 /// One read in the order's cycles, one read the script marked `prev`, or one pin ([`ScriptNotes::cycles`]). A system

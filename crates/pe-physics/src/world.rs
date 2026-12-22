@@ -117,6 +117,8 @@ pub enum JointKind {
     Weld = 1,
     Distance = 2,
     Grab = 3,
+    /// A physics-based player's legs, made by [`PhysicsWorld::drive_player`] and never from a [`JointDesc`].
+    Leg = 4,
 }
 
 impl JointKind {
@@ -127,6 +129,7 @@ impl JointKind {
             JointKind::Weld => JointType::Weld,
             JointKind::Distance => JointType::Distance,
             JointKind::Grab => JointType::Motor,
+            JointKind::Leg => JointType::Leg,
         }
     }
 
@@ -136,6 +139,7 @@ impl JointKind {
             1 => JointKind::Weld,
             2 => JointKind::Distance,
             3 => JointKind::Grab,
+            4 => JointKind::Leg,
             _ => return None,
         })
     }
@@ -421,8 +425,19 @@ fn weigh(desc: &BodyDesc, hulls: &[Option<HullData>]) -> Result<(), PhysicsError
 /// the blob gives them, before it places them (world-model.md 3.2): a placed hull its scale flattens too far can still
 /// be refused by [`PhysicsWorld::add_body`].
 pub fn check_hull(points: &[[f32; 3]]) -> Result<(), PhysicsError> {
+    checked_hull(points).map(|_| ())
+}
+
+/// The vertices of the hull built from `points` ([`check_hull`]'s checks), for an importer to write as its blob: every
+/// machine then builds that hull at the first try, where a rounder one is refused at 64 vertices and built again.
+pub fn hull_vertices(points: &[[f32; 3]]) -> Result<Vec<[f32; 3]>, PhysicsError> {
+    Ok(checked_hull(points)?.points.iter().map(|p| [p.x, p.y, p.z]).collect())
+}
+
+/// [`check_hull`], giving the hull it built.
+pub(crate) fn checked_hull(points: &[[f32; 3]]) -> Result<HullData, PhysicsError> {
     ShapeDesc::new(Geometry::Hull { points: points.to_vec() }).validate()?;
-    build_hull(points).map(|_| ()).ok_or(PhysicsError::BadHull)
+    build_hull(points).ok_or(PhysicsError::BadHull)
 }
 
 /// The fork's hull of `points`, as every hull shape is built ([`hulls_of`], [`check_hull`]): at most 64 vertices,

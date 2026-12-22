@@ -29,7 +29,9 @@ use pe_world::content::Content;
 use pe_world::preset::courtyard::on_the_court;
 use serde_json::json;
 
+pub mod index;
 mod placement;
+pub mod slice;
 
 /// The map's side, in metres: the home's floor.
 pub const MAP_SIDE: f64 = pe_world::preset::home::HOME_SIDE;
@@ -60,9 +62,9 @@ pub enum Glyph {
 pub enum Key {
     /// A root of the running home.
     Live(ObjectId),
-    /// A top-level item of the saved content (its index).
+    /// An item of the saved content (its index): a top-level one on the map, any on a browsing list.
     Saved(u32),
-    /// A top-level item of the built-ins (its index in pe-world's `preset::home::starter`).
+    /// An item of the built-ins (its index in pe-world's `preset::home::starter`), as `Saved`.
     Builtin(u32),
     /// (T1) A root of the connected domain with this id.
     Away(u32, ObjectId),
@@ -646,6 +648,16 @@ const CHANGED: &str = "That object isn't where the map showed it any more; look 
 /// How often the page re-reads the world or the saved home.
 const REFRESH: std::time::Duration = std::time::Duration::from_millis(250);
 
+/// How long a domain's list rests after a read that took `took`: [`REFRESH`], or ten times as long as the read if that
+/// is longer, so listing a big running home (80 ms for 16,000 objects) never takes more than about a tenth of a core
+/// (@engine-architect).
+fn rest_after(took: std::time::Duration) -> std::time::Duration {
+    REFRESH.max(took * 10)
+}
+
+/// A read of the saved home: its file's modification time, the content, and the content's stamp (a view's revision).
+type SavedRead = (Option<std::time::SystemTime>, std::sync::Arc<Content>, u64);
+
 /// My Domain for the session running now: whether it is the home, the home's files, and the session's newest
 /// snapshots (for the live map and a take-out's layouts).
 pub struct Service {
@@ -662,10 +674,15 @@ pub struct Service {
     /// This machine's member, whose held object "Keep" keeps.
     me: Option<pe_seams::MemberKey>,
     cache: std::sync::Mutex<Option<(std::time::Instant, Vec<MapItem>)>>,
-    /// The saved home as last read, with its file's modification time: read again only when the file changes.
-    saved: std::sync::Mutex<Option<(Option<std::time::SystemTime>, Content)>>,
+    /// The saved home as last read: read again only when its file changes.
+    saved: std::sync::Mutex<Option<SavedRead>>,
     /// Why the saved home couldn't be read at the last try, if it couldn't.
     unreadable: std::sync::Mutex<Option<String>>,
+    /// (The domain browsing services) This service's number, unique in the process: half of a live view's
+    /// [`index::Rev`].
+    serial: u64,
+    /// The newest [`index::View`] of each domain asked for.
+    views: std::sync::Mutex<Vec<Listing>>,
     /// What [`Page::status`] says.
     status: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     /// (T1) The connected domains (the session manager's list).
@@ -675,6 +692,8 @@ pub struct Service {
     /// The one write to the saved home that may be running (off the menu's thread; @shader-reviewer's M2).
     writer: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
     show_clear: std::sync::atomic::AtomicBool,
+    /// This session's own spawner, which its changes go through whichever session is present by then.
+    spawner: std::sync::OnceLock<std::sync::Arc<crate::spawn::Spawner>>,
 }
 
 static INSTALLED: std::sync::Mutex<Option<std::sync::Arc<Service>>> = std::sync::Mutex::new(None);
@@ -726,12 +745,25 @@ impl Service {
             cache: std::sync::Mutex::new(None),
             saved: std::sync::Mutex::new(None),
             unreadable: std::sync::Mutex::new(None),
+            serial: SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            views: std::sync::Mutex::default(),
             status: std::sync::Arc::default(),
             away: AwayWorlds::default(),
             warning: std::sync::Mutex::new(None),
             writer: std::sync::Mutex::new(None),
             show_clear: std::sync::atomic::AtomicBool::new(false),
+            spawner: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Its changes go through `s`, its own session's spawner. Without one it takes no changes.
+    pub fn use_spawner(&self, s: std::sync::Arc<crate::spawn::Spawner>) {
+        let _ = self.spawner.set(s);
+    }
+
+    /// The last result of its session's changes ([`crate::spawn::Spawner::status`]).
+    pub fn change_status(&self) -> Option<String> {
+        self.spawner.get()?.status()
     }
 
     /// The first object this machine's hands hold, if any.
@@ -806,8 +838,15 @@ impl Service {
             return Err(format!("{}'s world is still coming in", a.label));
         }
         let there = a.shared.wait_newer(0, std::time::Duration::ZERO).1;
+        if !there.exists(o) {
+            return Err("That object isn't there any more".into());
+        }
         let name = there.name(o).unwrap_or_else(|| "The object".into());
-        if a.exclude.contains(&o) {
+        let mut root = o;
+        while let Some(p) = there.parent(root) {
+            root = p;
+        }
+        if a.exclude.contains(&root) {
             return Err(format!("{name} is part of {}'s ground and can't be taken out", a.label));
         }
         if let Some(owner) = there.protected_by(o).filter(|owner| Some(*owner) != self.me) {
@@ -816,7 +855,7 @@ impl Service {
                 crate::leave::player(owner)
             ));
         }
-        let piece = there.content(&[o], Pos::ORIGIN).map_err(|e| format!("{name} can't be taken out: {e:?}"))?;
+        let piece = there.object_content(o, Pos::ORIGIN).map_err(|e| format!("{name} can't be taken out: {e:?}"))?;
         if let Some(why) = copy_refused(&piece, self.me, &name, "take out") {
             return Err(why);
         }
@@ -829,24 +868,37 @@ impl Service {
 
     /// The saved home, read without writing ([`crate::home::Store::peek`]) and kept until its file changes, so the
     /// page's refresh costs a stat, not a decode (@shader-reviewer's M2). A read that fails isn't kept: the last one
-    /// that worked shows meanwhile, the page says so, and the next refresh tries again, or
-    /// finds the kept file back (@design-reviewer).
-    fn saved(&self) -> Content {
+    /// that worked shows meanwhile, the page says so, and the next refresh tries again, or finds the kept file back
+    /// (@design-reviewer).
+    fn saved(&self) -> std::sync::Arc<Content> {
+        self.saved_stamped(false).0
+    }
+
+    /// [`Self::saved`] with a hash of its bytes, taken when it is read (a saved view's [`index::Rev`]), and why the file
+    /// couldn't be read just now, if it couldn't. `fresh` reads the file whatever its time says, for a pick's check: two
+    /// writes within one tick of the file clock have one time (@neon-reviewer).
+    fn saved_stamped(&self, fresh: bool) -> (std::sync::Arc<Content>, u64, Option<String>) {
         let mut c = self.saved.lock().unwrap_or_else(|e| e.into_inner());
         let now = self.store.modified();
         let mut why = None;
-        if !c.as_ref().is_some_and(|(at, _)| at.is_some() && *at == now) {
+        if fresh || !c.as_ref().is_some_and(|(at, _, _)| at.is_some() && *at == now) {
             match self.store.peek() {
-                Ok(read) => *c = Some(read),
-                // A later version saved it (`crate::home::newer`): another try won't help.
-                Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
+                Ok((at, content)) => {
+                    let stamp = index::stamp(content.encode());
+                    *c = Some((at, std::sync::Arc::new(content), stamp));
+                }
+                // Another build saved it, and this one can't read it (`crate::home::Refused`): what was shown before isn't
+                // this home any more, and another try won't help.
+                Err(e) if crate::home::refusal(&e).is_some() => {
+                    *c = None;
                     why = Some(format!("My Domain can't be shown: {e}"));
                 }
                 Err(e) => why = Some(format!("My Domain couldn't be read just now: {e}")),
             }
         }
-        *self.unreadable.lock().unwrap_or_else(|e| e.into_inner()) = why;
-        c.as_ref().map(|(_, s)| s.clone()).unwrap_or_default()
+        self.unreadable.lock().unwrap_or_else(|e| e.into_inner()).clone_from(&why);
+        let (content, stamp) = c.as_ref().map(|(_, s, h)| (s.clone(), *h)).unwrap_or_default();
+        (content, stamp, why)
     }
 
     /// Runs `write` (a change to the saved home) on its own thread, one at a time; its result goes to
@@ -908,7 +960,7 @@ impl Service {
         let status = status
             .or_else(|| {
                 if self.show_clear.load(std::sync::atomic::Ordering::Relaxed) {
-                    crate::spawn::installed()?.clear_status()
+                    self.spawner.get()?.clear_status()
                 } else {
                     None
                 }
@@ -934,17 +986,52 @@ impl Service {
     pub fn insert_copy(&self, name: &str, piece: &Content, head: Option<TakeOutPose>) -> String {
         let line = match copy_refused(piece, self.me, name, "take out") {
             Some(why) => why,
-            None => {
-                let snap = self.snapshot();
-                let parent = (!self.here && self.has_spawned(&snap)).then_some(crate::spawn::SPAWNED);
-                match take_out_tx(piece, 0, &snap, parent, head) {
-                    Some(tx) => self.queue(format!("Taking out {name}"), tx, self.here),
-                    None => format!("{name} can't be taken out: it has no place here"),
-                }
-            }
+            None => self.insert_made("Taking out", name, piece, head).unwrap_or_else(|e| e),
         };
         self.say(line.clone());
         line
+    }
+
+    /// Insert `piece`, one object made on this machine (an import), into this session's domain, in front of the
+    /// player ([`crate::files::Here`] checks that they are still in it): its line, "`doing` `name`…" once the change is
+    /// queued. The spawner's status then follows that change by the same words ([`crate::spawn::Spawner::status`]). An
+    /// error when nothing was queued.
+    pub fn insert_made(
+        &self,
+        doing: &str,
+        name: &str,
+        piece: &Content,
+        head: Option<TakeOutPose>,
+    ) -> Result<String, String> {
+        let snap = self.snapshot();
+        let parent = (!self.here && self.has_spawned(&snap)).then_some(crate::spawn::SPAWNED);
+        let tx = take_out_tx(piece, 0, &snap, parent, head).ok_or_else(|| format!("{name}: it has no place here"))?;
+        let what = format!("{doing} {name}");
+        self.queue(what.clone(), tx, self.here).ok_or_else(|| format!("{what}: this session takes no changes"))
+    }
+
+    /// A copy of the object `id` belongs to, for a file: the whole top-level object, however small the part named, with
+    /// its name. Refused as Keep refuses it, and for this domain's own ground and settings.
+    pub fn copy_of(&self, id: ObjectId) -> Result<(String, Content), String> {
+        let snap = self.snapshot();
+        let mut top = id;
+        while let Some(up) = snap.parent(top) {
+            top = up;
+        }
+        let name = snap.name(top).filter(|n| !n.is_empty()).unwrap_or_else(|| "The object".into());
+        // The domain's own ground and settings, and players' hands and bodies, are never content.
+        if !snap.content_roots(&self.exclude).contains(&top) {
+            return Err(format!("{name} is part of the domain itself, or a player's"));
+        }
+        // The plane keeps what is spawned in a folder, and a copy is made of a top-level object alone so far.
+        if top != id && name == crate::spawn::SPAWNED.trim_start_matches('/') {
+            return Err("objects can't be saved from the test plane yet".into());
+        }
+        let piece = snap.content(&[top], Pos::ORIGIN).map_err(|e| format!("{name} can't be copied: {e:?}"))?;
+        match copy_refused(&piece, self.me, &name, "save") {
+            Some(why) => Err(why),
+            None => Ok((name, piece)),
+        }
     }
 
     /// Shows `line` as the page's last result.
@@ -954,13 +1041,11 @@ impl Service {
     }
 
     /// Queues `tx` as `what`: added to the home while here (`add_home`), else a change to the domain this machine is in.
-    fn queue(&self, what: String, tx: Transaction, add_home: bool) -> String {
+    /// Its line, or `None` when this session takes no changes.
+    fn queue(&self, what: String, tx: Transaction, add_home: bool) -> Option<String> {
         use crate::spawn::Job;
         let job = if add_home { Job::AddHome(what.clone(), tx) } else { Job::Tx(what.clone(), tx) };
-        match crate::spawn::installed() {
-            Some(s) if s.ask(job) => format!("{what}…"),
-            _ => format!("{what}: this session takes no changes"),
-        }
+        self.spawner.get().is_some_and(|s| s.ask(job)).then(|| format!("{what}…"))
     }
 
     /// Do `act` (all but Enter, which is the session manager's). Take out uses the player's head pose for placement.
@@ -969,7 +1054,7 @@ impl Service {
         let add_home = self.here && matches!(act, Act::AddBuiltin(_) | Act::TakeOutBuiltin(_) | Act::TakeOutFrom(..));
         let queue = |what: String, tx: Transaction| {
             let job = if add_home { Job::AddHome(what.clone(), tx) } else { Job::Tx(what.clone(), tx) };
-            match crate::spawn::installed() {
+            match self.spawner.get() {
                 Some(s) if s.ask(job) => format!("{what}…"),
                 _ => format!("{what}: this session takes no changes"),
             }
@@ -980,7 +1065,7 @@ impl Service {
             Act::Enter | Act::EnterBuiltins => Err("Enter is the session manager's".to_string()),
             Act::Clear => {
                 let job = if self.here { Job::ClearHome } else { Job::Clear };
-                if crate::spawn::installed().is_some_and(|s| s.ask(job)) {
+                if self.spawner.get().is_some_and(|s| s.ask(job)) {
                     self.show_clear.store(true, std::sync::atomic::Ordering::Relaxed);
                     Ok("Clearing…".into())
                 } else {
@@ -1003,23 +1088,13 @@ impl Service {
                 _ => Err("That object isn't on this map any more".into()),
             },
             Act::TakeOut(picked) if !self.here => {
-                let snap = self.snapshot();
-                let parent = (!self.here && self.has_spawned(&snap)).then_some(crate::spawn::SPAWNED);
-                let saved = self.saved();
-                let Some(i) = picked.found_in(&saved) else {
-                    self.say(CHANGED.into());
-                    return CHANGED.into();
-                };
-                // (T3) A protected object kept before protections were checked, or someone else's, isn't copied out.
-                let refused = saved.subtree(i, snap.registry()).and_then(|one| {
-                    let name = offline_items(&one).first().map_or_else(|| "That object".into(), |i| i.name.clone());
-                    copy_refused(&one, self.me, &name, "take out")
-                });
-                match refused {
-                    Some(why) => Err(why),
-                    None => take_out_tx(&saved, i, &snap, parent, head)
-                        .map(|tx| queue("Take out".into(), tx))
-                        .ok_or_else(|| "That object isn't in My Domain any more".into()),
+                let (saved, ..) = self.saved_stamped(true);
+                match picked.found_in(&saved) {
+                    Some(i) => self.take_out_saved(&saved, i, head),
+                    None => {
+                        self.say(CHANGED.into());
+                        Err(CHANGED.into())
+                    }
                 }
             }
             Act::TakeOut(_) => Err("You're in My Domain: everything here is already out".into()),
@@ -1056,7 +1131,7 @@ impl Service {
             }
             Act::AddBuiltin(i) => {
                 let snap = self.snapshot();
-                match self.builtins.subtree(i, snap.registry()) {
+                match self.builtins.subtree_of(i, snap.registry()) {
                     None => Err("That isn't a built-in".into()),
                     Some(piece) => {
                         let name = offline_items(&piece).first().map(|i| i.name.clone()).unwrap_or_default();
@@ -1070,6 +1145,19 @@ impl Service {
         };
         self.forget();
         r.unwrap_or_else(|e| e)
+    }
+
+    /// Take out item `i` of `saved`, the saved home as it was just read and checked against the pick. (T3) A protected
+    /// object kept before protections were checked, or someone else's, isn't copied out.
+    fn take_out_saved(&self, saved: &Content, i: u32, head: Option<TakeOutPose>) -> Result<String, String> {
+        let name = saved.item_view(i).map(|v| v.name).filter(|n| !n.is_empty());
+        if let Some(why) = item_refused(saved, i, self.me, name.as_deref().unwrap_or("That object")) {
+            return Err(why);
+        }
+        let snap = self.snapshot();
+        let parent = self.has_spawned(&snap).then_some(crate::spawn::SPAWNED);
+        let tx = take_out_tx(saved, i, &snap, parent, head).ok_or("That object isn't in My Domain any more")?;
+        self.queue("Take out".into(), tx, false).ok_or_else(|| "Take out: this session takes no changes".into())
     }
 
     /// (Q6) Ask browse `id` for a copy of `root`: its reply goes to the page installed when it comes
@@ -1098,8 +1186,7 @@ impl Service {
 
     /// Built-in `i`'s name.
     fn builtin_name(&self, i: u32) -> String {
-        let item = self.builtin_items.iter().find(|b| b.key == Key::Builtin(i));
-        item.map_or_else(|| "The object".into(), |b| b.name.clone())
+        self.builtins.item_view(i).map_or_else(|| "The object".into(), |v| v.name)
     }
 
     /// Built-in `i` inserted into the domain this machine is in, in front of the player, as `what`.
@@ -1122,6 +1209,268 @@ impl Service {
     }
 }
 
+// ---- the domain browsing services (mydomain::index; the new menu's atlas and globe) ------------------------------
+
+/// The next [`Service`]'s number.
+static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+/// Set in a connected domain's [`index::Rev::Snapshot`] session, beside its id, so it never equals a service's number.
+const AWAY_SESSION: u64 = 1 << 63;
+
+/// Why a pick from a list of the saved home that has changed since does nothing.
+const LIST_CHANGED: &str = "My Domain changed since this list was shown: pick the object again";
+
+/// A domain's list as [`Service::view`] keeps it.
+struct Listing {
+    domain: index::Domain,
+    view: std::sync::Arc<index::View>,
+    /// When its source was last read, or a read of it began.
+    read: Option<std::time::Instant>,
+    /// How long after `read` the next read waits ([`rest_after`]).
+    rest: std::time::Duration,
+    /// The thread reading it now, if any.
+    reading: Option<std::thread::JoinHandle<()>>,
+}
+
+/// A domain's source as it is now, read once for a view.
+enum Source {
+    Live(u64, std::sync::Arc<WorldSnapshot>),
+    /// With why the file couldn't be read just now, if it couldn't: the content is then the last that could, or none.
+    Saved(u64, std::sync::Arc<Content>, Option<String>),
+    Builtins,
+    Away(AwayWorld, u64, std::sync::Arc<WorldSnapshot>),
+    Browse(BrowseTab),
+    /// Nothing to list, and why.
+    Gone(String),
+}
+
+impl Source {
+    /// Which revision it is, for the service numbered `serial`.
+    fn rev(&self, serial: u64) -> index::Rev {
+        use index::{Rev, stamp};
+        match self {
+            Source::Live(count, _) => Rev::Snapshot { session: serial, count: *count },
+            Source::Saved(stamp, ..) => Rev::Saved { stamp: *stamp },
+            Source::Builtins => Rev::Builtins,
+            Source::Away(a, count, _) => Rev::Snapshot { session: AWAY_SESSION | u64::from(a.id), count: *count },
+            // All of the tab: its note comes from its name and whether its list has come, as well as from its roots.
+            Source::Browse(b) => Rev::Browse { id: b.id, listing: stamp(format!("{b:?}").into_bytes()) },
+            Source::Gone(note) => Rev::Gone { note: stamp(note.bytes()) },
+        }
+    }
+
+    /// What its view's note says.
+    fn note(&self) -> Option<String> {
+        match self {
+            Source::Saved(_, _, unreadable) => unreadable.clone(),
+            Source::Browse(b) if b.ended.is_some() => b.ended.clone(),
+            Source::Browse(b) => (!b.listed).then(|| format!("{} · asking for its objects…", b.label)),
+            Source::Gone(note) => Some(note.clone()),
+            Source::Live(..) | Source::Builtins | Source::Away(..) => None,
+        }
+    }
+}
+
+impl Service {
+    fn source(&self, d: index::Domain) -> Source {
+        use index::Domain;
+        match d {
+            Domain::Home if self.here => {
+                let (count, snap) = self.shared.wait_newer(0, std::time::Duration::ZERO);
+                Source::Live(count, snap)
+            }
+            Domain::Home => {
+                let (content, stamp, unreadable) = self.saved_stamped(false);
+                Source::Saved(stamp, content, unreadable)
+            }
+            Domain::Builtins => Source::Builtins,
+            Domain::Away(id) => {
+                let away = self.away.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                match away.into_iter().find(|a| a.id == id) {
+                    None => Source::Gone("That domain isn't connected any more".into()),
+                    Some(a) if !a.ready => Source::Gone(format!("{}'s world is still coming in", a.label)),
+                    Some(a) => {
+                        let (count, snap) = a.shared.wait_newer(0, std::time::Duration::ZERO);
+                        Source::Away(a, count, snap)
+                    }
+                }
+            }
+            Domain::Browsed(id) => {
+                let tab = crate::browsing::installed().and_then(|b| b.tabs().into_iter().find(|t| t.id == id));
+                match tab {
+                    None => Source::Gone("That domain isn't being browsed any more".into()),
+                    Some(t) => Source::Browse(BrowseTab::of(&t)),
+                }
+            }
+        }
+    }
+
+    /// Why `me` can't take out a copy of `id` in `snap` (with its subtree): someone else protected it or something
+    /// in it (world-model.md 7.8), in player words.
+    fn protected_in(&self, snap: &WorldSnapshot, id: ObjectId, name: &str) -> Result<(), String> {
+        let mut stack = vec![id];
+        while let Some(x) = stack.pop() {
+            if let Some(owner) = snap.protected_by(x).filter(|o| Some(*o) != self.me) {
+                return Err(protected_line(name, owner, "take out"));
+            }
+            stack.extend(snap.children(x));
+        }
+        Ok(())
+    }
+
+    /// (The domain browsing services) Domain `d`'s list: the same `Arc` while it lists the same entries, a new one when
+    /// they changed (`index`'s module doc). For every frame the page shows, on the thread that draws: the source is
+    /// read, listed and compared on a thread of its own, at most every [`REFRESH`] (less often if that takes long,
+    /// [`rest_after`]), and the last list is handed out meanwhile (@engine-architect's M2; a big home's list takes longer
+    /// than a frame has to spare). A domain asked for the first time is an empty list that says so
+    /// ([`index::Rev::Reading`]).
+    pub fn view(self: &std::sync::Arc<Self>, d: index::Domain) -> std::sync::Arc<index::View> {
+        use index::{Rev, View};
+        let mut views = self.views.lock().unwrap_or_else(|e| e.into_inner());
+        let i = views.iter().position(|l| l.domain == d).unwrap_or_else(|| {
+            let none = View::new(d, Rev::Reading, index::Listed::default(), Some("Reading the list…".into()));
+            let view = std::sync::Arc::new(none);
+            views.push(Listing { domain: d, view, read: None, rest: REFRESH, reading: None });
+            views.len() - 1
+        });
+        let l = &mut views[i];
+        let due = l.read.is_none_or(|at| at.elapsed() >= l.rest)
+            && l.view.rev != Rev::Builtins
+            && l.reading.as_ref().is_none_or(|t| t.is_finished());
+        if due {
+            l.read = Some(std::time::Instant::now());
+            let me = self.clone();
+            l.reading = std::thread::Builder::new().name("domain-list".into()).spawn(move || me.read_view(d)).ok();
+        }
+        l.view.clone()
+    }
+
+    /// Reads domain `d`'s source into its [`Listing`], and drops the listings of the domains that have gone.
+    fn read_view(&self, d: index::Domain) {
+        use index::{Domain, Rev};
+        let lock = || self.views.lock().unwrap_or_else(|e| e.into_inner());
+        let began = std::time::Instant::now();
+        let source = self.source(d);
+        let rev = source.rev(self.serial);
+        let away: Vec<u32> = self.away.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|a| a.id).collect();
+        let browsed: Vec<u32> =
+            crate::browsing::installed().map_or_else(Vec::new, |b| b.tabs().iter().map(|t| t.id).collect());
+        let last = {
+            let mut views = lock();
+            views.retain(|l| match l.domain {
+                Domain::Away(id) => l.domain == d || away.contains(&id),
+                Domain::Browsed(id) => l.domain == d || browsed.contains(&id),
+                Domain::Home | Domain::Builtins => true,
+            });
+            views.iter().find(|l| l.domain == d).map(|l| l.view.clone())
+        };
+        let Some(last) = last else { return };
+        // The note too: the saved home can stop being readable, its last content and revision still shown.
+        let view = if last.rev == rev && last.note == source.note() {
+            last
+        } else {
+            let view = self.list(d, rev, source);
+            let running = match (last.rev, rev) {
+                (Rev::Snapshot { session: a, .. }, Rev::Snapshot { session: b, .. }) => a == b,
+                _ => false,
+            };
+            if running && last.shows_the_same(&view) { last } else { std::sync::Arc::new(view) }
+        };
+        if let Some(l) = lock().iter_mut().find(|l| l.domain == d) {
+            (l.view, l.read, l.rest) = (view, Some(std::time::Instant::now()), rest_after(began.elapsed()));
+        }
+    }
+
+    /// The view of domain `d` that `source`, at `rev`, gives.
+    fn list(&self, d: index::Domain, rev: index::Rev, source: Source) -> index::View {
+        let note = source.note();
+        let l = match source {
+            Source::Live(_, snap) => {
+                let here =
+                    |_: ObjectId, _: &str| Err("You're in My Domain: everything here is already out".to_string());
+                index::snapshot_entries(&snap, &self.exclude, Pos::ORIGIN, &Key::Live, &here)
+            }
+            Source::Saved(_, content, _) => {
+                let owners = kept_from(&content, self.me);
+                let verdict = |i: u32, name: &str| {
+                    owners[i as usize].map_or(Ok(()), |o| Err(protected_line(name, o, "take out")))
+                };
+                index::content_entries(&content, &Key::Saved, &verdict)
+            }
+            Source::Builtins => index::content_entries(&self.builtins, &Key::Builtin, &|_, _| Ok(())),
+            Source::Away(a, _, snap) => {
+                let verdict = |o: ObjectId, name: &str| self.protected_in(&snap, o, name);
+                let key = |o: ObjectId| Key::Away(a.id, o);
+                index::snapshot_entries(&snap, &a.exclude, Pos::ORIGIN, &key, &verdict)
+            }
+            Source::Browse(b) => index::browse_entries(&b),
+            Source::Gone(_) => index::Listed::default(),
+        };
+        index::View::new(d, rev, l, note)
+    }
+
+    /// [`Self::view`] of domain `d` as it is now, waiting for its read.
+    #[cfg(test)]
+    fn view_now(self: &std::sync::Arc<Self>, d: index::Domain) -> std::sync::Arc<index::View> {
+        let wait = |again: bool| {
+            let mut views = self.views.lock().unwrap();
+            let l = views.iter_mut().find(|l| l.domain == d);
+            let t = l.and_then(|l| l.reading.take());
+            drop(views);
+            if let Some(t) = t {
+                t.join().unwrap();
+            }
+            if let Some(l) = self.views.lock().unwrap().iter_mut().find(|l| again && l.domain == d) {
+                l.read = None;
+            }
+        };
+        wait(true);
+        self.view(d);
+        wait(false);
+        self.view(d)
+    }
+
+    /// (The domain browsing services) Take out entry `entry` of `view`, a view this page drew, checked against the
+    /// domain as it is now, so a pick never takes out an object other than the one drawn (@astra-63). An entry named by
+    /// its place in saved content is refused once that content changed; one named by its id must still be there and
+    /// still allowed. Only the entry is checked, not the whole list again. The line for the page.
+    pub fn take_out(&self, view: &index::View, entry: usize, head: Option<TakeOutPose>) -> String {
+        let Some(e) = view.entries().get(entry) else { return "That object isn't on the list any more".into() };
+        if let Err(why) = &e.take_out {
+            return why.clone();
+        }
+        match e.key {
+            Key::Saved(i) => {
+                let (saved, now, _) = self.saved_stamped(true);
+                if self.here || view.rev != (index::Rev::Saved { stamp: now }) {
+                    return LIST_CHANGED.into();
+                }
+                self.take_out_saved(&saved, i, head).unwrap_or_else(|why| why)
+            }
+            Key::Builtin(i) => self.act(Act::TakeOutBuiltin(i), head),
+            Key::Away(id, o) => self.act(Act::TakeOutFrom(id, o), head),
+            Key::Browsed(id, r) => {
+                let tab = crate::browsing::installed().and_then(|b| b.tabs().into_iter().find(|t| t.id == id));
+                let now = tab.map(|t| index::browse_entries(&BrowseTab::of(&t)).entries).unwrap_or_default();
+                match now.into_iter().find(|n| n.key == e.key).map(|n| n.take_out) {
+                    None => format!("{} isn't there any more", e.name),
+                    Some(Err(why)) => why,
+                    Some(Ok(())) => self.act(Act::TakeOutBrowsed(id, r), head),
+                }
+            }
+            Key::Live(_) => "You're in My Domain: everything here is already out".into(),
+        }
+    }
+
+    /// (The domain browsing services) Add built-in entry `entry` of `view` to the home ("Add to My Domain"): in front of
+    /// the player there, else to the saved home. The built-ins never change, so its place in them still names it.
+    pub fn add(&self, view: &index::View, entry: usize, head: Option<TakeOutPose>) -> String {
+        match view.entries().get(entry).map(|e| e.key) {
+            Some(Key::Builtin(i)) => self.act(Act::AddBuiltin(i), head),
+            _ => "Only a built-in is added to My Domain".into(),
+        }
+    }
+}
+
 // ---- taking out and keeping (C8, C9) --------------------------------------------------------------------------
 
 /// The z of the row where kept objects are put down in the saved home, relative to its origin.
@@ -1139,26 +1488,60 @@ pub(crate) const TAKEN_OUT_REF: &str = "$t";
 /// copy of it for anyone else. With no member known (`None`), every `Protection` blocks. A row that isn't an owner's
 /// key blocks too, as an owner nobody is.
 pub fn copy_blocked_by(content: &Content, me: Option<pe_seams::MemberKey>) -> Option<pe_seams::MemberKey> {
+    content.items.iter().filter_map(protector).find(|owner| Some(*owner) != me)
+}
+
+/// The owner in `it`'s own `Protection` row, if it has one; an owner nobody is for a row that isn't an owner's key.
+fn protector(it: &pe_world::content::Item) -> Option<pe_seams::MemberKey> {
     // The row is read as its owner's 32 bytes: a change to `Protection`'s layout (7.8's later lock flag) must come
     // here first, or every row would block, the owner's included (@engine-architect's Low on 875939d57).
     const _: () = assert!(std::mem::size_of::<pe_world::components::Protection>() == 32);
-    (content.items.iter().flat_map(|it| &it.rows))
-        .filter(|(c, _)| *c == ids::PROTECTION)
-        .map(|(_, b)| <[u8; 32]>::try_from(b.as_slice()).map_or(pe_seams::MemberKey([0; 32]), pe_seams::MemberKey))
-        .find(|owner| Some(*owner) != me)
+    let (_, b) = it.rows.iter().find(|(c, _)| *c == ids::PROTECTION)?;
+    Some(<[u8; 32]>::try_from(b.as_slice()).map_or(pe_seams::MemberKey([0; 32]), pe_seams::MemberKey))
+}
+
+/// For each item of saved `content`, whose protection keeps `me` from copying it with its subtree, if anyone's: the
+/// nearest protection at or above each object in it decides (world-model.md 7.8), as in a running world
+/// (`WorldSnapshot::protected_by`).
+fn kept_from(content: &Content, me: Option<pe_seams::MemberKey>) -> Vec<Option<pe_seams::MemberKey>> {
+    // A parent always comes before its children: down for the nearest, then up for what a subtree holds.
+    let mut out: Vec<Option<pe_seams::MemberKey>> = Vec::with_capacity(content.items.len());
+    for it in &content.items {
+        out.push(protector(it).or_else(|| it.parent.and_then(|p| out[p as usize])));
+    }
+    for owner in &mut out {
+        *owner = owner.filter(|o| Some(*o) != me);
+    }
+    for (i, it) in content.items.iter().enumerate().rev() {
+        if let (Some(owner), Some(p)) = (out[i], it.parent) {
+            out[p as usize].get_or_insert(owner);
+        }
+    }
+    out
 }
 
 /// Why `name` (one object and its subtree, `content`) can't be copied by `me` as `what` ("take out", "keep"):
 /// [`copy_blocked_by`], in player words.
 pub fn copy_refused(content: &Content, me: Option<pe_seams::MemberKey>, name: &str, what: &str) -> Option<String> {
-    copy_blocked_by(content, me).map(|owner| {
-        format!("{name} is protected by {}: only they can {what} a copy of it", crate::leave::player(owner))
-    })
+    copy_blocked_by(content, me).map(|owner| protected_line(name, owner, what))
 }
 
-/// "Take out": the change that inserts top-level item `top` of `content` (with its subtree) under `parent` (a path,
-/// such as `/Spawned` on the plane; `None` makes it a new root, as in a home). Places its footprint in front of the
-/// player's head at floor level. The destination snapshot gives the rows' layouts, so only the subtree's blobs travel.
+fn protected_line(name: &str, owner: pe_seams::MemberKey, what: &str) -> String {
+    format!("{name} is protected by {}: only they can {what} a copy of it", crate::leave::player(owner))
+}
+
+/// Why item `item` of saved `content`, called `name`, can't be taken out by `me`: [`kept_from`], or it isn't there.
+fn item_refused(content: &Content, item: u32, me: Option<pe_seams::MemberKey>, name: &str) -> Option<String> {
+    match kept_from(content, me).get(item as usize) {
+        None => Some("That object isn't in My Domain any more".into()),
+        Some(owner) => owner.map(|o| protected_line(name, o, "take out")),
+    }
+}
+
+/// "Take out": the change that inserts item `top` of `content`, top-level or not (with its subtree), under `parent` (a
+/// path, such as `/Spawned` on the plane; `None` makes it a new root, as in a home). Places its footprint in front of
+/// the player's head at floor level. The destination snapshot gives the rows' layouts, so only the subtree's blobs
+/// travel.
 pub fn take_out_tx(
     content: &Content,
     top: u32,
@@ -1166,7 +1549,7 @@ pub fn take_out_tx(
     parent: Option<&str>,
     head: Option<TakeOutPose>,
 ) -> Option<Transaction> {
-    let one = content.subtree(top, snap.registry())?;
+    let one = content.subtree_of(top, snap.registry())?;
     let at = placement::take_out_at(&one, head, ground_of(snap))?;
     let name = offline_items(&one).first().map(|i| i.name.clone()).unwrap_or_default();
     let mut op = json!({
@@ -1675,6 +2058,98 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// (@engine-architect's M1 and Low 3) A connected domain's list refuses what someone else's protected folder holds,
+    /// on the list and at the pick; its note follows the domain as it comes in, arrives and goes, and a domain that has
+    /// gone leaves nothing behind once another is read. Red with notes that aren't part of the revision.
+    #[test]
+    fn a_connected_domain_s_list_keeps_a_protected_folder_whole_and_its_note_follows_it() {
+        use index::Domain;
+        use pe_seams::MemberKey;
+        let line = pe_seams::LineId(pe_seams::Hash([3; 32]));
+        let ana = MemberKey([1; 32]);
+        let facts = |me| crate::api::Facts { world_name: "Plane".into(), line, rate: pe_seams::SimRate::DEFAULT, me };
+        // The folder "Tools" is protected by its creator (the genesis author, the zero key), who isn't Ana.
+        let mut content = pe_world::test_util::shelves();
+        content.items[1].rows.push((ids::PROTECTION, vec![0; 32]));
+        content.items[1].rows.sort_by_key(|r| r.0);
+        let home = pe_world::preset::home::home_on(line, 1, pe_world::BlobStore::default(), Pos::ORIGIN, &content);
+        // Ana's own compass is in it, protected before the folder was: the nearest protection decides (world-model.md
+        // 7.8; @coordinator-opus's ruling), so she may take it out, and saved content says the same.
+        let mut world = home.unwrap().world;
+        let w = world.snapshot(pe_seams::Frame(0));
+        let tools = w.roots().into_iter().find(|&r| w.name(r).as_deref() == Some("Tools")).unwrap();
+        let compass = w.children(tools).into_iter().find(|&c| w.name(c).as_deref() == Some("Brass compass")).unwrap();
+        world.insert(compass, pe_world::components::Protection { owner: ana }).unwrap();
+        content.items[2].rows.push((ids::PROTECTION, ana.0.to_vec()));
+        let there = crate::api::Ports::new(world.snapshot(pe_seams::Frame(0)), facts(None), || {});
+        let sams = |ready| AwayWorld {
+            id: 4,
+            label: "Sam's domain".into(),
+            shared: there.shared.clone(),
+            ready,
+            exclude: pe_world::preset::home::scenery_ids(line, 1).to_vec(),
+        };
+        let away: AwayWorlds = std::sync::Arc::new(std::sync::Mutex::new(vec![sams(false)]));
+        let dir = std::env::temp_dir().join(format!("pe-mydomain-away-list-{}", std::process::id()));
+        let mut w = pe_world::World::new(0, pe_world::BlobStore::default());
+        w.set_frame(pe_seams::Frame(1));
+        let here = crate::api::Ports::new(w.snapshot(pe_seams::Frame(0)), facts(Some(ana)), || {});
+        let s = Service::new(false, crate::home::Store::at(dir), here.shared.clone(), Vec::new(), Some(ana))
+            .with_away(away.clone());
+        let s = std::sync::Arc::new(s);
+        let d = Domain::Away(4);
+        assert_eq!(s.view_now(d).note.as_deref(), Some("Sam's domain's world is still coming in"));
+        *away.lock().unwrap() = vec![sams(true)];
+        let v = s.view_now(d);
+        assert_eq!(v.note, None);
+        for e in v.entries() {
+            let item = (0..6).find(|&i| content.item_view(i).unwrap().name == e.name).unwrap();
+            let saved = item_refused(&content, item, Some(ana), &e.name);
+            assert_eq!(e.take_out, saved.map_or(Ok(()), Err), "{} is refused as the saved home refuses it", e.name);
+        }
+        for name in ["Tools", "Seed bag", "Blue iris"] {
+            let i = v.entries().iter().position(|e| e.name == name).unwrap();
+            assert!(v.entries()[i].take_out.is_err(), "{name} on the list");
+            let Key::Away(_, o) = v.entries()[i].key else { panic!("a connected object") };
+            for line in [s.take_out(&v, i, None), s.act(Act::TakeOutFrom(4, o), None)] {
+                assert!(line.contains("is protected by"), "{name}: {line}");
+            }
+        }
+        assert!(s.take_out(&v, v.search("compass")[0], None).starts_with("Taking out Brass compass"));
+        let lantern = v.search("lantern")[0];
+        assert!(s.take_out(&v, lantern, None).starts_with("Taking out Garden lantern"));
+        *away.lock().unwrap() = vec![sams(false)];
+        assert_eq!(s.view_now(d).note.as_deref(), Some("Sam's domain's world is still coming in"));
+        away.lock().unwrap().clear();
+        assert_eq!(s.view_now(d).note.as_deref(), Some("That domain isn't connected any more"));
+        assert_eq!(s.take_out(&v, lantern, None), "That domain isn't connected any more");
+        s.view_now(Domain::Builtins);
+        assert!(s.views.lock().unwrap().iter().all(|l| l.domain != d), "a domain that has gone is dropped");
+    }
+
+    /// (@engine-architect's M1) A browsed domain with no objects stops asking once its list has come. Red with a
+    /// revision of its roots only.
+    #[test]
+    fn an_empty_browsed_domain_stops_asking_once_listed() {
+        use crate::browsing::{State, Tab as Browse};
+        let source = |state| Source::Browse(BrowseTab::of(&Browse::for_test(7, "Ana's domain", state)));
+        let (asking, listed) = (source(State::Opening), source(State::Listed(Vec::new())));
+        assert_ne!(asking.rev(1), listed.rev(1), "a new revision, so the list and its note are made again");
+        let w = pe_world::World::new(0, pe_world::BlobStore::default());
+        let facts = crate::api::Facts {
+            world_name: "Plane".into(),
+            line: pe_seams::LineId(pe_seams::Hash([1; 32])),
+            rate: pe_seams::SimRate::DEFAULT,
+            me: None,
+        };
+        let ports = crate::api::Ports::new(w.snapshot(pe_seams::Frame(0)), facts, || {});
+        let dir = std::env::temp_dir().join(format!("pe-mydomain-asking-{}", std::process::id()));
+        let s = Service::new(false, crate::home::Store::at(dir), ports.shared.clone(), Vec::new(), None);
+        let note = |src: Source| s.list(index::Domain::Browsed(7), src.rev(1), src).note;
+        assert_eq!(note(asking).as_deref(), Some("Ana's domain · asking for its objects…"));
+        assert_eq!(note(listed), None);
+    }
+
     /// Away from home, the page reads the saved home without writing anything, and a move is written off the
     /// caller's thread, reporting on the page when done (@shader-reviewer's M2).
     #[test]
@@ -1725,7 +2200,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// (pe-review-astra's area 07, 1) With the home's `content.bin` missing, the map shows the newest older save and
+    /// (pe-review-astra's area 07, 1) With the home's `home.bin` missing, the map shows the newest older save and
     /// an offline move goes to the object picked there, not into a new courtyard; an object that isn't where the map
     /// showed it is refused, not moved.
     #[test]
@@ -1813,7 +2288,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let bytes = crate::home::newer_home();
-        std::fs::write(dir.join(crate::home::CONTENT), &bytes).unwrap();
+        std::fs::write(dir.join(crate::home::CONTENT), starter().encode()).unwrap();
         let mut w = pe_world::World::new(0, pe_world::BlobStore::default());
         w.set_frame(pe_seams::Frame(1));
         let facts = crate::api::Facts {
@@ -1824,6 +2299,10 @@ mod tests {
         };
         let ports = crate::api::Ports::new(w.snapshot(pe_seams::Frame(0)), facts, || {});
         let s = Service::new(false, crate::home::Store::at(dir.clone()), ports.shared.clone(), Vec::new(), None);
+        assert!(!s.page().items.is_empty(), "this version's own home shows");
+        // Then a later version saves over it: the old one isn't shown on (@neon-reviewer).
+        std::fs::write(dir.join(crate::home::CONTENT), &bytes).unwrap();
+        s.forget();
         let says = |p: Page| {
             let line = p.status.expect("a line");
             assert!(p.items.is_empty() && line.starts_with("My Domain can't be shown: a newer version"), "{line}");
@@ -1887,5 +2366,99 @@ mod tests {
         assert_eq!(sc.content(&ended).header, "Ana's domain can't be browsed now");
         sc.content(&Page::default());
         assert_eq!(sc.tab(), Tab::Home, "its browse went: back to My Domain");
+    }
+
+    /// A domain's list is read again after 250 ms, or after ten times what the last read took if that is longer.
+    #[test]
+    fn a_slow_list_rests_ten_times_as_long_as_it_took() {
+        let ms = std::time::Duration::from_millis;
+        assert_eq!([0, 25, 26, 80].map(|t| rest_after(ms(t))), [250, 250, 260, 800].map(ms));
+    }
+
+    /// (The domain browsing services; @astra-63) A view is the same `Arc` while the saved home is unchanged, so the
+    /// page's picks index the list it drew; a take-out from a view drawn before the home changed is refused, never
+    /// resolved to whatever is at that place now.
+    #[test]
+    fn a_view_lasts_while_the_home_is_unchanged_and_a_stale_pick_is_refused() {
+        use index::Domain;
+        let dir = std::env::temp_dir().join(format!("pe-mydomain-view-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = crate::home::Store::at(dir.clone());
+        store.save(&pe_world::test_util::shelves()).unwrap();
+        let mut w = pe_world::World::new(0, pe_world::BlobStore::default());
+        w.set_frame(pe_seams::Frame(1));
+        let facts = crate::api::Facts {
+            world_name: "Plane".into(),
+            line: pe_seams::LineId(pe_seams::Hash([1; 32])),
+            rate: pe_seams::SimRate::DEFAULT,
+            me: None,
+        };
+        let ports = crate::api::Ports::new(w.snapshot(pe_seams::Frame(0)), facts, || {});
+        let s = std::sync::Arc::new(Service::new(false, store.clone(), ports.shared.clone(), Vec::new(), None));
+        let first = s.view(Domain::Home);
+        assert_eq!((first.rev, first.entries().len()), (index::Rev::Reading, 0), "read on a thread of its own");
+        assert!(first.note.is_some());
+        let v = s.view_now(Domain::Home);
+        assert!(std::sync::Arc::ptr_eq(&v, &s.view_now(Domain::Home)), "the same view while nothing changed");
+        let names: Vec<&str> = v.entries().iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names[..3], ["Garden lantern", "Tools", "Brass compass"]);
+        assert_eq!(v.search("compass"), [2]);
+        // A folder's content is taken out on its own (@coordinator-opus's ruling (a)): this session takes no
+        // changes, so the line says so, which shows the pick resolved and passed its checks.
+        let no_changes = "Take out: this session takes no changes";
+        assert_eq!(s.take_out(&v, 2, None), no_changes);
+        assert_eq!(s.take_out(&v, 0, None), no_changes);
+        // The home changes (another object is first now): the old view's first entry is refused, not taken out, even
+        // if the file's time is the same, as after two writes within one tick of the clock (@neon-reviewer).
+        let content = dir.join(crate::home::CONTENT);
+        let at = std::fs::metadata(&content).unwrap().modified().unwrap();
+        store.save(&starter()).unwrap();
+        std::fs::File::options().write(true).open(&content).unwrap().set_modified(at).unwrap();
+        let line = s.take_out(&v, 0, None);
+        assert!(line.contains("changed since this list was shown"), "{line}");
+        let now = s.view_now(Domain::Home);
+        assert!(!std::sync::Arc::ptr_eq(&v, &now) && now.rev != v.rev);
+        assert_eq!(s.take_out(&v, 99, None), "That object isn't on the list any more");
+        // A home that can't be read just now (here, a folder in the file's place) keeps its list, whose note says why,
+        // until it can be again; one never read isn't an empty home without a word.
+        std::fs::remove_file(&content).unwrap();
+        std::fs::create_dir(&content).unwrap();
+        let kept = s.view_now(Domain::Home);
+        assert_eq!((kept.rev, kept.entries()), (now.rev, now.entries()));
+        let says = |v: &index::View| v.note.as_ref().is_some_and(|n| n.contains("couldn't be read"));
+        assert!(says(&kept), "{:?}", kept.note);
+        let other = Service::new(false, store.clone(), ports.shared.clone(), Vec::new(), None);
+        let never = std::sync::Arc::new(other).view_now(Domain::Home);
+        assert!(never.entries().is_empty() && says(&never), "{:?}", never.note);
+        std::fs::remove_dir(&content).unwrap();
+        store.save(&starter()).unwrap();
+        let again = s.view_now(Domain::Home);
+        assert_eq!((again.rev, &again.note), (now.rev, &None));
+        // The built-ins' list is fixed, and a live home's entries are already out.
+        let b = s.view_now(Domain::Builtins);
+        assert_eq!(b.rev, index::Rev::Builtins);
+        assert!(b.entries().iter().filter(|e| e.is_root()).count() == starter().tops().count());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// (The domain browsing services; world-model.md 7.8) A protection covers its object's whole subtree, so one object
+    /// inside someone else's protected folder can't be taken out on its own either; its owner may, and what is
+    /// beside the folder is free.
+    #[test]
+    fn what_a_protected_folder_holds_is_not_taken_out_on_its_own_by_anyone_else() {
+        let mut c = pe_world::test_util::shelves();
+        let (me, other) = (pe_seams::MemberKey([1; 32]), pe_seams::MemberKey([2; 32]));
+        // Item 1 is the folder "Tools"; 2 its compass; 3 the bag in it, holding 4; 0 and 5 stand beside it.
+        c.items[1].rows.push((ids::PROTECTION, other.0.to_vec()));
+        let refused = |me| (0..6).map(|i| item_refused(&c, i, Some(me), "It").is_some()).collect::<Vec<_>>();
+        assert_eq!(refused(me), [false, true, true, true, true, false]);
+        assert_eq!(refused(other), [false; 6]);
+        // The nearest protection decides, as in a running world: my own compass in their folder is mine to copy, and
+        // the folder, which holds it, is no longer all theirs.
+        c.items[2].rows.push((ids::PROTECTION, me.0.to_vec()));
+        let refused = |me| (0..6).map(|i| item_refused(&c, i, Some(me), "It").is_some()).collect::<Vec<_>>();
+        assert_eq!(refused(me), [false, true, false, true, true, false]);
+        assert_eq!(refused(other), [false, true, true, false, false, false]);
+        assert!(item_refused(&c, 99, Some(me), "It").unwrap().contains("isn't in My Domain any more"));
     }
 }

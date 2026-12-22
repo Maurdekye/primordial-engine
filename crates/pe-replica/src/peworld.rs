@@ -694,16 +694,21 @@ impl WorldModel for PeWorld {
         self.predict.scratch = scratch;
     }
 
+    /// A local script counts too: the shared step never runs it, but its commit can re-key rows within an entry, which
+    /// a masked re-run must not do. The job notes it at that frame and starts again whole from its base, as at a shared
+    /// version's activation. This rests on no entry ever removing a modules row: a commit and its row's removal in one
+    /// frame would pass unseen, since the job looks after the frame's entries.
     fn scripted(&self) -> bool {
         !self.world.modules().is_empty()
     }
 
     fn script_activations(&self) -> Vec<(AssetId, Hash, Frame)> {
-        self.world.modules().iter().map(|(&asset, m)| (asset, m.author_module, m.activate_at)).collect()
+        // Not a local script's: a machine that can't build one holds back no signature (logic.md 7.5).
+        self.world.shared_modules().map(|(&asset, m)| (asset, m.author_module, m.activate_at)).collect()
     }
 
     fn module_sources(&self) -> Vec<(Hash, u64)> {
-        let rows = self.world.modules().values().map(|m| (m.author_module, m.source.len));
+        let rows = self.world.shared_modules().map(|(_, m)| (m.author_module, m.source.len));
         let pending =
             (self.world.pending().values()).filter(|p| p.void.is_none()).map(|p| (p.author_module, p.source.len));
         let all: std::collections::BTreeMap<Hash, u64> = rows.chain(pending).collect();
@@ -718,8 +723,7 @@ impl WorldModel for PeWorld {
     fn logic_stage(&mut self, frame: Frame, stage: Stage, runner: &mut dyn ScriptRunner) -> LogicFx {
         let scripts: Vec<ScriptRow> = self
             .world
-            .modules()
-            .iter()
+            .shared_modules()
             .filter(|(_, m)| m.activate_at <= frame)
             .map(|(&asset, m)| ScriptRow {
                 asset,
@@ -736,6 +740,7 @@ impl WorldModel for PeWorld {
         let before = self.world.clone();
         let view = self.world.per_player_view();
         let pins = self.world.cycle_pins_shared();
+        let members = self.world.member_list();
         let mut out = self.world.logic_stage(|store, guard, faulted, check, acts| {
             let world = StageWorld {
                 frame,
@@ -747,6 +752,8 @@ impl WorldModel for PeWorld {
                 acts: Some(acts),
                 per_player: view.as_ref(),
                 pins: &pins,
+                modules: Some(before.modules()),
+                members: &members,
             };
             runner.run_stage(stage, &scripts, store, &world)
         });

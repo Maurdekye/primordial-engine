@@ -1,7 +1,8 @@
 //! How the world looks on this machine (render.md 6): the home's misty white sky and fog, the white-void entry, and
 //! the mesh blobs the renderer draws from. All of it is display only: nothing here is simulated, agreed or sent.
 
-use std::sync::{Arc, RwLock};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, RwLock, mpsc};
 
 use pe_render::mesh::MeshSource;
 use pe_render::scene::Environment;
@@ -28,11 +29,70 @@ pub fn home_environment() -> Environment {
     }
 }
 
-/// The blobs of the world being drawn, for the renderer's meshes: the simulation thread points it at each world's
-/// blob store as it publishes ([`crate::sim::Sim::with_mesh_store`]), and the render thread reads a mesh's bytes from
-/// it the first time it draws that mesh.
+/// The blobs of the world being drawn, for the renderer's meshes: the simulation thread points it at each world's blob
+/// store as it publishes ([`crate::sim::Sim::with_mesh_store`]), and the render thread reads a mesh's bytes from it the
+/// first time it draws that mesh.
+///
+/// A hull is given as the surface of the hull the physics builds from it (`pe_physics::hull_blob_as_mesh_blob`), so an
+/// imported object draws as what collides. Building one takes about 0.3 ms and an import can have 16, so a worker
+/// builds them: until a hull is ready it is `None`, and the renderer draws its stand-in and asks again the next frame.
 #[derive(Clone, Default)]
-pub struct MeshStore(Arc<RwLock<Option<pe_world::BlobStore>>>);
+pub struct MeshStore(Arc<RwLock<Option<pe_world::BlobStore>>>, Arc<Mutex<Hulls>>);
+
+/// A hull for the worker: its blob's hash and bytes.
+type Hull = ([u8; 32], Arc<[u8]>);
+
+/// The hull surfaces built so far, by blob hash; `None` while the worker has it.
+type Built = HashMap<[u8; 32], Option<Arc<[u8]>>>;
+
+#[derive(Default)]
+struct Hulls {
+    built: Arc<Mutex<Built>>,
+    /// To the worker, started by the first hull; it ends when the store is dropped.
+    work: Option<mpsc::Sender<Hull>>,
+}
+
+/// The most surfaces kept. The renderer has its own copy of what it draws, so past this they are all let go and built
+/// again if asked for.
+const MAX_HULLS: usize = 4096;
+
+/// A hull's surface, or the blob itself when the hull can't be built: the renderer refuses it and draws the stand-in.
+fn surface(hull: Arc<[u8]>) -> Arc<[u8]> {
+    pe_physics::hull_blob_as_mesh_blob(&hull).map_or(hull, Into::into)
+}
+
+impl Hulls {
+    fn surface(&mut self, hash: [u8; 32], hull: Arc<[u8]>) -> Option<Arc<[u8]>> {
+        let mut built = self.built.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(b) = built.get(&hash) {
+            return b.clone();
+        }
+        if built.len() >= MAX_HULLS {
+            built.clear();
+        }
+        built.insert(hash, None);
+        drop(built);
+        let work = self.work.get_or_insert_with(|| {
+            let (tx, rx) = mpsc::channel::<Hull>();
+            let built = self.built.clone();
+            let run = move || {
+                for (hash, hull) in rx {
+                    let made = surface(hull);
+                    built.lock().unwrap_or_else(|e| e.into_inner()).insert(hash, Some(made));
+                }
+            };
+            if let Err(e) = std::thread::Builder::new().name("pe-app hulls".into()).spawn(run) {
+                crate::err!("pe-app: no thread to build hulls for drawing ({e}): they are built as they are drawn");
+            }
+            tx
+        });
+        // Without a worker the receiver is gone, and the hull comes back to be built here.
+        let Err(mpsc::SendError((_, hull))) = work.send((hash, hull)) else { return None };
+        let made = surface(hull);
+        self.built.lock().unwrap_or_else(|e| e.into_inner()).insert(hash, Some(made.clone()));
+        Some(made)
+    }
+}
 
 impl MeshStore {
     /// Draw from `store` from now on.
@@ -44,7 +104,12 @@ impl MeshStore {
 impl MeshSource for MeshStore {
     fn mesh(&self, blob: &pe_seams::BlobRef) -> Option<Arc<[u8]>> {
         let g = self.0.read().unwrap_or_else(|e| e.into_inner());
-        g.as_ref()?.get_by_hash(&blob.0.0)
+        let bytes = g.as_ref()?.get_by_hash(&blob.0.0)?;
+        drop(g);
+        if !bytes.starts_with(&pe_physics::HULL_MAGIC) {
+            return Some(bytes);
+        }
+        self.1.lock().unwrap_or_else(|e| e.into_inner()).surface(blob.0.0, bytes)
     }
 }
 
@@ -63,6 +128,42 @@ mod tests {
         assert_eq!(m.mesh(&seam).as_deref(), Some(&b"PEM1 and the rest"[..]));
         m.follow(&pe_world::BlobStore::default());
         assert_eq!(m.mesh(&seam), None, "a new world's store doesn't hold the old one's blobs");
+    }
+
+    /// A hull blob reaches the renderer as triangles it can read; before, it drew as the bounding stand-in.
+    #[test]
+    fn a_hull_blob_is_given_as_a_mesh() {
+        let m = MeshStore::default();
+        let store = pe_world::BlobStore::default();
+        m.follow(&store);
+        let mut hull = b"PEH1\x04\0\0\0".to_vec();
+        for c in [[0.0f32; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]].iter().flatten() {
+            hull.extend_from_slice(&c.to_le_bytes());
+        }
+        let r = store.put(&hull);
+        // Built off the render thread: not at the first ask, then there.
+        let ready = |hash| {
+            let blob = pe_seams::BlobRef(pe_seams::Hash(hash));
+            assert_eq!(m.mesh(&blob), None, "the render thread doesn't wait for it");
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            loop {
+                if let Some(b) = m.mesh(&blob) {
+                    return b;
+                }
+                assert!(std::time::Instant::now() < until, "never built");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        };
+        let bytes = ready(r.hash);
+        let drawn = pe_render::mesh::read_mesh(&bytes).expect("a mesh the renderer reads");
+        assert_eq!(drawn.positions.len(), 4 * 3, "a tetrahedron");
+        // Outward: each face's normal points away from the middle.
+        for (p, n) in drawn.positions.iter().zip(&drawn.normals) {
+            let out: f32 = (0..3).map(|a| (p[a] - 0.25) * n[a]).sum();
+            assert!(out > 0.0, "{p:?} {n:?}");
+        }
+        let bad = store.put(b"PEH1 broken");
+        assert_eq!(ready(bad.hash)[..], b"PEH1 broken"[..], "the renderer refuses it");
     }
 
     /// A session's simulation points the mesh store at its world's blobs at its first publication, so a blob the

@@ -541,7 +541,7 @@ what each holds, so an agent can make "a box" without knowing every component a 
 new objects: how My Domain's "Take out" brings an object into the domain you are in (design domain-eng d1, C8).
 
 - `insert` is accepted from any caller but left out of the MCP tool schema; 6.2 says why and when that changes.
-- `content` is the `pe1c:` text of exactly one top-level object with its subtree; anything else is refused `invalid`.
+- `content` is the `pe2c:` text of exactly one top-level object with its subtree; anything else is refused `invalid`.
   Each of its objects becomes one pe-world `Create` with the content's rows, the top under `parent`, the rest under
   their own parents, so the outcome's `count` is the subtree's size and `as` names the top.
 - Where the top goes is always named, as a create's `parent` is: exactly one of `parent` (an object) and `"root":
@@ -624,7 +624,7 @@ One envelope for every refusal, in `apply`'s outcome, in `watch`, and in a dry r
 | `invalid` | A value of the wrong type or out of range; an unknown component or field; a read-only field; a cycle; a `duplicate` of a subtree an earlier op of the same change adds to, moves or deletes from; a push past the world's speed-change cap | `field`, `rule` (from the schema), `given`; for a push, `limit_mm_per_s` |
 | `in_change` | An op names a `$ref` this transaction does not create | `ref` |
 | `too_many` | A selector matched more than `max` | `count`, `max` |
-| `not_permitted` | The world's permissions; a grab past the most objects one member may hold (`max_claims`), or out of reach; a write to a field restricted to other players (4.2, when built) | `permission`, `role`; for a grab, `limit`; for a restricted field, `field` |
+| `not_permitted` | The world's permissions; an edit of a field a script's link drives (logic.md 3.7; `details` has `script` and `link`, and the object's `driven` lists such fields); a grab past the most objects one member may hold (`max_claims`), or out of reach; a write to a field restricted to other players (4.2, when built) | `permission`, `role`; for a grab, `limit`; for a restricted field, `field` |
 | `protected` | V1: a protected object, for anyone but its owner (10.4); a script change whose re-key would lose data on objects its author may not edit (world-model.md 7.9) | `owner`, `action`; for a re-key, `objects` (the first 16) and `more` |
 | `held` | A held object (or an object under it) may not be deleted, nor its `Transform`, `Body`, `Shape` or parent edited, while a player holds it; other edits, such as a colour, pass (world-model.md 7.2) | `held_by` |
 | `too_large` | Past the size limits (9.3), or past the world's shape limit | `limit`; for the shape limit also `count`, the shapes the change would leave |
@@ -794,7 +794,7 @@ Tool names use underscores: the Anthropic API accepts only `[a-zA-Z0-9_-]` in to
   (names, descriptions, argument schemas) stays **under 5,000 tokens**, measured with Claude Code's tokenizer and
   recorded here; a test fails if the serialized list grows past the budget's byte proxy (gnosarium-ux 3.9).
   - **`insert` (5.3.1a) is left out of the tool schema but accepted** (@coordinator-opus, 11-28): with it the list
-    was 235 bytes past the 20,000-byte proxy, and no tool hands an agent content's `pe1c:` text, so an agent has
+    was 235 bytes past the 20,000-byte proxy, and no tool hands an agent content's `pe2c:` text, so an agent has
     nothing to insert; My Domain's take-out in pe-app is its caller. pe-mcp's
     `the_tool_list_stays_within_its_budget` holds the list under 20,000 bytes. When a tool that gives agents content
     is added, raise the budget and put `insert` in the schema.
@@ -844,12 +844,22 @@ WS-logic (@iter-bench) owns what a script is, how it compiles and how it runs (`
   `a:` id of the script the source would replace; without it the source is checked as a new script, so its own
   running version shows as another writer (a note says to pass `target`). The build port's `order_notes` computes
   them from `WorldSource::order_inputs` and the snapshot the answer uses.
+- **Its calls** (logic.md 3.8), as diagnostics of kind `manifest`, from the same port. A script that would close a
+  circle of scripts calling each other is an `error` that names the way round: code_check isn't `ok`, and a commit is
+  refused as `compile` with every diagnostic in its `details`. A method it calls that isn't there, or takes or gives
+  other values, is a `warning`.
 - **A script is an asset, not an object.** It is bound to objects through a `Script` component.
 - **The `code` op** of `apply`: `{"op": "code", "id": <script asset id, or a $ref for a new script>, "source":
   "<text>" | "b:<hash>", "attach": [objects to bind]}`. In M1 the text is one file, `lib.rs`, depending only on
   pe-sdk; a blob tree (`"b:…"`) for multi-file crates comes later, and the schema keeps both forms. Its
   precondition is the script's current version (the hash of its source tree): two agents committing on one base get
   one winner and one `stale_version`.
+  - **A local script** (logic.md 7.5): the build says whether the code is local, and the commit carries it. A commit
+    that would turn a shared script local is refused `invalid`, with the reason, unless the op has `"confirm_local":
+    true` (logic.md 7.1 point 5). A local version is current from its own commit, so `attach` in the same change
+    carries its tag. A `detach` after the `code` op in one change is refused `invalid`: the commit has already moved
+    the old tag's rows; before it, it works. Nobody attests the commit, but its author is told `activated` as for any
+    other, with the commit's own frame. `code_check` and the change's `diagnostics` carry a `local` note (S6 v1.20).
   - **A script's id** is an asset id, written `"a:<64 hex>"`, apart from object ids (ruling, after
     @fable-reviewer). A new script's id is never chosen by the client: its `$name` maps to `New(k)`
     as for objects, and pe-world derives the id from the creating entry (line, author, chain, seq, k) under its own
@@ -921,6 +931,8 @@ pub struct Built {
     pub toolchain: Hash,
     pub sdk: Hash,             // as CommitScript carries them
     pub components: Vec<ComponentDesc>, // as declared, under V's ids
+    pub modes: Vec<Declared>,  // their per-player modes (logic.md 7.4)
+    pub local: bool,           // a local script (logic.md 7.5): the build decides, by what the code uses
     pub systems: Vec<String>,
     pub warnings: Vec<Diagnostic>,
     pub build_ms: u32,
@@ -1398,7 +1410,7 @@ advice):
     list's entries for the scripts attached to the object, left out when empty (5.1). With S2 v1.12: the replica's
     `script_notes()` (`ScriptNotes { not_run, faults }`, empty by default) gives pe-app the runner's reasons.
   - **S6 v1.13** (My Domain's take-out, @domain-eng; @coordinator-opus, C8): `Op::Insert { as, parent, root,
-    content, components }`, new objects from pe-world's content in its `pe1c:` text form (5.3.1a); exactly one of
+    content, components }`, new objects from pe-world's content in its `pe2c:` text form (5.3.1a); exactly one of
     `parent` and `root: true`.
   - **S6 v1.14** (physics on by default, the coordinator's rulings): `ComponentValues` is
     `BTreeMap<String, Option<BTreeMap<String, Json>>>`, so a `create`'s `components` may give `"Body": null` (5.3).
@@ -1422,6 +1434,9 @@ advice):
     new one named (pe-mcp reads the call's top-level keys), never ignored. What "settled" promises, and that an
     action can still arrive below it and be applied, is 5.1's. Sections 7, 9.1 and 9.4 still describe the
     vote-era final cuts behind some statuses; their F6 pass is a follow-up.
+  - **S6 v1.20** (local scripts, @step4-scripts; reviewer @api-eng): `Op::Code.confirm_local: bool`, default false
+    and left out when false, and out of the tool schema (its budget; the refusal that asks for it names it);
+    `DiagnosticKind::Local` (7).
 
 ## 12. Open points, and whose they are
 

@@ -56,8 +56,6 @@ pub const MAX_PLAYERS: usize = pe_seams::MAX_MEMBERS;
 
 /// The card's "not joinable" when the session already has [`MAX_PLAYERS`] (B5).
 pub const FULL: &str = "full: 8 players is the most a domain takes";
-/// The card's "not joinable" while a join is in flight (one at a time).
-pub const JOINING: &str = "a player is joining: try again in a moment";
 /// Why a join by address is refused when the world isn't visible any more.
 pub const NOT_OPEN: &str = "this domain is closed: nobody can join it now";
 /// Why a join by address from outside the LAN is refused at "LAN and VPN".
@@ -285,8 +283,6 @@ pub struct Facts {
     pub members: Vec<MemberKey>,
     pub admins: Vec<MemberKey>,
     pub epoch: u64,
-    /// A join is in flight.
-    pub joining: bool,
 }
 
 /// The opener's side (module doc): the tickets, and the card pe-net answers with.
@@ -516,8 +512,6 @@ impl Opener {
             Some(NOT_OPEN.to_string())
         } else if facts.members.len() >= MAX_PLAYERS {
             Some(FULL.to_string())
-        } else if facts.joining {
-            Some(JOINING.to_string())
         } else {
             None
         };
@@ -1402,7 +1396,7 @@ mod tests {
 
     fn facts(v: Visibility, members: Vec<MemberKey>) -> Facts {
         let reach = v.split().0;
-        Facts { visibility: v, reach, browsable: false, admins: members.clone(), members, epoch: 0, joining: false }
+        Facts { visibility: v, reach, browsable: false, admins: members.clone(), members, epoch: 0 }
     }
 
     fn opener() -> (Opener, MemberKey) {
@@ -1833,7 +1827,7 @@ mod tests {
     }
 
     #[test]
-    fn eight_players_make_the_card_full_and_a_join_in_flight_says_so() {
+    fn eight_players_make_the_card_full() {
         let (mut o, me) = opener();
         let two = o.tick(s(0), 1_000, facts(Visibility::Lan, vec![me, MemberKey([9; 32])])).flatten().unwrap();
         assert_eq!(StatusCard::verify(&two).unwrap().not_joinable, None, "two players: joinable (n >= 3)");
@@ -1841,10 +1835,6 @@ mod tests {
         eight.extend((1..MAX_PLAYERS as u8).map(|i| MemberKey([i; 32])));
         let full = o.tick(s(31), 1_031, facts(Visibility::Lan, eight)).flatten().unwrap();
         assert_eq!(StatusCard::verify(&full).unwrap().not_joinable.as_deref(), Some(FULL));
-        let joining = Facts { joining: true, ..facts(Visibility::Lan, vec![me]) };
-        let c = StatusCard::verify(&o.tick(s(1), 1_001, joining).flatten().unwrap()).unwrap();
-        assert_eq!(c.not_joinable.as_deref(), Some(JOINING));
-        assert_eq!(not_joinable(&c, 1_001).as_deref(), Some(JOINING));
     }
 
     #[test]

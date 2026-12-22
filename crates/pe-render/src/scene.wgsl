@@ -1,5 +1,5 @@
 // pe-render's scene shader (render.md 6), compiled after lit.wgsl: forward-lit instanced shapes and meshes, a key
-// light with a 3x3 PCF shadow, up to 16 point, spot and extra directional lights, a filmic tone map into an sRGB
+// light with a 3x3 PCF shadow, up to 256 point, spot and extra directional lights, a filmic tone map into an sRGB
 // target, fog toward the sky, and the outline and ghost passes of the correction cue (D3, R6).
 //
 // Every position here is relative to the frame's anchor (the first view's camera), along world axes: the CPU took
