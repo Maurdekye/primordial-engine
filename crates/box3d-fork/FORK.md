@@ -68,6 +68,7 @@ Every change is marked in the source with a `Primordial Engine fork` comment.
 | `src/coupling.rs`, `src/body/lifecycle.rs`, `src/body/set_type.rs`, `src/coupling_tests.rs` (new) | The coupling log keeps an island's members coupled when the body that joined them is destroyed, disabled or turned static: its former neighbours that still share an island get pending links of their own. Its pending links used to go with it, and a reach over one neighbour missed the other until a split. Read-only: it changes no step |
 | `src/group.rs`, `src/world_tests/group_fresh.rs` (new) | Re-solve step 4, L3 (new module, no upstream counterpart): `save_group` copies one group's records whole (bodies, sims, shapes with fat and tree boxes, contacts with their manifolds and mesh caches, joints, islands); `insert_group` makes them again in a world lacking them, with fresh ids and every link rewired. Bodies' and shapes' names travel by value (a shape's `name_id` hashes into the target's name table, which may lack it), and so does `step_index`, which `insert_group_into_fresh` gives a fresh world with the end-event index by its parity (plain `insert_group` never moves either). Sensors and chains are refused |
 | `src/joint/leg.rs`, `src/leg_joint_tests.rs` (new), `src/joint/{types,solve,api,draw,lifecycle,mod}.rs`, `src/types/joint.rs`, `src/id_free.rs`, `src/recording/{ops,writers}.rs`, `src/recording/{dispatch/joint_ops,write_ops/joint,snapshot/joints}.rs`, `src/lib.rs` | A4 (physics-based player): the leg joint, `JointType::Leg` = 9, a new constraint with no upstream counterpart. It stands a body on the ground's plane with a push and a pull along the normal and a drive across it, each with its own force cap, the drive optionally capped by the push as well (footing); every impulse acts on both bodies at the feet. Recording ops `CreateLegJoint` 0x81 and `LegJointSetTarget` 0x82. An image with a joint type past 9 is refused, where upstream read any type past 7 as a wheel |
+| `src/joint/{motor,types,solve}.rs`, `src/recording/snapshot/joints.rs` | A4 (physics-based player): `motor_joint_set_carry`. For the steps it is set, a motor joint's frame A moves on body A as a frame on a kinematic body with the given arm, velocity and spin would, but the reaction goes to body A: a hold follows the hand while its pull goes into the player. A setting like a body's contact cap, in no image, recording or hash; `None`, the default, is the stock joint |
 
 ### Release validators: measured effect
 
@@ -92,6 +93,7 @@ opt-level s and target-cpu=native. Debug runs the same code as before.
 ## Invariants
 
 * A world with no leg joint steps bit-identically to one built without it: only `JointType::Leg` reaches `joint/leg.rs`.
+* A motor joint with no frame carry steps bit-identically to the stock one.
 * A world with no swept body steps bit-identically to one built without D3: nothing in `solver/swept.rs` runs.
 * A world with no mesh shape on a moving body steps bit-identically to one built without CCD part 2 C, and a body
   without a mesh has a bit-identical mass.

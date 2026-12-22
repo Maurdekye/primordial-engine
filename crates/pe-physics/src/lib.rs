@@ -70,8 +70,8 @@ pub use pe_core::ids::ObjectId;
 pub use player::{Ground, MoverInput, PLAYER, PLAYER_CATEGORY, PlayerParams, PlayerState, Walk, walk, walk_axes};
 pub use selftest::{SELF_TEST_DT, SELF_TEST_FRAMES, SelfTestDigest, self_test_digest};
 pub use world::{
-    GrabSpring, Hit, HoldReach, JointDesc, JointKey, JointKind, PhysicsWorld, Pose, Push, WriteBack, check_hull,
-    hull_vertices,
+    Carried, GrabSpring, Hit, HoldReach, JointDesc, JointKey, JointKind, PhysicsWorld, Pose, Push, Rider, WriteBack,
+    check_hull, hull_vertices,
 };
 
 /// Sends Box3D's warnings (the narrow phase's complex-mesh warning) to `sink` instead of standard error: pe-app's
