@@ -1,7 +1,7 @@
 # Starts Primordial Engine for the friend test on Windows (the user's PC), and records this machine's VR setup beside
 # its logs: the Windows side of scripts/friend-kit (friend-test S7; S5's firewall check, @coordinator-opus).
 #
-#   .\run-windows.ps1                    VR, a world of your own on the flat plane (with the spawn panel)
+#   .\run-windows.ps1                    VR, in your home (other worlds open from the menu)
 #   .\run-windows.ps1 -Join <address>   VR, joining the domain at that address (port 24642 by default)
 #   .\run-windows.ps1 -Headless ...      no window and no VR (a check without the headset)
 #   .\run-windows.ps1 -Window            the desktop window, no VR
@@ -122,8 +122,6 @@ if (-not $Headless -and -not $Window) {
 # Sound: pe-app plays it in the headset and -Window runs and writes silence in a -Headless one, saying so (user
 # ruling for v0.1.1, replacing the headset-only kit contract). $env:PE_STEAM_AUDIO_AUDIBLE = '0' turns it off.
 if ($Headless) { $argv += '--headless' }
-# The friend test's plane, also when joining (pe-app ignores it there), so the menu's relaunches keep it.
-if (-not ($Rest -contains '--preset')) { $argv += @('--preset', 'plane') }
 # pe-app's MCP server, on this machine only (127.0.0.1 and ::1, never the network): an agent here can drive the
 # game. Its endpoint and token go to friend-test\mcp.json beside the identity file, not to the logs (the friend
 # test 11-27, user).

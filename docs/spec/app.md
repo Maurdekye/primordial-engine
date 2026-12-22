@@ -1384,10 +1384,11 @@ the user's rulings, 11-27; @coordinator-opus).
   "Player 3fa2c1d0"). **Lines are made with keys and drawn with names:** every line
   the game makes says "Player 3fa2c1d0"; the status line and the pages put the names in as they draw (`dress`), after the
   log has the line. So a log, which people share, holds no one's name.
-- **The default launch** (C1): with no `--preset`, a run in VR or in a window opens My Domain as its own session
+- **The default launch** (C1): a run in VR or in a window opens My Domain as its own session
   (`Start::Open` with the `home` preset), and New session, Leave and a failed join's fallback open it again. A
-  headless run keeps the ball pit, as the scripts expect; `--preset home|ball-pit|plane|tower|gym` chooses (`gym` is the
-  physics-based player's test world).
+  headless run keeps the ball pit, as the scripts expect; there `--preset home|ball-pit|plane|tower|gym` chooses. A run
+  in VR or in a window takes only the home and the gym (the physics-based player's test world, which a person has to
+  try and no menu lists), and names the menu for the others (`preset_refusal`).
 - **Safe mode** (`--safe-mode`; the user, 12-01: "a version of the default home world with nothing in it … so nothing
   is lost"): every session this run opens is the courtyard as shipped, without the player's objects, in the default avatar
   whatever avatar the player has chosen (there is only the default one today), Private, and not
@@ -1400,6 +1401,11 @@ the user's rulings, 11-27; @coordinator-opus).
   it is, on that machine only: preparing, ready, or failed, with the reason in a player's words and whether opening the
   world again or unpacking the game again helps. A missing build service fails it at once. A session that ends kills
   its builds before it waits for the installer, so leaving never waits a compile out.
+- **The worlds that come with the game** (crate::shipped; the user, 2026-12-22): the test course (`plane`) and the tower
+  game (`tower`) are rows in the Domains list, always, offline too. Open asks first, then leaves this domain and starts
+  the world as a session of this machine's own (`Start::Shipped`), which others join as any other. It starts fresh
+  each time, and nothing there is saved. The home is saved before it closes; if that fails, the player stays there and
+  the menu says why. New session and Leave go back to the home.
 - **Its files** (crate::home): `domains/home/` beside the identity file. `home.bin` is pe-world's encoded content
   (world-model.md 2.5), `domain.toml` its label ("My Domain") and settings (`browsable`, off by default, C10; other
   modules' keys, such as the visibility, are kept as written). The first run writes an empty home: the player
@@ -1730,7 +1736,8 @@ new menu (@astra-63's) draws them.
 
 ### 4.2 The spawn panel (friend test, S4)
 
-On the plane (`--preset plane`; @item:primordial-engine/friend-test-flat-plane-genesis-preset-with-templ), a second
+On the plane (the menu's Test course;
+@item:primordial-engine/friend-test-flat-plane-genesis-preset-with-templ), a second
 panel sits to the right of the menu's, turned 20 degrees toward the head, and is placed with it (crate::spawn).
 
 - **Buttons:** Box, Sphere, Capsule, Box stack and Clear, with the last result below them ("Box: spawned", "Cleared

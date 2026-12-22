@@ -33,6 +33,7 @@ use crate::console::Quit;
 use crate::join::T_JOIN;
 use crate::local::{SwitchedHands, chain_nonce};
 use crate::net::{self, Endpoint, OpenParams, WakeLater};
+use crate::shipped::Shipped;
 use crate::sim::{self, Budget, Sim, SimThread};
 use crate::standin::SoloAgreement;
 
@@ -83,6 +84,8 @@ pub enum Start {
     /// The built-ins (crate::mydomain::BUILTINS): a session of this machine's own on the home's scenery with the
     /// objects that ship with the game, a sandbox that never saves (the user's ruling, 11-28).
     Builtins,
+    /// A world that comes with the game ([`crate::shipped`]): a session of this machine's own, fresh, never saved.
+    Shipped(Shipped),
     /// Join the session this invite names.
     Join(Invite),
     /// The world alone, with no session (`--alone`, tests).
@@ -584,6 +587,7 @@ pub fn start_with(
     }
     // The built-ins: the home's scenery and the shipped objects, never saved.
     let builtins = matches!(start, Start::Builtins);
+    let shipped = if let Start::Shipped(w) = start { Some(*w) } else { None };
     let content = match &home {
         Some(h) => Some(h.content.clone()),
         None if safe => Some(Arc::new(pe_world::preset::courtyard::courtyard())),
@@ -624,14 +628,18 @@ pub fn start_with(
             .with_input_delay(spec.input_delay);
             (sim, Role::Alone, false, None)
         }
-        Start::Open | Start::Builtins => {
+        Start::Open | Start::Builtins | Start::Shipped(_) => {
             let (ep, warning, m) = bind(spec, true, &kept.host, &wake, &kept.presence)?;
             let at = ep.tag();
             (port, tag, mux) = (Some(ep.local_addr().port()), Some(at), Some(m));
             let display_delay_ms = u32::try_from(spec.display_delay.as_millis()).unwrap_or(u32::MAX);
             let p = OpenParams {
                 seed: WORLD_SEED,
-                preset: if builtins { pe_world::preset::Preset::Home } else { spec.preset },
+                preset: match shipped {
+                    Some(w) => w.preset(),
+                    None if builtins => pe_world::preset::Preset::Home,
+                    None => spec.preset,
+                },
                 rate,
                 epoch_lead: Duration::ZERO,
                 display_delay_ms,
@@ -760,7 +768,7 @@ pub fn start_with(
         Some(h) => h.settings.label.clone(),
         None if builtins => crate::mydomain::BUILTINS.to_string(),
         None if safe => crate::mydomain::SAFE_MODE.to_string(),
-        None => WORLD_NAME.to_string(),
+        None => shipped.map_or(WORLD_NAME, Shipped::name).to_string(),
     };
     let ports = {
         let arrival = wake.arrival();
@@ -1457,6 +1465,9 @@ pub enum Want {
     New,
     /// Leave this session for the built-ins sandbox (My Domain's Built-ins tab).
     Builtins,
+    /// Leave this session for a world that comes with the game, fresh ([`crate::shipped`]). In the home, only once it is
+    /// saved.
+    Shipped(Shipped),
     /// Leave this session and join the one this invite names.
     Join(Invite),
     /// Join the domain at this address (M2, `crate::address`): its status card is asked first, from the running session,
@@ -1847,7 +1858,7 @@ fn manage(
             Want::Join(invite) => {
                 last_join = invite.addrs.first().map(|a| (crate::address::Target::At(*a), Some(MemberKey(invite.key))))
             }
-            Want::New | Want::Builtins => last_join = None,
+            Want::New | Want::Builtins | Want::Shipped(_) => last_join = None,
             _ => {}
         }
         let next = match w {
@@ -1866,6 +1877,17 @@ fn manage(
             Want::Quit => break,
             Want::New => Start::Open,
             Want::Builtins => Start::Builtins,
+            // The home closes for it, so it is saved first: if it can't be, the player stays there and is told why
+            // (@coordinator-opus). Its stop saves once more, with what changed since.
+            Want::Shipped(w) => {
+                if let Some(Err(why)) = current.as_ref().and_then(|r| r.home.as_ref()).map(|h| h.save_now("leaving")) {
+                    let line = format!("You're still in My Domain, because it couldn't be saved. {why}");
+                    crate::err!("pe-app: {} not opened: {why}", w.name());
+                    set_view(view, |v| v.failure = Some(line));
+                    continue;
+                }
+                Start::Shipped(w)
+            }
             Want::Join(invite) => Start::Join(invite),
             Want::JoinAddress(target, pinned) => {
                 let mine = current.as_ref().and_then(|r| r.me);
@@ -2788,10 +2810,13 @@ fn swap_in(
             crate::out!("pe-app: {e}; quitting");
             None
         }
-        (Err(e), Start::Join(_) | Start::Builtins) => {
+        (Err(e), Start::Join(_) | Start::Builtins | Start::Shipped(_)) => {
             crate::err!("pe-app: {e}; starting a session of your own");
-            let what = if matches!(next, Start::Builtins) { "Built-ins didn't open" } else { "Couldn't join" };
-            let why = format!("{what}: {e}");
+            let why = match next {
+                Start::Builtins => format!("Built-ins didn't open: {e}"),
+                Start::Shipped(w) => format!("{} didn't open: {e}", w.name()),
+                _ => format!("Couldn't join: {e}"),
+            };
             match redials.and_then(|r| dial_again_by_address(Some(&why), r)) {
                 Some((wait, redials)) => {
                     retry = Some(Retry { why, wait, redials });
@@ -3151,6 +3176,102 @@ mod tests {
         assert_eq!(page.builtins.len(), pe_world::preset::home::starter().tops().count());
         sandbox.stop(&AtomicBool::new(false));
         assert_eq!(std::fs::read(store.dir().join(crate::home::CONTENT)).unwrap(), before, "the home is untouched");
+        let _ = std::fs::remove_dir_all(store.dir());
+    }
+
+    /// Moves the home's arrival marker through its own pe-api, as My Domain's map moves a thing, so there is something
+    /// to save. `false` if it never went in.
+    fn move_the_marker(kept: &Kept, to: [f64; 2]) -> bool {
+        use pe_seams::world_api::ApplyOpts;
+        let world = kept.world.lock().unwrap_or_else(|e| e.into_inner()).clone().expect("the home's pe-api");
+        let shared = kept.api.lock().unwrap_or_else(|e| e.into_inner()).clone().expect("its state");
+        let me = shared.me().expect("this member");
+        let snap = shared.wait_newer(0, Duration::ZERO).1;
+        let marker = (snap.content_roots(&[]).into_iter())
+            .find(|&id| snap.name(id).as_deref() == Some(pe_world::preset::ARRIVAL))
+            .expect("the home's arrival marker");
+        let tx = crate::mydomain::move_tx(marker, to, crate::mydomain::ground_of(&snap));
+        until(Duration::from_secs(30), || {
+            let o = world.apply(&crate::spawn::person(me), tx.clone(), &ApplyOpts::default());
+            o.is_ok_and(|o| o.refusal.is_none())
+        })
+    }
+
+    /// (The user, 2026-12-22) From the home, the menu opens each world that comes with the game as a domain of this
+    /// machine's own: its own world and name, not the home, never saved, and fresh each time (a new line). The home is
+    /// saved with its last change before it closes, and New goes back to it. Red with the world built from the spec's
+    /// preset (the home again).
+    #[test]
+    fn a_shipped_world_opens_from_the_home_which_is_saved_and_comes_back() {
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let mut spec = spec(252, free_port());
+        spec.preset = pe_world::preset::Preset::Home;
+        let store = crate::home::Store::beside(&spec.identity);
+        let _ = std::fs::remove_dir_all(store.dir());
+        let kept = kept();
+        for (n, w) in Shipped::ALL.into_iter().enumerate() {
+            let s = start(&spec, &kept, &Start::Shipped(w), &AtomicBool::new(false), 10 + n as u32).expect("it opens");
+            assert_eq!(s.label, w.name());
+            assert!(s.home.is_none() && !s.is_home, "no home: nothing is saved, and no visit's end comes back to it");
+            let snap = s.ports.as_ref().expect("its ports").shared.wait_newer(0, Duration::ZERO).1;
+            let root = match w {
+                Shipped::TestCourse => pe_world::preset::plane_names::ROOT,
+                Shipped::TowerGame => pe_world::preset::tower::names::ROOT,
+            };
+            assert!(snap.roots().into_iter().any(|r| snap.name(r).as_deref() == Some(root)), "{w:?}: its own world");
+            s.stop(&AtomicBool::new(false));
+        }
+        assert!(!store.dir().join(crate::home::CONTENT).exists(), "the home's files weren't touched");
+        let first = start(&spec, &kept, &Start::Open, &AtomicBool::new(false), 1).expect("the home");
+        let saved = || std::fs::read(store.dir().join(crate::home::CONTENT)).expect("the saved home");
+        let before = saved();
+        let m = Manager::spawn(spec, kept.clone(), first).expect("the manager");
+        let ask = m.asker();
+        assert!(move_the_marker(&kept, [2.0, 3.0]), "a change to save");
+        let mut lines = vec![ask.view().line.expect("the home's line")];
+        for _ in 0..2 {
+            assert!(ask.ask(Want::Shipped(Shipped::TestCourse)));
+            let there = until(LIVENESS, || {
+                let v = ask.view();
+                v.step.is_none() && v.line.is_some_and(|l| !lines.contains(&l))
+            });
+            assert!(there, "{:?}", ask.view());
+            assert_eq!(ask.view().failure, None);
+            lines.push(ask.view().line.unwrap());
+        }
+        assert_ne!(saved(), before, "the home was saved with its last change");
+        assert!(store.try_lock().unwrap().is_some(), "the home is closed: its lock is free");
+        assert!(ask.ask(Want::New));
+        assert!(until(LIVENESS, || ask.view().step.is_none() && store.try_lock().unwrap().is_none()), "the home again");
+        m.quit();
+        let _ = std::fs::remove_dir_all(store.dir());
+    }
+
+    /// (@coordinator-opus) A home that can't be saved doesn't close for a shipped world: the player stays there, with a
+    /// line that says why, and its files stay as they are. Red with the save's result ignored.
+    #[test]
+    fn a_home_that_cant_be_saved_stays_open_when_a_shipped_world_is_asked_for() {
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let mut spec = spec(253, free_port());
+        spec.preset = pe_world::preset::Preset::Home;
+        let store = crate::home::Store::beside(&spec.identity);
+        let _ = std::fs::remove_dir_all(store.dir());
+        let kept = kept();
+        let home = start(&spec, &kept, &Start::Open, &AtomicBool::new(false), 1).expect("the home");
+        let m = Manager::spawn(spec, kept.clone(), home).expect("the manager");
+        let ask = m.asker();
+        let line = ask.view().line;
+        assert!(move_the_marker(&kept, [2.0, 3.0]), "a change to save");
+        // A later version's save, there since: this version never writes over it.
+        let theirs = crate::home::newer_home();
+        std::fs::write(store.dir().join(crate::home::CONTENT), &theirs).unwrap();
+        assert!(ask.ask(Want::Shipped(Shipped::TowerGame)));
+        assert!(until(LIVENESS, || ask.view().failure.is_some()), "{:?}", ask.view());
+        let v = ask.view();
+        assert!(v.failure.as_deref().is_some_and(|f| f.starts_with("You're still in My Domain")), "{:?}", v.failure);
+        assert_eq!((v.step, v.line, kept.slot.world()), (None, line, 1), "the home, still open");
+        m.quit();
+        assert_eq!(std::fs::read(store.dir().join(crate::home::CONTENT)).unwrap(), theirs);
         let _ = std::fs::remove_dir_all(store.dir());
     }
 

@@ -38,6 +38,7 @@ use pe_seams::MemberKey;
 use pe_world::components::Reach;
 
 use crate::browse::{Listing, Row as Domain};
+use crate::shipped::Shipped;
 
 /// The page's first id.
 pub const BASE: u32 = 0x2_0000;
@@ -80,7 +81,9 @@ const REC_BROWSE: u32 = BASE + 0xe00;
 const PRIVATE: u32 = BASE + 17;
 const INV_REMOVE: u32 = BASE + 0xf00;
 const REC_INVITE: u32 = BASE + 0x1000;
-const LAST: u32 = BASE + 0x1100;
+/// A shipped world's Open, by its place in [`Shipped::ALL`].
+const OPEN: u32 = BASE + 0x1100;
+const LAST: u32 = BASE + 0x1200;
 /// The rows each list shows at most.
 pub const MAX_ROWS: usize = 6;
 /// (Q6) What the Browsable switch does, under it (the coordinator's words for the user's 12-16 ruling).
@@ -196,6 +199,8 @@ pub enum Action {
     Disconnect(u32),
     /// (B7, E2) Be present in the connected domain with this id, once it is ready.
     Enter(u32),
+    /// Leave this domain for a world that comes with the game.
+    Open(Shipped),
     /// (E2) Call off the Enter that waits for its domain.
     StayHere,
     /// (Q6) Browse the domain at this address without joining it: its card is asked first, and its key must be this
@@ -404,6 +409,22 @@ impl SessionsPage {
             },
             None => [join, connect],
         }
+    }
+
+    /// The worlds that come with the game ([`crate::shipped`]), always there, each with Open, which asks first.
+    fn shipped_rows(&self, ctx: &Ctx) -> Vec<Row> {
+        let row = |(i, w): (usize, Shipped)| {
+            let id = OPEN + i as u32;
+            let asked = self.confirm.is_some_and(|(c, until)| c == id && ctx.now_unix <= until);
+            let label = if asked { "Press again" } else { "Open" };
+            Row {
+                text: w.name().into(),
+                detail: w.says().into(),
+                dim: false,
+                buttons: vec![Button { id, label: label.into(), enabled: !ctx.busy }],
+            }
+        };
+        Shipped::ALL.into_iter().enumerate().map(row).collect()
     }
 
     /// What the page shows now.
@@ -659,6 +680,11 @@ impl SessionsPage {
             rows: lan_rows,
             empty: "Looking for domains on this network…".into(),
         });
+        sections.push(Section {
+            heading: "Comes with the game".into(),
+            rows: self.shipped_rows(ctx),
+            empty: String::new(),
+        });
         // Syntax only, since this runs every frame: a lookup here took 5.3 s a frame in the live v0.1.1 test.
         let valid = crate::address::parse_target(&self.typed).is_ok();
         let field = Field {
@@ -825,6 +851,18 @@ impl SessionsPage {
                 let d = self.recent.iter().find(|(s, _)| *s == i - REC_SAVE)?.1.clone();
                 let at = d.at?;
                 Some(Action::Favourite(Domain { address: at.to_string(), ..d }))
+            }
+            i if (OPEN..LAST).contains(&i) => {
+                let w = *Shipped::ALL.get((i - OPEN) as usize)?;
+                if asked {
+                    return Some(Action::Open(w));
+                }
+                self.confirm = Some((id, now_unix + 10));
+                self.message = Some(format!(
+                    "Press again to open the {}: you leave this domain, and nothing in the new one is saved",
+                    w.name().to_lowercase()
+                ));
+                None
             }
             _ => None,
         }
@@ -1372,6 +1410,30 @@ mod tests {
             }
             assert!(!p.spec(&c).field.unwrap().buttons[1].enabled);
         }
+    }
+
+    /// The worlds that come with the game are listed with nothing else known (offline, no favourites), each with an Open
+    /// that asks first and then names its own world; never during a swap. Red with the rows left off, or with the
+    /// second press opening the other one.
+    #[test]
+    fn the_worlds_that_come_with_the_game_are_always_listed_and_open_after_asking() {
+        let l = Listing::default();
+        let mut p = SessionsPage::default();
+        let c = Ctx { listing: None, ..ctx(&l) };
+        let rows = |s: &ListSpec| s.sections.iter().find(|x| x.heading == "Comes with the game").unwrap().rows.clone();
+        let shown = rows(&p.spec(&c));
+        assert_eq!(shown.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(), ["Test course", "Tower game"]);
+        for (w, r) in Shipped::ALL.into_iter().zip(&shown) {
+            let open = &r.buttons[0];
+            assert_eq!((open.label.as_str(), open.enabled), ("Open", true));
+            assert!(owns(open.id));
+            assert_eq!(p.press(open.id, 1_000), None, "asks first");
+            let asked = rows(&p.spec(&c));
+            let again = asked.iter().filter(|r| r.buttons[0].label == "Press again").map(|r| r.text.as_str());
+            assert_eq!(again.collect::<Vec<_>>(), [w.name()]);
+            assert_eq!(p.press(open.id, 1_001), Some(Action::Open(w)));
+        }
+        assert!(rows(&p.spec(&Ctx { busy: true, ..c })).iter().all(|r| !r.buttons[0].enabled), "not during a swap");
     }
 
     /// (Q10) How far behind this machine runs a domain shows on its row while the indicator's rule shows it: "4 s

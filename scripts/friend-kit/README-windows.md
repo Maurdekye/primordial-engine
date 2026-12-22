@@ -31,10 +31,18 @@ In PowerShell, in this folder:
 powershell -ExecutionPolicy Bypass -File .\run-windows.ps1
 ```
 
-It opens a session of your own on the flat plane, in VR, with the menu open. There are no invite codes any more:
+It starts in your home, in VR, with the menu open. The test course and the tower game open from the menu, on the page
+that lists domains: press **Open** beside one, then press it again. Each starts fresh every time, and nothing you do
+there is saved. Your home is saved first, and is as you left it when you go back.
+
+**To play with a friend,** open the test course first. There are no invite codes any more:
 the friend joins by this PC's **address**. Over Tailscale that's this PC's tailnet IP (`tailscale ip -4` prints it;
 it starts `100.`), and the port is 24642. You'll see "<player> is joining by your address…" and then "<player> joined
-the session." in this window and in VR. The spawn panel beside the menu makes boxes, spheres, capsules and stacks.
+the session." in this window and in VR. In the test course, the spawn panel
+beside the menu makes boxes, spheres, capsules and stacks.
+
+To have a friend in your home, go there, switch **Private** off (menu, **Domains**, **Access**), let them join, and switch
+it on again. They stay invited.
 
 > **New domains are open to anyone on the internet.** The test course, the tower game and any other domain you open can
 > be joined by anyone who can reach this PC's address, without asking you. A visitor has the same rights as you there.

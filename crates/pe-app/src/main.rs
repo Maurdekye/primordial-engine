@@ -254,8 +254,9 @@ struct Options {
     /// `--input-delay N`: the world's input delay an opened session records, in frames (app.md 3.2), 0 to
     /// `genesis::MAX_INPUT_DELAY_FRAMES`, 0 by default. A joiner takes the record's.
     input_delay: u8,
-    /// `--preset home|ball-pit|plane|tower|gym`: the world an `--open` session starts (genesis.rs `HOME`, `PRESET`,
-    /// `PLANE`, `TOWER`, `GYM`). When not given: My Domain in VR or in a window (C1, @coordinator-opus), the ball pit with 500
+    /// `--preset home|ball-pit|plane|tower|gym`, for headless runs and the gym only ([`preset_refusal`]): the world an
+    /// `--open` session starts (genesis.rs `HOME`, `PRESET`, `PLANE`, `TOWER`, `GYM`). When not given: My Domain in VR or in
+    /// a window (C1, @coordinator-opus), the ball pit with 500
     /// balls headless, as the scripts expect. Only the opener's choice counts: a joiner builds the world its imported record
     /// names, and says so if it was given one (@engine-architect).
     preset: Option<pe_world::preset::Preset>,
@@ -585,7 +586,9 @@ fn read_console(replay: bool, quit: Arc<Quit>, sessions: Arc<OnceLock<session::A
                         Ok(said) => pe_app::out!("{said}"),
                         Err(e) => pe_app::err!("pe-app: {e}"),
                     },
-                    None => pe_app::err!("pe-app: `spawn` needs a session with a member on the plane (--preset plane)"),
+                    None => pe_app::err!(
+                        "pe-app: `spawn` needs a session with a member on the plane (the menu's Test course)"
+                    ),
                 }
                 continue;
             }
@@ -596,7 +599,9 @@ fn read_console(replay: bool, quit: Arc<Quit>, sessions: Arc<OnceLock<session::A
                         Ok(said) => pe_app::out!("{said}"),
                         Err(e) => pe_app::err!("pe-app: {e}"),
                     },
-                    None => pe_app::err!("pe-app: `limit` needs a session with a member on the plane (--preset plane)"),
+                    None => pe_app::err!(
+                        "pe-app: `limit` needs a session with a member on the plane (the menu's Test course)"
+                    ),
                 }
                 continue;
             }
@@ -844,6 +849,9 @@ fn main() {
     let (vr, headless, run_for) = (options.vr, options.headless, options.run_for);
     if vr && headless {
         fail("--vr and --headless exclude each other");
+    }
+    if let Some(why) = preset_refusal(options.preset, headless) {
+        fail(why);
     }
     let started = Instant::now();
 
@@ -1394,10 +1402,26 @@ fn report_window(window: Result<DesktopReport, ContextError>) {
     }
 }
 
+/// Why `--preset` is refused, if it is: only headless runs (tests and tools) choose a world with it. A player opens the
+/// others from the menu (the user, 2026-12-22: "no more separate launch options for launching into those worlds"). The
+/// home is what a player's run opens anyway, so naming it is no error. The gym, the physics-based player's test world, is
+/// for our own tests in a headset, and no menu lists it.
+fn preset_refusal(preset: Option<pe_world::preset::Preset>, headless: bool) -> Option<&'static str> {
+    use pe_world::preset::Preset;
+    match preset {
+        None | Some(Preset::Home | Preset::Gym) => None,
+        Some(_) if headless => None,
+        Some(_) => Some(
+            "the game starts in your home now, so --preset is only for --headless runs. Start it without --preset, then \
+             open the test course or the tower game from the menu, on the page that lists domains",
+        ),
+    }
+}
+
 fn usage() -> ! {
     fail(
         "usage: pe-app [--vr | --headless] [--seconds <n>] [--open | --join <invite>] [--listen <addr>] \
-         [--alone] [--advertise <addr>]... [--identity <path>] [--drawn-time present:<ms>|a:<ms>|b:<ms>] [--simulate-ahead on|off] [--display-delay <ms>] [--input-delay <0-5>] [--preset home|ball-pit|plane|tower|gym | --safe-mode] [--mcp-pipe] \
+         [--alone] [--advertise <addr>]... [--identity <path>] [--drawn-time present:<ms>|a:<ms>|b:<ms>] [--simulate-ahead on|off] [--display-delay <ms>] [--input-delay <0-5>] [--safe-mode] [--mcp-pipe] \
          [--mcp-http] [--arm-fault | --inject-fault-at <frame>] [--slow-frame <ms>] [--check-replay] [--hands <routine|file>] [--log <file>] \
          [--agent-name <name>] [--agent <command> <args>...]",
     )
@@ -1410,7 +1434,19 @@ fn fail(msg: &str) -> ! {
 
 #[cfg(test)]
 mod tests {
-    use super::harness_name;
+    use super::{harness_name, preset_refusal};
+
+    /// A player's run never starts in another world than the home; a headless one still chooses.
+    #[test]
+    fn only_a_headless_run_takes_another_preset() {
+        use pe_world::preset::Preset;
+        for p in [Preset::BallPit { balls: 500 }, Preset::Plane, Preset::Tower] {
+            assert!(preset_refusal(Some(p), false).is_some_and(|w| w.contains("from the menu")), "{p:?}");
+            assert_eq!(preset_refusal(Some(p), true), None, "{p:?}");
+        }
+        assert_eq!((preset_refusal(None, false), preset_refusal(Some(Preset::Home), false)), (None, None));
+        assert_eq!(preset_refusal(Some(Preset::Gym), false), None, "our own test world, which no menu lists");
+    }
 
     #[test]
     fn the_agent_is_named_by_agent_name_or_else_by_its_command() {

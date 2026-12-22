@@ -1,6 +1,6 @@
 # Primordial Engine: the friend-test kit (Linux)
 
-A prototype build for one test session: two people in VR on a flat plane, spawning and throwing physics objects
+A prototype build for one test session: two people in VR, spawning and throwing physics objects
 together. This kit is the Linux side: Fedora with an NVIDIA GPU and a Quest 3 through WiVRn.
 
 The kit also carries `toolchain/` (the Rust compiler that builds a world's scripts, about 500 MB) and `pe-sdk/` (what
@@ -23,8 +23,11 @@ opened or joined. Nothing needs installing; the kit uses its own copy, never ano
 Optional, without the headset: `./run.sh --headless --seconds 20` checks that the program starts on this machine.
 Send the logs back afterwards (below).
 
-`run.sh` opens the flat plane, which has the spawn panel. A `pe-app` started by hand without `--preset plane` opens
-My Domain instead (the ball pit with `--headless`), and neither has a spawn panel.
+The game starts in your home. The test course (which has the spawn panel) and the tower game open from the menu, on
+the page that lists domains: press **Open** beside one, then press it again. Each starts fresh every time, and nothing
+you do there is saved. Your home is saved first, and is as you left it when you go back.
+**To play with a friend,** meet in the test course. To have them in your home, go there, switch **Private** off (menu,
+**Domains**, **Access**), let them join, and switch it on again. They stay invited.
 
 ## Joining the session
 

@@ -700,6 +700,9 @@ struct Job {
     store: Store,
     shared: std::sync::Arc<crate::api::ApiShared>,
     exclude: Vec<pe_seams::ObjectId>,
+    /// Held while `domain.toml` is read, changed and written back: the saver's thread and a caller of
+    /// [`Saver::save_now`] would otherwise each write a file without the other's setting (@design-reviewer).
+    writing: std::sync::Mutex<()>,
     /// The bytes last saved, so an unchanged home writes nothing.
     last: std::sync::Mutex<Option<Vec<u8>>>,
     /// (Q6) `domain.toml`'s browsable as last written, and whether the carry-over of it has ended
@@ -738,7 +741,8 @@ impl Job {
         }
     }
 
-    fn save_latest(&self, why: &str) {
+    /// Saves the newest snapshot if it changed. An error says what isn't saved, objects or settings, in the page's words.
+    fn save_latest(&self, why: &str) -> Result<(), String> {
         let (_, snap) = self.shared.wait_newer(0, std::time::Duration::ZERO);
         // A setting that can't be written is said too, though no object changed (@neon-reviewer).
         let (a, b) = (self.keep_browsable(snap.browsable()), self.keep_private(snap.private(), snap.invited()));
@@ -748,14 +752,14 @@ impl Job {
             Ok(c) => c,
             Err(e) => {
                 crate::err!("home: not saved ({why}): {e:?}");
-                return;
+                return Err(format!("Your changes here aren't being saved: {e:?}"));
             }
         };
         let bytes = compared(&content);
         let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
         if last.as_deref() == Some(bytes.as_slice()) {
-            self.say(unkept);
-            return;
+            self.say(unkept.clone());
+            return unkept.map_or(Ok(()), Err);
         }
         match self.store.save(&content) {
             Ok(()) => {
@@ -769,11 +773,14 @@ impl Job {
                 };
                 crate::out!("home: saved {} top-level object(s) ({why}){skipped}{missing}", roots.len());
                 *last = Some(bytes);
-                self.say(unkept);
+                self.say(unkept.clone());
+                unkept.map_or(Ok(()), Err)
             }
             Err(e) => {
                 crate::err!("home: not saved ({why}): {e}");
-                self.say(Some(format!("Your changes here aren't being saved: {e}")));
+                let line = format!("Your changes here aren't being saved: {e}");
+                self.say(Some(line.clone()));
+                Err(line)
             }
         }
     }
@@ -816,6 +823,7 @@ impl Job {
         if now == *said {
             return None;
         }
+        let _writing = self.writing.lock().unwrap_or_else(|e| e.into_inner());
         // A file that is there but can't be read is left alone; `said` stands, so the next save tries again.
         let mut s = match self.store.read_settings() {
             Ok(s) => s,
@@ -874,6 +882,7 @@ impl Saver {
             store,
             shared,
             exclude,
+            writing: Default::default(),
             last: std::sync::Mutex::new(Some(compared(opened))),
             browsable: std::sync::Mutex::new(browsable.0),
             carried: browsable.1,
@@ -891,7 +900,7 @@ impl Saver {
             while !s.load(Ordering::Acquire) {
                 std::thread::sleep(std::time::Duration::from_millis(250));
                 if std::time::Instant::now() >= next {
-                    j.save_latest("autosave");
+                    let _ = j.save_latest("autosave");
                     next = std::time::Instant::now() + SAVE_EVERY;
                     failed = false;
                 } else if !failed {
@@ -909,9 +918,9 @@ impl Saver {
         let _ = self.job.page.set(page);
     }
 
-    /// Saves now (a Leave, a Quit, a "Keep in My Domain").
-    pub fn save_now(&self, why: &str) {
-        self.job.save_latest(why);
+    /// Saves now. An error says what isn't saved, so a caller about to close the home can keep it open instead.
+    pub fn save_now(&self, why: &str) -> Result<(), String> {
+        self.job.save_latest(why)
     }
 
     /// Stops the thread, then saves the session's last state.
@@ -920,7 +929,7 @@ impl Saver {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
-        self.job.save_latest("session end");
+        let _ = self.job.save_latest("session end");
     }
 }
 
@@ -964,6 +973,7 @@ mod tests {
             store: store.clone(),
             shared: ports.shared.clone(),
             exclude: Vec::new(),
+            writing: Default::default(),
             last: std::sync::Mutex::new(None),
             browsable: std::sync::Mutex::new(true),
             carried: carried.clone(),
@@ -998,6 +1008,22 @@ mod tests {
         *job.own_reach.lock().unwrap() = Reach::Lan;
         assert!(job.keep_reach().is_none());
         assert_eq!(read().reach, Reach::Lan);
+        // Two threads that write different settings at once keep both: the second waits for the first's file.
+        let (reading, begun) = std::sync::mpsc::channel();
+        std::thread::scope(|t| {
+            let first = t.spawn(|| {
+                job.keep("private", &job.private, &crate::home::DONE, (false, Vec::new()), |s, (p, i)| {
+                    reading.send(()).unwrap();
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                    (s.private, s.invited) = (p, i);
+                })
+            });
+            begun.recv().unwrap();
+            assert!(job.keep_browsable(false).is_none());
+            assert!(first.join().unwrap().is_none());
+        });
+        assert_eq!((read().private, read().browsable), (false, false), "neither is lost");
+        job.keep_browsable(true);
         // A domain.toml that is there but can't be read (here a folder) is an error, not the defaults, and the saver
         // writes nothing over it; a missing one reads as the defaults.
         fs::remove_file(dir.join(SETTINGS)).unwrap();
@@ -1027,6 +1053,7 @@ mod tests {
             store: store.clone(),
             shared: ports.shared.clone(),
             exclude: Vec::new(),
+            writing: Default::default(),
             last: std::sync::Mutex::new(None),
             browsable: std::sync::Mutex::new(false),
             carried: std::sync::Arc::default(),
@@ -1037,12 +1064,12 @@ mod tests {
             failing: Default::default(),
         };
         fs::write(dir.join(CONTENT), newer_home()).unwrap();
-        job.save_latest("autosave");
+        let _ = job.save_latest("autosave");
         let line = page.page().status.expect("a line");
         assert!(line.contains("aren't being saved: a newer version"), "{line}");
         assert_eq!(fs::read(dir.join(CONTENT)).unwrap(), newer_home());
         fs::remove_file(dir.join(CONTENT)).unwrap();
-        job.save_latest("autosave");
+        let _ = job.save_latest("autosave");
         assert_eq!(page.page().status, None);
         assert!(dir.join(CONTENT).exists());
         // The same for a setting that can't be written (a folder in the file's place), with no object changed.
@@ -1050,10 +1077,10 @@ mod tests {
         fs::create_dir(dir.join(SETTINGS)).unwrap();
         job.carried.store(true, std::sync::atomic::Ordering::Release);
         *job.browsable.lock().unwrap() = !job.shared.wait_newer(0, std::time::Duration::ZERO).1.browsable();
-        job.save_latest("autosave");
+        let _ = job.save_latest("autosave");
         assert!(page.page().status.is_some_and(|l| l.contains("settings aren't being saved")));
         fs::remove_dir(dir.join(SETTINGS)).unwrap();
-        job.save_latest("autosave");
+        let _ = job.save_latest("autosave");
         assert_eq!(page.page().status, None);
         let _ = fs::remove_dir_all(dir);
     }

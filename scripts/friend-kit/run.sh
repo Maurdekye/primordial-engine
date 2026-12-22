@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Starts Primordial Engine in VR for the friend test, and records this machine's VR setup beside its logs.
 #
-#   ./run.sh                      VR, a world of your own on the flat plane (with the spawn panel)
+#   ./run.sh                      VR, in your home (other worlds open from the menu)
 #   ./run.sh --join <address>     VR, joining the domain at that address (an IP or a name; port 24642 by default)
 #   ./run.sh --headless ...       no window and no VR (for a check without the headset)
 #
@@ -118,10 +118,6 @@ args=()
 case " $* " in *" --headless "*) ;; *) [ "${PE_KIT_NO_VR:-0}" = 1 ] || args+=("$vr") ;; esac
 # Sound: pe-app plays it in the headset and desktop runs and writes silence in a --headless one, saying so
 # (user ruling for v0.1.1, replacing the headset-only kit contract). PE_STEAM_AUDIO_AUDIBLE=0 turns it off, =1 on.
-# A session of its own opens the friend test's plane (@coordinator-opus); pe-app's own default is the
-# ball pit. Passed with --join too, where pe-app ignores it, so the menu's relaunches (Leave, New session) keep it
-# (@design-reviewer's L1 on S6).
-case " $* " in *" --preset "*) ;; *) args+=(--preset plane) ;; esac
 # pe-app's MCP server, on this machine only (127.0.0.1 and ::1, never the network): an agent here can drive the
 # game. Its endpoint and token go to friend-test/mcp.json beside the identity file, not to the logs (the friend
 # test 11-27, user).

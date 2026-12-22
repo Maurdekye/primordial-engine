@@ -188,6 +188,10 @@ pub trait MenuHost: Send {
     fn join_address(&mut self, _addr: crate::address::Target, _pinned: Option<pe_seams::MemberKey>) -> bool {
         false
     }
+    /// Leave this session for a world that comes with the game ([`crate::shipped`]); `false` with no manager.
+    fn open_shipped(&mut self, _w: crate::shipped::Shipped) -> bool {
+        false
+    }
     /// (B7) Connect to it in the background, staying where the player is; `false` with no manager.
     fn connect_address(&mut self, _addr: crate::address::Target, _pinned: Option<pe_seams::MemberKey>) -> bool {
         false
@@ -670,6 +674,13 @@ impl Menu {
                     "Entering…".into()
                 } else {
                     "Entering needs the in-game sessions".into()
+                }
+            }
+            Action::Open(w) => {
+                if self.host.open_shipped(w) {
+                    format!("Opening the {}…", w.name().to_lowercase())
+                } else {
+                    "Opening another world needs the in-game sessions".into()
                 }
             }
             Action::StayHere => {
@@ -1602,6 +1613,10 @@ impl MenuHost for AppHost {
 
     fn join_address(&mut self, addr: crate::address::Target, pinned: Option<pe_seams::MemberKey>) -> bool {
         self.sessions.as_ref().is_some_and(|a| a.ask(crate::session::Want::JoinAddress(addr, pinned)))
+    }
+
+    fn open_shipped(&mut self, w: crate::shipped::Shipped) -> bool {
+        self.sessions.as_ref().is_some_and(|a| a.ask(crate::session::Want::Shipped(w)))
     }
 
     fn connect_address(&mut self, addr: crate::address::Target, pinned: Option<pe_seams::MemberKey>) -> bool {

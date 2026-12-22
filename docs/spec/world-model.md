@@ -453,7 +453,7 @@ which fixes the origin's role deliberately.
   and the course `course::piece_count()` (141).
   Members are admitted at the pit's spots. pe-app's genesis record names the plane `"plane"` v4 (v2 the player
   bodies, v3 the `World settings` root, v4 the course and the 64 m floor), its ball count 0,
-  beside `"m1-ball-pit"` v1, and pe-app opens a session on it with `--preset plane`. Its root is deterministic and
+  beside `"m1-ball-pit"` v1, and pe-app opens a session on it from the menu (the Test course), or with `--headless --preset plane`. Its root is deterministic and
   differs from the pit's [V `crates/pe-world/tests/plane.rs`].
 - **No dependence on the preset's ids.** Tests, the harness and API examples find the pit's objects by name
   (`preset::names`, `preset::plane_names`, `preset::find`), never by id.
