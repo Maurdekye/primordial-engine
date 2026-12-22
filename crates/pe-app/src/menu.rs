@@ -2797,8 +2797,8 @@ mod tests {
         assert_eq!(ids(&m), [id::CANCEL, id::QUIT, id::CLOSE]);
         view.lock().unwrap().step = entering(false);
         assert_eq!(ids(&m), [id::QUIT, id::CLOSE]);
-        // The dash closes as the fog begins to close, once: opened again, it stays.
-        m.frame(&input(None, 0, true, false));
+        // The dash, open since the launch, closes as the fog begins to close, once: opened again, it stays.
+        m.frame(&input(None, 0, false, false));
         assert!(m.open);
         view.lock().unwrap().step = entering(true);
         m.frame(&input(None, 0, false, false));

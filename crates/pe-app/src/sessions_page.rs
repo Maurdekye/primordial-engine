@@ -1020,7 +1020,7 @@ mod tests {
     #[test]
     fn a_long_failure_is_broken_into_lines_that_fit() {
         let l = Listing::default();
-        let why = format!("Couldn't join: {}", crate::join::STILL_COUNTED);
+        let why = format!("Couldn't join: {}and that is all.", "it says a lot, ".repeat(9));
         let s = SessionsPage::default().spec(&Ctx { failure: Some(why.clone()), ..ctx(&l) });
         assert!(s.lines.len() > 1 && s.lines.iter().all(|l| l.chars().count() <= LINE_CHARS), "{:?}", s.lines);
         assert_eq!(s.lines.join(" "), why, "nothing lost");
