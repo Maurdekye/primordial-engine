@@ -115,6 +115,19 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     again. The chain's high through the new floor is the base head's stamp, or none when the head isn't held: the
     joiner's rule for a head below its base, which main already has, so no new judgement (@engine-architect's M1).
     Checkpoints above the new floor go.
+  - **A re-base the log on disk covers** (M3 A8; @engine-architect). A chain the log holds from the base on stays linked
+    as it is: its floor stays, nothing of it is read back or asked for again, a range ask below the floor is still
+    answered, and a re-run reads its frames from the log. Two things have to hold for a chain:
+    - *It goes through the base's head.* Its first entry above that head is on disk and names the head as its
+      predecessor. Pruned stamps are checkpointed after every silence over 60 frames, so that entry is found within 61
+      frames of the base or at a checkpoint: at most about 61 frames are read for all chains together, plus one a chain.
+    - *The log has no hole in it from the base on.* A re-base forward over entries this member never got leaves one in
+      those chains, and a relink from below the floor counts as one. `LogKeep::whole_from` remembers both.
+    Any other chain relinks from the base's head as above, and what this member lacks is asked of the others. What
+    memory serves below a base goes to disk before a re-base forgets it, so a later re-base further back finds it.
+    `Node::own_work_held` says, before a re-base, whether this member can still read all of its own work that no other
+    present member holds; if not, nobody can fill the gap in its chain, and it has to come back as a new member.
+    (Rows in `node_tests/own_chain.rs`.)
   - **Readers below the floor.** A range ask (`FetchRange`) is answered as before, from disk, by a range job: the
     spill's frames read upward from the checkpoint's stamp, skipping to the lowest stamp the first missing seq can
     carry, merged with what memory held when the ask came (so an entry pruned meanwhile is still answered), one entry

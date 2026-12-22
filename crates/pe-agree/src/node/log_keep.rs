@@ -11,8 +11,8 @@
 //!   lacks), so it goes with the last of them, and the player is told [`OWN_NOTICE_S`] before.
 //! - **With no reading of the free space** the log's byte cap applies, as before.
 
-use pe_log::ChainKey;
-use pe_seams::{EntryRef, Frame, LogNote, MemberKey};
+use pe_log::{CHECKPOINT_GAP, ChainKey};
+use pe_seams::{Cut, EntryRef, Frame, LogNote, MemberKey, SignedEntry};
 use std::collections::BTreeMap;
 
 use super::Node;
@@ -66,6 +66,17 @@ pub(super) struct LogKeep {
     /// When (this member's present) the player was warned that its own work goes next.
     warned: Option<Frame>,
     pub(super) notes: Vec<LogNote>,
+    /// (M3 A8, own-log) Per chain, the frame the log holds all of it from, where a re-base left a hole below
+    /// ([`Node::note_holes`]).
+    whole_from: BTreeMap<ChainKey, Frame>,
+}
+
+/// (M3 A8, own-log) A chain a re-base leaves linked through what is on disk ([`Node::links_on_disk`]).
+pub(super) struct DiskLink {
+    /// Its last pruned entry: it links on from there.
+    pub(super) floor: (u64, EntryRef),
+    /// Its first entry above the base's head, pruned, and that one's stamp.
+    pub(super) first: Option<(u64, Frame)>,
 }
 
 impl Node {
@@ -102,6 +113,131 @@ impl Node {
         }
         self.note_growth(&absences, window);
         self.make_room(&absences, window, present);
+    }
+
+    /// (M3 A8, own-log; @engine-architect) At a re-base to `base`, below what this node holds in memory: the chains that
+    /// stay linked as they are, since the log on disk holds all of them from there on. Nothing of them is read back or
+    /// asked for again, and a re-run reads them from the log. Each has to go through the base's head: its first entry
+    /// above that head, read here, names it as its predecessor. A chain that can't be shown to relinks from the base's
+    /// head.
+    pub(super) fn links_on_disk(&self, base: &Cut) -> BTreeMap<ChainKey, DiskLink> {
+        let mut out = BTreeMap::new();
+        let from = base.at.frame;
+        if self.awaiting || from > self.kept_from || !self.log_covers(from) {
+            return out;
+        }
+        let mut read = BTreeMap::new();
+        for key in self.log.keys() {
+            let floor = self.log.floor(&key);
+            let Some(id) = self.log.floor_id(&key).filter(|_| self.linked_seq(&key) >= floor) else { continue };
+            let head = base.heads.iter().find(|h| h.chain == key.chain && h.author == key.author);
+            let (seq, entry) = (head.map_or(0, |h| h.seq), head.map(|h| h.entry));
+            let first = if seq == floor && entry == Some(id) {
+                None
+            } else if seq < floor && self.whole_from(&key) <= from {
+                let Some(at) = self.first_past(&key, seq, entry, from, &mut read) else { continue };
+                Some((seq + 1, at))
+            } else {
+                continue;
+            };
+            out.insert(key, DiskLink { floor: (floor, id), first });
+        }
+        out
+    }
+
+    /// The stamp of chain `key`'s pruned entry after `seq`, at or above `from`, if it names `head` as its predecessor.
+    /// The log keeps a pruned entry's stamp after every silence over [`CHECKPOINT_GAP`], so with `seq` stamped below
+    /// `from` the next is within that of `from`, or right at a kept stamp. `read`: the frames read so far, for the next
+    /// chain. None if it isn't there, or two entries are at its seq (a fork's branches, from before a re-base).
+    fn first_past(
+        &self,
+        key: &ChainKey,
+        seq: u64,
+        head: Option<EntryRef>,
+        from: Frame,
+        read: &mut BTreeMap<Frame, Vec<SignedEntry>>,
+    ) -> Option<Frame> {
+        let next = seq + 1;
+        let links = |e: &SignedEntry| (e.entry.prev == head && e.entry.stamp >= from).then_some(e.entry.stamp);
+        // A membership entry, on disk and held.
+        match self.log.ids_at(key, next)[..] {
+            [] => {}
+            [id] => return self.log.get(key, &id).and_then(links),
+            _ => return None,
+        }
+        let start = self.log.low_stamp(key, next)?.max(from);
+        for f in (start.0..=start.0.saturating_add(CHECKPOINT_GAP)).map(Frame).take_while(|f| *f < self.kept_from) {
+            let es = read.entry(f).or_insert_with(|| self.spilled_final(f).unwrap_or_default());
+            let mut at = es.iter().filter(|e| e.entry.seq == next && ChainKey::of(e) == *key);
+            if let Some(e) = at.next() {
+                return if at.next().is_none() { links(e) } else { None };
+            }
+        }
+        None
+    }
+
+    fn whole_from(&self, key: &ChainKey) -> Frame {
+        self.log_keep.whole_from.get(key).copied().unwrap_or(Frame(0))
+    }
+
+    /// (M3 A8, own-log) At a re-base to `base`, before it forgets what memory serves: the frames below the base go to
+    /// disk, so a later re-base below this one finds them there.
+    pub(super) fn write_out(&self, base: Frame) {
+        let Some(spill) = &self.spill else { return };
+        if self.awaiting {
+            return;
+        }
+        spill.borrow_mut().start(self.kept_from);
+        for (f, v) in self.predicted.range(..base) {
+            let mut es: Vec<SignedEntry> = v.iter().map(|(_, e)| e.clone()).collect();
+            self.order(&mut es);
+            if self.log_covers(*f) {
+                spill.borrow_mut().append(*f, &es);
+            }
+        }
+    }
+
+    /// (M3 A8, own-log) At a re-base to `base`, where the log on disk has a hole from now on. A chain this node held
+    /// short of the base's head lacks what lies between. One that relinks from below its floor (`kept` names those that
+    /// don't) counts as whole only from what is in memory now, though the rest may all come back.
+    pub(super) fn note_holes(&mut self, base: &Cut, kept: &BTreeMap<ChainKey, DiskLink>) {
+        let named = base.heads.iter().map(|h| (ChainKey { author: h.author, chain: h.chain }, h.seq));
+        let mut heads: BTreeMap<ChainKey, u64> = self.log.keys().into_iter().map(|k| (k, 0)).collect();
+        heads.extend(named);
+        for (key, seq) in heads.into_iter().filter(|(k, _)| !kept.contains_key(k)) {
+            let from = if self.linked_seq(&key) < seq {
+                base.at.frame
+            } else if seq < self.log.floor(&key) {
+                self.kept_from
+            } else {
+                continue;
+            };
+            let whole = self.log_keep.whole_from.entry(key).or_insert(from);
+            *whole = (*whole).max(from);
+        }
+    }
+
+    /// (M3 A8, 1c; @diverge-eng) Whether every entry this member signed since it became a member, and no other present
+    /// member's receipt names, can still be read here, in memory or on disk. Asked before a re-base: if not, its chain
+    /// can't be made whole again by anyone, and it comes back as a new member rather than merge. With no other member
+    /// present, by every receipt it ever had.
+    pub fn own_work_held(&self) -> bool {
+        let others: Vec<MemberKey> = self.cfg.members.iter().copied().filter(|m| *m != self.me).collect();
+        self.own_signed().all(|(key, seq, head)| {
+            let got = if others.is_empty() {
+                self.receipts.values().filter_map(|r| r.get(&key)).max().copied()
+            } else {
+                others.iter().map(|m| self.has_seq(m, &key, seq, &head, self.has_through(m))).max()
+            };
+            let next = got.unwrap_or(0) + 1;
+            if next > seq {
+                return true;
+            }
+            match self.log.low_stamp(&key, next) {
+                Some(f) => self.log_covers(f) && self.whole_from(&key) <= f,
+                None => self.linked_seq(&key) >= seq,
+            }
+        })
     }
 
     /// The highest frame in the log's oldest whole segment, if one can go.

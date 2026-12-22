@@ -1,5 +1,6 @@
-//! A member's own chain after a re-base (M3 A8). A re-base below work that has left memory leaves a gap in the member's
-//! own chain: the others are asked for it, and until it is filled the settled frame doesn't pass it.
+//! A member's chains after a re-base below work that has left memory (M3 A8). Where its log on disk holds them they stay
+//! linked. Where it doesn't, there is a gap: the others are asked for it, for its own chain too, and until that is filled
+//! the settled frame doesn't pass it.
 
 use super::*;
 use pe_seams::{EntrySource, RemoveReason};
@@ -21,8 +22,14 @@ fn sim(seed: u64, others_play: bool) -> Sim {
 
 fn with_log(n: Node) -> Node {
     let dir = std::path::Path::new("spill");
-    let log = crate::spill::Spill::create(crate::store::SimFs::new(), dir, crate::spill::DEFAULT_CAP_BYTES).unwrap();
-    n.with_spill(Box::new(log))
+    let (fs, cap) = (crate::store::SimFs::new(), crate::spill::DEFAULT_CAP_BYTES);
+    n.with_spill(Box::new(crate::spill::Spill::create_with(fs, dir, cap, 4 << 10).unwrap()))
+}
+
+/// Member 2's log on disk lets go of what it can, as on a full drive.
+fn let_go(s: &mut Sim) {
+    let to = s.nodes[2].kept_from();
+    s.nodes[2].let_go_for_test(to);
 }
 
 fn run_for(s: &mut Sim, ms: i64) {
@@ -60,7 +67,7 @@ fn stalls(s: &Sim) -> usize {
     s.events[2].iter().filter(stalled).count()
 }
 
-/// Member 2 re-bases 10 s back, 9 s of it out of its memory. It gets its own entries there back from the others, links
+/// Member 2 re-bases 10 s back, 9 s of it out of its memory, its log on disk let go. It gets its own entries there back from the others, links
 /// to its head, and its new entries are in its own world. Meanwhile its settled frame never passes the gap. Red without
 /// its own chains in the range asks: its chain stays short for good. Red without its own horizon's wait: its settled
 /// frame is at the present right after the re-base.
@@ -71,6 +78,7 @@ fn a_re_based_member_gets_its_own_gap_back_from_the_others() {
         let mut s = sim(seed, others_play);
         s.run(20_000);
         let g = Frame(present(&s).0 - 600);
+        let_go(&mut s);
         rebase(&mut s, g);
         let (made, short) = (s.submitted[2].len() as u64, linked(&s, 2));
         assert!(short + 100 < made, "{what}: the row needs a gap: linked {short} of {made}");
@@ -93,7 +101,8 @@ fn a_re_based_member_gets_its_own_gap_back_from_the_others() {
     }
 }
 
-/// Work nobody else has: member 2 was cut off for all of it, and re-bases to where that began. Nobody can answer, so its
+/// Work nobody else has, and its own log let go of too: member 2 was cut off for all of it, and re-bases to where that
+/// began. Nobody can answer, so its
 /// settled frame waits below it, however long, and the stall is told once. Red without its own horizon's wait. Another
 /// re-base meanwhile forgets none of that: red without the first one's targets, the relink reads as done.
 #[test]
@@ -104,6 +113,9 @@ fn a_gap_in_a_members_own_chain_that_nobody_can_fill_holds_its_settled_frame() {
         s.partition = Some((2, 5_000, 20_000));
         s.run(20_000);
         let g = Frame(5 * 60);
+        assert!(s.nodes[2].own_work_held(), "{what}: it still has the work itself");
+        let_go(&mut s);
+        assert!(!s.nodes[2].own_work_held(), "{what}: now nobody has");
         rebase(&mut s, g);
         if again {
             run_for(&mut s, 500);
@@ -142,4 +154,106 @@ fn a_member_whose_kick_is_undone_later_goes_on_settling() {
     assert!(kicked(&s, true), "the row needs that kick undone");
     let (h, now) = (s.final_frame(2), present(&s));
     assert!(h.0 + 60 > now.0, "member 2's settled frame {h:?} at {now:?}");
+}
+
+/// Every entry of the frames `from` to `to` (not included) as member `i` reads them, in memory or on disk.
+fn frames(s: &Sim, i: usize, from: Frame, to: Frame) -> Vec<Vec<EntryRef>> {
+    let n = &s.nodes[i];
+    let read = |f: Frame| match n.entries_at(f) {
+        Some(v) => v.to_vec(),
+        None => n.entries_spilled(f).unwrap_or_else(|| panic!("member {i} can't read frame {f:?}")),
+    };
+    (from.0..to.0).map(|f| read(Frame(f)).iter().map(|e| e.id()).collect()).collect()
+}
+
+/// The range asks and other fetches member 2 has sent.
+fn asks(s: &Sim) -> u64 {
+    s.tally[2].get("fetch-entries").map_or(0, |t| t.0)
+}
+
+/// Where the log on disk covers the base, nothing comes apart: right after the re-base every chain links to its head,
+/// the settled frame is current, and every frame from the base on reads as at member 0, a kick and an `Admit` in them
+/// included. Nothing is fetched, and member 2 still answers for its own chain there. Red with every chain relinked, and
+/// red with the membership entries below the floors not folded again.
+#[test]
+fn a_re_base_the_log_on_disk_covers_leaves_every_chain_linked() {
+    let mut s = Sim::with(4, 9405, |c| c.keep_s = 1.0);
+    s.clock = Clock(60);
+    let nodes = std::mem::take(&mut s.nodes);
+    s.nodes = nodes.into_iter().map(with_log).collect();
+    s.run(8_000);
+    let table = Agreement::present_roles(&s.nodes[0]);
+    let g = Frame(present(&s).0 - 60);
+    let _ = super::remove::remove(&mut s, 0, 3, RemoveReason::Admin);
+    s.run(20_000);
+    let heads = super::admission::heads_below(&s, &[0, 1, 2, 3], g);
+    let (before, made) = (asks(&s), s.submitted[2].len() as u64);
+    s.nodes[2].rebase(crate::JoinBase { frame: g, table, heads });
+    assert!(linked(&s, 2) >= made, "its own chain links {} of {made}", linked(&s, 2));
+    let (h, now) = (EntrySource::horizon(&s.nodes[2]).expect("an h"), present(&s));
+    assert!(h.0 + 60 > now.0, "its settled frame {h:?} at {now:?}");
+    assert_eq!(Agreement::present(&s.nodes[2]), Agreement::present(&s.nodes[0]), "the kick stands");
+    let past = s.nodes[2].entries_past(&super::admission::heads_below(&s, &[0, 1, 2, 3], g), g);
+    assert_eq!(past, Some(Vec::new()), "nothing reads as below the base");
+    run_for(&mut s, 3_000);
+    let to = Frame(now.0 - 30);
+    let (mine, theirs) = (frames(&s, 2, g, to), frames(&s, 0, g, to));
+    assert!(theirs.iter().map(|v| v.len()).sum::<usize>() > 500, "the row needs entries there");
+    assert!(mine == theirs, "a frame from the base on differs from member 0's");
+    assert_eq!(asks(&s), before, "nothing was fetched");
+    // Member 0 asks for member 2's chain from the base on, as one that lacks it would.
+    let chain = s.builders[2].chain();
+    let from_seq = s.submitted_at[2].iter().position(|at| *at >= g).unwrap() as u64 + 1;
+    let own = s.keys.key(2);
+    let ask = crate::codec::encode(&crate::codec::Wire::FetchRange { author: own, chain, from_seq, count: 20 });
+    let (asker, clock, mut now) = (s.keys.key(0), s.clock, s.now);
+    s.nodes[2].receive(asker, Lane::Protocol, &ask, HostTime(now)).expect("taken");
+    let mut got = std::collections::BTreeSet::new();
+    for _ in 0..60 {
+        now += MS;
+        for o in s.nodes[2].tick(HostTime(now), &clock) {
+            if o.to == asker
+                && let Ok(crate::codec::Wire::Entries(es)) = crate::codec::decode(&o.bytes)
+            {
+                got.extend(es.iter().filter(|e| e.entry.author == own).map(|e| e.entry.seq));
+            }
+        }
+    }
+    assert!((from_seq..from_seq + 20).all(|q| got.contains(&q)), "it answers for its own chain: {got:?}");
+}
+
+/// A re-base forward, then one back below it (@diverge-eng's 1c-3, then 1c-4): member 2, cut off from 5 s to 20 s,
+/// starts from the others' world at 25 s, whose heads name entries it never got, and later goes back to 5 s. What it did
+/// while away, and the last second of it that was only in memory, is still in its own world: its chain never comes
+/// apart. The others' chains have a hole there, so they relink, and every frame ends as at member 0. Red with memory not
+/// written out, and red with the hole forgotten.
+#[test]
+fn a_re_base_forward_and_then_back_below_it_loses_nothing() {
+    let mut s = sim(9406, true);
+    s.partition = Some((2, 5_000, 20_000));
+    s.run(20_000);
+    let away = s.submitted[2].len() as u64;
+    // The image is there before anything of the others' links: it is cut off until it starts from it.
+    s.cut_off = Some(2);
+    s.run(25_000);
+    let forward = Frame(present(&s).0 - 10);
+    s.cut_off = None;
+    let table = Agreement::present_roles(&s.nodes[0]);
+    // Its own chain as it holds it, the others' as they do.
+    let heads = super::admission::heads_below(&s, &[0, 1, 2], forward);
+    s.nodes[2].rebase(crate::JoinBase { frame: forward, table, heads });
+    run_for(&mut s, 5_000);
+    let made = s.submitted[2].len() as u64;
+    assert!(made > away, "it plays on");
+    let g = Frame(5 * 60);
+    rebase(&mut s, g);
+    assert!(linked(&s, 2) >= made, "its own chain links {} of {made}", linked(&s, 2));
+    let other = pe_log::ChainKey { author: s.keys.key(0), chain: s.builders[0].chain() };
+    assert!(s.nodes[2].linked_seq(&other) < s.nodes[0].linked_seq(&other), "the row needs member 0's chain to relink");
+    run_for(&mut s, 10_000);
+    let to = Frame(present(&s).0 - 60);
+    let (mine, theirs) = (frames(&s, 2, g, to), frames(&s, 0, g, to));
+    let differ = mine.iter().zip(&theirs).filter(|(a, b)| a != b).count();
+    assert_eq!(differ, 0, "of {} frames, so many differ from member 0's", mine.len());
+    assert_eq!(stalls(&s), 0);
 }

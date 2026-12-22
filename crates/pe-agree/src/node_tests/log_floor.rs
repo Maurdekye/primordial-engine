@@ -280,11 +280,8 @@ fn a_history_fetch_keeps_its_log_until_its_job_has_read_it() {
         let heads = super::admission::heads_below(&s, &[0, 1, 2], g);
         s.nodes[2].pin_log(None);
         s.nodes[2].rebase(crate::JoinBase { frame: g, table, heads });
-        // Member 2's own entries aside: a re-base doesn't take back what it had let go of its own chain.
-        let own = s.keys.key(2);
         let ids = |s: &Sim, i: usize, f: Frame| -> Option<Vec<EntryRef>> {
-            let all = s.nodes[i].entries_spilled(f)?;
-            let mut v: Vec<EntryRef> = all.iter().filter(|e| e.entry.author != own).map(|e| e.id()).collect();
+            let mut v: Vec<EntryRef> = s.nodes[i].entries_spilled(f)?.iter().map(|e| e.id()).collect();
             v.sort();
             Some(v)
         };

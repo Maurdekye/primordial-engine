@@ -1351,9 +1351,9 @@ impl Node {
 }
 
 impl Node {
-    /// (M3 A8, own-chain) The chains this member signed on since it became a member, each with its last signed seq.
-    fn own_signed(&self) -> impl Iterator<Item = (ChainKey, u64)> + '_ {
-        self.my_head.iter().map(|(k, seq, _)| (*k, *seq))
+    /// (M3 A8, own-chain) The chains this member signed on since it became a member, each with its last signed entry.
+    fn own_signed(&self) -> impl Iterator<Item = (ChainKey, u64, EntryRef)> + '_ {
+        self.my_head.iter().copied()
     }
 
     /// (M3 A8, own-chain) This member's own horizon: its next-stamp frame, but no higher than where one of its own
@@ -1362,7 +1362,7 @@ impl Node {
     /// Only a gap holds it, or a tail the link budget parked: a twin's branch that won a fork of its chain doesn't.
     fn own_held_through(&self) -> Frame {
         let floor = self.opened_at(&self.me);
-        let short = self.own_signed().filter_map(|(key, signed)| {
+        let short = self.own_signed().filter_map(|(key, signed, _)| {
             let linked = self.linked_seq(&key);
             if linked >= signed {
                 return None;
@@ -1418,11 +1418,17 @@ impl Node {
     /// 1f), so a gap relinked below `kept_from` reads back from it; the row
     /// `a_gap_relinked_below_kept_from_after_a_rebase_reads_back_from_the_spill` pins it. It keeps them until the
     /// replica next says what its re-run reads (`rerun_reads_from`).
+    ///
+    /// (M3 A8, own-log) A chain the log on disk holds from the base on stays linked as it is
+    /// ([`Node::links_on_disk`]), and then so does the frame memory serves from: below it the log answers.
     pub fn rebase(&mut self, base: JoinBase) {
         let line = self.cfg.line;
         let mut heads: Vec<pe_seams::ChainHead> = base.heads.clone();
         heads.sort_by_key(|h| h.chain);
         let cut = Cut { at: CutRef { line, height: 0, frame: base.frame }, heads };
+        let on_disk = self.links_on_disk(&cut);
+        self.write_out(base.frame);
+        self.note_holes(&cut, &on_disk);
         let mut members: Vec<MemberKey> = base.table.iter().map(|(k, _)| *k).collect();
         members.sort();
         members.dedup();
@@ -1457,15 +1463,28 @@ impl Node {
         }
         self.pred_head.clear();
         self.past_forks.clear();
-        self.kept_places.clear();
+        self.kept_places.retain(|k, _| on_disk.contains_key(k));
         self.pred_high.clear();
-        self.path_high.clear();
+        self.path_high.retain(|k, _| on_disk.contains_key(k));
         // (The trim) The linked path restarts at the base's heads: each chain's floor comes down below its head there
         // (to 0 for a chain the base doesn't name), so what links above it is taken in again, the head itself included.
         // Its high through the new floor is the base head's stamp, as the re-base's own `pred_high` below; with the
         // head not held, none: the joiner's rule for a head below its base, which main already has (@engine-architect's
         // M1 and condition 3: the pruned high above it no longer counts, and no new judgement is made here).
         for key in self.log.keys() {
+            if let Some(link) = on_disk.get(&key) {
+                // Linked through its floor, and on from there as `repredict` takes it up below.
+                self.pred_head.insert(key, link.floor);
+                self.cut_path_high(&key, link.floor.0);
+                if let Some(high) = self.log.pruned_high(&key) {
+                    self.pred_high.insert(key, high);
+                }
+                if let Some((seq, at)) = link.first {
+                    // So that nothing of it reads as stamped below the base ([`EntrySource::entries_past`]).
+                    self.log.note_pruned(&key, seq, at);
+                }
+                continue;
+            }
             let head = cut.heads.iter().find(|h| h.chain == key.chain && h.author == key.author);
             let at = head.map_or(0, |h| h.seq);
             let held = head.and_then(|h| self.log.get(&key, &h.entry));
@@ -1474,13 +1493,15 @@ impl Node {
         }
         for h in &cut.heads {
             let key = ChainKey { author: h.author, chain: h.chain };
-            if let Some(e) = self.log.get(&key, &h.entry) {
+            if let Some(e) = self.log.get(&key, &h.entry).filter(|_| !on_disk.contains_key(&key)) {
                 self.pred_high.insert(key, e.entry.stamp);
                 self.path_high.entry(key).or_default().insert(h.seq, (h.entry, e.entry.stamp));
             }
         }
         self.started_at = base.frame;
-        self.kept_from = base.frame;
+        if on_disk.is_empty() {
+            self.kept_from = base.frame;
+        }
         self.base = Some(base.frame);
         if let Some(spill) = &self.spill {
             spill.borrow_mut().cover_from(base.frame);
@@ -1497,6 +1518,15 @@ impl Node {
         self.rebases += 1;
         self.changed_from = Some(self.changed_from.map_or(base.frame, |c| c.min(base.frame)));
         self.quiet_present = true;
+        // (M3 A8, own-log) The membership entries those chains keep below their floors: folded where they were, since
+        // linking passes them no more.
+        for (f, v) in known.range(base.frame..) {
+            let below = |e: &&SignedEntry| on_disk.get(&ChainKey::of(e)).is_some_and(|l| e.entry.seq <= l.floor.0);
+            let v: Vec<SignedEntry> = v.iter().filter(below).cloned().collect();
+            if !v.is_empty() {
+                self.fold_frame(*f, &v);
+            }
+        }
         for key in self.log.keys() {
             self.repredict(key);
         }
@@ -5503,6 +5533,14 @@ impl Node {
     /// Entries shed past an author's honest allowance or the disk cap (their places kept as holes; a diagnostic).
     pub fn shed_entries(&self) -> u64 {
         self.shed_entries
+    }
+
+    /// Tests: the log on disk lets go of every whole segment below `below`, as at the free-space floor.
+    #[cfg(test)]
+    pub(crate) fn let_go_for_test(&mut self, below: Frame) {
+        if let Some(s) = &self.spill {
+            s.borrow_mut().let_go(below);
+        }
     }
 
     /// The spill's bytes on disk, and whether it broke (diagnostics; `None` without one).
