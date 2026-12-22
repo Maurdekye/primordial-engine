@@ -50,18 +50,20 @@ fn leaky_lamp(root: &Path) -> PathBuf {
 }
 
 /// One test, since it changes the process's environment and working folder, which other tests would share. It
-/// drives the raw compile, [`build`], on the unpacked folder: [`build_archive`] refuses this script outright for
-/// asking for a variable (the dep-info check, below), and the cleared environment must hold without that check too.
+/// drives the raw compile, [`build`], on the lamp's unpacked folder with this source put in it: [`build_archive`] refuses
+/// the script outright for asking for a variable, and the cleared environment must hold without that check too.
 #[test]
 fn nothing_of_the_engines_environment_or_working_folder_reaches_the_module() {
     let root = scratch("leak");
-    let archive = pack(&leaky_lamp(&root)).unwrap_or_else(|e| panic!("{e}"));
-    let unpacked = root.join("w");
-    assert!(matches!(
-        build_archive(&tc(), &archive, &engine_sdk(), &unpacked, &root.join("t-archive"), true),
-        Err(BuildError::Refused(_))
-    ));
+    let leaky = leaky_lamp(&root);
+    let archive = pack(&leaky).unwrap_or_else(|e| panic!("{e}"));
+    let (unpacked, target) = (root.join("w"), root.join("t-archive"));
+    let refused = build_archive(&tc(), &archive, &engine_sdk(), &unpacked, &target, true);
+    assert!(matches!(refused, Err(BuildError::NotAllowed(_))), "{refused:?}");
+    let clean = pack(&lamp_dir()).unwrap();
+    build_archive(&tc(), &clean, &engine_sdk(), &unpacked, &target, true).unwrap_or_else(|e| panic!("{e}"));
     let crate_dir = unpacked.join("script");
+    std::fs::copy(leaky.join("src/lib.rs"), crate_dir.join("src/lib.rs")).unwrap();
     let build = |tag: &str| {
         build(&tc(), &crate_dir, &engine_sdk(), &root.join(format!("t-{tag}")), true)
             .unwrap_or_else(|e| panic!("{tag}: {e}"))

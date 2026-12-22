@@ -1015,8 +1015,9 @@ fn touch(touched: &[ObjectId], reads: &[ObjectId]) -> Vec<Touch> {
 fn the_touch_is_the_bound_objects_and_every_command_target() {
     big_stack(|| {
         let mut w = World::new(RunSettings::default());
-        // Bound by `count` and `double`: more than one batch.
-        let n = 5000u128;
+        // Bound by `count` and `double`: more than one batch, and with the rest below the 4,096 objects that a world's
+        // scripts may have (4.4), so that `spawn` still makes its own.
+        let n = 4000u128;
         let counters: Vec<ObjectId> =
             (1..=n).map(|k| w.object(k, &[("Counter", counter(0, 1)), ("Doubled", le(&[0], &[8]))])).collect();
         // Not attached to the script: never touched.
@@ -1048,7 +1049,7 @@ fn the_touch_is_the_bound_objects_and_every_command_target() {
         assert!(matches!(post.refused.as_slice(), [(x, Refused::Guarded(g))] if *x == h && *g == h));
         // `reap` binds c1 (born this frame, reaped at frame 3); `trouble` binds t1 and t2.
         assert_eq!(post.touches, touch(&[c1, t1, t2, v, u, h], &[r, h2]));
-        // Bytes per frame at 5,000 bound objects (re-solve step 4's record).
+        // Bytes per frame at 4,000 bound objects (re-solve step 4's record).
         let bytes: usize =
             (pre.touches.iter().chain(&post.touches)).map(|t| 16 * (t.touched.len() + t.reads.len())).sum();
         eprintln!("touch record: {bytes} bytes for frame 1 ({} objects)", n);
