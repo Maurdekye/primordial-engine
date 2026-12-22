@@ -52,7 +52,7 @@ pub fn store_impulses(constraints: &[ContactConstraint], contacts: &mut [Contact
 pub fn flag_hit_events(
     constraints: &[ContactConstraint],
     contacts: &[Contact],
-    hit_event_bit_set: &mut crate::bitset::BitSet,
+    hit_event_bit_set: &mut crate::bitset::StepBits,
     has_hit_events: &mut bool,
     neg_hit_threshold: f32,
 ) {

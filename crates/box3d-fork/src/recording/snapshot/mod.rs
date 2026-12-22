@@ -284,6 +284,7 @@ pub fn deserialize_into_shell(
     for _ in 0..set_count.max(0) {
         world.solver_sets.push(des_solver_set(&mut r));
     }
+    crate::solver_set::order_sleeping_sets(world);
     if !r.ok {
         return false;
     }

@@ -268,6 +268,7 @@ pub fn create_body(world: &mut World, def: &crate::types::BodyDef) -> BodyId {
             debug_assert!(world.solver_sets[set_id as usize].set_index == NULL_INDEX);
         }
         world.solver_sets[set_id as usize].set_index = set_id;
+        crate::solver_set::set_slept_at(world, set_id, 0);
     }
 
     debug_assert!(0 <= set_id && set_id < world.solver_sets.len() as i32);
