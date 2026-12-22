@@ -12533,10 +12533,11 @@ pub(crate) mod tests {
             }
         }
         let b_sim = b_sim.expect("A wrote B's Admit");
-        println!("late only donor: B in at {joined:?} of {} frames; {:?}", 40 * hz, b_sim.stats().diverge);
+        let d = b_sim.diverge_counters().expect("pe-diverge");
+        println!("late only donor: B in at {joined:?} of {} frames; {d:?}", 40 * hz);
         assert_eq!(b_sim.join_failed(), None, "B's join failed");
         assert!(joined.is_some(), "B got in");
-        assert_eq!(b_sim.stats().diverge.source_faults, 0, "the donor was never given up");
+        assert!(d.images_imported >= 1 && d.source_faults == 0, "the donor was never given up: {d:?}");
         assert!(a_sim.agree.present().contains(&b), "A counts B present");
         let pairs = a_sim.agree.pair_states();
         assert!(pairs.iter().all(|p| matches!(p.state, pe_seams::PairState::InStep { .. })), "in step: {pairs:?}");
@@ -12600,7 +12601,7 @@ pub(crate) mod tests {
     fn a_join_outlives_its_only_sender_s_8_s_freeze() {
         let hz = u64::from(RATE.hz());
         let (a_sim, b_sim, froze, joined, _) = join_a_frozen_sender(43, Some(8 * hz), 20 * hz);
-        let d = b_sim.stats().diverge.clone();
+        let d = b_sim.diverge_counters().expect("pe-diverge");
         println!("a frozen sender: froze at {froze}, B in at {joined:?}; {d:?}");
         assert_eq!(b_sim.join_failed(), None, "B's join failed");
         let joined = joined.expect("B got in");
