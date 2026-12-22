@@ -4727,6 +4727,9 @@ impl Sim {
         if let Some(net) = &mut self.net {
             for _ in 0..MAX_IN_PER_TICK {
                 let Some(r) = net.poll() else { break };
+                if let Some(d) = &mut self.diverge {
+                    d.d.heard(r.from, now);
+                }
                 // pe-app's own messages (the join's) ride the Protocol lane under their own tag: the hook takes them
                 // before agreement could count them as a peer's bad bytes.
                 let part = Instant::now();
@@ -5304,6 +5307,11 @@ impl Sim {
         self.beat().enter(stall::sim_phase::DIVERGE);
         let mut take = None;
         if let Some(d) = &mut self.diverge {
+            if let Some(net) = &self.net {
+                for peer in d.d.link_peers() {
+                    d.d.link_progress(peer, &net.link(peer), now);
+                }
+            }
             let pairs = self.agree.pair_states();
             let may_hold = self.hold_waiters.is_none();
             let (out, asked) = d.step(
@@ -11916,6 +11924,135 @@ pub(crate) mod tests {
         }
     }
 
+    /// What the join rows here build their members from: the founders at genesis, and a joiner that takes the world from a
+    /// signed image.
+    struct JoinSet {
+        clock: Arc<dyn FrameClock>,
+        keys: pe_seams::test_util::TestKeys,
+        hub: Hub,
+        line: pe_seams::LineId,
+        /// The founders.
+        members: Vec<MemberKey>,
+        genesis: Cut,
+    }
+
+    impl JoinSet {
+        /// Founder `i`, its hands sweeping, on an 8-ball pit.
+        fn founder(&self, i: usize, hook: Option<Box<dyn NetHook>>) -> Sim {
+            let me = self.keys.key(i);
+            let node = pe_agree::Node::new(
+                crate::genesis::world_node(self.line, self.members.clone(), self.genesis.clone()),
+                Box::new(self.keys.signer(i)),
+                Box::new(self.keys.clone()),
+                HostTime(0),
+            )
+            .with_spill(Box::new(spill_log()));
+            let world = pe_world::preset::ball_pit_with(5, pe_world::BlobStore::default(), pe_seams::Pos::ORIGIN, 8);
+            let inner = crate::world::ball_pit_threaded(world, &self.members, me, RATE, self.clock.clone(), runner())
+                .expect("a replica");
+            Sim::new(
+                Box::new(node),
+                Box::new(counted(inner)),
+                self.clock.clone(),
+                Arc::new(FrameSlot::new()),
+                Budget::new(RATE),
+            )
+            .with_local(me, self.keys.nonce(i, 0), Arc::new(SweepHands::until(HostTime(i64::MAX))))
+            .with_transport(Box::new(Port::new(me, self.hub.clone())), hook)
+            .with_linked(self.members.iter().copied().filter(|k| *k != me).collect())
+            .with_diverge(pe_diverge::Config::default(), None)
+            .expect("pe-diverge")
+        }
+
+        /// Key `i` on a fresh machine (its chain's nonce `restart`), taking the world from a signed image after
+        /// `inviter`'s `Admit` stamped at `stamp`, as net.rs's joiner does after `JoinAdmitted`.
+        fn joiner(&self, i: usize, inviter: MemberKey, restart: u32, stamp: Frame, now: HostTime) -> Sim {
+            let me = self.keys.key(i);
+            let node = pe_agree::Node::awaiting_base(
+                crate::genesis::world_node(self.line, self.members.clone(), self.genesis.clone()),
+                Box::new(self.keys.signer(i)),
+                Box::new(self.keys.clone()),
+                now,
+            )
+            .with_spill(Box::new(spill_log()));
+            let mut world = pe_world::World::new(0, pe_world::BlobStore::default());
+            world.set_rate(RATE);
+            let mut config = crate::genesis::replica_config(&crate::genesis::settings(), RATE, self.clock.clone());
+            config.local = Some(me);
+            let inner = ReplicaImpl::new(
+                crate::fault::FaultWorld::new(pe_replica::PeWorld::new(world, DomainId(0)), None),
+                config,
+            )
+            .expect("the joiner's empty replica")
+            .with_runner(runner());
+            let mut sim = Sim::new(
+                Box::new(node),
+                Box::new(counted(crate::world::threaded(inner))),
+                self.clock.clone(),
+                Arc::new(FrameSlot::new()),
+                Budget::new(RATE),
+            )
+            .with_local(me, self.keys.nonce(i, restart), Arc::new(StillHands([0.0, 1.0, 0.5])))
+            .with_image_verifier(Arc::new(self.keys.clone()))
+            .with_transport(Box::new(Port::new(me, self.hub.clone())), None)
+            .with_linked(self.members.clone())
+            .with_diverge(pe_diverge::Config::default(), None)
+            .expect("the joiner's pe-diverge");
+            sim.join_from_image(inviter, stamp, now).expect("the join starts");
+            sim
+        }
+    }
+
+    /// (The 12-21 two-player test's point 7) A joiner whose only donor's physics image takes 9 s to arrive, behind the
+    /// donor's own hand entries on a busy link, still gets in: the donor's entries keep coming, so it is alive, and
+    /// pe-net loses no reply. Red before: the pull gave the donor up after `t_join_peer` (5 s), and with nobody else to
+    /// ask the join failed ("no source served the image"), as the friend's two VR joins did.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: two ball pits on scripted time (run with --release)")]
+    fn a_join_waits_for_a_live_only_donor_s_late_image() {
+        use pe_seams::test_util::TestKeys;
+        let hz = u64::from(RATE.hz());
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let keys = TestKeys::new(41, 2);
+        let (a, b) = (keys.key(0), keys.key(1));
+        let line = pe_world::preset::m1_line();
+        let genesis = Cut { at: CutRef { line, height: 0, frame: Frame(0) }, heads: Vec::new() };
+        let hub = Hub::default();
+        for (from, to) in [(a, b), (b, a)] {
+            hub.delay.lock().expect("the delays").insert((from, to), 50_000_000);
+        }
+        hub.image_late.lock().expect("the image delays").insert((a, b), 9_000_000_000);
+        let admit = pe_seams::Admit::new(b, crate::genesis::Role::Joiner.perms()).encode().to_vec();
+        let written = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let plan = [(HostTime(5_000_000_000), admit)].into_iter().collect();
+        let hook: Box<dyn NetHook> = Box::new(Planned { plan, written: written.clone() });
+        let set = JoinSet { clock: clock.clone(), keys, hub: hub.clone(), line, members: vec![a], genesis };
+        let mut a_sim = set.founder(0, Some(hook));
+        let mut b_sim: Option<Sim> = None;
+        let mut joined = None;
+        for f in 1..=40 * hz {
+            let now = clock.host_time_of(Frame(f));
+            hub.now.store(now.0, Ordering::SeqCst);
+            a_sim.tick(now).expect("ticked");
+            if let Some(b_sim) = &mut b_sim {
+                let _ = b_sim.tick(now);
+                if joined.is_none() && !b_sim.joining() && b_sim.join_failed().is_none() {
+                    joined = Some(f);
+                }
+            } else if let Some((_, stamp)) = written.lock().expect("the written entries").first().copied() {
+                b_sim = Some(set.joiner(1, a, 0, stamp, now));
+            }
+        }
+        let b_sim = b_sim.expect("A wrote B's Admit");
+        println!("late only donor: B in at {joined:?} of {} frames; {:?}", 40 * hz, b_sim.stats().diverge);
+        assert_eq!(b_sim.join_failed(), None, "B's join failed");
+        assert!(joined.is_some(), "B got in");
+        assert_eq!(b_sim.stats().diverge.source_faults, 0, "the donor was never given up");
+        assert!(a_sim.agree.present().contains(&b), "A counts B present");
+        let pairs = a_sim.agree.pair_states();
+        assert!(pairs.iter().all(|p| matches!(p.state, pe_seams::PairState::InStep { .. })), "in step: {pairs:?}");
+    }
+
     /// (F5 owed row 4, @fable-reviewer) A kick isn't a ban (@coordinator-opus's ruling 2026-12-09, condition 2): B
     /// joins A and C by A's `Admit` and plays; A kicks it (`Remove`, reason Admin); B's own fold ends its membership as
     /// kicked; later A admits the same key again and B, a fresh machine on that key, joins from a signed image and
@@ -11924,7 +12061,6 @@ pub(crate) mod tests {
     #[test]
     #[cfg_attr(debug_assertions, ignore = "release only: three ball pits on scripted time (run with --release)")]
     fn a_kicked_joiner_joins_again_and_plays() {
-        use pe_agree::Node;
         use pe_seams::test_util::TestKeys;
         let hz = u64::from(RATE.hz());
         let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
@@ -11949,68 +12085,9 @@ pub(crate) mod tests {
         let written = Arc::new(std::sync::Mutex::new(Vec::new()));
         let plan = [(s(5), admit.clone()), (s(20), kick), (s(30), admit)].into_iter().collect();
         let mut hook = Some(Box::new(Planned { plan, written: written.clone() }) as Box<dyn NetHook>);
-        let mut founders = Vec::new();
-        for (i, me) in [(0, a), (1, c)] {
-            let node = Node::new(
-                crate::genesis::world_node(line, members.clone(), genesis.clone()),
-                Box::new(keys.signer(i)),
-                Box::new(keys.clone()),
-                HostTime(0),
-            )
-            .with_spill(Box::new(spill_log()));
-            let world = pe_world::preset::ball_pit_with(5, pe_world::BlobStore::default(), pe_seams::Pos::ORIGIN, 8);
-            let inner =
-                crate::world::ball_pit_threaded(world, &members, me, RATE, clock.clone(), runner()).expect("a replica");
-            let sim = Sim::new(
-                Box::new(node),
-                Box::new(counted(inner)),
-                clock.clone(),
-                Arc::new(FrameSlot::new()),
-                Budget::new(RATE),
-            )
-            .with_local(me, keys.nonce(i, 0), Arc::new(SweepHands::until(HostTime(i64::MAX))))
-            .with_transport(Box::new(Port::new(me, hub.clone())), if me == a { hook.take() } else { None })
-            .with_linked(members.iter().copied().filter(|k| *k != me).collect())
-            .with_diverge(pe_diverge::Config::default(), None)
-            .expect("pe-diverge");
-            founders.push(sim);
-        }
-        // B on its key, a fresh machine each time (its chain's nonce `restart`), taking the world from a signed image
-        // after A's `Admit` stamped at `stamp`, as net.rs's joiner does after `JoinAdmitted`.
-        let joiner = |restart: u32, stamp: Frame, now: HostTime| {
-            let node = Node::awaiting_base(
-                crate::genesis::world_node(line, members.clone(), genesis.clone()),
-                Box::new(keys.signer(2)),
-                Box::new(keys.clone()),
-                now,
-            )
-            .with_spill(Box::new(spill_log()));
-            let mut world = pe_world::World::new(0, pe_world::BlobStore::default());
-            world.set_rate(RATE);
-            let mut config = crate::genesis::replica_config(&crate::genesis::settings(), RATE, clock.clone());
-            config.local = Some(b);
-            let inner = ReplicaImpl::new(
-                crate::fault::FaultWorld::new(pe_replica::PeWorld::new(world, DomainId(0)), None),
-                config,
-            )
-            .expect("B's empty replica")
-            .with_runner(runner());
-            let mut sim = Sim::new(
-                Box::new(node),
-                Box::new(counted(crate::world::threaded(inner))),
-                clock.clone(),
-                Arc::new(FrameSlot::new()),
-                Budget::new(RATE),
-            )
-            .with_local(b, keys.nonce(2, restart), Arc::new(StillHands([0.0, 1.0, 0.5])))
-            .with_image_verifier(Arc::new(keys.clone()))
-            .with_transport(Box::new(Port::new(b, hub.clone())), None)
-            .with_linked(members.clone())
-            .with_diverge(pe_diverge::Config::default(), None)
-            .expect("B's pe-diverge");
-            sim.join_from_image(a, stamp, now).expect("B's join starts");
-            sim
-        };
+        let set = JoinSet { clock: clock.clone(), keys: keys.clone(), hub: hub.clone(), line, members, genesis };
+        let mut founders: Vec<Sim> = [0, 1].map(|i| set.founder(i, if i == 0 { hook.take() } else { None })).into();
+        let joiner = |restart: u32, stamp: Frame, now: HostTime| set.joiner(2, a, restart, stamp, now);
         let hands_of = |sim: &Sim, k: MemberKey| {
             sim.published().map_or(0, |v| v.objects.iter().filter(|o| o.hand_of.is_some_and(|(m, _)| m == k)).count())
         };

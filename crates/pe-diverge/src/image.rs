@@ -75,9 +75,9 @@ pub enum ImageEvent {
     /// Joiner side: the accepted offer's import failed: the donor's fault when the root didn't match
     /// (`ImportError::RootMismatch`), a local one otherwise.
     ImportFailed { donor: MemberKey, error: pe_seams::ImportError },
-    /// Joiner side: the accepted offer's parts stopped coming partway: the donor went silent past `t_join_peer`, no
-    /// longer held the root, stayed busy, or sent parts that failed their proofs. The donor's fault, as a root
-    /// mismatch is: ask the next one.
+    /// Joiner side: the accepted offer's parts stopped coming partway: the donor was left as silent (the pull's
+    /// waits), no longer held the root, stayed busy, or sent parts that failed their proofs. The donor's fault, as a
+    /// root mismatch is: ask the next one.
     Lost { donor: MemberKey, why: String },
     /// Joiner side: an import accepted only ahead of the live frame ([`Diverge::accept_ahead`]) was dropped before it
     /// went in: the live frame had reached the image's `frame`. Nobody's fault; nothing was imported.

@@ -389,6 +389,45 @@ fn a_joiner_is_welcomed_and_every_lane_works_both_ways() {
     assert!((15_000_000..60_000_000).contains(&s.srtt_ns) && s.budget_bps > 0, "{s:?}");
 }
 
+/// (The 12-21 test's point 7) A Repair message arrives only whole, so the link's statistics say it is on its way: B's
+/// `repair_in` rises while it comes, A's `repair_out` as it leaves, and A's `repair_owed` holds until B has
+/// acknowledged all of it. Other lanes count in none.
+#[test]
+fn a_repair_message_on_its_way_shows_in_the_link_stats() {
+    let (mut net, a, b) = joined();
+    let (ka, kb) = (net.nodes[a].key, net.nodes[b].key);
+    net.nodes[a].core.send(kb, Lane::Bulk, Bytes::from(vec![4u8; 50_000]));
+    net.run(1_000);
+    let (at_a, at_b) = (net.nodes[a].core.link(kb), net.nodes[b].core.link(ka));
+    assert_eq!((at_a.repair_owed, at_a.repair_out, at_b.repair_in), (0, 0, 0), "Bulk counts in none");
+    net.shaper = Some(Shaper::new(25_000, 8_000));
+    net.nodes[a].core.send(kb, Lane::Repair, Bytes::from(vec![3u8; 100_000]));
+    assert!(net.nodes[a].core.link(kb).repair_owed >= 100_000, "queued");
+    let (mut last, mut rises, mut left, mut leaves) = (0, 0, 0, 0);
+    for _ in 0..40 {
+        net.run(500);
+        let (at_a, at_b) = (net.nodes[a].core.link(kb), net.nodes[b].core.link(ka));
+        if net.nodes[b].got.iter().any(|r| r.lane == Lane::Repair) {
+            break;
+        }
+        assert!(at_a.repair_owed > 0, "still owed while B lacks it: {at_a:?}");
+        assert!(at_b.repair_in >= last, "never back: {at_b:?}");
+        rises += u32::from(at_b.repair_in > last);
+        last = at_b.repair_in;
+        assert!(at_a.repair_out >= left, "never back: {at_a:?}");
+        leaves += u32::from(at_a.repair_out > left);
+        left = at_a.repair_out;
+    }
+    assert!(net.nodes[b].got.iter().any(|r| r.lane == Lane::Repair), "it arrived");
+    assert!(rises >= 3, "it showed while it came: {rises} rises, {last} B");
+    assert!(leaves >= 2, "it showed while it left: {leaves} rises, {left} B");
+    net.run(1_000);
+    let (at_a, at_b) = (net.nodes[a].core.link(kb), net.nodes[b].core.link(ka));
+    assert_eq!(at_a.repair_owed, 0, "acknowledged whole");
+    assert_eq!(at_a.repair_out, at_b.repair_in, "all that left arrived");
+    assert!((100_000..100_020).contains(&at_b.repair_in), "all of it and its framing: {at_b:?}");
+}
+
 /// More stream messages than the peer's stream limit (`N_streams_in`, 64) all arrive, each once: a message whose
 /// stream quinn can't open yet waits for the peer's credit (3.5), it is never dropped (@engine-architect's finding).
 #[test]
