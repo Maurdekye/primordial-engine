@@ -871,7 +871,10 @@ mod tests {
         assert_eq!(scene.avatars.len(), 2);
         let own_fox = scene.avatars.iter().find(|f| near(f.origin, Pos::ORIGIN)).expect("the own fox");
         let rig = FoxRig::of(AvatarAsset::fox()).unwrap();
-        assert_eq!(own_fox.pose.model[rig.head].s, [0.0; 3]);
+        // The skin pass leaves the head out of the own fox's mesh (skin.rs); its pose keeps the head, for the shadow.
+        assert_eq!(scene.avatars.iter().filter(|f| f.own).count(), 1);
+        assert!(own_fox.own);
+        assert!(own_fox.pose.model[rig.head].s.iter().all(|s| (s - 1.0).abs() < 1e-4));
         assert_eq!(a.drivers.len(), 2);
         view.heads.retain(|h| h.own);
         let mut scene = Scene::displayed(&view, &frame);
