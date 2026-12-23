@@ -16,12 +16,13 @@ use pe_render::hands::markers;
 use pe_render::kept::KeptObject;
 use pe_render::pose::WorldPose;
 use pe_render::scene::{DEFAULT_APPEARANCE, DrawItem, LightItem, RenderSettings, Renderer, Scene, StereoTarget};
-use pe_render::testing::TestRenderer;
+use pe_render::testing::{Need, TestRenderer, skip};
 use pe_render::wgpu;
 use pe_seams::{Appearance, Light, LightKind, ObjectId, Offset, Pos, RigPose, RigTransform, Shape};
 
 const SIZE: [u32; 2] = [192, 160];
 
+#[track_caller]
 fn renderer(settings: RenderSettings) -> Option<TestRenderer> {
     let choice = if std::env::var("PE_RENDER_TEST_HARDWARE").as_deref() == Ok("1") {
         AdapterChoice::Any
@@ -246,7 +247,7 @@ fn multiview_draws_what_two_passes_draw() {
     let multiview = {
         let Some(mut one) = renderer(RenderSettings::default()) else { return };
         if !one.multiview_available(one.settings().msaa) {
-            eprintln!("SKIPPED: the software adapter has no multiview (with MSAA)");
+            skip(Need::Multiview, "the software adapter has no multiview (with MSAA)");
             return;
         }
         let a = texture(&one, wgpu::TextureFormat::Rgba8UnormSrgb, 2);
@@ -308,7 +309,7 @@ fn multiview_draws_a_far_heap_as_two_passes_do() {
     };
     let Some(mut one) = renderer(RenderSettings::default()) else { return };
     if !one.multiview_available(one.settings().msaa) {
-        eprintln!("SKIPPED: the software adapter has no multiview (with MSAA)");
+        skip(Need::Multiview, "the software adapter has no multiview (with MSAA)");
         return;
     }
     let multiview = draw(&mut one);

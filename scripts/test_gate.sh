@@ -159,6 +159,10 @@ plant_ws() {  # folder: a workspace there with one crate, c, that compiles C
 new_case; plant_ws lab/newws; commit -m "new workspace"
 expect new-workspace-native fail "lab/newws \[x86_64-pc-windows-msvc\]: c 0.0.1: compiles-native \(own crate\)"
 
+# 10b. Two lock files that no longer match their manifests: a refusal, not an error, that names both.
+new_case; for d in models/cuts models/merge; do sed -i 's/^version = ".*"$/version = "9.9.9"/' "$R/$d/Cargo.toml"; done; commit -m "two manifests, without their lock files"
+expect stale-locks fail "native audit FAIL" "FAIL: models/cuts: its Cargo.lock doesn't match" "FAIL: models/merge: its Cargo.lock doesn't match" "^gate: FAIL"
+
 # 11. A publication term in the tree, and one only in the history of the new commits.
 new_case; echo "see $term" >> "$R/README.md"; commit -m "term in the tree"
 expect term-in-tree fail "publication check of the tree: FAIL"

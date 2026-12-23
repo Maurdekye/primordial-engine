@@ -57,6 +57,7 @@ impl MeshSource for Vase {
     }
 }
 
+#[track_caller]
 fn renderer() -> Option<TestRenderer> {
     let mut r = TestRenderer::new(AdapterChoice::SoftwareOnly, RenderSettings::default())?;
     r.set_mesh_source(Arc::new(Vase::new()));

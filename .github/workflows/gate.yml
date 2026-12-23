@@ -108,6 +108,13 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: ./scripts/ci_crash_watch.ps1 start -Out tier2-windows-x64 -Dumps windows-dumps
+      # If the install fails, the renderer tests skip themselves as they do on macOS, and the summary names them: an
+      # outage of Ubuntu's archive must not turn main red.
+      - name: The software renderer the renderer tests draw on
+        if: runner.os != 'macOS'
+        continue-on-error: true
+        timeout-minutes: 15
+        run: bash scripts/ci_render_driver.sh
       - name: Tests and clippy, then the digests (scripts/tier2.sh)
         env:
           PE_TIER2_PLATFORM: ${{ matrix.name }}

@@ -470,7 +470,9 @@ impl GpuTimer {
         let set = d.create_query_set(&wgpu::QuerySetDescriptor {
             label: Some("frame timestamps"),
             ty: wgpu::QueryType::Timestamp,
-            count: 2 * TIMER_RING as u32,
+            // One spare: after a pass for both eyes Mesa's software driver (lavapipe, 26.2.4) writes the pass's end
+            // twice, the second time into the query after it, and crashed on the last slot's.
+            count: 2 * TIMER_RING as u32 + 1,
         });
         let size = wgpu::QUERY_RESOLVE_BUFFER_ALIGNMENT * TIMER_RING as u64;
         let resolve = d.create_buffer(&wgpu::BufferDescriptor {
@@ -2752,6 +2754,7 @@ fn shade_by_iterator(world: vec3<f32>, normal: vec3<f32>, eye: vec3<f32>, base: 
         Camera::placed(pose, Fov::symmetric(1.2, 16.0 / 9.0), DepthRange::DESKTOP)
     }
 
+    #[track_caller]
     fn software_renderer() -> Option<crate::testing::TestRenderer> {
         crate::testing::TestRenderer::new(crate::gpu::AdapterChoice::SoftwareOnly, RenderSettings::default())
     }
