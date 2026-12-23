@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index 2d83812a385a0a07587a8dee5958d402a83c1548..e7eea11da51c5ef66b40395c69e99713a01c950b 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -14595,7 +14595,7 @@ pub(crate) mod tests {
+                 late = Some(f);
+                 // To everybody: after 0.12 s without them X asks another to pass them on, and has them in time through D.
+                 let key = sim.local_member().expect("a member");
+-                for to in ids.iter().filter(|to| **to != key) {
++                for to in ids.iter().filter(|to| **to == x) {
+                     hub.hold.lock().expect("the holds").insert((key, *to), (now.0, now.0 + s(4)));
+                 }
+                 reruns = hub.seen.lock().expect("the counts")[&x].lock().expect("the counts").reruns.started;

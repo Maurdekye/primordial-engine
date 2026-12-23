@@ -1028,6 +1028,7 @@ impl Net {
                     Self::ask_next(p, now);
                 }
                 ImageEvent::Imported { .. } => p.pulling = None,
+                ImageEvent::JoinerWaits { .. } => {}
             }
             p.images.push(ev);
         }

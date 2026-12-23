@@ -962,7 +962,7 @@ impl SessionsPage {
         };
 
         if let Some(m) = &self.message {
-            lines.push(m.clone());
+            lines.extend(wrapped(&crate::player_name::dress(m), LINE_CHARS));
         }
         let find = ListSpec {
             paged: false,
@@ -1085,7 +1085,8 @@ impl SessionsPage {
                     return Some(Action::Disconnect(c.id));
                 }
                 self.confirm = Some((id, now_unix + 10));
-                self.message = Some(format!("Press again to disconnect: you leave {}", c.label));
+                let cut = crate::unlinked::warning(&c.unlinked).map(|w| format!(". {w}")).unwrap_or_default();
+                self.message = Some(format!("Press again to disconnect: you leave {}{cut}", c.label));
                 None
             }
             i if (FAV_JOIN..FAV_JOIN + SLOTS).contains(&i) => {
@@ -1860,6 +1861,7 @@ mod tests {
             joining: false,
             entering: false,
             behind_s,
+            unlinked: Vec::new(),
             port: None,
             line: None,
         };
@@ -1892,6 +1894,7 @@ mod tests {
             joining: false,
             entering: false,
             behind_s: None,
+            unlinked: Vec::new(),
             port: None,
             line: None,
         };
@@ -1923,6 +1926,7 @@ mod tests {
             joining: false,
             entering: false,
             behind_s: None,
+            unlinked: Vec::new(),
             port: None,
             line: Some(pe_seams::LineId(pe_seams::Hash([line; 32]))),
         }
@@ -2265,5 +2269,23 @@ mod tests {
         );
         p.paste("10.0.0.9");
         assert_eq!(p.press(BROWSE_TYPED, 1_000), Some(Action::Browse(at("10.0.0.9:24642"), None, "10.0.0.9".into())));
+    }
+
+    /// Disconnect names who may lose touch in the domain it leaves.
+    #[test]
+    fn disconnect_names_who_may_lose_touch() {
+        let (l, c) = (Listing::default(), MemberKey([9; 32]));
+        for who in [vec![], vec![c]] {
+            let away = crate::session::Connected { unlinked: who.clone(), ..connected(7, "Water Court", true, 7) };
+            let mut p = SessionsPage::default();
+            let s = p.spec(&Ctx { connected: vec![away], ..ctx(&l) });
+            let buttons = s.sections.iter().flat_map(|x| &x.rows).flat_map(|r| &r.buttons);
+            let id = buttons.into_iter().find(|b| b.label == "Disconnect").expect("its button").id;
+            assert_eq!(p.press(id, 1_000), None);
+            let said = p.message.clone().expect("what the second press does");
+            let named = crate::unlinked::warning(&[c]).is_some_and(|w| said.ends_with(&w));
+            assert_eq!(named, !who.is_empty(), "{said}");
+            assert_eq!(p.press(id, 1_001), Some(Action::Disconnect(7)));
+        }
     }
 }

@@ -84,8 +84,8 @@ use pe_seams::{
     Activation, ActivationKey, Advance, ChainHead, ChainId, Cut, CutImport, CutRef, DomainId, Effect, EffectCause,
     EffectKey, EffectKind, EntryRef, EntrySource, Frame, FrameClock, FrameView, Hash, Health, Hit, HoldAt, HostTime,
     ImportError, Lacking, MadeState, MemberKey, ObjectId, Offset, Outcome, PhysicsImage, Pos, Replica, RigTransform,
-    RootError, RunnerIdentity, SigPoint, SignedEntry, SimRate, Stage, StateMakings, StepRecord, Tree, ViewCounters,
-    ViewFlags, ViewObject, ViewObjects, frames_ceil, set_digest,
+    RootError, RunnerIdentity, SigPoint, SignedEntry, SimRate, Stage, StartOverRefused, StateMakings, StepRecord, Tree,
+    ViewCounters, ViewFlags, ViewObject, ViewObjects, frames_ceil, set_digest,
 };
 
 use crate::bodies;
@@ -6993,6 +6993,106 @@ impl<W: WorldModel> ReplicaImpl<W> {
         Ok(root)
     }
 
+    /// ([`Replica::start_over`]) The live state becomes the start of a new history, as an import's does
+    /// ([`Self::start_from_import`]), with heads that name what it lacks as in it. Raising the heads alone wouldn't do: the
+    /// states before were stepped without those actions, and a re-run from one of them would step some of them after all, or
+    /// find no state with the set it needs. So none from before is left to re-run from.
+    ///
+    /// The state is the newest key's no late pose's preview wrote. Its root, transfer and image go over the whole world,
+    /// once, as a swap's do.
+    pub fn start_over(&mut self, source: &dyn EntrySource) -> Result<pe_seams::StartedOver, StartOverRefused> {
+        let later = |why| StartOverRefused { why, later: true };
+        let never = |why| StartOverRefused { why, later: false };
+        // `import_at`, not `imported`: that one is cleared once the floor has passed the import, seconds after it.
+        if self.import_at.is_none() {
+            return Err(never("this world has had its whole history since the domain began"));
+        }
+        match self.lacking() {
+            None => return Err(never("this world lacks nothing")),
+            Some(_) if self.module_holds().1.is_some() => return Err(never("a script's code is missing")),
+            Some(_) => {}
+        }
+        if self.rerun.is_some()
+            || self.history.is_some()
+            || self.import_run.is_some()
+            || self.deferred.is_some()
+            || self.pending_late_low().is_some()
+        {
+            return Err(later("a re-run is under way"));
+        }
+        if self.world.predicted_from().is_some() {
+            return Err(later("this player's own code isn't settled yet"));
+        }
+        let floor = self.rollback_floor();
+        let newest = self.ring.newest_at_or_before(self.frame).take_while(|(k, _)| *k >= floor);
+        let Some((c, key)) = newest.into_iter().find(|(k, key)| !key.set && !self.replaced_at(*k)) else {
+            return Err(later("no state of its own to start from yet"));
+        };
+        let Some(mut heads) = self.absolute_heads(&key.vector) else {
+            return Err(never("its actions can't be named"));
+        };
+        // The actions it lacks below `c`, by chain: the last one is the chain's new head. From `c` up they are stepped.
+        let read =
+            |h: &ChainHead| pe_seams::ChainRead { chain: h.chain, author: h.author, after: h.seq, holes: Vec::new() };
+        let reads: Vec<pe_seams::ChainRead> = heads.iter().map(read).collect();
+        let past = source.entries_past_from(&reads, c).ok_or(never("its actions can't be named"))?;
+        let mut last: BTreeMap<(ChainId, MemberKey), (u64, Frame)> = BTreeMap::new();
+        for (author, chain, seq, stamp) in past {
+            // Below the floor nothing brings it in: no re-run is due, and one reported together with an action from below my
+            // import isn't in `lacked`, as a report names the lowest alone.
+            if stamp >= floor {
+                // An ordinary late action: the next advance steps it, or a re-run brings it in.
+                return Err(later("a late action still has to go in"));
+            }
+            let top = last.entry((chain, author)).or_insert((seq, stamp));
+            *top = (*top).max((seq, stamp));
+        }
+        let mut without = Vec::new();
+        for ((chain, author), (seq, stamp)) in last {
+            // By its place in the chain, not by what is at its frame: most of what a world lacks is from before its own start,
+            // and no source keeps the frames there.
+            let id = match source.path_id(&chain, &author, seq) {
+                pe_seams::PathAt::Entry(id) => Some(id),
+                pe_seams::PathAt::Unknown => entries_kept(source, stamp, &self.spill_reads)
+                    .and_then(|es| Some(es.iter().find(|e| e.entry.chain == chain && e.entry.seq == seq)?.id())),
+                _ => None,
+            };
+            let entry = id.ok_or(never("the last action it lacks can't be named any more"))?;
+            let head = ChainHead { chain, author, seq, entry };
+            let had = match heads.iter_mut().find(|h| h.chain == chain) {
+                Some(h) => std::mem::replace(h, head).seq,
+                None => {
+                    heads.push(head);
+                    0
+                }
+            };
+            without.push((had, head));
+        }
+        heads.sort_by_key(|h| h.chain);
+        self.cancel_hold();
+        if self.roll_back(c) != Some(c) {
+            return Err(never("its state couldn't be restored"));
+        }
+        let root = self.take_root_at(c).ok_or(never("its physics can't be read"))?;
+        let saved = (self.physics.save_transfer(), self.physics.save_image(), self.physics.physics_hash());
+        let (Ok(transfer), Ok(image), Ok(global)) = saved else {
+            return Err(never("its physics can't be read"));
+        };
+        let image = whole_key(image, &self.physics);
+        let transfer = Bytes::from(transfer.to_bytes());
+        let held = Held::new(c, self.world.save(), Vector::based_on(root), transfer, Hash(global), self.epoch + 1);
+        let cut =
+            Cut { at: CutRef { line: pe_seams::LineId::origin(), height: u64::MAX, frame: c }, heads: heads.clone() };
+        // What was played and shown until now was this history's: none of it is taken back.
+        let (played, acts) = (self.retract.len(), self.acts_retract.len());
+        self.start_from_import(&cut, root, image, held, source);
+        self.retract.truncate(played);
+        self.acts_retract.truncate(acts);
+        self.told_members = None;
+        debug_assert!(self.lacking().is_none(), "nothing is lacked any more");
+        Ok(pe_seams::StartedOver { frame: c, root, heads, without })
+    }
+
     /// The live world and physics are the import's at `cut`, whose root is `root`: a new history starts there. `held` is
     /// that state for who asks for it, in the epoch that starts here.
     fn start_from_import(
@@ -12301,6 +12401,10 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         self.import_ready(frame, root, source)
     }
 
+    fn start_over(&mut self, source: &dyn EntrySource) -> Result<pe_seams::StartedOver, StartOverRefused> {
+        ReplicaImpl::start_over(self, source)
+    }
+
     fn rerun_from_signed(
         &mut self,
         frame: Frame,
@@ -12480,6 +12584,26 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
             restarts: u32::try_from(restarts).unwrap_or(u32::MAX),
             lost: self.rerun_lost.is_some(),
         })
+    }
+
+    fn world_has(&self) -> Option<Vec<pe_seams::agree::ChainRun>> {
+        let mut runs: Vec<_> = match self.vector.base() {
+            None => Vec::new(),
+            Some(r) if self.import_root == Some(r) => {
+                self.import_chain_heads.iter().map(|h| (h.chain, 1, h.seq)).collect()
+            }
+            Some(_) => return None,
+        };
+        for (chain, m) in self.vector.chains() {
+            let mut from = m.first;
+            for (a, b) in self.vector.gaps(chain) {
+                runs.push((*chain, from, a - 1));
+                from = b + 1;
+            }
+            runs.push((*chain, from, m.seq));
+        }
+        runs.sort_unstable();
+        Some(runs)
     }
 
     /// The modules its world names (S2 v1.18), from the world model.
@@ -15108,6 +15232,24 @@ mod exact_tests {
         assert!(!live.exact(&other, &source), "stepped on another 3, pruned since");
         source.blind = true;
         assert!(!live.exact(&whole, &source), "a source that can't tell vouches for nothing");
+    }
+
+    /// What a world is made of: what its first world came with, a chain nobody has added to since included, and each run of
+    /// what it stepped, to the last. Red with only what it stepped.
+    #[test]
+    fn a_world_has_what_it_began_with_and_what_it_stepped() {
+        let mut live = replica();
+        let (root, author) = (Hash([9; 32]), MemberKey([1; 32]));
+        let head = |n, seq| ChainHead { chain: chain(n), author, seq, entry: id(n, seq) };
+        live.import_root = Some(root);
+        live.import_chain_heads = vec![head(1, 3), head(2, 7)];
+        live.vector = Vector::based_on(root);
+        live.vector.fold_frame(Frame(20), vec![step(1, 5), step(3, 1)]);
+        live.vector.fold_frame(Frame(21), vec![step(1, 6), step(1, 9)]);
+        let runs = [(1, 1, 3), (1, 5, 6), (1, 9, 9), (2, 1, 7), (3, 1, 1)].map(|(n, a, b)| (chain(n), a, b));
+        assert_eq!(Replica::world_has(&live), Some(runs.to_vec()));
+        live.import_root = Some(Hash([8; 32]));
+        assert_eq!(Replica::world_has(&live), None, "on another base it can't tell");
     }
 
     /// A fork's choice that leaves the import's own head is noted as it is reported, like one that leaves an entry the
