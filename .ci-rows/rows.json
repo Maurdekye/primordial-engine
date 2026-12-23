@@ -1,0 +1,204 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "f0f107b93a8d8d67a226f5196bda02bda86829ca",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "node_tests::older",
+    "--nocapture"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "d0e9d67c377684c388fea6166d3de381812cacd8",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "node_tests::older::nobody_goes_back_to_an_older_world_with_a_piece_missing",
+    "--exact"
+   ],
+   "fails": [
+    "node_tests::older::nobody_goes_back_to_an_older_world_with_a_piece_missing"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "8a428e3fa75edeb6d880a69f356c62db06c30bd4",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "node_tests::older::what_lies_in_between_is_checked_as_it_comes",
+    "--exact"
+   ],
+   "fails": [
+    "node_tests::older::what_lies_in_between_is_checked_as_it_comes"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "7b46921a04c1f8c29d5317d5c89c72fc91c83791",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "node_tests::older::who_only_ever_sends_an_old_entry_does_not_stop_the_fetch",
+    "--exact"
+   ],
+   "fails": [
+    "node_tests::older::who_only_ever_sends_an_old_entry_does_not_stop_the_fetch"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "7b46921a04c1f8c29d5317d5c89c72fc91c83791",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "node_tests::older::who_holds_only_a_later_piece_does_not_stop_the_fetch",
+    "--exact"
+   ],
+   "fails": [
+    "node_tests::older::who_holds_only_a_later_piece_does_not_stop_the_fetch"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "2f54565544df13cf97b6727e7ff7ddad93cd10f5",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "node_tests::older::an_answer_counts_though_the_next_one_has_been_asked_meanwhile",
+    "--exact"
+   ],
+   "fails": [
+    "node_tests::older::an_answer_counts_though_the_next_one_has_been_asked_meanwhile"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 6",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "41bd0dff138fee63196334d3c5844f462f5146b1",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "node_tests::older::a_back_stamped_entry_in_between_can_be_passed_on",
+    "--exact"
+   ],
+   "fails": [
+    "node_tests::older::a_back_stamped_entry_in_between_can_be_passed_on"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "red 7",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "03e9b46fb7e000e0205711dfca9e5aab799282a7",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "node_tests::older::an_older_world_that_lacks_more_than_its_time_explains_is_refused",
+    "--exact"
+   ],
+   "fails": [
+    "node_tests::older::an_older_world_that_lacks_more_than_its_time_explains_is_refused"
+   ],
+   "patch": "t7.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "f0f107b93a8d8d67a226f5196bda02bda86829ca",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "-p",
+    "pe-log",
+    "-p",
+    "pe-seams",
+    "--release",
+    "--locked"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "f0f107b93a8d8d67a226f5196bda02bda86829ca",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "history"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
