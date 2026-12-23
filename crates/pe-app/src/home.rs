@@ -42,6 +42,7 @@ use pe_world::preset::courtyard::{COURT_FLOOR_Y, V0_2_0_TOP, court_y, courtyard,
 use pe_world::preset::home::has_ground;
 
 mod growing;
+mod list;
 
 /// The settings key saying the home has been given the courtyard (v0.2.0), once.
 pub(crate) const COURTYARD_KEY: &str = "courtyard";
@@ -323,11 +324,17 @@ pub struct Store {
     memory: Option<std::sync::Arc<growing::Memory>>,
 }
 
-/// The saved home as [`Store::current`] reads it.
-pub struct Here {
-    pub content: Content,
-    /// Each item's number in the growing file; none for a home that isn't in one, or in a store that remembers nothing.
-    numbers: Vec<u64>,
+/// The saved home as [`Store::current`] finds it.
+pub enum Here {
+    /// This store remembers its file and lists it: a write adds only what it changes.
+    Listed,
+    /// Read whole, and saved whole ([`Store::save`]): its file is in the old form, or this store remembers nothing.
+    Read(Content),
+}
+
+/// The home's file was replaced under its lock, which no version of the game does.
+fn replaced() -> io::Error {
+    io::Error::other("its file was replaced just now; try again")
 }
 
 /// Which state of the saved home was read ([`Store::mark`]).
@@ -335,8 +342,9 @@ pub struct Here {
 pub enum Mark {
     /// The file's modification time.
     Time(SystemTime),
-    /// The growing file and how many pieces it had: every save adds some, so the same ones are the same home.
-    Pieces(pe_world::savelog::At),
+    /// The growing file's last piece, by its hash: every save adds one, and another file has another even where its name
+    /// and its count are the same (an older copy put back that went on elsewhere).
+    Pieces(pe_world::savelog::Tail),
 }
 
 impl Store {
@@ -388,52 +396,77 @@ impl Store {
         Ok(l)
     }
 
-    /// The home's content for a write from elsewhere, under the home's lock: as [`Store::load`] opens it, or, in a store
-    /// that remembers a home it has loaded, that one with what was added since.
+    /// The home for a write from elsewhere, under the home's lock: as [`Store::load`] opens it, or, in a store that
+    /// remembers a home it has loaded, that one with what was added since.
     pub fn current(&self) -> io::Result<Here> {
         if self.memory.as_ref().is_some_and(|m| m.settled.load(std::sync::atomic::Ordering::Acquire))
-            && let Some(here) = self.numbered()?
+            && self.listed()?
         {
-            return Ok(here);
+            return Ok(Here::Listed);
         }
         let content = self.load()?.content;
-        // The same home with its numbers, unless its file is still in the old form or this store remembers nothing.
-        Ok(self.numbered()?.unwrap_or(Here { content, numbers: Vec::new() }))
+        Ok(if self.listed()? { Here::Listed } else { Here::Read(content) })
     }
 
-    fn numbered(&self) -> io::Result<Option<Here>> {
-        self.followed(|r| {
-            let (content, numbers) = r.state.content();
-            Here { content, numbers }
-        })
+    /// Whether this store remembers the home as its file is now, so that its list ([`Store::icons`]) is that file's.
+    pub fn listed(&self) -> io::Result<bool> {
+        Ok(self.followed(|_| ())?.is_some())
     }
 
-    /// Adds `piece`'s objects to the saved home `here`, just read ([`Store::current`]) under the home's lock. Writes only
-    /// them, except into a file in the old form, which is written anew.
-    pub fn add(&self, mut here: Here, piece: &Content) -> io::Result<()> {
+    /// The map's icons of the home as this store last knew it. Waits for no disk.
+    pub fn icons(&self) -> Vec<crate::mydomain::MapItem> {
+        let icons = |m: &growing::Memory| m.icons.lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
+        self.memory.as_deref().map_or_else(Vec::new, icons)
+    }
+
+    /// What `f` makes of the remembered home and its list, as its file is now; `None` when it isn't [`Store::listed`].
+    fn with_list<T>(&self, f: impl FnOnce(&mut list::List, &pe_world::savelog::State) -> T) -> io::Result<Option<T>> {
+        let Some(m) = &self.memory else { return Ok(None) };
+        self.followed(|r| f(&mut m.list.lock().unwrap_or_else(|e| e.into_inner()), &r.state))
+    }
+
+    /// Where `piece` goes in a [`Here::Listed`] home: what `mydomain::spot::find` gives for the whole of it, from what is
+    /// near the places it tries.
+    pub fn place(&self, piece: &Content, wanted: Option<[f64; 2]>) -> io::Result<[f64; 3]> {
+        let (at, looked) = self.with_list(|l, s| l.place(s, piece, wanted))?.ok_or_else(replaced)?;
+        if let Some(m) = &self.memory {
+            m.looked(looked);
+        }
+        Ok(at)
+    }
+
+    /// The number of the object in a [`Here::Listed`] home that `picked` is, if it is still as the map showed it. By the
+    /// file's own entry; the list only says where to look when the pick is from before the home had numbers.
+    pub fn find(&self, picked: &crate::mydomain::Picked) -> io::Result<Option<u64>> {
+        use crate::mydomain::{Key, item_of};
+        let found = self.with_list(|l, s| {
+            let n = match picked.item.key {
+                Key::Kept(n) => Some(n),
+                _ => l.find(|i| picked.is(i)),
+            }?;
+            picked.is(&item_of(Key::Kept(n), s.top_view(n)?)).then_some(n)
+        })?;
+        Ok(found.flatten())
+    }
+
+    /// Object `n` of a [`Here::Listed`] home with everything under it.
+    pub fn part(&self, n: u64) -> io::Result<Content> {
+        self.with_list(|l, s| l.subtree(s, n))?.ok_or_else(replaced)
+    }
+
+    /// Adds `piece`'s objects to a [`Here::Listed`] home, under its lock, and writes only them.
+    pub fn add(&self, piece: &Content) -> io::Result<()> {
         let add = |s: &pe_world::savelog::State| {
             let c = s.add(piece);
             Some((c.change, c.next))
         };
-        if self.direct(add)?.is_none() {
-            here.content.append(piece);
-            self.save(&here.content)?;
-        }
-        Ok(())
+        self.direct(add)?.ok_or_else(replaced)
     }
 
-    /// Moves top-level item `top` of the saved home `here` to `at` ([`Content::move_top`]) and writes only it, as
-    /// [`Store::add`] does. Whether it is one that can be moved.
-    pub fn move_top(&self, mut here: Here, top: u32, at: [f64; 2]) -> io::Result<bool> {
-        if !here.content.move_top(top, at[0], at[1]) {
-            return Ok(false);
-        }
-        let n = here.numbers.get(top as usize).copied();
-        let moved = |s: &pe_world::savelog::State| Some((s.move_top(n?, at[0], at[1])?, s.next));
-        if self.direct(moved)?.is_none() {
-            self.save(&here.content)?;
-        }
-        Ok(true)
+    /// Moves top-level object `n` of a [`Here::Listed`] home, under its lock, to `at` ([`Content::move_top`]) and writes
+    /// only it. Whether it is one that can be moved.
+    pub fn move_top(&self, n: u64, at: [f64; 2]) -> io::Result<bool> {
+        Ok(self.direct(|s| Some((s.move_top(n, at[0], at[1])?, s.next)))?.is_some())
     }
 
     /// The same home as [`Store::load`] opens, with nothing written: for a session while another instance holds the lock.
@@ -649,7 +682,7 @@ impl Store {
     /// `.1` to `.5`, then the one the last home session opened from (`.opened`).
     fn newest(&self, file: &str) -> io::Result<Newest> {
         if file == CONTENT
-            && let Some(c) = self.followed(|r| r.state.content().0)?
+            && let Some(c) = self.followed(|r| self.whole(r))?
         {
             return Ok(Newest::Itself(c));
         }
@@ -725,7 +758,7 @@ impl Store {
         let now = now();
         let mtime = mtime.filter(|&m| now.duration_since(m).unwrap_or_else(|e| e.duration()) >= TICK);
         // Both of one moment. The steps `open` takes on such a home change none that this version has written.
-        if let Some((at, c)) = self.followed(|r| (r.at, r.state.content().0))? {
+        if let Some((at, c)) = self.followed(|r| (r.tail, self.whole(r)))? {
             return Ok((Some(Mark::Pieces(at)), c));
         }
         let mut c = match self.pick()? {
@@ -736,7 +769,7 @@ impl Store {
             Pick::New | Pick::Over(_) => Content::default(),
         };
         c.strip_settings(); // as `load` does, so an object taken out from the map isn't refused for them
-        if let Some((at, c)) = self.followed(|r| (r.at, r.state.content().0))? {
+        if let Some((at, c)) = self.followed(|r| (r.tail, self.whole(r)))? {
             return Ok((Some(Mark::Pieces(at)), c));
         }
         Ok((mtime.map(Mark::Time), c))
@@ -744,7 +777,7 @@ impl Store {
 
     /// Which state of the home its file has now, without reading what is known of it.
     pub fn mark(&self) -> Option<Mark> {
-        match self.followed(|r| r.at) {
+        match self.followed(|r| r.tail) {
             Ok(Some(at)) => Some(Mark::Pieces(at)),
             _ => self.modified().map(Mark::Time),
         }
@@ -762,10 +795,29 @@ impl Store {
         self.memory.as_ref().map_or(0, |m| m.bytes.load(std::sync::atomic::Ordering::Relaxed))
     }
 
-    /// How many of the home's objects its writes compared with what they were to save (tests).
+    /// How many of the home's objects this store has gone over, each time counted (tests).
     #[cfg(test)]
-    pub(crate) fn compared(&self) -> u64 {
-        self.memory.as_ref().map_or(0, |m| m.compared.load(std::sync::atomic::Ordering::Relaxed))
+    pub(crate) fn looked_at(&self) -> u64 {
+        self.memory.as_ref().map_or(0, |m| m.looked_at.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// Whether the kept list is the one built from the whole home (tests).
+    #[cfg(test)]
+    pub(crate) fn list_is_right(&self) -> bool {
+        let both = self.with_list(|kept, s| (kept.ground(s), kept.clone())).unwrap().expect("a remembered home");
+        let new = self.followed(|r| {
+            let mut new = list::List::of(r);
+            (new.ground(&r.state), new)
+        });
+        both == new.unwrap().expect("a remembered home")
+    }
+
+    /// The whole home as content, counted.
+    fn whole(&self, r: &pe_world::savelog::Read) -> Content {
+        if let Some(m) = &self.memory {
+            m.looked(r.state.objects.len());
+        }
+        r.state.content().0
     }
 
     /// The current file's modification time, if there is one: `home.bin`'s, or before there is one, the older version's.
@@ -1777,6 +1829,93 @@ mod tests {
         eprintln!("{rounds} kills, {inside} of them during a save, {cut} of those left part of one in the file");
         let _ = fs::remove_dir_all(dir);
         inside
+    }
+
+    /// (@design-reviewer, M1) An older copy put back, whose next base has the name and the count of the one it replaced:
+    /// the list and the page's mark are the new file's, not those of the home before. Red without `at = None` in `followed`.
+    #[test]
+    fn another_file_with_the_same_name_and_count_gets_a_list_of_its_own() {
+        let dir = temp("same-name");
+        let other = given(dir.clone());
+        let store = other.clone().remembering();
+        let mut c = pe_world::preset::home::starter();
+        let base = |c: &Content| {
+            let p = other.put(c, true).unwrap();
+            other.new_base(p.log.at.next_file(), &p.state.base(), p.state.next, true).unwrap().at
+        };
+        let first = base(&c);
+        assert!(matches!(store.current().unwrap(), Here::Listed));
+        let (icons, mark) = (store.icons(), store.mark());
+        fs::copy(dir.join(format!("{CONTENT}.1")), dir.join(CONTENT)).unwrap();
+        assert!(c.move_top(0, 50.0, 0.0));
+        assert_eq!(base(&c), first, "the same name and count");
+        assert!(matches!(store.current().unwrap(), Here::Listed));
+        assert!(store.list_is_right());
+        assert!(store.icons() != icons && store.icons().iter().any(|i| i.at == [50.0, 0.0]));
+        assert_ne!(store.mark(), mark);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// (@design-reviewer, M2) A name and a mesh whose bytes come one save after the object, from another instance, and a
+    /// name that comes with an object of its own: the list has them then. Red without `arrived` in `relist`.
+    #[test]
+    fn bytes_that_come_after_their_object_reach_the_list() {
+        use pe_world::components::{Appearance, Body, Shape, shape_kind};
+        use pe_world::savelog;
+        let dir = temp("late-bytes");
+        let store = given(dir.clone()).remembering();
+        store.save(&pe_world::test_util::big_home(3, 0, 0)).unwrap();
+        let other = store.clone().remembering();
+        assert!(matches!(store.current().unwrap(), Here::Listed) && matches!(other.current().unwrap(), Here::Listed));
+        let row = |c: pe_sim::ComponentId, bytes: &[u8]| pe_world::edit::Row {
+            component: c,
+            instance: 0,
+            bytes: bytes.to_vec(),
+        };
+        let piece = |name: &str| {
+            use pe_sim::Component;
+            let mut b = pe_world::content::Builder::default();
+            let mesh = b.blob(pe_world::preset::courtyard::MESHES[0].1[0].blob);
+            let shape = Shape { kind: shape_kind::MESH, mesh, ..Shape::default() };
+            let rows = [
+                row(pe_sim::ComponentId::TRANSFORM, bytemuck::bytes_of(&pe_sim::Transform::local([9.0, 0.0, 9.0]))),
+                row(Shape::ID, bytemuck::bytes_of(&shape)),
+                row(Body::ID, bytemuck::bytes_of(&Body::STATIC_DEFAULT)),
+                row(Appearance::ID, bytemuck::bytes_of(&Appearance::default())),
+            ];
+            b.top(&rows, name);
+            b.finish()
+        };
+        let named = |s: &Store| s.icons().iter().filter(|i| i.name == "Late").count();
+        let late = piece("Late");
+        // The object without its bytes, then the bytes alone.
+        let mut bytes = Vec::new();
+        let without = |s: &savelog::State| {
+            let mut c = s.add(&late);
+            bytes = std::mem::take(&mut c.change.blobs);
+            Some((c.change, c.next))
+        };
+        other.direct(without).unwrap().unwrap();
+        assert!(matches!(store.current().unwrap(), Here::Listed) && store.list_is_right());
+        assert_eq!((bytes.len(), named(&store)), (2, 0));
+        other.direct(|s| Some((savelog::Change { blobs: bytes, ..Default::default() }, s.next))).unwrap().unwrap();
+        assert!(matches!(store.current().unwrap(), Here::Listed) && store.list_is_right() && other.list_is_right());
+        assert_eq!((named(&store), named(&other)), (1, 1));
+        // The bytes come with another object that names them too.
+        let two = piece("Two");
+        other
+            .direct(|s| {
+                let mut c = s.add(&two);
+                c.change.blobs.clear();
+                Some((c.change, c.next))
+            })
+            .unwrap()
+            .unwrap();
+        assert!(store.listed().unwrap() && !store.icons().iter().any(|i| i.name == "Two"));
+        store.add(&two).unwrap();
+        assert_eq!(store.icons().iter().filter(|i| i.name == "Two").count(), 2);
+        assert!(store.list_is_right());
+        let _ = fs::remove_dir_all(dir);
     }
 
     /// (@engine-architect) A file put in the home's place while it runs is kept aside before the home is written there again:

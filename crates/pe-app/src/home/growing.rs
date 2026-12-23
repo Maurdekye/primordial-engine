@@ -10,6 +10,7 @@
 //! - **A file put in this one's place while the game runs** (an older copy, say) is copied aside before a new base takes
 //!   the name: it is known by its last piece ([`Log::stands`]).
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
@@ -21,7 +22,9 @@ use pe_world::WorldSnapshot;
 use pe_world::content::{Content, ContentError};
 use pe_world::savelog::{self, At, Change, Changed, State, Tracker};
 
+use super::list::List;
 use super::{OLDEST, OPENED, Store, atomic_write};
+use crate::mydomain::MapItem;
 
 /// A home whose base is older than this gets a new one at its next opening, if anything was saved since: so a spot that
 /// goes bad on the disk costs at most what was written there, or a day.
@@ -92,8 +95,43 @@ pub(super) struct Memory {
     pub(super) mended: AtomicBool,
     /// How many bytes of the home were read from the disk.
     pub(super) bytes: AtomicU64,
-    /// How many of the home's objects were compared with what was to be saved.
-    pub(super) compared: AtomicU64,
+    /// How many of the home's objects were gone over, for whatever reason.
+    pub(super) looked_at: AtomicU64,
+    /// What `file` holds. Taken after `file`, never before. It stays as it is while the file can't be read.
+    pub(super) list: Mutex<List>,
+    /// The list's icons again, for the thread that draws: locked only for a moment, never while the disk is read or
+    /// written or a place is searched for. Taken last.
+    pub(super) icons: Mutex<BTreeMap<u64, MapItem>>,
+}
+
+impl Memory {
+    pub(super) fn looked(&self, n: usize) {
+        self.looked_at.fetch_add(n as u64, Ordering::Relaxed);
+    }
+
+    /// Brings the list to `r`, by its objects `changed` if it stands at `was`, else anew. For whoever has `file` locked.
+    fn relist(&self, r: &savelog::Read, was: At, changed: &BTreeSet<u64>) {
+        let mut l = self.list.lock().unwrap_or_else(|e| e.into_inner());
+        if l.at == Some(was) {
+            let changed: BTreeSet<u64> = changed.iter().copied().chain(l.arrived(&r.state)).collect();
+            if !changed.is_empty() {
+                self.looked(l.update(&r.state, &changed));
+                let mut icons = self.icons.lock().unwrap_or_else(|e| e.into_inner());
+                for n in &changed {
+                    match l.tops.get(n) {
+                        Some(i) => drop(icons.insert(*n, i.clone())),
+                        None => drop(icons.remove(n)),
+                    }
+                }
+            }
+            l.at = Some(r.at);
+        } else {
+            *l = List::of(r);
+            self.looked(r.state.objects.len());
+            let icons = l.tops.clone();
+            *self.icons.lock().unwrap_or_else(|e| e.into_inner()) = icons;
+        }
+    }
 }
 
 impl Store {
@@ -114,7 +152,8 @@ impl Store {
         let Some(m) = &self.memory else { return Ok(None) };
         let mut file = m.file.lock().unwrap_or_else(|e| e.into_inner());
         let Some(known) = file.as_mut() else { return Ok(None) };
-        let goes_on = match fs::File::open(self.content_path()) {
+        let was = known.at;
+        let changed = match fs::File::open(self.content_path()) {
             Ok(mut on_disk) => {
                 let mut b = Vec::new();
                 io::Read::take(&mut on_disk, savelog::NAMED as u64).read_to_end(&mut b)?;
@@ -136,17 +175,20 @@ impl Store {
                     self.count(b.len());
                     known.go_on(&b)
                 } else {
-                    false
+                    None
                 }
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(e),
         };
-        if !goes_on {
+        let Some(changed) = changed else {
             *file = None;
+            // What stands there now can have the same name and as many pieces, after an older copy was put back.
+            m.list.lock().unwrap_or_else(|e| e.into_inner()).at = None;
             return Ok(None);
-        }
-        Ok(file.as_mut().map(f))
+        };
+        m.relist(known, was, &changed);
+        Ok(Some(f(known)))
     }
 
     /// Adds the change `make` gives for the remembered home to its file, without comparing the home with anything: it costs
@@ -158,7 +200,11 @@ impl Store {
             if !change.is_empty() {
                 let mut log = Log::of(self.content_path(), r);
                 log.append(&change, next)?;
+                let was = r.at;
                 log.wrote(r, &change, next);
+                if let Some(m) = &self.memory {
+                    m.relist(r, was, &change.gone.iter().chain(change.put.keys()).copied().collect());
+                }
             }
             Ok(Some(()))
         })?;
@@ -170,7 +216,9 @@ impl Store {
         if let Some(m) = &self.memory
             && !r.damaged
         {
-            *m.file.lock().unwrap_or_else(|e| e.into_inner()) = Some(r.clone());
+            let mut file = m.file.lock().unwrap_or_else(|e| e.into_inner());
+            m.relist(r, r.at, &BTreeSet::new());
+            *file = Some(r.clone());
         }
     }
 }
@@ -318,7 +366,7 @@ impl Store {
             let old = age.is_none_or(|a| a > BASE_AGE.as_millis() as u64);
             let due = r.grown && (old || !self.older(1).exists());
             if let Some(m) = &self.memory {
-                m.compared.fetch_add(r.state.objects.len() as u64, Ordering::Relaxed);
+                m.looked(r.state.objects.len());
             }
             let Changed { change, next, numbers } = r.state.change_to(content);
             if !change.is_empty() {

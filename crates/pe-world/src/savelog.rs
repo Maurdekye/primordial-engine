@@ -25,7 +25,7 @@ pub use live::{Next, Tracker, has_scripts};
 use pe_sim::ComponentId;
 
 use crate::components::{BlobRef, ids};
-use crate::content::{Content, ContentError, Item, MAGIC, MAX_BLOB, MAX_ROWS, Rd, blobs_of, readable};
+use crate::content::{Content, ContentError, Item, MAGIC, MAX_BLOB, MAX_ROWS, Rd, TopView, blobs_of, readable};
 use crate::edit::MAX_ROW_BYTES;
 use crate::saved::{is_settings, saved_desc};
 
@@ -527,13 +527,14 @@ pub fn read(bytes: &[u8]) -> Result<Read, ContentError> {
 
 impl Read {
     /// Takes in what was added to the file since this was read: `tail` is the file from [`Read::good`] on. A save that was
-    /// cut off is left out, as [`read`] does. `false`, with nothing taken in, when the tail doesn't simply go on from here:
-    /// then only reading the whole file says what it holds.
-    pub fn go_on(&mut self, tail: &[u8]) -> bool {
+    /// cut off is left out, as [`read`] does. Gives the objects that changed or went, though not those whose bytes only came
+    /// now ([`State::lacks`]). `None`, with nothing taken in, when the tail doesn't simply go on from here: then only reading
+    /// the whole file says what it holds.
+    pub fn go_on(&mut self, tail: &[u8]) -> Option<BTreeSet<u64>> {
         let (mut at, mut from, mut all) = (self.at, 0, Vec::new());
         while let Some(p) = piece(tail, from) {
             if p.at != at || p.version != VERSION || p.flags & BASE != 0 {
-                return false;
+                return None;
             }
             at.seq += 1;
             from = p.end;
@@ -541,20 +542,22 @@ impl Read {
         }
         let mut vain = 0;
         if found(tail, from, &mut vain).is_some() || spent(tail, vain) {
-            return false; // whole pieces behind something that is none, or too much to look through: damage
+            return None; // whole pieces behind something that is none, or too much to look through: damage
         }
         let saves = all.iter().rposition(|p| p.flags & END != 0).map_or(0, |k| k + 1);
         all.truncate(saves);
-        let Some(last) = all.last() else { return true };
+        let mut changed = BTreeSet::new();
+        let Some(last) = all.last() else { return Some(changed) };
         let (good, seq, time) = (self.good + last.end, last.at.seq + 1, last.time);
         let tail = Tail { from: self.good + last.tail().from, ..last.tail() };
-        let Ok(all) = all.iter().map(|p| held(p.payload)).collect::<Result<Vec<_>, _>>() else { return false };
+        let all = all.iter().map(|p| held(p.payload)).collect::<Result<Vec<_>, _>>().ok()?;
         for h in all {
+            changed.extend(h.gone.iter().copied().chain(h.put.iter().map(|p| p.0)));
             self.gone.extend(&h.gone);
             self.state.apply(&Change { gone: h.gone, put: h.put.into_iter().collect(), blobs: h.blobs }, h.next);
         }
         (self.good, self.tail, self.at.seq, self.time, self.grown) = (good, tail, seq, time, true);
-        true
+        Some(changed)
     }
 
     /// For a damaged file: takes from `older`, the file before this one, the objects and blobs this one lacks and doesn't
@@ -650,6 +653,47 @@ impl State {
         }
         c.blobs = wanted.iter().filter_map(|h| Some((*h, self.blobs.get(h)?.clone()))).collect();
         (c, numbers)
+    }
+
+    /// What a map shows of top-level object `n` ([`Content::top_view`]); `None` if it isn't one. Reads that object only.
+    pub fn top_view(&self, n: u64) -> Option<TopView> {
+        let e = self.objects.get(&n).filter(|e| e.parent.is_none())?;
+        let shown = [ComponentId::TRANSFORM, ids::NAME, ids::SHAPE, ids::FOLDER];
+        let rows: Vec<_> = e.rows.iter().filter(|r| shown.contains(&r.0)).cloned().collect();
+        let mut one = Content::default();
+        for (id, row) in rows.iter().filter(|r| r.0 == ids::NAME) {
+            one.blobs.extend(self.held_by(*id, row));
+        }
+        one.items.push(Item { parent: None, rows });
+        one.top_view(0)
+    }
+
+    /// The bytes this row names that are here, by their hashes.
+    fn held_by(&self, id: ComponentId, row: &[u8]) -> impl Iterator<Item = ([u8; 32], Vec<u8>)> {
+        self.named(id, row).into_iter().filter_map(|(r, _)| Some((r.hash, self.blobs.get(&r.hash)?.clone())))
+    }
+
+    /// The hashes of the bytes that object `n`'s rows of the components `of` name and that aren't here: a save that comes
+    /// later can bring them, without the object.
+    pub fn lacks(&self, n: u64, of: &[ComponentId]) -> BTreeSet<[u8; 32]> {
+        let rows = self.objects.get(&n).into_iter().flat_map(|e| &e.rows).filter(|r| of.contains(&r.0));
+        let named = rows.flat_map(|(id, row)| self.named(*id, row)).map(|(r, _)| r.hash);
+        named.filter(|h| !self.blobs.contains_key(h)).collect()
+    }
+
+    /// The objects `some`, and of their rows those of the components `keep` picks, as content of their own with the bytes
+    /// they name, and each item's number. One whose parent isn't among them is a top-level one. Costs those objects, not
+    /// the home.
+    pub fn part(&self, some: &BTreeSet<u64>, keep: impl Fn(ComponentId) -> bool) -> (Content, Vec<u64>) {
+        let mut part = State { next: self.next, ..State::default() };
+        for (n, e) in some.iter().filter_map(|n| Some((*n, self.objects.get(n)?))) {
+            let rows: Vec<_> = e.rows.iter().filter(|r| keep(r.0)).cloned().collect();
+            for (id, row) in &rows {
+                part.blobs.extend(self.held_by(*id, row));
+            }
+            part.objects.insert(n, Entry { parent: e.parent, before: e.before, rows });
+        }
+        part.content()
     }
 
     /// The bytes this row names, here or not, and whether the simulation reads them.
@@ -809,7 +853,7 @@ mod tests {
         let r = read(&b).unwrap();
         assert!(r.damaged);
         assert_eq!((r.state, r.good), (state, whole.len()));
-        assert!(!read(&whole).unwrap().go_on(&b[whole.len()..]), "and nothing is written behind it");
+        assert!(read(&whole).unwrap().go_on(&b[whole.len()..]).is_none(), "and nothing is written behind it");
     }
 
     /// Damage in every piece at once stays far below the limit, so it never ends a search that could still find something.

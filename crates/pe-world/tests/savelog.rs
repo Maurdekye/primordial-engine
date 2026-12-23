@@ -174,7 +174,7 @@ fn a_save_with_a_hole_in_it_counts_for_nothing() {
         assert!(content(&r) == then, "piece {k} lost: the home before that save");
         assert_eq!((r.good, r.damaged), (good, k + 1 < starts.len()), "piece {k}");
         let mut known = read(&l.bytes[..good]).unwrap();
-        assert_eq!(known.go_on(&b[good..]), k + 1 == starts.len(), "piece {k}");
+        assert_eq!(known.go_on(&b[good..]).is_some(), k + 1 == starts.len(), "piece {k}");
     }
 }
 
@@ -219,7 +219,7 @@ fn reading_on_gives_what_reading_the_whole_file_gives() {
         let known = read(&l.bytes[..from]).unwrap();
         for to in from..=l.bytes.len() {
             let mut r = known.clone();
-            assert!(r.go_on(&l.bytes[from..to]), "{from}..{to}");
+            assert!(r.go_on(&l.bytes[from..to]).is_some(), "{from}..{to}");
             assert_eq!(r, read(&l.bytes[..to]).unwrap(), "{from}..{to}");
         }
     }
@@ -232,7 +232,7 @@ fn reading_on_gives_what_reading_the_whole_file_gives() {
     other.save(&c);
     for tail in [&bad[..], &other.bytes[from..], &l.bytes[ends[1]..]] {
         let mut r = known.clone();
-        assert!(!r.go_on(tail));
+        assert!(r.go_on(tail).is_none());
         assert_eq!(r, known);
     }
 }

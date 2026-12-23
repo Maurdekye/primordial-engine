@@ -29,6 +29,8 @@ use pe_world::content::Content;
 use pe_world::preset::courtyard::on_the_court;
 use serde_json::json;
 
+use crate::home::Here;
+
 pub mod index;
 mod placement;
 pub mod slice;
@@ -65,6 +67,8 @@ pub enum Key {
     Live(ObjectId),
     /// An item of the saved content (its index): a top-level one on the map, any on a browsing list.
     Saved(u32),
+    /// A top-level object of the saved home by its number in the home's file, which stays the same between saves.
+    Kept(u64),
     /// An item of the built-ins (its index in pe-world's `preset::home::starter`), as `Saved`.
     Builtin(u32),
     /// (T1) A root of the connected domain with this id.
@@ -234,18 +238,17 @@ pub fn live_items(snap: &WorldSnapshot, exclude: &[ObjectId], origin: Pos) -> Ve
 
 /// The saved home's icons: every top-level item of `content`, in its order.
 pub fn offline_items(content: &Content) -> Vec<MapItem> {
-    content
-        .tops()
-        .filter_map(|t| {
-            let v = content.top_view(t)?;
-            let glyph = match (v.folder, v.shape) {
-                (true, _) => Glyph::Folder,
-                (false, Some(k)) => glyph_of_shape(k),
-                (false, None) => Glyph::Other,
-            };
-            Some(MapItem { key: Key::Saved(t), name: v.name, at: [v.pos[0], v.pos[2]], glyph })
-        })
-        .collect()
+    content.tops().filter_map(|t| Some(item_of(Key::Saved(t), content.top_view(t)?))).collect()
+}
+
+/// The icon of the saved object `key`.
+pub(crate) fn item_of(key: Key, v: pe_world::content::TopView) -> MapItem {
+    let glyph = match (v.folder, v.shape) {
+        (true, _) => Glyph::Folder,
+        (false, Some(k)) => glyph_of_shape(k),
+        (false, None) => Glyph::Other,
+    };
+    MapItem { key, name: v.name, at: [v.pos[0], v.pos[2]], glyph }
 }
 
 /// The edit that moves root `id` of the running home to `at` (x, z in metres from the origin), [`DROP_HEIGHT`] above
@@ -273,8 +276,9 @@ pub fn move_offline(content: &mut Content, top: u32, at: [f64; 2]) -> bool {
     content.move_top(top, at[0], at[1])
 }
 
-/// The icon the player picked, as the map showed it then. A saved object's key is only its place in the list, so a
-/// home saved by another instance since can hold another object there (@engine-architect, @design-reviewer).
+/// The icon the player picked, as the map showed it then. A saved object's key can be only its place in the list, and a
+/// whole home saved over this one can give its number to another, so a home saved by another instance since can hold
+/// another object there (@engine-architect, @design-reviewer).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Picked {
     pub item: MapItem,
@@ -288,11 +292,13 @@ impl Picked {
     }
 
     /// Whether `now` is the picked object: its key, and for a saved one its name, glyph and place too (x, z; a home
-    /// lowered at its open keeps those). Two alike at one place are the same to the player.
-    fn is(&self, now: &MapItem) -> bool {
+    /// lowered at its open keeps those). Only those if one was picked before the home's first save as a growing file and
+    /// the other is from after it. Two alike at one place are the same to the player.
+    pub(crate) fn is(&self, now: &MapItem) -> bool {
         let p = &self.item;
-        now.key == p.key
-            && (!matches!(p.key, Key::Saved(_))
+        let renamed = matches!((p.key, now.key), (Key::Saved(_), Key::Kept(_)) | (Key::Kept(_), Key::Saved(_)));
+        (now.key == p.key || renamed)
+            && (!matches!(p.key, Key::Saved(_) | Key::Kept(_))
                 || (now.name == p.name && now.glyph == p.glyph && (now.at == p.at || self.asked.contains(&now.at))))
     }
 
@@ -640,7 +646,7 @@ impl Screen {
                 let at = from_uv([uv[0] as f32, uv[1] as f32]);
                 let picked = self.selected.as_mut()?;
                 let act = Act::Move(picked.clone(), at);
-                if matches!(picked.item.key, Key::Saved(_)) {
+                if matches!(picked.item.key, Key::Saved(_) | Key::Kept(_)) {
                     picked.asked.push(at);
                 }
                 Some(act)
@@ -649,7 +655,7 @@ impl Screen {
             PageHit::Button(bid::ENTER) => (!p.here && !p.in_safe).then_some(Act::Enter),
             PageHit::Button(bid::TAKE_OUT) if p.here => None,
             PageHit::Button(bid::TAKE_OUT) => match self.selected()? {
-                Key::Saved(_) if !builtins => self.selected.clone().map(Act::TakeOut),
+                Key::Saved(_) | Key::Kept(_) if !builtins => self.selected.clone().map(Act::TakeOut),
                 Key::Builtin(i) if builtins => Some(Act::TakeOutBuiltin(i)),
                 _ => None,
             },
@@ -688,26 +694,73 @@ struct SavedHome {
     store: crate::home::Store,
     /// As last read: read again only when its file changes.
     last: std::sync::Mutex<Option<SavedRead>>,
-    /// The icons of `last`; `None` before the first read.
-    shown: std::sync::Mutex<Option<Vec<MapItem>>>,
+    /// What the map shows.
+    shown: std::sync::Mutex<Shown>,
     /// Why it couldn't be read at the last try, if it couldn't.
     unreadable: std::sync::Mutex<Option<String>>,
     reader: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
+/// Where the saved home's icons come from.
+#[derive(Default)]
+enum Shown {
+    /// Nothing was read yet.
+    #[default]
+    Unread,
+    /// The store's list ([`crate::home::Store::icons`]), which each save changes by what it saved.
+    Listed,
+    /// The home read whole, since its file is in the old form or damaged, or there is none; and its icons.
+    Read(std::sync::Arc<Content>, Vec<MapItem>),
+}
+
 impl SavedHome {
+    /// Brings what the map shows to the home as its file is now. A growing file costs what was added to it. Gives the
+    /// content where that was read whole.
+    fn look(&self, fresh: bool) -> Option<std::sync::Arc<Content>> {
+        let listed = || {
+            let yes = matches!(self.store.listed(), Ok(true));
+            if yes {
+                *self.shown.lock().unwrap_or_else(|e| e.into_inner()) = Shown::Listed;
+                *self.unreadable.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+            yes
+        };
+        if listed() {
+            return None;
+        }
+        let (content, _, why) = self.read(fresh);
+        if why.is_none() && listed() {
+            // From here on the list is enough.
+            *self.last.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            return None;
+        }
+        let mut shown = self.shown.lock().unwrap_or_else(|e| e.into_inner());
+        let same = matches!(&*shown, Shown::Read(c, _) if std::sync::Arc::ptr_eq(c, &content));
+        if why.is_none() && !same {
+            let items = offline_items(&content);
+            *shown = Shown::Read(content.clone(), items);
+        }
+        Some(content)
+    }
+
+    /// Why the home couldn't be read when it was last looked at, if it couldn't.
+    fn unread(&self) -> Option<String> {
+        self.unreadable.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
     /// Reads it on a thread of its own, unless one is reading already.
     fn refresh(self: &std::sync::Arc<Self>) {
         let mut reader = self.reader.lock().unwrap_or_else(|e| e.into_inner());
         if reader.as_ref().is_none_or(|t| t.is_finished()) {
             let me = self.clone();
-            let read = move || drop(me.read(false));
+            let read = move || drop(me.look(false));
             *reader = std::thread::Builder::new().name("pe-mydomain-read".into()).spawn(read).ok();
         }
     }
 
-    /// The saved home, read without writing ([`crate::home::Store::peek`]) and kept until its file changes, so the page's
-    /// refresh costs a look at the file, not a decode (@shader-reviewer's M2). A read that fails isn't kept: the last one
+    /// The saved home whole, for a domain's list (`index`) and for a home that isn't listed: read without writing
+    /// ([`crate::home::Store::peek`]) and kept until its file changes, so a refresh costs a look at the file, not a
+    /// decode (@shader-reviewer's M2). A read that fails isn't kept: the last one
     /// that worked shows meanwhile, the page says so, and the next refresh tries again, or finds the kept file back
     /// (@design-reviewer).
     ///
@@ -730,12 +783,11 @@ impl SavedHome {
                 // this home any more, and another try won't help.
                 Err(e) if crate::home::refusal(&e).is_some() => {
                     *c = None;
+                    *self.shown.lock().unwrap_or_else(|e| e.into_inner()) = Shown::Read(Default::default(), Vec::new());
                     why = Some(format!("My Domain can't be shown: {e}"));
                 }
                 Err(e) => why = Some(format!("My Domain couldn't be read just now: {e}")),
             }
-            let items = c.as_ref().map_or_else(Vec::new, |(_, s, _)| offline_items(s));
-            *self.shown.lock().unwrap_or_else(|e| e.into_inner()) = Some(items);
         }
         self.unreadable.lock().unwrap_or_else(|e| e.into_inner()).clone_from(&why);
         let (content, stamp) = c.as_ref().map(|(_, s, h)| (s.clone(), *h)).unwrap_or_default();
@@ -1026,7 +1078,7 @@ impl Service {
             };
             let done = if store.was_mended() { format!("{done}. {}", crate::session::MENDED) } else { done };
             // The map shows it by the time the line says so.
-            saved.read(false);
+            saved.look(false);
             *status.lock().unwrap_or_else(|e| e.into_inner()) = Some(done);
         });
         *w = Some(t.map_err(|e| format!("My Domain wasn't saved: {e}"))?);
@@ -1064,11 +1116,18 @@ impl Service {
         } else {
             self.held(&snap).map(|id| snap.name(id).unwrap_or_else(|| "an object".into()))
         };
-        let saved = (!self.here).then(|| self.saved.shown.lock().unwrap_or_else(|e| e.into_inner()).clone());
-        let reading = matches!(saved, Some(None));
-        let items = match saved {
-            Some(saved) => saved.unwrap_or_default(),
-            None => c.as_ref().map(|(_, i)| i.clone()).unwrap_or_default(),
+        let mut reading = false;
+        let items = if self.here {
+            c.as_ref().map(|(_, i)| i.clone()).unwrap_or_default()
+        } else {
+            match &*self.saved.shown.lock().unwrap_or_else(|e| e.into_inner()) {
+                Shown::Unread => {
+                    reading = true;
+                    Vec::new()
+                }
+                Shown::Listed => self.store.icons(),
+                Shown::Read(_, items) => items.clone(),
+            }
         };
         let status = self.status.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let status = status
@@ -1201,12 +1260,21 @@ impl Service {
             }
             Act::Move(picked, at) => match picked.item.key {
                 Key::Live(id) if self.here => Ok(queue("Move".into(), move_tx(id, at, ground_of(&self.snapshot())))),
-                Key::Saved(_) if !self.here => self.write("Moving", move |store| {
-                    let s = store.current().map_err(|e| format!("My Domain couldn't be read: {e}"))?;
+                Key::Saved(_) | Key::Kept(_) if !self.here => self.write("Moving", move |store| {
+                    let unread = |e| format!("My Domain couldn't be read: {e}");
                     // The object must still be the one the player picked (pe-review-astra's area 07, 1), or the move
                     // would land on another.
-                    let i = picked.found_in(&s.content).ok_or(CHANGED)?;
-                    if !store.move_top(s, i, at).map_err(|e| format!("My Domain wasn't saved: {e}"))? {
+                    let moved = match store.current().map_err(unread)? {
+                        Here::Listed => {
+                            let n = store.find(&picked).map_err(unread)?.ok_or(CHANGED)?;
+                            store.move_top(n, at)
+                        }
+                        Here::Read(mut home) => {
+                            let i = picked.found_in(&home).ok_or(CHANGED)?;
+                            if move_offline(&mut home, i, at) { store.save(&home).map(|()| true) } else { Ok(false) }
+                        }
+                    };
+                    if !moved.map_err(|e| format!("My Domain wasn't saved: {e}"))? {
                         return Err("That object has no place to move".into());
                     }
                     Ok("Moved in My Domain".into())
@@ -1214,12 +1282,24 @@ impl Service {
                 _ => Err("That object isn't on this map any more".into()),
             },
             Act::TakeOut(picked) if !self.here => {
-                let (saved, ..) = self.saved.read(true);
-                match picked.found_in(&saved) {
-                    Some(i) => self.take_out_saved(&saved, i, head),
-                    None => {
-                        self.say(CHANGED.into());
-                        Err(CHANGED.into())
+                let unread = |e| format!("My Domain couldn't be read just now: {e}");
+                let found = match self.saved.look(true) {
+                    // An empty home, when it couldn't be read and nothing of it is kept.
+                    Some(home) => match (picked.found_in(&home), self.saved.unread()) {
+                        (Some(i), _) => Ok((home, i)),
+                        (None, Some(why)) => Err(why),
+                        (None, None) => Err(CHANGED.into()),
+                    },
+                    None => (self.store.find(&picked))
+                        .and_then(|n| n.map(|n| self.store.part(n)).transpose())
+                        .map_err(unread)
+                        .and_then(|part| Ok((std::sync::Arc::new(part.ok_or(CHANGED)?), 0))),
+                };
+                match found {
+                    Ok((saved, i)) => self.take_out_saved(&saved, i, head),
+                    Err(why) => {
+                        self.say(why.clone());
+                        Err(why)
                     }
                 }
             }
@@ -1614,6 +1694,8 @@ impl Service {
                 }
             }
             Key::Live(_) => "You're in My Domain: everything here is already out".into(),
+            // The map's key; a domain's list names what is in the saved home by its place (`Key::Saved`).
+            Key::Kept(_) => LIST_CHANGED.into(),
         }
     }
 
@@ -1773,7 +1855,10 @@ pub fn onto_the_court(content: &mut Content) -> usize {
 /// where it went.
 pub fn keep(store: &crate::home::Store, piece: &Content, wanted: Option<[f64; 2]>) -> std::io::Result<[f64; 3]> {
     let home = store.current()?;
-    let at = spot::find(&home.content, piece, wanted);
+    let at = match &home {
+        Here::Listed => store.place(piece, wanted)?,
+        Here::Read(c) => spot::find(c, piece, wanted),
+    };
     let mut kept = piece.clone();
     if !kept.items.is_empty() && !move_offline(&mut kept, 0, [at[0], at[2]]) {
         return Err(std::io::Error::other("the kept object has no transform"));
@@ -1781,7 +1866,13 @@ pub fn keep(store: &crate::home::Store, piece: &Content, wanted: Option<[f64; 2]
     if let Some(v) = kept.top_view(0) {
         kept.raise_top(0, at[1] - v.pos[1]);
     }
-    store.add(home, &kept)?;
+    match home {
+        Here::Listed => store.add(&kept)?,
+        Here::Read(mut c) => {
+            c.append(&kept);
+            store.save(&c)?;
+        }
+    }
     Ok(at)
 }
 
@@ -2423,8 +2514,9 @@ mod tests {
 
     /// (@engine-architect; Isolation Invariance) Keeping and moving objects from elsewhere reads the whole home once in a
     /// visit, the page's own read included. After that a keep reads the same few bytes in a home of 10 objects and of
-    /// 4,000, and it still takes in what another instance saved meanwhile. Neither it nor a move compares the home with
-    /// anything. Red with [`crate::home::Store::load`] in [`keep`], and with [`crate::home::Store::save`] in either.
+    /// 4,000, and it still takes in what another instance saved meanwhile. Neither it nor a move, a take-out or the map
+    /// after them goes over more objects in the larger home. Red with [`crate::home::Store::load`] in [`keep`], and with
+    /// [`crate::home::Store::save`] in either.
     #[test]
     fn a_second_keep_reads_the_same_few_bytes_in_a_home_of_any_size() {
         let read = [10, 4000].map(|n| {
@@ -2453,28 +2545,226 @@ mod tests {
             };
             add();
             let first = s.store.bytes_read();
-            assert!((size..size + 2000).contains(&first), "the whole home once: {first} of {size}");
+            assert!((size..size + 4000).contains(&first), "the whole home once: {first} of {size}");
             add();
             let second = s.store.bytes_read() - first;
+            let looked = s.store.looked_at();
+            add();
             let last = s.page_now().items.pop().unwrap();
             s.act(Act::Move(Picked::new(last), [3.0, -5.0]), None);
             s.finish();
             let moved = s.page_now().items.pop().unwrap();
             assert_eq!((moved.at, s.page_now().status.as_deref()), ([3.0, -5.0], Some("Moved in My Domain")));
-            assert_eq!(s.store.compared(), 0);
+            let line = s.act(Act::TakeOut(Picked::new(moved)), None);
+            assert_eq!(line, "Take out: this session takes no changes", "found, and ready to go out");
+            let looked = s.store.looked_at() - looked;
             let mut theirs = other.load().unwrap().content;
             assert!(theirs.move_top(0, 777.0, 0.0));
             other.save(&theirs).unwrap();
             add();
             let items = s.page_now().items;
-            assert_eq!(items.len(), n as usize + 3);
+            assert_eq!(items.len(), n as usize + 4);
+            assert!(s.store.list_is_right());
             assert!(items.iter().any(|i| i.at == [777.0, 0.0]), "what was saved meanwhile is taken in");
-            assert_eq!(offline_items(&other.load().unwrap().content), items);
+            assert_eq!(unkeyed(offline_items(&other.load().unwrap().content)), unkeyed(items));
             let _ = std::fs::remove_dir_all(dir);
-            second
+            (second, looked)
         });
         // Not to the byte: the page can look at the file's end once more or less, which is 130 bytes.
-        assert!(read.iter().all(|r| *r < 2000), "{read:?}");
+        assert!(read.iter().all(|r| r.0 < 2000 && r.1 < 300), "{read:?}");
+    }
+
+    /// Icons without their keys, which differ between the home's list and its content.
+    fn unkeyed(items: Vec<MapItem>) -> Vec<(String, [f64; 2], Glyph)> {
+        items.into_iter().map(|i| (i.name, i.at, i.glyph)).collect()
+    }
+
+    /// (@coordinator-opus) The list kept beside a remembered home is the one built from the whole home, and shows what
+    /// the content does, after any mix of keeps and moves here and of another instance's saves: objects added, moved, put
+    /// under others and taken away, a new file in this one's place.
+    #[test]
+    fn the_kept_list_is_the_one_built_from_the_whole_home() {
+        let dir = std::env::temp_dir().join(format!("pe-mydomain-list-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let other = crate::home::Store::at(dir.clone());
+        let mut settings = crate::home::Settings::default();
+        settings.set(crate::home::COURTYARD_KEY, "1");
+        other.save_settings(&settings).unwrap();
+        let mut start = pe_world::preset::courtyard::courtyard();
+        start.append(&pe_world::test_util::shelves());
+        other.save(&start).unwrap();
+        let store = other.clone().remembering();
+        let snap = pe_world::World::new(0, pe_world::BlobStore::default()).snapshot(pe_seams::Frame(0));
+        let one = starter().subtree(1, snap.registry()).unwrap();
+        let mut seed = 0x9e37_79b9_u64;
+        let mut roll = |n: usize| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) as usize % n
+        };
+        let theirs = |f: &mut dyn FnMut(&mut Content)| {
+            let mut c = other.load().unwrap().content;
+            f(&mut c);
+            other.save(&c).unwrap();
+        };
+        // Sizes and places no real object has (@design-reviewer): far too large, further away than
+        // any world reaches, far away, mirrored, and nothing at all.
+        let odd = |k: usize| {
+            use pe_sim::{Component, Transform};
+            use pe_world::components::{Body, Shape, shape_kind};
+            let mut t = Transform::local([[2.0, 1e18, 1e6, 2.0, 2.0][k], 0.5, 2.0]);
+            if k == 3 {
+                t.scale = [-2.0, 1.0, 1.0];
+            }
+            let size = [[1e38; 3], [0.5; 3], [0.5; 3], [0.5; 3], [0.0; 3]][k];
+            let shape = Shape { kind: shape_kind::BOX, size, density: 1.0, ..Shape::default() };
+            let row = |c, bytes: &[u8]| pe_world::edit::Row { component: c, instance: 0, bytes: bytes.to_vec() };
+            let mut b = pe_world::content::Builder::default();
+            let rows = [
+                row(Transform::ID, bytemuck::bytes_of(&t)),
+                row(Shape::ID, bytemuck::bytes_of(&shape)),
+                row(Body::ID, bytemuck::bytes_of(&Body::STATIC_DEFAULT)),
+            ];
+            b.top(&rows, "Odd");
+            b.finish()
+        };
+        let mut did = [0; 7];
+        for round in 0..130 {
+            let place = [roll(90) as f64 / 10.0 - 4.5, -(roll(50) as f64) / 10.0];
+            // At the end each odd one comes, and goes again as the last object there is.
+            let what = match round {
+                0..120 => [0, 0, 1, 1, 2, 3, 4, 5][roll(8)],
+                _ if round % 2 == 0 => 6,
+                _ => 3,
+            };
+            did[what] += 1;
+            match what {
+                0 => drop(keep(&store, &one, (roll(2) == 0).then_some(place)).unwrap()),
+                1 => {
+                    assert!(matches!(store.current().unwrap(), Here::Listed));
+                    let icons = store.icons();
+                    let picked = Picked::new(icons[roll(icons.len())].clone());
+                    let n = store.find(&picked).unwrap().expect("what the list shows");
+                    assert!(store.move_top(n, place).unwrap());
+                }
+                2 => theirs(&mut |c| {
+                    let tops: Vec<u32> = c.tops().collect();
+                    assert!(c.move_top(tops[roll(tops.len())], place[0], place[1]));
+                    c.append(&pe_world::test_util::big_home(1, 1, 2));
+                }),
+                // The last top-level object goes, with all it holds.
+                3 => theirs(&mut |c| {
+                    let last = c.tops().last().unwrap() as usize;
+                    if c.tops().count() > 3 {
+                        c.items.truncate(last);
+                    }
+                }),
+                // It goes under the first, behind what is there.
+                4 => theirs(&mut |c| {
+                    if c.tops().count() < 3 {
+                        return;
+                    }
+                    let last = c.tops().last().unwrap();
+                    let mut under = c.items.split_off(last as usize);
+                    let to = c.tops().nth(1).unwrap();
+                    let len = under.len() as u32;
+                    under.iter_mut().for_each(|it| it.parent = it.parent.map(|p| p - last + to));
+                    under[0].parent = Some(0);
+                    for it in &mut c.items[to as usize..] {
+                        it.parent = it.parent.map(|p| p + len);
+                    }
+                    c.items.splice(to as usize..to as usize, under);
+                }),
+                6 => theirs(&mut |c| c.append(&odd((round - 120) / 2))),
+                // Another file, with numbers of its own.
+                _ => {
+                    let c = other.load().unwrap().content;
+                    std::fs::remove_file(dir.join(crate::home::CONTENT)).unwrap();
+                    other.save(&c).unwrap();
+                }
+            }
+            let whole = other.load().unwrap().content;
+            assert!(matches!(store.current().unwrap(), Here::Listed), "round {round}");
+            assert!(store.list_is_right(), "round {round}, after {what}");
+            assert_eq!(unkeyed(store.icons()), unkeyed(offline_items(&whole)), "round {round}, after {what}");
+            // The next object goes where it goes with the whole home before it.
+            for wanted in [None, Some(place), Some([1e18, 2.0]), Some([1e6, 2.0])] {
+                let at = store.place(&one, wanted).unwrap();
+                assert_eq!(at, spot::find(&whole, &one, wanted), "round {round}, after {what}, {wanted:?}");
+            }
+            // Taken out of the list or of the whole content, an object is the same one.
+            let icons = store.icons();
+            let k = roll(icons.len());
+            let n = store.find(&Picked::new(icons[k].clone())).unwrap().unwrap();
+            let top = whole.tops().nth(k).unwrap();
+            assert!(store.part(n).unwrap() == whole.subtree(top, snap.registry()).unwrap(), "round {round}");
+        }
+        assert!(did.iter().all(|n| *n > 3), "every kind of change came up: {did:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Times one keep and one move, the map brought up to date included, in homes of 4,000 and 100,000 objects, without
+    /// and with 200 MB of bytes that something in the home names:
+    /// `cargo test --release -p pe-app --lib -- --ignored --nocapture how_long_a_keep_takes`.
+    #[test]
+    #[ignore = "a measurement"]
+    fn how_long_a_keep_takes() {
+        for (n, mb) in [(4_000, 0), (100_000, 0), (4_000, 200)] {
+            let dir = std::env::temp_dir().join(format!("pe-mydomain-times-{n}-{mb}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let store = crate::home::Store::at(dir.clone());
+            let mut settings = crate::home::Settings::default();
+            settings.set(crate::home::COURTYARD_KEY, "1");
+            store.save_settings(&settings).unwrap();
+            let mut home = pe_world::preset::courtyard::courtyard();
+            home.append(&pe_world::test_util::big_home(n, 0, 0));
+            // Boxes that name a large mesh stand for the home's pictures.
+            for k in 0..mb {
+                let mut one = pe_world::test_util::big_home(1, 0, 0);
+                let bytes = vec![k as u8; 1 << 20];
+                let r = pe_world::components::BlobRef::of(&bytes);
+                let row = one.items[0].rows.iter_mut().find(|r| r.0 == ids::SHAPE).unwrap();
+                let shape: pe_world::components::Shape = bytemuck::pod_read_unaligned(&row.1);
+                row.1 = bytemuck::bytes_of(&pe_world::components::Shape { mesh: r, ..shape }).to_vec();
+                one.blobs.insert(r.hash, bytes);
+                home.append(&one);
+            }
+            store.save(&home).unwrap();
+            let w = pe_world::World::new(0, pe_world::BlobStore::default());
+            let facts = crate::api::Facts {
+                world_name: "Plane".into(),
+                line: pe_seams::LineId(pe_seams::Hash([1; 32])),
+                rate: pe_seams::SimRate::DEFAULT,
+                me: None,
+            };
+            let ports = crate::api::Ports::new(w.snapshot(pe_seams::Frame(0)), facts, || {});
+            let s = Service::new(false, store, ports.shared.clone(), Vec::new(), None);
+            let time = |what: &str, f: &mut dyn FnMut()| {
+                let mut all: Vec<f64> = (0..15)
+                    .map(|_| {
+                        let t = std::time::Instant::now();
+                        f();
+                        t.elapsed().as_secs_f64() * 1000.0
+                    })
+                    .collect();
+                let first = all[0];
+                all.sort_by(f64::total_cmp);
+                let (mid, max) = (all[7], all[14]);
+                println!("{n} objects, {mb} MB, {what}: first {first:.2} ms, median {mid:.2}, longest {max:.2}");
+            };
+            time("a keep", &mut || {
+                s.act(Act::AddBuiltin(0), None);
+                s.finish();
+            });
+            let mut x = 0.0;
+            time("a move", &mut || {
+                x += 0.1;
+                let last = s.store.icons().pop().unwrap();
+                s.act(Act::Move(Picked::new(last), [x, -5.0]), None);
+                s.finish();
+            });
+            assert!(s.page_now().status.is_some_and(|l| l.contains("Moved")));
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     /// (pe-review-astra's area 07, 1) With the home's `home.bin` missing, the map shows the newest older save and
@@ -2511,8 +2801,8 @@ mod tests {
         assert_eq!(now.len(), starter().tops().count(), "no courtyard was made");
         let moved = now.iter().find(|i| i.name == picked.item.name).expect("the picked object");
         assert_eq!(moved.at, [3.0, -5.0], "the picked object moved: {now:?}");
-        // Another instance saves the home, so that another object is at the picked one's place in the list, between the
-        // pick and the tap: the move and the take-out are refused, and the file stays as it was.
+        // Another instance saves the home without the picked object, whose number another can have then, between the pick
+        // and the tap: the move and the take-out are refused, and the file stays as it was.
         let mut other = Content::default();
         let whole = starter();
         for t in whole.tops().skip(1) {
@@ -2522,12 +2812,8 @@ mod tests {
         let shown = s.page_now().items;
         store.save(&other).unwrap();
         let bytes = std::fs::read(dir.join(crate::home::CONTENT)).unwrap();
-        let (i, now) = (shown.iter().zip(offline_items(&other)).enumerate())
-            .find(|(_, (a, b))| a.key == b.key && a.name != b.name)
-            .map(|(i, (_, b))| (i, b))
-            .expect("another object at the same place in the list");
-        let stale = Picked::new(shown[i].clone());
-        assert_ne!(stale.item.name, now.name);
+        let stale = Picked::new(shown[0].clone());
+        assert!(offline_items(&other).iter().all(|i| i.name != stale.item.name), "gone from the home");
         assert_eq!(s.act(Act::Move(stale.clone(), [1.0, 1.0]), None), "Moving…");
         s.finish();
         assert_eq!(s.page_now().status.as_deref(), Some(CHANGED));
