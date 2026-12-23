@@ -473,14 +473,25 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
         asks each author for its own chain first, and each server keeps a separate bucket for it. Answers go on the
         Action lane: they are signed entries, as urgent for their author as live ones; if contention shows in a
         measurement, the fix is pe-net's order within the lane, fresh before refetched (@engine-architect).
+      - **And only as much is on its way as the link carries soon** (S3 v1.35, `Agreement::answers_owed`). The driver
+        says after each tick how many bytes of answers each player hasn't got whole yet, those on a stream already
+        among them. Over 64 KB (`ANSWERS_OWED_MOST`), that player's `FetchRange` and `FetchEntries` go unanswered,
+        and an answer being read from disk waits; an answer just given counts at once. The asker asks again, and an
+        unanswered ask costs it nothing of the allowance above. Live entries are never held back. Without it a player
+        back from two minutes asked for the same entries again before the answers were there, each time cut
+        differently: the queue to it reached 22 MB in an ordinary session, seven eighths of it repeats, and
+        nobody settled any more.
       - **A vote's heads are a claim, not evidence.** Only a checked entry, which only its author can sign, raises
         what a member knows of a chain for good. A seq named only by a vote's heads is asked for, and forgotten once
-        its asks run out unanswered (five, about 15 s); that voter's claims on that chain are then ignored until the
-        chain's checked seq reaches the forgotten claim. An honest voter answers its own claim, so only an
-        unreachable or lying voter is ignored, and the entries still come by other voters' heads and cuts. At most four chains per
+        its asks run out unanswered (five, about 15 s); that voter's claims on that chain are then ignored for 10 s
+        (`CLAIM_AGAIN_NS`), or until the chain's checked seq reaches the forgotten claim. If the voter still makes the
+        claim after that, it is asked for anew. An honest voter may have had no room to answer (above), and when a player
+        left while another was cut off, one voter alone may hold the end of its chain and its `Leave`. Ignored for good, as
+        it was, that voter could never bring them: the one who came back waited for the player who had left, and nothing
+        settled for it any more [V: an ordinary session, read from the stuck game's memory]. At most four chains per
         author are tracked from votes alone, given-up ones included, so fabricated chain ids can't grow the maps
         (@design-reviewer's Low 1). Measured [V]: a claim of seq 2^60 on an honest chain is asked for 13 times
-        (one ask, then four retries to three peers) and never again.
+        (one ask, then four retries to three peers) in each round, so at most every 25 s or so.
     - **Filling a hole is exempt from the pending cap**, though not from the tokens: an entry that extends the linked
       head while entries beyond it are held. Otherwise a cap full of entries behind a hole could never drain. A hole
       fills once, so an author's held entries stay within about twice the cap.

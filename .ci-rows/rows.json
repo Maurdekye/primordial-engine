@@ -1,0 +1,117 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "54672fd942bd4017a2f79959c0823303b6bd996c",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "node_tests::chains::the_end_of_a_leaver_s_chain_is_asked_for_again_though_it_was_given_up_once",
+    "--exact"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "54672fd942bd4017a2f79959c0823303b6bd996c",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "node_tests::hostile::a_lying_receipt_made_again_and_again_costs_five_asks_a_round",
+    "--exact"
+   ],
+   "patch": null
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "4b975a8670a126783bde0b41e0c4a6bc649968b3",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "node_tests::chains::the_end_of_a_leaver_s_chain_is_asked_for_again_though_it_was_given_up_once",
+    "--exact"
+   ],
+   "fails": [
+    "node_tests::chains::the_end_of_a_leaver_s_chain_is_asked_for_again_though_it_was_given_up_once"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "4b975a8670a126783bde0b41e0c4a6bc649968b3",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "node_tests::hostile::a_lying_receipt_made_again_and_again_costs_five_asks_a_round",
+    "--exact"
+   ],
+   "fails": [
+    "node_tests::hostile::a_lying_receipt_made_again_and_again_costs_five_asks_a_round"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "48c4973777d2203c1d309e0ee94d9e963ac09b37",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "node_tests::hostile::a_lying_receipt_made_again_and_again_costs_five_asks_a_round",
+    "--exact"
+   ],
+   "fails": [
+    "node_tests::hostile::a_lying_receipt_made_again_and_again_costs_five_asks_a_round"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "54672fd942bd4017a2f79959c0823303b6bd996c",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--release",
+    "--locked"
+   ],
+   "patch": null
+  }
+ ]
+}

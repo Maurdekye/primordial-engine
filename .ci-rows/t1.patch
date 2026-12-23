@@ -1,0 +1,13 @@
+diff --git a/crates/pe-agree/src/node.rs b/crates/pe-agree/src/node.rs
+index 93c5590f618757f405359f9d80105943898ff059..35637be7016732054b64bd89caf7b7ffaab8e593 100644
+--- a/crates/pe-agree/src/node.rs
++++ b/crates/pe-agree/src/node.rs
+@@ -1191,7 +1191,7 @@ const MAX_VOTE_CHAINS: usize = codec::MAX_ANN_CHAINS;
+ const RANGE_GIVE_UP: u32 = 5;
+ /// This long after a claim was given up it counts again, if its voter still makes it, and is asked for anew. A lying voter
+ /// costs a round of [`RANGE_GIVE_UP`] asks every 25 s or so.
+-const CLAIM_AGAIN_NS: i64 = 10_000_000_000;
++const CLAIM_AGAIN_NS: i64 = i64::MAX;
+ /// A gap is asked for by range only once it has lasted this long (a reorder in flight closes sooner).
+ const GAP_WAIT_NS: i64 = 150_000_000;
+ /// How long a hinted fetch stays asked for before it is dropped.
