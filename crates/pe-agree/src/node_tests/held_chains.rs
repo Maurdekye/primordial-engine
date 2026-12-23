@@ -8,12 +8,17 @@ use pe_seams::ChainId;
 
 /// Member 0 of two, started from a world at frame 240, with member 1's keys.
 fn joiner(seed: u64) -> (TestKeys, Node) {
+    joiner_with(seed, |_| Vec::new())
+}
+
+/// [`joiner`], whose world's heads `heads` gives.
+fn joiner_with(seed: u64, heads: impl Fn(&TestKeys) -> Vec<pe_seams::ChainHead>) -> (TestKeys, Node) {
     let keys = TestKeys::new(seed, 2);
     let line = LineId::origin();
     let genesis = Cut { at: CutRef { line, height: 0, frame: Frame(0) }, heads: Vec::new() };
     let cfg = NodeConfig::new(line, keys.sorted_keys(), genesis);
     let table = keys.sorted_keys().into_iter().map(|k| (k, 1)).collect();
-    let base = crate::JoinBase { frame: Frame(240), table, heads: Vec::new() };
+    let base = crate::JoinBase { frame: Frame(240), table, heads: heads(&keys) };
     let node = Node::join_at(cfg, base, Box::new(keys.signer(0)), Box::new(keys.clone()), HostTime(0));
     (keys, node)
 }
@@ -75,6 +80,43 @@ fn a_held_chain_is_not_asked_for_and_does_not_limit_the_bound() {
     Agreement::hold_fetch(&mut node, Default::default());
     assert!(asks(&mut node, 20_000, 23_000) > 0, "nobody was asked once it was let go");
     assert_eq!(Agreement::horizon_but_held(&node), Some(Frame(260)));
+}
+
+/// (pe-app's rows of a joiner who takes a merged world) Member 1 has done nothing since before the base, whose heads name the
+/// end of its chain; of the chain itself this member was only sent an old action. h goes by member 1's announcements, as for
+/// any idle member. Red with a chain passed over for being in the log at all: h stands at the base for good, and a joiner
+/// never asks for the next merged world.
+#[test]
+fn an_idle_member_whose_head_only_the_base_names_does_not_hold_h() {
+    let chain = |keys: &TestKeys| {
+        let mut x = EntryBuilder::new(keys, 1);
+        (0..3u64).map(|i| x.next(Class::Input, Frame(100 + i), Bytes::from_static(b"x"))).collect::<Vec<_>>()
+    };
+    let head = |e: &SignedEntry| pe_seams::ChainHead {
+        chain: e.entry.chain,
+        author: e.entry.author,
+        seq: e.entry.seq,
+        entry: e.id(),
+    };
+    let (keys, mut node) = joiner_with(9605, |keys| vec![head(&chain(keys)[2])]);
+    let one = keys.key(1);
+    let xs = chain(&keys);
+    let clock = Clock(60);
+    Agreement::stepped(&mut node, Frame(1_000));
+    give(&mut node, one, &xs[..1], 17_000);
+    let mut h = crate::codec::Heads {
+        author: one,
+        next: Frame(1_000),
+        back: Frame(0),
+        chains: vec![head(&xs[2])],
+        sig: pe_seams::Signature([0; 64]),
+    };
+    h.sig = pe_seams::Signer::sign(&keys.signer(1), &crate::codec::heads_signing_bytes(LineId::origin(), &h));
+    let bytes = Bytes::from(encode(&Wire::Heads(h)));
+    node.receive(one, Lane::Protocol, &bytes, HostTime(17_000 * MS)).expect("taken");
+    let _ = Agreement::tick(&mut node, HostTime(17_020 * MS), &clock);
+    let h = EntrySource::horizon(&node);
+    assert!(h >= Some(Frame(1_000)), "h stands at {h:?}");
 }
 
 /// What a world lacks of each chain, by its heads: past the head, over a hole too, and only from below the frame asked. A

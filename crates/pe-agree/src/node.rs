@@ -1360,7 +1360,9 @@ impl Node {
         if let Some((next, cs, _)) = ann {
             for c in cs {
                 let key = ChainKey { author: *m, chain: c.chain };
-                if keys.contains(&key) {
+                // One counted above. The log can hold a chain's old entries and not its head: a joiner is sent what an idle
+                // member did before its base, while its world names the end.
+                if keys.contains(&key) && head(&key).is_some() {
                     continue;
                 }
                 if but.contains(&c.chain) {
