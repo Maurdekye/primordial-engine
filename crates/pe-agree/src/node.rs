@@ -3876,9 +3876,9 @@ impl Node {
     }
 
     /// (M3 A8, 1i) The `Returned` events for the keys present in both `old` and `now`: one whose newest opening is a later
-    /// `Return` than told before came back; one whose told `Return` opens nothing any more is back in its earlier
-    /// membership. Keeps the openings told. Whether it raised any. Not while a re-base folds again: `end_relink`
-    /// compares across the whole of it.
+    /// `Return` than told before came back, or a later `Admit` that lets in a new game of it ([`Node::let_in_again`]); one
+    /// whose told `Return` opens nothing any more is back in its earlier membership. Keeps the openings told. Whether it
+    /// raised any. Not while a re-base folds again: `end_relink` compares across the whole of it.
     fn report_returns(&mut self, old: &[MemberKey], now: &[MemberKey]) -> bool {
         let base = self.fold.base();
         let mut openings = BTreeMap::new();
@@ -3894,7 +3894,8 @@ impl Node {
         for k in now.iter().filter(|k| old.contains(k)) {
             let (before, after) = (was.get(k).copied(), self.openings.get(k).copied());
             if after > before {
-                if let Some(o) = after.filter(|o| o.by_return && o.at.0 >= was_base) {
+                let new = |o: &pe_seams::Opening| o.by_return || self.let_in_again(k, before, o.at.0);
+                if let Some(o) = after.filter(|o| o.at.0 >= was_base && new(o)) {
                     raised.push((*k, o.at, false));
                 }
             } else if let Some(o) = before.filter(|o| before != after && o.by_return && o.at.0 >= base)
@@ -3932,6 +3933,24 @@ impl Node {
             }
         }
         !raised.is_empty()
+    }
+
+    /// Whether `k`'s newest `Admit`, at `at`, later than its opening `before` (`None`: a member since the start or the base),
+    /// lets in a new game: this member takes in at one step that `k` left, or was removed, and was let in again, as one
+    /// does that was away for it. It isn't so where
+    /// - this member was let in after that itself, and only its world is from before `k` left: it never met the old game, and
+    ///   the link it has is the new one's;
+    /// - the `Admit` that opened `k`'s membership before isn't allowed any more, or is gone from the fold: two admins let the
+    ///   same game in at once, and it is a member by the other one now. (Gone, on a fork's losing branch, *and* `k` came
+    ///   back from a new game all the same: that goes untold.)
+    ///
+    /// Never this member's own key: its own game's admission can come to it that way, when its world is from before it, and
+    /// "came back" would tell it that another game took its place.
+    fn let_in_again(&self, k: &MemberKey, before: Option<pe_seams::Opening>, at: Frame) -> bool {
+        let stands = |o: pe_seams::Opening| {
+            o.by_return || o.at.0 < self.fold.base() || self.fold.let_in_at(k, o.at.0) == Some(true)
+        };
+        *k != self.me && at > self.came_in && before.is_none_or(stands)
     }
 
     /// This node's game came in by the `Admit` stamped `at`, as its admitter told it. Its announcements name it: its own fold

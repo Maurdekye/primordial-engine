@@ -3894,6 +3894,128 @@ mod tests {
         }
     }
 
+    /// (The two-minute case of 2026-12-23) D was away while B left and was let in again by A. It learns of both at one
+    /// step, so B is a member before and after. B's new game gets its link, whether its dial comes before that or after,
+    /// and keeps it. Red before: D was told of nothing, took the new game for a stranger's and refused every dial of it, so
+    /// the two never had a direct link again.
+    ///
+    /// Let in after B came back itself, and learning of it only because its world is from before (`Since`), D never met the
+    /// old game: the link it has is the new game's, and stays. Red if D is told then too: it closes the link.
+    #[test]
+    fn a_new_game_let_in_while_this_member_was_away_gets_its_link() {
+        struct Empty;
+        impl WorldFacts for Empty {
+            fn holds_scripts(&self) -> bool {
+                false
+            }
+            fn join_scripts(&self) -> Vec<JoinScript> {
+                Vec::new()
+            }
+        }
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Case {
+            DialFirst,
+            NewsFirst,
+            Since,
+        }
+        for case in [Case::DialFirst, Case::NewsFirst, Case::Since] {
+            let (mut d, mut b, mut hook, mut node) = awaiting_donor(true);
+            let (host, me, back) = (crate::clock::shared(), d.me, b.me);
+            let clock = crate::clock::LocalClock::new(HostTime(host().0 - 15_000_000_000), RATE);
+            let (id_a, id_b) = (Identity::from_seed(&[73; 32]), Identity::from_seed(&[72; 32]));
+            let a = pe_seams::Signer::key(&id_a);
+            assert_eq!(pe_seams::Signer::key(&id_b), back);
+            let mut table = vec![(me, pe_seams::ROLE_ADMIN | 1), (back, 1), (a, pe_seams::ROLE_ADMIN | 1)];
+            table.sort();
+            Agreement::rebase(&mut node, pe_seams::Frame(600), &table, &[]).expect("a base");
+            let _ = Agreement::tick(&mut node, host(), &clock);
+            if case == Case::Since {
+                node.let_in(pe_seams::Frame(700));
+            }
+            let line = Agreement::line(&node);
+            let first = |id: &Identity, stamp: u64, payload: bytes::Bytes| {
+                let (author, nonce) = (pe_seams::Signer::key(id), [9; 32]);
+                let entry = pe_seams::Entry {
+                    line,
+                    author,
+                    chain: pe_seams::ChainId::new(line, author, nonce),
+                    seq: 1,
+                    prev: None,
+                    nonce: Some(nonce),
+                    domain: pe_seams::DomainId(0),
+                    stamp: pe_seams::Frame(stamp),
+                    class: pe_seams::Class::Protocol,
+                    payload,
+                };
+                entry.sign(id)
+            };
+            let left = first(&id_b, 610, bytes::Bytes::from(pe_seams::leave_payload(&[])));
+            let admit = first(&id_a, 640, pe_seams::Admit::new(back, 1).encode());
+            let learns = |hook: &mut MemberHook, node: &mut Node| {
+                // What let it in alone changes nothing: for D it is a member still.
+                for e in [&admit, &left] {
+                    let wire = pe_agree::codec::encode(&pe_agree::codec::Wire::Entries(vec![e.clone()]));
+                    node.receive(a, pe_seams::Lane::Action, &bytes::Bytes::from(wire), host()).expect("taken");
+                    let _ = Agreement::tick(node, host(), &clock);
+                }
+                assert_eq!(node.membership_of(back).and_then(|m| m.opened).map(|o| o.at.0.0), Some(640));
+                let events = Agreement::events(node);
+                hook.on_agree_events(&events, node, pe_seams::Frame(900), u64::from(RATE.hz()), hook.now);
+                events
+            };
+            let told = |events: &[pe_seams::AgreeEvent]| {
+                let who = |e: &&pe_seams::AgreeEvent| matches!(e, pe_seams::AgreeEvent::Returned { member, undone: false, .. } if *member == back);
+                events.iter().filter(who).count()
+            };
+            let mut news = (case == Case::NewsFirst).then(|| told(&learns(&mut hook, &mut node)));
+            b.command(Command::Connect { peer: me, addrs: d.addrs.clone() }).unwrap();
+            let until = Instant::now() + Duration::from_secs(10);
+            let mut up: Option<Instant> = None;
+            while up.is_none_or(|t| t.elapsed() < Duration::from_secs(1)) {
+                for e in b.handle.events() {
+                    if let NetEvent::JoinRequest { peer, .. } = e {
+                        b.command(Command::Admit { peer, welcome: hook.welcome.clone() }).unwrap();
+                    }
+                }
+                for e in d.handle.events() {
+                    match &e {
+                        NetEvent::LinkUp { peer } if *peer == back => up = Some(Instant::now()),
+                        NetEvent::LinkDown { peer } => panic!("{case:?}: {peer:?}'s link went down"),
+                        _ => {}
+                    }
+                    // As pe-net says where the game it knows as B's is the old one; it knows none once that has given way.
+                    let e = match e {
+                        NetEvent::JoinRequest { peer, hello, from, .. } if case == Case::DialFirst => {
+                            NetEvent::JoinRequest { peer, hello, from, game: pe_seams::PeerGame::Other }
+                        }
+                        e => e,
+                    };
+                    hook.on_event(&e, &mut node, &Empty);
+                    if case == Case::DialFirst && news.is_none() && hook.returning.contains_key(&back) {
+                        hook.tick_joiners(Vec::new(), &node);
+                        assert!(hook.returning.contains_key(&back), "it waits for what let it in");
+                        news = Some(told(&learns(&mut hook, &mut node)));
+                        // Past the wait without sleeping through it: nothing is left to refuse.
+                        hook.now = hook.now.plus(HOLD);
+                        hook.tick_joiners(Vec::new(), &node);
+                    }
+                }
+                if case == Case::Since && up.is_some() && news.is_none() {
+                    news = Some(told(&learns(&mut hook, &mut node)));
+                }
+                while let Some(event) = hook.control.poll_lifecycle() {
+                    assert!(
+                        !matches!(event, Lifecycle::Refused { by_me: true, .. }),
+                        "{case:?}: D refused B: {event:?}"
+                    );
+                }
+                assert!(Instant::now() < until, "{case:?}: no link between D and B, told {news:?}");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(news, Some(usize::from(case != Case::Since)), "{case:?}: told that B came back");
+        }
+    }
+
     /// B's checks on a welcome into a running session (app.md 4): each altered part is refused, naming it, before B
     /// says it is ready. Members other than the invite's pin are taken (an invite from before the players changed,
     /// joins at n >= 3): they came over the connection the invite's key pinned.

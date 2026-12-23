@@ -1949,8 +1949,14 @@ automatic removal of a silent member (below); `Rechain` is not built yet.
   come, and a Private domain's list is untouched.
   - The member's chains from before stay in the log and count as a departed author's: h isn't held by them, no promise
     of the new game's covers them, and its signature pairs start afresh.
-  - `AgreeEvent::Returned` tells it, with `undone` when a late kick of its author takes the effect away. The new game
-    knows its own return (`Node::came_back`) and judges it in its own fold, also when its start lay above it.
+  - `AgreeEvent::Returned` tells it, with `undone` when a late kick of its author takes the effect away. The same event
+    tells of another member that left, or was removed, and was let in again by an `Admit`, all while this one was
+    away: it learns of both at one step, so for it that member was one before and after, and only the new game's link is
+    right from then on. It isn't told where the opening moves on because the first of two `Admit`s turned out void: that is
+    the same game (`Node::let_in_again`). Nor is a member told that was itself let in after that, in a world from before
+    it: it never met the old game. Nor is a member of itself: "came back" means there that another game took its
+    place. The new game knows its own return (`Node::came_back`) and judges it in its own fold, also when its start lay
+    above it.
 - **In pe-agree, `Admit`** (coordinator; shape, after
   @fable-reviewer):
   - **The entry.** A class Protocol entry whose payload is pe-seams' `gov::Admit`: a tag (`pe.agree.admit/`, delimited so no other tag starts with it), a format

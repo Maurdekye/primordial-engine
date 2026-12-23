@@ -365,6 +365,162 @@ fn a_member_who_missed_a_leave_accuses_nobody() {
     }
 }
 
+/// Who is a member, as member `i` was told of `k` since this was last asked.
+fn told_of(s: &mut Sim, i: usize, k: MemberKey) -> Vec<AgreeEvent> {
+    let mut events = std::mem::take(&mut s.events[i]);
+    events.extend(s.nodes[i].events());
+    events.retain(|e| {
+        matches!(e, AgreeEvent::Joined { member, .. } | AgreeEvent::Left { member, .. } | AgreeEvent::Kicked { member, .. }
+            | AgreeEvent::Returned { member, .. } if *member == k)
+    });
+    events
+}
+
+/// (The two-minute case of 2026-12-23: the two never got their direct link back) The judge was away while member 1 left and
+/// was let in again, and learns of both at one step: member 1 is a member before and after. It is told that member 1 came
+/// back, once, so the app takes the new game's link for member 1's. Twice let in, it is told of the last. A member that was
+/// there is told of each by itself. Red with only a `Return` told of.
+#[test]
+fn a_member_who_was_away_is_told_that_another_came_back_as_a_new_game() {
+    for twice in [false, true] {
+        let mut b = behind(746 + u64::from(twice), true, true);
+        let (k0, k1) = (b.s.keys.key(0), b.s.keys.key(1));
+        if twice {
+            let _ = leave(&mut b.s, 1);
+            run_for(&mut b.s, 1_500);
+            b.s.cut_off = Some(1);
+            run_for(&mut b.s, 1_000);
+            let _ = admit(&mut b.s, 0, 1, 1);
+            b.admitted = *b.s.submitted_at[0].last().unwrap();
+            run_for(&mut b.s, 1_000);
+            b.s.submitted[1].clear();
+            b.s.submitted_at[1].clear();
+            b.s.cut_off = None;
+            b.s.builders[1] = EntryBuilder::restarted(&b.s.keys, 1, 2);
+            starts(&mut b.s, 1, &[0], &[0, 2]);
+            b.s.every_ms[1] = 50;
+            run_for(&mut b.s, 1_000);
+        }
+        let _ = told_of(&mut b.s, 2, k1);
+        let at = |f: u64| b.s.nodes[0].entries_at(Frame(f)).map(|v| v.to_vec()).unwrap_or_default();
+        let all: Vec<_> = (0..present(&b.s).0).flat_map(at).filter(|e| !b.s.nodes[2].holds(&e.id())).collect();
+        let (of_0, of_1): (Vec<_>, Vec<_>) = all.into_iter().partition(|e| e.entry.author == k0);
+        // What let it in first, then its leaving: only that one opens it anew.
+        for es in of_0.chunks(50).chain(of_1.chunks(50)) {
+            give_all(&mut b.s, es.to_vec());
+        }
+        let told = told_of(&mut b.s, 2, k1);
+        let came = AgreeEvent::Returned { member: k1, at: b.admitted, by: k0, undone: false };
+        assert_eq!(told.last(), Some(&came), "twice {twice}: {told:?}");
+        // Its two leavings come in one after the other, or at one step.
+        assert!((1..=1 + usize::from(twice)).contains(&told.len()), "twice {twice}: {told:?}");
+        assert!(
+            told.iter().all(|e| matches!(e, AgreeEvent::Returned { undone: false, .. })),
+            "twice {twice}: {told:?}"
+        );
+        let there = told_of(&mut b.s, 0, k1);
+        assert!(!there.iter().any(|e| matches!(e, AgreeEvent::Returned { .. })), "twice {twice}: {there:?}");
+        b.ends_well(&format!("twice {twice}"));
+    }
+}
+
+/// Two admins let a player in at once, and the first of them turns out to have been kicked just before. The player is a
+/// member by the second from then on, and it is the same game: nobody is told that it came back, so its link stands. Red
+/// with every later `Admit` told of.
+#[test]
+fn a_player_whose_first_admission_turns_out_void_has_not_come_back() {
+    let mut s = Sim::with_joiners(4, 3, 749);
+    s.run(2_000);
+    let k3 = s.keys.key(3);
+    s.slow_links = vec![(0, 1, 400, 0), (1, 0, 400, 0)];
+    s.mute = Some((2, s.now / MS, s.now / MS + 2_500));
+    let _ = super::remove::remove(&mut s, 2, 0, RemoveReason::Admin);
+    run_for(&mut s, 60);
+    let _ = admit(&mut s, 0, 3, 1);
+    let first = *s.submitted_at[0].last().unwrap();
+    run_for(&mut s, 60);
+    let _ = admit(&mut s, 1, 3, 1);
+    let second = *s.submitted_at[1].last().unwrap();
+    assert!(first < second, "{first:?}, {second:?}");
+    let opening = |s: &Sim| Agreement::membership_of(&s.nodes[1], k3).and_then(|m| m.opened).map(|o| o.at.0);
+    run_for(&mut s, 1_500);
+    assert_eq!(opening(&s), Some(first), "a member by the first");
+    let _ = told_of(&mut s, 1, k3);
+    run_for(&mut s, 3_000);
+    assert_eq!(opening(&s), Some(second), "by the second, now that the kick is known");
+    assert_eq!(told_of(&mut s, 1, k3), vec![]);
+}
+
+/// Member 2 is let in after member 1 came back, and takes a world from before member 1 left. It never met the old game, so
+/// it isn't told that member 1 came back: its app would close the link to the only game it knows. Red if it is told
+/// whatever it was let in at.
+#[test]
+fn a_joiner_let_in_after_another_came_back_is_not_told_of_it() {
+    let mut a = again(751);
+    let (k0, k1) = (a.s.keys.key(0), a.s.keys.key(1));
+    a.join();
+    let own = a.s.let_in[2].expect("let in");
+    assert!(own > a.admitted, "{own:?}, {:?}", a.admitted);
+    a.s.nodes[2].let_in(own);
+    let before = Frame(a.old[a.old.len() / 2].entry.stamp.0);
+    let table = vec![(k0, pe_seams::ROLE_ADMIN | 1), (k1, pe_seams::ROLE_ADMIN | 1)];
+    let mut heads = heads_below(&a.s, &[0], before);
+    let last = a.old.iter().rfind(|e| e.entry.stamp < before).expect("one");
+    heads.push(ChainHead { chain: a.end.chain, author: k1, seq: last.entry.seq, entry: last.id() });
+    a.s.nodes[2].rebase(crate::JoinBase { frame: before, table, heads });
+    let at = |f: u64| a.s.nodes[0].entries_at(Frame(f)).map(|v| v.to_vec()).unwrap_or_default();
+    let all: Vec<_> = (before.0..present(&a.s).0).flat_map(at).collect();
+    let (of_0, of_1): (Vec<_>, Vec<_>) = all.into_iter().partition(|e| e.entry.author == k0);
+    for es in of_0.chunks(50).chain(of_1.chunks(50)) {
+        give_all(&mut a.s, es.to_vec());
+    }
+    let opening = Agreement::membership_of(&a.s.nodes[2], k1).and_then(|m| m.opened).map(|o| o.at.0);
+    assert_eq!(opening, Some(a.admitted), "it knows of the leaving and the return");
+    let told = told_of(&mut a.s, 2, k1);
+    assert!(!told.iter().any(|e| matches!(e, AgreeEvent::Returned { .. })), "{told:?}");
+    joins_the_rest(a, "let in after the return");
+}
+
+/// Member 1's new game takes a world from before its own leaving, and gets what let it in before the leaving. It is told
+/// nothing of itself: "came back" would say that another game took its place, and end it for good. Red with its own key
+/// told of too, whatever this game was let in at.
+#[test]
+fn a_new_game_with_a_world_from_before_its_leaving_is_told_nothing_of_itself() {
+    let mut a = again(748);
+    let (k0, k1) = (a.s.keys.key(0), a.s.keys.key(1));
+    a.s.every_ms[1] = 0;
+    let before = Frame(a.old[a.old.len() / 2].entry.stamp.0);
+    let table = vec![(k0, pe_seams::ROLE_ADMIN | 1), (k1, pe_seams::ROLE_ADMIN | 1)];
+    let mut heads = heads_below(&a.s, &[0], before);
+    let last = a.old.iter().rfind(|e| e.entry.stamp < before).expect("one");
+    heads.push(ChainHead { chain: a.end.chain, author: k1, seq: last.entry.seq, entry: last.id() });
+    let at = |f: u64| a.s.nodes[0].entries_at(Frame(f)).map(|v| v.to_vec()).unwrap_or_default();
+    let all: Vec<_> = (before.0..present(&a.s).0).flat_map(at).collect();
+    let (of_0, of_1): (Vec<_>, Vec<_>) = all.into_iter().partition(|e| e.entry.author == k0);
+    let _ = told_of(&mut a.s, 1, k1);
+    a.s.nodes[1].rebase(crate::JoinBase { frame: before, table, heads });
+    a.s.absent[1] = true;
+    for es in of_0.chunks(50).chain(of_1.chunks(50)) {
+        let bytes = Bytes::from(encode(&Wire::Entries(es.to_vec())));
+        a.s.nodes[1].receive(k0, Lane::Action, &bytes, HostTime(a.s.now)).expect("taken");
+        for _ in 0..5 {
+            run_for(&mut a.s, 50);
+            let (now, clock) = (HostTime(a.s.now), a.s.clock);
+            let _ = a.s.nodes[1].tick(now, &clock);
+        }
+    }
+    a.s.absent[1] = false;
+    run_for(&mut a.s, 3_000);
+    let told = told_of(&mut a.s, 1, k1);
+    assert_eq!(told, vec![], "of itself");
+    assert_eq!(heads_of(&a.s, 1).back, a.admitted, "it names its admission");
+    // Member 2 was let in meanwhile, and all wait for it until it runs.
+    a.join();
+    let at = Frame(present(&a.s).0 - 30);
+    a.base(at);
+    joins_the_rest(a, "a world from before its leaving");
+}
+
 /// As above, with nothing of member 1's first game held, and an entry of it comes inside a proof that somebody made of it and
 /// the new announcement. An announcement proves nothing about what came before its game. Red without the lower bound
 /// from `back` in `take_promise_proof`.
@@ -527,6 +683,10 @@ fn a_player_two_admins_let_in_at_once_counts_for_everybody() {
         }
         let blamed = |e: &AgreeEvent| matches!(e, AgreeEvent::BrokenPromise { .. });
         assert!(!s.events.iter().flatten().any(blamed), "kicked {kicked}: nobody is blamed");
+        // It is a member by the first `Admit` where the second's admin turned out to be kicked, by the second where only
+        // that one is left: the same game either way, so nobody is told that it came back.
+        let back = |e: &AgreeEvent| matches!(e, AgreeEvent::Returned { .. });
+        assert!(!s.events.iter().flatten().any(back), "kicked {kicked}: nobody came back");
     }
 }
 
