@@ -335,6 +335,7 @@ impl Joiner {
     /// A `patient` one asks a silent holder again, as a history fetch does, until `T_join`: for a machine that knows its
     /// world lacks something, a world taken is the only way back, and the others may be busy with the same late actions
     /// for longer than [`ASK_LIMIT`].
+    #[allow(clippy::too_many_arguments)]
     pub fn take(
         line: LineId,
         rate_hz: u64,
