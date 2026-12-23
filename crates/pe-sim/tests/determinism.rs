@@ -3,8 +3,8 @@
 
 mod scenario;
 
-use pe_core::{Frame, ObjectId};
 use pe_core::hash::Hasher;
+use pe_core::{Frame, ObjectId};
 use pe_sim::{SimStore, Snapshot, Transform};
 use scenario::*;
 
