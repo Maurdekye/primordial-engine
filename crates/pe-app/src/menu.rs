@@ -347,6 +347,8 @@ pub struct Menu {
     message: Option<String>,
     /// A press that waits for its second press (Quit, Join): the button, and the Unix second it lapses after.
     confirm: Option<(u32, u64)>,
+    /// What that button also says while somebody may lose touch with the others ([`crate::unlinked`]), as of its press.
+    cut_off: Option<String>,
     /// A relaunch or quit is under way: the buttons are off.
     leaving: bool,
     /// Dash pose in the drawn playspace. Recompute only at placement or during a drag.
@@ -564,6 +566,7 @@ impl Menu {
             wrist: None,
             message: None,
             confirm: None,
+            cut_off: None,
             leaving: false,
             attachment: None,
             camera_parent: false,
@@ -1000,10 +1003,34 @@ impl Menu {
         if self.leaving {
             spec.buttons.iter_mut().for_each(|x| x.enabled = false);
         }
+        spec.lines.extend(self.cut_off_lines(now_unix));
         if let Some(m) = &self.message {
             spec.lines.extend(m.lines().map(crate::player_name::dress));
         }
         spec
+    }
+
+    /// Who may lose touch with the others if `b` leaves now ([`crate::unlinked`]). Quit and Restart leave every domain this
+    /// machine is in, the other buttons only the present one.
+    fn cut_off_by(&self, b: u32) -> Vec<pe_seams::MemberKey> {
+        let Some(view) = self.host.sessions() else { return Vec::new() };
+        let mut who = match b {
+            id::QUIT | id::RESTART | id::LEAVE | id::NEW_SESSION => view.unlinked,
+            _ => return Vec::new(),
+        };
+        if matches!(b, id::QUIT | id::RESTART) {
+            who.extend(view.connected.into_iter().flat_map(|c| c.unlinked));
+            who.sort_unstable();
+            who.dedup();
+        }
+        who
+    }
+
+    /// The question's lines about them: as they were at the press, for as long as they are true.
+    fn cut_off_lines(&self, now_unix: u64) -> Vec<String> {
+        let asked = self.confirm.filter(|(b, until)| now_unix <= *until && !self.cut_off_by(*b).is_empty());
+        let text = asked.and(self.cut_off.as_deref()).map(crate::player_name::dress).unwrap_or_default();
+        crate::sessions_page::wrapped(&text, 41)
     }
 
     /// A press waiting for its second says so on its button.
@@ -1015,6 +1042,8 @@ impl Menu {
             x.label = match c {
                 id::QUIT => "Press again to quit".into(),
                 id::RESTART => "Press again to restart".into(),
+                id::LEAVE | id::NEW_SESSION if self.cut_off_by(c).is_empty() => return,
+                id::LEAVE | id::NEW_SESSION => "Press again to leave".into(),
                 _ => "Press again to join".into(),
             };
         }
@@ -1079,6 +1108,7 @@ impl Menu {
                     x.enabled = false;
                 }
             }
+            lines.extend(self.cut_off_lines(now_unix));
             if let Some(m) = &self.message {
                 lines.extend(m.lines().map(crate::player_name::dress));
             }
@@ -1126,6 +1156,7 @@ impl Menu {
                 x.enabled = false;
             }
         }
+        lines.extend(self.cut_off_lines(now_unix));
         if let Some(m) = &self.message {
             lines.extend(m.lines().map(crate::player_name::dress));
         }
@@ -1204,7 +1235,18 @@ impl Menu {
         let confirmed = self.confirm.take().is_some_and(|(c, until)| c == b && now <= until);
         let view = self.host.sessions();
         let ingame = view.is_some();
+        if !confirmed {
+            self.cut_off = crate::unlinked::warning(&self.cut_off_by(b));
+            if let Some(w) = &self.cut_off {
+                self.host.log(&format!("menu: {}: {w}", button_name(b)));
+            }
+        }
         let msg = match b {
+            // Leaving goes at once, but for somebody who may lose touch: then the second press does.
+            id::NEW_SESSION | id::LEAVE if !confirmed && self.cut_off.is_some() => {
+                self.confirm = Some((b, now + CONFIRM_S));
+                Some(String::new())
+            }
             id::NEW_SESSION | id::LEAVE if ingame => {
                 self.host.relaunch(Relaunch::NewSession);
                 Some(String::new())
@@ -2414,6 +2456,7 @@ mod tests {
                         joining: false,
                         entering: false,
                         behind_s: None,
+                        unlinked: Vec::new(),
                         port: None,
                         line: None,
                     })
@@ -2465,6 +2508,21 @@ mod tests {
         menu.sessions_page = Default::default();
         let view = sessions(&mut menu, false);
         check(&menu, Some(view), "Sessions as a joiner", 1120, None);
+        // The question before leaving, for three players.
+        let (mut menu, _, state) = in_game(Err("x".into()));
+        let who = [2, 3, 4].map(|i| pe_seams::MemberKey([i; 32])).to_vec();
+        state.lock().unwrap().role = Some(crate::session::Role::Joiner { opener: pe_seams::MemberKey([1; 32]) });
+        state.lock().unwrap().unlinked = who;
+        for b in [id::QUIT, id::LEAVE] {
+            menu.press(b);
+            // A page of its own each time: one that is shown already is drawn anew off this thread.
+            menu.sessions_page = Default::default();
+            menu.section = Section::Leave;
+            check(&menu, None, "Leave, asked first", 960, None);
+            menu.section = Section::Sessions;
+            let view = sessions(&mut menu, false);
+            check(&menu, Some(view), "Sessions, asked first", 1120, None);
+        }
     }
 
     /// What the menu did to its host, without its log lines.
@@ -3306,6 +3364,83 @@ mod tests {
         assert!(calls(&log).is_empty(), "closing the menu took it back");
         n.press(id::QUIT);
         assert_eq!(calls(&log), ["quit"]);
+    }
+
+    /// While a player may lose touch with the others, Leave, New session, Quit and Restart name them first, and a second
+    /// press always goes. The line is as it was at the press while others join it, and goes when it is no longer true.
+    #[test]
+    fn leaving_asks_while_somebody_may_lose_touch() {
+        let [c, x] = [2, 3].map(|i| pe_seams::MemberKey([i; 32]));
+        let joined = crate::session::Role::Joiner { opener: pe_seams::MemberKey([1; 32]) };
+        let says = |m: &Menu, who: &[pe_seams::MemberKey]| {
+            let text = crate::player_name::dress(&crate::unlinked::warning(who).unwrap());
+            [m.spec(1_000), m.page_of(Section::Leave, 1_000)].iter().all(|s| s.lines.join(" ").contains(&text))
+        };
+        let quiet = |m: &Menu| !m.spec(1_000).lines.iter().any(|l| l.contains("lose touch") || l.contains("connected"));
+        let own = in_game(Err("x".into())).2.lock().unwrap().role.clone();
+        for (b, role, goes) in [
+            (id::LEAVE, Some(joined.clone()), "relaunch NewSession"),
+            (id::NEW_SESSION, own, "relaunch NewSession"),
+            (id::QUIT, Some(joined.clone()), "quit"),
+        ] {
+            let (mut m, log, view) = in_game(Err("x".into()));
+            view.lock().unwrap().role = role;
+            view.lock().unwrap().unlinked = vec![c];
+            assert!(quiet(&m), "nothing before the press");
+            m.press(b);
+            assert!(calls(&log).is_empty() && says(&m, &[c]), "{:?}", m.spec(1_000).lines);
+            view.lock().unwrap().unlinked = vec![c, x];
+            assert!(says(&m, &[c]), "it doesn't change while it is read");
+            m.press(b);
+            assert_eq!(calls(&log), [goes], "the second press goes");
+        }
+        // Once everybody is connected the line goes, and Leave needs no second press.
+        let (mut m, log, view) = in_game(Err("x".into()));
+        view.lock().unwrap().role = Some(joined);
+        view.lock().unwrap().unlinked = vec![c];
+        m.press(id::LEAVE);
+        let label = |m: &Menu| m.spec(1_000).buttons[0].label.clone();
+        assert_eq!(label(&m), "Press again to leave");
+        view.lock().unwrap().unlinked.clear();
+        assert!(quiet(&m) && label(&m) == LEAVE_DOMAIN, "{:?}", m.spec(1_000));
+        m.press(id::LEAVE);
+        assert_eq!(calls(&log), ["relaunch NewSession"]);
+    }
+
+    /// With nobody to cut off, Leave goes at the first press, as always.
+    #[test]
+    fn leaving_goes_at_once_with_everybody_connected() {
+        let (mut m, log, view) = in_game(Err("x".into()));
+        view.lock().unwrap().role = Some(crate::session::Role::Joiner { opener: pe_seams::MemberKey([1; 32]) });
+        m.press(id::LEAVE);
+        assert_eq!(calls(&log), ["relaunch NewSession"]);
+    }
+
+    /// Quit leaves the domains in the background too, so somebody there counts for it, and not for Leave.
+    #[test]
+    fn quit_asks_for_a_domain_in_the_background_and_leave_does_not() {
+        let c = pe_seams::MemberKey([2; 32]);
+        let (mut m, log, view) = in_game(Err("x".into()));
+        view.lock().unwrap().role = Some(crate::session::Role::Joiner { opener: pe_seams::MemberKey([1; 32]) });
+        view.lock().unwrap().connected = vec![crate::session::Connected {
+            home: true,
+            id: 7,
+            label: "My Domain".into(),
+            role: crate::session::Role::Alone,
+            ready: true,
+            joining: false,
+            entering: false,
+            behind_s: None,
+            unlinked: vec![c],
+            port: None,
+            line: None,
+        }];
+        m.press(id::QUIT);
+        let text = crate::player_name::dress(&crate::unlinked::warning(&[c]).unwrap());
+        assert!(m.spec(1_000).lines.join(" ").contains(&text), "{:?}", m.spec(1_000).lines);
+        assert_eq!(m.cut_off_by(id::RESTART), [c], "and so does Restart");
+        m.press(id::LEAVE);
+        assert_eq!(calls(&log), ["relaunch NewSession"], "it stays in that one");
     }
 
     /// A first press that lapsed is a first press again (FakeHost's clock: `now`).

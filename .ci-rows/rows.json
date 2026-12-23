@@ -1,0 +1,184 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "782e402f6ac9c43bbf7cb2399c7acc62904ef525",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::whoever_",
+    "sim::tests::a_hole_somebody",
+    "sim::tests::a_player_cut_off",
+    "sim::tests::a_joiner_doesn",
+    "sim::tests::the_only_world",
+    "--nocapture",
+    "--test-threads=8"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "782e402f6ac9c43bbf7cb2399c7acc62904ef525",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::whoever_",
+    "sim::tests::a_hole_somebody",
+    "sim::tests::a_player_cut_off",
+    "sim::tests::a_joiner_doesn",
+    "sim::tests::the_only_world",
+    "--nocapture",
+    "--test-threads=8"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "782e402f6ac9c43bbf7cb2399c7acc62904ef525",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::whoever_",
+    "sim::tests::a_hole_somebody",
+    "sim::tests::a_player_cut_off",
+    "sim::tests::a_joiner_doesn",
+    "sim::tests::the_only_world",
+    "--nocapture",
+    "--test-threads=8"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "782e402f6ac9c43bbf7cb2399c7acc62904ef525",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::whoever_",
+    "sim::tests::a_hole_somebody",
+    "sim::tests::a_player_cut_off",
+    "sim::tests::a_joiner_doesn",
+    "sim::tests::the_only_world",
+    "--nocapture",
+    "--test-threads=8"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 5",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "782e402f6ac9c43bbf7cb2399c7acc62904ef525",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::whoever_",
+    "sim::tests::a_hole_somebody",
+    "sim::tests::a_player_cut_off",
+    "sim::tests::a_joiner_doesn",
+    "sim::tests::the_only_world",
+    "--nocapture",
+    "--test-threads=8"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 6",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "782e402f6ac9c43bbf7cb2399c7acc62904ef525",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::whoever_",
+    "sim::tests::a_hole_somebody",
+    "sim::tests::a_player_cut_off",
+    "sim::tests::a_joiner_doesn",
+    "sim::tests::the_only_world",
+    "--nocapture",
+    "--test-threads=8"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 7",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "782e402f6ac9c43bbf7cb2399c7acc62904ef525",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::whoever_let_go_and_somebody_who_has_it_after_all_end_up_in_one_world",
+    "--exact",
+    "--include-ignored",
+    "--nocapture",
+    "--test-threads=1"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 8",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "782e402f6ac9c43bbf7cb2399c7acc62904ef525",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::whoever_let_go_and_somebody_who_has_it_after_all_end_up_in_one_world",
+    "--exact",
+    "--include-ignored",
+    "--nocapture",
+    "--test-threads=1"
+   ],
+   "patch": null
+  }
+ ]
+}
