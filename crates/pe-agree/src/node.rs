@@ -834,7 +834,9 @@ pub struct Node {
     own_return: Option<(Frame, MemberKey, bool)>,
     /// The `Admit` or `Return` this game was told it came in by, which its announcements name ([`codec::Heads::back`],
     /// [`Node::own_back`]); 0: none, a member since the start.
-    came_in: std::cell::Cell<Frame>,
+    came_in: Frame,
+    /// The `Admit` it names in its place, where its fold found that one void.
+    came_in_by: std::cell::Cell<Option<Frame>>,
     /// (Row 5's history fetch, @engine-architect) After a re-base below what this node held: the present
     /// set from before, each chain's seq linked before, and the relink's progress. Until every chain links through that
     /// seq again, the present set stays as before and nothing is reported: a membership entry above the gap, this
@@ -1984,7 +1986,8 @@ impl Node {
             openings: BTreeMap::new(),
             openings_base: Frame(0),
             own_return: None,
-            came_in: std::cell::Cell::new(Frame(0)),
+            came_in: Frame(0),
+            came_in_by: std::cell::Cell::new(None),
             folded_out: BTreeMap::new(),
             progress: BTreeMap::new(),
             progress_sent: None,
@@ -3930,7 +3933,10 @@ impl Node {
     /// This node's game came in by the `Admit` stamped `at`, as its admitter told it. Its announcements name it: its own fold
     /// starts above, and doesn't show it.
     pub fn let_in(&mut self, at: Frame) {
-        self.came_in.set(self.came_in.get().max(at));
+        if at > self.came_in {
+            self.came_in = at;
+            self.came_in_by.set(None);
+        }
     }
 
     /// What this game's announcements name in [`codec::Heads::back`]: the `Admit` or `Return` it was told it came in by
@@ -3941,17 +3947,23 @@ impl Node {
     ///
     /// Only where the fold holds the `Admit` it was told and that one isn't allowed any more, its admin kicked just before, it
     /// names the `Admit` by which it is a member all the same (two admins let it in at once): with the void one its
-    /// announcements would count for nobody, and nothing would settle. A `Return` undone it goes on naming: its game has no
-    /// membership then.
+    /// announcements would count for nobody, and nothing would settle. It remembers that for a world that shows neither, and
+    /// goes back once its fold has the one it was told allowed. While the membership folds again after another base
+    /// ([`Node::membership_unknown`]) it finds nothing out: an admin's own admission can come last, and until then what that
+    /// admin wrote looks void. A `Return` undone it goes on naming: its game has no membership then.
     fn own_back(&self) -> Frame {
-        let told = self.came_in.get();
-        let void = |at| self.fold.let_in_at(&self.me, at) == Some(false);
-        let back = match self.fold.opening(&self.me) {
-            Some(o) if !o.by_return && void(told) && self.fold.is_member_at(&self.me, Frame(u64::MAX)) => o.at.0,
-            _ => told,
-        };
-        self.came_in.set(back);
-        back
+        let told = self.came_in;
+        let opening = self.fold.opening(&self.me).filter(|o| !o.by_return);
+        if !self.membership_unknown() {
+            match (self.fold.let_in_at(&self.me, told), opening) {
+                (Some(true), _) => self.came_in_by.set(None),
+                (Some(false), Some(o)) if self.fold.is_member_at(&self.me, Frame(u64::MAX)) => {
+                    self.came_in_by.set(Some(o.at.0));
+                }
+                _ => {}
+            }
+        }
+        self.came_in_by.get().unwrap_or(told)
     }
 
     /// (M3 A8, 1i) This node's game came in by the `Return` stamped `at` that `by` wrote, as its admitter told it. Its own

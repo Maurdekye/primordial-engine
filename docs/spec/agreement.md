@@ -1613,7 +1613,8 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     Only entries stamped from the later of the membership's start and `back` on can break the promise. The author names
     what it was told as it joined, whatever base it takes, or 0 if it was told nothing. It never takes over a newer opening
     from its own fold: that one is another game's of the same player's, and an old game that still runs, cut off, would
-    speak for the new one. Only an `Admit` its own fold holds and finds void gives way to the `Admit` that stands.
+    speak for the new one. Only an `Admit` its own fold holds and finds void gives way to the `Admit` that stands, and not while
+    the membership folds again after another base, when that admin's own admission may still be missing.
     An author that lies in it is ignored, as one that sends none is. Two limits: a player whom an admin admits once more in
     play can name that `Admit`, and what it back-dates to before it is no proof then; and a member that holds nothing yet of
     the author's earlier game can't tell that its leave is missing [V: node_tests/promise_wait.rs, returns.rs]. The announced heads count as

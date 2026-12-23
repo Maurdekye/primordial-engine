@@ -454,7 +454,8 @@ fn a_joiner_with_a_world_from_before_a_leave_accuses_nobody() {
 /// one, and starts from a world above both, so it never learns which of them opened its membership. Its announcements
 /// count for everybody all the same, and the settled frame goes on while it idles. Red if only the opening counts. With
 /// `kicked`, the admin it goes by was kicked just before: that `Admit` is void, the first one stands, and once its own
-/// fold shows that it names the first one. Red if it goes on naming the void one.
+/// fold shows that it names the first one, also from a newer world that shows neither. Red if it goes on naming the void one,
+/// and if it forgets what it found out.
 #[test]
 fn a_player_two_admins_let_in_at_once_counts_for_everybody() {
     for kicked in [false, true] {
@@ -514,6 +515,15 @@ fn a_player_two_admins_let_in_at_once_counts_for_everybody() {
             let h = s.final_frame(i);
             assert!(h.0 + 60 > now.0, "kicked {kicked}: member {i} settled up to {h:?}, the present is {now:?}");
             assert_eq!(named(&s, i), Some(if kicked { first } else { second }), "kicked {kicked}: member {i}");
+        }
+        if kicked {
+            let j = Frame(present(&s).0 - 20);
+            let table = Agreement::present_roles(&s.nodes[0]);
+            let heads = heads_below(&s, &[0, 1, 2], j);
+            s.nodes[3].rebase(crate::JoinBase { frame: j, table, heads });
+            run_for(&mut s, 2_000);
+            assert_eq!(heads_of(&s, 3).back, first, "from a newer world");
+            assert!(s.final_frame(0).0 + 60 > present(&s).0, "settled up to {:?}", s.final_frame(0));
         }
         let blamed = |e: &AgreeEvent| matches!(e, AgreeEvent::BrokenPromise { .. });
         assert!(!s.events.iter().flatten().any(blamed), "kicked {kicked}: nobody is blamed");
@@ -670,6 +680,108 @@ fn an_old_game_that_still_runs_does_not_speak_for_the_new_one() {
         assert_eq!(goes_by(&s, i).map(|h| h.back), Some(at), "member {i} goes by the new game's");
         let broken = s.events[i].iter().filter(|e| matches!(e, AgreeEvent::BrokenPromise { .. })).count();
         assert_eq!(broken, 0, "member {i} blames nobody");
+    }
+}
+
+/// Member `i` starts from a world half a second back, let in by the `Admit` it was told. It idles.
+fn starts(s: &mut Sim, i: usize, held: &[usize], founders: &[usize]) {
+    let j = Frame(present(s).0 - 30);
+    let table = Agreement::present_roles(&s.nodes[0]);
+    let heads = heads_below(s, held, j);
+    let mut cfg = s.base.clone();
+    cfg.members = founders.iter().map(|i| s.keys.key(*i)).collect();
+    cfg.members.sort();
+    s.nodes[i] = Node::awaiting_base(cfg, Box::new(s.keys.signer(i)), Box::new(s.keys.clone()), HostTime(s.now));
+    s.nodes[i].let_in(s.let_in[i].expect("let in"));
+    s.nodes[i].rebase(crate::JoinBase { frame: j, table, heads });
+    s.absent[i] = false;
+    s.every_ms[i] = 0;
+}
+
+/// Member 1 played, left and was let in again by member 2, whom another admin had let in between the two. Member 1's game then
+/// goes back to a world from before all of that (a history fetch), and everything links again but its own leaving and member
+/// 2's admission: what member 2 wrote looks void for now, and member 1's first admission stands.
+/// - With member 0 as that admin, whose chain member 1's game had linked before, the membership isn't known until it links
+///   again, and member 1 names its second admission all along. Red if it judges by a fold that isn't whole yet.
+/// - With member 3 (`gone`), who has left since and never wrote to this game, nothing tells member 1 that something is missing, and
+///   for a while it names its first admission. It goes back to the second once it has member 2's. Red if it stays with what it
+///   once found out: then it counts for nobody any more, and nothing settles.
+#[test]
+fn a_player_whose_admitter_is_not_folded_yet_ends_up_naming_its_admission() {
+    for gone in [false, true] {
+        let mut s = Sim::with_joiners(4, 1, 800 + u64::from(gone));
+        s.run(1_000);
+        let _ = admit(&mut s, 0, 3, pe_seams::ROLE_ADMIN | 1);
+        run_for(&mut s, 700);
+        starts(&mut s, 3, &[0], &[0]);
+        run_for(&mut s, 1_000);
+        let before = Frame(present(&s).0 - 5);
+        let low = (Agreement::present_roles(&s.nodes[0]), heads_below(&s, &[0, 3], before));
+        let _ = admit(&mut s, 0, 1, 1);
+        let first = s.let_in[1].expect("let in");
+        run_for(&mut s, 700);
+        starts(&mut s, 1, &[0, 3], &[0]);
+        s.every_ms[1] = 50;
+        run_for(&mut s, 1_000);
+        let by = if gone { 3 } else { 0 };
+        let _ = admit(&mut s, by, 2, pe_seams::ROLE_ADMIN | 1);
+        let admin = s.let_in[2].expect("let in");
+        run_for(&mut s, 700);
+        let _ = leave(&mut s, 3);
+        run_for(&mut s, 700);
+        s.absent[3] = true;
+        starts(&mut s, 2, &[0, 1, 3], &[0]);
+        s.every_ms[2] = 50;
+        run_for(&mut s, 1_000);
+        let left = leave(&mut s, 1);
+        run_for(&mut s, 1_000);
+        s.absent[1] = true;
+        let _ = admit(&mut s, 2, 1, 1);
+        let second = s.let_in[1].expect("let in");
+        assert!(first < admin && admin < second);
+        run_for(&mut s, 1_000);
+        s.submitted[1].clear();
+        s.submitted_at[1].clear();
+        s.builders[1] = EntryBuilder::restarted(&s.keys, 1, 1);
+        starts(&mut s, 1, &[0, 2], &[0]);
+        run_for(&mut s, 1_000);
+        assert_eq!(heads_of(&s, 1).back, second);
+        // Back to before its first admission, and handed everything but its leaving, what let member 2 in, and what the
+        // author of that did then.
+        s.absent[1] = true;
+        run_for(&mut s, 200);
+        let all: Vec<_> = (0..present(&s).0)
+            .flat_map(|f| s.nodes[0].entries_at(Frame(f)).map(|v| v.to_vec()).unwrap_or_default())
+            .filter(|e| e.entry.stamp >= before)
+            .collect();
+        s.nodes[1].rebase(crate::JoinBase { frame: before, table: low.0, heads: low.1 });
+        let author = s.keys.key(by);
+        let (late, rest): (Vec<_>, Vec<_>) =
+            all.into_iter().partition(|e| e.entry.author == author && e.entry.stamp >= admin || e.id() == left);
+        let ids: Vec<_> = rest.iter().map(|e| e.id()).collect();
+        for some in rest.chunks(50) {
+            let bytes = Bytes::from(encode(&Wire::Entries(some.to_vec())));
+            s.nodes[1].receive(s.keys.key(0), Lane::Action, &bytes, HostTime(s.now)).expect("taken");
+        }
+        let mut named = std::collections::BTreeSet::new();
+        for _ in 0..30 {
+            run_for(&mut s, 100);
+            let (now, clock) = (HostTime(s.now), s.clock);
+            let _ = s.nodes[1].tick(now, &clock);
+            named.insert(heads_of(&s, 1).back);
+        }
+        assert!(ids.iter().all(|id| s.nodes[1].holds(id)), "gone {gone}: all of the rest is in");
+        assert!(late.iter().any(|e| !s.nodes[1].holds(&e.id())), "gone {gone}: member 2's admission isn't");
+        let want = [if gone { first } else { second }].into();
+        assert_eq!(named, want, "gone {gone}: what it named meanwhile; its admissions {first:?} and {second:?}");
+        s.absent[1] = false;
+        run_for(&mut s, 5_000);
+        let now = present(&s);
+        for i in 0..3 {
+            let h = s.final_frame(i);
+            assert!(h.0 + 60 > now.0, "gone {gone}: member {i} settled up to {h:?}, the present is {now:?}");
+            assert_eq!(goes_by(&s, i).map(|h| h.back), Some(second), "gone {gone}: member {i}");
+        }
     }
 }
 
