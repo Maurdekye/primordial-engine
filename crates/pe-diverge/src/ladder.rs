@@ -347,7 +347,7 @@ struct Open {
     /// When the image was offered, the peer last asked, or a reply owed to it last moved ([`Diverge::link_progress`]).
     moved: HostTime,
     /// Offered since the last tick: `moved` is that tick's time, not the ask's, which may be long ago.
-    pub(crate) offered: bool,
+    offered: bool,
     /// The link's `repair_out` and `repair_owed` as last seen.
     link: Option<(u64, u64)>,
 }
@@ -540,8 +540,10 @@ impl Diverge {
         replica: &mut dyn Replica,
         source: &mut dyn EntrySource,
     ) -> Vec<Outgoing> {
-        for s in self.serving.values_mut().filter(|s| std::mem::take(&mut s.offered)) {
-            s.moved = now;
+        for s in self.serving.values_mut() {
+            if std::mem::take(&mut s.offered) {
+                s.moved = now;
+            }
         }
         self.name_served(replica, now);
         self.unapplied = crate::desync::unapplied(replica);
@@ -906,6 +908,13 @@ impl Diverge {
             let frame = |r: &Hash| self.servable.get(r).map_or(0, |c| c.frame.0);
             let Some(oldest) = mine.into_iter().min_by_key(frame) else { break };
             self.serving.remove(&(peer, oldest));
+        }
+    }
+
+    /// The image `peer` asked for is on its way: its serve counts from the next tick on ([`Open::offered`]).
+    pub(crate) fn serve_offered(&mut self, peer: MemberKey, root: Hash) {
+        if let Some(s) = self.serving.get_mut(&(peer, root)) {
+            s.offered = true;
         }
     }
 

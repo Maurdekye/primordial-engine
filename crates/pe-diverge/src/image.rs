@@ -379,9 +379,7 @@ impl Diverge {
         }
         self.open_serve(asker, root, asked);
         self.name_served(replica, asked);
-        if let Some(s) = self.serving.get_mut(&(asker, root)) {
-            s.offered = true;
-        }
+        self.serve_offered(asker, root);
         self.images.checked_for.remove(&asker);
         self.counters.images_offered += 1;
         self.send(asker, Msg::ImageAt { at: key, root, sig, heads });
