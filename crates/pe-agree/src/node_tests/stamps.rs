@@ -245,6 +245,7 @@ fn frames_trimmed_from_memory_read_back_from_the_spill_as_they_were_served() {
         assert_eq!(s.nodes[0].entries_at(f), None, "frame {f:?} still in memory");
         let got = s.nodes[0].entries_spilled(f).map(|v| ids(&v));
         assert_eq!(got, Some(want), "frame {f:?} from the spill");
+        assert!(s.nodes[0].keeps(f), "{f:?} can still be given");
     }
     assert_eq!(s.nodes[0].entries_spilled(kept), None, "at kept_from, entries_at answers");
     assert_eq!(s.nodes[0].stats().spill_misses, 0);
@@ -252,6 +253,9 @@ fn frames_trimmed_from_memory_read_back_from_the_spill_as_they_were_served() {
     let mut bare = Sim::with(3, 1803, |c| c.keep_s = 1.0);
     bare.run(3_000);
     assert!(bare.nodes[0].kept_from().0 > 10);
+    // Asked whether it can, it says no, and that is no miss: the player isn't told of a donor's question.
+    assert_eq!([Frame(10), bare.nodes[0].kept_from()].map(|f| bare.nodes[0].keeps(f)), [false, true]);
+    assert_eq!(bare.nodes[0].stats().spill_misses, 0);
     assert_eq!(bare.nodes[0].entries_spilled(Frame(10)), None);
     assert_eq!(bare.nodes[0].stats().spill_misses, 1);
     assert_eq!(s.nodes[0].spill_state().map(|(_, broken)| broken), Some(false));

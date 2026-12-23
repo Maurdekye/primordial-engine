@@ -2872,6 +2872,14 @@ elsewhere.
     once the cursor has passed it. A deep change just before an ask (row 5's case) never puts a long fold on the
     donor's tick.
   - **Memory:** one `Vector` (one mark per chain) every 64 frames over the tail window.
+- **No state whose following entries may be gone** (`EntrySource::keeps`, S2 v1.41): whoever takes a state asks the
+  others for every entry from its frame on. The log is kept from the tail or the kept window's start, whichever is lower.
+  So a donor offers none below both, though the log can reach further back while a player is away: it goes once they are
+  back. And it offers none below where the log on disk starts, which can be higher on a nearly full drive. The first state is
+  kept for this machine's own last resort only. Before, an ask far enough back got it, however old: nobody had the
+  entries above it, and the asker's world stood still from there. An ask with nothing left to offer gets
+  `HoldAt::Nothing`, and the asker takes a newer world (divergence.md 4.5c). `keeps` reads nothing and counts no
+  miss (agreement.md 5). Test: `a_donor_offers_no_state_whose_following_entries_are_gone`.
 - **With `at_least`** (fix (a): a joiner's `Admit` stamp), no state below it is served. While the newest grid frame
   at or below the bound is under it, the answer is `HoldAt::NotYet { retry_after_frames }`.
   The same answer applies if both endpoints of the interval from `at_least` through the effective bound
@@ -3076,12 +3084,13 @@ The user's C5 (b): a member fetching history below its base never freezes. The i
   failure, a dropped feed, a stale or refused swap or a cancel by an import; `cancel_history` ends it uncounted. On
   every end without the swap, the late changes the job superseded at its start go back pending and its lost change
   lost again, so the ordinary path re-runs or counts them (@engine-architect's M1). A change reported below g while it
-  runs has no base after the swap: a counted no-base, as any.
+  runs has no base after the swap. What the image lacks of it is noted (6.1a), as for a change that comes later, and the
+  rest is in the image: no fault, and nothing lost. Before, the driver took a second world for it.
 - Tests [V], `restore.rs`: the swap ends on the never-late oracle's line, with no held state of the old line left
   (red: the old line's held states kept) and every signature record made (red: the import base not moved, one
   unrecorded); a wrong root changes nothing; a dropped feed fails and leaves the live line; a later push just above g
-  re-runs from the new history's states, never the old line's; a change below g is a counted no-base; a cancel after
-  the check changes nothing; a superseded change comes back after a wrong root or a cancel (red: not put back); the
+  re-runs from the new history's states, never the old line's; a change below g is no loss when the image has it, and
+  is noted when it lacks it (red: a no-base and a lost change); a cancel after the check changes nothing; a superseded change comes back after a wrong root or a cancel (red: not put back); the
   job waits on h inside its gap (red: it swaps while h is low) and on frames the source doesn't hold yet (red: a
   dropped feed); after a history swap `hold_at` serves nothing below T while it stands; a history swap notes records
   only from the member's import, outcomes below it `None` and at or above it the oracle's, `history_noted` the

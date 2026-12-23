@@ -702,7 +702,11 @@ the offer and the pull; pe-replica holds the donor's state and imports the joine
   on the job's own thread, and pe-app re-bases agreement once `RerunStatus::history` reports it checked, reading the
   member table from `history_base_snapshot`. A wrong root then ends the job (`history_mismatches`: the donor's fault,
   ask another), another failure counts `history_failed` (the no-keeper desync), and `cancel_history` ends a job pe-app
-  couldn't re-base onto. A first join still imports. Test [V]: `tests/image.rs`'s
+  couldn't re-base onto. A first join still imports.
+  **When nobody can give the history** (every donor's log starts too late, replica.md 14.3), pe-app gives those frames
+  up: the member's pairs read out of sync, the player is told why, and rung 2 (4.2) takes a newer world of the others,
+  which has all of it. That took 4 s in the row for it, pe-app's
+  `a_history_no_log_reaches_ends_in_step_on_a_newer_world`. Test [V]: `tests/image.rs`'s
   `a_history_fetch_s_pull_bases_a_re_run_job_and_never_imports` (the member's line lacks a push the donor holds; the
   pull ends `Imported` with the member's frame its own, the job swaps in, and both end alike).
 

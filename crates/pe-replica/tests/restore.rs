@@ -3114,10 +3114,10 @@ fn a_history_job_waits_on_h_inside_the_gap() {
 }
 
 /// (M2 A4, @engine-architect's condition 4) A change below g reported while a history job runs: the job can't take it
-/// (its base is g) and the new history holds no state below g, so after the swap it is a re-run with no base: counted as
-/// any no-base is (`no_base`, a fault, and kept as lost), never silent.
-#[test]
-fn a_change_below_a_history_job_s_base_is_counted_as_a_no_base() {
+/// (its base is g) and the new history holds no state below g. It is never silent, and no loss either: what the image
+/// lacks of it is noted, and the rest is in the image. Red before: a re-run with no base after the swap, counted as a
+/// fault and kept as lost, so the player took a second world for nothing.
+fn a_change_below_a_history_job_s_base(image_has_it: bool) {
     let (live, mut s, late) = small_pit(400, 16, 10_000, Some(0), Some(60));
     let mut live = live.with_reruns().with_swaps(15);
     // A push at 30, below g, kept back from the start.
@@ -3135,6 +3135,12 @@ fn a_change_below_a_history_job_s_base_is_counted_as_a_no_base() {
     // The donor's image from its young ring, at 48: between 30 and the push at 60 (its kept states further back are
     // sparse today, @vdw-physics' `hold_at` item).
     let (mut oracle, mut all, _) = small_pit(400, 16, 10_000, None, None);
+    if !image_has_it {
+        // Nor any later one of that chain below 48.
+        for es in all.entries.range_mut(Frame(30)..Frame(48)).map(|(_, es)| es) {
+            es.retain(|e| e.entry.chain != below.entry.chain);
+        }
+    }
     oracle.advance(Frame(56), &mut all);
     let c48 = cut_at(&all, 5000, 48);
     let import = full_import(&mut oracle, &mut all, &c48);
@@ -3145,13 +3151,33 @@ fn a_change_below_a_history_job_s_base_is_counted_as_a_no_base() {
     s.changed = Some(Frame(30));
     let (no_base, faults) = (live.reruns().no_base, live.faults());
     let mut present = 160;
-    while live.reruns().no_base == no_base && present < 400 {
+    while live.reruns().history_swaps == 0 && present < 400 {
         present += 2;
         live.advance(Frame(present), &mut s);
     }
-    let counts = live.reruns();
-    assert_eq!((counts.history_swaps, counts.no_base), (1, no_base + 1), "{counts:?}");
-    assert!(live.faults() > faults, "counted as a fault");
+    for _ in 0..16 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    let (counts, status) = (live.reruns(), pe_seams::Replica::rerun_status(&live));
+    assert_eq!((counts.history_swaps, counts.no_base, live.faults()), (1, no_base, faults), "{counts:?}");
+    assert_eq!(status.lost, None, "nothing is lost");
+    assert_eq!(status.lacked_from, (!image_has_it).then_some(Frame(30)), "what the image lacks");
+    if image_has_it {
+        oracle.advance(Frame(present), &mut all);
+        let next = present / 8 * 8;
+        assert_eq!(live.grid_root(Frame(next)), oracle.grid_root(Frame(next)), "the oracle's line at {next}");
+    }
+}
+
+#[test]
+fn a_change_below_a_history_job_s_base_that_its_image_has_is_no_loss() {
+    a_change_below_a_history_job_s_base(true);
+}
+
+#[test]
+fn a_change_below_a_history_job_s_base_that_its_image_lacks_is_noted() {
+    a_change_below_a_history_job_s_base(false);
 }
 
 /// (M2 A4, @engine-architect's M1) A late change taken before a history job starts (the push at 60, its change

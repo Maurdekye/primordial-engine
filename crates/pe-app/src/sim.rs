@@ -1278,6 +1278,17 @@ struct LostCatchup {
     alone_told: bool,
 }
 
+/// The console's line for each stalled relink pe-agree reports: someone's actions from before the world this machine
+/// took don't come. Meanwhile it isn't told who joins, comes back or leaves, and refuses the link of whoever comes back.
+fn relink_stalls(events: &[AgreeEvent]) -> impl Iterator<Item = String> + '_ {
+    events.iter().filter_map(|e| match e {
+        AgreeEvent::Fault(f) if f.detail.starts_with(pe_agree::RELINK_STALLED) => {
+            Some(format!("history: {}", f.detail))
+        }
+        _ => None,
+    })
+}
+
 /// (M2 F6) The frame a world taken is asked at or below: my live frame, so the image's re-run starts from a state the
 /// live line has passed (`rerun_from_signed`'s own bound). Never agreement's settled frame: a silent or flooding member
 /// can hold h below the desync's frame for as long as it stays (@neon-reviewer's Medium). What such a member did below the
@@ -1285,6 +1296,14 @@ struct LostCatchup {
 /// desync's frame): the image must be at or above it (@fable-reviewer), so the take waits.
 fn take_bound(live: Frame, at_least: Option<Frame>) -> Option<Frame> {
     at_least.is_none_or(|k| live >= k).then_some(live)
+}
+
+/// [`take_bound`] at the newest frame of the cut grid at or below `live`. An ask whose bounds hold no grid frame is one a
+/// donor can only answer "not yet", since its bounds stay where they are: each donor asked cost 30 s, with the status
+/// line saying all the while that this machine catches up.
+fn grid_bound(live: Frame, grid: u64, at_least: Option<Frame>) -> Option<Frame> {
+    let grid = grid.max(1);
+    take_bound(Frame(live.0 / grid * grid), at_least)
 }
 
 /// (M2 F6) A standing desync episode, as [`Sim::desync_standing`] gives it.
@@ -3616,8 +3635,7 @@ impl Sim {
     fn merged_bound(&self, at_least: Option<Frame>) -> Option<Frame> {
         let settled = self.agree.horizon_but_held()?;
         let bound = settled.0.saturating_sub(u64::from(self.clock.rate_hz())).min(self.replica.frame().0);
-        let grid = self.cut_every.max(1);
-        take_bound(Frame(bound / grid * grid), at_least)
+        grid_bound(Frame(bound), self.cut_every, at_least)
     }
 
     /// The frame a world taken is asked at or below ([`take_bound`]).
@@ -3632,10 +3650,9 @@ impl Sim {
     /// job's entry). A take needs two things of what this machine holds (S1 finding 3, @engine-architect): every entry
     /// below the image's frame named in the chain log, which nothing prunes (the heads check, `image::lacks_held`),
     /// and the entries from that frame up in memory for its job's feed, so a lost re-run's catch-up asks at or above
-    /// `kept_from` too. `None` with no settled frame, or one not above `at_least` (the copy's frame).
+    /// `kept_from` too. `None` with no settled frame, or no grid frame between `at_least` (the copy's frame) and it.
     fn catchup_bound(&self, at_least: Option<Frame>) -> Option<Frame> {
-        let h = self.settled_frame()?;
-        take_bound(self.replica.frame().min(h), at_least)
+        grid_bound(self.replica.frame().min(self.settled_frame()?), self.cut_every, at_least)
     }
 
     /// A take ended: pe-diverge's goes back to it ([`Self::took`]); a catch-up's is counted, and a failed one backs
@@ -5920,6 +5937,9 @@ impl Sim {
         self.check_history(&events, p, now);
         self.stats.phases.events_history_ns += phases::since(part);
         let part = Instant::now();
+        for line in relink_stalls(&events) {
+            crate::out!("{line}");
+        }
         self.check_own_removal(&events);
         self.stats.events += events.len() as u64;
         if !self.cant_catch_up && events.iter().any(|e| matches!(e, AgreeEvent::CannotCatchUp)) {
@@ -11113,6 +11133,9 @@ pub(crate) mod tests {
         fn entries_spilled(&self, frame: Frame) -> Option<Vec<pe_seams::SignedEntry>> {
             self.inner.entries_spilled(frame)
         }
+        fn keeps(&self, frame: Frame) -> bool {
+            self.inner.keeps(frame)
+        }
         fn entries_held(&self, frame: Frame) -> Option<Vec<pe_seams::SignedEntry>> {
             self.inner.entries_held(frame)
         }
@@ -12077,14 +12100,24 @@ pub(crate) mod tests {
     /// as a build runs them (`crate::world::threaded`; @engine-architect: the row's tick budgets are judged on that
     /// wiring, which `cfg!(test)` would otherwise keep on the simulation thread).
     fn join_refresh_run(age_s: f64, with_d: bool, after_s: u64, held_lane: Option<Lane>) -> JoinSeen {
-        join_refresh_run_with(age_s, with_d, after_s, held_lane, false, None, false, false, false, None)
+        join_refresh_run_with(age_s, with_d, after_s, held_lane, Keep::All, None, false, false, false, None)
     }
 
     /// [`join_refresh_run`] with D running the backup kick (row 5): what D's backup saw, with the run's.
     fn join_refresh_run_backup(age_s: f64, after_s: u64) -> (JoinSeen, BackupSeen) {
         let backup = Arc::new(std::sync::Mutex::new(None));
-        let seen =
-            join_refresh_run_with(age_s, true, after_s, None, false, Some(backup.clone()), false, false, false, None);
+        let seen = join_refresh_run_with(
+            age_s,
+            true,
+            after_s,
+            None,
+            Keep::All,
+            Some(backup.clone()),
+            false,
+            false,
+            false,
+            None,
+        );
         let b = backup
             .lock()
             .expect("the backup")
@@ -12093,9 +12126,17 @@ pub(crate) mod tests {
         (seen, b.expect("D's backup ran"))
     }
 
-    /// [`join_refresh_run`]; with `no_keeper`, no founder holds a history image (each answers a history ask `NotHeld`,
-    /// as a member keeps none that old), while the join's own image is served as usual. Once B is in they serve no other
-    /// either, or B's repair would take a world that has all it lacks.
+    /// What the founders of [`join_refresh_run_with`] serve B besides the join's own image.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Keep {
+        All,
+        /// No history image: each answers such an ask `NotHeld`, as a member whose log is too short. Newer worlds as usual.
+        Newer,
+        /// No history image and, once B is in, no other either, or B would take a world that has all it lacks.
+        Refused,
+    }
+
+    /// [`join_refresh_run`], the founders serving what `keep` says.
     /// With `lossy`, every Action-lane message into B is lost 1 in 10 and duplicated 1 in 20 from its join until 15 s
     /// before `after_s` ends (the hostile-hole item's row (b)): holes in the founders' chains on B, which its fetches
     /// fill, many below its import and during its history fetch.
@@ -12107,7 +12148,7 @@ pub(crate) mod tests {
         with_d: bool,
         after_s: u64,
         held_lane: Option<Lane>,
-        no_keeper: bool,
+        keep: Keep,
         backup: Option<BackupOut>,
         bad_first_history: bool,
         probe_b: bool,
@@ -12143,7 +12184,8 @@ pub(crate) mod tests {
                 hub.delay.lock().expect("the delays").insert((c, to), ns);
             }
         }
-        // With `no_keeper`, the founders serve nothing any more once B is in; B itself goes on answering.
+        let no_keeper = !matches!(keep, Keep::All);
+        // With `Keep::Refused`, the founders serve nothing any more once B is in; B itself goes on answering.
         let no_worlds = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let damaged =
             |inner: ReplicaImpl<crate::fault::FaultWorld>, none: Arc<std::sync::atomic::AtomicBool>| Damaged {
@@ -12464,7 +12506,7 @@ pub(crate) mod tests {
                 }
                 if joined_at.is_none() && !bs.joining() {
                     joined_at = Some(f);
-                    no_worlds.store(true, Ordering::SeqCst);
+                    no_worlds.store(keep == Keep::Refused, Ordering::SeqCst);
                 }
             } else if let Some((_, stamp)) = *written_at.lock().expect("the Admit's time") {
                 // A wrote the Admit: B waits for its base and takes the world from a signed image, as net.rs's joiner
@@ -12918,7 +12960,7 @@ pub(crate) mod tests {
     #[test]
     #[cfg_attr(debug_assertions, ignore = "release only: four ball pits on scripted time (run with --release)")]
     fn a_wrong_first_history_image_is_fetched_again_from_the_next_holder() {
-        let seen = join_refresh_run_with(30.0, true, 60, None, false, None, true, false, false, None);
+        let seen = join_refresh_run_with(30.0, true, 60, None, Keep::All, None, true, false, false, None);
         println!("wrong first history image, 30 s: {seen}");
         // Each holder asked, and every founder's swap window (L, T) then: a donor refuses only asks in (L, T)
         // (@engine-architect's ruling, vdw-physics' fffbdbefd).
@@ -12945,7 +12987,7 @@ pub(crate) mod tests {
     #[test]
     #[cfg_attr(debug_assertions, ignore = "release only: four ball pits on scripted time (run with --release)")]
     fn a_history_no_member_keeps_ends_as_a_desync_the_player_is_told_of() {
-        let seen = join_refresh_run_with(30.0, true, 60, None, true, None, false, false, false, None);
+        let seen = join_refresh_run_with(30.0, true, 60, None, Keep::Refused, None, false, false, false, None);
         println!("no keeper row, 30 s: {seen}");
         assert!(seen.history.0 > 0, "B started no history fetch: the row doesn't test the case: {seen}");
         assert_eq!(seen.history.1, 0, "a fetch was done though no member keeps the history: {seen}");
@@ -12965,6 +13007,37 @@ pub(crate) mod tests {
         assert!(!seen.b_catching_up_at_end, "B's status still says it is catching up: {seen}");
     }
 
+    #[test]
+    fn a_stalled_relink_gets_a_line_on_the_console_and_no_other_fault_does() {
+        let fault = |detail: &str| {
+            let (from, kind) = (MemberKey([1; 32]), pe_seams::FaultKind::Protocol);
+            AgreeEvent::Fault(pe_seams::Fault { from, author: None, kind, detail: detail.into() })
+        };
+        let events = [fault("an entry past the cap"), fault(&format!("{}: 2 chains short", pe_agree::RELINK_STALLED))];
+        let lines: Vec<String> = relink_stalls(&events).collect();
+        assert_eq!(lines, ["history: relink stalled: 2 chains short"]);
+    }
+
+    /// Every other player's log starts too late for the history B's fetch needs, but each has a newer world with all of
+    /// it. B takes one of those and ends in step with everyone, and it isn't left out of sync.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: four ball pits on scripted time (run with --release)")]
+    fn a_history_no_log_reaches_ends_in_step_on_a_newer_world() {
+        let seen = join_refresh_run_with(30.0, true, 60, None, Keep::Newer, None, false, false, false, None);
+        println!("no log reaches, 30 s: {seen}; notices {:?}", seen.b_notices);
+        assert!(seen.history.0 > 0, "B started no history fetch: the row doesn't test the case: {seen}");
+        assert_eq!(seen.history.1, 0, "a fetch was done though no log reaches it: {seen}");
+        assert!(seen.b_removed.is_none() && seen.b_failed.is_none(), "B was removed: {seen}");
+        assert_eq!(seen.pairs_in_step.0, seen.pairs_in_step.1, "not every pair in step at the end: {seen}");
+        assert!(seen.b_out_pairs.is_empty(), "B's pairs out at the end: {:?}", seen.b_out_pairs);
+        assert!(!seen.b_catching_up_at_end, "B's status still says it is catching up: {seen}");
+        // One world is enough: the entries below it that came during the fetch are in it.
+        assert_eq!((seen.b.reruns.no_base, seen.b.replica_faults), (0, 0), "B counted a loss: {seen}");
+        let why = crate::leave::capitalized(crate::join::NO_HISTORY_KEEPER.to_string());
+        let told = seen.b_notices.iter().any(|n| n.contains("Out of sync") && n.contains(&why));
+        assert!(told, "B's player wasn't told what is going on: {:?}", seen.b_notices);
+    }
+
     /// (S1; @fable-reviewer's row (a) on @ticket:primordial-engine/pe-diverge-pe-app-a-member-that-gave-up-a-hole-n,
     /// ruled by @coordinator-opus) A member that gave up history no member keeps knows its world lacks it (the
     /// replica's `lacked` entries), so it serves no image of that world. In the no-keeper row, from 2 s after B's pairs
@@ -12974,7 +13047,7 @@ pub(crate) mod tests {
     #[test]
     #[cfg_attr(debug_assertions, ignore = "release only: four ball pits on scripted time (run with --release)")]
     fn a_member_that_gave_up_history_serves_no_image_of_its_lacking_world() {
-        let seen = join_refresh_run_with(30.0, true, 60, None, true, None, false, true, false, None);
+        let seen = join_refresh_run_with(30.0, true, 60, None, Keep::Refused, None, false, true, false, None);
         println!("no keeper, B asked for an image: {:?}", seen.b_probe);
         assert!(
             seen.history.0 > 0 && seen.history.1 == 0,
@@ -12993,7 +13066,7 @@ pub(crate) mod tests {
     #[test]
     #[cfg_attr(debug_assertions, ignore = "release only: four ball pits on scripted time (run with --release)")]
     fn a_member_whose_history_came_lacks_nothing_after_the_swap() {
-        let seen = join_refresh_run_with(30.0, true, 60, None, false, None, false, true, false, None);
+        let seen = join_refresh_run_with(30.0, true, 60, None, Keep::All, None, false, true, false, None);
         println!("history came, B lacked {:?}; asked for an image: {:?}", seen.b_lacked, seen.b_probe);
         assert!(seen.history.1 > 0, "B's history fetch never swapped in: the row tests nothing: {seen}");
         assert!(seen.b_lacked.0.is_some(), "B's world lacked nothing before its history came: the row tests nothing");
@@ -13008,7 +13081,7 @@ pub(crate) mod tests {
     #[test]
     #[cfg_attr(debug_assertions, ignore = "release only: four ball pits on scripted time (run with --release)")]
     fn a_member_mid_history_fetch_tells_a_joiner_not_yet() {
-        let seen = join_refresh_run_with(30.0, true, 60, None, false, None, false, true, false, None);
+        let seen = join_refresh_run_with(30.0, true, 60, None, Keep::All, None, false, true, false, None);
         println!("B mid-fetch, asked as a joiner (asks, offered, refused, not yet): {:?}", seen.b_mid_fetch);
         println!("after its swap: {:?}", seen.b_probe);
         assert!(seen.history.1 > 0, "B's history fetch never swapped in: the row tests nothing: {seen}");
@@ -14652,7 +14725,7 @@ pub(crate) mod tests {
     #[test]
     #[cfg_attr(debug_assertions, ignore = "release only: four ball pits on scripted time (run with --release)")]
     fn a_joiner_over_lossy_links_notes_each_filled_entry_below_its_import_and_ends_in_step() {
-        let seen = join_refresh_run_with(30.0, true, 60, None, false, None, false, false, true, None);
+        let seen = join_refresh_run_with(30.0, true, 60, None, Keep::All, None, false, false, true, None);
         println!("lossy join row: {seen}");
         assert_clean(&seen);
         assert!(seen.history.1 > 0, "B fetched no history: the row doesn't test the fetch: {seen}");
@@ -14731,7 +14804,7 @@ pub(crate) mod tests {
         #[cfg_attr(debug_assertions, ignore = "release only: four ball pits on scripted time (run with --release)")]
         fn a_joiner_gets_in_through_donors_whose_back_to_back_swaps_cover_its_window() {
             let seen =
-                join_refresh_run_with(0.0, true, 40, None, false, None, false, false, false, Some(1_500_000_000));
+                join_refresh_run_with(0.0, true, 40, None, Keep::All, None, false, false, false, Some(1_500_000_000));
             let hz = u64::from(RATE.hz());
             let shape = |m: &JoinMember| {
                 let (swaps, long, stalls, age, not_yets) = m.swap_wait;
@@ -19109,6 +19182,12 @@ pub(crate) mod tests {
         assert_eq!(super::take_bound(Frame(600), Some(Frame(240))), Some(Frame(600)));
         assert_eq!(super::take_bound(Frame(600), None), Some(Frame(600)));
         assert_eq!(super::take_bound(Frame(200), Some(Frame(240))), None, "waits below the desync's frame");
+        // A catch-up right after a world taken at 2840, off the grid of 6: nothing to ask for until the frame 2844.
+        let from = Some(Frame(2840));
+        assert_eq!(
+            [2840, 2843, 2844, 2849].map(|h| super::grid_bound(Frame(h), 6, from)),
+            [None, None, Some(Frame(2844)), Some(Frame(2844))]
+        );
     }
 
     #[test]

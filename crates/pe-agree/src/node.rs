@@ -1202,6 +1202,10 @@ const MAX_CLOSING: usize = 32;
 /// reporting this member's own removal.
 const RELINK_STALL_NS: i64 = 30_000_000_000;
 
+/// How the fault starts that says so ([`Fault::detail`]). Until those chains link, this member's list of who is present
+/// stands still.
+pub const RELINK_STALLED: &str = "relink stalled";
+
 /// A re-base's relink ([`Node::rebase`]): the present set from before, each short chain's seq linked before, the sum
 /// of their linked seqs when last advanced and when (host ns), and whether this stall was reported.
 #[derive(Clone, Debug)]
@@ -1858,7 +1862,7 @@ impl Node {
         } else if !r.stalled && now.saturating_sub(r.since) >= RELINK_STALL_NS {
             r.stalled = true;
             let detail =
-                format!("relink stalled: {} chains short of what this member held before its re-base", r.short.len());
+                format!("{RELINK_STALLED}: {} chains short of what this member held before its re-base", r.short.len());
             self.events.push(AgreeEvent::Fault(Fault { from: me, author: None, kind: FaultKind::Protocol, detail }));
         }
     }
@@ -6435,6 +6439,10 @@ impl EntrySource for Node {
         let (served, held) = members_only(&self.fold, self.cfg.first_phase, frame, self.with_pending(frame, v));
         self.note_held(&served, &held);
         Some(served)
+    }
+
+    fn keeps(&self, frame: Frame) -> bool {
+        frame >= self.kept_from || (frame >= self.started_at && self.log_covers(frame))
     }
 
     /// (S2 v1.28) Below `kept_from`: the frame's entries still in memory, final ones not trimmed yet, those the hold

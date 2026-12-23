@@ -907,6 +907,9 @@ impl EntrySource for SetSource<'_> {
     fn entries_spilled(&self, frame: Frame) -> Option<Vec<SignedEntry>> {
         self.0.entries_spilled(frame)
     }
+    fn keeps(&self, frame: Frame) -> bool {
+        self.0.keeps(frame)
+    }
     fn entries_held(&self, frame: Frame) -> Option<Vec<SignedEntry>> {
         self.0.entries_held(frame)
     }
@@ -3329,6 +3332,18 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.count_unknown_diff();
         if self.rerun_start.is_none() || self.horizon.is_none() {
             return;
+        }
+        // A change below a world taken, passed over by the job that brought that world in: no state here reaches below it.
+        // What the world lacks of it is noted, as for a change that comes after. The rest is in it already, so nothing is
+        // lost. A change from the world's frame up may have come with it: that one runs from there.
+        if let Some(f) = self.rerun_pending
+            && let Some(j) = self.import_at.filter(|j| f < *j)
+            && self.rerun.is_none()
+            && !self.recheck_only
+            && self.note_lacked(f, source)
+        {
+            self.rerun_pending = Some(j);
+            self.rerun_low = self.rerun_low.max(j);
         }
         // One fold a tick (@vdw-physics' M1): `None`, no base; `Some(true)`, start; `Some(false)`, still folding.
         let folded = self.rerun_pending.map(|f| (f, self.rerun_fold(f, source)));
@@ -6740,7 +6755,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
             // from a wrong base).
             // (@engine-architect) A base whose vector isn't the source's set below its frame is passed over before any
             // re-step.
+            // Nor one whose entries the source let go: there is nothing to step it with.
             let kept: Vec<Frame> = (self.kept_keys(at).into_iter())
+                .filter(|(k, _)| *k == at || source.keeps(*k))
                 .filter(|(k, key)| self.set_at(*k, source).is_some_and(|set| set == key.vector))
                 .map(|(k, _)| k)
                 .take(BASE_TRIES)
@@ -7442,7 +7459,14 @@ impl<W: WorldModel> ReplicaImpl<W> {
             candidates.push((g_span, None, set));
             swapped = Some((g_span, on_fail));
         }
-        candidates.retain(|(f, ..)| *f >= least);
+        // Nothing whose following entries may be gone: whoever takes a state asks for every entry from there on. The
+        // first state stays here for this machine's own last resort however old it is, long after the source let the
+        // entries above it go. A player given it asked everyone for them, nobody had them, and their world stood still
+        // from there. The log is kept from the tail or the kept window's start, whichever is lower; for a player away it
+        // can reach further back, but only until they are back. And on a nearly full drive it can start above both.
+        let window = Frame(self.frame.0.saturating_sub(self.config.kept.window));
+        let low = least.max(self.horizon.map_or(Frame(0), |_| self.tail().min(window)));
+        candidates.retain(|(f, ..)| *f >= low && source.keeps(*f));
         // Admission can precede the late entry but miss the last safe grid frame. Give any
         // surviving off-grid key in that narrow interval its chance before asking for a retry.
         if let Some(t) = swap_wait
@@ -7498,7 +7522,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             && let Some(f) = at
             && let Some((k, key)) = self.ring.at_or_before(f).filter(|(k, _)| *k > late && *k >= low)
         {
-            if !self.replaced_at(k) && !key.set && self.exact(&key.vector, source) {
+            if !self.replaced_at(k) && !key.set && source.keeps(k) && self.exact(&key.vector, source) {
                 found.push((k, None, key.vector.clone()));
             }
             at = k.0.checked_sub(1).map(Frame);
@@ -7864,7 +7888,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             if !live_bases || bases.len() >= BASE_TRIES || k >= g || (swapped && self.replaced_at(k)) {
                 continue;
             }
-            if self.set_at(k, source).is_none_or(|v| v != key.vector) {
+            if !source.keeps(k) || self.set_at(k, source).is_none_or(|v| v != key.vector) {
                 continue;
             }
             bases.push(CopyFrom {
@@ -12919,6 +12943,50 @@ mod f6e_tests {
         }
         let (g, droot, _) = damaged.hold_at(Frame(96), &s).expect("the same state");
         assert_eq!((g, droot), (f, root), "re-stepped from an older base");
+    }
+
+    /// A donor offers no state whose following entries may be gone. Its first state stays for its own last resort, though the tail has risen far above it; and its log on disk can start above the tail. An ask at or below
+    /// either gets none, and one with room above gets a newer state. Red before: the ask got frame 0, and whoever took
+    /// it asked everyone for the entries from there, which nobody had.
+    #[test]
+    fn a_donor_offers_no_state_whose_following_entries_are_gone() {
+        for threaded in [false, true] {
+            let mut s = long_source(5_000);
+            let mut live = if threaded { threaded_donor_of(Duration::MAX) } else { replica() };
+            live.config.on_loop_cap = 60;
+            live.config.kept.window = 1_500;
+            for p in (10..=5_000).step_by(10) {
+                s.horizon = Some(Frame(u64::saturating_sub(p, 1_000)));
+                live.advance(Frame(p), &mut s);
+            }
+            let ask =
+                |live: &mut ReplicaImpl<MockWorld>, s: &Source, at: u64| match live.hold_at_async(Frame(at), None, s) {
+                    HoldAt::Pending => wait_hold(live, s).map(|(f, ..)| f),
+                    HoldAt::Held(f, ..) => Some(f),
+                    other => {
+                        assert_eq!(other, HoldAt::Nothing);
+                        None
+                    }
+                };
+            let tail = live.tail();
+            assert!(tail > Frame(3_500), "the tail rose with the horizon: {tail:?}");
+            assert_eq!(live.first.as_ref().map(|(f, _)| *f), Some(Frame(0)), "the first state is still kept");
+            // Below the kept window, though the log still has everything: the source may let it go at any time.
+            assert_eq!(ask(&mut live, &s, 1_250), None, "a state below the kept window");
+            assert_eq!(ask(&mut live, &s, tail.0), Some(tail));
+            // The log on disk starts above the tail.
+            (s.kept, s.log) = (Frame(4_750), Frame(4_250));
+            live.held.clear();
+            assert_eq!(ask(&mut live, &s, 4_100), None, "a state below where the log starts");
+            assert_eq!(ask(&mut live, &s, 4_875), Some(Frame(4_872)), "a newer state is offered");
+        }
+    }
+
+    /// A replica with its hold thread, whose set cursor has `budget` an advance.
+    fn threaded_donor_of(budget: Duration) -> ReplicaImpl<MockWorld> {
+        let mut live = replica().with_hold_thread(None);
+        live.set_cursor_fold_budget(budget);
+        live
     }
 
     /// The donor of the far-below-floor row, its near-ask re-steps on a thread of their own. Its set cursor has no time

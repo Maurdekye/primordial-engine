@@ -375,6 +375,12 @@ pub trait EntrySource {
         let _ = frame;
         None
     }
+    /// (S2 v1.41) Whether this source can still give the entries of `frame` and of every frame above it, from memory or from the
+    /// log on disk: a donor offers no state from below that, as whoever takes it needs what came after. It reads
+    /// nothing and counts no miss where the source can tell without; the default reads the frame.
+    fn keeps(&self, frame: Frame) -> bool {
+        frame >= self.kept_from() || self.entries_spilled(frame).is_some()
+    }
     /// (S2 v1.28; v0.1.3 row B with a real source.) The entries stamped at `frame`, below [`EntrySource::kept_from`],
     /// that this source still holds in memory: pending ones, and ones made final since, readable at least by the
     /// advance whose `take_changed_from` reports their change. **Not the frame's set**: a frame below `kept_from` isn't
