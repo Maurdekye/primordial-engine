@@ -41,12 +41,16 @@ const GRID_COLUMNS: u32 = 16u;
 const GRID_SLICES: u32 = 32u;
 const MASK_WORDS: u32 = 8u;
 
+// What is nearer than this to a surface, metres toward the key light, throws no shadow on it. 0 for all but the own
+// fox's pressed-down part (skin.wgsl).
+var<private> shadow_skip: f32 = 0.0;
+
 fn shadow_at(world: vec3<f32>, n: vec3<f32>) -> f32 {
     if g.key_dir.w < 0.5 {
         return 1.0;
     }
     // A small normal offset against acne.
-    let p = g.light_vp * vec4<f32>(world + n * 0.01, 1.0);
+    let p = g.light_vp * vec4<f32>(world + n * 0.01 - g.key_dir.xyz * shadow_skip, 1.0);
     let c = p.xyz / p.w;
     let uv = vec2<f32>(c.x * 0.5 + 0.5, 0.5 - c.y * 0.5);
     if uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || c.z > 1.0 {

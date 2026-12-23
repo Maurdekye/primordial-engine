@@ -249,6 +249,49 @@ fn a_megametre_out_the_fox_is_the_same_picture() {
     assert!(largest_difference(&near, &far) <= 2, "differs by {}", largest_difference(&near, &far));
 }
 
+/// The shadow drawn is the whole fox's, but the player sees their own collar and neck pressed down under where those
+/// are. With the sun behind them, nothing of the fox is between it and what they see looking down.
+#[test]
+fn the_own_neck_is_not_in_the_shadow_of_the_collar_it_was_pressed_down_from() {
+    let fox = AvatarAsset::fox();
+    let rig = FoxRig::of(fox).expect("the rig");
+    let turn = DQuat::from_rotation_x(-1.2);
+    let eye = glam::DVec3::new(0.0, 1.62, 0.03) + turn * glam::DVec3::new(0.0, 0.075, -0.08);
+    let input = FoxInput {
+        time: 1.0,
+        feet: [0.0; 3],
+        moved: [0.0; 3],
+        velocity: [0.0; 3],
+        head: Some((eye.as_vec3().to_array(), turn.as_quat().to_array())),
+        hands: [None, None],
+        fingers: [None, None],
+        palms: [None, None],
+        eyes_shut: 0.0,
+    };
+    let mut pose = FoxPose::default();
+    FoxDriver::default().pose(fox, &rig, &input, &mut pose);
+    let cam = Camera::placed(
+        WorldPose { pos: at(eye.to_array()), rot: turn },
+        Fov::symmetric(1.4, SIZE[0] as f32 / SIZE[1] as f32),
+        DepthRange::VR,
+    );
+    let shot = |shadow_size: u32, fox: bool| {
+        let settings = RenderSettings { shadow_size, ..RenderSettings::default() };
+        let mut r = TestRenderer::new(AdapterChoice::SoftwareOnly, settings)?;
+        let mut s = Scene::default();
+        s.environment.key_dir = [0.0, -0.7, -1.0];
+        if fox {
+            s.avatars.push(AvatarItem { origin: at([0.0; 3]), pose: pose.clone(), palette: 0, own: true });
+        }
+        let shot = r.capture(&s, cam, SIZE).expect("capture");
+        Some(shot.wait(&r.context().device, Duration::from_secs(60)).expect("readback"))
+    };
+    let (Some(sky), Some(lit), Some(shadowed)) = (shot(0, false), shot(0, true), shot(2048, true)) else { return };
+    let (body, dark) = (covered(&lit, &sky, 2), covered(&shadowed, &lit, 8));
+    assert!(body > 5000, "the body is in the picture: {body} px");
+    assert!(dark * 5 < body, "{dark} of the body's {body} px are in shadow");
+}
+
 /// A paw 15 cm from the eye is drawn whole, not dissolved (the user's verisimilitude rule).
 #[test]
 fn the_own_hand_is_drawn_close_to_the_eye() {

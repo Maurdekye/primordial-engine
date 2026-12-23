@@ -22,6 +22,8 @@ struct SkinOut {
     @location(2) base: vec4<f32>,
     @location(3) eye: vec3<f32>,
     @location(4) emit: vec4<f32>,
+    // `shadow_skip` (lit.wgsl).
+    @location(5) skip: f32,
 };
 
 // Each joint's skinning matrix (anchor-relative model x inverse bind), avatar after avatar.
@@ -53,6 +55,8 @@ fn vs_skin(v: SkinIn, @builtin(instance_index) inst: u32/*VIEW*/) -> SkinOut {
     let at = 2u * (skin_avatars[inst].y + v.slot.x);
     o.base = skin_colors[at];
     o.emit = skin_colors[at + 1u];
+    // The own fox's collar and neck lie under where the whole fox has them, whose shadow is the one drawn (skin.rs).
+    o.skip = f32(v.slot.y) * 0.01;
     return o;
 }
 
@@ -63,6 +67,7 @@ fn vs_skin_shadow(v: SkinIn, @builtin(instance_index) inst: u32) -> @builtin(pos
 
 @fragment
 fn fs_skin(i: SkinOut) -> @location(0) vec4<f32> {
+    shadow_skip = i.skip;
     let c = shade_at(i.world, i.normal, i.eye, i.base.rgb, i.emit.rgb, i.emit.a, i.base.a);
     return vec4<f32>(finish(c, i.world, i.eye), 1.0);
 }

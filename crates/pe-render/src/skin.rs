@@ -105,6 +105,9 @@ pub(crate) struct SkinGpu {
 /// cloak; higher, and the collar is in the view of a player who looks down.
 const OWN_NECK_FROM: f32 = 1.36;
 const OWN_NECK_KEPT: f32 = 0.15;
+/// What is pressed down is under the whole fox's own surface, whose shadow is the one drawn, and would be dark in the
+/// sun. So what is nearer to it than this, centimetres, throws no shadow on it: the old collar and neck, but not the head.
+const OWN_NECK_SKIP: u8 = 18;
 
 /// The own fox as the player sees it in a headset, the camera being in its head: without the head, and its collar and
 /// neck pressed down out of the view. Nothing is cut open, so there is no looking into the body, as there was when the
@@ -123,7 +126,11 @@ fn own_body(asset: &AvatarAsset) -> (Vec<SkinVertex>, Vec<u16>) {
     let indices = indices.filter(|t| t.iter().any(|&i| by_head(&asset.vertices[i as usize]) < 0.99));
     let mut vertices = asset.vertices.clone();
     for v in &mut vertices {
-        v.pos[1] = v.pos[1].min(OWN_NECK_FROM + (v.pos[1] - OWN_NECK_FROM) * OWN_NECK_KEPT);
+        if v.pos[1] > OWN_NECK_FROM {
+            v.pos[1] = OWN_NECK_FROM + (v.pos[1] - OWN_NECK_FROM) * OWN_NECK_KEPT;
+            // The slot's second byte (skin.wgsl).
+            v.slot[1] = OWN_NECK_SKIP;
+        }
         for j in &mut v.joints {
             if let Some(chest) = chest
                 && (of_head[*j as usize] || Some(*j as usize) == neck)

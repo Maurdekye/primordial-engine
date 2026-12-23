@@ -1117,7 +1117,7 @@ seven palettes. Display only: nothing here changes what the simulation computes.
   it, and with its collar and neck pressed down onto the shoulders (`own_body` in skin.rs, a mesh of its own), or
   looking down would put the eye in the collar (v0.2.1). Nothing of the body is cut open, so one never looks into it,
   and nothing is left out for being near: a hand brought to the eyes stays whole. Its shadow is the whole fox's, head
-  included. On the desktop your own body stays hidden (first person, 8.3). A
+  included; what was pressed down gets no shadow from what is within 18 cm of it, or its own old collar would darken it. On the desktop your own body stays hidden (first person, 8.3). A
   player's palette is a hash of their member key over the seven palettes.
 - **Why display-only fits the IK ruling** (deterministic IK, @coordinator-opus's brief): nothing in the game depends
   on a limb yet. No limb is solid or hittable, no script reads a bone, and the capsule stays the only collider. The
