@@ -27,7 +27,7 @@ const K: u64 = 8;
 const CLOCK: MockClock = MockClock { rate: pe_seams::SimRate::DEFAULT, start: HostTime(1_000_000_000) };
 
 /// Every `WorldModel` method, as pe-replica's `world.rs` declares them.
-const METHODS: [&str; 73] = [
+const METHODS: [&str; 81] = [
     "ancestry",
     "ancestry_in",
     "apply",
@@ -45,17 +45,21 @@ const METHODS: [&str; 73] = [
     "end_reads",
     "hands",
     "import",
+    "is_physical",
+    "is_pose",
     "leaves_of",
     "logic_stage",
     "maintain_transforms",
     "module_sources",
     "motion_at",
+    "motion_is",
+    "motion_row_is",
+    "motion_rows_after",
     "nesting_of",
-    "object_rows_of",
     "object_ids",
+    "object_rows_of",
     "objects_in",
-    "is_physical",
-    "is_pose",
+    "own_tree",
     "phase",
     "physical",
     "physical_changed",
@@ -76,6 +80,7 @@ const METHODS: [&str; 73] = [
     "respawn_point",
     "restore",
     "root",
+    "root_anew",
     "root_with",
     "save",
     "saved_any",
@@ -88,8 +93,9 @@ const METHODS: [&str; 73] = [
     "snapshot",
     "snapshot_of",
     "take_cut_leaves",
-    "take_replay_from",
     "take_cut_rows",
+    "take_kept_check",
+    "take_replay_from",
     "tree",
     "view_changed",
     "view_mark",
@@ -98,7 +104,9 @@ const METHODS: [&str; 73] = [
     "view_some",
     "write_grounds",
     "write_motion",
+    "write_motion_of",
     "write_physics",
+    "write_physics_since",
     "write_poses",
     "written_since",
 ];
@@ -166,7 +174,7 @@ fn config() -> ReplicaConfig {
 
 /// The friend test's plane with two members.
 fn plane() -> World {
-    plane_of(&[(0, perm::ADMIN | perm::EDIT), (1, perm::EDIT)])
+    plane_of(&[(0, perm::ADMIN | perm::EDITOR), (1, perm::EDITOR)])
 }
 
 /// The friend test's plane with `members` (each a test key's index and its permissions).
@@ -300,7 +308,7 @@ fn pushed_pit() -> (World, PitSource, SignedEntry) {
         rate: pe_seams::SimRate::DEFAULT,
         gravity: pe_world::GRAVITY,
         agree: b"pe-agree's settings".to_vec(),
-        members: (0..4).map(|i| (keys.key(i), perm::ADMIN | perm::EDIT)).collect(),
+        members: (0..4).map(|i| (keys.key(i), perm::ADMIN | perm::EDITOR)).collect(),
     };
     let world = m1_session(&session, BlobStore::default()).expect("the pit");
     let balls: Vec<ObjectId> =

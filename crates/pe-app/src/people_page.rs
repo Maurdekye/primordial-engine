@@ -30,21 +30,35 @@ use pe_render::menu::Button;
 use pe_render::page_list::{ListPage, ListSpec, Row, Section};
 use pe_seams::MemberKey;
 
+use crate::friends::{Kin, Person};
 use crate::hidden::Hidden;
+use crate::kin_page::{self, Act};
+use crate::roles_page::RolesPage;
 use crate::settings::{SettingValue, Settings, player_key};
 
 /// The page's first button id (the Sessions page's end below, My Domain's 0x100000 above).
 pub const BASE: u32 = 0x3_0000;
 /// Ids per player.
-const PER: u32 = 6;
+const PER: u32 = KIN + crate::kin_page::IDS;
 const QUIETER: u32 = 0;
 const LOUDER: u32 = 1;
 const MUTE: u32 = 2;
 const TAKE: u32 = 3;
+/// Off the invited list. Not "Remove", which would read as out of the domain (@gnosarium-ux).
+pub(crate) const TAKE_BACK: &str = "Take back invite";
 /// (The Private item) Invite this player to the domain, or take the invite back.
 const INVITE: u32 = 4;
 /// Hide this person's pictures, sounds and files from this player, or show them again (crate::hidden).
 const HIDE: u32 = 5;
+/// What this player may do in the domain (crate::roles_page).
+const RIGHTS: u32 = 6;
+/// An admin's answer to what this player asks (crate::asking).
+const ALLOW: u32 = 7;
+const NO: u32 = 8;
+/// Delete everything they made here; the second press does it.
+const BROUGHT: u32 = 9;
+/// The first of what Kin shows of somebody besides their voice (crate::kin_page).
+const KIN: u32 = 10;
 /// The most slots before the page starts over.
 const SLOTS: u32 = 0x1000;
 const PREVIOUS: u32 = BASE + SLOTS * PER;
@@ -65,6 +79,16 @@ pub fn owns(id: u32) -> bool {
 pub fn is_take(id: u32) -> bool {
     (BASE..PREVIOUS).contains(&id) && (id - BASE) % PER == TAKE
 }
+
+/// Whether `id` is held until it fills, not pressed: Take their world, or the confidant mark.
+pub fn is_held(id: u32) -> bool {
+    is_take(id) || (BASE..PREVIOUS).contains(&id) && (id - BASE) % PER == KIN + kin_page::CONFIDE
+}
+
+/// How long the people besides those here are kept before they are read again.
+const KIN_EVERY: std::time::Duration = std::time::Duration::from_millis(500);
+/// How long a first press waits for the second.
+const ASKED: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// A player by key, as every line the game makes names one; the page's rows are drawn with names
 /// ([`crate::player_name::dress_list`]).
@@ -107,7 +131,29 @@ pub struct PeoplePage {
     invited: Option<Vec<MemberKey>>,
     /// (crate::hidden) Whose pictures, sounds and files are in the world, and the setting that hides them.
     media: Option<(Hidden, Vec<MemberKey>)>,
+    /// The agreed table of roles, this machine's member, and whether the domain is saved.
+    gov: Option<Gov>,
+    /// The people besides those here: the friends, then the others (crate::friends), and when they were read.
+    kin: Option<(Kin, std::time::Instant)>,
+    /// Why the friends list couldn't be read, if so.
+    kin_failed: Option<String>,
+    /// A button that waits for its second press, and until when.
+    asked: Option<(u32, std::time::Instant)>,
+    /// What a press asked for, for the menu ([`PeoplePage::take_act`]), and what became of it, from another thread.
+    act: Option<Act>,
+    /// What guests ask of this admin, and an answer pressed ([`PeoplePage::take_answer`]).
+    asks: Vec<(MemberKey, u32)>,
+    answer: Option<(MemberKey, bool)>,
+    /// Whose things to delete, for the menu ([`PeoplePage::take_clear`]).
+    clear_of: Option<MemberKey>,
+    said: Arc<Mutex<Option<String>>>,
+    /// The selected player's rights are open, and what that page shows.
+    rights: bool,
+    roles: RolesPage,
 }
+
+/// What the pages on roles read: the agreed table, this machine's member, and whether the domain is saved.
+pub type Gov = (Arc<pe_seams::GovTable>, MemberKey, bool);
 
 impl Default for PeoplePage {
     fn default() -> Self {
@@ -122,6 +168,17 @@ impl Default for PeoplePage {
             fill: None,
             invited: None,
             media: None,
+            gov: None,
+            kin: None,
+            kin_failed: None,
+            asked: None,
+            act: None,
+            asks: Vec::new(),
+            answer: None,
+            clear_of: None,
+            said: Default::default(),
+            rights: false,
+            roles: Default::default(),
         }
     }
 }
@@ -144,12 +201,22 @@ impl PageView for Shared {
 impl PeoplePage {
     /// The page for the Gnomon: `others` are the other players here, `settings` the store (`None` without voice).
     pub fn view(&mut self, others: &[MemberKey], settings: Option<&Settings>) -> Box<dyn PageView> {
+        if let Some(said) = self.said.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            self.message = Some(said);
+        }
+        // Those who aren't here, the friends first.
+        let away: Vec<Person> = (self.kin.iter())
+            .flat_map(|(k, _)| k.friends.iter().chain(&k.recent))
+            .filter(|p| !others.contains(&p.key))
+            .cloned()
+            .collect();
         // Reserve space for the whole frame before assigning either panel. Recycling mid-list
         // could give two names the same id, or redirect a still-visible Invite to a newcomer.
         let new = others
             .iter()
             .chain(self.split.iter().map(|r| &r.who))
             .chain(self.media.iter().flat_map(|(_, keys)| keys))
+            .chain(away.iter().map(|p| &p.key))
             .filter(|k| !self.slots.contains_key(*k))
             .count();
         if self.slots.len() + new > SLOTS as usize {
@@ -157,7 +224,8 @@ impl PeoplePage {
             self.fill = None;
             self.shared.lock().unwrap_or_else(|e| e.into_inner()).invalidate_hits();
         }
-        let selected = self.selected.filter(|k| others.contains(k)).or_else(|| others.first().copied());
+        let mut all = others.iter().chain(away.iter().map(|p| &p.key));
+        let selected = self.selected.filter(|k| all.clone().any(|a| a == k)).or_else(|| all.next().copied());
         self.selected = selected;
         self.directory = others
             .iter()
@@ -167,7 +235,21 @@ impl PeoplePage {
                 enabled: Some(*k) != selected,
             })
             .collect();
-        let spec = self.spec(selected.as_slice(), settings);
+        for p in &away {
+            let id = SELECT + self.slot(&p.key);
+            self.directory.push(Button {
+                id,
+                label: crate::player_name::dress(&kin_page::entry(p)),
+                enabled: Some(p.key) != selected,
+            });
+        }
+        let here = selected.filter(|k| others.contains(k));
+        let spec = match (self.rights, here, selected) {
+            (true, Some(k), _) => self.rights_of(&k),
+            (_, Some(_), _) => self.spec(here.as_slice(), settings),
+            (_, None, Some(k)) => self.of_away(&k),
+            _ => self.spec(&[], settings),
+        };
         self.shared.lock().unwrap_or_else(|e| e.into_inner()).set(spec);
         Box::new(Shared(self.shared.clone()))
     }
@@ -181,6 +263,130 @@ impl PeoplePage {
     /// Remove); `None` offers none.
     pub fn set_invited(&mut self, invited: Option<Vec<MemberKey>>) {
         self.invited = invited;
+    }
+
+    /// Whether the people besides those here are to be read again: they are kept for a moment, not read every frame.
+    pub fn kin_due(&self, now: std::time::Instant) -> bool {
+        self.kin.as_ref().is_none_or(|(_, at)| now.duration_since(*at) >= KIN_EVERY)
+    }
+
+    /// The friends and the others, as read at `now`, and why the friends list couldn't be, if so.
+    pub fn set_kin(&mut self, kin: Kin, failed: Option<String>, now: std::time::Instant) {
+        (self.kin, self.kin_failed) = (Some((kin, now)), failed);
+    }
+
+    fn person(&self, k: &MemberKey) -> Option<&Person> {
+        self.kin.iter().flat_map(|(x, _)| x.friends.iter().chain(&x.recent)).find(|p| p.key == *k)
+    }
+
+    /// What a press asked for, once.
+    pub fn take_act(&mut self) -> Option<Act> {
+        self.act.take()
+    }
+
+    /// What guests ask of this admin (crate::asking).
+    pub fn set_asks(&mut self, asks: Vec<(MemberKey, u32)>) {
+        self.asks = asks;
+    }
+
+    /// Whom an admin answered, and whether they allowed it, once.
+    pub fn take_answer(&mut self) -> Option<(MemberKey, bool)> {
+        self.answer.take()
+    }
+
+    /// Whose things an admin deletes, once.
+    pub fn take_clear(&mut self) -> Option<MemberKey> {
+        self.clear_of.take()
+    }
+
+    /// The line that deletes what `k` made here, for an admin; `None` without a table of roles.
+    fn brought(&mut self, k: &MemberKey) -> Option<Row> {
+        let (table, me, _) = self.gov.as_ref()?;
+        // Not an admin's, who may have built the whole domain; away, by what the table keeps about them.
+        let last = table.standing(k);
+        let is_admin = match table.contains(k) {
+            true => table.is_admin(k),
+            false => last.chosen.map_or(last.named, |h| h.role == pe_seams::ADMIN_ROLE),
+        };
+        let enabled = table.is_admin(me) && !is_admin;
+        let detail = if is_admin { "Not while they're an admin" } else { "What somebody holds stays" };
+        let id = BASE + self.slot(k) * PER + BROUGHT;
+        let again = self.asked.is_some_and(|(a, until)| a == id && std::time::Instant::now() < until);
+        let label = if again { "Press again" } else { "Delete all" };
+        Some(Row {
+            text: "Everything they brought".into(),
+            detail: detail.into(),
+            buttons: vec![Button { id, label: label.into(), enabled }],
+            ..Default::default()
+        })
+    }
+
+    /// Where another thread leaves what became of it.
+    pub fn answers(&self) -> Arc<Mutex<Option<String>>> {
+        self.said.clone()
+    }
+
+    /// The friendship with `k`, and what they have open.
+    fn kin_section(&mut self, k: &MemberKey) -> Option<(Section, Vec<String>)> {
+        let base = BASE + self.slot(k) * PER + KIN;
+        let asked = self.asked.filter(|(_, until)| std::time::Instant::now() < *until).map(|(id, _)| id);
+        let p = self.person(k)?;
+        let rows = kin_page::rows(p, base, asked);
+        Some((Section { heading: "Friends".into(), rows, empty: String::new() }, kin_page::lines(p)))
+    }
+
+    /// The page of somebody who isn't here.
+    fn of_away(&mut self, k: &MemberKey) -> ListSpec {
+        let title = self.person(k).map_or_else(|| name(k), |p| p.shown.clone());
+        let (section, mut lines) = self.kin_section(k).unwrap_or_default();
+        lines.extend(self.kin_failed.iter().chain(&self.message).cloned());
+        let mut sections = vec![Section { heading: String::new(), ..section }];
+        // They may have left things behind.
+        if self.gov.as_ref().is_some_and(|(t, me, _)| t.is_admin(me)) {
+            let rows = self.brought(k).into_iter().collect();
+            sections.push(Section { heading: "In this domain".into(), rows, empty: String::new() });
+        }
+        let paged = self.pager.apply(&mut sections, PREVIOUS, NEXT);
+        crate::player_name::dress_list(ListSpec {
+            paged,
+            title,
+            sections,
+            lines,
+            fill: self.fill,
+            ..Default::default()
+        })
+    }
+
+    /// The agreed table of roles, while the session has one.
+    pub fn set_gov(&mut self, gov: Option<Gov>) {
+        self.rights &= gov.is_some();
+        self.gov = gov;
+    }
+
+    /// The page on what `k` may do here.
+    fn rights_of(&mut self, k: &MemberKey) -> ListSpec {
+        let Some((table, me, keeps)) = self.gov.clone() else { return ListSpec::default() };
+        let mut spec = self.roles.person(&table, me, *k, &name(k), keeps);
+        // Under their rights, not on the list of roles to pick from.
+        if !self.roles.over() {
+            let row = self.brought(k);
+            spec.sections[0].rows.extend(row);
+        }
+        spec.lines.extend(self.message.iter().cloned());
+        spec.paged = self.pager.apply(&mut spec.sections, PREVIOUS, NEXT);
+        crate::player_name::dress_list(spec)
+    }
+
+    /// A press of `id` on that page ([`crate::roles_page::owns`]): the change to sign, if it asks for one.
+    pub fn press_rights(&mut self, id: u32, fresh: u32) -> Option<crate::gov_desk::Change> {
+        self.message = None;
+        if self.roles.leaves(id) {
+            self.rights = false;
+            self.pager = Default::default();
+            return None;
+        }
+        let (table, ..) = self.gov.clone()?;
+        self.roles.press(id, &table, self.selected, fresh)
     }
 
     /// (crate::hidden) Whose pictures, sounds and files are in the world, and the setting that hides them.
@@ -207,6 +413,16 @@ impl PeoplePage {
         self.slots.iter().find(|(_, s)| **s == slot).map(|(k, _)| *k)
     }
 
+    /// Whom `id` (the confidant mark's, [`is_held`]) makes a confidant, or no longer one.
+    pub fn confide_of(&self, id: u32) -> Option<Act> {
+        if !is_held(id) || is_take(id) {
+            return None;
+        }
+        let slot = (id - BASE) / PER;
+        let p = self.person(self.slots.iter().find(|(_, s)| **s == slot)?.0)?;
+        p.friend.then(|| Act::Confide(p.key, !p.confidant))
+    }
+
     /// What the page shows now.
     pub fn spec(&mut self, others: &[MemberKey], settings: Option<&Settings>) -> ListSpec {
         let split = self.split.clone();
@@ -218,26 +434,48 @@ impl PeoplePage {
                 Row { text: name(&r.who), detail: r.detail.clone(), marks: None, dim: false, buttons }
             })
             .collect();
+        let asks: Vec<Row> = (self.asks.clone().iter())
+            .map(|(k, right)| {
+                let id = BASE + self.slot(k) * PER;
+                Row {
+                    text: name(k),
+                    detail: crate::roles_page::asks_to(*right),
+                    buttons: vec![Button::new(id + ALLOW, "Allow"), Button::new(id + NO, "No")],
+                    ..Default::default()
+                }
+            })
+            .collect();
         let invited = self.invited.clone();
+        let gov = self.gov.clone();
+        let admin = gov.as_ref().is_none_or(|(t, me, _)| crate::may::May::by(t, me).admin);
         let invite = |id: u32, k: &MemberKey| {
-            invited.as_ref().map(|i| Button::new(id + INVITE, if i.contains(k) { "Remove" } else { "Invite" }))
+            invited.as_ref().map(|i| {
+                let label = if i.contains(k) { TAKE_BACK } else { "Invite" };
+                Button { enabled: admin, ..Button::new(id + INVITE, label) }
+            })
+        };
+        let held = |k: &MemberKey| gov.as_ref().and_then(|(t, ..)| crate::roles_page::role_of(t, k));
+        let more = |id: u32, k: &MemberKey| {
+            invite(id, k).into_iter().chain(held(k).map(|_| Button::new(id + RIGHTS, "Rights")))
         };
         let rows = others
             .iter()
             .map(|k| {
                 let id = BASE + self.slot(k) * PER;
+                let role = held(k).map(|r| format!("{r} · ")).unwrap_or_default();
                 let Some(s) = settings else {
-                    let buttons = invite(id, k).into_iter().collect();
+                    let buttons = more(id, k).collect();
                     return Row {
                         text: name(k),
-                        detail: "Voice isn't running".into(),
+                        detail: format!("{role}Voice isn't running"),
                         marks: None,
                         dim: true,
                         buttons,
                     };
                 };
                 let (volume, muted) = player(s, k);
-                let detail = if muted { format!("Muted (voice {volume}%)") } else { format!("Voice {volume}%") };
+                let voice = if muted { format!("Muted (voice {volume}%)") } else { format!("Voice {volume}%") };
+                let detail = format!("{role}{voice}");
                 Row {
                     text: name(k),
                     detail,
@@ -249,7 +487,7 @@ impl PeoplePage {
                         Button::new(id + MUTE, if muted { "Unmute" } else { "Mute" }),
                     ]
                     .into_iter()
-                    .chain(invite(id, k))
+                    .chain(more(id, k))
                     .collect(),
                 }
             })
@@ -260,14 +498,25 @@ impl PeoplePage {
             lines.push("everything you both did is in it, but things may have ended up".into());
             lines.push("differently where the worlds differed.".into());
         }
+        if invited.is_some() && !admin {
+            lines.push("Only admins can invite players.".into());
+        }
         lines.push("Only you hear these changes; no one is told.".to_string());
-        lines.push("Contacts come later: friends, requests, confidants, blocked".into());
         lines.extend(self.message.iter().cloned());
         let mut sections = Vec::new();
+        if !asks.is_empty() {
+            sections.push(Section { heading: "Asking".into(), rows: asks, empty: String::new() });
+        }
         if !split_rows.is_empty() {
             sections.push(Section { heading: "Worlds split".into(), rows: split_rows, empty: String::new() });
         }
         sections.push(Section { heading: "In this domain".into(), rows, empty: "No one else is here".into() });
+        if let [k] = others
+            && let Some((section, about)) = self.kin_section(k)
+        {
+            sections.push(section);
+            lines.extend(about);
+        }
         if let Some((hidden, people)) = self.media.clone().filter(|m| !m.1.is_empty()) {
             let row = |k: &MemberKey| {
                 let id = BASE + self.slot(k) * PER + HIDE;
@@ -302,6 +551,7 @@ impl PeoplePage {
         if (SELECT..LAST).contains(&id) {
             self.selected = self.slots.iter().find_map(|(k, s)| (*s == id - SELECT).then_some(*k));
             self.pager = Default::default();
+            self.roles.close();
             return None;
         }
         if matches!(id, PREVIOUS | NEXT) {
@@ -310,6 +560,45 @@ impl PeoplePage {
         }
         let (slot, action) = ((id - BASE) / PER, (id - BASE) % PER);
         let k = *self.slots.iter().find(|(_, s)| **s == slot)?.0;
+        if action == RIGHTS {
+            self.selected = Some(k);
+            (self.rights, self.message, self.pager) = (true, None, Default::default());
+            self.roles.close();
+            return None;
+        }
+        if matches!(action, ALLOW | NO) {
+            self.answer = Some((k, action == ALLOW));
+            self.message = None;
+            return None;
+        }
+        if action == BROUGHT {
+            if !self.brought(&k)?.buttons[0].enabled {
+                return None;
+            }
+            let now = std::time::Instant::now();
+            if self.asked.take().is_some_and(|(a, until)| a == id && now < until) {
+                (self.clear_of, self.message) = (Some(k), None);
+            } else {
+                self.asked = Some((id, now + ASKED));
+                self.message = Some(format!("Press again to delete everything {} made here.", name(&k)));
+            }
+            return None;
+        }
+        if action >= KIN {
+            // The hold does this one ([`PeoplePage::confide_of`]).
+            if action == KIN + kin_page::CONFIDE {
+                return None;
+            }
+            let asked = self.asked.take().is_some_and(|(a, until)| a == id && std::time::Instant::now() < until);
+            match kin_page::press(self.person(&k)?, action - KIN, asked)? {
+                Ok(act) => (self.act, self.message) = (Some(act), None),
+                Err(first) => {
+                    self.asked = Some((id, std::time::Instant::now() + ASKED));
+                    self.message = Some(first);
+                }
+            }
+            return None;
+        }
         // (The Private item) The present session writes it at its next frame (crate::invite).
         if action == INVITE {
             let on = !self.invited.as_ref()?.contains(&k);
@@ -355,12 +644,104 @@ impl PeoplePage {
         self.selected = None;
         self.pager = Default::default();
         self.message = None;
+        self.asked = None;
+        self.rights = false;
+        self.roles.close();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each player's row says their role and leads to their rights; those stay open for whoever is chosen on the left, and
+    /// close with Back.
+    #[test]
+    fn a_player_s_rights_open_from_their_row() {
+        let (me, sam) = (MemberKey([0x71; 32]), MemberKey([0x72; 32]));
+        let table = pe_seams::GovTable::of_rights(
+            pe_seams::Frame(0),
+            [(me, pe_seams::ADMIN_RIGHTS), (sam, pe_seams::GUEST_RIGHTS)],
+        );
+        let mut p = PeoplePage::default();
+        p.set_gov(Some((Arc::new(table), me, true)));
+        let row = p.spec(&[sam], None).sections[0].rows[0].clone();
+        assert!(row.detail.starts_with("Guest · "), "{row:?}");
+        let rights = row.buttons.iter().find(|b| b.label == "Rights").expect("its button").id;
+        assert_eq!(p.press(rights, None), None);
+        p.view(&[sam], None);
+        assert!(p.rights && p.selected == Some(sam));
+        let page = p.rights_of(&sam);
+        let on = page.sections[0].rows.iter().find(|r| r.text == "Change what others made").unwrap().buttons[1].id;
+        assert!(matches!(p.press_rights(on, 0), Some(crate::gov_desk::Change::Standing(s)) if s.key == sam));
+        // Everything they brought goes at the second press, and only an admin's.
+        let all = |p: &mut PeoplePage| {
+            let rows = p.rights_of(&sam).sections.remove(0).rows;
+            rows.last().expect("its line").buttons[0].clone()
+        };
+        let delete = all(&mut p);
+        assert!(delete.enabled && delete.label == "Delete all" && owns(delete.id), "{delete:?}");
+        p.press(delete.id, None);
+        assert_eq!((p.take_clear(), all(&mut p).label.as_str()), (None, "Press again"));
+        p.press(delete.id, None);
+        assert_eq!((p.take_clear(), p.take_clear()), (Some(sam), None));
+        let table = p.gov.clone().unwrap().0;
+        p.set_gov(Some((table.clone(), sam, true)));
+        assert!(!all(&mut p).enabled, "a guest's is grey");
+        p.press(delete.id, None);
+        p.press(delete.id, None);
+        assert_eq!(p.take_clear(), None);
+        p.set_gov(Some((table, me, true)));
+        assert!(!p.brought(&me).unwrap().buttons[0].enabled, "an admin may have built all of it");
+        p.press_rights(page.sections[0].rows[0].buttons[0].id, 0);
+        assert!(!p.rights, "Back");
+        p.press(rights, None);
+        p.set_gov(None);
+        assert!(!p.rights, "no table, no page");
+    }
+
+    /// Kin lists the friends and the others after the players here, each once, and opens their page; the confidant mark is
+    /// held, never pressed.
+    #[test]
+    fn kin_shows_the_friends_who_are_elsewhere() {
+        let person = |n: u8, friend| Person {
+            key: MemberKey([n; 32]),
+            shown: format!("Friend {n}"),
+            name: None,
+            own_name: None,
+            friend,
+            confidant: false,
+            added_me: false,
+            says_added: false,
+            online: None,
+        };
+        let kin = Kin { friends: vec![person(0x31, true), person(0x32, true)], recent: vec![person(0x33, false)] };
+        let mut p = PeoplePage::default();
+        let now = std::time::Instant::now();
+        assert!(p.kin_due(now));
+        p.set_kin(kin, None, now);
+        assert!(!p.kin_due(now));
+        p.view(&[MemberKey([0x31; 32])], None);
+        let labels: Vec<_> = p.directory.iter().map(|b| b.label.clone()).collect();
+        assert_eq!(labels[1..], ["Friend 50", "Friend 51"], "who is here stands there once");
+        p.press(p.directory[1].id, None);
+        p.view(&[MemberKey([0x31; 32])], None);
+        let page = p.of_away(&MemberKey([0x32; 32]));
+        assert_eq!(page.title, "Friend 50");
+        let button = |s: &ListSpec, label: &str| {
+            s.sections.iter().flat_map(|x| &x.rows).flat_map(|r| &r.buttons).find(|b| b.label == label).unwrap().id
+        };
+        let mark = button(&page, "Make confidant");
+        assert!(is_held(mark) && !is_take(mark));
+        assert_eq!(p.press(mark, None), None);
+        assert_eq!(p.take_act(), None, "a press alone does nothing");
+        assert_eq!(p.confide_of(mark), Some(Act::Confide(MemberKey([0x32; 32]), true)));
+        let remove = button(&page, "Remove friend");
+        p.press(remove, None);
+        assert_eq!(p.take_act(), None);
+        p.press(remove, None);
+        assert_eq!(p.take_act(), Some(Act::Remove(MemberKey([0x32; 32]))));
+    }
 
     const A: MemberKey = MemberKey([0xa1; 32]);
     const B: MemberKey = MemberKey([0xb2; 32]);
@@ -412,8 +793,9 @@ mod tests {
         assert_eq!(p.spec(&members, None), first);
     }
 
-    /// (The Private item) While the domain has an Access row, each player's row offers Invite, or Remove once invited,
-    /// voice or not; a press asks the present session to write it (crate::invite). Without one, no such button.
+    /// (The Private item) While the domain has an Access row, each player's row offers Invite, or to take it back once
+    /// invited, voice or not; a press asks the present session to write it (crate::invite). Without one, no such
+    /// button.
     #[test]
     fn a_player_s_row_offers_invite_or_remove_while_there_is_a_domain_to_invite_to() {
         let mut p = PeoplePage::default();
@@ -422,13 +804,46 @@ mod tests {
         assert!(spec.sections[0].rows.iter().all(|r| r.buttons.is_empty()), "no Access row: no Invite");
         p.set_invited(Some(vec![A]));
         let spec = p.spec(&[A, B], None);
-        assert_eq!((label(&spec, 0).as_deref(), label(&spec, 1).as_deref()), (Some("Remove"), Some("Invite")));
+        assert_eq!(
+            (label(&spec, 0).as_deref(), label(&spec, 1).as_deref()),
+            (Some("Take back invite"), Some("Invite"))
+        );
         let s = Settings::in_memory();
         let spec = p.spec(&[A, B], Some(&s));
         assert_eq!(label(&spec, 1).as_deref(), Some("Invite"), "beside the voice buttons");
         let invite = spec.sections[0].rows[1].buttons.last().unwrap().id;
         assert!(p.press(invite, Some(&s)).is_some_and(|m| m.starts_with("Inviting")));
         assert!(crate::invite::take().contains(&(B, true)));
+        // A guest's is grey, and the page says why.
+        let table = pe_seams::GovTable::of_rights(
+            pe_seams::Frame(0),
+            [(A, pe_seams::GUEST_RIGHTS), (B, pe_seams::ADMIN_RIGHTS)],
+        );
+        p.set_gov(Some((std::sync::Arc::new(table), A, false)));
+        let spec = p.spec(&[B], None);
+        let button = spec.sections[0].rows[0].buttons.iter().find(|b| b.label == "Invite").unwrap();
+        assert!(!button.enabled && spec.lines.iter().any(|l| l == "Only admins can invite players."), "{spec:?}");
+    }
+
+    /// What a guest asks stands above everything else, with an admin's two answers.
+    #[test]
+    fn an_admin_answers_what_a_guest_asks() {
+        let mut p = PeoplePage::default();
+        p.set_asks(vec![(B, pe_seams::ROLE_ADMIT)]);
+        let spec = p.spec(&[A], None);
+        let row = &spec.sections[0].rows[0];
+        assert_eq!(
+            (spec.sections[0].heading.as_str(), row.detail.as_str()),
+            ("Asking", "asks to let their friends in")
+        );
+        let labels: Vec<&str> = row.buttons.iter().map(|b| b.label.as_str()).collect();
+        assert_eq!(labels, ["Allow", "No"]);
+        for (b, allowed) in row.buttons.iter().zip([true, false]) {
+            assert_eq!(p.press(b.id, None), None);
+            assert_eq!((p.take_answer(), p.take_answer()), (Some((B, allowed)), None));
+        }
+        p.set_asks(Vec::new());
+        assert_eq!(p.spec(&[A], None).sections[0].heading, "In this domain");
     }
 
     /// Each other player gets a row with Quieter, Louder and Mute; the presses change the local store's per-player

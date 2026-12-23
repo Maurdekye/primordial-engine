@@ -335,7 +335,7 @@ mod tests {
 
     fn world() -> World {
         let mut w = World::new(1, BlobStore::default());
-        w.set_member(ME, perm::EDIT);
+        w.set_member(ME, perm::EDITOR);
         w.create(oid(HAND), None, ME, GENESIS).expect("a hand");
         w.insert(oid(HAND), Transform::at(pos(0.0, 0.0, 0.0))).expect("placed");
         w.insert(oid(HAND), Hand { owner: ME, ..Hand::default() }).expect("a hand's row");

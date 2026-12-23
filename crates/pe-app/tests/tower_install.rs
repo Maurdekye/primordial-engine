@@ -41,8 +41,8 @@ fn run() {
     let keys = TestKeys::new(3, 2);
     let me = keys.key(0);
     let mut w = pe_world::preset::tower_on(LINE, 5, BlobStore::default(), Pos::ORIGIN, None);
-    w.set_member(me, perm::EDIT | perm::ADMIN);
-    w.set_member(keys.key(1), perm::EDIT);
+    w.set_member(me, perm::EDITOR | perm::ADMIN);
+    w.set_member(keys.key(1), perm::EDITOR);
     let config = BuildConfig {
         // A first build of the SDK in a cold folder can pass the author's 15 s margin; the margin isn't under test.
         margin: Duration::from_secs(3600),

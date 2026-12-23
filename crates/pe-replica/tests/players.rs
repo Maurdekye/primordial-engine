@@ -45,7 +45,7 @@ fn plane() -> World {
         rate: pe_seams::SimRate::DEFAULT,
         gravity: pe_world::GRAVITY,
         agree: b"pe-agree's settings".to_vec(),
-        members: vec![(keys.key(0), perm::ADMIN | perm::EDIT), (keys.key(1), perm::EDIT)],
+        members: vec![(keys.key(0), perm::ADMIN | perm::EDITOR), (keys.key(1), perm::EDITOR)],
     };
     m1_session(&s, BlobStore::default()).expect("the plane")
 }
@@ -1011,7 +1011,7 @@ fn session() -> Session {
         rate: pe_seams::SimRate::DEFAULT,
         gravity: pe_world::GRAVITY,
         agree: b"pe-agree's settings".to_vec(),
-        members: vec![(keys.key(0), perm::ADMIN | perm::EDIT), (keys.key(1), perm::EDIT)],
+        members: vec![(keys.key(0), perm::ADMIN | perm::EDITOR), (keys.key(1), perm::EDITOR)],
     }
 }
 

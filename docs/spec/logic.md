@@ -376,7 +376,8 @@ into the module, so they are the same bytes on every machine [I; to check with t
   - **Nodes.** Every system of every bound script the world hasn't stopped (3.6), plus the physics step (PHYSICS). A
     machine that met the world after a script stopped may never have had its module, so none counts it. A method runs at
     its caller's place, so what it reads and writes counts as its caller's (3.8). A system's key is its script's age
-    (`born`, the frame its asset first activated, carried forward by every later version and never taken from a commit),
+    (`born`, the domain's step at which its asset first ran, carried forward by every later version and through a save, and
+    never taken from a commit),
     then the asset id, then the system's index. PHYSICS's key is higher than every system's.
   - **Edges, per field.** The writers of a field run by key, oldest first (an edge from every older writer to every
     younger one), so each sees the ones before and the newest write stands. Two scripts may write one field; the commit warns that one
@@ -998,10 +999,10 @@ has free, and all of them refuse the same scripts. The numbers are v0.3.0's star
 | new objects a script makes in one step | 1,024 (`MAX_MADE_PER_STEP`) | as the create or copy applies |
 | objects scripts may bring the world to | 4,096 (`MAX_SCRIPT_OBJECTS`) | as the create or copy applies |
 
-- **The number of scripts** is the assets with a current version, local scripts included, plus the new ones waiting to
-  activate. A new script past it is refused `TooManyScripts { limit }`, and nothing changes. **A new version of a script
+- **The number of scripts** is the assets with a current version, local scripts included, plus those with data and no
+  running version (6.2c), the new ones waiting to activate among them. A new script past it is refused `TooManyScripts { limit }`, and nothing changes. **A new version of a script
   the domain has always goes through**, and scripts already there are never touched. A first version that was voided
-  gives its place back. A script can't be removed yet, so one nobody uses keeps its place. [V pe-world
+  gives its place back, unless an object has its data (6.2c). A script can't be removed yet, so one nobody uses keeps its place. [V pe-world
   `tests/script.rs`, `a_full_world_refuses...`]
 - **A script's memory** is its 64 KiB stack, the 256 KiB batch area, its statics, and what it adds while it runs. What it
   sets aside at the start is in the module's bytes, so every machine refuses the same build (`Refused`, 6.2a item 2), and
@@ -1069,8 +1070,8 @@ query pays for the objects near its centre (3.4).
 3. Its author is told that the scripts did too much together, not that one of its systems is broken.
 4. In the next step all others run as usual.
 
-- **"Newest" is by the version that runs:** the frame it activated (6.1), and of two in the same frame the one with the
-  later key. No machine's clock counts. So an old script whose new version is heavy is a new one. **A game its author
+- **"Newest" is by the version that runs:** the domain's step at which it first ran (`changed`), which a save keeps, and
+  of two in the same step the one with the later key. No machine's clock counts. So an old script whose new version is heavy is a new one. **A game its author
   has just edited can therefore be the one that stops,** also when another script grew.
 - **Why the newest:** what already ran is protected, so nobody can push a game out by adding heavy scripts. The price:
   if an old script grows until the budget is gone, newer ones with a real share stop first.
@@ -1684,6 +1685,28 @@ What prevention leaves: a local failure that survives its retries, the memory ca
 compiler differs in a way not yet measured (only Windows and Linux on one x86-64 PC so far [V]), a compiler crash
 on one host, and a dishonest author aiming at a limit. Those split a member off, as ruled.
 
+### 6.2c A script with data and no running version
+
+A script's data can be in the world while no version of it runs: in a domain that was just opened, until the script is
+built here, and for a new script whose first version waits for its builds or has failed. The modules table then has an
+**idle entry** for it in place of a current row (pe-world `IdleScript`; world-model.md 6.6): its source, its components,
+whether it is local, and when it ran before. It is shared state like the row, so every machine and every joiner has it,
+with the source, and any member may build it. Nothing runs it. [V pe-world `tests/script.rs`; opening a domain with its
+scripts isn't built yet]
+
+- **Its components take tags, rows, edits, modes and pins,** as a running version's do. A new version of a script that
+  runs still takes none while it waits. So a new script can go on objects in the same edit that adds it, and what it
+  declares per player (7.4) counts from that edit on.
+- **A commit of the asset moves the entry's data** as it would a running version's, with the same checks: the objects its
+  author may not edit, the limit on rows, the report of what is lost. So another source committed before the script was
+  built here can't leave the data behind or get around a protection. The base is `None`, since no version runs.
+- **The same source moves nothing,** so no limit on rows applies: a saved script starts again however much data it has.
+- **It ends when a version activates,** which writes the row. The script's age (`born`, 3.5) carries over. When it last
+  changed (`changed`) carries over too if the source is the same, so opening a domain makes no script look new.
+- **A failed first version** takes its own entry away if no object, deleted one or per-player setting has its data.
+  Otherwise each failed try of someone writing a script would stay and count toward the 256. An entry that a saved
+  domain brought stays, whatever fails.
+
 ### 6.3 Costs, from measured numbers
 
 Frame counts below are at the default 60 Hz, for illustration only; every limit is in seconds.
@@ -2010,7 +2033,7 @@ The design is @logic-eng's `u3-design.md` (sections 2, 5 and 6), approved by @sh
   that frame's applied inputs, which is a function of the agreed log.
 - **Re-key at a commit** (@world-model; built). When a commit re-keys a script's rows:
   - object mode rows and feed rows of its components move to the new component id if the field still exists with
-    the same name, kind, count and unit (the fields 7.9 copies), and are dropped otherwise;
+    the same name, kind, count, unit and link type (the fields 7.9 copies), and are dropped otherwise;
   - the new version's declared modes replace the old components' component-wide rows;
   - a feed row whose field is no longer decoupled on its object afterwards is dropped, so every player's value of a
     field that became synchronized goes;
@@ -2117,7 +2140,7 @@ player's input (7.4). Every machine's shared simulation reads only the published
     isn't undone. Only draw-local state (7.3) is reset.
   - [I] It goes when its object's removal is final, so a delete that is rolled back loses nothing.
   - A new version of the script that declares the field starts from the old one's value, by 7.4's re-key rules: the
-    field of the same name, kind, count and unit, if it is still per-player. What a pass wrote while the version
+    field of the same name, kind, count, unit and link type, if it is still per-player. What a pass wrote while the version
     changed is lost [I].
   - It lasts for the session (Q-A5) and is never saved.
   - [I] The player's own hand edit of the field (7.4) also sets their local value, so a per-frame system continues

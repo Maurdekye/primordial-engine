@@ -115,11 +115,11 @@ mod tests {
             let name = content.top_view(top).unwrap().name;
             let mut world = home_on(line, 1, BlobStore::default(), origin, &Content::default()).unwrap().world;
             let feet = world.join_spawn();
-            world.admit(line, me, perm::ADMIN | perm::EDIT, Frame(0), feet).unwrap();
+            world.admit(line, me, perm::ADMIN | perm::EDITOR, Frame(0), feet).unwrap();
             let head = WorldPose { pos: feet.checked_add(Offset([0.0, 1.7, 0.0])).unwrap(), rot: DQuat::IDENTITY };
             let snap = world.snapshot(Frame(0));
             let pose = TakeOutPose { head, floor_y: Some((feet - Pos::ORIGIN).0[1]) };
-            let take = super::super::take_out_tx(&content, top, &snap, None, Some(pose)).unwrap();
+            let take = super::super::take_out_tx(&content, top, &snap, None, Some(pose), None).unwrap();
             let view = pe_api::world::WorldView::new(snap.clone(), None);
             let resolved = pe_api::resolve::resolve_tx(&view, &take, &|_| None).unwrap();
             let edit = pe_api::edit::to_world(&resolved, Actor::Person, &snap, None).unwrap();
@@ -129,7 +129,7 @@ mod tests {
             let Outcome::Applied { created, .. } = out else { panic!("{name}: {out:?}") };
             let pos = |id| world.store().world_transform(id).unwrap();
             let root = created[resolved.refs[super::super::TAKEN_OUT_REF] as usize];
-            let piece = content.subtree(top, snap.registry()).unwrap();
+            let piece = content.subtree(top, None).unwrap();
             let (min, max) = shape_bounds(&piece).unwrap();
             let at = DVec3::from_array((pos(root).pos - Pos::ORIGIN).0);
             assert!((at.y + min.y - height).abs() < 1.0e-6, "{name} sits on the floor");

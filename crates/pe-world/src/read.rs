@@ -88,6 +88,11 @@ impl WorldSnapshot {
         self.world.pending()
     }
 
+    /// The scripts with data and no running version at this frame ([`World::idle_scripts`]).
+    pub fn idle_scripts(&self) -> &BTreeMap<crate::script::AssetId, crate::script::IdleScript> {
+        self.world.idle_scripts()
+    }
+
     /// [`World::script_fits`] at this frame.
     pub fn script_fits(&self, a: Option<&crate::script::AssetId>) -> bool {
         self.world.script_fits(a)
@@ -240,6 +245,11 @@ impl WorldSnapshot {
         self.world.members.iter().map(|(k, p)| (*k, *p))
     }
 
+    /// The agreed table of roles at this frame (pe-seams table.rs): each player's role, the matrix, and what an admin chose.
+    pub fn gov(&self) -> &pe_seams::GovTable {
+        &self.world.gov
+    }
+
     /// [`World::member_list`] at this frame: after a frame's end, nobody has joined or left.
     pub fn member_list(&self) -> crate::MemberList {
         self.world.member_list()
@@ -255,14 +265,24 @@ impl WorldSnapshot {
         self.world.browsable()
     }
 
-    /// Whether the domain is Private at this frame (the Private item, [`crate::components::Access`]).
-    pub fn private(&self) -> bool {
-        self.world.private()
+    /// Who may join or browse the domain at this frame ([`crate::components::Access`]).
+    pub fn who(&self) -> crate::components::Who {
+        self.world.who()
     }
 
     /// The invited list at this frame (the Private item, [`crate::components::Invited`]), in the order keys were added.
     pub fn invited(&self) -> Vec<pe_core::MemberKey> {
         self.world.invited()
+    }
+
+    /// Those of them whom an admin invited by name ([`crate::World::invited_by_name`]).
+    pub fn invited_by_name(&self) -> Vec<pe_core::MemberKey> {
+        self.world.invited_by_name()
+    }
+
+    /// Whether the domain is Private, and its invited list ([`crate::World::home_access`]).
+    pub fn home_access(&self) -> crate::preset::HomeAccess {
+        self.world.home_access()
     }
 
     /// Every player here with its name, empty without one ([`crate::World::player_names`]).

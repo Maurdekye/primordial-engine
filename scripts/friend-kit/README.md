@@ -24,15 +24,20 @@ Optional, without the headset: `./run.sh --headless --seconds 20` checks that th
 Send the logs back afterwards (below).
 
 The game starts in your home. The left controller's menu button opens the menu; in the window, it's **Tab**. The test
-course (which has the spawn panel) and the tower game open from the menu, on the page that lists domains: press **Open**
-beside one, then press it again. Each starts fresh every time, and nothing you do there is saved. Your home
-is saved first, and is as you left it when you go back.
+course and the tower game open from the menu, on the page that lists domains: press **Open** beside one, then press it
+again. Each starts fresh every time, and nothing you do there is saved. Your home is saved first, and is as you left it
+when you go back.
+
+**Boxes and other things to play with:** open the menu, then
+**Domains**, **My Domain**, **Inventory** and **Show Built-ins**. Pick one and press **Take out**. In the test course,
+**Clear spawned** on the same page removes them again.
+
 **To play with a friend,** meet in the test course. To have them in your home, go there, switch **Private** off (menu,
 **Domains**, **Access**), let them join, and switch it on again. They stay invited. Your home
 takes only players on your own networks (Tailscale counts), unless you set **Network** to Anyone there.
 
-**An AI agent in the game:** agent access starts switched off. Turn it on in the menu, under Settings (Configuration in
-the new menu), then start the game again. The endpoint and its token are then in `friend-test/mcp.json` beside the
+**An AI agent in the game:** agent access starts switched off. Turn it on in the menu, under **Configuration**,
+**System**, then start the game again. The endpoint and its token are then in `friend-test/mcp.json` beside the
 identity file, for programs on this machine only. Other players can name objects in ways your agent might read as
 instructions, so turn it on only while you use it.
 
@@ -46,10 +51,12 @@ otherwise.
 ./run.sh --join 100.x.y.z
 ```
 
-Put the headset on first: VR starts once you're in, usually within a few seconds. In VR you can also join from the
-menu's **Sessions** page: press **Join** on a favourite (the kit may ship one for the other player's machine), on a
-domain listed under "On this network", or Paste an address (from the clipboard, or from `paste.txt` in the
-`friend-test` folder beside your identity file) and press Join. Each Join asks once more before it goes.
+Put the headset on first: VR starts once you're in, usually within a few seconds. You can also join from the menu, under
+**Domains**, **Find**: a player you've been with, a favourite, a domain listed under "On this network", or an address you
+**Paste** (from the clipboard, or from `paste.txt` in the `friend-test` folder beside your identity file).
+
+- **Connect** joins in the background. The domain then shows in the list of domains, and **Enter** takes you there.
+- **Join** closes the domain you're in and takes you there directly. It asks once more before it goes.
 
 The address reaches whatever domain that machine is in now, as long as it lets players in.
 
@@ -62,7 +69,7 @@ The address reaches whatever domain that machine is in now, as long as it lets p
 > - hear you while your microphone is on (it starts on)
 > - see your name: your Steam name, else your PC's account name, else the PC's own name
 > - change who may join, so they can open the domain again after you've closed it
-> - remove you from the domain, while the menu has no button yet for you to remove them
+> - remove you from the domain with a changed version of the game (the menu has no button for it yet)
 >
 > **To change it,** open the menu, then **Domains**, then **Access**. **Network: LAN and VPN** takes only players on your
 > own networks (Tailscale counts), and **Joinable: Off** lets nobody in. Both apply to new visitors only: someone who is
@@ -96,13 +103,15 @@ machine during the session.
 
 ## Known limits
 
-- **After a network drop,** the other player comes back within about a second of the link returning, and the
-  world keeps moving.
-- **A drop longer than about 30 s ends the session:** start or join again.
+- **After a network drop,** everybody plays on. The other player comes back within about a second of the link
+  returning, and what you did apart is merged, as long as nobody closes their game meanwhile.
+- **If a player's game closes or crashes,** they start it again and go back in the same way they joined, as long as
+  somebody is still there. What they had built is still there too, as far as it had reached the others.
 - **If one machine runs slower than real time,** the game agrees on the shared world later on that machine, by
   however far behind it is. Nothing stops, and the other player keeps moving. A short hitch adds about 1.5 s and
-  recovers in a few seconds.
-- **Mesh colliders are off in this build.**
+  recovers in a few seconds. At about 10 s behind, the game skips ahead; **Catch up** in the menu does that sooner.
+- **Scripts aren't saved with a domain yet.** When it closes, its scripts are gone, and so is what they remembered. The
+  objects stay.
 - **Throwing:** a throw leaves with your hand's real speed and direction, with no top speed. Only your grip strength
   (110 N) limits it, so a light ball goes as fast as you swing, and a heavy object leaves slower.
 - **Walls and floors:** held and thrown objects can pass through them. A held ball pushed into the floor sinks about
@@ -115,14 +124,15 @@ machine during the session.
 - **The object limit is 52,000 collision shapes, 100 times the last test's,** for a stress test: near it, either
   machine may slow to a crawl, by design. Type `limit` in the game's window to see it, and `limit shapes <n>` to
   change it for both players at once (only the session's players may; 0 is refused).
-- **An agent on this machine can drive the game:** pe-app's MCP server is on, reachable from this computer only
-  (127.0.0.1), never from the network. Its address and key are in `friend-test/mcp.json` beside the identity file
-  while the game runs; they are not in the logs.
-- **Joining a crowded world:** a join with about 4,700 objects in the world took about 20 s. A join while the other
-  machine is still spawning thousands of objects can time out: let the spawning finish (or Clear), then join again.
+- **Joining a crowded world** can take a while. A join while the other machine is still spawning thousands of objects
+  can time out: let the spawning finish (or press **Clear spawned**), then join again.
 
 ## If something goes wrong
 
+- **The picture in the headset is wrong, or the game crashes as VR starts:** start with
+  `PE_VR_ONE_PASS=0 ./run.sh ...`. The headset's picture then costs a little more to draw.
+- **Your home doesn't open:** the menu says why, and your saved home isn't touched. `./run.sh --safe-mode` starts in an
+  empty courtyard without opening your home.
 - **"No OpenXR runtime" or the program opens without VR:** WiVRn isn't running or isn't registered as the active
   OpenXR runtime. With a Flatpak WiVRn, follow WiVRn's instructions for running non-Flatpak applications, or start
   with `XR_RUNTIME_JSON=<path to WiVRn's openxr_wivrn.json> ./run.sh ...`. The first lines `run.sh` prints show

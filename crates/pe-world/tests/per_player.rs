@@ -36,8 +36,8 @@ fn fx() -> Fx {
     let keys = TestKeys::new(1, 3);
     let (ka, kb) = (keys.key(0), keys.key(1));
     let mut w = World::new(1, BlobStore::default());
-    w.admit(m1_line(), ka, perm::ADMIN | perm::EDIT, Frame(0), Pos::ORIGIN).unwrap();
-    let hands_b = w.admit(m1_line(), kb, perm::EDIT, Frame(0), Pos::ORIGIN).unwrap();
+    w.admit(m1_line(), ka, perm::ADMIN | perm::EDITOR, Frame(0), Pos::ORIGIN).unwrap();
+    let hands_b = w.admit(m1_line(), kb, perm::EDITOR, Frame(0), Pos::ORIGIN).unwrap();
     let light = Light {
         kind: light_kind::POINT,
         intensity: 1.0,
@@ -290,7 +290,7 @@ fn a_view_names_the_objects_that_changed_since_another() {
     // Whoever joins or leaves may change what every gathered field reads.
     let was = view(&f);
     let third = TestKeys::new(1, 3).key(2);
-    f.w.admit(m1_line(), third, perm::EDIT, Frame(7), Pos::ORIGIN).unwrap();
+    f.w.admit(m1_line(), third, perm::EDITOR, Frame(7), Pos::ORIGIN).unwrap();
     assert_eq!(view(&f).changed_since(&was), None);
 }
 

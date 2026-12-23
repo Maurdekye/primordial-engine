@@ -77,8 +77,11 @@ pub enum Read {
     Cooldown(MemberKey, ObjectId),
     /// A script asset's module row and pending commit (the modules table's row for the asset).
     Module(AssetId),
-    /// A member's role (the governance table's row: their permission bits, or none).
+    /// What the agreed table has of a player: their role and permission bits if they are a member, and what is kept about
+    /// them.
     Member(MemberKey),
+    /// The roles and the matrix of the agreed table (pe-seams table.rs).
+    Roles,
     /// A member's push window (8.1's budget).
     Push(MemberKey),
     /// A hand's pack (tag 0), a player body's hand pack (`KEY_BODY_HAND`), a body's move pack (`KEY_MOVE`) or a player
@@ -104,7 +107,7 @@ impl Read {
             | Read::Pack(o, _)
             | Read::Feed(FeedKey { object: o, .. }) => Some(o),
             Read::Mode(k) => k.object,
-            Read::Module(_) | Read::Member(_) | Read::Push(_) | Read::Registry(_) => None,
+            Read::Module(_) | Read::Member(_) | Read::Roles | Read::Push(_) | Read::Registry(_) => None,
         }
     }
 
@@ -122,6 +125,7 @@ impl Read {
             StoreRead::Table(table::COOLDOWNS, o, m) => Read::Cooldown(MemberKey(m), o),
             StoreRead::Table(table::MODULES, _, a) => Read::Module(a),
             StoreRead::Table(table::GOVERNANCE, _, m) => Read::Member(MemberKey(m)),
+            StoreRead::Table(table::ROLES, ..) => Read::Roles,
             StoreRead::Table(table::PUSH_WINDOWS, _, m) => Read::Push(MemberKey(m)),
             StoreRead::Table(table::HAND_PACKS, o, k) => Read::Pack(o, k[0]),
             StoreRead::Table(table::FIELD_MODES, o, k) => Read::Mode(ModeKey {
@@ -139,6 +143,7 @@ impl Read {
         Some(match *self {
             Read::Module(a) => StoreRead::Table(table::MODULES, ObjectId::NONE, a),
             Read::Member(m) => StoreRead::Table(table::GOVERNANCE, ObjectId::NONE, m.0),
+            Read::Roles => StoreRead::Table(table::ROLES, ObjectId::NONE, z),
             Read::Push(m) => StoreRead::Table(table::PUSH_WINDOWS, ObjectId::NONE, m.0),
             Read::Pack(o, tag) => {
                 let mut k = z;
@@ -251,6 +256,7 @@ impl World {
             for r in &rows {
                 self.copy_table_row(from, r, &mut out)?;
             }
+            self.copy_gov(from, &rows);
             let moved: Vec<ObjectId> =
                 out.footprint.reparented.iter().map(|&(o, _)| o).chain(out.footprint.created.iter().copied()).collect();
             self.detach_w_only(from, &walked, &mut out)?;
@@ -279,6 +285,7 @@ impl World {
         }
         out.footprint.regrouped.sort_unstable();
         out.footprint.regrouped.dedup();
+        self.settle_made(&saved.store, &out.footprint);
         Ok(out)
     }
 
@@ -335,7 +342,23 @@ impl World {
         out.into_iter().collect()
     }
 
-    /// A table row becomes O's, by its key (a claim and a cooldown by their own rules), noting a changed one in
+    /// The agreed table's rows among `rows` become O's, all at once: what a player's role gives depends on the roles.
+    fn copy_gov(&mut self, from: &World, rows: &BTreeSet<Read>) {
+        let rules = rows.contains(&Read::Roles);
+        let keys: BTreeSet<MemberKey> =
+            rows.iter().filter_map(|r| if let Read::Member(m) = r { Some(*m) } else { None }).collect();
+        if rules || !keys.is_empty() {
+            let mut gov = (*self.gov).clone();
+            gov.take(&from.gov, &keys, rules);
+            if *self.gov != gov {
+                self.gov = Arc::new(gov);
+            }
+            self.members_follow();
+        }
+    }
+
+    /// A table row becomes O's, by its key (a claim and a cooldown by their own rules; the agreed table's in
+    /// [`World::copy_gov`]), noting a changed one in
     /// [`PutBack::tables`] (and a pack's hand or body in the footprint, for pe-replica).
     fn copy_table_row(&mut self, from: &World, r: &Read, out: &mut PutBack) -> Result<(), WorldError> {
         fn same<K: Ord, V: PartialEq>(a: &BTreeMap<K, V>, b: &BTreeMap<K, V>, k: &K) -> bool {
@@ -361,20 +384,20 @@ impl World {
                 false
             }
             Read::Module(a) => {
-                let differs = !same(&*self.modules, &*from.modules, &a) || !same(&*self.pending, &*from.pending, &a);
+                let differs = !same(&*self.modules, &*from.modules, &a)
+                    || !same(&*self.pending, &*from.pending, &a)
+                    || !same(&*self.idle, &*from.idle, &a);
                 if differs {
                     set(Arc::make_mut(&mut self.modules), &*from.modules, &a);
                     set(Arc::make_mut(&mut self.pending), &*from.pending, &a);
+                    set(Arc::make_mut(&mut self.idle), &*from.idle, &a);
                 }
                 differs
             }
             Read::Member(m) => {
-                let differs = !same(&*self.members, &*from.members, &m);
-                if differs {
-                    set(Arc::make_mut(&mut self.members), &*from.members, &m);
-                }
-                differs
+                !same(&*self.members, &*from.members, &m) || !pe_seams::GovTable::same_row(&self.gov, &from.gov, &m)
             }
+            Read::Roles => !pe_seams::GovTable::same_rules(&self.gov, &from.gov),
             Read::Push(m) => {
                 let differs = !same(&self.inputs.pushes, &from.inputs.pushes, &m);
                 if differs {
@@ -868,6 +891,7 @@ impl World {
             *self = saved;
             return Err(e);
         }
+        self.settle_made(&saved.store, &fp);
         Ok((detached, fp))
     }
 }

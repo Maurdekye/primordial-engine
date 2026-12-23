@@ -261,8 +261,8 @@ impl LocalHost {
                 module: m.author_module,
                 version: m.v(),
                 components: m.components.clone(),
-                born: m.born,
-                activated: m.activate_at,
+                born: Frame(m.born),
+                activated: Frame(m.changed),
             })
             .collect();
         let listed = |a: &AssetId| rows.iter().any(|r| r.asset == *a);

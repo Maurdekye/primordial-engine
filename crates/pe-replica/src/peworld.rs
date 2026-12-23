@@ -56,7 +56,7 @@ use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use pe_seams::RemoveReason;
+use pe_seams::{Act, GovOp, GovTable, RemoveReason, Verdict, Why};
 use pe_seams::{
     Activation, ActivationKey, ActivationOutcome, Class, DomainId, EntryRef, Frame, Hash, Holder, ImportError,
     LightKind, MemberKey, ObjectClass, ObjectId, Outcome, Pos, Reason, SignedEntry, Stage, Tree, Version, ViewFlags,
@@ -70,14 +70,14 @@ use pe_world::components::{
 };
 use pe_world::edit::{AssetTarget, Op};
 use pe_world::script::AssetId;
-use pe_world::{Footprint, FrameEnd, RekeyReport, VoidKind, World, input_phase, perm};
+use pe_world::{Footprint, FrameEnd, RekeyReport, VoidKind, World, input_phase};
 
 use crate::blobs::{BlobShapes, Built, Read};
 use crate::logic::{ScriptRow, ScriptRunner, StageWorld};
 use crate::world::{
-    BodyKind, BodyRow, BodyStateRow, Change, ClaimRow, Effects, HAND_RADIUS, HandRow, LogicFx, Phase, PhysicalMark,
-    PhysicsSettings, Place, PlayerRow, PushFx, ShapePart, ShapeReason, ShapeRow, ThrowFx, Unbuildable, ViewChanged,
-    ViewMark, WorldModel,
+    BodyKind, BodyRow, BodyStateRow, Change, ClaimRow, Effects, HAND_RADIUS, HandRow, LogicFx, OwnedTree, Phase,
+    PhysicalMark, PhysicsSettings, Place, PlayerRow, PushFx, SavedBodies, ShapePart, ShapeReason, ShapeRow, ThrowFx,
+    Unbuildable, ViewChanged, ViewMark, WorldModel,
 };
 
 const IDENTITY_ROTATION: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
@@ -85,6 +85,9 @@ const IDENTITY_ROTATION: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 /// How many objects and tombstones [`WorldModel::check_kept`] looks at in a frame: once round 10,000 objects in 42 s at 60
 /// frames a second.
 const KEPT_A_FRAME: usize = 4;
+
+/// The leaves a write of the physics refreshed: each object's hash, `None` for one gone.
+type CutLeaves = Vec<(ObjectId, Option<Hash>)>;
 
 /// pe-world's world, for one domain.
 #[derive(Clone, Debug)]
@@ -103,8 +106,9 @@ pub struct PeWorld {
     recorded: Option<Vec<pe_world::Read>>,
     /// L4 (b): the objects the last applied entry wrote itself ([`crate::world::EntryReads::wrote`]).
     wrote: Option<Vec<ObjectId>>,
-    /// The leaves the last `write_physics` refreshed, until taken (re-solve step 4, L4's live leaf log). Not state.
-    cut_leaves: Option<Vec<(ObjectId, Option<Hash>)>>,
+    /// The leaves the last `write_physics` refreshed, until taken (re-solve step 4, L4's live leaf log). Not state. Shared
+    /// by clones: after a whole write it names every object, and only L4's log ever takes it.
+    cut_leaves: Option<Arc<CutLeaves>>,
     /// [`WorldModel::report_touches`]. Not state.
     touches: bool,
     /// Where [`WorldModel::check_kept`] is. Not state.
@@ -328,25 +332,12 @@ impl PeWorld {
         &mut self.world
     }
 
-    /// A member's graceful leave at its entry's stamp (agreement.md 8; world-model.md 2.4): pe-world removes the
-    /// leaver's hands, moving their children up with their world poses kept, ends its claims and drops its permission
-    /// bits. The physics follows as it would an edit that removed the hands and reparented their children: the
-    /// children's bodies through the effects, and the hands' bodies and grab joints at the frame's hand sync, which
-    /// builds both from the world's hands and claims. A `Leave` that S3 voids (`LastMember`, or one stepped before
-    /// its void is known) is dropped like any voided entry, and the re-simulation brings the hands back.
+    /// `member` leaves at `entry` (its own `Leave`, or a `Remove` of it): pe-world removes its hands, moving their children up
+    /// with their world poses kept, ends its claims and drops its permission bits (world-model.md 2.4). The physics follows
+    /// as it would an edit that did so: the children's bodies through the effects, and the hands' bodies and grab joints at
+    /// the frame's hand sync, which builds both from the world's hands and claims.
     ///
-    /// A `Remove` (S3 v1.13) is the same for the key it removes, at the `Remove`'s stamp: [`Self::leave_of`]. Who may
-    /// remove is decided here too, at the entry's place in the replay (M2 F4a, pe-seams membership.rs): only an admin
-    /// of the table there, never of itself, else refused (`NoPermission`), so a late kick re-runs from its stamp like
-    /// any late entry. A silence vote (`Remove{k, Silent}`) is nothing in the world. A `Remove{k, Departed}` is k's
-    /// leave when its author is k or an admin (ruling (a) of 2026-12-10; a plain member's of another key is a forged
-    /// claim), and nothing on a key with no row. (The silence tally whose members signed departures went with the vote
-    /// in M2 F6.)
-    fn leave(&mut self, entry: &SignedEntry) -> (Outcome, Effects) {
-        self.leave_of(entry.entry.author, entry, false)
-    }
-
-    /// `member` leaves at `entry` (its own `Leave`, or a `Remove` of it). A removal `for_cause` (an admin's kick, the
+    /// Whether it goes is [`GovTable::judge`]'s to say. A removal `for_cause` (an admin's kick, the
     /// game's split, or a forged admin claim's author) also takes its key off the domain's invited list (the Private
     /// item, @engine-architect's 4; @coordinator-opus, 2026-12-17: any removal of a member does, a voluntary leave or
     /// departure doesn't), so it can't join a Private domain again until an admin invites it again.
@@ -400,103 +391,113 @@ impl PeWorld {
                 });
                 (outcome, effects)
             }
-            Class::Protocol if pe_seams::is_leave(entry) => self.leave(entry),
-            Class::Protocol if pe_seams::Remove::of(entry).is_some() => match pe_seams::Remove::of(entry).flatten() {
-                // M2 F4a (membership by stamp, pe-seams membership.rs): only an admin kicks, and never itself; a kick
-                // by anyone else is refused and does nothing.
-                // M2 F4b, option A: a kick by a member without ADMIN (its own included) is a forged claim.
-                // (The split-on-proof item) `Split`, an admin's game's automatic removal on a proof, is a kick here.
-                Some(pe_seams::Remove { key, reason: RemoveReason::Admin | RemoveReason::Split }) => {
-                    let author = entry.entry.author;
-                    if !self.world.permits(author, perm::ADMIN) {
-                        if self.world.permits(author, 0) {
-                            return self.forged_claim(entry);
-                        }
-                        return (Outcome::Refused { op: None, reason: Reason::NoPermission }, Effects::default());
-                    }
-                    if key == author {
-                        return (Outcome::Refused { op: None, reason: Reason::NoPermission }, Effects::default());
-                    }
-                    self.leave_of(key, entry, true)
-                }
-                // A silence vote is S3's alone (agreement.md 8, "Silent members"): nothing in the world.
-                Some(pe_seams::Remove { reason: RemoveReason::Silent, .. }) => (applied(), Effects::default()),
-                // k's leave, as for an admin's `Remove`. Its author must be a member (M2 F4a), else it is refused
-                // `NoPermission`; for another key an admin too (ruling (a) of 2026-12-10, @design-reviewer's M2;
-                // pe-seams membership.rs has the same rule), else it is a forged admin claim and its author goes, as
-                // for a plain member's kick. An admin's or the key's own departure on a key with no row is a true
-                // no-op: no refusal, nothing written, so duplicates can't move the root (@world-model). Only here: any
-                // other path to `World::leave` with no row keeps its refusal. (Nothing signs one by itself on the F6
-                // line: the silence tally that did went with the vote.)
-                Some(pe_seams::Remove { key, reason: RemoveReason::Departed }) => {
-                    let author = entry.entry.author;
-                    if !self.world.permits(author, 0) {
-                        (Outcome::Refused { op: None, reason: Reason::NoPermission }, Effects::default())
-                    } else if key != author && !self.world.permits(author, perm::ADMIN) {
-                        // A plain member's departure of another key: a forged admin claim, as its kick is.
-                        self.forged_claim(entry)
-                    } else if self.world.permits(key, 0) {
-                        self.leave_of(key, entry, false)
-                    } else {
-                        (applied(), Effects::default())
-                    }
-                }
-                None => (Outcome::Refused { op: None, reason: Reason::Malformed }, Effects::default()),
-            },
-            Class::Protocol if pe_seams::Return::of(entry).is_some() => match pe_seams::Return::of(entry).flatten() {
-                Some(r) => self.come_back(frame, entry, r.key),
-                None => (Outcome::Refused { op: None, reason: Reason::Malformed }, Effects::default()),
-            },
-            Class::Protocol => match pe_seams::Admit::of(entry) {
-                Some(admit) => self.admit(frame, entry, admit),
-                None => (applied(), Effects::default()),
-            },
+            Class::Protocol => self.apply_gov(frame, entry),
             Class::Governance => (applied(), Effects::default()),
         }
     }
 
-    /// A member's join (agreement.md 8; app.md 4, "Joining from a cut"): an `Admit` that S3 makes effective at its
-    /// place in the final log. pe-world records the key with the role the entry names and creates its two hands, owned
-    /// by it, at the entry's frame (`World::admit`), so every replica holds the joiner from the same frame, and the
-    /// world at the reconfiguring cut E, which E's certificate covers, holds it for the joiner's import. Who may admit
-    /// is judged here at the entry's place (M2 F4a, pe-seams membership.rs): an author without the ADMIN bit in the
-    /// table there is refused (`NoPermission`), forged admin claims included (the user's ruling of 2026-12-08: every
-    /// machine checks the admin grant itself). While S3 still voids, an `Admit` it voids (`NotAuthorized`, `NoChange`)
-    /// and this replica stepped before its void was known is dropped like any voided entry. The two can disagree the
-    /// other way until F6 removes S3's voids: an admin kicked at s whose `Admit` is stamped between s and the epoch
-    /// switch is effective for S3 and refused here, so S3 holds a member this world has no row for. Nothing in pe-app,
-    /// pe-api or pe-mcp writes a kick today, so no app run reaches it. Refused here as well: a malformed payload. A key that
-    /// is a member of the world already is a returning member (F3's n = 2 branch: B on the new line, which S3's epoch
-    /// doesn't hold yet): `World::admit` keeps its hands and permissions and spawns nothing. In a session's own line S3
-    /// voids such an `Admit` (`NoChange`), so stepping it before the void is known changes nothing.
-    /// The hands need no effects: the frame's hand sync builds their bodies from the world's hands, as for a `Leave`.
-    fn admit(&mut self, frame: Frame, entry: &SignedEntry, admit: Option<pe_seams::Admit>) -> (Outcome, Effects) {
+    /// A membership entry: `Admit`, `Leave`, `Remove`, `Return` (agreement.md 8). pe-seams' [`GovTable::step`] says what it
+    /// does at its place in the replay, on this world's table, and the membership fold steps by the same; so a late one
+    /// re-runs from its stamp like any late entry. Here it is carried out:
+    /// - **A join** records the key with its role and gives it two hands at the entry's frame, so every replica holds the
+    ///   joiner from the same frame, and the world a joiner imports holds it too. An `Admit` of a member keeps its hands
+    ///   and rights (F3's n = 2 branch), and makes a hand it lacks. The hands need no effects: the frame's hand sync builds
+    ///   their bodies from the world's hands.
+    /// - **A member going**, by its leave, its departure, a kick or a split, is [`Self::leave_of`]. For cause, its key also
+    ///   goes off the domain's invited list.
+    /// - **A return** is what a leave does, then what an `Admit` with the role it holds does (M3 A8, 1i): its old hands and
+    ///   claims go, what they held stays where it is, and it has two new hands at the spawn. Its place on a Private
+    ///   domain's list stays, as at a leave.
+    /// - **A forged admin claim** (option A; the user's rulings of 2026-12-08) is its author's leave for cause, with
+    ///   `Note::ForgedAdmin`.
+    /// - **An admin's decision about a player**, a change of the matrix or the roles, and a report of what a player is to
+    ///   another change the table alone, unless they keep somebody out who is here: that is a leave for cause.
+    /// - **Nothing in the world:** a silence vote (`Remove{k, Silent}`, S3's alone), any other well-formed Protocol entry,
+    ///   and an admin's departure of a key that is out already, which is no refusal, so duplicates can't move the root
+    ///   (@world-model).
+    fn apply_gov(&mut self, frame: Frame, entry: &SignedEntry) -> (Outcome, Effects) {
         let refused = |reason| (Outcome::Refused { op: None, reason }, Effects::default());
-        let Some(admit) = admit else { return refused(Reason::Malformed) };
-        // M2 F4a (membership by stamp): only an admin's `Admit` has an effect, judged at its place in the replay. M2
-        // F4b, option A: one by a member without ADMIN is a forged claim; one by a key with no row is refused.
         let author = entry.entry.author;
-        if !self.world.permits(author, perm::ADMIN) {
-            if self.world.permits(author, 0) {
-                return self.forged_claim(entry);
+        let Some(act) = Act::of(entry) else {
+            // Not one that changes who is a member: malformed, or none of its concern.
+            let malformed = GovOp::is_malformed(entry);
+            return if malformed { refused(Reason::Malformed) } else { (applied(), Effects::default()) };
+        };
+        let mut gov = self.world.gov_for(author, act.op.about(author)).clone();
+        match gov.step(&act) {
+            Verdict::Nothing(why) => match why {
+                Why::NotAllowed | Why::NoRight | Why::NoMember | Why::KeptOut | Why::Stale => {
+                    refused(Reason::NoPermission)
+                }
+                Why::Full => refused(Reason::Full { limit: pe_seams::MAX_MEMBERS as u32 }),
+                Why::ListFull => refused(Reason::Full { limit: pe_seams::MAX_STANDINGS as u32 }),
+                Why::NoRole | Why::LastAdmin | Why::InUse => refused(Reason::Invalid { field: None }),
+                Why::GoneAlready | Why::Chosen | Why::NoChange => (applied(), Effects::default()),
+            },
+            Verdict::Proven => {
+                self.world.set_gov(gov);
+                refused(Reason::NoPermission)
             }
-            return refused(Reason::NoPermission);
+            Verdict::Present { key } => self.admit_with(frame, entry, key, None),
+            Verdict::Opens { key, .. } => self.admit_with(frame, entry, key, Some(gov)),
+            Verdict::Closes { key, for_cause } => self.gone_with(key, entry, for_cause, gov),
+            Verdict::ClosesNotKept { key } => {
+                let (mut outcome, effects) = self.gone_with(key, entry, true, gov);
+                if let Outcome::Applied { notes, .. } = &mut outcome {
+                    notes.push(pe_seams::Note::NotKeptOut { key });
+                }
+                (outcome, effects)
+            }
+            Verdict::Reopens { key, .. } => {
+                let left = self.leave_of(key, entry, false);
+                if !matches!(left.0, Outcome::Applied { .. }) {
+                    return left;
+                }
+                let (outcome, _) = self.admit_with(frame, entry, key, Some(gov));
+                (outcome, left.1)
+            }
+            Verdict::Forged => {
+                let (mut outcome, effects) = self.gone_with(author, entry, true, gov);
+                if let Outcome::Applied { notes, .. } = &mut outcome {
+                    notes.push(pe_seams::Note::ForgedAdmin { author });
+                }
+                (outcome, effects)
+            }
+            // Rights alone: nothing in the world moves for them.
+            Verdict::Role { .. } | Verdict::Row { .. } | Verdict::Rules => {
+                self.world.set_gov(gov);
+                (applied(), Effects::default())
+            }
         }
-        // (M2, join alignment C1) Never past the cap, as the membership fold has it: a new key into a full session.
-        let members = self.world.member_count();
-        if members >= pe_seams::MAX_MEMBERS && !self.world.permits(admit.key, 0) {
-            return refused(Reason::Full { limit: pe_seams::MAX_MEMBERS as u32 });
-        }
-        self.admit_with(frame, entry, admit.key, admit.role)
     }
 
-    /// Records `key` with `role` and gives it its hands, for an `Admit` or a `Return` judged already.
-    fn admit_with(&mut self, frame: Frame, entry: &SignedEntry, key: MemberKey, role: u32) -> (Outcome, Effects) {
+    /// [`Self::leave_of`], and the table as the entry left it.
+    fn gone_with(&mut self, key: MemberKey, entry: &SignedEntry, for_cause: bool, gov: GovTable) -> (Outcome, Effects) {
+        let done = self.leave_of(key, entry, for_cause);
+        if matches!(done.0, Outcome::Applied { .. }) {
+            self.world.set_gov(gov);
+        }
+        done
+    }
+
+    /// Records `key` with the table its `Admit` or `Return` left (`None`: it stays) and gives it the hands it lacks.
+    fn admit_with(
+        &mut self,
+        frame: Frame,
+        entry: &SignedEntry,
+        key: MemberKey,
+        gov: Option<GovTable>,
+    ) -> (Outcome, Effects) {
         // Where it stands: the lowest slot of the genesis row no hand takes, read from the world as it stands when this
         // `Admit` applies (pe-world's `World::join_spawn`, world-model.md 2.4). From the agreed log, the member is
         // recorded whatever its spawn does (`World::admission`, M2 F4b), as pe-seams' membership fold counts it.
         let spawn = self.world.join_spawn();
-        match self.world.admission(entry.entry.line, key, role, frame, spawn) {
+        let line = entry.entry.line;
+        let admitted = match gov {
+            Some(gov) => self.world.admission_by(gov, line, key, frame, spawn),
+            None => self.world.admission(line, key, 0, frame, spawn),
+        };
+        match admitted {
             Ok(a) if a.spawn_failed.is_some() => (
                 Outcome::Applied {
                     created: Vec::new(),
@@ -509,41 +510,6 @@ impl PeWorld {
             Ok(_) => (applied(), Effects::default()),
             Err(_) => (Outcome::Refused { op: None, reason: Reason::Invalid { field: None } }, Effects::default()),
         }
-    }
-
-    /// (M3 A8, 1i) A member back from a new game, by an admin's `Return` (pe-seams membership.rs has the same rule): what
-    /// its leave does, then what an `Admit` with the role it holds here does, both at the entry's place. So its old hands
-    /// and claims go, what they held stays where it is, and it has two new hands at the spawn. Its place on a Private
-    /// domain's list stays, as at a leave. Refused, with nothing changed, for a key that is no member here (its kick or
-    /// leave came first) and for the author's own key; by a member without ADMIN it is a forged claim.
-    fn come_back(&mut self, frame: Frame, entry: &SignedEntry, key: MemberKey) -> (Outcome, Effects) {
-        let refused = |reason| (Outcome::Refused { op: None, reason }, Effects::default());
-        let author = entry.entry.author;
-        if key == author || !self.world.permits(author, 0) {
-            return refused(Reason::NoPermission);
-        }
-        if !self.world.permits(author, perm::ADMIN) {
-            return self.forged_claim(entry);
-        }
-        let Some(role) = self.world.role_of(key) else { return refused(Reason::NoPermission) };
-        let left = self.leave_of(key, entry, false);
-        if !matches!(left.0, Outcome::Applied { .. }) {
-            return left;
-        }
-        let (outcome, _) = self.admit_with(frame, entry, key, role);
-        (outcome, left.1)
-    }
-
-    /// A forged admin claim (M2 F4b, option A; the user's rulings of 2026-12-08): an `Admit`, a `Return` or a kick by a member
-    /// without ADMIN at its place. It applies as its author's leave at that place, with `Note::ForgedAdmin`, and the
-    /// claimed action does nothing, as pe-seams' membership fold has it.
-    fn forged_claim(&mut self, entry: &SignedEntry) -> (Outcome, Effects) {
-        let author = entry.entry.author;
-        let (mut outcome, effects) = self.leave_of(author, entry, true);
-        if let Outcome::Applied { notes, .. } = &mut outcome {
-            notes.push(pe_seams::Note::ForgedAdmin { author });
-        }
-        (outcome, effects)
     }
 
     /// The author's prediction ([`Predict`]) around one applied entry. A commit of the local member's starts one. Once
@@ -662,17 +628,20 @@ fn applied() -> Outcome {
     Outcome::Applied { created: Vec::new(), overwrote: Vec::new(), notes: Vec::new(), inverse: None }
 }
 
-/// The replica's body rows as the world model's components.
-fn body_states(rows: &[(ObjectId, BodyStateRow)]) -> Vec<(ObjectId, BodyState)> {
-    let state = |r: &BodyStateRow| BodyState {
+/// The replica's body row as the world model's component.
+fn body_state(r: &BodyStateRow) -> BodyState {
+    BodyState {
         linear: r.linear,
         angular: r.angular,
         sleep_time: r.sleep_time,
         awake: u8::from(r.awake),
         _pad: [0; 3],
         digest: r.digest,
-    };
-    rows.iter().map(|(id, r)| (*id, state(r))).collect()
+    }
+}
+
+fn body_states(rows: &[(ObjectId, BodyStateRow)]) -> Vec<(ObjectId, BodyState)> {
+    rows.iter().map(|(id, r)| (*id, body_state(r))).collect()
 }
 
 /// pe-world's object-keyed table rows as the replica's records, each with the object its key names. `None` if a row
@@ -767,6 +736,7 @@ impl WorldModel for PeWorld {
                 (_, Some(o)) => out.keyed.push(o),
                 (Read::Member(m), None) => out.tables.push(crate::world::TableRead::Member(*m)),
                 (Read::Push(m), None) => out.tables.push(crate::world::TableRead::Push(*m)),
+                (Read::Roles, None) => out.tables.push(crate::world::TableRead::Other),
                 (_, None) => out.tables.push(crate::world::TableRead::Other),
             }
         }
@@ -926,8 +896,8 @@ impl WorldModel for PeWorld {
                 module: m.author_module,
                 version: m.v(),
                 components: m.components.clone(),
-                born: m.born,
-                activated: m.activate_at,
+                born: Frame(m.born),
+                activated: Frame(m.changed),
             })
             .collect();
         if scripts.is_empty() {
@@ -1211,11 +1181,46 @@ impl WorldModel for PeWorld {
         // The last write before a cut's root (the replica's take_root): store the leaf hash of every object written
         // since the last cut, so this root and later ones rehash only what changed (world-model.md 6.4;
         // @chunks-reviewer's Low on 5e7effd2). Roots are the same either way.
-        self.cut_leaves = Some(self.world.refresh_tree_cache());
+        self.cut_leaves = Some(Arc::new(self.world.refresh_tree_cache()));
+    }
+
+    fn write_physics_since(
+        &mut self,
+        last: &World,
+        rows: &[(ObjectId, Option<BodyStateRow>)],
+        global: Hash,
+        bodies: &dyn SavedBodies,
+    ) -> bool {
+        let rows: Vec<_> = rows.iter().map(|(id, r)| (*id, r.as_ref().map(body_state))).collect();
+        self.cut_leaves = None;
+        let held = |id| bodies.row(id).as_ref().map(body_state);
+        self.world.write_physics_since(last, &rows, global, &|after, most| bodies.after(after, most), &held)
+    }
+
+    fn take_kept_check(&self) -> (u64, u64) {
+        let found = self.world.take_kept_check();
+        (found.compared as u64, found.wrong as u64)
     }
 
     fn write_motion(&mut self, rows: &[(ObjectId, BodyStateRow)], at: Frame) {
         self.world.write_motion(&body_states(rows), at);
+    }
+
+    fn write_motion_of(&mut self, rows: &[(ObjectId, Option<BodyStateRow>)], at: Frame) {
+        let rows: Vec<_> = rows.iter().map(|(id, r)| (*id, r.as_ref().map(body_state))).collect();
+        self.world.write_motion_of(&rows, at);
+    }
+
+    fn motion_is(&self, rows: &[(ObjectId, BodyStateRow)]) -> bool {
+        self.world.motion_is(&body_states(rows))
+    }
+
+    fn motion_row_is(&self, id: ObjectId, row: Option<BodyStateRow>) -> bool {
+        self.world.motion_row_is(id, row.as_ref().map(body_state))
+    }
+
+    fn motion_rows_after(&self, after: Option<ObjectId>, most: usize) -> Vec<ObjectId> {
+        self.world.store().rows_after(BodyState::ID, after).map(|(id, _)| id).take(most).collect()
     }
 
     fn motion_at(&self) -> Option<Frame> {
@@ -1223,7 +1228,7 @@ impl WorldModel for PeWorld {
     }
 
     fn take_cut_leaves(&mut self) -> Option<Vec<(ObjectId, Option<Hash>)>> {
-        self.cut_leaves.take()
+        self.cut_leaves.take().map(Arc::unwrap_or_clone)
     }
 
     fn root_with(&self, leaves: &[(ObjectId, Option<Hash>)], rows: &[crate::world::TableRowRec]) -> Option<Hash> {
@@ -1371,6 +1376,10 @@ impl WorldModel for PeWorld {
         self.world.root_hash(self.domain)
     }
 
+    fn root_anew(&self) -> Hash {
+        self.world.root_hash_anew(self.domain)
+    }
+
     fn save(&self) -> World {
         self.world.clone()
     }
@@ -1381,6 +1390,10 @@ impl WorldModel for PeWorld {
 
     fn tree<'a>(&'a self, saved: &'a World) -> Box<dyn Tree + 'a> {
         Box::new(saved.tree(self.domain))
+    }
+
+    fn own_tree(&self, saved: World) -> OwnedTree {
+        Arc::new(saved.into_tree(self.domain))
     }
 
     /// A bare world (engine registry, default settings) at this machine's rate, the welcome's: pe-world's import

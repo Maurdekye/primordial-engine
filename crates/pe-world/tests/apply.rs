@@ -31,8 +31,8 @@ struct Fx {
 fn fx() -> Fx {
     let keys = TestKeys::new(1, 3);
     let mut w = World::new(1, BlobStore::default());
-    w.set_member(keys.key(0), perm::EDIT);
-    w.set_member(keys.key(1), perm::EDIT);
+    w.set_member(keys.key(0), perm::EDITOR);
+    w.set_member(keys.key(1), perm::EDITOR);
     Fx { a: EntryBuilder::new(&keys, 0), b: EntryBuilder::new(&keys, 1), keys, w }
 }
 
@@ -1150,7 +1150,7 @@ fn an_admin_changes_the_shape_limit_with_an_edit_and_no_one_else_may() {
     use pe_world::components::{Limits, SHAPES_CEILING};
     let mut f = fx();
     assert_eq!(f.w.shape_limit(), pe_world::edit::MAX_SHAPES, "no row: the build's");
-    f.w.set_member(f.keys.key(0), perm::EDIT | perm::ADMIN);
+    f.w.set_member(f.keys.key(0), perm::EDITOR | perm::ADMIN);
     limited(&mut f);
     assert_eq!(f.w.shape_limit(), LIMIT);
     shaped(&mut f, LIMIT, 1.0);
@@ -1208,7 +1208,7 @@ fn an_admin_opens_the_world_to_the_lan_with_an_edit_and_no_one_else_may() {
     use pe_world::components::{Access, Reach, Visibility};
     let mut f = fx();
     assert_eq!((f.w.visibility(), f.w.reach(), f.w.browsable()), (Visibility::Closed, Reach::Lan, false), "no row");
-    f.w.set_member(f.keys.key(0), perm::EDIT | perm::ADMIN);
+    f.w.set_member(f.keys.key(0), perm::EDITOR | perm::ADMIN);
     let id = ObjectId::from_u128(9_998);
     f.w.create(id, None, f.keys.key(0), pe_world::GENESIS).expect("the settings object");
     let shut = Access { joinable: 0, ..Access::default() };
@@ -1224,7 +1224,7 @@ fn an_admin_opens_the_world_to_the_lan_with_an_edit_and_no_one_else_may() {
         Access { reach: 3, ..Access::default() },
         Access { joinable: 2, ..Access::default() },
         Access { browsable: 2, ..Access::default() },
-        Access { private: 2, ..Access::default() },
+        Access { private: 3, ..Access::default() },
     ] {
         assert_eq!(
             refused(&apply(&mut f.w, &entry(&mut f.a, &tx(vec![set(bad)]))).0),
@@ -1278,7 +1278,7 @@ fn input(w: &mut World, b: &mut EntryBuilder, i: &pe_world::input::Input) -> (Ou
 /// A world whose admin is key 0, with a settings object (9 998) carrying the default `Access` row.
 fn with_settings() -> (Fx, ObjectId) {
     let mut f = fx();
-    f.w.set_member(f.keys.key(0), perm::EDIT | perm::ADMIN);
+    f.w.set_member(f.keys.key(0), perm::EDITOR | perm::ADMIN);
     let id = ObjectId::from_u128(9_998);
     f.w.create(id, None, f.keys.key(0), pe_world::GENESIS).expect("the settings object");
     f.w.set_access(id, pe_world::components::Access::default()).expect("its access row");
@@ -1289,22 +1289,24 @@ fn with_settings() -> (Fx, ObjectId) {
 /// that frame on the invited list (@engine-architect's 1). From then a key that isn't on it is refused by
 /// `admits_key`. Only an admin's `Invite` and `Uninvite` apply, each on the list as it stands (a repeat notes no
 /// effect); no edit writes the list itself, an admin's included; the list holds at most 64. Turning Private off keeps
-/// the list, and on again adds whoever joined meanwhile (the first-friend path).
+/// the list, and on again adds whoever joined meanwhile (the first-friend path). Friends in place of anyone puts
+/// only the admin who chose it on the list, which goes on counting; from friends to invite only adds the members, as from
+/// anyone.
 #[test]
 fn turning_private_on_invites_the_members_and_only_an_admin_s_invites_change_the_list() {
     use bytemuck::Zeroable;
-    use pe_world::components::{Access, Invited, MAX_INVITED, ids};
+    use pe_world::components::{Access, Invited, MAX_INVITED, Who, ids};
     use pe_world::input::Input;
     let (mut f, id) = with_settings();
     let (k0, k1, k2) = (f.keys.key(0), f.keys.key(1), f.keys.key(2));
-    assert!(!f.w.private() && f.w.admits_key(k2) && f.w.invited().is_empty(), "not Private: anyone");
+    assert!(f.w.who() == Who::Anyone && f.w.admits_key(k2) && f.w.invited().is_empty(), "not Private: anyone");
     let set = |a: Access| Op::SetRow { id: Target::Existing(id), row: row(a) };
     let private = |on: u32| set(Access { private: on, ..Access::default() });
     assert_eq!(refused(&apply(&mut f.w, &entry(&mut f.b, &tx(vec![private(1)]))).0), (None, Reason::NoPermission));
     let (on, fp) = apply(&mut f.w, &entry(&mut f.a, &tx(vec![private(1)])));
     assert!(matches!(on, Outcome::Applied { .. }), "{on:?}");
     assert!(fp.rows.contains(&(id, ids::INVITED)), "the seeding is in the edit's footprint: {:?}", fp.rows);
-    assert!(f.w.private());
+    assert_eq!(f.w.who(), Who::Invited);
     let mut members = vec![k0, k1];
     members.sort();
     assert_eq!(f.w.invited(), members, "every member of the frame, in key order");
@@ -1337,6 +1339,11 @@ fn turning_private_on_invites_the_members_and_only_an_admin_s_invites_change_the
     // Off: everyone again, the list kept. On again: the members of that frame are added back (k1 is still one).
     assert!(matches!(apply(&mut f.w, &entry(&mut f.a, &tx(vec![private(0)]))).0, Outcome::Applied { .. }));
     assert!(f.w.admits_key(k1) && f.w.invited().len() == 2);
+    // Friends: k1, a member who was taken off the list, isn't put back on it, and who chose it is on it already.
+    let (friends, fp) = apply(&mut f.w, &entry(&mut f.a, &tx(vec![private(2)])));
+    assert!(matches!(friends, Outcome::Applied { .. }) && !fp.rows.contains(&(id, ids::INVITED)), "{friends:?} {fp:?}");
+    assert_eq!((f.w.who(), f.w.invited().len()), (Who::Friends, 2));
+    assert!(f.w.admits_key(k2) && !f.w.admits_key(k1), "the list still counts");
     assert!(matches!(apply(&mut f.w, &entry(&mut f.a, &tx(vec![private(1)]))).0, Outcome::Applied { .. }));
     assert!(f.w.admits_key(k1) && f.w.invited().len() == 3);
     // At most 64: the 65th invite is refused and changes nothing.
@@ -1352,22 +1359,91 @@ fn turning_private_on_invites_the_members_and_only_an_admin_s_invites_change_the
     assert_eq!(f.w.invited().len(), MAX_INVITED);
 }
 
+/// (Friends; @design-reviewer) The admin who makes a domain one for friends gets back into it whoever stays there: they go
+/// on the invited list, in the edit itself, and no other member does. Opening it to anyone again adds nobody. A home for
+/// friends has its owner on the list from its start.
+#[test]
+fn making_a_domain_one_for_friends_invites_only_who_chose_it() {
+    use pe_world::components::{Access, Who, ids};
+    let (mut f, id) = with_settings();
+    let (k0, k1) = (f.keys.key(0), f.keys.key(1));
+    let who =
+        |w: Who| Op::SetRow { id: Target::Existing(id), row: row(Access { private: w.code(), ..Access::default() }) };
+    let (to, fp) = apply(&mut f.w, &entry(&mut f.a, &tx(vec![who(Who::Friends)])));
+    assert!(matches!(to, Outcome::Applied { .. }) && fp.rows.contains(&(id, ids::INVITED)), "{to:?} {fp:?}");
+    assert_eq!((f.w.who(), f.w.invited()), (Who::Friends, vec![k0]));
+    assert!(f.w.permits(k1, 0) && !f.w.admits_key(k1), "a member still, and not invited");
+    assert!(matches!(apply(&mut f.w, &entry(&mut f.a, &tx(vec![who(Who::Anyone)]))).0, Outcome::Applied { .. }));
+    assert_eq!(f.w.invited(), [k0]);
+    let (mut home, _) = with_settings();
+    home.w
+        .set_home_access(&pe_world::preset::HomeAccess { who: Who::Friends, ..Default::default() })
+        .expect("it opens");
+    assert!(home.w.invited().contains(&k0), "the owner");
+}
+
 /// (The Private item; @design-reviewer's M1 on 53d06cdfe) A home's genesis sets Private and its saved list after its
 /// members are admitted, the members first: a saved list already full without the owner leaves the last saved keys
 /// off, and the home still opens with its owner on.
 #[test]
 fn a_home_s_saved_list_past_the_most_keeps_its_members_on_and_never_fails() {
-    use pe_world::components::MAX_INVITED;
+    use pe_world::components::{MAX_INVITED, Who};
     let (mut f, _) = with_settings();
     let (k0, k1) = (f.keys.key(0), f.keys.key(1));
     let saved: Vec<pe_core::MemberKey> = (0..MAX_INVITED as u8).map(|n| pe_core::MemberKey([n + 1; 32])).collect();
-    f.w.set_home_access(true, &saved).expect("it opens");
+    let by_name = vec![saved[1], *saved.last().unwrap()];
+    let access = pe_world::preset::HomeAccess { who: Who::Invited, invited: saved.clone(), by_name };
+    f.w.set_home_access(&access).expect("it opens");
     let list = f.w.invited();
     let mut members = [k0, k1];
     members.sort();
-    assert_eq!((f.w.private(), list.len()), (true, MAX_INVITED));
+    assert_eq!((f.w.who(), list.len()), (Who::Invited, MAX_INVITED));
     assert_eq!(list[..2], members[..], "the members first");
     assert_eq!(list[2..], saved[..MAX_INVITED - 2], "then the saved keys that fit");
+    assert_eq!(f.w.invited_by_name(), [saved[1]], "and only one of them was invited by name");
+}
+
+/// Only an admin's `Invite` puts a player on the list by name, which is what gives a friend's role. Turning Private on
+/// adds whoever is there without it, and takes it from nobody, in whichever order the two come.
+#[test]
+fn only_an_invite_puts_a_player_on_the_list_by_name() {
+    use pe_world::components::Access;
+    use pe_world::input::Input;
+    let (mut f, id) = with_settings();
+    f.w.set_member(f.keys.key(1), perm::ADMIN);
+    let k2 = f.keys.key(2);
+    f.w.set_member(k2, perm::EDIT);
+    let private =
+        |on| tx(vec![Op::SetRow { id: Target::Existing(id), row: row(Access { private: on, ..Access::default() }) }]);
+    let ok = |o: Outcome| assert!(matches!(o, Outcome::Applied { .. }), "{o:?}");
+    let mut both = Vec::new();
+    for invite_first in [true, false] {
+        let mut w = f.w.clone();
+        let (mut a, mut b) = (EntryBuilder::new(&f.keys, 0), EntryBuilder::new(&f.keys, 1));
+        if invite_first {
+            ok(input(&mut w, &mut b, &Input::Invite { key: k2 }).0);
+        }
+        ok(apply(&mut w, &entry(&mut a, &private(1))).0);
+        if !invite_first {
+            assert!(w.invited().contains(&k2) && w.invited_by_name().is_empty(), "the switch names nobody");
+            let (o, fp) = input(&mut w, &mut b, &Input::Invite { key: k2 });
+            ok(o);
+            assert_eq!(fp.rows, [(id, pe_world::components::ids::INVITED)], "on the list already, and named now");
+        }
+        both.push((w.invited().len(), w.invited_by_name()));
+        assert_eq!(notes(&input(&mut w, &mut b, &Input::Invite { key: k2 }).0), [Note::NoEffect { op: 0 }]);
+        ok(apply(&mut w, &entry(&mut a, &private(0))).0);
+        ok(apply(&mut w, &entry(&mut a, &private(1))).0);
+        assert_eq!(w.invited_by_name(), [k2], "off and on again");
+        // Each keeps its own mark when one before it goes, and it goes with the key.
+        let other = w.invited().into_iter().find(|&k| k != k2).unwrap();
+        ok(input(&mut w, &mut b, &Input::Uninvite { key: other }).0);
+        assert_eq!((w.invited().len(), w.invited_by_name()), (2, vec![k2]));
+        ok(input(&mut w, &mut b, &Input::Uninvite { key: k2 }).0);
+        w.add_invited([k2]).unwrap();
+        assert!(w.invited().contains(&k2) && w.invited_by_name().is_empty(), "back by the switch alone");
+    }
+    assert_eq!(both, [(3, vec![k2]), (3, vec![k2])], "in either order");
 }
 
 /// (The Private item, @fable-reviewer's condition 1) Invites and removals are operations, each applied to the list as
@@ -1378,7 +1454,7 @@ fn a_home_s_saved_list_past_the_most_keeps_its_members_on_and_never_fails() {
 fn two_admins_invites_in_one_frame_both_stand_and_a_crossing_removal_stays_removed() {
     use pe_world::input::Input;
     let (mut f, id) = with_settings();
-    f.w.set_member(f.keys.key(1), perm::EDIT | perm::ADMIN);
+    f.w.set_member(f.keys.key(1), perm::EDITOR | perm::ADMIN);
     f.w.insert(id, pe_world::components::Access { private: 1, ..Default::default() }).expect("Private");
     let (k2, x, y) = (f.keys.key(2), pe_core::MemberKey([7; 32]), pe_core::MemberKey([8; 32]));
     let mut sets = Vec::new();

@@ -30,6 +30,7 @@
 //! Feature `raw` exposes `PhysicsWorld::raw_mut`, for test scenes and tools only.
 
 mod config;
+pub mod count;
 mod desc;
 mod digest;
 mod error;
@@ -42,6 +43,7 @@ mod legs;
 mod mask;
 mod mesh;
 mod player;
+mod saved_rows;
 mod selftest;
 mod world;
 
@@ -58,10 +60,10 @@ pub use digest::{BodyDigest, digests_taken};
 pub use error::PhysicsError;
 pub use group::{BodyGroup, LiveGroup};
 pub use grouped::{
-    GROUPED_MIN_RESTING, GroupSum, GroupedCounts, GroupedImage, Groups, Keyframe, ReachDecision, ReachRestore,
-    RestingCheck, RestoreCounts, SavedGroup, Written,
+    GROUPED_MIN_RESTING, GroupSum, GroupedCounts, GroupedImage, Groups, Keyframe, PartError, ReachDecision,
+    ReachRestore, RestingCheck, RestoreCounts, SavedGroup, Written,
 };
-pub use groups_digest::{Digest, GroupDigest, compose_physics_hash};
+pub use groups_digest::{Digest, GroupDigest, PhysicsTree, SharedDigest, compose_physics_hash};
 pub use idfree::id_free_differences;
 pub use image::{CheckHash, RegistrySnapshot, Transfer, WorldImage};
 pub use legs::{LEGS, LegParams};
@@ -69,6 +71,7 @@ pub use mask::{InPlace, WouldKind, WouldLink};
 pub use mesh::{HULL_MAGIC, Mesh, hull_blob_as_mesh_blob, hull_points_from_blob};
 pub use pe_core::ids::ObjectId;
 pub use player::{Ground, MoverInput, PLAYER, PLAYER_CATEGORY, PlayerParams, PlayerState, Walk, walk, walk_axes};
+pub use saved_rows::BodyRow;
 pub use selftest::{SELF_TEST_DT, SELF_TEST_FRAMES, SelfTestDigest, self_test_digest};
 pub use world::{
     Carried, GrabSpring, Hit, HoldReach, JointDesc, JointKey, JointKind, PhysicsWorld, Pose, Push, Rider, WriteBack,

@@ -19,7 +19,7 @@ use pe_world::test_util::rehash;
 
 /// Ids whose rows no save holds: they last as long as a session, whose members run one build. They join the frozen ones
 /// when whole worlds are saved.
-const SESSION_ONLY: [ComponentId; 8] = [
+const SESSION_ONLY: [ComponentId; 9] = [
     ComponentId::NODE,
     ids::BODY_STATE,
     ids::HAND,
@@ -28,16 +28,21 @@ const SESSION_ONLY: [ComponentId; 8] = [
     ids::ACCESS,
     ids::INVITED,
     ids::PLAYER_NAME,
+    ids::MADE,
 ];
 
 #[test]
 fn a_saved_component_never_changes_its_layout() {
+    let mut changed = Vec::new();
     for l in FORMAT_1.iter().chain(&SINCE_FORMAT_1) {
         let d = saved_desc(ComponentId(l.0))
             .unwrap_or_else(|| panic!("{} is in saves, which would be refused without it", l.1));
         let is = (d.id().0, d.name(), d.size(), d.schema_hash());
-        assert_eq!(*l, is, "a saved component changed under its id (left: frozen; its hash is now {:#x})", is.3);
+        if *l != is {
+            changed.push(format!("{:?}, was {l:?}, is {is:?}, its hash {:#x}", l.1, is.3));
+        }
     }
+    assert!(changed.is_empty(), "saved components changed under their ids: {changed:#?}");
 }
 
 /// Every engine id has a place: saved (and then frozen), session-only, reserved or retired, and

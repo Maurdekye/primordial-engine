@@ -32,7 +32,9 @@ use pe_diverge::msg::Msg;
 use pe_diverge::{Action, Config, Diverge, ImageEvent, ImageRefusal};
 use pe_replica::logic::{ScriptRow, ScriptRunner, StageOutcome, StageWorld};
 use pe_replica::mock::MockClock;
-use pe_replica::world::{BodyRow, BodyStateRow, ClaimRow, Effects, HandRow, LogicFx, PhysicsSettings, Unbuildable};
+use pe_replica::world::{
+    BodyRow, BodyStateRow, ClaimRow, Effects, HandRow, LogicFx, PhysicsSettings, SavedBodies, Unbuildable,
+};
 use pe_replica::{PeWorld, ReplicaConfig, ReplicaImpl, WorldModel};
 use pe_seams::{
     Activation, ChainHead, ChainId, CutImport, DomainId, EntrySource, Frame, FrameClock, Hash, HostTime, ImportError,
@@ -159,14 +161,41 @@ impl WorldModel for Faulty {
     fn write_physics(&mut self, rows: &[(ObjectId, BodyStateRow)], global: Hash) {
         self.inner.write_physics(rows, global)
     }
+    fn write_physics_since(
+        &mut self,
+        last: &World,
+        rows: &[(ObjectId, Option<BodyStateRow>)],
+        global: Hash,
+        bodies: &dyn SavedBodies,
+    ) -> bool {
+        self.inner.write_physics_since(last, rows, global, bodies)
+    }
+    fn take_kept_check(&self) -> (u64, u64) {
+        self.inner.take_kept_check()
+    }
     fn write_motion(&mut self, rows: &[(ObjectId, BodyStateRow)], at: Frame) {
         self.inner.write_motion(rows, at)
+    }
+    fn write_motion_of(&mut self, rows: &[(ObjectId, Option<BodyStateRow>)], at: Frame) {
+        self.inner.write_motion_of(rows, at)
+    }
+    fn motion_is(&self, rows: &[(ObjectId, BodyStateRow)]) -> bool {
+        self.inner.motion_is(rows)
+    }
+    fn motion_row_is(&self, id: ObjectId, row: Option<BodyStateRow>) -> bool {
+        self.inner.motion_row_is(id, row)
+    }
+    fn motion_rows_after(&self, after: Option<ObjectId>, most: usize) -> Vec<ObjectId> {
+        self.inner.motion_rows_after(after, most)
     }
     fn motion_at(&self) -> Option<Frame> {
         self.inner.motion_at()
     }
     fn root(&self) -> Hash {
         self.inner.root()
+    }
+    fn root_anew(&self) -> Hash {
+        self.inner.root_anew()
     }
     fn save(&self) -> World {
         self.inner.save()
@@ -176,6 +205,9 @@ impl WorldModel for Faulty {
     }
     fn tree<'a>(&'a self, saved: &'a World) -> Box<dyn Tree + 'a> {
         self.inner.tree(saved)
+    }
+    fn own_tree(&self, saved: World) -> pe_replica::world::OwnedTree {
+        self.inner.own_tree(saved)
     }
     fn empty(&self) -> World {
         self.inner.empty()
@@ -580,7 +612,11 @@ fn each_kind_damaged_from_the_start_is_cured_by_rung_2_taking_the_others_world()
         let c = v.d.counters().clone();
         assert_eq!((c.episodes, c.takes, c.self_checks), (1, 1, 0), "{kind:?}: the odd one out, no prompt: {c:?}");
         assert_eq!(c.cured_by_rung[..2], [0, 1], "{kind:?}: {c:?}");
-        assert!(v.fetched().contains(&leaf), "{kind:?}: the image carries the damaged leaf: {:?}", v.fetched());
+        // An image carries only what differs from my own world at its frame. The fixture's cooldown ends at frame 30, and
+        // a push counts for a second: both are over before the image's frame, and the damaged leaf is the same in both.
+        if !matches!(kind, Kind::Cooldown | Kind::PushWindow) {
+            assert!(v.fetched().contains(&leaf), "{kind:?}: the image carries the damaged leaf: {:?}", v.fetched());
+        }
         let b = v.bundles().pop().unwrap_or_else(|| panic!("{kind:?}: a rung-2 cure writes a bundle"));
         assert_eq!(b.rung, 2, "{kind:?}");
         assert!(net.converged() && net.in_step(), "{kind:?}: not converged after rung 2");

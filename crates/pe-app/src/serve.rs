@@ -87,10 +87,9 @@ pub struct State {
     pub ready: bool,
     /// Keys removed for cause (a kick or a split) that this replica holds.
     pub removed: BTreeSet<MemberKey>,
-    /// (The Private item) The agreed world is Private: only a key it admits, or a member, is answered.
+    /// (The Private item) The agreed world isn't open to anyone: only a key it admits, or a member, is answered.
     pub private: bool,
-    /// The keys a Private world admits besides its members: its invited keys and its admins
-    /// (`address::WorldAccess::admitted`; @coordinator-opus, 2026-12-17: admins are always admitted).
+    /// The keys such a world admits here besides its members (`address::WorldAccess::admitted`).
     pub admitted: BTreeSet<MemberKey>,
     /// The session's members now: a member isn't judged by the list, as at a join (@engine-architect's L1).
     pub members: BTreeSet<MemberKey>,
@@ -178,8 +177,8 @@ pub fn answer(
     if !st.browsable || !on || !st.ready || req.line != ctx.line || req.build != ctx.build {
         return no(Refused::Unavailable);
     }
-    // (The Private item) A Private domain answers a key it admits (invited, or an admin) or a member; anyone else gets
-    // the one answer, as for every other reason (Q6 condition 2: nothing is probed).
+    // (The Private item) Such a domain answers a key it admits (invited, an admin, a friend) or a member; anyone else
+    // gets the one answer, as for every other reason (Q6 condition 2: nothing is probed).
     if st.private && !st.admitted.contains(&key) && !st.members.contains(&key) {
         return no(Refused::Unavailable);
     }
@@ -204,7 +203,7 @@ pub fn answer(
             if !placeable(&shape) {
                 return no(if shape.files { Refused::Files } else { Refused::TooLarge });
             }
-            let Ok(piece) = snap.content(&[id], Pos::ORIGIN) else { return no(Refused::Unknown) };
+            let Ok(piece) = snap.content(&[id], Pos::ORIGIN, Some(key)) else { return no(Refused::Unknown) };
             if copy_blocked_by(&piece, Some(key)).is_some() {
                 return no(Refused::Protected);
             }
@@ -494,7 +493,7 @@ pub(crate) mod tests {
             rate: pe_seams::SimRate::new(60).unwrap(),
             gravity: [0.0, -9.81, 0.0],
             agree: vec![],
-            members: vec![(SAM, pe_world::perm::ADMIN | pe_world::perm::EDIT)],
+            members: vec![(SAM, pe_world::perm::ADMIN | pe_world::perm::EDITOR)],
         };
         pe_world::preset::m1_session_with(&session, pe_world::BlobStore::default(), None)
             .unwrap()
@@ -657,7 +656,7 @@ pub(crate) mod tests {
         let (snap, locked, free, _) = world();
         for id in [locked, free] {
             let s = snap.content_shape(id).unwrap();
-            let piece = snap.content(&[id], Pos::ORIGIN).unwrap();
+            let piece = snap.content(&[id], Pos::ORIGIN, None).unwrap();
             let hashes: BTreeSet<[u8; 32]> = s.blobs.iter().map(|(r, _)| r.hash).collect();
             assert_eq!(hashes, piece.blobs.keys().copied().filter(|h| *h != [0; 32]).collect(), "the same blobs");
             assert_eq!(s.protected, copy_blocked_by(&piece, None).is_some());

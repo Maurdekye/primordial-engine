@@ -375,7 +375,7 @@ fn a_member_that_just_re_based_cuts_off_at_its_base() {
     // Member 2 re-bases 5 s back, above the copy's stamp (10 s before it).
     let present = s.clock.frame_at(HostTime(s.now)).unwrap();
     let base = Frame(present.0 - 300);
-    let table = Agreement::present_roles(&s.nodes[0]);
+    let table = Agreement::present_table(&s.nodes[0]);
     let heads = super::admission::heads_below(&s, &[0, 1, 2], base);
     s.nodes[2].rebase(crate::JoinBase { frame: base, table, heads });
     s.run(31_000);

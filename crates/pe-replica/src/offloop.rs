@@ -8,6 +8,7 @@
 //! agreed order, as the live replica does ([`crate::world::apply_order`]; pe-diverge's `Line::phase`).
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use bytes::Bytes;
 use pe_physics::PhysicsError;
@@ -79,6 +80,11 @@ impl<W: WorldModel + Clone> OffLoop<W> {
     /// Keep the change records its steps make, by entry, the newest for each (P4).
     pub(crate) fn keep_records(&mut self) {
         self.records.get_or_insert_with(BTreeMap::new);
+    }
+
+    /// The next [`Self::end_frame`] gives no root at `at` ([`ReplicaImpl::leave_out_root`]).
+    pub(crate) fn leave_out_root(&mut self, at: Option<Frame>) {
+        self.r.leave_out_root(at);
     }
 
     /// The kept records, taken.
@@ -154,12 +160,29 @@ impl<W: WorldModel + Clone> OffLoop<W> {
         self.r.log_entries_off_loop();
     }
 
+    /// Its physics world, for the live replica to go on with, between frames at `at` where it just took `root`. This copy
+    /// has no state afterwards. `None` where it stands elsewhere or can't be saved.
+    pub(crate) fn hand_over(&mut self, at: Frame, root: Hash) -> Option<crate::rerun::Handed> {
+        let here = self.open.is_none() && self.r.next_frame() == at && self.root == Some((at, root));
+        here.then(|| self.r.hand_over(root)).flatten()
+    }
+
+    /// The root of its state as it stands, between frames, with its frame. `None` where the physics can't be read.
+    pub(crate) fn take_root(&mut self) -> Option<(Frame, Hash)> {
+        if self.open.is_some() {
+            return None;
+        }
+        let at = self.r.next_frame();
+        self.root = self.r.take_root_at(at).map(|root| (at, root));
+        self.root
+    }
+
     /// The root of the latest cut frame this copy reached, with that frame.
     pub fn root(&self) -> Option<(Frame, Hash)> {
         self.root
     }
 
-    /// The faults this copy's steps counted (each a physics or world refusal that live counts too).
+    /// The faults this copy's steps counted (each a physics or world refusal that live counts too, or a wrong row, which it collects).
     pub fn faults(&self) -> u64 {
         self.r.faults()
     }
@@ -169,8 +192,16 @@ impl<W: WorldModel + Clone> OffLoop<W> {
         &self.r
     }
 
-    /// The copy's state between frames: its world save and physics image (the re-run's own kept states, P3).
-    pub(crate) fn save_state(&mut self) -> Option<(W::Saved, pe_physics::WorldImage)> {
+    /// Its physics by group, between frames ([`ReplicaImpl::save_by_group`]).
+    pub(crate) fn save_by_group(&mut self, prev: Option<&pe_physics::Keyframe>) -> Option<Arc<pe_physics::Keyframe>> {
+        if self.open.is_some() {
+            return None;
+        }
+        self.r.save_by_group(prev)
+    }
+
+    /// The copy's state between frames: its world save and physics keyframe (the re-run's own kept states, P3).
+    pub(crate) fn save_state(&mut self) -> Option<(W::Saved, Arc<pe_physics::Keyframe>)> {
         if self.open.is_some() {
             return None;
         }
@@ -182,7 +213,7 @@ impl<W: WorldModel + Clone> OffLoop<W> {
         &mut self,
         k: Frame,
         world: &W::Saved,
-        image: &pe_physics::WorldImage,
+        image: &Arc<pe_physics::Keyframe>,
         vector: &crate::vector::Vector,
     ) -> Result<(), OffLoopError> {
         assert!(self.open.is_none(), "restore between frames only");

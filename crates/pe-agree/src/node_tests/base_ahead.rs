@@ -6,7 +6,7 @@ use super::*;
 use pe_seams::RemoveReason;
 
 /// What member `i` holds linked of each member's chain, at entries stamped below `f`: the heads of a world it serves.
-fn linked_heads(s: &Sim, i: usize, who: &[usize], f: Frame) -> Vec<pe_seams::ChainHead> {
+pub(super) fn linked_heads(s: &Sim, i: usize, who: &[usize], f: Frame) -> Vec<pe_seams::ChainHead> {
     let mut heads = super::admission::heads_below(s, who, f);
     for h in &mut heads {
         let linked = s.nodes[i].linked_seq(&pe_log::ChainKey { author: h.author, chain: h.chain });
@@ -18,7 +18,7 @@ fn linked_heads(s: &Sim, i: usize, who: &[usize], f: Frame) -> Vec<pe_seams::Cha
     heads
 }
 
-fn at_ms(s: &Sim, ms: i64) -> Frame {
+pub(super) fn at_ms(s: &Sim, ms: i64) -> Frame {
     s.clock.frame_at(HostTime(ms * MS)).expect("the clock runs")
 }
 
@@ -49,7 +49,7 @@ fn a_base_ahead_reports_no_frame(whole: bool) {
     s.run(6_000);
     let (base, present) = (at_ms(&s, 4_500), at_ms(&s, 6_000));
     let heads = linked_heads(&s, 2, &[0, 1, 2], base);
-    let table = Agreement::present_roles(&s.nodes[2]);
+    let table = Agreement::present_table(&s.nodes[2]);
     let served = |s: &Sim| -> Vec<Vec<EntryRef>> {
         let at = |f| s.nodes[2].entries_at(Frame(f)).expect("in memory").iter().map(|e| e.id()).collect();
         (base.0..=present.0).map(at).collect()
@@ -86,7 +86,7 @@ fn work_done_while_away_below_a_base_ahead_is_told_of() {
     s.run(5_000);
     let base = at_ms(&s, 4_000);
     let heads = linked_heads(&s, 0, &[0, 1, 2], base);
-    let table = Agreement::present_roles(&s.nodes[0]);
+    let table = Agreement::present_table(&s.nodes[0]);
     s.nodes[2].rebase(crate::JoinBase { frame: base, table, heads });
     s.run(9_000);
     let told = below_base(&s, 2, 1).expect("member 1's work lies below the base");
@@ -109,7 +109,7 @@ fn a_known_kick_is_named(whole: bool) {
     let mut s = Sim::new(3, 9503);
     s.nodes[2].whole_rebases = whole;
     s.run(3_000);
-    let table = Agreement::present_roles(&s.nodes[2]);
+    let table = Agreement::present_table(&s.nodes[2]);
     let heads = linked_heads(&s, 2, &[0, 1, 2], at_ms(&s, 2_900));
     let kick = remove(&mut s, 0, 1, RemoveReason::Admin);
     let at = *s.submitted_at[0].last().unwrap();
@@ -149,7 +149,7 @@ fn a_live_base_that_has_left_memory(whole: bool) {
     let kept = s.nodes[2].kept_from();
     assert!(base < kept, "the base {base:?} is still in memory, from {kept:?}: the row tests nothing");
     let heads = linked_heads(&s, 2, &[0, 1, 2], base);
-    let table = Agreement::present_roles(&s.nodes[2]);
+    let table = Agreement::present_table(&s.nodes[2]);
     let served = |s: &Sim| -> Vec<Vec<EntryRef>> {
         let n = &s.nodes[2];
         let at = |f| {
@@ -184,7 +184,7 @@ fn worlds_taken_leave_no_more_in_memory_than_ever() {
             s.run(1_000 * t);
             let base = at_ms(&s, 1_000 * t - 500);
             let heads = linked_heads(&s, 2, &[0, 1, 2], base);
-            let table = Agreement::present_roles(&s.nodes[2]);
+            let table = Agreement::present_table(&s.nodes[2]);
             let _ = s.nodes[2].take_changed_from();
             s.nodes[2].rebase_live(crate::JoinBase { frame: base, table, heads });
             assert_eq!(s.nodes[2].take_changed_from(), None, "whole {whole}: world {t}");
@@ -218,7 +218,7 @@ fn re_based(away: usize, kick: bool, whole: bool) -> (Sim, [Given; 3]) {
     let nodes = std::mem::take(&mut s.nodes);
     s.nodes = nodes.into_iter().map(super::own_chain::with_log).collect();
     s.nodes[2].whole_rebases = whole;
-    let start = Agreement::present_roles(&s.nodes[2]);
+    let start = Agreement::present_table(&s.nodes[2]);
     s.partition = Some((away, 2_000, 6_000));
     s.run(3_000);
     if kick {
@@ -229,7 +229,7 @@ fn re_based(away: usize, kick: bool, whole: bool) -> (Sim, [Given; 3]) {
     let base = at_ms(&s, 4_000);
     let donor = if away == 0 { 1 } else { 0 };
     let heads = linked_heads(&s, donor, &[0, 1, 2], base);
-    let table = Agreement::present_roles(&s.nodes[donor]);
+    let table = Agreement::present_table(&s.nodes[donor]);
     s.nodes[2].rebase_live(crate::JoinBase { frame: base, table, heads });
     let to = at_ms(&s, 5_000);
     let first = given(&mut s, base, to);
@@ -305,7 +305,7 @@ fn work_that_left_memory_before_the_base_is_told_of_from_the_disk() {
         s.run(5_900);
         let base = at_ms(&s, 5_800);
         let heads = linked_heads(&s, 0, &[0, 1, 2], base);
-        let table = Agreement::present_roles(&s.nodes[0]);
+        let table = Agreement::present_table(&s.nodes[0]);
         s.run(7_500);
         let key = pe_log::ChainKey { author: s.keys.key(1), chain: s.builders[1].chain() };
         let head = heads.iter().find(|h| h.author == key.author).map_or(0, |h| h.seq);
@@ -350,7 +350,7 @@ fn a_branch_that_comes_late_below_a_base_ahead_moves_no_path() {
         assert!(held[0].contains(&first), "whole {whole}: the world holds the first branch");
         let base = at_ms(&s, 4_500);
         assert!(stamp < base, "the branches part below the base");
-        let (heads, table) = (linked_heads(&s, 2, &[0, 1, 2], base), Agreement::present_roles(&s.nodes[2]));
+        let (heads, table) = (linked_heads(&s, 2, &[0, 1, 2], base), Agreement::present_table(&s.nodes[2]));
         s.nodes[2].rebase_live(crate::JoinBase { frame: base, table, heads });
         assert_eq!(Agreement::stats(&s.nodes[2]).rebased.in_place, u64::from(!whole), "whole {whole}");
         s.run(6_000);
@@ -391,7 +391,7 @@ fn a_re_base_below_an_earlier_base_ahead_finds_every_frame_on_disk() {
     s.run(6_000);
     let base = at_ms(&s, 5_500);
     assert!(s.nodes[2].kept_from() < base, "memory reaches below the base, or the row tests nothing");
-    let (heads, table) = (linked_heads(&s, 2, &[0, 1, 2], base), Agreement::present_roles(&s.nodes[2]));
+    let (heads, table) = (linked_heads(&s, 2, &[0, 1, 2], base), Agreement::present_table(&s.nodes[2]));
     s.nodes[2].rebase_live(crate::JoinBase { frame: base, table, heads });
     s.run(10_000);
     assert!(s.nodes[2].kept_from() > base, "the trim has passed the base");
@@ -400,7 +400,7 @@ fn a_re_base_below_an_earlier_base_ahead_finds_every_frame_on_disk() {
     assert_eq!(frames(&s, 2, from, to), frames(&s, 0, from, to), "after the base ahead");
     let (g, asked) = (at_ms(&s, 4_500), super::own_chain::asks(&s));
     let heads = super::admission::heads_below(&s, &[0, 1, 2], g);
-    let table = Agreement::present_roles(&s.nodes[0]);
+    let table = Agreement::present_table(&s.nodes[0]);
     s.nodes[2].rebase(crate::JoinBase { frame: g, table, heads });
     let done = Agreement::stats(&s.nodes[2]).rebased;
     assert_eq!(done.in_place, 2, "every chain stays linked both times: {done:?}");
@@ -428,7 +428,7 @@ fn measure_a_base_ahead_after_a_long_take() {
         let all: Vec<usize> = (0..n as usize).collect();
         let base = at_ms(&s, 90_000 - back);
         let heads = linked_heads(&s, 2, &all, base);
-        let table = Agreement::present_roles(&s.nodes[2]);
+        let table = Agreement::present_table(&s.nodes[2]);
         let started = std::time::Instant::now();
         s.nodes[2].rebase_live(crate::JoinBase { frame: base, table, heads });
         let took = started.elapsed().as_secs_f64() * 1_000.0;

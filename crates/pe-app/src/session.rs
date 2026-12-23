@@ -369,6 +369,8 @@ pub struct Running {
     mux: Option<Arc<Mux>>,
     /// Its line, if networked: what its status card names (`StatusCard::line`), for the Sessions page (B7).
     pub line: Option<LineId>,
+    /// The session it joined through ([`Mark::through`]), which an invite of that player's names at any epoch.
+    through: Option<(MemberKey, [u8; 4])>,
     /// The process's presence, which this session's stop ends if it is the present one.
     presence: Arc<crate::address::Presence>,
     /// Who may join (M2): the console's `visibility` and the Sessions page change it through this.
@@ -507,6 +509,9 @@ fn machine_mux(spec: &Spec, presence: &crate::address::Presence) -> Result<(Arc<
         }
     };
     let (mux, _) = presence.mux(bind).map_err(Failed)?;
+    if spec.listen.port() == 0 || mux.local_addr().is_ok_and(|a| a.port() == spec.listen.port()) {
+        presence.keep(&mux);
+    }
     // (The Private item) The machine-wide ask is taken only from a dialler that proves it knows this machine's key.
     mux.set_here_key(Some(pe_net_crypto::identity::Identity::from_seed(&spec.seed).public()));
     Ok((mux, warning))
@@ -631,6 +636,8 @@ pub fn start_with(
         None => builtins.then(|| Arc::new(pe_world::preset::home::starter())),
     };
     let mut voice_end = None;
+    // What of the home couldn't be opened.
+    let mut home_left = pe_world::content::Placed::default();
     // A networked session's port, and its card's view of where this machine's player is ("Present at"). A present
     // start becomes where the player is once it runs (below); a domain connected in the background never does.
     let mut port = None;
@@ -682,7 +689,7 @@ pub fn start_with(
                 display_delay_ms,
                 input_delay_frames: spec.input_delay,
                 home: content,
-                // (The Private item) The home's Private and invited list, set by world logic at genesis.
+                // (The Private item) Who may join the home, and its invited list, set by world logic at genesis.
                 home_access: home
                     .as_ref()
                     .map(|Home { settings: s, .. }| {
@@ -691,10 +698,10 @@ pub fn start_with(
                             let n = s.invited.len();
                             crate::err!("home: domain.toml invites {n} players; a domain holds {most} with its owner");
                         }
-                        pe_world::preset::HomeAccess { private: s.private, invited: s.invited.clone() }
+                        s.access()
                     })
-                    // Safe mode is Private, as a new home is.
-                    .or_else(|| safe.then(|| pe_world::preset::HomeAccess { private: true, invited: Vec::new() })),
+                    // Safe mode is invite only, as a new home is.
+                    .or_else(|| safe.then(|| crate::home::Settings::default().access())),
                 // (Remembered domains) The home's lasting id; any other world starts here, with a fresh one.
                 domain: home.as_ref().and_then(|h| h.settings.domain),
             };
@@ -702,6 +709,7 @@ pub fn start_with(
                 .open_alone(&p, INVITE_VALID, SESSION_T_JOIN, runner)
                 .map_err(|e| Failed(format!("the session did not start: {e}")))?;
             home_line = Some(opened.genesis.line());
+            home_left = opened.genesis.home_left.clone();
             line = home_line;
             let mut s = opened.session;
             present(&mut s.hook, at);
@@ -875,6 +883,10 @@ pub fn start_with(
         tag,
         mux,
         line,
+        through: match start {
+            Start::Join(i) => Mark::to(i, None).through,
+            _ => None,
+        },
         presence: kept.presence.clone(),
         access: None,
         tower: None,
@@ -883,9 +895,9 @@ pub fn start_with(
     let Some(ports) = ports else { return Ok(running) };
     // (Q6) A home's `domain.toml` says whether it is browsable: carried into the world, and written back by the saver.
     let home_browsable = home.as_ref().map(|h| h.settings.browsable);
-    // (The Private item) Its Private and invited list are the genesis's (world logic sets them), written back by the
-    // saver.
-    let home_private = home.as_ref().map(|h| (h.settings.private, h.settings.invited.clone()));
+    // (The Private item) Who may join it, and its invited list, are the genesis's (world logic sets them), written back
+    // by the saver.
+    let home_who = home.as_ref().map(|h| h.settings.access());
     // Its network level is its own, never the last one chosen elsewhere; safe mode's courtyard and built-ins standing in
     // for it have one for the session alone.
     let home_reach: Option<crate::address::HomeReach> = running.is_home.then(|| {
@@ -926,15 +938,35 @@ pub fn start_with(
     }
     if let (Some(Home { store, content, lock, older_played, mended, before, .. }), Some(line)) = (home, home_line) {
         let browsable = (home_browsable.unwrap_or(false), browsable_carried.clone());
-        let private = home_private.clone().unwrap_or((true, Vec::new()));
+        let who = home_who.clone().unwrap_or_else(|| crate::home::Settings::default().access());
         let own_reach = home_reach.clone().unwrap_or_else(|| Arc::new(Mutex::new(pe_world::components::Reach::Lan)));
         let mut told = !older_played;
         // This one first: the other is said again at the next opening.
-        if let (true, Some(md)) = (mended, &running.my_domain) {
-            md.warn(Some(MENDED.into()));
-        } else if let (true, Some(md)) = (older_played, &running.my_domain) {
-            md.warn(Some(OLDER_PLAYED.into()));
+        let mut lines: Vec<String> = Vec::new();
+        if mended && running.my_domain.is_some() {
+            lines.push(MENDED.into());
+        } else if older_played && running.my_domain.is_some() {
+            lines.push(OLDER_PLAYED.into());
             told = true;
+        }
+        // The file is kept whole before anything is saved over it; without that, nothing is saved.
+        let changed = !home_left.whole() || !content.unread.is_empty();
+        let (lock, kept) = match lock {
+            Ok(lock) if changed => match store.keep_whole() {
+                Ok(at) => (Ok(lock), Some(at)),
+                Err(e) => (Err(format!("the home's file couldn't be kept as it was ({e})")), None),
+            },
+            lock => (lock, None),
+        };
+        for l in &home_left.left {
+            let name = content.item_view(l.item).map(|v| v.name).unwrap_or_default();
+            crate::err!("home: object {} ({name:?}) couldn't be opened and was left out: {:?}", l.item, l.why);
+        }
+        if changed {
+            lines.extend(crate::home::changed_line(&content, &home_left, kept.as_deref()));
+        }
+        if let (false, Some(md)) = (lines.is_empty(), &running.my_domain) {
+            md.warn(Some(lines.join(" ")));
         }
         // Only once the page has it, and only where this session may write.
         if let (true, Ok(_), Some(before)) = (told, &lock, before) {
@@ -942,7 +974,7 @@ pub fn start_with(
         }
         let shared = ports.shared.clone();
         let saver = lock.and_then(|lock| {
-            crate::home::Saver::start(store, lock, shared, line, WORLD_SEED, content, browsable, private, own_reach)
+            crate::home::Saver::start(store, lock, shared, line, WORLD_SEED, content, browsable, who, own_reach)
                 .map_err(|e| e.to_string())
         });
         match saver {
@@ -956,7 +988,8 @@ pub fn start_with(
                 crate::err!("home: the saver didn't start, so this session won't be saved: {e}");
                 running.no_saver = true;
                 if let Some(md) = &running.my_domain {
-                    md.warn(Some(format!("{e}: changes here won't be saved")));
+                    lines.push(format!("{e}: changes here won't be saved"));
+                    md.warn(Some(lines.join(" ")));
                 }
             }
         }
@@ -1355,6 +1388,7 @@ impl Running {
         }
         if let Some(p) = &self.ports {
             crate::cycles::install(p.queue.clone());
+            crate::gov_desk::install(p.gov.clone());
         }
     }
 
@@ -1377,6 +1411,7 @@ impl Running {
         }
         if let Some(p) = &self.ports {
             crate::cycles::uninstall_if(&p.queue);
+            crate::gov_desk::uninstall_if(&p.gov);
         }
     }
 
@@ -1416,6 +1451,7 @@ impl Running {
         }
         if let Some(p) = &self.ports {
             crate::cycles::uninstall_if(&p.queue);
+            crate::gov_desk::uninstall_if(&p.gov);
         }
         if let Some(a) = self.access.take() {
             a.end();
@@ -1876,6 +1912,7 @@ fn manage(
     // Whether the join being dialled again found the home running in the background ([`back_home`]): it is present
     // only while the redial waits, and goes back there as the redial leaves it.
     let mut home_waits = false;
+    let mut role_news = crate::role_news::RoleNews::default();
     // (A7; C3 (b)) Where this machine last asked to join, offered again if that session removes it.
     let mut last_join: Option<(crate::address::Target, Option<MemberKey>)> = None;
     loop {
@@ -1888,6 +1925,12 @@ fn manage(
         }
         show_away(view, kept, &away, &joins, &entering);
         show_behind(view, kept, current.as_ref(), &away);
+        let table = current.as_ref().and_then(|r| Some((r, r.ports.as_ref()?.gov.table()?, r.me?)));
+        let role = table.as_ref().map(|(r, t, me)| (r.ordinal, r.label.as_str(), t.as_ref(), *me));
+        role_news.look(&kept.status, role, Instant::now());
+        let asks = table.as_ref().filter(|(_, t, me)| t.is_admin(me));
+        let asks = asks.and_then(|(r, t, _)| Some(r.ports.as_ref()?.gov.asking().asks(t)));
+        role_news.look_asks(&kept.status, asks.unwrap_or_default(), Instant::now());
         let w = match pending.take().or_else(|| later.pop_front()) {
             Some(w) => w,
             // While the menu shows a connected domain as still importing, its list is read again every IMPORT_POLL, so
@@ -1958,7 +2001,14 @@ fn manage(
                 }
                 Start::Shipped(w)
             }
-            Want::Join(invite) => Start::Join(invite),
+            // Before anything stops, as a join by address: an invite names no line, so by what else it says.
+            Want::Join(invite) => match already_in(&invite, None, current.as_ref(), &away, &joins, &leaves) {
+                Some(why) => {
+                    set_view(view, |v| (v.failure, v.step) = (Some(format!("Couldn't join: {why}")), None));
+                    continue;
+                }
+                None => Start::Join(invite),
+            },
             Want::JoinAddress(target, pinned) => {
                 let mine = current.as_ref().and_then(|r| r.me);
                 // A redial that ends here still showed the join: without a step cleared, the menu stayed at "joining".
@@ -1973,7 +2023,7 @@ fn manage(
                         continue;
                     }
                     Ok((invite, _, _)) => Start::Join(invite),
-                    Err(Unreached::Own(why)) => {
+                    Err(Unreached::Said(why)) => {
                         ended(why);
                         continue;
                     }
@@ -2017,9 +2067,10 @@ fn manage(
                         refused(&why);
                     }
                     Ok(_) if let Some(why) = &full => refused(why),
-                    Ok((invite, label, _)) => {
+                    Ok((invite, label, line)) => {
                         ordinal += 1;
-                        match start_connect(spec, kept, invite, label, (target.clone(), pinned), tx, ordinal) {
+                        let asked = (target.clone(), pinned);
+                        match start_connect(spec, kept, invite, line, label, asked, tx, ordinal) {
                             Ok(p) => {
                                 joins.push(p);
                                 if enters {
@@ -2030,7 +2081,8 @@ fn manage(
                         }
                         show_away(view, kept, &away, &joins, &entering);
                     }
-                    Err(Unreached::Own(why) | Unreached::Failed(why)) => refused(&why),
+                    Err(Unreached::Said(why)) => set_view(view, |v| v.failure = Some(why)),
+                    Err(Unreached::Failed(why)) => refused(&why),
                 }
                 continue;
             }
@@ -2193,6 +2245,8 @@ fn manage(
     }
     let leave = current.take().and_then(|r| stop(r, kept, view, cut));
     leaves.finish(cut);
+    // Every session has let go of the machine's socket: it closes now, before a relaunch binds the port again.
+    kept.presence.release_port();
     set_view(view, |v| v.connected.clear());
     kept.away_worlds.lock().unwrap_or_else(|e| e.into_inner()).clear();
     kept.status.set_override(None);
@@ -2201,8 +2255,8 @@ fn manage(
 
 /// Why an address can't be dialled ([`resolve_target`]).
 enum Unreached {
-    /// It is this machine's own domain: the line as it shows.
-    Own(String),
+    /// It is this machine's own domain, or none this player may join answered: the line as it shows.
+    Said(String),
     /// Why not, for the want to put after its own verb ("Couldn't join: …", "Couldn't connect: …").
     Failed(String),
 }
@@ -2221,7 +2275,7 @@ fn resolve_target(
     })?;
     match crate::address::resolve_in(addr, pinned, target.tag()) {
         Ok((invite, _)) if mine == Some(MemberKey(invite.key)) => {
-            Err(Unreached::Own(format!("{addr} is this machine's own domain")))
+            Err(Unreached::Said(format!("{addr} is this machine's own domain")))
         }
         Ok((invite, found)) => {
             crate::out!(
@@ -2235,7 +2289,10 @@ fn resolve_target(
         }
         Err(why) => {
             crate::out!("address: couldn't reach {addr}: {why}");
-            Err(Unreached::Failed(why.to_string()))
+            Err(match why {
+                crate::way::Missed::Nobody(line) => Unreached::Said(line),
+                crate::way::Missed::Why(why) => Unreached::Failed(why),
+            })
         }
     }
 }
@@ -2343,9 +2400,9 @@ fn call_off(kept: &Kept, view: &Mutex<View>, entering: &mut Option<Entering>) {
 
 /// (E2) The connected domain, or the connect still joining, that `invite`'s card names, as [`already_in`] tells it.
 fn connected_as(invite: &Invite, line: Option<[u8; 32]>, away: &[(u32, Running)], joins: &[Pending]) -> Option<u32> {
-    let card = Mark { line, pin: invite.pin };
+    let card = Mark::to(invite, line);
     let away = away.iter().find(|(_, r)| card.names(Mark::of(r))).map(|(id, _)| *id);
-    away.or_else(|| joins.iter().find(|p| card.names(Mark { line: None, pin: p.pin })).map(|p| p.id))
+    away.or_else(|| joins.iter().find(|p| card.names(p.mark)).map(|p| p.id))
 }
 
 /// (B2) `here`, the present domain, departs and `there`, a connected one, arrives, in that order: the old
@@ -2367,7 +2424,8 @@ fn enter(kept: &Kept, here: &mut Running, there: &mut Running) -> Result<(), Str
 /// it; [`crate::join::Published::pin_now`]) is the card's. Both are per domain; a key is not, since one player can be
 /// in several domains (@engine-architect). The line is what matches: it holds across epochs, where a session's pin
 /// can lag the card's after an epoch change (tier 2 run 49947511863, windows debug). The pin still matches a card
-/// with no line (version 1) and a connect still joining, which has no line yet.
+/// with no line (version 1) and an invite, which has none. A session joined, or still being joined, is also known by what
+/// it dialled ([`Mark::to`]), as another player's card or another invite may name the same domain at another epoch.
 fn already_in(
     invite: &Invite,
     line: Option<[u8; 32]>,
@@ -2378,28 +2436,40 @@ fn already_in(
 ) -> Option<String> {
     let present = present.map(|r| (Mark::of(r), r.label.as_str()));
     let away: Vec<_> = away.iter().map(|(_, r)| (Mark::of(r), r.label.as_str())).collect();
-    let joining: Vec<_> = joins.iter().map(|p| (Mark { line: None, pin: p.pin }, p.label.as_str())).collect();
+    let joining: Vec<_> = joins.iter().map(|p| (p.mark, p.label.as_str())).collect();
     let leaving: Vec<_> = leaves.under_way().map(|l| (l.mark, l.label.as_str())).collect();
-    in_already(Mark { line, pin: invite.pin }, present, &away, &joining, &leaving)
+    in_already(Mark::to(invite, line), present, &away, &joining, &leaving)
 }
 
-/// What [`already_in`] knows a domain by: its line, and its pin now.
+/// What [`already_in`] knows a domain by: its line, its pin now, and which session it was or is being joined through: a
+/// player and that session's tag on their machine, which holds while the domain's pin moves on.
 #[derive(Clone, Copy, Debug, Default)]
 struct Mark {
     line: Option<[u8; 32]>,
     pin: Option<pe_net_crypto::identity::Pin>,
+    through: Option<(MemberKey, [u8; 4])>,
 }
 
 impl Mark {
     /// The session `r`'s, now.
     fn of(r: &Running) -> Mark {
         let published = r.invite_now.as_ref().map(|s| s.lock().unwrap_or_else(|e| e.into_inner()));
-        Mark { line: r.line.map(|l| l.0.0), pin: published.and_then(|p| p.as_ref().and_then(|p| p.pin_now)) }
+        let pin = published.and_then(|p| p.as_ref().and_then(|p| p.pin_now));
+        Mark { line: r.line.map(|l| l.0.0), pin, through: r.through }
     }
 
-    /// Whether the card's mark `self` names the session marked `s`: the same line, or the same pin.
+    /// The domain `invite` joins, on `line` if its card named one. A session without a tag isn't told from its machine's
+    /// others.
+    fn to(invite: &Invite, line: Option<[u8; 32]>) -> Mark {
+        let through = (invite.tag != [0; 4]).then_some((MemberKey(invite.key), invite.tag));
+        Mark { line, pin: invite.pin, through }
+    }
+
+    /// Whether the card's mark `self` names the session marked `s`: the same line, or pin, or session joined through.
     fn names(self, s: Mark) -> bool {
-        self.line.is_some_and(|l| s.line == Some(l)) || self.pin.is_some_and(|p| s.pin == Some(p))
+        self.line.is_some_and(|l| s.line == Some(l))
+            || self.pin.is_some_and(|p| s.pin == Some(p))
+            || self.through.is_some_and(|t| s.through == Some(t))
     }
 }
 
@@ -2452,7 +2522,7 @@ fn show_away(view: &Mutex<View>, kept: &Kept, away: &[(u32, Running)], joins: &[
         entering: entered(p.id),
         behind_s: None,
         port: None,
-        line: None,
+        line: p.mark.line.map(|l| LineId(pe_seams::Hash(l))),
     });
     let list = away
         .iter()
@@ -2549,8 +2619,8 @@ struct Pending {
     id: u32,
     label: String,
     role: Role,
-    /// Its card's pin: a Join or Connect to the same domain meanwhile is refused (the already-in guard).
-    pin: Option<pe_net_crypto::identity::Pin>,
+    /// The domain it joins: a Join or Connect to the same one meanwhile is refused (the already-in guard).
+    mark: Mark,
     /// The join's own cancel ([`start_with`]'s).
     cancel: Arc<AtomicBool>,
     /// The leave its thread makes of a session it finished after a cancel ([`Leaves::cancel`]).
@@ -2575,6 +2645,7 @@ fn start_connect(
     spec: &Spec,
     kept: &Kept,
     invite: Invite,
+    line: Option<[u8; 32]>,
     label: String,
     asked: (crate::address::Target, Option<MemberKey>),
     tx: &Sender<Want>,
@@ -2585,7 +2656,7 @@ fn start_connect(
         crate::out!("FAULT INJECTION: the test fault ended with session 1; later sessions run without it");
     }
     let role = Role::Joiner { opener: MemberKey(invite.key) };
-    let pin = invite.pin;
+    let mark = Mark::to(&invite, line);
     let cancel = Arc::new(AtomicBool::new(false));
     // A session the thread finishes after a cancel leaves as the manager's would: in full, unless the run's final
     // leave was cut short (a second Quit) (@neon-reviewer).
@@ -2617,7 +2688,7 @@ fn start_connect(
             }
         }
     })?;
-    Ok(Pending { id, label, role, pin, cancel, leave, thread, slot })
+    Ok(Pending { id, label, role, mark, cancel, leave, thread, slot })
 }
 
 /// (B1) Joins `invite`'s domain in the background as session `id`: it runs beside the present one with
@@ -2725,8 +2796,7 @@ impl Leaves {
         match made {
             Some(r) => self.start(r, cut),
             None => {
-                let mark = Mark { line: None, pin: p.pin };
-                self.0.push(Leaving { label: p.label, mark, is_home: false, flags: p.leave, thread: p.thread });
+                self.0.push(Leaving { label: p.label, mark: p.mark, is_home: false, flags: p.leave, thread: p.thread });
             }
         }
     }
@@ -2807,7 +2877,7 @@ fn stop(r: Running, kept: &Kept, view: &Mutex<View>, cancel: &AtomicBool) -> Opt
 /// simulation doesn't take the presentation is left, so it saves and lets the lock go, and a fresh one can open.
 fn back_home(kept: &Kept, view: &Mutex<View>, away: &mut Vec<(u32, Running)>) -> Option<Running> {
     let i = away.iter().position(|(_, r)| r.is_home)?;
-    let (_, mut home) = away.remove(i);
+    let (id, mut home) = away.remove(i);
     let step = Step::Entering { to: home.label.clone(), since: Instant::now(), closing: false };
     kept.status.set_override(Some(step.line(Instant::now())));
     set_view(view, |v| v.step = Some(step));
@@ -2826,6 +2896,9 @@ fn back_home(kept: &Kept, view: &Mutex<View>, away: &mut Vec<(u32, Running)>) ->
                 "pe-app: couldn't go back to {}, which runs in the background: {why}; opening it again",
                 home.label
             );
+            // The menu lists it no longer: the fresh one opens before the manager lists the connected domains again.
+            kept.away_worlds.lock().unwrap_or_else(|e| e.into_inner()).retain(|w| w.id != id);
+            set_view(view, |v| v.connected.retain(|c| c.id != id));
             disconnect(home, &AtomicBool::new(true));
             None
         }
@@ -3045,6 +3118,7 @@ mod behind_gate {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pe_world::components::Who;
 
     /// (A7; C3 (b)) Only a void `Admit` offers to ask again where this machine last joined; a kick, a closing or a full
     /// session go home with their message alone (@engine-architect's Low on M2).
@@ -3085,6 +3159,47 @@ mod tests {
         }
     }
 
+    /// (Connections both ways, 1a) A run that holds its port keeps the one socket between two sessions, so nothing else
+    /// can take the port and the next session is on it again; it closes once the run lets go. Red with nothing held:
+    /// the port is free as soon as the first session stops.
+    #[test]
+    fn a_held_port_stays_open_between_sessions_and_closes_with_the_run() {
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let port = free_port();
+        let taken = || std::net::UdpSocket::bind(("127.0.0.1", port)).is_err();
+        let (spec, kept, go) = (spec(254, port), kept(), AtomicBool::new(false));
+        kept.presence.hold_port();
+        let one = start(&spec, &kept, &Start::Open, &go, 1).expect("the first session");
+        let first = Arc::downgrade(one.mux.as_ref().expect("a socket"));
+        one.stop(&go);
+        assert!(taken(), "the port was let go of between two sessions");
+        let two = start(&spec, &kept, &Start::Open, &go, 2).expect("the second session");
+        let same = two.mux.as_ref().is_some_and(|m| first.upgrade().is_some_and(|f| Arc::ptr_eq(m, &f)));
+        assert!(same, "the second session is on another socket");
+        two.stop(&go);
+        kept.presence.release_port();
+        assert!(until(REBIND_WAIT, || !taken()), "the port stays open after the run let go of it");
+    }
+
+    /// (Connections both ways, 1a) A socket taken on another port, while the set one was busy, isn't held: once the set
+    /// port is free, the next session is on it.
+    #[test]
+    fn a_held_port_is_never_the_one_taken_while_the_set_one_was_busy() {
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let port = free_port();
+        let (spec, kept, go) = (spec(255, port), kept(), AtomicBool::new(false));
+        kept.presence.hold_port();
+        let on = |r: &Running| r.mux.as_ref().and_then(|m| m.local_addr().ok()).map(|a| a.port());
+        let busy = std::net::UdpSocket::bind(("127.0.0.1", port)).expect("the port is free");
+        let one = start(&spec, &kept, &Start::Open, &go, 1).expect("the first session");
+        assert!(on(&one).is_some_and(|p| p != port), "the port wasn't busy");
+        drop(busy);
+        one.stop(&go);
+        let two = start(&spec, &kept, &Start::Open, &go, 2).expect("the second session");
+        assert_eq!(on(&two), Some(port), "the next session didn't try the set port again");
+        two.stop(&go);
+    }
+
     /// (S3 G5) A test's port is never an ephemeral one, which a parallel test's socket could take before the session
     /// binds it, and never handed out twice. Red on main a33d4624d: a port read back from a bind to port 0.
     #[test]
@@ -3100,7 +3215,7 @@ mod tests {
     /// A player's session at `port`: `seed` is its key ([seed; 32]) and names its folder, which every test in this
     /// process shares. So each test's seeds are its own, and none is a seed or fixed key another pe-app test uses
     /// (7, 21-25, 42, 51 in vr.rs, 72, 74; this file's background-connect rows take 63-69, 75-79,
-    /// 200-218, the browse rows' 221-224, a slow Enter's 225-226, the Private rows' 230-232, the Enter rows' 235-240, and the present port's 70-71 and 86-89): two tests running
+    /// 200-218, the browse rows' 221-224, a slow Enter's 225-226, a domain joined twice's 227-229, a home that can't come back's 199, the friends row's 219-220, the Private rows' 230-232, the Enter rows' 235-240, the present port's 70-71 and 86-89, and the held port's 254-255): two tests running
     /// at once with one seed would share a key, a folder of
     /// saved domains, and the key-indexed test switches (`net::BLIND`, `net::LATE_WELCOME`, `sim::REFUSE_IMAGE`) (S3).
     fn spec(seed: u8, port: u16) -> Spec {
@@ -3565,7 +3680,7 @@ mod tests {
         assert_eq!(b.label, crate::mydomain::COURTYARD);
         assert!(b.home.is_none() && b.is_home && b.serve.is_none(), "unsaved, unbrowsed, in the home's place");
         let world = b.ports.as_ref().expect("its ports").shared.wait_newer(0, Duration::ZERO).1;
-        assert!(world.private(), "nobody joins it uninvited");
+        assert_eq!(world.who(), Who::Invited, "nobody joins it uninvited");
         let level = b.access.as_ref().expect("its access").own_reach();
         assert_eq!(
             level,
@@ -3633,7 +3748,7 @@ mod tests {
             assert!(safe.is_home, "a visit's end comes back to it");
             assert!(safe.serve.is_none(), "it isn't browsed");
             let snap = safe.ports.as_ref().expect("its ports").shared.wait_newer(0, Duration::ZERO).1;
-            assert!(snap.private(), "Private from its genesis");
+            assert_eq!(snap.who(), Who::Invited, "Private from its genesis");
             let scenery = pe_world::preset::home::scenery_ids(safe.line.expect("its line"), WORLD_SEED);
             let mut tops: Vec<String> =
                 snap.content_roots(&scenery).into_iter().filter_map(|r| snap.name(r).map(|n| n.to_string())).collect();
@@ -3665,7 +3780,7 @@ mod tests {
         let store = crate::home::Store::beside(&spec.identity);
         let _ = std::fs::remove_dir_all(store.dir());
         let friend = MemberKey([0x5a; 32]);
-        let mut file = crate::home::Settings { invited: vec![friend], ..Default::default() };
+        let mut file = crate::home::Settings { invited: vec![friend], by_name: vec![friend], ..Default::default() };
         std::fs::create_dir_all(store.dir()).unwrap();
         store.save_settings(&file).unwrap();
         let kept = kept();
@@ -3675,24 +3790,25 @@ mod tests {
         let first = start(&spec, &kept, &Start::Open, &AtomicBool::new(false), 1).expect("My Domain");
         let me = first.me.expect("the owner");
         assert!(until(LIVENESS, || access_now(&first).is_some()), "its access reads");
-        assert_eq!(access_now(&first).map(|a| a.private), Some(true), "Private at the first read: no open window");
+        assert_eq!(access_now(&first).map(|a| a.who), Some(Who::Invited), "Private at the first read: no open window");
         assert_eq!(invited(&first), [me, friend], "the owner, then the file's key");
         first.stop(&AtomicBool::new(false));
         file = store.read_settings().expect("domain.toml");
-        assert_eq!((file.private, file.invited.clone()), (true, vec![me, friend]), "the saver wrote the list back");
+        assert_eq!((file.who, file.invited.clone()), (Who::Invited, vec![me, friend]), "the saver wrote the list back");
+        assert_eq!(file.by_name, [friend], "and who is on it by name");
         let second = start(&spec, &kept, &Start::Open, &AtomicBool::new(false), 2).expect("My Domain again");
         assert!(until(LIVENESS, || access_now(&second).is_some()), "its access reads");
         assert_eq!(invited(&second), [me, friend], "the list lasts across openings");
-        set_private(&second, false);
+        set_who(&second, Who::Anyone);
         let shared = second.ports.as_ref().expect("its ports").shared.clone();
         // The saver's last save reads the newest published snapshot, which follows the change within a frame or so.
-        assert!(until(LIVENESS, || !shared.wait_newer(0, Duration::ZERO).1.private()), "published");
+        assert!(until(LIVENESS, || shared.wait_newer(0, Duration::ZERO).1.who() == Who::Anyone), "published");
         second.stop(&AtomicBool::new(false));
         let file = store.read_settings().expect("domain.toml");
-        assert_eq!((file.private, file.invited.len()), (false, 2), "Private off written back, the list kept");
+        assert_eq!((file.who, file.invited.len()), (Who::Anyone, 2), "Private off written back, the list kept");
         let third = start(&spec, &kept, &Start::Open, &AtomicBool::new(false), 3).expect("My Domain a third time");
         assert!(until(LIVENESS, || access_now(&third).is_some()), "its access reads");
-        assert_eq!(access_now(&third).map(|a| a.private), Some(false), "it opens not Private");
+        assert_eq!(access_now(&third).map(|a| a.who), Some(Who::Anyone), "it opens not Private");
         assert_eq!(invited(&third), [me, friend], "its list kept");
         third.stop(&AtomicBool::new(false));
         let _ = std::fs::remove_dir_all(store.dir());
@@ -3864,7 +3980,7 @@ mod tests {
         assert!(ask.ask(Want::JoinAddress(at_a.into(), None)));
         assert!(until(Duration::from_secs(10), || ask.view().failure.is_some()), "{:?}", ask.view());
         let v = ask.view();
-        assert!(v.failure.as_deref().is_some_and(|f| f.contains("nothing answered")), "{:?}", v.failure);
+        assert!(v.failure.as_deref().is_some_and(|f| f.starts_with("No domain you can join")), "{:?}", v.failure);
         assert!(matches!(v.role, Some(Role::Opener { .. })), "B is still in its own session");
         assert_eq!(kept_b.slot.world(), 1, "no swap");
         ask.dismiss();
@@ -3906,19 +4022,19 @@ mod tests {
         let _ = a.stop(&AtomicBool::new(false));
     }
 
-    /// Sets A's Private through its access handle (one admin edit), pressing again while it is refused under load, and
-    /// waits until A's world says so.
-    fn set_private(a: &Running, on: bool) {
+    /// Sets who may join A's domain through its access handle (one admin edit), pressing again while it is refused
+    /// under load, and waits until A's world says so.
+    fn set_who(a: &Running, who: Who) {
         let access = a.access.as_ref().expect("A's access handle");
-        access.set_private(on);
+        access.set_who(who);
         assert!(
             until(Duration::from_secs(60), || {
-                if access.status().private.is_some_and(|s| s.contains("refused")) {
-                    access.set_private(on);
+                if access.status().who.is_some_and(|s| s.contains("refused")) {
+                    access.set_who(who);
                 }
-                access.read_now().is_ok_and(|n| n.private == on)
+                access.read_now().is_ok_and(|n| n.who == who)
             }),
-            "A's Private is {on}: {:?}",
+            "A's domain is for {who:?}: {:?}",
             access.status()
         );
     }
@@ -3957,7 +4073,7 @@ mod tests {
                 !on
             )
         };
-        set_private(&a, true);
+        set_who(&a, Who::Invited);
         listed(false);
         let b_session = |seed| {
             let (spec_b, kept_b) = (spec(seed, free_port()), kept());
@@ -3971,11 +4087,13 @@ mod tests {
         let failure = failure.expect("refused");
         assert!(!failure.to_lowercase().contains("private"), "the refusal doesn't say why: {failure}");
         ask.dismiss();
+        let cell = pe_seams::SetMatrix::Cell { row: pe_seams::Row::Stranger, role: pe_seams::GUEST_ROLE };
+        change_rules(&a, cell);
         // The first friend: Private off, B joins, Private on again.
-        set_private(&a, false);
+        set_who(&a, Who::Anyone);
         listed(true);
         assert_eq!(join_by_address(&ask, at_a, a_key), (Some(Role::Joiner { opener: a_key }), None), "B joins");
-        set_private(&a, true);
+        set_who(&a, Who::Invited);
         m.quit();
         // B has left: A's card answers only by the ask now, so read it from A's own presence, as B's key asks.
         let b_key = MemberKey(pe_net_crypto::identity::Identity::from_seed(&[95; 32]).public());
@@ -3989,8 +4107,93 @@ mod tests {
         let m = b_session(95);
         let ask = m.asker();
         assert_eq!(join_by_address(&ask, at_a, a_key), (Some(Role::Joiner { opener: a_key }), None), "B is back");
+        // On the list since B was there, not by an admin's invite: still nobody's friend.
+        assert!(until(LIVENESS, || role_at(&a, b_key).is_some()));
+        assert_eq!(role_at(&a, b_key), Some(pe_seams::GUEST_ROLE), "the role strangers get");
         m.quit();
         let _ = a.stop(&AtomicBool::new(false));
+    }
+
+    /// (Friends) A's domain is for friends. B, who has added A, is refused, and learns nothing of the domain: only A's
+    /// own adding counts. Once A adds B, B's machine gets the card by the ask and joins.
+    #[test]
+    fn a_domain_for_friends_takes_whom_its_player_added_and_nobody_for_adding_them() {
+        use crate::friends;
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        crate::browsing::install([95; 32]);
+        let (a, a_key, at_a) = visible_opener(230, free_port());
+        let b_key = MemberKey(pe_net_crypto::identity::Identity::from_seed(&[95; 32]).public());
+        let dir = std::env::temp_dir().join(format!("pe-friends-join-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = |me: MemberKey, name: &str| {
+            std::fs::create_dir_all(dir.join(name)).unwrap();
+            let s = Arc::new(Mutex::new(friends::Store::load(&dir.join(name), Some(me))));
+            friends::OF.lock().unwrap().insert(me, s.clone());
+            s
+        };
+        let (of_a, of_b) = (store(a_key, "a"), store(b_key, "b"));
+        friends::add(&of_b, a_key, None).expect("B adds A");
+        for (to, note) in friends::notes_for(b_key, [a_key]) {
+            friends::told(to, b_key, &note);
+        }
+        assert!(of_a.lock().unwrap().friends().is_added_by(&b_key), "and A's game knows it");
+        set_who(&a, Who::Friends);
+        let quiet = paced(Duration::from_secs(30), || crate::address::query(at_a, WAIT_CARD).is_err());
+        assert!(quiet, "a status query gets no card");
+        let (spec_b, kept_b) = (spec(95, free_port()), kept());
+        let b = start(&spec_b, &kept_b, &Start::Open, &AtomicBool::new(false), 1).expect("B's own session");
+        let m = Manager::spawn(spec_b, kept_b, b).expect("B's manager");
+        let ask = m.asker();
+        let (role, failure) = join_by_address(&ask, at_a, a_key);
+        assert!(matches!(role, Some(Role::Opener { .. })) && failure.is_some(), "refused: {role:?} {failure:?}");
+        assert!(a.presence.here_for(b_key, at_a).is_empty(), "A's machine tells B of nothing here");
+        ask.dismiss();
+        friends::add(&of_a, b_key, None).expect("A adds B");
+        assert!(until(LIVENESS, || !a.presence.here_for(b_key, at_a).is_empty()), "now it does");
+        assert_eq!(join_by_address(&ask, at_a, a_key), (Some(Role::Joiner { opener: a_key }), None), "B joins");
+        m.quit();
+        let _ = a.stop(&AtomicBool::new(false));
+        for k in [a_key, b_key] {
+            friends::OF.lock().unwrap().remove(&k);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// (Friends; @design-reviewer) A opens a domain for friends and B, whom A has added, joins. B hasn't added A. A leaves,
+    /// and gets back into the domain through B: choosing friends put A on its invited list. Red without that: B's machine,
+    /// which goes by B's own friends list, tells A of nothing there.
+    #[test]
+    fn who_opened_a_domain_for_friends_gets_back_into_it_through_a_friend_who_hasn_t_added_them() {
+        use crate::friends;
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        crate::browsing::install([95; 32]);
+        let (a, a_key, _) = visible_opener(95, free_port());
+        let b_key = MemberKey(pe_net_crypto::identity::Identity::from_seed(&[230; 32]).public());
+        let dir = std::env::temp_dir().join(format!("pe-friends-back-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let of_a = Arc::new(Mutex::new(friends::Store::load(&dir, Some(a_key))));
+        friends::OF.lock().unwrap().insert(a_key, of_a.clone());
+        friends::add(&of_a, b_key, None).expect("A adds B");
+        set_who(&a, Who::Friends);
+        let invite = Invite::decode(a.invite().expect("A's invite")).unwrap();
+        let port = free_port();
+        let b = start(&spec(230, port), &kept(), &Start::Join(invite), &AtomicBool::new(false), 1).expect("B joins");
+        assert_eq!(b.me, Some(b_key));
+        let _ = a.stop(&AtomicBool::new(false));
+        let at_b = SocketAddr::from(([127, 0, 0, 1], port));
+        assert!(
+            until(LIVENESS, || !b.presence.here_for(a_key, at_b).is_empty()),
+            "B's machine tells A of nothing here"
+        );
+        let (spec_a, kept_a) = (spec(95, free_port()), kept());
+        let own = start(&spec_a, &kept_a, &Start::Open, &AtomicBool::new(false), 1).expect("A's own session");
+        let m = Manager::spawn(spec_a, kept_a, own).expect("A's manager");
+        assert_eq!(join_by_address(&m.asker(), at_b, b_key), (Some(Role::Joiner { opener: b_key }), None), "A is back");
+        m.quit();
+        let _ = b.stop(&AtomicBool::new(false));
+        friends::OF.lock().unwrap().remove(&a_key);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// A plane opened at `port` whose card answers on the LAN (a new plane starts at LAN and VPN): the session, its
@@ -4015,6 +4218,203 @@ mod tests {
             access.status()
         );
         (a, key, at)
+    }
+
+    /// The role of `key` in the agreed table as `r`'s machine has it.
+    fn role_at(r: &Running, key: MemberKey) -> Option<pe_seams::RoleId> {
+        let table = r.ports.as_ref().expect("its ports").gov.table()?;
+        table.members().get(&key).map(|m| m.held.role)
+    }
+
+    /// An admin's change of the matrix or the roles, as the menu presses it, once it counts.
+    fn change_rules(admin: &Running, change: pe_seams::SetMatrix) {
+        use crate::gov_desk::{Answer, Change};
+        let desk = admin.ports.as_ref().expect("its ports").gov.clone();
+        let n = desk.press(Change::Rules(change.clone()));
+        let mut answer = None;
+        assert!(
+            until(LIVENESS, || {
+                answer = desk.answer(n);
+                answer.is_some()
+            }),
+            "{change:?}: no answer"
+        );
+        assert_eq!(answer, Some(Answer::Took(pe_seams::Verdict::Rules)), "{change:?}");
+    }
+
+    /// (Guest rights; agreement.md 8, `Return`) A, the only admin, crashes with B, a guest, there. A's new game dials B,
+    /// signs that it wants to come back, and is the admin it was; B is still a guest, and nobody's forger. Red where B needs
+    /// a right of its own for it: A is refused, and the domain has no admin any more.
+    #[test]
+    fn the_only_admin_comes_back_through_a_guest_after_a_crash() {
+        use pe_seams::{ADMIN_ROLE, GUEST_ROLE, Row, SetMatrix};
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let (mut a, a_key, _) = visible_opener(224, free_port());
+        for row in Row::ALL {
+            change_rules(&a, SetMatrix::Cell { row, role: GUEST_ROLE });
+        }
+        let port = free_port();
+        let invite = Invite::decode(a.invite().expect("A's invite")).unwrap();
+        let b = start(&spec(225, port), &kept(), &Start::Join(invite), &AtomicBool::new(false), 1).expect("B joins");
+        let b_key = b.me.expect("B's key");
+        let at_b = SocketAddr::from(([127, 0, 0, 1], port));
+        assert!(until(LIVENESS, || crate::address::query(at_b, WAIT_CARD).is_ok()), "B's machine answers");
+        assert!(until(LIVENESS, || role_at(&b, a_key) == Some(ADMIN_ROLE) && role_at(&b, b_key) == Some(GUEST_ROLE)));
+        let since = || {
+            let table = b.ports.as_ref().expect("its ports").gov.table()?;
+            table.members().get(&a_key).map(|m| m.since)
+        };
+        let before = since();
+        // It ends without a word, as a crash does.
+        a.networked = false;
+        let _ = a.stop(&AtomicBool::new(false));
+        let (spec_a, kept_a) = (spec(224, free_port()), kept());
+        let own = start(&spec_a, &kept_a, &Start::Open, &AtomicBool::new(false), 1).expect("A's new game");
+        let m = Manager::spawn(spec_a, kept_a, own).expect("A's manager");
+        assert_eq!(join_by_address(&m.asker(), at_b, b_key), (Some(Role::Joiner { opener: b_key }), None), "A is back");
+        assert!(until(LIVENESS, || since() > before), "a new membership");
+        assert_eq!((role_at(&b, a_key), role_at(&b, b_key)), (Some(ADMIN_ROLE), Some(GUEST_ROLE)));
+        m.quit();
+        let _ = b.stop(&AtomicBool::new(false));
+    }
+
+    /// (Guest rights) B, a guest, asks A for a right over the link between them; A's game shows it, A says no, and B's game
+    /// hears so. What A then gives all the same, B has.
+    #[test]
+    fn a_guest_asks_an_admin_and_hears_the_answer() {
+        use crate::asking::Mine;
+        use crate::gov_desk::GovDesk;
+        use pe_seams::{GUEST_ROLE, ROLE_ADMIT, Row, SetMatrix};
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let (a, _, _) = visible_opener(173, free_port());
+        for row in Row::ALL {
+            change_rules(&a, SetMatrix::Cell { row, role: GUEST_ROLE });
+        }
+        let invite = Invite::decode(a.invite().expect("A's invite")).unwrap();
+        let b =
+            start(&spec(174, free_port()), &kept(), &Start::Join(invite), &AtomicBool::new(false), 1).expect("B joins");
+        let b_key = b.me.expect("B's key");
+        assert!(until(LIVENESS, || role_at(&b, b_key) == Some(GUEST_ROLE) && role_at(&a, b_key) == Some(GUEST_ROLE)));
+        let desk = |r: &Running| -> Arc<GovDesk> { r.ports.as_ref().expect("its ports").gov.clone() };
+        let (at_a, at_b) = (desk(&a), desk(&b));
+        let asks = || at_a.table().map(|t| at_a.asking().asks(&t)).unwrap_or_default();
+        let mine = || at_b.table().map(|t| at_b.asking().mine(&t, &b_key));
+        at_b.asking().ask(ROLE_ADMIT);
+        assert_eq!(mine(), Some(Mine::Asked(ROLE_ADMIT)));
+        assert!(until(LIVENESS, || asks() == [(b_key, ROLE_ADMIT)]), "A's game shows it");
+        at_a.asking().refuse(b_key);
+        assert!(until(LIVENESS, || mine() == Some(Mine::Refused)), "B's game heard the no");
+        assert!(asks().is_empty());
+        let give = crate::roles_page::allow(&at_a.table().expect("a table"), b_key, ROLE_ADMIT).expect("B is here");
+        at_a.press(give);
+        let has = || at_b.table().is_some_and(|t| t.rights(&b_key).is_some_and(|r| r & ROLE_ADMIT != 0));
+        assert!(until(LIVENESS, has), "A's change reached B");
+        for r in [b, a] {
+            let _ = r.stop(&AtomicBool::new(false));
+        }
+    }
+
+    /// (Guest rights) In A's domain only a confidant of an admin comes in as one. B comes with A's invitation and is a
+    /// guest; guests may let in their friends. C dials B: refused, until B has added C; then C is a
+    /// guest for A too, whose game never let anybody in. Then A makes B a confidant, and B is an admin on both machines.
+    #[test]
+    fn who_comes_in_gets_the_role_of_whom_they_know_and_a_guest_lets_in_their_friends() {
+        use crate::friends;
+        use pe_seams::{ADMIN_ROLE, GUEST_RIGHTS, GUEST_ROLE, ROLE_ADMIT, Row, SetMatrix};
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let (a, a_key, _) = visible_opener(221, free_port());
+        for row in [Row::FriendOfAdmin, Row::FriendOfPlayer, Row::Stranger] {
+            change_rules(&a, SetMatrix::Cell { row, role: GUEST_ROLE });
+        }
+        change_rules(&a, SetMatrix::Rights { role: GUEST_ROLE, rights: GUEST_RIGHTS | ROLE_ADMIT });
+        let dir = std::env::temp_dir().join(format!("pe-roles-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = |me: MemberKey, name: &str| {
+            std::fs::create_dir_all(dir.join(name)).unwrap();
+            let s = Arc::new(Mutex::new(friends::Store::load(&dir.join(name), Some(me))));
+            friends::OF.lock().unwrap().insert(me, s.clone());
+            s
+        };
+        let port = free_port();
+        let invite = Invite::decode(a.invite().expect("A's invite")).unwrap();
+        let b = start(&spec(222, port), &kept(), &Start::Join(invite), &AtomicBool::new(false), 1).expect("B joins");
+        let b_key = b.me.expect("B's key");
+        let c_key = MemberKey(pe_net_crypto::identity::Identity::from_seed(&[223; 32]).public());
+        let (of_a, of_b) = (store(a_key, "a"), store(b_key, "b"));
+        let has = |key, role| until(LIVENESS, || [&a, &b].iter().all(|r| role_at(r, key) == Some(role)));
+        assert!(has(b_key, GUEST_ROLE), "B, with A's invitation");
+        let at_b = SocketAddr::from(([127, 0, 0, 1], port));
+        assert!(until(LIVENESS, || crate::address::query(at_b, WAIT_CARD).is_ok()), "B's machine answers");
+        let (spec_c, kept_c) = (spec(223, free_port()), kept());
+        let c = start(&spec_c, &kept_c, &Start::Open, &AtomicBool::new(false), 1).expect("C's own session");
+        let m = Manager::spawn(spec_c, kept_c, c).expect("C's manager");
+        let ask = m.asker();
+        let (_, failure) = join_by_address(&ask, at_b, b_key);
+        assert!(failure.as_ref().is_some_and(|f| f.contains(crate::join::NOT_ADMIN)), "a stranger to B: {failure:?}");
+        ask.dismiss();
+        friends::add(&of_b, c_key, None).expect("B adds C");
+        assert_eq!(join_by_address(&ask, at_b, b_key), (Some(Role::Joiner { opener: b_key }), None), "B's friend");
+        assert!(has(c_key, GUEST_ROLE), "C, let in by a guest");
+        friends::add(&of_a, b_key, None).expect("A adds B");
+        friends::confide(&of_a, b_key, true).expect("and confides in them");
+        assert!(has(b_key, ADMIN_ROLE), "a confidant of A's");
+        m.quit();
+        for r in [b, a] {
+            let _ = r.stop(&AtomicBool::new(false));
+        }
+        for k in [a_key, b_key] {
+            friends::OF.lock().unwrap().remove(&k);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// (Friends) Two machines in one domain, each with its own list: B adds A, and A's game is told so, over the link
+    /// between them; B isn't told it was added, since it wasn't. B takes it back, and A's game is told that too. Then A
+    /// adds B while B is away, and B's game is told once B is back. Red with the hook telling nobody; the last part also
+    /// with a link that comes up telling nobody.
+    #[test]
+    fn a_player_s_game_is_told_when_someone_in_the_domain_adds_them_and_takes_it_back() {
+        use crate::friends;
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let (a, a_key, _) = visible_opener(219, free_port());
+        let invite = Invite::decode(a.invite().expect("A's invite")).unwrap();
+        let spec_b = spec(220, free_port());
+        let join = |i: Invite| start(&spec_b, &kept(), &Start::Join(i), &AtomicBool::new(false), 1);
+        let b = join(invite).expect("B");
+        let b_key = b.me.expect("B's key");
+        let dir = std::env::temp_dir().join(format!("pe-friends-told-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = |me: MemberKey, name: &str| {
+            let s = Arc::new(Mutex::new(friends::Store::load(&dir.join(name), Some(me))));
+            friends::OF.lock().unwrap().insert(me, s.clone());
+            s
+        };
+        let (of_a, of_b) = (store(a_key, "a"), store(b_key, "b"));
+        let added_by = |s: &Mutex<friends::Store>, who: &MemberKey| s.lock().unwrap().friends().is_added_by(who);
+        friends::add(&of_b, a_key, None).expect("B adds A");
+        assert!(until(LIVENESS, || added_by(&of_a, &b_key)), "A's game was told that B added A");
+        assert!(!added_by(&of_b, &a_key), "A hasn't added B");
+        friends::remove(&of_b, a_key).expect("B takes it back");
+        assert!(until(LIVENESS, || !added_by(&of_a, &b_key)), "and that B took it back");
+        let _ = b.stop(&AtomicBool::new(false));
+        friends::add(&of_a, b_key, None).expect("A adds B, who is away");
+        // Past the round in which A's game tells those present, so only B's new link can tell B.
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(!added_by(&of_b, &a_key), "nobody could tell B's game");
+        // Refused until B's leave is final at A, which then has a fresh invite.
+        let mut back = None;
+        let returned = until(Duration::from_secs(60), || {
+            back = a.current_invite().and_then(|i| join(i).ok());
+            back.is_some()
+        });
+        assert!(returned, "B is back");
+        assert!(until(LIVENESS, || added_by(&of_b, &a_key)), "B's game was told that A added B");
+        let _ = back.expect("B is back").stop(&AtomicBool::new(false));
+        let _ = a.stop(&AtomicBool::new(false));
+        for k in [a_key, b_key] {
+            friends::OF.lock().unwrap().remove(&k);
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// How long a test's single status query waits.
@@ -4178,9 +4578,9 @@ mod tests {
         let keys = TestKeys::new(1, 1);
         let user = keys.key(0);
         let mut world = pe_world::World::new(1, pe_world::BlobStore::default());
-        world.set_member(user, pe_world::perm::ADMIN | pe_world::perm::EDIT);
+        world.set_member(user, pe_world::perm::ADMIN | pe_world::perm::EDITOR);
         let snap = world.snapshot(pe_seams::Frame(0));
-        let take = crate::mydomain::take_out_tx(&piece, 0, &snap, None, None).expect("a take-out change");
+        let take = crate::mydomain::take_out_tx(&piece, 0, &snap, None, None, None).expect("a take-out change");
         let view = pe_api::world::WorldView::new(snap.clone(), None);
         let resolved = pe_api::resolve::resolve_tx(&view, &take, &|_| None).expect("resolved");
         let edit = pe_api::edit::to_world(&resolved, pe_world::edit::Actor::Person, &snap, None).expect("mapped");
@@ -4366,7 +4766,7 @@ mod tests {
         let (a, a_key, at_a) = visible_opener(95, free_port());
         let tag = crate::address::query(at_a, WAIT_CARD).expect("A's card while it isn't Private").card.tag;
         let access = a.access.clone().expect("A's access handle");
-        access.set_private(true);
+        access.set_who(Who::Invited);
         assert!(
             paced(Duration::from_secs(60), || crate::address::query_for(at_a, None, WAIT_CARD).is_err()
                 && crate::address::query_for(at_a, Some(tag), WAIT_CARD).is_err()),
@@ -4459,11 +4859,7 @@ mod tests {
         assert!(ask.ask(Want::Connect(nobody.into(), None)));
         assert!(until(Duration::from_secs(20), || ask.view().failure.is_some()), "{:?}", ask.view());
         let v = ask.view();
-        assert!(
-            v.failure.as_deref().is_some_and(|f| f.starts_with("Couldn't connect: ") && !f.contains("Couldn't join")),
-            "{:?}",
-            v.failure
-        );
+        assert!(v.failure.as_deref().is_some_and(|f| f.starts_with("No domain you can join")), "{:?}", v.failure);
         assert_eq!((v.role, v.connected.len()), (present, 0), "B is where it was, connected to nothing");
         assert_eq!(kept_b.slot.world(), 1, "no swap");
         m.quit();
@@ -4774,12 +5170,14 @@ mod tests {
     }
 
     /// (B2; @engine-architect's M on B7) B, present in its own domain and connected to A's, asks to join A's domain
-    /// and to connect to it again: both are refused before anything stops, saying B is connected there already, and
-    /// B stays where it was, still connected to A.
+    /// and to connect to it again, and to join by an invite of A's from before B was in, which names an earlier epoch:
+    /// each is refused before anything stops, saying B is connected there already, and B stays where it was, still
+    /// connected to A. Red for the invite with the session B joined through forgotten once B is in.
     #[test]
     fn a_join_or_connect_to_a_domain_already_connected_is_refused_and_nothing_stops() {
         let _slot = crate::spawn::test_slot::opens_sessions();
         let (a, a_key, at_a) = visible_opener(78, free_port());
+        let before = Invite::decode(a.invite().expect("A's invite")).unwrap();
         let (spec_b, kept_b) = (spec(79, free_port()), kept());
         let b = start(&spec_b, &kept_b, &Start::Open, &AtomicBool::new(false), 1).expect("B's own session");
         let m = Manager::spawn(spec_b, kept_b.clone(), b).expect("B's manager");
@@ -4790,6 +5188,7 @@ mod tests {
         for (want, verb) in [
             (Want::JoinAddress(at_a.into(), Some(a_key)), "Couldn't join: "),
             (Want::Connect(at_a.into(), Some(a_key)), "Couldn't connect: "),
+            (Want::Join(before), "Couldn't join: "),
         ] {
             ask.dismiss();
             assert!(ask.ask(want));
@@ -4804,6 +5203,69 @@ mod tests {
         let _ = a.stop(&AtomicBool::new(false));
     }
 
+    /// B's connect to A's domain is held just before its `JoinReady`, and C joins A meanwhile, so the domain's pin moves
+    /// on. B then asks to join and to connect to the same domain through C, and to join by A's own invite: each is
+    /// refused before anything stops, saying B is connecting there already, and the connect goes on. Red with the connect
+    /// known by its card's pin alone, and with a join by invite not checked: B leaves its own domain for one it is
+    /// already joining.
+    #[test]
+    fn a_domain_still_being_joined_isnt_joined_again_through_another_player() {
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let (a, a_key, at_a) = visible_opener(227, free_port());
+        let (spec_b, kept_b) = (spec(228, free_port()), kept());
+        let b = start(&spec_b, &kept_b, &Start::Open, &AtomicBool::new(false), 1).expect("B's own session");
+        let m = Manager::spawn(spec_b, kept_b.clone(), b).expect("B's manager");
+        let ask = m.asker();
+        let present = ask.view().role.clone();
+        let card =
+            |at: SocketAddr, key| resolve_target(&at.into(), Some(key), None).map(|(i, _, line)| (line, i.pin)).ok();
+        let first = card(at_a, a_key).expect("A's card");
+        let (held, hold) = std::sync::mpsc::channel::<()>();
+        let (go, release) = std::sync::mpsc::channel::<()>();
+        ready_gate::set(
+            at_a.port(),
+            Box::new(move || {
+                let _ = held.send(());
+                let _ = release.recv_timeout(3 * LIVENESS);
+            }),
+        );
+        assert!(ask.ask(Want::Connect(at_a.into(), Some(a_key))));
+        hold.recv_timeout(LIVENESS).expect("B's connect reached its JoinReady");
+
+        let port_c = free_port();
+        let at_c = SocketAddr::from(([127, 0, 0, 1], port_c));
+        let invite = Invite::decode(a.invite().expect("A's invite")).unwrap();
+        let c = start(&spec(229, port_c), &kept(), &Start::Join(invite), &AtomicBool::new(false), 1).expect("C");
+        let c_key = c.me.expect("C's key");
+        let moved = |c: (Option<[u8; 32]>, Option<_>)| c.0.is_some() && c.0 == first.0 && c.1 != first.1;
+        assert!(
+            until(LIVENESS, || card(at_c, c_key).is_some_and(moved)
+                && a.current_invite().is_some_and(|i| i.pin != first.1)),
+            "C's card names A's line at a later epoch: {:?}, then {:?}",
+            first,
+            card(at_c, c_key)
+        );
+        let by_invite = a.current_invite().expect("A's invite now");
+        for (want, verb) in [
+            (Want::JoinAddress(at_c.into(), Some(c_key)), "Couldn't join: "),
+            (Want::Connect(at_c.into(), Some(c_key)), "Couldn't connect: "),
+            (Want::Join(by_invite), "Couldn't join: "),
+        ] {
+            ask.dismiss();
+            assert!(ask.ask(want));
+            assert!(until(Duration::from_secs(20), || ask.view().failure.is_some()), "{verb}{:?}", ask.view());
+            let v = ask.view();
+            let line = v.failure.clone().unwrap_or_default();
+            assert!(line.starts_with(verb) && line.contains("you're connecting to"), "{line}");
+            assert_eq!((v.role, kept_b.slot.world(), v.connected.len()), (present.clone(), 1, 1), "nothing stopped");
+            assert!(v.connected[0].joining, "the connect goes on: {:?}", v.connected);
+        }
+        let _ = go.send(());
+        m.quit();
+        let _ = c.stop(&AtomicBool::new(false));
+        let _ = a.stop(&AtomicBool::new(false));
+    }
+
     /// (B2) The guard matches a domain by its pin alone: a card from the player this machine joined X through, now
     /// in another domain Y, carries Y's pin and may be joined; one carrying X's pin is X, present or connected
     /// (@engine-architect).
@@ -4813,7 +5275,7 @@ mod tests {
         let x = Pin { epoch: 3, members: [1; 32] };
         let y = Pin { epoch: 1, members: [2; 32] };
         let z = Pin { epoch: 2, members: [3; 32] };
-        let p = |pin| Mark { line: None, pin: Some(pin) };
+        let p = |pin| Mark { pin: Some(pin), ..Mark::default() };
         let none: &[(Mark, &str)] = &[];
         assert_eq!(
             in_already(p(y), Some((p(z), "Z")), &[(p(x), "X")], none, none),
@@ -4845,19 +5307,26 @@ mod tests {
             Some("you're connecting to Y already")
         );
         // (Tier 2 run 49947511863) The card names the session's line while its pin has moved on an epoch.
-        let x_now = Mark { line: Some([7; 32]), pin: Some(x) };
-        let z_now = Mark { line: Some([9; 32]), pin: Some(z) };
+        let x_now = Mark { line: Some([7; 32]), pin: Some(x), through: None };
+        let z_now = Mark { line: Some([9; 32]), pin: Some(z), through: None };
         assert_eq!(
-            in_already(Mark { line: Some([7; 32]), pin: Some(later) }, Some((z_now, "Z")), &[(x_now, "X")], none, none)
-                .as_deref(),
+            in_already(Mark { pin: Some(later), ..x_now }, Some((z_now, "Z")), &[(x_now, "X")], none, none).as_deref(),
             Some("you're connected to X already: enter it from here"),
             "the line holds across epochs"
         );
         assert_eq!(
-            in_already(Mark { line: Some([8; 32]), pin: Some(y) }, Some((z_now, "Z")), &[(x_now, "X")], none, none),
+            in_already(Mark { line: Some([8; 32]), ..p(y) }, Some((z_now, "Z")), &[(x_now, "X")], none, none),
             None,
             "another line is another domain"
         );
+        // An invite of the player a connect still joining goes through: the same session of theirs, or another.
+        let via = |tag| Mark { through: Some((MemberKey([4; 32]), [tag; 4])), ..p(later) };
+        let joining = Mark { pin: Some(x), ..via(1) };
+        assert_eq!(
+            in_already(via(1), None, none, &[(joining, "X")], none).as_deref(),
+            Some("you're connecting to X already")
+        );
+        assert_eq!(in_already(via(2), None, none, &[(joining, "X")], none), None, "that player's other session");
         // (E1) One still being left isn't joined again until it has gone.
         assert_eq!(
             in_already(p(y), Some((p(z), "Z")), &[(p(x), "X")], none, &[(p(y), "Y")]).as_deref(),
@@ -5280,6 +5749,25 @@ mod tests {
         m.quit();
         let _ = a.stop(&AtomicBool::new(false));
         let _ = std::fs::remove_dir_all(store.dir());
+    }
+
+    /// A home that can't come back from the background is gone from the menu at once, before a fresh one opens in its
+    /// place. Red before: both were listed until the manager's next pass.
+    #[test]
+    fn a_home_that_cant_come_back_is_listed_no_more() {
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let (k, view) = (kept(), Mutex::new(View::default()));
+        let mut home =
+            start(&spec(199, free_port()), &k, &Start::Alone, &AtomicBool::new(false), 1).expect("a world alone");
+        home.is_home = true;
+        // Nothing left to take the presentation.
+        home.sim.take().expect("its simulation").stop_within(SIM_STOP);
+        let mut away = vec![(1, home)];
+        show_away(&view, &k, &away, &[], &None);
+        assert_eq!(view.lock().unwrap().connected.len(), 1);
+        assert!(back_home(&k, &view, &mut away).is_none() && away.is_empty());
+        assert!(view.lock().unwrap().connected.is_empty(), "{:?}", view.lock().unwrap().connected);
+        assert!(k.away_worlds.lock().unwrap().is_empty(), "nor in My Domain's page");
     }
 
     /// A visit's end goes back to the player's home that still runs in the background, never to a second session of it:

@@ -1156,7 +1156,7 @@ impl Loaded {
         Frame(self.born)
     }
 
-    /// Sets the frame the script's version activated (`ModuleRow::activate_at`), which says how new it is (4.5).
+    /// Sets the domain's step at which the script's version first ran (`ModuleRow::changed`), which says how new it is (4.5).
     pub fn set_activated(&mut self, activated: Frame) {
         self.activated = activated;
     }

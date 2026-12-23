@@ -3,7 +3,9 @@ use bytes::Bytes;
 use super::*;
 use crate::agree::LEAVE;
 use crate::entry::Class;
-use crate::gov::{Return, Voter, lets_in};
+use crate::gov::{GovReport, MAX_PROOF_STEPS, giving, with_proof};
+use crate::gov::{MAX_MEMBERS, ROLE_ADMIN, Voter, lets_in};
+use crate::table::{GUEST_RIGHTS, KeptOut, Why};
 use crate::test_util::{EntryBuilder, TestKeys};
 
 const ADMIN: u32 = ROLE_ADMIN | 1;
@@ -18,7 +20,7 @@ fn kick(key: MemberKey) -> Bytes {
 }
 
 fn back(key: MemberKey) -> Bytes {
-    Return { key }.encode()
+    Return::of_member(key).encode()
 }
 
 fn leave() -> Bytes {
@@ -136,7 +138,7 @@ fn two_admins_kicking_each_other_in_one_frame_are_decided_by_place() {
 }
 
 /// An admin's kick of itself or of a non-member does nothing; a key with no row kicking, leaving or departing someone
-/// does nothing; an admin's `Admit` with role 0 does nothing; a silence vote, a `Voter` and malformed payloads are no
+/// does nothing; a silence vote, a `Voter` and malformed payloads are no
 /// membership actions at all. (A plain member's kick is a forged claim since M2 F4b: see the option A row.)
 #[test]
 fn actions_that_do_nothing_and_entries_that_are_none() {
@@ -150,7 +152,6 @@ fn actions_that_do_nothing_and_entries_that_are_none() {
         b0.next(Class::Protocol, Frame(3), kick(stranger)),
         b4.next(Class::Protocol, Frame(4), leave()),
         b4.next(Class::Protocol, Frame(5), Remove { key: keys.key(2), reason: RemoveReason::Departed }.encode()),
-        b0.next(Class::Protocol, Frame(6), admit(stranger, 0)),
     ];
     let none = [
         b0.next(Class::Protocol, Frame(7), Remove { key: keys.key(2), reason: RemoveReason::Silent }.encode()),
@@ -243,10 +244,10 @@ fn a_fork_at_one_place_is_held_whole_in_either_order_and_removing_one_leaves_the
 
 /// F4a's fold, uncached: the reference the cache must equal (M2 F4b). Steps the starting table by every held action
 /// whose (place, id) satisfies `before`, in order.
-fn uncached(m: &Membership, before: impl Fn(&(GovPlace, EntryRef)) -> bool) -> BTreeMap<MemberKey, u32> {
+fn uncached(m: &Membership, before: impl Fn(&(GovPlace, EntryRef)) -> bool) -> GovTable {
     let mut table = m.start.clone();
-    for ((p, _), op) in m.ops.iter().take_while(|(k, _)| before(k)) {
-        op.step(p.2, &mut table);
+    for (_, act) in m.ops.iter().take_while(|(k, _)| before(k)) {
+        table.step(act);
     }
     table
 }
@@ -258,27 +259,27 @@ fn uncached(m: &Membership, before: impl Fn(&(GovPlace, EntryRef)) -> bool) -> B
 fn same_as_uncached(m: &Membership, held: &[SignedEntry], keys: &[MemberKey], frames: u64) {
     for f in (0..=frames).map(Frame) {
         let want = uncached(m, |(p, _)| p.0 < f);
-        assert_eq!(m.table_at(f), want, "table_at {f:?}");
+        assert_eq!(*m.gov_at(f), want, "gov_at {f:?}");
         for k in keys {
-            assert_eq!(m.is_member_at(k, f), want.contains_key(k), "is_member_at {f:?}");
-            assert_eq!(m.is_member_at_place(k, f, None), want.contains_key(k), "a hand input at {f:?}");
+            assert_eq!(m.is_member_at(k, f), want.contains(k), "is_member_at {f:?}");
+            assert_eq!(m.is_member_at_place(k, f, None), want.contains(k), "a hand input at {f:?}");
         }
     }
     for e in held {
         let k = (gov_place(e), e.id());
-        let Some(op) = m.ops.get(&k).copied() else {
+        let Some(act) = m.ops.get(&k).cloned() else {
             assert_eq!(m.takes_effect(e), None);
             continue;
         };
         let before = uncached(m, |(q, _)| q < &k.0);
-        assert_eq!(m.table_before(&k.0), before, "table_before {:?}", k.0);
+        assert_eq!(*m.gov_before(&k.0), before, "gov_before {:?}", k.0);
         for key in keys {
-            assert_eq!(m.is_member_at_place(key, k.0.0, Some(&k.0)), before.contains_key(key), "at place {:?}", k.0);
+            assert_eq!(m.is_member_at_place(key, k.0.0, Some(&k.0)), before.contains(key), "at place {:?}", k.0);
         }
         let mut t = uncached(m, |q| q < &k);
-        assert_eq!(m.takes_effect(e), Some(op.step(e.entry.author, &mut t)), "takes_effect {:?}", k.0);
+        assert_eq!(m.takes_effect(e), Some(t.step(&act).has_effect()), "takes_effect {:?}", k.0);
     }
-    let mut fresh = Membership::at(m.base, m.start.clone());
+    let mut fresh = Membership::on(m.base, m.start.clone());
     for e in held {
         fresh.insert(e);
     }
@@ -423,7 +424,7 @@ fn the_cache_answers_the_filter_s_question_quickly_on_10k_actions() {
     for p in places.iter().step_by(997) {
         let want = uncached(&m, |(q, _)| q < p);
         for k in (0..64).step_by(9).map(|i| keys.key(i)) {
-            assert_eq!(m.is_member_at_place(&k, p.0, Some(p)), want.contains_key(&k));
+            assert_eq!(m.is_member_at_place(&k, p.0, Some(p)), want.contains(&k));
         }
     }
 }
@@ -498,7 +499,7 @@ fn a_forged_admin_claim_removes_its_author_at_its_place_and_nothing_else() {
 
 /// (M2, join alignment C1, the user's choice (a)) The cap: an `Admit` of a new key into a table of [`MAX_MEMBERS`]
 /// opens nothing. Two admins each admit a key at the same frame with one place left: the first in the agreed order
-/// opens, the other is void, in either arrival order, and the per-place reading (`Overlay`) agrees with the table's.
+/// opens, the other is void, in either arrival order, and the per-place reading agrees with the table's.
 /// A place freed by a `Leave` takes the next new key.
 #[test]
 fn an_admit_past_the_cap_is_void_in_either_arrival_order() {
@@ -572,7 +573,7 @@ fn a_return_opens_a_member_s_membership_again_and_nothing_else_does() {
     let keys = TestKeys::new(3, 6);
     let (a, b, plain) = (keys.key(0), keys.key(1), keys.key(2));
     let ret = EntryBuilder::new(&keys, 0).next(Class::Protocol, Frame(9), back(plain));
-    assert_eq!((GovOp::of(&ret), lets_in(&ret)), (Some(GovOp::Return { key: plain }), Some(plain)));
+    assert_eq!((GovOp::of(&ret), lets_in(&ret)), (Some(GovOp::Return { key: plain, asked: None }), Some(plain)));
     let mut m = genesis(&keys);
     assert_eq!(m.opening(&plain), None, "a member since genesis");
     let before = m.table_at(Frame(40));
@@ -626,4 +627,429 @@ fn an_opening_is_the_newest_that_took_effect() {
         assert_eq!(m.opening(&joiner), Some(Opening { at: gov_place(want), by_return: false }));
     }
     assert_eq!(m.opening(&other), None, "no frame follows the last one");
+}
+
+/// Whether an admin let a key in at a frame, though it opened nothing there: of two admins who let one player in, the second.
+/// Not the key itself (that counts as none held), nor an admin that was kicked just before.
+#[test]
+fn an_admin_s_admit_lets_a_key_in_even_where_it_opens_nothing() {
+    let keys = TestKeys::new(4, 6);
+    let joiner = keys.key(4);
+    let mut b: Vec<EntryBuilder> = (0..5).map(|i| EntryBuilder::new(&keys, i)).collect();
+    let mut m = genesis(&keys);
+    m.insert(&b[0].next(Class::Protocol, Frame(3), admit(joiner, PLAIN)));
+    m.insert(&b[1].next(Class::Protocol, Frame(5), admit(joiner, PLAIN)));
+    m.insert(&b[4].next(Class::Protocol, Frame(6), admit(joiner, PLAIN)));
+    assert_eq!(m.opening(&joiner).map(|o| o.at.0), Some(Frame(3)));
+    for (f, want) in [(3, Some(true)), (4, None), (5, Some(true)), (6, None)] {
+        assert_eq!(m.let_in_at(&joiner, Frame(f)), want, "at {f}");
+    }
+    let k1 = keys.key(1);
+    m.insert(&b[0].next(Class::Protocol, Frame(4), kick(k1)));
+    assert_eq!(m.let_in_at(&joiner, Frame(5)), Some(false), "its author was no admin any more");
+}
+
+/// The rule as it stood in two places before [`GovTable::judge`], for the actions there were then: this fold's step, and what pe-replica's world decided for
+/// itself, by its outcome.
+mod before {
+    use super::*;
+
+    fn role(held: Option<Held>) -> u32 {
+        held.and_then(|h| h.own).expect("each names its rights")
+    }
+
+    pub fn step(op: &GovOp, author: MemberKey, t: &mut BTreeMap<MemberKey, u32>) -> bool {
+        fn take(t: &mut BTreeMap<MemberKey, u32>, k: MemberKey) -> bool {
+            t.remove(&k).is_some()
+        }
+        let admin = t.get(&author).is_some_and(|r| r & ROLE_ADMIN != 0);
+        let member = t.contains_key(&author);
+        match op.clone() {
+            GovOp::Leave => take(t, author),
+            GovOp::Admit { key, held, .. } if admin && !t.contains_key(&key) && t.len() < MAX_MEMBERS => {
+                t.insert(key, role(held));
+                true
+            }
+            GovOp::Kick { key, .. } if admin && key != author => take(t, key),
+            GovOp::Departed { key } if member && (key == author || admin) => take(t, key),
+            GovOp::Return { key, .. } if admin && key != author => t.contains_key(&key),
+            GovOp::Admit { .. } | GovOp::Kick { .. } if !admin && member => take(t, author),
+            GovOp::Return { key, .. } if !admin && key != author && member => take(t, author),
+            GovOp::Departed { key } if key != author && !admin && member => take(t, author),
+            _ => false,
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub enum World {
+        NoPermission,
+        Full,
+        NoOp,
+        /// The key leaves; whether for cause.
+        Leaves(MemberKey, bool),
+        Admits(MemberKey, u32),
+        ComesBack(MemberKey, u32),
+        Forged,
+    }
+
+    pub fn world(op: &GovOp, author: MemberKey, t: &BTreeMap<MemberKey, u32>) -> World {
+        let (admin, member) = (t.get(&author).is_some_and(|r| r & ROLE_ADMIN != 0), t.contains_key(&author));
+        let leave =
+            |k: MemberKey, cause| if t.contains_key(&k) { World::Leaves(k, cause) } else { World::NoPermission };
+        match op.clone() {
+            GovOp::Leave => leave(author, false),
+            GovOp::Kick { .. } if !admin => {
+                if member {
+                    World::Forged
+                } else {
+                    World::NoPermission
+                }
+            }
+            GovOp::Kick { key, .. } if key == author => World::NoPermission,
+            GovOp::Kick { key, .. } => leave(key, true),
+            GovOp::Departed { .. } if !member => World::NoPermission,
+            GovOp::Departed { key } if key != author && !admin => World::Forged,
+            GovOp::Departed { key } => {
+                if t.contains_key(&key) {
+                    World::Leaves(key, false)
+                } else {
+                    World::NoOp
+                }
+            }
+            GovOp::Return { key, .. } if key == author || !member => World::NoPermission,
+            GovOp::Return { .. } if !admin => World::Forged,
+            GovOp::Return { key, .. } => t.get(&key).map_or(World::NoPermission, |r| World::ComesBack(key, *r)),
+            GovOp::Admit { .. } if !admin => {
+                if member {
+                    World::Forged
+                } else {
+                    World::NoPermission
+                }
+            }
+            GovOp::Admit { key, .. } if t.len() >= MAX_MEMBERS && !t.contains_key(&key) => World::Full,
+            // pe-world keeps a member's own role.
+            GovOp::Admit { key, held, .. } => World::Admits(key, t.get(&key).copied().unwrap_or_else(|| role(held))),
+            _ => unreachable!("there was no such action"),
+        }
+    }
+}
+
+/// One rule in place of two: over every action, by and about a key that is no member, a plain one or an admin, in a
+/// session with room and in a full one, [`GovTable::judge`] steps the members as the fold did and tells the world what
+/// it decided for itself.
+#[test]
+fn one_rule_says_what_the_fold_and_the_world_said_apart() {
+    let keys = TestKeys::new(3, 12);
+    let (author, other) = (keys.key(0), keys.key(1));
+    let mut seen = 0;
+    let states = [None, Some(PLAIN), Some(ADMIN)];
+    for (by, of) in states.iter().flat_map(|a| states.iter().map(move |b| (*a, *b))) {
+        for fill in 0..=MAX_MEMBERS {
+            let rows = [(author, by), (other, of)].into_iter().filter_map(|(k, r)| Some((k, r?)));
+            let mut table: BTreeMap<MemberKey, u32> = rows.collect();
+            for i in 2..12 {
+                if table.len() < fill {
+                    table.insert(keys.key(i), PLAIN);
+                }
+            }
+            for key in [author, other] {
+                let mut ops = vec![GovOp::Leave, GovOp::Departed { key }, GovOp::Return { key, asked: None }];
+                let relation = Relation::Stranger;
+                ops.extend([PLAIN, ADMIN].map(|r| GovOp::Admit { key, held: Some(Held::of_rights(r)), relation }));
+                ops.extend([RemoveReason::Admin, RemoveReason::Split].map(|reason| GovOp::Kick { key, reason }));
+                for op in ops {
+                    let case = format!("{op:?} by {by:?} about {of:?}, {} members", table.len());
+                    let (mut now, mut was) = (GovTable::of_rights(Frame(0), table.clone()), table.clone());
+                    let act = Act { by: author, at: Frame(5), op: op.clone(), proof: Vec::new() };
+                    let verdict = now.judge(&act);
+                    assert_eq!(now.step(&act), verdict, "{case}");
+                    assert_eq!(verdict.has_effect(), before::step(&op, author, &mut was), "{case}");
+                    assert_eq!(now.all_rights().collect::<BTreeMap<_, _>>(), was, "{case}");
+                    let world = match verdict {
+                        Verdict::Nothing(Why::NotAllowed | Why::NoMember) => before::World::NoPermission,
+                        Verdict::Nothing(Why::Full) => before::World::Full,
+                        Verdict::Nothing(Why::GoneAlready) => before::World::NoOp,
+                        Verdict::Present { key } => before::World::Admits(key, table[&key]),
+                        Verdict::Opens { key, rights } => before::World::Admits(key, rights),
+                        Verdict::Reopens { key, rights } => before::World::ComesBack(key, rights),
+                        Verdict::Closes { key, for_cause } => before::World::Leaves(key, for_cause),
+                        Verdict::Forged => before::World::Forged,
+                        v => panic!("{case}: {v:?}"),
+                    };
+                    assert_eq!(world, before::world(&op, author, &table), "{case}");
+                    seen += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(seen, 9 * (MAX_MEMBERS + 1) * 2 * 7);
+}
+
+/// A player's own request in a `Return` counts for the member it asks, on its line, and for nobody else: in another's hands
+/// it is no request, so the `Return` stands or falls by its author's own right.
+#[test]
+fn a_request_counts_only_for_the_member_and_the_line_it_names() {
+    use crate::entry::Signature;
+    use crate::gov::BackRequest;
+    use crate::ids::{Hash, LineId};
+    let keys = TestKeys::new(3, 5);
+    let (admin, guest) = (keys.key(0), keys.key(2));
+    let mut b = EntryBuilder::new(&keys, 2);
+    let line = b.next(Class::Protocol, Frame(1), leave()).entry.line;
+    let mut write = |asked: MemberKey, line: LineId| {
+        let request =
+            Some(BackRequest { line, tag: [1; 4], asked, since: Frame(5), until: Frame(60), sig: Signature([0; 64]) });
+        b.next(Class::Protocol, Frame(9), Return { key: admin, request }.encode())
+    };
+    let good = write(guest, line);
+    let others = [write(keys.key(1), line), write(guest, LineId(Hash([9; 32])))];
+    let mut m = genesis(&keys);
+    m.insert(&good);
+    assert_eq!(m.opening(&admin), Some(Opening { at: gov_place(&good), by_return: true }));
+    assert!(m.is_member_at(&guest, Frame(40)) && m.gov_at(Frame(40)).is_admin(&admin));
+    for e in &others {
+        let mut m = genesis(&keys);
+        m.insert(e);
+        assert_eq!((m.opening(&admin), m.is_member_at(&guest, Frame(40))), (None, false), "{:?}", GovOp::of(e));
+    }
+}
+
+/// Every entry that changes the table of roles, in random order, some taken out again: whatever came first, each frame's
+/// whole table is that of a fresh fold over what is held.
+#[test]
+fn the_whole_table_is_the_same_in_any_arrival_order() {
+    let keys = TestKeys::new(3, 5);
+    let all: Vec<MemberKey> = (0..5).map(|i| keys.key(i)).collect();
+    let mut x: u64 = 0x5851_f42d_4c95_7f2d;
+    let mut rnd = |n: u64| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x % n
+    };
+    for _ in 0..40 {
+        let mut builders: Vec<EntryBuilder> = (0..5).map(|i| EntryBuilder::new(&keys, i)).collect();
+        let line = builders[0].next_unsigned(Class::Protocol, Frame(0), Bytes::new()).line;
+        let mut stream = Vec::new();
+        for _ in 0..60 {
+            let (author, stamp) = (rnd(5) as usize, Frame(rnd(24)));
+            let payload = crate::test_util::gov_payload(&keys, 5, author, line, stamp, &stream, &mut rnd);
+            stream.push(builders[author].next(Class::Protocol, stamp, payload));
+            assert!(stream.last().is_some_and(|e| !GovOp::is_malformed(e) && e.verify(&keys)));
+        }
+        let read = |m: &Membership| (0..=26).map(|f| m.gov_at(Frame(f)).clone()).collect::<Vec<_>>();
+        let mut want = genesis(&keys);
+        stream.iter().for_each(|e| {
+            want.insert(e);
+        });
+        for _ in 0..4 {
+            let mut order = stream.clone();
+            for i in (1..order.len()).rev() {
+                order.swap(i, rnd(i as u64 + 1) as usize);
+            }
+            let mut m = genesis(&keys);
+            let mut out = Vec::new();
+            for (n, e) in order.iter().enumerate() {
+                m.insert(e);
+                if n % 5 == 4 {
+                    m.remove(e);
+                    out.push(e.clone());
+                }
+                if n == 40 {
+                    let held: Vec<_> = order[..=n].iter().filter(|e| !out.contains(e)).cloned().collect();
+                    same_as_uncached(&m, &held, &all, 26);
+                }
+            }
+            out.iter().for_each(|e| {
+                m.insert(e);
+            });
+            assert_eq!(m, want);
+            assert_eq!(read(&m), read(&want));
+        }
+    }
+}
+
+/// The claims of one player on another, one built on the next: member 0, an admin, has made key 1 one, key 1 key 2, and so on,
+/// while nobody but the players themselves has any of it. `steps` of them, then the last one kicks `target`.
+fn built_on(keys: &TestKeys, steps: usize, target: MemberKey) -> (Vec<SignedEntry>, SignedEntry) {
+    let mut gave: Vec<SignedEntry> = Vec::new();
+    for i in 0..steps {
+        let to = Admit { gives: true, ..Admit::by(keys.key(i + 1), Relation::Confidant) }.encode();
+        let payload = gave.last().map_or(to.clone(), |g| with_proof(&to, g).expect("it fits"));
+        gave.push(EntryBuilder::new(keys, i).next(Class::Protocol, Frame(2 + i as u64), payload));
+    }
+    let claim = with_proof(&kick(target), gave.last().expect("one")).expect("it fits");
+    let kick = EntryBuilder::new(keys, steps).next(Class::Protocol, Frame(20), claim);
+    (gave, kick)
+}
+
+/// (Section 5 of the note) Ana makes Sam an admin, Sam kicks Tim, and it turns out that Ana had been removed before. Sam can't
+/// have known: the kick carries Ana's entry, so it does nothing and Sam stays. Whichever arrived first, and for whoever never
+/// got Ana's entry by itself. Without the proof, Sam goes as a forger.
+#[test]
+fn a_claim_carries_the_entry_that_gave_the_right_for_it() {
+    let keys = TestKeys::new(3, 5);
+    let [ana, bea, tim, sam] = [0, 1, 2, 4].map(|i| keys.key(i));
+    let start = || {
+        let mut t = GovTable::of_rights(Frame(0), [(ana, ADMIN), (bea, ADMIN), (tim, PLAIN), (sam, PLAIN)]);
+        t.set_rights(sam, GUEST_RIGHTS, Frame(0));
+        Membership::on(Frame(0), t)
+    };
+    let admin = SetStanding { chosen: Some(Held::ADMIN), ..SetStanding::about(sam) };
+    let gave = EntryBuilder::new(&keys, 0).next(Class::Protocol, Frame(9), admin.encode());
+    let removed = EntryBuilder::new(&keys, 1).next(Class::Protocol, Frame(5), kick(ana));
+    let mut sams = EntryBuilder::new(&keys, 4);
+    let proven = sams.next(Class::Protocol, Frame(12), with_proof(&kick(tim), &gave).expect("it fits"));
+    let bare = sams.next(Class::Protocol, Frame(14), kick(tim));
+    assert!(proven.verify(&keys));
+    let fold = |order: &[&SignedEntry]| {
+        let mut m = start();
+        order.iter().for_each(|e| {
+            m.insert(e);
+        });
+        m
+    };
+    let m = fold(&[&gave, &proven]);
+    assert_eq!(m.takes_effect(&proven), Some(true));
+    assert!(!m.is_member_at(&tim, Frame(13)), "with the right, the kick counts");
+    for order in [[&removed, &gave, &proven], [&gave, &proven, &removed], [&proven, &removed, &gave]] {
+        let m = fold(&order);
+        assert_eq!(m.action_at(&gov_place(&proven)).map(|(_, v)| v), Some(Verdict::Proven));
+        assert!(m.is_member_at(&tim, Frame(40)) && m.is_member_at(&sam, Frame(40)));
+        assert!(m.gov_at(Frame(13)).standing(&sam).named, "from then on known to have held it");
+    }
+    let mut m = fold(&[&removed, &proven, &bare]);
+    assert!(m.is_member_at(&sam, Frame(40)), "a second claim needs no proof any more");
+    m.remove(&proven);
+    assert_eq!(m.action_at(&gov_place(&bare)).map(|(_, v)| v), Some(Verdict::Forged));
+}
+
+/// What proves nothing: an entry by somebody who never held the right here, one about somebody else, by the claimer itself, one
+/// that gave no right, one stamped after the claim, or on another line. A proof may be built on others, up to
+/// [`MAX_PROOF_STEPS`].
+#[test]
+fn a_proof_counts_only_from_somebody_who_held_the_right_here() {
+    let keys = TestKeys::new(3, 9);
+    let (sam, tim) = (keys.key(4), keys.key(7));
+    let start = GovTable::of_rights(Frame(0), [(keys.key(0), ADMIN), (sam, PLAIN), (tim, PLAIN)]);
+    let verdict = |claim: &SignedEntry, start: &GovTable| {
+        let mut m = Membership::on(Frame(0), start.clone());
+        m.insert(claim);
+        assert!(claim.verify(&keys));
+        m.action_at(&gov_place(claim)).map(|(_, v)| v).expect("held")
+    };
+    let claim_on = |by: usize, at: u64, payload: Bytes| {
+        let g = EntryBuilder::new(&keys, by).next(Class::Protocol, Frame(at), payload);
+        EntryBuilder::new(&keys, 4).next(Class::Protocol, Frame(12), with_proof(&kick(tim), &g).expect("it fits"))
+    };
+    let to =
+        |key: MemberKey, r: u32| SetStanding { chosen: Some(Held::of_rights(r)), ..SetStanding::about(key) }.encode();
+    let let_in = |gives: bool| Admit { gives, ..Admit::by(sam, Relation::Friend) }.encode();
+    let report = |gives: bool| GovReport { key: sam, relation: Relation::Friend, gives }.encode();
+    // With a role of the domain's own, whose rights only its author can tell.
+    let helper = |gives: bool| {
+        let held = Some(Held { role: 40, own: None });
+        Admit { held, gives, ..Admit::by(sam, Relation::Friend) }.encode()
+    };
+    for good in [to(sam, ADMIN), to(sam, 1 << 4), let_in(true), helper(true), report(true), admit(sam, ADMIN)] {
+        assert_eq!(verdict(&claim_on(0, 12, good.clone()), &start), Verdict::Proven, "{good:?}");
+        assert_eq!(verdict(&claim_on(3, 12, good.clone()), &start), Verdict::Forged, "a made-up player's: {good:?}");
+        assert_eq!(verdict(&claim_on(4, 12, good.clone()), &start), Verdict::Forged, "its own: {good:?}");
+        assert_eq!(verdict(&claim_on(0, 13, good.clone()), &start), Verdict::Forged, "from later: {good:?}");
+    }
+    let kept_out = SetStanding { kept_out: Some(KeptOut::No), ..SetStanding::about(sam) }.encode();
+    let nothing = [to(tim, ADMIN), to(sam, PLAIN), let_in(false), helper(false), report(false), admit(sam, PLAIN)];
+    for bad in nothing.into_iter().chain([kept_out, kick(sam)]) {
+        assert_eq!(verdict(&claim_on(0, 12, bad.clone()), &start), Verdict::Forged, "{bad:?}");
+    }
+    // Another line's.
+    let mut far = EntryBuilder::on_line(&keys, 0, crate::ids::LineId(crate::ids::Hash([9; 32])));
+    let far = far.next(Class::Protocol, Frame(3), to(sam, ADMIN));
+    let claim = with_proof(&kick(tim), &far).expect("it fits");
+    let claim = EntryBuilder::new(&keys, 4).next(Class::Protocol, Frame(12), claim);
+    assert_eq!(verdict(&claim, &start), Verdict::Forged);
+    // A role's changed rights prove it for whoever has that role, and for nobody else.
+    let rights = SetMatrix::Rights { role: 1, rights: 1 << 4 }.encode();
+    let mut guest = start.clone();
+    assert_eq!(verdict(&claim_on(0, 9, rights.clone()), &start), Verdict::Forged, "with rights of their own");
+    let step = |t: &mut GovTable, op| {
+        t.step(&Act { by: keys.key(0), at: Frame(1), op, proof: Vec::new() });
+    };
+    step(&mut guest, GovOp::Standing(SetStanding { chosen: Some(Held::GUEST), ..SetStanding::about(sam) }));
+    assert_eq!(verdict(&claim_on(0, 9, rights), &guest), Verdict::Proven);
+    // Built on others.
+    for steps in 1..=MAX_PROOF_STEPS + 2 {
+        let (_, kick) = built_on(&keys, steps, tim);
+        let mut t = start.clone();
+        t.set_rights(keys.key(steps), PLAIN, Frame(0));
+        let want = if steps <= MAX_PROOF_STEPS { Verdict::Proven } else { Verdict::Forged };
+        assert_eq!(verdict(&kick, &t), want, "{steps} steps");
+    }
+}
+
+/// An entry that carries something somebody else didn't sign is refused like one with a bad signature of its own, whichever
+/// step it is in; and a proof is never carried by one that has one already, nor past the limit.
+#[test]
+fn what_an_entry_carries_has_to_be_signed() {
+    let keys = TestKeys::new(3, 9);
+    let (gave, kick_2) = built_on(&keys, 2, keys.key(7));
+    assert!(kick_2.verify(&keys));
+    for (i, g) in gave.iter().enumerate() {
+        let mut forged = g.clone();
+        forged.sig.0[3] ^= 1;
+        let outer = if i == 0 {
+            let to = Admit { gives: true, ..Admit::by(keys.key(2), Relation::Confidant) }.encode();
+            EntryBuilder::new(&keys, 1).next(Class::Protocol, Frame(3), with_proof(&to, &forged).expect("it fits"))
+        } else {
+            forged
+        };
+        let claim = with_proof(&kick(keys.key(7)), &outer).expect("it fits");
+        let e = EntryBuilder::new(&keys, 2).next(Class::Protocol, Frame(20), claim);
+        assert!(e.verify_itself(&keys) && !e.verify(&keys), "step {i}");
+    }
+    assert_eq!(with_proof(&kick_2.entry.payload, &gave[0]), None, "one proof is enough");
+    let long = Admit { request: Bytes::from(vec![0; 9 << 10]), ..Admit::by(keys.key(1), Relation::Friend) };
+    let long = EntryBuilder::new(&keys, 0).next(Class::Protocol, Frame(2), long.encode());
+    assert_eq!(with_proof(&kick(keys.key(7)), &long), None, "too long");
+    // Cut anywhere past the tag, it is malformed.
+    let p = &kick_2.entry.payload;
+    for n in [20, 60, p.len() - 10] {
+        let e = EntryBuilder::new(&keys, 2).next(Class::Protocol, Frame(20), p.slice(..n));
+        assert!(GovOp::of(&e).is_none() && GovOp::is_malformed(&e), "cut at {n}");
+    }
+    // A player's request in a `Return`, by anybody but them.
+    let mut q = crate::gov::BackRequest {
+        line: gave[0].entry.line,
+        tag: [1; 4],
+        asked: keys.key(2),
+        since: Frame(1),
+        until: Frame(60),
+        sig: gave[0].sig,
+    };
+    let write = |q| {
+        let r = Return { key: keys.key(0), request: Some(q) };
+        EntryBuilder::new(&keys, 2).next(Class::Protocol, Frame(20), r.encode())
+    };
+    assert!(!write(q).verify(&keys));
+    use crate::entry::Signer;
+    q.sig = keys.signer(0).sign(&q.signed_bytes(&keys.key(0)));
+    assert!(write(q).verify(&keys));
+}
+
+/// Only what doesn't tell by itself says that it gives a right.
+#[test]
+fn an_entry_says_that_it_gives_a_right_where_nothing_else_tells() {
+    let key = MemberKey([7; 32]);
+    let builder = Held { role: 40, own: None };
+    let by_matrix = Admit::by(key, Relation::Friend);
+    assert_eq!(giving(&by_matrix.encode()), Some(Admit { gives: true, ..by_matrix }.encode()));
+    assert_eq!(giving(&admit(key, ADMIN)), None);
+    let named = Admit { held: Some(builder), ..Admit::by(key, Relation::Friend) };
+    assert_eq!(giving(&named.encode()), Some(Admit { gives: true, ..named }.encode()));
+    let chosen = |h| SetStanding { chosen: Some(h), ..SetStanding::about(key) };
+    assert_eq!(giving(&chosen(builder).encode()), Some(SetStanding { gives: true, ..chosen(builder) }.encode()));
+    for h in [Held::ADMIN, Held::of_rights(1 << 4)] {
+        assert_eq!(giving(&chosen(h).encode()), None);
+    }
+    assert_eq!(giving(&kick(key)), None);
 }

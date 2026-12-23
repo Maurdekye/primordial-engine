@@ -33,8 +33,8 @@ fn edit(w: &mut World, b: &mut EntryBuilder, ops: Vec<Op>) {
 /// O as it was: roots 1 (holding 2 and 3, in that order) and 5 (holding 6), each with a transform and a name.
 fn base() -> World {
     let mut w = World::new(1, BlobStore::default());
-    w.set_member(keys().key(0), perm::EDIT);
-    w.set_member(keys().key(1), perm::EDIT);
+    w.set_member(keys().key(0), perm::EDITOR);
+    w.set_member(keys().key(1), perm::EDITOR);
     let owner = MemberKey([1; 32]);
     for (id, parent) in [(1, None), (2, Some(1)), (3, Some(1)), (5, None), (6, Some(5))] {
         w.create(oid(id), parent.map(oid), owner, GENESIS).expect("created");
@@ -581,7 +581,7 @@ fn a_parent_link_put_back_that_carries_a_w_only_object_too_deep_detaches_it() {
         let mut w = World::new(1, BlobStore::default());
         w.set_depth_limit(1);
         for i in 0..2 {
-            w.set_member(keys().key(i), perm::EDIT);
+            w.set_member(keys().key(i), perm::EDITOR);
         }
         let owner = MemberKey([1; 32]);
         for (id, parent) in [(100, None), (101, x_under_p.then_some(100))] {
@@ -618,7 +618,7 @@ fn a_depth_detach_takes_the_shared_object_b_moved_not_only_w_only_ones() {
         let mut w = World::new(1, BlobStore::default());
         w.set_depth_limit(2);
         for i in 0..2 {
-            w.set_member(keys().key(i), perm::EDIT);
+            w.set_member(keys().key(i), perm::EDITOR);
         }
         let owner = MemberKey([1; 32]);
         for (id, parent) in [(100, None), (101, x_under_p.then_some(100)), (103, None)] {

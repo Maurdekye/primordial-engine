@@ -222,6 +222,7 @@ fn record_seeds(r: &mut Rng) -> Vec<Vec<u8>> {
         s.push([&[0x80u8][..], &a_hello(r).encode()].concat());
         s.push([&[0x81u8][..], &a_welcome(r).encode()].concat());
         s.push([&[0x83u8][..], &a_rendezvous(r)].concat());
+        s.push([&[0x84u8][..], &1u32.to_be_bytes(), b"a note"].concat());
         s.push(a_lane_record(r));
     }
     s.push(vec![0x82]);

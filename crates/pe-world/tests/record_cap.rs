@@ -29,7 +29,7 @@ struct Fx {
 fn fx() -> Fx {
     let keys = TestKeys::new(1, 1);
     let mut w = World::new(1, BlobStore::default());
-    w.set_member(keys.key(0), perm::EDIT);
+    w.set_member(keys.key(0), perm::EDITOR);
     Fx { keys: EntryBuilder::new(&keys, 0), w }
 }
 

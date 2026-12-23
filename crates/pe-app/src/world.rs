@@ -91,7 +91,7 @@ pub(crate) fn threaded(replica: ReplicaImpl<FaultWorld>) -> ReplicaImpl<FaultWor
         .with_swaps(SWAP_WITHIN);
     // The root each machine signs every 2 s covers the whole world, so it is taken on a thread too.
     let (thread, check) = sig_switches();
-    let replica = if check { replica.with_sig_check(true) } else { replica };
+    let replica = if check { replica.with_sig_check(true).with_handed_check(true) } else { replica };
     if thread { replica.with_sig_thread(Some(lower_priority)) } else { replica }
 }
 
@@ -106,8 +106,8 @@ pub(crate) fn threaded_in_sim_time(replica: ReplicaImpl<FaultWorld>) -> ReplicaI
 }
 
 /// Whether signature roots are taken on a thread, and whether each is also compared with one taken in the step: yes and
-/// no, unless `PE_SIG_THREAD=0` or `PE_SIG_CHECK=1` says otherwise, to measure and to check them. Local: neither changes a
-/// root.
+/// no, unless `PE_SIG_THREAD=0` or `PE_SIG_CHECK=1` says otherwise, to measure and to check them. The check covers the physics
+/// worlds that swaps hand over as well. Local: neither changes a root.
 pub fn sig_switches() -> (bool, bool) {
     let is = |name: &str, value: &str| std::env::var(name).is_ok_and(|v| v.trim() == value);
     (!is("PE_SIG_THREAD", "0"), is("PE_SIG_CHECK", "1"))
@@ -263,7 +263,7 @@ pub(crate) fn ball_pit_replica_tuned(
     sorted.dedup();
     for (i, m) in sorted.iter().enumerate() {
         world
-            .admit(preset::m1_line(), *m, perm::ADMIN | perm::EDIT | perm::AGENT, Frame(0), hand_spawn(i))
+            .admit(preset::m1_line(), *m, perm::ADMIN | perm::EDITOR | perm::AGENT, Frame(0), hand_spawn(i))
             .map_err(|e| format!("admitting member {i}: {e:?}"))?;
     }
     let mut config = crate::genesis::replica_config(&crate::genesis::settings(), rate, clock);
@@ -339,7 +339,7 @@ fn ball_pit_bare(
     }
     for (i, m) in sorted.iter().enumerate() {
         world
-            .admit(preset::m1_line(), *m, perm::ADMIN | perm::EDIT | perm::AGENT, Frame(0), hand_spawn(i))
+            .admit(preset::m1_line(), *m, perm::ADMIN | perm::EDITOR | perm::AGENT, Frame(0), hand_spawn(i))
             .map_err(|e| format!("admitting member {i}: {e:?}"))?;
     }
     let mut config = crate::genesis::replica_config(&crate::genesis::settings(), rate, clock);

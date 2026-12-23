@@ -46,10 +46,11 @@ pub struct ScriptRow {
     pub version: Hash,
     /// The version's component ids, ascending, its tag among them.
     pub components: Vec<ComponentId>,
-    /// The frame the asset first activated (world-model.md 6.6's `born`): its age in the order within a frame
+    /// The domain's step at which the asset first ran (world-model.md 6.6's `born`): its age in the order within a frame
     /// (logic.md 3.5).
     pub born: Frame,
-    /// The frame this version activated: how new it is, if one script has to be stopped for all of them (logic.md 4.5).
+    /// The domain's step at which this version first ran (`ModuleRow::changed`): how new it is, if one script has to be
+    /// stopped for all of them (logic.md 4.5).
     pub activated: Frame,
 }
 

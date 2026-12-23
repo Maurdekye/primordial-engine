@@ -11,17 +11,19 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
+use pe_diverge::msg::Msg;
 use pe_diverge::{Config, Diverge, ImageEvent, ImageRefusal, LostWhy};
 use pe_replica::mock::MockClock;
 use pe_replica::{PeWorld, ReplicaConfig, ReplicaImpl};
 use pe_seams::test_util::{EntryBuilder, TestKeys};
 use pe_seams::{
-    ChainHead, ChainId, Class, DomainId, EntrySource, Frame, FrameClock, Hash, HostTime, ImportError, LineId,
-    LinkStats, MemberKey, ObjectId, Pos, Replica, SignedEntry,
+    ChainHead, ChainId, Class, DomainId, EntrySource, Frame, FrameClock, Hash, HoldAt, HostTime, ImportError, LineId,
+    LinkStats, MemberKey, ObjectId, Offset, Outgoing, Pos, Replica, SignedEntry,
 };
-use pe_world::components::{Body, body_kind};
+use pe_sim::Transform;
+use pe_world::components::{Body, Shape, body_kind, shape_kind};
 use pe_world::preset::{Preset, Session, m1_session};
-use pe_world::{BlobStore, Input, World, perm};
+use pe_world::{BlobStore, GENESIS, Input, World, perm};
 
 const LINE: LineId = LineId(Hash([7; 32]));
 const CLOCK: MockClock = MockClock { rate: pe_seams::SimRate::DEFAULT, start: HostTime(1_000_000_000) };
@@ -88,7 +90,7 @@ fn world() -> World {
         rate: pe_seams::SimRate::DEFAULT,
         gravity: pe_world::GRAVITY,
         agree: b"pe-agree's settings".to_vec(),
-        members: (0..2).map(|i| (keys.key(i), perm::ADMIN | perm::EDIT)).collect(),
+        members: (0..2).map(|i| (keys.key(i), perm::ADMIN | perm::EDITOR)).collect(),
     };
     m1_session(&session, BlobStore::default()).expect("the pit")
 }
@@ -128,6 +130,19 @@ struct Peer {
     events: Vec<ImageEvent>,
     /// Answers nothing (its link is down) from when this is set.
     silent: bool,
+    /// Its parts of physics aren't the signed state's ([`lie`]).
+    lies: bool,
+}
+
+/// `o`, or where it is a part of physics, one with another step rate: well formed, and not the signed state's.
+fn lie(o: Outgoing) -> Outgoing {
+    let Ok(Msg::GroupsReply { at, root, part }) = Msg::decode(&o.bytes) else { return o };
+    let mut part = part.to_vec();
+    // A magic, a version and the length of the world's record, which ends with two rates, an index and a count.
+    let end = 12 + u32::from_le_bytes(part[8..12].try_into().expect("four bytes")) as usize;
+    part[end - 16] ^= 1;
+    let bytes = Msg::GroupsReply { at, root, part: Bytes::from(part) }.encode().expect("as long as it was");
+    Outgoing { bytes, ..o }
 }
 
 /// The donor (0), stepped to `PRESENT`, and the joiner (1), which steps nothing until its image is in.
@@ -141,7 +156,7 @@ fn pair() -> (Peer, Peer) {
         let r = ReplicaImpl::new(PeWorld::new(world.clone(), DomainId(0)), config).expect("a replica");
         let mut d = Diverge::new(keys.key(i), Config::default());
         d.set_members(&[keys.key(0), keys.key(1)]);
-        Peer { key: keys.key(i), d, r, s: s.clone(), events: Vec::new(), silent: false }
+        Peer { key: keys.key(i), d, r, s: s.clone(), events: Vec::new(), silent: false, lies: false }
     });
     let (mut donor, joiner) = (peers.next().expect("donor"), peers.next().expect("joiner"));
     for f in 1..=PRESENT {
@@ -159,7 +174,7 @@ fn deliver(a: &mut Peer, b: &mut Peer, now: HostTime) {
                 continue;
             }
             for o in p.d.tick(now, &CLOCK, &mut p.r, &mut p.s) {
-                batch.push((p.key, o));
+                batch.push((p.key, if p.lies { lie(o) } else { o }));
             }
             p.events.extend(p.d.image_events());
         }
@@ -186,13 +201,22 @@ fn serve(donor: &mut Peer) -> Option<(Frame, Hash, Vec<ChainHead>)> {
         _ => None,
     });
     let (asker, at_or_below) = asked.expect("an ask surfaced");
-    match donor.r.hold_at(at_or_below, &donor.s) {
-        Some((frame, root, heads)) => {
+    let held = match Replica::hold_at(&mut donor.r, at_or_below, None, &donor.s) {
+        HoldAt::Pending => loop {
+            if let Some(done) = Replica::hold_done(&mut donor.r) {
+                break done;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        },
+        held => held,
+    };
+    match held {
+        HoldAt::Held(frame, root, heads) => {
             let with = heads.iter().map(|h| (*h, [0; 32])).collect();
             donor.d.serve_image(asker, frame, root, vec![9; 64], with, &mut donor.r);
             Some((frame, root, heads))
         }
-        None => {
+        _ => {
             donor.d.refuse_image(asker, ImageRefusal::NotHeld);
             None
         }
@@ -285,6 +309,266 @@ fn a_history_fetch_s_pull_bases_a_re_run_job_and_never_imports() {
     assert_eq!(member.r.world().world().root(), donor.r.world().world().root(), "the two end alike");
     let c = member.d.counters();
     assert_eq!((c.desyncs, c.takes, c.rung_failures), (0, 0, 0), "{c:?}");
+}
+
+/// A floor, `boxes` small boxes set down on it 1 m apart, asleep long before frame 120, and the last of them pushed
+/// there. The donor holds the push and the member doesn't, so at the frame of the donor's image one box differs, however
+/// many lie beside it.
+fn one_box_differs(boxes: usize) -> (World, Source, SignedEntry) {
+    let keys = keys();
+    let mut w = World::new(1, BlobStore::default());
+    w.set_member(keys.key(0), perm::EDITOR | perm::ADMIN);
+    w.set_member(keys.key(1), perm::EDITOR | perm::ADMIN);
+    let id = |n: usize| ObjectId::from_u128(n as u128 + 1);
+    let at = |x: f64, y: f64, z: f64| Transform::at(Pos::ORIGIN.checked_add(Offset([x, y, z])).expect("in range"));
+    let cuboid = |half: [f32; 3]| Shape { kind: shape_kind::BOX, density: 500.0, size: half, ..Shape::default() };
+    w.create(id(0), None, keys.key(0), GENESIS).expect("the floor");
+    w.insert(id(0), at(0.0, -0.5, 0.0)).expect("its place");
+    w.insert(id(0), Body { friction: 0.6, ..Body::default() }).expect("its body");
+    w.insert(id(0), cuboid([50.0, 0.5, 50.0])).expect("its shape");
+    for n in 1..=boxes {
+        w.create(id(n), None, keys.key(0), GENESIS).expect("a box");
+        w.insert(id(n), at((n % 32) as f64 - 16.0, 0.1, (n / 32) as f64 - 16.0)).expect("its place");
+        let body =
+            Body { kind: body_kind::DYNAMIC, friction: 0.6, gravity_scale: 1.0, may_sleep: 1, ..Body::default() };
+        w.insert(id(n), body).expect("its body");
+        w.insert(id(n), cuboid([0.1; 3])).expect("its shape");
+    }
+    let input = Input::Push { object: id(boxes), impulse: [0.0, 1.5, 0.0], at: None };
+    let push = EntryBuilder::on_line(&keys, 0, LINE).next(Class::Input, Frame(120), Bytes::from(input.encode()));
+    let mut s = Source::default();
+    s.add(push.clone());
+    (w, s, push)
+}
+
+/// A donor that holds everything and a member that lacks the push at 120, each stepped to the present in its own world.
+/// `threaded`: their jobs have threads, and the donor's image is made on one, which keeps its physics by group.
+fn donor_and_lacking(donor: World, member: World, s: Source, threaded: bool) -> (Peer, Peer) {
+    let keys = keys();
+    let peer = |i: usize, world: World, s: Source| {
+        let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
+        config.cut_every = 8;
+        let r = ReplicaImpl::new(PeWorld::new(world, DomainId(0)), config).expect("a replica");
+        let r = if threaded { r.with_threaded_reruns(None).with_hold_thread(None) } else { r.with_reruns() };
+        let r = r.with_swaps(15);
+        let mut d = Diverge::new(keys.key(i), Config::default());
+        d.set_members(&[keys.key(0), keys.key(1)]);
+        let mut p = Peer { key: keys.key(i), d, r, s, events: Vec::new(), silent: false, lies: false };
+        for f in 1..=PRESENT {
+            p.r.advance(Frame(f), &mut p.s);
+        }
+        p
+    };
+    (peer(0, donor, s), peer(1, member, Source::default()))
+}
+
+/// The member fetches the donor's image as history, up to the end of the pull.
+fn fetch_history(donor: &mut Peer, member: &mut Peer) -> (Frame, Hash) {
+    fetch_history_at(donor, member, now_at(PRESENT), |_, _, _| {})
+}
+
+/// [`fetch_history`] at `now`; `accepted` runs once the member has taken the offer, with the image's root.
+fn fetch_history_at(
+    donor: &mut Peer,
+    member: &mut Peer,
+    now: HostTime,
+    accepted: impl FnOnce(&mut Peer, &mut Peer, Hash),
+) -> (Frame, Hash) {
+    member.d.ask_image(donor.key, LINE, Frame(ASK), None, now);
+    deliver(donor, member, now);
+    let (frame, root, _) = serve(donor).expect("held");
+    deliver(donor, member, now);
+    member.events.clear();
+    member.d.accept_history(donor.key, &mut member.r, now);
+    accepted(donor, member, root);
+    // With threads, my state's tree takes a moment, and nothing is asked before it is there.
+    let give_up = std::time::Instant::now() + Duration::from_secs(20);
+    while member.events.is_empty() {
+        assert!(std::time::Instant::now() < give_up, "the pull never ended");
+        deliver(donor, member, now);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    (frame, root)
+}
+
+fn step_on(donor: &mut Peer, member: &mut Peer, push: SignedEntry) {
+    member.s.add(push);
+    for f in PRESENT + 1..=END {
+        donor.r.advance(Frame(f), &mut donor.s);
+        member.r.advance(Frame(f), &mut member.s);
+    }
+    // A job on a thread may still run: its swap comes within a few advances of its end.
+    // The swap leaves the live line at its own frame, up to 15 below END, and the next advance steps on from there.
+    let give_up = std::time::Instant::now() + Duration::from_secs(20);
+    while Replica::rerun_status(&member.r).history.is_some() || member.r.frame() < Frame(END) {
+        assert!(std::time::Instant::now() < give_up, "the history never swapped in");
+        std::thread::sleep(Duration::from_millis(1));
+        member.r.advance(Frame(END), &mut member.s);
+    }
+    let (mine, theirs) = (member.r.world().world(), donor.r.world().world());
+    let ids: std::collections::BTreeSet<ObjectId> = mine.store().objects().chain(theirs.store().objects()).collect();
+    let differ: Vec<ObjectId> = ids.into_iter().filter(|id| mine.object_hash(*id) != theirs.object_hash(*id)).collect();
+    let status = Replica::rerun_status(&member.r);
+    // Not `World::root`: the world still holds what the last root taken wrote there, and which frame that was depends on
+    // when the swap came.
+    let (mine, theirs) = (member.r.grid_root(Frame(END)), donor.r.grid_root(Frame(END)));
+    assert!(mine.is_some(), "a root at {END}");
+    assert_eq!(mine, theirs, "the two end alike; {differ:?} differ; {status:?}");
+}
+
+/// (Isolation Invariance, step 18) A repair asks only for the records that differ: with one box in another state, as many
+/// beside 200 boxes at rest as beside 40, and the two worlds end alike. The same where jobs have threads of their own; there
+/// the donor has its physics by group, and only that box's come. From a donor that hasn't, the whole image does.
+#[test]
+fn a_repair_asks_for_what_differs_however_many_objects_rest_beside_it() {
+    let asked = |boxes: usize, threaded: bool| {
+        let (world, s, push) = one_box_differs(boxes);
+        let (mut donor, mut member) = donor_and_lacking(world.clone(), world, s, threaded);
+        let (frame, root) = fetch_history(&mut donor, &mut member);
+        assert_eq!(member.events, vec![ImageEvent::Imported { donor: donor.key, frame, root }]);
+        let c = member.d.counters();
+        assert_eq!(c.pulls_onto_own, 1, "{c:?}");
+        let asked = (c.records_asked, c.groups_asked);
+        assert_eq!(c.groups_to_whole, u64::from(!threaded), "{c:?}");
+        step_on(&mut donor, &mut member, push);
+        let s = pe_seams::Replica::rerun_status(&member.r);
+        assert_eq!((s.history_swaps, s.history_mismatches, s.history_failed), (1, 0, 0), "{s:?}");
+        asked
+    };
+    let (few, groups) = asked(40, true);
+    assert!((1..=6).contains(&few), "the box, and what is written beside it: {few} records");
+    assert!((1..=3).contains(&groups), "the box: {groups} bodies");
+    assert_eq!(asked(200, true), (few, groups), "beside 200 boxes");
+    assert_eq!(asked(200, false), (few, 0), "with the physics whole");
+}
+
+/// (Isolation Invariance, step 18) A row of the state the member compares with changed with nobody noting it, so its kept
+/// hash still reads as the donor's, and that object isn't fetched. The job finds it before anything goes in, and the next
+/// fetch takes everything, from the same donor.
+#[test]
+fn a_state_whose_kept_hashes_are_wrong_is_never_patched_and_the_next_fetch_is_whole() {
+    let (world, s, push) = one_box_differs(40);
+    let (mut donor, mut member) = donor_and_lacking(world.clone(), world, s, false);
+    fetch_history_at(&mut donor, &mut member, now_at(PRESENT), |_, member, _| {
+        let moved = member.r.damage_own_base(pe_world::test_util::move_unnoticed);
+        assert!(moved.is_some_and(|id| id != ObjectId::from_u128(41)), "an object that doesn't differ: {moved:?}");
+    });
+    let status = pe_seams::Replica::rerun_status(&member.r);
+    assert_eq!((status.history_mismatches, status.history_onto_own_refused), (1, 1), "{status:?}");
+    assert!(status.history.is_none(), "no job: {status:?}");
+    let before = member.d.counters().records_asked;
+    // The donor answers the same member again once its spacing is over.
+    let again = HostTime(now_at(PRESENT).0 + 5_000_000_000);
+    let (frame, root) = fetch_history_at(&mut donor, &mut member, again, |_, _, _| {});
+    assert_eq!(member.events, vec![ImageEvent::Imported { donor: donor.key, frame, root }]);
+    let c = member.d.counters();
+    assert_eq!(c.pulls_onto_own, 1, "the second compares with nothing: {c:?}");
+    assert!(c.records_asked - before > 40, "everything is asked for: {c:?}");
+    step_on(&mut donor, &mut member, push);
+}
+
+/// (Isolation Invariance, step 18) A part of the physics that isn't the signed state's never comes near a world: the hash of
+/// what it makes tells, and the whole image is fetched in the same pull.
+#[test]
+fn a_part_that_isn_t_the_signed_state_s_is_refused_and_the_whole_image_comes() {
+    let (world, s, push) = one_box_differs(40);
+    let (mut donor, mut member) = donor_and_lacking(world.clone(), world, s, true);
+    donor.lies = true;
+    let (frame, root) = fetch_history(&mut donor, &mut member);
+    assert_eq!(member.events, vec![ImageEvent::Imported { donor: donor.key, frame, root }]);
+    let c = member.d.counters();
+    assert_eq!((c.group_requests, c.groups_to_whole), (1, 1), "{c:?}");
+    step_on(&mut donor, &mut member, push);
+    let s = pe_seams::Replica::rerun_status(&member.r);
+    assert_eq!((s.history_swaps, s.history_mismatches, s.history_failed), (1, 0, 0), "{s:?}");
+}
+
+/// (Isolation Invariance, step 18) A box that only the member has lies on one they both have. The donor's part says nothing
+/// about it, so it is asked for by name, and goes: the whole image isn't needed.
+#[test]
+fn a_box_only_one_side_has_goes_with_the_group_it_is_in() {
+    let (world, s, push) = one_box_differs(40);
+    let extra = ObjectId::from_u128(1_000);
+    let mut more = world.clone();
+    let mut place = *more.store().get::<Transform>(ObjectId::from_u128(2)).expect("a box");
+    place.pos[1] += 0.2;
+    more.create(extra, None, keys().key(0), GENESIS).expect("a box");
+    more.insert(extra, place).expect("its place");
+    let body = Body { kind: body_kind::DYNAMIC, friction: 0.6, gravity_scale: 1.0, may_sleep: 1, ..Body::default() };
+    more.insert(extra, body).expect("its body");
+    let shape = Shape { kind: shape_kind::BOX, density: 500.0, size: [0.1; 3], ..Shape::default() };
+    more.insert(extra, shape).expect("its shape");
+    let (mut donor, mut member) = donor_and_lacking(world, more, s, true);
+    let (frame, root) = fetch_history(&mut donor, &mut member);
+    assert_eq!(member.events, vec![ImageEvent::Imported { donor: donor.key, frame, root }]);
+    let c = member.d.counters();
+    assert_eq!((c.group_requests, c.groups_to_whole), (2, 0), "{c:?}");
+    // Its id lies far from the others', so the two tries have another shape at the top. What lies below is the same.
+    assert!((1..=8).contains(&c.records_asked), "the pushed box, the one below, and what is written beside: {c:?}");
+    step_on(&mut donor, &mut member, push);
+    assert!(member.r.world().world().store().get::<Transform>(extra).is_none(), "it is gone");
+}
+
+/// (Isolation Invariance, step 18) The group that differs keeps the donor's hash in the member's state, as a damaged one
+/// would: nothing is asked for, and the whole hashes as signed. The job finds it before that state goes live, and the next
+/// fetch takes everything.
+#[test]
+fn a_group_whose_kept_hash_is_wrong_never_goes_live_and_the_next_fetch_is_whole() {
+    let (world, s, push) = one_box_differs(40);
+    let (mut donor, mut member) = donor_and_lacking(world.clone(), world, s, true);
+    let pushed = ObjectId::from_u128(41);
+    let give_up = std::time::Instant::now() + Duration::from_secs(20);
+    fetch_history_at(&mut donor, &mut member, now_at(PRESENT), |donor, member, root| {
+        while !member.r.mislabel_own_group(pushed, &donor.r, &root) {
+            assert!(std::time::Instant::now() < give_up, "my state is never made");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    });
+    let c = member.d.counters();
+    assert_eq!((c.groups_asked, c.groups_to_whole), (0, 0), "it reads as the same: {c:?}");
+    while pe_seams::Replica::rerun_status(&member.r).history.is_some() {
+        assert!(std::time::Instant::now() < give_up, "the job never ends");
+        std::thread::sleep(Duration::from_millis(1));
+        member.r.advance(Frame(PRESENT), &mut member.s);
+    }
+    let status = pe_seams::Replica::rerun_status(&member.r);
+    let told = (status.history_swaps, status.history_mismatches, status.history_onto_own_refused);
+    assert_eq!(told, (0, 1, 1), "{status:?}");
+    let again = HostTime(now_at(PRESENT).0 + 5_000_000_000);
+    fetch_history_at(&mut donor, &mut member, again, |_, _, _| {});
+    let c = member.d.counters();
+    assert_eq!(c.pulls_onto_own, 1, "the second compares with nothing: {c:?}");
+    step_on(&mut donor, &mut member, push);
+}
+
+/// (@design-reviewer's M2) A damaged state of the member's reads as right, but no world can be built from it. The job ends
+/// without a root to compare, and the next fetch takes everything all the same: else it would fail on that state for ever.
+#[test]
+fn after_a_run_on_my_own_state_that_couldn_t_be_built_the_next_fetch_is_whole() {
+    let (world, s, push) = one_box_differs(40);
+    let (mut donor, mut member) = donor_and_lacking(world.clone(), world, s, true);
+    let resting = ObjectId::from_u128(6);
+    let give_up = std::time::Instant::now() + Duration::from_secs(20);
+    fetch_history_at(&mut donor, &mut member, now_at(PRESENT), |_, member, _| {
+        while !member.r.break_own_group(resting) {
+            assert!(std::time::Instant::now() < give_up, "my state is never made");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    });
+    assert_eq!(member.d.counters().pulls_onto_own, 1, "{:?}", member.d.counters());
+    while pe_seams::Replica::rerun_status(&member.r).history.is_some() {
+        assert!(std::time::Instant::now() < give_up, "the job never ends");
+        std::thread::sleep(Duration::from_millis(1));
+        member.r.advance(Frame(PRESENT), &mut member.s);
+    }
+    let status = pe_seams::Replica::rerun_status(&member.r);
+    let told = (status.history_swaps, status.history_mismatches, status.history_failed);
+    assert_eq!(told, (0, 0, 1), "{status:?}");
+    let again = HostTime(now_at(PRESENT).0 + 5_000_000_000);
+    fetch_history_at(&mut donor, &mut member, again, |_, _, _| {});
+    let c = member.d.counters();
+    assert_eq!(c.pulls_onto_own, 1, "the second compares with nothing: {c:?}");
+    step_on(&mut donor, &mut member, push);
 }
 
 /// One round of the repair lane: each peer's tick, and its messages delivered once; image events gathered.

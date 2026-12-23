@@ -256,7 +256,9 @@ fn changed_candidates(
                 out.extend(target(id));
                 out.extend(target(id).and_then(parent_of));
             }
-            Op::SetRow { id, .. } | Op::SetField { id, .. } | Op::RemoveRow { id, .. } => out.extend(target(id)),
+            Op::SetRow { id, .. } | Op::SetField { id, .. } | Op::SetLink { id, .. } | Op::RemoveRow { id, .. } => {
+                out.extend(target(id))
+            }
             Op::Reparent { id, parent, .. } => {
                 out.extend(target(id));
                 out.extend(target(id).and_then(parent_of));
@@ -416,6 +418,23 @@ fn sets_driven(
         }
         Op::SetFieldIn { id: Target::Existing(o), component, field, value, scope: Scope::Everyone, .. } => {
             sets(k, *o, *component, usize::from(*field), Some(value))
+        }
+        Op::SetLink { id: Target::Existing(o), component, field, element, to, .. } => {
+            let f = world.component_desc(*component)?.fields().get(usize::from(*field))?;
+            let to = match to {
+                Target::Root => Some(pe_core::ObjectId::NONE),
+                Target::Existing(x) => Some(*x),
+                Target::New(_) => None,
+            };
+            let at = f.offset as usize..(f.offset + f.kind.size() * f.count) as usize;
+            // The whole field as the link leaves it; an object this change makes can't be what it holds.
+            let new = to.and_then(|to| {
+                let mut v = world.raw_row(*o, *component)?.get(at)?.to_vec();
+                let e = *element as usize * 16;
+                v.get_mut(e..e + 16)?.copy_from_slice(bytemuck::bytes_of(&to));
+                Some(v)
+            });
+            sets(k, *o, *component, usize::from(*field), new.as_deref())
         }
         Op::SetRow { id: Target::Existing(o), row } => {
             let desc = world.component_desc(row.component)?;
@@ -1367,7 +1386,7 @@ impl<S: WorldSource + 'static> Api<S> {
 pub fn role_of(perms: u32) -> (&'static str, Vec<String>) {
     if perms & pe_world::perm::ADMIN != 0 {
         ("admin", vec!["edit".into(), "admin".into()])
-    } else if perms & pe_world::perm::EDIT != 0 {
+    } else if perms & pe_world::perm::EDITOR != 0 {
         ("guest", vec!["edit".into()])
     } else {
         ("watcher", vec![])
@@ -2200,8 +2219,8 @@ mod tests {
     /// `lamp` gives the Lamp's version; Alice an admin, Bob a guest.
     fn table_and_lamp(lamp: Option<pe_seams::Version>) -> World {
         let mut w = World::new(1, BlobStore::default());
-        w.set_member(ALICE, perm::EDIT | perm::ADMIN);
-        w.set_member(BOB, perm::EDIT);
+        w.set_member(ALICE, perm::EDITOR | perm::ADMIN);
+        w.set_member(BOB, perm::EDITOR);
         for (n, name, parent) in [(10u128, "Table", None), (20, "Lamp", Some(10))] {
             let text = w.blobs().put(name.as_bytes());
             let v = pe_seams::Version { entry: EntryRef(Hash([n as u8; 32])), op: 0 };
@@ -3574,7 +3593,7 @@ mod tests {
         use pe_world::preset::plane_names as n;
         let line = pe_core::LineId(Hash([7; 32]));
         let mut w = pe_world::preset::plane_on(line, 5, BlobStore::default(), Pos::ORIGIN);
-        w.set_member(ALICE, perm::EDIT | perm::ADMIN);
+        w.set_member(ALICE, perm::EDITOR | perm::ADMIN);
         w.set_frame(CoreFrame(4));
         let a = Api::new(
             Src(Mutex::new(w.snapshot(CoreFrame(4)))),
@@ -3622,7 +3641,6 @@ mod tests {
         let plane = pe_world::preset::plane_on(pe_core::LineId(Hash([7; 32])), 5, BlobStore::default(), Pos::ORIGIN);
         let c = caller(&[Scope::Read, Scope::Edit]);
         let dry = ApplyOpts { mode: Mode::DryRun, ..Default::default() };
-        let reg = home.world.store().registry().clone();
         for (label, mut w, parent) in [("home", home.world, None), ("plane", plane, Some("/Spawned"))] {
             let put_op = |content: String, extra: serde_json::Value| {
                 let mut op = json!({"op": "insert", "content": content});
@@ -3635,7 +3653,7 @@ mod tests {
                 }
                 tx(json!([op]))
             };
-            w.set_member(ALICE, perm::EDIT | perm::ADMIN);
+            w.set_member(ALICE, perm::EDITOR | perm::ADMIN);
             w.set_frame(CoreFrame(4));
             let a = Api::new(
                 Src(Mutex::new(w.snapshot(CoreFrame(4)))),
@@ -3643,7 +3661,7 @@ mod tests {
                 Arc::new(ChangeLog::new()),
             );
             for top in starter.tops() {
-                let one = starter.subtree(top, &reg).unwrap();
+                let one = starter.subtree(top, None).unwrap();
                 let put = put_op(
                     one.to_text(),
                     json!({"as": "$t", "components": {"Transform": {"position":
@@ -3662,7 +3680,7 @@ mod tests {
             assert_eq!(a.apply(&c, junk, &dry).unwrap().refusal.map(|r| r.code), Some(RefusalCode::Invalid));
             // `null` turns physics off only in a create: an insert's components add or drop no rows.
             let top = starter.tops().next().unwrap();
-            let off = put_op(starter.subtree(top, &reg).unwrap().to_text(), json!({"components": {"Body": null}}));
+            let off = put_op(starter.subtree(top, None).unwrap().to_text(), json!({"components": {"Body": null}}));
             let o = a.apply(&c, off, &dry).unwrap();
             assert_eq!(o.refusal.as_ref().map(|r| r.code), Some(RefusalCode::Invalid), "{label}: {o:?}");
             assert!(o.refusal.unwrap().message.contains("can't be null"), "{label}");
@@ -3679,7 +3697,7 @@ mod tests {
         );
         let folder = b.finish();
         let mut w = pe_world::preset::plane_on(pe_core::LineId(Hash([7; 32])), 5, BlobStore::default(), Pos::ORIGIN);
-        w.set_member(ALICE, perm::EDIT | perm::ADMIN);
+        w.set_member(ALICE, perm::EDITOR | perm::ADMIN);
         let a = Api::new(
             Src(Mutex::new(w.snapshot(CoreFrame(0)))),
             Arc::new(EditQueue::new(2, || {})),

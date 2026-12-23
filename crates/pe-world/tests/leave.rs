@@ -42,8 +42,8 @@ fn fx() -> Fx {
     let keys = TestKeys::new(1, 3);
     let (ka, kb) = (keys.key(0), keys.key(1));
     let mut w = World::new(1, BlobStore::default());
-    let hands_a = w.admit(m1_line(), ka, perm::ADMIN | perm::EDIT, Frame(0), Pos::ORIGIN).unwrap();
-    let hands_b = w.admit(m1_line(), kb, perm::EDIT, Frame(0), Pos::ORIGIN).unwrap();
+    let hands_a = w.admit(m1_line(), ka, perm::ADMIN | perm::EDITOR, Frame(0), Pos::ORIGIN).unwrap();
+    let hands_b = w.admit(m1_line(), kb, perm::EDITOR, Frame(0), Pos::ORIGIN).unwrap();
     w.create(oid(BALL), None, kb, pe_world::GENESIS).unwrap();
     w.insert(oid(BALL), Transform::at(at(0.25, 1.2, 0.35))).unwrap();
     w.insert(oid(BALL), Body::default()).unwrap();
@@ -100,7 +100,7 @@ fn a_leave_while_holding_a_moving_object_ends_the_claim_keeps_its_velocity_and_f
     }
     assert_eq!(f.w.claims().count(), 0);
     assert_eq!(f.w.store().get::<BodyState>(oid(BALL)).unwrap().linear, [1.0, 0.0, 0.0], "velocity kept");
-    assert!(!f.w.permits(f.kb, perm::EDIT));
+    assert!(!f.w.permits(f.kb, perm::EDITOR));
     // The next frame another member grabs it: no claim and no cooldown stand in the way.
     f.w.set_frame(Frame(2));
     assert!(applied(&input(&mut f.w, 2, &mut f.a, grab(BALL, f.hands_a[1])).0));
@@ -133,9 +133,9 @@ fn admit_then_leave_restores_the_root_before_the_admit() {
     let keys = TestKeys::new(1, 3);
     let (ka, kb) = (keys.key(0), keys.key(1));
     let mut w = World::new(1, BlobStore::default());
-    w.admit(m1_line(), ka, perm::ADMIN | perm::EDIT, Frame(0), Pos::ORIGIN).unwrap();
+    w.admit(m1_line(), ka, perm::ADMIN | perm::EDITOR, Frame(0), Pos::ORIGIN).unwrap();
     let r0 = w.root_hash(D);
-    w.admit(m1_line(), kb, perm::EDIT, Frame(3), Pos::ORIGIN).unwrap();
+    w.admit(m1_line(), kb, perm::EDITOR, Frame(3), Pos::ORIGIN).unwrap();
     assert_ne!(w.root_hash(D), r0);
     w.leave(kb, leave_entry()).unwrap();
     assert_eq!(w.root_hash(D), r0, "nothing of B's stays: no hands, no tombstones, no member row");
@@ -193,7 +193,7 @@ fn leave_then_readmit_replays_to_the_same_root_and_gives_new_hands() {
     let f = fx();
     let step = |w: &mut World| {
         w.leave(f.kb, leave_entry()).unwrap();
-        w.admit(m1_line(), f.kb, perm::EDIT, Frame(5), Pos::ORIGIN).unwrap()
+        w.admit(m1_line(), f.kb, perm::EDITOR, Frame(5), Pos::ORIGIN).unwrap()
     };
     let mut w1 = f.w.clone();
     let new = step(&mut w1);

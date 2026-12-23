@@ -144,7 +144,7 @@ fn scene_on_this_thread(red: Red, nosy: bool) -> (ReachStats, f64, f64) {
     const GAP: f32 = 3.0;
     let keys = keys();
     let mut world = World::new(1, BlobStore::default());
-    world.set_member(keys.key(0), perm::EDIT);
+    world.set_member(keys.key(0), perm::EDITOR);
     let id = |n: u128| ObjectId::from_u128(n);
     let at = |x: f64, y: f64| {
         pe_sim::Transform::at(Pos::ORIGIN.checked_add(pe_seams::Offset([x, y, 0.0])).expect("in range"))
@@ -199,7 +199,7 @@ fn scene_on_this_thread(red: Red, nosy: bool) -> (ReachStats, f64, f64) {
     for (_, ops) in rows {
         applied(&world.apply_edit(Frame(0), &k0.next(Class::Edit, Frame(0), Bytes::from(tx(ops).encode()))).0);
     }
-    world.set_member(keys.key(1), perm::EDIT);
+    world.set_member(keys.key(1), perm::EDITOR);
     let mut k1 = EntryBuilder::new(&keys, 1);
     // 1.5 N s: the world's push budget is 2 N s a second (InputSettings::push_budget, 2,000 mN s).
     let late = push(&mut k1, 20, a, [1.5, 0.0, 0.0]);

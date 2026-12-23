@@ -6,7 +6,9 @@ use std::collections::BTreeMap;
 use bytes::Bytes;
 use pe_seams::agree::{AgreeEvent, Agreement, Cut, CutRef, VoidReason};
 use pe_seams::test_util::{EntryBuilder, TestKeys};
-use pe_seams::{Class, EntryRef, EntrySource, Frame, FrameClock, Hash, HostTime, Lane, LineId, MemberKey, SignedEntry};
+use pe_seams::{
+    Class, EntryRef, EntrySource, Frame, FrameClock, GovTable, Hash, HostTime, Lane, LineId, MemberKey, SignedEntry,
+};
 
 use crate::core::Timing;
 use crate::{Node, NodeConfig};
@@ -174,6 +176,8 @@ struct Sim {
     hostile2: Option<hostile::Hostile>,
     /// v0.1.3 P2-4's delivery tests: loss, duplication, reordering and delay spikes on every link.
     impair: Impair,
+    /// Per member: the `Admit` it was let in by ([`admit`]), which its node is told as pe-app tells a joiner's.
+    let_in: Vec<Option<Frame>>,
     /// (author, receiver or every member, from ms, until ms): every `Wire::Entries` message that author sends holding
     /// only its own entries in that window is lost (a lost tail, or a hole one member sees past).
     lose_own: Option<(usize, Option<usize>, i64, i64)>,
@@ -295,6 +299,7 @@ impl Sim {
             hostile: None,
             hostile2: None,
             impair: Impair::default(),
+            let_in: vec![None; n as usize],
             lose_own: None,
             seq: 0,
             now: 0,
@@ -526,6 +531,9 @@ impl Sim {
     }
 
     fn act(&mut self, i: usize) {
+        if let Some(at) = self.let_in[i] {
+            self.nodes[i].let_in(at);
+        }
         let now = HostTime(self.now);
         let clock = self.clock;
         if let Some((hands, edits)) = self.per_frame[i] {
@@ -1145,9 +1153,9 @@ fn a_node_awaiting_its_base_knows_no_roles_until_it_rebases() {
     let mut node = Node::awaiting_base(cfg, Box::new(keys.signer(2)), Box::new(keys.clone()), HostTime(0));
     assert!(Agreement::present_roles(&node).is_empty(), "no roles before the base");
     assert!(Agreement::present(&node).is_empty(), "no present set before the base");
-    let table: Vec<(MemberKey, u32)> = keys.sorted_keys().into_iter().map(|k| (k, 1)).collect();
+    let table = GovTable::of_rights(Frame(240), keys.sorted_keys().into_iter().map(|k| (k, 1)));
     node.rebase(crate::JoinBase { frame: Frame(240), table: table.clone(), heads: Vec::new() });
-    assert_eq!(Agreement::present_roles(&node), table, "the base's table after the rebase");
+    assert_eq!(Agreement::present_table(&node), table, "the base's table after the rebase");
     assert_eq!(Agreement::present(&node), keys.sorted_keys());
 }
 
@@ -3238,6 +3246,10 @@ fn a_no_lead_stand_still_stays_bounded_and_never_paces_a_flowing_link() {
 fn admit(s: &mut Sim, i: usize, j: usize, role: u32) -> EntryRef {
     let present = s.clock.frame_at(HostTime(s.now)).unwrap();
     let payload = crate::node::Admit::new(s.keys.key(j), role).encode();
+    // One of a member already lets nobody in.
+    if Agreement::present_roles(&s.nodes[i]).iter().all(|(k, _)| *k != s.keys.key(j)) {
+        s.let_in[j] = Some(present);
+    }
     let e = s.builders[i].next_unsigned(Class::Protocol, present, payload);
     let e = s.nodes[i].submit(e).expect("own Admit refused");
     s.submitted[i].push(e.id());
@@ -3394,7 +3406,7 @@ fn a_joiner_s_reads_leave_out_a_back_stamped_entry_right_past_its_base_head() {
         }
         let head =
             pe_seams::ChainHead { chain: es[9].entry.chain, author: es[9].entry.author, seq: 10, entry: es[9].id() };
-        let table: Vec<(MemberKey, u32)> = keys.sorted_keys().into_iter().map(|k| (k, 1)).collect();
+        let table = GovTable::of_rights(Frame(240), keys.sorted_keys().into_iter().map(|k| (k, 1)));
         node.rebase(crate::JoinBase { frame: Frame(240), table, heads: vec![head] });
         send(&mut node, &low);
         let key = pe_log::ChainKey::of(&low);
@@ -3448,7 +3460,7 @@ fn a_joiner_told_of_a_kick_before_its_base_names_it_when_it_starts_without_it() 
             seq: last.entry.seq,
             entry: last.id(),
         };
-        let table: Vec<(MemberKey, u32)> = keys.sorted_keys().into_iter().map(|k| (k, 1)).collect();
+        let table = GovTable::of_rights(Frame(240), keys.sorted_keys().into_iter().map(|k| (k, 1)));
         node.rebase(crate::JoinBase { frame: Frame(240), table: table.clone(), heads: vec![head] });
         let changed = node.take_changed_from().expect("a new base is a change");
         let want = (!in_the_image).then_some(Frame(200));
@@ -3888,12 +3900,14 @@ mod stamp_ahead;
 
 /// A member that closes its chain and starts another (M3 A8, 1c-2).
 mod chains;
+mod claims;
 /// Frame signatures through the node (M2 F1, S3 v1.26).
 mod frame_sigs;
 /// A hostile member (M2 S1 hardening).
 mod hostile;
 /// Claims count only as far as they are plausible (agreement.md 3).
 mod plausible;
+mod promise_wait;
 /// `Remove` (S3 v1.13).
 mod remove;
 /// A member back from a new game (M3 A8, 1i).

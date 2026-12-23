@@ -30,7 +30,7 @@ impl Log {
     fn save_as(&mut self, c: &Content, base: bool) -> usize {
         let Changed { change, next, .. } = self.state.change_to(c);
         let b = encode(&mut self.at, &change, next, self.saved.len() as i64, base);
-        self.state.apply(&change, next);
+        self.state.apply(change, next);
         self.bytes.extend_from_slice(&b);
         self.saved.push((self.bytes.len(), self.state.content().0));
         b.len()
@@ -196,7 +196,7 @@ fn a_direct_change_is_the_one_that_comparing_finds() {
     assert!(now.move_top(top, 50.0, 6.0));
     assert_eq!(state.move_top(n, 50.0, 6.0), Some(state.change_to(&now).change));
     let mut there = state.clone();
-    there.apply(&state.move_top(n, 50.0, 6.0).unwrap(), state.next);
+    there.apply(state.move_top(n, 50.0, 6.0).unwrap(), state.next);
     assert_eq!(there.move_top(n, 50.0, 6.0), Some(Change::default()), "it is there already");
     assert_eq!(state.move_top(state.next, 1.0, 1.0), None, "no such object");
 }
@@ -328,6 +328,6 @@ fn a_moved_object_keeps_its_number() {
     let to = l.state.change_to(&c);
     assert_eq!((to.change.put.len(), to.change.gone.len(), to.next), (1, 0, l.state.next));
     let mut s = l.state.clone();
-    s.apply(&to.change, to.next);
+    s.apply(to.change, to.next);
     assert_eq!(s.content(), (c, to.numbers));
 }

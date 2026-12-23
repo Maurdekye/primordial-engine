@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
 use pe_core::{EntryRef, Frame, Hash, MemberKey, ObjectId, Pos};
-use pe_seams::{SimRate, Version};
+use pe_seams::{GovTable, SimRate, Version};
 use pe_sim::{Component, ComponentId, Node, RowVersion, SimStore, WorldTransform};
 
 use crate::components::{BlobRef, engine_registry};
@@ -40,7 +40,16 @@ pub mod perm {
     /// Agent powers (8.1): the role bit that gives a member the right by default. Stored, not checked yet: the
     /// check comes with agent powers.
     pub const AGENT: u32 = 1 << 1;
+    /// May change and delete what others made (7.8a). Whoever lacks it is a guest here ([`crate::guests`]).
+    pub const OTHERS: u32 = 1 << 2;
+    /// May commit scripts.
+    pub const SCRIPT: u32 = 1 << 3;
+    /// May let in players they have added, as guests.
+    pub const ADMIT: u32 = 1 << 4;
+    /// Holds every permission, whichever bits are beside it (the user, 2026-12-08).
     pub const ADMIN: u32 = 1 << 31;
+    /// An editor who is no guest and no admin.
+    pub const EDITOR: u32 = EDIT | OTHERS | SCRIPT;
 }
 
 /// How long a tombstone lives (7.5): the unconfirmed-play bound, in seconds.
@@ -131,14 +140,15 @@ impl BlobStore {
         if r.len == 0 && *r == BlobRef::of(b"") {
             return Some(Arc::from(&[][..]));
         }
-        let m = self.0.read().unwrap_or_else(|e| e.into_inner());
-        m.get(&r.hash).filter(|b| b.len() as u64 == r.len).cloned()
+        self.get_by_hash(&r.hash).filter(|b| b.len() as u64 == r.len)
     }
 
     /// The bytes whose hash is `hash`, if this machine has them: for a reader that has the hash alone (the renderer's
     /// meshes, whose view carries no length). Stored bytes always match their hash, so these are the blob's.
     pub fn get_by_hash(&self, hash: &[u8; 32]) -> Option<Arc<[u8]>> {
-        self.0.read().unwrap_or_else(|e| e.into_inner()).get(hash).cloned()
+        let stored = self.0.read().unwrap_or_else(|e| e.into_inner()).get(hash).cloned();
+        // The built-in meshes are in every store (3.4).
+        stored.or_else(|| crate::components::BuiltinMesh::bytes(hash).map(Arc::from))
     }
 }
 
@@ -149,7 +159,10 @@ pub struct World {
     pub(crate) claims: Arc<BTreeMap<ObjectId, Claim>>,
     pub(crate) blobs: BlobStore,
     pub(crate) depth_limit: u32,
-    /// The governance members table (5.4): each member's permission bits.
+    /// The agreed table of roles (5.4; pe-seams table.rs): who is a member with which role, the matrix, and what an admin
+    /// chose for one player.
+    pub(crate) gov: Arc<GovTable>,
+    /// What `gov` gives each member: their permission bits. Every check reads these.
     pub(crate) members: Arc<BTreeMap<MemberKey, u32>>,
     pub(crate) tombstones: Arc<crate::stones::Stones>,
     pub(crate) rate: SimRate,
@@ -161,6 +174,9 @@ pub struct World {
     pub(crate) blob_shapes: bool,
     /// Which kind of body players have (6.6, config item 9): set when the world is founded, walked by default.
     pub(crate) player_kind: crate::player::PlayerKind,
+    /// The steps of every session before this one (6.6, config item 10): a saved domain is continuous, so a script's step
+    /// count goes on where it was saved, while each session starts at frame 0.
+    pub(crate) steps_before: u64,
     /// The domain's `physics_global` record, from the last `write_physics` (replica.md 3.4).
     pub(crate) physics_global: Hash,
     /// The cut whose bodies' speeds the `BodyState` rows hold without that cut's digests ([`World::write_motion`]). Not
@@ -183,6 +199,8 @@ pub struct World {
     pub(crate) modules: Arc<BTreeMap<crate::script::AssetId, crate::script::ModuleRow>>,
     /// The modules table's pending commits (logic.md 6.2a), voided ones kept as their record until the next commit.
     pub(crate) pending: Arc<BTreeMap<crate::script::AssetId, crate::script::PendingCommit>>,
+    /// The modules table's idle entries (logic.md 6.2c): scripts with data and no running version.
+    pub(crate) idle: Arc<BTreeMap<crate::script::AssetId, crate::script::IdleScript>>,
     /// The asset that registered each script component id (6.6's registry value, 7.9).
     pub(crate) script_ids: Arc<BTreeMap<pe_sim::ComponentId, crate::script::AssetId>>,
     /// The store as a logic stage started (9.2a), for its removed objects' tombstones. Not state: taken by
@@ -192,10 +210,14 @@ pub struct World {
     /// state: no root, save or import takes it, and a fresh or imported world has none. A clone carries it, so a
     /// save restored later diffs against its own history's last cut.
     pub(crate) cut_base: Option<Arc<crate::tree::CutBase>>,
+    /// The last tree built of this world or a clone of it, on any thread. Not state: it only saves work.
+    pub(crate) last_tree: crate::tree::LastTree,
     /// The per-player tables (logic.md 7.4): field modes and the feed of published values.
     pub(crate) per_player: Arc<crate::per_player::Tables>,
     /// The pinned cycle breaks (logic.md 3.5): where a cycle of script reads is cut.
     pub(crate) cycle_pins: Arc<crate::cycle_pins::Pins>,
+    /// How much guests have made ([`crate::guests`]).
+    pub(crate) guests: Arc<crate::guests::Guests>,
     /// How the next edit's count cap is judged ([`crate::apply::Caps`]). Not state: always `Judge` between entries.
     pub(crate) caps: crate::apply::Caps,
     /// The frame of the last input applied, and how many of that frame's inputs were applied: an input's index in
@@ -244,6 +266,7 @@ impl World {
             claims: Arc::new(BTreeMap::new()),
             blobs,
             depth_limit: DEPTH_LIMIT,
+            gov: Arc::default(),
             members: Arc::new(BTreeMap::new()),
             tombstones: Arc::default(),
             rate: SimRate::DEFAULT,
@@ -251,6 +274,7 @@ impl World {
             origin: Pos::ORIGIN,
             blob_shapes: false,
             player_kind: crate::player::PlayerKind::Walked,
+            steps_before: 0,
             physics_global: Hash::ZERO,
             motion_at: None,
             inputs: Arc::new(InputTables::default()),
@@ -261,11 +285,14 @@ impl World {
             agree_settings: Arc::from(&[][..]),
             modules: Arc::new(BTreeMap::new()),
             pending: Arc::new(BTreeMap::new()),
+            idle: Arc::new(BTreeMap::new()),
             script_ids: Arc::new(BTreeMap::new()),
             stage_start: None,
             cut_base: None,
+            last_tree: Default::default(),
             per_player: Arc::default(),
             cycle_pins: Arc::default(),
+            guests: Arc::default(),
             caps: crate::apply::Caps::Judge,
             input_seq: (Frame(0), 0),
             members_before: None,
@@ -280,6 +307,21 @@ impl World {
 
     pub fn set_frame(&mut self, f: Frame) {
         self.store.set_frame(f);
+    }
+
+    /// The steps this domain has made in all its sessions, up to this frame: what a script counts by.
+    pub fn steps(&self) -> u64 {
+        self.steps_before.saturating_add(self.frame().0)
+    }
+
+    /// The steps of every session before this one.
+    pub fn steps_before(&self) -> u64 {
+        self.steps_before
+    }
+
+    /// Sets [`World::steps_before`] (trusted: a saved domain's genesis).
+    pub fn set_steps_before(&mut self, n: u64) {
+        self.steps_before = n;
     }
 
     /// The object store, read-only.
@@ -315,14 +357,41 @@ impl World {
         self.rate = rate;
     }
 
-    /// Sets a member's permission bits in the governance table (trusted: genesis, governance entries). Zero removes
-    /// the member.
+    /// Sets a member's permission bits in the governance table (trusted: genesis). Zero removes the member.
     pub fn set_member(&mut self, key: MemberKey, perms: u32) {
-        let m = Arc::make_mut(&mut self.members);
-        if perms == 0 {
-            m.remove(&key);
-        } else {
-            m.insert(key, perms);
+        self.set_member_since(key, perms, Frame(0));
+    }
+
+    /// [`World::set_member`], a new member's membership opening at `since`.
+    pub(crate) fn set_member_since(&mut self, key: MemberKey, perms: u32, since: Frame) {
+        Arc::make_mut(&mut self.gov).set_rights(key, perms, since);
+        self.members_follow();
+    }
+
+    /// The agreed table of roles, for a membership entry about `key` by `author` to be judged by. Notes what it can read of
+    /// it: the roles, everybody who is here or of whom something is kept, and those two.
+    pub fn gov_for(&self, author: MemberKey, key: Option<MemberKey>) -> &GovTable {
+        self.note_table(crate::putback::Read::Roles);
+        let known = self.gov.members().keys().chain(self.gov.standings().keys()).copied();
+        for k in known.chain([author]).chain(key) {
+            self.note_table(crate::putback::Read::Member(k));
+        }
+        &self.gov
+    }
+
+    /// The table as a membership entry left it. Who came in or went has their hands and claims made or ended by
+    /// [`World::admission_by`] and [`World::leave`].
+    pub fn set_gov(&mut self, gov: GovTable) {
+        if *self.gov != gov {
+            self.gov = Arc::new(gov);
+            self.members_follow();
+        }
+    }
+
+    /// The members' permission bits are what the table gives them.
+    pub(crate) fn members_follow(&mut self) {
+        if !self.members.iter().map(|(k, p)| (*k, *p)).eq(self.gov.all_rights()) {
+            self.members = Arc::new(self.gov.all_rights().collect());
         }
     }
 
@@ -353,7 +422,7 @@ impl World {
     /// Whether `who` holds every bit of `perms` (plan S2's `permits`; 5.4). Notes `who`'s role as read.
     pub fn permits(&self, who: MemberKey, perms: u32) -> bool {
         self.note_table(crate::putback::Read::Member(who));
-        self.members.get(&who).is_some_and(|&p| p & perms == perms)
+        self.members.get(&who).is_some_and(|&p| p & perms == perms || p & perm::ADMIN != 0)
     }
 
     /// The permission bits `who` holds; `None` for a key that is no member.
@@ -376,6 +445,12 @@ impl World {
     pub(crate) fn module_of(&self, a: &crate::script::AssetId) -> Option<&crate::script::ModuleRow> {
         self.note_table(crate::putback::Read::Module(*a));
         self.modules.get(a)
+    }
+
+    /// An asset's idle entry, noted as read (the same modules-table row as its module row).
+    pub(crate) fn idle_of(&self, a: &crate::script::AssetId) -> Option<&crate::script::IdleScript> {
+        self.note_table(crate::putback::Read::Module(*a));
+        self.idle.get(a)
     }
 
     /// An asset's pending commit, noted as read (the same modules-table row as its module row).
