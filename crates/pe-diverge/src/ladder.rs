@@ -378,6 +378,8 @@ pub struct Diverge {
     /// The session's present set ([`Diverge::set_members`]): asks from anyone else are refused, and pair states with
     /// anyone else are left out.
     pub(crate) members: Vec<MemberKey>,
+    /// Those of them who are only joining and have no world of their own yet ([`Diverge::set_joining`]).
+    pub(crate) joining: BTreeSet<MemberKey>,
     /// The line this machine's session is on ([`Diverge::set_line`]): an ask or a reply for another line is stale.
     pub(crate) line: Option<LineId>,
     /// Roots I serve: an image served at a signed frame, under its key, while a serve names it.
@@ -443,6 +445,7 @@ impl Diverge {
             diff_pin: None,
             base_kept: false,
             members: Vec::new(),
+            joining: BTreeSet::new(),
             line: None,
             servable: BTreeMap::new(),
             buckets: BTreeMap::new(),
@@ -492,6 +495,12 @@ impl Diverge {
         self.members.clear();
         self.members.extend_from_slice(members);
         self.forget_asks_of_gone();
+    }
+
+    /// The members who are only joining, each tick, as the driver sees it: they take a world to begin with, not in place of
+    /// theirs, so an ask of theirs waits for a take of mine instead of failing.
+    pub fn set_joining(&mut self, joining: BTreeSet<MemberKey>) {
+        self.joining = joining;
     }
 
     /// The session's line, each tick (pe-agree's `line()`): asks and replies on another line are stale.

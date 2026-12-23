@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica.rs b/crates/pe-replica/src/replica.rs
+index 93ba8603b7aeb07277417ac460a9ce567861f35b..a488a3d523c9c155535cd9f6ba8cf9040cd9cfea 100644
+--- a/crates/pe-replica/src/replica.rs
++++ b/crates/pe-replica/src/replica.rs
+@@ -6995,7 +6995,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         let later = |why| StartOverRefused { why, later: true };
+         let never = |why| StartOverRefused { why, later: false };
+         // `import_at`, not `imported`: that one is cleared once the floor has passed the import, seconds after it.
+-        if self.import_at.is_none() {
++        if self.import_at.is_none() || self.imported.is_none() {
+             return Err(never("this world has had its whole history since the domain began"));
+         }
+         match self.lacking() {
