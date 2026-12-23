@@ -1039,6 +1039,8 @@ pub struct Sim {
     agree_base: Frame,
     /// (M3 A8, 1c-4) The chains below it this member waits to get in a member's merged world, and the reports it goes by.
     holds: pe_diverge::Holds,
+    /// Who may lose touch with the others if this member leaves now.
+    unlinked: Vec<MemberKey>,
     /// The held chains agreement asks nobody for, as last told; and whether a re-base this tick has yet to tell again
     /// which chains lie below it.
     unasked: std::collections::BTreeSet<pe_seams::ChainId>,
@@ -1955,6 +1957,7 @@ impl Sim {
             present_since: BTreeMap::new(),
             agree_base: Frame(0),
             holds: Default::default(),
+            unlinked: Default::default(),
             unasked: Default::default(),
             held_retold: false,
             served: BTreeMap::new(),
@@ -4182,6 +4185,19 @@ impl Sim {
     /// (Q10) How far behind this machine runs this domain, as of the latest tick.
     pub(crate) fn behind(&self) -> Behind {
         Behind { shown_s: self.shown_behind_s, slow: self.noted_slow, cant_catch_up: self.cant_catch_up }
+    }
+
+    /// Who here may lose touch with the others if this member leaves now ([`crate::unlinked`]); the log says each change.
+    pub(crate) fn unlinked(&mut self) -> Vec<MemberKey> {
+        let reporters = self.holds.reporters();
+        // Mostly nobody reports anything, and then nothing more is read.
+        let present = if reporters.is_empty() { Vec::new() } else { self.agree.present() };
+        let who = crate::unlinked::who(&reporters, &present, self.local_member());
+        if who != self.unlinked {
+            crate::out!("{}", crate::unlinked::news(&who));
+            self.unlinked.clone_from(&who);
+        }
+        who
     }
 
     /// (Q10) Takes the manager's note on the domains connected in the background, while present: shown last on the
@@ -6680,6 +6696,8 @@ struct Shared {
     catching_up: AtomicBool,
     /// (Q10) How far behind, as of the latest tick.
     behind: std::sync::Mutex<Behind>,
+    /// Who may lose touch with the others if this member leaves now, as of the latest tick.
+    unlinked: std::sync::Mutex<Vec<MemberKey>>,
     /// (The slow member's jump) The player pressed "catch up": taken at the loop's next pass.
     catch_up: AtomicBool,
 }
@@ -6719,6 +6737,11 @@ impl SimThread {
     /// (Q10) How far behind it runs its domain, as of its latest tick.
     pub fn behind(&self) -> Behind {
         *self.shared.behind.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Who may lose touch with the others if this member leaves its domain now, as of its latest tick.
+    pub fn unlinked(&self) -> Vec<MemberKey> {
+        self.shared.unlinked.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// (The slow member's jump) The player pressed "catch up" ([`Sim::catch_up_now`]), at the loop's next pass.
@@ -6883,6 +6906,7 @@ fn run(mut sim: Sim, host: &HostClock, stop: &AtomicBool, shared: &Shared) -> Si
         shared.importing.store(sim.importing(), Ordering::Release);
         shared.catching_up.store(sim.catching_up, Ordering::Release);
         *shared.behind.lock().unwrap_or_else(|e| e.into_inner()) = sim.behind();
+        *shared.unlinked.lock().unwrap_or_else(|e| e.into_inner()) = sim.unlinked();
         if let Some(gap) = crate::responding::stuck_for(wait_ended, Instant::now()) {
             sim.notices.push(crate::responding::was_stuck(gap.as_secs_f64()));
         }
@@ -21317,6 +21341,42 @@ pub(crate) mod tests {
         let not_responding = format!("{player} isn't responding.");
         assert_eq!(said.iter().filter(|n| **n == not_responding).count(), 1, "once: {said:?}");
         assert!(!said.contains(&crate::leave::dropped(c)), "C is heard by relay: {said:?}");
+    }
+
+    /// C reports that its world lacks a part of a chain: A is asked before it leaves until C reports that it is there. B,
+    /// who has no such report, isn't, and neither is C about itself.
+    #[test]
+    fn who_reports_a_part_missing_is_named_until_it_is_there() {
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let hub = Hub::default();
+        let mut trio = agreeing(3, &clock, &hub, |_| {});
+        let c = trio[2].2;
+        let row = |state| pe_diverge::MergeRow {
+            author: c,
+            chain: pe_seams::ChainId(pe_seams::Hash([7; 32])),
+            first: 1,
+            last: 9,
+            have: 1,
+            state,
+            to_come: 8,
+            left: 0,
+            restarts: 0,
+            members: Vec::new(),
+        };
+        fn named<A, B, C>(trio: &mut [(Sim, A, B, C)]) -> [Vec<MemberKey>; 3] {
+            [0, 1, 2].map(|i| trio[i].0.unlinked())
+        }
+        assert_eq!(named(&mut trio), [vec![], vec![], vec![]], "nobody reports anything");
+        for state in [pe_diverge::MergeState::Receiving, pe_diverge::MergeState::Rerunning] {
+            for i in [0, 2] {
+                trio[i].0.holds.report(c, vec![row(state)], HostTime(1));
+            }
+            assert_eq!(named(&mut trio), [vec![c], vec![], vec![]], "{state:?}");
+        }
+        for i in [0, 2] {
+            trio[i].0.holds.report(c, vec![row(pe_diverge::MergeState::Done { at: Frame(60) })], HostTime(2));
+        }
+        assert_eq!(named(&mut trio), [vec![], vec![], vec![]], "it is there");
     }
 
     /// The same ticket (@neon-reviewer's Low 1 on db48b58d8): C is said to have dropped, then comes back only to
