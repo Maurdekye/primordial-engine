@@ -200,6 +200,24 @@ mod tests {
         assert_eq!(mode(after), mode(default), "left in the default mode");
     }
 
+    /// A world built on a thread in another mode, as one from a transfer may be outside any frame, holds what one built in
+    /// the default mode holds, tells once that the mode was reset, and leaves the thread in the default mode.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn a_world_built_in_another_floating_point_mode_is_the_default_mode_s() {
+        let mut reference = self_test_scene().unwrap();
+        assert!(!reference.take_mode_reset(), "the test thread starts in the default mode");
+        let default = control();
+        set_control(NOT_DEFAULT);
+        let got = self_test_scene();
+        let after = control();
+        set_control(default);
+        let mut got = got.unwrap();
+        assert_eq!(mode(after), mode(default), "left in the default mode");
+        assert_eq!(got.check_hash().unwrap(), reference.check_hash().unwrap());
+        assert_eq!([got.take_mode_reset(), got.take_mode_reset()], [true, false], "told once");
+    }
+
     /// The mode does matter on this scene [V on x86-64, the probe on abe1c3fd]: run in it without the reset, the scene
     /// gives another digest, which a `Failed` verdict would read.
     #[cfg(target_arch = "x86_64")]

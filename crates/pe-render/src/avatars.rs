@@ -49,11 +49,6 @@ pub fn hand_marker(member: &MemberKey) -> (pe_seams::Shape, pe_seams::Appearance
     (pe_seams::Shape::Sphere { radius: HAND_MARKER_RADIUS }, look)
 }
 
-/// The own fox (in a headset) draws nothing nearer than this to the eye, metres, but its forearms and hands: the
-/// camera is in its head, and looking down puts the eye in its collar (12-21 point 1c) [I, tuning]. A hand brought to
-/// the eyes stays whole. Shadows keep all of it.
-pub const OWN_NEAR_CLIP: f32 = 0.25;
-
 /// The palette for a member: a deterministic choice from their key, until a chooser exists (the same on every
 /// machine, so everyone sees a player in the same colours).
 pub fn palette_of(member: &MemberKey, palettes: u32) -> u32 {
@@ -303,7 +298,6 @@ impl Avatars {
                 velocity,
                 head: Some(placed(feet.pos, &posed_head)),
                 hands,
-                hide_head: h.own,
                 // The own paw from the local hands; another player's by their recorded finger bends (S5's
                 // `ViewObject::fingers`), or else by the grip their hand entries carry (`ViewObject::grip`): a curl
                 // from open to fist, the same for every finger.
@@ -324,7 +318,7 @@ impl Avatars {
                 origin: feet.pos,
                 pose,
                 palette: palette_of(&h.member, fox.palettes.len() as u32),
-                near_clip: if h.own { OWN_NEAR_CLIP } else { 0.0 },
+                own: h.own,
             });
             self.seen.push(h.member);
             replaced.push(h.member);

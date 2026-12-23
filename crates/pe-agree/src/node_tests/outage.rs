@@ -461,3 +461,63 @@ fn an_idle_member_that_keeps_stepping_stays_heard_and_a_silent_one_is_reported()
         assert!(frames > bound, "member {i}: silent member 2 heard {frames} frames ago (bound {bound})");
     }
 }
+
+/// Member 2 is back after thirty seconds without a link, and every message to it takes a second. What it missed of the others
+/// comes in long answers, so an ask isn't made again before one can be here. Red with the first repeat after half a
+/// second, as in play: twice as many asks, each answered with the same entries again.
+#[test]
+fn what_was_missed_is_not_asked_for_again_before_an_answer_can_come() {
+    let mut s = Sim::new(3, 696);
+    s.per_frame = vec![Some((2, 0)); 3];
+    s.partition = Some((2, 5_000, 35_000));
+    s.slow_links = vec![(0, 2, 1_000, 0), (1, 2, 1_000, 0)];
+    s.count_ranges = Some(s.builders[0].chain());
+    s.run(35_000);
+    let (before, made) = (s.range_asks[2], s.submitted[0].len() as u64);
+    let key = pe_log::ChainKey { author: s.keys.key(0), chain: s.builders[0].chain() };
+    // The last five seconds are asked for as in play.
+    let most = made - 700;
+    while s.nodes[2].linked_seq(&key) < most && s.now < 80_000 * MS {
+        s.run(s.now / MS + 100);
+    }
+    let (asks, linked) = (s.range_asks[2] - before, s.nodes[2].linked_seq(&key));
+    eprintln!("asks for member 0's chain: {asks}; linked {linked} of {made} after {} ms", s.now / MS - 35_000);
+    assert!(linked >= most, "member 2 has caught up: {linked} of {made}");
+    // 24 at seed 696, and 50 with the first repeat after half a second.
+    assert!(asks <= 36, "{asks} asks for the 2,900 entries it missed first");
+}
+
+/// Member 1 hears nobody for half a second. That is silence enough to count as an outage, yet what it missed is one short
+/// answer. Its first ask for that is lost, and it asks again after half a second. Red if any gap from before an outage's end
+/// waits 2 s.
+#[test]
+fn what_a_short_hiccup_lost_is_asked_for_again_after_half_a_second() {
+    let mut s = Sim::new(3, 698);
+    s.per_frame = vec![Some((2, 0)); 3];
+    s.partition = Some((1, 3_000, 3_500));
+    s.links_down = vec![(1, 0, 3_500, 3_800), (1, 2, 3_500, 3_800)];
+    let key = pe_log::ChainKey { author: s.keys.key(0), chain: s.builders[0].chain() };
+    s.run(3_800);
+    let lost = s.submitted_at[0].iter().filter(|at| at.0 < 3_250 * 60 / 1_000).count() as u64;
+    assert!(s.nodes[1].linked_seq(&key) < lost, "the row needs the gap still open");
+    s.run(4_700);
+    assert!(s.nodes[1].linked_seq(&key) > lost, "the gap is closed: {} of {lost}", s.nodes[1].linked_seq(&key));
+}
+
+/// Nobody was absent: member 1 lost a tenth of a second of member 0's entries, and its first ask for them is lost too. It
+/// asks again after half a second, as ever. Red with the longer wait for every gap.
+#[test]
+fn a_gap_in_play_is_asked_for_again_after_half_a_second() {
+    let mut s = Sim::new(3, 697);
+    s.per_frame = vec![Some((2, 0)); 3];
+    s.lose_own = Some((0, Some(1), 3_000, 3_100));
+    // Its asks go to member 0 first. Shorter than an outage.
+    s.link_down = Some((1, 0, 3_150, 3_400));
+    s.links_down = vec![(1, 2, 3_150, 3_400)];
+    let key = pe_log::ChainKey { author: s.keys.key(0), chain: s.builders[0].chain() };
+    s.run(3_400);
+    let lost = s.submitted_at[0].iter().filter(|at| at.0 < 3_050 * 60 / 1_000).count() as u64;
+    assert!(s.nodes[1].linked_seq(&key) < lost, "the row needs the gap still open");
+    s.run(4_300);
+    assert!(s.nodes[1].linked_seq(&key) > lost, "the gap is closed: {} of {lost}", s.nodes[1].linked_seq(&key));
+}

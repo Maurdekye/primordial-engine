@@ -1570,6 +1570,112 @@ mod lamp {
         });
     }
 
+    /// What a link remembers follows the live line onto a state that a background re-run brought in: a bar that the late
+    /// edit pointed at another object shows that one's health when it changes after the swap, as on a replica that had
+    /// the edit in time. The rolling check compares throughout and finds nothing. Red: a look that keeps its memory
+    /// unchanged at a jump of the line.
+    #[test]
+    fn what_a_link_remembers_follows_a_background_re_run_that_is_swapped_in() {
+        big_stack(|| {
+            const HEALTH: [u128; 2] = [80, 81];
+            const BARS: std::ops::Range<u128> = 90..102;
+            static W: OnceLock<Vec<u8>> = OnceLock::new();
+            let wasm = W.get_or_init(|| {
+                let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../pe-logic/tests/scripts/link");
+                let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("scripts");
+                pe_logic::build::build(&toolchain(), &dir, &pe_logic::build::engine_sdk(), &target, true)
+                    .unwrap_or_else(|e| panic!("{e}"))
+            });
+            let runner = || {
+                let mut r = LogicRunner::new(Settings::default(), RunSettings::default()).expect("a runner");
+                r.insert(wasm).expect("the link script loads");
+                Box::new(r)
+            };
+            let d = runner().inbox().describe(wasm, &v()).unwrap_or_else(|e| panic!("{e}"));
+            let id = |name: &str| d.components.iter().find(|c| c.name() == name).expect("a component").id();
+            let (bar, health) = (id("Bar"), id("Health"));
+            let set = |n: u128, component, bytes| Op::SetRow {
+                id: Target::Existing(oid(n)),
+                row: Row { component, instance: 0, bytes },
+            };
+            let hp = |n: u128, hp: f32| set(n, health, [hp, 0.0].iter().flat_map(|x| x.to_le_bytes()).collect());
+            let follow = |n: u128, target: u128| {
+                let words = [(target >> 64) as u64, target as u64, 0];
+                set(n, bar, words.iter().flat_map(|w| w.to_le_bytes()).collect())
+            };
+            let keys = keys();
+            let mut b = EntryBuilder::new(&keys, 0);
+            let mut w = floor_and_ball();
+            let mut components = vec![tag_desc(&v())];
+            components.extend(d.components.iter().cloned());
+            let commit = tx(vec![
+                Op::Register { components, modes: vec![] },
+                Op::commit_script(AssetTarget::New(0), None, source(), Hash([1; 32]), Hash([2; 32]), d.module, 0),
+            ]);
+            applied(&w.apply_edit(Frame(0), &b.next(Class::Edit, Frame(0), Bytes::from(commit.encode()))).0);
+            assert_eq!(w.end_frame(Frame(0)).activated.len(), 1, "active from frame 1 (6.2a)");
+            let mut ops = Vec::new();
+            for n in HEALTH.into_iter().chain(BARS) {
+                w.create(oid(n), None, MemberKey([1; 32]), GENESIS).expect("an object");
+                ops.push(set(n, tag_desc(&v()).id(), vec![]));
+                ops.push(if HEALTH.contains(&n) { hp(n, n as f32) } else { follow(n, HEALTH[0]) });
+            }
+            applied(&w.apply_edit(Frame(0), &edit(&mut b, 0, ops)).0);
+            let shows = |r: &ReplicaImpl<PeWorld>, n: u128| {
+                let row = r.world().world().store().get_raw(bar, oid(n)).expect("a bar");
+                f32::from_le_bytes(row[16..20].try_into().expect("four bytes"))
+            };
+
+            // One bar follows the other object from the late edit on, and one is gone.
+            let (moved, gone) = (BARS.start + 5, BARS.start + 7);
+            let late = edit(&mut b, 30, vec![follow(moved, HEALTH[1]), Op::Delete { id: Target::Existing(oid(gone)) }]);
+            let mut s = Source { horizon: Some(Frame(0)), ..Source::default() };
+            let mut r = replica_of(w.clone()).with_runner(runner()).with_threaded_reruns(None).with_swaps(15);
+            r.set_on_loop_cap(0);
+            for f in (K..=48).step_by(K as usize) {
+                r.advance(Frame(f), &mut s);
+            }
+            r.set_on_loop_cap(u64::MAX);
+            assert_eq!((shows(&r, moved), shows(&r, gone)), (80.0, 80.0));
+            s.add(late.clone());
+            let mut present = 48;
+            for _ in 0..5_000 {
+                if r.reruns().swaps > 0 || r.reruns().failed > 0 {
+                    break;
+                }
+                present = (present + 1).min(600);
+                r.advance(Frame(present), &mut s);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let counts = r.reruns();
+            assert_eq!((counts.started, counts.failed, counts.swaps), (1, 0, 1), "{counts:?}");
+            assert_eq!(counts.handed_checked, u64::from(cfg!(debug_assertions)), "the handed state was compared");
+            assert_eq!(shows(&r, moved), 81.0, "the late edit is in");
+
+            // Both change after the swap: the bar that moved follows the one, all others the other.
+            let after = edit(&mut b, present + 2, vec![hp(HEALTH[0], 3.0), hp(HEALTH[1], 5.0)]);
+            s.add(after.clone());
+            present += K + 2;
+            r.advance(Frame(present), &mut s);
+            for n in BARS.filter(|&n| n != gone) {
+                assert_eq!(shows(&r, n), if n == moved { 5.0 } else { 3.0 }, "bar {n}");
+            }
+            let mut all = Source::default();
+            all.add(late);
+            all.add(after);
+            let mut knew = replica_of(w).with_runner(runner());
+            knew.advance(Frame(present), &mut all);
+            let next = present / K * K;
+            assert!(r.grid_root(Frame(next)).is_some());
+            assert_eq!(r.grid_root(Frame(next)), knew.grid_root(Frame(next)));
+            for r in [&mut r, &mut knew] {
+                let looks = r.script_counts().looks;
+                assert!(looks.compared > 0);
+                assert_eq!((looks.missed, looks.near_missed, r.faults()), (0, 0, 0));
+            }
+        });
+    }
+
     /// pe-logic's runner passes the check every runner passes, on the lamp.
     #[test]
     fn the_logic_runner_conforms_on_the_lamp() {
