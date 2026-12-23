@@ -7,9 +7,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use pe_replica::mock::MockClock;
-use pe_replica::{PeWorld, ReplicaConfig, ReplicaImpl};
+use pe_replica::{PeWorld, ReplicaConfig, ReplicaImpl, WorldModel};
 use pe_seams::{
-    DomainId, EntrySource, Frame, HostTime, MemberKey, ObjectId, Offset, Pos, Replica, SignedEntry, SimRate,
+    DomainId, EntrySource, Frame, Hash, HostTime, MemberKey, ObjectId, Offset, Pos, Replica, SignedEntry, SimRate,
 };
 use pe_sim::Transform;
 use pe_world::components::{Body, Shape, body_kind, shape_kind};
@@ -57,8 +57,8 @@ impl EntrySource for Quiet {
     }
 }
 
-/// What this thread asks for in each tick of a world of `resting` boxes that all lie still, over two signed values.
-fn asked_by_tick(resting: usize) -> Vec<usize> {
+/// `resting` boxes that lie apart on a floor.
+fn boxes(resting: usize) -> World {
     let mut w = World::new(1, BlobStore::default());
     let mut put = |n: usize, at: [f64; 3], kind: u32, half: [f32; 3]| {
         let id = ObjectId::from_u128(n as u128 + 1);
@@ -74,6 +74,12 @@ fn asked_by_tick(resting: usize) -> Vec<usize> {
         let (x, z) = ((n % 150) as f64, (n / 150) as f64);
         put(n + 1, [x * 0.5 - 37.0, 0.1, z * 0.5 - 37.0], body_kind::DYNAMIC, [0.1; 3]);
     }
+    w
+}
+
+/// What this thread asks for in each tick of a world of `resting` boxes that all lie still, over two signed values.
+fn asked_by_tick(resting: usize) -> Vec<usize> {
+    let w = boxes(resting);
     let clock = MockClock { rate: SimRate::DEFAULT, start: HostTime(1_234_567_891) };
     let mut config = ReplicaConfig::new(SimRate::DEFAULT, Duration::from_millis(133), Arc::new(clock));
     (config.cut_every, config.sig_every, config.on_loop_cap) = (6, 120, 60);
@@ -109,4 +115,19 @@ fn a_tick_at_rest_asks_for_no_more_in_a_larger_world() {
     let (at, most) = more.enumerate().max_by_key(|&(_, more)| more).expect("ticks");
     println!("tick {at}: {} bytes beside 200 boxes, {} beside 1,600", few[at], many[at]);
     assert!(most < 20_000, "tick {at}: {} bytes beside 200 boxes, {} beside 1,600", few[at], many[at]);
+}
+
+/// The list of the leaves a write of the physics refreshed names every object after a whole write. Letting it go copies
+/// nothing while a clone of the world holds it too. Red with the list handed out as one of the taker's own.
+#[test]
+fn a_shared_list_of_leaves_is_let_go_without_a_copy() {
+    let mut world = PeWorld::new(boxes(1_600), DomainId(0));
+    world.write_physics(&[], Hash([0; 32]));
+    let other = world.clone();
+    let before = ASKED.get();
+    let leaves = world.take_cut_leaves().expect("written");
+    let asked = ASKED.get() - before;
+    assert!(leaves.len() >= 1_600, "{} leaves", leaves.len());
+    drop((leaves, other));
+    assert!(asked < 1_000, "{asked} bytes asked for");
 }

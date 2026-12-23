@@ -9865,7 +9865,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let t_write = at();
         self.world.write_physics(&rows, global);
         if self.root_log.is_some() {
-            let (groups, leaves) = (self.cut_groups.take(), self.world.take_cut_leaves());
+            let (groups, leaves) = (self.cut_groups.take(), self.world.take_cut_leaves().map(Arc::unwrap_or_clone));
             self.last_cut = groups.zip(leaves);
         }
         let t_hash = at();

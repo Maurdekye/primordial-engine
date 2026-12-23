@@ -75,9 +75,9 @@ use pe_world::{Footprint, FrameEnd, RekeyReport, VoidKind, World, input_phase, p
 use crate::blobs::{BlobShapes, Built, Read};
 use crate::logic::{ScriptRow, ScriptRunner, StageWorld};
 use crate::world::{
-    BodyKind, BodyRow, BodyStateRow, Change, ClaimRow, Effects, HAND_RADIUS, HandRow, LogicFx, OwnedTree, Phase,
-    PhysicalMark, PhysicsSettings, Place, PlayerRow, PushFx, SavedBodies, ShapePart, ShapeReason, ShapeRow, ThrowFx,
-    Unbuildable, ViewChanged, ViewMark, WorldModel,
+    BodyKind, BodyRow, BodyStateRow, Change, ClaimRow, CutLeaves, Effects, HAND_RADIUS, HandRow, LogicFx, OwnedTree,
+    Phase, PhysicalMark, PhysicsSettings, Place, PlayerRow, PushFx, SavedBodies, ShapePart, ShapeReason, ShapeRow,
+    ThrowFx, Unbuildable, ViewChanged, ViewMark, WorldModel,
 };
 
 const IDENTITY_ROTATION: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
@@ -85,9 +85,6 @@ const IDENTITY_ROTATION: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 /// How many objects and tombstones [`WorldModel::check_kept`] looks at in a frame: once round 10,000 objects in 42 s at 60
 /// frames a second.
 const KEPT_A_FRAME: usize = 4;
-
-/// The leaves a write of the physics refreshed: each object's hash, `None` for one gone.
-type CutLeaves = Vec<(ObjectId, Option<Hash>)>;
 
 /// pe-world's world, for one domain.
 #[derive(Clone, Debug)]
@@ -1264,8 +1261,8 @@ impl WorldModel for PeWorld {
         self.world.motion_at()
     }
 
-    fn take_cut_leaves(&mut self) -> Option<Vec<(ObjectId, Option<Hash>)>> {
-        self.cut_leaves.take().map(Arc::unwrap_or_clone)
+    fn take_cut_leaves(&mut self) -> Option<Arc<CutLeaves>> {
+        self.cut_leaves.take()
     }
 
     fn root_with(&self, leaves: &[(ObjectId, Option<Hash>)], rows: &[crate::world::TableRowRec]) -> Option<Hash> {
