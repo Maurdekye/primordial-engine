@@ -1154,6 +1154,17 @@ with @fable-reviewer's refinements, and):
      responding again, after 12 s." when it ends. A member whose link drops or closes gets the link's lines above
      instead.
    - pe-api's session gives the seconds as `not_responding_s` on the member (api.md 5.1).
+   - **Two who can't find each other again:** P was cut off while Q left and came back, and whoever let Q in has gone. P's
+     game knows Q's old one alone and turns the new one's dials down, and nobody is left who could tell it of Q's return.
+     After 45 s of that with no link to anybody, and every two minutes while it lasts, P's player reads "You and player
+     1a2b can't reach the same world any more. Leave this domain and join again through them. What you did alone since
+     your connection dropped will be lost, unless you save the objects first." (An object is saved from the world as it is
+     here, on this machine alone: "Save an object" above.) Q's reads "Player 3c4d can't reach your world any more. Stay here: they can
+     leave this domain and join again through you. If you leave instead, what was built here while they were away is
+     lost." With two players in Q's place, linked to each other, joining again doesn't help P, and P reads that instead.
+     Meanwhile the line above says no "your changes reach them when they're back". If Q came in for the first time while P
+     was cut off, P reads nothing, as Q is a stranger to P's game, and a stranger's dials mustn't tell anybody to leave;
+     Q reads their side.
    - **The silent side:** a machine whose simulation is stuck while its frames still draw shows "This game isn't
      responding (8 s)" on its frame counter's label (the stall watch's simulation beat, past 2 s). In the headset
      with the left wrist untracked, the label then shows ahead of the head, as in the window. When the
