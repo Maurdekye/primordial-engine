@@ -753,7 +753,8 @@ member's world, instead of fetching the history of everyone since and running it
     state, and asks for the chain as anyone does.
 - **The take.** Members that say `Done` are asked, those with every held chain first, in one round each 10 s. The bound is the settled frame with the
   held chains left out, and members silent for 3 s with them, less 1 s for the joiner's own last actions to reach the donor, taken down to the cut
-  grid. (An ask keeps its bounds, and a donor answers "not yet" while no grid frame lies between them: with a bound off the grid the joiner
+  grid. It moves up with the settled frame before each ask, and the lower bound stays: a donor that says "not yet" while it merges
+  on may be through only once it keeps no state as old as the first ask's bound, and then nobody has one. (An ask out keeps its bounds, and a donor answers "not yet" while no grid frame lies between them: with a bound off the grid the joiner
   asked for a span of a few frames for 30 s a donor.) A member that says `Done { at }`
   is asked once the bound has reached `at`, and for a world from there up: its older states are the line its re-run replaced. The image's signed heads decide,
   never the report: it needs at least one held chain to its end, and everything else the joiner holds below its frame. The

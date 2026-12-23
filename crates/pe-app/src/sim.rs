@@ -2765,9 +2765,12 @@ impl Sim {
         let mut aborted = false;
         if let Some(j) = &mut run.joiner {
             j.set_merging(self.holds.reporters());
-            if self.history_check.as_ref().is_some_and(|c| c.take.is_some() && c.take_for == TakeFor::Desync)
-                && let Some(bound) = self.take_bound(None)
-            {
+            let bound = match self.history_check.as_ref().filter(|c| c.take.is_some()).map(|c| c.take_for) {
+                Some(TakeFor::Desync) => self.take_bound(None),
+                Some(TakeFor::Merged) => self.merged_bound(None),
+                _ => None,
+            };
+            if let Some(bound) = bound {
                 j.ask_up_to(bound);
             }
             let verifier = self.image_verifier.clone();
@@ -3611,6 +3614,8 @@ impl Sim {
         };
         // Whoever knows that its world lacks something has no other way back, so it doesn't pass a busy member over.
         let (j, acts) = crate::image::Joiner::take(line, rate, holders, lowest, grid, bound, only_way, p);
+        // The members asked for a merged world may still be merging for longer than they keep a state that old.
+        let j = if take_for == TakeFor::Merged { j.following() } else { j };
         let donor = j.asked().unwrap_or(from[0]);
         self.image_join =
             Some(ImageJoin { inviter: None, admit: None, started: now, step_at: now, joiner: Some(j), jump: None });
