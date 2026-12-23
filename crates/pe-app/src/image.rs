@@ -26,7 +26,8 @@
 //!   ([`JoinerAct`]), and [`serve`] is the donor's half.
 //! - **What to ask for:** `at_or_below` is the donor's own signed next-stamp frame (its head announcement, piece B)
 //!   less [`BASE_BACK`], never the joiner's clock. A donor that announced nothing is asked at the joiner's present less
-//!   the same, as a last resort.
+//!   the same, as a last resort. One that has been saying "not yet" for [`ASKED_FOR`] may have started its world over
+//!   since, and then has no state from before: from there on it is asked for its newest, [`NEWEST_BACK`] back.
 //! - **The checks** bind the image to its donor: the signature is the donor's, for exactly this frame and root, over
 //!   the digest of exactly these heads (pe-agree's `sigs::offered`, @fable-reviewer's check), and every head's chain
 //!   id derives from its line, author and nonce, so the heads' authors are the chains' real authors (@fable-reviewer,
@@ -46,6 +47,10 @@ use pe_seams::{ChainHead, ChainId, Frame, Hash, ImportError, LineId, MemberKey, 
 /// How far back of the donor's present the joiner's base is (design note 6.1): far enough that the donor has kept
 /// the state and signs it as settled, near enough that the re-run to the present is short.
 pub const BASE_BACK: Duration = Duration::from_secs(10);
+
+/// How far back of its present a joiner asks a donor that has been saying "not yet" for [`ASKED_FOR`]
+/// ([`Joiner::at_or_below`]).
+pub const NEWEST_BACK: Duration = Duration::from_secs(1);
 
 /// How long an ask may go unanswered before the next donor is asked [I]: pe-diverge puts no limit on an ask, and a
 /// donor that went silent or offered above the frame asked sends nothing more (@fable-reviewer).
@@ -110,6 +115,42 @@ pub fn lacking_answer(why: pe_seams::Lacking, flight: InFlight) -> Option<Durati
         pe_seams::Lacking::ModuleGone => flight.fetch,
     };
     brings.then_some(FETCH_WAIT)
+}
+
+/// Nobody else here may be able to give what a donor's world lacks ([`left_alone`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Alone {
+    /// Somebody here was heard a moment ago.
+    No,
+    /// Nobody was, and it isn't sure yet that nobody will be: whoever asks is told to ask again.
+    Maybe,
+    /// Nobody is left who could.
+    Yes,
+}
+
+/// A player not heard for this long may be gone, crashed perhaps ([`Alone::Maybe`]).
+pub const QUIET_AFTER: Duration = Duration::from_secs(5);
+/// Not heard for this long, they count as gone here.
+pub const GONE_AFTER: Duration = Duration::from_secs(30);
+/// Nor before somebody has been asking for this long: a machine back from a dropout of its own has heard nobody either, and
+/// the first to ask may link to it before the others do.
+pub const ASKED_FOR: Duration = Duration::from_secs(10);
+/// How far apart two asks may be to count as one: whoever joins asks every player who counts as a member, the crashed ones too,
+/// and waits [`ASK_LIMIT`] for each before it asks here again. Well below [`GONE_AFTER`]: a machine that was itself cut off
+/// between two asks hasn't heard the others for that long either, and mustn't take them for gone (@world-chunks).
+pub const ASKS_APART: Duration = Duration::from_secs(20);
+
+/// Whether anybody else could still give what this machine's world lacks. `unheard`: how long each other present player hasn't
+/// been heard (`None`: never), those who are only joining aside. `asked`: how long somebody has been asking for this
+/// machine's world.
+pub fn left_alone(unheard: impl IntoIterator<Item = Option<Duration>>, asked: Duration) -> Alone {
+    let least = unheard.into_iter().map(|d| d.unwrap_or(Duration::MAX)).min();
+    match least {
+        None => Alone::Yes,
+        Some(d) if d < QUIET_AFTER => Alone::No,
+        Some(d) if d < GONE_AFTER || asked < ASKED_FOR => Alone::Maybe,
+        Some(_) => Alone::Yes,
+    }
 }
 
 /// Why an offer isn't taken ([`check_offer`]).
@@ -238,6 +279,8 @@ pub struct Joiner {
     not_yet: BTreeMap<MemberKey, Frame>,
     /// About when each donor lost partway first went silent ([`Joiner::lost`]).
     lost: BTreeMap<MemberKey, Frame>,
+    /// The donors that have said `NotYet`; `not_yet` also has those that were only silent.
+    said_not_yet: BTreeSet<MemberKey>,
     /// Donors deferred by a long `NotYet` ([`Joiner::not_yet`]), each with the frame it is due to be asked again (its
     /// estimate clamped to [`NOT_YET_WAIT`]): still askable, never given up on.
     deferred: Vec<(MemberKey, Frame)>,
@@ -246,6 +289,8 @@ pub struct Joiner {
     /// donor given up is declined (`JoinerAct::Refuse`), so its offer never sits in pe-diverge's hand.
     standing: BTreeSet<MemberKey>,
     asked: Option<MemberKey>,
+    /// The joiner's present as it began, when the donors' next-stamp frames (`next`) were read.
+    began: Frame,
     /// When the ask out now went (the joiner's present then), for [`ASK_LIMIT`].
     asked_at: Frame,
     /// Each donor's `Busy` answers so far, and the frame of its first `NotPresent`.
@@ -317,9 +362,11 @@ impl Joiner {
             floor,
             not_yet: BTreeMap::new(),
             lost: BTreeMap::new(),
+            said_not_yet: BTreeSet::new(),
             deferred: Vec::new(),
             standing: BTreeSet::new(),
             asked: None,
+            began: present,
             asked_at: present,
             busy: BTreeMap::new(),
             not_present: BTreeMap::new(),
@@ -407,9 +454,11 @@ impl Joiner {
         if let Some(at) = self.fixed {
             return at;
         }
-        let back = BASE_BACK.as_secs().saturating_mul(self.rate_hz);
-        let from = self.next.get(&donor).copied().unwrap_or(present);
-        let bound = from.0.saturating_sub(back);
+        let long = |first: &Frame| present.0 >= first.0.saturating_add(self.frames(ASKED_FOR));
+        let long = self.said_not_yet.contains(&donor) && self.not_yet.get(&donor).is_some_and(long);
+        let (waited, back) = if long { (present.0.saturating_sub(self.began.0), NEWEST_BACK) } else { (0, BASE_BACK) };
+        let from = self.next.get(&donor).map_or(present.0, |next| next.0.saturating_add(waited));
+        let bound = from.saturating_sub(self.frames(back));
         match self.floor {
             // At least the first grid frame `ABOVE_ADMIT` past the `Admit`: the window then holds a grid frame.
             // The stamp is a remote member's word (`JoinAdmitted`): near `u64::MAX` the round-up would overflow, and
@@ -583,6 +632,7 @@ impl Joiner {
 
     /// `donor` said `NotYet`, however late: for a patient take its `T_join` starts again, until [`TAKE_PATIENCE`] is over.
     fn at_work(&mut self, donor: MemberKey, present: Frame) {
+        self.said_not_yet.insert(donor);
         if self.patient_until.is_some_and(|until| present < until) {
             self.not_yet.insert(donor, present);
         }
@@ -1066,9 +1116,9 @@ mod tests {
             at += wait;
             assert_eq!(j.tick(Frame(at)), ask(a.key(), 2_460));
         }
-        // Past T_join (30 s, 1_800 frames) from A's first NotYet: B.
+        // Past T_join (30 s, 1_800 frames) from A's first NotYet: B. A's bound has moved up by then.
         assert_eq!(j.on_event(&not_yet(1), &v, Frame(2_500 + 1_799)), vec![], "inside T_join");
-        assert_eq!(j.tick(Frame(2_500 + 1_805)), ask(a.key(), 2_460));
+        assert!(matches!(j.tick(Frame(2_500 + 1_805))[..], [JoinerAct::Ask { from, .. }] if from == a.key()));
         assert_eq!(
             j.on_event(&not_yet(1), &v, Frame(2_500 + 1_805)),
             ask(b.key(), 3_705),
@@ -1082,6 +1132,11 @@ mod tests {
 
     /// Successive swaps can keep a donor's join window unavailable. Short retry estimates must
     /// share one budget so the backup can still serve the join.
+    ///
+    /// For the first ten seconds the donor is asked for the same state again and again. After that it may have started its
+    /// world over, with no state from before, so it is asked for its newest, and still at or above the `Admit`. (Seen in the
+    /// whole game: a donor that had let go could never serve whoever it had done so for.) Red with the bound left where it
+    /// was, and with it still ten seconds back: a donor that started over late then has nothing before `T_join` is over.
     #[test]
     fn repeated_swap_waits_reach_the_backup_at_the_join_budget() {
         let (a, b) = (id(1), id(2));
@@ -1091,16 +1146,24 @@ mod tests {
         let ask = |from| vec![JoinerAct::Ask { from, at_or_below: Frame(1_200), at_least: Some(admit) }];
         let wait = ImageEvent::Refused { donor: a.key(), why: ImageRefusal::NotYet { retry_after_us: 1_000_000 } };
         let mut at = start;
-        for _ in 0..crate::join::T_JOIN.as_secs() {
-            assert_eq!(acts, ask(a.key()));
+        let newer = |f: u64| vec![JoinerAct::Ask { from: a.key(), at_or_below: Frame(f), at_least: Some(admit) }];
+        for n in 0..crate::join::T_JOIN.as_secs() {
+            assert_eq!(acts, if n < 10 { ask(a.key()) } else { newer(1_300 - 60 + n * 60) }, "after {n} s");
             assert!(j.on_event(&wait, &StrictVerifier, at).is_empty());
             at.0 += 60;
             acts = j.tick(at);
         }
-        assert_eq!(acts, ask(a.key()));
+        assert_eq!(acts, newer(1_300 - 60 + 1_800));
         assert_eq!(j.on_event(&wait, &StrictVerifier, at), ask(b.key()));
         let backup = ImageEvent::Offered { donor: b.key(), at: offer(&b, vec![head(b.key(), 2, 4)]) };
         assert_eq!(j.on_event(&backup, &StrictVerifier, at), vec![JoinerAct::Accept { donor: b.key() }]);
+        // One that is only silent has started nothing over as far as anybody knows: it is asked for the same state again.
+        let alone = vec![(a.key(), Some(start))];
+        let (mut j, acts) = Joiner::start_above(line(), 60, alone, admit, 6, start, BTreeSet::new());
+        assert_eq!(acts, ask(a.key()));
+        for n in 1..6 {
+            assert_eq!(j.tick(Frame(start.0 + n * 300)), ask(a.key()), "silent for {} s", n * 5);
+        }
     }
 
     /// (The session-row flake) A donor that says it is more than ASK_LIMIT from the `Admit` is deferred and the next
@@ -1341,6 +1404,30 @@ mod tests {
         }
         // Past the ask limit, so the joiner defers this donor while another is left (`Joiner::not_yet`).
         assert!(FETCH_WAIT > ASK_LIMIT);
+    }
+
+    /// A machine whose world lacks something goes on without it only once nobody else can still have it: each other player has
+    /// left, or hasn't been heard for half a minute while somebody has been asking for ten seconds. So one that was cut off
+    /// itself lets go of nothing: it hears the others again within those ten seconds, whoever asks first.
+    #[test]
+    fn a_donor_is_left_alone_only_after_everybody_else_has_been_silent_for_long() {
+        let s = Duration::from_secs;
+        let rows: [(&[Option<Duration>], u64, Alone); 9] = [
+            (&[], 0, Alone::Yes),
+            (&[Some(s(1))], 60, Alone::No),
+            (&[Some(s(12))], 60, Alone::Maybe),
+            (&[Some(s(29))], 60, Alone::Maybe),
+            (&[Some(s(31))], 60, Alone::Yes),
+            (&[Some(s(40))], 0, Alone::Maybe),
+            (&[None], 9, Alone::Maybe),
+            (&[None, Some(s(31))], 10, Alone::Yes),
+            (&[None, Some(s(300)), Some(s(2))], 60, Alone::No),
+        ];
+        for (unheard, asked, alone) in rows {
+            assert_eq!(left_alone(unheard.iter().copied(), s(asked)), alone, "{unheard:?}, asked for {asked} s");
+        }
+        // Whoever asks waits that long, from the donor's first `NotYet` ([`Joiner`]).
+        assert!(GONE_AFTER <= crate::join::T_JOIN && ASKED_FOR < crate::join::T_JOIN);
     }
 
     /// Not yet is not no (@fable-reviewer): `Busy` is waited out and the same donor asked again, [`BUSY_TRIES`]
