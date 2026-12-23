@@ -2775,8 +2775,13 @@ impl Node {
             return PathAt::Start;
         }
         if let Some((id, _)) = self.path_high.get(key).and_then(|m| m.get(&seq)) {
+            // The base's head is on the path by the base's word: the chain of someone who had left by then isn't predicted
+            // from there ([`Node::repredict`]), though a joiner whose welcome still named them can hold that entry.
+            let named =
+                |h: &pe_seams::ChainHead| (h.chain, h.author, h.seq, h.entry) == (key.chain, key.author, seq, *id);
             debug_assert!(
-                self.log.get(key, id).is_none_or(|e| self.on_linked_path(e)),
+                self.final_heads.heads.iter().any(named)
+                    || self.log.get(key, id).is_none_or(|e| self.on_linked_path(e)),
                 "path_high's slot at seq {seq} is off the predicted path"
             );
             return PathAt::Entry(*id);

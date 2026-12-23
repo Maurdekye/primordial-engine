@@ -423,6 +423,43 @@ fn a_joiner_asks_for_nothing_of_a_player_its_base_has_out() {
     assert!(h.0 + 60 > present.0, "member 3's h {h:?} at {present:?}, the kick at {at:?}");
 }
 
+/// (pe-app's row of a session that outlives the one who started it) Member 1 leaves while member 3 awaits its world, so member
+/// 3 holds the end of member 1's chain, and its base names that end but not member 1. Asked what lies there, as its replica
+/// does before it reads on from there, it answers with the entry the base names. Red with only a predicted chain's path
+/// trusted: a debug build stops there.
+#[test]
+fn the_end_of_a_chain_whose_player_left_before_the_base_is_what_the_base_names() {
+    let mut s = Sim::with_joiners(4, 3, 931);
+    s.per_frame[1] = Some((2, 0));
+    s.run(2_000);
+    let k1 = s.keys.key(1);
+    let mut cfg = s.base.clone();
+    cfg.members = (0..3).map(|i| s.keys.key(i)).collect();
+    cfg.members.sort();
+    let _ = admit(&mut s, 0, 3, 1);
+    s.per_frame[1] = None;
+    s.every_ms[1] = 0;
+    protocol(&mut s, 0, Remove { key: k1, reason: RemoveReason::Admin }.encode());
+    run_on(&mut s, 1_000);
+    s.nodes[3] = Node::awaiting_base(cfg, Box::new(s.keys.signer(3)), Box::new(s.keys.clone()), HostTime(s.now));
+    s.builders[3] = EntryBuilder::new(&s.keys, 3);
+    s.absent[3] = false;
+    let gone = pe_log::ChainKey { author: k1, chain: s.builders[1].chain() };
+    let end = *s.submitted[1].last().expect("member 1 played");
+    let entry = s.nodes[0].entry_by_id(&gone, &end).expect("member 0 holds it");
+    let seq = entry.entry.seq;
+    let bytes = crate::codec::encode(&crate::codec::Wire::Entries(vec![entry]));
+    s.nodes[3].receive(k1, Lane::Action, &bytes, HostTime(s.now)).expect("taken");
+    let table = Agreement::present_roles(&s.nodes[0]);
+    assert!(!table.iter().any(|(m, _)| *m == k1), "member 1 is out: {table:?}");
+    let j = Frame(s.clock.frame_at(HostTime(s.now)).unwrap().0 - 30);
+    let heads = heads_below(&s, &[0, 1, 2], j);
+    assert!(heads.iter().any(|h| (h.chain, h.seq, h.entry) == (gone.chain, seq, end)), "the base names its end");
+    s.nodes[3].rebase(crate::JoinBase { frame: j, table, heads });
+    assert!(s.nodes[3].holds_entry(&gone, &end), "held since before the base");
+    assert_eq!(EntrySource::path_id(&s.nodes[3], &gone.chain, &k1, seq), pe_seams::PathAt::Entry(end));
+}
+
 /// (@design-reviewer) As above, and then the new game fetches the history from before the kick, as it does when an entry comes
 /// late from there. Its base now names less of the old chain, and the rest had an effect: it asks for that like for anyone's,
 /// and serves what the others do. Red with a game let in by an `Admit` never asking for its old chains: it lacks its own old
