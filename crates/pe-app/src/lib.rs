@@ -109,6 +109,7 @@ pub mod stamp;
 pub mod standin;
 pub mod tower;
 pub mod trace;
+pub mod unlinked;
 pub mod vr;
 #[cfg(test)]
 mod witness;
