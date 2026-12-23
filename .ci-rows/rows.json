@@ -1,0 +1,122 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "e1a611a665bb194b3c27ebe34aa95d077cb6b965",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::a_player_who_left_and_came_back_is_no_cheater_to_one_who_was_cut_off_nor_to_a_joiner",
+    "--exact",
+    "--include-ignored",
+    "--test-threads=1"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "e1a611a665bb194b3c27ebe34aa95d077cb6b965",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--features",
+    "logic",
+    "--test",
+    "logic",
+    "--",
+    "lamp::what_a_link_remembers_follows_a_background_re_run_that_is_swapped_in"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "e1a611a665bb194b3c27ebe34aa95d077cb6b965",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--lib",
+    "--",
+    "replica::live_check::tests::a_recheck"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "e1a611a665bb194b3c27ebe34aa95d077cb6b965",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "-p",
+    "pe-physics",
+    "--test",
+    "shared_groups",
+    "awake_bodies"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 5",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "e1a611a665bb194b3c27ebe34aa95d077cb6b965",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-physics",
+    "--lib",
+    "a_world_built_in_another"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 6",
+   "kind": "pass",
+   "platform": "windows-x64",
+   "tree": "e1a611a665bb194b3c27ebe34aa95d077cb6b965",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "-p",
+    "pe-physics",
+    "--test",
+    "shared_groups",
+    "awake_bodies"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 7",
+   "kind": "pass",
+   "platform": "windows-x64",
+   "tree": "e1a611a665bb194b3c27ebe34aa95d077cb6b965",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-physics",
+    "--lib",
+    "a_world_built_in_another"
+   ],
+   "patch": null
+  }
+ ]
+}

@@ -365,6 +365,23 @@ fn a_member_who_missed_a_leave_accuses_nobody() {
     }
 }
 
+/// As above, and what the judge has of member 1's first game is on disk, to its last entry: so it is after a change of
+/// base where the chain links on from there. Red with only the entries in memory looked at: the new game's announcement
+/// counts, though the judge doesn't know yet that member 1 left.
+#[test]
+fn a_first_game_that_is_only_on_disk_counts_as_played() {
+    let mut b = behind(745, true, true);
+    let k1 = b.s.keys.key(1);
+    let of_0 = b.of_0.clone();
+    give_all(&mut b.s, of_0);
+    assert!(b.s.nodes[2].move_to_disk(&k1) > 10, "the judge has the beginning of the first game");
+    let heads = heads_of(&b.s, 1);
+    assert_eq!(heads.back, b.admitted);
+    give(&mut b.s, 1, Lane::Protocol, Wire::Heads(heads));
+    assert_ne!(goes_by(&b.s, 2).map(|h| h.back), Some(b.admitted), "the first game's end is missing here");
+    assert_eq!(b.proofs(), 0, "nobody lied");
+}
+
 /// Who is a member, as member `i` was told of `k` since this was last asked.
 fn told_of(s: &mut Sim, i: usize, k: MemberKey) -> Vec<AgreeEvent> {
     let mut events = std::mem::take(&mut s.events[i]);

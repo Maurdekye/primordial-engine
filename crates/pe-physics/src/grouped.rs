@@ -749,9 +749,11 @@ impl PhysicsWorld {
                     if refs.is_empty() {
                         refs.step = step;
                     }
-                    // One of them that was static at the reference is so no more, and its mark is taken with the rest.
+                    // One of them that was static at the reference is so no more, and its mark is taken with the rest. One
+                    // the reference has in a group was moving then: it isn't looked up, so more walls cost nothing more.
                     if let Some(statics) = &mut refs.statics {
-                        for id in made.iter().flat_map(|g| &g.members).filter(|&&m| written.has(m)) {
+                        let was_moving = |m: ObjectId| refs.groups.least_of(m).is_some();
+                        for id in made.iter().flat_map(|g| &g.members).filter(|&&m| written.has(m) && !was_moving(m)) {
                             statics.remove(id);
                         }
                     }
