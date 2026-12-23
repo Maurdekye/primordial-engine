@@ -25,7 +25,9 @@
 #     then the debug build is deleted (a hosted runner's disk holds only so much), and:
 #     physics       pe-physics's tests in release, when the diff touches crates/pe-physics or crates/box3d-fork
 #     box3d         box3d-rust's lib tests in release, likewise
-#   app, when the diff touches anything under crates/
+#   app, when the diff touches anything under crates/ (kit also for its feature list or the lock file)
+#     kit           cargo check of pe-app and its tests as the kits build it: in release, with the features of
+#                   scripts/friend-kit/features.txt. No other step compiles what is behind those features
 #     app           pe-app's tests in release with the ignored ones, less sim::tests and two of resolve_cost's harnesses
 #     app-split     every pe-app test runs once in app, sim, trial or timed: none is missed and none runs twice
 #   sim, likewise
@@ -289,6 +291,18 @@ app_split() {
   diff "$d/all" "$d/parts" | sed -n 's/^< /error: runs in none: /p; s/^> /error: runs twice, or is gone: /p'
   rm -rf "$d"; return 1
 }
+# The features are read here as the kits' builders read them. Linux needs ALSA's development files for the sound
+# (the workflow installs them); Valve's library is only loaded at run time.
+kit_check() {
+  local features
+  features=$(sed -e 's/#.*//' scripts/friend-kit/features.txt | xargs) && [ -n "$features" ] ||
+    { echo "error: kit: no features in scripts/friend-kit/features.txt"; return 2; }
+  echo "kit: pe-app with $features"
+  cargo check -p pe-app --all-targets --release --locked --features "${features// /,}"
+}
+if in_part app && touched crates scripts/friend-kit/features.txt Cargo.lock; then
+  step kit kit_check
+fi
 if in_part app && touched crates; then
   step app "${pe_app[@]}" "${app_args[@]}"
   step app-split app_split
