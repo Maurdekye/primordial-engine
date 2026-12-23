@@ -13274,7 +13274,9 @@ pub(crate) mod tests {
             let now = clock.host_time_of(Frame(f));
             hub.now.store(now.0, Ordering::SeqCst);
             a_sim.tick(now).expect("ticked");
-            pace_while_held([&a_sim]);
+            if works([&a_sim].into_iter().chain(&b_sim)) {
+                pace_while_open();
+            }
             if let Some(b_sim) = &mut b_sim {
                 let _ = b_sim.tick(now);
                 if joined.is_none() && !b_sim.joining() && b_sim.join_failed().is_none() {
@@ -13325,7 +13327,9 @@ pub(crate) mod tests {
             let frozen = froze.is_some_and(|at| f > at && freeze.is_none_or(|n| f <= at + n));
             if !frozen {
                 a_sim.tick(now).expect("ticked");
-                pace_while_held([&a_sim]);
+            }
+            if works([&a_sim].into_iter().chain(&b_sim)) {
+                pace_while_open();
             }
             if let Some(b_sim) = &mut b_sim {
                 let _ = b_sim.tick(now);
