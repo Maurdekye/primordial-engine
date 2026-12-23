@@ -12472,6 +12472,26 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         })
     }
 
+    fn world_has(&self) -> Option<Vec<pe_seams::agree::ChainRun>> {
+        let mut runs: Vec<_> = match self.vector.base() {
+            None => Vec::new(),
+            Some(r) if self.import_root == Some(r) => {
+                self.import_chain_heads.iter().map(|h| (h.chain, 1, h.seq)).collect()
+            }
+            Some(_) => return None,
+        };
+        for (chain, m) in self.vector.chains() {
+            let mut from = m.first;
+            for (a, b) in self.vector.gaps(chain) {
+                runs.push((*chain, from, a - 1));
+                from = b + 1;
+            }
+            runs.push((*chain, from, m.seq));
+        }
+        runs.sort_unstable();
+        Some(runs)
+    }
+
     /// The modules its world names (S2 v1.18), from the world model.
     fn module_sources(&self) -> Vec<(Hash, u64)> {
         self.world.module_sources()
@@ -15098,6 +15118,24 @@ mod exact_tests {
         assert!(!live.exact(&other, &source), "stepped on another 3, pruned since");
         source.blind = true;
         assert!(!live.exact(&whole, &source), "a source that can't tell vouches for nothing");
+    }
+
+    /// What a world is made of: what its first world came with, a chain nobody has added to since included, and each run of
+    /// what it stepped, to the last. Red with only what it stepped.
+    #[test]
+    fn a_world_has_what_it_began_with_and_what_it_stepped() {
+        let mut live = replica();
+        let (root, author) = (Hash([9; 32]), MemberKey([1; 32]));
+        let head = |n, seq| ChainHead { chain: chain(n), author, seq, entry: id(n, seq) };
+        live.import_root = Some(root);
+        live.import_chain_heads = vec![head(1, 3), head(2, 7)];
+        live.vector = Vector::based_on(root);
+        live.vector.fold_frame(Frame(20), vec![step(1, 5), step(3, 1)]);
+        live.vector.fold_frame(Frame(21), vec![step(1, 6), step(1, 9)]);
+        let runs = [(1, 1, 3), (1, 5, 6), (1, 9, 9), (2, 1, 7), (3, 1, 1)].map(|(n, a, b)| (chain(n), a, b));
+        assert_eq!(Replica::world_has(&live), Some(runs.to_vec()));
+        live.import_root = Some(Hash([8; 32]));
+        assert_eq!(Replica::world_has(&live), None, "on another base it can't tell");
     }
 
     /// A fork's choice that leaves the import's own head is noted as it is reported, like one that leaves an entry the

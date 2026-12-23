@@ -986,6 +986,18 @@ pub trait Agreement: EntrySource + Send {
         self.rebase(frame, table, heads)
     }
 
+    /// What this member's game would lose with its world replaced by one at `frame` with `heads`: the first actions of what its
+    /// running world `has` ([`crate::Replica::world_has`]) that the other hasn't, and that aren't both here, linked and
+    /// readable, and stamped from `frame` on, so that this source feeds them to the re-run that makes the world. `None`: none.
+    /// Asked before every such replacement, of whatever kind (pe-app's `Sim::would_lose`): after a `None` nothing has to
+    /// come from anybody any more, so nobody who leaves can take it along. An action that has no effect any more (a late
+    /// kick) is no loss. With `has` unknown, this member's own base and what it linked stand for it. Default: nothing (a
+    /// source that keeps all it ever had).
+    fn lost_with(&self, frame: Frame, heads: &[ChainHead], has: Option<&[ChainRun]>) -> Option<Lost> {
+        let _ = (frame, heads, has);
+        None
+    }
+
     /// (M2 F5.) The nonce chain `chain`'s id derives from (its first entry's), if this member holds that entry: a
     /// donor sends it with each head of its image, so the joiner can check the head's author.
     fn chain_nonce(&self, chain: ChainId) -> Option<[u8; 32]> {
@@ -1040,6 +1052,22 @@ pub trait Agreement: EntrySource + Send {
     fn sig_events_dropped(&self) -> u64 {
         0
     }
+}
+
+/// Actions of one chain a world has, one after the other: the chain, and the first and the last seq.
+pub type ChainRun = (ChainId, u64, u64);
+
+/// Actions a game would lose with another world ([`Agreement::lost_with`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Lost {
+    pub chain: ChainId,
+    /// Whose they are, if this member knows.
+    pub author: Option<MemberKey>,
+    /// The first of them, and the last this member's world has of the chain.
+    pub first: u64,
+    pub last: u64,
+    /// The last the other world has.
+    pub theirs: u64,
 }
 
 /// (S3 v1.20.) [`Agreement::not_heard`]'s answer.

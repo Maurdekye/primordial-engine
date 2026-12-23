@@ -1,0 +1,13 @@
+diff --git a/crates/pe-agree/src/node/keeps.rs b/crates/pe-agree/src/node/keeps.rs
+index a3d2d8e96ff584e2cd5e149bff0f1fbab3e82a7f..bf146bc88a5898cf837e8022bff5416fb4a3f4c8 100644
+--- a/crates/pe-agree/src/node/keeps.rs
++++ b/crates/pe-agree/src/node/keeps.rs
+@@ -74,7 +74,7 @@ impl Node {
+             let held = slots.and_then(|m| m.get(&seq)).and_then(|(id, high)| Some((self.log.get(key, id)?, *high)));
+             let here = match held {
+                 // One a late kick took the effect of, or never had any, is no loss.
+-                Some((e, high)) => seq < first || high >= frame || e.entry.stamp < high || !self.past_keep(e),
++                Some((e, high)) => seq < first || high >= Frame(0) || e.entry.stamp < high || !self.past_keep(e),
+                 // It has left memory: the log on disk has all of its chain from `frame` on, past the other world's head.
+                 None => {
+                     back && *disk.get_or_insert_with(|| on_disk.take().is_some_and(|links| links().contains_key(key)))

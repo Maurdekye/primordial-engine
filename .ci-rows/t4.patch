@@ -1,0 +1,12 @@
+diff --git a/crates/pe-agree/src/node/keeps.rs b/crates/pe-agree/src/node/keeps.rs
+index a3d2d8e96ff584e2cd5e149bff0f1fbab3e82a7f..cc537a60461fccf4bd6ff83fa3f6120169ce9aab 100644
+--- a/crates/pe-agree/src/node/keeps.rs
++++ b/crates/pe-agree/src/node/keeps.rs
+@@ -131,6 +131,6 @@ impl Node {
+         };
+         let back = |e: &SignedEntry| pe_seams::lets_in(e) == Some(author) && e.entry.stamp >= kick;
+         let slot = key.and_then(|k| self.path_high.get(k)?.get(&seq));
+-        !all().any(back) && slot.is_none_or(|(_, high)| *high >= kick)
++        false && slot.is_none_or(|(_, high)| *high >= kick)
+     }
+ }

@@ -1,0 +1,13 @@
+diff --git a/crates/pe-agree/src/node/keeps.rs b/crates/pe-agree/src/node/keeps.rs
+index a3d2d8e96ff584e2cd5e149bff0f1fbab3e82a7f..de4461824a3d9520cb832b57e9b19f9321ffe12b 100644
+--- a/crates/pe-agree/src/node/keeps.rs
++++ b/crates/pe-agree/src/node/keeps.rs
+@@ -77,7 +77,7 @@ impl Node {
+                 Some((e, high)) => seq < first || high >= frame || e.entry.stamp < high || !self.past_keep(e),
+                 // It has left memory: the log on disk has all of its chain from `frame` on, past the other world's head.
+                 None => {
+-                    back && *disk.get_or_insert_with(|| on_disk.take().is_some_and(|links| links().contains_key(key)))
++                    *disk.get_or_insert_with(|| on_disk.take().is_some_and(|links| links().contains_key(key)) || true)
+                 }
+             };
+             if !here {

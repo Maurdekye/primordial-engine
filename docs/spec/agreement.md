@@ -172,6 +172,14 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     - Any other case goes the whole way as above: a fork at the head, a hole past it, a head the disk doesn't show, or
       entries stamped at or above the base on a chain short of its head. That forgets and links again all that memory holds,
       in one call: 0.14 s with 3 members, 0.55 s with 8, against 0.03 ms in place [V]. `AgreeStats::rebased` counts both ways, and why.
+  - **What a re-base would lose** (`Agreement::lost_with`, `node/keeps.rs`). pe-app asks before any other world takes the place
+    of the running one (divergence.md 4.5c), with what the running world is made of. For each chain it has further than the
+    other world, what lies past the other's head has to be here, linked, and either in memory or on disk the way a re-base
+    links through it, and stamped from the other world's frame on. A chain only this member's starting world names counts
+    too, though the log has nothing of it. An action with no effect any more isn't missed, nor what somebody did after an
+    admin's kick that is known here: the time of an action that isn't here can't be told, and the world of whoever has
+    the kick would be refused for good. So of a kicked player, what they did shortly *before* the kick can be lost, if
+    the other world hasn't got it. (Rows in `node_tests/keeps.rs`.)
   - **A re-base ahead** (M3 A8, 1c-4), at or above `kept_from` and the last base, or anywhere if the caller says that the
     world is live (`rebase_live`): a world taken went live. The replica stepped all of it already, so only frames whose
     entries differ from what was served are reported as changed. On the whole way everything above the base links in that

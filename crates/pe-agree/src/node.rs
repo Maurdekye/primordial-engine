@@ -32,6 +32,7 @@ use crate::core::{self, Timing};
 use crate::mutants::Mutation;
 
 /// What the log on disk is kept for, and what goes when its drive is nearly full (M3 A8 1f).
+mod keeps;
 pub(crate) mod log_keep;
 use log_keep::{Moved, PastHead};
 
@@ -2733,6 +2734,12 @@ impl Node {
     pub fn implausible_now(&self, author: &MemberKey) -> bool {
         let keep = (self.cfg.halving_keep_s.max(0.0) * 1e9) as i64;
         self.implausible_at.get(author).is_some_and(|at| self.now.0.saturating_sub(*at) <= keep)
+    }
+
+    /// How many entries of a chain are in memory.
+    #[cfg(test)]
+    pub(crate) fn log_entries_for_test(&self, chain: &ChainKey) -> usize {
+        self.by_seq.get(chain).map_or(0, BTreeMap::len)
     }
 
     /// An entry the log holds.
@@ -7133,6 +7140,15 @@ impl Agreement for Node {
     ) -> Result<(), pe_seams::agree::RebaseError> {
         Node::rebase_live(self, JoinBase { frame, table: table.to_vec(), heads: heads.to_vec() });
         Ok(())
+    }
+
+    fn lost_with(
+        &self,
+        frame: Frame,
+        heads: &[pe_seams::ChainHead],
+        has: Option<&[pe_seams::agree::ChainRun]>,
+    ) -> Option<pe_seams::agree::Lost> {
+        self.lost(frame, heads, has)
     }
 
     fn folded_out(&self, key: MemberKey) -> Option<(Frame, HostTime)> {

@@ -712,6 +712,16 @@ the offer and the pull; pe-replica holds the donor's state and imports the joine
   `T_peer` after an answer; no state lacking an entry the donor holds below its frame; a line switch during the
   pull; the state released with its serve. pe-replica `restore.rs`: `hold_at` below a late entry waiting for its job
   (measured: 144 for an entry at 150), and at or above a standing swap's frame (168-176 for T at 168).
+- **No world with less in place of one with more.** Whatever replaces a running world (a history, a world taken after a
+  desync, for a merge or a re-run that can't finish, a jump) asks one question first, `Sim::would_lose`: is everything the
+  world here is made of either in the other one, or here, linked, readable and stamped from that world's frame on, so that the
+  re-run is fed it? pe-replica says what the running world has, those its own starting world came with included
+  (`Replica::world_has`), and agreement what of it is here (`Agreement::lost_with`, agreement.md 5). It is asked as the world
+  is offered, and once more right before the step that can't be undone. If something would be lost, the offer is refused
+  (`worlds_refused`, and a line in the log says whose actions): the world here stays, as it may be the only one that has it.
+  Somebody who joined while the other player was away has their time only in its world, not as actions, so it keeps that
+  world, reads out of sync, and takes the other's once that has it all. After a yes nothing has to come from anybody any
+  more. A join asks nothing: there is no world yet.
 - **A history fetch (M2 A4, the user's C5 (b): no freeze during it):** a member with a live world that needs history
   below its base pulls the image as above, but with `Diverge::accept_history`: the pull ends in
   `Replica::rerun_from_signed` instead of `import_signed`, so the image becomes a re-run job's base (replica.md 14.6)

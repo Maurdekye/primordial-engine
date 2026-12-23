@@ -1,0 +1,22 @@
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index 715f50ef089c19c561bb7c8c82b7bced2ec18d52..4825a41d19918d347dd22baf2821fcc56e2ad594 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -3193,7 +3193,7 @@ impl Sim {
+             self.replica.history_is_taken();
+             return;
+         }
+-        if self.would_lose(frame, &heads).is_some() {
++        if false {
+             // Asked for again: refused as it is offered, that ends as a history nobody can give.
+             self.replica.cancel_history();
+             if let Some(c) = self.history_check.take() {
+@@ -3280,7 +3280,7 @@ impl Sim {
+             );
+         } else {
+             let heads = heads.clone();
+-            if self.would_lose(frame, &heads).is_none() {
++            if true {
+                 return;
+             }
+         }
