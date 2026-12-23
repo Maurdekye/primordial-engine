@@ -1114,9 +1114,10 @@ seven palettes. Display only: nothing here changes what the simulation computes.
   keeps them all, as a debug view. The group tint (8.4) colours objects only, so a fox keeps its palette while the
   view is on.
 - **Who sees what:** other players see your fox. In VR you see your own fox without its head, since the camera is in
-  it, and nothing of it within 25 cm of the eye (`avatars::OWN_NEAR_CLIP`, a discard in skin.wgsl; shadows keep it
-  all): looking down put the eye in the fox's collar, which covered the view (v0.2.1). Its forearms and hands are
-  exempt, so a hand brought to the eyes stays whole. On the desktop your own body stays hidden (first person, 8.3). A
+  it, and with its collar and neck pressed down onto the shoulders (`own_body` in skin.rs, a mesh of its own), or
+  looking down would put the eye in the collar (v0.2.1). Nothing of the body is cut open, so one never looks into it,
+  and nothing is left out for being near: a hand brought to the eyes stays whole. Its shadow is the whole fox's, head
+  included. On the desktop your own body stays hidden (first person, 8.3). A
   player's palette is a hash of their member key over the seven palettes.
 - **Why display-only fits the IK ruling** (deterministic IK, @coordinator-opus's brief): nothing in the game depends
   on a limb yet. No limb is solid or hittable, no script reads a bone, and the capsule stays the only collider. The

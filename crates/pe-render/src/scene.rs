@@ -1754,7 +1754,7 @@ impl Renderer {
             }
         }
         draws += self.kept_draw(&mut rp, &p.kept_shadow, slot);
-        draws + self.skin.draw(&mut rp, &self.shaders.skin_shadow, Foxes::All)
+        draws + self.skin.draw_shadow(&mut rp, &self.shaders.skin_shadow)
     }
 
     /// Draw the far cells' stand-ins. The list and the scene's pipeline are to be set again afterwards.

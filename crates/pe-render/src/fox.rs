@@ -172,8 +172,6 @@ pub struct FoxInput {
     pub head: Option<Placed>,
     /// Left, right.
     pub hands: [Option<Placed>; 2],
-    /// Draw no head (the local player's own fox in VR: the camera is in it).
-    pub hide_head: bool,
     /// Left, right: the fingers' bends, or `None` to leave the fingers as the clips pose them.
     pub fingers: [Option<Fingers>; 2],
     /// Left, right: which way the palm faces in the drawn hand's own frame, when known better than by OpenXR's grip
@@ -479,9 +477,6 @@ impl FoxDriver {
                 );
             }
         }
-        if input.hide_head {
-            pose.0[rig.head].s = [0.0; 3];
-        }
         // The lids, at their place between open and shut. Open, they stay in the bind pose, untouched.
         if let Some(i) = rig.eyes_shut
             && input.eyes_shut > 0.0
@@ -627,7 +622,6 @@ mod tests {
             velocity: [0.0; 3],
             head: None,
             hands: [None, None],
-            hide_head: false,
             fingers: [None, None],
             palms: [None, None],
             eyes_shut: 0.0,
@@ -669,21 +663,21 @@ mod tests {
     }
 
     /// The eyes shut by the lids alone: each lid goes the way its clip says, the rest of the fox doesn't move at all,
-    /// and open eyes are the model's own. The fox's lids follow its head, so an unseen head hides them too.
+    /// and open eyes are the model's own.
     #[test]
     fn shutting_the_eyes_moves_the_lids_and_nothing_else() {
         let fox = with_lids();
         let rig = FoxRig::of(&fox).unwrap();
         let lids = ["test lid L", "test lid R"].map(|n| fox.skeleton.find(n).unwrap());
-        let posed = |eyes_shut: f32, hide_head: bool| {
+        let posed = |eyes_shut: f32| {
             let head = Some(([0.0, 1.7, 0.0], from_axis_angle([0.0, 1.0, 0.0], 0.3)));
             let mut p = FoxPose::default();
-            FoxDriver::default().pose(&fox, &rig, &FoxInput { head, eyes_shut, hide_head, ..input(1.0) }, &mut p);
+            FoxDriver::default().pose(&fox, &rig, &FoxInput { head, eyes_shut, ..input(1.0) }, &mut p);
             p
         };
-        let open = posed(0.0, false);
+        let open = posed(0.0);
         for shut in [0.25, 0.5, 1.0, 7.0] {
-            let p = posed(shut, false);
+            let p = posed(shut);
             for (j, (a, b)) in open.model.iter().zip(&p.model).enumerate() {
                 if lids.contains(&j) {
                     let turned = 2.0 * pe_anim::math::qdot(a.r, b.r).abs().min(1.0).acos();
@@ -695,7 +689,6 @@ mod tests {
                 }
             }
         }
-        assert!(lids.iter().all(|&j| posed(1.0, true).model[j].s == [0.0; 3]), "hidden with the head");
         // A model without lids keeps its eyes open.
         let bare = AvatarAsset { clips: fox.clips[..fox.clips.len() - 1].to_vec(), ..fox.clone() };
         let rig = FoxRig::of(&bare).unwrap();
@@ -1237,17 +1230,5 @@ mod tests {
         d.pose(fox, &rig, &input(1.0), &mut p);
         d.pose(fox, &rig, &FoxInput { moved: [10.0, 0.0, 0.0], ..input(1.0 + 1.0 / 60.0) }, &mut p);
         assert_eq!(d.speed, 0.0);
-    }
-
-    #[test]
-    fn hiding_the_head_collapses_it_and_its_children_only() {
-        let fox = AvatarAsset::fox();
-        let rig = FoxRig::of(fox).unwrap();
-        let mut p = FoxPose::default();
-        FoxDriver::default().pose(fox, &rig, &FoxInput { hide_head: true, ..input(0.0) }, &mut p);
-        let ear = fox.skeleton.find("leftEar").unwrap();
-        assert_eq!(p.model[ear].s, [0.0; 3]);
-        // Blending sums scales by weight, so an unhidden joint's scale is 1 to within rounding.
-        assert!(p.model[rig.arms[0][2]].s.iter().all(|x| (x - 1.0).abs() < 1e-5));
     }
 }

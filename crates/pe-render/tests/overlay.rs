@@ -10,7 +10,6 @@ use std::time::Duration;
 
 use glam::DQuat;
 use pe_render::avatar::AvatarAsset;
-use pe_render::avatars::OWN_NEAR_CLIP;
 use pe_render::camera::{Camera, DepthRange, Fov};
 use pe_render::capture::Image;
 use pe_render::faces::{FaceImage, FaceItem, FaceSource};
@@ -474,7 +473,7 @@ fn what_is_kept_is_blurred_as_well() {
 }
 
 /// A fox with its feet at `feet`, its hands at these places from there.
-fn fox(feet: [f64; 3], hands: [[f32; 3]; 2], near_clip: f32) -> AvatarItem {
+fn fox(feet: [f64; 3], hands: [[f32; 3]; 2], own: bool) -> AvatarItem {
     const ID: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
     let asset = AvatarAsset::fox();
     let open = Some(fingers_from_grip(0.0));
@@ -485,14 +484,13 @@ fn fox(feet: [f64; 3], hands: [[f32; 3]; 2], near_clip: f32) -> AvatarItem {
         velocity: [0.0; 3],
         head: Some(([0.0, 1.6, 0.0], ID)),
         hands: hands.map(|h| Some((h, ID))),
-        hide_head: near_clip > 0.0,
         fingers: [open, open],
         palms: [None, None],
         eyes_shut: 0.0,
     };
     let mut pose = FoxPose::default();
     FoxDriver::default().pose(asset, &FoxRig::of(asset).expect("the rig"), &input, &mut pose);
-    AvatarItem { origin: at(feet), pose, palette: 0, near_clip }
+    AvatarItem { origin: at(feet), pose, palette: 0, own }
 }
 
 /// The own hand in front of a page is as sharp as without the blur, edges and all, and nothing of it smears the world
@@ -500,12 +498,12 @@ fn fox(feet: [f64; 3], hands: [[f32; 3]; 2], near_clip: f32) -> AvatarItem {
 #[test]
 fn the_own_hands_stay_sharp_in_front_of_a_page() {
     let Some(mut r) = renderer(RenderSettings::default()) else { return };
-    let mut differ = |near_clip, blur| {
+    let mut differ = |own, blur| {
         let mut s = Scene { overlays: vec![clear_page([0.9, 0.5], blur)], ..Scene::default() };
         s.environment.ambient = [0.5; 3];
         let bare = shot(&mut r, &s);
         // The eyes at the height of the hands, 45 cm behind them.
-        s.avatars = vec![fox([0.0, -1.35, 0.0], [[-0.12, 1.35, -0.45], [0.12, 1.35, -0.45]], near_clip)];
+        s.avatars = vec![fox([0.0, -1.35, 0.0], [[-0.12, 1.35, -0.45], [0.12, 1.35, -0.45]], own)];
         let with = shot(&mut r, &s);
         s.overlays[0].blur = 0.0;
         let sharp = shot(&mut r, &s);
@@ -515,9 +513,9 @@ fn the_own_hands_stay_sharp_in_front_of_a_page() {
         };
         (count(&with, &bare), count(&with, &sharp))
     };
-    let (covers, blurred) = differ(OWN_NEAR_CLIP, 1.0);
+    let (covers, blurred) = differ(true, 1.0);
     assert!(covers > 1000 && blurred == 0, "the own hands: {covers} pixels, {blurred} of them blurred");
-    let (covers, blurred) = differ(0.0, 1.0);
+    let (covers, blurred) = differ(false, 1.0);
     assert!(covers > 1000 && blurred > 500, "another's: {covers} pixels, {blurred} of them blurred");
 }
 
@@ -556,7 +554,7 @@ fn everything_of_the_world_is_blurred_behind_a_page() {
         (
             "a fox",
             empty(),
-            Scene { avatars: vec![fox([0.0, -1.0, -3.0], [[-0.3, 1.0, 0.0], [0.3, 1.0, 0.0]], 0.0)], ..empty() },
+            Scene { avatars: vec![fox([0.0, -1.0, -3.0], [[-0.3, 1.0, 0.0], [0.3, 1.0, 0.0]], false)], ..empty() },
         ),
         ("a ghost", Scene { items: vec![ball(-0.5)], ..empty() }, Scene { items: vec![ghost], ..empty() }),
         ("a picture", empty(), Scene { faces: vec![picture], ..empty() }),
