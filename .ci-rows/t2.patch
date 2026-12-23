@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/kept_view.rs b/crates/pe-replica/src/kept_view.rs
+index 09dc51da90fe6d38c4db00ccfb042ee4179c7b1e..85e5ef9ae4e0d2ccc5ffbbdcf76e930fcd0f1fec 100644
+--- a/crates/pe-replica/src/kept_view.rs
++++ b/crates/pe-replica/src/kept_view.rs
+@@ -82,7 +82,7 @@ pub(crate) fn build<W: WorldModel>(
+ /// `was` at `place`, without what the replica adds to an entry.
+ fn at(was: &ViewObject, (pos, rotation, scale): Place) -> ViewObject {
+     ViewObject {
+-        pos,
++        pos: if pos == was.pos { pos } else { was.pos },
+         rotation,
+         scale,
+         linear_velocity: [0.0; 3],

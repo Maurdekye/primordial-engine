@@ -1,0 +1,158 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "c1fb4072a0c54ed241ad8a2a1ebf2c7813a9d6b0",
+   "args": [
+    "test",
+    "-p",
+    "pe-world",
+    "--lib",
+    "--",
+    "near::tests::a_grid_made_bit_by_bit_is_the_one_made_at_once"
+   ],
+   "fails": [
+    "near::tests::a_grid_made_bit_by_bit_is_the_one_made_at_once"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "a0523b6dee40542d9898408c33000ff1b4f96363",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--test",
+    "peworld",
+    "--",
+    "a_kept_view_shows_a_fall_a_rest_and_a_correction"
+   ],
+   "fails": [
+    "a_kept_view_shows_a_fall_a_rest_and_a_correction"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "d94589cc0a54f8a0a00746fa481bdc82a8d44c54",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--test",
+    "peworld",
+    "--",
+    "a_kept_view_shows_a_fall_a_rest_and_a_correction"
+   ],
+   "fails": [
+    "a_kept_view_shows_a_fall_a_rest_and_a_correction"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "pass 1 tip",
+   "kind": "pass",
+   "platform": "windows-x64",
+   "tree": "5a487ec5aded53c0915e915057afbb356997a130",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--ignored",
+    "--exact",
+    "home::tests::three_hundred_kills_never_cost_the_home"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2 tip",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "5a487ec5aded53c0915e915057afbb356997a130",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--ignored",
+    "--exact",
+    "home::tests::three_hundred_kills_never_cost_the_home"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 3 tip",
+   "kind": "pass",
+   "platform": "windows-x64",
+   "tree": "5a487ec5aded53c0915e915057afbb356997a130",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--test",
+    "peworld",
+    "--",
+    "a_kept_view_shows_a_fall_a_rest_and_a_correction"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 4 tip",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "5a487ec5aded53c0915e915057afbb356997a130",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--test",
+    "peworld",
+    "--",
+    "a_kept_view_shows_a_fall_a_rest_and_a_correction"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 5 tip",
+   "kind": "pass",
+   "platform": "windows-x64",
+   "tree": "5a487ec5aded53c0915e915057afbb356997a130",
+   "args": [
+    "test",
+    "-p",
+    "pe-render",
+    "--test",
+    "overlay",
+    "--",
+    "--nocapture"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 6 tip",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "5a487ec5aded53c0915e915057afbb356997a130",
+   "args": [
+    "test",
+    "-p",
+    "pe-render",
+    "--test",
+    "overlay",
+    "--",
+    "--nocapture"
+   ],
+   "patch": null
+  }
+ ]
+}

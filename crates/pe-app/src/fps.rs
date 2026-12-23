@@ -218,7 +218,7 @@ impl FpsUi {
         }
         let image = self.warning.as_ref()?.1.clone();
         let size = [image.width, image.height].map(|v| (f64::from(v) * METRES_PER_PX * scale) as f32);
-        Some(Overlay { radius: None, image, pose, size })
+        Some(Overlay { radius: None, blur: 0.0, image, pose, size })
     }
 }
 

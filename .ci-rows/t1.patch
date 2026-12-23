@@ -1,0 +1,14 @@
+diff --git a/crates/pe-world/src/near.rs b/crates/pe-world/src/near.rs
+index 797c8ad5fac769f60557ddc749b1ff5e109f3940..ba330dfc430df2534cfd9183cee9834680cac23c 100644
+--- a/crates/pe-world/src/near.rs
++++ b/crates/pe-world/src/near.rs
+@@ -106,9 +106,6 @@ impl Near {
+             Err(TryLockError::Poisoned(e)) => e.into_inner(),
+             Err(TryLockError::WouldBlock) => return None,
+         };
+-        if grid.as_ref().is_some_and(|g| !g.pending.is_empty()) {
+-            return None;
+-        }
+         // Taken out while it changes: a panic halfway leaves none, and the next search makes a new one.
+         let mut g = grid.take().unwrap_or_default();
+         g.follow(w);
