@@ -73,6 +73,10 @@ pub enum ImageEvent {
     /// Donor side: `asker` wants my image at the newest frame I keep at or below `at_or_below` on `line`.
     /// `at_least`: no image below it is any use to the asker (its `Admit`'s stamp); `None` for a history fetch.
     Asked { asker: MemberKey, line: LineId, at_or_below: Frame, at_least: Option<Frame> },
+    /// Donor side: `asker`, who is only joining, asked for a state at or below `at_or_below` and was told `NotYet` here, as this
+    /// machine takes a world or checks itself. If nobody is left who could give one, only the driver can end that
+    /// ([`Diverge::started_over`]).
+    JoinerWaits { asker: MemberKey, line: LineId, at_or_below: Frame },
     /// Joiner side: `donor` offers its image; check it, then accept or refuse it.
     Offered { donor: MemberKey, at: ImageAt },
     /// Joiner side: `donor` refused the ask.
@@ -435,6 +439,11 @@ impl Diverge {
         let cooling = self.images.answered.get(&asker).map(|t| t.plus(t_peer).0.saturating_sub(now.0));
         let why = if !self.members.contains(&asker) {
             Some(ImageRefusal::NotPresent)
+        } else if self.joining.contains(&asker) && self.taking_at_or_below(at.frame) {
+            // Whoever is only joining replaces no world of its own, so waiting harms neither side. Refused, it had to join
+            // again, though my world is given once the take is over. A take that nobody is left to answer is ended by the
+            // driver, which hears of the ask ([`ImageEvent::JoinerWaits`]).
+            Some(self.after_check())
         } else if self.line.is_some_and(|l| l != at.line)
             || at_least.is_some_and(|l| l > at.frame)
             || self.taking_at_or_below(at.frame)
@@ -461,6 +470,9 @@ impl Diverge {
         if let Some(why) = why {
             if why == ImageRefusal::NotHeld {
                 self.note_refused_taker(asker, at.frame);
+            }
+            if matches!(why, ImageRefusal::NotYet { .. }) && self.joining.contains(&asker) {
+                self.images.events.push(ImageEvent::JoinerWaits { asker, line: at.line, at_or_below: at.frame });
             }
             self.counters.image_refused += 1;
             self.send(asker, Msg::ImageRefused { at, root: Hash::ZERO, why });
