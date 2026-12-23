@@ -5390,9 +5390,8 @@ impl Node {
         if self.announced_opened.get(&h.author).is_some_and(|f| *f != opened) {
             self.forget_announcement(&h.author);
         }
-        // An announcement from before the author's current admission says nothing of it: its Node stamps nothing
-        // below its admission frame (`own_next`). The signature doesn't bind the admission, so without this a forwarder
-        // holding a re-admitted author's old announcements could replay them as new (@neon-reviewer).
+        // An announcement from below the author's current admission says nothing of it: its Node stamps nothing below its
+        // admission frame (`own_next`). One of an older membership is ignored above already (@neon-reviewer's replay).
         if h.next < opened.max(h.back) {
             return Ok(());
         }
