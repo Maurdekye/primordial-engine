@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/image.rs b/crates/pe-app/src/image.rs
+index 16bb0d5369cc125f9b5a31b1ec1b5ae3aef4ff3a..6329be2bce86f4f18c5da4c1c489dfca74790bc6 100644
+--- a/crates/pe-app/src/image.rs
++++ b/crates/pe-app/src/image.rs
+@@ -358,7 +358,7 @@ impl Joiner {
+ 
+     /// A take whose bound moves up between two asks, a patient one or not ([`Joiner::ask_up_to`]).
+     pub fn following(mut self) -> Joiner {
+-        self.follows = true;
++        self.follows = false;
+         self
+     }
+ 
