@@ -111,6 +111,8 @@ struct Net {
     nat: Vec<SocketAddr>,
     /// When a node last sent from one address to another: what a router in `nat` remembers.
     sent: BTreeMap<(SocketAddr, SocketAddr), HostTime>,
+    /// A node whose whole game stands still until then: what comes meanwhile waits in its socket, 64 kB of it.
+    asleep: Option<(usize, HostTime)>,
 }
 
 /// A serialising bottleneck with a drop-tail queue, per direction. Rates count IP bytes, as a shaper does
@@ -169,6 +171,7 @@ impl Net {
             shaper: None,
             nat: Vec::new(),
             sent: BTreeMap::new(),
+            asleep: None,
         }
     }
 
@@ -210,7 +213,11 @@ impl Net {
     fn run(&mut self, ms: u32) {
         for _ in 0..ms {
             let now = self.now;
-            for n in &mut self.nodes {
+            let asleep = self.asleep.filter(|(_, until)| now < *until);
+            for (i, n) in self.nodes.iter_mut().enumerate() {
+                if asleep.is_some_and(|(s, _)| s == i) {
+                    continue;
+                }
                 let local = now.plus_nanos(n.skew);
                 if n.core.poll_timeout().is_some_and(|t| t <= local) {
                     n.core.handle_timeout(local);
@@ -223,6 +230,14 @@ impl Net {
                 if self.nat.contains(&to) && !open {
                     continue;
                 }
+                if let Some((_, until)) = asleep.filter(|(s, _)| self.nodes[*s].addr == to) {
+                    let waiting: usize =
+                        self.flight.iter().filter(|f| f.2 == to && f.0 == until).map(|f| f.3.len()).sum();
+                    if waiting + bytes.len() <= 64 * 1024 {
+                        self.flight.push((until, from, to, bytes));
+                    }
+                    continue;
+                }
                 if let Some(j) = self.nodes.iter().position(|n| n.addr == to) {
                     let local = now.plus_nanos(self.nodes[j].skew);
                     self.nodes[j].core.handle_datagram(local, from, &bytes);
@@ -231,7 +246,7 @@ impl Net {
                 }
             }
             let arrive = now.plus_nanos(self.delay_ms * 1_000_000);
-            for i in 0..self.nodes.len() {
+            for i in (0..self.nodes.len()).filter(|i| asleep.is_none_or(|(s, _)| s != *i)) {
                 while let Some(tx) = self.nodes[i].core.poll_transmit() {
                     self.sent.insert((self.nodes[i].addr, tx.to), now);
                     if self.dead.contains(&tx.to) {
@@ -1897,6 +1912,257 @@ fn an_open_window_carries_no_repair_into_an_outage() {
     eprintln!("4 s into a 5 s outage: {ticks} B from the ticks alone, {with} B with 256 KiB of Repair queued");
     assert!(with <= ticks + 4 * 1024, "the Repair went into the outage: {with} B against {ticks} B");
     assert!(arrived, "the Repair arrives once the link is back");
+}
+
+/// How the link of [`behind`] is: one way, ms; lost in 1,000; and how long and how often B stands still, ms.
+#[derive(Clone, Copy, Debug)]
+struct Line {
+    delay_ms: i64,
+    loss: u64,
+    still: Option<(u32, u32)>,
+}
+
+/// Who asks, and how the other answers.
+#[derive(Clone, Copy, Debug)]
+struct Asking {
+    /// How many sides are behind (B first), on how many chains each.
+    sides: usize,
+    chains: usize,
+    /// The pause before the first repeat, ms.
+    patience_ms: i64,
+    /// How often the pause doubles.
+    grows: u32,
+    /// An ask is answered only while at most this much of answers is owed to the asker, bytes.
+    most: u64,
+    /// An ask that finds more owed is remembered, the newest of each chain, and answered once there is room.
+    remember: bool,
+}
+
+/// What came of it, for each side as the giver.
+#[derive(Debug, Default)]
+struct Outcome {
+    /// When everything the other missed was in, ms after the link came back.
+    done: [Option<i64>; 2],
+    /// Entries sent for each one missed.
+    given: [f64; 2],
+    /// The most owed at once, bytes.
+    owed: [u64; 2],
+    /// The longest a small message took, ms: on the Repair lane, on the Protocol lane, a tick's Action.
+    repair: [i64; 2],
+    protocol: [i64; 2],
+    live: [i64; 2],
+}
+
+/// Two members. Each tick, each side sends the other an Action of 500 bytes, as two moving hands and a body make. After 10 s
+/// both ways are dark for 2.5 s; from then on some sides are behind by `MISSED` entries of 234 bytes on each chain (two
+/// minutes of hands) and ask as pe-agree's `ask_ranges` does: for 256 from the first missing one, again after a pause while
+/// the first missing one stays the same, and 40 ms after it moved. The other answers with some of them, as its serving
+/// budget cuts them. Each side also sends a small message every 5 s, on the Repair lane and on the Protocol lane.
+fn behind(tweak: impl Fn(&mut Config), line: Line, how: Asking, seconds: usize) -> Outcome {
+    const ENTRY: usize = 234;
+    const MISSED: u32 = 14_400;
+    #[derive(Clone, Copy)]
+    struct Ask {
+        /// The first missing entry; all from `MISSED` on are here.
+        from: u32,
+        next: HostTime,
+        tries: u32,
+    }
+    let (mut net, a, b) = joined_with(tweak);
+    net.delay_ms = line.delay_ms;
+    let dice = std::rc::Rc::new(std::cell::Cell::new(0x9e37_79b9_7f4a_7c15u64));
+    let roll = |dice: &std::cell::Cell<u64>| {
+        let mut x = dice.get();
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        dice.set(x);
+        x
+    };
+    // Lost: so late that it never comes. The same dice in every run.
+    let (loss, d) = (line.loss, dice.clone());
+    net.extra = Some(Box::new(move |_, _, _, _| if roll(&d) % 1_000 < loss { 1_000_000_000 } else { 0 }));
+    let at = [a, b];
+    let keys = [net.nodes[a].key, net.nodes[b].key];
+    let word = |b: &[u8], i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
+    let mut out = Outcome::default();
+    let mut sent_at: Vec<HostTime> = Vec::new();
+    // `asks[k][c]`: what side k misses on chain c, and `kept[k][c]` an ask side k remembers as the giver.
+    let mut asks: [Vec<Ask>; 2] = Default::default();
+    let mut kept: [BTreeMap<usize, (u32, u32)>; 2] = Default::default();
+    let mut sent = [0u64; 2];
+    let mut back = net.now;
+    let (dark, light) = (625, 625 + 156);
+    for n in 0..light + seconds * 1_000 / 16 {
+        let now = net.now;
+        if n == dark {
+            net.dead = vec![net.nodes[a].addr, net.nodes[b].addr];
+        } else if n == light {
+            net.dead.clear();
+            back = now;
+            for k in 0..how.sides {
+                asks[1 - k] = vec![Ask { from: 0, next: now, tries: 0 }; how.chains];
+            }
+        }
+        if let Some((for_ms, every_ms)) = line.still
+            && (n as u32 * 16) % every_ms < 16
+        {
+            net.asleep = Some((b, now.plus_nanos(i64::from(for_ms) * 1_000_000)));
+        }
+        sent_at.push(now);
+        for k in 0..2 {
+            let core = &mut net.nodes[at[k]].core;
+            let to = keys[1 - k];
+            let small = |len: usize| {
+                let mut m = vec![1u8; len];
+                m[..4].copy_from_slice(&(n as u32).to_le_bytes());
+                Bytes::from(m)
+            };
+            core.send(to, Lane::Action, small(500));
+            if n >= light && n % 312 == 0 {
+                core.send(to, Lane::Repair, small(60));
+                core.send(to, Lane::Protocol, small(60));
+            }
+            for (c, x) in asks[k].iter_mut().enumerate().filter(|(_, x)| x.from < MISSED && x.next <= now) {
+                let mut m = vec![3u8; 100];
+                m[..4].copy_from_slice(&x.from.to_le_bytes());
+                m[4..8].copy_from_slice(&(c as u32).to_le_bytes());
+                core.send(to, Lane::Protocol, Bytes::from(m));
+                x.next = now.plus_nanos((how.patience_ms * 1_000_000) << x.tries.min(how.grows));
+                x.tries += 1;
+            }
+        }
+        net.run(16);
+        // Lost packets would pile up in the network's list.
+        let far = net.now.plus_nanos(100_000_000_000);
+        net.flight.retain(|f| f.0 < far);
+        for k in 0..2 {
+            // What came from side k, at the other.
+            let got: Vec<Received> = net.nodes[at[1 - k]].got.drain(..).collect();
+            let mut asked: Vec<(usize, u32, u32)> = Vec::new();
+            for r in got {
+                let i = word(&r.bytes, 0);
+                let age = |i: u32| (r.at.0 - sent_at[i as usize].0) / 1_000_000;
+                match (r.bytes.len(), r.lane) {
+                    (500, _) => {
+                        if i as usize >= light {
+                            out.live[k] = out.live[k].max(age(i));
+                        }
+                    }
+                    (60, Lane::Repair) => out.repair[k] = out.repair[k].max(age(i)),
+                    (60, _) => out.protocol[k] = out.protocol[k].max(age(i)),
+                    (100, _) => asked.push((word(&r.bytes, 4) as usize, i, 100 + (roll(&dice) % 157) as u32)),
+                    (len, _) => {
+                        let x = &mut asks[1 - k][word(&r.bytes, 4) as usize];
+                        let end = i + (len / ENTRY) as u32;
+                        if i <= x.from && end > x.from {
+                            *x = Ask { from: end, next: net.now.plus_nanos(40_000_000), tries: 0 };
+                        }
+                        if asks[1 - k].iter().all(|x| x.from >= MISSED) && out.done[k].is_none() {
+                            out.done[k] = Some((net.now.0 - back.0) / 1_000_000);
+                        }
+                    }
+                }
+            }
+            // Side 1 - k is the giver for these.
+            let g = 1 - k;
+            let core = &mut net.nodes[at[g]].core;
+            let mut again = std::mem::take(&mut kept[g]);
+            for (c, from, count) in asked {
+                again.insert(c, (from, count));
+            }
+            for (c, (from, count)) in again {
+                if core.link(keys[k]).answers_owed > how.most {
+                    if how.remember {
+                        kept[g].insert(c, (from, count));
+                    }
+                    continue;
+                }
+                let count = count.min(MISSED - from.min(MISSED));
+                if count == 0 {
+                    continue;
+                }
+                let mut m = vec![4u8; count as usize * ENTRY];
+                m[..4].copy_from_slice(&from.to_le_bytes());
+                m[4..8].copy_from_slice(&(c as u32).to_le_bytes());
+                sent[g] += u64::from(count);
+                core.send(keys[k], Lane::Action, Bytes::from(m));
+            }
+        }
+        for k in 0..2 {
+            out.owed[k] = out.owed[k].max(net.nodes[at[k]].core.link(keys[1 - k]).answers_owed);
+            // A small message still on its way counts as long as it has waited: read at the end.
+        }
+        if (0..how.sides).all(|k| out.done[k].is_some()) && n > light + 2_000 {
+            break;
+        }
+    }
+    for k in 0..2 {
+        out.given[k] = sent[k] as f64 / (f64::from(MISSED) * how.chains as f64);
+    }
+    out
+}
+
+/// A game that is behind asks as the game does, on one line, with every way to answer: one row each.
+fn explore(name: &str, line: Line) {
+    let kb = 1_024;
+    let settings: [(&str, bool, u64, bool, i64, u32); 13] = [
+        ("today", false, u64::MAX, false, 500, 4),
+        ("no copies", true, u64::MAX, false, 500, 4),
+        ("1 MB", true, 1_024 * kb, false, 500, 4),
+        ("256 kB", true, 256 * kb, false, 500, 4),
+        ("128 kB", true, 128 * kb, false, 500, 4),
+        ("64 kB", true, 64 * kb, false, 500, 4),
+        ("256 kB, remembered", true, 256 * kb, true, 500, 4),
+        ("128 kB, remembered", true, 128 * kb, true, 500, 4),
+        ("64 kB, remembered", true, 64 * kb, true, 500, 4),
+        ("no limit, first repeat after 2 s", true, u64::MAX, false, 2_000, 4),
+        ("128 kB, first repeat after 2 s", true, 128 * kb, false, 2_000, 4),
+        ("128 kB, repeats at most 2 s apart", true, 128 * kb, false, 500, 2),
+        ("128 kB, repeats at most 1 s apart", true, 128 * kb, false, 500, 1),
+    ];
+    for (sides, chains) in [(1, 1), (1, 2), (2, 2)] {
+        for (set, once, most, remember, patience_ms, grows) in settings {
+            let tweak = |c: &mut Config| {
+                c.lanes.once = once;
+                c.once_on_streams = false;
+                c.ack_past_window = false;
+            };
+            let how = Asking { sides, chains, patience_ms, grows, most, remember };
+            let o = behind(tweak, line, how, 300);
+            eprintln!("ROW {name} | {sides} behind on {chains} | {set} | {o:?}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "a measurement"]
+fn explore_behind_on_an_ordinary_line() {
+    explore("ordinary", Line { delay_ms: 40, loss: 5, still: None });
+}
+
+#[test]
+#[ignore = "a measurement"]
+fn explore_behind_on_a_near_line() {
+    explore("near, no loss", Line { delay_ms: 5, loss: 0, still: None });
+}
+
+#[test]
+#[ignore = "a measurement"]
+fn explore_behind_on_a_far_line() {
+    explore("far, no loss", Line { delay_ms: 200, loss: 0, still: None });
+}
+
+#[test]
+#[ignore = "a measurement"]
+fn explore_behind_on_a_poor_line() {
+    explore("poor", Line { delay_ms: 100, loss: 10, still: None });
+}
+
+#[test]
+#[ignore = "a measurement"]
+fn explore_behind_with_a_game_that_stands_still() {
+    explore("ordinary, B still for 0.5 s of 2", Line { delay_ms: 40, loss: 5, still: Some((500, 2_000)) });
 }
 
 #[test]

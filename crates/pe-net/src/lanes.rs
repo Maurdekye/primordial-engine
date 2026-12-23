@@ -32,6 +32,8 @@ pub struct LaneParams {
     pub l_msg: usize,
     /// `L_bulk`: the largest Repair or Bulk message.
     pub l_bulk: usize,
+    /// A large Action message still waiting for its stream isn't queued a second time.
+    pub once: bool,
 }
 
 impl Default for LaneParams {
@@ -44,6 +46,7 @@ impl Default for LaneParams {
             t_rto_min: Duration::from_millis(20),
             l_msg: 2 << 20,
             l_bulk: 64 << 20,
+            once: true,
         }
     }
 }
@@ -370,6 +373,13 @@ impl Link {
             return Err(SendError::TooLarge { lane, len: bytes.len() });
         }
         let li = lane as usize;
+        if self.p.once
+            && lane == Lane::Action
+            && bytes.len() > max_dgram / 2
+            && self.streams[li].iter().any(|(_, b)| b.len() == bytes.len() && *b == bytes)
+        {
+            return Ok(());
+        }
         let seq = self.next_seq[li];
         self.next_seq[li] += 1;
         match (lane, rel(lane)) {
@@ -805,6 +815,11 @@ impl Link {
             }
         }
         out
+    }
+
+    /// Bytes of `lane`'s messages waiting for a stream.
+    pub fn waiting_for_stream(&self, lane: Lane) -> u64 {
+        self.streams[lane as usize].iter().map(|(_, b)| b.len() as u64).sum()
     }
 
     /// Bytes queued per lane, and the age of the oldest unacknowledged Protocol and Action messages (4.4).

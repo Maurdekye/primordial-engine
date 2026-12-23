@@ -107,6 +107,12 @@ pub struct Config {
     /// `T_trip`'s floor (6.5, [`crate::outage`]): the outage probe opens the window after this long with no ACK.
     /// `None`: quinn's plain Cubic, whose probe backoff keeps a link dark for up to twice an outage.
     pub t_trip: Option<Duration>,
+    /// Whether the ACK of what a peer sent goes out past a full window ([`crate::outage`]). Needs `t_trip`.
+    pub ack_past_window: bool,
+    /// The least a link may have in flight, bytes, however much it loses ([`crate::outage`]); 0: quinn's two packets.
+    pub least_window: u64,
+    /// A large Action message on its way already, on a stream or waiting for one, isn't sent a second time.
+    pub once_on_streams: bool,
     /// `N_streams_in`: incoming streams open at once per peer.
     pub n_streams_in: u32,
     /// `N_dgram_buf`: quinn's datagram send buffer, in datagrams.
@@ -142,6 +148,9 @@ impl Config {
             t_idle: T_IDLE_M1,
             redial: Some(RedialParams::default()),
             t_trip: Some(Duration::from_millis(300)),
+            ack_past_window: true,
+            least_window: 0,
+            once_on_streams: true,
             n_streams_in: 64,
             n_dgram_buf: 4,
             w_send: 64 * 1024,
@@ -396,6 +405,8 @@ struct Conn {
     /// quinn's count of datagrams received, and when it last moved (6.5).
     rx_seen: u64,
     heard_at: HostTime,
+    /// quinn's count of datagrams received when a packet last went out ([`ack_past_the_window`]).
+    rx_answered: u64,
     open_send: bool,
     open_recv: bool,
     /// Another connection to the same peer won (6.2): this one is closing quietly.
@@ -645,7 +656,11 @@ impl Core {
             .send_window(cfg.w_send);
         if let Some(quiet) = cfg.t_trip {
             let inner = Arc::new(quinn_proto::congestion::CubicConfig::default());
-            t.congestion_controller_factory(Arc::new(crate::outage::OutageConfig { inner, quiet }));
+            t.congestion_controller_factory(Arc::new(crate::outage::OutageConfig {
+                inner,
+                quiet,
+                floor: cfg.least_window,
+            }));
         }
         let transport = Arc::new(t);
         let p = pe_net_crypto::provider_with(rng);
@@ -2347,6 +2362,12 @@ impl Core {
                 Some(tx) => self.out.push_back(Transmit { to: tx.destination, bytes: buf[..tx.size].to_vec() }),
                 None => break,
             }
+            c.rx_answered = c.rx_seen;
+        }
+        if self.cfg.ack_past_window
+            && let Some(tx) = ack_past_the_window(c, now, t)
+        {
+            self.out.push_back(tx);
         }
         while let Some(ev) = c.q.poll_endpoint_events() {
             if let Some(back) = self.endpoint.handle_event(h, ev) {
@@ -3019,6 +3040,7 @@ impl Conn {
             rdv: (HostTime(i64::MIN), 0),
             closed: false,
             rx_seen: 0,
+            rx_answered: 0,
             heard_at: HostTime(i64::MIN),
             open_send: false,
             open_recv: false,
@@ -3161,6 +3183,26 @@ fn fault(c: &mut Conn, t: Instant, peer: Option<PeerId>, out: &mut VecDeque<Life
     if let Some(peer) = peer {
         out.push_back(Lifecycle::Fault { peer, what });
     }
+}
+
+/// One packet past a full window ([`crate::outage`]): quinn holds back even the ACK of what came in while data waits
+/// behind the window, and the peer's own window then never empties. One for every two datagrams that came in since a
+/// packet last went out, or for one after quinn's own `max_ack_delay`, so two sides that only answer each other stop.
+fn ack_past_the_window(c: &mut Conn, now: HostTime, t: Instant) -> Option<Transmit> {
+    /// QUIC's default `max_ack_delay`, which quinn keeps.
+    const MAX_ACK_DELAY: Duration = Duration::from_millis(25);
+    let owed = c.rx_seen - c.rx_answered;
+    if owed == 0 || owed == 1 && now < c.heard_at.plus(MAX_ACK_DELAY) {
+        return None;
+    }
+    let pass = crate::outage::Outage::pass(c.q.congestion_state())?;
+    pass.store(true, std::sync::atomic::Ordering::Relaxed);
+    let mut buf = Vec::new();
+    let tx = c.q.poll_transmit(t, 1, &mut buf);
+    pass.store(false, std::sync::atomic::Ordering::Relaxed);
+    let tx = tx?;
+    c.rx_answered = c.rx_seen;
+    Some(Transmit { to: tx.destination, bytes: buf[..tx.size].to_vec() })
 }
 
 fn update_open(c: &mut Conn, events: &mut Vec<NetEvent>) {
@@ -3335,6 +3377,14 @@ impl Transport for Core {
             return;
         };
         let max = c.q.datagrams().max_size().unwrap_or(MIN_DGRAM);
+        if self.cfg.once_on_streams && lane == Lane::Action && bytes.len() > max / 2 {
+            let framed = c.in_flight.values().chain(c.unopened.iter().map(|(_, b)| b));
+            let near = bytes.len() + 2..=bytes.len() + 9;
+            let mut same = framed.filter(|b| near.contains(&b.len()) && b[0] == lane as u8);
+            if same.any(|b| b.ends_with(&bytes)) {
+                return;
+            }
+        }
         if c.link.send(lane, bytes, max).is_err() {
             self.events.push(NetEvent::QueueFull { lane });
         }
@@ -3364,6 +3414,11 @@ impl Transport for Core {
             repair_in: c.repair_in,
             repair_out: c.repair_out,
             repair_owed: queued[Lane::Repair as usize] + on_streams,
+            answers_owed: c.link.waiting_for_stream(Lane::Action)
+                + (c.in_flight.values().chain(c.unopened.iter().map(|(_, b)| b)))
+                    .filter(|b| b.first() == Some(&(Lane::Action as u8)))
+                    .map(|b| b.len() as u64)
+                    .sum::<u64>(),
         }
     }
 
