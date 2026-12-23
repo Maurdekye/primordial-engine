@@ -4749,8 +4749,9 @@ impl Node {
         }
     }
 
-    /// Whether an entry of `author` is held on a chain not `named`, stamped from where its membership starts here up to
-    /// `back`.
+    /// Whether `author` has acted on a chain not `named` from where its membership starts here up to `back`, by what is held
+    /// and by what the trim moved to disk. A game names every chain it signs on, so all of an unnamed one is an earlier
+    /// game's: for the entries on disk their highest stamp is enough.
     fn played_before(&self, author: &MemberKey, back: Frame, named: &[pe_seams::ChainHead]) -> bool {
         let start = self.opened_at(author);
         let mut chains = self.log.keys().into_iter().filter(|k| k.author == *author);
@@ -4762,10 +4763,23 @@ impl Node {
         };
         chains.any(|key| {
             !named.iter().any(|c| c.chain == key.chain)
-                && ends(&key).is_none_or(|end| end >= start)
-                && (self.log.after_by_seq(&key, 0).flat_map(|(_, es)| es))
-                    .any(|e| e.entry.stamp >= start && e.entry.stamp < back)
+                && (self.log.pruned_high(&key).is_some_and(|high| high >= start)
+                    || ends(&key).is_none_or(|end| end >= start)
+                        && (self.log.after_by_seq(&key, 0).flat_map(|(_, es)| es))
+                            .any(|e| e.entry.stamp >= start && e.entry.stamp < back))
         })
+    }
+
+    /// Takes every entry held of `author` out of memory, as the trim does with what is on disk; how many.
+    #[cfg(test)]
+    pub(crate) fn move_to_disk(&mut self, author: &MemberKey) -> usize {
+        let keys: Vec<ChainKey> = self.log.keys().into_iter().filter(|k| k.author == *author).collect();
+        let mut moved = 0;
+        for key in &keys {
+            let ids: Vec<EntryRef> = self.log.after_by_seq(key, 0).flat_map(|(_, es)| es).map(|e| e.id()).collect();
+            moved += ids.iter().filter(|id| self.log.prune(key, id)).count();
+        }
+        moved
     }
 
     // ---- packages and merges (S3 v1.17; agreement.md 8a) ----
