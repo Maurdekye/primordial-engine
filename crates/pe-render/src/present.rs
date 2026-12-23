@@ -52,6 +52,8 @@ const SLOT_MAX: usize = 512;
 /// How much simulated time the records of views that went unread are kept: as long as a notice shows, so one that comes
 /// late tells of something the player may still wonder about.
 const MISSED_SPAN: Duration = Duration::from_secs(5);
+/// A cap on the views they are of as well, more than there are in that time at 120 Hz.
+const MISSED_MAX: usize = 1024;
 
 /// Where the simulation publishes frame views for the render thread.
 #[derive(Default)]
@@ -130,7 +132,8 @@ impl FrameSlot {
             }
         }
         let span = MISSED_SPAN.as_nanos() as i64;
-        while let Some((number, ..)) = q.missed.pop_front_if(|(_, t, _)| newest.0 - t.0 > span) {
+        while q.missed.len() > MISSED_MAX || q.missed.front().is_some_and(|(_, t, _)| newest.0 - t.0 > span) {
+            let Some((number, ..)) = q.missed.pop_front() else { break };
             q.missed_from = number + 1;
         }
     }

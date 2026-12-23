@@ -766,11 +766,12 @@ advice). Only the local member's own **Input-class** entries: grabs, pushes and 
   then every member agrees on the verdict (R10, ruled: told once final; the setting `tell_at: AtOnce` exists). A cut
   at `f` covers the entries stamped below `f` (S3), so an entry stamped at `final_frame` itself waits for the next
   one (@engine-architect).
-  - **After a gap** (section 3) nothing is lost at first: the slot keeps the `changes` of views that went unread for
-    5 s of simulated time, as long as a notice shows (`Batch::missed`). The notices read them before the batch's first
-    view, whose `final_frame` then says what is final, so each verdict is told once and as it was decided last. After a
-    longer stall, or where another reader took the views between, a newer record of a pending entry may be gone: then
-    everything pending goes untold (`dropped_at_gaps`), and what the kept records say is told.
+  - **After a gap** (section 3) nothing is lost at first: the slot keeps the `changes` of views that went unread for 5
+    s of simulated time, as long as a notice shows (`Batch::missed`). The notices read them before the batch's first
+    view, whose `final_frame` then says what is final, so each verdict is told once and as it was decided last. After
+    a longer stall, or where another reader took the views between, a newer record of a pending entry may be gone:
+    then everything pending goes untold (`dropped_at_gaps`), and what the kept records say is told. A reader's first
+    batch, and a new world's, isn't a gap: what went before it isn't told.
   - The delay after the lost grab's slide and cue is the cut lag plus finality: about 0.3-0.6 s with today's cut lag
     and two-chain finality [I, the coordinator's estimate; to be measured in the test-6 run].
   - While finality stalls (quorum lost, play unconfirmed), the refusal waits. If its verdict reverses in a replay
