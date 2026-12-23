@@ -11,7 +11,7 @@
 use std::sync::Arc;
 
 use crate::gnomon::{PageHit, PageView};
-use crate::menu::{Button, CHALK, Canvas, DASH_WIDTH, GOLD, METRES_PER_PX};
+use crate::menu::{Button, CHALK, Canvas, DASH_DIM as DIM, DASH_WIDTH, GOLD, METRES_PER_PX};
 use crate::scene::OverlayImage;
 
 /// The page's width in pixels.
@@ -28,7 +28,6 @@ const GAP_PX: u32 = 8;
 const BUTTON_W: u32 = 176;
 const FIELD_BUTTON_W: u32 = 120;
 const KEY_PX: u32 = 52;
-const DIM: [f32; 3] = [0.50, 0.46, 0.39];
 const HOVER: f32 = 0.16;
 const PRESSED: f32 = 0.38;
 /// The most images kept for one spec (hover and press states).
@@ -79,8 +78,10 @@ pub struct Field {
     /// The text box's own id: a press on the box comes back as this button (the window's keyboard types into it).
     /// `None`: the box is no button.
     pub id: Option<u32>,
-    /// The box has the keyboard: drawn with a caret after the text and a brighter outline.
+    /// The box has the keyboard: drawn with its caret and a brighter outline.
     pub focused: bool,
+    /// The character of the text that the caret stands before.
+    pub caret: usize,
 }
 
 /// What the page shows, top to bottom.
@@ -462,7 +463,10 @@ fn render(spec: &ListSpec, l: &Layout, hover: Option<u32>, pressed: Option<u32>)
         let e = [field[0] as f32 + 0.5, field[1] as f32 + 0.5, field[2] as f32 - 0.5, field[3] as f32 - 0.5];
         c.outline(e, if f.focused { 2.0 } else { 1.2 }, GOLD, if f.focused { 1.0 } else { 0.6 });
         let (shown, colour) = match (f.focused, f.text.is_empty()) {
-            (true, _) => (format!("{}|", f.text), CHALK),
+            (true, _) => {
+                let before: String = f.text.chars().take(f.caret).collect();
+                (format!("{before}|{}", &f.text[before.len()..]), CHALK)
+            }
             (false, true) => (f.placeholder.clone(), DIM),
             (false, false) => (f.text.clone(), CHALK),
         };

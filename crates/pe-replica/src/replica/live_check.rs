@@ -13,14 +13,14 @@
 //! - **A difference** turns masked rollbacks off for this replica's life, and the proven state at the base becomes the
 //!   base of an ordinary re-run, whose swap replaces everything since. No entry changed, so a wrong state's vector still
 //!   fits: every state kept above the base goes ([`ReplicaImpl::live_check_repair`], [`LiveCheck::repaired`]).
+//! - **A recheck that changes this replica's state** ([`ReplicaImpl::recheck`], after a desync) says the same of the masked
+//!   rollbacks since its frame, often before the next check: they go off too ([`LiveCheck::corrected`]).
 //! - **A change below the base** ends it. The next one is a state no check proved (counted: `rebased`), so an error
 //!   from before it shows only in the members' signatures.
 
 use super::*;
 use pe_seams::{MaskCheck, MaskCheckFailed};
 
-/// Seconds between checks. A machine that can't finish one in this time checks less often.
-const EVERY_S: u64 = 5;
 /// Seconds a base is kept at most, while no check can start (a re-run always in the way) or one doesn't end: the entry
 /// history is held from the base up. A check that then finds a difference has no history to put it right with: lost.
 const SPAN_S: u64 = 30;
@@ -64,6 +64,8 @@ struct Running<S> {
     epoch: u64,
     /// The base was given up for its age while this ran, and the entries from it with it.
     lapsed: bool,
+    /// Its base was a state of a line since replaced ([`LiveCheck::replaced`]): what it finds says nothing.
+    void: bool,
 }
 
 /// What a check found.
@@ -105,11 +107,11 @@ pub(super) struct LiveCheck<W: WorldModel> {
 }
 
 impl<W: WorldModel> LiveCheck<W> {
-    pub(super) fn new(rate: SimRate) -> LiveCheck<W> {
+    pub(super) fn new(rate: SimRate, every_s: u64) -> LiveCheck<W> {
         let hz = u64::from(rate.hz());
         LiveCheck {
             run: None,
-            every: EVERY_S * hz,
+            every: every_s * hz,
             span: SPAN_S * hz,
             off: false,
             base: None,
@@ -153,6 +155,30 @@ impl<W: WorldModel> LiveCheck<W> {
         (self.masked_to, self.proven) = (Frame(0), Frame(0));
         if let Some(r) = self.running.as_mut() {
             r.next = None;
+        }
+    }
+
+    /// A recheck from `at` found my state wrong, and its swap is going in: if a masked rollback ended above `at`, that is
+    /// taken for the cause, and there are no more of them. Before [`LiveCheck::replaced`], which forgets where they were.
+    pub(super) fn corrected(&mut self, at: Frame) {
+        if self.masked_to <= at {
+            return;
+        }
+        self.off = true;
+        self.counts.off = true;
+        self.counts.corrected += 1;
+        self.counts.corrected_from.get_or_insert(at);
+    }
+
+    /// A whole re-step replaces the line above `from`, which may have been wrong, whatever made it so. A base kept of it
+    /// goes, or the next check would step on from a wrong state, find the right line to differ, and bring the wrong one
+    /// back. A check under way from such a base ends as dropped. And no masked rollback stands above `from` any more.
+    pub(super) fn replaced(&mut self, from: Frame) {
+        self.changed(from);
+        self.masked_to = self.masked_to.min(from);
+        if let Some(r) = self.running.as_mut().filter(|r| r.from > from) {
+            r.void = true;
+            r.started.stop.store(true, Ordering::Release);
         }
     }
 
@@ -359,6 +385,10 @@ impl<W: WorldModel> ReplicaImpl<W> {
             return;
         }
         let Some(r) = self.play.running.take() else { return };
+        if r.void {
+            self.play.counts.dropped += 1;
+            return;
+        }
         if r.epoch != self.epoch {
             // Judged a history an import has replaced. What it found of the masking still stands.
             if let Some(Verdict::Differs(d)) = verdict {
@@ -490,7 +520,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 self.play.counts.waited += waited;
                 self.play.counts.waited_max = self.play.counts.waited_max.max(waited);
                 let (to, epoch) = (end.frame, self.epoch);
-                self.play.running = Some(Running { started, from, to, next, epoch, lapsed: false });
+                self.play.running = Some(Running { started, from, to, next, epoch, lapsed: false, void: false });
             }
             None => self.play.counts.dropped += 1,
         }

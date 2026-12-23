@@ -168,6 +168,10 @@ impl Scene {
         assert_eq!(live, whole, "from a state of the wrong line");
     }
 
+    fn recheck(&self) -> Option<pe_seams::Recheck> {
+        self.live.recheck.as_ref().map(|r| r.status)
+    }
+
     fn body(&self, n: usize) -> (pe_physics::Pose, ([f32; 3], [f32; 3])) {
         let (p, id) = (&self.live.physics, self.balls[n]);
         (p.pose(id).expect("a pose"), p.velocity(id).expect("a velocity"))
@@ -360,6 +364,89 @@ fn the_tail_never_rests_on_a_state_a_recheck_may_drop() {
     let h = s.live.horizon.expect("a horizon");
     s.late_from_a_kept_state(h.0 + 3);
     assert!(s.live.rerun_lost.is_none());
+}
+
+/// The check's own base goes with the other states of the wrong line, also where the recheck couldn't say that anything was
+/// wrong: the next check starts from the right line, finds nothing, and brings nothing back. Red: the base stays.
+#[test]
+fn a_recheck_leaves_the_check_no_base_of_the_wrong_line() {
+    // Below the floor when it comes, so the recheck's job takes it along; and no signature frame lies between the wrong
+    // rollback and it, so the recheck has nothing to compare.
+    const LATE_AT: u64 = 228;
+    let mut s = wrong_unchecked(246, 250);
+    assert!((211..LATE_AT).all(|f| f % s.live.sig_interval() != 0));
+    s.live = s.live.with_live_check_inline();
+    s.live.play.masked(Frame(210));
+    s.advance(247);
+    let base = s.live.play.holds().expect("a base");
+    assert!(base > Frame(210) && base < Frame(LATE_AT), "of the wrong line, below the late input: {base:?}");
+    s.live.play.due = Frame(10_000);
+    s.run(248, 300);
+    assert_eq!(s.live.play.holds(), Some(base));
+    s.live.recheck(Frame(198), &s.source).expect("a base below");
+    s.pusher = EntryBuilder::new(&TestKeys::new(5, 2), 1);
+    s.push(LATE_AT, 3);
+    s.until_swaps(1);
+    let status = s.live.recheck.as_ref().expect("a recheck").status;
+    assert!(status.done && !status.changed && !status.failed, "nothing compared: {status:?}");
+    assert!(s.live.play.holds().is_none_or(|b| b != base), "the base stayed");
+    s.live.play.due = Frame(s.now);
+    let next = s.now + 1;
+    s.run(next, next + 120);
+    let c = s.live.live_checks();
+    assert!(c.passed >= 1 && (c.failed, c.corrected, c.off) == (0, 0, false), "{c:?}");
+    let [whole, live] = s.whole();
+    assert_eq!(live, whole);
+}
+
+/// A member's desync has this replica recheck itself before the next check is due: that it was wrong turns masked
+/// rollbacks off as a failed check does, and no state of the wrong line is left to start from.
+#[test]
+fn a_recheck_that_changes_the_state_turns_masking_off() {
+    let wrong = |s: &mut Scene| {
+        s.run(1, 209);
+        s.live.play.due = Frame(10_000);
+        let before = s.body(BALL);
+        s.push(210 - LATE, BALL);
+        s.advance(210);
+        s.live.play.masked(s.live.frame);
+        before
+    };
+    let mut s = scene();
+    let before = wrong(&mut s);
+    s.leave_out(BALL, before);
+    s.run(211, 240);
+    let kept = |s: &Scene| -> Vec<_> {
+        let keys = s.live.ring.newest_at_or_before(s.live.frame).filter(|(f, _)| *f > Frame(210));
+        keys.map(|(f, k)| (f, k.image.clone())).collect()
+    };
+    let wrong_ones = kept(&s);
+    assert!(wrong_ones.len() > 1, "states of the wrong line");
+    let swaps = s.live.reruns().swaps;
+    s.live.recheck(Frame(198), &s.source).expect("a base below");
+    s.until_swaps(swaps + 1);
+    let c = s.live.live_checks();
+    assert!(s.recheck().is_some_and(|r| r.done && r.changed), "{:?}", s.recheck());
+    assert_eq!((c.corrected, c.failed, c.off, s.live.play.on()), (1, 0, true, false), "{c:?}");
+    assert_eq!(c.corrected_from, s.live.recheck.as_ref().map(|r| r.at));
+    let stays = |(f, k): &(Frame, Arc<_>)| wrong_ones.iter().any(|(g, w)| f == g && Arc::ptr_eq(k, w));
+    assert_eq!(kept(&s).iter().filter(|k| stays(k)).map(|k| k.0).collect::<Vec<_>>(), [], "states of the wrong line");
+    s.advance(s.now + 1);
+    let [whole, live] = s.whole();
+    assert_eq!(live, whole);
+    s.late_from_a_kept_state(215);
+
+    // Where the rollbacks were right, a recheck changes nothing and they stay on.
+    let mut s = scene();
+    wrong(&mut s);
+    s.run(211, 240);
+    s.live.recheck(Frame(198), &s.source).expect("a base below");
+    while s.recheck().is_some_and(|r| !r.done) {
+        assert!(s.now < 440, "never done");
+        s.advance(s.now + 1);
+    }
+    let c = s.live.live_checks();
+    assert_eq!((c.corrected, c.corrected_from, s.live.play.on()), (0, None, true), "{c:?}, {:?}", s.recheck());
 }
 
 /// A change below the base ends it. The new one has unproven rollbacks behind it, and is counted.
