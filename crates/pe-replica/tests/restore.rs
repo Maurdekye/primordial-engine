@@ -3113,6 +3113,75 @@ fn a_history_job_waits_on_h_inside_the_gap() {
     assert_eq!(live.grid_root(Frame(next)), oracle.grid_root(Frame(next)), "the oracle's line at {next}");
 }
 
+/// A history job based at 48 with the member's old base at 160 and h at `h`: this member, its source, the present, and the
+/// fault count.
+fn in_a_gap(h: u64) -> (ReplicaImpl<PeWorld>, Source, u64, u64) {
+    let (live, mut s, late) = small_pit(400, 16, 10_000, Some(0), Some(60));
+    let mut live = live.with_reruns().with_swaps(15);
+    drive(&mut live, &mut s, 160, Some(0), None);
+    s.add(late.expect("held back"));
+    s.changed = None;
+    let (mut oracle, mut all, _) = small_pit(400, 16, 10_000, None, None);
+    oracle.advance(Frame(160), &mut all);
+    let c48 = cut_at(&all, 5000, 48);
+    let import = full_import(&mut oracle, &mut all, &c48);
+    let (g, theirs) = (import.cut.at.frame, import.target_root);
+    s.kept = Frame(160);
+    assert_eq!(live.rerun_from_signed(g, theirs, import, &s), Ok(theirs));
+    s.horizon = Some(Frame(h));
+    let faults = live.faults();
+    (live, s, 160, faults)
+}
+
+/// Seen in a session: a player that hadn't settled for longer than its memory reaches back took a world. Agreement starts
+/// again from that only once it is live, so h stood below the source's kept start, the job waited for h at each frame
+/// above it, 30 s a frame, and nothing settled any more. A world taken waits for no h: it goes live at once, on the oracle's
+/// line. Red with the job not told so.
+#[test]
+fn a_world_taken_is_not_held_up_by_an_h_that_waits_for_it() {
+    let (mut live, mut s, mut present, faults) = in_a_gap(100);
+    pe_seams::Replica::history_is_taken(&mut live);
+    while live.reruns().history_swaps == 0 && present < 400 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    assert_eq!((live.reruns().history_swaps, live.faults()), (1, faults), "at {present}: {:?}", live.reruns());
+    let (mut oracle, mut all, _) = small_pit(400, 16, 10_000, None, None);
+    present += 16;
+    live.advance(Frame(present), &mut s);
+    oracle.advance(Frame(present), &mut all);
+    let next = present / 8 * 8;
+    assert_eq!(live.grid_root(Frame(next)), oracle.grid_root(Frame(next)), "the oracle's line at {next}");
+}
+
+/// A gap that fills slowly is waited for as long as h moves, whatever the time in all; one nobody fills any more is waited for
+/// 30 s once, not at each of its frames. Red with the wait never starting again as h moves: frames above h are read too
+/// early. Red with it starting again at each frame: the job never gets through.
+#[test]
+fn a_history_job_waits_for_a_gap_once_and_as_long_as_h_moves() {
+    let (mut live, mut s, mut present, faults) = in_a_gap(50);
+    let hz = u64::from(pe_seams::SimRate::DEFAULT.hz());
+    let copy = |live: &ReplicaImpl<PeWorld>, present: u64| {
+        let job = pe_seams::Replica::rerun_status(live).job.expect("the job runs");
+        present - job.gap
+    };
+    for h in [50, 60, 70] {
+        s.horizon = Some(Frame(h));
+        for _ in 0..10 * hz {
+            present += 2;
+            live.advance(Frame(present), &mut s);
+        }
+        assert!(copy(&live, present) <= h, "h at {h}, the copy at {}", copy(&live, present));
+    }
+    let from = present;
+    while live.reruns().history_swaps == 0 && present < from + 60 * hz {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    let took = (present - from) / hz;
+    assert_eq!((live.reruns().history_swaps, live.faults()), (1, faults), "after {took} s: {:?}", live.reruns());
+}
+
 /// (M2 A4, @engine-architect's condition 4) A change below g reported while a history job runs: the job can't take it
 /// (its base is g) and the new history holds no state below g. It is never silent, and no loss either: what the image
 /// lacks of it is noted, and the rest is in the image. Red before: a re-run with no base after the swap, counted as a

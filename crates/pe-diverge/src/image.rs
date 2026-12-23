@@ -334,7 +334,7 @@ impl Diverge {
 
     /// Donor: answer `asker` with my image at `frame` (from `Replica::hold_at`), signed by pe-app, with the heads and
     /// their chains' nonces; the image's parts are then served from `replica` as the asker pulls them, under the
-    /// signed key, as an open serve from the ask (4.5a). Only an ask surfaced as [`ImageEvent::Asked`] and not
+    /// signed key, as an open serve from the offer (4.5a). Only an ask surfaced as [`ImageEvent::Asked`] and not
     /// answered yet is answered. A frame outside the ask's bounds (above `at_or_below`, below `at_least`), a root whose
     /// state I don't hold, or a signature longer than [`MAX_SIG`] is refused `NotHeld` instead: the asker couldn't use
     /// it.
@@ -379,6 +379,7 @@ impl Diverge {
         }
         self.open_serve(asker, root, asked);
         self.name_served(replica, asked);
+        self.serve_offered(asker, root);
         self.images.checked_for.remove(&asker);
         self.counters.images_offered += 1;
         self.send(asker, Msg::ImageAt { at: key, root, sig, heads });

@@ -1899,6 +1899,129 @@ fn an_open_window_carries_no_repair_into_an_outage() {
     assert!(arrived, "the Repair arrives once the link is back");
 }
 
+/// What a link carried in ten seconds, each way (from A, from B).
+#[derive(Clone, Copy, Debug, Default)]
+struct Carried {
+    /// Actions of the ticks that arrived, in per cent of those sent in the time.
+    ticks: [usize; 2],
+    /// How old the oldest tick's Action still missing is at the end, ms.
+    late: [i64; 2],
+    /// Answers of 60 kB that arrived.
+    answers: [usize; 2],
+    /// How often the link had been silent for a second and came back.
+    silences: [usize; 2],
+}
+
+/// Two members whose link loses `loss` in 1,000 packets each way and is `delay_ms` long, dark for 2.5 s after 20 s. Each
+/// tick, each side sends the other an Action of 500 bytes, as two moving hands and a body make. From second 20 on, with
+/// `asks`, each also has an answer of 60 kB on its way at all times (256 of a player's actions: what a game that is behind
+/// asks for), the next one a round trip after the last arrived. What arrived in each ten seconds up to `seconds`.
+fn lossy(tweak: impl Fn(&mut Config), delay_ms: i64, loss: u64, asks: bool, seconds: usize) -> Vec<Carried> {
+    const TICKS: usize = 625; // ten seconds of 16 ms
+    let (mut net, a, b) = joined_with(tweak);
+    net.delay_ms = delay_ms;
+    // Lost: so late that it never comes. The same losses in every run.
+    let dice = std::cell::Cell::new(0x9e37_79b9_7f4a_7c15u64);
+    net.extra = Some(Box::new(move |_, _, _, _| {
+        let mut x = dice.get();
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        dice.set(x);
+        if x % 1_000 < loss { 1_000_000_000 } else { 0 }
+    }));
+    let sides = [a, b];
+    let keys = [net.nodes[a].key, net.nodes[b].key];
+    let mut out = Vec::new();
+    let mut sent_at: Vec<HostTime> = Vec::new();
+    let mut missing: [BTreeSet<u32>; 2] = [BTreeSet::new(), BTreeSet::new()];
+    let mut next_answer: [Option<HostTime>; 2] = [None, None];
+    let mut this = Carried::default();
+    for n in 0..seconds * TICKS / 10 {
+        if n == 2 * TICKS {
+            net.dead = vec![net.nodes[a].addr, net.nodes[b].addr];
+        } else if n == 2 * TICKS + 156 {
+            net.dead.clear();
+        }
+        for k in 0..2 {
+            let mut body = vec![1u8; 500];
+            body[..4].copy_from_slice(&(n as u32).to_le_bytes());
+            let now = net.now;
+            let core = &mut net.nodes[sides[k]].core;
+            core.send(keys[1 - k], Lane::Action, Bytes::from(body));
+            missing[k].insert(n as u32);
+            if asks && n >= 2 * TICKS && next_answer[k].is_none_or(|t| t <= now) {
+                core.send(keys[1 - k], Lane::Action, Bytes::from(vec![2u8; 60_000]));
+                next_answer[k] = Some(HostTime(i64::MAX));
+            }
+        }
+        sent_at.push(net.now);
+        net.run(16);
+        // Lost packets would pile up in the network's list.
+        let far = net.now.plus_nanos(100_000_000_000);
+        net.flight.retain(|f| f.0 < far);
+        for k in 0..2 {
+            let to = &mut net.nodes[sides[1 - k]];
+            for r in to.got.drain(..) {
+                if r.bytes.len() == 60_000 {
+                    this.answers[k] += 1;
+                    next_answer[k] = Some(net.now.plus_nanos(2 * delay_ms * 1_000_000));
+                } else {
+                    let i = u32::from_le_bytes([r.bytes[0], r.bytes[1], r.bytes[2], r.bytes[3]]);
+                    assert!(missing[k].remove(&i), "Action {i} arrived twice");
+                    this.ticks[k] += 1;
+                }
+            }
+            let ups = to.events.iter().filter(|e| matches!(e, NetEvent::LinkUp { .. })).count();
+            this.silences[k] += ups;
+            to.events.clear();
+        }
+        if (n + 1) % TICKS == 0 {
+            for k in 0..2 {
+                this.ticks[k] = this.ticks[k] * 100 / TICKS;
+                let oldest = missing[k].first().map(|i| sent_at[*i as usize]);
+                this.late[k] = oldest.map_or(0, |t| (net.now.0 - t.0) / 1_000_000);
+            }
+            out.push(std::mem::take(&mut this));
+        }
+    }
+    out
+}
+
+/// Every setting of the cure on the lines a session may have, printed ten seconds a line.
+#[test]
+#[ignore = "a measurement"]
+fn explore_a_lossy_link_with_both_sides_behind() {
+    let settings = [
+        ("as before", false, 0),
+        ("ACK", true, 0),
+        ("8 kB", false, 8_192),
+        ("ACK, 8 kB", true, 8_192),
+        ("ACK, 16 kB", true, 16_384),
+    ];
+    for (delay_ms, loss) in [(1, 30), (200, 30), (40, 5), (100, 10)] {
+        for asks in [false, true] {
+            for (name, ack, least) in settings {
+                let set = |c: &mut Config| {
+                    c.ack_past_window = ack;
+                    c.least_window = least;
+                };
+                eprintln!("== {delay_ms} ms one way, {loss} in 1,000 lost, answers {asks}: {name}");
+                for (i, c) in lossy(set, delay_ms, loss, asks, 120).iter().enumerate() {
+                    eprintln!(
+                        "{:>4} s: ticks {:?} %, oldest missing {:?} ms, answers {:?}, silences {:?}",
+                        (i + 1) * 10,
+                        c.ticks,
+                        c.late,
+                        c.answers,
+                        c.silences
+                    );
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn after_an_outage_the_missed_actions_arrive_within_a_second() {
     // The Actions sent into the outage are pe-net's own retransmissions (3.3), each on a timer that doubled through

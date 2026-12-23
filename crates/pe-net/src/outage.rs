@@ -16,12 +16,20 @@
 //! - **Time:** only the `now` quinn passes in, so the harness stays deterministic (8). `window()` has no `now`, so
 //!   the trip is decided on each send; the first send after `T_trip` is a tail-loss probe, which quinn sends
 //!   whatever the window says.
+//! - **An acknowledgement held back:** with the window full and data waiting, quinn sends nothing, not even the ACK of
+//!   what it has received [V, quinn-proto 0.11.19, `poll_transmit`]. With both sides so, each waits for the other's ACK
+//!   until its probe timer fires, the round trips measured include that wait, and the timers grow with them: the link
+//!   stays up and carries a packet or two a second. So the Core lets one packet past a full window for every two that
+//!   have come in, or for one after `max_ack_delay` ([`Outage::pass`], `ack_past_the_window` in the Core): it carries the ACK,
+//!   and data in the room left.
+//! - **The least window:** [`OutageConfig::floor`], what a link may have in flight however much it loses.
 //! - **The risk:** a real stall with no ACK for `T_trip` (a queue far longer than 3 RTTs) trips it too, and the
 //!   link then sends into the queue until an ACK comes back. pe-net's budget still bounds what it hands quinn.
 //!   And an outage longer than `T_idle` sends into a dead path all the way to the close.
 
 use std::any::Any;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use quinn_proto::RttEstimator;
@@ -36,12 +44,22 @@ pub struct OutageConfig {
     pub inner: Arc<dyn ControllerFactory + Send + Sync>,
     /// The least silence that trips it: `T_trip`'s floor.
     pub quiet: Duration,
+    /// The least window, in bytes: 0 for the inner controller's own (two packets).
+    pub floor: u64,
 }
 
 impl ControllerFactory for OutageConfig {
     fn build(self: Arc<Self>, now: Instant, current_mtu: u16) -> Box<dyn Controller> {
         let inner = self.inner.clone().build(now, current_mtu);
-        Box::new(Outage { inner, quiet: self.quiet, srtt: None, quiet_since: None, open: false })
+        Box::new(Outage {
+            inner,
+            quiet: self.quiet,
+            floor: self.floor,
+            srtt: None,
+            quiet_since: None,
+            open: false,
+            pass: Arc::new(AtomicBool::new(false)),
+        })
     }
 }
 
@@ -54,12 +72,20 @@ pub struct Outage {
     /// Since when nothing has been acknowledged while something is in flight; `None` with nothing in flight.
     quiet_since: Option<Instant>,
     open: bool,
+    floor: u64,
+    /// Set by the Core around one packet that goes past a full window for its ACK; shared with every clone.
+    pass: Arc<AtomicBool>,
 }
 
 impl Outage {
     /// Whether the window is open now.
     pub fn is_open(&self) -> bool {
         self.open
+    }
+
+    /// The switch that lets packets past the window while it is set ([`Outage::pass`]'s users set it for one packet).
+    pub(crate) fn pass(c: &dyn Controller) -> Option<Arc<AtomicBool>> {
+        Some(c.clone_box().into_any().downcast::<Outage>().ok()?.pass)
     }
 
     fn trip_after(&self) -> Duration {
@@ -102,7 +128,7 @@ impl Controller for Outage {
     }
 
     fn window(&self) -> u64 {
-        if self.open { OPEN } else { self.inner.window() }
+        if self.open || self.pass.load(Ordering::Relaxed) { OPEN } else { self.inner.window().max(self.floor) }
     }
 
     /// The inner controller's, never the open window: what pe-net's budget reads (4.1).
@@ -114,9 +140,11 @@ impl Controller for Outage {
         Box::new(Outage {
             inner: self.inner.clone_box(),
             quiet: self.quiet,
+            floor: self.floor,
             srtt: self.srtt,
             quiet_since: self.quiet_since,
             open: self.open,
+            pass: self.pass.clone(),
         })
     }
 
@@ -135,7 +163,7 @@ mod tests {
     use quinn_proto::congestion::CubicConfig;
 
     fn outage(now: Instant) -> Box<dyn Controller> {
-        let cfg = OutageConfig { inner: Arc::new(CubicConfig::default()), quiet: Duration::from_millis(300) };
+        let cfg = OutageConfig { inner: Arc::new(CubicConfig::default()), quiet: Duration::from_millis(300), floor: 0 };
         Arc::new(cfg).build(now, 1200)
     }
 
@@ -158,6 +186,25 @@ mod tests {
         assert_ne!(c.window(), OPEN);
         c.on_sent(ms(620), 1200, 5);
         assert_eq!(c.window(), OPEN);
+    }
+
+    #[test]
+    fn a_pass_opens_the_window_while_it_is_set_and_a_floor_keeps_it() {
+        let t0 = Instant::now();
+        let mut c = outage(t0);
+        let cubic = c.window();
+        let pass = Outage::pass(c.as_ref()).expect("an outage controller");
+        pass.store(true, Ordering::Relaxed);
+        assert_eq!((c.window(), c.metrics().congestion_window), (OPEN, cubic));
+        pass.store(false, Ordering::Relaxed);
+        assert_eq!(c.window(), cubic);
+        c.on_congestion_event(t0, t0, true, 1200);
+        assert_eq!(c.window(), 2400, "quinn's least window");
+        let inner = Arc::new(CubicConfig::default());
+        let floor = OutageConfig { inner, quiet: Duration::from_millis(300), floor: 8 * 1024 };
+        let mut c = Arc::new(floor).build(t0, 1200);
+        c.on_congestion_event(t0, t0, true, 1200);
+        assert_eq!((c.window(), c.metrics().congestion_window), (8 * 1024, 2400));
     }
 
     #[test]
