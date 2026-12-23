@@ -1,0 +1,40 @@
+diff --git a/crates/pe-agree/src/node.rs b/crates/pe-agree/src/node.rs
+index 8810069d62bab7dc443079dd739bee6a87ba4f7c..64e4c7f216ccda4dccc4982c86b732ef9f3f70cd 100644
+--- a/crates/pe-agree/src/node.rs
++++ b/crates/pe-agree/src/node.rs
+@@ -4683,7 +4683,7 @@ impl Node {
+     /// let in again looks like a member since the base, and what it did before it left would contradict what it announces
+     /// now: an honest player was taken for a cheater and removed for good.
+     fn membership_unknown(&self) -> bool {
+-        self.awaiting || self.relinking.is_some()
++        false
+     }
+ 
+     /// Whether `author`'s announcement, made in the game that came in at `back` (0: a member since the start), is of the
+@@ -4702,7 +4702,7 @@ impl Node {
+     /// player's new game announces itself before everyone has folded its return, and after one that was undone (@api-eng's
+     /// question, @engine-architect's rule). Two returns of one player at the same frame can't be told apart.
+     fn same_membership(&self, author: &MemberKey, back: Frame, named: &[pe_seams::ChainHead]) -> bool {
+-        if self.awaiting {
++        if true {
+             return true;
+         }
+         let base = self.fold.base();
+@@ -5524,7 +5524,7 @@ impl Node {
+         if author == self.me {
+             return;
+         }
+-        let back = self.announced_sigs.get(&author).map_or(Frame(0), |(back, _)| *back);
++        let back = Frame(0);
+         // What came in now shows that the announcement held is of a game this member doesn't know yet
+         // ([`Node::same_membership`]): it goes, whichever of the two came first.
+         if let Some(e) = only.filter(|e| e.entry.stamp < back)
+@@ -5647,7 +5647,7 @@ impl Node {
+             Some(o) if !o.by_return => Frame(opened.0.saturating_add(self.tolerance_frames())),
+             _ => opened,
+         }
+-        .max(heads.back);
++        .max(Frame(0));
+         let named = heads.chains.iter().find(|c| c.chain == e.entry.chain).map(|c| c.seq);
+         let st = e.entry.stamp;
+         if !(named.is_none_or(|seq| e.entry.seq > seq) && st < heads.next && st >= floor) {

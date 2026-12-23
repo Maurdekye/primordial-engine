@@ -1,0 +1,13 @@
+diff --git a/crates/pe-agree/src/node.rs b/crates/pe-agree/src/node.rs
+index 8810069d62bab7dc443079dd739bee6a87ba4f7c..1c0325072afada962dfbdb55345d5ed8820d33e2 100644
+--- a/crates/pe-agree/src/node.rs
++++ b/crates/pe-agree/src/node.rs
+@@ -4731,7 +4731,7 @@ impl Node {
+         };
+         chains.any(|key| {
+             !named.iter().any(|c| c.chain == key.chain)
+-                && (self.log.pruned_high(&key).is_some_and(|high| high >= start)
++                && (self.log.pruned_high(&key).is_some_and(|high| false && high >= start)
+                     || ends(&key).is_none_or(|end| end >= start)
+                         && (self.log.after_by_seq(&key, 0).flat_map(|(_, es)| es))
+                             .any(|e| e.entry.stamp >= start && e.entry.stamp < back))
