@@ -360,6 +360,10 @@ R18's failure again [@design-reviewer's High].
     build, so the peer's limit is the sender's own) [@design-reviewer's Lows on 9e71ac4c]. The peer's
     credit arrives in a packet, and each packet reruns the send path. pe-net gives the caller no signal of how
     much waits [I: a queue-depth signal is out of scope (coordinator)];
+  - an Action message on the stream path that is the same to the byte as one still waiting in its lane, or on a
+    stream the peer hasn't acknowledged whole, isn't queued again: a peer far behind asks for what it missed again
+    before the last answer has gone out, and the copies held up everything behind them for minutes. Only what is
+    still there counts, and all of that arrives, so nothing is forgotten;
   - at most `L_bulk` bytes per message. Larger transfers are split by the caller, for example by hash ranges of a
     blob's chunks.
 - **A request and its reply** are two messages. pe-diverge matches them by content (the root), as its spec says,
@@ -574,7 +578,9 @@ metrics: the outage probe (6.5) opens quinn's send gate during an outage, but ne
   queued per lane, the age of the oldest unacknowledged Protocol and Action messages, the Repair bytes read from the
   peer so far (`repair_in`, a message not yet whole among them), those that have left this machine's queues for it
   (`repair_out`), both from 0 on each new connection, and those the peer hasn't acknowledged whole (`repair_owed`). They
-  tell a pull and its donor that a large reply, which arrives only whole, is on its way (divergence.md 4.2).
+  tell a pull and its donor that a large reply, which arrives only whole, is on its way (divergence.md 4.2). So too
+  `answers_owed`: the bytes of the Action lane's large messages, the answers with missed entries, that the peer
+  hasn't acknowledged whole, by which pe-agree gives a player no more than its link soon carries (agreement.md).
 - **`LinkSaturated`** fires when the oldest unacknowledged Action message is older than `T_saturated`; `LinkOk`
   fires when that clears.
 - **pe-net only reports.** It removes and demotes nobody, so what to do with a slow member is pe-agree's and

@@ -200,6 +200,43 @@ fn what_a_member_never_got_stays_after_this_one_starts_from_a_newer_world() {
     assert!(all, "member 0 let go of what member 2 lacks from {from_seq} on: it sent {sent:?}");
 }
 
+/// A player who can't keep up asks for a world from a frame its memory has left. What it holds past that world's heads lies on
+/// disk, and one item stood for it at the lowest stamp any of it could have: so every such world was refused, though it
+/// left nothing out. The log on disk says what is there: nothing past a world with everything below its frame, a chain
+/// quiet for half a second before that among them; and the one entry past a head that lacks it. Red with the items taken as they
+/// are: one for each chain.
+#[test]
+fn a_world_from_below_memory_that_lacks_nothing_leaves_nothing_out() {
+    let mut s = Sim::with(3, 9331, short);
+    logs(&mut s);
+    s.per_frame = vec![Some((1, 0)); 3];
+    s.run(10_000);
+    (s.per_frame[2], s.every_ms[2]) = (None, 0);
+    s.run(10_500);
+    let g = present(&s);
+    s.per_frame[2] = Some((1, 0));
+    s.run(20_000);
+    let node = &s.nodes[0];
+    assert!(g.0 + 60 < node.kept_from().0, "the row needs frame {g:?} below memory ({:?})", node.kept_from());
+    let mut heads = super::admission::heads_below(&s, &[0, 1, 2], g);
+    let floors: Vec<bool> = heads
+        .iter()
+        .map(|h| h.seq < node.log_floor_for_test(&pe_log::ChainKey { author: h.author, chain: h.chain }))
+        .collect();
+    assert_eq!(floors, [true; 3], "entries of each chain past the heads have left memory");
+    assert_eq!(node.entries_past(&heads, g), Some(vec![]));
+    heads[1].seq -= 1;
+    let past = node.entries_past(&heads, g).expect("read");
+    assert_eq!(past.iter().map(|(c, q, _)| (*c, *q)).collect::<Vec<_>>(), [(heads[1].chain, heads[1].seq + 1)]);
+    // Only so much is read between two ticks, however often it is asked: then the items stay, and the world is refused.
+    heads[1].seq += 1;
+    let refused = (0..200).filter(|_| node.entries_past(&heads, g) != Some(vec![])).count();
+    assert!(refused > 100, "{refused} of 200 refused");
+    let (at, clock) = (HostTime(s.now + 1), s.clock);
+    let _ = s.nodes[0].tick(at, &clock);
+    assert_eq!(s.nodes[0].entries_past(&heads, g), Some(vec![]), "read again after a tick");
+}
+
 /// A kick ends what the log is kept for on a silent member's account.
 #[test]
 fn a_kick_lets_the_silent_member_s_absence_go() {

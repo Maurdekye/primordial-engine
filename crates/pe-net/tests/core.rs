@@ -439,6 +439,54 @@ fn a_repair_message_on_its_way_shows_in_the_link_stats() {
     assert!((100_000..100_020).contains(&at_b.repair_in), "all of it and its framing: {at_b:?}");
 }
 
+/// How much of answers with missed entries is on its way to a peer: from the moment one is given, on a stream or before it,
+/// until the peer has acknowledged all of it. A small live message counts in none of it, and neither does Repair. Red
+/// counting the lane's queue alone, which an answer leaves at once.
+#[test]
+fn answers_on_their_way_show_in_the_link_stats() {
+    let (mut net, a, b) = joined();
+    let kb = net.nodes[b].key;
+    net.shaper = Some(Shaper::new(25_000, 8_000));
+    net.nodes[a].core.send(kb, Lane::Action, Bytes::from(vec![1u8; 30]));
+    net.nodes[a].core.send(kb, Lane::Repair, Bytes::from(vec![2u8; 5_000]));
+    assert_eq!(net.nodes[a].core.link(kb).answers_owed, 0);
+    net.nodes[a].core.send(kb, Lane::Action, Bytes::from(vec![3u8; 40_000]));
+    net.nodes[a].core.send(kb, Lane::Action, Bytes::from(vec![4u8; 20_000]));
+    let owed = |net: &Net| net.nodes[a].core.link(kb).answers_owed;
+    assert_eq!(owed(&net), 60_000);
+    net.run(500);
+    assert!((60_000..60_020).contains(&owed(&net)), "on streams, with their framing: {}", owed(&net));
+    for _ in 0..40 {
+        net.run(500);
+    }
+    assert_eq!(net.nodes[b].got.len(), 4, "all arrived");
+    assert_eq!(owed(&net), 0);
+}
+
+/// A player far behind on a thin link asks for what it missed again and again, long before the answer is there. The answer
+/// crosses the link once, though it left its lane's queue at the first ask, and a world asked for meanwhile comes right after
+/// it. Once it has arrived, it is sent again to whoever asks. Red comparing with the lane's queue alone: a stream is free
+/// for each of the first 64 copies.
+#[test]
+fn an_answer_on_its_way_is_not_sent_again() {
+    let (mut net, a, b) = joined();
+    let kb = net.nodes[b].key;
+    let answer = Bytes::from(vec![5u8; 37_000]);
+    net.shaper = Some(Shaper::new(25_000, 8_000));
+    for _ in 0..50 {
+        net.nodes[a].core.send(kb, Lane::Action, answer.clone());
+        net.run(20);
+    }
+    net.nodes[a].core.send(kb, Lane::Repair, Bytes::from(vec![3u8; 10_000]));
+    let got = |net: &Net, lane: Lane| net.nodes[b].got.iter().filter(|r| r.lane == lane).count();
+    assert_eq!(got(&net, Lane::Action), 0, "still on its way");
+    net.run(15_000);
+    assert_eq!((got(&net, Lane::Action), got(&net, Lane::Repair)), (1, 1));
+    net.nodes[a].core.send(kb, Lane::Action, answer.clone());
+    net.run(10_000);
+    assert_eq!(got(&net, Lane::Action), 2, "asked for again after it arrived");
+}
+
 /// More stream messages than the peer's stream limit (`N_streams_in`, 64) all arrive, each once: a message whose
 /// stream quinn can't open yet waits for the peer's credit (3.5), it is never dropped (@engine-architect's finding).
 #[test]
