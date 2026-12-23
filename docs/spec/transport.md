@@ -577,7 +577,9 @@ metrics: the outage probe (6.5) opens quinn's send gate during an outage, but ne
   queued per lane, the age of the oldest unacknowledged Protocol and Action messages, the Repair bytes read from the
   peer so far (`repair_in`, a message not yet whole among them), those that have left this machine's queues for it
   (`repair_out`), both from 0 on each new connection, and those the peer hasn't acknowledged whole (`repair_owed`). They
-  tell a pull and its donor that a large reply, which arrives only whole, is on its way (divergence.md 4.2).
+  tell a pull and its donor that a large reply, which arrives only whole, is on its way (divergence.md 4.2). So too
+  `answers_owed`: the bytes of the Action lane's large messages, the answers with missed entries, that the peer
+  hasn't acknowledged whole, by which pe-agree gives a player no more than its link soon carries (agreement.md).
 - **`LinkSaturated`** fires when the oldest unacknowledged Action message is older than `T_saturated`; `LinkOk`
   fires when that clears.
 - **pe-net only reports.** It removes and demotes nobody, so what to do with a slow member is pe-agree's and

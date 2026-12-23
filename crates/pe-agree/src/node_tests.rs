@@ -2386,6 +2386,66 @@ fn pacing_never_holds_back_a_healthy_member_at_the_lag_cap() {
     }
 }
 
+/// Seen in an ordinary session: a player back from two minutes asked for what it missed again before the answers were there,
+/// each time from a little further on, so no two were alike. Every ask was answered, and the queue to it grew to 22 MB,
+/// seven eighths of it repeats. While enough is on its way it gets no more: by range, by id or from disk. A live entry goes
+/// out all the same, an ask left unanswered costs the asker nothing of its allowance, and once there is room the next one is
+/// answered. Red with every ask answered.
+#[test]
+fn a_player_with_enough_answers_on_their_way_gets_no_more_until_there_is_room() {
+    use crate::codec::{MAX_FETCH, Wire, decode, encode};
+    let mut s = Sim::new(4, 51);
+    s.clock = Clock(120);
+    s.per_frame = vec![Some((2, 0)); 4];
+    s.run(4_000);
+    let (key, _) = s.nodes[0].own_head().expect("entries");
+    let (k3, clock) = (s.keys.key(3), s.clock);
+    let at = |f: u64| s.nodes[1].entries_at(Frame(f)).unwrap_or(&[]);
+    let id = (0..400).flat_map(at).find(|e| e.entry.author == key.author).expect("held").id();
+    let range = |from_seq| {
+        encode(&Wire::FetchRange { author: key.author, chain: key.chain, from_seq, count: MAX_FETCH as u32 })
+    };
+    let node = &mut s.nodes[1];
+    let mut now = s.now;
+    // One round of ten asks, no two alike, with `owed` on its way as the driver says: how many messages answer them.
+    let mut round = |node: &mut Node, owed: Option<u64>| {
+        now += 5 * SEC;
+        let at = HostTime(now);
+        let _ = node.tick(at, &clock);
+        node.answers_owed(owed.map(|b| (k3, b)).into_iter().collect());
+        for n in 0..9 {
+            node.receive(k3, Lane::Protocol, &range(1 + n), at).expect("taken");
+        }
+        node.receive(k3, Lane::Protocol, &encode(&Wire::FetchEntries(vec![id])), at).expect("taken");
+        let answers = |o: &pe_seams::agree::Outgoing| {
+            let of = |es: &[SignedEntry]| es.iter().any(|e| e.entry.author == key.author);
+            o.to == k3 && matches!(decode(&o.bytes), Ok(Wire::Entries(es)) if of(&es))
+        };
+        (node.tick(at, &clock).iter().filter(|o| answers(o)).count(), at)
+    };
+    let held = |node: &Node| Agreement::stats(node).answers_held;
+    let most = crate::node::ANSWERS_OWED_MOST;
+    let (none, at) = round(node, Some(most + 1));
+    assert_eq!((none, held(node)), (0, 10));
+    let burst = node.config().rate_budget(120).burst as usize;
+    assert_eq!(node.may_serve(k3, usize::MAX, false, at), burst, "its allowance is whole");
+    // Right at the limit there's room for one more, and that one counts at once.
+    assert_eq!((round(node, Some(most)).0, held(node)), (1, 19));
+    // The figures are replaced as a whole: a player no longer named, on a new link say, has nothing on its way.
+    assert!(round(node, None).0 > 1, "answered again");
+    // A live entry isn't an answer.
+    let _ = round(node, Some(u64::MAX / 2));
+    let at = HostTime(s.now + 25 * SEC);
+    let _ = s.nodes[1].tick(at, &clock);
+    let own = s.builders[1].next_unsigned(Class::Input, clock.frame_at(at).expect("now"), Bytes::from_static(b"live"));
+    s.nodes[1].submit(own).expect("submitted");
+    let me = s.keys.key(1);
+    let live = s.nodes[1].tick(at, &clock).into_iter().any(|o| {
+        o.to == k3 && matches!(decode(&o.bytes), Ok(Wire::Entries(es)) if es.iter().any(|e| e.entry.author == me))
+    });
+    assert!(live, "the live entry goes out");
+}
+
 #[test]
 fn a_member_repeating_range_refetches_gets_bounded_entries_back() {
     // Medium 2 and its later Low 1: a member asking for 256 entries every millisecond, cycling over three authors'

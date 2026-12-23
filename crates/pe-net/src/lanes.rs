@@ -819,6 +819,11 @@ impl Link {
         out
     }
 
+    /// The bytes of `lane`'s messages that wait here for a stream of their own.
+    pub fn waiting_for_streams(&self, lane: Lane) -> u64 {
+        self.streams[lane as usize].iter().map(|(_, b)| b.len() as u64).sum()
+    }
+
     /// Bytes queued per lane, and the age of the oldest unacknowledged Protocol and Action messages (4.4).
     pub fn queued(&self, now: HostTime) -> ([u64; 5], [Duration; 2]) {
         let mut q = [0u64; 5];
