@@ -3,6 +3,10 @@
 A public release is built from one commit of main, in four steps. The Release appears only in the last one,
 and the last one runs only on the user's go.
 
+If a fault is found after main has gone on, the fix goes on a branch of its own, `release/v<x.y.z>`, on top of the
+commit the release was cut from. The workflow and `release.sh` take a commit of that branch as they take one of main.
+The same fix also lands on main.
+
 Steps 1 to 3 run in the `release` workflow (`.github/workflows/release.yml`, started by hand with the commit
 and the version) on GitHub's hosted runners, so the binaries name only the runners' folders. It builds,
 smoke-checks (pe-app headless for five seconds; both kits must print the same build id), stages and scans, and

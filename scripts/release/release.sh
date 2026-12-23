@@ -5,15 +5,16 @@
 # usage: bash scripts/release/release.sh <staged dir> --repo <owner/name> --tag <vX.Y.Z> --target <public sha>
 #          --title <text> --notes <file> [--prerelease] [--terms <file>] [--allow <file>] [--publish]
 #   <staged dir>  holds SHA256SUMS and the archives it lists.
-#   --target      the commit on the PUBLIC repository's main that the tag names (the publishing step rewrites
-#                 SHAs, so it is not the local commit: find it by tree and message).
+#   --target      the commit on the PUBLIC repository that the tag names, on its main or on the version's own branch
+#                 release/<tag> (the publishing step rewrites SHAs, so it is not the local commit: find it by tree and
+#                 message).
 #   --terms/--allow  for scripts/release/assetscan.py (default: $PE_PUBLISH_TERMS, else scripts/publish_terms.local).
 #
 # Checks, in order, all of which must pass before anything is created:
 #   1. every archive matches SHA256SUMS;
 #   2. assetscan.py passes over every file in every archive;
 #   3. gitleaks (when installed) finds nothing in the unpacked archives;
-#   4. <target> is on the public repository's main, and neither the release nor the tag exists yet;
+#   4. <target> is on the public repository's main or on release/<tag>, and neither the release nor the tag exists yet;
 #   5. the kits were built from <target>: build-id.txt (the kits' first line, "... (commit <12 hex>)") names it.
 # With --publish it then creates the release as a DRAFT, downloads its assets again and compares them byte for byte
 # with the staged ones, and only then publishes it. A failed comparison leaves the draft for a person to inspect.
@@ -83,14 +84,20 @@ done
 "$gl" dir --no-banner --redact "$u" || die "gitleaks found something in the unpacked archives"
 echo "== 4. GitHub (read-only)"
 [ "$(gh api "repos/$repo/commits/$target" --jq .sha)" = "$target" ] || die "$target isn't on $repo"
-st=$(gh api "repos/$repo/compare/$target...main" --jq .status)
-[[ $st == ahead || $st == identical ]] || die "$target isn't on $repo's main (compare: $st)"
+on= said=
+for b in main "release/$tag"; do
+  # compare's status is about the branch, seen from the target. A branch that doesn't exist is no answer.
+  st=$(gh api "repos/$repo/compare/$target...$b" --jq .status 2> /dev/null) || st="no such branch"
+  if [[ $st == ahead || $st == identical ]]; then on=$b; break; fi
+  said="$said $b: $st;"
+done
+[ -n "$on" ] || die "$target is on neither $repo's main nor its release/$tag (compare:$said)"
 ! gh release view "$tag" -R "$repo" > /dev/null 2>&1 || die "the release $tag already exists"
 ! gh api "repos/$repo/git/refs/tags/$tag" > /dev/null 2>&1 || die "the tag $tag already exists"
 
 cmd=(gh release create "$tag" -R "$repo" --target "$target" --title "$title" --notes-file "$notes" --draft ${pre:+"$pre"}
      "${assets[@]}")
-echo "checks ok: ${#assets[@]} assets match SHA256SUMS and pass the scans; $target is on $repo's main; no $tag yet."
+echo "checks ok: ${#assets[@]} assets match SHA256SUMS and pass the scans; $target is on $repo's $on; no $tag yet."
 echo "would run: ${cmd[*]}"
 [ -n "$publish" ] || { echo "DRY RUN: nothing was created."; exit 0; }
 
