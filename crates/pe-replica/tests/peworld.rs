@@ -5425,7 +5425,8 @@ fn in_time(entries: Vec<SignedEntry>) -> Vec<(u64, SignedEntry)> {
     entries.into_iter().map(|e| (e.entry.stamp.0.saturating_sub(1), e)).collect()
 }
 
-/// A box falls on its edge, tumbles and sleeps. Before that a late ball lands on another and marks it corrected, in one view.
+/// A box falls on its edge, tumbles and sleeps, and a part under it goes along. Before that a late ball lands on another
+/// and marks it corrected, in one view.
 #[test]
 fn a_kept_view_shows_a_fall_a_rest_and_a_correction() {
     let world = || {
@@ -5435,17 +5436,21 @@ fn a_kept_view_shows_a_fall_a_rest_and_a_correction() {
         w.insert(oid(BALL), Transform::at(pos(5.0, 1.0, 0.0)).with_rot(turned)).expect("its place");
         w.insert(oid(BALL), dynamic()).expect("its body");
         w.insert(oid(BALL), cuboid([0.2, 0.1, 0.15])).expect("its shape");
+        // It has no row that changes in the fall.
+        w.create(oid(PART), Some(oid(BALL)), keys().key(0), GENESIS).expect("a part");
+        w.insert(oid(PART), Transform::local([0.5, 0.0, 0.0])).expect("its place in the box");
         w
     };
     let mut entries = in_time(scene());
     entries[1].0 = 60;
-    let mut boxes = Vec::new();
+    let (mut boxes, mut parts) = (Vec::new(), Vec::new());
     let (mut corrected, mut stopped) = (0, 0);
     let r = kept_as_whole(world, entries, 600, |_, r| {
         let v = r.view();
         corrected += usize::from(v.objects.iter().any(|o| o.flags.contains(pe_seams::ViewFlags::CORRECTED)));
         // Two replicas a frame: twenty back is this one's view ten frames ago.
         let now = v.object(oid(BALL)).expect("drawn").clone();
+        parts.push(v.object(oid(PART)).expect("listed").pos);
         let then = boxes.len().checked_sub(20).map(|i: usize| &boxes[i]);
         let asleep = !r.physics().is_awake(oid(BALL)).expect("a body");
         stopped += usize::from(asleep && then.is_some_and(|t| *t != now));
@@ -5453,6 +5458,7 @@ fn a_kept_view_shows_a_fall_a_rest_and_a_correction() {
     });
     assert_eq!(corrected, 2, "one view of each replica shows the correction");
     assert!(stopped > 0, "a sleeping box whose entry ten views back is another");
+    assert_ne!(parts.first(), parts.last(), "the part went along");
     assert_eq!(r.whole_views(), 1, "only the first view was built whole");
 }
 
