@@ -1918,11 +1918,19 @@ pub struct MemberHook {
     unjudged: Vec<(MemberKey, MemberKey, HostTime)>,
     /// A new member's dials to the members it has no link to ([`MESH_FOR`]), if this machine has just joined.
     mesh: Option<Mesh>,
-    /// Where the peers introduced to this machine while it joined are ([`Met`]), kept while its mesh runs.
+    /// Where the peers introduced to this machine while it joined are ([`Met`]), kept while its mesh runs, and after it for
+    /// those that are members by then.
     met: Met,
     /// The peers whose link came up since this hook started. A link that drops stays here: pe-net redials an
     /// established link itself (transport.md 6.5), so the mesh's dials are only for links that never came up.
     linked: BTreeSet<MemberKey>,
+    /// The peers whose link is up, as far as this hook has heard: one up before it started is missing here, and pe-net
+    /// skips the dials to it.
+    up: BTreeSet<MemberKey>,
+    /// The present members with no link here, and when each is dialled next ([`UNLINKED_GAP`]).
+    unlinked: BTreeMap<MemberKey, HostTime>,
+    /// Of those, the ones a dial of which failed and was logged: once until the link is up again.
+    unanswered: BTreeSet<MemberKey>,
     /// [`BLIND`]'s end for this member, once its first introduction arrived (tests only).
     #[cfg(test)]
     blind_until: Option<Option<HostTime>>,
@@ -1996,11 +2004,18 @@ pub const MESH_FOR: Duration = Duration::from_secs(60);
 /// The gap between those dials' rounds. A dial still connecting or held isn't repeated (pe-net's `dial_member`).
 pub const MESH_GAP: Duration = Duration::from_secs(2);
 
+/// How long a present member may be without a link here before this machine dials it, and the gap between those dials,
+/// for as long as the session runs ([`MemberHook::tick_unlinked`], transport.md 6.7). As pe-net's `T_redial_slow`: two
+/// members behind routers that forget a mapping after about 30 s meet only if both keep dialling within that [I]. pe-net
+/// skips a dial while one is still connecting, which into a dead path is up to its `T_idle` (30 s), repeating its first
+/// packet meanwhile.
+pub const UNLINKED_GAP: Duration = Duration::from_secs(15);
+
 /// The peers a joining machine was introduced to, and at which addresses (transport.md 6.7, "Joiners let in together"):
 /// another joiner let in beside it is in no welcome it ever got, so this is the only place its address comes from. An
 /// address is dialled only once this machine's own fold has its key among the members, and the dial is pinned to that
 /// key: an introduction makes nobody a member. At most [`MAX_HELD`] keys, each with at most [`MAX_MET`] addresses, and
-/// gone when the mesh ends (@engine-architect).
+/// gone when the mesh ends (@engine-architect), but for the present members': [`MemberHook::tick_unlinked`] dials them on.
 #[derive(Debug, Default)]
 struct Met {
     addrs: BTreeMap<MemberKey, Vec<SocketAddr>>,
@@ -2040,6 +2055,16 @@ impl Met {
             *met = kept;
         }
     }
+}
+
+/// Where to dial `k`: what it lists (`book`), and where it was introduced too, as what it lists may be only its addresses
+/// at home.
+fn where_is(book: &BTreeMap<MemberKey, Vec<SocketAddr>>, met: &Met, k: &MemberKey) -> Vec<SocketAddr> {
+    let mut addrs = book.get(k).cloned().unwrap_or_default();
+    let more: Vec<SocketAddr> =
+        met.addrs.get(k).into_iter().flatten().filter(|a| !addrs.contains(a)).copied().collect();
+    addrs.extend(more);
+    addrs
 }
 
 /// A new member's dials to the members it has no link to, and the next round.
@@ -2114,6 +2139,9 @@ impl MemberHook {
             mesh: None,
             met: Met::default(),
             linked: BTreeSet::new(),
+            up: BTreeSet::new(),
+            unlinked: BTreeMap::new(),
+            unanswered: BTreeSet::new(),
             #[cfg(test)]
             blind_until: None,
             me,
@@ -2479,7 +2507,8 @@ impl MemberHook {
         let Some(m) = self.mesh.as_mut() else { return };
         if !members.is_empty() && now >= *m.until.get_or_insert(now.plus(mesh_for(self.me))) {
             self.mesh = None;
-            self.met = Met::default();
+            self.met.by.clear();
+            self.met.addrs.retain(|k, _| members.contains(k));
             return;
         }
         // A player let in beside this one, now a member in its fold: its address goes in the book, for the dials below
@@ -2505,18 +2534,48 @@ impl MemberHook {
         let missing: Vec<(MemberKey, Vec<SocketAddr>)> = members
             .iter()
             .filter(|k| **k != self.me && **k != DEV_MEMBER && !self.linked.contains(k))
-            .map(|k| {
-                // Where it was introduced too: what it lists may be only its addresses at home.
-                let mut addrs = self.book.get(k).cloned().unwrap_or_default();
-                let met = self.met.addrs.get(k).into_iter().flatten();
-                addrs.extend(met.filter(|a| self.book.get(k).is_none_or(|b| !b.contains(a))));
-                (*k, addrs)
-            })
+            .map(|k| (*k, where_is(&self.book, &self.met, k)))
             .filter(|(_, addrs)| !addrs.is_empty())
             .collect();
         for (peer, addrs) in missing {
             self.command(Command::Connect { peer, addrs });
         }
+    }
+
+    /// Every member's dials, for as long as the session runs: each present member without a link here for
+    /// [`UNLINKED_GAP`] is dialled, and again each such gap. pe-net redials a link that dropped by itself (transport.md
+    /// 6.5) and skips these dials while an attempt of its own is out. They are for the links it doesn't: one that never
+    /// came up, since the other was out of touch for the whole of [`MESH_FOR`] or refused every dial in it, and one it
+    /// gave up. Both sides dial: behind routers, two may meet only so.
+    fn tick_unlinked(&mut self, members: &[MemberKey]) {
+        if self.left {
+            return;
+        }
+        let (now, me) = (self.now, self.me);
+        let up = &self.up;
+        let missing = |k: &MemberKey| *k != me && *k != DEV_MEMBER && !up.contains(k);
+        self.unlinked.retain(|k, _| members.contains(k) && missing(k));
+        let mut due = Vec::new();
+        for k in members.iter().filter(|k| missing(k)) {
+            let next = self.unlinked.entry(*k).or_insert(now.plus(UNLINKED_GAP));
+            if now >= *next {
+                *next = now.plus(UNLINKED_GAP);
+                due.push(*k);
+            }
+        }
+        for peer in due {
+            let addrs = where_is(&self.book, &self.met, &peer);
+            if !addrs.is_empty() {
+                self.command(Command::Connect { peer, addrs });
+            }
+        }
+    }
+
+    /// Whether `l` says again that a member this machine has no link to doesn't answer: its dials go on for as long as
+    /// the session does, and the log says so once.
+    fn unanswered_again(&mut self, l: &Lifecycle) -> bool {
+        matches!(l, Lifecycle::Refused { peer, refusal, by_me: false }
+            if refusal.code == CloseCode::Fault && self.unlinked.contains_key(peer) && !self.unanswered.insert(*peer))
     }
 
     /// [`BLIND`]: `None` for a blind member, from its first introduction until its time is up.
@@ -2734,6 +2793,7 @@ impl NetHook for MemberHook {
             }
             NetEvent::LinkDown { peer } => {
                 crate::err!("net: link to {} down", short(peer));
+                self.up.remove(peer);
                 let members = agree.present();
                 if let Some(i) = &mut self.inviter {
                     i.on_link_down(*peer, &members);
@@ -2743,6 +2803,8 @@ impl NetHook for MemberHook {
             NetEvent::LinkUp { peer } => {
                 crate::err!("net: link to {} up", short(peer));
                 self.linked.insert(*peer);
+                self.up.insert(*peer);
+                self.unanswered.remove(peer);
                 if let Some(i) = &mut self.inviter {
                     i.on_link_up(*peer);
                 }
@@ -2786,7 +2848,9 @@ impl NetHook for MemberHook {
                 }
                 _ => {}
             }
-            log_lifecycle_after(&l, self.left);
+            if !self.unanswered_again(&l) {
+                log_lifecycle_after(&l, self.left);
+            }
         }
         // (Q6) The browse server's answers, to pe-net.
         if let Some(s) = self.serve.clone() {
@@ -2795,7 +2859,9 @@ impl NetHook for MemberHook {
             }
         }
         self.tick_joiners(introduced, &*agree);
-        self.tick_mesh(&agree.present());
+        let present = agree.present();
+        self.tick_mesh(&present);
+        self.tick_unlinked(&present);
         if let Some(i) = &mut self.inviter {
             // A member without an admin grant lets nobody in (M2 F5 piece A).
             // The grant from this member's own fold at its present (@coordinator-opus's ruling, F5 on the switch), not
@@ -3771,6 +3837,127 @@ mod tests {
         hook.now = hook.now.plus(MESH_FOR);
         hook.tick_mesh(&[d.me, b.me]);
         assert!(hook.mesh.is_none() && hook.met.addrs.is_empty(), "it ends");
+    }
+
+    /// (@ticket:primordial-engine/two-players-never-get-their-direct-link-back-whe) B, a present member, was out of touch
+    /// for the whole of D's mesh. D dials it on, after the mesh and where it never had one, as the session's first machine
+    /// doesn't: a gap after it was first found missing, again each gap, never sooner, and whatever B refuses it with. The
+    /// link comes up, the dials end, and they go on once it is closed. None goes to a key that is no member, or once D has
+    /// left. Red with the dials ending with the mesh: nobody dialled B ever again.
+    #[test]
+    fn a_present_member_without_a_link_is_dialled_for_as_long_as_the_session_runs() {
+        struct Empty;
+        impl WorldFacts for Empty {
+            fn holds_scripts(&self) -> bool {
+                false
+            }
+            fn join_scripts(&self) -> Vec<JoinScript> {
+                Vec::new()
+            }
+        }
+        fn tick(hook: &mut MemberHook, node: &mut Node, later: Duration) {
+            let now = hook.now.plus(later);
+            hook.on_tick(now, node, &Empty);
+        }
+        fn asked(b: &mut Endpoint, d: MemberKey, wait: Duration) -> bool {
+            let until = Instant::now() + wait;
+            loop {
+                if b.handle.events().iter().any(|e| matches!(e, NetEvent::JoinRequest { peer, .. } if *peer == d)) {
+                    return true;
+                }
+                if Instant::now() >= until {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        let (long, short) = (Duration::from_secs(10), Duration::from_millis(400));
+        for joined in [true, false] {
+            let (mut d, mut b, mut hook, mut node) = awaiting_donor(true);
+            let (me, them) = (d.me, b.me);
+            let mut table = vec![(me, pe_seams::ROLE_ADMIN | 1), (them, 1)];
+            table.sort();
+            Agreement::rebase(&mut node, pe_seams::Frame(600), &table, &[]).expect("a base");
+            assert!(node.present().contains(&them));
+            let refuse = |b: &mut Endpoint, refusal: Refusal| {
+                b.command(Command::Refuse { peer: me, refusal }).unwrap();
+                std::thread::sleep(Duration::from_millis(300));
+            };
+            if joined {
+                tick(&mut hook, &mut node, Duration::ZERO);
+                assert!(asked(&mut b, me, long), "the mesh's dial");
+                refuse(&mut b, not_admitted(me));
+                tick(&mut hook, &mut node, MESH_FOR);
+                assert!(hook.mesh.is_none(), "the mesh is over");
+                assert!(asked(&mut b, me, long), "not dialled as the mesh ends");
+                refuse(&mut b, not_admitted(me));
+            } else {
+                hook.mesh = None;
+                tick(&mut hook, &mut node, Duration::ZERO);
+            }
+            assert!(!asked(&mut b, me, short), "joined {joined}: dialled at once");
+            for refusal in [not_admitted(me), Refusal::removed(), not_admitted(me)] {
+                let round = format!("joined {joined}, {:?}", refusal.code);
+                tick(&mut hook, &mut node, UNLINKED_GAP);
+                assert!(asked(&mut b, me, long), "{round}: not dialled");
+                refuse(&mut b, refusal);
+                tick(&mut hook, &mut node, UNLINKED_GAP / 3);
+                assert!(!asked(&mut b, me, short), "{round}: dialled again too soon");
+            }
+            // B takes the next one: the link is up, and the dials end.
+            tick(&mut hook, &mut node, UNLINKED_GAP);
+            assert!(asked(&mut b, me, long), "joined {joined}: not dialled after the refusals");
+            b.command(Command::Admit { peer: me, welcome: hook.welcome.clone() }).unwrap();
+            let until = Instant::now() + long;
+            while !hook.up.contains(&them) {
+                for e in d.handle.events() {
+                    hook.on_event(&e, &mut node, &Empty);
+                }
+                assert!(Instant::now() < until, "joined {joined}: no link after the refusals");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            tick(&mut hook, &mut node, UNLINKED_GAP * 2);
+            assert!(hook.unlinked.is_empty() && !asked(&mut b, me, short), "joined {joined}: dialled though linked");
+            // B closes it, which pe-net doesn't redial.
+            refuse(&mut b, not_admitted(me));
+            let until = Instant::now() + long;
+            while hook.up.contains(&them) {
+                for e in d.handle.events() {
+                    hook.on_event(&e, &mut node, &Empty);
+                }
+                assert!(Instant::now() < until, "joined {joined}: the link stands");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            tick(&mut hook, &mut node, Duration::ZERO);
+            tick(&mut hook, &mut node, UNLINKED_GAP);
+            assert!(asked(&mut b, me, long), "joined {joined}: a closed link isn't dialled again");
+            refuse(&mut b, not_admitted(me));
+            // No member any more, or D left: no dial.
+            hook.tick_unlinked(&[me]);
+            assert!(hook.unlinked.is_empty(), "no member any more");
+            tick(&mut hook, &mut node, Duration::ZERO);
+            hook.left = true;
+            tick(&mut hook, &mut node, UNLINKED_GAP * 2);
+            assert!(!asked(&mut b, me, short), "joined {joined}: dialled after this member left");
+        }
+    }
+
+    /// A member that never answers is dialled on for hours, and the log says so once until its link was up again. A refusal
+    /// is said each time.
+    #[test]
+    fn a_member_that_does_not_answer_is_logged_once() {
+        let (_d, b, mut hook, _node) = awaiting_donor(true);
+        let failed = |code| Lifecycle::Refused {
+            peer: b.me,
+            refusal: Refusal { code, detail: "timed out".into() },
+            by_me: false,
+        };
+        assert!(!hook.unanswered_again(&failed(CloseCode::Fault)), "not one of these dials");
+        assert!(!hook.unanswered_again(&failed(CloseCode::Fault)), "nor now");
+        hook.unlinked.insert(b.me, hook.now);
+        assert!(!hook.unanswered_again(&failed(CloseCode::Fault)), "the first is said");
+        assert!(hook.unanswered_again(&failed(CloseCode::Fault)), "and not again");
+        assert!(!hook.unanswered_again(&failed(CloseCode::NotAdmitted)), "a refusal is");
     }
 
     /// D's early dial was refused. B now welcomes D, but both sides need to welcome to open the link.
