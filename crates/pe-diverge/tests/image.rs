@@ -638,6 +638,26 @@ fn an_ask_from_outside_the_present_set_is_refused_not_present() {
     assert_eq!(donor.d.counters().image_refused, 1);
 }
 
+/// A player who leaves with an ask unanswered and joins again: the new ask surfaces, and is answered. Red with the old one
+/// kept: pe-app stopped working on it when its player left, and the new one read as a newer one of the same, so nobody
+/// ever answered.
+#[test]
+fn an_ask_after_joining_again_surfaces_though_one_was_open_at_the_leave() {
+    let (mut donor, mut joiner) = pair();
+    let now = now_at(PRESENT);
+    joiner.d.ask_image(donor.key, LINE, Frame(ASK), None, now);
+    deliver(&mut donor, &mut joiner, now);
+    let asked = ImageEvent::Asked { asker: joiner.key, line: LINE, at_or_below: Frame(ASK), at_least: None };
+    assert_eq!(donor.events, vec![asked]);
+    donor.events.clear();
+    let both = [donor.key, joiner.key];
+    donor.d.set_members(&[donor.key]);
+    assert_eq!(donor.d.image_ask(joiner.key), None, "nothing to work on for a player who left");
+    donor.d.set_members(&both);
+    assert_eq!(donor.d.image_ask(joiner.key), None, "nor once it is back, until it asks");
+    import_image(&mut donor, &mut joiner, now);
+}
+
 /// The whole path, as the first row takes it: the donor's image at or below `ASK` imported by the joiner.
 fn import_image(donor: &mut Peer, joiner: &mut Peer, now: HostTime) -> (Frame, Hash) {
     joiner.d.ask_image(donor.key, LINE, Frame(ASK), None, now);
@@ -816,7 +836,7 @@ fn a_pull_ends_at_its_outer_limit_however_many_bytes_arrive() {
 /// (Point 7, the donor's half; @engine-architect and @diverge-eng) A pull over a slow link, each reply 12 s on its way
 /// and moving all along, takes over 40 s and completes: the donor keeps the serve open while what it owes moves. Red
 /// before twice over: `t_join_peer` (5 s) after the joiner's last ask, and `t_join` (25 s) after its first. A donor that
-/// owes nothing for as long lets the serve go, and the pull ends on its `NotHeld`.
+/// owes nothing for longer than `t_join` lets the serve go, and the pull ends on its `NotHeld`.
 #[test]
 fn a_slow_pull_that_keeps_moving_completes() {
     for moving in [true, false] {
@@ -835,7 +855,7 @@ fn a_slow_pull_that_keeps_moving_completes() {
                 let _ = donor.d.receive(joiner.key, &o.bytes, &mut donor.r, &mut donor.s, t, &CLOCK);
             }
             let replies = donor.d.tick(t, &CLOCK, &mut donor.r, &mut donor.s);
-            for _ in 0..12 {
+            for _ in 0..if moving { 12 } else { 26 } {
                 t = t.plus(SECOND);
                 bytes += 1_000;
                 let owed = if moving { 50_000 } else { 0 };
@@ -860,6 +880,31 @@ fn a_slow_pull_that_keeps_moving_completes() {
         } else {
             assert_eq!(joiner.events, vec![ImageEvent::Lost { donor: donor.key, why: LostWhy::NotHeld }]);
         }
+    }
+}
+
+/// A donor that takes long to put its image together, for a joiner that takes long before it asks for the first part (it
+/// makes its own world's tree meanwhile), as on two slow machines: the image is still there. Red with the serve counted
+/// from the ask, and red with it kept only `t_join_peer`: the joiner's first request is told `NotHeld`.
+#[test]
+fn an_image_offered_late_is_kept_for_a_joiner_that_asks_late() {
+    for (offered_s, asks_s) in [(20, 0), (0, 20), (20, 20)] {
+        let (mut donor, mut joiner) = pair();
+        let now = now_at(PRESENT);
+        joiner.d.ask_image(donor.key, LINE, Frame(ASK), None, now);
+        deliver(&mut donor, &mut joiner, now);
+        let offered = now.plus(Duration::from_secs(offered_s));
+        let (frame, root, _) = serve(&mut donor).expect("held");
+        deliver(&mut donor, &mut joiner, offered);
+        joiner.events.clear();
+        for s in 1..=asks_s {
+            let _ = donor.d.tick(offered.plus(Duration::from_secs(s)), &CLOCK, &mut donor.r, &mut donor.s);
+        }
+        let asks = offered.plus(Duration::from_secs(asks_s));
+        joiner.d.accept_offer(donor.key, &mut joiner.r, asks);
+        deliver(&mut donor, &mut joiner, asks);
+        let imported = ImageEvent::Imported { donor: donor.key, frame, root };
+        assert_eq!(joiner.events, vec![imported], "offered after {offered_s} s, asked for {asks_s} s later");
     }
 }
 
