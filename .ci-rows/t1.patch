@@ -1,0 +1,317 @@
+diff --git a/crates/pe-app/src/phases.rs b/crates/pe-app/src/phases.rs
+index 6ffc6ca9f1e4c105a97c4be6f7bcd59c26b5dc64..1209cacbe0e6bc95d234c757ae21c1a384b9dbfd 100644
+--- a/crates/pe-app/src/phases.rs
++++ b/crates/pe-app/src/phases.rs
+@@ -247,10 +247,6 @@ impl Replica for Timed<'_> {
+         self.inner.recheck(from, source)
+     }
+ 
+-    fn history_is_taken(&mut self) {
+-        self.inner.history_is_taken()
+-    }
+-
+     fn cancel_history(&mut self) {
+         self.inner.cancel_history()
+     }
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index c4850d4ff884654d7d81cead367369d166169a36..7ad38ebf81584f3863f0b8c81b2da3ee40d3b713 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -3164,10 +3164,6 @@ impl Sim {
+             };
+             c.base = Some(frame);
+             c.taken = Some(TakenBase { frame, table, heads, nonces });
+-            // DIAGNOSTIC, never lands: PE_NOT_TAKEN, the version whose re-run waits, in one build.
+-            if std::env::var_os("PE_NOT_TAKEN").is_none() {
+-                self.replica.history_is_taken();
+-            }
+             return;
+         }
+         let rebased = table.map(|t| self.agree.rebase(frame, &t, &heads));
+@@ -3237,10 +3233,6 @@ impl Sim {
+     /// ([`crate::image::lacks_held`]). The fold takes in nothing below a base, so agreement would forget it there. The job
+     /// is dropped and a world asked for again, one that has it. Any other late entry is told of by the re-base itself.
+     fn check_taken_members(&mut self, p: Frame, now: HostTime) {
+-        // DIAGNOSTIC, never lands: without this guard and lacks_held's, in one build.
+-        if std::env::var_os("PE_NO_GUARD").is_some() {
+-            return;
+-        }
+         let Some(c) = self.history_check.as_ref().filter(|c| c.take.is_some() && c.swaps.is_some()) else { return };
+         let taken = c.taken.as_ref().map(|t| (t.frame, &t.heads));
+         let Some((frame, heads)) = taken.or(c.pending.as_ref().map(|(f, heads, _)| (*f, heads))) else { return };
+@@ -11170,7 +11162,6 @@ pub(crate) mod tests {
+             if let Some(seen) = &self.seen {
+                 let mut c = seen.lock().expect("the counts");
+                 (c.faults, c.reruns) = (self.inner.faults(), self.inner.reruns());
+-                c.stale_holes = self.inner.sig_counts().stale_holes;
+                 c.rollbacks_above_reached = self.inner.rollbacks_above_reached();
+                 c.swap_window = (self.inner.t_line_from(), self.inner.rerun_floor());
+             }
+@@ -11446,9 +11437,6 @@ pub(crate) mod tests {
+             }
+             self.inner.history_base_snapshot()
+         }
+-        fn history_is_taken(&mut self) {
+-            self.inner.history_is_taken()
+-        }
+         fn cancel_history(&mut self) {
+             if self.checked_history.take().is_some() {
+                 self.history_cancels.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+@@ -11782,9 +11770,6 @@ pub(crate) mod tests {
+     #[derive(Clone, Copy, Debug, Default)]
+     struct SeenCounts {
+         faults: u64,
+-        /// Those of them that count a gap in someone's actions that kept signatures waiting for 30 s
+-        /// ([`pe_seams::SigCounts::stale_holes`]).
+-        stale_holes: u64,
+         reruns: pe_replica::rerun::RerunCounts,
+         import_cancelled: u64,
+         /// pe-replica's roll-backs to a key above `reached` (`rollbacks_above_reached`): nonzero means the live frame
+@@ -11846,7 +11831,6 @@ pub(crate) mod tests {
+         diverge: pe_diverge::Counters,
+         /// pe-replica's protocol faults and re-run counts ([`Damaged::seen`]).
+         replica_faults: u64,
+-        stale_holes: u64,
+         reruns: pe_replica::rerun::RerunCounts,
+         /// Agreement's faults, as it reported them.
+         agree_faults: Vec<String>,
+@@ -11952,7 +11936,7 @@ pub(crate) mod tests {
+         /// (The same) B's last action before it was in step again; and up to which of B's actions each founder has them at the
+         /// end, without a hole.
+         b_own_till_cured: Option<u64>,
+-        /// (The same) Whether another history waited to be asked for, or was, after B had given the first one up.
++        /// (The same) Whether another history waited to be asked for while B asked for the one it gave up.
+         b_next_waits: bool,
+         /// (The same) When the re-run of the first world B took started, and then: its base, B's settled frame and the first
+         /// in B's memory; and when that re-run was over.
+@@ -12040,7 +12024,7 @@ pub(crate) mod tests {
+                     f,
+                     "{who}: final {:?}; desyncs {} (episodes {}), rechecks {} (changed {}), takes {} (failed {}), rung \
+                      failures {}, images imported {} (failed {}); \
+-                     replica faults {} (stale holes {}), roll-backs above reached {}, refresh misses {}, lacked re-reads {} ({} during a \
++                     replica faults {}, roll-backs above reached {}, refresh misses {}, lacked re-reads {} ({} during a \
+                      history fetch), entries noted lacked {} ({} during a history fetch); re-runs started {}, done {}, \
+                      missed {}, failed {}, no base {}, feed gone {}, covered by the live line {}, \
+                      history jobs cancelled {}, lowered {} (longest {:.1} ms, {} frames), cancelled by an import {}, \
+@@ -12056,7 +12040,6 @@ pub(crate) mod tests {
+                     d.images_imported,
+                     d.image_failures,
+                     m.replica_faults,
+-                    m.stale_holes,
+                     m.rollbacks_above_reached,
+                     r.refresh_misses,
+                     r.lacked_rereads,
+@@ -12555,10 +12538,8 @@ pub(crate) mod tests {
+                 let took = timed_tick(&mut sims[nf].0, now);
+                 let bs = &sims[nf].0;
+                 if keep.unseen() {
+-                    // Another history waits to be asked for, or is, once B has given the first up and until it is in step again.
+-                    let fetching = bs.history_check.as_ref().is_some_and(|c| c.take.is_none());
+-                    let apart = seen.b_apart.is_some() && seen.b_own_till_cured.is_none();
+-                    seen.b_next_waits |= apart && (bs.below.is_some() || fetching);
++                    // Another history waits to be asked for while B asks for one.
++                    seen.b_next_waits |= seen.b_apart.is_none() && bs.below.is_some() && bs.image_join.is_some();
+                     let pairs = bs.agree.pair_states();
+                     let state = |v: &pe_seams::PairView| v.state.clone();
+                     let of = |x: MemberKey| pairs.iter().find(|v| (v.a, v.b) == (x.min(b), x.max(b))).map(state);
+@@ -12798,7 +12779,6 @@ pub(crate) mod tests {
+             JoinMember {
+                 diverge: sim.diverge_counters().cloned().unwrap_or_default(),
+                 replica_faults: c.faults,
+-                stale_holes: c.stale_holes,
+                 reruns: c.reruns,
+                 agree_faults: log
+                     .lock()
+@@ -13333,9 +13313,7 @@ pub(crate) mod tests {
+         assert_eq!(ok, all, "not every pair in step at the end: {:?}; B's: {:?}", seen.out_pairs, seen.b_out_pairs);
+         assert!(seen.b_out_pairs.is_empty(), "B's pairs out at the end: {:?}", seen.b_out_pairs);
+         assert!(!seen.b_catching_up_at_end, "B's status still says it is catching up: {seen}");
+-        // The gaps B knew of until it took a world may count as stale.
+-        let other = seen.b.replica_faults - seen.b.stale_holes;
+-        assert_eq!((seen.b.reruns.no_base, other), (0, 0), "B counted a loss: {seen}");
++        assert_eq!((seen.b.reruns.no_base, seen.b.replica_faults), (0, 0), "B counted a loss: {seen}");
+         let choose = |n: &String| n.contains("which world to keep");
+         assert!(!seen.b_notices.iter().any(choose), "B's player is asked to choose: {:?}", seen.b_notices);
+         // Nothing waits any more, and everybody goes on settling.
+@@ -14231,7 +14209,6 @@ pub(crate) mod tests {
+         assert!(any("X gave its history up"), "it didn't: the row tests nothing: {seen:?}");
+         assert!(any("(C lacks A's actions"), "C's world has them: the row tests nothing: {seen:?}");
+         assert!(!any("X asked for a world 0 times"), "it tried none: the row tests nothing: {seen:?}");
+-        assert!(!any("it turned 0 down itself"), "C gave none: X's own check wasn't needed: {seen:?}");
+     }
+ 
+     /// Both have given their history up: what comes of it. X loses nothing it had, whoever takes whose world.
+@@ -14257,7 +14234,7 @@ pub(crate) mod tests {
+     #[test]
+     #[cfg_attr(debug_assertions, ignore = "release only: ball pits on scripted time (run with --release)")]
+     fn given_up_all() {
+-        let rows: [(&str, fn()); 9] = [
++        let rows: [(&str, fn()); 10] = [
+             ("from the settled frame", a_world_from_the_settled_frame_goes_live_though_memory_has_left_it),
+             ("nobody seen in step", a_history_given_up_ends_in_step_though_nobody_else_is_seen_in_step),
+             ("the leaver's actions", a_history_given_up_takes_no_world_that_lacks_what_a_leaver_did),
+@@ -14267,6 +14244,7 @@ pub(crate) mod tests {
+             ("while nobody settles", a_world_taken_while_nobody_settles_goes_in_without_waiting),
+             ("both gave up", two_who_both_gave_their_history_up_lose_no_leaver_s_actions),
+             ("others in step", a_history_no_log_reaches_ends_in_step_on_a_newer_world),
++            ("by times", alone_by_times),
+         ];
+         let mut failed = Vec::new();
+         for (what, row) in rows {
+@@ -14307,15 +14285,6 @@ pub(crate) mod tests {
+         assert!(green.is_empty(), "green without its part of the fix: {green:?}");
+     }
+ 
+-    /// DIAGNOSTIC, never lands: [`given_up_all`] and [`given_up_reds`] in one run.
+-    #[test]
+-    #[cfg_attr(debug_assertions, ignore = "release only: ball pits on scripted time (run with --release)")]
+-    fn given_up_green_and_red() {
+-        let green = std::panic::catch_unwind(given_up_all).is_ok();
+-        let red = std::panic::catch_unwind(given_up_reds).is_ok();
+-        assert!(green && red, "all cases green: {green}, all failing versions red: {red}");
+-    }
+-
+     /// DIAGNOSTIC, never lands: which of the differences between this row and harness-eng's long session keeps C from settling;
+     /// and first, what happens if A goes soon after C is back, while X may be fetching what A did before X's world.
+     #[test]
+diff --git a/crates/pe-replica/src/replica.rs b/crates/pe-replica/src/replica.rs
+index c393762fb549579cc12891b52c74f45f0560e1ef..d03fb95f4142801cef56fdc65faa2204237de74e 100644
+--- a/crates/pe-replica/src/replica.rs
++++ b/crates/pe-replica/src/replica.rs
+@@ -1179,13 +1179,10 @@ struct HistoryRun<S> {
+     cell: Arc<HistoryCell<S>>,
+     open: bool,
+     /// The top of the gap the fetch fills: the source's kept start when the job began (the member's old base). Below
+-    /// it a frame at or above the source's h isn't complete yet: agreement is still relinking it after its re-base. A world
+-    /// taken has none ([`Replica::history_is_taken`]).
++    /// it a frame at or above the source's h isn't complete yet: agreement is still relinking it after its re-base.
+     gap_top: Frame,
+-    /// The present when its feed first waited on a frame not complete yet, while it waits, and the source's h it last waited
+-    /// at: the wait starts again when that moves.
++    /// The present when its feed first waited on a frame not complete yet, while it waits.
+     waiting: Option<Frame>,
+-    waited_h: Option<Frame>,
+ }
+ 
+ /// (M2 A4) How long a history fetch's job waits for a gap frame not complete yet, in seconds of present: as long as
+@@ -3419,21 +3416,15 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         {
+             let g = self.rerun_fed;
+             // (M2 A4) A history job's gap frame at or above the source's h isn't complete yet: wait for it, no fault,
+-            // up to `HISTORY_FEED_WAIT_S` since h last moved; past that it is fed as it stands, and what links later
+-            // comes as a change.
++            // up to `HISTORY_FEED_WAIT_S`; past that it is fed as it stands, and what links later comes as a change.
+             if let Some(h) = self.history.as_mut()
+                 && g < h.gap_top
+                 && source.horizon().is_none_or(|hz| g >= hz)
+             {
+-                if h.waited_h != source.horizon() {
+-                    (h.waited_h, h.waiting) = (source.horizon(), None);
+-                }
+                 let since = *h.waiting.get_or_insert(present);
+                 if present.0.saturating_sub(since.0) <= history_wait {
+                     break;
+                 }
+-                // h stood still that long: nobody fills the gap now. Not waited for again at each frame of it.
+-                h.gap_top = g;
+             }
+             debug_assert!(g < self.frame, "the job read {g:?}, which the live line hasn't stepped ({:?})", self.frame);
+             // A frame the source keeps neither in memory nor on disk is never stepped as an empty one: the copy would
+@@ -4015,13 +4006,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
+     }
+ 
+     /// R2: an inline roll-back to `k` brought back every late entry a job was running for (all were deferred changes at
+-    /// or above it, no swap standing): the job would only swap in what the live line now steps, so it goes. Not a history's
+-    /// or a taken world's, which brings more than that (@physics-2, @design-reviewer): dropped here, it counted neither as in
+-    /// nor as failed, so its driver waited for it for good.
++    /// or above it, no swap standing): the job would only swap in what the live line now steps, so it goes.
+     fn drop_deferred_job(&mut self, k: Frame) {
+-        // DIAGNOSTIC, never lands: the version that drops a world taken, in one build.
+-        let covered = (self.history.is_none() || std::env::var_os("PE_DROP_TAKEN").is_some())
+-            && k <= self.rerun_low
++        let covered = k <= self.rerun_low
+             && self.rerun_followup.is_none_or(|g| k <= g)
+             && self.rerun_pending.is_none_or(|g| k <= g)
+             && self.rerun_floor.is_none()
+@@ -7239,21 +7226,10 @@ impl<W: WorldModel> ReplicaImpl<W> {
+             open: false,
+             gap_top,
+             waiting: None,
+-            waited_h: None,
+         });
+         Ok(root)
+     }
+ 
+-    /// S2's [`Replica::history_is_taken`]. Agreement goes on from where it was until the world is live, so h can stand below the
+-    /// source's kept start all the while: a member that hadn't settled for longer than its memory reaches back waited
+-    /// for h, frame by frame, and h for the swap.
+-    pub fn history_is_taken(&mut self) {
+-        if let Some(h) = &mut self.history {
+-            h.gap_top = h.base;
+-            h.waiting = None;
+-        }
+-    }
+-
+     /// (M2 A4; S2's [`Replica::cancel_history`]) The history fetch's job, if one runs, ends without its swap: the live
+     /// line as it is, the job counted in `RerunCounts::history_cancelled`. The late changes it had superseded go back
+     /// pending (@engine-architect's M1).
+@@ -12301,10 +12277,6 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
+         ReplicaImpl::rerun_from_signed(self, frame, root, import, source)
+     }
+ 
+-    fn history_is_taken(&mut self) {
+-        ReplicaImpl::history_is_taken(self)
+-    }
+-
+     fn cancel_history(&mut self) {
+         ReplicaImpl::cancel_history(self)
+     }
+diff --git a/crates/pe-replica/tests/restore.rs b/crates/pe-replica/tests/restore.rs
+index fcc9380b7fad668a2837b436ab141293253fc76d..bc8695e8a309405fdbaa72844ebe2313589fdd7c 100644
+--- a/crates/pe-replica/tests/restore.rs
++++ b/crates/pe-replica/tests/restore.rs
+@@ -3123,8 +3123,7 @@ fn in_a_gap(h: u64) -> (ReplicaImpl<PeWorld>, Source, u64, u64) {
+     s.changed = None;
+     let (mut oracle, mut all, _) = small_pit(400, 16, 10_000, None, None);
+     oracle.advance(Frame(160), &mut all);
+-    let c48 = cut_at(&all, 5000, 48);
+-    let import = full_import(&mut oracle, &mut all, &c48);
++    let import = full_import(&mut oracle, &mut all, &cut_at(&all, 5000, 48));
+     let (g, theirs) = (import.cut.at.frame, import.target_root);
+     s.kept = Frame(160);
+     assert_eq!(live.rerun_from_signed(g, theirs, import, &s), Ok(theirs));
+@@ -9630,18 +9629,6 @@ fn an_inline_rollback_to_a_change_the_world_taken_lacks_loses_neither() {
+     a_world_taken_with_an_inline_rollback_below_it(false);
+ }
+ 
+-/// DIAGNOSTIC, never lands: both rows above as they are, and with the job dropped, in one run.
+-#[test]
+-fn a_world_taken_and_a_roll_back_green_and_red() {
+-    let run = |has: bool| std::panic::catch_unwind(move || a_world_taken_with_an_inline_rollback_below_it(has)).is_ok();
+-    let green = [run(true), run(false)];
+-    // SAFETY: a diagnostic run by itself; nothing else reads the environment while it changes.
+-    unsafe { std::env::set_var("PE_DROP_TAKEN", "1") };
+-    let red = [run(true), run(false)];
+-    println!("#### the world has the push, lacks it: as it is {green:?}, with the job dropped {red:?}");
+-    assert_eq!((green, red), ([true, true], [false, false]));
+-}
+-
+ /// One run of the outcome-floor rows (@coordinator-opus's ruling on @engine-architect's design, 2026-12-16): the pit
+ /// with two deletes, the first at `late_at` held back, and an outcome window of `window` frames, stepped to `add_at`
+ /// two frames an advance with h 100 frames behind the present and the live floor 40 behind it. Then the late delete
+diff --git a/crates/pe-seams/src/replica.rs b/crates/pe-seams/src/replica.rs
+index 74f71cfd0b41a27bd6694fa2558b104790457bba..908ee0f8b1f2551136741f6e89c22a248610b44d 100644
+--- a/crates/pe-seams/src/replica.rs
++++ b/crates/pe-seams/src/replica.rs
+@@ -1194,11 +1194,6 @@ pub trait Replica: Send {
+         None
+     }
+ 
+-    /// The job based by [`Replica::rerun_from_signed`] is a world taken, not a history: the driver re-bases agreement only
+-    /// once it is live, so until then h stays where it is, and the job waits for none of the frames above it. Told at its check
+-    /// ([`HistoryJob::checked`]), before it is fed. What isn't here yet comes as a change, as any late entry does.
+-    fn history_is_taken(&mut self) {}
+-
+     /// (M2 A4) End the history fetch's job, if one is based ([`Replica::rerun_from_signed`]), without its swap: the
+     /// live line as it is, nothing counted (`history_swaps`, `history_mismatches` and `history_failed` unmoved), and
+     /// [`RerunStatus::history`] `None` after. For a driver that couldn't re-base agreement at the checked frame, which

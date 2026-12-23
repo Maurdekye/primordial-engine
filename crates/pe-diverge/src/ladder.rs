@@ -425,6 +425,10 @@ pub struct Diverge {
     /// action), as the replica said at the last tick: its images there are refused, and its self-check fails
     /// (@coordinator-opus's rulings, 2026-12-10).
     pub(crate) unapplied: Option<Frame>,
+    /// The lowest frame whose history this machine gave up for good, no member having it to give
+    /// ([`Diverge::history_given_up`]): its world lacks actions from there. A failed self-check, as `unapplied` is, until
+    /// a world went in or an episode ended in step.
+    pub(crate) given_up: Option<Frame>,
     /// (S1, the no-keeper serve guard) The lowest frame from which this machine's images are refused
     /// (`crate::desync::unservable`): `unapplied`, or the lowest stamp of an entry its world lacks, as the replica said
     /// at the last tick.
@@ -465,6 +469,7 @@ impl Diverge {
             episode: None,
             build_failed: BTreeSet::new(),
             unapplied: None,
+            given_up: None,
             unservable: None,
             #[cfg(feature = "mutants")]
             mutant: None,

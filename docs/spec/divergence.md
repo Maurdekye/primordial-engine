@@ -541,6 +541,19 @@ the replay evidence, section 6), then decides, in this order:
    seconds (a history fetch whose holders stay silent asks them again, and can take over half a minute) and a
    `NotHeld` would make its asker drop it for good, and `NotHeld` otherwise. Whatever the driver names,
    `serve_image` refuses a state at or above that frame (`NotHeld`).
+   **A history this machine gave up for good is such a lack too** (`Diverge::history_given_up`, told by pe-app as it gives
+   up the hole): a failed self-check, and the desynced peers' world is taken at once. It knows what is wrong, so there is
+   nothing for its player to choose, and with two players there's never a group to be the odd one out against. It counts
+   until a world went in or the episode ends in step. What merely isn't in yet (`lacked_from`) still takes nothing.
+   Its take is a patient one: a member that doesn't answer within 5 s is asked again, and its late offer still counts, until
+   30 s have passed (`Joiner::take`, pe-app), as for a history fetch. The others may be busy with the same late actions, and
+   this machine has no other way back. Every other take passes such a member over.
+   A `NotYet`, however late, starts that member's `T_join` again, for 3 minutes (`TAKE_PATIENCE`): it is at work on a re-run.
+   Each ask names the newest frame, a second back: a member that has just re-run a stretch can give no state in it for a
+   while, but a newer one, and this machine's own last second may not be there yet. An offer that lacks an action held here is
+   turned down as ever, and asked for again up to 4 times (`SHORT_TRIES`). The take goes before this machine's other
+   fetches: a history fetch without an image yet ends, and is taken up again if the take fails; any other take is waited for,
+   with no failed take counted, and nothing new is asked for meanwhile.
 3. **Otherwise, the others' grouping** (from the pair states I hold) [C, after @fable-reviewer]: the
    other present members are grouped by being in step with each other at or above the latest `since` of my desynced
    pairs.
@@ -936,7 +949,7 @@ pe-diverge keeps them; pe-app shows them, and MCP exposes them (WS-api). They ar
 | `rechecks`, `rechecks_changed` | Step 1's rechecks, and those whose swap changed my state (4.1) | pe-diverge |
 | `takes`, `takes_failed` | Worlds taken (asked of pe-app's history fetch), and those that failed (4.2) | pe-diverge |
 | `take_retries` | Failed takes decided again after their back-off (4.3) | pe-diverge |
-| `self_checks`, `self_checks_failed` | Self-checks run at step 2-3, and those that failed: the physics self-test, or a late action I couldn't apply (4.3) | pe-diverge |
+| `self_checks`, `self_checks_failed` | Self-checks run at step 2-3, and those that failed: the physics self-test, a late action I couldn't apply, or a history I gave up (4.3) | pe-diverge |
 | `standing` | Episodes left standing (4.3) | pe-diverge |
 | `cured_by_rung[1..2]` | Cures by the recheck (rung 1) and by a world taken (rung 2) | pe-diverge |
 | `rung_failures` | Rung attempts that failed | pe-diverge |
@@ -2368,6 +2381,7 @@ impl Diverge {
     pub fn actions(&mut self) -> Vec<Action>;         // RunSelfTest, TakeWorld { from, at_least }, WriteBundle
     pub fn self_test_done(&mut self, failed: bool, now: HostTime);
     pub fn world_taken(&mut self, ok: bool, now: HostTime);
+    pub fn history_given_up(&mut self, low: Frame);   // no member had it to give: a failed self-check (4.3)
     pub fn take_world(&mut self, peer: MemberKey, now: HostTime) -> bool;   // a player's choice (4.3)
     pub fn evidence_makings(&mut self, b: &FaultBundle, replica: &mut dyn Replica, source: &dyn EntrySource,
                             rate_hz: u32) -> Option<EvidenceMakings>;   // 6; filled in on the writer's thread
