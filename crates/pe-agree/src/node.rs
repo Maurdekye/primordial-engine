@@ -525,6 +525,12 @@ const CHECK_BURST_S: f64 = 40.0;
 /// slow machine [I]. Local, never consensus.
 const BACKLOG_FACTOR: f64 = 16.0;
 
+/// While more bytes of answers with missed entries than this are on their way to a player, its asks go unanswered
+/// ([`Agreement::answers_owed`]): it asks again. A whole answer ([`MAX_FETCH`] entries) is about 60 KB, so one or two are on
+/// their way at a time. Of 64 KB to 1 MB the least had everything there soonest on nearly every link measured (120 s
+/// missed of two players: 30 s at 40 ms and 0.5 % loss, 41 with no limit), and a world asked for meanwhile waits least.
+pub(crate) const ANSWERS_OWED_MOST: u64 = 64 << 10;
+
 /// The most bytes of unverified entries one sender may have waiting for its check budget (v0.1.3 P2-2): about twice
 /// one author's `defer_bytes`. A placeholder [I] until P2-4 measures.
 const UNCHECKED_BYTES: usize = 4 << 20;
@@ -660,6 +666,10 @@ pub struct Node {
     /// Range answers this member gave that started above the seq asked for (it lacks that seq, or no longer indexes
     /// it; a diagnostic, P2-4).
     range_above: u64,
+    /// The bytes of answers on their way to each player, as the driver last said ([`Agreement::answers_owed`]) and with those
+    /// given since; `None` from a driver that never says. And how many asks went unanswered for it.
+    answers_owed: Option<BTreeMap<MemberKey, u64>>,
+    answers_held: u64,
     /// Entries inserted that had been asked for by id (`wanted`; a P2-4 diagnostic).
     #[cfg(test)]
     by_id_inserted: u64,
@@ -1912,6 +1922,8 @@ impl Node {
             unlinked_forks: 0,
             receipt_wants: BTreeMap::new(),
             range_above: 0,
+            answers_owed: None,
+            answers_held: 0,
             #[cfg(test)]
             by_id_inserted: 0,
             by_seq: BTreeMap::new(),
@@ -4827,10 +4839,25 @@ impl Node {
         if es.first().is_some_and(|e| e.entry.seq != from_seq) {
             self.range_above += 1;
         }
-        if !es.is_empty() {
-            let b = Bytes::from(codec::encode(&Wire::Entries(within_msg_bytes(es))));
-            self.out.push(Outgoing { to, lane: Lane::Action, bytes: b });
+        self.send_answer(to, es);
+    }
+
+    /// Entries `to` asked for, as many of them as go in one message. They count as on their way at once: the driver says
+    /// what is only before the next tick.
+    fn send_answer(&mut self, to: PeerId, es: Vec<SignedEntry>) {
+        if es.is_empty() {
+            return;
         }
+        let bytes = Bytes::from(codec::encode(&Wire::Entries(within_msg_bytes(es))));
+        if let Some(owed) = &mut self.answers_owed {
+            *owed.entry(to).or_default() += bytes.len() as u64;
+        }
+        self.out.push(Outgoing { to, lane: Lane::Action, bytes });
+    }
+
+    /// Whether so much is on its way to `asker` already that it gets no answer now ([`ANSWERS_OWED_MOST`]).
+    fn owes_enough(&self, asker: PeerId) -> bool {
+        self.answers_owed.as_ref().and_then(|m| m.get(&asker)).is_some_and(|b| *b > ANSWERS_OWED_MOST)
     }
 
     /// The seq `asker`'s open range job on chain `key` was asked from, if one is open.
@@ -4857,7 +4884,11 @@ impl Node {
         let members = &self.cfg.members;
         self.range_jobs.retain(|k, q| !q.is_empty() && members.contains(k));
         while self.spill_frames_tick < SPILL_FRAMES_PER_TICK && !self.range_jobs.is_empty() {
-            let mut askers: Vec<PeerId> = self.range_jobs.keys().copied().collect();
+            // One with enough on its way waits: its answer is read once there is room.
+            let mut askers: Vec<PeerId> = self.range_jobs.keys().copied().filter(|a| !self.owes_enough(*a)).collect();
+            if askers.is_empty() {
+                break;
+            }
             let start = self.range_turn.map_or(0, |a| askers.partition_point(|k| *k <= a));
             askers.rotate_left(start);
             for asker in askers {
@@ -6904,15 +6935,17 @@ impl Agreement for Node {
                 self.take_progress(from, stepped, heads, at);
                 Ok(())
             }
+            // Before anything is spent on it.
+            Wire::FetchEntries(_) | Wire::FetchRange { .. } if self.owes_enough(from) => {
+                self.answers_held += 1;
+                Ok(())
+            }
             Wire::FetchEntries(ids) => {
                 let es: Vec<SignedEntry> = ids
                     .iter()
                     .filter_map(|id| self.by_ref.get(id).and_then(|k| self.log.get(k, id)).cloned())
                     .collect();
-                if !es.is_empty() {
-                    let b = Bytes::from(codec::encode(&Wire::Entries(within_msg_bytes(es))));
-                    self.out.push(Outgoing { to: from, lane: Lane::Action, bytes: b });
-                }
+                self.send_answer(from, es);
                 Ok(())
             }
             Wire::FetchRange { author, chain, from_seq, count } => {
@@ -7193,6 +7226,7 @@ impl Agreement for Node {
             defer_store_broken: self.defer_store.as_ref().is_some_and(|st| st.broken()),
             defer_files_leaked: self.defer_store.as_ref().map_or(0, |st| st.leaked()),
             range_answers_above: self.range_above,
+            answers_held: self.answers_held,
             sig_own_off_grid: self.sigs.own_off_grid(),
             receive_decode_ns: self.receive_times.decode,
             receive_entries_ns: self.receive_times.entries,
