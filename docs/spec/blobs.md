@@ -107,12 +107,16 @@ length, and a byte left over is a fault. A reference is 40 bytes: its hash, then
   fetcher waits `retry` and asks them all again. After `park_rounds` rounds the want is parked: it stays in the
   wanted set, unasked, until an entry or an import names the blob again (a `note`; the hold's `missing` doesn't
   re-arm it), or a new member's link comes up, which is asked once and the want parked again if it lacks it too.
-  A round also makes the wanted set due a recheck (at most once a `retry`): pe-app reads every reference of the
-  present state and of the agreed one (`refs::of_snapshot` of each), and each want neither names is retired (an
+  A round also makes the wanted set due a recheck (at most once a `retry`): pe-app holds
+  the present state and the agreed one against those of the last recheck (`names::Names`, which keeps how many places
+  name each blob), and each want neither names any more is retired (an
   overwritten field, a deleted object, a predicted edit rolled back), and each blob neither names is no longer served.
   The present alone would not do: it is speculative, and a prediction that overwrote a field, then dropped, would
   leave the old blob retired with nothing to note it again; an agreed name can't be rolled back, and a new name is in
-  the present.
+  the present. This costs the rows that changed in between and what was noted since, not the world's size. After a
+  repair or an import the present state is compared the same way, and only the names it brought are noted; the first
+  view notes every name. Each of the two also has every parked want asked again. A note dropped at a cap (below) stays
+  dropped until something names the blob again.
 - **Caps:** a note is dropped and counted (`over`) when it would pass `max_wanted` wants, `max_wanted_per_author`
   wants named by one member's entries, `author_bytes` bytes one member's entries have made this machine want or
   fetch, or `machine_bytes` bytes for the whole machine. Fetched bytes stay charged, since the store keeps them (it

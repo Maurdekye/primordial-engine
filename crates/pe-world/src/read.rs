@@ -190,6 +190,25 @@ impl WorldSnapshot {
         self.store.registry().get(c)
     }
 
+    /// The rows that can name a blob, kept to find later which of them differ ([`WorldSnapshot::blob_rows_changed`]).
+    pub fn blob_rows(&self) -> pe_sim::KeptRows {
+        self.store.keep_rows(&self.blobless())
+    }
+
+    /// The objects with a row that can name a blob and isn't as `was` has it, those that went among them, in id order:
+    /// all that have such a row, for the rows of no state (the default). It costs what differs between the two states,
+    /// whatever led from one to the other.
+    pub fn blob_rows_changed(&self, was: &pe_sim::KeptRows) -> Vec<ObjectId> {
+        self.store.changed_since(was, &self.blobless())
+    }
+
+    /// The components no field of which names a blob.
+    fn blobless(&self) -> Vec<ComponentId> {
+        let names =
+            |d: &ComponentDesc| d.fields().iter().any(|f| matches!(f.kind, FieldKind::BlobRef | FieldKind::SimBlobRef));
+        self.store.registry().iter().filter(|d| !names(d)).map(|d| d.id()).collect()
+    }
+
     /// The components with a row on the object, in the order of [`ObjectInfo::types`] (registry order) and without
     /// the internal `Node`; empty if the object doesn't exist (@api-eng).
     pub fn components_on(&self, id: ObjectId) -> Vec<ComponentId> {

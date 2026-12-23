@@ -11,7 +11,7 @@ use crate::{Component, ComponentId, SimStore};
 
 /// The rows of one state of a store. It shares them, so it costs little to take, whatever their number. Local: never
 /// hashed, saved or sent.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct KeptRows(BTreeMap<ComponentId, IdTree<Block>>);
 
 impl fmt::Debug for KeptRows {
