@@ -3987,6 +3987,8 @@ mod own_chain;
 mod base_ahead;
 // Chains a joiner waits to get in one piece (M3 A8, 1c-4).
 mod held_chains;
+
+mod keeps;
 // Forks settled by entry id (M2 F4b, the design note's 5.4).
 mod forks;
 // v0.1.3 (the on-time ticks after a 5-min return, (i)): a trim bounded per tick serves every frame as before.
