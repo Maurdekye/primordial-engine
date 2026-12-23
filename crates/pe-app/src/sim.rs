@@ -13881,6 +13881,100 @@ pub(crate) mod tests {
         assert!(pairs.iter().all(|p| matches!(p.state, pe_seams::PairState::InStep { .. })), "in step: {pairs:?}");
     }
 
+    /// (api.md 5.4) What `watch`'s `session` tells while B joins A: A hears once that B joined, and B hears of nobody, itself
+    /// included, only that it has caught up, and that not before it is in.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: two ball pits on scripted time (run with --release)")]
+    fn a_join_is_told_once_to_who_was_there_and_not_to_the_joiner() {
+        use pe_api::changes::FeedItem;
+        use pe_seams::test_util::TestKeys;
+        use pe_seams::world_api::{Cursor, MemberId, SessionEvent};
+        let hz = u64::from(RATE.hz());
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let keys = TestKeys::new(43, 2);
+        let (a, b) = (keys.key(0), keys.key(1));
+        let line = pe_world::preset::m1_line();
+        let genesis = Cut { at: CutRef { line, height: 0, frame: Frame(0) }, heads: Vec::new() };
+        let hub = Hub::default();
+        for (from, to) in [(a, b), (b, a)] {
+            hub.delay.lock().expect("the delays").insert((from, to), 50_000_000);
+        }
+        let admit = pe_seams::Admit::new(b, crate::genesis::Role::Joiner.perms()).encode().to_vec();
+        let written = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let plan = [(HostTime(5_000_000_000), admit)].into_iter().collect();
+        let hook: Box<dyn NetHook> = Box::new(Planned { plan, written: written.clone() });
+        let set = JoinSet { clock: clock.clone(), keys, hub: hub.clone(), line, members: vec![a], genesis };
+        // Each player's simulation, its ports, how far its feed was read, and what it was told of who plays and of itself.
+        struct Told {
+            sim: Sim,
+            ports: crate::api::Ports,
+            read: Cursor,
+            heard: Vec<(u64, SessionEvent)>,
+        }
+        let with_ports = |sim: Sim| {
+            let ports = sim.ports("Pit", || {}).expect("the local API");
+            Told { sim: sim.with_api(ports.clone()), read: ports.log.feed().now_cursor(), ports, heard: Vec::new() }
+        };
+        let hear = |t: &mut Told, f: u64| {
+            let of_players = |item: &Arc<FeedItem>| match &**item {
+                FeedItem::Session(
+                    e @ (SessionEvent::Joined { .. }
+                    | SessionEvent::Left { .. }
+                    | SessionEvent::CatchingUp
+                    | SessionEvent::CaughtUp),
+                ) => Some((f, e.clone())),
+                _ => None,
+            };
+            let read = t.ports.log.feed().read(Some(&t.read), of_players, usize::MAX, Duration::ZERO);
+            let read = read.unwrap_or_else(|_| panic!("frame {f}: the feed was read each tick"));
+            t.heard.extend(read.items);
+            t.read = read.cursor;
+        };
+        let mut first = with_ports(set.founder(0, Some(hook)));
+        let mut second: Option<Told> = None;
+        let mut joined = None;
+        for f in 1..=40 * hz {
+            let now = clock.host_time_of(Frame(f));
+            hub.now.store(now.0, Ordering::SeqCst);
+            first.sim.tick(now).expect("ticked");
+            hear(&mut first, f);
+            if works([&first.sim].into_iter().chain(second.as_ref().map(|t| &t.sim))) {
+                pace_while_open();
+            }
+            if let Some(t) = &mut second {
+                let _ = t.sim.tick(now);
+                hear(t, f);
+                if joined.is_none() && !t.sim.joining() && t.sim.join_failed().is_none() {
+                    joined = Some(f);
+                }
+                if joined.is_some_and(|at| f >= at + 5 * hz) {
+                    break;
+                }
+            } else if let Some((_, stamp)) = written.lock().expect("the written entries").first().copied() {
+                second = Some(with_ports(set.joiner(1, a, 0, stamp, now)));
+            }
+        }
+        let second = second.expect("A wrote B's Admit");
+        println!("B in at {joined:?}; A heard {:?}; B heard {:?}", first.heard, second.heard);
+        assert_eq!(second.sim.join_failed(), None, "B's join failed");
+        let joined = joined.expect("B got in");
+        let players = |t: &Told| -> Vec<(MemberId, bool)> {
+            let one = |(_, e): &(u64, SessionEvent)| match e {
+                SessionEvent::Joined { member } => Some((member.member, true)),
+                SessionEvent::Left { member } => Some((member.member, false)),
+                _ => None,
+            };
+            t.heard.iter().filter_map(one).collect()
+        };
+        assert_eq!(players(&first), [(MemberId::from(b), true)], "A hears once that B joined");
+        assert_eq!(players(&second), [], "B hears of nobody");
+        let caught_up = second.heard.iter().find(|(_, e)| *e == SessionEvent::CaughtUp).map(|(f, _)| *f);
+        assert!(
+            caught_up.is_some_and(|f| f + 1 >= joined),
+            "B is told that it has caught up, once it is in: {caught_up:?}"
+        );
+    }
+
     /// B joins A, the only other player, whose game freezes for `freeze` frames (for good with `None`) in the tick after
     /// B starts to download the world: nothing of A's runs, and what B sends waits for it. Runs until B is in and
     /// `after` more frames, or B's join failed. Gives A, B, the frame A froze, the frame B got in and the last frame.

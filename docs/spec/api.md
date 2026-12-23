@@ -1071,7 +1071,7 @@ Rules, agreed with @ballpit-viz (WS-render writes them into pe-render's spec):
   the replica has completed, never during a re-simulation or a replay, so every kept snapshot is of the tip. While the
   replica trails the present, the tip is behind it (S2 v1.10; F3's S5). The frame view stays render-only.
 - `settled` is S2's `Replica::agreed_snapshot()`: pe-world's snapshot of the **settled state**, the newest state the
-  replica keeps at or below the settled frame (replica.md 14.1), and never one a repair replaced. The replica keeps one at
+  replica keeps at or below the settled frame (replica.md 14.1). The replica keeps one at
   each of its last few keyframes and cuts, so this one is normally a few frames older than the settled frame. Its frame is
   in the result, as for every read, and never goes back. Until there is one it is the frame-0 snapshot.
 - A kept snapshot belongs to the timeline it was taken on (a snapshot at frame f is the state before f is stepped).
@@ -1082,7 +1082,9 @@ Rules, agreed with @ballpit-viz (WS-render writes them into pe-render's spec):
   `snapshot_gone`.
 - **A status can be ahead of `settled`'s state.** A change reads `settled` once the settled frame is past its stamp
   (5.3.2), and the settled state may be a few frames older. Whoever reads `at: "settled"` for a change just told settled
-  compares the frames: the change is in it once the result's `frame` is above the change's.
+  compares the frames: the change is in it once the result's `frame` is above the change's. One exception: an action that
+  arrived below the settled frame (5.1), or came with a world taken from somebody else, may be missing until `settled` has
+  moved on.
 - **The outcome floor:** the replica keeps the verdicts it told only down to its outcome floor (the settled frame
   or the window of 5.1, whichever is lower, never moving down except at an import, which starts it at the import's
   frame), so its memory doesn't grow with the session. A
@@ -1155,8 +1157,8 @@ thin link's entry lane for seconds (world-model.md 3.4).
 "Delayed, never lost" holds for edits whatever the cause (coordinator, rule 3; agreement.md 3, "An
 outage's entries are delayed, never void as late"). **Since M2 F6 agreement keeps that promise by itself, so the
 backstop never starts in a game:** pe-agree voids nothing as late, and an action stamped below the settled frame is
-applied at its stamp (5.1). The backstop stays for sources that still void late entries (the lockstep harness); taking
-it out is a follow-up (@logic-eng, agreed). It was made for the vote before F6, where a member cut off or on a slow link
+applied at its stamp (5.1). No source in this repository voids an entry as late any more, outside tests; taking the
+backstop out is a follow-up (@logic-eng, agreed). It was made for the vote before F6, where a member cut off or on a slow link
 lost a few edits.
 
 What follows is how it works where it does start. It is the one place every edit source passes through, an agent's MCP

@@ -169,7 +169,8 @@ const BEHIND_TOLD: Duration = Duration::from_secs(1);
 /// The session as those who watch it were last told of it.
 #[derive(Default)]
 struct Told {
-    members: BTreeSet<MemberKey>,
+    /// The other players in the settled world; `None` until a settled world with any player at all has come.
+    members: Option<BTreeSet<MemberKey>>,
     /// Since when this machine has been behind, and whether that was told.
     behind: Option<(Instant, bool)>,
     /// Whether it was ever told as caught up.
@@ -318,18 +319,19 @@ impl ApiShared {
     pub fn session_news(&self, now: Instant) -> Vec<SessionEvent> {
         let mut g = self.lock();
         let mut news = Vec::new();
-        let others = |k: &MemberKey| *k != MemberKey::LOGIC && Some(*k) != self.facts.me;
-        let playing = |g: &Inner| -> Vec<MemberKey> { g.agreed.members().map(|(k, _)| k).filter(others).collect() };
-        let members = playing(&g);
-        if !members.iter().eq(&g.told.members) {
-            let members: BTreeSet<MemberKey> = members.into_iter().collect();
-            if g.caught_up_once {
+        // A joiner's settled world is an empty one until the settled frame has reached its import, which can be after it has
+        // caught up (@engine-architect). No world is without players, so that one says nothing of who is here.
+        let playing: Vec<MemberKey> = g.agreed.members().map(|(k, _)| k).filter(|k| *k != MemberKey::LOGIC).collect();
+        let me = self.facts.me;
+        let others = || playing.iter().filter(move |k| Some(**k) != me);
+        if !playing.is_empty() && !g.told.members.as_ref().is_some_and(|told| others().eq(told)) {
+            let is: BTreeSet<MemberKey> = others().copied().collect();
+            let was = g.told.members.replace(is.clone());
+            if let Some(was) = was.filter(|_| g.caught_up_once) {
                 let brief = |k: &MemberKey| MemberBrief { member: (*k).into(), name: name_of(*k) };
-                let (was, is) = (&g.told.members, &members);
-                news.extend(is.difference(was).map(|k| SessionEvent::Joined { member: brief(k) }));
-                news.extend(was.difference(is).map(|k| SessionEvent::Left { member: brief(k) }));
+                news.extend(is.difference(&was).map(|k| SessionEvent::Joined { member: brief(k) }));
+                news.extend(was.difference(&is).map(|k| SessionEvent::Left { member: brief(k) }));
             }
-            g.told.members = members;
         }
         if g.caught_up {
             let first = !std::mem::replace(&mut g.told.caught_up, true);
@@ -678,6 +680,8 @@ mod tests {
             news.into_iter().map(one).collect()
         };
         assert_eq!(s.session_news(at(0)), []);
+        s.agreed(with(5, &[1]));
+        assert_eq!(s.session_news(at(100)), []);
         s.agreed(with(10, &[1, 2]));
         assert_eq!(s.session_news(at(900)), [], "they were there before it caught up, and it isn't late for long");
         assert_eq!(s.session_news(at(1000)), [SessionEvent::CatchingUp]);
@@ -727,6 +731,18 @@ mod tests {
         assert_eq!(s.session_news(at(1000)), []);
         s.caught_up(true);
         assert_eq!(s.session_news(at(1500)), [], "only the first time");
+        // Its first settled world came only after that, as a joiner's can: whoever is in it was there. (And a player alone
+        // hears of the first one to come.)
+        s.agreed(with(10, &[1, 2]));
+        assert_eq!(s.session_news(at(1600)), []);
+        s.agreed(with(20, &[1, 2, 3]));
+        assert_eq!(who(s.session_news(at(1700))), [joined(3)]);
+        let s = ApiShared::new(snap(0), Facts { me: Some(me), ..facts() });
+        s.caught_up(true);
+        s.agreed(with(10, &[9]));
+        assert_eq!(s.session_news(at(0)), [SessionEvent::CaughtUp]);
+        s.agreed(with(20, &[4, 9]));
+        assert_eq!(who(s.session_news(at(100))), [joined(4)]);
     }
 
     #[test]
