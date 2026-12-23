@@ -683,10 +683,11 @@ pub struct Node {
     /// asks run out unanswered (@design-reviewer's Low 1), and each author has at most [`MAX_VOTE_CHAINS`] chains
     /// claimed this way.
     vote_high: BTreeMap<ChainKey, (u64, MemberKey)>,
-    /// Per (chain, voter): a voter whose claim on the chain went unanswered, with the seq it claimed. Its claims on
-    /// that chain are ignored until the chain's checked seq reaches that (an honest voter's claim is answered by the
-    /// voter itself, so only an unreachable or lying voter is ignored, and its entries still come by relay and cuts).
-    vote_ignored: BTreeMap<(ChainKey, MemberKey), u64>,
+    /// Per (chain, voter): a voter whose claim on the chain went unanswered, with the seq it claimed and when that was
+    /// given up. Its claims on that chain are ignored for [`CLAIM_AGAIN_NS`], or until the chain's checked seq reaches that.
+    /// Not for good: an honest voter may have had no room to answer ([`ANSWERS_OWED_MOST`]), and it can be the only one
+    /// that holds the end of a chain whose author left.
+    vote_ignored: BTreeMap<(ChainKey, MemberKey), (u64, i64)>,
     /// Per chain: a gap seen and not yet asked for (its first missing seq, and since when). A gap is asked for only
     /// once it has lasted [`GAP_WAIT_NS`], so an entry merely reordered in flight isn't fetched twice.
     gap_since: BTreeMap<ChainKey, (u64, i64)>,
@@ -1188,6 +1189,9 @@ const MAX_VOTE_CHAINS: usize = codec::MAX_ANN_CHAINS;
 /// A range refetch claimed only by a vote's heads is given up after this many unanswered asks (the retry doubles,
 /// so about 15 s at the default retry).
 const RANGE_GIVE_UP: u32 = 5;
+/// This long after a claim was given up it counts again, if its voter still makes it, and is asked for anew. A lying voter
+/// costs a round of [`RANGE_GIVE_UP`] asks every 25 s or so.
+const CLAIM_AGAIN_NS: i64 = 10_000_000_000;
 /// A gap is asked for by range only once it has lasted this long (a reorder in flight closes sooner).
 const GAP_WAIT_NS: i64 = 150_000_000;
 /// How long a hinted fetch stays asked for before it is dropped.
@@ -2988,7 +2992,7 @@ impl Node {
             return;
         }
         match self.vote_ignored.get(&(key, holder)) {
-            Some(&claimed) if checked < claimed => return,
+            Some(&(claimed, at)) if checked < claimed && self.now.0.saturating_sub(at) < CLAIM_AGAIN_NS => return,
             Some(_) => {
                 self.vote_ignored.remove(&(key, holder));
             }
@@ -3008,7 +3012,8 @@ impl Node {
                     .filter(|k| k.author == key.author)
                     .copied()
                     .collect();
-                if known || claimed.len() < MAX_VOTE_CHAINS {
+                // One given up for another voter keeps its own.
+                if known || claimed.contains(&key) || claimed.len() < MAX_VOTE_CHAINS {
                     self.vote_high.insert(key, (seq, holder));
                 }
             }
@@ -3263,8 +3268,8 @@ impl Node {
         }
         for key in give_up {
             if let Some((seq, voter)) = self.vote_high.remove(&key) {
-                let s = self.vote_ignored.entry((key, voter)).or_default();
-                *s = (*s).max(seq);
+                let (s, at) = self.vote_ignored.entry((key, voter)).or_default();
+                (*s, *at) = ((*s).max(seq), now);
             }
             self.range_asked.remove(&key);
         }
