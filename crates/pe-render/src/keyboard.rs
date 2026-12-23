@@ -114,6 +114,8 @@ pub struct Keyboard {
     drag: Option<Drag>,
     felt: [Option<Pulse>; 2],
     clicked: bool,
+    /// The board of these keys wasn't there to draw last time, so a press would type what nobody saw: it does nothing.
+    unseen: bool,
     art: draw::Art,
 }
 
@@ -152,6 +154,7 @@ impl Keyboard {
             drag: None,
             felt: [None; 2],
             clicked: false,
+            unseen: false,
             art: draw::Art::default(),
         }
     }
@@ -299,6 +302,8 @@ impl Keyboard {
         for pointer in 0..3 {
             let before = out.len();
             let t = touches.iter().find(|t| t.pointer == pointer);
+            let t = t.map(|t| Touch { click: t.click && !self.unseen, ..*t });
+            let t = t.as_ref();
             self.kept[pointer] =
                 t.is_some_and(|t| t.pressed && (self.kept[pointer] || self.hit(t.origin, t.dir).is_some()));
             self.point_at(now, pointer, t, &mut out);
@@ -316,7 +321,8 @@ impl Keyboard {
         }
         let carries = self.drag.map(|d| d.pointer);
         let key = |p: usize| matches!(self.over[p], Some(Part::Key(_)));
-        let pressed = |p: usize| key(p) && touches.iter().any(|t| t.pointer == p && t.click);
+        let unseen = self.unseen;
+        let pressed = |p: usize| !unseen && key(p) && touches.iter().any(|t| t.pointer == p && t.click);
         self.clicked = (0..3).any(pressed);
         self.felt = [0, 1].map(|p| {
             if pressed(p) || (carried == Some(p)) != (carries == Some(p)) {
@@ -658,6 +664,7 @@ mod tests {
     fn the_boards_are_made_on_another_thread() {
         let mut k = Keyboard::new(board().pose, 1.0, Language::Greek);
         assert!(k.overlays().is_empty(), "nothing to show yet");
+        assert!(tap(&mut k, 0, Key::Space, 0).is_empty(), "a press types nothing that nobody saw");
         let made = |k: &mut Keyboard| {
             for _ in 0..3_000 {
                 if let Some(o) = k.overlays().first() {
@@ -669,7 +676,8 @@ mod tests {
         };
         let small = made(&mut k);
         make_ready(Language::Greek);
-        tap(&mut k, 0, Key::Shift, 0);
+        assert_eq!(text(&tap(&mut k, 0, Key::Space, 1_000)), " ");
+        tap(&mut k, 0, Key::Shift, 2_000);
         assert!(!std::sync::Arc::ptr_eq(&made(&mut k), &small), "the capitals, at once");
         k.language = Language::French;
         k.relay();

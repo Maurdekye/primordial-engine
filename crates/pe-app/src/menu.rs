@@ -3035,6 +3035,7 @@ mod tests {
         let still = || input(None, 0, false, false);
         m.frame(&still());
         assert!(m.board.is_none());
+        pe_render::keyboard::make_ready(Language::English);
         m.press(crate::sessions_page::FIELD);
         m.frame(&still());
         m.frame(&still());
@@ -3100,6 +3101,7 @@ mod tests {
         let settings = crate::settings::Settings::in_memory();
         let host = Browsing { inner, browser, settings, poses: Default::default() };
         let mut m = Menu::new(Role::Opener, Box::new(host));
+        pe_render::keyboard::make_ready(Language::English);
         m.press(Section::Sessions.node());
         m.press(crate::sessions_page::FIELD);
         for _ in 0..2 {

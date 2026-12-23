@@ -42,8 +42,8 @@ struct Boards {
 
 static BOARDS: Mutex<Boards> = Mutex::new(Boards { ready: Vec::new(), making: Vec::new() });
 
-/// Two languages' boards are kept, about 5 MB each.
-const MOST_BOARDS: usize = 6;
+/// Two languages' boards are kept, about 5 MB each. The tests share the store, so there it holds every language's.
+const MOST_BOARDS: usize = if cfg!(test) { 18 } else { 6 };
 
 fn boards() -> MutexGuard<'static, Boards> {
     BOARDS.lock().unwrap_or_else(|e| e.into_inner())
@@ -59,6 +59,15 @@ impl Boards {
     }
 }
 
+/// A language whose boards a thread makes. It ends with the thread, also by a panic, so the next [`prepare`] tries again.
+struct Making(Language);
+
+impl Drop for Making {
+    fn drop(&mut self) {
+        boards().making.retain(|l| *l != self.0);
+    }
+}
+
 /// Makes `language`'s boards on a thread of their own, unless they are there or being made. The menu asks when it opens
 /// in VR, so they are ready when a text field is pressed.
 pub fn prepare(language: Language) {
@@ -68,7 +77,12 @@ pub fn prepare(language: Language) {
     }
     b.making.push(language);
     drop(b);
-    if std::thread::Builder::new().name("pe-keyboard".into()).spawn(move || make_ready(language)).is_err() {
+    let making = Making(language);
+    let make = move || {
+        let _making = making;
+        make_ready(language);
+    };
+    if std::thread::Builder::new().name("pe-keyboard".into()).spawn(make).is_err() {
         make_ready(language);
     }
 }
@@ -81,6 +95,10 @@ pub fn make_ready(language: Language) {
         }
         let image = Arc::new(board(look));
         let mut b = boards();
+        // Another thread may have made it meanwhile.
+        if b.get(look).is_some() {
+            continue;
+        }
         if b.ready.len() >= MOST_BOARDS
             && let Some(old) = b.ready.iter().position(|(l, _)| l.0 != language)
         {
@@ -88,7 +106,6 @@ pub fn make_ready(language: Language) {
         }
         b.ready.push((look, image));
     }
-    boards().making.retain(|l| *l != language);
 }
 
 fn px(m: f64) -> f32 {
@@ -281,7 +298,8 @@ impl Keyboard {
         let up = self.shift != Shift::Off;
         // The symbols have no capitals.
         let made = boards().get((self.language, self.symbols, up && !self.symbols));
-        if made.is_none() {
+        self.unseen = made.is_none();
+        if self.unseen {
             prepare(self.language);
         }
         let Some(board) = made.or_else(|| self.art.board.clone()) else { return Vec::new() };

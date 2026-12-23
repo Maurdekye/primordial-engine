@@ -1000,6 +1000,7 @@ the menu's gold lines, nothing solid behind the keys; B: a flat board with handl
   and the accents. While nothing changes, nothing is drawn or uploaded again. A large image takes 37 to 48 ms (release,
   2026-12-23), so a thread of its own makes them: a language's letters, capitals and symbols, when the menu opens in VR
   (`keyboard::prepare`). Until the first is there the board isn't shown; while another language's are made, the last stays.
+  A press on keys whose board isn't shown yet does nothing.
 - **Felt:** a light tick when a hand's ray comes to another key, a short pulse for a press and for the board picked up or
   let go, each once (`UiOutput::felt`). pe-xr doesn't play them yet.
 - **Heard:** a quiet click for each press, by the player who types only, at the game's sound level (pe-app's `click`).
