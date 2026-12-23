@@ -5439,6 +5439,12 @@ fn a_kept_view_shows_a_fall_a_rest_and_a_correction() {
         // It has no row that changes in the fall.
         w.create(oid(PART), Some(oid(BALL)), keys().key(0), GENESIS).expect("a part");
         w.insert(oid(PART), Transform::local([0.5, 0.0, 0.0])).expect("its place in the box");
+        // Enough at rest beside them that most views don't look round at either.
+        for n in 0..20 {
+            w.create(oid(1_000 + n), None, keys().key(0), GENESIS).expect("an object");
+            w.insert(oid(1_000 + n), Transform::at(pos(n as f64, 5.0, 9.0))).expect("its place");
+            w.insert(oid(1_000 + n), cuboid([0.1; 3])).expect("its shape");
+        }
         w
     };
     let mut entries = in_time(scene());
