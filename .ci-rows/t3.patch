@@ -1,0 +1,12 @@
+diff --git a/crates/pe-replica/src/replica.rs b/crates/pe-replica/src/replica.rs
+index 893a7075d91f6714d22d434620d7cc4c2d25f127..b6951c10debb49a1a3290099b8ac0bd2d8082b4b 100644
+--- a/crates/pe-replica/src/replica.rs
++++ b/crates/pe-replica/src/replica.rs
+@@ -3433,7 +3433,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
+                     break;
+                 }
+                 // h stood still that long: nobody fills the gap now. Not waited for again at each frame of it.
+-                h.gap_top = g;
+             }
+             debug_assert!(g < self.frame, "the job read {g:?}, which the live line hasn't stepped ({:?})", self.frame);
+             // A frame the source keeps neither in memory nor on disk is never stepped as an empty one: the copy would

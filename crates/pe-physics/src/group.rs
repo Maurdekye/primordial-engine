@@ -28,11 +28,11 @@ pub struct BodyGroup {
     /// The static bodies the group touches or nearly touches.
     pub statics: Vec<ObjectId>,
     /// Each of the image's joints: its key and kind.
-    joints: Vec<(JointKey, JointKind)>,
+    pub(crate) joints: Vec<(JointKey, JointKind)>,
     /// The members' player states ([`PhysicsWorld::move_player`]), by object: group state, in the group's hash (each
     /// body record's extra).
-    players: Vec<(ObjectId, PlayerState)>,
-    image: GroupImage,
+    pub(crate) players: Vec<(ObjectId, PlayerState)>,
+    pub(crate) image: GroupImage,
 }
 
 /// One group at this frame, as re-solve step 4 groups bodies ([`box3d_rust::id_free::groups`], the groups
@@ -75,6 +75,14 @@ impl BodyGroup {
         let joint = |j: usize| (self.joints[j].0.0, vec![self.joints[j].1 as u8]);
         let keys = GroupKeys { members: &members, statics: &statics, body_extra: &extra, joint: &joint };
         encode_group(&self.image, &keys)
+    }
+
+    pub(crate) fn image(&self) -> &GroupImage {
+        &self.image
+    }
+
+    pub(crate) fn is_player(&self, id: ObjectId) -> bool {
+        self.players.iter().any(|(p, _)| *p == id)
     }
 
     /// Its size in memory, in bytes ([`GroupImage::bytes`] and the object tables).

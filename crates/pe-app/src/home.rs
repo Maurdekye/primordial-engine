@@ -76,7 +76,15 @@ pub const LOCK: &str = "home.lock";
 
 /// The home's write lock, held until dropped ([`Store::try_lock`]).
 #[derive(Debug)]
-pub struct Lock(#[allow(dead_code)] fs::File);
+pub struct Lock(fs::File);
+
+/// Let go of by name, not only by closing the file: on Linux a program that is being started has a copy of every open
+/// file for a moment, and the lock would last as long as that copy.
+impl Drop for Lock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
 
 /// What a refused lock says.
 pub const LOCKED: &str = "My Domain is open in another pe-app with this identity";
@@ -2472,6 +2480,21 @@ mod tests {
         assert!(Store::at(dir.clone()).try_lock().unwrap().is_none(), "through another Store too");
         drop(first);
         assert!(store.try_lock().unwrap().is_some(), "free again once dropped");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// A lock let go of is free at once, though a program just being started still has a copy of its file, as on Linux:
+    /// a keep in that moment was refused, as if another game had the home open. Red without [`Lock`]'s `drop`.
+    #[test]
+    fn a_lock_let_go_of_is_free_though_its_file_has_a_copy() {
+        let dir = temp("lock-copy");
+        let store = Store::at(dir.clone());
+        let lock = store.try_lock().unwrap().expect("the lock");
+        let copy = lock.0.try_clone().unwrap();
+        assert!(store.try_lock().unwrap().is_none(), "held");
+        drop(lock);
+        assert!(store.try_lock().unwrap().is_some(), "free, with the copy still open");
+        drop(copy);
         let _ = fs::remove_dir_all(dir);
     }
 

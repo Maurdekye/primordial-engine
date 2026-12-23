@@ -1,0 +1,108 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "4d23a754adeb3952466f211a5ee23082badb4867",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--locked",
+    "--test",
+    "restore",
+    "--",
+    "a_world_taken_is_not_held_up_by_an_h_that_waits_for_it",
+    "a_history_job_waits_for_a_gap_once_and_as_long_as_h_moves"
+   ],
+   "fails": [
+    "a_world_taken_is_not_held_up_by_an_h_that_waits_for_it"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "cfccac547c5c74e4b5c06579550f4b3b70c33624",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--locked",
+    "--test",
+    "restore",
+    "--",
+    "a_world_taken_is_not_held_up_by_an_h_that_waits_for_it",
+    "a_history_job_waits_for_a_gap_once_and_as_long_as_h_moves"
+   ],
+   "fails": [
+    "a_history_job_waits_for_a_gap_once_and_as_long_as_h_moves"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "7fa6478d22da3276817c6e5e9d69a49cd4a54a2f",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--locked",
+    "--test",
+    "restore",
+    "--",
+    "a_world_taken_is_not_held_up_by_an_h_that_waits_for_it",
+    "a_history_job_waits_for_a_gap_once_and_as_long_as_h_moves"
+   ],
+   "fails": [
+    "a_history_job_waits_for_a_gap_once_and_as_long_as_h_moves"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "pass 1 tip",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "a50b6f3063ea0503215ad5c65fcd72e5244d268c",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--locked",
+    "--test",
+    "restore",
+    "--",
+    "a_world_taken_is_not_held_up_by_an_h_that_waits_for_it",
+    "a_history_job_waits_for_a_gap_once_and_as_long_as_h_moves"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2 tip",
+   "kind": "pass",
+   "platform": "windows-x64",
+   "tree": "a50b6f3063ea0503215ad5c65fcd72e5244d268c",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--locked",
+    "--test",
+    "restore",
+    "--",
+    "a_world_taken_is_not_held_up_by_an_h_that_waits_for_it",
+    "a_history_job_waits_for_a_gap_once_and_as_long_as_h_moves"
+   ],
+   "patch": null
+  }
+ ]
+}

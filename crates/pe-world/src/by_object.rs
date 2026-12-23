@@ -42,6 +42,11 @@ impl<K: Ord + Clone, V: Clone> ByObject<K, V> {
         self.len
     }
 
+    /// The objects with a row after `after`, or all of them, in id order.
+    pub fn objects_after(&self, after: Option<ObjectId>) -> impl Iterator<Item = ObjectId> + '_ {
+        after.map_or_else(|| self.objects.iter(), |id| self.objects.iter_after(id)).map(|(&id, _)| id)
+    }
+
     /// The rows of `object`, in key order.
     pub fn of(&self, object: ObjectId) -> impl DoubleEndedIterator<Item = (&K, &V)> + '_ {
         self.objects.get(&object).into_iter().flat_map(|rows| rows.iter())

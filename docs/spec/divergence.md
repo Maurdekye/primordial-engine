@@ -212,20 +212,39 @@ The episode then waits `t_settle` for my pairs to
 compare in step at a newer frame: a rung-2 cure, with a bundle naming the sources. A take that fails at every member,
 or doesn't bring the pairs in step, leaves the episode standing (`TakeFailed`).
 
-**The pull** is always a whole image at a signed frame now: every leaf and the physics image, imported from empty,
-checked against the signed root, as a join's (4.5c). The rest of this section is the pull's machinery, written when
-rung 2 descended toward a final cut `C`. Read `C` as the signed frame and its root, and "voters" as the members asked.
-The descent that fetches only what differs was measured and not built (the tree-walk diff item, 2026-12-17: at 500
-balls a take is 1.57 MB of physics, always whole, and 0.69 MB of records; a base of mine at exactly g existed in 1 of 3
-takes). What it would have given the bundle, the leaves that differed, comes from a local compare instead: the
-bundle-only diff (6) [C].
+**The pull** ends in a state at a signed frame with exactly the signed root. A joiner's is whole: every leaf and the
+physics image, imported from empty (4.5c). A take's, and any history fetch's, brings only the leaves that differ from a
+state of mine, so its cost follows what differs and not the world (Isolation Invariance, step 18):
+- **The state compared with** (`Replica::pull_base`) is mine at the image's frame if it is kept, else my newest keyframe. It needn't
+  be the same moment, since the signed root decides about the whole; an older or newer one only makes more leaves differ.
+  In 2026-12-17's measurement a state at exactly that frame existed in 1 of 3 takes, which was the reason not to build it.
+- **Its tree is built beside the driver's thread,** and the first request waits for it.
+- **The replica patches the leaves onto that state** (`Replica::rerun_onto_own`), on the job's thread. There it first hashes my
+  rows again: a wrong kept hash would have hidden a difference, and the root would take it as it is.
+- **The physics come by group.** Below a domain lies the tree of its physics (pe-physics.md): what the world steps by, each
+  static body, and each group of moving bodies that touch or are joined. The descent goes down it as down the objects, and
+  ends in bodies whose groups differ. One request names them (`GroupsRequest`), and the answer holds those groups whole
+  (`Replica::physics_part`). My replica puts them in place of its own (`Replica::take_groups`), beside the driver's thread.
+  - *Bodies a group of mine loses:* where a group of mine that is replaced also held a body the answer says nothing about,
+    that body is asked for too, at most `GROUP_ROUNDS` times.
+  - *Checked twice:* the physics put together must hash to the signed `physics_global` before any world takes them. That
+    takes the hashes kept with my groups as they are, so the job then hashes the world built from them, every body anew.
+  - *What the hash leaves out:* the order in which a group's contacts are listed, that of a mesh contact's kept triangles,
+    and the name that marks a mesh's back. A donor could choose those. The name passes only on a mesh made right after
+    another mesh.
+  - *The whole image instead,* as a joiner's: from a donor that has its physics only whole, where most bodies move, where
+    the names pass one request, where the hash is wrong, or where the part's bodies would copy more bytes of meshes than
+    16 MiB and than 16 times its size (`groups_to_whole`). A mesh counts there once for each body that has it.
+- **If that fails, or the root isn't the signed one,** the fault may be mine: the same donor is asked again, for everything.
+The rest of this section is the pull's machinery, written when rung 2 descended toward a final cut `C`. Read `C` as the
+signed frame and its root, and "voters" as the members asked. The leaves that differed reach the bundle by a compare of
+its own (6) [C].
 
 1. **Choose a source:** one of the voters of `C`, the members that hold its root. Prefer the lowest measured
    delay; on a timeout of `T_peer`, the next one. A source is trusted for nothing: every byte is checked against
    `C`'s root, so a lying or faulty source costs time, never correctness.
-2. **Descend the tree.** First rehash my own tree at `C` (S2 `Tree::verify`). If it fails, my cached hashes are
-   untrusted: damage behind a stale cache would look equal, be missed and come back later, so every leaf is fetched
-   rather than diffed. Then ask the source for the tree nodes under `C`'s root (S2 `Tree::node`, served by the
+2. **Descend the tree.** My own tree's kept hashes are taken as they are, and the job rehashes it before it patches
+   anything (above). Ask the source for the tree nodes under `C`'s root (S2 `Tree::node`, served by the
    source's pe-diverge over the repair lane), and compare them with my tree at my root at `C`. Every node the source
    sends must hash (`Node::hash`, S2 v1) to what its already-checked parent named, starting from `C`'s root, and an
    objects-trie node must lie under the prefix asked for: a lying source is caught at its first false node, and the
@@ -343,7 +362,7 @@ bundle-only diff (6) [C].
    retirement, 2026-12-17). Its root must now equal `C`'s. If it does not,
    the patch is incomplete: descend again, fetching every leaf this time, at most `N_descend` times, then fail the
    rung. The replica re-simulates to the present within its budget and answers `Pending` meanwhile; pe-diverge asks
-   again with the same import on each tick (no peer is timed out while it waits). Then `finalize(C)` again moves
+   again on each tick, by `Replica::import_again` (no peer is timed out while it waits). Then `finalize(C)` again moves
    `Cv` (`finalize` went in F6's cut retirement).
 5. **Replay forward** from `C.frame` to the current frame, with every entry held since: final ones and
    predictions, my own included. This is the same replay as after a late entry.
@@ -522,6 +541,19 @@ the replay evidence, section 6), then decides, in this order:
    seconds (a history fetch whose holders stay silent asks them again, and can take over half a minute) and a
    `NotHeld` would make its asker drop it for good, and `NotHeld` otherwise. Whatever the driver names,
    `serve_image` refuses a state at or above that frame (`NotHeld`).
+   **A history this machine gave up for good is such a lack too** (`Diverge::history_given_up`, told by pe-app as it gives
+   up the hole): a failed self-check, and the desynced peers' world is taken at once. It knows what is wrong, so there is
+   nothing for its player to choose, and with two players there's never a group to be the odd one out against. It counts
+   until a world went in or the episode ends in step. What merely isn't in yet (`lacked_from`) still takes nothing.
+   Its take is a patient one: a member that doesn't answer within 5 s is asked again, and its late offer still counts, until
+   30 s have passed (`Joiner::take`, pe-app), as for a history fetch. The others may be busy with the same late actions, and
+   this machine has no other way back. Every other take passes such a member over.
+   A `NotYet`, however late, starts that member's `T_join` again, for 3 minutes (`TAKE_PATIENCE`): it is at work on a re-run.
+   Each ask names the newest frame, a second back: a member that has just re-run a stretch can give no state in it for a
+   while, but a newer one, and this machine's own last second may not be there yet. An offer that lacks an action held here is
+   turned down as ever, and asked for again up to 4 times (`SHORT_TRIES`). The take goes before this machine's other
+   fetches: a history fetch without an image yet ends, and is taken up again if the take fails; any other take is waited for,
+   with no failed take counted, and nothing new is asked for meanwhile.
 3. **Otherwise, the others' grouping** (from the pair states I hold) [C, after @fable-reviewer]: the
    other present members are grouped by being in step with each other at or above the latest `since` of my desynced
    pairs.
@@ -683,7 +715,11 @@ the offer and the pull; pe-replica holds the donor's state and imports the joine
   on the job's own thread, and pe-app re-bases agreement once `RerunStatus::history` reports it checked, reading the
   member table from `history_base_snapshot`. A wrong root then ends the job (`history_mismatches`: the donor's fault,
   ask another), another failure counts `history_failed` (the no-keeper desync), and `cancel_history` ends a job pe-app
-  couldn't re-base onto. A first join still imports. Test [V]: `tests/image.rs`'s
+  couldn't re-base onto. A first join still imports.
+  **When nobody can give the history** (every donor's log starts too late, replica.md 14.3), pe-app gives those frames
+  up: the member's pairs read out of sync, the player is told why, and rung 2 (4.2) takes a newer world of the others,
+  which has all of it. That took 4 s in the row for it, pe-app's
+  `a_history_no_log_reaches_ends_in_step_on_a_newer_world`. Test [V]: `tests/image.rs`'s
   `a_history_fetch_s_pull_bases_a_re_run_job_and_never_imports` (the member's line lacks a push the donor holds; the
   pull ends `Imported` with the member's frame its own, the job swaps in, and both end alike).
 
@@ -781,8 +817,9 @@ but nothing brought it back while it stayed slow: the M1 laptop's recording was 
   one, so this is the backstop. It keeps refusing only while this member's entry lane is later than its ask's, or
   while the donor defers its entries over budget (`jump_images_refused` shows it) [@fable-reviewer].
 - **The import.** As a join's (`accept_offer`, then `import_signed`), with no agreement re-base, since it is a member
-  already. The live line starts at the image's frame. The import cancels a re-run job with its pending change and
-  follow-up. A hold job or stored hold answer from before it answers `Stale`, and pe-diverge's ladder work (a recheck,
+  already. The image is put together beside the game's thread, and the live line steps on until it is ready
+  (`ImportError::Pending`, asked for each tick by `Replica::import_again`, which copies nothing of it). The live line
+  then starts at the image's frame. The import cancels a re-run job with its pending change and follow-up. A hold job or stored hold answer from before it answers `Stale`, and pe-diverge's ladder work (a recheck,
   a take) ends (`drop_ladder_work`). The view skips forward once, with the notice "Caught up: skipped N s to where the
   others are." N is measured from the live frame just before the import.
 - **A quit drops a jump in flight** (`Sim::leave`, with pe-diverge's `cancel_image_fetch`): no image goes in after
@@ -854,10 +891,10 @@ sources). A rung-1 cure writes none. Format version 8; the name is `fault-<line4
   objects tries only where they differ (`Replica::differing_at`, S2 v1.35), and the leaves are **named**: the config,
   each table, each domain's `physics_global` and each object that differs or that only one side has. No hold, no
   re-step and no serve guard: nothing is served from it. It is **unknown** when no state of mine was kept at g as my
-  line stepped it (its key there lacked its rows or was a preview's, my line was already past the ring's dense keys
+  line stepped it (its key there was a preview's, my line was already past the ring's dense keys
   at the pull's start, or another job's swap replaced g), or the job ended without its swap. pe-app counts unknown
-  and sets-differ bundles in its per-member report (`bundles_differing_unknown`, `bundles_sets_differ`). The pin and
-  the compare run on the tick, once per take (at 500 balls at most 16 µs and 0.67 ms; replica.md's history fetch).
+  and sets-differ bundles in its per-member report (`bundles_differing_unknown`, `bundles_sets_differ`). The pin is
+  taken on the tick, once per take (at 500 balls at most 16 µs), and the compare runs on a thread of its own.
   In pe-app's nine rung-2 takes (its fault rows) the pull started 4 to 10 frames past g; eight were named, and the slow-link
   one is unknown, its key at g lacking rows a re-step left unwritten [V, release, 2026-12-17; pe-replica's `the_tree_compare_names_exactly_the_leaves_that_differ`,
   `a_take_whose_image_holds_an_entry_my_state_lacked_says_the_sets_differ` and
@@ -871,14 +908,15 @@ sources). A rung-1 cure writes none. Format version 8; the name is `fault-<line4
   hash, with its metered bytes while the evidence stays within `evidence_max_bytes`, past it the hash alone. A world
   without modules carries none. The bundle is a local file, so this sends no module anywhere (logic.md Q3c).
 
-**Capture** (`Diverge::capture_evidence`; pe-app calls it on the episode's first bundle, before a world taken
-replaces my state): `hold_at` gives the newest state I hold at or below j (at or below `at` with no j), and pe-diverge
-exports its whole tree and physics image; the entries come from the entry source; a second `hold_at` at `at` gives my
-heads there. pe-app captures only while no serve's hold is pending, since a new `hold_at` cancels a pending one. The
-evidence is left out, and counted (`evidence_skipped`), when the base isn't held at once, an entry frame isn't kept,
-the whole is over `evidence_max_bytes`, or a serve's hold was pending. Measured [V, release, a loaded machine;
+**Capture** (`Diverge::evidence_makings`; pe-app calls it on the episode's first bundle, before a world taken
+replaces my state): `Replica::state_makings` gives the newest state I hold at or below j (at or below `at` with no j)
+as makings, whose copying costs the same in any world; the entries come from the entry source; the makings at `at`
+give my heads there. The thread that writes the bundle puts the state together and exports its whole tree and physics
+image (`EvidenceMakings::fill`), so the simulation thread never goes over the world for it, and a serve's pending hold
+is left alone. The evidence is left out when no such state is held or an entry frame isn't kept (counted,
+`evidence_skipped`), or the whole is over `evidence_max_bytes`. Before that split [V, release, a loaded machine;
 `tests/replay.rs` `the_capture_s_cost_on_the_m1_pit`]: 7-8 ms and about 1 MB at the M1 pit's 200 balls, 21-27 ms
-and about 3 MB at 500, on the simulation thread once per episode: a hitch of one to two frames at 500 balls.
+and about 3 MB at 500, all of it on the simulation thread.
 
 **Rules:**
 - It is self-contained: `replay-bundle <file> [--max-frames N] [--allow-runner-mismatch]`, an example of the crate,
@@ -911,7 +949,7 @@ pe-diverge keeps them; pe-app shows them, and MCP exposes them (WS-api). They ar
 | `rechecks`, `rechecks_changed` | Step 1's rechecks, and those whose swap changed my state (4.1) | pe-diverge |
 | `takes`, `takes_failed` | Worlds taken (asked of pe-app's history fetch), and those that failed (4.2) | pe-diverge |
 | `take_retries` | Failed takes decided again after their back-off (4.3) | pe-diverge |
-| `self_checks`, `self_checks_failed` | Self-checks run at step 2-3, and those that failed: the physics self-test, or a late action I couldn't apply (4.3) | pe-diverge |
+| `self_checks`, `self_checks_failed` | Self-checks run at step 2-3, and those that failed: the physics self-test, a late action I couldn't apply, or a history I gave up (4.3) | pe-diverge |
 | `standing` | Episodes left standing (4.3) | pe-diverge |
 | `cured_by_rung[1..2]` | Cures by the recheck (rung 1) and by a world taken (rung 2) | pe-diverge |
 | `rung_failures` | Rung attempts that failed | pe-diverge |
@@ -2343,9 +2381,10 @@ impl Diverge {
     pub fn actions(&mut self) -> Vec<Action>;         // RunSelfTest, TakeWorld { from, at_least }, WriteBundle
     pub fn self_test_done(&mut self, failed: bool, now: HostTime);
     pub fn world_taken(&mut self, ok: bool, now: HostTime);
+    pub fn history_given_up(&mut self, low: Frame);   // no member had it to give: a failed self-check (4.3)
     pub fn take_world(&mut self, peer: MemberKey, now: HostTime) -> bool;   // a player's choice (4.3)
-    pub fn capture_evidence(&mut self, b: &mut FaultBundle, replica: &mut dyn Replica,
-                            source: &dyn EntrySource, rate_hz: u32) -> bool;   // 6
+    pub fn evidence_makings(&mut self, b: &FaultBundle, replica: &mut dyn Replica, source: &dyn EntrySource,
+                            rate_hz: u32) -> Option<EvidenceMakings>;   // 6; filled in on the writer's thread
     pub fn standing(&self) -> Option<&Standing>;      // why the episode stands (4.3)
     pub fn takers(&self) -> Vec<MemberKey>;           // peers taking my world now (observed, grants nothing)
     pub fn groups(&self) -> Vec<Vec<MemberKey>>;      // as step 2 groups them, mine first

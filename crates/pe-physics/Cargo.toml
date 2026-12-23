@@ -11,6 +11,8 @@ description = "Primordial Engine physics: the engine's only door to the box3d fo
 blake3 = { version = "1.8", default-features = false, features = ["std", "pure"] }
 box3d-rust.workspace = true
 pe-core = { path = "../pe-core" }
+# The hash tree's nodes, which peers compare.
+pe-seams = { path = "../pe-seams" }
 pe-sim = { path = "../pe-sim" }
 
 [features]
@@ -18,6 +20,8 @@ pe-sim = { path = "../pe-sim" }
 stage-profile = ["box3d-rust/stage-profile"]
 # `PhysicsWorld::raw_mut`: the Box3D world, mutable, for test scenes and tools only.
 raw = []
+# Test-only damage to a saved state (`GroupedImage::with_digests_of`). Never in a shipped build.
+test-util = []
 
 [dev-dependencies]
 pe-physics = { path = ".", features = ["raw"] }

@@ -1,7 +1,8 @@
 # Public stems for scripts/release/assetscan.py --public: e-mail-shaped strings in the kits' binaries that are not
 # ours to hide. One stem per line, holding '@'; an e-mail match that starts with a stem is allowed (a stem written
-# with a leading dot may also follow a dot inside the match), for the e-mail check
-# only (never the publication terms, mail ids, profile paths or tailnet addresses). Each stem has its reason above it.
+# with a leading dot may also follow a dot inside the match; one written `?@...` allows any local part of at most 7
+# bytes), for the e-mail check only (never the publication terms, mail ids, profile paths or tailnet addresses).
+# Each stem has its reason above it.
 # The private term file and --allow file stay out of the repository; nothing here may match a term (assetscan.py
 # refuses the list when a loaded term file matches a stem).
 
@@ -18,3 +19,9 @@ jimmac@
 # linker can also join another string's tail before it with a dot ("chunk.Transform@engine", seen in the Linux kit):
 # hence the leading dot, which lets the stem follow a dot inside the match. Only this stem has it.
 .Transform@engine
+
+# Not an address: the engine's own markers all begin with `pe.` ("pe.content", crates/pe-world/src/content.rs). The
+# linker puts such a constant right after a number, and a number between 2 and 131072 can end in 0x40, which is '@':
+# 48.0 as an f64 ends in `H@`, so the Linux kit held `H@pe.content` (release trial, 2026-12-23). What stands before
+# the '@' is any number's bytes, at most 7 of them.
+?@pe.

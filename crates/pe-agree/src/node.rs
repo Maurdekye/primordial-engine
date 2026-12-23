@@ -369,7 +369,9 @@ impl NodeConfig {
         // S3 v1.26), a wire change.
         // v23: ready_every_s and ready_age left the set (M2 F6 follow-up): `Ready` entries and the landing went with the
         // vote, so nothing reads them.
-        let mut h = Hasher::new("pe.agree.consensus.v23");
+        // v24: no new setting, but an announcement names the admission it was made under, not only a return
+        // (`codec::Heads::back`), and counts only where that is the author's membership.
+        let mut h = Hasher::new("pe.agree.consensus.v24");
         h.write_u64(frame_tolerance_s.to_bits());
         h.write_u64(*entries_per_frame as u64).write_u64(*extra_per_s as u64);
         h.write_u64(budget_slack.to_bits()).write_u64(burst_s.to_bits()).write_u64(backlog_s.to_bits());
@@ -830,6 +832,11 @@ pub struct Node {
     /// (M3 A8, 1i) The return this node's game came in by ([`Node::came_back`]): its frame and author, and whether it was
     /// told as undone.
     own_return: Option<(Frame, MemberKey, bool)>,
+    /// The `Admit` or `Return` this game was told it came in by, which its announcements name ([`codec::Heads::back`],
+    /// [`Node::own_back`]); 0: none, a member since the start.
+    came_in: Frame,
+    /// The `Admit` it names in its place, where its fold found that one void.
+    came_in_by: std::cell::Cell<Option<Frame>>,
     /// (Row 5's history fetch, @engine-architect) After a re-base below what this node held: the present
     /// set from before, each chain's seq linked before, and the relink's progress. Until every chain links through that
     /// seq again, the present set stays as before and nothing is reported: a membership entry above the gap, this
@@ -1194,6 +1201,10 @@ const MAX_CLOSING: usize = 32;
 /// (a fault), once per stall. It goes on waiting: a gap that doesn't fill is a desync to repair, never grounds for
 /// reporting this member's own removal.
 const RELINK_STALL_NS: i64 = 30_000_000_000;
+
+/// How the fault starts that says so ([`Fault::detail`]). Until those chains link, this member's list of who is present
+/// stands still.
+pub const RELINK_STALLED: &str = "relink stalled";
 
 /// A re-base's relink ([`Node::rebase`]): the present set from before, each short chain's seq linked before, the sum
 /// of their linked seqs when last advanced and when (host ns), and whether this stall was reported.
@@ -1623,6 +1634,12 @@ impl Node {
         self.below_base.clear();
         // This member's signature pairs start again from the base (its world was replaced).
         self.sigs.restart_pairs_of(self.me, base.frame);
+        // What was announced while it waited counted unseen ([`Node::same_membership`]).
+        if self.awaiting {
+            self.announced.clear();
+            self.announced_sigs.clear();
+            self.announced_opened.clear();
+        }
         self.awaiting = false;
         self.rebases += 1;
         let reported = self.changed_from.take();
@@ -1845,7 +1862,7 @@ impl Node {
         } else if !r.stalled && now.saturating_sub(r.since) >= RELINK_STALL_NS {
             r.stalled = true;
             let detail =
-                format!("relink stalled: {} chains short of what this member held before its re-base", r.short.len());
+                format!("{RELINK_STALLED}: {} chains short of what this member held before its re-base", r.short.len());
             self.events.push(AgreeEvent::Fault(Fault { from: me, author: None, kind: FaultKind::Protocol, detail }));
         }
     }
@@ -1973,6 +1990,8 @@ impl Node {
             openings: BTreeMap::new(),
             openings_base: Frame(0),
             own_return: None,
+            came_in: Frame(0),
+            came_in_by: std::cell::Cell::new(None),
             folded_out: BTreeMap::new(),
             progress: BTreeMap::new(),
             progress_sent: None,
@@ -3840,7 +3859,7 @@ impl Node {
     /// is folded in or out, and raises `Joined` / `Left` / `Kicked` (or the kick undone) for each change. (M3 A8, 1i) A
     /// key present before and after whose membership opened anew is a change too (`Returned`).
     fn refresh_present(&mut self) {
-        if self.awaiting || self.relinking.is_some() {
+        if self.membership_unknown() {
             return;
         }
         let now: Vec<MemberKey> = self.fold.table_at(Frame(u64::MAX)).into_keys().collect();
@@ -3857,9 +3876,9 @@ impl Node {
     }
 
     /// (M3 A8, 1i) The `Returned` events for the keys present in both `old` and `now`: one whose newest opening is a later
-    /// `Return` than told before came back; one whose told `Return` opens nothing any more is back in its earlier
-    /// membership. Keeps the openings told. Whether it raised any. Not while a re-base folds again: `end_relink`
-    /// compares across the whole of it.
+    /// `Return` than told before came back, or a later `Admit` that lets in a new game of it ([`Node::let_in_again`]); one
+    /// whose told `Return` opens nothing any more is back in its earlier membership. Keeps the openings told. Whether it
+    /// raised any. Not while a re-base folds again: `end_relink` compares across the whole of it.
     fn report_returns(&mut self, old: &[MemberKey], now: &[MemberKey]) -> bool {
         let base = self.fold.base();
         let mut openings = BTreeMap::new();
@@ -3875,7 +3894,8 @@ impl Node {
         for k in now.iter().filter(|k| old.contains(k)) {
             let (before, after) = (was.get(k).copied(), self.openings.get(k).copied());
             if after > before {
-                if let Some(o) = after.filter(|o| o.by_return && o.at.0 >= was_base) {
+                let new = |o: &pe_seams::Opening| o.by_return || self.let_in_again(k, before, o.at.0);
+                if let Some(o) = after.filter(|o| o.at.0 >= was_base && new(o)) {
                     raised.push((*k, o.at, false));
                 }
             } else if let Some(o) = before.filter(|o| before != after && o.by_return && o.at.0 >= base)
@@ -3915,11 +3935,66 @@ impl Node {
         !raised.is_empty()
     }
 
+    /// Whether `k`'s newest `Admit`, at `at`, later than its opening `before` (`None`: a member since the start or the base),
+    /// lets in a new game: this member takes in at one step that `k` left, or was removed, and was let in again, as one
+    /// does that was away for it. It isn't so where
+    /// - this member was let in after that itself, and only its world is from before `k` left: it never met the old game, and
+    ///   the link it has is the new one's;
+    /// - the `Admit` that opened `k`'s membership before isn't allowed any more, or is gone from the fold: two admins let the
+    ///   same game in at once, and it is a member by the other one now. (Gone, on a fork's losing branch, *and* `k` came
+    ///   back from a new game all the same: that goes untold.)
+    ///
+    /// Never this member's own key: its own game's admission can come to it that way, when its world is from before it, and
+    /// "came back" would tell it that another game took its place.
+    fn let_in_again(&self, k: &MemberKey, before: Option<pe_seams::Opening>, at: Frame) -> bool {
+        let stands = |o: pe_seams::Opening| {
+            o.by_return || o.at.0 < self.fold.base() || self.fold.let_in_at(k, o.at.0) == Some(true)
+        };
+        *k != self.me && at > self.came_in && before.is_none_or(stands)
+    }
+
+    /// This node's game came in by the `Admit` stamped `at`, as its admitter told it. Its announcements name it: its own fold
+    /// starts above, and doesn't show it.
+    pub fn let_in(&mut self, at: Frame) {
+        if at > self.came_in {
+            self.came_in = at;
+            self.came_in_by.set(None);
+        }
+    }
+
+    /// What this game's announcements name in [`codec::Heads::back`]: the `Admit` or `Return` it was told it came in by
+    /// ([`Node::let_in`]), or 0 if none, whatever world it takes and whatever its own fold shows. A newer opening there is another
+    /// game's: once this one is told its admission, an `Admit` of a member opens nothing, so it was out in between, or came
+    /// back from elsewhere. Were a game that still runs, cut off, to name that, its words would count as the new game's, whose
+    /// chains it doesn't name, and the player would be taken for a cheater.
+    ///
+    /// Only where the fold holds the `Admit` it was told and that one isn't allowed any more, its admin kicked just before, it
+    /// names the `Admit` by which it is a member all the same (two admins let it in at once): with the void one its
+    /// announcements would count for nobody, and nothing would settle. It remembers that for a world that shows neither, and
+    /// goes back once its fold has the one it was told allowed. While the membership folds again after another base
+    /// ([`Node::membership_unknown`]) it finds nothing out: an admin's own admission can come last, and until then what that
+    /// admin wrote looks void. A `Return` undone it goes on naming: its game has no membership then.
+    fn own_back(&self) -> Frame {
+        let told = self.came_in;
+        let opening = self.fold.opening(&self.me).filter(|o| !o.by_return);
+        if !self.membership_unknown() {
+            match (self.fold.let_in_at(&self.me, told), opening) {
+                (Some(true), _) => self.came_in_by.set(None),
+                (Some(false), Some(o)) if self.fold.is_member_at(&self.me, Frame(u64::MAX)) => {
+                    self.came_in_by.set(Some(o.at.0));
+                }
+                _ => {}
+            }
+        }
+        self.came_in_by.get().unwrap_or(told)
+    }
+
     /// (M3 A8, 1i) This node's game came in by the `Return` stamped `at` that `by` wrote, as its admitter told it. Its own
     /// fold judges it from now on: without an effect there, this game has no membership of its own, and `Returned {
     /// undone }` says so. The start above the return doesn't show this by itself, nor does a re-base below it, where the
     /// return may never have opened anything (@engine-architect).
     pub fn came_back(&mut self, at: Frame, by: MemberKey) {
+        self.let_in(at);
         if self.own_return.is_none_or(|(a, b, _)| (a, b) != (at, by)) {
             self.own_return = Some((at, by, false));
             self.refresh_present();
@@ -4586,18 +4661,62 @@ impl Node {
         self.fold.opening(k).map_or(self.fold.base(), |o| o.at.0).max(self.cfg.genesis.at.frame)
     }
 
-    /// (M3 A8, 1i) Whether an announcement `author` made under the return stamped `back` (0: under none) is of the game
-    /// that is a member here. A returning player's new game announces itself before everyone has folded its return, and
-    /// after a return that was undone: as its old game's, its words would be contradicted by the old game's own
-    /// entries, and it would be taken for a cheater (@api-eng's question, @engine-architect's rule). Under a return folded
-    /// here, only the announcements that name it count. Without one, those that name none, or one below this node's
-    /// base, which its starting table holds. Two returns of one player at the same frame can't be told apart.
-    fn same_membership(&self, author: &MemberKey, back: Frame) -> bool {
-        match self.fold.opening(author) {
-            Some(o) if o.by_return => back == o.at.0,
-            Some(_) => back == Frame(0),
-            None => back == Frame(0) || back < self.fold.base(),
+    /// Whether this member doesn't know yet since when each of the others is a member: it joins and has no world, or it went to
+    /// another base and the entries its present set came from haven't linked again. Until then a player who left and was
+    /// let in again looks like a member since the base, and what it did before it left would contradict what it announces
+    /// now: an honest player was taken for a cheater and removed for good.
+    fn membership_unknown(&self) -> bool {
+        self.awaiting || self.relinking.is_some()
+    }
+
+    /// Whether `author`'s announcement, made in the game that came in at `back` (0: a member since the start), is of the
+    /// membership this fold has for it. An announcement says "in the game I was let into there I sign nothing more below
+    /// `next`, beyond these chains' ends", and nothing of an earlier game of the same player. Taken for one of those it is
+    /// contradicted by what that game signed, and an honest player is thrown out for good. It counts if
+    /// - `back` is where the membership opened here;
+    /// - or no opening is known here, and `back` is 0 or below the fold's base, whose table holds it;
+    /// - or `back` is an `Admit` in the fold that opened nothing, above where the membership starts here, and nothing held of
+    ///   `author` lies between the two on a chain the announcement doesn't name ([`Node::played_before`]). So it is when two
+    ///   admins let a player in at once, and it names the later one. Where such an entry is held, the player's leaving
+    ///   is still missing here: what it says now is of a game this member doesn't know yet.
+    ///
+    /// Before the first base the fold tells nothing of anybody: all count, to pick a donor by, nobody is judged
+    /// ([`Node::membership_unknown`]), and the base drops them. (M3 A8, 1i) Under a `Return` it is the same: a returning
+    /// player's new game announces itself before everyone has folded its return, and after one that was undone (@api-eng's
+    /// question, @engine-architect's rule). Two returns of one player at the same frame can't be told apart.
+    fn same_membership(&self, author: &MemberKey, back: Frame, named: &[pe_seams::ChainHead]) -> bool {
+        if self.awaiting {
+            return true;
         }
+        let base = self.fold.base();
+        match self.fold.opening(author) {
+            Some(o) if back == o.at.0 => true,
+            None if back == Frame(0) || back < base => true,
+            _ => {
+                back > self.opened_at(author)
+                    && self.fold.let_in_at(author, back) == Some(true)
+                    && !self.played_before(author, back, named)
+            }
+        }
+    }
+
+    /// Whether an entry of `author` is held on a chain not `named`, stamped from where its membership starts here up to
+    /// `back`.
+    fn played_before(&self, author: &MemberKey, back: Frame, named: &[pe_seams::ChainHead]) -> bool {
+        let start = self.opened_at(author);
+        let mut chains = self.log.keys().into_iter().filter(|k| k.author == *author);
+        // A chain that ends before the start is skipped unread: the log keeps a player's old ones whole.
+        let ends = |key: &ChainKey| {
+            let newest =
+                self.by_seq.get(key).and_then(|m| m.last_key_value()).and_then(|(_, id)| self.log.get(key, id));
+            newest.map(|e| e.entry.stamp)
+        };
+        chains.any(|key| {
+            !named.iter().any(|c| c.chain == key.chain)
+                && ends(&key).is_none_or(|end| end >= start)
+                && (self.log.after_by_seq(&key, 0).flat_map(|(_, es)| es))
+                    .any(|e| e.entry.stamp >= start && e.entry.stamp < back)
+        })
     }
 
     // ---- packages and merges (S3 v1.17; agreement.md 8a) ----
@@ -5103,7 +5222,7 @@ impl Node {
         chains.sort();
         let next = self.own_next();
         self.announced_next.set(next);
-        let back = self.own_return.map_or(Frame(0), |(at, _, _)| at);
+        let back = self.own_back();
         let mut h = codec::Heads { author: self.me, next, back, chains, sig: pe_seams::Signature([0; 64]) };
         h.sig = self.signer.sign(&codec::heads_signing_bytes(self.cfg.line, &h));
         h
@@ -5283,8 +5402,9 @@ impl Node {
             return Ok(());
         }
         // (M3 A8, 1i; @engine-architect) Another game's of the author's than the one that is a member here: ignored, before
-        // it can stand in for that one's, be passed on, or count as a sign of its life.
-        if !self.same_membership(&h.author, h.back) {
+        // it can stand in for that one's, be passed on, or count as a sign of its life. The one held names the ends of the
+        // chains it knew, which tell this member what it lacks.
+        if !self.same_membership(&h.author, h.back, &h.chains) {
             return Ok(());
         }
         // (M2 F6) An announcement held from before the author's current admission is dropped, so the never-back
@@ -5293,10 +5413,9 @@ impl Node {
         if self.announced_opened.get(&h.author).is_some_and(|f| *f != opened) {
             self.forget_announcement(&h.author);
         }
-        // An announcement from before the author's current admission says nothing of it: its Node stamps nothing
-        // below its admission frame (`own_next`). The signature doesn't bind the admission, so without this a forwarder
-        // holding a re-admitted author's old announcements could replay them as new (@neon-reviewer).
-        if h.next < opened {
+        // An announcement from below the author's current admission says nothing of it: its Node stamps nothing below its
+        // admission frame (`own_next`). One of an older membership is ignored above already (@neon-reviewer's replay).
+        if h.next < opened.max(h.back) {
             return Ok(());
         }
         if let Some((next, _, when)) = self.announced.get(&h.author)
@@ -5340,14 +5459,33 @@ impl Node {
     /// unnamed-chain rule safe with no count: a Node starts only at genesis or behind a new `Admit`, and an honest author
     /// names every chain it signed on since: its current one and each it closed (M3 A8, 1c-2: it starts no other once an
     /// announcement would be full, [`Agreement::start_chain`]); its older chains' entries are all below the admission. Fake
-    /// named chains hide nothing. (M3 A8, 1i) A `Return` is a fresh promise in the same way, and its new game's
-    /// announcements name no chain of the old one's: they count only once the return is folded, and only while it has
-    /// its effect ([`Node::same_membership`]). `only`: check just that entry (one just taken in); else every held entry of the
-    /// current admission. Raises [`AgreeEvent::BrokenPromise`] once per author and admission, and again for an entry
+    /// named chains hide nothing. (M3 A8, 1i) A `Return` is a fresh promise in the same way. A new game's announcements name no
+    /// chain of the old one's, so they count only where that game is the author's membership ([`Node::same_membership`]),
+    /// and they say nothing about what is stamped below the admission they name ([`codec::Heads::back`]): this member may
+    /// not know yet that the author left in between. (So a player whom an admin admits once more in play could name that
+    /// `Admit`, and what it back-dates to before it is no proof then.) `only`: check just that entry (one just taken in); else
+    /// every held entry of the current admission. Raises [`AgreeEvent::BrokenPromise`] once per author and admission, and again for an entry
     /// of it stamped lower than any reported (a relayed proof may name a higher entry than one that arrives later, and
     /// the record keeps the lowest frame the breach reaches).
+    ///
+    /// Nobody is judged before the membership is known ([`Node::membership_unknown`]). What was taken in meanwhile is held, and
+    /// the author's next announcement is checked against it.
     fn check_promise(&mut self, author: MemberKey, only: Option<&SignedEntry>) {
         if author == self.me {
+            return;
+        }
+        let back = self.announced_sigs.get(&author).map_or(Frame(0), |(back, _)| *back);
+        // What came in now shows that the announcement held is of a game this member doesn't know yet
+        // ([`Node::same_membership`]): it goes, whichever of the two came first.
+        if let Some(e) = only.filter(|e| e.entry.stamp < back)
+            && e.entry.stamp >= self.opened_at(&author)
+            && !self.awaiting
+            && (self.announced.get(&author)).is_some_and(|(_, cs, _)| cs.iter().all(|c| c.chain != e.entry.chain))
+        {
+            self.forget_announcement(&author);
+            return;
+        }
+        if self.membership_unknown() {
             return;
         }
         // Breakers are rare, so reading the admission for each of their entries is cheap.
@@ -5370,13 +5508,13 @@ impl Node {
                 let lower = below.is_none_or(|low| e.entry.stamp < low);
                 (beyond && lower && e.entry.stamp < next)
                     .then(|| e.clone())
-                    .filter(|_| e.entry.stamp >= self.opened_at(&author))
+                    .filter(|_| e.entry.stamp >= self.opened_at(&author).max(back))
             }
             // Once per announcement (at most every `HEADS_MIN_NS`). A chain whose newest entry is below the
             // admission is skipped unread (@engine-architect's perf Low on cf8c224fb): the log keeps a departed
             // author's old chains, and none of their entries can count.
             None => {
-                let opened = self.opened_at(&author);
+                let opened = self.opened_at(&author).max(back);
                 let mut found = None;
                 for key in self.log.keys().into_iter().filter(|k| k.author == author) {
                     let from = named(&key.chain).unwrap_or(0);
@@ -5417,15 +5555,13 @@ impl Node {
     /// signatures the author's, the entry its own, and the entry contradicting the announcement as
     /// [`Node::check_promise`] judges it. A valid one raises the same `BrokenPromise` here, goes on once to every other
     /// member, and its entry is taken in like any other (it is served, as ruled). A bad signature is the relayer's
-    /// fault; a proof that doesn't contradict is ignored, since an honest relayer may judge under an admission this
-    /// member hasn't folded yet.
+    /// fault. A proof that doesn't contradict proves nothing, since an honest relayer may judge under an admission this
+    /// member hasn't folded yet; its entry is taken in all the same.
     ///
-    /// An announcement carries no admission, so a relayed one could be from before a kick and a new `Admit`: its
-    /// author stamped nothing past its present then plus the stamp lead. For a key with an opening `Admit` in the fold,
-    /// a relayed proof counts only for an entry stamped at least the frame tolerance above that admission, where no
-    /// earlier admission's announcement can reach. This member's own detection, by tagged announcements, isn't bound
-    /// so. (M3 A8, 1i) An announcement does carry the return it was made under, so one of another game's of the author's
-    /// proves nothing here, and one under the author's return counts from it exactly.
+    /// An announcement names the game it was made in, so one of another game's of the author's proves nothing here
+    /// ([`Node::same_membership`]), and one of the present game's proves nothing about what came before it. For a key with
+    /// an opening `Admit` in the fold, a relayed proof still counts only for an entry stamped at least the frame tolerance
+    /// above that admission, from when announcements named none. This member's own detection isn't bound so.
     fn take_promise_proof(
         &mut self,
         from: PeerId,
@@ -5441,7 +5577,9 @@ impl Node {
         if author == self.me || !self.cfg.members.contains(&author) || self.relaying.is_some() {
             return Ok(());
         }
-        if !self.same_membership(&author, heads.back) {
+        // Not judged here, or not yet: the entry is taken in, and the author's next announcement is checked against it.
+        if self.membership_unknown() || !self.same_membership(&author, heads.back, &heads.chains) {
+            let _ = self.hold(e, from, at);
             return Ok(());
         }
         let opened = self.opened_at(&author);
@@ -5458,10 +5596,12 @@ impl Node {
         let floor = match self.fold.opening(&author) {
             Some(o) if !o.by_return => Frame(opened.0.saturating_add(self.tolerance_frames())),
             _ => opened,
-        };
+        }
+        .max(heads.back);
         let named = heads.chains.iter().find(|c| c.chain == e.entry.chain).map(|c| c.seq);
         let st = e.entry.stamp;
         if !(named.is_none_or(|seq| e.entry.seq > seq) && st < heads.next && st >= floor) {
+            let _ = self.hold(e, from, at);
             return Ok(());
         }
         self.broken_promises.insert(author, (opened, st));
@@ -6318,6 +6458,10 @@ impl EntrySource for Node {
         let (served, held) = members_only(&self.fold, self.cfg.first_phase, frame, self.with_pending(frame, v));
         self.note_held(&served, &held);
         Some(served)
+    }
+
+    fn keeps(&self, frame: Frame) -> bool {
+        frame >= self.kept_from || (frame >= self.started_at && self.log_covers(frame))
     }
 
     /// (S2 v1.28) Below `kept_from`: the frame's entries still in memory, final ones not trimmed yet, those the hold

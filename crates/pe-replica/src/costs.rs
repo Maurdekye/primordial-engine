@@ -28,8 +28,8 @@
 //! the world model's frame end. The digest of (4) is the probe's own cost, timed apart, so it can be taken off.
 //!
 //! The re-step's other stages are timed too ([`Stages`]: entries applied, logic, movers, the hand sync less its grab
-//! keys, hits, the frame's end), and every root's parts: the physics rows and transfer, the write into the world model
-//! with its tree cache, and the hash. A probe made with [`probe_bodies`] also compares every body's digest after each
+//! keys, hits, the frame's end, and the bodies' motion rows at a cut that takes no root), and every root's parts: the
+//! physics rows and transfer, the write into the world model with its tree cache, and the hash. A probe made with [`probe_bodies`] also compares every body's digest after each
 //! re-stepped frame with the replaced history's (work a replay redid with the same result: an opportunity, not a
 //! saving, since a body can hit something and come back to the same state), and records the keyframe ring's physics
 //! image bytes. That costs a digest of every body per step, counted as the probe's own.
@@ -74,6 +74,8 @@ pub struct Stages {
     pub hands: u64,
     pub hits: u64,
     pub end: u64,
+    /// At a cut that takes no root: the rows of what scripts read of the bodies, for those that changed.
+    pub motion: u64,
     pub root_rows: u64,
     pub root_write: u64,
     pub root_hash: u64,
@@ -273,7 +275,8 @@ impl ReplayCostSummary {
             + g.movers
             + g.hands
             + g.hits
-            + g.end;
+            + g.end
+            + g.motion;
         self.restep_us.saturating_sub(parts)
     }
 }
@@ -286,6 +289,7 @@ impl Stages {
         self.hands += o.hands;
         self.hits += o.hits;
         self.end += o.end;
+        self.motion += o.motion;
         self.root_rows += o.root_rows;
         self.root_write += o.root_write;
         self.root_hash += o.root_hash;
@@ -300,6 +304,7 @@ impl Stages {
             hands: us(self.hands),
             hits: us(self.hits),
             end: us(self.end),
+            motion: us(self.motion),
             root_rows: us(self.root_rows),
             root_write: us(self.root_write),
             root_hash: us(self.root_hash),
@@ -363,7 +368,7 @@ impl fmt::Debug for ReplayCostSummary {
              new{unread}; split: restore {:.1} ms (p50 {} us, p95 {} us), re-steps {:.1} ms = physics \
              {:.1} + roots {:.1} + scans {:.1} + keyframes {:.1} + probe digest {:.1} + other {:.1}; per replay p50 {} \
              us, p95 {} us; first-time steps {:.1} ms (physics {:.1}); re-step stages: entries {:.1} + logic {:.1} + \
-             movers {:.1} + hands {:.1} + hits {:.1} + frame end {:.1} ms; roots' parts in replays rows {:.1} + write \
+             movers {:.1} + hands {:.1} + hits {:.1} + frame end {:.1} + motion rows {:.1} ms; roots' parts in replays rows {:.1} + write \
              {:.1} + hash {:.1}, first-time rows {:.1} + write {:.1} + hash {:.1} ms; bodies equal {} of {} re-stepped; \
              ring peak {:.1} MB, owed peak {:.1} MB",
             s.replays,
@@ -403,6 +408,7 @@ impl fmt::Debug for ReplayCostSummary {
             ms(s.stages_replayed_us.hands),
             ms(s.stages_replayed_us.hits),
             ms(s.stages_replayed_us.end),
+            ms(s.stages_replayed_us.motion),
             ms(s.stages_replayed_us.root_rows),
             ms(s.stages_replayed_us.root_write),
             ms(s.stages_replayed_us.root_hash),
@@ -711,7 +717,7 @@ mod tests {
         assert!(p.tracks_bodies() && !Probe::new(probe()).tracks_bodies());
         let (a, b) = (ObjectId::from_u128(1), ObjectId::from_u128(2));
         let stage =
-            Stages { entries: 1_000, logic: 2_000, movers: 0, hands: 3_000, hits: 0, end: 1_000, ..Stages::default() };
+            Stages { entries: 1_000, logic: 2_000, hands: 3_000, end: 1_000, motion: 1_500, ..Stages::default() };
         let bodies = |da: u8, db: u8| Some(vec![(a, BodyDigest([da; 32])), (b, BodyDigest([db; 32]))]);
         let cost = |bodies, root: bool| StepCost {
             step_ns: 20_000,
@@ -743,10 +749,13 @@ mod tests {
             (t.roots_live_parts_ns.root_rows, t.roots_live_parts_ns.root_write, t.roots_live_parts_ns.root_hash),
             (2_000, 1_000, 1_000)
         );
-        assert_eq!((t.stages_replayed_ns.entries, t.stages_replayed_ns.hands), (2_000, 6_000));
+        assert_eq!(
+            (t.stages_replayed_ns.entries, t.stages_replayed_ns.hands, t.stages_replayed_ns.motion),
+            (2_000, 6_000, 3_000)
+        );
         let s = t.summary();
-        // Two re-steps of 20 us: 5 physics and 7 of stages each, so 16 us left.
+        // Two re-steps of 20 us: 5 physics and 8.5 of stages each, so 13 us left.
         assert_eq!(s.restep_us, 40);
-        assert_eq!(s.other_replayed_us(), 40 - 10 - 14);
+        assert_eq!(s.other_replayed_us(), 40 - 10 - 17);
     }
 }

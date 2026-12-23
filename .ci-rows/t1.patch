@@ -1,0 +1,12 @@
+diff --git a/crates/pe-replica/src/replica.rs b/crates/pe-replica/src/replica.rs
+index 893a7075d91f6714d22d434620d7cc4c2d25f127..5b329830b3c363d0dd42eb34106a54d7f8d7cb4d 100644
+--- a/crates/pe-replica/src/replica.rs
++++ b/crates/pe-replica/src/replica.rs
+@@ -7248,7 +7248,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
+     /// for h, frame by frame, and h for the swap.
+     pub fn history_is_taken(&mut self) {
+         if let Some(h) = &mut self.history {
+-            h.gap_top = h.base;
+             h.waiting = None;
+         }
+     }

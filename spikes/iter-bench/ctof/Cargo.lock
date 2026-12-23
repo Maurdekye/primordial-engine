@@ -2551,7 +2551,7 @@ dependencies = [
 
 [[package]]
 name = "pe-app"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "arboard",
  "bytemuck",
@@ -2699,6 +2699,7 @@ dependencies = [
  "blake3",
  "box3d-rust",
  "pe-core",
+ "pe-seams",
  "pe-sim",
 ]
 

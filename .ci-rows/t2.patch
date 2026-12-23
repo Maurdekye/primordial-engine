@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica.rs b/crates/pe-replica/src/replica.rs
+index 893a7075d91f6714d22d434620d7cc4c2d25f127..b31771a53faca6024e35d57841b76fb1bbb2e937 100644
+--- a/crates/pe-replica/src/replica.rs
++++ b/crates/pe-replica/src/replica.rs
+@@ -3425,7 +3425,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+                 && g < h.gap_top
+                 && source.horizon().is_none_or(|hz| g >= hz)
+             {
+-                if h.waited_h != source.horizon() {
++                if h.waited_h.is_none() {
+                     (h.waited_h, h.waiting) = (source.horizon(), None);
+                 }
+                 let since = *h.waiting.get_or_insert(present);

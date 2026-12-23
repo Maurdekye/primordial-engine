@@ -245,7 +245,7 @@ impl<W: WorldModel> Checker<W> {
         }
         let Some((world, image)) = copy.save_state() else { return Some(Verdict::Failed) };
         let registry = Arc::new(copy.physics.registry_snapshot());
-        let start = RerunState { world, image: Arc::new(image), vector: copy.vector.clone(), registry };
+        let start = RerunState { world, image, vector: copy.vector.clone(), registry };
         let mut entries = entries.into_iter();
         loop {
             let at = copy.frame;
@@ -527,6 +527,10 @@ impl<W: WorldModel + Clone> ReplicaImpl<W> {
         let config = ReplicaConfig { masked_jobs: false, ..self.config.clone() };
         let of = |b: &Base<W::Saved>| {
             Some(CopyFrom {
+                // Built anew: a world that stands by could hold the very fault the check is there to find.
+                spare: spare::Spare::default(),
+                // No copy of a check is handed over.
+                logs: (false, false),
                 world: self.world.clone(),
                 config: config.clone(),
                 saved: b.key.world.clone(),
