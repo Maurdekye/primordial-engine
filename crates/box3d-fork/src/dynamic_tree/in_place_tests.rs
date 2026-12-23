@@ -4,6 +4,7 @@
 
 use super::moved::refit_subtree;
 use super::{DynamicTree, SpillStack, ROOT_NODE};
+use crate::geometry::RayCastInput;
 use crate::math_functions::{Aabb, Vec3};
 
 /// Numbers from 0 to 1, the same in each run.
@@ -148,4 +149,87 @@ fn a_step_goes_over_what_moved_and_not_the_tree() {
     // The path from the root down to the corner grows by a level each time the tree doubles.
     let levels = 30 * 4 * 2;
     assert!(over[1] <= over[0] + 2 * levels && over[2] <= over[0] + 6 * levels, "{over:?}");
+}
+
+/// Twenty boxes in a corner grow, in a tree of `n`.
+fn grow_a_corner(tree: &mut DynamicTree, by: f32) {
+    for i in 0..20 {
+        tree.mark_proxy_moved(i, boxed([(i % 5) as f32, 0.0, (i / 5) as f32], by));
+    }
+    tree.refit();
+    tree.rebuild_moved();
+}
+
+/// The first step after a tree was read from an image makes no room for what doesn't move.
+#[test]
+fn a_step_after_a_load_makes_room_for_what_moved_alone() {
+    let mut tree = DynamicTree::load_from_bytes(&grid(4_000).save_to_bytes().unwrap(), 1.0);
+    grow_a_corner(&mut tree, 0.1);
+    assert!(!tree.dfs_ordered(), "it was rebuilt in place");
+    let room = [tree.leaf_indices.capacity(), tree.leaf_nodes.capacity(), tree.leaf_centers.capacity()];
+    assert!(room.iter().all(|&r| r < 500), "room for {room:?} build leaves");
+    assert!(tree.swap_nodes.is_empty());
+}
+
+/// What was deleted leaves the array, and with it the images, at the next step with a movement.
+#[test]
+fn the_room_of_deleted_boxes_is_given_back() {
+    let mut tree = grid(4_040);
+    (40..4_040).for_each(|id| tree.destroy_proxy(id));
+    assert!(tree.node_end() > 8_000);
+    tree.mark_proxy_moved(0, boxed([0.0; 3], 0.2));
+    tree.refit();
+    tree.rebuild_moved();
+    assert_eq!((tree.node_end(), tree.dfs_ordered()), (80, true));
+    // With few holes the tree stays where it is.
+    let mut tree = grid(4_040);
+    (3_000..4_040).for_each(|id| tree.destroy_proxy(id));
+    grow_a_corner(&mut tree, 0.2);
+    assert_eq!((tree.node_end(), tree.dfs_ordered()), (8_080, false));
+}
+
+/// Prints what 20,000 rays cost through a tree that was rebuilt in place 10,000 times, with everything in it moved now
+/// and then a few at a time, and through the same tree put in order. In release, on a quiet machine. On a busy one, over
+/// 4,000 boxes: 0.6 us a ray each way; over 64,000: 1.8 to 2.6 us in place, 1.1 to 1.6 in order.
+#[test]
+#[ignore = "a measurement"]
+fn rays_after_many_rebuilds_in_place() {
+    for n in [4_000, 64_000] {
+        let mut tree = grid(n);
+        let mut rng = Rng(7);
+        for _ in 0..10_000 {
+            for _ in 0..(n / 200) {
+                let id = rng.below(n) as i32;
+                let at = [rng.unit() * 40.0, rng.unit() * 0.5, rng.unit() * (n / 40) as f32];
+                tree.move_proxy_internal(id, boxed(at, 0.05), true);
+            }
+            tree.refit();
+            tree.rebuild_moved();
+        }
+        assert!(!tree.dfs_ordered());
+        let mut ordered = tree.clone();
+        // One marked leaf and no way in place: the same shape in order.
+        ordered.mark_proxy_moved(0, tree.aabb(0));
+        ordered.refit();
+        ordered.rebuild(false);
+        let cast = |t: &DynamicTree| {
+            let mut rng = Rng(3);
+            let from = std::time::Instant::now();
+            let mut hits = 0u64;
+            for _ in 0..20_000 {
+                let origin = Vec3 { x: rng.unit() * 40.0, y: 2.0, z: rng.unit() * (n / 40) as f32 };
+                let translation = Vec3 { x: rng.unit() * 20.0 - 10.0, y: -4.0, z: rng.unit() * 20.0 - 10.0 };
+                let input = RayCastInput { origin, translation, max_fraction: 1.0 };
+                t.ray_cast(&input, u64::MAX, false, |i, _, _| {
+                    hits += 1;
+                    i.max_fraction
+                });
+            }
+            (from.elapsed().as_secs_f64() * 1e6 / 20_000.0, hits)
+        };
+        for _ in 0..3 {
+            let (scattered, dense) = (cast(&tree), cast(&ordered));
+            println!("{n} shapes: {:.2} us a ray in place, {:.2} in order ({} hits)", scattered.0, dense.0, dense.1);
+        }
+    }
 }

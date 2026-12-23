@@ -237,7 +237,8 @@ impl LocalHost {
         let mut own = Pending { values: &self.values, writes: Vec::new() };
         let report = self.logic.run(pass, world.store(), &ctx, &mut own);
         for (script, system, fault) in &report.faults {
-            self.stopped.insert(script.0, format!("system {system} faulted: {fault:?}"));
+            let why = fault.of_all().unwrap_or_else(|| format!("system {system} faulted: {fault:?}"));
+            self.stopped.insert(script.0, why);
         }
         let mut values = lock(&self.values);
         for ((object, component, field), v) in &own.writes {
@@ -261,6 +262,7 @@ impl LocalHost {
                 version: m.v(),
                 components: m.components.clone(),
                 born: m.born,
+                activated: m.activate_at,
             })
             .collect();
         let listed = |a: &AssetId| rows.iter().any(|r| r.asset == *a);
@@ -291,6 +293,7 @@ impl LocalHost {
             });
             match bound {
                 Ok(()) => {
+                    self.logic.set_activated(Hash(row.asset), row.activated);
                     self.bound.insert(row.asset, want);
                     self.refused.remove(&row.asset);
                 }

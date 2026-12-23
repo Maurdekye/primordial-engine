@@ -8,13 +8,15 @@
 //! the repetitions.
 //!
 //! * `snapshot`: taking a snapshot (shares buffers).
-//! * `first write`: after a snapshot, writing every Transform once. This pays the copy-on-write copy of the
-//!   Transform column, which is the real cost a snapshot defers.
-//! * `deep copy`: copying every buffer (what a snapshot without copy-on-write would cost).
+//! * `write_transforms`: writing every Transform once, with nothing shared and right after a snapshot, when each block
+//!   written is copied; `write_5` the same for five of them, and `find_5` finding those by comparing two states.
+//! * `look_up_all` and `walk`: a look for every Transform by id, and a walk over them.
 //! * `restore`, `hash`, `to_bytes`, `from_bytes`.
 //!
 //! Then the end of a frame (`maintain`): in worlds of roots at rest, writing some of the transforms one by one, and the
-//! maintenance pass after it. The pass alone, and with the writes, which note what the pass has to look at.
+//! maintenance pass after it. The pass alone, and with the writes.
+//!
+//! Then `tests/beside.rs`: 100 boxes moving alone and beside others at rest.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -26,6 +28,9 @@ use pe_core::coords::{Offset, Pos};
 use pe_core::rng::Rng;
 use pe_sim::registry::{Component, ComponentDesc, ComponentId, FieldDesc, FieldKind, Registry};
 use pe_sim::{SimStore, Snapshot, Transform};
+
+#[path = "../tests/beside.rs"]
+mod beside;
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -98,35 +103,52 @@ fn time<T>(f: impl FnOnce() -> T) -> (T, u128) {
     (r, t.elapsed().as_nanos())
 }
 
-fn touch_transforms(s: &mut SimStore) {
-    for t in s.column_mut::<Transform>().1 {
-        t.pos[0] += 0.001;
+fn touch_transforms(s: &mut SimStore, ids: &[ObjectId]) {
+    for &id in ids {
+        s.get_mut::<Transform>(id).expect("it has one").pos[0] += 0.001;
     }
 }
 
 fn main() {
-    let reps = 201;
+    let reps = 101;
     println!("RESULT store_bench reps={reps} (median, microseconds; low priority, noisy)");
-    for n in [256usize, 1024, 2048, 8192] {
+    for n in [256usize, 1024, 4096, 100_000] {
         let mut s = world(n);
+        let ids: Vec<ObjectId> = s.objects().collect();
         let snap = s.snapshot();
         let bytes = snap.to_bytes();
         let snapshot = median_us(reps, || Some(time(|| s.snapshot()).1));
         // Writes with no snapshot alive (the column is not shared), then right after one (it is copied).
-        let write_unshared = median_us(reps, || Some(time(|| touch_transforms(&mut s)).1));
+        let write_unshared = median_us(reps, || Some(time(|| touch_transforms(&mut s, &ids)).1));
         let write_after_snapshot = median_us(reps, || {
             let keep = s.snapshot();
-            let (_, ns) = time(|| touch_transforms(&mut s));
+            let (_, ns) = time(|| touch_transforms(&mut s, &ids));
             drop(keep);
             Some(ns)
         });
-        let deep_copy = median_us(reps, || Some(time(|| s.deep_clone()).1));
+        // Writes of a few, right after a snapshot, and finding them again by comparing.
+        let few: Vec<ObjectId> = ids.iter().copied().step_by(n / 5).take(5).collect();
+        let write_few = median_us(reps, || {
+            let keep = s.snapshot();
+            let (_, ns) = time(|| touch_transforms(&mut s, &few));
+            drop(keep);
+            Some(ns)
+        });
+        let find_few = median_us(reps, || {
+            let kept = s.keep_rows(&[]);
+            touch_transforms(&mut s, &few);
+            let (found, ns) = time(|| s.changed_since(&kept, &[]).len());
+            assert_eq!(found, few.len());
+            Some(ns)
+        });
+        let look_up = median_us(reps, || Some(time(|| ids.iter().filter(|id| s.has::<Transform>(**id)).count()).1));
+        let walk = median_us(reps, || Some(time(|| s.iter::<Transform>().map(|(_, t)| t.pos[0]).sum::<f64>()).1));
         let restore = median_us(reps, || Some(time(|| s.restore(&snap).unwrap()).1));
         let hash = median_us(reps, || Some(time(|| s.state_hash()).1));
         let to_bytes = median_us(reps, || Some(time(|| snap.to_bytes()).1));
         let from_bytes = median_us(reps, || Some(time(|| Snapshot::from_bytes(&bytes, s.registry()).unwrap()).1));
         println!(
-            "RESULT store_bench objects={n} image_bytes={} data_bytes={} snapshot_us={snapshot:.3} write_transforms_unshared_us={write_unshared:.2} write_transforms_after_snapshot_us={write_after_snapshot:.2} deep_copy_us={deep_copy:.2} restore_us={restore:.3} hash_us={hash:.2} to_bytes_us={to_bytes:.2} from_bytes_us={from_bytes:.2}",
+            "RESULT store_bench objects={n} image_bytes={} data_bytes={} snapshot_us={snapshot:.3} write_transforms_unshared_us={write_unshared:.2} write_transforms_after_snapshot_us={write_after_snapshot:.2} write_5_after_snapshot_us={write_few:.2} find_5_us={find_few:.2} look_up_all_us={look_up:.2} walk_us={walk:.2} restore_us={restore:.3} hash_us={hash:.2} to_bytes_us={to_bytes:.2} from_bytes_us={from_bytes:.2}",
             bytes.len(),
             snap.data_bytes()
         );
@@ -154,4 +176,5 @@ fn main() {
             println!("RESULT maintain objects={n} moving={moving} pass_us={pass:.2} writes_and_pass_us={both:.2}");
         }
     }
+    beside::all();
 }

@@ -99,7 +99,8 @@ use crate::rerun::{Job, RerunCounts, RerunDone};
 use crate::ring::{Policy, Ring};
 use crate::vector::{Stepped, Vector};
 use crate::world::{
-    BodyStateRow, HandRow, PhysicsSettings, PlayerRow, ShapePart, ShapeRow, Unbuildable, WorldModel, apply_order,
+    BodyStateRow, HandRow, PhysicsSettings, PlayerRow, ShapePart, ShapeRow, Unbuildable, ViewChanged, WorldModel,
+    apply_order,
 };
 
 /// The replica's settings. Only `cut_every` follows from world state (the world's cut interval); the rest are local.
@@ -8403,6 +8404,10 @@ impl<W: WorldModel> ReplicaImpl<W> {
             self.note_own_feet(next);
             if next > self.reached {
                 self.check_a_resting_body();
+                let (compared, wrong) = self.world.check_kept();
+                self.reruns.kept_checked += compared;
+                self.reruns.kept_wrong += wrong;
+                self.faults += wrong;
             }
             self.reached = self.reached.max(next);
         }
@@ -8465,6 +8470,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             }
             return;
         }
+        self.world.report_touches(self.reach.is_some());
         let mut out = self.world.logic_stage(f, stage, runner);
         if self.reach.is_some() {
             self.stage_scripts.append(&mut out.scripts);
@@ -8500,6 +8506,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
             self.reconciled(f, live, done);
         }
         self.counters.fp_resets += out.fp_resets;
+        self.script_counts.looks.add(&out.looks);
+        self.faults += out.looks.missed + out.looks.near_missed;
         if live {
             self.script_counts.host_faults += u64::from(out.host_faults);
             self.script_counts.missing += out.missing.len() as u64;
@@ -10238,27 +10246,28 @@ impl<W: WorldModel> ReplicaImpl<W> {
 
     /// The objects the world model's part of the view may have otherwise than the last publication. `None`: build them
     /// all, since nothing is kept or so much moves that looking for the rest gains nothing.
-    fn changed_since_view(&self) -> Option<Vec<ObjectId>> {
+    fn changed_since_view(&self) -> Option<ViewChanged> {
         let mark = self.kept_view.mark.as_ref()?;
         // A small world's are always looked for: it costs nothing, and every test that steps one checks it.
         let most = (self.view.objects.len() / 2).max(64);
         if self.awake_count() as usize > most {
             return None;
         }
-        self.world.view_changed(mark).filter(|ids| ids.len() <= most)
+        self.world.view_changed(mark).filter(|c| c.any.len() + c.moved.len() <= most)
     }
 
     /// The objects this publication builds again, in id order: those that changed, and those whose velocity or flags the
-    /// last one gave or this one may.
-    fn built_again(&self) -> Option<Vec<ObjectId>> {
-        let mut again = self.changed_since_view()?;
+    /// last one gave or this one may. And what changed.
+    fn built_again(&self) -> Option<(Vec<ObjectId>, ViewChanged)> {
+        let changed = self.changed_since_view()?;
+        let mut again = [&changed.any[..], &changed.moved].concat();
         // A sleeping body has no velocity.
         again.extend(self.physics.awake_objects());
         again.extend_from_slice(&self.kept_view.restless);
         again.extend(&self.corrected);
         again.sort_unstable();
         again.dedup();
-        Some(again)
+        Some((again, changed))
     }
 
     /// Spoils the last view for a test: `id` is gone from it, or higher up than it is, and nothing says so.
@@ -10293,10 +10302,12 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let mut again = self.built_again();
         let whole = again.is_none();
         // A few more are looked at in turn, in every build of the game.
-        let mut looked = Vec::new();
-        if let Some(again) = &mut again {
+        let (mut looked, mut moving) = (Vec::new(), Vec::new());
+        if let Some((again, changed)) = &mut again {
             looked = self.kept_view.round(&self.view.objects, |n| self.world.view_placed(n));
-            looked.retain(|id| again.binary_search(id).is_err());
+            looked.retain(|id| changed.any.binary_search(id).is_err());
+            // One that moves in every view would otherwise never be built from its rows.
+            moving = looked.iter().copied().filter(|id| again.binary_search(id).is_ok()).collect();
             again.extend_from_slice(&looked);
             again.sort_unstable();
             again.dedup();
@@ -10304,15 +10315,19 @@ impl<W: WorldModel> ReplicaImpl<W> {
             looked.dedup();
         }
         // Before anything is built: a file's name that comes in between is then built again by the next publication.
-        let mut mark = if self.config.keep_view { self.world.view_mark(again.as_deref()) } else { None };
+        let mut mark = if self.config.keep_view {
+            self.world.view_mark(again.as_ref().map(|(again, _)| &again[..]))
+        } else {
+            None
+        };
         let anew = (self.config.check_kept_view && !whole).then(|| self.whole_list(&rows).0);
         let (objects, dressed) = match again {
             None => {
                 let (list, dressed) = self.whole_list(&rows);
                 (list.into(), dressed)
             }
-            Some(again) => {
-                let mut fresh = self.world.view_some(&again);
+            Some((again, changed)) => {
+                let mut fresh = crate::kept_view::build(&self.world, &self.view.objects, &again, &changed, &looked);
                 let dressed = self.dress(&rows, &mut fresh);
                 (crate::kept_view::put(&self.view.objects, &again, fresh), dressed)
             }
@@ -10322,6 +10337,15 @@ impl<W: WorldModel> ReplicaImpl<W> {
         for id in looked {
             // By their print, as below: a NaN isn't equal to itself.
             let (now, was) = (objects.get(id), self.view.objects.get(id));
+            let followed;
+            let was = match (now, was) {
+                (Some(now), Some(was)) if moving.contains(&id) => {
+                    followed = crate::kept_view::follow(was, now);
+                    Some(&followed)
+                }
+                _ if moving.contains(&id) => continue,
+                _ => was,
+            };
             if now != was && format!("{now:?}") != format!("{was:?}") {
                 self.counters.missed += 1;
             }
@@ -10526,7 +10550,14 @@ impl<W: WorldModel> ReplicaImpl<W> {
         };
         let changed = self.changed_since_view();
         let found = match &changed {
-            Some(ids) => moved(self.world.view_some(ids)),
+            Some(changed) => {
+                let mut found = moved(self.world.view_some(&changed.any));
+                found.extend(changed.moved.iter().copied().filter(|id| {
+                    let shown = self.view.object(*id).zip(self.world.place_in_view(*id));
+                    shown.is_some_and(|(s, (pos, rotation, _))| (s.pos, s.rotation) != (pos, rotation))
+                }));
+                found
+            }
             None => moved(self.world.view_objects()),
         };
         if self.config.check_kept_view && changed.is_some() {
@@ -10611,10 +10642,13 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
             above_preview: c.above_preview,
             resting_checked: c.resting_checked,
             resting_wrong: c.resting_wrong,
+            kept_checked: c.kept_checked,
+            kept_wrong: c.kept_wrong,
             swap_cost_ns: self.resims.swap_cost().map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)),
         };
         report.mask_check = self.play.counts();
         report.mask_check_failed = self.play.take_failures();
+        report.look_check = self.script_counts.looks;
         report
     }
 

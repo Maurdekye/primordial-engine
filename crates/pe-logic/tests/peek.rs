@@ -14,6 +14,8 @@ use pe_world::components::BodyState;
 
 const TAG: ComponentId = ComponentId(ComponentId::FIRST_USER + 9);
 const OWN: [ComponentId; 2] = [ComponentId(ComponentId::FIRST_USER + 1), ComponentId(ComponentId::FIRST_USER + 2)];
+/// Where its link's mark is.
+const MARKS: ComponentId = ComponentId(ComponentId::FIRST_USER + 3);
 const ENGINE: &[EngineComponent<'static>] =
     &[EngineComponent { name: "pe.BodyState", id: BodyState::ID, scripts_may_write: false }];
 
@@ -26,7 +28,7 @@ fn after(wasm: &[u8], hash: u8) -> Vec<Vec<u8>> {
     let mut registry = Registry::new();
     registry.register_type::<BodyState>().unwrap();
     registry.register(ComponentDesc::new(TAG, "pe.tag", Vec::new()).unwrap()).unwrap();
-    for (c, id) in m.components.iter().filter(|c| !c.name.starts_with("pe.")).zip(OWN) {
+    for (c, id) in m.components.iter().filter(|c| pe_logic::manifest::is_own(&c.name)).zip([OWN[0], OWN[1], MARKS]) {
         registry.register(run::component_desc(c, id).unwrap()).unwrap();
     }
     let mut store = SimStore::new(Arc::new(registry), 5);
@@ -40,7 +42,8 @@ fn after(wasm: &[u8], hash: u8) -> Vec<Vec<u8>> {
         store.insert(o, BodyState { linear, digest: [hash; 32], ..BodyState::default() }).unwrap();
     }
     let mut logic = Logic::new(RunSettings::default());
-    logic.insert(Loaded::bind(Hash([7; 32]), script, m, &OWN, TAG, ENGINE, store.registry()).unwrap());
+    let own = [OWN[0], OWN[1], MARKS];
+    logic.insert(Loaded::bind(Hash([7; 32]), script, m, &own, TAG, ENGINE, store.registry()).unwrap());
     let none = BTreeSet::new();
     store.set_frame(Frame(1));
     for stage in [Stage::PrePhysics, Stage::PostPhysics] {

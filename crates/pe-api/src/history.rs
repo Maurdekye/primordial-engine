@@ -124,9 +124,10 @@ pub fn summary(tx: Option<&Transaction>, outcome: &WorldOutcome, snap: &WorldSna
             Op::Undelete { id } => format!("restored {}", name(snap, *id)),
             // Slice D (world-model.md 7.9): logic ops name no object; the summary's cap trims a long list.
             Op::Register { components, .. } => {
-                // Every Register carries the script's tag; it says nothing to a reader (chunks-reviewer's nit).
-                let names: Vec<&str> =
-                    components.iter().map(|d| d.name()).filter(|n| *n != pe_world::script::TAG_NAME).collect();
+                // Every Register carries the script's tag, and its marks if it has links; they say nothing to a reader
+                // (chunks-reviewer's nit).
+                let ours = [pe_world::script::TAG_NAME, pe_world::script::MARKS_NAME];
+                let names: Vec<&str> = components.iter().map(|d| d.name()).filter(|n| !ours.contains(n)).collect();
                 format!("registered {}", names.join(", "))
             }
             // Nobody attests a local script's version (logic.md 7.5).

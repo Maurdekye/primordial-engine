@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/session.rs b/crates/pe-app/src/session.rs
+index b7778ea15becf043616fc0497d92bdd01639a580..06e559b21c9f447eb754547f85a6f404d01d0487 100644
+--- a/crates/pe-app/src/session.rs
++++ b/crates/pe-app/src/session.rs
+@@ -2941,7 +2941,7 @@ fn swap_in(
+         v.step = retry.as_ref().map(|_| first_step());
+         match &running {
+             // Its home may have come back from the background ([`back_home`]).
+-            Some(r) => show_present(v, r),
++            Some(r) => (v.role, v.line) = (Some(r.role.clone()), r.line),
+             None => (v.role, v.line) = (None, None),
+         }
+         // Why a join failed, if one just did or may yet, comes first; My Domain's page says this too.

@@ -160,7 +160,7 @@ fn creation_refusals_change_nothing() {
     assert_eq!(w.create(id(10), None, ALICE, GENESIS), Err(WorldError::Duplicate(id(10))));
     assert_eq!(w.create(id(60), Some(id(99)), ALICE, GENESIS), Err(WorldError::UnknownObject(id(99))));
     assert_eq!(w.create(ObjectId::NONE, None, ALICE, GENESIS), Err(WorldError::UnknownObject(ObjectId::NONE)));
-    assert_eq!(w.store().objects(), before.all());
+    assert!(w.store().objects().eq(before.all()));
 }
 
 #[test]

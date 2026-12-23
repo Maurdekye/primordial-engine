@@ -4,6 +4,7 @@
 //! view, from the whole state. What it returns goes out on the Bulk lane at the end of the tick.
 
 use bytes::Bytes;
+use pe_blobs::names::Names;
 use pe_blobs::refs::Named;
 use pe_blobs::{Fetcher, Params, Stats};
 use pe_seams::{Agreement, Class, FrameView, HostTime, Outcome, PeerId, Replica};
@@ -13,10 +14,12 @@ use pe_world::BlobRef;
 #[derive(Debug, Default)]
 pub struct BlobLoop {
     fetcher: Fetcher,
-    /// The whole state's references are noted once the first view is out, and again after each import.
+    /// What the present and the agreed state name, as they were followed last.
+    names: Names,
+    /// The first view is to come, or an import has ended since the last one.
     scan: bool,
     importing: bool,
-    /// Full scans made, for the tests.
+    /// Times the present state was compared with the one followed last, for its new names: for the tests.
     scans: u64,
     /// The members last given to the fetcher.
     peers: std::collections::BTreeSet<PeerId>,
@@ -59,15 +62,18 @@ impl BlobLoop {
     }
 
     /// Step 6, after a publication: note the references `view`'s applied edits write, read against the present
-    /// state, with each edit's author as the member to ask first; and every reference of the state at the first
-    /// view, after an import, and after a repair that replaced the state (an `Unknown` record).
+    /// state, with each edit's author as the member to ask first; every reference of the state at the first
+    /// view; and those it brought after an import (a joiner's, or a member's that jumps ahead in the middle of a game) and
+    /// after a repair that replaced the state (an `Unknown` record), which costs the rows it changed.
     pub(crate) fn on_view(&mut self, view: &FrameView, replica: &dyn Replica, agree: &dyn Agreement) {
         let Some(snap) = crate::api::snapshot_of(replica) else { return };
         let store = snap.blob_store().clone();
         if self.scan || view.changes.iter().any(|r| matches!(r.outcome, Outcome::Unknown { .. })) {
-            self.scan = false;
             self.scans += 1;
-            for n in pe_blobs::refs::of_snapshot(&snap) {
+            self.scan = false;
+            // Whom it comes from may hold what the others lacked.
+            self.fetcher.ask_parked_again();
+            for n in self.names.follow_present(&snap) {
                 self.note(n, None, &store);
             }
         }
@@ -110,15 +116,23 @@ impl BlobLoop {
     /// rolled back) is retired, and no longer served (blobs.md 4). The present alone would do for neither: it is
     /// speculative, and a prediction that overwrote a field and is later dropped would leave its old blob retired with
     /// nothing to note it again (@engine-architect L4); an agreed name can't be rolled back, and a new
-    /// name is in the present.
+    /// name is in the present. It costs what changed since the last time, however many files the world holds.
     pub(crate) fn recheck(&mut self, replica: &dyn Replica, now: HostTime) {
         let Some(present) = crate::api::snapshot_of(replica) else { return };
-        let mut named: std::collections::BTreeSet<[u8; 32]> =
-            pe_blobs::refs::of_snapshot(&present).into_iter().map(|n| n.r.hash).collect();
+        let mut new = self.names.follow_present(&present);
         if let Some(agreed) = crate::api::agreed_of(replica) {
-            named.extend(pe_blobs::refs::of_snapshot(&agreed).into_iter().map(|n| n.r.hash));
+            new.extend(self.names.follow_agreed(&agreed));
         }
-        self.fetcher.recheck(&named, now);
+        // An edit's names were noted with its record. One no record told of is noted here, since no later comparison
+        // finds it again.
+        for n in new {
+            // A file always: known as a plain blob, or as another file's chunk, its own chunks weren't asked for.
+            if n.file || !self.fetcher.serves(&n.r) {
+                self.note(n, None, present.blob_store());
+            }
+        }
+        let gone = self.names.take_gone();
+        self.fetcher.recheck(gone, |h| self.names.holds(h), now);
         self.rechecks += 1;
     }
 
@@ -364,6 +378,36 @@ mod tests {
         assert_eq!(a, at(&p, 1), "one row for both, after {waited} frames");
         let a = a.expect("still there");
         assert!(a.1 == 0 && a.2 > 0 && a.2 < 600_000_000, "{a:?}");
+    }
+
+    /// A name that came with no edit's record, as one a script writes does, is noted at the next recheck, and no longer
+    /// served once it has gone.
+    #[test]
+    fn a_name_no_record_told_of_is_noted_at_the_recheck() {
+        use pe_seams::test_util::TestKeys;
+        use pe_world::components::Appearance;
+        let keys = TestKeys::new(24, 1);
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        // The same world, with a ball that looks as `material` says.
+        let with = |material: Option<BlobRef>| {
+            let store = pe_world::BlobStore::default();
+            let mut w = pe_world::preset::ball_pit_with(5, store, pe_seams::Pos::ORIGIN, 8);
+            if let Some(material) = material {
+                let (id, looks) = w.store().iter::<Appearance>().next().map(|(id, a)| (id, *a)).expect("a ball");
+                w.insert(id, Appearance { material, ..looks }).expect("its looks");
+            }
+            let members = keys.sorted_keys();
+            crate::world::ball_pit(w, &members, keys.key(0), RATE, clock.clone(), runner()).expect("a replica")
+        };
+        let r = BlobRef::of(b"what a script chose");
+        let (before, after) = (with(None), with(Some(r)));
+        let mut blobs = super::BlobLoop::new(pe_blobs::Params::default());
+        blobs.recheck(&*before, HostTime(0));
+        assert!(!blobs.serves(&r));
+        blobs.recheck(&*after, HostTime(1));
+        assert!(blobs.serves(&r) && blobs.fetcher.is_wanted(&r));
+        blobs.recheck(&*before, HostTime(2));
+        assert!(!blobs.serves(&r) && !blobs.fetcher.is_wanted(&r));
     }
 
     /// A recheck while a prediction has overwritten a field keeps the blob the agreed state still names

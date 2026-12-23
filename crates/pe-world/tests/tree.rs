@@ -261,7 +261,7 @@ fn root_cost() {
         std::hint::black_box(w.root_hash(d));
     }
     let per = t.elapsed() / runs;
-    let ids: Vec<_> = w.store().objects().to_vec();
+    let ids: Vec<_> = w.store().objects().collect::<Vec<_>>();
     let t = Instant::now();
     for _ in 0..runs {
         for &id in &ids {
@@ -433,7 +433,7 @@ fn the_cached_root_equals_the_root_from_scratch() {
     }
     // The cache was used: after a refresh every live object has a cached leaf equal to its rows'.
     cached.refresh_tree_cache();
-    for &id in cached.store().objects() {
+    for id in cached.store().objects() {
         assert_eq!(cached.store().cached_hash(id).map(Hash), scratch.object_hash(id));
     }
 }

@@ -10,14 +10,18 @@
 //!   extent; then the instance's globals and its memory, the area past the extent included and all but the dead stack,
 //!   must be as they were after instantiation, or the script faults. (Safe Rust can't read a dead stack, and a script
 //!   crate forbids `unsafe`, 4.1.)
-//! - **What it computed last is a local cache**, never world state: the inputs and outputs of the last good run on
-//!   each object. The same inputs give the same outputs, so a machine that skips a run and one that repeats it (a
-//!   joiner, a merge's copy, after a re-binding) hold the same rows.
-//! - **Nothing the world can see depends on the cache.** The world's checks on a row run whenever it differs from the
-//!   store, cached or not. Only good runs are cached, so a fault comes from the same object everywhere. The fuel
-//!   limit is one object's ([`LINK_FUEL`]), never a sum over them. The bound objects, and those a link read through a
-//!   reference, are reported either way.
+//! - **A mark says what it last saw** (3.7), in the world's state, one for each link and object: a hash of the inputs it
+//!   read and the outputs it wants. While what is there gives the same hash, the link rests on that object. Otherwise it
+//!   is due, on every machine alike: a joiner, a merge's copy, or after a rollback or a re-binding. A new version of the
+//!   script is due everywhere, since the hash covers its module.
+//! - **Links that are due take turns** when a frame has too many ([`work::Turns`]): the one whose last run is longest ago
+//!   goes first, so none runs twice while another waits.
+//! - **What a machine remembers only tells it where to look** ([`Look`]).
+//!
+//! The fuel limit is one object's ([`LINK_FUEL`]), never a sum over them. The bound objects, and those a link read
+//! through a reference, are reported whether it ran on them or not.
 
+use super::mark::{Mark, own_row};
 use super::*;
 
 /// The fuel one link may use on one object. A batch's budget would make a fault depend on which other objects ran.
@@ -35,7 +39,7 @@ pub(super) fn stack_is_first(memory: &[u8], globals: &[u64], area: usize) -> boo
 }
 
 /// Byte ranges of a row, ascending.
-type Spans = Vec<std::ops::Range<usize>>;
+pub(super) type Spans = Vec<std::ops::Range<usize>>;
 
 /// How a link's one-row area is laid out: the same offsets every run, so it is worked out once, at bind.
 #[derive(Clone, Debug)]
@@ -47,10 +51,12 @@ pub(super) struct LinkPlan {
     /// The bytes of each bound row it reads, and those it writes.
     inputs: Vec<Spans>,
     outputs: Vec<Spans>,
+    /// Where its mark is in the script's row of marks.
+    mark: usize,
 }
 
 /// The bytes `fields` names of a row of `c`.
-fn spans(c: &manifest::Component, fields: &manifest::Fields) -> Spans {
+pub(super) fn spans(c: &manifest::Component, fields: &manifest::Fields) -> Spans {
     match fields {
         manifest::Fields::All => std::iter::once(0..c.size as usize).collect(),
         manifest::Fields::List(l) => (l.iter())
@@ -61,11 +67,13 @@ fn spans(c: &manifest::Component, fields: &manifest::Fields) -> Spans {
 }
 
 impl LinkPlan {
-    /// The layout of system `s`, whose bound components are `components`, in an area of `cap` bytes.
+    /// The layout of system `s`, whose bound components are `components`, in an area of `cap` bytes. Its mark is at
+    /// `mark`.
     pub(super) fn new(
         s: &manifest::System,
         components: &[&manifest::Component],
         cap: usize,
+        mark: usize,
     ) -> Result<LinkPlan, String> {
         let ids_at = align(HEADER_BYTES);
         let mut end = ids_at + 16;
@@ -84,97 +92,19 @@ impl LinkPlan {
         };
         // A `prev` field is an input too: the order runs the link before that field's writers.
         let inputs = (of(|g| &g.reads).into_iter().zip(of(|g| &g.prev))).map(|(a, b)| [a, b].concat()).collect();
-        Ok(LinkPlan { ids_at, columns, extent, inputs, outputs: of(|g| &g.writes) })
+        Ok(LinkPlan { ids_at, columns, extent, inputs, outputs: of(|g| &g.writes), mark })
     }
 }
 
-/// One object's last good run.
-struct Memo {
-    input: Vec<u8>,
-    output: Vec<u8>,
-}
-
-/// One link's cache.
-#[derive(Default)]
-struct Cache {
-    memo: BTreeMap<ObjectId, Memo>,
-    /// A pass that found every output already in place.
-    settled: Option<Settled>,
-}
-
-/// A pass that had nothing to write: while no column it read or joined moves (`SimStore::column_gens`), another would
-/// find the same.
-struct Settled {
-    generations: Vec<(ComponentId, u64)>,
-    objects: Vec<ObjectId>,
-    /// The objects its references named, there or not.
-    followed: BTreeSet<ObjectId>,
-}
-
-/// A script's links: their instance, made at the first run, and each one's cache by plan index.
+/// A script's links' instance, made at the first run.
 #[derive(Default)]
 pub(super) struct Links {
     inst: Option<Instance>,
-    caches: BTreeMap<usize, Cache>,
-}
-
-/// The generations a pass depends on, or `None` when columns don't tell: an input is per-player (it reads the feed),
-/// or a pose (it reads every ancestor).
-fn generations(
-    plan: &Plan,
-    tag: ComponentId,
-    store: &SimStore,
-    per_player: Option<&Arc<dyn PerPlayer>>,
-) -> Option<Vec<(ComponentId, u64)>> {
-    let told = |b: &Bound| b.id != pose::ID && !per_player.is_some_and(|w| w.any(b.id));
-    if !plan.bound.iter().all(told) {
-        return None;
-    }
-    let of = |c: ComponentId| (c, store.column_gens(c).1);
-    Some(plan.bound.iter().map(|b| of(b.id)).chain([of(tag)]).collect())
-}
-
-/// The bound objects of link `pi`, and those its references named, if nothing it depends on changed since a pass found
-/// every output in place.
-pub(super) fn settled<'a>(
-    script: &'a Loaded,
-    pi: usize,
-    store: &SimStore,
-    per_player: Option<&Arc<dyn PerPlayer>>,
-) -> Option<(&'a [ObjectId], &'a BTreeSet<ObjectId>)> {
-    let s = script.links.caches.get(&pi)?.settled.as_ref()?;
-    let now = generations(&script.plans[pi], script.tag, store, per_player)?;
-    (now == s.generations).then_some((&s.objects[..], &s.followed))
-}
-
-/// The objects the references of link `plan` name on its bound `objects`, there or not, and into `gather` as read. This
-/// is done whether or not the link runs, and before it can fault: which of these happens can differ between two
-/// histories (3.5a).
-pub(super) fn follow(
-    plan: &Plan,
-    objects: &[ObjectId],
-    store: &SimStore,
-    per_player: Option<&Arc<dyn PerPlayer>>,
-    gather: &mut Gather,
-) -> BTreeSet<ObjectId> {
-    let mut followed = BTreeSet::new();
-    for b in &plan.bound {
-        let Some(at) = b.through else { continue };
-        for &o in objects {
-            let Some(target) = named(plan, at, o, store, per_player) else { continue };
-            if b.id == pose::ID {
-                gather.ancestors(store, target);
-            }
-            followed.insert(target);
-        }
-    }
-    gather.reads.extend(&followed);
-    followed
 }
 
 /// The object that the reference at `at` (a binding, and the offset in its row) names in `object`'s row, if any: as the
 /// link reads that row, so a per-player reference gives its plain read (7.4). The world allows none yet.
-fn named(
+pub(super) fn named(
     plan: &Plan,
     (of, at): (usize, usize),
     object: ObjectId,
@@ -186,78 +116,137 @@ fn named(
     (target.to_u128() != 0).then_some(target)
 }
 
-/// `object`'s stored row of `c`, if it has one, a per-player field as its plain read (7.4).
-fn own_row(
-    c: ComponentId,
-    object: ObjectId,
-    store: &SimStore,
-    per_player: Option<&Arc<dyn PerPlayer>>,
-) -> Option<Vec<u8>> {
-    let mut row = store.get_raw(c, object)?.to_vec();
-    if let Some(at) = unseen(store.registry(), c) {
-        row[at].fill(0);
-    }
-    if let (Some(w), Some(desc)) = (per_player, store.registry().get(c))
-        && w.any(c)
-    {
-        feed::substitute(desc, object, &mut row, &**w);
-    }
-    Some(row)
-}
-
-/// One pass of link `pi` over its bound objects, in id order: each output that isn't the link's value, checked, for
-/// the caller to write, and the held objects whose `Transform` write was dropped. A fault discards the pass.
-#[allow(clippy::too_many_arguments)]
+/// One pass of a link over the objects `look` is unsure of: it runs on those it is due on, as many as may in this frame.
+/// `look` stays unsure of all of those until the next pass. Returns each output row that isn't as the link wants it,
+/// checked, and each new mark, for the caller to write, and the held objects whose `Transform` write was dropped. A fault
+/// discards the pass.
 pub(super) fn call(
     script: &mut Loaded,
     plan: &Plan,
-    pi: usize,
-    objects: &[ObjectId],
+    look: &mut Look,
     store: &SimStore,
     checks: Checks<'_>,
     report: &mut StageReport,
-    followed: BTreeSet<ObjectId>,
+    turns: &mut Turns,
 ) -> Result<(Rows, Vec<Cmd>, Vec<ObjectId>), Fault> {
     let link = plan.link.as_ref().expect("a link's plan");
-    // Taken for the pass, so a fault leaves neither: a script whose fault is cleared starts afresh.
-    let mut cache = script.links.caches.remove(&pi).unwrap_or_default();
+    let marks = script.marks.expect("a script with links has marks");
+    let module = script.script.module_hash();
+    let now = store.frame().0 as u32;
+    let mut due = Vec::new();
+    for &object in &look.unsure {
+        let input = input(plan, link, object, store, checks.per_player)?;
+        let mark = Mark::read(store.get_raw(marks, object), link.mark);
+        if !fits(mark, &module, &input, &outputs(plan, link, object, store)) {
+            // One it has never seen gets behind all that wait already, and before those that run in this frame.
+            let place = if mark == Mark::default() { now } else { mark.ran };
+            due.push(((place, mark.of != 0), object, input));
+        }
+    }
+    report.join_steps += look.unsure.len() as u64;
+    // One it runs on may still not rest: a hold refused its write, or it reads what this pass writes.
+    look.unsure = due.iter().map(|d| d.1).collect();
+    if due.is_empty() {
+        return Ok((Vec::new(), Vec::new(), Vec::new()));
+    }
+    // Longest ago first.
+    due.sort_by_key(|d| (d.0, d.1));
+
+    // Taken for the pass, so a fault doesn't leave it: a script whose fault is cleared starts afresh.
     let mut inst = match script.links.inst.take() {
         Some(i) => i,
         None => {
             script.script.instantiate(Box::new(NoServices)).map_err(|e| Fault::Other(format!("instantiate: {e}")))?
         }
     };
-    let base = script.manifest.batch_addr as usize;
+    let area = script.manifest.batch_addr as usize..(script.manifest.batch_addr + script.manifest.batch_cap) as usize;
     let (mut rows, mut held): (Rows, Vec<ObjectId>) = (Vec::new(), Vec::new());
-    for &object in objects {
-        let input = input(plan, link, object, store, checks.per_player)?;
-        let known = cache.memo.get(&object).filter(|m| m.input == input).map(|m| m.output.clone());
-        let output = match known {
-            Some(o) => o,
-            None => {
-                let area = base..base + script.manifest.batch_cap as usize;
-                let output = run_one(&mut inst, plan, link, area, &input, report)?;
-                cache.memo.insert(object, Memo { input, output: output.clone() });
-                output
+    let (mut used, mut ran) = (0, 0);
+    let size = store.registry().get(marks).expect("bound at bind").size();
+    for (_, object, input) in &due {
+        if !turns.another(used) {
+            break;
+        }
+        let (output, fuel) = match run_one(&mut inst, plan, link, area.clone(), input, report) {
+            Ok(r) => r,
+            Err(f) => {
+                turns.end(used + work::link_run(inst.initial_memory(), LINK_FUEL, &[], 0));
+                return Err(f);
             }
         };
-        place(script, plan, link, object, &output, store, checks, &mut rows, &mut held)?;
+        let first = rows.len();
+        if let Err(f) = place(script, plan, link, *object, &output, store, checks, &mut rows, &mut held) {
+            turns.end(used + work::link_run(inst.initial_memory(), fuel, &[], 0));
+            return Err(f);
+        }
+        // What it wants, not what will be there: a write a hold refused leaves it due until the hold ends. And what it
+        // read, not what it would read after this pass, which may write another object's row that it follows.
+        let mark = Mark { of: of(&module), ran: now, seen: seen(&module, input, &output) };
+        rows.push((marks, *object, mark.write(store.get_raw(marks, *object), size, link.mark)));
+        used +=
+            work::link_run(inst.initial_memory(), fuel, &rows[first..], above(plan, *object, store, checks.per_player));
+        ran += 1;
     }
-    if cache.memo.len() > objects.len() {
-        cache.memo.retain(|o, _| objects.binary_search(o).is_ok());
+    turns.end(used);
+    // One that waits for its first run keeps its place.
+    for &(_, object, _) in &due[ran..] {
+        let row = store.get_raw(marks, object);
+        if Mark::read(row, link.mark) == Mark::default() {
+            rows.push((marks, object, Mark { ran: now, ..Mark::default() }.write(row, size, link.mark)));
+        }
     }
-    // Settled only if nothing was left to write: a write a hold refused must be tried again when the hold ends, which
-    // moves no column.
-    cache.settled = (rows.is_empty() && held.is_empty())
-        .then(|| generations(plan, script.tag, store, checks.per_player))
-        .flatten()
-        .map(|generations| Settled { generations, objects: objects.to_vec(), followed });
-    script.links.caches.insert(pi, cache);
+    report.waiting += (due.len() - ran) as u32;
     // The rows it writes may be ones the systems' area still holds from before.
     script.resident.clear();
     script.resident_ids.clear();
     script.links.inst = Some(inst);
     Ok((rows, Vec::new(), held))
+}
+
+/// What a link's mark is for: the script's version, by its module's first word, never 0.
+fn of(module: &pe_core::Hash) -> u32 {
+    u32::from_le_bytes(module.0[..4].try_into().expect("four bytes")).max(1)
+}
+
+/// What a link's mark holds: the version of the script, the `input` it read ([`input`]) and its `output` fields' bytes.
+fn seen(module: &pe_core::Hash, input: &[u8], output: &[u8]) -> u64 {
+    mark::hash([&module.0[..], input, output])
+}
+
+/// Whether a link with this `mark` rests where it read `input` and its output fields hold `output`.
+fn fits(mark: Mark, module: &pe_core::Hash, input: &[u8], output: &[u8]) -> bool {
+    mark.of == of(module) && mark.seen == seen(module, input, output)
+}
+
+/// Whether the link is at rest on `object`, for [`Look::check`].
+pub(super) fn rests(
+    script: &Loaded,
+    plan: &Plan,
+    object: ObjectId,
+    store: &SimStore,
+    per_player: Option<&Arc<dyn PerPlayer>>,
+) -> bool {
+    let link = plan.link.as_ref().expect("a link's plan");
+    let mark = Mark::read(store.get_raw(script.marks.expect("a script with links has marks"), object), link.mark);
+    input(plan, link, object, store, per_player)
+        .is_ok_and(|i| fits(mark, &script.script.module_hash(), &i, &outputs(plan, link, object, store)))
+}
+
+/// The bytes of the link's output fields as `object`'s rows hold them, one after another.
+fn outputs(plan: &Plan, link: &LinkPlan, object: ObjectId, store: &SimStore) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (b, spans) in plan.bound.iter().zip(&link.outputs).filter(|(_, spans)| !spans.is_empty()) {
+        let row = store.get_raw(b.id, object).expect("a bound object has every bound row");
+        spans.iter().for_each(|s| out.extend_from_slice(&row[s.clone()]));
+    }
+    out
+}
+
+/// How many ancestors the poses the link reads for `object` are composed with.
+fn above(plan: &Plan, object: ObjectId, store: &SimStore, per_player: Option<&Arc<dyn PerPlayer>>) -> u64 {
+    let poses = plan.bound.iter().filter(|b| b.id == pose::ID);
+    let of = |b: &Bound| b.through.map_or(Some(object), |at| named(plan, at, object, store, per_player));
+    poses.filter_map(of).map(|o| work::ancestors(store, o)).sum()
 }
 
 /// What the link is shown for `object`: one byte per bound row, 1 where there is one, then the rows one after another,
@@ -295,7 +284,7 @@ fn input(
 }
 
 /// Runs the link once on `input`, in the area at `area` of the instance's memory. Returns its output fields' bytes, one
-/// after another.
+/// after another, and the fuel it used.
 fn run_one(
     inst: &mut Instance,
     plan: &Plan,
@@ -303,7 +292,7 @@ fn run_one(
     area: std::ops::Range<usize>,
     input: &[u8],
     report: &mut StageReport,
-) -> Result<Vec<u8>, Fault> {
+) -> Result<(Vec<u8>, u64), Fault> {
     let mut header = BatchHeader {
         n: 1,
         ids: link.ids_at as u32,
@@ -334,7 +323,7 @@ fn run_one(
         Err(Fault::Fuel { budget } | Fault::HostFuel { budget, .. }) => budget,
         Err(_) => 0,
     };
-    ran?;
+    let used = ran?;
     let mem = &mut inst.memory_mut()[area.start..area.start + link.extent];
     let mut out = Vec::new();
     for (&c, spans) in link.columns.iter().zip(&link.outputs) {
@@ -346,7 +335,7 @@ fn run_one(
     if !inst.is_as_instantiated(STACK) {
         return Err(Fault::Other(format!("link {}: a pure link can't keep anything between runs", plan.name)));
     }
-    Ok(out)
+    Ok((out, used))
 }
 
 /// Compares the link's `output` with `object`'s rows, and adds each row that differs, checked as a system's written
