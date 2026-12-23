@@ -755,6 +755,20 @@ impl Diverge {
         self.given_up = Some(self.given_up.map_or(low, |f| f.min(low)));
     }
 
+    /// The driver made this machine's world whole without what it lacked (`Replica::start_over`): it can be served again,
+    /// from this tick on. A world being taken isn't wanted any more, the driver has dropped its fetch, and the pairs compare
+    /// anew, as after a world taken. No rung cured anything, so none is counted.
+    pub fn started_over(&mut self, now: HostTime) {
+        (self.given_up, self.unapplied, self.unservable) = (None, None, None);
+        self.drop_queued_take("this machine's world was made whole without what it lacked");
+        if let Some(ep) = self.episode.as_mut() {
+            ep.step = Step::Settling { until: now.plus(self.cfg.t_settle), rung: 2 };
+            (ep.cure, ep.take_why, ep.retry_at, ep.stale_take) = (None, None, None, false);
+            ep.took_from.clear();
+            ep.refused_takers.clear();
+        }
+    }
+
     /// This machine knows that its world lacks something it won't get by itself.
     pub fn knows_a_lack(&self) -> bool {
         self.unapplied.is_some() || self.given_up.is_some()

@@ -517,7 +517,7 @@ impl Net {
                 | ImageEvent::Overtaken { .. } => {
                     p.ask_next(now);
                 }
-                ImageEvent::Imported { .. } => {}
+                ImageEvent::Imported { .. } | ImageEvent::JoinerWaits { .. } => {}
             }
             p.events.push(ev);
         }
