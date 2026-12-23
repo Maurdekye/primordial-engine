@@ -10,12 +10,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
-use pe_core::{MemberKey, ObjectId, Pos};
+use pe_core::{Frame, MemberKey, ObjectId, Pos};
 use pe_sim::{ComponentDesc, ComponentId, FieldDesc, Registry, SimStore};
 
 use super::{
-    BindError, Checks, Cmd, EngineComponent, FrameOrder, Gather, Loaded, RowCheck, RunSettings, ScriptKey, StageReport,
-    bound_objects, call_system, near::Near, nodes_of,
+    BindError, Checks, Cmd, EngineComponent, FrameOrder, Gather, Loaded, Purse, RowCheck, RunSettings, ScriptKey,
+    StageReport, Work, bound_objects, call_system, near::Near, nodes_of,
 };
 use pe_world::MemberList;
 
@@ -135,8 +135,8 @@ pub struct PassReport {
     pub written: BTreeSet<FieldAt>,
     /// Writes it dropped, the first time each script tries one: its system, and why.
     pub dropped: Vec<(ScriptKey, String, String)>,
-    /// Scripts that stopped in this pass, with the system and the fault. They don't run again here until they are
-    /// bound again.
+    /// Scripts that stopped in this pass, with the system (none for [`Fault::StepFuel`]) and the fault. They don't run
+    /// again here until they are bound again.
     pub faults: Vec<(ScriptKey, String, Fault)>,
     /// Where the frame draws objects, each with the script that placed it: the last in the pass's order.
     pub placed: BTreeMap<ObjectId, (ScriptKey, Placed)>,
@@ -157,6 +157,10 @@ pub struct LocalLogic {
     /// As a shared script's ([`super::Logic`]).
     near: Arc<Mutex<Near>>,
 }
+
+/// What all local scripts may use in one pass before a display frame: a part of a step's, since a frame comes at least
+/// as often and also has to draw. In a step's pass they may use the step's.
+const FRAME_PART: u64 = 4;
 
 impl LocalLogic {
     pub fn new(settings: RunSettings) -> LocalLogic {
@@ -197,6 +201,13 @@ impl LocalLogic {
         Ok(())
     }
 
+    /// The frame the script's version activated ([`Loaded::set_activated`]).
+    pub fn set_activated(&mut self, key: ScriptKey, activated: Frame) {
+        if let Some(l) = self.scripts.iter_mut().find(|l| l.key == key) {
+            l.set_activated(activated);
+        }
+    }
+
     pub fn remove(&mut self, key: ScriptKey) {
         self.scripts.retain(|s| s.key != key);
         self.last.retain(|(k, _), _| *k != key);
@@ -223,8 +234,16 @@ impl LocalLogic {
             return report;
         }
         for s in &mut self.scripts {
-            s.reset();
+            s.begin();
         }
+        // All of them share one budget, as a step's shared scripts do (4.5). This machine alone decides who stops here.
+        let part = if pass == Pass::Frame { FRAME_PART } else { 1 };
+        let settings = RunSettings {
+            fuel_per_step: self.settings.fuel_per_step / part,
+            fuel_per_call: self.settings.fuel_per_call / part,
+            ..self.settings
+        };
+        let mut work = Work::at_start(settings.fuel_per_step);
         self.near.lock().expect("a pass runs on one thread").frame();
         let mut view = Own::new(state, ctx, own, &self.scripts);
         // The pass's writes in order, each with its script: a script that faults loses its own.
@@ -233,7 +252,7 @@ impl LocalLogic {
         for (si, pi) in calls {
             let script = &mut self.scripts[si];
             let key = script.key;
-            if self.stopped.contains_key(&key) {
+            if work.over || self.stopped.contains_key(&key) {
                 continue;
             }
             // The area's rows are another call's: nothing is trusted from one call to the next.
@@ -241,7 +260,8 @@ impl LocalLogic {
             script.resident_ids.clear();
             let plan = script.plans[pi].clone();
             let mut stage = StageReport::default();
-            let objects = bound_objects(&view.store, &script.join(&plan), &mut stage.join_steps);
+            let join = script.join(&plan);
+            let objects = bound_objects(&view.store, &join, &mut stage.join_steps);
             let present = ctx.members.clone();
             let (elapsed, members) = match self.last.insert((key, pi), (ctx.at_ns, present.clone())) {
                 Some((was, before)) => {
@@ -261,20 +281,39 @@ impl LocalLogic {
                 local: Some(&call),
                 calls: None,
                 room: 0,
+                late: false,
                 near: &self.near,
             };
-            let ran = call_system(
-                script,
-                &plan,
-                &objects,
-                &view.store,
-                ctx.rate_hz,
-                self.settings,
-                checks,
-                &mut stage,
-                &mut Gather::default(),
-            );
+            let engine = script.engine.clone();
+            let mut purse = Purse { work: &mut work, payer: key, turn: None };
+            let paid = purse.system(&plan, &join, &objects, &view.store);
+            let ran = paid.and_then(|_| {
+                call_system(
+                    script,
+                    &plan,
+                    &objects,
+                    &view.store,
+                    ctx.rate_hz,
+                    settings,
+                    checks,
+                    &mut stage,
+                    &mut Gather::default(),
+                    &mut purse,
+                )
+            });
             report.fuel += stage.fuel;
+            // Not this script's own: the one that has to go is found as in a step.
+            let (key, system, ran) = match ran {
+                Err(Fault::StepFuel { budget }) => {
+                    work.over = true;
+                    let activated =
+                        |k: &ScriptKey| self.scripts.iter().find(|l| l.key == *k).map_or(Frame(0), |l| l.activated);
+                    let stops = work.heaviest_newcomer(activated).filter(|_| report.faults.is_empty());
+                    let Some(stops) = stops else { continue };
+                    (stops, String::new(), Err(Fault::StepFuel { budget }))
+                }
+                ran => (key, plan.name.clone(), ran),
+            };
             match ran {
                 Ok((rows, cmds, _)) => {
                     for c in cmds {
@@ -282,7 +321,6 @@ impl LocalLogic {
                             placements.push((key, object, placed));
                         }
                     }
-                    let engine = &script.engine;
                     for (c, object, row) in rows {
                         let took = view.take(c, object, &row, engine.contains(&c), ctx.validate);
                         for (field, why) in took.dropped {
@@ -301,7 +339,7 @@ impl LocalLogic {
                     for (_, at, v) in &writes {
                         view.put(*at, v);
                     }
-                    report.faults.push((key, plan.name.clone(), fault.clone()));
+                    report.faults.push((key, system, fault.clone()));
                     self.stopped.insert(key, fault);
                 }
             }

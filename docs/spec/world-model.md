@@ -2426,6 +2426,15 @@ an implicit **tag** component; there is no binding row and no spawn mark; compon
   Attaching a script is adding its tag (`SetRow` with empty row bytes); detaching is removing it (`RemoveRow`), and
   the script's other rows stay. Every system binds the tag implicitly, so an object may run any number of scripts.
   pe-sim allows zero-field components and empty row writes for this (10).
+- **The marks.** A version with pure links, or with systems that wait for a change, has one more component nobody declares,
+  `"pe.marks"`: for each of them a `[u32; 4]` under its name, which says what it last saw on the object (logic.md 3.7,
+  3.5b). They go when the script's tag is removed. pe-logic's manifest decoder
+  adds it, so it is registered, re-keyed and removed like the version's others, and `Register` takes that name only in
+  that layout. It differs from them in four ways:
+  - an edit that would write or remove it is `Invalid`, and no field of it can be per player;
+  - `Copy` and a script's `copy` leave it out, since it says nothing of another object, whose references may be others;
+  - a re-key that drops or empties one reports no loss, since it is nobody's data;
+  - the view, the editor and the agents' interface never show it.
   - **Its row version** is the attaching entry and op, like any `SetRow`, so a precondition can name it; a tag a
     script's create added (below) has the zero row version of a row no edit added (7.6).
   - **It needs the object's edit right** (item 3): adding or removing it is an ordinary row write under 7.6's
@@ -2641,7 +2650,8 @@ an implicit **tag** component; there is no binding row and no spawn mark; compon
   - **Its own bound** (@chunks-reviewer's M2): a re-key moves at most `MAX_REKEY_ROWS` = 32,768 rows [I, to
     measure: the frame-time spike of moving them in one step]; past it the commit is refused as
     `TooLarge { limit: 32768 }`. It is separate from 7.1's per-transaction limits, which count only the author's
-    ops. So the largest M1 footprint is a script whose rows (the tag plus its components, per object) total 32,768:
+    ops. A script's marks (logic.md 3.7) move with them but don't count: how many there are isn't the author's doing.
+    That is at most one more row for each object. So the largest M1 footprint is a script whose rows (the tag plus its components, per object) total 32,768:
     for example a tag and two components on 10,922 objects.
   - **What it costs is reported.** The activation's report (`FrameEnd`, logic.md 6.2a) lists the objects moved,
     the row count, and each component and field zeroed or dropped; a dry run (pe-api) shows the same before the

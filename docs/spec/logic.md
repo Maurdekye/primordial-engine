@@ -145,6 +145,7 @@ Per module:
   - `reads_other`: components it may read on objects other than the bound one, through queries (3.4), each (SDK 3)
     with a `prev` mark;
   - `emits`: the event types it may emit, each `once_for_world` or `once_per_player` (file 11, 3.5);
+  - (SDK 5) `when`: the fields it waits for, by component (3.5b);
   - `flags`, one byte: bit 0 `creates` (it may create, destroy and copy objects), bit 1 `physics` (it may set
     velocities and place players, world-model.md 7.9), bit 2 `members` (SDK 4: it reads the member list), bit 3 `draws`
     (SDK 4: a per-frame system that places its objects in the picture, 7.5). A manifest
@@ -541,15 +542,53 @@ world state.
   - the ancestors of `set_velocity` and `place_player` targets, at the command and after the stage (whether the
     target is inert, or a root).
 - **`reads_other`**: some system with bound objects declares a non-empty `reads_other`. Every host path that reads
-  another object indexes that list: `pe.get`, `pe.query_near`, and another object's `pe.Pose`. So an empty list
-  reads no other object. A script that gives a `copy` sets it too: a source with shapes is checked against the world's
-  shape limit, which counts every shape in the world (world-model.md 7.9), so its outcome depends on objects no list
-  bounds. So does a system that may ask `pe.room`, and a script that creates once the objects of 4.4 pass half of what
-  the world may hold: other scripts' objects can then decide what it gets. Below half, one re-solve is taken not to reach
-  the limit [I]. When step 4 goes live, a replay in which that count passes half must be made full.
+  another object indexes that list: `pe.get`, `pe.query_near`, and another object's `pe.Pose`. So an empty list reads no
+  other object. A script that gives a `copy` sets it too: a source with shapes is checked against the world's shape
+  limit, which counts every shape in the world (world-model.md 7.9), so its outcome depends on objects no list bounds.
+  So does a system that may ask `pe.room`, and a script that creates once the objects of 4.4 pass half of what the world
+  may hold: other scripts' objects can then decide what it gets. Below half, one re-solve is taken not to reach the
+  limit [I]. When step 4 goes live, a replay in which that count passes half must be made full. Every script sets it
+  once the step's scripts have used more than half of the budget they share (4.5), since what one did can then decide
+  what another gets to do. **A partial replay whose own scripts use more than half must be made full too.** If neither
+  the step as it was nor the part replayed is past half, the two together can't be past the whole, so nobody runs out in
+  the full replay either. **The same goes for links that take turns (3.7),** at half of what is free for all: below
+  that, twice as much would keep no link waiting.
+- **A link's mark (3.7) needs no report of its own.** It is on the object the link is bound to, and changes only when that
+  object's rows or the ones the link follows do.
 - **Anything new that reads beyond the bound set counts as `reads_other`.** Two such reads are designed but not
   built: per-player fields read by a shared script (7.1), and a shared script's reads of a player's tracking. When
   they land, they set the flag, or are listed in `reads`.
+
+### 3.5b Systems that wait for a change (SDK 5)
+
+A step system may say which fields it waits for, right after its stage: `when: [Bell { pulls }]`. It then runs only on
+objects where one of them changed since it last ran there, not in every step. So a script that waits for something costs
+nothing until it happens, however many objects carry it. [V `tests/when.rs`]
+
+- **What it may wait for:** fields of its own object that it reads or writes itself, or a whole component. `pe.Pose` and
+  other objects' fields aren't among them; a pure link (3.7) can bring those into a field of the object. The value of a
+  field that is each player's own is the plain read (7.4).
+- **What decides is world state:** a mark for each system and object, as for links (3.7), here a hash of the fields'
+  values. So a joiner and a machine after a rollback run it on the same objects. Where the system looks is worked out as
+  for links (`run/look.rs`), from the fields it waits for and from which objects it is bound to.
+  - *A first look starts nothing.* Where the system has no mark, or one for another list of fields (a new version may wait
+    for more), what is there counts as seen. That takes no turn and costs nothing, so a change in the next step is one.
+  - *What it writes itself doesn't start it again,* also when a hold refused the write (a link tries again, 3.7): it
+    would repeat everything else it does in every step of the hold. What others write there does. [V `tests/when.rs`,
+    `a_refused_write_doesnt_start_it_again`]
+  - *When the script is taken off an object,* its marks go too, so what changes there meanwhile starts nothing. [V pe-world
+    `tests/script.rs`, `a_scripts_marks_go_with_its_tag`]
+- **One object a run.** The system never sees the others of the pass: `me` is one object, and `ctx.get` and `ctx.near` show
+  everything as it was before the pass. Nothing it keeps in memory may matter to the next object; `code.test`'s run C
+  (10.4.2) finds it when it does.
+- **A value that changes and changes back between two looks** is missed. Count events upwards.
+- **Too many at once take turns,** from the budget links have (3.7): whose last run, or first look, is longest ago
+  goes first, and the rest stays due. What one uses beyond its share and what is left comes out of the budget of all
+  scripts, so a script with many heavy ones can be stopped for it. [V `tests/when.rs`,
+  `what_heavy_systems_use_beyond_their_turns_can_stop_their_script`] What its commands do and make counts in the budget
+  of all scripts (4.5).
+- **Otherwise it is a step system:** its stage, its place in the order, its rights, and a fault, which stops the script.
+- A local script's systems can't wait yet.
 
 ### 3.6 Faults
 
@@ -575,6 +614,8 @@ divide by zero, a bad status, an invalid written row, a command buffer overflow,
   set of faulted scripts in at each stage and keeps it as world state (N4), so the runner itself holds nothing
   across frames that a rollback would have to undo.
 - A faulted script does not run again until a new version is committed or an editor clears the mark.
+- One fault isn't a system's own: the budget all scripts share ran out (`Fault::StepFuel`, code 1). 4.5 says which
+  script it stops.
 - The author receives a structured error: script, version, system, frame, kind, and for fuel and depth the budget
   that ran out.
 
@@ -589,11 +630,58 @@ pe-sdk's `link!` declares one; its manifest context is `link` (3.2). [V `tests/l
 **The rule.** At a link's place in the step's order, its output fields hold its function of its input fields. So a
 field a link writes is **driven**: anything else written to it is put back in the same step.
 
-- **It runs only where an input changed.** Each machine remembers, for every object, the inputs and outputs of the
-  link's last good run. The same inputs give the remembered outputs without a run, and a link none of whose columns
-  changed isn't looked at. A script's or the physics step's write counts as a change like an edit does.
-- **What a machine remembers is never world state.** A link depends on its inputs alone, so a machine that skips a run
-  and one that repeats it hold the same rows: a joiner, a merge's copy, or a machine after a rollback. For that:
+- **It runs only where it is due.** The world keeps a **mark** for each link and object: a hash of the inputs the link
+  read at its last run there, the outputs it wanted, and the version of the script. While the object's rows give the same
+  hash, the link rests on it. Anything else, a script's or the physics step's write as much as an edit's, makes it due.
+  - *The mark is world state,* so every machine runs a link on the same objects: a joiner, a merge's copy, or a machine
+    after a rollback. What a machine remembers only tells it where to look.
+  - *It holds what the link read, not what is there after the pass.* So a link that reads another object's driven field
+    is due again when that field changes in the same pass.
+  - *It holds what the link wants, not what is there.* So a write that a hold refused is tried again until the hold ends.
+  - *It holds the version,* so a link's new formula reaches objects at rest.
+  - *Nobody else writes it,* and it isn't the author's data. It sits in a component every script with links has without
+    declaring it (`pe.marks`, world-model.md 7.9), with a field for each link, and for each system that waits (3.5b). A
+    copy of an object starts without marks, so each link runs once on it.
+- **A link looks only where something changed** (`run/look.rs`), so the objects at rest cost nothing, however many carry the
+  script [V `tests/links.rs`, `objects_at_rest_cost_a_link_nothing`].
+  - *Where that is* follows from the rows, compared with those of its last look: the object's own, the object a reference
+    names, everything above a pose it reads, and the values players published. The objects that weren't at rest then
+    are looked at too: a hold ends without changing a row.
+  - *It decides nothing.* It may name an object too many, never one too few: debug builds look at every object and
+    compare. As it compares states, not writes, it is right after a rollback, a restore or a background swap.
+  - *A rolling check, in released games too:* each look compares 4 of the world's objects and one it remembers, going
+    round, and every one it would run on, and counts them. If one had been left out, or is gone, the link looks at every
+    object in that same pass and from then on, and the end lines say so. The machine can be out of step until then. A
+    self-check that steps the world again wouldn't find it: it looks through the same memory [V `tests/links.rs`,
+    `an_object_left_out_is_found_and_the_memory_given_up`, `an_object_that_is_gone_is_forgotten`]. It covers systems that
+    wait for a change (3.5b) too [V `tests/when.rs`, `a_missed_change_is_found_within_a_round`].
+  - A machine without a last look, one that joined for example, looks at every object once.
+  - *What still grows with objects at rest:* a table that changed is compared row by row. Where a link reads a component
+    with published values, all published values, holders and owners are compared, once for each such link.
+- **Links that are due take turns when there are too many** (@coordinator-opus, 2026-12-22).
+  - *What they may use in a step* is a budget of their own, half as large as the systems' (4.5), which they share with
+    systems that wait for a change (3.5b). Half of it is split into an equal share for each of either kind, of every
+    script that isn't stopped. The other half goes to whoever comes first in the order. So no link or system keeps
+    another link from running, and no script is stopped for links that stay within this.
+  - *Every link that is due gets at least one run,* whatever that takes. **What a pass uses beyond its share and what is
+    left of the free half comes out of the budget of all scripts (4.5),** and counts for the link's script. So all of it
+    together stays within one and a half times `STEP_FUEL`, and the one run that goes over that, at most a quarter more.
+    A script whose links each take a lot can be the one that stops. Ordinary links rarely get there: only once about 850 links and waiting systems are due in one step, and then
+    each pays for a part of one run. [V `run/work.rs`, `what_links_use_beyond_their_turns...`]
+  - *Who goes first:* the object whose last run is longest ago, and of two the one with the lower id. One the link has
+    never run on takes its place when it is first seen, which its mark keeps. So no object gets a second turn while
+    another waits, and new objects, however many come, don't keep an old one waiting. [V `tests/work.rs`,
+    `links_that_are_due_on_too_many...`, `new_objects_dont_keep...`]
+  - *At today's price of a run* about 850 runs fit in a step, over all scripts, before any link waits, and up to about
+    1,700 for a link that is alone [by the prices in `run/work.rs`]. Up to there, a driven field follows in the same
+    step. **Beyond it, some follow a few steps later.** This is a limit
+    that rises as links get cheaper, and the one exception to the user's rule that values are written before they are read
+    in the same step (2026-11-28).
+  - *What a reader sees meanwhile* is what stands in the field: in most cases the link's last value, or what something
+    else wrote there. `ctx.late()` is true for a system if a link that ran before it in this step, and drives a component
+    it reads, still has objects waiting.
+  - One function decides that a link waits, `run/work.rs` `Turns::another`.
+- **A link keeps and learns nothing but its inputs.** For that:
   - *It sees only what it declares.* Undeclared fields, its own outputs, the object's id, the frame, the seed and the
     step rate read as zero. It is handed only its own part of the batch area, which the host writes whole before each
     run, and the host keeps the rest of the area zero.
@@ -603,13 +691,12 @@ field a link writes is **driven**: anything else written to it is put back in th
   - *It keeps nothing.* It runs in an instance of its own, one object at a time. The host zeroes its part of the
     area after each run. If the module's memory (all but the dead stack) or its globals are then not as they started,
     the script faults, however the write got there.
-  - *Its fuel limit is per object* (`run::LINK_FUEL`). There is no total over a frame or a script. One added later must
-    leave links out, or count a skipped run as if it had run: otherwise it could run out on one machine only.
-  - *A fault is the same everywhere.* Only good runs are remembered, so the same inputs can't fault elsewhere. The
-    world's checks on a written row run whenever it differs from the store, remembered or not.
+  - *Its fuel limit is per object* (`run::LINK_FUEL`).
+  - *A fault is the same everywhere.* It undoes the whole pass, marks too, so the link is due again on the same objects
+    if the script runs on.
 - **What it costs today** [V `tests/links.rs`, `cost_of_a_link_on_500_moving_objects`; release, idle priority, a busy
-  PC]: a run is about 6 us, so one link on 500 objects takes 3.1 ms in a step that changes all their inputs, and a
-  rollback pays that again for each replayed step. Objects that move while the link's inputs don't change cost 0.24 ms.
+  PC]: a run is 6 to 10 us, so one link on 500 objects takes 3 to 5 ms in a step that changes all their inputs, and a
+  rollback pays that again for each replayed step. Objects that move while the link's inputs don't change cost 0.8 ms at most.
   Until a run is about ten times cheaper, links aren't recommended as the standard way to drive fields.
 - **Order.** A link has no stage. It runs after every writer of its inputs, and after every other writer of its
   outputs, whatever their age. That places it before or after the physics step: one that reads or drives what physics
@@ -678,10 +765,10 @@ binds, on an object that carries its script's tag. A caller can't widen that, wh
   worked. That costs one step, once, since the method's script then stops and the caller runs again in the next. Fuel
   and call depth are **the caller's**: a method runs on what is left of both, so one that never ends stops the system
   that started it, and no method on the way.
-- **What a call costs.** About 6 us on a desktop PC, besides what the method itself does, so 1,000 calls take about 6 ms
+- **What a call costs.** About 4 to 6 us on a desktop PC, besides what the method itself does, so 1,000 calls take 4 to 6 ms
   of a step's 16.7 ms at 60 Hz [V `tests/calls.rs`, `cost_of_1000_calls`; release, a busy PC]. The caller pays it in
-  fuel: 10,000 units (`run::CALL_FUEL`) and the bytes of the rows and values, so one system can make at most about 5,000
-  calls in a step.
+  fuel: 10,000 units (`run::CALL_FUEL`) and the bytes of the rows and values, so one batch of a system can make at most
+  about 1,500 calls, and all scripts together about 6,000 in a step (4.5).
 - **No circles.** A script can't be entered while it runs, so no chain of calls may come back to a script on it. A door
   whose system calls the button's `light`, and a button whose system calls the door's `open`, are fine: neither method
   calls on. code_check and the commit refuse the script that would close a circle, and name the way round, method by
@@ -941,6 +1028,92 @@ has free, and all of them refuse the same scripts. The numbers are v0.3.0's star
   commit. A script the others' line let in stays, so the merged world can hold more than 256, by fewer than 256 more; it
   then takes no new ones. [V pe-world `tests/putback.rs`, `a_merge_refuses_the_same_scripts...`]
 
+### 4.5 All scripts' work in one step
+
+All scripts share one budget of work per step, over both stages, so that together they can't freeze the world for everyone.
+It is a brake against runaway scripts, not a promise about the length of a step:
+**`STEP_FUEL`, 60 million units of fuel** (`RunSettings::fuel_per_step`). One call (a batch) may have a quarter of it, so a
+script that never ends is stopped for that by itself (`Fuel`, 5.2) and leaves the others their share.
+
+**What counts.** Everything a script causes: what its code runs, and what the engine does for it, at the prices in
+pe-logic's `run/work.rs`:
+
+- finding a system's objects, and copying their rows in and out;
+- each row it changed;
+- each command, with every object it walks, makes or removes, also when it is then refused;
+- composing poses, `near` queries, and making its memory ready the first time it runs in a step;
+- a method, which counts for the script that called it (3.8).
+
+Pure links have a budget of their own (3.7), and cost nothing where they rest. What they use beyond it counts here.
+
+The price depends on the shared state alone, never on what one machine had cached, so every machine runs out at the same
+call. A machine that skips a copy is faster, not cheaper. [V `tests/work.rs`,
+`what_a_machine_kept_changes_no_cost`]
+
+**Objects no script touches cost nothing,** however many there are: the same work costs the same in a small world and in a
+large one. [V `tests/work.rs`, `objects_no_script_touches_change_no_cost`] A `near`
+query pays for the objects near its centre (3.4).
+
+**When the budget runs out:**
+
+1. The call under way is undone, and no script runs until the next step. What ran before it stays.
+2. **One script is stopped,** as by any fault (3.6: code 1, until a new version is committed). It is the newest of those
+   that used more than a 256th of the budget in this step. If none did, since hundreds of small ones add up, it is the
+   newest of those that ran, so that the domain isn't over in every step to come.
+3. Its author is told that the scripts did too much together, not that one of its systems is broken.
+4. In the next step all others run as usual.
+
+- **"Newest" is by the version that runs:** the frame it activated (6.1), and of two in the same frame the one with the
+  later key. No machine's clock counts. So an old script whose new version is heavy is a new one. **A game its author
+  has just edited can therefore be the one that stops,** also when another script grew.
+- **Why the newest:** what already ran is protected, so nobody can push a game out by adding heavy scripts. The price:
+  if an old script grows until the budget is gone, newer ones with a real share stop first.
+- **If another script already stopped in this step,** nobody else does: the next step has the room it took. A call that
+  ends in a trap counts as all the fuel it was given, since what it used isn't known.
+- **A rollback decides again,** like everything else here: the budget is counted from the state and the step's own
+  calls. If a late input means it never ran out, the stop is undone with it, and the other way round. [V
+  `tests/work.rs`, `a_late_input_undoes_the_stop_or_brings_it`; pe-replica `tests/logic.rs`,
+  `a_script_stopped_for_too_much_work...`]
+- **A player's local scripts** (7.5) share a budget of their own on their machine: `STEP_FUEL` in a step's pass, a
+  quarter of it in a pass before a display frame. Past it one stops there, by the same rule, on that machine only.
+
+**What a unit is.** Most instructions cost one, slow ones more (5.2), and the engine's work is priced from measurements,
+so that a unit takes about half a nanosecond at most, except for reads all over memory and for removals. The prices are part of the runner's
+identity: machines with other prices would stop other scripts.
+
+| Kind of work | ns a unit [V] |
+|---|---|
+| calculating | 0.01-0.6; 1.0 for reads all over a megabyte of memory |
+| finding objects, their rows in and out | 0.2-0.4 |
+| scripts and systems with little to do, up to 256 | 0.2-0.6 |
+| copies, velocities, events | 0.1-0.5 |
+| poses, other objects' rows, random numbers, small calls of the engine | 0.4-0.5 |
+| a link's run, a method's call | 0.4 |
+| searches near an object | 0.3-0.5, calculated from a run with other prices; one that finds nothing isn't measured |
+| removing objects | 1.6-2.5, see below |
+
+[V pe-logic `tests/runtime.rs`, `time_of_a_unit_of_fuel`; `tests/work.rs`, `time_of_a_unit_of_work`; `tests/acts.rs`,
+`time_of_a_command`: release, the best of ten steps, an 8-core desktop PC (Ryzen 7 9700X) with other work. GitHub's
+Linux and Windows machines give 0.1-0.6 for the kinds of `time_of_a_unit_of_work`.]
+
+- **A removal costs less than it takes,** 11,000 units an object: a script must be able to remove all 4,096 objects scripts
+  may have made in one step, as a game that starts over does. [V `tests/work.rs`,
+  `a_script_can_remove_all_it_made_in_one_step`] Objects a person attached the script to count too: beyond about 5,400
+  removals in one step it is stopped.
+
+**Why 60 million.** A step in which scripts use all of it takes them about 30 ms on those machines, and one that only
+calculates about 7 ms. So without removals the worst case is about two steps long. **With them it is longer:**
+
+- *Once:* removing 4,096 objects takes about 70-110 ms, and a step that does nothing but remove up to its budget 100-150 ms.
+- *In every step:* scripts that remove what they made the step before can go on for as long as they run. A script may make
+  1,024 objects a step, and making and removing one costs about 27,000 units, so two such scripts stay within the budget.
+  That takes them about 35 ms a step with small objects [V `time_of_a_unit_of_work`], and up to about 70 ms with objects
+  that have others beneath them [I, from `time_of_a_command`].
+
+Half as much would already stop honest worlds: 256
+small scripts of twelve systems each, all with something to do, use 43 million. One script that makes 1,000 objects uses
+16 million in that step.
+
 ## 5. The runtime: wasmtime with Cranelift
 
 ### 5.1 Configuration
@@ -964,8 +1137,10 @@ Fixed settings, the same on every machine:
   depth meter or wasmtime's check fires [I from wasmtime's design; the tests run on such threads].
 
 The per-frame reset (pe-logic `Instance::reset`) copies the memory image taken after instantiation back and restores
-every mutable global; when the memory has grown, a copy cannot undo it, and the instance is made afresh. Tables and
-passive segments are outside what it restores, so the validator refuses the operators that change them (5.3).
+every mutable global. It happens before the script's first call in the frame, so one with nothing to do costs nothing
+(256 scripts of 1 MiB would otherwise copy 256 MiB a step). When the memory has grown, a copy cannot undo it, and the
+instance is made afresh. Tables and passive segments are outside what it restores, so the validator refuses the
+operators that change them (5.3).
 
 Measured cost of these choices at 10k entities in the benchmark's guest, as multiples of native [V
 `docs/iteration-benchmark.md` 4.1]: Cranelift 1.1x; with wasmtime's fuel 1.4x; with fuel and NaN canonicalization
@@ -979,8 +1154,9 @@ validation. Its output is a deterministic function of its input bytes and the pa
 that built the same bytes meters them the same way, whatever runtime runs them later.
 
 - **Fuel.** A mutable global `fuel: i64`. At the start of every basic block, the block's static cost is subtracted
-  and, if the result is negative, the module traps through `unreachable`. Costs are per instruction class, with
-  extra weight for `memory.copy`, `memory.fill` and `memory.grow` by their length argument: one unit per 64 bytes
+  and, if the result is negative, the module traps through `unreachable`. Most instructions cost one unit; the
+  slow ones several: divisions and rounding 2 to 5, roots 6 to 8, `memory.grow` 36 (`meter::weight`, from
+  `tests/runtime.rs`, `time_of_a_unit_of_fuel`). There is extra weight for `memory.copy`, `memory.fill` and `memory.grow` by their length argument: one unit per 64 bytes
   (`meter::BULK_BYTES_PER_FUEL`), and for `memory.grow` the same per byte of the pages asked for, charged and
   checked just before the operator [V `tests/runtime.rs`: a loop of 64 KiB fills or copies stops within ~1,000
   iterations at 10^6 fuel; uncharged it ran 99,999]. A fuel trap leaves `meter::FUEL_TRAPPED` in the global, and the
@@ -2302,8 +2478,8 @@ of the plan's script hygiene: hidden state shows up as a structured error, not l
   few the rows: M2's parallel stages and skipped systems split a system's rows in ways a script can't predict. The reset is `Loaded::reset`, never
   `Instance::reset` alone, because it also clears the stage's resident-rows cache (`skip_unchanged`); wiping memory
   under a kept cache would hand the next call stale rows, a false `HiddenState`. Under `PerCall` the cache never
-  hits. Its roots must
-  equal A's. A difference is `HiddenState { system, frame, rows }`: the script carries state in its memory from one
+  hits. The step's budget (4.5) is charged for the batches of an ordinary run, so it runs out in both or in neither.
+  Its roots must equal A's. A difference is `HiddenState { system, frame, rows }`: the script carries state in its memory from one
   system call to the next within a frame. Rollbacks can't see that (the whole frame replays), but it breaks M2's
   skipping of unchanged systems and parallel stages, which assume a call depends only on its inputs. This is the
   plan's "hidden state in statics is caught by the author-side test". 10.3's counter test still holds: a static
@@ -2453,7 +2629,6 @@ Each gets a raw log under `crates/pe-logic/bench/` or the workstream's evidence 
   each copy is a script version and a module; whether a thousand small modules fit in memory and compile time is
   measured in M2 [I].
 - Whether `pe_manifest` moves to a custom section.
-- The fuel cost table and budgets per stage.
 - **Draw systems and local scripts (7.1-7.3), open from file 21's section 12:** whether `state_at` returns a
   velocity or the engine derives one deterministically; the budgets and the caps on extras and draw-local state;
   where draw systems run so the headset's frame loop never blocks (the render thread within its budget, or a worker

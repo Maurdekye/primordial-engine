@@ -68,6 +68,37 @@ const FOLLOW: SystemInfo = SystemInfo {
     ..SystemInfo::EMPTY
 };
 
+/// It runs only when `Health.hp` or `Bar.level` changed; it reads `hp` and writes `level`.
+const WAIT: SystemInfo = SystemInfo {
+    name: "wait",
+    bound: &[("Health", Access::Read), ("Bar", Access::Write)],
+    grain: &[Grain::read(false, Fields::List(&[0])), Grain::write(&[], &[1], &[])],
+    when: &[("Health", Fields::List(&[0])), ("Bar", Fields::List(&[1]))],
+    ..SystemInfo::EMPTY
+};
+
+/// A system can wait only for what it reads or writes on its own object, and only a step system waits (SDK 5).
+#[test]
+fn a_system_waits_only_for_fields_it_uses() {
+    let m = decoded(&[], &[WAIT]).unwrap();
+    let when = |c: &str, f: &[u32]| (c.to_string(), manifest::Fields::List(f.to_vec()));
+    assert_eq!(m.systems[0].when, [when("Health", &[0]), when("Bar", &[1])]);
+    assert_eq!(m.components.last().unwrap().name, pe_world::script::MARKS_NAME);
+    let refused = |s: SystemInfo, why: &str| {
+        let e = decoded(&[], &[s]).unwrap_err();
+        assert!(e.contains(why), "{e}");
+    };
+    refused(WAIT_UNBOUND, "neither reads nor writes it");
+    refused(SystemInfo { when: &[("Bar", Fields::List(&[0]))], ..WAIT }, "a field it neither reads nor writes");
+    refused(SystemInfo { when: &[("Bar", Fields::NONE)], ..WAIT }, "no field");
+    refused(SystemInfo { when: &[("Bar", Fields::List(&[1])), ("Bar", Fields::List(&[1]))], ..WAIT }, "listed twice");
+    refused(SystemInfo { context: Context::Frame, ..WAIT }, "only a step system");
+}
+
+/// It doesn't bind `Health`, which it waits for.
+const WAIT_UNBOUND: SystemInfo =
+    SystemInfo { bound: &[("Bar", Access::Write)], grain: &[Grain::write(&[], &[1], &[])], ..WAIT };
+
 const OPEN: SystemInfo = SystemInfo {
     name: "open",
     context: Context::Method,
@@ -94,7 +125,10 @@ fn every_context_comes_back_as_it_was_declared() {
     assert_eq!(m.uses, [manifest::Use { alias: "door".into(), asset: [7; 32] }]);
     assert_eq!(m.components[2].name, "door.Health");
     let own: Vec<bool> = m.components.iter().map(|c| manifest::is_own(&c.name)).collect();
-    assert_eq!(own, [true, true, false], "another script's component is not registered with this one");
+    assert_eq!(own, [true, true, false, true], "another script's component is not registered with this one");
+    // The link's mark has a component nobody declared.
+    assert_eq!(m.components[3].name, pe_world::script::MARKS_NAME);
+    assert_eq!(m.components[3].fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["follow"]);
     let [follow, open, press] = &m.systems[..] else { panic!("three systems") };
     assert_eq!((follow.context, follow.stage), (Context::Link, None));
     assert_eq!(follow.through, [Some((1, 0)), None]);

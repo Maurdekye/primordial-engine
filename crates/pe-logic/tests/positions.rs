@@ -62,7 +62,7 @@ fn load() -> (Script, Manifest) {
 }
 
 fn registry_for(m: &Manifest) -> (Registry, Vec<String>, Vec<ComponentId>) {
-    let own: Vec<_> = m.components.iter().filter(|c| !c.name.starts_with("pe.")).cloned().collect();
+    let own: Vec<_> = m.components.iter().filter(|c| pe_logic::manifest::is_own(&c.name)).cloned().collect();
     let ids: Vec<ComponentId> =
         (0..own.len()).map(|k| ComponentId(ComponentId::FIRST_USER + 100 + k as u128)).collect();
     let mut registry = pe_world::components::engine_registry();
@@ -77,6 +77,11 @@ fn registry_for(m: &Manifest) -> (Registry, Vec<String>, Vec<ComponentId>) {
 impl World {
     fn new() -> World {
         Self::with_settings(RunSettings::default())
+    }
+
+    /// For more objects in one step than all scripts together may work on (logic.md 4.5).
+    fn roomy() -> World {
+        Self::with_settings(RunSettings { fuel_per_step: 1 << 40, ..RunSettings::default() })
     }
 
     fn with_settings(settings: RunSettings) -> World {
@@ -193,7 +198,7 @@ fn case_row(a: Pos, b: Pos, d: [f32; 3]) -> Vec<u8> {
 #[test]
 fn the_sdk_pos_in_wasm_gives_pe_cores_bytes() {
     big_stack(|| {
-        let mut w = World::new();
+        let mut w = World::roomy();
         let mut seq = Seq(0x9E37_79B9_7F4A_7C15);
         let n = 100_000u128;
         let mut cases = Vec::new();
@@ -238,7 +243,7 @@ fn cells_and_blends_in_wasm_give_pe_cores_values() {
     big_stack(|| {
         // The levels the script covers (its `LEVELS`).
         const LEVELS: [i32; 6] = [-60, -1, 0, 1, 63, 64];
-        let mut w = World::new();
+        let mut w = World::roomy();
         let mut seq = Seq(0x2545_F491_4F6C_DD1D);
         let mut cases = Vec::new();
         for k in 0..20_000u128 {
@@ -615,7 +620,7 @@ fn a_search_charges_the_shared_fuel_budget_for_the_objects_near() {
         for _ in 0..2 {
             let (pre, _) = w.frame(1);
             assert_eq!(pre.faults.len(), 1, "what is near is paid for");
-            assert_eq!(pre.faults[0].fault, Fault::HostFuel { budget, cost: 16, operation: "query_near candidates" });
+            assert_eq!(pre.faults[0].fault, Fault::HostFuel { budget, cost: 48, operation: "query_near candidates" });
             assert_eq!(w.row("Nearby", centre), request, "a fuel fault discards the write");
             w.store = snapshot.clone();
         }

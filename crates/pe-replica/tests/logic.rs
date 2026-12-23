@@ -658,6 +658,7 @@ fn rows_of(w: &World) -> Vec<ScriptRow> {
         version: m.v(),
         components: m.components.clone(),
         born: m.born,
+        activated: m.activate_at,
     };
     w.modules().iter().map(row).collect()
 }
@@ -671,6 +672,7 @@ fn fixture_of(w: &World) -> Fixture {
         version: v1(),
         components: vec![tag()],
         born: Frame(0),
+        activated: Frame(0),
     });
     Fixture { store: w.store().clone(), scripts, line: LineId::origin(), rate_hz: 60, frames: 8 }
 }
@@ -1630,7 +1632,7 @@ mod lamp {
                 run::component_desc(c, script_component_id(&v(), &c.name, fields).unwrap()).unwrap()
             };
             let descs: Vec<ComponentDesc> =
-                m.components.iter().filter(|c| !c.name.starts_with("pe.")).map(desc).collect();
+                m.components.iter().filter(|c| pe_logic::manifest::is_own(&c.name)).map(desc).collect();
             let id_of = |name: &str| descs.iter().find(|d| d.name() == name).expect("a tally component").id();
             let mut w = floor_and_ball();
             let keys = keys();
@@ -1762,7 +1764,7 @@ mod lamp {
             let module = script.module_hash();
             let manifest = run::read_manifest(&script).unwrap();
             let mut components = vec![tag_desc(&v())];
-            for component in manifest.components.iter().filter(|c| !c.name.starts_with("pe.")) {
+            for component in manifest.components.iter().filter(|c| pe_logic::manifest::is_own(&c.name)) {
                 let fields = run::component_desc(component, ComponentId(0)).unwrap().fields().to_vec();
                 let id = script_component_id(&v(), &component.name, fields).unwrap();
                 components.push(run::component_desc(component, id).unwrap());
@@ -1869,7 +1871,7 @@ mod lamp {
             let module = runner.insert(wasm).expect("the tally loads");
             let s = Settings::default();
             let m = run::read_manifest(&Script::load(&runtime::engine(&s).unwrap(), s, wasm).unwrap()).unwrap();
-            let own = m.components.iter().filter(|c| !c.name.starts_with("pe."));
+            let own = m.components.iter().filter(|c| pe_logic::manifest::is_own(&c.name));
             let desc = |c: &pe_logic::manifest::Component| {
                 let fields = run::component_desc(c, ComponentId(0)).unwrap().fields().to_vec();
                 run::component_desc(c, script_component_id(&v(), &c.name, fields).unwrap()).unwrap()
@@ -2047,6 +2049,84 @@ mod lamp {
             assert!(pre.report.faults.is_empty(), "{:?}", pre.report.faults);
             let post = r.run_stage(Stage::LogicPostPhysics, &fx.scripts, &mut store, &world);
             assert_eq!(post.report.faults.len(), 1, "{:?}", post.report.faults);
+        });
+    }
+
+    /// The budget of work a step's scripts share (logic.md 4.5), with pe-logic's `busy`: an edit makes its object count
+    /// far more, the budget runs out in that very step, and the script stops there. An earlier delete of that object,
+    /// arriving late, undoes the stop; the edit, arriving late, brings it at the same step. Either way every machine
+    /// has the same roots.
+    #[test]
+    fn a_script_stopped_for_too_much_work_is_stopped_at_the_same_step_after_a_rollback() {
+        big_stack(|| {
+            const HEAVY: u128 = 92;
+            static W: OnceLock<Vec<u8>> = OnceLock::new();
+            let wasm = W.get_or_init(|| {
+                let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../pe-logic/tests/scripts/busy");
+                let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("scripts");
+                pe_logic::build::build(&toolchain(), &dir, &pe_logic::build::engine_sdk(), &target, true)
+                    .unwrap_or_else(|e| panic!("{e}"))
+            });
+            let runner = || {
+                let run = RunSettings { fuel_per_step: 4_000_000, fuel_per_call: 3_900_000, ..RunSettings::default() };
+                let mut r = LogicRunner::new(Settings::default(), run).expect("a runner");
+                r.insert(wasm).expect("the busy script loads");
+                Box::new(r)
+            };
+            let d = runner().inbox().describe(wasm, &v()).unwrap_or_else(|e| panic!("{e}"));
+            let busy = d.components.iter().find(|c| c.name() == "Busy").expect("a component").id();
+            let keys = keys();
+            let mut b = EntryBuilder::new(&keys, 0);
+            let mut w = floor_and_ball();
+            let mut components = vec![tag_desc(&v())];
+            components.extend(d.components.iter().cloned());
+            let commit = tx(vec![
+                Op::Register { components, modes: vec![] },
+                Op::commit_script(AssetTarget::New(0), None, source(), Hash([1; 32]), Hash([2; 32]), d.module, 0),
+            ]);
+            applied(&w.apply_edit(Frame(0), &b.next(Class::Edit, Frame(0), Bytes::from(commit.encode()))).0);
+            assert_eq!(w.end_frame(Frame(0)).activated.len(), 1, "active from frame 1 (6.2a)");
+            w.create(oid(HEAVY), None, MemberKey([1; 32]), GENESIS).expect("an object");
+            let set = |component, bytes| Op::SetRow {
+                id: Target::Existing(oid(HEAVY)),
+                row: Row { component, instance: 0, bytes },
+            };
+            let spins = |n: u32| set(busy, [n, 0, 0].iter().flat_map(|x| x.to_le_bytes()).collect());
+            let rows = vec![spins(10), set(tag_desc(&v()).id(), vec![])];
+            applied(&w.apply_edit(Frame(0), &edit(&mut b, 0, rows)).0);
+
+            // Either stage's count fits by itself; the two together don't.
+            let delete = edit(&mut b, 12, vec![Op::Delete { id: Target::Existing(oid(HEAVY)) }]);
+            let grow = edit(&mut b, 20, vec![spins(200_000)]);
+            let stopped = |r: &ReplicaImpl<PeWorld>| r.world().world().modules()[&asset()].faulted;
+            for (first, late, stops) in [(vec![grow.clone()], delete.clone(), false), (vec![], grow.clone(), true)] {
+                let mut all = Source::default();
+                let mut s = Source::default();
+                for e in &first {
+                    all.add(e.clone());
+                    s.add(e.clone());
+                }
+                all.add(late.clone());
+                let mut knew = replica_of(w.clone()).with_runner(runner());
+                knew.advance(Frame(48), &mut all);
+                assert_eq!(
+                    stopped(&knew).map(|(f, code)| ((20..=21).contains(&f.0), code)),
+                    stops.then_some((true, 1))
+                );
+                let mut r = replica_of(w.clone()).with_runner(runner());
+                r.advance(Frame(30), &mut s);
+                assert_eq!(stopped(&r).is_some(), !stops, "with what it knew then");
+                if !stops {
+                    let why = r.script_notes().faults[&asset()].clone();
+                    assert!(why.starts_with("all the scripts here did more work"), "{why}");
+                }
+                s.add(late);
+                let adv = r.advance(Frame(48), &mut s);
+                assert!(adv.rolled_back_to.is_some_and(|f| f.0 <= 20), "rolled back: {adv:?}");
+                assert_eq!(stopped(&r), stopped(&knew));
+                assert_eq!((knew.faults(), r.faults()), (0, 0));
+                assert_eq!(roots(&mut r, 48), roots(&mut knew, 48));
+            }
         });
     }
 
@@ -2381,14 +2461,21 @@ mod lamp {
             let mut registry = pe_world::components::engine_registry();
             let mut ids = vec![tag_desc(&v()).id()];
             registry.register(tag_desc(&v())).unwrap();
-            for c in m.components.iter().filter(|c| !c.name.starts_with("pe.")) {
+            for c in m.components.iter().filter(|c| pe_logic::manifest::is_own(&c.name)) {
                 let fields = run::component_desc(c, ComponentId(0)).unwrap().fields().to_vec();
                 let d = run::component_desc(c, script_component_id(&v(), &c.name, fields).unwrap()).unwrap();
                 ids.push(d.id());
                 registry.register(d).unwrap();
             }
             ids.sort();
-            let row = ScriptRow { asset: [8; 32], module, version: v(), components: ids, born: Frame(0) };
+            let row = ScriptRow {
+                asset: [8; 32],
+                module,
+                version: v(),
+                components: ids,
+                born: Frame(0),
+                activated: Frame(0),
+            };
             let mut store = SimStore::new(Arc::new(registry), 1);
             let faulted = BTreeSet::new();
             let guard: pe_world::script::StageGuard = Arc::new(|_| false);

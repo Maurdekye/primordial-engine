@@ -18,6 +18,7 @@ use std::ops::Bound::{Excluded, Unbounded};
 use pe_core::{ObjectId, Pos, coords::CHUNK};
 use pe_sim::{ComponentId, KeptRows, Node, SimStore};
 
+use super::work;
 use crate::pose;
 use crate::runtime::{Fault, charge};
 
@@ -208,7 +209,7 @@ impl Near {
         let within = f64::from(radius) * f64::from(radius);
         let mut hits = Vec::new();
         let mut look = |id: ObjectId, p: Pos, fuel: &mut i64| {
-            charge(fuel, 16, "query_near candidates")?;
+            charge(fuel, work::NEAR_LOOKED, "query_near candidates")?;
             let d = (p - centre).0;
             let far = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
             if id != but && far <= within {

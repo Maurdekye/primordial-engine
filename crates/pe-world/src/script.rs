@@ -26,6 +26,15 @@ pub type AssetId = [u8; 32];
 /// The name every script version's tag carries (7.9). An SDK name is a Rust identifier and has no `.`.
 pub const TAG_NAME: &str = "pe.tag";
 
+/// The name of the component a script version has when it has pure links (logic.md 3.7): what each last saw on an
+/// object. Only the runner writes it. It says something of one object in one world, so no copy of the object has it.
+pub const MARKS_NAME: &str = "pe.marks";
+
+/// Whether `d` is laid out as marks: one `[u32; 4]` for each link.
+fn is_marks_layout(d: &ComponentDesc) -> bool {
+    !d.fields().is_empty() && d.fields().iter().all(|f| f.kind == pe_sim::FieldKind::U32 && f.count == 4)
+}
+
 /// The most rows one commit's re-key moves (7.9) [I, to measure: the frame-time spike of moving them in one step].
 pub const MAX_REKEY_ROWS: u32 = 32_768;
 
@@ -602,13 +611,12 @@ pub fn stage_reads(start: &SimStore, end: &SimStore, report: &mut LogicReport) {
                 }
             }
         }
-        for d in &report.removed {
-            if has(d)
-                && let Some(p) = start.parent(*d)
-            {
-                reads.insert(p);
-                reads.extend(start.children(p));
-            }
+        // Each parent's children once, however many of them went.
+        let parents: BTreeSet<ObjectId> =
+            report.removed.iter().filter(|d| has(d)).filter_map(|&d| start.parent(d)).collect();
+        for p in parents {
+            reads.insert(p);
+            reads.extend(start.children(p));
         }
         t.reads = reads.into_iter().filter(|o| !has(o)).collect();
     }
@@ -643,6 +651,7 @@ pub struct ScriptTouch {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RekeyReport {
     pub objects: Vec<ObjectId>,
+    /// Without the marks ([`MARKS_NAME`]): their number isn't the author's doing.
     pub rows: u32,
     pub losses: Vec<Loss>,
     pub blocked: Vec<ObjectId>,
@@ -783,6 +792,16 @@ impl World {
         self.script_ids.contains_key(&c) && self.store.registry().get(c).is_some_and(|d| d.name() == TAG_NAME)
     }
 
+    /// Whether `c` is where a script's links keep what they last saw ([`MARKS_NAME`]).
+    pub(crate) fn is_marks(&self, c: ComponentId) -> bool {
+        self.script_ids.contains_key(&c) && self.store.registry().get(c).is_some_and(|d| d.name() == MARKS_NAME)
+    }
+
+    /// The components of [`MARKS_NAME`] registered here, ascending.
+    pub fn marks(&self) -> Vec<ComponentId> {
+        self.script_ids.keys().copied().filter(|&c| self.is_marks(c)).collect()
+    }
+
     /// `Stale` if `c` is a script component whose asset's current version does not list it (7.9): an author who
     /// resolved names before a commit they had not received.
     pub(crate) fn superseded(&self, c: ComponentId) -> Result<(), Reason> {
@@ -811,9 +830,10 @@ impl World {
         }
         for d in components {
             let want = script_component_id(v, d.name(), d.fields().to_vec()).ok_or_else(invalid)?;
-            // No `.` outside the tag, so no script component can pose as an engine one (`pe.X`, @chunks-reviewer's
-            // code Low 1).
-            let posing = d.name() != TAG_NAME && d.name().contains('.');
+            // No `.` outside the tag and the marks, so no script component can pose as an engine one (`pe.X`,
+            // @chunks-reviewer's code Low 1).
+            let known = d.name() == TAG_NAME || (d.name() == MARKS_NAME && is_marks_layout(d));
+            let posing = !known && d.name().contains('.');
             if d.id() != want || d.id().0 < SCRIPT_ID_FLOOR || posing || (d.name() == TAG_NAME && d.size() != 0) {
                 return Err(invalid());
             }
@@ -848,9 +868,10 @@ impl World {
         let map = |od: &ComponentDesc, row: &[u8]| match new.iter().find(|d| d.name() == od.name()) {
             Some(nd) => {
                 let (b, l) = map_row(od, nd, row);
-                (Some((nd.id(), b)), l)
+                (Some((nd.id(), b)), if od.name() == MARKS_NAME { Vec::new() } else { l })
             }
-            None if row.iter().all(|&b| b == 0) => (None, Vec::new()),
+            // Marks are never the author's data.
+            None if od.name() == MARKS_NAME || row.iter().all(|&b| b == 0) => (None, Vec::new()),
             None => (None, vec![Loss { component: od.name().into(), field: None, zeroed: false }]),
         };
         for &o in old {
@@ -862,7 +883,7 @@ impl World {
                 }
                 losses.extend(lost);
                 objects.insert(obj);
-                report.rows = report.rows.saturating_add(1);
+                report.rows = report.rows.saturating_add((od.name() != MARKS_NAME) as u32);
                 moves.push(Move { object: obj, from: o, to, stone: false });
             }
         }
@@ -877,7 +898,7 @@ impl World {
                 }
                 losses.extend(lost);
                 objects.insert(obj);
-                report.rows = report.rows.saturating_add(1);
+                report.rows = report.rows.saturating_add((od.name() != MARKS_NAME) as u32);
                 moves.push(Move { object: obj, from: *c, to, stone: true });
             }
         }
@@ -1255,8 +1276,10 @@ impl World {
         for &o in &report.orphaned {
             fp.reparented.push((o, true));
         }
+        // A set, since scripts can write thousands of rows in a step, some more than once.
+        let mut moved = BTreeSet::new();
         for &(c, o) in &report.written {
-            if c == ComponentId::TRANSFORM && self.store.has::<Body>(o) && !fp.rows.contains(&(o, c)) {
+            if c == ComponentId::TRANSFORM && self.store.has::<Body>(o) && moved.insert(o) {
                 fp.rows.push((o, c));
             }
         }

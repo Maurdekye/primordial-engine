@@ -123,7 +123,7 @@ fn a_search_costs_the_same_however_large_the_world_is() {
         object(&mut near_ones, k, [k as f64 * 0.3, 0.0, 0.0], true);
     }
     let alone = search(&mut Near::default(), &near_ones, MARK, 1, 1.0);
-    assert_eq!((alone.0.len(), alone.1), (3, 16 * 5));
+    assert_eq!((alone.0.len(), alone.1), (3, 5 * work::NEAR_LOOKED as i64));
     for (others, away) in [(4_000u128, 30.0), (100_000, 5_000.0)] {
         let mut s = near_ones.clone();
         for k in 0..others {

@@ -99,6 +99,8 @@ struct Env {
     settings: RunSettings,
     /// What the scripts had made as the first caller's call began (4.4).
     made: Made,
+    /// The components a link drives that has objects waiting, as the first caller's call began (3.7).
+    late: Arc<BTreeSet<ComponentId>>,
 }
 
 /// One system or method that is running: its script, the objects it runs on, ascending, and the components it writes
@@ -133,6 +135,8 @@ struct Shared {
     /// Every object a call named, and what the methods' commands name and read.
     gather: Gather,
     chain: Vec<Running>,
+    /// The scripts whose memory was made ready this frame: what a first run costs is paid once (4.5).
+    woken: BTreeSet<ScriptKey>,
     ran: u32,
     fp_resets: u32,
 }
@@ -174,6 +178,7 @@ pub(super) struct Settled {
     pub(super) gave: Vec<Gave>,
     pub(super) faults: Vec<(ScriptKey, String, Fault)>,
     pub(super) gather: Gather,
+    pub(super) woken: BTreeSet<ScriptKey>,
     pub(super) ran: u32,
     pub(super) fp_resets: u32,
 }
@@ -191,6 +196,8 @@ impl Calls {
         ctx: &StageCtx<'_>,
         settings: RunSettings,
         made: Made,
+        woken: BTreeSet<ScriptKey>,
+        late: Arc<BTreeSet<ComponentId>>,
         near: &Arc<Mutex<Near>>,
     ) -> Calls {
         let env = Env {
@@ -203,6 +210,7 @@ impl Calls {
             rate_hz: ctx.rate_hz,
             settings,
             made,
+            late,
         };
         Calls(Arc::new(Mutex::new(Shared {
             env: Arc::new(env),
@@ -215,6 +223,7 @@ impl Calls {
             gave: Vec::new(),
             gather: Gather::default(),
             chain: vec![Running { script: key, objects: objects.to_vec(), writes: writes(plan) }],
+            woken,
             ran: 0,
             fp_resets: 0,
         })))
@@ -242,6 +251,7 @@ impl Calls {
             gave: std::mem::take(&mut s.gave),
             faults: std::mem::take(&mut s.faults),
             gather: std::mem::take(&mut s.gather),
+            woken: std::mem::take(&mut s.woken),
             ran: s.ran,
             fp_resets: s.fp_resets,
         }
@@ -306,6 +316,7 @@ impl Caller {
                 return Ok(status::BUSY);
             }
             charge(fuel, plan.bound.iter().map(|b| b.size as u64).sum(), "method rows")?;
+            work::wake_on(fuel, &mut s.woken, t.script, script.inst.initial_memory())?;
             let mut rows = Vec::with_capacity(plan.bound.len());
             for b in &plan.bound {
                 rows.push(match b.id {
@@ -384,6 +395,7 @@ impl Caller {
         if env.settings.reset == Reset::PerCall {
             script.reset();
         }
+        script.enter();
         // The area is one its script's systems share: nothing in it is theirs after this.
         script.resident.clear();
         script.resident_ids.clear();
@@ -401,6 +413,7 @@ impl Caller {
             ids: plan.ids_at,
             cmd: plan.cmd_at,
             cmd_cap: plan.cmd_cap,
+            late: is_late(&env.late, plan) as u32,
             ..BatchHeader::default()
         };
         header.columns[..plan.columns.len()].copy_from_slice(&plan.columns);
@@ -462,6 +475,7 @@ impl Caller {
             local: None,
             calls: None,
             room: 0,
+            late: false,
             near: &env.near,
         };
         for ((b, &at), old) in plan.bound.iter().zip(&plan.columns).zip(&rows) {

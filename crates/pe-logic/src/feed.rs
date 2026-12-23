@@ -88,6 +88,15 @@ pub trait PerPlayer: Send + Sync {
     fn holder(&self, object: ObjectId) -> Option<MemberKey>;
     /// `object`'s owner, if it has one.
     fn owner(&self, object: ObjectId) -> Option<MemberKey>;
+    /// The objects of which a per-player field may read otherwise than under `was`, an earlier or a later snapshot; `None`
+    /// if any object's may. It may name too many, never too few.
+    fn changed(&self, _was: &dyn PerPlayer) -> Option<Vec<ObjectId>> {
+        None
+    }
+    /// Itself, for [`PerPlayer::changed`] to tell its own kind by.
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        None
+    }
 }
 
 /// The field's bytes a shared script's plain read gives, for a field whose stored (base) bytes are `base`.

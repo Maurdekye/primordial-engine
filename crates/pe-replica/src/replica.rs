@@ -8506,6 +8506,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
             self.reconciled(f, live, done);
         }
         self.counters.fp_resets += out.fp_resets;
+        self.script_counts.looks.add(&out.looks);
+        self.faults += out.looks.missed + out.looks.near_missed;
         if live {
             self.script_counts.host_faults += u64::from(out.host_faults);
             self.script_counts.missing += out.missing.len() as u64;
@@ -10646,6 +10648,7 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         };
         report.mask_check = self.play.counts();
         report.mask_check_failed = self.play.take_failures();
+        report.look_check = self.script_counts.looks;
         report
     }
 

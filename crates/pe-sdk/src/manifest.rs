@@ -17,7 +17,8 @@
 //!   row is the one on the object that field names; `u32` reads_other, each a component name and (SDK 3) `u8 prev`;
 //!   `u32` emits, each: event name, `u8 once_per_player`; (SDK 4) `u32` calls, each: the callee's alias, the method's
 //!   name, its arguments and its results; and for a method, its own arguments and results. A list of values is a
-//!   `u32` count, each value `u8 kind` and `u32 count`;
+//!   `u32` count, each value `u8 kind` and `u32 count`; (SDK 5) `u32` components whose change it waits for, each: name
+//!   and a field list as above;
 //! - only when some field has a per-player mode (logic.md 7.4), so a script without any keeps its bytes: `u32`
 //!   modes (at least 1), each: `u32 component` and `u32 field` (indices into the lists above, ascending), `u8 mode`
 //!   (1 decoupled, 2 desynchronized), `u8 selector` ([`crate::component::Selector`]'s code; 0 when
@@ -99,6 +100,9 @@ pub struct SystemInfo {
     /// A method's own arguments and results.
     pub args: Values,
     pub results: Values,
+    /// The fields of its bound components a step system waits for (SDK 5): it runs only on objects where one has changed.
+    /// Empty: it runs in every step.
+    pub when: &'static [(&'static str, Fields)],
 }
 
 impl SystemInfo {
@@ -120,6 +124,7 @@ impl SystemInfo {
         calls: &[],
         args: &[],
         results: &[],
+        when: &[],
     };
 }
 
@@ -343,6 +348,16 @@ impl<'a> Writer<'a> {
         self.bytes(s.as_bytes());
     }
 
+    fn fields(&mut self, f: &Fields) {
+        match f {
+            Fields::All => self.u32(EVERY_FIELD),
+            Fields::List(l) => {
+                self.u32(l.len() as u32);
+                l.iter().for_each(|&i| self.u32(i));
+            }
+        }
+    }
+
     fn values(&mut self, v: Values) {
         self.u32(v.len() as u32);
         for &(kind, count) in v {
@@ -400,15 +415,7 @@ pub fn encode(
             w.u8(*a as u8);
             let g = s.grain.get(i).copied().unwrap_or(Grain::whole(*a));
             for f in [g.reads, g.writes, g.prev] {
-                match f {
-                    Fields::All => w.u32(EVERY_FIELD),
-                    Fields::List(l) => {
-                        w.u32(l.len() as u32);
-                        for &i in l {
-                            w.u32(i);
-                        }
-                    }
-                }
+                w.fields(&f);
             }
             match s.through.get(i).copied().flatten() {
                 None => w.u8(0),
@@ -439,6 +446,11 @@ pub fn encode(
         if s.context == Context::Method {
             w.values(s.args);
             w.values(s.results);
+        }
+        w.u32(s.when.len() as u32);
+        for (name, fields) in s.when {
+            w.str(name);
+            w.fields(fields);
         }
     }
     let modes = || {

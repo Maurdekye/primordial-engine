@@ -829,7 +829,7 @@ impl World {
                 for d in modes {
                     let desc = components.iter().find(|c| c.id() == d.component).ok_or_else(invalid)?;
                     let f = desc.fields().get(usize::from(d.field)).ok_or_else(invalid)?;
-                    let script = desc.name() != crate::script::TAG_NAME;
+                    let script = ![crate::script::TAG_NAME, crate::script::MARKS_NAME].contains(&desc.name());
                     if !script
                         || !crate::per_player::eligible(d.component, false, f)
                         || !crate::per_player::selector_fits(d.row.selector, f)
@@ -1387,8 +1387,9 @@ impl World {
                 (self.store.parent(x).and_then(|q| map.get(&q).copied()), None)
             };
             self.create_at(id, p, at, cx.author, v).map_err(|_| invalid())?;
-            for desc in registry.iter().filter(|d| d.id() != ComponentId::NODE && d.id() != ids::BODY_STATE) {
-                let c = desc.id();
+            let skip = |c: ComponentId| c == ComponentId::NODE || c == ids::BODY_STATE || self.is_marks(c);
+            let copied: Vec<ComponentId> = registry.iter().map(|d| d.id()).filter(|&c| !skip(c)).collect();
+            for c in copied {
                 // A song's copy goes on in step with it, or from its stored place if the source is only stored (3.2).
                 let Some(row) = self.settled_row(cx.frame, c, x) else { continue };
                 let row = match (j, orphan_base) {
@@ -1665,7 +1666,7 @@ impl World {
         bytes: &[u8],
         creating: bool,
     ) -> Result<(), Reason> {
-        if instance != 0 || !edit_writable(c) || self.store.registry().get(c).is_none() {
+        if instance != 0 || !edit_writable(c) || self.is_marks(c) || self.store.registry().get(c).is_none() {
             return Err(invalid_field(c, u32::MAX));
         }
         if hand_only(c) {
@@ -1827,7 +1828,7 @@ impl World {
         let bad = || invalid_field(c, u32::from(field));
         let desc = self.store.registry().get(c).ok_or_else(bad)?;
         let f = desc.fields().get(field as usize).ok_or_else(bad)?;
-        if !crate::per_player::eligible(c, self.is_tag(c), f)
+        if !crate::per_player::eligible(c, self.is_tag(c) || self.is_marks(c), f)
             || mode.is_some_and(|m| {
                 !crate::per_player::selector_fits(m.selector, f) || !crate::per_player::value_fits(&m, f)
             })
@@ -1924,7 +1925,12 @@ impl World {
         instance: u16,
         tag: u128,
     ) -> Result<(), Reason> {
-        if instance != 0 || !edit_writable(c) || c == ids::SIM_SIZE || self.store.registry().get(c).is_none() {
+        if instance != 0
+            || !edit_writable(c)
+            || c == ids::SIM_SIZE
+            || self.is_marks(c)
+            || self.store.registry().get(c).is_none()
+        {
             return Err(invalid_field(c, u32::MAX));
         }
         if hand_only(c) {
@@ -1964,6 +1970,17 @@ impl World {
             cx.undo_pre.remove(&(id, c));
         }
         self.store.remove_raw(c, id).map_err(|e| self.store_reason(c, e))?;
+        // A script's marks go with its tag: what happens to the object while the script isn't on it counts as seen (logic.md
+        // 3.5b).
+        if self.is_tag(c) {
+            let of = self.script_asset(c);
+            let marks: Vec<_> = self.marks().into_iter().filter(|&m| self.script_asset(m) == of).collect();
+            for m in marks {
+                if self.store.remove_raw(m, id).map_err(|e| self.store_reason(m, e))? {
+                    cx.fp.rows.push((id, m));
+                }
+            }
+        }
         if before.edited() {
             cx.overwrote.push(from_row_version(before));
         }

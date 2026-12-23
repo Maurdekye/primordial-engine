@@ -640,6 +640,41 @@ impl PerPlayerView {
     }
 }
 
+impl PerPlayerView {
+    /// The objects of which a per-player field may read otherwise than under `was`, in id order; `None` if any object's
+    /// may: someone joined or left, or a mode for a whole component changed. It costs what changed between the two, and
+    /// the held objects.
+    pub fn changed_since(&self, was: &PerPlayerView) -> Option<Vec<ObjectId>> {
+        if self.members != was.members || self.tables.modes.wide != was.tables.modes.wide {
+            return None;
+        }
+        let mut out: BTreeSet<ObjectId> = BTreeSet::new();
+        // Every stage has a view of its own, mostly of the same tables.
+        if !std::sync::Arc::ptr_eq(&self.tables, &was.tables) {
+            out.extend(self.tables.modes.objects.changed_since(&was.tables.modes.objects));
+            out.extend(self.tables.feed.changed_since(&was.tables.feed));
+        }
+        let holder = |v: &PerPlayerView, o| v.holders.get(o).copied();
+        out.extend(self.holders.keys().chain(was.holders.keys()).filter(|o| holder(self, o) != holder(was, o)));
+        // An object's owner changes with its own protection, or with one above it that came, went or is another now.
+        let protection = crate::components::ids::PROTECTION;
+        let kept = was.store.keep_columns(&[protection, ComponentId::NODE]);
+        let mut tops = self.store.changed_rows(&kept, protection);
+        // Of a `Node` row only the parent counts: a new sibling writes it too.
+        let mut moved = self.store.changed_rows(&kept, ComponentId::NODE);
+        moved.retain(|&o| self.store.parent(o) != was.store.parent(o));
+        tops.append(&mut moved);
+        let mut below = BTreeSet::new();
+        while let Some(o) = tops.pop() {
+            if below.insert(o) {
+                tops.extend(self.store.children(o));
+            }
+        }
+        out.extend(below.into_iter().filter(|&o| self.tables.feed.of(o).next().is_some()));
+        Some(out.into_iter().collect())
+    }
+}
+
 impl crate::World {
     /// The stage's [`PerPlayerView`], or `None` when no field is per-player anywhere, so the runner skips the
     /// per-player path entirely.

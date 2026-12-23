@@ -49,6 +49,8 @@ pub struct ScriptRow {
     /// The frame the asset first activated (world-model.md 6.6's `born`): its age in the order within a frame
     /// (logic.md 3.5).
     pub born: Frame,
+    /// The frame this version activated: how new it is, if one script has to be stopped for all of them (logic.md 4.5).
+    pub activated: Frame,
 }
 
 /// A runner's reason for a script whose module it doesn't hold ([`ScriptRunner::why_missing`]): on this machine, the
@@ -112,6 +114,8 @@ pub struct StageOutcome {
     pub host_faults: u32,
     /// Times the floating-point environment had changed at a guest entry and was restored (N11). Local.
     pub fp_resets: u32,
+    /// The objects compared with what the links remember, and the links that had left one out ([`pe_seams::LookCheck`]).
+    pub looks: pe_seams::LookCheck,
     /// Scripts that did not run: the runner holds no module with the row's hash, or it would not bind under the row's
     /// ids. A build fault on this machine (logic.md 6.2, 3).
     pub missing: Vec<AssetId>,
@@ -232,6 +236,8 @@ pub struct ScriptCounts {
     pub module_replays: u64,
     /// The frames those replays stepped again.
     pub module_replay_frames: u64,
+    /// The objects compared with what the links remember, and the links that had left one out ([`pe_seams::LookCheck`]).
+    pub looks: pe_seams::LookCheck,
 }
 
 /// How long a machine waits for the modules it lacks (divergence.md 4.2's `T_module`): pe-seams' [`pe_seams::module_wait`],

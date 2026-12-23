@@ -99,7 +99,7 @@ impl World {
         }
         let m = run::read_manifest(&script).unwrap();
         // The script's own components get ids here; `pe.Light` is the engine's.
-        let own: Vec<_> = m.components.iter().filter(|c| !c.name.starts_with("pe.")).cloned().collect();
+        let own: Vec<_> = m.components.iter().filter(|c| pe_logic::manifest::is_own(&c.name)).cloned().collect();
         let ids: Vec<ComponentId> =
             (0..own.len()).map(|k| ComponentId(ComponentId::FIRST_USER + 100 + k as u128)).collect();
         let mut registry = Registry::new();
@@ -816,7 +816,7 @@ fn binding_checks_the_engine_table_and_the_layout() {
     let try_bind = |engine: &[EngineComponent<'_>], light_desc: ComponentDesc| {
         let script = Script::load(&e, s, tally()).unwrap();
         let m = run::read_manifest(&script).unwrap();
-        let own: Vec<_> = m.components.iter().filter(|c| !c.name.starts_with("pe.")).cloned().collect();
+        let own: Vec<_> = m.components.iter().filter(|c| pe_logic::manifest::is_own(&c.name)).cloned().collect();
         let ids: Vec<ComponentId> =
             (0..own.len()).map(|k| ComponentId(ComponentId::FIRST_USER + 100 + k as u128)).collect();
         let mut registry = Registry::new();
@@ -1156,5 +1156,27 @@ fn near_the_worlds_limit_a_script_that_makes_objects_reads_the_world() {
             assert_eq!(pre.created.len(), 1);
             assert_eq!(pre.touches[0].reads_other, reads, "with {tagged} objects");
         }
+    });
+}
+
+/// What two systems cost a step on 10,000 objects, one that changes its row and one that reads it and writes another. It
+/// prints; run it alone, in release.
+#[test]
+#[ignore = "a measurement, not a check"]
+fn cost_of_systems_on_10_000_objects() {
+    big_stack(|| {
+        let mut w = World::new(RunSettings { fuel_per_call: u64::MAX / 4, ..RunSettings::default() });
+        for k in 1..=10_000 {
+            w.object(k, &[("Counter", counter(1, 1)), ("Doubled", le(&[2], &[8]))]);
+        }
+        let mut ms = Vec::new();
+        for f in 1..=240 {
+            let t = std::time::Instant::now();
+            let (pre, post) = w.frame(f);
+            ms.push(t.elapsed().as_secs_f64() * 1e3);
+            assert!(pre.faults.is_empty() && post.faults.is_empty(), "{pre:?}");
+        }
+        ms.sort_by(f64::total_cmp);
+        println!("10,000 objects: median {:.3} ms, p95 {:.3} ms a step", ms[120], ms[228]);
     });
 }

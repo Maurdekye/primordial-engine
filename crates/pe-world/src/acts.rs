@@ -145,7 +145,9 @@ impl StageActs {
         }
         let new_of: BTreeMap<ObjectId, ObjectId> = subtree.iter().copied().zip(new.iter().copied()).collect();
         let registry = store.registry().clone();
-        let skip = |c: ComponentId| c == ComponentId::NODE || c == ids::BODY_STATE;
+        // A script's marks (logic.md 3.7) say what its links saw on the source.
+        let marks = |d: &pe_sim::ComponentDesc| d.name() == crate::script::MARKS_NAME;
+        let skip = |d: &pe_sim::ComponentDesc| d.id() == ComponentId::NODE || d.id() == ids::BODY_STATE || marks(d);
         let other = |e: pe_core::Error| ActError::Fault(format!("copy: {e}"));
         for (j, &x) in subtree.iter().enumerate() {
             let id = new[j];
@@ -154,7 +156,7 @@ impl StageActs {
                 let p = store.parent(x).expect("below the source");
                 store.set_parent(id, Some(new_of[&p]), None).map_err(other)?;
             }
-            for desc in registry.iter().filter(|d| !skip(d.id())) {
+            for desc in registry.iter().filter(|d| !skip(d)) {
                 let c = desc.id();
                 let Some(row) = store.get_raw(c, x).map(<[u8]>::to_vec) else { continue };
                 if j == 0 && c == ComponentId::TRANSFORM {
@@ -316,6 +318,23 @@ mod tests {
         assert_eq!(s.get::<Body>(oid(101)), s.get::<Body>(oid(BALL)));
         assert_eq!(s.get::<Shape>(oid(102)), s.get::<Shape>(oid(PART)));
         assert!(s.exists(oid(BALL)), "the source stays");
+    }
+
+    /// What a script's links last saw on the source says nothing of its copy (logic.md 3.7).
+    #[test]
+    fn a_copy_has_no_marks() {
+        use pe_sim::{ComponentDesc, FieldDesc, FieldKind};
+        let mut w = world();
+        let desc = |id: u128, name: &str| {
+            ComponentDesc::new(ComponentId(id), name, vec![FieldDesc::new("glow", FieldKind::U32, 0, 4)]).unwrap()
+        };
+        let own = [desc(1 << 40, crate::script::MARKS_NAME), desc((1 << 40) + 1, "Glow")];
+        for d in &own {
+            w.store.register(d.clone()).unwrap();
+            w.store.insert_raw(d.id(), oid(BALL), &[1; 16]).unwrap();
+        }
+        let made = copy(&mut w, &acts(), BALL).expect("copied");
+        assert_eq!(own.each_ref().map(|d| w.store.get_raw(d.id(), made[0]).is_some()), [false, true]);
     }
 
     /// A chime made from a playing template an hour on starts where the template was left (@world-model).

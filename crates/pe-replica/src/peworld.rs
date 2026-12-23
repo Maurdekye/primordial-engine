@@ -155,11 +155,6 @@ struct Prediction {
     from: Frame,
 }
 
-/// The columns [`PeWorld`]'s view never reads: a `BodyState` is the physics', written anew at every cut.
-const NOT_DRAWN: [ComponentId; 1] = [BodyState::ID];
-/// And the one that says only where an object is.
-const NOT_THE_PLACE: [ComponentId; 2] = [BodyState::ID, Transform::ID];
-
 /// [`PeWorld`]'s [`ViewMark`]. It finds what changed by comparing the rows, so no write has to say that it wrote: a step,
 /// an edit, a script, a rollback, a swapped-in copy and an import are all found alike.
 struct Marked {
@@ -171,6 +166,12 @@ struct Marked {
 }
 
 impl PeWorld {
+    /// The columns the view never reads: a `BodyState` is the physics', written anew at every cut, and a script's marks
+    /// (logic.md 3.7) are the runner's.
+    fn not_drawn(&self) -> Vec<ComponentId> {
+        [BodyState::ID].into_iter().chain(self.world.marks()).collect()
+    }
+
     /// [`sound_clips`] for `id`'s sound `s` at this state's frame. A stored one (in a folder or a template) doesn't play.
     fn view_clips(&self, id: ObjectId, s: &Sound) -> Option<pe_seams::SoundClips> {
         let store = self.world.store();
@@ -926,6 +927,7 @@ impl WorldModel for PeWorld {
                 version: m.v(),
                 components: m.components.clone(),
                 born: m.born,
+                activated: m.activate_at,
             })
             .collect();
         if scripts.is_empty() {
@@ -989,6 +991,7 @@ impl WorldModel for PeWorld {
             events,
             host_faults: out.host_faults,
             fp_resets: out.fp_resets,
+            looks: out.looks,
             missing: out.missing,
             scripts,
         }
@@ -1125,7 +1128,7 @@ impl WorldModel for PeWorld {
             Some(again) => again.iter().copied().filter(|id| s.has::<File>(*id)).filter(unread).collect(),
             None => s.iter::<File>().map(|(id, _)| id).filter(unread).collect(),
         };
-        Some(Box::new(Marked { rows: s.keep_rows(&NOT_DRAWN), held, unread }))
+        Some(Box::new(Marked { rows: s.keep_rows(&self.not_drawn()), held, unread }))
     }
 
     fn view_changed(&self, mark: &ViewMark) -> Option<ViewChanged> {
@@ -1146,8 +1149,10 @@ impl WorldModel for PeWorld {
         };
         // Whose body an object is part of and whether it is stored in a folder come from what is above it, and so does
         // its place: that alone, if only `Transform`s differ there.
-        let mut out = with_below(s.changed_since(&mark.rows, &NOT_THE_PLACE));
-        let mut moved = with_below(s.changed_since(&mark.rows, &NOT_DRAWN));
+        let mut skip = self.not_drawn();
+        let mut moved = with_below(s.changed_since(&mark.rows, &skip));
+        skip.push(Transform::ID);
+        let mut out = with_below(s.changed_since(&mark.rows, &skip));
         // What the view shows of an object that is in no row of it, nor of anything above it.
         out.extend(s.iter::<Hand>().map(|(id, _)| id));
         for (body, _) in s.iter::<Player>() {

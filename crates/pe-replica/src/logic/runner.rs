@@ -407,6 +407,14 @@ impl pe_logic::feed::PerPlayer for View {
     fn owner(&self, object: pe_core::ObjectId) -> Option<pe_core::MemberKey> {
         self.0.owner(object)
     }
+
+    fn changed(&self, was: &dyn pe_logic::feed::PerPlayer) -> Option<Vec<pe_core::ObjectId>> {
+        self.0.changed_since(&was.as_any()?.downcast_ref::<View>()?.0)
+    }
+
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
 }
 
 /// 3.2's table of the engine components a script may name, as pe-logic's bind takes it.
@@ -460,6 +468,7 @@ struct Binding {
     version: Hash,
     components: Vec<ComponentId>,
     born: pe_core::Frame,
+    activated: pe_core::Frame,
     /// The components of each other script its module names, in its `uses`' order: a version of one with other ids binds
     /// this script again. `None` for an asset the world doesn't have.
     uses: Vec<Option<Vec<ComponentId>>>,
@@ -633,6 +642,7 @@ impl LogicRunner {
         let mut loaded = Loaded::bind(Hash(row.asset), p.script, p.manifest, &p.own, p.tag, &table, registry)
             .map_err(|e| (e.0, true))?;
         loaded.set_born(row.born);
+        loaded.set_activated(row.activated);
         Ok(loaded)
     }
 
@@ -669,6 +679,7 @@ impl LogicRunner {
             version: row.version,
             components: row.components.clone(),
             born: row.born,
+            activated: row.activated,
             uses: uses.iter().map(|u| Some(modules?.get(&u.asset)?.components.clone())).collect(),
         }
     }
@@ -890,10 +901,17 @@ impl ScriptRunner for LogicRunner {
         let r = self.logic.run_stage(store, &mut ctx);
         drop(ctx);
         self.pins = Some(pins);
-        let mut out = StageOutcome { missing, fp_resets: r.fp_resets, ..StageOutcome::default() };
+        let looks = pe_seams::LookCheck {
+            compared: r.looks_compared,
+            missed: u64::from(r.looks_missed),
+            near_compared: r.near_compared,
+            near_missed: u64::from(r.near_missed),
+        };
+        let mut out = StageOutcome { missing, fp_resets: r.fp_resets, looks, ..StageOutcome::default() };
         self.faults.retain(|a, _| world.faulted.contains(a));
         for f in &r.faults {
-            let at = format!("system {} faulted at frame {}: {:?}", f.system, f.frame.0, f.fault);
+            let at = (f.fault.of_all())
+                .unwrap_or_else(|| format!("system {} faulted at frame {}: {:?}", f.system, f.frame.0, f.fault));
             self.faults.insert(f.script.0, at);
             match f.fault.code() {
                 Some(code) => out.report.faults.push((f.script.0, code)),

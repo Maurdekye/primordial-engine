@@ -1392,6 +1392,30 @@ pub struct ResimReport {
     /// The checks of masked rollbacks during play so far, and each one that found a difference since the last call.
     pub mask_check: MaskCheck,
     pub mask_check_failed: Vec<MaskCheckFailed>,
+    pub look_check: LookCheck,
+}
+
+/// The rolling checks of what a machine remembers for its scripts, since the replica started: a few objects at a time,
+/// compared with the world. What was wrong once is given up for good. Any miss is a fault of the engine, and this machine
+/// may have been out of step.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LookCheck {
+    /// Where the links and the systems that wait for a change look (logic.md 3.7): the objects compared (0 says that it
+    /// never ran), and how many links and systems were found to have left one out.
+    pub compared: u64,
+    pub missed: u64,
+    /// Where the searches have the objects (logic.md 3.4): those compared, and the differences found.
+    pub near_compared: u64,
+    pub near_missed: u64,
+}
+
+impl LookCheck {
+    pub fn add(&mut self, o: &LookCheck) {
+        self.compared += o.compared;
+        self.missed += o.missed;
+        self.near_compared += o.near_compared;
+        self.near_missed += o.near_missed;
+    }
 }
 
 /// The checks of masked rollbacks during play since the replica started ([`ResimReport::mask_check`]). A rollback is

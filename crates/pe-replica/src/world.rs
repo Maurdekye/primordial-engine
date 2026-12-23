@@ -96,6 +96,8 @@ pub struct LogicFx {
     /// Local counts, not world state: host-stack faults and floating-point resets (N11).
     pub host_faults: u32,
     pub fp_resets: u32,
+    /// The objects compared with what the links remember, and the links that had left one out ([`pe_seams::LookCheck`]).
+    pub looks: pe_seams::LookCheck,
     /// Scripts that did not run on this machine (a build fault here: [`crate::logic::StageOutcome::missing`]).
     pub missing: Vec<AssetId>,
     /// What each script that ran in this stage touched and read, for re-solve step 4's reach (in the order the
