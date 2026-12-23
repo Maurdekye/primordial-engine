@@ -755,6 +755,12 @@ impl Diverge {
         self.given_up = Some(self.given_up.map_or(low, |f| f.min(low)));
     }
 
+    /// The driver made this machine's world whole without what it lacked (`Replica::start_over`): it can be served again,
+    /// from this tick on.
+    pub fn started_over(&mut self) {
+        (self.given_up, self.unapplied, self.unservable) = (None, None, None);
+    }
+
     /// This machine knows that its world lacks something it won't get by itself.
     pub fn knows_a_lack(&self) -> bool {
         self.unapplied.is_some() || self.given_up.is_some()
