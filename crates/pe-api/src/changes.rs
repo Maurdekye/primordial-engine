@@ -361,8 +361,8 @@ impl ChangeLog {
         drop(g);
     }
 
-    /// pe-app, on the simulation thread: a session event for `watch` (`Joined`/`Left` when agreement's membership
-    /// change takes effect at its frame; `CatchingUp`/`CaughtUp`). `Final` comes from `record`.
+    /// pe-app, on the simulation thread: a session event for `watch` (who joined or left, once settled; this machine behind
+    /// and back; the scripts that don't run here changed). `Settled` and `HealthChanged` come from `record`.
     pub fn session_event(&self, e: pe_seams::world_api::SessionEvent) {
         // Under the log's lock, like every other push, so the feed keeps one order (@chunks-reviewer's nit).
         let g = self.lock();

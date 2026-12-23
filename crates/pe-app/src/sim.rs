@@ -6862,6 +6862,9 @@ impl Sim {
         if let Some(s) = crate::api::agreed_of(&*self.replica) {
             shared.agreed(s);
         }
+        for e in shared.session_news(std::time::Instant::now()) {
+            api.ports.log.session_event(e);
+        }
         for r in view.changes.iter().filter(|r| r.class == Class::Edit && !shared.has_edit(&r.entry)) {
             let signed = self.agree.entries_at(r.frame).and_then(|es| es.iter().find(|e| e.id() == r.entry));
             if let Some(e) = signed
