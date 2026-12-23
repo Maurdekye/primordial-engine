@@ -1,0 +1,42 @@
+diff --git a/crates/pe-diverge/src/image.rs b/crates/pe-diverge/src/image.rs
+index 629aa1f59bb55bc28a8252f09ec4f0f0d862c9f7..83bd61aa43a81c535e87696ee156069802dc5027 100644
+--- a/crates/pe-diverge/src/image.rs
++++ b/crates/pe-diverge/src/image.rs
+@@ -287,14 +287,6 @@ impl Diverge {
+         }
+     }
+ 
+-    /// The asks of members gone, dropped as they go (@neon-reviewer's L6): pe-app stops working on them then, so one that
+-    /// stayed would swallow the ask its player makes after joining again, which would read as a newer one of the same.
+-    pub(crate) fn forget_asks_of_gone(&mut self) {
+-        let members = &self.members;
+-        self.images.asks.retain(|k, _| members.contains(k));
+-        self.images.checked_for.retain(|k, _| members.contains(k));
+-    }
+-
+     /// What it is told: the longest a check may run, so an asker with another member left to ask goes there at once.
+     fn after_check(&self) -> ImageRefusal {
+         let retry_after_us = u64::try_from(self.cfg.t_recheck.as_micros()).unwrap_or(u64::MAX);
+@@ -432,6 +424,10 @@ impl Diverge {
+     pub(crate) fn on_image_ask(&mut self, asker: MemberKey, at: Key, at_least: Option<Frame>, now: HostTime) {
+         let t_peer = self.cfg.t_peer;
+         self.images.answered.retain(|_, t| now < t.plus(t_peer));
++        // Asks of members gone are never answered (@neon-reviewer's L6).
++        let members = &self.members;
++        self.images.asks.retain(|k, _| members.contains(k));
++        self.images.checked_for.retain(|k, _| members.contains(k));
+         let cooling = self.images.answered.get(&asker).map(|t| t.plus(t_peer).0.saturating_sub(now.0));
+         let why = if !self.members.contains(&asker) {
+             Some(ImageRefusal::NotPresent)
+diff --git a/crates/pe-diverge/src/ladder.rs b/crates/pe-diverge/src/ladder.rs
+index 37459e42f63c71ef557cae720006d4cb1957b95b..79382995325a4121a8f6a3933e033f98fba4d5c9 100644
+--- a/crates/pe-diverge/src/ladder.rs
++++ b/crates/pe-diverge/src/ladder.rs
+@@ -491,7 +491,6 @@ impl Diverge {
+     pub fn set_members(&mut self, members: &[MemberKey]) {
+         self.members.clear();
+         self.members.extend_from_slice(members);
+-        self.forget_asks_of_gone();
+     }
+ 
+     /// The session's line, each tick (pe-agree's `line()`): asks and replies on another line are stale.
