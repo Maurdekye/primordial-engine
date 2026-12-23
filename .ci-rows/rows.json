@@ -1,0 +1,105 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "86d551c85ab2a58650777cde7efef524c8fc05f1",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::the_only_world_that_has_what_others_did_stays",
+    "--exact",
+    "--include-ignored",
+    "--nocapture",
+    "--test-threads=1"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "86d551c85ab2a58650777cde7efef524c8fc05f1",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::timed::",
+    "--nocapture",
+    "--test-threads=1"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "windows-x64",
+   "tree": "86d551c85ab2a58650777cde7efef524c8fc05f1",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::timed::",
+    "--nocapture",
+    "--test-threads=1"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "windows-x64",
+   "tree": "86d551c85ab2a58650777cde7efef524c8fc05f1",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "--skip",
+    "sim::tests::timed::",
+    "--nocapture"
+   ],
+   "patch": null
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "a2bdca7fefbf2d4a3cd0a0a1e9bf6a5780905bee",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::the_only_world_that_has_what_others_did_stays",
+    "--exact",
+    "--include-ignored",
+    "--test-threads=1"
+   ],
+   "fails": [
+    "sim::tests::the_only_world_that_has_what_others_did_stays"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
