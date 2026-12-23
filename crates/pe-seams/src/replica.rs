@@ -1568,6 +1568,11 @@ pub struct MaskCheck {
     pub passed: u64,
     /// Checks that found a difference. The first turns masked rollbacks off (`off`) for the replica's life.
     pub failed: u64,
+    /// Rechecks ([`Replica::recheck`]) that changed this replica's state where masked rollbacks had been: the first turns
+    /// them off too. A recheck can also change the state for another reason, such as an entry the live line had lost:
+    /// `corrected_from`, the frame the first one started from, tells which it was in the logs.
+    pub corrected: u64,
+    pub corrected_from: Option<Frame>,
     /// Checks that couldn't start, or ended with no answer. The masked rollbacks they were for wait for the next one.
     pub dropped: u64,
     /// Bases taken with masked rollbacks behind them that no check had proven: a change came below the last base, or
