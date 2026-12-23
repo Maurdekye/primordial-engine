@@ -13602,12 +13602,13 @@ pub(crate) mod tests {
         }
     }
 
-    /// (Four sessions of 2026-12-22 and 23; pe-agree's `promise_wait.rs` has the parts) A, C and X play. X leaves at 5 s, and C is
-    /// cut off at the same moment. A lets X in again at 20 s, and X plays in a new game. C is back at 50 s, 45 s later, and
-    /// hears of X's new game before it has caught up with X's leaving and return. At 60 s A lets D in, whose game knows
-    /// nothing of all that. Nobody calls X a cheater, everyone counts everyone present, and every pair is in step at the
-    /// end. Red without pe-agree's rule that an announcement speaks of the game it names alone: C's game proves a lie on X the
-    /// moment it is back, and as an admin's would have it removed for good.
+    /// (Four sessions of 2026-12-22 and 23; pe-agree's `promise_wait.rs` has the parts) A, C and X play. C is cut off at 5
+    /// s. X plays on until it leaves at 12 s, A lets it in again at 20 s, and it plays in a new game. C is back at 50 s,
+    /// 45 s later, and hears from X's new game before it has what X did in those seven seconds, X's leaving and its
+    /// return. At 60 s A lets D in, whose game knows nothing of all that. Nobody calls X a cheater, everyone counts
+    /// everyone present, and every pair is in step at the end. Red without pe-agree's rule that an announcement speaks of
+    /// the game it names alone: C's game proves a lie on X the moment it is back, and as an admin's would have it removed
+    /// for good.
     #[test]
     #[cfg_attr(debug_assertions, ignore = "release only: four ball pits on scripted time (run with --release)")]
     fn a_player_who_left_and_came_back_is_no_cheater_to_one_who_was_cut_off_nor_to_a_joiner() {
@@ -13656,10 +13657,10 @@ pub(crate) mod tests {
         for f in 1..=at_least + 30 * hz {
             let now = clock.host_time_of(Frame(f));
             hub.now.store(now.0, Ordering::SeqCst);
-            if f == 5 * hz {
+            if f == 12 * hz {
                 first.as_mut().expect("still here").leave();
             }
-            if f == 8 * hz {
+            if f == 15 * hz {
                 first = None;
             }
             for sim in &mut stay {
@@ -16055,6 +16056,7 @@ pub(crate) mod tests {
             // Until the fetched world is put together and taken over, too.
             (sim.joining.is_some() || sim.image_join.is_some(), "a world it joins with"),
             (taking, "a world it takes"),
+            (!sim.holds.is_empty(), "a merged world it waits for"),
             (sim.hold_waiters.is_some(), "a world for a joiner"),
         ]
         .into_iter()

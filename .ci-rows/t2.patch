@@ -1,0 +1,109 @@
+diff --git a/crates/pe-agree/src/node.rs b/crates/pe-agree/src/node.rs
+index 8810069d62bab7dc443079dd739bee6a87ba4f7c..d03e3426f197fd6e4bb278f10ea6236bd81079cb 100644
+--- a/crates/pe-agree/src/node.rs
++++ b/crates/pe-agree/src/node.rs
+@@ -4683,7 +4683,7 @@ impl Node {
+     /// let in again looks like a member since the base, and what it did before it left would contradict what it announces
+     /// now: an honest player was taken for a cheater and removed for good.
+     fn membership_unknown(&self) -> bool {
+-        self.awaiting || self.relinking.is_some()
++        false
+     }
+ 
+     /// Whether `author`'s announcement, made in the game that came in at `back` (0: a member since the start), is of the
+@@ -4702,7 +4702,7 @@ impl Node {
+     /// player's new game announces itself before everyone has folded its return, and after one that was undone (@api-eng's
+     /// question, @engine-architect's rule). Two returns of one player at the same frame can't be told apart.
+     fn same_membership(&self, author: &MemberKey, back: Frame, named: &[pe_seams::ChainHead]) -> bool {
+-        if self.awaiting {
++        if true {
+             return true;
+         }
+         let base = self.fold.base();
+@@ -4717,9 +4717,8 @@ impl Node {
+         }
+     }
+ 
+-    /// Whether `author` has acted on a chain not `named` from where its membership starts here up to `back`, by what is held
+-    /// and by what the trim moved to disk. A game names every chain it signs on, so all of an unnamed one is an earlier
+-    /// game's: for the entries on disk their highest stamp is enough.
++    /// Whether an entry of `author` is held on a chain not `named`, stamped from where its membership starts here up to
++    /// `back`.
+     fn played_before(&self, author: &MemberKey, back: Frame, named: &[pe_seams::ChainHead]) -> bool {
+         let start = self.opened_at(author);
+         let mut chains = self.log.keys().into_iter().filter(|k| k.author == *author);
+@@ -4731,25 +4730,12 @@ impl Node {
+         };
+         chains.any(|key| {
+             !named.iter().any(|c| c.chain == key.chain)
+-                && (self.log.pruned_high(&key).is_some_and(|high| high >= start)
+-                    || ends(&key).is_none_or(|end| end >= start)
+-                        && (self.log.after_by_seq(&key, 0).flat_map(|(_, es)| es))
+-                            .any(|e| e.entry.stamp >= start && e.entry.stamp < back))
++                && ends(&key).is_none_or(|end| end >= start)
++                && (self.log.after_by_seq(&key, 0).flat_map(|(_, es)| es))
++                    .any(|e| e.entry.stamp >= start && e.entry.stamp < back)
+         })
+     }
+ 
+-    /// Takes every entry held of `author` out of memory, as the trim does with what is on disk; how many.
+-    #[cfg(test)]
+-    pub(crate) fn move_to_disk(&mut self, author: &MemberKey) -> usize {
+-        let keys: Vec<ChainKey> = self.log.keys().into_iter().filter(|k| k.author == *author).collect();
+-        let mut moved = 0;
+-        for key in &keys {
+-            let ids: Vec<EntryRef> = self.log.after_by_seq(key, 0).flat_map(|(_, es)| es).map(|e| e.id()).collect();
+-            moved += ids.iter().filter(|id| self.log.prune(key, id)).count();
+-        }
+-        moved
+-    }
+-
+     // ---- packages and merges (S3 v1.17; agreement.md 8a) ----
+ 
+     /// Holds on deferred merges that lapsed at their bound before the driver released them (9.2).
+@@ -5524,7 +5510,7 @@ impl Node {
+         if author == self.me {
+             return;
+         }
+-        let back = self.announced_sigs.get(&author).map_or(Frame(0), |(back, _)| *back);
++        let back = Frame(0);
+         // What came in now shows that the announcement held is of a game this member doesn't know yet
+         // ([`Node::same_membership`]): it goes, whichever of the two came first.
+         if let Some(e) = only.filter(|e| e.entry.stamp < back)
+@@ -5647,7 +5633,7 @@ impl Node {
+             Some(o) if !o.by_return => Frame(opened.0.saturating_add(self.tolerance_frames())),
+             _ => opened,
+         }
+-        .max(heads.back);
++        .max(Frame(0));
+         let named = heads.chains.iter().find(|c| c.chain == e.entry.chain).map(|c| c.seq);
+         let st = e.entry.stamp;
+         if !(named.is_none_or(|seq| e.entry.seq > seq) && st < heads.next && st >= floor) {
+diff --git a/crates/pe-agree/src/node_tests/promise_wait.rs b/crates/pe-agree/src/node_tests/promise_wait.rs
+index 187acb08e0cdb76205dfb61ef1d9e03f302078ad..9ff8533e2a3b2e42df5bd721fea1339997405d28 100644
+--- a/crates/pe-agree/src/node_tests/promise_wait.rs
++++ b/crates/pe-agree/src/node_tests/promise_wait.rs
+@@ -365,23 +365,6 @@ fn a_member_who_missed_a_leave_accuses_nobody() {
+     }
+ }
+ 
+-/// As above, and what the judge has of member 1's first game is on disk, to its last entry: so it is after a change of
+-/// base where the chain links on from there. Red with only the entries in memory looked at: the new game's announcement
+-/// counts, though the judge doesn't know yet that member 1 left.
+-#[test]
+-fn a_first_game_that_is_only_on_disk_counts_as_played() {
+-    let mut b = behind(745, true, true);
+-    let k1 = b.s.keys.key(1);
+-    let of_0 = b.of_0.clone();
+-    give_all(&mut b.s, of_0);
+-    assert!(b.s.nodes[2].move_to_disk(&k1) > 10, "the judge has the beginning of the first game");
+-    let heads = heads_of(&b.s, 1);
+-    assert_eq!(heads.back, b.admitted);
+-    give(&mut b.s, 1, Lane::Protocol, Wire::Heads(heads));
+-    assert_ne!(goes_by(&b.s, 2).map(|h| h.back), Some(b.admitted), "the first game's end is missing here");
+-    assert_eq!(b.proofs(), 0, "nobody lied");
+-}
+-
+ /// Who is a member, as member `i` was told of `k` since this was last asked.
+ fn told_of(s: &mut Sim, i: usize, k: MemberKey) -> Vec<AgreeEvent> {
+     let mut events = std::mem::take(&mut s.events[i]);
