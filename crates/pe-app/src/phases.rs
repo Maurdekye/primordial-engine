@@ -199,6 +199,10 @@ impl Replica for Timed<'_> {
         self.inner.import_again(frame, root, source)
     }
 
+    fn start_over(&mut self, source: &dyn EntrySource) -> Result<pe_seams::StartedOver, pe_seams::StartOverRefused> {
+        self.inner.start_over(source)
+    }
+
     fn rerun_from_signed(
         &mut self,
         frame: Frame,
@@ -289,6 +293,10 @@ impl Replica for Timed<'_> {
 
     fn live_line(&self, source: &dyn EntrySource) -> Option<pe_seams::LiveLine> {
         self.inner.live_line(source)
+    }
+
+    fn world_has(&self) -> Option<Vec<pe_seams::agree::ChainRun>> {
+        self.inner.world_has()
     }
 
     fn hold_members_from(&mut self, from: Option<Frame>) {
