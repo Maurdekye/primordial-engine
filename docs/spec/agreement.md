@@ -51,7 +51,8 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
   - [V, node_tests/chains.rs.]
 - **Chains another member is merging** (M3 A8, 1c-4; S3 v1.33). A joiner that waits to take a merged world asks nobody for
   the chains it holds back (`Agreement::hold_fetch`); what comes of them unasked is taken in. `horizon_but_held` is the
-  settled frame with those chains left out, an upper bound to ask a world at, never one to sign or settle by. An entry below
+  settled frame with those chains left out, and the members nothing has come from for 3 s: a second player still away doesn't
+  keep the joiner from the world that is there. It is an upper bound to ask a world at, never one to sign or settle by. An entry below
   the base is told of once per chain and lower stamp (`BelowBase`), so holding one chain hides no other of its author's.
   (Rows in `node_tests/held_chains.rs`.) `Agreement::behind` names what a world lacks of each chain, by its heads, for the
   report of a merge (divergence.md 4.5d) and for the check of an offered world. It has the kicks and admissions among them

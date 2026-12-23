@@ -1142,6 +1142,10 @@ pub use pe_seams::{ADMIT, Admit, GovState, GovVerdict, LEAVE, ROLE_ADMIN, is_lea
 /// setting [I]; it only bounds how long a quitting machine lingers).
 const LEAVE_SETTLE_LIMIT_NS: i64 = 5_000_000_000;
 
+/// How long nothing has come from a member, forwarded or not, who no longer limits the frame a merged world is asked at
+/// ([`Agreement::horizon_but_held`]).
+const AWAY_NS: i64 = 3_000_000_000;
+
 /// (S3 v1.20, "Not responding".) Seconds of not hearing a member acting before pe-app says it isn't responding, at
 /// least; twice the current view's timeout when that is longer ([`Agreement::not_heard`]).
 const NOT_RESPONDING_S: f64 = 5.0;
@@ -6587,7 +6591,11 @@ impl Agreement for Node {
         if self.unasked.is_empty() {
             return self.horizon();
         }
-        let low = self.cfg.members.iter().map(|m| self.member_horizon_but(m, &self.unasked)).min()?;
+        // Nor by a member nothing has come from for a while: another player still away would keep this one from taking the
+        // world that is there until they're back. What they did is told of then, like any absence's work.
+        let since = |m: &MemberKey| self.last_heard.get(m).map(|t| t.0).or(self.started).unwrap_or(self.now.0);
+        let heard = |m: &&MemberKey| **m == self.me || self.now.0.saturating_sub(since(m)) <= AWAY_NS;
+        let low = self.cfg.members.iter().filter(heard).map(|m| self.member_horizon_but(m, &self.unasked)).min()?;
         Some(self.rejudge_from.map_or(low, |r| low.min(Frame(r.0.saturating_sub(1)))))
     }
 

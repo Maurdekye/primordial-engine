@@ -3579,11 +3579,14 @@ impl Sim {
     }
 
     /// (M3 A8, 1c-4) The frame a merged world is asked at or below: the settled frame with the held chains left out, less a
-    /// second for this machine's own last actions to reach the member asked. Nothing is signed or settled by it.
+    /// second for this machine's own last actions to reach the member asked. Nothing is signed or settled by it. A grid
+    /// frame: a member asked serves one, and is asked again for the same bounds, so a bound just past `at_least` with no
+    /// grid frame between the two would be answered "not yet" until the ask is given up.
     fn merged_bound(&self, at_least: Option<Frame>) -> Option<Frame> {
         let settled = self.agree.horizon_but_held()?;
-        let bound = Frame(settled.0.saturating_sub(u64::from(self.clock.rate_hz())));
-        take_bound(self.replica.frame().min(bound), at_least)
+        let bound = settled.0.saturating_sub(u64::from(self.clock.rate_hz())).min(self.replica.frame().0);
+        let grid = self.cut_every.max(1);
+        take_bound(Frame(bound / grid * grid), at_least)
     }
 
     /// The frame a world taken is asked at or below ([`take_bound`]).
@@ -13435,7 +13438,12 @@ pub(crate) mod tests {
                 let near =
                     |s: &pe_seams::PairState| matches!(s, pe_seams::PairState::InStep { at } if at.0 + 4 * hz > f);
                 let mut all = founders.iter().flatten().filter(|sim| sim.removed().is_none()).chain(&d_sim);
-                let all = all.all(|s| s.agree.pair_states().iter().all(|p| near(&p.state)));
+                // A player kicked meanwhile stays in the others' pairs as it was.
+                let all = all.all(|s| {
+                    let present = s.agree.present();
+                    let of = |p: &&pe_seams::PairView| present.contains(&p.a) && present.contains(&p.b);
+                    s.agree.pair_states().iter().filter(of).all(|p| near(&p.state))
+                });
                 in_step = if all { in_step.or(Some(f)) } else { None };
             }
         }
@@ -13464,12 +13472,17 @@ pub(crate) mod tests {
             self.assert_ends_well();
         }
 
-        /// D got in, took a world for what it held back, and everyone left is in step at the end, with nobody ever out of
-        /// sync.
+        /// [`Self::assert_ends_in_step`], and D took a world for what it held back.
         fn assert_ends_well(&self) {
+            assert!(self.took.is_some(), "D in {:?}, took no world", self.joined);
+            self.assert_ends_in_step();
+        }
+
+        /// D got in, and everyone left is in step at the end, with nobody ever out of sync.
+        fn assert_ends_in_step(&self) {
             let hz = u64::from(RATE.hz());
             assert_eq!(self.d.join_failed(), None, "D's join failed");
-            assert!(self.joined.is_some() && self.took.is_some(), "D in {:?}, took {:?}", self.joined, self.took);
+            assert!(self.joined.is_some(), "D never got in");
             assert!(self.in_step.is_some_and(|f| f + 10 * hz <= self.end), "in step only since {:?}", self.in_step);
             let left = self.founders.iter().flatten().filter(|sim| sim.removed().is_none());
             for sim in left.chain([&self.d]) {
@@ -13565,35 +13578,35 @@ pub(crate) mod tests {
         assert!(here.ends_with(" is here now.") && *then > took, "{here} at {then}, took at {took}");
     }
 
-    /// (The design's row 14) B, an admin, kicked C while it was away. D hears of the kick from A's report before it has the
-    /// entry: it signs nothing over it, asks C for no world, takes A's merged one, and ends without C. Nobody's world is
-    /// ever out of step with D's. Red with a reported kick left unheard: D signs states that count C as a member.
+    /// (The design's row 14) B, an admin, kicked C while it was away. A kick holds back every world from after it (1c-1), so D
+    /// gets in only once A has merged B's minute, into a world without C. C had played on until it heard of the kick: D
+    /// asks for none of that and downloads no history. It ends without C, in step with A and B. Red with the players of D's
+    /// welcome kept past its first world: D downloads the history for what C did after the kick.
     #[test]
     #[cfg_attr(debug_assertions, ignore = "release only: four ball pits on scripted time (run with --release)")]
-    fn a_joiner_signs_nothing_over_a_kick_it_only_knows_from_a_report() {
+    fn a_joiner_fetches_nothing_of_a_player_kicked_in_the_work_being_merged() {
         let kick = |[_, c, _, _]: [MemberKey; 4]| {
             pe_seams::Remove { key: c, reason: pe_seams::RemoveReason::Admin }.encode().to_vec()
         };
         let hz = u64::from(RATE.hz());
         let run = held_join(65, 66, 140, Some(kick), |_, _, _, _| {});
-        run.assert_taken();
-        let c = run.founders[1].as_ref().and_then(|sim| sim.local_member());
-        let present = run.d.agree.present();
-        assert!(c.is_none_or(|c| !present.contains(&c)), "D still counts C present");
-        // What D signed before it took A's world lies below the kick, or not at all.
-        let took = run.took.expect("a world taken");
-        let over = |p: &&pe_seams::SigPoint| p.frame.0 >= 30 * hz && p.frame.0 + 2 * hz < took;
-        let signed_over: Vec<Frame> = run.d.signed_points().iter().filter(over).map(|p| p.frame).collect();
-        assert!(signed_over.is_empty(), "D signed over the kick: {signed_over:?}");
+        assert_eq!(run.d.stats().history_fetches, 0, "D downloaded the history");
+        run.assert_ends_in_step();
+        let founder = |i: usize| run.founders[i].as_ref().expect("still running");
+        assert!(founder(1).removed().is_some(), "C heard nothing of the kick");
+        let c = founder(1).local_member();
+        assert!(c.is_none_or(|c| !run.d.agree.present().contains(&c)), "D still counts C present");
+        let (joined, merged) = (run.joined.unwrap_or(0), run.merging[0]);
+        assert!(joined > merged && joined < merged + 5 * hz, "D in at {joined}, A's merge over at {merged}");
     }
 
     /// (The design's row 6) C is cut off from everyone for 3 s as D joins. What it did meanwhile comes in just below the start
-    /// of D's world, and nobody reports a merge of it: D fetches it at once, as any late action, and goes on waiting for the
-    /// merge of B's minute all the same. It takes that world and everyone ends in step. Red with every late action waited for
-    /// as a long absence is: D goes without C's work for minutes.
+    /// of D's world. B, back from its minute, is merging C's chain too and says so, so D waits for that world as it does for the
+    /// one with B's minute, and gets both in one piece: one world, no history, in step a few seconds after the merge. (A late
+    /// action on a chain nobody is merging is fetched at once: pe-diverge's `a_chain_nobody_reports_is_fetched`.)
     #[test]
     #[cfg_attr(debug_assertions, ignore = "release only: four ball pits on scripted time (run with --release)")]
-    fn a_joiner_that_waits_fetches_another_member_s_late_action_at_once() {
+    fn a_joiner_that_waits_gets_another_member_s_late_action_with_the_merged_world() {
         let hz = u64::from(RATE.hz());
         let run = held_join(66, 66, 150, None, |f, hub, _, [a, c, b, d]| {
             if f == 65 * hz + hz / 2 {
@@ -13604,11 +13617,12 @@ pub(crate) mod tests {
                 }
             }
         });
-        run.assert_ends_well();
-        assert!(run.d.stats().history_fetches >= 1, "nothing of C's came below D's start: the row tests nothing");
-        assert!(run.d.stats().merge_takes >= 1, "D took no merged world");
+        run.assert_taken();
+        let late = run.d.replica.rerun_status().horizon_violations;
+        assert!(late >= 2, "nothing of C's came below D's start: the row tests nothing ({late})");
+        assert_eq!(run.d.stats().merge_takes, 1, "one world");
         let merged = run.merging[0].max(run.merging[1]);
-        assert!(run.in_step.is_some_and(|f| f <= merged + 30 * hz), "in step {:?}, merged {merged}", run.in_step);
+        assert!(run.in_step.is_some_and(|f| f <= merged + 10 * hz), "in step {:?}, merged {merged}", run.in_step);
     }
 
     /// (The design's row 9) Two players were away, B for a minute and E for 80 s. D joins while A and C merge B's minute, and
@@ -14117,7 +14131,7 @@ pub(crate) mod tests {
                 if took.is_none() && f >= 12 * hz && f < 20 * hz && f.is_multiple_of(hz) {
                     take_a_world(sim, a, f, now);
                 }
-                if f == 22 * hz {
+                if f + 1 == 22 * hz {
                     fetches = sim.stats.history_fetches;
                 }
                 if fails && !failed && f > 22 * hz && sim.image_join.is_some() && sim.stats.history_fetches > fetches {

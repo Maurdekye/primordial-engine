@@ -840,8 +840,9 @@ pub trait Agreement: EntrySource + Send {
         false
     }
 
-    /// (S3 v1.33; M3 A8, 1c-4) The settled frame with the held chains ([`Self::hold_fetch`]) left out: how far this member
-    /// has everything but them. Only an upper bound to ask a world at; nothing is signed or final by it.
+    /// (S3 v1.33; M3 A8, 1c-4) The settled frame with the held chains ([`Self::hold_fetch`]) left out, and the members
+    /// nothing has come from for a while: how far this member has everything but them. Only an upper bound to ask a world
+    /// at; nothing is signed or final by it.
     fn horizon_but_held(&self) -> Option<Frame> {
         self.horizon()
     }

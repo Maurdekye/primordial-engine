@@ -638,7 +638,7 @@ the offer and the pull; pe-replica holds the donor's state and imports the joine
   image then says what it leaves out, and whoever takes it notes that as lacked and gets it by its history fetch.
   Without this, nobody could join, jump to or take a world from a donor for as long as a long absence's re-run takes.
   **A joiner that asks late:** these keyframes go back no further than the donor's floor, 60 frames, and a joiner asks at
-  most 1 s past its `Admit`. So one that has the donor's merge report (4.5d) asks it up to 1 s before the present instead
+  most 1 s past its `Admit`. So one that has the donor's merge report (4.5d) asks it for its newest state instead
   (`Joiner::set_merging`) [@design-reviewer].
   For a shorter one the asker waits, as before: the wait costs less than the fetch. Whoever took such an image serves
   none above what it lacks until it has it. A joiner that took one waits for the merged world (4.5d). Without that it would fetch everything
@@ -712,7 +712,9 @@ member's world, instead of fetching the history of everyone since and running it
   - *A fetch for another member's action* that moves the base below the held action ends the hold: the joiner then has the old
     state, and asks for the chain as anyone does.
 - **The take.** Members that say `Done` are asked, those with every held chain first, in one round each 10 s. The bound is the settled frame with the
-  held chains left out, less 1 s for the joiner's own last actions to reach the donor. A member that says `Done { at }`
+  held chains left out, and members silent for 3 s with them, less 1 s for the joiner's own last actions to reach the donor, taken down to the cut
+  grid. (An ask keeps its bounds, and a donor answers "not yet" while no grid frame lies between them: with a bound off the grid the joiner
+  asked for a span of a few frames for 30 s a donor.) A member that says `Done { at }`
   is asked once the bound has reached `at`, and for a world from there up: its older states are the line its re-run replaced. The image's signed heads decide,
   never the report: it needs at least one held chain to its end, and everything else the joiner holds below its frame. The
   end is the last action number known; once nothing has come in for 30 s at any reporter, the most any of them has. A

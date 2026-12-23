@@ -119,6 +119,34 @@ fn an_idle_member_whose_head_only_the_base_names_does_not_hold_h() {
     assert!(h >= Some(Frame(1_000)), "h stands at {h:?}");
 }
 
+/// While chains are held back, a member nothing has come from for more than 3 s doesn't limit the frame a merged world is asked
+/// at, though h itself waits for them; heard again, they do, and what they bring from below the base is told of. Red with every
+/// member counted: a second player still away keeps this one from the world that has the first one's work.
+#[test]
+fn a_silent_member_does_not_limit_the_bound_while_chains_are_held() {
+    let (keys, mut node) = joiner(9604);
+    let clock = Clock(60);
+    let mut x = EntryBuilder::new(&keys, 1);
+    let one = x.next(Class::Input, Frame(260), Bytes::from_static(b"x"));
+    Agreement::hold_fetch(&mut node, [ChainId(Hash([7; 32]))].into());
+    Agreement::stepped(&mut node, Frame(1_000));
+    give(&mut node, keys.key(1), &[one], 17_000);
+    let _ = Agreement::tick(&mut node, HostTime(19_900 * MS), &clock);
+    assert_eq!(Agreement::horizon_but_held(&node), Some(Frame(260)), "heard 2.9 s ago");
+    let _ = Agreement::tick(&mut node, HostTime(20_100 * MS), &clock);
+    let alone = Agreement::horizon_but_held(&node);
+    assert!(alone > Some(Frame(900)), "silent for 3.1 s: {alone:?}");
+    assert_eq!(EntrySource::horizon(&node), Some(Frame(260)), "h waits for them");
+    let again = x.next(Class::Input, Frame(400), Bytes::from_static(b"x"));
+    give(&mut node, keys.key(1), &[again], 20_200);
+    assert_eq!(Agreement::horizon_but_held(&node), Some(Frame(400)), "heard again");
+    let old = EntryBuilder::restarted(&keys, 1, 1).next(Class::Input, Frame(150), Bytes::from_static(b"y"));
+    give(&mut node, keys.key(1), &[old], 20_300);
+    let _ = Agreement::tick(&mut node, HostTime(20_320 * MS), &clock);
+    let told = |e: &AgreeEvent| matches!(e, AgreeEvent::BelowBase { at: Frame(150), .. });
+    assert!(node.events().iter().any(told), "what they did while silent is told of");
+}
+
 /// What a world lacks of each chain, by its heads: past the head, over a hole too, and only from below the frame asked. A
 /// chain it has to its end, or whose next action comes later than that, isn't named.
 #[test]

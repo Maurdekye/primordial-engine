@@ -259,7 +259,7 @@ impl Joiner {
     /// on a cut grid of `cut_every` frames: each donor is asked at or below the later of its next stamp less
     /// [`BASE_BACK`] and the first grid frame [`ABOVE_ADMIT`] past the `Admit`, so the image holds this machine's
     /// membership and hands, and no hole in the inviter's chain lies below them. One of `merging`
-    /// ([`Joiner::set_merging`]) is asked up to [`ABOVE_ADMIT`] before the present.
+    /// ([`Joiner::set_merging`]) is asked for its newest state.
     pub fn start_above(
         line: LineId,
         rate_hz: u64,
@@ -383,8 +383,8 @@ impl Joiner {
                 let up = up.checked_next_multiple_of(grid).unwrap_or(u64::MAX / grid * grid);
                 // (M3 A8, 1c-4) A member that is merging an absent player's work serves its live world, of which it keeps
                 // few states back: one asked a few seconds after the `Admit` has none left in that second.
-                let late = present.0.saturating_sub(self.frames(ABOVE_ADMIT));
-                Frame(bound.max(up).max(if self.merging.contains(&donor) { late } else { 0 }))
+                // It keeps no more than its on-loop window, up to a second, so it is asked for its newest.
+                Frame(bound.max(up).max(if self.merging.contains(&donor) { present.0 } else { 0 }))
             }
             None => Frame(bound),
         }
