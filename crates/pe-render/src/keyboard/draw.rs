@@ -1,10 +1,10 @@
 //! The keyboard's look: the menu's gold lines and letters on nothing (the user: no background, geometric).
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use glam::DVec3;
 
-use super::layout::{HEIGHT, Key, Language, STRIP, TEXT, WIDTH, capital};
+use super::layout::{HEIGHT, Key, Language, STRIP, TEXT, WIDTH, capital, place};
 use super::{CELL, HANDLE, Keyboard, Part, Shift, Shown};
 use crate::labels::text_width;
 use crate::menu::{CHALK, Canvas, GAP_PX, GOLD, INK};
@@ -23,10 +23,72 @@ const NAME_PX: f32 = 30.0;
 /// The images made so far, each kept while it may show again.
 #[derive(Default)]
 pub(super) struct Art {
-    boards: Vec<((Language, bool, bool), Arc<OverlayImage>)>,
+    /// The board last shown, which stays while the next one is made.
+    board: Option<Arc<OverlayImage>>,
     faces: Vec<((String, [u32; 2], bool), Arc<OverlayImage>)>,
     line: Option<(Shown, Arc<OverlayImage>)>,
     offers: Option<((Vec<char>, Option<usize>), Arc<OverlayImage>)>,
+}
+
+/// A board: its language, whether it shows the symbols, and whether the letters are capitals.
+type Look = (Language, bool, bool);
+
+/// The boards made so far. One takes 37 to 48 ms (release, 2026-12-23), several headset frames, so a thread of their own
+/// makes them: a language's three together, before they are asked for ([`prepare`]).
+struct Boards {
+    ready: Vec<(Look, Arc<OverlayImage>)>,
+    making: Vec<Language>,
+}
+
+static BOARDS: Mutex<Boards> = Mutex::new(Boards { ready: Vec::new(), making: Vec::new() });
+
+/// Two languages' boards are kept, about 5 MB each.
+const MOST_BOARDS: usize = 6;
+
+fn boards() -> MutexGuard<'static, Boards> {
+    BOARDS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn looks(language: Language) -> [Look; 3] {
+    [(language, false, false), (language, false, true), (language, true, false)]
+}
+
+impl Boards {
+    fn get(&self, look: Look) -> Option<Arc<OverlayImage>> {
+        self.ready.iter().find(|(l, _)| *l == look).map(|(_, i)| i.clone())
+    }
+}
+
+/// Makes `language`'s boards on a thread of their own, unless they are there or being made. The menu asks when it opens
+/// in VR, so they are ready when a text field is pressed.
+pub fn prepare(language: Language) {
+    let mut b = boards();
+    if b.making.contains(&language) || looks(language).iter().all(|l| b.get(*l).is_some()) {
+        return;
+    }
+    b.making.push(language);
+    drop(b);
+    if std::thread::Builder::new().name("pe-keyboard".into()).spawn(move || make_ready(language)).is_err() {
+        make_ready(language);
+    }
+}
+
+/// Makes `language`'s boards that aren't there yet, on this thread.
+pub fn make_ready(language: Language) {
+    for look in looks(language) {
+        if boards().get(look).is_some() {
+            continue;
+        }
+        let image = Arc::new(board(look));
+        let mut b = boards();
+        if b.ready.len() >= MOST_BOARDS
+            && let Some(old) = b.ready.iter().position(|(l, _)| l.0 != language)
+        {
+            b.ready.remove(old);
+        }
+        b.ready.push((look, image));
+    }
+    boards().making.retain(|l| *l != language);
 }
 
 fn px(m: f64) -> f32 {
@@ -85,7 +147,7 @@ fn corners(c: &mut Canvas, r: [f32; 4], a: f32) {
     }
 }
 
-fn board(k: &Keyboard, up: bool) -> OverlayImage {
+fn board((language, symbols, up): Look) -> OverlayImage {
     let half = [WIDTH / 2.0 + ROUND[0], HEIGHT / 2.0 + ROUND[1]];
     let mut c = Canvas::new([(2.0 * half[0] * PX) as u32, (2.0 * half[1] * PX) as u32]);
     c.outlined_text = true;
@@ -116,7 +178,7 @@ fn board(k: &Keyboard, up: bool) -> OverlayImage {
             c.fill_disc(at(sx * w, sy * h), 6.0, CHALK, 1.0);
         }
     }
-    for p in &k.keys {
+    for p in &place(language, symbols) {
         let [l, b, r, t] = p.rect;
         let ([x0, y0], [x1, y1]) = (at(l, t), at(r, b));
         if p.key == Key::Text {
@@ -127,7 +189,7 @@ fn board(k: &Keyboard, up: bool) -> OverlayImage {
             let y = (y0 + y1) / 2.0 + 14.0;
             c.stroke(&[[x0 + 34.0, y], [x1 - 34.0, y]], false, 3.0, GOLD, 0.9);
         }
-        let label = label(p.key, k.symbols, up, k.language);
+        let label = label(p.key, symbols, up, language);
         c.text_centred([x0 as u32, y0 as u32, x1 as u32, y1 as u32], &label, size_of(&label), CHALK);
     }
     c.image()
@@ -167,7 +229,7 @@ fn offers(set: &[char], chosen: Option<usize>) -> OverlayImage {
         let x = i as u32 * cell;
         let on = chosen == Some(i);
         // The one place with something behind it: the keys above show through otherwise.
-        c.fill([x, 0, x + cell, cell], if on { GOLD } else { INK }, 0.92);
+        c.fill([x, 0, x + cell, cell], if on { GOLD } else { INK }, 1.0);
         c.outline([x as f32 + 1.5, 1.5, (x + cell) as f32 - 1.5, cell as f32 - 1.5], 2.4, GOLD, 1.0);
         c.outlined_text = !on;
         c.text_centred([x, 0, x + cell, cell], &ch.to_string(), LETTER_PX, if on { INK } else { CHALK });
@@ -214,8 +276,16 @@ impl Keyboard {
         from + near.unwrap_or(0)
     }
 
-    /// What to draw now, back to front.
+    /// What to draw now, back to front: nothing until its first board is made.
     pub fn overlays(&mut self) -> Vec<Overlay> {
+        let up = self.shift != Shift::Off;
+        // The symbols have no capitals.
+        let made = boards().get((self.language, self.symbols, up && !self.symbols));
+        if made.is_none() {
+            prepare(self.language);
+        }
+        let Some(board) = made.or_else(|| self.art.board.clone()) else { return Vec::new() };
+        self.art.board = Some(board.clone());
         let mut out = Vec::new();
         let mut art = std::mem::take(&mut self.art);
         let (pose, scale) = (self.pose, self.scale);
@@ -224,9 +294,7 @@ impl Keyboard {
             let pose = pose.moved(pose.rot * DVec3::new(at[0], at[1], lift) * scale);
             out.push(Overlay { image, pose, size, radius: None });
         };
-        let up = self.shift != Shift::Off;
-        let key = (self.language, self.symbols, up);
-        push(kept(&mut art.boards, key, 4, || board(self, up)), [0.0; 2], 0.0);
+        push(board, [0.0; 2], 0.0);
         if art.line.as_ref().is_none_or(|(s, _)| *s != self.shown) {
             art.line = Some((self.shown.clone(), Arc::new(line(&self.shown))));
         }

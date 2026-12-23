@@ -33,7 +33,10 @@ fn main() {
         k.step(HostTime(0), &[hand]);
     }
     let (w, h, px) = (1600usize, 800usize, 2100.0);
-    // How long the drawing thread takes for the images made at opening, and for them again (kept).
+    let t = std::time::Instant::now();
+    pe_render::keyboard::make_ready(language);
+    println!("three boards, made ahead: {:.2} ms", t.elapsed().as_secs_f64() * 1e3);
+    // How long the drawing thread takes for the small images made at opening, and for all of them again (kept).
     for what in ["first", "again"] {
         let t = std::time::Instant::now();
         k.overlays();

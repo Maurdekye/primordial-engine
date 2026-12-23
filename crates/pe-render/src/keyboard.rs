@@ -6,15 +6,15 @@
 //!   keyboard does, so a text field takes either. A letter is typed at the press; holding it offers its accents above
 //!   the key, and letting go over one puts it in the letter's place. Backspace and the caret keys repeat while held.
 //! - **Moving:** a handle held by a ray carries the board with the ray, always level, and it stays where it is let go.
-//! - **Drawing:** the board's lines and letters are one image for each set of letters; what a ray points at and the text are small
-//!   ones over it. Nothing is drawn again while nothing changes.
+//! - **Drawing:** the board's lines and letters are one image for each set of letters, made ahead on a thread of its own
+//!   ([`prepare`]); what a ray points at and the text are small ones over it. Nothing is drawn again while nothing changes.
 //!
 //! It knows no field and no menu: pe-app's menu says what text it shows ([`Keyboard::show`]) and takes its keys.
 
 mod draw;
 pub mod layout;
 
-pub use draw::outline_overlay;
+pub use draw::{make_ready, outline_overlay, prepare};
 
 use glam::{DMat3, DQuat, DVec3};
 use pe_seams::{HostTime, Pos};
@@ -642,6 +642,7 @@ mod tests {
     #[test]
     fn the_images_are_kept() {
         let mut k = board();
+        make_ready(Language::English);
         let still = k.overlays();
         assert_eq!(still.len(), 2, "the board and its text");
         assert!(k.overlays().iter().zip(&still).all(|(a, b)| std::sync::Arc::ptr_eq(&a.image, &b.image)));
@@ -649,5 +650,29 @@ mod tests {
         let over = k.overlays();
         assert_eq!(over.len(), 3);
         assert!(std::sync::Arc::ptr_eq(&over[0].image, &still[0].image));
+    }
+
+    /// The drawing thread never makes a board: it shows nothing until the first is there, then has the capitals and the
+    /// symbols at once, and while another language's are made it goes on showing the last one.
+    #[test]
+    fn the_boards_are_made_on_another_thread() {
+        let mut k = Keyboard::new(board().pose, 1.0, Language::Greek);
+        assert!(k.overlays().is_empty(), "nothing to show yet");
+        let made = |k: &mut Keyboard| {
+            for _ in 0..3_000 {
+                if let Some(o) = k.overlays().first() {
+                    return o.image.clone();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("no board after 30 s");
+        };
+        let small = made(&mut k);
+        make_ready(Language::Greek);
+        tap(&mut k, 0, Key::Shift, 0);
+        assert!(!std::sync::Arc::ptr_eq(&made(&mut k), &small), "the capitals, at once");
+        k.language = Language::French;
+        k.relay();
+        assert!(!k.overlays().is_empty(), "the last one stays");
     }
 }

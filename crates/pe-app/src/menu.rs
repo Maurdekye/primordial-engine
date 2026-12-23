@@ -1523,6 +1523,14 @@ impl Menu {
         self.open && input.draw_rays && !input.keyboard && self.sessions_shown() && self.sessions_page.focused()
     }
 
+    /// The language the in-game keyboard opens in: the last one used.
+    fn board_language(&self) -> Language {
+        match self.host.settings().and_then(|s| s.get(LANGUAGE)) {
+            Some(crate::settings::SettingValue::Text(t)) => Language::from_code(&t).unwrap_or_default(),
+            _ => Language::default(),
+        }
+    }
+
     /// The in-game keyboard for this frame, where it stands now, while a text field is being typed in VR.
     fn open_board(&mut self, input: &UiInput, parent: WorldPose) -> Option<Keyboard> {
         if !self.typing_in_vr(input) {
@@ -1530,14 +1538,7 @@ impl Menu {
             return None;
         }
         let scale = input.scale;
-        let mut k = self.board.take().unwrap_or_else(|| {
-            let kept = self.host.settings().and_then(|s| s.get(LANGUAGE));
-            let language = match kept {
-                Some(crate::settings::SettingValue::Text(t)) => Language::from_code(&t).unwrap_or_default(),
-                _ => Language::default(),
-            };
-            Keyboard::new(input.head, scale, language)
-        });
+        let mut k = self.board.take().unwrap_or_else(|| Keyboard::new(input.head, scale, self.board_language()));
         k.scale = scale;
         k.pose = match (self.board_at, self.board_rel, &self.dash) {
             (Some((at, rot)), _, _) => parent.moved(parent.rot * at * scale).with_rot(parent.rot * rot),
@@ -1675,6 +1676,9 @@ impl Ui for Menu {
                 d.set_page(page);
             } else {
                 self.dash = Some(Gnomon::new(dial, page, place(), scale, arrangement));
+                if input.draw_rays && !input.keyboard {
+                    pe_render::keyboard::prepare(self.board_language());
+                }
             }
             if place_now {
                 self.attach(parent, scale);
