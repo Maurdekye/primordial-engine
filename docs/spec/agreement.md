@@ -1539,6 +1539,12 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     member holding the horizon whether or not it is proven (pe-agree's `horizon_holder`): "Changes aren't settling:
     waiting on Player X." It tells no one to kick (M3 A8): a kick throws away what the member did while
     away [V, read settling.rs].
+    **Nobody is judged before the membership is known.** A joining player's node knows only the session's first members
+    until its world is in, and after a re-base the entries that let somebody in again may still have to link. Until
+    then a player who left and came back looks like a member since the base, and an entry of its first game contradicts
+    what it announces now. So a node that waits for its base or relinks raises no `BrokenPromise`, neither from an entry
+    nor from another member's proof. The entries are taken in, and the author's next announcement is checked against
+    them (rows in pe-agree `promise_wait.rs`).
   - **An absence's backlog has a rate of its own** (M3 A8, 1d; local, no consensus). Entries stamped below an outage
     mark (the receiver's own measure of a link's silence) are checked at 16 times one author's rate budget
     (`BACKLOG_FACTOR`), not 2 times, and a range that starts below the asker's mark is served at that rate too: about

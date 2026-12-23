@@ -3840,7 +3840,7 @@ impl Node {
     /// is folded in or out, and raises `Joined` / `Left` / `Kicked` (or the kick undone) for each change. (M3 A8, 1i) A
     /// key present before and after whose membership opened anew is a change too (`Returned`).
     fn refresh_present(&mut self) {
-        if self.awaiting || self.relinking.is_some() {
+        if self.membership_unknown() {
             return;
         }
         let now: Vec<MemberKey> = self.fold.table_at(Frame(u64::MAX)).into_keys().collect();
@@ -4584,6 +4584,14 @@ impl Node {
     /// base (genesis, or this node's re-base). An `Admit` of a key already a member (a role change) opens nothing.
     fn opened_at(&self, k: &MemberKey) -> Frame {
         self.fold.opening(k).map_or(self.fold.base(), |o| o.at.0).max(self.cfg.genesis.at.frame)
+    }
+
+    /// Whether this member doesn't know yet since when each of the others is a member: it joins and has no world, or it went to
+    /// another base and the entries its present set came from haven't linked again. Until then a player who left and was
+    /// let in again looks like a member since the base, and what it did before it left would contradict what it announces
+    /// now: an honest player was taken for a cheater and removed for good.
+    fn membership_unknown(&self) -> bool {
+        self.awaiting || self.relinking.is_some()
     }
 
     /// (M3 A8, 1i) Whether an announcement `author` made under the return stamped `back` (0: under none) is of the game
@@ -5346,8 +5354,11 @@ impl Node {
     /// current admission. Raises [`AgreeEvent::BrokenPromise`] once per author and admission, and again for an entry
     /// of it stamped lower than any reported (a relayed proof may name a higher entry than one that arrives later, and
     /// the record keeps the lowest frame the breach reaches).
+    ///
+    /// Nobody is judged before the membership is known ([`Node::membership_unknown`]). What was taken in meanwhile is held, and
+    /// the author's next announcement is checked against it.
     fn check_promise(&mut self, author: MemberKey, only: Option<&SignedEntry>) {
-        if author == self.me {
+        if author == self.me || self.membership_unknown() {
             return;
         }
         // Breakers are rare, so reading the admission for each of their entries is cheap.
@@ -5442,6 +5453,11 @@ impl Node {
             return Ok(());
         }
         if !self.same_membership(&author, heads.back) {
+            return Ok(());
+        }
+        // Not judged here yet: the entry is taken in, and the author's next announcement is checked against it.
+        if self.membership_unknown() {
+            let _ = self.hold(e, from, at);
             return Ok(());
         }
         let opened = self.opened_at(&author);
