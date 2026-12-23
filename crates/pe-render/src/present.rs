@@ -30,7 +30,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use arc_swap::ArcSwapOption;
-use pe_seams::{AgreeEvent, FrameView, HostTime, MoveInput, RigTransform};
+use pe_seams::{AgreeEvent, FrameView, HostTime, MoveInput, RigTransform, StepRecord};
 
 use crate::LocalPresentation;
 use crate::camera::Camera;
@@ -49,6 +49,9 @@ use crate::scene::{Environment, FrameStats, Scene};
 pub const SLOT_SPAN: Duration = Duration::from_millis(250);
 /// A cap on the count as well, for a replica that re-publishes one frame many times.
 const SLOT_MAX: usize = 512;
+/// How much simulated time the records of views that went unread are kept: as long as a notice shows, so one that comes
+/// late tells of something the player may still wonder about.
+const MISSED_SPAN: Duration = Duration::from_secs(5);
 
 /// Where the simulation publishes frame views for the render thread.
 #[derive(Default)]
@@ -62,6 +65,10 @@ struct SlotQueue {
     views: VecDeque<Arc<FrameView>>,
     /// The number the next publication gets; the queue's views are the ones just before it.
     next: u64,
+    /// The `changes` of the views that went unread since the last take, each with its view's number and time.
+    missed: VecDeque<(u64, HostTime, Vec<StepRecord>)>,
+    /// None of them is missing from the view with this number on.
+    missed_from: u64,
     /// The world publications go to now, from 0, and its start ([`FrameSlot::begin_world`]).
     world: u64,
     start: Option<WorldStart>,
@@ -82,6 +89,10 @@ pub struct Batch {
     /// The number of `views[0]`. Each publication gets the next number, from 0.
     pub first: u64,
     pub views: Vec<Arc<FrameView>>,
+    /// The `changes` of the views before `first` that nobody took, oldest first: all of them from the view with the
+    /// number `missed_from` on.
+    pub missed: Vec<StepRecord>,
+    pub missed_from: u64,
     /// The world the slot publishes to now, which every view here belongs to, and its start (`None` for world 0
     /// unless [`FrameSlot::begin_world`] gave one).
     pub world: u64,
@@ -101,7 +112,7 @@ impl FrameSlot {
     }
 
     /// Publish a view (the simulation thread). The view is never changed afterwards. Views older than [`SLOT_SPAN`]
-    /// behind it, by simulated time, go unread.
+    /// behind it, by simulated time, go unread; what they say of entries stays for [`MISSED_SPAN`].
     pub fn publish(&self, view: Arc<FrameView>) {
         let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         // Under the queue's lock, so `newest_current` never pairs this view with the world before it.
@@ -112,7 +123,15 @@ impl FrameSlot {
         q.next += 1;
         let span = SLOT_SPAN.as_nanos() as i64;
         while q.views.len() > SLOT_MAX || q.views.front().is_some_and(|v| newest.0 - v.sim_time.0 > span) {
-            q.views.pop_front();
+            let Some(lost) = q.views.pop_front() else { break };
+            if !lost.changes.is_empty() {
+                let number = q.next - q.views.len() as u64 - 1;
+                q.missed.push_back((number, lost.sim_time, lost.changes.clone()));
+            }
+        }
+        let span = MISSED_SPAN.as_nanos() as i64;
+        while let Some((number, ..)) = q.missed.pop_front_if(|(_, t, _)| newest.0 - t.0 > span) {
+            q.missed_from = number + 1;
         }
     }
 
@@ -122,7 +141,10 @@ impl FrameSlot {
     pub fn take(&self) -> Batch {
         let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         let views: Vec<Arc<FrameView>> = q.views.drain(..).collect();
-        Batch { first: q.next - views.len() as u64, views, world: q.world, start: q.start }
+        let missed = q.missed.drain(..).flat_map(|(.., records)| records).collect();
+        let (missed_from, next) = (q.missed_from, q.next);
+        q.missed_from = next;
+        Batch { first: next - views.len() as u64, views, missed, missed_from, world: q.world, start: q.start }
     }
 
     /// Starts the next world (pe-app, between sessions, once the last session's simulation thread has ended, so no
@@ -133,6 +155,8 @@ impl FrameSlot {
     pub fn begin_world(&self, start: WorldStart) -> u64 {
         let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         q.views.clear();
+        q.missed.clear();
+        q.missed_from = q.next;
         q.world += 1;
         q.start = Some(start);
         q.world
@@ -541,8 +565,8 @@ impl Presenter {
     /// view.
     ///
     /// A batch that doesn't start where the last one ended is a gap (render.md 3): the display layer blends every
-    /// object from where it was drawn, the effect gate stops what it can no longer know is still on, and the notices
-    /// drop what they held pending.
+    /// object from where it was drawn, and the effect gate stops what it can no longer know is still on. The notices read
+    /// the lost views' records, and drop what they held pending if some of those are gone.
     pub fn frame_batch(
         &mut self,
         batch: &Batch,
@@ -552,6 +576,12 @@ impl Presenter {
         self.enter_world(batch);
         let held = self.held(batch);
         let gap = !batch.views.is_empty() && self.next.is_some_and(|n| n != batch.first);
+        if let (true, Some(n)) = (gap, &mut self.notices) {
+            if self.next.is_some_and(|next| batch.missed_from > next) {
+                n.gap();
+            }
+            n.missed(&batch.missed, local.display_time);
+        }
         if !batch.views.is_empty() {
             self.next = Some(batch.end());
         }
@@ -595,9 +625,6 @@ impl Presenter {
             self.gaps += 1;
             self.display.gap();
             effects.extend(self.effects.gap(newest));
-            if let Some(n) = &mut self.notices {
-                n.gap();
-            }
         }
         // The batch's earlier views arrive first; `frame` takes the newest.
         for v in new.iter().take(new.len().saturating_sub(1)) {
@@ -768,7 +795,7 @@ mod tests {
         let fog = Arc::new(crate::fog::Fog::default());
         p.set_reveal(Some(4.0));
         p.set_fog(fog.clone());
-        let batch = |world, views: Vec<Arc<FrameView>>| Batch { views, first: 0, world, start: None };
+        let batch = |world, views: Vec<Arc<FrameView>>| Batch { views, world, ..Default::default() };
         let mut ms = 0;
         let mut draw = |p: &mut Presenter, b: &Batch| {
             ms += 11;
@@ -1035,7 +1062,7 @@ mod tests {
     }
 
     /// Notices and the gap: every view of a batch feeds the notices, so a refusal in a view the newest replaced is
-    /// told; a batch after a hole is a gap, and what was pending goes untold.
+    /// told; so is one that was pending as the reader stalled past the slot's span, once.
     #[test]
     fn a_batch_feeds_every_view_and_a_hole_is_a_gap() {
         use crate::notices::NoticeSettings;
@@ -1069,8 +1096,7 @@ mod tests {
         assert_eq!(p.gaps(), 0);
         // An empty batch draws the last view again.
         assert!(p.frame_batch(&slot.take(), &local, &[]).is_some());
-        // Refused at view 4, not yet final; then the reader stalls past the slot's span: a gap. The pending refusal
-        // goes untold, since a newer record of it may have been among the lost views.
+        // Refused at view 4, not yet final; then the reader stalls past the slot's span: a gap.
         slot.publish(with(4, Some(3), vec![refused(8, 4)]));
         p.frame_batch(&slot.take(), &local, &[]);
         for f in 5..=40 {
@@ -1078,9 +1104,76 @@ mod tests {
         }
         let f = p.frame_batch(&slot.take(), &local, &[]).expect("a frame");
         assert_eq!(p.gaps(), 1);
-        assert_eq!(p.notices_mut().unwrap().dropped_at_gaps(), 1);
-        assert_eq!(f.notices.len(), 1, "only the first refusal's line: {:?}", f.notices);
-        assert_eq!(p.notices_mut().unwrap().told_total(), 1);
+        let notices = p.notices_mut().unwrap();
+        assert_eq!((notices.dropped_at_gaps(), notices.told_total()), (0, 2));
+        assert_eq!(f.notices.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), ["Out of reach. (×2)"]);
+    }
+
+    /// What the lost views say of the player's entries is told once each, as it was decided last. After a stall longer
+    /// than their records are kept, what was pending before it goes untold, and the later ones are told.
+    #[test]
+    fn the_verdicts_of_lost_views_are_told_once_and_as_last_decided() {
+        use crate::notices::NoticeSettings;
+        use pe_seams::{Class, EntryRef, Hash, MemberKey, Outcome, Reason, VoidReason};
+        let me = MemberKey([1; 32]);
+        let record = |e: u8, f: u64, outcome: Outcome| StepRecord {
+            entry: EntryRef(Hash([e; 32])),
+            author: me,
+            class: Class::Input,
+            frame: Frame(f),
+            outcome,
+            corrected: false,
+        };
+        let refused = |e, f, reason| record(e, f, Outcome::Refused { op: None, reason });
+        let done = Outcome::Applied { created: vec![], overwrote: vec![], notes: vec![], inverse: None };
+        let applied = |e, f| record(e, f, done.clone());
+        let undone = |e, f| record(e, f, Outcome::Dropped { reason: VoidReason::Fork });
+        let slot = FrameSlot::new();
+        let publish = |f: u64, fin: u64, changes: Vec<StepRecord>| {
+            let mut v = (*view(f)).clone();
+            v.final_frame = Some(Frame(fin));
+            v.changes = changes;
+            slot.publish(Arc::new(v));
+        };
+        let mut p = Presenter::new(DisplaySettings::default(), EffectSettings::default(), Environment::default(), 60);
+        p.set_notices(Notices::new(NoticeSettings::default(), me, 60));
+        let mut frame = |ms: i64| -> (Vec<String>, u64, u64) {
+            let local = LocalPresentation { display_time: HostTime::from_millis(ms), hands: [None, None] };
+            let lines = p.frame_batch(&slot.take(), &local, &[]).expect("a frame").notices;
+            let n = p.notices_mut().unwrap();
+            (lines.into_iter().map(|l| l.text).collect(), n.told_total(), n.dropped_at_gaps())
+        };
+        const UNDONE: &str = "An action of yours was undone.";
+        // Before the stall: one refused for good and told, two refused but not final.
+        publish(1, 0, vec![refused(1, 1, Reason::Supports)]);
+        let (reach, limit) = (Reason::OutOfReach, Reason::TooManyClaims { limit: 2 });
+        publish(9, 5, vec![refused(2, 9, limit.clone()), refused(3, 9, reach.clone())]);
+        assert_eq!(frame(100), (vec!["You can't pick up what you're standing on.".to_string()], 1, 0));
+        // In it: the told one is undone; the second applied after all; the third is refused again. A new one is
+        // refused, then undone; another is refused.
+        publish(10, 5, vec![undone(1, 1), applied(2, 9)]);
+        publish(11, 5, vec![refused(3, 9, reach.clone()), refused(4, 11, limit.clone()), refused(5, 11, limit)]);
+        publish(12, 5, vec![undone(4, 11)]);
+        for f in 13..=60 {
+            publish(f, 40, vec![]);
+        }
+        let lines =
+            [format!("{UNDONE} (×2)"), "Out of reach.".to_string(), "You can hold 2 things at once.".to_string()];
+        assert_eq!(frame(200), (lines.to_vec(), 4, 0));
+        publish(61, 60, vec![]);
+        assert_eq!(frame(210), (lines.to_vec(), 4, 0), "nothing twice");
+        // Pending as a stall of 8 s begins, whose first seconds aren't kept: it applied in them.
+        publish(62, 60, vec![refused(6, 62, reach.clone())]);
+        frame(220);
+        publish(63, 60, vec![applied(6, 62)]);
+        for f in 64..=500 {
+            publish(f, f, vec![]);
+        }
+        publish(501, 500, vec![refused(7, 500, reach)]);
+        for f in 502..=560 {
+            publish(f, f, vec![]);
+        }
+        assert_eq!(frame(8_300), (vec!["Out of reach.".to_string()], 5, 1));
     }
 
     /// Another reader took views in between (a handoff between the window and the XR thread): a gap too.
