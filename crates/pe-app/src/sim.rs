@@ -13770,12 +13770,12 @@ pub(crate) mod tests {
                 {
                     read.push((f, line.clone()));
                 }
-                // D's own jobs run on threads of their own.
-                if d_sim.replica.rerun_status().job.is_some() {
-                    pace_while_open();
-                }
             } else if let Some((_, stamp)) = written.lock().expect("the written entries").first().copied() {
                 d_sim = Some(set.joiner(3, a, 0, stamp, now));
+            }
+            // D's jobs and downloads, and the worlds the others put together for it, are on threads of their own.
+            if works(founders.iter().flatten().chain(&d_sim)) {
+                pace_while_open();
             }
             if f.is_multiple_of(hz) && joined.is_some() {
                 let near =
