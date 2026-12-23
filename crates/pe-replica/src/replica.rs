@@ -14351,43 +14351,78 @@ mod f6e_tests {
     /// (@world-chunks) A box that one edit deletes and brings back is the same body to the physics, and its row went with the
     /// delete: scripts find none until the next cut, and then its own again. The same, at every frame, on a machine that
     /// roots each cut and on one that roots none, with a script from the start, with one that starts before that next cut
-    /// and with one after it. Red with nothing noted of what came back: on the second machine the row stays away until the
-    /// box moves, or it is there too early.
+    /// and with one after it. In three scenes, one for each way the rows of the last cut are caught up: from what differs
+    /// between two saved states, from all of one, and from the physics put back there. Red with nothing noted of what came
+    /// back: on the second machine the row stays away until the box moves, or it is there too early; and with any of the
+    /// three ways writing what came back too.
     #[test]
     fn a_box_one_edit_deletes_and_brings_back_has_its_row_from_the_next_cut() {
-        use pe_world::edit::{Op, Target};
-        let id = at_rest(7);
-        for commit in [None, Some(242), Some(248)] {
-            let [every, none] = [true, false].map(|every| {
-                let (mut r, mut s) = boxes_at_rest_in(commit.is_none(), every);
-                let keys = editor();
-                let mut b = EntryBuilder::new(&keys, 0);
-                let again = edit_of(vec![Op::Delete { id: Target::Existing(id) }, Op::Undelete { id }]);
-                let e = b.next(Class::Edit, Frame(241), again);
-                let outcome = r.world.world().clone().apply_edit(Frame(241), &e).0;
-                assert!(matches!(outcome, Outcome::Applied { .. }), "{outcome:?}");
-                s.entries.insert(Frame(241), vec![e]);
-                if let Some(at) = commit {
-                    s.entries.insert(Frame(at), vec![b.next(Class::Edit, Frame(at), a_script(at))]);
-                }
-                let mut seen = Vec::new();
-                for f in 242..=256 {
-                    r.advance(Frame(f), &mut s);
-                    let store = r.world.world().store();
-                    let row = |n| store.get::<pe_world::components::BodyState>(at_rest(n)).copied();
-                    let speeds = |b: pe_world::components::BodyState| (b.linear, b.angular, b.awake, b.sleep_time);
-                    // What nobody reads may be older: from a script's first stage on.
-                    if commit.is_none_or(|at| f >= at + 2) {
-                        seen.push((f, (0..=12).map(|n| row(n).map(speeds)).collect::<Vec<_>>()));
+        use pe_world::edit::{Op, Row, Target};
+        let again = |n| edit_of(vec![Op::Delete { id: Target::Existing(at_rest(n)) }, Op::Undelete { id: at_rest(n) }]);
+        let lift = |n: u32| {
+            let at =
+                Pos::ORIGIN.checked_add(pe_seams::Offset([f64::from(n) * 2.0 - 13.0, 0.5, 0.0])).expect("in range");
+            Op::SetRow { id: Target::Existing(at_rest(n)), row: Row::of(&pe_sim::Transform::at(at)) }
+        };
+        // The frame of the edit, one after a cut; the edits before it; and whether the state the rows are from and the last
+        // cut's are saved by groups. The rows are from the first cut, with all boxes awake and so saved whole, until a box
+        // that came back has them written again.
+        let scenes = [
+            ("nothing moved", 241, vec![], (false, true)),
+            ("it moved and rests again", 481, vec![(241, again(1)), (247, edit_of(vec![lift(7)]))], (true, true)),
+            ("all are falling", 253, vec![(247, edit_of((1..=12).map(lift).collect()))], (false, false)),
+        ];
+        for (scene, edit, before, by_groups) in scenes {
+            for commit in [None, Some(edit + 1), Some(edit + 7)] {
+                let [every, none] = [true, false].map(|every| {
+                    let (mut r, mut s) = boxes_at_rest_in(commit.is_none(), every);
+                    let keys = editor();
+                    let mut b = EntryBuilder::new(&keys, 0);
+                    for (at, ops) in &before {
+                        s.entries.insert(Frame(*at), vec![b.next(Class::Edit, Frame(*at), ops.clone())]);
                     }
+                    r.advance(Frame(edit - 1), &mut s);
+                    if commit.is_some() && !every {
+                        let grouped = |key: &Arc<Keyframe>| matches!(**key, Keyframe::Grouped(_));
+                        let from = RowsFrom::of(&r.world).expect("the rows are noted");
+                        let cut = r.ring.get(Frame(edit - 1)).expect("the last cut's state");
+                        assert_eq!(
+                            (from.exact, (grouped(&from.image), grouped(&cut.image))),
+                            (true, by_groups),
+                            "{scene}"
+                        );
+                    }
+                    let e = b.next(Class::Edit, Frame(edit), again(7));
+                    let outcome = r.world.world().clone().apply_edit(Frame(edit), &e).0;
+                    assert!(matches!(outcome, Outcome::Applied { .. }), "{outcome:?}");
+                    s.entries.insert(Frame(edit), vec![e]);
+                    if let Some(at) = commit {
+                        s.entries.insert(Frame(at), vec![b.next(Class::Edit, Frame(at), a_script(at))]);
+                    }
+                    let mut seen = Vec::new();
+                    for f in edit + 1..=edit + 15 {
+                        r.advance(Frame(f), &mut s);
+                        let store = r.world.world().store();
+                        let row = |n| store.get::<pe_world::components::BodyState>(at_rest(n)).copied();
+                        let speeds = |b: pe_world::components::BodyState| (b.linear, b.angular, b.awake, b.sleep_time);
+                        // What nobody reads may be older: from a script's first stage on.
+                        if commit.is_none_or(|at| f >= at + 2) {
+                            seen.push((f, (0..=12).map(|n| row(n).map(speeds)).collect::<Vec<_>>()));
+                        }
+                    }
+                    assert!(r.world.scripted(), "a script");
+                    assert!(
+                        r.physics.awake_body_count() == 0 || scene == "all are falling",
+                        "{scene}: all still at rest"
+                    );
+                    assert_eq!((r.faults, r.reruns.leaves_wrong), (0, 0), "{scene}, a script's commit at {commit:?}");
+                    seen
+                });
+                for ((f, every), (_, none)) in every.iter().zip(&none) {
+                    assert_eq!(every, none, "{scene}, at {f}, a script's commit at {commit:?}");
+                    let next = edit + 5;
+                    assert_eq!(every[7].is_some(), *f >= next, "{scene}, at {f}, a script's commit at {commit:?}");
                 }
-                assert!(r.world.scripted() && r.physics.awake_body_count() == 0, "a script, and all still at rest");
-                assert_eq!((r.faults, r.reruns.leaves_wrong), (0, 0), "a script's commit at {commit:?}");
-                seen
-            });
-            for ((f, every), (_, none)) in every.iter().zip(&none) {
-                assert_eq!(every, none, "at {f}, a script's commit at {commit:?}");
-                assert_eq!(every[7].is_some(), *f >= 246, "at {f}, a script's commit at {commit:?}");
             }
         }
     }
