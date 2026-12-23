@@ -12415,13 +12415,14 @@ pub(crate) mod tests {
             } else if let Some((_, stamp)) = *written_at.lock().expect("the Admit's time") {
                 // A wrote the Admit: B waits for its base and takes the world from a signed image, as net.rs's joiner
                 // does after `JoinAdmitted` (M2 F5 on the switch).
-                let node = Node::awaiting_base(
+                let mut node = Node::awaiting_base(
                     crate::genesis::world_node(line, members.clone(), genesis.clone()),
                     Box::new(keys.signer(2)),
                     Box::new(keys.clone()),
                     now,
                 )
                 .with_spill(Box::new(spill_log()));
+                node.let_in(stamp);
                 let mut world = pe_world::World::new(0, pe_world::BlobStore::default());
                 world.set_rate(RATE);
                 let mut config = crate::genesis::replica_config(&crate::genesis::settings(), RATE, clock.clone());
@@ -13082,6 +13083,8 @@ pub(crate) mod tests {
             .with_spill(Box::new(spill_log()));
             if back {
                 node.came_back(stamp, inviter);
+            } else {
+                node.let_in(stamp);
             }
             let mut world = pe_world::World::new(0, pe_world::BlobStore::default());
             world.set_rate(RATE);

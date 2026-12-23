@@ -1598,14 +1598,25 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     its next-stamp frame is strictly above the last taken, so a forwarder can delay an announcement but not forge
     (a bad signature faults the forwarder), rewind or replay one; a forwarded copy taken is a life sign of its
     author's (`last_heard`) [V, `a_forwarded_head_announcement_is_taken_only_if_signed_and_moving_forward`,
-    `an_announcement_from_before_the_current_admission_is_not_taken_forwarded`]. **It names the return its game came in
-    by** (`back`: the `Return`'s stamp, or 0; M3 A8, 1i): a returning player's new game is a member by its old game's
-    membership until its return is folded, and its words, which name none of the old game's chains, would be contradicted by
-    the old game's own entries, a proof that splits the player off. So one is taken only if the author's membership opened
-    here by that very return, or it names none and the membership opened otherwise (or names one below this member's
-    base, which its starting table holds). Any other is ignored: no promise, no relay, no life sign. A relayed proof of a
-    broken promise is judged by the same test. An author that lies in it is ignored, as one that sends none is
-    [V: node_tests/returns.rs]. The announced heads count as
+    `an_announcement_from_before_the_current_admission_is_not_taken_forwarded`]. **It names the admission its game came in
+    by** (`back`: the stamp of its `Admit` or `Return`, or 0 for a member since the start): it speaks of that game and of
+    no earlier one of the same player's. A member that doesn't know yet that the player left and came back would hold it
+    against the entries of the earlier game, a proof that splits an honest player off for good. So one counts only if
+    - `back` is where the author's membership opened here;
+    - or no opening is known here, and `back` is 0 or below this member's base, whose starting table holds it;
+    - or `back` is an `Admit` in the fold, an admin's at its place, that opened nothing, above where the membership starts
+      here, and this member holds no entry of the author's stamped between the two on a chain the announcement doesn't
+      name. Two admins can let a player in at once, and its game may go by the later one for good. Where such an entry
+      is held, or comes later, the author's leave is still missing here, and the announcement doesn't count (any more).
+    Any other is ignored: no promise, no relay, no life sign, and the one held before stays, which names the ends of the
+    chains it knew. A relayed proof of a broken promise is judged by the same test, and its entry is taken in either way.
+    Only entries stamped from the later of the membership's start and `back` on can break the promise. The author names
+    what it was told as it joined, whatever base it takes, or 0 if it was told nothing. It never takes over a newer opening
+    from its own fold: that one is another game's of the same player's, and an old game that still runs, cut off, would
+    speak for the new one. Only an `Admit` its own fold holds and finds void gives way to the `Admit` that stands.
+    An author that lies in it is ignored, as one that sends none is. Two limits: a player whom an admin admits once more in
+    play can name that `Admit`, and what it back-dates to before it is no proof then; and a member that holds nothing yet of
+    the author's earlier game can't tell that its leave is missing [V: node_tests/promise_wait.rs, returns.rs]. The announced heads count as
     known seqs for the range refetch: a lost tail is fetched, and a gap the author signed for is never given up, unlike
     one only votes claim. Cuts stop in a stall and an idle author's last stamp would hold the horizon for good; the
     announcements go on. The signed next-stamp frame is kept as sent (the never-back check compares signed values)

@@ -1389,6 +1389,8 @@ impl Endpoint {
         // (M3 A8, 1i) In place of an earlier game of this player's: its own fold judges that return from now on.
         if back {
             node.came_back(admitted, opener);
+        } else {
+            node.let_in(admitted);
         }
         let node = session_node(node, sig_boot());
         self.command(Command::SetMember(true))?;
