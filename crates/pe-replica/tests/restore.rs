@@ -8713,7 +8713,8 @@ impl Pair {
         drive(&mut inline, &mut s2, 40, Some(0), None);
         routed.advance(Frame(100), &mut s);
         inline.advance(Frame(100), &mut s2);
-        routed.seed_resim_costs(Duration::from_millis(5), Duration::from_millis(1));
+        // Fixed: under load a measured re-step can cost more than any swap here, and a lowering then doesn't go ahead.
+        routed.fix_resim_costs(Duration::from_millis(5), Duration::from_millis(1));
         routed.set_inline_budget(Some(Duration::from_millis(1)));
         routed.fix_swap_cost(Duration::ZERO);
         Pair { routed, s, inline, s2, held: taken, present: 100 }
