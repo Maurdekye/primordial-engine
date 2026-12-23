@@ -62,12 +62,12 @@ fn camera(base: Pos, d: [f64; 3], yaw: f64, pitch: f64) -> Camera {
     )
 }
 
-/// A floor, things of three shapes strewn over 80 m, a tower behind the first camera whose shadow falls into its view,
-/// and lamps.
+/// A floor, things of three shapes strewn over 80 m, a tower 17 m behind the first camera, in a region that no part
+/// of its view reaches, and lamps.
 fn world(base: Pos) -> Vec<(ObjectId, KeptObject)> {
     let mut items = vec![
         item(1, at(base, [0.0, -0.5, 0.0]), 0.0, Shape::Box { half_extents: [60.0, 0.5, 60.0] }, [0.5, 0.5, 0.55]),
-        item(2, at(base, [-3.0, 6.0, 5.0]), 0.3, Shape::Box { half_extents: [0.6, 6.0, 0.6] }, [0.7, 0.6, 0.3]),
+        item(2, at(base, [-3.0, 6.0, 17.0]), 0.3, Shape::Box { half_extents: [0.6, 6.0, 0.6] }, [0.7, 0.6, 0.3]),
     ];
     for i in 0..300u32 {
         let (a, f) = (f64::from(i) * 2.399, f64::from(i));
@@ -178,12 +178,12 @@ fn a_kept_tower_behind_the_camera_casts_its_shadow() {
     let Some(mut r) = renderer() else { return };
     let objects = world(Pos::ORIGIN);
     let mut lit = 0;
-    // The light comes from behind the camera, over the tower.
+    // The light comes from behind the camera, low over the tower.
     for (name, tower) in [("with the tower", true), ("without", false)] {
         let some: Vec<_> = objects.iter().filter(|(id, _)| tower || *id != ObjectId::from_u128(2)).cloned().collect();
         let [mut kept, mut listed] = both(&some);
         for s in [&mut kept, &mut listed] {
-            s.environment.key_dir = [0.3, -0.6, -0.8];
+            s.environment.key_dir = [0.1, -0.25, -0.97];
         }
         let cam = camera(Pos::ORIGIN, [0.0, 1.6, 0.0], 0.0, -0.4);
         let (a, b) = (capture(&mut r, &kept, cam), capture(&mut r, &listed, cam));
@@ -294,12 +294,13 @@ fn a_mesh_that_comes_late_and_a_picture_are_drawn() {
     assert_same(&itself.rgba, &capture(&mut r, &listed, cam).rgba, "the mesh");
 }
 
-/// Both of a headset's eyes see the kept world as they see a listed one, one eye turned away from the other's side.
+/// Both of a headset's eyes see the kept world as they see a listed one. They are turned far apart, so each sees
+/// regions that the other doesn't.
 #[test]
 fn both_eyes_see_the_kept_world() {
     let Some(mut r) = renderer() else { return };
     let [kept, listed] = both(&world(Pos::ORIGIN));
-    let eyes = [camera(Pos::ORIGIN, [-0.03, 1.6, 0.0], 0.1, -0.1), camera(Pos::ORIGIN, [0.03, 1.6, 0.0], -0.1, -0.1)];
+    let eyes = [camera(Pos::ORIGIN, [-0.03, 1.6, 0.0], 1.2, -0.1), camera(Pos::ORIGIN, [0.03, 1.6, 0.0], -1.2, -0.1)];
     let mut draw = |s: &Scene| {
         let color = color_target(&r, 2);
         r.render_stereo(s, eyes, &StereoTarget { color: &color, depth: None, extent: SIZE });
