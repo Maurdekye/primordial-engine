@@ -276,7 +276,7 @@ pub fn outline_overlay(pose: WorldPose, scale: f64) -> Overlay {
         c.stroke(&[[3.0, 3.0], [w - 3.0, 3.0], [w - 3.0, h - 3.0], [3.0, h - 3.0]], true, 2.0, GOLD, 0.45);
         Arc::new(c.image())
     });
-    Overlay { image: image.clone(), pose, size: [WIDTH, HEIGHT].map(|m| (m * scale) as f32), radius: None }
+    Overlay { image: image.clone(), pose, size: [WIDTH, HEIGHT].map(|m| (m * scale) as f32), radius: None, blur: 0.0 }
 }
 
 impl Keyboard {
@@ -305,7 +305,7 @@ impl Keyboard {
         let mut push = |image: Arc<OverlayImage>, at: [f64; 2], lift: f64| {
             let size = [image.width, image.height].map(|n| (f64::from(n) / PX * scale) as f32);
             let pose = pose.moved(pose.rot * DVec3::new(at[0], at[1], lift) * scale);
-            out.push(Overlay { image, pose, size, radius: None });
+            out.push(Overlay { image, pose, size, radius: None, blur: 0.0 });
         };
         push(board, [0.0; 2], 0.0);
         if art.line.as_ref().is_none_or(|(s, _)| *s != self.shown) {
