@@ -2497,6 +2497,85 @@ fn full_import(donor: &mut ReplicaImpl<PeWorld>, s: &mut Source, cut: &Cut) -> C
     }
 }
 
+/// (Isolation Invariance, step 18) A signed world is put together and checked beside the driver's thread, for a player who
+/// joins and for a slow one who jumps ahead while playing: the driver is told `Pending`, its line steps on meanwhile, and
+/// the call that takes the world over goes over none of it. Afterwards it is the replica that built it on this thread. Red
+/// when the driver's thread builds it: `Pending` is never answered, and that call goes over the world several times.
+#[test]
+fn an_imported_world_is_made_beside_the_driver_s_thread_and_only_taken_over_on_it() {
+    let (mut donor, mut d, _) = small_pit_signing(400, 16, 10_000, None, None, K);
+    donor.advance(Frame(100), &mut d);
+    let c = cut_at(&d, 900, 96);
+    let import = full_import(&mut donor, &mut d, &c);
+    let (e, root) = (import.cut.at.frame, import.target_root);
+    let slow = || {
+        let (live, mut s, _) = small_pit_signing(400, 16, 10_000, Some(0), None, K);
+        let mut live = live.with_threaded_reruns(None);
+        live.advance(Frame(40), &mut s);
+        (live, s)
+    };
+    let (mut here, mut s) = slow();
+    assert_eq!(ReplicaImpl::import_signed(&mut here, e, root, import.clone(), &s), Ok(root), "on this thread");
+    let (mut live, mut t) = slow();
+    let (mut present, mut waited, mut walks) = (40, 0, 0);
+    let nothing = pe_seams::Replica::import_again(&mut live, e, root, &mut t);
+    assert_eq!(nothing, Err(pe_seams::ImportError::NotKept), "none is under way");
+    let mut given = Some(import.clone());
+    let got = loop {
+        let before = pe_physics::count::whole_walks();
+        // The import is given once, and after that only asked for.
+        let got = match given.take() {
+            Some(import) => pe_seams::Replica::import_signed(&mut live, e, root, import, &mut t),
+            None => pe_seams::Replica::import_again(&mut live, e, root, &mut t),
+        };
+        walks = walks.max(pe_physics::count::whole_walks() - before);
+        if got != Err(pe_seams::ImportError::Pending) {
+            break got;
+        }
+        waited += 1;
+        assert!(waited < 20_000, "the world is never ready");
+        if present < 90 {
+            present += 2;
+            live.advance(Frame(present), &mut t);
+            assert_eq!(live.frame(), Frame(present), "its own line steps on");
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    assert_eq!(got, Ok(root));
+    assert!(waited > 0, "the driver doesn't wait for it");
+    if !cfg!(debug_assertions) {
+        assert_eq!(walks, 0, "passes over the whole world on this thread");
+    }
+    assert_eq!((live.frame(), live.floor_frame()), (here.frame(), here.floor_frame()));
+    let again = pe_seams::Replica::import_signed(&mut live, e, root, import.clone(), &mut t);
+    assert_eq!(again, Ok(root), "the same import again");
+    for f in (e.0 + 2..=200).step_by(2) {
+        live.advance(Frame(f), &mut t);
+        here.advance(Frame(f), &mut s);
+    }
+    donor.advance(Frame(200), &mut d);
+    for f in (e.0..=200).step_by(K as usize).map(Frame) {
+        assert_eq!(live.grid_root(f), donor.grid_root(f), "as the donor at {f:?}");
+        assert_eq!(live.grid_root(f), here.grid_root(f), "as the one made on this thread at {f:?}");
+    }
+    assert_eq!((live.faults(), here.faults()), (0, 0));
+    // A world that isn't the signed one is refused, and nothing changes.
+    let mut wrong = root;
+    wrong.0[0] ^= 1;
+    let (mut live, mut t) = slow();
+    let at = live.grid_root(Frame(40));
+    let refused = loop {
+        match pe_seams::Replica::import_signed(&mut live, e, wrong, import.clone(), &mut t) {
+            Err(pe_seams::ImportError::Pending) => std::thread::sleep(Duration::from_millis(1)),
+            other => break other,
+        }
+    };
+    let told = matches!(&refused, Err(pe_seams::ImportError::RootMismatch { got }) if *got == root)
+        || matches!(&refused, Err(pe_seams::ImportError::BadProof(_)));
+    assert!(told, "{refused:?}");
+    assert_eq!((live.frame(), live.grid_root(Frame(40))), (Frame(40), at), "its own line stands");
+}
+
 /// P4 C3: a swap whose installed state doesn't have the copy's root is refused. The backup goes back, so the live line
 /// is the one without the late push, unchanged; one fault is counted, and no new job starts (it would repeat it). The
 /// frames holding the push are the live line's again (@engine-architect's M1): its root there isn't the others', and
@@ -2654,9 +2733,9 @@ fn a_line_whose_signature_roots_are_taken_off_the_step_signs_what_the_step_signs
     }
 }
 
-/// (The bundle-only diff) A history job's base at a signature frame keeps its rows on a line whose signature roots are
-/// taken off the step: the live line rolls back over the base after the pin, steps through it again, and the diff is
-/// still known. Red with that frame's root left out as the others' are: the diff is unknown and the take asks for all.
+/// (The bundle-only diff) A history job's base at a signature frame is known on a line whose signature roots are taken
+/// off the step: the live line rolls back over the base after the pin, steps through it again without its rows, and the
+/// compare writes them. Red when it compares the state as it was saved, with an older cut's rows: balls are named.
 #[test]
 fn a_take_s_diff_is_known_at_a_signature_frame_whose_root_is_taken_off_the_step() {
     let (diff, counts) = with_unsigned_skipped(|| {
@@ -2728,9 +2807,10 @@ fn a_line_rooting_only_signature_frames_settles_holds_and_forks_as_near() {
 }
 
 /// (`ReplicaConfig::skip_unsigned_roots`) A recheck alone still sees that my line is wrong when only its root at T can
-/// tell. The pushed pit signs at 160 and 320; my line stepped one chain's pushes from 168 on, which the source then
+/// tell, and takes that root beside the game's thread. The pushed pit signs at 160 and 320; my line stepped one chain's pushes from 168 on, which the source then
 /// drops, so the copy agrees with it at 160, the one signed frame passed, and differs from 168 up. My line took no root
 /// at T, so the recheck takes it from my keyframe there. Red when it compares only the root taken: `Twin`, no change.
+/// Red too when the swap doesn't wait for it: a root is taken on this thread.
 #[test]
 fn a_recheck_compares_the_root_at_its_swap_though_the_line_took_none_there() {
     let dropped = |s: &mut Source| {
@@ -2758,12 +2838,13 @@ fn a_recheck_compares_the_root_at_its_swap_though_the_line_took_none_there() {
     assert!(r.done && r.changed && !r.failed, "my state from 168 up was wrong: {r:?}, {:?}", live.reruns());
     let t = live.rerun_floor().expect("its swap");
     assert!(t > Frame(160) && t < Frame(320), "T passes no other signature frame: {t:?}");
+    assert_eq!(live.reruns().key_roots, 0, "no root of the whole world on this thread");
 }
 
 /// (`ReplicaConfig::skip_unsigned_roots`) A take's diff still names what differs, though the line rooted no cut near the
-/// image's frame, so its keyframe there holds an older cut's rows: the pin writes that keyframe's own. An image equal to
-/// my state differs in nothing, and one holding a push I lacked says the sets differ. Red without the pin's rows: the
-/// diff is unknown.
+/// image's frame, so its keyframe there holds an older cut's rows: the compare writes that keyframe's own, beside the
+/// game's thread. An image equal to my state differs in nothing, and one holding a push I lacked says the sets differ.
+/// Red without those rows: balls are named.
 #[test]
 fn a_take_s_diff_is_known_though_the_line_roots_only_signature_frames() {
     let (same, counts) = with_unsigned_skipped(|| history_take_diff_signing(false, false, 100 * K));
@@ -2814,6 +2895,7 @@ fn history_take_diff_signing(late: bool, restep: bool, sig: u64) -> (pe_seams::D
         live.advance(Frame(present), &mut s);
     }
     assert_eq!(live.reruns().history_swaps, 1, "{:?}", live.reruns());
+    assert_eq!(live.reruns().key_roots, 0, "no root of the whole world on this thread");
     (pe_seams::Replica::differing_at(&live, g), live.reruns())
 }
 
@@ -3031,11 +3113,80 @@ fn a_history_job_waits_on_h_inside_the_gap() {
     assert_eq!(live.grid_root(Frame(next)), oracle.grid_root(Frame(next)), "the oracle's line at {next}");
 }
 
-/// (M2 A4, @engine-architect's condition 4) A change below g reported while a history job runs: the job can't take it
-/// (its base is g) and the new history holds no state below g, so after the swap it is a re-run with no base: counted as
-/// any no-base is (`no_base`, a fault, and kept as lost), never silent.
+/// A history job based at 48 with the member's old base at 160 and h at `h`: this member, its source, the present, and the
+/// fault count.
+fn in_a_gap(h: u64) -> (ReplicaImpl<PeWorld>, Source, u64, u64) {
+    let (live, mut s, late) = small_pit(400, 16, 10_000, Some(0), Some(60));
+    let mut live = live.with_reruns().with_swaps(15);
+    drive(&mut live, &mut s, 160, Some(0), None);
+    s.add(late.expect("held back"));
+    s.changed = None;
+    let (mut oracle, mut all, _) = small_pit(400, 16, 10_000, None, None);
+    oracle.advance(Frame(160), &mut all);
+    let c48 = cut_at(&all, 5000, 48);
+    let import = full_import(&mut oracle, &mut all, &c48);
+    let (g, theirs) = (import.cut.at.frame, import.target_root);
+    s.kept = Frame(160);
+    assert_eq!(live.rerun_from_signed(g, theirs, import, &s), Ok(theirs));
+    s.horizon = Some(Frame(h));
+    let faults = live.faults();
+    (live, s, 160, faults)
+}
+
+/// Seen in a session: a player that hadn't settled for longer than its memory reaches back took a world. Agreement starts
+/// again from that only once it is live, so h stood below the source's kept start, the job waited for h at each frame
+/// above it, 30 s a frame, and nothing settled any more. A world taken waits for no h: it goes live at once, on the oracle's
+/// line. Red with the job not told so.
 #[test]
-fn a_change_below_a_history_job_s_base_is_counted_as_a_no_base() {
+fn a_world_taken_is_not_held_up_by_an_h_that_waits_for_it() {
+    let (mut live, mut s, mut present, faults) = in_a_gap(100);
+    pe_seams::Replica::history_is_taken(&mut live);
+    while live.reruns().history_swaps == 0 && present < 400 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    assert_eq!((live.reruns().history_swaps, live.faults()), (1, faults), "at {present}: {:?}", live.reruns());
+    let (mut oracle, mut all, _) = small_pit(400, 16, 10_000, None, None);
+    present += 16;
+    live.advance(Frame(present), &mut s);
+    oracle.advance(Frame(present), &mut all);
+    let next = present / 8 * 8;
+    assert_eq!(live.grid_root(Frame(next)), oracle.grid_root(Frame(next)), "the oracle's line at {next}");
+}
+
+/// A gap that fills slowly is waited for as long as h moves, whatever the time in all; one nobody fills any more is waited for
+/// 30 s once, not at each of its frames. Red with the wait never starting again as h moves: frames above h are read too
+/// early. Red with it starting again at each frame: the job never gets through.
+#[test]
+fn a_history_job_waits_for_a_gap_once_and_as_long_as_h_moves() {
+    let (mut live, mut s, mut present, faults) = in_a_gap(50);
+    let hz = u64::from(pe_seams::SimRate::DEFAULT.hz());
+    let copy = |live: &ReplicaImpl<PeWorld>, present: u64| {
+        let job = pe_seams::Replica::rerun_status(live).job.expect("the job runs");
+        present - job.gap
+    };
+    for h in [50, 60, 70] {
+        s.horizon = Some(Frame(h));
+        for _ in 0..10 * hz {
+            present += 2;
+            live.advance(Frame(present), &mut s);
+        }
+        assert!(copy(&live, present) <= h, "h at {h}, the copy at {}", copy(&live, present));
+    }
+    let from = present;
+    while live.reruns().history_swaps == 0 && present < from + 60 * hz {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    let took = (present - from) / hz;
+    assert_eq!((live.reruns().history_swaps, live.faults()), (1, faults), "after {took} s: {:?}", live.reruns());
+}
+
+/// (M2 A4, @engine-architect's condition 4) A change below g reported while a history job runs: the job can't take it
+/// (its base is g) and the new history holds no state below g. It is never silent, and no loss either: what the image
+/// lacks of it is noted, and the rest is in the image. Red before: a re-run with no base after the swap, counted as a
+/// fault and kept as lost, so the player took a second world for nothing.
+fn a_change_below_a_history_job_s_base(image_has_it: bool) {
     let (live, mut s, late) = small_pit(400, 16, 10_000, Some(0), Some(60));
     let mut live = live.with_reruns().with_swaps(15);
     // A push at 30, below g, kept back from the start.
@@ -3053,6 +3204,12 @@ fn a_change_below_a_history_job_s_base_is_counted_as_a_no_base() {
     // The donor's image from its young ring, at 48: between 30 and the push at 60 (its kept states further back are
     // sparse today, @vdw-physics' `hold_at` item).
     let (mut oracle, mut all, _) = small_pit(400, 16, 10_000, None, None);
+    if !image_has_it {
+        // Nor any later one of that chain below 48.
+        for es in all.entries.range_mut(Frame(30)..Frame(48)).map(|(_, es)| es) {
+            es.retain(|e| e.entry.chain != below.entry.chain);
+        }
+    }
     oracle.advance(Frame(56), &mut all);
     let c48 = cut_at(&all, 5000, 48);
     let import = full_import(&mut oracle, &mut all, &c48);
@@ -3063,13 +3220,33 @@ fn a_change_below_a_history_job_s_base_is_counted_as_a_no_base() {
     s.changed = Some(Frame(30));
     let (no_base, faults) = (live.reruns().no_base, live.faults());
     let mut present = 160;
-    while live.reruns().no_base == no_base && present < 400 {
+    while live.reruns().history_swaps == 0 && present < 400 {
         present += 2;
         live.advance(Frame(present), &mut s);
     }
-    let counts = live.reruns();
-    assert_eq!((counts.history_swaps, counts.no_base), (1, no_base + 1), "{counts:?}");
-    assert!(live.faults() > faults, "counted as a fault");
+    for _ in 0..16 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    let (counts, status) = (live.reruns(), pe_seams::Replica::rerun_status(&live));
+    assert_eq!((counts.history_swaps, counts.no_base, live.faults()), (1, no_base, faults), "{counts:?}");
+    assert_eq!(status.lost, None, "nothing is lost");
+    assert_eq!(status.lacked_from, (!image_has_it).then_some(Frame(30)), "what the image lacks");
+    if image_has_it {
+        oracle.advance(Frame(present), &mut all);
+        let next = present / 8 * 8;
+        assert_eq!(live.grid_root(Frame(next)), oracle.grid_root(Frame(next)), "the oracle's line at {next}");
+    }
+}
+
+#[test]
+fn a_change_below_a_history_job_s_base_that_its_image_has_is_no_loss() {
+    a_change_below_a_history_job_s_base(true);
+}
+
+#[test]
+fn a_change_below_a_history_job_s_base_that_its_image_lacks_is_noted() {
+    a_change_below_a_history_job_s_base(false);
 }
 
 /// (M2 A4, @engine-architect's M1) A late change taken before a history job starts (the push at 60, its change
@@ -8713,7 +8890,8 @@ impl Pair {
         drive(&mut inline, &mut s2, 40, Some(0), None);
         routed.advance(Frame(100), &mut s);
         inline.advance(Frame(100), &mut s2);
-        routed.seed_resim_costs(Duration::from_millis(5), Duration::from_millis(1));
+        // Fixed: under load a measured re-step can cost more than any swap here, and a lowering then doesn't go ahead.
+        routed.fix_resim_costs(Duration::from_millis(5), Duration::from_millis(1));
         routed.set_inline_budget(Some(Duration::from_millis(1)));
         routed.fix_swap_cost(Duration::ZERO);
         Pair { routed, s, inline, s2, held: taken, present: 100 }

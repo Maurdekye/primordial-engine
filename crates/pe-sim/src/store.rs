@@ -640,6 +640,17 @@ impl SimStore {
         self.hashes = HashCache::default();
     }
 
+    /// Makes the rows of `c` those of `from`, versions included, sharing them, whatever they were: for a caller that then
+    /// writes the ones that differ. Every cached hash is stale afterwards, as nobody looked which rows changed.
+    pub fn share_column(&mut self, from: &SimStore, c: ComponentId) {
+        assert!(c != ComponentId::NODE, "Node is managed by the hierarchy API");
+        match from.columns.get(&c) {
+            Some(col) => self.columns.insert(c, col.clone()),
+            None => self.columns.remove(&c),
+        };
+        self.touch_all();
+    }
+
     /// The hash stored for `id` by [`SimStore::refresh_hashes`], if no write has touched the object since.
     pub fn cached_hash(&self, id: ObjectId) -> Option<[u8; 32]> {
         if self.hashes.all_dirty || self.hashes.dirty.contains_key(&id) {

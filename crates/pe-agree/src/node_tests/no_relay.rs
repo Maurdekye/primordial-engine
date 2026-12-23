@@ -341,13 +341,14 @@ fn diag_outage_seeds_at_four() {
     }
 }
 
-/// Signs `author`'s head announcement naming no chain, with next-stamp frame `next`.
-fn signed_heads(s: &Sim, author: usize, next: Frame) -> crate::codec::Heads {
+/// Signs `author`'s head announcement naming no chain, with next-stamp frame `next`, made under the admission at `back` (0 for a
+/// member since the start).
+fn signed_heads(s: &Sim, author: usize, next: Frame, back: Frame) -> crate::codec::Heads {
     let line = Agreement::line(&s.nodes[0]);
     let mut h = crate::codec::Heads {
         author: s.keys.key(author),
         next,
-        back: Frame(0),
+        back,
         chains: Vec::new(),
         sig: pe_seams::Signature([0; 64]),
     };
@@ -362,9 +363,9 @@ fn hand_heads(s: &mut Sim, from: usize, h: crate::codec::Heads, at_ms: i64) -> R
     s.nodes[0].receive(k, Lane::Protocol, &bytes, HostTime(at_ms * MS)).map(|_| ())
 }
 
-/// Signs member `author`'s announcement with next-stamp frame `next` and hands it to node 0 by member `from`'s link.
+/// Signs the announcement of `author`, a member since the start, with next-stamp frame `next` and hands it to node 0 by member `from`'s link.
 fn forward(s: &mut Sim, from: usize, author: usize, next: Frame, at_ms: i64) -> Result<(), pe_seams::Fault> {
-    let h = signed_heads(s, author, next);
+    let h = signed_heads(s, author, next, Frame(0));
     hand_heads(s, from, h, at_ms)
 }
 
@@ -383,7 +384,7 @@ fn a_forwarded_head_announcement_is_taken_only_if_signed_and_moving_forward() {
     let t = s.now / MS;
     let heard = |s: &Sim| Agreement::last_heard(&s.nodes[0], k3);
     // A bad signature: the forwarder's fault.
-    let mut bad = signed_heads(&s, 3, Frame(present.0 + 50));
+    let mut bad = signed_heads(&s, 3, Frame(present.0 + 50), Frame(0));
     bad.sig = pe_seams::Signature([7; 64]);
     let f = hand_heads(&mut s, 1, bad, t + 300).expect_err("a bad signature is a fault");
     assert_eq!((f.from, f.author, f.kind), (k1, Some(k3), pe_seams::FaultKind::BadSignature), "{f:?}");
@@ -402,9 +403,13 @@ fn a_forwarded_head_announcement_is_taken_only_if_signed_and_moving_forward() {
 }
 
 /// (Dead-pair item, @neon-reviewer) A forwarder can't replay a re-admitted author's announcements from before its
-/// current admission: the signature doesn't bind the admission, so they are dropped by their frame. n = 4 (seed 562):
-/// member 2 is idle; node 0 is handed (by member 1's link) a signed announcement of member 2's from before member 1
-/// kicks it and admits it again, after the new `Admit` is held: dropped, no life sign.
+/// current admission. n = 4 (seed 562): member 1 kicks member 2, which is idle, and admits it again. Then node 0 is
+/// handed, by member 1's link, announcements signed by member 2. Dropped, and no life sign:
+/// - one of the old membership from before the new admission, and one whose frame lies above it. An announcement is signed
+///   with the admission it was made under, so the frame doesn't matter. Red without `same_membership` in `take_heads`.
+/// - one that names the new admission with a frame below it. Red without the check of the frame there.
+///
+/// The new game's own is taken, and is a life sign.
 #[test]
 fn an_announcement_from_before_the_current_admission_is_not_taken_forwarded() {
     use pe_seams::{Remove, RemoveReason};
@@ -413,7 +418,7 @@ fn an_announcement_from_before_the_current_admission_is_not_taken_forwarded() {
     s.run(1_000);
     let k2 = s.keys.key(2);
     let old_present = s.clock.frame_at(HostTime(s.now)).unwrap();
-    let old = signed_heads(&s, 2, Frame(old_present.0 + 10));
+    let old = signed_heads(&s, 2, Frame(old_present.0 + 10), Frame(0));
     // Member 2 acts no more, so node 0 holds no announcement of its newer than `old` when `old` comes: only the
     // admission check can drop it (@neon-reviewer: with member 2 announcing, never-back dropped it anyway).
     s.absent[2] = true;
@@ -432,9 +437,16 @@ fn an_announcement_from_before_the_current_admission_is_not_taken_forwarded() {
     assert!(old.next < at, "the old announcement {:?} is below the new admission {at:?}", old.next);
     let t = s.now / MS;
     let before = Agreement::last_heard(&s.nodes[0], k2);
-    hand_heads(&mut s, 1, old, t + 300).expect("dropped quietly");
-    assert_eq!(Agreement::last_heard(&s.nodes[0], k2), before, "an announcement from before the admission was taken");
-    // Member 2 is a member again on node 0: one at its new admission is taken, and is a life sign.
-    forward(&mut s, 1, 2, at, t + 600).expect("taken");
-    assert_eq!(Agreement::last_heard(&s.nodes[0], k2), Some(HostTime((t + 600) * MS)), "member 2 not re-admitted");
+    let above = signed_heads(&s, 2, Frame(at.0 + 10), Frame(0));
+    let below = signed_heads(&s, 2, Frame(at.0 - 1), at);
+    for (what, h, ms) in
+        [("from before the admission", old, 300), ("of the old membership", above, 600), ("below", below, 900)]
+    {
+        hand_heads(&mut s, 1, h, t + ms).expect("dropped quietly");
+        assert_eq!(Agreement::last_heard(&s.nodes[0], k2), before, "an announcement {what} was taken");
+    }
+    // Member 2 is a member again on node 0: one that names its new admission is taken, and is a life sign.
+    let new = signed_heads(&s, 2, at, at);
+    hand_heads(&mut s, 1, new, t + 1_200).expect("taken");
+    assert_eq!(Agreement::last_heard(&s.nodes[0], k2), Some(HostTime((t + 1_200) * MS)), "member 2 not re-admitted");
 }

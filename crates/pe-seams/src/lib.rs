@@ -40,6 +40,7 @@ pub mod replica;
 pub mod time;
 pub mod trace;
 pub mod transport;
+pub mod trie;
 pub mod view;
 pub mod view_objects;
 
@@ -69,15 +70,16 @@ pub use ids::{
 pub use membership::{GovOp, GovPlace, Membership, Opening, gov_place};
 pub use pe_core::idmap;
 pub use replica::{
-    Advance, ChainRead, CutImport, DiffAt, EntrySource, FieldPath, GroupSel, HistoryJob, HoldAt, ImportError, Lacking,
-    LateChange, LeafKey, LiveLine, LookCheck, MaskCheck, MaskCheckFailed, Mismatch, Nibbles, Node, Note, Outcome,
-    PathAt, PhysicsGroup, PhysicsGroups, PhysicsImage, Reason, Recheck, Record, Replica, RerunJob, RerunStatus, Resim,
-    ResimReport, ResimRouting, ResimRunning, RootDrops, RootError, RunnerIdentity, Stage, Tree, TreePath, Version,
-    module_wait,
+    Advance, ChainRead, CutImport, DiffAt, EntrySource, FieldPath, GroupSel, GroupsTaken, HistoryJob, HoldAt,
+    ImportError, Lacking, LateChange, LeafKey, LiveLine, LookCheck, MadeState, MaskCheck, MaskCheckFailed, Mismatch,
+    Nibbles, Node, Note, Outcome, PathAt, PhysicsGroup, PhysicsGroups, PhysicsImage, PullBase, Reason, Recheck, Record,
+    Replica, RerunJob, RerunStatus, Resim, ResimReport, ResimRouting, ResimRunning, RootDrops, RootError,
+    RunnerIdentity, Stage, StateMakings, Tree, TreePath, Version, module_wait,
 };
 pub use time::{HostTime, SimRate, frames_ceil};
 pub use trace::{DivergeEvent, Rung, TraceEvent};
 pub use transport::{FrameClock, Lane, LinkState, LinkStats, NetEvent, PeerGame, PeerId, Received, Transport};
+pub use trie::Trie;
 pub use view::{
     Activation, ActivationKey, ActivationOutcome, Appearance, BREAK_AWAY, BREAK_BACK, BlobRef, BuildFailure, Effect,
     EffectCause, EffectKey, EffectKind, Face, FileKind, FrameView, Hand, HandFeed, HandInput, HandSource, HeadView,

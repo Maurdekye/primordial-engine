@@ -203,6 +203,11 @@ impl<'a> SnapReader<'a> {
         }
     }
 
+    /// How many bytes it reads from in all.
+    pub fn size(&self) -> usize {
+        self.data.len()
+    }
+
     pub fn cursor(&self) -> usize {
         self.cursor
     }

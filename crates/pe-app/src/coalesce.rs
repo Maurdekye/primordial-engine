@@ -452,6 +452,9 @@ impl EntrySource for Coalesced<'_> {
     fn entries_spilled(&self, frame: Frame) -> Option<Vec<SignedEntry>> {
         self.inner.entries_spilled(frame)
     }
+    fn keeps(&self, frame: Frame) -> bool {
+        self.inner.keeps(frame)
+    }
     fn entries_held(&self, frame: Frame) -> Option<Vec<SignedEntry>> {
         self.inner.entries_held(frame)
     }

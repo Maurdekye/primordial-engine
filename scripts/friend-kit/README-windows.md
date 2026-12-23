@@ -39,8 +39,11 @@ when you go back.
 **To play with a friend,** open the test course first. There are no invite codes any more:
 the friend joins by this PC's **address**. Over Tailscale that's this PC's tailnet IP (`tailscale ip -4` prints it;
 it starts `100.`), and the port is 24642. You'll see "<player> is joining by your address…" and then "<player> joined
-the session." in this window and in VR. In the test course, the spawn panel
-beside the menu makes boxes, spheres, capsules and stacks.
+the session." in this window and in VR.
+
+**Boxes and other things to play with:** open the menu, then
+**Domains**, **My Domain**, **Inventory** and **Show Built-ins**. Pick one and press **Take out**. In the test course,
+**Clear spawned** on the same page removes them again.
 
 To have a friend in your home, go there, switch **Private** off (menu, **Domains**, **Access**), let them join, and switch
 it on again. They stay invited. Your home
@@ -55,7 +58,7 @@ takes only players on your own networks (Tailscale counts), unless you set **Net
 > - hear you while your microphone is on (it starts on)
 > - see your name: your Steam name, else your PC's account name, else the PC's own name
 > - change who may join, so they can open the domain again after you've closed it
-> - remove you from the domain, while the menu has no button yet for you to remove them
+> - remove you from the domain with a changed version of the game (the menu has no button for it yet)
 >
 > **To change it,** open the menu, then **Domains**, then **Access**. **Network: LAN and VPN** takes only players on your
 > own networks (Tailscale counts), and **Joinable: Off** lets nobody in. Both apply to new visitors only: someone who is
@@ -69,29 +72,30 @@ takes only players on your own networks (Tailscale counts), unless you set **Net
 > Worlds made by other players can contain flashing lights. If you're sensitive to them, enter unknown domains with care.
 
 The left controller's menu button opens and closes the menu. **Quit** in the menu asks once more before it quits, or
-type `quit` in this window. After **New session** or **Join** in the menu, the program restarts itself, and this
-window stays until the last run ends.
+type `quit` in this window. If you restart the game from the menu, this window stays until the last run ends.
 
 Other ways: `-Window` (the desktop window, no VR), `-Headless` (no window, a check), `-Join <address>` (join
 someone else's session at that address, an IP or a name). Any other pe-app option passes through.
 
-The same menu page restarts the game in VR or on the desktop, picks the VR program (SteamVR, Virtual Desktop and so
+**Configuration** in the menu restarts the game in VR or on the desktop, picks the VR program (SteamVR, Virtual Desktop and so
 on) for the next start, sets the game's sound, and opens the logs folder.
 
-**An AI agent in the game:** agent access starts switched off. Turn it on in the menu, under Settings (Configuration in
-the new menu), then start the game again. The endpoint and its token are then in `friend-test/mcp.json` beside the
+**An AI agent in the game:** agent access starts switched off. Turn it on in the menu, under **Configuration**,
+**System**, then start the game again. The endpoint and its token are then in `friend-test/mcp.json` beside the
 identity file, for programs on this machine only. Other players can name objects in ways your agent might read as
 instructions, so turn it on only while you use it.
 
 ## Known limits
 
-- **After a network drop,** the other player comes back within about a second of the link returning, and the
-  world keeps moving.
-- **A drop longer than about 30 s ends the session:** start or join again.
+- **After a network drop,** everybody plays on. The other player comes back within about a second of the link
+  returning, and what you did apart is merged, as long as nobody closes their game meanwhile.
+- **If a player's game closes or crashes,** they start it again and go back in the same way they joined, as long as
+  somebody is still there. What they had built is still there too, as far as it had reached the others.
 - **If one machine runs slower than real time,** the game agrees on the shared world later on that machine, by
   however far behind it is. Nothing stops, and the other player keeps moving. A short hitch adds about 1.5 s and
-  recovers in a few seconds.
-- **Mesh colliders are off in this build.**
+  recovers in a few seconds. At about 10 s behind, the game skips ahead; **Catch up** in the menu does that sooner.
+- **Scripts aren't saved with a domain yet.** When it closes, its scripts are gone, and so is what they remembered. The
+  objects stay.
 - **Throwing:** a throw leaves with your hand's real speed and direction, with no top speed. Only your grip strength
   (110 N) limits it, so a light ball goes as fast as you swing, and a heavy object leaves slower.
 - **Walls and floors:** held and thrown objects can pass through them. A held ball pushed into the floor sinks about
@@ -104,6 +108,10 @@ instructions, so turn it on only while you use it.
 
 ## If something goes wrong
 
+- **The picture in the headset is wrong, or the game crashes as VR starts:** set `$env:PE_VR_ONE_PASS = 0` in the
+  PowerShell window before starting. The headset's picture then costs a little more to draw.
+- **Your home doesn't open:** the menu says why, and your saved home isn't touched. `.\run-windows.ps1 --safe-mode`
+  starts in an empty courtyard without opening your home.
 - **The other player's hands, or the balls they touch, look jumpy or late (more than before):** set
   `$env:PE_COALESCE_TICKS = 1` in the PowerShell window before starting. It turns off pose-rollback coalescing; the
   default is 3.
@@ -113,11 +121,8 @@ instructions, so turn it on only while you use it.
 - **The object limit is 52,000 collision shapes, 100 times the last test's,** for a stress test: near it, either
   machine may slow to a crawl, by design. Type `limit` in the game's window to see it, and `limit shapes <n>` to
   change it for both players at once (only the session's players may; 0 is refused).
-- **An agent on this machine can drive the game:** pe-app's MCP server is on, reachable from this computer only
-  (127.0.0.1), never from the network. Its address and key are in `friend-test/mcp.json` beside the identity file
-  while the game runs; they are not in the logs.
-- **Joining a crowded world:** a join with about 4,700 objects in the world took about 20 s. A join while the other
-  machine is still spawning thousands of objects can time out: let the spawning finish (or Clear), then join again.
+- **Joining a crowded world** can take a while. A join while the other machine is still spawning thousands of objects
+  can time out: let the spawning finish (or press **Clear spawned**), then join again.
 
 ## The logs
 

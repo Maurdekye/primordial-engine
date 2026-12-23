@@ -420,9 +420,11 @@ pub enum AgreeEvent {
     /// admitting admin, who judges a silent joiner first (join alignment, the user's C2 (a)). `full`, with `undone`:
     /// the player-cap rule voided the `Admit` (the user's C1 (a)), so the player is told the session is full.
     Joined { member: MemberKey, at: Frame, undone: bool, by: MemberKey, full: bool },
-    /// (M3 A8, 1i) `member`, present all along, came back from a new game: `by`'s `Return` at `at` closed its membership
-    /// and opened it again. With `undone`, that return lost its effect (a late kick of `by`, a fork's losing branch)
-    /// while the member stays present by its earlier membership. A return the member's own kick or departure voids is
+    /// (M3 A8, 1i) `member`, present before and after, came back from a new game: `by`'s `Return` at `at` closed its
+    /// membership and opened it again, or this member, in the session since before that, learned at one step that it
+    /// had left or been removed and that `by`'s `Admit` at `at` let it in again (another member's key only). With
+    /// `undone`, that return lost its effect (a late kick of `by`, a fork's losing branch) while the member stays
+    /// present by its earlier membership. A return the member's own kick or departure voids is
     /// told as that kick or departure instead. For this member's own key: another game of this player took over, unless
     /// it is the return this game came in by (`Node::came_back`); that one `undone` ends this game's membership.
     Returned { member: MemberKey, at: Frame, by: MemberKey, undone: bool },

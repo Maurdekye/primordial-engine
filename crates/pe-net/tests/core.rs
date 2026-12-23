@@ -3212,6 +3212,55 @@ fn an_introduction_of_a_new_game_is_kept_until_it_is_adopted() {
     assert_eq!(asked(&mut net, b2, kc).len(), 1, "C never dialled the new game: {:?}", net.nodes[c].life);
 }
 
+/// (@ticket:primordial-engine/two-players-never-get-their-direct-link-back-whe) C, out of touch while B left and was let in
+/// again, is introduced to B's new game and learns of the leaving and the admission one by one: B's key goes off its list
+/// and back on. C dials the new game then, by its tag and where it was introduced, whether the introduction came before
+/// the leaving (red before: it went with the leaving, and C dialled the old game, which nothing answers) or after it
+/// (red before: C knew the tag, but dialled B's old address). Without one it dials B's last address, as ever.
+#[test]
+fn a_player_let_in_again_is_dialled_at_the_game_it_was_introduced_with() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Introduced {
+        Before,
+        After,
+        Never,
+    }
+    for when in [Introduced::Before, Introduced::After, Introduced::Never] {
+        let (mut net, a, b) = with_an_old_game(false);
+        let (ka, kb) = (net.nodes[a].key, net.nodes[b].key);
+        let c = net.add(3, "10.0.0.3:4433", true, "pe 0.1");
+        let kc = net.nodes[c].key;
+        dial(&mut net, c, a);
+        net.nodes[b].core.note_tag(kc, [0; 4]);
+        for _ in 0..100 {
+            net.run(10);
+            [a, b, c].iter().for_each(|i| net.admit_all(*i));
+        }
+        assert!(net.up(c, kb), "C met B's old game: {:?}", net.nodes[c].life);
+        net.nodes[c].core.set_clock_members(vec![ka, kb]);
+        let b2 = new_game(&mut net, false, true);
+        let at = [net.nodes[b2].addr];
+        if when != Introduced::Never {
+            net.dead = vec![net.nodes[b].addr]; // the old game has ended
+        }
+        for step in [Introduced::Before, Introduced::After] {
+            if when == step {
+                net.nodes[a].core.testing_send_record(&kc, tagged(kb, NEW, &at));
+            }
+            net.run(300);
+            for i in [b, b2] {
+                assert!(asked(&mut net, i, kc).is_empty(), "{when:?}: dialled before B was let in again");
+            }
+            net.nodes[c].core.set_clock_members(vec![ka]);
+        }
+        net.nodes[c].core.set_clock_members(vec![ka, kb]);
+        net.run(300);
+        let (old, new) = (asked(&mut net, b, kc).len(), asked(&mut net, b2, kc).len());
+        let expected = if when == Introduced::Never { (1, 0) } else { (0, 1) };
+        assert_eq!((old, new), expected, "{when:?}: {:?}", net.nodes[c].life);
+    }
+}
+
 /// (@shader-lang) The same with a dial held beside the player's old link, which the app refuses or leaves without an
 /// answer until `T_welcome` closes it: its connection drains, C's takes its place in quinn's table, and the new game's
 /// next dial is heard while C's link stands, whichever has the lower key. Red, for the one left without an answer, with

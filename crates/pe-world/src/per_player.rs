@@ -459,6 +459,31 @@ impl Tables {
         e
     }
 
+    /// [`Tables::mode_entries`] of the component-wide rows, which no object's row names.
+    pub(crate) fn wide_mode_entries(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let entry = |(&(component, field), r): (&(ComponentId, u16), &ModeRow)| {
+            (mode_key_bytes(&ModeKey { component, field, object: None }), mode_value_bytes(r))
+        };
+        self.modes.wide.iter().map(entry).collect()
+    }
+
+    /// The leaves of the field modes' trie after `after`, or all of them: the zero id's for the component-wide rows, then
+    /// each object with rows of its own.
+    pub(crate) fn mode_leaves_after(&self, after: Option<ObjectId>) -> impl Iterator<Item = ObjectId> + '_ {
+        let wide = after.is_none() && !self.modes.wide.is_empty();
+        wide.then_some(ObjectId::NONE).into_iter().chain(self.modes.objects.objects_after(after))
+    }
+
+    /// The objects with a published value after `after`, or all of them.
+    pub(crate) fn feed_objects_after(&self, after: Option<ObjectId>) -> impl Iterator<Item = ObjectId> + '_ {
+        self.feed.objects.objects_after(after)
+    }
+
+    /// Whether the component-wide rows are `before`'s.
+    pub(crate) fn same_wide_modes(&self, before: &Tables) -> bool {
+        self.modes.wide == before.modes.wide
+    }
+
     /// [`Tables::mode_entries`] of `object`'s own rows.
     pub(crate) fn mode_entries_of(&self, object: ObjectId) -> Vec<(Vec<u8>, Vec<u8>)> {
         self.modes.of(object).map(|(k, r)| (mode_key_bytes(&k), mode_value_bytes(&r))).collect()

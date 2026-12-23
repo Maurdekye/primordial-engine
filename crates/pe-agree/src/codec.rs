@@ -42,9 +42,9 @@ pub const MAX_ANN_CHAINS: usize = 8;
 pub struct Heads {
     pub author: MemberKey,
     pub next: Frame,
-    /// (M3 A8, 1i) The stamp of the `Return` this game of the author's came in by; 0 for any other game. A new game is a
-    /// member by its old game's membership until its return is folded, and this keeps its announcement from being
-    /// read as the old game's, whose chains it doesn't name (`Node::same_membership`). A false one gets its own author's
+    /// The stamp of the `Admit` or `Return` this game of the author's came in by; 0 for a member since the start. Until that
+    /// is folded, a new game is a member by its old game's membership, and this keeps its announcement from being read as
+    /// the old game's, whose chains it doesn't name (`Node::same_membership`). A false one gets its own author's
     /// announcements ignored, which sending none does as well.
     pub back: Frame,
     /// At most [`MAX_ANN_CHAINS`], each `author`'s.

@@ -898,7 +898,9 @@ fn main() {
         pe_app::out!("signed roots: taken in the step (PE_SIG_THREAD=0)");
     }
     if sig_check {
-        pe_app::out!("signed roots: each compared with the step's own (PE_SIG_CHECK=1)");
+        pe_app::out!(
+            "signed roots: each compared with the step's own, and each world a swap hands over with one built anew (PE_SIG_CHECK=1)"
+        );
     }
     // A deliberate slowdown on this machine only (K4's R3'), armed before any replica is made, as the fault is. It changes
     // no state, so `--check-replay` may run with it (the replay waits too).

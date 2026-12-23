@@ -173,6 +173,10 @@ impl Replica for Timed<'_> {
         self.inner.hold_done()
     }
 
+    fn state_makings(&mut self, at_or_below: Frame, source: &dyn EntrySource) -> Option<pe_seams::StateMakings> {
+        self.inner.state_makings(at_or_below, source)
+    }
+
     fn cancel_hold(&mut self) {
         self.inner.cancel_hold()
     }
@@ -191,6 +195,10 @@ impl Replica for Timed<'_> {
         self.inner.import_signed(frame, root, import, source)
     }
 
+    fn import_again(&mut self, frame: Frame, root: Hash, source: &mut dyn EntrySource) -> Result<Hash, ImportError> {
+        self.inner.import_again(frame, root, source)
+    }
+
     fn rerun_from_signed(
         &mut self,
         frame: Frame,
@@ -201,12 +209,46 @@ impl Replica for Timed<'_> {
         self.inner.rerun_from_signed(frame, root, import, source)
     }
 
+    fn pull_base(&mut self, at: Option<Frame>) -> pe_seams::PullBase {
+        self.inner.pull_base(at)
+    }
+
+    fn pull_base_tree(&self) -> Option<&dyn pe_seams::Tree> {
+        self.inner.pull_base_tree()
+    }
+
+    fn physics_part(&self, root: &Hash, ids: &[pe_seams::ObjectId]) -> Option<std::sync::mpsc::Receiver<bytes::Bytes>> {
+        self.inner.physics_part(root, ids)
+    }
+
+    fn take_groups(&mut self, global: Hash, part: bytes::Bytes) {
+        self.inner.take_groups(global, part)
+    }
+
+    fn groups_taken(&mut self) -> pe_seams::GroupsTaken {
+        self.inner.groups_taken()
+    }
+
+    fn rerun_onto_own(
+        &mut self,
+        frame: Frame,
+        root: Hash,
+        import: CutImport,
+        source: &mut dyn EntrySource,
+    ) -> Result<Hash, ImportError> {
+        self.inner.rerun_onto_own(frame, root, import, source)
+    }
+
     fn history_base_snapshot(&self) -> Option<(Frame, Arc<dyn Any + Send + Sync>)> {
         self.inner.history_base_snapshot()
     }
 
     fn recheck(&mut self, from: Frame, source: &dyn EntrySource) -> Result<(), pe_seams::RootError> {
         self.inner.recheck(from, source)
+    }
+
+    fn history_is_taken(&mut self) {
+        self.inner.history_is_taken()
     }
 
     fn cancel_history(&mut self) {
