@@ -100,6 +100,8 @@ const KEYS: &[(&str, Kind)] = &[
     // Exact device names (cpal's); empty means the system default.
     ("voice.input_device", Kind::Text),
     ("voice.output_device", Kind::Text),
+    // The in-game keyboard's language, by its two letters (pe-render's `keyboard`); empty is English.
+    ("keyboard.language", Kind::Text),
 ];
 const PLAYER_VOLUME: Kind = Kind::Int { default: 100, min: 0, max: 200 };
 const PLAYER_MUTED: Kind = Kind::Bool(false);

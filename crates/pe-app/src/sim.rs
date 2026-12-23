@@ -10306,6 +10306,7 @@ pub(crate) mod tests {
             at: Pos::ORIGIN.checked_add(pe_seams::Offset([0.0, 1.1, -0.6])).unwrap(),
             yaw: 0.0,
             window: false,
+            board: None,
         };
         sims[0].1.set_mine(Some(open), now);
         let now = run(&mut sims, 5);

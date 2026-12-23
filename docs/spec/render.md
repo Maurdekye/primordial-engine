@@ -970,10 +970,40 @@ the buttons do and where the panels sit (app.md 4.1).
   drawn), with Tab as the toggle. A press the UI takes isn't also a grab (section 9). The window's keyboard goes to the
   UI only while the UI asks for it (`UiOutput::text`, a text field that has it, from the next frame on): its presses
   then come as `UiInput::typed` (the layout's characters, Backspace, Enter, Escape and Ctrl+V as paste) and the window's
-  controls let go and stay idle, Tab still toggling the menu. VR has no keyboard (`UiInput::keyboard` is
-  false): `typed` stays empty. Whether a press is the UI's is
+  controls let go and stay idle, Tab still toggling the menu. VR has no keyboard of its own (`UiInput::keyboard` is
+  false): `typed` stays empty, and pe-app's menu opens the in-game one (8.2a). Whether a press is the UI's is
   decided when it begins, on a panel or not, and kept until its release, so a held grab can sweep across a panel. Everything here runs per drawn
   frame from the frame's own poses, never from the simulation's step (the user's ruling).
+
+### 8.2a The in-game keyboard (`pe-render::keyboard`)
+
+@ticket:primordial-engine/in-game-keyboard-for-typing-in-the-dash-addresse. The user, 2026-12-22: "pointing, like the
+keyboards in vrchat and resonite"; "style of A but with the rectangular straight edge shape and draggability of B" (A:
+the menu's gold lines, nothing solid behind the keys; B: a flat board with handles).
+
+- **When:** pe-app's menu opens it in VR while a text field has the keyboard, and closes it when the field lets go. It
+  gives the same `Typed` keys as the window's keyboard, so a field knows no difference. A desktop window opens none.
+- **Typing:** each hand's ray presses with its trigger, both at once, a letter at its press. Held 0.45 s, a letter offers
+  its accents above the key, and letting go over one puts it in the letter's place, unless the other hand typed
+  meanwhile. Backspace and the caret keys repeat while held. Shift is for one letter; pressed twice within 0.4 s it stays
+  on. A press on the text moves the caret there.
+- **Whose press it is:** a press that began on the board is the board's until it is let go, wherever its ray goes, so it
+  presses nothing behind it. pe-app's `vr.rs` doesn't pass `UiOutput::took` on to the hands yet. That's harmless while a
+  hand grasps with the squeeze and types with the trigger; on the simple controller, whose select is also its squeeze
+  (xr.md 5.7), every typed letter closes the hand too.
+- **Languages** (`layout::Language`): English, German, French, Spanish, Russian and Greek, whose letters the embedded
+  font has. The key steps through them; the last one used is kept (`keyboard.language`).
+- **Placing:** 63 cm wide, below the globe and leaned back, about 83 cm from the eyes. A handle at either side carries it
+  with the ray that holds it, always level. It stays where it is let go, a walk carries it as it does the menu, and it
+  opens there again, from the player's head, until the game ends.
+- **Drawing:** one image for each set of letters, kept, with small ones over it for the text, the keys pointed at or held
+  and the accents. While nothing changes, nothing is drawn or uploaded again.
+- **Felt:** a light tick when a hand's ray comes to another key, a short pulse for a press and for the board picked up or
+  let go, each once (`UiOutput::felt`). pe-xr doesn't play them yet.
+- **Heard:** a quiet click for each press, by the player who types only, at the game's sound level (pe-app's `click`).
+- **For others:** a faint empty rectangle where it stands (app.md 4.1c).
+- **Not yet:** text fields in the world, and
+  languages that need other fonts.
 
 ### 8.3 Players' bodies and heads (friend-test locomotion, L4b)
 

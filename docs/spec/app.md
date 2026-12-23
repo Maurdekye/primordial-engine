@@ -1661,17 +1661,21 @@ so.
 ### 4.1c The outline others see of an open dash
 
 Other players see two faint hoops for the globe and band at the same anchor (`pe_render::gnomon::outline_overlays`).
-There are no labels, section marks, page, grip, selected station or input motion on this outline.
+There are no labels, section marks, page, grip, selected station or input motion on this outline. While a player types
+with the in-game keyboard (render.md 8.2a), others also see a faint empty rectangle where it stands
+(`pe_render::keyboard::outline_overlay`): that they type, never a key, a letter or the text.
 
 - **What goes out** (`crate::dash_pose`): only where the dash stands in the world (the anchor, heading,
-  and the VR or window arrangement), or that it closed. Never the section, page, hover or presses. It's the world
+  and the VR or window arrangement, and the keyboard's place and its two angles while it is open), or that it closed.
+  Never the section, page, hover or presses. It's the world
   place, not one relative to the head: an open dash stays put while its player looks around, and a place that turned
   with the head would swing for everyone else between messages (@fable-reviewer). It tells others nothing they
   couldn't work out from the player's head.
 - **How:** a message of the tag 0xD5, version 1 and flags, then for an open dash the place's canonical encoding
   (world-model.md 4.5) and the heading, on the transport's Pose lane, to every other member with a link up. It is
   display-only: the simulation never reads it and nothing agreed depends on it, so no machine decides anything for
-  another. A kit that predates it counts a Pose-lane message as unrouted and drops it, so it doesn't break the wire.
+  another. A keyboard sets a flag and follows the heading; players of one session run the same build (the hello's build
+  id), so every one of them reads it. A kit that predates it counts a Pose-lane message as unrouted and drops it, so it doesn't break the wire.
 - **When:** every 100 ms while the dash is open, at once when it opens or closes, and "closed" every 100 ms for a
   second after it closes, since the lane may lose a message. A receiver forgets a dash it hasn't heard of for a
   second, so a lost close or a dropped player leaves no outline behind. A new session starts with no one's.
@@ -1679,7 +1683,8 @@ There are no labels, section marks, page, grip, selected station or input motion
   a size the message claims (every player's rig is at scale 1 today). It draws one only for a player it shows (their
   head, or their hands in a world without bodies), and only within 3 m of that head or a hand, so a modified client
   can't stand an outline far from itself in anyone's view, nor can a peer that is linked but was never admitted. An
-  honest dash stands under a metre ahead and is placed again after the head moves a metre. The 3 m is at scale 1 and
+  honest dash stands under a metre ahead and is placed again after the head moves a metre. A keyboard its owner dragged
+  past the 3 m draws nothing for others either. The 3 m is at scale 1 and
   follows the player's shown scale once rigs get one (@fable-reviewer).
 - **Another Pose source:** the lane keeps one unsent message per peer, so a second source sending on its own would
   replace the dash's. If one appears (a head or body stream), the dash pose rides inside its message as a tagged
@@ -2177,10 +2182,9 @@ list. References to the Sessions page below refer to this atlas.
   the new key and joins with it pinned.
 - **On this network:** the domains that answered the LAN broadcast within the last 10 s (not this machine's own, not
   ones already in Favourites), sorted by label. Join and Save.
-- **Join by address:** a field typed into on the window's keyboard or filled by Paste, then Join, Save, Clear and
+- **Join by address:** a field typed into on the window's keyboard or, in VR, the in-game one (render.md 8.2a), or filled by Paste, then Join, Save, Clear and
   Paste. There is no keypad (the user, 2026-11-29: "remove the digit input pad for connecting to an address in
-  sessions, we will build an in game keyboard eventually"), so in VR the field takes only Paste until then; the
-  console's `join <address>` also works. In the window a press on the field gives it the keyboard (a caret and a
+  sessions, we will build an in game keyboard eventually"). The console's `join <address>` also works. In the window a press on the field gives it the keyboard (a caret and a
   brighter outline; render.md 8.2's `UiOutput::text`): the keys type instead of walking or flying, Backspace edits,
   Enter is Join (it asks first, so two Enters join; an edit in between takes the question back), Ctrl+V is Paste.
   Escape, a press off the field and its buttons, or the dash closing or turning to another page let go. Paste takes
