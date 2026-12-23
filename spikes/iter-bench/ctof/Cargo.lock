@@ -2711,6 +2711,7 @@ dependencies = [
  "bytemuck",
  "glam",
  "pe-anim",
+ "pe-core",
  "pe-seams",
  "png 0.17.16",
  "pollster",
