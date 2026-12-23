@@ -51,6 +51,14 @@ pub const BASE_BACK: Duration = Duration::from_secs(10);
 /// donor that went silent or offered above the frame asked sends nothing more (@fable-reviewer).
 pub const ASK_LIMIT: Duration = Duration::from_secs(5);
 
+/// How long a `NotYet` starts a holder's `T_join` again for a patient take ([`Joiner::take`]): it is at work, on a re-run that
+/// can take minutes. Less than pe-diverge's own limit for a take (`t_take`).
+pub const TAKE_PATIENCE: Duration = Duration::from_secs(180);
+
+/// How many offers of one holder a patient take turns down for actions they lack, [`NOT_YET_WAIT`]'s most apart, before it is
+/// passed over: this machine's newest may be on their way there.
+pub const SHORT_TRIES: u32 = 4;
+
 /// How many `Busy` answers one donor gets waited out before it is passed over [I].
 pub const BUSY_TRIES: u32 = 4;
 
@@ -140,6 +148,10 @@ pub fn lacks_held(
     source: &dyn pe_seams::EntrySource,
     but: &std::collections::BTreeSet<ChainId>,
 ) -> Option<usize> {
+    // DIAGNOSTIC, never lands: without the guard, in one build.
+    if std::env::var_os("PE_NO_GUARD").is_some() {
+        return None;
+    }
     let past = source.entries_past(&c.heads, c.frame)?;
     Some(past.iter().filter(|(chain, _, _)| !but.contains(chain)).count()).filter(|n| *n > 0)
 }
@@ -213,6 +225,10 @@ pub struct Joiner {
     /// Whether a holder silent for [`ASK_LIMIT`], or lost partway, is passed over for good ([`Joiner::take`]), not deferred
     /// and asked again.
     pass_silent: bool,
+    /// A patient take ([`Joiner::take`]): until when a `NotYet` starts a holder's `T_join` again.
+    patient_until: Option<Frame>,
+    /// The offers of each holder a patient take turned down ([`SHORT_TRIES`]).
+    short: BTreeMap<MemberKey, u32>,
     /// The members merging an absent player's work ([`Joiner::set_merging`]).
     merging: BTreeSet<MemberKey>,
     /// (Fix (a)) A join's `Admit` stamp, which the image must be at or above, and the cut grid's step in frames
@@ -296,6 +312,8 @@ impl Joiner {
             next,
             fixed,
             pass_silent: false,
+            patient_until: None,
+            short: BTreeMap::new(),
             merging,
             floor,
             not_yet: BTreeMap::new(),
@@ -318,6 +336,9 @@ impl Joiner {
     /// `bound`, this member's live frame (`Sim`'s `take_bound`), and with `at_least` (the
     /// desync's frame) at or above it. Fetched as a history fetch: its image
     /// becomes a re-run job's base.
+    /// A `patient` one asks a silent holder again, as a history fetch does, until `T_join`: for a machine that knows its
+    /// world lacks something, a world taken is the only way back, and the others may be busy with the same late actions
+    /// for longer than [`ASK_LIMIT`].
     pub fn take(
         line: LineId,
         rate_hz: u64,
@@ -325,12 +346,23 @@ impl Joiner {
         at_least: Option<Frame>,
         cut_every: u64,
         bound: Frame,
+        patient: bool,
         present: Frame,
     ) -> (Joiner, Vec<JoinerAct>) {
         let donors = holders.into_iter().map(|k| (k, None)).collect();
         let floor = at_least.map(|f| (f, cut_every.max(1)));
         let (j, acts) = Joiner::new(line, rate_hz, donors, Some(bound), floor, present, BTreeSet::new());
-        (Joiner { pass_silent: true, ..j }, acts)
+        let until = Frame(present.0.saturating_add(j.frames(TAKE_PATIENCE)));
+        (Joiner { pass_silent: !patient, patient_until: patient.then_some(until), ..j }, acts)
+    }
+
+    /// The newest frame a patient take may ask for now, for its next ask: a holder that has just re-run a stretch can't give
+    /// a state in it for a while (`NotYet`), but a newer one. Never lower than before, and the lower bound stays, so an offer for
+    /// an earlier ask still fits.
+    pub fn ask_up_to(&mut self, bound: Frame) {
+        if self.patient_until.is_some() {
+            self.fixed = self.fixed.map(|f| f.max(bound));
+        }
     }
 
     /// (M2 F5 D; design note 6.2) A history fetch: this member holds an action stamped at `at`, below its base, so
@@ -446,7 +478,7 @@ impl Joiner {
             // silence or `NotYet` gives it up. A history fetch's holders too: with no history this member's world parts from
             // the others', and its player is told that nobody has it (GitHub, 2026-12-22: both holders of a loaded machine
             // silent for 5 s, and the fetch gave up). A world taken still passes a silent holder over: a desync's ladder
-            // has its own fallbacks.
+            // has its own fallbacks, unless this machine knows its world lacks something (a patient take).
             JoinerState::Asking
                 if self.pass_silent && present.0 >= self.asked_at.0.saturating_add(self.frames(ASK_LIMIT)) =>
             {
@@ -503,6 +535,7 @@ impl Joiner {
             // while a current one went unasked). Each donor's `T_join` runs from its own first `NotYet` and never
             // restarts, so a join waits at most `T_join` plus the stagger between the donors' first asks.
             ImageRefusal::NotYet { retry_after_us } => {
+                self.at_work(donor, present);
                 let first = *self.not_yet.entry(donor).or_insert(present);
                 if present.0 >= first.0.saturating_add(self.frames(crate::join::T_JOIN)) {
                     let why = format!(
@@ -529,7 +562,24 @@ impl Joiner {
     pub fn refuse_taken(&mut self, donor: MemberKey, why: String, present: Frame) -> Vec<JoinerAct> {
         self.taken = None;
         self.standing.insert(donor);
+        if self.patient_until.is_some() {
+            let n = self.short.entry(donor).or_insert(0);
+            *n += 1;
+            if *n < SHORT_TRIES {
+                let mut acts = self.decline(donor);
+                self.deferred.push((donor, Frame(present.0.saturating_add(self.frames(NOT_YET_WAIT.1)))));
+                acts.extend(self.ask_next(present));
+                return acts;
+            }
+        }
         self.give_up_on(donor, why, present)
+    }
+
+    /// `donor` said `NotYet`, however late: for a patient take its `T_join` starts again, until [`TAKE_PATIENCE`] is over.
+    fn at_work(&mut self, donor: MemberKey, present: Frame) {
+        if self.patient_until.is_some_and(|until| present < until) {
+            self.not_yet.insert(donor, present);
+        }
     }
 
     /// The offer taken, once its checks passed, until the import ends.
@@ -616,8 +666,11 @@ impl Joiner {
                 self.not_yet(*donor, *why, present)
             }
             // pe-diverge ended that donor's ask: a deferred donor is asked again when due.
-            (ImageEvent::Refused { donor, .. }, _) => {
+            (ImageEvent::Refused { donor, why }, _) => {
                 self.standing.remove(donor);
+                if matches!(why, ImageRefusal::NotYet { .. }) && self.deferred.iter().any(|(k, _)| k == donor) {
+                    self.at_work(*donor, present);
+                }
                 Vec::new()
             }
             (ImageEvent::Imported { donor, frame, root }, JoinerState::Importing) if self.asked == Some(*donor) => {
@@ -1218,7 +1271,7 @@ mod tests {
         for why in [LostWhy::BadParts, LostWhy::Busy, LostWhy::Dropped] {
             assert!(failed(&start().on_event(&lost(&a, why), &v, Frame(7_300))), "{why:?}");
         }
-        let (mut j, _) = Joiner::take(line(), 60, vec![a.key()], None, 60, Frame(9_000), Frame(9_000));
+        let (mut j, _) = Joiner::take(line(), 60, vec![a.key()], None, 60, Frame(9_000), false, Frame(9_000));
         let _ = j.on_event(&offered(&a), &v, Frame(9_000));
         assert!(failed(&j.on_event(&lost(&a, LostWhy::Silent), &v, Frame(9_300))));
     }
@@ -1405,8 +1458,97 @@ mod tests {
             acts.iter().any(|a| matches!(a, JoinerAct::Failed(_)))
         });
         assert!(failed.is_some_and(|f| f >= end), "never answered: given up at {failed:?}, T_join is over at {end}");
-        let (mut j, _) = Joiner::take(line(), 60, vec![a.key()], None, 60, Frame(9_000), Frame(9_000));
+        let (mut j, _) = Joiner::take(line(), 60, vec![a.key()], None, 60, Frame(9_000), false, Frame(9_000));
         assert!(matches!(&j.tick(Frame(9_300))[..], [JoinerAct::Refuse { .. }, JoinerAct::Failed(_)]));
+    }
+
+    /// A patient take (a machine that knows its world lacks something) asks a silent holder again after `ASK_LIMIT`, takes
+    /// an offer that comes while another is asked, and gives a holder up at `T_join`; any other take passes it over at once.
+    #[test]
+    fn a_patient_take_asks_a_silent_holder_again_and_gives_it_up_at_t_join() {
+        let (a, b) = (id(1), id(2));
+        let v = StrictVerifier;
+        let start = |patient| {
+            let holders = vec![b.key(), a.key()];
+            Joiner::take(line(), 60, holders, None, 60, Frame(9_000), patient, Frame(9_000)).0
+        };
+        let asks = |acts: &[JoinerAct], k: MemberKey| matches!(acts, [JoinerAct::Ask { from, .. }] if *from == k);
+        let mut j = start(true);
+        assert_eq!(j.tick(Frame(9_299)), vec![]);
+        assert!(asks(&j.tick(Frame(9_300)), a.key()), "5 s: the next one");
+        assert!(j.refused.is_empty(), "nobody is passed over yet: {:?}", j.refused);
+        assert!(asks(&j.tick(Frame(9_600)), b.key()), "and the first again");
+        let at = offer(&a, vec![head(a.key(), 1, 4)]);
+        let acts = j.on_event(&ImageEvent::Offered { donor: a.key(), at }, &v, Frame(9_700));
+        assert!(acts.contains(&JoinerAct::Accept { donor: a.key() }), "the other's late offer: {acts:?}");
+        let mut j = start(true);
+        let end = 9_000 + crate::join::T_JOIN.as_secs() * 60;
+        let failed = (9_001..end + 1_200).find(|f| {
+            let acts = j.tick(Frame(*f));
+            acts.iter().any(|a| matches!(a, JoinerAct::Failed(_)))
+        });
+        assert!(failed.is_some_and(|f| f >= end), "never answered: given up at {failed:?}, T_join is over at {end}");
+        let mut j = start(false);
+        let _ = j.tick(Frame(9_300));
+        assert_eq!(j.refused.len(), 1, "an ordinary take passes the first over after 5 s: {:?}", j.refused);
+    }
+
+    /// A take of a machine that knows its world lacks something. A holder silent past 5 s is asked again, at the newest frame
+    /// by then, and its late offer is taken. A `NotYet`, late or not, starts its 30 s again, for 3 minutes. An offer turned
+    /// down for actions it lacks is asked for again, 4 times in all. Red with the bound left as it was; red with a late
+    /// `NotYet` not counted; red with the first such offer ending it.
+    #[test]
+    fn a_patient_take_goes_on_while_its_holders_are_at_work() {
+        let (a, b) = (id(1), id(2));
+        let v = StrictVerifier;
+        let hz = 60;
+        let start = |holders| Joiner::take(line(), hz, holders, None, 60, Frame(9_000), true, Frame(9_000)).0;
+        let ask = |k: &Identity, f| JoinerAct::Ask { from: k.key(), at_or_below: Frame(f), at_least: None };
+        let failed = |acts: &[JoinerAct]| acts.iter().any(|a| matches!(a, JoinerAct::Failed(_)));
+        let not_yet = |k: &Identity| {
+            let why = ImageRefusal::NotYet { retry_after_us: 100_000_000 };
+            ImageEvent::Refused { donor: k.key(), why }
+        };
+
+        let mut j = start(vec![a.key(), b.key()]);
+        j.ask_up_to(Frame(9_290));
+        assert_eq!(j.tick(Frame(9_300)), vec![ask(&b, 9_290)], "the next one, at the newest frame");
+        j.ask_up_to(Frame(8_000));
+        assert_eq!(j.tick(Frame(9_600)), vec![ask(&a, 9_290)], "the first again, never lower");
+        let at = offer(&b, vec![head(b.key(), 1, 4)]);
+        let acts = j.on_event(&ImageEvent::Offered { donor: b.key(), at }, &v, Frame(9_700));
+        assert_eq!(acts, vec![JoinerAct::Accept { donor: b.key() }], "the other's late offer");
+
+        // A says "not yet" 6 s after each ask, by when B is asked, and B is silent throughout.
+        let mut j = start(vec![a.key(), b.key()]);
+        let (mut ended, mut told) = (None, BTreeSet::from([9_000 + 6 * hz]));
+        for f in 9_001..9_000 + 400 * hz {
+            let mut acts = j.tick(Frame(f));
+            if acts.contains(&ask(&a, 9_000)) {
+                told.insert(f + 6 * hz);
+            }
+            if told.remove(&f) {
+                acts.extend(j.on_event(&not_yet(&a), &v, Frame(f)));
+            }
+            if failed(&acts) {
+                ended = Some(f - 9_000);
+                break;
+            }
+        }
+        let ended = ended.expect("it ends") / hz;
+        assert!((180..=230).contains(&ended), "given up after {ended} s");
+
+        let mut j = start(vec![a.key()]);
+        let mut f = 9_000;
+        for n in 1..=SHORT_TRIES {
+            let at = offer(&a, vec![head(a.key(), 1, 4)]);
+            let acts = j.on_event(&ImageEvent::Offered { donor: a.key(), at }, &v, Frame(f));
+            assert_eq!(acts, vec![JoinerAct::Accept { donor: a.key() }], "offer {n}");
+            let acts = j.refuse_taken(a.key(), "it lacks an action".into(), Frame(f));
+            assert_eq!(failed(&acts), n == SHORT_TRIES, "offer {n}: {acts:?}");
+            f += 2 * hz;
+            assert_eq!(j.tick(Frame(f)).contains(&ask(&a, 9_000)), n < SHORT_TRIES, "after offer {n}");
+        }
     }
 
     /// The donor serves what it holds, with each head's nonce and its signature over the frame, the heads' digest

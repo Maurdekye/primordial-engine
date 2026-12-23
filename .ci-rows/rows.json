@@ -1,0 +1,94 @@
+{
+ "rows": [
+  {
+   "name": "pass 1 tip",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "1acb40bc701f289db89dc5e246b7a70bc59caee3",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::a_re_run_goes_back_as_far_as_its_late_actions_though_someone_joined_again",
+    "--exact",
+    "--include-ignored",
+    "--nocapture",
+    "--test-threads=1"
+   ],
+   "patch": null
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "d1ed5ce9e796378bb9525d5486eb43b8a8ecfb29",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::a_re_run_goes_back_as_far_as_its_late_actions_though_someone_joined_again",
+    "--exact",
+    "--include-ignored",
+    "--nocapture",
+    "--test-threads=1"
+   ],
+   "fails": [
+    "sim::tests::a_re_run_goes_back_as_far_as_its_late_actions_though_someone_joined_again"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2 tip",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "1acb40bc701f289db89dc5e246b7a70bc59caee3",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::a_re_run_goes_back_as_far_as_its_late_actions_not_to_before_the_dropout",
+    "--exact",
+    "--include-ignored",
+    "--nocapture",
+    "--test-threads=1"
+   ],
+   "patch": null
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "d1ed5ce9e796378bb9525d5486eb43b8a8ecfb29",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::a_re_run_goes_back_as_far_as_its_late_actions_not_to_before_the_dropout",
+    "--exact",
+    "--include-ignored",
+    "--nocapture",
+    "--test-threads=1"
+   ],
+   "fails": [
+    "sim::tests::a_re_run_goes_back_as_far_as_its_late_actions_not_to_before_the_dropout"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
