@@ -1,0 +1,31 @@
+diff --git a/crates/pe-replica/src/peworld.rs b/crates/pe-replica/src/peworld.rs
+index 24cca46e5d54f98a7f17456db6ecdfe6c3666e66..3059ada534a4883a49fe88e73e7973db718db561 100644
+--- a/crates/pe-replica/src/peworld.rs
++++ b/crates/pe-replica/src/peworld.rs
+@@ -108,7 +108,7 @@ pub struct PeWorld {
+     wrote: Option<Vec<ObjectId>>,
+     /// The leaves the last `write_physics` refreshed, until taken (re-solve step 4, L4's live leaf log). Not state. Shared
+     /// by clones: after a whole write it names every object, and only L4's log ever takes it.
+-    cut_leaves: Option<Arc<CutLeaves>>,
++    cut_leaves: Option<CutLeaves>,
+     /// [`WorldModel::report_touches`]. Not state.
+     touches: bool,
+     /// Where [`WorldModel::check_kept`] is. Not state.
+@@ -1218,7 +1218,7 @@ impl WorldModel for PeWorld {
+         // The last write before a cut's root (the replica's take_root): store the leaf hash of every object written
+         // since the last cut, so this root and later ones rehash only what changed (world-model.md 6.4;
+         // @chunks-reviewer's Low on 5e7effd2). Roots are the same either way.
+-        self.cut_leaves = Some(Arc::new(self.world.refresh_tree_cache()));
++        self.cut_leaves = Some(self.world.refresh_tree_cache());
+     }
+ 
+     fn write_physics_since(
+@@ -1265,7 +1265,7 @@ impl WorldModel for PeWorld {
+     }
+ 
+     fn take_cut_leaves(&mut self) -> Option<Vec<(ObjectId, Option<Hash>)>> {
+-        self.cut_leaves.take().map(Arc::unwrap_or_clone)
++        self.cut_leaves.take()
+     }
+ 
+     fn root_with(&self, leaves: &[(ObjectId, Option<Hash>)], rows: &[crate::world::TableRowRec]) -> Option<Hash> {

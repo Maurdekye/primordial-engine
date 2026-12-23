@@ -198,14 +198,36 @@ fn a_bundle_replays_to_the_recorder_s_root_at_the_signature_frame() {
     }
 }
 
-/// D7: pe-diverge's own capture (`Diverge::capture_evidence`, as pe-app calls it on an episode's first bundle) makes a
-/// bundle that replays to the recorder's root at `at`, from the newest state it holds at or below the last frame in
-/// step.
+/// D7: pe-diverge's own capture (`Diverge::evidence_makings`, as pe-app calls it on an episode's first bundle, put
+/// together on the thread that writes it) makes a bundle that replays to the recorder's root at `at`, from the newest
+/// state it holds at or below the last frame in step. The recorder steps on in between, and holds nothing for it. With a
+/// session's hold thread, whose settings let the state be put together there, and without.
 #[test]
 fn pe_diverge_s_capture_replays_to_the_recorder_s_root() {
     let entries = scene();
-    let (mut recorder, s) = recorder(&entries);
-    let (at_root, _) = held(&mut recorder, &s, AT);
+    for threaded in [true, false] {
+        let (mut recorder, s) = recorder(&entries);
+        let (at_root, _) = held(&mut recorder, &s, AT);
+        capture_replays(if threaded { recorder.with_hold_thread(None) } else { recorder }, s, at_root);
+    }
+}
+
+/// A source that keeps no entries.
+struct Forgetful;
+
+impl EntrySource for Forgetful {
+    fn entries_at(&self, _frame: Frame) -> Option<&[SignedEntry]> {
+        None
+    }
+    fn kept_from(&self) -> Frame {
+        Frame(0)
+    }
+    fn take_changed_from(&mut self) -> Option<Frame> {
+        None
+    }
+}
+
+fn capture_replays(mut recorder: ReplicaImpl<PeWorld>, mut s: Source, at_root: Hash) {
     let mut d = pe_diverge::Diverge::new(MemberKey([1; 32]), pe_diverge::Config::default());
     let mut b = FaultBundle {
         line: LineId::origin(),
@@ -214,24 +236,31 @@ fn pe_diverge_s_capture_replays_to_the_recorder_s_root() {
         my_root: at_root,
         ..FaultBundle::default()
     };
-    assert!(d.capture_evidence(&mut b, &mut recorder, &s, SimRate::DEFAULT.hz()));
+    let makings = d.evidence_makings(&b, &mut recorder, &s, SimRate::DEFAULT.hz()).expect("a state it holds");
+    assert!(b.base.is_none(), "nothing is put together yet");
+    let next = recorder.view().frame.0 + 8;
+    recorder.advance(Frame(next), &mut s);
+    let b = std::thread::spawn(move || makings.fill(&mut b).then_some(b)).join().expect("ends").expect("filled");
     let (base, _) = b.base.expect("a base");
     assert!(base <= Frame(12), "at or below the last frame in step: {base:?}");
     assert!(!b.heads.is_empty() && b.runner.is_some());
     let r = tool::replay(&b, tool::MAX_FRAMES, false).expect("it replays");
     assert_eq!(r.at_root, Some(at_root), "this build reproduces this machine's root at `at`");
     assert_eq!(d.counters().evidence_skipped, 0);
-    // Over the bound, it is left out and counted.
+    // Over the bound, it is left out.
     let small = pe_diverge::Config { evidence_max_bytes: 64, ..pe_diverge::Config::default() };
     let mut d = pe_diverge::Diverge::new(MemberKey([1; 32]), small);
     let mut b = FaultBundle { line: LineId::origin(), at: Frame(AT), ..FaultBundle::default() };
-    assert!(!d.capture_evidence(&mut b, &mut recorder, &s, SimRate::DEFAULT.hz()));
-    assert!(b.state_at_base.is_empty());
+    let makings = d.evidence_makings(&b, &mut recorder, &s, SimRate::DEFAULT.hz()).expect("a state it holds");
+    assert!(!makings.fill(&mut b) && b.state_at_base.is_empty());
+    // Without the entries up to `at` a replay is impossible: counted.
+    b.last_in_step = Some(Frame(12));
+    assert!(d.evidence_makings(&b, &mut recorder, &Forgetful, SimRate::DEFAULT.hz()).is_none());
     assert_eq!(d.counters().evidence_skipped, 1);
 }
 
 /// The capture's cost (divergence.md 6's open [I], and @coordinator-opus's ask before any damping): pe-diverge's
-/// `capture_evidence` on the M1 pit at 200 and 500 balls, on the simulation thread, timed three times each. A
+/// evidence on the M1 pit at 200 and 500 balls, the simulation thread's part and the writer's, timed three times each. A
 /// measurement, printed; it asserts only that each capture succeeds. Release only.
 #[test]
 #[cfg_attr(debug_assertions, ignore = "a timing: release only")]
@@ -248,7 +277,8 @@ fn the_capture_s_cost_on_the_m1_pit() {
             members: (0..2).map(|i| (keys().key(i), perm::ADMIN | perm::EDIT)).collect(),
         };
         let world = pe_world::preset::m1_session(&session, BlobStore::default()).expect("the pit");
-        let (mut recorder, s) = recorder_of(world, &[]);
+        let (recorder, s) = recorder_of(world, &[]);
+        let mut recorder = recorder.with_hold_thread(None);
         let mut times = Vec::new();
         let mut bytes = 0;
         for _ in 0..3 {
@@ -260,8 +290,10 @@ fn the_capture_s_cost_on_the_m1_pit() {
                 ..FaultBundle::default()
             };
             let t = std::time::Instant::now();
-            assert!(d.capture_evidence(&mut b, &mut recorder, &s, SimRate::DEFAULT.hz()), "{balls} balls");
-            times.push(t.elapsed());
+            let makings = d.evidence_makings(&b, &mut recorder, &s, SimRate::DEFAULT.hz()).expect("a state it holds");
+            let here = t.elapsed();
+            assert!(makings.fill(&mut b), "{balls} balls");
+            times.push((here, t.elapsed() - here));
             bytes = b.state_at_base.len() + b.entries.iter().map(Bytes::len).sum::<usize>();
         }
         println!("capture at {balls} balls: {times:?}, {bytes} bytes of evidence");

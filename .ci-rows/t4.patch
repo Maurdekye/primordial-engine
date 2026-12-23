@@ -1,0 +1,15 @@
+diff --git a/crates/pe-physics/src/groups_digest.rs b/crates/pe-physics/src/groups_digest.rs
+index 166cc1422ad85c353b47f8880cf20df27cb5834b..a74b23ed394ea07c5478056d719c50552615652c 100644
+--- a/crates/pe-physics/src/groups_digest.rs
++++ b/crates/pe-physics/src/groups_digest.rs
+@@ -234,7 +234,9 @@ impl PhysicsTree {
+         };
+         let mut changes: Vec<(ObjectId, Option<Hash>)> = Vec::new();
+         was_statics.diff(statics, |id, _, now| changes.push((id, now.map(|s| s.digest(id)))));
+-        tree.statics = Trie::with(tree.statics.as_ref(), &changes);
++        if from.is_none() {
++            tree.statics = Trie::with(tree.statics.as_ref(), &changes);
++        }
+ 
+         // A saved group holds one or more of the hash's groups, each keyed by its least member. Those of every saved group
+         // that went go first: a group that comes may be keyed by a body that was the first of another before.

@@ -1,0 +1,15 @@
+diff --git a/crates/pe-physics/src/groups_digest.rs b/crates/pe-physics/src/groups_digest.rs
+index 166cc1422ad85c353b47f8880cf20df27cb5834b..7330fd71453db7529eb50ed432c90e4e3ede8650 100644
+--- a/crates/pe-physics/src/groups_digest.rs
++++ b/crates/pe-physics/src/groups_digest.rs
+@@ -241,9 +241,9 @@ impl PhysicsTree {
+         let (mut changes, mut came) = (BTreeMap::new(), Vec::new());
+         was_groups.diff(groups, |_, was, now| {
+             changes.extend(was.into_iter().flat_map(|g| g.digests()).map(|d| (d.key, None)));
++            changes.extend(now.into_iter().flat_map(|g| g.digests()).map(|d| (d.key, Some(Hash(d.hash)))));
+             came.extend(now);
+         });
+-        changes.extend(came.into_iter().flat_map(|g| g.digests()).map(|d| (d.key, Some(Hash(d.hash)))));
+         tree.groups = Trie::with(tree.groups.as_ref(), &changes.into_iter().collect::<Vec<_>>());
+         tree
+     }

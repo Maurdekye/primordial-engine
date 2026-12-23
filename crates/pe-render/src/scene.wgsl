@@ -143,7 +143,7 @@ fn fs_outline(i: VOut) -> @location(0) vec4<f32> {
 // test. Flat overlays use a unit quad. Curved ones map horizontal UV to an angle about local Y.
 struct OverlayU {
     model: mat4x4<f32>,
-    arc: vec4<f32>,
+    arc: vec4<f32>,         // the total angle, the strips, width over height, how much the world behind is blurred
 };
 
 @group(2) @binding(0) var<uniform> ov: OverlayU;
@@ -223,4 +223,23 @@ fn fs_face(i: FOut) -> @location(0) vec4<f32> {
     }
     let n = select(-i.normal, i.normal, ahead);
     return vec4<f32>(finish(shade_at(i.world, n, i.eye, t.rgb, vec3<f32>(0.0), i.rough, 0.0), i.world, i.eye), 1.0);
+}
+
+// The blurred world behind an overlay (backdrop.rs), under all of them: as large as the overlay, with round corners,
+// fading in from its edges over PATCH_FADE of its shorter side. The picture holds what the target does, encoded alike,
+// so it goes back as it was read.
+@group(3) @binding(0) var world_blurred: texture_2d_array<f32>;
+@group(3) @binding(1) var world_smooth: sampler;
+
+const PATCH_FADE: f32 = 0.08;
+const BLURRED_SMALLER: f32 = 8.0;   // backdrop.rs, SMALLER
+
+@fragment
+fn fs_backdrop(i: OOut/*VIEW*/) -> @location(0) vec4<f32> {
+    let half = 0.5 * vec2<f32>(max(ov.arc.z, 1.0), max(1.0 / ov.arc.z, 1.0));
+    let inside = half - abs(2.0 * i.uv - 1.0) * half;       // from the nearest edges, the shorter side being 1
+    let out = length(max(vec2<f32>(PATCH_FADE) - inside, vec2<f32>(0.0)));
+    let shown = ov.arc.w * (1.0 - smoothstep(0.0, PATCH_FADE, out));
+    let uv = i.clip.xy / (BLURRED_SMALLER * vec2<f32>(textureDimensions(world_blurred)));
+    return vec4<f32>(textureSampleLevel(world_blurred, world_smooth, uv, VIEW_INDEX, 0.0).rgb, shown);
 }

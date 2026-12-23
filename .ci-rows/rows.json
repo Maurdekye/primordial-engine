@@ -1,0 +1,279 @@
+{
+ "rows": [
+  {
+   "name": "pass 1 tip",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "285042157d905b954e1d30342ee5f031fcfbb222",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-seams",
+    "--lib",
+    "trie"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2 tip",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "285042157d905b954e1d30342ee5f031fcfbb222",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-physics",
+    "--test",
+    "physics_tree",
+    "--test",
+    "saved_rows",
+    "--test",
+    "meshes"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 3 tip",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "285042157d905b954e1d30342ee5f031fcfbb222",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-physics",
+    "--lib",
+    "groups_digest"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 4 tip",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "285042157d905b954e1d30342ee5f031fcfbb222",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-world",
+    "--lib",
+    "tree"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 5 tip",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "285042157d905b954e1d30342ee5f031fcfbb222",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-world",
+    "--test",
+    "tree",
+    "--test",
+    "preset"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 6 tip",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "285042157d905b954e1d30342ee5f031fcfbb222",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "f6e_tests"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 7 tip",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "285042157d905b954e1d30342ee5f031fcfbb222",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-replica",
+    "--test",
+    "logic",
+    "--test",
+    "rerun"
+   ],
+   "patch": null
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "9e69271a460e05be7dcbab0b492f1383b3535991",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "-p",
+    "pe-replica",
+    "--test",
+    "idle_ticks"
+   ],
+   "fails": [
+    "a_tick_at_rest_asks_for_no_more_in_a_larger_world"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 8 tip",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "285042157d905b954e1d30342ee5f031fcfbb222",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "-p",
+    "pe-replica",
+    "--test",
+    "idle_ticks"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 9 tip",
+   "kind": "pass",
+   "platform": "windows-x64",
+   "tree": "285042157d905b954e1d30342ee5f031fcfbb222",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "-p",
+    "pe-replica",
+    "--test",
+    "idle_ticks"
+   ],
+   "patch": null
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "0e226220fb6dd458741596507abec83cd268c6cf",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-physics",
+    "--test",
+    "physics_tree",
+    "a_tree_costs_what_differs"
+   ],
+   "fails": [
+    "a_tree_costs_what_differs"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "095ad7ea43372002efcc52068aae47ddda6a91c7",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-physics",
+    "--test",
+    "physics_tree",
+    "a_kept_tree_is_the_one_made_anew"
+   ],
+   "fails": [
+    "a_kept_tree_is_the_one_made_anew"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "361dd0d7526f1a74f4c0f8233241a44bfe2a0832",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-physics",
+    "--test",
+    "physics_tree",
+    "a_kept_tree_is_the_one_made_anew"
+   ],
+   "fails": [
+    "a_kept_tree_is_the_one_made_anew"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "133bfd8ed37978ee49388dd529d41d096dcd7dd6",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-physics",
+    "--lib",
+    "the_check_finds_a_wrong_entry_and_keeps_no_tree_after_it"
+   ],
+   "fails": [
+    "the_check_finds_a_wrong_entry_and_keeps_no_tree_after_it"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 6",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "e6d6cb57e05bd29498c7b9ec382d12cb2502fec4",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-physics",
+    "--lib",
+    "the_check_finds_a_wrong_entry_and_keeps_no_tree_after_it"
+   ],
+   "fails": [
+    "the_check_finds_a_wrong_entry_and_keeps_no_tree_after_it"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "red 7",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "9827fa6683b75d4fb3ae6b5de6df3ab92a5b9d80",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-seams",
+    "--lib",
+    "a_changed_trie_is_the_one_built_anew"
+   ],
+   "fails": [
+    "a_changed_trie_is_the_one_built_anew"
+   ],
+   "patch": "t7.patch"
+  }
+ ]
+}

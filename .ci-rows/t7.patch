@@ -1,0 +1,12 @@
+diff --git a/crates/pe-seams/src/trie.rs b/crates/pe-seams/src/trie.rs
+index 5e931e59eed4788ca1661b644cdaece8e8c8e4c6..32534783ee3bcc3bc69630f9be882dbd5c0ab3e4 100644
+--- a/crates/pe-seams/src/trie.rs
++++ b/crates/pe-seams/src/trie.rs
+@@ -148,7 +148,6 @@ impl Trie {
+                     _ if same => Some(t.clone()),
+                     0 => None,
+                     // An inner node has two children at least: a single one takes its place.
+-                    1 => kids.pop().map(|(_, c)| c),
+                     _ => Some(Trie::inner(t.low, depth, kids)),
+                 }
+             }

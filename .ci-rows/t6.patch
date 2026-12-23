@@ -1,0 +1,13 @@
+diff --git a/crates/pe-physics/src/groups_digest.rs b/crates/pe-physics/src/groups_digest.rs
+index 166cc1422ad85c353b47f8880cf20df27cb5834b..8094e336afedb7dfaace3fa279a5ddd28a3b1340 100644
+--- a/crates/pe-physics/src/groups_digest.rs
++++ b/crates/pe-physics/src/groups_digest.rs
+@@ -210,7 +210,7 @@ impl PhysicsTree {
+         let body = |id| Some(statics.get(&id)?.digest(id));
+         let [members, leaves, walls, wall_leaves] = round;
+         go(members, &|at| groups.members_after(at, ROUND), moving, &group);
+-        go(leaves, &|at| Trie::ids_after(moving, at, ROUND), moving, &group);
++        go(leaves, &|_| Vec::new(), moving, &group);
+         let walls_after = |at: Option<ObjectId>| {
+             let from = at.map_or_else(|| statics.iter(), |id| statics.iter_after(id));
+             from.take(ROUND).map(|(&id, _)| id).collect()

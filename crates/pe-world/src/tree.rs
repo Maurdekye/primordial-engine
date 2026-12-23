@@ -1,19 +1,21 @@
 //! The hash tree (world-model.md 6): object records and leaves, the world tables, the config hash, the canonical
 //! path-compressed 16-way trie per domain, and the S2 [`Tree`] calls on a world.
 //!
-//! The byte-level definitions are 6.6's; every node's hash is `pe_seams::Node::hash`, the one definition. This first
-//! version computes from the rows and tables each time a tree is built: no hash is cached, so [`Tree::verify`] has
-//! nothing to compare and always passes. The incremental leaf cache (6.4) comes later, measured first.
+//! The byte-level definitions are 6.6's; every node's hash is `pe_seams::Node::hash`, the one definition. Each object's leaf
+//! hash is kept with the object (6.4), and a tree starts from the last one built ([`LastTree`]), so it costs what changed
+//! since. A few of the kept entries are checked each time ([`check`]), all of them by [`Tree::verify`].
 
 use pe_core::commit::Hasher;
 use pe_core::coords::PosRow;
 use pe_core::{Hash, LineId, MemberKey, ObjectId, Pos};
-use pe_seams::{DomainId, Frame, LeafKey, Mismatch, Nibbles, Node, Record, Tree, TreePath};
-use pe_sim::{ComponentDesc, ComponentId, FieldKind, RowVersion, WorldTransform};
+use pe_seams::{DomainId, Frame, LeafKey, Mismatch, Nibbles, Node, Record, Tree, TreePath, Trie};
+use pe_sim::{Component, ComponentDesc, ComponentId, FieldKind, RowVersion, SimStore, WorldTransform};
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use crate::components::BodyState;
 use crate::components::ids;
 use crate::putback::Read;
 use crate::world::World;
@@ -184,12 +186,18 @@ pub struct BaseRows {
 /// The next take's id ([`CutRows::take`]).
 static NEXT_TAKE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-/// The object-keyed tables at a history's last cut (L4 (b) ruling E): the cut's frame and the tables as they were, which
-/// share what wasn't written since. Not state.
+/// The object-keyed tables at a history's last cut (L4 (b) ruling E): the cut's frame and the tables as they were. Not
+/// state.
 #[derive(Clone, Debug)]
 pub(crate) struct CutBase {
     at: Frame,
     take: u64,
+    tables: KeptTables,
+}
+
+/// The object-keyed tables as they were, sharing what wasn't written since.
+#[derive(Clone, Debug)]
+struct KeptTables {
     claims: Arc<BTreeMap<ObjectId, crate::world::Claim>>,
     tombstones: Arc<crate::stones::Stones>,
     inputs: Arc<crate::input::InputTables>,
@@ -198,8 +206,18 @@ pub(crate) struct CutBase {
     registry: Arc<pe_sim::Registry>,
 }
 
-impl CutBase {
-    fn tables(&self) -> ObjectTables<'_> {
+impl KeptTables {
+    fn of(w: &World) -> KeptTables {
+        KeptTables {
+            claims: w.claims.clone(),
+            tombstones: w.tombstones.clone(),
+            inputs: w.inputs.clone(),
+            per_player: w.per_player.clone(),
+            registry: w.store.registry().clone(),
+        }
+    }
+
+    fn view(&self) -> ObjectTables<'_> {
         ObjectTables {
             claims: &self.claims,
             tombstones: &self.tombstones,
@@ -292,6 +310,36 @@ impl ObjectTables<'_> {
         };
         out.sort_unstable();
         out.dedup();
+        out
+    }
+
+    /// The rows of table `t`, one of [`BY_OBJECT`], under the leaf `id` ([`leaf_object`]), in key order.
+    fn leaf_rows(&self, t: u8, id: ObjectId) -> Entries {
+        if t == table::FIELD_MODES && id == ObjectId::NONE {
+            return self.per_player.wide_mode_entries();
+        }
+        self.rows_of(t, id)
+    }
+
+    /// The first `most` leaves of table `t`, one of [`BY_OBJECT`], after `after` (from the first with `None`), in id order.
+    fn leaves_after(&self, t: u8, after: Option<ObjectId>, most: usize) -> Vec<ObjectId> {
+        match t {
+            table::TOMBSTONES => {
+                let from = after.map_or_else(|| self.tombstones.iter(), |id| self.tombstones.iter_after(id));
+                from.map(|(&id, _)| id).take(most).collect()
+            }
+            table::FIELD_MODES => self.per_player.mode_leaves_after(after).take(most).collect(),
+            table::FEED => self.per_player.feed_objects_after(after).take(most).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The leaves of table `t`, one of [`BY_OBJECT`], that may not be the same in both, in id order.
+    fn leaves_changed(&self, before: ObjectTables<'_>, t: u8) -> Vec<ObjectId> {
+        let mut out = self.changed_since(before, t);
+        if t == table::FIELD_MODES && !self.per_player.same_wide_modes(before.per_player) {
+            out.insert(0, ObjectId::NONE);
+        }
         out
     }
 
@@ -742,18 +790,9 @@ impl World {
         rows: &[TableRow],
     ) -> Hash {
         debug_assert!(leaves.windows(2).all(|w| w[0].0 < w[1].0), "leaves in id order, no repeats");
-        let mut items: BTreeMap<ObjectId, Hash> =
-            (self.store.objects()).map(|id| (id, self.object_hash(id).expect("a live object has a record"))).collect();
-        for &(id, h) in leaves {
-            match h {
-                Some(h) => items.insert(id, h),
-                None => items.remove(&id),
-            };
-        }
-        let items: Vec<(ObjectId, Nibbles, Hash)> =
-            items.into_iter().map(|(id, h)| (id, Nibbles::of_id(id), h)).collect();
-        let trie = (!items.is_empty()).then(|| Trie::build(&items, 0));
-        WorldTree::with_trie_rows(self, domain, trie, rows).root
+        let mut tries = tries_of(self);
+        tries.objects = Trie::with(tries.objects.as_ref(), leaves);
+        WorldTree::with_tries_rows(Cow::Borrowed(self), domain, tries, rows).root
     }
 
     /// Every row of the object-keyed tables ([`TABLE_SIDES`]) whose key names one of `ids`, with its value, by table
@@ -811,17 +850,9 @@ impl World {
     pub fn take_cut_rows(&mut self, at: Frame) -> CutRows {
         let old = self.cut_base.take();
         let now = self.object_tables();
-        let rows = old.as_deref().map_or_else(|| now.all(), |b| now.rows_since(b.tables()));
+        let rows = old.as_deref().map_or_else(|| now.all(), |b| now.rows_since(b.tables.view()));
         let take = NEXT_TAKE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.cut_base = Some(Arc::new(CutBase {
-            at,
-            take,
-            claims: self.claims.clone(),
-            tombstones: self.tombstones.clone(),
-            inputs: self.inputs.clone(),
-            per_player: self.per_player.clone(),
-            registry: self.store.registry().clone(),
-        }));
+        self.cut_base = Some(Arc::new(CutBase { at, take, tables: KeptTables::of(self) }));
         let base = old.map_or(RowsBase::Full, |b| RowsBase::Since { frame: b.at, take: b.take });
         CutRows { take, base, rows }
     }
@@ -832,7 +863,7 @@ impl World {
     /// tables, which may hold a value written after that take and written back before the next.
     pub fn cut_base_rows(&self) -> Option<BaseRows> {
         let b = self.cut_base.as_deref()?;
-        Some(BaseRows { frame: b.at, take: b.take, rows: b.tables().all() })
+        Some(BaseRows { frame: b.at, take: b.take, rows: b.tables.view().all() })
     }
 
     /// Rehashes every object from its rows alone and compares it with its cached leaf (@diverge-eng's R-H3): the
@@ -953,146 +984,356 @@ impl World {
 
     /// The S2 tree of this world as one domain (6.2), computed from the rows and tables now.
     pub fn tree(&self, domain: DomainId) -> WorldTree<'_> {
-        WorldTree::new(self, domain)
+        WorldTree::new(Cow::Borrowed(self), domain)
     }
 
-    /// The world root of this world as one domain (6.2).
+    /// [`Self::tree`], owning the state it reads: to keep beside it for as long as it is served.
+    pub fn into_tree(self, domain: DomainId) -> WorldTree<'static> {
+        WorldTree::new(Cow::Owned(self), domain)
+    }
+
+    /// The world root of this world as one domain (6.2). It starts from the last tree built of this world or a clone of it
+    /// ([`LastTree`]), so it costs the objects and rows that differ from that one's.
     pub fn root_hash(&self, domain: DomainId) -> Hash {
         self.tree(domain).root
+    }
+
+    /// [`Self::root_hash`] with every leaf and node of every trie made anew: the same root, for a check on the kept ones.
+    pub fn root_hash_anew(&self, domain: DomainId) -> Hash {
+        WorldTree::with_tries_rows(Cow::Borrowed(self), domain, tries_from_rows(self), &[]).root
+    }
+
+    /// What the checks of the kept tries and body rows found since this was last asked, in this world and its clones
+    /// ([`LastTree`]).
+    pub fn take_kept_check(&self) -> KeptCheck {
+        std::mem::take(&mut self.last_tree.slot().found)
+    }
+
+    /// The next few of the `BodyState` rows, going round, against those of the bodies they are of: `after` lists the bodies
+    /// after an id, `held` gives a body's row. Whether all were right; if not, nothing is kept any more ([`LastTree`]).
+    pub(crate) fn check_body_rows(
+        &self,
+        after: &dyn Fn(Option<ObjectId>, usize) -> Vec<ObjectId>,
+        held: &dyn Fn(ObjectId) -> Option<BodyState>,
+    ) -> bool {
+        let mut round = self.last_tree.get().round;
+        let mut found = KeptCheck::default();
+        let [bodies, rows] = &mut round.bodies;
+        found.go(
+            bodies,
+            |at| after(at, ROUND),
+            |id| {
+                let (want, is) =
+                    (held(id).filter(|row| self.store.exists(id) && row.is_finite()), self.store.get::<BodyState>(id));
+                want.as_ref().map(bytemuck::bytes_of) == is.map(bytemuck::bytes_of)
+            },
+        );
+        // A row left over, of a body that is gone or has none.
+        let after = |at| self.store.rows_after(BodyState::ID, at).map(|(id, _)| id).take(ROUND).collect();
+        found.go(rows, after, |id| held(id).is_some());
+        !self.last_tree.checked(|r| r.bodies = round.bodies, found)
+    }
+
+    /// Whether rows and tries may be taken from an earlier state's: no check has found a wrong one.
+    pub(crate) fn may_keep(&self) -> bool {
+        !self.last_tree.slot().off
     }
 }
 
 /// A table's record (6.6): `count u64 ‖ lp(key) ‖ lp(value) …`, in key order. Its hash adds the context and index.
-pub fn table_record(entries: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
+pub fn table_record<K: AsRef<[u8]>, V: AsRef<[u8]>>(entries: &[(K, V)]) -> Vec<u8> {
     let mut b = (entries.len() as u64).to_le_bytes().to_vec();
     for (k, v) in entries {
-        lp(&mut b, k);
-        lp(&mut b, v);
+        lp(&mut b, k.as_ref());
+        lp(&mut b, v.as_ref());
     }
     b
 }
 
-/// A table's hash (6.6): `H("pe.table" ‖ index u8 ‖ record)`.
-pub fn table_hash(index: u8, record: &[u8]) -> Hash {
-    let mut h = Hasher::new("pe.table");
-    h.write_u8(index).write(record);
+/// A table's hash from its record (6.6): `H("pe.table" ‖ index u8 ‖ record)`, or a tree's over the record's rows by object
+/// for the tables of [`BY_OBJECT`]. `None` for a record of one of those that no world has: one that doesn't decode, whose
+/// rows aren't in strict key order, or with a key of another shape.
+pub fn table_hash(index: u8, record: &[u8]) -> Option<Hash> {
+    if BY_OBJECT.contains(&index) {
+        let entries = crate::import::table_entries(record)?;
+        return Some(table_tree_hash(index, table_trie(index, &entries)?.as_ref()));
+    }
+    Some(flat_hash("pe.table", index, record))
+}
+
+fn flat_hash(context: &'static str, index: u8, bytes: &[u8]) -> Hash {
+    let mut h = Hasher::new(context);
+    h.write_u8(index).write(bytes);
     h.finish()
 }
 
-/// One node of the canonical trie, with its hash.
-enum Trie {
-    Leaf { id: ObjectId, object_hash: Hash, hash: Hash },
-    Inner { prefix: Nibbles, children: Vec<(u8, Trie)>, hash: Hash },
+/// The tables that grow with objects nobody touches. Each is hashed as the canonical trie (6.2) with a leaf for every
+/// object a row of it names, so a changed object costs its own rows and the nodes above them. The others grow with members,
+/// scripts and what players hold or do, and are hashed whole.
+const BY_OBJECT: [u8; 3] = [table::TOMBSTONES, table::FIELD_MODES, table::FEED];
+
+/// The leaf a row of table `index`, one of [`BY_OBJECT`], counts to: the object its key names. A whole component's mode
+/// names none and counts to the zero id's, which no object has. `None` for a key of another shape.
+fn leaf_object(index: u8, key: &[u8]) -> Option<ObjectId> {
+    let (id, named) = match (index, key.len()) {
+        (table::TOMBSTONES, 16) | (table::FEED, 66) => (object_at(key, 0)?, true),
+        (table::FIELD_MODES, 35) if key[18] < 2 => (object_at(key, 19)?, key[18] == 1),
+        _ => return None,
+    };
+    (named == (id != ObjectId::NONE)).then_some(id)
 }
 
-impl Trie {
-    fn hash(&self) -> Hash {
-        match self {
-            Trie::Leaf { hash, .. } | Trie::Inner { hash, .. } => *hash,
-        }
-    }
+#[cfg(test)]
+thread_local! {
+    /// The table rows this thread hashed into leaves.
+    static ROWS_HASHED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
-    fn node(&self) -> Node {
-        match self {
-            Trie::Leaf { id, object_hash, .. } => Node::Leaf { id: *id, object_hash: *object_hash },
-            Trie::Inner { prefix, children, .. } => {
-                Node::Inner { prefix: prefix.clone(), children: children.iter().map(|(n, c)| (*n, c.hash())).collect() }
-            }
-        }
-    }
+/// The leaf of these rows of table `index`, all of one object and in key order: `None` for no rows.
+fn rows_leaf<K: AsRef<[u8]>, V: AsRef<[u8]>>(index: u8, rows: &[(K, V)]) -> Option<Hash> {
+    #[cfg(test)]
+    ROWS_HASHED.set(ROWS_HASHED.get() + rows.len() as u64);
+    (!rows.is_empty()).then(|| flat_hash("pe.table.rows", index, &table_record(rows)))
+}
 
-    /// The canonical trie over `items` (sorted by id, at least one), all sharing their first `depth` nibbles (6.2):
-    /// a leaf alone, otherwise an inner node at the depth where the first and last ids first differ.
-    fn build(items: &[(ObjectId, Nibbles, Hash)], depth: usize) -> Trie {
-        if let [(id, _, object_hash)] = items {
-            let hash = Node::Leaf { id: *id, object_hash: *object_hash }.hash().expect("a leaf always hashes");
-            return Trie::Leaf { id: *id, object_hash: *object_hash, hash };
-        }
-        let (first, last) = (items[0].1.as_slice(), items[items.len() - 1].1.as_slice());
-        let d = (depth..Nibbles::MAX).find(|&d| first[d] != last[d]).expect("distinct ids differ in some nibble");
-        let mut children = Vec::new();
-        let mut at = 0;
-        while at < items.len() {
-            let n = items[at].1.as_slice()[d];
-            let end = at + items[at..].iter().take_while(|x| x.1.as_slice()[d] == n).count();
-            children.push((n, Trie::build(&items[at..end], d + 1)));
-            at = end;
-        }
-        let prefix = Nibbles::new(first[..d].to_vec()).expect("a prefix of an id");
-        let node =
-            Node::Inner { prefix: prefix.clone(), children: children.iter().map(|(n, c)| (*n, c.hash())).collect() };
-        let hash = node.hash().expect("a canonical inner node always hashes");
-        Trie::Inner { prefix, children, hash }
+/// The trie over all rows of table `index`, one of [`BY_OBJECT`]. `None` as [`table_hash`] has it.
+fn table_trie<K: AsRef<[u8]>, V: AsRef<[u8]>>(index: u8, entries: &[(K, V)]) -> Option<Option<Arc<Trie>>> {
+    type Pair<'a> = (&'a [u8], &'a [u8]);
+    if !entries.windows(2).all(|w| w[0].0.as_ref() < w[1].0.as_ref()) {
+        return None;
     }
+    let mut by_object: BTreeMap<ObjectId, Vec<Pair<'_>>> = BTreeMap::new();
+    for (k, v) in entries {
+        by_object.entry(leaf_object(index, k.as_ref())?).or_default().push((k.as_ref(), v.as_ref()));
+    }
+    Some(Trie::new(by_object.iter().filter_map(|(&id, rows)| Some((id, rows_leaf(index, rows)?)))))
+}
 
-    /// The node covering `prefix` (6.5): the shallowest one whose own prefix starts with it, with the nodes above
-    /// it on the way down.
-    fn covering<'t>(&'t self, prefix: &Nibbles, path: &mut Vec<&'t Trie>) -> Option<&'t Trie> {
-        match self {
-            Trie::Leaf { id, .. } => Nibbles::of_id(*id).starts_with(prefix).then_some(self),
-            Trie::Inner { prefix: p, children, .. } => {
-                if p.starts_with(prefix) {
-                    return Some(self);
-                }
-                if !prefix.starts_with(p) {
-                    return None;
-                }
-                let n = prefix.as_slice()[p.len()];
-                let (_, child) = children.iter().find(|(c, _)| *c == n)?;
-                path.push(self);
-                child.covering(prefix, path)
-            }
-        }
+fn table_tree_hash(index: u8, trie: Option<&Arc<Trie>>) -> Hash {
+    flat_hash("pe.table.tree", index, &Trie::root_hash(trie).0)
+}
+
+/// The tries of a world's tree: its objects', and those of the tables of [`BY_OBJECT`], in that order.
+#[derive(Clone, Debug, Default)]
+struct Tries {
+    objects: Option<Arc<Trie>>,
+    tables: [Option<Arc<Trie>>; BY_OBJECT.len()],
+}
+
+/// The last tries built, with what they are of. A world's clones share the place, so a root on another thread, a tree
+/// served to a joining player and the next root start from each other's. Any state may come next, an older one too: what
+/// differs is found by comparing the two, not from marks.
+///
+/// Tries made from the last ones are checked in a few places before they are used, going round ([`check`]), and so are the
+/// body rows taken from an earlier state ([`World::check_body_rows`]). Once one was wrong nothing is kept here any more and
+/// every trie is made anew from the rows: what went wrong once may again, and a wrong root takes its player out of step
+/// with the others.
+#[derive(Clone, Default)]
+pub(crate) struct LastTree(Arc<std::sync::Mutex<Kept>>);
+
+#[derive(Clone, Default)]
+struct Kept {
+    last: Option<Arc<KeptTrie>>,
+    round: Round,
+    /// Since the last [`World::take_kept_check`].
+    found: KeptCheck,
+    /// A check found something wrong.
+    off: bool,
+}
+
+/// How many entries a check looks at of each kind.
+const ROUND: usize = 16;
+
+/// Where the checks go on, after which id: what should be there, and what is.
+#[derive(Clone, Copy, Debug, Default)]
+struct Round {
+    objects: [Option<ObjectId>; 2],
+    tables: [[Option<ObjectId>; 2]; BY_OBJECT.len()],
+    bodies: [Option<ObjectId>; 2],
+}
+
+/// How many kept entries were compared with the rows they stand for, and how many of them were wrong: a fault, though the
+/// root given out then was right already.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KeptCheck {
+    pub compared: usize,
+    pub wrong: usize,
+}
+
+impl KeptCheck {
+    /// The next ids after `at`, which moves on, or to the start again after the last.
+    fn go(
+        &mut self,
+        at: &mut Option<ObjectId>,
+        next: impl FnOnce(Option<ObjectId>) -> Vec<ObjectId>,
+        right: impl Fn(ObjectId) -> bool,
+    ) {
+        let ids = next(*at);
+        *at = ids.last().copied().filter(|_| ids.len() == ROUND);
+        self.compared += ids.len();
+        self.wrong += ids.into_iter().filter(|&id| !right(id)).count();
     }
 }
 
-/// A world's canonical objects trie (6.2), `None` with no objects.
-fn trie_of(world: &World) -> Option<Trie> {
-    let items: Vec<(ObjectId, Nibbles, Hash)> = world
-        .store
-        .objects()
-        .map(|id| (id, Nibbles::of_id(id), world.object_hash(id).expect("a live object has a record")))
-        .collect();
-    (!items.is_empty()).then(|| Trie::build(&items, 0))
+struct KeptTrie {
+    store: SimStore,
+    tables: KeptTables,
+    tries: Tries,
+}
+
+impl std::fmt::Debug for LastTree {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LastTree").finish_non_exhaustive()
+    }
+}
+
+impl LastTree {
+    fn slot(&self) -> std::sync::MutexGuard<'_, Kept> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn get(&self) -> Kept {
+        self.slot().clone()
+    }
+
+    fn keep(&self, to: KeptTrie) {
+        let to = Some(Arc::new(to));
+        // What isn't kept is freed with the lock given back.
+        let _freed = {
+            let mut kept = self.slot();
+            if kept.off { to } else { std::mem::replace(&mut kept.last, to) }
+        };
+    }
+
+    fn forget(&self) {
+        let _freed = self.slot().last.take();
+    }
+
+    /// A check went on (`round` notes where) and found this. Whether nothing is kept any more, on what this one found or one
+    /// on another thread: then what was made from the last tries can't be trusted either.
+    fn checked(&self, round: impl FnOnce(&mut Round), found: KeptCheck) -> bool {
+        let (off, _freed) = {
+            let mut kept = self.slot();
+            round(&mut kept.round);
+            kept.found.compared += found.compared;
+            kept.found.wrong += found.wrong;
+            kept.off |= found.wrong > 0;
+            (kept.off, if kept.off { kept.last.take() } else { None })
+        };
+        off
+    }
+}
+
+/// A world's canonical tries (6.2, 6.6), from the last ones built ([`LastTree`]): only objects and rows written since are
+/// looked at.
+fn tries_of(world: &World) -> Tries {
+    let Kept { last, mut round, off, .. } = world.last_tree.get();
+    let tries = match last {
+        None if off => tries_from_rows(world),
+        None => tries_anew(world, |id| world.object_hash(id)),
+        Some(last) => {
+            let leaf = |id| (id, world.store.exists(id).then(|| world.object_hash(id)).flatten());
+            let changes: Vec<_> = world.store.records_differ(&last.store).into_iter().map(leaf).collect();
+            let (now, before) = (world.object_tables(), last.tables.view());
+            let table = |i: usize| {
+                let t = BY_OBJECT[i];
+                let changed = now.leaves_changed(before, t);
+                let changes: Vec<_> = changed.into_iter().map(|id| (id, rows_leaf(t, &now.leaf_rows(t, id)))).collect();
+                Trie::with(last.tries.tables[i].as_ref(), &changes)
+            };
+            let tries = Tries {
+                objects: Trie::with(last.tries.objects.as_ref(), &changes),
+                tables: std::array::from_fn(table),
+            };
+            let found = check(world, &tries, &mut round);
+            let off = world.last_tree.checked(|r| (r.objects, r.tables) = (round.objects, round.tables), found);
+            if off { tries_from_rows(world) } else { tries }
+        }
+    };
+    world.last_tree.keep(KeptTrie { store: world.store.clone(), tables: KeptTables::of(world), tries: tries.clone() });
+    tries
+}
+
+/// The next few entries of each trie against what they stand for in `world`, from where `round` stands: each object's leaf
+/// made anew from its rows, and the same of each table by object, with the nodes above them hashed again; and whether what
+/// the tries have is there at all, or an entry left over would never be found. It costs the same whatever the world holds.
+fn check(world: &World, tries: &Tries, round: &mut Round) -> KeptCheck {
+    let mut found = KeptCheck::default();
+    let (store, trie) = (&world.store, tries.objects.as_ref());
+    let [live, leaves] = &mut round.objects;
+    let after = |at| store.rows_after(ComponentId::NODE, at).map(|(id, _)| id).take(ROUND).collect();
+    found.go(live, after, |id| Trie::holds(trie, id, leaf_in(store, id)));
+    found.go(leaves, |at| Trie::ids_after(trie, at, ROUND), |id| store.exists(id));
+
+    let rows = world.object_tables();
+    for ((&t, trie), [named, leaves]) in BY_OBJECT.iter().zip(&tries.tables).zip(&mut round.tables) {
+        let (trie, leaf) = (trie.as_ref(), |id| rows_leaf(t, &rows.leaf_rows(t, id)));
+        found.go(named, |at| rows.leaves_after(t, at, ROUND), |id| Trie::holds(trie, id, leaf(id)));
+        found.go(leaves, |at| Trie::ids_after(trie, at, ROUND), |id| !rows.leaf_rows(t, id).is_empty());
+    }
+    found
+}
+
+/// [`tries_of`] with every node and leaf made anew from the rows.
+fn tries_from_rows(world: &World) -> Tries {
+    tries_anew(world, |id| leaf_in(&world.store, id))
+}
+
+/// [`tries_of`] with every node made anew, each object's leaf from `leaf`.
+fn tries_anew(world: &World, leaf: impl Fn(ObjectId) -> Option<Hash>) -> Tries {
+    let hash = |id| (id, leaf(id).expect("a live object has a record"));
+    let table = |i: usize| {
+        let t = BY_OBJECT[i];
+        table_trie(t, &world.table_entries(t)).expect("a world's own rows are in order, each under its key")
+    };
+    Tries { objects: Trie::new(world.store.objects().map(hash)), tables: std::array::from_fn(table) }
 }
 
 /// pe-world's S2 tree on one world state (6.2, 6.5): built from the rows and tables when made.
 pub struct WorldTree<'a> {
-    world: &'a World,
+    world: Cow<'a, World>,
     domain: DomainId,
-    trie: Option<Trie>,
+    tries: Tries,
     tables: Vec<Hash>,
     config: Hash,
     root: Hash,
 }
 
 impl<'a> WorldTree<'a> {
-    fn new(world: &'a World, domain: DomainId) -> WorldTree<'a> {
-        WorldTree::with_trie(world, domain, trie_of(world))
+    fn new(world: Cow<'a, World>, domain: DomainId) -> WorldTree<'a> {
+        let tries = tries_of(&world);
+        WorldTree::with_tries_rows(world, domain, tries, &[])
     }
 
-    /// The tree with `trie` as its objects part ([`World::root_hash_with`]).
-    fn with_trie(world: &'a World, domain: DomainId, trie: Option<Trie>) -> WorldTree<'a> {
-        WorldTree::with_trie_rows(world, domain, trie, &[])
-    }
-
-    /// The tree with `trie` as its objects part and `rows` put into its tables ([`World::root_hash_with_rows`]).
-    fn with_trie_rows(world: &'a World, domain: DomainId, trie: Option<Trie>, rows: &[TableRow]) -> WorldTree<'a> {
+    /// The tree with `tries` as its tries and `rows` put into its tables ([`World::root_hash_with_rows`]).
+    fn with_tries_rows(world: Cow<'a, World>, domain: DomainId, mut tries: Tries, rows: &[TableRow]) -> WorldTree<'a> {
+        for (&t, trie) in BY_OBJECT.iter().zip(&mut tries.tables) {
+            let leaf = |r: &TableRow| leaf_object(t, &r.key).expect("a row under its table's key");
+            let ids: BTreeSet<ObjectId> = rows.iter().filter(|r| r.table == t).map(leaf).collect();
+            let with = |id: ObjectId| {
+                let given: Vec<TableRow> = rows.iter().filter(|r| r.table == t && leaf(r) == id).cloned().collect();
+                (id, rows_leaf(t, &with_rows(world.object_tables().leaf_rows(t, id), t, &given)))
+            };
+            *trie = Trie::with(trie.as_ref(), &ids.into_iter().map(with).collect::<Vec<_>>());
+        }
         let tables: Vec<Hash> = (0..table::COUNT as u8)
             .map(|i| {
+                if let Some(at) = BY_OBJECT.iter().position(|&t| t == i) {
+                    return table_tree_hash(i, tries.tables[at].as_ref());
+                }
                 let entries = world.table_entries(i);
                 let entries = if rows.iter().any(|r| r.table == i) { with_rows(entries, i, rows) } else { entries };
-                table_hash(i, &table_record(&entries))
+                flat_hash("pe.table", i, &table_record(&entries))
             })
             .collect();
         let config = Hash::of("pe.config", &world.config_bytes());
-        let mut t = WorldTree { world, domain, trie, tables, config, root: Hash::ZERO };
+        let mut t = WorldTree { world, domain, tries, tables, config, root: Hash::ZERO };
         t.root = t.world_node().hash().expect("one domain is in order");
         t
     }
 
     fn objects_root(&self) -> Hash {
-        self.trie.as_ref().map_or_else(|| Node::Empty.hash().expect("empty hashes"), Trie::hash)
+        Trie::root_hash(self.tries.objects.as_ref())
     }
 
     fn domain_node(&self) -> Node {
@@ -1113,11 +1354,7 @@ impl<'a> WorldTree<'a> {
     }
 
     fn objects_node(&self, prefix: &Nibbles) -> Node {
-        let mut path = Vec::new();
-        match self.trie.as_ref().and_then(|t| t.covering(prefix, &mut path)) {
-            Some(n) => n.node(),
-            None => Node::Empty,
-        }
+        Trie::node_at(self.tries.objects.as_ref(), prefix)
     }
 }
 
@@ -1136,6 +1373,8 @@ impl Tree for WorldTree<'_> {
             TreePath::Tables => Some(self.tables_node()),
             TreePath::Domain(d) => (*d == self.domain).then(|| self.domain_node()),
             TreePath::Objects { domain, prefix } => (*domain == self.domain).then(|| self.objects_node(prefix)),
+            // pe-physics's: the world has only what they come to.
+            TreePath::Physics(_) | TreePath::Statics { .. } | TreePath::Groups { .. } => None,
         }
     }
 
@@ -1146,7 +1385,7 @@ impl Tree for WorldTree<'_> {
                 LeafKey::Object(id) => {
                     let Some(bytes) = self.world.object_record(id) else { continue };
                     let mut path = Vec::new();
-                    let Some(trie) = &self.trie else { continue };
+                    let Some(trie) = &self.tries.objects else { continue };
                     if trie.covering(&Nibbles::of_id(id), &mut path).is_none() {
                         continue;
                     }
@@ -1171,10 +1410,22 @@ impl Tree for WorldTree<'_> {
         ids.iter().map(|&id| (id, self.world.object_hash(id))).collect()
     }
 
-    /// Every cached leaf against its rows (6.4). The tables, the config and the inner nodes are computed fresh for
-    /// each tree, so only the leaves can disagree.
+    /// Every cached leaf against its rows (6.4), then the tries, whose nodes may be an earlier tree's, against ones made
+    /// anew. A wrong one is no longer kept. The other tables and the config are computed fresh for each tree.
     fn verify(&self) -> Result<(), Mismatch> {
-        self.world.verify_tree_cache(self.domain)
+        self.world.verify_tree_cache(self.domain)?;
+        let anew = tries_anew(&self.world, |id| self.world.object_hash(id));
+        let differ = |cached: &Option<Arc<Trie>>, computed: &Option<Arc<Trie>>, path: TreePath| {
+            let (cached, computed) = (Trie::root_hash(cached.as_ref()), Trie::root_hash(computed.as_ref()));
+            if cached == computed {
+                return Ok(());
+            }
+            self.world.last_tree.forget();
+            Err(Mismatch { path, cached, computed })
+        };
+        let prefix = Nibbles::new(Vec::new()).expect("no nibbles");
+        differ(&self.tries.objects, &anew.objects, TreePath::Objects { domain: self.domain, prefix })?;
+        self.tries.tables.iter().zip(&anew.tables).try_for_each(|(a, b)| differ(a, b, TreePath::Tables))
     }
 
     /// The blobs these leaves need (3.4; S2 v1.8), as far as this machine has the bytes, in ascending order of hash:
@@ -1186,9 +1437,9 @@ impl Tree for WorldTree<'_> {
             keys.iter().filter_map(|k| if let LeafKey::Object(id) = k { Some(*id) } else { None }).collect();
         let tombstones = keys.contains(&LeafKey::Table(table::TOMBSTONES));
         let mut refs: std::collections::BTreeSet<_> =
-            crate::inline::state_refs(self.world, &ids, tombstones).into_keys().collect();
+            crate::inline::state_refs(&self.world, &ids, tombstones).into_keys().collect();
         if keys.contains(&LeafKey::Table(table::MODULES)) {
-            refs.extend(crate::inline::archive_refs(self.world));
+            refs.extend(crate::inline::archive_refs(&self.world));
         }
         (refs.iter()).filter_map(|r| self.world.blobs().get(r)).map(|b| bytes::Bytes::copy_from_slice(&b)).collect()
     }
@@ -1234,15 +1485,12 @@ impl StateDiff {
 impl World {
     /// What differs between `before` and `self` (6.2's tree; the frame is not compared). The objects come from the two
     /// tries, descending only where hashes differ, so the walk is linear in what changed (times the trie's depth).
-    /// The tries themselves are built from the leaf caches (6.4), rehashing only objects written since the last
-    /// refresh, but with O(n) inner nodes until the tree is incremental [I]. The tables are compared by entry.
+    /// The tries themselves start from the last ones built ([`LastTree`]). The tables are compared by entry, those of
+    /// [`BY_OBJECT`] only where their tries differ.
     pub fn changed_since(&self, before: &World) -> StateDiff {
         let mut objects = BTreeSet::new();
-        match (trie_of(before), trie_of(self)) {
-            (Some(a), Some(b)) => Trie::diff(&a, &b, &mut objects),
-            (Some(t), None) | (None, Some(t)) => t.leaves(&mut objects),
-            (None, None) => {}
-        }
+        let (was, is) = (tries_of(before), tries_of(self));
+        Trie::diff(was.objects.as_ref(), is.objects.as_ref(), &mut objects);
         let mut reads = BTreeSet::new();
         for &x in &objects {
             let (was, is) = (before.store.exists(x), self.store.exists(x));
@@ -1267,7 +1515,19 @@ impl World {
         }
         let mut tables = Vec::new();
         for i in 0..table::COUNT as u8 {
-            let (a, b) = (before.table_entries(i), self.table_entries(i));
+            let (a, b) = match BY_OBJECT.iter().position(|&t| t == i) {
+                None => (before.table_entries(i), self.table_entries(i)),
+                Some(at) => {
+                    let mut ids = BTreeSet::new();
+                    Trie::diff(was.tables[at].as_ref(), is.tables[at].as_ref(), &mut ids);
+                    let of = |w: &World| {
+                        let mut e: Entries = ids.iter().flat_map(|&id| w.object_tables().leaf_rows(i, id)).collect();
+                        e.sort_unstable();
+                        e
+                    };
+                    (of(before), of(self))
+                }
+            };
             if a == b {
                 continue;
             }
@@ -1363,92 +1623,6 @@ fn table_read(index: u8, key: &[u8]) -> Option<Read> {
         }),
         _ => return None,
     })
-}
-
-impl Trie {
-    /// The nibbles this node covers: a leaf's whole id, an inner node's prefix.
-    fn prefix(&self) -> Nibbles {
-        match self {
-            Trie::Leaf { id, .. } => Nibbles::of_id(*id),
-            Trie::Inner { prefix, .. } => prefix.clone(),
-        }
-    }
-
-    /// Every leaf beneath this node.
-    fn leaves(&self, out: &mut BTreeSet<ObjectId>) {
-        match self {
-            Trie::Leaf { id, .. } => {
-                out.insert(*id);
-            }
-            Trie::Inner { children, .. } => children.iter().for_each(|(_, c)| c.leaves(out)),
-        }
-    }
-
-    /// The ids whose leaf is in one of `a` and `b` only, or differs. Equal hashes cover equal subtrees (a node's hash
-    /// binds its prefix and children), so only differing paths are walked.
-    fn diff(a: &Trie, b: &Trie, out: &mut BTreeSet<ObjectId>) {
-        if a.hash() == b.hash() {
-            return;
-        }
-        let (pa, pb) = (a.prefix(), b.prefix());
-        match (a, b) {
-            (Trie::Inner { children: ca, .. }, Trie::Inner { children: cb, .. }) if pa == pb => {
-                let (mut i, mut j) = (0, 0);
-                while i < ca.len() || j < cb.len() {
-                    match (ca.get(i), cb.get(j)) {
-                        (Some((n, x)), Some((m, y))) if n == m => {
-                            Trie::diff(x, y, out);
-                            i += 1;
-                            j += 1;
-                        }
-                        (Some((n, x)), Some((m, _))) if n < m => {
-                            x.leaves(out);
-                            i += 1;
-                        }
-                        (Some(_) | None, Some((_, y))) => {
-                            y.leaves(out);
-                            j += 1;
-                        }
-                        (Some((_, x)), None) => {
-                            x.leaves(out);
-                            i += 1;
-                        }
-                        (None, None) => unreachable!("the loop runs while either has a child"),
-                    }
-                }
-            }
-            // Two leaves of one id (equal prefixes: a leaf's is all 32 nibbles, an inner node's shorter).
-            _ if pa == pb => a.leaves(out),
-            _ if pa.len() < pb.len() && pb.starts_with(&pa) => Trie::descend(a, b, pa.len(), out),
-            _ if pb.len() < pa.len() && pa.starts_with(&pb) => Trie::descend(b, a, pb.len(), out),
-            // Disjoint prefixes: nothing in common.
-            _ => {
-                a.leaves(out);
-                b.leaves(out);
-            }
-        }
-    }
-
-    /// `shallow` is an inner node whose prefix is a strict prefix of `deep`'s: `deep` pairs with its child at the
-    /// next nibble; every other child, and `deep` if there is none, differs whole.
-    fn descend(shallow: &Trie, deep: &Trie, at: usize, out: &mut BTreeSet<ObjectId>) {
-        let Trie::Inner { children, .. } = shallow else {
-            unreachable!("a leaf's prefix is a whole id, which no other prefix extends")
-        };
-        let n = deep.prefix().as_slice()[at];
-        let mut paired = false;
-        for (c, t) in children {
-            if *c == n {
-                paired = true;
-                Trie::diff(t, deep, out);
-            } else {
-                t.leaves(out);
-            }
-        }
-        if !paired {
-            deep.leaves(out);
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1737,7 +1911,11 @@ mod table_row_tests {
         Arc::make_mut(&mut x.claims).remove(&c);
         Arc::make_mut(&mut x.inputs).grounds.remove(&c);
         rows_for(&mut x, a, c, 7);
+        let mode = ModeKey { component: crate::components::ids::APPEARANCE, field: 0, object: Some(a) };
+        let row = ModeRow { mode: Mode::Decoupled, selector: Selector::Any };
+        Arc::make_mut(&mut x.per_player).modes.insert(mode, row);
         let changed = x.object_rows_changed_since(&w);
+        assert!(BY_OBJECT.iter().all(|t| changed.iter().any(|r| r.table == *t)), "each table with a tree of its own");
         assert!(changed.iter().all(|r| row_object(r.table, &r.key).is_some()), "only object-keyed rows");
         assert!(changed.iter().any(|r| r.value.is_none()), "the removed rows, as None");
         assert_ne!(x.root_hash(D), r);
@@ -1745,6 +1923,205 @@ mod table_row_tests {
         assert_ne!(w.root_hash_with_rows(D, &[], &changed[1..]), x.root_hash(D), "one row short: not its root");
         assert!(w.object_rows_changed_since(&w.clone()).is_empty(), "a state shares its tables with its clone");
         assert!(x.object_rows_changed_since(&x).is_empty());
+    }
+
+    /// The kept table tries are the ones made anew: after a value, a deleted object and a mode were written, changed and taken
+    /// out, a whole component's mode too, for a clone from before (a rollback), and once a component of a deleted object was
+    /// described. Red with the whole component's modes or the registry left out of the comparison.
+    #[test]
+    fn the_kept_tables_are_the_ones_made_anew() {
+        let same = |w: &World, what: &str| {
+            assert_eq!(w.root_hash(D), w.root_hash_anew(D), "{what}");
+            w.tree(D).verify().expect(what);
+            // In a world this small the check going round finds and mends any wrong entry before it shows in a root.
+            assert_eq!(w.take_kept_check().wrong, 0, "{what}: a kept entry was wrong");
+            w.root_hash(D)
+        };
+        let (mut w, [a, b, c]) = pit();
+        let bare = same(&w, "no rows");
+        rows_for(&mut w, a, b, 1);
+        let one = same(&w, "a's rows, and a whole component's mode");
+        let before = w.clone();
+        rows_for(&mut w, c, b, 2);
+        rows_for(&mut w, a, b, 3);
+        assert_ne!(same(&w, "c's too, and a's changed"), one);
+
+        let component = crate::components::ids::APPEARANCE;
+        let wide = ModeKey { component, field: 1, object: None };
+        let row = |selector| ModeRow { mode: Mode::Decoupled, selector };
+        let mut roots = BTreeSet::from([same(&w, "as it was")]);
+        Arc::make_mut(&mut w.per_player).modes.insert(wide, row(Selector::Latest));
+        assert!(roots.insert(same(&w, "the component's mode changed")));
+        Arc::make_mut(&mut w.per_player).modes.remove(&wide);
+        assert!(roots.insert(same(&w, "and gone")));
+
+        let spot = ComponentId(0x5907_7E57);
+        let at = Pos::ORIGIN.checked_add(pe_core::Offset([1.0, 2.0, 3.0])).unwrap().to_row();
+        let held = (spot, bytemuck::bytes_of(&at).to_vec(), RowVersion::default());
+        Arc::make_mut(&mut w.tombstones).change(&a, |t| t.rows.push(held)).unwrap();
+        same(&w, "a deleted object with a row nobody described");
+        let entry = |w: &World| w.object_tables().leaf_rows(table::TOMBSTONES, a);
+        let undescribed = entry(&w);
+        let desc = ComponentDesc::new(spot, "Spot", vec![pe_sim::FieldDesc::new("at", FieldKind::Pos, 0, 1)]);
+        w.store.register(desc.unwrap()).unwrap();
+        assert_ne!(entry(&w), undescribed, "it now has the bytes its description says");
+        same(&w, "and described");
+
+        assert_eq!(same(&before, "a rollback"), one);
+        for id in [a, c] {
+            Arc::make_mut(&mut w.tombstones).remove(&id);
+            Arc::make_mut(&mut w.per_player).drop_object(id);
+        }
+        same(&w, "all of it gone");
+        let tables = |w: &World| w.tree(D).tables;
+        let (now, none) = (tables(&w), tables(&pit().0));
+        assert!(BY_OBJECT.iter().all(|&t| now[usize::from(t)] == none[usize::from(t)]), "as if never there");
+        assert_ne!(bare, one);
+    }
+
+    /// A kept entry is spoiled by hand, an object's or a table's: wrong, missing or left over. The check finds it within one
+    /// round, the root given out then is right already, no tree is kept after it, and it's counted once. Red with an entry's
+    /// kind left out of the check.
+    #[test]
+    fn a_wrong_kept_entry_is_found_and_no_tree_is_kept_after_it() {
+        let nobody = ObjectId::from_u128(77 << 64);
+        let wrong = Some(Hash([9; 32]));
+        // Which trie (`None`: the objects'), whether the entry is one that is there, and what it becomes.
+        let kinds = [None, Some(0), Some(1), Some(2)];
+        for (at, there, to) in kinds.into_iter().flat_map(|k| [(k, true, wrong), (k, true, None), (k, false, wrong)]) {
+            let (mut w, [a, b, c]) = pit();
+            rows_for(&mut w, a, b, 1);
+            rows_for(&mut w, c, b, 2);
+            // More of each than one check looks at, so that finding it may take a full round.
+            for n in 0..40_u128 {
+                let id = ObjectId::from_u128((n + 1) << 100 | 5);
+                w.store.create(id).unwrap();
+                rows_for(&mut w, id, b, 3);
+            }
+            let right = w.root_hash_anew(D);
+            for _ in 0..40 {
+                assert_eq!(w.root_hash(D), right);
+            }
+            let clean = w.take_kept_check();
+            assert!(clean.compared > 4 * 40 && clean.wrong == 0, "{clean:?}");
+            assert_eq!(w.take_kept_check(), KeptCheck::default(), "each counted once");
+
+            let last = w.last_tree.get().last.expect("kept");
+            let mut tries = last.tries.clone();
+            let trie = at.map_or(&mut tries.objects, |i: usize| &mut tries.tables[i]);
+            *trie = Trie::with(trie.as_ref(), &[(if there { c } else { nobody }, to)]);
+            w.last_tree.keep(KeptTrie { store: last.store.clone(), tables: KeptTables::of(&w), tries });
+            let found = (0..100).find(|_| {
+                let root = w.root_hash(D);
+                let found = w.take_kept_check().wrong > 0;
+                assert_eq!(root == right, found, "wrong until it's found, and right with it");
+                found
+            });
+            assert!(found.is_some(), "{at:?}, {there}, {to:?}: not found");
+            assert!(w.last_tree.get().last.is_none() && !w.may_keep(), "no longer kept");
+            assert_eq!((w.clone().root_hash(D), w.last_tree.get().last.is_none()), (right, true), "nor after the next");
+            assert_eq!(w.take_kept_check(), KeptCheck::default(), "nothing kept, nothing to check");
+        }
+    }
+
+    /// Body rows taken from an earlier state's are compared with the bodies: a wrong one, one missing and one of no body are
+    /// each found within one round, and from then on the rows are to be written whole. Red with either half of the check left
+    /// out.
+    #[test]
+    fn a_wrong_kept_body_row_is_found() {
+        let id = |n: u32| ObjectId::from_u128(u128::from(n + 1) << 100 | 5);
+        let row = |n: u32| BodyState { sleep_time: n as f32, ..BodyState::default() };
+        // Bodies 0 to 39, objects 0 to 49.
+        let held = |i: ObjectId| (0..40).find(|&n| id(n) == i).map(row);
+        let after = |at: Option<ObjectId>, most: usize| -> Vec<ObjectId> {
+            (0..40).map(id).filter(|&i| at.is_none_or(|a| i > a)).take(most).collect()
+        };
+        let mut w = World::new(0, BlobStore::default());
+        (0..50).for_each(|n| w.store.create(id(n)).unwrap());
+        w.write_physics(&(0..40).map(|n| (id(n), row(n))).collect::<Vec<_>>(), Hash([1; 32]));
+        for _ in 0..5 {
+            let mut next = w.clone();
+            assert!(next.write_physics_since(&w, &[], Hash([1; 32]), &after, &held));
+        }
+        let clean = w.take_kept_check();
+        assert!(clean.compared >= 2 * 40 && clean.wrong == 0, "{clean:?}");
+        for (n, to) in [(33, Some(row(1))), (33, None), (45, Some(row(1)))] {
+            let mut last = w.clone();
+            last.last_tree = LastTree::default();
+            match to {
+                Some(row) => last.store.insert(id(n), row).unwrap(),
+                None => drop(last.store.remove_raw(BodyState::ID, id(n))),
+            }
+            let mut next = last.clone();
+            let mut write = || next.write_physics_since(&last, &[], Hash([1; 32]), &after, &held);
+            assert!((0..4).any(|_| !write()), "body {n}, {to:?}: not found");
+            assert_eq!(last.take_kept_check().wrong, 1);
+            assert!(!write(), "from then on they are written whole");
+        }
+    }
+
+    /// (Isolation Invariance) One object's new value hashes its own rows and the nodes above it, however many objects have
+    /// values. Red with a table's trie built anew, or its rows gone over.
+    #[test]
+    fn a_changed_row_hashes_its_object_and_the_nodes_above_it_alone() {
+        let hashed = |n: u64| {
+            let id = |i: u64| {
+                ObjectId::from_u128(u128::from_le_bytes(Hash::of("t", &i.to_le_bytes()).0[..16].try_into().unwrap()))
+            };
+            let value = |i: u64, v: u8| {
+                let key = FeedKey { object: id(i), component: crate::components::ids::APPEARANCE, field: 0, member: M };
+                (key, FeedValue { value: vec![v; 4], frame: Frame(1), index: 1 })
+            };
+            let mut w = World::new(0, BlobStore::default());
+            for i in 0..n {
+                w.store.create(id(i)).unwrap();
+                let (k, v) = value(i, 1);
+                Arc::make_mut(&mut w.per_player).feed.insert(k, v);
+            }
+            let was = w.root_hash(D);
+            let counts = || (pe_seams::trie::nodes_hashed(), ROWS_HASHED.get());
+            let before = counts();
+            let (k, v) = value(7, 2);
+            Arc::make_mut(&mut w.per_player).feed.insert(k, v);
+            assert_ne!(w.root_hash(D), was);
+            let after = counts();
+            (after.0 - before.0, after.1 - before.1)
+        };
+        let ((few, rows), (many, rows_of_many)) = (hashed(256), hashed(8_192));
+        // And those the check looks at, as many whatever the world holds.
+        assert_eq!((rows, rows_of_many), (1 + ROUND as u64, 1 + ROUND as u64));
+        assert!(few >= 2 && many <= few + 3, "{few} nodes among 256 objects, {many} among 8,192");
+    }
+
+    /// A table's record gives the hash the tree has, and one no world has gives none: rows out of order, a row twice, a key
+    /// of another shape, an object row for the zero id, a byte too many. Red with a row for the zero id let through.
+    #[test]
+    fn a_table_s_record_gives_its_hash_or_none() {
+        let (mut w, [a, b, c]) = pit();
+        rows_for(&mut w, a, b, 1);
+        rows_for(&mut w, c, b, 2);
+        let tables = w.tree(D).tables;
+        for t in 0..table::COUNT as u8 {
+            let entries = w.table_entries(t);
+            assert_eq!(table_hash(t, &table_record(&entries)), Some(tables[usize::from(t)]), "table {t}");
+        }
+        for t in BY_OBJECT {
+            let good = w.table_entries(t);
+            assert!(good.len() >= 2, "table {t} has rows");
+            let refused =
+                |rows: Entries, why: &str| assert_eq!(table_hash(t, &table_record(&rows)), None, "{t}: {why}");
+            refused(good.iter().rev().cloned().collect(), "out of order");
+            refused(vec![good[0].clone(), good[0].clone()], "a row twice");
+            let long = [&good[0].0[..], &[0]].concat();
+            refused(vec![(long, good[0].1.clone())], "a longer key");
+            // Of the modes, one of an object's: a whole component's has the zero id by right.
+            let of_object = |k: &[u8]| leaf_object(t, k) != Some(ObjectId::NONE);
+            let mut zero = good.iter().rfind(|r| of_object(&r.0)).expect("an object's row").0.clone();
+            let at = if t == table::FIELD_MODES { 19 } else { 0 };
+            zero[at..at + 16].fill(0);
+            refused(vec![(zero, Vec::new())], "an object's row for the zero id");
+            assert_eq!(table_hash(t, &[&table_record(&good)[..], &[0]].concat()), None, "{t}: a byte too many");
+        }
     }
 
     /// Copying some objects' rows from another state gives that state's rows for them and keeps every other row.
@@ -1785,6 +2162,42 @@ mod unit_tests {
     use super::*;
     use crate::components::{Shape, engine_registry, ids};
     use pe_sim::{Component, FieldDesc};
+
+    /// The root that starts from the last tree is the one made anew: after a write, a new object and one gone, for a clone
+    /// taken before them (a rollback), and on both sides once the two have parted. Red with a change left out of the
+    /// comparison.
+    #[test]
+    fn a_root_from_the_last_tree_is_the_one_made_anew() {
+        let domain = DomainId(0);
+        let same = |w: &World, what: &str| {
+            assert_eq!(w.root_hash(domain), w.root_hash_anew(domain), "{what}");
+            w.tree(domain).verify().expect(what);
+            // In a world this small the check going round finds and mends any wrong entry before it shows in a root.
+            assert_eq!(w.take_kept_check().wrong, 0, "{what}: a kept entry was wrong");
+        };
+        let id = |n: u128| ObjectId::from_u128(n << 96 | n);
+        let mut w = World::new(0, crate::world::BlobStore::default());
+        same(&w, "no object");
+        for n in 1..40 {
+            w.store.create(id(n)).unwrap();
+            w.store.insert(id(n), pe_sim::Transform::at(Pos::ORIGIN)).unwrap();
+        }
+        same(&w, "40 objects");
+        let before = w.clone();
+        w.store.get_mut::<pe_sim::Transform>(id(7)).unwrap().scale = [2.0; 3];
+        same(&w, "a write");
+        assert_ne!(w.root_hash(domain), before.root_hash(domain));
+        w.store.destroy(id(9)).unwrap();
+        w.store.create(id(50)).unwrap();
+        same(&w, "one gone, one new");
+        same(&before, "a rollback");
+        w.refresh_tree_cache();
+        same(&w, "the other line again");
+        let mut other = before;
+        other.store.get_mut::<pe_sim::Transform>(id(3)).unwrap().scale = [3.0; 3];
+        same(&other, "a third line");
+        same(&w, "and back");
+    }
 
     /// world-model.md 3.6: the engine's units are in the registry, and a unit is part of the hashed description.
     #[test]

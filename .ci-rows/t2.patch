@@ -1,0 +1,14 @@
+diff --git a/crates/pe-physics/src/groups_digest.rs b/crates/pe-physics/src/groups_digest.rs
+index 166cc1422ad85c353b47f8880cf20df27cb5834b..caee57501206bb7eeba3ebd002f4a3841f40efa6 100644
+--- a/crates/pe-physics/src/groups_digest.rs
++++ b/crates/pe-physics/src/groups_digest.rs
+@@ -177,7 +177,8 @@ impl PhysicsTree {
+     /// The tree of a saved state's groups and statics, `world` being its own record: from `last`, and kept there. If a
+     /// part of it looked at is wrong, it's made anew, and so is every later one ([`LastTree`]).
+     pub(crate) fn of(world: Vec<u8>, statics: &Statics, groups: &Groups, last: &LastTree) -> PhysicsTree {
+-        let (from, mut round) = last.get();
++        let (_, mut round) = last.get();
++        let from: Option<Arc<LastState>> = None;
+         let mut tree = PhysicsTree::made(&world, statics, groups, from.as_deref());
+         if from.is_some() {
+             let found = tree.check(statics, groups, &mut round);

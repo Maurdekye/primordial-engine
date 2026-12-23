@@ -1,0 +1,13 @@
+diff --git a/crates/pe-physics/src/groups_digest.rs b/crates/pe-physics/src/groups_digest.rs
+index 166cc1422ad85c353b47f8880cf20df27cb5834b..07a96990b3eb2dbb2c88eb03a9cfc36ecc2c5352 100644
+--- a/crates/pe-physics/src/groups_digest.rs
++++ b/crates/pe-physics/src/groups_digest.rs
+@@ -179,7 +179,7 @@ impl PhysicsTree {
+     pub(crate) fn of(world: Vec<u8>, statics: &Statics, groups: &Groups, last: &LastTree) -> PhysicsTree {
+         let (from, mut round) = last.get();
+         let mut tree = PhysicsTree::made(&world, statics, groups, from.as_deref());
+-        if from.is_some() {
++        if false {
+             let found = tree.check(statics, groups, &mut round);
+             if last.checked(round, found) {
+                 tree = PhysicsTree::made(&world, statics, groups, None);
