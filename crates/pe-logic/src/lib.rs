@@ -43,7 +43,8 @@ pub use runtime::Settings;
 /// - 5: methods run (logic.md 3.8).
 /// - 6: a script makes a limited number of objects (logic.md 4.4), and can ask how many more.
 /// - 7: a script is given zeros for the hash in a body's row (logic.md 3.2).
-pub const RESULT_VERSION: u32 = 7;
+/// - 8: `pe.query_near` is paid for by what is near its centre, not by the world's size (logic.md 3.4).
+pub const RESULT_VERSION: u32 = 8;
 
 /// The wasmtime release pe-logic runs on, as pinned in the workspace manifest (`=50.0.1`). A test checks it against
 /// Cargo.lock.

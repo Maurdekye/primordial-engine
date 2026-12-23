@@ -403,6 +403,9 @@ pub fn apply_order<'a>(
 /// What a world model keeps of a state for [`WorldModel::view_changed`].
 pub type ViewMark = Box<dyn Any + Send + Sync>;
 
+/// What a world model keeps of a state for [`WorldModel::physical_changed`].
+pub type PhysicalMark = Arc<dyn Any + Send + Sync>;
+
 /// pe-world, as the replica drives it (replica.md 3 and 8.1). Every call is deterministic in the state and its
 /// arguments.
 ///
@@ -503,6 +506,10 @@ pub trait WorldModel: Send {
     fn logic_stage(&mut self, _frame: Frame, _stage: Stage, _runner: &mut dyn ScriptRunner) -> LogicFx {
         LogicFx::default()
     }
+    /// Whether the logic stages from here on say what each script touched and read ([`LogicFx::scripts`]). It costs a step
+    /// for each of a script's objects, so only a replica that reads it asks for it. No default: a wrapper that didn't pass
+    /// it on would report no touches, and a re-solve would leave scripts out.
+    fn report_touches(&mut self, on: bool);
     /// Each row of the modules table: its asset, its module (the metered bytes' hash, `author_module`) and its
     /// activation frame, for the replica's vote holds (S2 v1.7). Shared scripts only: a replica without a runner refuses
     /// to step a world that has any. A model without scripts, the default, has none.
@@ -566,7 +573,21 @@ pub trait WorldModel: Send {
     /// of any models in this process, mean equal results, and a key that differs says only that the result may have
     /// changed. With one, [`hands::sync`](crate::hands::sync) reads `physical` again, and runs its stale-body pass,
     /// only when something it depends on changed (E4). `None` (the default): every step reads and runs both.
-    fn physical_key(&self) -> Option<[u64; 4]> {
+    fn physical_key(&self) -> Option<[u64; 5]> {
+        None
+    }
+    /// Whether `id` is one of [`physical`](WorldModel::physical)'s objects.
+    fn is_physical(&self, id: ObjectId) -> bool {
+        self.physical().contains(&id)
+    }
+    /// Its state now, to find later which objects became physical or stopped being it: cheap to take and to hold.
+    /// `None`, the default, keeps nothing.
+    fn physical_mark(&self) -> Option<PhysicalMark> {
+        None
+    }
+    /// The objects whose answer to [`is_physical`](WorldModel::is_physical) can be another than in the state `mark` was
+    /// taken of, whichever of the two came first. `None` if the model can't tell.
+    fn physical_changed(&self, _mark: &PhysicalMark) -> Option<Vec<ObjectId>> {
         None
     }
     /// Every `Hand` row, in id order.
@@ -690,6 +711,12 @@ pub trait WorldModel: Send {
     /// rule never lets a player claim what it stands on (world-model.md 8.1; the 2026-11-28 live test). A world
     /// without that rule (the mock) ignores it.
     fn write_grounds(&mut self, _grounds: &[(ObjectId, Option<ObjectId>)]) {}
+    /// Once in each new live frame, in released games too: a few more objects, going round, where what the model keeps
+    /// beside its state to find it by is compared with the state, and put right if it's wrong. How many it compared, and how
+    /// many were wrong: any is a fault of the engine. It costs the same however large the world is. The default keeps nothing.
+    fn check_kept(&mut self) -> (u64, u64) {
+        (0, 0)
+    }
     /// Repairs out-of-limit transforms that trusted code wrote, and returns how many: nonzero is a fault (3.1).
     fn maintain_transforms(&mut self) -> u32;
     /// At a cut frame, before the root: every bound body's `BodyState`, and the domain's `physics_global`. It replaces

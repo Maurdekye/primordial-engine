@@ -1470,14 +1470,30 @@ World
 
 ### 5.2 Snapshots and roots
 
-- Kept: a snapshot shares the store's copy-on-write buffers and costs one reference per column
-  [V `crates/pe-sim/src/snapshot.rs:1-12`].
-- **Evolved** (plan 2.1; file 04, A6), about 500 lines of internals:
-  - **copy-on-write per block,** not per whole column: a column is split into blocks of rows (256 rows, [I]); the
-    first write after a snapshot copies one block. Today it copies the whole column [V `column.rs:43-48`];
-  - **a dirty bit per block, and a cached hash per object,** so a hash at a cut costs what changed since the last
-    cut, not the world (6.4);
-  - the world tables are copy-on-write too, so `save` stays a handful of reference counts.
+- Kept: a snapshot shares the store's rows and costs one reference per column.
+- **As built (Isolation Invariance, v0.3.0): saving, going back, writing and comparing cost what changed, never what
+  the world holds.**
+  - **Each column is a tree over the object ids** (`pe_core::idmap::IdTree`) whose leaves hold up to 16 rows. Two
+    states share every leaf neither has written since. The first write to a shared leaf copies that leaf and the few
+    nodes above it. The tree's shape follows from the ids alone, never from the order of the edits.
+  - **The rows' edit versions lie in a tree of their own,** and so do the cached object hashes (6.4), the objects whose
+    hash is stale, and the roots of the hierarchy. The object list is the `Node` column.
+  - **An object's place among its siblings** is counted in a tree beside the links (`pe-sim/order.rs`), so moving to a
+    place, deleting and undoing don't walk the folder. It says what the links say, and it is no state.
+  - **No caller gets a column as one piece of memory.** `SimStore::rows` walks it in id order and can jump ahead
+    (`Rows::seek`); `get` reads one row.
+  - **What differs between two states** is found by passing over what they share: `keep_rows` and `keep_columns` keep a
+    state's rows, `changed_since`, `changed_rows` and `same_rows` compare. The comparison holds between any two states,
+    whatever led from one to the other, so nothing has to note a write. The pass at the end of a frame
+    (`maintain_transforms`), the grab search and the hand sync find their work this way.
+  - **The deleted objects, the per-player field modes and the published values** lie by object in the same tree. The
+    other world tables are small maps, copied on the first write after a save: members, what players hold and do, and
+    scripts.
+  - **What is kept beside the rows to find them by is checked during play,** in released games too
+    (`World::check_kept`): four objects and four deleted ones in each new frame, going round, and two bodies of the grab
+    search's grid at each search. The roots, the places, the ways to a deleted object and to an object's per-player rows,
+    and the spheres in the grid are compared with what the rows say. A wrong one is put right and counts as a fault
+    (`ResimRouting::kept_wrong`).
 - A **root** is a snapshot plus its root hash (6.2). S2's `save` returns one; `restore` puts it back.
 
 ### 5.3 Determinism
@@ -1654,10 +1670,9 @@ schema hash ‖ instance ‖ row version ‖ canonical row bytes)`
   rehashes the dirty objects and the trie paths above them. A moving ball dirties its leaf once per frame; 500 moving
   balls rehash 500 leaves and about 500 × 3 trie nodes per cut [I; measured in M1].
   **As built (slice C):** pe-sim keeps each object's cached hash beside its rows, with a stale mark that every row
-  write sets (a row put or dropped, a version set, a row handed out mutably, a whole column handed out marks every
-  object in it, a destroyed subtree), and a restore from a pe-sim `Snapshot` marks everything. `World::object_hash`
+  write sets (a row put or dropped, a version set, a row handed out mutably, a destroyed subtree), and a restore from a pe-sim `Snapshot` marks everything. `World::object_hash`
   uses a leaf that is not stale and computes the others; `World::refresh_tree_cache` (pe-replica's call, at cuts)
-  stores the stale ones. Marks are per object, not per block. A session's own line may go for hours without a refresh
+  stores the stale ones. Marks are per object. A session's own line may go for hours without a refresh
   (replica.md, a signature frame's root off the step), so past twice the live objects and stored hashes, and 1,024 more,
   the marks of objects that are gone and have no stored hash are forgotten. The trie's inner nodes are rebuilt for each root, not
   cached: measured on a 507-object pit, a root takes 4.7 ms from scratch and 0.34 ms with every leaf cached, most
@@ -1669,9 +1684,7 @@ schema hash ‖ instance ‖ row version ‖ canonical row bytes)`
   2-4 balls); a played-in pit is unmeasured (L3a, @vdw-physics, main d6e25ec5; replica.md 5.3) [V the equality:
   `write_physics_writes_only_changed_rows_with_the_full_rewrites_result`; the counts: @vdw-physics's measurement on
   diag/root-split-3].
-- **Caches roll back with the state.** The cached leaf hashes and trie node hashes live inside the snapshotted
-  copy-on-write blocks, so `restore` brings back the caches of the restored frame, never hashes from the future. As
-  built, the cache is part of the store, so a `World` clone (pe-replica's saved state) carries its own cache, and a
+- **Caches roll back with the state.** As built, the cache is part of the store, so a `World` clone (pe-replica's saved state) carries its own cache, and a
   rollback to it brings that cache back with its rows. A
   property test: after random sequences of steps, snapshots and rollbacks, the incremental root equals the root
   computed from scratch.
@@ -1738,8 +1751,8 @@ schema hash ‖ instance ‖ row version ‖ canonical row bytes)`
   - **Rows per cut (ruling E):** the world carries a base, its object-keyed rows as the last take saw them, with
     that take's frame and a process-wide take id. `take_cut_rows(at)` lists the rows that differ from the base (a
     removed one as absent), names the base it diffed against (`Since { frame, take }`, or `Full`, every row, for a
-    world with no base: fresh or imported), and makes the rows now the base. A table still shared with the base
-    (copy-on-write) is skipped unread. The base is not state: no root, save bytes or import takes it, but a clone
+    world with no base: fresh or imported), and makes the rows now the base. The base keeps the tables as they were,
+    which share what wasn't written since, and only the rows of objects that differ are written out. The base is not state: no root, save bytes or import takes it, but a clone
     carries it, so a save restored by a rollback diffs against its own history's last take. A frame alone doesn't
     name a take (a rollback takes at the same frames again), hence the id. Records can arrive out of frame order
     (an owed cut's root taken late), so a reader takes a row from the record that lists it, else from the take that
@@ -3221,7 +3234,9 @@ New seam reason: `Reason::Cooldown { until: Frame }` (@engine-architect, docked 
   scale on each axis) for a box, hull or mesh; each lies inside its bounding sphere, so a pick is always in a
   `Grab`'s reach. They are ordered by the gap between the hand's sphere (`HAND_RADIUS` 0.09 m about the target) and
   the shape, 0 for everything it touches, then the smaller bounding radius (a ball in the hand beats the platform
-  it lies on), then the nearer centre, then the lower id. `grab()`'s own reach check keeps the bounding spheres
+  it lies on), then the nearer centre, then the lower id. The pick goes over the bodies near the hand only: a grid of
+  the grabbable bodies' bounding spheres, no part of the state, follows whichever copy of the world asks by comparing
+  rows (`near`), and what it leaves out is out of reach. `grab()`'s own reach check keeps the bounding spheres
   (reach plus slack), which a pick's choice always passes. `grab()` itself checks
   neither `grabbable` nor, for `hand: None`, reach: a gap docketed for after M1. `until` only ever grows. A
   hand-less claim has `hand = ObjectId::NONE`. A pack whose hand is gone is dropped at the next `end_frame`, and so

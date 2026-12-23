@@ -165,7 +165,7 @@ impl ScriptRunner for Mover {
                 out.missing.push(s.asset);
                 continue;
             }
-            let tagged: Vec<ObjectId> = store.column_raw(tag_desc(&s.version).id()).0.to_vec();
+            let tagged: Vec<ObjectId> = store.rows(tag_desc(&s.version).id()).map(|(id, _)| id).collect();
             if stage == Stage::LogicPostPhysics {
                 for &object in &tagged {
                     let bytes = w.frame.0.to_le_bytes().to_vec();
@@ -485,7 +485,7 @@ impl ScriptRunner for Popper {
             return out;
         }
         for s in scripts {
-            for object in store.column_raw(tag_desc(&s.version).id()).0.to_vec() {
+            for object in store.rows(tag_desc(&s.version).id()).map(|(id, _)| id).collect::<Vec<_>>() {
                 let event =
                     ScriptEvent { asset: s.asset, system: "popper".into(), name: "pop".into(), object, bytes: vec![] };
                 out.events.push(event);
@@ -1601,6 +1601,7 @@ mod lamp {
                 pins: &std::sync::Arc::default(),
                 modules: None,
                 members: &Default::default(),
+                touches: true,
             };
             let pre = r.run_stage(Stage::LogicPrePhysics, &fx.scripts, &mut store, &world);
             let post = r.run_stage(Stage::LogicPostPhysics, &fx.scripts, &mut store, &world);
@@ -2038,6 +2039,7 @@ mod lamp {
                 pins: &std::sync::Arc::default(),
                 modules: None,
                 members: &members,
+                touches: true,
             };
             let mut r = runner();
             let pre = r.run_stage(Stage::LogicPrePhysics, &fx.scripts, &mut store, &world);
@@ -2110,6 +2112,7 @@ mod lamp {
                 pins: &no_pins,
                 modules: None,
                 members: &nobody,
+                touches: true,
             };
             assert!(inbox.load(b"not a module").is_err());
             let pre = r.run_stage(Stage::LogicPrePhysics, &fx.scripts, &mut store, &world(0));
@@ -2218,6 +2221,7 @@ mod lamp {
                 pins: &std::sync::Arc::default(),
                 modules: None,
                 members: &Default::default(),
+                touches: true,
             };
             let without: Vec<ScriptRow> = fx.scripts.iter().filter(|s| s.asset != asset()).cloned().collect();
             let mut stage = |scripts: &[ScriptRow]| {
@@ -2344,6 +2348,7 @@ mod lamp {
                 pins: &std::sync::Arc::default(),
                 modules: None,
                 members: &Default::default(),
+                touches: true,
             };
             let out = r.run_stage(Stage::LogicPrePhysics, &fx.scripts, &mut fx.store.clone(), &world);
             assert!(!r.holds(&d.module));
@@ -2400,6 +2405,7 @@ mod lamp {
                 pins: &std::sync::Arc::default(),
                 modules: None,
                 members: &Default::default(),
+                touches: true,
             };
             for stage in [Stage::LogicPrePhysics, Stage::LogicPostPhysics] {
                 let out = r.run_stage(stage, std::slice::from_ref(&row), &mut store, &world);

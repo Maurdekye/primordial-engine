@@ -90,7 +90,7 @@ fn is_callers(f: &Fault) -> bool {
 struct Env {
     /// The store as the first caller's call began: what `near` reads.
     base: SimStore,
-    near: Arc<Mutex<NearSnapshot>>,
+    near: Arc<Mutex<Near>>,
     guard: Option<Guard>,
     validate: Option<Validate>,
     per_player: Option<Arc<dyn PerPlayer>>,
@@ -191,10 +191,11 @@ impl Calls {
         ctx: &StageCtx<'_>,
         settings: RunSettings,
         made: Made,
+        near: &Arc<Mutex<Near>>,
     ) -> Calls {
         let env = Env {
             base: store.clone(),
-            near: Arc::default(),
+            near: Arc::clone(near),
             guard: ctx.guard.clone(),
             validate: ctx.validate.clone(),
             per_player: ctx.per_player.clone(),
@@ -221,11 +222,6 @@ impl Calls {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Shared> {
         self.0.lock().expect("script stage runs on one thread")
-    }
-
-    /// What a `near` in this call reads from, shared with the methods it calls.
-    pub(super) fn near(&self) -> Arc<Mutex<NearSnapshot>> {
-        Arc::clone(&self.lock().env.near)
     }
 
     /// [`read_row`] of the store as the methods have left it.
@@ -466,6 +462,7 @@ impl Caller {
             local: None,
             calls: None,
             room: 0,
+            near: &env.near,
         };
         for ((b, &at), old) in plan.bound.iter().zip(&plan.columns).zip(&rows) {
             if b.access != Access::Write {

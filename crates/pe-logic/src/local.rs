@@ -8,14 +8,14 @@
 //! dropped. Nothing here is world state: no order, report, fault or value of it reaches a shared stage.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use pe_core::{MemberKey, ObjectId, Pos};
 use pe_sim::{ComponentDesc, ComponentId, FieldDesc, Registry, SimStore};
 
 use super::{
     BindError, Checks, Cmd, EngineComponent, FrameOrder, Gather, Loaded, RowCheck, RunSettings, ScriptKey, StageReport,
-    bound_objects, call_system, nodes_of,
+    bound_objects, call_system, near::Near, nodes_of,
 };
 use pe_world::MemberList;
 
@@ -154,6 +154,8 @@ pub struct LocalLogic {
     stopped: BTreeMap<ScriptKey, Fault>,
     /// Dropped writes already reported: (script, component, field).
     noted: BTreeSet<(ScriptKey, ComponentId, u16)>,
+    /// As a shared script's ([`super::Logic`]).
+    near: Arc<Mutex<Near>>,
 }
 
 impl LocalLogic {
@@ -165,6 +167,7 @@ impl LocalLogic {
             last: BTreeMap::new(),
             stopped: BTreeMap::new(),
             noted: BTreeSet::new(),
+            near: Arc::default(),
         }
     }
 
@@ -222,6 +225,7 @@ impl LocalLogic {
         for s in &mut self.scripts {
             s.reset();
         }
+        self.near.lock().expect("a pass runs on one thread").frame();
         let mut view = Own::new(state, ctx, own, &self.scripts);
         // The pass's writes in order, each with its script: a script that faults loses its own.
         let mut writes: Vec<(ScriptKey, FieldAt, Vec<u8>)> = Vec::new();
@@ -257,6 +261,7 @@ impl LocalLogic {
                 local: Some(&call),
                 calls: None,
                 room: 0,
+                near: &self.near,
             };
             let ran = call_system(
                 script,
@@ -361,12 +366,16 @@ impl Own {
             let Some(desc) = state.registry().get(c) else { continue };
             let n = field_count(desc);
             let mut rows = Vec::new();
-            for &o in state.column_raw(c).0 {
+            let mut table = state.rows(c);
+            let of: Vec<(ObjectId, &[u8])> = match w.objects(c) {
+                Some(ids) => ids.into_iter().filter_map(|o| Some((o, table.seek(o)?))).collect(),
+                None => table.collect(),
+            };
+            for (o, base) in of {
                 let fields = w.fields(o, c, n);
                 if fields.is_empty() {
                     continue;
                 }
-                let base = state.get_raw(c, o).expect("a row of the column");
                 let mut row = base.to_vec();
                 for per in fields {
                     let Some(f) = desc.fields().get(per.field as usize) else { continue };

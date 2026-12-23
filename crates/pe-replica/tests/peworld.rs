@@ -1213,8 +1213,7 @@ fn full_import(donor: &mut ReplicaImpl<PeWorld>, s: &mut Source, cut: &Cut) -> C
     // signed frame.
     let (frame, root, heads) = donor.hold_at(cut.at.frame, s).expect("the donor's state");
     let cut = &Cut { at: CutRef { frame, ..cut.at }, heads };
-    let mut keys: Vec<LeafKey> =
-        donor.world().world().store().objects().iter().map(|&id| LeafKey::Object(id)).collect();
+    let mut keys: Vec<LeafKey> = donor.world().world().store().objects().map(LeafKey::Object).collect();
     keys.extend((0..pe_world::tree::table::COUNT as u8).map(LeafKey::Table));
     keys.push(LeafKey::Config);
     let records = donor.tree(&root).expect("held").export(&keys);
@@ -1373,9 +1372,9 @@ fn a_cut_s_root_leaves_every_leaf_cached_and_true() {
     let mut r = replica();
     r.advance(Frame(64), &mut s);
     let world = r.world().world();
-    let objects = world.store().objects();
+    let mut objects = world.store().objects();
     assert_eq!(objects.len(), 3, "the floor and two balls");
-    assert!(objects.iter().all(|&id| world.store().cached_hash(id).is_some()), "every leaf is cached at the cut");
+    assert!(objects.all(|id| world.store().cached_hash(id).is_some()), "every leaf is cached at the cut");
     assert!(world.verify_tree_cache(DomainId(0)).is_ok(), "and every cached leaf is its rows' hash");
 }
 
@@ -2385,7 +2384,7 @@ fn a_grab_hold_and_throw_write_only_the_physics_table_s_fields() {
         let after = r.world().world().store();
         moved |= only_physics_writes(&before, after, &[hand]).unwrap_or_else(|e| panic!("frame {f}: {e}"));
         let state = pe_world::components::ids::BODY_STATE;
-        cut |= before.column_raw(state) != after.column_raw(state);
+        cut |= !before.same_rows(after, state);
     }
     assert!(moved, "the ball was lifted and thrown");
     assert!(cut, "the moving ball's BodyState changes at cut frames");
@@ -2405,20 +2404,19 @@ fn only_physics_writes(
     let mut moved = false;
     for d in after.registry().iter() {
         let c = d.id();
-        let (old, new) = (before.column_raw(c), after.column_raw(c));
-        if old == new || also.contains(&c) || table.writes.contains(&(c, pe_logic::run::WHOLE)) {
+        if before.same_rows(after, c) || also.contains(&c) || table.writes.contains(&(c, pe_logic::run::WHOLE)) {
             continue;
         }
         let written: Vec<u32> = table.writes.iter().filter(|f| f.0 == c).map(|f| f.1).collect();
-        if written.is_empty() || old.0 != new.0 {
+        let (old, new) = (before.rows(c), after.rows(c));
+        if written.is_empty() || !old.clone().map(|r| r.0).eq(new.clone().map(|r| r.0)) {
             return Err(format!("{} changed, and the physics table doesn't list it", d.name()));
         }
-        let size = d.size();
-        for (k, o) in new.0.iter().enumerate() {
+        for ((_, was), (o, is)) in old.zip(new) {
             for (i, f) in d.fields().iter().enumerate() {
-                let at = k * size + f.offset as usize;
+                let at = f.offset as usize;
                 let len = (f.kind.size() * f.count) as usize;
-                if old.1[at..at + len] != new.1[at..at + len] {
+                if was[at..at + len] != is[at..at + len] {
                     if !written.contains(&(i as u32)) {
                         return Err(format!(
                             "{}.{} of {o:?} changed, and the physics table doesn't list it",

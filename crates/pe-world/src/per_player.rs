@@ -12,10 +12,12 @@
 //! Caps: at most [`MAX_PER_OBJECT`] per-player fields per object (object rows); a published value is at most
 //! [`MAX_VALUE`] bytes. Component-wide rows come only from manifests, which their own limits bound.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use pe_core::{Frame, MemberKey, ObjectId};
 use pe_sim::ComponentId;
+
+use crate::by_object::{ByObject, Named};
 
 /// At most this many per-player fields on one object (object-scope rows).
 pub const MAX_PER_OBJECT: usize = 16;
@@ -170,10 +172,193 @@ pub struct FeedValue {
 }
 
 /// Both tables.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Tables {
-    pub modes: BTreeMap<ModeKey, ModeRow>,
-    pub feed: BTreeMap<FeedKey, FeedValue>,
+    pub modes: Modes,
+    pub feed: Feed,
+}
+
+/// The field modes: the component-wide rows, and each object's. Finding, writing and comparing an object's rows costs
+/// nothing for the other objects that have some.
+#[derive(Clone, Debug, Default)]
+pub struct Modes {
+    wide: BTreeMap<(ComponentId, u16), ModeRow>,
+    objects: ByObject<(ComponentId, u16), ModeRow>,
+    /// The objects with a row of each component.
+    named: Named,
+}
+
+impl PartialEq for Modes {
+    fn eq(&self, other: &Self) -> bool {
+        self.wide == other.wide && self.objects == other.objects
+    }
+}
+
+impl Modes {
+    pub fn get(&self, k: &ModeKey) -> Option<&ModeRow> {
+        let at = (k.component, k.field);
+        match k.object {
+            None => self.wide.get(&at),
+            Some(o) => self.objects.get(o, &at),
+        }
+    }
+
+    pub fn contains_key(&self, k: &ModeKey) -> bool {
+        self.get(k).is_some()
+    }
+
+    pub fn insert(&mut self, k: ModeKey, row: ModeRow) -> Option<ModeRow> {
+        let at = (k.component, k.field);
+        let Some(o) = k.object else { return self.wide.insert(at, row) };
+        let old = self.objects.insert(o, at, row);
+        if old.is_none() {
+            self.named.add(k.component, o);
+        }
+        old
+    }
+
+    pub fn remove(&mut self, k: &ModeKey) -> Option<ModeRow> {
+        let at = (k.component, k.field);
+        let Some(o) = k.object else { return self.wide.remove(&at) };
+        let old = self.objects.remove(o, &at)?;
+        if !self.objects.of(o).any(|((c, _), _)| *c == k.component) {
+            self.named.remove(k.component, o);
+        }
+        Some(old)
+    }
+
+    /// Every row: the component-wide ones, then each object's.
+    pub fn iter(&self) -> impl Iterator<Item = (ModeKey, &ModeRow)> + '_ {
+        let wide = self.wide.iter().map(|(&(component, field), r)| (ModeKey { component, field, object: None }, r));
+        wide.chain(
+            self.objects
+                .iter()
+                .map(|(object, &(component, field), r)| (ModeKey { component, field, object: Some(object) }, r)),
+        )
+    }
+
+    pub fn keys(&self) -> impl Iterator<Item = ModeKey> + '_ {
+        self.iter().map(|(k, _)| k)
+    }
+
+    /// The object rows of `object`, in key order.
+    pub fn of(&self, object: ObjectId) -> impl Iterator<Item = (ModeKey, ModeRow)> + '_ {
+        let key = move |(component, field)| ModeKey { component, field, object: Some(object) };
+        self.objects.of(object).map(move |(&at, r)| (key(at), *r))
+    }
+
+    pub fn len(&self) -> usize {
+        self.wide.len() + self.objects.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Puts out the component-wide rows of `components`.
+    pub(crate) fn clear_wide(&mut self, components: &[ComponentId]) {
+        self.wide.retain(|(c, _), _| !components.contains(c));
+    }
+}
+
+impl FromIterator<(ModeKey, ModeRow)> for Modes {
+    fn from_iter<I: IntoIterator<Item = (ModeKey, ModeRow)>>(rows: I) -> Modes {
+        let mut m = Modes::default();
+        for (k, r) in rows {
+            m.insert(k, r);
+        }
+        m
+    }
+}
+
+/// The published values, each object's together, as [`Modes`]' object rows.
+#[derive(Clone, Debug, Default)]
+pub struct Feed {
+    objects: ByObject<(ComponentId, u16, MemberKey), FeedValue>,
+    /// The objects with a value of each component.
+    named: Named,
+}
+
+impl PartialEq for Feed {
+    fn eq(&self, other: &Self) -> bool {
+        self.objects == other.objects
+    }
+}
+
+impl Feed {
+    pub fn get(&self, k: &FeedKey) -> Option<&FeedValue> {
+        self.objects.get(k.object, &(k.component, k.field, k.member))
+    }
+
+    pub fn insert(&mut self, k: FeedKey, v: FeedValue) -> Option<FeedValue> {
+        let old = self.objects.insert(k.object, (k.component, k.field, k.member), v);
+        if old.is_none() {
+            self.named.add(k.component, k.object);
+        }
+        old
+    }
+
+    pub fn remove(&mut self, k: &FeedKey) -> Option<FeedValue> {
+        let old = self.objects.remove(k.object, &(k.component, k.field, k.member))?;
+        if !self.objects.of(k.object).any(|((c, ..), _)| *c == k.component) {
+            self.named.remove(k.component, k.object);
+        }
+        Some(old)
+    }
+
+    /// Takes out every value on `object`.
+    fn drop_object(&mut self, object: ObjectId) {
+        for (c, ..) in self.objects.drop_object(object).keys() {
+            self.named.remove(*c, object);
+        }
+    }
+
+    /// Every value, by object, component, field and member.
+    pub fn iter(&self) -> impl Iterator<Item = (FeedKey, &FeedValue)> + '_ {
+        self.objects
+            .iter()
+            .map(|(object, &(component, field, member), v)| (FeedKey { object, component, field, member }, v))
+    }
+
+    pub fn keys(&self) -> impl Iterator<Item = FeedKey> + '_ {
+        self.iter().map(|(k, _)| k)
+    }
+
+    /// The values on `object`, in key order.
+    pub fn of(&self, object: ObjectId) -> impl Iterator<Item = (FeedKey, &FeedValue)> + '_ {
+        let key = move |(component, field, member)| FeedKey { object, component, field, member };
+        self.objects.of(object).map(move |(&at, v)| (key(at), v))
+    }
+
+    pub fn len(&self) -> usize {
+        self.objects.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The objects whose values differ between the two, in id order.
+    pub fn changed_since(&self, before: &Feed) -> Vec<ObjectId> {
+        self.objects.changed_since(&before.objects)
+    }
+}
+
+impl std::ops::Index<&FeedKey> for Feed {
+    type Output = FeedValue;
+    fn index(&self, k: &FeedKey) -> &FeedValue {
+        self.get(k).expect("a published value")
+    }
+}
+
+impl FromIterator<(FeedKey, FeedValue)> for Feed {
+    fn from_iter<I: IntoIterator<Item = (FeedKey, FeedValue)>>(rows: I) -> Feed {
+        let mut f = Feed::default();
+        for (k, v) in rows {
+            f.insert(k, v);
+        }
+        f
+    }
 }
 
 impl Tables {
@@ -192,70 +377,107 @@ impl Tables {
 
     /// The component-wide rows of `components` as declared modes, in (component, field) order.
     pub fn declared_of(&self, components: &[ComponentId]) -> Vec<Declared> {
-        (self.modes.iter())
-            .filter(|(k, _)| k.object.is_none() && components.contains(&k.component))
-            .map(|(k, r)| Declared { component: k.component, field: k.field, row: *r })
+        (self.modes.wide.iter())
+            .filter(|((c, _), _)| components.contains(c))
+            .map(|(&(component, field), r)| Declared { component, field, row: *r })
             .collect()
+    }
+
+    /// The objects with a mode row or a published value of any of `components`, in id order.
+    pub(crate) fn objects_with(&self, components: &[ComponentId]) -> BTreeSet<ObjectId> {
+        let mut out = self.modes.named.of_any(components);
+        out.append(&mut self.feed.named.of_any(components));
+        out
+    }
+
+    /// Whether `object`'s own rows are found by their components.
+    pub(crate) fn fits(&self, object: ObjectId) -> bool {
+        self.modes.objects.of(object).all(|((c, _), _)| self.modes.named.holds(*c, object))
+            && self.feed.objects.of(object).all(|((c, ..), _)| self.feed.named.holds(*c, object))
+    }
+
+    /// Lets `object`'s own rows be found by their components again.
+    pub(crate) fn name_anew(&mut self, object: ObjectId) {
+        let modes: Vec<ComponentId> = self.modes.objects.of(object).map(|((c, _), _)| *c).collect();
+        modes.into_iter().for_each(|c| self.modes.named.add(c, object));
+        let values: Vec<ComponentId> = self.feed.objects.of(object).map(|((c, ..), _)| *c).collect();
+        values.into_iter().for_each(|c| self.feed.named.add(c, object));
     }
 
     /// Whether any object has a per-player field of `component`.
     pub fn any(&self, component: ComponentId) -> bool {
-        let lo = ModeKey { component, field: 0, object: None };
-        self.modes.range(lo..).next().is_some_and(|(k, _)| k.component == component)
+        let mut wide = self.modes.wide.range((component, 0)..);
+        self.modes.named.has(component) || wide.next().is_some_and(|((c, _), _)| *c == component)
+    }
+
+    /// The objects with a mode row of their own for a field of `component`, in id order; `None` where a row stands for
+    /// the whole component.
+    pub fn objects_of(&self, component: ComponentId) -> Option<Vec<ObjectId>> {
+        let wide = self.modes.wide.range((component, 0)..).next().is_some_and(|((c, _), _)| *c == component);
+        (!wide).then(|| self.modes.named.of(component).collect())
     }
 
     /// Every member's published value of one field.
     pub fn feed_of(&self, object: ObjectId, component: ComponentId, field: u16) -> Vec<(MemberKey, &FeedValue)> {
-        let lo = FeedKey { object, component, field, member: MemberKey([0; 32]) };
-        (self.feed.range(lo..))
-            .take_while(|(k, _)| k.object == object && k.component == component && k.field == field)
+        (self.feed.of(object))
+            .filter(|(k, _)| k.component == component && k.field == field)
             .map(|(k, v)| (k.member, v))
             .collect()
     }
 
     /// The object rows of `object`: at most [`MAX_PER_OBJECT`].
     pub fn object_rows(&self, object: ObjectId) -> usize {
-        self.modes.keys().filter(|k| k.object == Some(object)).count()
+        self.modes.of(object).count()
     }
 
     /// Drops an object's rows in both tables (a delete): its object mode rows, returned for its tombstone, and its
     /// feed rows, which an undelete doesn't bring back (they are inputs; the next publish refills them).
     pub fn drop_object(&mut self, object: ObjectId) -> Vec<(ModeKey, ModeRow)> {
-        let gone: Vec<_> = self.modes.iter().filter(|(k, _)| k.object == Some(object)).map(|(k, r)| (*k, *r)).collect();
+        let gone: Vec<_> = self.modes.of(object).collect();
         for (k, _) in &gone {
             self.modes.remove(k);
         }
-        self.feed.retain(|k, _| k.object != object);
+        self.feed.drop_object(object);
         gone
     }
 
+    /// Whether `object` has a row in either table.
+    pub fn names(&self, object: ObjectId) -> bool {
+        self.modes.objects.has(object) || self.feed.objects.has(object)
+    }
+
+    /// The objects whose mode rows differ from `before`'s, in id order. Component-wide rows are no object's.
+    pub(crate) fn modes_changed_since(&self, before: &Tables) -> Vec<ObjectId> {
+        self.modes.objects.changed_since(&before.modes.objects)
+    }
+
     /// The field modes table's entries (6.6): key `component u128 BE ‖ field u16 BE ‖ scope u8 ‖ object u128 BE
-    /// (zero for scope 0)`, value `mode u8 ‖ selector u8 ‖ member (32)`. Key order is the map's order.
+    /// (zero for scope 0)`, value `mode u8 ‖ selector u8 ‖ member (32)`. In key order.
     pub fn mode_entries(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
-        self.modes.iter().map(|(k, r)| (mode_key_bytes(k), mode_value_bytes(r))).collect()
+        let mut e: Vec<_> = self.modes.iter().map(|(k, r)| (mode_key_bytes(&k), mode_value_bytes(r))).collect();
+        e.sort_unstable();
+        e
+    }
+
+    /// [`Tables::mode_entries`] of `object`'s own rows.
+    pub(crate) fn mode_entries_of(&self, object: ObjectId) -> Vec<(Vec<u8>, Vec<u8>)> {
+        self.modes.of(object).map(|(k, r)| (mode_key_bytes(&k), mode_value_bytes(&r))).collect()
     }
 
     /// The feed table's entries (6.6): key `object u128 BE ‖ component u128 BE ‖ field u16 BE ‖ member (32)`, value
     /// `value bytes ‖ frame u64 LE ‖ index u32 LE`.
     pub fn feed_entries(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
-        self.feed
-            .iter()
-            .map(|(k, v)| {
-                let mut key = k.object.to_u128().to_be_bytes().to_vec();
-                key.extend_from_slice(&k.component.0.to_be_bytes());
-                key.extend_from_slice(&k.field.to_be_bytes());
-                key.extend_from_slice(&k.member.0);
-                let mut val = v.value.clone();
-                val.extend_from_slice(&v.frame.0.to_le_bytes());
-                val.extend_from_slice(&v.index.to_le_bytes());
-                (key, val)
-            })
-            .collect()
+        self.feed.iter().map(feed_entry).collect()
+    }
+
+    /// [`Tables::feed_entries`] of `object`.
+    pub(crate) fn feed_entries_of(&self, object: ObjectId) -> Vec<(Vec<u8>, Vec<u8>)> {
+        self.feed.of(object).map(feed_entry).collect()
     }
 
     /// The field modes table from its entries; `None` if one doesn't decode canonically.
-    pub fn modes_from(entries: &[(&[u8], &[u8])]) -> Option<BTreeMap<ModeKey, ModeRow>> {
-        let mut m = BTreeMap::new();
+    pub fn modes_from(entries: &[(&[u8], &[u8])]) -> Option<Modes> {
+        let mut m = Modes::default();
         for (k, v) in entries {
             if k.len() != 35 || v.len() != 34 {
                 return None;
@@ -293,8 +515,8 @@ impl Tables {
     }
 
     /// The feed table from its entries; `None` if one doesn't decode.
-    pub fn feed_from(entries: &[(&[u8], &[u8])]) -> Option<BTreeMap<FeedKey, FeedValue>> {
-        let mut m = BTreeMap::new();
+    pub fn feed_from(entries: &[(&[u8], &[u8])]) -> Option<Feed> {
+        let mut m = Feed::default();
         for (k, v) in entries {
             if k.len() != 66 || v.len() < 12 || v.len() - 12 > MAX_VALUE {
                 return None;
@@ -407,10 +629,15 @@ pub struct PerPlayerView {
     pub members: Vec<MemberKey>,
     /// Each held object's holder (the claims table).
     pub holders: BTreeMap<ObjectId, MemberKey>,
-    /// The owner (world-model.md 7.8: its own `Protection`, else its nearest protected ancestor's) of every object
-    /// with a published value of a field whose selector may be the owner. Only those: an object without one reads
-    /// the base value whoever owns it, so its owner is never asked.
-    pub owners: BTreeMap<ObjectId, MemberKey>,
+    /// The state at the stage's start, which shares its rows with the world: what [`PerPlayerView::owner`] reads.
+    store: pe_sim::SimStore,
+}
+
+impl PerPlayerView {
+    /// The owner of `object` (world-model.md 7.8: its own `Protection`'s, else its nearest protected ancestor's).
+    pub fn owner(&self, object: ObjectId) -> Option<MemberKey> {
+        crate::apply::protector(&self.store, object)
+    }
 }
 
 impl crate::World {
@@ -420,24 +647,11 @@ impl crate::World {
         if self.per_player.modes.is_empty() {
             return None;
         }
-        // Bounded by the feed, not by the columns: a component-wide owner row doesn't walk its column every stage.
-        let owner_fields: std::collections::BTreeSet<(ComponentId, u16)> = (self.per_player.modes.iter())
-            .filter(|(_, r)| r.selector == Selector::Owner)
-            .map(|(k, _)| (k.component, k.field))
-            .collect();
-        let owned: std::collections::BTreeSet<ObjectId> = if owner_fields.is_empty() {
-            Default::default()
-        } else {
-            (self.per_player.feed.keys())
-                .filter(|k| owner_fields.contains(&(k.component, k.field)))
-                .map(|k| k.object)
-                .collect()
-        };
         Some(PerPlayerView {
             tables: std::sync::Arc::clone(&self.per_player),
             members: self.members.keys().copied().collect(),
             holders: self.claims.iter().map(|(o, c)| (*o, c.member)).collect(),
-            owners: owned.into_iter().filter_map(|o| self.protected_by(o).map(|m| (o, m))).collect(),
+            store: self.store.clone(),
         })
     }
 }
@@ -515,9 +729,7 @@ pub(crate) fn decode_mode(first: u8, rest: impl FnOnce() -> Option<[u8; 33]>) ->
 /// A delete's tombstones take their objects' object-scope mode rows, and the objects' rows leave both tables
 /// (world-model.md 7.5; @world-model). A no-op, with no copy of the tables, when none has any.
 pub(crate) fn bury(tables: &mut std::sync::Arc<Tables>, stones: &mut [(ObjectId, crate::world::Tombstone)]) {
-    let touched =
-        |o: ObjectId| tables.modes.keys().any(|k| k.object == Some(o)) || tables.feed.keys().any(|k| k.object == o);
-    if !stones.iter().any(|(o, _)| touched(*o)) {
+    if !stones.iter().any(|(o, _)| tables.names(*o)) {
         return;
     }
     let t = std::sync::Arc::make_mut(tables);
@@ -530,19 +742,17 @@ pub(crate) fn bury(tables: &mut std::sync::Arc<Tables>, stones: &mut [(ObjectId,
 /// values become `from`'s, or none. A component-wide row is the component's and stays. No copy of the tables if
 /// nothing differs.
 pub(crate) fn copy_object(tables: &mut std::sync::Arc<Tables>, from: &Tables, x: ObjectId) {
-    let modes = |t: &Tables| -> Vec<(ModeKey, ModeRow)> {
-        t.modes.iter().filter(|(k, _)| k.object == Some(x)).map(|(k, r)| (*k, *r)).collect()
-    };
-    let feed = |t: &Tables| -> Vec<(FeedKey, FeedValue)> {
-        t.feed.iter().filter(|(k, _)| k.object == x).map(|(k, v)| (*k, v.clone())).collect()
-    };
-    if modes(tables) == modes(from) && feed(tables) == feed(from) {
+    if tables.modes.of(x).eq(from.modes.of(x)) && tables.feed.of(x).eq(from.feed.of(x)) {
         return;
     }
     let t = std::sync::Arc::make_mut(tables);
     t.drop_object(x);
-    t.modes.extend(modes(from));
-    t.feed.extend(feed(from));
+    for (k, r) in from.modes.of(x) {
+        t.modes.insert(k, r);
+    }
+    for (k, v) in from.feed.of(x) {
+        t.feed.insert(k, v.clone());
+    }
 }
 
 /// An undelete puts an object's mode rows back from its tombstone.
@@ -590,6 +800,17 @@ fn mode_key_bytes(k: &ModeKey) -> Vec<u8> {
     b
 }
 
+fn feed_entry((k, v): (FeedKey, &FeedValue)) -> (Vec<u8>, Vec<u8>) {
+    let mut key = k.object.to_u128().to_be_bytes().to_vec();
+    key.extend_from_slice(&k.component.0.to_be_bytes());
+    key.extend_from_slice(&k.field.to_be_bytes());
+    key.extend_from_slice(&k.member.0);
+    let mut val = v.value.clone();
+    val.extend_from_slice(&v.frame.0.to_le_bytes());
+    val.extend_from_slice(&v.index.to_le_bytes());
+    (key, val)
+}
+
 fn mode_value_bytes(r: &ModeRow) -> Vec<u8> {
     let (code, member) = r.selector.code();
     let mut b = vec![r.mode as u8, code];
@@ -622,6 +843,19 @@ mod tests {
             FeedValue { value: vec![1, 2, 3, 4], frame: Frame(9), index: 2 },
         );
         t
+    }
+
+    #[test]
+    fn the_objects_with_a_mode_of_their_own_are_named_unless_the_whole_component_has_one() {
+        let (mut t, o) = (tables(), ObjectId::from_u128);
+        assert_eq!(t.objects_of(ComponentId(2000)), None, "a component-wide row");
+        assert_eq!(t.objects_of(ComponentId(2001)), Some(vec![o(5)]));
+        assert_eq!(t.objects_of(ComponentId(2002)), Some(vec![]));
+        let row = ModeRow { mode: Mode::Decoupled, selector: Selector::Any };
+        for (field, object) in [(1, 9), (1, 3), (2, 9)] {
+            t.modes.insert(ModeKey { component: ComponentId(2001), field, object: Some(o(object)) }, row);
+        }
+        assert_eq!(t.objects_of(ComponentId(2001)), Some(vec![o(3), o(5), o(9)]));
     }
 
     /// Every engine component is either in [`NOT_PER_PLAYER`] or open (the 11-29 ruling), so a new one needs a
@@ -693,7 +927,7 @@ mod tests {
         let f = t.feed_entries();
         let f: Vec<(&[u8], &[u8])> = f.iter().map(|(k, v)| (&k[..], &v[..])).collect();
         assert_eq!(Tables::feed_from(&f).unwrap(), t.feed);
-        // The map's order is the bytes' order, so the hashed record is in key order.
+        // The hashed record is in key order.
         let keys: Vec<_> = t.mode_entries().into_iter().map(|(k, _)| k).collect();
         assert!(keys.windows(2).all(|w| w[0] < w[1]));
     }
@@ -751,5 +985,19 @@ mod tests {
         let k = mode_key_bytes(&ModeKey { component: ComponentId(1), field: 0, object: None });
         assert!(Tables::modes_from(&[(&k, &member_on_latest)]).is_none());
         assert!(Tables::feed_from(&[(&[0u8; 66], &[0u8; 11])]).is_none());
+    }
+
+    /// An object whose row isn't found by its component any more is noticed, and found again after.
+    #[test]
+    fn a_row_no_longer_found_by_its_component_is_noticed() {
+        let (object, component) = (ObjectId::from_u128(5), ComponentId(1 << 70));
+        let mut t = Tables::default();
+        let row = ModeRow { mode: Mode::Decoupled, selector: Selector::Latest };
+        t.modes.insert(ModeKey { component, field: 0, object: Some(object) }, row);
+        assert!(t.fits(object) && t.fits(ObjectId::from_u128(6)));
+        t.modes.named.remove(component, object);
+        assert!(!t.fits(object));
+        t.name_anew(object);
+        assert!(t.fits(object) && t.modes.named.of(component).eq([object]));
     }
 }

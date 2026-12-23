@@ -456,6 +456,10 @@ pub struct SimStats {
     /// Resting bodies compared during play with what the saved states hold of them, and those that differed (a fault).
     pub resting_checked: u64,
     pub resting_wrong: u64,
+    /// What the world keeps beside its rows to find them by, compared with the rows during play, and what no longer agreed
+    /// (a fault).
+    pub kept_checked: u64,
+    pub kept_wrong: u64,
     /// The checks during play of rollbacks that re-stepped only what a change can reach, and the first one that found a
     /// difference: the frames, both states' hashes, and the objects that differ.
     pub mask_check: pe_seams::MaskCheck,
@@ -6282,6 +6286,8 @@ impl Sim {
         self.stats.rollbacks_above_preview = resims.routing.above_preview;
         self.stats.resting_checked = resims.routing.resting_checked;
         self.stats.resting_wrong = resims.routing.resting_wrong;
+        self.stats.kept_checked = resims.routing.kept_checked;
+        self.stats.kept_wrong = resims.routing.kept_wrong;
         self.stats.mask_check = resims.mask_check;
         if self.stats.mask_check_failed.is_none() {
             self.stats.mask_check_failed = resims.mask_check_failed.first().cloned();

@@ -82,6 +82,8 @@ pub struct StageWorld<'a> {
     pub modules: Option<&'a Modules>,
     /// The member list this step (`World::member_list`; logic.md 7.5).
     pub members: &'a pe_world::MemberList,
+    /// Whether the outcome names what each script touched and read ([`crate::world::WorldModel::report_touches`]).
+    pub touches: bool,
 }
 
 /// The world's modules table (`World::modules`).
@@ -274,6 +276,7 @@ fn run_fixture_stage(
         pins: &no_pins,
         modules: None,
         members: &Default::default(),
+        touches: true,
     };
     r.run_stage(stage, &fx.scripts, store, &world)
 }

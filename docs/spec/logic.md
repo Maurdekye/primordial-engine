@@ -193,15 +193,15 @@ A trap or a bad status discards the whole call: no row and no command of it is a
   A refusal faults the call as `InvalidRow` with the world's reason, and nothing is clamped
   (@coordinator-opus) [V `tests/run.rs`, `an_engine_row_the_world_refuses_faults_the_call`,
   `a_script_writes_an_engine_component_only_where_it_is_attached`].
-- **Changed rows** are found against the store through `SimStore::column_raw` (N12, on main 18b60fde): when a
-  batch's objects are one run of the column, 256-byte blocks that compare equal are skipped (3.3a) and only rows in
-  differing blocks are compared; otherwise each row is compared at its index. Changed rows are validated with the
-  store's own check (`ComponentDesc::invalid_field`). The bound objects are a merge join of the bound columns'
-  sorted ids, and their row indices one merge walk per column per call, sliced per batch: host work fuel does not
-  meter stays linear in the columns' lengths whatever batch size the script declares (`StageReport::join_steps`;
-  @shader-reviewer). Copy-in is one copy per column when the rows are one run [V `tests/run.rs`,
+- **Changed rows** are found against the store: each bound object's row, as it was when the call began, is compared with
+  the one in the area, and the rows that differ are validated with the store's own check (`ComponentDesc::invalid_field`).
+  The bound objects are those of the smallest bound column that the others have too, and their rows come from one walk
+  per column per call that jumps from object to object (`SimStore::rows`). So host work that fuel does not meter is linear
+  in the script's own objects, whatever batch size it declares and however long the other tables are
+  (`StageReport::join_steps`; @shader-reviewer) [V `tests/run.rs`,
   `the_write_back_finds_exactly_the_changed_rows...`, `a_change_only_in_the_tail_of_a_row_that_straddles...`,
-  `finding_rows_is_one_merge_walk...`].
+  `finding_rows_is_one_merge_walk...`; `tests/positions.rs`, `objects_elsewhere_cost_a_script_nothing`]. A copy or a
+  comparison of a whole run of rows (3.3a) is gone: the tables keep their rows in small blocks.
   A row that refers to an object that no longer exists is not refused: the store does not refuse one either.
 - **Command records** name the row that gave them (its index in the batch). A create's id is pe-core's
   `ObjectId::spawned(line, row's object, frame, n)`, `n` counting that object's creations in the frame across both
@@ -347,9 +347,15 @@ query's centre pointer names the bound object for that row. Each 32-byte result 
 compares squared world-space distances in `f64` before converting the results. Offset conversion uses the composed
 scale, whose magnitude pe-sim clamps to at least 2^-100 on each axis.
 
-The runner builds a grid for each queried component on first use in a system, from the call's input snapshot.
-Buffered writes and commands from the same call are invisible to these reads. Fuel covers snapshot and index
-construction, candidates examined and results written. A read also pays for the row copied and any ancestors
+The runner keeps a grid of the objects with each queried component, and brings it up to date from the rows that changed
+since the last search, whatever led from one state to the other (`run/near.rs`). Its cells are the smallest of 0.25 m to
+64 m, by powers of two, that are at least the radius wide, and a search looks in the 27 around its centre. Buffered writes
+and commands from the same call are invisible to these reads. Fuel covers a flat price, the centre's ancestors, each object
+in those cells and the results written: what is near, never the size of the world nor the state of the grid, which differs
+between machines. A rolling check, in released games too, compares 4 objects a step with the grid, going round; at the first
+difference the grid is given up, each search looks at every object from then on, and the end line says so
+[V `run/near_tests.rs`, `tests/positions.rs`'s `objects_elsewhere_cost_a_script_nothing`]. A read also
+pays for the row copied and any ancestors
 visited to compose a Pose. The ABI version stays at 1. The unused four-argument query is replaced by the
 five-argument signature with an explicit centre. SDK manifests at version 2 add the MemberKey and Hash field
 kinds. Version 3 adds each binding's field lists and each cross-object read's `prev` mark (3.2, 3.5). Version 4 adds

@@ -170,7 +170,7 @@ impl Machine {
         };
         let r = self.logic.run(pass, &self.state, &ctx, &mut self.own);
         for c in [DIAL, TROUBLE, Light::ID] {
-            assert_eq!(self.state.column_raw(c), before.column_raw(c), "a pass never changes the state it reads");
+            assert!(self.state.same_rows(&before, c), "a pass never changes the state it reads");
         }
         r
     }

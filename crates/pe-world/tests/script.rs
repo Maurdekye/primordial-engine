@@ -472,7 +472,7 @@ fn a_joiner_imports_the_scripts_registry_and_modules() {
     let d = DomainId(1);
     let target = &f.w;
     let t = target.tree(d);
-    let mut keys: Vec<LeafKey> = target.store().objects().iter().map(|&id| LeafKey::Object(id)).collect();
+    let mut keys: Vec<LeafKey> = target.store().objects().map(LeafKey::Object).collect();
     keys.extend((0..table::COUNT as u8).map(LeafKey::Table));
     keys.push(LeafKey::Config);
     let imp = CutImport {
@@ -1102,7 +1102,7 @@ fn a_colour_field_is_kept_by_the_op_the_registry_and_import() {
     assert_eq!(tint(&f.w), Some(Some(ColorSpace::LinearSrgb)));
     let d = DomainId(1);
     let t = f.w.tree(d);
-    let mut keys: Vec<LeafKey> = f.w.store().objects().iter().map(|&id| LeafKey::Object(id)).collect();
+    let mut keys: Vec<LeafKey> = f.w.store().objects().map(LeafKey::Object).collect();
     keys.extend((0..table::COUNT as u8).map(LeafKey::Table));
     keys.push(LeafKey::Config);
     let imp = CutImport {
@@ -1247,9 +1247,9 @@ fn a_rekey_moves_per_player_rows_by_field_and_drops_and_lists_the_rest() {
     assert_eq!(rk.per_player, vec![drop(false), drop(true)]);
     let pp = f.w.per_player();
     let mk = |c: ComponentId, field| ModeKey { component: c, field, object: Some(oid(LAMP)) };
-    assert_eq!(pp.modes.keys().copied().collect::<Vec<_>>(), vec![mk(blink(3).id(), 0)], "period moved, phase dropped");
+    assert_eq!(pp.modes.keys().collect::<Vec<_>>(), vec![mk(blink(3).id(), 0)], "period moved, phase dropped");
     let fk = FeedKey { object: oid(LAMP), component: blink(3).id(), field: 0, member: ka };
-    assert_eq!(pp.feed.keys().copied().collect::<Vec<_>>(), vec![fk]);
+    assert_eq!(pp.feed.keys().collect::<Vec<_>>(), vec![fk]);
     assert_eq!(pp.feed[&fk].value, 3.0f32.to_le_bytes().to_vec());
 }
 
@@ -1337,7 +1337,7 @@ fn declared_modes_activate_and_a_field_turned_synchronized_drops_and_lists_its_v
     ok(&run(&mut f.w, &mut f.b, &attest_of(&t)));
     f.w.end_frame(Frame(1));
     let wide = |c: ComponentId, field| ModeKey { component: c, field, object: None };
-    assert_eq!(f.w.per_player().modes.keys().copied().collect::<Vec<_>>(), vec![wide(blink(2).id(), 1)]);
+    assert_eq!(f.w.per_player().modes.keys().collect::<Vec<_>>(), vec![wide(blink(2).id(), 1)]);
     ok(&run(
         &mut f.w,
         &mut f.a,
@@ -1355,7 +1355,7 @@ fn declared_modes_activate_and_a_field_turned_synchronized_drops_and_lists_its_v
     let drop =
         |object, mode| pe_world::PerPlayerDrop { component: "Blink".into(), field: "phase".into(), object, mode };
     assert_eq!(rekeyed(&end).per_player, vec![drop(None, true), drop(Some(oid(LAMP)), false)]);
-    assert_eq!(f.w.per_player().modes.keys().copied().collect::<Vec<_>>(), vec![wide(blink(5).id(), 2)]);
+    assert_eq!(f.w.per_player().modes.keys().collect::<Vec<_>>(), vec![wide(blink(5).id(), 2)]);
     assert!(f.w.per_player().feed.is_empty(), "phase is synchronized now");
 }
 

@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use pe_core::rng::{Rng, mix64};
-use pe_core::{Frame, Hash, LineId, ObjectId, Pos};
+use pe_core::{Frame, Hash, LineId, ObjectId};
 use pe_sdk::layout::{
     Access, BATCH_ALIGN, BatchHeader, CMD_LEN_AT, COMMAND_HEADER, COPY_LEN, ColorSpace, Command, DRAW_LEN, FieldKind,
     HEADER_BYTES, NEAR_BYTES, PLACE_LEN, Stage, VALUES_BYTES, VELOCITY_LEN,
@@ -42,6 +42,9 @@ use crate::runtime::{Fault, Instance, NoServices, Script, Services, charge};
 
 mod call;
 mod link;
+mod near;
+
+use near::Near;
 
 pub use call::{CALL_FUEL, CallScript, MAX_CHAIN, circle, join_calls};
 pub use link::LINK_FUEL;
@@ -1144,6 +1147,10 @@ pub struct StageReport {
     /// script declares (shader-reviewer, 569cf551).
     pub batches: u32,
     pub join_steps: u64,
+    /// The objects compared, going round, with where the searches have them (3.4), and the differences found. Local, not
+    /// world state. Any `near_missed` is a fault of the engine: this machine may have been out of step.
+    pub near_compared: u64,
+    pub near_missed: u32,
     /// Times the floating-point environment had changed at a guest entry and was restored (5.2b; N11). Local,
     /// not world state.
     pub fp_resets: u32,
@@ -1174,6 +1181,8 @@ pub struct Touch {
 /// A script's [`Touch`] as it is gathered over a stage.
 #[derive(Default)]
 struct Gather {
+    /// Nobody reads it ([`StageCtx::touches`]): it takes in nothing that costs a step for each object.
+    off: bool,
     reads_other: bool,
     touched: BTreeSet<ObjectId>,
     reads: BTreeSet<ObjectId>,
@@ -1184,7 +1193,7 @@ struct Gather {
 impl Gather {
     /// One system's bound objects, whether its call runs or is skipped.
     fn bind(&mut self, plan: &Plan, objects: &[ObjectId], store: &SimStore) {
-        if objects.is_empty() {
+        if objects.is_empty() || self.off {
             return;
         }
         self.reads_other |= !plan.reads_other.is_empty() || plan.members || !plan.calls.is_empty() || plan.asks_room;
@@ -1199,7 +1208,7 @@ impl Gather {
     /// Every ancestor of `id` into `reads`.
     fn ancestors(&mut self, store: &SimStore, id: ObjectId) {
         let mut at = id;
-        while self.walked.insert(at) {
+        while !self.off && self.walked.insert(at) {
             let Some(p) = store.parent(at) else { break };
             self.reads.insert(p);
             at = p;
@@ -1214,7 +1223,7 @@ impl Gather {
     }
 
     fn finish(self, script: ScriptKey) -> Option<Touch> {
-        if self.touched.is_empty() {
+        if self.touched.is_empty() || self.off {
             return None;
         }
         let reads = self.reads.difference(&self.touched).copied().collect();
@@ -1363,6 +1372,9 @@ pub struct StageCtx<'a> {
     pub physics: Option<&'a crate::order::Physics<Field>>,
     /// The world's pinned cycle breaks (3.5), in its order. Empty: the default rule breaks every cycle.
     pub pins: &'a [CyclePin],
+    /// Whether the report names what each script touched and read (3.5a). Only a re-solve of what a change reaches asks
+    /// for it, and it costs a step for each of a script's objects. On unless turned off.
+    pub touches: bool,
 }
 
 impl<'a> StageCtx<'a> {
@@ -1380,27 +1392,9 @@ impl<'a> StageCtx<'a> {
             members: None,
             physics: None,
             pins: &[],
+            touches: true,
         }
     }
-}
-
-/// The radius limit in metres for both script stages, and the grid's cell width.
-const NEAR_RADIUS: f32 = 64.0;
-
-#[derive(Default)]
-struct NearGrid(BTreeMap<[i128; 3], Vec<(ObjectId, Pos)>>);
-
-#[derive(Default)]
-struct NearSnapshot {
-    transforms: Option<BTreeMap<ObjectId, pe_sim::transform::WorldTransform>>,
-    grids: BTreeMap<ComponentId, NearGrid>,
-}
-
-fn near_cell(pos: Pos) -> [i128; 3] {
-    let chunk = pos.chunk_index();
-    let local = (pos - Pos::at_chunk(chunk).expect("a valid position's chunk is valid")).0;
-    let cells_per_chunk = (pe_core::coords::CHUNK / f64::from(NEAR_RADIUS)) as i128;
-    std::array::from_fn(|a| i128::from(chunk[a]) * cells_per_chunk + (local[a] / f64::from(NEAR_RADIUS)) as i128)
 }
 
 /// The host functions over the store as it was at the start of a system call (3.4).
@@ -1409,7 +1403,7 @@ struct StoreServices {
     per_player: Option<Arc<dyn PerPlayer>>,
     reads: Vec<(ComponentId, usize)>,
     bound: Vec<ObjectId>,
-    near: Arc<Mutex<NearSnapshot>>,
+    near: Arc<Mutex<Near>>,
     seed: u64,
     frame: u64,
     /// The script's key and the system's index, folded.
@@ -1532,7 +1526,7 @@ impl Services for StoreServices {
         dst: &mut [u8],
         fuel: &mut i64,
     ) -> Result<u32, Fault> {
-        charge(fuel, 64, "query_near call")?;
+        charge(fuel, 256, "query_near call")?;
         let Some(&(id, _)) = self.reads.get(component as usize) else {
             return Err(Fault::Other("query_near: undeclared component".into()));
         };
@@ -1540,57 +1534,18 @@ impl Services for StoreServices {
         if self.bound.binary_search(&centre).is_err() {
             return Err(Fault::Other("query_near: centre is outside the batch".into()));
         }
-        if !(0.0..=NEAR_RADIUS).contains(&radius) {
+        if !(0.0..=near::RADIUS).contains(&radius) {
             return Err(Fault::Other("query_near: radius must be in 0..=64 m".into()));
         }
         let cap = dst.len() / NEAR_BYTES;
         if cap == 0 {
             return Ok(0);
         }
-        if self.store.get_raw(ComponentId::TRANSFORM, centre).is_none() {
-            return Ok(0);
-        }
-        let mut snapshot = self.near.lock().expect("script stage runs on one thread");
-        let NearSnapshot { transforms, grids } = &mut *snapshot;
-        if transforms.is_none() {
-            charge(fuel, 64 * self.store.objects().len() as u64, "query_near world transforms")?;
-            *transforms = Some(self.store.world_transforms().into_iter().collect());
-        }
-        let transforms = transforms.as_ref().expect("initialised above");
-        let Some(origin) = transforms.get(&centre) else { return Ok(0) };
-        let column = if id == pose::ID { ComponentId::TRANSFORM } else { id };
-        let grid = match grids.entry(column) {
-            std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
-            std::collections::btree_map::Entry::Vacant(e) => {
-                let (objects, _) = self.store.column_raw(column);
-                charge(fuel, 64 * objects.len() as u64, "query_near index build")?;
-                let mut grid = NearGrid::default();
-                for &object in objects {
-                    if let Some(world) = transforms.get(&object) {
-                        grid.0.entry(near_cell(world.pos)).or_default().push((object, world.pos));
-                    }
-                }
-                e.insert(grid)
-            }
-        };
-        let [cx, cy, cz] = near_cell(origin.pos);
-        let radius_sq = f64::from(radius) * f64::from(radius);
-        let mut hits = Vec::new();
-        for x in cx - 1..=cx + 1 {
-            for y in cy - 1..=cy + 1 {
-                for z in cz - 1..=cz + 1 {
-                    let Some(cell) = grid.0.get(&[x, y, z]) else { continue };
-                    charge(fuel, 16 * cell.len() as u64, "query_near candidates")?;
-                    for &(object, pos) in cell {
-                        let [dx, dy, dz] = (pos - origin.pos).0;
-                        let distance_sq = dx * dx + dy * dy + dz * dz;
-                        if object != centre && distance_sq <= radius_sq {
-                            hits.push((distance_sq, object, [dx, dy, dz]));
-                        }
-                    }
-                }
-            }
-        }
+        charge_ancestors(&self.store, centre, fuel)?;
+        let Some(origin) = self.store.world_transform(centre) else { return Ok(0) };
+        let mut near = self.near.lock().expect("script stage runs on one thread");
+        let mut hits = near.search(&self.store, id, (origin.pos, centre), radius, fuel)?;
+        drop(near);
         let order = |a: &(f64, ObjectId, [f64; 3]), b: &(f64, ObjectId, [f64; 3])| {
             a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1))
         };
@@ -1718,6 +1673,8 @@ pub struct Logic {
     order: Option<FrameOrder>,
     /// How many times the order was computed: what's derived from it is computed again only when this moves.
     generation: u64,
+    /// Where the objects are, for `pe.query_near`. No state: it follows whatever store asks.
+    near: Arc<Mutex<Near>>,
 }
 
 impl Logic {
@@ -1732,6 +1689,7 @@ impl Logic {
             faulted_now: BTreeSet::new(),
             order: None,
             generation: 0,
+            near: Arc::default(),
         }
     }
 
@@ -1817,7 +1775,18 @@ impl Logic {
             }
         }
         let stopped = ctx.faulted.union(&self.faulted_now).copied().collect();
-        Some(call::Calls::new(key, plan, objects, store, lent, stopped, ctx, self.settings, self.made.clone()))
+        Some(call::Calls::new(
+            key,
+            plan,
+            objects,
+            store,
+            lent,
+            stopped,
+            ctx,
+            self.settings,
+            self.made.clone(),
+            &self.near,
+        ))
     }
 
     /// The calls of this stage, in order: (script index, plan index).
@@ -1861,6 +1830,7 @@ impl Logic {
             self.made = Made::at_start(store);
             self.faulted_now.clear();
             self.frame = Some(frame);
+            self.near.lock().expect("script stage runs on one thread").frame();
             if self.settings.order == Rule::FieldGraph {
                 let none = crate::order::Physics::default();
                 self.plan_order(ctx.physics.unwrap_or(&none), ctx.pins, ctx.faulted);
@@ -1879,7 +1849,8 @@ impl Logic {
         // A script the world has stopped has no place in the order, but still reports its bound objects: whether it is
         // stopped can differ between two histories (re-solve step 4). A system with no stage of its own could have run at
         // either, so it does at both. These joins are not a call's host work.
-        for (si, script) in self.scripts.iter().enumerate().filter(|(_, l)| ctx.faulted.contains(&l.key)) {
+        let stopped = self.scripts.iter().enumerate().filter(|(_, l)| ctx.touches && ctx.faulted.contains(&l.key));
+        for (si, script) in stopped {
             let gather = gathers.entry(si).or_default();
             for plan in script.plans.iter().filter(|p| !p.method && p.stage.is_none_or(|s| s == stage)) {
                 let objects = bound_objects(store, &script.join(plan), &mut 0);
@@ -1898,16 +1869,21 @@ impl Logic {
                 let key = script.key;
                 // A script's touches gather over all its calls in this stage, which the order may interleave with
                 // other scripts' calls; each script's are reported at the end, in script order, as before.
-                let gather = gathers.entry(si).or_default();
+                let gather = gathers.entry(si).or_insert_with(|| Gather { off: !ctx.touches, ..Gather::default() });
                 let plan = script.plans[pi].clone();
                 // So does one that faulted earlier this frame.
                 let skipped = ctx.faulted.contains(&key) || self.faulted_now.contains(&key);
+                if skipped && !ctx.touches {
+                    continue;
+                }
                 if !skipped
                     && plan.link.is_some()
                     && let Some((objects, followed)) = link::settled(script, pi, store, ctx.per_player.as_ref())
                 {
                     gather.bind(&plan, objects, store);
-                    gather.reads.extend(followed);
+                    if ctx.touches {
+                        gather.reads.extend(followed);
+                    }
                     continue;
                 }
                 let mut no_steps = 0;
@@ -1930,6 +1906,7 @@ impl Logic {
                     local: None,
                     calls: calls.as_ref(),
                     room: if plan.creates { self.made.room(key) } else { 0 },
+                    near: &self.near,
                 };
                 let mut outcome = if plan.link.is_some() {
                     link::call(script, &plan, pi, &objects, store, checks, &mut report, followed)
@@ -2012,6 +1989,9 @@ impl Logic {
         for (si, script) in self.scripts.iter().enumerate() {
             report.touches.extend(gathers.remove(&si).unwrap_or_default().finish(script.key));
         }
+        let mut near = self.near.lock().expect("script stage runs on one thread");
+        (report.near_compared, report.near_missed) = near.counts();
+        drop(near);
         report
     }
 }
@@ -2035,6 +2015,7 @@ struct Checks<'a> {
     calls: Option<&'a call::Calls>,
     /// How many more objects the script could make as the call began (4.4).
     room: u32,
+    near: &'a Arc<Mutex<Near>>,
 }
 
 /// What a call left in one row it may write.
@@ -2104,20 +2085,22 @@ fn call_system(
     if objects.is_empty() {
         return Ok((Vec::new(), Vec::new(), Vec::new()));
     }
-    // Each bound object's row index in each bound column, by one merge walk per column per call; each batch takes its
-    // slice (the store does not change during the call). A walk per batch from row 0 would grow with the square of
-    // the objects, at a batch size the script chooses.
-    let indices: Vec<Vec<usize>> = (plan.bound.iter())
+    // Each bound object's row in each bound column, by one walk per column per call that jumps from object to object; each
+    // batch takes its slice (the store does not change during the call).
+    let rows_of: Vec<Vec<&[u8]>> = (plan.bound.iter())
         .map(|b| match b.id {
             pose::ID => Vec::new(),
-            id => row_indices(store.column_raw(id).0, objects, &mut report.join_steps),
+            id => {
+                report.join_steps += objects.len() as u64;
+                let mut rows = store.rows(id);
+                objects.iter().map(|&o| rows.seek(o).expect("bound objects have every bound row")).collect()
+            }
         })
         .collect();
     let registry = store.registry().clone();
     let base = script.manifest.batch_addr as usize;
     let frame = store.frame();
     let system_key = fold_key(&script.key, plan.index);
-    let near = checks.calls.map_or_else(Arc::default, call::Calls::near);
     // The bound components with per-player fields somewhere: their columns are never skipped on copy-in, since the
     // area holds plain reads there, not the store's bytes (7.4).
     let per_column: Vec<bool> = plan.bound.iter().map(|b| per_player.is_some_and(|w| w.any(b.id))).collect();
@@ -2126,7 +2109,7 @@ fn call_system(
         per_player: per_player.cloned(),
         reads: plan.reads_other.clone(),
         bound: chunk.to_vec(),
-        near: Arc::clone(&near),
+        near: Arc::clone(checks.near),
         seed: store.seed(),
         frame: frame.0,
         system_key,
@@ -2168,14 +2151,12 @@ fn call_system(
         }
         // Where this batch's rows sit in each bound column: batches are consecutive slices of `objects`.
         let lo = batch_no * per_batch;
-        let places: Vec<Place> = indices
-            .iter()
-            .map(|ix| if ix.is_empty() { Place::Rows(&[]) } else { place(&ix[lo..lo + chunk.len()]) })
-            .collect();
+        let batch: Vec<&[&[u8]]> =
+            rows_of.iter().map(|r| if r.is_empty() { &r[..] } else { &r[lo..lo + chunk.len()] }).collect();
         report.batches += 1;
         // What the plain reads replaced, per bound column and row, for the write-back (7.4).
         let mut substituted: Vec<Vec<(usize, feed::Substituted)>> = vec![Vec::new(); plan.bound.len()];
-        for (bi, ((b, &at), pl)) in plan.bound.iter().zip(&plan.columns).zip(&places).enumerate() {
+        for (bi, ((b, &at), rows)) in plan.bound.iter().zip(&plan.columns).zip(&batch).enumerate() {
             let bytes = b.size * chunk.len();
             let held = Resident { at, id: b.id, bytes };
             if same_ids && !per_column[bi] && script.resident.contains(&held) {
@@ -2190,15 +2171,8 @@ fn call_system(
                 report.copied_in += bytes as u64;
                 continue;
             }
-            let col = store.column_raw(b.id).1;
-            match pl {
-                // The chunk's rows are one run of the column: one copy.
-                Place::Run(first) => area[at..at + bytes].copy_from_slice(&col[first * b.size..][..bytes]),
-                Place::Rows(ix) => {
-                    for (k, &i) in ix.iter().enumerate() {
-                        area[at + b.size * k..][..b.size].copy_from_slice(&col[i * b.size..][..b.size]);
-                    }
-                }
+            for (k, row) in rows.iter().enumerate() {
+                area[at + b.size * k..][..b.size].copy_from_slice(row);
             }
             if let Some(hidden) = unseen(&registry, b.id) {
                 (0..chunk.len()).for_each(|k| area[at + b.size * k..][hidden.clone()].fill(0));
@@ -2244,51 +2218,24 @@ fn call_system(
         // Read back: the changed rows of the write columns, each validated, and the commands.
         let area = &script.inst.memory()[base..base + script.manifest.batch_cap as usize];
         let mut skipped = false;
-        for ((b, &at), pl) in plan.bound.iter().zip(&plan.columns).zip(&places) {
+        for ((b, &at), olds) in plan.bound.iter().zip(&plan.columns).zip(&batch) {
             if b.access != Access::Write {
                 continue;
             }
             let desc = registry.get(b.id).expect("bound at bind");
-            let col = store.column_raw(b.id).1;
-            let (at, n) = (at as usize, chunk.len());
-            let old_row = |k: usize| -> &[u8] {
-                let i = match pl {
-                    Place::Run(first) => first + k,
-                    Place::Rows(ix) => ix[k],
-                };
-                &col[i * b.size..][..b.size]
-            };
-            // Rows whose bytes may have changed: with a run, whole 256-byte blocks that compare equal are skipped
-            // (3.3a: one memcmp per unchanged block); otherwise every row is compared.
-            let mut changed = Vec::new();
-            match pl {
-                Place::Run(first) => {
-                    let (new, old) = (&area[at..at + n * b.size], &col[first * b.size..][..n * b.size]);
-                    let mut k = 0;
-                    for start in (0..new.len()).step_by(WRITE_BLOCK) {
-                        let end = (start + WRITE_BLOCK).min(new.len());
-                        if new[start..end] == old[start..end] {
-                            continue;
-                        }
-                        k = k.max(start / b.size);
-                        while k < n && k * b.size < end {
-                            changed.push(k);
-                            k += 1;
-                        }
-                    }
+            for (k, (&old, &object)) in olds.iter().zip(chunk).enumerate() {
+                let new = &area[at as usize + b.size * k..][..b.size];
+                if new == old {
+                    continue;
                 }
-                Place::Rows(_) => changed.extend(0..n),
-            }
-            for k in changed {
-                let new = &area[at + b.size * k..][..b.size];
-                match check_row(&script.engine, b, desc, chunk[k], old_row(k), new, checks)? {
+                match check_row(&script.engine, b, desc, object, old, new, checks)? {
                     Written::Same => {}
                     // The area no longer equals the store there, so this batch leaves nothing resident.
                     Written::Held => {
-                        held.push(chunk[k]);
+                        held.push(object);
                         skipped = true;
                     }
-                    Written::New => rows.push((b.id, chunk[k], new.to_vec())),
+                    Written::New => rows.push((b.id, object, new.to_vec())),
                 }
             }
         }
@@ -2312,60 +2259,16 @@ fn call_system(
     Ok((rows, cmds, held))
 }
 
-/// The write-back's comparison block (logic.md 3.3a, measured: 256 B blocks against 0.62-0.68 ms by row).
-const WRITE_BLOCK: usize = 256;
-
-/// Where a batch's objects sit in one column: one run starting at a row index, or each row's index.
-enum Place<'a> {
-    Run(usize),
-    Rows(&'a [usize]),
-}
-
-/// A batch's row indices in one column (strictly increasing): one run if they are contiguous.
-fn place(ix: &[usize]) -> Place<'_> {
-    match ix.first() {
-        Some(&first) if ix.last() == Some(&(first + ix.len() - 1)) => Place::Run(first),
-        _ => Place::Rows(ix),
-    }
-}
-
-/// The row index of each of `objects` (sorted, every one with a row here) in a column whose sorted ids are `ids`: one
-/// merge walk, its steps added to `steps`. The check is one compare per row, kept in release: a broken invariant
-/// would otherwise copy another object's row.
-fn row_indices(ids: &[ObjectId], objects: &[ObjectId], steps: &mut u64) -> Vec<usize> {
-    let mut ix = Vec::with_capacity(objects.len());
-    let mut i = 0;
-    for &id in objects {
-        while ids[i] < id {
-            i += 1;
-        }
-        assert_eq!(ids[i], id, "bound objects have every bound row");
-        ix.push(i);
-        i += 1;
-    }
-    *steps += i as u64;
-    ix
-}
-
-/// The store's objects with every bound component, in id order: the smallest bound column's ids, filtered by a merge
-/// walk through each other bound column (N12).
+/// The store's objects with every bound component, in id order: the smallest bound column's, of which each other column is
+/// asked, so they cost what the objects of the smallest are, however long the others.
 fn bound_objects(store: &SimStore, bound: &[ComponentId], steps: &mut u64) -> Vec<ObjectId> {
     let Some(&first) = bound.iter().min_by_key(|&&c| store.count(c)) else { return Vec::new() };
-    let mut out: Vec<ObjectId> = store.column_raw(first).0.to_vec();
+    let mut out: Vec<ObjectId> = store.rows(first).map(|(id, _)| id).collect();
     *steps += out.len() as u64;
-    for &c in bound {
-        if c == first || out.is_empty() {
-            continue;
-        }
-        let ids = store.column_raw(c).0;
-        let mut j = 0;
-        out.retain(|&id| {
-            while j < ids.len() && ids[j] < id {
-                j += 1;
-            }
-            j < ids.len() && ids[j] == id
-        });
-        *steps += j as u64;
+    for &c in bound.iter().filter(|&&c| c != first) {
+        *steps += out.len() as u64;
+        let mut rows = store.rows(c);
+        out.retain(|&id| rows.seek(id).is_some());
     }
     out
 }
@@ -2591,10 +2494,12 @@ impl Apply<'_> {
         cmds: Vec<Cmd>,
     ) -> Result<(), (ScriptKey, String, Fault)> {
         let own = |f| (key, plan.name.clone(), f);
-        for (c, id, row) in rows {
-            store.insert_raw(c, id, &row).map_err(|e| own(Fault::Other(format!("write-back: {e}"))))?;
-            self.report.written.push((c, id));
+        // A batch's rows of one component go in together.
+        for run in rows.chunk_by(|a, b| a.0 == b.0 && a.1 < b.1) {
+            let together: Vec<(ObjectId, &[u8])> = run.iter().map(|(_, id, row)| (*id, &row[..])).collect();
+            store.insert_rows(run[0].0, &together).map_err(|e| own(Fault::Other(format!("write-back: {e}"))))?;
         }
+        self.report.written.extend(rows.iter().map(|(c, id, _)| (*c, *id)));
         let tag = self.tag;
         for call::Gave { script, method, tag, cmds } in gave {
             self.tag = tag;

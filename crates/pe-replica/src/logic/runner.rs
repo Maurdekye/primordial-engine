@@ -350,6 +350,10 @@ impl pe_logic::feed::PerPlayer for View {
         self.0.tables.any(component)
     }
 
+    fn objects(&self, component: ComponentId) -> Option<Vec<pe_core::ObjectId>> {
+        self.0.tables.objects_of(component)
+    }
+
     fn fields(&self, object: pe_core::ObjectId, component: ComponentId, fields: u16) -> Vec<pe_logic::feed::PerField> {
         use pe_logic::feed::{Mode, PerField, Selector};
         use pe_world::per_player as w;
@@ -401,7 +405,7 @@ impl pe_logic::feed::PerPlayer for View {
     }
 
     fn owner(&self, object: pe_core::ObjectId) -> Option<pe_core::MemberKey> {
-        self.0.owners.get(&object).copied()
+        self.0.owner(object)
     }
 }
 
@@ -870,6 +874,7 @@ impl ScriptRunner for LogicRunner {
             self.rebind(scripts, world.modules, &registry).into_iter().filter(|a| !world.faulted.contains(a)).collect();
         let faulted: BTreeSet<Hash> = world.faulted.iter().map(|a| Hash(*a)).collect();
         let mut ctx = StageCtx::new(world.line, world.rate_hz, sdk_stage, &faulted);
+        ctx.touches = world.touches;
         ctx.guard = Some(Arc::clone(world.guard));
         ctx.validate = Some(Arc::clone(world.check));
         ctx.acts = world.acts;

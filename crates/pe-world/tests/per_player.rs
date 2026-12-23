@@ -246,15 +246,15 @@ fn the_op_and_the_input_round_trip_canonically() {
 }
 
 #[test]
-fn the_stage_view_asks_an_owner_only_for_objects_with_published_values() {
-    // An owner selector on an object nobody has published to reads the base value whoever owns it, so the view
-    // doesn't look the owner up (@shader-reviewer: no walk of the column every stage).
+fn the_stage_view_finds_an_owner_when_asked_and_as_of_its_start() {
+    // It looks an owner up only when a selector reads it (@shader-reviewer: no walk of the column every stage).
     let mut f = fx();
     assert!(applied(&edit(&mut f.w, 1, &mut f.b, vec![set_mode(OTHER, INTENSITY, decoupled(Selector::Owner))])));
-    assert!(f.w.per_player_view().expect("a mode row").owners.is_empty());
     assert!(applied(&input(&mut f.w, 2, &mut f.a, publish(OTHER, INTENSITY, &3.0f32.to_le_bytes()))));
     let v = f.w.per_player_view().expect("a mode row");
-    assert_eq!(v.owners.into_iter().collect::<Vec<_>>(), vec![(oid(OTHER), f.kb)]);
+    assert_eq!((v.owner(oid(OTHER)), v.owner(oid(LAMP))), (Some(f.kb), None));
+    f.w.insert(oid(OTHER), Protection { owner: f.ka }).unwrap();
+    assert_eq!(v.owner(oid(OTHER)), Some(f.kb), "as it was when the stage began");
 }
 
 /// The user's ruling A (2026-11-28; logic.md 7.4): a hand edit of a per-player field changes the editor's own value,

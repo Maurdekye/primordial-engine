@@ -72,6 +72,11 @@ pub struct Published<'a> {
 pub trait PerPlayer: Send + Sync {
     /// Whether any object has a per-player field of `component`: the runner skips the rest for most columns.
     fn any(&self, component: ComponentId) -> bool;
+    /// The objects with a per-player field of `component` of their own, in id order; `None` where every object's may be
+    /// one. So a walk of the per-player rows needn't go over a whole table.
+    fn objects(&self, _component: ComponentId) -> Option<Vec<ObjectId>> {
+        None
+    }
     /// The per-player fields of `component` (of `fields` fields) on `object`, by field index. The runner asks once
     /// per row of a column, so this costs a lookup or two a field, not a walk of every object's rows.
     fn fields(&self, object: ObjectId, component: ComponentId, fields: u16) -> Vec<PerField>;

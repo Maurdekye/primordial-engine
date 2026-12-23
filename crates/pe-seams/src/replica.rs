@@ -1459,6 +1459,10 @@ pub struct ResimRouting {
     /// that differed. Any is a fault of the engine: something changed a body at rest without saying so.
     pub resting_checked: u64,
     pub resting_wrong: u64,
+    /// The same for what the world keeps beside its rows to find them by: what was compared, and what no longer agreed.
+    /// Any is a fault of the engine, and this machine may have been out of step.
+    pub kept_checked: u64,
+    pub kept_wrong: u64,
 }
 
 /// One re-simulation ([`ResimReport::ended`]): a rollback re-stepped on the driver's thread, or a re-run job's copy

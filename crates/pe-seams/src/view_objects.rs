@@ -3,7 +3,7 @@
 use std::iter::FusedIterator;
 use std::ops::BitOr;
 
-use pe_core::idmap::{self, IdMap, Row, Sum};
+use pe_core::idmap::{IdMap, Row, Sum};
 
 use crate::ids::ObjectId;
 use crate::view::{ViewFlags, ViewObject};
@@ -219,7 +219,7 @@ impl<'a> IntoIterator for &'a ViewObjects {
 }
 
 /// [`ViewObjects::iter`]'s objects.
-pub struct Iter<'a>(idmap::Iter<'a, ViewObject>);
+pub struct Iter<'a>(<&'a IdMap<ViewObject> as IntoIterator>::IntoIter);
 
 impl<'a> Iterator for Iter<'a> {
     type Item = &'a ViewObject;
@@ -237,6 +237,8 @@ impl FusedIterator for Iter<'_> {}
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+
+    use pe_core::idmap;
 
     use super::*;
     use crate::Pos;

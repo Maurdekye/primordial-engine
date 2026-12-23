@@ -66,8 +66,7 @@ fn world(n: u128) -> World {
 /// The full comparison: every id either state has, or that the tests make (`spread` below 1,000), whose leaf or
 /// tombstone differs.
 fn brute(a: &World, b: &World) -> Vec<ObjectId> {
-    let ids: BTreeSet<ObjectId> =
-        a.store().objects().iter().chain(b.store().objects()).copied().chain((0..1000).map(spread)).collect();
+    let ids: BTreeSet<ObjectId> = a.store().objects().chain(b.store().objects()).chain((0..1000).map(spread)).collect();
     ids.into_iter().filter(|&id| a.object_hash(id) != b.object_hash(id) || a.tombstone(id) != b.tombstone(id)).collect()
 }
 
@@ -87,7 +86,7 @@ fn churn(w: &mut World, n: u128, count: usize, seed: u64) {
     let mut b = EntryBuilder::new(&keys(), 0);
     let mut fresh = 0;
     for _ in 0..count {
-        let live = w.store().objects().to_vec();
+        let live = w.store().objects().collect::<Vec<_>>();
         let pick = |r: &mut Lcg| live[r.below(live.len() as u64) as usize];
         match r.below(4) {
             0 => {

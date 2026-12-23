@@ -13,9 +13,9 @@ use pe_core::{EntryRef, Frame, Hash, MemberKey, ObjectId, Offset, Pos};
 use pe_sim::{ComponentDesc, ComponentId, FieldKind, SimStore, Transform, WorldTransform};
 
 use crate::apply::Draft;
-use crate::components::{BlobRef, Name, Protection};
+use crate::components::{BlobRef, Name};
 use crate::edit::Transaction;
-use crate::world::{BlobStore, Claim, DEPTH_LIMIT_MAX, World};
+use crate::world::{BlobStore, Claim, World};
 use pe_seams::Version;
 
 /// One object as WorldApi's `query` reports it, without its component values.
@@ -157,8 +157,8 @@ impl WorldSnapshot {
     }
 
     /// Every object, in id order (the order paging follows).
-    pub fn all(&self) -> &[ObjectId] {
-        self.store.objects()
+    pub fn all(&self) -> Vec<ObjectId> {
+        self.store.objects().collect()
     }
 
     /// Children in their order. Empty for an unknown object.
@@ -328,14 +328,7 @@ impl WorldSnapshot {
 
     /// The owner of the nearest `Protection` at or above `id`. Iterative and bounded (3.3).
     pub fn protected_by(&self, id: ObjectId) -> Option<MemberKey> {
-        let mut at = id;
-        for _ in 0..=DEPTH_LIMIT_MAX {
-            if let Some(p) = self.store.get::<Protection>(at) {
-                return Some(p.owner);
-            }
-            at = self.store.parent(at)?;
-        }
-        None
+        crate::apply::protector(&self.store, id)
     }
 
     /// One component's fields, by name, decoded through the registry, without padding fields. `None` if the object

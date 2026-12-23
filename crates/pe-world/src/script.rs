@@ -855,9 +855,8 @@ impl World {
         };
         for &o in old {
             let Some(od) = reg.get(o) else { continue };
-            let (ids, bytes) = self.store.column_raw(o);
-            for (k, &obj) in ids.iter().enumerate() {
-                let (to, lost) = map(od, &bytes[k * od.size()..(k + 1) * od.size()]);
+            for (obj, row) in self.store.rows(o) {
+                let (to, lost) = map(od, row);
                 if !lost.is_empty() && !self.committer_may_edit(committer, obj) {
                     blocked.insert(obj);
                 }
@@ -869,7 +868,7 @@ impl World {
         }
         // Tombstones hold rows too (@chunks-reviewer's code M1): left on the old ids, an `Undelete` would bring back
         // rows no system binds and no later commit re-keys. A loss there is judged by the protection the object had.
-        for (&obj, stone) in self.tombstones.iter() {
+        for (obj, stone) in self.tombstones.with(old) {
             for (c, row, _) in &stone.rows {
                 let Some(od) = old.contains(c).then(|| reg.get(*c)).flatten() else { continue };
                 let (to, lost) = map(od, row);
@@ -957,8 +956,15 @@ impl World {
             let name = od.fields().get(usize::from(field)).map_or_else(String::new, |f| f.name.clone());
             Some(to.ok_or_else(|| (od.name().to_string(), name)))
         };
+        let names = |c: ComponentId, field: u16| -> (String, String) {
+            reg.get(c).map_or_else(Default::default, |d| {
+                let f = d.fields().get(usize::from(field)).map_or_else(String::new, |f| f.name.clone());
+                (d.name().to_string(), f)
+            })
+        };
         let mut drops = BTreeSet::new();
-        let mut tables = Tables::default();
+        // The rows of other components stay where they are, and nothing goes over them.
+        let mut tables: Tables = (*self.per_player).clone();
         let object_key = |k: &ModeKey, drops: &mut BTreeSet<PerPlayerDrop>| match remap(k.component, k.field) {
             None => Some(*k),
             Some(Ok((component, field))) => Some(ModeKey { component, field, object: k.object }),
@@ -967,66 +973,52 @@ impl World {
                 None
             }
         };
-        for (k, r) in &self.per_player.modes {
-            if k.object.is_some() {
-                if let Some(k) = object_key(k, &mut drops) {
-                    tables.modes.insert(k, *r);
-                }
-                continue;
-            }
-            match remap(k.component, k.field) {
-                None => {
-                    tables.modes.insert(*k, *r);
-                }
-                Some(Ok((c, f))) if declared.iter().any(|d| (d.component, d.field) == (c, f)) => {}
-                Some(Ok(_)) => {
-                    let (component, field) = reg.get(k.component).map_or_else(Default::default, |d| {
-                        let f = d.fields().get(usize::from(k.field)).map_or_else(String::new, |f| f.name.clone());
-                        (d.name().to_string(), f)
-                    });
-                    drops.insert(PerPlayerDrop { component, field, object: None, mode: true });
-                }
-                Some(Err((component, field))) => {
-                    drops.insert(PerPlayerDrop { component, field, object: None, mode: true });
-                }
-            }
+        for d in self.per_player.declared_of(old) {
+            let Some(to) = remap(d.component, d.field) else { continue };
+            tables.modes.remove(&ModeKey { component: d.component, field: d.field, object: None });
+            let (component, field) = match to {
+                Ok((c, f)) if declared.iter().any(|d| (d.component, d.field) == (c, f)) => continue,
+                Ok(_) => names(d.component, d.field),
+                Err(names) => names,
+            };
+            drops.insert(PerPlayerDrop { component, field, object: None, mode: true });
         }
         for d in declared {
             tables.modes.insert(ModeKey { component: d.component, field: d.field, object: None }, d.row);
         }
-        let mut feed = Vec::new();
-        for (k, v) in &self.per_player.feed {
-            match remap(k.component, k.field) {
-                None => feed.push((*k, v.clone(), None)),
-                Some(Ok((component, field))) => {
-                    let name = reg.get(k.component).and_then(|d| {
-                        let f = d.fields().get(usize::from(k.field))?;
-                        Some((d.name().to_string(), f.name.clone()))
-                    });
-                    feed.push((FeedKey { component, field, ..*k }, v.clone(), name));
-                }
-                Some(Err((component, field))) => {
-                    drops.insert(PerPlayerDrop { component, field, object: Some(k.object), mode: false });
-                }
+        let objects = self.per_player.objects_with(old);
+        // Every old row goes before a new one comes: the two versions can share a component's id.
+        let modes = objects.iter().flat_map(|&o| self.per_player.modes.of(o));
+        let modes: Vec<_> = modes.filter(|(k, _)| remap(k.component, k.field).is_some()).collect();
+        for (k, _) in &modes {
+            tables.modes.remove(k);
+        }
+        for (k, r) in modes {
+            if let Some(k) = object_key(&k, &mut drops) {
+                tables.modes.insert(k, r);
             }
         }
-        for (k, v, name) in feed {
-            let decoupled = tables.mode_of(k.object, k.component, k.field).is_some_and(|r| r.mode == Mode::Decoupled);
-            match name {
-                // A row of a component this re-key doesn't touch keeps its mode, so it is still decoupled.
-                None => {
-                    tables.feed.insert(k, v);
+        let feed = objects.iter().flat_map(|&o| self.per_player.feed.of(o));
+        let feed: Vec<_> = feed.filter_map(|(k, v)| Some((k, v, remap(k.component, k.field)?))).collect();
+        for (k, ..) in &feed {
+            tables.feed.remove(k);
+        }
+        for (k, v, to) in feed {
+            let (component, field) = match to {
+                Ok((component, field)) => {
+                    let mode = tables.mode_of(k.object, component, field);
+                    if mode.is_some_and(|r| r.mode == Mode::Decoupled) {
+                        tables.feed.insert(FeedKey { component, field, ..k }, v.clone());
+                        continue;
+                    }
+                    names(k.component, k.field)
                 }
-                Some(_) if decoupled => {
-                    tables.feed.insert(k, v);
-                }
-                Some((component, field)) => {
-                    drops.insert(PerPlayerDrop { component, field, object: Some(k.object), mode: false });
-                }
-            }
+                Err(names) => names,
+            };
+            drops.insert(PerPlayerDrop { component, field, object: Some(k.object), mode: false });
         }
         let mut stones = Vec::new();
-        for (&obj, stone) in self.tombstones.iter().filter(|(_, t)| !t.modes.is_empty()) {
+        for (obj, stone) in self.tombstones.with(old).filter(|(_, t)| !t.modes.is_empty()) {
             let mut modes: Vec<_> =
                 stone.modes.iter().filter_map(|(k, r)| object_key(k, &mut drops).map(|k| (k, *r))).collect();
             modes.sort_by_key(|(k, _)| *k);
@@ -1041,13 +1033,11 @@ impl World {
     /// component-wide rows of the asset's `old` components give way to `declared`.
     pub(crate) fn set_declared(&mut self, old: &[ComponentId], declared: &[crate::per_player::Declared]) {
         use crate::per_player::ModeKey;
-        let has =
-            |t: &crate::per_player::Tables| t.modes.keys().any(|k| k.object.is_none() && old.contains(&k.component));
-        if declared.is_empty() && !has(&self.per_player) {
+        if declared.is_empty() && self.per_player.declared_of(old).is_empty() {
             return;
         }
         let t = Arc::make_mut(&mut self.per_player);
-        t.modes.retain(|k, _| k.object.is_some() || !old.contains(&k.component));
+        t.modes.clear_wide(old);
         for d in declared {
             t.modes.insert(ModeKey { component: d.component, field: d.field, object: None }, d.row);
         }
@@ -1059,9 +1049,7 @@ impl World {
         if !r.stones.is_empty() {
             let t = Arc::make_mut(&mut self.tombstones);
             for (obj, modes) in r.stones {
-                if let Some(stone) = t.get_mut(&obj) {
-                    stone.modes = modes;
-                }
+                t.change(&obj, |stone| stone.modes = modes);
             }
         }
     }
@@ -1092,14 +1080,16 @@ impl World {
         let v = RowVersion { entry: entry.0.0, op, tag: [0; 16], _pad: 0 };
         for m in moves {
             if m.stone {
-                let stone =
-                    Arc::make_mut(&mut self.tombstones).get_mut(&m.object).ok_or(Reason::Invalid { field: None })?;
-                let k = stone.rows.iter().position(|(c, _, _)| *c == m.from).ok_or(Reason::Invalid { field: None })?;
-                let (_, _, rv) = stone.rows.remove(k);
-                if let Some((to, bytes)) = m.to {
-                    stone.rows.push((to, bytes, RowVersion { tag: rv.tag, ..v }));
-                    stone.rows.sort_by_key(|(c, _, _)| *c);
-                }
+                let done = Arc::make_mut(&mut self.tombstones).change(&m.object, |stone| {
+                    let k = stone.rows.iter().position(|(c, _, _)| *c == m.from)?;
+                    let (_, _, rv) = stone.rows.remove(k);
+                    if let Some((to, bytes)) = m.to {
+                        stone.rows.push((to, bytes, RowVersion { tag: rv.tag, ..v }));
+                        stone.rows.sort_by_key(|(c, _, _)| *c);
+                    }
+                    Some(())
+                });
+                done.flatten().ok_or(Reason::Invalid { field: None })?;
                 continue;
             }
             let tag = self.store.row_version(m.from, m.object).map_or([0; 16], |r| r.tag);
@@ -1120,9 +1110,9 @@ impl World {
     pub fn script_row_checker(&self) -> impl Fn(ComponentId, ObjectId, &[u8]) -> Result<(), String> + use<> {
         let held: BTreeSet<ObjectId> = self.claims.keys().copied().collect();
         // Hands and player bodies take no script's writes: only world logic and the mover place them (7.5, 8.2).
-        let mut hands: BTreeSet<ObjectId> = self.store.column_raw(ids::HAND).0.iter().copied().collect();
+        let mut hands: BTreeSet<ObjectId> = self.store.rows(ids::HAND).map(|(id, _)| id).collect();
         if self.store.registry().get(ids::PLAYER).is_some() {
-            for &b in self.store.column_raw(ids::PLAYER).0 {
+            for (b, _) in self.store.rows(ids::PLAYER) {
                 hands.insert(b);
                 hands.extend(self.store.children(b));
             }
@@ -1183,7 +1173,7 @@ impl World {
         // Without `logic_stage` first there is no stage-start state and the removed objects would leave no tombstones:
         // a wiring slip, loud in debug builds (@chunks-reviewer's code Low 2).
         debug_assert!(self.stage_start.is_some(), "after_logic without logic_stage");
-        let start = self.stage_start.take().unwrap_or_else(|| self.store.clone());
+        let mut start = self.stage_start.take().unwrap_or_else(|| self.store.clone());
         let mut fp = Footprint::default();
         let expires =
             Frame(frame.0.saturating_add(self.rate.frames(std::time::Duration::from_secs(TOMBSTONE_SECONDS))));
@@ -1197,7 +1187,10 @@ impl World {
             }
             let up = start.parent(d);
             let place = match up {
-                Some(p) if !removed.contains(&p) => start.children(p).position(|c| c == d).unwrap_or(0) as u32,
+                Some(p) if !removed.contains(&p) => {
+                    start.list_places(p);
+                    start.index_in(p, d).unwrap_or(0) as u32
+                }
                 Some(p) => {
                     let n = places.entry(p).or_insert(0);
                     *n += 1;

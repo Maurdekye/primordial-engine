@@ -8403,6 +8403,10 @@ impl<W: WorldModel> ReplicaImpl<W> {
             self.note_own_feet(next);
             if next > self.reached {
                 self.check_a_resting_body();
+                let (compared, wrong) = self.world.check_kept();
+                self.reruns.kept_checked += compared;
+                self.reruns.kept_wrong += wrong;
+                self.faults += wrong;
             }
             self.reached = self.reached.max(next);
         }
@@ -8465,6 +8469,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             }
             return;
         }
+        self.world.report_touches(self.reach.is_some());
         let mut out = self.world.logic_stage(f, stage, runner);
         if self.reach.is_some() {
             self.stage_scripts.append(&mut out.scripts);
@@ -10611,6 +10616,8 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
             above_preview: c.above_preview,
             resting_checked: c.resting_checked,
             resting_wrong: c.resting_wrong,
+            kept_checked: c.kept_checked,
+            kept_wrong: c.kept_wrong,
             swap_cost_ns: self.resims.swap_cost().map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)),
         };
         report.mask_check = self.play.counts();

@@ -168,7 +168,9 @@ pub(super) fn follow(
             followed.insert(target);
         }
     }
-    gather.reads.extend(&followed);
+    if !gather.off {
+        gather.reads.extend(&followed);
+    }
     followed
 }
 

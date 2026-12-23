@@ -63,12 +63,12 @@ pub fn registry() -> Arc<Registry> {
 }
 
 fn pick(store: &SimStore, ctx: &TickCtx, stream: u64) -> Option<ObjectId> {
-    let objs = store.objects();
-    if objs.is_empty() {
+    let mut objs = store.objects();
+    if objs.len() == 0 {
         return None;
     }
     let mut rng = ctx.rng(stream);
-    Some(objs[rng.below(objs.len() as u64) as usize])
+    objs.nth(rng.below(objs.len() as u64) as usize)
 }
 
 fn spawn(store: &mut SimStore, ctx: &TickCtx) {
@@ -114,7 +114,7 @@ fn integrate(store: &mut SimStore, ctx: &TickCtx) {
 }
 
 fn heat(store: &mut SimStore, ctx: &TickCtx) {
-    let ids: Vec<ObjectId> = store.objects().to_vec();
+    let ids: Vec<ObjectId> = store.objects().collect();
     for id in ids {
         let Some(row) = store.get_raw(HEAT, id) else { continue };
         let t = f64::from_le_bytes(row[0..8].try_into().unwrap());
@@ -188,7 +188,6 @@ impl Mk for SimStore {
     fn mk(&mut self, creator: u32) -> ObjectId {
         let next = self
             .objects()
-            .iter()
             .filter(|o| (o.to_u128() >> 32) as u32 == creator && o.to_u128() >> 64 == 0)
             .map(|o| o.to_u128() as u32)
             .max()

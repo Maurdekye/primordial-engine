@@ -30,7 +30,7 @@ use std::sync::{Arc, OnceLock};
 
 use pe_replica::world::{
     BaseRowsRec, BodyKind, BodyRow, BodyStateRow, ClaimRow, CutRowsRec, Effects, EntryReads, HandRow, LogicFx,
-    PhysicsSettings, PlayerRow, TableRowRec, Unbuildable, ViewMark,
+    PhysicalMark, PhysicsSettings, PlayerRow, TableRowRec, Unbuildable, ViewMark,
 };
 use pe_replica::{PeWorld, Phase, ScriptRunner, WorldModel};
 use pe_seams::{
@@ -351,6 +351,9 @@ impl WorldModel for FaultWorld {
     fn module_sources(&self) -> Vec<(Hash, u64)> {
         self.inner.module_sources()
     }
+    fn report_touches(&mut self, on: bool) {
+        self.inner.report_touches(on)
+    }
     fn logic_stage(&mut self, frame: Frame, stage: Stage, runner: &mut dyn ScriptRunner) -> LogicFx {
         self.inner.logic_stage(frame, stage, runner)
     }
@@ -381,8 +384,17 @@ impl WorldModel for FaultWorld {
     fn physical(&self) -> Vec<ObjectId> {
         self.inner.physical()
     }
-    fn physical_key(&self) -> Option<[u64; 4]> {
+    fn physical_key(&self) -> Option<[u64; 5]> {
         self.inner.physical_key()
+    }
+    fn is_physical(&self, id: ObjectId) -> bool {
+        self.inner.is_physical(id)
+    }
+    fn physical_mark(&self) -> Option<PhysicalMark> {
+        self.inner.physical_mark()
+    }
+    fn physical_changed(&self, mark: &PhysicalMark) -> Option<Vec<ObjectId>> {
+        self.inner.physical_changed(mark)
     }
     fn hands(&self) -> Vec<HandRow> {
         self.inner.hands()
@@ -401,6 +413,9 @@ impl WorldModel for FaultWorld {
     }
     fn physical_players(&self) -> bool {
         self.inner.physical_players()
+    }
+    fn check_kept(&mut self) -> (u64, u64) {
+        self.inner.check_kept()
     }
     fn view_objects(&self) -> Vec<ViewObject> {
         self.inner.view_objects()

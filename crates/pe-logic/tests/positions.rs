@@ -596,9 +596,9 @@ fn a_script_reads_a_player_and_the_players_hand() {
 }
 
 #[test]
-fn proximity_index_build_charges_the_shared_fuel_budget() {
+fn a_search_charges_the_shared_fuel_budget_for_the_objects_near() {
     big_stack(|| {
-        let budget = 150_000;
+        let budget = 30_000;
         let mut w = World::with_settings(RunSettings { fuel_per_call: budget, ..RunSettings::default() });
         let mut request = vec![0; 88];
         request[64..68].copy_from_slice(&4.0f32.to_le_bytes());
@@ -609,19 +609,47 @@ fn proximity_index_build_charges_the_shared_fuel_budget() {
             let o = ObjectId::from_u128(id);
             w.store.create(o).unwrap();
             w.store.insert_raw(target, o, &1u32.to_le_bytes()).unwrap();
-            w.store.insert(o, Transform::at(pos([9, 0, 0], [0.0; 3]))).unwrap();
+            w.store.insert(o, Transform::at(pos([0, 0, 0], [5.0, 0.0, 0.0]))).unwrap();
         }
         let snapshot = w.store.clone();
         for _ in 0..2 {
             let (pre, _) = w.frame(1);
-            assert_eq!(pre.faults.len(), 1, "the index must charge fuel");
-            assert_eq!(
-                pre.faults[0].fault,
-                Fault::HostFuel { budget, cost: 64 * 2048, operation: "query_near index build" },
-            );
+            assert_eq!(pre.faults.len(), 1, "what is near is paid for");
+            assert_eq!(pre.faults[0].fault, Fault::HostFuel { budget, cost: 16, operation: "query_near candidates" });
             assert_eq!(w.row("Nearby", centre), request, "a fuel fault discards the write");
             w.store = snapshot.clone();
         }
+    });
+}
+
+/// A script on 5 objects that binds `Transform`, and one that searches, alone and with 3,000 objects elsewhere: the same
+/// rows looked at to find its own, the same fuel. Before, finding them walked past every object's `Transform`, and the
+/// search paid for each.
+#[test]
+fn objects_elsewhere_cost_a_script_nothing() {
+    big_stack(|| {
+        let run = |others: u128| {
+            let mut w = World::new();
+            for k in 1..=5 {
+                let o = w.object(1_000 * k, &[("Where", where_row([0.0; 3], [0.0; 3]))]);
+                w.store.insert(o, Transform::at(pos([0; 3], [k as f64, 0.0, 0.0]))).unwrap();
+            }
+            let mut request = vec![0; 88];
+            request[64..68].copy_from_slice(&4.0f32.to_le_bytes());
+            let centre = w.object(7, &[("Nearby", request)]);
+            w.store.insert(centre, Transform::at(Pos::ORIGIN)).unwrap();
+            let target = w.id("Target");
+            for k in 0..others {
+                let o = ObjectId::from_u128(8_000 + k);
+                w.store.create(o).unwrap();
+                w.store.insert_raw(target, o, &1u32.to_le_bytes()).unwrap();
+                w.store.insert(o, Transform::at(pos([2, 0, 0], [0.0; 3]))).unwrap();
+            }
+            let (pre, post) = w.frame(1);
+            assert!(pre.faults.is_empty() && post.faults.is_empty(), "{pre:?} {post:?}");
+            [pre, post].map(|r| (r.join_steps, r.fuel, r.copied_in))
+        };
+        assert_eq!(run(3_000), run(0));
     });
 }
 

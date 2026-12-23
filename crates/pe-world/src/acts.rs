@@ -17,7 +17,6 @@ use pe_sim::{ComponentId, SimStore, Transform};
 use crate::components::Name;
 use crate::components::{Body, Folder, Player, body_kind, ids};
 use crate::templates::{inert_in, is_folder_name_ref, is_template_folder_in, playback_at};
-use crate::world::Tombstone;
 
 /// The most objects one copy may make: host work fuel doesn't meter, so a copy past it faults.
 pub const MAX_COPY: usize = 4096;
@@ -62,7 +61,7 @@ pub struct StageActs {
     /// The world's shape limit (`World::shape_limit`).
     pub shape_limit: usize,
     /// The world's tombstones: a copy's new id may not have one, as for the edit `Copy`.
-    pub tombstones: Arc<BTreeMap<ObjectId, Tombstone>>,
+    pub tombstones: Arc<crate::stones::Stones>,
 }
 
 fn refused<T>(why: &str) -> Result<T, ActError> {
@@ -382,7 +381,7 @@ mod tests {
         let taken = acts().copy(&mut w.store, oid(BALL), pos(0.0, 0.0, 0.0), UNIT, &mut ids(LIVE - 1));
         assert!(is_refused(taken), "an id already taken");
         assert!(!w.store.exists(oid(LIVE + 1)), "nothing made");
-        let gone = Tombstone {
+        let gone = crate::world::Tombstone {
             by: pe_core::EntryRef::default(),
             frame: pe_core::Frame(0),
             expires: pe_core::Frame(9),
@@ -393,7 +392,7 @@ mod tests {
             rows: vec![],
             modes: vec![],
         };
-        let tombstoned = StageActs { tombstones: Arc::new(BTreeMap::from([(oid(102), gone)])), ..acts() };
+        let tombstoned = StageActs { tombstones: Arc::new([(oid(102), gone)].into_iter().collect()), ..acts() };
         assert!(is_refused(copy(&mut w, &tombstoned, BALL)), "an id with a tombstone, as the edit Copy refuses");
         assert!(!w.store.exists(oid(101)), "nothing made");
     }
