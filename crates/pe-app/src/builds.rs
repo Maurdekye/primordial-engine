@@ -110,7 +110,13 @@ impl Slot {
             std::fs::create_dir_all(&slot)?;
             let lock = std::fs::File::options().create(true).truncate(false).write(true).open(slot.join("lock"))?;
             match lock.try_lock() {
-                Ok(()) => return Ok(Slot { dir: slot, n, _lock: lock }),
+                Ok(()) => {
+                    let slot = Slot { dir: slot, n, _lock: lock };
+                    // What a service stopped half-way left here. Nothing waits for what a process still has open: the
+                    // next build replaces it.
+                    pe_logic::build::clear_script(&slot.work(), &slot.target(), false);
+                    return Ok(slot);
+                }
                 Err(std::fs::TryLockError::WouldBlock) => {}
                 Err(std::fs::TryLockError::Error(e)) => return Err(e),
             }
@@ -124,6 +130,15 @@ impl Slot {
 
     fn target(&self) -> PathBuf {
         self.dir.join("target")
+    }
+}
+
+/// Deletes the folders v0.2.1 and older built in, `work` and `target` in the machine's folder itself: nothing uses them
+/// now. Best effort: on Windows, one that an older copy of the game is building in stays until the next time. On Linux it
+/// goes, and that copy's build fails once.
+fn drop_old_folders(dir: &Path) {
+    for old in ["work", "target"] {
+        let _ = std::fs::remove_dir_all(dir.join(old));
     }
 }
 
@@ -539,6 +554,9 @@ impl Builder {
     pub fn new(config: BuildConfig, inbox: ModuleInbox) -> Result<Builder, BuildError> {
         let ids = toolchain_and_sdk(&config.toolchain, &config.sdk)?;
         let slot = Slot::take(&config.dir).map_err(|e| BuildError::Io(format!("{}: {e}", config.dir.display())))?;
+        // Not waited for: there may be a hundred megabytes of them.
+        let dir = config.dir.clone();
+        let _ = std::thread::Builder::new().name("pe-old-builds".into()).spawn(move || drop_old_folders(&dir));
         let kill = pe_logic::build::BuildKill::new();
         let manifests = Mutex::new(Vec::new());
         let built = Mutex::new(Cache::default());
@@ -652,13 +670,17 @@ impl Builder {
         });
         // Killed at a session change: no `BuildFailed` and no bundle, since the failure is this machine's leaving.
         if self.kill.killed() {
+            self.clear();
             return Err(RowFail::Held(pe_logic::build::KILLED.into()));
         }
         let script = script.map_err(fail)?;
         let build_ms = millis(started.elapsed());
         let described = inbox.describe_script(&script, &v).map_err(|e| match describe_failed(e) {
             Ok(failed) => fail(failed),
-            Err(why) => RowFail::Held(why),
+            Err(why) => {
+                self.clear();
+                RowFail::Held(why)
+            }
         })?;
         let b = Built { script, described, build_ms, warnings: Vec::new(), peak_bytes: None };
         self.keep(v, &b);
@@ -739,7 +761,13 @@ impl Builder {
             )
             .map_err(|e| e.to_string())
         });
+        self.clear();
         RowFail::Failed { failed, bundle }
+    }
+
+    /// Deletes what the last build left ([`pe_logic::build::clear_script`]), in the turn of a build that failed.
+    fn clear(&self) {
+        pe_logic::build::clear_script(&self.slot.work(), &self.slot.target(), true);
     }
 
     /// A build in a turn the caller holds; one that finished while the caller waited for it answers.
@@ -747,6 +775,10 @@ impl Builder {
         if let Some(b) = self.cached(&v) {
             return Ok(b);
         }
+        self.build_new(archive, v).inspect_err(|_| self.clear())
+    }
+
+    fn build_new(&self, archive: &[u8], v: Hash) -> Result<Built, BuildFail> {
         let c = &self.config;
         let started = Instant::now();
         let out = self
@@ -1709,7 +1741,16 @@ mod tests {
             margin: Duration::from_secs(600),
             ..BuildConfig::new(toolchain, pe_logic::build::engine_sdk(), dir.clone())
         };
+        // What v0.2.1 left, and what a service stopped half-way did.
+        std::fs::create_dir_all(dir.join("target/wasm32-unknown-unknown")).expect("an old folder");
+        std::fs::create_dir_all(dir.join("0/target/tmp/rustcAbC")).expect("a stopped build's");
         let builder = Builder::new(config, inbox).expect("a builder");
+        assert!(!dir.join("0/target/tmp").exists());
+        let gone = (0..100).any(|_| {
+            std::thread::sleep(Duration::from_millis(50));
+            !dir.join("target").exists()
+        });
+        assert!(gone && dir.join("0/target").exists(), "only the old folder goes");
         let lamp = Path::new(env!("CARGO_MANIFEST_DIR")).join("../pe-logic/tests/scripts/lamp");
         let built = builder.build(&pe_logic::build::pack(&lamp).expect("packs")).expect("the lamp builds");
         let source = "// a module the script has no file for\nmod missing;";
@@ -1734,6 +1775,13 @@ mod tests {
             }
             other => panic!("the author's way: {other:?}"),
         }
+        // A build that fails leaves nothing of the script, whoever asked for it.
+        let broken = pe_api::builds::archive_of("pub fn f() -> u32 { no_such_name }").expect("packs");
+        let left = || dir.join("0/work/script").exists();
+        builder.build(&pe_logic::build::pack(&lamp).expect("packs")).expect("the lamp, from the cache");
+        assert!(left(), "a build that worked leaves its source for the next to replace");
+        assert!(builder.build(&broken).is_err() && !left());
+        assert!(builder.prebuild(&broken, module).is_err() && !left());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

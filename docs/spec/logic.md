@@ -1661,6 +1661,11 @@ measurements: the build-asymmetry draft, section 3 (@iter-bench and @engine-arch
   everywhere; a raised `#![recursion_limit]` or `#![type_length_limit]` is refused [I].
 - **Retries before `BuildFailed`:** a `Local` failure (no compiler diagnostic: disk, antivirus, a killed process)
   twice; a `Mismatch` once, from a clean folder and an empty target directory.
+- **What builds leave on disk.** A build that fails, or is stopped, leaves nothing of the script: once a bug bundle has
+  what it needs, the service deletes the output and the unpacked source, and keeps pe-sdk's half for the next build. It
+  does so again as it takes a build folder, for a service that was stopped half-way. A build's temporary files go in the
+  service's folder (`TMP`, `TEMP` and `TMPDIR` are set to it), and go with the build. [V `tests/build_for_row.rs`,
+  `a_refused_builds_output_is_cleared...`]
 - **A bug bundle:** a `Compile` or `Refused` failure on a version another member attested, or a `Mismatch` that
   survives the clean rebuild, means prevention has a gap. The machine saves the archive, B, both module hashes,
   the full compiler output and dep-info, the toolchain's file hashes and the OS and CPU locally, and tells the
@@ -1670,7 +1675,8 @@ measurements: the build-asymmetry draft, section 3 (@iter-bench and @engine-arch
   full, and a warning that it holds this machine's paths), this machine's module for a `Mismatch`, the dep-info
   files, and the size and hash of each file of pe-sdk and of the toolchain's minimal set (cargo, rustc and its
   libraries, rust-lld, the wasm32 std: 62 files, 439.8 MiB here [V `tests/build_for_row.rs`]; its time is not
-  measured apart from the test's builds), with a `missing` row for a part this machine lacks.
+  measured apart from the test's builds), with a `missing` row for a part this machine lacks. A machine keeps its newest
+  10 bundles, each with at most 1 MiB of the error.
 - **Permanent tests** (`tests/build_isolation.rs`, each with a red control): an environment variable, a cargo
   configuration and a `rust-toolchain` file around the build leave the hash unchanged; `option_env!`, `env!`, an
   outside `include_bytes!` and a `#[path]` module outside `src` are `Refused`; 1 and 4 jobs give the same hash.
