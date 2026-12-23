@@ -166,6 +166,9 @@ pub struct ReplicaConfig {
     /// job therefore leaves the non-signature cuts in K..P0 to other members, and finality can trail: on only with
     /// F6 or in timing harnesses.
     pub masked_jobs: bool,
+    /// With [`ReplicaImpl::with_live_check`]: seconds between the checks of masked rollbacks during play, 2 by default, as
+    /// members compare signatures that often. A machine that can't finish one in this time checks less often.
+    pub mask_check_s: u64,
     /// With masked jobs: a whole copy steps beside each masked one and every root and P0's state are compared
     /// ([`crate::rerun::MaskReport`]). Tests only (it doubles a job's work).
     pub masked_check: bool,
@@ -268,6 +271,7 @@ impl ReplicaConfig {
             skip_unsigned_roots: false,
             check_handed: cfg!(debug_assertions),
             masked_jobs: false,
+            mask_check_s: 2,
             masked_check: false,
             job_costs: false,
             masked_refuse_all: false,
@@ -2751,6 +2755,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         } else {
             hands::Passes::full()
         };
+        let mask_check_s = config.mask_check_s;
         ReplicaImpl {
             world,
             physics,
@@ -2915,7 +2920,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             rerun_thread: None,
             reaper: crate::rerun::Reaper::default(),
             hold_thread: None,
-            play: live_check::LiveCheck::new(settings.rate),
+            play: live_check::LiveCheck::new(settings.rate, mask_check_s),
             make_state: None,
             leaving: None,
             handed_logs: (false, false),
@@ -4464,6 +4469,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let rechecked = self.recheck.as_ref().map(|r| r.at).filter(|_| rechecking);
         if rechecking {
             self.end_recheck(changed, false);
+            if let Some(at) = self.recheck.as_ref().map(|r| r.at).filter(|_| changed) {
+                self.play.corrected(at);
+            }
         }
         self.vector = swap.vector.clone();
         self.late_module_swapped();
@@ -4830,6 +4838,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// served too (its asker is told it isn't held, and asks another member) and what a hold under way makes of one
     /// ([`HoldAt::Stale`]). The copy's own states, T's among them, go in after this.
     fn drop_wrong_line(&mut self, from: Frame, t: Frame) {
+        self.play.replaced(from);
         self.rerun_states.retain(|f, _| *f <= from);
         self.derived.retain(|f, _| *f <= from);
         self.derived_bytes = capped_bytes(self.derived.values().map(|k| &*k.image));
