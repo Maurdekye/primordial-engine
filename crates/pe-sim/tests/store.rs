@@ -521,6 +521,38 @@ fn cached_hashes_go_stale_on_every_write() {
     assert_eq!(s.cached_hash(b), None);
 }
 
+/// A world that keeps making and destroying objects between two refreshes, as a script may for hours, keeps no mark for
+/// each: the stale marks stay within the live objects and the stored hashes, and a refresh still drops the hash of an
+/// object that went meanwhile. Red without the trim: 20,000 marks.
+#[test]
+fn objects_made_and_destroyed_between_refreshes_leave_no_marks_behind() {
+    let mut s = new_store();
+    let (kept, gone) = (oid(1, 1), oid(1, 2));
+    s.create(kept).unwrap();
+    s.create(gone).unwrap();
+    let tag = |_: &SimStore, id: ObjectId| {
+        let mut h = [0u8; 32];
+        h[..16].copy_from_slice(&id.to_u128().to_le_bytes());
+        h
+    };
+    s.refresh_hashes(tag);
+    s.destroy(gone).unwrap();
+    let mut most = 0;
+    for i in 0..20_000 {
+        let id = oid(2, i);
+        s.create(id).unwrap();
+        s.insert(id, Velocity { v: [0.0; 3], spin: 0.0 }).unwrap();
+        s.destroy(id).unwrap();
+        most = most.max(s.stale_hashes().unwrap().len());
+    }
+    assert!(most <= 1_100, "{most} stale marks with one live object");
+    let last = oid(3, 1);
+    s.create(last).unwrap();
+    let listed = s.refresh_hashes(tag);
+    assert!(listed.contains(&(gone, None)) && listed.contains(&(last, Some(tag(&s, last)))));
+    assert_eq!((s.cached_hash(gone), s.cached_hash(kept)), (None, Some(tag(&s, kept))));
+}
+
 /// A script's tag (world-model.md 7.9): a zero-size component registered in a live world, with empty rows, whose
 /// registration a restore of an earlier snapshot undoes, and which survives a snapshot's bytes.
 #[test]

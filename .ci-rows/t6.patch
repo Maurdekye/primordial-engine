@@ -1,0 +1,13 @@
+diff --git a/crates/pe-render/src/instances.rs b/crates/pe-render/src/instances.rs
+index 5aab18c016aa92c2ecf8b8d4f4a15b34e4da67bf..169dfc458a5052bcf9b5b48b7ae3d62fea2f8289 100644
+--- a/crates/pe-render/src/instances.rs
++++ b/crates/pe-render/src/instances.rs
+@@ -515,7 +515,7 @@ impl Resting {
+         let wait = if old.wait.is_zero() || was_settled && self.now >= old.changed + old.wait * AGAIN {
+             QUIET
+         } else if was_settled {
+-            (old.wait * 2).min(MOST_QUIET)
++            old.wait.min(MOST_QUIET)
+         } else {
+             old.wait
+         };

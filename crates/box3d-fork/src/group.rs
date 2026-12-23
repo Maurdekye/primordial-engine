@@ -152,7 +152,7 @@ pub fn touching_closure(world: &World, seeds: &[i32]) -> (Vec<i32>, Vec<i32>) {
 /// The groups holding `seeds`, each as [`group_closure`] of any of its members gives it, in the order the seeds first
 /// name them. One table of marks serves them all: groups share no non-static body.
 pub fn group_partition(world: &World, seeds: &[i32]) -> Vec<Vec<i32>> {
-    with_marks(world.bodies.len(), |seen| {
+    with_marks(world, |seen| {
         let mut out = Vec::new();
         for &s in seeds {
             let (members, _) = flood(world, seen, &[s], false);
@@ -164,41 +164,68 @@ pub fn group_partition(world: &World, seeds: &[i32]) -> Vec<Vec<i32>> {
     })
 }
 
-/// A mark for each body slot, all clear at the start of each use without going over them: a slot is marked when it
-/// holds the use's own number.
+/// A mark for each body slot and each island slot, all clear at the start of each use without going over them: a slot is
+/// marked when it holds the use's own number.
 struct Marks {
     of: Vec<u32>,
+    islands: Vec<u32>,
     now: u32,
+    /// How many bodies this use asked about, each as often as it was asked: what a walk costs, for a test.
+    #[cfg(test)]
+    asked: usize,
 }
 
 impl Marks {
-    /// Whether `slot` was marked; it is now.
+    /// Whether body `slot` was marked; it is now.
     fn mark(&mut self, slot: i32) -> bool {
+        #[cfg(test)]
+        {
+            self.asked += 1;
+        }
         std::mem::replace(&mut self.of[slot as usize], self.now) == self.now
+    }
+
+    /// Whether island `slot` was marked; it is now.
+    fn mark_island(&mut self, slot: i32) -> bool {
+        std::mem::replace(&mut self.islands[slot as usize], self.now) == self.now
     }
 }
 
-/// `f` with clear marks for `slots` body slots, from a table this thread keeps: a small group costs its own size, not the
+/// `f` with clear marks for `world`'s slots, from tables this thread keeps: a small group costs its own size, not the
 /// world's (Isolation Invariance).
-fn with_marks<T>(slots: usize, f: impl FnOnce(&mut Marks) -> T) -> T {
+fn with_marks<T>(world: &World, f: impl FnOnce(&mut Marks) -> T) -> T {
+    const NONE: Marks = Marks {
+        of: Vec::new(),
+        islands: Vec::new(),
+        now: 0,
+        #[cfg(test)]
+        asked: 0,
+    };
     thread_local! {
-        static MARKS: std::cell::RefCell<Marks> = const { std::cell::RefCell::new(Marks { of: Vec::new(), now: 0 }) };
+        static MARKS: std::cell::RefCell<Marks> = const { std::cell::RefCell::new(NONE) };
     }
     MARKS.with_borrow_mut(|m| {
-        if m.of.len() < slots {
-            m.of.resize(slots.next_power_of_two(), 0);
+        for (table, slots) in [(&mut m.of, world.bodies.len()), (&mut m.islands, world.islands.len())] {
+            if table.len() < slots {
+                table.resize(slots.next_power_of_two(), 0);
+            }
         }
         m.now = m.now.wrapping_add(1);
         if m.now == 0 {
             m.of.fill(0);
+            m.islands.fill(0);
             m.now = 1;
+        }
+        #[cfg(test)]
+        {
+            m.asked = 0;
         }
         f(m)
     })
 }
 
 fn closure(world: &World, seeds: &[i32], touching_only: bool) -> (Vec<i32>, Vec<i32>) {
-    with_marks(world.bodies.len(), |seen| flood(world, seen, seeds, touching_only))
+    with_marks(world, |seen| flood(world, seen, seeds, touching_only))
 }
 
 /// The bodies reached from `seeds` and not marked `seen` yet, which it marks.
@@ -230,7 +257,8 @@ fn flood(world: &World, seen: &mut Marks, seeds: &[i32], touching_only: bool) ->
         }
         if !touching_only {
             let island = world.bodies[b as usize].island_id;
-            if island != NULL_INDEX {
+            // Once for the island, by the first of its bodies the walk comes to: once for each made a pile cost its square.
+            if island != NULL_INDEX && !seen.mark_island(island) {
                 others.extend(world.islands[island as usize].bodies.iter().copied());
             }
         }
@@ -695,5 +723,42 @@ pub fn shape_order(world: &World, shape_id: i32) -> crate::shape::CanonicalKey {
         crate::contact::collide::canonical_shape_key(world, shape_id)
     } else {
         (0, shape_id as u32 + 1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::body::create_body;
+    use crate::hull::make_box_hull;
+    use crate::math_functions::Pos;
+    use crate::shape::create_hull_shape;
+    use crate::types::{default_body_def, default_shape_def, default_world_def, BodyType};
+
+    /// A walk over a group asks about each of its bodies once for its island and once for each contact, however many the
+    /// island holds: 60 cubes in a row, all of one island.
+    #[test]
+    fn a_walk_goes_over_an_island_once() {
+        let mut world = World::new(&default_world_def());
+        let mut add = |type_: BodyType, x: f32, y: f32, half: [f32; 3]| {
+            let mut def = default_body_def();
+            def.type_ = type_;
+            def.position = Pos { x: x as _, y: y as _, z: 0.0 };
+            let id = create_body(&mut world, &def);
+            create_hull_shape(&mut world, id, &default_shape_def(), &make_box_hull(half[0], half[1], half[2]).base);
+            crate::body::get_body_full_id(&world, id)
+        };
+        add(BodyType::Static, 0.0, -0.5, [100.0, 0.5, 5.0]);
+        let cubes: Vec<i32> = (0..60).map(|n| add(BodyType::Dynamic, n as f32, 0.5, [0.5; 3])).collect();
+        for _ in 0..5 {
+            world.step(1.0 / 60.0, 4);
+        }
+        let island = world.bodies[cubes[0] as usize].island_id;
+        assert!(cubes.iter().all(|&c| world.bodies[c as usize].island_id == island), "one island");
+
+        let ends: usize = cubes.iter().map(|&c| world.bodies[c as usize].contact_count as usize).sum();
+        let (members, asked) = with_marks(&world, |seen| (flood(&world, seen, &cubes[..1], false).0, seen.asked));
+        assert_eq!(members, cubes);
+        assert_eq!(asked, 1 + ends + cubes.len(), "the seed, each contact's other end, and the island's bodies");
     }
 }

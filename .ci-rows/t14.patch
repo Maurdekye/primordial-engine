@@ -1,0 +1,13 @@
+diff --git a/crates/pe-agree/src/node.rs b/crates/pe-agree/src/node.rs
+index 6a3f9debce2645e5ddcbe18e9f59e002d8241188..7282fae0de53ed15b4183632c9305630b20c53b1 100644
+--- a/crates/pe-agree/src/node.rs
++++ b/crates/pe-agree/src/node.rs
+@@ -3159,7 +3159,7 @@ impl Node {
+             .chain(announced)
+             .collect();
+         // Nor for the chain of someone not kept, whose entries are refused.
+-        for key in keys.iter().filter(|k| !self.unasked.contains(&k.chain) && self.kept.contains(&k.author)) {
++        for key in keys.iter().filter(|k| !self.unasked.contains(&k.chain)) {
+             // (M3 A8, own-chain) Its own chains too: a re-base below what left memory leaves a gap in them, and a key
+             // back in a new process holds its old chain only as far as its base names it. In play they have none.
+             let checked = self.seen_high.get(key).copied().unwrap_or(0);

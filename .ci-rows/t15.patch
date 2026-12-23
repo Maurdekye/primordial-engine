@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/world.rs b/crates/pe-app/src/world.rs
+index 54b4e29cc5bcec346429c8301343aec8c768014f..fe13d8dea30c1db35d1116e91c9cd65b0a2118c1 100644
+--- a/crates/pe-app/src/world.rs
++++ b/crates/pe-app/src/world.rs
+@@ -102,7 +102,7 @@ pub(crate) fn threaded(replica: ReplicaImpl<FaultWorld>) -> ReplicaImpl<FaultWor
+ /// pe-replica's, have the thread.
+ #[cfg(test)]
+ pub(crate) fn threaded_in_sim_time(replica: ReplicaImpl<FaultWorld>) -> ReplicaImpl<FaultWorld> {
+-    threaded(replica).with_sig_thread_inline()
++    threaded(replica).with_sig_thread(Some(|| std::thread::sleep(std::time::Duration::from_millis(1500))))
+ }
+ 
+ /// Whether signature roots are taken on a thread, and whether each is also compared with one taken in the step: yes and

@@ -32,6 +32,7 @@ pub mod display;
 pub mod drawn_time;
 pub mod effects;
 pub mod faces;
+mod far;
 pub mod fog;
 pub mod fox;
 pub mod gnomon;
@@ -61,6 +62,7 @@ pub mod recorder;
 mod regions;
 pub mod rig;
 pub mod scene;
+mod simpler;
 pub mod skin;
 #[doc(hidden)]
 pub mod testing;

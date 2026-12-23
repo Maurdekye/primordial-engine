@@ -1,0 +1,20 @@
+diff --git a/crates/pe-render/src/instances.rs b/crates/pe-render/src/instances.rs
+index 5aab18c016aa92c2ecf8b8d4f4a15b34e4da67bf..e1362b23f76af4d7363340f8c6909311ed92ce47 100644
+--- a/crates/pe-render/src/instances.rs
++++ b/crates/pe-render/src/instances.rs
+@@ -442,7 +442,6 @@ impl Resting {
+     /// First of all in each picture: once it is picked, the stand-ins it draws must stay.
+     pub fn rest(&mut self, now: Duration, models: &dyn Models) {
+         self.now = now;
+-        self.look_at_faces(models);
+         for _ in 0..SETTLES {
+             let Some((due, id)) = self.queue.front().copied().filter(|(due, _)| *due <= now) else { return };
+             self.queue.pop_front();
+@@ -775,6 +774,7 @@ impl Resting {
+     /// Go on with the next stand-in of those a picture `wanted`: its parts, once they are all gathered.
+     pub fn next_stand_in(&mut self, wanted: &[usize], models: &mut dyn Models) -> Option<ToMake> {
+         self.wants = wanted.len();
++        self.look_at_faces(models);
+         if self.gathering.as_ref().is_some_and(|g| !self.is_now(g.cell)) {
+             self.gathering = None;
+         }

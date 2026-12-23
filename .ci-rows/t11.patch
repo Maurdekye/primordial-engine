@@ -1,0 +1,14 @@
+diff --git a/crates/pe-app/src/picture.rs b/crates/pe-app/src/picture.rs
+index e23f2b628f885ecf3b5447f781b7dffc15ace121..cea47f1caff8b3c8f7ea2eb64db0c3dae2c0f1df 100644
+--- a/crates/pe-app/src/picture.rs
++++ b/crates/pe-app/src/picture.rs
+@@ -281,6 +281,9 @@ impl FaceSource for Faces {
+         if self.hidden.hides(&face.by) {
+             return None;
+         }
++        if true {
++            return self.face(face)?.average();
++        }
+         let now = Instant::now();
+         let mut kept = locked(&self.kept);
+         let Some(a) = kept.averages.get_mut(&face.shows) else {

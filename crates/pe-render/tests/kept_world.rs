@@ -3,7 +3,8 @@
 //! there is no software adapter.
 //!
 //! The two pictures round differently: a kept object's place is the sum of two f32 parts. So at most 1 pixel in 500 may
-//! differ by more than 6 of 255 (the edges of things), and none is compared more loosely than that.
+//! differ by more than 6 of 255 (the edges of things), and none is compared more loosely than that. Far things are
+//! drawn in full here; far_things.rs compares their simpler models.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -27,7 +28,7 @@ use pe_seams::{Appearance, BlobRef, Face, Hash, Light, LightKind, ObjectId, Offs
 const SIZE: [u32; 2] = [320, 200];
 
 fn renderer() -> Option<TestRenderer> {
-    TestRenderer::new(AdapterChoice::SoftwareOnly, RenderSettings::default())
+    TestRenderer::new(AdapterChoice::SoftwareOnly, RenderSettings { simplify: false, ..Default::default() })
 }
 
 fn at(base: Pos, d: [f64; 3]) -> Pos {

@@ -1,0 +1,13 @@
+diff --git a/crates/pe-render/src/instances.rs b/crates/pe-render/src/instances.rs
+index 5aab18c016aa92c2ecf8b8d4f4a15b34e4da67bf..4cce5a1521192c7bebb89720db1d2497ef96d2d0 100644
+--- a/crates/pe-render/src/instances.rs
++++ b/crates/pe-render/src/instances.rs
+@@ -705,7 +705,7 @@ impl Resting {
+                             held = true;
+                         }
+                     }
+-                    None if small => picked.wanted.push(i),
++                    None if small && false => picked.wanted.push(i),
+                     None => {}
+                 }
+             }

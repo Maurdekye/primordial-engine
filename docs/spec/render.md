@@ -328,15 +328,16 @@ impl DepthRange { pub fn xr_depth_info(&self) -> XrDepthInfo; }   // min/max dep
     the head moved: its place is relative to its region's middle.
   - **Regions:** cells of 16 m; for a thing under 25 cm, smaller ones, at most 128 times its size; for one over 16 m, larger
     ones, up to 1,024 m. So a place in f32 is never coarser than about a millionth of a metre for things of up to 16 m.
-    Cells lie in cells 8 times as wide, up to 8 km, and a search leaves out a whole cell with all it holds.
+    Cells lie in cells twice as wide, up to 8 km (those under 16 m in cells up to 8 times as wide), and a search leaves out
+    a whole cell with all it holds.
   - **Per frame:** the regions that touch a view (either eye), and those that touch the key light's shadow box, whether in
     view or not, each give one offset. What lies in them is listed, 8 bytes per object. One draw for each mesh and buffer,
     however many regions there are.
   - **The order is fixed:** by region, then by id. Of two surfaces in the same place the same one shows from everywhere.
   - Lights are found by the reach of their light, and pictures and cards by their place, in the same way. Those within
     16 m are kept ready behind you.
-  - **What still grows:** the objects in view, on the card and by their list entry, and distinct missing mesh files,
-    16 of which are asked for each frame. A capture lists the whole world.
+  - **What still grows:** the objects in view that are near ("Far things" below), on the card and by their list entry, and
+    distinct missing mesh files, 16 of which are asked for each frame. A capture lists the whole world.
   - **Mesh files on the card** that nothing draws are freed after 900 frames. A frame looks at 16 of them.
   - **A rolling check** looks at 4 more kept objects per frame though nothing changed: whether each is listed where it is.
     Its record is written again, since the card can't be read back cheaply. If one is wrong, everything is made anew
@@ -344,6 +345,29 @@ impl DepthRange { pub fn xr_depth_info(&self) -> XrDepthInfo; }   // min/max dep
     After a second time every frame makes everything anew until the world changes, as for the picture (below).
   - `FrameStats` has the kept objects drawn (`kept`), the regions looked into (`regions`) and the records written
     (`kept_written`: 0 at rest, without the rolling check's 4). `examples/kept_timing.rs` times it.
+- **Far things** (`simpler.rs`, `far.rs`): beyond a distance, a picture costs its pixels and not the objects in view. All
+  distances go by pixels, never by metres, so a player of any size gets the same. `RenderSettings::simplify` turns it off.
+  - **Simpler models:** balls and capsules have versions with 16 and 8 sides, and a mesh blob up to four with its corners
+    moved to a grid of 64 to 8 steps. A kept object is drawn with the simplest one that lies less than half a pixel from
+    the real surface; the largest thing of its mesh in its region decides for all of them. An avatar has no such version.
+  - **Stand-ins:** a cell of 16 m or more with at least 8 parts of objects is drawn as one model of all that lies in it once
+    a 64th of its width covers less than 3 pixels: for a 16 m cell in a headset, from about 110 m on [I]. It gives way again
+    over 3.6 pixels, so nobody can stand where it changes back and forth.
+  - **How one is made:** every corner is moved to the nearest point of the cell's grid, triangles that lose their area go,
+    and equal ones become one, with the average of their colours. So a small thing becomes a whole step wide or vanishes, by
+    where it lies, and what a heap covers stays about the same. At most 8,192 triangles: a fuller cell, from about 1,200
+    boxes in 16 m on [I], takes a coarser grid. Its stand-in then takes over twice as far away or further (with 10,000
+    things in 16 m, 8 times), and until then its things are drawn one by one: the one case where far things still cost
+    each. A 16 m cell's is made of its things, a larger one's of the stand-ins of the at most 8 cells within it.
+  - **Never missing, doubled or in its old place:** a stand-in holds only what has been as it is for 2 s. When one of those
+    changes, its cell's stand-in and those of all cells around it are gone in that same picture, and what they held is
+    drawn from its parts again. A thing that keeps changing is drawn on its own, and doesn't have its cell made anew: each
+    time it changes soon after it was at rest, it has to be so for twice as long, at most 64 s.
+  - **What it costs to make:** at most 500 things come to rest and 300 are gathered in a frame; the rest is done on a thread
+    of its own. Over 128 MB of stand-ins, those not drawn for 10 s go.
+  - Pictures and cards are in a stand-in with their average colour, which the app keeps without the image; one mostly
+    see-through isn't in it, so lettering on a clear ground vanishes that far away. The shadow has the things themselves.
+  - Display only: two machines may show different versions of the same world.
 - **Faces** (`faces.rs`): a picture, or the card a file is drawn as, on an object's +Z side.
   - It is a thing in the world, unlike an overlay: lit, fogged and depth-tested with the object, 0.5 mm off its surface.
     A part under half opaque is cut out, not blended. A picture shows from its front, and from behind too (mirrored) if

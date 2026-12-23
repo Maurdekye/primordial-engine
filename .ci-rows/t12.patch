@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica.rs b/crates/pe-replica/src/replica.rs
+index 94668fdb605ce6f7a63484ac970b1f6fd2322229..7e87d4d3ac6a21436985ce456ba47dd836d36430 100644
+--- a/crates/pe-replica/src/replica.rs
++++ b/crates/pe-replica/src/replica.rs
+@@ -7781,7 +7781,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         // The replay costs (crate::costs), only with a probe: its timers, and what the physics reads in this step unless
+         // the probe leaves that out.
+         let probe = self.costs.is_some();
+-        let reads = self.costs.as_deref().filter(|p| p.digests_reads()).map(|_| PhysicsReads::new());
++        let reads = self.costs.as_deref().filter(|p| p.digests_reads() || true).map(|_| PhysicsReads::new());
+         let step_t = probe.then(std::time::Instant::now);
+         let t_entries = probe.then(std::time::Instant::now);
+         if !pe_core::fpenv::check_and_reset() {

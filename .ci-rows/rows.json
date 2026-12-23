@@ -1,0 +1,268 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "windows-x64",
+   "tree": "0bee7916a6953ddb0728c3ec8fab19db138f0e23",
+   "args": [
+    "test",
+    "-p",
+    "pe-render",
+    "--lib"
+   ],
+   "fails": [
+    "each_thing_is_drawn_once_with_stand_ins_too"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "windows-x64",
+   "tree": "ca14ccd30a3b27df77c8da6f5debdc90fab6fe6f",
+   "args": [
+    "test",
+    "-p",
+    "pe-render",
+    "--lib"
+   ],
+   "fails": [
+    "a_cell_does_not_change_back_and_forth"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "windows-x64",
+   "tree": "ad905e3ff6d3a796defc2bc6d76a8afd36e6fbb1",
+   "args": [
+    "test",
+    "-p",
+    "pe-render",
+    "--lib"
+   ],
+   "fails": [
+    "a_far_picture_that_changes_has_its_stand_in_made_anew"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "windows-x64",
+   "tree": "c022b69e706b8cedd7fdae1ef8b2fa451dc120ee",
+   "args": [
+    "test",
+    "-p",
+    "pe-render",
+    "--lib"
+   ],
+   "fails": [
+    "a_far_crowd_costs_what_it_covers"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "windows-x64",
+   "tree": "651a93171b010ffc69c7a91cbb3b967ea711829f",
+   "args": [
+    "test",
+    "-p",
+    "pe-render",
+    "--lib"
+   ],
+   "fails": [
+    "each_thing_is_drawn_once_with_stand_ins_too"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 6",
+   "kind": "red",
+   "platform": "windows-x64",
+   "tree": "def895e7ac199f43714f1d330bd96de5cf10f257",
+   "args": [
+    "test",
+    "-p",
+    "pe-render",
+    "--lib"
+   ],
+   "fails": [
+    "what_changes_now_and_then_is_drawn_on_its_own"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "red 7",
+   "kind": "red",
+   "platform": "windows-x64",
+   "tree": "f94fffd0f838c6231278e2b8185bdacfd92a9ad7",
+   "args": [
+    "test",
+    "-p",
+    "pe-render",
+    "--lib"
+   ],
+   "fails": [
+    "what_comes_and_goes_does_not_fill_the_queue"
+   ],
+   "patch": "t7.patch"
+  },
+  {
+   "name": "red 8",
+   "kind": "red",
+   "platform": "windows-x64",
+   "tree": "cbc85c997b627d1b5a1b5d1e970726e8f70770c1",
+   "args": [
+    "test",
+    "-p",
+    "pe-render",
+    "--test",
+    "far_things"
+   ],
+   "fails": [
+    "far_things_are_drawn_from_fewer_triangles_and_look_the_same"
+   ],
+   "patch": "t8.patch"
+  },
+  {
+   "name": "red 9",
+   "kind": "red",
+   "platform": "windows-x64",
+   "tree": "a1c2e3e0a21d035f47519299b758580bcbe92ee8",
+   "args": [
+    "test",
+    "-p",
+    "pe-render",
+    "--test",
+    "far_things"
+   ],
+   "fails": [
+    "far_towers_are_a_few_models_and_look_the_same"
+   ],
+   "patch": "t9.patch"
+  },
+  {
+   "name": "red 10",
+   "kind": "red",
+   "platform": "windows-x64",
+   "tree": "d0a3b80ef82d10bc194bd57f16d1056c69963b33",
+   "args": [
+    "test",
+    "-p",
+    "pe-render",
+    "--test",
+    "far_things"
+   ],
+   "fails": [
+    "far_things_are_drawn_from_fewer_triangles_and_look_the_same"
+   ],
+   "patch": "t10.patch"
+  },
+  {
+   "name": "red 11",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "7982b170db5fd5ba0961bdbedbe3fafcfe15ac4a",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib"
+   ],
+   "fails": [
+    "a_far_picture_is_its_average_colour"
+   ],
+   "patch": "t11.patch"
+  },
+  {
+   "name": "red 12",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "3aa66998824fd56c6d496d7a14b88a3295d8e71a",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--test",
+    "peworld",
+    "the_game_s_cost_probe_times_a_replay_and_leaves_out_what_the_physics_read"
+   ],
+   "fails": [
+    "the_game_s_cost_probe_times_a_replay_and_leaves_out_what_the_physics_read"
+   ],
+   "patch": "t12.patch"
+  },
+  {
+   "name": "red 13",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "88dd62218a68161fea163245dad047ae76c43b31",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "a_player_s_game_measures_the_replays_times_alone"
+   ],
+   "fails": [
+    "a_player_s_game_measures_the_replays_times_alone"
+   ],
+   "patch": "t13.patch"
+  },
+  {
+   "name": "red 14",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "d992027ba42e435efd919ed5cf5e0367fa45dc52",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--release",
+    "--",
+    "node_tests::returns::a_joiner_asks_for_nothing_of_a_player_its_base_has_out"
+   ],
+   "fails": [
+    "node_tests::returns::a_joiner_asks_for_nothing_of_a_player_its_base_has_out"
+   ],
+   "patch": "t14.patch"
+  },
+  {
+   "name": "red 15",
+   "kind": "red",
+   "platform": "windows-x64",
+   "tree": "13be00693419364d091358e54966e3d47798e78d",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--",
+    "a_fourth_player_joins_while_the_others_merge_a_long_absence",
+    "a_joiner_that_asks_three_seconds_late_still_gets_in_during_the_merge",
+    "a_joiner_takes_a_world_for_each_of_two_players_who_come_back",
+    "a_joiner_takes_what_there_is_of_a_chain_left_unfinished",
+    "a_joiner_that_waits_gets_another_member_s_late_action_with_the_merged_world",
+    "a_joiner_over_lossy_links_notes_each_filled_entry_below_its_import_and_ends_in_step",
+    "members_go_on_comparing_past_what_a_readmitted_member_wrote_while_out"
+   ],
+   "fails": [
+    "sim::tests::a_fourth_player_joins_while_the_others_merge_a_long_absence",
+    "sim::tests::a_joiner_that_asks_three_seconds_late_still_gets_in_during_the_merge",
+    "sim::tests::a_joiner_takes_a_world_for_each_of_two_players_who_come_back",
+    "sim::tests::a_joiner_takes_what_there_is_of_a_chain_left_unfinished",
+    "sim::tests::a_joiner_that_waits_gets_another_member_s_late_action_with_the_merged_world",
+    "sim::tests::a_joiner_over_lossy_links_notes_each_filled_entry_below_its_import_and_ends_in_step",
+    "sim::tests::members_go_on_comparing_past_what_a_readmitted_member_wrote_while_out"
+   ],
+   "patch": "t15.patch"
+  }
+ ]
+}

@@ -120,6 +120,7 @@ fn split(a: u128, b: u128) -> u32 {
 
 thread_local! {
     static VISITS: Cell<u64> = const { Cell::new(0) };
+    static LOOKED: Cell<u64> = const { Cell::new(0) };
 }
 
 fn visit() {
@@ -127,10 +128,18 @@ fn visit() {
 }
 
 /// How many nodes this thread's [`IdMap`]s have walked over or copied so far, in every map: for tests that a cost
-/// doesn't follow the map's size.
+/// doesn't follow the map's size. Look-ups by id aren't among them, so work that looks up every row one by one shows only
+/// in [`looked`].
 #[doc(hidden)]
 pub fn visits() -> u64 {
     VISITS.with(Cell::get)
+}
+
+/// How many nodes this thread's look-ups by id ([`IdMap::get`] and [`IdMap::contains_key`]) have passed so far, in every map:
+/// [`visits`] leaves them out.
+#[doc(hidden)]
+pub fn looked() -> u64 {
+    LOOKED.with(Cell::get)
 }
 
 fn sum_rows<V: Row>(rows: &[(ObjectId, V)]) -> V::Sum {
@@ -265,16 +274,21 @@ impl<V: Row> Node<V> {
     }
 
     fn get(&self, id: ObjectId) -> Option<&V> {
-        let mut node = self;
         let key = id.to_u128();
-        loop {
+        let (mut node, mut passed) = (self, 1);
+        let found = loop {
             match node {
                 Node::Leaf { rows, .. } => {
-                    return rows.binary_search_by_key(&id, |(i, _)| *i).ok().map(|i| &rows[i].1);
+                    break rows.binary_search_by_key(&id, |(i, _)| *i).ok().map(|i| &rows[i].1);
                 }
-                Node::Branch(b) => node = b.kids[usize::from(b.cover[digit(key, b.at)])].as_deref()?,
+                Node::Branch(b) => match b.kids[usize::from(b.cover[digit(key, b.at)])].as_deref() {
+                    Some(k) => (node, passed) = (k, passed + 1),
+                    None => break None,
+                },
             }
-        }
+        };
+        LOOKED.with(|n| n.set(n.get() + passed));
+        found
     }
 
     fn insert(node: &mut Arc<Node<V>>, id: ObjectId, value: V) -> Option<V> {

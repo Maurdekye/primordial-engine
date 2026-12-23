@@ -289,6 +289,38 @@ fn the_replica_steps_the_real_world_and_rolls_back_to_the_same_roots() {
     assert_eq!(b.faults(), 0);
 }
 
+/// The replay costs' two probes over one rollback: the game's own (`probe_times`) times every part and never writes down
+/// what the physics read; the whole one does that too. Neither changes a root.
+#[test]
+fn the_game_s_cost_probe_times_a_replay_and_leaves_out_what_the_physics_read() {
+    let run = |probe: Option<&pe_replica::CostProbe>| {
+        let mut r = replica();
+        if let Some(p) = probe {
+            r = r.with_cost_probe(p.clone());
+        }
+        let mut entries = scene();
+        let second = entries.pop().expect("two entries");
+        let mut s = Source::default();
+        entries.into_iter().for_each(|e| s.add(e));
+        r.advance(Frame(40), &mut s);
+        s.add(second);
+        r.advance(Frame(64), &mut s);
+        assert_eq!(r.faults(), 0);
+        roots(&mut r, 64)
+    };
+    let (times, whole) = (pe_replica::costs::probe_times(), pe_replica::costs::probe());
+    let unmeasured = run(None);
+    assert_eq!((run(Some(&times)), run(Some(&whole))), (unmeasured.clone(), unmeasured));
+    let (t, w) = (times.lock().unwrap().clone(), whole.lock().unwrap().clone());
+    for c in [&t, &w] {
+        assert!(c.replays == 1 && c.frames_replayed >= 35, "{c:?}");
+        assert!(c.restore_ns > 0 && c.restep_ns > c.physics_replayed_ns && c.physics_replayed_ns > 0, "{c:?}");
+        assert!(c.scan_replayed_ns > 0 && c.keyframe_replayed_ns > 0, "{c:?}");
+    }
+    assert_eq!((t.digest_replayed_ns, t.replays_compared, t.replays_unread), (0, 0, 0), "{t:?}");
+    assert!(w.digest_replayed_ns > 0 && w.replays_compared == 1, "{w:?}");
+}
+
 /// (@harness-eng's desync, 2026-12-22) Bodies are deleted: one as it falls, one made and gone between two signature
 /// frames, and one that was undeleted before. A line that roots only its signature frames, as a session's does, signs what
 /// one that roots every cut signs, also when a late entry takes it back over the deletes, or re-runs them on a copy that

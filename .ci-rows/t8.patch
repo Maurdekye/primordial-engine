@@ -1,0 +1,13 @@
+diff --git a/crates/pe-render/src/scene.rs b/crates/pe-render/src/scene.rs
+index 86e04a18d6b9a997f1b78ffd7560f8e81ff37dea..bb9368307c5122a1b96d73410cfec9dde6dd2732 100644
+--- a/crates/pe-render/src/scene.rs
++++ b/crates/pe-render/src/scene.rs
+@@ -679,7 +679,7 @@ impl Mesh {
+     /// The simplest version that still looks the same when it covers this many pixels from its middle: 0 is the full
+     /// one.
+     fn version(&self, px: f64) -> u8 {
+-        self.simpler.iter().take_while(|(off, _)| f64::from(*off) * px <= UNSEEN_PX).count() as u8
++        self.simpler.iter().take_while(|(off, _)| f64::from(*off) * px <= -UNSEEN_PX).count() as u8
+     }
+ 
+     fn triangles(&self, version: u8) -> &Triangles {

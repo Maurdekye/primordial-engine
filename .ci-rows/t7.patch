@@ -1,0 +1,13 @@
+diff --git a/crates/pe-render/src/instances.rs b/crates/pe-render/src/instances.rs
+index 5aab18c016aa92c2ecf8b8d4f4a15b34e4da67bf..e7f602bf4b2127b63bc413c1563084c5caa58ee1 100644
+--- a/crates/pe-render/src/instances.rs
++++ b/crates/pe-render/src/instances.rs
+@@ -446,7 +446,7 @@ impl Resting {
+         for _ in 0..SETTLES {
+             let Some((due, id)) = self.queue.front().copied().filter(|(due, _)| *due <= now) else { return };
+             self.queue.pop_front();
+-            let Some(place) = self.places.get_mut(&id).filter(|p| p.queued == Some(due)) else { continue };
++            let Some(place) = self.places.get_mut(&id).filter(|p| p.queued.is_some()) else { continue };
+             if place.changed + place.wait > now {
+                 // It changed since, or waits longer. Looked at again after the shortest wait, so the queue stays in order.
+                 place.queued = Some(now + QUIET);

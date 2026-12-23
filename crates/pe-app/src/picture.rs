@@ -9,17 +9,17 @@
 //!   video decoder's sandbox): no `unsafe` in what reads a file's format. What is left is in arithmetic and checksums
 //!   (docs/untrusted-media.md lists them).
 //! - **Memory:** pictures are kept while something draws them, at up to [`MAX_SIDE`] a side while together they take less
-//!   than [`ROOM`], and at [`SMALL_SIDE`] past that.
+//!   than [`ROOM`], and at [`SMALL_SIDE`] past that. Of one far away only the average colour is kept.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, BufRead, Cursor, Read, Seek, SeekFrom};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use image::metadata::Orientation;
 use image::{DynamicImage, GrayImage, ImageDecoder, ImageReader, Limits, RgbImage};
-use pe_render::faces::{CardIcon, FaceImage, FaceSource, card, notice};
+use pe_render::faces::{AVERAGED, CardIcon, FaceImage, FaceSource, card, notice};
 use pe_seams::{BlobRef, Face, FileKind, Shows};
 use pe_world::BlobStore;
 use pe_world::file::{MAX_FILE, Manifest};
@@ -47,6 +47,10 @@ const ROOM: usize = 256 << 20;
 const AGAIN: Duration = Duration::from_millis(500);
 /// How long an image is kept that nothing asks for.
 const KEEP: Duration = Duration::from_secs(10);
+/// How long an average colour is kept that nothing asks for: far longer than one round over all far pictures takes. Only
+/// past so many of them is one forgotten at all.
+const KEEP_AVERAGE: Duration = Duration::from_secs(600);
+const AVERAGES: usize = 1000;
 
 /// The file, as the decoders read it: past `until` every read fails, so none decodes for ever.
 struct Timed<'a> {
@@ -177,10 +181,47 @@ fn contained<T>(run: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
 
 /// The faces of the world being drawn, for the renderer: a [`FaceSource`] over the followed world's blobs.
 pub struct Faces {
-    made: Arc<Mutex<BTreeMap<Shows, Made>>>,
-    ask: Sender<Face>,
+    kept: Arc<Mutex<Kept>>,
+    ask: Sender<(Face, For)>,
     /// Whose are left blank.
     hidden: Hidden,
+}
+
+/// What an image is made for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum For {
+    Drawing,
+    Average,
+}
+
+#[derive(Default)]
+struct Kept {
+    made: BTreeMap<Shows, Made>,
+    averages: BTreeMap<Shows, Average>,
+    /// Over how many averages the old ones are looked for again.
+    most: usize,
+}
+
+/// A face's average colour, known without its image.
+struct Average {
+    color: Option<[f32; 3]>,
+    /// As [`Made::had`] and [`Made::again`].
+    had: Option<u64>,
+    again: Option<Instant>,
+    /// Its whole file was here, so it stays as it is.
+    whole: bool,
+    asked: Instant,
+}
+
+impl Kept {
+    fn average(&mut self, shows: &Shows, a: Average) {
+        let now = a.asked;
+        self.averages.insert(shows.clone(), a);
+        if self.averages.len() > self.most.max(AVERAGES) {
+            self.averages.retain(|_, a| now.saturating_duration_since(a.asked) < KEEP_AVERAGE);
+            self.most = self.averages.len() * 2;
+        }
+    }
 }
 
 struct Made {
@@ -196,13 +237,13 @@ impl Faces {
     /// Reads from the world `store` follows, on a thread that ends with this.
     pub fn new(store: MeshStore, hidden: Hidden) -> Faces {
         let (ask, asks) = channel();
-        let made: Arc<Mutex<BTreeMap<Shows, Made>>> = Arc::default();
-        let m = made.clone();
-        let started = std::thread::Builder::new().name("pe-faces".into()).spawn(move || work(&store, &m, &asks));
+        let kept: Arc<Mutex<Kept>> = Arc::default();
+        let k = kept.clone();
+        let started = std::thread::Builder::new().name("pe-faces".into()).spawn(move || work(&store, &k, &asks));
         if let Err(e) = started {
             crate::err!("pictures and file cards can't be drawn: no thread for them ({e})");
         }
-        Faces { made, ask, hidden }
+        Faces { kept, ask, hidden }
     }
 }
 
@@ -216,7 +257,7 @@ impl FaceSource for Faces {
             return None;
         }
         let now = Instant::now();
-        let mut made = locked(&self.made);
+        let made = &mut locked(&self.kept).made;
         let Some(m) = made.get_mut(&face.shows) else {
             // A card pressed to play or pause is another image: the one it had stands until the new one is made.
             let same = std::mem::discriminant(&face.shows);
@@ -224,38 +265,96 @@ impl FaceSource for Faces {
                 m.image.is_some() && s.file() == face.shows.file() && std::mem::discriminant(*s) == same
             });
             let image = old.and_then(|(_, m)| m.image.clone());
-            if self.ask.send(face.clone()).is_ok() {
+            if self.ask.send((face.clone(), For::Drawing)).is_ok() {
                 made.insert(face.shows.clone(), Made { image: image.clone(), had: None, again: None, asked: now });
             }
             return image;
         };
         m.asked = now;
-        if m.again.is_some_and(|t| now >= t) && self.ask.send(face.clone()).is_ok() {
+        if m.again.is_some_and(|t| now >= t) && self.ask.send((face.clone(), For::Drawing)).is_ok() {
             m.again = None;
         }
         m.image.clone()
     }
+
+    fn average(&self, face: &Face) -> Option<[f32; 3]> {
+        if self.hidden.hides(&face.by) {
+            return None;
+        }
+        let now = Instant::now();
+        let mut kept = locked(&self.kept);
+        let Some(a) = kept.averages.get_mut(&face.shows) else {
+            if self.ask.send((face.clone(), For::Average)).is_ok() {
+                let a = Average { color: None, had: None, again: None, whole: false, asked: now };
+                kept.average(&face.shows, a);
+            }
+            return None;
+        };
+        a.asked = now;
+        if a.again.is_some_and(|t| now >= t) && self.ask.send((face.clone(), For::Average)).is_ok() {
+            a.again = None;
+        }
+        a.color
+    }
 }
 
-fn work(store: &MeshStore, made: &Mutex<BTreeMap<Shows, Made>>, asks: &Receiver<Face>) {
-    while let Ok(face) = asks.recv() {
-        let now = Instant::now();
-        let (had, taken) = {
-            let mut made = locked(made);
-            made.retain(|s, m| *s == face.shows || now.saturating_duration_since(m.asked) < KEEP);
-            let taken: usize = made.values().filter_map(|m| m.image.as_ref()).map(|i| i.bytes()).sum();
-            (made.get(&face.shows).and_then(|m| m.had), taken)
+/// Makes what is asked for until [`Faces`] is gone: first what is to be drawn, then the averages, each in turn.
+fn work(store: &MeshStore, kept: &Mutex<Kept>, asks: &Receiver<(Face, For)>) {
+    let (mut near, mut far) = (VecDeque::new(), VecDeque::new());
+    loop {
+        let next = if near.is_empty() && far.is_empty() {
+            asks.recv().map_err(|_| TryRecvError::Disconnected)
+        } else {
+            asks.try_recv()
         };
-        let max_side = if taken < ROOM { MAX_SIDE } else { SMALL_SIDE };
-        let new = store.store().map_or(Look::Same, |s| look(&face, &s, had, max_side));
-        let mut made = locked(made);
-        let Some(m) = made.get_mut(&face.shows) else { continue };
-        let again = Some(now + AGAIN);
-        match new {
-            Look::Same => m.again = again,
-            Look::Part(image, had) => (m.image, m.had, m.again) = (Some(Arc::new(image)), Some(had), again),
-            Look::Whole(image) => (m.image, m.had, m.again) = (Some(Arc::new(image)), None, None),
+        match next {
+            Ok((face, For::Drawing)) => near.push_back(face),
+            Ok((face, For::Average)) => far.push_back(face),
+            Err(TryRecvError::Disconnected) => return,
+            Err(TryRecvError::Empty) => match near.pop_front() {
+                Some(face) => draw(store, kept, &face),
+                None => far.pop_front().into_iter().for_each(|face| average(store, kept, &face)),
+            },
         }
+    }
+}
+
+fn average(store: &MeshStore, kept: &Mutex<Kept>, face: &Face) {
+    let now = Instant::now();
+    // It may have been drawn since, or be forgotten.
+    let Some(had) = locked(kept).averages.get(&face.shows).filter(|a| !a.whole).map(|a| a.had) else { return };
+    let new = store.store().map_or(Look::Same, |s| look(face, &s, had, AVERAGED));
+    let mut kept = locked(kept);
+    let Some(a) = kept.averages.get_mut(&face.shows) else { return };
+    let again = Some(now + AGAIN);
+    match new {
+        Look::Same => a.again = again,
+        Look::Part(image, had) => (a.color, a.had, a.again) = (image.average(), Some(had), again),
+        Look::Whole(image) => (a.color, a.again, a.whole) = (image.average(), None, true),
+    }
+}
+
+fn draw(store: &MeshStore, kept: &Mutex<Kept>, face: &Face) {
+    let now = Instant::now();
+    let (had, taken) = {
+        let made = &mut locked(kept).made;
+        made.retain(|s, m| *s == face.shows || now.saturating_duration_since(m.asked) < KEEP);
+        let taken: usize = made.values().filter_map(|m| m.image.as_ref()).map(|i| i.bytes()).sum();
+        (made.get(&face.shows).and_then(|m| m.had), taken)
+    };
+    let max_side = if taken < ROOM { MAX_SIDE } else { SMALL_SIDE };
+    let new = store.store().map_or(Look::Same, |s| look(face, &s, had, max_side));
+    let mut kept = locked(kept);
+    if let Look::Whole(image) = &new {
+        let a = Average { color: image.average(), had: None, again: None, whole: true, asked: now };
+        kept.average(&face.shows, a);
+    }
+    let Some(m) = kept.made.get_mut(&face.shows) else { return };
+    let again = Some(now + AGAIN);
+    match new {
+        Look::Same => m.again = again,
+        Look::Part(image, had) => (m.image, m.had, m.again) = (Some(Arc::new(image)), Some(had), again),
+        Look::Whole(image) => (m.image, m.had, m.again) = (Some(Arc::new(image)), None, None),
     }
 }
 
@@ -474,6 +573,44 @@ pub(crate) mod tests {
         assert!(Arc::ptr_eq(&i, &faces.face(&shown).unwrap()), "decoded once");
         hidden.set(&BY, true).unwrap();
         assert!(faces.face(&shown).is_none(), "its bringer hidden");
+    }
+
+    /// Of a far picture only the colour is kept: its image isn't, and asking for the colour doesn't keep one in use.
+    #[test]
+    fn a_far_picture_is_its_average_colour() {
+        let (there, here) = (BlobStore::default(), BlobStore::default());
+        let f = png(300, 100);
+        let (r, _) = take_in(&mut &f[..], &there).unwrap();
+        let store = MeshStore::default();
+        store.follow(&here);
+        let hidden = Hidden::new(crate::settings::Settings::in_memory());
+        let faces = Faces::new(store, hidden.clone());
+        let far = face(Shows::Picture { file: BlobRef(pe_seams::Hash(r.hash)), both_sides: false });
+        // Half red, half blue, in linear light.
+        let right = |c: Option<[f32; 3]>| {
+            c.is_some_and(|c| (c[0] - 0.5).abs() < 0.03 && c[1] < 0.01 && (c[2] - 0.5).abs() < 0.03)
+        };
+        assert_eq!(faces.average(&far), None, "nothing is known yet");
+        for c in Manifest::of(&there, &r).unwrap().chunks() {
+            here.put(&there.get(&c).unwrap());
+        }
+        here.put(&there.get(&r).unwrap());
+        let end = Instant::now() + Duration::from_secs(30);
+        while !right(faces.average(&far)) {
+            assert!(Instant::now() < end, "no colour");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(locked(&faces.kept).made.is_empty(), "its image is kept");
+
+        until(&faces, &far, |i| i.width == 300);
+        let asked = |f: &Faces| locked(&f.kept).made[&far.shows].asked;
+        let before = asked(&faces);
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(right(faces.average(&far)) && asked(&faces) == before, "asking for the colour keeps the image");
+        locked(&faces.kept).made.clear();
+        assert!(right(faces.average(&far)), "the colour goes with the image");
+        hidden.set(&BY, true).unwrap();
+        assert_eq!(faces.average(&far), None, "its bringer hidden");
     }
 
     #[test]

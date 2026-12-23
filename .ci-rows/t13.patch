@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/world.rs b/crates/pe-app/src/world.rs
+index 54b4e29cc5bcec346429c8301343aec8c768014f..80779eba171bf5531ad5584cdcc881c1c7f8f766 100644
+--- a/crates/pe-app/src/world.rs
++++ b/crates/pe-app/src/world.rs
+@@ -46,7 +46,7 @@ pub fn cost_probe_for(setting: Option<&str>) -> Option<CostProbe> {
+     match setting.map(str::trim) {
+         Some("0") => None,
+         Some("all") => Some(pe_replica::costs::probe()),
+-        _ => Some(pe_replica::costs::probe_times()),
++        _ => Some(pe_replica::costs::probe()),
+     }
+ }
+ 

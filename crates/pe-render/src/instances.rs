@@ -6,13 +6,18 @@
 //!   gives each region it draws one offset from the frame's anchor.
 //! - **A picture lists what lies in the regions it sees,** once for the views and once for the key light's shadow box.
 //!   Regions out of both aren't looked at.
+//! - **A far cell is drawn as one stand-in** (far.rs) of what has been at rest in it for a while; what hasn't is drawn on
+//!   its own. As a thing in a stand-in changes, that one and all larger ones around it are gone, and their parts drawn
+//!   again, in that same picture.
 //! - **Everything else is loose:** hands, what they hold, cues, a capture's world. Written anew for each picture,
 //!   relative to the anchor.
 //! - **One draw per mesh** (and per [`PAGE`] of kept records), however many regions are in view.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, VecDeque};
 use std::ops::Range;
+use std::sync::Arc;
+use std::time::Duration;
 
 use bytemuck::{Pod, Zeroable};
 use glam::{DMat3, DVec3};
@@ -21,10 +26,12 @@ use pe_seams::{BlobRef, ObjectId, Pos};
 
 use crate::camera::ViewVolume;
 use crate::faces::FaceItem;
+use crate::far::{FEW, GIVES_WAY_PX, Part, StandIn, TAKES_OVER_PX};
 use crate::kept::KeptObject;
 use crate::pose::{WorldPose, offset_vec};
-use crate::regions::{Regions, region_of};
+use crate::regions::{Made, Region, Regions, region_of};
 use crate::scene::{DrawItem, LightItem, MeshKey};
+use crate::simpler::Triangle;
 
 /// The kept records in one buffer: 6 MB, far below what one binding may hold (128 MB). A larger world has more
 /// buffers, so growing never copies.
@@ -35,6 +42,23 @@ const ASKED: usize = 16;
 const LOOKED_AT: usize = 4;
 /// Pictures and cards this near are kept ready though they are out of view, m, so turning round shows them at once.
 const FACES_READY: f64 = 16.0;
+/// How long a thing has been as it is before a stand-in may hold it, and how long a cell's things before one is made. A
+/// thing that changes more often, a blinking sign say, is always drawn on its own.
+const QUIET: Duration = Duration::from_secs(2);
+/// One that changes again within this many times its wait after it was at rest waits twice as long the next time, so its
+/// cells aren't made anew each time; at most so long.
+const AGAIN: u32 = 16;
+const MOST_QUIET: Duration = Duration::from_secs(64);
+const CELL_QUIET: Duration = Duration::from_millis(500);
+/// The most things in one picture that come to rest, and that are gathered for a stand-in: so neither costs a frame.
+const SETTLES: usize = 500;
+const GATHERS: usize = 300;
+/// The most cells looked at in one picture for the next stand-in to make, and the most that are being made.
+const TRIES: usize = 32;
+const MAKING: usize = 4;
+/// The memory for stand-ins, bytes, as much on the card as beside it. Over it, those unused for a while go.
+const MEMORY: usize = 128 << 20;
+const UNUSED: Duration = Duration::from_secs(10);
 
 /// scene.wgsl's `Instance`.
 #[repr(C)]
@@ -82,14 +106,18 @@ pub(crate) struct Fitted {
     pub mesh: MeshKey,
     pub size: [f32; 3],
     pub reach: f64,
+    /// The mesh's radius at the largest of its three scales: which version of it will do goes by this.
+    pub width: f64,
     /// The mesh file it waits for, while a stand-in is drawn.
     pub missing: Option<BlobRef>,
 }
 
-/// One draw: a mesh, the page its records are in, and its part of the picture's list.
+/// One draw: a mesh in one of its versions, the page its records are in, and its part of the picture's list.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Draw {
     pub mesh: MeshKey,
+    /// Which of the mesh's versions: 0 is the full one, higher ones are simpler.
+    pub version: u8,
     pub page: usize,
     pub list: Range<u32>,
 }
@@ -107,11 +135,72 @@ pub(crate) struct Picked {
     pub shadow: Vec<Draw>,
     /// In view or near.
     pub faces: Vec<FaceItem>,
+    /// The cells drawn as their stand-ins: each one's middle from the anchor, and its step.
+    pub far: Vec<(usize, [f32; 4])>,
+    /// Far enough for a stand-in, but without one.
+    pub wanted: Vec<usize>,
+}
+
+/// What the kept world is drawn with, asked of the renderer.
+pub(crate) trait Models {
+    fn fit(&mut self, it: &DrawItem) -> Fitted;
+    /// The mesh as triangles, none further from the real ones than this part of its radius if there is a simpler version.
+    /// `None` while that isn't known yet.
+    fn triangles(&mut self, mesh: &MeshKey, off: f64) -> Option<Arc<[Triangle]>>;
+    /// The average colour of what a face shows, if it shows anything yet.
+    fn average(&self, f: &FaceItem) -> Option<[f32; 3]>;
+}
+
+/// One content of one cell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CellId {
+    era: u64,
+    node: usize,
+    change: u64,
+}
+
+/// A stand-in whose parts are being gathered, a few in each picture.
+struct Gather {
+    cell: CellId,
+    middle: Pos,
+    step: f64,
+    items: Vec<ObjectId>,
+    faces: Vec<FaceItem>,
+    parts: Vec<Part>,
+    shown: Vec<Shown>,
+    #[cfg(test)]
+    holds: Vec<ObjectId>,
+}
+
+/// A face in a stand-in, and the colour it has there.
+type Shown = (FaceItem, Option<[f32; 3]>);
+
+/// A stand-in to be made, away from the picture's thread.
+pub(crate) struct ToMake {
+    pub cell: CellId,
+    pub parts: Vec<Part>,
+    pub step: f32,
+    #[cfg(test)]
+    holds: Vec<ObjectId>,
+}
+
+impl ToMake {
+    pub fn make(&self) -> StandIn {
+        crate::far::stand_in(&self.parts, self.step)
+    }
 }
 
 impl Default for Picked {
     fn default() -> Picked {
-        Picked { list: Vec::new(), offsets: vec![[0.0; 4]], view: Vec::new(), shadow: Vec::new(), faces: Vec::new() }
+        Picked {
+            list: Vec::new(),
+            offsets: vec![[0.0; 4]],
+            view: Vec::new(),
+            shadow: Vec::new(),
+            faces: Vec::new(),
+            far: Vec::new(),
+            wanted: Vec::new(),
+        }
     }
 }
 
@@ -144,16 +233,41 @@ struct Place {
     light: Option<Option<usize>>,
     /// The regions of its faces, in order.
     faces: Vec<usize>,
+    /// Whether stand-ins may hold it, when it last changed and how long after that they may, and the time of its entry in
+    /// the queue for that. Another entry is from before it was gone for a while.
+    settled: bool,
+    changed: Duration,
+    wait: Duration,
+    queued: Option<Duration>,
+}
+
+/// The things in one region that draw one mesh.
+struct Alike {
+    mesh: MeshKey,
+    /// The largest [`Fitted::width`] any of them ever had.
+    width: f64,
+    /// By id, with their records.
+    ids: Vec<(ObjectId, u32)>,
 }
 
 /// The things drawn in one region. By id within a mesh, so of two surfaces in the same place the same one always shows.
 #[derive(Default)]
 struct Things {
-    items: Vec<(MeshKey, Vec<(ObjectId, u32)>)>,
+    items: Vec<Alike>,
     faces: Vec<(ObjectId, FaceItem)>,
+    /// The objects no stand-in holds, with how many parts each has here.
+    restless: BTreeMap<ObjectId, u32>,
 }
 
 impl Things {
+    fn find(&self, mesh: MeshKey) -> Result<usize, usize> {
+        self.items.binary_search_by_key(&mesh, |a| a.mesh)
+    }
+
+    fn alike(&mut self, mesh: MeshKey) -> Option<&mut Alike> {
+        self.find(mesh).ok().map(|k| &mut self.items[k])
+    }
+
     fn is_empty(&self) -> bool {
         self.items.is_empty() && self.faces.is_empty()
     }
@@ -183,6 +297,22 @@ pub(crate) struct Resting {
     again: Vec<(u32, Instance)>,
     /// How often that check found something wrong; several objects in one picture are once.
     misses: u32,
+    /// The time of the picture, and the changed objects by when to see whether they have been at rest for long enough.
+    now: Duration,
+    queue: VecDeque<(Duration, ObjectId)>,
+    /// Counts how often the whole world went, so that a stand-in made for an earlier one is known.
+    era: u64,
+    gathering: Option<Gather>,
+    /// The stand-ins being made, and the faces in them.
+    making: Vec<(CellId, Vec<Shown>)>,
+    /// The cells that have a stand-in and the faces in it, some that had one, and which was looked at last. One that went
+    /// to save memory stays if it has faces: a larger one around it still shows them.
+    made: BTreeMap<usize, (CellId, Vec<Shown>)>,
+    faces_looked: usize,
+    /// Where the search for the next one starts.
+    turn: usize,
+    /// How many stand-ins the last picture wanted.
+    wants: usize,
 }
 
 /// By their print too: a NaN isn't equal to itself.
@@ -200,12 +330,13 @@ impl Resting {
     /// Bring everything up to `now`. `fit` says how an item is drawn. This costs what differs from the last time.
     pub fn follow(&mut self, now: &IdMap<KeptObject>, fit: &mut dyn FnMut(&DrawItem) -> Fitted) {
         if self.off() {
-            *self = Resting { misses: self.misses, ..Resting::default() };
+            // Nothing is at rest for long, so no stand-ins are made either.
+            *self = Resting { misses: self.misses, era: self.era + 1, now: self.now, ..Resting::default() };
         }
         let last = std::mem::replace(&mut self.last, now.clone());
         now.diff(&last, |id, object, _| self.put(id, object, fit));
         if self.last.is_empty() {
-            *self = Resting::default();
+            *self = Resting { era: self.era + 1, now: self.now, ..Default::default() };
         }
     }
 
@@ -237,7 +368,7 @@ impl Resting {
         let last = self.last.clone();
         let at = self.looked;
         self.looked = at.wrapping_add(LOOKED_AT);
-        let mut wrong = u32::from(self.places.len() != last.len());
+        let mut wrong = u32::from(self.places.len() != last.len()) + u32::from(self.things.wrong);
         for k in 0..LOOKED_AT.min(last.len()) {
             let Some((id, object)) = last.nth(at.wrapping_add(k) % last.len()) else { break };
             match self.record_of(*id, object, fit) {
@@ -246,7 +377,8 @@ impl Resting {
             }
         }
         if wrong > 0 {
-            *self = Resting { looked: self.looked, misses: self.misses + 1, ..Resting::default() };
+            let misses = self.misses + 1;
+            *self = Resting { looked: self.looked, misses, era: self.era + 1, now: self.now, ..Resting::default() };
             self.follow(&last, fit);
         }
         wrong
@@ -277,14 +409,21 @@ impl Resting {
                 let own = &held[held.partition_point(|(o, _)| *o < id)..];
                 own.iter().take_while(|(o, _)| *o == id).any(|(_, held)| alike(held, f))
             });
-        if !light || !faces {
+        // Counted as at rest or not in every region it is in, as it is here: a stand-in goes by that.
+        let counted = place
+            .item
+            .iter()
+            .map(|i| i.0)
+            .chain(place.faces.iter().copied())
+            .all(|region| self.things.get(region).is_some_and(|t| t.restless.contains_key(&id) != place.settled));
+        if !light || !faces || !counted {
             return None;
         }
         match (&object.item, place.item) {
             (None, None) => Some(None),
             (Some(it), Some((region, mesh, record))) => {
-                let items = &self.things.get(region)?.items;
-                let ids = &items[items.binary_search_by_key(&mesh, |(m, _)| *m).ok()?].1;
+                let things = self.things.get(region)?;
+                let ids = &things.items[things.find(mesh).ok()?].ids;
                 let listed = ids[ids.binary_search_by_key(&id, |(o, _)| *o).ok()?].1 == record;
                 if place.missing.is_some() {
                     // Its file may have come without being asked for yet: `arrivals` makes it anew then.
@@ -297,6 +436,56 @@ impl Resting {
             }
             _ => None,
         }
+    }
+
+    /// It is `now`: what has been at rest for a while may go into stand-ins, and one whose face shows something else goes.
+    /// First of all in each picture: once it is picked, the stand-ins it draws must stay.
+    pub fn rest(&mut self, now: Duration, models: &dyn Models) {
+        self.now = now;
+        self.look_at_faces(models);
+        for _ in 0..SETTLES {
+            let Some((due, id)) = self.queue.front().copied().filter(|(due, _)| *due <= now) else { return };
+            self.queue.pop_front();
+            let Some(place) = self.places.get_mut(&id).filter(|p| p.queued == Some(due)) else { continue };
+            if place.changed + place.wait > now {
+                // It changed since, or waits longer. Looked at again after the shortest wait, so the queue stays in order.
+                place.queued = Some(now + QUIET);
+                self.queue.push_back((now + QUIET, id));
+                continue;
+            }
+            place.queued = None;
+            self.settle(id, true);
+        }
+    }
+
+    /// Stand-ins may hold `id`'s parts from now on, or no longer.
+    fn settle(&mut self, id: ObjectId, settled: bool) {
+        let Some(place) = self.places.get_mut(&id).filter(|p| p.settled != settled) else { return };
+        place.settled = settled;
+        let regions: Vec<usize> = place.item.iter().map(|i| i.0).chain(place.faces.iter().copied()).collect();
+        for region in regions {
+            let restless = &mut self.things.get_mut(region).expect("a part is in it").restless;
+            if settled {
+                restless.remove(&id);
+                self.things.count_parts(region, 1, -1, self.now);
+            } else {
+                *restless.entry(id).or_default() += 1;
+                self.things.count_parts(region, -1, 1, self.now);
+            }
+        }
+    }
+
+    /// One more part of `id`, which isn't settled, is in `region`, or one less.
+    fn part(&mut self, id: ObjectId, region: usize, more: bool) {
+        let restless = &mut self.things.get_mut(region).expect("the part is in it").restless;
+        let n = restless.entry(id).or_default();
+        let counted = more || *n > 0;
+        *n = if more { *n + 1 } else { n.saturating_sub(1) };
+        if *n == 0 {
+            restless.remove(&id);
+        }
+        self.things.wrong |= !counted;
+        self.things.count_parts(region, 0, if more { 1 } else { -1 }, self.now);
     }
 
     /// Whether a kept object draws this mesh.
@@ -320,8 +509,21 @@ impl Resting {
     }
 
     fn put(&mut self, id: ObjectId, object: Option<&KeptObject>, fit: &mut dyn FnMut(&DrawItem) -> Fitted) {
+        let was_settled = self.places.get(&id).is_some_and(|p| p.settled);
+        self.settle(id, false);
         let mut old = self.places.remove(&id).unwrap_or_default();
-        let mut new = Place::default();
+        let wait = if old.wait.is_zero() || was_settled && self.now >= old.changed + old.wait * AGAIN {
+            QUIET
+        } else if was_settled {
+            (old.wait * 2).min(MOST_QUIET)
+        } else {
+            old.wait
+        };
+        let queued = old.queued.or(Some(self.now + QUIET));
+        let mut new = Place { changed: self.now, wait, queued, ..Default::default() };
+        if object.is_some() && old.queued.is_none() {
+            self.queue.push_back((self.now + QUIET, id));
+        }
         if let Some(blob) = old.missing.take()
             && let Some(ids) = self.waiting.get_mut(&blob)
         {
@@ -340,6 +542,8 @@ impl Resting {
                 }
                 _ => self.put_in(id, region, d.mesh),
             };
+            let alike = self.things.get_mut(region).expect("just put").alike(d.mesh).expect("just put");
+            alike.width = alike.width.max(d.width);
             let at = Instance::at(self.things.middle(region), &it.pose, d.size);
             self.writes.push((record, at.looking(it, 1.0)));
             new.item = Some((region, d.mesh, record));
@@ -353,6 +557,7 @@ impl Resting {
             let (region, things) = self.things.put(region_of(f.pose.pos, reach), reach);
             // Behind the same object's old ones, which are taken out below, the first first.
             things.faces.insert(things.faces.partition_point(|(o, _)| *o <= id), (id, f.clone()));
+            self.part(id, region, true);
             new.faces.push(region);
         }
         // Before the new light goes in: both are found by the id alone.
@@ -397,14 +602,15 @@ impl Resting {
                 self.records - 1
             }
         };
-        let items = &mut self.things.get_mut(region).expect("just put").items;
-        let k = items.binary_search_by_key(&mesh, |(m, _)| *m).unwrap_or_else(|k| {
-            items.insert(k, (mesh, Vec::new()));
+        let things = self.things.get_mut(region).expect("just put");
+        let k = things.find(mesh).unwrap_or_else(|k| {
+            things.items.insert(k, Alike { mesh, width: 0.0, ids: Vec::new() });
             k
         });
-        let ids = &mut items[k].1;
+        let ids = &mut things.items[k].ids;
         ids.insert(ids.partition_point(|(o, _)| *o < id), (id, record));
         *self.uses.entry(mesh).or_default() += 1;
+        self.part(id, region, true);
         record
     }
 
@@ -412,24 +618,26 @@ impl Resting {
     fn take_out(&mut self, id: ObjectId, old: Place) {
         if let Some((region, mesh, record)) = old.item {
             self.free.push(Reverse(record));
-            let items = &mut self.things.get_mut(region).expect("the item is in it").items;
-            let k = items.binary_search_by_key(&mesh, |(m, _)| *m).expect("the item's mesh");
-            let ids = &mut items[k].1;
+            let things = self.things.get_mut(region).expect("the item is in it");
+            let k = things.find(mesh).expect("the item's mesh");
+            let ids = &mut things.items[k].ids;
             // One changed from one mesh to another is in two lists, never twice in one.
             ids.remove(ids.binary_search_by_key(&id, |(o, _)| *o).expect("the item"));
             if ids.is_empty() {
-                items.remove(k);
+                things.items.remove(k);
             }
             let uses = self.uses.get_mut(&mesh).expect("the item draws it");
             *uses -= 1;
             if *uses == 0 {
                 self.uses.remove(&mesh);
             }
+            self.part(id, region, false);
             self.tidy(region);
         }
         for region in old.faces {
             let faces = &mut self.things.get_mut(region).expect("the face is in it").faces;
             faces.remove(faces.partition_point(|(o, _)| *o < id));
+            self.part(id, region, false);
             self.tidy(region);
         }
     }
@@ -452,50 +660,336 @@ impl Resting {
     }
 
     /// What pictures of `views` draw, relative to `anchor`, with the shadow of what is in `shadow`.
-    pub fn pick(&self, views: &[ViewVolume], anchor: Pos, shadow: Option<&ShadowBox>) -> Picked {
+    ///
+    /// - `version`: which version of a mesh will do for a thing this wide ([`Fitted::width`]) for each metre it is away.
+    /// - `sharp`: how many pixels a metre covers at a metre's distance, for the stand-ins; without it there are none.
+    pub fn pick(
+        &self,
+        views: &[ViewVolume],
+        anchor: Pos,
+        shadow: Option<&ShadowBox>,
+        version: &dyn Fn(&MeshKey, f64) -> u8,
+        sharp: Option<f64>,
+    ) -> Picked {
         let seen = |m, h| views.iter().any(|v| v.touches_cube(m, h));
         let shades = |m, h| shadow.is_some_and(|s| s.touches(m, h));
         let near = |m: Pos, h: f64| offset_vec(m - anchor).abs().max_element() <= FACES_READY + h;
-        let mut regions = Vec::new();
-        self.things.search(
-            |m, h| seen(m, h) || shades(m, h) || near(m, h),
-            |i, m, h| regions.push((self.things.region(i), i, [seen(m, h), shades(m, h)], near(m, h))),
-        );
-        // Always in the same order, as within a region.
-        regions.sort_unstable_by_key(|r| r.0);
         let mut picked = Picked::default();
-        let mut lists: [BTreeMap<(MeshKey, u32), Vec<Listed>>; 2] = Default::default();
-        for (_, i, listed, near) in regions {
-            let things = self.things.get(i).expect("found");
-            if listed[0] || near {
-                picked.faces.extend(things.faces.iter().map(|(_, f)| f.clone()));
-            }
-            if things.items.is_empty() || listed == [false; 2] {
+        // Always in the same order, as within a region.
+        let mut regions: BTreeMap<Region, Found> = BTreeMap::new();
+        // The view's: from the outside in, down to where a stand-in holds all but what is restless.
+        let mut open: Vec<(usize, bool)> = self.things.outermost().iter().map(|i| (*i, false)).collect();
+        while let Some((i, mut held)) = open.pop() {
+            let n = self.things.node_at(i).expect("a region in use");
+            let bounds = n.bounds();
+            if held && n.far.restless == 0 || !seen(n.middle, bounds) {
                 continue;
             }
-            let o = offset_vec(self.things.middle(i) - anchor);
+            if !held
+                && n.wide()
+                && n.far.settled >= FEW
+                && let Some(sharp) = sharp
+            {
+                let away = views.iter().map(|v| v.distance_to_cube(n.middle, bounds)).fold(f64::INFINITY, f64::min);
+                let made = n.far.made.as_ref();
+                let step = made.map_or(n.step(), |m| f64::from(m.model.step));
+                let limit = if made.is_some_and(|m| m.drawn.get()) { GIVES_WAY_PX } else { TAKES_OVER_PX };
+                let small = step * sharp <= limit * away;
+                match made {
+                    Some(m) => {
+                        m.drawn.set(small);
+                        if small {
+                            m.used.set(self.now);
+                            let o = offset_vec(n.middle - anchor).as_vec3();
+                            picked.far.push((i, [o.x, o.y, o.z, m.model.step]));
+                            held = true;
+                        }
+                    }
+                    None if small => picked.wanted.push(i),
+                    None => {}
+                }
+            }
+            if let Some(h) = n.own.as_ref().map(|(_, reach)| self.things.half(i) + reach)
+                && seen(n.middle, h)
+            {
+                regions.insert(self.things.region(i), Found { i, half: h, seen: true, held, ..Default::default() });
+            }
+            open.extend(n.within.iter().map(|k| (*k, held)));
+        }
+        self.things.search(
+            |m, h| shades(m, h) || near(m, h),
+            |i, m, h| {
+                let r = regions.entry(self.things.region(i)).or_insert(Found { i, half: h, ..Default::default() });
+                (r.shades, r.near) = (shades(m, h), near(m, h));
+            },
+        );
+        let mut lists: [BTreeMap<(MeshKey, u8, u32), Vec<Listed>>; 2] = Default::default();
+        for f in regions.into_values() {
+            let things = self.things.get(f.i).expect("found");
+            if f.near || f.seen && !f.held {
+                picked.faces.extend(things.faces.iter().map(|(_, f)| f.clone()));
+            } else if f.seen && !things.faces.is_empty() {
+                let restless = things.faces.iter().filter(|(id, _)| things.restless.contains_key(id));
+                picked.faces.extend(restless.map(|(_, f)| f.clone()));
+            }
+            let some = f.seen && f.held && !things.restless.is_empty();
+            if things.items.is_empty() || !(f.seen && !f.held || f.shades || some) {
+                continue;
+            }
+            let middle = self.things.middle(f.i);
+            let o = offset_vec(middle - anchor);
             let at = picked.offsets.len() as u32;
             picked.offsets.push([o.x as f32, o.y as f32, o.z as f32, 0.0]);
-            for (list, _) in lists.iter_mut().zip(listed).filter(|(_, listed)| *listed) {
-                for (mesh, ids) in &things.items {
+            let away = views.iter().map(|v| v.distance_to_cube(middle, f.half)).fold(f64::INFINITY, f64::min);
+            for alike in &things.items {
+                // Its shadow is the same version's: none falls on itself from a surface that isn't drawn.
+                let version = version(&alike.mesh, alike.width / away);
+                for (list, _) in lists.iter_mut().zip([f.seen && !f.held, f.shades]).filter(|(_, listed)| *listed) {
                     // Neighbours are mostly in one page.
-                    for run in ids.chunk_by(|a, b| a.1 / PAGE == b.1 / PAGE) {
-                        let list = list.entry((*mesh, run[0].1 / PAGE)).or_default();
+                    for run in alike.ids.chunk_by(|a, b| a.1 / PAGE == b.1 / PAGE) {
+                        let list = list.entry((alike.mesh, version, run[0].1 / PAGE)).or_default();
                         list.extend(run.iter().map(|(_, k)| [k % PAGE, at]));
                     }
+                }
+            }
+            for id in things.restless.keys().filter(|_| some) {
+                let Some((region, mesh, k)) = self.places.get(id).and_then(|p| p.item) else { continue };
+                if region == f.i {
+                    let k0 = things.find(mesh).expect("the item's mesh");
+                    let version = version(&mesh, things.items[k0].width / away);
+                    lists[0].entry((mesh, version, k / PAGE)).or_default().push([k % PAGE, at]);
                 }
             }
         }
         let [view, shadow] = lists;
         for (lists, draws) in [(view, &mut picked.view), (shadow, &mut picked.shadow)] {
-            for ((mesh, page), list) in lists {
+            for ((mesh, version, page), list) in lists {
                 let from = picked.list.len() as u32;
                 picked.list.extend(list);
-                draws.push(Draw { mesh, page: page as usize, list: from..picked.list.len() as u32 });
+                draws.push(Draw { mesh, version, page: page as usize, list: from..picked.list.len() as u32 });
             }
         }
         picked
     }
+
+    /// Go on with the next stand-in of those a picture `wanted`: its parts, once they are all gathered.
+    pub fn next_stand_in(&mut self, wanted: &[usize], models: &mut dyn Models) -> Option<ToMake> {
+        self.wants = wanted.len();
+        if self.gathering.as_ref().is_some_and(|g| !self.is_now(g.cell)) {
+            self.gathering = None;
+        }
+        if self.gathering.is_none() && self.making.len() < MAKING {
+            let tries = wanted.len().min(TRIES);
+            let next = (0..tries).find_map(|k| self.first_to_make(wanted[(self.turn + k) % wanted.len()]));
+            self.turn = self.turn.wrapping_add(tries);
+            self.gathering = next.map(|i| self.gather(i));
+        }
+        let mut g = self.gathering.take()?;
+        for _ in 0..GATHERS {
+            if let Some(id) = g.items.pop() {
+                let Some(it) = self.last.get(&id).and_then(|o| o.item.as_ref()) else {
+                    // A settled part of no object: a bug, and all is made anew in the next picture.
+                    self.things.wrong = true;
+                    return None;
+                };
+                let d = models.fit(it);
+                let Some(model) = models.triangles(&d.mesh, g.step / (2.0 * d.width.max(1e-9))) else {
+                    // Its simpler versions are on their way: later.
+                    self.things.node_at_mut(g.cell.node).expect("it is as it was").far.changed = self.now;
+                    return None;
+                };
+                g.parts.push(Part::Thing(model, Instance::at(g.middle, &it.pose, d.size).looking(it, 1.0)));
+                #[cfg(test)]
+                g.holds.push(id);
+            } else if let Some(f) = g.faces.pop() {
+                let color = models.average(&f);
+                if let Some(c) = color {
+                    let square = models.triangles(&MeshKey::Square, 1.0).expect("a built-in mesh");
+                    let both = matches!(f.face.shows, pe_seams::Shows::Picture { both_sides: true, .. });
+                    let at = Instance {
+                        color: [c[0], c[1], c[2], 1.0],
+                        emissive_rough: [0.0, 0.0, 0.0, crate::scene::FACE_ROUGHNESS],
+                        ..Instance::at(g.middle, &f.pose, [f.size[0], f.size[1], 1.0])
+                    };
+                    if both {
+                        let turned = WorldPose {
+                            rot: f.pose.rot * glam::DQuat::from_rotation_y(std::f64::consts::PI),
+                            ..f.pose
+                        };
+                        let back = Instance {
+                            model: Instance::at(g.middle, &turned, [f.size[0], f.size[1], 1.0]).model,
+                            ..at
+                        };
+                        g.parts.push(Part::Thing(square.clone(), back));
+                    }
+                    g.parts.push(Part::Thing(square, at));
+                }
+                g.shown.push((f, color));
+            } else {
+                self.making.push((g.cell, g.shown));
+                return Some(ToMake {
+                    cell: g.cell,
+                    parts: g.parts,
+                    step: g.step as f32,
+                    #[cfg(test)]
+                    holds: g.holds,
+                });
+            }
+        }
+        self.gathering = Some(g);
+        None
+    }
+
+    /// Whether a cell still has the content it had.
+    fn is_now(&self, cell: CellId) -> bool {
+        cell.era == self.era && self.things.node_at(cell.node).is_some_and(|n| n.far.change == cell.change)
+    }
+
+    fn cell(&self, node: usize) -> CellId {
+        let change = self.things.node_at(node).expect("a region in use").far.change;
+        CellId { era: self.era, node, change }
+    }
+
+    /// The stand-in to make first for one of cell `i`: its own, or one within it that it is made of. `None` while there's
+    /// nothing to do but wait.
+    fn first_to_make(&self, i: usize) -> Option<usize> {
+        let n = self.things.node_at(i)?;
+        // The cells within it have been quiet for as long.
+        if n.far.made.is_some()
+            || self.now < n.far.changed + CELL_QUIET
+            || self.making.iter().any(|(c, _)| *c == self.cell(i))
+        {
+            return None;
+        }
+        if !n.smallest() {
+            let mut missing = n
+                .within
+                .iter()
+                .filter(|k| self.things.node_at(**k).is_some_and(|n| n.far.settled > 0 && n.far.made.is_none()));
+            if missing.clone().next().is_some() {
+                return missing.find_map(|k| self.first_to_make(*k));
+            }
+        }
+        Some(i)
+    }
+
+    /// Begin a stand-in for cell `i`, whose cells have theirs.
+    fn gather(&self, i: usize) -> Gather {
+        let n = self.things.node_at(i).expect("a region in use");
+        let (middle, step) = (n.middle, n.step());
+        let mut g = Gather {
+            cell: self.cell(i),
+            middle,
+            step,
+            items: Vec::new(),
+            faces: Vec::new(),
+            parts: Vec::new(),
+            shown: Vec::new(),
+            #[cfg(test)]
+            holds: Vec::new(),
+        };
+        let mut open = vec![i];
+        while let Some(k) = open.pop() {
+            let n = self.things.node_at(k).expect("a region in use");
+            if k != i
+                && n.wide()
+                && let Some(m) = &n.far.made
+            {
+                m.used.set(self.now);
+                g.parts.push(Part::Cell(m.model.clone(), offset_vec(n.middle - middle)));
+                #[cfg(test)]
+                g.holds.extend(&m.model.holds);
+                continue;
+            }
+            if n.far.settled == 0 {
+                continue;
+            }
+            if let Some((things, _)) = &n.own {
+                let settled = |id: &ObjectId| !things.restless.contains_key(id);
+                g.items.extend(things.items.iter().flat_map(|a| &a.ids).map(|(id, _)| *id).filter(settled));
+                g.faces.extend(things.faces.iter().filter(|(id, _)| settled(id)).map(|(_, f)| f.clone()));
+            }
+            open.extend_from_slice(&n.within);
+        }
+        g
+    }
+
+    /// A stand-in is made, with its corners on the card: it is drawn from the next picture on, if its cell is as it was.
+    pub fn made(&mut self, cell: CellId, model: StandIn, corners: Option<wgpu::Buffer>) {
+        let Some(k) = self.making.iter().position(|(c, _)| *c == cell) else { return };
+        let (_, shown) = self.making.swap_remove(k);
+        if !self.is_now(cell) {
+            return;
+        }
+        self.made.insert(cell.node, (cell, shown));
+        let made = Made { model: Arc::new(model), corners, drawn: false.into(), used: self.now.into() };
+        self.things.node_at_mut(cell.node).expect("it is as it was").far.made = Some(made);
+        // Only as one is made is there more to hold.
+        let mut held: Vec<(Duration, usize, usize)> = Vec::new();
+        self.made.retain(|i, (cell, shown)| {
+            let Some(n) = self.things.node_at(*i).filter(|n| cell.era == self.era && n.far.change == cell.change)
+            else {
+                return false;
+            };
+            let m = n.far.made.as_ref();
+            held.extend(m.map(|m| (m.used.get(), *i, std::mem::size_of_val(m.model.corners.as_slice()))));
+            m.is_some() || !shown.is_empty()
+        });
+        let mut all: usize = held.iter().map(|h| h.2).sum();
+        held.sort_unstable();
+        for (used, i, bytes) in held {
+            if all <= MEMORY || used + UNUSED > self.now {
+                break;
+            }
+            self.things.node_at_mut(i).expect("just seen").far.made = None;
+            all -= bytes;
+        }
+    }
+
+    /// The corners of a cell's stand-in, and how many.
+    pub fn stand_in(&self, i: usize) -> Option<(&wgpu::Buffer, u32)> {
+        let m = self.things.node_at(i)?.far.made.as_ref()?;
+        Some((m.corners.as_ref()?, m.model.corners.len() as u32))
+    }
+
+    /// Whether everything far away is drawn as it will be if nothing changes.
+    pub fn at_rest(&self) -> bool {
+        self.queue.is_empty() && self.wants == 0 && self.making.is_empty() && self.gathering.is_none()
+    }
+
+    /// Look at the faces of one stand-in: if one shows something else by now, it is made anew.
+    fn look_at_faces(&mut self, models: &dyn Models) {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let next = self.made.range((Excluded(self.faces_looked), Unbounded)).next().or_else(|| self.made.iter().next());
+        let Some((&i, (cell, shown))) = next else { return };
+        self.faces_looked = i;
+        if !self.is_now(*cell) {
+            self.made.remove(&i);
+            return;
+        }
+        let other = |(f, was): &Shown| match (was, models.average(f)) {
+            (None, None) => false,
+            // A clock's hand or the bar of something that plays is no reason.
+            (Some(a), Some(b)) => (0..3).any(|k| (a[k].sqrt() - b[k].sqrt()).abs() > 0.1),
+            _ => true,
+        };
+        if shown.iter().any(other) {
+            self.things.forget(i, self.now);
+        }
+    }
+}
+
+/// A region that a picture looks into.
+#[derive(Default)]
+struct Found {
+    i: usize,
+    /// Half the width of a cube round what lies in it.
+    half: f64,
+    /// In view; and if so, whether a stand-in holds what is at rest in it.
+    seen: bool,
+    held: bool,
+    shades: bool,
+    near: bool,
 }
 
 /// The records and lists on the card, and bind group 0 for each page of records: the view's uniforms, the regions'
@@ -506,6 +1000,7 @@ pub(crate) struct InstanceGpu {
     view: wgpu::BufferSize,
     loose: Room,
     lists: Room,
+    places: Room,
     offsets: Room,
     pages: Vec<wgpu::Buffer>,
     /// The loose records' first, then the pages'. Empty while a buffer in them is new.
@@ -569,6 +1064,7 @@ impl InstanceGpu {
             view,
             loose: Room::new(device, "loose instances", U::STORAGE, 1024 * RECORD),
             lists: Room::new(device, "instance lists", U::VERTEX, 4096 * std::mem::size_of::<Listed>() as u64),
+            places: Room::new(device, "stand-ins", U::VERTEX, 256 * 16),
             offsets: Room::new(device, "region offsets", U::STORAGE, 256 * 16),
             pages: Vec::new(),
             binds: Vec::new(),
@@ -596,6 +1092,8 @@ impl InstanceGpu {
             d.list = d.list.start + n..d.list.end + n;
         }
         self.lists.write(ctx, bytemuck::cast_slice(&list));
+        let places: Vec<[f32; 4]> = picked.far.iter().map(|(_, p)| *p).collect();
+        self.places.write(ctx, bytemuck::cast_slice(&places));
         let mut new = self.loose.write(ctx, bytemuck::cast_slice(loose));
         new |= self.offsets.write(ctx, bytemuck::cast_slice(&picked.offsets));
         while self.pages.len() < resting.pages() {
@@ -656,6 +1154,11 @@ impl InstanceGpu {
         &self.binds[1 + page]
     }
 
+    /// The places of the picture's stand-ins, their instances' vertex buffer.
+    pub fn places(&self) -> wgpu::BufferSlice<'_> {
+        self.places.buffer.slice(..)
+    }
+
     /// The picture's list, the instances' vertex buffer.
     pub fn list(&self) -> wgpu::BufferSlice<'_> {
         self.lists.buffer.slice(..)
@@ -700,7 +1203,7 @@ mod tests {
     fn fit(it: &DrawItem) -> Fitted {
         let Shape::Sphere { radius: r } = it.shape else { panic!("only balls here") };
         let mesh = if r > 1.0 { MeshKey::Box } else { MeshKey::Sphere };
-        Fitted { mesh, size: [r; 3], reach: f64::from(r) * 3f64.sqrt(), missing: None }
+        Fitted { mesh, size: [r; 3], reach: f64::from(r) * 3f64.sqrt(), width: 1.0, missing: None }
     }
 
     fn looking(from: DVec3, yaw: f64) -> Camera {
@@ -764,7 +1267,7 @@ mod tests {
             let along = rng.point(1.0).normalize();
             let across = along.cross(DVec3::Y).normalize();
             let light = ShadowBox { anchor, axes: [across, across.cross(along), along], half: [20.0, 20.0, 40.0] };
-            let p = r.pick(&views, anchor, Some(&light));
+            let p = r.pick(&views, anchor, Some(&light), &|_, _| 0, None);
             let (seen, shades) = (card.places(&p, &p.view), card.places(&p, &p.shadow));
             for (_, o) in &world {
                 let it = o.item.as_ref().unwrap();
@@ -828,7 +1331,7 @@ mod tests {
                 }
                 r.follow(&world, &mut fit);
                 let cam = looking(DVec3::new(0.0, step as f64, 0.0), 0.0);
-                let p = r.pick(&[cam.volume()], cam.pose.pos, None);
+                let p = r.pick(&[cam.volume()], cam.pose.pos, None, &|_, _| 0, None);
                 costs.push((card.take(&mut r), p.list.len(), p.offsets.len(), p.view.len()));
             }
             costs
@@ -861,7 +1364,7 @@ mod tests {
             wrong
         };
         let shown = |r: &Resting, card: &Card| {
-            let p = r.pick(&[cam.volume()], cam.pose.pos, None);
+            let p = r.pick(&[cam.volume()], cam.pose.pos, None, &|_, _| 0, None);
             let mut all: Vec<String> = card.places(&p, &p.view).iter().map(|a| format!("{a:?}")).collect();
             all.sort();
             (all, r.lights_for(&[cam.volume()]).len())
@@ -873,20 +1376,27 @@ mod tests {
         let right = shown(&r, &card);
         assert_eq!((right.0.len(), right.1), (100, 2));
         type Spoil = fn(&mut Resting, &mut Card);
-        let spoils: [(&str, u32, Spoil); 6] = [
+        let spoils: [(&str, u32, Spoil); 8] = [
             ("a record on the card", 0, |r, card| {
                 let k = r.places[&id(7)].item.unwrap().2;
                 card.0.get_mut(&k).unwrap().model[1][3] += 1.0;
             }),
             ("an object that isn't listed", 1, |r, _| {
                 let region = r.places[&id(7)].item.unwrap().0;
-                r.things.get_mut(region).unwrap().items[0].1.retain(|(o, _)| *o != id(7));
+                r.things.get_mut(region).unwrap().items[0].ids.retain(|(o, _)| *o != id(7));
             }),
             ("an object nobody knows", 1, |r, _| {
                 r.places.remove(&id(7));
             }),
             ("one that is gone", 1, |r, _| {
                 r.places.insert(id(300), Place::default());
+            }),
+            ("one counted as at rest", 1, |r, _| {
+                r.places.get_mut(&id(7)).unwrap().settled = true;
+            }),
+            ("a part too few", 1, |r, _| {
+                let region = r.places[&id(7)].item.unwrap().0;
+                r.things.count_parts(region, -1_000, 0, r.now);
             }),
             ("a lamp", 1, |r, _| {
                 let region = r.places[&id(200)].light.unwrap().unwrap();
@@ -926,7 +1436,7 @@ mod tests {
         let mut r = Resting::default();
         let mut rng = Rng(5);
         let order = |r: &Resting, cam: Camera| {
-            let p = r.pick(&[cam.volume()], cam.pose.pos, None);
+            let p = r.pick(&[cam.volume()], cam.pose.pos, None, &|_, _| 0, None);
             let records: Vec<u32> = p.list.iter().map(|[k, _]| *k).collect();
             let of = |n: usize| {
                 let record = r.places[&id(n)].item.unwrap().2;
@@ -985,5 +1495,305 @@ mod tests {
         world.remove(&id(2));
         r.follow(&world, &mut fit);
         assert_eq!(ids(&r), some(&[]));
+    }
+
+    /// Balls as boxes, for the stand-ins, and what every face shows.
+    struct Boxes(Option<[f32; 3]>);
+
+    impl Models for Boxes {
+        fn fit(&mut self, it: &DrawItem) -> Fitted {
+            fit(it)
+        }
+        fn triangles(&mut self, _: &MeshKey, _: f64) -> Option<Arc<[Triangle]>> {
+            Some(crate::simpler::cube(glam::Vec3::ZERO, glam::Vec3::ONE).into())
+        }
+        fn average(&self, _: &FaceItem) -> Option<[f32; 3]> {
+            self.0
+        }
+    }
+
+    /// Pictures of a kept world with stand-ins, 10 a second.
+    struct Pictures {
+        world: IdMap<KeptObject>,
+        resting: Resting,
+        card: Card,
+        now: Duration,
+        /// Made, but not back from their thread.
+        coming: VecDeque<(CellId, StandIn)>,
+        made: usize,
+        shows: Option<[f32; 3]>,
+    }
+
+    impl Pictures {
+        fn new(world: IdMap<KeptObject>) -> Pictures {
+            let (resting, card) = Default::default();
+            Pictures { world, resting, card, now: Duration::ZERO, coming: VecDeque::new(), made: 0, shows: None }
+        }
+
+        fn picture(&mut self, cam: Camera, shadow: Option<&ShadowBox>) -> Picked {
+            let r = &mut self.resting;
+            self.now += Duration::from_millis(100);
+            if self.coming.len() > 1 {
+                let (cell, model) = self.coming.pop_front().unwrap();
+                r.made(cell, model, None);
+            }
+            r.rest(self.now, &Boxes(self.shows));
+            r.follow(&self.world, &mut fit);
+            self.card.take(r);
+            let p = r.pick(&[cam.volume()], cam.pose.pos, shadow, &|_, _| 0, Some(100.0));
+            let job = r.next_stand_in(&p.wanted, &mut Boxes(self.shows));
+            let there = |i: usize| r.things.node_at(i).is_some_and(|n| n.far.made.is_some());
+            assert!(p.far.iter().all(|(i, _)| there(*i)), "a stand-in went after it was picked");
+            if let Some(job) = job {
+                self.coming.push_back((job.cell, StandIn { holds: job.holds.clone(), ..job.make() }));
+                self.made += 1;
+            } else if let Some((cell, model)) = self.coming.pop_front() {
+                r.made(cell, model, None);
+            }
+            p
+        }
+
+        /// The objects the picture's stand-ins hold.
+        fn held(&self, p: &Picked) -> Vec<ObjectId> {
+            let made = |i: usize| self.resting.things.node_at(i).unwrap().far.made.as_ref().unwrap();
+            p.far.iter().flat_map(|(i, _)| made(*i).model.holds.clone()).collect()
+        }
+
+        /// Pictures until nothing is left to make, at most 100 s of them.
+        fn settled(&mut self, cam: Camera) -> Picked {
+            for _ in 0..1_000 {
+                let p = self.picture(cam, None);
+                if self.resting.at_rest() && self.coming.is_empty() {
+                    return p;
+                }
+            }
+            panic!("the stand-ins are never done");
+        }
+    }
+
+    /// In every picture, whatever changes: each object in view is drawn once, by itself where it is now or by one
+    /// stand-in, which holds it only if it has been as it is for a while. The shadow has all of them, as themselves.
+    #[test]
+    fn each_thing_is_drawn_once_with_stand_ins_too() {
+        let mut rng = Rng(8);
+        let place = |rng: &mut Rng| rng.point(40.0) * DVec3::new(1.0, 0.2, 1.0);
+        let world = (0..1_000).map(|n| (id(n), ball(n, place(&mut rng), rng.within(0.05, 0.6) as f32))).collect();
+        let mut all = Pictures::new(world);
+        // Pictures that show something else from time to time.
+        for n in 0..5 {
+            let pos = at(place(&mut rng));
+            all.world.insert(id(2_000 + n), KeptObject { faces: vec![picture_at(pos)], ..Default::default() });
+        }
+        let mut changed = HashMap::new();
+        let (mut held, mut alone) = (0, 0);
+        for round in 0..300 {
+            // Bursts of changes with quiet between them; one thing changes all the time.
+            let changes = if round % 100 < 3 { 2 } else { 0 };
+            all.shows = (round / 60 % 2 == 1).then_some([1.0, 0.0, 0.0]);
+            let some: Vec<usize> = (0..changes).map(|_| (rng.f() * 1_000.0) as usize).chain([3]).collect();
+            for n in some {
+                if rng.f() < 0.2 {
+                    all.world.remove(&id(n));
+                } else {
+                    all.world.insert(id(n), ball(n, place(&mut rng), rng.within(0.05, 0.6) as f32));
+                }
+                changed.insert(id(n), all.now);
+            }
+            let (a, d) = (f64::from(round / 50) * 1.1, 45.0);
+            let cam = looking(DVec3::new(a.sin() * d, 2.0, a.cos() * d), a);
+            let anchor = cam.pose.pos;
+            let light =
+                ShadowBox { anchor, axes: DMat3::IDENTITY.to_cols_array_2d().map(DVec3::from), half: [20.0; 3] };
+            let p = all.picture(cam, Some(&light));
+            let holds = all.held(&p);
+            let mut times: HashMap<ObjectId, u32> = HashMap::new();
+            holds.iter().for_each(|id| *times.entry(*id).or_default() += 1);
+            for id in &holds {
+                assert!(all.world.get(id).is_some(), "round {round}: one that is gone is still drawn");
+                let at = changed.get(id).copied().unwrap_or_default();
+                assert!(all.now - at >= QUIET, "round {round}: a stand-in holds what just changed");
+            }
+            // By their sizes, which are all different.
+            let by_size = |places: Vec<([f32; 3], f32)>| {
+                let mut all: HashMap<u32, Vec<_>> = HashMap::new();
+                places.into_iter().for_each(|a| all.entry(a.1.to_bits()).or_default().push(a));
+                all
+            };
+            let seen = by_size(all.card.places(&p, &p.view));
+            let shades = by_size(all.card.places(&p, &p.shadow));
+            let times_in = |all: &HashMap<u32, Vec<_>>, here: &([f32; 3], f32)| {
+                all.get(&here.1.to_bits()).map_or(0, |a| a.iter().filter(|a| close(a, here)).count() as u32)
+            };
+            for (id, o) in &all.world {
+                let Some(it) = &o.item else { continue };
+                let d = fit(it);
+                let rel = offset_vec(it.pose.pos - anchor);
+                let here = (rel.as_vec3().to_array(), d.size[0]);
+                let own = times_in(&seen, &here);
+                let by_others = times.get(id).copied().unwrap_or_default();
+                if cam.volume().touches_sphere(it.pose.pos, d.reach) {
+                    assert_eq!(own + by_others, 1, "round {round}: {id:?} by itself {own} times, held {by_others}");
+                    held += by_others;
+                    alone += own;
+                } else {
+                    assert!(own + by_others <= 1);
+                }
+                if (0..3).all(|a| rel[a].abs() <= 20.0 + d.reach) {
+                    assert_eq!(times_in(&shades, &here), 1, "round {round}: its shadow");
+                }
+            }
+        }
+        eprintln!("{held} times held, {alone} alone, {} stand-ins made", all.made);
+        assert!(held > 50_000 && alone > 5_000, "{held} held, {alone} alone");
+    }
+
+    /// A far crowd costs at most so many triangles for each 16 m cell it lies in, however many things there are, and none
+    /// is drawn on its own. Until its cells are that full, the cost still grows with the crowd, but by less.
+    #[test]
+    fn a_far_crowd_costs_what_it_covers() {
+        let cost = |n: usize| {
+            let mut rng = Rng(2);
+            let place =
+                |rng: &mut Rng| DVec3::new(rng.within(-20.0, 20.0), rng.within(-2.0, 2.0), rng.within(-110.0, -70.0));
+            let mut all = Pictures::new((0..n).map(|k| (id(k), ball(k, place(&mut rng), 0.3))).collect());
+            let p = all.settled(looking(DVec3::ZERO, 0.0));
+            let corner =
+                |i: usize| all.resting.things.node_at(i).unwrap().far.made.as_ref().unwrap().model.corners.len();
+            (p.list.len(), p.far.len(), p.far.iter().map(|(i, _)| corner(*i) / 3).sum::<usize>())
+        };
+        let (few, many) = (cost(15_000), cost(45_000));
+        eprintln!("1,500: {:?}, 15,000: {few:?}, 45,000: {many:?} listed, stand-ins, triangles", cost(1_500));
+        assert_eq!((few.0, many.0), (0, 0), "some are drawn on their own");
+        // It lies in 4 x 2 x 3 cells.
+        assert!(many.1 <= 24 && many.2 <= many.1 * crate::far::MOST);
+        assert!(many.2 < few.2 * 5 / 2, "three times as many things cost {} triangles instead of {}", many.2, few.2);
+    }
+
+    /// One that changes over and over is drawn on its own, and has its cell made anew once and not each time.
+    #[test]
+    fn what_keeps_changing_stays_out_of_the_stand_ins() {
+        let mut rng = Rng(6);
+        let world = (0..200).map(|k| (id(k), ball(k, rng.point(6.0) + DVec3::new(8.0, 8.0, -72.0), 0.3))).collect();
+        let mut all = Pictures::new(world);
+        let cam = looking(DVec3::new(8.0, 8.0, 0.0), 0.0);
+        assert!(all.settled(cam).list.is_empty());
+        let before = all.made;
+        for k in 0..100 {
+            if k % 5 == 0 {
+                all.world.insert(id(0), ball(0, DVec3::new(8.0, 8.0, -72.0), 0.3 + k as f32 * 1e-3));
+            }
+            let p = all.picture(cam, None);
+            if k > 30 {
+                assert_eq!((p.list.len(), all.held(&p).len()), (1, 199), "picture {k}");
+            }
+        }
+        // The cell and those around it that are wanted.
+        assert!(all.made - before <= 8, "{} made anew", all.made - before);
+        assert!(all.settled(cam).list.is_empty(), "it stays alone when it no longer changes");
+    }
+
+    /// One that changes every 3 s, so that it would be at rest in between, isn't put into its cell's stand-in each time.
+    #[test]
+    fn what_changes_now_and_then_is_drawn_on_its_own() {
+        let mut rng = Rng(6);
+        let world = (0..200).map(|k| (id(k), ball(k, rng.point(6.0) + DVec3::new(8.0, 8.0, -72.0), 0.3))).collect();
+        let mut all = Pictures::new(world);
+        let cam = looking(DVec3::new(8.0, 8.0, 0.0), 0.0);
+        assert!(all.settled(cam).list.is_empty());
+        let mut before = 0;
+        for k in 0..600 {
+            if k % 30 == 0 {
+                all.world.insert(id(0), ball(0, DVec3::new(8.0, 8.0, -72.0), 0.3 + k as f32 * 1e-4));
+            }
+            let p = all.picture(cam, None);
+            if k == 100 {
+                before = all.made;
+            }
+            if k >= 100 {
+                assert_eq!((p.list.len(), all.held(&p).len()), (1, 199), "picture {k}");
+            }
+        }
+        assert_eq!(all.made, before, "made anew though it stays alone");
+        assert!(all.settled(cam).list.is_empty(), "it stays alone when it no longer changes");
+    }
+
+    /// One that comes and goes all the time is in the queue for being at rest by its last return alone.
+    #[test]
+    fn what_comes_and_goes_does_not_fill_the_queue() {
+        let mut all = Pictures::new(IdMap::default());
+        let cam = looking(DVec3::new(8.0, 8.0, 0.0), 0.0);
+        all.world.insert(id(1), ball(1, DVec3::new(8.0, 8.0, -72.0), 0.3));
+        for k in 0..400 {
+            // Gone in every third picture, so its entries from before come up while it is there.
+            if k % 3 != 2 {
+                all.world.insert(id(0), ball(0, DVec3::new(8.0, 8.0, -72.0), 0.3));
+            } else {
+                all.world.remove(&id(0));
+            }
+            all.picture(cam, None);
+            // Those of the last 2 s, 10 pictures a second.
+            assert!(all.resting.queue.len() <= 12, "{} in picture {k}", all.resting.queue.len());
+        }
+        all.settled(cam);
+        assert!(all.resting.places.values().all(|p| p.settled));
+    }
+
+    /// A picture 4 m wide.
+    fn picture_at(pos: Pos) -> FaceItem {
+        let face = pe_seams::Face {
+            shows: pe_seams::Shows::Picture { file: BlobRef(pe_seams::Hash([5; 32])), both_sides: false },
+            size: [4.0, 3.0],
+            lift: 0.0,
+            take: None,
+            by: pe_seams::MemberKey([0; 32]),
+        };
+        let pose = WorldPose { pos, rot: glam::DQuat::IDENTITY };
+        FaceItem { face: Arc::new(face), pose, size: [4.0, 3.0], front: false }
+    }
+
+    /// A picture in a far cell that comes later, or shows something else, is in its stand-in soon after, which is then left
+    /// as it is.
+    #[test]
+    fn a_far_picture_that_changes_has_its_stand_in_made_anew() {
+        let mut rng = Rng(12);
+        let mut world: IdMap<KeptObject> =
+            (0..100).map(|k| (id(k), ball(k, rng.point(6.0) + DVec3::new(8.0, 8.0, -72.0), 0.3))).collect();
+        let face = picture_at(at(DVec3::new(8.0, 8.0, -65.0)));
+        world.insert(id(500), KeptObject { faces: vec![face], ..Default::default() });
+        let mut all = Pictures::new(world);
+        let cam = looking(DVec3::new(8.0, 8.0, 0.0), 0.0);
+        let red = |all: &Pictures, p: &Picked| {
+            let made = |i: usize| all.resting.things.node_at(i).unwrap().far.made.as_ref().unwrap().model.clone();
+            p.far.iter().any(|(i, _)| made(*i).reds() > 0)
+        };
+        let p = all.settled(cam);
+        assert!(!p.far.is_empty() && !red(&all, &p));
+        for shows in [Some([1.0, 0.0, 0.0]), None, Some([1.0, 0.0, 0.0])] {
+            all.shows = shows;
+            (0..20).for_each(|_| drop(all.picture(cam, None)));
+            let p = all.settled(cam);
+            assert!(!p.far.is_empty());
+            assert_eq!(red(&all, &p), shows.is_some());
+            let made = all.made;
+            (0..100).for_each(|_| drop(all.picture(cam, None)));
+            assert_eq!(all.made, made, "made again though nothing changed");
+        }
+    }
+
+    /// Between the two distances a cell stays as it was drawn, whichever side one comes from.
+    #[test]
+    fn a_cell_does_not_change_back_and_forth() {
+        let mut rng = Rng(7);
+        let world = (0..100).map(|k| (id(k), ball(k, rng.point(6.0) + DVec3::new(8.0, 8.0, -8.0), 0.3))).collect();
+        let mut all = Pictures::new(world);
+        let from = |d: f64| looking(DVec3::new(8.0, 8.0, d), 0.0);
+        all.settled(from(60.0));
+        // From the cell's bounds, which end this far nearer than the cell.
+        let mut drawn = |away: f64| !all.picture(from(away + 0.3 * 3f64.sqrt()), None).far.is_empty();
+        let edge = 0.25 * 100.0 / TAKES_OVER_PX;
+        let middle = edge * 0.92;
+        assert!(drawn(edge * 1.1) && drawn(middle) && drawn(middle));
+        assert!(!drawn(edge * 0.7) && !drawn(middle) && !drawn(middle));
+        assert!(drawn(edge * 1.1));
     }
 }

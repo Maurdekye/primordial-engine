@@ -1,0 +1,13 @@
+diff --git a/crates/pe-render/src/regions.rs b/crates/pe-render/src/regions.rs
+index fdbab4c6ef690a615df7005d8cded6bd75cb5bef..60a441b56b93ea3c9df632653565a795addf4981 100644
+--- a/crates/pe-render/src/regions.rs
++++ b/crates/pe-render/src/regions.rs
+@@ -252,7 +252,7 @@ impl<T> Regions<T> {
+         while let Some(n) = next.and_then(|i| self.nodes[i].as_mut()) {
+             add(&mut n.far.settled, settled);
+             add(&mut n.far.restless, restless);
+-            if settled != 0 {
++            if settled != 0 && next == Some(i) {
+                 (n.far.changed, n.far.change, n.far.made) = (now, self.changes, None);
+             }
+             next = n.around;

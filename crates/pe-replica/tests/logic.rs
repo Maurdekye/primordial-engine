@@ -2664,7 +2664,9 @@ fn motion(r: &ReplicaImpl<PeWorld>) -> (Motion, Vec<[u8; 32]>) {
 /// frames, at every frame, also after a late entry rolled the second back over cuts: a box falls, is thrown up again by
 /// that entry, comes to rest and sleeps, another is made and the first is deleted, so rows come and go. The signed
 /// roots are the same. Red with the cuts between written only with their root: the script reads the last signature
-/// frame's rows. Red with a row's awake flag, or a new body's row, left to the root.
+/// frame's rows. Red with a row's awake flag, or a new body's row, left to the root. The same where signature frames'
+/// roots are taken off the step: a script reads a speed fresh at the signature frame at 48 too, on time and in a re-step.
+/// Red with nothing written there.
 #[test]
 fn a_script_reads_the_same_of_every_body_whether_its_machine_roots_the_cut_or_not() {
     const END: u64 = 240;
@@ -2691,15 +2693,20 @@ fn a_script_reads_the_same_of_every_body_whether_its_machine_roots_the_cut_or_no
     let deleted = edit(&mut b, 210, vec![Op::Delete { id: Target::Existing(oid(BALL)) }]);
     // Per frame: what the script may read, the digests, and where the marker is.
     type Seen = Vec<(Motion, Vec<[u8; 32]>, u64)>;
-    let run = |skip: bool, late: u64| -> (ReplicaImpl<PeWorld>, Seen) {
+    let run = |skip: bool, late: u64, off_step: bool| -> (ReplicaImpl<PeWorld>, Seen, BTreeMap<Frame, Hash>) {
         let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
         config.on_loop_cap = u64::MAX;
         config.cut_every = K;
         config.sig_every = 120;
         (config.skip_unsigned_roots, config.skip_replay_roots) = (skip, skip);
-        let mut r = ReplicaImpl::new(PeWorld::new(world.clone(), DomainId(0)), config)
+        if off_step {
+            (config.sig_every, config.on_loop_cap) = (48, 32);
+        }
+        let r = ReplicaImpl::new(PeWorld::new(world.clone(), DomainId(0)), config)
             .expect("a replica")
             .with_runner(Box::new(Census));
+        let mut r = if off_step { r.with_sig_check(true).with_sig_thread_inline() } else { r };
+        let mut signed = BTreeMap::new();
         let mut s = Source::default();
         let mut seen = Vec::new();
         for e in [&made, &deleted] {
@@ -2711,18 +2718,27 @@ fn a_script_reads_the_same_of_every_body_whether_its_machine_roots_the_cut_or_no
             }
             let adv = r.advance(Frame(f), &mut s);
             assert_eq!(adv.rolled_back_to.is_some(), f == late && late > 45, "{f}: {adv:?}");
+            signed.extend(r.sig_points_due(None, 64, &s).into_iter().map(|q| (q.frame, q.root)));
             let (rows, digests) = motion(&r);
             let x = r.world().world().store().get::<Transform>(oid(MARKER)).expect("the marker").pos[0];
             seen.push((rows, digests, x.to_bits()));
         }
         assert_eq!(r.faults(), 0);
-        (r, seen)
+        (r, seen, signed)
     };
-    let (every, want) = run(false, 45);
-    let (only, got) = run(true, 45);
+    let (every, want, _) = run(false, 45, false);
+    let (only, got, _) = run(true, 45, false);
     // Late by 15 frames, so the re-step goes over the cuts at 48 and 56.
-    let (rolled, back) = run(true, 60);
-    for (name, seen, from) in [("on time", &got, 1), ("rolled back", &back, 60)] {
+    let (rolled, back, _) = run(true, 60, false);
+    let (_, off, off_signed) = run(true, 45, true);
+    let (_, off_back, off_back_signed) = run(true, 60, true);
+    let runs = [
+        ("on time", &got, 1),
+        ("rolled back", &back, 60),
+        ("off the step", &off, 1),
+        ("off the step, rolled back", &off_back, 60),
+    ];
+    for (name, seen, from) in runs {
         for f in from..=END {
             let (a, b) = (&seen[f as usize - 1], &want[f as usize - 1]);
             assert_eq!(a.0, b.0, "{name}: what a script may read at {f}");
@@ -2747,6 +2763,10 @@ fn a_script_reads_the_same_of_every_body_whether_its_machine_roots_the_cut_or_no
         }
     }
     assert!(cuts().all(|f| every.live_root(Frame(f)).is_some()), "the other machine roots every cut");
+    for signed in [off_signed, off_back_signed] {
+        assert_eq!(signed.keys().map(|f| f.0).collect::<Vec<_>>(), [48, 96, 144, 192], "signed off the step");
+        assert!(signed.iter().all(|(f, root)| every.live_root(*f) == Some(*root)), "with the step's roots");
+    }
 }
 
 /// `ReplicaConfig::skip_unsigned_roots`, as a session has it, with a script added part-way (@coordinator-opus): the

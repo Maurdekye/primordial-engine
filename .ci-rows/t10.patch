@@ -1,0 +1,15 @@
+diff --git a/crates/pe-render/src/scene.rs b/crates/pe-render/src/scene.rs
+index 86e04a18d6b9a997f1b78ffd7560f8e81ff37dea..61f86604f06054631a558451d90c3c2cbd731d0d 100644
+--- a/crates/pe-render/src/scene.rs
++++ b/crates/pe-render/src/scene.rs
+@@ -1904,7 +1904,9 @@ impl Renderer {
+         let slot = [(slot * SLOT) as u32];
+         for d in draws {
+             rp.set_bind_group(0, self.instances.page(d.page), &slot);
+-            self.meshes[&d.mesh].triangles(d.version).draw(rp, d.list.clone());
++            if d.version == 0 {
++                self.meshes[&d.mesh].triangles(d.version).draw(rp, d.list.clone());
++            }
+         }
+         if !draws.is_empty() {
+             rp.set_bind_group(0, self.instances.loose(), &slot);

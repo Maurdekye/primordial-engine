@@ -260,7 +260,9 @@ grab joints' keys;
 (3) the frames re-stepped below the changed frame, from the restored keyframe;
 (4) the replays in which the physics read nothing new. That is a digest of what each step's physics reads (hand
 bodies, claims, mover inputs, entry effects) that matched the replaced history's at every re-stepped frame, for
-example an open hand with no body or a head's turn.
+example an open hand with no body or a head's turn. It is measured only with `PE_REPLAY_COSTS=all`, which tests and
+timing tools set: writing down all that the physics reads took 2 to 8 % of a rollback's time in the crowd test of
+2026-12-22. By default `replays_compared` is 0, and the times above stay: a few dozen clock readings a step.
 These are this machine's own clock readings and counts, never in a root, a vote or a view. Without a probe the replica
 times nothing.
 
@@ -851,9 +853,10 @@ therefore writes the `Admit` only once B has shown it can start (@design-reviewe
   (R, @coordinator-opus): 5 s after its last dial once that dial was closed for want of a decision
   (`REDIAL_GAP`; a second close within 1 s of a redial is the old dial's other side), and at the latest 15 s after
   it (`REDIAL_EVERY`). So A always holds a dial of B's under 10 s old when the reply comes, and a join never needs A
-  to reach B; A's own dial still runs, and A welcomes B on whichever dial completes. A writes the `Admit` only after
-  B's `JoinReady`. A reply that answers another invite, names a member, or comes while a join is in flight is
-  refused on A's console.
+  to reach B; A's own dial still runs, and A welcomes B on whichever dial completes. If nothing at all comes from A for
+  30 s, not even such a close (`NO_ANSWER`), the join ends and says that the session may have ended. A writes the
+  `Admit` only after B's `JoinReady`. A reply that answers another invite, names a member, or comes while a join is
+  in flight is refused on A's console.
 - **A quit during a join** (@design-reviewer's Low 1): A never writes its `Leave` while a join it admitted is in
   flight. A quit then waits, within the leave's bound (shutdown, step 2), for the new epoch's first final cut, and
   then leaves as usual. If B quits or fails before it starts, A is stranded as above.

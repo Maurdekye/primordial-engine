@@ -1,0 +1,13 @@
+diff --git a/crates/pe-render/src/far.rs b/crates/pe-render/src/far.rs
+index 9ccc4912f6073f51a351648987854db6a0e52e08..1052bfe9c66e400ec2173e1ee4f1425dcc607c89 100644
+--- a/crates/pe-render/src/far.rs
++++ b/crates/pe-render/src/far.rs
+@@ -21,7 +21,7 @@ pub(crate) const MOST: usize = 8_192;
+ /// A stand-in takes over once its step covers less than this many pixels, and gives way again over the second: whoever
+ /// stands just there doesn't see it change back and forth.
+ pub(crate) const TAKES_OVER_PX: f64 = 3.0;
+-pub(crate) const GIVES_WAY_PX: f64 = 3.6;
++pub(crate) const GIVES_WAY_PX: f64 = TAKES_OVER_PX;
+ /// A cell with fewer things than this is drawn as they are, unless a larger one is taken as a whole.
+ pub(crate) const FEW: u32 = 8;
+ 

@@ -1,0 +1,12 @@
+diff --git a/crates/pe-render/src/scene.rs b/crates/pe-render/src/scene.rs
+index 86e04a18d6b9a997f1b78ffd7560f8e81ff37dea..1b820165d32a231311a8d4cb93f7d57b5fc847d8 100644
+--- a/crates/pe-render/src/scene.rs
++++ b/crates/pe-render/src/scene.rs
+@@ -1961,7 +1961,6 @@ impl Renderer {
+         rp.set_vertex_buffer(1, self.instances.list());
+         rp.set_pipeline(&pl.main);
+         draws += self.kept_draw(&mut rp, &p.kept, slot);
+-        draws += self.far_draw(&mut rp, p, pl);
+         let (mut overlay_drawn, mut faces_drawn) = (false, false);
+         for (pass, k, r) in &p.ranges {
+             // Opaque, so before anything blended.
