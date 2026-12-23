@@ -269,6 +269,27 @@ fn steady_threads(pid: u32) -> usize {
         .unwrap()
 }
 
+/// `b`'s threads in session `n`, without the one on which a session just opened sets who may join. That one ends when it
+/// says so, at once or, on a machine that falls behind, only once it caught up, however long that takes.
+fn threads_in_session(b: &Run, n: u32) -> usize {
+    let set = || {
+        let console = b.console();
+        console.rsplit_once(&format!("session {n}: open")).is_some_and(|(_, since)| since.contains("address: Network:"))
+    };
+    let end = Instant::now() + Duration::from_secs(30);
+    while !set() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    loop {
+        let waited = !set();
+        let now = steady_threads(b.child.id());
+        // It may have ended while they were counted.
+        if waited == !set() {
+            return now - usize::from(waited);
+        }
+    }
+}
+
 #[test]
 fn twenty_new_sessions_and_a_cancelled_join_leave_no_thread_or_process_behind() {
     // A domain to join by its address (the only way in): A opens and stays, so B's status query is answered.
@@ -277,10 +298,7 @@ fn twenty_new_sessions_and_a_cancelled_join_leave_no_thread_or_process_behind() 
 
     let mut b = Run::open("b", free_port());
     let pid = b.child.id();
-    // A session just opened sets who may join, on a thread of its own: at once, or for up to 10 s on a machine that falls
-    // behind. The count waits for it.
-    b.wait_for("address: Network:", Duration::from_secs(30));
-    let first = steady_threads(pid);
+    let first = threads_in_session(&b, 1);
     for n in 2..=21 {
         b.type_line("new");
         b.wait_for(&format!("session {n}: open"), Duration::from_secs(60));
@@ -312,12 +330,7 @@ fn twenty_new_sessions_and_a_cancelled_join_leave_no_thread_or_process_behind() 
     }
     // Now, with session 23's own such thread at most: the ended sessions' ended with them. Then without it too.
     let soon = steady_threads(pid);
-    let end = Instant::now() + Duration::from_secs(30);
-    while !b.console().rsplit_once("session 23: open").is_some_and(|(_, since)| since.contains("address: Network:")) {
-        assert!(Instant::now() < end, "session 23 didn't set who may join; console:\n{}", b.console());
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    let last = steady_threads(pid);
+    let last = threads_in_session(&b, 23);
     let left = children(pid);
     let console = b.console();
     eprintln!("threads after session 1: {first}, as 23 opened: {soon}, after it: {last}; children: {left:?}");
