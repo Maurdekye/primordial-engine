@@ -838,7 +838,8 @@ but nothing brought it back while it stayed slow: the M1 laptop's recording was 
   and its state is trusted as a take's is. A donor that served a wrong state shows as a desync at the next final cut,
   and the ladder runs as usual.
 - **Counters** (`SimStats`): `jump_asks`, `jumps`, `jumps_failed`, `jumps_nothing`, `jump_frames_max`,
-  `jump_images_refused`.
+  `jump_images_refused`. `take_images_refused` counts the same for every other world taken: one turned down because it
+  leaves out entries held here, or the held chains the take waits for.
 - **Known limit** [V, a trial row with B's messages 1.5 s late to A]: a donor whose back-to-back late-entry re-runs
   keep a swap's replaced frames standing answers "not yet" while they stand (15 s with no answer there), so the jump
   waits, as a join or take would. The swap's line-age bound (the swap-loop follow-ups, item 2) would end it.
