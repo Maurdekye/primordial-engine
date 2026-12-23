@@ -38,6 +38,9 @@ pub struct Reading<'a> {
     pub join_grace_frames: u64,
     /// Admitted joiners not yet in step with this machine ([`Joining`]): shown as joining, never as not responding.
     pub catching_up: &'a BTreeSet<MemberKey>,
+    /// The player has been told that they and somebody here can't find each other again (net.rs): then nobody is promised that
+    /// changes reach them.
+    pub apart: bool,
 }
 
 /// What [`Responding::observe`] says.
@@ -99,7 +102,7 @@ impl Responding {
             }
         }
         let joining: Vec<MemberKey> = r.catching_up.iter().copied().collect();
-        said.status = compose(joining_status(&joining), status(&quiet).as_deref());
+        said.status = compose(joining_status(&joining), status(&quiet, r.apart).as_deref());
         said.quiet = quiet.iter().map(|(k, s)| (*k, *s as u32)).collect();
         said
     }
@@ -170,13 +173,13 @@ impl Joining {
 }
 
 /// The status line's part about `quiet` (each member and seconds not heard), or `None` when it is empty.
-pub fn status(quiet: &[(MemberKey, f64)]) -> Option<String> {
+pub fn status(quiet: &[(MemberKey, f64)], apart: bool) -> Option<String> {
     let longest = quiet.iter().map(|(_, s)| *s).fold(None, |m: Option<f64>, s| Some(m.map_or(s, |m| m.max(s))))?;
     let keys: Vec<MemberKey> = quiet.iter().map(|(k, _)| *k).collect();
     let who = names(&keys);
     let verb = if keys.len() == 1 { "isn't" } else { "aren't" };
     let line = format!("{} {verb} responding ({} s)", capitalized(who), whole(longest));
-    if longest < LONG_S {
+    if longest < LONG_S || apart {
         return Some(line);
     }
     let them = if keys.len() == 1 { "they're" } else { "each is" };
@@ -213,7 +216,7 @@ pub fn stuck_for(wait_ended: Option<Instant>, tick_ended: Instant) -> Option<Dur
 }
 
 /// "player 1a2b, player 3c4d and player 5e6f".
-fn names(keys: &[MemberKey]) -> String {
+pub(crate) fn names(keys: &[MemberKey]) -> String {
     let n: Vec<String> = keys.iter().map(|&k| player(k)).collect();
     match n.len() {
         0 => String::new(),
@@ -263,7 +266,8 @@ mod tests {
         linked: &dyn Fn(MemberKey) -> bool,
         catching_up: &BTreeSet<MemberKey>,
     ) -> Said {
-        let reading = Reading { not_heard: nh, rate_hz: 60, linked, join_grace_frames: 1_800, catching_up };
+        let reading =
+            Reading { not_heard: nh, rate_hz: 60, linked, join_grace_frames: 1_800, catching_up, apart: false };
         r.observe(&reading)
     }
 
@@ -372,7 +376,7 @@ mod tests {
     #[test]
     fn seconds_are_floored_everywhere() {
         // L2: 29.9 s reads 29, never "30 s" half a second before the advice.
-        assert_eq!(status(&[(A, 29.9)]).as_deref(), Some("Player 1a1a1a1a isn't responding (29 s)"));
+        assert_eq!(status(&[(A, 29.9)], false).as_deref(), Some("Player 1a1a1a1a isn't responding (29 s)"));
         assert_eq!(responding_again(A, 12.9), "Player 1a1a1a1a is responding again, after 12 s.");
     }
 
@@ -429,20 +433,22 @@ mod tests {
     #[test]
     fn after_30_s_the_line_says_play_goes_on() {
         assert_eq!(
-            status(&[(A, 45.0)]).as_deref(),
+            status(&[(A, 45.0)], false).as_deref(),
             Some(
                 "Player 1a1a1a1a isn't responding (45 s) — you can keep playing; your changes reach them when they're \
                  back"
             )
         );
         assert_eq!(
-            status(&[(A, 12.0), (B, 31.0)]).as_deref(),
+            status(&[(A, 12.0), (B, 31.0)], false).as_deref(),
             Some(
                 "Player 1a1a1a1a and player 3c3c3c3c aren't responding (31 s) — you can keep playing; your changes \
                  reach them when each is back"
             )
         );
-        assert_eq!(status(&[]), None);
+        assert_eq!(status(&[], false), None);
+        // Told that the two can't find each other again: no promise.
+        assert_eq!(status(&[(A, 45.0)], true).as_deref(), Some("Player 1a1a1a1a isn't responding (45 s)"));
     }
 
     #[test]
