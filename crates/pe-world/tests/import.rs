@@ -139,8 +139,11 @@ fn the_wrong_physics_image_is_refused() {
     imp.physics.as_mut().unwrap().global = Hash([5; 32]);
     assert_eq!(bare(&target).import(D, &imp).err(), Some(ImportError::PhysicsCheck));
     imp.physics.as_mut().unwrap().global = Hash([4; 32]);
-    let got = bare(&target).import(D, &imp).unwrap();
+    let mut base = bare(&target);
+    base.note_rows(Some(pe_world::RowsOf::new(())));
+    let got = base.import(D, &imp).unwrap();
     assert_eq!(got.root_hash(D), target.root_hash(D));
+    assert!(got.rows_of().is_none(), "the rows are the target's, not what this world's were noted to be from");
 }
 
 #[test]

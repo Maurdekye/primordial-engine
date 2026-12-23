@@ -23,7 +23,7 @@
 //! accept as history, the job's swap told back).
 
 use std::any::Any;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -44,7 +44,7 @@ use pe_seams::{
 use pe_sim::{SimStore, Transform};
 use pe_world::components::{Body, Shape, body_kind, shape_kind};
 use pe_world::test_util::{Kind, divergence, five_kinds};
-use pe_world::{GENESIS, World};
+use pe_world::{GENESIS, RowsOf, World};
 
 const VICTIM: usize = 2;
 const CUT_EVERY: u64 = 8;
@@ -190,6 +190,21 @@ impl WorldModel for Faulty {
     }
     fn motion_at(&self) -> Option<Frame> {
         self.inner.motion_at()
+    }
+    fn rows_of(&self) -> Option<&RowsOf> {
+        self.inner.rows_of()
+    }
+    fn note_rows(&mut self, of: Option<RowsOf>) {
+        self.inner.note_rows(of)
+    }
+    fn brought_back(&self) -> Arc<BTreeSet<ObjectId>> {
+        self.inner.brought_back()
+    }
+    fn note_brought_back(&mut self, ids: Arc<BTreeSet<ObjectId>>) {
+        self.inner.note_brought_back(ids)
+    }
+    fn forget_rows_of(saved: &mut World, keep: &dyn Fn(&RowsOf) -> bool) {
+        PeWorld::forget_rows_of(saved, keep)
     }
     fn root(&self) -> Hash {
         self.inner.root()

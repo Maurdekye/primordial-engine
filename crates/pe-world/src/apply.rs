@@ -1505,6 +1505,7 @@ impl World {
             // Its per-player field modes come back with it; its published values don't (logic.md 7.4).
             crate::per_player::unbury(&mut self.per_player, &t.modes);
         }
+        Arc::make_mut(&mut self.brought_back).extend(&order);
         let stones = Arc::make_mut(&mut self.tombstones);
         for x in &order {
             stones.remove(x);
