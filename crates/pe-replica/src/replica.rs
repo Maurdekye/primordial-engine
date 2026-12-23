@@ -3140,7 +3140,15 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// @engine-architect): true under part (2)'s semantics, and of the mock sources the tests use.
     fn rerun_fold(&mut self, f: Frame, source: &dyn EntrySource) -> Option<bool> {
         let tail = self.tail();
-        if self.fold.as_ref().is_none_or(|(at, _)| *at < tail) {
+        // A state made after the fold passed its frame, such as one the live line stepped again, has no mark there. The tail
+        // may rest on it: then the fold starts again there, so that the tail's state is a base. Not from a copy's state or a
+        // replaced key, which may lack an entry the fold has: without a state of the tail's own the fold goes on.
+        let passed = self.fold.as_ref().is_some_and(|(at, _)| *at >= tail) && !self.fold_marks.contains_key(&tail);
+        if let Some(v) = passed.then(|| self.tail_state(tail)).flatten() {
+            self.reruns.fold_tail_restarts += 1;
+            self.fold_marks.insert(tail, v.clone());
+            self.fold = Some((tail, v));
+        } else if self.fold.as_ref().is_none_or(|(at, _)| *at < tail) {
             // The fold's own mark at the tail, where it has one: the set there, with every entry the source holds
             // below it. The tail's state is the live line's, which can lack some: a kept final cut that left out my
             // held-over entries, which a later cut includes and a swap brought in. Starting from it, every set the fold
@@ -3151,9 +3159,10 @@ impl<W: WorldModel> ReplicaImpl<W> {
             if mark.is_none() && self.rerun_floor.is_some() {
                 self.reruns.fold_fallback_after_swap += 1;
             }
-            let Some(v) = mark.or_else(|| self.state_vector(tail)) else {
+            let Some(v) = mark.or_else(|| self.tail_vector(tail)) else {
                 return Some(false);
             };
+            self.fold_marks.insert(tail, v.clone());
             self.fold = Some((tail, v));
         }
         let mut candidates: BTreeSet<Frame> = self.candidate_frames(f).into_iter().collect();
@@ -3197,6 +3206,20 @@ impl<W: WorldModel> ReplicaImpl<W> {
         frames.sort_unstable_by(|a, b| b.cmp(a));
         frames.dedup();
         frames
+    }
+
+    /// The vector a fold from the tail starts with. A copy's state there may lack an entry, so it is read only where the
+    /// tail has none of its own.
+    fn tail_vector(&self, tail: Frame) -> Option<Vector> {
+        self.tail_state(tail).or_else(|| self.state_vector(tail))
+    }
+
+    /// The vector of the state the tail rests on at `tail` ([`Self::tail`]): a derived state or the first one; at the floor,
+    /// the ring's key, if it is the live line's.
+    fn tail_state(&self, tail: Frame) -> Option<Vector> {
+        (self.derived.get(&tail).map(|s| s.vector.clone()))
+            .or_else(|| self.first.as_ref().filter(|(f, _)| *f == tail).map(|(_, s)| s.vector.clone()))
+            .or_else(|| self.ring.get(tail).filter(|key| self.key_current(tail, key)).map(|s| s.vector.clone()))
     }
 
     /// The vector of the state kept at `k` (a re-run state, a derived one, the first state, or a ring keyframe).
@@ -7336,7 +7359,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         }
         if self.set_cursor.as_ref().is_none_or(|(at, _)| *at < tail) {
             self.set_stuck = false;
-            let Some(v) = self.state_vector(tail) else {
+            let Some(v) = self.tail_vector(tail) else {
                 self.set_cursor = None;
                 return;
             };
@@ -7473,7 +7496,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             .max_by_key(|(f, _)| **f);
         let (mut at, mut v) = match start {
             Some((f, v)) => (*f, v.clone()),
-            None => (tail, self.state_vector(tail)?),
+            None => (tail, self.tail_vector(tail)?),
         };
         self.set_folded.set(self.set_folded.get() + (k.0 - at.0));
         while at < k {
@@ -10663,6 +10686,9 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         if let Some(f) = changed {
             self.play.changed(f);
             self.drop_set_marks_above(f);
+            // Whatever takes the change in: one that is rolled back directly goes to no re-run, and marks left above it
+            // would lack it, with every one folded on from them.
+            self.drop_fold_above(f);
         }
         let members = source.take_members_from().filter(|_| changed.is_some());
         // The history horizon (P2): clamped to the largest given, a lower one counted; never above this advance's
@@ -11135,6 +11161,8 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
             stalls: self.reruns.catchup_stalls,
             stranded: self.reruns.stranded,
             fold_fallbacks: self.reruns.fold_fallback_after_swap,
+            fold_tail_restarts: self.reruns.fold_tail_restarts,
+            no_base: self.reruns.no_base,
             stranded_alone: self.reruns.stranded_alone,
             capped: self.reruns.catchup_capped,
             // The swap's T standing too (@engine-architect): below T, P4's finalize moves the floor without a state and
@@ -12382,6 +12410,160 @@ mod f6e_tests {
         assert!(live.rerun_states.range(Frame(f + 1)..).next().is_none(), "no copy state above f");
         assert_ne!(live.set_at(m, &s), Some(without), "the set at {m:?} holds the entry at {f}");
         assert_eq!(live.rerun_floor.map(|(t, _)| t), Some(k), "T dropped to {k:?}");
+    }
+
+    /// The set below each frame of the fold's marks and at its cursor, folded anew from the first state.
+    fn assert_fold_is_the_set(live: &ReplicaImpl<MockWorld>, s: &Source, what: &str) {
+        let stands = live.fold.iter().map(|(at, v)| (*at, v.clone()));
+        let marks: BTreeMap<Frame, Vector> =
+            live.fold_marks.iter().map(|(at, v)| (*at, v.clone())).chain(stands).collect();
+        let (mut at, mut v) = live.first.as_ref().map(|(f, key)| (*f, key.vector.clone())).expect("the first state");
+        for (f, got) in marks {
+            while at < f {
+                v.fold_entries(at, s.entries.get(&at).into_iter().flatten());
+                at = Frame(at.0 + 1);
+            }
+            assert!(got == v, "{what}: at {f:?} the fold isn't the set");
+        }
+    }
+
+    /// (@engine-architect, @design-reviewer) A change that is rolled back directly drops the fold's marks above it, as one a
+    /// re-run takes does. A swap's line stands at T. A change at g waits for a re-run and is folded; one at f, above it,
+    /// lowers T to a state of the copy's at k, which drops that re-run; and one between k and g is rolled back onto k.
+    /// The marks from it up lack it otherwise, and so does every one folded on from them: a state that is right was no
+    /// base for a re-run any more, for good. Red without `drop_fold_above` in `advance`.
+    #[test]
+    fn a_change_rolled_back_directly_leaves_no_fold_mark_without_it() {
+        let (mut live, mut s, mut b) = swapping_donor();
+        let (t, _) = live.rerun_floor.expect("a swap's line stands");
+        live.drop_rerun();
+        (live.rerun_pending, live.rerun_followup, live.rerun_low) = (None, None, Frame(u64::MAX));
+        let k = Frame(live.base_frame().0 + 2);
+        let (late, g, f) = (k.0 + 1, k.0 + 4, k.0 + 7);
+        assert!(f < t.0, "room below T: {k:?}, {t:?}");
+        let src = live.rerun_states.values().next_back().expect("a copy state");
+        let at_k = RerunState {
+            world: src.world.clone(),
+            image: src.image.clone(),
+            vector: live.set_at(k, &s).expect("the set at k"),
+            registry: src.registry.clone(),
+        };
+        live.rerun_states.insert(k, at_k);
+        // The change at g, folded for its re-run.
+        late_ball(&mut s, &mut b, 800, g);
+        s.changed = None;
+        live.rerun_queue(Frame(g), &s);
+        while live.rerun_fold(Frame(g), &s) == Some(false) {}
+        assert_eq!(live.fold.as_ref().map(|(at, _)| *at), Some(Frame(g + 1)), "folded past g");
+        assert_fold_is_the_set(&live, &s, "folded for g");
+        // The one at f, which lowers T and takes that re-run's place.
+        late_ball(&mut s, &mut b, 801, f);
+        s.changed = None;
+        assert_eq!(live.lower_base(Frame(f), &s), Some(k), "lowered onto the copy's state at {k:?}");
+        assert!(live.rerun_pending.is_none() && live.rerun.is_none(), "the live line steps g's change");
+        assert_eq!(live.fold.as_ref().map(|(at, _)| *at), Some(Frame(g + 1)), "the fold for g still stands");
+        assert_fold_is_the_set(&live, &s, "lowered");
+        // The live line steps up from k, with both. Then the one between k and g.
+        let present = live.reached;
+        live.advance(present, &mut s);
+        assert_eq!(live.frame, present);
+        assert_fold_is_the_set(&live, &s, "stepped up");
+        late_ball(&mut s, &mut b, 802, late);
+        let out = live.advance(present, &mut s);
+        assert_eq!(out.rolled_back_to, Some(k), "rolled back directly");
+        assert_fold_is_the_set(&live, &s, "rolled back");
+    }
+
+    /// A donor whose only states from 390 up to 408 are the derived one at 398, the tail, and none it marked: a re-run for a
+    /// change at 420 folded to 401 before that state was made. With what a copy handed over at 398 beside it, if `copy`:
+    /// a state that lacks the ball stamped 350.
+    fn tail_without_a_mark(copy: bool) -> (ReplicaImpl<MockWorld>, Source) {
+        let mut s = long_source(4_000);
+        let mut live = replica().with_reruns().with_swaps(15);
+        live.config.on_loop_cap = 60;
+        s.horizon = Some(Frame(300));
+        for p in (10..=700).step_by(10) {
+            live.advance(Frame(p), &mut s);
+        }
+        let at = Frame(398);
+        let set = live.set_at(at, &s).expect("the set at 398");
+        let from = live.ring.newest_at_or_before(at).next().map(|(_, key)| key.clone()).expect("a key below it");
+        // Folded past it while no state stood there.
+        while live.rerun_fold(Frame(400), &s) == Some(false) {}
+        assert_eq!(live.fold.as_ref().map(|(f, _)| *f), Some(Frame(401)));
+        let made = Key { vector: set.clone(), stale: None, set: false, ..from };
+        live.fold_marks.retain(|f, _| *f < Frame(390));
+        live.ring.drop_range(Frame(390), Frame(408));
+        live.derived.retain(|f, _| *f < Frame(390));
+        if copy {
+            let lacks = live.first.as_ref().map(|(_, key)| key.vector.clone()).expect("the first state");
+            assert!(lacks != set, "a copy's state without the balls");
+            // Its world is never read: the test asks for no copy.
+            let state = swapping_donor().0.rerun_states.pop_last().expect("a copy state").1;
+            live.rerun_states.insert(at, RerunState { vector: lacks, ..state });
+        }
+        live.derived.insert(at, made);
+        live.horizon = Some(Frame(402));
+        assert_eq!(live.tail(), at, "the tail rests on it");
+        live.reported_tail = Some(at);
+        (live, s)
+    }
+
+    /// (@engine-architect, @design-reviewer) The tail's state is always a base: where the fold has passed the tail without a
+    /// mark there, it starts again at the tail and marks it. Otherwise a change with no other state between the tail and
+    /// it found no base and was lost, and the machine had to take another player's world. Red without that restart.
+    #[test]
+    fn a_tail_the_fold_passed_without_a_mark_is_a_base() {
+        let (mut live, mut s) = tail_without_a_mark(false);
+        let mut b = EntryBuilder::new(&TestKeys::new(7, 2), 1);
+        late_ball(&mut s, &mut b, 900, 404);
+        let faults = live.faults();
+        live.advance(Frame(702), &mut s);
+        for p in 703..=720 {
+            live.advance(Frame(p), &mut s);
+        }
+        let c = live.reruns();
+        assert_eq!((live.rerun_status().lost, c.no_base, live.faults()), (None, 0, faults), "{c:?}");
+        assert_eq!(live.rerun_base, Frame(398), "the re-run starts at the tail");
+    }
+
+    /// (@design-reviewer) Where the tail has no state of its own any more, a fold that has passed it goes on as it is: only a
+    /// copy's state is left there, which may lack an entry. Red with the copy's state taken for the restart.
+    #[test]
+    fn a_fold_past_a_tail_with_only_a_copy_s_state_goes_on() {
+        let (mut live, s) = tail_without_a_mark(true);
+        let at = live.tail();
+        live.derived.remove(&at);
+        assert_eq!(live.tail(), at, "the source was told of it");
+        while live.rerun_fold(Frame(404), &s) == Some(false) {}
+        assert_eq!(live.fold.as_ref().map(|(f, _)| *f), Some(Frame(405)));
+        assert_fold_is_the_set(&live, &s, "past the tail");
+        assert!(!live.fold_marks.contains_key(&at), "no mark from the copy's state");
+    }
+
+    /// (@design-reviewer) The mark the fold starts from at the tail is the set of the state the tail rests on, not that of a
+    /// copy's state at the same frame, which may lack an entry: marked with it, that state would pass as a base, and the
+    /// re-run would bring in a world without the entry. Red with the copy's state read first.
+    #[test]
+    fn the_fold_starts_from_the_state_the_tail_rests_on() {
+        let (mut live, s) = tail_without_a_mark(true);
+        let at = live.tail();
+        // A fold that starts anew, and one that has passed the tail.
+        for passed in [false, true] {
+            if !passed {
+                live.fold = None;
+            }
+            live.fold_marks.remove(&at);
+            while live.rerun_fold(Frame(404), &s) == Some(false) {}
+            assert_fold_is_the_set(&live, &s, if passed { "passed" } else { "anew" });
+            assert!(live.fold_marks.contains_key(&at), "passed {passed}: the tail has its mark");
+            assert_eq!(live.base_kind(at), Some(BaseKind::Derived), "passed {passed}");
+        }
+        live.fold_marks.clear();
+        live.fold = None;
+        (live.set_cursor, live.set_marks) = (None, BTreeMap::new());
+        let set = live.derived.get(&at).map(|key| key.vector.clone());
+        assert!(live.set_at(at, &s) == set, "and so does the set asked for at the tail");
     }
 
     /// A late ball stamped `at`, reported as a change.

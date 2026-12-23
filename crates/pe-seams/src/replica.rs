@@ -1545,6 +1545,10 @@ pub struct RerunStatus {
     /// after a swap: the case the fold's mark rule leaves open (replica.md, P4, "Stranded cuts"). Nonzero is a bug to
     /// report.
     pub fold_fallbacks: u64,
+    /// How often the fold of the entries' set started again at the tail, having passed it before its state was made.
+    pub fold_tail_restarts: u64,
+    /// Late changes no kept state could be a base for: each is lost until another player's world is taken.
+    pub no_base: u64,
     /// (S2 v1.20) Cuts stranded at the swap's checks for about 4 s with the run still short of 3: the backstop's
     /// known limit, which it never repairs (replica.md, P4, "Stranded cuts"). Nonzero is to look at, not proof of a
     /// bug: a view can last about 10 s on a very bad link.

@@ -658,6 +658,8 @@ pub struct RerunCounts {
     /// The fold's restarts at the tail from the tail's own state (no mark there) while a swap's T stands: the case
     /// the mark rule leaves open (@engine-architect). Nonzero is a bug.
     pub fold_fallback_after_swap: u64,
+    /// The fold's restarts at a tail it had passed without a mark there.
+    pub fold_tail_restarts: u64,
     /// Covered cuts stranded longer than [`crate::replica::STRANDED_ALONE_INTERVALS`] with the run still short: the
     /// backstop's known limit (a hang re-proposing the same cut), counted and never repaired. Nonzero is to
     /// look at, not proof of a bug: a view can last about 10 s on a very bad link.

@@ -422,6 +422,10 @@ pub struct SimStats {
     /// fold's restarts from a tail state with no mark after a swap. Each nonzero one is a bug to report.
     pub rerun_stranded: u64,
     pub rerun_fold_fallbacks: u64,
+    /// Late changes no kept state could be a base for (`RerunStatus::no_base`), and how often the fold of the entries' set
+    /// started again at the tail so that its state is one (`RerunStatus::fold_tail_restarts`).
+    pub rerun_no_base: u64,
+    pub rerun_fold_tail_restarts: u64,
     /// Cuts stranded about 4 s with the run still short (`RerunStatus::stranded_alone`): to look at if nonzero.
     pub rerun_stranded_alone: u64,
     /// (The release swap loop) Late entries below a standing swap's T rolled back onto the last copy's own state, T
@@ -4905,6 +4909,7 @@ impl Sim {
         (self.stats.rerun_stalls, self.stats.rerun_capped) = (reruns.stalls, reruns.capped);
         (self.stats.rerun_stranded, self.stats.rerun_fold_fallbacks) = (reruns.stranded, reruns.fold_fallbacks);
         self.stats.rerun_stranded_alone = reruns.stranded_alone;
+        (self.stats.rerun_no_base, self.stats.rerun_fold_tail_restarts) = (reruns.no_base, reruns.fold_tail_restarts);
         (self.stats.rerun_lowered, self.stats.rerun_lowered_ms_max) =
             (reruns.lowered, reruns.lowered_ns_max / 1_000_000);
         (self.stats.swapped_holds, self.stats.swapped_hold_mismatches) =

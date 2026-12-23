@@ -606,7 +606,14 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
     fold's mark at its frame where the fold has one; otherwise the state's birth flag. A derived state is never made
     above a held-over entry of mine whose re-run hasn't started, nor from the old line's keys in a standing swap's
     replaced interval (14.3, "Replaced intervals"); a change below a state ends its validity. (v0.1.3's cliff: before this the tail rose onto a kept cut that left out a
-    backlog still arriving, and the backlog's next chunk found no base.) The ring's age-based policy keeps keyframes from the tail up, so a re-run for a slightly late entry starts
+    backlog still arriving, and the backlog's next chunk found no base.) **The marks stay the set's:** every
+    reported change drops the marks above it, whichever way it is taken in, a direct roll-back included. A state can be
+    made after the fold passed its frame, as when the live line steps there again. The tail may come to rest on it with no
+    mark there, so the fold then starts again at the tail, from that state's own vector (`fold_tail_restarts`), never
+    from a copy's state or a replaced key at the same frame. Without this a change found no base (`no_base`) and was
+    lost until another player's world was taken. Tests [V]: `replica.rs`'s `a_change_rolled_back_directly_leaves_no_fold_mark_without_it`,
+    `a_tail_the_fold_passed_without_a_mark_is_a_base`, `a_fold_past_a_tail_with_only_a_copy_s_state_goes_on` and
+    `the_fold_starts_from_the_state_the_tail_rests_on`. The ring's age-based policy keeps keyframes from the tail up, so a re-run for a slightly late entry starts
     within a few frames of its stamp. The replica tells the source to keep entries from there (`keep_from`), and, while a re-run waits or runs, the lowest frame
     it still reads (`rerun_reads_from`, S2 v1.38): the tail or the running job's feed, whichever is lower. A history job's
     feed starts below the tail.
