@@ -13585,8 +13585,9 @@ pub(crate) mod tests {
             .into();
         let mut first = Some(set.founder(2, None));
         let (mut again, mut d_sim): (Option<Sim>, Option<Sim>) = (None, None);
-        let end = 110 * hz;
-        for f in 1..=end {
+        // Until 110 s and until no member has had work open for 5 s, 30 s more at most.
+        let (at_least, mut end, mut quiet) = (110 * hz, 0, 0);
+        for f in 1..=at_least + 30 * hz {
             let now = clock.host_time_of(Frame(f));
             hub.now.store(now.0, Ordering::SeqCst);
             if f == 5 * hz {
@@ -13612,11 +13613,22 @@ pub(crate) mod tests {
                 watch(&mut sim, 3);
                 d_sim = Some(sim);
             }
+            let open = works(stay.iter().chain([&first, &again, &d_sim].into_iter().flatten()));
+            (end, quiet) = (f, if open { 0 } else { quiet + 1 });
+            if open {
+                pace_while_open();
+            } else if f >= at_least && quiet >= 5 * hz {
+                break;
+            }
         }
         let (again, d_sim) = (again.expect("A let X in again"), d_sim.expect("A let D in"));
         let accused = accused.map(|a| a.lock().expect("the accused").clone());
         assert!(accused.iter().all(Vec::is_empty), "A, C, X and D call these cheaters: {accused:?}; X is {x:?}");
-        for (who, sim) in [("A", &stay[0]), ("C", &stay[1]), ("X", &again), ("D", &d_sim)] {
+        let all = [("A", &stay[0]), ("C", &stay[1]), ("X", &again), ("D", &d_sim)];
+        let name = |k: MemberKey| ids.iter().position(|id| *id == k).map_or("?", |i| ["A", "C", "X", "D"][i]);
+        let open: Vec<_> = all.iter().map(|(who, sim)| (*who, open_work(sim))).filter(|(_, w)| !w.is_empty()).collect();
+        assert!(open.is_empty(), "still under way at {end}: {open:?}");
+        for (who, sim) in all {
             assert_eq!(sim.join_failed(), None, "{who}'s join failed");
             assert!(sim.removed().is_none(), "{who} is out: {:?}", sim.removed());
             let mut present = sim.agree.present();
@@ -13627,8 +13639,9 @@ pub(crate) mod tests {
             // The newest frame a pair can have compared is a little over 3 s back (the readmission row's bound).
             let out: Vec<_> = (sim.agree.pair_states().into_iter())
                 .filter(|p| !matches!(p.state, pe_seams::PairState::InStep { at } if at.0 + 4 * hz > end))
+                .map(|p| (name(p.a), name(p.b), p.state))
                 .collect();
-            assert!(out.is_empty(), "{who}'s pairs not in step at the end: {out:?}");
+            assert!(out.is_empty(), "pairs not in step at {end}, as {who} sees them: {out:?}");
         }
     }
 
@@ -15957,6 +15970,29 @@ pub(crate) mod tests {
         if donors.into_iter().any(|sim| sim.hold_waiters.is_some()) {
             pace_while_open();
         }
+    }
+
+    /// What `sim` has under way on threads of its own, or waits for another member's to answer: each is a thread that a row
+    /// on scripted time runs ahead of. Work that moves to a thread of its own is named here too.
+    fn open_work(sim: &Sim) -> Vec<&'static str> {
+        let runs = sim.replica.rerun_status();
+        let taking = sim.take_waiting.is_some() || sim.diverge.as_ref().is_some_and(|d| d.d.taking());
+        [
+            (runs.job.is_some(), "a re-run"),
+            (runs.history.is_some() || sim.history_check.is_some(), "a history fetch"),
+            // Until the fetched world is put together and taken over, too.
+            (sim.joining.is_some() || sim.image_join.is_some(), "a world it joins with"),
+            (taking, "a world it takes"),
+            (sim.hold_waiters.is_some(), "a world for a joiner"),
+        ]
+        .into_iter()
+        .filter_map(|(open, what)| open.then_some(what))
+        .collect()
+    }
+
+    /// Whether one of `sims` has work open ([`open_work`]): [`pace_while_open`] after each such tick.
+    fn works<'a>(sims: impl IntoIterator<Item = &'a Sim>) -> bool {
+        sims.into_iter().any(|sim| !open_work(sim).is_empty())
     }
 
     /// The first re-run job a replica starts on this thread steps at most one frame a call, one call a tick: never
