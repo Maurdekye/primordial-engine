@@ -756,7 +756,7 @@ impl Diverge {
     }
 
     /// This machine knows that its world lacks something it won't get by itself.
-    fn knows_a_lack(&self) -> bool {
+    pub fn knows_a_lack(&self) -> bool {
         self.unapplied.is_some() || self.given_up.is_some()
     }
 

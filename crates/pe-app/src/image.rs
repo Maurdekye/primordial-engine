@@ -318,6 +318,9 @@ impl Joiner {
     /// `bound`, this member's live frame (`Sim`'s `take_bound`), and with `at_least` (the
     /// desync's frame) at or above it. Fetched as a history fetch: its image
     /// becomes a re-run job's base.
+    /// A `patient` one asks a silent holder again, as a history fetch does, until `T_join`: for a machine that knows its
+    /// world lacks something, a world taken is the only way back, and the others may be busy with the same late actions
+    /// for longer than [`ASK_LIMIT`].
     pub fn take(
         line: LineId,
         rate_hz: u64,
@@ -325,12 +328,13 @@ impl Joiner {
         at_least: Option<Frame>,
         cut_every: u64,
         bound: Frame,
+        patient: bool,
         present: Frame,
     ) -> (Joiner, Vec<JoinerAct>) {
         let donors = holders.into_iter().map(|k| (k, None)).collect();
         let floor = at_least.map(|f| (f, cut_every.max(1)));
         let (j, acts) = Joiner::new(line, rate_hz, donors, Some(bound), floor, present, BTreeSet::new());
-        (Joiner { pass_silent: true, ..j }, acts)
+        (Joiner { pass_silent: !patient, ..j }, acts)
     }
 
     /// (M2 F5 D; design note 6.2) A history fetch: this member holds an action stamped at `at`, below its base, so
@@ -446,7 +450,7 @@ impl Joiner {
             // silence or `NotYet` gives it up. A history fetch's holders too: with no history this member's world parts from
             // the others', and its player is told that nobody has it (GitHub, 2026-12-22: both holders of a loaded machine
             // silent for 5 s, and the fetch gave up). A world taken still passes a silent holder over: a desync's ladder
-            // has its own fallbacks.
+            // has its own fallbacks, unless this machine knows its world lacks something (a patient take).
             JoinerState::Asking
                 if self.pass_silent && present.0 >= self.asked_at.0.saturating_add(self.frames(ASK_LIMIT)) =>
             {
@@ -1218,7 +1222,7 @@ mod tests {
         for why in [LostWhy::BadParts, LostWhy::Busy, LostWhy::Dropped] {
             assert!(failed(&start().on_event(&lost(&a, why), &v, Frame(7_300))), "{why:?}");
         }
-        let (mut j, _) = Joiner::take(line(), 60, vec![a.key()], None, 60, Frame(9_000), Frame(9_000));
+        let (mut j, _) = Joiner::take(line(), 60, vec![a.key()], None, 60, Frame(9_000), false, Frame(9_000));
         let _ = j.on_event(&offered(&a), &v, Frame(9_000));
         assert!(failed(&j.on_event(&lost(&a, LostWhy::Silent), &v, Frame(9_300))));
     }
@@ -1405,7 +1409,7 @@ mod tests {
             acts.iter().any(|a| matches!(a, JoinerAct::Failed(_)))
         });
         assert!(failed.is_some_and(|f| f >= end), "never answered: given up at {failed:?}, T_join is over at {end}");
-        let (mut j, _) = Joiner::take(line(), 60, vec![a.key()], None, 60, Frame(9_000), Frame(9_000));
+        let (mut j, _) = Joiner::take(line(), 60, vec![a.key()], None, 60, Frame(9_000), false, Frame(9_000));
         assert!(matches!(&j.tick(Frame(9_300))[..], [JoinerAct::Refuse { .. }, JoinerAct::Failed(_)]));
     }
 

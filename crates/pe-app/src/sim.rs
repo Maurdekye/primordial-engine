@@ -3576,7 +3576,10 @@ impl Sim {
             }
             return;
         };
-        let (j, acts) = crate::image::Joiner::take(line, rate, holders, lowest, grid, bound, p);
+        // Whoever knows that its world lacks something has no other way back, so it doesn't pass a busy member over.
+        let knows = self.diverge.as_ref().is_some_and(|d| d.d.knows_a_lack());
+        let patient = take_for == TakeFor::Desync && knows;
+        let (j, acts) = crate::image::Joiner::take(line, rate, holders, lowest, grid, bound, patient, p);
         let donor = j.asked().unwrap_or(from[0]);
         self.image_join =
             Some(ImageJoin { inviter: None, admit: None, started: now, step_at: now, joiner: Some(j), jump: None });
@@ -3936,7 +3939,8 @@ impl Sim {
             return;
         };
         let line = self.agree.line();
-        let (j, acts) = crate::image::Joiner::take(line, rate, holders, Some(at_least), self.cut_every, bound, p);
+        let (j, acts) =
+            crate::image::Joiner::take(line, rate, holders, Some(at_least), self.cut_every, bound, false, p);
         self.image_join = Some(ImageJoin {
             inviter: None,
             admit: None,

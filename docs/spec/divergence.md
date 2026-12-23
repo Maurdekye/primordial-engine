@@ -545,6 +545,9 @@ the replay evidence, section 6), then decides, in this order:
    up the hole): a failed self-check, and the desynced peers' world is taken at once. It knows what is wrong, so there is
    nothing for its player to choose, and with two players there's never a group to be the odd one out against. It counts
    until a world went in or the episode ends in step. What merely isn't in yet (`lacked_from`) still takes nothing.
+   Its take is a patient one: a member that doesn't answer within 5 s is asked again, and its late offer still counts, until
+   30 s have passed (`Joiner::take`, pe-app), as for a history fetch. The others may be busy with the same late actions, and
+   this machine has no other way back. Every other take passes such a member over.
 3. **Otherwise, the others' grouping** (from the pair states I hold) [C, after @fable-reviewer]: the
    other present members are grouped by being in step with each other at or above the latest `since` of my desynced
    pairs.
