@@ -719,7 +719,13 @@ fn cost_beside_other_towers() {
             );
             writeln!(report, "{line}").unwrap();
             if more > MORE {
-                over.push(line);
+                over.push(format!(
+                    "isolation: {span:?} costs {:.1} % more, at most {:.0} % (instructions; other towers: {} against {})",
+                    more * 100.0,
+                    MORE * 100.0,
+                    CASES[many],
+                    CASES[alone]
+                ));
             }
         }
     }
@@ -738,6 +744,8 @@ fn cost_beside_other_towers() {
     let fall = |c: &Counted| c.said.iter().filter(|l| l.contains(" fall ")).cloned().collect::<Vec<_>>();
     let alike = worlds.iter().flatten().all(|c| fall(c) == fall(&worlds[1][0]));
     assert!(alike, "the tower must fall the same in every world, body for body (above)");
+    // `error:` puts a line into the note a failed step leaves on GitHub (scripts/candidate_checks.sh, annotate).
+    over.iter().for_each(|l| println!("error: {l}"));
     assert!(
         over.is_empty(),
         "more than {:.0} % dearer beside 100 other towers:
