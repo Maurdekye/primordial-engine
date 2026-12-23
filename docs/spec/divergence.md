@@ -684,6 +684,8 @@ the offer and the pull; pe-replica holds the donor's state and imports the joine
   (`NotHeld`) when nothing is held or a nonce or the signature can't be had. `serve_image` answers only an ask it
   surfaced, once, and refuses `NotHeld` a frame above the one asked, a root whose state isn't held, or a signature over
   512 bytes. The served root is then servable to the asker as an open serve from the offer (4.5a).
+  An ask still open when its asker leaves the members is dropped then: the driver stops working on it, and the asker's
+  next one, after joining again, has to surface anew.
 - **The pull** (`Diverge::accept_offer`): after pe-app's checks the joiner pulls the image as rung 2 pulls a `Damaged`
   cut's whole state (4.5), keyed by the signed-frame key `CutRef { line, height: u64::MAX, frame }` instead of a cut,
   from the donor alone, waiting on it as 4.2 says (a donor that is alive is waited for), and imports it with

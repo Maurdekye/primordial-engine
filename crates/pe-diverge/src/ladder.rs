@@ -491,6 +491,7 @@ impl Diverge {
     pub fn set_members(&mut self, members: &[MemberKey]) {
         self.members.clear();
         self.members.extend_from_slice(members);
+        self.forget_asks_of_gone();
     }
 
     /// The session's line, each tick (pe-agree's `line()`): asks and replies on another line are stale.

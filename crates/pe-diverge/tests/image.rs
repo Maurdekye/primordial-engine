@@ -638,6 +638,26 @@ fn an_ask_from_outside_the_present_set_is_refused_not_present() {
     assert_eq!(donor.d.counters().image_refused, 1);
 }
 
+/// A player who leaves with an ask unanswered and joins again: the new ask surfaces, and is answered. Red with the old one
+/// kept: pe-app stopped working on it when its player left, and the new one read as a newer one of the same, so nobody
+/// ever answered.
+#[test]
+fn an_ask_after_joining_again_surfaces_though_one_was_open_at_the_leave() {
+    let (mut donor, mut joiner) = pair();
+    let now = now_at(PRESENT);
+    joiner.d.ask_image(donor.key, LINE, Frame(ASK), None, now);
+    deliver(&mut donor, &mut joiner, now);
+    let asked = ImageEvent::Asked { asker: joiner.key, line: LINE, at_or_below: Frame(ASK), at_least: None };
+    assert_eq!(donor.events, vec![asked]);
+    donor.events.clear();
+    let both = [donor.key, joiner.key];
+    donor.d.set_members(&[donor.key]);
+    assert_eq!(donor.d.image_ask(joiner.key), None, "nothing to work on for a player who left");
+    donor.d.set_members(&both);
+    assert_eq!(donor.d.image_ask(joiner.key), None, "nor once it is back, until it asks");
+    import_image(&mut donor, &mut joiner, now);
+}
+
 /// The whole path, as the first row takes it: the donor's image at or below `ASK` imported by the joiner.
 fn import_image(donor: &mut Peer, joiner: &mut Peer, now: HostTime) -> (Frame, Hash) {
     joiner.d.ask_image(donor.key, LINE, Frame(ASK), None, now);
