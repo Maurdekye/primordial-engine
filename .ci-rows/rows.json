@@ -1,0 +1,224 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "6d239bfada764f03ab86b7fd3783e3628bbe5c91",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::with_",
+    "sim::tests::work_",
+    "sim::tests::a_player_",
+    "--include-ignored",
+    "--nocapture",
+    "--test-threads=8"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "6d239bfada764f03ab86b7fd3783e3628bbe5c91",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::with_",
+    "sim::tests::work_",
+    "sim::tests::a_player_",
+    "--include-ignored",
+    "--nocapture",
+    "--test-threads=8"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "6d239bfada764f03ab86b7fd3783e3628bbe5c91",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::with_",
+    "sim::tests::work_",
+    "sim::tests::a_player_",
+    "--include-ignored",
+    "--nocapture",
+    "--test-threads=8"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "6d239bfada764f03ab86b7fd3783e3628bbe5c91",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::with_",
+    "sim::tests::work_",
+    "sim::tests::a_player_",
+    "--include-ignored",
+    "--nocapture",
+    "--test-threads=8"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 5",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "6d239bfada764f03ab86b7fd3783e3628bbe5c91",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::with_",
+    "sim::tests::work_",
+    "sim::tests::a_player_",
+    "--include-ignored",
+    "--nocapture",
+    "--test-threads=8"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 6",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "fa0553ae41e37a04d2a04bf51c28836e383c0776",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::with_",
+    "sim::tests::work_",
+    "sim::tests::a_player_",
+    "--include-ignored",
+    "--nocapture",
+    "--test-threads=8"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 7",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "fa0553ae41e37a04d2a04bf51c28836e383c0776",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::with_",
+    "sim::tests::work_",
+    "sim::tests::a_player_",
+    "--include-ignored",
+    "--nocapture",
+    "--test-threads=8"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 8",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "fa0553ae41e37a04d2a04bf51c28836e383c0776",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::with_",
+    "sim::tests::work_",
+    "sim::tests::a_player_",
+    "--include-ignored",
+    "--nocapture",
+    "--test-threads=8"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 9",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "fa0553ae41e37a04d2a04bf51c28836e383c0776",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::with_",
+    "sim::tests::work_",
+    "sim::tests::a_player_",
+    "--include-ignored",
+    "--nocapture",
+    "--test-threads=8"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 10",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "fa0553ae41e37a04d2a04bf51c28836e383c0776",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::with_",
+    "sim::tests::work_",
+    "sim::tests::a_player_",
+    "--include-ignored",
+    "--nocapture",
+    "--test-threads=8"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
