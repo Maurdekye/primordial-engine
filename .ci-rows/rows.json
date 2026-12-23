@@ -1,0 +1,88 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "afb68cf8e47810e1254d8c2ddd3272601eeda423",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::a_crashes_and_comes_back",
+    "--exact",
+    "--include-ignored",
+    "--nocapture",
+    "--test-threads=1"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "afb68cf8e47810e1254d8c2ddd3272601eeda423",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::a_crashes_and_c_joins_again",
+    "--exact",
+    "--include-ignored",
+    "--nocapture",
+    "--test-threads=1"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "afb68cf8e47810e1254d8c2ddd3272601eeda423",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::a_crashes_and_comes_back",
+    "--exact",
+    "--include-ignored",
+    "--nocapture",
+    "--test-threads=1"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "afb68cf8e47810e1254d8c2ddd3272601eeda423",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::a_crashes_and_c_joins_again",
+    "--exact",
+    "--include-ignored",
+    "--nocapture",
+    "--test-threads=1"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
