@@ -48,7 +48,7 @@ pub const SESSION_STACK: usize = 8 << 20;
 pub const WORLD_SEED: u64 = 0;
 /// The world's name as pe-api reports it, until the invite or the configuration names it (api.md 5.1).
 pub const WORLD_NAME: &str = "M1 ball pit";
-/// The joiner's wait for the opener's welcome.
+/// The joiner's wait for the opener's welcome, while the opener answers at all ([`net::NO_ANSWER`]).
 pub const JOIN_TIMEOUT: Duration = Duration::from_secs(300);
 /// How long an invite stays valid.
 pub const INVITE_VALID: Duration = Duration::from_secs(3600);
@@ -6458,7 +6458,7 @@ mod tests {
 
     /// A Quit pressed right after a Join, while the manager leaves the old session for it, ends the manager within
     /// the leave's bound and starts nothing: no join, no session of its own (@design-reviewer's M1). Without the sticky
-    /// quit the join to the dead invite would hold the quit for its 300 s.
+    /// quit the join to the dead invite would hold the quit until it gave up ([`net::NO_ANSWER`]).
     #[test]
     fn a_quit_while_a_join_leaves_ends_the_manager_and_dials_nobody() {
         let _slot = crate::spawn::test_slot::opens_sessions();

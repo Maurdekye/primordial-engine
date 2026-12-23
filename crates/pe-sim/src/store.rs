@@ -76,6 +76,10 @@ pub(crate) struct HashCache {
     hashes: Arc<BTreeMap<ObjectId, [u8; 32]>>,
 }
 
+/// The stale marks a store keeps before it forgets those of gone objects, besides two for each object and stored hash
+/// ([`SimStore::trim_stale`]).
+const STALE_SPARE: usize = 1024;
+
 impl Default for HashCache {
     fn default() -> Self {
         HashCache { all_dirty: true, dirty: Arc::default(), hashes: Arc::default() }
@@ -288,6 +292,7 @@ impl SimStore {
                 }
             }
         }
+        self.trim_stale();
         Ok(())
     }
 
@@ -546,6 +551,21 @@ impl SimStore {
     pub(crate) fn touch(&mut self, id: ObjectId) {
         if !self.hashes.all_dirty && !self.hashes.dirty.contains(&id) {
             Arc::make_mut(&mut self.hashes.dirty).insert(id);
+        }
+    }
+
+    /// Forgets the stale marks of objects that are gone and have no stored hash, once there are more marks than live
+    /// objects and stored hashes can account for. Between two refreshes, which may be hours apart where another thread
+    /// takes the roots, a world that keeps making and destroying objects would otherwise keep a mark for each.
+    ///
+    /// Not at each destroy: [`refresh_hashes`](Self::refresh_hashes) lists the gone, and pe-replica's root log needs those
+    /// that a state saved since the last refresh still holds. It refreshes at each cut, far below this bound.
+    fn trim_stale(&mut self) {
+        let HashCache { dirty, hashes, .. } = &mut self.hashes;
+        if dirty.len() > 2 * (self.objects.len() + hashes.len()) + STALE_SPARE {
+            let objects = &self.objects;
+            let keep = |id: &ObjectId| hashes.contains_key(id) || objects.binary_search(id).is_ok();
+            *dirty = Arc::new(dirty.iter().copied().filter(keep).collect());
         }
     }
 

@@ -21,11 +21,19 @@ pub const UPLOAD_PER_FRAME: usize = 4 << 20;
 pub(crate) const STAND_OFF: f64 = 0.0005;
 /// The frames an image is kept after it was last drawn, as a mesh blob's.
 const KEEP_FRAMES: u64 = 900;
+/// The longest side of the level a picture's average colour is taken from, pixels.
+pub const AVERAGED: u32 = 64;
 
 /// Where the renderer gets a face's image from. Asked every frame for every face in the scene, on the render thread, so
 /// it never blocks; it may give another image later (a file's progress, then its picture).
 pub trait FaceSource: Send + Sync {
     fn face(&self, face: &Face) -> Option<Arc<FaceImage>>;
+
+    /// The average colour of what a face far away shows, linear: `None` if it shows nothing yet or is mostly see-through.
+    /// Unlike [`FaceSource::face`] it says nothing of the image being needed. Asked now and then for every far face.
+    fn average(&self, face: &Face) -> Option<[f32; 3]> {
+        self.face(face)?.average()
+    }
 }
 
 /// An image with all its smaller levels: sRGB with straight alpha, rows from the top.
@@ -68,20 +76,38 @@ impl FaceImage {
         &self.levels[0]
     }
 
+    /// Its average colour, linear, if it isn't mostly see-through. From a level of at most [`AVERAGED`] a side: each
+    /// smaller one lacks the last column and row of the one before if that has an odd number.
+    pub fn average(&self) -> Option<[f32; 3]> {
+        let k = (0..self.levels.len()).find(|&k| self.level_size(k).iter().all(|s| *s <= AVERAGED))?;
+        let px = &self.levels[k];
+        let (mut sum, mut alpha) = ([0f32; 3], 0f32);
+        for p in px.as_chunks::<4>().0 {
+            let a = f32::from(p[3]);
+            sum.iter_mut().zip(p).for_each(|(s, &v)| *s += linear(v) * a);
+            alpha += a;
+        }
+        (alpha >= 128.0 * (px.len() / 4) as f32).then(|| sum.map(|s| s / alpha))
+    }
+
     fn level_size(&self, level: usize) -> [u32; 2] {
         [(self.width >> level).max(1), (self.height >> level).max(1)]
     }
 }
 
-/// `px` at half its size, averaged in linear light and weighted by alpha, so a transparent pixel's colour never bleeds.
-fn halved([w, h]: [u32; 2], px: &[u8]) -> ([u32; 2], Vec<u8>) {
+/// An sRGB byte's light, by a table.
+fn linear(v: u8) -> f32 {
     static LINEAR: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
-    let linear = LINEAR.get_or_init(|| {
+    LINEAR.get_or_init(|| {
         std::array::from_fn(|i| {
             let s = i as f32 / 255.0;
             if s <= 0.040_45 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
         })
-    });
+    })[usize::from(v)]
+}
+
+/// `px` at half its size, averaged in linear light and weighted by alpha, so a transparent pixel's colour never bleeds.
+fn halved([w, h]: [u32; 2], px: &[u8]) -> ([u32; 2], Vec<u8>) {
     let size = [(w / 2).max(1), (h / 2).max(1)];
     let mut out = Vec::with_capacity(size[0] as usize * size[1] as usize * 4);
     for y in 0..size[1] {
@@ -94,7 +120,7 @@ fn halved([w, h]: [u32; 2], px: &[u8]) -> ([u32; 2], Vec<u8>) {
                     let i = (r as usize * w as usize + c as usize) * 4;
                     let a = f32::from(px[i + 3]);
                     for (s, &v) in sum.iter_mut().zip(&px[i..i + 3]) {
-                        *s += linear[usize::from(v)] * a;
+                        *s += linear(v) * a;
                     }
                     alpha += a;
                 }
@@ -509,6 +535,22 @@ mod tests {
         assert!((187..=189).contains(&p[0]) && p[3] == 255, "{p:?}");
         let (_, p) = halved([2, 1], &[255, 0, 0, 255, 0, 255, 0, 0]);
         assert_eq!(p, [255, 0, 0, 128]);
+    }
+
+    /// Of all of the picture, whatever its size, and by how much of each pixel there is.
+    #[test]
+    fn an_average_is_of_the_whole_picture() {
+        for [w, h] in [[256, 64], [300, 100], [480, 270], [511, 511], [1920, 1080], [2, 1], [1000, 1]] {
+            let half = |k: u32| if k % w < w / 2 { [255, 0, 0, 255] } else { [0, 0, 255, 255] };
+            let i = FaceImage::new(w, h, (0..w * h).flat_map(half).collect(), 2048).unwrap();
+            let c = i.average().unwrap();
+            assert!((c[0] - 0.5).abs() < 0.03 && c[1] == 0.0 && (c[2] - 0.5).abs() < 0.03, "{w} x {h}: {c:?}");
+        }
+        let glass = |clear: usize| {
+            let px = |k: usize| if k < clear { [255, 0, 0, 0] } else { [0, 255, 0, 255] };
+            FaceImage::new(8, 8, (0..64).flat_map(px).collect(), 2048).unwrap().average()
+        };
+        assert_eq!((glass(30), glass(34)), (Some([0.0, 1.0, 0.0]), None));
     }
 
     #[test]

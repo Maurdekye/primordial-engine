@@ -173,6 +173,12 @@ pub const REDIAL_GAP: Duration = Duration::from_secs(5);
 pub const CLOSE_ECHO: Duration = Duration::from_secs(1);
 /// And at the latest this long after it, if no close came (a dial that never got through).
 pub const REDIAL_EVERY: Duration = Duration::from_secs(15);
+/// How long B goes on dialling an opener that never answers, before the join ends: as long as pe-net lets one silent
+/// connection live. pe-net itself says nothing of it, since a dial's end is quiet while the next one ([`REDIAL_EVERY`])
+/// is under way: a session that ended between its card's answer and B's dial held the join for its whole timeout.
+pub const NO_ANSWER: Duration = pe_net::core::T_IDLE_M1;
+/// What the join says then.
+pub const ENDED_MEANWHILE: &str = "an answer: that session may have ended";
 
 /// When B dials again (`REDIAL_GAP`, `REDIAL_EVERY`): `since` its last dial, and whether a close for want of a decision
 /// came since then.
@@ -1140,18 +1146,21 @@ impl Endpoint {
     /// that hasn't been told of B yet holds that dial for [`HOLD`] and then refuses it, "not admitted", which B's mesh
     /// dials past. A join thread that reads the welcome later than that (a loaded machine) finds that refusal behind
     /// it, and must still take the welcome.
-    /// While it waits, B dials `invite` again when [`redial_due`] says so (R). `cancel` ends it too, within one 2 ms
-    /// slice.
+    /// While it waits, B dials `invite` again when [`redial_due`] says so (R). `no_answer`: how long nothing at all may
+    /// come from the opener, not even a close for want of a decision; `None`: until `deadline`. `cancel` ends it too,
+    /// within one 2 ms slice.
     fn await_welcome(
         &mut self,
         invite: &Invite,
         opener: MemberKey,
         deadline: Instant,
+        no_answer: Option<Duration>,
         cancel: &AtomicBool,
     ) -> Result<(Welcome, bool), NetError> {
         let mut clock_ready = false;
         // `join_at_cut` follows the first dial.
         let mut dialled = Instant::now();
+        let mut heard = dialled;
         let mut redialled: Option<Instant> = None;
         let mut closed = false;
         #[cfg(test)]
@@ -1176,6 +1185,7 @@ impl Endpoint {
                         match welcome_refusal(refusal, by_me) {
                             Some(e) => return Err(e),
                             None => {
+                                heard = Instant::now();
                                 log_lifecycle(&l);
                                 closed |= redialled.is_none_or(|t| t.elapsed() >= CLOSE_ECHO);
                             }
@@ -1186,6 +1196,10 @@ impl Endpoint {
             }
             if let Some(w) = got {
                 return Ok((w, clock_ready));
+            }
+            // After what came was read: a thread that was held up for so long finds the answer behind it.
+            if no_answer.is_some_and(|d| heard.elapsed() >= d) {
+                return Err(NetError::Timeout(ENDED_MEANWHILE));
             }
             if redial_due(dialled.elapsed(), closed) {
                 crate::out!("net: dialling {} again: still waiting to be let in", short(&opener));
@@ -1199,8 +1213,8 @@ impl Endpoint {
     }
 
     /// B, after dialling `invite` (a pinned one), joining a running session (app.md 4, "Joining from a cut"):
-    /// - wait up to `timeout` for the welcome, check it ([`check_join_welcome`]), and wait for the clock to converge on
-    ///   the welcome's members;
+    /// - wait up to `timeout` for the welcome, at most [`NO_ANSWER`] of it with nothing from the opener, check it
+    ///   ([`check_join_welcome`]), and wait for the clock to converge on the welcome's members;
     /// - take the world's scripts from the inviter, and build every one (`prebuild`), with no limit while they build;
     ///   one that doesn't build here ends the join, saying which to both sides;
     /// - tell the inviter it is ready (`JoinReady`), and wait up to `t_join` for its `JoinAdmitted`, building a later
@@ -1237,7 +1251,7 @@ impl Endpoint {
     ) -> Result<CutJoin, NetError> {
         let opener = MemberKey(invite.key);
         let deadline = Instant::now() + timeout;
-        let (welcome, mut clock) = match self.await_welcome(invite, opener, deadline, cancel) {
+        let (welcome, mut clock) = match self.await_welcome(invite, opener, deadline, Some(NO_ANSWER), cancel) {
             Ok(w) => w,
             Err(e) => return self.fail(e),
         };
@@ -1432,7 +1446,7 @@ impl Endpoint {
     ) -> Result<Session, NetError> {
         let opener = MemberKey(invite.key);
         let deadline = Instant::now() + timeout;
-        let (welcome, mut clock_ready) = self.await_welcome(invite, opener, deadline, &AtomicBool::new(false))?;
+        let (welcome, mut clock_ready) = self.await_welcome(invite, opener, deadline, None, &AtomicBool::new(false))?;
         let genesis = match check_welcome(&welcome, self.me, opener, rate_pin) {
             Ok(g) => g,
             Err(e) => return self.fail(e),
@@ -3141,6 +3155,25 @@ mod tests {
         assert!(why.contains("self-test"), "names the self-test: {why}");
         assert!(took < Duration::from_secs(5), "at once, not at the {timeout:?} timeout: {took:?}");
         drop(opened);
+    }
+
+    /// The session ends between the answer that names it and this machine's dial: the join ends once nothing came from
+    /// it for [`NO_ANSWER`]. Red before: B dials every 15 s, and a dial's end after its 30 s of silence is quiet while
+    /// the next one is under way, so the join waited out its whole timeout, 5 minutes in the game.
+    #[test]
+    fn a_join_to_a_session_that_just_ended_ends_when_nothing_answers() {
+        use crate::join::T_JOIN;
+        let host = crate::clock::shared();
+        let a = Endpoint::bind([23; 32], loopback(), Vec::new(), true, host.clone(), None).unwrap();
+        let mut b = Endpoint::bind([24; 32], loopback(), Vec::new(), false, host.clone(), None).unwrap();
+        let invite = a.invite(Duration::from_secs(600), None).unwrap();
+        let _ = a.stop();
+        b.dial(&invite).unwrap();
+        let (timeout, t0) = (NO_ANSWER * 3, Instant::now());
+        let r = b.join_at_cut(&invite, RATE, timeout, T_JOIN);
+        let took = t0.elapsed();
+        assert!(matches!(r, Err(NetError::Timeout(ENDED_MEANWHILE))), "after {took:?}: {:?}", r.map(|_| "joined"));
+        assert!(took < NO_ANSWER * 2, "not at the join's own timeout: {took:?}");
     }
 
     fn params() -> OpenParams {

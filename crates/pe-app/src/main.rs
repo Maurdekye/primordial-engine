@@ -856,11 +856,17 @@ fn main() {
         }
     }
     // The replay costs (pe_replica::costs; the 11-27 test's profiling), armed before any replica is made, as the fault
-    // is: on unless `PE_REPLAY_COSTS=0`. The end line's `replay_costs` shows them. They change no state.
-    if std::env::var("PE_REPLAY_COSTS").is_ok_and(|v| v.trim() == "0") {
-        pe_app::out!("replay costs: off (PE_REPLAY_COSTS=0)");
-    } else {
-        pe_app::world::arm_cost_probe();
+    // is: the times alone by default, everything with `PE_REPLAY_COSTS=all`, nothing with `0`. The end line's
+    // `replay_costs` shows them. They change no state.
+    let setting = std::env::var("PE_REPLAY_COSTS").ok();
+    match pe_app::world::cost_probe_for(setting.as_deref()) {
+        None => pe_app::out!("replay costs: off (PE_REPLAY_COSTS=0)"),
+        Some(probe) => {
+            if probe.lock().is_ok_and(|p| !p.times_only) {
+                pe_app::out!("replay costs: what the physics read too (PE_REPLAY_COSTS=all)");
+            }
+            pe_app::world::arm_cost_probe(probe);
+        }
     }
     // `PE_PHYSICS_WORKERS=<n>`: physics worker threads for every replica (pe_app::genesis::set_physics_workers; the
     // re-solve ladder's E2 trial), set before any replica is made. 1 by default; it changes no result.
@@ -886,6 +892,13 @@ fn main() {
             pe_app::out!("the view: checked against one built anew at every frame (PE_KEPT_VIEW=check)");
         }
         _ => {}
+    }
+    let (sig_thread, sig_check) = pe_app::world::sig_switches();
+    if !sig_thread {
+        pe_app::out!("signed roots: taken in the step (PE_SIG_THREAD=0)");
+    }
+    if sig_check {
+        pe_app::out!("signed roots: each compared with the step's own (PE_SIG_CHECK=1)");
     }
     // A deliberate slowdown on this machine only (K4's R3'), armed before any replica is made, as the fault is. It changes
     // no state, so `--check-replay` may run with it (the replay waits too).

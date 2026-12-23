@@ -33,6 +33,7 @@ use crate::lights::{FEW_LIGHTS, FrameLights, GpuLight, MAX_LIGHTS, ViewLights};
 use crate::own_looks::{OwnLook, OwnLooks};
 use crate::placements::{Drawn, Placements};
 use crate::pose::{WorldPose, offset_vec};
+use crate::simpler::Triangle;
 
 pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const SHADOW_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -373,6 +374,8 @@ pub struct RenderSettings {
     /// The most lights an average pixel of a view is shaded with besides the key light (light_limit.rs). Lights that
     /// overlap past it fade out, the weakest first; a slow machine can lower it.
     pub max_light_load: u32,
+    /// Draw what is far away from simpler models (render.md 6, "Far things"); false draws all of it in full, to compare.
+    pub simplify: bool,
 }
 
 impl Default for RenderSettings {
@@ -384,6 +387,7 @@ impl Default for RenderSettings {
             multiview: true,
             max_lights: MAX_LIGHTS as u32,
             max_light_load: 16,
+            simplify: true,
         }
     }
 }
@@ -402,6 +406,10 @@ pub struct FrameStats {
     pub kept_wrong: u32,
     /// It found some a second time, so every picture lists all of them anew.
     pub kept_off: bool,
+    /// The triangles of the kept world's items, in each view.
+    pub kept_triangles: u64,
+    /// The far cells drawn as one simplified model each.
+    pub stand_ins: u32,
     /// Skinned avatars drawn (render.md 8.5): one instanced draw for all of them.
     pub avatars: u32,
     pub draws: u32,
@@ -631,18 +639,59 @@ impl MeshUse {
 }
 
 struct Mesh {
-    vb: wgpu::Buffer,
-    ib: wgpu::Buffer,
-    n: u32,
+    full: Triangles,
+    /// Versions with fewer triangles, for when it is far away, the finest first. Each with how far it is from the full
+    /// one at most, as a part of `reach`.
+    simpler: Vec<(f32, Triangles)>,
     /// How far its vertices reach from its middle, along each axis and at all.
     extent: Vec3,
     reach: f32,
+}
+
+/// A mesh's triangles and simpler versions of them, each with how far it is from the first, as a part of its radius.
+type Models = Vec<(f32, Arc<[Triangle]>)>;
+
+/// What was made on the simplifying thread.
+enum Simplified {
+    Mesh(MeshKey, Vec<(f32, crate::mesh::FlatMesh)>, Models),
+    Cell(crate::instances::CellId, crate::far::StandIn),
+}
+
+struct Triangles {
+    vb: wgpu::Buffer,
+    ib: wgpu::Buffer,
+    n: u32,
+}
+
+impl Triangles {
+    /// Draw these instances with the pipeline that is set.
+    fn draw(&self, rp: &mut wgpu::RenderPass<'_>, instances: std::ops::Range<u32>) {
+        rp.set_vertex_buffer(0, self.vb.slice(..));
+        rp.set_index_buffer(self.ib.slice(..), wgpu::IndexFormat::Uint32);
+        rp.draw_indexed(0..self.n, 0, instances);
+    }
+}
+
+/// How far a simpler model's surface may lie from the real one's, in pixels.
+const UNSEEN_PX: f64 = 0.5;
+
+impl Mesh {
+    /// The simplest version that still looks the same when it covers this many pixels from its middle: 0 is the full
+    /// one.
+    fn version(&self, px: f64) -> u8 {
+        self.simpler.iter().take_while(|(off, _)| f64::from(*off) * px <= UNSEEN_PX).count() as u8
+    }
+
+    fn triangles(&self, version: u8) -> &Triangles {
+        usize::from(version).checked_sub(1).map_or(&self.full, |k| &self.simpler[k].1)
+    }
 }
 
 struct Pipelines {
     /// Its key in `Renderer::pipelines`: the skinned pipeline for the same target has it too.
     key: (u32, u32, bool),
     main: wgpu::RenderPipeline,
+    far: wgpu::RenderPipeline,
     ghost: wgpu::RenderPipeline,
     outline: wgpu::RenderPipeline,
     face: wgpu::RenderPipeline,
@@ -728,6 +777,11 @@ pub struct Renderer {
     mesh_source: Option<Arc<dyn crate::mesh::MeshSource>>,
     /// Mesh blobs that can't be read, and why: drawn as stand-ins, never read again.
     bad_meshes: BTreeMap<pe_seams::BlobRef, crate::mesh::MeshError>,
+    /// Makes the simpler versions of mesh blobs, and the stand-ins of far cells.
+    simplifying: crate::simpler::Background<Simplified>,
+    /// The meshes' triangles for those stand-ins, as [`Mesh::simpler`]: the full ones first, then simpler ones.
+    models: BTreeMap<MeshKey, Models>,
+    started: std::time::Instant,
     /// The frame each mesh blob's upload was last drawn in, by frame count.
     mesh_used: MeshUse,
     frames: u64,
@@ -935,13 +989,13 @@ impl Renderer {
         let globals_slots = 4;
         let globals = Self::globals_buffer(device, globals_slots);
         let mut meshes = BTreeMap::new();
-        meshes.insert(MeshKey::Sphere, upload(device, sphere_mesh(32, 16)));
+        meshes.insert(MeshKey::Sphere, round_mesh(device, 0.0));
         meshes.insert(MeshKey::Box, upload(device, box_mesh()));
         meshes.insert(MeshKey::Square, upload(device, square_mesh()));
         // A tracked hand's bones (hands.rs): every whole-number aspect up to MAX_BONE_ASPECT, made now so the first
         // tracked frame uploads nothing.
         for k in 1..=crate::hands::MAX_BONE_ASPECT {
-            meshes.insert(MeshKey::Capsule(k * 64), upload(device, capsule_mesh(k as f32, 32, 8)));
+            meshes.insert(MeshKey::Capsule(k * 64), round_mesh(device, k as f32));
         }
         Renderer {
             ctx,
@@ -956,6 +1010,9 @@ impl Renderer {
             meshes,
             mesh_source: None,
             bad_meshes: BTreeMap::new(),
+            simplifying: Default::default(),
+            models: BTreeMap::new(),
+            started: std::time::Instant::now(),
             mesh_used: MeshUse::default(),
             frames: 0,
             globals,
@@ -1019,7 +1076,7 @@ impl Renderer {
             }
             let module = if multiview { self.module_mv.as_ref().expect("made above") } else { &self.module };
             let mask = multiview.then(|| std::num::NonZeroU32::new(0b11).expect("non-zero"));
-            let make_with = |layout, label, vs, fs, cull, depth_write, blend: Option<wgpu::BlendState>| {
+            let make_from = |buffers, layout, label, vs, fs, cull, depth_write, blend: Option<wgpu::BlendState>| {
                 device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                     label: Some(label),
                     layout: Some(layout),
@@ -1027,7 +1084,7 @@ impl Renderer {
                         module,
                         entry_point: Some(vs),
                         compilation_options: Default::default(),
-                        buffers: &vertex_layouts(),
+                        buffers,
                     },
                     primitive: wgpu::PrimitiveState { cull_mode: cull, ..Default::default() },
                     depth_stencil: Some(wgpu::DepthStencilState {
@@ -1048,6 +1105,10 @@ impl Renderer {
                     multiview_mask: mask,
                     cache: None,
                 })
+            };
+            let layouts = vertex_layouts();
+            let make_with = |layout, label, vs, fs, cull, depth_write, blend| {
+                make_from(&layouts, layout, label, vs, fs, cull, depth_write, blend)
             };
             let make =
                 |label, vs, fs, cull, write, blend| make_with(&self.main_layout, label, vs, fs, cull, write, blend);
@@ -1090,6 +1151,16 @@ impl Renderer {
                 // Never culled: the shader knows a face's back by where the eye is.
                 face: make_with(&self.faces.layout, "face", "vs_face", "fs_face", None, true, None),
                 main: make("scene", "vs_main", "fs_main", Some(wgpu::Face::Back), true, None),
+                far: make_from(
+                    &crate::far::LAYOUTS,
+                    &self.main_layout,
+                    "stand-ins",
+                    "vs_far",
+                    "fs_main",
+                    Some(wgpu::Face::Back),
+                    true,
+                    None,
+                ),
                 ghost: make(
                     "ghost",
                     "vs_main",
@@ -1118,6 +1189,21 @@ impl Renderer {
         self.bad_meshes.iter()
     }
 
+    /// Turn [`RenderSettings::simplify`] on or off from the next picture on.
+    pub fn set_simplify(&mut self, on: bool) {
+        self.settings.simplify = on;
+    }
+
+    /// How many simpler models are still being made for far things.
+    pub fn simplifying(&self) -> usize {
+        self.simplifying.open()
+    }
+
+    /// Whether everything far away is drawn as it will be if nothing changes: for tests and timing.
+    pub fn at_rest(&self) -> bool {
+        self.simplifying.open() == 0 && (!self.settings.simplify || self.resting.at_rest())
+    }
+
     /// Read mesh blobs from `source` (mesh.rs): the app's blob store. Without one, meshes draw as their stand-ins.
     pub fn set_mesh_source(&mut self, source: Arc<dyn crate::mesh::MeshSource>) {
         self.mesh_source = Some(source);
@@ -1144,7 +1230,7 @@ impl Renderer {
                 let q = ((half_height / r) * 64.0).round().clamp(0.0, 64.0 * 64.0) as u32;
                 let key = MeshKey::Capsule(q);
                 if !self.meshes.contains_key(&key) {
-                    let m = upload(&self.ctx.device, capsule_mesh(q as f32 / 64.0, 32, 8));
+                    let m = round_mesh(&self.ctx.device, q as f32 / 64.0);
                     self.meshes.insert(key, m);
                 }
                 (key, times(size, [r; 3]))
@@ -1176,6 +1262,19 @@ impl Renderer {
         match crate::mesh::read_mesh(&bytes) {
             Ok(m) => {
                 self.meshes.insert(key, upload(&self.ctx.device, flat_vertices(&m, mirrored)));
+                self.simplifying.ask(move || {
+                    let versions = crate::simpler::versions(&m);
+                    let model = |m: &crate::mesh::FlatMesh| {
+                        let mut t = crate::simpler::flat_triangles(m);
+                        t.iter_mut().filter(|_| mirrored).for_each(|t| t.at.swap(1, 2));
+                        t.into()
+                    };
+                    // No stand-in is finer than the first version, if that has the finest grid: then the full model goes.
+                    let full = versions.first().is_none_or(|(off, _)| *off > crate::simpler::FINEST);
+                    let mut models: Models = full.then(|| (0.0, model(&m))).into_iter().collect();
+                    models.extend(versions.iter().map(|(off, m)| (*off, model(m))));
+                    Simplified::Mesh(key, versions, models)
+                });
                 true
             }
             Err(e) => {
@@ -1185,10 +1284,39 @@ impl Renderer {
         }
     }
 
+    /// Upload what was made since on the simplifying thread.
+    fn take_simplified(&mut self) {
+        while let Some(done) = self.simplifying.done() {
+            match done {
+                Simplified::Mesh(key, versions, models) => {
+                    let (MeshKey::Blob(_, mirrored), Some(mesh)) = (key, self.meshes.get_mut(&key)) else { continue };
+                    // Freed and uploaded again, it is made twice, and this is the same again.
+                    mesh.simpler = versions
+                        .into_iter()
+                        .map(|(off, m)| (off, triangles(&self.ctx.device, flat_vertices(&m, mirrored))))
+                        .collect();
+                    self.models.insert(key, models);
+                }
+                Simplified::Cell(cell, model) => {
+                    use wgpu::util::DeviceExt;
+                    let corners = (!model.corners.is_empty()).then(|| {
+                        self.ctx.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                            label: Some("stand-in"),
+                            contents: bytemuck::cast_slice(&model.corners),
+                            usage: wgpu::BufferUsages::VERTEX,
+                        })
+                    });
+                    self.resting.made(cell, model, corners);
+                }
+            }
+        }
+    }
+
     /// Free mesh blob uploads not drawn for [`MESH_KEEP_FRAMES`] frames, a few looked at in each.
     fn forget_unused_meshes(&mut self) {
         for k in self.mesh_used.unused(self.frames, |k| self.resting.draws(k)) {
             self.meshes.remove(&k);
+            self.models.remove(&k);
         }
     }
 
@@ -1197,18 +1325,21 @@ impl Renderer {
         let m = &self.meshes[&mesh];
         let s = Vec3::from(size).abs().as_dvec3();
         // The box round it or the sphere, whichever is smaller.
-        let reach = (m.extent.as_dvec3() * s).length().min(f64::from(m.reach) * s.max_element());
+        let width = f64::from(m.reach) * s.max_element();
+        let reach = (m.extent.as_dvec3() * s).length().min(width);
         let missing = match (it.shape, mesh) {
             (Shape::Mesh(blob), MeshKey::Box) if !self.bad_meshes.contains_key(&blob) => Some(blob),
             _ => None,
         };
-        Fitted { mesh, size, reach, missing }
+        Fitted { mesh, size, reach, width, missing }
     }
 
     /// Bring the kept world on the card up to `kept`, and its stand-ins up to the mesh files that have come. Returns how
     /// many objects the rolling check found wrong, and whether nothing is kept any more because of it.
     fn follow(&mut self, kept: &IdMap<KeptObject>) -> (u32, bool) {
+        self.take_simplified();
         let mut resting = std::mem::take(&mut self.resting);
+        resting.rest(self.started.elapsed(), self);
         resting.follow(kept, &mut |it| self.fitted(it));
         let source = self.mesh_source.clone();
         let has = |blob: &pe_seams::BlobRef| source.as_ref().is_some_and(|s| s.mesh(blob).is_some());
@@ -1317,7 +1448,8 @@ impl Renderer {
             (stats.kept_wrong, stats.kept_off) = self.follow(&scene.kept);
         }
         let cameras: Vec<Camera> = views.iter().map(|v| v.camera).collect();
-        let p = self.prepare(scene, first.camera.pose.pos, &cameras, &mut stats);
+        let sizes: Vec<[u32; 2]> = views.iter().map(|v| v.size).collect();
+        let p = self.prepare(scene, first.camera.pose.pos, (&cameras, &sizes), &mut stats);
         stats.harvest_ms = harvested.as_secs_f64() * 1e3;
         stats.prepare_ms = (t0.elapsed() - harvested).as_secs_f64() * 1e3;
 
@@ -1389,7 +1521,7 @@ impl Renderer {
         let extent = [target.extent[0].clamp(1, size[0]), target.extent[1].clamp(1, size[1])];
         let multiview = self.multiview_available(samples);
         (stats.kept_wrong, stats.kept_off) = self.follow(&scene.kept);
-        let p = self.prepare(scene, eyes[0].pose.pos, &eyes, &mut stats);
+        let p = self.prepare(scene, eyes[0].pose.pos, (&eyes, &[extent; 2]), &mut stats);
         stats.harvest_ms = harvested.as_secs_f64() * 1e3;
         stats.prepare_ms = (t0.elapsed() - harvested).as_secs_f64() * 1e3;
 
@@ -1490,7 +1622,13 @@ impl Renderer {
     }
 
     /// Instances, lights and the key light's shadow box for one frame, with the instances uploaded.
-    fn prepare(&mut self, scene: &Scene, anchor: Pos, cameras: &[Camera], stats: &mut FrameStats) -> Prepared {
+    fn prepare(
+        &mut self,
+        scene: &Scene,
+        anchor: Pos,
+        (cameras, sizes): (&[Camera], &[[u32; 2]]),
+        stats: &mut FrameStats,
+    ) -> Prepared {
         // The first directional light is the key; each view picks from the rest (lights.rs).
         let env = scene.environment;
         // A scene that keeps nothing (a capture's) is drawn without what the last one kept.
@@ -1522,10 +1660,25 @@ impl Renderer {
             let across = along.cross(if key_dir.y.abs() > 0.99 { DVec3::X } else { DVec3::Y }).normalize();
             let half = [e, e, 2.0 * e].map(f64::from);
             let shadow = ShadowBox { anchor, axes: [across, across.cross(along), along], half };
-            self.resting.pick(&volumes, anchor, shadows.then_some(&shadow))
+            // Of the sharpest view: a thing 1 m wide covers this many pixels at 1 m.
+            let sharp = cameras.iter().zip(sizes).map(|(c, s)| c.sharpness(*s)).fold(0.0, f64::max);
+            let simplify = self.settings.simplify;
+            let version = |mesh: &MeshKey, width: f64| {
+                if simplify { self.meshes[mesh].version(width * sharp) } else { 0 }
+            };
+            self.resting.pick(&volumes, anchor, shadows.then_some(&shadow), &version, simplify.then_some(sharp))
         } else {
             Picked::default()
         };
+
+        // A few parts of the next stand-in in each picture.
+        if keeps && self.settings.simplify {
+            let mut resting = std::mem::take(&mut self.resting);
+            if let Some(cell) = resting.next_stand_in(&picked.wanted, self) {
+                self.simplifying.ask(move || Simplified::Cell(cell.cell, cell.make()));
+            }
+            self.resting = resting;
+        }
 
         // Instances, grouped by mesh: opaque, then ghosts, then outlines.
         let mut opaque: BTreeMap<MeshKey, Vec<Instance>> = BTreeMap::new();
@@ -1577,6 +1730,11 @@ impl Renderer {
             })
             .collect();
         stats.kept = picked.view.iter().map(|d| d.list.len() as u32).sum();
+        let triangles = |d: &Draw| u64::from(self.meshes[&d.mesh].triangles(d.version).n / 3) * d.list.len() as u64;
+        stats.kept_triangles = picked.view.iter().map(triangles).sum();
+        let corners = |(i, _): &(usize, [f32; 4])| self.resting.stand_in(*i).map_or(0, |(_, n)| u64::from(n));
+        stats.kept_triangles += picked.far.iter().map(corners).sum::<u64>() / 3;
+        stats.stand_ins = picked.far.len() as u32;
         stats.regions = picked.offsets.len() as u32 - 1;
         stats.instances = all.len() as u32 + stats.kept;
         stats.kept_written = self.instances.write(&self.ctx, &all, &mut picked, &mut self.resting);
@@ -1585,6 +1743,7 @@ impl Renderer {
             overlays,
             ranges,
             kept: picked.view,
+            far: picked.far.iter().map(|(i, _)| *i).collect(),
             kept_shadow: picked.shadow,
             faces,
             anchor,
@@ -1712,10 +1871,7 @@ impl Renderer {
         rp.set_vertex_buffer(1, self.instances.list());
         for (pass, k, r) in &p.ranges {
             if *pass == 0 || *pass == 3 {
-                let m = &self.meshes[k];
-                rp.set_vertex_buffer(0, m.vb.slice(..));
-                rp.set_index_buffer(m.ib.slice(..), wgpu::IndexFormat::Uint32);
-                rp.draw_indexed(0..m.n, 0, r.clone());
+                self.meshes[k].full.draw(&mut rp, r.clone());
                 draws += 1;
             }
         }
@@ -1723,16 +1879,32 @@ impl Renderer {
         draws + self.skin.draw_shadow(&mut rp)
     }
 
+    /// Draw the far cells' stand-ins. The list and the scene's pipeline are to be set again afterwards.
+    fn far_draw(&self, rp: &mut wgpu::RenderPass<'_>, p: &Prepared, pl: &Pipelines) -> u32 {
+        let mut draws = 0;
+        for (k, i) in p.far.iter().enumerate() {
+            let Some((corners, n)) = self.resting.stand_in(*i) else { continue };
+            if draws == 0 {
+                rp.set_pipeline(&pl.far);
+                rp.set_vertex_buffer(1, self.instances.places());
+            }
+            rp.set_vertex_buffer(0, corners.slice(..));
+            rp.draw(0..n, k as u32..k as u32 + 1);
+            draws += 1;
+        }
+        if draws > 0 {
+            rp.set_vertex_buffer(1, self.instances.list());
+        }
+        draws
+    }
+
     /// Draw these of the kept world with the pipeline that is set, for the view in `slot`. Bind group 0 has the loose
     /// records again afterwards.
     fn kept_draw(&self, rp: &mut wgpu::RenderPass<'_>, draws: &[Draw], slot: u64) -> u32 {
         let slot = [(slot * SLOT) as u32];
         for d in draws {
-            let m = &self.meshes[&d.mesh];
             rp.set_bind_group(0, self.instances.page(d.page), &slot);
-            rp.set_vertex_buffer(0, m.vb.slice(..));
-            rp.set_index_buffer(m.ib.slice(..), wgpu::IndexFormat::Uint32);
-            rp.draw_indexed(0..m.n, 0, d.list.clone());
+            self.meshes[&d.mesh].triangles(d.version).draw(rp, d.list.clone());
         }
         if !draws.is_empty() {
             rp.set_bind_group(0, self.instances.loose(), &slot);
@@ -1789,6 +1961,7 @@ impl Renderer {
         rp.set_vertex_buffer(1, self.instances.list());
         rp.set_pipeline(&pl.main);
         draws += self.kept_draw(&mut rp, &p.kept, slot);
+        draws += self.far_draw(&mut rp, p, pl);
         let (mut overlay_drawn, mut faces_drawn) = (false, false);
         for (pass, k, r) in &p.ranges {
             // Opaque, so before anything blended.
@@ -1805,10 +1978,7 @@ impl Renderer {
                 1 => &pl.ghost,
                 _ => &pl.outline,
             });
-            let m = &self.meshes[k];
-            rp.set_vertex_buffer(0, m.vb.slice(..));
-            rp.set_index_buffer(m.ib.slice(..), wgpu::IndexFormat::Uint32);
-            rp.draw_indexed(0..m.n, 0, r.clone());
+            self.meshes[k].full.draw(&mut rp, r.clone());
             draws += 1;
         }
         if !faces_drawn {
@@ -1825,7 +1995,7 @@ impl Renderer {
         let mut draws = 0;
         for f in p.faces.iter().filter(|f| f.front == front) {
             if draws == 0 {
-                let m = &self.meshes[&MeshKey::Square];
+                let m = &self.meshes[&MeshKey::Square].full;
                 rp.set_pipeline(&pl.face);
                 rp.set_vertex_buffer(0, m.vb.slice(..));
                 rp.set_index_buffer(m.ib.slice(..), wgpu::IndexFormat::Uint32);
@@ -2093,6 +2263,8 @@ struct Prepared {
     ranges: Vec<(u8, MeshKey, std::ops::Range<u32>)>,
     /// What is drawn of the kept world, all of it opaque, and what of it casts the key light's shadow.
     kept: Vec<Draw>,
+    /// The cells drawn as their stand-ins, in the order of their places.
+    far: Vec<usize>,
     kept_shadow: Vec<Draw>,
     faces: Vec<DrawFace>,
     /// The overlays' uniforms and textures uploaded, in their slots 0.. in order: draw that many.
@@ -2272,6 +2444,41 @@ fn anchored_view(anchor: Pos, cam: &Camera) -> (Mat4, Vec3) {
     )
 }
 
+/// An indexed mesh's triangles, each facing the way its corners do on average.
+fn soup((v, i): (Vec<Vertex>, Vec<u32>)) -> Arc<[Triangle]> {
+    let triangle = |i: &[u32; 3]| {
+        let at = |k: usize| v[i[k] as usize];
+        let normal = (0..3).map(|k| Vec3::from(at(k).normal)).sum::<Vec3>().normalize_or(Vec3::Y);
+        Triangle { at: [0, 1, 2].map(|k| at(k).pos.into()), normal, look: [0.0; 8] }
+    };
+    i.as_chunks::<3>().0.iter().map(triangle).collect()
+}
+
+impl crate::instances::Models for Renderer {
+    fn fit(&mut self, it: &DrawItem) -> Fitted {
+        self.fitted(it)
+    }
+
+    fn triangles(&mut self, mesh: &MeshKey, off: f64) -> Option<Arc<[Triangle]>> {
+        let made = |t| vec![(0.0, soup(t))];
+        let versions = match *mesh {
+            // Its simpler versions come with it, from the simplifying thread.
+            MeshKey::Blob(..) => self.models.get(mesh)?,
+            MeshKey::Sphere => self.models.entry(*mesh).or_insert_with(|| made(capsule_mesh(0.0, 8, 2))),
+            MeshKey::Capsule(q) => {
+                self.models.entry(*mesh).or_insert_with(|| made(capsule_mesh(q as f32 / 64.0, 8, 2)))
+            }
+            MeshKey::Box => self.models.entry(*mesh).or_insert_with(|| made(box_mesh())),
+            MeshKey::Square => self.models.entry(*mesh).or_insert_with(|| made(square_mesh())),
+        };
+        versions.iter().rev().find(|(o, _)| f64::from(*o) <= off).or(versions.first()).map(|(_, m)| m.clone())
+    }
+
+    fn average(&self, f: &crate::faces::FaceItem) -> Option<[f32; 3]> {
+        self.faces.source.as_ref()?.average(&f.face)
+    }
+}
+
 fn vertex_layouts() -> [Option<wgpu::VertexBufferLayout<'static>>; 2] {
     const V: [wgpu::VertexAttribute; 2] = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3];
     [
@@ -2299,12 +2506,19 @@ fn srgb_encode(c: f32) -> f32 {
     if c <= 0.003_130_8 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 }
 }
 
-fn upload(device: &wgpu::Device, (v, i): (Vec<Vertex>, Vec<u32>)) -> Mesh {
-    use wgpu::util::DeviceExt;
+fn upload(device: &wgpu::Device, made: (Vec<Vertex>, Vec<u32>)) -> Mesh {
     let at = |v: &Vertex| Vec3::from(v.pos);
     Mesh {
-        extent: v.iter().fold(Vec3::ZERO, |a, v| a.max(at(v).abs())),
-        reach: v.iter().fold(0f32, |a, v| a.max(at(v).length())),
+        extent: made.0.iter().fold(Vec3::ZERO, |a, v| a.max(at(v).abs())),
+        reach: made.0.iter().fold(0f32, |a, v| a.max(at(v).length())),
+        full: triangles(device, made),
+        simpler: Vec::new(),
+    }
+}
+
+fn triangles(device: &wgpu::Device, (v, i): (Vec<Vertex>, Vec<u32>)) -> Triangles {
+    use wgpu::util::DeviceExt;
+    Triangles {
         vb: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("mesh vertices"),
             contents: bytemuck::cast_slice(&v),
@@ -2319,7 +2533,19 @@ fn upload(device: &wgpu::Device, (v, i): (Vec<Vertex>, Vec<u32>)) -> Mesh {
     }
 }
 
+/// A ball or capsule ([`capsule_mesh`]), 32 sides round, and simpler ones of 16 and 8.
+fn round_mesh(device: &wgpu::Device, h: f32) -> Mesh {
+    let mut m = upload(device, capsule_mesh(h, 32, 8));
+    for sides in [16u32, 8] {
+        // The middle of a side lies this far inside the round one.
+        let off = 1.0 - (std::f32::consts::PI / sides as f32).cos();
+        m.simpler.push((off / m.reach, triangles(device, capsule_mesh(h, sides, sides / 4))));
+    }
+    m
+}
+
 /// A unit sphere, counter-clockwise outward.
+#[cfg(test)]
 fn sphere_mesh(seg: u32, rings: u32) -> (Vec<Vertex>, Vec<u32>) {
     capsule_mesh(0.0, seg, rings / 2)
 }
@@ -2378,7 +2604,7 @@ fn square_mesh() -> (Vec<Vertex>, Vec<u32>) {
 }
 
 /// A picture's surface: matt paper, so no highlight hides it.
-const FACE_ROUGHNESS: f32 = 0.9;
+pub(crate) const FACE_ROUGHNESS: f32 = 0.9;
 
 #[cfg(test)]
 mod tests {

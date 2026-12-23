@@ -99,7 +99,8 @@ pub enum SigEvent {
 pub struct SigCounts {
     /// Signature frames passed without a record: the state's heads couldn't be made absolute.
     pub unrecorded: u64,
-    /// Records dropped because no root of their state can be had any more.
+    /// Records dropped because no root of their state can be had any more, or because this machine is too slow to take
+    /// every signature frame's.
     pub dropped: u64,
     /// Set roots refused because the state re-stepped didn't hold the set asked for.
     pub wrong_set: u64,
@@ -107,6 +108,14 @@ pub struct SigCounts {
     /// nor declared void by the source, for 30 s or more. Each counts once (and as a fault); the frames above it stay
     /// unsigned until it fills.
     pub stale_holes: u64,
+    /// Roots taken off the step that were compared with the live state's own (a debug build, or the check's setting).
+    pub checked: u64,
+    /// Those compared with one taken from the kept state instead, where the step has no whole root to compare: that
+    /// checks the thread, not the state it was given.
+    pub checked_kept: u64,
+    /// Of both, those that differed: a fault each. And the first such frame.
+    pub check_failed: u64,
+    pub check_failed_at: Option<Frame>,
 }
 
 /// (S2 v1.38) How often and how far late input moved the local member's own body on this machine after it was shown,

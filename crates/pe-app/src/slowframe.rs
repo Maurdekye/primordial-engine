@@ -301,10 +301,11 @@ mod tests {
             assert_eq!((late.frame(), state(&late)), (early.frame(), state(&early)), "frame {f}");
             assert_ne!(state(&late), state(&never), "frame {f}: the push shows");
         }
-        // The live line's own root at the next signature frame, the only kind it takes by itself.
-        let root = late.live_root(sig);
+        // The step takes no root itself, at a signature frame either: that one's comes from the state kept there.
+        assert_eq!(late.live_root(sig), None, "no root in the step at {sig:?}");
+        let root = late.grid_root(sig);
         assert!(root.is_some(), "a root at {sig:?}");
-        assert_eq!(root, early.live_root(sig), "the root at {sig:?}");
-        assert_ne!(root, never.live_root(sig), "the root at {sig:?} has the push");
+        assert_eq!(root, early.grid_root(sig), "the root at {sig:?}");
+        assert_ne!(root, never.grid_root(sig), "the root at {sig:?} has the push");
     }
 }

@@ -418,6 +418,8 @@ fn a_joiner_asks_for_nothing_of_a_player_its_base_has_out() {
     assert!(below.is_empty(), "told of something below its base: {below:?}");
     let linked = s.nodes[3].linked_seq(&gone);
     assert!(linked <= before as u64, "it linked {linked} of the player who left, {before} had an effect");
+    // Red with the chains of players who aren't kept still asked for: every answer is refused, and it asks again and again.
+    assert!(!s.nodes[3].asks_for_gap(&gone), "it asks for the rest of the player who left");
     let present = s.clock.frame_at(HostTime(s.now)).unwrap();
     let h = s.final_frame(3);
     assert!(h.0 + 60 > present.0, "member 3's h {h:?} at {present:?}, the kick at {at:?}");
