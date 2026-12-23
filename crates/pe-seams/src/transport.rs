@@ -86,6 +86,9 @@ pub struct LinkStats {
     pub repair_out: u64,
     /// Repair-lane bytes given for the peer, by message, that it hasn't acknowledged whole yet.
     pub repair_owed: u64,
+    /// The same of the Action lane, of its large messages alone: the answers with what the peer missed. A live action is
+    /// small and counts in none of it.
+    pub answers_owed: u64,
 }
 
 /// What pe-net reports.

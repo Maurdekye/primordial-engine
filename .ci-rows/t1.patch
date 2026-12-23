@@ -1,0 +1,18 @@
+diff --git a/crates/pe-app/src/image.rs b/crates/pe-app/src/image.rs
+index e634673b2114a745c25a4e04771e12969594fd51..cd1c52baca09b7f3cf5a84454b4a8375a007bfc8 100644
+--- a/crates/pe-app/src/image.rs
++++ b/crates/pe-app/src/image.rs
+@@ -153,6 +153,13 @@ pub fn lacks_held(
+         return None;
+     }
+     let past = source.entries_past(&c.heads, c.frame)?;
++    // DIAGNOSTIC, never lands.
++    if !past.is_empty() {
++        let short = |c: &ChainId| u32::from_be_bytes([c.0.0[0], c.0.0[1], c.0.0[2], c.0.0[3]]);
++        let left: Vec<_> = past.iter().map(|(k, s, f)| format!("{:08x} {s} at {}", short(k), f.0)).collect();
++        let heads: Vec<_> = c.heads.iter().map(|h| format!("{:08x} {}", short(&h.chain), h.seq)).collect();
++        eprintln!("LEFT OUT at {}, memory from {}: {left:?}; its heads {heads:?}", c.frame.0, source.kept_from().0);
++    }
+     Some(past.iter().filter(|(chain, _, _)| !but.contains(chain)).count()).filter(|n| *n > 0)
+ }
+ 

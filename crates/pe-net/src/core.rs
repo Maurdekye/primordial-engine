@@ -74,7 +74,7 @@ const K_WELCOME: u8 = 0x81;
 const K_UP: u8 = 0x82;
 const K_RENDEZVOUS: u8 = 0x83;
 /// The datagram payload before quinn reports one (QUIC's minimum path MTU, transport.md 3.6).
-const MIN_DGRAM: usize = 1162;
+pub(crate) const MIN_DGRAM: usize = 1162;
 
 /// `T_idle` for M1 (transport.md 6.5, 10): 30 s, the longest outage a session survives.
 pub const T_IDLE_M1: Duration = Duration::from_secs(30);
@@ -3350,9 +3350,11 @@ impl Transport for Core {
         let s = c.q.stats();
         let srtt = s.path.rtt.as_nanos() as u64;
         let (queued, oldest) = c.link.queued(self.now);
-        let repair = |b: &&Bytes| b.first() == Some(&(Lane::Repair as u8));
-        let streams = c.in_flight.values().chain(c.unopened.iter().map(|(_, b)| b));
-        let on_streams: u64 = streams.filter(repair).map(|b| b.len() as u64).sum();
+        // Every message on a stream is in one of the two, however much of it quinn has taken.
+        let on_streams = |lane: Lane| -> u64 {
+            let all = c.in_flight.values().chain(c.unopened.iter().map(|(_, b)| b));
+            all.filter(|b| b.first() == Some(&(lane as u8))).map(|b| b.len() as u64).sum()
+        };
         LinkStats {
             state: c.state,
             srtt_ns: srtt,
@@ -3363,7 +3365,8 @@ impl Transport for Core {
             oldest_unacked_ns: oldest.map(|d| d.as_nanos() as u64),
             repair_in: c.repair_in,
             repair_out: c.repair_out,
-            repair_owed: queued[Lane::Repair as usize] + on_streams,
+            repair_owed: queued[Lane::Repair as usize] + on_streams(Lane::Repair),
+            answers_owed: c.link.waiting_for_streams(Lane::Action) + on_streams(Lane::Action),
         }
     }
 
