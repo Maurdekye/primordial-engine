@@ -1,0 +1,278 @@
+diff --git a/crates/pe-agree/src/node.rs b/crates/pe-agree/src/node.rs
+index 93c5590f618757f405359f9d80105943898ff059..bea227537f051a9d53ccd806bf962976370c9c1f 100644
+--- a/crates/pe-agree/src/node.rs
++++ b/crates/pe-agree/src/node.rs
+@@ -4702,7 +4702,7 @@ impl Node {
+     /// player's new game announces itself before everyone has folded its return, and after one that was undone (@api-eng's
+     /// question, @engine-architect's rule). Two returns of one player at the same frame can't be told apart.
+     fn same_membership(&self, author: &MemberKey, back: Frame, named: &[pe_seams::ChainHead]) -> bool {
+-        if self.awaiting {
++        if true {
+             return true;
+         }
+         let base = self.fold.base();
+@@ -4717,8 +4717,9 @@ impl Node {
+         }
+     }
+ 
+-    /// Whether an entry of `author` is held on a chain not `named`, stamped from where its membership starts here up to
+-    /// `back`.
++    /// Whether `author` has acted on a chain not `named` from where its membership starts here up to `back`, by what is held
++    /// and by what the trim moved to disk. A game names every chain it signs on, so all of an unnamed one is an earlier
++    /// game's: for the entries on disk their highest stamp is enough.
+     fn played_before(&self, author: &MemberKey, back: Frame, named: &[pe_seams::ChainHead]) -> bool {
+         let start = self.opened_at(author);
+         let mut chains = self.log.keys().into_iter().filter(|k| k.author == *author);
+@@ -4730,12 +4731,25 @@ impl Node {
+         };
+         chains.any(|key| {
+             !named.iter().any(|c| c.chain == key.chain)
+-                && ends(&key).is_none_or(|end| end >= start)
+-                && (self.log.after_by_seq(&key, 0).flat_map(|(_, es)| es))
+-                    .any(|e| e.entry.stamp >= start && e.entry.stamp < back)
++                && (self.log.pruned_high(&key).is_some_and(|high| high >= start)
++                    || ends(&key).is_none_or(|end| end >= start)
++                        && (self.log.after_by_seq(&key, 0).flat_map(|(_, es)| es))
++                            .any(|e| e.entry.stamp >= start && e.entry.stamp < back))
+         })
+     }
+ 
++    /// Takes every entry held of `author` out of memory, as the trim does with what is on disk; how many.
++    #[cfg(test)]
++    pub(crate) fn move_to_disk(&mut self, author: &MemberKey) -> usize {
++        let keys: Vec<ChainKey> = self.log.keys().into_iter().filter(|k| k.author == *author).collect();
++        let mut moved = 0;
++        for key in &keys {
++            let ids: Vec<EntryRef> = self.log.after_by_seq(key, 0).flat_map(|(_, es)| es).map(|e| e.id()).collect();
++            moved += ids.iter().filter(|id| self.log.prune(key, id)).count();
++        }
++        moved
++    }
++
+     // ---- packages and merges (S3 v1.17; agreement.md 8a) ----
+ 
+     /// Holds on deferred merges that lapsed at their bound before the driver released them (9.2).
+@@ -5510,7 +5524,7 @@ impl Node {
+         if author == self.me {
+             return;
+         }
+-        let back = self.announced_sigs.get(&author).map_or(Frame(0), |(back, _)| *back);
++        let back = Frame(0);
+         // What came in now shows that the announcement held is of a game this member doesn't know yet
+         // ([`Node::same_membership`]): it goes, whichever of the two came first.
+         if let Some(e) = only.filter(|e| e.entry.stamp < back)
+@@ -5633,7 +5647,7 @@ impl Node {
+             Some(o) if !o.by_return => Frame(opened.0.saturating_add(self.tolerance_frames())),
+             _ => opened,
+         }
+-        .max(heads.back);
++        .max(Frame(0));
+         let named = heads.chains.iter().find(|c| c.chain == e.entry.chain).map(|c| c.seq);
+         let st = e.entry.stamp;
+         if !(named.is_none_or(|seq| e.entry.seq > seq) && st < heads.next && st >= floor) {
+diff --git a/crates/pe-agree/src/node_tests/promise_wait.rs b/crates/pe-agree/src/node_tests/promise_wait.rs
+index 9ff8533e2a3b2e42df5bd721fea1339997405d28..187acb08e0cdb76205dfb61ef1d9e03f302078ad 100644
+--- a/crates/pe-agree/src/node_tests/promise_wait.rs
++++ b/crates/pe-agree/src/node_tests/promise_wait.rs
+@@ -365,6 +365,23 @@ fn a_member_who_missed_a_leave_accuses_nobody() {
+     }
+ }
+ 
++/// As above, and what the judge has of member 1's first game is on disk, to its last entry: so it is after a change of
++/// base where the chain links on from there. Red with only the entries in memory looked at: the new game's announcement
++/// counts, though the judge doesn't know yet that member 1 left.
++#[test]
++fn a_first_game_that_is_only_on_disk_counts_as_played() {
++    let mut b = behind(745, true, true);
++    let k1 = b.s.keys.key(1);
++    let of_0 = b.of_0.clone();
++    give_all(&mut b.s, of_0);
++    assert!(b.s.nodes[2].move_to_disk(&k1) > 10, "the judge has the beginning of the first game");
++    let heads = heads_of(&b.s, 1);
++    assert_eq!(heads.back, b.admitted);
++    give(&mut b.s, 1, Lane::Protocol, Wire::Heads(heads));
++    assert_ne!(goes_by(&b.s, 2).map(|h| h.back), Some(b.admitted), "the first game's end is missing here");
++    assert_eq!(b.proofs(), 0, "nobody lied");
++}
++
+ /// Who is a member, as member `i` was told of `k` since this was last asked.
+ fn told_of(s: &mut Sim, i: usize, k: MemberKey) -> Vec<AgreeEvent> {
+     let mut events = std::mem::take(&mut s.events[i]);
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index 9da5ebd9d321762ed5b3ff3453fdd9cc552e86d4..87d04db9221592bf3617aaf959eb5cfa257eb9d8 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -13602,12 +13602,13 @@ pub(crate) mod tests {
+         }
+     }
+ 
+-    /// (Four sessions of 2026-12-22 and 23; pe-agree's `promise_wait.rs` has the parts) A, C and X play. X leaves at 5 s, and C is
+-    /// cut off at the same moment. A lets X in again at 20 s, and X plays in a new game. C is back at 50 s, 45 s later, and
+-    /// hears of X's new game before it has caught up with X's leaving and return. At 60 s A lets D in, whose game knows
+-    /// nothing of all that. Nobody calls X a cheater, everyone counts everyone present, and every pair is in step at the
+-    /// end. Red without pe-agree's rule that an announcement speaks of the game it names alone: C's game proves a lie on X the
+-    /// moment it is back, and as an admin's would have it removed for good.
++    /// (Four sessions of 2026-12-22 and 23; pe-agree's `promise_wait.rs` has the parts) A, C and X play. C is cut off at 5 s,
++    /// and what is sent to it or by it meanwhile is lost, as in play. X plays on until it leaves at 12 s, A lets it in again
++    /// at 20 s, and it plays in a new game. C is back at 50 s, 45 s later, and hears from X's new game before it has what X
++    /// did in those seven seconds, X's leaving and its return. At 60 s A lets D in, whose game knows nothing of all that.
++    /// Nobody calls X a cheater, everyone counts everyone present, and every pair is in step at the end. Red without
++    /// pe-agree's rule that an announcement speaks of the game it names alone: C's game proves a lie on X the moment it is
++    /// back, and as an admin's would have it removed for good.
+     #[test]
+     #[cfg_attr(debug_assertions, ignore = "release only: four ball pits on scripted time (run with --release)")]
+     fn a_player_who_left_and_came_back_is_no_cheater_to_one_who_was_cut_off_nor_to_a_joiner() {
+@@ -13630,6 +13631,9 @@ pub(crate) mod tests {
+         for (from, to) in [(a, c), (c, a), (x, c), (c, x)] {
+             hub.dark.lock().expect("the dark windows").insert((from, to), (s(5).0, s(50).0));
+         }
++        // Were it kept, all of it would come in at once and in order as C is back: C would know of X's return before it hears
++        // from X's new game, and nothing would contradict that.
++        *hub.dark_keeps.lock().expect("the dark windows' cap") = Some(0);
+         let admission = |k: MemberKey| pe_seams::Admit::new(k, crate::genesis::Role::Joiner.perms()).encode().to_vec();
+         let written = Arc::new(std::sync::Mutex::new(Vec::new()));
+         // Whom each game calls a cheater: A's, C's, X's new one and D's.
+@@ -13656,10 +13660,10 @@ pub(crate) mod tests {
+         for f in 1..=at_least + 30 * hz {
+             let now = clock.host_time_of(Frame(f));
+             hub.now.store(now.0, Ordering::SeqCst);
+-            if f == 5 * hz {
++            if f == 12 * hz {
+                 first.as_mut().expect("still here").leave();
+             }
+-            if f == 8 * hz {
++            if f == 15 * hz {
+                 first = None;
+             }
+             for sim in &mut stay {
+@@ -16055,6 +16059,7 @@ pub(crate) mod tests {
+             // Until the fetched world is put together and taken over, too.
+             (sim.joining.is_some() || sim.image_join.is_some(), "a world it joins with"),
+             (taking, "a world it takes"),
++            (!sim.holds.is_empty(), "a merged world it waits for"),
+             (sim.hold_waiters.is_some(), "a world for a joiner"),
+         ]
+         .into_iter()
+diff --git a/scripts/release/assetscan-public.txt b/scripts/release/assetscan-public.txt
+index 00acb9c04b34a8eaeff267a6fc3188a85a764cc7..ddf0d2337242c6d5f753b42a8aadf0810d0ee6c0 100644
+--- a/scripts/release/assetscan-public.txt
++++ b/scripts/release/assetscan-public.txt
+@@ -25,10 +25,3 @@ jimmac@
+ # 48.0 as an f64 ends in `H@`, so the Linux kit held `H@pe.content` (release trial, 2026-12-23). What stands before
+ # the '@' is any number's bytes, at most 7 of them.
+ ?@pe.
+-
+-# Not an address: the home's file name (CONTENT, crates/pe-app/src/home.rs). Being 8 bytes long, it lies in the Linux
+-# kit's table of 8-byte constants, next to our numbers: 34.38 as an f64 ends in `0A@` (the globe's tilt,
+-# crates/pe-render/src/gnomon.rs), and the release build of 2026-12-23 put `home.bin` right after it and the field name
+-# `proposer` after that: `0A@home.binproposer`. As above, at most 7 bytes of a number stand before the '@'; what
+-# follows the name is whatever the linker puts there, and the scan goes on right after the name.
+-?@home.bin
+diff --git a/scripts/release/assetscan.py b/scripts/release/assetscan.py
+index 22fe0d660d0f8b252a06a78c029e76e9d1226436..9459b9b8106fb0d56e9977b701647d1b36d5e6e3 100644
+--- a/scripts/release/assetscan.py
++++ b/scripts/release/assetscan.py
+@@ -241,11 +241,11 @@ def main():
+             for label, rx in FAILS.items():
+                 if label == "e-mail" and LICENCE_FILE.match(base) or not ours and label != "mail id":
+                     continue
+-                ms = list(rx.finditer(data)) if label != "e-mail" or not stems else []
++                ms = list(rx.finditer(data))
+                 if label == "e-mail" and stems:
+                     # The public stems: an e-mail match that holds one is not ours (--public).
+-                    kept, m = [], rx.search(data)
+-                    while m:
++                    kept = []
++                    for m in ms:
+                         # At the start of the match only: the local part reaches left as far as it can, so a stem
+                         # found further in would also allow `x<stem>` (@design-reviewer's F1).
+                         # A stem written with a leading dot may also follow a dot inside the local part, where
+@@ -257,16 +257,10 @@ def main():
+                         stem = next((st for st in stems if text.startswith(st.lstrip(b"."))
+                                      or st.startswith(b".") and st in text
+                                      or st.startswith(b"?@") and at <= 7 and text[at:].startswith(st[1:])), None)
+-                        end = m.end()
+                         if stem:
+                             public_hits[stem.decode()] += 1
+-                            # On from the stem's end, not the match's: the match runs into whatever the linker put
+-                            # after the stem, and that could be the start of a real address.
+-                            body = stem[1:] if stem.startswith(b"?@") else stem.lstrip(b".")
+-                            end = m.start() + text.index(body) + len(body)
+                         else:
+                             kept.append(m)
+-                        m = rx.search(data, end)
+                     ms = kept
+                 found = Counter(token(data, m) for m in ms)
+                 for text, n in found.most_common():
+diff --git a/scripts/release/test_assetscan.py b/scripts/release/test_assetscan.py
+deleted file mode 100644
+index 3f7bb79e6cac4d31a1dfc6c46b14ebece26f2f22..0000000000000000000000000000000000000000
+--- a/scripts/release/test_assetscan.py
++++ /dev/null
+@@ -1,66 +0,0 @@
+-"""Tests of assetscan.py's public stems: what lies beside one of our own names in a program file is still scanned.
+-
+-    python scripts/release/test_assetscan.py
+-"""
+-import os
+-import struct
+-import subprocess
+-import sys
+-import tempfile
+-import unittest
+-import zipfile
+-
+-HERE = os.path.dirname(os.path.abspath(__file__))
+-# A real address, in two parts: the publication check reads this file too.
+-REAL = b"somebody" + b"@" + b"example.com"
+-TILT = struct.pack("<d", 34.38)  # ends in `0A@`
+-
+-
+-def scan(data):
+-    """assetscan's exit code and output for a kit whose program file holds `data`."""
+-    with tempfile.TemporaryDirectory() as d:
+-        kit = os.path.join(d, "kit.zip")
+-        with zipfile.ZipFile(kit, "w") as z:
+-            z.writestr("kit/pe-app", b"\0" * 16 + data + b"\0" * 16)
+-        r = subprocess.run([sys.executable, "-I", os.path.join(HERE, "assetscan.py"), "--no-terms",
+-                            "--public", os.path.join(HERE, "assetscan-public.txt"), kit],
+-                           capture_output=True, text=True, encoding="utf-8")
+-        return r.returncode, r.stdout + r.stderr
+-
+-
+-class PublicStems(unittest.TestCase):
+-    def passes(self, data):
+-        rc, out = scan(data)
+-        self.assertEqual(rc, 0, out)
+-
+-    def finds(self, data, what):
+-        rc, out = scan(data)
+-        self.assertEqual(rc, 1, out)
+-        self.assertIn(what.decode(), out)
+-
+-    def test_a_number_before_the_homes_file_name_is_no_address(self):
+-        self.assertTrue(TILT.endswith(b"0A@"))
+-        # The release build of 2026-12-23, and the same with other neighbours.
+-        for after in (b"proposer", b"", b".opened", b"pe-spawn", b"multiple", struct.pack("<d", 48.0) + b"pe.content"):
+-            self.passes(TILT + b"home.bin" + after)
+-        self.passes(struct.pack("<d", 48.0) + b"home.bin")
+-
+-    def test_a_real_address_beside_the_homes_file_name_is_found(self):
+-        self.finds(TILT + b"home.bin" + REAL, REAL)
+-        self.finds(TILT + b"home.bin\0" + REAL, REAL)
+-        self.finds(REAL + b"home.bin", REAL)
+-        self.finds(REAL + b"\0" + TILT + b"home.bin", REAL)
+-
+-    def test_a_real_address_beside_the_other_stems_is_found(self):
+-        self.finds(struct.pack("<d", 48.0) + b"pe.content" + REAL, REAL)
+-        self.finds(b"chunk.Transform@engine.rota" + REAL, REAL)
+-
+-    def test_only_a_numbers_bytes_may_stand_before_the_name(self):
+-        self.finds(b"somebody@home.bin", b"somebody@home.bin")
+-
+-    def test_another_name_after_a_number_still_stops_the_scan(self):
+-        self.finds(TILT + b"other.bin", b"0A@other.bin")
+-
+-
+-if __name__ == "__main__":
+-    unittest.main()

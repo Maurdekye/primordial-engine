@@ -1,0 +1,136 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "89a5886dfbd482b54fe77127c326362751b38034",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::a_player_who_left_and_came_back_is_no_cheater_to_one_who_was_cut_off_nor_to_a_joiner",
+    "--exact",
+    "--nocapture",
+    "--include-ignored",
+    "--test-threads=1"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "windows-x64",
+   "tree": "89a5886dfbd482b54fe77127c326362751b38034",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::a_player_who_left_and_came_back_is_no_cheater_to_one_who_was_cut_off_nor_to_a_joiner",
+    "--exact",
+    "--nocapture",
+    "--include-ignored",
+    "--test-threads=1"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "d953430c8f10b93ed3186ce28ee15afe8bf51643",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::a_player_who_left_and_came_back_is_no_cheater_to_one_who_was_cut_off_nor_to_a_joiner",
+    "--exact",
+    "--include-ignored",
+    "--test-threads=1"
+   ],
+   "fails": [
+    "sim::tests::a_player_who_left_and_came_back_is_no_cheater_to_one_who_was_cut_off_nor_to_a_joiner"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "2f5047a134fac352b097b750d9afe1d72dbf250f",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::a_player_who_left_and_came_back_is_no_cheater_to_one_who_was_cut_off_nor_to_a_joiner",
+    "--exact",
+    "--include-ignored",
+    "--test-threads=1"
+   ],
+   "fails": [
+    "sim::tests::a_player_who_left_and_came_back_is_no_cheater_to_one_who_was_cut_off_nor_to_a_joiner"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "f71cdcdc74bbe4ecb07d7729bda1da39d671e9e3",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::a_late_action_is_re_run_from_near_it_though_nobody_settles",
+    "--exact",
+    "--nocapture",
+    "--include-ignored",
+    "--test-threads=1"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "392d2107847303e11506c573ccccfabd6971f8d1",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::a_late_action_is_re_run_from_near_it_though_nobody_settles",
+    "--exact",
+    "--include-ignored",
+    "--test-threads=1"
+   ],
+   "fails": [
+    "sim::tests::a_late_action_is_re_run_from_near_it_though_nobody_settles"
+   ],
+   "patch": "t5.patch"
+  }
+ ]
+}
