@@ -543,6 +543,41 @@ the replay evidence, section 6), then decides, in this order:
    seconds (a history fetch whose holders stay silent asks them again, and can take over half a minute) and a
    `NotHeld` would make its asker drop it for good, and `NotHeld` otherwise. Whatever the driver names,
    `serve_image` refuses a state at or above that frame (`NotHeld`).
+   **The last one left goes on without it** [V pe-app's `whoever_is_left_with_a_hole_*` and
+   `a_player_cut_off_for_a_moment_lets_go_of_nothing`]. A player came in while another was cut off, and heard of what
+   that one did only through a third, who then quit or crashed. Nobody can give the world those actions belong in any
+   more. Refused for good, the one who was cut off could never come back, nor anybody new come in. So, asked for its
+   world, such a machine lets go of what it lacks and gives it (`Replica::start_over`, replica.md 14.3; pe-app's
+   `Sim::start_over`).
+   - **When** (`image::left_alone`). Every other present player has left, or hasn't been heard for 30 s while somebody has
+     been asking for 10 s. Those who are only joining don't count (`responding::Joining`). Whoever asks while they play
+     does count: what they did alone may be what the world lacks, and let go of, it would be lost to them once they took
+     that world. With somebody heard in the last 5 s everything is as above; in between, and while a world that somebody has
+     given comes in, the answer is `NotYet`. A fetch or a take nobody has answered yet doesn't count: it asks those who are
+     gone, or are only joining, and alone this machine starts one after the other. It is dropped then. The 10 s are for a
+     machine that was cut off itself: the first to ask may link to it before the others do. Without an ask nothing is let
+     go of, nor while a state is being put together for somebody (`Sim::joiner_waits`).
+   - **While this machine takes a world itself,** somebody who is only joining is told `NotYet` (`Diverge::set_joining`), as
+     they have no world to swap. The driver hears of it (`ImageEvent::JoinerWaits`), and lets go as for any other ask; the take
+     ends with that (`Diverge::started_over`). Anybody else is refused `NotHeld` as before. The one left with a hole is out of sync with
+     those who are gone and asks them for a world every now and then, so every joiner's ask could meet that.
+   - A joiner asks for a state 10 s back from when it began, which no machine that started its world over since can give. So
+     once a donor has said `NotYet` for 10 s, its bound moves up by the time it has been asking (`image::Joiner`), and for the
+     first 10 s after starting over it is told `NotYet` once more. That fits into the 30 s it waits for a donor, unless a
+     player crashed less than 20 s before it asked; then it has to join again.
+   - **Nothing is deleted.** Agreement starts again from the present world, as from a world taken (`rebase_live`). If
+     those actions come after all, they lie below its base, and the history is asked for as for any late action.
+   - **Its price:** the heads now name actions the world doesn't have. Somebody whose world has them is out of sync with it
+     once they meet, and one of the two takes the other's world. Which one isn't sure: the check that a world leaves nothing
+     out goes by the names, so whoever did those actions alone, and was cut off while somebody else was let in, can lose them
+     then. The admission rule planned for v0.4.0 has to cover it. Here, `Replica::world_has` counts them as present, since it
+     goes by the names too: this machine refuses more worlds than it has to, never fewer. Two players who both lack the same
+     actions and are linked to each other each hear somebody, so neither lets go.
+   - The log names each such chain, from which action to which the world goes without, and the last one known of. If the
+     replica can't, it says why. The last action it lacks of a chain is named by its place there (`EntrySource::path_id`), as nothing
+     keeps the frames from before this world's own start, and most of what it lacks is from there. Once that action has left
+     memory it can't be named, and the refusal is for good. The last linked action of every chain stays in memory, so this
+     isn't expected in play.
    **A history this machine gave up for good is such a lack too** (`Diverge::history_given_up`, told by pe-app as it gives
    up the hole): a failed self-check, and the desynced peers' world is taken at once. It knows what is wrong, so there is
    nothing for its player to choose, and with two players there's never a group to be the odd one out against. It counts
@@ -712,6 +747,17 @@ the offer and the pull; pe-replica holds the donor's state and imports the joine
   `T_peer` after an answer; no state lacking an entry the donor holds below its frame; a line switch during the
   pull; the state released with its serve. pe-replica `restore.rs`: `hold_at` below a late entry waiting for its job
   (measured: 144 for an entry at 150), and at or above a standing swap's frame (168-176 for T at 168).
+- **No world with less in place of one with more.** Whatever replaces a running world (a history, a world taken after a
+  desync, for a merge or a re-run that can't finish, a jump) asks one question first, `Sim::would_lose`: is everything the
+  world here is made of either in the other one, or here, linked, readable and stamped from that world's frame on, so that the
+  re-run is fed it? pe-replica says what the running world has, those its own starting world came with included
+  (`Replica::world_has`), and agreement what of it is here (`Agreement::lost_with`, agreement.md 5). It is asked as the world
+  is offered, and once more, against the world here then, right before the step that can't be undone (for a world taken, each tick about
+  what the world here gained since the last yes). If something would be lost, the offer is refused
+  (`worlds_refused`, and a line in the log says whose actions): the world here stays, as it may be the only one that has it.
+  Somebody who joined while the other player was away has their time only in its world, not as actions, so it keeps that
+  world, reads out of sync, and takes the other's once that has it all. After a yes nothing has to come from anybody any
+  more. A join asks nothing: there is no world yet.
 - **A history fetch (M2 A4, the user's C5 (b): no freeze during it):** a member with a live world that needs history
   below its base pulls the image as above, but with `Diverge::accept_history`: the pull ends in
   `Replica::rerun_from_signed` instead of `import_signed`, so the image becomes a re-run job's base (replica.md 14.6)
