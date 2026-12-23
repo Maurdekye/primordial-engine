@@ -8853,8 +8853,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let reads = self.costs.as_deref().filter(|p| p.digests_reads()).map(|_| PhysicsReads::new());
         let step_t = probe.then(std::time::Instant::now);
         let t_entries = probe.then(std::time::Instant::now);
-        if !pe_core::fpenv::check_and_reset() {
-            self.counters.fp_resets += 1;
+        // Both are asked: this thread's mode now, and whether the physics world was built in another.
+        for reset in [!pe_core::fpenv::check_and_reset(), self.physics.take_mode_reset()] {
+            self.counters.fp_resets += u32::from(reset);
         }
         // Track R's observer: each entry's identity, outcome and touched bodies (the authors' hands and players are
         // added once the frame's hand rows are read).
