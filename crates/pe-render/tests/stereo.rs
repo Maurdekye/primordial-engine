@@ -6,7 +6,7 @@
 //! `PE_RENDER_TEST_HARDWARE=1` runs them on the best hardware adapter instead, which is how multiview is checked on
 //! a real GPU. Set it only for a run the coordinator has approved.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use glam::{DQuat, DVec3};
 use pe_render::DisplayHand;
@@ -259,6 +259,61 @@ fn multiview_draws_what_two_passes_draw() {
     two.render_stereo(&s, eyes, &StereoTarget { color: &b, depth: None, extent: SIZE });
     for (l, layer) in multiview.iter().enumerate() {
         assert_eq!(layer, &read_layer(&two, &b, l as u32, wgpu::TextureAspect::All), "layer {l} differs");
+    }
+}
+
+/// The same of a far heap drawn as one model (render.md 6, "Far things"). Two passes draw it wherever there is an adapter.
+#[test]
+fn multiview_draws_a_far_heap_as_two_passes_do() {
+    let (mut s, eyes) = scene();
+    // Nothing before it: it is to be seen.
+    s.items.clear();
+    for i in 0..300_u32 {
+        let f = f64::from(i);
+        let place = at([(f * 1.7).sin() * 10.0, 4.5 + (f * 0.9).cos() * 4.0, -27.0 + (f * 2.3).sin() * 4.0]);
+        let color = [0.2 + (i % 4) as f32 * 0.2, 0.7, 0.3, 1.0];
+        let item = Some(ball(100 + u128::from(i), place, 0.4, color));
+        s.kept.insert(ObjectId::from_u128(100 + u128::from(i)), KeptObject { item, ..Default::default() });
+    }
+    let draw = |r: &mut Renderer| {
+        let t = texture(r, wgpu::TextureFormat::Rgba8UnormSrgb, 2);
+        let until = Instant::now() + Duration::from_secs(60);
+        let mut last = false;
+        let stats = loop {
+            let stats = r.render_stereo(&s, eyes, &StereoTarget { color: &t, depth: None, extent: SIZE });
+            // Or hundreds of pictures wait for a slow adapter.
+            r.context().device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+            // One more after the last model came.
+            if last {
+                break stats;
+            }
+            last = r.at_rest();
+            assert!(Instant::now() < until, "the far models are never made");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(stats.stand_ins > 0 && stats.kept == 0, "{stats:?}");
+        let with = [0, 1].map(|l| read_layer(r, &t, l, wgpu::TextureAspect::All));
+        r.render_stereo(&Scene::default(), eyes, &StereoTarget { color: &t, depth: None, extent: SIZE });
+        for (l, with) in with.iter().enumerate() {
+            let without = read_layer(r, &t, l as u32, wgpu::TextureAspect::All);
+            let seen = with.chunks(4).zip(without.chunks(4)).filter(|(a, b)| a != b).count();
+            eprintln!("layer {l}: the heap covers {seen} pixels");
+            assert!(seen > 500, "layer {l}: the heap covers {seen} pixels");
+        }
+        with
+    };
+    let two_passes = {
+        let Some(mut two) = renderer(RenderSettings { multiview: false, ..Default::default() }) else { return };
+        draw(&mut two)
+    };
+    let Some(mut one) = renderer(RenderSettings::default()) else { return };
+    if !one.multiview_available(one.settings().msaa) {
+        eprintln!("SKIPPED: the software adapter has no multiview (with MSAA)");
+        return;
+    }
+    let multiview = draw(&mut one);
+    for l in [0, 1] {
+        assert_eq!(multiview[l], two_passes[l], "layer {l} differs");
     }
 }
 

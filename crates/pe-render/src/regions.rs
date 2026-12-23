@@ -4,9 +4,15 @@
 //! - **A thing's cell depends on its size:** 16 m cells for most, smaller ones for tiny things, larger ones for large
 //!   things. So a cell's bounds are never much larger than the cell, and the f32 numbers relative to its middle are
 //!   never coarse for the things in it.
-//! - **Cells lie in cells 8 times as wide,** up to [`TOP`]. A search leaves out a whole cell with all it holds.
+//! - **Cells lie in cells twice as wide,** up to [`TOP`]; those under 16 m in cells up to 8 times as wide. A search
+//!   leaves out a whole cell with all it holds.
+//! - **A cell of 16 m or more can have a stand-in** (far.rs), drawn in place of all that lies in it, smaller cells
+//!   included.
 
+use std::cell::Cell;
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
 
 use pe_core::coords::{CHUNK, CHUNK_EXP, CellKey, MIN_LEVEL, ceil_log2, cell_size};
 use pe_seams::Pos;
@@ -59,9 +65,15 @@ impl Region {
         corner.checked_add(pe_seams::Offset([half; 3])).ok()
     }
 
-    /// The next larger cell around this one: levels that are multiples of 3.
+    /// Whether the cell can have a stand-in. One for things that reach further than its bounds can't.
+    fn wide(&self) -> bool {
+        self.cell.level >= ORDINARY && !self.huge
+    }
+
+    /// The next larger cell around this one: one level up, or below 16 m the next that is a multiple of 3.
     fn around(&self) -> Option<Region> {
-        let level = (self.cell.level.div_euclid(3) + 1) * 3;
+        let level = self.cell.level;
+        let level = if level < ORDINARY { (level.div_euclid(3) + 1) * 3 } else { level + 1 };
         if self.huge || level > TOP {
             return None;
         }
@@ -71,18 +83,68 @@ impl Region {
     }
 }
 
-struct Node<T> {
+pub(crate) struct Node<T> {
     region: Region,
-    middle: Pos,
+    pub middle: Pos,
     half: f64,
     around: Option<usize>,
-    within: Vec<usize>,
+    pub within: Vec<usize>,
     /// What lies in this very cell, and how far that reaches from where it is, at most.
-    own: Option<(T, f64)>,
+    pub own: Option<(T, f64)>,
+    pub far: Far,
+}
+
+impl<T> Node<T> {
+    /// Half the width of a cube round everything that lies in the cell, smaller cells included.
+    pub fn bounds(&self) -> f64 {
+        // Those within are at most half as wide, and what lies in them reaches out by half of that at most.
+        let within = if self.within.is_empty() { 0.0 } else { self.half * 1.5 };
+        within.max(self.own.as_ref().map_or(0.0, |(_, reach)| self.half + reach))
+    }
+
+    pub fn wide(&self) -> bool {
+        self.region.wide()
+    }
+
+    /// The step of the finest stand-in the cell can have, m.
+    pub fn step(&self) -> f64 {
+        2.0 * self.half / crate::far::STEPS
+    }
+
+    /// Whether nothing smaller than this cell can have a stand-in.
+    pub fn smallest(&self) -> bool {
+        self.region.cell.level <= ORDINARY
+    }
+}
+
+/// What a cell knows of the parts of objects in it and in the cells within it.
+#[derive(Default)]
+pub(crate) struct Far {
+    /// Those that have been at rest for a while, which a stand-in holds, and the others, which are drawn on their own.
+    pub settled: u32,
+    pub restless: u32,
+    /// When a settled one last came or went.
+    pub changed: Duration,
+    /// Its number among all changes of all cells: another one is another content.
+    pub change: u64,
+    pub made: Option<Made>,
+}
+
+/// A cell's stand-in as it is.
+pub(crate) struct Made {
+    pub model: Arc<crate::far::StandIn>,
+    /// Its corners on the card.
+    pub corners: Option<wgpu::Buffer>,
+    /// Whether the last picture drew it, and when one last did or it went into a larger one.
+    pub drawn: Cell<bool>,
+    pub used: Cell<Duration>,
 }
 
 /// Things by the region they lie in.
 pub(crate) struct Regions<T> {
+    changes: u64,
+    /// A part was taken away that wasn't counted: a bug, found by `Resting::look_round`.
+    pub wrong: bool,
     nodes: Vec<Option<Node<T>>>,
     free: Vec<usize>,
     at: HashMap<Region, usize>,
@@ -91,7 +153,14 @@ pub(crate) struct Regions<T> {
 
 impl<T> Default for Regions<T> {
     fn default() -> Self {
-        Regions { nodes: Vec::new(), free: Vec::new(), at: HashMap::new(), outermost: Vec::new() }
+        Regions {
+            changes: 0,
+            wrong: false,
+            nodes: Vec::new(),
+            free: Vec::new(),
+            at: HashMap::new(),
+            outermost: Vec::new(),
+        }
     }
 }
 
@@ -118,7 +187,8 @@ impl<T: Default> Regions<T> {
         }
         let around = region.around().map(|r| self.node(r));
         let middle = region.middle().expect("a chunk's cells and those `around` gives have a middle");
-        let node = Node { region, middle, half: region.half(), around, within: Vec::new(), own: None };
+        let node =
+            Node { region, middle, half: region.half(), around, within: Vec::new(), own: None, far: Far::default() };
         let i = match self.free.pop() {
             Some(i) => {
                 self.nodes[i] = Some(node);
@@ -156,6 +226,54 @@ impl<T: Default> Regions<T> {
 }
 
 impl<T> Regions<T> {
+    pub fn node_at(&self, i: usize) -> Option<&Node<T>> {
+        self.nodes.get(i)?.as_ref()
+    }
+
+    pub fn node_at_mut(&mut self, i: usize) -> Option<&mut Node<T>> {
+        self.nodes.get_mut(i)?.as_mut()
+    }
+
+    pub fn outermost(&self) -> &[usize] {
+        &self.outermost
+    }
+
+    /// So many more settled and restless parts lie in region `i`, for it and all around it. If the settled ones change,
+    /// none of them has a stand-in any more.
+    pub fn count_parts(&mut self, i: usize, settled: i32, restless: i32, now: Duration) {
+        self.changes += 1;
+        let mut wrong = false;
+        let mut add = |n: &mut u32, by| {
+            let sum = n.checked_add_signed(by);
+            wrong |= sum.is_none();
+            *n = sum.unwrap_or(0);
+        };
+        let mut next = Some(i);
+        while let Some(n) = next.and_then(|i| self.nodes[i].as_mut()) {
+            add(&mut n.far.settled, settled);
+            add(&mut n.far.restless, restless);
+            if settled != 0 {
+                (n.far.changed, n.far.change, n.far.made) = (now, self.changes, None);
+            }
+            next = n.around;
+        }
+        self.wrong |= wrong;
+    }
+
+    /// Region `i`'s stand-in, and those of all cells around it, are no longer right.
+    pub fn forget(&mut self, i: usize, now: Duration) {
+        self.changes += 1;
+        let mut next = Some(i);
+        while let Some(n) = next.and_then(|i| self.nodes[i].as_mut()) {
+            (n.far.changed, n.far.change, n.far.made) = (now, self.changes, None);
+            next = n.around;
+        }
+    }
+
+    pub fn half(&self, i: usize) -> f64 {
+        self.nodes[i].as_ref().expect("a region in use").half
+    }
+
     pub fn get(&self, i: usize) -> Option<&T> {
         Some(&self.nodes.get(i)?.as_ref()?.own.as_ref()?.0)
     }
@@ -186,7 +304,7 @@ impl<T> Regions<T> {
             {
                 found(i, n.middle, half);
             }
-            // Those within are at most half as wide, and what lies in them reaches out by half of that at most.
+            // As `Node::bounds`.
             if !n.within.is_empty() && touches(n.middle, n.half * 1.5) {
                 open.extend_from_slice(&n.within);
             }
