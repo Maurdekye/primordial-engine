@@ -14,6 +14,7 @@
 pub mod acts;
 mod apply;
 pub mod branch;
+mod by_object;
 pub mod components;
 pub mod content;
 pub mod cycle_pins;
@@ -21,10 +22,13 @@ pub mod default_body;
 pub mod edit;
 pub mod file;
 pub mod fingers;
+mod follow;
 mod import;
 pub mod inline;
 pub mod input;
+mod kept;
 mod leave;
+mod near;
 pub mod per_player;
 pub mod player;
 pub mod preset;
@@ -34,6 +38,7 @@ mod replica;
 pub mod saved;
 pub mod script;
 mod source;
+mod stones;
 pub mod templates;
 #[cfg(feature = "test-util")]
 pub mod test_util;
@@ -43,6 +48,7 @@ mod world;
 pub use apply::{ActivationResult, Blocked, Caps, Draft, Footprint, FrameEnd, Push, Thrown, Voided};
 pub use components::BlobRef;
 pub use input::{HandPose, Input, InputSettings, input_phase};
+pub use kept::KeptRound;
 pub use leave::LeaveReport;
 pub use pe_seams::Version;
 pub use player::{BodyHandPose, MoveSample, PlayerKind, PlayerRow};
@@ -53,6 +59,7 @@ pub use script::{
     BuildFailure, EngineComponent, LogicReport, ModuleRow, PendingCommit, PerPlayerDrop, PinDrop, RekeyReport,
     VoidKind, script_component_id,
 };
+pub use stones::Stones;
 pub use tree::{StateDiff, WorldTree};
 pub use world::{
     BlobStore, Claim, DEPTH_LIMIT, DEPTH_LIMIT_MAX, GENESIS, MemberList, TOMBSTONE_SECONDS, Tombstone, World,

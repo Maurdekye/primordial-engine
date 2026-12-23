@@ -272,7 +272,7 @@ fn a_branch_keeps_every_object_and_a_returning_member_keeps_its_hands() {
     w.admit(line, a, perm::ADMIN | perm::EDIT, Frame(0), origin()).unwrap();
     let b_hands = w.admit(line, b, perm::EDIT, Frame(0), origin()).unwrap();
     w.set_member(agent, perm::AGENT);
-    let objects = |w: &World| w.store().objects().to_vec();
+    let objects = |w: &World| w.store().objects().collect::<Vec<_>>();
     let tree_root = |w: &World| w.root_hash(pe_seams::DomainId(0));
     let (before, old_objects) = (tree_root(&w), objects(&w));
 

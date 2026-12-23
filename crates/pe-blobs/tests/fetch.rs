@@ -564,7 +564,7 @@ fn a_want_the_world_no_longer_names_is_retired_at_the_recheck() {
     assert!(ms[1].f.recheck_due(t(0)));
     // The field was overwritten: the world names something else now.
     let other = BlobRef::of(&blob(900, 21));
-    ms[1].f.recheck(&[other.hash].into_iter().collect(), t(0));
+    ms[1].f.recheck([], |h| *h == other.hash, t(0));
     assert!(!ms[1].f.is_wanted(&r));
     assert_eq!((ms[1].f.wanted(), ms[1].f.stats().retired), ((0, 0), 1));
     // Nothing more is asked, and no recheck is due until another round.
@@ -586,7 +586,7 @@ fn a_recheck_comes_at_most_once_a_retry_and_stops_serving_what_the_world_dropped
     ms[0].f.note(lost, None, &store_a);
     run(&mut ms, t(0), None);
     assert!(ms[0].f.recheck_due(t(0)));
-    ms[0].f.recheck(&[lost.hash].into_iter().collect(), t(0));
+    ms[0].f.recheck([], |h| *h == lost.hash, t(0));
     run(&mut ms, t(0), None);
     assert!(!ms[0].f.recheck_due(t(9_999)), "the last recheck was at 0 s");
     run(&mut ms, t(10_000), None);
@@ -633,6 +633,26 @@ fn a_blob_every_member_lacked_three_rounds_is_parked_and_a_new_member_s_link_re_
     assert_eq!(store_b.get(&r).as_deref(), Some(&bytes[..]));
 }
 
+/// After an import, what was parked is asked of everyone again, though its name was there before.
+#[test]
+fn a_parked_blob_is_asked_again_after_an_import() {
+    let mut ms = machines(2, &Params::default());
+    let bytes = blob(900, 91);
+    let r = BlobRef::of(&bytes);
+    let (store_a, store_b) = (ms[0].store.clone(), ms[1].store.clone());
+    ms[1].f.note(r, None, &store_b);
+    rounds(&mut ms, 0);
+    assert!(ms[1].f.is_parked(&r));
+    // A has it by now; nothing tells B.
+    store_a.put(&bytes);
+    ms[0].f.note(r, None, &store_a);
+    run(&mut ms, t(50_000), None);
+    assert!(store_b.get(&r).is_none(), "parked: not asked");
+    ms[1].f.ask_parked_again();
+    run(&mut ms, t(60_000), None);
+    assert!(store_b.get(&r).is_some());
+}
+
 #[test]
 fn a_re_armed_blob_the_new_member_lacks_too_is_parked_again_after_one_ask() {
     let mut ms = machines(2, &Params::default());
@@ -675,7 +695,7 @@ fn one_author_over_its_cap_doesn_t_stop_another_author_s_blob() {
     run(&mut ms, t(0), None);
     assert!(store_b.get(&r).is_some());
     // Retiring one of X's frees a place for X.
-    ms[1].f.recheck(&[[101; 32], [102; 32]].into_iter().collect(), t(0));
+    ms[1].f.recheck([], |h| [[101; 32], [102; 32]].contains(h), t(0));
     ms[1].f.note(BlobRef { hash: [102; 32], len: 1000 }, Some(x), &store_b);
     assert_eq!(ms[1].f.wanted().0, 2);
 }
@@ -921,12 +941,35 @@ fn a_recheck_keeps_a_named_file_s_chunks() {
     store.put(&raw);
     ms[1].f.note_file(r, None, &store);
     let f = &mut ms[1].f;
-    f.recheck(&[r.hash].into(), t(1));
+    f.recheck([], |h| *h == r.hash, t(1));
     assert!(chunks.iter().all(|c| f.is_wanted(c) && f.serves(c)), "still wanted");
     assert_eq!(f.stats().retired, 0);
-    f.recheck(&Default::default(), t(2));
+    f.recheck([r.hash], |_| false, t(2));
     assert!(chunks.iter().all(|c| !f.is_wanted(c) && !f.serves(c)), "nothing names the file any more");
     assert_eq!(f.stats().retired, 2);
+}
+
+/// A blob known as a file's chunk is named as a file itself, and then no more (its edit was rolled back): its own chunks
+/// go, and it stays for as long as the first file does.
+#[test]
+fn a_chunk_that_was_named_as_a_file_for_a_while_brings_nothing_that_stays() {
+    let mut ms = machines(2, &Params::default());
+    let (_, inner) = taken_in(&ms[0], 9);
+    let raw = ms[0].store.get(&inner).unwrap();
+    // A file whose one chunk is the other file's manifest.
+    let (outer, _) = pe_world::file::take_in(&mut &raw[..], &ms[0].store).unwrap();
+    let store = ms[1].store.clone();
+    store.put(&ms[0].store.get(&outer).unwrap());
+    store.put(&raw);
+    let own: Vec<BlobRef> = Manifest::decode(&raw, MAX_FILE).unwrap().chunks().collect();
+    let f = &mut ms[1].f;
+    f.note_file(outer, None, &store);
+    f.recheck([], |h| *h == outer.hash, t(1));
+    assert!(f.serves(&inner) && !own.iter().any(|c| f.serves(c)), "a chunk, and nothing of what it holds");
+    f.note_file(inner, None, &store);
+    assert!(own.iter().all(|c| f.is_wanted(c)));
+    f.recheck([], |h| *h == outer.hash, t(2));
+    assert!(f.serves(&inner) && !own.iter().any(|c| f.is_wanted(c) || f.serves(c)));
 }
 
 /// Bytes that aren't a manifest bring nothing, and a plain blob is never read as one.

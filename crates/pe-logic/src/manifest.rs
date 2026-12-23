@@ -75,6 +75,15 @@ pub struct System {
     /// A method's own arguments and results; empty for the other contexts.
     pub args: Values,
     pub results: Values,
+    /// The fields it waits for (SDK 5), by component: it runs only on objects where one has changed. Empty: in every step.
+    pub when: Vec<(String, Fields)>,
+}
+
+impl System {
+    /// Whether the world keeps what it last saw on each object.
+    pub fn has_mark(&self) -> bool {
+        self.context == Context::Link || !self.when.is_empty()
+    }
 }
 
 /// Some fields of a component, by index, or all of them (manifest v3; pe-sdk's `Fields`).
@@ -233,7 +242,7 @@ impl Reader<'_> {
             Some((of, c)) if format!("{of}.") == ENGINE_PREFIX || uses.iter().any(|u| u.alias == of) => c,
             Some(_) => return Err(ManifestError(format!("{s:?} names no script in `uses`"))),
         };
-        if !is_ident(bare) {
+        if !is_ident(bare) || s == pe_world::script::MARKS_NAME {
             return Err(ManifestError(format!("{s:?} is not a component name")));
         }
         Ok(s.to_string())
@@ -282,7 +291,7 @@ pub fn decode(b: &[u8]) -> Result<Manifest, ManifestError> {
     }
     let abi = r.u32()?;
     let sdk = r.u32()?;
-    if !matches!(sdk, 1..=4) {
+    if !matches!(sdk, 1..=5) {
         return Err(ManifestError(format!("unsupported SDK version {sdk}")));
     }
     let batch_addr = r.u32()?;
@@ -411,6 +420,16 @@ pub fn decode(b: &[u8]) -> Result<Manifest, ManifestError> {
                 (args, results) = (r.values(&at)?, r.values(&at)?);
             }
         }
+        let mut when: Vec<(String, Fields)> = Vec::new();
+        if sdk >= 5 {
+            for _ in 0..r.count(MAX_BOUND as u32, "components it waits for")? {
+                let c = r.component_name(&uses)?;
+                let n = components.iter().find(|k: &&Component| k.name == c).map(|k| k.fields.len() as u32);
+                let fields = r.fields(n, &format!("system {name}, when {c}"))?;
+                when.push((c, fields));
+            }
+            check_when(&name, context, &components, &bound, &grain, &when)?;
+        }
         let s = System {
             name,
             context,
@@ -428,6 +447,7 @@ pub fn decode(b: &[u8]) -> Result<Manifest, ManifestError> {
             calls,
             args,
             results,
+            when,
         };
         check_context(&s)?;
         systems.push(s);
@@ -474,8 +494,66 @@ pub fn decode(b: &[u8]) -> Result<Manifest, ManifestError> {
     if r.at != b.len() {
         return Err(ManifestError("trailing bytes".into()));
     }
+    components.extend(marks(&systems));
     Ok(Manifest { abi, sdk, batch_addr, batch_cap, uses, components, systems, modes, bytes: b.into() })
 }
+
+/// A system that waits for a change (logic.md 3.5b): a step system, for fields it reads or writes on the bound object
+/// itself, each component once.
+fn check_when(
+    system: &str,
+    context: Context,
+    components: &[Component],
+    bound: &[(String, Access)],
+    grain: &[Grain],
+    when: &[(String, Fields)],
+) -> Result<(), ManifestError> {
+    for (k, (c, fields)) in when.iter().enumerate() {
+        let bad = |why: &str| Err(ManifestError(format!("system {system}, when {c}: {why}")));
+        if context != Context::Step {
+            return bad("only a step system waits for a change");
+        }
+        if when[..k].iter().any(|(b, _)| b == c) {
+            return bad("listed twice");
+        }
+        if c == crate::pose::NAME {
+            return bad("a pose changes with every object above; wait for a field a pure link drives from it");
+        }
+        let Some(g) = bound.iter().position(|(b, _)| b == c).map(|i| &grain[i]) else {
+            return bad("the system neither reads nor writes it");
+        };
+        if fields.is_empty() {
+            return bad("no field");
+        }
+        // A component the script doesn't list is refused at bind, by name.
+        let all = components.iter().find(|k| k.name == *c).map_or(0, |k| k.fields.len() as u32);
+        if (0..all).any(|f| fields.has(f) && !g.reads.has(f) && !g.writes.has(f)) {
+            return bad("it waits for a field it neither reads nor writes");
+        }
+    }
+    Ok(())
+}
+
+/// The component a script has without declaring it when it has systems that run only where something changed (pure links,
+/// logic.md 3.7, and those that wait for a change, 3.5b): what each last saw on an object, [`crate::run`]'s to write. It
+/// comes last, one field for each such system under its name, so that a new version of the script takes the marks over by
+/// name.
+fn marks(systems: &[System]) -> Option<Component> {
+    let links = systems.iter().filter(|s| s.has_mark());
+    let field = |(k, s): (usize, &System)| Field {
+        name: s.name.clone(),
+        kind: FieldKind::U32,
+        count: 4,
+        offset: MARK * k as u32,
+        color: None,
+    };
+    let fields: Vec<Field> = links.enumerate().map(field).collect();
+    let size = MARK * fields.len() as u32;
+    (size > 0).then(|| Component { name: pe_world::script::MARKS_NAME.into(), size, align: 4, fields })
+}
+
+/// The bytes of one mark.
+pub(crate) const MARK: u32 = 16;
 
 /// What each context may declare (SDK 4; logic.md 3.2, 7.6).
 fn check_context(s: &System) -> Result<(), ManifestError> {
@@ -596,9 +674,10 @@ pub const ENGINE_PREFIX: &str = "pe.";
 const TRANSFORM: &str = "pe.Transform";
 
 /// Whether a component's name in a manifest is one the script declares itself: not the engine's (`pe.Light`), nor
-/// another script's (`door.Hinge`, SDK 4). Only these are registered with its commit and get ids from its version.
+/// another script's (`door.Hinge`, SDK 4). Only these are registered with its commit and get ids from its version. So
+/// is where its links' marks are kept, though no script declares it.
 pub fn is_own(name: &str) -> bool {
-    !name.contains('.')
+    !name.contains('.') || name == pe_world::script::MARKS_NAME
 }
 
 /// Whether it is another script's (`door.Hinge`, SDK 4): neither the script's own nor the engine's.

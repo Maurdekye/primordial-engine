@@ -251,7 +251,7 @@ fn import_of(w: &World) -> pe_seams::CutImport {
     use pe_seams::{LeafKey, PhysicsImage, Tree};
     let d = pe_seams::DomainId(0);
     let t = w.tree(d);
-    let mut keys: Vec<LeafKey> = w.store().objects().iter().map(|&id| LeafKey::Object(id)).collect();
+    let mut keys: Vec<LeafKey> = w.store().objects().map(LeafKey::Object).collect();
     keys.extend((0..pe_world::tree::table::COUNT as u8).map(LeafKey::Table));
     keys.push(LeafKey::Config);
     pe_seams::CutImport {

@@ -9,7 +9,7 @@ use pe_sim::{ColorSpace, ComponentDesc, ComponentId, FieldDesc, FieldKind, Trans
 use pe_world::components::{Hand, Light, ids};
 use pe_world::edit::{Actor, AssetTarget, Op, Row, Target, Transaction};
 use pe_world::script::{
-    MAX_SCRIPTS, ModuleRow, TAG_NAME, attest_window, pack_source, quorum, script_component_id, tag_desc,
+    MARKS_NAME, MAX_SCRIPTS, ModuleRow, TAG_NAME, attest_window, pack_source, quorum, script_component_id, tag_desc,
 };
 use pe_world::tree::table;
 use pe_world::{
@@ -299,6 +299,95 @@ fn a_new_version_rekeys_rows_and_supersedes_the_old_ids() {
     }
 }
 
+/// Where source version `src`'s links keep what they last saw (logic.md 3.7).
+fn marks(src: u8, links: &[&str]) -> ComponentDesc {
+    let fields: Vec<_> = links.iter().enumerate().map(|(k, n)| FieldDesc::new(n, FieldKind::U32, 16 * k, 4)).collect();
+    let id = script_component_id(&v_of(src), MARKS_NAME, fields.clone()).unwrap();
+    ComponentDesc::new(id, MARKS_NAME, fields).unwrap()
+}
+
+/// `t`, a commit, that registers `d` too.
+fn with(mut t: Transaction, d: ComponentDesc) -> Transaction {
+    let Op::Register { components, .. } = &mut t.ops[0] else { panic!("a commit registers first") };
+    components.push(d);
+    t
+}
+
+/// What a link last saw is the runner's alone, of one object in one world: nobody edits it, no copy of the object has
+/// it, and a version without that link loses nothing. Red: marks as any other row of the script.
+#[test]
+fn a_links_marks_are_not_edited_copied_or_missed() {
+    let mut f = fx();
+    let m = marks(1, &["glow", "echo"]);
+    ok(&land(&mut f, false, &with(first(1, 1), m.clone())).0);
+    let seen: Vec<u8> = (1..=32).collect();
+    ok(&run(&mut f.w, &mut f.a, &tx(vec![set(LAMP, tag(1), vec![]), set(LAMP, blink(1).id(), f32s(&[2.0, 0.5]))])));
+    f.w.logic_stage(|store, _, _, _, _| store.insert_raw(m.id(), oid(LAMP), &seen).unwrap());
+    assert_eq!(row(&f.w, m.id()), Some(seen.clone()));
+    assert_eq!(f.w.marks(), [m.id()]);
+
+    for op in [
+        set(LAMP, m.id(), vec![0; 32]),
+        Op::SetField { id: Target::Existing(oid(LAMP)), component: m.id(), instance: 0, field: 0, value: vec![0; 16] },
+        Op::RemoveRow { id: Target::Existing(oid(LAMP)), component: m.id(), instance: 0, tag: 0 },
+    ] {
+        assert!(matches!(refused(&run(&mut f.w, &mut f.a, &tx(vec![op]))), Reason::Invalid { .. }));
+    }
+
+    let copy = Op::Copy { source: Target::Existing(oid(LAMP)), new: 0, parent: Target::Root, index: None, size: 1 };
+    let r = run(&mut f.w, &mut f.a, &tx(vec![copy]));
+    ok(&r);
+    let made = r.1.created[0];
+    assert_eq!(f.w.store().get_raw(blink(1).id(), made), Some(&f32s(&[2.0, 0.5])[..]));
+    assert!(f.w.store().get_raw(tag(1), made).is_some());
+    assert_eq!(f.w.store().get_raw(m.id(), made), None);
+
+    // A new version keeps the marks of the links it still has, and drops the others without a word.
+    let base = f.w.modules()[&asset()].version;
+    let two = marks(2, &["echo"]);
+    let (r, end) = land(&mut f, false, &with(commit(asset(), Some(base), 2, 1), two.clone()));
+    ok(&r);
+    // The tag's row and the lamp's own, the copy's too: the marks don't count towards what a commit may move.
+    assert_eq!((rekeyed(&end).losses.len(), rekeyed(&end).rows), (0, 4));
+    assert_eq!(row(&f.w, two.id()), Some(seen[16..].to_vec()));
+    let base = f.w.modules()[&asset()].version;
+    let (r, end) = land(&mut f, false, &commit(asset(), Some(base), 5, 1));
+    ok(&r);
+    assert_eq!(rekeyed(&end).losses, vec![]);
+}
+
+/// Taking the script off an object takes its marks too, so what happens there until it is put on again counts as seen.
+/// Red: they stay, and the script runs for it.
+#[test]
+fn a_scripts_marks_go_with_its_tag() {
+    let mut f = fx();
+    let m = marks(1, &["glow"]);
+    ok(&land(&mut f, false, &with(first(1, 1), m.clone())).0);
+    ok(&run(&mut f.w, &mut f.a, &tx(vec![set(LAMP, tag(1), vec![]), set(LAMP, blink(1).id(), f32s(&[2.0, 0.5]))])));
+    f.w.logic_stage(|store, _, _, _, _| store.insert_raw(m.id(), oid(LAMP), &[7; 16]).unwrap());
+    let off = Op::RemoveRow {
+        id: Target::Existing(oid(LAMP)),
+        component: tag(1),
+        instance: 0,
+        tag: f.w.snapshot(Frame(1)).row_tag_of(oid(LAMP), tag(1)).unwrap(),
+    };
+    let (outcome, footprint) = run(&mut f.w, &mut f.a, &tx(vec![off]));
+    assert!(matches!(outcome, Outcome::Applied { .. }), "{outcome:?}");
+    assert!(footprint.rows.contains(&(oid(LAMP), m.id())), "a replica hears that they are gone");
+    assert_eq!((row(&f.w, tag(1)), row(&f.w, m.id())), (None, None));
+    assert_eq!(row(&f.w, blink(1).id()), Some(f32s(&[2.0, 0.5])), "the script's own data stays");
+}
+
+/// A component that calls itself the marks but isn't laid out as such is refused, as any other name with a dot is.
+#[test]
+fn only_marks_may_be_called_marks() {
+    let mut f = fx();
+    let fields = vec![FieldDesc::new("glow", FieldKind::F32, 0, 4)];
+    let id = script_component_id(&v_of(1), MARKS_NAME, fields.clone()).unwrap();
+    let posing = ComponentDesc::new(id, MARKS_NAME, fields).unwrap();
+    assert!(matches!(refused(&run(&mut f.w, &mut f.a, &with(first(1, 1), posing))), Reason::Invalid { .. }));
+}
+
 /// An asset's `born` is its first activation, and a later version keeps it (logic.md 3.5: an edit keeps a script's
 /// place in the order).
 #[test]
@@ -472,7 +561,7 @@ fn a_joiner_imports_the_scripts_registry_and_modules() {
     let d = DomainId(1);
     let target = &f.w;
     let t = target.tree(d);
-    let mut keys: Vec<LeafKey> = target.store().objects().iter().map(|&id| LeafKey::Object(id)).collect();
+    let mut keys: Vec<LeafKey> = target.store().objects().map(LeafKey::Object).collect();
     keys.extend((0..table::COUNT as u8).map(LeafKey::Table));
     keys.push(LeafKey::Config);
     let imp = CutImport {
@@ -1102,7 +1191,7 @@ fn a_colour_field_is_kept_by_the_op_the_registry_and_import() {
     assert_eq!(tint(&f.w), Some(Some(ColorSpace::LinearSrgb)));
     let d = DomainId(1);
     let t = f.w.tree(d);
-    let mut keys: Vec<LeafKey> = f.w.store().objects().iter().map(|&id| LeafKey::Object(id)).collect();
+    let mut keys: Vec<LeafKey> = f.w.store().objects().map(LeafKey::Object).collect();
     keys.extend((0..table::COUNT as u8).map(LeafKey::Table));
     keys.push(LeafKey::Config);
     let imp = CutImport {
@@ -1247,9 +1336,9 @@ fn a_rekey_moves_per_player_rows_by_field_and_drops_and_lists_the_rest() {
     assert_eq!(rk.per_player, vec![drop(false), drop(true)]);
     let pp = f.w.per_player();
     let mk = |c: ComponentId, field| ModeKey { component: c, field, object: Some(oid(LAMP)) };
-    assert_eq!(pp.modes.keys().copied().collect::<Vec<_>>(), vec![mk(blink(3).id(), 0)], "period moved, phase dropped");
+    assert_eq!(pp.modes.keys().collect::<Vec<_>>(), vec![mk(blink(3).id(), 0)], "period moved, phase dropped");
     let fk = FeedKey { object: oid(LAMP), component: blink(3).id(), field: 0, member: ka };
-    assert_eq!(pp.feed.keys().copied().collect::<Vec<_>>(), vec![fk]);
+    assert_eq!(pp.feed.keys().collect::<Vec<_>>(), vec![fk]);
     assert_eq!(pp.feed[&fk].value, 3.0f32.to_le_bytes().to_vec());
 }
 
@@ -1337,7 +1426,7 @@ fn declared_modes_activate_and_a_field_turned_synchronized_drops_and_lists_its_v
     ok(&run(&mut f.w, &mut f.b, &attest_of(&t)));
     f.w.end_frame(Frame(1));
     let wide = |c: ComponentId, field| ModeKey { component: c, field, object: None };
-    assert_eq!(f.w.per_player().modes.keys().copied().collect::<Vec<_>>(), vec![wide(blink(2).id(), 1)]);
+    assert_eq!(f.w.per_player().modes.keys().collect::<Vec<_>>(), vec![wide(blink(2).id(), 1)]);
     ok(&run(
         &mut f.w,
         &mut f.a,
@@ -1355,7 +1444,7 @@ fn declared_modes_activate_and_a_field_turned_synchronized_drops_and_lists_its_v
     let drop =
         |object, mode| pe_world::PerPlayerDrop { component: "Blink".into(), field: "phase".into(), object, mode };
     assert_eq!(rekeyed(&end).per_player, vec![drop(None, true), drop(Some(oid(LAMP)), false)]);
-    assert_eq!(f.w.per_player().modes.keys().copied().collect::<Vec<_>>(), vec![wide(blink(5).id(), 2)]);
+    assert_eq!(f.w.per_player().modes.keys().collect::<Vec<_>>(), vec![wide(blink(5).id(), 2)]);
     assert!(f.w.per_player().feed.is_empty(), "phase is synchronized now");
 }
 

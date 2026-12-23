@@ -240,7 +240,7 @@ fn multiview_draws_what_two_passes_draw() {
         let f = f64::from(i);
         let place = at([f * 0.7 - 3.8, 1.0 + f * 0.1, -3.0 - f]);
         let item = Some(ball(100 + u128::from(i), place, 0.25, [0.2, 0.7, 0.3, 1.0]));
-        s.kept.insert(ObjectId::from_u128(100 + u128::from(i)), KeptObject { item, ..Default::default() });
+        s.kept.insert(ObjectId::from_u128(100 + u128::from(i)), KeptObject { item, ..Default::default() }.into());
     }
     // One renderer after the other: a test holds one headless device at a time (pe_render::testing).
     let multiview = {
@@ -273,7 +273,7 @@ fn multiview_draws_a_far_heap_as_two_passes_do() {
         let place = at([(f * 1.7).sin() * 10.0, 4.5 + (f * 0.9).cos() * 4.0, -27.0 + (f * 2.3).sin() * 4.0]);
         let color = [0.2 + (i % 4) as f32 * 0.2, 0.7, 0.3, 1.0];
         let item = Some(ball(100 + u128::from(i), place, 0.4, color));
-        s.kept.insert(ObjectId::from_u128(100 + u128::from(i)), KeptObject { item, ..Default::default() });
+        s.kept.insert(ObjectId::from_u128(100 + u128::from(i)), KeptObject { item, ..Default::default() }.into());
     }
     let draw = |r: &mut Renderer| {
         let t = texture(r, wgpu::TextureFormat::Rgba8UnormSrgb, 2);

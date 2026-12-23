@@ -1,0 +1,49 @@
+{
+ "rows": [
+  {
+   "name": "pass 1 tip",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "06fb58a6048daeb0e36e2b7e883a6246b76292d2",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-blobs"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2 tip",
+   "kind": "pass",
+   "platform": "windows-x64",
+   "tree": "06fb58a6048daeb0e36e2b7e883a6246b76292d2",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-blobs"
+   ],
+   "patch": null
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "5414f8c56ab11bd33b04452f5c1313c552c7dba6",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-blobs",
+    "--lib",
+    "--",
+    "names::tests::the_names_kept_are_those_a_search_finds"
+   ],
+   "fails": [
+    "names::tests::the_names_kept_are_those_a_search_finds"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}

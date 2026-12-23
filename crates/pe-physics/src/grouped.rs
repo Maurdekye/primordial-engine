@@ -221,7 +221,7 @@ impl std::ops::Deref for Groups {
 
 impl<'a> IntoIterator for &'a Groups {
     type Item = (&'a ObjectId, &'a Arc<SavedGroup>);
-    type IntoIter = idmap::Iter<'a, Arc<SavedGroup>>;
+    type IntoIter = <&'a IdMap<Arc<SavedGroup>> as IntoIterator>::IntoIter;
     fn into_iter(self) -> Self::IntoIter {
         self.map.iter()
     }
