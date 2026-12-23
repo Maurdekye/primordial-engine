@@ -1649,6 +1649,7 @@ mod lamp {
             }
             let counts = r.reruns();
             assert_eq!((counts.started, counts.failed, counts.swaps), (1, 0, 1), "{counts:?}");
+            assert_eq!(counts.handed_checked, u64::from(cfg!(debug_assertions)), "the handed state was compared");
             assert_eq!(shows(&r, moved), 81.0, "the late edit is in");
 
             // Both change after the swap: the bar that moved follows the one, all others the other.
