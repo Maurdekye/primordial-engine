@@ -650,7 +650,11 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
     on the job's thread when threaded.
   - **The job** (`RerunJob`) steps every fed entry: 120 frames fed an advance, never more than 240 ahead of its own
     frame (`RERUN_FEED_AHEAD`), so a long backlog read from the entry log on disk doesn't wait in its queue in memory. It keeps a state of its own
-    every second, the newest eight, and one more pinned for the next follow-up (B1, below). A change at or above its
+    every second: all of the last eight seconds, two for each doubling of the distance beyond that (the ring's rule;
+    at most 64 MB of moving bodies there), and one more pinned for the next follow-up (B1, below). The live line thins
+    the states a swap hands over in the same way. So a late change is re-run from at most about one and a half times as
+    far back as it lies. With the newest eight alone, one older than those went back to the last settled frame, and
+    while nothing settled every re-run was longer than the last. A change at or above its
     frame is fed to it. A change below it waits for one
     follow-up job (P6, below): the job is never rewound and never held. (`RerunJob` still restarts from its own
     state when fed a frame it passed, and `set_hold` remains; the replica no longer does either.)

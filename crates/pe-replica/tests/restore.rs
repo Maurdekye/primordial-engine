@@ -5897,6 +5897,60 @@ fn a_follow_up_behind_a_copy_that_outran_the_backlog_starts_near_its_change() {
     );
 }
 
+/// Seen in a session: a player came back after two minutes, nothing settled (the horizon stands at 0), and the others' actions
+/// kept arriving 20 s late, one after the other. A swap handed over only the copy's newest 8 states, one a second, so each of
+/// them was re-run from the horizon, a little further back every time. Each is re-run from a state of about its own age now,
+/// and the live line ends at the oracle's state. Red with the newest 8 alone in the copy, and with the newest 16 alone
+/// where the swap puts them.
+#[test]
+fn a_late_change_is_re_run_from_near_it_though_nothing_has_settled_for_long() {
+    const LATE: u64 = 1200;
+    const TO: u64 = 4800;
+    let (live, mut s, first) = small_pit(TO, 600, 10_000, Some(0), Some(60));
+    let mut live = live.with_reruns().with_swaps(15);
+    let mut pieces: Vec<(u64, Vec<SignedEntry>)> = (0..10)
+        .map(|n| 1500 + 120 * n)
+        .map(|f| (f, s.entries.remove(&Frame(f)).expect("a push every 6 frames")))
+        .collect();
+    drive(&mut live, &mut s, 2400, Some(0), None);
+    live.set_on_loop_cap(16);
+    // The re-run of `late`, brought now, with the present moving on 2 frames each fourth advance. The present after it.
+    let bring = |live: &mut ReplicaImpl<PeWorld>, s: &mut Source, late: Vec<SignedEntry>, mut at: u64| {
+        let swaps = live.reruns().swaps;
+        late.into_iter().for_each(|e| s.add(e));
+        for n in 0..4_000 {
+            at += if n % 4 == 0 { 2 } else { 0 };
+            live.advance(Frame(at), s);
+            if live.reruns().swaps > swaps && live.rerun_idle() {
+                return at;
+            }
+        }
+        panic!("no swap by {at}: {:?}", live.reruns());
+    };
+    let mut at = bring(&mut live, &mut s, vec![first.expect("held back")], 2400);
+    let mut runs = Vec::new();
+    for (f, late) in pieces.drain(..) {
+        while at < f + LATE {
+            at += 2;
+            live.advance(Frame(at), &mut s);
+        }
+        let age = at - f;
+        at = bring(&mut live, &mut s, late, at);
+        runs.push((f, age, live.last_rerun().expect("swapped").base.0));
+    }
+    println!("changes, their ages and where their re-runs began: {runs:?}; {:?}", live.reruns());
+    for (f, age, base) in &runs {
+        assert!(base <= f && f - base <= age / 2 + 60, "the change at {f}, {age} old, re-ran from {base}: {runs:?}");
+    }
+    assert_eq!((live.faults(), live.reruns().no_base), (0, 0), "{:?}", live.reruns());
+    let (mut oracle, mut all, _) = small_pit(TO, 600, 10_000, None, None);
+    let end = (at / K + 2) * K;
+    live.advance(Frame(end), &mut s);
+    oracle.advance(Frame(end), &mut all);
+    assert_eq!(live.vector(), oracle.vector());
+    assert_eq!(live.grid_root(Frame(end)), oracle.grid_root(Frame(end)), "the oracle's line at {end}");
+}
+
 /// The freeze fix's B1 under L4 (@engine-architect's merge review): a follow-up queued while a masked chase runs, with
 /// swaps on. The lanes' late push at 100 starts a masked job from K; while its copy is past 104 and still below P0,
 /// member 3's push at 104 on a resting ball lands below the copy and waits as the follow-up. A masked copy is parked

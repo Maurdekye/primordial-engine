@@ -939,7 +939,7 @@ impl EntrySource for SetSource<'_> {
 
 /// A re-run (P3): frames fed to the job per advance (about 2 s at 60 Hz; engine-architect's lazy feed), frames it
 /// steps per advance while it runs on this thread, frames the base search folds per advance, and the job's own kept
-/// states (one a second, the newest eight).
+/// states (one a second for the newest eight, fewer the older they are: [`crate::rerun::thin_states`]).
 const RERUN_FEED_FRAMES: u64 = 120;
 /// How far the feed runs ahead of the job's own frame (@fable-reviewer on P2-8's replica side): a long absence's
 /// entries, read from the entry log on disk, never wait in the job's queue in memory, which is what that log exists to
@@ -4565,12 +4565,13 @@ impl<W: WorldModel> ReplicaImpl<W> {
             (swap.states.into_iter().filter(|(f, ..)| *f >= tail))
                 .map(|(f, world, image, vector)| (f, RerunState { world, image, vector, registry: registry.clone() })),
         );
-        // B1: the newest state at or below the queued follow-up's change stays, whatever its age: the follow-up's base.
-        let keep = self.rerun_followup.and_then(|f| self.rerun_states.range(..=f).next_back().map(|(g, _)| *g));
-        while self.rerun_states.len() > 2 * RERUN_STATES {
-            let Some(g) = self.rerun_states.keys().copied().find(|g| Some(*g) != keep) else { break };
-            self.rerun_states.remove(&g);
-        }
+        // Thinned out with age as the copy's own are, the earlier copies' with them. B1: the newest state at or below the
+        // queued follow-up's change stays, whatever its age: the follow-up's base. So does the one at or below the
+        // horizon, which a change as old as any still to come starts from.
+        let below = |f: Option<Frame>| f.and_then(|f| self.rerun_states.range(..=f).next_back().map(|(g, _)| *g));
+        let pins = [below(self.rerun_followup), below(self.horizon)];
+        let every = u64::from(self.rate.hz()).max(1);
+        crate::rerun::thin_states(&mut self.rerun_states, t, every, RERUN_STATES, pins, |s| &s.image);
         // The fold marks a state's frame only as it passes it: wind it back below the handed-over states, so the
         // follow-up's base search can take them (else it starts below the earlier job's late entries, and the spans
         // compound). The marks below stay: the set there is unchanged.
