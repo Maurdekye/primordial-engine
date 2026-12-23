@@ -290,6 +290,9 @@ struct Options {
     check_replay: bool,
     /// `--log`: a file that gets every line the console does, prefixed with the time (pe-app's `log`).
     log: Option<std::path::PathBuf>,
+    /// `--watch-shaders`: edited shader files show in the running game ([`watch_shaders`]).
+    #[cfg(feature = "shader-reload")]
+    watch_shaders: bool,
 }
 
 fn options() -> Options {
@@ -320,6 +323,8 @@ fn options() -> Options {
         slow_frame: None,
         check_replay: false,
         log: None,
+        #[cfg(feature = "shader-reload")]
+        watch_shaders: false,
     };
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -380,6 +385,8 @@ fn options() -> Options {
             "--slow-frame" => o.slow_frame = Some(args.next().and_then(|a| a.parse().ok()).unwrap_or_else(|| usage())),
             "--hands" => o.hands = Some(args.next().filter(|h| !h.is_empty()).unwrap_or_else(|| usage())),
             "--check-replay" => o.check_replay = true,
+            #[cfg(feature = "shader-reload")]
+            "--watch-shaders" => o.watch_shaders = true,
             "--log" => o.log = Some(args.next().filter(|p| !p.is_empty()).unwrap_or_else(|| usage()).into()),
             "--inject-fault-at" => {
                 o.inject_fault_at =
@@ -1005,6 +1012,11 @@ fn main() {
         pe_app::err!("pe-app: {r}; the desktop instead");
         status.note(r.reason, NO_VR_NOTE);
     }
+    // Before the first renderer: one made earlier would not follow the files.
+    #[cfg(feature = "shader-reload")]
+    if options.watch_shaders {
+        watch_shaders(&status);
+    }
     let fog = Arc::new(pe_render::fog::Fog::default());
     // pe-api's ports (app.md 3.1) whenever the replica is pe-world's and this machine has a member: the build thread
     // submits its attestations through their edit queue (@engine-architect). The MCP thread only when a
@@ -1543,6 +1555,31 @@ fn preset_refusal(preset: Option<pe_world::preset::Preset>, headless: bool) -> O
             "the game starts in your home now, so --preset is only for --headless runs. Start it without --preset, then \
              open the test course or the tower game from the menu, on the page that lists domains",
         ),
+    }
+}
+
+/// `--watch-shaders` (render.md 6.1): each saved shader file shows in this game within about a second, or the console
+/// and the status line say what is wrong with it, for as long as it is.
+#[cfg(feature = "shader-reload")]
+fn watch_shaders(status: &Arc<StatusLine>) {
+    use pe_render::reload::{Report, SOURCE_DIR, watch};
+    /// A mistake stays up until the file is right: longer than any session.
+    const UNTIL_FIXED: Duration = Duration::from_secs(24 * 3600);
+    let status = status.clone();
+    let say = move |r| match r {
+        Report::Swapped { after } => {
+            pe_app::out!("shaders: reloaded in {} ms", after.as_millis());
+            status.note("Shaders reloaded.", Duration::from_secs(2));
+        }
+        Report::Refused { error } => {
+            pe_app::err!("shaders: the ones before stay: {error}");
+            let first = error.lines().next().unwrap_or_default();
+            status.note(format!("Shader mistake: {}", first.chars().take(120).collect::<String>()), UNTIL_FIXED);
+        }
+    };
+    match watch(std::path::Path::new(SOURCE_DIR), say) {
+        Ok(()) => pe_app::out!("shaders: watching {SOURCE_DIR}"),
+        Err(e) => fail(&format!("--watch-shaders: {e}")),
     }
 }
 

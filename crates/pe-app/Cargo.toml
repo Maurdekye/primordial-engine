@@ -11,6 +11,8 @@ description = "The application: threads, wiring, invites, configuration, the dem
 # given out. The user decided that every format ships (2026-12-22), so scripts/friend-kit/features.txt turns it on for
 # the kits. Without it an M4A is a plain file.
 aac = ["symphonia/aac", "symphonia/isomp4"]
+# `--watch-shaders` (docs/spec/render.md 6.1): development builds only, never a shipped one.
+shader-reload = ["pe-render/shader-reload"]
 steam-audio-trial = ["pe-render/audio-trial", "dep:cpal", "dep:libloading", "dep:sha2"]
 
 [target.'cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))'.dependencies]

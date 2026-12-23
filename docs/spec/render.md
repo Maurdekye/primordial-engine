@@ -418,6 +418,29 @@ impl DepthRange { pub fn xr_depth_info(&self) -> XrDepthInfo; }   // min/max dep
   Box faces have flat normals, so a box's outline can crack at its edges and corners [I]; smoothed shell normals fix
   it if the headset test shows it.
 
+### 6.1 Edited shaders in a running development build
+
+The user, 2026-12-22, approved this for our own test builds. `cargo run -p pe-app --features shader-reload --
+--watch-shaders` starts the game and watches the five shader files in crates/pe-render/src (reload.rs). A saved change
+shows within about a second [I].
+
+- **Never in a released build:** the code is behind the feature `shader-reload`, which scripts/feature_policy.txt
+  forbids in every shipped crate. With the feature, it is still off without the flag.
+- **Only the picture changes.** Nothing here reaches the simulation, so other players notice nothing.
+- **From save to screen:** a thread reads the files ten times a second and takes a change once it has read the same
+  text twice. It checks every variant of the text (naga). Each renderer then makes the new pipelines on a thread of
+  its own, so no frame waits for them, and swaps them in between two frames. Only what an edited file is part of is
+  made again.
+- **A mistake leaves the shaders that were drawing.** The status line shows the file, the line and what is wrong until
+  the file is right; the console also shows the line itself. What only the graphics driver finds is caught the same
+  way.
+- **What needs a rebuild:** anything Rust shares with a shader. A binding whose type or layout changed, or a new one,
+  is refused by name. A number written in both (`GRID_SLICES`) can't be told from any other, so changing one side
+  alone draws wrongly.
+- **What can't be caught:** a shader that never ends. The driver then resets the graphics card.
+- **shaders.rs holds everything made from the shader files,** apart from the buffers and textures, and its `caught`
+  turns wgpu's errors into a message. Custom shaders will need both.
+
 ## 7. Time: interpolation, the drawn time (X8) and rates
 
 - **Frame views arrive at the simulation rate,** a fixed tick set per world within a supported range (60 Hz by

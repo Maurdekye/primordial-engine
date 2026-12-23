@@ -4,8 +4,6 @@
 //!
 //! Display only: nothing here changes what the simulation computes.
 
-use std::collections::BTreeMap;
-
 use bytemuck::{Pod, Zeroable};
 use pe_anim::Transform;
 use pe_anim::math::mat4_mul;
@@ -49,15 +47,7 @@ struct AvatarSlot {
     _pad: u32,
 }
 
-/// The skinned pipelines' shader source, single-view or multiview, after the lighting core.
-fn source(multiview: bool) -> String {
-    let (param, index) = if multiview { (", @builtin(view_index) view: u32", "view") } else { ("", "0u") };
-    format!("{}\n{}", crate::scene::LIT_WGSL, include_str!("skin.wgsl"))
-        .replace("/*VIEW*/", param)
-        .replace("VIEW_INDEX", index)
-}
-
-fn vertex_layout() -> [Option<wgpu::VertexBufferLayout<'static>>; 1] {
+pub(crate) fn vertex_layout() -> [Option<wgpu::VertexBufferLayout<'static>>; 1] {
     const A: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![
         0 => Float32x3, 1 => Float32x3, 2 => Uint8x4, 3 => Float32x4, 4 => Uint8x4
     ];
@@ -100,11 +90,9 @@ pub(crate) struct SkinGpu {
     avatar_cap: u64,
     bgl: wgpu::BindGroupLayout,
     bg: wgpu::BindGroup,
-    module: wgpu::ShaderModule,
-    module_mv: Option<wgpu::ShaderModule>,
-    main_layout: wgpu::PipelineLayout,
-    shadow_pipeline: wgpu::RenderPipeline,
-    pipelines: BTreeMap<(u32, u32, bool), wgpu::RenderPipeline>,
+    /// Its pipelines' layouts, in the scene pass and in the shadow pass (shaders.rs makes the pipelines).
+    pub(crate) main_layout: wgpu::PipelineLayout,
+    pub(crate) shadow_layout: wgpu::PipelineLayout,
     /// Avatars uploaded this frame: the instance count to draw.
     count: u32,
     /// How many of them, the first ones, aren't the own fox.
@@ -129,13 +117,11 @@ fn forearm_or_hand(asset: &AvatarAsset) -> Vec<bool> {
 }
 
 impl SkinGpu {
-    /// Called under the creation lock (gpu.rs), as the scene's own shaders are.
     pub(crate) fn new(
         device: &wgpu::Device,
         globals_bgl: &wgpu::BindGroupLayout,
         shadow_bgl: &wgpu::BindGroupLayout,
         asset: &AvatarAsset,
-        shadow_format: wgpu::TextureFormat,
     ) -> SkinGpu {
         let entry = |binding| wgpu::BindGroupLayoutEntry {
             binding,
@@ -160,32 +146,6 @@ impl SkinGpu {
             label: Some("skin shadow"),
             bind_group_layouts: &[Some(globals_bgl), None, Some(&bgl)],
             immediate_size: 0,
-        });
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("pe-render skin"),
-            source: wgpu::ShaderSource::Wgsl(source(false).into()),
-        });
-        let shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("skin shadow"),
-            layout: Some(&shadow_layout),
-            vertex: wgpu::VertexState {
-                module: &module,
-                entry_point: Some("vs_skin_shadow"),
-                compilation_options: Default::default(),
-                buffers: &vertex_layout(),
-            },
-            primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: shadow_format,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                stencil: Default::default(),
-                bias: wgpu::DepthBiasState { constant: 2, slope_scale: 2.0, clamp: 0.0 },
-            }),
-            multisample: Default::default(),
-            fragment: None,
-            multiview_mask: None,
-            cache: None,
         });
         // Two vec4s per slot per palette: base RGB and metalness, then emissive RGB and roughness (skin.wgsl).
         let flat: Vec<[f32; 4]> = asset
@@ -231,11 +191,8 @@ impl SkinGpu {
             avatar_cap,
             bgl,
             bg,
-            module,
-            module_mv: None,
             main_layout,
-            shadow_pipeline,
-            pipelines: BTreeMap::new(),
+            shadow_layout,
             count: 0,
             others: 0,
             matrices: Vec::new(),
@@ -308,84 +265,22 @@ impl SkinGpu {
         self.count
     }
 
-    /// The scene pipeline for a target, made on first use (call under the creation lock: D3D12 compiles here).
-    pub(crate) fn ensure_pipeline(
-        &mut self,
-        device: &wgpu::Device,
-        key: (u32, u32, bool),
-        format: wgpu::TextureFormat,
-        depth_format: wgpu::TextureFormat,
-    ) {
-        if self.pipelines.contains_key(&key) {
-            return;
-        }
-        let (_, samples, multiview) = key;
-        if multiview && self.module_mv.is_none() {
-            self.module_mv = Some(device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("pe-render skin, multiview"),
-                source: wgpu::ShaderSource::Wgsl(source(true).into()),
-            }));
-        }
-        let module = if multiview { self.module_mv.as_ref().expect("made above") } else { &self.module };
-        let p = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("skin"),
-            layout: Some(&self.main_layout),
-            vertex: wgpu::VertexState {
-                module,
-                entry_point: Some("vs_skin"),
-                compilation_options: Default::default(),
-                buffers: &vertex_layout(),
-            },
-            primitive: wgpu::PrimitiveState { cull_mode: Some(wgpu::Face::Back), ..Default::default() },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: depth_format,
-                depth_write_enabled: Some(true),
-                // Reverse Z, as the scene.
-                depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: wgpu::MultisampleState { count: samples, ..Default::default() },
-            fragment: Some(wgpu::FragmentState {
-                module,
-                entry_point: Some("fs_skin"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
-            }),
-            multiview_mask: multiview.then(|| std::num::NonZeroU32::new(0b11).expect("non-zero")),
-            cache: None,
-        });
-        self.pipelines.insert(key, p);
-    }
-
-    /// Draw this frame's avatars, or some of them, in a scene pass whose groups 0 and 1 are bound. Returns the draw
-    /// calls.
-    pub(crate) fn draw(&self, rp: &mut wgpu::RenderPass<'_>, key: (u32, u32, bool), which: Foxes) -> u32 {
+    /// Draw this frame's avatars, or some of them, with `pipeline`: in a scene pass whose groups 0 and 1 are bound, or in
+    /// the shadow pass with group 0 bound. Returns the draw calls.
+    pub(crate) fn draw(&self, rp: &mut wgpu::RenderPass<'_>, pipeline: &wgpu::RenderPipeline, which: Foxes) -> u32 {
         let which = match which {
             Foxes::All => 0..self.count,
             Foxes::Others => 0..self.others,
             Foxes::Own => self.others..self.count,
         };
-        let Some(p) = self.pipelines.get(&key).filter(|_| !which.is_empty()) else { return 0 };
-        rp.set_pipeline(p);
-        self.draw_with(rp, which);
-        1
-    }
-
-    /// Draw this frame's avatars into the shadow map, in a pass whose group 0 is bound.
-    pub(crate) fn draw_shadow(&self, rp: &mut wgpu::RenderPass<'_>) -> u32 {
-        if self.count == 0 {
+        if which.is_empty() {
             return 0;
         }
-        rp.set_pipeline(&self.shadow_pipeline);
-        self.draw_with(rp, 0..self.count);
-        1
-    }
-
-    fn draw_with(&self, rp: &mut wgpu::RenderPass<'_>, which: std::ops::Range<u32>) {
+        rp.set_pipeline(pipeline);
         rp.set_bind_group(2, &self.bg, &[]);
         rp.set_vertex_buffer(0, self.vb.slice(..));
         rp.set_index_buffer(self.ib.slice(..), wgpu::IndexFormat::Uint16);
         rp.draw_indexed(0..self.n, 0, which);
+        1
     }
 }
