@@ -666,11 +666,14 @@ A change feed with a cursor. `Filter`:
   (5.1), each affected change of the caller's resolves once, explicitly, as `unknown` with `repaired_at` (the cut
   it was repaired to), never left pending: whether it happened is not known, so the agent re-reads the state by
   query. A client matching on status must handle `unknown`.
-- `session`: members joining and leaving (`joined`, `left`, once that is settled; whoever is there when this machine
-  first catches up isn't reported as joined), this machine having been behind for a second (`catching_up`) and being back
-  (`caught_up`), the newest settled frame when it moves (the `settled` event), the
+- `session`: tells changes only, so read `session` first for how things stand. Other members joining and leaving
+  (`joined`, `left`, once that is settled; whoever is there when this machine first catches up isn't reported as joined,
+  and this machine's own member never is, nor as left), this machine having been behind the present for a second
+  (`catching_up`, whatever `sync` says of a pair) and being back (`caught_up`, which also comes the first time it catches
+  up, however soon), the newest settled frame when it moves (the `settled` event), the
   replica's health when it changes (`health_changed`, 5.1), `scripts_not_running` `{count}` when `session`'s list of that
-  name changes (5.1; the list says which and why), and `corrections_unlisted` `{from, to, repaired_at}`
+  name changes in a script or a reason (5.1; the list says which and why; `count` 0: every script runs here again), and
+  `corrections_unlisted` `{from, to, repaired_at}`
   when a repair re-stepped frames below the window whose verdicts are compared (5.1): verdicts in `[from, to)` may
   have changed and aren't itemised. Each change still tracked with a step there comes once in `mine` as `unknown`
   with `repaired_at` (an edit no longer known to have happened is `retracted` in `changes`); re-read the state by

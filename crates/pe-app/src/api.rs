@@ -172,8 +172,11 @@ struct Told {
     members: BTreeSet<MemberKey>,
     /// Since when this machine has been behind, and whether that was told.
     behind: Option<(Instant, bool)>,
-    /// The scripts it can't run: the attester's, then the runner's.
-    not_running: [Vec<(AssetId, Frame, String)>; 2],
+    /// Whether it was ever told as caught up.
+    caught_up: bool,
+    /// The scripts it can't run and why, as [`Inner::not_running`] lists them. Not since when: that moves while the
+    /// author's own commit is predicted.
+    not_running: Vec<(AssetId, String)>,
 }
 
 impl Inner {
@@ -309,13 +312,14 @@ impl ApiShared {
 
     /// What `watch`'s `session` is told since the last call (api.md 5.4), at each publication: who joined and who left, once
     /// that is settled; this machine falling behind for a while, and being back; and that other scripts don't run here now.
-    /// Whoever is there when this machine first catches up never joined.
+    /// Whoever is there when this machine first catches up never joined, and it never tells of its own player: its admission
+    /// can settle after it has caught up. The first time it catches up is always told, however soon: a change refused as
+    /// `not_ready` says to wait for that.
     pub fn session_news(&self, now: Instant) -> Vec<SessionEvent> {
         let mut g = self.lock();
         let mut news = Vec::new();
-        let playing = |g: &Inner| -> Vec<MemberKey> {
-            g.agreed.members().map(|(k, _)| k).filter(|k| *k != MemberKey::LOGIC).collect()
-        };
+        let others = |k: &MemberKey| *k != MemberKey::LOGIC && Some(*k) != self.facts.me;
+        let playing = |g: &Inner| -> Vec<MemberKey> { g.agreed.members().map(|(k, _)| k).filter(others).collect() };
         let members = playing(&g);
         if !members.iter().eq(&g.told.members) {
             let members: BTreeSet<MemberKey> = members.into_iter().collect();
@@ -328,7 +332,8 @@ impl ApiShared {
             g.told.members = members;
         }
         if g.caught_up {
-            if let Some((_, true)) = g.told.behind.take() {
+            let first = !std::mem::replace(&mut g.told.caught_up, true);
+            if matches!(g.told.behind.take(), Some((_, true))) || first {
                 news.push(SessionEvent::CaughtUp);
             }
         } else {
@@ -338,9 +343,10 @@ impl ApiShared {
                 news.push(SessionEvent::CatchingUp);
             }
         }
-        if g.told.not_running[0] != g.scripts_not_running || g.told.not_running[1] != g.runner_not_running {
-            g.told.not_running = [g.scripts_not_running.clone(), g.runner_not_running.clone()];
-            let count = u32::try_from(g.not_running().count()).unwrap_or(u32::MAX);
+        if !g.not_running().map(|(a, _, why)| (a, why)).eq(g.told.not_running.iter().map(|(a, why)| (a, why))) {
+            let now: Vec<_> = g.not_running().map(|(a, _, why)| (*a, why.clone())).collect();
+            let count = u32::try_from(now.len()).unwrap_or(u32::MAX);
+            g.told.not_running = now;
             news.push(SessionEvent::ScriptsNotRunning { count });
         }
         news
@@ -652,7 +658,8 @@ mod tests {
     /// back, and that a script stopped or started running here. Each once, and nothing while nothing changes.
     #[test]
     fn a_watcher_of_the_session_is_told_what_changes_once() {
-        let s = ApiShared::new(snap(0), facts());
+        let me = MemberKey([9; 32]);
+        let s = ApiShared::new(snap(0), Facts { me: Some(me), ..facts() });
         let start = Instant::now();
         let at = |ms: u64| start + Duration::from_millis(ms);
         let with = |frame: u64, keys: &[u8]| {
@@ -684,7 +691,9 @@ mod tests {
         s.caught_up(true);
         assert_eq!(s.session_news(at(6500)), []);
 
-        s.agreed(with(20, &[1, 2, 3]));
+        s.agreed(with(15, &[1, 2, 9]));
+        assert_eq!(s.session_news(at(6550)), [], "its own admission, settled only now");
+        s.agreed(with(20, &[1, 2, 3, 9]));
         assert_eq!(who(s.session_news(at(6600))), [joined(3)]);
         s.agreed(with(30, &[1, 3, 4]));
         assert_eq!(who(s.session_news(at(6700))), [joined(4), (MemberId::from(MemberKey([2; 32])), false)]);
@@ -698,11 +707,26 @@ mod tests {
         s.runner_not_running(vec![row(1, "not held"), row(2, "it faulted")]);
         assert_eq!(s.session_news(at(7000)), count(2));
         assert_eq!(s.session_news(at(7100)), []);
+        // Nothing that `session` shows: the runner's reason for the one that isn't built here, and only since when.
+        s.runner_not_running(vec![row(1, "it faulted"), row(2, "it faulted")]);
+        assert_eq!(s.session_news(at(7110)), []);
+        s.scripts_not_running(vec![([1; 32], Frame(6), "not built here".to_string())]);
+        assert_eq!(s.session_news(at(7120)), []);
         s.runner_not_running(vec![row(1, "not held"), row(2, "it won't bind")]);
         assert_eq!(s.session_news(at(7200)), count(2), "another reason is news too");
         s.scripts_not_running(vec![]);
         s.runner_not_running(vec![]);
         assert_eq!(s.session_news(at(7300)), count(0));
+
+        // Caught up at once: an agent whose change was refused before that waits for it.
+        let s = ApiShared::new(snap(0), facts());
+        assert_eq!(s.session_news(at(0)), []);
+        s.caught_up(true);
+        assert_eq!(s.session_news(at(500)), [SessionEvent::CaughtUp]);
+        s.caught_up(false);
+        assert_eq!(s.session_news(at(1000)), []);
+        s.caught_up(true);
+        assert_eq!(s.session_news(at(1500)), [], "only the first time");
     }
 
     #[test]
