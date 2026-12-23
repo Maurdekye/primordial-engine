@@ -3123,7 +3123,8 @@ fn in_a_gap(h: u64) -> (ReplicaImpl<PeWorld>, Source, u64, u64) {
     s.changed = None;
     let (mut oracle, mut all, _) = small_pit(400, 16, 10_000, None, None);
     oracle.advance(Frame(160), &mut all);
-    let import = full_import(&mut oracle, &mut all, &cut_at(&all, 5000, 48));
+    let c48 = cut_at(&all, 5000, 48);
+    let import = full_import(&mut oracle, &mut all, &c48);
     let (g, theirs) = (import.cut.at.frame, import.target_root);
     s.kept = Frame(160);
     assert_eq!(live.rerun_from_signed(g, theirs, import, &s), Ok(theirs));
