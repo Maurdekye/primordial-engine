@@ -14024,7 +14024,9 @@ pub(crate) mod tests {
             for sim in &mut founders {
                 sim.tick(now).expect("ticked");
             }
-            pace_while_held(&founders);
+            if works(founders.iter().chain(&b_sim)) {
+                pace_while_open();
+            }
             let w = written.lock().expect("the written entries").clone();
             if let Some(bs) = &mut b_sim {
                 let _ = bs.tick(now);
@@ -14259,7 +14261,9 @@ pub(crate) mod tests {
             let now = clock.host_time_of(Frame(f));
             hub.now.store(now.0, Ordering::SeqCst);
             a_sim.tick(now).expect("ticked");
-            pace_while_held([&a_sim]);
+            if works([&a_sim].into_iter().chain(&b_sim)) {
+                pace_while_open();
+            }
             let w = written.lock().expect("the written entries").clone();
             if let Some(b_sim) = &mut b_sim {
                 let _ = b_sim.tick(now);
@@ -14339,7 +14343,9 @@ pub(crate) mod tests {
             for sim in &mut founders {
                 sim.tick(now).expect("ticked");
             }
-            pace_while_held(&founders);
+            if works(founders.iter().chain(&b_sim)) {
+                pace_while_open();
+            }
             let w = written.lock().expect("the written entries").clone();
             if f == 15 * hz {
                 old_hands = hands_of(&founders[0], b);
