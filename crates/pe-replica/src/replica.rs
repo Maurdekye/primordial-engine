@@ -8822,7 +8822,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
             // mask may keep bodies out of the physics.
             let masked = self.config.masked_jobs || self.physics.parked().is_some();
             if self.world.scripted() || !masked {
+                let t = at();
                 self.write_motion(next);
+                stage.motion = t.map_or(0, costs::since);
             }
         }
         // M2 F6, step 4's fix 1 (@engine-architect): a masked chase roots only signature frames, where the replaced
