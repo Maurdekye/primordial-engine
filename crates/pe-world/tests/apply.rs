@@ -349,7 +349,7 @@ fn ids_do_not_depend_on_order() {
     let x = [created(&apply(&mut w1, &ea).0), created(&apply(&mut w1, &eb).0)];
     let y = [created(&apply(&mut w2, &eb).0), created(&apply(&mut w2, &ea).0)];
     assert_eq!((x[0][0], x[1][0]), (y[1][0], y[0][0]));
-    assert_eq!(w1.store().objects(), w2.store().objects());
+    assert!(w1.store().objects().eq(w2.store().objects()));
     // Replaying an entry is an id collision: refused.
     assert_eq!(refused(&apply(&mut w1, &ea).0), (Some(0), Reason::Exists(x[0][0])));
     // Two ops with one New index overlap.
@@ -961,7 +961,7 @@ fn a_merge_re_apply_takes_o_s_verdict_on_the_shape_limit() {
     let gone = entry(&mut f.a, &tx(vec![Op::Delete { id: Target::Existing(ball) }]));
     assert!(matches!(apply(&mut f.w, &gone).0, Outcome::Applied { .. }));
     let red = Appearance { base: [1.0, 0.0, 0.0, 1.0], ..Default::default() };
-    let first = f.w.store().column::<pe_world::components::Shape>().0[0];
+    let first = f.w.store().iter::<pe_world::components::Shape>().next().expect("a shape").0;
     let colour = entry(&mut f.a, &tx(vec![Op::SetRow { id: Target::Existing(first), row: row(red) }]));
     let theirs = Reason::TooManyShapes { limit: LIMIT as u32, count: LIMIT as u32 + 7 };
     let before = state(&f.w);

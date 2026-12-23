@@ -542,9 +542,7 @@ impl World {
         // The world's limits (7.1): only an admin changes them (as governance), and never to 0 or past the ceiling, so
         // neither a guest nor a typo can wedge the world (@world-model). World logic sets them at
         // genesis.
-        if work.store.registry().get(ids::LIMITS).is_some()
-            && work.store.column_raw(ids::LIMITS) != self.store.column_raw(ids::LIMITS)
-        {
+        if work.store.registry().get(ids::LIMITS).is_some() && !work.store.same_rows(&self.store, ids::LIMITS) {
             if !src.author.is_logic() && !self.permits(src.author, perm::ADMIN) {
                 return Err((None, Reason::NoPermission));
             }
@@ -563,9 +561,7 @@ impl World {
         // author passes only because it is world logic at genesis (presets' drafts): `MemberKey::LOGIC` is the
         // all-zero key, a small-order point `verify_strict` refuses, so no member's or script's entry can carry it
         // (@design-reviewer's L1).
-        if work.store.registry().get(ids::ACCESS).is_some()
-            && work.store.column_raw(ids::ACCESS) != self.store.column_raw(ids::ACCESS)
-        {
+        if work.store.registry().get(ids::ACCESS).is_some() && !work.store.same_rows(&self.store, ids::ACCESS) {
             if !src.author.is_logic() && !self.permits(src.author, perm::ADMIN) {
                 return Err((None, Reason::NoPermission));
             }
@@ -580,7 +576,7 @@ impl World {
         // of the row, which would lose a crossing invite or bring back a key just removed (@fable-reviewer's 1).
         if work.store.registry().get(ids::INVITED).is_some()
             && !src.author.is_logic()
-            && work.store.column_raw(ids::INVITED) != self.store.column_raw(ids::INVITED)
+            && !work.store.same_rows(&self.store, ids::INVITED)
         {
             return Err((None, invalid()));
         }
@@ -833,7 +829,7 @@ impl World {
                 for d in modes {
                     let desc = components.iter().find(|c| c.id() == d.component).ok_or_else(invalid)?;
                     let f = desc.fields().get(usize::from(d.field)).ok_or_else(invalid)?;
-                    let script = desc.name() != crate::script::TAG_NAME;
+                    let script = ![crate::script::TAG_NAME, crate::script::MARKS_NAME].contains(&desc.name());
                     if !script
                         || !crate::per_player::eligible(d.component, false, f)
                         || !crate::per_player::selector_fits(d.row.selector, f)
@@ -1295,6 +1291,8 @@ impl World {
         self.store.destroy(o).map_err(|_| invalid())?;
         crate::per_player::bury(&mut self.per_player, &mut stones);
         let t = Arc::make_mut(&mut self.tombstones);
+        // The edit's check of the table's size asks for it below ([`crate::tree::tombstones_record_len`]).
+        t.keep_len(self.store.registry());
         for (d, s) in stones {
             t.insert(d, s);
         }
@@ -1389,8 +1387,9 @@ impl World {
                 (self.store.parent(x).and_then(|q| map.get(&q).copied()), None)
             };
             self.create_at(id, p, at, cx.author, v).map_err(|_| invalid())?;
-            for desc in registry.iter().filter(|d| d.id() != ComponentId::NODE && d.id() != ids::BODY_STATE) {
-                let c = desc.id();
+            let skip = |c: ComponentId| c == ComponentId::NODE || c == ids::BODY_STATE || self.is_marks(c);
+            let copied: Vec<ComponentId> = registry.iter().map(|d| d.id()).filter(|&c| !skip(c)).collect();
+            for c in copied {
                 // A song's copy goes on in step with it, or from its stored place if the source is only stored (3.2).
                 let Some(row) = self.settled_row(cx.frame, c, x) else { continue };
                 let row = match (j, orphan_base) {
@@ -1429,15 +1428,14 @@ impl World {
         // (@design-reviewer's Medium 1). Bounded by the number of tombstones, so corrupt records cannot loop.
         let limit = self.tombstones.len();
         let mut kids: BTreeMap<ObjectId, Vec<(u32, ObjectId)>> = BTreeMap::new();
-        for (&x, t) in self.tombstones.iter() {
-            if x != id && t.by == root.by {
+        for (x, t) in self.tombstones.of_delete(&root.by) {
+            if x != id {
                 // The scan's read (9.3, H1): every tombstone of the same delete. One of another delete's can't join
                 // the subtree, whatever else it holds [I]: noting those too would remove from W, at a put-back, an
                 // object W has and O holds a tombstone for.
                 self.store.note(pe_sim::StoreRead::Exists(x));
             }
             if x != id
-                && t.by == root.by
                 && let Some(p) = t.parent
             {
                 kids.entry(p).or_default().push((t.place, x));
@@ -1563,8 +1561,8 @@ impl World {
         self.end_frame_inputs(frame);
         self.end_frame_players(frame);
         self.members_before = None;
-        if self.tombstones.values().any(|t| t.expires <= frame) {
-            Arc::make_mut(&mut self.tombstones).retain(|_, t| t.expires > frame);
+        if self.tombstones.due(frame) {
+            Arc::make_mut(&mut self.tombstones).expire(frame);
         }
         end
     }
@@ -1654,14 +1652,7 @@ impl World {
 
     /// The owner of the nearest `Protection` at or above `id`. Iterative and bounded (3.3).
     pub(crate) fn protected_by(&self, id: ObjectId) -> Option<MemberKey> {
-        let mut at = id;
-        for _ in 0..=DEPTH_LIMIT_MAX {
-            if let Some(p) = self.store.get::<Protection>(at) {
-                return Some(p.owner);
-            }
-            at = self.store.parent(at)?;
-        }
-        None
+        protector(&self.store, id)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1675,7 +1666,7 @@ impl World {
         bytes: &[u8],
         creating: bool,
     ) -> Result<(), Reason> {
-        if instance != 0 || !edit_writable(c) || self.store.registry().get(c).is_none() {
+        if instance != 0 || !edit_writable(c) || self.is_marks(c) || self.store.registry().get(c).is_none() {
             return Err(invalid_field(c, u32::MAX));
         }
         if hand_only(c) {
@@ -1837,7 +1828,7 @@ impl World {
         let bad = || invalid_field(c, u32::from(field));
         let desc = self.store.registry().get(c).ok_or_else(bad)?;
         let f = desc.fields().get(field as usize).ok_or_else(bad)?;
-        if !crate::per_player::eligible(c, self.is_tag(c), f)
+        if !crate::per_player::eligible(c, self.is_tag(c) || self.is_marks(c), f)
             || mode.is_some_and(|m| {
                 !crate::per_player::selector_fits(m.selector, f) || !crate::per_player::value_fits(&m, f)
             })
@@ -1863,8 +1854,8 @@ impl World {
             return Ok(());
         }
         if prior.is_none() {
-            for k in self.per_player.modes.keys().filter(|k| k.object == Some(id)) {
-                self.note_table(crate::putback::Read::Mode(*k));
+            for (k, _) in self.per_player.modes.of(id) {
+                self.note_table(crate::putback::Read::Mode(k));
             }
             if self.per_player.object_rows(id) >= MAX_PER_OBJECT {
                 return Err(bad());
@@ -1877,7 +1868,8 @@ impl World {
         };
         // What the field is now on the object, the component-wide row included.
         if t.mode_of(id, c, field).is_none_or(|m| m.mode != Mode::Decoupled) {
-            t.feed.retain(|k, _| !(k.object == id && k.component == c && k.field == field));
+            let gone: Vec<_> = t.feed.of(id).map(|(k, _)| k).filter(|k| k.component == c && k.field == field).collect();
+            gone.iter().for_each(|k| drop(t.feed.remove(k)));
         }
         cx.undo.push(Op::SetFieldMode { id: Target::Existing(id), component: c, field, mode: prior });
         Ok(())
@@ -1933,7 +1925,12 @@ impl World {
         instance: u16,
         tag: u128,
     ) -> Result<(), Reason> {
-        if instance != 0 || !edit_writable(c) || c == ids::SIM_SIZE || self.store.registry().get(c).is_none() {
+        if instance != 0
+            || !edit_writable(c)
+            || c == ids::SIM_SIZE
+            || self.is_marks(c)
+            || self.store.registry().get(c).is_none()
+        {
             return Err(invalid_field(c, u32::MAX));
         }
         if hand_only(c) {
@@ -1973,6 +1970,17 @@ impl World {
             cx.undo_pre.remove(&(id, c));
         }
         self.store.remove_raw(c, id).map_err(|e| self.store_reason(c, e))?;
+        // A script's marks go with its tag: what happens to the object while the script isn't on it counts as seen (logic.md
+        // 3.5b).
+        if self.is_tag(c) {
+            let of = self.script_asset(c);
+            let marks: Vec<_> = self.marks().into_iter().filter(|&m| self.script_asset(m) == of).collect();
+            for m in marks {
+                if self.store.remove_raw(m, id).map_err(|e| self.store_reason(m, e))? {
+                    cx.fp.rows.push((id, m));
+                }
+            }
+        }
         if before.edited() {
             cx.overwrote.push(from_row_version(before));
         }
@@ -2112,4 +2120,16 @@ fn node_version(n: &Node) -> Version {
 
 fn read_pod<T: bytemuck::Pod>(b: &[u8]) -> Option<T> {
     (b.len() == size_of::<T>()).then(|| bytemuck::pod_read_unaligned(b))
+}
+
+/// Whose object `id` is (7.8): its own `Protection`'s owner, else its nearest protected ancestor's.
+pub(crate) fn protector(store: &pe_sim::SimStore, id: ObjectId) -> Option<MemberKey> {
+    let mut at = id;
+    for _ in 0..=DEPTH_LIMIT_MAX {
+        if let Some(p) = store.get::<Protection>(at) {
+            return Some(p.owner);
+        }
+        at = store.parent(at)?;
+    }
+    None
 }

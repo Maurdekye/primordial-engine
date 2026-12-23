@@ -301,7 +301,8 @@ fn fixture_hit(
 ) {
     // Exercise the same queue with a presented hand or object and a tone
     // fixture. Neither writes an event into the world or the render effect gate.
-    let source = (display.all(view).iter())
+    let shown = display.all(view);
+    let source = (shown.iter())
         .filter_map(|object| {
             let meta = view.object(object.id)?;
             let distance = offset_vec(object.pose.pos - listener.pos).length();

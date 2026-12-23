@@ -61,7 +61,7 @@ fn world(copies: &[&Copy], rule: Rule, born: &[u64]) -> (SimStore, Logic, Object
     let mut registry = Registry::new();
     registry.register_type::<pe_world::components::Light>().unwrap();
     let m = run::read_manifest(&Script::load(&e, s, wasm()).unwrap()).unwrap();
-    let own: Vec<_> = m.components.iter().filter(|c| !c.name.starts_with("pe.")).cloned().collect();
+    let own: Vec<_> = m.components.iter().filter(|c| pe_logic::manifest::is_own(&c.name)).cloned().collect();
     for c in copies {
         registry.register(ComponentDesc::new(c.tag, "pe.tag", Vec::new()).unwrap()).unwrap();
         for (d, &id) in own.iter().zip(&c.ids) {

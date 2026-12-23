@@ -376,6 +376,13 @@ impl Registry {
         self.comps.get(&id)
     }
 
+    /// The components only one of the two has, or has otherwise.
+    pub fn differ(&self, other: &Registry) -> Vec<ComponentId> {
+        let gone = other.iter().map(ComponentDesc::id).filter(|c| self.get(*c).is_none());
+        let not_same = self.iter().filter(|d| other.get(d.id()) != Some(*d)).map(ComponentDesc::id);
+        not_same.chain(gone).collect()
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = &ComponentDesc> {
         self.comps.values()
     }

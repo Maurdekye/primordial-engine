@@ -730,6 +730,9 @@ pub struct RerunCounts {
     /// ([`pe_seams::ResimRouting::resting_wrong`]).
     pub resting_checked: u64,
     pub resting_wrong: u64,
+    /// [`crate::world::WorldModel::check_kept`]'s counts ([`pe_seams::ResimRouting::kept_wrong`]).
+    pub kept_checked: u64,
+    pub kept_wrong: u64,
     /// R2's known limit: frames re-stepped inline by rollbacks for changes below a standing swap's T, which roll the
     /// live line back to T (P3's path, not routed).
     pub below_swap_frames: u64,

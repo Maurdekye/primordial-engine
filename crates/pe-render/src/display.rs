@@ -29,7 +29,7 @@ use pe_seams::{
 };
 
 use crate::camera::ViewVolume;
-use crate::drawn_time::{DrawnTime, extrapolate, resolve, resolve_head};
+use crate::drawn_time::{DrawnTime, extrapolate, resolve_from, resolve_head};
 use crate::near::Near;
 use crate::pose::{WorldPose, angle_of, offset_vec, rig_to_world};
 use crate::{DisplayHand, LocalPresentation};
@@ -400,8 +400,12 @@ pub struct DisplayFrame {
 impl DisplayFrame {
     /// How `id` is drawn in this frame, which was made from `view`. `None` if the view hasn't got it.
     pub fn object(&self, view: &FrameView, id: ObjectId) -> Option<DrawnObject> {
-        let o = view.object(id)?;
-        Some(self.unrested(id).cloned().unwrap_or_else(|| DrawnObject::at_rest(o)))
+        view.object(id).map(|o| self.of(o))
+    }
+
+    /// How `o`, an object of the view this frame was made from, is drawn in it.
+    pub fn of(&self, o: &ViewObject) -> DrawnObject {
+        self.unrested(o.id).cloned().unwrap_or_else(|| DrawnObject::at_rest(o))
     }
 
     /// `id`, if it isn't at rest.
@@ -542,10 +546,11 @@ impl DisplayLayer {
         self.history.back()
     }
 
-    fn resolve_in(&self, hist: &[&FrameView], id: ObjectId, t_draw: HostTime) -> (Option<WorldPose>, f64) {
+    /// Where `n`, an object of the newest view of `hist`, is at `t_draw`.
+    fn resolve_in(&self, hist: &[&FrameView], n: &ViewObject, t_draw: HostTime) -> (Option<WorldPose>, f64) {
         let subs = &self.substitutes;
         let pose_of = |v: &FrameView, o: &ViewObject| subs.get(&(o.id, v.frame)).copied().unwrap_or(WorldPose::of(o));
-        let r = resolve(&self.rule(), hist, id, t_draw, &pose_of);
+        let r = resolve_from(&self.rule(), hist, n, t_draw, &pose_of);
         (r.pose, r.span)
     }
 
@@ -611,7 +616,7 @@ impl DisplayLayer {
         }
         let unrested: Vec<ObjectId> = self.objects.keys().copied().collect();
         for o in unrested.iter().filter_map(|id| newest.object(*id)) {
-            let (target, _) = self.resolve_in(&hist, o.id, t_draw);
+            let (target, _) = self.resolve_in(&hist, o, t_draw);
             let Some(target) = target else { continue };
             let st = self.objects.get_mut(&o.id).expect("among them");
             st.components.retain(|c| !c.done(now));
@@ -710,7 +715,8 @@ impl DisplayLayer {
         // rule then resolves it to its place in the view.
         let oldest = self.taken + 1 - self.history.len() as u64;
         self.objects.retain(|id, st| {
-            newest.object(*id).is_some_and(|o| self.none_rest || !(st.changed <= oldest && st.rests(o)))
+            // One that is gone has no state since the view it went with (`takes`).
+            self.none_rest || st.changed > oldest || newest.object(*id).is_some_and(|o| !st.rests(o))
         });
         let rule = self.rule();
         let heads = newest
@@ -826,10 +832,9 @@ impl DisplayLayer {
                 st.pending.clear();
                 continue;
             }
-            if prev.object(o.id).is_none() {
-                continue; // new to the view: nothing to correct from
-            }
-            let (target_now, _) = self.resolve_in(&new_hist, o.id, t_draw);
+            // New to the view: nothing to correct from.
+            let Some(before) = prev.object(o.id) else { continue };
+            let (target_now, _) = self.resolve_in(&new_hist, o, t_draw);
             let Some(target_now) = target_now else { continue };
             if was_own
                 && o.flags.contains(ViewFlags::RELEASED_LOCAL)
@@ -859,7 +864,7 @@ impl DisplayLayer {
                 // reaches this view. Its pose there is replaced by the old timeline's continuation; the
                 // difference blends from that moment (activate_pending).
                 if corrected {
-                    let base = prev.object(o.id).expect("checked").clone();
+                    let base = before.clone();
                     let cont = extrapolate(&base, view.sim_time.secs_since(prev.sim_time));
                     let st = self.objects.get_mut(&o.id).expect("made above");
                     st.pending.push(Pending {
@@ -878,7 +883,7 @@ impl DisplayLayer {
                     let pose_of =
                         |v: &FrameView, x: &ViewObject| subs.get(&(x.id, v.frame)).copied().unwrap_or(WorldPose::of(x));
                     let rule = self.rule();
-                    let r = resolve(&rule, &old_hist, o.id, t_draw, &pose_of);
+                    let r = resolve_from(&rule, &old_hist, before, t_draw, &pose_of);
                     (r.pose, r.span)
                 };
                 let Some(old_target) = old_target else { continue };
@@ -959,7 +964,7 @@ impl DisplayLayer {
             if was_own {
                 self.counters.hold_ends += 1;
             }
-            let (Some(target_now), _) = self.resolve_in(hist, o.id, t_draw) else { continue };
+            let (Some(target_now), _) = self.resolve_in(hist, o, t_draw) else { continue };
             // The old components were offsets from targets that no longer exist; the new one carries the whole
             // difference from the drawn pose, so nothing moves now.
             self.objects.get_mut(&o.id).expect("checked").components.clear();
@@ -995,7 +1000,7 @@ impl DisplayLayer {
             // corrected one are on the new timeline too, so the old prediction can't be read from them.)
             self.substitutes.remove(&(id, p.frame));
             let old_target = extrapolate(&p.base, t_draw.secs_since(p.base_time));
-            let (Some(new_target), _) = self.resolve_in(hist, id, t_draw) else { continue };
+            let (Some(new_target), _) = self.resolve_in(hist, o, t_draw) else { continue };
             let drawn_before = apply(old_target, self.objects[&id].offset(now));
             self.correct(o, old_target, drawn_before, new_target, true, false, p.deep, now, volumes);
         }

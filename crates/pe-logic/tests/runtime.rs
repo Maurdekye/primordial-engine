@@ -19,6 +19,8 @@ struct Spec {
     extra_export: Option<&'static str>,
     skip_run_export: bool,
     table: bool,
+    /// More functions after deep(): this many of this body, each with one i32 and one f64 local, no parameters or results.
+    more: (usize, Vec<Instruction<'static>>),
 }
 
 fn build(s: Spec) -> Vec<u8> {
@@ -42,7 +44,7 @@ fn build(s: Spec) -> Vec<u8> {
         m.section(&im);
     }
     let mut f = FunctionSection::new();
-    for ty in [0, 1, 2, 3, 4, 4] {
+    for ty in [0, 1, 2, 3, 4, 4].into_iter().chain(std::iter::repeat_n(4, s.more.0)) {
         f.function(ty);
     }
     m.section(&f);
@@ -138,6 +140,14 @@ fn build(s: Spec) -> Vec<u8> {
     d.instruction(&Instruction::Call(ni + 5));
     d.instruction(&Instruction::End);
     c.function(&d);
+    for _ in 0..s.more.0 {
+        let mut f = Function::new([(1, ValType::I32), (1, ValType::F64)]);
+        for i in &s.more.1 {
+            f.instruction(i);
+        }
+        f.instruction(&Instruction::End);
+        c.function(&f);
+    }
     m.section(&c);
     m.finish()
 }
@@ -472,4 +482,205 @@ fn fault_codes_are_the_published_table() {
         assert_eq!(f.code(), code, "{f:?}");
         assert_eq!(f.code().is_some(), f.is_deterministic(), "{f:?}");
     }
+}
+
+fn times(body: &[Instruction<'static>], n: usize) -> Vec<Instruction<'static>> {
+    std::iter::repeat_n(body, n).flatten().cloned().collect()
+}
+
+/// What a script made only of one slow thing costs: the nanoseconds behind each unit of fuel. The dearest kinds decide the
+/// weights (logic.md 5.2). It prints; run it alone, in release:
+/// `cargo test -p pe-logic --release --test runtime -- --ignored --nocapture unit_of_fuel`.
+#[test]
+#[ignore = "a measurement, not a check"]
+fn time_of_a_unit_of_fuel() {
+    use Instruction as I;
+    big_stack(|| {
+        // Locals: 2, 3 i64; 4, 5 f64; 6, 7 i32; 8 f32; 9 v128. Imports: 0 rand, 1 room, 2 get.
+        let run_locals =
+            vec![(2, ValType::I64), (2, ValType::F64), (2, ValType::I32), (1, ValType::F32), (1, ValType::V128)];
+        let imports = || {
+            vec![
+                ("pe", "rand", vec![ValType::I32; 2], vec![ValType::I64]),
+                ("pe", "room", vec![], vec![ValType::I32]),
+                ("pe", "get", vec![ValType::I32; 3], vec![ValType::I32]),
+            ]
+        };
+        let ni = 3;
+        let at = |offset| MemArg { offset, align: 0, memory_index: 0 };
+        let i64op = |op: I<'static>, by: i64| vec![I::LocalGet(2), I::I64Const(by), op, I::LocalSet(2)];
+        let f64op = |op: I<'static>| vec![I::LocalGet(4), I::LocalGet(5), op, I::LocalSet(4)];
+        let f1 = |op: I<'static>| vec![I::LocalGet(4), op, I::LocalSet(4)];
+        // x = x * a + c in local 6.
+        let lcg =
+            [I::LocalGet(6), I::I32Const(1_664_525), I::I32Mul, I::I32Const(1_013_904_223), I::I32Add, I::LocalSet(6)];
+        let chase = [
+            lcg.to_vec(),
+            vec![I::LocalGet(6), I::I32Const(0xF_FFC0), I::I32And, I::I32Load(at(0)), I::LocalGet(6)],
+            vec![I::I32Add, I::LocalSet(6)],
+        ]
+        .concat();
+        let guess = [
+            lcg.to_vec(),
+            vec![I::LocalGet(6), I::I32Const(0), I::I32LtS, I::If(BlockType::Empty)],
+            vec![I::GlobalGet(0), I::I32Const(1), I::I32Add, I::GlobalSet(0), I::End],
+        ]
+        .concat();
+        let split = vec![
+            I::I32Const(0),
+            I::LocalGet(6),
+            I::I32Store(at(62)),
+            I::I32Const(0),
+            I::LocalGet(6),
+            I::I32Store(at(66)),
+            I::I32Const(0),
+            I::I64Load(at(61)),
+            I::I32WrapI64,
+            I::LocalSet(6),
+        ];
+        let lane = |op: I<'static>| vec![I::LocalGet(9), I::LocalGet(9), op, I::LocalSet(9)];
+        let zero3 = |op: I<'static>| vec![I::I32Const(0), I::I32Const(0), I::I32Const(0), op];
+        let mut kinds: Vec<(&str, Vec<I<'static>>)> = vec![
+            ("nothing (the loop)", vec![]),
+            ("i64.add", i64op(I::I64Add, 7)),
+            ("i64.mul", i64op(I::I64Mul, 0x5851_F42D_4C95_7F2D)),
+            (
+                "i64.div_s",
+                vec![I::I64Const(i64::MIN + 5), I::LocalGet(2), I::I64Const(3), I::I64Or, I::I64DivS, I::LocalSet(2)],
+            ),
+            ("i64.div_u", vec![I::I64Const(-5), I::LocalGet(2), I::I64Const(3), I::I64Or, I::I64DivU, I::LocalSet(2)]),
+            ("i64.rem_u", vec![I::I64Const(-5), I::LocalGet(2), I::I64Const(3), I::I64Or, I::I64RemU, I::LocalSet(2)]),
+            ("i32.div_u", vec![I::I32Const(-5), I::LocalGet(6), I::I32Const(3), I::I32Or, I::I32DivU, I::LocalSet(6)]),
+            ("i32.rem_s", vec![I::I32Const(-5), I::LocalGet(6), I::I32Const(3), I::I32Or, I::I32RemS, I::LocalSet(6)]),
+            ("f64.add", f64op(I::F64Add)),
+            ("f64.mul", f64op(I::F64Mul)),
+            ("f64.div", f64op(I::F64Div)),
+            ("f64.min", f64op(I::F64Min)),
+            ("f64.sqrt", f1(I::F64Sqrt)),
+            ("f64.nearest", f1(I::F64Nearest)),
+            ("f64.floor", f1(I::F64Floor)),
+            ("f32.sqrt", vec![I::LocalGet(8), I::F32Sqrt, I::LocalSet(8)]),
+            ("f64 to u64 and back", vec![I::LocalGet(4), I::I64TruncSatF64U, I::F64ConvertI64U, I::LocalSet(4)]),
+            ("f64 to i32 and back", vec![I::LocalGet(4), I::I32TruncSatF64S, I::F64ConvertI32S, I::LocalSet(4)]),
+            ("popcnt", vec![I::LocalGet(2), I::I64Popcnt, I::LocalSet(2)]),
+            ("a load that waits on the last, over 1 MiB", chase),
+            ("a branch nobody can guess", guess),
+            ("a load across two stores", split),
+            ("a global", vec![I::GlobalGet(0), I::I32Const(1), I::I32Add, I::GlobalSet(0)]),
+            ("a call", vec![I::I32Const(0), I::Call(ni + 3), I::Drop]),
+            ("memory.size", vec![I::MemorySize(0), I::Drop]),
+            ("memory.grow by 0", vec![I::I32Const(0), I::MemoryGrow(0), I::Drop]),
+            ("memory.fill of 0", zero3(I::MemoryFill(0))),
+            ("memory.copy of 0", zero3(I::MemoryCopy { src_mem: 0, dst_mem: 0 })),
+            ("memory.fill of 64 KiB", vec![I::I32Const(0), I::I32Const(1), I::I32Const(65_536), I::MemoryFill(0)]),
+            (
+                "memory.copy of 256 KiB",
+                vec![
+                    I::I32Const(0),
+                    I::I32Const(1 << 19),
+                    I::I32Const(1 << 18),
+                    I::MemoryCopy { src_mem: 0, dst_mem: 0 },
+                ],
+            ),
+            ("pe.rand", vec![I::I32Const(0), I::I32Const(0), I::Call(0), I::Drop]),
+            ("pe.room", vec![I::Call(1), I::Drop]),
+            ("pe.get of nothing", vec![I::I32Const(0), I::I32Const(0), I::I32Const(0), I::Call(2), I::Drop]),
+            ("f64x2.sqrt", vec![I::LocalGet(9), I::F64x2Sqrt, I::LocalSet(9)]),
+            ("f64x2.div", lane(I::F64x2Div)),
+            ("f32x4.div", lane(I::F32x4Div)),
+            ("i64x2.mul", lane(I::I64x2Mul)),
+            ("i8x16.swizzle", lane(I::I8x16Swizzle)),
+            ("i8x16.popcnt", vec![I::LocalGet(9), I::I8x16Popcnt, I::LocalSet(9)]),
+            ("i8x16.shl", vec![I::LocalGet(9), I::LocalGet(6), I::I8x16Shl, I::LocalSet(9)]),
+            ("i8x16.shr_s", vec![I::LocalGet(9), I::LocalGet(6), I::I8x16ShrS, I::LocalSet(9)]),
+            ("i64x2.shr_s", vec![I::LocalGet(9), I::LocalGet(6), I::I64x2ShrS, I::LocalSet(9)]),
+            ("f64x2.nearest", vec![I::LocalGet(9), I::F64x2Nearest, I::LocalSet(9)]),
+            ("f64x2.min", lane(I::F64x2Min)),
+            ("i32x4.trunc_sat_f64x2_u_zero", vec![I::LocalGet(9), I::I32x4TruncSatF64x2UZero, I::LocalSet(9)]),
+            ("f64x2.convert_low_i32x4_u", vec![I::LocalGet(9), I::F64x2ConvertLowI32x4U, I::LocalSet(9)]),
+        ];
+        for (_, k) in &mut kinds {
+            *k = times(k, 32);
+        }
+        for (what, body) in kinds {
+            let mut run = vec![
+                I::I32Const(15),
+                I::MemoryGrow(0),
+                I::Drop,
+                I::F64Const(1.234_567e300.into()),
+                I::LocalSet(4),
+                I::F64Const(1.000_000_1.into()),
+                I::LocalSet(5),
+                I::F32Const(1.234_567e30.into()),
+                I::LocalSet(8),
+                I::I32Const(12_345),
+                I::LocalSet(6),
+                I::Loop(BlockType::Empty),
+            ];
+            run.extend(body);
+            run.extend([I::Br(0), I::End, I::I32Const(0)]);
+            // Three imports shift nothing `run` names except `rec`, which is `ni + 3` above.
+            let wasm = build(Spec { imports: imports(), run, run_locals: run_locals.clone(), ..Spec::default() });
+            let s = Settings::default();
+            let script = match Script::load(&runtime::engine(&s).unwrap(), s, &wasm) {
+                Ok(script) => script,
+                Err(e) => {
+                    println!("{what}: refused, {e}");
+                    continue;
+                }
+            };
+            const BUDGET: u64 = 5_000_000;
+            let mut ns: Vec<f64> = (0..5)
+                .map(|_| {
+                    let mut i = script.instantiate(Box::new(NoServices)).unwrap();
+                    let start = std::time::Instant::now();
+                    let r = i.run_system(0, 0, BUDGET);
+                    let ns = start.elapsed().as_nanos() as f64 / BUDGET as f64;
+                    assert!(matches!(r, Err(Fault::Fuel { .. } | Fault::HostFuel { .. })), "{what}: {r:?}");
+                    ns
+                })
+                .collect();
+            ns.sort_by(f64::total_cmp);
+            println!("{:7.3} ns a unit (to {:.3}): {what}", ns[0], ns[4]);
+        }
+    });
+}
+
+/// What the largest module a script may have (`MAX_MODULE_BYTES`, logic.md 4.4) becomes: metered, and as machine code, which
+/// every version of a script keeps for the session. It prints; run it alone, in release:
+/// `cargo test -p pe-logic --release --test runtime -- --ignored --nocapture size`.
+#[test]
+#[ignore = "a measurement, not a check"]
+fn size_of_the_largest_modules_code() {
+    use Instruction as I;
+    big_stack(|| {
+        let at = MemArg { offset: 64, align: 2, memory_index: 0 };
+        let sum = [I::LocalGet(0), I::LocalGet(0), I::I32Load(at), I::I32Const(3), I::I32Add, I::I32Store(at)];
+        let bodies: [(&str, Vec<I<'static>>); 4] = [
+            ("sums in memory", times(&sum, 40)),
+            ("branches", times(&[I::LocalGet(0), I::If(BlockType::Empty), I::I32Const(1), I::LocalSet(0), I::End], 40)),
+            ("calls", times(&[I::Call(4)], 200)),
+            ("float to int", times(&[I::LocalGet(1), I::I32TruncSatF64U, I::LocalSet(0)], 80)),
+        ];
+        let most = pe_world::script::MAX_MODULE_BYTES;
+        for (what, body) in bodies {
+            let of = |n| build(Spec { run: vec![I::I32Const(0)], more: (n, body.clone()), ..Spec::default() });
+            let one = (of(200).len() - of(100).len()) / 100;
+            let wasm = of(most / one - 100);
+            assert!(wasm.len() <= most && wasm.len() > most * 9 / 10, "{what}: {} bytes", wasm.len());
+            let s = Settings::default();
+            let engine = runtime::engine(&s).unwrap();
+            let start = std::time::Instant::now();
+            let (metered, _) = meter::instrument(&wasm, s.meter).unwrap();
+            let module = wasmtime::Module::new(&engine, &metered).unwrap();
+            let code = module.image_range();
+            println!(
+                "{what}: {} KiB, metered {} KiB, compiled {} KiB, in {:.1} s",
+                wasm.len() / 1024,
+                metered.len() / 1024,
+                (code.end as usize - code.start as usize) / 1024,
+                start.elapsed().as_secs_f64()
+            );
+        }
+    });
 }

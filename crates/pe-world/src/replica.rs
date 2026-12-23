@@ -38,21 +38,28 @@ impl World {
     /// (a descendant reached without passing another `Body`), that is not inert (under a template folder,
     /// [`crate::templates`]).
     pub fn physical(&self) -> Vec<ObjectId> {
-        self.store.iter::<Body>().map(|(id, _)| id).filter(|&id| self.has_shape(id) && !self.inert(id)).collect()
+        self.store.iter::<Body>().map(|(id, _)| id).filter(|&id| self.is_physical(id)).collect()
+    }
+
+    /// Whether `id` is one of [`World::physical`]'s.
+    pub fn is_physical(&self, id: ObjectId) -> bool {
+        self.store.has::<Body>(id) && self.has_shape(id) && !self.inert(id)
     }
 
     /// A key for [`World::physical`]'s result: equal keys, from any two states of any worlds in this process, mean
     /// equal results (pe-sim's [`SimStore::column_gens`](pe_sim::SimStore::column_gens)). It covers everything
     /// `physical` reads: which objects have a `Body` or a `Shape`, the hierarchy (`Node` rows, which also come and go
-    /// with the objects) and `Name` rows (a template folder's root makes its subtree inert). A key that differs says
+    /// with the objects), and `Folder` and `Name` rows (a folder makes its subtree inert, by its row or as the template
+    /// folder by its name). A key that differs says
     /// only that the result may have changed. For pe-replica's stale-body pass (E4); never hashed or sent.
-    pub fn physical_key(&self) -> [u64; 4] {
+    pub fn physical_key(&self) -> [u64; 5] {
         let s = &self.store;
         [
             s.column_gens(Body::ID).0,
             s.column_gens(Shape::ID).0,
             s.column_gens(pe_sim::ComponentId::NODE).1,
             s.column_gens(Name::ID).1,
+            s.column_gens(crate::components::ids::FOLDER).0,
         ]
     }
 
@@ -107,17 +114,26 @@ impl World {
     /// order, the objects nothing was written for: no such object or `Transform`, or a pose its frame cannot hold
     /// in range (4.3).
     pub fn write_poses(&mut self, poses: &[(ObjectId, Pos, [f32; 4])]) -> Vec<ObjectId> {
-        let mut order: Vec<(u32, ObjectId, Pos, [f32; 4])> =
-            poses.iter().map(|&(id, p, r)| (depth(&self.store, id), id, p, r)).collect();
-        order.sort_by_key(|&(d, id, ..)| (d, id));
-        let mut refused = Vec::new();
+        let mut poses = poses.to_vec();
+        poses.sort_by_key(|&(id, ..)| id);
         // An id given twice is refused, both times, so the result never depends on the order of `poses`
         // (@chunks-reviewer's Low 1).
-        let mut repeated: Vec<ObjectId> = order.windows(2).filter(|w| w[0].1 == w[1].1).map(|w| w[0].1).collect();
-        repeated.dedup();
-        order.retain(|&(_, id, ..)| repeated.binary_search(&id).is_err());
-        refused.extend(repeated);
-        for (_, id, pos, rot) in order {
+        let mut refused: Vec<ObjectId> = poses.windows(2).filter(|w| w[0].0 == w[1].0).map(|w| w[0].0).collect();
+        refused.dedup();
+        if !refused.is_empty() {
+            poses.retain(|(id, ..)| refused.binary_search(id).is_err());
+        }
+        // The roots, which nearly all bodies are, in one pass: they have no frame, and may be the others'.
+        let ids: Vec<ObjectId> = poses.iter().map(|&(id, ..)| id).collect();
+        let (others, not) = self.store.place_roots(&ids, |k, old| {
+            let (_, pos, rot) = poses[k];
+            Some(placed(pos, rot, old.scale, None))
+        });
+        refused.extend(not.into_iter().map(|k| ids[k]));
+        let mut order: Vec<(u32, usize)> = others.into_iter().map(|k| (depth(&self.store, ids[k]), k)).collect();
+        order.sort_unstable();
+        for (_, k) in order {
+            let (id, pos, rot) = poses[k];
             if !self.place(id, pos, rot) {
                 refused.push(id);
             }
@@ -141,9 +157,7 @@ impl World {
             },
             None => None,
         };
-        let placed = WorldTransform { pos, rot: quat_normalize(rot), scale: old.scale };
-        let mut local = placed.local_in(frame_world.as_ref());
-        local.scale = old.scale;
+        let local = placed(pos, rot, old.scale, frame_world.as_ref());
         local.validate(frame.is_some()).is_ok() && self.store.insert(id, local).is_ok()
     }
 
@@ -152,16 +166,11 @@ impl World {
     /// trusted write. Rows for objects that do not exist are skipped; of repeated ids, the last row stands; a row the
     /// store refuses (a value out of its field's range) is absent afterwards.
     ///
-    /// Only the rows that changed are written (L3a, @coordinator-opus). When the bodies are the ones
-    /// the column holds, each row is compared with the held one and overwritten only where its bytes differ, so an
-    /// object whose body sleeps keeps its cached hash. The result is the full rewrite's: the same ids and bytes in id
+    /// Only the rows that changed are written (L3a, @coordinator-opus): each is compared with the held one and written
+    /// only where its bytes differ, and only the bodies that left lose theirs. So an object whose body sleeps keeps its
+    /// cached hash, and its row stays shared with the states saved before, also when another body joins or leaves. The result is the full rewrite's: the same ids and bytes in id
     /// order, and the same row versions, since no edit can version a `BodyState` row (apply refuses the component), so
     /// an overwrite keeps the version a fresh row has. A refused row is removed, as the full rewrite leaves it absent.
-    ///
-    /// When a body joined or left, every row is rewritten, linear in the bodies whatever joins or leaves
-    /// (@chunks-reviewer's Medium on f3f64f69 and 4397b403, which measured the earlier versions quadratic under churn):
-    /// every old row is removed from the highest id down, so each removal takes the last row, and the wanted rows are
-    /// then inserted in ascending id order, so each insert appends.
     pub fn write_physics(&mut self, rows: &[(ObjectId, BodyState)], global: Hash) {
         self.put_body_states(rows);
         self.physics_global = global;
@@ -193,25 +202,18 @@ impl World {
         want.dedup_by_key(|&mut (id, _)| id); // keeps the last row given for an id
         want.reverse();
         want.retain(|&(id, _)| self.store.exists(id));
-        let (held, _) = self.store.column::<BodyState>();
-        let same_bodies = held.len() == want.len() && held.iter().zip(&want).all(|(h, (id, _))| h == id);
-        if same_bodies {
-            for (id, row) in want {
-                let old = self.store.get::<BodyState>(id);
-                if old.is_some_and(|old| bytemuck::bytes_of(old) == bytemuck::bytes_of(&row)) {
-                    continue;
-                }
-                if self.store.insert(id, row).is_err() {
-                    let _ = self.store.remove_raw(crate::components::ids::BODY_STATE, id);
-                }
+        let held = self.store.rows(BodyState::ID).map(|(id, _)| id);
+        let gone: Vec<ObjectId> = held.filter(|id| want.binary_search_by_key(id, |&(id, _)| id).is_err()).collect();
+        for id in gone {
+            let _ = self.store.remove_raw(crate::components::ids::BODY_STATE, id);
+        }
+        for (id, row) in want {
+            let old = self.store.get::<BodyState>(id);
+            if old.is_some_and(|old| bytemuck::bytes_of(old) == bytemuck::bytes_of(&row)) {
+                continue;
             }
-        } else {
-            let old: Vec<ObjectId> = self.store.iter::<BodyState>().map(|(id, _)| id).collect();
-            for id in old.into_iter().rev() {
+            if self.store.insert(id, row).is_err() {
                 let _ = self.store.remove_raw(crate::components::ids::BODY_STATE, id);
-            }
-            for (id, row) in want {
-                let _ = self.store.insert(id, row);
             }
         }
     }
@@ -394,4 +396,10 @@ impl World {
             }
         }
     }
+}
+
+/// The local transform that puts an object at a world pose in the frame `frame`, with the local scale `scale` as it is.
+fn placed(pos: Pos, rot: [f32; 4], scale: [f32; 3], frame: Option<&WorldTransform>) -> Transform {
+    let world = WorldTransform { pos, rot: quat_normalize(rot), scale };
+    Transform { scale, ..world.local_in(frame) }
 }

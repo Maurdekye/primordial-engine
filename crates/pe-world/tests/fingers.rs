@@ -204,7 +204,7 @@ fn a_world_without_fingers_keeps_its_hash_and_fingers_change_it() {
 /// Every object and table of `target`, and its config, as records.
 fn full_import(target: &World) -> CutImport {
     let t = target.tree(D);
-    let mut keys: Vec<LeafKey> = target.store().objects().iter().map(|&id| LeafKey::Object(id)).collect();
+    let mut keys: Vec<LeafKey> = target.store().objects().map(LeafKey::Object).collect();
     keys.extend((0..table::COUNT as u8).map(LeafKey::Table));
     keys.push(LeafKey::Config);
     let physics =
