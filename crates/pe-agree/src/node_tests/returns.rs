@@ -369,6 +369,60 @@ fn what_a_kicked_game_signed_after_the_kick_is_not_asked_for_by_the_next() {
     }
 }
 
+/// (pe-app's row of a joiner who meets a kick made by a player who was away) Member 3's welcome still names member 1, whom
+/// member 0 has kicked meanwhile and who played on for a second. Member 3 hears the end of that before it has its world, and
+/// the world, in which member 1 is gone, names its chain only as far as it had an effect. Member 3 asks for none of the rest
+/// and isn't told of anything below its base. Red with the welcome's members kept past the base: it fetches what lies
+/// between, and its game downloads the history.
+#[test]
+fn a_joiner_asks_for_nothing_of_a_player_its_base_has_out() {
+    let mut s = Sim::with_joiners(4, 3, 930);
+    s.per_frame[1] = Some((2, 0));
+    s.run(2_000);
+    let (k1, k3) = (s.keys.key(1), s.keys.key(3));
+    let mut cfg = s.base.clone();
+    cfg.members = (0..3).map(|i| s.keys.key(i)).collect();
+    cfg.members.sort();
+    let _ = admit(&mut s, 0, 3, 1);
+    let at = protocol(&mut s, 0, Remove { key: k1, reason: RemoveReason::Admin }.encode());
+    run_on(&mut s, 1_000);
+    s.per_frame[1] = None;
+    s.every_ms[1] = 0;
+    run_on(&mut s, 500);
+    let gone = pe_log::ChainKey { author: k1, chain: s.builders[1].chain() };
+    let before = s.submitted_at[1].iter().take_while(|f| **f < at).count();
+    let all = s.submitted[1].len();
+    assert!(all > before + 20, "member 1 played on: {before} of {all}");
+    s.nodes[3] = Node::awaiting_base(cfg, Box::new(s.keys.signer(3)), Box::new(s.keys.clone()), HostTime(s.now));
+    s.builders[3] = EntryBuilder::new(&s.keys, 3);
+    s.absent[3] = false;
+    let last: Vec<pe_seams::SignedEntry> =
+        s.submitted[1][all - 5..].iter().filter_map(|id| s.nodes[0].entry_by_id(&gone, id)).collect();
+    assert_eq!(last.len(), 5, "member 0 holds them");
+    let bytes = crate::codec::encode(&crate::codec::Wire::Entries(last));
+    s.nodes[3].receive(k1, Lane::Action, &bytes, HostTime(s.now)).expect("taken");
+    let end = s.submitted[1][all - 1];
+    assert!(s.nodes[3].holds_entry(&gone, &end), "its welcome names member 1");
+    let table = Agreement::present_roles(&s.nodes[0]);
+    let names = |k| table.iter().any(|(m, _)| *m == k);
+    assert!(names(k3) && !names(k1), "member 3 is in and member 1 out: {table:?}");
+    s.submitted[1].truncate(before);
+    s.submitted_at[1].truncate(before);
+    let j = Frame(s.clock.frame_at(HostTime(s.now)).unwrap().0 - 30);
+    let heads = heads_below(&s, &[0, 1, 2], j);
+    s.events[3].clear();
+    s.nodes[3].rebase(crate::JoinBase { frame: j, table, heads });
+    s.every_ms[3] = s.every_ms[0];
+    run_on(&mut s, 3_000);
+    let below: Vec<_> = s.events[3].iter().filter(|e| matches!(e, AgreeEvent::BelowBase { .. })).collect();
+    assert!(below.is_empty(), "told of something below its base: {below:?}");
+    let linked = s.nodes[3].linked_seq(&gone);
+    assert!(linked <= before as u64, "it linked {linked} of the player who left, {before} had an effect");
+    let present = s.clock.frame_at(HostTime(s.now)).unwrap();
+    let h = s.final_frame(3);
+    assert!(h.0 + 60 > present.0, "member 3's h {h:?} at {present:?}, the kick at {at:?}");
+}
+
 /// (@design-reviewer) As above, and then the new game fetches the history from before the kick, as it does when an entry comes
 /// late from there. Its base now names less of the old chain, and the rest had an effect: it asks for that like for anyone's,
 /// and serves what the others do. Red with a game let in by an `Admit` never asking for its old chains: it lacks its own old

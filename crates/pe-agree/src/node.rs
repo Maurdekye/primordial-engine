@@ -1519,6 +1519,13 @@ impl Node {
         if self.awaiting {
             self.first_base = Some(base.frame);
             self.openings_base = base.frame;
+            // The welcome's members were kept until now. One the base's table lacks has left, by a kick the inviter hadn't
+            // heard of yet, say, and may have played on: what it did past that had no effect, so the base's heads don't name
+            // it, and asked for, it would lie below the base and have the game fetch the whole history for nothing. From
+            // here on the keep rule holds for them too: those the table names, and whom an `Admit` held here lets in.
+            let log = &self.log;
+            let held = self.by_seq.iter().flat_map(|(k, m)| m.values().filter_map(move |id| log.get(k, id)));
+            self.kept = held.filter_map(pe_seams::lets_in).chain([self.me]).collect();
         }
         self.kept.extend(members.iter().copied());
         self.cfg.members = members;
@@ -3134,7 +3141,8 @@ impl Node {
             )
             .chain(announced)
             .collect();
-        for key in keys.iter().filter(|k| !self.unasked.contains(&k.chain)) {
+        // Nor for the chain of someone not kept, whose entries are refused.
+        for key in keys.iter().filter(|k| !self.unasked.contains(&k.chain) && self.kept.contains(&k.author)) {
             // (M3 A8, own-chain) Its own chains too: a re-base below what left memory leaves a gap in them, and a key
             // back in a new process holds its old chain only as far as its base names it. In play they have none.
             let checked = self.seen_high.get(key).copied().unwrap_or(0);
