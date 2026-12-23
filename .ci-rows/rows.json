@@ -1,0 +1,136 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "52845aa34eaff552d454c195bd8f6f3fb2c33a96",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::nobody_loses_what_the_last_one_who_has_it_did_when_they_go",
+    "--exact",
+    "--include-ignored",
+    "--nocapture",
+    "--test-threads=1"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "bda0439c618ef6b446cf82d4b515628bcccc7ba5",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::nobody_loses_what_the_last_one_who_has_it_did_when_they_go",
+    "--exact",
+    "--include-ignored",
+    "--test-threads=1"
+   ],
+   "fails": [
+    "sim::tests::nobody_loses_what_the_last_one_who_has_it_did_when_they_go"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "52845aa34eaff552d454c195bd8f6f3fb2c33a96",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::nobody_loses_what_those_who_left_before_the_return_did",
+    "--exact",
+    "--include-ignored",
+    "--nocapture",
+    "--test-threads=1"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "bda0439c618ef6b446cf82d4b515628bcccc7ba5",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::nobody_loses_what_those_who_left_before_the_return_did",
+    "--exact",
+    "--include-ignored",
+    "--test-threads=1"
+   ],
+   "fails": [
+    "sim::tests::nobody_loses_what_those_who_left_before_the_return_did"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "12a33971b0af6f42a16ee24b5f95eddd155073ec",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::whoever_joined_again_during_a_dropout_is_never_out_of_sync",
+    "--exact",
+    "--include-ignored",
+    "--nocapture",
+    "--test-threads=1"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "f600a4b6788b75af6a325df5effd688983a84981",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::whoever_joined_again_during_a_dropout_is_never_out_of_sync",
+    "--exact",
+    "--include-ignored",
+    "--test-threads=1"
+   ],
+   "fails": [
+    "sim::tests::whoever_joined_again_during_a_dropout_is_never_out_of_sync"
+   ],
+   "patch": "t4.patch"
+  }
+ ]
+}
