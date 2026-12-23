@@ -3697,6 +3697,10 @@ impl Sim {
         );
         self.desync.set_reason(Some(LOST_GAVE_UP.to_string()));
         self.agree.give_up_hole(since);
+        // The replica says so too, but not while a re-run is under way, and a slow machine may start one after another.
+        if let Some(d) = self.diverge.as_mut() {
+            d.d.history_given_up(since);
+        }
         if self.lost_shown {
             self.lost_shown = false;
             self.show_status();
