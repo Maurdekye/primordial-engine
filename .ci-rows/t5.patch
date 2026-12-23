@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index c32399c8decb6894c287da63313c1992faf43e6d..34d8a993e34ab3e81c275b95e919b99f91ae09f5 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -2846,7 +2846,7 @@ impl Sim {
+                             "its image at frame {} has none of the chains waited for to its end",
+                             c.frame.0
+                         )),
+-                        None => self.would_lose(c.frame, &c.heads, !taking),
++                        None => None,
+                     }
+                 {
+                     step = j.refuse_taken(donor, why, p);

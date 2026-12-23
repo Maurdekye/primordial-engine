@@ -1275,6 +1275,12 @@ pub trait Replica: Send {
         None
     }
 
+    /// Every action the live world is made of, as runs in order of chain and seq, those its starting world came with
+    /// included. `None`, the default, from a replica that can't tell.
+    fn world_has(&self) -> Option<Vec<crate::agree::ChainRun>> {
+        None
+    }
+
     /// (S2 v1.39; M3 A8, 1c-4) From now on sign nothing and serve no state at or above `from`: the driver knows of a change
     /// of who is a member there, from another member's report, that this world lacks and whose entry isn't here. `None`:
     /// there is none. Default: nothing (a replica that signs nothing).

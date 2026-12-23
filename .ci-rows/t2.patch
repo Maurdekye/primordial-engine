@@ -1,0 +1,13 @@
+diff --git a/crates/pe-agree/src/node.rs b/crates/pe-agree/src/node.rs
+index f92121d67f872d98fee15491886d65299a6fef2c..675b07329507e4a96cf12afb50818b1290fc483b 100644
+--- a/crates/pe-agree/src/node.rs
++++ b/crates/pe-agree/src/node.rs
+@@ -7149,7 +7149,7 @@ impl Agreement for Node {
+         has: Option<&[pe_seams::agree::ChainRun]>,
+         starts_again: bool,
+     ) -> Option<pe_seams::agree::Lost> {
+-        self.lost(frame, heads, has, starts_again)
++        self.lost(frame, heads, has.filter(|_| false), starts_again)
+     }
+ 
+     fn folded_out(&self, key: MemberKey) -> Option<(Frame, HostTime)> {
