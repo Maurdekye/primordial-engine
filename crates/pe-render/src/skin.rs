@@ -122,7 +122,7 @@ fn own_body(asset: &AvatarAsset) -> (Vec<SkinVertex>, Vec<u16>) {
         v.joints.iter().zip(&v.weights).filter(|(j, _)| of_head[**j as usize]).map(|(_, w)| w).sum()
     };
     // The head is a piece of its own, moved by nothing else; the head's share in the neck stays under two thirds.
-    let indices = asset.indices.chunks_exact(3);
+    let indices = asset.indices.as_chunks::<3>().0.iter();
     let indices = indices.filter(|t| t.iter().any(|&i| by_head(&asset.vertices[i as usize]) < 0.99));
     let mut vertices = asset.vertices.clone();
     for v in &mut vertices {
@@ -397,7 +397,9 @@ mod tests {
                 let across = |k: u8| f32::from(k) * 0.16 - 1.2;
                 let dir = rotate(turn, normalize_or([across(k % 16), across(k / 16), -1.0], [0.0; 3]));
                 let first = indices
-                    .chunks_exact(3)
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
                     .filter_map(|t| hit(eye, dir, [0, 1, 2].map(|n| at[t[n] as usize])))
                     .min_by(|a, b| a.0.total_cmp(&b.0));
                 hits += u32::from(first.is_some());
