@@ -183,6 +183,20 @@ fn host_fuel(c: &mut Caller<'_, HostState>) -> (Global, i64) {
     (global, global.get(c).unwrap_i64())
 }
 
+/// What calls of the host cost, besides the bytes they move (5.2) [V `tests/runtime.rs`, `time_of_a_unit_of_fuel`]: one that
+/// reads a row, one for a random number, and one that does next to nothing.
+const GET_FUEL: u64 = 256;
+const RAND_FUEL: u64 = 320;
+const SMALL_FUEL: u64 = 192;
+/// All of them, for [`crate::identity`].
+pub(crate) const HOST_PRICES: [u64; 3] = [GET_FUEL, RAND_FUEL, SMALL_FUEL];
+
+fn small_call(c: &mut Caller<'_, HostState>, operation: &'static str) -> wasmtime::Result<()> {
+    let (global, mut fuel) = host_fuel(c);
+    charge(&mut fuel, SMALL_FUEL, operation).map_err(HostFault)?;
+    global.set(c, Val::I64(fuel))
+}
+
 fn get_row(
     mut caller: Caller<'_, HostState>,
     component: i32,
@@ -198,7 +212,7 @@ fn get_row(
     let size = st.services.row_size(component as u32);
     let len = cap.map_or(size.unwrap_or(0), |cap| cap as u32 as usize);
     let out = range(data.len(), dst as u32, len)?;
-    charge(&mut fuel, 16 + len as u64, "get row").map_err(HostFault)?;
+    charge(&mut fuel, GET_FUEL + len as u64, "get row").map_err(HostFault)?;
     let mut get = |out: &mut [u8]| match published {
         true => st.services.get_published(component as u32, id, out, &mut fuel),
         false => st.services.get(component as u32, id, out, &mut fuel),
@@ -237,7 +251,10 @@ fn linker(e: &Engine) -> wasmtime::Result<Linker<HostState>> {
     l.func_wrap(abi::IMPORT_MODULE, "elapsed", |c: Caller<'_, HostState>| {
         Ok(c.data().services.elapsed().ok_or_else(|| HostFault(not_local("elapsed")))?)
     })?;
-    l.func_wrap(abi::IMPORT_MODULE, "room", |c: Caller<'_, HostState>| c.data().services.room() as i32)?;
+    l.func_wrap(abi::IMPORT_MODULE, "room", |mut c: Caller<'_, HostState>| {
+        small_call(&mut c, "room")?;
+        Ok(c.data().services.room() as i32)
+    })?;
     l.func_wrap(
         abi::IMPORT_MODULE,
         "query_near",
@@ -256,6 +273,9 @@ fn linker(e: &Engine) -> wasmtime::Result<Linker<HostState>> {
         },
     )?;
     l.func_wrap(abi::IMPORT_MODULE, "rand", |mut c: Caller<'_, HostState>, obj: i32, stream: i32| {
+        let (global, mut fuel) = host_fuel(&mut c);
+        charge(&mut fuel, RAND_FUEL, "rand").map_err(HostFault)?;
+        global.set(&mut c, Val::I64(fuel))?;
         let m = memory(&mut c)?;
         let (data, st) = m.data_and_store_mut(&mut c);
         let r = range(data.len(), obj as u32, 16)?;
@@ -310,6 +330,7 @@ fn linker(e: &Engine) -> wasmtime::Result<Linker<HostState>> {
         },
     )?;
     l.func_wrap(abi::IMPORT_MODULE, "log", |mut c: Caller<'_, HostState>, ptr: i32, len: i32| {
+        small_call(&mut c, "log")?;
         let m = memory(&mut c)?;
         let (data, st) = m.data_and_store_mut(&mut c);
         let r = range(data.len(), ptr as u32, len.max(0) as usize)?;
@@ -433,6 +454,10 @@ pub enum Fault {
     Fuel {
         budget: u64,
     },
+    /// All the scripts of the step together used `budget`, the most they may (logic.md 4.5).
+    StepFuel {
+        budget: u64,
+    },
     /// Fuel ran out in a host service, while charging for the named operation.
     HostFuel {
         budget: u64,
@@ -468,6 +493,16 @@ pub enum Fault {
 }
 
 impl Fault {
+    /// What the author of the stopped script reads, if it isn't the fault of one of its systems.
+    pub fn of_all(&self) -> Option<String> {
+        let Fault::StepFuel { budget } = self else { return None };
+        Some(format!(
+            "all the scripts here did more work in one step than they may together ({budget} units of fuel), and this is \
+             the newest that did a real share of it. Make its systems do less in one step, for example a part of their \
+             objects at a time, and commit it again"
+        ))
+    }
+
     /// True for the faults that are world state (3.6); false for a local fault of this machine.
     pub fn is_deterministic(&self) -> bool {
         !matches!(self, Fault::HostStack)
@@ -477,7 +512,7 @@ impl Fault {
     /// table). Stable: a code is never reused or renumbered. None for [`Fault::HostStack`], which is never world state.
     pub fn code(&self) -> Option<u8> {
         Some(match self {
-            Fault::Fuel { .. } | Fault::HostFuel { .. } => 1,
+            Fault::Fuel { .. } | Fault::HostFuel { .. } | Fault::StepFuel { .. } => 1,
             Fault::Depth { .. } => 2,
             Fault::Unreachable => 3,
             Fault::OutOfBounds => 4,
@@ -589,6 +624,11 @@ impl Instance {
 
     pub fn memory_mut(&mut self) -> &mut [u8] {
         self.memory.data_mut(&mut self.store)
+    }
+
+    /// How many bytes of memory it starts with, which is what [`Instance::reset`] copies.
+    pub(crate) fn initial_memory(&self) -> usize {
+        self.image.len()
     }
 
     /// Restore memory and globals to their state after instantiation (5.1). Returns false when the memory has

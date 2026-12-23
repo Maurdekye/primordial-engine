@@ -1,0 +1,12 @@
+diff --git a/crates/pe-blobs/src/names.rs b/crates/pe-blobs/src/names.rs
+index 2bd6f460ac814da13b8477d8a1fea81fc50d2618..d8f4e0283f6a462b8c5ec91f4d6d3b957438febc 100644
+--- a/crates/pe-blobs/src/names.rs
++++ b/crates/pe-blobs/src/names.rs
+@@ -79,7 +79,6 @@ impl Names {
+             *held -= 1;
+             if *held == 0 {
+                 self.held.remove(n);
+-                self.gone.insert(n.r.hash);
+             }
+         }
+     }

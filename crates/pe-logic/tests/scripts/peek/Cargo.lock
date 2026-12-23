@@ -3,12 +3,12 @@
 version = 4
 
 [[package]]
+name = "pe-sdk"
+version = "0.1.0"
+
+[[package]]
 name = "peek"
 version = "0.0.0"
 dependencies = [
  "pe-sdk",
 ]
-
-[[package]]
-name = "pe-sdk"
-version = "0.1.0"

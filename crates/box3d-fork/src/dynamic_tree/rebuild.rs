@@ -21,6 +21,9 @@ use super::{
 use crate::core::NULL_INDEX;
 use crate::math_functions::{aabb_center, add, max, min, mul_sv, sub, Vec3};
 
+/// Primordial Engine fork: a tree in order has two nodes for each proxy. Past this many its array is put in order.
+const MOST_HOLES: i32 = 4;
+
 /// Median split heuristic. (static b3PartitionMid)
 fn partition_mid(indices: &mut [i32], centers: &mut [Vec3]) -> i32 {
     let count = indices.len();
@@ -387,8 +390,14 @@ impl DynamicTree {
         self.rebuild_with(false, Some(MANY))
     }
 
+    fn push_build_leaf(&mut self, node: TreeNode) {
+        self.leaf_indices.push(self.leaf_nodes.len() as i32);
+        self.leaf_centers.push(aabb_center(node.aabb));
+        self.leaf_nodes.push(node);
+    }
+
     /// [`Self::rebuild_moved`] with `in_place`, else [`Self::rebuild`]: in place while fewer than one in that many of
-    /// the proxies are build leaves.
+    /// the proxies are build leaves, and no more than [`MOST_HOLES`] nodes lie in the array for each proxy.
     pub(crate) fn rebuild_with(&mut self, full_build: bool, in_place: Option<usize>) -> i32 {
         let proxy_count = self.proxy_count;
         if proxy_count == 0 {
@@ -402,21 +411,15 @@ impl DynamicTree {
             return 0;
         }
 
-        if proxy_count > self.rebuild_capacity {
-            let new_capacity = proxy_count + proxy_count / 2;
-
-            // b3Alloc leaves the storage uninitialized; every slot is written before it
-            // is read.
-            self.leaf_indices = vec![0; new_capacity as usize];
-            self.leaf_nodes = vec![TreeNode::zeroed(); new_capacity as usize];
-            self.leaf_centers = vec![Vec3::default(); new_capacity as usize];
-            self.rebuild_capacity = new_capacity;
-        }
+        // Upstream makes room for every proxy here. These grow with the build leaves instead, since a tree just read
+        // from an image has none and would pay for all of it at its first step.
+        self.leaf_indices.clear();
+        self.leaf_nodes.clear();
+        self.leaf_centers.clear();
 
         // Gather build leaves. A marked internal node is descended and abandoned in the old
         // array. Everything else is a build leaf, kept subtrees included. A leaf root, or an
         // unmarked root on an unordered array, is the one build leaf.
-        let mut leaf_count = 0usize;
         let mut pairs = std::mem::take(&mut self.pair_buffer);
         pairs.clear();
         let mut stack = SpillStack::new(0i32, tree_height(&self.nodes));
@@ -427,10 +430,7 @@ impl DynamicTree {
             if !full_build {
                 node.flag_index &= !MOVED_NODE;
             }
-            self.leaf_indices[0] = 0;
-            self.leaf_nodes[0] = node;
-            self.leaf_centers[0] = aabb_center(node.aabb);
-            leaf_count = 1;
+            self.push_build_leaf(node);
         }
 
         while let Some(pair) = stack.pop() {
@@ -445,17 +445,17 @@ impl DynamicTree {
                 if !full_build {
                     node.flag_index &= !MOVED_NODE;
                 }
-                self.leaf_indices[leaf_count] = leaf_count as i32;
-                self.leaf_nodes[leaf_count] = node;
-                self.leaf_centers[leaf_count] = aabb_center(node.aabb);
-                leaf_count += 1;
+                self.push_build_leaf(node);
             }
         }
 
+        let leaf_count = self.leaf_nodes.len();
         debug_assert!(0 < leaf_count && leaf_count as i32 <= proxy_count);
 
         self.gone_over += 2 * leaf_count as u64;
-        let few = in_place.is_some_and(|many| leaf_count * many < proxy_count as usize);
+        // Only a whole rebuild gives back the room of what is gone, so one is due once most of the nodes are holes.
+        let holes = self.node_end > MOST_HOLES * proxy_count;
+        let few = in_place.is_some_and(|many| leaf_count * many < proxy_count as usize) && !holes;
         if !full_build && !pairs.is_empty() && few {
             self.build_in_place(leaf_count as i32, &pairs);
             self.dfs_ordered = false;

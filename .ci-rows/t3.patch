@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica.rs b/crates/pe-replica/src/replica.rs
+index 582ec48987ef00fca6ca6abe8f0242d5570a7c7e..0b917c2d92a913c8bd8049d2e42899f4f856849a 100644
+--- a/crates/pe-replica/src/replica.rs
++++ b/crates/pe-replica/src/replica.rs
+@@ -10305,7 +10305,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         let (mut looked, mut moving) = (Vec::new(), Vec::new());
+         if let Some((again, changed)) = &mut again {
+             looked = self.kept_view.round(&self.view.objects, |n| self.world.view_placed(n));
+-            looked.retain(|id| changed.any.binary_search(id).is_err());
++            looked.retain(|id| changed.any.binary_search(id).is_err() && again.binary_search(id).is_err());
+             // One that moves in every view would otherwise never be built from its rows.
+             moving = looked.iter().copied().filter(|id| again.binary_search(id).is_ok()).collect();
+             again.extend_from_slice(&looked);

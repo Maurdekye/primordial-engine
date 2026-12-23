@@ -1,0 +1,15 @@
+diff --git a/crates/pe-world/src/per_player.rs b/crates/pe-world/src/per_player.rs
+index bb39dbb817263ff3f2037f7b29f95cd1595a449b..73b7490dec319d5cce0afb70d53ba9f09e36e2f6 100644
+--- a/crates/pe-world/src/per_player.rs
++++ b/crates/pe-world/src/per_player.rs
+@@ -666,9 +666,7 @@ impl PerPlayerView {
+         tops.append(&mut moved);
+         let mut below = BTreeSet::new();
+         while let Some(o) = tops.pop() {
+-            if below.insert(o) {
+-                tops.extend(self.store.children(o));
+-            }
++            below.insert(o);
+         }
+         out.extend(below.into_iter().filter(|&o| self.tables.feed.of(o).next().is_some()));
+         Some(out.into_iter().collect())

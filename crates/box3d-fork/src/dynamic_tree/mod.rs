@@ -275,9 +275,6 @@ pub struct DynamicTree {
     /// Leaf bounding box centers for rebuild
     pub(crate) leaf_centers: Vec<Vec3>,
 
-    /// Allocated space for rebuilding
-    pub(crate) rebuild_capacity: i32,
-
     /// Rebuild orders the nodes so the children follow parents. Cache friendly for queries
     /// and refitting. The order can be disrupted by proxy creation.
     pub(crate) dfs_ordered: bool,
@@ -337,7 +334,6 @@ impl DynamicTree {
             leaf_indices: Vec::new(),
             leaf_nodes: Vec::new(),
             leaf_centers: Vec::new(),
-            rebuild_capacity: 0,
             dfs_ordered: true,
             pair_buffer: Vec::new(),
             gone_over: 0,
@@ -359,7 +355,6 @@ impl DynamicTree {
             leaf_indices: Vec::new(),
             leaf_nodes: Vec::new(),
             leaf_centers: Vec::new(),
-            rebuild_capacity: 0,
             dfs_ordered: false,
             pair_buffer: Vec::new(),
             gone_over: 0,

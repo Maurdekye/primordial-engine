@@ -142,8 +142,8 @@ type Step = (&'static str, Vec<(ObjectId, BodyState)>, BTreeSet<ObjectId>);
 /// writes; `full` empties the column first each time, so it always rewrites every row, as before L3a. After every
 /// write both have the same root, the same `BodyState` rows byte for byte and the same row versions, and `fast`'s
 /// cached tree is true. The writes cover bodies moving, falling asleep, waking, joining and leaving, nothing changing,
-/// repeated ids, a row for a missing object and a refused row (a NaN velocity). The objects a write leaves stale show
-/// which way it went: only the changed rows' when the bodies are the column's, every row's otherwise.
+/// repeated ids, a row for a missing object and a refused row (a NaN velocity). A write leaves only the
+/// objects stale whose rows changed, also when a body joins or leaves.
 #[test]
 fn write_physics_writes_only_changed_rows_with_the_full_rewrites_result() {
     let moving = |id: u128, v: f32| (oid(id), BodyState { linear: [v, 0.0, 0.0], awake: 1, ..Default::default() });
@@ -173,14 +173,14 @@ fn write_physics_writes_only_changed_rows_with_the_full_rewrites_result() {
     missing[0] = rows[0];
     steps.push(("a row for a missing object, and 1 moves", missing, set(&[1])));
     rows.push(moving(9, 9.0));
-    steps.push(("9 joins", rows.clone(), set(&[1, 2, 3, 4, 5, 6, 7, 8, 9])));
+    steps.push(("9 joins", rows.clone(), set(&[9])));
     rows.remove(2);
-    steps.push(("3 leaves", rows.clone(), set(&[1, 2, 3, 4, 5, 6, 7, 8, 9])));
+    steps.push(("3 leaves", rows.clone(), set(&[3])));
     let mut refused = rows.clone();
     refused[4] = moving(6, f32::NAN);
     steps.push(("6's row is refused", refused, set(&[6])));
     rows[4] = moving(6, 6.5);
-    steps.push(("6 is back", rows.clone(), set(&[1, 2, 4, 5, 6, 7, 8, 9])));
+    steps.push(("6 is back", rows.clone(), set(&[6])));
 
     let mut fast = bodies(9);
     let mut full = fast.clone();
@@ -190,14 +190,13 @@ fn write_physics_writes_only_changed_rows_with_the_full_rewrites_result() {
         fast.write_physics(&rows, global);
         full.write_physics(&[], global);
         full.write_physics(&rows, global);
-        assert_eq!(fast.store().stale_hashes(), Some(&stale), "{what}: the objects written");
+        let written = fast.store().stale_hashes().map(|s| s.keys().copied().collect::<BTreeSet<_>>());
+        assert_eq!(written, Some(stale), "{what}: the objects written");
         assert!(fast.verify_tree_cache(pe_seams::DomainId(0)).is_ok(), "{what}: the cached tree");
         assert_eq!(fast.root(), full.root(), "{what}: the root");
-        let (a, b) = (fast.store().column::<BodyState>(), full.store().column::<BodyState>());
-        assert_eq!(a.0, b.0, "{what}: the bodies with rows");
-        let bytes = |r: &[BodyState]| bytemuck::cast_slice::<BodyState, u8>(r).to_vec();
-        assert_eq!(bytes(a.1), bytes(b.1), "{what}: the rows' bytes");
-        for &id in a.0 {
+        let (a, b) = (fast.store().rows(BodyState::ID), full.store().rows(BodyState::ID));
+        assert!(a.clone().eq(b), "{what}: the bodies with rows, and the rows' bytes");
+        for (id, _) in a {
             let version = |w: &World| w.store().row_version(BodyState::ID, id);
             assert_eq!(version(&fast), version(&full), "{what}: {id:?}'s row version");
         }

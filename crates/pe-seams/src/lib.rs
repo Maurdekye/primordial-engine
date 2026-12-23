@@ -70,8 +70,8 @@ pub use membership::{GovOp, GovPlace, Membership, Opening, gov_place};
 pub use pe_core::idmap;
 pub use replica::{
     Advance, ChainRead, CutImport, DiffAt, EntrySource, FieldPath, GroupSel, HistoryJob, HoldAt, ImportError, Lacking,
-    LateChange, LeafKey, LiveLine, MaskCheck, MaskCheckFailed, Mismatch, Nibbles, Node, Note, Outcome, PathAt,
-    PhysicsGroup, PhysicsGroups, PhysicsImage, Reason, Recheck, Record, Replica, RerunJob, RerunStatus, Resim,
+    LateChange, LeafKey, LiveLine, LookCheck, MaskCheck, MaskCheckFailed, Mismatch, Nibbles, Node, Note, Outcome,
+    PathAt, PhysicsGroup, PhysicsGroups, PhysicsImage, Reason, Recheck, Record, Replica, RerunJob, RerunStatus, Resim,
     ResimReport, ResimRouting, ResimRunning, RootDrops, RootError, RunnerIdentity, Stage, Tree, TreePath, Version,
     module_wait,
 };
@@ -84,4 +84,4 @@ pub use view::{
     Health, Hit, Holder, Light, LightKind, MoveFeed, MoveInput, ObjectClass, RigPose, RigTransform, Shape, Shows,
     Sound, SoundClips, SoundGenerator, StepRecord, UnlistedCorrections, ViewCounters, ViewFlags, ViewObject, VoidedWhy,
 };
-pub use view_objects::{Differs, ViewHas, ViewObjects};
+pub use view_objects::{Differs, Shared, ViewHas, ViewObjects};

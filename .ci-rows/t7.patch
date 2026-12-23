@@ -1,0 +1,17 @@
+diff --git a/crates/pe-blobs/src/lib.rs b/crates/pe-blobs/src/lib.rs
+index 91a08ee247dc4e6030b884c171c2e5597236fbe3..725e829f94f1eff31163209a8780f9f2d80a2b22 100644
+--- a/crates/pe-blobs/src/lib.rs
++++ b/crates/pe-blobs/src/lib.rs
+@@ -292,9 +292,9 @@ impl Fetcher {
+     /// once it is noted ([`Fetcher::note`]), as when this machine had no room for it at first.
+     pub fn know(&mut self, r: BlobRef) {
+         if !r.is_none() && r.len > 0 {
+-            self.known.insert(r.hash);
+-            // Known already, it may be named as something else now: a file's chunk as a file.
+-            self.unsure.insert(r.hash);
++            if self.known.insert(r.hash) {
++                self.unsure.insert(r.hash);
++            }
+         }
+     }
+ 

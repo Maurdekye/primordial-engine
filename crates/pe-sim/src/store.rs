@@ -1,30 +1,33 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
-use pe_core::{Error, Frame, ObjectId};
+use pe_core::{Error, Frame, IdMap, ObjectId};
 
 use crate::column::{Column, RowVersion};
 use crate::hierarchy::Node;
+use crate::order::{Places, Siblings};
 use crate::registry::{Component, ComponentDesc, ComponentId, Registry};
 use crate::transform::{Maintenance, Transform};
 
-/// The sim state of one world (design 16, 6.1): its frame, its objects and one sorted column per component.
+/// The sim state of one world (design 16, 6.1): its frame and one sorted column per component. Every object has a [`Node`]
+/// row, so that column is also the list of the objects.
 /// Object ids are derived by their creators (world-model.md 2.1), never allocated here.
 ///
 /// Everything here is rolled back, hashed and sync-checked. The registry is configuration: it is shared,
 /// not snapshotted.
 ///
-/// **Writes through [`SimStore::get_mut`] and [`SimStore::column_mut`] are not validated.** Inserts
-/// are. Sim code must not write NaN (4.3 rule 6); [`SimStore::check_values`] finds any that got in, and
+/// **Writes through [`SimStore::get_mut`] are not validated.** Inserts are. Sim code must not write NaN (4.3 rule 6); [`SimStore::check_values`] finds any that got in, and
 /// runs at check frames (4.3 rule 9).
 #[derive(Clone, Debug)]
 pub struct SimStore {
     pub(crate) registry: Arc<Registry>,
     pub(crate) frame: Frame,
     pub(crate) seed: u64,
-    /// Live objects, sorted.
-    pub(crate) objects: Arc<Vec<ObjectId>>,
     pub(crate) columns: BTreeMap<ComponentId, Column>,
+    /// The objects without a parent: a set that follows from the `Node` rows, kept so nobody looks for them among all.
+    pub(crate) roots: IdMap<()>,
+    /// The children's places among their siblings, for the parents that have a list.
+    pub(crate) places: Places,
     /// Each object's cached hash (world-model.md 6.4), kept beside the rows it describes so a copy or a restore of
     /// the store never pairs rows with another state's hashes.
     pub(crate) hashes: HashCache,
@@ -72,8 +75,9 @@ impl Clone for Recorder {
 #[derive(Clone, Debug)]
 pub(crate) struct HashCache {
     all_dirty: bool,
-    dirty: Arc<BTreeSet<ObjectId>>,
-    hashes: Arc<BTreeMap<ObjectId, [u8; 32]>>,
+    /// A set.
+    dirty: IdMap<()>,
+    hashes: IdMap<[u8; 32]>,
 }
 
 /// The stale marks a store keeps before it forgets those of gone objects, besides two for each object and stored hash
@@ -82,7 +86,7 @@ const STALE_SPARE: usize = 1024;
 
 impl Default for HashCache {
     fn default() -> Self {
-        HashCache { all_dirty: true, dirty: Arc::default(), hashes: Arc::default() }
+        HashCache { all_dirty: true, dirty: IdMap::new(), hashes: IdMap::new() }
     }
 }
 
@@ -94,8 +98,9 @@ impl SimStore {
             registry,
             frame: Frame::ZERO,
             seed,
-            objects: Arc::new(Vec::new()),
             columns: BTreeMap::new(),
+            roots: IdMap::new(),
+            places: Places::default(),
             hashes: HashCache::default(),
             maintenance: Maintenance::default(),
             reads: Recorder::default(),
@@ -113,7 +118,7 @@ impl SimStore {
     /// objects whose record fields were set. Destroyed objects are left out. Stops the log; empty if it was off.
     pub fn take_node_log(&mut self) -> Vec<ObjectId> {
         let log = self.node_log.take().unwrap_or_default();
-        log.into_iter().filter(|&id| self.objects.binary_search(&id).is_ok()).collect()
+        log.into_iter().filter(|&id| self.live(id)).collect()
     }
 
     /// Notes a write of `id`'s `Node` row in the node log, if it is on.
@@ -162,19 +167,6 @@ impl SimStore {
         if let Some(r) = &self.reads.0 {
             r.lock().expect("the read set").insert(read);
         }
-    }
-
-    /// A copy that shares no buffer with this store or its snapshots (tools and benchmarks; a plain
-    /// `clone` shares buffers copy-on-write, which is equivalent and cheaper).
-    pub fn deep_clone(&self) -> SimStore {
-        let mut c = self.clone();
-        c.objects = Arc::new(self.objects.to_vec());
-        for col in c.columns.values_mut() {
-            col.ids = Arc::new(col.ids.to_vec());
-            col.data = Arc::new(col.data.to_vec());
-            col.versions = Arc::new(col.versions.to_vec());
-        }
-        c
     }
 
     pub fn registry(&self) -> &Arc<Registry> {
@@ -244,13 +236,18 @@ impl SimStore {
     // ---- objects ---------------------------------------------------------------------------------
 
     /// Live objects, in id order.
-    pub fn objects(&self) -> &[ObjectId] {
-        &self.objects
+    pub fn objects(&self) -> impl ExactSizeIterator<Item = ObjectId> + Clone + '_ {
+        self.rows(ComponentId::NODE).map(|(id, _)| id)
+    }
+
+    /// [`SimStore::exists`], without noting the read.
+    fn live(&self, id: ObjectId) -> bool {
+        self.columns.get(&ComponentId::NODE).is_some_and(|col| col.has(id))
     }
 
     pub fn exists(&self, id: ObjectId) -> bool {
         self.note(StoreRead::Exists(id));
-        self.objects.binary_search(&id).is_ok()
+        self.live(id)
     }
 
     /// Creates an object with a given id, as a root with no components but its [`Node`]. Ids are derived by the
@@ -259,11 +256,9 @@ impl SimStore {
         if id.is_none() {
             return Err(Error::UnknownObject(id));
         }
-        let at = match self.objects.binary_search(&id) {
-            Ok(_) => return Err(Error::DuplicateObject(id)),
-            Err(at) => at,
-        };
-        Arc::make_mut(&mut self.objects).insert(at, id);
+        if self.live(id) {
+            return Err(Error::DuplicateObject(id));
+        }
         self.put_row(ComponentId::NODE, id, bytemuck::bytes_of(&Node::ROOT));
         self.log_node(id);
         Ok(())
@@ -279,19 +274,14 @@ impl SimStore {
         for &d in &doomed {
             self.touch(d);
         }
-        let objects = Arc::make_mut(&mut self.objects);
-        for &d in &doomed {
-            if let Ok(i) = objects.binary_search(&d) {
-                objects.remove(i);
-            }
-        }
         for col in self.columns.values_mut() {
             for &d in &doomed {
-                if let Ok(i) = col.find(d) {
-                    col.remove(i);
-                }
+                col.remove(d);
             }
         }
+        // The rest of them had a parent.
+        self.roots.remove(&id);
+        doomed.iter().for_each(|&d| self.places.forget(d));
         self.trim_stale();
         Ok(())
     }
@@ -306,39 +296,37 @@ impl SimStore {
     pub(crate) fn put_row(&mut self, c: ComponentId, id: ObjectId, row: &[u8]) {
         self.touch(id);
         let size = row.len();
-        let col = self.columns.entry(c).or_insert_with(|| Column::new(size));
-        match col.find(id) {
-            Ok(i) => col.row_mut(i).copy_from_slice(row),
-            Err(i) => col.insert(i, id, row),
+        self.columns.entry(c).or_insert_with(|| Column::new(size)).put(id, row);
+        if c == ComponentId::NODE {
+            let root = bytemuck::from_bytes::<Node>(row).parent.is_none();
+            if root && !self.roots.contains_key(&id) {
+                self.roots.insert(id, ());
+            } else if !root {
+                self.roots.remove(&id);
+            }
         }
     }
 
     /// Removes a row without checks.
     pub(crate) fn drop_row(&mut self, c: ComponentId, id: ObjectId) -> bool {
-        let Some(col) = self.columns.get_mut(&c) else { return false };
-        match col.find(id) {
-            Ok(i) => {
-                col.remove(i);
-                self.touch(id);
-                true
-            }
-            Err(_) => false,
+        let had = self.columns.get_mut(&c).is_some_and(|col| col.remove(id));
+        if had {
+            self.touch(id);
         }
+        had
     }
 
     /// A row's edit version (world-model.md 7.3), or `None` if there is no such row.
     pub fn row_version(&self, c: ComponentId, id: ObjectId) -> Option<RowVersion> {
         self.note(StoreRead::Row(c, id));
-        let col = self.columns.get(&c)?;
-        col.find(id).ok().map(|i| col.version(i))
+        self.columns.get(&c).filter(|col| col.has(id)).map(|col| col.version(id))
     }
 
     /// Sets a row's edit version. pe-world's call, after an edit wrote the row; trusted writes never move it.
     /// Returns whether the row exists.
     pub fn set_row_version(&mut self, c: ComponentId, id: ObjectId, v: RowVersion) -> bool {
-        let Some(col) = self.columns.get_mut(&c) else { return false };
-        let Ok(i) = col.find(id) else { return false };
-        col.set_version(i, RowVersion { _pad: 0, ..v });
+        let Some(col) = self.columns.get_mut(&c).filter(|col| col.has(id)) else { return false };
+        col.set_version(id, RowVersion { _pad: 0, ..v });
         self.touch(id);
         true
     }
@@ -350,16 +338,15 @@ impl SimStore {
 
     /// [`row`](Self::row) without noting the read: for a lookup whose own read is noted otherwise.
     pub(crate) fn row_quiet(&self, c: ComponentId, id: ObjectId) -> Option<&[u8]> {
-        let col = self.columns.get(&c)?;
-        col.find(id).ok().map(|i| col.row(i))
+        self.columns.get(&c)?.get(id)
     }
 
     pub(crate) fn row_mut(&mut self, c: ComponentId, id: ObjectId) -> Option<&mut [u8]> {
-        self.columns.get(&c)?.find(id).ok()?;
+        if !self.columns.get(&c)?.has(id) {
+            return None;
+        }
         self.touch(id);
-        let col = self.columns.get_mut(&c)?;
-        let i = col.find(id).ok()?;
-        Some(col.row_mut(i))
+        self.columns.get_mut(&c)?.get_mut(id)
     }
 
     /// Inserts or overwrites a component row given as raw little-endian bytes (logic modules, MCP, scene
@@ -384,6 +371,43 @@ impl SimStore {
             return self.insert_transform(id, bytemuck::pod_read_unaligned::<Transform>(row));
         }
         self.put_row(c, id, row);
+        Ok(())
+    }
+
+    /// [`insert_raw`](Self::insert_raw) for many rows of one component. If their ids rise, those that replace a row go in
+    /// in one pass, so what their ways through the table have in common is gone and copied once. The first error is
+    /// `insert_raw`'s for that row; the rows before it may have been written.
+    pub fn insert_rows(&mut self, c: ComponentId, rows: &[(ObjectId, &[u8])]) -> Result<(), Error> {
+        let together =
+            c != ComponentId::NODE && c != ComponentId::TRANSFORM && rows.windows(2).all(|w| w[0].0 < w[1].0);
+        if !together || rows.len() < 2 || self.recording() || !self.columns.contains_key(&c) {
+            return rows.iter().try_for_each(|&(id, row)| self.insert_raw(c, id, row));
+        }
+        let desc = self.desc(c)?;
+        let mut there = self.columns[&c].rows.iter();
+        let mut new = Vec::new();
+        for &(id, row) in rows {
+            if row.len() != desc.size() {
+                return Err(Error::WrongSize { component: c.0, expected: desc.size(), got: row.len() });
+            }
+            if let Some(field) = desc.invalid_field(row) {
+                return Err(Error::InvalidValue { component: c.0, object: id, field: field.to_string() });
+            }
+            // An object with a row exists.
+            if there.seek(id).is_none() {
+                if !self.exists(id) {
+                    return Err(Error::UnknownObject(id));
+                }
+                new.push((id, row));
+            }
+        }
+        let ids: Vec<ObjectId> = rows.iter().map(|r| r.0).collect();
+        self.touch_rising(&ids);
+        let col = self.columns.get_mut(&c).expect("looked at above");
+        col.rows_mut(&ids, |k, row| row.copy_from_slice(rows[k].1));
+        for (id, row) in new {
+            self.put_row(c, id, row);
+        }
         Ok(())
     }
 
@@ -413,15 +437,9 @@ impl SimStore {
                 return Err(Error::InvalidValue { component: c.0, object: id, field: field.to_string() });
             }
         }
-        if let Err(at) = self.objects.binary_search(&id) {
-            Arc::make_mut(&mut self.objects).insert(at, id);
-        }
-        let had: Vec<ComponentId> = self
-            .columns
-            .iter()
-            .filter(|(c, col)| **c != ComponentId::NODE && col.find(id).is_ok())
-            .map(|(c, _)| *c)
-            .collect();
+        self.links_imported(id, Some(node));
+        let had: Vec<ComponentId> =
+            self.columns.iter().filter(|(c, col)| **c != ComponentId::NODE && col.has(id)).map(|(c, _)| *c).collect();
         for c in had {
             self.drop_row(c, id);
         }
@@ -434,17 +452,91 @@ impl SimStore {
         Ok(())
     }
 
+    /// An import is about to set `id`'s links to `node`'s, or to take it out: it leaves its place in its old parent's
+    /// list, and gets one in its new parent's when the import is done ([`SimStore::settle_places`]).
+    fn links_imported(&mut self, id: ObjectId, node: Option<&Node>) {
+        let old = self.row_quiet(ComponentId::NODE, id).map(|b| *bytemuck::from_bytes::<Node>(b));
+        let links = |n: &Node| [n.parent, n.prev_sibling, n.next_sibling];
+        if old.as_ref().map(links) == node.map(links) {
+            return;
+        }
+        let parent = |n: &Node| n.parent.some();
+        self.places.moved(id, old.as_ref().and_then(parent), node.and_then(parent));
+    }
+
+    /// Call it after the last [`SimStore::import_object`] of an import: the children it brought get their places among
+    /// their siblings. Without it the next edit in such a folder walks the folder.
+    pub fn settle_places(&mut self) {
+        let mut places = std::mem::take(&mut self.places);
+        for p in places.unsettled() {
+            places.settle(p, |c| {
+                let n = *bytemuck::from_bytes::<Node>(self.row_quiet(ComponentId::NODE, c)?);
+                Some(Siblings { parent: n.parent.some(), prev: n.prev_sibling.some(), next: n.next_sibling.some() })
+            });
+        }
+        self.places = places;
+    }
+
+    /// The objects with a row of `c` that come after `id`, in id order; after [`ObjectId::NONE`] it is all of them. Costs
+    /// the depth to begin.
+    pub fn ids_after(&self, c: ComponentId, id: ObjectId) -> impl Iterator<Item = ObjectId> + '_ {
+        self.columns.get(&c).into_iter().flat_map(move |col| col.rows.iter_after(id)).map(|(id, _)| *id)
+    }
+
+    /// Whether what is kept beside the links of `id` agrees with them: it is among the roots exactly if it has no parent,
+    /// its place among its siblings is the one the links say, and the first root and the next one after it are some. If
+    /// not, that is put right here, for this state and those that come of it. For a check that goes round during play: any
+    /// `false` is a fault.
+    pub fn check_links(&mut self, id: ObjectId) -> bool {
+        let link = |s: &SimStore, id| s.row_quiet(ComponentId::NODE, id).map(|b| *bytemuck::from_bytes::<Node>(b));
+        let is_root = |s: &SimStore, id| link(s, id).is_some_and(|n| n.parent.is_none());
+        let first = self.roots.keys().next().copied();
+        let next = self.roots.iter_after(id).next().map(|(r, _)| *r);
+        let mut right = true;
+        for x in [Some(id), first, next].into_iter().flatten() {
+            let root = is_root(self, x);
+            if self.roots.contains_key(&x) != root {
+                right = false;
+                if root {
+                    self.roots.insert(x, ());
+                } else {
+                    self.roots.remove(&x);
+                }
+            }
+        }
+        if let Some(n) = link(self, id)
+            && let Some(p) = n.parent.some()
+        {
+            let s = Siblings { parent: Some(p), prev: n.prev_sibling.some(), next: n.next_sibling.some() };
+            if self.places.has(p) && !self.places.fits(p, id, &s) {
+                right = false;
+                // All of them, not only this one: a child that stands wrongly in it may have lost its mark in the list it
+                // belongs to, which an edit there would look for. Each is made again from the links at its next edit.
+                self.places = Places::default();
+            }
+        }
+        right
+    }
+
+    /// Puts `id`, which is no object, among the roots: a fault made on purpose, for tests of [`SimStore::check_links`].
+    #[doc(hidden)]
+    pub fn fault_a_root(&mut self, id: ObjectId) {
+        self.roots.insert(id, ());
+    }
+
     /// Import's removal of an absent leaf (world-model.md 6.5): the object and its rows go, with no hierarchy fixup
     /// (its neighbours' links come from their own records). Returns whether it existed.
     pub fn import_remove(&mut self, id: ObjectId) -> bool {
-        let Ok(i) = self.objects.binary_search(&id) else { return false };
-        self.touch(id);
-        Arc::make_mut(&mut self.objects).remove(i);
-        for col in self.columns.values_mut() {
-            if let Ok(i) = col.find(id) {
-                col.remove(i);
-            }
+        if !self.live(id) {
+            return false;
         }
+        self.links_imported(id, None);
+        self.places.forget(id);
+        self.touch(id);
+        for col in self.columns.values_mut() {
+            col.remove(id);
+        }
+        self.roots.remove(&id);
         true
     }
 
@@ -454,7 +546,7 @@ impl SimStore {
         self.columns
             .iter()
             .filter(|(c, _)| **c != ComponentId::NODE)
-            .filter_map(|(c, col)| col.find(id).ok().map(|i| (*c, col.row(i), col.version(i))))
+            .filter_map(|(c, col)| col.get(id).map(|row| (*c, row, col.version(id))))
             .collect()
     }
 
@@ -497,24 +589,6 @@ impl SimStore {
         self.row(T::ID, id).is_some()
     }
 
-    /// The ids and rows of a component, in id order.
-    pub fn column<T: Component>(&self) -> (&[ObjectId], &[T]) {
-        match self.columns.get(&T::ID) {
-            Some(col) => (&col.ids, bytemuck::cast_slice(col.bytes())),
-            None => (&[], &[]),
-        }
-    }
-
-    /// The ids and packed rows of component `c`, in id order: row `i` is `bytes[i * size .. (i + 1) * size]`, with
-    /// `size` from the registry's description. For components with no Rust type on the host (a script's, WS-logic
-    /// N12). Empty for an unknown component or one with no rows. Read-only; writes go through `insert_raw`.
-    pub fn column_raw(&self, c: ComponentId) -> (&[ObjectId], &[u8]) {
-        match self.columns.get(&c) {
-            Some(col) => (&col.ids, col.bytes()),
-            None => (&[], &[]),
-        }
-    }
-
     /// A component column's generations, `(members, rows)`: `members` changes whenever a row is added or removed,
     /// and `rows` whenever a row may have been written, added or removed (edit versions aside). Equal values, from
     /// any two states of any stores in this process, mean the same ids (members) or the same ids and rows (rows): each
@@ -525,32 +599,24 @@ impl SimStore {
         self.columns.get(&c).map_or((0, 0), |col| (col.members_gen, col.rows_gen))
     }
 
-    /// The ids and writable rows of a component, in id order (not validated). Copies the column first if a
-    /// snapshot shares it.
-    pub fn column_mut<T: Component>(&mut self) -> (&[ObjectId], &mut [T]) {
-        assert!(T::ID != ComponentId::NODE, "Node is managed by the hierarchy API");
-        // Any row may be written through the slice, so every object in the column is marked.
-        if let Some(col) = self.columns.get(&T::ID) {
-            let ids = Arc::clone(&col.ids);
-            for &id in ids.iter() {
-                self.touch(id);
-            }
-        }
-        match self.columns.get_mut(&T::ID) {
-            Some(col) => {
-                let (ids, bytes) = col.all_mut();
-                (ids, bytemuck::cast_slice_mut(bytes))
-            }
-            None => (&[], &mut []),
-        }
-    }
-
     // ---- cached object hashes (world-model.md 6.4) -----------------------------------------------
 
     /// Marks an object's cached hash stale.
     pub(crate) fn touch(&mut self, id: ObjectId) {
-        if !self.hashes.all_dirty && !self.hashes.dirty.contains(&id) {
-            Arc::make_mut(&mut self.hashes.dirty).insert(id);
+        if !self.hashes.all_dirty && !self.hashes.dirty.contains_key(&id) {
+            self.hashes.dirty.insert(id, ());
+        }
+    }
+
+    /// [`SimStore::touch`] for each of `ids`, which rise.
+    pub(crate) fn touch_rising(&mut self, ids: &[ObjectId]) {
+        if self.hashes.all_dirty {
+            return;
+        }
+        let mut dirty = self.hashes.dirty.iter();
+        let new: Vec<ObjectId> = ids.iter().copied().filter(|&id| dirty.seek(id).is_none()).collect();
+        for id in new {
+            self.hashes.dirty.insert(id, ());
         }
     }
 
@@ -562,10 +628,10 @@ impl SimStore {
     /// that a state saved since the last refresh still holds. It refreshes at each cut, far below this bound.
     fn trim_stale(&mut self) {
         let HashCache { dirty, hashes, .. } = &mut self.hashes;
-        if dirty.len() > 2 * (self.objects.len() + hashes.len()) + STALE_SPARE {
-            let objects = &self.objects;
-            let keep = |id: &ObjectId| hashes.contains_key(id) || objects.binary_search(id).is_ok();
-            *dirty = Arc::new(dirty.iter().copied().filter(keep).collect());
+        let nodes = self.columns.get(&ComponentId::NODE);
+        if dirty.len() > 2 * (nodes.map_or(0, Column::len) + hashes.len()) + STALE_SPARE {
+            let keep = |id: &ObjectId| hashes.contains_key(id) || nodes.is_some_and(|col| col.has(*id));
+            *dirty = dirty.keys().copied().filter(keep).map(|id| (id, ())).collect();
         }
     }
 
@@ -576,15 +642,15 @@ impl SimStore {
 
     /// The hash stored for `id` by [`SimStore::refresh_hashes`], if no write has touched the object since.
     pub fn cached_hash(&self, id: ObjectId) -> Option<[u8; 32]> {
-        if self.hashes.all_dirty || self.hashes.dirty.contains(&id) {
+        if self.hashes.all_dirty || self.hashes.dirty.contains_key(&id) {
             return None;
         }
         self.hashes.hashes.get(&id).copied()
     }
 
     /// The objects whose cached hash is stale, or `None` if every one is (some may no longer exist).
-    pub fn stale_hashes(&self) -> Option<&BTreeSet<ObjectId>> {
-        (!self.hashes.all_dirty).then_some(&*self.hashes.dirty)
+    pub fn stale_hashes(&self) -> Option<&IdMap<()>> {
+        (!self.hashes.all_dirty).then_some(&self.hashes.dirty)
     }
 
     /// Recomputes the hash of every stale object that exists with `f`, drops the hashes of objects that are gone,
@@ -592,30 +658,41 @@ impl SimStore {
     /// order: each stale object with its hash now, `None` if it is gone (every object, the first time).
     pub fn refresh_hashes(&mut self, f: impl Fn(&SimStore, ObjectId) -> [u8; 32]) -> Vec<(ObjectId, Option<[u8; 32]>)> {
         if self.hashes.all_dirty {
-            let fresh: BTreeMap<ObjectId, [u8; 32]> = self.objects.iter().map(|&id| (id, f(self, id))).collect();
-            let all = fresh.iter().map(|(&id, &h)| (id, Some(h))).collect();
-            self.hashes = HashCache { all_dirty: false, dirty: Arc::default(), hashes: Arc::new(fresh) };
+            let fresh: Vec<(ObjectId, [u8; 32])> = self.objects().map(|id| (id, f(self, id))).collect();
+            let all = fresh.iter().map(|&(id, h)| (id, Some(h))).collect();
+            self.hashes = HashCache { all_dirty: false, dirty: IdMap::new(), hashes: fresh.into_iter().collect() };
             return all;
         }
         if self.hashes.dirty.is_empty() {
             return Vec::new();
         }
-        let stale = std::mem::take(&mut self.hashes.dirty);
+        let stale: Vec<ObjectId> = std::mem::take(&mut self.hashes.dirty).keys().copied().collect();
         let fresh: Vec<(ObjectId, Option<[u8; 32]>)> =
             stale.iter().map(|&id| (id, self.exists(id).then(|| f(self, id)))).collect();
-        let hashes = Arc::make_mut(&mut self.hashes.hashes);
-        for &(id, h) in &fresh {
+        // Those that had a hash in one pass, then the new ones and the gone.
+        let mut done = vec![false; fresh.len()];
+        self.hashes.hashes.leaves_mut(&stale, |k, leaf, i| {
+            if let Some(h) = fresh[k].1 {
+                (leaf[i].1, done[k]) = (h, true);
+            }
+        });
+        for (&(id, h), _) in fresh.iter().zip(done).filter(|(_, done)| !done) {
             match h {
-                Some(h) => hashes.insert(id, h),
-                None => hashes.remove(&id),
+                Some(h) => self.hashes.hashes.insert(id, h),
+                None => self.hashes.hashes.remove(&id),
             };
         }
         fresh
     }
 
+    /// The rows of a component, in id order.
     pub fn iter<T: Component>(&self) -> impl Iterator<Item = (ObjectId, &T)> {
-        let (ids, rows) = self.column::<T>();
-        ids.iter().copied().zip(rows.iter())
+        self.rows(T::ID).map(|(id, row)| (id, bytemuck::from_bytes(row)))
+    }
+
+    /// The object of the `n`th row in a component's column, in id order from 0. It doesn't go over the others.
+    pub fn nth_id(&self, c: ComponentId, n: usize) -> Option<ObjectId> {
+        self.columns.get(&c)?.rows.nth(n).map(|(id, _)| *id)
     }
 
     /// Rows in a component's column.
@@ -628,15 +705,15 @@ impl SimStore {
     pub fn check_values(&self) -> Result<(), Error> {
         for (&c, col) in &self.columns {
             let desc = self.desc(c)?;
-            for (i, &id) in col.ids.iter().enumerate() {
-                if let Some(field) = desc.invalid_field(col.row(i)) {
+            for (&id, row) in &col.rows {
+                if let Some(field) = desc.invalid_field(row) {
                     return Err(Error::InvalidValue { component: c.0, object: id, field: field.to_string() });
                 }
             }
         }
-        let flags = self.transform_frame_flags();
-        for ((id, t), has_frame) in self.iter::<Transform>().zip(flags) {
-            if let Err(field) = t.validate(has_frame) {
+        let framed = self.framed();
+        for (id, t) in self.iter::<Transform>() {
+            if let Err(field) = t.validate(framed.binary_search(&id).is_ok()) {
                 return Err(Error::InvalidValue {
                     component: ComponentId::TRANSFORM.0,
                     object: id,

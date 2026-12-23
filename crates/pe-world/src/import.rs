@@ -467,6 +467,7 @@ impl World {
             let rows: Vec<_> = o.rows.iter().map(|(c, b, v)| (*c, b.as_slice(), *v)).collect();
             w.store.import_object(o.id, &o.node, &rows).map_err(|_| ImportError::BadProof(*i))?;
         }
+        w.store.settle_places();
         let tables_imported: Vec<u8> = tables.iter().map(|(t, _)| *t).collect();
         for (t, rec) in tables {
             if t == table::REGISTRY {
@@ -552,6 +553,7 @@ impl World {
                 }
             }
         }
+        w.store.settle_places();
         *self = w;
         Ok(())
     }
@@ -610,8 +612,8 @@ impl World {
             }
             table::PUSH_WINDOWS => Arc::make_mut(&mut self.inputs).pushes.clear(),
             table::LINES => self.branch = Arc::default(),
-            table::FIELD_MODES => Arc::make_mut(&mut self.per_player).modes.clear(),
-            table::FEED => Arc::make_mut(&mut self.per_player).feed.clear(),
+            table::FIELD_MODES => Arc::make_mut(&mut self.per_player).modes = Default::default(),
+            table::FEED => Arc::make_mut(&mut self.per_player).feed = Default::default(),
             table::CYCLE_PINS => self.cycle_pins = Arc::default(),
             _ => {}
         }
@@ -679,7 +681,7 @@ impl World {
                 Arc::make_mut(&mut self.inputs).cooldowns = m;
             }
             table::TOMBSTONES => {
-                let mut m = BTreeMap::new();
+                let mut m = crate::stones::Stones::default();
                 for (k, v) in entries {
                     let id = key_id(k)?;
                     m.insert(id, self.read_tombstone(id, v)?);
@@ -808,7 +810,7 @@ impl World {
             for _ in 0..n {
                 raw.push((r.take(35)?, r.take(34)?));
             }
-            modes = crate::per_player::Tables::modes_from(&raw)?.into_iter().collect();
+            modes = crate::per_player::Tables::modes_from(&raw)?.iter().map(|(k, r)| (k, *r)).collect();
             // Only its own object's rows: an undelete puts them back in the live table, so a component-wide row or
             // another object's would change modes it never had (@world-model's M2).
             if modes.iter().any(|(k, _)| k.object != Some(id)) {

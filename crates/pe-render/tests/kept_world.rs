@@ -98,7 +98,7 @@ fn world(base: Pos) -> Vec<(ObjectId, KeptObject)> {
 
 /// The same objects kept, and listed anew.
 fn both(objects: &[(ObjectId, KeptObject)]) -> [Scene; 2] {
-    let kept = Scene { kept: objects.iter().cloned().collect(), ..Default::default() };
+    let kept = Scene { kept: objects.iter().map(|(id, o)| (*id, o.clone().into())).collect(), ..Default::default() };
     let mut listed = Scene::default();
     for (_, o) in objects {
         listed.items.extend(o.item.clone());

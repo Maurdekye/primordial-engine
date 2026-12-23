@@ -1,9 +1,10 @@
 //! The objects of a [`FrameView`](crate::FrameView) ([`ViewObjects`]).
 
 use std::iter::FusedIterator;
-use std::ops::BitOr;
+use std::ops::{BitOr, Deref};
+use std::sync::Arc;
 
-use pe_core::idmap::{self, IdMap, Row, Sum};
+use pe_core::idmap::{IdMap, Row, Sum};
 
 use crate::ids::ObjectId;
 use crate::view::{ViewFlags, ViewObject};
@@ -77,6 +78,63 @@ impl Row for ViewObject {
     }
 }
 
+/// A row that the leaves of an [`IdMap`] point to. An edit copies its leaf and sums it anew, up to 16 rows: with a large
+/// row held so, that takes a pointer and a sum for each of the others, and reads none of them.
+pub struct Shared<T: Row> {
+    row: Arc<T>,
+    /// `row`'s, which never changes: an edit makes a new row.
+    sum: T::Sum,
+}
+
+impl<T: Row> Shared<T> {
+    /// The row itself, copied only if another map has it too.
+    pub fn take(self) -> T {
+        Arc::unwrap_or_clone(self.row)
+    }
+}
+
+impl<T: Row> Clone for Shared<T> {
+    fn clone(&self) -> Shared<T> {
+        Shared { row: Arc::clone(&self.row), sum: self.sum }
+    }
+}
+
+impl<T: Row> Deref for Shared<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.row
+    }
+}
+
+impl<T: Row> From<T> for Shared<T> {
+    fn from(row: T) -> Shared<T> {
+        Shared { sum: row.sum(), row: Arc::new(row) }
+    }
+}
+
+/// By value, as the row's own, so two maps built apart still compare as their rows do.
+impl<T: Row> Row for Shared<T> {
+    type Sum = T::Sum;
+    fn sum(&self) -> T::Sum {
+        self.sum
+    }
+    fn same(&self, other: &Shared<T>) -> bool {
+        Arc::ptr_eq(&self.row, &other.row) || T::same(self, other)
+    }
+}
+
+impl<T: Row + PartialEq> PartialEq for Shared<T> {
+    fn eq(&self, other: &Shared<T>) -> bool {
+        self.row == other.row
+    }
+}
+
+impl<T: Row + std::fmt::Debug> std::fmt::Debug for Shared<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        T::fmt(self, f)
+    }
+}
+
 /// An object that differs between two views' objects ([`ViewObjects::diff`]). At least one of the two is there.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Differs<'a> {
@@ -89,7 +147,7 @@ pub struct Differs<'a> {
 /// view made from the last one costs what changed, and so does comparing them ([`ViewObjects::diff`]), however many
 /// objects the world holds (Isolation Invariance).
 #[derive(Clone, Default)]
-pub struct ViewObjects(IdMap<ViewObject>);
+pub struct ViewObjects(IdMap<Shared<ViewObject>>);
 
 impl ViewObjects {
     pub fn new() -> ViewObjects {
@@ -105,7 +163,7 @@ impl ViewObjects {
     }
 
     pub fn get(&self, id: ObjectId) -> Option<&ViewObject> {
-        self.0.get(&id)
+        self.0.get(&id).map(|o| &**o)
     }
 
     /// Every object. What needs only some of them asks [`ViewObjects::having`] or [`ViewObjects::diff`]: a walk over
@@ -116,13 +174,13 @@ impl ViewObjects {
 
     /// The `n`th object in id order, from 0.
     pub fn nth(&self, n: usize) -> Option<&ViewObject> {
-        self.0.nth(n).map(|(_, o)| o)
+        self.0.nth(n).map(|(_, o)| &**o)
     }
 
     /// The objects that have any of `what`, in id order. Costs what it finds.
     pub fn having(&self, what: ViewHas) -> Vec<&ViewObject> {
         let mut found = Vec::new();
-        self.0.visit_if(|s| s.any(what), |_, o| found.push(o));
+        self.0.visit_if(|s| s.any(what), |_, o| found.push(&**o));
         found
     }
 
@@ -134,7 +192,10 @@ impl ViewObjects {
     /// Gives `f` every object that isn't the same here as in `was`, in id order. Between two views of one replica it
     /// costs what changed; between views built apart it compares every object.
     pub fn diff<'a>(&'a self, was: &'a ViewObjects, mut f: impl FnMut(Differs<'a>)) {
-        self.0.diff(&was.0, |id, now, was| f(Differs { id, now, was }));
+        self.0.diff(&was.0, |id, now, was| {
+            let [now, was] = [now, was].map(|o| o.map(|o| &**o));
+            f(Differs { id, now, was });
+        });
     }
 
     /// Whether the two are one list, so that nothing differs. False for equal ones built apart.
@@ -145,13 +206,20 @@ impl ViewObjects {
     /// Puts `o` in, or in the place of the object with its id. One that is there just so stays, and stays shared.
     pub fn put(&mut self, o: ViewObject) {
         if self.get(o.id) != Some(&o) {
-            self.0.insert(o.id, o);
+            self.0.insert(o.id, o.into());
         }
+    }
+
+    /// [`ViewObjects::put`] for many at once, in id order and none twice: quicker than one by one.
+    pub fn put_all(&mut self, objects: impl IntoIterator<Item = ViewObject>) {
+        let new = objects.into_iter().filter(|o| self.get(o.id) != Some(o)).map(|o| (o.id, Shared::from(o)));
+        let new: Vec<(ObjectId, Shared<ViewObject>)> = new.collect();
+        self.0.insert_all(new);
     }
 
     /// Takes an object out.
     pub fn remove(&mut self, id: ObjectId) -> Option<ViewObject> {
-        self.0.remove(&id)
+        self.0.remove(&id).map(Shared::take)
     }
 
     /// Changes one object, if it is there. Its id stays.
@@ -200,7 +268,7 @@ impl std::fmt::Debug for ViewObjects {
 /// In any order. Of objects with the same id the last one stays.
 impl FromIterator<ViewObject> for ViewObjects {
     fn from_iter<I: IntoIterator<Item = ViewObject>>(objects: I) -> ViewObjects {
-        ViewObjects(objects.into_iter().map(|o| (o.id, o)).collect())
+        ViewObjects(objects.into_iter().map(|o| (o.id, o.into())).collect())
     }
 }
 
@@ -219,12 +287,12 @@ impl<'a> IntoIterator for &'a ViewObjects {
 }
 
 /// [`ViewObjects::iter`]'s objects.
-pub struct Iter<'a>(idmap::Iter<'a, ViewObject>);
+pub struct Iter<'a>(<&'a IdMap<Shared<ViewObject>> as IntoIterator>::IntoIter);
 
 impl<'a> Iterator for Iter<'a> {
     type Item = &'a ViewObject;
     fn next(&mut self) -> Option<&'a ViewObject> {
-        self.0.next().map(|(_, o)| o)
+        self.0.next().map(|(_, o)| &**o)
     }
     fn size_hint(&self) -> (usize, Option<usize>) {
         self.0.size_hint()
@@ -237,6 +305,8 @@ impl FusedIterator for Iter<'_> {}
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+
+    use pe_core::idmap;
 
     use super::*;
     use crate::Pos;
@@ -358,11 +428,23 @@ mod tests {
         assert_eq!(check(&v, ViewHas::LIGHT), 0, "gone from every branch");
     }
 
+    /// An edit copies none of the objects beside it: both views hold the very same ones.
+    #[test]
+    fn an_edit_copies_no_other_object() {
+        let was: ViewObjects = (0..500).map(object).collect();
+        let mut now = was.clone();
+        now.edit(id(7), |o| o.radius = 1.0);
+        let copied: Vec<ObjectId> =
+            was.iter().zip(&now).filter(|(a, b)| !std::ptr::eq(*a, *b)).map(|(a, _)| a.id).collect();
+        assert_eq!(copied, [id(7)]);
+    }
+
     #[test]
     fn an_object_put_as_it_was_stays_shared() {
         let was: ViewObjects = (0..100).map(object).collect();
         let mut now = was.clone();
         now.put(object(5));
+        now.put_all([object(5)]);
         assert!(now.ptr_eq(&was));
     }
 }

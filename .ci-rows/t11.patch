@@ -1,0 +1,13 @@
+diff --git a/crates/pe-logic/src/run/look.rs b/crates/pe-logic/src/run/look.rs
+index 2be0e8fa5204e7c1e049973932329d4af132a7dd..9f7726ee96c5f1da45548f84fbde7e4a25d235c1 100644
+--- a/crates/pe-logic/src/run/look.rs
++++ b/crates/pe-logic/src/run/look.rs
+@@ -95,6 +95,8 @@ impl Look {
+                 }
+             }
+         }
++        self.unsure.extend(&self.objects);
++        steps += self.objects.len() as u64;
+         let tables: Vec<ComponentId> = tables.into_iter().collect();
+         self.seen = Some(Seen { rows: store.keep_columns(&tables), published: per_player.cloned() });
+         if std::mem::take(&mut self.spoil) {

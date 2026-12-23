@@ -1,0 +1,13 @@
+diff --git a/crates/pe-logic/src/run/look.rs b/crates/pe-logic/src/run/look.rs
+index 2be0e8fa5204e7c1e049973932329d4af132a7dd..5367c7e70a1ac6d121bbfe637839e02f29333fec 100644
+--- a/crates/pe-logic/src/run/look.rs
++++ b/crates/pe-logic/src/run/look.rs
+@@ -114,7 +114,7 @@ impl Look {
+         store: &SimStore,
+         rests: impl Fn(ObjectId) -> bool,
+     ) -> (u64, bool) {
+-        if self.given_up {
++        if !self.given_up {
+             return (0, false);
+         }
+         let bound = |x: ObjectId| join.iter().all(|&c| store.get_raw(c, x).is_some());

@@ -99,7 +99,7 @@ impl World {
         }
         let m = run::read_manifest(&script).unwrap();
         // The script's own components get ids here; `pe.Light` is the engine's.
-        let own: Vec<_> = m.components.iter().filter(|c| !c.name.starts_with("pe.")).cloned().collect();
+        let own: Vec<_> = m.components.iter().filter(|c| pe_logic::manifest::is_own(&c.name)).cloned().collect();
         let ids: Vec<ComponentId> =
             (0..own.len()).map(|k| ComponentId(ComponentId::FIRST_USER + 100 + k as u128)).collect();
         let mut registry = Registry::new();
@@ -382,7 +382,7 @@ fn creates_destroys_and_events_apply_and_replay_identically() {
         }
         assert!(first[3].1.is_empty() && first[0].2.is_empty());
         assert_eq!(u32s(&w.row("Spawner", sp).unwrap()), [0, 3]);
-        assert_eq!(w.store.objects(), [sp]);
+        assert!(w.store.objects().eq([sp]));
 
         // Restore and replay: the same states, ids and events.
         w.store.restore(&start).unwrap();
@@ -572,7 +572,7 @@ fn a_fault_while_applying_discards_the_rows_written_before_it() {
         assert!(pre.written.is_empty() && pre.created.is_empty() && pre.events.is_empty(), "{pre:?}");
         let mut objects = vec![sp, squatter];
         objects.sort();
-        assert_eq!(w.store.objects(), objects, "nothing created");
+        assert!(w.store.objects().eq(objects), "nothing created");
         w.store.set_frame(Frame(0));
         assert_eq!(w.store.state_hash(), hash);
     });
@@ -606,6 +606,27 @@ fn a_destroy_the_world_refuses_leaves_the_orphans_where_they_were() {
         // The add-on was not made a root: the refusal undid the orphaning with it.
         assert!(w.store.exists(child));
         assert_eq!(w.store.parent(addon), Some(child));
+    });
+}
+
+/// What a script touched is named only for who asks, and asking changes nothing else.
+#[test]
+fn touches_are_reported_only_where_asked_for() {
+    big_stack(|| {
+        let run = |touches: bool| {
+            let mut w = World::new(RunSettings::default());
+            let o = w.object(1, &[("Counter", counter(1, 1)), ("Doubled", le(&[2], &[8]))]);
+            w.store.set_frame(Frame(1));
+            let none = BTreeSet::new();
+            let mut ctx = StageCtx::new(w.line, 60, Stage::PrePhysics, &none);
+            ctx.touches = touches;
+            let r = w.logic.run_stage(&mut w.store, &mut ctx);
+            assert!(!r.written.is_empty() && r.faults.is_empty(), "{r:?}");
+            (r.touches.len(), r.written, r.fuel, w.row("Counter", o), w.row("Doubled", o))
+        };
+        let (on, off) = (run(true), run(false));
+        assert_eq!((on.0, off.0), (1, 0));
+        assert_eq!((on.1, on.2, on.3, on.4), (off.1, off.2, off.3, off.4));
     });
 }
 
@@ -686,7 +707,7 @@ fn a_change_only_in_the_tail_of_a_row_that_straddles_a_block_is_written() {
 fn finding_rows_is_one_merge_walk_per_column_per_call_whatever_the_batches() {
     big_stack(|| {
         // Enough objects for several batches of `count` and `double`. Linear: `count` joins Counter and the tag (2 N)
-        // and walks Counter for rows (N); `double` joins Counter, Doubled and the tag (3 N) and walks two columns
+        // and asks Counter for rows (N); `double` joins Counter, Doubled and the tag (3 N) and asks two columns
         // for rows (2 N): 8 N steps. A walk per batch from row 0 adds about N (B - 1) / 2 steps per column
         // (shader-reviewer on 569cf551).
         const N: u128 = 6000;
@@ -795,7 +816,7 @@ fn binding_checks_the_engine_table_and_the_layout() {
     let try_bind = |engine: &[EngineComponent<'_>], light_desc: ComponentDesc| {
         let script = Script::load(&e, s, tally()).unwrap();
         let m = run::read_manifest(&script).unwrap();
-        let own: Vec<_> = m.components.iter().filter(|c| !c.name.starts_with("pe.")).cloned().collect();
+        let own: Vec<_> = m.components.iter().filter(|c| pe_logic::manifest::is_own(&c.name)).cloned().collect();
         let ids: Vec<ComponentId> =
             (0..own.len()).map(|k| ComponentId(ComponentId::FIRST_USER + 100 + k as u128)).collect();
         let mut registry = Registry::new();
@@ -1135,5 +1156,27 @@ fn near_the_worlds_limit_a_script_that_makes_objects_reads_the_world() {
             assert_eq!(pre.created.len(), 1);
             assert_eq!(pre.touches[0].reads_other, reads, "with {tagged} objects");
         }
+    });
+}
+
+/// What two systems cost a step on 10,000 objects, one that changes its row and one that reads it and writes another. It
+/// prints; run it alone, in release.
+#[test]
+#[ignore = "a measurement, not a check"]
+fn cost_of_systems_on_10_000_objects() {
+    big_stack(|| {
+        let mut w = World::new(RunSettings { fuel_per_call: u64::MAX / 4, ..RunSettings::default() });
+        for k in 1..=10_000 {
+            w.object(k, &[("Counter", counter(1, 1)), ("Doubled", le(&[2], &[8]))]);
+        }
+        let mut ms = Vec::new();
+        for f in 1..=240 {
+            let t = std::time::Instant::now();
+            let (pre, post) = w.frame(f);
+            ms.push(t.elapsed().as_secs_f64() * 1e3);
+            assert!(pre.faults.is_empty() && post.faults.is_empty(), "{pre:?}");
+        }
+        ms.sort_by(f64::total_cmp);
+        println!("10,000 objects: median {:.3} ms, p95 {:.3} ms a step", ms[120], ms[228]);
     });
 }
