@@ -1402,6 +1402,8 @@ impl Endpoint {
         for (peer, addr) in std::mem::take(&mut self.reached) {
             hook.note_reached(peer, addr);
         }
+        // Up all the while: each wait above ends the join when it goes down, and what comes later the hook hears.
+        hook.joined_through = Some(opener);
         hook.start_mesh();
         hook.take_met(std::mem::take(&mut self.met), (self.host)());
         // Every member takes joins, by address and as an admin, as the machine that started the session does: the
@@ -1910,6 +1912,9 @@ pub struct MemberHook {
     /// Members whose game and this one turn each other down while this machine has no link to anybody. Empty again once any
     /// link is up.
     apart: BTreeMap<MemberKey, Apart>,
+    /// The member this machine joined through, until that link first goes down. It came up before this hook started, so `up`
+    /// doesn't have it. Read by [`MemberHook::note_apart`] alone: the dials go by `up`.
+    joined_through: Option<MemberKey>,
     /// When the player was last told of it ([`apart_line`]), and of how many.
     apart_told: Option<(HostTime, usize)>,
     /// What the player is told next.
@@ -2184,6 +2189,7 @@ impl MemberHook {
             held: BTreeMap::new(),
             returning: BTreeMap::new(),
             apart: BTreeMap::new(),
+            joined_through: None,
             apart_told: None,
             notices: Vec::new(),
             new_games: BTreeMap::new(),
@@ -2547,7 +2553,7 @@ impl MemberHook {
 
     /// `peer`'s game and this one don't link: one of the two turns the other down now, this one if `here`.
     fn note_apart(&mut self, peer: MemberKey, here: bool) {
-        if self.up.is_empty() && !self.left {
+        if self.up.is_empty() && self.joined_through.is_none() && !self.left {
             let now = self.now;
             let a = self.apart.entry(peer).or_insert(Apart { since: now, last: now, here });
             (a.last, a.here) = (now, here);
@@ -2882,6 +2888,7 @@ impl NetHook for MemberHook {
             NetEvent::LinkDown { peer } => {
                 crate::err!("net: link to {} down", short(peer));
                 self.up.remove(peer);
+                self.joined_through.take_if(|k| k == peer);
                 let members = agree.present();
                 if let Some(i) = &mut self.inviter {
                     i.on_link_down(*peer, &members);
@@ -4406,6 +4413,57 @@ mod tests {
             assert!(said.iter().all(|l| l.contains("Stay here")));
             hook.now = hook.now.plus(UNLINKED_GAP);
         }
+    }
+
+    /// (@harness-eng) Everybody stays, D comes back from a dropout, and turns B's new game down until it has heard of B's
+    /// return. B joined through A and is linked to A all along, so B reads nothing: that settles by itself. Only once A is
+    /// gone as well does B read to stay, 45 s after the next refusal. Through a real join, whose link to A comes up before B's
+    /// hook starts. Red before: B read it with A there.
+    #[test]
+    fn a_player_linked_to_whoever_let_them_in_reads_nothing_until_that_one_is_gone() {
+        struct Empty;
+        impl WorldFacts for Empty {
+            fn holds_scripts(&self) -> bool {
+                false
+            }
+            fn join_scripts(&self) -> Vec<JoinScript> {
+                Vec::new()
+            }
+        }
+        let CutPair { host, sim, mut cj, me_a, me_b, .. } = cut_pair(crate::join::T_JOIN, 8);
+        let d = MemberKey([42; 32]);
+        let mut table = vec![(me_a, pe_seams::ROLE_ADMIN | 1), (me_b, 1), (d, 1)];
+        table.sort();
+        Agreement::rebase(&mut cj.node, pe_seams::Frame(cj.admitted.0 + 60), &table, &[]).expect("a base");
+        cj.hook.now = host();
+        // D turns B's dial down, one every 15 s; what B reads.
+        let turned_down = |cj: &mut CutJoin| {
+            cj.hook.note_apart(d, false);
+            cj.hook.tick_joiners(Vec::new(), &cj.node);
+            cj.hook.now = cj.hook.now.plus(UNLINKED_GAP);
+            cj.hook.take_notices()
+        };
+        for turn in 0..=4 {
+            assert_eq!(turned_down(&mut cj), Vec::<String>::new(), "A is there, dial {turn}");
+        }
+        // A goes, and B's own connection says so.
+        drop(sim);
+        let until = Instant::now() + Duration::from_secs(30);
+        let mut gone = false;
+        while !gone {
+            for e in cj.handle.events() {
+                gone |= matches!(e, NetEvent::LinkDown { peer } if peer == me_a);
+                cj.hook.on_event(&e, &mut cj.node, &Empty);
+            }
+            assert!(Instant::now() < until, "B never heard that A's link went down");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        for turn in 0..3 {
+            assert_eq!(turned_down(&mut cj), Vec::<String>::new(), "too early, dial {turn}");
+        }
+        let said = turned_down(&mut cj);
+        assert_eq!(said, [apart_line(&[d], false)]);
+        assert!(said[0].contains("Stay here"), "{said:?}");
     }
 
     /// B's checks on a welcome into a running session (app.md 4): each altered part is refused, naming it, before B
