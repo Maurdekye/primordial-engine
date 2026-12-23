@@ -11,7 +11,7 @@
 use std::sync::Arc;
 
 use crate::gnomon::{PageHit, PageView};
-use crate::menu::{Button, CHALK, Canvas, DASH_WIDTH, GOLD, METRES_PER_PX};
+use crate::menu::{Button, CHALK, Canvas, DASH_DIM as DIM, DASH_WIDTH, GOLD, METRES_PER_PX};
 use crate::scene::OverlayImage;
 
 /// The page's width in pixels.
@@ -28,7 +28,6 @@ const GAP_PX: u32 = 8;
 const BUTTON_W: u32 = 176;
 const FIELD_BUTTON_W: u32 = 120;
 const KEY_PX: u32 = 52;
-const DIM: [f32; 3] = [0.50, 0.46, 0.39];
 const HOVER: f32 = 0.16;
 const PRESSED: f32 = 0.38;
 /// The most images kept for one spec (hover and press states).

@@ -1593,7 +1593,9 @@ A turn starts at the displayed angle and takes the short path. The catch seats o
 730 ms index. The linked rotations use ratios 1, -1.5 and 2 with an eight-second idle cycle. A new input redirects
 motion without waiting for it to finish. Picking and drawing share the same transforms. A press acts on that
 frame and gives the instrument a small recoil. Both transparent panels use straight guides, square corners
-and separately outlined text. The rings spin into place and the panels expand from points. Closing releases
+and separately outlined text. The long rules retain a dark edge and shadow. The short ticks are plain gold.
+The compass runs behind the station symbols. Both pages use the same lighter grey for inactive controls.
+The rings spin into place and the panels expand from points. Closing releases
 input immediately and draws only the retreating instrument for up to 680 ms. A click never tilts the page.
 Moving the dash or changing between window and headset preserves the current motion.
 
