@@ -67,4 +67,13 @@ pub struct Counters {
     pub image_refused: u64,
     pub images_imported: u64,
     pub image_failures: u64,
+    /// (Isolation Invariance, step 18) Pulls compared with a state of mine, so that only what differs is fetched, and the
+    /// records any pull asked for.
+    pub pulls_onto_own: u64,
+    pub records_asked: u64,
+    /// Bodies whose groups were asked for, requests for them, and pulls that took the whole physics image after all,
+    /// though the rest was compared with a state of mine.
+    pub groups_asked: u64,
+    pub group_requests: u64,
+    pub groups_to_whole: u64,
 }

@@ -55,6 +55,8 @@ pub mod home;
 pub mod image;
 pub mod index;
 pub mod invite;
+#[cfg(test)]
+mod isolation;
 pub mod join;
 pub mod kick;
 pub mod lag;

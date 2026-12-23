@@ -675,6 +675,72 @@ fn a_transfer_with_other_settings_is_refused_in_place_and_changes_nothing() {
     assert_eq!(hashes(&mut live, 20), hashes(&mut twin, 20));
 }
 
+/// A hull no scene here has: a tetrahedron with legs of `a` metres, as body `n`.
+fn tetra(n: u32, a: f32) -> (ObjectId, BodyDesc) {
+    let points = vec![[0.0; 3], [a, 0.0, 0.0], [0.0, a, 0.0], [0.0, 0.0, a]];
+    let shape = ShapeDesc::new(Geometry::Hull { points });
+    (id(n), BodyDesc::new(BodyKind::Dynamic, [f64::from(n), 3.0, 0.0]).with_shape(shape))
+}
+
+/// A world and a copy built from its image share their geometry's numbers (a re-run's copy takes the live world's
+/// place): each adds shapes the other lacks, at the same time and on two threads, and every image of either restores
+/// into the other to the state it was saved of. Red with a registry of its own for the copy: refused.
+#[test]
+fn images_of_a_world_and_of_its_copy_restore_into_each_other() {
+    const ROUNDS: u32 = 40;
+    let config = PhysicsConfig::engine();
+    let mut live = hull_mesh_scene(config, false);
+    let first = live.save_image().unwrap();
+    let mut copy = PhysicsWorld::from_image_with(config, &first, &live.registry_snapshot()).unwrap();
+    let start = std::sync::Barrier::new(2);
+    let grow = |pw: &mut PhysicsWorld, base: u32| {
+        start.wait();
+        (0..ROUNDS)
+            .map(|k| {
+                let (id, body) = tetra(base + k, 0.2 + 0.001 * (base + k) as f32);
+                pw.add_body(id, &body).unwrap();
+                pw.step(DT).unwrap();
+                (pw.save_image().unwrap(), pw.physics_hash().unwrap())
+            })
+            .collect::<Vec<_>>()
+    };
+    let (ours, theirs) = std::thread::scope(|s| {
+        let theirs = s.spawn(|| grow(&mut copy, 200));
+        (grow(&mut live, 100), theirs.join().unwrap())
+    });
+    for (image, hash) in ours.iter().chain(&theirs) {
+        for pw in [&mut live, &mut copy] {
+            pw.restore_image(image).unwrap();
+            assert_eq!(pw.physics_hash().unwrap(), *hash);
+        }
+    }
+    let known = live.registry_snapshot().len();
+    assert!(known >= 2 * ROUNDS as usize && known == copy.registry_snapshot().len(), "{known}");
+}
+
+/// A copy that stepped on in a world's place steps as that world does, with the number of workers changed on the way
+/// (@engine-architect's row): neither the handover nor the change moves a hash.
+#[test]
+fn a_copy_that_takes_the_place_of_its_world_steps_as_it_would_have() {
+    let config = PhysicsConfig::engine();
+    let mut live = mesh_scene(config.with_workers(3));
+    hashes(&mut live, 20);
+    let image = live.save_image().unwrap();
+    let mut copy = PhysicsWorld::from_image_with(config.with_workers(1), &image, &live.registry_snapshot()).unwrap();
+    live.set_couplings(true);
+    live.set_moves(true);
+    let straight = hashes(&mut live, 60);
+    let mut stepped = hashes(&mut copy, 30);
+    copy.take_place_of(&mut live);
+    assert_eq!(copy.config().workers, 3);
+    assert!(copy.couplings_on() && copy.raw().moves.is_some(), "the logs stay on");
+    drop(live);
+    stepped.extend(hashes(&mut copy, 30));
+    assert_eq!(stepped, straight);
+    copy.restore_image(&image).unwrap();
+    assert_eq!(hashes(&mut copy, 60), straight, "back to a state of the world that is gone");
+}
+
 /// P3: an image is refused with a snapshot of another world's registry, and across a compaction either way: the old
 /// image with the new snapshot, and the compacted image with the old one. Nothing is built.
 #[test]

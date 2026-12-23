@@ -139,6 +139,28 @@ pub struct CouplingCosts {
     pub put_back_set_ns: u64,
 }
 
+impl CouplingCosts {
+    /// Adds another world's, whose place this one takes ([`PhysicsWorld::take_place_of`]).
+    pub(crate) fn add(&mut self, other: &CouplingCosts) {
+        let CouplingCosts {
+            snapshots,
+            snapshot_ns,
+            put_backs,
+            put_back_ns,
+            remapped,
+            put_back_map_ns,
+            put_back_set_ns,
+        } = other;
+        self.snapshots += snapshots;
+        self.snapshot_ns += snapshot_ns;
+        self.put_backs += put_backs;
+        self.put_back_ns += put_back_ns;
+        self.remapped += remapped;
+        self.put_back_map_ns += put_back_map_ns;
+        self.put_back_set_ns += put_back_set_ns;
+    }
+}
+
 /// A coupling log taken out for a scratch region ([`PhysicsWorld::suspend_couplings`]).
 #[must_use = "put it back with resume_couplings"]
 pub struct SuspendedCouplings {

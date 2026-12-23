@@ -281,13 +281,14 @@ fn a_half_deleted_script_folder_is_cleaned_up_and_a_strangers_never() {
     let work = root.join("w");
     let module = build(&work).unwrap_or_else(|e| panic!("{e}"));
     let toml = work.join("script/Cargo.toml");
-    for cut_off in [false, true] {
+    // Gone; cut off as it was written; zeros, as a power cut can leave it.
+    for cut_off in [None, Some(&b""[..]), Some(&[0; 300])] {
         std::fs::remove_file(&toml).unwrap();
-        if cut_off {
-            std::fs::write(&toml, "").unwrap();
+        if let Some(left) = cut_off {
+            std::fs::write(&toml, left).unwrap();
         }
         assert!(work.join("script/src/lib.rs").is_file(), "the rest of the folder is still there");
-        assert!(build(&work).unwrap_or_else(|e| panic!("cut off {cut_off}: {e}")) == module, "the same module");
+        assert!(build(&work).unwrap_or_else(|e| panic!("cut off {cut_off:?}: {e}")) == module, "the same module");
     }
     // Someone else's crate in the service's own folder, and a script folder in a work folder that isn't the service's.
     std::fs::write(&toml, "[package]\nname = \"mine\"\n").unwrap();
@@ -522,4 +523,43 @@ fn a_script_that_takes_too_much_is_refused_when_it_is_built() {
         assert_eq!((f.reason, f.module, f.attempts), (FailReason::Refused, None, 1), "{}", f.detail);
         assert!(f.detail.starts_with(says), "{name}: {}", f.detail);
     }
+}
+
+/// The names in the output folders of builds in `target` that hold `what`.
+fn outputs(target: &Path, what: &str) -> Vec<String> {
+    let out = target.join("wasm32-unknown-unknown/release");
+    let dirs = [out.clone(), out.join("deps"), out.join(".fingerprint")];
+    let names = dirs.iter().flat_map(|d| std::fs::read_dir(d).unwrap().flatten());
+    names.map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.contains(what)).collect()
+}
+
+/// A script refused for its size has put its whole output on disk by then. Clearing takes that and the unpacked source, and
+/// keeps pe-sdk's half, which the next build uses. No build leaves its temporary files.
+#[test]
+fn a_refused_builds_output_is_cleared_and_pe_sdks_kept() {
+    let root = scratch("cleared");
+    let (work, target) = (root.join("w"), root.join("t"));
+    let big = lamp_with_array(&root, 256 << 10, 0x0102_0304);
+    let build = |archive: &[u8]| build_archive(&tc(), archive, &engine_sdk(), &work, &target, true);
+    let e = build(&big).expect_err("too long");
+    assert!(matches!(e, BuildError::TooBig(_)), "{e}");
+    let module = target.join("wasm32-unknown-unknown/release/script.wasm");
+    assert!(std::fs::metadata(&module).unwrap().len() > 1 << 20, "it was all written");
+    assert!(!target.join("tmp").exists(), "its temporary files went with it");
+    let sdk = outputs(&target, "pe_sdk");
+    // What a killed build leaves.
+    std::fs::create_dir_all(target.join("tmp/rustcAbC123")).unwrap();
+    std::fs::create_dir_all(target.join("wasm32-unknown-unknown/release/deps/rmetaXyZ")).unwrap();
+    pe_logic::build::clear_script(&work, &target, true);
+    assert_eq!(outputs(&target, "script"), Vec::<String>::new());
+    assert!(!target.join("wasm32-unknown-unknown/release/deps/rmetaXyZ").exists());
+    assert!(!work.join("script").exists() && !target.join("tmp").exists());
+    assert!(!sdk.is_empty() && outputs(&target, "pe_sdk") == sdk, "{sdk:?}");
+    build(&pack(&lamp_dir()).unwrap()).unwrap_or_else(|e| panic!("the next one builds: {e}"));
+    // A folder that isn't the service's keeps its `script`.
+    let other = root.join("not-the-services");
+    std::fs::create_dir_all(other.join("script")).unwrap();
+    std::fs::write(other.join("script/Cargo.toml"), "[package]\nname = \"mine\"\n").unwrap();
+    pe_logic::build::clear_script(&other, &root.join("no-target"), true);
+    assert!(other.join("script/Cargo.toml").is_file());
 }

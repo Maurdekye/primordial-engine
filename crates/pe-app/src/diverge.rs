@@ -14,10 +14,10 @@
 //!   at the first step), so both see that thread's floating-point mode, which the digest depends on (@vdw-physics).
 
 use std::path::PathBuf;
-use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
+use std::sync::mpsc::{SyncSender, sync_channel};
 use std::thread::JoinHandle;
 
-use pe_diverge::{Action, Config, Counters, Diverge, FaultBundle};
+use pe_diverge::{Action, Config, Counters, Diverge, EvidenceMakings, FaultBundle};
 use pe_physics::SelfTestDigest;
 use pe_seams::agree::Fault;
 use pe_seams::{Agreement, Frame, FrameClock, HostTime, MemberKey, Outgoing, PairView, Replica};
@@ -180,7 +180,6 @@ impl DivergeLoop {
         now: HostTime,
         clock: &dyn FrameClock,
         injected: Option<&InjectedFault>,
-        may_hold: bool,
         stats: &mut SimStats,
         notices: &mut Vec<String>,
     ) -> (Vec<Outgoing>, Option<Take>) {
@@ -239,16 +238,12 @@ impl DivergeLoop {
                     let name = b.name();
                     // Only a bundle that will be written needs its build line; the first one computes it here, on the
                     // simulation thread (the hello has computed `build_id` already in a session).
+                    let mut evidence = None;
                     if self.io.is_some() {
-                        // (D7) The episode's first bundle carries the replay evidence, taken before a world taken
-                        // replaces my state, unless a serve's hold is pending (`may_hold`): a new hold would cancel
-                        // it. Then it goes without, counted in `evidence_skipped`.
+                        // (D7) The episode's first bundle carries the replay evidence. Its makings are copied here,
+                        // before a world taken replaces my state, and put together on the writer's thread.
                         if b.rung == 0 && b.state_at_base.is_empty() {
-                            if may_hold {
-                                self.d.capture_evidence(&mut b, replica, agree, clock.rate_hz());
-                            } else {
-                                self.d.skip_evidence();
-                            }
+                            evidence = self.d.evidence_makings(&b, replica, agree, clock.rate_hz());
                         }
                         let build = self.build.get_or_insert_with(build_line);
                         b.build = format!("{build}; self-test at start-up {startup}");
@@ -260,9 +255,9 @@ impl DivergeLoop {
                             ));
                         }
                     }
-                    match self.io.as_ref().map(|io| io.tx.try_send(b)) {
+                    match self.io.as_ref().map(|io| io.tx.try_send((b, evidence)).map_err(drop)) {
                         Some(Ok(())) => stats.bundles += 1,
-                        Some(Err(TrySendError::Full(_) | TrySendError::Disconnected(_))) | None => {
+                        Some(Err(())) | None => {
                             stats.bundles_dropped += 1;
                             notices.push(format!("divergence: fault bundle {name} not written"));
                         }
@@ -274,18 +269,24 @@ impl DivergeLoop {
     }
 }
 
+/// A bundle to write, with the makings of the replay evidence it is to carry.
+type Job = (Box<FaultBundle>, Option<EvidenceMakings>);
+
 /// The I/O thread for fault bundles (app.md 1): a bounded queue, and a `pe-io` thread writing each under its name.
 /// Dropping it closes the queue and waits for what is queued to be written (shutdown, app.md 4).
 struct BundleWriter {
-    tx: SyncSender<Box<FaultBundle>>,
+    tx: SyncSender<Job>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl BundleWriter {
     fn start(dir: PathBuf) -> std::io::Result<BundleWriter> {
-        let (tx, rx) = sync_channel::<Box<FaultBundle>>(BUNDLE_QUEUE);
+        let (tx, rx) = sync_channel::<Job>(BUNDLE_QUEUE);
         let thread = std::thread::Builder::new().name("pe-io".into()).spawn(move || {
-            for b in rx {
+            for (mut b, evidence) in rx {
+                if evidence.is_some_and(|e| !e.fill(&mut b)) {
+                    crate::err!("divergence: fault bundle {} goes without the state to replay it from", b.name());
+                }
                 let path = dir.join(b.name());
                 let written = b.encode().map_err(|e| format!("{e:?}")).and_then(|bytes| {
                     std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, &bytes)).map_err(|e| e.to_string())
@@ -336,7 +337,7 @@ mod tests {
         let b = FaultBundle { at: Frame(240), ..FaultBundle::default() };
         let name = b.name();
         let w = BundleWriter::start(dir.clone()).unwrap();
-        w.tx.try_send(Box::new(b.clone())).unwrap();
+        w.tx.try_send((Box::new(b.clone()), None)).unwrap();
         drop(w);
         let bytes = std::fs::read(dir.join(&name)).expect("written");
         assert_eq!(FaultBundle::decode(&bytes).unwrap(), b);

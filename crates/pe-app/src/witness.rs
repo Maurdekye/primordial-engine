@@ -77,6 +77,10 @@ impl EntrySource for Witness {
     fn entries_spilled(&self, frame: Frame) -> Option<Vec<SignedEntry>> {
         self.at(frame)
     }
+    // Not what the default would say of either frame ([`Witness::kept_from`], [`AT`]).
+    fn keeps(&self, frame: Frame) -> bool {
+        frame == Frame(1)
+    }
     fn entries_held(&self, frame: Frame) -> Option<Vec<SignedEntry>> {
         self.at(frame)
     }
@@ -135,6 +139,7 @@ pub fn differences(wrapped: &dyn EntrySource) -> Vec<&'static str> {
     check("horizon", wrapped.horizon() == w.horizon());
     check("void_reason", wrapped.void_reason(&e) == w.void_reason(&e));
     check("entries_spilled", ids(wrapped.entries_spilled(AT)) == ids(w.entries_spilled(AT)));
+    check("keeps", [1, 2].map(|f| wrapped.keeps(Frame(f))) == [true, false]);
     check("entries_held", ids(wrapped.entries_held(AT)) == ids(w.entries_held(AT)));
     check("entries_past", wrapped.entries_past(&heads, Frame(6)) == w.entries_past(&heads, Frame(6)));
     let reads = [pe_seams::ChainRead { chain: heads[0].chain, author: heads[0].author, after: 3, holes: vec![(1, 2)] }];

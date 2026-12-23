@@ -174,6 +174,8 @@ struct Sim {
     hostile2: Option<hostile::Hostile>,
     /// v0.1.3 P2-4's delivery tests: loss, duplication, reordering and delay spikes on every link.
     impair: Impair,
+    /// Per member: the `Admit` it was let in by ([`admit`]), which its node is told as pe-app tells a joiner's.
+    let_in: Vec<Option<Frame>>,
     /// (author, receiver or every member, from ms, until ms): every `Wire::Entries` message that author sends holding
     /// only its own entries in that window is lost (a lost tail, or a hole one member sees past).
     lose_own: Option<(usize, Option<usize>, i64, i64)>,
@@ -295,6 +297,7 @@ impl Sim {
             hostile: None,
             hostile2: None,
             impair: Impair::default(),
+            let_in: vec![None; n as usize],
             lose_own: None,
             seq: 0,
             now: 0,
@@ -526,6 +529,9 @@ impl Sim {
     }
 
     fn act(&mut self, i: usize) {
+        if let Some(at) = self.let_in[i] {
+            self.nodes[i].let_in(at);
+        }
         let now = HostTime(self.now);
         let clock = self.clock;
         if let Some((hands, edits)) = self.per_frame[i] {
@@ -3238,6 +3244,10 @@ fn a_no_lead_stand_still_stays_bounded_and_never_paces_a_flowing_link() {
 fn admit(s: &mut Sim, i: usize, j: usize, role: u32) -> EntryRef {
     let present = s.clock.frame_at(HostTime(s.now)).unwrap();
     let payload = crate::node::Admit::new(s.keys.key(j), role).encode();
+    // One of a member already lets nobody in.
+    if Agreement::present_roles(&s.nodes[i]).iter().all(|(k, _)| *k != s.keys.key(j)) {
+        s.let_in[j] = Some(present);
+    }
     let e = s.builders[i].next_unsigned(Class::Protocol, present, payload);
     let e = s.nodes[i].submit(e).expect("own Admit refused");
     s.submitted[i].push(e.id());
@@ -3894,6 +3904,7 @@ mod frame_sigs;
 mod hostile;
 /// Claims count only as far as they are plausible (agreement.md 3).
 mod plausible;
+mod promise_wait;
 /// `Remove` (S3 v1.13).
 mod remove;
 /// A member back from a new game (M3 A8, 1i).

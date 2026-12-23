@@ -9,9 +9,9 @@
 //! ([`pe_sim::KeptRows`]). So it needs no notice of a write, and it is right for any copy of the world: a rollback, a
 //! swap, an older snapshot. Only the bodies that a changed row can have moved or reshaped are looked at again.
 //!
-//! **How it comes to be:** a running game makes it a few bodies in each frame from the first one on ([`Near::build`]), so
-//! that no grab pays for a whole world at rest. A grab before it is done looks at every body. Once it is done only a search
-//! brings it up to date, so the first grab after a while pays for the bodies that moved meanwhile, each once.
+//! **How it comes to be:** a running game makes it whole in its first frame ([`Near::build`]), among all else that goes over
+//! the whole world when it opens, so that no later frame and no grab pays for a whole world at rest. From then on only a
+//! search brings it up to date, so the first grab after a while pays for the bodies that moved meanwhile, each once.
 //!
 //! It is no state: never hashed, saved or sent, and it decides nothing. It only leaves out bodies that are too far away
 //! to be picked.
@@ -45,9 +45,6 @@ const ROUNDING: (f64, f64) = (1.0e-6, 1.0e-3);
 
 /// How many bodies' spheres each search compares with ones made anew, going round ([`Grid::check`]).
 const CHECKED: usize = 2;
-
-/// How many bodies' spheres [`Near::build`] makes in a frame.
-const BUILT: usize = 32;
 
 /// The grid, shared by every copy of a world.
 #[derive(Clone, Default)]
@@ -89,14 +86,12 @@ struct Grid {
     at: BTreeMap<ObjectId, Option<CellKey>>,
     /// Where [`Grid::check`] stopped.
     checked: ObjectId,
-    /// The bodies whose spheres are still to be made ([`Near::build`]): no search can use the grid before that.
-    pending: Vec<ObjectId>,
 }
 
 impl Near {
     /// The bodies whose shapes can be within `reach` of `target` in `w`, and maybe others. `None` where that can't be
-    /// told: next to the end of the space, while `w` notes what is read, since this would read other rows, while the grid
-    /// is still being made ([`Near::build`]), or while another thread has it, which this one doesn't wait for.
+    /// told: next to the end of the space, while `w` notes what is read, since this would read other rows, or while
+    /// another thread's search has the grid, which this one doesn't wait for.
     pub fn of(&self, w: &World, target: Pos, reach: f64) -> Option<Vec<ObjectId>> {
         if w.store.recording() {
             return None;
@@ -106,9 +101,6 @@ impl Near {
             Err(TryLockError::Poisoned(e)) => e.into_inner(),
             Err(TryLockError::WouldBlock) => return None,
         };
-        if grid.as_ref().is_some_and(|g| !g.pending.is_empty()) {
-            return None;
-        }
         // Taken out while it changes: a panic halfway leaves none, and the next search makes a new one.
         let mut g = grid.take().unwrap_or_default();
         g.follow(w);
@@ -120,36 +112,20 @@ impl Near {
         found
     }
 
-    /// Makes the grid a little more, if it isn't done: called once in each new frame. Whether it is done.
-    pub fn build(&self, w: &World) -> bool {
+    /// Makes the grid where there is none yet: called in each new frame, so in a game's first one. How many bodies' spheres
+    /// it made.
+    pub fn build(&self, w: &World) -> usize {
         let mut grid = match self.0.grid.try_lock() {
             Ok(grid) => grid,
             Err(TryLockError::Poisoned(e)) => e.into_inner(),
-            Err(TryLockError::WouldBlock) => return false,
+            Err(TryLockError::WouldBlock) => return 0,
         };
-        if grid.as_ref().is_some_and(|g| g.pending.is_empty()) {
-            return true;
+        if grid.is_some() || w.store.recording() {
+            return 0;
         }
-        if w.store.recording() {
-            return false;
-        }
-        let mut g = match grid.take() {
-            Some(mut g) => {
-                g.follow(w);
-                g
-            }
-            None => Grid {
-                kept: Some(w.store.keep_columns(&READ)),
-                pending: w.store.ids_after(Body::ID, ObjectId::NONE).collect(),
-                ..Grid::default()
-            },
-        };
-        for id in g.pending.split_off(g.pending.len().saturating_sub(BUILT)) {
-            g.put(id, sphere(w, id));
-        }
-        let done = g.pending.is_empty();
-        *grid = Some(g);
-        done
+        let mut g = Grid::default();
+        g.follow(w);
+        grid.insert(g).at.len()
     }
 
     /// The spheres compared with ones made anew since this was last asked, and how many of them were wrong.
@@ -469,35 +445,42 @@ mod tests {
         }
     }
 
-    /// Made a few bodies at a time while others move, come and go, the grid is the one made at once. A search meanwhile looks
-    /// at every body, and each step makes no more spheres in a larger world.
+    /// The first frame makes the whole grid and the later ones nothing, whatever moves meanwhile, and nor does a state from
+    /// before, put back in a rollback. The first search then finds what a grid made anew does.
     #[test]
-    fn a_grid_made_bit_by_bit_is_the_one_made_at_once() {
-        for n in [0u128, 1, 32, 33, 300] {
+    fn the_first_frame_makes_the_grid_and_the_later_ones_nothing() {
+        for n in [0u128, 1, 300] {
             let mut w = world();
             for k in 0..n {
                 body(&mut w, 100 + k, pos(0.2 * (k % 20) as f64, 0.0, 0.2 * (k / 20) as f64), ball(0.05));
             }
-            let target = pos(0.21, 0.0, 0.0);
-            let mut steps = 1;
-            while !w.near.build(&w) {
-                assert!(w.near.of(&w, target, 0.1).is_none(), "{n} bodies, step {steps}: not done");
-                same(&w, target, "while it's made");
-                // One moves, one goes and one comes, among those made and those still to come.
-                let k = 7 * steps as u128 % n;
-                if w.store.exists(oid(100 + k)) {
-                    w.insert(oid(100 + k), Transform::at(pos(0.25, 0.0, 0.1 * steps as f64))).expect("moved");
-                }
-                let _ = w.store.destroy(oid(100 + (k + n / 2) % n));
-                body(&mut w, 1000 + steps as u128, pos(0.3, 0.0, 0.05 * steps as f64), ball(0.03));
-                steps += 1;
+            let mut round = crate::kept::KeptRound::default();
+            assert!(w.near.0.grid.lock().expect("no panic").is_none(), "none before the first frame");
+            let before = w.clone();
+            w.check_kept(&mut round, 1);
+            let made = |w: &World| w.near.0.grid.lock().expect("no panic").as_ref().map(|g| g.at.len());
+            assert_eq!(made(&w), Some(n as usize), "whole after the first frame");
+            // One moves, one goes and one comes.
+            if n > 1 {
+                w.insert(oid(107), Transform::at(pos(0.25, 0.0, 0.1))).expect("moved");
+                w.store.destroy(oid(100 + n / 2)).expect("gone");
             }
-            assert_eq!(steps, (n as usize).div_ceil(BUILT).max(1), "{n} bodies");
-            assert!(w.near.build(&w), "it stays done");
-            w.near.of(&w, target, 0.1).expect("done");
-            let bit_by_bit = std::mem::take(&mut w.near);
+            for k in 0..3 {
+                body(&mut w, 1000 + k, pos(0.3, 0.0, 0.05 * k as f64), ball(0.03));
+                assert_eq!(w.near.build(&w), 0, "{n} bodies: a later frame makes none");
+                assert_eq!(made(&w), Some(n as usize), "nor follows");
+            }
+            // The state from before is put back, and the same frames come again.
+            let after = std::mem::replace(&mut w, before);
+            assert_eq!((w.near.build(&w), made(&w)), (0, Some(n as usize)), "{n} bodies: a state put back makes none");
+            same(&w, pos(0.21, 0.0, 0.0), "in the state put back");
+            w = after;
+            let target = pos(0.21, 0.0, 0.0);
+            same(&w, target, "the first search");
+            let first = std::mem::take(&mut w.near);
             w.near.of(&w, target, 0.1).expect("made at once");
-            let (a, b) = (bit_by_bit.0.grid.lock().expect("no panic"), w.near.0.grid.lock().expect("no panic"));
+            first.of(&w, target, 0.1).expect("free");
+            let (a, b) = (first.0.grid.lock().expect("no panic"), w.near.0.grid.lock().expect("no panic"));
             let (a, b) = (a.as_ref().expect("a grid"), b.as_ref().expect("a grid"));
             assert_eq!((&a.cells, &a.levels, &a.any, &a.at), (&b.cells, &b.levels, &b.any, &b.at), "{n} bodies");
         }
@@ -561,7 +544,7 @@ mod tests {
             v.sort_unstable();
             v[100] as f64 / 1e3
         };
-        for n in [100u128, 1000, 4000, 20_000] {
+        for n in [100u128, 1000, 4000, 10_000, 20_000, 100_000] {
             let mut w = world();
             for k in 0..n {
                 let (x, y, z) = ((k % 20) as f64, (k / 20 % 10) as f64, (k / 200) as f64);
@@ -573,20 +556,17 @@ mod tests {
                 assert!(std::hint::black_box(f()).is_some());
                 t.elapsed().as_nanos()
             };
+            // The state's first hash, which opening a world makes among much else.
+            let t = std::time::Instant::now();
+            std::hint::black_box(w.root_hash(pe_seams::DomainId(0)));
+            let hash = t.elapsed().as_nanos() as f64 / 1e3;
             let first = took(&|| w.pick_grab(Frame(1), ME, oid(HAND), target)) as f64 / 1e3;
-            // The same after a start whose frames made the grid, and the longest of those frames' parts.
+            // The same after a start whose first frame made the grid, and what that took.
             w.near = Near::default();
-            let mut part = 0;
-            loop {
-                let t = std::time::Instant::now();
-                let done = w.near.build(&w);
-                part = part.max(t.elapsed().as_nanos());
-                if done {
-                    break;
-                }
-            }
+            let t = std::time::Instant::now();
+            w.near.build(&w);
+            let part = t.elapsed().as_nanos() as f64 / 1e3;
             let built = took(&|| w.pick_grab(Frame(1), ME, oid(HAND), target)) as f64 / 1e3;
-            let part = part as f64 / 1e3;
             let all = median(Box::new(|_| took(&|| w.pick_grab_among_all(Frame(1), ME, oid(HAND), target))));
             let rest = median(Box::new(|_| took(&|| w.pick_grab(Frame(1), ME, oid(HAND), target))));
             let mut moved = |count: u128| {
@@ -601,7 +581,7 @@ mod tests {
             };
             let (five, half) = (moved(5), moved(n / 2));
             println!(
-                "{n} bodies: among all {all:.1} us; near {rest:.1}, with 5 moved {five:.1}, half {half:.1}; first {first:.1}, once made in frames {built:.1}, a frame's part at most {part:.1}"
+                "{n} bodies: among all {all:.1} us; near {rest:.1}, with 5 moved {five:.1}, half {half:.1}; first {first:.1}, once made in the first frame {built:.1}, which took {part:.1}; the state's first hash {hash:.1}"
             );
         }
     }

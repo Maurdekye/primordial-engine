@@ -506,13 +506,15 @@ pub(crate) struct Split {
     pub scans: f64,
     pub keyframes: f64,
     pub digest: f64,
-    /// The step's other named stages (pe-replica costs::Stages): entries, logic, movers, hands, hits, the frame's end.
+    /// The step's other named stages (pe-replica costs::Stages): entries, logic, movers, hands, hits, the frame's end, and the
+    /// bodies' motion rows at a cut that takes no root.
     pub entries: f64,
     pub logic: f64,
     pub movers: f64,
     pub hands: f64,
     pub hits: f64,
     pub end: f64,
+    pub motion: f64,
     pub other: f64,
 }
 
@@ -530,7 +532,8 @@ impl Split {
             + self.movers
             + self.hands
             + self.hits
-            + self.end;
+            + self.end
+            + self.motion;
         if self.replay == 0.0 { 1.0 } else { parts / self.replay }
     }
 
@@ -539,7 +542,7 @@ impl Split {
             "replay": self.replay, "restore": self.restore, "physics": self.physics, "roots": self.roots,
             "scans": self.scans, "keyframes": self.keyframes, "digest": self.digest, "entries": self.entries,
             "logic": self.logic, "movers": self.movers, "hands": self.hands, "hits": self.hits, "end": self.end,
-            "other": self.other,
+            "motion": self.motion, "other": self.other,
             "covered": self.covered(),
         })
     }
@@ -561,6 +564,7 @@ pub(crate) fn split(c: &pe_replica::costs::ReplayCostSummary) -> Split {
         hands: ms(c.stages_replayed_us.hands),
         hits: ms(c.stages_replayed_us.hits),
         end: ms(c.stages_replayed_us.end),
+        motion: ms(c.stages_replayed_us.motion),
         other: ms(c.other_replayed_us()),
     }
 }
@@ -1425,7 +1429,7 @@ fn replays_are_put_down_to_their_causes() {
 }
 
 /// Red 2 (spec 4): the split adds up. The restore and the re-steps' timed parts (physics, roots, scans, keyframes,
-/// digest, and the named stages: entries, logic, movers, hands, hits, the frame's end) are at least 90 % of the replay time, the probe's restore plus re-step timers, for every member of a swat and
+/// digest, and the named stages: entries, logic, movers, hands, hits, the frame's end, motion rows) are at least 90 % of the replay time, the probe's restore plus re-step timers, for every member of a swat and
 /// an open run. Its red is a commit that stops counting the physics timer (branch logic/resolve-e1-red2).
 #[test]
 #[ignore = "two-machine runs: release (module docs)"]

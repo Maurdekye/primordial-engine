@@ -107,10 +107,15 @@ fn pushes(world: &World, to: u64, late: u64) -> (Source, Source, SignedEntry) {
 }
 
 fn replica(world: World) -> ReplicaImpl<PeWorld> {
+    replica_with(world, |_| {})
+}
+
+fn replica_with(world: World, set: impl FnOnce(&mut ReplicaConfig)) -> ReplicaImpl<PeWorld> {
     let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
     // M2 F6 E: a floor frozen at 0, as before (the scene drives no finalize).
     config.on_loop_cap = u64::MAX;
     config.cut_every = K;
+    set(&mut config);
     ReplicaImpl::new(PeWorld::new(world, DomainId(0)), config).expect("a replica")
 }
 
@@ -255,6 +260,39 @@ fn the_job_parks_at_the_swap_frame_and_hands_over_its_state() {
     let late = all.set(30)[0].id();
     assert!(swap.record_entries().contains(&(Frame(30), late)), "the late push's record");
     assert_eq!(job.step(1_000).expect("stepped").stepped, 0, "parked for good");
+}
+
+/// With a session's settings (`ReplicaConfig::skip_unsigned_roots`) the copy takes a root only where one is read: at the
+/// signature frames (every 40), at the states it keeps (every 16) and where it may swap (from 105 on); also at a cut
+/// asked for. Each is the root of a line that takes one at every cut, and the swap hands over the same state. Red with a
+/// root at every cut: 24, 56, 72, 88 and 104 have one too.
+#[test]
+fn the_copy_takes_a_root_only_where_one_is_read() {
+    let world = pit();
+    let (all, _, _) = pushes(&world, 140, 30);
+    let mut every = oracle(&world, &all, 120);
+    let mut run = |skip: bool, asked: Option<u64>| {
+        let live = replica_with(world.clone(), |c| (c.skip_unsigned_roots, c.sig_every) = (skip, 40));
+        let mut job = RerunJob::new(OffLoop::of_present(&live, None).expect("a copy"), 16, 64);
+        job.set_swap_within(Some(15));
+        if let Some(f) = asked {
+            job.want(cut(f), all.vector_below(f));
+        }
+        feed(&mut job, &all, 0, 120);
+        assert_eq!(job.step(1_000).expect("stepped").frame, Frame(112));
+        let roots = job.take_roots();
+        let swap = job.take_swap().expect("the swap");
+        assert_eq!(swap.vector(), &all.vector_below(112));
+        let passed: BTreeMap<u64, Hash> = swap.passed().iter().map(|(f, _, root)| (f.0, *root)).collect();
+        assert!(passed.iter().all(|(f, root)| every.grid_root(Frame(*f)) == Some(*root)), "skip {skip}: {passed:?}");
+        (passed.into_keys().collect::<Vec<u64>>(), swap.root(), roots)
+    };
+    let (whole, root, _) = run(false, None);
+    assert_eq!(whole, (8..=112).step_by(8).collect::<Vec<u64>>(), "a root at every cut");
+    assert_eq!(run(true, None), (vec![16, 32, 40, 48, 64, 80, 96, 112], root, vec![]));
+    let (passed, _, roots) = run(true, Some(56));
+    assert_eq!(passed, [16, 32, 40, 48, 56, 64, 80, 96, 112], "and the cut asked for");
+    assert_eq!(roots, [(cut(56), every.grid_root(Frame(56)).expect("a root"))]);
 }
 
 /// The hold: the copy never steps at or past the horizon while a backlog may still arrive below it (fable's point 4).

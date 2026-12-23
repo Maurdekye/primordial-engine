@@ -995,8 +995,17 @@ impl Core {
         let now = self.now;
         let me = self.me();
         let next: BTreeSet<PeerId> = members.iter().copied().collect();
-        let views: BTreeMap<PeerId, LinkView> =
+        let mut views: BTreeMap<PeerId, LinkView> =
             self.presence.members().union(&next).map(|k| (*k, self.link_view(k))).collect();
+        // (M3 A8, 1i) With a member that leaves the list, its game known here ends. If a member introduced another of its
+        // since, that is the one to dial once the key is back: its tag, and its addresses first. No introduction comes
+        // again, and a dial that names the ended game's tag is dropped without an answer (6.1).
+        for (k, v) in views.iter_mut().filter(|(k, _)| !next.contains(k)) {
+            if let Some((tag, told)) = self.told_games.remove(k) {
+                self.tags.insert(*k, tag);
+                crate::presence::put_first(&mut v.addrs, told);
+            }
+        }
         let actions = self.presence.update(me, &next, |k| views.get(k).cloned().unwrap_or_default());
         self.members = next;
         let mut moved = false;
@@ -2712,7 +2721,12 @@ impl Core {
                 // and so is an address I'm already dialling it at. Not the others: a joiner is always dialling what its
                 // welcome lists, which may be only the member's addresses at home, and the introduction names the one
                 // that works. At most `MAX_RDV_DIALS` dials wait at once.
-                if key == me || self.live(&key) || self.presence.is_removed(&key) {
+                // A removed key isn't dialled, but where it is now is kept for its return.
+                if self.presence.is_removed(&key) {
+                    self.presence.told(&key, addrs);
+                    return;
+                }
+                if key == me || self.live(&key) {
                     return;
                 }
                 let room = MAX_RDV_DIALS.saturating_sub(self.pending_dials());

@@ -1539,6 +1539,12 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     member holding the horizon whether or not it is proven (pe-agree's `horizon_holder`): "Changes aren't settling:
     waiting on Player X." It tells no one to kick (M3 A8): a kick throws away what the member did while
     away [V, read settling.rs].
+    **Nobody is judged before the membership is known.** A joining player's node knows only the session's first members
+    until its world is in, and after a re-base the entries that let somebody in again may still have to link. Until
+    then a player who left and came back looks like a member since the base, and an entry of its first game contradicts
+    what it announces now. So a node that waits for its base or relinks raises no `BrokenPromise`, neither from an entry
+    nor from another member's proof. The entries are taken in, and the author's next announcement is checked against
+    them (rows in pe-agree `promise_wait.rs`).
   - **An absence's backlog has a rate of its own** (M3 A8, 1d; local, no consensus). Entries stamped below an outage
     mark (the receiver's own measure of a link's silence) are checked at 16 times one author's rate budget
     (`BACKLOG_FACTOR`), not 2 times, and a range that starts below the asker's mark is served at that rate too: about
@@ -1592,14 +1598,26 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     its next-stamp frame is strictly above the last taken, so a forwarder can delay an announcement but not forge
     (a bad signature faults the forwarder), rewind or replay one; a forwarded copy taken is a life sign of its
     author's (`last_heard`) [V, `a_forwarded_head_announcement_is_taken_only_if_signed_and_moving_forward`,
-    `an_announcement_from_before_the_current_admission_is_not_taken_forwarded`]. **It names the return its game came in
-    by** (`back`: the `Return`'s stamp, or 0; M3 A8, 1i): a returning player's new game is a member by its old game's
-    membership until its return is folded, and its words, which name none of the old game's chains, would be contradicted by
-    the old game's own entries, a proof that splits the player off. So one is taken only if the author's membership opened
-    here by that very return, or it names none and the membership opened otherwise (or names one below this member's
-    base, which its starting table holds). Any other is ignored: no promise, no relay, no life sign. A relayed proof of a
-    broken promise is judged by the same test. An author that lies in it is ignored, as one that sends none is
-    [V: node_tests/returns.rs]. The announced heads count as
+    `an_announcement_from_before_the_current_admission_is_not_taken_forwarded`]. **It names the admission its game came in
+    by** (`back`: the stamp of its `Admit` or `Return`, or 0 for a member since the start): it speaks of that game and of
+    no earlier one of the same player's. A member that doesn't know yet that the player left and came back would hold it
+    against the entries of the earlier game, a proof that splits an honest player off for good. So one counts only if
+    - `back` is where the author's membership opened here;
+    - or no opening is known here, and `back` is 0 or below this member's base, whose starting table holds it;
+    - or `back` is an `Admit` in the fold, an admin's at its place, that opened nothing, above where the membership starts
+      here, and this member holds no entry of the author's stamped between the two on a chain the announcement doesn't
+      name. Two admins can let a player in at once, and its game may go by the later one for good. Where such an entry
+      is held, or comes later, the author's leave is still missing here, and the announcement doesn't count (any more).
+    Any other is ignored: no promise, no relay, no life sign, and the one held before stays, which names the ends of the
+    chains it knew. A relayed proof of a broken promise is judged by the same test, and its entry is taken in either way.
+    Only entries stamped from the later of the membership's start and `back` on can break the promise. The author names
+    what it was told as it joined, whatever base it takes, or 0 if it was told nothing. It never takes over a newer opening
+    from its own fold: that one is another game's of the same player's, and an old game that still runs, cut off, would
+    speak for the new one. Only an `Admit` its own fold holds and finds void gives way to the `Admit` that stands, and not while
+    the membership folds again after another base, when that admin's own admission may still be missing.
+    An author that lies in it is ignored, as one that sends none is. Two limits: a player whom an admin admits once more in
+    play can name that `Admit`, and what it back-dates to before it is no proof then; and a member that holds nothing yet of
+    the author's earlier game can't tell that its leave is missing [V: node_tests/promise_wait.rs, returns.rs]. The announced heads count as
     known seqs for the range refetch: a lost tail is fetched, and a gap the author signed for is never given up, unlike
     one only votes claim. Cuts stop in a stall and an idle author's last stamp would hold the horizon for good; the
     announcements go on. The signed next-stamp frame is kept as sent (the never-back check compares signed values)
@@ -1931,8 +1949,14 @@ automatic removal of a silent member (below); `Rechain` is not built yet.
   come, and a Private domain's list is untouched.
   - The member's chains from before stay in the log and count as a departed author's: h isn't held by them, no promise
     of the new game's covers them, and its signature pairs start afresh.
-  - `AgreeEvent::Returned` tells it, with `undone` when a late kick of its author takes the effect away. The new game
-    knows its own return (`Node::came_back`) and judges it in its own fold, also when its start lay above it.
+  - `AgreeEvent::Returned` tells it, with `undone` when a late kick of its author takes the effect away. The same event
+    tells of another member that left, or was removed, and was let in again by an `Admit`, all while this one was
+    away: it learns of both at one step, so for it that member was one before and after, and only the new game's link is
+    right from then on. It isn't told where the opening moves on because the first of two `Admit`s turned out void: that is
+    the same game (`Node::let_in_again`). Nor is a member told that was itself let in after that, in a world from before
+    it: it never met the old game. Nor is a member of itself: "came back" means there that another game took its
+    place. The new game knows its own return (`Node::came_back`) and judges it in its own fold, also when its start lay
+    above it.
 - **In pe-agree, `Admit`** (coordinator; shape, after
   @fable-reviewer):
   - **The entry.** A class Protocol entry whose payload is pe-seams' `gov::Admit`: a tag (`pe.agree.admit/`, delimited so no other tag starts with it), a format
