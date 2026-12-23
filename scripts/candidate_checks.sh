@@ -29,8 +29,10 @@
 #     kit           cargo check of pe-app and its tests as the kits build it: in release, with the features of
 #                   scripts/friend-kit/features.txt. No other step compiles what is behind those features
 #     app           pe-app's tests in release with the ignored ones, less sim::tests, two of resolve_cost's harnesses and
-#                   the isolation row, which needs valgrind and runs in the daily pass
-#     app-split     every pe-app test runs once in app, sim, trial or timed: none is missed and none runs twice
+#                   the isolation row
+#     app-split     every pe-app test runs once in app, sim, trial, timed or isolation: none is missed and none runs twice
+#     isolation     on linux-x64: the isolation row, which counts a step's instructions under valgrind. It fails if a step
+#                   costs over a tenth more beside a hundred resting towers than alone
 #   sim, likewise
 #     sim           sim::tests in release with the ignored ones, less the next two
 #     trial         sim::tests::physics_workers_trial alone, in release
@@ -265,7 +267,8 @@ if in_part engine && touched crates/pe-physics crates/box3d-fork; then
 fi
 # pe-app's release tests, shared between app and sim. app leaves out what sim's filter takes, so a new test runs in one
 # of them, and app_split checks that over the lists the test programs print. resolve_cost's two harnesses that app
-# skips size things by hand and take hours; the isolation row needs valgrind, which only the daily pass installs.
+# skips size things by hand and take hours; the isolation row is a step of its own, on Linux only, where the workflow
+# installs valgrind.
 pe_app=(cargo test -p pe-app --release --locked)
 app_out=(resolve_cost::grid_runs resolve_cost::l4_piece4_runs isolation::cost_beside_other_towers)
 app_args=(--no-fail-fast -- --include-ignored --skip sim::tests:: --skip "${app_out[0]}" --skip "${app_out[1]}" --skip "${app_out[2]}")
@@ -286,7 +289,7 @@ app_split() {
   ) || { echo "error: app-split: a list of pe-app's tests couldn't be read"; rm -rf "$d"; return 2; }
   all=$(wc -l < "$d/all"); n=$(diff "$d/all" "$d/parts" | grep -c '^[<>]')
   if [ "$all" -gt 0 ] && [ "$n" = 0 ]; then
-    echo "app-split: each of pe-app's $((all - ${#app_out[@]})) tests runs once; ${#app_out[@]} harnesses are left out by name"; rm -rf "$d"; return 0
+    echo "app-split: each of pe-app's $((all - ${#app_out[@]})) tests runs once; ${#app_out[@]} are left out by name"; rm -rf "$d"; return 0
   fi
   echo "error: app-split: $n of pe-app's $all tests don't run exactly once in app, sim, trial and timed"
   diff "$d/all" "$d/parts" | sed -n 's/^< /error: runs in none: /p; s/^> /error: runs twice, or is gone: /p'
@@ -307,6 +310,9 @@ fi
 if in_part app && touched crates; then
   step app "${pe_app[@]}" "${app_args[@]}"
   step app-split app_split
+  if [ "$where" = linux-x64 ]; then
+    step isolation "${pe_app[@]}" --lib -- isolation::cost_beside_other_towers --exact --include-ignored --nocapture
+  fi
 fi
 if in_part sim && touched crates; then
   step sim "${pe_app[@]}" "${sim_args[@]}"
