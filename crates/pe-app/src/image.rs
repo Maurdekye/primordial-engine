@@ -1413,6 +1413,37 @@ mod tests {
         assert!(matches!(&j.tick(Frame(9_300))[..], [JoinerAct::Refuse { .. }, JoinerAct::Failed(_)]));
     }
 
+    /// A patient take (a machine that knows its world lacks something) asks a silent holder again after `ASK_LIMIT`, takes
+    /// an offer that comes while another is asked, and gives a holder up at `T_join`; any other take passes it over at once.
+    #[test]
+    fn a_patient_take_asks_a_silent_holder_again_and_gives_it_up_at_t_join() {
+        let (a, b) = (id(1), id(2));
+        let v = StrictVerifier;
+        let start = |patient| {
+            let holders = vec![b.key(), a.key()];
+            Joiner::take(line(), 60, holders, None, 60, Frame(9_000), patient, Frame(9_000)).0
+        };
+        let asks = |acts: &[JoinerAct], k: MemberKey| matches!(acts, [JoinerAct::Ask { from, .. }] if *from == k);
+        let mut j = start(true);
+        assert_eq!(j.tick(Frame(9_299)), vec![]);
+        assert!(asks(&j.tick(Frame(9_300)), a.key()), "5 s: the next one");
+        assert!(j.refused.is_empty(), "nobody is passed over yet: {:?}", j.refused);
+        assert!(asks(&j.tick(Frame(9_600)), b.key()), "and the first again");
+        let at = offer(&a, vec![head(a.key(), 1, 4)]);
+        let acts = j.on_event(&ImageEvent::Offered { donor: a.key(), at }, &v, Frame(9_700));
+        assert!(acts.contains(&JoinerAct::Accept { donor: a.key() }), "the other's late offer: {acts:?}");
+        let mut j = start(true);
+        let end = 9_000 + crate::join::T_JOIN.as_secs() * 60;
+        let failed = (9_001..end + 1_200).find(|f| {
+            let acts = j.tick(Frame(*f));
+            acts.iter().any(|a| matches!(a, JoinerAct::Failed(_)))
+        });
+        assert!(failed.is_some_and(|f| f >= end), "never answered: given up at {failed:?}, T_join is over at {end}");
+        let mut j = start(false);
+        let _ = j.tick(Frame(9_300));
+        assert_eq!(j.refused.len(), 1, "an ordinary take passes the first over after 5 s: {:?}", j.refused);
+    }
+
     /// The donor serves what it holds, with each head's nonce and its signature over the frame, the heads' digest
     /// and the root; the joiner's check takes it. Nothing held, a head without its nonce, or no signature: NotHeld.
     #[test]
