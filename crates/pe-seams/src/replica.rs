@@ -1194,6 +1194,11 @@ pub trait Replica: Send {
         None
     }
 
+    /// The job based by [`Replica::rerun_from_signed`] is a world taken, not a history: the driver re-bases agreement only
+    /// once it is live, so until then h stays where it is, and the job waits for none of the frames above it. Told at its check
+    /// ([`HistoryJob::checked`]), before it is fed. What isn't here yet comes as a change, as any late entry does.
+    fn history_is_taken(&mut self) {}
+
     /// (M2 A4) End the history fetch's job, if one is based ([`Replica::rerun_from_signed`]), without its swap: the
     /// live line as it is, nothing counted (`history_swaps`, `history_mismatches` and `history_failed` unmoved), and
     /// [`RerunStatus::history`] `None` after. For a driver that couldn't re-base agreement at the checked frame, which

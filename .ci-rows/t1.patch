@@ -1,0 +1,13 @@
+diff --git a/crates/pe-net/src/lanes.rs b/crates/pe-net/src/lanes.rs
+index fe9b2e31b67a4d0fad6a0effc10cde05b0323470..5108314119647e7a3f7c840483c8f177dc14d7d5 100644
+--- a/crates/pe-net/src/lanes.rs
++++ b/crates/pe-net/src/lanes.rs
+@@ -378,7 +378,7 @@ impl Link {
+         }
+         let li = lane as usize;
+         let streamed = bytes.len() > max_dgram / 2;
+-        if lane == Lane::Action && streamed && self.streams[li].iter().any(|(_, waits)| *waits == bytes) {
++        if false && lane == Lane::Action && streamed && self.streams[li].iter().any(|(_, waits)| *waits == bytes) {
+             self.repeats += 1;
+             return Ok(());
+         }
