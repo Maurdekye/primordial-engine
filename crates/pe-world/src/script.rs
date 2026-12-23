@@ -56,8 +56,9 @@ pub const MAX_SCRIPT_MEMORY: usize = 1 << 20;
 
 /// The most bytes a script's compiled module may have, as the build gives it: pe-logic refuses a build that gives more.
 /// The game's largest script is about 60 KB, and a 189 KB source of ordinary game logic compiled to 264 KB [V
-/// docs/iteration-benchmark.md].
-pub const MAX_MODULE_BYTES: usize = 1 << 20;
+/// docs/iteration-benchmark.md], so the largest source allowed gives about 370 KB. As machine code, which every machine
+/// keeps, a module takes up to seven times its size, so [`MAX_SCRIPTS`] of the worst take about 0.9 GB (logic.md 4.4).
+pub const MAX_MODULE_BYTES: usize = 512 << 10;
 
 /// The most objects one script may make in one step, in both its stages together: each create is one, and a copy is one
 /// for every object in it. Past it a create or a copy does nothing, and the script goes on ([`MAX_SCRIPT_OBJECTS`] too).

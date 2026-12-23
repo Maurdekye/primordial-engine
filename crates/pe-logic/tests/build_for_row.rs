@@ -475,7 +475,7 @@ fn a_modules_size_and_memory_are_refused_just_past_their_limits() {
     let around = module_of(1, MAX_MODULE_BYTES - 1_000).len() - (MAX_MODULE_BYTES - 1_000);
     let fits = module_of(1, MAX_MODULE_BYTES - around);
     assert_eq!((fits.len(), says(&fits)), (MAX_MODULE_BYTES, None));
-    let text = "The compiled script is 1025 KiB; the most is 1 MiB. Make it smaller, or split it into two scripts.";
+    let text = "The compiled script is 513 KiB; the most is 512 KiB. Make it smaller, or split it into two scripts.";
     assert_eq!(says(&module_of(1, MAX_MODULE_BYTES - around + 1)), Some((FailReason::Refused, text.into())));
     assert_eq!(says(b"not a module"), None, "loading it says what is wrong");
 }
@@ -506,12 +506,18 @@ fn a_script_that_takes_too_much_is_refused_when_it_is_built() {
     let fits = lamp_with_array(&root, 128 << 10, 0);
     let expected = author_module(&fits, &root);
     for_row(&fits, &root, &tc(), expected).unwrap_or_else(|f| panic!("{f:?}"));
-    for (name, word, says) in [
-        ("memory", 0, "The script sets aside 1408 KiB of memory; the most is 1 MiB. Make its arrays smaller."),
-        ("length", 0x0102_0304, "The compiled script is 10"),
+    // The second one's memory would do: 896 KiB. It is its 512 KiB of data that make the module too long.
+    for (name, len, word, says) in [
+        (
+            "memory",
+            256 << 10,
+            0,
+            "The script sets aside 1408 KiB of memory; the most is 1 MiB. Make its arrays smaller.",
+        ),
+        ("length", 128 << 10, 0x0102_0304, "The compiled script is 5"),
     ] {
         let root = scratch(name);
-        let archive = lamp_with_array(&root, 256 << 10, word);
+        let archive = lamp_with_array(&root, len, word);
         let f = for_row(&archive, &root, &tc(), pe_core::Hash::of("x", b"")).err().expect("refused");
         assert_eq!((f.reason, f.module, f.attempts), (FailReason::Refused, None, 1), "{}", f.detail);
         assert!(f.detail.starts_with(says), "{name}: {}", f.detail);

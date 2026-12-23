@@ -994,7 +994,7 @@ has free, and all of them refuse the same scripts. The numbers are v0.3.0's star
 | a script's source (4.1a) | 256 KiB (`MAX_SOURCE_BYTES`) | as the commit applies |
 | scripts in a domain | 256 (`MAX_SCRIPTS`) | as the commit applies |
 | a script's memory | 1 MiB (`MAX_SCRIPT_MEMORY`) | when it is built, and as it runs |
-| a script's compiled module | 1 MiB (`MAX_MODULE_BYTES`) | when it is built |
+| a script's compiled module | 512 KiB (`MAX_MODULE_BYTES`) | when it is built |
 | new objects a script makes in one step | 1,024 (`MAX_MADE_PER_STEP`) | as the create or copy applies |
 | objects scripts may bring the world to | 4,096 (`MAX_SCRIPT_OBJECTS`) | as the create or copy applies |
 
@@ -1009,8 +1009,14 @@ has free, and all of them refuse the same scripts. The numbers are v0.3.0's star
   Every script of ours sets aside 384 KiB [V, 28 builds]. A machine keeps a copy of a script's starting memory, so 256
   scripts take at most 512 MiB, and about 200 MiB at today's size. Memory is only working space: it is wiped every frame.
 - **The compiled module's** limit is on the bytes the build gives, before metering. Our largest script is about 60 KB
-  [V], and 189 KB of ordinary game logic compiled to 264 KB [V `docs/iteration-benchmark.md`]. [V both build limits:
-  pe-logic `tests/build_for_row.rs`, `a_modules_size_and_memory...`, `a_script_that_takes_too_much...`]
+  [V], and 189 KB of ordinary game logic compiled to 264 KB [V `docs/iteration-benchmark.md`]. At that rate the largest
+  source allowed gives about 370 KB, so whoever keeps to that limit rarely meets this one [I, from one example]. [V both
+  build limits: pe-logic `tests/build_for_row.rs`, `a_modules_size_and_memory...`, `a_script_that_takes_too_much...`]
+  - *Why there is one:* every machine keeps each script's machine code in memory. Modules of just under 1 MiB became 0.4 MiB
+    of it (conversions between numbers), 1.2 (sums in memory), 4.2 (branches) and 6.8 (nothing but calls) [V
+    `tests/runtime.rs`, `size_of_the_largest_modules_code`, x86-64]. So the worst script at the limit takes about 3.4 MiB,
+    and 256 of them about 0.9 GB [I, calculated], besides the memory above. A machine keeps the machine code of old
+    versions too, until the session ends.
 - **The objects scripts make.** A copy is one for each object in it; what a method makes counts for the method's script.
   - *What the world holds* is counted from the store as the step begins: every object with a script's tag, once for each
     tag, plus what all scripts have made in the step. So it is the same on every machine, whichever modules each holds. A
