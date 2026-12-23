@@ -226,13 +226,15 @@ fn control_index(k: PhysicalKey) -> Option<usize> {
 }
 
 /// What a key press types into a text field that has the keyboard, if anything: the layout's characters (no control
-/// characters), Backspace (repeating), Enter, Escape and Ctrl+V. With Ctrl down a letter types nothing (Ctrl+V is
+/// characters), Backspace and the left and right arrows (repeating), Enter, Escape and Ctrl+V. With Ctrl down a letter types nothing (Ctrl+V is
 /// paste), but any other character still types: Windows reports AltGr as Ctrl+Alt, and AltGr gives `[` and `]` (an
 /// IPv6 address's brackets) on German and French layouts (@engine-architect L3). winit's `text` leaves Ctrl out.
 fn typed_keys(key: &Key, text: Option<&str>, repeat: bool, ctrl: bool, out: &mut Vec<crate::menu::Typed>) {
     use crate::menu::Typed;
     match key {
         Key::Named(NamedKey::Backspace) => out.push(Typed::Backspace),
+        Key::Named(NamedKey::ArrowLeft) => out.push(Typed::Left),
+        Key::Named(NamedKey::ArrowRight) => out.push(Typed::Right),
         Key::Named(NamedKey::Enter) if !repeat => out.push(Typed::Enter),
         Key::Named(NamedKey::Escape) if !repeat => out.push(Typed::Escape),
         Key::Character(c) if ctrl && c.eq_ignore_ascii_case("v") => {

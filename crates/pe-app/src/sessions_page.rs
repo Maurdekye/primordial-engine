@@ -1,7 +1,7 @@
 //! The Domains atlas (app.md 4.4): this domain and who may join it, the players you've been with
 //! (wherever each is now, [`crate::recent`]), Favourites and the LAN's domains with their live status, and Join by
 //! address from what is typed on the window's keyboard or pasted (the user removed the keypad, 2026-11-29: "we will
-//! build an in game keyboard eventually"; VR has only Paste until then). Drawn by pe-render's `page_list` (a
+//! build an in game keyboard eventually": in VR that types it, pe-render's `keyboard`). Drawn by pe-render's `page_list` (a
 //! `PageView`), fed from [`crate::browse`]; joins go to the session manager as `Want::JoinAddress`.
 //!
 //! - **Ids** are [`BASE`] and up; the menu hands every press of
@@ -23,8 +23,8 @@
 //!   Connect.
 //! - **A favourite whose key changed** shows it, and its Join reads "Join anyway": the second press takes the new key
 //!   and joins.
-//! - **Typing** (the window only): a press on the address box gives it the keyboard ([`SessionsPage::type_keys`]):
-//!   the window then types into it instead of walking. Enter is the Join button (it asks first, so two Enters join),
+//! - **Typing**: a press on the address box gives it the keyboard ([`SessionsPage::type_keys`]): the window then types
+//!   into it instead of walking, and in VR the in-game keyboard opens. Enter is the Join button (it asks first, so two Enters join),
 //!   Ctrl+V is Paste, and Escape, a press anywhere off the field and its buttons, or the page closing let go.
 //! - **The image** is redrawn only when the spec changes (pe-render's cache): the listing's `version`, the typed text, a
 //!   message, a hover.
@@ -39,6 +39,7 @@ use pe_world::components::Reach;
 
 use crate::browse::{Listing, Row as Domain};
 use crate::shipped::Shipped;
+use crate::textfield::TextField;
 
 /// The page's first id.
 pub const BASE: u32 = 0x2_0000;
@@ -54,7 +55,7 @@ const JOIN_TYPED: u32 = BASE + 11;
 const CLEAR_TYPED: u32 = BASE + 12;
 const PASTE: u32 = BASE + 13;
 /// The address box itself: a press gives it the keyboard.
-const FIELD: u32 = BASE + 14;
+pub(crate) const FIELD: u32 = BASE + 14;
 /// Connect to the typed address in the background (B7).
 const CONNECT_TYPED: u32 = BASE + 15;
 /// (Q6) Browse the typed address without joining it.
@@ -270,7 +271,7 @@ pub struct SessionsPage {
     pub(crate) directory: Vec<Button>,
     pub(crate) pager: crate::menu::Pager,
     shared: Arc<Mutex<ListPage>>,
-    typed: String,
+    typed: TextField,
     /// The address box has the keyboard (the window's).
     focused: bool,
     message: Option<String>,
@@ -312,7 +313,7 @@ impl Default for SessionsPage {
             directory: Vec::new(),
             pager: Default::default(),
             shared: Arc::new(Mutex::new(ListPage::new(ListSpec::default(), 1.0))),
-            typed: String::new(),
+            typed: TextField::new(MAX_TYPED),
             focused: false,
             message: None,
             confirm: None,
@@ -937,17 +938,18 @@ impl SessionsPage {
             empty: "Looking for domains on this network…".into(),
         });
         // Syntax only, since this runs every frame: a lookup here took 5.3 s a frame in the live v0.1.1 test.
-        let valid = crate::address::parse_target(&self.typed).is_ok();
+        let valid = crate::address::parse_target(self.typed.text()).is_ok();
         let field = Field {
             label: "Join by address".into(),
-            text: self.typed.clone(),
+            text: self.typed.text().into(),
+            caret: self.typed.caret(),
             placeholder: "192.168.1.20 or sam-pc:24642".into(),
             buttons: vec![
                 self.join_button(JOIN_TYPED, valid && !ctx.busy, false, now),
                 Self::connect_button(CONNECT_TYPED, valid, ctx),
                 Button { id: BROWSE_TYPED, label: "Browse".into(), enabled: valid },
                 Button { id: ADD, label: "Save".into(), enabled: valid },
-                Button { id: CLEAR_TYPED, label: "Clear".into(), enabled: !self.typed.is_empty() },
+                Button { id: CLEAR_TYPED, label: "Clear".into(), enabled: !self.typed.text().is_empty() },
                 Button { id: PASTE, label: "Paste".into(), enabled: true },
             ],
             id: ctx.keyboard.then_some(FIELD),
@@ -1003,7 +1005,7 @@ impl SessionsPage {
             FIELD => None,
             PASTE => Some(Action::Paste),
             CLEAR_TYPED => {
-                self.typed.clear();
+                self.typed.set("");
                 None
             }
             v if v == JOIN || v == JOIN + 1 => Some(Action::SetJoinable(v == JOIN + 1)),
@@ -1022,7 +1024,7 @@ impl SessionsPage {
                 })
             }
             v if v == ANSWER || v == ANSWER + 1 => Some(Action::SetAnswers(v == ANSWER + 1)),
-            JOIN_TYPED => match crate::address::parse_target(&self.typed) {
+            JOIN_TYPED => match crate::address::parse_target(self.typed.text()) {
                 Ok(a) if asked => Some(Action::Join(a, None)),
                 Ok(_) => ask_first(self),
                 Err(e) => {
@@ -1030,21 +1032,21 @@ impl SessionsPage {
                     None
                 }
             },
-            CONNECT_TYPED => match crate::address::parse_target(&self.typed) {
+            CONNECT_TYPED => match crate::address::parse_target(self.typed.text()) {
                 Ok(a) => Some(Action::Connect(a, None)),
                 Err(e) => {
                     self.message = Some(e);
                     None
                 }
             },
-            BROWSE_TYPED => match crate::address::parse_target(&self.typed) {
-                Ok(a) => Some(Action::Browse(a, None, self.typed.trim().to_string())),
+            BROWSE_TYPED => match crate::address::parse_target(self.typed.text()) {
+                Ok(a) => Some(Action::Browse(a, None, self.typed.text().trim().to_string())),
                 Err(e) => {
                     self.message = Some(e);
                     None
                 }
             },
-            ADD => Some(Action::AddFavourite(self.typed.trim().to_string())),
+            ADD => Some(Action::AddFavourite(self.typed.text().trim().to_string())),
             // (Q6) A row's Browse: its card's address and key, as its Connect's.
             i if (FAV_BROWSE..FAV_BROWSE + SLOTS).contains(&i) => {
                 let d = self.favourites.iter().find(|(s, _)| *s == i - FAV_BROWSE)?.1.clone();
@@ -1172,7 +1174,7 @@ impl SessionsPage {
                 .or_else(|| first(&|w| w.contains('.') && parse_target(w).is_ok()))
         };
         match pick {
-            Some(w) => self.typed = w.chars().take(MAX_TYPED).collect(),
+            Some(w) => self.typed.set(w),
             None => self.message = Some("The clipboard holds no address".into()),
         }
     }
@@ -1186,11 +1188,6 @@ impl SessionsPage {
         }
         for k in keys {
             match k {
-                Typed::Char(c) if self.typed.chars().count() < MAX_TYPED => self.edited(|t| t.push(*c)),
-                Typed::Char(_) => {}
-                Typed::Backspace => self.edited(|t| {
-                    t.pop();
-                }),
                 Typed::Enter if busy => {}
                 Typed::Enter => return self.press(JOIN_TYPED, now_unix),
                 Typed::Escape => {
@@ -1198,16 +1195,19 @@ impl SessionsPage {
                     return None;
                 }
                 Typed::Paste => return self.press(PASTE, now_unix),
+                edit => {
+                    if self.typed.key(edit) && self.confirm.take().is_some() {
+                        self.message = None;
+                    }
+                }
             }
         }
         None
     }
 
-    fn edited(&mut self, edit: impl FnOnce(&mut String)) {
-        edit(&mut self.typed);
-        if self.confirm.take().is_some() {
-            self.message = None;
-        }
+    /// The box's name, its text and its caret, for the in-game keyboard's own line.
+    pub fn shown(&self) -> pe_render::keyboard::Shown {
+        pe_render::keyboard::Shown { name: "Address".into(), text: self.typed.text().into(), caret: self.typed.caret() }
     }
 
     /// Whether the address box has the keyboard.
@@ -1227,13 +1227,19 @@ impl SessionsPage {
 
     /// What has been typed.
     pub fn typed(&self) -> &str {
-        &self.typed
+        self.typed.text()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn typed(s: &str) -> TextField {
+        let mut f = TextField::new(MAX_TYPED);
+        f.set(s);
+        f
+    }
 
     fn at(s: &str) -> crate::address::Target {
         crate::address::Target::At(s.parse().unwrap())
@@ -1423,7 +1429,7 @@ mod tests {
     /// with Join off.
     #[test]
     fn a_half_typed_address_builds_the_page_without_a_lookup() {
-        let mut p = SessionsPage { typed: "2".into(), ..Default::default() };
+        let mut p = SessionsPage { typed: typed("2"), ..Default::default() };
         let t = std::time::Instant::now();
         for _ in 0..100 {
             let join = p.spec(&ctx(&Listing::default())).field.unwrap().buttons[0].clone();
@@ -1715,7 +1721,7 @@ mod tests {
             domains: Vec::new(),
             version: 1,
         };
-        let mut p = SessionsPage { typed: "10.0.0.9".into(), ..Default::default() };
+        let mut p = SessionsPage { typed: typed("10.0.0.9"), ..Default::default() };
         let s = p.spec(&ctx(&l));
         let b = ids(&s);
         // Slots, in the order first seen: the recent player 0, the favourite 1, the LAN's two 2 and 3.

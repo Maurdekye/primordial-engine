@@ -358,6 +358,8 @@ pub struct PhysicsWorld {
     /// Bodies added (players included) while bodies were parked, since the last park ([`Self::added_while_parked`]).
     /// Local, in no image.
     pub(crate) parked_adds: u64,
+    /// The thread that built this world was in another floating-point mode ([`PhysicsWorld::take_mode_reset`]).
+    mode_reset: bool,
 }
 
 /// The latest generations of the bound bodies ([`PhysicsWorld::bodies_changed`]).
@@ -618,7 +620,12 @@ fn check_length_units() -> Result<(), PhysicsError> {
 impl PhysicsWorld {
     /// A new, empty world. Refuses an invalid configuration, and Box3D length units other than
     /// metres. The worker count is clamped to 1..=32.
+    ///
+    /// The calling thread's floating-point mode is reset to the default first, as before every frame, and stays so: a
+    /// world is also built outside a frame, from a transfer or a saved state, and what is put into it there (hulls, mass)
+    /// must not depend on what a library left the thread in. [`Self::take_mode_reset`] tells that it was needed.
     pub fn new(config: PhysicsConfig) -> Result<PhysicsWorld, PhysicsError> {
+        let mode_reset = !pe_core::fpenv::check_and_reset();
         config.validate()?;
         check_length_units()?;
         let config = PhysicsConfig { workers: config.workers.clamp(1, MAX_WORKERS), ..config };
@@ -655,7 +662,14 @@ impl PhysicsWorld {
             world_gen: fresh_gen(),
             statics_gen: fresh_gen(),
             parked_adds: 0,
+            mode_reset,
         })
+    }
+
+    /// Whether [`Self::new`] had to reset the floating-point mode; false from the second call on. The replica counts it in
+    /// `fp_resets`, as it does a frame's own reset.
+    pub fn take_mode_reset(&mut self) -> bool {
+        std::mem::take(&mut self.mode_reset)
     }
 
     /// Refuse calls while stepping or while poisoned.
@@ -689,6 +703,8 @@ impl PhysicsWorld {
             couplings,
             coupling_reseeds,
             coupling_costs,
+            // A reset not told yet: this world tells it.
+            mode_reset,
             // The state, and what is derived from it: this world's own.
             bodies: _,
             objects: _,
@@ -731,6 +747,7 @@ impl PhysicsWorld {
         }
         self.coupling_reseeds += *coupling_reseeds;
         self.coupling_costs.add(coupling_costs);
+        self.mode_reset |= *mode_reset;
     }
 
     /// Change the worker-thread count (clamped to 1..=32). The results do not change (D2).

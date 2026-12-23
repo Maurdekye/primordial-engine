@@ -435,7 +435,7 @@ fn one_link() -> u64 {
 
 /// Links that are due on more objects than may run in a frame: no script stops, the rest wait, and each has had its turn
 /// after one round, though all are due again in every frame. A machine that comes half-way and one that rolls back run
-/// the same ones. Red: they run in the order of their ids.
+/// the same ones. Red: they run in the order of their ids, or a link forgets where it still waits.
 #[test]
 fn links_that_are_due_on_too_many_objects_take_turns() {
     big_stack(|| {
@@ -451,6 +451,7 @@ fn links_that_are_due_on_too_many_objects_take_turns() {
             let (a, b) = (w.frame(&mut logic, u64::from(f)), other.frame(&mut w.machine(), u64::from(f)));
             assert_eq!((stopped(&a), w.hash()), (vec![], other.hash()), "frame {f}");
             assert_eq!((a[1].turns, a[0].waiting + a[1].waiting), (b[1].turns, b[0].waiting + b[1].waiting));
+            assert!(a.iter().chain(&b).all(|r| r.looks_missed == 0), "frame {f}: the rolling check had to repair it");
             let ran = lamps.iter().filter(|&&o| w.ran(0, o) == Some(f)).count();
             assert!((8..=12).contains(&ran), "frame {f}: {ran} ran");
             assert_eq!(ran + (a[0].waiting + a[1].waiting) as usize, 100);
@@ -473,7 +474,7 @@ fn links_that_are_due_on_too_many_objects_take_turns() {
             w.set(0, o, &[(DIAL, &[7, 0])]);
         }
         for f in 61..=74 {
-            w.frame(&mut logic, f);
+            assert!(w.frame(&mut logic, f).iter().all(|r| r.looks_missed == 0), "frame {f}");
         }
         assert!(lamps.iter().all(|&o| w.word(0, LAMP, o) == 14));
         assert_eq!(w.frame(&mut logic, 75)[1].turns, 0);
