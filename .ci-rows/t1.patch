@@ -1,0 +1,716 @@
+diff --git a/crates/pe-agree/src/node.rs b/crates/pe-agree/src/node.rs
+index 118104779f4cf56ac731844c9e47214f4f6845db..282bb452a31de3a03744a835b82177f9a8867ebe 100644
+--- a/crates/pe-agree/src/node.rs
++++ b/crates/pe-agree/src/node.rs
+@@ -6474,6 +6474,12 @@ impl EntrySource for Node {
+         Some((key, self.horizon_high.get().map_or(low, |h| h.max(low))))
+     }
+ 
++    fn horizons(&self) -> Vec<(MemberKey, Frame)> {
++        // As h: not past a frame still to judge again, whose entries may still change.
++        let judged = self.rejudge_from.map_or(Frame(u64::MAX), |r| Frame(r.0.saturating_sub(1)));
++        self.cfg.members.iter().map(|m| (*m, self.member_horizon(m).min(judged))).collect()
++    }
++
+     fn horizon(&self) -> Option<Frame> {
+         let low = self.cfg.members.iter().map(|m| self.member_horizon(m)).min();
+         // (Row 5's tick budget) Not past a frame still to judge again under a changed fold.
+diff --git a/crates/pe-app/src/coalesce.rs b/crates/pe-app/src/coalesce.rs
+index 6f5e41f3bc4b434a1eeb14633685592578f6e36f..ea7b9c09256112433251a403276cc9b3ebf337e4 100644
+--- a/crates/pe-app/src/coalesce.rs
++++ b/crates/pe-app/src/coalesce.rs
+@@ -443,6 +443,11 @@ impl EntrySource for Coalesced<'_> {
+         let h = self.inner.horizon()?;
+         Some(self.coalesce.held.map_or(h, |(f, _)| h.min(f)))
+     }
++    fn horizons(&self) -> Vec<(pe_seams::MemberKey, Frame)> {
++        // Nor above a held change, as h.
++        let held = self.coalesce.held.map_or(Frame(u64::MAX), |(f, _)| f);
++        self.inner.horizons().into_iter().map(|(m, f)| (m, f.min(held))).collect()
++    }
+     fn keep_from(&mut self, tail: Frame) {
+         self.inner.keep_from(tail)
+     }
+diff --git a/crates/pe-app/src/witness.rs b/crates/pe-app/src/witness.rs
+index a18aebe902afb7f1473f1be8c1c0c75c7ee339e1..cb6f85007a53301f6e514554381bf679b56448e8 100644
+--- a/crates/pe-app/src/witness.rs
++++ b/crates/pe-app/src/witness.rs
+@@ -68,6 +68,9 @@ impl EntrySource for Witness {
+     fn horizon(&self) -> Option<Frame> {
+         Some(Frame(9))
+     }
++    fn horizons(&self) -> Vec<(pe_seams::MemberKey, Frame)> {
++        vec![(self.entry.entry.author, Frame(9))]
++    }
+     fn keep_from(&mut self, tail: Frame) {
+         self.kept_tail = Some(tail);
+     }
+@@ -137,6 +140,7 @@ pub fn differences(wrapped: &dyn EntrySource) -> Vec<&'static str> {
+     check("entries_of_set", ids(wrapped.entries_of_set(cut, AT)) == ids(w.entries_of_set(cut, AT)));
+     check("kept_from", wrapped.kept_from() == w.kept_from());
+     check("horizon", wrapped.horizon() == w.horizon());
++    check("horizons", wrapped.horizons() == w.horizons());
+     check("void_reason", wrapped.void_reason(&e) == w.void_reason(&e));
+     check("entries_spilled", ids(wrapped.entries_spilled(AT)) == ids(w.entries_spilled(AT)));
+     check("keeps", [1, 2].map(|f| wrapped.keeps(Frame(f))) == [true, false]);
+diff --git a/crates/pe-replica/src/behind.rs b/crates/pe-replica/src/behind.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..d2dbafb3b1fb3e2b91d9326dc85f426db0fcf941
+--- /dev/null
++++ b/crates/pe-replica/src/behind.rs
+@@ -0,0 +1,317 @@
++//! When a re-run stays behind a player whose missed actions are still coming in.
++//!
++//! Somebody was cut off for two minutes. What they did comes in pieces, oldest first, and each piece starts a re-run of
++//! its own, nearly two minutes long, though the next piece lies just above it. So the re-run is fed only up to where that
++//! player's actions are here without a gap: each piece then lies ahead of it and is taken along, and there is one re-run
++//! instead of one for every piece.
++//!
++//! Waiting costs the others their corrections meanwhile, so it is bounded:
++//!
++//! 1. It waits only for a long gap, more than [`LONG_S`], with pieces really coming in.
++//! 2. It goes on only while the gap closes by half a second or more in a second, measured over [`OVER_S`]. So it ends
++//!    after twice the gap's length at the latest.
++//! 3. It waits for the same player again only once nothing of theirs was missing for [`CLEAN_S`].
++//! 4. Somebody else's late action that needs a re-run is corrected as soon as without the wait: the re-run that takes it
++//!    goes on to the present, and only the next one waits again ([`Behind::other`]). Some of everybody's actions come
++//!    that late all the time, so ending the wait there would mean never to wait.
++
++use std::collections::{BTreeMap, VecDeque};
++
++use pe_seams::{Frame, MemberKey};
++
++/// How many seconds of a player's actions must be missing for a re-run to wait for them.
++const LONG_S: u64 = 10;
++/// Over how many seconds the closing of a gap is measured.
++const OVER_S: u64 = 2;
++/// How many seconds nothing of a player's may have been missing before a re-run waits for them again.
++const CLEAN_S: u64 = 60;
++/// Less than this many seconds missing is an ordinary delay, not a gap.
++const SHORT_S: u64 = 1;
++
++/// One player whose actions are, or lately were, missing.
++#[derive(Debug)]
++struct Player {
++    /// Through where their actions are here without a gap.
++    through: Frame,
++    /// Whether that moved up at the last look, and from where.
++    moved_from: Option<Frame>,
++    /// When something of theirs was last missing.
++    missing: Frame,
++    /// A wait for them has ended, so none begins until nothing was missing for a while.
++    waited: bool,
++    /// While a re-run waits for them: how much was missing at which present, the oldest first.
++    waiting: Option<VecDeque<(Frame, u64)>>,
++}
++
++/// The players a re-run waits for or may have to.
++#[derive(Debug, Default)]
++pub(crate) struct Behind {
++    players: BTreeMap<MemberKey, Player>,
++    /// No re-run waits until this many have been swapped in.
++    until: u64,
++    /// How many waits have ended because everything was here, and because the gap closed too slowly or its player left.
++    pub ended: (u64, u64),
++    /// How many re-runs went on to the present though somebody's missed actions were coming in: interrupted by somebody
++    /// else's, let go from the start, or past them already.
++    pub free: u64,
++    /// The last of those, by how many were swapped in before it.
++    freed: Option<u64>,
++}
++
++impl Behind {
++    /// Whether [`Behind::look`] has anything to do at `present`, with every player's actions here through `horizon`. In
++    /// ordinary play it hasn't, and nobody asks the source through where each player's are here.
++    pub fn looks(&self, present: Frame, horizon: Option<Frame>, hz: u64) -> bool {
++        !self.players.is_empty() || horizon.is_some_and(|h| present.0.saturating_sub(h.0) > LONG_S * hz)
++    }
++
++    /// At `present`, each player's actions are here without a gap through `through`.
++    pub fn look(&mut self, present: Frame, through: &[(MemberKey, Frame)], hz: u64) {
++        // Somebody who left, or of whom nothing was missing for a while, is forgotten.
++        let gone = |m: &MemberKey| !through.iter().any(|(k, _)| k == m);
++        self.ended.1 += self.players.iter().filter(|(m, p)| gone(m) && p.waiting.is_some()).count() as u64;
++        self.players.retain(|m, p| !gone(m) && present.0.saturating_sub(p.missing.0) < CLEAN_S * hz);
++        for (m, at) in through {
++            let gap = present.0.saturating_sub(at.0);
++            if gap <= SHORT_S * hz && !self.players.contains_key(m) {
++                continue;
++            }
++            let p = self.players.entry(*m).or_insert(Player {
++                through: *at,
++                moved_from: None,
++                missing: present,
++                waited: false,
++                waiting: None,
++            });
++            p.moved_from = (*at > p.through).then_some(p.through);
++            p.through = *at;
++            if gap <= SHORT_S * hz {
++                // Everything is here.
++                if p.waiting.take().is_some() {
++                    p.waited = true;
++                    self.ended.0 += 1;
++                }
++                continue;
++            }
++            p.missing = present;
++            match p.waiting.as_mut() {
++                None => {
++                    if gap > LONG_S * hz && p.moved_from.is_some() && !p.waited {
++                        p.waiting = Some([(present, gap)].into());
++                    }
++                }
++                Some(gaps) => {
++                    // A few looks a second are enough.
++                    if gaps.back().is_none_or(|(f, _)| present.0 >= f.0 + (hz / 4).max(1)) {
++                        gaps.push_back((present, gap));
++                    }
++                    while gaps.get(1).is_some_and(|(f, _)| f.0 + OVER_S * hz <= present.0) {
++                        gaps.pop_front();
++                    }
++                    let (then, was) = gaps[0];
++                    let past = present.0.saturating_sub(then.0);
++                    if past >= OVER_S * hz && gap + past / 2 > was {
++                        (p.waited, p.waiting) = (true, None);
++                        self.ended.1 += 1;
++                    }
++                }
++            }
++        }
++    }
++
++    /// A late action at `f` needs a re-run, with `done` of them swapped in so far. `passed`: the running one is past `f`,
++    /// so the one after it takes the action; otherwise the running one does, or the next with none running. If no piece
++    /// explains the action that just came from a player waited for, it is somebody else's, and nothing waits up to and
++    /// including the re-run that takes it. One that comes in the same tick as such a piece, and lies above it, is taken
++    /// for part of the piece. True if a wait is interrupted by it.
++    pub fn other(&mut self, f: Frame, done: u64, passed: bool) -> bool {
++        let explained =
++            self.players.values().any(|p| p.waiting.is_some() && p.moved_from.is_some_and(|from| f >= from));
++        if explained {
++            return false;
++        }
++        let waited = self.below(done).is_some();
++        self.until = self.until.max(done + 1 + u64::from(passed));
++        waited
++    }
++
++    /// The frame the running re-run, fed up to `fed`, isn't fed at or past while it waits for somebody; `done` have been
++    /// swapped in so far. One that is past it already doesn't wait at all: what is missing lands behind it all the same,
++    /// so only the one after it can save anything.
++    pub fn feed_to(&mut self, fed: Frame, done: u64) -> Option<Frame> {
++        let missing = self.missing()?;
++        if missing < fed {
++            self.until = self.until.max(done + 1);
++        }
++        let below = self.below(done);
++        if below.is_none() && self.freed != Some(done) {
++            (self.freed, self.free) = (Some(done), self.free + 1);
++        }
++        below
++    }
++
++    fn below(&self, done: u64) -> Option<Frame> {
++        self.missing().filter(|_| done >= self.until)
++    }
++
++    /// Where the actions end of whoever is waited for and furthest behind.
++    fn missing(&self) -> Option<Frame> {
++        self.players.values().filter(|p| p.waiting.is_some()).map(|p| p.through).min()
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    const HZ: u64 = 60;
++    const A: MemberKey = MemberKey([1; 32]);
++    const B: MemberKey = MemberKey([2; 32]);
++
++    /// Seconds waited, of the `seconds` in which `through` says, by the second, through where whose actions are here.
++    /// A `late(second)` action of somebody else's comes at the present, and the re-run that takes it is swapped in half a
++    /// second later.
++    fn waited(seconds: u64, through: impl Fn(f64) -> Vec<(MemberKey, f64)>, late: impl Fn(f64) -> bool) -> f64 {
++        let mut b = Behind::default();
++        let (mut waits, mut done, mut swap) = (0, 0, None);
++        for f in 0..seconds * HZ {
++            let (present, s) = (Frame(10_000 + f), f as f64 / HZ as f64);
++            let at = |s: f64| Frame((10_000.0 + s * HZ as f64) as u64);
++            let all: Vec<_> = through(s).into_iter().map(|(m, s)| (m, at(s))).collect();
++            let horizon = all.iter().map(|(_, f)| *f).min();
++            if b.looks(present, horizon, HZ) {
++                b.look(present, &all, HZ);
++            }
++            if swap == Some(f) {
++                (done, swap) = (done + 1, None);
++            }
++            if late(s) {
++                b.other(present, done, false);
++                swap = swap.or(Some(f + HZ / 2));
++            }
++            if let Some(below) = b.below(done) {
++                assert!(all.iter().any(|(_, f)| *f == below), "it waits where somebody's actions end");
++                waits += 1;
++            }
++        }
++        waits as f64 / HZ as f64
++    }
++
++    /// Two minutes of A's actions come in within 12 s, ten seconds of them a second: one wait until all are here.
++    #[test]
++    fn it_waits_for_what_comes_in_fast() {
++        let through = |s: f64| vec![(A, (-120.0 + (s.floor() * 11.0)).min(s)), (B, s)];
++        let s = waited(60, through, |_| false);
++        assert!((10.0..13.0).contains(&s), "{s}");
++    }
++
++    /// Nobody waits for somebody of whom nothing comes, whose line has just gone, or who is only a little late.
++    #[test]
++    fn it_does_not_wait_for_nothing() {
++        assert_eq!(waited(100, |s| vec![(A, 0.0), (B, s)], |_| false), 0.0);
++        assert_eq!(waited(100, |s| vec![(A, s - 5.0), (B, s)], |_| false), 0.0);
++    }
++
++    /// Somebody who is always 20 s late and sends one action a second: two seconds are lost on them, once.
++    #[test]
++    fn somebody_who_is_always_late_is_waited_for_once() {
++        let s = waited(600, |s| vec![(A, s.floor() - 20.0), (B, s)], |_| false);
++        assert!((1.9..3.1).contains(&s), "{s}");
++    }
++
++    /// A gap that closes by a quarter of a second in a second isn't waited for past the first two seconds.
++    #[test]
++    fn a_gap_that_closes_slowly_is_not_waited_for() {
++        let s = waited(300, |s| vec![(A, -60.0 + s * 1.25), (B, s)], |_| false);
++        assert!((1.9..2.6).contains(&s), "{s}");
++    }
++
++    /// Somebody who opens a gap of 12 s every 15 s and closes it at once is waited for once, not each time: something of
++    /// theirs is missing in every minute.
++    #[test]
++    fn somebody_who_opens_gap_after_gap_is_waited_for_once() {
++        let through = |s: f64| {
++            let in_turn = s % 15.0;
++            let from = s - in_turn;
++            vec![(A, if in_turn < 12.0 { from } else { (from + (in_turn - 12.0) * 8.0).min(s) }), (B, s)]
++        };
++        let one = waited(15, through, |_| false);
++        assert!(one > 0.5, "{one}");
++        assert_eq!(waited(600, through, |_| false), one);
++    }
++
++    /// Two long gaps with more than a minute between them are waited for both times.
++    #[test]
++    fn a_second_gap_much_later_is_waited_for_again() {
++        let through = |s: f64| {
++            let in_turn = s % 150.0;
++            let from = s - in_turn;
++            vec![(A, if in_turn < 30.0 { from } else { (from + (in_turn - 30.0) * 8.0).min(s) }), (B, s)]
++        };
++        let one = waited(150, through, |_| false);
++        assert!(one > 2.0, "{one}");
++        assert_eq!(waited(300, through, |_| false), 2.0 * one);
++    }
++
++    /// Somebody else is late once a second while A's actions come in fast: the re-run that takes theirs doesn't wait, and
++    /// the next one does. So about half of the time is waited.
++    #[test]
++    fn somebody_else_s_late_action_only_interrupts_the_wait() {
++        let through = |s: f64| vec![(A, (-120.0 + (s * 4.0).floor() * 2.5).min(s)), (B, s)];
++        let every_second = |s: f64| (s * HZ as f64).round() as u64 % HZ == 7;
++        let (alone, with) = (waited(60, through, |_| false), waited(60, through, every_second));
++        assert!((12.0..14.0).contains(&alone), "{alone}");
++        assert!((0.4..0.6).contains(&(with / alone)), "{with} of {alone}");
++    }
++
++    /// An action behind the running re-run is taken by the one after it: neither waits.
++    #[test]
++    fn an_action_the_running_re_run_has_passed_lets_the_next_one_go_too() {
++        let mut b = Behind::default();
++        for f in 0..HZ {
++            b.look(Frame(10_000 + f), &[(A, Frame(1_000 + f * 10))], HZ);
++        }
++        assert!(b.below(3).is_some());
++        assert!(b.other(Frame(500), 3, true), "it waited");
++        assert_eq!([3, 4, 5].map(|done| b.below(done).is_some()), [false, false, true]);
++        assert!(!b.other(Frame(500), 3, false), "it didn't wait any more");
++        assert_eq!([4, 5].map(|done| b.below(done).is_some()), [false, true], "no sooner for a second one");
++    }
++
++    /// A re-run that is past what is missing runs to its end, though the missing actions overtake it meanwhile. The next
++    /// one waits.
++    #[test]
++    fn a_re_run_past_the_missing_actions_is_not_held() {
++        let mut b = Behind::default();
++        for f in 0..HZ {
++            b.look(Frame(10_000 + f), &[(A, Frame(1_000 + f * 10))], HZ);
++        }
++        let below = b.below(0).expect("it waits");
++        assert_eq!(b.feed_to(below, 0), Some(below), "fed just up to it");
++        assert_eq!(b.feed_to(Frame(below.0 + 1), 0), None);
++        assert_eq!(b.feed_to(Frame(0), 0), None, "nor later, in the same re-run");
++        assert_eq!(b.feed_to(Frame(0), 1), Some(below), "the next one");
++        assert_eq!((b.ended, b.free), ((0, 0), 1), "one that didn't wait, counted once");
++        assert!(b.other(Frame(500), 1, true), "interrupted");
++        assert_eq!([b.feed_to(Frame(0), 1), b.feed_to(Frame(0), 1), b.feed_to(Frame(0), 2)], [None; 3]);
++        assert_eq!(b.free, 3, "the interrupted one, and the next, which takes the action");
++        b.look(Frame(10_000 + HZ), &[(A, Frame(10_000))], HZ);
++        assert_eq!((b.below(9), b.ended), (None, (1, 0)), "everything is here");
++    }
++
++    /// With two players behind, the re-run waits below the one furthest behind, and goes on without them once theirs
++    /// stop coming.
++    #[test]
++    fn it_waits_below_the_one_furthest_behind() {
++        let mut b = Behind::default();
++        let mut below = Vec::new();
++        for f in 0..8 * HZ {
++            let a = 1_000 + if f < 2 * HZ { f * 10 } else { 2 * HZ * 10 };
++            let through = [(A, Frame(a)), (B, Frame(3_000 + f * 5))];
++            b.look(Frame(10_000 + f), &through, HZ);
++            below.push(b.below(0));
++        }
++        assert_eq!(below[HZ as usize], Some(Frame(1_000 + HZ * 10)), "A is furthest behind");
++        assert_eq!(below[7 * HZ as usize], Some(Frame(3_000 + 7 * HZ * 5)), "only B's still come");
++    }
++}
+diff --git a/crates/pe-replica/src/lib.rs b/crates/pe-replica/src/lib.rs
+index d403f065e6be733be64eb00cee9d3e067798732b..3e4ce4be1b9eaa9ece2fcd7801d1d10186f83d42 100644
+--- a/crates/pe-replica/src/lib.rs
++++ b/crates/pe-replica/src/lib.rs
+@@ -17,6 +17,7 @@
+ //! - [`peworld`]: pe-world's `World` as the replica's [`WorldModel`], [`PeWorld`].
+ //! - [`costs`]: what this machine's replays cost, for a driver that attaches a probe (never agreed state).
+ 
++mod behind;
+ mod blobs;
+ pub mod bodies;
+ pub mod costs;
+diff --git a/crates/pe-replica/src/replica.rs b/crates/pe-replica/src/replica.rs
+index fa8948804635e738bf3f74b50393574d83f83a94..572f921623eb9b974fa2eac237795f34f96e10cd 100644
+--- a/crates/pe-replica/src/replica.rs
++++ b/crates/pe-replica/src/replica.rs
+@@ -904,6 +904,9 @@ impl EntrySource for SetSource<'_> {
+     fn horizon(&self) -> Option<Frame> {
+         self.0.horizon()
+     }
++    fn horizons(&self) -> Vec<(MemberKey, Frame)> {
++        self.0.horizons()
++    }
+     fn entries_spilled(&self, frame: Frame) -> Option<Vec<SignedEntry>> {
+         self.0.entries_spilled(frame)
+     }
+@@ -2400,6 +2403,8 @@ pub struct ReplicaImpl<W: WorldModel> {
+     /// The running job, the frames below `rerun_fed` it has been given, and what it started from.
+     rerun: Option<Box<dyn Job>>,
+     rerun_fed: Frame,
++    /// Whose missed actions are still coming in, and whether a re-run stays behind them ([`crate::behind`]).
++    behind: crate::behind::Behind,
+     rerun_base: Frame,
+     /// A change waiting for its base: the lowest frame changed, while the fold below reaches it ([`Self::rerun_fold`]).
+     rerun_pending: Option<Frame>,
+@@ -2941,6 +2946,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+             swapped: None,
+             rerun: None,
+             rerun_fed: Frame(0),
++            behind: crate::behind::Behind::default(),
+             rerun_base: Frame(0),
+             rerun_pending: None,
+             recheck: None,
+@@ -3202,6 +3208,13 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         self.rerun_queue(f, source);
+     }
+ 
++    /// A late entry at `f` goes to a re-run. If it is somebody else's than those a re-run waits for, that one waits no
++    /// longer.
++    fn others_late(&mut self, f: Frame) {
++        let passed = self.rerun.is_some() && f < self.rerun_fed;
++        self.reruns.behind_left += u64::from(self.behind.other(f, self.reruns.done, passed));
++    }
++
+     /// [`Self::rerun_change`]'s queueing, which a recheck shares.
+     fn rerun_queue(&mut self, f: Frame, source: &dyn EntrySource) {
+         if f < self.base_frame() || self.rerun_floor.is_some_and(|(t, _)| f < t) {
+@@ -3412,6 +3425,12 @@ impl<W: WorldModel> ReplicaImpl<W> {
+             _ => false,
+         };
+         let to = if gated { self.rerun_fed } else { cap.min(Frame(self.rerun_fed.0 + RERUN_FEED_FRAMES)).min(ahead) };
++        // Not fed past where the actions of somebody who was cut off end, while the rest is coming in: that lands ahead
++        // of the job, and is no change behind it that needs another one.
++        let behind = self.behind.feed_to(self.rerun_fed, self.reruns.done).filter(|b| *b < cap);
++        self.reruns.behind_free = self.behind.free;
++        let to = behind.map_or(to, |b| to.min(b));
++        self.reruns.behind += u64::from(behind.is_some());
+         let history_wait = u64::from(self.rate.hz()) * HISTORY_FEED_WAIT_S;
+         let spilled_before = self.spill_reads.load(Ordering::Relaxed);
+         while self.rerun_fed < to
+@@ -3500,7 +3519,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         // The gap reported is to the real present, so a slow live line's lag still shows (@fable-reviewer).
+         let gap = present.0.saturating_sub(job.frame().0);
+         // A copy within a grid step of the cap, below the present, can go no faster than the live line: not stalled.
+-        let capped = cap < present && cap.0.saturating_sub(job.frame().0) <= self.config.cut_every;
++        // Nor is one that waits behind somebody's missed actions.
++        let near = |end: Frame| end.0.saturating_sub(job.frame().0) <= self.config.cut_every;
++        let capped = (cap < present && near(cap)) || behind.is_some_and(near);
+         (self.rerun_now, self.rerun_gap) = (present, gap);
+         self.rerun_since.get_or_insert(present);
+         // L2: a restarted copy's gap jumps up inside the window, which would read as a stall; start the samples afresh.
+@@ -11811,6 +11832,10 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
+         {
+             self.horizon_regressions += 1;
+         }
++        if self.rerun_start.is_some() && self.behind.looks(present, given, u64::from(self.rate.hz())) {
++            self.behind.look(present, &source.horizons(), u64::from(self.rate.hz()));
++            self.reruns.behind_ended = self.behind.ended;
++        }
+         self.horizon = given.map(|new| {
+             let new = changed.map_or(new, |f| new.min(f));
+             self.horizon.map_or(new, |old| old.max(new))
+@@ -11874,9 +11899,11 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
+                 self.deferred = Some(self.deferred.filter(|d| *d >= floor).map_or(f, |d| d.min(f)));
+                 self.rerun_late = true;
+                 self.reruns.deferred += 1;
++                self.others_late(f);
+                 self.rerun_change(f, &*source);
+             } else if below && rerun && !below_import {
+                 // P3: a late entry below the floor, within the kept history: re-run in the background.
++                self.others_late(f);
+                 self.rerun_change(f, &*source);
+             } else if below && !below_import && self.rerun_start.is_none() && self.horizon.is_some() && f >= self.tail()
+             {
+diff --git a/crates/pe-replica/src/rerun.rs b/crates/pe-replica/src/rerun.rs
+index 71d2035f79a2f860815f21fe1d728ef9bf8f9187..d069e0208bae39391d92457dc3269ef6157f120c 100644
+--- a/crates/pe-replica/src/rerun.rs
++++ b/crates/pe-replica/src/rerun.rs
+@@ -812,6 +812,16 @@ pub struct RerunCounts {
+     /// `started` = `done` + `failed` + `missed` + `feed_gone` + `jobs_covered` + `history_cancelled` + the
+     /// jobs otherwise cancelled or still running.
+     pub feed_gone: u64,
++    /// Advances in which a job wasn't fed on, because somebody's missed actions were still coming in
++    /// (the `behind` module).
++    pub behind: u64,
++    /// How often such a wait was interrupted by somebody else's late action.
++    pub behind_left: u64,
++    /// How many jobs went on to the present though somebody's missed actions were coming in: those interrupted, those let
++    /// go from the start for somebody else's action, and those past the missing ones already.
++    pub behind_free: u64,
++    /// How many such waits have ended because everything was here, and because it came too slowly or its player left.
++    pub behind_ended: (u64, u64),
+     /// Re-bases below a standing T that kept the swap's line ((ii)): a cut below T, made before the late entries came,
+     /// going final after the swap.
+     pub kept_rebases: u64,
+diff --git a/crates/pe-replica/tests/restore.rs b/crates/pe-replica/tests/restore.rs
+index 11e77fd24c8ce70a2488433260ad7a599752de76..94e1888ab5fa812446164aff32f1f1237081f9a2 100644
+--- a/crates/pe-replica/tests/restore.rs
++++ b/crates/pe-replica/tests/restore.rs
+@@ -59,6 +59,8 @@ struct Source {
+     changed: Option<Frame>,
+     /// The history horizon it gives (P2), and the tail the replica last asked it to keep entries from.
+     horizon: Option<Frame>,
++    /// Through where each member's entries are here (`horizons`); empty, it can't tell.
++    through: Vec<(pe_seams::MemberKey, Frame)>,
+     tail: Option<Frame>,
+     /// Every tail it was told, in order.
+     tails: Vec<Frame>,
+@@ -171,6 +173,9 @@ impl EntrySource for Source {
+     fn horizon(&self) -> Option<Frame> {
+         self.horizon
+     }
++    fn horizons(&self) -> Vec<(pe_seams::MemberKey, Frame)> {
++        self.through.clone()
++    }
+     fn keep_from(&mut self, tail: Frame) {
+         self.tail = Some(tail);
+         self.tails.push(tail);
+@@ -5951,6 +5956,144 @@ fn a_late_change_is_re_run_from_near_it_though_nothing_has_settled_for_long() {
+     assert_eq!(live.grid_root(Frame(end)), oracle.grid_root(Frame(end)), "the oracle's line at {end}");
+ }
+ 
++/// What [`forty_seconds_in_pieces`] saw.
++#[derive(Debug)]
++struct Pieces {
++    /// The re-runs started until all pieces were in, and by the end.
++    started: (u64, u64),
++    /// The advances in which one stayed behind, and how often that was interrupted.
++    behind: (u64, u64),
++    /// For each late push of the fourth player's: the advances until the re-run that takes it was swapped in.
++    corrected: Vec<u64>,
++}
++
++/// The fourth player's late pushes in [`forty_seconds_in_pieces`].
++#[derive(Clone, Copy, Debug, PartialEq)]
++enum Fourth {
++    OnTime,
++    /// About one a second, a second late.
++    EverySecond,
++    /// One, ten seconds late, just before the first piece: its re-run is under way when that comes.
++    Before,
++}
++
++/// Three players' pushes of 40 s come in within four, a piece of 3 s every quarter of a second, oldest first, as after a
++/// dropout. The fourth's come on time but for what `fourth` says. `named`: the source says through where everybody's are
++/// here.
++fn forty_seconds_in_pieces(named: bool, fourth: Fourth) -> Pieces {
++    const GONE: u64 = 600;
++    const BACK: u64 = 3_000;
++    let (live, mut s, _) = small_pit(4_800, 600, 10_000, Some(0), None);
++    let mut live = live.with_reruns().with_swaps(15);
++    let on_time = keys().key(3);
++    let mut missing: Vec<SignedEntry> = Vec::new();
++    // By the frame they come at, between two pieces.
++    let mut late: BTreeMap<u64, SignedEntry> = BTreeMap::new();
++    for (f, es) in s.entries.range_mut(Frame(GONE)..) {
++        missing.extend(es.extract_if(.., |e| e.entry.author != on_time));
++        match fourth {
++            Fourth::EverySecond if f.0 >= BACK && f.0.is_multiple_of(72) => {
++                late.extend(es.pop().map(|e| (f.0 + 63, e)));
++            }
++            Fourth::Before if f.0 == BACK - 600 => late.extend(es.pop().map(|e| (BACK, e))),
++            _ => {}
++        }
++    }
++    let through = |three: Frame, on_time_to: u64| {
++        let mut all: Vec<_> = (0..3).map(|i| (keys().key(i), three)).collect();
++        all.push((on_time, Frame(on_time_to)));
++        if named { all } else { Vec::new() }
++    };
++    // Known to be missing before the first piece comes.
++    s.through = through(Frame(GONE - 1), BACK);
++    drive(&mut live, &mut s, BACK, Some(0), None);
++    live.set_on_loop_cap(16);
++    let (mut advances, mut all_in) = (0, None);
++    // The advance each of the fourth's came at, and the swap that brings it in.
++    let mut waiting: Vec<(u64, u64)> = Vec::new();
++    let mut corrected = Vec::new();
++    for present in BACK..BACK + 600 {
++        let pieces = (present - BACK + 13) / 15;
++        let here = Frame(present.min(GONE - 1 + 180 * pieces));
++        let after = missing.split_off(missing.partition_point(|e| e.entry.stamp <= here));
++        std::mem::replace(&mut missing, after).into_iter().for_each(|e| s.add(e));
++        if let Some(e) = late.remove(&present) {
++            // The running re-run takes it unless it has read that frame already.
++            let passed = live.rerun_reads().is_some_and(|(fed, _)| e.entry.stamp < fed);
++            waiting.push((advances, live.reruns().swaps + 1 + u64::from(passed)));
++            s.add(e);
++        }
++        // Nobody's are said to be here past one that is still to come.
++        let to_come = late.values().map(|e| e.entry.stamp.0 - 1).min().unwrap_or(present);
++        s.horizon = Some(here.min(Frame(to_come)));
++        s.through = through(here, present.min(to_come));
++        for _ in 0..16 {
++            live.advance(Frame(present), &mut s);
++            advances += 1;
++            let swaps = live.reruns().swaps;
++            corrected.extend(waiting.extract_if(.., |(_, swap)| *swap <= swaps).map(|(from, _)| advances - from));
++        }
++        if here.0 == present && all_in.is_none() {
++            all_in = Some(live.reruns().started);
++        }
++    }
++    let counts = live.reruns();
++    let out = Pieces {
++        started: (all_in.expect("all pieces came"), counts.started),
++        behind: (counts.behind, counts.behind_left),
++        corrected,
++    };
++    println!("named {named}, {fourth:?}: {out:?}; {counts:?}");
++    assert!(live.rerun_idle() && waiting.is_empty(), "nothing runs any more: {counts:?}");
++    assert_eq!((live.faults(), counts.no_base), (0, 0), "{counts:?}");
++    let (mut oracle, mut all, _) = small_pit(4_800, 600, 10_000, None, None);
++    let end = Frame((BACK + 600) / K * K + K);
++    missing.into_iter().chain(late.into_values()).filter(|e| e.entry.stamp < end).for_each(|e| s.add(e));
++    for _ in 0..1_000 {
++        live.advance(end, &mut s);
++        if live.rerun_idle() {
++            break;
++        }
++    }
++    oracle.advance(end, &mut all);
++    assert_eq!(live.vector(), oracle.vector());
++    assert_eq!(live.grid_root(end), oracle.grid_root(end), "the oracle's line at {end:?}");
++    out
++}
++
++/// Seen in a session: a player who came back after two minutes got the others' actions in nine pieces, and each started a
++/// re-run nearly two minutes long. Now the re-run after the first piece's stays behind them and takes all the rest. Red
++/// without the wait, which a source that can't tell shows beside it.
++#[test]
++fn pieces_of_a_long_dropout_take_one_re_run() {
++    let each = forty_seconds_in_pieces(false, Fourth::OnTime);
++    assert!(each.started.1 >= 5, "a re-run after another before: {each:?}");
++    let one = forty_seconds_in_pieces(true, Fourth::OnTime);
++    assert!(one.started.1 <= 2 && one.behind.0 > 0, "{one:?}");
++}
++
++/// Somebody else is a second late once a second while the pieces come in, as some of everybody's actions always are. The
++/// wait still saves re-runs, and theirs are corrected no later than without it. Red when their first late action ends the
++/// wait for good, and red when it doesn't interrupt it.
++#[test]
++fn somebody_else_s_late_actions_only_interrupt_the_wait_for_the_pieces() {
++    let [without, with] = [false, true].map(|named| forty_seconds_in_pieces(named, Fourth::EverySecond));
++    assert!(with.behind.1 >= 2, "interrupted more than once: {with:?}");
++    assert!(3 * with.started.0 <= 2 * without.started.0, "fewer re-runs: {with:?}, before {without:?}");
++    let longest = |p: &Pieces| p.corrected.iter().copied().max().expect("corrected");
++    assert!(longest(&with) <= longest(&without) + 16, "corrected as soon: {with:?}, before {without:?}");
++}
++
++/// A re-run for somebody else's late action is under way when the first piece comes. It isn't held for the pieces, which
++/// land behind it anyway, so theirs is corrected as soon as without the wait. Red when only an action that interrupts a
++/// wait lets its re-run go on.
++#[test]
++fn a_re_run_under_way_is_not_held_for_the_pieces() {
++    let [without, with] = [false, true].map(|named| forty_seconds_in_pieces(named, Fourth::Before));
++    assert_eq!(with.corrected, without.corrected, "{with:?}, before {without:?}");
++    assert!(with.started.1 <= 3, "the pieces still take one or two: {with:?}");
++}
++
+ /// The freeze fix's B1 under L4 (@engine-architect's merge review): a follow-up queued while a masked chase runs, with
+ /// swaps on. The lanes' late push at 100 starts a masked job from K; while its copy is past 104 and still below P0,
+ /// member 3's push at 104 on a resting ball lands below the copy and waits as the follow-up. A masked copy is parked
+diff --git a/crates/pe-seams/src/replica.rs b/crates/pe-seams/src/replica.rs
+index 74f71cfd0b41a27bd6694fa2558b104790457bba..d0141d79aaf8bbfae504d8b969d4b827d2d19d57 100644
+--- a/crates/pe-seams/src/replica.rs
++++ b/crates/pe-seams/src/replica.rs
+@@ -303,6 +303,14 @@ pub trait EntrySource {
+     fn horizon_holder(&self) -> Option<(MemberKey, Frame)> {
+         None
+     }
++
++    /// Every present member with its own `H_a` ([`EntrySource::horizon`]): through where that member's entries are here
++    /// without a gap. A re-run asks for it once h lies far back, to wait for somebody whose missed entries are still
++    /// coming in. A source that wraps another forwards it. The default names nobody, so no re-run waits.
++    fn horizons(&self) -> Vec<(MemberKey, Frame)> {
++        Vec::new()
++    }
++
+     /// (M2 F6, piece E.) D_on, the depth of the on-loop rollback window in frames: how late other members' entries
+     /// arrive here (pe-agree's lateness lag: the 95th percentile of arrival against stamp, or the largest lately, plus
+     /// a margin, clamped to 0.05-1 s). The replica's floor trails the present by `min(D_on, D_cap)`, D_cap being
+diff --git a/docs/spec/replica.md b/docs/spec/replica.md
+index 75a6c669bace5d04ce4a4bd850347aa40ee9522f..effe6b3a40051b2a193e216e80a0b2d99e00f656 100644
+--- a/docs/spec/replica.md
++++ b/docs/spec/replica.md
+@@ -967,8 +967,19 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
+ - **Never rewound, one follow-up** (v0.1.3 part (1), P6; the user's direction) [V `replica.rs`].
+   - **No rewind:** a change below a running job's frame never restarts or replaces it. The lowest such change waits,
+     and when the job ends (swapped in, stale, or parked with swaps off) one follow-up job starts from it, covering every
+-    change that came meanwhile. A job never waits behind the horizon either: the hold is gone, since a member that stays
+-    late would hold the swap off for good.
++    change that came meanwhile. A job never waits behind the horizon as such: a member that stays late would hold the
++    swap off for good.
++  - **It stays behind somebody whose missed actions are coming in** [V `behind.rs`]. After a dropout they come in pieces,
++    oldest first, and each piece started a re-run of its own, nearly as long as the dropout. So the job is fed only up to
++    where that player's actions are here without a gap (`EntrySource::horizons`): each piece lands ahead of it, and one
++    re-run takes them all. The bounds, since everybody's corrections wait with it:
++    - only for more than 10 s of a player's actions missing, with pieces really coming in;
++    - only while that closes by at least half a second in a second, measured over 2 s, so at most twice the gap's length;
++    - for the same player again only once nothing of theirs was missing (by more than 1 s) for a minute;
++    - somebody else's late action that needs a re-run interrupts it: the re-run that takes the action goes on to the
++      present, so theirs is corrected as soon as without the wait, and the next re-run waits again. One that comes in the
++      same tick as a piece and lies above it is taken for part of it. A re-run that is past the missing actions already
++      doesn't wait either.
+   - **Votes passed on:** each new job's start clears the wanted cuts and their vectors, so cuts the first job couldn't
+     match are wanted from the follow-up.
+   - **One physics world stands by for the next copy** (`replica/spare.rs`): the last copy's, or after a swap the live one

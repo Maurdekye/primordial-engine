@@ -1,0 +1,324 @@
+diff --git a/crates/pe-agree/src/node.rs b/crates/pe-agree/src/node.rs
+index 118104779f4cf56ac731844c9e47214f4f6845db..2183583819438f6648853e040dc74f4ec5a174fb 100644
+--- a/crates/pe-agree/src/node.rs
++++ b/crates/pe-agree/src/node.rs
+@@ -702,6 +702,11 @@ pub struct Node {
+     own_times: std::collections::VecDeque<(i64, u64)>,
+     /// Per chain: the range refetch asked (from seq, when, how many times).
+     range_asked: BTreeMap<ChainKey, (u64, i64, u32)>,
++    /// Who sent something that was missed since the last look at the gaps: its link has room again ([`ROOM_AGAIN_NS`]).
++    missed_came: BTreeSet<MemberKey>,
++    /// Per chain: when its gap was last asked for because of that. Apart from `range_asked`, whose waits, turns and tries go
++    /// on as ever.
++    room_asked: BTreeMap<ChainKey, i64>,
+     /// Per requester: the entries this member will still serve it by range refetch, in thousandths, and when
+     /// (@design-reviewer's Medium 2 and later Low 1; row 5's ruling, coordinator): 2 x the sum of the
+     /// present members' rate budgets, with one author's burst, so a member re-fetching history catches up. What one of
+@@ -1199,6 +1204,12 @@ const RANGE_GIVE_UP: u32 = 5;
+ /// This long after a claim was given up it counts again, if its voter still makes it, and is asked for anew. A lying voter
+ /// costs a round of [`RANGE_GIVE_UP`] asks every 25 s or so.
+ const CLAIM_AGAIN_NS: i64 = 10_000_000_000;
++/// A silent author's gap is asked for again as soon as a piece of anything missed comes in from somebody who holds it, of
++/// that one alone, this long after the last such ask at the earliest. It may have turned the ask down for want of room
++/// ([`ANSWERS_OWED_MOST`]): there is room now, until the next ask for the other gap.
++const ROOM_AGAIN_NS: i64 = 200_000_000;
++/// A claim isn't given up within this long of such an ask for it: its voter is busy with other answers, and there.
++const ROOM_KEEPS_NS: i64 = 5_000_000_000;
+ /// A gap is asked for by range only once it has lasted this long (a reorder in flight closes sooner).
+ const GAP_WAIT_NS: i64 = 150_000_000;
+ /// How long a hinted fetch stays asked for before it is dropped.
+@@ -1945,6 +1956,8 @@ impl Node {
+             gap_since: BTreeMap::new(),
+             own_times: std::collections::VecDeque::new(),
+             range_asked: BTreeMap::new(),
++            missed_came: BTreeSet::new(),
++            room_asked: BTreeMap::new(),
+             serve_budget: BTreeMap::new(),
+             serve_total: BTreeMap::new(),
+             acked: BTreeMap::new(),
+@@ -3212,6 +3225,7 @@ impl Node {
+         let mut asks: Vec<(ChainKey, u64, u32, u32, bool)> = Vec::new();
+         let mut give_up: Vec<ChainKey> = Vec::new();
+         let mut new_gaps: Vec<(ChainKey, u64)> = Vec::new();
++        let mut room_asks: Vec<(ChainKey, u64, u32, MemberKey)> = Vec::new();
+         let announced = self
+             .announced
+             .iter()
+@@ -3271,13 +3285,17 @@ impl Node {
+                 continue;
+             }
+             let count = (end - next).min(MAX_FETCH as u64).min(room.max(1)) as u32;
++            if let Some(to) = self.has_room(key, next) {
++                room_asks.push((*key, next, count, to));
++                continue;
++            }
+             let tries = match self.range_asked.get(key) {
+                 Some(&(f, at, t)) if f == next => {
+                     if now.saturating_sub(at) < self.cfg.fetch_retry_ns << t.min(4) {
+                         continue;
+                     }
+                     // Only a vote claims the gap (no checked entry beyond it), and nobody answered: forget the claim.
+-                    if t + 1 >= RANGE_GIVE_UP && vote_only {
++                    if t + 1 >= RANGE_GIVE_UP && vote_only && !self.room_asked.contains_key(key) {
+                         give_up.push(*key);
+                         continue;
+                     }
+@@ -3298,6 +3316,19 @@ impl Node {
+             };
+             asks.push((*key, next, count, tries, vote_only));
+         }
++        self.missed_came.clear();
++        for (key, from_seq, count, to) in room_asks {
++            self.room_asked.insert(key, now);
++            // The first ask for this gap: the ordinary ones go on from it.
++            if self.range_asked.get(&key).is_none_or(|a| a.0 != from_seq) {
++                self.gap_since.remove(&key);
++                self.range_asked.insert(key, (from_seq, now, 0));
++            }
++            for (from_seq, count) in self.gap_ranges(&key, from_seq, count) {
++                let w = Wire::FetchRange { author: key.author, chain: key.chain, from_seq, count };
++                self.out.push(Outgoing { to, lane: Lane::Protocol, bytes: Bytes::from(codec::encode(&w)) });
++            }
++        }
+         for key in give_up {
+             if let Some((seq, voter)) = self.vote_high.remove(&key) {
+                 let (s, at) = self.vote_ignored.entry((key, voter)).or_default();
+@@ -3315,12 +3346,7 @@ impl Node {
+             }
+             self.gap_since.remove(&key);
+             self.range_asked.insert(key, (next, now, tries));
+-            // The lowest hole, then every other hole above it in the same round (v0.1.3 P2-3): under loss a chain's
+-            // holes are many and small, and asking only the lowest filled one per round trip, slower than an author
+-            // makes entries [V: 35-60 entries/s against 250/s after a dark window at 20 % loss].
+-            let mut ranges = vec![(next, count)];
+-            let budget = (MAX_FETCH as u64).saturating_sub(u64::from(count));
+-            ranges.extend(self.holes_above(&key, next + u64::from(count), budget));
++            let ranges = self.gap_ranges(&key, next, count);
+             // (A'), scale fix 5.1: the author alone first, unless its link to this member is silent or lossy; then
+             // the author and the best-linked peers whose votes hold the gap, a few more on each retry. Never everyone:
+             // a congested downlink would get n - 1 answers.
+@@ -3339,6 +3365,7 @@ impl Node {
+         for k in done {
+             self.range_asked.remove(&k);
+         }
++        self.room_asked.retain(|_, at| now.saturating_sub(*at) < ROOM_KEEPS_NS);
+         let closed: Vec<ChainKey> =
+             self.gap_since.iter().filter(|(k, (f, _))| self.linked_seq(k) + 1 != *f).map(|(k, _)| *k).collect();
+         for k in closed {
+@@ -3352,6 +3379,29 @@ impl Node {
+         }
+     }
+ 
++    /// Who can be asked for `key`'s gap at `next` right now: somebody who says it holds it and has just sent something else that
++    /// was missed. Only for a chain whose author is silent here, one's own from an earlier game among them, and not if it was
++    /// asked for so just now.
++    fn has_room(&self, key: &ChainKey, next: u64) -> Option<MemberKey> {
++        if self.missed_came.is_empty()
++            || self.room_asked.get(key).is_some_and(|at| self.now.0.saturating_sub(*at) < ROOM_AGAIN_NS)
++            || key.author != self.me && self.silent_ns(&key.author) <= RELAY_QUIET_NS
++        {
++            return None;
++        }
++        let holds = |m: &&MemberKey| self.receipts.get(m).and_then(|r| r.get(key)).is_some_and(|seq| *seq >= next);
++        self.missed_came.iter().find(holds).copied().filter(|m| self.unchecked_room(m))
++    }
++
++    /// What a round asks for of `key`'s chain, whose lowest hole is `count` from seq `next`: that hole, then every other hole
++    /// above it (v0.1.3 P2-3): under loss a chain's holes are many and small, and asking only the lowest filled one per round
++    /// trip, slower than an author makes entries [V: 35-60 entries/s against 250/s after a dark window at 20 % loss].
++    fn gap_ranges(&self, key: &ChainKey, next: u64, count: u32) -> Vec<(u64, u32)> {
++        let budget = (MAX_FETCH as u64).saturating_sub(u64::from(count));
++        let above = self.holes_above(key, next + u64::from(count), budget);
++        std::iter::once((next, count)).chain(above).collect()
++    }
++
+     /// The holes of `key`'s chain from seq `from` up to its highest known seq (`range_high`): each run of seqs neither
+     /// held, nor waiting in the author's queue or this member's ingest queue, as (first seq, count), lowest first, at
+     /// most [`MAX_HOLES`] of them and `budget` entries in all.
+@@ -7041,6 +7091,9 @@ impl Agreement for Node {
+             }
+             Wire::Entries(es) => {
+                 self.equivocation_below_floor(&es, from, at);
++                if es.first().is_some_and(|e| self.missed(e)) {
++                    self.missed_came.insert(from);
++                }
+                 let intake = std::time::Instant::now();
+                 let first_err = self.ingest(from, es, at);
+                 self.receive_times.entries += nanos_since(intake);
+diff --git a/crates/pe-agree/src/node_tests/chains.rs b/crates/pe-agree/src/node_tests/chains.rs
+index 0e0677f19d52fdeb5670342dd5540752ec8cad77..08d575f6ba2f039cf20b05dfd39ba8eb9805c7aa 100644
+--- a/crates/pe-agree/src/node_tests/chains.rs
++++ b/crates/pe-agree/src/node_tests/chains.rs
+@@ -257,3 +257,62 @@ fn the_end_of_a_leaver_s_chain_is_asked_for_again_though_it_was_given_up_once()
+     assert!(s.final_frame(1).0 + 120 > present.0, "h stands at {:?} of {present:?}", s.final_frame(1));
+     nobody_is_blamed(&s);
+ }
++
++/// A player back after 40 s, during which another left: the third has six seconds of the leaver's work and its `Leave`, and all
++/// that it did itself. Both are asked of it at once, on a line that carries 100 KB a second, and it answers while there is
++/// room. The leaver is gone before half of the third's own work is here. Red when each ask turned down makes the next one for
++/// the leaver's chain wait twice as long: the asks for the other chain, made as each piece comes in, take the room, and the
++/// leave is learned after all the rest, 54 s after the return instead of 5 s. At 150 KB a second there is room for both.
++#[test]
++fn a_leave_is_learned_long_before_the_rest_is_here() {
++    let mut s = Sim::new(3, 9407);
++    s.per_frame = vec![Some((2, 0)); 3];
++    s.partition = Some((1, 2_000, 42_000));
++    s.run(8_000);
++    let (old, gone) = (chain_of(&s, 2), s.keys.key(2));
++    super::leave(&mut s, 2);
++    run_on(&mut s, 500);
++    s.down_from[2] = s.now / MS;
++    s.run(42_000);
++    s.downlink = Some((1, 100_000));
++    let (one, own, made) = (s.keys.key(1), chain_of(&s, 0), s.nodes[0].own_head().expect("its chain").1);
++    let had = s.nodes[1].linked_seq(&own);
++    let end = s.nodes[0].linked_seq(&old);
++    let lacked = end - s.nodes[1].linked_seq(&old);
++    let (mut held, mut half, mut all, mut left) = (0, None, None, None);
++    let (mut seen, mut sent) = (s.seq, 0);
++    for n in 0..3_000 {
++        // As the driver tells it each tick: the answers on their way.
++        let on_its_way = |(_, m): (_, &(usize, usize, Lane, Bytes))| {
++            ((m.0, m.1, m.2) == (0, 1, Lane::Action) && m.3.len() > 2_000).then_some(m.3.len() as u64)
++        };
++        let owed = s.net.iter().filter_map(on_its_way).sum();
++        for (_, m) in s.net.iter().filter(|((_, seq), m)| *seq > seen && (m.0, m.1) == (0, 1)) {
++            if let Ok(crate::codec::Wire::Entries(es)) = crate::codec::decode(&m.3) {
++                sent += es.iter().filter(|e| ChainKey::of(e) == old).count();
++            }
++        }
++        seen = s.seq;
++        let seam: &mut dyn Agreement = &mut s.nodes[0];
++        seam.answers_owed([(one, owed)].into());
++        run_on(&mut s, 20);
++        let ms = 20 * (n + 1);
++        let here = s.nodes[1].linked_seq(&own);
++        half = half.or((here >= (had + made) / 2).then_some(ms));
++        all = all.or((here >= made).then_some(ms));
++        left = left.or((!Agreement::present(&s.nodes[1]).contains(&gone)).then_some(ms));
++        held = Agreement::stats(&s.nodes[0]).answers_held;
++        if all.is_some() && left.is_some() {
++            break;
++        }
++    }
++    eprintln!(
++        "ms after the return: half of the third's own work {half:?}, all {all:?}, the leaver gone {left:?}; {held} asks turned down"
++    );
++    eprintln!("{sent} of the leaver's sent for {lacked}");
++    assert!(held > 0, "the line never was full: the row doesn't bite");
++    let (Some(half), Some(left)) = (half, left) else { panic!("half {half:?}, the leaver gone {left:?}") };
++    assert_eq!(s.nodes[1].linked_seq(&old), end, "all of the leaver's chain is here");
++    assert!(left < half, "the leaver is gone {left} ms after the return, half of the rest is here after {half}");
++    nobody_is_blamed(&s);
++}
+diff --git a/crates/pe-agree/src/node_tests/hostile.rs b/crates/pe-agree/src/node_tests/hostile.rs
+index e174edc6488dddcfa40323a19557bbea95f49f7a..aab3c9eb974f7e09cdf6ce80b1ab20a696a380ff 100644
+--- a/crates/pe-agree/src/node_tests/hostile.rs
++++ b/crates/pe-agree/src/node_tests/hostile.rs
+@@ -1815,6 +1815,85 @@ fn a_lying_receipt_made_again_and_again_costs_five_asks_a_round() {
+     assert_eq!(rounds, vec![5, 5, 5], "five asks a round: {at:?}");
+ }
+ 
++/// What member 0 of seven asks for of member 1's chain, which `claim` say they hold and never send, as (ms, of whom). Member 1
++/// was never heard. Member 6 is back from an absence and sends what was missed ten times a second: the next ten entries,
++/// or with `again` the same old one each time. For `secs`; then member 0 and the chain.
++fn asked_while_missed_pieces_come(
++    claim: &[usize],
++    again: bool,
++    secs: i64,
++) -> (Vec<(i64, MemberKey)>, Node, pe_log::ChainKey) {
++    use crate::codec::{Wire, decode, encode};
++    let keys = TestKeys::new(9408, 7);
++    let line = LineId::origin();
++    let genesis = Cut { at: CutRef { line, height: 0, frame: Frame(0) }, heads: Vec::new() };
++    let cfg = NodeConfig::new(line, keys.sorted_keys(), genesis);
++    let mut node = Node::new(cfg, Box::new(keys.signer(0)), Box::new(keys.clone()), HostTime(0));
++    let clock = Clock(60);
++    let chain = EntryBuilder::new(&keys, 1).chain();
++    let head = pe_seams::ChainHead { chain, author: keys.key(1), seq: 50, entry: EntryRef(Hash([5; 32])) };
++    let mut six = EntryBuilder::new(&keys, 6);
++    let mut piece = |n: u64| -> Bytes {
++        let es = (0..n).map(|_| six.next(Class::Input, Frame(60), Bytes::from_static(b"missed"))).collect();
++        Bytes::from(encode(&Wire::Entries(es)))
++    };
++    let mut asked = Vec::new();
++    let first = piece(1);
++    node.receive(keys.key(6), Lane::Action, &first, HostTime(1_000 * MS)).expect("taken");
++    for ms in (1_000..3_000 + secs * 1_000).step_by(20) {
++        let at = HostTime(ms * MS);
++        // Silent until 3 s: from there on its earlier entries are what was missed.
++        if ms >= 3_000 && ms % 100 == 0 {
++            let old = if again { first.clone() } else { piece(10) };
++            node.receive(keys.key(6), Lane::Action, &old, at).expect("taken");
++            for k in claim {
++                let w = Wire::Progress { stepped: Frame(60), heads: vec![head], lateness: Vec::new() };
++                node.receive(keys.key(*k), Lane::Protocol, &Bytes::from(encode(&w)), at).expect("taken");
++            }
++        }
++        for o in Agreement::tick(&mut node, at, &clock) {
++            if matches!(decode(&o.bytes), Ok(Wire::FetchRange { chain: c, .. }) if c == chain) {
++                asked.push((ms - 3_000, o.to));
++            }
++        }
++    }
++    (asked, node, pe_log::ChainKey { author: keys.key(1), chain })
++}
++
++/// (@design-reviewer) While what was missed comes in without a pause, an ask nobody answers still goes to the next holders in
++/// turn: three of them after half a second and the last a second later, as without the pieces, though the one whose pieces come
++/// in is asked at each of them. Red when that starts the ordinary ask's wait again: then they are never asked.
++#[test]
++fn the_next_holder_is_asked_while_missed_pieces_come_in() {
++    let (asked, ..) = asked_while_missed_pieces_come(&[2, 3, 4, 5, 6], false, 2);
++    let keys = TestKeys::new(9408, 7);
++    let first = |i: usize| asked.iter().find(|(_, to)| *to == keys.key(i)).map(|(ms, _)| *ms);
++    let firsts = [2, 3, 4, 5].map(first);
++    eprintln!("holders first asked at {firsts:?} ms");
++    assert!(firsts.iter().all(|ms| ms.is_some_and(|ms| ms <= 1_600)), "{firsts:?} of {asked:?}");
++}
++
++/// (@design-reviewer, @engine-architect) A member that claims what it doesn't hold, and sends one old entry again and again,
++/// draws an ask for each on itself. The others get one round every 8 s at most, and once it stops the claim is given up. Red
++/// when such an ask goes to every holder, and when a claim is kept for good.
++#[test]
++fn a_lying_claim_with_old_pieces_draws_asks_on_the_liar_alone() {
++    let (asked, mut node, key) = asked_while_missed_pieces_come(&[6], true, 40);
++    let liar = TestKeys::new(9408, 7).key(6);
++    let (own, others): (Vec<_>, Vec<_>) = asked.iter().copied().partition(|(_, to)| *to == liar);
++    // The rounds: of the author and up to three others each.
++    let rounds: std::collections::BTreeSet<i64> = others.iter().map(|(ms, _)| *ms).collect();
++    eprintln!("{} asks of the liar, {} of others, at {rounds:?} ms", own.len(), others.len());
++    assert!(own.len() > 100 && own.len() <= 220, "one for each old piece: {}", own.len());
++    let late: Vec<i64> = rounds.iter().copied().filter(|ms| *ms > 8_000).collect();
++    assert!(!late.is_empty() && late.windows(2).all(|w| w[1] - w[0] >= 8_000), "one round every 8 s: {rounds:?}");
++    // It falls silent.
++    for ms in (43_000..60_000).step_by(20) {
++        let _ = Agreement::tick(&mut node, HostTime(ms * MS), &Clock(60));
++    }
++    assert_eq!((node.vote_claim(&key), node.vote_claims().1), (None, 1), "given up");
++}
++
+ /// (M2 F6, the twin-flood split; @engine-architect's check) Every entry that becomes served reports its stamp as a
+ /// change, on every path that links it: arrival, admission from the deferred queue (over its author's allowance), and
+ /// a relink when a hole fills. Otherwise a replica already past that frame never learns of it. n = 3 (seed 706):
+diff --git a/docs/spec/agreement.md b/docs/spec/agreement.md
+index af408f4e5d58d526f13908ec0002852881c6c8ed..d0946bdea5a1c449705bea80ba3c5a543dfbcbb6 100644
+--- a/docs/spec/agreement.md
++++ b/docs/spec/agreement.md
+@@ -492,6 +492,15 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
+         author are tracked from votes alone, given-up ones included, so fabricated chain ids can't grow the maps
+         (@design-reviewer's Low 1). Measured [V]: a claim of seq 2^60 on an honest chain is asked for 13 times
+         (one ask, then four retries to three peers) in each round, so at most every 25 s or so.
++      - **A silent author's gap goes first** (`ROOM_AGAIN_NS`). Only others can fill it, and each may have turned the ask
++        down for want of room, busy with what it signed itself. So when a piece of anything missed comes in, the member asks
++        its sender for that gap at once, if it says it holds it, every 0.2 s at most: there is room then, until the next ask
++        for the other gap. Without it a player back from a long absence learned only at the very end that another had left
++        meanwhile. These asks come on top: the ordinary ones keep their waits and go to the next holders in turn. A
++        claim isn't given up within 5 s of such an ask (`ROOM_KEEPS_NS`), so it doesn't rest in the middle of catching up.
++        A member that claims what it doesn't hold draws these asks only on itself, and keeps the ordinary ones going at
++        their longest wait, one round every 8 s. "Silent" is any author
++        not heard from for 0.12 s, and a member's own chain from an earlier game counts too.
+     - **Filling a hole is exempt from the pending cap**, though not from the tokens: an entry that extends the linked
+       head while entries beyond it are held. Otherwise a cap full of entries behind a hole could never drain. A hole
+       fills once, so an author's held entries stay within about twice the cap.
