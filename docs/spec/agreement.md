@@ -178,7 +178,8 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     one call, whatever the tick's budget; below what memory served, what counts as changed is what links now and never did
     before; and what the base covers leaves memory as the trim would let it go. A membership entry stamped below the base
     that the base's world lacks is reported as a change of who is a member, though it was known before. (Rows in
-    `node_tests/base_ahead.rs`.)
+    `node_tests/base_ahead.rs`.) The same call serves a machine's own world that goes on without what nobody can give any
+    more (divergence.md 4.5): its heads name the last linked action below the frame on each chain, so it goes in place.
   - **Readers below the floor.** A range ask (`FetchRange`) is answered as before, from disk, by a range job: the
     spill's frames read upward from the checkpoint's stamp, skipping to the lowest stamp the first missing seq can
     carry, merged with what memory held when the ask came (so an entry pruned meanwhile is still answered), one entry

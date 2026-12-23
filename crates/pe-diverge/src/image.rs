@@ -435,6 +435,10 @@ impl Diverge {
         let cooling = self.images.answered.get(&asker).map(|t| t.plus(t_peer).0.saturating_sub(now.0));
         let why = if !self.members.contains(&asker) {
             Some(ImageRefusal::NotPresent)
+        } else if self.joining.contains(&asker) && self.taking_at_or_below(at.frame) {
+            // Whoever is only joining replaces no world of its own, so waiting harms neither side. Refused, it had to join
+            // again, though a take that nobody answers is over within seconds and my world is given then.
+            Some(self.after_check())
         } else if self.line.is_some_and(|l| l != at.line)
             || at_least.is_some_and(|l| l > at.frame)
             || self.taking_at_or_below(at.frame)

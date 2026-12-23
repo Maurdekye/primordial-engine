@@ -806,6 +806,30 @@ fn a_member_taking_a_world_refuses_an_ask_for_its_own() {
     assert!(refused, "the world being replaced isn't served");
 }
 
+/// A player who is only joining has no world to swap: asking a member that takes one itself, they are told not yet, longer
+/// than the joiner waits with another member left to ask, and their next ask after the take surfaces. Red before: refused
+/// `NotHeld`, which ends a join with nobody else to ask.
+#[test]
+fn a_member_taking_a_world_tells_a_joining_player_not_yet() {
+    let (a, b, c) = (key(0), key(1), key(2));
+    let mut m = Me::new(a, &[a, b, c], Rep::keeping());
+    let pairs = [desynced(a, b)];
+    m.tick(&pairs);
+    m.tick(&pairs);
+    m.rep.recheck_ends(false);
+    m.tick(&pairs);
+    m.d.self_test_done(true, m.now());
+    assert!(m.d.taking());
+    m.d.set_joining([c].into());
+    let (surfaced, refused) = m.asked(c, 300, 240);
+    assert!(!surfaced, "my world is being replaced");
+    let [pe_diverge::ImageRefusal::NotYet { retry_after_us }] = refused[..] else { panic!("{refused:?}") };
+    assert!(retry_after_us > 5_000_000, "{retry_after_us}");
+    assert_eq!(m.asked(b, 300, 240), (false, vec![pe_diverge::ImageRefusal::NotHeld]), "b would swap worlds with me");
+    m.d.world_taken(false, m.now());
+    assert!(!m.d.taking() && m.asked(c, 300, 240).0, "nobody gave one: the driver answers for mine");
+}
+
 /// Both press at once (one against one): my take is under way when the other's ask for my world comes, so it's refused,
 /// and that member is reported apart (`refused_while_taking`), never among `takers()`, which stays an observed fact.
 /// Both takes fail; a retry can be pressed, and it clears the record (@coordinator-opus's ruling, @gnosarium-ux's

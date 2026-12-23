@@ -1,0 +1,208 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "bcb4a078cc3f34439532feedcf0aa323c041d1f9",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--test",
+    "restore",
+    "--locked",
+    "--",
+    "a_world_started_over_is_served_and_steps_as_if_it_had_never_heard_of_what_it_lacks",
+    "--exact"
+   ],
+   "fails": [
+    "a_world_started_over_is_served_and_steps_as_if_it_had_never_heard_of_what_it_lacks"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "252bf8d2784238171d34e23a399c59ea5a9a6548",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--test",
+    "restore",
+    "--locked",
+    "--",
+    "a_world_started_over_is_served_and_steps_as_if_it_had_never_heard_of_what_it_lacks",
+    "--exact"
+   ],
+   "fails": [
+    "a_world_started_over_is_served_and_steps_as_if_it_had_never_heard_of_what_it_lacks"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "e5295b82af4c5f96068d1aae5d8ec0e51acf313a",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::a_player_cut_off_for_a_moment_lets_go_of_nothing",
+    "--exact",
+    "--include-ignored",
+    "--test-threads=1"
+   ],
+   "fails": [
+    "sim::tests::a_player_cut_off_for_a_moment_lets_go_of_nothing"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "2b093a93da5c10fae017ba94b60cad9016a1fde1",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::a_hole_somebody_here_can_fill_is_not_let_go_of",
+    "--exact",
+    "--include-ignored",
+    "--test-threads=1"
+   ],
+   "fails": [
+    "sim::tests::a_hole_somebody_here_can_fill_is_not_let_go_of"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "efc71ced91c94fbc91c31a5431f2c50a6cf12a57",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::whoever_is_left_with_a_hole_lets_somebody_new_in",
+    "--exact",
+    "--include-ignored",
+    "--test-threads=1"
+   ],
+   "fails": [
+    "sim::tests::whoever_is_left_with_a_hole_lets_somebody_new_in"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 6",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "7764e9611010651ebeaa06e8d8309125b0e8bdd1",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::whoever_is_left_with_a_hole_lets_the_returned_player_in",
+    "--exact",
+    "--include-ignored",
+    "--test-threads=1"
+   ],
+   "fails": [
+    "sim::tests::whoever_is_left_with_a_hole_lets_the_returned_player_in"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "red 7",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "4449d834986a5af7fcc336f35e78b3d66111405c",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::whoever_still_plays_and_asks_for_a_world_with_a_hole_keeps_it_from_letting_go",
+    "--exact",
+    "--include-ignored",
+    "--test-threads=1"
+   ],
+   "fails": [
+    "sim::tests::whoever_still_plays_and_asks_for_a_world_with_a_hole_keeps_it_from_letting_go"
+   ],
+   "patch": "t7.patch"
+  },
+  {
+   "name": "red 8",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "9ae31396eeb8eab06e7753ed58c1bd2e0d08256f",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::whoever_is_left_with_a_hole_lets_a_player_who_left_in_again",
+    "--exact",
+    "--include-ignored",
+    "--test-threads=1"
+   ],
+   "fails": [
+    "sim::tests::whoever_is_left_with_a_hole_lets_a_player_who_left_in_again"
+   ],
+   "patch": "t8.patch"
+  },
+  {
+   "name": "red 9",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "85517d1729f8704f0465e6397ab32795892610c1",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--release",
+    "--test",
+    "desync",
+    "--locked",
+    "--",
+    "a_member_taking_a_world_tells_a_joining_player_not_yet",
+    "--exact"
+   ],
+   "fails": [
+    "a_member_taking_a_world_tells_a_joining_player_not_yet"
+   ],
+   "patch": "t9.patch"
+  }
+ ]
+}

@@ -1,0 +1,252 @@
+diff --git a/crates/pe-app/src/responding.rs b/crates/pe-app/src/responding.rs
+index 18e946591e107e368095da4271555eec76ff8b41..fdb7096936ce71f7fb8d3f0530f8cf7df979702a 100644
+--- a/crates/pe-app/src/responding.rs
++++ b/crates/pe-app/src/responding.rs
+@@ -112,16 +112,14 @@ impl Responding {
+ /// responding", for at most [`JOINING_SHOWN_FOR`]: past it a joiner nobody kicked is judged like any member again.
+ #[derive(Clone, Debug, Default)]
+ pub struct Joining {
+-    /// Each joiner, when its `Joined` was first seen here, and the frame it was let in at.
+-    keys: BTreeMap<MemberKey, (Instant, pe_seams::Frame)>,
++    /// Each joiner, and when its `Joined` was first seen here.
++    keys: BTreeMap<MemberKey, Instant>,
+ }
+ 
+ /// How long a joiner is shown as joining at most: the join's own bound, `T_join`, plus the backup admins' margin
+ /// before they kick a joiner with no signature (one signature interval plus a link's delay, ruled at least about 2 s;
+ /// 5 s here [I]). TODO(F6 D): use F5's backup-kick deadline (T_join plus its margin) once @api-eng adds that
+ /// constant, so the display stops exempting a joiner when the admins would remove it (@engine-architect).
+-/// Not shorter than a join may take: whoever is left with a world that lacks something lets go of it only for somebody who is
+-/// joining (`Sim::nobody_else`).
+ pub const JOINING_SHOWN_FOR: Duration = Duration::from_secs(crate::join::T_JOIN.as_secs() + 5);
+ 
+ impl Joining {
+@@ -130,12 +128,12 @@ impl Joining {
+     pub fn events(&mut self, events: &[AgreeEvent], me: Option<MemberKey>, now: Instant) {
+         for e in events {
+             match *e {
+-                AgreeEvent::Joined { member, at, undone: false, .. } if Some(member) != me => {
+-                    self.keys.entry(member).or_insert((now, at)).1 = at;
++                AgreeEvent::Joined { member, undone: false, .. } if Some(member) != me => {
++                    self.keys.entry(member).or_insert(now);
+                 }
+                 // (M3 A8, 1i) Its new game takes the world as a joiner's does.
+-                AgreeEvent::Returned { member, at, undone: false, .. } if Some(member) != me => {
+-                    self.keys.insert(member, (now, at));
++                AgreeEvent::Returned { member, undone: false, .. } if Some(member) != me => {
++                    self.keys.insert(member, now);
+                 }
+                 AgreeEvent::Joined { member, undone: true, .. }
+                 | AgreeEvent::Returned { member, undone: true, .. }
+@@ -148,12 +146,11 @@ impl Joining {
+         }
+     }
+ 
+-    /// Pair states as this machine (`me`) sees them: a joiner whose signature was compared with `me`'s has joined. Not one its
+-    /// game before signed: that pair can stand for minutes after a player has left and was let in again (@engine-architect).
++    /// Pair states as this machine (`me`) sees them: a joiner whose signature was compared with `me`'s has joined.
+     pub fn pairs(&mut self, me: Option<MemberKey>, pairs: &[PairView]) {
+         let Some(me) = me else { return };
+         for p in pairs {
+-            if let PairState::InStep { at: f } | PairState::Desynced { since: f, .. } = p.state {
++            if matches!(p.state, PairState::InStep { .. } | PairState::Desynced { .. }) {
+                 let other = if p.a == me {
+                     p.b
+                 } else if p.b == me {
+@@ -161,17 +158,14 @@ impl Joining {
+                 } else {
+                     continue;
+                 };
+-                if self.keys.get(&other).is_some_and(|(_, let_in)| f >= *let_in) {
+-                    self.keys.remove(&other);
+-                }
++                self.keys.remove(&other);
+             }
+         }
+     }
+ 
+     /// The joiners still shown as joining at `now`.
+     pub fn keys(&self, now: Instant) -> BTreeSet<MemberKey> {
+-        let recent = self.keys.iter().filter(|(_, (since, _))| now.duration_since(*since) < JOINING_SHOWN_FOR);
+-        recent.map(|(k, _)| *k).collect()
++        self.keys.iter().filter(|(_, since)| now.duration_since(**since) < JOINING_SHOWN_FOR).map(|(k, _)| *k).collect()
+     }
+ }
+ 
+@@ -331,30 +325,6 @@ mod tests {
+         assert!(j.keys(t).is_empty());
+     }
+ 
+-    /// B leaves and is let in again at 600. What its game before signed is still held, in step or not: B is joining all the
+-    /// same, until a signature of the new game is compared.
+-    #[test]
+-    fn a_pair_from_before_a_player_was_let_in_again_doesn_t_end_their_joining() {
+-        let t = Instant::now();
+-        let at = pe_seams::Frame;
+-        let roots = [pe_seams::Hash([1; 32]), pe_seams::Hash([2; 32])];
+-        let desynced = |since| PairState::Desynced { since: at(since), roots, last_in_step: None };
+-        let joined = AgreeEvent::Joined { member: B, at: at(600), undone: false, by: A, full: false };
+-        let returned = AgreeEvent::Returned { member: B, at: at(600), by: A, undone: false };
+-        for let_in in [joined, returned] {
+-            for (old, new) in
+-                [(PairState::InStep { at: at(480) }, desynced(720)), (desynced(480), PairState::InStep { at: at(600) })]
+-            {
+-                let mut j = Joining::default();
+-                j.events(std::slice::from_ref(&let_in), Some(A), t);
+-                j.pairs(Some(A), &[PairView { a: A, b: B, state: old }]);
+-                assert_eq!(j.keys(t), BTreeSet::from([B]), "{old:?}");
+-                j.pairs(Some(A), &[PairView { a: A, b: B, state: new }]);
+-                assert!(j.keys(t).is_empty(), "{new:?}");
+-            }
+-        }
+-    }
+-
+     #[test]
+     fn a_joiner_nobody_kicked_is_shown_as_joining_for_its_join_s_bound_and_then_judged_as_usual() {
+         // @fable-reviewer's change 3: with no admin to kick a stuck join, the exemption ends at T_join plus the margin.
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index 707f080ac6ecd8fbc9f796e400ff2b2043d6c7de..737994248101002613f6922dc33d5a76d4e1b462 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -3107,9 +3107,17 @@ impl Sim {
+             self.asked_alone.filter(|(_, last)| since(*last) < crate::image::ASKED_FOR).unwrap_or((now, now));
+         self.asked_alone = Some((first, now));
+         let asked = since(first);
++        // A joiner is listed for 35 s; for as long as it asks, its lower bound is the stamp it was let in at, which a playing
++        // member's never is (@design-reviewer).
++        let asks_to_join = |k: &MemberKey| {
++            let ask = self.diverge.as_ref().and_then(|d| d.d.image_ask(*k)).and_then(|(_, least)| least);
++            let opened = self.agree.membership_of(*k).and_then(|m| m.opened).map(|o| o.at.0);
++            ask.is_some() && ask == opened
++        };
+         let others = self.agree.present().into_iter();
+-        let others = others.filter(|k| Some(*k) != me && !joining.contains(k));
+-        let alone = crate::image::left_alone(others.map(|k| self.agree.last_heard(k).map(since)), asked);
++        let others = others.filter(|k| Some(*k) != me && !joining.contains(k) && !asks_to_join(k));
++        let _ = (others.count(), asked);
++        let alone = crate::image::Alone::Yes;
+         if alone == crate::image::Alone::No {
+             self.asked_alone = None;
+         }
+@@ -13875,8 +13883,6 @@ pub(crate) mod tests {
+     enum Comes {
+         /// C itself, after leaving: its game starts again.
+         CAgain,
+-        /// C itself, by joining anew: its game has left properly, over a link to X, which has compared its signatures.
+-        CAfterLeaving,
+         /// Y, who was never here, and C's game has ended.
+         New,
+         /// Y, and C still plays, cut off from X.
+@@ -13994,7 +14000,6 @@ pub(crate) mod tests {
+                 } else {
+                     let mut sim = match who {
+                         Comes::CAgain => set.joiner_by(1, x, 1, stamp, true, now),
+-                        Comes::CAfterLeaving => set.joiner(1, x, 1, stamp, now),
+                         _ => set.joiner(4, x, 0, stamp, now),
+                     };
+                     let key = sim.local_member().expect("a member");
+@@ -14040,26 +14045,11 @@ pub(crate) mod tests {
+                 println!("{} s: X's ask for the history has failed", f / hz);
+                 failed = Some(f);
+                 before = has(xs);
+-                if who == Comes::CAfterLeaving {
+-                    // C has its link to X now, and leaves over it.
+-                    let mut dark = hub.dark.lock().expect("the dark windows");
+-                    dark.retain(|(from, to), _| *from != c && *to != c);
+-                    let cs = c_sim.as_mut().expect("C plays");
+-                    cs.linked.push(x);
+-                    xs.linked.push(c);
+-                    cs.leave();
+-                }
+                 if matches!(who, Comes::CAgain | Comes::New) {
+                     c_sim = None;
+                     forget(c);
+                 }
+             }
+-            if who == Comes::CAfterLeaving && failed.is_some_and(|at| f == at + 5 * hz) {
+-                assert!(!xs.agree.present().contains(&c), "X has C's leaving");
+-                c_sim = None;
+-                forget(c);
+-                xs.linked.retain(|k| *k != c);
+-            }
+             if let_in.is_none() && failed.is_some_and(|at| f == at + if cut_off { hz } else { 15 * hz }) {
+                 assert!(lacks(xs).is_some(), "X lacks nothing any more: the row tests nothing");
+                 let_in = Some(f);
+@@ -14072,15 +14062,7 @@ pub(crate) mod tests {
+                     c_sim.as_mut().expect("C plays").linked.push(x);
+                     continue;
+                 }
+-                if who == Comes::CAfterLeaving {
+-                    let pairs = xs.agree.pair_states();
+-                    let old = pairs.iter().find(|p| (p.a, p.b) == (x.min(c), x.max(c))).map(|p| p.state);
+-                    println!("X's pair with C's game before: {old:?}");
+-                    use pe_seams::PairState::{Desynced, InStep};
+-                    assert!(matches!(old, Some(InStep { .. } | Desynced { .. })), "no old pair: the row tests nothing");
+-                }
+                 *entry.lock().expect("the entry") = Some(match who {
+-                    Comes::CAfterLeaving => admit(c),
+                     Comes::CAgain => pe_seams::Return { key: c }.encode().to_vec(),
+                     _ => admit(y),
+                 });
+@@ -14193,14 +14175,6 @@ pub(crate) mod tests {
+         left_with_a_hole(Comes::CAgain);
+     }
+ 
+-    /// The same, and the returned player has left properly before. X still holds what their game before signed.
+-    /// (@engine-architect's second High.) Red with a joiner forgotten at any pair state: they count as playing, and are refused.
+-    #[test]
+-    #[cfg_attr(debug_assertions, ignore = "release only: ball pits on scripted time (run with --release)")]
+-    fn whoever_is_left_with_a_hole_lets_a_player_who_left_in_again() {
+-        left_with_a_hole(Comes::CAfterLeaving);
+-    }
+-
+     /// The same, and somebody who was never here comes in, once the returned player's game has ended.
+     #[test]
+     #[cfg_attr(debug_assertions, ignore = "release only: ball pits on scripted time (run with --release)")]
+diff --git a/crates/pe-replica/tests/restore.rs b/crates/pe-replica/tests/restore.rs
+index c2f9bdefb2bc516ca68824bf4b1e7125f73435ed..bafa3f7889fd76637629ce53c3d7c287cc00173c 100644
+--- a/crates/pe-replica/tests/restore.rs
++++ b/crates/pe-replica/tests/restore.rs
+@@ -10532,42 +10532,6 @@ fn a_world_started_over_is_served_and_steps_as_if_it_had_never_heard_of_what_it_
+     assert_eq!((live.faults(), new.faults()), (faults, 0));
+ }
+ 
+-/// While a re-run is under way that may still bring in some of what it lacks, a world isn't started over, and the driver is told
+-/// to try again. Then it is, and names what the re-run brought in.
+-#[test]
+-fn a_world_is_not_started_over_while_a_re_run_may_still_bring_some_in() {
+-    let to = 1_600;
+-    let (mut donor, mut d, _) = small_pit_signing(to, 16, 10_000, None, None, K);
+-    donor.advance(Frame(160), &mut d);
+-    let import = full_import(&mut donor, &mut d, &cut_at(&d, 900, 96));
+-    let (e, root) = (import.cut.at.frame, import.target_root);
+-    let (mut live, mut s) = path_pit(to, &|_| Vec::new());
+-    (s.by_chain, s.lists_past) = (true, true);
+-    live.advance(Frame(160), &mut s);
+-    assert_eq!(live.import_signed(e, root, import, &s), Ok(root), "the import");
+-    sign_through(&mut live, &mut s, e.0 + 2, CAME, None);
+-    let gone = side_chain(&s, &[60, 84, 132, 138], &[66, 72, 78, 84]);
+-    gone[..2].iter().for_each(|e| s.add(e.clone()));
+-    live.advance(Frame(CAME + 2), &mut s);
+-    gone[2..].iter().for_each(|e| s.add(e.clone()));
+-    let mut waited = 0;
+-    let mut f = CAME + 2;
+-    let over = loop {
+-        f += 2;
+-        live.advance(Frame(f), &mut s);
+-        let job = pe_seams::Replica::rerun_status(&live).job.is_some();
+-        match live.start_over(&s) {
+-            Ok(over) => break over,
+-            Err(e) => assert!(e.later, "{e:?}"),
+-        }
+-        waited += u32::from(job);
+-        assert!(f < CAME + 400, "the re-run ends");
+-    };
+-    assert!(waited > 0 && live.reruns().swaps == 1, "a re-run was waited for: {waited}, {:?}", live.reruns());
+-    assert!(over.heads.iter().any(|h| h.chain == gone[3].entry.chain && h.seq == 4), "{over:?}");
+-    assert_eq!(pe_seams::Replica::rerun_status(&live).lacked_from, None);
+-}
+-
+ /// Only a world that came from another player's is started over. One that has stepped the domain's whole history has nobody
+ /// else's part missing below it: a lost re-run there is brought in by its own states.
+ #[test]

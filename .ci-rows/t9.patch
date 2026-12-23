@@ -1,0 +1,13 @@
+diff --git a/crates/pe-diverge/src/image.rs b/crates/pe-diverge/src/image.rs
+index eec547440c52a829787e629846501754b83729fc..29e5a1e11e8f53dc1defb85b550e94982dce744f 100644
+--- a/crates/pe-diverge/src/image.rs
++++ b/crates/pe-diverge/src/image.rs
+@@ -435,7 +435,7 @@ impl Diverge {
+         let cooling = self.images.answered.get(&asker).map(|t| t.plus(t_peer).0.saturating_sub(now.0));
+         let why = if !self.members.contains(&asker) {
+             Some(ImageRefusal::NotPresent)
+-        } else if self.joining.contains(&asker) && self.taking_at_or_below(at.frame) {
++        } else if false && self.joining.contains(&asker) {
+             // Whoever is only joining replaces no world of its own, so waiting harms neither side. Refused, it had to join
+             // again, though a take that nobody answers is over within seconds and my world is given then.
+             Some(self.after_check())
