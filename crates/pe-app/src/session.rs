@@ -1265,6 +1265,11 @@ impl Running {
         self.sim.as_ref().map(SimThread::behind).unwrap_or_default()
     }
 
+    /// Who may lose touch with the others if this machine leaves its domain now ([`crate::unlinked`]).
+    fn unlinked(&self) -> Vec<MemberKey> {
+        self.sim.as_ref().map(SimThread::unlinked).unwrap_or_default()
+    }
+
     /// Whether it is the home and changes made in it aren't being saved.
     fn unsaved(&self) -> bool {
         self.no_saver || self.home.as_ref().is_some_and(crate::home::Saver::unsaved)
@@ -1633,6 +1638,8 @@ pub struct View {
     /// (Q10) How far behind this machine runs the present domain, in whole seconds, while the indicator's rule shows it
     /// (the Sessions page's row: "4 s behind").
     pub behind_s: Option<u32>,
+    /// Who may lose touch with the others if this machine leaves the present domain now ([`crate::unlinked`]).
+    pub unlinked: Vec<MemberKey>,
     /// How far the present domain's tower game is from working buttons, on the machine that opened it; `None` in any
     /// other world, and for a joiner.
     pub install: Option<crate::tower::Install>,
@@ -1669,6 +1676,8 @@ pub struct Connected {
     pub entering: bool,
     /// (Q10) How far behind this machine runs it, as [`View::behind_s`].
     pub behind_s: Option<u32>,
+    /// As [`View::unlinked`].
+    pub unlinked: Vec<MemberKey>,
     /// The port its session listens on (B5: a port of the OS's choice).
     pub port: Option<u16>,
     /// Its line, which its status card names (B7: a row for it offers Travel).
@@ -2451,6 +2460,7 @@ fn show_away(view: &Mutex<View>, kept: &Kept, away: &[(u32, Running)], joins: &[
         joining: true,
         entering: entered(p.id),
         behind_s: None,
+        unlinked: Vec::new(),
         port: None,
         line: None,
     });
@@ -2465,6 +2475,7 @@ fn show_away(view: &Mutex<View>, kept: &Kept, away: &[(u32, Running)], joins: &[
             joining: false,
             entering: entered(*id),
             behind_s: behind_s(r.behind()),
+            unlinked: r.unlinked(),
             port: r.port,
             line: r.line,
         })
@@ -2527,6 +2538,10 @@ fn show_behind(view: &Mutex<View>, kept: &Kept, current: Option<&Running>, away:
     let present = current.and_then(|r| behind_s(r.behind()));
     if view.lock().unwrap_or_else(|e| e.into_inner()).behind_s != present {
         set_view(view, |v| v.behind_s = present);
+    }
+    let unlinked = current.map(Running::unlinked).unwrap_or_default();
+    if view.lock().unwrap_or_else(|e| e.into_inner()).unlinked != unlinked {
+        set_view(view, |v| v.unlinked = unlinked);
     }
     // It lasts as long as it is true, the menu open or closed.
     kept.status.set_warning("home unsaved", current.is_some_and(Running::unsaved).then_some(HOME_UNSAVED));
