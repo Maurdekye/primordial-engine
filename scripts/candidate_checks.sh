@@ -28,7 +28,8 @@
 #   app, when the diff touches anything under crates/ (kit also for its feature list or the lock file)
 #     kit           cargo check of pe-app and its tests as the kits build it: in release, with the features of
 #                   scripts/friend-kit/features.txt. No other step compiles what is behind those features
-#     app           pe-app's tests in release with the ignored ones, less sim::tests and two of resolve_cost's harnesses
+#     app           pe-app's tests in release with the ignored ones, less sim::tests, two of resolve_cost's harnesses and
+#                   the isolation row, which needs valgrind and runs in the daily pass
 #     app-split     every pe-app test runs once in app, sim, trial or timed: none is missed and none runs twice
 #   sim, likewise
 #     sim           sim::tests in release with the ignored ones, less the next two
@@ -264,10 +265,10 @@ if in_part engine && touched crates/pe-physics crates/box3d-fork; then
 fi
 # pe-app's release tests, shared between app and sim. app leaves out what sim's filter takes, so a new test runs in one
 # of them, and app_split checks that over the lists the test programs print. resolve_cost's two harnesses that app
-# skips size things by hand and take hours.
+# skips size things by hand and take hours; the isolation row needs valgrind, which only the daily pass installs.
 pe_app=(cargo test -p pe-app --release --locked)
-app_out=(resolve_cost::grid_runs resolve_cost::l4_piece4_runs)
-app_args=(--no-fail-fast -- --include-ignored --skip sim::tests:: --skip "${app_out[0]}" --skip "${app_out[1]}")
+app_out=(resolve_cost::grid_runs resolve_cost::l4_piece4_runs isolation::cost_beside_other_towers)
+app_args=(--no-fail-fast -- --include-ignored --skip sim::tests:: --skip "${app_out[0]}" --skip "${app_out[1]}" --skip "${app_out[2]}")
 sim_args=(--lib -- sim::tests:: --include-ignored --skip sim::tests::physics_workers_trial --skip sim::tests::timed::)
 trial_args=(--lib -- sim::tests::physics_workers_trial --exact --include-ignored --test-threads=1)
 # The rows that bound ticks in wall time, alone: under the parallel pass's load they measure the machine.
