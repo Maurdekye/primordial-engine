@@ -127,7 +127,7 @@ impl ScriptRunner for Fake {
             if stage != Stage::LogicPrePhysics {
                 continue;
             }
-            let tagged: Vec<ObjectId> = store.column_raw(tag_desc(&s.version).id()).0.to_vec();
+            let tagged: Vec<ObjectId> = store.rows(tag_desc(&s.version).id()).map(|(id, _)| id).collect();
             for id in tagged {
                 if self.per_call {
                     self.memory = 0;

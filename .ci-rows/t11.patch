@@ -1,0 +1,13 @@
+diff --git a/crates/pe-logic/src/run/near.rs b/crates/pe-logic/src/run/near.rs
+index 5ab763d8d5990a1a13d18722410ff99790b1ab9e..348ac093d351851237b1c25ae156d3ac751fc2f6 100644
+--- a/crates/pe-logic/src/run/near.rs
++++ b/crates/pe-logic/src/run/near.rs
+@@ -118,7 +118,7 @@ impl Near {
+         self.clock += 1;
+         let clock = self.clock;
+         for points in self.of.values_mut() {
+-            points.sizes.retain(|_, c| clock - c.used < UNUSED);
++            points.sizes.retain(|_, c| clock >= c.used);
+         }
+         self.of.retain(|_, p| !p.sizes.is_empty());
+         if self.of.is_empty() {

@@ -1,0 +1,13 @@
+diff --git a/crates/box3d-fork/src/dynamic_tree/rebuild.rs b/crates/box3d-fork/src/dynamic_tree/rebuild.rs
+index 686717e5ec48c99eb52023c750af4bd4f37e15ee..0954b96af9274c03ebb26f678fd8568c318e5a53 100644
+--- a/crates/box3d-fork/src/dynamic_tree/rebuild.rs
++++ b/crates/box3d-fork/src/dynamic_tree/rebuild.rs
+@@ -454,7 +454,7 @@ impl DynamicTree {
+ 
+         self.gone_over += 2 * leaf_count as u64;
+         // Only a whole rebuild gives back the room of what is gone, so one is due once most of the nodes are holes.
+-        let holes = self.node_end > MOST_HOLES * proxy_count;
++        let holes = false;
+         let few = in_place.is_some_and(|many| leaf_count * many < proxy_count as usize) && !holes;
+         if !full_build && !pairs.is_empty() && few {
+             self.build_in_place(leaf_count as i32, &pairs);

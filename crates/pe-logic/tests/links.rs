@@ -1,7 +1,7 @@
 //! Pure links (logic.md 3.7), with `tests/scripts/link`: a driven field holds its link's function of the inputs, a
-//! link runs only where an input changed, and nothing the world can see depends on what a machine has cached.
+//! link runs only where an input or an output changed, and every machine runs the same ones, whatever it has seen.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
@@ -15,9 +15,9 @@ use pe_sim::{ComponentDesc, ComponentId, SimStore};
 
 const KEY: Hash = Hash([7; 32]);
 const TAG: ComponentId = ComponentId(ComponentId::FIRST_USER + 1);
-const NAMES: [&str; 18] = [
+const NAMES: [&str; 19] = [
     "Switch", "Dial", "Lamp", "Echo", "Turn", "Peek", "Keep", "Trip", "Wide", "Snoop", "Size", "Stands", "Sneak",
-    "Empty", "Bar", "Health", "Chase", "Lean",
+    "Empty", "Bar", "Health", "Chase", "Lean", "pe.marks",
 ];
 const ENGINE: &[EngineComponent<'static>] =
     &[EngineComponent { name: "pe.Transform", id: ComponentId::TRANSFORM, scripts_may_write: true }];
@@ -66,6 +66,8 @@ struct Machine {
     largest: f32,
     /// The scripts the world's state marks faulted.
     faulted: BTreeSet<Hash>,
+    /// Whether the stages report what each script touched and read.
+    touches: bool,
 }
 
 /// The first field of this component is decoupled, and one member published this for it.
@@ -95,8 +97,12 @@ impl PerPlayer for First {
 
 /// The script bound afresh, with nothing cached: a joiner's runner.
 fn fresh(store: &SimStore) -> Logic {
+    running(store, wasm())
+}
+
+fn running(store: &SimStore, wasm: &[u8]) -> Logic {
     let s = Settings::default();
-    let script = Script::load(&runtime::engine(&s).unwrap(), s, wasm()).unwrap();
+    let script = Script::load(&runtime::engine(&s).unwrap(), s, wasm).unwrap();
     let m = run::read_manifest(&script).unwrap();
     let ids = NAMES.map(id);
     let mut logic = Logic::new(RunSettings::default());
@@ -116,7 +122,7 @@ impl Machine {
         }
         let store = SimStore::new(Arc::new(registry), 0x5eed);
         let logic = fresh(&store);
-        Machine { store, logic, published: None, largest: f32::INFINITY, faulted: BTreeSet::new() }
+        Machine { store, logic, published: None, largest: f32::INFINITY, faulted: BTreeSet::new(), touches: true }
     }
 
     /// The same world on a machine that has run nothing yet.
@@ -127,6 +133,7 @@ impl Machine {
             published: self.published.clone(),
             largest: self.largest,
             faulted: self.faulted.clone(),
+            touches: self.touches,
         }
     }
 
@@ -158,6 +165,7 @@ impl Machine {
     /// One frame, both stages: how many calls ran, and the faults.
     fn frame(&mut self, f: u64) -> (u32, Vec<FaultReport>) {
         let r = self.reports(f);
+        assert!(r.iter().all(|r| r.looks_missed == 0), "frame {f}: a link's look had left an object out");
         (r.iter().map(|r| r.calls).sum(), r.into_iter().flat_map(|r| r.faults).collect())
     }
 
@@ -182,6 +190,7 @@ impl Machine {
             ctx.guard = Some(Arc::clone(&guard));
             ctx.validate = Some(Arc::clone(&accept));
             ctx.per_player = self.published.clone();
+            ctx.touches = self.touches;
             self.logic.run_stage(&mut self.store, &mut ctx)
         })
     }
@@ -196,6 +205,15 @@ impl Machine {
 
     fn hash(&self) -> u64 {
         self.store.checked_state_hash().unwrap()
+    }
+
+    /// The state without the links' marks.
+    fn rows(&self) -> u64 {
+        let mut s = self.store.clone();
+        for o in s.rows(id("pe.marks")).map(|r| r.0).collect::<Vec<_>>() {
+            s.remove_raw(id("pe.marks"), o).unwrap();
+        }
+        s.checked_state_hash().unwrap()
     }
 }
 
@@ -254,10 +272,10 @@ fn an_outside_write_to_a_driven_field_is_put_back_in_the_same_step() {
         lamp.extend(words(&[42]));
         m.set("Lamp", a, &lamp);
         let (calls, faults) = m.frame(1);
-        assert_eq!((calls, faults), (0, vec![]), "the value is remembered, not computed again");
+        assert_eq!((calls, faults), (1, vec![]), "`echo` never saw it");
         assert_eq!((m.float("Lamp", a), m.float("Echo", a)), (0.5, 1.0));
         quiet.frame(1);
-        assert_eq!(m.hash(), quiet.hash(), "as if nobody had written it");
+        assert_eq!(m.rows(), quiet.rows(), "as if nobody had written it");
     });
 }
 
@@ -280,7 +298,7 @@ fn a_warm_machine_and_a_joiner_hold_the_same_state_every_frame() {
             let mut j = m.joiner();
             let ((warm, a), (cold, b)) = (m.frame(f), j.frame(f));
             assert_eq!(a, b);
-            assert!(f == 0 || warm < cold, "frame {f}: the warm machine ran {warm} calls, the joiner {cold}");
+            assert_eq!(warm, cold, "frame {f}: a joiner runs what the others run");
             assert_eq!(m.hash(), j.hash(), "frame {f}");
             m.hash()
         };
@@ -297,7 +315,7 @@ fn a_warm_machine_and_a_joiner_hold_the_same_state_every_frame() {
     });
 }
 
-/// A pass stops at the first bad object by id, whatever it had cached, and a cleared fault starts both afresh.
+/// A pass stops at the first bad object, the same on every machine, and what it did is undone, marks too.
 #[test]
 fn a_fault_is_the_same_on_a_warm_machine_and_a_joiner() {
     big_stack(|| {
@@ -309,23 +327,23 @@ fn a_fault_is_the_same_on_a_warm_machine_and_a_joiner() {
         m.set("Trip", trips[2], &words(&[50, 0]));
         let mut j = m.joiner();
         let ((warm, a), (cold, b)) = (m.frame(1), j.frame(1));
-        assert_eq!((warm, cold), (2, 7), "both stop at the first bad object, by id");
+        assert_eq!((warm, cold), (2, 2), "both stop at the first bad object, by id");
         assert_eq!((a.len(), &a[0].fault, a[0].system.as_str()), (1, &Fault::Unreachable, "trips"));
         assert_eq!(a, b);
         assert_eq!(m.hash(), j.hash());
         // The whole pass was discarded.
         assert_eq!(m.word("Trip", trips[2], 1), 0);
-        // Repaired, the script runs on from scratch.
+        // Repaired, the script runs on where it is due.
         for m in [&mut m, &mut j] {
             m.set("Trip", trips[6], &words(&[1, 0]));
             m.set("Trip", trips[8], &words(&[2, 0]));
-            assert_eq!(m.frame(2), (9, vec![]));
+            assert_eq!(m.frame(2), (3, vec![]));
         }
         assert_eq!(m.hash(), j.hash());
     });
 }
 
-/// A row the world or its field rules refuse is the same fault whether the value was remembered or computed now.
+/// A row the world or its field rules refuse is the same fault on every machine.
 #[test]
 fn a_refused_row_is_the_same_fault_on_a_warm_machine_and_a_joiner() {
     big_stack(|| {
@@ -334,14 +352,14 @@ fn a_refused_row_is_the_same_fault_on_a_warm_machine_and_a_joiner() {
         m.store.insert(o, pe_sim::Transform::default()).unwrap();
         assert_eq!(m.frame(0).1, vec![]);
         assert_eq!(m.store.get::<pe_sim::Transform>(o).unwrap().scale, [3.0; 3]);
-        // The world's rule tightens, and someone sets the scale back: only the warm machine remembers the 3.
+        // The world's rule tightens, and someone sets the scale back.
         m.largest = 2.0;
         m.store.insert(o, pe_sim::Transform::default()).unwrap();
         let refused = Fault::InvalidRow { component: "Transform".into(), field: "scale: too large".into() };
         let mut j = m.joiner();
-        for (f, runs) in [(1, (0, 1)), (2, (1, 1))] {
+        for f in [1, 2] {
             let ((warm, a), (cold, b)) = (m.frame(f), j.frame(f));
-            assert_eq!((warm, cold), runs, "frame {f}: a fault leaves nothing remembered");
+            assert_eq!((warm, cold), (1, 1), "frame {f}: a fault leaves no mark");
             assert_eq!((a.len(), &a[0].fault, a[0].system.as_str()), (1, &refused, "sizes"));
             assert_eq!((a, m.hash()), (b, j.hash()), "frame {f}");
         }
@@ -387,6 +405,35 @@ fn a_link_writes_a_held_objects_pose_once_the_hold_ends() {
         j.held(4, &[]);
         assert_eq!(scale(&m), [3.0; 3]);
         assert_eq!(m.hash(), j.hash());
+    });
+}
+
+/// A new version of the script reaches objects at rest, though nothing they hold has changed. Red: a mark that doesn't
+/// say of which module it is.
+#[test]
+fn a_links_new_formula_runs_on_objects_at_rest() {
+    big_stack(|| {
+        let here = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("link-v2");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        for file in ["Cargo.toml", "Cargo.lock", "src/lib.rs"] {
+            let text = std::fs::read_to_string(here.join("tests/scripts/link").join(file)).unwrap();
+            let sdk = here.parent().unwrap().join("pe-sdk").to_str().unwrap().replace('\\', "/");
+            let text = text.replace("../../../../pe-sdk", &sdk).replace("me.l.glow * 2.0", "me.l.glow * 3.0");
+            std::fs::write(dir.join(file), text).unwrap();
+        }
+        // A target of its own: both crates are called `link`.
+        let (tools, target) = (pe_logic::build::Toolchain::current().unwrap(), dir.join("target"));
+        let second = pe_logic::build::build(&tools, &dir, &pe_logic::build::engine_sdk(), &target, true)
+            .unwrap_or_else(|e| panic!("{e}"));
+
+        let mut m = Machine::new();
+        let a = m.lamp(1, 0.5);
+        m.frame(0);
+        assert_eq!((m.frame(1), m.float("Echo", a)), ((0, vec![]), 1.0));
+        m.logic = running(&m.store, &second);
+        assert_eq!((m.frame(2), m.float("Echo", a)), ((2, vec![]), 1.5), "each link once, for the new version");
+        assert_eq!(m.frame(3), (0, vec![]));
     });
 }
 
@@ -678,6 +725,239 @@ fn a_link_follows_a_published_value() {
     });
 }
 
+/// The levels one member published, by object: the world's kind of table, which says what changed since another.
+struct Levels(BTreeMap<ObjectId, f32>, BTreeMap<ObjectId, Vec<u8>>);
+
+impl Levels {
+    fn of(levels: BTreeMap<ObjectId, f32>) -> Arc<dyn PerPlayer> {
+        let bytes = levels.iter().map(|(&o, l)| (o, l.to_le_bytes().to_vec())).collect();
+        Arc::new(Levels(levels, bytes))
+    }
+}
+
+impl PerPlayer for Levels {
+    fn any(&self, c: ComponentId) -> bool {
+        c == id("Dial")
+    }
+    fn fields(&self, o: ObjectId, c: ComponentId, _: u16) -> Vec<PerField> {
+        let level = PerField { field: 0, mode: Mode::Decoupled, selector: Selector::Latest };
+        if self.any(c) && self.0.contains_key(&o) { vec![level] } else { Vec::new() }
+    }
+    fn feed(&self, o: ObjectId, _: ComponentId, _: u16) -> Vec<Published<'_>> {
+        let of = self.1.get(&o).map(|v| Published { member: MemberKey([1; 32]), value: v, frame: 0, order: 0 });
+        of.into_iter().collect()
+    }
+    fn members(&self) -> &[MemberKey] {
+        &[MemberKey([1; 32])]
+    }
+    fn holder(&self, _: ObjectId) -> Option<MemberKey> {
+        None
+    }
+    fn owner(&self, _: ObjectId) -> Option<MemberKey> {
+        None
+    }
+    fn changed(&self, was: &dyn PerPlayer) -> Option<Vec<ObjectId>> {
+        let was = was.as_any()?.downcast_ref::<Levels>()?;
+        let all: BTreeSet<ObjectId> = self.0.keys().chain(was.0.keys()).copied().collect();
+        Some(all.into_iter().filter(|o| self.0.get(o) != was.0.get(o)).collect())
+    }
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+}
+
+/// A step goes over the objects that changed and those that follow them, never over the ones at rest: the same few
+/// whether 5 or 700 others carry the same script. Isolation Invariance (the user, 2026-12-22).
+#[test]
+fn objects_at_rest_cost_a_link_nothing() {
+    big_stack(|| {
+        let gone_over = |others: u128| {
+            let mut m = Machine::new();
+            // As a game does while re-solves step everything: the report goes over every object.
+            m.touches = false;
+            let sized = |s: f32| pe_sim::Transform { scale: [s; 3], ..Default::default() };
+            // One of each that will change, then the others, each kind as many.
+            let mut levels = BTreeMap::new();
+            for n in (1..=1 + others).map(|k| 10 * k) {
+                let lamp = m.lamp(n, 0.5);
+                levels.insert(m.lamp(n + 1, 0.5), 2.0);
+                let floor = m.object(n + 2, &[]);
+                let stands = m.object(n + 3, &[("Stands", floats(&[0.0]))]);
+                for o in [floor, stands] {
+                    m.store.insert(o, sized(1.0)).unwrap();
+                }
+                m.store.set_parent(stands, Some(floor), None).unwrap();
+                let health = m.object(n + 4, &[("Health", floats(&[1.0, 0.0]))]);
+                m.object(n + 5, &[("Bar", naming(health, 0))]);
+                assert_eq!(lamp, ObjectId::from_u128(n));
+            }
+            m.published = Some(Levels::of(levels.clone()));
+            let mut f = 0;
+            let mut step = |m: &mut Machine| {
+                f += 1;
+                assert!(f < 100, "never at rest");
+                let r = m.reports(f);
+                assert!(r.iter().all(|r| r.faults.is_empty() && r.looks_missed == 0));
+                (r.iter().map(|r| r.calls).sum::<u32>(), r.iter().map(|r| r.join_steps).sum::<u64>())
+            };
+            while step(&mut m) != (0, 0) {}
+            let mut costs = Vec::new();
+            let at = |k: u128| ObjectId::from_u128(10 + k);
+            for what in 0..5 {
+                match what {
+                    0 => m.set("Dial", at(0), &floats(&[0.75, 9.0])),
+                    1 => {
+                        levels.insert(at(1), 3.0);
+                        m.published = Some(Levels::of(levels.clone()));
+                    }
+                    2 => m.store.insert(at(2), sized(2.0)).map(|_| ()).unwrap(),
+                    3 => m.set("Health", at(4), &floats(&[2.0, 0.0])),
+                    // Nobody's input.
+                    _ => m.store.insert(at(4), sized(1.0)).map(|_| ()).unwrap(),
+                }
+                let mut cost = vec![step(&mut m)];
+                while cost.last() != Some(&(0, 0)) {
+                    cost.push(step(&mut m));
+                }
+                costs.push(cost);
+            }
+            assert_eq!(m.float("Lamp", at(0)), 0.75);
+            assert_eq!((m.float("Lamp", at(1)), m.float("Echo", at(1))), (3.0, 6.0));
+            assert_eq!((m.float("Stands", at(3)), f32::from_bits(m.word("Bar", at(5), 4))), (2.0, 2.0));
+            let runs: Vec<u32> = costs.iter().map(|c| c.iter().map(|s| s.0).sum()).collect();
+            assert_eq!(runs, [2, 2, 1, 1, 0]);
+            costs
+        };
+        let (few, many) = (gone_over(5), gone_over(700));
+        assert_eq!(few, many, "(runs, objects gone over) a step, until all is at rest again");
+    });
+}
+
+/// A change that where a link looks has missed: the rolling check finds it within one round, in the pass it runs in the
+/// state is a joiner's again, and later changes are seen without the memory.
+#[test]
+fn an_object_left_out_is_found_and_the_memory_given_up() {
+    big_stack(|| {
+        const LAMPS: u64 = 30;
+        let mut m = Machine::new();
+        let lamps: Vec<_> = (1..=LAMPS).map(|n| m.lamp(u128::from(n), 0.5)).collect();
+        let mut f = 0;
+        let mut step = |m: &mut Machine| {
+            f += 1;
+            let r = m.reports(f);
+            (r.iter().map(|r| r.looks_compared).sum::<u64>(), r.iter().map(|r| r.looks_missed).sum::<u32>())
+        };
+        for _ in 0..4 {
+            let (compared, missed) = step(&mut m);
+            assert!(compared > 0 && missed == 0);
+        }
+        // Those compared last: a whole round until it comes to them again.
+        for &o in &lamps[12..16] {
+            m.set("Dial", o, &floats(&[4.0, 0.0]));
+        }
+        m.logic.spoil_looks();
+        let mut steps = 1;
+        while step(&mut m).1 == 0 {
+            assert_eq!(m.float("Lamp", lamps[12]), 0.5, "left out");
+            steps += 1;
+            assert!(steps <= LAMPS.div_ceil(4), "a round without a find");
+        }
+        assert!(steps > 1, "the test's change was compared at once");
+        for &o in &lamps[12..16] {
+            assert_eq!((m.float("Lamp", o), m.float("Echo", o)), (4.0, 8.0), "right in the same pass");
+        }
+        m.set("Dial", lamps[25], &floats(&[3.0, 0.0]));
+        assert_eq!(step(&mut m).1, 0, "found once");
+        assert_eq!((m.float("Lamp", lamps[25]), m.float("Echo", lamps[25])), (3.0, 6.0));
+        let mut j = m.joiner();
+        assert_eq!((m.frame(100), j.frame(100)), ((0, vec![]), (0, vec![])));
+        assert_eq!(m.hash(), j.hash());
+    });
+}
+
+/// An object that is gone, but that where a link looks still has: found within one round, or at once if the link would
+/// run on it, before that panics. Red: only the world's objects are compared.
+#[test]
+fn an_object_that_is_gone_is_forgotten() {
+    big_stack(|| {
+        const LAMPS: u64 = 12;
+        // Among those at rest it is found when its turn comes: one of its own in each look.
+        for (due, within) in [(true, 1), (false, LAMPS + 1)] {
+            let mut m = Machine::new();
+            for n in 1..=LAMPS {
+                m.lamp(u128::from(n), 0.5);
+            }
+            for f in 1..=3 {
+                m.frame(f);
+            }
+            let had = m.logic.recall_gone(ObjectId::from_u128(1000), due);
+            assert!(had >= 2, "`glow` and `echo` at least");
+            let missed: u32 = (4..4 + within).flat_map(|f| m.reports(f)).map(|r| r.looks_missed).sum();
+            assert_eq!(missed, had, "each finds it, once");
+            m.set("Dial", ObjectId::from_u128(5), &floats(&[3.0, 0.0]));
+            m.frame(30);
+            assert_eq!(m.float("Lamp", ObjectId::from_u128(5)), 3.0);
+        }
+    });
+}
+
+/// Objects come and go, move, hang under others and name others, and the world jumps back: a machine with all its memory
+/// runs what one with none does. A debug build also compares where each link looks with a look at every object.
+#[test]
+fn a_warm_machine_looks_wherever_a_joiner_would_run() {
+    big_stack(|| {
+        let mut m = Machine::new();
+        let mut rng = pe_core::rng::Rng::for_frame(7, 7, 7);
+        let mut roll = move |n: u64| rng.next_u64() % n;
+        let mut saved = Vec::new();
+        for f in 0..80u64 {
+            for _ in 0..1 + roll(3) {
+                let (n, on) = (1 + roll(12) as u128, ObjectId::from_u128(roll(13) as u128));
+                let o = ObjectId::from_u128(n);
+                if m.store.get::<pe_sim::Node>(o).is_none() {
+                    m.object(n, &[]);
+                    m.store.insert(o, pe_sim::Transform::default()).unwrap();
+                    continue;
+                }
+                let size = 1.0 + roll(4) as f32 / 4.0;
+                match roll(10) {
+                    0 => {
+                        m.store.destroy(o).unwrap();
+                    }
+                    1 => {
+                        // Not under itself or what isn't there: refused.
+                        let _ = m.store.set_parent(o, Some(on).filter(|p| p.to_u128() != 0), None);
+                    }
+                    2 => m.set("Lean", o, &naming(on, 0)[..16]),
+                    3 => m.set("Bar", o, &naming(on, 0)),
+                    4 => m.set("Health", o, &floats(&[size, 0.0])),
+                    5 => m.set("Stands", o, &floats(&[0.0])),
+                    6 => m.set("Size", o, &floats(&[size])),
+                    7 => {
+                        let c = ["Lean", "Bar", "Health", "Stands", "Size"][roll(5) as usize];
+                        m.store.remove_raw(id(c), o).unwrap();
+                    }
+                    8 if roll(2) == 0 => {
+                        m.store.remove_raw(TAG, o).unwrap();
+                    }
+                    8 => m.store.insert_raw(TAG, o, &[]).map(|_| ()).unwrap(),
+                    _ => {
+                        let t = pe_sim::Transform { scale: [size; 3], ..Default::default() };
+                        m.store.insert(o, t).map(|_| ()).unwrap();
+                    }
+                }
+            }
+            let mut j = m.joiner();
+            let (warm, cold) = (m.frame(f), j.frame(f));
+            assert_eq!((warm, m.hash()), (cold, j.hash()), "frame {f}");
+            saved.push(m.store.clone());
+            if roll(12) == 0 {
+                m.store = saved[roll(saved.len() as u64) as usize].clone();
+            }
+        }
+    });
+}
+
 /// What one link costs a step on 500 objects that all move: `sizes`, which binds their `Transform`. It prints; run it
 /// alone, in release: `cargo test -p pe-logic --release --test links -- --ignored --nocapture cost`.
 #[test]
@@ -724,5 +1004,43 @@ fn cost_of_a_link_on_500_moving_objects() {
             .collect();
         us.sort_by(f64::total_cmp);
         println!("the memory check: median {:.2} us a run, over {} KiB", us[1000], (inst.memory().len() >> 10) - 64);
+    });
+}
+
+/// What a step costs while 8 lamps change and the others rest: two links, the second reads what the first writes, so each
+/// table is written, compared and written again. It prints, as the one above.
+#[test]
+#[ignore = "a measurement, not a check"]
+fn cost_of_links_in_turn_beside_objects_at_rest() {
+    big_stack(|| {
+        for n in [8u64, 1_000, 4_000] {
+            let mut m = Machine::new();
+            m.touches = false;
+            let lamps: Vec<_> = (1..=n).map(|k| m.lamp(u128::from(k), 0.5)).collect();
+            let mut f = 0;
+            // Until all have run: they take turns.
+            while m.frame(f).0 > 0 {
+                f += 1;
+            }
+            for (what, change) in [("at rest", false), ("8 change", true)] {
+                let mut ms = Vec::new();
+                let mut runs = 0;
+                for k in 1..=240u64 {
+                    f += 1;
+                    if change {
+                        for &o in &lamps[..8] {
+                            m.set("Dial", o, &floats(&[k as f32, 9.0]));
+                        }
+                    }
+                    let before = m.store.clone();
+                    let t = std::time::Instant::now();
+                    runs += m.frame(f).0;
+                    ms.push(t.elapsed().as_secs_f64() * 1e3);
+                    drop(before);
+                }
+                ms.sort_by(f64::total_cmp);
+                println!("{n} lamps, {what}: {runs} runs, median {:.3} ms, p95 {:.3} ms a step", ms[120], ms[228]);
+            }
+        }
     });
 }

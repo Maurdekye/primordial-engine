@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use pe_core::rng::{Rng, mix64};
-use pe_core::{Frame, Hash, LineId, ObjectId, Pos};
+use pe_core::{Frame, Hash, LineId, ObjectId};
 use pe_sdk::layout::{
     Access, BATCH_ALIGN, BatchHeader, CMD_LEN_AT, COMMAND_HEADER, COPY_LEN, ColorSpace, Command, DRAW_LEN, FieldKind,
     HEADER_BYTES, NEAR_BYTES, PLACE_LEN, Stage, VALUES_BYTES, VELOCITY_LEN,
@@ -42,9 +42,21 @@ use crate::runtime::{Fault, Instance, NoServices, Script, Services, charge};
 
 mod call;
 mod link;
+mod look;
+mod mark;
+mod near;
+mod when;
+mod work;
+
+use near::Near;
 
 pub use call::{CALL_FUEL, CallScript, MAX_CHAIN, circle, join_calls};
 pub use link::LINK_FUEL;
+pub(crate) use work::PRICES;
+pub use work::{SMALL_SHARE, STEP_FUEL};
+
+use look::Look;
+use work::{Purse, Turns, Work};
 
 /// A script asset's key: its stable asset id, the same for every version (the `modules` table's row, 6.1), never a
 /// version's hash. Ties in the order within a frame go by it (3.5), a fault names the script by it, and the spawn mark
@@ -54,8 +66,11 @@ pub type ScriptKey = Hash;
 /// How the runner runs calls. Part of a world's identity, like the engine's [`crate::Settings`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RunSettings {
-    /// Fuel for one `pe_run` call (one batch). [I: a placeholder until the fuel classes of 5.2 are set.]
+    /// Fuel for one `pe_run` call (one batch): a quarter of the step's, so a script that never ends is stopped for that
+    /// itself, and doesn't take the whole step's with it.
     pub fuel_per_call: u64,
+    /// Fuel for all the scripts of a step together, what the host does for them included (4.5).
+    pub fuel_per_step: u64,
     /// Skip copying in a column the instance's area already holds unchanged (3.3a (c)). Nothing a script can see
     /// depends on it; the switch is for tests and measurements.
     pub skip_unchanged: bool,
@@ -81,7 +96,13 @@ pub enum Reset {
 
 impl Default for RunSettings {
     fn default() -> Self {
-        RunSettings { fuel_per_call: 50_000_000, skip_unchanged: true, reset: Reset::PerFrame, order: Rule::FieldGraph }
+        RunSettings {
+            fuel_per_call: STEP_FUEL / 4,
+            fuel_per_step: STEP_FUEL,
+            skip_unchanged: true,
+            reset: Reset::PerFrame,
+            order: Rule::FieldGraph,
+        }
     }
 }
 
@@ -368,7 +389,8 @@ pub fn undeclared(manifest: &Manifest) -> Option<String> {
     // The names as `script!` takes them: an engine component by its pe-sdk type, `pe.Light` as `Light`.
     let typed = |n: &str| n.split_once('.').map_or(n, |(_, c)| c).to_string();
     let uses: Vec<String> = missing.iter().map(|(s, n)| format!("system {s} uses {n}")).collect();
-    let mut components: Vec<String> = manifest.components.iter().map(|c| typed(&c.name)).collect();
+    let theirs = manifest.components.iter().filter(|c| c.name != pe_world::script::MARKS_NAME);
+    let mut components: Vec<String> = theirs.map(|c| typed(&c.name)).collect();
     components.extend(missing.iter().map(|&(_, n)| typed(n)));
     let systems: Vec<&str> = manifest.systems.iter().map(|s| s.name.as_str()).collect();
     let engine: Vec<String> = (missing.iter())
@@ -415,7 +437,7 @@ fn not_for_local(manifest: &Manifest) -> Option<String> {
     })
 }
 
-/// What `manifest` declares that SDK 4 can say and this engine can't run yet, as the refusal the author reads.
+/// What `manifest` declares that the SDK can say and this engine can't run yet, as the refusal the author reads.
 fn unbuilt(manifest: &Manifest, local: bool) -> Option<String> {
     manifest.systems.iter().find_map(|s| {
         let what = match s.context {
@@ -423,6 +445,8 @@ fn unbuilt(manifest: &Manifest, local: bool) -> Option<String> {
             manifest::Context::Link => return None,
             manifest::Context::Frame if local => return None,
             manifest::Context::Frame => "run per-frame systems",
+            // What they last saw is world state, which a local script writes none of.
+            manifest::Context::Step if local && !s.when.is_empty() => "have a local script's systems wait for a change",
             manifest::Context::Method | manifest::Context::Step => return None,
         };
         Some(format!("{}: this engine can't {what} yet", s.name))
@@ -519,6 +543,8 @@ struct Plan {
     calls: Arc<[call::Target]>,
     /// A pure link's layout; the batch's below is a step system's.
     link: Option<link::LinkPlan>,
+    /// The fields it waits for (3.5b).
+    when: Option<when::When>,
     creates: bool,
     physics: bool,
     emits: usize,
@@ -533,6 +559,13 @@ struct Plan {
     columns: Vec<u32>,
     cmd_at: u32,
     cmd_cap: u32,
+}
+
+impl Plan {
+    /// Whether it runs only where something changed: a pure link (3.7) or a system that waits for a change (3.5b).
+    fn on_change(&self) -> bool {
+        self.link.is_some() || self.when.is_some()
+    }
 }
 
 /// The fields each system of a script reads, writes and reads as last step's, for the order (3.5), from its manifest
@@ -779,11 +812,21 @@ pub struct Loaded {
     /// What the area holds from the last accepted call this stage, for the copy-in skip.
     resident: Vec<Resident>,
     resident_ids: Vec<ObjectId>,
-    /// Its pure links' instance and what each last computed (3.7).
+    /// Its pure links' instance (3.7).
     links: link::Links,
+    /// Where its marks are, if it has a link or a system that waits for a change.
+    marks: Option<ComponentId>,
+    /// Where each of them has to look, by plan index.
+    looks: BTreeMap<usize, Look>,
     /// The frame the script's asset first activated: its age in the order (3.5). 0 until the caller sets it, which
     /// leaves the key to decide.
     born: u64,
+    /// The frame its version activated: the later, the newer (4.5).
+    activated: Frame,
+    /// Its instance ran since it was last as after instantiation, and whether that was in an earlier frame, so that it
+    /// goes back before it runs again.
+    used: bool,
+    stale: bool,
 }
 
 impl Loaded {
@@ -909,6 +952,13 @@ impl Loaded {
             .ok_or_else(|| BindError("one row of every bound component does not fit the batch area".into()))?;
         let column_of =
             |id: ComponentId| at[used.iter().position(|&k| ids[k] == id).expect("bound components are used")];
+        // Its marks, one after another (`manifest::decode`).
+        let marks = manifest.components.iter().position(|c| c.name == pe_world::script::MARKS_NAME).map(|k| ids[k]);
+        let mark =
+            |index: usize| manifest.systems[..index].iter().filter(|s| s.has_mark()).count() * manifest::MARK as usize;
+        if marks.is_none() && manifest.systems.iter().any(manifest::System::has_mark) {
+            return Err(BindError("a script with links, or that waits for a change, has nowhere for its marks".into()));
+        }
         let mut plans = Vec::new();
         for (index, s) in manifest.systems.iter().enumerate() {
             let mut bound = Vec::new();
@@ -955,11 +1005,17 @@ impl Loaded {
                     manifest.components.iter().find(|c| c.name == *n).expect("resolved above")
                 };
                 let components: Vec<_> = s.bound.iter().map(of).collect();
-                (Vec::new(), Some(link::LinkPlan::new(s, &components, cap).map_err(BindError)?))
+                (Vec::new(), Some(link::LinkPlan::new(s, &components, cap, mark(index)).map_err(BindError)?))
             } else {
                 (bound.iter().map(|b| column_of(b.id)).collect(), None)
             };
+            let find = |name: &str| {
+                let k = manifest.components.iter().position(|c| c.name == name)?;
+                Some((ids[k], &manifest.components[k]))
+            };
+            let when = when::When::new(s, mark(index), find).map_err(BindError)?;
             plans.push(Plan {
+                when,
                 index: index as u32,
                 name: s.name.clone(),
                 stage: s.stage,
@@ -1006,7 +1062,12 @@ impl Loaded {
             resident: Vec::new(),
             resident_ids: Vec::new(),
             links: link::Links::default(),
+            marks,
+            looks: BTreeMap::new(),
             born: 0,
+            activated: Frame(0),
+            used: false,
+            stale: false,
         })
     }
 
@@ -1030,6 +1091,44 @@ impl Loaded {
         join.sort();
         join.dedup();
         join
+    }
+
+    /// Brings where system `pi`, which runs only where something changed, has to look to `store`'s state, reports what it
+    /// reads to `gather`, and says whether it is at rest on every object. The objects this went over are added to `steps`,
+    /// and those compared to `report`.
+    #[allow(clippy::too_many_arguments)]
+    fn look(
+        &mut self,
+        pi: usize,
+        plan: &Plan,
+        store: &SimStore,
+        per_player: Option<&Arc<dyn PerPlayer>>,
+        gather: &mut Gather,
+        steps: &mut u64,
+        report: &mut StageReport,
+    ) -> bool {
+        let (join, marks) = (self.join(plan), self.marks.expect("bound with marks"));
+        let mut look = self.looks.remove(&pi).unwrap_or_default();
+        *steps += look.follow(plan, &join, marks, store, per_player);
+        let rests = |o| match &plan.when {
+            Some(w) => w.rests(marks, o, store, per_player),
+            None => link::rests(self, plan, o, store, per_player),
+        };
+        let (compared, missed) = look.compare(&join, store, rests);
+        report.looks_compared += compared;
+        if missed {
+            report.looks_missed += 1;
+            *steps += look.follow(plan, &join, marks, store, per_player);
+        }
+        if !gather.off {
+            *steps += look.report(plan, store, gather);
+        }
+        if cfg!(debug_assertions) {
+            look.check(&join, store, rests);
+        }
+        let rests = look.unsure.is_empty();
+        self.looks.insert(pi, look);
+        rests
     }
 
     /// What its pure links drive (3.7), in manifest order.
@@ -1057,6 +1156,11 @@ impl Loaded {
         Frame(self.born)
     }
 
+    /// Sets the frame the script's version activated (`ModuleRow::activate_at`), which says how new it is (4.5).
+    pub fn set_activated(&mut self, activated: Frame) {
+        self.activated = activated;
+    }
+
     /// The order's nodes for this script's systems ([`nodes_of`]).
     fn nodes(&self) -> Vec<crate::order::Node<SystemKey, Field>> {
         nodes_of(self.key, self.born, &self.manifest, &self.components)
@@ -1076,8 +1180,22 @@ impl Loaded {
         if !self.inst.reset() {
             self.inst = self.script.instantiate(Box::new(NoServices)).expect("instantiated once at bind");
         }
+        (self.used, self.stale) = (false, false);
         self.resident.clear();
         self.resident_ids.clear();
+    }
+
+    /// A new frame, or a new pass of a local script: its memory goes back to the start, but only if it runs in it.
+    fn begin(&mut self) {
+        self.stale = self.used;
+    }
+
+    /// Before its instance runs, or its memory is written.
+    fn enter(&mut self) {
+        if self.stale {
+            self.reset();
+        }
+        self.used = true;
     }
 }
 
@@ -1097,6 +1215,7 @@ pub struct Event {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FaultReport {
     pub script: ScriptKey,
+    /// Empty for [`Fault::StepFuel`], which is no one system's.
     pub system: String,
     pub frame: Frame,
     pub fault: Fault,
@@ -1136,14 +1255,31 @@ pub struct StageReport {
     /// `pe_run` calls made, and the fuel they used.
     pub calls: u32,
     pub fuel: u64,
+    /// What the frame's scripts have used of its budget so far, in fuel (4.5).
+    pub work: u64,
+    /// What their links have used of theirs so far (3.7), and on how many objects one was due in this stage and has to
+    /// wait for a later frame.
+    pub turns: u64,
+    pub waiting: u32,
     /// Column bytes copied in, and skipped because the area held them unchanged.
     pub copied_in: u64,
     pub skipped_in: u64,
     /// Batches run, and the host's merge-walk steps over sorted column ids to find the bound objects and their rows:
     /// host work fuel does not meter, so it is linear in the bound columns' lengths per call, whatever batch size the
-    /// script declares (shader-reviewer, 569cf551).
+    /// script declares (shader-reviewer, 569cf551). For one that runs only where something changed, the objects it went
+    /// over: those that changed, not those at rest (3.7). Two machines may count differently there, since it goes by what
+    /// each remembers.
     pub batches: u32,
     pub join_steps: u64,
+    /// The objects compared, going round, with what the links and waiting systems remember of them (3.7), and
+    /// how many of those had left one out.
+    /// Local, not world state. Any `looks_missed` is a fault of the engine: this machine may have been out of step.
+    pub looks_compared: u64,
+    pub looks_missed: u32,
+    /// The objects compared, going round, with where the searches have them (3.4), and the differences found. Local, not
+    /// world state. Any `near_missed` is a fault of the engine: this machine may have been out of step.
+    pub near_compared: u64,
+    pub near_missed: u32,
     /// Times the floating-point environment had changed at a guest entry and was restored (5.2b; N11). Local,
     /// not world state.
     pub fp_resets: u32,
@@ -1174,6 +1310,8 @@ pub struct Touch {
 /// A script's [`Touch`] as it is gathered over a stage.
 #[derive(Default)]
 struct Gather {
+    /// Nobody reads it ([`StageCtx::touches`]): it takes in nothing that costs a step for each object.
+    off: bool,
     reads_other: bool,
     touched: BTreeSet<ObjectId>,
     reads: BTreeSet<ObjectId>,
@@ -1184,7 +1322,7 @@ struct Gather {
 impl Gather {
     /// One system's bound objects, whether its call runs or is skipped.
     fn bind(&mut self, plan: &Plan, objects: &[ObjectId], store: &SimStore) {
-        if objects.is_empty() {
+        if objects.is_empty() || self.off {
             return;
         }
         self.reads_other |= !plan.reads_other.is_empty() || plan.members || !plan.calls.is_empty() || plan.asks_room;
@@ -1199,7 +1337,7 @@ impl Gather {
     /// Every ancestor of `id` into `reads`.
     fn ancestors(&mut self, store: &SimStore, id: ObjectId) {
         let mut at = id;
-        while self.walked.insert(at) {
+        while !self.off && self.walked.insert(at) {
             let Some(p) = store.parent(at) else { break };
             self.reads.insert(p);
             at = p;
@@ -1214,7 +1352,7 @@ impl Gather {
     }
 
     fn finish(self, script: ScriptKey) -> Option<Touch> {
-        if self.touched.is_empty() {
+        if self.touched.is_empty() || self.off {
             return None;
         }
         let reads = self.reads.difference(&self.touched).copied().collect();
@@ -1363,6 +1501,9 @@ pub struct StageCtx<'a> {
     pub physics: Option<&'a crate::order::Physics<Field>>,
     /// The world's pinned cycle breaks (3.5), in its order. Empty: the default rule breaks every cycle.
     pub pins: &'a [CyclePin],
+    /// Whether the report names what each script touched and read (3.5a). Only a re-solve of what a change reaches asks
+    /// for it, and it costs a step for each of a script's objects. On unless turned off.
+    pub touches: bool,
 }
 
 impl<'a> StageCtx<'a> {
@@ -1380,27 +1521,9 @@ impl<'a> StageCtx<'a> {
             members: None,
             physics: None,
             pins: &[],
+            touches: true,
         }
     }
-}
-
-/// The radius limit in metres for both script stages, and the grid's cell width.
-const NEAR_RADIUS: f32 = 64.0;
-
-#[derive(Default)]
-struct NearGrid(BTreeMap<[i128; 3], Vec<(ObjectId, Pos)>>);
-
-#[derive(Default)]
-struct NearSnapshot {
-    transforms: Option<BTreeMap<ObjectId, pe_sim::transform::WorldTransform>>,
-    grids: BTreeMap<ComponentId, NearGrid>,
-}
-
-fn near_cell(pos: Pos) -> [i128; 3] {
-    let chunk = pos.chunk_index();
-    let local = (pos - Pos::at_chunk(chunk).expect("a valid position's chunk is valid")).0;
-    let cells_per_chunk = (pe_core::coords::CHUNK / f64::from(NEAR_RADIUS)) as i128;
-    std::array::from_fn(|a| i128::from(chunk[a]) * cells_per_chunk + (local[a] / f64::from(NEAR_RADIUS)) as i128)
 }
 
 /// The host functions over the store as it was at the start of a system call (3.4).
@@ -1409,7 +1532,7 @@ struct StoreServices {
     per_player: Option<Arc<dyn PerPlayer>>,
     reads: Vec<(ComponentId, usize)>,
     bound: Vec<ObjectId>,
-    near: Arc<Mutex<NearSnapshot>>,
+    near: Arc<Mutex<Near>>,
     seed: u64,
     frame: u64,
     /// The script's key and the system's index, folded.
@@ -1471,7 +1594,7 @@ fn read_row(
 fn charge_ancestors(store: &SimStore, object: ObjectId, fuel: &mut i64) -> Result<(), Fault> {
     let mut ancestor = store.parent(object);
     while let Some(id) = ancestor {
-        charge(fuel, 32, "get pose ancestor")?;
+        charge(fuel, work::ANCESTOR, "get pose ancestor")?;
         ancestor = store.parent(id);
     }
     Ok(())
@@ -1532,7 +1655,7 @@ impl Services for StoreServices {
         dst: &mut [u8],
         fuel: &mut i64,
     ) -> Result<u32, Fault> {
-        charge(fuel, 64, "query_near call")?;
+        charge(fuel, work::NEAR, "query_near call")?;
         let Some(&(id, _)) = self.reads.get(component as usize) else {
             return Err(Fault::Other("query_near: undeclared component".into()));
         };
@@ -1540,57 +1663,18 @@ impl Services for StoreServices {
         if self.bound.binary_search(&centre).is_err() {
             return Err(Fault::Other("query_near: centre is outside the batch".into()));
         }
-        if !(0.0..=NEAR_RADIUS).contains(&radius) {
+        if !(0.0..=near::RADIUS).contains(&radius) {
             return Err(Fault::Other("query_near: radius must be in 0..=64 m".into()));
         }
         let cap = dst.len() / NEAR_BYTES;
         if cap == 0 {
             return Ok(0);
         }
-        if self.store.get_raw(ComponentId::TRANSFORM, centre).is_none() {
-            return Ok(0);
-        }
-        let mut snapshot = self.near.lock().expect("script stage runs on one thread");
-        let NearSnapshot { transforms, grids } = &mut *snapshot;
-        if transforms.is_none() {
-            charge(fuel, 64 * self.store.objects().len() as u64, "query_near world transforms")?;
-            *transforms = Some(self.store.world_transforms().into_iter().collect());
-        }
-        let transforms = transforms.as_ref().expect("initialised above");
-        let Some(origin) = transforms.get(&centre) else { return Ok(0) };
-        let column = if id == pose::ID { ComponentId::TRANSFORM } else { id };
-        let grid = match grids.entry(column) {
-            std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
-            std::collections::btree_map::Entry::Vacant(e) => {
-                let (objects, _) = self.store.column_raw(column);
-                charge(fuel, 64 * objects.len() as u64, "query_near index build")?;
-                let mut grid = NearGrid::default();
-                for &object in objects {
-                    if let Some(world) = transforms.get(&object) {
-                        grid.0.entry(near_cell(world.pos)).or_default().push((object, world.pos));
-                    }
-                }
-                e.insert(grid)
-            }
-        };
-        let [cx, cy, cz] = near_cell(origin.pos);
-        let radius_sq = f64::from(radius) * f64::from(radius);
-        let mut hits = Vec::new();
-        for x in cx - 1..=cx + 1 {
-            for y in cy - 1..=cy + 1 {
-                for z in cz - 1..=cz + 1 {
-                    let Some(cell) = grid.0.get(&[x, y, z]) else { continue };
-                    charge(fuel, 16 * cell.len() as u64, "query_near candidates")?;
-                    for &(object, pos) in cell {
-                        let [dx, dy, dz] = (pos - origin.pos).0;
-                        let distance_sq = dx * dx + dy * dy + dz * dz;
-                        if object != centre && distance_sq <= radius_sq {
-                            hits.push((distance_sq, object, [dx, dy, dz]));
-                        }
-                    }
-                }
-            }
-        }
+        charge_ancestors(&self.store, centre, fuel)?;
+        let Some(origin) = self.store.world_transform(centre) else { return Ok(0) };
+        let mut near = self.near.lock().expect("script stage runs on one thread");
+        let mut hits = near.search(&self.store, id, (origin.pos, centre), radius, fuel)?;
+        drop(near);
         let order = |a: &(f64, ObjectId, [f64; 3]), b: &(f64, ObjectId, [f64; 3])| {
             a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1))
         };
@@ -1598,7 +1682,7 @@ impl Services for StoreServices {
             hits.select_nth_unstable_by(cap, order);
             hits.truncate(cap);
         }
-        charge(fuel, 32 * hits.len() as u64, "query_near results")?;
+        charge(fuel, work::NEAR_FOUND * hits.len() as u64, "query_near results")?;
         hits.sort_unstable_by(order);
         let [x, y, z, w] = origin.rot;
         let (records, _) = dst.as_chunks_mut::<NEAR_BYTES>();
@@ -1712,12 +1796,20 @@ pub struct Logic {
     spawns: BTreeMap<ObjectId, u32>,
     /// What the scripts made this frame, against the limits.
     made: Made,
+    /// What they used of the frame's budget (4.5).
+    work: Work,
+    /// What their links used of theirs (3.7).
+    turns: Turns,
+    /// The components a link drives that has objects waiting in this frame.
+    late: Arc<BTreeSet<ComponentId>>,
     /// Scripts that faulted this frame: they run no more systems until the next frame's check of `faulted`.
     faulted_now: BTreeSet<ScriptKey>,
     /// The order in force ([`Rule::FieldGraph`]): computed at a frame's `pre_physics`, when the bound scripts changed.
     order: Option<FrameOrder>,
     /// How many times the order was computed: what's derived from it is computed again only when this moves.
     generation: u64,
+    /// Where the objects are, for `pe.query_near`. No state: it follows whatever store asks.
+    near: Arc<Mutex<Near>>,
 }
 
 impl Logic {
@@ -1729,9 +1821,13 @@ impl Logic {
             frame: None,
             spawns: BTreeMap::new(),
             made: Made::default(),
+            work: Work::default(),
+            turns: Turns::default(),
+            late: Arc::default(),
             faulted_now: BTreeSet::new(),
             order: None,
             generation: 0,
+            near: Arc::default(),
         }
     }
 
@@ -1746,6 +1842,22 @@ impl Logic {
     pub fn remove(&mut self, key: ScriptKey) -> Option<Loaded> {
         let i = self.scripts.binary_search_by_key(&key, |l| l.key).ok()?;
         Some(self.scripts.remove(i))
+    }
+
+    /// Test hook: each link and waiting system forgets once where it is due, as if the change there had been missed.
+    #[doc(hidden)]
+    pub fn spoil_looks(&mut self) {
+        for look in self.scripts.iter_mut().flat_map(|s| s.looks.values_mut()) {
+            look.spoil = true;
+        }
+    }
+
+    /// Test hook: each link and waiting system with objects remembers `gone` too, which no longer exists, as one
+    /// to run on if `due`. Returns how many.
+    #[doc(hidden)]
+    pub fn recall_gone(&mut self, gone: ObjectId, due: bool) -> u32 {
+        let looks = self.scripts.iter_mut().flat_map(|s| s.looks.values_mut());
+        looks.map(|look| look.recall(gone, due) as u32).sum()
     }
 
     pub fn scripts(&self) -> impl Iterator<Item = &Loaded> {
@@ -1817,7 +1929,22 @@ impl Logic {
             }
         }
         let stopped = ctx.faulted.union(&self.faulted_now).copied().collect();
-        Some(call::Calls::new(key, plan, objects, store, lent, stopped, ctx, self.settings, self.made.clone()))
+        let woken = self.work.woken.clone();
+        let (made, late) = (self.made.clone(), Arc::clone(&self.late));
+        Some(call::Calls::new(
+            key,
+            plan,
+            objects,
+            store,
+            lent,
+            stopped,
+            ctx,
+            self.settings,
+            made,
+            woken,
+            late,
+            &self.near,
+        ))
     }
 
     /// The calls of this stage, in order: (script index, plan index).
@@ -1855,12 +1982,18 @@ impl Logic {
         let frame = store.frame();
         if stage == Stage::PrePhysics || self.frame != Some(frame) {
             for s in &mut self.scripts {
-                s.reset();
+                s.begin();
             }
             self.spawns.clear();
             self.made = Made::at_start(store);
+            self.work = Work::at_start(self.settings.fuel_per_step);
+            let run = self.scripts.iter().filter(|l| !ctx.faulted.contains(&l.key));
+            let links = run.flat_map(|l| &l.plans).filter(|p| p.on_change()).count();
+            self.turns = Turns::at_start(self.settings.fuel_per_step, links);
+            self.late = Arc::default();
             self.faulted_now.clear();
             self.frame = Some(frame);
+            self.near.lock().expect("script stage runs on one thread").frame();
             if self.settings.order == Rule::FieldGraph {
                 let none = crate::order::Physics::default();
                 self.plan_order(ctx.physics.unwrap_or(&none), ctx.pins, ctx.faulted);
@@ -1879,12 +2012,20 @@ impl Logic {
         // A script the world has stopped has no place in the order, but still reports its bound objects: whether it is
         // stopped can differ between two histories (re-solve step 4). A system with no stage of its own could have run at
         // either, so it does at both. These joins are not a call's host work.
-        for (si, script) in self.scripts.iter().enumerate().filter(|(_, l)| ctx.faulted.contains(&l.key)) {
+        let stopped = self.scripts.iter_mut().enumerate();
+        let stopped = stopped.filter(|(_, l)| ctx.touches && ctx.faulted.contains(&l.key));
+        for (si, script) in stopped {
             let gather = gathers.entry(si).or_default();
-            for plan in script.plans.iter().filter(|p| !p.method && p.stage.is_none_or(|s| s == stage)) {
-                let objects = bound_objects(store, &script.join(plan), &mut 0);
-                gather.bind(plan, &objects, store);
-                link::follow(plan, &objects, store, ctx.per_player.as_ref(), gather);
+            for pi in 0..script.plans.len() {
+                let plan = script.plans[pi].clone();
+                if plan.method || plan.stage.is_some_and(|s| s != stage) {
+                    continue;
+                }
+                if plan.on_change() {
+                    script.look(pi, &plan, store, ctx.per_player.as_ref(), gather, &mut 0, &mut report);
+                } else {
+                    gather.bind(&plan, &bound_objects(store, &script.join(&plan), &mut 0), store);
+                }
             }
         }
         for (si, pi) in self.calls(stage) {
@@ -1898,25 +2039,46 @@ impl Logic {
                 let key = script.key;
                 // A script's touches gather over all its calls in this stage, which the order may interleave with
                 // other scripts' calls; each script's are reported at the end, in script order, as before.
-                let gather = gathers.entry(si).or_default();
+                let gather = gathers.entry(si).or_insert_with(|| Gather { off: !ctx.touches, ..Gather::default() });
                 let plan = script.plans[pi].clone();
                 // So does one that faulted earlier this frame.
-                let skipped = ctx.faulted.contains(&key) || self.faulted_now.contains(&key);
-                if !skipped
-                    && plan.link.is_some()
-                    && let Some((objects, followed)) = link::settled(script, pi, store, ctx.per_player.as_ref())
-                {
-                    gather.bind(&plan, objects, store);
-                    gather.reads.extend(followed);
+                // Every script does once the budget has run out.
+                let skipped = ctx.faulted.contains(&key) || self.faulted_now.contains(&key) || self.work.over;
+                if skipped && !ctx.touches {
                     continue;
                 }
-                let mut no_steps = 0;
-                let steps = if skipped { &mut no_steps } else { &mut report.join_steps };
-                let objects = bound_objects(store, &script.join(&plan), steps);
-                gather.bind(&plan, &objects, store);
-                let followed = link::follow(&plan, &objects, store, ctx.per_player.as_ref(), gather);
+                let mut steps = 0;
+                let join = script.join(&plan);
+                let mut objects = Vec::new();
+                let rests = if plan.on_change() {
+                    script.look(pi, &plan, store, ctx.per_player.as_ref(), gather, &mut steps, &mut report)
+                } else {
+                    objects = bound_objects(store, &join, &mut steps);
+                    gather.bind(&plan, &objects, store);
+                    false
+                };
                 if skipped {
                     continue;
+                }
+                report.join_steps += steps;
+                if rests {
+                    continue;
+                }
+                // One that waits for a change runs where it is due, in turns.
+                let due = plan.when.as_ref().map(|w| {
+                    let marks = script.marks.expect("bound with marks");
+                    let look = script.looks.get_mut(&pi).expect("brought up to date above");
+                    report.join_steps += look.unsure.len() as u64;
+                    let due = w.due(marks, &look.unsure, store, ctx.per_player.as_ref());
+                    look.unsure = due.runs.iter().copied().chain(due.quiet.iter().map(|r| r.1)).collect();
+                    due
+                });
+                if let Some(due) = &due {
+                    if due.runs.is_empty() && due.quiet.is_empty() {
+                        continue;
+                    }
+                    objects = due.runs.clone();
+                    objects.sort_unstable();
                 }
                 // Lending takes the scripts it can reach out of the list, so this one is found again by its key.
                 let calls = self.lend(key, &plan, &objects, store, ctx);
@@ -1930,15 +2092,64 @@ impl Logic {
                     local: None,
                     calls: calls.as_ref(),
                     room: if plan.creates { self.made.room(key) } else { 0 },
+                    late: is_late(&self.late, &plan),
+                    near: &self.near,
                 };
+                let stage = &mut report;
                 let mut outcome = if plan.link.is_some() {
-                    link::call(script, &plan, pi, &objects, store, checks, &mut report, followed)
+                    let before = stage.waiting;
+                    let mut look = script.looks.remove(&pi).expect("brought up to date above");
+                    let ran = link::call(script, &plan, &mut look, store, checks, stage, &mut self.turns);
+                    script.looks.insert(pi, look);
+                    if stage.waiting > before {
+                        let drives = plan.bound.iter().filter(|b| b.access == Access::Write).map(|b| b.id);
+                        Arc::make_mut(&mut self.late).extend(drives);
+                    }
+                    ran
+                } else if let (Some(when), Some(due)) = (&plan.when, due) {
+                    let marks = script.marks.expect("bound with marks");
+                    let fuel_per_call = settings.fuel_per_call.min(Turns::one(settings.fuel_per_step));
+                    let settings = RunSettings { fuel_per_call, ..settings };
+                    let (mut rows, mut cmds, mut held) = (due.quiet, Vec::new(), Vec::new());
+                    let (mut used, mut ran, mut failed) = (0, 0, None);
+                    for &object in &due.runs {
+                        if !self.turns.another(used) {
+                            break;
+                        }
+                        let mut purse = Purse { work: &mut self.work, payer: key, turn: Some(&mut used) };
+                        let (one, purse) = ([object], &mut purse);
+                        match call_system(script, &plan, &one, store, rate_hz, settings, checks, stage, gather, purse) {
+                            Ok((mut r, c, h)) => {
+                                r.push(when.after(marks, object, store, ctx.per_player.as_ref(), &r));
+                                used += work::written(&r);
+                                rows.append(&mut r);
+                                cmds.extend(c);
+                                held.extend(h);
+                                ran += 1;
+                            }
+                            Err(f) => {
+                                failed = Some(f);
+                                break;
+                            }
+                        }
+                    }
+                    self.turns.end(used);
+                    stage.waiting += (due.runs.len() - ran) as u32;
+                    failed.map_or(Ok((rows, cmds, held)), Err)
                 } else {
-                    call_system(script, &plan, &objects, store, rate_hz, settings, checks, &mut report, gather)
+                    let mut purse = Purse { work: &mut self.work, payer: key, turn: None };
+                    let paid = purse.system(&plan, &join, &objects, store);
+                    let purse = &mut purse;
+                    paid.and_then(|()| {
+                        call_system(script, &plan, &objects, store, rate_hz, settings, checks, stage, gather, purse)
+                    })
                 };
+                let paid = self.turns.settle(&mut self.work, key);
+                outcome = outcome.and_then(|done| paid.map(|()| done));
                 let mut gave = Vec::new();
                 if let Some(calls) = calls {
                     let s = calls.settle();
+                    self.work.woken.extend(s.woken);
                     for l in s.scripts {
                         self.insert(l);
                     }
@@ -1975,7 +2186,8 @@ impl Logic {
                         part.refused.extend(held.into_iter().map(|o| (o, Refused::Guarded(o))));
                         let tag = (script.tag, script.tag_size);
                         let (spawns, made) = (&mut self.spawns, &mut self.made);
-                        let mut a = Apply { spawns, made, tag, report: &mut part, gather: &mut *gather };
+                        let purse = Purse { work: &mut self.work, payer: key, turn: None };
+                        let mut a = Apply { spawns, made, purse, tag, report: &mut part, gather: &mut *gather };
                         // A command, its methods' too, can rewrite a row this call bound: a destroy moves what it orphans, `place_player`
                         // the body. The area holds the row from before that, so the next system copies it in again.
                         let mut given = gave.iter().flat_map(|g| &g.cmds).chain(&cmds);
@@ -1999,9 +2211,13 @@ impl Logic {
                     }
                     Err(f) => Some((key, plan.name.clone(), f)),
                 };
-                if let Some((by, system, fault)) = fault {
+                if fault.is_some() {
                     script.resident.clear();
                     script.resident_ids.clear();
+                }
+                if let Some((_, _, Fault::StepFuel { budget })) = fault {
+                    report.faults.extend(self.run_out(frame, budget));
+                } else if let Some((by, system, fault)) = fault {
                     // Not again if a method of that script trapped in this same call.
                     if self.faulted_now.insert(by) {
                         report.faults.push(FaultReport { script: by, system, frame, fault });
@@ -2009,10 +2225,34 @@ impl Logic {
                 }
             }
         }
+        report.work = self.work.spent();
+        report.turns = self.turns.spent();
+        let shared = self.work.past_half() || self.turns.crowded();
         for (si, script) in self.scripts.iter().enumerate() {
-            report.touches.extend(gathers.remove(&si).unwrap_or_default().finish(script.key));
+            let mut gather = gathers.remove(&si).unwrap_or_default();
+            // Any script could now have decided what this one got to do (3.5a).
+            gather.reads_other |= shared;
+            report.touches.extend(gather.finish(script.key));
         }
+        let mut near = self.near.lock().expect("script stage runs on one thread");
+        (report.near_compared, report.near_missed) = near.counts();
+        drop(near);
         report
+    }
+
+    /// The budget of the step ran out (4.5): the call under way is undone, no script runs until the next frame, and one
+    /// is stopped, unless one already was in this frame: the next has the room that one took.
+    fn run_out(&mut self, frame: Frame, budget: u64) -> Option<FaultReport> {
+        self.work.over = true;
+        if !self.faulted_now.is_empty() {
+            return None;
+        }
+        let activated = |key: &ScriptKey| {
+            self.scripts.binary_search_by_key(key, |l| l.key).map_or(Frame(0), |i| self.scripts[i].activated)
+        };
+        let script = self.work.heaviest_newcomer(activated)?;
+        self.faulted_now.insert(script);
+        Some(FaultReport { script, system: String::new(), frame, fault: Fault::StepFuel { budget } })
     }
 }
 
@@ -2035,6 +2275,16 @@ struct Checks<'a> {
     calls: Option<&'a call::Calls>,
     /// How many more objects the script could make as the call began (4.4).
     room: u32,
+    /// A link that drives something it reads has objects waiting (3.7, [`is_late`]).
+    late: bool,
+    near: &'a Arc<Mutex<Near>>,
+}
+
+/// Whether a link that drives a component `plan` reads, on its own objects or others, is behind: one of `late`.
+fn is_late(late: &BTreeSet<ComponentId>, plan: &Plan) -> bool {
+    let reads = plan.bound.iter().map(|b| b.id).chain(plan.reads_other.iter().map(|r| r.0));
+    let stored = |c: ComponentId| if c == pose::ID { ComponentId::TRANSFORM } else { c };
+    !late.is_empty() && reads.map(stored).any(|c| late.contains(&c))
 }
 
 /// What a call left in one row it may write.
@@ -2098,26 +2348,31 @@ fn call_system(
     checks: Checks<'_>,
     report: &mut StageReport,
     gather: &mut Gather,
+    purse: &mut Purse<'_>,
 ) -> Result<(Rows, Vec<Cmd>, Vec<ObjectId>), Fault> {
     let per_player = checks.per_player;
     let mut held = Vec::new();
     if objects.is_empty() {
         return Ok((Vec::new(), Vec::new(), Vec::new()));
     }
-    // Each bound object's row index in each bound column, by one merge walk per column per call; each batch takes its
-    // slice (the store does not change during the call). A walk per batch from row 0 would grow with the square of
-    // the objects, at a batch size the script chooses.
-    let indices: Vec<Vec<usize>> = (plan.bound.iter())
+    purse.wake(script.key, script.inst.initial_memory())?;
+    script.enter();
+    // Each bound object's row in each bound column, by one walk per column per call that jumps from object to object; each
+    // batch takes its slice (the store does not change during the call).
+    let rows_of: Vec<Vec<&[u8]>> = (plan.bound.iter())
         .map(|b| match b.id {
             pose::ID => Vec::new(),
-            id => row_indices(store.column_raw(id).0, objects, &mut report.join_steps),
+            id => {
+                report.join_steps += objects.len() as u64;
+                let mut rows = store.rows(id);
+                objects.iter().map(|&o| rows.seek(o).expect("bound objects have every bound row")).collect()
+            }
         })
         .collect();
     let registry = store.registry().clone();
     let base = script.manifest.batch_addr as usize;
     let frame = store.frame();
     let system_key = fold_key(&script.key, plan.index);
-    let near = checks.calls.map_or_else(Arc::default, call::Calls::near);
     // The bound components with per-player fields somewhere: their columns are never skipped on copy-in, since the
     // area holds plain reads there, not the store's bytes (7.4).
     let per_column: Vec<bool> = plan.bound.iter().map(|b| per_player.is_some_and(|w| w.any(b.id))).collect();
@@ -2126,7 +2381,7 @@ fn call_system(
         per_player: per_player.cloned(),
         reads: plan.reads_other.clone(),
         bound: chunk.to_vec(),
-        near: Arc::clone(&near),
+        near: Arc::clone(checks.near),
         seed: store.seed(),
         frame: frame.0,
         system_key,
@@ -2150,6 +2405,7 @@ fn call_system(
             cmd: plan.cmd_at,
             cmd_cap: plan.cmd_cap,
             cmd_len: 0,
+            late: checks.late as u32,
             ..BatchHeader::default()
         };
         header.columns[..plan.columns.len()].copy_from_slice(&plan.columns);
@@ -2157,6 +2413,13 @@ fn call_system(
         // too, so the columns are copied in afresh, never trusted from memory the reset just wiped (@iter-bench).
         if settings.reset == Reset::PerCall {
             script.reset();
+            script.enter();
+        }
+        // Run C pays for the batches an ordinary run would make, not for one of its own per row, so that the budget
+        // (4.5) runs out in both or in neither.
+        let from = batch_no * per_batch;
+        if from.is_multiple_of(plan.rows) {
+            purse.batch(&plan.bound, plan.rows.min(objects.len() - from))?;
         }
         let same_ids = settings.skip_unchanged && script.resident_ids == chunk;
         let mem = script.inst.memory_mut();
@@ -2167,15 +2430,12 @@ fn call_system(
             area[at..at + 16].copy_from_slice(&bytes_of(id));
         }
         // Where this batch's rows sit in each bound column: batches are consecutive slices of `objects`.
-        let lo = batch_no * per_batch;
-        let places: Vec<Place> = indices
-            .iter()
-            .map(|ix| if ix.is_empty() { Place::Rows(&[]) } else { place(&ix[lo..lo + chunk.len()]) })
-            .collect();
+        let batch: Vec<&[&[u8]]> =
+            rows_of.iter().map(|r| if r.is_empty() { &r[..] } else { &r[from..from + chunk.len()] }).collect();
         report.batches += 1;
         // What the plain reads replaced, per bound column and row, for the write-back (7.4).
         let mut substituted: Vec<Vec<(usize, feed::Substituted)>> = vec![Vec::new(); plan.bound.len()];
-        for (bi, ((b, &at), pl)) in plan.bound.iter().zip(&plan.columns).zip(&places).enumerate() {
+        for (bi, ((b, &at), rows)) in plan.bound.iter().zip(&plan.columns).zip(&batch).enumerate() {
             let bytes = b.size * chunk.len();
             let held = Resident { at, id: b.id, bytes };
             if same_ids && !per_column[bi] && script.resident.contains(&held) {
@@ -2190,15 +2450,8 @@ fn call_system(
                 report.copied_in += bytes as u64;
                 continue;
             }
-            let col = store.column_raw(b.id).1;
-            match pl {
-                // The chunk's rows are one run of the column: one copy.
-                Place::Run(first) => area[at..at + bytes].copy_from_slice(&col[first * b.size..][..bytes]),
-                Place::Rows(ix) => {
-                    for (k, &i) in ix.iter().enumerate() {
-                        area[at + b.size * k..][..b.size].copy_from_slice(&col[i * b.size..][..b.size]);
-                    }
-                }
+            for (k, row) in rows.iter().enumerate() {
+                area[at + b.size * k..][..b.size].copy_from_slice(row);
             }
             if let Some(hidden) = unseen(&registry, b.id) {
                 (0..chunk.len()).for_each(|k| area[at + b.size * k..][hidden.clone()].fill(0));
@@ -2221,15 +2474,22 @@ fn call_system(
             report.fp_resets += 1;
         }
         script.inst.set_services(Box::new(services(chunk)));
-        let ran = script.inst.run_system(plan.index, batch_no as u32, settings.fuel_per_call);
+        let given = settings.fuel_per_call.min(purse.left());
+        let ran = script.inst.run_system(plan.index, batch_no as u32, given);
         script.inst.set_services(Box::new(NoServices));
         report.calls += 1;
+        let paid = purse.ran(&ran, given);
         report.fuel += match ran {
             Ok(used) => used,
             Err(Fault::Fuel { budget } | Fault::HostFuel { budget, .. }) => budget,
             Err(_) => 0,
         };
+        // Out of what the step had left, not of what one call may have.
+        if given < settings.fuel_per_call && matches!(ran, Err(Fault::Fuel { .. } | Fault::HostFuel { .. })) {
+            return Err(Fault::StepFuel { budget: settings.fuel_per_step });
+        }
         ran?;
+        paid?;
 
         // A written per-player field the script left as it read it keeps its base value: put the base back before the
         // comparison, so only a real write sets it (7.4, Q-A3 (a)).
@@ -2244,55 +2504,30 @@ fn call_system(
         // Read back: the changed rows of the write columns, each validated, and the commands.
         let area = &script.inst.memory()[base..base + script.manifest.batch_cap as usize];
         let mut skipped = false;
-        for ((b, &at), pl) in plan.bound.iter().zip(&plan.columns).zip(&places) {
+        for ((b, &at), olds) in plan.bound.iter().zip(&plan.columns).zip(&batch) {
             if b.access != Access::Write {
                 continue;
             }
             let desc = registry.get(b.id).expect("bound at bind");
-            let col = store.column_raw(b.id).1;
-            let (at, n) = (at as usize, chunk.len());
-            let old_row = |k: usize| -> &[u8] {
-                let i = match pl {
-                    Place::Run(first) => first + k,
-                    Place::Rows(ix) => ix[k],
-                };
-                &col[i * b.size..][..b.size]
-            };
-            // Rows whose bytes may have changed: with a run, whole 256-byte blocks that compare equal are skipped
-            // (3.3a: one memcmp per unchanged block); otherwise every row is compared.
-            let mut changed = Vec::new();
-            match pl {
-                Place::Run(first) => {
-                    let (new, old) = (&area[at..at + n * b.size], &col[first * b.size..][..n * b.size]);
-                    let mut k = 0;
-                    for start in (0..new.len()).step_by(WRITE_BLOCK) {
-                        let end = (start + WRITE_BLOCK).min(new.len());
-                        if new[start..end] == old[start..end] {
-                            continue;
-                        }
-                        k = k.max(start / b.size);
-                        while k < n && k * b.size < end {
-                            changed.push(k);
-                            k += 1;
-                        }
-                    }
+            for (k, (&old, &object)) in olds.iter().zip(chunk).enumerate() {
+                let new = &area[at as usize + b.size * k..][..b.size];
+                if new == old {
+                    continue;
                 }
-                Place::Rows(_) => changed.extend(0..n),
-            }
-            for k in changed {
-                let new = &area[at + b.size * k..][..b.size];
-                match check_row(&script.engine, b, desc, chunk[k], old_row(k), new, checks)? {
+                match check_row(&script.engine, b, desc, object, old, new, checks)? {
                     Written::Same => {}
                     // The area no longer equals the store there, so this batch leaves nothing resident.
                     Written::Held => {
-                        held.push(chunk[k]);
+                        held.push(object);
                         skipped = true;
                     }
-                    Written::New => rows.push((b.id, chunk[k], new.to_vec())),
+                    Written::New => rows.push((b.id, object, new.to_vec())),
                 }
             }
         }
-        parse_commands(script, plan, store, chunk, given_commands(plan, area)?, rate_hz, &mut cmds, gather)?;
+        let given = given_commands(plan, area)?;
+        purse.records(given.len())?;
+        parse_commands(script, plan, store, chunk, given, rate_hz, &mut cmds, gather)?;
 
         // The write columns, compared row by row above, now equal the store for these ids once the call's rows are
         // written (all or none of them). The read columns are not trusted: nothing stops a script from writing
@@ -2312,60 +2547,16 @@ fn call_system(
     Ok((rows, cmds, held))
 }
 
-/// The write-back's comparison block (logic.md 3.3a, measured: 256 B blocks against 0.62-0.68 ms by row).
-const WRITE_BLOCK: usize = 256;
-
-/// Where a batch's objects sit in one column: one run starting at a row index, or each row's index.
-enum Place<'a> {
-    Run(usize),
-    Rows(&'a [usize]),
-}
-
-/// A batch's row indices in one column (strictly increasing): one run if they are contiguous.
-fn place(ix: &[usize]) -> Place<'_> {
-    match ix.first() {
-        Some(&first) if ix.last() == Some(&(first + ix.len() - 1)) => Place::Run(first),
-        _ => Place::Rows(ix),
-    }
-}
-
-/// The row index of each of `objects` (sorted, every one with a row here) in a column whose sorted ids are `ids`: one
-/// merge walk, its steps added to `steps`. The check is one compare per row, kept in release: a broken invariant
-/// would otherwise copy another object's row.
-fn row_indices(ids: &[ObjectId], objects: &[ObjectId], steps: &mut u64) -> Vec<usize> {
-    let mut ix = Vec::with_capacity(objects.len());
-    let mut i = 0;
-    for &id in objects {
-        while ids[i] < id {
-            i += 1;
-        }
-        assert_eq!(ids[i], id, "bound objects have every bound row");
-        ix.push(i);
-        i += 1;
-    }
-    *steps += i as u64;
-    ix
-}
-
-/// The store's objects with every bound component, in id order: the smallest bound column's ids, filtered by a merge
-/// walk through each other bound column (N12).
+/// The store's objects with every bound component, in id order: the smallest bound column's, of which each other column is
+/// asked, so they cost what the objects of the smallest are, however long the others.
 fn bound_objects(store: &SimStore, bound: &[ComponentId], steps: &mut u64) -> Vec<ObjectId> {
     let Some(&first) = bound.iter().min_by_key(|&&c| store.count(c)) else { return Vec::new() };
-    let mut out: Vec<ObjectId> = store.column_raw(first).0.to_vec();
+    let mut out: Vec<ObjectId> = store.rows(first).map(|(id, _)| id).collect();
     *steps += out.len() as u64;
-    for &c in bound {
-        if c == first || out.is_empty() {
-            continue;
-        }
-        let ids = store.column_raw(c).0;
-        let mut j = 0;
-        out.retain(|&id| {
-            while j < ids.len() && ids[j] < id {
-                j += 1;
-            }
-            j < ids.len() && ids[j] == id
-        });
-        *steps += j as u64;
+    for &c in bound.iter().filter(|&&c| c != first) {
+        *steps += out.len() as u64;
+        let mut rows = store.rows(c);
+        out.retain(|&id| rows.seek(id).is_some());
     }
     out
 }
@@ -2569,6 +2760,8 @@ fn no_world() -> Fault {
 struct Apply<'r> {
     spawns: &'r mut BTreeMap<ObjectId, u32>,
     made: &'r mut Made,
+    /// What the commands cost goes to the script whose call it was, a method's too.
+    purse: Purse<'r>,
     /// The tag of the script whose commands these are, and its row size.
     tag: (ComponentId, usize),
     report: &'r mut StageReport,
@@ -2591,10 +2784,16 @@ impl Apply<'_> {
         cmds: Vec<Cmd>,
     ) -> Result<(), (ScriptKey, String, Fault)> {
         let own = |f| (key, plan.name.clone(), f);
-        for (c, id, row) in rows {
-            store.insert_raw(c, id, &row).map_err(|e| own(Fault::Other(format!("write-back: {e}"))))?;
-            self.report.written.push((c, id));
+        // Those of one that takes turns are paid for already (`work::Turns`).
+        if !plan.on_change() {
+            self.purse.rows(&rows).map_err(own)?;
         }
+        // A batch's rows of one component go in together.
+        for run in rows.chunk_by(|a, b| a.0 == b.0 && a.1 < b.1) {
+            let together: Vec<(ObjectId, &[u8])> = run.iter().map(|(_, id, row)| (*id, &row[..])).collect();
+            store.insert_rows(run[0].0, &together).map_err(|e| own(Fault::Other(format!("write-back: {e}"))))?;
+        }
+        self.report.written.extend(rows.iter().map(|(c, id, _)| (*c, *id)));
         let tag = self.tag;
         for call::Gave { script, method, tag, cmds } in gave {
             self.tag = tag;
@@ -2617,6 +2816,7 @@ impl Apply<'_> {
         for cmd in cmds {
             match cmd {
                 Cmd::Create { spawner, component, row } => {
+                    self.purse.command(0, 1)?;
                     if !self.has_room(key, spawner, 1) {
                         continue;
                     }
@@ -2632,13 +2832,15 @@ impl Apply<'_> {
                     self.report.created.push((id, spawner));
                     self.made.add(key, 1);
                 }
-                Cmd::Destroy(id) => self.destroy(store, ctx, id),
+                Cmd::Destroy(id) => self.destroy(store, ctx, id)?,
                 Cmd::Emit { index, object, bytes } => {
+                    self.purse.command(0, 0)?;
                     let e = Event { script: key, system: system.into(), index, object, bytes };
                     self.report.events.push(e);
                 }
                 Cmd::Copy { spawner, source, at, rot, linear, angular } => {
                     let acts = ctx.acts.ok_or_else(no_world)?;
+                    self.purse.command(0, 0)?;
                     // The ids come from the same per-spawner count as a create's, so a system that creates and copies
                     // in one frame never derives one twice (@world-model).
                     // It reads the source's subtree (its rows, what it may not carry) and ancestors (its world pose and
@@ -2646,12 +2848,15 @@ impl Apply<'_> {
                     if store.exists(source) {
                         let subtree = store.subtree(source);
                         let size = subtree.len();
+                        // Paid whether or not it goes ahead: the walk is done.
+                        self.purse.command(size, 0)?;
                         self.gather.reads.extend(subtree);
                         self.gather.ancestors(store, source);
                         // Refused before it draws its ids.
                         if !self.has_room(key, spawner, u32::try_from(size).unwrap_or(u32::MAX)) {
                             continue;
                         }
+                        self.purse.command(0, size)?;
                     }
                     let (spawns, gather, line) = (&mut *self.spawns, &mut *self.gather, ctx.line);
                     // Each id is touched as it is drawn: a copy refused for a taken id was so by its state.
@@ -2676,6 +2881,7 @@ impl Apply<'_> {
                     }
                 }
                 Cmd::Velocity { object, linear, angular } => {
+                    self.purse.command(1, 0)?;
                     let acts = ctx.acts.ok_or_else(no_world)?;
                     match acts.velocity(store, object) {
                         Ok(()) => self.report.launched.push(Launch { object, linear, angular }),
@@ -2684,6 +2890,7 @@ impl Apply<'_> {
                 }
                 Cmd::Draw { .. } => return Err(Fault::BadCommand("draw: not a local pass".into())),
                 Cmd::Place { body, feet } => {
+                    self.purse.command(1, 0)?;
                     let acts = ctx.acts.ok_or_else(no_world)?;
                     match acts.place(store, body, feet) {
                         Ok(()) => self.report.placed.push(body),
@@ -2721,12 +2928,13 @@ impl Apply<'_> {
     /// Destroy what carries the script's tag at and beneath `id` (3.3). Refused whole if the guard holds any object
     /// of the subtree. Objects beneath it without the tag are not taken: each topmost one becomes a root in place
     /// (the orphan rule, world-model.md 7.5), with what is beneath it.
-    fn destroy(&mut self, store: &mut SimStore, ctx: &mut StageCtx<'_>, id: ObjectId) {
+    fn destroy(&mut self, store: &mut SimStore, ctx: &mut StageCtx<'_>, id: ObjectId) -> Result<(), Fault> {
         // Already gone (an earlier command this frame) is not an error: the same on every machine.
         if !store.exists(id) {
-            return;
+            return self.purse.command(0, 0);
         }
         let subtree = store.subtree(id);
+        self.purse.command(subtree.len(), 0)?;
         // The destroy reads the whole subtree (the tag, the guard) and the target's ancestors (an orphan keeps its
         // world pose), whether or not it goes ahead; what it removes or orphans is touched below.
         self.gather.reads.extend(subtree.iter().copied());
@@ -2748,8 +2956,9 @@ impl Apply<'_> {
             && let Some(&g) = removed.iter().find(|&&x| guard(x))
         {
             self.report.refused.push((id, Refused::Guarded(g)));
-            return;
+            return Ok(());
         }
+        self.purse.removed(subtree.len())?;
         // The orphaning and the destroy are one step: a refusal of either undoes both (design-reviewer).
         let snapshot = store.clone();
         let mut orphaned = Vec::new();
@@ -2786,5 +2995,6 @@ impl Apply<'_> {
                 self.report.refused.push((id, r));
             }
         }
+        Ok(())
     }
 }

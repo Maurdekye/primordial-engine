@@ -236,6 +236,13 @@ impl Ctx<'_, '_> {
         (self.batch.header.frame / r) as f32 + (self.batch.header.frame % r) as f32 / r as f32
     }
 
+    /// Whether a pure link that drives something this system reads is behind: it is due on more objects than may run in
+    /// one step, and some still wait for their turn (3.7). Their fields hold what stood there before, in most cases the
+    /// value the link gave last. It says nothing of a link that runs after this system.
+    pub fn late(&self) -> bool {
+        self.batch.header.late != 0
+    }
+
     /// The bound object.
     pub fn me(&self) -> ObjectId {
         self.me
@@ -872,6 +879,14 @@ impl ValuesArea<'_> {
 /// step's: `read: [prev h: Health { hp }]`. A binding without a list uses its whole component. The row's type is the
 /// whole component either way.
 ///
+/// **`when: [Bell { pulls }]`, right after `stage`, makes it wait** (logic.md 3.5b, SDK 5): it runs on an object only when
+/// one of those fields has changed there since it last ran, instead of in every step. An object it has never seen counts
+/// as seen, so a first value starts nothing. What it writes itself doesn't start it again. The fields are ones of its
+/// `read:` or `write:` lists; without braces, any field of the component counts. A value that changes and changes back
+/// between two steps is missed, so count events upwards. The rest of what it reads, the time and other objects, starts
+/// nothing. It costs nothing on objects where nothing changed, so prefer it wherever a script would otherwise check in every
+/// step whether something happened.
+///
 /// `stage: Frame` makes it a per-frame system, and the whole script a local one (logic.md 7.5): it runs once per
 /// display frame on each player's own machine, gets `ctx.elapsed_s()`, and writes only that player's own values, so a
 /// written field of the script's own components must be `#[decoupled]` or `#[desynchronized]`.
@@ -892,12 +907,12 @@ impl ValuesArea<'_> {
 /// ```
 #[macro_export]
 macro_rules! system {
-    ($(#[$m:meta])* fn $name:ident (stage: $stage:ident, read: [$($r:tt)*], write: [$($w:tt)*] $(, reads: [$($o:tt)*])? $(, creates: $creates:literal)? $(, physics: $physics:literal)? $(, emits: [$($ev:literal),* $(,)?])? $(, members: $members:literal)? $(, draws: $draws:literal)? $(, calls: [$($call:ty),* $(,)?])?) |$ctx:ident, $me:ident| $body:block) => {
+    ($(#[$m:meta])* fn $name:ident (stage: $stage:ident, $(when: [$($wt:ty $({ $($wf:ident),+ $(,)? })?),+ $(,)?],)? read: [$($r:tt)*], write: [$($w:tt)*] $(, reads: [$($o:tt)*])? $(, creates: $creates:literal)? $(, physics: $physics:literal)? $(, emits: [$($ev:literal),* $(,)?])? $(, members: $members:literal)? $(, draws: $draws:literal)? $(, calls: [$($call:ty),* $(,)?])?) |$ctx:ident, $me:ident| $body:block) => {
         $crate::__pe_system! {
             @read [] [$($r)*]
             @write [] [$($w)*]
             @other [] [$($($o)*)?]
-            @rest { $(#[$m])* fn $name ($stage) creates [$($creates)?] physics [$($physics)?] emits [$($($ev),*)?] members [$($members)?] draws [$($draws)?] calls [$($($call),*)?] |$ctx, $me| $body }
+            @rest { $(#[$m])* fn $name ($stage) when [$($(($wt [$($($wf)+)?]))+)?] creates [$($creates)?] physics [$($physics)?] emits [$($($ev),*)?] members [$($members)?] draws [$($draws)?] calls [$($($call),*)?] |$ctx, $me| $body }
         }
     };
 }
@@ -1238,7 +1253,7 @@ macro_rules! __pe_system {
     (@read [$(($rp:ident $rn:ident : $rt:ty [$($rf:tt)*]))*] []
      @write [$(($wn:ident : $wt:ty [$($wf:tt)*]))*] []
      @other [$(($op:ident $ot:ty))*] []
-     @rest { $(#[$m:meta])* fn $name:ident ($stage:ident) creates [$($creates:literal)?] physics [$($physics:literal)?] emits [$($ev:literal),*] members [$($members:literal)?] draws [$($draws:literal)?] calls [$($call:ty),*] |$ctx:ident, $me:ident| $body:block }) => {
+     @rest { $(#[$m:meta])* fn $name:ident ($stage:ident) when [$(($ht:ty [$($hf:ident)*]))*] creates [$($creates:literal)?] physics [$($physics:literal)?] emits [$($ev:literal),*] members [$($members:literal)?] draws [$($draws:literal)?] calls [$($call:ty),*] |$ctx:ident, $me:ident| $body:block }) => {
         $(#[$m])*
         #[allow(non_snake_case)]
         pub mod $name {
@@ -1273,6 +1288,7 @@ macro_rules! __pe_system {
                     members: false $(|| $members)?,
                     draws: false $(|| $draws)?,
                     calls: &[$(<$call as $crate::guest::Method>::CALL),*],
+                    when: &[$((<$ht as $crate::component::Component>::NAME, $crate::__pe_grain!(@when $ht; $($hf)*))),*],
                     ..$crate::manifest::SystemInfo::EMPTY
                 },
                 run,
@@ -1353,6 +1369,15 @@ macro_rules! __pe_grain {
     (@own $n:ident) => { None };
     (@prev prev) => { true };
     (@prev now) => { false };
+    // `when:`: no list is the whole component.
+    (@when $t:ty;) => {
+        $crate::manifest::Fields::All
+    };
+    (@when $t:ty; $($f:ident)+) => {
+        $crate::manifest::Fields::List(&$crate::manifest::sorted([
+            $($crate::manifest::field(<$t as $crate::component::Component>::FIELDS, stringify!($f))),+
+        ]))
+    };
     // `read:`: no list (`*` here) is the whole component; a list is reads only; empty braces don't build.
     (@read $p:ident $t:ty; *) => {
         $crate::manifest::Grain::read($crate::__pe_grain!(@prev $p), $crate::manifest::Fields::All)

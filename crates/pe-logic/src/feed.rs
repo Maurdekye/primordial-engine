@@ -72,6 +72,11 @@ pub struct Published<'a> {
 pub trait PerPlayer: Send + Sync {
     /// Whether any object has a per-player field of `component`: the runner skips the rest for most columns.
     fn any(&self, component: ComponentId) -> bool;
+    /// The objects with a per-player field of `component` of their own, in id order; `None` where every object's may be
+    /// one. So a walk of the per-player rows needn't go over a whole table.
+    fn objects(&self, _component: ComponentId) -> Option<Vec<ObjectId>> {
+        None
+    }
     /// The per-player fields of `component` (of `fields` fields) on `object`, by field index. The runner asks once
     /// per row of a column, so this costs a lookup or two a field, not a walk of every object's rows.
     fn fields(&self, object: ObjectId, component: ComponentId, fields: u16) -> Vec<PerField>;
@@ -83,6 +88,15 @@ pub trait PerPlayer: Send + Sync {
     fn holder(&self, object: ObjectId) -> Option<MemberKey>;
     /// `object`'s owner, if it has one.
     fn owner(&self, object: ObjectId) -> Option<MemberKey>;
+    /// The objects of which a per-player field may read otherwise than under `was`, an earlier or a later snapshot; `None`
+    /// if any object's may. It may name too many, never too few.
+    fn changed(&self, _was: &dyn PerPlayer) -> Option<Vec<ObjectId>> {
+        None
+    }
+    /// Itself, for [`PerPlayer::changed`] to tell its own kind by.
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        None
+    }
 }
 
 /// The field's bytes a shared script's plain read gives, for a field whose stored (base) bytes are `base`.

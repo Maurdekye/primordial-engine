@@ -38,12 +38,13 @@
 
 use bytemuck::{Pod, Zeroable};
 use core::mem::offset_of;
-use std::sync::Arc;
 
 use pe_core::coords::{Offset, Pos};
+use pe_core::idmap::IdTree;
 use pe_core::{Error, ObjectId};
 
-use crate::column::Passed;
+use crate::column::Block;
+use crate::hierarchy::Node;
 use crate::registry::{Component, ComponentId, FieldDesc, FieldKind};
 use crate::schedule::TickCtx;
 use crate::store::SimStore;
@@ -344,26 +345,19 @@ impl SimStore {
         out
     }
 
-    /// For every row of the Transform column, in column order, whether the object has a frame. One
-    /// depth-first pass from the roots (review P21R-2).
-    pub(crate) fn transform_frame_flags(&self) -> Vec<bool> {
-        let ids = self.column::<Transform>().0;
-        let mut flags = vec![false; ids.len()];
-        let roots: Vec<ObjectId> = self.roots().collect();
-        let mut stack: Vec<(ObjectId, bool)> = roots.into_iter().map(|r| (r, false)).collect();
+    /// The objects with a `Transform` that have a frame, in id order. One depth-first pass from the roots (review P21R-2).
+    pub(crate) fn framed(&self) -> Vec<ObjectId> {
+        let mut out = Vec::new();
+        let mut stack: Vec<(ObjectId, bool)> = self.roots().map(|r| (r, false)).collect();
         while let Some((id, above)) = stack.pop() {
-            let here = match ids.binary_search(&id) {
-                Ok(i) => {
-                    flags[i] = above;
-                    true
-                }
-                Err(_) => false,
-            };
-            for k in self.children(id) {
-                stack.push((k, above || here));
+            let here = self.has::<Transform>(id);
+            if here && above {
+                out.push(id);
             }
+            stack.extend(self.children(id).map(|k| (k, above || here)));
         }
-        flags
+        out.sort_unstable();
+        out
     }
 
     /// The world transform of one object, composed from the top down. `None` if it has no `Transform`, or if its
@@ -467,6 +461,48 @@ impl SimStore {
         Ok(())
     }
 
+    /// Writes the `Transform`s of many roots in one pass: of each of `ids` (rising, none twice) that is a root with a
+    /// `Transform`, `place` gets its place in `ids` and its row, and gives the new one, or `None` to leave it. As
+    /// [`SimStore::insert`] for each, but nothing is noted as read: for trusted code that writes many (the physics
+    /// write-back). Returns, as places in `ids`, those that aren't roots or don't exist, with nothing done for them, and
+    /// those not written: no `Transform`, `None` given, or a value outside the limits.
+    ///
+    /// A row written here needs no maintenance pass, so [`SimStore::maintain_transforms`] doesn't look at it again.
+    pub fn place_roots(
+        &mut self,
+        ids: &[ObjectId],
+        mut place: impl FnMut(usize, &Transform) -> Option<Transform>,
+    ) -> (Vec<usize>, Vec<usize>) {
+        let mut roots = self.roots.iter();
+        let (here, others): (Vec<usize>, Vec<usize>) = (0..ids.len()).partition(|&k| roots.seek(ids[k]).is_some());
+        let at: Vec<ObjectId> = here.iter().map(|&k| ids[k]).collect();
+        // What a pass would look at so far. Then it holds no copy of the rows, which a write would have to spare.
+        self.owe_maintenance();
+        let seen = self.maintenance.seen.take();
+        let (mut written, mut again) = (vec![false; at.len()], Vec::new());
+        if let Some(col) = self.columns.get_mut(&ComponentId::TRANSFORM).filter(|_| !at.is_empty()) {
+            let nodes = seen.map(|(nodes, places)| {
+                drop(places);
+                nodes
+            });
+            col.rows_mut(&at, |n, row| {
+                let row = bytemuck::from_bytes_mut::<Transform>(row);
+                let Some(t) = place(here[n], row).filter(|t| t.validate(false).is_ok()) else { return };
+                if maintained(&t, false) != t {
+                    again.push(at[n]);
+                }
+                (*row, written[n]) = (t, true);
+            });
+            self.maintenance.seen = nodes.map(|nodes| (nodes, col.rows.clone()));
+        } else {
+            self.maintenance.seen = seen;
+        }
+        self.maintenance.owed.extend(again);
+        let done: Vec<ObjectId> = at.iter().zip(&written).filter(|(_, w)| **w).map(|(id, _)| *id).collect();
+        self.touch_rising(&done);
+        (others, here.into_iter().zip(written).filter(|(_, w)| !w).map(|(k, _)| k).collect())
+    }
+
     /// Removes a `Transform` (a data edit: objects below keep their local values in the frame above).
     pub(crate) fn remove_transform(&mut self, id: ObjectId) -> Result<bool, Error> {
         Ok(self.drop_row(ComponentId::TRANSFORM, id))
@@ -517,81 +553,128 @@ impl SimStore {
     /// limits, and repairs any `Transform` outside them (written through `get_mut`; review P21R-5). Returns
     /// how many rows it changed.
     ///
-    /// It goes over the rows written since the last pass, or over all of them where that is an eighth or more. Only a
-    /// change of the hierarchy, or of which objects have a `Transform`, costs a walk of the tree too (`Maintenance`,
-    /// below). The result is always that of a pass that keeps nothing; debug builds check it.
+    /// It looks at the transforms written since the last pass, and at those that an edit of the hierarchy since then can
+    /// have given a frame or taken it from ([`Maintenance`]), so it costs what changed. The first pass goes over all. The
+    /// result is always that of a pass over all; debug builds check it.
     ///
-    /// As a system it must run **after** every system that writes transforms through `get_mut` or
-    /// `column_mut`: schedule it last (review P21S-3), so every state that is snapshotted or sent to a
-    /// joiner has been repaired.
+    /// As a system it must run **after** every system that writes transforms through `get_mut`: schedule it last (review
+    /// P21S-3), so every state that is snapshotted or sent to a joiner has been repaired.
     pub fn maintain_transforms(&mut self) -> usize {
         #[cfg(debug_assertions)]
         let full = {
             let mut s = self.clone();
             s.maintenance = Maintenance::default();
-            if let Some(col) = s.columns.get_mut(&ComponentId::TRANSFORM) {
-                col.passed = None;
-            }
             (s.maintain_transforms_kept(), s)
         };
         let changed = self.maintain_transforms_kept();
         #[cfg(debug_assertions)]
         {
+            assert_eq!(changed, full.0, "the maintenance pass changed as many rows as one over all");
             // As bytes: a NaN is not equal to itself.
-            let rows = |s: &SimStore| s.column_raw(ComponentId::TRANSFORM).1.to_vec();
-            assert_eq!(changed, full.0, "the maintenance pass changed as many rows as one that keeps nothing");
-            assert!(rows(self) == rows(&full.1), "and left the same rows");
+            assert!(self.same_rows(&full.1, ComponentId::TRANSFORM), "and left the same rows");
         }
         changed
     }
 
     /// [`SimStore::maintain_transforms`], with what [`Maintenance`] keeps.
-    fn maintain_transforms_kept(&mut self) -> usize {
-        let (_, nodes) = self.column_gens(ComponentId::NODE);
-        let (members, _) = self.column_gens(ComponentId::TRANSFORM);
-        let Some(col) = self.columns.get_mut(&ComponentId::TRANSFORM) else { return 0 };
-        // From here on the column notes what is written, this pass's own changes among them.
-        let last = col.passed.replace(Passed { nodes, written: Arc::default() }).filter(|p| p.nodes == nodes);
-        if last.as_ref().is_some_and(|p| p.written.is_empty()) {
-            return 0;
-        }
-        if self.maintenance.flags_of != Some((nodes, members)) {
-            self.maintenance.flags = Arc::new(self.transform_frame_flags());
-            self.maintenance.flags_of = Some((nodes, members));
-        }
-        let (ids, transforms) = self.column::<Transform>();
-        let flags = &self.maintenance.flags;
-        let look = |i: usize| {
-            let n = maintained(&transforms[i], flags[i]);
-            (n != transforms[i]).then_some((ids[i], n))
+    pub(crate) fn maintain_transforms_kept(&mut self) -> usize {
+        self.owe_maintenance();
+        let (nodes, places) = self.maintained_rows();
+        // The rows it looks at come in id order, so it walks both tables instead of looking each one up.
+        let (mut place, mut node) = (places.iter(), nodes.iter());
+        let mut check = |id: ObjectId, has_frame: &dyn Fn(Option<&Node>) -> bool| {
+            let t = bytemuck::from_bytes::<Transform>(place.seek(id)?);
+            let n = maintained(t, has_frame(node.seek(id).map(bytemuck::from_bytes)));
+            (n != *t).then_some((id, n))
         };
-        let changed: Vec<(ObjectId, Transform)> = match last {
-            Some(p) => {
-                // In the column's order, each once, as a pass over all of it.
-                let mut at: Vec<usize> = p.written.iter().filter_map(|id| ids.binary_search(id).ok()).collect();
-                at.sort_unstable();
-                at.dedup();
-                at.into_iter().filter_map(look).collect()
+        let mut look = std::mem::take(&mut self.maintenance.owed);
+        look.sort_unstable();
+        look.dedup();
+        let changed: Vec<(ObjectId, Transform)> = self.unrecorded(|| match &self.maintenance.seen {
+            Some(_) => {
+                // A root has no frame, which its own row says.
+                let below = |n: Option<&Node>| n.is_some_and(|n| n.parent.some().is_some());
+                look.into_iter().filter_map(|id| check(id, &|n| below(n) && self.frame_of(id).is_some())).collect()
             }
-            None => (0..ids.len()).filter_map(look).collect(),
-        };
+            None => {
+                let framed = self.framed();
+                places.keys().filter_map(|&id| check(id, &|_| framed.binary_search(&id).is_ok())).collect()
+            }
+        });
         for (id, t) in &changed {
             self.put_row(ComponentId::TRANSFORM, *id, bytemuck::bytes_of(t));
         }
+        // The next pass looks at those again, as one over all does. It has seen the rows with its own writes: were they
+        // kept as before them, a row set back to what it was then (a repair) would look unchanged.
+        self.maintenance.seen = Some(self.maintained_rows());
+        self.maintenance.owed = changed.iter().map(|(id, _)| *id).collect();
         changed.len()
+    }
+
+    /// The `Node` and the `Transform` rows, as [`Maintenance`] keeps them.
+    fn maintained_rows(&self) -> (IdTree<Block>, IdTree<Block>) {
+        let now = |c: ComponentId| self.columns.get(&c).map_or_else(IdTree::new, |col| col.rows.clone());
+        (now(ComponentId::NODE), now(ComponentId::TRANSFORM))
+    }
+
+    /// Notes what a pass would have to look at now, and that it has seen the rows as they are. Nothing before the first
+    /// pass, which goes over all.
+    fn owe_maintenance(&mut self) {
+        let (nodes, places) = self.maintained_rows();
+        let Some((had, was)) = &self.maintenance.seen else { return };
+        if had.ptr_eq(&nodes) && was.ptr_eq(&places) {
+            return;
+        }
+        let look = self.unrecorded(|| self.to_maintain(had, &nodes, was, &places));
+        self.maintenance.owed.extend(look);
+        self.maintenance.seen = Some((nodes, places));
+    }
+
+    /// The transforms a pass has to look at after one that saw the `Node` rows `had` and the `Transform` rows `was`: those
+    /// written since, and those whose object may have a frame now and had none, or the other way round. In no order, and one
+    /// may come twice.
+    fn to_maintain(
+        &self,
+        had: &IdTree<Block>,
+        nodes: &IdTree<Block>,
+        was: &IdTree<Block>,
+        places: &IdTree<Block>,
+    ) -> Vec<ObjectId> {
+        let mut look = Vec::new();
+        was.diff(places, |id, before, after| {
+            look.extend(after.is_some().then_some(id));
+            // An object that got a `Transform` is a frame now for those below it, and one that lost it no longer is.
+            if before.is_some() != after.is_some() {
+                look.extend(self.frame_children(id));
+            }
+        });
+        let parent = |row: Option<&[u8]>| row.map(|r| bytemuck::from_bytes::<Node>(r).parent);
+        had.diff(nodes, |id, before, after| {
+            // Moved to another parent, or made. (What is below a deleted object is deleted or moved with it.)
+            if after.is_some() && parent(before) != parent(after) {
+                look.extend(self.moved_by(id));
+            }
+        });
+        look
     }
 }
 
-/// What a maintenance pass keeps for the next ones ([`SimStore::maintain_transforms`]), with the column generations it
-/// holds for ([`SimStore::column_gens`]): equal generations are equal rows, in any copy or restore of any store, so what
-/// is kept is right wherever they match. Which rows it needn't look at again is the column's own ([`Passed`]), so it goes
-/// wherever the rows go, and every write of a row notes it there. Local: never hashed, saved or sent.
-#[derive(Clone, Debug, Default)]
+/// What saves the next maintenance pass work ([`SimStore::maintain_transforms`]). It is right in any copy or restore of the
+/// store. Local: never hashed, saved or sent.
+#[derive(Clone, Default)]
 pub(crate) struct Maintenance {
-    /// Whether each object with a `Transform` has a frame, in column order ([`SimStore::transform_frame_flags`]).
-    flags: Arc<Vec<bool>>,
-    /// The `flags`' generations: the `Node` rows (every link) and the `Transform` column's ids.
-    flags_of: Option<(u64, u64)>,
+    /// The `Node` and `Transform` rows as the last pass saw them, or a later look ([`SimStore::owe_maintenance`]). The next
+    /// one compares them with what is there now, so nothing has to mark a write. It shares the rows, so keeping it costs
+    /// nothing. `None` before the first pass.
+    seen: Option<(IdTree<Block>, IdTree<Block>)>,
+    /// The transforms the next pass looks at beside those that differ from `seen`. In no order, and one may come twice.
+    owed: Vec<ObjectId>,
+}
+
+impl std::fmt::Debug for Maintenance {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Maintenance").field("seen", &self.seen.is_some()).field("owed", &self.owed).finish()
+    }
 }
 
 /// What a maintenance pass makes of `t`: itself, or the nearest value within the limits; and a root's position moved
@@ -608,7 +691,7 @@ fn maintained(t: &Transform, has_frame: bool) -> Transform {
 }
 
 /// [`SimStore::maintain_transforms`] as a system, for schedules whose systems write transforms through
-/// `get_mut` or `column_mut`. Add it **last** (review P21S-3).
+/// `get_mut`. Add it **last** (review P21S-3).
 pub fn maintain_transforms(store: &mut SimStore, _ctx: &TickCtx) {
     store.maintain_transforms();
 }

@@ -57,17 +57,12 @@ impl World {
         let mut w = self.clone();
         w.store.begin_node_log();
         let mut report = LeaveReport::default();
-        let hands: Vec<ObjectId> = w
-            .store
-            .objects()
-            .iter()
-            .copied()
-            .filter(|&id| w.store.get::<Hand>(id).is_some_and(|h| h.owner == member))
-            .collect();
+        let hands: Vec<ObjectId> =
+            w.store.iter::<Hand>().filter(|(_, h)| h.owner == member).map(|(id, _)| id).collect();
         for &h in &hands {
             // A body's hand's children go past the body, which goes below: they become roots (8.2).
             let parent = w.store.parent(h).filter(|&p| w.store.get_raw(ids::PLAYER, p).is_none());
-            let at = parent.and_then(|p| w.store.children(p).position(|c| c == h));
+            let at = parent.and_then(|p| w.store.index_in(p, h));
             let kids: Vec<ObjectId> = w.store.children(h).collect();
             for (k, &c) in kids.iter().enumerate() {
                 // A final Leave must apply on every replica, so the move can't fail: if keeping the world pose under
@@ -125,10 +120,7 @@ impl World {
         // The removed objects' per-player rows go with them: these objects leave no tombstone, so nothing else would
         // drop them (logic.md 7.4; @world-model's M1). A body's subtree can hold script components with per-player
         // fields.
-        let gone = |o: &ObjectId| hands.contains(o) || report.bodies.contains(o);
-        if w.per_player.modes.keys().any(|k| k.object.is_some_and(|o| gone(&o)))
-            || w.per_player.feed.keys().any(|k| gone(&k.object))
-        {
+        if hands.iter().chain(&report.bodies).any(|o| w.per_player.names(*o)) {
             let t = Arc::make_mut(&mut w.per_player);
             for o in hands.iter().chain(&report.bodies) {
                 t.drop_object(*o);
@@ -143,8 +135,13 @@ impl World {
                     && bytemuck::pod_read_unaligned::<Hand>(bytes).owner == member
             })
         };
-        if w.tombstones.values().any(ghost) {
-            Arc::make_mut(&mut w.tombstones).retain(|_, t| !ghost(t));
+        let ghosts: Vec<ObjectId> =
+            w.tombstones.with(&[ids::HAND]).filter(|(_, t)| ghost(t)).map(|(id, _)| id).collect();
+        if !ghosts.is_empty() {
+            let t = Arc::make_mut(&mut w.tombstones);
+            for id in &ghosts {
+                t.remove(id);
+            }
         }
         report.moved.sort();
         report.hands = hands;

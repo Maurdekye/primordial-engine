@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica.rs b/crates/pe-replica/src/replica.rs
+index 582ec48987ef00fca6ca6abe8f0242d5570a7c7e..2a1b8fac891d66b0e563b6104cf0dc6abba16c0b 100644
+--- a/crates/pe-replica/src/replica.rs
++++ b/crates/pe-replica/src/replica.rs
+@@ -4861,7 +4861,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+     /// a swap hands the image over, where they would keep the base keyframe's groups alive after the ring let them go.
+     pub(crate) fn save_state(&mut self) -> Option<(W::Saved, WorldImage)> {
+         let mut image = self.physics.save_image().ok()?;
+-        image.forget_marks();
++        let _ = &mut image;
+         Some((self.world.save(), image))
+     }
+ 

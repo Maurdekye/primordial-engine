@@ -114,8 +114,20 @@ pub fn resolve(
     t_draw: HostTime,
     pose_of: &dyn Fn(&FrameView, &ViewObject) -> WorldPose,
 ) -> Resolved {
+    let Some(n) = history.last().and_then(|newest| newest.object(id)) else { return Resolved::default() };
+    resolve_from(rule, history, n, t_draw, pose_of)
+}
+
+/// [`resolve`] for an object whose entry in the newest view, `n`, is at hand: a view of many is searched once less.
+pub fn resolve_from(
+    rule: &DrawnTime,
+    history: &[&FrameView],
+    n: &ViewObject,
+    t_draw: HostTime,
+    pose_of: &dyn Fn(&FrameView, &ViewObject) -> WorldPose,
+) -> Resolved {
+    let id = n.id;
     let Some(newest) = history.last() else { return Resolved::default() };
-    let Some(n) = newest.object(id) else { return Resolved::default() };
     match *rule {
         DrawnTime::Extrapolate { l_max } | DrawnTime::Present { l_max } => {
             let cap = l_max.as_secs_f64();
@@ -147,7 +159,8 @@ pub fn resolve(
                 return Resolved { pose: Some(pose_of(newest, n)), span: 0.0 };
             }
             let (va, vb) = (history[k], history[k + 1]);
-            let Some(ob) = vb.object(id) else { return Resolved { pose: Some(pose_of(newest, n)), span: 0.0 } };
+            let ob = if k + 2 == history.len() { Some(n) } else { vb.object(id) };
+            let Some(ob) = ob else { return Resolved { pose: Some(pose_of(newest, n)), span: 0.0 } };
             let b = pose_of(vb, ob);
             let Some(oa) = va.object(id) else { return Resolved { pose: Some(b), span: 0.0 } };
             let a = pose_of(va, oa);

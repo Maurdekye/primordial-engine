@@ -359,7 +359,7 @@ impl OffLoop<PeWorld> {
         let w = self.r.world().world();
         let objects: Vec<ObjectId> = match live {
             Some(l) => w.changed_since(l).objects,
-            None => w.store().objects().to_vec(),
+            None => w.store().objects().collect::<Vec<_>>(),
         };
         let (mine, gone): (Vec<ObjectId>, Vec<ObjectId>) = objects.into_iter().partition(|&x| w.store().exists(x));
         let mut keys: Vec<LeafKey> = mine.into_iter().map(LeafKey::Object).collect();

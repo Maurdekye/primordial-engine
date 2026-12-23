@@ -1,0 +1,15 @@
+diff --git a/crates/pe-logic/src/run/near.rs b/crates/pe-logic/src/run/near.rs
+index 5ab763d8d5990a1a13d18722410ff99790b1ab9e..fd9bf77b05673f5dc74a471f07aa6cf85819fbc9 100644
+--- a/crates/pe-logic/src/run/near.rs
++++ b/crates/pe-logic/src/run/near.rs
+@@ -139,9 +139,7 @@ impl Near {
+         );
+         // What hangs below it moves with it.
+         while let Some(x) = tops.pop() {
+-            if moved.insert(x) {
+-                tops.extend(store.children(x));
+-            }
++            moved.insert(x);
+         }
+         let mut changed = !moved.is_empty();
+         for (&c, points) in &mut self.of {

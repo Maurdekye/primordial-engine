@@ -238,20 +238,19 @@ fn only_physics_writes(
     let mut moved = false;
     for d in after.registry().iter() {
         let c = d.id();
-        let (old, new) = (before.column_raw(c), after.column_raw(c));
-        if old == new || also.contains(&c) || table.writes.contains(&(c, pe_logic::run::WHOLE)) {
+        if before.same_rows(after, c) || also.contains(&c) || table.writes.contains(&(c, pe_logic::run::WHOLE)) {
             continue;
         }
         let written: Vec<u32> = table.writes.iter().filter(|f| f.0 == c).map(|f| f.1).collect();
-        if written.is_empty() || old.0 != new.0 {
+        let (old, new) = (before.rows(c), after.rows(c));
+        if written.is_empty() || !old.clone().map(|r| r.0).eq(new.clone().map(|r| r.0)) {
             return Err(format!("{} changed, and the physics table doesn't list it", d.name()));
         }
-        let size = d.size();
-        for (k, o) in new.0.iter().enumerate() {
+        for ((_, was), (o, is)) in old.zip(new) {
             for (i, f) in d.fields().iter().enumerate() {
-                let at = k * size + f.offset as usize;
+                let at = f.offset as usize;
                 let len = (f.kind.size() * f.count) as usize;
-                if old.1[at..at + len] != new.1[at..at + len] {
+                if was[at..at + len] != is[at..at + len] {
                     if !written.contains(&(i as u32)) {
                         return Err(format!(
                             "{}.{} of {o:?} changed, and the physics table doesn't list it",

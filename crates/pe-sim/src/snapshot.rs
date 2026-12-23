@@ -1,9 +1,8 @@
 //! Snapshot, restore, serialization and the state hash (design 6.1, 9.1, 9.5).
 //!
-//! * A [`Snapshot`] shares the store's copy-on-write buffers, so taking one costs one reference per
-//!   column. The cost moves to the first write of each column afterwards, which copies that column once
-//!   (the "memcpy of columns" of 6.1, paid only for columns that change).
-//! * [`SimStore::restore`] puts the snapshot's buffers back: also one reference per column.
+//! * A [`Snapshot`] shares the store's rows, so taking one costs one reference per column. A write afterwards
+//!   copies the few rows that lie in one block with it, and never the rest of the column.
+//! * [`SimStore::restore`] puts the snapshot's rows back: also one reference per column.
 //! * [`Snapshot::to_bytes`] is the canonical serialization for state transfer and keyframes on disk;
 //!   [`Snapshot::from_bytes`] validates everything it reads (sorted ids, schema, sizes, values), because the
 //!   bytes may come from another peer.
@@ -14,7 +13,7 @@
 use std::sync::Arc;
 
 use pe_core::hash::Hasher;
-use pe_core::{Error, Frame, ObjectId};
+use pe_core::{Error, Frame, IdMap, ObjectId};
 
 use crate::column::{Column, RowVersion};
 use crate::hierarchy::Node;
@@ -39,21 +38,29 @@ pub struct Snapshot {
     registry: Arc<Registry>,
     frame: Frame,
     seed: u64,
-    objects: Arc<Vec<ObjectId>>,
     columns: Vec<SnapColumn>,
+    /// The store's own ([`SimStore::roots`]).
+    roots: IdMap<()>,
+}
+
+/// The column that lists the objects: every one has a `Node` row.
+fn objects<'a>(mut columns: impl Iterator<Item = (ComponentId, &'a Column)>) -> Option<&'a Column> {
+    columns.find(|(id, _)| *id == ComponentId::NODE).map(|(_, col)| col)
 }
 
 fn hash_state<'a>(
     frame: Frame,
     seed: u64,
-    objects: &[ObjectId],
-    columns: impl Iterator<Item = (ComponentId, u64, &'a Column)>,
+    columns: impl Iterator<Item = (ComponentId, u64, &'a Column)> + Clone,
 ) -> u64 {
     let mut h = Hasher::new(HASH_SEED);
     h.write_u64(frame.0);
     h.write_u64(seed);
-    h.write_u64(objects.len() as u64);
-    h.write(bytemuck::cast_slice(objects));
+    let objects = objects(columns.clone().map(|(id, _, col)| (id, col)));
+    h.write_u64(objects.map_or(0, Column::len) as u64);
+    for id in objects.into_iter().flat_map(|col| col.rows.keys()) {
+        h.write(bytemuck::bytes_of(id));
+    }
     for (id, schema, col) in columns {
         if col.len() == 0 {
             continue;
@@ -61,21 +68,27 @@ fn hash_state<'a>(
         h.write(&id.0.to_le_bytes());
         h.write_u64(schema);
         h.write_u64(col.len() as u64);
-        h.write(bytemuck::cast_slice(&col.ids));
-        h.write(col.bytes());
-        h.write(bytemuck::cast_slice(&col.versions));
+        for id in col.rows.keys() {
+            h.write(bytemuck::bytes_of(id));
+        }
+        for row in col.rows.values() {
+            h.write(row);
+        }
+        for v in col.versions() {
+            h.write(bytemuck::bytes_of(&v));
+        }
     }
     h.finish()
 }
 
 impl SimStore {
-    /// A snapshot of the current state. O(columns): buffers are shared, not copied.
+    /// A snapshot of the current state. O(columns): the rows are shared, not copied.
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
             registry: Arc::clone(&self.registry),
             frame: self.frame,
             seed: self.seed,
-            objects: Arc::clone(&self.objects),
+            roots: self.roots.clone(),
             columns: self
                 .columns
                 .iter()
@@ -105,7 +118,8 @@ impl SimStore {
         self.registry = Arc::clone(&s.registry);
         self.frame = s.frame;
         self.seed = s.seed;
-        self.objects = Arc::clone(&s.objects);
+        self.roots = s.roots.clone();
+        self.places = Default::default();
         self.columns = s.columns.iter().map(|c| (c.id, c.col.clone())).collect();
         self.touch_all();
         Ok(())
@@ -117,7 +131,6 @@ impl SimStore {
         hash_state(
             self.frame,
             self.seed,
-            &self.objects,
             self.columns.iter().map(|(&id, col)| (id, reg.get(id).map_or(0, |d| d.schema_hash()), col)),
         )
     }
@@ -129,18 +142,20 @@ impl Snapshot {
     }
 
     pub fn state_hash(&self) -> u64 {
-        hash_state(self.frame, self.seed, &self.objects, self.columns.iter().map(|c| (c.id, c.schema_hash, &c.col)))
+        hash_state(self.frame, self.seed, self.columns.iter().map(|c| (c.id, c.schema_hash, &c.col)))
     }
 
     /// Bytes of row data held (ids excluded): what a deep copy of this snapshot would copy.
     pub fn data_bytes(&self) -> usize {
-        self.columns.iter().map(|c| c.col.bytes().len()).sum()
+        self.columns.iter().map(|c| c.col.len() * c.col.size).sum()
     }
 
     /// The canonical serialization (little-endian).
     pub fn to_bytes(&self) -> Vec<u8> {
+        let objects = objects(self.columns.iter().map(|c| (c.id, &c.col)));
+        let count = objects.map_or(0, Column::len);
         let mut out = Vec::with_capacity(
-            64 + self.objects.len() * 16
+            64 + count * 16
                 + self
                     .columns
                     .iter()
@@ -150,17 +165,25 @@ impl Snapshot {
         out.extend_from_slice(MAGIC);
         out.extend_from_slice(&self.frame.0.to_le_bytes());
         out.extend_from_slice(&self.seed.to_le_bytes());
-        out.extend_from_slice(&(self.objects.len() as u64).to_le_bytes());
-        out.extend_from_slice(bytemuck::cast_slice(&self.objects));
+        out.extend_from_slice(&(count as u64).to_le_bytes());
+        for id in objects.into_iter().flat_map(|col| col.rows.keys()) {
+            out.extend_from_slice(bytemuck::bytes_of(id));
+        }
         out.extend_from_slice(&(self.columns.len() as u32).to_le_bytes());
         for c in &self.columns {
             out.extend_from_slice(&c.id.0.to_le_bytes());
             out.extend_from_slice(&c.schema_hash.to_le_bytes());
             out.extend_from_slice(&(c.col.size as u32).to_le_bytes());
             out.extend_from_slice(&(c.col.len() as u64).to_le_bytes());
-            out.extend_from_slice(bytemuck::cast_slice(&c.col.ids));
-            out.extend_from_slice(c.col.bytes());
-            out.extend_from_slice(bytemuck::cast_slice(&c.col.versions));
+            for id in c.col.rows.keys() {
+                out.extend_from_slice(bytemuck::bytes_of(id));
+            }
+            for row in c.col.rows.values() {
+                out.extend_from_slice(row);
+            }
+            for v in c.col.versions() {
+                out.extend_from_slice(bytemuck::bytes_of(&v));
+            }
         }
         out
     }
@@ -182,6 +205,8 @@ impl Snapshot {
         }
         let n = r.u32()? as usize;
         let mut columns: Vec<SnapColumn> = Vec::with_capacity(n.min(4096));
+        // The two that are checked as a whole below.
+        let (mut nodes, mut places): (Listed<Node>, Listed<Transform>) = Default::default();
         for _ in 0..n {
             let id = ComponentId(r.u128()?);
             let schema_hash = r.u64()?;
@@ -218,42 +243,43 @@ impl Snapshot {
             if versions.iter().any(|v| v._pad != 0) {
                 return Err(Error::Corrupt("row version padding not zero"));
             }
-            let mut words = vec![0u64; data.len().div_ceil(8)];
-            bytemuck::cast_slice_mut::<u64, u8>(&mut words)[..data.len()].copy_from_slice(data);
-            columns.push(SnapColumn {
-                id,
-                schema_hash,
-                col: Column::of(size, Arc::new(ids), Arc::new(words), Arc::new(versions)),
-            });
+            columns.push(SnapColumn { id, schema_hash, col: Column::of(size, &ids, data, &versions) });
+            match id {
+                ComponentId::NODE => nodes = (ids, typed(data)),
+                ComponentId::TRANSFORM => places = (ids, typed(data)),
+                _ => {}
+            }
         }
         if r.at != bytes.len() {
             return Err(Error::Corrupt("trailing bytes"));
         }
         // Every live object has a hierarchy node, and the links form a forest.
-        let nodes = columns.iter().find(|c| c.id == ComponentId::NODE);
-        if nodes.map_or(0, |c| c.col.len()) != objects.len() {
+        if nodes.0.len() != objects.len() {
             return Err(Error::Corrupt("objects without hierarchy nodes"));
         }
-        if let Some(n) = nodes {
-            let node_rows: &[Node] = bytemuck::cast_slice(n.col.bytes());
-            check_forest(&n.col.ids, node_rows)?;
-            // Transforms within their limits, with the frame rule (review P21-2).
-            if let Some(tc) = columns.iter().find(|c| c.id == ComponentId::TRANSFORM) {
-                let ts: &[Transform] = bytemuck::cast_slice(tc.col.bytes());
-                let has_frame = frames(&n.col.ids, node_rows, &tc.col.ids);
-                for (i, t) in ts.iter().enumerate() {
-                    if let Err(field) = t.validate(has_frame[i]) {
-                        return Err(Error::InvalidValue {
-                            component: ComponentId::TRANSFORM.0,
-                            object: tc.col.ids[i],
-                            field: field.to_string(),
-                        });
-                    }
-                }
+        check_forest(&nodes.0, &nodes.1)?;
+        // Transforms within their limits, with the frame rule (review P21-2).
+        let has_frame = frames(&nodes.0, &nodes.1, &places.0);
+        for ((t, &object), has_frame) in places.1.iter().zip(&places.0).zip(has_frame) {
+            if let Err(field) = t.validate(has_frame) {
+                return Err(Error::InvalidValue {
+                    component: ComponentId::TRANSFORM.0,
+                    object,
+                    field: field.to_string(),
+                });
             }
         }
-        Ok(Snapshot { registry: Arc::new(registry.clone()), frame, seed, objects: Arc::new(objects), columns })
+        let roots = nodes.0.iter().zip(&nodes.1).filter(|(_, n)| n.parent.is_none()).map(|(&id, _)| (id, ())).collect();
+        Ok(Snapshot { registry: Arc::new(registry.clone()), frame, seed, columns, roots })
     }
+}
+
+/// A column's ids, and its rows as their type.
+type Listed<T> = (Vec<ObjectId>, Vec<T>);
+
+/// Rows back to back, at any alignment.
+fn typed<T: bytemuck::Pod>(rows: &[u8]) -> Vec<T> {
+    rows.chunks_exact(size_of::<T>()).map(bytemuck::pod_read_unaligned).collect()
 }
 
 /// Checks hierarchy links read from untrusted bytes: every link names a live object, each parent's child

@@ -9,7 +9,7 @@ use pe_core::{Hash, MemberKey, ObjectId};
 use pe_logic::feed::{Mode, PerField, PerPlayer, Published, Selector};
 use pe_logic::run::local::{FieldAt, LocalLogic, OwnValues, Pass, PassCtx, PassReport};
 use pe_logic::run::{self, EngineComponent, Loaded, RunSettings};
-use pe_logic::runtime::{self, Script, Settings};
+use pe_logic::runtime::{self, Fault, Script, Settings};
 use pe_sim::{Component, ComponentDesc, ComponentId, Registry, SimStore};
 use pe_world::components::Light;
 
@@ -117,6 +117,10 @@ fn registry(m: &pe_logic::manifest::Manifest, ids: &[ComponentId]) -> Registry {
 
 impl Machine {
     fn new(me: MemberKey) -> Machine {
+        Machine::with(me, RunSettings::default())
+    }
+
+    fn with(me: MemberKey, settings: RunSettings) -> Machine {
         let s = Settings::default();
         let script = Script::load(&runtime::engine(&s).unwrap(), s, draw()).unwrap_or_else(|e| panic!("{e}"));
         let m = run::read_manifest(&script).unwrap();
@@ -131,7 +135,7 @@ impl Machine {
         modes.insert((Light::ID, RANGE), Mode::Decoupled);
         modes.insert((Light::ID, INTENSITY), Mode::Decoupled);
         let mut state = SimStore::new(Arc::new(registry(&m, &ids)), 1);
-        let mut logic = LocalLogic::new(RunSettings::default());
+        let mut logic = LocalLogic::new(settings);
         logic.bind(KEY, script, m, &ids, TAG, ENGINE, state.registry()).unwrap_or_else(|e| panic!("{e}"));
         let mut dial = A.0.to_vec();
         dial.extend([0u8; 12]);
@@ -170,7 +174,7 @@ impl Machine {
         };
         let r = self.logic.run(pass, &self.state, &ctx, &mut self.own);
         for c in [DIAL, TROUBLE, Light::ID] {
-            assert_eq!(self.state.column_raw(c), before.column_raw(c), "a pass never changes the state it reads");
+            assert!(self.state.same_rows(&before, c), "a pass never changes the state it reads");
         }
         r
     }
@@ -203,6 +207,28 @@ fn the_display_s_rate_changes_how_often_it_runs_and_not_how_far_time_moves_it() 
             assert!((m.angle() - 2.0 - 1.0 / 60.0).abs() < 1e-3, "{hz} Hz: {}", m.angle());
             assert_eq!(m.own(1, DIAL, STEPS), None, "a per-frame pass runs no step system");
         }
+    });
+}
+
+/// A player's local scripts share a budget too (4.5): past it, one stops on this machine, and nothing it did in the
+/// pass is kept. A frame's pass has less than a step's.
+#[test]
+fn local_scripts_past_their_budget_stop_here() {
+    big_stack(|| {
+        // What one pass before a frame costs: the least budget it fits.
+        let fits = |fuel_per_step: u64| {
+            let mut m = Machine::with(A, RunSettings { fuel_per_step, ..RunSettings::default() });
+            let r = m.pass(Pass::Frame, 0);
+            let over =
+                r.faults.iter().any(|(k, _, f)| (*k, f) == (KEY, &Fault::StepFuel { budget: fuel_per_step / 4 }));
+            assert_eq!((over, r.faults.len()), (m.logic.stopped().contains_key(&KEY), over as usize), "{:?}", r.faults);
+            assert_eq!(over, m.own.0.is_empty(), "all or nothing");
+            if over {
+                assert!(m.pass(Pass::Frame, S).faults.is_empty() && m.own.0.is_empty(), "it doesn't run again");
+            }
+            !over
+        };
+        assert!(!fits(40_000) && fits(RunSettings::default().fuel_per_step));
     });
 }
 

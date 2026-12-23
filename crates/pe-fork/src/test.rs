@@ -357,16 +357,11 @@ fn differing_rows(a: &SimStore, b: &SimStore) -> Vec<(ObjectId, ComponentId)> {
     let mut out = Vec::new();
     for desc in a.registry().iter() {
         let c = desc.id();
-        let ((ia, ra), (ib, rb)) = (a.column_raw(c), b.column_raw(c));
-        let size = desc.size();
-        let row = |ids: &[ObjectId], rows: &'_ [u8], id: ObjectId| {
-            ids.binary_search(&id).ok().map(|i| rows[i * size..(i + 1) * size].to_vec())
-        };
-        let mut ids: Vec<ObjectId> = ia.iter().chain(ib).copied().collect();
+        let mut ids: Vec<ObjectId> = a.rows(c).chain(b.rows(c)).map(|(id, _)| id).collect();
         ids.sort();
         ids.dedup();
         for id in ids {
-            if row(ia, ra, id) != row(ib, rb, id) {
+            if a.get_raw(c, id) != b.get_raw(c, id) {
                 out.push((id, c));
                 if out.len() == MAX_ROWS {
                     return out;

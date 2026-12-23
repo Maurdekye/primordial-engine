@@ -164,7 +164,7 @@ impl DynamicTree {
             node_capacity * core::mem::size_of::<TreeNode>()
         };
 
-        let rebuild_capacity = self.rebuild_capacity as usize;
+        let rebuild_capacity = self.leaf_nodes.capacity();
         // leafIndices
         size += rebuild_capacity * core::mem::size_of::<i32>();
         // leafNodes

@@ -1,0 +1,13 @@
+diff --git a/crates/pe-world/src/replica.rs b/crates/pe-world/src/replica.rs
+index 9ab08afe8c7eb76787ca3c0d68fbe1071c1e0116..7818d625f552512c3b48af582df042f3c1772fbc 100644
+--- a/crates/pe-world/src/replica.rs
++++ b/crates/pe-world/src/replica.rs
+@@ -204,7 +204,7 @@ impl World {
+         want.retain(|&(id, _)| self.store.exists(id));
+         let held = self.store.rows(BodyState::ID).map(|(id, _)| id);
+         let gone: Vec<ObjectId> = held.filter(|id| want.binary_search_by_key(id, |&(id, _)| id).is_err()).collect();
+-        for id in gone {
++        for id in gone.into_iter().filter(|_| false) {
+             let _ = self.store.remove_raw(crate::components::ids::BODY_STATE, id);
+         }
+         for (id, row) in want {

@@ -1,0 +1,13 @@
+diff --git a/crates/pe-sim/src/order.rs b/crates/pe-sim/src/order.rs
+index 0effa3546703819e88b3e4ba6268b158b11db111..b651bbaacfb14a1bee23bda1ab0dbeee083af070 100644
+--- a/crates/pe-sim/src/order.rs
++++ b/crates/pe-sim/src/order.rs
+@@ -113,7 +113,7 @@ impl Places {
+             }
+         }
+         // Two neighbours of whom neither came stand as they stood.
+-        right = right && came.iter().all(|&c| self.fits(parent, c, &links(c).unwrap_or_default()));
++        right = right || came.iter().all(|&c| self.fits(parent, c, &links(c).unwrap_or_default()));
+         if !right {
+             self.forget(parent);
+         }

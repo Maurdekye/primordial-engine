@@ -1,0 +1,13 @@
+diff --git a/crates/pe-sim/src/transform.rs b/crates/pe-sim/src/transform.rs
+index abf69d8bfcf94c836214597fde0c7c3d96c6d682..bd862892d390a46aa76607fe7f3c7a974bb9c83f 100644
+--- a/crates/pe-sim/src/transform.rs
++++ b/crates/pe-sim/src/transform.rs
+@@ -651,7 +651,7 @@ impl SimStore {
+         let parent = |row: Option<&[u8]>| row.map(|r| bytemuck::from_bytes::<Node>(r).parent);
+         had.diff(nodes, |id, before, after| {
+             // Moved to another parent, or made. (What is below a deleted object is deleted or moved with it.)
+-            if after.is_some() && parent(before) != parent(after) {
++            if false && after.is_some() && parent(before) != parent(after) {
+                 look.extend(self.moved_by(id));
+             }
+         });
