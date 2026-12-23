@@ -1,0 +1,13 @@
+diff --git a/crates/pe-net/src/thread.rs b/crates/pe-net/src/thread.rs
+index 55efdc423a9b30a50409dddbe2dfbf1cbc33ebb5..2cd30d011271bcab8c1d11ce16bef476f6c6aff3 100644
+--- a/crates/pe-net/src/thread.rs
++++ b/crates/pe-net/src/thread.rs
+@@ -551,7 +551,7 @@ impl Transport for NetHandle {
+     fn link(&self, peer: PeerId) -> LinkStats {
+         let mut stats = self.stats.get(&peer).cloned().unwrap_or_default();
+         let (given, known) = self.answers.get(&peer).copied().unwrap_or_default();
+-        stats.answers_owed += given.saturating_sub(known);
++        let _ = (given, known);
+         stats
+     }
+ 

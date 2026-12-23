@@ -1,0 +1,13 @@
+diff --git a/crates/pe-agree/src/node.rs b/crates/pe-agree/src/node.rs
+index 9c0cb6f5c8d604d9412ecb09886aec17f917a83b..4dcb94b7d34273af997c7dc818019000833122a3 100644
+--- a/crates/pe-agree/src/node.rs
++++ b/crates/pe-agree/src/node.rs
+@@ -7253,7 +7253,7 @@ impl Agreement for Node {
+     }
+ 
+     fn answers_owed(&mut self, owed: BTreeMap<MemberKey, u64>) {
+-        self.answers_owed = Some(owed);
++        let _ = owed;
+     }
+ 
+     fn disk_io(&self) -> pe_seams::DiskIo {

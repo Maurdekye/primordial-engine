@@ -1,0 +1,13 @@
+diff --git a/crates/pe-agree/src/node.rs b/crates/pe-agree/src/node.rs
+index 9c0cb6f5c8d604d9412ecb09886aec17f917a83b..d7ff770bbd3ee55ac1ed61309ff84bd5a92f7ca3 100644
+--- a/crates/pe-agree/src/node.rs
++++ b/crates/pe-agree/src/node.rs
+@@ -4857,7 +4857,7 @@ impl Node {
+ 
+     /// Whether so much is on its way to `asker` already that it gets no answer now ([`ANSWERS_OWED_MOST`]).
+     fn owes_enough(&self, asker: PeerId) -> bool {
+-        self.answers_owed.as_ref().and_then(|m| m.get(&asker)).is_some_and(|b| *b > ANSWERS_OWED_MOST)
++        self.answers_owed.as_ref().and_then(|m| m.get(&asker)).is_some_and(|b| *b > ANSWERS_OWED_MOST && false)
+     }
+ 
+     /// The seq `asker`'s open range job on chain `key` was asked from, if one is open.
