@@ -1,0 +1,13 @@
+diff --git a/crates/pe-net/src/core.rs b/crates/pe-net/src/core.rs
+index 70a5c230aeb1087a4702581449191f99fa6cbef6..7e9fb7655f7cfd787291ab73a19231a1d95ed986 100644
+--- a/crates/pe-net/src/core.rs
++++ b/crates/pe-net/src/core.rs
+@@ -3366,7 +3366,7 @@ impl Transport for Core {
+             repair_in: c.repair_in,
+             repair_out: c.repair_out,
+             repair_owed: queued[Lane::Repair as usize] + on_streams(Lane::Repair),
+-            answers_owed: c.link.waiting_for_streams(Lane::Action) + on_streams(Lane::Action),
++            answers_owed: c.link.waiting_for_streams(Lane::Action),
+         }
+     }
+ 

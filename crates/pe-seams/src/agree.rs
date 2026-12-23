@@ -568,6 +568,9 @@ pub struct AgreeStats {
     /// the later entries too; a count that keeps rising shows a hole no range fills. 0 from a source with no range
     /// refetch.
     pub range_answers_above: u64,
+    /// Asks for missed entries this member left unanswered because too much was on its way to the asker already
+    /// ([`Agreement::answers_owed`]). The asker asks again.
+    pub answers_held: u64,
     /// (S3 v1.28; M2 F1, @fable-reviewer's L3 on F1b.) This member's own frame signatures refused because their frame
     /// is off the signature grid in force: the replica's grid is fixed at its start, so after a rate change it records
     /// the old interval's frames and they are refused here. 0 from a source without frame signatures.
@@ -861,6 +864,15 @@ pub trait Agreement: EntrySource + Send {
     /// is reported, and in a source that doesn't measure.
     fn own_lateness(&self) -> Vec<LatenessReport> {
         Vec::new()
+    }
+
+    /// (S3 v1.35) How many bytes of answers with missed entries are on their way to each player, over every link there is
+    /// ([`crate::LinkStats::answers_owed`]); each call replaces the last, and a player it doesn't name has none. While there are
+    /// many, that player's asks go unanswered: it asks again. Without that, a player far behind asked for the same entries
+    /// again before the answer was there, each time cut differently, and the queue to it only grew. The driver calls it
+    /// before each [`Agreement::tick`]; in a source never told, every ask is answered.
+    fn answers_owed(&mut self, owed: std::collections::BTreeMap<MemberKey, u64>) {
+        let _ = owed;
     }
 
     fn stats(&self) -> AgreeStats;
