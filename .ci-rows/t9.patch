@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica.rs b/crates/pe-replica/src/replica.rs
+index 9c8af0ef5fd79da6d2229f52567ed80c0c7cd299..4935c858d13fe98284ce9adc7383a014c73c7f14 100644
+--- a/crates/pe-replica/src/replica.rs
++++ b/crates/pe-replica/src/replica.rs
+@@ -8798,7 +8798,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+             // Its rows then never have to be caught up from an older state, which would cost the whole world. Not where a
+             // mask may keep bodies out of the physics.
+             let masked = self.config.masked_jobs || self.physics.parked().is_some();
+-            if self.world.scripted() || !masked {
++            if self.world.scripted() && !masked {
+                 self.write_motion(next);
+             }
+         }

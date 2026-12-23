@@ -456,6 +456,12 @@ pub struct SimStats {
     /// Resting bodies compared during play with what the saved states hold of them, and those that differed (a fault).
     pub resting_checked: u64,
     pub resting_wrong: u64,
+    /// Entries of what roots keep from one to the next (hash trees, body rows) compared during play with what they stand
+    /// for, and the wrong ones (a fault).
+    pub leaves_checked: u64,
+    pub leaves_wrong: u64,
+    /// Swaps whose handed-over physics world was compared with one built anew (`PE_SIG_CHECK=1`, and debug builds).
+    pub handed_checked: u64,
     /// What the world keeps beside its rows to find them by, compared with the rows during play, and what no longer agreed
     /// (a fault).
     pub kept_checked: u64,
@@ -5087,8 +5093,9 @@ impl Sim {
         let now = compared(&self.stats);
         if now / SIG_CHECK_EVERY > before / SIG_CHECK_EVERY {
             self.notices.push(format!(
-                "signed roots: {} compared with the step's own and {} with the kept state's, {} differ",
-                sigs.checked, sigs.checked_kept, sigs.check_failed
+                "signed roots: {} compared with the step's own and {} with the kept state's, {} differ; {} worlds handed over \
+                 compared with ones built anew",
+                sigs.checked, sigs.checked_kept, sigs.check_failed, self.stats.handed_checked
             ));
         }
     }
@@ -5938,7 +5945,6 @@ impl Sim {
                 }
             }
             let pairs = self.agree.pair_states();
-            let may_hold = self.hold_waiters.is_none();
             let (out, asked) = d.step(
                 &pairs,
                 &mut *self.replica,
@@ -5946,7 +5952,6 @@ impl Sim {
                 now,
                 &*self.clock,
                 self.fault.as_deref(),
-                may_hold,
                 &mut self.stats,
                 &mut self.notices,
             );
@@ -6288,6 +6293,9 @@ impl Sim {
         self.stats.rollbacks_above_preview = resims.routing.above_preview;
         self.stats.resting_checked = resims.routing.resting_checked;
         self.stats.resting_wrong = resims.routing.resting_wrong;
+        self.stats.leaves_checked = resims.routing.leaves_checked;
+        self.stats.leaves_wrong = resims.routing.leaves_wrong;
+        self.stats.handed_checked = resims.routing.handed_checked;
         self.stats.kept_checked = resims.routing.kept_checked;
         self.stats.kept_wrong = resims.routing.kept_wrong;
         self.stats.mask_check = resims.mask_check;
@@ -11231,6 +11239,13 @@ pub(crate) mod tests {
                 return pe_seams::HoldAt::Nothing;
             }
             Replica::hold_at(&mut self.inner, at_or_below, at_least, source)
+        }
+        fn state_makings(
+            &mut self,
+            at_or_below: Frame,
+            source: &dyn pe_seams::EntrySource,
+        ) -> Option<pe_seams::StateMakings> {
+            pe_seams::Replica::state_makings(&mut self.inner, at_or_below, source)
         }
         fn hold_done(&mut self) -> Option<pe_seams::HoldAt> {
             if let Some(answer) = self.hold_scripted.take() {

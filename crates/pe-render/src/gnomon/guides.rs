@@ -90,6 +90,7 @@ impl Gnomon {
         out.push(Overlay {
             image: compass(),
             radius,
+            blur: 0.0,
             pose: self.on_arc(0., mid * unit),
             size: size(896. * pitch * growth, 1024. * pitch * growth),
         });
@@ -103,6 +104,7 @@ impl Gnomon {
             out.push(Overlay {
                 image: rule(),
                 radius,
+                blur: 0.0,
                 pose: self.on_arc(side * (inner + width / 2.), (top - 8. * px) * unit),
                 size: size(width, 0.016),
             });
@@ -111,6 +113,7 @@ impl Gnomon {
             out.push(Overlay {
                 image: uprights(),
                 radius,
+                blur: 0.0,
                 pose: self.on_arc(side * PAGE_X, (h + 0.032 - extent / 2.) * unit),
                 size: size(x, extent),
             });

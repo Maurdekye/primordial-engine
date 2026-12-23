@@ -536,7 +536,7 @@ Players call worlds **domains** (the user's ruling); the code keeps "world".
   floor under ground lies 0.3 m under it (under the origin when the ground is the owner's own static object and no
   courtyard piece is left). An older build opening a lowered
   home finds its floor above the court (it puts the floor under the old origin); the save from before the lowering
-  stays among the five older saves (`home.bin.1` to `.5`) as the way back. Taking the whole
+  stays in the home's file, or in the one before it, as the way back. Taking the whole
   `Courtyard` out of My Domain as one member edit exceeds the inline caps and is refused; single pieces are not [I,
   from the caps].
 - **The built-ins** (`home::starter`): the objects that ship with the game, each top-level, dynamic and grabbable
@@ -797,8 +797,8 @@ Players call worlds **domains** (the user's ruling); the code keeps "world".
     own `is_bullet` [V by @vdw-physics, `pe-physics/src/world.rs`]. replica.md 9.2 holds the solver's side.
 - **`BodyState` is derived** (@design-reviewer's r5 Low 2). The step never reads it and no edit writes
   it; pe-replica writes it at the cut frames it roots (a session's signature frames, replica.md 5.3) and on export, so
-  between them it is stale, and a keyframe with an older `BodyState` restores correctly. In a world with scripts it writes
-  all but the digests at every cut frame (`World::write_motion`): a script that binds the row reads a body's speeds, sleep
+  between them it is stale, and a keyframe with an older `BodyState` restores correctly. At every other cut frame it writes
+  all but the digests (`World::write_motion`, `write_motion_of`): a script that binds the row reads a body's speeds, sleep
   timer and awake flag as of the last cut, the same on every machine. No other reader treats it as physics truth:
   WorldApi's `query` and the inspector read poses and velocities from the replica's frame view (S5), never from `BodyState`.
 - **Edit versions are not a component** (@chunks-reviewer's F6). Every column keeps, beside each row, that row's
@@ -1493,7 +1493,8 @@ World
     (`World::check_kept`): four objects and four deleted ones in each new frame, going round, and two bodies of the grab
     search's grid at each search. The roots, the places, the ways to a deleted object and to an object's per-player rows,
     and the spheres in the grid are compared with what the rows say. A wrong one is put right and counts as a fault
-    (`ResimRouting::kept_wrong`).
+    (`ResimRouting::kept_wrong`). The same call makes the grid after a start, 32 bodies a frame, so that no grab makes it
+    all at once; a grab before that looks at every body.
 - A **root** is a snapshot plus its root hash (6.2). S2's `save` returns one; `restore` puts it back.
 
 ### 5.3 Determinism
@@ -1577,11 +1578,16 @@ world root   = H("pe.root"   ‖ frame u64 ‖ config hash ‖ tables root ‖ c
                                in DomainId order)
   config hash  = the hash of the world's canonical config bytes
   tables root  = H("pe.tables" ‖ count u64 ‖ each table's hash, in this order: registry, lines, modules, governance,
-                               claims, cooldowns, tombstones, hand packs, push windows, field modes, feed)
-                                                   each table hash is a sorted-map hash (6.6)
+                               claims, cooldowns, tombstones, hand packs, push windows, field modes, feed,
+                               cycle pins)
+                                                   each table hash is a sorted-map hash, or a trie's for the three
+                                                   tables that grow with objects (6.6)
   domain root  = H("pe.domain" ‖ domain id u64 ‖ objects root ‖ physics_global)
                  physics_global is pe-physics's id-free hash of that domain's physics (6.3); per domain, so M4's
                  domains per contact group change no format (@design-reviewer's r5 Low 1)
+  physics_global = H("pe.physics" ‖ world digest ‖ statics root ‖ groups root)
+                 the two roots are tries like the objects', over the static bodies by id and over the groups by their
+                 least member's id; the digests are pe-physics's (replica.md 5.1)
   objects root = the root of a path-compressed 16-way trie over the ObjectIds of that domain's World objects
     inner node = H("pe.node"  ‖ depth u8 ‖ the node's prefix, ceil(depth / 2) bytes, two nibbles per byte, high
                                nibble first, the last low nibble zero when depth is odd ‖ child mask u16
@@ -1616,10 +1622,14 @@ world root   = H("pe.root"   ‖ frame u64 ‖ config hash ‖ tables root ‖ c
 - **Why not by place:** balls cross cells many times a second; a spatial tree would rehash paths on every move. The
   plan puts agreement per contact group from M4 (file 16, C4), and a group is a set of ids, so the trie per domain
   fits it.
+- **Kept from one root to the next** (`pe_seams::Trie`). Tries share the subtrees they have in common, and
+  `Trie::with` makes the one after some changes from the one before: it hashes the nodes above a change and no others,
+  so what rests costs nothing (Isolation Invariance). The shape rule makes it the trie a fresh build gives, which a
+  property test compares node by node.
 - **Domains from M1** (plan S1): one domain per world until M4, so M1's world root has exactly one domain root.
 - **Empty and absent are the same** for rows: a column with no rows and an object with no components of a type
   contribute nothing, as today's hash skips empty columns [V `snapshot.rs:11-12`]. A world table is different: the
-  tables root is positional, so an empty table is hashed with count 0, never omitted (6.6).
+  tables root is positional, so an empty table is hashed as an empty one, never omitted (6.6).
 
 ### 6.3 What an object's leaf covers
 
@@ -1646,7 +1656,8 @@ schema hash ‖ instance ‖ row version ‖ canonical row bytes)`
   canonical transfer bytes.
 - **What a mismatch means.** A mismatch in a leaf names the object. A mismatch only in `physics_global` means equal
   body values with different content outside them (a contact cache, an island, a joint): rare, not localizable, and
-  repaired by the whole-image restore.
+  repaired by the whole-image restore. Since 2026-12-22 `physics_global` is itself the root of a tree (6.2), so its
+  groups and static bodies can be compared from the top down (`TreePath::Physics`, `Groups`, `Statics`).
 - **Cost at a cut** [I, @vdw-physics's estimate]: about 0.2 ms for 500 body digests and 1-2 ms for the image hash;
   M2's incremental images cache both.
 - **Not covered at all,** by design: `Local` objects; the drawn state of the display layer; caches; blob bytes
@@ -1672,11 +1683,23 @@ schema hash ‖ instance ‖ row version ‖ canonical row bytes)`
   **As built (slice C):** pe-sim keeps each object's cached hash beside its rows, with a stale mark that every row
   write sets (a row put or dropped, a version set, a row handed out mutably, a destroyed subtree), and a restore from a pe-sim `Snapshot` marks everything. `World::object_hash`
   uses a leaf that is not stale and computes the others; `World::refresh_tree_cache` (pe-replica's call, at cuts)
-  stores the stale ones. Marks are per object. A session's own line may go for hours without a refresh
+  stores the stale ones. Marks are per object, not per block. A session's own line may go for hours without a refresh
   (replica.md, a signature frame's root off the step), so past twice the live objects and stored hashes, and 1,024 more,
-  the marks of objects that are gone and have no stored hash are forgotten. The trie's inner nodes are rebuilt for each root, not
-  cached: measured on a 507-object pit, a root takes 4.7 ms from scratch and 0.34 ms with every leaf cached, most
-  of it the trie [V `root_cost`, release, rough]. Caching inner nodes is left until a measurement asks for it.
+  the marks of objects that are gone and have no stored hash are forgotten.
+  **The tries are kept too:** a world and its clones share the last ones built, with the state they are of (`LastTree`,
+  pe-world's `tree.rs`). The next root compares its state with that one, whichever is older, and makes only the paths of what
+  differs. The comparison passes over the rows the two states share (`SimStore::records_differ`,
+  `ObjectTables::changed_since`), so what nobody touched costs nothing. No mark says what changed, so a rollback needs no
+  care. `World::root_hash_anew` makes every leaf and node, for the check of a signed root.
+  **What refuses another rule for the root:** the build id. It names the hash of all sources, and two machines whose ids
+  differ don't get past the hello (`CloseCode::Build`, app.md 4), so members of one session always make the root alike. A
+  change of the tree's form needs no version number of its own.
+  **They are checked as they go:** each time the tries start from the last ones, up to 128 entries are compared with the
+  rows they stand for before the root is used, going round: 16 objects, 16 of each table by object, and as many leaves
+  the tries have, so one left over is found too. The `BodyState` rows a signature takes from the one before are compared
+  with the saved state's bodies in the same way, up to 32 at a time (`World::check_body_rows`). A wrong one is a fault
+  (`leaves_wrong`), the root given out is right already, and nothing is kept from then on
+  [V `a_wrong_kept_entry_is_found_and_no_tree_is_kept_after_it`, `a_wrong_kept_body_row_is_found`].
   pe-world's `write_physics` overwrites only the `BodyState` rows whose bytes changed when the bodies are the
   column's, and rewrites the column when a body joined or left. The result, row versions included, is the full
   rewrite's, so only the changed rows' objects lose their cached hash: an untouched 500-ball session changed 3,547
@@ -1785,8 +1808,9 @@ bytes. `H(ctx ‖ …)` and the integer conventions are 6.2's; `lp(b)` is a `u64
     the next delete is refused until tombstones expire; an undelete, which shrinks the table, is not. Script
     activation's re-key (5.3) also rewrites rows outside any edit, live and tombstoned, possibly into a larger
     component; it is bounded by `MAX_REKEY_ROWS` rows' growth, tiny next to 256 MiB (@chunks-reviewer's L2).
-  - The other tables grow with members and scripts, each under its own limits. One leaf per tombstone is set aside
-    until a measurement shows the cost of re-hashing and re-sending the whole table (the same ruling).
+  - The other tables grow with members and scripts, each under its own limits. The tombstones have a
+    leaf for each deleted object (Isolation Invariance; the user, 2026-12-22, which replaces the same ruling's waiting for
+    a measurement). The table is still sent whole.
 - **The frame** in the world root is the frame the state is at: `World::frame()`, the next frame to step, which is
   the cut's frame when the root is taken at a cut (9.2's convention).
 - **Config hash** = `H("pe.config" ‖ config bytes)`. The config bytes are everything 5.1 lists beside the frame,
@@ -1887,12 +1911,27 @@ bytes. `H(ctx ‖ …)` and the integer conventions are 6.2's; `lp(b)` is a `u64
   unless the world branched (2.4), as in all of M1's sessions.
 - **A table's hash** (the "sorted-map hash") = `H("pe.table" ‖ index u8 ‖ count u64 ‖ for each entry in key order:
   lp(key bytes) ‖ lp(value bytes))`. An empty table hashes the same way with count 0; it is never omitted, because
-  the tables root names each table by position. A table's export record is its whole entry list (`count ‖ entries`,
-  as hashed): tables are small, and a table is imported whole. That has a size edge (@diverge-eng's Low 2 [I]): a
+  the tables root names each table by position.
+  - **Three tables grow with objects nobody touches,** so each is hashed as a trie like the objects' (6.2), with a leaf for
+    every object a row of it names: tombstones, field modes and the feed.
+
+    ```
+    table hash = H("pe.table.tree" ‖ index u8 ‖ the trie's root)      the root of no rows is H("pe.empty")
+      leaf     = the object's id, and H("pe.table.rows" ‖ index u8 ‖ count u64 ‖ the object's entries, as above)
+    ```
+
+    A mode for a whole component names no object and counts to the zero id's leaf. A changed object costs its own rows
+    and the nodes above them. A record of one of these has a hash only if a world can have it: its rows in strict key
+    order, each key of its table's shape (`tree::table_hash`). A tombstone's bytes depend on the registry, so a component
+    described anew changes the leaves of the tombstones that hold a row of it.
+  - The other tables grow with members, scripts and what players hold or do right now.
+
+  A table's export record is its whole entry list (`count ‖ entries`,
+  as the sorted-map hash takes it): tables are small, and a table is imported whole. That has a size edge (@diverge-eng's Low 2 [I]): a
   tombstone carries a whole `Node` record and every row of its object until it expires, so a mass delete (10,000
   objects) makes a tombstones table of several MB, and a difference anywhere in it refetches all of it, against
-  rung 2's fetch budget (divergence.md 4.2). Fine for M1. A table that can grow large (tombstones first) may later
-  become a keyed sub-trie like the objects, a world-format change. divergence.md 15 (its open points) lists it among the
+  rung 2's fetch budget (divergence.md 4.2). Fine for M1. With the tries, a repair could later ask for the differing rows
+  alone. divergence.md 15 (its open points) lists it among the
   limits to check before worlds grow.
 - **Import order** (@diverge-eng's Low 1): canonical row bytes are decoded through the registry (`Pos` fields by
   kind), so an import checks every record's hash against the target root first, which needs no registry, then

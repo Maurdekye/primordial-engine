@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica.rs b/crates/pe-replica/src/replica.rs
+index 9c8af0ef5fd79da6d2229f52567ed80c0c7cd299..311cac69c2c01145205e133f227fd4f5d26c82de 100644
+--- a/crates/pe-replica/src/replica.rs
++++ b/crates/pe-replica/src/replica.rs
+@@ -11594,7 +11594,7 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
+ 
+     fn tree(&self, root: &Hash) -> Option<Box<dyn Tree + '_>> {
+         self.held.get(root).map(|h| -> Box<dyn Tree + '_> {
+-            Box::new(h.tree.get_or_init(|| self.world.own_tree(h.world.clone())).clone())
++            Box::new(self.world.own_tree(h.world.clone()))
+         })
+     }
+ 

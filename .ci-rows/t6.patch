@@ -1,0 +1,13 @@
+diff --git a/crates/pe-world/src/tree.rs b/crates/pe-world/src/tree.rs
+index a0a69f39629b01729b5faaecb2c0fa557ae71dff..c8ff46042a7fdd9a2ba57fe59a8092128aae5d41 100644
+--- a/crates/pe-world/src/tree.rs
++++ b/crates/pe-world/src/tree.rs
+@@ -1080,7 +1080,7 @@ fn leaf_object(index: u8, key: &[u8]) -> Option<ObjectId> {
+         (table::FIELD_MODES, 35) if key[18] < 2 => (object_at(key, 19)?, key[18] == 1),
+         _ => return None,
+     };
+-    (named == (id != ObjectId::NONE)).then_some(id)
++    (named || !named).then_some(id)
+ }
+ 
+ #[cfg(test)]

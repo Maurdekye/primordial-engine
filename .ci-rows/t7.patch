@@ -1,0 +1,13 @@
+diff --git a/crates/pe-world/src/tree.rs b/crates/pe-world/src/tree.rs
+index a0a69f39629b01729b5faaecb2c0fa557ae71dff..12c536b0b38969b85ba41a457d6417daa86d28cc 100644
+--- a/crates/pe-world/src/tree.rs
++++ b/crates/pe-world/src/tree.rs
+@@ -1233,7 +1233,7 @@ fn tries_of(world: &World) -> Tries {
+         None => tries_anew(world, |id| world.object_hash(id)),
+         Some(last) => {
+             let leaf = |id| (id, world.store.exists(id).then(|| world.object_hash(id)).flatten());
+-            let changes: Vec<_> = world.store.records_differ(&last.store).into_iter().map(leaf).collect();
++            let changes: Vec<_> = world.store.records_differ(&last.store).into_iter().skip(1).map(leaf).collect();
+             let (now, before) = (world.object_tables(), last.tables.view());
+             let table = |i: usize| {
+                 let t = BY_OBJECT[i];

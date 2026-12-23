@@ -332,6 +332,8 @@ pub struct PhysicsWorld {
     /// A new generation ([`fresh_gen`]) whenever the bound bodies or the players may have changed
     /// ([`PhysicsWorld::bodies_gen`]).
     pub(crate) bodies_gen: u64,
+    /// The bodies' generation of the grouped image last restored, and this world's right after it.
+    pub(crate) restored_gen: (u64, u64),
     /// The latest generations and what each added ([`PhysicsWorld::bodies_added_since`]).
     added: Added,
     /// The bodies written at the API since the last [`PhysicsWorld::take_written`] (E10's copy-on-write keyframes).
@@ -340,6 +342,10 @@ pub struct PhysicsWorld {
     /// What the marks are relative to: the groups' images when their members' marks were
     /// last taken ([`crate::grouped`]'s module docs). Local, in no image.
     pub(crate) marks_ref: crate::grouped::MarksRef,
+    /// Where its saved states keep the last hash tree made of one of them ([`GroupedImage::physics_tree`]). Local.
+    ///
+    /// [`GroupedImage::physics_tree`]: crate::GroupedImage::physics_tree
+    pub(crate) last_tree: crate::groups_digest::LastTree,
     /// What the last restore of a grouped keyframe left in place ([`Self::last_restore`]). Local.
     pub(crate) last_restore: crate::grouped::RestoreCounts,
     /// Grouped saves refused for not holding each body once ([`crate::RestingCheck::refused_saves`]). Local.
@@ -639,9 +645,11 @@ impl PhysicsWorld {
             slot_objects: (0, Default::default()),
             coupling_costs: Default::default(),
             bodies_gen,
+            restored_gen: (bodies_gen, bodies_gen),
             added: Added { from: bodies_gen, rows: Default::default() },
             written: crate::grouped::Written { all: true, ..Default::default() },
             marks_ref: Default::default(),
+            last_tree: Default::default(),
             last_restore: Default::default(),
             refused_saves: 0,
             world_gen: fresh_gen(),
@@ -670,6 +678,61 @@ impl PhysicsWorld {
         &self.config
     }
 
+    /// Makes this world, built from an image of `old`'s line and stepped on from there, ready to take `old`'s place in a
+    /// replica (a re-run's swap): what belongs to the place and not to the state comes over. `old` is taken apart field
+    /// by field, so a new field doesn't compile until it is decided here.
+    pub fn take_place_of(&mut self, old: &mut PhysicsWorld) {
+        let PhysicsWorld {
+            // The place's: the number of worker threads, the switches of the logs, and the counters.
+            world,
+            config,
+            couplings,
+            coupling_reseeds,
+            coupling_costs,
+            // The state, and what is derived from it: this world's own.
+            bodies: _,
+            objects: _,
+            joints: _,
+            anchor: _,
+            players: _,
+            // In no image, but made by this world's own steps up to its frame: `old`'s are of a later one.
+            contact_caps: _,
+            grounds: _,
+            // Mostly one registry for both, as this world was built from an image of `old`'s line. A history fetch's is
+            // another: none of `old`'s images is used after its swap.
+            images: _,
+            // Each world's own: a refused restore of `old`'s is none of this one's.
+            poisoned: _,
+            // What changed since the logs were last read, and what is cached of them: `old`'s line's.
+            coupling_cache: _,
+            gone_moves: _,
+            slot_objects: _,
+            // The bookkeeping of saves: relative to each world's own images. The generations are unique in the process.
+            bodies_gen: _,
+            restored_gen: _,
+            added: _,
+            written: _,
+            marks_ref: _,
+            world_gen: _,
+            statics_gen: _,
+            last_tree: _,
+            parked_adds: _,
+            last_restore: _,
+            refused_saves: _,
+        } = old;
+        if self.config.workers != config.workers {
+            self.set_workers(config.workers);
+        }
+        if couplings.is_some() && !self.couplings_on() {
+            self.set_couplings(true);
+        }
+        if world.moves.is_some() && self.world.moves.is_none() {
+            self.set_moves(true);
+        }
+        self.coupling_reseeds += *coupling_reseeds;
+        self.coupling_costs.add(coupling_costs);
+    }
+
     /// Change the worker-thread count (clamped to 1..=32). The results do not change (D2).
     pub fn set_workers(&mut self, workers: i32) {
         self.config.workers = workers.clamp(1, MAX_WORKERS);
@@ -693,6 +756,14 @@ impl PhysicsWorld {
     pub fn raw_mut(&mut self) -> &mut World {
         self.written.all = true;
         &mut self.world
+    }
+
+    /// Moves a body by `by` in x with nothing marked as written: the fault [`Self::check_resting`] is there to find.
+    #[cfg(feature = "raw")]
+    pub fn move_unmarked(&mut self, id: ObjectId, by: f32) {
+        let body = &self.world.bodies[(self.bodies[&id].index1 - 1) as usize];
+        let (set, at) = (body.set_index as usize, body.local_index as usize);
+        self.world.solver_sets[set].body_sims[at].center.x += f64::from(by);
     }
 
     // ---------------------------------------------------------------------------------------
@@ -981,6 +1052,12 @@ impl PhysicsWorld {
     pub(crate) fn bodies_replaced(&mut self) {
         self.bodies_gen = fresh_gen();
         self.added = Added { from: self.bodies_gen, rows: Default::default() };
+    }
+
+    /// The first `most` bound objects after `after` (from the first with `None`), in id order.
+    pub fn objects_after(&self, after: Option<ObjectId>, most: usize) -> Vec<ObjectId> {
+        let from = after.map_or(std::ops::Bound::Unbounded, std::ops::Bound::Excluded);
+        self.bodies.range((from, std::ops::Bound::Unbounded)).take(most).map(|(&id, _)| id).collect()
     }
 
     /// The bound objects, in id order.

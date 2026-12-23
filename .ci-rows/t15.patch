@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica/spare.rs b/crates/pe-replica/src/replica/spare.rs
+index 6be602f95f1defb2d2a2fb2a2b120c27f93b9cb9..d3ec0ab0da0844037fa6a3d66bede90ed47a3c07 100644
+--- a/crates/pe-replica/src/replica/spare.rs
++++ b/crates/pe-replica/src/replica/spare.rs
+@@ -111,7 +111,7 @@ impl Spare {
+         let fits = |p: &PhysicsWorld| {
+             p.shares_registry(registry) && PhysicsConfig { workers: config.workers, ..*p.config() } == config
+         };
+-        if let Some((mut physics, passes)) = stood.map(|b| *b).filter(|(p, _)| fits(p)) {
++        if let Some((mut physics, passes)) = stood.map(|b| *b).filter(|(p, _)| fits(p) && false) {
+             physics.set_workers(config.workers);
+             if physics.restore_keyframe(key).is_ok() {
+                 self.0.taken.fetch_add(1, Ordering::Relaxed);

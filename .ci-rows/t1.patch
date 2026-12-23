@@ -1,0 +1,13 @@
+diff --git a/crates/pe-world/src/tree.rs b/crates/pe-world/src/tree.rs
+index a0a69f39629b01729b5faaecb2c0fa557ae71dff..ccc2b1598093e7262dbab1cfec0aa547ed78156e 100644
+--- a/crates/pe-world/src/tree.rs
++++ b/crates/pe-world/src/tree.rs
+@@ -298,7 +298,7 @@ impl ObjectTables<'_> {
+             table::TOMBSTONES => {
+                 let mut out = Vec::new();
+                 before.tombstones.diff(self.tombstones, |id, _, _| out.push(id));
+-                if !Arc::ptr_eq(self.registry, before.registry) {
++                if false && !Arc::ptr_eq(self.registry, before.registry) {
+                     // Their rows are written through it: those of a component it has otherwise may read otherwise.
+                     out.extend(self.tombstones.with_any(&self.registry.differ(before.registry)));
+                 }

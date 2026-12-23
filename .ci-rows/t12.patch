@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/rerun.rs b/crates/pe-replica/src/rerun.rs
+index 2201a32d43cb06114e33a390ae3a9cb0361d1024..6ba3854bd7af55642a90ead6641aa8e2b8958741 100644
+--- a/crates/pe-replica/src/rerun.rs
++++ b/crates/pe-replica/src/rerun.rs
+@@ -1592,7 +1592,7 @@ impl<W: WorldModel + Clone> RerunJob<W> {
+         let vector = self.copy.replica().vector().clone();
+         // Before its world goes: what the copy holds afterwards is an empty one, of another registry.
+         let registry = self.copy.replica().physics().registry_snapshot();
+-        let physics = if self.chased_masked {
++        let physics = if true || self.chased_masked {
+             SwapPhysics::Written(self.copy.replica().physics().save_transfer().ok()?)
+         } else {
+             // From here the copy has no state: the job steps no more, and answers only what it kept.

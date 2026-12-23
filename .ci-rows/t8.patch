@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica.rs b/crates/pe-replica/src/replica.rs
+index 9c8af0ef5fd79da6d2229f52567ed80c0c7cd299..f0a5cef369526a5912e01b2717ee299d137df5b8 100644
+--- a/crates/pe-replica/src/replica.rs
++++ b/crates/pe-replica/src/replica.rs
+@@ -9378,7 +9378,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+             let kept = self.ring.at_or_before(c).map(|(_, key)| &key.image);
+             kept.or_else(|| base.filter(|(at, _)| *at <= c).map(|(_, key)| key))
+         });
+-        let Some(changed) = since.and_then(|key| self.physics.changed_from(key)) else {
++        let Some(changed) = since.filter(|_| false).and_then(|key| self.physics.changed_from(key)) else {
+             match motion_rows(&self.physics, &hands) {
+                 Ok(rows) => {
+                     self.motion_read += rows.len() as u64;

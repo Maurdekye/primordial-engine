@@ -1,0 +1,13 @@
+diff --git a/crates/pe-world/src/tree.rs b/crates/pe-world/src/tree.rs
+index a0a69f39629b01729b5faaecb2c0fa557ae71dff..827eff88c6523c3c87960aba103c99cfc126281f 100644
+--- a/crates/pe-world/src/tree.rs
++++ b/crates/pe-world/src/tree.rs
+@@ -1030,7 +1030,7 @@ impl World {
+         );
+         // A row left over, of a body that is gone or has none.
+         let after = |at| self.store.rows_after(BodyState::ID, at).map(|(id, _)| id).take(ROUND).collect();
+-        found.go(rows, after, |id| held(id).is_some());
++        found.go(rows, after, |_| true);
+         !self.last_tree.checked(|r| r.bodies = round.bodies, found)
+     }
+ 

@@ -1,0 +1,16 @@
+diff --git a/crates/pe-world/src/tree.rs b/crates/pe-world/src/tree.rs
+index a0a69f39629b01729b5faaecb2c0fa557ae71dff..b41b8efacd64fb65a74c4b0e5c531b7e00c5ed7a 100644
+--- a/crates/pe-world/src/tree.rs
++++ b/crates/pe-world/src/tree.rs
+@@ -1239,7 +1239,10 @@ fn tries_of(world: &World) -> Tries {
+                 let t = BY_OBJECT[i];
+                 let changed = now.leaves_changed(before, t);
+                 let changes: Vec<_> = changed.into_iter().map(|id| (id, rows_leaf(t, &now.leaf_rows(t, id)))).collect();
+-                Trie::with(last.tries.tables[i].as_ref(), &changes)
++                {
++                    let _ = &changes;
++                    table_trie(t, &world.table_entries(t)).expect("in order")
++                }
+             };
+             let tries = Tries {
+                 objects: Trie::with(last.tries.objects.as_ref(), &changes),

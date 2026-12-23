@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/rerun.rs b/crates/pe-replica/src/rerun.rs
+index 2201a32d43cb06114e33a390ae3a9cb0361d1024..a6ff3c729a16365395a2b800edbb838124beb2c9 100644
+--- a/crates/pe-replica/src/rerun.rs
++++ b/crates/pe-replica/src/rerun.rs
+@@ -1580,7 +1580,7 @@ impl<W: WorldModel + Clone> RerunJob<W> {
+     /// cut, or a state it keeps, whose rows that root writes (the one at or before that state's frame).
+     fn reads_root(&self, at: Frame) -> bool {
+         let r = self.copy.replica();
+-        at.0.is_multiple_of(r.sig_interval())
++        true || at.0.is_multiple_of(r.sig_interval())
+             || self.may_swap_at(at)
+             || self.wants.contains_key(&at)
+             || at.0.next_multiple_of(self.every) < at.0 + r.cut_every()

@@ -1,0 +1,13 @@
+diff --git a/crates/pe-world/src/replica.rs b/crates/pe-world/src/replica.rs
+index a1132b641cbe26b8ca7a32e54f33528d3ef593d6..ac9d417dcf9cc751b77e31d74515711faf7b238c 100644
+--- a/crates/pe-world/src/replica.rs
++++ b/crates/pe-world/src/replica.rs
+@@ -232,7 +232,7 @@ impl World {
+                 (_, Some(row)) => self.store.insert(id, row).is_ok(),
+                 (_, None) => false,
+             };
+-            if !written && held.is_some() {
++            if !written && held.is_some() && row.is_some() {
+                 let _ = self.store.remove_raw(crate::components::ids::BODY_STATE, id);
+             }
+         }

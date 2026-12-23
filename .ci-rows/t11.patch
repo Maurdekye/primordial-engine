@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica.rs b/crates/pe-replica/src/replica.rs
+index 9c8af0ef5fd79da6d2229f52567ed80c0c7cd299..f041d93db2179bdf1298e9e7ec0360851bd4ff43 100644
+--- a/crates/pe-replica/src/replica.rs
++++ b/crates/pe-replica/src/replica.rs
+@@ -9375,7 +9375,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         // at or before that write has its row. An older state only names more bodies. A copy has only its base.
+         let base = self.copy_base.as_ref().map(|(at, key)| (*at, key));
+         let since = self.world.motion_at().and_then(|c| {
+-            let kept = self.ring.at_or_before(c).map(|(_, key)| &key.image);
++            let kept = self.ring.at_or_before(at).map(|(_, key)| &key.image);
+             kept.or_else(|| base.filter(|(at, _)| *at <= c).map(|(_, key)| key))
+         });
+         let Some(changed) = since.and_then(|key| self.physics.changed_from(key)) else {

@@ -7,8 +7,9 @@
 //! is one line of the L1 audit (why it can't change a future under the canonical rules).
 //!
 //! A group is d2 L2's: an island (awake or sleeping) or a non-static body with no island. Static bodies are in no
-//! group: their records are the shared part. A contact or joint between two groups belongs to the group with the
-//! lesser key (its least member's key); one with a static body belongs to the other body's group.
+//! group: each has its records to itself. The shared part is the world's own state. A contact or joint between two
+//! groups belongs to the group with the lesser key (its least member's key); one with a static body belongs to the other
+//! body's group.
 //!
 //! Records are sorted by their bytes (a class tag and the record's keys come first), so the order Box3D keeps them in
 //! never reaches the encoding. Where an order can matter to a future it must be canonical under the rules (track P);
@@ -68,10 +69,12 @@ pub struct GroupRecords {
     pub records: Vec<Vec<u8>>,
 }
 
-/// The world's encoding: its groups by key, and the shared records (static bodies and their shapes, world state).
+/// The world's encoding: its groups by key, its static bodies by key (each with its shapes), and the shared records
+/// (joints between two static bodies, world state).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Encoding {
     pub groups: Vec<GroupRecords>,
+    pub statics: Vec<GroupRecords>,
     pub shared: Vec<Vec<u8>>,
 }
 
@@ -155,6 +158,7 @@ pub fn encode(world: &World, keys: &Keys<'_>, drop: &[Class]) -> Result<Encoding
     };
 
     let mut records: Vec<Vec<Vec<u8>>> = vec![Vec::new(); groups.len()];
+    let mut statics: Vec<GroupRecords> = Vec::new();
     let mut shared: Vec<Vec<u8>> = Vec::new();
     let keep = |c: Class| !drop.contains(&c);
     let shape_key = |s: i32| skey[s as usize];
@@ -162,7 +166,12 @@ pub fn encode(world: &World, keys: &Keys<'_>, drop: &[Class]) -> Result<Encoding
     // Bodies and their shapes.
     for b in (0..world.bodies.len() as i32).filter(|&b| live(b)) {
         let body = &world.bodies[b as usize];
-        let out = if is_static(b) { &mut shared } else { &mut records[group_of[b as usize]] };
+        let out = if is_static(b) {
+            statics.push(GroupRecords { members: vec![bkey[b as usize]], records: Vec::new() });
+            &mut statics.last_mut().expect("just pushed").records
+        } else {
+            &mut records[group_of[b as usize]]
+        };
         if keep(Class::Body) {
             out.push(world_body_record(world, keys, bkey[b as usize], b));
         }
@@ -234,8 +243,10 @@ pub fn encode(world: &World, keys: &Keys<'_>, drop: &[Class]) -> Result<Encoding
         })
         .collect();
     groups.sort_unstable_by(|x, y| x.members[0].cmp(&y.members[0]));
+    statics.iter_mut().for_each(|s| s.records.sort_unstable());
+    statics.sort_unstable_by(|x, y| x.members[0].cmp(&y.members[0]));
     shared.sort_unstable();
-    Ok(Encoding { groups, shared })
+    Ok(Encoding { groups, statics, shared })
 }
 
 fn world_record_with(world: &World, split: u128) -> Vec<u8> {
@@ -252,17 +263,18 @@ fn world_record_with(world: &World, split: u128) -> Vec<u8> {
 }
 
 /// The shared part's record of the world's settings and stepping state, as [`encode`] gives it under the canonical
-/// rules. The last of the shared records: its class is the highest. O(1).
+/// rules: all of the shared part in a world with no joint between two statics. O(1), and of one size in every world.
 pub fn world_record(world: &World) -> Vec<u8> {
     debug_assert!(world.canonical_contact_order);
     world_record_with(world, 0)
 }
 
-/// The shared part's records of a saved static body ([`crate::group::save_static`]) with key `key`: itself and its shapes,
-/// as [`encode`] gives them. With every static's and [`world_record`], sorted, they are the shared part of a world with no
-/// joint between two statics.
-pub fn encode_static(saved: &GroupBody, key: u128) -> Vec<Vec<u8>> {
-    encode_body(saved, key, &[])
+/// The records of a saved static body ([`crate::group::save_static`]) with key `key`, as [`encode`] gives them: itself and
+/// its shapes.
+pub fn encode_static(saved: &GroupBody, key: u128) -> GroupRecords {
+    let mut records = encode_body(saved, key, &[]);
+    records.sort_unstable();
+    GroupRecords { members: vec![key], records }
 }
 
 /// The records of one saved body and its shapes, with the owner's state `extra` of it, as [`encode`] gives them.

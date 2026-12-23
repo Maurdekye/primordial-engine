@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica.rs b/crates/pe-replica/src/replica.rs
+index 9c8af0ef5fd79da6d2229f52567ed80c0c7cd299..0204f6d80b030313276ab7c6addf6ce84e4f6bf6 100644
+--- a/crates/pe-replica/src/replica.rs
++++ b/crates/pe-replica/src/replica.rs
+@@ -5180,7 +5180,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+     /// This state's world save and physics keyframe, for a re-run copy's own kept states (P3). What rested since the state
+     /// kept before it, or since the copy's base, is shared with that one: a state costs what moved.
+     pub(crate) fn save_state(&mut self) -> Option<(W::Saved, Arc<Keyframe>)> {
+-        let key = self.physics.save_keyframe(self.last_kept.as_deref(), self.config.keyframe_min_resting).ok()?.0;
++        let key = self.physics.save_keyframe(None, self.config.keyframe_min_resting).ok()?.0;
+         let key = Arc::new(key);
+         self.last_kept = Some(key.clone());
+         Some((self.world.save(), key))
