@@ -199,6 +199,10 @@ impl Replica for Timed<'_> {
         self.inner.import_again(frame, root, source)
     }
 
+    fn start_over(&mut self, source: &dyn EntrySource) -> Result<pe_seams::StartedOver, pe_seams::StartOverRefused> {
+        self.inner.start_over(source)
+    }
+
     fn rerun_from_signed(
         &mut self,
         frame: Frame,

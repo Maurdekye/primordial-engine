@@ -115,14 +115,16 @@ impl Responding {
 /// responding", for at most [`JOINING_SHOWN_FOR`]: past it a joiner nobody kicked is judged like any member again.
 #[derive(Clone, Debug, Default)]
 pub struct Joining {
-    /// Each joiner, and when its `Joined` was first seen here.
-    keys: BTreeMap<MemberKey, Instant>,
+    /// Each joiner, when its `Joined` was first seen here, and the frame it was let in at.
+    keys: BTreeMap<MemberKey, (Instant, pe_seams::Frame)>,
 }
 
 /// How long a joiner is shown as joining at most: the join's own bound, `T_join`, plus the backup admins' margin
 /// before they kick a joiner with no signature (one signature interval plus a link's delay, ruled at least about 2 s;
 /// 5 s here [I]). TODO(F6 D): use F5's backup-kick deadline (T_join plus its margin) once @api-eng adds that
 /// constant, so the display stops exempting a joiner when the admins would remove it (@engine-architect).
+/// Not shorter than a join may take: whoever is left with a world that lacks something lets go of it only for somebody who is
+/// joining (`Sim::nobody_else`).
 pub const JOINING_SHOWN_FOR: Duration = Duration::from_secs(crate::join::T_JOIN.as_secs() + 5);
 
 impl Joining {
@@ -131,12 +133,12 @@ impl Joining {
     pub fn events(&mut self, events: &[AgreeEvent], me: Option<MemberKey>, now: Instant) {
         for e in events {
             match *e {
-                AgreeEvent::Joined { member, undone: false, .. } if Some(member) != me => {
-                    self.keys.entry(member).or_insert(now);
+                AgreeEvent::Joined { member, at, undone: false, .. } if Some(member) != me => {
+                    self.keys.entry(member).or_insert((now, at)).1 = at;
                 }
                 // (M3 A8, 1i) Its new game takes the world as a joiner's does.
-                AgreeEvent::Returned { member, undone: false, .. } if Some(member) != me => {
-                    self.keys.insert(member, now);
+                AgreeEvent::Returned { member, at, undone: false, .. } if Some(member) != me => {
+                    self.keys.insert(member, (now, at));
                 }
                 AgreeEvent::Joined { member, undone: true, .. }
                 | AgreeEvent::Returned { member, undone: true, .. }
@@ -149,11 +151,12 @@ impl Joining {
         }
     }
 
-    /// Pair states as this machine (`me`) sees them: a joiner whose signature was compared with `me`'s has joined.
+    /// Pair states as this machine (`me`) sees them: a joiner whose signature was compared with `me`'s has joined. Not one its
+    /// game before signed: that pair can stand for minutes after a player has left and was let in again (@engine-architect).
     pub fn pairs(&mut self, me: Option<MemberKey>, pairs: &[PairView]) {
         let Some(me) = me else { return };
         for p in pairs {
-            if matches!(p.state, PairState::InStep { .. } | PairState::Desynced { .. }) {
+            if let PairState::InStep { at: f } | PairState::Desynced { since: f, .. } = p.state {
                 let other = if p.a == me {
                     p.b
                 } else if p.b == me {
@@ -161,14 +164,17 @@ impl Joining {
                 } else {
                     continue;
                 };
-                self.keys.remove(&other);
+                if self.keys.get(&other).is_some_and(|(_, let_in)| f >= *let_in) {
+                    self.keys.remove(&other);
+                }
             }
         }
     }
 
     /// The joiners still shown as joining at `now`.
     pub fn keys(&self, now: Instant) -> BTreeSet<MemberKey> {
-        self.keys.iter().filter(|(_, since)| now.duration_since(**since) < JOINING_SHOWN_FOR).map(|(k, _)| *k).collect()
+        let recent = self.keys.iter().filter(|(_, (since, _))| now.duration_since(*since) < JOINING_SHOWN_FOR);
+        recent.map(|(k, _)| *k).collect()
     }
 }
 
@@ -327,6 +333,30 @@ mod tests {
             t,
         );
         assert!(j.keys(t).is_empty());
+    }
+
+    /// B leaves and is let in again at 600. What its game before signed is still held, in step or not: B is joining all the
+    /// same, until a signature of the new game is compared.
+    #[test]
+    fn a_pair_from_before_a_player_was_let_in_again_doesn_t_end_their_joining() {
+        let t = Instant::now();
+        let at = pe_seams::Frame;
+        let roots = [pe_seams::Hash([1; 32]), pe_seams::Hash([2; 32])];
+        let desynced = |since| PairState::Desynced { since: at(since), roots, last_in_step: None };
+        let joined = AgreeEvent::Joined { member: B, at: at(600), undone: false, by: A, full: false };
+        let returned = AgreeEvent::Returned { member: B, at: at(600), by: A, undone: false };
+        for let_in in [joined, returned] {
+            for (old, new) in
+                [(PairState::InStep { at: at(480) }, desynced(720)), (desynced(480), PairState::InStep { at: at(600) })]
+            {
+                let mut j = Joining::default();
+                j.events(std::slice::from_ref(&let_in), Some(A), t);
+                j.pairs(Some(A), &[PairView { a: A, b: B, state: old }]);
+                assert_eq!(j.keys(t), BTreeSet::from([B]), "{old:?}");
+                j.pairs(Some(A), &[PairView { a: A, b: B, state: new }]);
+                assert!(j.keys(t).is_empty(), "{new:?}");
+            }
+        }
     }
 
     #[test]

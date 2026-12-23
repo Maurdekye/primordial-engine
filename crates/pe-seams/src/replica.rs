@@ -1149,6 +1149,19 @@ pub trait Replica: Send {
         Err(ImportError::NotKept)
     }
 
+    /// (S2 v1.42) The live world goes on as the start of a new history, without the actions it lacks and nobody can give any
+    /// more ([`HoldAt::Lacking`]): from here on it counts as complete, and can be served and signed again. The state itself
+    /// stays as it is, and nothing is deleted. `source` is only read; on success the driver starts agreement again from
+    /// [`StartedOver::frame`] with its heads ([`crate::agree::Agreement::rebase_live`]) before the next advance.
+    ///
+    /// When is the driver's to decide. The replica refuses, saying why and with nothing changed, while anything may still
+    /// come in: a re-run under way or due, or an action it could still step. It goes by the changes the last advance took from
+    /// `source`, so the driver calls it with nothing received since. Default: refused for good.
+    fn start_over(&mut self, source: &dyn EntrySource) -> Result<StartedOver, StartOverRefused> {
+        let _ = source;
+        Err(StartOverRefused { why: "this replica can't", later: false })
+    }
+
     /// (M2 A4, the user's C5 (b): no freeze during a history fetch) A history fetch's image at the signed frame
     /// `frame`, whose signed root is `root`, made the base of a re-run job instead of the live world. The call only
     /// starts the job, replacing any job running or pending (its base is below theirs); nothing of the image is built
@@ -1925,6 +1938,25 @@ pub struct RootDrops {
     pub changed_below: u64,
     /// Its walk or re-step answered an error.
     pub error: u64,
+}
+
+/// (S2 v1.42) Why [`Replica::start_over`] did nothing, and whether it may work a moment later.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StartOverRefused {
+    pub why: &'static str,
+    pub later: bool,
+}
+
+/// (S2 v1.42) What [`Replica::start_over`] did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StartedOver {
+    /// The first frame of the new history, and the state's root there.
+    pub frame: Frame,
+    pub root: Hash,
+    /// Its heads: what the world has, and on each chain of `without` the last action it now goes without.
+    pub heads: Vec<ChainHead>,
+    /// The chains with actions it goes without: how far the world had them, and the head it names now.
+    pub without: Vec<(u64, ChainHead)>,
 }
 
 /// (S2 v1.39) What a replica's live world has ([`Replica::live_line`]).

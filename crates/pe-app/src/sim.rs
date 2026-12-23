@@ -341,6 +341,8 @@ pub struct SimStats {
     /// frame meanwhile; and the times agreement started again from a world taken as it went live.
     pub takes_dropped: u64,
     pub take_rebases: u64,
+    /// How often this machine's world went on without actions nobody could give any more (`Sim::start_over`).
+    pub started_over: u64,
     /// Others' worlds not taken because this machine's own had something they hadn't ([`Sim::would_lose`]).
     pub worlds_refused: u64,
     /// And the longest of those calls, on the simulation thread.
@@ -853,6 +855,12 @@ pub struct Sim {
     jump_pressed: bool,
     /// (S1 finding 3) A lost re-run's catch-up ([`Sim::catch_up_lost`]).
     lost_catchup: Option<LostCatchup>,
+    /// Since when somebody has been asking for this machine's world, which lacks something, with nobody else heard, and when
+    /// last ([`Sim::start_over`]); and why it wasn't made whole without that, as last said in the log.
+    asked_alone: Option<(HostTime, HostTime)>,
+    start_over_waits: Option<&'static str>,
+    /// The first frame this machine has a state to give from, since its world was last started over there.
+    given_from: Option<Frame>,
     published: Option<Arc<FrameView>>,
     /// The time and local rig of the view published before `published` (locomotion L3): a throw adds the rig's motion
     /// at the hand between the two.
@@ -1621,6 +1629,11 @@ struct TakenBase {
     nonces: Vec<(pe_seams::ChainId, pe_diverge::Nonce)>,
 }
 
+/// A chain, short, for the log: its first four bytes.
+fn chain_name(c: &pe_seams::ChainId) -> String {
+    c.0.0[..4].iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// What of `now` isn't in `before`, both in order of chain and seq.
 fn gained(before: &[ChainRun], now: &[ChainRun]) -> Vec<ChainRun> {
     let mut out = Vec::new();
@@ -1911,6 +1924,9 @@ impl Sim {
             jump_wanted: false,
             jump_pressed: false,
             lost_catchup: None,
+            asked_alone: None,
+            start_over_waits: None,
+            given_from: None,
             published: None,
             rig_before: None,
             scripts: Default::default(),
@@ -2730,6 +2746,11 @@ impl Sim {
         let line = self.agree.line();
         let events = d.d.image_events();
         for ev in &events {
+            if let pe_diverge::ImageEvent::JoinerWaits { line: asked, at_or_below, .. } = ev
+                && *asked == line
+            {
+                self.joiner_waits(*at_or_below, now);
+            }
             if let pe_diverge::ImageEvent::Asked { asker, line: asked, at_or_below, at_least } = ev {
                 self.stats.image_asks += 1;
                 #[cfg(test)]
@@ -2748,11 +2769,11 @@ impl Sim {
                         w.push(*asker);
                     }
                 } else {
-                    self.hold_for(vec![*asker], *at_or_below, *at_least);
+                    self.hold_for(vec![*asker], *at_or_below, *at_least, now);
                 }
             }
         }
-        self.drive_hold();
+        self.drive_hold(now);
         let mut acts = Vec::new();
         let up = self.links_now();
         #[cfg(test)]
@@ -2995,8 +3016,21 @@ impl Sim {
 
     /// (M2 F6 E) Hold a state at or below `at_or_below` for `askers`: one held at once answers them now; a re-step off
     /// the simulation thread (`HoldAt::Pending`) makes them the job's waiters ([`Sim::drive_hold`]); none refuses them.
-    fn hold_for(&mut self, askers: Vec<MemberKey>, at_or_below: Frame, at_least: Option<Frame>) {
-        let r = self.replica.hold_at(at_or_below, at_least, &*self.agree);
+    fn hold_for(&mut self, askers: Vec<MemberKey>, at_or_below: Frame, at_least: Option<Frame>, now: HostTime) {
+        let mut r = self.replica.hold_at(at_or_below, at_least, &*self.agree);
+        if let pe_seams::HoldAt::Lacking { why, .. } = r {
+            match self.start_over(why, now) {
+                Some(true) => r = self.replica.hold_at(at_or_below, at_least, &*self.agree),
+                Some(false) => return self.not_yet(askers, self.frames_of(crate::image::FETCH_WAIT)),
+                None => {}
+            }
+        }
+        // A joiner asks for a state some seconds back, and from before it started over this machine has none to give.
+        if let Some(from) = self.given_from.filter(|f| at_least.is_some() && at_or_below < *f)
+            && r == pe_seams::HoldAt::Nothing
+        {
+            return self.not_yet(askers, from.0 - at_or_below.0);
+        }
         match r {
             // (Fix (a)) Nothing at or above the joiner's `Admit` within this donor's bound yet: not yet, with the
             // donor's estimate of when its bound passes it (at least 100 ms; @engine-architect).
@@ -3034,7 +3068,7 @@ impl Sim {
     /// that held nothing, or not yet, refuses only the waiters its bounds cover (a hold of theirs would fail the same
     /// way); the rest get holds of their own (@neon-reviewer's High 2). A job whose waiters' asks all went (answered,
     /// or the asker gone) is cancelled.
-    fn drive_hold(&mut self) {
+    fn drive_hold(&mut self, now: HostTime) {
         use crate::image::HoldStep;
         let Some(waiters) = self.hold_waiters.take() else { return };
         let Some(d) = self.diverge.as_ref() else { return };
@@ -3050,6 +3084,10 @@ impl Sim {
             }
             pe_seams::HoldAt::Lacking { why, .. } => match self.lacking_wait(*why) {
                 Some(retry_after_frames) => crate::image::HoldDone::NotYet { retry_after_frames },
+                // Asked again at once, this may be the one left to give its world ([`Self::start_over`]).
+                None if self.nobody_else(now) != crate::image::Alone::No => {
+                    crate::image::HoldDone::NotYet { retry_after_frames: 1 }
+                }
                 None => crate::image::HoldDone::Nothing,
             },
             pe_seams::HoldAt::Nothing | pe_seams::HoldAt::Pending => crate::image::HoldDone::Nothing,
@@ -3073,7 +3111,7 @@ impl Sim {
                 for (k, b, least) in fresh {
                     match &mut self.hold_waiters {
                         Some(w) => w.push(k),
-                        None => self.hold_for(vec![k], b, least),
+                        None => self.hold_for(vec![k], b, least, now),
                     }
                 }
             }
@@ -3092,9 +3130,141 @@ impl Sim {
                 || !self.holds.is_empty(),
             catchup: self.lost_catchup.as_ref().is_some_and(|l| !l.gave_up),
         };
-        let wait = crate::image::lacking_answer(why, flight)?;
+        Some(self.frames_of(crate::image::lacking_answer(why, flight)?))
+    }
+
+    fn frames_of(&self, wait: Duration) -> u64 {
         let rate = u64::from(self.clock.rate_hz()).max(1);
-        Some(u64::try_from(wait.as_micros()).unwrap_or(u64::MAX).saturating_mul(rate).div_ceil(1_000_000))
+        u64::try_from(wait.as_micros()).unwrap_or(u64::MAX).saturating_mul(rate).div_ceil(1_000_000)
+    }
+
+    /// Whether any present player could still give what this machine's world lacks ([`crate::image::left_alone`]). One who is
+    /// only joining has no world yet. One who asks for this machine's while they play has, and what they did in it alone may
+    /// be the very thing this world lacks: let go of, it would be named by a world without it, and lost to them if they
+    /// took that (@engine-architect's High).
+    fn nobody_else(&mut self, now: HostTime) -> crate::image::Alone {
+        let me = self.local_member();
+        let joining = self.joiners.keys(Instant::now());
+        let since = |t: HostTime| Duration::from_nanos(u64::try_from(now.0.saturating_sub(t.0)).unwrap_or(0));
+        // An ask from long ago says nothing of who can be heard now.
+        let (first, _) =
+            self.asked_alone.filter(|(_, last)| since(*last) < crate::image::ASKED_FOR).unwrap_or((now, now));
+        self.asked_alone = Some((first, now));
+        let asked = since(first);
+        let others = self.agree.present().into_iter();
+        let others = others.filter(|k| Some(*k) != me && !joining.contains(k));
+        let alone = crate::image::left_alone(others.map(|k| self.agree.last_heard(k).map(since)), asked);
+        if alone == crate::image::Alone::No {
+            self.asked_alone = None;
+        }
+        alone
+    }
+
+    /// A joiner's ask for a state at or below `at_or_below` was answered `NotYet` by pe-diverge itself
+    /// ([`pe_diverge::ImageEvent::JoinerWaits`]): this world may be one to start over. Its next ask is answered from the world as
+    /// it is then. Not while a state is being put together for somebody: the replica would drop that, and they'd wait for it
+    /// for good (@engine-architect, @design-reviewer). The next ask comes within two seconds.
+    fn joiner_waits(&mut self, at_or_below: Frame, now: HostTime) {
+        if self.hold_waiters.is_some() {
+            return;
+        }
+        let s = self.replica.rerun_status();
+        let entries = s.lacked_from.map(|f| (f, pe_seams::Lacking::Entries));
+        let why = entries.or(s.lost.map(|f| (f, pe_seams::Lacking::LostRerun)));
+        if let Some((_, why)) = why.filter(|(f, _)| *f <= at_or_below) {
+            let _ = self.start_over(why, now);
+        }
+    }
+
+    /// (Seen in v0.3.0's sessions) Somebody asks for this machine's world, which lacks actions this machine knows of: it came
+    /// in while a player was cut off, and heard of what they did only through one who has quit or crashed since. Nobody can
+    /// give the world those belong in any more, and refused for good, whoever was cut off could never come back, nor anybody
+    /// new come in. So once nobody else is left who could ([`Self::nobody_else`]), and nothing under way may still bring
+    /// them in, this world goes on without them ([`Replica::start_over`]), and is given. Agreement starts again from it, as from a
+    /// world taken: should those actions come after all, they are late ones from below its base, and it asks for the history.
+    ///
+    /// `Some(true)`: it did. `Some(false)`: not yet, ask again. `None`: it isn't for this machine to do.
+    fn start_over(&mut self, why: pe_seams::Lacking, now: HostTime) -> Option<bool> {
+        if why == pe_seams::Lacking::ModuleGone || self.importing() || self.leaving != Leaving::Staying {
+            return None;
+        }
+        let alone = self.nobody_else(now);
+        if alone == crate::image::Alone::No {
+            return None;
+        }
+        // Alone, this machine asks for a world again and again, the players who are gone and the one joining too. Only one
+        // that somebody has given may still bring the actions in: the others would keep whoever joins waiting for good.
+        let given = self.image_join.as_ref().and_then(|r| r.joiner.as_ref()).is_some_and(|j| j.taken().is_some())
+            || (self.history_check.as_ref())
+                .is_some_and(|c| c.swaps.is_some() && (c.base.is_some() || c.pending.is_some() || c.taken.is_some()));
+        if alone == crate::image::Alone::Maybe || given {
+            let why = if given { "a world is on its way in" } else { "somebody who may have them isn't gone for sure" };
+            if self.start_over_waits != Some(why) {
+                self.start_over_waits = Some(why);
+                crate::out!("world: asked for by a player who joins, but it lacks actions, and isn't given yet: {why}");
+            }
+            return Some(false);
+        }
+        let had = self.replica.live_line(&*self.agree);
+        let began = Instant::now();
+        let over = match self.replica.start_over(&*self.agree) {
+            Ok(over) => over,
+            Err(e) => {
+                if self.start_over_waits != Some(e.why) {
+                    self.start_over_waits = Some(e.why);
+                    let had = had.map(|l| l.heads).unwrap_or_default();
+                    crate::out!(
+                        "world: it can't go on without the actions it lacks: {}; chains and how far it has them: {}",
+                        e.why,
+                        had.iter().map(|(c, seq)| format!("{} {seq}", chain_name(c))).collect::<Vec<_>>().join(", ")
+                    );
+                }
+                return e.later.then_some(false);
+            }
+        };
+        let Some(table) = crate::api::snapshot_of(&*self.replica).map(|w| w.members().collect::<Vec<_>>()) else {
+            crate::out!("world: it has no member table to go on from");
+            return None;
+        };
+        for (had, head) in &over.without {
+            let ends = self.agree.behind(&[(head.chain, head.seq)], Frame(u64::MAX));
+            let end = ends.iter().find(|b| b.chain == head.chain).map_or(head.seq, |b| b.last.max(head.seq));
+            crate::out!(
+                "world: goes on from frame {} without what nobody here can give any more: {}'s chain {}, actions {} to {} \
+                 (known of: to {end})",
+                over.frame.0,
+                crate::leave::player(head.author),
+                chain_name(&head.chain),
+                had + 1,
+                head.seq
+            );
+        }
+        self.stats.started_over += 1;
+        self.given_from = Some(Frame(over.frame.0.next_multiple_of(self.cut_every.max(1))));
+        self.asked_alone = None;
+        self.start_over_waits = None;
+        // Asked of nobody who is still here.
+        (self.image_join, self.history_check, self.take_waiting, self.history_rerun) = (None, None, None, None);
+        if let Some(d) = self.diverge.as_mut() {
+            d.d.cancel_image_fetch();
+        }
+        self.rebase_taken(TakenBase { frame: over.frame, table, heads: over.heads, nonces: Vec::new() }, now);
+        crate::out!("world: starting over took {:.1} ms", began.elapsed().as_secs_f64() * 1_000.0);
+        // What was known to be missing was missing from the history before.
+        self.holds = Default::default();
+        self.replica.hold_members_from(None);
+        self.lost_catchup = None;
+        self.catchup_retry = None;
+        self.desync.set_reason(None);
+        if self.lost_shown {
+            self.lost_shown = false;
+            self.show_status();
+        }
+        if let Some(d) = self.diverge.as_mut() {
+            d.d.started_over(now);
+        }
+        self.notices.push(crate::join::STARTED_OVER.to_string());
+        Some(true)
     }
 
     /// (Fix (a)) Refuse `askers` `NotYet`: nothing at or above their `Admit` within this donor's bound yet, with the
@@ -3962,7 +4132,12 @@ impl Sim {
         {
             return;
         }
-        let from: Vec<MemberKey> = present.into_iter().filter(|k| Some(*k) != me).collect();
+        // Whoever is only joining has no world to give yet, and may be waiting for this one's.
+        let joining = self.joiners.keys(Instant::now());
+        if !present.is_empty() && present.iter().all(|k| Some(*k) == me || joining.contains(k)) && !joining.is_empty() {
+            return;
+        }
+        let from: Vec<MemberKey> = present.into_iter().filter(|k| Some(*k) != me && !joining.contains(k)).collect();
         let at_least = Frame(lost.0.saturating_add(1)).max(self.agree.kept_from()).max(self.agree_base);
         // Until the settled frame passes the image's lowest frame (just after a return, h still climbs through the
         // backlog), no image can be asked; and for up to LOST_ASK_WAIT none is asked until h is within LOST_ASK_TRAIL
@@ -6160,6 +6335,7 @@ impl Sim {
                 }
             }
             let pairs = self.agree.pair_states();
+            d.d.set_joining(self.joiners.keys(Instant::now()));
             let (out, asked) = d.step(
                 &pairs,
                 &mut *self.replica,
@@ -11681,6 +11857,12 @@ pub(crate) mod tests {
         fn module_sources(&self) -> Vec<(pe_seams::Hash, u64)> {
             self.inner.module_sources()
         }
+        fn start_over(
+            &mut self,
+            source: &dyn pe_seams::EntrySource,
+        ) -> Result<pe_seams::StartedOver, pe_seams::StartOverRefused> {
+            self.inner.start_over(source)
+        }
         fn set_inline_budget(&mut self, budget: Option<std::time::Duration>) {
             self.inner.set_inline_budget(budget)
         }
@@ -14046,6 +14228,478 @@ pub(crate) mod tests {
                 .collect();
             assert!(out.is_empty(), "pairs not in step at {end}, as {who} sees them: {out:?}");
         }
+    }
+
+    /// Writes an entry when the test has one for it: the inviter's hook in [`left_with_a_hole`].
+    struct WhenTold {
+        entry: Arc<std::sync::Mutex<Option<Vec<u8>>>>,
+        written: Arc<std::sync::Mutex<Option<Frame>>>,
+    }
+
+    impl NetHook for WhenTold {
+        fn on_event(&mut self, _: &NetEvent, _: &mut dyn Agreement, _: &dyn WorldFacts) {}
+        fn claim(&mut self, _: MemberKey, bytes: &[u8], _: HostTime, _: &dyn Agreement) -> bool {
+            crate::join::AppMsg::decode(bytes).is_some()
+        }
+        fn take_entry(&mut self, world: &dyn WorldFacts, _: &dyn Agreement, _: HostTime) -> Option<Vec<u8>> {
+            let entry = self.entry.lock().expect("the entry").take()?;
+            *self.written.lock().expect("the stamp") = Some(world.stamp().expect("take_entry's world names the stamp"));
+            Some(entry)
+        }
+    }
+
+    /// Who comes in through X in [`left_with_a_hole`].
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Comes {
+        /// C itself, after leaving: its game starts again.
+        CAgain,
+        /// C itself, by joining anew: its game has left properly, over a link to X, which has compared its signatures.
+        CAfterLeaving,
+        /// Y, who was never here, and C's game has ended.
+        New,
+        /// Y, and C still plays, cut off from X.
+        NewWhileCPlays,
+        /// Y, and D is here too, with a link to X and with all of C's actions; but for a while D answers no ask for a world.
+        NewAndDHasThem,
+        /// Nobody. C still plays, has a link to X now, and asks for X's world to catch up with it.
+        NobodyButCAsks,
+        /// Y, and A hasn't crashed: X is cut off from it for so many seconds, and Y comes in during those.
+        NewWhileXIsCutOff(u64),
+    }
+
+    /// A, C and X play. At 5 s C is cut off, and X leaves; A lets X in again at 10 s, so X's new game starts in a world from
+    /// after the cut. C is back at 40 s, with a link to A alone, as C's game takes X's new one for a stranger's until it knows
+    /// of X's return. Through A, X hears of what C did meanwhile, from before its own world, and as soon as it does, A's
+    /// game crashes. So X lacks actions it knows of, and nobody can give it the world they belong in. 15 s after that ask has
+    /// failed, X lets somebody in: `who`.
+    ///
+    /// They get X's world, and the two are in step, also after X has re-run what came late from them. X's own world loses
+    /// nothing by it.
+    fn left_with_a_hole(who: Comes) {
+        use pe_seams::test_util::TestKeys;
+        let hz = u64::from(RATE.hz());
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let keys = TestKeys::new(49, 5);
+        let ids: Vec<MemberKey> = (0..5).map(|i| keys.key(i)).collect();
+        let [a, c, x, d, y] = [0, 1, 2, 3, 4].map(|i| ids[i]);
+        let with_d = who == Comes::NewAndDHasThem;
+        let line = pe_world::preset::m1_line();
+        let genesis = Cut { at: CutRef { line, height: 0, frame: Frame(0) }, heads: Vec::new() };
+        let hub = Hub::default();
+        let s = |secs: i64| secs * 1_000_000_000;
+        const NEVER: i64 = i64::MAX / 2;
+        for &from in &ids {
+            for &to in ids.iter().filter(|to| **to != from) {
+                hub.delay.lock().expect("the delays").insert((from, to), 25_000_000);
+                hub.in_order.lock().expect("the in-order links").insert((from, to), 0);
+                if from == c || to == c {
+                    let until = if from == x || to == x { NEVER } else { s(40) };
+                    hub.dark.lock().expect("the dark windows").insert((from, to), (s(5), until));
+                }
+            }
+        }
+        // What is sent into the dropout is lost, as in play: each asks for it afterwards.
+        *hub.dark_keeps.lock().expect("the dark windows' cap") = Some(0);
+        // What is still on its way from `gone`'s old game, and to it, never arrives.
+        let forget = |gone: MemberKey| {
+            let mut boxes = hub.boxes.lock().expect("the hub");
+            boxes.remove(&gone);
+            boxes.values_mut().for_each(|q| q.retain(|m| m.from != gone));
+        };
+        let mut members = vec![a, c, x];
+        members.extend(with_d.then_some(d));
+        members.sort();
+        let set = JoinSet { clock: clock.clone(), keys, hub: hub.clone(), line, members, genesis };
+        let (entry, written) = (Arc::new(std::sync::Mutex::new(None)), Arc::new(std::sync::Mutex::new(None)));
+        let hook = || Some(Box::new(WhenTold { entry: entry.clone(), written: written.clone() }) as Box<dyn NetHook>);
+        let admit = |k: MemberKey| pe_seams::Admit::new(k, crate::genesis::Role::Joiner.perms()).encode().to_vec();
+        let mut a_sim = Some(set.founder(0, hook()));
+        let mut c_sim = Some(set.founder(1, None));
+        let mut x_sim = Some(set.founder(2, None));
+        let mut d_sim = with_d.then(|| set.founder(3, None));
+        let mut new: Option<Sim> = None;
+        let near = |of: &[Option<MemberKey>]| of.iter().flatten().copied().collect::<Vec<_>>();
+        let has = |sim: &Sim| -> BTreeMap<pe_seams::ChainId, u64> {
+            sim.replica.live_line(&*sim.agree).map(|l| l.heads).unwrap_or_default().into_iter().collect()
+        };
+        let lacks = |sim: &Sim| sim.replica.rerun_status().lacked_from;
+        // Up to which action `sim` has C's chain without a gap.
+        let of_c = |sim: &Sim| {
+            let all = sim.agree.behind(&[], Frame(u64::MAX));
+            all.iter().filter(|b| b.author == c).map(|b| b.have).max().unwrap_or(0)
+        };
+        // When A crashed; when X's ask for the history had failed; when X let the newcomer in; when they had their world.
+        let (mut crashed, mut failed, mut let_in, mut there) = (None::<u64>, None::<u64>, None::<u64>, None::<u64>);
+        // When C began to leave over its link to X, and when X had that; where C leaves.
+        let (mut leaves, mut left) = (None::<u64>, None::<u64>);
+        // C hears nothing of what X asks for, so X never gets C's own world, which has everything.
+        let deaf = || {
+            *hub.loss_lane.lock().expect("the loss lane") = Some(Lane::Repair);
+            hub.loss_dup.lock().expect("the losses").insert((x, c), (1000, 0));
+        };
+        // When X and A have their link again, where only that broke.
+        let mut back = None::<u64>;
+        let cut_off = matches!(who, Comes::NewWhileXIsCutOff(_));
+        // What X's world was made of until it let go, what it only names since, and both worlds as the two meet again. (What a
+        // world has goes by the names, so what was let go of is kept apart here.)
+        let (mut had, mut let_go) = (Vec::new(), None::<Vec<ChainRun>>);
+        let mut met = None::<[(Vec<ChainRun>, u64); 2]>;
+        let world = |sim: &Sim| (sim.replica.world_has().expect("what it is made of"), sim.stats().take_rebases);
+        let mut before = BTreeMap::new();
+        let mut reruns = 0;
+        let mut end = 0;
+        for f in 1..=240 * hz {
+            let now = clock.host_time_of(Frame(f));
+            hub.now.store(now.0, Ordering::SeqCst);
+            if f == 5 * hz {
+                x_sim.as_mut().expect("X plays").leave();
+            }
+            if f == 8 * hz {
+                x_sim = None;
+                forget(x);
+                for sim in [&mut a_sim, &mut c_sim, &mut d_sim].into_iter().flatten() {
+                    sim.linked.retain(|k| *k != x);
+                }
+            }
+            if f == 10 * hz {
+                *entry.lock().expect("the entry") = Some(admit(x));
+            }
+            for sim in [&mut a_sim, &mut c_sim, &mut d_sim, &mut x_sim, &mut new].into_iter().flatten() {
+                let _ = sim.tick(now);
+            }
+            if works([&a_sim, &c_sim, &d_sim, &x_sim, &new].into_iter().flatten()) {
+                pace_while_open();
+            }
+            let stamp = written.lock().expect("the stamp").take();
+            if let Some(stamp) = stamp {
+                if let_in.is_none() {
+                    // A let X in again.
+                    let mut sim = set.joiner(2, a, 1, stamp, now);
+                    sim.net_hook = hook();
+                    sim.linked = near(&[Some(a), with_d.then_some(d)]);
+                    for old in [&mut a_sim, &mut d_sim].into_iter().flatten() {
+                        old.linked.push(x);
+                    }
+                    x_sim = Some(sim);
+                } else {
+                    let mut sim = match who {
+                        Comes::CAgain => set.joiner_by(1, x, 1, stamp, true, now),
+                        Comes::CAfterLeaving => set.joiner(1, x, 1, stamp, now),
+                        _ => set.joiner(4, x, 0, stamp, now),
+                    };
+                    let key = sim.local_member().expect("a member");
+                    sim.linked = near(&[Some(x), with_d.then_some(d)]);
+                    for old in [&mut x_sim, &mut d_sim].into_iter().flatten() {
+                        old.linked.push(key);
+                    }
+                    new = Some(sim);
+                }
+            }
+            let Some(xs) = &mut x_sim else { continue };
+            if cut_off && let_go.is_none() {
+                let now = xs.replica.world_has().unwrap_or_default();
+                if xs.stats().started_over > 0 {
+                    let_go = Some(gained(&had, &now));
+                }
+                had = now;
+            }
+            if let Some((a_sim, _)) = a_sim.as_mut().zip(back.filter(|at| f == *at)) {
+                println!("{} s: X and A have a link again", f / hz);
+                met = Some([world(a_sim), world(xs)]);
+                a_sim.linked.push(x);
+                xs.linked.push(a);
+            }
+            // A crashes once X knows of C's actions from before its own world.
+            if crashed.is_none() && f > 40 * hz && lacks(xs).is_some() {
+                println!("{} s: X lacks what is from {:?} on; A goes", f / hz, lacks(xs));
+                crashed = Some(f);
+                if let Comes::NewWhileXIsCutOff(secs) = who {
+                    back = Some(f + secs * hz);
+                    let window = (now.0, now.0 + s(i64::try_from(secs).expect("some seconds")));
+                    let mut dark = hub.dark.lock().expect("the dark windows");
+                    dark.extend([((a, x), window), ((x, a), window)]);
+                    let a_sim = a_sim.as_mut().expect("A plays");
+                    a_sim.linked.retain(|k| *k != x);
+                    // From here on it is X who lets people in.
+                    a_sim.net_hook = None;
+                } else {
+                    a_sim = None;
+                    forget(a);
+                }
+                xs.linked.retain(|k| *k != a);
+                for sim in [&mut c_sim, &mut d_sim].into_iter().flatten() {
+                    sim.linked.retain(|k| *k != a);
+                }
+                if with_d {
+                    // D answers nothing on the repair lane, until the newcomer has been in for a while.
+                    *hub.loss_lane.lock().expect("the loss lane") = Some(Lane::Repair);
+                    hub.loss_dup.lock().expect("the losses").insert((d, x), (1000, 0));
+                }
+            }
+            let idle = xs.history_check.is_none() && xs.below.is_none() && xs.image_join.is_none();
+            if failed.is_none() && crashed.is_some_and(|at| f > at + if cut_off { hz } else { 5 * hz }) && idle {
+                println!("{} s: X's ask for the history has failed", f / hz);
+                failed = Some(f);
+                before = has(xs);
+                if who == Comes::CAfterLeaving {
+                    // C has its link to X now, and leaves over it, once X has compared the two.
+                    deaf();
+                    let mut dark = hub.dark.lock().expect("the dark windows");
+                    dark.retain(|(from, to), _| *from != c && *to != c);
+                    let cs = c_sim.as_mut().expect("C plays");
+                    cs.linked.push(x);
+                    xs.linked.push(c);
+                }
+                if matches!(who, Comes::CAgain | Comes::New) {
+                    c_sim = None;
+                    forget(c);
+                }
+            }
+            if who == Comes::CAfterLeaving && failed.is_some_and(|at| f > at) && left.is_none() && f.is_multiple_of(10)
+            {
+                use pe_seams::PairState::{Desynced, InStep};
+                let pairs = xs.agree.pair_states();
+                let old = pairs.iter().find(|p| (p.a, p.b) == (x.min(c), x.max(c))).map(|p| p.state);
+                if leaves.is_none() && matches!(old, Some(InStep { .. } | Desynced { .. })) {
+                    println!("{} s: C leaves; X's pair with it: {old:?}", f / hz);
+                    leaves = Some(f);
+                    c_sim.as_mut().expect("C plays").leave();
+                }
+                if leaves.is_some() && !xs.agree.present().contains(&c) {
+                    println!("{} s: X has C's leaving", f / hz);
+                    left = Some(f);
+                    c_sim = None;
+                    forget(c);
+                    xs.linked.retain(|k| *k != c);
+                    // Its new game hears X.
+                    *hub.loss_lane.lock().expect("the loss lane") = None;
+                    hub.loss_dup.lock().expect("the losses").clear();
+                }
+            }
+            // For a joiner waits half a minute, and X lets go half a minute after it last heard A.
+            let after = match who {
+                Comes::NewWhileXIsCutOff(secs) if secs < 30 => 1,
+                Comes::NewWhileXIsCutOff(_) => 20,
+                _ => 15,
+            };
+            let ready = if who == Comes::CAfterLeaving { left } else { failed.map(|at| at + (after - 1) * hz) };
+            if let_in.is_none() && ready.is_some_and(|at| f == at + hz) {
+                assert!(lacks(xs).is_some(), "X lacks nothing any more: the row tests nothing");
+                let_in = Some(f);
+                if matches!(who, Comes::CAgain | Comes::NobodyButCAsks) {
+                    let mut dark = hub.dark.lock().expect("the dark windows");
+                    dark.retain(|(from, to), _| *from != c && *to != c);
+                }
+                if who == Comes::NobodyButCAsks {
+                    deaf();
+                    xs.linked.push(c);
+                    c_sim.as_mut().expect("C plays").linked.push(x);
+                    continue;
+                }
+                if who == Comes::CAfterLeaving {
+                    let pairs = xs.agree.pair_states();
+                    let old = pairs.iter().find(|p| (p.a, p.b) == (x.min(c), x.max(c))).map(|p| p.state);
+                    println!("X's pair with C's game before: {old:?}");
+                    use pe_seams::PairState::{Desynced, InStep};
+                    assert!(matches!(old, Some(InStep { .. } | Desynced { .. })), "no old pair: the row tests nothing");
+                }
+                *entry.lock().expect("the entry") = Some(match who {
+                    Comes::CAfterLeaving => admit(c),
+                    Comes::CAgain => pe_seams::Return { key: c }.encode().to_vec(),
+                    _ => admit(y),
+                });
+            }
+            if who == Comes::New && crashed.is_some_and(|at| f == at + 25 * hz) {
+                // A state is being put together for somebody as a joiner waits, and it is late enough to let go: that somebody
+                // would never hear of it. Red without the look at who waits for one.
+                let was = (xs.hold_waiters.replace(vec![y]), xs.asked_alone);
+                let later = HostTime(now.0 + s(10));
+                xs.asked_alone = Some((now, later));
+                assert!(lacks(xs).is_some() && xs.stats().started_over == 0);
+                xs.joiner_waits(Frame(f), later);
+                assert_eq!(xs.stats().started_over, 0, "X let go while somebody waits for a state");
+                (xs.hold_waiters, xs.asked_alone) = was;
+            }
+            if back.is_some_and(|at| f == at + 90 * hz) {
+                end = f;
+                break;
+            }
+            if let (Comes::NobodyButCAsks, Some(at)) = (who, let_in) {
+                let cs = c_sim.as_mut().expect("C plays");
+                if f.is_multiple_of(hz) {
+                    // Some seconds back, as every take is asked for.
+                    let bound = Frame((f - 5 * hz).next_multiple_of(cs.cut_every));
+                    cs.diverge.as_mut().expect("C's").d.ask_image(x, line, bound, Some(Frame(f - 15 * hz)), now);
+                }
+                if f == at + 50 * hz {
+                    assert!(xs.agree.last_heard(c).is_some_and(|t| now.0 < t.0 + 1_000_000_000), "X hears C");
+                    assert!(xs.stats().image_asks > 10, "C's asks came: {}", xs.stats().image_asks);
+                    assert_eq!(xs.stats().started_over, 0, "X let go of what C, who plays here, did");
+                    assert!(lacks(xs).is_some(), "X lacks nothing any more: the row tests nothing");
+                    return;
+                }
+                continue;
+            }
+            let Some(sim) = &new else { continue };
+            if cut_off {
+                continue;
+            }
+            assert_eq!(sim.join_failed(), None, "{who:?}: whoever comes in got no world");
+            if there.is_none() && !sim.importing() {
+                println!("{} s: in, {} s after X let them in", f / hz, (f - let_in.expect("let in")) / hz);
+                there = Some(f);
+            }
+            if with_d && there.is_some_and(|at| f == at + 10 * hz) {
+                // Somebody with a link to X has them, so X still knows that it lacks them.
+                assert!(lacks(xs).is_some(), "X let go of actions that D could give");
+                *hub.loss_lane.lock().expect("the loss lane") = None;
+                hub.loss_dup.lock().expect("the losses").clear();
+            }
+            if there.is_some_and(|at| f == at + 15 * hz) {
+                // What they do reaches X 4 s late, all at once: X re-runs it, and steps nothing its world left out before.
+                let key = sim.local_member().expect("a member");
+                hub.hold.lock().expect("the holds").insert((key, x), (now.0, now.0 + s(4)));
+                reruns = hub.seen.lock().expect("the counts")[&x].lock().expect("the counts").reruns.started;
+            }
+            if there.is_some_and(|at| f == at + 45 * hz) {
+                end = f;
+                break;
+            }
+        }
+        assert!(crashed.is_some() && failed.is_some(), "X never lacked anything: the row tests nothing");
+        assert!(let_in.is_some(), "X never let anybody in: C left {leaves:?}, X had that {left:?}");
+        if let Comes::NewWhileXIsCutOff(secs) = who {
+            let (a_sim, xs, sim) = (a_sim.expect("A plays"), x_sim.expect("X plays"), new.expect("somebody came"));
+            assert!(end > 0, "X and A never had their link again");
+            let started = xs.stats().started_over;
+            println!("X let go {started} times, Y is in: {}", !sim.importing() && sim.join_failed().is_none());
+            assert_eq!(started, u64::from(secs > 30), "how often X let go of what A has");
+            if started > 0 {
+                assert!(!sim.importing() && sim.join_failed().is_none(), "Y came in meanwhile");
+            }
+            for (whose, sim) in [("A", &a_sim), ("X", &xs)] {
+                let of_two = sim.agree.pair_states().into_iter().find(|p| (p.a, p.b) == (x.min(a), x.max(a)));
+                assert!(
+                    matches!(of_two.map(|p| p.state), Some(pe_seams::PairState::InStep { at }) if at.0 + 4 * hz > end),
+                    "as {whose} sees it, A and X are {of_two:?} at {end}"
+                );
+                let runs = sim.replica.rerun_status();
+                assert_eq!((runs.lost, runs.lacked_from), (None, None), "{whose} still lacks an action");
+                println!(
+                    "{whose}: {} worlds taken, {} rebases, {} turned down",
+                    sim.stats().takes,
+                    sim.stats().take_rebases,
+                    sim.stats().worlds_refused
+                );
+                assert!(sim.stats().take_rebases <= 2, "no going back and forth");
+            }
+            // Who took the other's world since they met, and what isn't in it that was in theirs.
+            let ([(a_had, a_was), (x_had, x_was)], let_go) = (met.expect("they met"), let_go.unwrap_or_default());
+            let line = |runs: &[ChainRun]| {
+                let runs = runs.iter().map(|(c, from, to)| format!("{} {from} to {to}", chain_name(c)));
+                runs.collect::<Vec<_>>().join(", ")
+            };
+            println!("X let go of: {}", line(&let_go));
+            if a_sim.stats().take_rebases > a_was {
+                let kept = gained(&let_go, &a_had);
+                println!("A took X's world and lost: {}", line(&gained(&kept, &a_had)));
+            }
+            if xs.stats().take_rebases > x_was {
+                println!("X took A's world and lost: {}", line(&gained(&world(&xs).0, &x_had)));
+            }
+            return;
+        }
+        let (xs, sim) = (x_sim.expect("X plays"), new.expect("somebody came"));
+        assert!(end > 0, "{who:?}: whoever comes in got no world in time");
+        let key = sim.local_member().expect("a member");
+        let started = hub.seen.lock().expect("the counts")[&x].lock().expect("the counts").reruns.started;
+        assert!(started > reruns, "{who:?}: X re-ran nothing after they were in");
+        for (whose, sim) in [("X", &xs), ("the newcomer", &sim)] {
+            let pairs = sim.agree.pair_states();
+            let of_two = pairs.iter().find(|p| (p.a, p.b) == (x.min(key), x.max(key))).map(|p| p.state);
+            assert!(
+                matches!(of_two, Some(pe_seams::PairState::InStep { at }) if at.0 + 4 * hz > end),
+                "{who:?}: as {whose} sees it, X and the newcomer are {of_two:?} at {end}"
+            );
+            let runs = sim.replica.rerun_status();
+            assert_eq!((runs.lost, runs.lacked_from), (None, None), "{who:?}: {whose} still lacks an action");
+        }
+        let now = has(&xs);
+        let lost: Vec<_> = before.iter().filter(|(chain, had)| now.get(*chain).is_none_or(|has| has < *had)).collect();
+        assert!(lost.is_empty(), "{who:?}: X's world lost what it had: {lost:?}, now {now:?}");
+        if let Some(d) = &d_sim {
+            // C plays on, so its last few are still on their way.
+            assert!(
+                of_c(&xs) + 4 * hz >= of_c(d) && of_c(d) > 0,
+                "X has C's actions up to {}, D to {}",
+                of_c(&xs),
+                of_c(d)
+            );
+        } else {
+            assert_eq!(sim.stats().history_fetches, 0, "{who:?}: the newcomer heard of what X let go of");
+        }
+    }
+
+    /// Seen in the game (v0.3.0's way out): whoever joined during a dropout was left alone with a world that lacked actions
+    /// it knew of, and refused that world to everybody for good. The player who had been cut off comes back through them.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: ball pits on scripted time (run with --release)")]
+    fn whoever_is_left_with_a_hole_lets_the_returned_player_in() {
+        left_with_a_hole(Comes::CAgain);
+    }
+
+    /// The same, and the returned player has left properly before. X still holds what their game before signed.
+    /// (@engine-architect's second High.) Red with a joiner forgotten at any pair state: they count as playing, and are refused.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: ball pits on scripted time (run with --release)")]
+    fn whoever_is_left_with_a_hole_lets_a_player_who_left_in_again() {
+        left_with_a_hole(Comes::CAfterLeaving);
+    }
+
+    /// The same, and somebody who was never here comes in, once the returned player's game has ended.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: ball pits on scripted time (run with --release)")]
+    fn whoever_is_left_with_a_hole_lets_somebody_new_in() {
+        left_with_a_hole(Comes::New);
+    }
+
+    /// The same, while the returned player still plays on alone.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: ball pits on scripted time (run with --release)")]
+    fn whoever_is_left_with_a_hole_lets_somebody_new_in_while_the_other_plays_on() {
+        left_with_a_hole(Comes::NewWhileCPlays);
+    }
+
+    /// A fourth player has the missing actions, and answers late. They aren't let go of: X has them in the end.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: ball pits on scripted time (run with --release)")]
+    fn a_hole_somebody_here_can_fill_is_not_let_go_of() {
+        left_with_a_hole(Comes::NewAndDHasThem);
+    }
+
+    /// The returned player still plays, and asks for X's world to catch up with it. What X lacks is what they did alone, and
+    /// they have it: X's world must never name it as its own. (@engine-architect's High.) Red with the one who asks left out
+    /// of those who may have it.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: ball pits on scripted time (run with --release)")]
+    fn whoever_still_plays_and_asks_for_a_world_with_a_hole_keeps_it_from_letting_go() {
+        left_with_a_hole(Comes::NobodyButCAsks);
+    }
+
+    /// X itself is cut off, for less than half a minute, and somebody asks for its world meanwhile. It lets go of nothing: A is
+    /// back, and has what X lacks. Red with nobody waited for.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: ball pits on scripted time (run with --release)")]
+    fn a_player_cut_off_for_a_moment_lets_go_of_nothing() {
+        left_with_a_hole(Comes::NewWhileXIsCutOff(25));
+    }
+
+    /// X is cut off for longer, lets go and lets somebody in. Then A is back, whose world has what X's goes without. The two
+    /// are out of sync, one takes the other's world, and that is the end of it.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: ball pits on scripted time (run with --release)")]
+    fn whoever_let_go_and_somebody_who_has_it_after_all_end_up_in_one_world() {
+        left_with_a_hole(Comes::NewWhileXIsCutOff(75));
     }
 
     /// A joiner's run while the others merge ([`held_join`]): who is left at the end, and what was seen on the way.
