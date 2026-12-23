@@ -238,6 +238,8 @@ pub struct ReplayCostSummary {
     pub frames_replayed: u64,
     pub replays_compared: u64,
     pub replays_unread: u64,
+    /// Whether what the physics read was left out ([`probe_times`]).
+    pub times_only: bool,
     pub restore_us: u64,
     pub restep_us: u64,
     pub physics_replayed_us: u64,
@@ -325,6 +327,7 @@ impl ReplayCosts {
             frames_replayed: self.frames_replayed,
             replays_compared: self.replays_compared,
             replays_unread: self.replays_unread,
+            times_only: self.times_only,
             restore_us: us(self.restore_ns),
             restep_us: us(self.restep_ns),
             physics_replayed_us: us(self.physics_replayed_ns),
@@ -348,12 +351,16 @@ impl fmt::Debug for ReplayCostSummary {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let s = self;
         let ms = |us: u64| us as f64 / 1e3;
+        let unread = match s.times_only {
+            true => ": not measured".to_string(),
+            false => format!(" in {} of {} compared", s.replays_unread, s.replays_compared),
+        };
         write!(
             f,
             "replays {}; roots in replays {:.1} ms ({} roots; per replay p50 {} us, p95 {} us), discarded {:.1} ms ({}), \
              live {:.1} ms, vote/finalize roots re-stepped {:.1} ms; body scans in replays {:.1} ms (p50 {} us, p95 {} us), \
              all live {:.1} ms; frames before the change {} of {} re-stepped (p50 {}, p95 {}); physics read nothing \
-             new in {} of {} compared; split: restore {:.1} ms (p50 {} us, p95 {} us), re-steps {:.1} ms = physics \
+             new{unread}; split: restore {:.1} ms (p50 {} us, p95 {} us), re-steps {:.1} ms = physics \
              {:.1} + roots {:.1} + scans {:.1} + keyframes {:.1} + probe digest {:.1} + other {:.1}; per replay p50 {} \
              us, p95 {} us; first-time steps {:.1} ms (physics {:.1}); re-step stages: entries {:.1} + logic {:.1} + \
              movers {:.1} + hands {:.1} + hits {:.1} + frame end {:.1} ms; roots' parts in replays rows {:.1} + write \
@@ -376,8 +383,6 @@ impl fmt::Debug for ReplayCostSummary {
             s.frames_replayed,
             s.before_per_replay.p50,
             s.before_per_replay.p95,
-            s.replays_unread,
-            s.replays_compared,
             ms(s.restore_us),
             s.restore_per_replay_us.p50,
             s.restore_per_replay_us.p95,
@@ -688,6 +693,9 @@ mod tests {
         assert_eq!(t.replay_per_replay_us.quantile(0.5), 43, "3 us of restore and four 10 us re-steps");
         let s = t.summary();
         assert_eq!(s.other_replayed_us(), 80 - 40 - 2 - 16, "the re-steps less physics, roots and scans");
+        assert!(format!("{s:?}").contains("physics read nothing new in 1 of 2 compared; split"), "{s:?}");
+        let s = ReplayCostSummary { times_only: true, ..s };
+        assert!(format!("{s:?}").contains("physics read nothing new: not measured; split"), "{s:?}");
         // A scripted step (no digest) counts its replay as read.
         p.rewind(Frame(7), Frame(4), 0);
         p.step(Frame(4), true, true, None, StepCost { digest: None, ..StepCost::default() });
