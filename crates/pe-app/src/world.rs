@@ -39,10 +39,21 @@ pub fn open_new(
 /// made it: this machine's own counters and timers, never agreed state. `SimStats::replay_costs` reads it.
 static COST_PROBE: OnceLock<CostProbe> = OnceLock::new();
 
-/// Make this process's replay-cost probe (main does, unless `PE_REPLAY_COSTS=0`): every replica opened from now on
-/// measures into it.
-pub fn arm_cost_probe() -> CostProbe {
-    COST_PROBE.get_or_init(pe_replica::costs::probe).clone()
+/// The replay-cost probe `PE_REPLAY_COSTS` asks for: by default the times alone, which the end line's `replay_costs`
+/// shows; with `all`, for tests and for finding faults, also what the physics read, which costs 2 to 8 % of every
+/// rollback; none with `0`.
+pub fn cost_probe_for(setting: Option<&str>) -> Option<CostProbe> {
+    match setting.map(str::trim) {
+        Some("0") => None,
+        Some("all") => Some(pe_replica::costs::probe()),
+        _ => Some(pe_replica::costs::probe_times()),
+    }
+}
+
+/// Make `probe` this process's replay-cost probe (main does, with [`cost_probe_for`]'s): every replica opened from now on
+/// measures into it. The first one stays.
+pub fn arm_cost_probe(probe: CostProbe) {
+    let _ = COST_PROBE.set(probe);
 }
 
 /// This process's replay-cost probe, if armed.
@@ -74,13 +85,38 @@ pub(crate) fn threaded(replica: ReplicaImpl<FaultWorld>) -> ReplicaImpl<FaultWor
     // (M2 F6 E) A donor's near-ask re-step runs on a thread of its own too (@engine-architect's ruling on the donor's
     // hitch): the driver answers the ask when it completes (`Sim::drive_hold`). One place turns on every off-thread
     // job.
-    replica.with_threaded_reruns(Some(lower_priority)).with_hold_thread(Some(lower_priority)).with_swaps(SWAP_WITHIN)
+    let replica = replica
+        .with_threaded_reruns(Some(lower_priority))
+        .with_hold_thread(Some(lower_priority))
+        .with_swaps(SWAP_WITHIN);
+    // The root each machine signs every 2 s covers the whole world, so it is taken on a thread too.
+    let (thread, check) = sig_switches();
+    let replica = if check { replica.with_sig_check(true) } else { replica };
+    if thread { replica.with_sig_thread(Some(lower_priority)) } else { replica }
+}
+
+/// [`threaded`] for a row in simulated time, whose members tick as fast as the machine goes: the signed roots are taken in
+/// the tick. On a thread, a busy machine would let seconds of the row go by before a root is there, and what the row finds
+/// signed and compared at its end would follow the scheduler. A row waits for the other jobs while one is open
+/// (`sim::tests`' `pace_while_open`); a root starts every 2 s, and nobody sees it run. Rows at the rate's own pace, and
+/// pe-replica's, have the thread.
+#[cfg(test)]
+pub(crate) fn threaded_in_sim_time(replica: ReplicaImpl<FaultWorld>) -> ReplicaImpl<FaultWorld> {
+    threaded(replica).with_sig_thread_inline()
+}
+
+/// Whether signature roots are taken on a thread, and whether each is also compared with one taken in the step: yes and
+/// no, unless `PE_SIG_THREAD=0` or `PE_SIG_CHECK=1` says otherwise, to measure and to check them. Local: neither changes a
+/// root.
+pub fn sig_switches() -> (bool, bool) {
+    let is = |name: &str, value: &str| std::env::var(name).is_ok_and(|v| v.trim() == value);
+    (!is("PE_SIG_THREAD", "0"), is("PE_SIG_CHECK", "1"))
 }
 
 /// [`with_reruns`] as v0.1.3 and v0.1.4 ran it, and as pe-app's lockstep unit rows do: each job steps on the simulation
 /// thread, at most 8 frames a tick.
 pub(crate) fn on_sim_thread(replica: ReplicaImpl<FaultWorld>) -> ReplicaImpl<FaultWorld> {
-    replica.with_reruns().with_swaps(SWAP_WITHIN)
+    replica.with_reruns().with_swaps(SWAP_WITHIN).with_sig_thread_inline()
 }
 
 /// Run on a re-run job's thread as it starts: below normal priority, so the simulation, render and network threads
@@ -310,4 +346,18 @@ fn ball_pit_bare(
     config.local = Some(me);
     let replica = ReplicaImpl::new(wrap(PeWorld::new(world, DomainId(0))), config).map_err(|e| format!("{e:?}"))?;
     Ok(replica.with_runner(runner))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A player's game doesn't write down what the physics read, unless asked for; its times stay on for the end line.
+    #[test]
+    fn a_player_s_game_measures_the_replays_times_alone() {
+        let times_only = |setting| cost_probe_for(setting).map(|p| p.lock().unwrap().times_only);
+        assert_eq!([None, Some("1"), Some("")].map(times_only), [Some(true); 3]);
+        assert_eq!([Some("all"), Some(" all ")].map(times_only), [Some(false); 2]);
+        assert_eq!(times_only(Some("0")), None);
+    }
 }

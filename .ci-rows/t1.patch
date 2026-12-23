@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/net.rs b/crates/pe-app/src/net.rs
+index 168b9a5fa0c90ff3ecc02a451e86311342ace2bd..19966bd4f7e8239d70336362b39c9c338c39e92d 100644
+--- a/crates/pe-app/src/net.rs
++++ b/crates/pe-app/src/net.rs
+@@ -1251,7 +1251,7 @@ impl Endpoint {
+     ) -> Result<CutJoin, NetError> {
+         let opener = MemberKey(invite.key);
+         let deadline = Instant::now() + timeout;
+-        let (welcome, mut clock) = match self.await_welcome(invite, opener, deadline, Some(NO_ANSWER), cancel) {
++        let (welcome, mut clock) = match self.await_welcome(invite, opener, deadline, None, cancel) {
+             Ok(w) => w,
+             Err(e) => return self.fail(e),
+         };

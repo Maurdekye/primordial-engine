@@ -1,0 +1,13 @@
+diff --git a/crates/box3d-fork/src/group.rs b/crates/box3d-fork/src/group.rs
+index e16266692f215ba08d14c60c4bb3d87c38103f95..d15d743853e51f87b021d623f5e366f8da7f2b9f 100644
+--- a/crates/box3d-fork/src/group.rs
++++ b/crates/box3d-fork/src/group.rs
+@@ -258,7 +258,7 @@ fn flood(world: &World, seen: &mut Marks, seeds: &[i32], touching_only: bool) ->
+         if !touching_only {
+             let island = world.bodies[b as usize].island_id;
+             // Once for the island, by the first of its bodies the walk comes to: once for each made a pile cost its square.
+-            if island != NULL_INDEX && !seen.mark_island(island) {
++            if island != NULL_INDEX && (!seen.mark_island(island) || island != NULL_INDEX) {
+                 others.extend(world.islands[island as usize].bodies.iter().copied());
+             }
+         }

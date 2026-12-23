@@ -68,6 +68,30 @@ fn vs_main(v: VIn/*VIEW*/) -> VOut {
     return o;
 }
 
+// A corner of a far cell's stand-in (far.rs's `Corner`), and where the cell is.
+struct FarIn {
+    @location(0) at: vec4<i32>,         // in steps from the cell's middle; metalness of 127
+    @location(1) normal: vec4<f32>,     // and roughness
+    @location(2) color: vec4<f32>,      // the square roots
+    @location(3) glow: vec4<f32>,       // against its largest part; that one's exponent
+    @location(4) place: vec4<f32>,      // the cell's middle from the anchor, and the step
+};
+
+@vertex
+fn vs_far(v: FarIn/*VIEW*/) -> VOut {
+    let vi = VIEW_INDEX;
+    let w = v.place.xyz + vec3<f32>(v.at.xyz) * v.place.w;
+    var o: VOut;
+    o.clip = g.view_proj[vi] * vec4<f32>(w, 1.0);
+    o.eye = g.eye[vi].xyz;
+    o.world = w;
+    o.normal = v.normal.xyz;
+    o.color = vec4<f32>(v.color.rgb * v.color.rgb, 1.0);
+    o.emissive_rough = vec4<f32>(v.glow.rgb * exp2(v.glow.a * 16.0 - 8.0), v.normal.w);
+    o.metal = f32(v.at.w) / 127.0;
+    return o;
+}
+
 @vertex
 fn vs_shadow(v: VIn) -> @builtin(position) vec4<f32> {
     return g.light_vp * vec4<f32>(place_of(v, instances[v.drawn.x]), 1.0);

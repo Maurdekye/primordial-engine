@@ -1,0 +1,146 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "d22e4bcf095e855e78f0345e0f3c9c511c56b900",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "net::tests::a_join_to_a_session_that_just_ended_ends_when_nothing_answers"
+   ],
+   "fails": [
+    "net::tests::a_join_to_a_session_that_just_ended_ends_when_nothing_answers"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "7dda1f3014b44cd798a5fb92603ee0611a01785e",
+   "args": [
+    "test",
+    "-p",
+    "box3d-rust",
+    "--lib",
+    "a_walk_goes_over_an_island_once"
+   ],
+   "fails": [
+    "group::tests::a_walk_goes_over_an_island_once"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "fb4fed811d9de1cfaa0005c7585f8a2757f6a8f8",
+   "args": [
+    "test",
+    "-p",
+    "pe-physics",
+    "--release",
+    "--test",
+    "shared_groups",
+    "awake_bodies"
+   ],
+   "fails": [
+    "awake_bodies_dont_make_a_state_copy_the_walls"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "pass 1 tip",
+   "kind": "pass",
+   "platform": "windows-x64",
+   "tree": "0aab11c7e200dae4000a3939df87d8c015d9283b",
+   "args": [
+    "test",
+    "-p",
+    "pe-physics",
+    "--release",
+    "--lib",
+    "--test",
+    "shared_groups",
+    "--test",
+    "walls_random",
+    "--test",
+    "grouped",
+    "--test",
+    "restore_changed",
+    "--",
+    "--nocapture"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2 tip",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "0aab11c7e200dae4000a3939df87d8c015d9283b",
+   "args": [
+    "test",
+    "-p",
+    "pe-physics",
+    "--release",
+    "--lib",
+    "--test",
+    "shared_groups",
+    "--test",
+    "walls_random",
+    "--test",
+    "grouped",
+    "--test",
+    "restore_changed",
+    "--",
+    "--nocapture"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 3 tip",
+   "kind": "pass",
+   "platform": "windows-x64",
+   "tree": "0aab11c7e200dae4000a3939df87d8c015d9283b",
+   "args": [
+    "test",
+    "-p",
+    "pe-render",
+    "--",
+    "--nocapture"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 4 tip",
+   "kind": "pass",
+   "platform": "windows-x64",
+   "tree": "0aab11c7e200dae4000a3939df87d8c015d9283b",
+   "args": [
+    "test",
+    "-p",
+    "box3d-rust",
+    "--lib"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 5 tip",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "0aab11c7e200dae4000a3939df87d8c015d9283b",
+   "args": [
+    "test",
+    "-p",
+    "box3d-rust",
+    "--lib"
+   ],
+   "patch": null
+  }
+ ]
+}

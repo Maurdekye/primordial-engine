@@ -138,6 +138,13 @@ impl Camera {
         )
     }
 
+    /// How many pixels of a picture of this size something a metre wide covers at a distance of a metre, straight ahead.
+    /// Toward the edges it covers more, but not of what the eye sees: a flat picture is stretched there.
+    pub fn sharpness(&self, size: [u32; 2]) -> f64 {
+        let [tl, tr, tu, td] = self.fov.tans();
+        (f64::from(size[0]) / (tr - tl)).max(f64::from(size[1]) / (tu - td))
+    }
+
     /// The view's volume, for the display layer's "in view" test and culling.
     pub fn volume(&self) -> ViewVolume {
         let [tl, tr, tu, td] = self.fov.tans();
@@ -184,6 +191,12 @@ impl ViewVolume {
             return false;
         }
         self.sides.iter().all(|n| n.dot(c) >= -r)
+    }
+
+    /// How far the camera is from an upright cube with this middle and half its width, at least: 0 inside it.
+    pub fn distance_to_cube(&self, middle: Pos, half: f64) -> f64 {
+        let d = offset_vec(middle - self.camera).abs() - DVec3::splat(half);
+        if d.is_finite() { d.max(DVec3::ZERO).length() } else { 0.0 }
     }
 
     /// Whether an upright cube with this middle and half its width may touch the volume: yes for every one that does,
