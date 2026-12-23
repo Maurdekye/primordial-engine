@@ -1,0 +1,88 @@
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index 2ca0939d6f9b518c5652a8d727f794daaf0942fe..ebad9981b45bcfbbe58b73c11d1edbf7113e5cfd 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -14344,6 +14344,10 @@ pub(crate) mod tests {
+         // world has goes by the names, so what was let go of is kept apart here.)
+         let (mut had, mut let_go) = (Vec::new(), None::<Vec<ChainRun>>);
+         let mut met = None::<[(Vec<ChainRun>, u64); 2]>;
++        // X's world, how often it took one and the frame it was at, as of the tick before, since they met; and that of the tick
++        // before each world it took, until the new one has all of it.
++        let mut was = None::<(Vec<ChainRun>, u64, Frame)>;
++        let mut swapped = Vec::<(u64, Vec<ChainRun>, Frame)>::new();
+         let world = |sim: &Sim| (sim.replica.world_has().expect("what it is made of"), sim.stats().take_rebases);
+         let mut before = BTreeMap::new();
+         let mut reruns = 0;
+@@ -14414,6 +14418,22 @@ pub(crate) mod tests {
+                 a_sim.linked.push(x);
+                 xs.linked.push(a);
+             }
++            if met.is_some() {
++                let ((now, n), at) = (world(xs), xs.replica.frame());
++                if let Some((had, _, at)) = was.take().filter(|(_, was, _)| n > *was) {
++                    swapped.push((f, had, at));
++                }
++                // The world taken goes in some frames back, and steps on to the present from there. So it is compared from where
++                // the one before was. What came in late just then takes another re-run, however long that is: the end decides.
++                swapped.retain(|(took, had, before)| {
++                    let all = at >= *before && gained(&now, had).is_empty();
++                    if all {
++                        println!("{} s: X has all it had before the world it took {} frames ago", f / hz, f - took);
++                    }
++                    !all
++                });
++                was = Some((now, n, at));
++            }
+             // A crashes once X knows of C's actions from before its own world.
+             if crashed.is_none() && f > 40 * hz && lacks(xs).is_some() {
+                 println!("{} s: X lacks what is from {:?} on; A goes", f / hz, lacks(xs));
+@@ -14582,6 +14602,20 @@ pub(crate) mod tests {
+             if started > 0 {
+                 assert!(!sim.importing() && sim.join_failed().is_none(), "Y came in meanwhile");
+             }
++            // Who took the other's world since they met, and what isn't in it that was in theirs. First, so that it is in the
++            // log whatever else fails.
++            let ([(a_had, a_was), (x_had, x_was)], let_go) = (met.expect("they met"), let_go.unwrap_or_default());
++            let line = |runs: &[ChainRun]| {
++                let runs = runs.iter().map(|(c, from, to)| format!("{} {from} to {to}", chain_name(c)));
++                runs.collect::<Vec<_>>().join(", ")
++            };
++            println!("X let go of: {}", line(&let_go));
++            let (a_took, x_took) = (a_sim.stats().take_rebases - a_was, xs.stats().take_rebases - x_was);
++            // What X only named, A's world had: gone from there it is the known price, no loss of this kind.
++            let a_lost = gained(&world(&a_sim).0, &gained(&let_go, &a_had));
++            let x_lost = gained(&world(&xs).0, &x_had);
++            println!("since they met A took {a_took} worlds and lost: {}", line(&a_lost));
++            println!("since they met X took {x_took} worlds and lost: {}", line(&x_lost));
+             for (whose, sim) in [("A", &a_sim), ("X", &xs)] {
+                 let of_two = sim.agree.pair_states().into_iter().find(|p| (p.a, p.b) == (x.min(a), x.max(a)));
+                 assert!(
+@@ -14596,22 +14630,13 @@ pub(crate) mod tests {
+                     sim.stats().take_rebases,
+                     sim.stats().worlds_refused
+                 );
+-                assert!(sim.stats().take_rebases <= 2, "no going back and forth");
+-            }
+-            // Who took the other's world since they met, and what isn't in it that was in theirs.
+-            let ([(a_had, a_was), (x_had, x_was)], let_go) = (met.expect("they met"), let_go.unwrap_or_default());
+-            let line = |runs: &[ChainRun]| {
+-                let runs = runs.iter().map(|(c, from, to)| format!("{} {from} to {to}", chain_name(c)));
+-                runs.collect::<Vec<_>>().join(", ")
+-            };
+-            println!("X let go of: {}", line(&let_go));
+-            if a_sim.stats().take_rebases > a_was {
+-                let kept = gained(&let_go, &a_had);
+-                println!("A took X's world and lost: {}", line(&gained(&kept, &a_had)));
+-            }
+-            if xs.stats().take_rebases > x_was {
+-                println!("X took A's world and lost: {}", line(&gained(&world(&xs).0, &x_had)));
+             }
++            // How often is no matter: X takes another world as the rest of the actions comes in, and on a loaded machine whoever
++            // has fallen behind takes a newer one from anybody. Were they to swap for good, they wouldn't be in step here.
++            let less = |(took, had, _): &(u64, Vec<ChainRun>, Frame)| (*took, gained(&world(&xs).0, had));
++            let less: Vec<_> = swapped.iter().map(less).collect();
++            assert!(less.is_empty(), "X never had everything again after a world it took: {less:?}");
++            assert!(a_lost.is_empty() && x_lost.is_empty(), "a world lost actions: A's {a_lost:?}, X's {x_lost:?}");
+             return;
+         }
+         let (xs, sim) = (x_sim.expect("X plays"), new.expect("somebody came"));
