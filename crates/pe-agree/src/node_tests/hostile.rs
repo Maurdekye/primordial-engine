@@ -1780,6 +1780,41 @@ fn a_lying_receipt_about_a_flapping_author_is_given_up() {
     assert!(claims.1 >= 1, "given up: {claims:?}");
 }
 
+/// A member that says without end that it holds what nobody does, ten times a second as `Progress` goes: node 0 asks for it five
+/// times, then not at all for ten seconds, and so on. Red with a claim that counts again as soon as it is made again, and
+/// with one given up for good.
+#[test]
+fn a_lying_receipt_made_again_and_again_costs_five_asks_a_round() {
+    let mut s = Sim::new(3, 706);
+    s.every_ms = vec![0; 3];
+    s.run(1_000);
+    let (k1, k2) = (s.keys.key(1), s.keys.key(2));
+    let chain = s.builders[2].chain();
+    let head = pe_seams::ChainHead { chain, author: k2, seq: 50, entry: EntryRef(Hash([5; 32])) };
+    let asked = |s: &Sim| s.tally[0].get("fetch-entries").map_or(0, |t| t.0);
+    assert_eq!(asked(&s), 0, "nothing is missing before");
+    let (t0, mut at, mut before) = (s.now / MS, Vec::new(), 0);
+    while s.now / MS < t0 + 62_000 {
+        let stepped = s.clock.frame_at(HostTime(s.now)).unwrap();
+        let w = crate::codec::Wire::Progress { stepped, heads: vec![head], lateness: Vec::new() };
+        let bytes = Bytes::from(crate::codec::encode(&w));
+        s.nodes[0].receive(k1, Lane::Protocol, &bytes, HostTime(s.now)).expect("taken");
+        for _ in 0..5 {
+            s.run(s.now / MS + 20);
+            let n = asked(&s);
+            if n > before {
+                at.push(s.now / MS - t0);
+            }
+            before = n;
+        }
+    }
+    let pauses: Vec<i64> = at.windows(2).map(|w| w[1] - w[0]).collect();
+    eprintln!("asked at {at:?} ms");
+    // The fifth ask waits as long as the ones before it did, and then the pause begins.
+    let rounds: Vec<usize> = pauses.split(|p| *p > 10_000).map(|r| r.len() + 1).collect();
+    assert_eq!(rounds, vec![5, 5, 5], "five asks a round: {at:?}");
+}
+
 /// (M2 F6, the twin-flood split; @engine-architect's check) Every entry that becomes served reports its stamp as a
 /// change, on every path that links it: arrival, admission from the deferred queue (over its author's allowance), and
 /// a relink when a hole fills. Otherwise a replica already past that frame never learns of it. n = 3 (seed 706):
