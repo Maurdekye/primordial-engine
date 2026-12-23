@@ -2542,6 +2542,8 @@ mod tests {
             let add = || {
                 s.act(Act::AddBuiltin(0), None);
                 s.finish();
+                let said = s.status.lock().unwrap().clone().unwrap();
+                assert!(said.ends_with(": added to My Domain"), "{said}");
             };
             add();
             let first = s.store.bytes_read();
