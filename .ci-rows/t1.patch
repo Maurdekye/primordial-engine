@@ -1,0 +1,26 @@
+diff --git a/crates/pe-app/src/home.rs b/crates/pe-app/src/home.rs
+index 8c8f847d3e89644283a873bdb6d594defeeb4613..8816207dde59335fe86ce7d26412b303eb18cace 100644
+--- a/crates/pe-app/src/home.rs
++++ b/crates/pe-app/src/home.rs
+@@ -1180,7 +1180,7 @@ fn unix_s() -> u64 {
+ /// The home a file holds, in one piece or growing, and whether part of the file is damaged, so that this is only what
+ /// could still be read: for a reader of a copy somewhere (the Archive).
+ pub fn read_copy(bytes: &[u8]) -> Result<(Content, bool), ContentError> {
+-    growing::decode(bytes).map(|f| (f.content, f.log.is_some_and(|l| l.damaged)))
++    growing::decode(bytes).map(|f| (f.content, f.log.is_some_and(|l| l.damaged && false)))
+ }
+ 
+ /// The most a home's file that starts with `head` can hold for a home of `most` bytes: a growing one also holds what is
+diff --git a/crates/pe-world/src/savelog.rs b/crates/pe-world/src/savelog.rs
+index 3e77d0c447493c011c189425a6044cf024cc2f93..1cbb81a9ee42a1e0a1cb9001658afe538b19a170 100644
+--- a/crates/pe-world/src/savelog.rs
++++ b/crates/pe-world/src/savelog.rs
+@@ -483,7 +483,7 @@ pub fn read(bytes: &[u8]) -> Result<Read, ContentError> {
+     // left of it is read.
+     let mut hole = false;
+     if all.last().is_some_and(|(_, p)| p.flags & BASE == 0)
+-        && !last_is_whole(&all)
++        && !(last_is_whole(&all) || true)
+         && let Some(k) = all[..saves - 1].iter().rposition(|(_, p)| p.flags & (END | BASE) != 0)
+     {
+         all.truncate(k + 1);

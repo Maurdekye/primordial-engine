@@ -91,7 +91,21 @@ pub fn on_the_court(x: f64, z: f64) -> bool {
 /// `at` y): where an object with that shape stands says where the court is. A part sits at its piece's origin, so the
 /// object's height is its piece's. Meshes used at more than one level (the benches, the stair flights) and any blob
 /// shared between meshes are left out.
-fn levels() -> std::collections::BTreeMap<[u8; 32], f64> {
+fn levels() -> &'static std::collections::BTreeMap<[u8; 32], f64> {
+    static LEVELS: std::sync::LazyLock<std::collections::BTreeMap<[u8; 32], f64>> =
+        std::sync::LazyLock::new(measure_levels);
+    &LEVELS
+}
+
+/// Whether an object with these rows is one of the courtyard's pieces that [`court_y`] reads.
+pub fn is_piece(rows: &[(pe_sim::ComponentId, Vec<u8>)]) -> bool {
+    use pe_sim::Component;
+    let row = rows.iter().find(|r| r.0 == Shape::ID);
+    let shape = row.and_then(|r| bytemuck::try_pod_read_unaligned::<Shape>(&r.1).ok());
+    shape.is_some_and(|s| s.kind == shape_kind::MESH && levels().contains_key(&s.mesh.hash))
+}
+
+fn measure_levels() -> std::collections::BTreeMap<[u8; 32], f64> {
     use std::collections::{BTreeMap, BTreeSet};
     let mut levels = BTreeMap::new();
     let mut shared = BTreeSet::new();
@@ -165,7 +179,8 @@ fn survey(content: &Content) -> Option<(f64, f64)> {
             store.set_parent(id(i), Some(id(p as usize)), None).ok()?;
         }
         if let Some((_, t)) = it.rows.iter().find(|(c, _)| *c == ComponentId::TRANSFORM) {
-            store.insert_raw(ComponentId::TRANSFORM, id(i), t).ok()?;
+            // A place the store refuses (a crafted file's) is that object's fault alone: it is left out below.
+            let _ = store.insert_raw(ComponentId::TRANSFORM, id(i), t);
         }
     }
     let found = content.items.iter().enumerate().filter_map(|(i, it)| {

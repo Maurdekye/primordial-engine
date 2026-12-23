@@ -1,0 +1,21 @@
+diff --git a/crates/pe-app/src/home/growing.rs b/crates/pe-app/src/home/growing.rs
+index d9a82adc29e4fc89226a23235cad19901881a982..5b97df7b35322f0a3e612d1e90ab7251a0c088a9 100644
+--- a/crates/pe-app/src/home/growing.rs
++++ b/crates/pe-app/src/home/growing.rs
+@@ -113,7 +113,7 @@ impl Memory {
+     fn relist(&self, r: &savelog::Read, was: At, changed: &BTreeSet<u64>) {
+         let mut l = self.list.lock().unwrap_or_else(|e| e.into_inner());
+         if l.at == Some(was) {
+-            let changed: BTreeSet<u64> = changed.iter().copied().chain(l.arrived(&r.state)).collect();
++            let changed: BTreeSet<u64> = changed.iter().copied().collect();
+             if !changed.is_empty() {
+                 self.looked(l.update(&r.state, &changed));
+                 let mut icons = self.icons.lock().unwrap_or_else(|e| e.into_inner());
+@@ -184,7 +184,6 @@ impl Store {
+         let Some(changed) = changed else {
+             *file = None;
+             // What stands there now can have the same name and as many pieces, after an older copy was put back.
+-            m.list.lock().unwrap_or_else(|e| e.into_inner()).at = None;
+             return Ok(None);
+         };
+         m.relist(known, was, &changed);

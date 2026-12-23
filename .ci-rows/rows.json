@@ -1,0 +1,230 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "d1a101fae35787b0eedfa3ec1a28d2328ede5c73",
+   "args": [
+    "test",
+    "-p",
+    "pe-world",
+    "--test",
+    "savelog",
+    "--",
+    "a_save_with_a_hole_in_it_counts_for_nothing"
+   ],
+   "fails": [
+    "a_save_with_a_hole_in_it_counts_for_nothing"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "d1a101fae35787b0eedfa3ec1a28d2328ede5c73",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "archive::tests::a_saved_domain_in_an_allowed_folder_lists_its_objects_and_gives_copies"
+   ],
+   "fails": [
+    "archive::tests::a_saved_domain_in_an_allowed_folder_lists_its_objects_and_gives_copies"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "96492e11af7887a2c62bdb7863d0dcaf4ebc7691",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "another_file_with_the_same_name_and_count",
+    "bytes_that_come_after_their_object"
+   ],
+   "fails": [
+    "another_file_with_the_same_name_and_count",
+    "bytes_that_come_after_their_object"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "windows-x64",
+   "tree": "15357556f6b046df54963b6e082f0ecc04140471",
+   "args": [
+    "test",
+    "-p",
+    "pe-render",
+    "--lib"
+   ],
+   "fails": [
+    "only_the_two_pages_blur_the_world"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "windows-x64",
+   "tree": "5f6af1cffc177fad4805e3121a9d799a441be688",
+   "args": [
+    "test",
+    "-p",
+    "pe-render",
+    "--test",
+    "overlay"
+   ],
+   "fails": [
+    "a_page_blurs_the_world_behind_it_and_nothing_else"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 6",
+   "kind": "red",
+   "platform": "windows-x64",
+   "tree": "91c0ad703fa85822d9f2770b0a1f7cf342e62a17",
+   "args": [
+    "test",
+    "-p",
+    "pe-render",
+    "--test",
+    "overlay"
+   ],
+   "fails": [
+    "both_eyes_blur_their_own_picture_up_to_the_drawn_edge"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 7",
+   "kind": "red",
+   "platform": "windows-x64",
+   "tree": "736eb0287bf22497ed133307332b8a07fc2667aa",
+   "args": [
+    "test",
+    "-p",
+    "pe-render",
+    "--test",
+    "overlay"
+   ],
+   "fails": [
+    "a_page_blurs_the_world_behind_it_and_nothing_else"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "red 8",
+   "kind": "red",
+   "platform": "windows-x64",
+   "tree": "f8ed1d73a1b48d8a9d15bbe0fd70465b660d5383",
+   "args": [
+    "test",
+    "-p",
+    "pe-render",
+    "--test",
+    "overlay"
+   ],
+   "fails": [
+    "what_is_kept_is_blurred_as_well"
+   ],
+   "patch": "t7.patch"
+  },
+  {
+   "name": "red 9",
+   "kind": "red",
+   "platform": "windows-x64",
+   "tree": "2b63ba3bb6b04582937f4c98746e30bafc65624e",
+   "args": [
+    "test",
+    "-p",
+    "pe-render",
+    "--test",
+    "overlay"
+   ],
+   "fails": [
+    "both_eyes_blur_their_own_picture_up_to_the_drawn_edge"
+   ],
+   "patch": "t8.patch"
+  },
+  {
+   "name": "red 10",
+   "kind": "red",
+   "platform": "windows-x64",
+   "tree": "bfe21812e8ca3a0593ed5957611a156c40df0d00",
+   "args": [
+    "test",
+    "-p",
+    "pe-render",
+    "--test",
+    "overlay"
+   ],
+   "fails": [
+    "the_blur_lies_under_every_overlay_and_the_front_items"
+   ],
+   "patch": "t9.patch"
+  },
+  {
+   "name": "red 11",
+   "kind": "red",
+   "platform": "windows-x64",
+   "tree": "a0716f9c18758ccfc5c432ac9a12df7353cfbaed",
+   "args": [
+    "test",
+    "-p",
+    "pe-render",
+    "--test",
+    "overlay"
+   ],
+   "fails": [
+    "the_own_hands_stay_sharp_in_front_of_a_page"
+   ],
+   "patch": "t10.patch"
+  },
+  {
+   "name": "red 12",
+   "kind": "red",
+   "platform": "windows-x64",
+   "tree": "8f542c776fd1caf19047023fdab9fb5c192d9a04",
+   "args": [
+    "test",
+    "-p",
+    "pe-render",
+    "--test",
+    "overlay"
+   ],
+   "fails": [
+    "everything_of_the_world_is_blurred_behind_a_page"
+   ],
+   "patch": "t11.patch"
+  },
+  {
+   "name": "red 13",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "ca87de821c5af1e81605f2968636ebd5ef31369c",
+   "args": [
+    "test",
+    "-p",
+    "pe-render",
+    "--test",
+    "overlay"
+   ],
+   "fails": [
+    "both_eyes_blur_their_own_picture_up_to_the_drawn_edge"
+   ],
+   "patch": "t12.patch"
+  }
+ ]
+}

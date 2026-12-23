@@ -1,0 +1,20 @@
+diff --git a/crates/pe-render/src/scene.rs b/crates/pe-render/src/scene.rs
+index 09d478274d3d3591ee9f44d9acf39edf240270d9..0a172f011ff3a0b1c001c10638271f0aef95705e 100644
+--- a/crates/pe-render/src/scene.rs
++++ b/crates/pe-render/src/scene.rs
+@@ -2040,6 +2040,7 @@ impl Renderer {
+         if let Some((b, (patch, blur))) = behind {
+             b.blur(&self.ctx.queue, enc, blur, t.extent);
+             let mut rp = self.begin_scene(enc, slot, t, (None, t.resolve, false), end);
++            draws += self.front_draw(&mut rp, p, pl);
+             rp.set_pipeline(patch);
+             rp.set_bind_group(3, &b.shown, &[]);
+             for &k in &self.overlay.order[..p.overlays] {
+@@ -2051,7 +2052,6 @@ impl Renderer {
+             }
+             // Its hands stay sharp, as what they hold does.
+             draws += self.skin.draw(&mut rp, pl.key, Foxes::Own);
+-            draws += self.front_draw(&mut rp, p, pl);
+         }
+         draws
+     }

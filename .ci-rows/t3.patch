@@ -1,0 +1,13 @@
+diff --git a/crates/pe-render/src/gnomon.rs b/crates/pe-render/src/gnomon.rs
+index 7159b182222d81818698a2d801108ec2ae379c0f..9bec6290f809bdc1ee8cd9f8b30219f9048eb5df 100644
+--- a/crates/pe-render/src/gnomon.rs
++++ b/crates/pe-render/src/gnomon.rs
+@@ -641,7 +641,7 @@ impl Gnomon {
+         if let Some(p) = &mut self.directory {
+             let mut left = p.overlay(hover, hover.filter(|_| page.1));
+             left.radius = right.radius;
+-            left.blur = PAGE_BLUR;
++            left.blur = PAGE_BLUR * 0.0;
+             self.guides(&mut out, [&left, &right]);
+             out.push(left);
+         }

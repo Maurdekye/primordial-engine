@@ -1,0 +1,15 @@
+diff --git a/crates/pe-render/src/scene.rs b/crates/pe-render/src/scene.rs
+index 09d478274d3d3591ee9f44d9acf39edf240270d9..48e63d88ac20a25f4a77208353c8d2e81b160313 100644
+--- a/crates/pe-render/src/scene.rs
++++ b/crates/pe-render/src/scene.rs
+@@ -2028,7 +2028,9 @@ impl Renderer {
+             rp.set_vertex_buffer(1, self.instances.list());
+             rp.set_pipeline(&pl.main);
+             draws += self.kept_draw(&mut rp, &p.kept, slot);
+-            draws += self.far_draw(&mut rp, p, pl);
++            if behind.is_none() {
++                draws += self.far_draw(&mut rp, p, pl);
++            }
+             draws += self.items_draw(&mut rp, p, pl, 0..=0);
+             // The faces are opaque too.
+             draws += self.faces_draw(&mut rp, p, pl, false);

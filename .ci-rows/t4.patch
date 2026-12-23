@@ -1,0 +1,13 @@
+diff --git a/crates/pe-render/src/scene.wgsl b/crates/pe-render/src/scene.wgsl
+index 89cef95d7e2d95b699f43fb03a8d1c295c44136f..d7ad9ec4e2d349673d67f10dd464b760896cb4fe 100644
+--- a/crates/pe-render/src/scene.wgsl
++++ b/crates/pe-render/src/scene.wgsl
+@@ -239,7 +239,7 @@ fn fs_backdrop(i: OOut/*VIEW*/) -> @location(0) vec4<f32> {
+     let half = 0.5 * vec2<f32>(max(ov.arc.z, 1.0), max(1.0 / ov.arc.z, 1.0));
+     let inside = half - abs(2.0 * i.uv - 1.0) * half;       // from the nearest edges, the shorter side being 1
+     let out = length(max(vec2<f32>(PATCH_FADE) - inside, vec2<f32>(0.0)));
+-    let shown = ov.arc.w * (1.0 - smoothstep(0.0, PATCH_FADE, out));
++    let shown = ov.arc.w * select(1.0, 0.0, out < 0.0);
+     let uv = i.clip.xy / (BLURRED_SMALLER * vec2<f32>(textureDimensions(world_blurred)));
+     return vec4<f32>(textureSampleLevel(world_blurred, world_smooth, uv, VIEW_INDEX, 0.0).rgb, shown);
+ }

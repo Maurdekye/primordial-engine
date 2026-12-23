@@ -85,12 +85,14 @@ impl Gnomon {
             let [width, height] = self.rail_size().map(|s| s as f32);
             out.push(Overlay {
                 radius: Some(self.arc_radius() as f32),
+                blur: 0.0,
                 image: stroke(false),
                 pose,
                 size: [width, height],
             });
             out.push(Overlay {
                 radius: Some(self.arc_radius() as f32),
+                blur: 0.0,
                 image: stroke(true),
                 pose: WorldPose { pos: self.rail_point(i, *f), ..pose },
                 size: [width; 2],

@@ -1,0 +1,13 @@
+diff --git a/crates/pe-render/src/scene.rs b/crates/pe-render/src/scene.rs
+index 09d478274d3d3591ee9f44d9acf39edf240270d9..3d448b0b12a34b683e0a8e7e2c7d96593dd79871 100644
+--- a/crates/pe-render/src/scene.rs
++++ b/crates/pe-render/src/scene.rs
+@@ -2024,7 +2024,7 @@ impl Renderer {
+             let resolve = behind.map_or(t.resolve, |(b, _)| Some(&b.world));
+             let mut rp = self.begin_scene(enc, slot, t, (Some(sky), resolve, behind.is_some()), start);
+             // The avatars first: opaque, so before anything blended.
+-            draws += self.skin.draw(&mut rp, pl.key, if behind.is_some() { Foxes::Others } else { Foxes::All });
++            draws += self.skin.draw(&mut rp, pl.key, Foxes::All);
+             rp.set_vertex_buffer(1, self.instances.list());
+             rp.set_pipeline(&pl.main);
+             draws += self.kept_draw(&mut rp, &p.kept, slot);

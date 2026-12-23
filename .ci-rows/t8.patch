@@ -1,0 +1,13 @@
+diff --git a/crates/pe-render/src/backdrop.rs b/crates/pe-render/src/backdrop.rs
+index da996f8d85cb3afcd7e2413430f36d198c22d908..7029674fb250a384266c5eee9c7a5f3e10c173e9 100644
+--- a/crates/pe-render/src/backdrop.rs
++++ b/crates/pe-render/src/backdrop.rs
+@@ -284,7 +284,7 @@ impl Backdrop {
+                 if k == STEPS - 1 {
+                     // One more each way: a patch reads smoothly between pixels, at the picture's edge past the last.
+                     let whole = self.size.map(|s| s.div_ceil(*to));
+-                    drawn = [0, 1].map(|i| (drawn[i] + 1).min(whole[i]));
++                    drawn = [0, 1].map(|i| drawn[i].min(whole[i]));
+                 }
+                 let [w, h] = drawn;
+                 rp.set_viewport(0.0, 0.0, w as f32, h as f32, 0.0, 1.0);

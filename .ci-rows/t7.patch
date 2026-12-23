@@ -1,0 +1,15 @@
+diff --git a/crates/pe-render/src/scene.rs b/crates/pe-render/src/scene.rs
+index 09d478274d3d3591ee9f44d9acf39edf240270d9..d5bdf8b4dc1b9bec9107d065ce5381ca2e351883 100644
+--- a/crates/pe-render/src/scene.rs
++++ b/crates/pe-render/src/scene.rs
+@@ -2027,7 +2027,9 @@ impl Renderer {
+             draws += self.skin.draw(&mut rp, pl.key, if behind.is_some() { Foxes::Others } else { Foxes::All });
+             rp.set_vertex_buffer(1, self.instances.list());
+             rp.set_pipeline(&pl.main);
+-            draws += self.kept_draw(&mut rp, &p.kept, slot);
++            if behind.is_none() {
++                draws += self.kept_draw(&mut rp, &p.kept, slot);
++            }
+             draws += self.far_draw(&mut rp, p, pl);
+             draws += self.items_draw(&mut rp, p, pl, 0..=0);
+             // The faces are opaque too.
