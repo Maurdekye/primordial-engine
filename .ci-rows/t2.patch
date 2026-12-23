@@ -1,0 +1,13 @@
+diff --git a/crates/pe-agree/src/node.rs b/crates/pe-agree/src/node.rs
+index 118104779f4cf56ac731844c9e47214f4f6845db..bd38d04949435e475539292da37b609b297c8b26 100644
+--- a/crates/pe-agree/src/node.rs
++++ b/crates/pe-agree/src/node.rs
+@@ -6600,7 +6600,7 @@ impl EntrySource for Node {
+                 past.retain(|(c, q, _)| *c != h.chain || *q != next);
+             }
+         }
+-        self.past_reads.set(reads);
++        let _ = reads;
+         Some(past)
+     }
+ 

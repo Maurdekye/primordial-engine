@@ -1,0 +1,13 @@
+diff --git a/crates/pe-agree/src/node.rs b/crates/pe-agree/src/node.rs
+index 118104779f4cf56ac731844c9e47214f4f6845db..2c182cbffe5b686de4fd9320c31da19f1d5fe82f 100644
+--- a/crates/pe-agree/src/node.rs
++++ b/crates/pe-agree/src/node.rs
+@@ -534,7 +534,7 @@ pub(crate) const ANSWERS_OWED_MOST: u64 = 64 << 10;
+ /// The most frames [`EntrySource::entries_past`] reads back from the log on disk between two ticks, for all chains and
+ /// questions together: about 25 us each with entries in it. A player with a body has entries nearly every frame, so one or
+ /// two do for its chain; a donor asks for up to 16 states in one go.
+-const PAST_READS: u32 = 128;
++const PAST_READS: u32 = 0;
+ 
+ /// The most bytes of unverified entries one sender may have waiting for its check budget (v0.1.3 P2-2): about twice
+ /// one author's `defer_bytes`. A placeholder [I] until P2-4 measures.

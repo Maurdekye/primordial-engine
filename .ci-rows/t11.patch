@@ -1,0 +1,154 @@
+diff --git a/crates/pe-agree/src/node.rs b/crates/pe-agree/src/node.rs
+index 118104779f4cf56ac731844c9e47214f4f6845db..93c5590f618757f405359f9d80105943898ff059 100644
+--- a/crates/pe-agree/src/node.rs
++++ b/crates/pe-agree/src/node.rs
+@@ -531,11 +531,6 @@ const BACKLOG_FACTOR: f64 = 16.0;
+ /// missed of two players: 30 s at 40 ms and 0.5 % loss, 41 with no limit), and a world asked for meanwhile waits least.
+ pub(crate) const ANSWERS_OWED_MOST: u64 = 64 << 10;
+ 
+-/// The most frames [`EntrySource::entries_past`] reads back from the log on disk between two ticks, for all chains and
+-/// questions together: about 25 us each with entries in it. A player with a body has entries nearly every frame, so one or
+-/// two do for its chain; a donor asks for up to 16 states in one go.
+-const PAST_READS: u32 = 128;
+-
+ /// The most bytes of unverified entries one sender may have waiting for its check budget (v0.1.3 P2-2): about twice
+ /// one author's `defer_bytes`. A placeholder [I] until P2-4 measures.
+ const UNCHECKED_BYTES: usize = 4 << 20;
+@@ -675,8 +670,6 @@ pub struct Node {
+     /// given since; `None` from a driver that never says. And how many asks went unanswered for it.
+     answers_owed: Option<BTreeMap<MemberKey, u64>>,
+     answers_held: u64,
+-    /// What is left of [`PAST_READS`] until the next tick.
+-    past_reads: std::cell::Cell<u32>,
+     /// Entries inserted that had been asked for by id (`wanted`; a P2-4 diagnostic).
+     #[cfg(test)]
+     by_id_inserted: u64,
+@@ -1935,7 +1928,6 @@ impl Node {
+             range_above: 0,
+             answers_owed: None,
+             answers_held: 0,
+-            past_reads: std::cell::Cell::new(PAST_READS),
+             #[cfg(test)]
+             by_id_inserted: 0,
+             by_seq: BTreeMap::new(),
+@@ -2798,30 +2790,6 @@ impl Node {
+         self.fold.is_member_at_place(&e.entry.author, e.entry.stamp, place.as_ref()) && self.on_path(e)
+     }
+ 
+-    /// Whether the log on disk shows that no entry of chain `key` from `seq` on is stamped below `below`: read back from
+-    /// there, the first frame with an entry of the chain holds only earlier ones, and stamps never go down along a chain. Not
+-    /// known (false) where the log doesn't answer, or once `reads` frames are spent.
+-    fn none_on_disk(&self, key: &ChainKey, seq: u64, below: Frame, reads: &mut u32) -> bool {
+-        let low = self.log.low_stamp(key, seq).unwrap_or(Frame(0));
+-        for f in (low.0..below.0).rev() {
+-            if *reads == 0 {
+-                return false;
+-            }
+-            *reads -= 1;
+-            let Some(es) = self.spilled_final(Frame(f)) else { return false };
+-            if let Some(last) = es.iter().filter(|e| ChainKey::of(e) == *key).map(|e| e.entry.seq).max() {
+-                return last < seq;
+-            }
+-        }
+-        true
+-    }
+-
+-    /// (Tests) The highest seq of chain `key` that has left memory.
+-    #[cfg(test)]
+-    pub(crate) fn log_floor_for_test(&self, key: &ChainKey) -> u64 {
+-        self.log.floor(key)
+-    }
+-
+     /// (Tests) How many entries [`EntrySource::entries_past_from`] reads for `reads` and `below`: the walk's cost.
+     #[cfg(test)]
+     pub(crate) fn past_from_read_count(&self, reads: &[pe_seams::ChainRead], below: Frame) -> usize {
+@@ -6577,31 +6545,14 @@ impl EntrySource for Node {
+         heads: &[pe_seams::ChainHead],
+         below: Frame,
+     ) -> Option<Vec<(pe_seams::ChainId, u64, Frame)>> {
+-        let mut past = past_by_chain(
++        Some(past_by_chain(
+             &self.log,
+             heads,
+             below,
+             |k| self.linked_seq(k),
+             |k, s, id| self.path_high_at(k, s, id),
+             |e| self.past_keep(e),
+-        );
+-        // One item of a chain may stand for what left memory past its head, at the lowest stamp that can have. The log on disk
+-        // has the real ones: often the head is the last entry below `below`, and there is nothing past it.
+-        let mut reads = self.past_reads.get();
+-        for h in heads {
+-            let key = ChainKey { author: h.author, chain: h.chain };
+-            // It comes from another player's offer.
+-            let Some(next) = h.seq.checked_add(1) else { continue };
+-            if next <= self.log.floor(&key)
+-                && past.iter().any(|(c, q, _)| *c == h.chain && *q == next)
+-                && self.log.after_by_seq(&key, h.seq).next().is_none_or(|(s, _)| s != next)
+-                && self.none_on_disk(&key, next, below, &mut reads)
+-            {
+-                past.retain(|(c, q, _)| *c != h.chain || *q != next);
+-            }
+-        }
+-        self.past_reads.set(reads);
+-        Some(past)
++        ))
+     }
+ 
+     /// (S2 v1.33) [`Self::entries_past`] from where the replica's last read stopped: [`past_from`], to the same linked
+@@ -7061,7 +7012,6 @@ impl Agreement for Node {
+     fn tick(&mut self, now: HostTime, clock: &dyn FrameClock) -> Vec<Outgoing> {
+         self.now = now;
+         self.spill_frames_tick = 0;
+-        self.past_reads.set(PAST_READS);
+         let rate = clock.rate_hz();
+         if rate != self.rate_hz {
+             // The fault rule's span check starts again from entries stamped at the new rate.
+diff --git a/crates/pe-agree/src/node_tests/log_floor.rs b/crates/pe-agree/src/node_tests/log_floor.rs
+index 4e3b43d0df2b1fe96489a6d128be00aa10957f87..25cf1aa917b48c3b0ddb457fa416fe7b801e0a47 100644
+--- a/crates/pe-agree/src/node_tests/log_floor.rs
++++ b/crates/pe-agree/src/node_tests/log_floor.rs
+@@ -200,43 +200,6 @@ fn what_a_member_never_got_stays_after_this_one_starts_from_a_newer_world() {
+     assert!(all, "member 0 let go of what member 2 lacks from {from_seq} on: it sent {sent:?}");
+ }
+ 
+-/// A player who can't keep up asks for a world from a frame its memory has left. What it holds past that world's heads lies on
+-/// disk, and one item stood for it at the lowest stamp any of it could have: so every such world was refused, though it
+-/// left nothing out. The log on disk says what is there: nothing past a world with everything below its frame, a chain
+-/// quiet for half a second before that among them; and the one entry past a head that lacks it. Red with the items taken as they
+-/// are: one for each chain.
+-#[test]
+-fn a_world_from_below_memory_that_lacks_nothing_leaves_nothing_out() {
+-    let mut s = Sim::with(3, 9331, short);
+-    logs(&mut s);
+-    s.per_frame = vec![Some((1, 0)); 3];
+-    s.run(10_000);
+-    (s.per_frame[2], s.every_ms[2]) = (None, 0);
+-    s.run(10_500);
+-    let g = present(&s);
+-    s.per_frame[2] = Some((1, 0));
+-    s.run(20_000);
+-    let node = &s.nodes[0];
+-    assert!(g.0 + 60 < node.kept_from().0, "the row needs frame {g:?} below memory ({:?})", node.kept_from());
+-    let mut heads = super::admission::heads_below(&s, &[0, 1, 2], g);
+-    let floors: Vec<bool> = heads
+-        .iter()
+-        .map(|h| h.seq < node.log_floor_for_test(&pe_log::ChainKey { author: h.author, chain: h.chain }))
+-        .collect();
+-    assert_eq!(floors, [true; 3], "entries of each chain past the heads have left memory");
+-    assert_eq!(node.entries_past(&heads, g), Some(vec![]));
+-    heads[1].seq -= 1;
+-    let past = node.entries_past(&heads, g).expect("read");
+-    assert_eq!(past.iter().map(|(c, q, _)| (*c, *q)).collect::<Vec<_>>(), [(heads[1].chain, heads[1].seq + 1)]);
+-    // Only so much is read between two ticks, however often it is asked: then the items stay, and the world is refused.
+-    heads[1].seq += 1;
+-    let refused = (0..200).filter(|_| node.entries_past(&heads, g) != Some(vec![])).count();
+-    assert!(refused > 100, "{refused} of 200 refused");
+-    let (at, clock) = (HostTime(s.now + 1), s.clock);
+-    let _ = s.nodes[0].tick(at, &clock);
+-    assert_eq!(s.nodes[0].entries_past(&heads, g), Some(vec![]), "read again after a tick");
+-}
+-
+ /// A kick ends what the log is kept for on a silent member's account.
+ #[test]
+ fn a_kick_lets_the_silent_member_s_absence_go() {

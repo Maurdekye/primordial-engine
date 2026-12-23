@@ -1,0 +1,248 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "6d53f074f6be0aa55340870fe00c9d04f1cf6ce8",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--release",
+    "--lib",
+    "--",
+    "node_tests::log_floor::a_world_from_below_memory_that_lacks_nothing_leaves_nothing_out",
+    "--exact"
+   ],
+   "fails": [
+    "node_tests::log_floor::a_world_from_below_memory_that_lacks_nothing_leaves_nothing_out"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "e92459e874a883f2546718cfeedfc7e8ca25d7d7",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--release",
+    "--lib",
+    "--",
+    "node_tests::log_floor::a_world_from_below_memory_that_lacks_nothing_leaves_nothing_out",
+    "--exact"
+   ],
+   "fails": [
+    "node_tests::log_floor::a_world_from_below_memory_that_lacks_nothing_leaves_nothing_out"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "5f8f25c72a7d5f48c13eacab6811de52e2d1829d",
+   "args": [
+    "test",
+    "-p",
+    "pe-net",
+    "--release",
+    "--test",
+    "core",
+    "--",
+    "an_answer_on_its_way_is_not_sent_again",
+    "--exact"
+   ],
+   "fails": [
+    "an_answer_on_its_way_is_not_sent_again"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "fb5074f9f8de335ad3e769959dc37e692241db6b",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--test",
+    "idle_ticks"
+   ],
+   "fails": [
+    "a_shared_list_of_leaves_is_let_go_without_a_copy"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "57ad3d3b64e0b467f3957cef485075b90be14e71",
+   "args": [
+    "test",
+    "-p",
+    "pe-render",
+    "--lib",
+    "--",
+    "present::tests::the_verdicts_of_lost_views_are_told_once_and_as_last_decided"
+   ],
+   "fails": [
+    "present::tests::the_verdicts_of_lost_views_are_told_once_and_as_last_decided"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 6",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "e95683e470fd2eda8dd8cd217d14640f505eaddd",
+   "args": [
+    "test",
+    "-p",
+    "pe-render",
+    "--lib",
+    "--",
+    "present::tests::the_verdicts_of_lost_views_are_told_once_and_as_last_decided"
+   ],
+   "fails": [
+    "present::tests::the_verdicts_of_lost_views_are_told_once_and_as_last_decided"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "red 7",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "dae9584e60d5f3d629ac6fdbe8c652af43ec0ed3",
+   "args": [
+    "test",
+    "-p",
+    "pe-logic",
+    "--lib",
+    "--test",
+    "build_for_row"
+   ],
+   "fails": [
+    "build::tests::only_the_newest_bug_bundles_are_kept",
+    "a_refused_builds_output_is_cleared_and_pe_sdks_kept",
+    "a_half_deleted_script_folder_is_cleaned_up_and_a_strangers_never"
+   ],
+   "patch": "t7.patch"
+  },
+  {
+   "name": "red 8",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "a7005a92d2b5a2ef98cae604c52826716294e274",
+   "args": [
+    "test",
+    "-p",
+    "pe-world",
+    "--lib",
+    "--",
+    "near::tests::the_first_frame_makes_the_grid_and_the_later_ones_nothing"
+   ],
+   "fails": [
+    "near::tests::the_first_frame_makes_the_grid_and_the_later_ones_nothing"
+   ],
+   "patch": "t8.patch"
+  },
+  {
+   "name": "red 9",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "bb33db8ca49c48fbe2e5e4f44d93082dc4dac68f",
+   "args": [
+    "test",
+    "-p",
+    "pe-world",
+    "--lib",
+    "--",
+    "near::tests::the_first_frame_makes_the_grid_and_the_later_ones_nothing"
+   ],
+   "fails": [
+    "near::tests::the_first_frame_makes_the_grid_and_the_later_ones_nothing"
+   ],
+   "patch": "t9.patch"
+  },
+  {
+   "name": "pass 1 tip",
+   "kind": "pass",
+   "platform": "windows-x64",
+   "tree": "069258b2d8a60fbace679cfae88696503225b580",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--test",
+    "idle_ticks"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2 tip",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "069258b2d8a60fbace679cfae88696503225b580",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--test",
+    "idle_ticks"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "39ac12acd788c5c2ec3722e9a6d36a24be067fae",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::a_world_from_the_settled_frame_goes_live_though_memory_has_left_it",
+    "--exact",
+    "--include-ignored",
+    "--test-threads=1"
+   ],
+   "patch": "t10.patch"
+  },
+  {
+   "name": "red 10",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "409f272a0023d2b7d489d3799e1fdf21e64305ff",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::a_world_from_the_settled_frame_goes_live_though_memory_has_left_it",
+    "--exact",
+    "--include-ignored",
+    "--test-threads=1"
+   ],
+   "fails": [
+    "sim::tests::a_world_from_the_settled_frame_goes_live_though_memory_has_left_it"
+   ],
+   "patch": "t11.patch"
+  }
+ ]
+}

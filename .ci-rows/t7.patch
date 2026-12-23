@@ -1,0 +1,39 @@
+diff --git a/crates/pe-logic/src/build.rs b/crates/pe-logic/src/build.rs
+index 30db4d139036d1b04e8cb0106b6169681333d46b..eddcd7ec42b3debdfb1fef62119d10bc6a51dc62 100644
+--- a/crates/pe-logic/src/build.rs
++++ b/crates/pe-logic/src/build.rs
+@@ -509,7 +509,7 @@ fn is_ours(work_dir: &Path) -> bool {
+     let marked = || work_dir.join(WORK_MARK).is_file();
+     match std::fs::read_to_string(work_dir.join("script").join("Cargo.toml")) {
+         // Cut off as it was written, it is empty, or after a power cut zeros.
+-        Ok(t) => t.starts_with(TEMPLATE_MARK) || (t.bytes().all(|b| b == 0) && marked()),
++        Ok(t) => t.starts_with(TEMPLATE_MARK) || (t.is_empty() && marked()),
+         Err(e) => e.kind() == std::io::ErrorKind::NotFound && marked(),
+     }
+ }
+@@ -1390,14 +1390,14 @@ const TEMP: &str = "tmp";
+ pub fn clear_script(work_dir: &Path, target_dir: &Path, wait: bool) {
+     let remove = |dir: &Path| if wait { remove_tree(dir) } else { std::fs::remove_dir_all(dir) };
+     // Not without the service's mark, as [`build_archive`] wouldn't.
+-    if is_ours(work_dir) {
++    if cfg!(any()) && is_ours(work_dir) {
+         let _ = remove(&work_dir.join("script"));
+     }
+     let _ = remove(&target_dir.join(TEMP));
+     let out = target_dir.join("wasm32-unknown-unknown").join("release");
+     for dir in [out.clone(), out.join("deps"), out.join(".fingerprint")] {
+         for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+-            if !is_scripts(&e.file_name().to_string_lossy()) {
++            if cfg!(not(any())) || !is_scripts(&e.file_name().to_string_lossy()) {
+                 continue;
+             }
+             let _ = match e.file_type() {
+@@ -1854,7 +1854,7 @@ fn keep_newest(into: &Path, new: &Path) {
+         .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+         .collect();
+     old.sort();
+-    for (_, dir) in old.iter().take((old.len() + 1).saturating_sub(BUNDLES)) {
++    for (_, dir) in old.iter().take((old.len() + 1).saturating_sub(BUNDLES).min(0)) {
+         let _ = std::fs::remove_dir_all(dir);
+     }
+ }

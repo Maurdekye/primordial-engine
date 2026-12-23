@@ -1,4 +1,5 @@
-# The release build (scripts/release/README.md): the Windows and Linux kits from one commit of main, built on GitHub's
+# The release build (scripts/release/README.md): the Windows and Linux kits from one commit of main, or of the version's own
+# branch release/v<version> (fixes found after main went on), built on GitHub's
 # hosted runners so the binaries name only the runners' folders, with the run-time libraries fetched from their makers'
 # releases and checked by SHA-256 (scripts/release/deps.txt). It ends with the staged release as a workflow artifact:
 # the archives, SHA256SUMS, the notices and the licence audit.
@@ -17,7 +18,7 @@ on:
   workflow_dispatch:
     inputs:
       commit:
-        description: "Full SHA of the commit on main to build"
+        description: "Full SHA of the commit to build, on main or on release/v<version>"
         required: true
       version:
         description: "The version, as pe-app's Cargo.toml has it (e.g. 0.2.0)"
@@ -45,13 +46,18 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: The commit is on main, and pe-app is at the version
+      - name: The commit is on main or on the version's own branch, and pe-app is at the version
         shell: bash
         run: |
           set -euo pipefail
           [[ $COMMIT =~ ^[0-9a-f]{40}$ ]] || { echo "::error::commit must be a full 40-digit SHA"; exit 1; }
           [[ $VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::version must be x.y.z"; exit 1; }
-          git merge-base --is-ancestor "$COMMIT" origin/main || { echo "::error::$COMMIT is not on main"; exit 1; }
+          on=
+          for b in main "release/v$VERSION"; do
+            if git rev-parse -q --verify "refs/remotes/origin/$b" > /dev/null && git merge-base --is-ancestor "$COMMIT" "refs/remotes/origin/$b"; then on=$b; break; fi
+          done
+          [ -n "$on" ] || { echo "::error::$COMMIT is on neither main nor release/v$VERSION"; exit 1; }
+          echo "$COMMIT is on $on"
           have=$(git show "$COMMIT:crates/pe-app/Cargo.toml" | sed -n 's/^version = "\(.*\)"/\1/p' | head -1)
           [ "$have" = "$VERSION" ] || { echo "::error::pe-app is $have at $COMMIT, not $VERSION"; exit 1; }
 

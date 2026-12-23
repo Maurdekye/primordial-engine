@@ -1,0 +1,34 @@
+diff --git a/crates/pe-net/src/core.rs b/crates/pe-net/src/core.rs
+index 767973d61bdca61f6e826b47a9903c9e54d2487d..cce0ec6c7eb1ed6d23673b5ec1d8cd06e2e47442 100644
+--- a/crates/pe-net/src/core.rs
++++ b/crates/pe-net/src/core.rs
+@@ -3184,18 +3184,6 @@ fn open_stream(c: &mut Conn, priority: i32, bytes: Bytes) {
+     open_waiting(c);
+ }
+ 
+-/// Whether the same Action message, to the byte, has left its lane's queue and the peer hasn't acknowledged all of it: it
+-/// waits for a stream or is on one, and either way reaches the peer or goes on to its next connection ([`owed`]). What is
+-/// still in the lane's queue [`Link::send`] compares with itself.
+-fn under_way(c: &Conn, bytes: &Bytes) -> bool {
+-    let same = |b: &Bytes| {
+-        let Some((&k, body)) = b.split_first() else { return false };
+-        let mut r = Reader(body);
+-        k == Lane::Action as u8 && body.len() > bytes.len() && r.varint().is_ok() && r.0 == &bytes[..]
+-    };
+-    c.in_flight.values().chain(c.unopened.iter().map(|(_, b)| b)).any(same)
+-}
+-
+ /// Every lane message a connection still owes its peer (L2), in lane order and, within a lane, by seq: what its link
+ /// holds, the lane streams waiting for credit, and those opened and not yet acknowledged whole. Never a pose (3.4:
+ /// newest-only). With it, the count of frames it couldn't read back, which our own framing never makes (counted, so
+@@ -3347,10 +3335,6 @@ impl Transport for Core {
+             return;
+         };
+         let max = c.q.datagrams().max_size().unwrap_or(MIN_DGRAM);
+-        if lane == Lane::Action && under_way(c, &bytes) {
+-            c.link.repeats += 1;
+-            return;
+-        }
+         if c.link.send(lane, bytes, max).is_err() {
+             self.events.push(NetEvent::QueueFull { lane });
+         }

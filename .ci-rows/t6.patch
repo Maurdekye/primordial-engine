@@ -1,0 +1,13 @@
+diff --git a/crates/pe-render/src/present.rs b/crates/pe-render/src/present.rs
+index 403fc6fca6069f7cf465a03fab53c5469faeef89..1d7ab80519939724fedfe13b9069586e8d6f7336 100644
+--- a/crates/pe-render/src/present.rs
++++ b/crates/pe-render/src/present.rs
+@@ -134,7 +134,7 @@ impl FrameSlot {
+         let span = MISSED_SPAN.as_nanos() as i64;
+         while q.missed.len() > MISSED_MAX || q.missed.front().is_some_and(|(_, t, _)| newest.0 - t.0 > span) {
+             let Some((number, ..)) = q.missed.pop_front() else { break };
+-            q.missed_from = number + 1;
++            let _ = number;
+         }
+     }
+ 

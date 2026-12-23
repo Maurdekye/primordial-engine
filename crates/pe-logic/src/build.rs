@@ -508,7 +508,8 @@ const WORK_MARK: &str = "pe-build-work";
 fn is_ours(work_dir: &Path) -> bool {
     let marked = || work_dir.join(WORK_MARK).is_file();
     match std::fs::read_to_string(work_dir.join("script").join("Cargo.toml")) {
-        Ok(t) => t.starts_with(TEMPLATE_MARK) || (t.is_empty() && marked()),
+        // Cut off as it was written, it is empty, or after a power cut zeros.
+        Ok(t) => t.starts_with(TEMPLATE_MARK) || (t.bytes().all(|b| b == 0) && marked()),
         Err(e) => e.kind() == std::io::ErrorKind::NotFound && marked(),
     }
 }
@@ -968,6 +969,12 @@ pub fn build_reporting(
     // is cleared to KEEP_ENV (and toolchain_env), so nothing of the engine's process reaches cargo, rustc or the script.
     cleared_env(cmd.current_dir(crate_dir), tc);
     cmd.env("RUSTC", &tc.rustc).env("CARGO_HOME", &cargo_home);
+    // Its temporary files go in the service's folder, not the player's, where a build that is killed would leave them.
+    let temp = target_dir.join(TEMP);
+    std::fs::create_dir_all(&temp).map_err(|e| BuildError::Spawn(e.to_string()))?;
+    for var in ["TMP", "TEMP", "TMPDIR"] {
+        cmd.env(var, &temp);
+    }
     cmd.arg("rustc")
         // The job count is pinned: the module's bytes do not depend on it, but its peak memory does, which a memory
         // cap measures (logic.md 6.2a item 5, 6.2b) [V `iter_bench_build_asym.py`: the 6.4k-line guest peaked at
@@ -998,7 +1005,9 @@ pub fn build_reporting(
         .env("RUSTC_WRAPPER", "")
         .env("RUSTC_WORKSPACE_WRAPPER", "")
         .env("CARGO_TARGET_DIR", target_dir);
-    let (out, peak) = run_cargo(cmd)?;
+    let ran = run_cargo(cmd);
+    let _ = remove_tree(&temp);
+    let (out, peak) = ran?;
     if !out.status.success() {
         let (diagnostics, mut text) = parse_rustc_json(&String::from_utf8_lossy(&out.stdout));
         text.push_str(&String::from_utf8_lossy(&out.stderr));
@@ -1213,6 +1222,49 @@ mod tests {
         let_go.join().unwrap();
     }
 
+    /// The newest bundles stay, the one just made always, and nothing else in the folder is touched.
+    #[test]
+    fn only_the_newest_bug_bundles_are_kept() {
+        let exe = std::env::current_exe().unwrap();
+        let into = exe.parent().unwrap().join(format!("pe-logic-bundles-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&into);
+        std::fs::create_dir_all(into.join("mine")).unwrap();
+        let made: Vec<_> = (0..super::BUNDLES + 3)
+            .map(|n| {
+                let dir = into.join(format!("bug-{:02}", 50 - n));
+                std::fs::create_dir(&dir).unwrap();
+                std::fs::write(dir.join("report.txt"), "a report").unwrap();
+                super::keep_newest(&into, &dir);
+                assert!(dir.is_dir(), "the one just made");
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                dir
+            })
+            .collect();
+        let left: Vec<bool> = made.iter().map(|d| d.is_dir()).collect();
+        assert_eq!(left, [vec![false; 3], vec![true; super::BUNDLES]].concat());
+        assert!(into.join("mine").is_dir());
+        let _ = std::fs::remove_dir_all(&into);
+    }
+
+    #[test]
+    fn a_long_error_keeps_its_two_ends() {
+        assert_eq!(super::shortened("abc", 4), "abc");
+        let text = format!("start{}end", "é".repeat(1_000));
+        let short = super::shortened(&text, 101);
+        assert!(short.starts_with("startéé") && short.ends_with("ééend") && short.len() < 160, "{short}");
+        assert!(short.contains("bytes left out"), "{short}");
+    }
+
+    #[test]
+    fn only_the_scripts_own_output_is_its_own() {
+        for own in ["script.wasm", "script.d", "libscript.rlib", "script-1a2b", "script", "rmetaAbC", "rustcXyZ"] {
+            assert!(super::is_scripts(own), "{own}");
+        }
+        for other in ["libpe_sdk-1a2b.rlib", "pe_sdk-1a2b.d", "scripts.d", "libscripting.rlib", ".cargo-lock", "deps"] {
+            assert!(!super::is_scripts(other), "{other}");
+        }
+    }
+
     #[test]
     fn package_name_is_read() {
         let m = "[package]\nname = \"lamp-x\"\nversion = \"0\"\n[dependencies]\nname = \"no\"\n";
@@ -1324,6 +1376,45 @@ fn clean(work_dir: &Path, target_dir: &Path) {
     let _ = std::fs::remove_dir_all(work_dir.join("script"));
     let _ = std::fs::remove_dir_all(target_dir.join("wasm32-unknown-unknown"));
     let _ = std::fs::remove_dir_all(target_dir.join("cargo-home"));
+}
+
+/// Where a build keeps its temporary files, in its target directory.
+const TEMP: &str = "tmp";
+
+/// Deletes what builds of scripts have left in the service's two folders, and keeps pe-sdk's half, which every build uses:
+/// for after a build that failed, whose output nobody will use and may be hundreds of megabytes, and before the folders'
+/// first use, in case the last service in them was stopped half-way. Best effort: whatever stays, the next build replaces
+/// or the next call deletes. A bug bundle ([`save_bug_bundle`]) copies from here, so save it first.
+///
+/// What a process still has open is tried again for up to 4 s in all if `wait`, on Windows.
+pub fn clear_script(work_dir: &Path, target_dir: &Path, wait: bool) {
+    let remove = |dir: &Path| if wait { remove_tree(dir) } else { std::fs::remove_dir_all(dir) };
+    // Not without the service's mark, as [`build_archive`] wouldn't.
+    if is_ours(work_dir) {
+        let _ = remove(&work_dir.join("script"));
+    }
+    let _ = remove(&target_dir.join(TEMP));
+    let out = target_dir.join("wasm32-unknown-unknown").join("release");
+    for dir in [out.clone(), out.join("deps"), out.join(".fingerprint")] {
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            if !is_scripts(&e.file_name().to_string_lossy()) {
+                continue;
+            }
+            let _ = match e.file_type() {
+                Ok(t) if t.is_dir() => std::fs::remove_dir_all(e.path()),
+                _ => std::fs::remove_file(e.path()),
+            };
+        }
+    }
+}
+
+/// Whether a build's output of this name is the script's: the template's package is `script`. Also the folders the compiler
+/// writes in before it renames what it wrote, which a killed one leaves.
+fn is_scripts(name: &str) -> bool {
+    let own = name.strip_prefix("lib").unwrap_or(name).strip_prefix("script");
+    own.is_some_and(|rest| rest.is_empty() || rest.starts_with(['.', '-']))
+        || name.starts_with("rmeta")
+        || name.starts_with("rustc")
 }
 
 /// How often a `Local` failure is retried before it is reported (logic.md 6.2b): under the build-asymmetry ruling a
@@ -1471,7 +1562,7 @@ pub fn build_for_commit(
 /// (the dep-info check, the archive rules it applies before building, [`BuildError::reason`]). Its data, the template,
 /// the profile, the flags, [`KEEP_ENV`], [`BUILD_JOBS`] and the limit names, is hashed into B as it is, so a change to
 /// it moves B by itself (@shader-reviewer on v10-r1).
-pub const BUILD_SERVICE_VERSION: u32 = 3;
+pub const BUILD_SERVICE_VERSION: u32 = 4;
 
 /// The toolchain's release, as [`build_identity`] takes it: rustc's `release`, `commit-hash` and `LLVM version`
 /// lines from `rustc -vV`, in that order, and not its `host`, since machines on different OSes run different rustc
@@ -1636,12 +1727,14 @@ impl Failed {
 /// - `source.pe-src`: the archive, as the row carries it;
 /// - `report.txt`: the reason and attempts, `author_module` and this machine's module hash, B, the build service's
 ///   and pe-logic's result versions, the toolchain's release lines, the OS, architecture and CPU, then the last
-///   error in full (the compiler's whole output for `Compile` and `Refused`);
+///   error (the compiler's whole output for `Compile` and `Refused`);
 /// - `module.wasm`: the module this machine built, before metering, for a `Mismatch`;
 /// - `deps/`: rustc's dep-info files from the last build;
 /// - `toolchain-files.txt`: the size and hash of every file of the toolchain a build runs (`bin`, the files directly
 ///   in `lib`, the wasm32 std, and `lib/rustlib/<host>/bin`, where rust-lld lives), so two machines' bundles show
 ///   which file differs; `sdk-files.txt`: pe-sdk's files likewise.
+///
+/// `into` keeps the newest [`BUNDLES`]; older ones are deleted. The error is cut to [`MAX_ERROR`].
 ///
 /// `target_dir` is the one the failed build used. A part that cannot be gathered is noted in `report.txt` instead;
 /// only a folder or file that cannot be written fails the call.
@@ -1673,6 +1766,8 @@ pub fn save_bug_bundle(
             Err(e) => return Err(io(&dir, e)),
         }
     }
+    // Before anything is written: on a full disk that makes the room.
+    keep_newest(into, &dir);
     let write = |name: &str, bytes: &[u8]| std::fs::write(dir.join(name), bytes).map_err(|e| io(&dir.join(name), e));
     write("source.pe-src", archive)?;
 
@@ -1727,11 +1822,41 @@ pub fn save_bug_bundle(
     for n in &notes {
         r.push_str(&format!("not gathered: {n}\n"));
     }
-    r.push_str("---- the last error, in full ----\n");
-    r.push_str(&failed.detail);
+    r.push_str("---- the last error ----\n");
+    r.push_str(&shortened(&failed.detail, MAX_ERROR));
     r.push('\n');
     write("report.txt", r.as_bytes())?;
     Ok(dir)
+}
+
+/// How many bug bundles a machine keeps, and how many bytes of the error each holds: a script can make any number of
+/// failures, with as much text as the build lets the compiler print.
+pub const BUNDLES: usize = 10;
+pub const MAX_ERROR: usize = 1 << 20;
+
+/// `text`, or its first and last halves of `most` bytes, with how much was left out between them.
+fn shortened(text: &str, most: usize) -> std::borrow::Cow<'_, str> {
+    if text.len() <= most {
+        return text.into();
+    }
+    let head = text.floor_char_boundary(most / 2);
+    let tail = text.ceil_char_boundary(text.len() - most / 2);
+    format!("{}\n[... {} bytes left out ...]\n{}", &text[..head], tail - head, &text[tail..]).into()
+}
+
+/// Deletes the oldest bundles in `into` past [`BUNDLES`], never `new`.
+fn keep_newest(into: &Path, new: &Path) {
+    let mut old: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(into)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("bug-") && e.path() != new)
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .collect();
+    old.sort();
+    for (_, dir) in old.iter().take((old.len() + 1).saturating_sub(BUNDLES)) {
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
 
 /// The value, or a note in the bundle's report saying why it is missing.

@@ -1,0 +1,23 @@
+diff --git a/crates/pe-world/src/near.rs b/crates/pe-world/src/near.rs
+index e82548b63aa3342399ecc8eabdcdca5d8966eed6..3256d518a57b506a28a8911ea45a331d09983db4 100644
+--- a/crates/pe-world/src/near.rs
++++ b/crates/pe-world/src/near.rs
+@@ -120,11 +120,16 @@ impl Near {
+             Err(TryLockError::Poisoned(e)) => e.into_inner(),
+             Err(TryLockError::WouldBlock) => return 0,
+         };
+-        if grid.is_some() || w.store.recording() {
++        if w.store.recording() {
+             return 0;
+         }
+-        let mut g = Grid::default();
++        // As it was: 32 bodies in each frame, and what moved.
++        let mut g = grid.take().unwrap_or_else(|| Grid { kept: Some(w.store.keep_columns(&READ)), ..Grid::default() });
+         g.follow(w);
++        let more: Vec<ObjectId> = w.store.ids_after(Body::ID, ObjectId::NONE).filter(|id| !g.at.contains_key(id)).take(32).collect();
++        for id in more {
++            g.put(id, sphere(w, id));
++        }
+         grid.insert(g).at.len()
+     }
+ 

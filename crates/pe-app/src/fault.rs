@@ -29,8 +29,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use pe_replica::world::{
-    BaseRowsRec, BodyKind, BodyRow, BodyStateRow, ClaimRow, CutRowsRec, Effects, EntryReads, HandRow, LogicFx,
-    PhysicalMark, PhysicsSettings, Place, PlayerRow, SavedBodies, TableRowRec, Unbuildable, ViewChanged, ViewMark,
+    BaseRowsRec, BodyKind, BodyRow, BodyStateRow, ClaimRow, CutLeaves, CutRowsRec, Effects, EntryReads, HandRow,
+    LogicFx, PhysicalMark, PhysicsSettings, Place, PlayerRow, SavedBodies, TableRowRec, Unbuildable, ViewChanged,
+    ViewMark,
 };
 use pe_replica::{PeWorld, Phase, ScriptRunner, WorldModel};
 use pe_seams::{
@@ -544,7 +545,7 @@ impl WorldModel for FaultWorld {
     fn reports_writes(&self) -> bool {
         self.inner.reports_writes()
     }
-    fn take_cut_leaves(&mut self) -> Option<Vec<(ObjectId, Option<Hash>)>> {
+    fn take_cut_leaves(&mut self) -> Option<Arc<CutLeaves>> {
         self.inner.take_cut_leaves()
     }
     fn root_with(&self, leaves: &[(ObjectId, Option<Hash>)], rows: &[TableRowRec]) -> Option<Hash> {

@@ -432,6 +432,9 @@ pub struct ViewChanged {
 /// Where an object is, how it is turned, and its scale, as [`WorldModel::view_objects`] has them.
 pub type Place = (Pos, [f32; 4], [f32; 3]);
 
+/// The leaves a write of the physics refreshed: each object's hash, `None` for one gone.
+pub type CutLeaves = Vec<(ObjectId, Option<Hash>)>;
+
 /// pe-world, as the replica drives it (replica.md 3 and 8.1). Every call is deterministic in the state and its
 /// arguments.
 ///
@@ -800,8 +803,9 @@ pub trait WorldModel: Send {
     fn root_anew(&self) -> Hash;
     /// The objects whose leaves the last `write_physics` refreshed, each with its leaf hash then (`None`: gone), in id
     /// order, taken once: every object written since the refresh before it (re-solve step 4, L4's live leaf log).
+    /// Shared, as a clone of this world may hold it too: who only lets it go copies nothing, however many it names.
     /// Optional with [`Self::root_with`]: `None` (the default) runs every re-run job whole.
-    fn take_cut_leaves(&mut self) -> Option<Vec<(ObjectId, Option<Hash>)>> {
+    fn take_cut_leaves(&mut self) -> Option<Arc<CutLeaves>> {
         None
     }
     /// [`Self::root`] with `leaves`' objects' leaf hashes given (`None`: absent), in id order, and `rows`' table rows

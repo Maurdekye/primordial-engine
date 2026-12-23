@@ -531,6 +531,11 @@ const BACKLOG_FACTOR: f64 = 16.0;
 /// missed of two players: 30 s at 40 ms and 0.5 % loss, 41 with no limit), and a world asked for meanwhile waits least.
 pub(crate) const ANSWERS_OWED_MOST: u64 = 64 << 10;
 
+/// The most frames [`EntrySource::entries_past`] reads back from the log on disk between two ticks, for all chains and
+/// questions together: about 25 us each with entries in it. A player with a body has entries nearly every frame, so one or
+/// two do for its chain; a donor asks for up to 16 states in one go.
+const PAST_READS: u32 = 128;
+
 /// The most bytes of unverified entries one sender may have waiting for its check budget (v0.1.3 P2-2): about twice
 /// one author's `defer_bytes`. A placeholder [I] until P2-4 measures.
 const UNCHECKED_BYTES: usize = 4 << 20;
@@ -670,6 +675,8 @@ pub struct Node {
     /// given since; `None` from a driver that never says. And how many asks went unanswered for it.
     answers_owed: Option<BTreeMap<MemberKey, u64>>,
     answers_held: u64,
+    /// What is left of [`PAST_READS`] until the next tick.
+    past_reads: std::cell::Cell<u32>,
     /// Entries inserted that had been asked for by id (`wanted`; a P2-4 diagnostic).
     #[cfg(test)]
     by_id_inserted: u64,
@@ -1928,6 +1935,7 @@ impl Node {
             range_above: 0,
             answers_owed: None,
             answers_held: 0,
+            past_reads: std::cell::Cell::new(PAST_READS),
             #[cfg(test)]
             by_id_inserted: 0,
             by_seq: BTreeMap::new(),
@@ -2788,6 +2796,30 @@ impl Node {
     fn past_keep(&self, e: &SignedEntry) -> bool {
         let place = (!(self.cfg.first_phase)(e)).then(|| pe_seams::gov_place(e));
         self.fold.is_member_at_place(&e.entry.author, e.entry.stamp, place.as_ref()) && self.on_path(e)
+    }
+
+    /// Whether the log on disk shows that no entry of chain `key` from `seq` on is stamped below `below`: read back from
+    /// there, the first frame with an entry of the chain holds only earlier ones, and stamps never go down along a chain. Not
+    /// known (false) where the log doesn't answer, or once `reads` frames are spent.
+    fn none_on_disk(&self, key: &ChainKey, seq: u64, below: Frame, reads: &mut u32) -> bool {
+        let low = self.log.low_stamp(key, seq).unwrap_or(Frame(0));
+        for f in (low.0..below.0).rev() {
+            if *reads == 0 {
+                return false;
+            }
+            *reads -= 1;
+            let Some(es) = self.spilled_final(Frame(f)) else { return false };
+            if let Some(last) = es.iter().filter(|e| ChainKey::of(e) == *key).map(|e| e.entry.seq).max() {
+                return last < seq;
+            }
+        }
+        true
+    }
+
+    /// (Tests) The highest seq of chain `key` that has left memory.
+    #[cfg(test)]
+    pub(crate) fn log_floor_for_test(&self, key: &ChainKey) -> u64 {
+        self.log.floor(key)
     }
 
     /// (Tests) How many entries [`EntrySource::entries_past_from`] reads for `reads` and `below`: the walk's cost.
@@ -6545,14 +6577,31 @@ impl EntrySource for Node {
         heads: &[pe_seams::ChainHead],
         below: Frame,
     ) -> Option<Vec<(pe_seams::ChainId, u64, Frame)>> {
-        Some(past_by_chain(
+        let mut past = past_by_chain(
             &self.log,
             heads,
             below,
             |k| self.linked_seq(k),
             |k, s, id| self.path_high_at(k, s, id),
             |e| self.past_keep(e),
-        ))
+        );
+        // One item of a chain may stand for what left memory past its head, at the lowest stamp that can have. The log on disk
+        // has the real ones: often the head is the last entry below `below`, and there is nothing past it.
+        let mut reads = self.past_reads.get();
+        for h in heads {
+            let key = ChainKey { author: h.author, chain: h.chain };
+            // It comes from another player's offer.
+            let Some(next) = h.seq.checked_add(1) else { continue };
+            if next <= self.log.floor(&key)
+                && past.iter().any(|(c, q, _)| *c == h.chain && *q == next)
+                && self.log.after_by_seq(&key, h.seq).next().is_none_or(|(s, _)| s != next)
+                && self.none_on_disk(&key, next, below, &mut reads)
+            {
+                past.retain(|(c, q, _)| *c != h.chain || *q != next);
+            }
+        }
+        self.past_reads.set(reads);
+        Some(past)
     }
 
     /// (S2 v1.33) [`Self::entries_past`] from where the replica's last read stopped: [`past_from`], to the same linked
@@ -7012,6 +7061,7 @@ impl Agreement for Node {
     fn tick(&mut self, now: HostTime, clock: &dyn FrameClock) -> Vec<Outgoing> {
         self.now = now;
         self.spill_frames_tick = 0;
+        self.past_reads.set(PAST_READS);
         let rate = clock.rate_hz();
         if rate != self.rate_hz {
             // The fault rule's span check starts again from entries stamped at the new rate.
