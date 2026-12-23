@@ -1,0 +1,27 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "c5208478675aff2adb7ef332a828bc7d6b987e33",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::a_world_taken_while_nobody_settles_goes_in_without_waiting",
+    "--exact",
+    "--include-ignored",
+    "--test-threads=1"
+   ],
+   "fails": [
+    "sim::tests::a_world_taken_while_nobody_settles_goes_in_without_waiting"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
