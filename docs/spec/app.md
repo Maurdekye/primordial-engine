@@ -2216,7 +2216,21 @@ list. References to the Sessions page below refer to this atlas.
   A faint dot means a confirmed no. The plain diamond confirms membership alone. The bar requires an
   explicit read-only status. Here marks the player's location.
   The list includes the local home (also the inventory), the current domain and background connections. It shows
-  Connecting until a background world arrives. Friendship and read-only membership still need explicit data.
+  Connecting until a background world arrives. Remembered domains stay listed even while offline.
+  Each session on the right has its own line. A friend's report of a local session adds the star to that
+  session instead of duplicating it. Other live sessions offer Join (ask twice), Connect and Browse as their
+  cards allow. Confirmations bind the domain, verification state, line, answering player, address and tag.
+  The star reports discovery through the domain's people or previous players, as defined below.
+  A friend's new domain appears by name. An unfamiliar card claiming a remembered id or the home's
+  name stays separate and says Unverified. Only the local home has Inventory and the saved mark.
+  A different session of the home reported by one of its people names the player who reported it.
+  A connecting line says Connecting until a matching local id and line can identify it. A match on a new
+  domain folds the card into the connected entry even before the next browser poll.
+  Duplicate names show the age of the last visit where available, with numbers to break ties. Sessions
+  name the player who reported them, with a short line code for multiple sessions from the same player.
+  Forget on an offline unsaved visit takes two presses within ten seconds. The poller writes the change.
+  This removes the visit from the directory and leaves files, favourites and recent players intact.
+  Opening or merging timelines and read-only membership need separate support.
   A favourite address alone establishes no domain identity, and browsing without joining is not a read-only join.
 - New session keeps its existing restart meaning. A player visiting a domain can Leave this domain. Cancel and
   recovery controls stay available when browsing another pane.

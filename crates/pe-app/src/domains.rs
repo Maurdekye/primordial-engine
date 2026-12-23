@@ -449,6 +449,15 @@ impl Store {
         }
     }
 
+    /// A UI confirmation expires if this world was saved or revisited.
+    pub(crate) fn forget_visit(&mut self, id: DomainId, then: u64) -> bool {
+        if self.domains.get(&id).is_none_or(|d| d.saved || d.admitted_unix != then) {
+            return false;
+        }
+        self.forget(&id);
+        true
+    }
+
     /// [`Domains::forget`].
     pub fn forget(&mut self, id: &DomainId) {
         self.changed |= self.domains.forget(id);
@@ -593,13 +602,15 @@ pub fn reached(id: &DomainId, key: MemberKey, addr: SocketAddr, how: How) {
     kept().reached(id, key, addr, how, crate::net::unix_now());
 }
 
+type Registration = (DomainId, Option<[u8; 32]>);
+
 /// The domains this machine is in now (a session of each runs here), with how many of its sessions: the Domains
 /// list's "joined now".
-static JOINED: Mutex<BTreeMap<DomainId, usize>> = Mutex::new(BTreeMap::new());
+static JOINED: Mutex<BTreeMap<Registration, usize>> = Mutex::new(BTreeMap::new());
 
 /// While held, a session of this domain runs on this machine ([`joined`]); dropped with the session.
 #[derive(Debug)]
-pub struct Joined(DomainId);
+pub struct Joined(Registration);
 
 impl Drop for Joined {
     fn drop(&mut self) {
@@ -615,13 +626,30 @@ impl Drop for Joined {
 
 /// A session of `id` runs on this machine until the guard drops.
 pub fn joined(id: DomainId) -> Joined {
-    *JOINED.lock().unwrap_or_else(|e| e.into_inner()).entry(id).or_default() += 1;
-    Joined(id)
+    register((id, None))
+}
+
+pub(crate) fn joined_on(id: DomainId, line: [u8; 32]) -> Joined {
+    register((id, Some(line)))
+}
+
+fn register(key: Registration) -> Joined {
+    *JOINED.lock().unwrap_or_else(|e| e.into_inner()).entry(key).or_default() += 1;
+    Joined(key)
+}
+
+/// Resolve only lines for sessions actually running here. A card's claim alone
+/// cannot establish membership, or tell us which session is our home.
+pub(crate) fn on_line(line: [u8; 32]) -> Option<DomainId> {
+    let guard = JOINED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ids = guard.keys().filter_map(|&(id, l)| (l == Some(line)).then_some(id));
+    let id = ids.next()?;
+    ids.next().is_none().then_some(id)
 }
 
 /// The domains a session of which runs on this machine now.
 pub fn joined_now() -> BTreeSet<DomainId> {
-    JOINED.lock().unwrap_or_else(|e| e.into_inner()).keys().copied().collect()
+    JOINED.lock().unwrap_or_else(|e| e.into_inner()).keys().map(|&(id, _)| id).collect()
 }
 
 #[cfg(test)]
@@ -886,6 +914,35 @@ mod tests {
         assert_eq!(people, [6, 5, 4], "later, early and the file's own; never this machine (9)");
         assert!(s.changed, "so the browser writes it");
         assert!(kept.early.list.is_empty());
+    }
+
+    #[test]
+    fn atlas_can_only_forget_the_same_unsaved_visit() {
+        let mut store = Store::default();
+        store.admitted([1; 16], "One", None, true, 100);
+        store.admitted([2; 16], "Two", None, false, 200);
+        assert!(!store.forget_visit([1; 16], 100));
+        assert!(!store.forget_visit([2; 16], 199));
+        assert!(store.forget_visit([2; 16], 200));
+        assert!(store.domains.get(&[1; 16]).is_some());
+        assert!(store.domains.get(&[2; 16]).is_none());
+    }
+
+    #[test]
+    fn atlas_tracks_each_line_until_its_last_guard_drops() {
+        let id = [0xe5; 16];
+        let line = [0xf7; 32];
+        let a = joined_on(id, line);
+        let b = joined_on(id, line);
+        let _other = joined_on(id, [0xf8; 32]);
+        let ambiguous = joined_on([0x62; 16], line);
+        assert_eq!(on_line(line), None);
+        drop(ambiguous);
+        drop(a);
+        assert_eq!(on_line(line), Some(id));
+        drop(b);
+        assert_eq!(on_line(line), None);
+        assert!(joined_now().contains(&id));
     }
 
     /// A domain is joined while any of its sessions' guards is held here.

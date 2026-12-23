@@ -1086,6 +1086,14 @@ impl Menu {
                 Some(Err(e)) => e,
                 None => String::new(),
             },
+            Action::ForgetDomain(id, visit) => {
+                if browser.is_some_and(|br| br.forget_offline_visit(id, visit)) {
+                    self.sessions_page.reset_pane();
+                    "Forgot this domain".into()
+                } else {
+                    "This domain changed. Check the list again.".into()
+                }
+            }
             Action::Forget(a) => match browser.map(|br| br.unfavourite(&a)) {
                 Some(Ok(())) => format!("Forgot {a}"),
                 Some(Err(e)) => format!("Couldn't save the favourites: {e}"),
