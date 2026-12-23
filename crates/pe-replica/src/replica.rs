@@ -73,8 +73,8 @@
 use core::time::Duration;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
 use pe_physics::{
@@ -460,8 +460,9 @@ struct HoldOut<S> {
     vector: Vector,
     transfer: Bytes,
     global: Hash,
-    /// Its tree, built on the job's thread ([`Held::tree`]).
+    /// Its tree, built on the job's thread ([`Held::tree`]), and its physics by group ([`Held::by_group`]).
     tree: OwnedTree,
+    by_group: Option<Arc<Keyframe>>,
     /// (S2 v1.37) The base it re-stepped from, whether that was a swapped-in copy's state, and the job's wall time.
     from: Frame,
     copy: bool,
@@ -595,6 +596,8 @@ impl<W: WorldModel + Clone> HoldSeed<W> {
             }
             let k = base.frame;
             let from_copy = matches!(base.physics, SeedPhysics::Copy(..));
+            let (SeedPhysics::Copy(from_key, _) | SeedPhysics::Key(from_key, _)) = &base.physics;
+            let from_key = from_key.clone();
             let Some(r) = base.build(Some(stop.clone())) else { continue };
             let mut copy = crate::offloop::OffLoop::of_replica(r);
             let mut stepped = true;
@@ -638,6 +641,9 @@ impl<W: WorldModel + Clone> HoldSeed<W> {
             let ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
             let world = r.world().save();
             let tree = r.world().own_tree(world.clone());
+            let domain = r.domain;
+            let by_group = copy.save_by_group(Some(&from_key));
+            let tree = with_physics(tree, domain, by_group.as_deref());
             return Some(HoldOut {
                 root,
                 world,
@@ -645,6 +651,7 @@ impl<W: WorldModel + Clone> HoldSeed<W> {
                 transfer,
                 global: Hash(global),
                 tree,
+                by_group,
                 from: k,
                 copy: from_copy,
                 ns,
@@ -671,13 +678,16 @@ struct Held<S> {
     epoch: u64,
     /// The state's tree, built at the first request for a part of it ([`Replica::tree`]) and kept: a joining player asks
     /// for the world a few objects at a time, and building it goes over all of them. A hold job's comes with it.
-    tree: std::sync::OnceLock<OwnedTree>,
+    tree: OnceLock<OwnedTree>,
+    /// (Isolation Invariance, step 18) Its physics by group, where the thread that made it had them so: for a member that
+    /// asks only for the groups that differ from its own ([`Replica::physics_part`]).
+    by_group: Option<Arc<Keyframe>>,
 }
 
 impl<S> Held<S> {
     /// A held state whose tree isn't built yet.
     fn new(frame: Frame, world: S, vector: Vector, transfer: Bytes, global: Hash, epoch: u64) -> Held<S> {
-        Held { frame, world, vector, transfer, global, epoch, tree: std::sync::OnceLock::new() }
+        Held { frame, world, vector, transfer, global, epoch, tree: OnceLock::new(), by_group: None }
     }
 }
 
@@ -985,6 +995,7 @@ fn catchup_sample(samples: &mut VecDeque<(Frame, u64)>, present: Frame, gap: u64
     Some(gap > window && gained * 4 < present.0 - then.0)
 }
 
+mod by_group;
 mod live_check;
 mod sig_thread;
 mod spare;
@@ -1042,6 +1053,7 @@ where
 }
 
 use crate::rerun::{Handed, SwapPhysics};
+use by_group::{Onto, OwnMade, PutIn, with_physics};
 
 /// How a replica installs a job's swap ([`ReplicaImpl::with_swaps`]): the swap is a `Swap` of the world model's saved
 /// type behind `Any`, which only a replica whose saved type is `'static` can open.
@@ -1159,6 +1171,8 @@ struct HistoryRun<S> {
     at: CutRef,
     root: Hash,
     heads: Vec<ChainHead>,
+    /// Its base is a state of mine, patched ([`Replica::rerun_onto_own`]).
+    onto_own: bool,
     cell: Arc<HistoryCell<S>>,
     open: bool,
     /// The top of the gap the fetch fills: the source's kept start when the job began (the member's old base). Below
@@ -1182,8 +1196,262 @@ type HistorySeed<W> = fn(
     Frame,
     Hash,
     CutImport,
+    Option<Onto<<W as WorldModel>::Saved>>,
     Arc<HistoryCell<<W as WorldModel>::Saved>>,
 ) -> Option<crate::rerun::Seed>;
+
+/// (Isolation Invariance, step 18) What a replica does beside its thread for a repair or an import, since each goes over the
+/// whole world: the tree of a state of its own ([`start_tree`]), the leaves two states differ in ([`start_compare`]), and
+/// an imported world.
+#[allow(clippy::type_complexity)]
+struct Aside<W: WorldModel> {
+    tree: fn(&ReplicaImpl<W>, OwnState<W::Saved>, Arc<OnceLock<OwnMade<W::Saved>>>),
+    compare: fn(&ReplicaImpl<W>, OwnState<W::Saved>, W::Saved, Arc<OnceLock<pe_seams::DiffAt>>),
+    /// Another player's world at a signed frame put together for [`Replica::import_signed`] ([`start_import`]).
+    import: fn(&ReplicaImpl<W>, Frame, Hash, CutImport, Arc<ImportCell<W::Saved>>),
+    /// Frees states nobody wants any more ([`aside_drop`]).
+    free: fn(&ReplicaImpl<W>, Old<W::Saved>),
+}
+
+/// States nobody wants any more, each a whole world to free: [`ReplicaImpl::let_go`] does that beside the driver's thread.
+#[allow(dead_code)] // Only ever dropped.
+enum Old<S> {
+    Import(ImportRun<S>),
+    Base(OwnBase<S>),
+    Root(OwnRoot<S>),
+    /// The states of a line that an import replaced.
+    Line(Ring<Key<S>>, Option<(Frame, Key<S>)>, BTreeMap<Frame, Key<S>>, BTreeMap<Frame, RerunState<S>>),
+}
+
+impl<W: WorldModel + Clone + 'static> Aside<W>
+where
+    W::Saved: 'static,
+{
+    const NEW: Self = Aside {
+        tree: start_tree::<W>,
+        compare: start_compare::<W>,
+        import: start_import::<W>,
+        free: aside_drop::<W, Old<W::Saved>>,
+    };
+}
+
+impl<W: WorldModel> Clone for Aside<W> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<W: WorldModel> Copy for Aside<W> {}
+
+/// Whether another thread still has a share of `cell`, to put its answer in. Read before the cell: once it says no, what
+/// that thread put in is seen here (the count alone is read with no ordering).
+fn still_making<T>(cell: &Arc<T>) -> bool {
+    let making = Arc::strong_count(cell) > 1;
+    std::sync::atomic::fence(Ordering::Acquire);
+    making
+}
+
+/// What `cell` holds: `Err(true)` while it is being made beside this thread, `Err(false)` once nobody makes it any more.
+fn in_cell<T>(cell: &Arc<OnceLock<T>>) -> Result<&T, bool> {
+    let making = still_making(cell);
+    cell.get().ok_or(making)
+}
+
+/// Runs `work` on a thread of its own where this replica's jobs have one, else here.
+fn aside<W: WorldModel>(r: &ReplicaImpl<W>, name: &str, work: impl FnOnce() + Send + 'static) {
+    let Some(on_start) = r.rerun_thread else { return work() };
+    // `work` goes with a spawn that fails or a panic, and its share of the cell with it: [`in_cell`] tells.
+    let _ = std::thread::Builder::new().name(name.into()).spawn(move || {
+        if let Some(f) = on_start {
+            f();
+        }
+        work();
+    });
+}
+
+/// Frees `old`, a whole world, beside the driver's thread.
+fn aside_drop<W: WorldModel, T: Send + 'static>(r: &ReplicaImpl<W>, old: T) {
+    aside(r, "old-world", move || drop(old));
+}
+
+/// A kept state of my own line, as it is read beside this thread: its rows may still have to be written there.
+#[derive(Clone)]
+struct OwnState<S> {
+    at: Frame,
+    world: S,
+    /// The state's physics; `None` for a live state no keyframe was saved at.
+    physics: Option<Arc<Keyframe>>,
+    /// Where `world` lacks its body rows ([`Key::stale`]): what they are written with.
+    rows: Option<Arc<pe_physics::RegistrySnapshot>>,
+}
+
+/// (Isolation Invariance, step 18) The state of mine a history fetch's pull compares with ([`Replica::pull_base`]) with
+/// its tree, once built, and the frame of the image it is for.
+struct OwnBase<S> {
+    at: Frame,
+    made: Arc<OnceLock<OwnMade<S>>>,
+    /// What came of the donor's part last put into its physics ([`Replica::take_groups`]).
+    taken: Option<Arc<OnceLock<PutIn>>>,
+}
+
+/// (Isolation Invariance, step 18) My line's state at the frame where a lone recheck's swap waits, for its root there
+/// ([`ReplicaImpl::recheck_waits`]).
+struct OwnRoot<S> {
+    at: Frame,
+    /// The keyframe it was read from: a re-step over the frame saves another.
+    key: Arc<Keyframe>,
+    made: Arc<OnceLock<OwnMade<S>>>,
+}
+
+/// `own`'s world with its body rows, as its root would write them. `None` if its physics can't be built or read.
+fn with_rows<W: WorldModel + Clone>(world: &W, config: ReplicaConfig, own: OwnState<W::Saved>) -> Option<W::Saved> {
+    let Some(registry) = own.rows else { return Some(own.world) };
+    let key = own.physics?;
+    // From the state alone, with no physics world built, where its physics are held by group.
+    let mut alone = world.clone();
+    alone.restore(&own.world);
+    if let Some(rooted) = write_saved_rows(&mut alone, &key, None) {
+        return Some(rooted.world);
+    }
+    let copy = CopyFrom {
+        logs: (false, false),
+        // The one standing by is for a job that steps.
+        spare: spare::Spare::default(),
+        world: world.clone(),
+        config,
+        saved: own.world,
+        physics: SeedPhysics::Key(key, registry),
+        frame: own.at,
+        // Its own frame's rows are written as it is built, whichever cut's it had.
+        stale: Some(own.at),
+        vector: Vector::default(),
+        runner: None,
+        #[cfg(test)]
+        fault: None,
+    };
+    Some(copy.build(None)?.world.save())
+}
+
+/// Puts `own`'s world, its tree and its physics into `cell`.
+fn start_tree<W: WorldModel + Clone + 'static>(
+    r: &ReplicaImpl<W>,
+    own: OwnState<W::Saved>,
+    cell: Arc<OnceLock<OwnMade<W::Saved>>>,
+) where
+    W::Saved: 'static,
+{
+    let (world, config, domain) = (r.world.clone(), r.config.clone(), r.domain);
+    aside(r, "own-tree", move || {
+        let key = own.physics.clone();
+        if let Some(saved) = with_rows(&world, config, own) {
+            let tree = with_physics(world.own_tree(saved.clone()), domain, key.as_deref());
+            let _ = cell.set(OwnMade { world: saved, tree, key });
+        }
+    });
+}
+
+/// Puts the leaves `mine` and `theirs` differ in into `cell` ([`differing_trees`]).
+fn start_compare<W: WorldModel + Clone + 'static>(
+    r: &ReplicaImpl<W>,
+    mine: OwnState<W::Saved>,
+    theirs: W::Saved,
+    cell: Arc<OnceLock<pe_seams::DiffAt>>,
+) where
+    W::Saved: 'static,
+{
+    let (world, config) = (r.world.clone(), r.config.clone());
+    aside(r, "own-diff", move || {
+        let leaves = with_rows(&world, config, mine)
+            .and_then(|mine| differing_trees(&*world.tree(&mine), &*world.tree(&theirs)));
+        let _ = cell.set(leaves.map_or(pe_seams::DiffAt::Gone, pe_seams::DiffAt::Leaves));
+    });
+}
+
+/// The leaves my state and a take's image differ in at frame `at` ([`ReplicaImpl::note_history_diff`]).
+struct HistoryDiff {
+    at: Frame,
+    answer: Arc<OnceLock<pe_seams::DiffAt>>,
+    /// Whether an answer of `Gone` has been counted ([`RerunCounts::diff_unknown`]).
+    counted: bool,
+}
+
+/// Where an imported world is put once it is made and checked, or why it was refused.
+type ImportCell<S> = std::sync::Mutex<Option<Result<ImportMade<S>, ImportError>>>;
+
+/// An imported world, its root checked: the world model's state and the physics world to go on with.
+struct ImportMade<S> {
+    world: S,
+    handed: Handed,
+}
+
+/// (Isolation Invariance, step 18) An import being put together beside the driver's thread ([`ReplicaImpl::import_beside`]).
+struct ImportRun<S> {
+    cut: Cut,
+    root: Hash,
+    cell: Arc<ImportCell<S>>,
+    /// Advances since the driver last asked for it: one that gave it up says nothing, and the world made goes after
+    /// [`IMPORT_UNASKED`].
+    unasked: u32,
+}
+
+/// See [`ImportRun::unasked`]: a few seconds.
+const IMPORT_UNASKED: u32 = 600;
+
+/// Puts the world `import` holds at `g` into `cell`, if its root is `root`.
+fn start_import<W: WorldModel + Clone + 'static>(
+    r: &ReplicaImpl<W>,
+    g: Frame,
+    root: Hash,
+    import: CutImport,
+    cell: Arc<ImportCell<W::Saved>>,
+) where
+    W::Saved: 'static,
+{
+    let (world, config, rate, logs) = (r.world.clone(), r.config.clone(), r.rate, r.logs_on());
+    aside(r, "import", move || {
+        let base = world.empty();
+        let made = signed_copy(world, config, rate, g, root, &import, &base, None).and_then(|mut copy| {
+            copy.handed_logs = logs;
+            let handed = copy.hand_over(root).ok_or(ImportError::PhysicsCheck)?;
+            Ok(ImportMade { world: copy.world.save(), handed })
+        });
+        *cell.lock().unwrap_or_else(|e| e.into_inner()) = Some(made);
+    });
+}
+
+/// `import` patched onto `base`, with a physics world for the imported world's settings, from its image or from `physics`,
+/// which hash to what the import names: a replica at `g` whose root there is `root`. `RootMismatch` and `BadProof` are the
+/// image's fault, every other error is local.
+#[allow(clippy::too_many_arguments)]
+fn signed_copy<W: WorldModel>(
+    mut world: W,
+    config: ReplicaConfig,
+    rate: SimRate,
+    g: Frame,
+    root: Hash,
+    import: &CutImport,
+    base: &W::Saved,
+    physics: Option<(&Keyframe, &pe_physics::RegistrySnapshot)>,
+) -> Result<ReplicaImpl<W>, ImportError> {
+    let patched = world.import(base, import)?;
+    world.restore(&patched);
+    let settings = world.settings();
+    if settings.rate != rate {
+        return Err(ImportError::RateMismatch { world: settings.rate, mine: rate });
+    }
+    let settings = physics_config(config.physics, &settings, rate).map_err(|_| ImportError::PhysicsCheck)?;
+    let physics = match (physics, &import.physics) {
+        (Some((key, registry)), _) => PhysicsWorld::from_keyframe_with(settings, key, registry).ok(),
+        (None, Some(image)) => restored(settings, &image.bytes, image.global),
+        (None, None) => PhysicsWorld::new(settings).ok(),
+    };
+    let mut r = ReplicaImpl::over(world, config, physics.ok_or(ImportError::PhysicsCheck)?);
+    r.frame = g;
+    // A failed physics read takes no root: nothing to check, as when the physics can't be built.
+    match r.take_root_at(g).ok_or(ImportError::PhysicsCheck)? {
+        got if got == root => Ok(r),
+        got => Err(ImportError::RootMismatch { got }),
+    }
+}
 
 /// (M2 A4) The seed of a history fetch's job: on the job's thread, the image's state is built and its root checked
 /// (@engine-architect: nothing of it on the driver's thread), then the copy steps from there as any job's.
@@ -1192,6 +1460,7 @@ fn start_history<W: WorldModel + Clone + 'static>(
     g: Frame,
     root: Hash,
     import: CutImport,
+    onto: Option<Onto<W::Saved>>,
     cell: Arc<HistoryCell<W::Saved>>,
 ) -> Option<crate::rerun::Seed>
 where
@@ -1199,9 +1468,10 @@ where
 {
     let runner = r.copy_runner()?;
     let (world, config, rate, from) = (r.world.clone(), r.config.clone(), r.rate, r.notes_from);
+    let registry = r.physics.registry_snapshot();
     let every = u64::from(rate.hz()).max(1);
     Some(Box::new(move |cancel| {
-        let copy = history_copy(world, config, rate, g, root, &import, &cell, runner, cancel)?;
+        let copy = history_copy(world, config, rate, g, root, &import, onto, &registry, &cell, runner, cancel)?;
         // Its records below where this replica's views began are never noted: dropped as made, on this thread.
         let copy = crate::offloop::OffLoop::of_replica(copy).with_records_from(from);
         let job = crate::rerun::RerunJob::new(copy, every, RERUN_STATES);
@@ -1209,10 +1479,11 @@ where
     }))
 }
 
-/// (M2 A4) The history copy at the signed frame `g`: `import` patched onto an empty world, a physics world from its
-/// image for the imported world's settings, its root at `g` checked against `root` as `import_signed` checks it. On a
-/// match the cell gets the state and the snapshot and `checked`; on a mismatch `mismatch` and the root got. `None`
-/// on either refusal or a local failure (another rate, a physics image that won't build).
+/// (M2 A4) The history copy at the signed frame `g`: `import` patched onto an empty world, or onto the state of mine it
+/// was compared with (`onto`, whose kept hashes are checked against its rows first), a physics world from its image or
+/// from that state's for the imported world's settings, its root at `g` checked against `root` as `import_signed` checks
+/// it. On a match the cell gets the state and the snapshot and `checked`; on a mismatch `mismatch` and the root got.
+/// `None` on either refusal or a local failure (another rate, a physics image that won't build).
 #[allow(clippy::too_many_arguments)]
 fn history_copy<W: WorldModel>(
     world: W,
@@ -1221,42 +1492,39 @@ fn history_copy<W: WorldModel>(
     g: Frame,
     root: Hash,
     import: &CutImport,
+    onto: Option<Onto<W::Saved>>,
+    registry: &pe_physics::RegistrySnapshot,
     cell: &HistoryCell<W::Saved>,
     runner: Option<Box<dyn ScriptRunner>>,
     cancel: Option<Arc<AtomicBool>>,
 ) -> Option<ReplicaImpl<W>> {
-    let mut world = world;
     let mismatch = |got: Hash| {
         *cell.got.lock().unwrap_or_else(|e| e.into_inner()) = Some(got);
         cell.mismatch.store(true, Ordering::SeqCst);
     };
-    // A record that doesn't check against the signed root is the image's fault, as a root that differs is.
-    let patched = match world.import(&world.empty(), import) {
-        Ok(patched) => patched,
-        Err(ImportError::BadProof(_) | ImportError::RootMismatch { .. }) => {
+    let (base, physics) = match onto {
+        // The hashes kept with its rows decided what was left out of the import, and the root below takes them as they are.
+        // Those kept with its physics need no such check: that root hashes the physics world built from it, every body anew.
+        Some(own) if world.tree(&own.world).verify().is_err() => {
             mismatch(Hash::ZERO);
             return None;
         }
-        Err(_) => return None,
+        Some(own) => (own.world, own.physics),
+        None => (world.empty(), None),
     };
-    world.restore(&patched);
-    let settings = world.settings();
-    if settings.rate != rate {
-        return None;
-    }
-    let physics = physics_config(config.physics, &settings, rate).ok()?;
-    let physics = match &import.physics {
-        Some(image) => restored(physics, &image.bytes, image.global)?,
-        None => PhysicsWorld::new(physics).ok()?,
+    let physics = physics.as_deref().map(|key| (key, registry));
+    let mut r = match signed_copy(world, config, rate, g, root, import, &base, physics) {
+        Ok(r) => r,
+        // A record that doesn't check against the signed root is the image's fault, as a root that differs is.
+        Err(e) => {
+            match e {
+                ImportError::RootMismatch { got } => mismatch(got),
+                ImportError::BadProof(_) => mismatch(Hash::ZERO),
+                _ => {}
+            }
+            return None;
+        }
     };
-    let mut r = ReplicaImpl::over(world, config, physics);
-    r.frame = g;
-    // A failed physics read takes no root: nothing to check, as when the physics can't be built.
-    let got = r.take_root_at(g)?;
-    if got != root {
-        mismatch(got);
-        return None;
-    }
     let transfer = r.physics.save_transfer().ok()?;
     let global = Hash(r.physics.physics_hash().ok()?);
     let saved = r.world.save();
@@ -2035,10 +2303,18 @@ pub struct ReplicaImpl<W: WorldModel> {
     /// (M2 A4) How this replica starts a history fetch's job, set with `rerun_start`; and that job while it runs.
     history_seed: Option<HistorySeed<W>>,
     history: Option<HistoryRun<W::Saved>>,
+    /// (Isolation Invariance, step 18) How this replica reads trees beside its thread, set with `rerun_start`; the state
+    /// a pull compares with ([`Replica::pull_base`]); and whether the last history built on one was refused, so that the
+    /// next is fetched whole.
+    aside: Option<Aside<W>>,
+    own_base: Option<OwnBase<W::Saved>>,
+    own_root: Option<OwnRoot<W::Saved>>,
+    import_run: Option<ImportRun<W::Saved>>,
+    own_base_refused: bool,
     /// (S2 v1.35, the bundle-only diff) The last history job's base frame g, and what its swap found of my own state
     /// at g against its image there ([`ReplicaImpl::note_history_diff`]): the leaves they differ in, sets that differ,
     /// or unknown (`Gone`). Kept until the next history job starts, for [`Replica::differing_at`].
-    history_diff: Option<(Frame, pe_seams::DiffAt)>,
+    history_diff: Option<HistoryDiff>,
     /// (The bundle-only diff) The frame g of a take's image, pinned from its pull's start
     /// ([`Replica::keep_diff_base`]) or its history job's, and my own live line's state there, for the swap's diff:
     /// the ring's keyframe at g when pinned, and again each time my live line steps through g before the swap (a
@@ -2622,6 +2898,11 @@ impl<W: WorldModel> ReplicaImpl<W> {
             missing_from: BTreeMap::new(),
             rerun_start: None,
             history_seed: None,
+            aside: None,
+            own_base: None,
+            own_root: None,
+            import_run: None,
+            own_base_refused: false,
             history: None,
             history_diff: None,
             diff_pin: None,
@@ -3025,6 +3306,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// The recheck under way ended: its swap `changed` my state or didn't, or it `failed` (no swap).
     fn end_recheck(&mut self, changed: bool, failed: bool) {
         self.recheck_only = false;
+        let root = self.own_root.take();
+        self.let_go(root.map(Old::Root));
         if let Some(r) = self.recheck.as_mut().filter(|r| !r.status.done) {
             r.status.done = true;
             r.status.changed = changed;
@@ -3036,6 +3319,14 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// Each advance (P3): fold towards a pending change and start its job once the base is found, feed the running
     /// job a bounded batch of frames, and step it a bounded number (on this thread until the job has its own).
     fn rerun_tick(&mut self, present: Frame, source: &dyn EntrySource) {
+        if let Some(run) = self.import_run.as_mut() {
+            run.unasked += 1;
+            if run.unasked > IMPORT_UNASKED {
+                let run = self.import_run.take();
+                self.let_go(run.map(Old::Import));
+            }
+        }
+        self.count_unknown_diff();
         if self.rerun_start.is_none() || self.horizon.is_none() {
             return;
         }
@@ -3217,15 +3508,18 @@ impl<W: WorldModel> ReplicaImpl<W> {
         // again, under a threaded job's outbox lock: its thread can publish a swap above the live line after the check
         // here.
         let waits = job.frame() > self.frame;
+        let (parked, frame) = (job.parked_swap(), self.frame);
+        // It waits parked too until a lone recheck's comparison has my own root there.
+        let asks = !waits && parked.is_some_and(|t| self.recheck_waits(t));
         if waits {
-            if job.parked_swap().is_some() {
+            if parked.is_some() {
                 let since = *self.swap_wait.get_or_insert_with(|| {
                     self.reruns.parked_waits += 1;
                     present
                 });
                 self.reruns.parked_wait_max = self.reruns.parked_wait_max.max(present.0.saturating_sub(since.0));
             }
-        } else if let Some(swap) = job.take_swap_at_or_below(self.frame) {
+        } else if !asks && let Some(swap) = self.rerun.as_mut().and_then(|job| job.take_swap_at_or_below(frame)) {
             if let Some(since) = self.swap_wait.take() {
                 self.reruns.parked_wait_max = self.reruns.parked_wait_max.max(present.0.saturating_sub(since.0));
             }
@@ -3577,18 +3871,26 @@ impl<W: WorldModel> ReplicaImpl<W> {
     }
 
     /// (M2 A4) The history fetch's job ended without its swap: counted as the image's root (the donor's: true) or
-    /// otherwise. `None` when no history job ran.
+    /// otherwise. `None` when no history job ran. However one patched onto a state of mine failed, that state may be why (a
+    /// damaged one can't be put together, say), so the next compares with none ([`Replica::pull_base`]).
     fn end_history(&mut self) -> Option<bool> {
         let h = self.history.take()?;
+        self.own_base_refused |= h.onto_own;
         self.release_diff_pin(h.base);
         self.put_back_superseded(h.superseded, h.lost);
         let mismatch = h.cell.mismatch.load(Ordering::SeqCst);
         if mismatch {
-            self.reruns.history_mismatches += 1;
+            self.history_refused(h.onto_own);
         } else {
             self.reruns.history_failed += 1;
         }
         Some(mismatch)
+    }
+
+    /// A history's base wasn't the signed state.
+    fn history_refused(&mut self, onto_own: bool) {
+        self.reruns.history_mismatches += 1;
+        self.reruns.history_onto_own_refused += u64::from(onto_own);
     }
 
     /// The running job dropped without a result, its change (and its follow-up's) kept as lost, and the protocol fault
@@ -3720,13 +4022,13 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// against the image's state there (the job's checked base). Different entry sets answer `SetsDiffer`; equal ones
     /// are compared leaf by leaf by their hashes ([`differing_trees`]). Never a held root, never a re-step; a state a
     /// late pose's preview wrote, one whose rows a re-step left unwritten (E3), a replaced line's, or none known at g,
-    /// leaves it unknown. Once per job, on the tick at its swap: a descent of the two trees where their hashes differ,
-    /// so its cost follows the differing objects. Only the take's own job reaches it: the history job is the replica's
+    /// leaves it unknown. Once per job, at its swap: two trees built and descended where their hashes differ, beside the
+    /// driver's thread, since a tree goes over the whole world. Only the take's own job reaches it: the history job is the replica's
     /// one re-run job while it runs, and `install` takes `history` at any swap (@fable-reviewer's question). A pin at
     /// another frame (a newer take's pull) is left alone (@design-reviewer's low).
     fn note_history_diff(&mut self) {
         let Some(h) = &self.history else { return };
-        if self.history_diff.as_ref().is_some_and(|(g, _)| *g == h.base) {
+        if self.history_diff.as_ref().is_some_and(|d| d.at == h.base) {
             return;
         }
         let g = h.base;
@@ -3738,47 +4040,53 @@ impl<W: WorldModel> ReplicaImpl<W> {
             _ => None,
         };
         let clock = std::time::Instant::now();
-        let answer = match (mine, base) {
-            (Some((_, MySet::Holed)), Some(_)) => pe_seams::DiffAt::SetsDiffer,
-            (Some((_, MySet::Heads(heads))), Some(_)) if heads != image_heads => pe_seams::DiffAt::SetsDiffer,
-            (Some((mine, MySet::Heads(_))), Some(theirs)) => {
-                match differing_trees(&*self.world.tree(&mine), &*self.world.tree(&theirs)) {
-                    Some(leaves) => pe_seams::DiffAt::Leaves(leaves),
-                    None => pe_seams::DiffAt::Gone,
-                }
+        let answer = Arc::new(OnceLock::new());
+        let known = match (mine, base, self.aside) {
+            (Some((_, MySet::Holed)), Some(_), _) => Some(pe_seams::DiffAt::SetsDiffer),
+            (Some((_, MySet::Heads(heads))), Some(_), _) if heads != image_heads => Some(pe_seams::DiffAt::SetsDiffer),
+            (Some((mine, MySet::Heads(_))), Some(theirs), Some(aside)) => {
+                (aside.compare)(self, mine, theirs, answer.clone());
+                None
             }
-            _ => pe_seams::DiffAt::Gone,
+            _ => Some(pe_seams::DiffAt::Gone),
         };
+        if let Some(known) = known {
+            let _ = answer.set(known);
+        }
         let ns = costs::since(clock);
         self.reruns.diff_compare_ns_max = self.reruns.diff_compare_ns_max.max(ns);
-        self.reruns.diff_unknown += u64::from(answer == pe_seams::DiffAt::Gone);
-        self.history_diff = Some((g, answer));
+        self.history_diff = Some(HistoryDiff { at: g, answer, counted: false });
+        self.count_unknown_diff();
     }
 
-    /// (The bundle-only diff) Pin my line's state at `g` for a take's diff (`diff_pin`): the ring's keyframe there, if
-    /// it keeps one my line stepped; else unknown until my line steps g (when it trails it).
+    /// Lets the state pinned at `g` go.
     fn release_diff_pin(&mut self, g: Frame) {
         if self.diff_pin.as_ref().is_some_and(|(p, _)| *p == g) {
             self.diff_pin = None;
         }
     }
 
+    /// (The bundle-only diff) Pin my line's state at `g` for a take's diff (`diff_pin`): the ring's keyframe there, if
+    /// it keeps one my line stepped; else unknown until my line steps g (when it trails it).
     fn pin_diff_base(&mut self, g: Frame) {
         let clock = std::time::Instant::now();
-        let key = self.ring.get(g).filter(|k| !k.set && !self.replaced_at(g));
-        let mine = key.map(|k| (k.stale.is_none().then(|| k.world.clone()), self.my_set(&k.vector)));
-        // With `skip_unsigned_roots` nearly every key's rows are an older cut's: this one's are written here, once a take.
-        let mine = match mine {
-            Some((Some(world), set)) => Some((world, set)),
-            Some((None, set)) if self.config.skip_unsigned_roots => self.key_state(g).map(|(_, world)| (world, set)),
-            _ => None,
-        };
+        let mine = self.own_state(g);
         // Known too while my line trails g: it saves g as it steps it (`advance`).
         let known = mine.is_some() || self.frame < g;
         self.diff_pin = Some((g, mine));
         self.reruns.diff_pins += 1;
         self.reruns.diff_pins_known += u64::from(known);
         self.reruns.diff_pin_ns_max = self.reruns.diff_pin_ns_max.max(costs::since(clock));
+    }
+
+    /// My line's keyframe at `g` and the set it stepped, or `None` where there is none or it is a preview's or a replaced
+    /// line's. Only shared here: rows it lacks are written where it is read ([`with_rows`]), since that goes over the
+    /// whole world.
+    fn own_state(&self, g: Frame) -> Option<Pinned<W::Saved>> {
+        let key = self.ring.get(g).filter(|k| !k.set && !self.replaced_at(g))?;
+        let rows = key.stale.map(|_| Arc::new(self.physics.registry_snapshot()));
+        let own = OwnState { at: g, world: key.world.clone(), physics: Some(key.image.clone()), rows };
+        Some((own, self.my_set(&key.vector)))
     }
 
     /// The entry set a state with vector `v` stepped, as absolute heads in chain order ([`MySet`]).
@@ -3851,7 +4159,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let taken = self.taken.as_ref().filter(|k| k.frame == self.frame && k.root == root).map(|k| k.global);
         let global = taken.map_or_else(|| self.physics.physics_hash().ok().map(Hash), Some)?;
         let transfer = Bytes::from(self.physics.save_transfer().ok()?.to_bytes());
-        let tree = self.world.own_tree(self.world.save());
         // On before the save, so that its key holds their state: switched on later they go over the world.
         let (couplings, moves) = self.handed_logs;
         if couplings && !self.physics.couplings_on() {
@@ -3862,6 +4169,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         }
         let prev = self.last_kept.take();
         let (key, _) = self.physics.save_keyframe(prev.as_deref(), self.config.keyframe_min_resting).ok()?;
+        let tree = with_physics(self.world.own_tree(self.world.save()), self.domain, Some(&key));
         let empty = PhysicsWorld::new(PhysicsConfig { workers: 1, ..*self.physics.config() }).ok()?;
         let physics = std::mem::replace(&mut self.physics, empty);
         self.stands_by = None;
@@ -4179,12 +4487,14 @@ impl<W: WorldModel> ReplicaImpl<W> {
         }
         match handed {
             Some((image, transfer, global, tree)) => {
+                let by_group = Some(image.clone());
                 let key = Key { world: self.world.save(), vector: self.vector.clone(), image, stale: None, set: false };
                 self.ring.insert(t, key);
                 self.forget_after(t);
                 self.live.insert(t, root);
                 let (world, vector) = (self.world.save(), swap.vector.clone());
-                let held = Held { frame: t, world, vector, transfer, global, epoch: self.epoch, tree: tree.into() };
+                let (epoch, tree) = (self.epoch, tree.into());
+                let held = Held { frame: t, world, vector, transfer, global, epoch, tree, by_group };
                 self.held.insert(root, held);
             }
             None => {
@@ -4217,6 +4527,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             self.held.retain(|r, s| s.frame >= t || served.contains(r));
             self.live.retain(|f, _| *f >= t);
             self.reruns.history_swaps += 1;
+            self.own_base_refused = false;
         }
         // P6: the copy's saved states below T become bases for a follow-up (its vectors decide where they serve). A
         // state an earlier copy saved at the same frame gives way (newest wins, as for `rerun_passed`).
@@ -4410,7 +4721,10 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// An import or a rung-1 replay replaces the history a job was re-running (fable's point 5).
     fn cancel_rerun(&mut self) {
         self.abandon_recheck();
+        // A history job that ends here didn't fail.
+        let refused = self.own_base_refused;
         self.end_history();
+        self.own_base_refused = refused;
         self.drop_rerun();
         self.swap_wait = None;
         self.followup_start = false;
@@ -5264,6 +5578,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
     {
         self.rerun_start = Some(start_rerun::<W>);
         self.history_seed = Some(start_history::<W>);
+        self.aside = Some(Aside::NEW);
         self
     }
 
@@ -5276,6 +5591,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
     {
         self.rerun_start = Some(start_rerun::<W>);
         self.history_seed = Some(start_history::<W>);
+        self.aside = Some(Aside::NEW);
         self.rerun_thread = Some(on_start);
         self
     }
@@ -5759,43 +6075,94 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.key_root(frame)
     }
 
-    /// The live line's root at cut frame `frame`: the one it took, or, where [`ReplicaConfig::skip_unsigned_roots`] left
-    /// it out, the root of the keyframe saved there, unless a preview wrote that one. For a recheck, which compares its
-    /// copy's root at T with the live line's.
-    fn live_root_or_key(&mut self, frame: Frame) -> Option<Hash> {
-        if let Some(&root) = self.live.get(&frame) {
-            return Some(root);
+    /// Whether my line's root at cut frame `t`, for a lone recheck to compare, is only in its keyframe there: with
+    /// [`ReplicaConfig::skip_unsigned_roots`] no step takes one, and a preview's key isn't the line's.
+    fn root_in_key(&self, t: Frame) -> bool {
+        !self.live.contains_key(&t)
+            && self.config.skip_unsigned_roots
+            && t <= self.frame
+            && self.is_cut_frame(t)
+            && self.ring.get(t).is_some_and(|k| !k.set)
+    }
+
+    /// Frees states nobody wants any more beside this thread, where jobs have threads.
+    fn let_go(&self, old: Option<Old<W::Saved>>) {
+        if let Some((aside, old)) = self.aside.zip(old) {
+            (aside.free)(self, old);
         }
-        let skipped = self.config.skip_unsigned_roots
-            && frame <= self.frame
-            && self.is_cut_frame(frame)
-            && self.ring.get(frame).is_some_and(|k| !k.set);
-        skipped.then(|| self.key_root(frame)).flatten()
     }
 
-    /// The root of the ring's keyframe at `frame`, taken from it and re-stepping nothing; the live state goes back.
+    /// Counts the last take's compare as unknown once that is its answer, which may come from its thread.
+    fn count_unknown_diff(&mut self) {
+        let Some(d) = self.history_diff.as_mut().filter(|d| !d.counted) else { return };
+        let unknown = match in_cell(&d.answer) {
+            Err(true) => return,
+            Ok(answer) => *answer == pe_seams::DiffAt::Gone,
+            Err(false) => true,
+        };
+        d.counted = true;
+        self.reruns.diff_unknown += u64::from(unknown);
+    }
+
+    /// My line's state at `t` whose root is taken for a lone recheck ([`OwnRoot`]), unless a re-step has replaced it.
+    fn own_root_at(&self, t: Frame) -> Option<&OwnRoot<W::Saved>> {
+        let same = |o: &&OwnRoot<_>| o.at == t && self.ring.get(t).is_none_or(|k| Arc::ptr_eq(&k.image, &o.key));
+        self.own_root.as_ref().filter(same)
+    }
+
+    /// Whether a lone recheck's swap at `t` has to wait for my line's root there: taking it goes over the whole world, so
+    /// it's taken beside this thread, from the keyframe (Isolation Invariance, step 18).
+    fn recheck_waits(&mut self, t: Frame) -> bool {
+        let alone = self.recheck_only && self.recheck.as_ref().is_some_and(|r| r.armed && !r.status.done);
+        let Some(aside) = self.aside.filter(|_| alone && !self.live.contains_key(&t)) else { return false };
+        if self.own_root_at(t).is_none() {
+            let key = self.ring.get(t).filter(|_| self.root_in_key(t)).map(|k| k.image.clone());
+            let (Some(key), Some((own, _))) = (key, self.own_state(t)) else { return false };
+            // One at a time: a rollback over `t` saves another keyframe there, while the old one's root is still taken.
+            if self.own_root.as_ref().is_some_and(|o| in_cell(&o.made).is_err_and(|making| making)) {
+                return true;
+            }
+            let made = Arc::new(OnceLock::new());
+            (aside.tree)(self, own, made.clone());
+            let old = self.own_root.replace(OwnRoot { at: t, key, made });
+            self.let_go(old.map(Old::Root));
+        }
+        self.own_root_at(t).is_some_and(|o| matches!(in_cell(&o.made), Err(true)))
+    }
+
+    /// The live line's root at cut frame `frame`: the one it took, or its keyframe's ([`Self::root_in_key`]). For a
+    /// recheck, which compares its copy's root at T with the live line's.
+    fn live_root_or_key(&mut self, frame: Frame) -> Option<Hash> {
+        let aside = self.own_root_at(frame).and_then(|o| o.made.get()).map(|m| m.tree.root());
+        match self.live.get(&frame).copied().or(aside) {
+            Some(root) => Some(root),
+            // Not made there: no thread, or a swap that parked at another frame since.
+            None if self.root_in_key(frame) => self.key_root(frame),
+            None => None,
+        }
+    }
+
+    /// The root of the ring's keyframe at `frame`, taken from it and re-stepping nothing; the live state goes back. Where
+    /// the saved state alone doesn't give it ([`Self::saved_root`]), it goes over the whole world on this thread, twice
+    /// (`RerunCounts::key_roots`).
     fn key_root(&mut self, frame: Frame) -> Option<Hash> {
-        self.key_state(frame).map(|(root, _)| root)
-    }
-
-    /// [`Self::key_root`], with the world saved as that root was taken: its rows are the keyframe's own physics'.
-    fn key_state(&mut self, frame: Frame) -> Option<(Hash, W::Saved)> {
         // (M2 F6 E) Between a standing swap's late entry and its T the ring's keys are the replaced line's: no root of
         // the live line can be had from them.
         if self.replaced_at(frame) {
             return None;
         }
         let key = self.ring.get(frame)?.clone();
-        if let Some((root, _, world)) = self.saved_root(frame, &key.world, &key.image) {
-            return Some((root, world));
+        if let Some((root, ..)) = self.saved_root(frame, &key.world, &key.image) {
+            return Some(root);
         }
+        self.reruns.key_roots += 1;
         let live = (self.world.save(), self.physics.save_image().ok()?, self.frame, self.taken.take(), self.stale_rows);
         // A scratch region: the coupling log stays out of it and goes back as it was (L4's (a)).
         let log = self.physics.suspend_couplings();
         self.world.restore(&key.world);
         let restored = self.physics.restore_keyframe(&key.image).is_ok();
         self.frame = frame;
-        let root = if restored { self.take_root().map(|root| (root, self.world.save())) } else { None };
+        let root = if restored { self.take_root() } else { None };
         // Below a standing swap's T the ring's keys are the replaced line's, kept for the cuts that lack the late
         // entries, while the root log there is the copy's (spliced at the swap): the root still serves such a cut, but
         // its record would put the old line's leaves and digests into the new line's log, where a later job's
@@ -6464,9 +6831,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         import.cut.at.frame = c;
         import.target_root = root;
         let cut = import.cut.clone();
-        if self.imported.is_some_and(|i| i.0 == cut.at && i.1 == root)
-            && same_heads(&self.import_chain_heads, &cut.heads)
-        {
+        if self.holds_import(&cut, root) {
             return Ok(root);
         }
         let patched = self.world.import(&self.world.empty(), &import)?;
@@ -6513,6 +6878,93 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 Some(got) => ImportError::RootMismatch { got },
             });
         };
+        let image = whole_key(image, &self.physics);
+        let transfer = Bytes::from(transfer.to_bytes());
+        let held = Held::new(c, self.world.save(), Vector::based_on(root), transfer, Hash(global), self.epoch + 1);
+        self.start_from_import(&cut, root, image, held, source);
+        Ok(root)
+    }
+
+    /// Whether the live history is already this import's: its cut, root and heads.
+    fn holds_import(&self, cut: &Cut, root: Hash) -> bool {
+        self.imported.is_some_and(|i| i.0 == cut.at && i.1 == root) && same_heads(&self.import_chain_heads, &cut.heads)
+    }
+
+    /// (Isolation Invariance, step 18) [`Self::import_signed`] with the world put together and checked beside this thread,
+    /// where jobs have threads: `Pending` until it is ready, then only taken over, as a swap's is. A joining player's
+    /// machine asks for it, and one that jumps ahead while it plays.
+    fn import_beside(
+        &mut self,
+        c: Frame,
+        root: Hash,
+        mut import: CutImport,
+        source: &dyn EntrySource,
+    ) -> Result<Hash, ImportError> {
+        let Some(aside) = self.aside.filter(|_| self.rerun_thread.is_some()) else {
+            return self.import_signed(c, root, import, source);
+        };
+        import.cut.at.frame = c;
+        import.target_root = root;
+        if self.holds_import(&import.cut, root) {
+            return Ok(root);
+        }
+        let same =
+            |r: &ImportRun<_>| r.cut.at.frame == c && r.root == root && same_heads(&r.cut.heads, &import.cut.heads);
+        if self.import_run.as_ref().is_some_and(same) {
+            return self.import_ready(c, root, source);
+        }
+        let (cut, cell) = (import.cut.clone(), Arc::new(ImportCell::default()));
+        (aside.import)(self, c, root, import, cell.clone());
+        let old = self.import_run.replace(ImportRun { cut, root, cell, unasked: 0 });
+        self.let_go(old.map(Old::Import));
+        Err(ImportError::Pending)
+    }
+
+    /// ([`Replica::import_again`]) The import [`Self::import_beside`] has under way, taken over once it is ready.
+    fn import_ready(&mut self, c: Frame, root: Hash, source: &dyn EntrySource) -> Result<Hash, ImportError> {
+        let Some(run) = self.import_run.as_mut().filter(|r| r.cut.at.frame == c && r.root == root) else {
+            return Err(ImportError::NotKept);
+        };
+        run.unasked = 0;
+        let making = still_making(&run.cell);
+        let made = run.cell.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if made.is_none() && making {
+            return Err(ImportError::Pending);
+        }
+        let ImportRun { cut, .. } = self.import_run.take().expect("the one just read");
+        // Neither an answer nor a thread: it couldn't start, or it panicked.
+        let ImportMade { world, handed } = made.unwrap_or(Err(ImportError::PhysicsCheck))?;
+        if !self.handed_checks(&handed, c, root) {
+            return Err(ImportError::PhysicsCheck);
+        }
+        let Handed { mut physics, key, transfer, global, passes, tree } = handed;
+        self.passes.go_on_from(passes);
+        physics.take_place_of(&mut self.physics);
+        let old = std::mem::replace(&mut self.physics, physics);
+        aside_drop(self, old);
+        self.world.restore(&world);
+        self.origin = self.world.settings().origin;
+        self.stale_rows = None;
+        self.last_global = Some(global);
+        self.taken = Some(Taken { frame: c, root, global });
+        let (vector, epoch) = (Vector::based_on(root), self.epoch + 1);
+        let (tree, by_group) = (tree.into(), Some(key.clone()));
+        let held = Held { frame: c, world, vector, transfer, global, epoch, tree, by_group };
+        self.start_from_import(&cut, root, key, held, source);
+        Ok(root)
+    }
+
+    /// The live world and physics are the import's at `cut`, whose root is `root`: a new history starts there. `held` is
+    /// that state for who asks for it, in the epoch that starts here.
+    fn start_from_import(
+        &mut self,
+        cut: &Cut,
+        root: Hash,
+        image: Arc<Keyframe>,
+        held: Held<W::Saved>,
+        source: &dyn EntrySource,
+    ) {
+        let c = cut.at.frame;
         // The live history starts again at `c`. What my replaced history held from `c` up is gone, its outcomes
         // included: entries there that I never applied report none.
         self.frame = c;
@@ -6527,8 +6979,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
         {
             o.imported(c, active);
         }
-        self.ring = Ring::new();
-        let image = whole_key(image, &self.physics);
         let key = Key {
             world: self.world.save(),
             vector: self.vector.clone(),
@@ -6536,16 +6986,19 @@ impl<W: WorldModel> ReplicaImpl<W> {
             stale: None,
             set: false,
         };
-        self.first = Some((c, key.clone()));
+        let (ring, first) = (std::mem::take(&mut self.ring), self.first.replace((c, key.clone())));
+        let (derived, states) = (std::mem::take(&mut self.derived), std::mem::take(&mut self.rerun_states));
+        self.let_go(Some(Old::Line(ring, first, derived, states)));
         self.notes_from = c;
         // (Outcomes floor) The history below `c` isn't this member's to tell, and above it the import's line tells
         // afresh: the floor starts there.
         self.outcomes_floor = c;
         self.cancel_rerun();
+        // My own states are the import's from here on, not those a history couldn't be patched onto.
+        self.own_base_refused = false;
         (self.fold, self.fold_marks) = (None, BTreeMap::new());
         (self.set_cursor, self.set_marks, self.set_stuck) = (None, BTreeMap::new(), false);
         self.reported_tail = None;
-        self.derived.clear();
         self.derived_bytes = 0;
         self.ring.insert(c, key);
         self.ring.pin([c]);
@@ -6577,8 +7030,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
             self.phys_log_from = c;
         }
         self.lineage += 1;
-        let transfer = Bytes::from(transfer.to_bytes());
-        let held = Held::new(c, self.world.save(), self.vector.clone(), transfer, Hash(global), self.epoch);
         self.held.insert(root, held);
         // Below `c`, the imported history replaced mine: what the views carried there is retracted (Low 3).
         let kept = self.played.split_off(&c);
@@ -6629,7 +7080,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.module_gone.clear();
         self.late_module_from = None;
         self.publish();
-        Ok(root)
     }
 
     /// (M2 A4; S2's [`Replica::rerun_from_signed`]) A history fetch's image at the signed frame `g`, signed root `root`,
@@ -6643,9 +7093,37 @@ impl<W: WorldModel> ReplicaImpl<W> {
         &mut self,
         g: Frame,
         root: Hash,
+        import: CutImport,
+        source: &dyn EntrySource,
+    ) -> Result<Hash, ImportError> {
+        self.start_history_run(g, root, import, None, source)
+    }
+
+    /// (Isolation Invariance, step 18; S2's [`Replica::rerun_onto_own`]) [`Self::rerun_from_signed`], its `import` holding only what
+    /// differs from [`Replica::pull_base`]'s state, which it is patched onto.
+    pub fn rerun_onto_own(
+        &mut self,
+        g: Frame,
+        root: Hash,
         mut import: CutImport,
         source: &dyn EntrySource,
     ) -> Result<Hash, ImportError> {
+        let Some(own) = self.own_base_onto(g, &mut import) else {
+            self.own_base_refused = true;
+            return Err(ImportError::NotKept);
+        };
+        self.start_history_run(g, root, import, Some(own), source)
+    }
+
+    fn start_history_run(
+        &mut self,
+        g: Frame,
+        root: Hash,
+        mut import: CutImport,
+        onto: Option<Onto<W::Saved>>,
+        source: &dyn EntrySource,
+    ) -> Result<Hash, ImportError> {
+        let onto_own = onto.is_some();
         let Some(start) = self.history_seed else { return Err(ImportError::NotKept) };
         // The member's old base: the driver re-bases agreement to `g` only once the job is checked.
         let gap_top = source.kept_from().max(g);
@@ -6674,7 +7152,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.rerun_lost = None;
         let cell = Arc::new(HistoryCell::default());
         let stack = self.runner.as_deref().and_then(|r| r.stack_size());
-        let job = start(self, g, root, import, cell.clone()).and_then(|seed| match self.rerun_thread {
+        let job = start(self, g, root, import, onto, cell.clone()).and_then(|seed| match self.rerun_thread {
             Some(on_start) => crate::rerun::ThreadedJob::spawn(seed, g, on_start, stack).ok().map(|j| {
                 self.reruns.history_threaded += 1;
                 Box::new(j.with_reaper(self.reaper.clone())) as Box<dyn Job>
@@ -6686,9 +7164,10 @@ impl<W: WorldModel> ReplicaImpl<W> {
             None => j,
         });
         let Some(mut job) = job else {
+            self.own_base_refused |= onto_own;
             self.put_back_superseded(superseded, lost);
             if cell.mismatch.load(Ordering::SeqCst) {
-                self.reruns.history_mismatches += 1;
+                self.history_refused(onto_own);
                 let got = cell.got.lock().unwrap_or_else(|e| e.into_inner()).unwrap_or(Hash::ZERO);
                 return Err(ImportError::RootMismatch { got });
             }
@@ -6718,8 +7197,19 @@ impl<W: WorldModel> ReplicaImpl<W> {
         if self.diff_pin.as_ref().is_none_or(|(at, _)| *at != g) {
             self.pin_diff_base(g);
         }
-        self.history =
-            Some(HistoryRun { base: g, superseded, lost, at, root, heads, cell, open: false, gap_top, waiting: None });
+        self.history = Some(HistoryRun {
+            base: g,
+            superseded,
+            lost,
+            at,
+            root,
+            heads,
+            onto_own,
+            cell,
+            open: false,
+            gap_top,
+            waiting: None,
+        });
         Ok(root)
     }
 
@@ -6823,6 +7313,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             global: out.global,
             epoch: self.epoch,
             tree: out.tree.into(),
+            by_group: out.by_group,
         };
         if self.held_here(&out.root).is_none() {
             self.held.insert(out.root, held);
@@ -7277,7 +7768,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
 
     /// A held state's parts, shared.
     fn made_state(&self, h: &Held<W::Saved>) -> MadeState {
-        let tree = h.tree.get_or_init(|| self.world.own_tree(h.world.clone())).clone();
+        let tree = self.held_tree(h);
         let physics = PhysicsImage { domain: self.domain, frame: h.frame, global: h.global, bytes: h.transfer.clone() };
         MadeState { tree, physics }
     }
@@ -8797,20 +9288,17 @@ impl<W: WorldModel> ReplicaImpl<W> {
         // 2.5 s behind, the 16 live roots and the ring's thinned keyframes newer), so the frame would go unsigned. One
         // root each signature interval during a re-step.
         // A signature frame's is owed in a first step and a re-step alike where a thread takes it from the kept state
-        // ([`sig_thread`]), but not at a history job's base, whose comparison needs the rows a root writes.
-        let pinned = |at: Frame| at >= next && at.0 < next.0.saturating_add(self.config.cut_every);
-        let at_base = self.diff_pin.as_ref().is_some_and(|(at, _)| pinned(*at));
+        // ([`sig_thread`]).
         let sig = next.0.is_multiple_of(self.sig_interval());
-        let off_step = live && sig && self.is_cut_frame(next) && self.sig_roots_on() && !at_base;
+        let off_step = live && sig && self.is_cut_frame(next) && self.sig_roots_on();
         let owed =
             off_step || (live && resimulated && self.config.skip_replay_roots && self.is_cut_frame(next) && !sig);
         // (12-21 points 12 and 14) Nor at any other cut that isn't a signature frame, with `skip_unsigned_roots`: no one
         // asks for a root there since the vote's retirement (M2 F6). Its rows go unwritten as E3's do, and its keyframe
-        // isn't owed: nothing will root it. A history job's base keeps its cut's root and rows, which the bundle-only
-        // diff compares.
+        // isn't owed: nothing will root it. The bundle-only diff writes its state's rows itself ([`with_rows`]).
         // Nor a copy at a cut its caller has no use for ([`Self::leave_out_root`]).
         let left_out = self.left_out.take() == Some(next) && !live;
-        let unsigned = (left_out || live && !owed && !sig && !at_base)
+        let unsigned = (left_out || live && !owed && !sig)
             && self.config.skip_unsigned_roots
             && !self.config.masked_jobs
             && self.is_cut_frame(next);
@@ -8909,8 +9397,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             }
             // (The bundle-only diff) My line's state at a running history job's base, as it now stands.
             if self.diff_pin.as_ref().is_some_and(|(at, _)| *at == next) {
-                let mine = (self.set_from.is_none() && self.stale_rows.is_none())
-                    .then(|| (self.world.save(), self.my_set(&self.vector)));
+                let mine = self.own_state(next);
                 if let Some((_, pinned)) = self.diff_pin.as_mut() {
                     *pinned = mine;
                 }
@@ -11621,9 +12108,7 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
     }
 
     fn tree(&self, root: &Hash) -> Option<Box<dyn Tree + '_>> {
-        self.held.get(root).map(|h| -> Box<dyn Tree + '_> {
-            Box::new(h.tree.get_or_init(|| self.world.own_tree(h.world.clone())).clone())
-        })
+        self.held.get(root).map(|h| -> Box<dyn Tree + '_> { Box::new(self.held_tree(h)) })
     }
 
     fn physics_image(&self, root: &Hash) -> Option<PhysicsImage> {
@@ -11645,10 +12130,70 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         }
     }
 
+    fn pull_base(&mut self, at: Option<Frame>) -> pe_seams::PullBase {
+        if self.own_base.as_ref().is_some_and(|b| Some(b.at) != at) {
+            let old = self.own_base.take();
+            self.let_go(old.map(Old::Base));
+        }
+        let Some(g) = at else { return pe_seams::PullBase::None };
+        if self.own_base.is_none() {
+            let Some(aside) = self.aside.filter(|_| !self.own_base_refused) else {
+                return pe_seams::PullBase::None;
+            };
+            let pinned = self.diff_pin.as_ref().filter(|(p, _)| *p == g).and_then(|(_, mine)| mine.as_ref());
+            let kept = pinned.map(|(own, _)| own.clone()).or_else(|| self.own_state(g).map(|(own, _)| own));
+            // Else my newest keyframe: more moved since, but what rests is the same. Else the live world as it is, whose
+            // physics are then fetched whole.
+            let newest =
+                || self.ring.newest_at_or_before(self.frame).find_map(|(f, _)| self.own_state(f).map(|(own, _)| own));
+            let live = || OwnState { at: self.frame, world: self.world.save(), physics: None, rows: None };
+            let own = kept.or_else(newest).unwrap_or_else(live);
+            let made = Arc::new(OnceLock::new());
+            (aside.tree)(self, own, made.clone());
+            self.own_base = Some(OwnBase { at: g, made, taken: None });
+        }
+        match self.own_base.as_ref().map(|b| in_cell(&b.made)) {
+            Some(Ok(_)) => pe_seams::PullBase::Ready,
+            Some(Err(true)) => pe_seams::PullBase::Making,
+            _ => pe_seams::PullBase::None,
+        }
+    }
+
+    fn pull_base_tree(&self) -> Option<&dyn Tree> {
+        self.own_base.as_ref()?.made.get().map(|m| &*m.tree as &dyn Tree)
+    }
+
+    fn physics_part(&self, root: &Hash, ids: &[ObjectId]) -> Option<std::sync::mpsc::Receiver<Bytes>> {
+        self.part_of_held(root, ids)
+    }
+
+    fn take_groups(&mut self, global: Hash, part: Bytes) {
+        self.put_groups_in(global, part)
+    }
+
+    fn groups_taken(&mut self) -> pe_seams::GroupsTaken {
+        self.groups_put_in()
+    }
+
+    fn rerun_onto_own(
+        &mut self,
+        frame: Frame,
+        root: Hash,
+        import: CutImport,
+        source: &mut dyn EntrySource,
+    ) -> Result<Hash, ImportError> {
+        ReplicaImpl::rerun_onto_own(self, frame, root, import, source)
+    }
+
     /// (S2 v1.35) The diff the last history job's swap took at its base ([`ReplicaImpl::note_history_diff`]).
     fn differing_at(&self, frame: Frame) -> pe_seams::DiffAt {
         match &self.history_diff {
-            Some((g, answer)) if *g == frame => answer.clone(),
+            // Being compared beside this thread, until its answer is in.
+            Some(d) if d.at == frame => match in_cell(&d.answer) {
+                Ok(answer) => answer.clone(),
+                Err(true) => pe_seams::DiffAt::NotYet,
+                Err(false) => pe_seams::DiffAt::Gone,
+            },
             _ if self.history.as_ref().is_some_and(|h| h.base == frame) => pe_seams::DiffAt::NotYet,
             _ => pe_seams::DiffAt::Gone,
         }
@@ -11691,7 +12236,11 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         import: CutImport,
         source: &mut dyn EntrySource,
     ) -> Result<Hash, ImportError> {
-        ReplicaImpl::import_signed(self, frame, root, import, source)
+        self.import_beside(frame, root, import, source)
+    }
+
+    fn import_again(&mut self, frame: Frame, root: Hash, source: &mut dyn EntrySource) -> Result<Hash, ImportError> {
+        self.import_ready(frame, root, source)
     }
 
     fn rerun_from_signed(
@@ -11806,6 +12355,7 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
             history_swaps: self.reruns.history_swaps,
             history_mismatches: self.reruns.history_mismatches,
             history_failed: self.reruns.history_failed,
+            history_onto_own_refused: self.reruns.history_onto_own_refused,
             history_superseded: self.reruns.history_superseded,
             recheck: self.recheck.as_ref().map(|r| r.status),
             root_longest_walk_ns: self.root_stats.longest_walk_ns,
@@ -12004,8 +12554,8 @@ enum MySet {
     Unknown,
 }
 
-/// A pinned state for the bundle-only diff: the world model's save and the entry set it stepped.
-type Pinned<S> = (S, MySet);
+/// A pinned state for the bundle-only diff, and the entry set it stepped.
+type Pinned<S> = (OwnState<S>, MySet);
 
 /// (S2 v1.35, the bundle-only diff) The leaves two trees of one world differ in, in key order: the config, each table,
 /// each domain's `physics_global`, and each object whose leaf hash differs or that only one side has. The objects tries

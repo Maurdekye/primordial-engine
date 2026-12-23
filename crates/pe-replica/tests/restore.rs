@@ -2497,6 +2497,85 @@ fn full_import(donor: &mut ReplicaImpl<PeWorld>, s: &mut Source, cut: &Cut) -> C
     }
 }
 
+/// (Isolation Invariance, step 18) A signed world is put together and checked beside the driver's thread, for a player who
+/// joins and for a slow one who jumps ahead while playing: the driver is told `Pending`, its line steps on meanwhile, and
+/// the call that takes the world over goes over none of it. Afterwards it is the replica that built it on this thread. Red
+/// when the driver's thread builds it: `Pending` is never answered, and that call goes over the world several times.
+#[test]
+fn an_imported_world_is_made_beside_the_driver_s_thread_and_only_taken_over_on_it() {
+    let (mut donor, mut d, _) = small_pit_signing(400, 16, 10_000, None, None, K);
+    donor.advance(Frame(100), &mut d);
+    let c = cut_at(&d, 900, 96);
+    let import = full_import(&mut donor, &mut d, &c);
+    let (e, root) = (import.cut.at.frame, import.target_root);
+    let slow = || {
+        let (live, mut s, _) = small_pit_signing(400, 16, 10_000, Some(0), None, K);
+        let mut live = live.with_threaded_reruns(None);
+        live.advance(Frame(40), &mut s);
+        (live, s)
+    };
+    let (mut here, mut s) = slow();
+    assert_eq!(ReplicaImpl::import_signed(&mut here, e, root, import.clone(), &s), Ok(root), "on this thread");
+    let (mut live, mut t) = slow();
+    let (mut present, mut waited, mut walks) = (40, 0, 0);
+    let nothing = pe_seams::Replica::import_again(&mut live, e, root, &mut t);
+    assert_eq!(nothing, Err(pe_seams::ImportError::NotKept), "none is under way");
+    let mut given = Some(import.clone());
+    let got = loop {
+        let before = pe_physics::count::whole_walks();
+        // The import is given once, and after that only asked for.
+        let got = match given.take() {
+            Some(import) => pe_seams::Replica::import_signed(&mut live, e, root, import, &mut t),
+            None => pe_seams::Replica::import_again(&mut live, e, root, &mut t),
+        };
+        walks = walks.max(pe_physics::count::whole_walks() - before);
+        if got != Err(pe_seams::ImportError::Pending) {
+            break got;
+        }
+        waited += 1;
+        assert!(waited < 20_000, "the world is never ready");
+        if present < 90 {
+            present += 2;
+            live.advance(Frame(present), &mut t);
+            assert_eq!(live.frame(), Frame(present), "its own line steps on");
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    assert_eq!(got, Ok(root));
+    assert!(waited > 0, "the driver doesn't wait for it");
+    if !cfg!(debug_assertions) {
+        assert_eq!(walks, 0, "passes over the whole world on this thread");
+    }
+    assert_eq!((live.frame(), live.floor_frame()), (here.frame(), here.floor_frame()));
+    let again = pe_seams::Replica::import_signed(&mut live, e, root, import.clone(), &mut t);
+    assert_eq!(again, Ok(root), "the same import again");
+    for f in (e.0 + 2..=200).step_by(2) {
+        live.advance(Frame(f), &mut t);
+        here.advance(Frame(f), &mut s);
+    }
+    donor.advance(Frame(200), &mut d);
+    for f in (e.0..=200).step_by(K as usize).map(Frame) {
+        assert_eq!(live.grid_root(f), donor.grid_root(f), "as the donor at {f:?}");
+        assert_eq!(live.grid_root(f), here.grid_root(f), "as the one made on this thread at {f:?}");
+    }
+    assert_eq!((live.faults(), here.faults()), (0, 0));
+    // A world that isn't the signed one is refused, and nothing changes.
+    let mut wrong = root;
+    wrong.0[0] ^= 1;
+    let (mut live, mut t) = slow();
+    let at = live.grid_root(Frame(40));
+    let refused = loop {
+        match pe_seams::Replica::import_signed(&mut live, e, wrong, import.clone(), &mut t) {
+            Err(pe_seams::ImportError::Pending) => std::thread::sleep(Duration::from_millis(1)),
+            other => break other,
+        }
+    };
+    let told = matches!(&refused, Err(pe_seams::ImportError::RootMismatch { got }) if *got == root)
+        || matches!(&refused, Err(pe_seams::ImportError::BadProof(_)));
+    assert!(told, "{refused:?}");
+    assert_eq!((live.frame(), live.grid_root(Frame(40))), (Frame(40), at), "its own line stands");
+}
+
 /// P4 C3: a swap whose installed state doesn't have the copy's root is refused. The backup goes back, so the live line
 /// is the one without the late push, unchanged; one fault is counted, and no new job starts (it would repeat it). The
 /// frames holding the push are the live line's again (@engine-architect's M1): its root there isn't the others', and
@@ -2654,9 +2733,9 @@ fn a_line_whose_signature_roots_are_taken_off_the_step_signs_what_the_step_signs
     }
 }
 
-/// (The bundle-only diff) A history job's base at a signature frame keeps its rows on a line whose signature roots are
-/// taken off the step: the live line rolls back over the base after the pin, steps through it again, and the diff is
-/// still known. Red with that frame's root left out as the others' are: the diff is unknown and the take asks for all.
+/// (The bundle-only diff) A history job's base at a signature frame is known on a line whose signature roots are taken
+/// off the step: the live line rolls back over the base after the pin, steps through it again without its rows, and the
+/// compare writes them. Red when it compares the state as it was saved, with an older cut's rows: balls are named.
 #[test]
 fn a_take_s_diff_is_known_at_a_signature_frame_whose_root_is_taken_off_the_step() {
     let (diff, counts) = with_unsigned_skipped(|| {
@@ -2728,9 +2807,10 @@ fn a_line_rooting_only_signature_frames_settles_holds_and_forks_as_near() {
 }
 
 /// (`ReplicaConfig::skip_unsigned_roots`) A recheck alone still sees that my line is wrong when only its root at T can
-/// tell. The pushed pit signs at 160 and 320; my line stepped one chain's pushes from 168 on, which the source then
+/// tell, and takes that root beside the game's thread. The pushed pit signs at 160 and 320; my line stepped one chain's pushes from 168 on, which the source then
 /// drops, so the copy agrees with it at 160, the one signed frame passed, and differs from 168 up. My line took no root
 /// at T, so the recheck takes it from my keyframe there. Red when it compares only the root taken: `Twin`, no change.
+/// Red too when the swap doesn't wait for it: a root is taken on this thread.
 #[test]
 fn a_recheck_compares_the_root_at_its_swap_though_the_line_took_none_there() {
     let dropped = |s: &mut Source| {
@@ -2758,12 +2838,13 @@ fn a_recheck_compares_the_root_at_its_swap_though_the_line_took_none_there() {
     assert!(r.done && r.changed && !r.failed, "my state from 168 up was wrong: {r:?}, {:?}", live.reruns());
     let t = live.rerun_floor().expect("its swap");
     assert!(t > Frame(160) && t < Frame(320), "T passes no other signature frame: {t:?}");
+    assert_eq!(live.reruns().key_roots, 0, "no root of the whole world on this thread");
 }
 
 /// (`ReplicaConfig::skip_unsigned_roots`) A take's diff still names what differs, though the line rooted no cut near the
-/// image's frame, so its keyframe there holds an older cut's rows: the pin writes that keyframe's own. An image equal to
-/// my state differs in nothing, and one holding a push I lacked says the sets differ. Red without the pin's rows: the
-/// diff is unknown.
+/// image's frame, so its keyframe there holds an older cut's rows: the compare writes that keyframe's own, beside the
+/// game's thread. An image equal to my state differs in nothing, and one holding a push I lacked says the sets differ.
+/// Red without those rows: balls are named.
 #[test]
 fn a_take_s_diff_is_known_though_the_line_roots_only_signature_frames() {
     let (same, counts) = with_unsigned_skipped(|| history_take_diff_signing(false, false, 100 * K));
@@ -2814,6 +2895,7 @@ fn history_take_diff_signing(late: bool, restep: bool, sig: u64) -> (pe_seams::D
         live.advance(Frame(present), &mut s);
     }
     assert_eq!(live.reruns().history_swaps, 1, "{:?}", live.reruns());
+    assert_eq!(live.reruns().key_roots, 0, "no root of the whole world on this thread");
     (pe_seams::Replica::differing_at(&live, g), live.reruns())
 }
 

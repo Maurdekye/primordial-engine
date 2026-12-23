@@ -192,6 +192,14 @@ impl<W: WorldModel + Clone> OffLoop<W> {
         &self.r
     }
 
+    /// Its physics by group, between frames ([`ReplicaImpl::save_by_group`]).
+    pub(crate) fn save_by_group(&mut self, prev: Option<&pe_physics::Keyframe>) -> Option<Arc<pe_physics::Keyframe>> {
+        if self.open.is_some() {
+            return None;
+        }
+        self.r.save_by_group(prev)
+    }
+
     /// The copy's state between frames: its world save and physics keyframe (the re-run's own kept states, P3).
     pub(crate) fn save_state(&mut self) -> Option<(W::Saved, Arc<pe_physics::Keyframe>)> {
         if self.open.is_some() {

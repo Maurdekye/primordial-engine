@@ -822,8 +822,7 @@ pub enum ImportError {
     PhysicsCheck,
     /// Everything checked, but the patched root is not the target: the import was incomplete.
     RootMismatch { got: Hash },
-    /// The re-simulation to the present did not fit in this call's budget and is under way: call again with the same
-    /// import on a later tick.
+    /// The import is being put together: ask on a later tick, by [`Replica::import_again`].
     Pending,
     /// The blob at this index of `blobs` is not one the import needs (an imported row's inline-class blob, or a source
     /// archive an imported scripts table names), or is out of order (S2 v1.8; world-model.md 3.4).
@@ -977,7 +976,8 @@ pub trait Replica: Send {
     /// just before its job swaps in, the replica compares the pinned state with the job's checked base (the image's
     /// state): different entry sets answer [`DiffAt::SetsDiffer`], equal ones are compared leaf by leaf by their
     /// hashes. No hold, no re-step, no serve guard: nothing is served from it and nothing depends on it but the bundle.
-    /// [`DiffAt::NotYet`] while that job runs and hasn't swapped; [`DiffAt::Leaves`] or [`DiffAt::SetsDiffer`] after
+    /// [`DiffAt::NotYet`] while that job runs and hasn't swapped, and until the two are compared, which may be beside
+    /// the driver's thread; [`DiffAt::Leaves`] or [`DiffAt::SetsDiffer`] after
     /// the swap, until the next history job starts; [`DiffAt::Gone`] when no such job is known, when no state of mine
     /// was pinned at `frame` as my line stepped it (its key there a preview's, lacking rows a re-step left unwritten,
     /// or a replaced line's; my line past the ring's keys there at the pull's start; another job's swap over it), or
@@ -994,6 +994,61 @@ pub trait Replica: Send {
     /// pin is released anyway at its job's end and replaced by the next. The default keeps none.
     fn keep_diff_base(&mut self, at: Option<Frame>) {
         let _ = at;
+    }
+
+    /// (Isolation Invariance, step 18) A state of mine for a history fetch's pull to compare the donor's image at `at` with,
+    /// so that only the leaves that differ are fetched: my pinned state there ([`Replica::keep_diff_base`]) if it is
+    /// known, else my live state now, which only makes more leaves differ. The first call for `at` starts building its
+    /// tree, off the driver's thread where jobs have threads; [`PullBase::Making`] until it is built, and the same state
+    /// stays from then until `None` lets it go. [`PullBase::None`]: every leaf is fetched. So it is after a history built
+    /// on a state of mine was refused, until another history is in. The default compares with none.
+    fn pull_base(&mut self, at: Option<Frame>) -> PullBase {
+        let _ = at;
+        PullBase::None
+    }
+
+    /// The tree of [`Replica::pull_base`]'s state, once it is ready. It may hold hashes kept from earlier, which nothing
+    /// has checked against the rows: [`Replica::rerun_onto_own`]'s job does.
+    fn pull_base_tree(&self) -> Option<&dyn Tree> {
+        None
+    }
+
+    /// (Isolation Invariance, step 18; a donor) The physics of the state at `root` that hold the bodies `ids`: each whole
+    /// group one of them is in, each of them that is static, which of them don't exist there, and what the world steps by.
+    /// `None` when the state isn't held or its physics can't be had by group. Made off the driver's thread where jobs have
+    /// threads, and received when done; the sender goes without one where it can't be made.
+    fn physics_part(&self, root: &Hash, ids: &[ObjectId]) -> Option<std::sync::mpsc::Receiver<Bytes>> {
+        let _ = (root, ids);
+        None
+    }
+
+    /// Puts a donor's [`Replica::physics_part`] into the physics of [`Replica::pull_base`]'s state, in place of what that
+    /// has of the same bodies, and checks that the whole hashes to `global`, the signed root's `physics_global`. Off the
+    /// driver's thread where jobs have threads: [`Replica::groups_taken`] tells. A later part replaces an earlier one.
+    fn take_groups(&mut self, global: Hash, part: Bytes) {
+        let _ = (global, part);
+    }
+
+    /// What came of the last [`Replica::take_groups`].
+    fn groups_taken(&mut self) -> GroupsTaken {
+        GroupsTaken::None
+    }
+
+    /// [`Replica::rerun_from_signed`] with an `import` of only the leaves that differ from [`Replica::pull_base`]'s state,
+    /// patched onto that state. Without a physics image in it, the physics are that state's own, with the part last taken
+    /// into them ([`Replica::take_groups`]). The job first checks the hashes kept in it against its rows, since they decided what
+    /// wasn't fetched, and then the whole's root as ever. A refusal counts in `history_mismatches` and in
+    /// [`RerunStatus::history_onto_own_refused`]: it may be my own state's fault, so the same donor may be asked again,
+    /// for everything. The default refuses.
+    fn rerun_onto_own(
+        &mut self,
+        frame: Frame,
+        root: Hash,
+        import: CutImport,
+        source: &mut dyn EntrySource,
+    ) -> Result<Hash, ImportError> {
+        let _ = (frame, root, import, source);
+        Err(ImportError::NotKept)
     }
 
     /// The roots this member is serving to a resync or a join, as a donor (S2 v1.9; F3, a slow member's resync from
@@ -1067,7 +1122,8 @@ pub trait Replica: Send {
     /// applied, then re-simulated on to the present (`import.cut`'s heads are the set's at `frame`), keyed by the frame
     /// and checked against `root`, whatever `import` names. `ImportError::RootMismatch` is the donor's fault (the
     /// image isn't the signed one); every other error is local. It replaced the import at a cut (gone in F6's cut
-    /// retirement, 2026-12-17). The default refuses.
+    /// retirement, 2026-12-17). [`ImportError::Pending`] while the state is put together beside the driver's thread: ask
+    /// again on the next tick, by [`Replica::import_again`] (Isolation Invariance, step 18). The default refuses.
     fn import_signed(
         &mut self,
         frame: Frame,
@@ -1076,6 +1132,14 @@ pub trait Replica: Send {
         source: &mut dyn EntrySource,
     ) -> Result<Hash, ImportError> {
         let _ = (frame, root, import, source);
+        Err(ImportError::NotKept)
+    }
+
+    /// The answer to a [`Replica::import_signed`] that was [`ImportError::Pending`], asked for on each later tick. The
+    /// replica has that import, so nothing of it is copied again. [`ImportError::NotKept`] where it has none at `frame` with
+    /// `root` under way, as the default.
+    fn import_again(&mut self, frame: Frame, root: Hash, source: &mut dyn EntrySource) -> Result<Hash, ImportError> {
+        let _ = (frame, root, source);
         Err(ImportError::NotKept)
     }
 
@@ -1752,6 +1816,9 @@ pub struct RerunStatus {
     pub history_swaps: u64,
     pub history_mismatches: u64,
     pub history_failed: u64,
+    /// (Isolation Invariance, step 18) Of `history_mismatches`, those of a job patched onto a state of mine
+    /// ([`Replica::rerun_onto_own`]).
+    pub history_onto_own_refused: u64,
     /// (M2 A4) Running jobs a history job dropped at its start (a re-run job, or an earlier history job), each counted
     /// in `jobs_started` and never done: their changes go to the history job, or back pending if it ends without its
     /// swap (@api-eng: so started = done + missed + the rest adds up).
@@ -1770,6 +1837,33 @@ pub struct ChainRead {
     pub author: MemberKey,
     pub after: u64,
     pub holes: Vec<(u64, u64)>,
+}
+
+/// What [`Replica::pull_base`] has to compare a donor's image with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PullBase {
+    /// Nothing: every leaf is fetched.
+    None,
+    /// A state of mine whose tree is being built: asked again on the next tick.
+    Making,
+    /// Its tree is ready ([`Replica::pull_base_tree`]).
+    Ready,
+}
+
+/// What came of a part of a donor's physics put into [`Replica::pull_base`]'s state ([`Replica::groups_taken`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GroupsTaken {
+    /// No part was given ([`Replica::take_groups`]), or its state is gone.
+    None,
+    /// It is being put together: asked again on the next tick.
+    Making,
+    /// Groups of mine it replaces hold these bodies too, and it has nothing on them: they are to be asked for with the
+    /// rest.
+    More(Vec<ObjectId>),
+    /// The physics put together hash to the signed root's.
+    Ready,
+    /// They don't, or the part is no good. The whole image is fetched.
+    Refused,
 }
 
 /// (M2 A4) A history fetch's re-run job ([`RerunStatus::history`]): the signed frame it is based at, whether its

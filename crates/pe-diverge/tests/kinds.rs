@@ -612,7 +612,11 @@ fn each_kind_damaged_from_the_start_is_cured_by_rung_2_taking_the_others_world()
         let c = v.d.counters().clone();
         assert_eq!((c.episodes, c.takes, c.self_checks), (1, 1, 0), "{kind:?}: the odd one out, no prompt: {c:?}");
         assert_eq!(c.cured_by_rung[..2], [0, 1], "{kind:?}: {c:?}");
-        assert!(v.fetched().contains(&leaf), "{kind:?}: the image carries the damaged leaf: {:?}", v.fetched());
+        // An image carries only what differs from my own world at its frame. The fixture's cooldown ends at frame 30, and
+        // a push counts for a second: both are over before the image's frame, and the damaged leaf is the same in both.
+        if !matches!(kind, Kind::Cooldown | Kind::PushWindow) {
+            assert!(v.fetched().contains(&leaf), "{kind:?}: the image carries the damaged leaf: {:?}", v.fetched());
+        }
         let b = v.bundles().pop().unwrap_or_else(|| panic!("{kind:?}: a rung-2 cure writes a bundle"));
         assert_eq!(b.rung, 2, "{kind:?}");
         assert!(net.converged() && net.in_step(), "{kind:?}: not converged after rung 2");

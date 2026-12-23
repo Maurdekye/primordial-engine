@@ -125,6 +125,21 @@ pub enum Msg {
         root: Hash,
         image: PhysicsImage,
     },
+    /// (Isolation Invariance, step 18) The physics of these bodies' groups at this root ([`Replica::physics_part`]), for a
+    /// member that has the rest itself. None named: only what the world steps by.
+    ///
+    /// [`Replica::physics_part`]: pe_seams::Replica::physics_part
+    GroupsRequest {
+        at: Key,
+        root: Hash,
+        ids: Vec<ObjectId>,
+    },
+    /// At most [`MAX_IMAGE`] bytes, opaque here: the replica that asked checks the whole it makes with them.
+    GroupsReply {
+        at: Key,
+        root: Hash,
+        part: Bytes,
+    },
     /// The sender does not hold this root (released, or never held).
     NotHeld {
         at: Key,
@@ -231,6 +246,8 @@ impl Msg {
             | Msg::PieceReply { at, root, .. }
             | Msg::PhysicsRequest { at, root }
             | Msg::PhysicsReply { at, root, .. }
+            | Msg::GroupsRequest { at, root, .. }
+            | Msg::GroupsReply { at, root, .. }
             | Msg::NotHeld { at, root }
             | Msg::Busy { at, root, .. }
             | Msg::ImageAsk { at, root, .. }
@@ -260,6 +277,8 @@ impl Msg {
             Msg::ImageAt { .. } => 16,
             Msg::ImageRefused { .. } => 17,
             Msg::Merging { .. } => 18,
+            Msg::GroupsRequest { .. } => 19,
+            Msg::GroupsReply { .. } => 20,
         });
         put_at(&mut w, &at);
         w.extend_from_slice(&root.0);
@@ -343,6 +362,18 @@ impl Msg {
                 w.extend_from_slice(&image.frame.0.to_le_bytes());
                 w.extend_from_slice(&image.global.0);
                 put_bytes(&mut w, &image.bytes);
+            }
+            Msg::GroupsRequest { ids, .. } => {
+                put_count(&mut w, ids.len())?;
+                for id in ids {
+                    w.extend_from_slice(&id.to_u128().to_le_bytes());
+                }
+            }
+            Msg::GroupsReply { part, .. } => {
+                if part.len() > MAX_IMAGE {
+                    return Err(EncodeError::TooLong);
+                }
+                put_bytes(&mut w, part);
             }
             Msg::Busy { retry_after_us, .. } => w.extend_from_slice(&retry_after_us.to_le_bytes()),
             Msg::ImageAt { sig, heads, .. } => {
@@ -482,6 +513,15 @@ impl Msg {
                 let bytes = r.bytes(MAX_IMAGE)?;
                 Msg::PhysicsReply { at, root, image: PhysicsImage { domain, frame, global, bytes } }
             }
+            19 => {
+                let n = r.count(16)?;
+                let mut ids = Vec::with_capacity(n);
+                for _ in 0..n {
+                    ids.push(ObjectId::from_u128(r.u128()?));
+                }
+                Msg::GroupsRequest { at, root, ids }
+            }
+            20 => Msg::GroupsReply { at, root, part: r.bytes(MAX_IMAGE)? },
             6 => Msg::NotHeld { at, root },
             7 => Msg::Busy { at, root, retry_after_us: r.u64()? },
             15 => {
@@ -1107,6 +1147,13 @@ mod tests {
                     bytes: Bytes::from_static(b"img"),
                 },
             },
+            Msg::GroupsRequest { at: at(), root: Hash([16; 32]), ids: Vec::new() },
+            Msg::GroupsRequest {
+                at: at(),
+                root: Hash([16; 32]),
+                ids: vec![ObjectId::from_u128(5), ObjectId::from_u128(u128::MAX)],
+            },
+            Msg::GroupsReply { at: at(), root: Hash([17; 32]), part: Bytes::from_static(b"groups") },
             Msg::NotHeld { at: at(), root: Hash([8; 32]) },
             Msg::Busy { at: at(), root: Hash([9; 32]), retry_after_us: 12_345 },
             // One key of one byte: the decoder's size check must allow it (found by the pacing test).

@@ -212,20 +212,39 @@ The episode then waits `t_settle` for my pairs to
 compare in step at a newer frame: a rung-2 cure, with a bundle naming the sources. A take that fails at every member,
 or doesn't bring the pairs in step, leaves the episode standing (`TakeFailed`).
 
-**The pull** is always a whole image at a signed frame now: every leaf and the physics image, imported from empty,
-checked against the signed root, as a join's (4.5c). The rest of this section is the pull's machinery, written when
-rung 2 descended toward a final cut `C`. Read `C` as the signed frame and its root, and "voters" as the members asked.
-The descent that fetches only what differs was measured and not built (the tree-walk diff item, 2026-12-17: at 500
-balls a take is 1.57 MB of physics, always whole, and 0.69 MB of records; a base of mine at exactly g existed in 1 of 3
-takes). What it would have given the bundle, the leaves that differed, comes from a local compare instead: the
-bundle-only diff (6) [C].
+**The pull** ends in a state at a signed frame with exactly the signed root. A joiner's is whole: every leaf and the
+physics image, imported from empty (4.5c). A take's, and any history fetch's, brings only the leaves that differ from a
+state of mine, so its cost follows what differs and not the world (Isolation Invariance, step 18):
+- **The state compared with** (`Replica::pull_base`) is mine at the image's frame if it is kept, else my newest keyframe. It needn't
+  be the same moment, since the signed root decides about the whole; an older or newer one only makes more leaves differ.
+  In 2026-12-17's measurement a state at exactly that frame existed in 1 of 3 takes, which was the reason not to build it.
+- **Its tree is built beside the driver's thread,** and the first request waits for it.
+- **The replica patches the leaves onto that state** (`Replica::rerun_onto_own`), on the job's thread. There it first hashes my
+  rows again: a wrong kept hash would have hidden a difference, and the root would take it as it is.
+- **The physics come by group.** Below a domain lies the tree of its physics (pe-physics.md): what the world steps by, each
+  static body, and each group of moving bodies that touch or are joined. The descent goes down it as down the objects, and
+  ends in bodies whose groups differ. One request names them (`GroupsRequest`), and the answer holds those groups whole
+  (`Replica::physics_part`). My replica puts them in place of its own (`Replica::take_groups`), beside the driver's thread.
+  - *Bodies a group of mine loses:* where a group of mine that is replaced also held a body the answer says nothing about,
+    that body is asked for too, at most `GROUP_ROUNDS` times.
+  - *Checked twice:* the physics put together must hash to the signed `physics_global` before any world takes them. That
+    takes the hashes kept with my groups as they are, so the job then hashes the world built from them, every body anew.
+  - *What the hash leaves out:* the order in which a group's contacts are listed, that of a mesh contact's kept triangles,
+    and the name that marks a mesh's back. A donor could choose those. The name passes only on a mesh made right after
+    another mesh.
+  - *The whole image instead,* as a joiner's: from a donor that has its physics only whole, where most bodies move, where
+    the names pass one request, where the hash is wrong, or where the part's bodies would copy more bytes of meshes than
+    16 MiB and than 16 times its size (`groups_to_whole`). A mesh counts there once for each body that has it.
+- **If that fails, or the root isn't the signed one,** the fault may be mine: the same donor is asked again, for everything.
+The rest of this section is the pull's machinery, written when rung 2 descended toward a final cut `C`. Read `C` as the
+signed frame and its root, and "voters" as the members asked. The leaves that differed reach the bundle by a compare of
+its own (6) [C].
 
 1. **Choose a source:** one of the voters of `C`, the members that hold its root. Prefer the lowest measured
    delay; on a timeout of `T_peer`, the next one. A source is trusted for nothing: every byte is checked against
    `C`'s root, so a lying or faulty source costs time, never correctness.
-2. **Descend the tree.** First rehash my own tree at `C` (S2 `Tree::verify`). If it fails, my cached hashes are
-   untrusted: damage behind a stale cache would look equal, be missed and come back later, so every leaf is fetched
-   rather than diffed. Then ask the source for the tree nodes under `C`'s root (S2 `Tree::node`, served by the
+2. **Descend the tree.** My own tree's kept hashes are taken as they are, and the job rehashes it before it patches
+   anything (above). Ask the source for the tree nodes under `C`'s root (S2 `Tree::node`, served by the
    source's pe-diverge over the repair lane), and compare them with my tree at my root at `C`. Every node the source
    sends must hash (`Node::hash`, S2 v1) to what its already-checked parent named, starting from `C`'s root, and an
    objects-trie node must lie under the prefix asked for: a lying source is caught at its first false node, and the
@@ -343,7 +362,7 @@ bundle-only diff (6) [C].
    retirement, 2026-12-17). Its root must now equal `C`'s. If it does not,
    the patch is incomplete: descend again, fetching every leaf this time, at most `N_descend` times, then fail the
    rung. The replica re-simulates to the present within its budget and answers `Pending` meanwhile; pe-diverge asks
-   again with the same import on each tick (no peer is timed out while it waits). Then `finalize(C)` again moves
+   again on each tick, by `Replica::import_again` (no peer is timed out while it waits). Then `finalize(C)` again moves
    `Cv` (`finalize` went in F6's cut retirement).
 5. **Replay forward** from `C.frame` to the current frame, with every entry held since: final ones and
    predictions, my own included. This is the same replay as after a late entry.
@@ -781,8 +800,9 @@ but nothing brought it back while it stayed slow: the M1 laptop's recording was 
   one, so this is the backstop. It keeps refusing only while this member's entry lane is later than its ask's, or
   while the donor defers its entries over budget (`jump_images_refused` shows it) [@fable-reviewer].
 - **The import.** As a join's (`accept_offer`, then `import_signed`), with no agreement re-base, since it is a member
-  already. The live line starts at the image's frame. The import cancels a re-run job with its pending change and
-  follow-up. A hold job or stored hold answer from before it answers `Stale`, and pe-diverge's ladder work (a recheck,
+  already. The image is put together beside the game's thread, and the live line steps on until it is ready
+  (`ImportError::Pending`, asked for each tick by `Replica::import_again`, which copies nothing of it). The live line
+  then starts at the image's frame. The import cancels a re-run job with its pending change and follow-up. A hold job or stored hold answer from before it answers `Stale`, and pe-diverge's ladder work (a recheck,
   a take) ends (`drop_ladder_work`). The view skips forward once, with the notice "Caught up: skipped N s to where the
   others are." N is measured from the live frame just before the import.
 - **A quit drops a jump in flight** (`Sim::leave`, with pe-diverge's `cancel_image_fetch`): no image goes in after
@@ -854,10 +874,10 @@ sources). A rung-1 cure writes none. Format version 8; the name is `fault-<line4
   objects tries only where they differ (`Replica::differing_at`, S2 v1.35), and the leaves are **named**: the config,
   each table, each domain's `physics_global` and each object that differs or that only one side has. No hold, no
   re-step and no serve guard: nothing is served from it. It is **unknown** when no state of mine was kept at g as my
-  line stepped it (its key there lacked its rows or was a preview's, my line was already past the ring's dense keys
+  line stepped it (its key there was a preview's, my line was already past the ring's dense keys
   at the pull's start, or another job's swap replaced g), or the job ended without its swap. pe-app counts unknown
-  and sets-differ bundles in its per-member report (`bundles_differing_unknown`, `bundles_sets_differ`). The pin and
-  the compare run on the tick, once per take (at 500 balls at most 16 µs and 0.67 ms; replica.md's history fetch).
+  and sets-differ bundles in its per-member report (`bundles_differing_unknown`, `bundles_sets_differ`). The pin is
+  taken on the tick, once per take (at 500 balls at most 16 µs), and the compare runs on a thread of its own.
   In pe-app's nine rung-2 takes (its fault rows) the pull started 4 to 10 frames past g; eight were named, and the slow-link
   one is unknown, its key at g lacking rows a re-step left unwritten [V, release, 2026-12-17; pe-replica's `the_tree_compare_names_exactly_the_leaves_that_differ`,
   `a_take_whose_image_holds_an_entry_my_state_lacked_says_the_sets_differ` and

@@ -799,6 +799,8 @@ pub struct RerunCounts {
     pub history_threaded: u64,
     pub history_swaps: u64,
     pub history_mismatches: u64,
+    /// Of those, the ones patched onto a state of mine ([`pe_seams::Replica::rerun_onto_own`]).
+    pub history_onto_own_refused: u64,
     pub history_failed: u64,
     /// Running jobs a history job dropped at its start (a re-run job or an earlier history job), never done.
     pub history_superseded: u64,
@@ -868,6 +870,8 @@ pub struct RerunCounts {
     pub diff_unknown: u64,
     pub diff_pin_ns_max: u64,
     pub diff_compare_ns_max: u64,
+    /// Roots taken from a kept state on the driver's own thread, which go over the whole world.
+    pub key_roots: u64,
     /// With masked jobs on, how each job's masked chase went, by reason (L4's default-on piece 1).
     pub mask: MaskCounts,
 }

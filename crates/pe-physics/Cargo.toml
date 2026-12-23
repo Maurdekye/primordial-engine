@@ -20,6 +20,8 @@ pe-sim = { path = "../pe-sim" }
 stage-profile = ["box3d-rust/stage-profile"]
 # `PhysicsWorld::raw_mut`: the Box3D world, mutable, for test scenes and tools only.
 raw = []
+# Test-only damage to a saved state (`GroupedImage::with_digests_of`). Never in a shipped build.
+test-util = []
 
 [dev-dependencies]
 pe-physics = { path = ".", features = ["raw"] }

@@ -1553,6 +1553,7 @@ struct HistoryCheck {
     swaps: Option<u64>,
     failed: u64,
     mismatches: u64,
+    onto_own_refused: u64,
     /// (A4) The image's frame, heads and nonces once pe-diverge based the job on it: agreement re-bases there when the
     /// job reports the image's root checked (`HistoryJob::checked`), reading the table from the checked image.
     pending: Option<PendingBase>,
@@ -3247,11 +3248,17 @@ impl Sim {
             let (donor, at, author, take, take_for) = (c.donor, c.at, c.author, c.take.clone(), c.take_for);
             let wanted = c.wanted;
             let mut skip = c.skip.clone();
-            skip.push(donor);
-            crate::out!(
-                "history: {}'s image wasn't the one it signed; asking another player",
-                crate::leave::player(donor)
-            );
+            // (Isolation Invariance, step 18) One put together with a state of this machine's own may be this machine's
+            // fault: the same player is asked again, and then sends everything.
+            if status.history_onto_own_refused > c.onto_own_refused {
+                crate::out!("history: the parts fetched didn't fit this machine's own world; fetching all of it");
+            } else {
+                skip.push(donor);
+                crate::out!(
+                    "history: {}'s image wasn't the one it signed; asking another player",
+                    crate::leave::player(donor)
+                );
+            }
             self.history_check = None;
             match take {
                 Some((from, at_least)) => {
@@ -3564,6 +3571,7 @@ impl Sim {
             swaps: Some(s.history_swaps),
             failed: s.history_failed,
             mismatches: s.history_mismatches,
+            onto_own_refused: s.history_onto_own_refused,
             pending: None,
             told_absent: false,
             take: Some((from, at_least)),
@@ -4003,6 +4011,7 @@ impl Sim {
             swaps: Some(s.history_swaps),
             failed: s.history_failed,
             mismatches: s.history_mismatches,
+            onto_own_refused: s.history_onto_own_refused,
             pending: None,
             told_absent: false,
             take: None,
@@ -6886,6 +6895,7 @@ pub(crate) mod tests {
             swaps: Some(0),
             failed: 0,
             mismatches: 0,
+            onto_own_refused: 0,
             pending: Some((base, Vec::new(), Vec::new())),
             told_absent: false,
             take: None,
@@ -6934,6 +6944,7 @@ pub(crate) mod tests {
                 swaps: Some(0),
                 failed: 0,
                 mismatches: 0,
+                onto_own_refused: 0,
                 pending: (!rerun_fails).then(|| (base, Vec::new(), Vec::new())),
                 told_absent: false,
                 take: None,
@@ -7240,6 +7251,7 @@ pub(crate) mod tests {
             swaps: Some(0),
             failed: 0,
             mismatches: 0,
+            onto_own_refused: 0,
             pending: None,
             told_absent: false,
             take: None,
@@ -11280,6 +11292,35 @@ pub(crate) mod tests {
             }
             self.inner.rerun_from_signed(frame, root, import, source)
         }
+        /// Not while a wrong image is planted: the row is about a donor's, fetched whole.
+        fn pull_base(&mut self, at: Option<Frame>) -> pe_seams::PullBase {
+            self.inner.pull_base(at.filter(|_| self.bad_history_roots == 0))
+        }
+        fn pull_base_tree(&self) -> Option<&dyn pe_seams::Tree> {
+            self.inner.pull_base_tree()
+        }
+        fn physics_part(
+            &self,
+            root: &pe_seams::Hash,
+            ids: &[ObjectId],
+        ) -> Option<std::sync::mpsc::Receiver<bytes::Bytes>> {
+            self.inner.physics_part(root, ids)
+        }
+        fn take_groups(&mut self, global: pe_seams::Hash, part: bytes::Bytes) {
+            self.inner.take_groups(global, part)
+        }
+        fn groups_taken(&mut self) -> pe_seams::GroupsTaken {
+            self.inner.groups_taken()
+        }
+        fn rerun_onto_own(
+            &mut self,
+            frame: Frame,
+            root: pe_seams::Hash,
+            import: pe_seams::CutImport,
+            source: &mut dyn pe_seams::EntrySource,
+        ) -> Result<pe_seams::Hash, pe_seams::ImportError> {
+            pe_seams::Replica::rerun_onto_own(&mut self.inner, frame, root, import, source)
+        }
         fn history_base_snapshot(&self) -> Option<(Frame, Arc<dyn std::any::Any + Send + Sync>)> {
             if self.checked_history.is_some() {
                 return None;
@@ -11306,7 +11347,20 @@ pub(crate) mod tests {
             import: pe_seams::CutImport,
             source: &mut dyn pe_seams::EntrySource,
         ) -> Result<pe_seams::Hash, pe_seams::ImportError> {
-            let (out, cancelled) = self.cancels(|d| d.inner.import_signed(frame, root, import, source));
+            let (out, cancelled) = self.cancels(|d| Replica::import_signed(&mut d.inner, frame, root, import, source));
+            if cancelled && let Some(seen) = &self.seen {
+                seen.lock().expect("the counts").import_cancelled += 1;
+            }
+            self.note_seen();
+            out
+        }
+        fn import_again(
+            &mut self,
+            frame: Frame,
+            root: pe_seams::Hash,
+            source: &mut dyn pe_seams::EntrySource,
+        ) -> Result<pe_seams::Hash, pe_seams::ImportError> {
+            let (out, cancelled) = self.cancels(|d| Replica::import_again(&mut d.inner, frame, root, source));
             if cancelled && let Some(seen) = &self.seen {
                 seen.lock().expect("the counts").import_cancelled += 1;
             }

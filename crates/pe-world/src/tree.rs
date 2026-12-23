@@ -744,7 +744,7 @@ fn record_in(store: &pe_sim::SimStore, id: ObjectId) -> Option<Vec<u8>> {
 }
 
 /// An object's leaf hash in `store`, from its rows alone.
-fn leaf_in(store: &pe_sim::SimStore, id: ObjectId) -> Option<Hash> {
+pub(crate) fn leaf_in(store: &pe_sim::SimStore, id: ObjectId) -> Option<Hash> {
     record_in(store, id).map(|r| Hash::of("pe.obj", &r))
 }
 

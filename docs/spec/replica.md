@@ -1348,9 +1348,9 @@ pe-replica puts the physics into it in two places, both written at each cut fram
     these are at most a cut interval older than on a line that roots every cut [V
     `a_line_rooting_only_signature_frames_settles_holds_and_forks_as_near`]. The derived states below the ring (one
     per kept slot, 10 s) come from cuts alone on such a line, so the one that takes a slot can be another.
-  - **What still takes a root elsewhere:** a cut at or below the frame
-    a take's diff has pinned; and a line with L4's masked jobs on (14.1). A recheck alone compares the root at its swap
-    from the keyframe there.
+  - **What still takes a root elsewhere:** a line with L4's masked jobs on (14.1). A recheck alone compares my root at
+    its swap from the keyframe there, taken beside the driver's thread while the swap waits, since a root goes over the
+    whole world (`ReplicaImpl::recheck_waits`; `RerunCounts::key_roots` counts any still taken on it).
     Every recheck's swap drops every state kept of the replaced line above its frame, whatever may have made it wrong:
     keyframes, derived states, earlier copies' states, live roots and held states. No entry changed, so their vectors
     still fit, and a late input would start from one and bring the wrong world back. A serve of such a state ends (its
@@ -1753,6 +1753,11 @@ note is covered now by pe-replica's `lacked_tests` (`a_joiner_linking_late_entri
     `physics_hash` is the target's `physics_global`); and the patched state's root
     against the target (`RootMismatch`, which also covers absent leaves and a missing config record). A failed check
     changes nothing.
+  - **Beside the driver's thread** (Isolation Invariance, step 18; `ReplicaImpl::import_beside`): where jobs have
+    threads, all of that happens on one, on a copy, and the call answers `Pending` until it is done. Then the driver's
+    thread takes over the finished physics world, its keyframe, transfer and tree, as at a swap, and goes over none of
+    it. My line steps on meanwhile. That is a joining player's path, and a slow member's that jumps ahead while it
+    plays (divergence.md 4.6) [V `an_imported_world_is_made_beside_the_driver_s_thread_and_only_taken_over_on_it`].
   - **The imported world's settings, never mine** (world-model.md 6.6; @coordinator-opus): the new
     physics world takes the imported gravity and origin. A world runs at one rate in M1, so a rate other than the
     replica's is refused, `RateMismatch`, a fault to report and never a rate to adopt (S2 v1.4; @coordinator-opus). Tests [V]:
@@ -2957,7 +2962,8 @@ The user's C5 (b): a member fetching history below its base never freezes. The i
 
 - **The start:** the call only starts the job, replacing any job running, pending or queued (its base is below their
   changes). The job's own thread patches the image onto an empty world, builds its physics and checks its root
-  against the signed one; nothing of it runs on the driver's thread. A wrong root (or a record failing its proof
+  against the signed one (with `rerun_onto_own`, onto the state of mine it was compared with, whose rows it first hashes
+  again; divergence.md 4.2); nothing of it runs on the driver's thread. A wrong root (or a record failing its proof
   against it) ends the job as `history_mismatches`, with nothing changed. Once the root holds, `RerunStatus::history`
   reports it `checked` and `history_base_snapshot` gives the image's world snapshot; the driver re-bases agreement
   there, and the job is fed from the next advance on. Below the member's old base (the source's kept start when the
@@ -2967,8 +2973,7 @@ The user's C5 (b): a member fetching history below its base never freezes. The i
   where the first feed came before the relink and failed).
 - **The bundle-only diff** (S2 v1.35; coordinator ruling 2026-12-17, the pin): when pe-diverge accepts a take's
   offer at g it pins my state there (`Replica::keep_diff_base(Some(g))`): a copy-on-write clone of the ring's key at
-  exactly g, as my live line stepped it (none a preview saved, none with rows a re-step left unwritten, none of a
-  replaced line), with the entry set it stepped (its absolute heads). My line is then a few frames past g, inside the
+  exactly g, as my live line stepped it (none a preview saved, none of a replaced line), with the entry set it stepped (its absolute heads). My line is then a few frames past g, inside the
   ring's dense keys, which it thins long before a slow fetch's job swaps in. While my line trails g, it saves g as it
   steps it; a re-step through g (a rollback for a late entry below it) replaces the pinned state, so the pin is the
   line as it stands; another job's swap over g makes it unknown. Just before this job's swap installs, the replica
@@ -2980,7 +2985,10 @@ The user's C5 (b): a member fetching history below its base never freezes. The i
   a record), released at the job's end, by `keep_diff_base(None)` (a pull that failed) or by the next pin: at most
   687 KB of records at 500 balls (282 KB at 200, 23 KB at 8), shared copy-on-write with the live line, so less while
   little moves [V, release fault rows, 2026-12-17; the physics image, 1.57 MB at 500 balls, isn't held]. On the tick
-  the clone took at most 16 µs and the compare at most 0.67 ms at 500 balls, once per take [V, same runs]. Counts:
+  the clone took at most 16 µs and the compare at most 0.67 ms at 500 balls, once per take [V, same runs]. Since
+  Isolation Invariance's step 18 the compare runs on a thread of its own, as it builds two whole trees, and
+  `differing_at` answers `NotYet` until it is done. A key whose rows were never written is pinned with its physics
+  image, and that thread writes them first (`with_rows`), so neither the pin nor the step at g takes a root for it. Counts:
   `RerunCounts::diff_pins`, `diff_pins_known`, `diff_unknown`, and on the tick `diff_pin_ns_max` and
   `diff_compare_ns_max`. pe-diverge puts the answer in a take's rung-2 bundle (divergence.md 6).
 - **The swap, a new history based at the signed frame g:** as any swap at T near the present, plus what an import at

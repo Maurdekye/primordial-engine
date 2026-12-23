@@ -184,6 +184,21 @@ pub fn five_kinds() -> World {
     w
 }
 
+/// Moves the first object that has a transform, and keeps the hash it had: a row that changed with nobody noting it. The
+/// world's tree reads as before, and only a new hash of the row shows it ([`World::verify_tree_cache`]). `None` if no
+/// object has a kept hash.
+pub fn move_unnoticed(w: &mut World) -> Option<ObjectId> {
+    let leaf = |s: &pe_sim::SimStore, id| crate::tree::leaf_in(s, id).expect("a live object has a record").0;
+    w.store.refresh_hashes(leaf);
+    let id = w.store.objects().find(|&id| w.store.get::<Transform>(id).is_some())?;
+    let kept = w.store.cached_hash(id)?;
+    let mut t = *w.store.get::<Transform>(id)?;
+    t.pos[0] += 0.001;
+    w.store.insert(id, t).ok()?;
+    w.store.refresh_hashes(|s, i| if i == id { kept } else { leaf(s, i) });
+    Some(id)
+}
+
 /// Damages one record of `kind` in `w` and returns the leaf that now differs from an undamaged twin; `None` if `w`
 /// has nothing of that kind. Each damage is small and keeps the record well-formed:
 /// - `Field`: the first object with a `Transform` moves 1 mm along x;

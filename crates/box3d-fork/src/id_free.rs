@@ -269,6 +269,36 @@ pub fn world_record(world: &World) -> Vec<u8> {
     world_record_with(world, 0)
 }
 
+/// What a [`world_record`] says, apart from the settings: what a grouped restore puts back.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WorldRecordState {
+    pub step: u64,
+    pub inv_h: f32,
+    pub inv_dt: f32,
+    pub end_events: i32,
+}
+
+/// Reads a [`world_record`] from another machine. `None` unless it is one whose settings are `own`'s, a record of this
+/// world.
+pub fn read_world_record(record: &[u8], own: &[u8]) -> Option<WorldRecordState> {
+    // After the settings: the step, the split, two rates, the end-event index and the compound count.
+    const STATE: usize = 8 + 16 + 4 * 4;
+    let at = own.len().checked_sub(STATE)?;
+    let compounds = |r: &[u8]| r[r.len() - 4..].to_vec();
+    if record.len() != own.len()
+        || record[..at] != own[..at]
+        || record[at + 8..at + 24] != own[at + 8..at + 24]
+        || compounds(record) != compounds(own)
+    {
+        return None;
+    }
+    let mut r = crate::recording::SnapReader::new(&record[at..]);
+    let step = r.u64();
+    let _split = (r.u64(), r.u64());
+    let state = WorldRecordState { step, inv_h: r.f32(), inv_dt: r.f32(), end_events: r.i32() };
+    (r.ok && state.inv_h.is_finite() && state.inv_dt.is_finite() && (0..2).contains(&state.end_events)).then_some(state)
+}
+
 /// The records of a saved static body ([`crate::group::save_static`]) with key `key`, as [`encode`] gives them: itself and
 /// its shapes.
 pub fn encode_static(saved: &GroupBody, key: u128) -> GroupRecords {
@@ -397,11 +427,8 @@ fn world_body_record(world: &World, keys: &Keys<'_>, key: u128, b: i32) -> Vec<u
     body_record(body, &set.body_sims[local], state, key, &(keys.body_extra)(b))
 }
 
-/// A body: `Body` with its slots and links masked, its sim, and its state when awake.
-fn body_record(body: &Body, sim: &BodySim, state: Option<&BodyState>, key: u128, extra: &[u8]) -> Vec<u8> {
-    let mut buf = record_buffer();
-    buf.append_u8(Class::Body as u8);
-    buf.append(&key.to_le_bytes());
+/// `body` as the record holds it.
+pub(crate) fn masked_body(body: &Body) -> Body {
     // Masked: where Box3D keeps it (set and slot, island and its slot, the move-event slot), its list heads, its own
     // id and generation, and its debug name. Kept: its counts, sleep values, mass, flags and type.
     //
@@ -415,7 +442,7 @@ fn body_record(body: &Body, sim: &BodySim, state: Option<&BodyState>, key: u128,
     // walk finds the same joints or contacts. A non-static body's counts stay: its contacts and joints are all in its
     // own group.
     let is_static = body.type_ == BodyType::Static;
-    let masked = Body {
+    Body {
         contact_count: if is_static { 0 } else { body.contact_count },
         joint_count: if is_static { 0 } else { body.joint_count },
         set_index: 0,
@@ -431,7 +458,15 @@ fn body_record(body: &Body, sim: &BodySim, state: Option<&BodyState>, key: u128,
         name_id: 0,
         generation: 0,
         ..body.clone()
-    };
+    }
+}
+
+/// A body: `Body` with its slots and links masked, its sim, and its state when awake.
+fn body_record(body: &Body, sim: &BodySim, state: Option<&BodyState>, key: u128, extra: &[u8]) -> Vec<u8> {
+    let mut buf = record_buffer();
+    buf.append_u8(Class::Body as u8);
+    buf.append(&key.to_le_bytes());
+    let masked = masked_body(body);
     // Which kind of set it is in: awake, static, disabled or a sleeping one (which one is a slot).
     buf.append_i32(body.set_index.min(FIRST_SLEEPING_SET));
     sb::ser_body(&mut buf, &masked);
@@ -464,11 +499,8 @@ fn world_shape_record(world: &World, s: i32, key: (u128, u32)) -> Vec<u8> {
     shape_record(shape, key, world.fat_aabbs[s as usize], leaf)
 }
 
-/// A shape: its scalars with its ids and links masked, its geometry by content, its fat box and its leaf.
-fn shape_record(shape: &crate::shape::Shape, key: (u128, u32), fat: Aabb, leaf: Leaf) -> Vec<u8> {
-    let mut buf = record_buffer();
-    buf.append_u8(Class::Shape as u8);
-    put_shape_key(&mut buf, key);
+/// `shape`'s scalars as the record holds them; its materials and its geometry are written beside them.
+pub(crate) fn masked_shape(shape: &crate::shape::Shape) -> crate::shape::Shape {
     // Every field, so a new one fails to compile here until it is written or masked. Masked: its id, body, neighbours
     // on the body (its place is in the key), sensor slot, broad-phase proxy, debug name and generation; its canonical
     // key (re-derived, never in the image); the user words (the image scrubs them).
@@ -485,7 +517,7 @@ fn shape_record(shape: &crate::shape::Shape, key: (u128, u32), fat: Aabb, leaf: 
         aabb,
         local_centroid,
         material,
-        materials,
+        materials: _,
         filter,
         canonical_key: _,
         user_data: _,
@@ -493,10 +525,10 @@ fn shape_record(shape: &crate::shape::Shape, key: (u128, u32), fat: Aabb, leaf: 
         name_id: _,
         generation: _,
         flags,
-        geometry,
+        geometry: _,
     } = shape;
     // `ser_shape_scalars` writes `id` and the links; a copy with them zeroed stands in.
-    let masked = crate::shape::Shape {
+    crate::shape::Shape {
         density: *density,
         explosion_scale: *explosion_scale,
         aabb_margin: *aabb_margin,
@@ -514,8 +546,16 @@ fn shape_record(shape: &crate::shape::Shape, key: (u128, u32), fat: Aabb, leaf: 
         name_id: 0,
         generation: 0,
         ..Default::default()
-    };
-    sc::ser_shape_scalars(&mut buf, &masked, false);
+    }
+}
+
+/// A shape: its scalars with its ids and links masked, its geometry by content, its fat box and its leaf.
+fn shape_record(shape: &crate::shape::Shape, key: (u128, u32), fat: Aabb, leaf: Leaf) -> Vec<u8> {
+    let mut buf = record_buffer();
+    buf.append_u8(Class::Shape as u8);
+    put_shape_key(&mut buf, key);
+    let crate::shape::Shape { materials, geometry, .. } = shape;
+    sc::ser_shape_scalars(&mut buf, &masked_shape(shape), false);
     buf.append_i32(shape.shape_type() as i32);
     buf.append_i32(materials.len() as i32);
     for m in materials {
@@ -529,17 +569,8 @@ fn shape_record(shape: &crate::shape::Shape, key: (u128, u32), fat: Aabb, leaf: 
     buf.data
 }
 
-/// A contact: its scalars with slots and links masked, keyed by its shapes (and which is first), its manifolds and a
-/// mesh contact's triangle caches (as a set, by triangle).
-fn contact_record(c: &crate::contact::Contact, ka: (u128, u32), kb: (u128, u32)) -> Vec<u8> {
-    let mut buf = record_buffer();
-    buf.append_u8(Class::Contact as u8);
-    let first = ka <= kb;
-    let (lo, hi) = if first { (ka, kb) } else { (kb, ka) };
-    put_shape_key(&mut buf, lo);
-    put_shape_key(&mut buf, hi);
-    buf.append_i32(c.child_index);
-    buf.append_bool(first);
+/// `c`'s scalars as the record holds them; its manifolds and a mesh's triangle caches are written beside them.
+pub(crate) fn masked_contact(c: &crate::contact::Contact) -> crate::contact::Contact {
     // Masked: its set and slot, its edges (body ids and list keys), shape ids, island and slot, id, the solver's
     // encoded body slots, and generation. Kept: colour (a contact's colour is content under the canonical rules),
     // flags, cached poses, material values, tangent velocity, the convex cache or mesh query bounds.
@@ -574,7 +605,7 @@ fn contact_record(c: &crate::contact::Contact, ka: (u128, u32), kb: (u128, u32))
     for e in &mut edges {
         (e.body_id, e.prev_key, e.next_key) = (0, 0, 0);
     }
-    let masked = crate::contact::Contact {
+    crate::contact::Contact {
         set_index: (*set_index).min(FIRST_SLEEPING_SET),
         color_index: *color_index,
         local_index: 0,
@@ -603,8 +634,21 @@ fn contact_record(c: &crate::contact::Contact, ka: (u128, u32), kb: (u128, u32))
             ),
         },
         generation: 0,
-    };
-    sc::ser_contact_scalars(&mut buf, &masked);
+    }
+}
+
+/// A contact: its scalars with slots and links masked, keyed by its shapes (and which is first), its manifolds and a
+/// mesh contact's triangle caches (as a set, by triangle).
+fn contact_record(c: &crate::contact::Contact, ka: (u128, u32), kb: (u128, u32)) -> Vec<u8> {
+    let mut buf = record_buffer();
+    buf.append_u8(Class::Contact as u8);
+    let first = ka <= kb;
+    let (lo, hi) = if first { (ka, kb) } else { (kb, ka) };
+    put_shape_key(&mut buf, lo);
+    put_shape_key(&mut buf, hi);
+    buf.append_i32(c.child_index);
+    buf.append_bool(first);
+    sc::ser_contact_scalars(&mut buf, &masked_contact(c));
     buf.append_i32(c.manifolds.len() as i32);
     for m in &c.manifolds {
         sc::ser_manifold(&mut buf, m);
@@ -653,6 +697,18 @@ fn world_joint_record(world: &World, keys: &Keys<'_>, bkey: &[u128], j: i32) -> 
     Ok(joint_record(joint, joint_sim(world, joint)?, (keys.joint)(j), bkey[a as usize], bkey[b as usize]))
 }
 
+/// `joint` as the record holds it.
+pub(crate) fn masked_joint(joint: &Joint) -> Joint {
+    let mut masked = joint.clone();
+    masked.set_index = joint.set_index.min(FIRST_SLEEPING_SET);
+    masked.local_index = 0;
+    for e in &mut masked.edges {
+        (e.body_id, e.prev_key, e.next_key) = (0, 0, 0);
+    }
+    (masked.joint_id, masked.island_id, masked.island_index, masked.generation) = (0, 0, 0, 0);
+    masked
+}
+
 /// A joint: its key, its bodies' keys, `Joint` with slots and links masked, and its sim with the solver's slots
 /// masked.
 fn joint_record(joint: &Joint, sim: &JointSim, (key, extra): (u64, Vec<u8>), a: u128, b: u128) -> Vec<u8> {
@@ -661,14 +717,7 @@ fn joint_record(joint: &Joint, sim: &JointSim, (key, extra): (u64, Vec<u8>), a: 
     buf.append_u64(key);
     buf.append(&a.to_le_bytes());
     buf.append(&b.to_le_bytes());
-    let mut masked = joint.clone();
-    masked.set_index = joint.set_index.min(FIRST_SLEEPING_SET);
-    masked.local_index = 0;
-    for e in &mut masked.edges {
-        (e.body_id, e.prev_key, e.next_key) = (0, 0, 0);
-    }
-    (masked.joint_id, masked.island_id, masked.island_index, masked.generation) = (0, 0, 0, 0);
-    sj::ser_joint(&mut buf, &masked);
+    sj::ser_joint(&mut buf, &masked_joint(joint));
     sj::ser_joint_sim(&mut buf, &masked_joint_sim(sim));
     buf.append_u32(extra.len() as u32);
     buf.append(&extra);
@@ -676,7 +725,7 @@ fn joint_record(joint: &Joint, sim: &JointSim, (key, extra): (u64, Vec<u8>), a: 
 }
 
 /// A joint sim with its ids and the awake set's solver slots (`index_a`, `index_b`, rebuilt at each prepare) masked.
-fn masked_joint_sim(s: &JointSim) -> JointSim {
+pub(crate) fn masked_joint_sim(s: &JointSim) -> JointSim {
     let mut m = JointSim { joint_id: 0, body_id_a: 0, body_id_b: 0, ..*s };
     match &mut m.union_ {
         JointUnion::Distance(j) => (j.index_a, j.index_b) = (0, 0),

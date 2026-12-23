@@ -60,8 +60,8 @@ pub use digest::{BodyDigest, digests_taken};
 pub use error::PhysicsError;
 pub use group::{BodyGroup, LiveGroup};
 pub use grouped::{
-    GROUPED_MIN_RESTING, GroupSum, GroupedCounts, GroupedImage, Groups, Keyframe, ReachDecision, ReachRestore,
-    RestingCheck, RestoreCounts, SavedGroup, Written,
+    GROUPED_MIN_RESTING, GroupSum, GroupedCounts, GroupedImage, Groups, Keyframe, PartError, ReachDecision,
+    ReachRestore, RestingCheck, RestoreCounts, SavedGroup, Written,
 };
 pub use groups_digest::{Digest, GroupDigest, PhysicsTree, SharedDigest, compose_physics_hash};
 pub use idfree::id_free_differences;

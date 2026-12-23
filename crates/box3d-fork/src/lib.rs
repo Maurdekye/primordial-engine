@@ -104,6 +104,7 @@ pub mod dynamic_tree;
 pub mod events;
 pub mod geometry;
 pub mod group;
+pub mod group_bytes;
 pub mod height_field;
 pub mod hull;
 pub mod human;

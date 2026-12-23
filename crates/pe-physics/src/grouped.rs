@@ -42,6 +42,9 @@ use crate::image::{RegistrySnapshot, WorldImage};
 use crate::saved_rows::{BodyRow, row_of_static, rows_of_group};
 use crate::world::{ANCHOR, PhysicsWorld};
 
+mod part;
+pub use part::PartError;
+
 /// The bodies written at the API since the marks were last taken ([`crate::PhysicsWorld::take_written`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Written {
