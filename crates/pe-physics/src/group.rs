@@ -77,6 +77,14 @@ impl BodyGroup {
         encode_group(&self.image, &keys)
     }
 
+    pub(crate) fn image(&self) -> &GroupImage {
+        &self.image
+    }
+
+    pub(crate) fn is_player(&self, id: ObjectId) -> bool {
+        self.players.iter().any(|(p, _)| *p == id)
+    }
+
     /// Its size in memory, in bytes ([`GroupImage::bytes`] and the object tables).
     pub fn bytes(&self) -> usize {
         use std::mem::size_of;

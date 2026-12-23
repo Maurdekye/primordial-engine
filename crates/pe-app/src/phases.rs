@@ -173,6 +173,10 @@ impl Replica for Timed<'_> {
         self.inner.hold_done()
     }
 
+    fn state_makings(&mut self, at_or_below: Frame, source: &dyn EntrySource) -> Option<pe_seams::StateMakings> {
+        self.inner.state_makings(at_or_below, source)
+    }
+
     fn cancel_hold(&mut self) {
         self.inner.cancel_hold()
     }

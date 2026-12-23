@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use pe_physics::WorldImage;
+use pe_physics::Keyframe;
 use pe_seams::{CutRef, Frame, Hash, SignedEntry};
 
 use crate::offloop::{OffLoop, OffLoopError};
@@ -120,6 +120,11 @@ pub trait Job: Send {
     /// B1: keep the newest of its own states at or below `pin` whatever the window, so the swap hands it over as the
     /// next follow-up's base; `None` pins nothing. Ignored by a job that can't.
     fn pin(&mut self, _pin: Option<Frame>) {}
+    /// Frees `left`, the world a swap replaced or one that wasn't installed, where the job ran: freeing goes over all of
+    /// it. The job is dropped next. Freed here by a job with no thread.
+    fn bury(&mut self, left: Box<dyn std::any::Any + Send>) {
+        drop(left);
+    }
 }
 
 /// What builds a job, gathered on the live thread and run where the job steps ([`ThreadedJob`]): the copy's build is
@@ -161,6 +166,17 @@ struct Shared {
     outbox: std::sync::Mutex<Outbox>,
     /// Set when the job is dropped: the thread stops, and a copy waiting for a script module stops waiting.
     stop: Arc<AtomicBool>,
+    /// What the thread frees once it stops ([`Job::bury`]).
+    left: std::sync::Mutex<Vec<Box<dyn std::any::Any + Send>>>,
+}
+
+impl Shared {
+    /// At the thread's end: what it was given to free, and a swap nobody took.
+    fn free(&self) {
+        let left = std::mem::take(&mut *self.left.lock().unwrap_or_else(|e| e.into_inner()));
+        let swap = self.outbox.lock().unwrap_or_else(|e| e.into_inner()).swap.take();
+        drop((left, swap));
+    }
 }
 
 /// A job on a thread of its own (P3): it builds its copy from the seed there, then steps one frame at a time, taking
@@ -255,6 +271,7 @@ impl ThreadedJob {
                 Some(job) => run(job, &worker),
                 None => worker.outbox.lock().unwrap_or_else(|e| e.into_inner()).failed = true,
             }
+            worker.free();
         })?;
         Ok(ThreadedJob { shared, handle: Some(handle), spawned, reaper: None })
     }
@@ -432,6 +449,9 @@ impl Job for ThreadedJob {
     }
     fn pin(&mut self, pin: Option<Frame>) {
         self.inbox().pin = Some(pin);
+    }
+    fn bury(&mut self, left: Box<dyn std::any::Any + Send>) {
+        self.shared.left.lock().unwrap_or_else(|e| e.into_inner()).push(left);
     }
 }
 
@@ -732,6 +752,9 @@ pub struct RerunCounts {
     /// ([`pe_seams::ResimRouting::resting_wrong`]).
     pub resting_checked: u64,
     pub resting_wrong: u64,
+    /// Entries of the kept hash trees and body rows compared, and the wrong ones ([`pe_seams::ResimRouting::leaves_wrong`]).
+    pub leaves_checked: u64,
+    pub leaves_wrong: u64,
     /// [`crate::world::WorldModel::check_kept`]'s counts ([`pe_seams::ResimRouting::kept_wrong`]).
     pub kept_checked: u64,
     pub kept_wrong: u64,
@@ -742,6 +765,8 @@ pub struct RerunCounts {
     /// because the copy's ids had a gap there (each also counts in `install_failed`).
     pub copy_lines: u64,
     pub swap_stepped_gap: u64,
+    /// Swaps whose handed physics world was built anew from its transfer and compared ([`crate::ReplicaConfig::check_handed`]).
+    pub handed_checked: u64,
     /// Changes reported below my last import that the source couldn't show me (neither `entries_at`,
     /// `entries_spilled` nor `entries_held`, S2 v1.28): a refresh missed, counted as a protocol fault too. Nonzero is
     /// a bug to report (the joiner refresh item).
@@ -965,7 +990,7 @@ pub struct RerunDone {
 pub struct Swap<S> {
     pub(crate) frame: Frame,
     pub(crate) world: S,
-    pub(crate) transfer: pe_physics::Transfer,
+    pub(crate) physics: SwapPhysics,
     pub(crate) vector: Vector,
     pub(crate) root: Hash,
     pub(crate) passed: Vec<(Frame, Vector, Hash)>,
@@ -976,9 +1001,9 @@ pub struct Swap<S> {
     pub(crate) digests: BTreeMap<Frame, crate::outcomes::FrameDigest>,
     /// The activation records its steps made, by frame (P4b: installed as its change records are).
     pub(crate) acts: BTreeMap<Frame, Vec<pe_seams::Activation>>,
-    /// P6: the copy's own saved states below the swap frame (world save, physics image, vector), and the copy's
+    /// P6: the copy's own saved states below the swap frame (world save, physics keyframe, vector), and the copy's
     /// physics registry, which those images are written against: the follow-up's bases.
-    pub(crate) states: Vec<(Frame, S, Arc<WorldImage>, Vector)>,
+    pub(crate) states: Vec<(Frame, S, Arc<Keyframe>, Vector)>,
     pub(crate) registry: pe_physics::RegistrySnapshot,
     /// With masked jobs on, the copy's entry log below T: the history it re-stepped, which replaces the live log's
     /// there (L4's seeds read the replaced history exactly, @engine-architect's C1).
@@ -991,6 +1016,31 @@ pub struct Swap<S> {
     /// line's from the floor up, the install replaces the live history from there (the re-sim budget's (b),
     /// @engine-architect, @fable-reviewer).
     pub(crate) stepped: BTreeMap<Frame, Vec<pe_seams::EntryRef>>,
+}
+
+/// The physics a swap brings.
+pub(crate) enum SwapPhysics {
+    /// The copy's own world, which takes the live one's place.
+    Handed(Box<Handed>),
+    /// Its canonical transfer, written into the live world: a masked job's, whose copy never kept a whole state.
+    Written(pe_physics::Transfer),
+    /// Taken by the install.
+    Gone,
+}
+
+/// A copy's physics world at the swap frame, with what the live replica keeps of a state, made on the job's thread
+/// ([`crate::ReplicaImpl::hand_over`]).
+pub(crate) struct Handed {
+    pub(crate) physics: pe_physics::PhysicsWorld,
+    /// Its keyframe there, saved last: the marks its next save goes by are relative to it.
+    pub(crate) key: Arc<pe_physics::Keyframe>,
+    /// Its canonical transfer's bytes, and its id-free hash.
+    pub(crate) transfer: bytes::Bytes,
+    pub(crate) global: Hash,
+    /// What its passes over the bodies found last, in that world.
+    pub(crate) passes: crate::hands::Passes,
+    /// The state's tree, whose root is the copy's.
+    pub(crate) tree: crate::world::OwnedTree,
 }
 
 impl<S> Swap<S> {
@@ -1026,7 +1076,7 @@ type KeptMasked<S> = (crate::replica::MaskedState<S>, Option<CopyState<S>>);
 
 struct CopyState<S> {
     world: S,
-    image: Arc<WorldImage>,
+    image: Arc<Keyframe>,
     vector: Vector,
 }
 
@@ -1192,7 +1242,7 @@ impl<W: WorldModel + Clone> RerunJob<W> {
         // after the handover restarts from it. With the check on, it is compared with the whole copy's at K.
         let k_kept = k_state.is_some();
         if let Some((world, image, vector)) = k_state {
-            self.states.insert(base, CopyState { world, image: Arc::new(image), vector });
+            self.states.insert(base, CopyState { world, image, vector });
         }
         self.whole = Some(whole);
         self.twin = twin;
@@ -1360,6 +1410,10 @@ impl<W: WorldModel + Clone> RerunJob<W> {
         if frame >= self.copy.frame() || !changed {
             return Ok(Fed::Queued);
         }
+        // Parked with its swap, the copy's state is handed over: it goes back to none of its own.
+        if self.swap.is_some() || self.swap_taken {
+            return Ok(Fed::Missed(frame));
+        }
         if self.masked {
             // L4 piece 4: no rewind in a masked chase yet (piece 6); the job goes whole from its base.
             self.end_mask(Some((crate::l4mask::Violation::FedBelow, frame)))?;
@@ -1440,6 +1494,8 @@ impl<W: WorldModel + Clone> RerunJob<W> {
                     t.apply(e)?;
                 }
             }
+            let next = Frame(f.0 + 1);
+            self.copy.leave_out_root((!self.reads_root(next)).then_some(next));
             let root = self.copy.end_frame()?;
             stepped += 1;
             self.frames += 1;
@@ -1497,10 +1553,7 @@ impl<W: WorldModel + Clone> RerunJob<W> {
             }
             if let Some(root) = root {
                 self.passed(at, root);
-                let near = self.swap_within.is_some_and(|w| self.present.0.saturating_sub(at.0) <= w);
-                // Strictly above the floor (glue item, fault 3): at the floor the install would replace the floor's
-                // cut-exact key with the copy's state, which may hold held-over entries the floor's cut leaves out.
-                if near && at > self.swap_floor {
+                if self.may_swap_at(at) {
                     self.swap = self.make_swap(at, root);
                     break;
                 }
@@ -1518,11 +1571,35 @@ impl<W: WorldModel + Clone> RerunJob<W> {
         Ok(Report { frame, stepped, parked })
     }
 
+    /// Whether the copy may park at `at` with its swap: near the present, and strictly above the floor (glue item,
+    /// fault 3): at the floor the install would replace the floor's cut-exact key with the copy's state, which may hold
+    /// held-over entries the floor's cut leaves out.
+    fn may_swap_at(&self, at: Frame) -> bool {
+        self.swap_within.is_some_and(|w| self.present.0.saturating_sub(at.0) <= w) && at > self.swap_floor
+    }
+
+    /// Whether anything reads the copy's root at cut frame `at`: a signature's record, a frame it may swap at, a wanted
+    /// cut, or a state it keeps, whose rows that root writes (the one at or before that state's frame).
+    fn reads_root(&self, at: Frame) -> bool {
+        let r = self.copy.replica();
+        at.0.is_multiple_of(r.sig_interval())
+            || self.may_swap_at(at)
+            || self.wants.contains_key(&at)
+            || at.0.next_multiple_of(self.every) < at.0 + r.cut_every()
+    }
+
     /// The swap at `at` (the copy's frame, a cut-grid frame with root `root`).
     fn make_swap(&mut self, at: Frame, root: Hash) -> Option<Swap<W::Saved>> {
-        let transfer = self.copy.replica().physics().save_transfer().ok()?;
         let world = self.copy.replica().world().save();
         let vector = self.copy.replica().vector().clone();
+        // Before its world goes: what the copy holds afterwards is an empty one, of another registry.
+        let registry = self.copy.replica().physics().registry_snapshot();
+        let physics = if self.chased_masked {
+            SwapPhysics::Written(self.copy.replica().physics().save_transfer().ok()?)
+        } else {
+            // From here the copy has no state: the job steps no more, and answers only what it kept.
+            SwapPhysics::Handed(Box::new(self.copy.hand_over(at, root)?))
+        };
         let passed = self.passed.iter().map(|(f, (v, h))| (*f, v.clone(), *h)).collect();
         let (mut records, acts) = (self.copy.take_records(), self.copy.take_acts());
         // (M2 A4, @engine-architect's option (a) on the install's cost) By frame, with each frame's digest, made here
@@ -1531,7 +1608,6 @@ impl<W: WorldModel + Clone> RerunJob<W> {
         let digests = crate::outcomes::digests(records.iter().map(|(r, _)| (r.frame, &r.entry, &r.outcome)));
         let states =
             (self.states.range(..at)).map(|(f, s)| (*f, s.world.clone(), s.image.clone(), s.vector.clone())).collect();
-        let registry = self.copy.replica().physics().registry_snapshot();
         let entry_log = self.copy.replica().entry_log().map(|l| l.slice(Frame(0), at));
         let root_log = self.copy.replica().root_log().map(|l| l.slice(Frame(0), Frame(at.0 + 1)));
         // F3 (i): a copy that chased masked may have logged other couplings than a whole re-step (its restores put
@@ -1541,7 +1617,7 @@ impl<W: WorldModel + Clone> RerunJob<W> {
         Some(Swap {
             frame: at,
             world,
-            transfer,
+            physics,
             vector,
             root,
             passed,
@@ -1598,7 +1674,7 @@ impl<W: WorldModel + Clone> RerunJob<W> {
     fn keep_state(&mut self) {
         let Some((world, image)) = self.copy.save_state() else { return };
         let vector = self.copy.replica().vector().clone();
-        self.states.insert(self.copy.frame(), CopyState { world, image: Arc::new(image), vector });
+        self.states.insert(self.copy.frame(), CopyState { world, image, vector });
         // The window's newest states, and the pinned one (B1) whatever its age.
         let pinned = self.pin.and_then(|p| self.states.range(..=p).next_back().map(|(k, _)| *k));
         let window = self.window + usize::from(pinned.is_some_and(|k| self.states.range(k..).count() > self.window));
@@ -1623,7 +1699,7 @@ impl<W: WorldModel + Clone> RerunJob<W> {
         let Some(state) = self.copy.save_masked_state() else { return };
         let twin = self.twin.as_mut().and_then(|t| {
             let (world, image) = t.save_state()?;
-            Some(CopyState { world, image: Arc::new(image), vector: t.replica().vector().clone() })
+            Some(CopyState { world, image, vector: t.replica().vector().clone() })
         });
         self.mstates.insert(at, (state, twin));
     }

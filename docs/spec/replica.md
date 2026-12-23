@@ -184,8 +184,9 @@ replica builds reads, at its start and at each import (6.2). A pose further than
 ### 2.3 `BodyState` is derived
 
 - **pe-replica writes it for every bound body at each cut frame it roots,** before the root is taken (3, step 10; in a
-  session, the signature frames, in the copy their root is taken from, 5.3). **In a world with scripts** the live line gets
-  everything but the digest at every cut frame it doesn't root (`ReplicaImpl::write_motion`, 5.3), for the scripts. It holds
+  session, the signature frames, in the copy their root is taken from, 5.3). The live line gets
+  everything but the digest at every cut frame it doesn't root (`ReplicaImpl::write_motion`, 5.3), for scripts, those a
+  commit brings at the next frame included. Only the bodies that changed since the last write are looked at. It holds
   the linear and angular velocity, the awake flag, the sleep timer, and the body's physics digest (5.1) [V
   `crates/pe-replica/src/replica.rs`, `physics_rows`].
 - **A hand's body has no row:** the world model has no `Body` for it. `physics_global` still covers it (5.1).
@@ -966,6 +967,11 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
     late would hold the swap off for good.
   - **Votes passed on:** each new job's start clears the wanted cuts and their vectors, so cuts the first job couldn't
     match are wanted from the follow-up.
+  - **One physics world stands by for the next copy** (`replica/spare.rs`): the last copy's, or after a swap the live one
+    it took the place of. The next copy takes it to its base as a rollback does, so what rested since costs nothing. Before a
+    world stands by, 32 of its resting bodies are compared with their saved images, going round: a write that marked
+    nothing would otherwise pass from copy to copy into the live line. A wrong one is a fault (`resting_wrong`), and the
+    world is freed [V `a_world_with_a_wrong_resting_body_never_stands_by`]. The check of masked rollbacks builds its own worlds and never takes this one.
   - **Saved states handed over:** the swap carries the copy's own saved states below T, each with the registry of the
     copy that wrote its image (each copy's physics has its own). They become bases (`rerun_states`, the newest 16 and the pinned one, B1), and
     the swap winds the base fold back below them, so it marks them. The follow-up then starts near its change, not
@@ -1242,9 +1248,17 @@ pe-replica puts the physics into it in two places, both written at each cut fram
 - **`physics_global`, in the domain's node:** pe-physics's id-free physics hash (`PhysicsWorld::physics_hash`,
   re-solve step 4's L1). It covers the whole physics world's content, the hands' bodies, the grab joints and a
   contact with a body that has no object id (a grab's anchor) included, which no per-body digest covers. It names
-  each record by its owner's keys, never by Box3D's ids, array slots or order, and composes per group: a hash of the
-  shared part (statics, world state) and each group's (an island, or a lone non-static body) digest in key order
-  [V `crates/pe-physics/src/groups_digest.rs`, `crates/box3d-fork/src/id_free.rs`]. A static body's record leaves out
+  each record by its owner's keys, never by Box3D's ids, array slots or order, and it is the hash of a small tree
+  (`Node::Physics`, world-model.md 6.2): the digest of the world's own state, a trie over the static bodies' digests,
+  and one over the groups' (an island, or a lone non-static body), each by its least member
+  [V `crates/pe-physics/src/groups_digest.rs`, `crates/box3d-fork/src/id_free.rs`]. A saved state's tree
+  (`GroupedImage::physics_tree`) starts from the last one made of any of its world's states: comparing the two states
+  finds the groups and statics that differ, and only the nodes above those are hashed, so nothing at rest costs anything
+  [V `crates/pe-physics/tests/physics_tree.rs`]. Each tree made so is checked in at most 64 places before its hash is
+  used, going round: a wrong, missing or left-over leaf counts as a fault (`leaves_wrong`), and that tree and all later
+  ones are made anew [V `crates/pe-physics/src/groups_digest.rs`]. A group at rest and a static body have the same leaf
+  at every frame;
+  the world's own digest counts the steps. A static body's record leaves out
   its contact and joint counts: they total every group's contacts and joints with it, so with them the shared part
   couldn't compose with groups from another history (L4's masked root), and each is the number of hashed contact or
   joint records with an edge on that static [V `crates/pe-physics/tests/l1_property.rs`
@@ -1301,12 +1315,24 @@ pe-replica puts the physics into it in two places, both written at each cut fram
   `replica_config`; 2026-12-21). Since the vote's retirement nobody signs or compares a root at any other cut, so
   a step to one, first-time or re-stepped, takes no root and writes no rows, but for what scripts read. Its keyframe is
   still saved, marked with the cut whose rows it lacks (E3's `stale`).
-  - **In a world with scripts** such a cut still gets what a script reads of each body: the `BodyState` rows without their
+  - **Such a cut still gets what a script reads of each body:** the `BodyState` rows without their
     digests, written from the physics with nothing hashed (`write_motion`), for the same bodies as a root's own row write
     has. So a script reads the same on a machine that roots the cut (a signature frame's is one on every machine; a take's
     diff pins others), on one that doesn't, and in every re-step. The digests stay an older cut's, so what a script is
-    given of a row has none. The world model notes, outside the root, at which cut it was done, and a save carries that: a
-    script added after the last cut has the rows of that cut written first, from its keyframe (E3).
+    given of a row has none.
+    - **Only what changed is looked at.** The world model notes, outside the root, at which cut it was done, and a save
+      carries that. A keyframe of this line at or before that cut names the bodies that may differ since
+      (`PhysicsWorld::changed_from`), so resting bodies cost nothing [V
+      `the_rows_scripts_read_cost_what_moves_however_many_bodies_rest`]. Every body is looked at where there is none, after
+      a static body came or went, and where a debug build checks the rows (`ReplicaConfig::check_kept_view`).
+      - **A body that came and went since that keyframe** is in neither state, so the physics' list of added bodies names
+        it (`PhysicsWorld::bodies_added_since`), and its row goes [V
+        `a_body_that_came_and_went_in_a_re_run_leaves_no_row`]. Every body is looked at where that list doesn't reach back.
+      - **Four bodies' rows and four of the rows there are** are compared with the physics at each such cut, going round, in a
+        released game too. A wrong, missing or left-over one is a fault (`leaves_wrong`), and every row is written
+        [V `a_wrong_row_of_a_resting_body_is_found_and_put_right`].
+    - **In a world without scripts too,** so that a script added after the last cut has that cut's rows. Under a masked
+      replay they stay unwritten there, and are written from the cut's keyframe before the script runs (E3).
     - **Why** [V, the laptop, one heap at rest, one script that does nothing]: a root at every cut took 4, 18 and 74 ms at
       252, 968 and 3,872 cubes, ten times a second.
     - [V `a_script_reads_the_same_of_every_body_whether_its_machine_roots_the_cut_or_not`]
@@ -1354,8 +1380,10 @@ pe-replica puts the physics into it in two places, both written at each cut fram
   - **Still on the simulation thread:** the roots of a swap, an import, a donor's hold, a take's pin and a recheck.
   - **The check** (`with_sig_check`; on in debug builds) takes each root in the step too, on a clone of the world after the
     state is kept, and compares. A difference is a fault (`SigCounts::check_failed`), and the step's root is signed.
-  - pe-app: `PE_SIG_THREAD=0` takes the roots in the step, and `PE_SIG_CHECK=1` turns the check on. Each says so at
-    the start. The log then gives the number of roots compared every 30, and the first frame that differs.
+  - pe-app: `PE_SIG_THREAD=0` takes the roots in the step, and `PE_SIG_CHECK=1` turns the check on, with it the one of the
+    physics worlds that swaps hand over (`ReplicaConfig::check_handed`, on in debug builds): each is compared with one
+    built anew, and refused if it differs. Each says so at the start. The log then gives both counts every 30 roots, and the
+    first frame that differs.
   - [V `a_line_whose_signature_roots_are_taken_off_the_step_signs_what_the_step_signs`,
     `a_machine_too_slow_for_its_signature_roots_leaves_frames_out_and_keeps_the_tenth`,
     `a_signature_root_that_ends_after_a_swap_replaced_its_record_goes_unused`]

@@ -83,9 +83,9 @@ use pe_physics::{
 use pe_seams::{
     Activation, ActivationKey, Advance, ChainHead, ChainId, Cut, CutImport, CutRef, DomainId, Effect, EffectCause,
     EffectKey, EffectKind, EntryRef, EntrySource, Frame, FrameClock, FrameView, Hash, Health, Hit, HoldAt, HostTime,
-    ImportError, Lacking, MemberKey, ObjectId, Offset, Outcome, PhysicsImage, Pos, Replica, RigTransform, RootError,
-    RunnerIdentity, SigPoint, SignedEntry, SimRate, Stage, StepRecord, Tree, ViewCounters, ViewFlags, ViewObject,
-    ViewObjects, frames_ceil, set_digest,
+    ImportError, Lacking, MadeState, MemberKey, ObjectId, Offset, Outcome, PhysicsImage, Pos, Replica, RigTransform,
+    RootError, RunnerIdentity, SigPoint, SignedEntry, SimRate, Stage, StateMakings, StepRecord, Tree, ViewCounters,
+    ViewFlags, ViewObject, ViewObjects, frames_ceil, set_digest,
 };
 
 use crate::bodies;
@@ -99,8 +99,8 @@ use crate::rerun::{Job, RerunCounts, RerunDone};
 use crate::ring::{Policy, Ring};
 use crate::vector::{Stepped, Vector};
 use crate::world::{
-    BodyStateRow, HandRow, PhysicsSettings, PlayerRow, ShapePart, ShapeRow, Unbuildable, ViewChanged, WorldModel,
-    apply_order,
+    BodyStateRow, HandRow, OwnedTree, PhysicsSettings, PlayerRow, SavedBodies, ShapePart, ShapeRow, Unbuildable,
+    ViewChanged, WorldModel, apply_order,
 };
 
 /// The replica's settings. Only `cut_every` follows from world state (the world's cut interval); the rest are local.
@@ -155,6 +155,10 @@ pub struct ReplicaConfig {
     /// session turns it on (pe-app's `genesis::replica_config`). It doesn't apply with [`Self::masked_jobs`]: a masked
     /// chase takes P0 and its rows from a rooted cut.
     pub skip_unsigned_roots: bool,
+    /// Whether a swap builds the physics world it is handed anew from its transfer, on the simulation thread, and refuses
+    /// it if anything differs. It goes over the whole world: on in debug builds, and in long runs
+    /// ([`ReplicaImpl::with_handed_check`]; pe-app's `PE_SIG_CHECK=1`).
+    pub check_handed: bool,
     /// Re-solve step 4's masked jobs (L4): a re-run job re-steps only the groups a change can reach. Off in the binary
     /// until growth and the laptop runs say otherwise (@engine-architect); on, the live loop keeps each applied entry's
     /// identity, outcome and touched bodies over the job horizon ([`ENTRY_LOG_BYTES`]) for the jobs' seeds.
@@ -190,8 +194,9 @@ pub struct ReplicaConfig {
     /// Whether a view's objects are the last view's with only what changed built again (7). The same views either
     /// way. On by default; off, every publication builds every object.
     pub keep_view: bool,
-    /// Whether every such list, and the corrections found the same way, is compared with one built anew, and the first
-    /// difference panics; so is what differs from the last view. For tests: it costs the whole build besides. On by default only in debug builds.
+    /// Whether every such list, the corrections found the same way, what differs from the last view, and the body rows
+    /// written only where a body may have changed ([`ReplicaImpl::write_motion`]) are compared with ones built anew, and the
+    /// first difference panics. For tests: it costs the whole build besides. On by default only in debug builds.
     pub check_kept_view: bool,
     /// The final cuts kept for a merge's restore at an old final cut (S7 row 4b, piece 2; [`KeptPolicy`]).
     pub kept: KeptPolicy,
@@ -261,6 +266,7 @@ impl ReplicaConfig {
             reuse_live: true,
             skip_replay_roots: true,
             skip_unsigned_roots: false,
+            check_handed: cfg!(debug_assertions),
             masked_jobs: false,
             masked_check: false,
             job_costs: false,
@@ -454,6 +460,8 @@ struct HoldOut<S> {
     vector: Vector,
     transfer: Bytes,
     global: Hash,
+    /// Its tree, built on the job's thread ([`Held::tree`]).
+    tree: OwnedTree,
     /// (S2 v1.37) The base it re-stepped from, whether that was a swapped-in copy's state, and the job's wall time.
     from: Frame,
     copy: bool,
@@ -476,6 +484,9 @@ struct HoldJob<S> {
     /// The cheaper candidates below it, unchecked: should every base fail, [`ReplicaImpl::poll_hold`] holds the first
     /// that passes (@engine-architect: their checks run only then).
     fallback: Vec<(Frame, Option<Hash>, Vector)>,
+    /// For a state over a pending late entry, the ask (its frame and lower bound): should none of those states be had, the
+    /// states below the entry are tried, as if there were none over it (@design-reviewer).
+    ordinary: Option<(Frame, Option<Frame>)>,
     out: HoldSlot<S>,
     stop: Arc<AtomicBool>,
     #[allow(dead_code)]
@@ -498,6 +509,34 @@ type HoldSpawn<W> = fn(
     &dyn EntrySource,
     Option<fn()>,
 ) -> Option<std::io::Result<HoldParts<<W as WorldModel>::Saved>>>;
+
+/// The makings of a state's parts ([`ReplicaImpl::state_makings`]), where `W` is `Clone + 'static`; `None` as
+/// [`HoldSpawn`]'s.
+type MakeState<W> = fn(
+    &ReplicaImpl<W>,
+    Frame,
+    &[ChainHead],
+    Vector,
+    &dyn EntrySource,
+) -> Option<Box<dyn FnOnce() -> Option<MadeState> + Send>>;
+
+fn make_state<W: WorldModel + Clone + 'static>(
+    r: &ReplicaImpl<W>,
+    g: Frame,
+    heads: &[ChainHead],
+    set: Vector,
+    source: &dyn EntrySource,
+) -> Option<Box<dyn FnOnce() -> Option<MadeState> + Send>>
+where
+    W::Saved: 'static,
+{
+    let (seed, domain) = (r.hold_seed(g, heads, set, source)?, r.domain);
+    Some(Box::new(move || {
+        let out = seed.run(&Arc::new(AtomicBool::new(false)))?;
+        let physics = PhysicsImage { domain, frame: g, global: out.global, bytes: out.transfer };
+        Some(MadeState { tree: out.tree, physics })
+    }))
+}
 
 /// [`ReplicaImpl::with_hold_thread`]'s setting: the hook its jobs run first, and its spawner.
 type HoldThread<W> = (Option<fn()>, HoldSpawn<W>);
@@ -555,7 +594,7 @@ impl<W: WorldModel + Clone> HoldSeed<W> {
                 return None;
             }
             let k = base.frame;
-            let from_copy = matches!(base.physics, SeedPhysics::Image(..));
+            let from_copy = matches!(base.physics, SeedPhysics::Copy(..));
             let Some(r) = base.build(Some(stop.clone())) else { continue };
             let mut copy = crate::offloop::OffLoop::of_replica(r);
             let mut stepped = true;
@@ -564,6 +603,8 @@ impl<W: WorldModel + Clone> HoldSeed<W> {
                     return None;
                 }
                 let here = entries.get(&f).map_or(&[][..], Vec::as_slice);
+                let next = Frame(f.0 + 1);
+                copy.leave_out_root((next < target).then_some(next));
                 if apply_order(here.iter(), W::phase).into_iter().any(|e| copy.apply(e).is_err())
                     || copy.end_frame().is_err()
                 {
@@ -571,7 +612,9 @@ impl<W: WorldModel + Clone> HoldSeed<W> {
                     break;
                 }
             }
-            let Some((at, root)) = copy.root().filter(|_| stepped) else { continue };
+            // A state kept at the target itself takes no step, so its root is taken here.
+            let root = if k == target { copy.take_root() } else { copy.root() };
+            let Some((at, root)) = root.filter(|_| stepped) else { continue };
             let r = copy.replica();
             if at != target || *r.vector() != set {
                 continue;
@@ -594,12 +637,14 @@ impl<W: WorldModel + Clone> HoldSeed<W> {
             let transfer = Bytes::from(transfer.to_bytes());
             let ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
             let world = r.world().save();
+            let tree = r.world().own_tree(world.clone());
             return Some(HoldOut {
                 root,
                 world,
                 vector: set,
                 transfer,
                 global: Hash(global),
+                tree,
                 from: k,
                 copy: from_copy,
                 ns,
@@ -624,6 +669,16 @@ struct Held<S> {
     /// The physics world `image` belongs to (`ReplicaImpl::epoch`). The records and the transfer serve exports from
     /// any world, but the image restores only into its own.
     epoch: u64,
+    /// The state's tree, built at the first request for a part of it ([`Replica::tree`]) and kept: a joining player asks
+    /// for the world a few objects at a time, and building it goes over all of them. A hold job's comes with it.
+    tree: std::sync::OnceLock<OwnedTree>,
+}
+
+impl<S> Held<S> {
+    /// A held state whose tree isn't built yet.
+    fn new(frame: Frame, world: S, vector: Vector, transfer: Bytes, global: Hash, epoch: u64) -> Held<S> {
+        Held { frame, world, vector, transfer, global, epoch, tree: std::sync::OnceLock::new() }
+    }
 }
 
 /// What the last take_root took, kept so that a snapshot of the same state never hashes it again (5.4): the frame, the
@@ -932,6 +987,7 @@ fn catchup_sample(samples: &mut VecDeque<(Frame, u64)>, present: Frame, gap: u64
 
 mod live_check;
 mod sig_thread;
+mod spare;
 
 /// How a replica starts a re-run job from its state at a frame ([`ReplicaImpl::with_reruns`]).
 type StartJob<W> = fn(&ReplicaImpl<W>, Frame) -> Option<crate::rerun::Seed>;
@@ -985,6 +1041,8 @@ where
     }))
 }
 
+use crate::rerun::{Handed, SwapPhysics};
+
 /// How a replica installs a job's swap ([`ReplicaImpl::with_swaps`]): the swap is a `Swap` of the world model's saved
 /// type behind `Any`, which only a replica whose saved type is `'static` can open.
 type InstallSwap<W> = fn(&mut ReplicaImpl<W>, Box<dyn std::any::Any + Send>) -> Installed;
@@ -1030,11 +1088,11 @@ enum BaseKind {
     Ring,
 }
 
-/// Where a re-run's copy comes from ([`ReplicaImpl::rerun_seed`]): a keyframe's image with a snapshot of the live
-/// world's registry.
+/// Where a re-run's copy comes from ([`ReplicaImpl::rerun_seed`]): a keyframe with its registry.
 enum SeedPhysics {
-    Image(Arc<WorldImage>, Arc<pe_physics::RegistrySnapshot>),
-    /// A ring key's, grouped or whole (L3): a grouped one seeds its base's world with its groups reassembled.
+    /// A state an earlier copy kept ([`RerunState`]).
+    Copy(Arc<Keyframe>, Arc<pe_physics::RegistrySnapshot>),
+    /// One of the live line's.
     Key(Arc<Keyframe>, Arc<pe_physics::RegistrySnapshot>),
 }
 
@@ -1044,7 +1102,7 @@ pub type WrapJob = fn(Box<dyn Job>) -> Box<dyn Job>;
 /// P6: a swapped-in copy's saved state below its swap frame, a follow-up's base ([`ReplicaImpl::rerun_seed`]).
 struct RerunState<S> {
     world: S,
-    image: Arc<WorldImage>,
+    image: Arc<Keyframe>,
     vector: Vector,
     /// The registry of the copy that saved `image`.
     registry: Arc<pe_physics::RegistrySnapshot>,
@@ -1059,6 +1117,8 @@ struct HistoryCell<S> {
     mismatch: AtomicBool,
     got: std::sync::Mutex<Option<Hash>>,
     base: std::sync::Mutex<Option<(S, Bytes, Hash)>>,
+    /// That state as a key of the copy's physics world, which the swap hands over.
+    key: std::sync::Mutex<Option<Arc<Keyframe>>>,
     snapshot: std::sync::Mutex<Option<Arc<dyn std::any::Any + Send + Sync>>>,
 }
 
@@ -1069,6 +1129,7 @@ impl<S> Default for HistoryCell<S> {
             mismatch: AtomicBool::new(false),
             got: std::sync::Mutex::new(None),
             base: std::sync::Mutex::new(None),
+            key: std::sync::Mutex::new(None),
             snapshot: std::sync::Mutex::new(None),
         }
     }
@@ -1164,13 +1225,13 @@ fn history_copy<W: WorldModel>(
     runner: Option<Box<dyn ScriptRunner>>,
     cancel: Option<Arc<AtomicBool>>,
 ) -> Option<ReplicaImpl<W>> {
-    let mut r = ReplicaImpl::new(world, config).ok()?;
+    let mut world = world;
     let mismatch = |got: Hash| {
         *cell.got.lock().unwrap_or_else(|e| e.into_inner()) = Some(got);
         cell.mismatch.store(true, Ordering::SeqCst);
     };
     // A record that doesn't check against the signed root is the image's fault, as a root that differs is.
-    let patched = match r.world.import(&r.world.empty(), import) {
+    let patched = match world.import(&world.empty(), import) {
         Ok(patched) => patched,
         Err(ImportError::BadProof(_) | ImportError::RootMismatch { .. }) => {
             mismatch(Hash::ZERO);
@@ -1178,17 +1239,17 @@ fn history_copy<W: WorldModel>(
         }
         Err(_) => return None,
     };
-    r.world.restore(&patched);
-    let settings = r.world.settings();
+    world.restore(&patched);
+    let settings = world.settings();
     if settings.rate != rate {
         return None;
     }
-    let physics = physics_config(r.config.physics, &settings, rate).ok()?;
-    r.physics = match &import.physics {
+    let physics = physics_config(config.physics, &settings, rate).ok()?;
+    let physics = match &import.physics {
         Some(image) => restored(physics, &image.bytes, image.global)?,
         None => PhysicsWorld::new(physics).ok()?,
     };
-    r.origin = settings.origin;
+    let mut r = ReplicaImpl::over(world, config, physics);
     r.frame = g;
     // A failed physics read takes no root: nothing to check, as when the physics can't be built.
     let got = r.take_root_at(g)?;
@@ -1199,6 +1260,8 @@ fn history_copy<W: WorldModel>(
     let transfer = r.physics.save_transfer().ok()?;
     let global = Hash(r.physics.physics_hash().ok()?);
     let saved = r.world.save();
+    let image = r.physics.save_image().ok()?;
+    *cell.key.lock().unwrap_or_else(|e| e.into_inner()) = Some(whole_key(image, &r.physics));
     *cell.snapshot.lock().unwrap_or_else(|e| e.into_inner()) = W::snapshot_of(&saved, g);
     *cell.base.lock().unwrap_or_else(|e| e.into_inner()) = Some((saved, Bytes::from(transfer.to_bytes()), global));
     cell.checked.store(true, Ordering::SeqCst);
@@ -1216,6 +1279,8 @@ fn history_copy<W: WorldModel>(
 
 /// A re-run copy's makings, `Send`, built by [`CopyFrom::build`] off the live thread.
 struct CopyFrom<W: WorldModel> {
+    /// Where a physics world may stand by for it ([`spare`]).
+    spare: spare::Spare,
     world: W,
     config: ReplicaConfig,
     saved: W::Saved,
@@ -1223,6 +1288,8 @@ struct CopyFrom<W: WorldModel> {
     frame: Frame,
     stale: Option<Frame>,
     vector: Vector,
+    /// [`ReplicaImpl::handed_logs`].
+    logs: (bool, bool),
     /// A fork of the live runner (P4b), when the live replica has one.
     runner: Option<Box<dyn ScriptRunner>>,
     /// (Tests) A physics read of the copy's that fails, once: its base's rows, or the read under a root.
@@ -1237,15 +1304,20 @@ impl<W: WorldModel> CopyFrom<W> {
     /// copy lacks; `None` on the live thread, which never waits (a set flag: the copy takes the modules already
     /// loaded, and otherwise doesn't step).
     fn build(self, cancel: Option<Arc<AtomicBool>>) -> Option<ReplicaImpl<W>> {
-        let mut r = ReplicaImpl::new(self.world, self.config).ok()?;
-        r.world.restore(&self.saved);
-        let settings = r.world.settings();
-        let config = physics_config(r.config.physics, &settings, settings.rate).ok()?;
-        r.physics = match &self.physics {
-            SeedPhysics::Image(image, snapshot) => PhysicsWorld::from_image_with(config, image, snapshot).ok()?,
-            SeedPhysics::Key(key, snapshot) => PhysicsWorld::from_keyframe_with(config, key, snapshot).ok()?,
-        };
+        let mut world = self.world;
+        world.restore(&self.saved);
+        let settings = world.settings();
+        let config = physics_config(self.config.physics, &settings, settings.rate).ok()?;
+        let (SeedPhysics::Copy(key, registry) | SeedPhysics::Key(key, registry)) = &self.physics;
+        let (physics, passes) = self.spare.at(config, key, registry)?;
+        let base = key.clone();
+        let mut r = ReplicaImpl::over(world, self.config, physics);
+        r.passes.go_on_from(passes);
+        // A masked job's copies park bodies: theirs are built and freed.
+        r.stands_by = (!r.config.masked_jobs).then(|| self.spare.clone());
+        r.copy_base = Some((self.frame, base.clone()));
         r.world.set_scratch(true);
+        r.handed_logs = self.logs;
         r.frame = self.frame;
         r.reached = self.frame;
         r.stale_rows = self.stale;
@@ -1260,13 +1332,15 @@ impl<W: WorldModel> CopyFrom<W> {
             r.read_fault = self.fault;
         }
         if r.stale_rows == Some(r.frame) {
-            let rows = body_rows(&r.physics, &r.world.hands()).ok().zip(r.physics.physics_hash().ok());
+            let hands = r.world.hands();
+            let rows = saved_rows(&base, &hands).or_else(|| live_rows(&r.physics, &hands));
             #[cfg(test)]
             let rows = rows.filter(|_| r.read_fault != Some(r.frame));
             let (rows, global) = rows?;
-            r.world.write_physics(&rows, Hash(global));
+            r.world.write_physics(&rows, global);
             r.stale_rows = None;
         }
+        r.last_kept = Some(base);
         r.vector = self.vector;
         if self.runner.is_some() {
             r.runner = self.runner;
@@ -1284,6 +1358,11 @@ fn body_rows(physics: &PhysicsWorld, hands: &[HandRow]) -> Result<Vec<(ObjectId,
     digests.map(|(id, digest)| Ok((id, body_row(physics, id, digest.0)?))).collect()
 }
 
+/// The rows and the hash a root needs of `physics`, read as a cut's step reads them. `None` where they can't be.
+fn live_rows(physics: &PhysicsWorld, hands: &[HandRow]) -> Option<PhysicsRows> {
+    Some((body_rows(physics, hands).ok()?, Hash(physics.physics_hash().ok()?)))
+}
+
 /// [`body_rows`] with no digests: what a script reads of each body ([`WorldModel::write_motion`]).
 fn motion_rows(physics: &PhysicsWorld, hands: &[HandRow]) -> Result<Vec<(ObjectId, BodyStateRow)>, PhysicsError> {
     physics
@@ -1291,6 +1370,73 @@ fn motion_rows(physics: &PhysicsWorld, hands: &[HandRow]) -> Result<Vec<(ObjectI
         .filter(|id| has_row(physics, hands, *id))
         .map(|id| Ok((id, body_row(physics, id, [0; 32])?)))
         .collect()
+}
+
+/// [`body_rows`] and the physics hash of a saved state, read from it alone: nothing is built or restored, and only the
+/// groups whose hashes nobody asked for before are hashed. `None` for a whole keyframe, whose bodies mostly move.
+fn saved_rows(key: &Keyframe, hands: &[HandRow]) -> Option<PhysicsRows> {
+    let Keyframe::Grouped(image) = key else { return None };
+    let global = Hash(image.physics_hash()?);
+    let row = |(id, row): (ObjectId, Option<pe_physics::BodyRow>)| Some((id, saved_row(hands, id, row)?));
+    Some((image.body_rows_since(None).into_iter().filter_map(row).collect(), global))
+}
+
+/// A state whose rows were written for a root, and the image they are of: what the next such state starts from.
+struct Rooted<S> {
+    world: S,
+    image: Arc<Keyframe>,
+    global: Hash,
+    /// The hands then: a body that becomes one, or stops being one, has another row and hasn't changed.
+    hands: Vec<ObjectId>,
+}
+
+/// Writes the rows and the hash a root needs into `world`, whose physics `image` is, from the image alone ([`saved_rows`]).
+/// Where `last` fits, only the bodies that changed since are looked at. Gives back what the next one starts from, or
+/// `None`, with nothing written, for a whole keyframe.
+fn write_saved_rows<W: WorldModel>(
+    world: &mut W,
+    image: &Arc<Keyframe>,
+    last: Option<&Rooted<W::Saved>>,
+) -> Option<Rooted<W::Saved>> {
+    let hands = world.hands();
+    let ids: Vec<ObjectId> = hands.iter().map(|h| h.hand).collect();
+    let Keyframe::Grouped(now) = &**image else { return None };
+    let global = Hash(now.physics_hash()?);
+    let kept = match last.map(|l| (l, &*l.image)) {
+        Some((last, Keyframe::Grouped(before))) if last.hands == ids => {
+            let row = |(id, row): (ObjectId, Option<pe_physics::BodyRow>)| (id, saved_row(&hands, id, row));
+            let rows: Vec<_> = now.body_rows_since(Some(before)).into_iter().map(row).collect();
+            world.write_physics_since(&last.world, &rows, global, &ImageBodies { image: now, hands: &hands })
+        }
+        _ => false,
+    };
+    if !kept {
+        world.write_physics(&saved_rows(image, &hands)?.0, global);
+    }
+    Some(Rooted { world: world.save(), image: image.clone(), global, hands: ids })
+}
+
+/// The bodies of a grouped keyframe, with the rows a root has for them.
+struct ImageBodies<'a> {
+    image: &'a pe_physics::GroupedImage,
+    hands: &'a [HandRow],
+}
+
+impl SavedBodies for ImageBodies<'_> {
+    fn after(&self, after: Option<ObjectId>, most: usize) -> Vec<ObjectId> {
+        self.image.bodies_after(after, most)
+    }
+
+    fn row(&self, id: ObjectId) -> Option<BodyStateRow> {
+        saved_row(self.hands, id, self.image.body_row(id))
+    }
+}
+
+/// A body's row from a saved state's, if it has one ([`has_row`]).
+fn saved_row(hands: &[HandRow], id: ObjectId, row: Option<pe_physics::BodyRow>) -> Option<BodyStateRow> {
+    let b = row.filter(|b| !b.player && !hands::is_hand(hands, id))?;
+    let (linear, angular, awake, sleep_time) = (b.linear, b.angular, b.awake, b.sleep_time);
+    Some(BodyStateRow { linear, angular, awake, sleep_time, digest: b.digest.0 })
 }
 
 /// Whether a bound body has a `BodyState` row ([`body_rows`]).
@@ -1341,7 +1487,7 @@ type MaskBuilt<W> = (
 /// L4 piece 7: the base's whole state at K (its world, its physics image, its vector), kept by a masked job as a whole
 /// job keeps its base: a masked copy is parked from its start and can save no whole state below P0, so without it the
 /// swap hands none at or below a follow-up's change in [K, P0) and B1's pin misses.
-pub(crate) type KState<W> = (<W as WorldModel>::Saved, pe_physics::WorldImage, Vector);
+pub(crate) type KState<W> = (<W as WorldModel>::Saved, Arc<Keyframe>, Vector);
 
 /// What a masked job starts from ([`ReplicaImpl::mask_start`]).
 struct MaskStart<W: WorldModel> {
@@ -1455,7 +1601,10 @@ impl<W: WorldModel> MaskStart<W> {
         // Piece 7: the base's whole state at K, its physics from K's keyframe (the one the reach restores from),
         // written against the copy's registry so the copy restores it, and the swap hands it with its own registry.
         // Not from a base with stale rows (a handed-over state carries none); a refused image keeps none.
-        let k_state = k_world.and_then(|(world, vector)| Some((world, r.physics.adopt_image(&mut base).ok()?, vector)));
+        let k_state = k_world.and_then(|(world, vector)| {
+            let image = r.physics.adopt_image(&mut base).ok()?;
+            Some((world, whole_key(image, &base), vector))
+        });
         let k_equal = k_state.as_ref().zip(twin.as_ref()).map(|((_, _, vector), t)| {
             let hash = |p: &PhysicsWorld| p.physics_hash().ok();
             hash(&base).is_some() && hash(&base) == hash(&t.physics) && *vector == t.vector
@@ -1581,6 +1730,13 @@ struct RootStats {
 /// dropped job's thread joined, so none outlives the session.
 impl<W: WorldModel> Drop for ReplicaImpl<W> {
     fn drop(&mut self) {
+        // A copy's physics world stands by for the next one, unless its last step may have stopped half-way.
+        if let Some(spare) = self.stands_by.take().filter(|_| !std::thread::panicking())
+            && let Ok(empty) = PhysicsWorld::new(PhysicsConfig { workers: 1, ..*self.physics.config() })
+        {
+            let physics = std::mem::replace(&mut self.physics, empty);
+            drop(spare.put(physics, self.passes.hand_on()));
+        }
         drop(self.rerun.take());
         self.play.end(&self.reaper);
         self.sig_roots.end(&self.reaper);
@@ -1601,6 +1757,8 @@ pub struct ReplicaImpl<W: WorldModel> {
     reached: Frame,
     /// Where [`Self::check_a_resting_body`] stopped.
     resting_at: Option<ObjectId>,
+    /// Where [`Self::check_motion_rows`] stopped.
+    motion_rows_at: [Option<ObjectId>; 2],
     /// What the live state stepped ([`Vector`]): the entries stamped below `frame` its history applied.
     vector: Vector,
     /// The largest history horizon the source has given ([`EntrySource::horizon`]; v0.1.3 P2), and how many times it
@@ -1632,6 +1790,18 @@ pub struct ReplicaImpl<W: WorldModel> {
     live: BTreeMap<Frame, Hash>,
     /// The newest grid frame whose `BodyState` rows the world model lacks, as [`Key::stale`] (E3).
     stale_rows: Option<Frame>,
+    /// The physics world that stands by for the next copy; and in a copy, where its own goes in the end ([`spare`]).
+    spare: spare::Spare,
+    stands_by: Option<spare::Spare>,
+    /// A copy's base, with its frame ([`CopyFrom::build`]).
+    copy_base: Option<(Frame, Arc<Keyframe>)>,
+    /// The last state a copy kept ([`ReplicaImpl::save_state`]) or went back to, or its base: the next one shares with it.
+    last_kept: Option<Arc<Keyframe>>,
+    /// [`ReplicaImpl::motion_counts`].
+    motion_read: u64,
+    rows_caught_up: u64,
+    /// The cut frame a step off the live history leaves its root out at ([`Self::leave_out_root`]).
+    left_out: Option<Frame>,
     /// The first frame whose live state a late pose's preview wrote ([`Self::preview_late_poses`]; pe-app's coalescer,
     /// @ticket:primordial-engine/pe-app-drain-strike-test-fails-on-a-loaded-machi): from there up the live history is
     /// no cut's, as under my own predicted code (C4), until a rollback, swap or import replaces it from a state that
@@ -1892,6 +2062,14 @@ pub struct ReplicaImpl<W: WorldModel> {
     /// (M2 F6 E) [`Self::with_hold_thread`]: the near-ask re-steps of [`Self::hold_at_async`] run on a thread of their
     /// own, `on_start` first there. `None`: inline, as [`Self::hold_at`].
     hold_thread: Option<HoldThread<W>>,
+    /// Set with it: [`Self::state_makings`]' part that runs on another thread.
+    make_state: Option<MakeState<W>>,
+    /// The physics world a swap just replaced, or the one it brought and that wasn't installed: the caller hands it to
+    /// the job, whose thread frees it ([`crate::rerun::Job::bury`]).
+    leaving: Option<Box<dyn std::any::Any + Send>>,
+    /// (A copy) Which logs the live line had on when the job started, the coupling and the proxy-move log: on in the
+    /// world it hands over ([`Self::hand_over`]).
+    handed_logs: (bool, bool),
     /// The running hold job, if any.
     hold_job: Option<HoldJob<W::Saved>>,
     /// (S2 v1.37) Swapped holds served, those with no copy root to check against, and the hold thread's self-checks.
@@ -2252,9 +2430,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// the world's gravity, origin and rate. Each physical object the world model cannot build, or whose body the
     /// physics refuses, gets no body and counts a fault (2.1); one whose blob this machine lacks is counted apart
     /// ([`AbsentBlobs`]).
-    pub fn new(mut world: W, config: ReplicaConfig) -> Result<ReplicaImpl<W>, PhysicsError> {
-        world.set_local(config.local);
-        let masked = config.masked_jobs;
+    pub fn new(world: W, config: ReplicaConfig) -> Result<ReplicaImpl<W>, PhysicsError> {
         let settings = world.settings();
         let mut physics = PhysicsWorld::new(physics_config(config.physics, &settings, settings.rate)?)?;
         let mut unbuilt = 0;
@@ -2268,13 +2444,32 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 Ok(None) | Err(_) => unbuilt += 1,
             }
         }
+        let mut r = ReplicaImpl::over(world, config, physics);
+        (r.faults, r.absent) = (unbuilt, absent);
+        let root = if r.is_cut_frame(Frame(0)) { r.take_root() } else { None };
+        r.keyframe(Frame(0));
+        if let Some(root) = root {
+            r.live.insert(Frame(0), root);
+        }
+        r.ring.pin([Frame(0)]);
+        r.first = r.ring.get(Frame(0)).cloned().map(|k| (Frame(0), k));
+        r.publish();
+        Ok(r)
+    }
+
+    /// A replica over `world` and `physics` as they are, at frame 0 and with nothing kept: what a copy starts from, which
+    /// brings its own physics and has no history.
+    fn over(mut world: W, config: ReplicaConfig, physics: PhysicsWorld) -> ReplicaImpl<W> {
+        world.set_local(config.local);
+        let masked = config.masked_jobs;
+        let settings = world.settings();
         let domain = world.domain();
         let passes = if config.active_passes {
             hands::Passes::active(config.check_active_passes)
         } else {
             hands::Passes::full()
         };
-        let mut r = ReplicaImpl {
+        ReplicaImpl {
             world,
             physics,
             domain,
@@ -2285,6 +2480,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             frame: Frame(0),
             reached: Frame(0),
             resting_at: None,
+            motion_rows_at: [None; 2],
             vector: Vector::default(),
             horizon: None,
             horizon_regressions: 0,
@@ -2297,6 +2493,13 @@ impl<W: WorldModel> ReplicaImpl<W> {
             ring: Ring::new(),
             live: BTreeMap::new(),
             stale_rows: None,
+            spare: spare::Spare::default(),
+            stands_by: None,
+            copy_base: None,
+            last_kept: None,
+            motion_read: 0,
+            rows_caught_up: 0,
+            left_out: None,
             set_from: None,
             previewed_low: None,
             previewed_ids: BTreeSet::new(),
@@ -2365,7 +2568,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             view: Arc::new(empty_view(domain)),
             kept_view: crate::kept_view::KeptView::default(),
             counters: ViewCounters::default(),
-            faults: unbuilt,
+            faults: 0,
             unreadable: UnreadableRoots::default(),
             #[cfg(test)]
             read_fault: None,
@@ -2380,7 +2583,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             checks: BTreeMap::new(),
             scratch_checks: BTreeMap::new(),
             interactions: InteractionChecks::default(),
-            absent,
+            absent: AbsentBlobs::default(),
             pending: Vec::new(),
             recorded: BTreeMap::new(),
             repairing_since: None,
@@ -2426,6 +2629,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
             reaper: crate::rerun::Reaper::default(),
             hold_thread: None,
             play: live_check::LiveCheck::new(settings.rate),
+            make_state: None,
+            leaving: None,
+            handed_logs: (false, false),
             hold_job: None,
             swapped_holds: 0,
             swapped_unchecked: 0,
@@ -2499,16 +2705,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             swap_wait: None,
             followup_start: false,
             final_waits_on: true,
-        };
-        let root = if r.is_cut_frame(Frame(0)) { r.take_root() } else { None };
-        r.keyframe(Frame(0));
-        if let Some(root) = root {
-            r.live.insert(Frame(0), root);
         }
-        r.ring.pin([Frame(0)]);
-        r.first = r.ring.get(Frame(0)).cloned().map(|k| (Frame(0), k));
-        r.publish();
-        Ok(r)
     }
 
     /// The world model, for reads (tests, the harness).
@@ -3043,7 +3240,12 @@ impl<W: WorldModel> ReplicaImpl<W> {
             self.last_rerun =
                 Some(RerunDone { base: self.rerun_base, frame: job.frame(), vector: job.vector(), root: job.root() });
             let installing = std::time::Instant::now();
-            match self.rerun_install.map_or(Installed::Stale, |install| install(self, swap)) {
+            let installed = self.rerun_install.map_or(Installed::Stale, |install| install(self, swap));
+            // The world that goes is freed where the job ran.
+            if let Some(left) = self.leaving.take() {
+                job.bury(left);
+            }
+            match installed {
                 Installed::Done => {
                     self.resims.swapped(installing.elapsed(), self.reached.0.saturating_sub(self.frame.0));
                     self.reruns.swaps += 1;
@@ -3595,11 +3797,15 @@ impl<W: WorldModel> ReplicaImpl<W> {
 
     /// P4's swap (the note's 3.2; engine-architect's local re-base): the job's copy's state at T, installed as the
     /// live state there, then the live line re-steps T..present on the next advance (at most the swap window).
-    /// - The world save restored and the copy's transfer restored IN PLACE (pe-physics's `restore_transfer`, so the
-    ///   epoch, the registry and every image saved before still hold).
-    /// - C3: my root at T taken from the installed state must be the copy's; otherwise the backup goes back, the live
-    ///   line is unchanged, and the caller counts a fault (a new job would repeat it) and hands the late cuts back to
-    ///   the live line, which finalizes them as `Diverged`.
+    /// - The world save restored, and the copy's own physics world put in the live one's place
+    ///   ([`crate::rerun::SwapPhysics::Handed`]): nothing here goes over it, however large. The epoch and every image
+    ///   saved before still hold, as the two worlds share their registry. The old one goes to [`Self::leaving`]. A
+    ///   masked job's transfer is restored in place instead, with a backup.
+    /// - C3: my root at T must be the copy's: of a handed state, the root its tree has (and, with
+    ///   [`ReplicaConfig::check_handed`], its transfer built anew); of a written one, taken from the live state.
+    ///   Otherwise the live line is unchanged, and the caller counts a fault (a new job would repeat it) and hands the
+    ///   late cuts back to the live line, which finalizes them as `Diverged`.
+    /// - Whatever refuses a handed swap does so before anything of the live line changes.
     /// - The ring's keyframe at T is the installed state's, with the copy's vector; the live history after T goes.
     ///   The keys and `stepped` in [floor, T) stay: that line, without the late entries, still roots the cuts that
     ///   lack them.
@@ -3607,7 +3813,129 @@ impl<W: WorldModel> ReplicaImpl<W> {
     ///   re-step from it when their set has its vector there (C1).
     /// - The copy's vector and root at each grid frame it passed (C2), and its change records from the lowest late
     ///   entry up to T (S5, as a replay's: the next view carries them).
-    pub(crate) fn install(&mut self, swap: crate::rerun::Swap<W::Saved>) -> Installed {
+    pub(crate) fn install(&mut self, mut swap: crate::rerun::Swap<W::Saved>) -> Installed {
+        let mut physics = std::mem::replace(&mut swap.physics, SwapPhysics::Gone);
+        let installed = self.install_from(swap, &mut physics);
+        if let SwapPhysics::Handed(refused) = physics {
+            self.leaving = Some(Box::new(refused));
+        }
+        installed
+    }
+
+    /// Whether a handed state is what the copy rooted at T: its tree's root, and with [`ReplicaConfig::check_handed`]
+    /// the physics its transfer builds.
+    fn handed_checks(&mut self, h: &Handed, t: Frame, root: Hash) -> bool {
+        if h.tree.root() != root || h.tree.frame() != t {
+            return false;
+        }
+        if !self.config.check_handed {
+            return true;
+        }
+        self.reruns.handed_checked += 1;
+        let built = Transfer::from_bytes(&h.transfer)
+            .and_then(|tr| PhysicsWorld::from_transfer_hashed(*h.physics.config(), &tr, &h.global.0));
+        let now = h.physics.save_transfer().map(|tr| tr.to_bytes());
+        built.is_ok()
+            && now.is_ok_and(|now| now[..] == h.transfer[..])
+            && h.physics.physics_hash().is_ok_and(|g| Hash(g) == h.global)
+    }
+
+    /// Whether the coupling log and the proxy-move log are on.
+    fn logs_on(&self) -> (bool, bool) {
+        (self.physics.couplings_on(), self.physics.raw().moves.is_some())
+    }
+
+    /// This copy's physics world, for the live replica to go on with ([`crate::rerun::Handed`]), with what goes over all
+    /// of it made here. This replica keeps an empty one.
+    pub(crate) fn hand_over(&mut self, root: Hash) -> Option<Handed> {
+        let taken = self.taken.as_ref().filter(|k| k.frame == self.frame && k.root == root).map(|k| k.global);
+        let global = taken.map_or_else(|| self.physics.physics_hash().ok().map(Hash), Some)?;
+        let transfer = Bytes::from(self.physics.save_transfer().ok()?.to_bytes());
+        let tree = self.world.own_tree(self.world.save());
+        // On before the save, so that its key holds their state: switched on later they go over the world.
+        let (couplings, moves) = self.handed_logs;
+        if couplings && !self.physics.couplings_on() {
+            self.physics.set_couplings(true);
+        }
+        if moves && self.physics.raw().moves.is_none() {
+            self.physics.set_moves(true);
+        }
+        let prev = self.last_kept.take();
+        let (key, _) = self.physics.save_keyframe(prev.as_deref(), self.config.keyframe_min_resting).ok()?;
+        let empty = PhysicsWorld::new(PhysicsConfig { workers: 1, ..*self.physics.config() }).ok()?;
+        let physics = std::mem::replace(&mut self.physics, empty);
+        self.stands_by = None;
+        Some(Handed { physics, key: Arc::new(key), transfer, global, passes: std::mem::take(&mut self.passes), tree })
+    }
+
+    /// The state [`Self::write_swap`] put in, held at `t`: with the hash the check took ([`Taken`]) and its own transfer.
+    fn hold_written(&mut self, t: Frame, root: Hash, transfer: Option<Transfer>, vector: Vector) {
+        let Some(transfer) = transfer.filter(|_| self.ring.get(t).is_some()) else { return };
+        let taken = self.taken.as_ref().filter(|k| k.frame == t && k.root == root).map(|k| k.global);
+        let Ok(global) = taken.map_or_else(|| self.physics.physics_hash().map(Hash), Ok) else {
+            self.faults += 1;
+            return;
+        };
+        let transfer = Bytes::from(transfer.to_bytes());
+        #[cfg(debug_assertions)]
+        {
+            assert_eq!(self.physics.physics_hash().map(Hash).ok(), Some(global), "the check's hash is the swap's");
+            let now = self.physics.save_transfer().map(|t| t.to_bytes()).ok();
+            assert!(now.is_some_and(|now| now[..] == transfer[..]), "the physics serializes to the swap's transfer");
+        }
+        self.held.insert(root, Held::new(t, self.world.save(), vector, transfer, global, self.epoch));
+    }
+
+    /// A masked job's swap: the copy's state at `t` written into the live state, and its root there checked (C3). A
+    /// history job's first state with it, made from the transfer the job's thread kept, restored in place. `None`, with
+    /// the live state put back, if any of it is refused.
+    #[allow(clippy::type_complexity)]
+    fn write_swap(
+        &mut self,
+        t: Frame,
+        world: &W::Saved,
+        transfer: &Transfer,
+        want: Hash,
+    ) -> Option<Option<(Frame, Key<W::Saved>)>> {
+        let backup =
+            (self.world.save(), self.physics.save_image().ok()?, self.frame, self.vector.clone(), self.stale_rows);
+        let written = self.write_swap_state(t, world, transfer, want);
+        if written.is_none() {
+            self.world.restore(&backup.0);
+            self.faults += u64::from(self.physics.restore_image(&backup.1).is_err());
+            (self.frame, self.vector, self.stale_rows) = (backup.2, backup.3, backup.4);
+        }
+        written
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn write_swap_state(
+        &mut self,
+        t: Frame,
+        world: &W::Saved,
+        transfer: &Transfer,
+        want: Hash,
+    ) -> Option<Option<(Frame, Key<W::Saved>)>> {
+        let first = match self.history.as_ref() {
+            None => None,
+            Some(run) => {
+                let (saved, bytes, _) = run.cell.base.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
+                self.world.restore(&saved);
+                self.physics.restore_transfer(&Transfer::from_bytes(&bytes).ok()?).ok()?;
+                let image = whole_key(self.physics.save_image().ok()?, &self.physics);
+                let vector = Vector::based_on(run.root);
+                Some((run.base, Key { world: saved, vector, image, stale: None, set: false }))
+            }
+        };
+        self.world.restore(world);
+        self.physics.restore_transfer(transfer).ok()?;
+        (self.frame, self.stale_rows) = (t, None);
+        // A failed physics read is refused as a mismatch is: no root of T to install.
+        self.take_root().filter(|root| *root == want)?;
+        Some(first)
+    }
+
+    fn install_from(&mut self, swap: crate::rerun::Swap<W::Saved>, physics: &mut SwapPhysics) -> Installed {
         // The job's low, read before a recheck it carried ends (a recheck alone's is its frame).
         let job_low = self.job_low();
         let t = swap.frame;
@@ -3651,62 +3979,55 @@ impl<W: WorldModel> ReplicaImpl<W> {
         // under another statics generation (`statics_changed`) and whole states below T (`no_grouped_key_at_k`). If
         // either guard is relaxed this clear carries the weight and needs a red of its own.
         self.dropped_tail.clear();
-        let Ok(image) = self.physics.save_image() else { return Installed::Refused };
-        let backup = (self.world.save(), image, self.frame, self.vector.clone(), self.stale_rows);
-        let put_back = |r: &mut ReplicaImpl<W>, b: (W::Saved, WorldImage, Frame, Vector, Option<Frame>)| {
-            r.world.restore(&b.0);
-            r.faults += u64::from(r.physics.restore_image(&b.1).is_err());
-            (r.frame, r.vector, r.stale_rows) = (b.2, b.3, b.4);
-        };
-        // (M2 A4) A history job's swap starts a new history based at its signed frame g: the image's state there is the
-        // first state, as a key of this physics world. Its image is made here from the transfer the job's thread kept,
-        // restored in place, as the swap's own is below; a key from the copy's physics world wouldn't restore here.
-        let history_first = match self.history.as_ref() {
-            None => None,
-            Some(h) => {
-                let base = h.cell.base.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                let Some((saved, transfer, _)) = base else {
-                    put_back(self, backup);
-                    return Installed::Refused;
-                };
-                self.world.restore(&saved);
-                let image = (Transfer::from_bytes(&transfer).ok())
-                    .filter(|tr| self.physics.restore_transfer(tr).is_ok())
-                    .and_then(|_| self.physics.save_image().ok());
-                let Some(image) = image else {
-                    put_back(self, backup);
-                    return Installed::Refused;
-                };
-                let vector = Vector::based_on(h.root);
-                let image = whole_key(image, &self.physics);
-                Some((h.base, Key { world: saved, vector, image, stale: None, set: false }))
-            }
-        };
-        self.world.restore(&swap.world);
-        if self.physics.restore_transfer(&swap.transfer).is_err() {
-            put_back(self, backup);
+        // (b), below: a copy whose ids have a gap from the floor up can't say where its line parts from the live one.
+        let from = self.rerun_base.max(self.floor_frame());
+        if (from.0..t.0).any(|g| !swap.stepped.contains_key(&Frame(g))) {
+            self.reruns.swap_stepped_gap += 1;
             return Installed::Refused;
         }
-        self.frame = t;
-        self.stale_rows = None;
-        // A failed physics read is refused as a mismatch is: no root of T to install.
-        let Some(root) = self.take_root().filter(|r| *r == swap.root) else {
-            put_back(self, backup);
-            return Installed::Refused;
+        let (root, written, handed, history_first) = match std::mem::replace(physics, SwapPhysics::Gone) {
+            SwapPhysics::Handed(h) => {
+                // (M2 A4) A history job's swap starts a new history based at its signed frame g: the image's state there
+                // is the first state, a key of the world that is handed over.
+                let first = self.history.as_ref().map(|run| {
+                    let base = run.cell.base.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
+                    let image = run.cell.key.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
+                    let vector = Vector::based_on(run.root);
+                    Some((run.base, Key { world: base.0, vector, image, stale: None, set: false }))
+                });
+                if first.as_ref().is_some_and(Option::is_none) || !self.handed_checks(&h, t, swap.root) {
+                    *physics = SwapPhysics::Handed(h);
+                    return Installed::Refused;
+                }
+                let Handed { physics: mut new, key, transfer, global, passes, tree } = *h;
+                let found = self.passes.hand_on();
+                self.passes.go_on_from(passes);
+                new.take_place_of(&mut self.physics);
+                let old = std::mem::replace(&mut self.physics, new);
+                // It stands by for the next copy; where another does, it is freed where the job ran.
+                self.leaving = self.spare.put(old, found).map(|old| Box::new(old) as _);
+                self.world.restore(&swap.world);
+                (self.frame, self.stale_rows) = (t, None);
+                self.last_global = Some(global);
+                self.taken = Some(Taken { frame: t, root: swap.root, global });
+                self.shadow_note(t);
+                (swap.root, None, Some((key, transfer, global, tree)), first.flatten())
+            }
+            SwapPhysics::Written(transfer) => {
+                let Some(first) = self.write_swap(t, &swap.world, &transfer, swap.root) else {
+                    return Installed::Refused;
+                };
+                (swap.root, Some(transfer), None, first)
+            }
+            SwapPhysics::Gone => return Installed::Refused,
         };
         // (b) (@engine-architect, @fable-reviewer): from the floor up, the first frame where the copy applied other ids
         // than the live line did (a deferred change, R2, or one reported below a standing T, which the live line only
         // rolled back to T for). From there the swap is that roll-back done elsewhere: the copy's ids replace the live
         // ones up to T, and every state the live line kept in (d, T) goes, being the old line's (its keys, live roots,
         // live transfers and signature heads), as an inline roll-back to d would have left it.
-        // The key at d is the state before d's entries apply, the same on both lines, so it stays. A copy whose ids
-        // have a gap there can't say, so the swap is refused (counted). None differ: a P3 swap, as before (b).
-        let from = self.rerun_base.max(self.floor_frame());
-        if (from.0..t.0).any(|g| !swap.stepped.contains_key(&Frame(g))) {
-            put_back(self, backup);
-            self.reruns.swap_stepped_gap += 1;
-            return Installed::Refused;
-        }
+        // The key at d is the state before d's entries apply, the same on both lines, so it stays. None differ: a P3
+        // swap, as before (b).
         let d = (from.0..t.0).map(Frame).find(|g| swap.stepped.get(g) != self.stepped.get(g));
         if let Some(d) = d {
             for (g, ids) in swap.stepped.range(d..t) {
@@ -3856,31 +4177,21 @@ impl<W: WorldModel> ReplicaImpl<W> {
             self.ring.pin([]);
             self.ring.drop_range(Frame(0), Frame(t.0 + 1));
         }
-        self.keyframe(t);
-        self.forget_after(t);
-        self.live.insert(t, root);
-        if self.ring.get(t).is_some() {
-            // The root just checked covers this hash, so a failure here is a fault, as `keyframe`'s is. The check took it
-            // (`take_root`'s `taken`): the held state reuses it rather than hashing the same physics state again on the
-            // driver (@engine-architect's (i) on the swap tick, 2026-12-09). Its transfer is the swap's, which the physics
-            // was just restored from.
-            let taken = self.taken.as_ref().filter(|k| k.frame == t && k.root == root).map(|k| k.global);
-            let made = taken.map_or_else(|| self.physics.physics_hash().map(Hash), Ok);
-            #[cfg(debug_assertions)]
-            if let Ok(global) = &made {
-                let again = self.physics.physics_hash().map(Hash);
-                assert_eq!(again.ok(), Some(*global), "the check's hash is the swap's");
-                let now = self.physics.save_transfer().map(|t| t.to_bytes()).ok();
-                assert!(now == Some(swap.transfer.to_bytes()), "the physics serializes to the swap's transfer");
+        match handed {
+            Some((image, transfer, global, tree)) => {
+                let key = Key { world: self.world.save(), vector: self.vector.clone(), image, stale: None, set: false };
+                self.ring.insert(t, key);
+                self.forget_after(t);
+                self.live.insert(t, root);
+                let (world, vector) = (self.world.save(), swap.vector.clone());
+                let held = Held { frame: t, world, vector, transfer, global, epoch: self.epoch, tree: tree.into() };
+                self.held.insert(root, held);
             }
-            match made {
-                Ok(global) => {
-                    let transfer = Bytes::from(swap.transfer.to_bytes());
-                    let (world, vector) = (self.world.save(), swap.vector.clone());
-                    let held = Held { frame: t, world, vector, transfer, global, epoch: self.epoch };
-                    self.held.insert(root, held);
-                }
-                Err(_) => self.faults += 1,
+            None => {
+                self.keyframe(t);
+                self.forget_after(t);
+                self.live.insert(t, root);
+                self.hold_written(t, root, written, swap.vector.clone());
             }
         }
         if let Some(h) = &history {
@@ -4757,13 +5068,12 @@ impl<W: WorldModel> ReplicaImpl<W> {
     where
         W: Clone,
     {
-        let mut r = ReplicaImpl::new(self.world.clone(), self.config.clone())?;
-        // `new` took a root at frame 0 of the present, which writes the physics rows into the world: put the saved
-        // world in its place.
-        r.world.restore(saved);
-        let settings = r.world.settings();
-        let config = physics_config(r.config.physics, &settings, settings.rate)?;
-        r.physics = PhysicsWorld::from_transfer_hashed(config, transfer, &global.0)?;
+        let mut world = self.world.clone();
+        world.restore(saved);
+        let settings = world.settings();
+        let config = physics_config(self.config.physics, &settings, settings.rate)?;
+        let physics = PhysicsWorld::from_transfer_hashed(config, transfer, &global.0)?;
+        let mut r = ReplicaImpl::over(world, self.config.clone(), physics);
         // Off the live history for good, as `root_of_set`'s re-step is: no prediction starts or runs in the copy, so
         // its roots are every member's, never the local author's preview (@design-reviewer's F1).
         r.world.set_scratch(true);
@@ -4806,9 +5116,11 @@ impl<W: WorldModel> ReplicaImpl<W> {
             // P6: a state a swapped-in copy saved, through that copy's registry.
             BaseKind::Swapped => {
                 let state = self.rerun_states.get(&k)?;
-                let physics = SeedPhysics::Image(state.image.clone(), state.registry.clone());
+                let physics = SeedPhysics::Copy(state.image.clone(), state.registry.clone());
                 let (saved, vector) = (state.world.clone(), state.vector.clone());
                 return Some(CopyFrom {
+                    spare: self.spare.clone(),
+                    logs: self.logs_on(),
                     world,
                     config,
                     saved,
@@ -4828,6 +5140,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let physics = SeedPhysics::Key(key.image.clone(), Arc::new(self.physics.registry_snapshot()));
         let (saved, stale, vector) = (key.world.clone(), key.stale, key.vector.clone());
         Some(CopyFrom {
+            spare: self.spare.clone(),
+            logs: self.logs_on(),
             world,
             config,
             saved,
@@ -4878,14 +5192,21 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.frame
     }
 
+    /// The next step takes no root at `at`, a cut off the live history whose root nobody reads: what scripts read there is
+    /// written, as at the live line's unsigned cuts ([`ReplicaConfig::skip_unsigned_roots`], which this needs). A root
+    /// covers the whole world, ten times a second of a re-run.
+    pub(crate) fn leave_out_root(&mut self, at: Option<Frame>) {
+        self.left_out = at;
+    }
+
     /// The scratch records a step with `live = false` keeps, cleared (S7 row 4b: the off-loop copy reads none).
-    /// This state's world save and physics image, for a re-run copy's own kept states (P3).
-    /// The image keeps no marks ([`WorldImage::forget_marks`]): a copy makes no grouped save against an earlier one, and
-    /// a swap hands the image over, where they would keep the base keyframe's groups alive after the ring let them go.
-    pub(crate) fn save_state(&mut self) -> Option<(W::Saved, WorldImage)> {
-        let mut image = self.physics.save_image().ok()?;
-        image.forget_marks();
-        Some((self.world.save(), image))
+    /// This state's world save and physics keyframe, for a re-run copy's own kept states (P3). What rested since the state
+    /// kept before it, or since the copy's base, is shared with that one: a state costs what moved.
+    pub(crate) fn save_state(&mut self) -> Option<(W::Saved, Arc<Keyframe>)> {
+        let key = self.physics.save_keyframe(self.last_kept.as_deref(), self.config.keyframe_min_resting).ok()?.0;
+        let key = Arc::new(key);
+        self.last_kept = Some(key.clone());
+        Some((self.world.save(), key))
     }
 
     /// Back to a state of this replica's own physics world, saved at `k` with `vector` ([`Self::save_state`]): a
@@ -4896,10 +5217,11 @@ impl<W: WorldModel> ReplicaImpl<W> {
         &mut self,
         k: Frame,
         world: &W::Saved,
-        image: &WorldImage,
+        image: &Arc<Keyframe>,
         vector: &Vector,
     ) -> Result<(), PhysicsError> {
-        self.physics.restore_image(image)?;
+        self.physics.restore_keyframe(image)?;
+        self.last_kept = Some(image.clone());
         self.world.restore(world);
         self.frame = k;
         self.vector = vector.clone();
@@ -5464,6 +5786,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
             return None;
         }
         let key = self.ring.get(frame)?.clone();
+        if let Some((root, _, world)) = self.saved_root(frame, &key.world, &key.image) {
+            return Some((root, world));
+        }
         let live = (self.world.save(), self.physics.save_image().ok()?, self.frame, self.taken.take(), self.stale_rows);
         // A scratch region: the coupling log stays out of it and goes back as it was (L4's (a)).
         let log = self.physics.suspend_couplings();
@@ -5503,8 +5828,31 @@ impl<W: WorldModel> ReplicaImpl<W> {
         root
     }
 
+    /// The root of a kept state, its physics hash, and its world with its rows written, from the state alone: the physics
+    /// isn't touched ([`write_saved_rows`]). A copy starts each from its last one. `None` where it can't be had that way: a whole keyframe, or the root log wants the
+    /// state's groups.
+    fn saved_root(&mut self, _frame: Frame, world: &W::Saved, image: &Arc<Keyframe>) -> Option<(Hash, Hash, W::Saved)> {
+        #[cfg(test)]
+        if self.read_fault == Some(_frame) {
+            return None;
+        }
+        if self.root_log.is_some() || self.masked.is_some() {
+            return None;
+        }
+        let live = self.world.save();
+        self.world.restore(world);
+        let last = self.sig_roots.last.take();
+        let rooted = write_saved_rows(&mut self.world, image, last.as_ref());
+        let _ = self.world.take_cut_leaves();
+        let state = rooted.as_ref().map(|r| (self.world.root(), r.global, r.world.clone()));
+        self.world.restore(&live);
+        // The live line's is the signing thread's.
+        self.sig_roots.last = if self.sig_roots_on() { last } else { rooted.or(last) };
+        state
+    }
+
     /// (M2 F1, 4d) The signature interval: `sig_every` rounded to the cut grid ([`pe_seams::sig_interval`]).
-    fn sig_interval(&self) -> u64 {
+    pub(crate) fn sig_interval(&self) -> u64 {
         pe_seams::sig_interval(self.config.sig_every, self.config.cut_every)
     }
 
@@ -6229,14 +6577,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
             self.phys_log_from = c;
         }
         self.lineage += 1;
-        let held = Held {
-            frame: c,
-            world: self.world.save(),
-            vector: self.vector.clone(),
-            transfer: Bytes::from(transfer.to_bytes()),
-            global: Hash(global),
-            epoch: self.epoch,
-        };
+        let transfer = Bytes::from(transfer.to_bytes());
+        let held = Held::new(c, self.world.save(), self.vector.clone(), transfer, Hash(global), self.epoch);
         self.held.insert(root, held);
         // Below `c`, the imported history replaced mine: what the views carried there is retracted (Low 3).
         let kept = self.played.split_off(&c);
@@ -6480,6 +6822,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             transfer: out.transfer,
             global: out.global,
             epoch: self.epoch,
+            tree: out.tree.into(),
         };
         if self.held_here(&out.root).is_none() {
             self.held.insert(out.root, held);
@@ -6803,68 +7146,171 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// (M2 F6 E, @engine-architect's ruling on the donor's hitch) [`Self::hold_at`] with the near-ask re-step on a
     /// thread of its own ([`Self::with_hold_thread`]): an ask below the time floor, where the ring is sparse, is
     /// re-stepped there from copies of its bases and the set's entries, made here, so nothing the live line does while
-    /// it runs changes what it steps. Every other candidate (a held root, a state kept at its own frame, or one above
-    /// the floor, where the young ring is dense) answers at once, as [`Self::hold_at`]. `Pending` until
-    /// [`Self::hold_done`] gives the job's answer; meanwhile the first cheap candidate that passes is held as its
-    /// fallback. Without the thread, [`Self::hold_at`] itself.
+    /// it runs changes what it steps. So is every other state that isn't held yet: a kept one takes no step, but its
+    /// root, its transfer and its tree each go over the whole world. A held root answers at once. `Pending` until
+    /// [`Self::hold_done`] gives the job's answer. Without the thread, [`Self::hold_at`] itself.
     pub fn hold_at_async(&mut self, at_or_below: Frame, at_least: Option<Frame>, source: &dyn EntrySource) -> HoldAt {
-        let Some((on_start, spawn)) = self.hold_thread else {
+        if self.hold_thread.is_none() {
             return self.hold_within(at_or_below, at_least, source);
-        };
+        }
         self.cancel_hold();
         self.release_images();
-        if let Some(held) = self.hold_over_late(at_or_below, at_least, source) {
-            return held;
+        let mismatches = self.swapped_checks.mismatches.load(Ordering::Relaxed);
+        if SERVE_OVER_LATE {
+            // Should none of them be had after all, the ask is to come again: never refused for this (1c-1).
+            let over = self.over_late_candidates(at_or_below, at_least, source);
+            let again = HoldAt::NotYet { retry_after_frames: u64::from(self.rate.hz()) };
+            if let Some(answer) = self.hold_first(over, [None, None], Some((again, mismatches)), source) {
+                if let Some(job) = self.hold_job.as_mut() {
+                    job.ordinary = Some((at_or_below, at_least));
+                }
+                return answer;
+            }
         }
+        self.hold_ordinary(at_or_below, at_least, None, source)
+    }
+
+    /// [`Self::hold_at_async`] without the states over a pending late entry. `otherwise`: what is answered, by
+    /// [`Self::hold_failed`]'s rule, where there is nothing to hold.
+    fn hold_ordinary(
+        &mut self,
+        at_or_below: Frame,
+        at_least: Option<Frame>,
+        otherwise: Option<(HoldAt, u64)>,
+        source: &dyn EntrySource,
+    ) -> HoldAt {
+        let mismatches = self.swapped_checks.mismatches.load(Ordering::Relaxed);
         let (candidates, near, swapped) = match self.hold_candidates(at_or_below, at_least, true, true, source) {
             Ok(found) => found,
             Err(HoldAt::Pending) => {
                 self.hold_wait = Some((at_or_below, at_least));
                 return HoldAt::Pending;
             }
+            Err(HoldAt::Nothing) => return self.hold_failed(otherwise),
             Err(answer) => return answer,
         };
-        let below_floor = near.is_some_and(|g| g < self.base_frame());
-        let mut job = None;
+        let near = near.filter(|g| *g < self.base_frame());
+        let (swapped, on_fail) = swapped.map_or((None, None), |(g, answer)| (Some(g), answer));
+        let on_fail = on_fail.map(|answer| (answer, mismatches)).or(otherwise);
+        self.hold_first(candidates, [near, swapped], on_fail.clone(), source)
+            .unwrap_or_else(|| self.hold_failed(on_fail))
+    }
+
+    /// The first of `candidates` that can be had, at most [`HOLD_TRIES`] of them: a held root answers at once, and any
+    /// other state is put together on the hold's thread, from the state kept at its frame ([`Self::kept_seed`]) or a
+    /// re-step to it ([`Self::hold_seed`]), with the candidates after it as the job's fallback. `stepped`: the
+    /// near-ask frame below the floor and a swapped hold's, which are never stepped on this thread. Any other with no
+    /// makings, or no thread to be had, is held here ([`Self::try_hold`]). `None` when none of them can be had.
+    fn hold_first(
+        &mut self,
+        candidates: Vec<(Frame, Option<Hash>, Vector)>,
+        stepped: [Option<Frame>; 2],
+        on_fail: Option<(HoldAt, u64)>,
+        source: &dyn EntrySource,
+    ) -> Option<HoldAt> {
         let mut rest = candidates.into_iter().take(HOLD_TRIES);
-        for (f, held, vector) in rest.by_ref() {
-            // (S2 v1.37) A swapped hold is always re-stepped on the job's thread, never on this one (fable's 3).
-            let swapped_here = swapped.as_ref().is_some_and(|(g, _)| *g == f) && held.is_none();
-            if (below_floor && Some(f) == near && held.is_none()) || swapped_here {
-                // The near-ask frame below the floor: its makings are copied here and stepped on the job's thread.
-                let checked = swapped_here.then(|| self.rerun_passed.get(&f).is_some_and(|(v, _)| *v == vector));
-                if let Some(heads) = self.hold_checked(f, held, &vector, source)
-                    && let Some(started) = spawn(self, f, &heads, vector, source, on_start)
-                {
-                    job = Some((f, heads, started, checked));
-                    break;
+        while let Some((f, held, vector)) = rest.next() {
+            if held.is_none()
+                && let Some((on_start, spawn)) = self.hold_thread
+            {
+                let swapped =
+                    (stepped[1] == Some(f)).then(|| self.rerun_passed.get(&f).is_some_and(|(v, _)| *v == vector));
+                let Some(heads) = self.hold_checked(f, held, &vector, source) else { continue };
+                // The candidates after it are checked only should every base fail (@engine-architect). A swapped hold's
+                // are outside the span: the live line's own states (fable's Low 3).
+                if let Some(Ok((handle, out, stop))) = spawn(self, f, &heads, vector.clone(), source, on_start) {
+                    let (epoch, fallback) = (self.epoch, rest.collect());
+                    let ordinary = None;
+                    self.hold_job = Some(HoldJob {
+                        target: f,
+                        swapped,
+                        on_fail,
+                        heads,
+                        epoch,
+                        fallback,
+                        ordinary,
+                        out,
+                        stop,
+                        handle,
+                    });
+                    return Some(HoldAt::Pending);
+                }
+                if stepped.contains(&Some(f)) {
+                    continue;
+                }
+            }
+            if let Some((f, root, heads)) = self.try_hold(f, held, vector, source) {
+                return Some(HoldAt::Held(f, root, heads));
+            }
+        }
+        None
+    }
+
+    /// (Fault bundles) The newest state [`Self::hold_at`] would find at or below `at_or_below`, as makings for another
+    /// thread: what this one does is copy a kept state's pointers, and neither a hold in progress nor what is held is
+    /// touched. Without the hold thread's setting ([`Self::with_hold_thread`]) the state is made here first.
+    pub fn state_makings(&mut self, at_or_below: Frame, source: &dyn EntrySource) -> Option<StateMakings> {
+        let mut candidates = self.over_late_candidates(at_or_below, None, source);
+        candidates.extend(self.hold_candidates(at_or_below, None, false, false, source).map_or(Vec::new(), |c| c.0));
+        for (f, held, vector) in candidates.into_iter().take(HOLD_TRIES) {
+            let Some(heads) = self.hold_checked(f, held, &vector, source) else { continue };
+            if let Some(make) = self.make_state {
+                // A held root whose tree isn't built yet is passed over for the state kept at its frame.
+                if let Some(h) = held.and_then(|root| self.held_here(&root)).filter(|h| h.tree.get().is_some()) {
+                    let made = self.made_state(h);
+                    return Some(StateMakings { frame: f, heads, make: Box::new(move || Some(made)) });
+                }
+                if let Some(make) = make(self, f, &heads, vector, source) {
+                    return Some(StateMakings { frame: f, heads, make });
                 }
                 continue;
             }
-            if let Some(found) = self.try_hold(f, held, vector, source) {
-                return HoldAt::Held(found.0, found.1, found.2);
+            if let Some((f, root, heads)) = self.try_hold(f, held, vector, source)
+                && let Some(h) = self.held_here(&root)
+            {
+                let made = self.made_state(h);
+                return Some(StateMakings { frame: f, heads, make: Box::new(move || Some(made)) });
             }
         }
-        let on_fail = swapped.and_then(|(_, answer)| answer);
-        let Some((g, heads, started, swapped)) = job else { return on_fail.unwrap_or(HoldAt::Nothing) };
-        // The fallback, should every base fail: the cheaper candidates below it, checked only then (@engine-architect).
-        // (S2 v1.37) A swapped hold's too: they are outside the span (`replaced_at` filtered them), the live line's own
-        // states, as before the swapped hold (fable's Low 3).
-        let mut fallback: Vec<_> = rest.collect();
-        let mismatches = self.swapped_checks.mismatches.load(Ordering::Relaxed);
-        match started {
-            Ok((handle, out, stop)) => {
-                let epoch = self.epoch;
-                let on_fail = on_fail.map(|answer| (answer, mismatches));
-                let job = HoldJob { target: g, swapped, on_fail, heads, epoch, fallback, out, stop, handle };
-                self.hold_job = Some(job);
-                HoldAt::Pending
-            }
-            Err(_) => {
-                let found = fallback.drain(..).find_map(|(f, held, vector)| self.try_hold(f, held, vector, source));
-                found.map_or(on_fail.unwrap_or(HoldAt::Nothing), |(f, root, heads)| HoldAt::Held(f, root, heads))
-            }
+        None
+    }
+
+    /// A held state's parts, shared.
+    fn made_state(&self, h: &Held<W::Saved>) -> MadeState {
+        let tree = h.tree.get_or_init(|| self.world.own_tree(h.world.clone())).clone();
+        let physics = PhysicsImage { domain: self.domain, frame: h.frame, global: h.global, bytes: h.transfer.clone() };
+        MadeState { tree, physics }
+    }
+
+    /// The makings of the state kept at `f` itself, which needs no step, only its root taken: `None` where none is kept
+    /// that stepped exactly `set`, or where it is a replaced line's or a preview's.
+    fn kept_seed(&self, f: Frame, set: &Vector) -> Option<HoldSeed<W>>
+    where
+        W: Clone,
+    {
+        if self.replaced_at(f) || self.preview_at_or_below(f) {
+            return None;
         }
+        let first = self.first.as_ref().filter(|(k, _)| *k == f).map(|(_, key)| key);
+        let key =
+            self.ring.get(f).or_else(|| self.derived.get(&f)).or(first).filter(|key| !key.set && key.vector == *set)?;
+        let base = CopyFrom {
+            spare: self.spare.clone(),
+            logs: self.logs_on(),
+            world: self.world.clone(),
+            config: self.config.clone(),
+            saved: key.world.clone(),
+            physics: SeedPhysics::Key(key.image.clone(), Arc::new(self.physics.registry_snapshot())),
+            frame: f,
+            stale: None,
+            vector: key.vector.clone(),
+            // It takes no step.
+            runner: None,
+            #[cfg(test)]
+            fault: None,
+        };
+        let (bases, set) = (vec![base], set.clone());
+        Some(HoldSeed { bases, entries: BTreeMap::new(), target: f, set, expect: None, checks: None })
     }
 
     /// The makings of a re-step to `g` with the set `heads` names (its vector `set`), copied in: each base below `g`
@@ -6882,6 +7328,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
     where
         W: Clone,
     {
+        if let Some(kept) = self.kept_seed(g, &set) {
+            return Some(kept);
+        }
         let runner_fork = || match self.runner.as_deref() {
             Some(live) => match live.fork_runner() {
                 Some(fork) => Some(Some(fork)),
@@ -6902,10 +7351,12 @@ impl<W: WorldModel> ReplicaImpl<W> {
                     continue;
                 }
                 bases.push(CopyFrom {
+                    spare: self.spare.clone(),
+                    logs: self.logs_on(),
                     world: self.world.clone(),
                     config: self.config.clone(),
                     saved: state.world.clone(),
-                    physics: SeedPhysics::Image(state.image.clone(), state.registry.clone()),
+                    physics: SeedPhysics::Copy(state.image.clone(), state.registry.clone()),
                     frame: k,
                     stale: None,
                     vector: state.vector.clone(),
@@ -6926,6 +7377,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 continue;
             }
             bases.push(CopyFrom {
+                spare: self.spare.clone(),
+                logs: self.logs_on(),
                 world: self.world.clone(),
                 config: self.config.clone(),
                 saved: key.world.clone(),
@@ -6987,7 +7440,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             let mut slot = job.out.lock().unwrap_or_else(|e| e.into_inner());
             match &*slot {
                 None => return None,
-                Some(None) if !job.fallback.is_empty() => return None,
+                Some(None) if !job.fallback.is_empty() || job.ordinary.is_some() => return None,
                 Some(None) => {
                     *slot = None;
                     drop(slot);
@@ -7032,14 +7485,27 @@ impl<W: WorldModel> ReplicaImpl<W> {
         }
         let failed = self.hold_job.as_ref().is_some_and(|job| {
             job.epoch == self.epoch
-                && !job.fallback.is_empty()
+                && (!job.fallback.is_empty() || job.ordinary.is_some())
                 && matches!(*job.out.lock().unwrap_or_else(|e| e.into_inner()), Some(None))
         });
         if failed && let Some(job) = self.hold_job.take() {
-            let found = job.fallback.into_iter().find_map(|(f, held, vector)| self.try_hold(f, held, vector, source));
-            let failed = self.hold_failed(job.on_fail);
-            let found = found.map_or(failed, |(f, root, heads)| HoldAt::Held(f, root, heads));
-            self.hold_answer = Some((found, self.epoch));
+            match self.hold_first(job.fallback, [None, None], job.on_fail.clone(), source) {
+                Some(HoldAt::Pending) => {
+                    if let Some(next) = self.hold_job.as_mut() {
+                        next.ordinary = job.ordinary;
+                    }
+                }
+                Some(answer) => self.hold_answer = Some((answer, self.epoch)),
+                None => {
+                    let answer = match job.ordinary {
+                        Some((at_or_below, at_least)) => self.hold_ordinary(at_or_below, at_least, job.on_fail, source),
+                        None => self.hold_failed(job.on_fail),
+                    };
+                    if answer != HoldAt::Pending {
+                        self.hold_answer = Some((answer, self.epoch));
+                    }
+                }
+            }
         }
     }
 
@@ -7051,6 +7517,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         W::Saved: 'static,
     {
         self.hold_thread = Some((on_start, spawn_hold::<W>));
+        self.make_state = Some(make_state::<W>);
         self
     }
 
@@ -7506,6 +7973,10 @@ impl<W: WorldModel> ReplicaImpl<W> {
         Some(v)
     }
 
+    pub(crate) fn cut_every(&self) -> u64 {
+        self.config.cut_every.max(1)
+    }
+
     fn is_cut_frame(&self, f: Frame) -> bool {
         f.0.is_multiple_of(self.config.cut_every)
     }
@@ -7563,20 +8034,23 @@ impl<W: WorldModel> ReplicaImpl<W> {
             return None;
         }
         let started = std::time::Instant::now();
+        // The copy's world is the live one since its swap, so its kept state goes back as a rollback's does: what rested
+        // since stays where it is.
         let st = self.rerun_states.get(&k)?;
-        let copy = PhysicsWorld::from_image_with(*self.physics.config(), &st.image, &st.registry).ok()?;
-        let transfer = copy.save_transfer().ok()?;
-        let (world, vector) = (st.world.clone(), st.vector.clone());
-        let image = self.physics.save_image().ok()?;
-        let backup = (self.world.save(), image);
+        let (world, vector, image) = (st.world.clone(), st.vector.clone(), st.image.clone());
+        let newest = self.ring.at_or_before(self.frame).map(|(_, key)| key.image.clone());
+        let (now, _) = self.physics.save_keyframe(newest.as_deref(), self.config.keyframe_min_resting).ok()?;
+        let backup = (self.world.save(), now);
+        // The state's root, from the state alone where it can be had: before anything of the live line changes.
+        let known = self.saved_root(k, &world, &image);
         self.world.restore(&world);
         let stale = self.stale_rows;
         let put_back = |r: &mut ReplicaImpl<W>| {
             r.world.restore(&backup.0);
-            r.faults += u64::from(r.physics.restore_image(&backup.1).is_err());
+            r.faults += u64::from(r.physics.restore_keyframe(&backup.1).is_err());
             r.stale_rows = stale;
         };
-        if self.physics.restore_transfer(&transfer).is_err() {
+        if self.physics.restore_keyframe(&image).is_err() {
             put_back(self);
             return None;
         }
@@ -7588,7 +8062,17 @@ impl<W: WorldModel> ReplicaImpl<W> {
         // the state there (@fable-reviewer), as the swapped hold reads the same map. The refusal leaves the same
         // side effects the install's own root refusal does.
         // A failed physics read takes no root there to lower onto: put back, as a mismatch is (a fault, counted).
-        let Some(root) = self.take_root_at(k) else {
+        let root = match known {
+            Some((root, global, rooted)) => {
+                self.world.restore(&rooted);
+                (self.last_global, self.stale_rows) = (Some(global), None);
+                self.taken = Some(Taken { frame: k, root, global });
+                self.shadow_note(k);
+                Some(root)
+            }
+            None => self.take_root_at(k),
+        };
+        let Some(root) = root else {
             put_back(self);
             return None;
         };
@@ -7757,15 +8241,28 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// One resting body a frame, going round, against the image the saved states share for it
     /// ([`PhysicsWorld::check_resting`]): a write that marked nothing would otherwise stand in every later state and its
     /// signed value. One that differs is a fault, and the next state is saved afresh. A grouped save refused since the
-    /// last check is one too.
+    /// last check is one too, and so is a wrong entry that the trees and rows of the states signed since then found in
+    /// themselves.
     fn check_a_resting_body(&mut self) {
+        let (compared, wrong) = self.world.take_kept_check();
+        self.reruns.leaves_checked += compared;
+        self.reruns.leaves_wrong += wrong;
+        self.faults += wrong;
+        let spare = self.spare.take_check();
+        self.reruns.resting_checked += spare.resting.0;
+        self.reruns.resting_wrong += spare.resting.1;
+        self.reruns.leaves_checked += spare.leaves.0;
+        self.reruns.leaves_wrong += spare.leaves.1;
+        self.faults += spare.resting.1 + spare.leaves.1;
         match self.physics.check_resting(self.resting_at, 1) {
             Ok(c) => {
                 self.resting_at = c.next;
                 self.reruns.resting_checked += c.compared as u64;
                 let wrong = c.wrong.len() as u64 + u64::from(c.refused_saves);
                 self.reruns.resting_wrong += wrong;
-                self.faults += wrong;
+                self.reruns.leaves_checked += c.leaves as u64;
+                self.reruns.leaves_wrong += c.wrong_leaves as u64;
+                self.faults += wrong + c.wrong_leaves as u64;
             }
             Err(_) => self.faults += 1,
         }
@@ -8311,17 +8808,20 @@ impl<W: WorldModel> ReplicaImpl<W> {
         // asks for a root there since the vote's retirement (M2 F6). Its rows go unwritten as E3's do, and its keyframe
         // isn't owed: nothing will root it. A history job's base keeps its cut's root and rows, which the bundle-only
         // diff compares.
-        let unsigned = live
-            && !owed
+        // Nor a copy at a cut its caller has no use for ([`Self::leave_out_root`]).
+        let left_out = self.left_out.take() == Some(next) && !live;
+        let unsigned = (left_out || live && !owed && !sig && !at_base)
             && self.config.skip_unsigned_roots
             && !self.config.masked_jobs
-            && self.is_cut_frame(next)
-            && !sig
-            && !at_base;
+            && self.is_cut_frame(next);
         if owed || unsigned {
             self.stale_rows = Some(next);
             self.shadow_owe(next);
-            if self.world.scripted() {
+            // In a world without scripts too: it costs what moved, and a code commit at the next frame can make it scripted.
+            // Its rows then never have to be caught up from an older state, which would cost the whole world. Not where a
+            // mask may keep bodies out of the physics.
+            let masked = self.config.masked_jobs || self.physics.parked().is_some();
+            if self.world.scripted() || !masked {
                 self.write_motion(next);
             }
         }
@@ -8799,7 +9299,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
     ///
     /// It serializes no transfer of the physics. A snapshot of the state makes its own ([`Self::scratch_finish`]), and a
     /// swap brings one.
-    fn take_root_at(&mut self, frame: Frame) -> Option<Hash> {
+    pub(crate) fn take_root_at(&mut self, frame: Frame) -> Option<Hash> {
         let probe = self.costs.is_some();
         let at = || probe.then(std::time::Instant::now);
         let t_rows = at();
@@ -8893,10 +9393,78 @@ impl<W: WorldModel> ReplicaImpl<W> {
             self.note_unreadable(at);
             return;
         }
-        match motion_rows(&self.physics, &self.world.hands()) {
+        let hands = self.world.hands();
+        // The rows held are those of the last write or newer ones, so a body that hasn't changed since a state of this line
+        // at or before that write has its row. An older state only names more bodies. A copy has only its base.
+        let base = self.copy_base.as_ref().map(|(at, key)| (*at, key));
+        let since = self.world.motion_at().and_then(|c| {
+            let kept = self.ring.at_or_before(c).map(|(_, key)| &key.image);
+            kept.or_else(|| base.filter(|(at, _)| *at <= c).map(|(_, key)| key))
+        });
+        let Some(changed) = since.and_then(|key| self.physics.changed_from(key)) else {
+            match motion_rows(&self.physics, &hands) {
+                Ok(rows) => {
+                    self.motion_read += rows.len() as u64;
+                    self.world.write_motion(&rows, at);
+                }
+                Err(_) => self.note_unreadable(at),
+            }
+            return;
+        };
+        self.motion_read += changed.len() as u64;
+        let row = |id: ObjectId| {
+            let bound = self.physics.has_body(id) && has_row(&self.physics, &hands, id);
+            Ok((id, bound.then(|| body_row(&self.physics, id, [0; 32])).transpose()?))
+        };
+        match changed.into_iter().map(row).collect::<Result<Vec<_>, PhysicsError>>() {
+            Ok(rows) => self.world.write_motion_of(&rows, at),
+            Err(_) => self.note_unreadable(at),
+        }
+        if self.config.check_kept_view {
+            let anew = motion_rows(&self.physics, &hands).unwrap_or_default();
+            assert!(self.world.motion_is(&anew), "cut {}: a body changed and its row wasn't written", at.0);
+        }
+        self.check_motion_rows(at, &hands);
+    }
+
+    /// A few of the bodies' rows as [`Self::write_motion`] left them, and as many of the rows there are, against the physics,
+    /// going round: a change it wasn't told of would otherwise be read by scripts here and by nobody else. A wrong one is a
+    /// fault, and every row is written.
+    fn check_motion_rows(&mut self, at: Frame, hands: &[HandRow]) {
+        const COMPARED: usize = 4;
+        let bodies = self.physics.objects_after(self.motion_rows_at[0], COMPARED);
+        let rows = self.world.motion_rows_after(self.motion_rows_at[1], COMPARED);
+        self.motion_rows_at = [&bodies, &rows].map(|ids| ids.last().copied().filter(|_| ids.len() == COMPARED));
+        let compared = (bodies.len() + rows.len()) as u64;
+        let ids: BTreeSet<ObjectId> = bodies.into_iter().chain(rows).collect();
+        let right = |id: &ObjectId| {
+            let row = has_row(&self.physics, hands, *id).then(|| body_row(&self.physics, *id, [0; 32]).ok()).flatten();
+            self.world.motion_row_is(*id, row)
+        };
+        let wrong = ids.iter().filter(|id| !right(id)).count() as u64;
+        self.faults += wrong;
+        // Nobody reads a copy's own counts once its job has ended: the live replica collects them where it does what stands by.
+        match &self.stands_by {
+            Some(spare) => spare.note_rows(compared, wrong),
+            None => {
+                self.reruns.leaves_checked += compared;
+                self.reruns.leaves_wrong += wrong;
+            }
+        }
+        if wrong == 0 {
+            return;
+        }
+        match motion_rows(&self.physics, hands) {
             Ok(rows) => self.world.write_motion(&rows, at),
             Err(_) => self.note_unreadable(at),
         }
+    }
+
+    /// The bodies [`Self::write_motion`] has looked at, and how often [`Self::catch_up_rows`] went back for a whole cut's
+    /// rows.
+    #[doc(hidden)]
+    pub fn motion_counts(&self) -> (u64, u64) {
+        (self.motion_read, self.rows_caught_up)
     }
 
     /// The physics couldn't be read at cut `at`: a fault ([`Self::unreadable_roots`]).
@@ -8912,15 +9480,25 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// keyframe that is gone, or a refused restore, is a fault: the ring keeps it while anything depends on it.
     fn catch_up_rows(&mut self) {
         let Some(c) = self.stale_rows.take() else { return };
+        self.rows_caught_up += 1;
         let Some(key) = self.ring.get(c).cloned() else {
             self.faults += 1;
             return;
         };
+        let world = self.world.save();
+        if self.root_log.is_none() {
+            self.world.restore(&key.world);
+            let rows = saved_rows(&key.image, &self.world.hands());
+            self.world.restore(&world);
+            if let Some((rows, global)) = rows {
+                self.world.write_physics(&rows, global);
+                return;
+            }
+        }
         let Ok(image) = self.physics.save_image() else {
             self.faults += 1;
             return;
         };
-        let world = self.world.save();
         let log = self.physics.suspend_couplings();
         self.world.restore(&key.world);
         let restored = self.physics.restore_keyframe(&key.image).is_ok();
@@ -9301,10 +9879,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 let same = mine.len() == theirs.len() && mine.iter().zip(&theirs).all(|(a, b)| a == *b);
                 let shared_eq = whole.physics.shared_records().ok() == self.physics.shared_records().ok();
                 format!(
-                    "reach groups equal {same} ({} vs {}), shared equal {shared_eq} {:?}",
+                    "reach groups equal {same} ({} vs {}), shared equal {shared_eq} {shared:?}",
                     mine.len(),
-                    theirs.len(),
-                    &shared[..2]
+                    theirs.len()
                 )
             }
             _ => "groups refused".into(),
@@ -9954,6 +10531,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 return Err(if self.spill_lost(self.frame, source) { RootError::Damaged } else { RootError::NotKept });
             };
             let (before, unreadable) = (self.frame, self.unreadable.count);
+            let next = Frame(before.0 + 1);
+            self.leave_out_root((next < until).then_some(next));
             root = self.step(&entries.iter().collect::<Vec<_>>(), false);
             // Refused: a world with scripts and no runner (crate::logic), so this replica cannot compute the root.
             if self.frame == before {
@@ -9999,14 +10578,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             self.faults += 1;
             return Err(RootError::Damaged);
         };
-        let held = Held {
-            frame: at,
-            world: self.world.save(),
-            vector: self.vector.clone(),
-            transfer,
-            global,
-            epoch: self.epoch,
-        };
+        let held = Held::new(at, self.world.save(), self.vector.clone(), transfer, global, self.epoch);
         Ok((root, held))
     }
 
@@ -10665,6 +11237,9 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
             above_preview: c.above_preview,
             resting_checked: c.resting_checked,
             resting_wrong: c.resting_wrong,
+            leaves_checked: c.leaves_checked,
+            leaves_wrong: c.leaves_wrong,
+            handed_checked: c.handed_checked,
             kept_checked: c.kept_checked,
             kept_wrong: c.kept_wrong,
             swap_cost_ns: self.resims.swap_cost().map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)),
@@ -11044,7 +11619,9 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
     }
 
     fn tree(&self, root: &Hash) -> Option<Box<dyn Tree + '_>> {
-        self.held.get(root).map(|h| self.world.tree(&h.world))
+        self.held.get(root).map(|h| -> Box<dyn Tree + '_> {
+            Box::new(h.tree.get_or_init(|| self.world.own_tree(h.world.clone())).clone())
+        })
     }
 
     fn physics_image(&self, root: &Hash) -> Option<PhysicsImage> {
@@ -11090,6 +11667,10 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
 
     fn hold_done(&mut self) -> Option<HoldAt> {
         ReplicaImpl::hold_done(self)
+    }
+
+    fn state_makings(&mut self, at_or_below: Frame, source: &dyn EntrySource) -> Option<StateMakings> {
+        ReplicaImpl::state_makings(self, at_or_below, source)
     }
 
     fn cancel_hold(&mut self) {
@@ -11356,26 +11937,15 @@ impl<W: WorldModel + Clone> ReplicaImpl<W> {
         if settings.rate != self.rate {
             return None;
         }
-        let mut r = ReplicaImpl::new(world, config).ok()?;
-        let physics = physics_config(r.config.physics, &settings, r.rate).ok()?;
-        r.physics = PhysicsWorld::from_keyframe_with(physics, &key.image, &self.physics.registry_snapshot()).ok()?;
-        // `new` took a root at frame 0, which rewrote the world's body rows from the physics it built from rows: the
-        // kept state's own rows come back, so the fork's state is exactly the kept one.
-        r.world.restore(&key.world);
-        r.origin = settings.origin;
+        let physics = physics_config(config.physics, &settings, settings.rate).ok()?;
+        let physics = PhysicsWorld::from_keyframe_with(physics, &key.image, &self.physics.registry_snapshot()).ok()?;
+        let mut r = ReplicaImpl::over(world, config, physics);
         r.frame = c;
         r.reached = c;
         r.epoch += 1;
         r.lineage += 1;
         r.vector = key.vector.clone();
         r.time_floor = c;
-        r.ring = Ring::new();
-        r.live.clear();
-        // Its own counts start at zero: `new` counted bodies it couldn't build into a physics world now replaced, and a
-        // root it couldn't read at frame 0, whose rows are replaced too.
-        r.faults = 0;
-        r.unreadable = UnreadableRoots::default();
-        r.stale_rows = None;
         if r.is_cut_frame(c)
             && let Some(root) = r.take_root()
         {
@@ -11835,8 +12405,9 @@ mod f6e_tests {
     /// ask whose state needs a re-step below the time floor (96, from a kept state about 32 frames below) answers
     /// `Pending`, and `hold_done` then gives the state the inline path holds: the same frame, root and heads, held to
     /// serve. The live line advances 60 frames (its floor moves, and the ring thins below it) while the job runs: the
-    /// job steps copies made when it started, so the answer is unchanged. An ask above the floor is `Held` at
-    /// once. The driver's part and the inline path are timed (eprintln; debug build).
+    /// job steps copies made when it started, so the answer is unchanged. An ask above the floor, whose state is kept at
+    /// its own frame, runs there too: its root, transfer and tree go over the whole world. Red for that with it held
+    /// here at once, as before. The driver's part and the inline path are timed (eprintln; debug build).
     #[test]
     fn a_far_re_step_runs_off_thread_and_holds_what_the_inline_path_holds() {
         let mut s = source();
@@ -11863,10 +12434,42 @@ mod f6e_tests {
         assert!(live.tree(&got.1).is_some() && live.physics_image(&got.1).is_some(), "held, to serve");
         assert_eq!(live.hold_done(), None, "answered once");
         eprintln!("hold timing: inline {inline_ns} ns, driver's part {driver_ns} ns");
-        // An ask above the floor, where the young ring is dense, answers at once.
-        let above = live.hold_at_async(Frame(750), None, &s);
-        assert!(matches!(above, HoldAt::Held(..)), "an ask above the floor answers at once: {above:?}");
-        assert!(live.hold_job.is_none());
+        // An ask above the floor, where the young ring is dense: from the state kept at its own frame.
+        assert_eq!(live.hold_at_async(Frame(750), None, &s), HoldAt::Pending);
+        let job = live.hold_job.as_ref().map(|j| j.target).expect("a job");
+        assert!(job > live.floor_frame() && live.ring.get(job).is_some(), "{job:?}");
+        let above = wait_hold(&mut live, &s).expect("the job's state");
+        inline.advance(Frame(760), &mut s);
+        assert_eq!(Some(above), inline.hold_at(Frame(750), &s), "the inline path's");
+    }
+
+    /// A held state's tree is built once, however often parts of it are asked for: a joining player asks for the world a
+    /// few objects at a time, and building it goes over all of them. The hold job builds it on its thread; a state held on
+    /// this one builds it at the first request. Red with a tree for each request: two requests see two.
+    #[test]
+    fn a_held_state_s_tree_is_built_once() {
+        let mut s = source();
+        s.horizon = Some(Frame(0));
+        let mut inline = replica();
+        inline.config.on_loop_cap = 60;
+        inline.advance(Frame(700), &mut s);
+        let (_, root, _) = inline.hold_at(Frame(96), &s).expect("the inline state");
+        let mut live = threaded_donor(&mut s);
+        assert_eq!(live.hold_at_async(Frame(96), None, &s), HoldAt::Pending);
+        assert_eq!(wait_hold(&mut live, &s).map(|h| h.1), Some(root));
+        let kept = |r: &ReplicaImpl<MockWorld>| r.held[&root].tree.get().cloned();
+        assert!(kept(&inline).is_none(), "nothing asked for it yet");
+        for (name, r) in [("inline", &inline), ("the job's", &live)] {
+            let before = kept(r);
+            assert_eq!(before.is_some(), name == "the job's", "{name}: built on the job's thread");
+            assert_eq!(r.tree(&root).expect("held").root(), root, "{name}");
+            let first = kept(r).expect("kept");
+            assert!(before.is_none_or(|b| Arc::ptr_eq(&b, &first)), "{name}: the job's own");
+            let keys = [pe_seams::LeafKey::Config, pe_seams::LeafKey::Physics(r.domain)];
+            let whole = r.world.tree(&r.held[&root].world).export(&keys);
+            assert_eq!(r.tree(&root).expect("held").export(&keys), whole, "{name}: the state's records");
+            assert!(kept(r).is_some_and(|t| Arc::ptr_eq(&t, &first)), "{name}: one tree for both requests");
+        }
     }
 
     /// M2 F6 E (@api-eng's seam): a pending hold cancelled before it answers gives no answer and holds nothing; a new
@@ -11893,23 +12496,25 @@ mod f6e_tests {
         assert!(live.held.values().all(|h| h.frame != Frame(96)));
     }
 
-    /// A spawner whose job has no base (so every base fails): the fallback paths of `hold_done`.
+    /// A spawner whose re-step has no base (so every base fails): the fallback paths of `hold_done`. A state kept at the
+    /// frame itself, as a fallback's is, takes no step and is put together as always.
     fn spawn_no_base(
-        _: &ReplicaImpl<MockWorld>,
+        r: &ReplicaImpl<MockWorld>,
         g: Frame,
         _: &[ChainHead],
         set: Vector,
         _: &dyn EntrySource,
         on_start: Option<fn()>,
     ) -> Option<std::io::Result<HoldParts<<MockWorld as WorldModel>::Saved>>> {
-        let seed = HoldSeed::<MockWorld> {
+        let kept = r.kept_seed(g, &set);
+        let seed = kept.unwrap_or_else(|| HoldSeed::<MockWorld> {
             bases: vec![],
             entries: BTreeMap::new(),
             target: g,
             set,
             expect: None,
             checks: None,
-        };
+        });
         Some(HoldJob::spawn(seed, on_start, None))
     }
 
@@ -12185,15 +12790,55 @@ mod f6e_tests {
         assert!(live.hold_job.is_none() && live.hold_done().is_none(), "answered once, the job dropped");
     }
 
+    /// (Isolation Invariance) A state kept at the very frame asked for takes no step, but making it ready to serve goes over
+    /// the whole world: that happens on the hold's thread, and the asking one passes over nothing. Red with it held at once.
+    #[test]
+    fn a_state_kept_at_the_frame_is_put_together_on_the_hold_s_thread() {
+        let mut s = source();
+        s.horizon = Some(Frame(0));
+        let mut live = threaded_donor(&mut s);
+        // Above the floor, where no ask is stepped to.
+        let k = live.kept_keys(Frame(690)).first().map(|(k, _)| *k).expect("a kept state");
+        assert!(k > live.base_frame(), "{k:?}");
+        let before = pe_physics::count::whole_walks();
+        assert_eq!(live.hold_at_async(k, None, &s), HoldAt::Pending);
+        let (f, root, _) = wait_hold(&mut live, &s).expect("the kept state");
+        assert_eq!((f, pe_physics::count::whole_walks() - before), (k, 0));
+        assert!(live.physics_image(&root).is_some(), "held, to serve");
+    }
+
+    /// (@design-reviewer) A job for a state over a pending late entry that can't be made leaves the ordinary states to hold,
+    /// those below the entry: the ask gets one of them. Red with only its own answer left, "not yet", at every ask again.
+    #[test]
+    fn a_failed_hold_over_a_late_entry_falls_back_to_the_ordinary_states() {
+        let mut s = source();
+        s.horizon = Some(Frame(0));
+        let mut live = threaded_donor(&mut s);
+        let real = live.hold_thread;
+        live.hold_thread = Some((None, spawn_no_base));
+        assert_eq!(live.hold_at_async(Frame(96), None, &s), HoldAt::Pending);
+        // The job as one over a late entry is, its last candidate.
+        let again = (HoldAt::NotYet { retry_after_frames: 60 }, live.swapped_checks.mismatches.load(Ordering::Relaxed));
+        let job = live.hold_job.as_mut().expect("a job runs");
+        (job.fallback, job.on_fail, job.ordinary) = (Vec::new(), Some(again), Some((Frame(96), None)));
+        live.hold_thread = real;
+        let (f, ..) = wait_hold(&mut live, &s).expect("an ordinary state");
+        assert!(f <= Frame(96), "at or below the ask: {f:?}");
+    }
+
     /// (F5 piece 4) An answer `poll_hold` stored before an import (here a failed job's fallback, `Held`) answers
-    /// `Stale` after it: the state it names may be the line the import replaced. In the same epoch it stands. Red
-    /// without the stored answer's epoch.
+    /// `Stale` after it: the state it names may be the line the import replaced. In the same epoch it stands. The
+    /// fallback state is held already, or a job of its own would put it together, and no answer be stored. Red without the
+    /// stored answer's epoch.
     #[test]
     fn a_hold_answer_stored_before_an_import_answers_stale() {
         let mut s = source();
         for import in [false, true] {
             let mut live = threaded_donor(&mut s);
             live.hold_thread = Some((None, spawn_no_base));
+            assert_eq!(live.hold_at_async(Frame(96), None, &s), HoldAt::Pending);
+            let (_, root, _) = wait_hold(&mut live, &s).expect("the fallback");
+            live.served = vec![root];
             assert_eq!(live.hold_at_async(Frame(96), None, &s), HoldAt::Pending);
             for _ in 0..6000 {
                 live.poll_hold(&s);
@@ -12582,7 +13227,30 @@ mod f6e_tests {
     /// below the floor (W = 60), so a swap's line stands from the first one on and never ends. The donor ends at
     /// 2,400 with its jobs settled; returns it, the source and the late balls' builder.
     fn swapping_donor() -> (ReplicaImpl<MockWorld>, Source, EntryBuilder) {
+        swapping_donor_beside(0)
+    }
+
+    /// [`swapping_donor`] with this many more balls, from the start, that lie apart on a floor of their own and rest: the
+    /// others fall for good.
+    fn swapping_donor_beside(resting: u32) -> (ReplicaImpl<MockWorld>, Source, EntryBuilder) {
         let mut s = long_source(4_000);
+        let ball = |n: u32| MockOp::Spawn {
+            id: ObjectId::from_u128(9_000 + u128::from(n)),
+            kind: BodyKind::Dynamic,
+            shape: ShapeRow::Sphere { center: [0.0; 3], radius: 0.25 },
+            pos: [f64::from(n % 8) - 8.0, 0.25, 2.0 + f64::from(n / 8)],
+        };
+        let floor = MockOp::Spawn {
+            id: ObjectId::from_u128(8_999),
+            kind: BodyKind::Static,
+            shape: ShapeRow::Box { center: [0.0; 3], rotation: [0.0, 0.0, 0.0, 1.0], half_extents: [4.5, 0.5, 6.0] },
+            pos: [-5.0, -0.5, 7.0],
+        };
+        let apart: Vec<MockOp> = std::iter::once(floor).chain((0..resting).map(ball)).collect();
+        if resting > 0 {
+            let e = EntryBuilder::new(&TestKeys::new(7, 3), 2).next(Class::Edit, Frame(1), Bytes::from(encode(&apart)));
+            s.entries.entry(Frame(1)).or_default().push(e);
+        }
         let mut live = replica().with_reruns().with_swaps(15).with_hold_thread(None);
         live.config.on_loop_cap = 60;
         for p in (10..=2_000).step_by(10) {
@@ -12604,15 +13272,153 @@ mod f6e_tests {
         (live, s, b)
     }
 
-    /// The states a swap hands over keep no write marks (@neon-reviewer's second Low on ring-marks): they would keep the
-    /// base keyframe's group images alive after the ring let them go. Red (`save_state` keeps them): every state has them.
+    /// (Isolation Invariance) A job's kept states share what rests in them, with each other and with the live line's: the
+    /// floor's bodies aside, a state costs what moved. Red with each state saved against none before it.
     #[test]
-    fn the_states_a_swap_hands_over_keep_no_marks() {
+    fn the_states_a_swap_hands_over_share_what_rests() {
+        // Enough of them that a state is saved by group.
+        let (live, ..) = swapping_donor_beside(80);
+        let states: Vec<&Keyframe> = live.rerun_states.values().map(|s| &*s.image).collect();
+        assert!(states.len() > 1, "the swapped-in copy's states");
+        let whole: usize = states.iter().map(|k| k.bytes()).sum();
+        assert!(
+            states.iter().all(|k| matches!(k, Keyframe::Grouped(_))) && unique_bytes(states) < whole,
+            "{whole} bytes"
+        );
+    }
+
+    /// (Isolation Invariance) Once a copy was built, its physics world, or after a swap the live line's earlier one, serves
+    /// the next: jobs one after the other build none. Their lines are the live line's as before, which every other row on
+    /// swaps checks. Red with nothing left standing by.
+    #[test]
+    fn jobs_take_the_world_that_stands_by_and_build_none() {
         let (live, ..) = swapping_donor();
-        assert!(!live.rerun_states.is_empty(), "the swapped-in copy's states");
-        let marked: Vec<Frame> =
-            live.rerun_states.iter().filter(|(_, s)| s.image.has_marks()).map(|(f, _)| *f).collect();
-        assert!(marked.is_empty(), "marks kept at {marked:?}");
+        let (taken, built, _) = live.spare.counts();
+        assert!(live.reruns().swaps >= 3, "{:?}", live.reruns());
+        assert!(built <= 2 && taken >= 2, "taken {taken}, built {built}");
+    }
+
+    /// [`boxes_at_rest`]'s object `n`: the floor is 0, the boxes 1 to 12, and 50 has no body.
+    fn at_rest(n: u32) -> ObjectId {
+        ObjectId::from_u128(u128::from(n) + 1)
+    }
+
+    /// Twelve boxes that came to rest on a floor, at frame 240, in a line that takes no root: every sixth frame is a cut.
+    fn boxes_at_rest() -> (ReplicaImpl<crate::PeWorld>, Source) {
+        use pe_world::components::{Body, Shape, body_kind, shape_kind};
+        let ids = at_rest;
+        let mut world = pe_world::World::new(1, pe_world::BlobStore::default());
+        let solid = |world: &mut pe_world::World, n: u32, at: [f64; 3], kind: u32, half: [f32; 3]| {
+            world.create(ids(n), None, MemberKey([1; 32]), pe_world::GENESIS).expect("an object");
+            let at = Pos::ORIGIN.checked_add(pe_seams::Offset(at)).expect("in range");
+            world.insert(ids(n), pe_sim::Transform::at(at)).expect("its place");
+            let body = Body { kind, friction: 0.6, gravity_scale: 1.0, may_sleep: 1, ..Body::default() };
+            world.insert(ids(n), body).expect("its body");
+            let shape = Shape { kind: shape_kind::BOX, density: 500.0, size: half, ..Shape::default() };
+            world.insert(ids(n), shape).expect("its shape");
+        };
+        solid(&mut world, 0, [0.0, -1.0, 0.0], body_kind::STATIC, [30.0, 1.0, 30.0]);
+        for n in 1..=12 {
+            solid(&mut world, n, [f64::from(n) * 2.0 - 13.0, 0.2, 0.0], body_kind::DYNAMIC, [0.2; 3]);
+        }
+        // An object with no body.
+        world.create(ids(50), None, MemberKey([1; 32]), pe_world::GENESIS).expect("an object");
+        let mut config = ReplicaConfig::new(
+            SimRate::DEFAULT,
+            Duration::from_millis(133),
+            Arc::new(MockClock::new(SimRate::DEFAULT)),
+        );
+        (config.cut_every, config.sig_every, config.on_loop_cap) = (6, 100_000, u64::MAX);
+        (config.skip_unsigned_roots, config.check_kept_view) = (true, false);
+        let mut r = ReplicaImpl::new(crate::PeWorld::new(world, DomainId(0)), config).expect("a replica");
+        let mut s = Source { horizon: Some(Frame(0)), ..Source::default() };
+        r.advance(Frame(240), &mut s);
+        assert_eq!(
+            (r.physics.awake_body_count(), r.faults, r.reruns.leaves_wrong),
+            (0, 0, 0),
+            "all at rest, and right"
+        );
+        assert!(r.reruns.leaves_checked > 100, "{}", r.reruns.leaves_checked);
+        (r, s)
+    }
+
+    /// A row no resting body has.
+    const FALSE_ROW: BodyStateRow =
+        BodyStateRow { linear: [1.0; 3], angular: [0.0; 3], awake: true, sleep_time: 0.0, digest: [0; 32] };
+
+    /// (@design-reviewer) What scripts read of a resting body is compared with the physics at the cuts, a few bodies and a few
+    /// rows at each, in a released game too: a wrong row, one that is missing and one left over are each found, counted once
+    /// and put right. Red with nothing compared there: the row stays.
+    #[test]
+    fn a_wrong_row_of_a_resting_body_is_found_and_put_right() {
+        let ((mut r, mut s), mut to) = (boxes_at_rest(), 240);
+        for (i, (n, to_row)) in [(7, Some(FALSE_ROW)), (7, None), (50, Some(FALSE_ROW))].into_iter().enumerate() {
+            let at = r.world.motion_at().expect("rows were written");
+            let was = r.world.motion_rows_after(None, 100);
+            r.world.write_motion_of(&[(at_rest(n), to_row)], at);
+            to += 6 * 6;
+            r.advance(Frame(to), &mut s);
+            let wrong = i as u64 + 1;
+            assert_eq!((r.reruns.leaves_wrong, r.faults), (wrong, wrong), "object {n}, {to_row:?}");
+            let anew = motion_rows(&r.physics, &r.world.hands()).expect("rows");
+            assert!(r.world.motion_is(&anew), "put right");
+            assert_eq!(r.world.motion_rows_after(None, 100), was);
+        }
+    }
+
+    /// (@design-reviewer) What the check of the rows finds in a re-run's copy is counted by the live replica, once. Red with it
+    /// kept in the copy's own counts, which go with the copy.
+    #[test]
+    fn a_wrong_row_found_in_a_copy_is_counted_by_the_live_replica() {
+        let mut live = replica();
+        let (mut copy, mut s) = boxes_at_rest();
+        // As a job's copy is built ([`CopyFrom::build`]).
+        copy.stands_by = Some(live.spare.clone());
+        let at = copy.world.motion_at().expect("rows were written");
+        copy.world.write_motion_of(&[(at_rest(7), Some(FALSE_ROW))], at);
+        copy.advance(Frame(240 + 6 * 6), &mut s);
+        let anew = motion_rows(&copy.physics, &copy.world.hands()).expect("rows");
+        assert!(copy.world.motion_is(&anew), "found, and put right");
+        assert_eq!((live.reruns.leaves_wrong, live.faults), (0, 0), "not collected yet");
+        live.check_a_resting_body();
+        live.check_a_resting_body();
+        assert_eq!((live.reruns.leaves_wrong, live.faults), (1, 1));
+        assert!(live.reruns.leaves_checked >= 6 * 4, "{}", live.reruns.leaves_checked);
+    }
+
+    /// (@design-reviewer) A resting body that something moved without marking it is found before its world stands by for the
+    /// next copy: it's counted, and that world isn't kept. An untouched one is. Red with nothing compared there.
+    #[test]
+    fn a_world_with_a_wrong_resting_body_never_stands_by() {
+        let ids = |n: u32| ObjectId::from_u128(u128::from(n) + 1);
+        let mut physics = PhysicsWorld::new(PhysicsConfig::engine()).expect("a world");
+        let shape = |half: [f32; 3]| pe_physics::ShapeDesc::new(pe_physics::Geometry::Box { half_extents: half });
+        let ground = pe_physics::BodyDesc::new(pe_physics::BodyKind::Static, [0.0, -1.0, 0.0])
+            .with_shape(shape([90.0, 1.0, 90.0]));
+        physics.add_body(ids(0), &ground).expect("the ground");
+        for n in 1..=20 {
+            let at = pe_physics::BodyDesc::new(pe_physics::BodyKind::Dynamic, [f64::from(n) * 2.0, 0.4, 0.0]);
+            physics.add_body(ids(n), &at.with_shape(shape([0.4; 3]).with_density(1.0))).expect("a box");
+        }
+        for _ in 0..120 {
+            physics.step(1.0 / 60.0).expect("a step");
+        }
+        let whole = physics.save_keyframe(None, GROUPED_MIN_RESTING).expect("a keyframe").0;
+        let _ = physics.save_keyframe(Some(&whole), GROUPED_MIN_RESTING).expect("a grouped one");
+        let spare = spare::Spare::default();
+        let mut world = Some(physics);
+        for wrong in [false, true] {
+            let mut physics = world.take().expect("the world");
+            if wrong {
+                physics.move_unmarked(ids(7), 0.01);
+            }
+            let back = spare.put(physics, hands::Passes::default());
+            assert_eq!(back.is_some(), wrong, "given back, to be freed");
+            let found = spare.take_check();
+            assert_eq!(found.resting, (20, u64::from(wrong)));
+            world = back.or_else(|| spare.take());
+        }
+        assert_eq!(spare.take_check().resting, (0, 0), "each counted once");
     }
 
     /// (S2 v1.37, the stuck-donor join; coordinator's ruling (B), fable's conditions) A join ask whose window lies in a
@@ -12929,8 +13735,7 @@ mod f6e_tests {
 
     /// (Row 4, @engine-architect's condition on row 3) With no cursor and no state kept at the tail (no horizon: the
     /// tail is the floor, 24, where the ring keeps no key), the cursor can't restart there, so a strict ask doesn't
-    /// wait on it: `set_ready` at the tail is true and the ask answers at once (fail fast, as before the fix), never
-    /// `Pending`. Red with a missing cursor read as never ready.
+    /// wait on it: `set_ready` at the tail is true and the ask is taken at once (fail fast, as before the fix). Red with a missing cursor read as never ready.
     #[test]
     fn with_no_set_cursor_and_no_state_at_the_tail_a_strict_ask_answers_at_once() {
         let mut s = long_source(400);
@@ -12943,7 +13748,8 @@ mod f6e_tests {
         assert!(tail > Frame(0) && !live.state_kept(tail), "no state kept at the tail {tail:?}");
         (live.set_cursor, live.set_marks) = (None, BTreeMap::new());
         assert!(live.set_ready(tail), "no cursor can restart at the tail: ready (fail fast)");
-        assert_ne!(live.hold_at_async(Frame(88), None, &s), HoldAt::Pending, "the ask answers at once");
+        let _ = live.hold_at_async(Frame(88), None, &s);
+        assert!(live.hold_wait.is_none(), "the ask doesn't wait for the cursor");
     }
 
     /// [`replica`] as a session runs it, its floor 40 frames back, with each signature frame's root taken off the step: on

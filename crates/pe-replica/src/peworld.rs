@@ -75,9 +75,9 @@ use pe_world::{Footprint, FrameEnd, RekeyReport, VoidKind, World, input_phase, p
 use crate::blobs::{BlobShapes, Built, Read};
 use crate::logic::{ScriptRow, ScriptRunner, StageWorld};
 use crate::world::{
-    BodyKind, BodyRow, BodyStateRow, Change, ClaimRow, Effects, HAND_RADIUS, HandRow, LogicFx, Phase, PhysicalMark,
-    PhysicsSettings, Place, PlayerRow, PushFx, ShapePart, ShapeReason, ShapeRow, ThrowFx, Unbuildable, ViewChanged,
-    ViewMark, WorldModel,
+    BodyKind, BodyRow, BodyStateRow, Change, ClaimRow, Effects, HAND_RADIUS, HandRow, LogicFx, OwnedTree, Phase,
+    PhysicalMark, PhysicsSettings, Place, PlayerRow, PushFx, SavedBodies, ShapePart, ShapeReason, ShapeRow, ThrowFx,
+    Unbuildable, ViewChanged, ViewMark, WorldModel,
 };
 
 const IDENTITY_ROTATION: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
@@ -662,17 +662,20 @@ fn applied() -> Outcome {
     Outcome::Applied { created: Vec::new(), overwrote: Vec::new(), notes: Vec::new(), inverse: None }
 }
 
-/// The replica's body rows as the world model's components.
-fn body_states(rows: &[(ObjectId, BodyStateRow)]) -> Vec<(ObjectId, BodyState)> {
-    let state = |r: &BodyStateRow| BodyState {
+/// The replica's body row as the world model's component.
+fn body_state(r: &BodyStateRow) -> BodyState {
+    BodyState {
         linear: r.linear,
         angular: r.angular,
         sleep_time: r.sleep_time,
         awake: u8::from(r.awake),
         _pad: [0; 3],
         digest: r.digest,
-    };
-    rows.iter().map(|(id, r)| (*id, state(r))).collect()
+    }
+}
+
+fn body_states(rows: &[(ObjectId, BodyStateRow)]) -> Vec<(ObjectId, BodyState)> {
+    rows.iter().map(|(id, r)| (*id, body_state(r))).collect()
 }
 
 /// pe-world's object-keyed table rows as the replica's records, each with the object its key names. `None` if a row
@@ -1214,8 +1217,43 @@ impl WorldModel for PeWorld {
         self.cut_leaves = Some(self.world.refresh_tree_cache());
     }
 
+    fn write_physics_since(
+        &mut self,
+        last: &World,
+        rows: &[(ObjectId, Option<BodyStateRow>)],
+        global: Hash,
+        bodies: &dyn SavedBodies,
+    ) -> bool {
+        let rows: Vec<_> = rows.iter().map(|(id, r)| (*id, r.as_ref().map(body_state))).collect();
+        self.cut_leaves = None;
+        let held = |id| bodies.row(id).as_ref().map(body_state);
+        self.world.write_physics_since(last, &rows, global, &|after, most| bodies.after(after, most), &held)
+    }
+
+    fn take_kept_check(&self) -> (u64, u64) {
+        let found = self.world.take_kept_check();
+        (found.compared as u64, found.wrong as u64)
+    }
+
     fn write_motion(&mut self, rows: &[(ObjectId, BodyStateRow)], at: Frame) {
         self.world.write_motion(&body_states(rows), at);
+    }
+
+    fn write_motion_of(&mut self, rows: &[(ObjectId, Option<BodyStateRow>)], at: Frame) {
+        let rows: Vec<_> = rows.iter().map(|(id, r)| (*id, r.as_ref().map(body_state))).collect();
+        self.world.write_motion_of(&rows, at);
+    }
+
+    fn motion_is(&self, rows: &[(ObjectId, BodyStateRow)]) -> bool {
+        self.world.motion_is(&body_states(rows))
+    }
+
+    fn motion_row_is(&self, id: ObjectId, row: Option<BodyStateRow>) -> bool {
+        self.world.motion_row_is(id, row.as_ref().map(body_state))
+    }
+
+    fn motion_rows_after(&self, after: Option<ObjectId>, most: usize) -> Vec<ObjectId> {
+        self.world.store().rows_after(BodyState::ID, after).map(|(id, _)| id).take(most).collect()
     }
 
     fn motion_at(&self) -> Option<Frame> {
@@ -1371,6 +1409,10 @@ impl WorldModel for PeWorld {
         self.world.root_hash(self.domain)
     }
 
+    fn root_anew(&self) -> Hash {
+        self.world.root_hash_anew(self.domain)
+    }
+
     fn save(&self) -> World {
         self.world.clone()
     }
@@ -1381,6 +1423,10 @@ impl WorldModel for PeWorld {
 
     fn tree<'a>(&'a self, saved: &'a World) -> Box<dyn Tree + 'a> {
         Box::new(saved.tree(self.domain))
+    }
+
+    fn own_tree(&self, saved: World) -> OwnedTree {
+        Arc::new(saved.into_tree(self.domain))
     }
 
     /// A bare world (engine registry, default settings) at this machine's rate, the welcome's: pe-world's import
