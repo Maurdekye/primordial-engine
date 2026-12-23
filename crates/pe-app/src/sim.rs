@@ -13378,6 +13378,125 @@ pub(crate) mod tests {
         }
     }
 
+    /// [`Planned`], and whom its member's game called a cheater: who broke a promise ([`AgreeEvent::BrokenPromise`]).
+    struct Watching {
+        planned: Planned,
+        accused: Arc<std::sync::Mutex<Vec<MemberKey>>>,
+    }
+
+    impl NetHook for Watching {
+        fn on_event(&mut self, _: &NetEvent, _: &mut dyn Agreement, _: &dyn WorldFacts) {}
+        fn on_agree_events(&mut self, events: &[AgreeEvent], _: &dyn Agreement, _: Frame, _: u64, _: HostTime) {
+            let broke = events.iter().filter_map(|e| match e {
+                AgreeEvent::BrokenPromise { author, .. } => Some(*author),
+                _ => None,
+            });
+            self.accused.lock().expect("the accused").extend(broke);
+        }
+        fn claim(&mut self, from: MemberKey, bytes: &[u8], now: HostTime, agree: &dyn Agreement) -> bool {
+            self.planned.claim(from, bytes, now, agree)
+        }
+        fn take_entry(&mut self, world: &dyn WorldFacts, agree: &dyn Agreement, now: HostTime) -> Option<Vec<u8>> {
+            self.planned.take_entry(world, agree, now)
+        }
+    }
+
+    /// (Four sessions of 2026-12-22 and 23; pe-agree's `promise_wait.rs` has the parts) A, C and X play. X leaves at 5 s, and C is
+    /// cut off at the same moment. A lets X in again at 20 s, and X plays in a new game. C is back at 50 s, 45 s later, and
+    /// hears of X's new game before it has caught up with X's leaving and return. At 60 s A lets D in, whose game knows
+    /// nothing of all that. Nobody calls X a cheater, everyone counts everyone present, and every pair is in step at the
+    /// end. Red without pe-agree's rule that an announcement speaks of the game it names alone: C's game proves a lie on X the
+    /// moment it is back, and as an admin's would have it removed for good.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: four ball pits on scripted time (run with --release)")]
+    fn a_player_who_left_and_came_back_is_no_cheater_to_one_who_was_cut_off_nor_to_a_joiner() {
+        use pe_seams::test_util::TestKeys;
+        let hz = u64::from(RATE.hz());
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let keys = TestKeys::new(47, 4);
+        let ids = [keys.key(0), keys.key(1), keys.key(2), keys.key(3)];
+        let [a, c, x, d] = ids;
+        let line = pe_world::preset::m1_line();
+        let genesis = Cut { at: CutRef { line, height: 0, frame: Frame(0) }, heads: Vec::new() };
+        let hub = Hub::default();
+        for from in ids {
+            for to in ids.into_iter().filter(|to| *to != from) {
+                hub.delay.lock().expect("the delays").insert((from, to), 25_000_000);
+                hub.in_order.lock().expect("the in-order links").insert((from, to), 0);
+            }
+        }
+        let s = |secs: i64| HostTime(secs * 1_000_000_000);
+        for (from, to) in [(a, c), (c, a), (x, c), (c, x)] {
+            hub.dark.lock().expect("the dark windows").insert((from, to), (s(5).0, s(50).0));
+        }
+        let admission = |k: MemberKey| pe_seams::Admit::new(k, crate::genesis::Role::Joiner.perms()).encode().to_vec();
+        let written = Arc::new(std::sync::Mutex::new(Vec::new()));
+        // Whom each game calls a cheater: A's, C's, X's new one and D's.
+        let accused = [0, 1, 2, 3].map(|_| Arc::new(std::sync::Mutex::new(Vec::new())));
+        let watch = |sim: &mut Sim, i: usize| {
+            let planned = Planned { plan: Default::default(), written: Arc::default() };
+            sim.net_hook = Some(Box::new(Watching { planned, accused: accused[i].clone() }));
+        };
+        let mut plans = [vec![(s(20), admission(x)), (s(60), admission(d))], Vec::new()].into_iter();
+        let mut members = vec![a, c, x];
+        members.sort();
+        let set = JoinSet { clock: clock.clone(), keys, hub: hub.clone(), line, members, genesis };
+        let mut stay: Vec<Sim> = [0, 1]
+            .map(|i| {
+                let plan = plans.next().expect("two").into_iter().collect();
+                let planned = Planned { plan, written: if i == 0 { written.clone() } else { Arc::default() } };
+                set.founder(i, Some(Box::new(Watching { planned, accused: accused[i].clone() })))
+            })
+            .into();
+        let mut first = Some(set.founder(2, None));
+        let (mut again, mut d_sim): (Option<Sim>, Option<Sim>) = (None, None);
+        let end = 110 * hz;
+        for f in 1..=end {
+            let now = clock.host_time_of(Frame(f));
+            hub.now.store(now.0, Ordering::SeqCst);
+            if f == 5 * hz {
+                first.as_mut().expect("still here").leave();
+            }
+            if f == 8 * hz {
+                first = None;
+            }
+            for sim in &mut stay {
+                sim.tick(now).expect("ticked");
+            }
+            for sim in [&mut first, &mut again, &mut d_sim].into_iter().flatten() {
+                let _ = sim.tick(now);
+            }
+            let admits = written.lock().expect("the written entries").clone();
+            if let (Some((_, stamp)), None) = (admits.first(), &again) {
+                let mut sim = set.joiner(2, a, 1, *stamp, now);
+                watch(&mut sim, 2);
+                again = Some(sim);
+            }
+            if let (Some((_, stamp)), None) = (admits.get(1), &d_sim) {
+                let mut sim = set.joiner(3, a, 0, *stamp, now);
+                watch(&mut sim, 3);
+                d_sim = Some(sim);
+            }
+        }
+        let (again, d_sim) = (again.expect("A let X in again"), d_sim.expect("A let D in"));
+        let accused = accused.map(|a| a.lock().expect("the accused").clone());
+        assert!(accused.iter().all(Vec::is_empty), "A, C, X and D call these cheaters: {accused:?}; X is {x:?}");
+        for (who, sim) in [("A", &stay[0]), ("C", &stay[1]), ("X", &again), ("D", &d_sim)] {
+            assert_eq!(sim.join_failed(), None, "{who}'s join failed");
+            assert!(sim.removed().is_none(), "{who} is out: {:?}", sim.removed());
+            let mut present = sim.agree.present();
+            present.sort();
+            let mut want = ids.to_vec();
+            want.sort();
+            assert_eq!(present, want, "{who} counts them all present");
+            // The newest frame a pair can have compared is a little over 3 s back (the readmission row's bound).
+            let out: Vec<_> = (sim.agree.pair_states().into_iter())
+                .filter(|p| !matches!(p.state, pe_seams::PairState::InStep { at } if at.0 + 4 * hz > end))
+                .collect();
+            assert!(out.is_empty(), "{who}'s pairs not in step at the end: {out:?}");
+        }
+    }
+
     /// A joiner's run while the others merge ([`held_join`]): who is left at the end, and what was seen on the way.
     struct HeldJoin {
         founders: Vec<Option<Sim>>,
