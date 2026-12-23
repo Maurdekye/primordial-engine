@@ -10112,7 +10112,9 @@ pub(crate) mod tests {
                 // frame (M2 F1c), which a replay this short crosses at most once.
                 // (M2 F6) No vote or finalize roots a cut any more, so none is re-stepped from scratch (`root_scratch_us`).
                 assert!(c.roots_replayed <= c.replays, "member {i}: {c:?}");
-                assert!(c.root_live_us > 0 && c.scan_live_us >= c.scan_replayed_us, "member {i}: {c:?}");
+                // The first-time steps take none either: a signature frame's comes from the state kept there.
+                assert_eq!(c.root_live_us, 0, "member {i}: {c:?}");
+                assert!(c.scan_live_us >= c.scan_replayed_us, "member {i}: {c:?}");
                 assert!(c.replays_compared > 0 && c.replays_compared <= c.replays, "member {i}: {c:?}");
             }
             // Member 1's hand never closes, and an open hand has no body, its sweep included: member 0's replays find
