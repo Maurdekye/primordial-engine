@@ -276,6 +276,8 @@ pub struct Link {
     pub first_sent_wire: u64,
     /// Lane items that arrived while the receive side was closed (the Core treats any as a fault, 6.4).
     pub closed_drops: u64,
+    /// Action messages not queued because the same one still waited ([`Link::send`]).
+    pub repeats: u64,
     /// Voice packets put in datagrams; dropped from a full queue; dropped as older than `T_VOICE_AGE`; and
     /// received ones dropped as duplicates or too old to tell.
     pub voice_sent: u64,
@@ -325,6 +327,7 @@ impl Link {
             payload_bytes: 0,
             first_sent_wire: 0,
             closed_drops: 0,
+            repeats: 0,
             voice_sent: 0,
             voice_dropped_full: 0,
             voice_dropped_stale: 0,
@@ -364,16 +367,25 @@ impl Link {
 
     /// Queue a message (seam S4's `send`). `max_dgram` is QUIC's current datagram payload size: a Protocol or
     /// Action message over half of it takes the stream path.
+    ///
+    /// An Action message for the stream path that already waits there, the same to the byte, isn't queued again: it is an
+    /// answer with missed entries, and a peer far behind asks again before the first one has gone out. Only what still
+    /// waits here counts, so the message goes out in any case, and once it has, the same one is queued like any other.
     pub fn send(&mut self, lane: Lane, bytes: Bytes, max_dgram: usize) -> Result<(), SendError> {
         let limit = if matches!(lane, Lane::Repair | Lane::Bulk) { self.p.l_bulk } else { self.p.l_msg };
         if bytes.len() > limit {
             return Err(SendError::TooLarge { lane, len: bytes.len() });
         }
         let li = lane as usize;
+        let streamed = bytes.len() > max_dgram / 2;
+        if lane == Lane::Action && streamed && self.streams[li].iter().any(|(_, waits)| *waits == bytes) {
+            self.repeats += 1;
+            return Ok(());
+        }
         let seq = self.next_seq[li];
         self.next_seq[li] += 1;
         match (lane, rel(lane)) {
-            (_, Some(_)) if bytes.len() > max_dgram / 2 => self.streams[li].push_back((seq, bytes)),
+            (_, Some(_)) if streamed => self.streams[li].push_back((seq, bytes)),
             (_, Some(i)) => {
                 let rides = if bytes.len() <= self.p.l_redundant { self.p.r } else { 1 };
                 self.pending[i]
@@ -884,6 +896,43 @@ mod tests {
         let d = a.poll_datagram(ms(30), MAX, true).unwrap();
         assert_eq!(b.on_datagram(ms(30), &d).unwrap().messages.len(), 1);
         assert_eq!(b.on_datagram(ms(31), &d).unwrap().messages.len(), 0);
+    }
+
+    /// Seen in a session: a player far behind asked for what it missed again and again, each time before the last answer had
+    /// gone out, so the same 37 KB waited 105 times, and the world it needed stood behind all of them for six minutes.
+    /// Red with every repeat queued.
+    #[test]
+    fn an_answer_that_still_waits_is_not_queued_again() {
+        let mut a = Link::new(LaneParams::default());
+        let answer = |n: u8| Bytes::from(vec![n; 37_000]);
+        for _ in 0..100 {
+            a.send(Lane::Action, answer(1), MAX).unwrap();
+        }
+        a.send(Lane::Action, answer(2), MAX).unwrap();
+        a.send(Lane::Action, answer(1), MAX).unwrap();
+        a.send(Lane::Repair, Bytes::from_static(b"a world"), MAX).unwrap();
+        let next = |a: &mut Link| a.poll_stream(true, true).map(|(lane, seq, b)| (lane, seq, b[0]));
+        assert_eq!((next(&mut a), next(&mut a)), (Some((Lane::Action, 0, 1)), Some((Lane::Action, 1, 2))));
+        assert_eq!(next(&mut a), Some((Lane::Repair, 0, b'a')), "right behind the two different ones");
+        assert_eq!((next(&mut a), a.repeats), (None, 100));
+        // It has gone out: whoever asks again is answered again.
+        a.send(Lane::Action, answer(1), MAX).unwrap();
+        assert_eq!(next(&mut a), Some((Lane::Action, 2, 1)));
+        // Neither the other lanes nor small messages are looked at.
+        for lane in [Lane::Protocol, Lane::Repair, Lane::Bulk] {
+            (0..2).for_each(|_| a.send(lane, answer(3), MAX).unwrap());
+            assert_eq!((next(&mut a).map(|m| m.0), next(&mut a).map(|m| m.0)), (Some(lane), Some(lane)));
+        }
+        (0..2).for_each(|_| a.send(Lane::Action, Bytes::from_static(b"once"), MAX).unwrap());
+        assert_eq!((a.pending[1].len(), a.repeats), (2, 100));
+        // A link made anew carries on what was owed: each once, with no number left out.
+        a.send(Lane::Action, answer(4), MAX).unwrap();
+        a.send(Lane::Action, answer(4), MAX).unwrap();
+        a.send(Lane::Action, answer(5), MAX).unwrap();
+        let mut anew = Link::new(LaneParams::default());
+        a.take_outbox().into_iter().for_each(|(lane, _, b)| anew.send(lane, b, MAX).unwrap());
+        assert_eq!(anew.next_seq[1], 4, "the two small ones and the two answers");
+        assert_eq!((next(&mut anew), next(&mut anew)), (Some((Lane::Action, 0, 4)), Some((Lane::Action, 1, 5))));
     }
 
     #[test]
