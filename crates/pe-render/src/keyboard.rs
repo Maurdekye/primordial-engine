@@ -658,6 +658,30 @@ mod tests {
         assert!(std::sync::Arc::ptr_eq(&over[0].image, &still[0].image));
     }
 
+    /// A held letter's accents come one a frame, the one pointed at first, and pointing at another makes only what changed.
+    #[test]
+    fn a_frame_makes_one_accent() {
+        let mut k = board();
+        make_ready(Language::English);
+        let e = k.key_point(Key::Char('e')).unwrap();
+        k.overlays();
+        k.step(ms(0), &[touch(1, e, true, true)]);
+        k.show(Shown { text: "e".into(), ..Default::default() });
+        k.step(ms(500), &[touch(1, e, true, false)]);
+        let (set, from) = k.cells(Key::Char('e'), false).unwrap();
+        let start = k.overlays().len() - 1;
+        for n in 2..=set.len() {
+            assert_eq!(k.overlays().len(), start + n, "one more");
+        }
+        let all = k.overlays();
+        assert_eq!(all.len(), start + set.len(), "that was the last");
+        let there = k.point([from[0] + 2.5 * CELL, from[1] + CELL / 2.0]);
+        k.step(ms(600), &[touch(1, there, true, false)]);
+        let now = k.overlays();
+        let known = |o: &crate::scene::Overlay| all.iter().any(|a| std::sync::Arc::ptr_eq(&a.image, &o.image));
+        assert_eq!(now.iter().filter(|o| !known(o)).count(), 1, "only the chosen one");
+    }
+
     /// The drawing thread never makes a board: it shows nothing until the first is there, then has the capitals and the
     /// symbols at once, and while another language's are made it goes on showing the last one.
     #[test]

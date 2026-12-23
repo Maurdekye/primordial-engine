@@ -25,6 +25,17 @@ fn main() {
     };
     let (e, enter) = (k.key_point(Key::Char('e')), k.key_point(Key::Enter).expect("Enter"));
     let hand = touch(1, enter, false, false);
+    // What the drawing thread makes itself, frame by frame: at opening, and while a held letter offers its accents.
+    let t = std::time::Instant::now();
+    pe_render::keyboard::make_ready(language);
+    println!("three boards, made ahead: {:.2} ms", t.elapsed().as_secs_f64() * 1e3);
+    let frame = |k: &mut Keyboard| {
+        let t = std::time::Instant::now();
+        k.overlays();
+        t.elapsed().as_secs_f64() * 1e3
+    };
+    k.step(HostTime(0), &[hand]);
+    println!("opening: {:.2} ms", frame(&mut k));
     if let Some(e) = e {
         k.step(HostTime(0), &[touch(0, e, true, true), hand]);
         k.show(Shown { name: "Find".into(), text: "lane".into(), caret: 4 });
@@ -33,15 +44,8 @@ fn main() {
         k.step(HostTime(0), &[hand]);
     }
     let (w, h, px) = (1600usize, 800usize, 2100.0);
-    let t = std::time::Instant::now();
-    pe_render::keyboard::make_ready(language);
-    println!("three boards, made ahead: {:.2} ms", t.elapsed().as_secs_f64() * 1e3);
-    // How long the drawing thread takes for the small images made at opening, and for all of them again (kept).
-    for what in ["first", "again"] {
-        let t = std::time::Instant::now();
-        k.overlays();
-        println!("overlays, {what}: {:.2} ms", t.elapsed().as_secs_f64() * 1e3);
-    }
+    let after: Vec<String> = (0..12).map(|_| format!("{:.2}", frame(&mut k))).collect();
+    println!("the frames after: {} ms", after.join(", "));
     let mut image = vec![[0.05f32, 0.09, 0.15]; w * h];
     for o in k.overlays() {
         let at = offset_vec(o.pose.pos - Pos::ORIGIN);

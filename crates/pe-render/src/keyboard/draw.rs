@@ -27,7 +27,7 @@ pub(super) struct Art {
     board: Option<Arc<OverlayImage>>,
     faces: Vec<((String, [u32; 2], bool), Arc<OverlayImage>)>,
     line: Option<(Shown, Arc<OverlayImage>)>,
-    offers: Option<((Vec<char>, Option<usize>), Arc<OverlayImage>)>,
+    offers: Vec<((char, bool), Arc<OverlayImage>)>,
 }
 
 /// A board: its language, whether it shows the symbols, and whether the letters are capitals.
@@ -238,19 +238,14 @@ fn line(s: &Shown) -> OverlayImage {
     c.image()
 }
 
-fn offers(set: &[char], chosen: Option<usize>) -> OverlayImage {
+fn offer(ch: char, on: bool) -> OverlayImage {
     let cell = px(CELL) as u32;
-    let mut c = Canvas::new([cell * set.len() as u32, cell]);
-    c.outlined_text = true;
-    for (i, ch) in set.iter().enumerate() {
-        let x = i as u32 * cell;
-        let on = chosen == Some(i);
-        // The one place with something behind it: the keys above show through otherwise.
-        c.fill([x, 0, x + cell, cell], if on { GOLD } else { INK }, 1.0);
-        c.outline([x as f32 + 1.5, 1.5, (x + cell) as f32 - 1.5, cell as f32 - 1.5], 2.4, GOLD, 1.0);
-        c.outlined_text = !on;
-        c.text_centred([x, 0, x + cell, cell], &ch.to_string(), LETTER_PX, if on { INK } else { CHALK });
-    }
+    let mut c = Canvas::new([cell, cell]);
+    c.outlined_text = !on;
+    // The one place with something behind it: the keys above show through otherwise.
+    c.fill([0, 0, cell, cell], if on { GOLD } else { INK }, 1.0);
+    c.outline([1.5, 1.5, cell as f32 - 1.5, cell as f32 - 1.5], 2.4, GOLD, 1.0);
+    c.text_centred([0, 0, cell, cell], &ch.to_string(), LETTER_PX, if on { INK } else { CHALK });
     c.image()
 }
 
@@ -341,13 +336,18 @@ impl Keyboard {
         }
         for h in self.held.iter().flatten() {
             let (Some(chosen), Some((set, from))) = (h.offers, self.cells(h.key, h.up)) else { continue };
-            let key = (set, chosen);
-            if art.offers.as_ref().is_none_or(|(k, _)| *k != key) {
-                let image = Arc::new(offers(&key.0, chosen));
-                art.offers = Some((key, image));
+            // Six at once would take about 5 ms, so a frame makes one, the chosen first: the row is there within 0.1 s.
+            let missing = |art: &Art, i: usize| !art.offers.iter().any(|(k, _)| *k == (set[i], chosen == Some(i)));
+            if let Some(i) = chosen.into_iter().chain(0..set.len()).find(|&i| i < set.len() && missing(&art, i)) {
+                let on = chosen == Some(i);
+                kept(&mut art.offers, (set[i], on), 64, || offer(set[i], on));
             }
-            if let Some(((set, _), image)) = &art.offers {
-                push(image.clone(), [from[0] + set.len() as f64 * CELL / 2.0, from[1] + CELL / 2.0], 0.003);
+            for (i, ch) in set.iter().enumerate() {
+                let is = |on: bool| art.offers.iter().find(|(k, _)| *k == (*ch, on)).map(|(_, image)| image.clone());
+                let on = chosen == Some(i);
+                if let Some(image) = is(on).or_else(|| is(!on)) {
+                    push(image, [from[0] + (i as f64 + 0.5) * CELL, from[1] + CELL / 2.0], 0.003);
+                }
             }
         }
         self.art = art;
