@@ -1,0 +1,112 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "17082a84bc6578991518fad460b51fa5de846116",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::whoever_",
+    "sim::tests::with_",
+    "sim::tests::work_",
+    "sim::tests::a_player_",
+    "--include-ignored",
+    "--nocapture"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "17082a84bc6578991518fad460b51fa5de846116",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::whoever_",
+    "sim::tests::with_",
+    "sim::tests::work_",
+    "sim::tests::a_player_",
+    "--include-ignored",
+    "--nocapture"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "17082a84bc6578991518fad460b51fa5de846116",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::whoever_",
+    "sim::tests::with_",
+    "sim::tests::work_",
+    "sim::tests::a_player_",
+    "--include-ignored",
+    "--nocapture"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "17082a84bc6578991518fad460b51fa5de846116",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::whoever_let_go_and_somebody_who_has_it_after_all_end_up_in_one_world",
+    "--exact",
+    "--include-ignored",
+    "--nocapture",
+    "--test-threads=1"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 5",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "e9e8c1f5729a48cf6c3134814bfd5e6e1d03c223",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::whoever_let_go_and_somebody_who_has_it_after_all_end_up_in_one_world",
+    "--exact",
+    "--include-ignored",
+    "--nocapture",
+    "--test-threads=1"
+   ],
+   "patch": null
+  }
+ ]
+}

@@ -1,0 +1,36 @@
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index ff166f32f792a257c76d89e5076e726c15d5bebc..95c2ee2db6075fbc9a56a6350256e089b5febb29 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -3605,6 +3605,18 @@ impl Sim {
+                         l.verify = Some((donor, base.unwrap_or(p), now));
+                     }
+                     if let Some(taken) = taken {
++                        crate::out!(
++                            "DIAG took a world for {take_for:?}: from {}, frame {}, at {}; heads {}",
++                            crate::leave::player(donor),
++                            taken.frame.0,
++                            p.0,
++                            taken
++                                .heads
++                                .iter()
++                                .map(|h| format!("{} {}", chain_name(&h.chain), h.seq))
++                                .collect::<Vec<_>>()
++                                .join(", ")
++                        );
+                         self.rebase_taken(taken, now);
+                     }
+                     self.take_ended(take_for, true, now);
+@@ -3870,6 +3882,12 @@ impl Sim {
+             self.take_ended(take_for, false, now);
+             return;
+         }
++        crate::out!(
++            "DIAG {} takes a world for {take_for:?} at {}, at least {at_least:?}, held {:?}",
++            self.local_member().map(crate::leave::player).unwrap_or_default(),
++            p.0,
++            self.holds.chains().iter().map(chain_name).collect::<Vec<_>>()
++        );
+         let line = self.agree.line();
+         let rate = u64::from(self.clock.rate_hz());
+         let grid = self.cut_every;
