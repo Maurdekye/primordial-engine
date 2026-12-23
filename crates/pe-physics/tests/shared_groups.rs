@@ -408,6 +408,37 @@ fn a_wall_doesnt_cost_the_other_walls() {
     assert!(many < few + 8 * 6, "{few} nodes walked with 20 walls, {many} with 2,000");
 }
 
+/// Nor in a world with 4,000 boxes at rest: the save after it stays grouped, takes afresh only the box the wall touches, and
+/// going back and forward over it puts only that one back (@api-eng: beside 10,000 the frame took 41 ms while the save
+/// after a wall was whole).
+#[test]
+#[cfg_attr(debug_assertions, ignore = "as a_wall_doesnt_cost_the_other_walls")]
+fn a_wall_doesnt_cost_the_boxes_at_rest() {
+    let cost = |boxes: u32| {
+        let mut pw = field(boxes);
+        let first = pw.save_keyframe(None, GROUPED_MIN_RESTING).unwrap().0;
+        let k0 = pw.save_keyframe(Some(&first), GROUPED_MIN_RESTING).unwrap().0;
+        let at = pw.pose(oid(5)).unwrap().position;
+        let from = pe_core::idmap::visits();
+        wall(&mut pw, 1_000_000, [at[0] + 0.52, 0.5, at[2]], [0.1, 0.5, 0.5]);
+        pw.step(DT).unwrap();
+        let (k1, counts) = pw.save_keyframe(Some(&k0), GROUPED_MIN_RESTING).unwrap();
+        assert_eq!((counts.groups, counts.shared), (boxes as usize, boxes as usize - 1), "all but the box it touches");
+        pw.step(DT).unwrap();
+        for (k, there) in [(&k0, false), (&k1, true)] {
+            pw.restore_keyframe(k).unwrap();
+            assert_eq!(pw.has_body(oid(1_000_000)), there);
+            assert!(pw.last_restore().put_back <= 1, "{:?}", pw.last_restore());
+        }
+        pe_core::idmap::visits() - from
+    };
+    let (few, many) = (cost(250), cost(4000));
+    println!("{few} nodes walked with 250 boxes, {many} with 4,000");
+    // One box at three states, looked up or put into a tree at most ten times each, at most four nodes deeper. Going over all
+    // boxes once is 250 nodes at least.
+    assert!(many < few + 3 * 10 * 4, "{few} nodes walked with 250 boxes, {many} with 4,000");
+}
+
 /// With every moving body awake, the states of a world of walls are still kept by group, and a save and a restore cost no
 /// more with ten times the walls (@engine-architect's Medium: the walls weren't counted among what rests).
 #[test]
