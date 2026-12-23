@@ -1,0 +1,23 @@
+diff --git a/crates/pe-diverge/src/ladder.rs b/crates/pe-diverge/src/ladder.rs
+index b85b4e0ea7ac4e49f8061b6cc2129c9f1904b905..b1a12e70694640b5411e882cb4893b288696223c 100644
+--- a/crates/pe-diverge/src/ladder.rs
++++ b/crates/pe-diverge/src/ladder.rs
+@@ -2423,17 +2423,7 @@ fn compare(
+             }
+         }
+         Node::Leaf { id, .. } => {
+-            let hash = node.hash();
+-            if same(hash, mine.and_then(|m| m.hash())) {
+-                return;
+-            }
+-            // Alone in the source's tree, it may be one of several of mine: then it stays, and only the others go.
+-            let own = Nibbles::of_id(*id);
+-            let at = with_prefix(path, own.clone());
+-            let kept = hash.filter(|_| same(hash, tree.and_then(|t| t.node(&at)).and_then(|m| m.hash())));
+-            if let Some(h) = kept {
+-                leaves_outside(tree, path, &[(own, h)], rep);
+-            } else {
++            if !same(node.hash(), mine.and_then(|m| m.hash())) {
+                 leaves_under(tree, path, rep);
+                 match (path, &mut rep.groups) {
+                     (TreePath::Objects { .. }, _) => rep.leaves.push(LeafKey::Object(*id)),

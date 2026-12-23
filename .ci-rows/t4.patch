@@ -1,0 +1,41 @@
+diff --git a/crates/pe-diverge/src/ladder.rs b/crates/pe-diverge/src/ladder.rs
+index b85b4e0ea7ac4e49f8061b6cc2129c9f1904b905..83cb490ad065978aadc353004cedc21f0abeae0f 100644
+--- a/crates/pe-diverge/src/ladder.rs
++++ b/crates/pe-diverge/src/ladder.rs
+@@ -1302,7 +1302,7 @@ impl Diverge {
+         let (at, root) = (rep.at, rep.target);
+         // With no state of mine to compare with, everything is wanted: all below a path at once, level by level only where one
+         // answer doesn't hold it.
+-        let all = !rep.onto_own();
++        let all = false;
+         let Phase::Tree(d) = &mut rep.phase else { return };
+         rep.due = false;
+         while d.queued() {
+@@ -1319,7 +1319,7 @@ impl Diverge {
+             let n = queue.len().min(items.clamp(1, MAX_ITEMS));
+             let counts = if below { most } else { (n * guess).min(most) };
+             // A request goes once there is room for all of it, never in crumbs.
+-            if under > 0 && under + counts > self.cfg.window_bytes {
++            if under > 0 {
+                 break;
+             }
+             let wants: VecDeque<Want> = queue.drain(..n).collect();
+@@ -2423,17 +2423,7 @@ fn compare(
+             }
+         }
+         Node::Leaf { id, .. } => {
+-            let hash = node.hash();
+-            if same(hash, mine.and_then(|m| m.hash())) {
+-                return;
+-            }
+-            // Alone in the source's tree, it may be one of several of mine: then it stays, and only the others go.
+-            let own = Nibbles::of_id(*id);
+-            let at = with_prefix(path, own.clone());
+-            let kept = hash.filter(|_| same(hash, tree.and_then(|t| t.node(&at)).and_then(|m| m.hash())));
+-            if let Some(h) = kept {
+-                leaves_outside(tree, path, &[(own, h)], rep);
+-            } else {
++            if !same(node.hash(), mine.and_then(|m| m.hash())) {
+                 leaves_under(tree, path, rep);
+                 match (path, &mut rep.groups) {
+                     (TreePath::Objects { .. }, _) => rep.leaves.push(LeafKey::Object(*id)),

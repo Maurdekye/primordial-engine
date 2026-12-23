@@ -12159,6 +12159,12 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         self.held.get(root).map(|h| -> Box<dyn Tree + '_> { Box::new(self.held_tree(h)) })
     }
 
+    fn with_tree(&self, root: &Hash, job: pe_seams::TreeJob) -> bool {
+        let Some(tree) = self.held.get(root).map(|h| self.held_tree(h)) else { return false };
+        aside(self, "answer", move || job(&*tree));
+        true
+    }
+
     fn physics_image(&self, root: &Hash) -> Option<PhysicsImage> {
         self.held.get(root).map(|h| PhysicsImage {
             domain: self.domain,

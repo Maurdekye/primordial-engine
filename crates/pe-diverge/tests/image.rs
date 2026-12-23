@@ -311,6 +311,16 @@ fn a_history_fetch_s_pull_bases_a_re_run_job_and_never_imports() {
     assert_eq!((c.desyncs, c.takes, c.rung_failures), (0, 0, 0), "{c:?}");
 }
 
+/// A small box, set down on the floor at `x`, `z`.
+fn set_down(w: &mut World, id: ObjectId, x: f64, z: f64) {
+    w.create(id, None, keys().key(0), GENESIS).expect("a box");
+    w.insert(id, Transform::at(Pos::ORIGIN.checked_add(Offset([x, 0.1, z])).expect("in range"))).expect("its place");
+    let body = Body { kind: body_kind::DYNAMIC, friction: 0.6, gravity_scale: 1.0, may_sleep: 1, ..Body::default() };
+    w.insert(id, body).expect("its body");
+    let shape = Shape { kind: shape_kind::BOX, density: 500.0, size: [0.1; 3], ..Shape::default() };
+    w.insert(id, shape).expect("its shape");
+}
+
 /// A floor, `boxes` small boxes set down on it 1 m apart, asleep long before frame 120, and the last of them pushed
 /// there. The donor holds the push and the member doesn't, so at the frame of the donor's image one box differs, however
 /// many lie beside it.
@@ -327,12 +337,7 @@ fn one_box_differs(boxes: usize) -> (World, Source, SignedEntry) {
     w.insert(id(0), Body { friction: 0.6, ..Body::default() }).expect("its body");
     w.insert(id(0), cuboid([50.0, 0.5, 50.0])).expect("its shape");
     for n in 1..=boxes {
-        w.create(id(n), None, keys.key(0), GENESIS).expect("a box");
-        w.insert(id(n), at((n % 32) as f64 - 16.0, 0.1, (n / 32) as f64 - 16.0)).expect("its place");
-        let body =
-            Body { kind: body_kind::DYNAMIC, friction: 0.6, gravity_scale: 1.0, may_sleep: 1, ..Body::default() };
-        w.insert(id(n), body).expect("its body");
-        w.insert(id(n), cuboid([0.1; 3])).expect("its shape");
+        set_down(&mut w, id(n), (n % 32) as f64 - 16.0, (n / 32) as f64 - 16.0);
     }
     let input = Input::Push { object: id(boxes), impulse: [0.0, 1.5, 0.0], at: None };
     let push = EntryBuilder::on_line(&keys, 0, LINE).next(Class::Input, Frame(120), Bytes::from(input.encode()));
@@ -430,6 +435,7 @@ fn a_repair_asks_for_what_differs_however_many_objects_rest_beside_it() {
         assert_eq!(c.pulls_onto_own, 1, "{c:?}");
         let asked = (c.records_asked, c.groups_asked);
         assert_eq!(c.groups_to_whole, u64::from(!threaded), "{c:?}");
+        assert_eq!(donor.d.counters().records_served, c.records_asked, "a record the member has was sent");
         step_on(&mut donor, &mut member, push);
         let s = pe_seams::Replica::rerun_status(&member.r);
         assert_eq!((s.history_swaps, s.history_mismatches, s.history_failed), (1, 0, 0), "{s:?}");
@@ -440,6 +446,30 @@ fn a_repair_asks_for_what_differs_however_many_objects_rest_beside_it() {
     assert!((1..=3).contains(&groups), "the box: {groups} bodies");
     assert_eq!(asked(200, true), (few, groups), "beside 200 boxes");
     assert_eq!(asked(200, false), (few, 0), "with the physics whole");
+}
+
+/// One of the donor's boxes is alone under its branch of the tree, and the member has another there besides, which the donor
+/// lacks. So the branches differ, though that box doesn't: only its hash is asked for, and its record isn't sent. Red with
+/// the record sent along, as for a branch where the member has nothing.
+#[test]
+fn a_box_alone_in_the_donor_s_branch_is_not_sent_again_where_the_member_has_two() {
+    let asked = |extra: bool| {
+        let (mut world, s, push) = one_box_differs(40);
+        set_down(&mut world, ObjectId::from_u128(0x1000), 20.0, 20.0);
+        let mut mine = world.clone();
+        if extra {
+            set_down(&mut mine, ObjectId::from_u128(0x1001), 24.0, 20.0);
+        }
+        let (mut donor, mut member) = donor_and_lacking(world, mine, s, false);
+        let (frame, root) = fetch_history(&mut donor, &mut member);
+        assert_eq!(member.events, vec![ImageEvent::Imported { donor: donor.key, frame, root }]);
+        let c = member.d.counters();
+        assert_eq!((c.pulls_onto_own, donor.d.counters().records_served), (1, c.records_asked), "{c:?}");
+        let asked = c.records_asked;
+        step_on(&mut donor, &mut member, push);
+        asked
+    };
+    assert_eq!(asked(true), asked(false), "the box the two share was sent again");
 }
 
 /// (Isolation Invariance, step 18) A row of the state the member compares with changed with nobody noting it, so its kept
@@ -505,6 +535,8 @@ fn a_box_only_one_side_has_goes_with_the_group_it_is_in() {
     assert_eq!((c.group_requests, c.groups_to_whole), (2, 0), "{c:?}");
     // Its id lies far from the others', so the two tries have another shape at the top. What lies below is the same.
     assert!((1..=8).contains(&c.records_asked), "the pushed box, the one below, and what is written beside: {c:?}");
+    // Where the donor has one object and the member several, that one may be among them: its hash is asked for first.
+    assert_eq!(donor.d.counters().records_served, c.records_asked, "a record the member has was sent");
     step_on(&mut donor, &mut member, push);
     assert!(member.r.world().world().store().get::<Transform>(extra).is_none(), "it is gone");
 }
@@ -833,7 +865,7 @@ fn a_pull_ends_at_its_outer_limit_however_many_bytes_arrive() {
     assert!(matches!(joiner.events.as_slice(), [ImageEvent::Lost { .. }]), "{:?}", joiner.events);
 }
 
-/// (Point 7, the donor's half; @engine-architect and @diverge-eng) A pull over a slow link, each reply 12 s on its way
+/// (Point 7, the donor's half; @engine-architect and @diverge-eng) A pull over a slow link, each reply 22 s on its way
 /// and moving all along, takes over 40 s and completes: the donor keeps the serve open while what it owes moves. Red
 /// before twice over: `t_join_peer` (5 s) after the joiner's last ask, and `t_join` (25 s) after its first. A donor that
 /// owes nothing for longer than `t_join` lets the serve go, and the pull ends on its `NotHeld`.
@@ -855,7 +887,7 @@ fn a_slow_pull_that_keeps_moving_completes() {
                 let _ = donor.d.receive(joiner.key, &o.bytes, &mut donor.r, &mut donor.s, t, &CLOCK);
             }
             let replies = donor.d.tick(t, &CLOCK, &mut donor.r, &mut donor.s);
-            for _ in 0..if moving { 12 } else { 26 } {
+            for _ in 0..if moving { 22 } else { 26 } {
                 t = t.plus(SECOND);
                 bytes += 1_000;
                 let owed = if moving { 50_000 } else { 0 };

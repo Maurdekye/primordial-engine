@@ -52,10 +52,9 @@ pub fn obj(n: u128) -> LeafKey {
     LeafKey::Object(oid(n))
 }
 
-fn obj_hash(id: u128, b: &[u8]) -> Hash {
-    let mut v = id.to_le_bytes().to_vec();
-    v.extend_from_slice(b);
-    Hash::of("mock.obj", &v)
+/// As pe-world's: over the record alone, since the leaf binds the id.
+fn obj_hash(_id: u128, b: &[u8]) -> Hash {
+    pe_seams::object_hash(b)
 }
 fn table_hash(t: u8, b: &[u8]) -> Hash {
     let mut v = vec![t];
@@ -195,8 +194,9 @@ impl St {
     fn export(&self, keys: &[LeafKey]) -> Vec<Record> {
         // The nodes on the proofs' paths are built once per call: a whole-state export of a large world would
         // otherwise rebuild the trie for every record.
-        let (world, domain, tables) = (self.world_node(), self.domain_node(), self.tables_node());
-        let mut memo: BTreeMap<Vec<u8>, Node> = BTreeMap::new();
+        let (world, domain, tables) =
+            (Arc::new(self.world_node()), Arc::new(self.domain_node()), Arc::new(self.tables_node()));
+        let mut memo: BTreeMap<Vec<u8>, Arc<Node>> = BTreeMap::new();
         keys.iter()
             .filter_map(|k| match k {
                 LeafKey::Object(o) => {
@@ -204,13 +204,13 @@ impl St {
                     let c = self.objs.get(&id)?;
                     let mut proof = vec![world.clone(), domain.clone()];
                     let mut p = Vec::new();
-                    while let Node::Inner { prefix, children } =
-                        memo.entry(p.clone()).or_insert_with(|| self.obj_node(&p)).clone()
-                    {
+                    loop {
+                        let node = memo.entry(p.clone()).or_insert_with(|| Arc::new(self.obj_node(&p))).clone();
+                        let Node::Inner { prefix, .. } = &*node else { break };
                         let depth = prefix.len();
                         p = prefix.as_slice().to_vec();
                         p.push(nib(id, depth));
-                        proof.push(Node::Inner { prefix, children });
+                        proof.push(node);
                     }
                     Some(Record { key: *k, bytes: Bytes::from(c.bytes.clone()), proof })
                 }
@@ -324,12 +324,13 @@ impl Tree for MockTree {
 /// Whether a record's proof leads from `root` down to its bytes, every node checked by `Node::hash` against the hash
 /// its parent names.
 fn proves(r: &Record, root: &Hash) -> bool {
-    let Some(Node::World { tables, domains, .. }) = r.proof.first() else { return false };
+    let proof: Vec<&Node> = r.proof.iter().map(|n| &**n).collect();
+    let Some(Node::World { tables, domains, .. }) = proof.first().copied() else { return false };
     if r.proof[0].hash() != Some(*root) {
         return false;
     }
     match r.key {
-        LeafKey::Table(t) => match r.proof.get(1) {
+        LeafKey::Table(t) => match proof.get(1).copied() {
             Some(n @ Node::Tables(hs)) if r.proof.len() == 2 && n.hash() == Some(*tables) => {
                 hs.get(usize::from(t)) == Some(&table_hash(t, &r.bytes))
             }
@@ -337,12 +338,12 @@ fn proves(r: &Record, root: &Hash) -> bool {
         },
         LeafKey::Object(o) => {
             let id = o.to_u128();
-            let Some(d @ Node::Domain { domain, objects, .. }) = r.proof.get(1) else { return false };
+            let Some(d @ Node::Domain { domain, objects, .. }) = proof.get(1).copied() else { return false };
             if *domain != DOMAIN || domains.iter().find(|x| x.0 == DOMAIN).map(|x| x.1) != d.hash() {
                 return false;
             }
             let mut named = *objects;
-            for n in &r.proof[2..] {
+            for &n in &proof[2..] {
                 let Node::Inner { prefix, children } = n else { return false };
                 if n.hash() != Some(named) || !Nibbles::of_id(o).starts_with(prefix) {
                     return false;
@@ -355,7 +356,7 @@ fn proves(r: &Record, root: &Hash) -> bool {
             Node::Leaf { id: o, object_hash: obj_hash(id, &r.bytes) }.hash() == Some(named)
         }
         LeafKey::Config => {
-            let Some(Node::World { config, .. }) = r.proof.first() else { return false };
+            let Some(Node::World { config, .. }) = proof.first().copied() else { return false };
             r.proof.len() == 1 && {
                 let mut h = pe_seams::Hasher::new("pe.config");
                 h.write(&r.bytes);
@@ -871,8 +872,14 @@ impl FrameClock for Clock {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lie {
     None,
-    /// Flips a byte of every record it serves, keeping the proof.
+    /// Flips a byte of every record it serves.
     Records,
+    /// Flips a byte of one record in the middle of each reply.
+    OneRecord,
+    /// Adds a record nobody asked for to each reply.
+    Unasked,
+    /// Answers every request for records with nothing, as its last word.
+    Nothing,
     /// Changes a child hash in every inner node it serves.
     Nodes,
     /// Answers every request `Busy`, forever, naming this wait in microseconds.
@@ -914,6 +921,8 @@ pub struct Peer {
     /// Every repair-lane message this peer sends reaches its receiver this many frames late (a link's one-way delay;
     /// K4 R4': 40 ms each way is between 2 and 3 frames at 60 Hz).
     pub link_delay: u64,
+    /// What it sends at once arrives in the opposite order: the repair lane keeps none.
+    pub reversed: bool,
 }
 
 pub struct Net {
@@ -955,6 +964,7 @@ impl Net {
                     pulling: None,
                     physics_delay: 0,
                     link_delay: 0,
+                    reversed: false,
                 }
             })
             .collect();
@@ -1043,7 +1053,11 @@ impl Net {
         for _ in 0..64 {
             let mut batch = std::mem::take(&mut held);
             for p in self.peers.iter_mut() {
-                for o in p.d.tick(now, &Clock, &mut p.r, &mut p.src) {
+                let mut out = p.d.tick(now, &Clock, &mut p.r, &mut p.src);
+                if p.reversed {
+                    out.reverse();
+                }
+                for o in out {
                     let m = Msg::decode(&o.bytes);
                     if let (Ok(Msg::PhysicsReply { image, .. }), true) = (&m, p.physics_delay > 0) {
                         let due = frame + p.physics_delay + p.link_delay;
@@ -1115,14 +1129,17 @@ impl Net {
 fn lie(how: Lie, bytes: &[u8]) -> Vec<u8> {
     match (how, Msg::decode(bytes)) {
         // Neither carried nor named: the requester can't know of them.
-        (Lie::NoBlobs, Ok(Msg::RecordReply { at: cut, root, records, large, .. })) => {
-            Msg::RecordReply { at: cut, root, records, large, blobs: vec![], named: vec![] }.encode().unwrap().to_vec()
+        (Lie::NoBlobs, Ok(Msg::RecordReply { at: cut, root, re, part, records, large, .. })) => {
+            Msg::RecordReply { at: cut, root, re, part, records, large, blobs: vec![], named: vec![] }
+                .encode()
+                .unwrap()
+                .to_vec()
         }
-        (Lie::JunkBlob, Ok(Msg::RecordReply { at: cut, root, records, large, mut blobs, named })) => {
+        (Lie::JunkBlob, Ok(Msg::RecordReply { at: cut, root, re, part, records, large, mut blobs, named })) => {
             blobs.insert(0, Bytes::from_static(b"junk"));
-            Msg::RecordReply { at: cut, root, records, large, blobs, named }.encode().unwrap().to_vec()
+            Msg::RecordReply { at: cut, root, re, part, records, large, blobs, named }.encode().unwrap().to_vec()
         }
-        (Lie::Records, Ok(Msg::RecordReply { at: cut, root, mut records, large, blobs, named })) => {
+        (Lie::Records, Ok(Msg::RecordReply { at: cut, root, re, part, mut records, large, blobs, named })) => {
             for r in &mut records {
                 let mut b = r.bytes.to_vec();
                 if let Some(x) = b.first_mut() {
@@ -1130,9 +1147,29 @@ fn lie(how: Lie, bytes: &[u8]) -> Vec<u8> {
                 }
                 r.bytes = Bytes::from(b);
             }
-            Msg::RecordReply { at: cut, root, records, large, blobs, named }.encode().unwrap().to_vec()
+            Msg::RecordReply { at: cut, root, re, part, records, large, blobs, named }.encode().unwrap().to_vec()
         }
-        (Lie::HugeNames, Ok(Msg::RecordReply { at: cut, root, records, large, blobs, mut named }))
+        // One among honest ones: every record before it was right.
+        (Lie::OneRecord, Ok(Msg::RecordReply { at: cut, root, re, part, mut records, large, blobs, named })) => {
+            let middle = records.len() / 2;
+            if let Some(r) = records.get_mut(middle) {
+                let mut b = r.bytes.to_vec();
+                b[0] ^= 1;
+                r.bytes = Bytes::from(b);
+            }
+            Msg::RecordReply { at: cut, root, re, part, records, large, blobs, named }.encode().unwrap().to_vec()
+        }
+        // An object that is in no tree of anybody's.
+        (Lie::Unasked, Ok(Msg::RecordReply { at: cut, root, re, part, mut records, large, blobs, named })) => {
+            let key = LeafKey::Object(ObjectId::from_u128(0xBAD));
+            records.push(pe_diverge::msg::Carried { key, bytes: Bytes::from_static(b"nobody has me") });
+            Msg::RecordReply { at: cut, root, re, part, records, large, blobs, named }.encode().unwrap().to_vec()
+        }
+        // Answers with nothing in them, as if that were all.
+        (Lie::Nothing, Ok(Msg::RecordReply { at: cut, root, re, part, .. })) => {
+            Msg::NodeReply { at: cut, root, re, part, nodes: vec![] }.encode().unwrap().to_vec()
+        }
+        (Lie::HugeNames, Ok(Msg::RecordReply { at: cut, root, re, part, records, large, blobs, mut named }))
             if !records.is_empty() =>
         {
             let key = records[0].key;
@@ -1141,7 +1178,7 @@ fn lie(how: Lie, bytes: &[u8]) -> Vec<u8> {
                 seed.extend_from_slice(&i.to_le_bytes());
                 named.push(pe_diverge::msg::Named { key, hash: Hash::plain(&seed), len: pe_diverge::msg::MAX_BLOB });
             }
-            Msg::RecordReply { at: cut, root, records, large, blobs, named }.encode().unwrap().to_vec()
+            Msg::RecordReply { at: cut, root, re, part, records, large, blobs, named }.encode().unwrap().to_vec()
         }
         (Lie::NoPulledBlobs, Ok(Msg::BlobReply { at: cut, root, .. })) => {
             Msg::NotHeld { at: cut, root }.encode().unwrap().to_vec()
@@ -1158,7 +1195,7 @@ fn lie(how: Lie, bytes: &[u8]) -> Vec<u8> {
             }
             Msg::PieceReply { at: cut, root, key, first, pieces }.encode().unwrap().to_vec()
         }
-        (Lie::Nodes, Ok(Msg::NodeReply { at: cut, root, mut nodes })) => {
+        (Lie::Nodes, Ok(Msg::NodeReply { at: cut, root, re, part, mut nodes })) => {
             for (_, n) in &mut nodes {
                 match n {
                     Node::Inner { children, .. } => children[0].1.0[0] ^= 1,
@@ -1168,11 +1205,15 @@ fn lie(how: Lie, bytes: &[u8]) -> Vec<u8> {
                     _ => {}
                 }
             }
-            Msg::NodeReply { at: cut, root, nodes }.encode().unwrap().to_vec()
+            Msg::NodeReply { at: cut, root, re, part, nodes }.encode().unwrap().to_vec()
         }
         (Lie::Busy(wait_us), Ok(m @ (Msg::NodeReply { .. } | Msg::RecordReply { .. } | Msg::PhysicsReply { .. }))) => {
             let (cut, root) = m.head();
-            Msg::Busy { at: cut, root, retry_after_us: wait_us }.encode().unwrap().to_vec()
+            let re = match m {
+                Msg::NodeReply { re, .. } | Msg::RecordReply { re, .. } => re,
+                _ => 0,
+            };
+            Msg::Busy { at: cut, root, re, retry_after_us: wait_us }.encode().unwrap().to_vec()
         }
         _ => bytes.to_vec(),
     }

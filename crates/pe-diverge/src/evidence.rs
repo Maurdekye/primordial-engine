@@ -190,7 +190,7 @@ mod tests {
             domain: DomainId(3),
             rate_hz: 60,
             records: vec![
-                Record { key: LeafKey::Config, bytes: Bytes::from_static(b"cfg"), proof: vec![Node::Empty] },
+                Record { key: LeafKey::Config, bytes: Bytes::from_static(b"cfg"), proof: vec![Node::Empty.into()] },
                 Record {
                     key: LeafKey::Object(ObjectId::from_u128(9)),
                     bytes: Bytes::from_static(&[1, 2]),

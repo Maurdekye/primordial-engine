@@ -248,8 +248,29 @@ its own (6) [C].
    source's pe-diverge over the repair lane), and compare them with my tree at my root at `C`. Every node the source
    sends must hash (`Node::hash`, S2 v1) to what its already-checked parent named, starting from `C`'s root, and an
    objects-trie node must lie under the prefix asked for: a lying source is caught at its first false node, and the
-   next source is asked. Descend only into children that differ, a whole level per round trip. At the leaves are the
-   differing objects and tables.
+   next source is asked. Descend only into children that differ. At the leaves are the differing objects and tables.
+   - **An object comes with the descent.** Where one object is all there is under a path asked for, the source sends its
+     record instead of its leaf node, so it takes no second question. The record must hash to what its checked parent
+     named, as a node does: a false one ends the pull from that source before anything reaches the import. **Only what is
+     lacked is sent:** where the member has objects of its own under that path, that one may be among them, so it asks for
+     the bare node there, and for the record only if it differs.
+   - **Several requests are under way at once,** up to `window_bytes` in all, each thing asked for counted as
+     `item_guess`. One at a time, a pull waited a round trip for every 64 objects: about 130 for 4,000, longer than the
+     bytes take on most lines. Requests are numbered (`re`), and every reply names its request.
+     - *A whole state's pull asks for all below a path at once* (`Reach::Below`), so it doesn't wait for each level of the
+       tree either. The source sends every node before what is below it, and what a node shows to be wanted is taken from the
+       same answer. Such a request counts as `answer_max` under way. A repair goes level by level: only its own tree tells
+       what it lacks.
+     - *An answer to a number that isn't under way changes nothing.* A new descent or another source gives up all of them,
+       and the numbers go on over all pulls.
+     - *`Busy`* puts back only the request it names. Several refused at once count as one refusal.
+     - *An answer is several replies,* each saying which of how many it is. The lane keeps no order, so they are taken in
+       theirs, and one that comes early waits.
+     - *An answer stops* after about `answer_max` bytes, so no request makes a source send more than its budget allows. What
+       it left open is asked for again. A source whose answers bring nothing
+       `BARREN_MOST` times in a row is left.
+   - **The source makes its answers beside the simulation's thread** (`Replica::with_tree`): their size follows what was
+     asked for.
    - **Shapes:** the objects trie is addressed by nibble prefix (S2 v1), so two tries of different shapes are
      compared prefix by prefix. Where one side has a leaf or a path-compressed segment and the other a node with a
      different prefix, the difference is structural: everything under theirs is fetched, everything under mine is
@@ -265,7 +286,7 @@ its own (6) [C].
      @design-reviewer, re-review Medium A). A source still serves one physics image per peer and root.
    - **Pacing:** the requester keeps its own copy of each source's bucket, taking each reply's bytes from it, with
      half the burst and a rate a quarter lower to allow for the two clocks and the network's jitter. It holds back a
-     request the source would answer `Busy`. A held-back request is not a silent source. So an honest repair is
+     request the source would answer `Busy`, counting what is under way as if it had come. A held-back request is not a silent source. So an honest repair is
      never refused, and only a flooding member's excess is.
    - **`Busy`:** the requester asks the same source again after the wait it named, at most `T_busy`. A source that
      answers `Busy` `N_busy` times in a row is rotated, so a source can't hold a repair with it. A source naming waits so long
@@ -280,7 +301,7 @@ its own (6) [C].
      `W_fg` (step 5; @design-reviewer's N1 on 8e3d7086). A source keeps a root it is serving past `T_keep` (F3, S2 v1.9 `Replica::set_served`): a root a
      peer has asked for stays servable, and is named to the replica so its snapshot isn't released, while that peer
      asks again or a reply to it moves, within the donor's limits below ("A source that is alive is waited for"). A
-     join's or a resync's fetch can so outlast `T_keep`. Proofs built by the requester from the nodes it already checked are M2 (@coordinator-opus).
+     join's or a resync's fetch can so outlast `T_keep`.
    - **With no root of mine at `C`** (S2 v1.2 `Finalized::Damaged`, gone in F6's cut retirement, 2026-12-17, or
      `RootError::Damaged`: a frame from my floor up to `C` is no longer kept, which only S3's time cap does, for a
      member more than `T_diverge` plus `T_keep` behind):
@@ -288,9 +309,10 @@ its own (6) [C].
      imports the whole state from empty, as a joiner does [pe-seams RULINGS, S2 v1.2 round 3]. Diffing against the
      floor's root instead is a later optimization.
    - [I] At M1's size the tree is about three levels deep, so the descent is about three round trips.
-3. **Fetch** the records of the differing objects at `C`, with the hashes on their path to the root (S2
-   `export`). Check each record's path against `C`'s root. Reject any record that does not check, and ask the next
-   source for it.
+3. **Fetch** the records of the differing tables, the config and the objects that didn't come with the descent. No reply
+   repeats the nodes above a record: the member has checked them on the way down, and puts them with it for the import
+   (`Record::proof`), which checks every record up to the signed root again. Reject any record that does not check, and ask
+   the next source for it.
    - **Inline blobs** (world-model.md 3.4; S2 v1.8; inline blobs phase 3b,
      @item:primordial-engine/inline-small-blobs-names-and-other-256-b-blobs-r): each record reply also carries the
      1-256 B blobs its records' rows reference, as far as the source has them (`Tree::export_blobs`). pe-diverge keeps
@@ -2362,10 +2384,11 @@ What pe-diverge needs from pe-agree, beyond the sketch:
 
 - **S1:** a merge entry, as a protocol payload (M2). No "rebased from" link is needed: voided entries go into the
   merge as they are (9.3) [I].
-- **S4:** repair messages travel on the `Repair` lane. pe-diverge's messages: `NodeRequest { root, paths }`,
-  `NodeReply { root, nodes }`, `RecordRequest { root, ids }`, `RecordReply { root, records, large, blobs, named }`,
+- **S4:** repair messages travel on the `Repair` lane. pe-diverge's messages: `NodeRequest { root, re, paths }`,
+  `NodeReply { root, re, part, nodes }`, `RecordRequest { root, re, keys }`, `RecordReply { root, re, part, records, large,
+  blobs, named }`,
   `BlobRequest { root, wants }`, `BlobReply { root, blobs }`, `PieceRequest { root, key, first, count }`,
-  `PieceReply { root, key, first, pieces }` (wire version 3; each blob at most 960 KiB, each piece 64 KiB, each
+  `PieceReply { root, key, first, pieces }` (wire version 5; each blob at most 960 KiB, each piece 64 KiB, each
   named record at most `R_max`, 4.2 step 3). Unsigned: every reply is checked by hash.
 - **S5:** per object, a `corrected` flag or offset (D2), whether the local player holds it (D4), and effect events
   with stable keys and a retracted list (D6).
@@ -2523,6 +2546,9 @@ mid-session never moves a bound that is already running [design-reviewer].
 | `R_max` | Longest record a reply may name for pulling in pieces; a longer claim is refused (4.2, step 3) | 256 MiB, pe-world's `tree::MAX_RECORD_BYTES` (main 9f08c826; a test keeps them equal) [C] |
 | `PIECE` | One piece of a record pulled in pieces | 64 KiB (`R_max` is 4,096 pieces, one request's `MAX_ITEMS`) |
 | `B_serve`, `R_serve` | Serving budget per peer: burst and refill | 8 MiB; 4 MiB/s |
+| `node_request_paths`, `record_request_keys` | Things asked for in one request | 512 each |
+| `window_bytes`, `item_guess` | What a pull has under way at most, and what one thing asked for counts as | 4 MiB; 2 KiB |
+| `answer_max`, `BARREN_MOST` | When one answer stops, and how many empty ones in a row end the pull from a source | 2 MiB; 3 |
 | `N_busy`, `T_busy` | `Busy` answers in a row before a source is rotated; longest wait one can ask for | 4; 1 s |
 | `T_recur`, `N_recur_max` | Time within which a repeat counts; repeats before the event | 1.5 s; 3 |
 | `B_evidence` | The largest replay evidence (`Cv`'s whole state, encoded) a bundle carries (6) | 64 MiB [I: the M1 fetch limit is about 6 MB, so a world that rung 2 can repair always fits] |

@@ -1,0 +1,216 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "5ec3f59c5ad761a9c87c80e52ef5180a684c9693",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--release",
+    "--locked"
+   ],
+   "patch": null
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "1cbbb41e5b75a899d2ae80cba72b6417495e251c",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--release",
+    "--test",
+    "pull",
+    "--locked",
+    "--",
+    "a_false_record_among_honest_ones_is_caught_as_it_arrives",
+    "--exact"
+   ],
+   "fails": [
+    "a_false_record_among_honest_ones_is_caught_as_it_arrives"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "06db973cb2f1b70d33be20833a5d22d7a9b014be",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--release",
+    "--test",
+    "pull",
+    "--locked",
+    "--",
+    "a_late_answer_from_a_source_already_left_changes_nothing",
+    "--exact"
+   ],
+   "fails": [
+    "a_late_answer_from_a_source_already_left_changes_nothing"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "42f0b1bf44a6ffe30d4dee1c4baed1e6f81ce547",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--release",
+    "--test",
+    "pull",
+    "--locked",
+    "--",
+    "what_is_under_way_stays_within_the_window",
+    "--exact"
+   ],
+   "fails": [
+    "what_is_under_way_stays_within_the_window"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "279334840f52a566392cd992a7f709dd01703e30",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--release",
+    "--test",
+    "pull",
+    "--locked",
+    "--",
+    "a_pull_over_a_slow_link_takes_few_round_trips",
+    "--exact"
+   ],
+   "fails": [
+    "a_pull_over_a_slow_link_takes_few_round_trips"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "3547350cef859ac8a3e555fb039779b87bc5ffde",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--release",
+    "--test",
+    "pull",
+    "--locked",
+    "--",
+    "an_answer_s_replies_may_arrive_in_any_order",
+    "--exact"
+   ],
+   "fails": [
+    "an_answer_s_replies_may_arrive_in_any_order"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 6",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "077be1630ce31d6370b943a31c5a182f4bacfda2",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--release",
+    "--test",
+    "pull",
+    "--locked",
+    "--",
+    "an_object_nobody_asked_for_is_left_out",
+    "--exact"
+   ],
+   "fails": [
+    "an_object_nobody_asked_for_is_left_out"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "red 7",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "27cd0c788e2eb170bd84012a4271ff330af774aa",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--release",
+    "--test",
+    "pull",
+    "--locked",
+    "--",
+    "a_source_that_answers_with_nothing_is_left",
+    "--exact"
+   ],
+   "fails": [
+    "a_source_that_answers_with_nothing_is_left"
+   ],
+   "patch": "t7.patch"
+  },
+  {
+   "name": "red 8",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "fff2cb23f1d352ee3938a0d1369a31cd9e1bfe2d",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--release",
+    "--test",
+    "image",
+    "--locked",
+    "--",
+    "a_box_alone_in_the_donor_s_branch_is_not_sent_again_where_the_member_has_two",
+    "--exact"
+   ],
+   "fails": [
+    "a_box_alone_in_the_donor_s_branch_is_not_sent_again_where_the_member_has_two"
+   ],
+   "patch": "t8.patch"
+  },
+  {
+   "name": "red 9",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "dcd5038cd1092e187907a5c1d29072cb980071d9",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--release",
+    "--test",
+    "image",
+    "--locked",
+    "--",
+    "a_box_alone_in_the_donor_s_branch_is_not_sent_again_where_the_member_has_two",
+    "--exact"
+   ],
+   "fails": [
+    "a_box_alone_in_the_donor_s_branch_is_not_sent_again_where_the_member_has_two"
+   ],
+   "patch": "t9.patch"
+  }
+ ]
+}

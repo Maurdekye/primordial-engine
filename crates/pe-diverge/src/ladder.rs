@@ -15,7 +15,8 @@
 //!   (`Node::hash`), so a lying source is caught at its first lie; and it decides whom to ask, and when a source has
 //!   failed.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::Duration;
 
@@ -30,8 +31,8 @@ use crate::bundle::FaultBundle;
 use crate::counters::Counters;
 use crate::image::{ImageEvent, LostWhy};
 use crate::msg::{
-    Key, Large, MAX_ITEMS, MAX_NAMED, Msg, NAMED_SIZE, Named, PIECE, R_MAX, blob_size, large_size, node_size,
-    path_size, piece_len, pieces_of, record_size,
+    Carried, Key, LARGE_SIZE, Large, MAX_ITEMS, MAX_NAMED, Msg, NAMED_SIZE, Named, PIECE, Part, R_MAX, Reach,
+    blob_size, carried_size, node_size, path_size, piece_len, pieces_of, record_size,
 };
 
 /// The ladder's parameters (divergence.md 14). Every limit is a duration or a count, never a frame count.
@@ -65,6 +66,13 @@ pub struct Config {
     /// Paths per node request, and keys per record request.
     pub node_request_paths: usize,
     pub record_request_keys: usize,
+    /// How many bytes of answers a pull has under way at most, each thing asked for counted as `item_guess`, and a request for
+    /// all below its paths as `answer_max`: with several requests at once a pull waits for its bytes, not for a round trip
+    /// each.
+    pub window_bytes: usize,
+    pub item_guess: usize,
+    /// The bytes after which one answer stops. What it leaves open is asked for again.
+    pub answer_max: usize,
     /// Bytes per reply message: a larger answer is split into several replies.
     pub reply_budget: usize,
     /// Serving, per peer: a bucket of `serve_burst_bytes`, refilled at `serve_rate` bytes per second. A request is
@@ -91,8 +99,11 @@ impl Default for Config {
             t_settle: Duration::from_secs(10),
             t_pairs: Duration::from_secs(4),
             t_take: Duration::from_secs(300),
-            node_request_paths: 64,
-            record_request_keys: 64,
+            node_request_paths: 512,
+            record_request_keys: 512,
+            window_bytes: 4 << 20,
+            item_guess: 2 << 10,
+            answer_max: 2 << 20,
             reply_budget: 1 << 20,
             serve_burst_bytes: 8 << 20,
             serve_rate: 4 << 20,
@@ -128,17 +139,83 @@ pub enum Mutant {
     UncheckedNodes,
 }
 
+/// The nodes from the root down to something's parent, all checked: shared by all that parent names.
+type Above = Arc<Vec<Arc<Node>>>;
+
+/// Something of the source's tree that is wanted: under `hash`, which the last node of `above` names for it.
+#[derive(Clone, Debug)]
+struct Want {
+    what: Wanted,
+    hash: Hash,
+    above: Above,
+}
+
+#[derive(Clone, Debug)]
+enum Wanted {
+    /// The node at this path, or the record where an object is all there is under it. `bare`: only ever the node, since I
+    /// have objects there and may have that one too.
+    Path { path: TreePath, bare: bool },
+    /// The record of a leaf that I know I lack.
+    Key(LeafKey),
+}
+
+/// The descent of the source's tree, and the records that come with it (4.2, steps 2 and 3).
+#[derive(Default)]
+struct Descent {
+    paths: VecDeque<Want>,
+    keys: VecDeque<Want>,
+    /// The requests under way by their number. An answer to any other number changes nothing: its request was given up, with
+    /// its source or its descent.
+    flying: BTreeMap<u32, Flying>,
+}
+
+/// A request under way.
+#[derive(Default)]
+struct Flying {
+    /// What is still unanswered of it.
+    wants: VecDeque<Want>,
+    /// It asked for all below its paths ([`Reach::Below`]): what a node of its answer shows to be wanted comes in the same one.
+    below: bool,
+    /// What it counts for under way, in bytes.
+    counts: usize,
+    /// The answer's replies are taken in their order: the next one's place, and those that came before their turn, with
+    /// their bytes.
+    next: u32,
+    early: BTreeMap<u32, (Part, Msg)>,
+    early_bytes: usize,
+}
+
+impl Descent {
+    /// Bytes.
+    fn under_way(&self) -> usize {
+        self.flying.values().map(|f| f.counts).sum()
+    }
+    fn queued(&self) -> bool {
+        !self.paths.is_empty() || !self.keys.is_empty()
+    }
+    fn done(&self) -> bool {
+        self.flying.is_empty() && !self.queued()
+    }
+    fn queue(&mut self, w: Want) {
+        match w.what {
+            Wanted::Path { .. } => self.paths.push_back(w),
+            Wanted::Key(_) => self.keys.push_back(w),
+        }
+    }
+    /// What a request left open is asked for again, before anything else.
+    fn put_back(&mut self, wants: VecDeque<Want>) {
+        for w in wants.into_iter().rev() {
+            match w.what {
+                Wanted::Path { .. } => self.paths.push_front(w),
+                Wanted::Key(_) => self.keys.push_front(w),
+            }
+        }
+    }
+}
+
 enum Phase {
-    /// The paths asked, each with the hash its parent named, and those not asked yet.
-    Nodes {
-        asked: Vec<(TreePath, Hash)>,
-        queued: Vec<(TreePath, Hash)>,
-    },
-    /// The keys of the request in flight still unanswered, and the keys not asked yet.
-    Records {
-        asked: BTreeSet<LeafKey>,
-        queued: Vec<LeafKey>,
-    },
+    /// The tree and its records.
+    Tree(Descent),
     /// Pulling what the record replies named but did not carry (4.2, step 3): pieces of the records too long to carry,
     /// then the blobs, each request sized to about `reply_budget` by the requester. What is in flight.
     Parts {
@@ -158,8 +235,7 @@ impl Phase {
     /// What is awaited, for the log.
     fn name(&self) -> &'static str {
         match self {
-            Phase::Nodes { .. } => "the tree",
-            Phase::Records { .. } => "the records",
+            Phase::Tree(_) => "the tree",
             Phase::Parts { .. } => "blobs or pieces",
             Phase::Physics => "the physics image",
             Phase::Groups { .. } => "the physics groups",
@@ -176,11 +252,13 @@ enum Pull {
 }
 
 /// A record too long to carry, being pulled in pieces. It can't be checked until whole (the leaf hash covers all of
-/// it): the import checks it, with its proof, against the target root.
+/// it): an object's hash is compared once it is, and the import checks each against the target root.
 struct Pulled {
     /// The claimed length, at most `R_MAX` (the decoder refuses more).
     len: usize,
-    proof: Vec<Node>,
+    above: Above,
+    /// An object's hash, which its verified parent names.
+    object_hash: Option<Hash>,
     pieces: Vec<Option<Bytes>>,
 }
 
@@ -193,17 +271,37 @@ impl Pulled {
         for p in &self.pieces {
             bytes.extend_from_slice(p.as_ref()?);
         }
-        Some(Record { key, bytes: Bytes::from(bytes), proof: self.proof.clone() })
+        Some(Record { key, bytes: Bytes::from(bytes), proof: self.above.to_vec() })
     }
 }
 
 /// What a record reply brings: the records carried whole, those named as too long, the blobs carried and those named.
+#[derive(Default)]
 struct RecordParts {
-    records: Vec<Record>,
+    records: Vec<Carried>,
     large: Vec<Large>,
     blobs: Vec<Bytes>,
     named: Vec<Named>,
 }
+
+/// What a source made for one request, beside the simulation's thread where the replica can ([`Replica::with_tree`]).
+struct Answer {
+    msgs: Vec<Msg>,
+    /// The first record too long to carry, by key: what the asker's piece requests are served from [C, 4].
+    first_large: Option<(LeafKey, Bytes)>,
+}
+
+/// An answer still being made: for whom, to which request.
+struct Making {
+    to: MemberKey,
+    at: Key,
+    root: Hash,
+    re: u32,
+    answer: Receiver<Answer>,
+}
+
+/// The answers one member may have in the making: past that it is told `Busy`.
+const MAKING_PER_PEER: usize = 8;
 
 /// What a source last exported for one peer's pulls, so a record pulled in pieces, or a record's blobs pulled in
 /// batches, is exported once and not once per request. Dropped with the peer's serve (`name_served`).
@@ -230,6 +328,8 @@ struct Repair {
     retry_at: HostTime,
     /// `Busy` answers in a row from this source.
     busy: u32,
+    /// Whole answers in a row from it with nothing in them that was asked for.
+    barren: u32,
     /// When the pull first asked this source.
     asked_at: HostTime,
     /// When the source last answered or was asked, or more of its reply arrived.
@@ -297,7 +397,9 @@ impl Repair {
         self.base == PullBase::Ready
     }
     fn first_phase(&self) -> Phase {
-        Phase::Nodes { asked: Vec::new(), queued: vec![(TreePath::World, self.target)] }
+        let what = Wanted::Path { path: TreePath::World, bare: false };
+        let world = Want { what, hash: self.target, above: Above::default() };
+        Phase::Tree(Descent { paths: VecDeque::from([world]), ..Descent::default() })
     }
     fn parts_left(&self) -> bool {
         !self.named.is_empty() || self.large.values().any(|p| p.missing().is_some())
@@ -387,6 +489,11 @@ pub struct Diverge {
     ask_buckets: BTreeMap<MemberKey, Bucket>,
     /// When each peer was last served each root's physics image.
     physics_served: BTreeMap<(MemberKey, Hash), HostTime>,
+    /// Donor side: the answers from my trees that are still being made ([`Diverge::serve_answers`]).
+    making: Vec<Making>,
+    /// The number of the last request this machine sent for a part of a tree: counted on over all pulls, so a late answer to
+    /// an earlier one never passes for this one's.
+    last_re: u32,
     /// Donor side: the part of my physics that each member asked for and my replica still makes.
     parts: BTreeMap<MemberKey, (Key, Hash, Receiver<Bytes>)>,
     /// Roots this machine is serving a peer (divergence.md 4.5a): named to the replica ([`Replica::set_served`]) so
@@ -448,6 +555,8 @@ impl Diverge {
             buckets: BTreeMap::new(),
             ask_buckets: BTreeMap::new(),
             physics_served: BTreeMap::new(),
+            making: Vec::new(),
+            last_re: 0,
             parts: BTreeMap::new(),
             serving: BTreeMap::new(),
             served_named: Vec::new(),
@@ -556,6 +665,7 @@ impl Diverge {
         self.pull_base_tick(replica, now);
         self.groups_tick(replica, source, now, clock);
         self.serve_parts();
+        self.serve_answers();
         if self.repair.as_ref().is_some_and(|r| r.due) {
             self.ask(now);
         }
@@ -570,8 +680,12 @@ impl Diverge {
         let (wait, whole) = (self.cfg.t_join_peer, self.cfg.t_join);
         let most = self.cfg.t_serve + whole;
         let silent = |r: &Repair| {
-            let mine = matches!(r.phase, Phase::Importing | Phase::Groups { asked: false });
-            let waiting = !r.due && !mine && r.base != PullBase::Making;
+            let asked = match &r.phase {
+                Phase::Tree(d) => !d.flying.is_empty(),
+                Phase::Importing | Phase::Groups { asked: false } => false,
+                _ => !r.due,
+            };
+            let waiting = asked && r.base != PullBase::Making;
             let quiet = now > r.sent_at.max(r.heard_at).plus(wait) || now > r.sent_at.plus(whole);
             waiting && (quiet || now > r.asked_at.plus(most))
         };
@@ -690,56 +804,14 @@ impl Diverge {
             }
         };
         match msg {
-            Msg::NodeRequest { at: cut, root, paths } => {
-                if !self.may_serve(from, cut, root, now) {
-                    return Ok(());
-                }
-                let nodes: Option<Vec<(TreePath, Node)>> = replica
-                    .tree(&root)
-                    .map(|t| paths.into_iter().filter_map(|p| node_of(&*t, &p).map(|n| (p, n))).collect());
-                match nodes {
-                    Some(nodes) => {
-                        let budget = self.cfg.reply_budget;
-                        for nodes in split_by_bytes(nodes, budget, |(p, n)| path_size(p) + node_size(n)) {
-                            self.serve(from, Msg::NodeReply { at: cut, root, nodes });
-                        }
-                    }
-                    None => self.not_held(from, cut, root),
-                }
+            Msg::NodeRequest { at, root, re, paths } => {
+                self.make_answer(from, (at, root, re), Asked::Paths(paths), replica, now);
             }
-            Msg::RecordRequest { at: cut, root, keys } => {
-                if !self.may_serve(from, cut, root, now) {
-                    return Ok(());
-                }
-                let budget = self.cfg.reply_budget;
-                match replica.tree(&root).map(|t| record_replies(&*t, &keys, budget)) {
-                    Some((replies, first_large)) => {
-                        // The requester pulls oversize records in order of key: the first one's bytes, as exported
-                        // here, are what its piece requests are served from [C, 4].
-                        if let Some((key, bytes)) = first_large {
-                            let e = Export { root, key, record: Some(bytes), blobs: BTreeMap::new() };
-                            self.exports.insert((from, true), e);
-                        }
-                        for RecordParts { records, large, blobs, named } in replies {
-                            let keys: Vec<LeafKey> =
-                                records.iter().map(|r| r.key).chain(large.iter().map(|l| l.key)).collect();
-                            let refused = self.counters.encode_refused;
-                            self.serve(from, Msg::RecordReply { at: cut, root, records, large, blobs, named });
-                            if self.counters.encode_refused > refused {
-                                // One record whose blobs pass `MAX_ITEMS` names or `MAX_NAMED` bytes can't be served
-                                // (4.2, step 3, limits; @design-reviewer's L1 on 8e3d7086): say why, for a field run.
-                                self.notes.push(format!(
-                                    "a record reply at {cut:?} for {keys:?} broke a codec limit and was not sent: one \
-                                     record's blobs pass {MAX_ITEMS} names or {MAX_NAMED} bytes"
-                                ));
-                            }
-                        }
-                    }
-                    None => self.not_held(from, cut, root),
-                }
+            Msg::RecordRequest { at, root, re, keys } => {
+                self.make_answer(from, (at, root, re), Asked::Keys(keys), replica, now);
             }
             Msg::BlobRequest { at: cut, root, wants } => {
-                if !self.may_serve(from, cut, root, now) {
+                if !self.may_serve(from, cut, root, 0, now) {
                     return Ok(());
                 }
                 // Only a blob that the record named with it references at this root: the source is no fetch-by-hash
@@ -767,7 +839,7 @@ impl Diverge {
                 }
             }
             Msg::PieceRequest { at: cut, root, key, first, count } => {
-                if !self.may_serve(from, cut, root, now) {
+                if !self.may_serve(from, cut, root, 0, now) {
                     return Ok(());
                 }
                 let record = match replica.tree(&root) {
@@ -794,7 +866,7 @@ impl Diverge {
                 }
             }
             Msg::PhysicsRequest { at: cut, root } => {
-                if !self.may_serve(from, cut, root, now) {
+                if !self.may_serve(from, cut, root, 0, now) {
                     return Ok(());
                 }
                 // One image per peer and root, and again only after `t_join_peer`. A requester that asks sooner
@@ -808,7 +880,7 @@ impl Diverge {
                     self.counters.serve_refused += 1;
                     let left = u64::try_from(t.plus(again).0.saturating_sub(now.0)).unwrap_or(0);
                     let retry_after_us = left.div_ceil(1000).max(1);
-                    self.send(from, Msg::Busy { at: cut, root, retry_after_us });
+                    self.send(from, Msg::Busy { at: cut, root, re: 0, retry_after_us });
                     return Ok(());
                 }
                 match replica.physics_image(&root) {
@@ -823,12 +895,12 @@ impl Diverge {
             }
             // (Isolation Invariance, step 18) Only some of its physics: within the asker's bytes, as its records are.
             Msg::GroupsRequest { at: cut, root, ids } => {
-                if !self.may_serve(from, cut, root, now) {
+                if !self.may_serve(from, cut, root, 0, now) {
                     return Ok(());
                 }
                 // One at a time for each member: each takes the replica a thread.
                 if self.parts.contains_key(&from) {
-                    self.send(from, Msg::Busy { at: cut, root, retry_after_us: PART_RETRY_US });
+                    self.send(from, Msg::Busy { at: cut, root, re: 0, retry_after_us: PART_RETRY_US });
                     return Ok(());
                 }
                 match replica.physics_part(&root, &ids) {
@@ -861,11 +933,11 @@ impl Diverge {
                     self.ask_buckets.entry(from).or_insert_with(|| Bucket::full(burst, now)).take(bytes.len());
                 }
                 match reply {
-                    Msg::Busy { retry_after_us, .. } => self.on_busy(retry_after_us, replica, source, now, clock),
-                    Msg::NodeReply { nodes, .. } => self.on_nodes(nodes, replica, source, now, clock),
-                    Msg::RecordReply { records, large, blobs, named, .. } => {
-                        let got = RecordParts { records, large, blobs, named };
-                        self.on_records(got, replica, source, now, clock)
+                    Msg::Busy { re, retry_after_us, .. } => {
+                        self.on_busy((re, retry_after_us), replica, source, now, clock)
+                    }
+                    Msg::NodeReply { re, part, .. } | Msg::RecordReply { re, part, .. } => {
+                        self.on_part((re, part, bytes.len()), reply, replica, source, now, clock)
                     }
                     Msg::BlobReply { blobs, .. } => self.on_blobs(blobs, replica, source, now, clock),
                     Msg::PieceReply { key, first, pieces, .. } => {
@@ -881,6 +953,74 @@ impl Diverge {
     }
 
     // ---- serving -------------------------------------------------------------------------------------------------
+
+    /// Has the answer to a request for nodes or records made from the root's tree, beside this thread where the replica can
+    /// ([`Replica::with_tree`]): its size follows what was asked for.
+    fn make_answer(
+        &mut self,
+        to: MemberKey,
+        head: (Key, Hash, u32),
+        asked: Asked,
+        replica: &mut dyn Replica,
+        now: HostTime,
+    ) {
+        let (at, root, re) = head;
+        if !self.may_serve(to, at, root, re, now) {
+            return;
+        }
+        if self.making.iter().filter(|m| m.to == to).count() >= MAKING_PER_PEER {
+            self.counters.serve_refused += 1;
+            self.send(to, Msg::Busy { at, root, re, retry_after_us: PART_RETRY_US });
+            return;
+        }
+        let (send, answer) = std::sync::mpsc::channel();
+        let (budget, most) = (self.cfg.reply_budget, self.cfg.answer_max);
+        let job = Box::new(move |t: &dyn Tree| drop(send.send(answer_of(t, head, asked, budget, most))));
+        if !replica.with_tree(&root, job) {
+            return self.not_held(to, at, root);
+        }
+        self.making.push(Making { to, at, root, re, answer });
+        self.serve_answers();
+    }
+
+    /// Sends the answers that are made by now.
+    fn serve_answers(&mut self) {
+        for m in std::mem::take(&mut self.making) {
+            let answer = match m.answer.try_recv() {
+                Ok(a) => a,
+                Err(TryRecvError::Empty) => {
+                    self.making.push(m);
+                    continue;
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.not_held(m.to, m.at, m.root);
+                    continue;
+                }
+            };
+            // The requester pulls oversize records in order of key: the first one's bytes, as exported there, are what its
+            // piece requests are served from [C, 4].
+            if let Some((key, bytes)) = answer.first_large {
+                let e = Export { root: m.root, key, record: Some(bytes), blobs: BTreeMap::new() };
+                self.exports.insert((m.to, true), e);
+            }
+            for msg in answer.msgs {
+                if let Msg::RecordReply { records, large, .. } = &msg {
+                    self.counters.records_served += (records.len() + large.len()) as u64;
+                }
+                let refused = self.counters.encode_refused;
+                self.serve(m.to, msg);
+                if self.counters.encode_refused > refused {
+                    // One record whose blobs pass `MAX_ITEMS` names or `MAX_NAMED` bytes can't be served (4.2, step 3,
+                    // limits; @design-reviewer's L1 on 8e3d7086): say why, for a field run.
+                    self.notes.push(format!(
+                        "a record reply at {:?} to request {} broke a codec limit and was not sent: one record's blobs \
+                         pass {MAX_ITEMS} names or {MAX_NAMED} bytes",
+                        m.at, m.re
+                    ));
+                }
+            }
+        }
+    }
 
     /// Sends each part asked for that the replica has made by now ([`Replica::physics_part`]).
     fn serve_parts(&mut self) {
@@ -922,8 +1062,8 @@ impl Diverge {
     /// Whether to answer `peer` a request for `root`: only a present member (F6 piece C), only servable roots, and only
     /// while the peer's byte bucket is above zero (the plan's "a flooding member's excess is refused"). Otherwise the
     /// answer is sent here: `NotHeld` for a root not served (or an asker outside the present set), `Busy` with the
-    /// wait for a peer over its budget. A refusal is counted.
-    fn may_serve(&mut self, peer: MemberKey, cut: Key, root: Hash, now: HostTime) -> bool {
+    /// wait for a peer over its budget, naming the request by `re`. A refusal is counted.
+    fn may_serve(&mut self, peer: MemberKey, cut: Key, root: Hash, re: u32, now: HostTime) -> bool {
         // Keyed by line: a root is served only under the line it was served on.
         let held = self.servable.get(&root).is_some_and(|c| c.line == cut.line) && self.members.contains(&peer);
         let answer = if !held {
@@ -940,7 +1080,7 @@ impl Diverge {
                 return true;
             }
             Serve::NotHeld => self.send(peer, Msg::NotHeld { at: cut, root }),
-            Serve::Busy(retry_after_us) => self.send(peer, Msg::Busy { at: cut, root, retry_after_us }),
+            Serve::Busy(retry_after_us) => self.send(peer, Msg::Busy { at: cut, root, re, retry_after_us }),
         }
         self.counters.serve_refused += 1;
         false
@@ -1039,6 +1179,7 @@ impl Diverge {
             due: false,
             retry_at: now,
             busy: 0,
+            barren: 0,
             asked_at: now,
             sent_at: now,
             heard_at: now,
@@ -1088,9 +1229,9 @@ impl Diverge {
         }
     }
 
-    /// Send the next request of the current phase to the current source.
+    /// Send the next requests of the current phase to the current source: of the tree several at once, up to
+    /// `window_bytes` under way, of anything else one.
     fn ask(&mut self, now: HostTime) {
-        let (np, nk) = (self.cfg.node_request_paths, self.cfg.record_request_keys);
         let budget = self.cfg.reply_budget;
         let (burst, rate) = self.ask_budget();
         let Some(rep) = &mut self.repair else { return };
@@ -1103,24 +1244,16 @@ impl Diverge {
         let to = rep.sources[rep.src];
         let b = self.ask_buckets.entry(to).or_insert_with(|| Bucket::full(burst, now));
         b.refill(burst, rate, now);
+        if matches!(rep.phase, Phase::Tree(_)) {
+            return self.ask_tree(to, now);
+        }
         rep.due = b.units <= 0 || now < rep.retry_at;
         if rep.due {
             return;
         }
         let (cut, root) = (rep.at, rep.target);
         let msg = match &mut rep.phase {
-            Phase::Nodes { asked, queued } => {
-                let n = queued.len().min(np);
-                *asked = queued.drain(..n).collect();
-                Msg::NodeRequest { at: cut, root, paths: asked.iter().map(|a| a.0.clone()).collect() }
-            }
-            Phase::Records { asked, queued } => {
-                let n = queued.len().min(nk);
-                let keys: Vec<LeafKey> = queued.drain(..n).collect();
-                self.counters.records_asked += n as u64;
-                *asked = keys.iter().copied().collect();
-                Msg::RecordRequest { at: cut, root, keys }
-            }
+            Phase::Tree(_) => unreachable!("asked for above"),
             Phase::Parts { asked } => {
                 // Pieces first, a record at a time; then blobs, by the record that names each, in batches of about
                 // `reply_budget` by their claimed lengths (@fable-reviewer, 3).
@@ -1159,6 +1292,62 @@ impl Diverge {
         self.send(to, msg);
     }
 
+    /// [`Self::ask`] for the tree and its records. What is under way counts against the source's budget as if it had come:
+    /// asking faster than it serves would only bring more `Busy`.
+    fn ask_tree(&mut self, to: MemberKey, now: HostTime) {
+        let (guess, most) = (self.cfg.item_guess.max(1), self.cfg.answer_max);
+        let units = self.ask_buckets.get(&to).map_or(0, |b| b.units);
+        let mut msgs = Vec::new();
+        let Some(rep) = &mut self.repair else { return };
+        let (at, root) = (rep.at, rep.target);
+        // With no state of mine to compare with, everything is wanted: all below a path at once, level by level only where one
+        // answer doesn't hold it.
+        let all = !rep.onto_own();
+        let Phase::Tree(d) = &mut rep.phase else { return };
+        rep.due = false;
+        while d.queued() {
+            let under = d.under_way();
+            if units <= under as i128 * NS || now < rep.retry_at {
+                rep.due = true;
+                break;
+            }
+            let below = all && !d.paths.is_empty();
+            let (queue, items) = match d.paths.is_empty() {
+                true => (&mut d.keys, self.cfg.record_request_keys),
+                false => (&mut d.paths, self.cfg.node_request_paths),
+            };
+            let n = queue.len().min(items.clamp(1, MAX_ITEMS));
+            let counts = if below { most } else { (n * guess).min(most) };
+            // A request goes once there is room for all of it, never in crumbs.
+            if under > 0 && under + counts > self.cfg.window_bytes {
+                break;
+            }
+            let wants: VecDeque<Want> = queue.drain(..n).collect();
+            self.last_re = self.last_re.checked_add(1).unwrap_or(1);
+            let re = self.last_re;
+            let (mut paths, mut keys) = (Vec::new(), Vec::new());
+            for w in &wants {
+                match &w.what {
+                    Wanted::Path { path, .. } if below => paths.push((path.clone(), Reach::Below)),
+                    Wanted::Path { path, bare: true } => paths.push((path.clone(), Reach::Bare)),
+                    Wanted::Path { path, .. } => paths.push((path.clone(), Reach::Node)),
+                    Wanted::Key(k) => keys.push(*k),
+                }
+            }
+            msgs.push(match keys.is_empty() {
+                true => Msg::NodeRequest { at, root, re, paths },
+                false => Msg::RecordRequest { at, root, re, keys },
+            });
+            d.flying.insert(re, Flying { wants, below, counts, ..Flying::default() });
+        }
+        if !msgs.is_empty() {
+            rep.sent_at = now;
+        }
+        for m in msgs {
+            self.send(to, m);
+        }
+    }
+
     /// Start the descent again from the root, at the current source. A physics image that passed the replica's check
     /// is kept for a re-descent at the same source: it is the target's, and a source serves one image per peer and
     /// root (@shader-reviewer, re-review L3).
@@ -1180,6 +1369,7 @@ impl Diverge {
             rep.named.clear();
             rep.named_hashes.clear();
             rep.busy = 0;
+            rep.barren = 0;
             rep.retry_at = at;
             if !keep_image {
                 rep.image = None;
@@ -1236,7 +1426,7 @@ impl Diverge {
     /// `busy_wait_max`. A source that answers `Busy` `n_busy_max` times in a row is rotated, so it cannot hold a repair.
     fn on_busy(
         &mut self,
-        retry_after_us: u64,
+        (re, retry_after_us): (u32, u64),
         replica: &mut dyn Replica,
         source: &mut dyn EntrySource,
         now: HostTime,
@@ -1250,20 +1440,20 @@ impl Diverge {
                 self.counters.stale_replies += 1;
                 return;
             }
-            Phase::Nodes { asked, queued } => {
-                let back: Vec<_> = std::mem::take(asked);
-                queued.splice(0..0, back);
-            }
-            Phase::Records { asked, queued } => {
-                let mut back: Vec<LeafKey> = std::mem::take(asked).into_iter().collect();
-                back.append(queued);
-                *queued = back;
-            }
+            Phase::Tree(d) => match d.flying.remove(&re) {
+                // The others under way may still be answered.
+                Some(f) => d.put_back(f.wants),
+                None => {
+                    self.counters.stale_replies += 1;
+                    return;
+                }
+            },
             Phase::Parts { asked } => *asked = Pull::None,
             Phase::Physics => {}
             Phase::Groups { asked } => *asked = false,
         }
-        rep.busy += 1;
+        // Several requests refused at once are one refusal: the wait the first one named isn't over yet.
+        rep.busy += u32::from(now >= rep.retry_at);
         if rep.busy >= max {
             self.counters.busy_rotations += 1;
             self.next_source(LostWhy::Busy, replica, source, now, clock);
@@ -1272,75 +1462,151 @@ impl Diverge {
         // A physics `Busy` names the rest of the source's re-serve window (`t_join_peer`): it is waited out.
         let cap = if matches!(rep.phase, Phase::Physics) { wait_max.max(self.cfg.t_join_peer) } else { wait_max };
         let wait = Duration::from_micros(retry_after_us).min(cap);
-        rep.retry_at = now.plus(wait);
+        rep.retry_at = rep.retry_at.max(now.plus(wait));
         rep.due = true;
     }
 
+    /// A reply of an answer from the tree. The replies of one come in any order on the lane, and a later one may hold what
+    /// only an earlier one shows to be wanted, so each is taken in its turn.
+    fn on_part(
+        &mut self,
+        (re, part, len): (u32, Part, usize),
+        reply: Msg,
+        replica: &mut dyn Replica,
+        source: &mut dyn EntrySource,
+        now: HostTime,
+        clock: &dyn FrameClock,
+    ) {
+        let f = match self.repair.as_mut().map(|r| &mut r.phase) {
+            Some(Phase::Tree(d)) => d.flying.get_mut(&re),
+            _ => None,
+        };
+        let Some(f) = f.filter(|f| part.i >= f.next && !f.early.contains_key(&part.i)) else {
+            self.counters.stale_replies += 1;
+            return;
+        };
+        f.early.insert(part.i, (part, reply));
+        f.early_bytes += len;
+        // No honest answer is so long that its replies in waiting pass this.
+        if f.early_bytes > R_MAX {
+            return self.source_fault(LostWhy::BadParts, replica, source, now, clock);
+        }
+        loop {
+            let next = match self.repair.as_mut().map(|r| &mut r.phase) {
+                Some(Phase::Tree(d)) => d.flying.get_mut(&re).and_then(|f| f.early.remove(&f.next)),
+                _ => None,
+            };
+            let Some((part, reply)) = next else { return };
+            let last = part.i + 1 == part.of;
+            match reply {
+                Msg::NodeReply { nodes, .. } => self.on_nodes((re, last), nodes, replica, source, now, clock),
+                Msg::RecordReply { records, large, blobs, named, .. } => {
+                    let got = RecordParts { records, large, blobs, named };
+                    self.on_records((re, last), got, replica, source, now, clock)
+                }
+                _ => return,
+            }
+        }
+    }
+
+    /// The nodes of an answer. Every one must hash to what its verified parent named, from the target root down (S2 v1's
+    /// `Node::hash`): a lying source is caught at its first lie (@design-reviewer, Medium 3).
     fn on_nodes(
         &mut self,
+        (re, last): (u32, bool),
         nodes: Vec<(TreePath, Node)>,
         replica: &mut dyn Replica,
         source: &mut dyn EntrySource,
         now: HostTime,
         clock: &dyn FrameClock,
     ) {
-        if !matches!(self.repair.as_ref().map(|r| &r.phase), Some(Phase::Nodes { .. })) {
-            // A stale node reply: the repair moved on (@shader-reviewer, L2).
-            self.counters.stale_replies += 1;
-            return;
-        }
         let unchecked = self.mutated(Mutant::UncheckedNodes);
-        let mut rep = self.repair.take().expect("checked above");
-        let Phase::Nodes { mut asked, mut queued } = std::mem::replace(&mut rep.phase, Phase::Physics) else {
-            unreachable!("checked above")
-        };
+        let Some((mut rep, mut d, mut f)) = self.answered(re) else { return };
         let tree = replica.pull_base_tree().filter(|_| rep.onto_own());
-        let mut ok = true;
-        let mut answered = false;
-        // A reply may be one of several (split by bytes): take the nodes asked for, wait for the rest. A source that
-        // never completes the set times out. A node not asked for is ignored.
+        let (mut ok, mut got) = (true, false);
+        // An answer may come in several replies: take the nodes asked for, wait for the rest. A node not asked for is
+        // ignored.
         for (path, node) in &nodes {
-            let Some(i) = asked.iter().position(|a| a.0 == *path) else { continue };
-            let (_, expected) = asked.swap_remove(i);
-            answered = true;
+            let asked = |w: &Want| matches!(&w.what, Wanted::Path { path: p, .. } if p == path);
+            let Some(w) = f.wants.iter().position(asked).and_then(|i| f.wants.remove(i)) else { continue };
+            got = true;
             // The source has these physics only as a whole ([`node_of`]).
             if let (TreePath::Physics(domain), Node::Empty) = (path, node) {
                 rep.whole_physics(*domain);
                 self.counters.groups_to_whole += 1;
                 continue;
             }
-            // Every node must hash to what its verified parent named, from the target root down (S2 v1's
-            // `Node::hash`): a lying source is caught at its first lie (@design-reviewer, Medium 3).
-            if !unchecked && (node.hash() != Some(expected) || !extends(path, node)) {
+            if !unchecked && (node.hash() != Some(w.hash) || !extends(path, node)) {
                 ok = false;
                 break;
             }
-            let mine = tree.as_ref().and_then(|t| t.node(path));
-            compare(&mut rep, tree, path, node, mine.as_ref(), &mut queued);
+            // What this node shows to be wanted comes in the same answer, where all below was asked for.
+            let below = descend(&mut rep, tree, path, node, &w);
+            if f.below {
+                f.wants.extend(below);
+            } else {
+                below.into_iter().for_each(|w| d.queue(w));
+            }
         }
-        let complete = asked.is_empty();
-        rep.phase = Phase::Nodes { asked, queued };
-        // Only a reply that answered something I asked shows the source is working: an empty one does not hold the
+        self.went_on(rep, d, (re, last, f), ok, got, replica, source, now, clock);
+    }
+
+    /// The pull under way with its descent and the request `re`, taken out of it. `None`, and the
+    /// answer counted as stale, where that request was given up or the pull is past its descent.
+    fn answered(&mut self, re: u32) -> Option<(Repair, Descent, Flying)> {
+        let flying = match self.repair.as_mut().map(|r| &mut r.phase) {
+            Some(Phase::Tree(d)) => d.flying.remove(&re),
+            _ => None,
+        };
+        let Some(flying) = flying else {
+            self.counters.stale_replies += 1;
+            return None;
+        };
+        let mut rep = self.repair.take()?;
+        let Phase::Tree(d) = std::mem::replace(&mut rep.phase, Phase::Physics) else { unreachable!("matched above") };
+        Some((rep, d, flying))
+    }
+
+    /// After a reply to the request `re` was taken in: `ok` unless something in it was false, `got` if it held anything
+    /// that was asked for.
+    #[allow(clippy::too_many_arguments)]
+    fn went_on(
+        &mut self,
+        mut rep: Repair,
+        mut d: Descent,
+        (re, last, mut f): (u32, bool, Flying),
+        ok: bool,
+        got: bool,
+        replica: &mut dyn Replica,
+        source: &mut dyn EntrySource,
+        now: HostTime,
+        clock: &dyn FrameClock,
+    ) {
+        // Only an answer with something I asked for shows that the source is working: an empty one doesn't hold the
         // repair off its timeout (@shader-reviewer, re-review L2).
-        if answered {
-            rep.sent_at = now;
-            rep.busy = 0;
+        if got {
+            (rep.sent_at, rep.busy, rep.barren) = (now, 0, 0);
         }
+        if !last {
+            f.next += 1;
+            d.flying.insert(re, f);
+        } else {
+            rep.barren += u32::from(!got && !f.wants.is_empty());
+            d.put_back(f.wants);
+        }
+        let barren = rep.barren >= BARREN_MOST;
+        let done = d.done();
+        rep.phase = Phase::Tree(d);
         self.repair = Some(rep);
-        if !ok {
-            self.source_fault(LostWhy::BadParts, replica, source, now, clock);
-            return;
+        if !ok || barren {
+            let why = if ok { LostWhy::NotHeld } else { LostWhy::BadParts };
+            return self.source_fault(why, replica, source, now, clock);
         }
-        if !complete {
-            return;
-        }
-        let rep = self.repair.as_mut().expect("just put back");
-        let more = matches!(&rep.phase, Phase::Nodes { queued, .. } if !queued.is_empty());
-        if more {
-            self.ask(now);
-            return;
+        if !done {
+            return self.ask(now);
         }
         // The descent is done. A leaf the source has is fetched, not removed, even if my side listed it as absent.
+        let rep = self.repair.as_mut().expect("just put back");
         let fetched: BTreeSet<LeafKey> = rep.leaves.iter().copied().collect();
         rep.absent.retain(|k| !fetched.contains(k));
         let domain = replica.domain();
@@ -1354,16 +1620,15 @@ impl Diverge {
             rep.whole_physics(domain);
             self.counters.groups_to_whole += 1;
         }
-        if !rep.leaves.is_empty() {
-            rep.phase = Phase::Records { asked: BTreeSet::new(), queued: rep.leaves.clone() };
-            self.ask(now);
-        } else {
-            self.after_records(replica, source, now, clock);
-        }
+        self.after_records(replica, source, now, clock);
     }
 
+    /// The records of an answer, with the blobs they need. An object's must hash to what its verified parent named, here
+    /// already: one false record ends the pull from this source. The import checks every record again, up to the signed
+    /// root.
     fn on_records(
         &mut self,
+        (re, last): (u32, bool),
         got: RecordParts,
         replica: &mut dyn Replica,
         source: &mut dyn EntrySource,
@@ -1371,23 +1636,29 @@ impl Diverge {
         clock: &dyn FrameClock,
     ) {
         let RecordParts { records, large, blobs, named } = got;
-        let Some(rep) = &mut self.repair else { return };
-        let Phase::Records { asked, queued } = &mut rep.phase else {
-            self.counters.stale_replies += 1;
-            return;
-        };
-        // A reply may be one of several (split by bytes): keep what was asked, wait for the rest. A source that never
-        // completes the set times out.
+        let Some((mut rep, d, mut f)) = self.answered(re) else { return };
+        let tree = replica.pull_base_tree().filter(|_| rep.onto_own());
+        let mut ok = true;
         let mut answered = BTreeSet::new();
         for r in records {
-            if asked.remove(&r.key) {
-                rep.bytes += r.bytes.len() as u64;
-                answered.insert(r.key);
-                rep.records.push(r);
+            let Some(w) = wanted(&mut f.wants, &r.key) else { continue };
+            answered.insert(r.key);
+            if let LeafKey::Object(id) = r.key {
+                let leaf = Node::Leaf { id, object_hash: pe_seams::object_hash(&r.bytes) };
+                if leaf.hash() != Some(w.hash) {
+                    ok = false;
+                    break;
+                }
+                if !lacks(&mut rep, tree, &w, &leaf) {
+                    continue;
+                }
             }
+            self.counters.records_asked += 1;
+            rep.bytes += r.bytes.len() as u64;
+            rep.records.push(Record { key: r.key, bytes: r.bytes, proof: w.above.to_vec() });
         }
-        // A record too long to carry is named with its length (at most `R_MAX`, which the decoder checks) and its
-        // proof, and pulled in pieces once every key is answered (4.2, step 3).
+        // A record too long to carry is named with its length (at most `R_MAX`, which the decoder checks) and pulled in
+        // pieces once the descent is done (4.2, step 3).
         // In all, the oversize records one repair holds claim at most `R_MAX`: a piece can't be checked until its
         // record is whole, so this bounds what a lying source can make the requester buffer [C, 3]. So
         // do the blobs it holds and the ones named to it, which are checked against rows only at the import
@@ -1396,19 +1667,27 @@ impl Diverge {
         let mut blob_bytes =
             rep.blobs.values().map(Bytes::len).sum::<usize>() + rep.named.values().copied().sum::<usize>();
         for l in large {
-            if asked.remove(&l.key) {
-                answered.insert(l.key);
-                let claimed = rep.large.values().map(|p| p.len).sum::<usize>() + l.len;
-                over |= claimed > R_MAX;
-                rep.large.insert(l.key, Pulled { pieces: vec![None; pieces_of(l.len)], len: l.len, proof: l.proof });
+            let Some(w) = wanted(&mut f.wants, &l.key).filter(|_| ok) else { continue };
+            answered.insert(l.key);
+            let mut object_hash = None;
+            if let LeafKey::Object(id) = l.key {
+                let leaf = Node::Leaf { id, object_hash: l.hash };
+                ok = leaf.hash() == Some(w.hash);
+                object_hash = Some(l.hash);
+                if !ok || !lacks(&mut rep, tree, &w, &leaf) {
+                    continue;
+                }
             }
+            self.counters.records_asked += 1;
+            let claimed = rep.large.values().map(|p| p.len).sum::<usize>() + l.len;
+            over |= claimed > R_MAX;
+            let pieces = vec![None; pieces_of(l.len)];
+            rep.large.insert(l.key, Pulled { pieces, len: l.len, above: w.above, object_hash });
         }
         // The blobs of a reply that answered something asked. Unchecked here: the replica refuses one no imported row
         // references (`BadBlob`), and a source that sent it is left (`try_import`). The blobs it named, for records it
         // answered, are pulled before the import.
-        if !answered.is_empty() {
-            rep.sent_at = now;
-            rep.busy = 0;
+        if !answered.is_empty() && ok {
             for b in blobs {
                 let h = Hash::plain(&b);
                 if !rep.blobs.contains_key(&h) {
@@ -1439,18 +1718,8 @@ impl Diverge {
             }
             over |= blob_bytes > R_MAX;
         }
-        if over {
-            self.source_fault(LostWhy::BadParts, replica, source, now, clock);
-            return;
-        }
-        if !asked.is_empty() {
-            return;
-        }
-        if !queued.is_empty() {
-            self.ask(now);
-        } else {
-            self.after_records(replica, source, now, clock);
-        }
+        let got = !answered.is_empty();
+        self.went_on(rep, d, (re, last, f), ok && !over, got, replica, source, now, clock);
     }
 
     /// Every record asked is in hand or named: pull what was named, then the physics image if it is needed, then
@@ -1550,6 +1819,14 @@ impl Diverge {
             rep.sent_at = now;
             rep.busy = 0;
             self.counters.pieces_pulled += got;
+        }
+        // Whole now: an object's hash is compared at once, as a carried one's is.
+        if ok && p.missing().is_none() && p.object_hash.is_some() {
+            let mut h = pe_seams::Hasher::new(pe_seams::OBJECT_CONTEXT);
+            for b in p.pieces.iter().flatten() {
+                h.write(b);
+            }
+            ok = Some(h.finish()) == p.object_hash;
         }
         if !ok {
             self.source_fault(LostWhy::BadParts, replica, source, now, clock);
@@ -1931,6 +2208,7 @@ fn pack_blobs(t: &dyn Tree, keys: &[LeafKey], mut room: usize) -> (Vec<Bytes>, V
     (blobs, named)
 }
 
+/// Split `items` into groups whose encoded size stays within `budget`, at least one item per group.
 fn split_by_bytes<T>(items: Vec<T>, budget: usize, size: impl Fn(&T) -> usize) -> Vec<Vec<T>> {
     let mut groups: Vec<Vec<T>> = Vec::new();
     let mut used = 0;
@@ -1982,6 +2260,65 @@ fn children(path: &TreePath, node: &Node) -> Vec<(TreePath, Hash)> {
         }
         Node::Tables(_) | Node::Leaf { .. } | Node::Empty => Vec::new(),
     }
+}
+
+/// How many whole answers in a row with nothing in them end a pull from a source.
+const BARREN_MOST: u32 = 3;
+
+/// Compares a checked node of the source's with mine: what is wanted below it. `w` is what it answered.
+fn descend(rep: &mut Repair, tree: Option<&dyn Tree>, path: &TreePath, node: &Node, w: &Want) -> Vec<Want> {
+    let mine = tree.and_then(|t| t.node(path));
+    let (mut below, before) = (Vec::new(), rep.leaves.len());
+    compare(rep, tree, path, node, mine.as_ref(), &mut below);
+    let mut wants = Vec::new();
+    if below.is_empty() && rep.leaves.len() == before {
+        return wants;
+    }
+    let above = match node {
+        Node::Leaf { .. } => w.above.clone(),
+        _ => Arc::new(w.above.iter().cloned().chain([Arc::new(node.clone())]).collect()),
+    };
+    for (path, hash) in below {
+        // Where I have objects there, one alone in the source's tree may be among mine: its leaf says so.
+        let objects = matches!(path, TreePath::Objects { .. });
+        let bare = objects && tree.is_some_and(|t| matches!(t.node(&path), Some(Node::Inner { .. })));
+        wants.push(Want { what: Wanted::Path { path, bare }, hash, above: above.clone() });
+    }
+    for key in &rep.leaves[before..] {
+        let hash = match (key, node) {
+            (LeafKey::Table(i), Node::Tables(hs)) => hs.get(*i as usize).copied(),
+            (LeafKey::Config, Node::World { config, .. }) => Some(*config),
+            _ => Some(w.hash),
+        };
+        let hash = hash.unwrap_or(w.hash);
+        wants.push(Want { what: Wanted::Key(*key), hash, above: above.clone() });
+    }
+    wants
+}
+
+/// What of `wants` this record answers, taken out: itself, or the path under which its object is all there is.
+fn wanted(wants: &mut VecDeque<Want>, key: &LeafKey) -> Option<Want> {
+    let id = match key {
+        LeafKey::Object(id) => Some(Nibbles::of_id(*id)),
+        _ => None,
+    };
+    let is = |w: &Want| match &w.what {
+        Wanted::Key(k) => k == key,
+        Wanted::Path { path: TreePath::Objects { prefix, .. }, bare: false } => {
+            id.as_ref().is_some_and(|id| id.starts_with(prefix))
+        }
+        Wanted::Path { .. } => false,
+    };
+    wants.iter().position(is).and_then(|i| wants.remove(i))
+}
+
+/// Whether the object of this checked leaf, which came for `w`, is one I lack, noting it as fetched.
+fn lacks(rep: &mut Repair, tree: Option<&dyn Tree>, w: &Want, leaf: &Node) -> bool {
+    let Wanted::Path { path, .. } = &w.what else { return true };
+    let mine = tree.and_then(|t| t.node(path));
+    let before = rep.leaves.len();
+    compare(rep, tree, path, leaf, mine.as_ref(), &mut Vec::new());
+    rep.leaves.len() > before
 }
 
 /// Compare one of the source's (verified) nodes with mine at the same path, and note what to fetch, what to remove
@@ -2086,7 +2423,17 @@ fn compare(
             }
         }
         Node::Leaf { id, .. } => {
-            if !same(node.hash(), mine.and_then(|m| m.hash())) {
+            let hash = node.hash();
+            if same(hash, mine.and_then(|m| m.hash())) {
+                return;
+            }
+            // Alone in the source's tree, it may be one of several of mine: then it stays, and only the others go.
+            let own = Nibbles::of_id(*id);
+            let at = with_prefix(path, own.clone());
+            let kept = hash.filter(|_| same(hash, tree.and_then(|t| t.node(&at)).and_then(|m| m.hash())));
+            if let Some(h) = kept {
+                leaves_outside(tree, path, &[(own, h)], rep);
+            } else {
                 leaves_under(tree, path, rep);
                 match (path, &mut rep.groups) {
                     (TreePath::Objects { .. }, _) => rep.leaves.push(LeafKey::Object(*id)),
@@ -2170,25 +2517,94 @@ fn leaves_outside(tree: Option<&dyn Tree>, path: &TreePath, but: &[(Nibbles, Has
     }
 }
 
-/// Split `items` into groups whose encoded size stays within `budget`, at least one item per group.
+/// What a member asked of my tree.
+enum Asked {
+    Paths(Vec<(TreePath, Reach)>),
+    Keys(Vec<LeafKey>),
+}
+
+/// The records looked up at a time: an answer stops between two such lots.
+const LOT: usize = 64;
+
+/// The answer to one request: the nodes at its paths, or all below them, and the records it named or that are all there is
+/// under a path. It stops once it holds about `most` bytes. Every node comes before what is below it, and the nodes before
+/// the records.
+fn answer_of(t: &dyn Tree, (at, root, re): (Key, Hash, u32), asked: Asked, budget: usize, most: usize) -> Answer {
+    let (mut nodes, mut keys, mut used) = (Vec::new(), Vec::new(), 0);
+    let size = |(p, n): &(TreePath, Node)| path_size(p) + node_size(n);
+    match asked {
+        Asked::Keys(k) => keys = k,
+        Asked::Paths(paths) => {
+            let mut paths = VecDeque::from(paths);
+            while let Some((path, reach)) = paths.pop_front().filter(|_| used < most) {
+                let Some(node) = node_of(t, &path) else { continue };
+                if let (Node::Leaf { id, .. }, TreePath::Objects { .. }) = (&node, &path)
+                    && reach != Reach::Bare
+                {
+                    keys.push(LeafKey::Object(*id));
+                    continue;
+                }
+                if reach == Reach::Below {
+                    paths.extend(children(&path, &node).into_iter().map(|(p, _)| (p, reach)));
+                    match &node {
+                        Node::World { .. } => keys.push(LeafKey::Config),
+                        Node::Tables(hs) => keys.extend((0..hs.len()).map(|i| LeafKey::Table(i as u8))),
+                        _ => {}
+                    }
+                }
+                nodes.push((path, node));
+                used += nodes.last().map_or(0, size);
+            }
+        }
+    }
+    let (mut msgs, mut first_large) = (Vec::new(), None);
+    let part = Part::ONLY;
+    if !nodes.is_empty() || keys.is_empty() {
+        let some = split_by_bytes(nodes, budget, size).into_iter();
+        msgs.extend(some.map(|nodes| Msg::NodeReply { at, root, re, part, nodes }));
+    }
+    for lot in keys.chunks(LOT) {
+        if used >= most && !msgs.is_empty() {
+            break;
+        }
+        let (parts, long) = record_replies(t, lot, budget);
+        if let Some(l) = long
+            && first_large.as_ref().is_none_or(|f: &(LeafKey, Bytes)| l.0 < f.0)
+        {
+            first_large = Some(l);
+        }
+        for RecordParts { records, large, blobs, named } in parts {
+            used += records.iter().map(carried_size).sum::<usize>() + blobs.iter().map(|b| blob_size(b)).sum::<usize>();
+            msgs.push(Msg::RecordReply { at, root, re, part, records, large, blobs, named });
+        }
+    }
+    let of = msgs.len() as u32;
+    for (i, m) in (0..).zip(&mut msgs) {
+        if let Msg::NodeReply { part, .. } | Msg::RecordReply { part, .. } = m {
+            *part = Part { i, of };
+        }
+    }
+    Answer { msgs, first_large }
+}
+
 /// A record request's replies (4.2, step 3). Records within `budget` are carried whole, split by bytes; a longer one
 /// is named ([`Large`]) with its length and proof, alone in its reply, and pulled in pieces. With each reply go the
 /// blobs its records' rows reference (S2 v1.8): carried while the reply stays within `budget`, named past that, and
 /// pulled. A reply whose names pass `MAX_ITEMS` or `MAX_NAMED` in all is halved again; a single record's go as they
 /// are, and a reply over a codec limit is refused at encode (`encode_refused`).
 fn record_replies(t: &dyn Tree, keys: &[LeafKey], budget: usize) -> (Vec<RecordParts>, Option<(LeafKey, Bytes)>) {
-    let (whole, long): (Vec<Record>, Vec<Record>) = t.export(keys).into_iter().partition(|r| r.bytes.len() <= budget);
-    let mut todo: Vec<Vec<Record>> =
-        if whole.is_empty() && !long.is_empty() { Vec::new() } else { split_by_bytes(whole, budget, record_size) };
+    let carried = |r: Record| Carried { key: r.key, bytes: r.bytes };
+    let (whole, long): (Vec<Carried>, Vec<Carried>) =
+        t.export(keys).into_iter().map(carried).partition(|r| r.bytes.len() <= budget);
+    let mut todo: Vec<Vec<Carried>> =
+        if whole.is_empty() && !long.is_empty() { Vec::new() } else { split_by_bytes(whole, budget, carried_size) };
     todo.extend(long.into_iter().map(|r| vec![r]));
     todo.reverse();
     let mut out = Vec::new();
     let mut first_large: Option<(LeafKey, Bytes)> = None;
     while let Some(mut part) = todo.pop() {
-        let used = part
-            .iter()
-            .map(|r| if r.bytes.len() > budget { large_size(&r.proof) } else { record_size(r) })
-            .sum::<usize>();
+        let used =
+            part.iter().map(|r| if r.bytes.len() > budget { LARGE_SIZE } else { carried_size(r) }).sum::<usize>();
         let (blobs, named) =
             pack_blobs(t, &part.iter().map(|r| r.key).collect::<Vec<_>>(), budget.saturating_sub(used));
         let claimed = named.iter().map(|n| n.len).sum::<usize>();
@@ -2198,13 +2614,17 @@ fn record_replies(t: &dyn Tree, keys: &[LeafKey], budget: usize) -> (Vec<RecordP
             todo.push(part);
             continue;
         }
-        let (records, large): (Vec<Record>, Vec<Record>) = part.into_iter().partition(|r| r.bytes.len() <= budget);
+        let (records, large): (Vec<Carried>, Vec<Carried>) = part.into_iter().partition(|r| r.bytes.len() <= budget);
         for r in &large {
             if first_large.as_ref().is_none_or(|f| r.key < f.0) {
                 first_large = Some((r.key, r.bytes.clone()));
             }
         }
-        let large = large.into_iter().map(|r| Large { key: r.key, len: r.bytes.len(), proof: r.proof }).collect();
+        let hash = |r: &Carried| match r.key {
+            LeafKey::Object(_) => pe_seams::object_hash(&r.bytes),
+            _ => Hash::ZERO,
+        };
+        let large = large.into_iter().map(|r| Large { key: r.key, len: r.bytes.len(), hash: hash(&r) }).collect();
         out.push(RecordParts { records, large, blobs, named });
     }
     (out, first_large)

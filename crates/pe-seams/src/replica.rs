@@ -623,6 +623,14 @@ pub enum Node {
     Physics { world: Hash, statics: Hash, groups: Hash },
 }
 
+/// An object's leaf hash: over its record's canonical bytes (pe-world's, world-model.md 6.3), which begin with its id.
+pub fn object_hash(record: &[u8]) -> Hash {
+    Hash::of(OBJECT_CONTEXT, record)
+}
+
+/// What [`object_hash`] is taken under, for a record that comes in pieces.
+pub const OBJECT_CONTEXT: &str = "pe.obj";
+
 impl Node {
     /// The node's hash (world-model.md 6.2; the trie formulas are @world-model's):
     /// - `World`: `BLAKE3-derive("pe.root") ‖ frame u64 ‖ config ‖ tables ‖ the count of domains u64 ‖ each
@@ -697,7 +705,7 @@ impl Node {
     }
 }
 
-/// A leaf's record with its proof, as [`Tree::export`] returns it: the receiver checks every record against the
+/// A leaf's record with its proof, as [`Tree::export`] returns it (the nodes shared by all records under them): the receiver checks every record against the
 /// target root before applying anything, never against the sender's claim.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Record {
@@ -705,7 +713,7 @@ pub struct Record {
     /// The record's canonical bytes (pe-world's).
     pub bytes: Bytes,
     /// The nodes from the root down to the leaf's parent; the leaf itself is rebuilt from `key` and `bytes`.
-    pub proof: Vec<Node>,
+    pub proof: Vec<std::sync::Arc<Node>>,
 }
 
 /// A full rehash disagreed with a cached hash.
@@ -741,6 +749,9 @@ pub trait Tree {
         Vec::new()
     }
 }
+
+/// What [`Replica::with_tree`] runs.
+pub type TreeJob = Box<dyn FnOnce(&dyn Tree) + Send>;
 
 /// A shared tree answers as the tree itself: what a replica keeps beside a state it serves.
 impl<T: Tree + ?Sized> Tree for std::sync::Arc<T> {
@@ -972,6 +983,18 @@ pub trait Replica: Send {
     /// that I voted on, until that cut is final or superseded (a root split's reference serves it, divergence.md 5),
     /// and each root [`Replica::set_served`] names (S2 v1.9).
     fn tree(&self, root: &Hash) -> Option<Box<dyn Tree + '_>>;
+
+    /// (S2 v1.42; a donor) Runs `job` with the tree of a root this replica holds, off the driver's thread where jobs have
+    /// threads: an answer's size follows what was asked for. `false`, and `job` dropped, for a root it doesn't hold.
+    fn with_tree(&self, root: &Hash, job: TreeJob) -> bool {
+        match self.tree(root) {
+            Some(tree) => {
+                job(&*tree);
+                true
+            }
+            None => false,
+        }
+    }
 
     /// The canonical physics transfer of a held root: rung 2's and a joiner's donor side.
     fn physics_image(&self, root: &Hash) -> Option<PhysicsImage>;

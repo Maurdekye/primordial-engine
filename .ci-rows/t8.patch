@@ -1,0 +1,13 @@
+diff --git a/crates/pe-diverge/src/ladder.rs b/crates/pe-diverge/src/ladder.rs
+index b85b4e0ea7ac4e49f8061b6cc2129c9f1904b905..eae21dbbf86c6355c682df3fa31060536f8a622d 100644
+--- a/crates/pe-diverge/src/ladder.rs
++++ b/crates/pe-diverge/src/ladder.rs
+@@ -2281,7 +2281,7 @@ fn descend(rep: &mut Repair, tree: Option<&dyn Tree>, path: &TreePath, node: &No
+     for (path, hash) in below {
+         // Where I have objects there, one alone in the source's tree may be among mine: its leaf says so.
+         let objects = matches!(path, TreePath::Objects { .. });
+-        let bare = objects && tree.is_some_and(|t| matches!(t.node(&path), Some(Node::Inner { .. })));
++        let bare = objects && tree.is_none() && tree.is_some_and(|t| matches!(t.node(&path), Some(Node::Inner { .. })));
+         wants.push(Want { what: Wanted::Path { path, bare }, hash, above: above.clone() });
+     }
+     for key in &rep.leaves[before..] {

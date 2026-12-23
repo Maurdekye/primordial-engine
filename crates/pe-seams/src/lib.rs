@@ -72,9 +72,9 @@ pub use pe_core::idmap;
 pub use replica::{
     Advance, ChainRead, CutImport, DiffAt, EntrySource, FieldPath, GroupSel, GroupsTaken, HistoryJob, HoldAt,
     ImportError, Lacking, LateChange, LeafKey, LiveLine, LookCheck, MadeState, MaskCheck, MaskCheckFailed, Mismatch,
-    Nibbles, Node, Note, Outcome, PathAt, PhysicsGroup, PhysicsGroups, PhysicsImage, PullBase, Reason, Recheck, Record,
-    Replica, RerunJob, RerunStatus, Resim, ResimReport, ResimRouting, ResimRunning, RootDrops, RootError,
-    RunnerIdentity, Stage, StateMakings, Tree, TreePath, Version, module_wait,
+    Nibbles, Node, Note, OBJECT_CONTEXT, Outcome, PathAt, PhysicsGroup, PhysicsGroups, PhysicsImage, PullBase, Reason,
+    Recheck, Record, Replica, RerunJob, RerunStatus, Resim, ResimReport, ResimRouting, ResimRunning, RootDrops,
+    RootError, RunnerIdentity, Stage, StateMakings, Tree, TreeJob, TreePath, Version, module_wait, object_hash,
 };
 pub use time::{HostTime, SimRate, frames_ceil};
 pub use trace::{DivergeEvent, Rung, TraceEvent};

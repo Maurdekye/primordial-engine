@@ -140,16 +140,16 @@ fn an_exported_record_proves_itself_against_the_root() {
     let mut child = Node::Leaf { id: ball, object_hash }.hash().unwrap();
     assert_eq!(r.proof[0].hash(), Some(t.root()));
     for node in r.proof[2..].iter().rev() {
-        let Node::Inner { prefix, children } = node else { panic!() };
+        let Node::Inner { prefix, children } = &**node else { panic!() };
         let n = Nibbles::of_id(ball).as_slice()[prefix.len()];
         assert_eq!(children.iter().find(|c| c.0 == n).map(|c| c.1), Some(child));
         child = node.hash().unwrap();
     }
-    let Node::Domain { objects, .. } = &r.proof[1] else { panic!() };
+    let Node::Domain { objects, .. } = &*r.proof[1] else { panic!() };
     assert_eq!(*objects, child);
     // The table: its hash from the bytes, named by the tables node.
     let r = &recs[1];
-    let Node::Tables(hashes) = &r.proof[1] else { panic!() };
+    let Node::Tables(hashes) = &*r.proof[1] else { panic!() };
     assert_eq!(hashes.len(), table::COUNT);
     assert_eq!(Some(hashes[table::REGISTRY as usize]), table_hash(table::REGISTRY, &r.bytes));
     // An absent object gives no record.
