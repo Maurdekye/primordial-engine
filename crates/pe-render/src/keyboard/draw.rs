@@ -25,10 +25,13 @@ const NAME_PX: f32 = 30.0;
 pub(super) struct Art {
     /// The board last shown, which stays while the next one is made.
     board: Option<Arc<OverlayImage>>,
-    faces: Vec<((String, [u32; 2], bool), Arc<OverlayImage>)>,
+    faces: Vec<(Face, Arc<OverlayImage>)>,
     line: Option<(Shown, Arc<OverlayImage>)>,
     offers: Vec<((char, bool), Arc<OverlayImage>)>,
 }
+
+/// A key's face: its label, its size in pixels, and whether it is pressed.
+type Face = (String, [u32; 2], bool);
 
 /// A board: its language, whether it shows the symbols, and whether the letters are capitals.
 type Look = (Language, bool, bool);
