@@ -536,7 +536,7 @@ Players call worlds **domains** (the user's ruling); the code keeps "world".
   floor under ground lies 0.3 m under it (under the origin when the ground is the owner's own static object and no
   courtyard piece is left). An older build opening a lowered
   home finds its floor above the court (it puts the floor under the old origin); the save from before the lowering
-  stays among the five older saves (`home.bin.1` to `.5`) as the way back. Taking the whole
+  stays in the home's file, or in the one before it, as the way back. Taking the whole
   `Courtyard` out of My Domain as one member edit exceeds the inline caps and is refused; single pieces are not [I,
   from the caps].
 - **The built-ins** (`home::starter`): the objects that ship with the game, each top-level, dynamic and grabbable
@@ -1493,7 +1493,8 @@ World
     (`World::check_kept`): four objects and four deleted ones in each new frame, going round, and two bodies of the grab
     search's grid at each search. The roots, the places, the ways to a deleted object and to an object's per-player rows,
     and the spheres in the grid are compared with what the rows say. A wrong one is put right and counts as a fault
-    (`ResimRouting::kept_wrong`).
+    (`ResimRouting::kept_wrong`). The same call makes the grid after a start, 32 bodies a frame, so that no grab makes it
+    all at once; a grab before that looks at every body.
 - A **root** is a snapshot plus its root hash (6.2). S2's `save` returns one; `restore` puts it back.
 
 ### 5.3 Determinism

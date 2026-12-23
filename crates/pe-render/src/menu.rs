@@ -363,7 +363,7 @@ impl MenuPanel {
             img
         };
         let size = base.layout.size.map(|n| (n as f64 * METRES_PER_PX * self.scale) as f32);
-        Overlay { radius: None, image, pose: self.pose, size }
+        Overlay { radius: None, blur: 0.0, image, pose: self.pose, size }
     }
 
     /// Where a ray from `origin` along `dir` meets the panel's front: its distance and the point's uv.
@@ -434,6 +434,7 @@ pub fn ray_overlay(from: Pos, to: Pos, eye: Pos, width: f64) -> Option<Overlay> 
     let rot = DQuat::from_mat3(&glam::DMat3::from_cols(x, y, z));
     Some(Overlay {
         radius: None,
+        blur: 0.0,
         image: solid_image(),
         pose: WorldPose { pos: mid, rot },
         size: [len as f32, width as f32],
@@ -444,7 +445,13 @@ pub fn ray_overlay(from: Pos, to: Pos, eye: Pos, width: f64) -> Option<Overlay> 
 pub fn cursor_overlay(at: Pos, eye: Pos, diameter: f64) -> Overlay {
     let z = offset_vec(eye - at).try_normalize().unwrap_or(DVec3::Z);
     let rot = DQuat::from_rotation_arc(DVec3::Z, z);
-    Overlay { radius: None, image: disc_image(), pose: WorldPose { pos: at, rot }, size: [diameter as f32; 2] }
+    Overlay {
+        radius: None,
+        blur: 0.0,
+        image: disc_image(),
+        pose: WorldPose { pos: at, rot },
+        size: [diameter as f32; 2],
+    }
 }
 
 fn solid_image() -> Arc<OverlayImage> {
