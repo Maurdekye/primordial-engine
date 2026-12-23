@@ -679,8 +679,69 @@ fn rest_after(took: std::time::Duration) -> std::time::Duration {
     REFRESH.max(took * 10)
 }
 
-/// A read of the saved home: its file's modification time, the content, and the content's stamp (a view's revision).
-type SavedRead = (Option<std::time::SystemTime>, std::sync::Arc<Content>, u64);
+/// A read of the saved home: which state of its file it was, the content, and the content's stamp (a view's revision).
+type SavedRead = (Option<crate::home::Mark>, std::sync::Arc<Content>, u64);
+
+/// The saved home as the page shows it, for a session somewhere else. The page's thread draws, so it never waits for a
+/// read of the file: a thread of its own reads ([`SavedHome::refresh`]), and what it last read is shown meanwhile.
+struct SavedHome {
+    store: crate::home::Store,
+    /// As last read: read again only when its file changes.
+    last: std::sync::Mutex<Option<SavedRead>>,
+    /// The icons of `last`; `None` before the first read.
+    shown: std::sync::Mutex<Option<Vec<MapItem>>>,
+    /// Why it couldn't be read at the last try, if it couldn't.
+    unreadable: std::sync::Mutex<Option<String>>,
+    reader: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl SavedHome {
+    /// Reads it on a thread of its own, unless one is reading already.
+    fn refresh(self: &std::sync::Arc<Self>) {
+        let mut reader = self.reader.lock().unwrap_or_else(|e| e.into_inner());
+        if reader.as_ref().is_none_or(|t| t.is_finished()) {
+            let me = self.clone();
+            let read = move || drop(me.read(false));
+            *reader = std::thread::Builder::new().name("pe-mydomain-read".into()).spawn(read).ok();
+        }
+    }
+
+    /// The saved home, read without writing ([`crate::home::Store::peek`]) and kept until its file changes, so the page's
+    /// refresh costs a look at the file, not a decode (@shader-reviewer's M2). A read that fails isn't kept: the last one
+    /// that worked shows meanwhile, the page says so, and the next refresh tries again, or finds the kept file back
+    /// (@design-reviewer).
+    ///
+    /// With a hash of its bytes, taken when it is read (a saved view's [`index::Rev`]), and why the file couldn't be read
+    /// just now, if it couldn't. `fresh`, for a pick's check, reads the file again where only its time says that it is the
+    /// same: two writes within one tick of the file clock have one time (@neon-reviewer).
+    fn read(&self, fresh: bool) -> (std::sync::Arc<Content>, u64, Option<String>) {
+        use crate::home::Mark;
+        let mut c = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        let now = self.store.mark();
+        let same = c.as_ref().is_some_and(|(at, _, _)| at.is_some() && *at == now);
+        let mut why = None;
+        if !same || (fresh && !matches!(now, Some(Mark::Pieces(_)))) {
+            match self.store.peek() {
+                Ok((at, content)) => {
+                    let stamp = index::stamp(content.encode());
+                    *c = Some((at, std::sync::Arc::new(content), stamp));
+                }
+                // Another build saved it, and this one can't read it (`crate::home::Refused`): what was shown before isn't
+                // this home any more, and another try won't help.
+                Err(e) if crate::home::refusal(&e).is_some() => {
+                    *c = None;
+                    why = Some(format!("My Domain can't be shown: {e}"));
+                }
+                Err(e) => why = Some(format!("My Domain couldn't be read just now: {e}")),
+            }
+            let items = c.as_ref().map_or_else(Vec::new, |(_, s, _)| offline_items(s));
+            *self.shown.lock().unwrap_or_else(|e| e.into_inner()) = Some(items);
+        }
+        self.unreadable.lock().unwrap_or_else(|e| e.into_inner()).clone_from(&why);
+        let (content, stamp) = c.as_ref().map(|(_, s, h)| (s.clone(), *h)).unwrap_or_default();
+        (content, stamp, why)
+    }
+}
 
 /// My Domain for the session running now: whether it is the home, the home's files, and the session's newest
 /// snapshots (for the live map and a take-out's layouts).
@@ -703,10 +764,7 @@ pub struct Service {
     /// This machine's member, whose held object "Keep" keeps.
     me: Option<pe_seams::MemberKey>,
     cache: std::sync::Mutex<Option<(std::time::Instant, Vec<MapItem>)>>,
-    /// The saved home as last read: read again only when its file changes.
-    saved: std::sync::Mutex<Option<SavedRead>>,
-    /// Why the saved home couldn't be read at the last try, if it couldn't.
-    unreadable: std::sync::Mutex<Option<String>>,
+    saved: std::sync::Arc<SavedHome>,
     /// (The domain browsing services) This service's number, unique in the process: half of a live view's
     /// [`index::Rev`].
     serial: u64,
@@ -764,6 +822,15 @@ impl Service {
     ) -> Service {
         let builtins = pe_world::preset::home::starter();
         let builtin_items = builtin_items(&builtins);
+        // What is kept or moved from here goes into a home that isn't running.
+        let store = store.remembering();
+        let saved = std::sync::Arc::new(SavedHome {
+            store: store.clone(),
+            last: Default::default(),
+            shown: Default::default(),
+            unreadable: Default::default(),
+            reader: Default::default(),
+        });
         Service {
             here,
             in_builtins: false,
@@ -776,8 +843,7 @@ impl Service {
             exclude,
             me,
             cache: std::sync::Mutex::new(None),
-            saved: std::sync::Mutex::new(None),
-            unreadable: std::sync::Mutex::new(None),
+            saved,
             serial: SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             views: std::sync::Mutex::default(),
             status: std::sync::Arc::default(),
@@ -933,41 +999,6 @@ impl Service {
         Ok((name, tx))
     }
 
-    /// The saved home, read without writing ([`crate::home::Store::peek`]) and kept until its file changes, so the
-    /// page's refresh costs a stat, not a decode (@shader-reviewer's M2). A read that fails isn't kept: the last one
-    /// that worked shows meanwhile, the page says so, and the next refresh tries again, or finds the kept file back
-    /// (@design-reviewer).
-    fn saved(&self) -> std::sync::Arc<Content> {
-        self.saved_stamped(false).0
-    }
-
-    /// [`Self::saved`] with a hash of its bytes, taken when it is read (a saved view's [`index::Rev`]), and why the file
-    /// couldn't be read just now, if it couldn't. `fresh` reads the file whatever its time says, for a pick's check: two
-    /// writes within one tick of the file clock have one time (@neon-reviewer).
-    fn saved_stamped(&self, fresh: bool) -> (std::sync::Arc<Content>, u64, Option<String>) {
-        let mut c = self.saved.lock().unwrap_or_else(|e| e.into_inner());
-        let now = self.store.modified();
-        let mut why = None;
-        if fresh || !c.as_ref().is_some_and(|(at, _, _)| at.is_some() && *at == now) {
-            match self.store.peek() {
-                Ok((at, content)) => {
-                    let stamp = index::stamp(content.encode());
-                    *c = Some((at, std::sync::Arc::new(content), stamp));
-                }
-                // Another build saved it, and this one can't read it (`crate::home::Refused`): what was shown before isn't
-                // this home any more, and another try won't help.
-                Err(e) if crate::home::refusal(&e).is_some() => {
-                    *c = None;
-                    why = Some(format!("My Domain can't be shown: {e}"));
-                }
-                Err(e) => why = Some(format!("My Domain couldn't be read just now: {e}")),
-            }
-        }
-        self.unreadable.lock().unwrap_or_else(|e| e.into_inner()).clone_from(&why);
-        let (content, stamp) = c.as_ref().map(|(_, s, h)| (s.clone(), *h)).unwrap_or_default();
-        (content, stamp, why)
-    }
-
     /// Runs `write` (a change to the saved home) on its own thread, one at a time; its result goes to
     /// [`Page::status`]. The line for the page now.
     fn write(
@@ -984,7 +1015,7 @@ impl Service {
         }
         let line = format!("{what}…");
         *self.status.lock().unwrap_or_else(|e| e.into_inner()) = Some(line.clone());
-        let (store, status) = (self.store.clone(), self.status.clone());
+        let (store, status, saved) = (self.store.clone(), self.status.clone(), self.saved.clone());
         let t = std::thread::Builder::new().name("pe-mydomain-write".into()).spawn(move || {
             // One writer of the home at a time (crate::home::LOCK): another instance's home session saves over
             // anything written here.
@@ -993,6 +1024,9 @@ impl Service {
                 Ok(None) => format!("My Domain wasn't changed: {}", crate::home::LOCKED),
                 Err(e) => format!("My Domain wasn't saved: {e}"),
             };
+            let done = if store.was_mended() { format!("{done}. {}", crate::session::MENDED) } else { done };
+            // The map shows it by the time the line says so.
+            saved.read(false);
             *status.lock().unwrap_or_else(|e| e.into_inner()) = Some(done);
         });
         *w = Some(t.map_err(|e| format!("My Domain wasn't saved: {e}"))?);
@@ -1010,14 +1044,19 @@ impl Service {
         *self.cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
-    /// The page now: the live home's roots while here, else the saved home's; re-read at most every [`REFRESH`].
+    /// The page now: the live home's roots while here, else the saved home's as last read ([`SavedHome`]); re-read at most
+    /// every [`REFRESH`].
     pub fn page(&self) -> Page {
         let snap = self.snapshot();
         let mut c = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         let fresh = c.as_ref().is_some_and(|(at, _)| at.elapsed() < REFRESH);
         if !fresh {
-            let items =
-                if self.here { live_items(&snap, &self.exclude, Pos::ORIGIN) } else { offline_items(&self.saved()) };
+            let items = if self.here {
+                live_items(&snap, &self.exclude, Pos::ORIGIN)
+            } else {
+                self.saved.refresh();
+                Vec::new()
+            };
             *c = Some((std::time::Instant::now(), items));
         }
         let holding = if self.here {
@@ -1025,7 +1064,12 @@ impl Service {
         } else {
             self.held(&snap).map(|id| snap.name(id).unwrap_or_else(|| "an object".into()))
         };
-        let items = c.as_ref().map(|(_, i)| i.clone()).unwrap_or_default();
+        let saved = (!self.here).then(|| self.saved.shown.lock().unwrap_or_else(|e| e.into_inner()).clone());
+        let reading = matches!(saved, Some(None));
+        let items = match saved {
+            Some(saved) => saved.unwrap_or_default(),
+            None => c.as_ref().map(|(_, i)| i.clone()).unwrap_or_default(),
+        };
         let status = self.status.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let status = status
             .or_else(|| {
@@ -1035,9 +1079,10 @@ impl Service {
                     None
                 }
             })
-            .or_else(|| self.unreadable.lock().unwrap_or_else(|e| e.into_inner()).clone())
+            .or_else(|| self.saved.unreadable.lock().unwrap_or_else(|e| e.into_inner()).clone())
             .or_else(|| self.warning.lock().unwrap_or_else(|e| e.into_inner()).clone())
-            .or_else(|| self.note.lock().unwrap_or_else(|e| e.into_inner()).clone());
+            .or_else(|| self.note.lock().unwrap_or_else(|e| e.into_inner()).clone())
+            .or_else(|| reading.then(|| "Reading My Domain…".into()));
         Page {
             here: self.here,
             in_builtins: self.in_builtins,
@@ -1051,6 +1096,16 @@ impl Service {
             browse: crate::browsing::installed()
                 .map_or_else(Vec::new, |b| b.tabs().iter().map(BrowseTab::of).collect()),
         }
+    }
+
+    /// [`Self::page`] as it is now, waiting for its read.
+    #[cfg(test)]
+    pub(crate) fn page_now(&self) -> Page {
+        self.page();
+        if let Some(t) = self.saved.reader.lock().unwrap().take() {
+            t.join().unwrap();
+        }
+        self.page()
     }
 
     /// (Q6) Insert `piece`, a browsed root's copy named `name`, into the domain this machine is in (T1's path), unless
@@ -1147,20 +1202,19 @@ impl Service {
             Act::Move(picked, at) => match picked.item.key {
                 Key::Live(id) if self.here => Ok(queue("Move".into(), move_tx(id, at, ground_of(&self.snapshot())))),
                 Key::Saved(_) if !self.here => self.write("Moving", move |store| {
-                    let mut s = store.load().map_err(|e| format!("My Domain couldn't be read: {e}"))?.content;
+                    let s = store.current().map_err(|e| format!("My Domain couldn't be read: {e}"))?;
                     // The object must still be the one the player picked (pe-review-astra's area 07, 1), or the move
                     // would land on another.
-                    let i = picked.found_in(&s).ok_or(CHANGED)?;
-                    if !move_offline(&mut s, i, at) {
+                    let i = picked.found_in(&s.content).ok_or(CHANGED)?;
+                    if !store.move_top(s, i, at).map_err(|e| format!("My Domain wasn't saved: {e}"))? {
                         return Err("That object has no place to move".into());
                     }
-                    store.save(&s).map_err(|e| format!("My Domain wasn't saved: {e}"))?;
                     Ok("Moved in My Domain".into())
                 }),
                 _ => Err("That object isn't on this map any more".into()),
             },
             Act::TakeOut(picked) if !self.here => {
-                let (saved, ..) = self.saved_stamped(true);
+                let (saved, ..) = self.saved.read(true);
                 match picked.found_in(&saved) {
                     Some(i) => self.take_out_saved(&saved, i, head),
                     None => {
@@ -1357,7 +1411,7 @@ impl Service {
                 Source::Live(count, snap)
             }
             Domain::Home => {
-                let (content, stamp, unreadable) = self.saved_stamped(false);
+                let (content, stamp, unreadable) = self.saved.read(false);
                 Source::Saved(stamp, content, unreadable)
             }
             Domain::Builtins => Source::Builtins,
@@ -1494,7 +1548,7 @@ impl Service {
         if self.here {
             return Err("You're in My Domain: everything here is already out".into());
         }
-        let (content, _, why) = self.saved_stamped(true);
+        let (content, _, why) = self.saved.read(true);
         why.map_or(Ok(content), Err)
     }
 
@@ -1542,7 +1596,7 @@ impl Service {
         }
         match e.key {
             Key::Saved(i) => {
-                let (saved, now, _) = self.saved_stamped(true);
+                let (saved, now, _) = self.saved.read(true);
                 if self.here || view.rev != (index::Rev::Saved { stamp: now }) {
                     return LIST_CHANGED.into();
                 }
@@ -1714,29 +1768,20 @@ pub fn onto_the_court(content: &mut Content) -> usize {
 }
 
 /// "Keep in My Domain" (C9, from any domain): `piece` (one object and its subtree, from the domain this machine is
-/// in) appended to the saved home where [`spot::find`] puts it: near `wanted` (x and z) if a place was asked for,
+/// in) added to the saved home where [`spot::find`] puts it: near `wanted` (x and z) if a place was asked for,
 /// else at a random place that fits, resting on the ground there whatever height it had where it was kept. Returns
 /// where it went.
 pub fn keep(store: &crate::home::Store, piece: &Content, wanted: Option<[f64; 2]>) -> std::io::Result<[f64; 3]> {
-    let mut home = store.load()?.content;
-    let at = spot::find(&home, piece, wanted);
-    let base = u32::try_from(home.items.len()).unwrap_or(u32::MAX);
-    for (k, it) in piece.items.iter().enumerate() {
-        let mut it = it.clone();
-        it.parent = it.parent.map(|p| p + base);
-        home.items.push(it);
-        if k == 0 {
-            let top = base;
-            if !move_offline(&mut home, top, [at[0], at[2]]) {
-                return Err(std::io::Error::other("the kept object has no transform"));
-            }
-        }
+    let home = store.current()?;
+    let at = spot::find(&home.content, piece, wanted);
+    let mut kept = piece.clone();
+    if !kept.items.is_empty() && !move_offline(&mut kept, 0, [at[0], at[2]]) {
+        return Err(std::io::Error::other("the kept object has no transform"));
     }
-    if let Some(v) = home.top_view(base) {
-        home.raise_top(base, at[1] - v.pos[1]);
+    if let Some(v) = kept.top_view(0) {
+        kept.raise_top(0, at[1] - v.pos[1]);
     }
-    home.blobs.extend(piece.blobs.iter().map(|(h, b)| (*h, b.clone())));
-    store.save(&home)?;
+    store.add(home, &kept)?;
     Ok(at)
 }
 
@@ -2041,7 +2086,7 @@ mod tests {
             Service::new(false, store.clone(), ports.shared.clone(), Vec::new(), Some(me))
         };
         let as_ana = service(ana);
-        let page = as_ana.page();
+        let page = as_ana.page_now();
         let name = offline_items(&home)[top as usize].name.clone();
         let t = Picked::new(page.items.iter().find(|i| i.name == name).expect("the protected object").clone());
         let line = as_ana.act(Act::TakeOut(t.clone()), None);
@@ -2132,7 +2177,7 @@ mod tests {
         let here = crate::api::Ports::new(w.snapshot(pe_seams::Frame(0)), facts(Some(ana)), || {});
         let s = Service::new(false, crate::home::Store::at(dir.clone()), here.shared.clone(), Vec::new(), Some(ana))
             .with_away(away.clone());
-        let page = s.page();
+        let page = s.page_now();
         assert_eq!(page.away.len(), 1);
         let tab = &page.away[0];
         assert_eq!((tab.label.as_str(), tab.ready), ("Sam's domain", true));
@@ -2161,7 +2206,7 @@ mod tests {
         assert_eq!(s.act(Act::TakeOutFrom(9, free), None), "That domain isn't connected any more");
         // Still coming in: an empty tab, and Take out refused.
         *away.lock().unwrap() = vec![sams(false)];
-        let page = s.page();
+        let page = s.page_now();
         assert_eq!((page.away[0].ready, page.away[0].items.len()), (false, 0));
         assert_eq!(s.act(Act::TakeOutFrom(4, free), None), "Sam's domain's world is still coming in");
         let _ = std::fs::remove_dir_all(dir);
@@ -2343,7 +2388,7 @@ mod tests {
         };
         let ports = crate::api::Ports::new(w.snapshot(pe_seams::Frame(0)), facts, || {});
         let s = Service::new(false, store.clone(), ports.shared.clone(), Vec::new(), None);
-        let page = s.page();
+        let page = s.page_now();
         assert!(page.items.is_empty(), "no home on disk yet: an empty one");
         assert_eq!(page.builtins.len(), starter().tops().count());
         assert!(!dir.exists(), "reading the page wrote nothing");
@@ -2358,7 +2403,7 @@ mod tests {
         let held = store.try_lock().unwrap().expect("the lock");
         s.act(Act::AddBuiltin(b), None);
         s.finish();
-        assert!(s.page().status.unwrap().contains(crate::home::LOCKED));
+        assert!(s.page_now().status.unwrap().contains(crate::home::LOCKED));
         assert_eq!(store.load().unwrap().content.tops().count(), ground + 1, "nothing written");
         drop(held);
         let copy = offline_items(&added).pop().unwrap();
@@ -2366,14 +2411,70 @@ mod tests {
         assert!(spot::ground_at(&added, copy.at[0], copy.at[1]).is_some(), "on the home's ground: {:?}", copy.at);
         store.save(&starter()).unwrap();
         s.forget(); // the page above cached the one-object home for REFRESH
-        let line = s.act(Act::Move(Picked::new(s.page().items[1].clone()), [3.0, -5.0]), None);
+        let line = s.act(Act::Move(Picked::new(s.page_now().items[1].clone()), [3.0, -5.0]), None);
         assert_eq!(line, "Moving…");
         s.finish();
-        assert_eq!(s.page().status.as_deref(), Some("Moved in My Domain"));
+        assert_eq!(s.page_now().status.as_deref(), Some("Moved in My Domain"));
         assert_eq!(offline_items(&store.load().unwrap().content)[1].at, [3.0, -5.0]);
         std::thread::sleep(std::time::Duration::from_millis(300));
-        assert_eq!(s.page().items[1].at, [3.0, -5.0], "the page sees the written file");
+        assert_eq!(s.page_now().items[1].at, [3.0, -5.0], "the page sees the written file");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// (@engine-architect; Isolation Invariance) Keeping and moving objects from elsewhere reads the whole home once in a
+    /// visit, the page's own read included. After that a keep reads the same few bytes in a home of 10 objects and of
+    /// 4,000, and it still takes in what another instance saved meanwhile. Neither it nor a move compares the home with
+    /// anything. Red with [`crate::home::Store::load`] in [`keep`], and with [`crate::home::Store::save`] in either.
+    #[test]
+    fn a_second_keep_reads_the_same_few_bytes_in_a_home_of_any_size() {
+        let read = [10, 4000].map(|n| {
+            let dir = std::env::temp_dir().join(format!("pe-mydomain-reads-{n}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let other = crate::home::Store::at(dir.clone());
+            let mut settings = crate::home::Settings::default();
+            settings.set(crate::home::COURTYARD_KEY, "1");
+            other.save_settings(&settings).unwrap();
+            other.save(&pe_world::test_util::big_home(n, 0, 0)).unwrap();
+            let size = std::fs::metadata(dir.join(crate::home::CONTENT)).unwrap().len();
+            let mut w = pe_world::World::new(0, pe_world::BlobStore::default());
+            w.set_frame(pe_seams::Frame(1));
+            let facts = crate::api::Facts {
+                world_name: "Plane".into(),
+                line: pe_seams::LineId(pe_seams::Hash([1; 32])),
+                rate: pe_seams::SimRate::DEFAULT,
+                me: None,
+            };
+            let ports = crate::api::Ports::new(w.snapshot(pe_seams::Frame(0)), facts, || {});
+            let s = Service::new(false, other.clone(), ports.shared.clone(), Vec::new(), None);
+            assert_eq!(s.page_now().items.len(), n as usize);
+            let add = || {
+                s.act(Act::AddBuiltin(0), None);
+                s.finish();
+            };
+            add();
+            let first = s.store.bytes_read();
+            assert!((size..size + 2000).contains(&first), "the whole home once: {first} of {size}");
+            add();
+            let second = s.store.bytes_read() - first;
+            let last = s.page_now().items.pop().unwrap();
+            s.act(Act::Move(Picked::new(last), [3.0, -5.0]), None);
+            s.finish();
+            let moved = s.page_now().items.pop().unwrap();
+            assert_eq!((moved.at, s.page_now().status.as_deref()), ([3.0, -5.0], Some("Moved in My Domain")));
+            assert_eq!(s.store.compared(), 0);
+            let mut theirs = other.load().unwrap().content;
+            assert!(theirs.move_top(0, 777.0, 0.0));
+            other.save(&theirs).unwrap();
+            add();
+            let items = s.page_now().items;
+            assert_eq!(items.len(), n as usize + 3);
+            assert!(items.iter().any(|i| i.at == [777.0, 0.0]), "what was saved meanwhile is taken in");
+            assert_eq!(offline_items(&other.load().unwrap().content), items);
+            let _ = std::fs::remove_dir_all(dir);
+            second
+        });
+        // Not to the byte: the page can look at the file's end once more or less, which is 130 bytes.
+        assert!(read.iter().all(|r| *r < 2000), "{read:?}");
     }
 
     /// (pe-review-astra's area 07, 1) With the home's `home.bin` missing, the map shows the newest older save and
@@ -2389,8 +2490,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         store.save_settings(&settings).unwrap();
         store.save(&starter()).unwrap();
-        store.save(&Content::default()).unwrap();
-        std::fs::remove_file(dir.join(crate::home::CONTENT)).unwrap();
+        std::fs::rename(dir.join(crate::home::CONTENT), dir.join(format!("{}.1", crate::home::CONTENT))).unwrap();
         let mut w = pe_world::World::new(0, pe_world::BlobStore::default());
         w.set_frame(pe_seams::Frame(1));
         let facts = crate::api::Facts {
@@ -2401,12 +2501,12 @@ mod tests {
         };
         let ports = crate::api::Ports::new(w.snapshot(pe_seams::Frame(0)), facts, || {});
         let s = Service::new(false, store.clone(), ports.shared.clone(), Vec::new(), None);
-        let items = s.page().items;
+        let items = s.page_now().items;
         assert_eq!(items.len(), starter().tops().count(), "the map shows the older save");
         let picked = Picked::new(items[1].clone());
         assert_eq!(s.act(Act::Move(picked.clone(), [3.0, -5.0]), None), "Moving…");
         s.finish();
-        assert_eq!(s.page().status.as_deref(), Some("Moved in My Domain"));
+        assert_eq!(s.page_now().status.as_deref(), Some("Moved in My Domain"));
         let now = offline_items(&store.load().unwrap().content);
         assert_eq!(now.len(), starter().tops().count(), "no courtyard was made");
         let moved = now.iter().find(|i| i.name == picked.item.name).expect("the picked object");
@@ -2415,11 +2515,11 @@ mod tests {
         // pick and the tap: the move and the take-out are refused, and the file stays as it was.
         let mut other = Content::default();
         let whole = starter();
-        for t in whole.tops().collect::<Vec<_>>().into_iter().rev() {
+        for t in whole.tops().skip(1) {
             other.append(&whole.subtree(t, s.snapshot().registry()).expect("a top-level object"));
         }
         s.forget();
-        let shown = s.page().items;
+        let shown = s.page_now().items;
         store.save(&other).unwrap();
         let bytes = std::fs::read(dir.join(crate::home::CONTENT)).unwrap();
         let (i, now) = (shown.iter().zip(offline_items(&other)).enumerate())
@@ -2430,28 +2530,28 @@ mod tests {
         assert_ne!(stale.item.name, now.name);
         assert_eq!(s.act(Act::Move(stale.clone(), [1.0, 1.0]), None), "Moving…");
         s.finish();
-        assert_eq!(s.page().status.as_deref(), Some(CHANGED));
+        assert_eq!(s.page_now().status.as_deref(), Some(CHANGED));
         assert_eq!(s.act(Act::TakeOut(stale), None), CHANGED);
         assert_eq!(std::fs::read(dir.join(crate::home::CONTENT)).unwrap(), bytes, "nothing written");
         // A home that can't be read just now (here, a folder in the file's place): the page keeps what it last showed
         // and says so, until the same file is back or another can be read.
         s.forget();
-        let before = s.page().items;
+        let before = s.page_now().items;
         *s.status.lock().unwrap() = None;
         std::fs::rename(dir.join(crate::home::CONTENT), dir.join("aside")).unwrap();
         std::fs::create_dir(dir.join(crate::home::CONTENT)).unwrap();
         s.forget();
-        let p = s.page();
+        let p = s.page_now();
         assert_eq!(p.items, before, "not an empty home");
         assert!(p.status.is_some_and(|l| l.contains("couldn't be read")));
         std::fs::remove_dir(dir.join(crate::home::CONTENT)).unwrap();
         std::fs::rename(dir.join("aside"), dir.join(crate::home::CONTENT)).unwrap();
         s.forget();
-        let p = s.page();
+        let p = s.page_now();
         assert_eq!((p.items, p.status), (before, None), "the same file is back");
         std::fs::write(dir.join(crate::home::CONTENT), starter().encode()).unwrap();
         s.forget();
-        let p = s.page();
+        let p = s.page_now();
         assert_eq!((p.items, p.status), (offline_items(&starter()), None), "read again");
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -2483,18 +2583,18 @@ mod tests {
         for _ in 0..20 {
             std::fs::write(dir.join(crate::home::CONTENT), starter().encode()).unwrap();
             s.forget();
-            assert!(!s.page().items.is_empty(), "this version's own home shows");
+            assert!(!s.page_now().items.is_empty(), "this version's own home shows");
             std::fs::write(dir.join(crate::home::CONTENT), &bytes).unwrap();
             s.forget();
-            says(s.page());
+            says(s.page_now());
         }
         s.act(Act::AddBuiltin(0), None);
         s.finish();
-        let line = s.page().status.expect("the press's result");
+        let line = s.page_now().status.expect("the press's result");
         assert!(line.starts_with("My Domain wasn't saved: a newer version"), "{line}");
         // The next press clears that line, and the page says it again.
         s.act(Act::Enter, None);
-        says(s.page());
+        says(s.page_now());
         assert_eq!(std::fs::read(dir.join(crate::home::CONTENT)).unwrap(), bytes);
         let mut names: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
         names.sort();

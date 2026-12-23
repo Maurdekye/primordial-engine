@@ -36,6 +36,7 @@ pub mod putback;
 mod read;
 mod replica;
 pub mod saved;
+pub mod savelog;
 pub mod script;
 mod source;
 mod stones;

@@ -536,7 +536,7 @@ Players call worlds **domains** (the user's ruling); the code keeps "world".
   floor under ground lies 0.3 m under it (under the origin when the ground is the owner's own static object and no
   courtyard piece is left). An older build opening a lowered
   home finds its floor above the court (it puts the floor under the old origin); the save from before the lowering
-  stays among the five older saves (`home.bin.1` to `.5`) as the way back. Taking the whole
+  stays in the home's file, or in the one before it, as the way back. Taking the whole
   `Courtyard` out of My Domain as one member edit exceeds the inline caps and is refused; single pieces are not [I,
   from the caps].
 - **The built-ins** (`home::starter`): the objects that ship with the game, each top-level, dynamic and grabbable

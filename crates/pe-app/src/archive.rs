@@ -69,8 +69,11 @@ pub const OBJECT_EXT: &str = "peobject";
 /// The largest such file, read or written: what one change can put into a domain (its rows and the blobs it carries,
 /// pe-world's `MAX_ROW_BYTES` and `MAX_CARRIED_BYTES`) and room for the names.
 const MAX_OBJECT_BYTES: u64 = 2 << 20;
-/// The largest saved domain read from a folder: far more than a home holds, and little enough to hold in memory.
+/// The largest saved domain read from a folder: far more than a home holds, and little enough to hold in memory. Its file
+/// can be larger ([`crate::home::file_limit`]).
 const MAX_DOMAIN_BYTES: u64 = 256 << 20;
+/// What the panel says over a saved domain whose file is damaged, so that nobody takes a part of a backup for all of it.
+const PART_READ: &str = "Part of this file is damaged. This is what could still be read.";
 /// Entries a page shows.
 pub const PAGE: usize = 8;
 /// Places the first screen shows.
@@ -531,15 +534,18 @@ fn domain_file(folders: &Folders, dir: &Path) -> Option<PathBuf> {
     })
 }
 
-/// Reads the saved domain in `dir`, only reading.
-fn read_domain(folders: &Folders, dir: &Path) -> Result<Content, String> {
+/// Reads the saved domain in `dir`, only reading, and whether its file is damaged, so that this is only part of it.
+fn read_domain(folders: &Folders, dir: &Path) -> Result<(Content, bool), String> {
+    use std::io::Read;
     let at = domain_file(folders, dir).ok_or("it holds no saved domain any more")?;
-    let most = MAX_DOMAIN_BYTES;
-    let too_large = || format!("it's over {}, the most the Archive reads", size_line(most));
-    let mut c = read_content(folders, &at, most, &too_large, "a saved domain")?;
+    let mut head = Vec::new();
+    folders.open(&at)?.file.take(pe_world::savelog::HEADER as u64).read_to_end(&mut head).map_err(|e| e.to_string())?;
+    let most = crate::home::file_limit(&head, MAX_DOMAIN_BYTES);
+    let too_large = || format!("its file is over {}, the most the Archive reads", size_line(most));
+    let (mut c, damaged) = read_content(folders, &at, most, &too_large, "a saved domain", crate::home::read_copy)?;
     // As the home's own read does (`crate::home::Store::peek`).
     c.strip_settings();
-    Ok(c)
+    Ok((c, damaged))
 }
 
 /// Whether a saved object of `bytes` is small enough to bring in.
@@ -552,13 +558,14 @@ fn too_large() -> String {
 }
 
 /// Reads the content in the file at `path`, `what` it should hold, up to `most` bytes whatever the file's length says.
-fn read_content(
+fn read_content<T>(
     folders: &Folders,
     path: &Path,
     most: u64,
     too_large: &dyn Fn() -> String,
     what: &str,
-) -> Result<Content, String> {
+    decode: fn(&[u8]) -> Result<T, ContentError>,
+) -> Result<T, String> {
     use std::io::Read;
     let picked = folders.open(path)?;
     let mut bytes = Vec::new();
@@ -568,7 +575,7 @@ fn read_content(
     if picked.len > most || bytes.len() as u64 > most {
         return Err(too_large());
     }
-    Content::decode(&bytes).map_err(|e| match e {
+    decode(&bytes).map_err(|e| match e {
         ContentError::Newer(_) => {
             "a newer version of the game saved it. It hasn't been changed; updating the game opens it".to_string()
         }
@@ -580,7 +587,7 @@ fn read_content(
 /// Reads a saved object: exactly one, whoever wrote the file (pe-world's decoder checks every byte, and the change that
 /// puts it in the world is checked as any edit is).
 fn read_object(folders: &Folders, path: &Path) -> Result<Content, String> {
-    let c = read_content(folders, path, MAX_OBJECT_BYTES, &too_large, "a saved object")?;
+    let c = read_content(folders, path, MAX_OBJECT_BYTES, &too_large, "a saved object", Content::decode)?;
     if c.tops().count() != 1 {
         return Err("it doesn't hold exactly one object".into());
     }
@@ -911,8 +918,12 @@ impl Worker {
                 self.show_domain("My Domain".into(), got);
             }
             Effect::Objects(dir) => {
-                let got = read_domain(&self.folders(), &dir).map(Arc::new);
-                self.show_domain(name_of(&dir), got);
+                let got = read_domain(&self.folders(), &dir);
+                let damaged = got.as_ref().is_ok_and(|g| g.1);
+                self.show_domain(name_of(&dir), got.map(|g| Arc::new(g.0)));
+                if damaged {
+                    self.say(PART_READ.into());
+                }
             }
             Effect::TakeOut(domain, entry) => {
                 let line = self.take_out(&domain, entry, from).unwrap_or_else(|e| e);
@@ -1376,7 +1387,8 @@ f 5 6 12 11\nf 6 1 7 12\n";
             std::fs::write(at.join(file), bytes).unwrap();
         };
         let (backup, older) = (models.join("Backup"), models.join("Older"));
-        put(&backup, crate::home::CONTENT, &c.encode());
+        // As the home writes it now; the others in one piece.
+        crate::home::Store::at(backup.clone()).save(&c).unwrap();
         put(&older, crate::home::BEFORE, &c.encode());
         put(&models.join("Program"), crate::home::BEFORE, b"another program's settings");
         put(&models.join("Damaged"), crate::home::CONTENT, &c.encode()[..200]);
@@ -1403,6 +1415,28 @@ f 5 6 12 11\nf 6 1 7 12\n";
         assert!(read_domain(&w.folders(), &d.join("Outside")).is_err(), "asked for all the same");
         w.carry_out(Effect::Objects(models.join("Damaged")), from);
         assert!(w.browser.status.contains("damaged"), "{}", w.browser.status);
+
+        // A backup of which a part is lost shows the rest, and says so. Red when the reader drops the damage.
+        let hurt = models.join("Hurt");
+        let store = crate::home::Store::at(hurt.clone());
+        store.save(&c).unwrap();
+        for x in [70.0, 80.0] {
+            let mut moved = c.clone();
+            assert!(moved.move_top(0, x, 0.0));
+            store.save(&moved).unwrap();
+        }
+        let at = hurt.join(crate::home::CONTENT);
+        let mut b = std::fs::read(&at).unwrap();
+        let ends: Vec<usize> = pe_world::savelog::saves(&b).iter().map(|s| s.1).collect();
+        assert_eq!(ends.len(), 3, "a base and two saves behind it");
+        b[ends[1] - 1] ^= 1;
+        std::fs::write(&at, &b).unwrap();
+        w.carry_out(Effect::Objects(hurt.clone()), from);
+        assert!(matches!(w.browser.screen, Screen::Domain { .. }), "{}", w.browser.status);
+        assert_eq!(w.browser.status, PART_READ);
+        assert_eq!(std::fs::read(&at).unwrap(), b, "only read");
+        w.carry_out(Effect::Objects(backup.clone()), from);
+        assert_eq!(w.browser.status, "", "a whole one says nothing");
 
         w.browser = w.list(&backup, String::new());
         let folder = w.browser.screen.clone();
