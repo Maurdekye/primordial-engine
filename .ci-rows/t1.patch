@@ -1,0 +1,168 @@
+diff --git a/crates/pe-diverge/src/image.rs b/crates/pe-diverge/src/image.rs
+index 83bd61aa43a81c535e87696ee156069802dc5027..02a426b89d3157cece093d1dac86139a2188ea3f 100644
+--- a/crates/pe-diverge/src/image.rs
++++ b/crates/pe-diverge/src/image.rs
+@@ -334,7 +334,7 @@ impl Diverge {
+ 
+     /// Donor: answer `asker` with my image at `frame` (from `Replica::hold_at`), signed by pe-app, with the heads and
+     /// their chains' nonces; the image's parts are then served from `replica` as the asker pulls them, under the
+-    /// signed key, as an open serve from the offer (4.5a). Only an ask surfaced as [`ImageEvent::Asked`] and not
++    /// signed key, as an open serve from the ask (4.5a). Only an ask surfaced as [`ImageEvent::Asked`] and not
+     /// answered yet is answered. A frame outside the ask's bounds (above `at_or_below`, below `at_least`), a root whose
+     /// state I don't hold, or a signature longer than [`MAX_SIG`] is refused `NotHeld` instead: the asker couldn't use
+     /// it.
+@@ -379,7 +379,6 @@ impl Diverge {
+         }
+         self.open_serve(asker, root, asked);
+         self.name_served(replica, asked);
+-        self.serve_offered(asker, root);
+         self.images.checked_for.remove(&asker);
+         self.counters.images_offered += 1;
+         self.send(asker, Msg::ImageAt { at: key, root, sig, heads });
+diff --git a/crates/pe-diverge/src/ladder.rs b/crates/pe-diverge/src/ladder.rs
+index 79382995325a4121a8f6a3933e033f98fba4d5c9..aeb4a9dcd7bacdc1c736c13e5cf35a12b45c2e76 100644
+--- a/crates/pe-diverge/src/ladder.rs
++++ b/crates/pe-diverge/src/ladder.rs
+@@ -43,10 +43,10 @@ pub struct Config {
+     /// An image pull's wait for its source (divergence.md 4.5) from the last sign of life from it: any message of its
+     /// ([`Diverge::heard`]) or more of a reply on its way ([`Diverge::link_progress`]). A whole-state reply, the
+     /// physics image among them, can be megabytes, and arrives only whole. Also the least time before a donor serves
+-    /// one peer the same image again.
++    /// one peer the same image again, and how long a donor holds a serve its asker went quiet on.
+     pub t_join_peer: Duration,
+     /// The longest a pull waits on a source that is alive with nothing of its reply arriving, and the longest a donor
+-    /// holds a serve open with no request and no reply moving (4.5a): the asker may be at work on what it has.
++    /// holds a serve open while a reply it owes stands still (4.5a).
+     pub t_join: Duration,
+     /// The longest a donor holds a serve open in all, from its first request: what stops a peer that asks for ever. A
+     /// pull leaves a source `t_join` past that, whatever arrives.
+@@ -344,14 +344,18 @@ enum Serve {
+ #[derive(Clone, Copy, Debug)]
+ struct Open {
+     first: HostTime,
+-    /// When the image was offered, the peer last asked, or a reply owed to it last moved ([`Diverge::link_progress`]).
++    /// When the peer last asked, or a reply owed to it last moved ([`Diverge::link_progress`]).
+     moved: HostTime,
+-    /// Offered since the last tick: `moved` is that tick's time, not the ask's, which may be long ago.
+-    offered: bool,
+     /// The link's `repair_out` and `repair_owed` as last seen.
+     link: Option<(u64, u64)>,
+ }
+ 
++impl Open {
++    fn owed(&self) -> bool {
++        self.link.is_some_and(|(_, owed)| owed > 0)
++    }
++}
++
+ /// The open serves one peer may hold (divergence.md 4.2's fetch time): the newest, and the one it may still be finishing.
+ const SERVES_PER_PEER: usize = 2;
+ 
+@@ -540,11 +544,6 @@ impl Diverge {
+         replica: &mut dyn Replica,
+         source: &mut dyn EntrySource,
+     ) -> Vec<Outgoing> {
+-        for s in self.serving.values_mut() {
+-            if std::mem::take(&mut s.offered) {
+-                s.moved = now;
+-            }
+-        }
+         self.name_served(replica, now);
+         self.unapplied = crate::desync::unapplied(replica);
+         self.unservable = crate::desync::unservable(replica);
+@@ -650,11 +649,14 @@ impl Diverge {
+     }
+ 
+     /// Names the roots under an open serve to the replica (S2 v1.9 `set_served`, level-triggered), after dropping
+-    /// serves past their bounds: `t_join` since the offer, the peer's last request or the last movement of a reply to it,
+-    /// and `t_serve` in all. Told again only when the list changes.
++    /// serves past their bounds: `t_join_peer` since the peer last asked or a reply to it last moved, `t_join` since
++    /// then while a reply is owed, and `t_serve` in all. Told again only when the list changes.
+     pub(crate) fn name_served(&mut self, replica: &mut dyn Replica, now: HostTime) {
+-        let (still, most) = (self.cfg.t_join, self.cfg.t_serve);
+-        self.serving.retain(|_, s| now <= s.moved.plus(still) && now <= s.first.plus(most));
++        let (idle, stuck, most) = (self.cfg.t_join_peer, self.cfg.t_join, self.cfg.t_serve);
++        self.serving.retain(|_, s| {
++            let still = if s.owed() { stuck } else { idle };
++            now <= s.moved.plus(still) && now <= s.first.plus(most)
++        });
+         let serving = &self.serving;
+         self.exports.retain(|k, e| serving.contains_key(&(k.0, e.root)));
+         // An image served at a signed frame is servable only while a serve names it (@neon-reviewer's 2): nothing else
+@@ -898,7 +900,7 @@ impl Diverge {
+     /// newest (@design-reviewer's L1 on fe61d5f1): a fetch only moves to a newer cut, so an honest peer loses nothing,
+     /// and a flooding one can't pin a snapshot per final cut for `t_serve`.
+     pub(crate) fn open_serve(&mut self, peer: MemberKey, root: Hash, now: HostTime) {
+-        let open = Open { first: now, moved: now, offered: false, link: None };
++        let open = Open { first: now, moved: now, link: None };
+         self.serving.entry((peer, root)).and_modify(|s| s.moved = now).or_insert(open);
+         loop {
+             let mine: Vec<Hash> = self.serving.keys().filter(|k| k.0 == peer).map(|k| k.1).collect();
+@@ -911,13 +913,6 @@ impl Diverge {
+         }
+     }
+ 
+-    /// The image `peer` asked for is on its way: its serve counts from the next tick on ([`Open::offered`]).
+-    pub(crate) fn serve_offered(&mut self, peer: MemberKey, root: Hash) {
+-        if let Some(s) = self.serving.get_mut(&(peer, root)) {
+-            s.offered = true;
+-        }
+-    }
+-
+     /// Whether to answer `peer` a request for `root`: only a present member (F6 piece C), only servable roots, and only
+     /// while the peer's byte bucket is above zero (the plan's "a flooding member's excess is refused"). Otherwise the
+     /// answer is sent here: `NotHeld` for a root not served (or an asker outside the present set), `Busy` with the
+diff --git a/crates/pe-diverge/tests/image.rs b/crates/pe-diverge/tests/image.rs
+index c50ecae29cc661a6373441686746f7f003322cbf..5402acfa098f0859ae149433f28a1ca63c440b60 100644
+--- a/crates/pe-diverge/tests/image.rs
++++ b/crates/pe-diverge/tests/image.rs
+@@ -816,7 +816,7 @@ fn a_pull_ends_at_its_outer_limit_however_many_bytes_arrive() {
+ /// (Point 7, the donor's half; @engine-architect and @diverge-eng) A pull over a slow link, each reply 12 s on its way
+ /// and moving all along, takes over 40 s and completes: the donor keeps the serve open while what it owes moves. Red
+ /// before twice over: `t_join_peer` (5 s) after the joiner's last ask, and `t_join` (25 s) after its first. A donor that
+-/// owes nothing for longer than `t_join` lets the serve go, and the pull ends on its `NotHeld`.
++/// owes nothing for as long lets the serve go, and the pull ends on its `NotHeld`.
+ #[test]
+ fn a_slow_pull_that_keeps_moving_completes() {
+     for moving in [true, false] {
+@@ -835,7 +835,7 @@ fn a_slow_pull_that_keeps_moving_completes() {
+                 let _ = donor.d.receive(joiner.key, &o.bytes, &mut donor.r, &mut donor.s, t, &CLOCK);
+             }
+             let replies = donor.d.tick(t, &CLOCK, &mut donor.r, &mut donor.s);
+-            for _ in 0..if moving { 12 } else { 26 } {
++            for _ in 0..12 {
+                 t = t.plus(SECOND);
+                 bytes += 1_000;
+                 let owed = if moving { 50_000 } else { 0 };
+@@ -863,31 +863,6 @@ fn a_slow_pull_that_keeps_moving_completes() {
+     }
+ }
+ 
+-/// A donor that takes long to put its image together, for a joiner that takes long before it asks for the first part (it
+-/// makes its own world's tree meanwhile), as on two slow machines: the image is still there. Red with the serve counted
+-/// from the ask, and red with it kept only `t_join_peer`: the joiner's first request is told `NotHeld`.
+-#[test]
+-fn an_image_offered_late_is_kept_for_a_joiner_that_asks_late() {
+-    for (offered_s, asks_s) in [(20, 0), (0, 20), (20, 20)] {
+-        let (mut donor, mut joiner) = pair();
+-        let now = now_at(PRESENT);
+-        joiner.d.ask_image(donor.key, LINE, Frame(ASK), None, now);
+-        deliver(&mut donor, &mut joiner, now);
+-        let offered = now.plus(Duration::from_secs(offered_s));
+-        let (frame, root, _) = serve(&mut donor).expect("held");
+-        deliver(&mut donor, &mut joiner, offered);
+-        joiner.events.clear();
+-        for s in 1..=asks_s {
+-            let _ = donor.d.tick(offered.plus(Duration::from_secs(s)), &CLOCK, &mut donor.r, &mut donor.s);
+-        }
+-        let asks = offered.plus(Duration::from_secs(asks_s));
+-        joiner.d.accept_offer(donor.key, &mut joiner.r, asks);
+-        deliver(&mut donor, &mut joiner, asks);
+-        let imported = ImageEvent::Imported { donor: donor.key, frame, root };
+-        assert_eq!(joiner.events, vec![imported], "offered after {offered_s} s, asked for {asks_s} s later");
+-    }
+-}
+-
+ /// (Point 7, a serve's bounds) A reply owed that stands still ends the serve `t_join` after it last moved; and a serve
+ /// that never stops moving, a peer that asks for ever, ends `t_serve` after its first request.
+ #[test]
