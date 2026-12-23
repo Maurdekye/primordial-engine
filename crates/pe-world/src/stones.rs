@@ -344,7 +344,8 @@ mod tests {
             ids.remove(&id);
             Arc::new(ids)
         };
-        let faults: [(&str, &dyn Fn(&mut Stones)); 8] = [
+        type Fault<'a> = (&'a str, &'a dyn Fn(&mut Stones));
+        let faults: [Fault<'_>; 8] = [
             ("its end is missing", &|s| {
                 let ids = without(&s.ends[&at(t.expires)]);
                 s.ends.insert(at(t.expires), ids);

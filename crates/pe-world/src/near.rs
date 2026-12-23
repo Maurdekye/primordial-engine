@@ -347,7 +347,8 @@ mod tests {
                     }
                     4 | 5 => {
                         // Refused where it would hang below itself, or can't be placed there: then nothing changes.
-                        let to = Some(oid(ids[next(ids.len() as u64) as usize])).filter(|_| next(3) > 0);
+                        let to = oid(ids[next(ids.len() as u64) as usize]);
+                        let to = (next(3) > 0).then_some(to);
                         let _ = w.store.set_parent_keep_world(id, to, None);
                     }
                     6 => {
@@ -406,7 +407,9 @@ mod tests {
             wrong
         };
         assert_eq!(searches(&mut w, "nothing wrong"), 0);
-        let faults: [(&str, u128, Option<(f64, f64)>); 3] =
+        /// What it is, the body, and the x and the radius of the sphere put in for it.
+        type Fault<'a> = (&'a str, u128, Option<(f64, f64)>);
+        let faults: [Fault<'_>; 3] =
             [("too small", 12, Some((22.0, 0.01))), ("missing", 13, None), ("of no body", 99, Some((25.0, 0.05)))];
         for (what, id, s) in faults {
             {
@@ -476,7 +479,7 @@ mod tests {
     #[ignore = "a measurement"]
     fn the_time_a_pick_takes() {
         let median = |mut f: Box<dyn FnMut(usize) -> u128 + '_>| {
-            let mut v: Vec<u128> = (0..200).map(|k| f(k)).collect();
+            let mut v: Vec<u128> = (0..200).map(&mut f).collect();
             v.sort_unstable();
             v[100] as f64 / 1e3
         };

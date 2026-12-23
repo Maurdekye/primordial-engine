@@ -159,7 +159,8 @@ mod tests {
                     4 => drop(w.store.remove::<Shape>(id)),
                     5 | 6 => {
                         // Refused below itself: then nothing changes.
-                        let to = Some(oid(1 + u128::from(next(36)))).filter(|_| next(3) > 0);
+                        let to = oid(1 + u128::from(next(36)));
+                        let to = (next(3) > 0).then_some(to);
                         let _ = w.store.set_parent(id, to, None);
                     }
                     7 => {

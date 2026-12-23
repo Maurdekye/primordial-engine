@@ -329,9 +329,10 @@ fn a_view_names_the_objects_whose_owner_may_have_changed() {
     let view = |f: &Fx| f.w.per_player_view().expect("a mode row");
     // What stood before, what is done, and SHADE's owner before and after. Each way also tells of the way back.
     type Do<'a> = &'a dyn Fn(&mut Fx);
+    type Case<'a> = (&'a str, Do<'a>, Do<'a>, Option<MemberKey>, Option<MemberKey>);
     let keys = world();
     let (ka, kb) = (keys.ka, keys.kb);
-    let cases: [(&str, Do<'_>, Do<'_>, Option<MemberKey>, Option<MemberKey>); 8] = [
+    let cases: [Case<'_>; 8] = [
         ("its own protection comes", &|_| {}, &|f| protect(f, SHADE, ka), None, Some(ka)),
         ("its own names someone else", &|f| protect(f, SHADE, ka), &|f| protect(f, SHADE, kb), Some(ka), Some(kb)),
         ("one above it comes", &|_| {}, &|f| protect(f, TOP, ka), None, Some(ka)),
