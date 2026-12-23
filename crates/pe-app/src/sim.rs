@@ -1081,9 +1081,8 @@ pub struct Sim {
     desync: crate::desync::Desync,
     status_desync: Option<String>,
     desync_due: Option<Instant>,
-    /// The replica's first frame this machine can't vouch for (`Replica::first_unvouched`) as last said on the console:
-    /// its final reads stay below it (F5 owed row 1, @engine-architect's ruling).
-    unvouched_said: Option<(Frame, bool)>,
+    /// What the console was told of holds of the final reads (`Replica::first_unvouched`).
+    hold_watch: crate::scripts::HoldWatch,
     /// (@engine-architect's ruling on row 1, part 3) The module last said to have arrived too late to apply to past
     /// frames (`RerunStatus::late_module`): said once each.
     late_module_said: Option<pe_seams::Hash>,
@@ -1961,7 +1960,7 @@ impl Sim {
             desync: Default::default(),
             status_desync: None,
             desync_due: None,
-            unvouched_said: None,
+            hold_watch: crate::scripts::HoldWatch::default(),
             late_module_said: None,
             pairs_published: Vec::new(),
             status_flash: None,
@@ -6119,9 +6118,7 @@ impl Sim {
                 Arc::new(FrameView { health, ..(*view).clone() })
             };
             // (F5 owed row 1) When the replica can't vouch for its state from a frame (a module it lacks, a lost
-            // change), its final reads stay below it, so a joiner's log shows the hold. A frame's signature lags the
-            // present by a few frames in any healthy run, so a hold is said only once it has stood for a second (the
-            // replica's own frames), and its end only after it was said: not twice a frame (row 2's log had 3,233).
+            // change), its final reads stay below it, so a joiner's log shows the hold (`HoldWatch` says which).
             // (@engine-architect's ruling on row 1, part 3) A module counted gone here that arrived later runs from its
             // arrival on and is never applied to past frames: this machine is knowingly out of step from its
             // activation, and the player is told which script, not "can't confirm the game".
@@ -6144,19 +6141,9 @@ impl Sim {
             }
             let unvouched = self.replica.first_unvouched();
             let here = self.replica.frame();
-            match (unvouched, self.unvouched_said) {
-                (Some(_), None) => self.unvouched_said = Some((here, false)),
-                (Some(f), Some((since, false))) if here.0 >= since.0 + u64::from(self.clock.rate_hz()) => {
-                    crate::out!("replica: final reads held below frame {} (not vouched for here yet)", f.0);
-                    self.unvouched_said = Some((since, true));
-                }
-                (None, Some((_, said))) => {
-                    if said {
-                        crate::out!("replica: final reads no longer held");
-                    }
-                    self.unvouched_said = None;
-                }
-                _ => {}
+            let waits = self.scripts.borrow().waits();
+            if let Some(line) = self.hold_watch.look(unvouched, here, waits, u64::from(self.clock.rate_hz())) {
+                crate::out!("{line}");
             }
             if let Some(api) = &self.api {
                 self.feed_api(api, &out);
