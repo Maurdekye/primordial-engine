@@ -484,6 +484,12 @@ fn awake_bodies_dont_make_a_state_copy_the_walls() {
             // Not counted: an image's hash reads every wall's record.
             assert_eq!(Some(pw.physics_hash().unwrap()), grouped(k).physics_hash());
         }
+        // A save of the groups holding some bodies only, as a selective rollback makes (@engine-architect).
+        stir(&mut pw);
+        let seeds: Vec<ObjectId> = (0..50).map(oid).collect();
+        let from = nodes();
+        pw.save_grouped_of(&seeds, Some(grouped(&k1))).unwrap();
+        parts.push(since(from));
         [0, 1].map(|i| parts.iter().map(|p| p[i]).sum::<u64>())
     };
     let (few, many) = (cost(200), cost(2000));

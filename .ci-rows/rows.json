@@ -1,0 +1,288 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "2536e9143d9d17c8712ce54bab3cedb88c6a81f1",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--features",
+    "logic",
+    "--test",
+    "logic",
+    "--",
+    "lamp::what_a_link_remembers_follows_a_background_re_run_that_is_swapped_in"
+   ],
+   "fails": [
+    "lamp::what_a_link_remembers_follows_a_background_re_run_that_is_swapped_in"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "56970098dd49661663b1e8729f3d6d2c94641937",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--lib",
+    "--",
+    "replica::live_check::tests::a_recheck_leaves_the_check_no_base_of_the_wrong_line"
+   ],
+   "fails": [
+    "replica::live_check::tests::a_recheck_leaves_the_check_no_base_of_the_wrong_line"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "a31caf160e5d5e91c8c07cf322e0489e4dbc05e5",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--lib",
+    "--",
+    "replica::live_check::tests::a_recheck_that_changes_the_state_turns_masking_off"
+   ],
+   "fails": [
+    "replica::live_check::tests::a_recheck_that_changes_the_state_turns_masking_off"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "bfb562eb12362dba0e4dae3a0dab1ea6b86cdba6",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "-p",
+    "pe-physics",
+    "--test",
+    "shared_groups",
+    "awake_bodies"
+   ],
+   "fails": [
+    "awake_bodies_dont_make_a_state_copy_the_walls"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "298e79547a61907e2791dfc965d18c45354c8f24",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-physics",
+    "--lib",
+    "a_world_built_in_another"
+   ],
+   "fails": [
+    "selftest::tests::a_world_built_in_another_floating_point_mode_is_the_default_mode_s"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 6",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "3deef1eb33db9b09b8177811b73b88f6c83327e8",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "node_tests::promise_wait::a_first_game_that_is_only_on_disk_counts_as_played",
+    "--exact",
+    "--include-ignored",
+    "--test-threads=1"
+   ],
+   "fails": [
+    "node_tests::promise_wait::a_first_game_that_is_only_on_disk_counts_as_played"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "red 7",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "d953430c8f10b93ed3186ce28ee15afe8bf51643",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::a_player_who_left_and_came_back_is_no_cheater_to_one_who_was_cut_off_nor_to_a_joiner",
+    "--exact",
+    "--include-ignored",
+    "--test-threads=1"
+   ],
+   "fails": [
+    "sim::tests::a_player_who_left_and_came_back_is_no_cheater_to_one_who_was_cut_off_nor_to_a_joiner"
+   ],
+   "patch": "t7.patch"
+  },
+  {
+   "name": "red 8",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "ef2badfdbfb6dd51ebf2f2e5304ed45916b891c6",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "node_tests::outage::what_was_missed_is_not_asked_for_again_before_an_answer_can_come",
+    "--exact"
+   ],
+   "fails": [
+    "node_tests::outage::what_was_missed_is_not_asked_for_again_before_an_answer_can_come"
+   ],
+   "patch": "t8.patch"
+  },
+  {
+   "name": "red 9",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "b4ed536221736766a43f0bada28955fae6eecd00",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "node_tests::outage::a_gap_in_play_is_asked_for_again_after_half_a_second",
+    "--exact"
+   ],
+   "fails": [
+    "node_tests::outage::a_gap_in_play_is_asked_for_again_after_half_a_second"
+   ],
+   "patch": "t9.patch"
+  },
+  {
+   "name": "red 10",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "23b62ef5c961213d27b7fd621f7694e1313cfb3e",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "node_tests::outage::what_a_short_hiccup_lost_is_asked_for_again_after_half_a_second",
+    "--exact"
+   ],
+   "fails": [
+    "node_tests::outage::what_a_short_hiccup_lost_is_asked_for_again_after_half_a_second"
+   ],
+   "patch": "t10.patch"
+  },
+  {
+   "name": "red 11",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "89b3ad1a218ed1709fab0267f49f94a111436f4e",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-render",
+    "--lib",
+    "--",
+    "skin::tests::looking_down_the_own_body_is_whole_and_out_of_the_eyes"
+   ],
+   "fails": [
+    "skin::tests::looking_down_the_own_body_is_whole_and_out_of_the_eyes"
+   ],
+   "patch": "t11.patch"
+  },
+  {
+   "name": "red 12",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "54d3272b75e0f8b97629381a94f958467a6d47d6",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-render",
+    "--lib",
+    "--",
+    "skin::tests::looking_down_the_own_body_is_whole_and_out_of_the_eyes"
+   ],
+   "fails": [
+    "skin::tests::looking_down_the_own_body_is_whole_and_out_of_the_eyes"
+   ],
+   "patch": "t12.patch"
+  },
+  {
+   "name": "red 13",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "c44db7780c7fbbd70bcaf57eb2bcdbfcc8b32646",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-render",
+    "--test",
+    "fox_skin",
+    "--",
+    "the_own_fox_is_drawn_without_its_head_and_its_shadow_with_it"
+   ],
+   "fails": [
+    "the_own_fox_is_drawn_without_its_head_and_its_shadow_with_it"
+   ],
+   "patch": "t13.patch"
+  },
+  {
+   "name": "red 14",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "bea1e57255c56f3d03fe08f3282948187779471e",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-render",
+    "--test",
+    "fox_skin",
+    "--",
+    "the_own_neck_is_not_in_the_shadow_of_the_collar_it_was_pressed_down_from"
+   ],
+   "fails": [
+    "the_own_neck_is_not_in_the_shadow_of_the_collar_it_was_pressed_down_from"
+   ],
+   "patch": "t14.patch"
+  }
+ ]
+}

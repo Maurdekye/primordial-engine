@@ -28,7 +28,7 @@ const TEXT_PX: f32 = 30.0;
 const ROW_PX: u32 = 64;
 const LINE_PX: u32 = 40;
 const MARGIN_PX: u32 = 16;
-const GAP_PX: u32 = 10;
+pub(crate) const GAP_PX: u32 = 10;
 
 /// One button: its caller's id, its label, and whether it can be pressed.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -92,6 +92,7 @@ const HOVER: f32 = 0.16;
 const PRESSED: f32 = 0.38;
 const TEXT: [f32; 3] = CHALK;
 const DIM: [f32; 3] = [0.20, 0.19, 0.17];
+pub(crate) const DASH_DIM: [f32; 3] = [0.50, 0.46, 0.39];
 
 /// A line's text colour (pe-app's lag readout, render.md 8.2): the panel's own text colour, or a traffic light for
 /// how good a value is. Linear RGB, as the canvas takes it; distinct from the inspector's purple and the agents' teal.
@@ -194,7 +195,8 @@ fn button(c: &mut Canvas, r: [u32; 4], b: &Button, hover: Option<u32>, pressed: 
     } else {
         c.outline(edge, 1.2, GOLD, if b.enabled { 0.45 } else { 0.15 });
     }
-    c.text_centred(r, &b.label, if c.outlined_text { 50. } else { TEXT_PX }, if b.enabled { TEXT } else { DIM });
+    let muted = if c.outlined_text { DASH_DIM } else { DIM };
+    c.text_centred(r, &b.label, if c.outlined_text { 50. } else { TEXT_PX }, if b.enabled { TEXT } else { muted });
 }
 
 fn line(c: &mut Canvas, r: [u32; 4], t: &str, left: bool, tone: Tone) {
@@ -586,7 +588,7 @@ pub struct UiInput {
     pub keyboard: bool,
 }
 
-/// A key typed into a text field that has the keyboard (the window's; VR has none).
+/// A key typed into a text field that has the keyboard: the window's, or the in-game one ([`crate::keyboard`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Typed {
     /// A printable character, as the keyboard layout gives it.
@@ -597,6 +599,13 @@ pub enum Typed {
     Escape,
     /// Ctrl+V: paste.
     Paste,
+    /// The caret goes one character back or on.
+    Left,
+    Right,
+    /// The caret goes to before this character, counted from the start.
+    Caret(usize),
+    /// The whole text goes.
+    Clear,
 }
 
 /// What a UI gives back: its overlays, drawn after the notices, and which pointers' presses it took (the window then
@@ -610,6 +619,18 @@ pub struct UiOutput {
     pub text: bool,
     /// The menu is open: nothing may stand in front of it.
     pub menu_open: bool,
+    /// What the left and the right hand feel of the UI in this frame. Each event is in one frame only, however long a
+    /// button is held; it stays on this machine and is no part of the world.
+    pub felt: [Option<Pulse>; 2],
+}
+
+/// A short vibration of a controller, by what it says; pe-xr knows how long and how strong each is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pulse {
+    /// The ray came to another key.
+    Tick,
+    /// Something was pressed, picked up or let go.
+    Press,
 }
 
 /// A caller's UI over the menus: pe-app's.
@@ -728,6 +749,8 @@ impl Canvas {
                 self.fill_disc(at(0., 0.), 3., CHALK, 1.);
                 self.stroke(&[at(0., 0.), at(w * 0.5 - 8., 0.)], false, 1.5, GOLD, 0.92);
                 self.stroke(&[at(0., 0.), at(0., h * 0.5 - 8.)], false, 1.5, GOLD, 0.92);
+                // The ticks are close enough for their ink edges to run together.
+                self.outlined_text = false;
                 for i in 3..(h / 24.) as u32 {
                     let d = i as f32 * 12.;
                     self.stroke(&[at(0., d), at(if i % 5 == 0 { -7. } else { -4. }, d)], false, 1.5, GOLD, 0.82);
@@ -736,6 +759,7 @@ impl Canvas {
                     let d = i as f32 * 12.;
                     self.stroke(&[at(d, 0.), at(d, if i % 5 == 0 { -7. } else { -4. })], false, 1.5, GOLD, 0.82);
                 }
+                self.outlined_text = true;
             }
         }
     }

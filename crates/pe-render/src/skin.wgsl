@@ -22,14 +22,13 @@ struct SkinOut {
     @location(2) base: vec4<f32>,
     @location(3) eye: vec3<f32>,
     @location(4) emit: vec4<f32>,
-    // Nothing nearer than this to the eye is drawn (the own fox's near clip; 0 draws all, as on a forearm or hand).
-    @location(5) @interpolate(flat) near_clip: f32,
+    // `shadow_skip` (lit.wgsl).
+    @location(5) skip: f32,
 };
 
 // Each joint's skinning matrix (anchor-relative model x inverse bind), avatar after avatar.
 @group(2) @binding(0) var<storage, read> skin_joints: array<mat4x4<f32>>;
-// Per avatar: its first joint in `skin_joints`, its palette's first slot in `skin_colors`, and its near clip (an f32's
-// bits): nothing of it nearer than that to the eye is drawn, but its forearms and hands.
+// Per avatar: its first joint in `skin_joints` and its palette's first slot in `skin_colors`.
 @group(2) @binding(1) var<storage, read> skin_avatars: array<vec4<u32>>;
 // Each palette's material per slot, palette after palette, two vec4s per slot: base RGB (linear) and metalness, then
 // emissive RGB (linear) and roughness.
@@ -50,14 +49,14 @@ fn vs_skin(v: SkinIn, @builtin(instance_index) inst: u32/*VIEW*/) -> SkinOut {
     o.clip = g.view_proj[vi] * w;
     o.eye = g.eye[vi].xyz;
     o.world = w.xyz;
-    // Right for a uniform scale. A hidden head's triangles collapse anyway; the arms' stretch along the bone
+    // Right for a uniform scale. The arms' stretch along the bone
     // (fox::ARM_LENGTH) tilts their slanted normals by a few degrees, which is left as it is.
     o.normal = (m * vec4<f32>(v.normal, 0.0)).xyz;
     let at = 2u * (skin_avatars[inst].y + v.slot.x);
     o.base = skin_colors[at];
     o.emit = skin_colors[at + 1u];
-    // The forearms and hands (skin.rs marks their vertices) are drawn however near the eye they come.
-    o.near_clip = select(bitcast<f32>(skin_avatars[inst].z), 0.0, v.slot.y != 0u);
+    // The own fox's collar and neck lie under where the whole fox has them, whose shadow is the one drawn (skin.rs).
+    o.skip = f32(v.slot.y) * 0.01;
     return o;
 }
 
@@ -68,9 +67,7 @@ fn vs_skin_shadow(v: SkinIn, @builtin(instance_index) inst: u32) -> @builtin(pos
 
 @fragment
 fn fs_skin(i: SkinOut) -> @location(0) vec4<f32> {
-    if (distance(i.world, i.eye) < i.near_clip) {
-        discard;
-    }
+    shadow_skip = i.skip;
     let c = shade_at(i.world, i.normal, i.eye, i.base.rgb, i.emit.rgb, i.emit.a, i.base.a);
     return vec4<f32>(finish(c, i.world, i.eye), 1.0);
 }

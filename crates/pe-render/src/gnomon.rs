@@ -642,7 +642,12 @@ impl Gnomon {
             let mut left = p.overlay(hover, hover.filter(|_| page.1));
             left.radius = right.radius;
             left.blur = PAGE_BLUR;
+            // The mechanism ends with one face per node in pick order.
+            // Slip the compass behind them without changing their relative order.
+            let faces = self.dial.nodes.len();
+            let first_face = out.len() - faces;
             self.guides(&mut out, [&left, &right]);
+            out[first_face..].rotate_left(faces);
             out.push(left);
         }
         self.draw_rails(&mut out);
@@ -718,6 +723,38 @@ mod tests {
         assert!(at(10)[3] > 0.4 && at(10)[0] < 0.05);
         assert!(at(17)[3] > 0. && at(17)[3] < 0.3);
         assert_eq!(at(24)[3], 0.);
+    }
+
+    #[test]
+    fn the_frame_leaves_the_marks_and_the_selected_name_clear() {
+        let mut g = gnomon();
+        let mut dir = page();
+        dir.title = None;
+        dir.buttons[0].enabled = false;
+        g.set_directory(dir, [None; 2]);
+        let out = g.overlays((None, None), (None, false), Grip::Plain);
+        let compass = out.iter().position(|o| o.radius.is_some()).unwrap();
+        let first_face = out.iter().position(|o| g.cache.iter().any(|(_, im)| Arc::ptr_eq(im, &o.image))).unwrap();
+        assert!(compass < first_face, "the compass cuts through the station symbols");
+
+        let img = &out.iter().find(|o| o.blur > 0.).unwrap().image;
+        let (w, h) = (img.width as usize, img.height as usize);
+        let pixels = img.rgba.as_chunks::<4>().0;
+        // The first tick on the top rule is at x=80. Only the rule casts a shadow.
+        assert!(pixels[4 * w + 79][3] > 100);
+        assert_eq!(pixels[4 * w + 81][3], 0);
+        assert!(pixels[6 * w + 86][3] > 50);
+        // The disabled label sits alone in the centre. Its ink is lighter
+        // than the old dark grey, but clearly below the chalk of an action.
+        let peak = pixels
+            .chunks_exact(w)
+            .skip(h / 3)
+            .take(h / 3)
+            .flat_map(|row| &row[w / 3..2 * w / 3])
+            .map(|p| p[1])
+            .max()
+            .unwrap();
+        assert!((160..=200).contains(&peak), "selected text green channel: {peak}");
     }
 
     /// The world is out of focus behind the two pages, and behind nothing else of the menu.

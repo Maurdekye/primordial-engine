@@ -5,6 +5,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use glam::{DVec3, Vec3 as Direction};
+use pe_app::click::{self, Click};
 use pe_render::pose::{WorldPose, offset_vec};
 use pe_seams::{Offset, Pos};
 
@@ -73,6 +74,8 @@ pub(super) struct Mixer {
     voice: Option<VoiceBus>,
     /// The world's sound sources (worldsound.rs), set once the bus is made.
     world: Option<super::worldsound::WorldBus>,
+    /// The in-game keyboard's click, at the game's sound level.
+    click: Click,
     voice_cap: usize,
     voices: Vec<Voice>,
     sources: Vec<Source>,
@@ -104,6 +107,7 @@ impl Mixer {
             sdk: Spatializer::open(path, RATE, BLOCK, DIRECT + VOICE_SLOTS, voice_cap - DIRECT, 1)?,
             voice,
             world: None,
+            click: Click::new(RATE, click::pressed()),
             voice_cap,
             voices: Vec::with_capacity(voice_cap),
             sources: Vec::with_capacity(voice_cap),
@@ -254,6 +258,9 @@ impl Mixer {
         if let Some(voice) = &mut self.voice {
             voice.render(&self.sdk, listener, &mut self.speech);
         }
+        // Above the world's level, or it would ignore the game's sound level.
+        let (left, right) = self.stereo.split_at_mut(BLOCK);
+        self.click.add(click::pressed(), left, right);
         if let Some(world) = &mut self.world {
             world.level(&mut self.stereo);
             world.render(&mut self.stereo);

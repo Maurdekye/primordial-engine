@@ -1166,9 +1166,9 @@ live thread too.
   alone makes none; a floor, a module's arrival or the end of my own prediction can. [V `preview.rs`'s
   `a_rollback_above_a_previewed_pose_is_counted_and_its_release_is_not`]
 - **Masked rollbacks are checked during play** (`live_check.rs`; pe-app's stats `mask_check`). A masked rollback re-steps
-  only the objects its change can have reached. About every 5 s a copy steps whole, on a thread of its own, from the last
-  base (the keyframe at the time floor when the last check began) to the live line's newest keyframe that holds no
-  preview, with exactly the entries the live line stepped. The physics hash and the world root must be equal at the frame
+  only the objects its change can have reached. Every 2 s (`mask_check_s`) a copy steps whole, on a thread of its own,
+  from the last base (the keyframe at the time floor when the last check began) to the live line's newest keyframe that
+  holds no preview, with exactly the entries the live line stepped. The physics hash and the world root must be equal at the frame
   of the next base and at the end.
   - It starts only while no late entry waits for a re-run or its swap. The source keeps its entries from the base up, so
     a base is given up once it is 30 s old, while a check runs too, and when the world gets scripts.
@@ -1179,6 +1179,13 @@ live thread too.
     the replica can't bring in, so its members read it as Desynced.
     Until the repair's swap nothing from the base up is signed or served: each wrong state holds exactly the entries its
     heads name, so nothing else would hold it back.
+  - A recheck after a desync that changes this replica's state turns masked rollbacks off too, if one ended above the
+    recheck's frame (`corrected`; `corrected_from` is that frame): a desync can come before the next check. It may
+    have changed the state for another reason, a lost entry for example, and they go off then too. The replaced line's
+    states go after every recheck (14.1), whatever changed them, and with them the check's base above the recheck's frame;
+    a check under way from such a base ends as dropped.
+  - Each check builds and steps a whole copy of the world, so its cost grows with the world's size. It runs on a thread of
+    its own, and only where masked rollbacks are on.
   - A change below the base ends it. The next base is unproven where masked rollbacks came before it (`rebased`): an error
     from before it is found only by the members' signatures.
 
