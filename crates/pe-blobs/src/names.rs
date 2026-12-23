@@ -116,8 +116,9 @@ mod tests {
     use pe_world::components::{Appearance, File};
     use pe_world::{BlobStore, World};
 
+    /// From 0 on: the id 0 is no object's.
     fn oid(n: u128) -> ObjectId {
-        ObjectId::from_u128(n.wrapping_mul(0x9e37_79b9_7f4a_7c15_f39c_c060_5ced_c835))
+        ObjectId::from_u128((n + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15_f39c_c060_5ced_c835))
     }
 
     fn named(n: u64) -> BlobRef {
