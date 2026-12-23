@@ -12108,8 +12108,16 @@ pub(crate) mod tests {
             let world = pe_world::preset::ball_pit_with(5, pe_world::BlobStore::default(), pe_seams::Pos::ORIGIN, 8);
             // Jobs on threads of their own, as a build runs them (@engine-architect: every tick budget is judged on
             // that wiring; `cfg!(test)` would keep them on the simulation thread).
-            let inner =
-                crate::world::ball_pit_threaded(world, &members, me, RATE, clock.clone(), runner()).expect("a replica");
+            let inner = crate::world::ball_pit_reruns(
+                world,
+                &members,
+                me,
+                RATE,
+                clock.clone(),
+                runner(),
+                crate::world::threaded_in_sim_time,
+            )
+            .expect("a replica");
             let replica = damaged(inner, no_worlds.clone());
             let counts = replica.seen.clone().expect("counted");
             let log = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -12410,7 +12418,7 @@ pub(crate) mod tests {
                 .with_runner(runner());
                 let replica = Damaged {
                     bad_history_roots: u32::from(bad_first_history),
-                    ..damaged(crate::world::threaded(inner), Arc::default())
+                    ..damaged(crate::world::threaded_in_sim_time(inner), Arc::default())
                 };
                 let counts = replica.seen.clone().expect("counted");
                 b_seen = Some(counts.clone());
@@ -12744,8 +12752,16 @@ pub(crate) mod tests {
             )
             .with_spill(Box::new(spill_log()));
             let world = pe_world::preset::ball_pit_with(5, pe_world::BlobStore::default(), pe_seams::Pos::ORIGIN, 8);
-            let inner =
-                crate::world::ball_pit_threaded(world, &members, me, RATE, clock.clone(), runner()).expect("a replica");
+            let inner = crate::world::ball_pit_reruns(
+                world,
+                &members,
+                me,
+                RATE,
+                clock.clone(),
+                runner(),
+                crate::world::threaded_in_sim_time,
+            )
+            .expect("a replica");
             let hook = if me == a {
                 a_hook.take()
             } else if me == d {
@@ -12972,7 +12988,12 @@ pub(crate) mod tests {
     impl JoinSet {
         /// Founder `i`, its hands sweeping, on an 8-ball pit.
         fn founder(&self, i: usize, hook: Option<Box<dyn NetHook>>) -> Sim {
-            self.founder_with(i, hook, Arc::new(SweepHands::until(HostTime(i64::MAX))), crate::world::threaded)
+            self.founder_with(
+                i,
+                hook,
+                Arc::new(SweepHands::until(HostTime(i64::MAX))),
+                crate::world::threaded_in_sim_time,
+            )
         }
 
         /// [`counted`], its counts kept at the hub too ([`Hub::seen`]).
@@ -13058,7 +13079,7 @@ pub(crate) mod tests {
             .with_runner(runner());
             let mut sim = Sim::new(
                 Box::new(node),
-                Box::new(self.counted(me, crate::world::threaded(inner))),
+                Box::new(self.counted(me, crate::world::threaded_in_sim_time(inner))),
                 self.clock.clone(),
                 Arc::new(FrameSlot::new()),
                 Budget::new(RATE),
@@ -14354,8 +14375,16 @@ pub(crate) mod tests {
             )
             .with_spill(Box::new(spill_log()));
             let world = pe_world::preset::ball_pit_with(5, pe_world::BlobStore::default(), pe_seams::Pos::ORIGIN, 8);
-            let inner =
-                crate::world::ball_pit_threaded(world, &members, me, RATE, clock.clone(), runner()).expect("a replica");
+            let inner = crate::world::ball_pit_reruns(
+                world,
+                &members,
+                me,
+                RATE,
+                clock.clone(),
+                runner(),
+                crate::world::threaded_in_sim_time,
+            )
+            .expect("a replica");
             sims.push(
                 Sim::new(
                     Box::new(node),

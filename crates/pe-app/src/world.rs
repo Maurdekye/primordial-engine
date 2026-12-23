@@ -84,6 +84,16 @@ pub(crate) fn threaded(replica: ReplicaImpl<FaultWorld>) -> ReplicaImpl<FaultWor
     if thread { replica.with_sig_thread(Some(lower_priority)) } else { replica }
 }
 
+/// [`threaded`] for a row in simulated time, whose members tick as fast as the machine goes: the signed roots are taken in
+/// the tick. On a thread, a busy machine would let seconds of the row go by before a root is there, and what the row finds
+/// signed and compared at its end would follow the scheduler. A row waits for the other jobs while one is open
+/// (`sim::tests`' `pace_while_open`); a root starts every 2 s, and nobody sees it run. Rows at the rate's own pace, and
+/// pe-replica's, have the thread.
+#[cfg(test)]
+pub(crate) fn threaded_in_sim_time(replica: ReplicaImpl<FaultWorld>) -> ReplicaImpl<FaultWorld> {
+    threaded(replica).with_sig_thread_inline()
+}
+
 /// Whether signature roots are taken on a thread, and whether each is also compared with one taken in the step: yes and
 /// no, unless `PE_SIG_THREAD=0` or `PE_SIG_CHECK=1` says otherwise, to measure and to check them. Local: neither changes a
 /// root.
