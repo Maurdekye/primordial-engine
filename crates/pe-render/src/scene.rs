@@ -511,10 +511,10 @@ impl GpuTimer {
     }
 
     /// Collect every reading that has arrived; never waits. Returns the newest of them.
-    fn harvest(&mut self, device: &wgpu::Device) -> Option<f64> {
+    fn harvest(&mut self, queue: &wgpu::Queue) -> Option<f64> {
         let before = self.latest;
         use std::sync::atomic::Ordering;
-        let _ = device.poll(wgpu::PollType::Poll);
+        crate::gpu::tend(queue);
         for s in &mut self.slots {
             if s.state.load(Ordering::Acquire) != 2 {
                 continue;
@@ -1154,13 +1154,9 @@ impl Renderer {
                     self.models.insert(key, models);
                 }
                 Simplified::Cell(cell, model) => {
-                    use wgpu::util::DeviceExt;
                     let corners = (!model.corners.is_empty()).then(|| {
-                        self.ctx.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                            label: Some("stand-in"),
-                            contents: bytemuck::cast_slice(&model.corners),
-                            usage: wgpu::BufferUsages::VERTEX,
-                        })
+                        let bytes = bytemuck::cast_slice(&model.corners);
+                        crate::gpu::init_buffer(&self.ctx.device, "stand-in", bytes, wgpu::BufferUsages::VERTEX)
                     });
                     self.resting.made(cell, model, corners);
                 }
@@ -1305,7 +1301,7 @@ impl Renderer {
         #[cfg(any(test, feature = "shader-reload"))]
         self.follower.step(&self.ctx.device, &self.layouts, &mut self.shaders);
         let t0 = std::time::Instant::now();
-        let fresh = self.timer.as_mut().and_then(|t| t.harvest(&self.ctx.device));
+        let fresh = self.timer.as_mut().and_then(|t| t.harvest(&self.ctx.queue));
         let harvested = t0.elapsed();
         let timing = if timed { self.timer.as_mut().and_then(GpuTimer::begin) } else { None };
         let mut stats = FrameStats { views: views.len() as u32, ..Default::default() };
@@ -1386,7 +1382,7 @@ impl Renderer {
         #[cfg(any(test, feature = "shader-reload"))]
         self.follower.step(&self.ctx.device, &self.layouts, &mut self.shaders);
         let t0 = std::time::Instant::now();
-        let fresh = self.timer.as_mut().and_then(|t| t.harvest(&self.ctx.device));
+        let fresh = self.timer.as_mut().and_then(|t| t.harvest(&self.ctx.queue));
         let harvested = t0.elapsed();
         let timing = self.timer.as_mut().and_then(GpuTimer::begin);
         let mut stats = FrameStats { views: 2, ..Default::default() };
@@ -2430,18 +2426,10 @@ fn upload(device: &wgpu::Device, made: (Vec<Vertex>, Vec<u32>)) -> Mesh {
 }
 
 fn triangles(device: &wgpu::Device, (v, i): (Vec<Vertex>, Vec<u32>)) -> Triangles {
-    use wgpu::util::DeviceExt;
+    use crate::gpu::init_buffer;
     Triangles {
-        vb: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("mesh vertices"),
-            contents: bytemuck::cast_slice(&v),
-            usage: wgpu::BufferUsages::VERTEX,
-        }),
-        ib: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("mesh indices"),
-            contents: bytemuck::cast_slice(&i),
-            usage: wgpu::BufferUsages::INDEX,
-        }),
+        vb: init_buffer(device, "mesh vertices", bytemuck::cast_slice(&v), wgpu::BufferUsages::VERTEX),
+        ib: init_buffer(device, "mesh indices", bytemuck::cast_slice(&i), wgpu::BufferUsages::INDEX),
         n: i.len() as u32,
     }
 }

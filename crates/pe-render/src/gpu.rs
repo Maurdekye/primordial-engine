@@ -9,12 +9,18 @@
 //!   prints them at start ([`set_context_log`]) and adds them to fault bundles ([`contexts_made`]).
 //! - **The DX12 shader compiler is pinned to FXC** (`d3dcompiler_47.dll`, part of Windows). wgpu's default `Auto`
 //!   would load any `dxcompiler.dll` found on the PATH, an unregistered native boundary (render.md 2).
+//! - **A card reset** (a driver crash or update) loses the device for good. [`GpuContext::new`] watches for it, and
+//!   [`GpuContext::lost`] says so: whoever draws then drops everything made on the context and makes a new one. No call
+//!   between the loss and that moment may panic, since a panic ends a release build, so nothing here uses
+//!   `Device::poll` or `create_buffer_init`, which do: see [`tend`] and [`init_buffer`].
 //! - **No GLES:** the crate's wgpu features leave it out, so no khronos-egl and no `opengl32.dll` import.
 //! - **Limits:** `Limits::default()`, never an adapter's full limits (wgpu-core asserts `max_buffer_size <=
 //!   u32::MAX`, and full limits break it [V M0]).
 
 use std::fmt;
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 /// Instances, adapters and devices are made one at a time in a process. Made concurrently on D3D12 (WARP, FXC),
 /// the process segfaulted in 6 of 15 runs of the GPU tests; serialized, 0 of 50 [V 2026-11-10, render/m1]. Which
@@ -31,11 +37,15 @@ pub fn creation_lock() -> std::sync::MutexGuard<'static, ()> {
 }
 
 /// The device pe-render draws with. In VR mode pe-xr builds it through the runtime and hands it in.
+/// A clone is more handles to the same device.
+#[derive(Clone)]
 pub struct GpuContext {
     pub instance: wgpu::Instance,
     pub adapter: wgpu::Adapter,
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
+    /// Set by wgpu once the device is lost: why.
+    lost: Arc<OnceLock<String>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -161,8 +171,8 @@ pub fn set_context_log(log: fn(&str)) {
 }
 
 /// Note a context just made: its description goes to the log ([`set_context_log`]) and to [`contexts_made`].
-/// [`GpuContext::on`] calls it; a caller that builds a [`GpuContext`] itself (pe-xr) calls it too.
-pub fn record_context(ctx: &GpuContext) {
+/// [`GpuContext::new`] calls it.
+fn record_context(ctx: &GpuContext) {
     let d = ctx.describe();
     {
         let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
@@ -170,8 +180,13 @@ pub fn record_context(ctx: &GpuContext) {
         let extra = made.len().saturating_sub(MADE_KEPT);
         made.drain(..extra);
     }
+    log_line(&d);
+}
+
+/// A line for the console ([`set_context_log`]).
+pub(crate) fn log_line(line: &str) {
     if let Some(log) = LOG.get() {
-        log(&d);
+        log(line);
     }
 }
 
@@ -211,7 +226,82 @@ fn rank(a: &wgpu::Adapter) -> (u8, u8) {
     (kind, backend)
 }
 
+/// Run what the GPU has finished: the readbacks that have arrived call back. `Device::poll` does the same, but panics
+/// on a lost Vulkan device; an empty submission reports the loss instead (wgpu 30, read 2026-12-22).
+pub fn tend(queue: &wgpu::Queue) {
+    queue.submit([]);
+}
+
+/// A buffer holding `bytes`, as `DeviceExt::create_buffer_init` makes one, but without its panic on a lost device: the
+/// buffer is then as dead as the device.
+pub fn init_buffer(device: &wgpu::Device, label: &str, bytes: &[u8], usage: wgpu::BufferUsages) -> wgpu::Buffer {
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: (bytes.len() as u64).next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT),
+        usage,
+        mapped_at_creation: !bytes.is_empty(),
+    });
+    if !bytes.is_empty()
+        && let Ok(mut to) = buffer.get_mapped_range_mut(..)
+    {
+        to.slice(..bytes.len()).copy_from_slice(bytes);
+        drop(to);
+        buffer.unmap();
+    }
+    buffer
+}
+
 impl GpuContext {
+    /// A context on a device just made, watched for its loss and recorded ([`contexts_made`]).
+    pub fn new(
+        instance: wgpu::Instance,
+        adapter: wgpu::Adapter,
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+    ) -> GpuContext {
+        let lost = Arc::new(OnceLock::new());
+        // Called with wgpu's own locks held: it may only take note.
+        let note = lost.clone();
+        device.set_device_lost_callback(move |reason, message| {
+            let _ = note.set(if message.is_empty() { format!("{reason:?}") } else { message });
+        });
+        // wgpu's own handler panics on any error it doesn't put down to the loss itself. On a lost device such an error
+        // follows from the loss; on any other it is a bug, and still panics.
+        let after = lost.clone();
+        device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
+            if after.get().is_none() {
+                panic!("wgpu error: {e}\n");
+            }
+        }));
+        let ctx = GpuContext { instance, adapter, device, queue, lost };
+        record_context(&ctx);
+        ctx
+    }
+
+    /// Why the device is lost (the card reset, or its driver was replaced), if it is. Nothing made on it draws again.
+    pub fn lost(&self) -> Option<&str> {
+        self.lost.get().map(String::as_str)
+    }
+
+    /// Wait until the GPU has finished everything submitted so far, the device is lost, or `limit` has passed. False
+    /// only in the last case.
+    pub fn finish(&self, limit: Duration) -> bool {
+        let done = Arc::new(AtomicBool::new(false));
+        let set = done.clone();
+        self.queue.on_submitted_work_done(move || set.store(true, Ordering::Release));
+        let until = Instant::now() + limit;
+        loop {
+            tend(&self.queue);
+            if done.load(Ordering::Acquire) || self.lost().is_some() {
+                return true;
+            }
+            if Instant::now() >= until {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     /// A context for a desktop window on the best of `instance`'s adapters that can present to `surface` (when
     /// given): hardware only, or software too when `software`. The window makes one instance per backend, in
     /// [`desktop_order`] (window.rs, `surface_and_context`).
@@ -266,9 +356,7 @@ impl GpuContext {
             let _one_at_a_time = creation_lock();
             pollster::block_on(adapter.request_device(&desc)).map_err(|e| ContextError::Device(e.to_string()))?
         };
-        let ctx = GpuContext { instance, adapter, device, queue };
-        record_context(&ctx);
-        Ok(ctx)
+        Ok(GpuContext::new(instance, adapter, device, queue))
     }
 
     /// The adapter's name, backend and kind, its PCI vendor and device ids, and its driver and driver version as

@@ -11,6 +11,7 @@ use pe_seams::Pos;
 
 use crate::avatar::{AvatarAsset, SkinVertex};
 use crate::fox::FoxPose;
+use crate::gpu::init_buffer;
 use crate::pose::offset_vec;
 
 /// One player's fox for this frame, as the scene draws it.
@@ -65,11 +66,6 @@ fn storage(device: &wgpu::Device, label: &str, size: u64) -> wgpu::Buffer {
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     })
-}
-
-fn init_buffer(device: &wgpu::Device, label: &str, bytes: &[u8], usage: wgpu::BufferUsages) -> wgpu::Buffer {
-    use wgpu::util::DeviceExt;
-    device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents: bytes, usage })
 }
 
 const MAT4: u64 = 64;

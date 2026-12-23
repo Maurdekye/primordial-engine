@@ -124,7 +124,7 @@ Numbers marked [I] are starting values, tuned at the M1 headset test.
 
 ```rust
 pub struct GpuContext { pub instance: wgpu::Instance, pub adapter: wgpu::Adapter,
-                        pub device: wgpu::Device, pub queue: wgpu::Queue }
+                        pub device: wgpu::Device, pub queue: wgpu::Queue, .. }  // made by GpuContext::new
 ```
 
 - **Accepted from outside** (xr.md 4.1). In VR mode pe-xr creates it on the runtime's adapter. In desktop mode
@@ -175,6 +175,28 @@ pub struct GpuContext { pub instance: wgpu::Instance, pub adapter: wgpu::Adapter
 - **Losing the context** (session loss, leaving VR on Vulkan): pe-render drops every GPU resource and rebuilds from the
   next frame view. Meshes and materials are derived from world data, so nothing but time is lost. The display layer's
   CPU state survives, so drawn poses don't jump on a rebuild.
+
+### 4.1 A graphics card reset
+
+A driver that crashes or is updated, or a shader that never ends, resets the graphics card. Everything on it is then lost
+for good, while the game's own state isn't on the card at all. So the simulation runs on, no other player is affected, and
+only the picture has to be made again.
+
+- **Noticing it:** `GpuContext::new` listens for wgpu's report of the loss, and `GpuContext::lost` says why. wgpu reports it
+  from whichever call meets it first.
+- **No panic in between.** A release build ends on a panic, so nothing between the loss and the moment it is noticed may
+  panic. Two calls of wgpu 30 do [read in its source]: `Device::poll` on a lost Vulkan device, which used to run every
+  frame, and `create_buffer_init`. pe-render and pe-xr use `gpu::tend`, `GpuContext::finish` and `gpu::init_buffer`
+  instead. Any other error on a device already lost is dropped; on a good device it still panics, because it is a bug.
+- **The window** drops the surface, the renderer and the context, then makes all three again (`DesktopView`). While that
+  fails it tries again every second, on the card alone for 30 s, because a driver update takes a while. After that it takes
+  the software adapter too and tries every 5 s. More than three resets within a minute mean something resets the card each
+  time, so software goes first. The window's title says what is going on while nothing draws, and the status line says
+  when the picture is back. Keys and clicks from the frozen time are dropped.
+- **VR:** the session ends at once (`FrameSink::device_lost`), and pe-app starts VR again, for anyone and for up to three
+  minutes. An open menu closes. After more than three resets within a minute the window opens instead.
+- **Captures:** one in flight is answered with an error, and the headless thread opens the card again at the next order.
+- **Tested** by losing the device on purpose (`Device::destroy`, tests/card_reset.rs). A real reset hasn't been tried yet.
 
 ## 5. Views, cameras and coordinates
 

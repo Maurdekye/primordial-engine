@@ -1254,8 +1254,11 @@ fn main() {
         });
         // A joiner started for VR tries again while VR doesn't start or ends (`VR_RETRY_*`): its person may still have
         // the headset off from sending the reply code (@coordinator-opus).
-        let retries = if matches!(options.shared, Some(Shared::Join(_))) { VR_RETRIES } else { 0 };
+        let mut retries = if matches!(options.shared, Some(Shared::Join(_))) { VR_RETRIES } else { 0 };
         let mut tries = 0;
+        // The graphics card's resets of the last minute (render.md 4.1), and whether VR is starting again after one.
+        let mut resets: Vec<Instant> = Vec::new();
+        let mut after_reset = false;
         // `--vr`, or VR ran and ended: a headset that drops off WiVRn takes its registration with it, and comes back.
         let mut keep_trying = options.vr_asked;
         // The VR program the player chose goes first; if it doesn't open, the PC's own default is tried as if nothing
@@ -1307,6 +1310,9 @@ fn main() {
                 Ok(xr) => {
                     launch.set_headset(true);
                     keep_trying = true;
+                    if std::mem::take(&mut after_reset) {
+                        status.note("The graphics card reset. The picture is back.", Duration::from_secs(6));
+                    }
                     // TODO(pe-render): in VR mode the main thread pumps a window's events and input, the desktop
                     // window draws on the XR device while the session is idle or stopping (xr.md 3.1), and the XR
                     // thread draws the desktop mirror (app.md 1, render.md 10). Until pe-render has that window the
@@ -1331,7 +1337,17 @@ fn main() {
                         pe_app::menu::relaunch_if_asked();
                         return;
                     }
-                    "the VR session ended".to_string()
+                    if matches!(waited, XrWait::Ended(e) if e.card_reset) {
+                        resets.retain(|t| t.elapsed() < VR_RESETS_WITHIN);
+                        resets.push(Instant::now());
+                        // Anyone's VR comes back after a reset, as a joiner's does: the runtime and the driver may take a
+                        // while. If the card resets each time, the window is next.
+                        after_reset = resets.len() <= VR_RESETS_BEAR;
+                        (tries, retries) = if after_reset { (0, VR_RETRIES) } else { (0, 0) };
+                        "the graphics card reset".to_string()
+                    } else {
+                        "the VR session ended".to_string()
+                    }
                 }
                 Err(why) => {
                     if let Some(m) = using {
@@ -1453,6 +1469,9 @@ fn main() {
 /// doesn't start (no headset yet), or after its session ends (@coordinator-opus).
 const VR_RETRY_EVERY: Duration = Duration::from_secs(5);
 const VR_RETRIES: u32 = 36;
+/// VR starts again after a graphics card reset, unless there were more than [`VR_RESETS_BEAR`] within this long.
+const VR_RESETS_WITHIN: Duration = Duration::from_secs(60);
+const VR_RESETS_BEAR: usize = 3;
 /// How long the window says why it opened instead of VR.
 const NO_VR_NOTE: Duration = Duration::from_secs(15);
 
@@ -1534,6 +1553,9 @@ fn report_window(window: Result<DesktopReport, ContextError>) {
     match window {
         Ok(r) => {
             pe_app::out!("window: {} frames on {}, {} skipped", r.frames, r.adapter, r.skipped);
+            if r.resets > 0 {
+                pe_app::out!("window: the graphics card reset {} times", r.resets);
+            }
             if let Some(d) = &r.render {
                 pe_app::out!("display (desktop): {d:?}");
             }
