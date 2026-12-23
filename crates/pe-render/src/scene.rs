@@ -26,7 +26,7 @@ use crate::camera::{Camera, ViewVolume};
 use crate::display::{DisplayFrame, DrawnObject};
 use crate::gpu::GpuContext;
 use crate::instances::{Draw, Fitted, Instance, InstanceGpu, LIST_LAYOUT, Picked, Resting, ShadowBox};
-use crate::kept::KeptObject;
+use crate::kept::{Kept, KeptObject};
 use crate::light_grid::{MASK_WORDS, MASKS};
 use crate::light_limit::{LightMemory, Limits};
 use crate::lights::{FEW_LIGHTS, FrameLights, GpuLight, MAX_LIGHTS, ViewLights};
@@ -134,7 +134,7 @@ pub struct LightItem {
 pub struct Scene {
     /// The objects that stay from picture to picture (kept.rs), by id. An object is here or in the lists below, never in
     /// both. A reader that keeps the last picture's finds what changed by comparing the two ([`IdMap::diff`]).
-    pub kept: IdMap<KeptObject>,
+    pub kept: IdMap<Kept>,
     pub items: Vec<DrawItem>,
     pub lights: Vec<LightItem>,
     pub environment: Environment,
@@ -336,7 +336,7 @@ impl Scene {
     pub fn flat(&self) -> Scene {
         let mut s = Scene { kept: IdMap::new(), ..self.clone() };
         for (_, o) in &self.kept {
-            s.push(o.clone(), false);
+            s.push(o.clone().take(), false);
         }
         // As they are built from nothing: the first directional light in this order is the key.
         s.lights.sort_by_key(|l| l.id);
@@ -1336,7 +1336,7 @@ impl Renderer {
 
     /// Bring the kept world on the card up to `kept`, and its stand-ins up to the mesh files that have come. Returns how
     /// many objects the rolling check found wrong, and whether nothing is kept any more because of it.
-    fn follow(&mut self, kept: &IdMap<KeptObject>) -> (u32, bool) {
+    fn follow(&mut self, kept: &IdMap<Kept>) -> (u32, bool) {
         self.take_simplified();
         let mut resting = std::mem::take(&mut self.resting);
         resting.rest(self.started.elapsed(), self);

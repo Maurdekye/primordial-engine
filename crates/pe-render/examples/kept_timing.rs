@@ -101,7 +101,7 @@ fn main() {
                 r.set_simplify(mode == "far");
                 let mut s = Scene::default();
                 if mode != "listed" {
-                    s.kept = objects.iter().map(|o| (o.item.as_ref().unwrap().id, o.clone())).collect();
+                    s.kept = objects.iter().map(|o| (o.item.as_ref().unwrap().id, o.clone().into())).collect();
                 } else {
                     s.items = objects.iter().filter_map(|o| o.item.clone()).collect();
                 }

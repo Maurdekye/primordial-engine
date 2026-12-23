@@ -84,4 +84,4 @@ pub use view::{
     Health, Hit, Holder, Light, LightKind, MoveFeed, MoveInput, ObjectClass, RigPose, RigTransform, Shape, Shows,
     Sound, SoundClips, SoundGenerator, StepRecord, UnlistedCorrections, ViewCounters, ViewFlags, ViewObject, VoidedWhy,
 };
-pub use view_objects::{Differs, ViewHas, ViewObjects};
+pub use view_objects::{Differs, Shared, ViewHas, ViewObjects};

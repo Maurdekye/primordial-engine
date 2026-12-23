@@ -5529,6 +5529,45 @@ fn a_change_the_kept_view_missed_is_found_by_looking_round() {
     }
 }
 
+/// An object that moves in every view keeps its last entry at a new place in each, so one kept wrong would stay so for as
+/// long as it moves: looking round finds it too. The move itself is no fault.
+#[test]
+fn a_moving_object_the_kept_view_has_wrong_is_found_by_looking_round() {
+    const BALL: u128 = 1_300;
+    let mut w = genesis();
+    for n in 0..60 {
+        w.create(oid(1_000 + n), None, keys().key(0), GENESIS).expect("an object");
+        w.insert(oid(1_000 + n), Transform::at(pos(n as f64, 5.0, 9.0))).expect("its place");
+        w.insert(oid(1_000 + n), cuboid([0.1; 3])).expect("its shape");
+    }
+    w.create(oid(BALL), None, keys().key(0), GENESIS).expect("a ball");
+    w.insert(oid(BALL), Transform::at(pos(0.0, 300.0, 0.0))).expect("its place");
+    w.insert(oid(BALL), dynamic()).expect("its body");
+    w.insert(oid(BALL), sphere(0.25)).expect("its shape");
+    let mut config = config();
+    config.check_kept_view = false;
+    let mut r = ReplicaImpl::new(PeWorld::new(w, DomainId(0)), config).expect("a replica");
+    let mut none = Source::default();
+    let mut on = |r: &mut ReplicaImpl<PeWorld>| {
+        let before = r.view().object(oid(BALL)).expect("the ball").pos;
+        r.advance(Frame(r.view().frame.0 + 1), &mut none);
+        let v = r.view();
+        let ball = v.object(oid(BALL)).expect("the ball");
+        assert_ne!(ball.pos, before, "it falls");
+        (ball.radius, v.counters.missed)
+    };
+    let round = r.view().objects.len() / 4 + 1;
+    let radius = r.view().object(oid(BALL)).expect("the ball").radius;
+    for _ in 0..2 * round {
+        assert_eq!(on(&mut r), (radius, 0));
+    }
+    r.spoil_view(oid(BALL), false);
+    let seen: Vec<(f32, u32)> = (0..round).map(|_| on(&mut r)).collect();
+    let found = seen.iter().position(|s| s.1 == 1).expect("found within a round");
+    assert!(seen[..found].iter().all(|s| *s == (radius + 1.0, 0)), "wrong until then: {seen:?}");
+    assert!(seen[found..].iter().all(|s| *s == (radius, 1)), "right from then on, and counted once: {seen:?}");
+}
+
 const GROUP: u128 = 70;
 const PART: u128 = 71;
 const SONG: u128 = 72;

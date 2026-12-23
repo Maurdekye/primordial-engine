@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use glam::DQuat;
 use pe_render::camera::{Camera, DepthRange, Fov};
 use pe_render::gpu::AdapterChoice;
-use pe_render::kept::KeptObject;
+use pe_render::kept::{Kept, KeptObject};
 use pe_render::mesh::MeshSource;
 use pe_render::pose::WorldPose;
 use pe_render::scene::{DEFAULT_APPEARANCE, DrawItem, EyeView, FrameStats, RenderSettings, Renderer, Scene};
@@ -96,7 +96,7 @@ fn world(places: &[[f64; 2]], tall: f32, scale: f64) -> Scene {
             outline: None,
             ghost: None,
         };
-        (it.id, KeptObject { item: Some(it), ..Default::default() })
+        (it.id, Kept::from(KeptObject { item: Some(it), ..Default::default() }))
     };
     let half = [200.0 * k, 0.5 * k, 200.0 * k];
     let mut all = vec![item(1, [0.0, -0.5, 0.0], Shape::Box { half_extents: half }, 283.0 * k, 1.0, [0.5; 3])];
@@ -255,7 +255,7 @@ fn towers(far: f64, leaning: usize) -> Scene {
             outline: None,
             ghost: None,
         };
-        (it.id, KeptObject { item: Some(it), ..Default::default() })
+        (it.id, Kept::from(KeptObject { item: Some(it), ..Default::default() }))
     };
     let mut all = vec![item(1, [0.0, -0.5, 0.0], [600.0, 0.5, 600.0], [0.3, 0.45, 0.3])];
     for t in 0..7usize {

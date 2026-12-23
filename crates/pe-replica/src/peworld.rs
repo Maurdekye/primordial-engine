@@ -76,7 +76,8 @@ use crate::blobs::{BlobShapes, Built, Read};
 use crate::logic::{ScriptRow, ScriptRunner, StageWorld};
 use crate::world::{
     BodyKind, BodyRow, BodyStateRow, Change, ClaimRow, Effects, HAND_RADIUS, HandRow, LogicFx, Phase, PhysicalMark,
-    PhysicsSettings, PlayerRow, PushFx, ShapePart, ShapeReason, ShapeRow, ThrowFx, Unbuildable, ViewMark, WorldModel,
+    PhysicsSettings, Place, PlayerRow, PushFx, ShapePart, ShapeReason, ShapeRow, ThrowFx, Unbuildable, ViewChanged,
+    ViewMark, WorldModel,
 };
 
 const IDENTITY_ROTATION: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
@@ -156,6 +157,8 @@ struct Prediction {
 
 /// The columns [`PeWorld`]'s view never reads: a `BodyState` is the physics', written anew at every cut.
 const NOT_DRAWN: [ComponentId; 1] = [BodyState::ID];
+/// And the one that says only where an object is.
+const NOT_THE_PLACE: [ComponentId; 2] = [BodyState::ID, Transform::ID];
 
 /// [`PeWorld`]'s [`ViewMark`]. It finds what changed by comparing the rows, so no write has to say that it wrote: a step,
 /// an edit, a script, a rollback, a swapped-in copy and an import are all found alike.
@@ -1125,21 +1128,26 @@ impl WorldModel for PeWorld {
         Some(Box::new(Marked { rows: s.keep_rows(&NOT_DRAWN), held, unread }))
     }
 
-    fn view_changed(&self, mark: &ViewMark) -> Option<Vec<ObjectId>> {
+    fn view_changed(&self, mark: &ViewMark) -> Option<ViewChanged> {
         let mark = mark.downcast_ref::<Marked>()?;
         let s = self.world.store();
-        // A world pose, whose body an object is part of and whether it is stored in a folder come from what is above it.
-        let mut out = s.changed_since(&mark.rows, &NOT_DRAWN);
-        let mut below: Vec<ObjectId> = out.clone();
-        let mut walked = BTreeSet::new();
-        while let Some(id) = below.pop() {
-            let before = below.len();
-            below.extend(s.children(id));
-            if below.len() > before && !walked.insert(id) {
-                below.truncate(before);
+        let with_below = |mut out: Vec<ObjectId>| {
+            let mut below: Vec<ObjectId> = out.clone();
+            let mut walked = BTreeSet::new();
+            while let Some(id) = below.pop() {
+                let before = below.len();
+                below.extend(s.children(id));
+                if below.len() > before && !walked.insert(id) {
+                    below.truncate(before);
+                }
+                out.extend_from_slice(&below[before..]);
             }
-            out.extend_from_slice(&below[before..]);
-        }
+            out
+        };
+        // Whose body an object is part of and whether it is stored in a folder come from what is above it, and so does
+        // its place: that alone, if only `Transform`s differ there.
+        let mut out = with_below(s.changed_since(&mark.rows, &NOT_THE_PLACE));
+        let mut moved = with_below(s.changed_since(&mark.rows, &NOT_DRAWN));
         // What the view shows of an object that is in no row of it, nor of anything above it.
         out.extend(s.iter::<Hand>().map(|(id, _)| id));
         for (body, _) in s.iter::<Player>() {
@@ -1151,9 +1159,16 @@ impl WorldModel for PeWorld {
         out.extend_from_slice(&mark.unread);
         out.extend(self.world.claims().map(|(object, _)| object));
         out.extend_from_slice(&mark.held);
-        out.sort_unstable();
-        out.dedup();
-        Some(out)
+        for ids in [&mut out, &mut moved] {
+            ids.sort_unstable();
+            ids.dedup();
+        }
+        moved.retain(|id| out.binary_search(id).is_err());
+        Some(ViewChanged { any: out, moved })
+    }
+
+    fn place_in_view(&self, id: ObjectId) -> Option<Place> {
+        self.world.store().world_transform(id).map(|t| (t.pos, t.rot, t.scale))
     }
 
     fn view_some(&self, ids: &[ObjectId]) -> Vec<ViewObject> {

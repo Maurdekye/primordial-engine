@@ -406,6 +406,19 @@ pub type ViewMark = Box<dyn Any + Send + Sync>;
 /// What a world model keeps of a state for [`WorldModel::physical_changed`].
 pub type PhysicalMark = Arc<dyn Any + Send + Sync>;
 
+/// What may be otherwise in a view than at a mark ([`WorldModel::view_changed`]): each list in id order, no id twice or
+/// in both.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ViewChanged {
+    /// The objects of which anything may differ.
+    pub any: Vec<ObjectId>,
+    /// Those of which only the place may ([`WorldModel::place_in_view`]): the most, while things fall.
+    pub moved: Vec<ObjectId>,
+}
+
+/// Where an object is, how it is turned, and its scale, as [`WorldModel::view_objects`] has them.
+pub type Place = (Pos, [f32; 4], [f32; 3]);
+
 /// pe-world, as the replica drives it (replica.md 3 and 8.1). Every call is deterministic in the state and its
 /// arguments.
 ///
@@ -662,9 +675,14 @@ pub trait WorldModel: Send {
         None
     }
     /// Every object whose entry in [`Self::view_objects`] may differ from the one at `mark`, or is only in one of the
-    /// two, in id order and once each. Always among them, changed or not: every hand, every player's body and its
-    /// parts, and everything held, now and at `mark`. `None`, the default: any may differ.
-    fn view_changed(&self, _mark: &ViewMark) -> Option<Vec<ObjectId>> {
+    /// two. Always in [`ViewChanged::any`], changed or not: every hand, every player's body and its parts, and everything
+    /// held, now and at `mark`. `None`, the default: any may differ.
+    fn view_changed(&self, _mark: &ViewMark) -> Option<ViewChanged> {
+        None
+    }
+    /// The place of an object that [`Self::view_objects`] has, without building the rest of its entry. `None`, the
+    /// default: build it.
+    fn place_in_view(&self, _id: ObjectId) -> Option<Place> {
         None
     }
     /// The entries [`Self::view_objects`] has for `ids`, which are in id order and once each. The default builds them

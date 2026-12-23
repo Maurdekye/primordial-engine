@@ -30,7 +30,7 @@ use std::sync::{Arc, OnceLock};
 
 use pe_replica::world::{
     BaseRowsRec, BodyKind, BodyRow, BodyStateRow, ClaimRow, CutRowsRec, Effects, EntryReads, HandRow, LogicFx,
-    PhysicalMark, PhysicsSettings, PlayerRow, TableRowRec, Unbuildable, ViewMark,
+    PhysicalMark, PhysicsSettings, Place, PlayerRow, TableRowRec, Unbuildable, ViewChanged, ViewMark,
 };
 use pe_replica::{PeWorld, Phase, ScriptRunner, WorldModel};
 use pe_seams::{
@@ -423,8 +423,11 @@ impl WorldModel for FaultWorld {
     fn view_mark(&self, again: Option<&[ObjectId]>) -> Option<ViewMark> {
         self.inner.view_mark(again)
     }
-    fn view_changed(&self, mark: &ViewMark) -> Option<Vec<ObjectId>> {
+    fn view_changed(&self, mark: &ViewMark) -> Option<ViewChanged> {
         self.inner.view_changed(mark)
+    }
+    fn place_in_view(&self, id: ObjectId) -> Option<Place> {
+        self.inner.place_in_view(id)
     }
     fn view_placed(&self, n: usize) -> Option<ObjectId> {
         self.inner.view_placed(n)
