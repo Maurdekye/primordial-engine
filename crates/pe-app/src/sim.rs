@@ -2765,6 +2765,11 @@ impl Sim {
         let mut aborted = false;
         if let Some(j) = &mut run.joiner {
             j.set_merging(self.holds.reporters());
+            if self.history_check.as_ref().is_some_and(|c| c.take.is_some() && c.take_for == TakeFor::Desync)
+                && let Some(bound) = self.take_bound(None)
+            {
+                j.ask_up_to(bound);
+            }
             let verifier = self.image_verifier.clone();
             for ev in &events {
                 // (The slow member's jump; never backwards, @engine-architect's Low, @design-reviewer's Medium) The
@@ -3366,8 +3371,10 @@ impl Sim {
             }
         }
         self.take_merged(p, now);
-        // One fetch at a time: another waits while one's job hasn't swapped (the lowest entry kept for it).
+        // One fetch at a time: another waits while one's job hasn't swapped (the lowest entry kept for it), or while a take
+        // waits its turn ([`Self::start_take`]).
         if self.image_join.is_none()
+            && self.take_waiting.is_none()
             && self.history_check.as_ref().is_none_or(|c| c.swaps.is_none())
             && let Some((at, author)) = self.below.take()
         {
@@ -3449,7 +3456,9 @@ impl Sim {
     /// (M3 A8, 1c-4) What to do for the chains held back, while no fetch or take runs: go on waiting, take a merged world, or
     /// fetch the history as for any late action.
     fn take_merged(&mut self, p: Frame, now: HostTime) {
-        let idle = self.image_join.is_none() && self.history_check.as_ref().is_none_or(|c| c.swaps.is_none());
+        let idle = self.image_join.is_none()
+            && self.take_waiting.is_none()
+            && self.history_check.as_ref().is_none_or(|c| c.swaps.is_none());
         if idle && !self.importing() && !self.holds.is_empty() {
             let me = self.local_member();
             let present: Vec<MemberKey> = self.agree.present().into_iter().filter(|k| Some(*k) != me).collect();
@@ -3546,10 +3555,33 @@ impl Sim {
         let (down, quiet, closed) = (&self.down, &self.quiet, &self.closed);
         let gone = |k: &MemberKey| down.contains(k) || quiet.contains(k) || closed.contains(k);
         let holders: Vec<MemberKey> = from.iter().copied().filter(|k| Some(*k) != me && !gone(k)).collect();
-        if holders.is_empty()
-            || self.image_join.is_some()
-            || self.history_check.as_ref().is_some_and(|c| c.swaps.is_some())
+        // (Seen in an hours-long session) This machine's own other fetches ran for a minute after it had given up its history,
+        // each take meanwhile failed at once, and each failure doubled the wait for the next. A take that is the only way back
+        // goes before a history fetch, unless its image is in already, and waits for any other take: that one brings a
+        // world as well. What the history was for waits meanwhile; it goes with a world taken ([`Self::rebase_taken`]).
+        let only_way = take_for == TakeFor::Desync && self.diverge.as_ref().is_some_and(|d| d.d.knows_a_lack());
+        let fetching =
+            self.history_check.as_ref().is_some_and(|c| c.take.is_none() && c.base.is_none() && c.pending.is_none())
+                && self.image_join.as_ref().and_then(|r| r.joiner.as_ref()).is_some_and(|j| j.taken().is_none());
+        if only_way
+            && fetching
+            && !holders.is_empty()
+            && let Some(c) = self.history_check.take()
         {
+            crate::out!("history: a newer world is asked for instead");
+            self.image_join = None;
+            self.history_rerun = None;
+            if let Some(d) = &mut self.diverge {
+                d.d.cancel_image_fetch();
+            }
+            self.fetch_below(c.at, c.author);
+        }
+        let busy = self.image_join.is_some() || self.history_check.as_ref().is_some_and(|c| c.swaps.is_some());
+        if busy && only_way && !holders.is_empty() {
+            self.take_waiting = Some((from, at_least));
+            return;
+        }
+        if holders.is_empty() || busy {
             self.take_ended(take_for, false, now);
             return;
         }
@@ -3577,9 +3609,7 @@ impl Sim {
             return;
         };
         // Whoever knows that its world lacks something has no other way back, so it doesn't pass a busy member over.
-        let knows = self.diverge.as_ref().is_some_and(|d| d.d.knows_a_lack());
-        let patient = take_for == TakeFor::Desync && knows;
-        let (j, acts) = crate::image::Joiner::take(line, rate, holders, lowest, grid, bound, patient, p);
+        let (j, acts) = crate::image::Joiner::take(line, rate, holders, lowest, grid, bound, only_way, p);
         let donor = j.asked().unwrap_or(from[0]);
         self.image_join =
             Some(ImageJoin { inviter: None, admit: None, started: now, step_at: now, joiner: Some(j), jump: None });
@@ -3641,9 +3671,14 @@ impl Sim {
         grid_bound(Frame(bound), self.cut_every, at_least)
     }
 
-    /// The frame a world taken is asked at or below ([`take_bound`]).
+    /// The frame a world taken is asked at or below ([`take_bound`]). For a machine that knows its world lacks something
+    /// ([`pe_diverge::Diverge::knows_a_lack`]), which has no other way back, a second less, as for a merged one: a world without
+    /// this machine's own last actions, not at the member asked yet, is turned down ([`crate::image::lacks_held`];
+    /// @design-reviewer).
     fn take_bound(&self, at_least: Option<Frame>) -> Option<Frame> {
-        take_bound(self.replica.frame(), at_least)
+        let knows = self.diverge.as_ref().is_some_and(|d| d.d.knows_a_lack());
+        let back = if knows { u64::from(self.clock.rate_hz()) } else { 0 };
+        take_bound(Frame(self.replica.frame().0.saturating_sub(back)), at_least)
     }
 
     /// (M2 S1, @engine-architect's Medium) The frame a catch-up's image is asked at or below: the live frame, capped

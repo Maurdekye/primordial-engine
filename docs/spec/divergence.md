@@ -548,6 +548,12 @@ the replay evidence, section 6), then decides, in this order:
    Its take is a patient one: a member that doesn't answer within 5 s is asked again, and its late offer still counts, until
    30 s have passed (`Joiner::take`, pe-app), as for a history fetch. The others may be busy with the same late actions, and
    this machine has no other way back. Every other take passes such a member over.
+   A `NotYet`, however late, starts that member's `T_join` again, for 3 minutes (`TAKE_PATIENCE`): it is at work on a re-run.
+   Each ask names the newest frame, a second back: a member that has just re-run a stretch can give no state in it for a
+   while, but a newer one, and this machine's own last second may not be there yet. An offer that lacks an action held here is
+   turned down as ever, and asked for again up to 4 times (`SHORT_TRIES`). The take goes before this machine's other
+   fetches: a history fetch without an image yet ends, and is taken up again if the take fails; any other take is waited for,
+   with no failed take counted, and nothing new is asked for meanwhile.
 3. **Otherwise, the others' grouping** (from the pair states I hold) [C, after @fable-reviewer]: the
    other present members are grouped by being in step with each other at or above the latest `since` of my desynced
    pairs.
