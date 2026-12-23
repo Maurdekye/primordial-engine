@@ -109,6 +109,8 @@ impl Names {
                 if d.name() == TAG_NAME {
                     n.tags.insert(*a, id);
                     false
+                } else if d.name() == pe_world::script::MARKS_NAME {
+                    false
                 } else {
                     n.script_of.insert(id, *a);
                     true

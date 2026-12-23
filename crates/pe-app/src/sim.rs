@@ -456,10 +456,16 @@ pub struct SimStats {
     /// Resting bodies compared during play with what the saved states hold of them, and those that differed (a fault).
     pub resting_checked: u64,
     pub resting_wrong: u64,
+    /// What the world keeps beside its rows to find them by, compared with the rows during play, and what no longer agreed
+    /// (a fault).
+    pub kept_checked: u64,
+    pub kept_wrong: u64,
     /// The checks during play of rollbacks that re-stepped only what a change can reach, and the first one that found a
     /// difference: the frames, both states' hashes, and the objects that differ.
     pub mask_check: pe_seams::MaskCheck,
     pub mask_check_failed: Option<pe_seams::MaskCheckFailed>,
+    /// The rolling check of where the pure links look: any `missed` is a fault of the engine.
+    pub look_check: pe_seams::LookCheck,
     /// (M2 F1) Frame signatures this member passed to agreement, and what kept its own signature frames from being
     /// signed (S2 v1.22's `sig_counts`): frames passed without a record, records dropped for a root that can't be had,
     /// set roots refused. The three counts are 0 in an ordinary session; a nonzero one is a finding to report.
@@ -467,6 +473,11 @@ pub struct SimStats {
     pub sig_unrecorded: u64,
     pub sig_dropped: u64,
     pub sig_wrong_set: u64,
+    /// Roots taken off the step that were compared with the step's own, those compared with one from the kept state, and
+    /// how many of both differed (`pe_app::world::sig_switches`): 0, or every signed root is suspect.
+    pub sig_checked: u64,
+    pub sig_checked_kept: u64,
+    pub sig_check_failed: u64,
     /// This member's own feet moved by a re-step after they were shown (`pe_seams::OwnFeet`): how often by more than
     /// 1 mm, how often by more than 5 cm, and the farthest and the sum, mm. Each is a snap the player sees.
     pub feet_corrections: u64,
@@ -1667,6 +1678,9 @@ fn status_kind(text: &str) -> String {
 
 /// How often a simulation reads the players' names and checks its own, in frames ([`Sim::names`]).
 const NAMES_EVERY: u64 = 30;
+
+/// A console line each this many compared signed roots ([`Sim::note_sig_check`]): about one a minute.
+const SIG_CHECK_EVERY: u64 = 30;
 
 /// The hand pose rate F3 S1 thinned to while agreement reported this member backlogged. Since v0.1.3 P2-2 nothing is
 /// thinned for a backlog (every frame's poses are signed); tests still use it as a lower bound on hand inputs.
@@ -4902,6 +4916,7 @@ impl Sim {
         let sigs = self.replica.sig_counts();
         (self.stats.sig_unrecorded, self.stats.sig_dropped, self.stats.sig_wrong_set) =
             (sigs.unrecorded, sigs.dropped, sigs.wrong_set);
+        self.note_sig_check(sigs);
         let feet = self.replica.own_feet();
         (self.stats.feet_corrections, self.stats.feet_corrections_large) = (feet.corrections, feet.large);
         (self.stats.feet_correction_max_mm, self.stats.feet_correction_total_mm) =
@@ -5055,6 +5070,27 @@ impl Sim {
     /// This machine's member, if there is a local player.
     pub fn local_member(&self) -> Option<MemberKey> {
         self.local.as_ref().map(|l| l.chain.me())
+    }
+
+    /// The signed roots' check: its counts, with a console line at the first difference and one each
+    /// [`SIG_CHECK_EVERY`] comparisons, so that a run's log shows how many it made.
+    fn note_sig_check(&mut self, sigs: pe_seams::SigCounts) {
+        let compared = |s: &SimStats| s.sig_checked + s.sig_checked_kept;
+        let (before, failed) = (compared(&self.stats), self.stats.sig_check_failed);
+        (self.stats.sig_checked, self.stats.sig_checked_kept, self.stats.sig_check_failed) =
+            (sigs.checked, sigs.checked_kept, sigs.check_failed);
+        if failed == 0
+            && let Some(at) = sigs.check_failed_at
+        {
+            self.notices.push(format!("signed roots: the first that differs from the step's own is at frame {}", at.0));
+        }
+        let now = compared(&self.stats);
+        if now / SIG_CHECK_EVERY > before / SIG_CHECK_EVERY {
+            self.notices.push(format!(
+                "signed roots: {} compared with the step's own and {} with the kept state's, {} differ",
+                sigs.checked, sigs.checked_kept, sigs.check_failed
+            ));
+        }
     }
 
     /// Agreement's voids this tick, by author ([`SimStats::voided_own`]), and a console line when there are any, so a
@@ -6252,7 +6288,10 @@ impl Sim {
         self.stats.rollbacks_above_preview = resims.routing.above_preview;
         self.stats.resting_checked = resims.routing.resting_checked;
         self.stats.resting_wrong = resims.routing.resting_wrong;
+        self.stats.kept_checked = resims.routing.kept_checked;
+        self.stats.kept_wrong = resims.routing.kept_wrong;
         self.stats.mask_check = resims.mask_check;
+        self.stats.look_check = resims.look_check;
         if self.stats.mask_check_failed.is_none() {
             self.stats.mask_check_failed = resims.mask_check_failed.first().cloned();
         }
@@ -10082,7 +10121,9 @@ pub(crate) mod tests {
                 // frame (M2 F1c), which a replay this short crosses at most once.
                 // (M2 F6) No vote or finalize roots a cut any more, so none is re-stepped from scratch (`root_scratch_us`).
                 assert!(c.roots_replayed <= c.replays, "member {i}: {c:?}");
-                assert!(c.root_live_us > 0 && c.scan_live_us >= c.scan_replayed_us, "member {i}: {c:?}");
+                // The first-time steps take none either: a signature frame's comes from the state kept there.
+                assert_eq!(c.root_live_us, 0, "member {i}: {c:?}");
+                assert!(c.scan_live_us >= c.scan_replayed_us, "member {i}: {c:?}");
                 assert!(c.replays_compared > 0 && c.replays_compared <= c.replays, "member {i}: {c:?}");
             }
             // Member 1's hand never closes, and an open hand has no body, its sweep included: member 0's replays find
@@ -12076,8 +12117,16 @@ pub(crate) mod tests {
             let world = pe_world::preset::ball_pit_with(5, pe_world::BlobStore::default(), pe_seams::Pos::ORIGIN, 8);
             // Jobs on threads of their own, as a build runs them (@engine-architect: every tick budget is judged on
             // that wiring; `cfg!(test)` would keep them on the simulation thread).
-            let inner =
-                crate::world::ball_pit_threaded(world, &members, me, RATE, clock.clone(), runner()).expect("a replica");
+            let inner = crate::world::ball_pit_reruns(
+                world,
+                &members,
+                me,
+                RATE,
+                clock.clone(),
+                runner(),
+                crate::world::threaded_in_sim_time,
+            )
+            .expect("a replica");
             let replica = damaged(inner, no_worlds.clone());
             let counts = replica.seen.clone().expect("counted");
             let log = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -12378,7 +12427,7 @@ pub(crate) mod tests {
                 .with_runner(runner());
                 let replica = Damaged {
                     bad_history_roots: u32::from(bad_first_history),
-                    ..damaged(crate::world::threaded(inner), Arc::default())
+                    ..damaged(crate::world::threaded_in_sim_time(inner), Arc::default())
                 };
                 let counts = replica.seen.clone().expect("counted");
                 b_seen = Some(counts.clone());
@@ -12712,8 +12761,16 @@ pub(crate) mod tests {
             )
             .with_spill(Box::new(spill_log()));
             let world = pe_world::preset::ball_pit_with(5, pe_world::BlobStore::default(), pe_seams::Pos::ORIGIN, 8);
-            let inner =
-                crate::world::ball_pit_threaded(world, &members, me, RATE, clock.clone(), runner()).expect("a replica");
+            let inner = crate::world::ball_pit_reruns(
+                world,
+                &members,
+                me,
+                RATE,
+                clock.clone(),
+                runner(),
+                crate::world::threaded_in_sim_time,
+            )
+            .expect("a replica");
             let hook = if me == a {
                 a_hook.take()
             } else if me == d {
@@ -12940,7 +12997,12 @@ pub(crate) mod tests {
     impl JoinSet {
         /// Founder `i`, its hands sweeping, on an 8-ball pit.
         fn founder(&self, i: usize, hook: Option<Box<dyn NetHook>>) -> Sim {
-            self.founder_with(i, hook, Arc::new(SweepHands::until(HostTime(i64::MAX))), crate::world::threaded)
+            self.founder_with(
+                i,
+                hook,
+                Arc::new(SweepHands::until(HostTime(i64::MAX))),
+                crate::world::threaded_in_sim_time,
+            )
         }
 
         /// [`counted`], its counts kept at the hub too ([`Hub::seen`]).
@@ -13026,7 +13088,7 @@ pub(crate) mod tests {
             .with_runner(runner());
             let mut sim = Sim::new(
                 Box::new(node),
-                Box::new(self.counted(me, crate::world::threaded(inner))),
+                Box::new(self.counted(me, crate::world::threaded_in_sim_time(inner))),
                 self.clock.clone(),
                 Arc::new(FrameSlot::new()),
                 Budget::new(RATE),
@@ -14322,8 +14384,16 @@ pub(crate) mod tests {
             )
             .with_spill(Box::new(spill_log()));
             let world = pe_world::preset::ball_pit_with(5, pe_world::BlobStore::default(), pe_seams::Pos::ORIGIN, 8);
-            let inner =
-                crate::world::ball_pit_threaded(world, &members, me, RATE, clock.clone(), runner()).expect("a replica");
+            let inner = crate::world::ball_pit_reruns(
+                world,
+                &members,
+                me,
+                RATE,
+                clock.clone(),
+                runner(),
+                crate::world::threaded_in_sim_time,
+            )
+            .expect("a replica");
             sims.push(
                 Sim::new(
                     Box::new(node),

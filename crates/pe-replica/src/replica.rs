@@ -99,7 +99,8 @@ use crate::rerun::{Job, RerunCounts, RerunDone};
 use crate::ring::{Policy, Ring};
 use crate::vector::{Stepped, Vector};
 use crate::world::{
-    BodyStateRow, HandRow, PhysicsSettings, PlayerRow, ShapePart, ShapeRow, Unbuildable, WorldModel, apply_order,
+    BodyStateRow, HandRow, PhysicsSettings, PlayerRow, ShapePart, ShapeRow, Unbuildable, ViewChanged, WorldModel,
+    apply_order,
 };
 
 /// The replica's settings. Only `cut_every` follows from world state (the world's cut interval); the rest are local.
@@ -670,12 +671,20 @@ struct SigState {
     /// (M3 A8, 1c-1) The state's vector, for [`ReplicaImpl::exact`]. `None` for an import's own frame: its heads are the
     /// signer's.
     vector: Option<Vector>,
+    /// The job that takes its root off the step ([`sig_thread`]), and the root the check expects of it.
+    job: Option<u64>,
+    expect: Option<sig_thread::Expected>,
 }
 
 impl SigState {
     fn new(heads: Vec<ChainHead>, root: Option<Hash>) -> SigState {
         let digest = digest_of(&heads);
-        SigState { heads, root, digest, holes: Vec::new(), vector: None }
+        SigState { heads, root, digest, holes: Vec::new(), vector: None, job: None, expect: None }
+    }
+
+    /// Its root is being taken off the step: it isn't due yet.
+    fn under_way(&self) -> bool {
+        self.root.is_none() && self.job.is_some()
     }
 }
 
@@ -922,6 +931,7 @@ fn catchup_sample(samples: &mut VecDeque<(Frame, u64)>, present: Frame, gap: u64
 }
 
 mod live_check;
+mod sig_thread;
 
 /// How a replica starts a re-run job from its state at a frame ([`ReplicaImpl::with_reruns`]).
 type StartJob<W> = fn(&ReplicaImpl<W>, Frame) -> Option<crate::rerun::Seed>;
@@ -1573,6 +1583,7 @@ impl<W: WorldModel> Drop for ReplicaImpl<W> {
     fn drop(&mut self) {
         drop(self.rerun.take());
         self.play.end(&self.reaper);
+        self.sig_roots.end(&self.reaper);
         self.reaper.join_all();
     }
 }
@@ -1758,6 +1769,8 @@ pub struct ReplicaImpl<W: WorldModel> {
     /// (M2 F1) The set digest this member last signed at each signature frame, and the root it signed there (M2 F6: a
     /// root that changed under the same digest, after a recheck's or a late module's replay, is signed again).
     sig_signed: BTreeMap<Frame, (Hash, Hash)>,
+    /// Signature frames' roots taken off the step ([`sig_thread`]).
+    sig_roots: sig_thread::SigRoots<W>,
     lacked: BTreeSet<(ChainId, u64, Frame)>,
     /// The roots pe-diverge is serving to a resync or a join (`Replica::set_served`, S2 v1.9): each one's snapshot
     /// stays held, whatever `release` would thin, until a later call leaves it out.
@@ -2335,6 +2348,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             stale_holes: Vec::new(),
             sig_heads: BTreeMap::new(),
             sig_signed: BTreeMap::new(),
+            sig_roots: sig_thread::SigRoots::new(),
             lacked: BTreeSet::new(),
             served: Vec::new(),
             epoch: 0,
@@ -5766,7 +5780,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// ([`Self::grid_root`]) when no preview reaches the frame, else [`Self::root_of_set`]'s re-step from an unflagged
     /// base: at most one of those per call, so the re-steps stay off the frame's critical path (@fable-reviewer's
     /// condition 3). A frame whose root can't be had is left for a later call: a later re-step through it records it
-    /// again. What is returned counts as signed.
+    /// again. With [`Self::with_sig_thread`] no root is taken here: a frame waits for its job's. What is returned counts
+    /// as signed.
     pub fn sig_points(
         &mut self,
         window_low: Frame,
@@ -5774,6 +5789,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         max: usize,
         source: &dyn EntrySource,
     ) -> Vec<SigPoint> {
+        self.sig_roots_poll();
         let n = self.sig_interval();
         let settled = |f: Frame| horizon.is_some_and(|h| f < h);
         // Signed, but the record's digest, or its root where it has one, is no longer what was signed.
@@ -5830,7 +5846,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             .collect();
         self.note_stale_holes(&waiting);
         let mut due: Vec<Frame> = (self.sig_heads.range(..window_low))
-            .filter(|(_, s)| !open(s))
+            .filter(|(_, s)| !open(s) && !s.under_way())
             .filter(|(f, _)| {
                 let tenth = f.0.is_multiple_of(10 * n);
                 match self.sig_signed.get(f) {
@@ -5886,6 +5902,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
                     self.sig_counts.dropped += 1;
                     continue;
                 }
+                // The floor hasn't passed it: it takes its root then ([`sig_thread`]).
+                None if self.sig_roots_on() => continue,
                 None => {
                     restepped = true;
                     let owed = (!self.preview_at_or_below(f)).then(|| self.grid_root(f)).flatten();
@@ -7191,17 +7209,21 @@ impl<W: WorldModel> ReplicaImpl<W> {
 
     /// (M2 F6, replica.md 14.2) Move the time floor up to grid frame `at`: what [`Self::move_floor`] does as the floor
     /// passes frames, with no state or root of the floor's own. A signature frame recorded without a root takes it
-    /// first, while its live root or owed keyframe is still there; the ring's keys below `at` go back to the policy,
+    /// first, while its live root or owed keyframe is still there, or hands that keyframe to the thread that takes it
+    /// ([`sig_thread`]); the ring's keys below `at` go back to the policy,
     /// and those its trim drops become derived states, the re-runs' bases ([`Self::derive`]).
     fn move_floor_to(&mut self, at: Frame) {
         debug_assert!(at > self.time_floor && at.0.is_multiple_of(self.config.cut_every.max(1)));
         // The one at `at` too: its keyframe is let go here with those below, so this is its last chance.
         let rootless: Vec<Frame> = (self.sig_heads.range(..=at))
-            .filter(|(f, s)| s.root.is_none() && !self.preview_at_or_below(**f))
+            .filter(|(f, s)| s.root.is_none() && s.job.is_none() && !self.preview_at_or_below(**f))
             .map(|(f, _)| *f)
             .collect();
+        self.sig_roots_poll();
         for f in rootless {
-            if let Some(r) = self.grid_root(f)
+            if self.sig_roots_on() {
+                self.sig_root_job(f);
+            } else if let Some(r) = self.grid_root(f)
                 && let Some(state) = self.sig_heads.get_mut(&f)
             {
                 state.root = Some(r);
@@ -7757,9 +7779,10 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let at = if live { &mut self.refused_at } else { &mut self.scratch_refused_at };
         *at = at.filter(|&r| r > f);
         let resimulated = f < self.reached;
-        // The replay costs (crate::costs), only with a probe: what the physics reads in this step, and its timers.
+        // The replay costs (crate::costs), only with a probe: its timers, and what the physics reads in this step unless
+        // the probe leaves that out.
         let probe = self.costs.is_some();
-        let reads = probe.then(PhysicsReads::new);
+        let reads = self.costs.as_deref().filter(|p| p.digests_reads()).map(|_| PhysicsReads::new());
         let step_t = probe.then(std::time::Instant::now);
         let t_entries = probe.then(std::time::Instant::now);
         if !pe_core::fpenv::check_and_reset() {
@@ -8249,27 +8272,29 @@ impl<W: WorldModel> ReplicaImpl<W> {
         // of the rows it is given, so a skipped one changes no later root, as long as no copy of a row outlives its
         // object (a tombstone holds none) and no edit's verdict reads one. Scripts may read those `BodyState` rows
         // between cuts, all but the digests, so a scripted world gets that much of them (`write_motion`, below).
-        // (M2 F1c) Not at a signature frame: its record needs its own state's root, and the live root and the owed
-        // keyframe can both be gone before the floor reaches it when finality trails (a slow member's link: the floor
+        // (M2 F1c) Not at a signature frame, where the step takes its root: its record needs its own state's, and the live
+        // root and the owed keyframe can both be gone before the floor reaches it when finality trails (a slow member's link: the floor
         // 2.5 s behind, the 16 live roots and the ring's thinned keyframes newer), so the frame would go unsigned. One
         // root each signature interval during a re-step.
-        let owed = live
-            && resimulated
-            && self.config.skip_replay_roots
-            && self.is_cut_frame(next)
-            && !next.0.is_multiple_of(self.sig_interval());
+        // A signature frame's is owed in a first step and a re-step alike where a thread takes it from the kept state
+        // ([`sig_thread`]), but not at a history job's base, whose comparison needs the rows a root writes.
+        let pinned = |at: Frame| at >= next && at.0 < next.0.saturating_add(self.config.cut_every);
+        let at_base = self.diff_pin.as_ref().is_some_and(|(at, _)| pinned(*at));
+        let sig = next.0.is_multiple_of(self.sig_interval());
+        let off_step = live && sig && self.is_cut_frame(next) && self.sig_roots_on() && !at_base;
+        let owed =
+            off_step || (live && resimulated && self.config.skip_replay_roots && self.is_cut_frame(next) && !sig);
         // (12-21 points 12 and 14) Nor at any other cut that isn't a signature frame, with `skip_unsigned_roots`: no one
         // asks for a root there since the vote's retirement (M2 F6). Its rows go unwritten as E3's do, and its keyframe
         // isn't owed: nothing will root it. A history job's base keeps its cut's root and rows, which the bundle-only
         // diff compares.
-        let pinned = |at: Frame| at >= next && at.0 < next.0.saturating_add(self.config.cut_every);
         let unsigned = live
             && !owed
             && self.config.skip_unsigned_roots
             && !self.config.masked_jobs
             && self.is_cut_frame(next)
-            && !next.0.is_multiple_of(self.sig_interval())
-            && !self.diff_pin.as_ref().is_some_and(|(at, _)| pinned(*at));
+            && !sig
+            && !at_base;
         if owed || unsigned {
             self.stale_rows = Some(next);
             self.shadow_owe(next);
@@ -8335,8 +8360,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
             let log = self.root_log.as_mut().expect("checked");
             log.record(next, cut_record(groups, leaves, rows));
         }
-        // (M2 F1) The state's heads at a signature frame, with the root just taken of that same state (never owed, as
-        // above), unless the state is a preview's (C4, a late pose's), which no cut's root may come from.
+        // (M2 F1) The state's heads at a signature frame, with the root just taken of that same state (or none yet,
+        // where a thread takes it, `off_step`), unless the state is a preview's (C4, a late pose's), which no cut's root may come from.
         if live && next.0.is_multiple_of(self.sig_interval()) {
             let root = root.filter(|_| !self.preview_at_or_below(next));
             self.record_sig_heads(next, root);
@@ -8367,7 +8392,11 @@ impl<W: WorldModel> ReplicaImpl<W> {
             }
             if owed || unread {
                 let bytes = self.ring.get(next).map_or(0, |k| k.image.bytes());
-                self.ring.owe(next, bytes, OWED_KEPT, OWED_BYTES);
+                let sig = self.sig_interval();
+                self.ring.owe(next, bytes, OWED_KEPT, OWED_BYTES, |f| f.0.is_multiple_of(sig));
+            }
+            if off_step && !self.preview_at_or_below(next) {
+                self.sig_expect(next);
             }
             if let Some(root) = root {
                 self.live.insert(next, root);
@@ -8375,6 +8404,10 @@ impl<W: WorldModel> ReplicaImpl<W> {
             self.note_own_feet(next);
             if next > self.reached {
                 self.check_a_resting_body();
+                let (compared, wrong) = self.world.check_kept();
+                self.reruns.kept_checked += compared;
+                self.reruns.kept_wrong += wrong;
+                self.faults += wrong;
             }
             self.reached = self.reached.max(next);
         }
@@ -8437,6 +8470,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             }
             return;
         }
+        self.world.report_touches(self.reach.is_some());
         let mut out = self.world.logic_stage(f, stage, runner);
         if self.reach.is_some() {
             self.stage_scripts.append(&mut out.scripts);
@@ -8472,6 +8506,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
             self.reconciled(f, live, done);
         }
         self.counters.fp_resets += out.fp_resets;
+        self.script_counts.looks.add(&out.looks);
+        self.faults += out.looks.missed + out.looks.near_missed;
         if live {
             self.script_counts.host_faults += u64::from(out.host_faults);
             self.script_counts.missing += out.missing.len() as u64;
@@ -10210,27 +10246,28 @@ impl<W: WorldModel> ReplicaImpl<W> {
 
     /// The objects the world model's part of the view may have otherwise than the last publication. `None`: build them
     /// all, since nothing is kept or so much moves that looking for the rest gains nothing.
-    fn changed_since_view(&self) -> Option<Vec<ObjectId>> {
+    fn changed_since_view(&self) -> Option<ViewChanged> {
         let mark = self.kept_view.mark.as_ref()?;
         // A small world's are always looked for: it costs nothing, and every test that steps one checks it.
         let most = (self.view.objects.len() / 2).max(64);
         if self.awake_count() as usize > most {
             return None;
         }
-        self.world.view_changed(mark).filter(|ids| ids.len() <= most)
+        self.world.view_changed(mark).filter(|c| c.any.len() + c.moved.len() <= most)
     }
 
     /// The objects this publication builds again, in id order: those that changed, and those whose velocity or flags the
-    /// last one gave or this one may.
-    fn built_again(&self) -> Option<Vec<ObjectId>> {
-        let mut again = self.changed_since_view()?;
+    /// last one gave or this one may. And what changed.
+    fn built_again(&self) -> Option<(Vec<ObjectId>, ViewChanged)> {
+        let changed = self.changed_since_view()?;
+        let mut again = [&changed.any[..], &changed.moved].concat();
         // A sleeping body has no velocity.
         again.extend(self.physics.awake_objects());
         again.extend_from_slice(&self.kept_view.restless);
         again.extend(&self.corrected);
         again.sort_unstable();
         again.dedup();
-        Some(again)
+        Some((again, changed))
     }
 
     /// Spoils the last view for a test: `id` is gone from it, or higher up than it is, and nothing says so.
@@ -10265,10 +10302,12 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let mut again = self.built_again();
         let whole = again.is_none();
         // A few more are looked at in turn, in every build of the game.
-        let mut looked = Vec::new();
-        if let Some(again) = &mut again {
+        let (mut looked, mut moving) = (Vec::new(), Vec::new());
+        if let Some((again, changed)) = &mut again {
             looked = self.kept_view.round(&self.view.objects, |n| self.world.view_placed(n));
-            looked.retain(|id| again.binary_search(id).is_err());
+            looked.retain(|id| changed.any.binary_search(id).is_err());
+            // One that moves in every view would otherwise never be built from its rows.
+            moving = looked.iter().copied().filter(|id| again.binary_search(id).is_ok()).collect();
             again.extend_from_slice(&looked);
             again.sort_unstable();
             again.dedup();
@@ -10276,15 +10315,19 @@ impl<W: WorldModel> ReplicaImpl<W> {
             looked.dedup();
         }
         // Before anything is built: a file's name that comes in between is then built again by the next publication.
-        let mut mark = if self.config.keep_view { self.world.view_mark(again.as_deref()) } else { None };
+        let mut mark = if self.config.keep_view {
+            self.world.view_mark(again.as_ref().map(|(again, _)| &again[..]))
+        } else {
+            None
+        };
         let anew = (self.config.check_kept_view && !whole).then(|| self.whole_list(&rows).0);
         let (objects, dressed) = match again {
             None => {
                 let (list, dressed) = self.whole_list(&rows);
                 (list.into(), dressed)
             }
-            Some(again) => {
-                let mut fresh = self.world.view_some(&again);
+            Some((again, changed)) => {
+                let mut fresh = crate::kept_view::build(&self.world, &self.view.objects, &again, &changed, &looked);
                 let dressed = self.dress(&rows, &mut fresh);
                 (crate::kept_view::put(&self.view.objects, &again, fresh), dressed)
             }
@@ -10294,6 +10337,15 @@ impl<W: WorldModel> ReplicaImpl<W> {
         for id in looked {
             // By their print, as below: a NaN isn't equal to itself.
             let (now, was) = (objects.get(id), self.view.objects.get(id));
+            let followed;
+            let was = match (now, was) {
+                (Some(now), Some(was)) if moving.contains(&id) => {
+                    followed = crate::kept_view::follow(was, now);
+                    Some(&followed)
+                }
+                _ if moving.contains(&id) => continue,
+                _ => was,
+            };
             if now != was && format!("{now:?}") != format!("{was:?}") {
                 self.counters.missed += 1;
             }
@@ -10498,7 +10550,14 @@ impl<W: WorldModel> ReplicaImpl<W> {
         };
         let changed = self.changed_since_view();
         let found = match &changed {
-            Some(ids) => moved(self.world.view_some(ids)),
+            Some(changed) => {
+                let mut found = moved(self.world.view_some(&changed.any));
+                found.extend(changed.moved.iter().copied().filter(|id| {
+                    let shown = self.view.object(*id).zip(self.world.place_in_view(*id));
+                    shown.is_some_and(|(s, (pos, rotation, _))| (s.pos, s.rotation) != (pos, rotation))
+                }));
+                found
+            }
             None => moved(self.world.view_objects()),
         };
         if self.config.check_kept_view && changed.is_some() {
@@ -10583,10 +10642,13 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
             above_preview: c.above_preview,
             resting_checked: c.resting_checked,
             resting_wrong: c.resting_wrong,
+            kept_checked: c.kept_checked,
+            kept_wrong: c.kept_wrong,
             swap_cost_ns: self.resims.swap_cost().map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)),
         };
         report.mask_check = self.play.counts();
         report.mask_check_failed = self.play.take_failures();
+        report.look_check = self.script_counts.looks;
         report
     }
 
@@ -12700,6 +12762,194 @@ mod f6e_tests {
         (live.set_cursor, live.set_marks) = (None, BTreeMap::new());
         assert!(live.set_ready(tail), "no cursor can restart at the tail: ready (fail fast)");
         assert_ne!(live.hold_at_async(Frame(88), None, &s), HoldAt::Pending, "the ask answers at once");
+    }
+
+    /// [`replica`] as a session runs it, its floor 40 frames back, with each signature frame's root taken off the step: on
+    /// a thread, or, `inline`, where its job starts.
+    fn off_step(inline: bool) -> ReplicaImpl<MockWorld> {
+        let r = session_like().with_sig_check(true);
+        if inline { r.with_sig_thread_inline() } else { r.with_sig_thread(None) }
+    }
+
+    /// [`off_step`]'s twin, which takes each in the step.
+    fn session_like() -> ReplicaImpl<MockWorld> {
+        let mut r = replica();
+        r.config.on_loop_cap = 40;
+        r.config.skip_unsigned_roots = true;
+        r
+    }
+
+    /// Steps `r` a frame at a time to `to`, signing what is due; with `finish`, each job ends in the frame it starts in.
+    fn sign_to(
+        r: &mut ReplicaImpl<MockWorld>,
+        s: &mut Source,
+        to: u64,
+        finish: bool,
+    ) -> BTreeMap<u64, pe_seams::SigPoint> {
+        let mut signed = BTreeMap::new();
+        for p in r.frame.0 + 1..=to {
+            r.advance(Frame(p), s);
+            if finish {
+                r.finish_sig_roots();
+            }
+            signed.extend(Replica::sig_points_due(r, None, 10, s).into_iter().map(|q| (q.frame.0, q)));
+        }
+        signed
+    }
+
+    /// A signature root's thread that panics costs its own frame alone (@design-reviewer): the record goes, counted, with
+    /// a fault, and the next frame gets a new thread and is signed with the root the step takes. Red where a record
+    /// waits for a thread that ended: no later frame is signed either.
+    #[test]
+    fn a_signature_root_s_thread_that_panics_costs_its_own_frame_alone() {
+        let (mut s, mut r, mut twin) = (long_source(1_000), off_step(false), session_like());
+        let n = r.sig_interval();
+        let mut want = sign_to(&mut twin, &mut s, 4 * n, false);
+        r.sig_roots.fault = Some(sig_thread::Fault::Panic);
+        let first = sign_to(&mut r, &mut s, n + 60, true);
+        assert!(first.is_empty(), "{first:?}");
+        assert_eq!((r.sig_counts().dropped, r.faults()), (1, 1), "its frame, and a fault");
+        r.sig_roots.fault = None;
+        let rest = sign_to(&mut r, &mut s, 4 * n, true);
+        assert!(want.remove(&n).is_some() && rest.len() == 2, "{rest:?}");
+        assert_eq!(rest, want, "the frames after it");
+        assert_eq!((r.sig_counts().dropped, r.faults()), (1, 1));
+    }
+
+    /// A machine whose signature roots take longer than the time between signature frames holds two kept states at most,
+    /// the running job's and one that waits, and never takes a root in the step for them. Of the frames it falls behind
+    /// on it keeps the tenth, so two such machines still sign frames in common. Once it can, it signs on. Red with every
+    /// frame queued, and with the newest always the one that waits.
+    #[test]
+    fn a_machine_too_slow_for_its_signature_roots_leaves_frames_out_and_keeps_the_tenth() {
+        let (mut s, mut r) = (long_source(4_000), off_step(false));
+        let n = r.sig_interval();
+        let go = Arc::new(AtomicBool::new(false));
+        r.sig_roots.fault = Some(sig_thread::Fault::Wait(go.clone()));
+        for p in 1..=25 * n + 60 {
+            r.advance(Frame(p), &mut s);
+            assert!(Replica::sig_points_due(&mut r, None, 10, &s).is_empty(), "nothing is signed at {p}");
+            assert!(r.sig_heads.values().filter(|x| x.under_way()).count() <= 2, "two jobs at most, at {p}");
+        }
+        assert_eq!((r.sig_counts().dropped, r.faults()), (23, 0), "the frames left out are counted, not faults");
+        assert!(!r.live.keys().any(|f| f.0.is_multiple_of(n) && f.0 > 0), "none was rooted in the step");
+        go.store(true, Ordering::Release);
+        r.finish_sig_roots();
+        let mut signed: BTreeMap<_, _> =
+            Replica::sig_points_due(&mut r, None, 10, &s).into_iter().map(|q| (q.frame.0, q)).collect();
+        signed.extend(sign_to(&mut r, &mut s, 27 * n, true));
+        assert_eq!(signed.keys().copied().collect::<Vec<_>>(), [n, 10 * n, 26 * n]);
+        let want = sign_to(&mut session_like(), &mut s, 27 * n, false);
+        assert!(signed.iter().all(|(f, q)| want.get(f) == Some(q)), "with the roots the step takes");
+    }
+
+    /// A job that waits for a record a swap has since made anew gives up its place: the next signature frame waits, and is
+    /// signed, though the old one was a tenth. Red where it still counts: the next frame is left out for a root nothing
+    /// uses.
+    #[test]
+    fn a_waiting_signature_root_whose_record_was_replaced_gives_up_its_place() {
+        let (mut s, mut r) = (long_source(2_000), off_step(false));
+        let n = r.sig_interval();
+        let go = Arc::new(AtomicBool::new(false));
+        r.sig_roots.fault = Some(sig_thread::Fault::Wait(go.clone()));
+        sign_to(&mut r, &mut s, 10 * n + 60, false);
+        let record = r.sig_heads.get_mut(&Frame(10 * n)).expect("the tenth waits");
+        assert!(record.under_way());
+        (record.job, record.root) = (None, Some(Hash([1; 32])));
+        let dropped = r.sig_counts().dropped;
+        sign_to(&mut r, &mut s, 11 * n + 60, false);
+        assert!(r.sig_heads.get(&Frame(11 * n)).is_some_and(SigState::under_way), "the next one waits");
+        assert_eq!(r.sig_counts().dropped, dropped);
+        go.store(true, Ordering::Release);
+        let signed = sign_to(&mut r, &mut s, 11 * n + 70, true);
+        assert_eq!(signed.get(&(11 * n)), sign_to(&mut session_like(), &mut s, 11 * n + 60, false).get(&(11 * n)));
+    }
+
+    /// One advance that catches up ten seconds hands over every signature frame it passed at once (@design-reviewer). On
+    /// a thread the first and the newest are signed and those between are left out, counted; taken where the job starts,
+    /// all are. Each with the root the step takes.
+    #[test]
+    fn a_stall_caught_up_in_one_advance_hands_over_all_its_signature_frames() {
+        let n = replica().sig_interval();
+        let to = 5 * n + 60;
+        let mut s = long_source(1_000);
+        let want = sign_to(&mut session_like(), &mut s, to, false);
+        assert_eq!(want.len(), 5);
+        for (inline, frames) in [(false, vec![n, 5 * n]), (true, (1..=5).map(|i| i * n).collect())] {
+            let mut r = off_step(inline);
+            r.advance(Frame(to), &mut s);
+            r.finish_sig_roots();
+            let signed = Replica::sig_points_due(&mut r, None, 10, &s);
+            assert_eq!(signed.iter().map(|q| q.frame.0).collect::<Vec<_>>(), frames, "inline: {inline}");
+            assert!(signed.iter().all(|q| want.get(&q.frame.0) == Some(q)), "inline: {inline}");
+            assert_eq!((r.sig_counts().dropped, r.faults()), (5 - frames.len() as u64, 0), "inline: {inline}");
+        }
+    }
+
+    /// A signature root ends after a swap brought a late entry in below its frame: the swap recorded the frame anew, with
+    /// its copy's root, so the result goes unused. Red where a result goes by its frame alone: the root without the
+    /// entry is signed under the heads that name it.
+    #[test]
+    fn a_signature_root_that_ends_after_a_swap_replaced_its_record_goes_unused() {
+        let mut s = long_source(1_000);
+        let mut r = off_step(false).with_reruns().with_swaps(15);
+        let n = r.sig_interval();
+        let go = Arc::new(AtomicBool::new(false));
+        r.sig_roots.fault = Some(sig_thread::Fault::Wait(go.clone()));
+        sign_to(&mut r, &mut s, n + 60, false);
+        assert!(r.sig_heads[&Frame(n)].under_way(), "its job runs");
+        late_ball(&mut s, &mut EntryBuilder::new(&TestKeys::new(7, 2), 1), 0, n - 20);
+        while r.reruns().swaps == 0 {
+            r.advance(Frame(r.frame.0 + 1), &mut s);
+            assert!(r.frame.0 < 2 * n, "the swap comes: {:?}", r.reruns());
+        }
+        let after = r.sig_heads[&Frame(n)].root.expect("the copy's root");
+        go.store(true, Ordering::Release);
+        r.finish_sig_roots();
+        assert_eq!(r.sig_heads[&Frame(n)].root, Some(after), "the old job's result goes unused");
+        let signed = sign_to(&mut r, &mut s, 2 * n + 60, true);
+        let want = sign_to(&mut session_like(), &mut s, 2 * n + 60, false);
+        assert!(signed.len() == 2 && signed == want, "{signed:?}, {want:?}");
+        assert_eq!(r.faults(), 0);
+    }
+
+    /// The floor passes a signature frame a preview reaches: no job takes its root. Once the preview has ended, one does,
+    /// from the state kept there, unless a preview wrote that state: then the record goes. Red with a job made under the
+    /// preview, or from its state.
+    #[test]
+    fn no_signature_root_is_taken_of_a_state_a_preview_reaches() {
+        let mut s = long_source(1_000);
+        let n = replica().sig_interval();
+        let want = sign_to(&mut session_like(), &mut s, n + 60, false);
+        for written in [false, true] {
+            let mut r = off_step(true);
+            r.config.on_loop_cap = u64::MAX;
+            r.advance(Frame(n + 16), &mut s);
+            r.set_from = Some(Frame(n - 4));
+            r.move_floor_to(Frame(n));
+            let record = &r.sig_heads[&Frame(n)];
+            assert_eq!((record.root, record.job, r.sig_counts().dropped), (None, None, 0), "no job under the preview");
+            r.set_from = None;
+            r.ring.get_mut(Frame(n)).expect("the state at the floor").set = written;
+            r.move_floor_to(Frame(n + 8));
+            let signed = Replica::sig_points_due(&mut r, None, 10, &s);
+            assert_eq!(signed, if written { vec![] } else { vec![want[&n]] });
+            assert_eq!(r.sig_counts().dropped, u64::from(written));
+        }
+    }
+
+    /// Closing the world while a signature root is taken ends its thread: none outlives the replica.
+    #[test]
+    fn closing_the_world_ends_a_running_signature_root() {
+        let (mut s, mut r) = (long_source(1_000), off_step(false));
+        let n = r.sig_interval();
+        let never = Arc::new(AtomicBool::new(false));
+        r.sig_roots.fault = Some(sig_thread::Fault::Wait(never.clone()));
+        sign_to(&mut r, &mut s, 2 * n + 60, false);
+        assert_eq!(r.sig_heads.values().filter(|x| x.under_way()).count(), 2, "one runs and one waits");
+        let reaper = r.reaper();
+        drop(r);
+        assert_eq!((reaper.held(), Arc::strong_count(&never)), (0, 1), "both jobs are gone");
     }
 
     /// Ball spawns every 100 frames to `to`.

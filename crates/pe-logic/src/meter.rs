@@ -4,7 +4,7 @@
 //! one memory, no start function, no reserved export names. It then rewrites every defined function so that:
 //! - **fuel:** a function keeps the fuel in a local, loaded from the global `pe_fuel` on entry. Every straight-line
 //!   segment (the entry, and after every `block`, `loop`, `if`, `else` and `end`) subtracts its static instruction
-//!   count. The local is checked at the entry and at every loop header; when it is negative the function stores it
+//!   count, in which a slow instruction counts as several ([`weight`]). The local is checked at the entry and at every loop header; when it is negative the function stores it
 //!   to the global and traps through `unreachable`. It is flushed to the global around every call and on exit.
 //!   `memory.fill` and `memory.copy` also cost one unit per [`BULK_BYTES_PER_FUEL`] bytes of their length, and
 //!   `memory.grow` that per byte of the pages it asks for, charged and checked just before the operator. A fuel trap
@@ -32,7 +32,8 @@ use wasm_encoder::{
 use wasmparser::{ExternalKind, FuncValidatorAllocations, Operator, Parser, Payload, TypeRef, Validator, WasmFeatures};
 
 /// The version of this pass's output. Pinned under the SDK hash in `CommitScript` (5.2b, rule 3).
-pub const PASS_VERSION: u32 = 1;
+/// 2: slow instructions count as several.
+pub const PASS_VERSION: u32 = 2;
 
 /// Bytes of a `memory.fill` or `memory.copy` length that cost one unit of fuel, as a power of two: 64 bytes a unit
 /// (a unit is about one operator; a 64-byte memset step costs a few). `memory.grow` costs the same per byte asked.
@@ -455,6 +456,26 @@ fn charge(f: &mut Function, cost: u64, fuel_g: u32, fl: u32, check: bool) {
     }
 }
 
+/// What an instruction costs, besides its length for those that have one: 1, or more for those that take several times as
+/// long as most [V `tests/runtime.rs`, `time_of_a_unit_of_fuel`].
+fn weight(op: &Operator) -> u64 {
+    use Operator as O;
+    match op {
+        O::MemoryGrow { .. } => 36,
+        O::F64Sqrt | O::F64x2Sqrt => 8,
+        O::F32Sqrt | O::F32x4Sqrt => 6,
+        O::F64Div | O::F64x2Div | O::MemoryFill { .. } | O::MemoryCopy { .. } => 5,
+        O::F32Div | O::F32x4Div => 4,
+        O::I32x4TruncSatF64x2SZero | O::I32x4TruncSatF64x2UZero => 3,
+        O::I32DivS | O::I32DivU | O::I32RemS | O::I32RemU | O::I64DivS | O::I64DivU | O::I64RemS | O::I64RemU => 2,
+        O::F32Ceil | O::F32Floor | O::F32Trunc | O::F32Nearest => 2,
+        O::F64x2Ceil | O::F64x2Floor | O::F64x2Trunc | O::F64x2Nearest => 3,
+        O::F32x4Ceil | O::F32x4Floor | O::F32x4Trunc | O::F32x4Nearest => 3,
+        O::F64Ceil | O::F64Floor | O::F64Trunc | O::F64Nearest => 2,
+        _ => 1,
+    }
+}
+
 /// Trap if the fuel local is negative, leaving [`FUEL_TRAPPED`] in the global.
 fn check_fuel(f: &mut Function, fuel_g: u32, fl: u32) {
     f.instruction(&I::LocalGet(fl));
@@ -604,7 +625,7 @@ fn rewrite_body(
         if start {
             cur = i;
         }
-        seg_cost[cur] += 1;
+        seg_cost[cur] += weight(&ops[i]);
     }
 
     // Prologue: depth, then the fuel into its local.

@@ -140,12 +140,12 @@ pub fn diagnostics_of(b: &Built) -> Diagnostics {
         diagnostics: b.warnings.iter().cloned().chain(local_note(b)).collect(),
         module: Some(b.module.to_string()),
         systems: b.systems.clone(),
-        // The version's tag is the engine's bookkeeping, never a component an agent writes (api.md 4.3).
+        // The version's tag and marks are the engine's bookkeeping, never a component an agent writes (api.md 4.3).
         components: b
             .components
             .iter()
             .map(|d| d.name().to_string())
-            .filter(|n| n != pe_world::script::TAG_NAME)
+            .filter(|n| n != pe_world::script::TAG_NAME && n != pe_world::script::MARKS_NAME)
             .collect(),
         build_ms: Some(b.build_ms),
     }

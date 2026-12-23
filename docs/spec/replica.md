@@ -184,8 +184,8 @@ replica builds reads, at its start and at each import (6.2). A pose further than
 ### 2.3 `BodyState` is derived
 
 - **pe-replica writes it for every bound body at each cut frame it roots,** before the root is taken (3, step 10; in a
-  session, the signature frames, 5.3). **In a world with scripts** it writes everything but the digest at every other cut
-  frame too (`ReplicaImpl::write_motion`, 5.3), for the scripts. It holds
+  session, the signature frames, in the copy their root is taken from, 5.3). **In a world with scripts** the live line gets
+  everything but the digest at every cut frame it doesn't root (`ReplicaImpl::write_motion`, 5.3), for the scripts. It holds
   the linear and angular velocity, the awake flag, the sleep timer, and the body's physics digest (5.1) [V
   `crates/pe-replica/src/replica.rs`, `physics_rows`].
 - **A hand's body has no row:** the world model has no `Body` for it. `physics_global` still covers it (5.1).
@@ -1328,6 +1328,30 @@ pe-replica puts the physics into it in two places, both written at each cut fram
     `the_tail_never_rests_on_a_state_a_recheck_may_drop`].
   - Off by default in `ReplicaConfig::new`, for the rows that compare a history's roots at every cut.
     `PE_SKIP_REPLAY_ROOTS=0` turns it off in pe-app, with E3.
+- **A signature frame's root is taken off the step** (`ReplicaImpl::with_sig_thread`, `replica/sig_thread.rs`;
+  2026-12-22) in a session. Only when and where it is taken changes, not its value, nor anything on the wire.
+  - **Why** [V, the laptop, one heap at rest]: the root covers the whole world, so the step that took it was 15 ms long at
+    968 cubes and 63 to 68 ms at 3,872, every 2 s, with nothing moving.
+  - **The step** owes the frame its root, first-time and re-stepped alike (`Ring::owe`, which lets go of signature frames
+    last), and records its heads without one. In a world with scripts it writes what they read, as at any other cut.
+  - **When the time floor passes the frame,** no rollback reaches it any more. Its kept state goes to a thread, which
+    builds the physics and the world from it, writes the rows and takes the root. No job is made of a state a preview
+    wrote or reaches, of a replaced line's (14.6), or of one whose vector isn't the record's.
+  - **The frame is signed once the root is there,** by the rules of `sig_points`; until then it isn't due. The simulation
+    thread never takes the root instead. A result belongs to the record its job was made for: a swap, an import or a
+    re-step makes the record anew, and the result goes unused.
+  - **One job runs and at most one waits.** One that waits for a record made anew since gives up its place. A machine slower than that leaves signature frames out and keeps every tenth,
+    so that two such machines still sign frames in common. A frame left out, one whose state is gone, and one whose
+    thread failed lose their record and count in `SigCounts::dropped`; a failed thread is a fault too.
+  - **Still in the step:** the base of a running history job, whose comparison needs the rows a root writes.
+  - **Still on the simulation thread:** the roots of a swap, an import, a donor's hold, a take's pin and a recheck.
+  - **The check** (`with_sig_check`; on in debug builds) takes each root in the step too, on a clone of the world after the
+    state is kept, and compares. A difference is a fault (`SigCounts::check_failed`), and the step's root is signed.
+  - pe-app: `PE_SIG_THREAD=0` takes the roots in the step, and `PE_SIG_CHECK=1` turns the check on. Each says so at
+    the start. The log then gives the number of roots compared every 30, and the first frame that differs.
+  - [V `a_line_whose_signature_roots_are_taken_off_the_step_signs_what_the_step_signs`,
+    `a_machine_too_slow_for_its_signature_roots_leaves_frames_out_and_keeps_the_tenth`,
+    `a_signature_root_that_ends_after_a_swap_replaced_its_record_goes_unused`]
 - **A root at a cut** (`root_at_cut`, 8; since F6's cut retirement, 2026-12-17, `ReplicaImpl::root_of_cut`, and the
   trait's `root_at` at a signature frame) needs the state with exactly the cut's entries. The replica starts from the
   newest keyframe at or before the first frame whose live entries are not exactly the cut's (`first_difference`), or
@@ -1788,6 +1812,9 @@ back in time, and the first view there marks what it corrected (below). The repl
   - hands, players' bodies and their parts, held objects, whatever plays, and a file whose name wasn't here;
   - the bodies awake now, and whatever the last view gave a velocity or a flag.
 
+  Of these, one that can only have moved (nothing but a `Transform` differs, its own or one above it) keeps its last entry
+  and gets its new place, `WorldModel::place_in_view`; the others are built from their rows.
+
   **Views share what they have in common:** the objects are a tree of small blocks by id (`pe_core::idmap::IdMap`), so a
   copy is one pointer, a changed object copies its block and the few above it, and one built again just as it was copies
   nothing. A reader finds what changed since any view it holds by comparing the two (`ViewObjects::diff`), which skips
@@ -1802,6 +1829,7 @@ back in time, and the first view there marks what it corrected (below). The repl
 
   **A few objects are built again in every view though nothing says that they changed** (`KeptView::round`): four of the
   last view's and four of the world's, another four each time, so that all of them come round, in the released game too.
+  One that moves is built from its rows as well, and compared but for its place, velocities and flags.
   No signature covers a view, so a change that was missed would otherwise stay on show. One that differs is right from
   that view on and counts in `ViewCounters::missed`, which pe-app reports: each is a bug. What left it wrong may have
   left others, so the next view builds every object. If one is found wrong again after that, every view of this replica
@@ -1983,8 +2011,9 @@ ruling 3). The calls, and what the replica does behind each:
   name is returned at or above the entry (divergence.md 3.1). Empty by default.
 - **`sig_counts()`** (S2 v1.22; M2 F1) is what kept this machine's own signature frames from being signed, counted
   since its start: frames passed without a record (heads that couldn't be made absolute), records dropped for a root
-  that can't be had, and set roots refused for a state that wasn't the set asked for. This machine's figures, never
-  world state: 0 in an ordinary session, and pe-app keeps them in its stats. Zeros by default.
+  that can't be had, or left out by a machine too slow for them (5.3), and set roots refused for a state that wasn't the
+  set asked for. It also counts the roots compared by 5.3's check, and those that differed. This machine's figures, never
+  world state: but for the check's, 0 in an ordinary session, and pe-app keeps them in its stats. Zeros by default.
 - **The group selector:** `GroupSel::Domain` or `Objects`. Every import acts as `Domain` until history-free physics
   exists (6.3).
 - **Unchanged since the proposal:**

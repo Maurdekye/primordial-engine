@@ -151,7 +151,7 @@ pub struct World {
     pub(crate) depth_limit: u32,
     /// The governance members table (5.4): each member's permission bits.
     pub(crate) members: Arc<BTreeMap<MemberKey, u32>>,
-    pub(crate) tombstones: Arc<BTreeMap<ObjectId, Tombstone>>,
+    pub(crate) tombstones: Arc<crate::stones::Stones>,
     pub(crate) rate: SimRate,
     /// World settings the physics takes (replica.md 8.1).
     pub(crate) gravity: [f32; 3],
@@ -211,6 +211,9 @@ pub struct World {
     /// The local scripts' commits this frame applied (logic.md 7.5), in applied order, for [`crate::FrameEnd`]'s
     /// report. Not state, as `members_before` isn't.
     pub(crate) local_commits: Vec<(crate::script::AssetId, Version, Option<crate::script::RekeyReport>)>,
+    /// Where the bodies a hand can close on are ([`crate::near`]), shared by every copy of this world. Not state: it
+    /// follows whichever copy asks.
+    pub(crate) near: crate::near::Near,
 }
 
 /// The member list a script reads (logic.md 7.5), each part in key order.
@@ -242,7 +245,7 @@ impl World {
             blobs,
             depth_limit: DEPTH_LIMIT,
             members: Arc::new(BTreeMap::new()),
-            tombstones: Arc::new(BTreeMap::new()),
+            tombstones: Arc::default(),
             rate: SimRate::DEFAULT,
             gravity: crate::replica::GRAVITY,
             origin: Pos::ORIGIN,
@@ -267,6 +270,7 @@ impl World {
             input_seq: (Frame(0), 0),
             members_before: None,
             local_commits: Vec::new(),
+            near: crate::near::Near::default(),
         }
     }
 
@@ -281,6 +285,12 @@ impl World {
     /// The object store, read-only.
     pub fn store(&self) -> &SimStore {
         &self.store
+    }
+
+    /// [`pe_sim::SimStore::fault_a_root`]: a fault made on purpose, for a test that the check in play finds it.
+    #[doc(hidden)]
+    pub fn fault_a_root(&mut self, id: ObjectId) {
+        self.store.fault_a_root(id);
     }
 
     pub fn blobs(&self) -> &BlobStore {
@@ -407,7 +417,7 @@ impl World {
     /// `id`'s tombstone, noted as a read of its existence (`crate::putback`: existence covers the tombstone).
     pub fn tombstone(&self, id: ObjectId) -> Option<&Tombstone> {
         self.store.note(pe_sim::StoreRead::Exists(id));
-        self.tombstones.get(&id)
+        self.tombstones.get(&id).map(|t| &**t)
     }
 
     /// Creates an object under `parent` (last among its children), or as a root. Trusted: genesis, tests, and

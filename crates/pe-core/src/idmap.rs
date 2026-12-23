@@ -14,8 +14,12 @@
 //!
 //! Each node keeps the sum of its rows ([`Row::Sum`]), so a total is O(1) and the rows of a rare kind are found without
 //! a walk over the others ([`IdMap::visit_if`]).
+//!
+//! The tree itself is [`IdTree`], over any layout of a leaf's rows ([`Leaf`]). [`IdMap`] is the usual one, values of one
+//! type; a table whose rows are bytes of a size known only when the program runs brings its own.
 
 use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::iter::FusedIterator;
 use std::sync::Arc;
@@ -69,6 +73,16 @@ pub trait ArcRow {
     fn sum(&self) -> Self::Sum;
 }
 
+impl<K, V> ArcRow for BTreeMap<K, V> {
+    type Sum = ();
+    fn sum(&self) {}
+}
+
+impl<L: Leaf> ArcRow for IdTree<L> {
+    type Sum = ();
+    fn sum(&self) {}
+}
+
 impl<T: ArcRow> Row for Arc<T> {
     type Sum = T::Sum;
     fn sum(&self) -> T::Sum {
@@ -79,28 +93,132 @@ impl<T: ArcRow> Row for Arc<T> {
     }
 }
 
-type Kids<V> = [Option<Arc<Node<V>>>; FAN];
+/// `IdMap<()>` is a set of ids.
+impl Row for () {
+    type Sum = ();
+    fn sum(&self) {}
+    fn same(&self, (): &()) -> bool {
+        true
+    }
+}
+
+/// A hash.
+impl Row for [u8; 32] {
+    type Sum = ();
+    fn sum(&self) {}
+    fn same(&self, other: &Self) -> bool {
+        self == other
+    }
+}
+
+/// How the rows of a leaf lie in memory, in id order: a `Vec` of ids and values ([`IdMap`]), or a layout of the user's
+/// own. The tree decides which rows go together, whatever the layout; it calls these with places in range only.
+pub trait Leaf: Clone {
+    type Sum: Sum;
+    /// A row's value, as it is read.
+    type Ref<'a>: Copy
+    where
+        Self: 'a;
+    /// A row's value, to be put in.
+    type New<'a>;
+    /// What putting a row in or taking one out gives back of the row that was there. The default stands for none.
+    type Old: Default;
+
+    /// A leaf of one row.
+    fn one(id: ObjectId, value: Self::New<'_>) -> Self;
+    fn rows(&self) -> usize;
+    fn id(&self, i: usize) -> &ObjectId;
+    fn value(&self, i: usize) -> Self::Ref<'_>;
+    /// The place of `id`'s row, or the one it would go to.
+    fn find(&self, id: ObjectId) -> Result<usize, usize>;
+    fn replace(&mut self, i: usize, value: Self::New<'_>) -> Self::Old;
+    fn insert(&mut self, i: usize, id: ObjectId, value: Self::New<'_>);
+    fn remove(&mut self, i: usize) -> Self::Old;
+    /// Takes out the rows from place `i` on.
+    fn split_off(&mut self, i: usize) -> Self;
+    /// Adds copies of `other`'s rows, whose ids all come after these.
+    fn append(&mut self, other: &Self);
+    /// Gives back memory it doesn't need: it was cut from a larger one and stays as it is for now.
+    fn fit(&mut self);
+
+    /// A row's part of its nodes' sums, as [`Row::sum`].
+    fn sum(value: Self::Ref<'_>) -> Self::Sum;
+    /// Whether the two are the same value, as [`Row::same`].
+    fn same(a: Self::Ref<'_>, b: Self::Ref<'_>) -> bool;
+}
+
+impl<V: Row> Leaf for Vec<(ObjectId, V)> {
+    type Sum = V::Sum;
+    type Ref<'a>
+        = &'a V
+    where
+        Self: 'a;
+    type New<'a> = V;
+    type Old = Option<V>;
+
+    fn one(id: ObjectId, value: V) -> Self {
+        vec![(id, value)]
+    }
+    fn rows(&self) -> usize {
+        self.len()
+    }
+    fn id(&self, i: usize) -> &ObjectId {
+        &self[i].0
+    }
+    fn value(&self, i: usize) -> &V {
+        &self[i].1
+    }
+    fn find(&self, id: ObjectId) -> Result<usize, usize> {
+        self.binary_search_by_key(&id, |(i, _)| *i)
+    }
+    fn replace(&mut self, i: usize, value: V) -> Option<V> {
+        Some(std::mem::replace(&mut self[i].1, value))
+    }
+    fn insert(&mut self, i: usize, id: ObjectId, value: V) {
+        Vec::insert(self, i, (id, value));
+    }
+    fn remove(&mut self, i: usize) -> Option<V> {
+        Some(Vec::remove(self, i).1)
+    }
+    fn split_off(&mut self, i: usize) -> Self {
+        Vec::split_off(self, i)
+    }
+    fn append(&mut self, other: &Self) {
+        self.extend_from_slice(other);
+    }
+    fn fit(&mut self) {
+        self.shrink_to_fit();
+    }
+    fn sum(value: &V) -> V::Sum {
+        value.sum()
+    }
+    fn same(a: &V, b: &V) -> bool {
+        a.same(b)
+    }
+}
+
+type Kids<L> = [Option<Arc<Node<L>>>; FAN];
 
 #[derive(Clone)]
-enum Node<V: Row> {
+enum Node<L: Leaf> {
     /// 1 to [`LEAF_ROWS`] rows, in id order.
-    Leaf { rows: Vec<(ObjectId, V)>, sum: V::Sum },
+    Leaf { rows: L, sum: L::Sum },
     /// More than [`LEAF_ROWS`] rows, not all with the same digit at `at`; before it their ids agree (`head`, the rest 0).
-    Branch(Branch<V>),
+    Branch(Branch<L>),
 }
 
 #[derive(Clone)]
-struct Branch<V: Row> {
+struct Branch<L: Leaf> {
     at: u32,
     head: u128,
     /// Each child at the first digit it covers. A child of more than [`LEAF_ROWS`] rows covers one digit. A leaf covers
     /// the whole part it stands for in the splits (half of the digits, a quarter, down to one): the largest whose rows
     /// fit, never all of them.
-    kids: Kids<V>,
+    kids: Kids<L>,
     /// For each digit where its child sits in `kids`; its own place where nothing covers it.
     cover: [u8; FAN],
     len: usize,
-    sum: V::Sum,
+    sum: L::Sum,
 }
 
 /// `id`'s digit at `at` (0 is the highest).
@@ -120,6 +238,7 @@ fn split(a: u128, b: u128) -> u32 {
 
 thread_local! {
     static VISITS: Cell<u64> = const { Cell::new(0) };
+    static LOOKED: Cell<u64> = const { Cell::new(0) };
 }
 
 fn visit() {
@@ -127,38 +246,56 @@ fn visit() {
 }
 
 /// How many nodes this thread's [`IdMap`]s have walked over or copied so far, in every map: for tests that a cost
-/// doesn't follow the map's size.
+/// doesn't follow the map's size. Look-ups by id aren't among them, so work that looks up every row one by one shows only
+/// in [`looked`].
 #[doc(hidden)]
 pub fn visits() -> u64 {
     VISITS.with(Cell::get)
 }
 
-fn sum_rows<V: Row>(rows: &[(ObjectId, V)]) -> V::Sum {
-    rows.iter().fold(V::Sum::default(), |s, (_, v)| s.add(v.sum()))
+/// How many nodes this thread's look-ups by id ([`IdTree::get`] and [`IdTree::contains_key`]) have passed so far, in every
+/// map: [`visits`] leaves them out.
+#[doc(hidden)]
+pub fn looked() -> u64 {
+    LOOKED.with(Cell::get)
 }
 
-impl<V: Row> Branch<V> {
+fn sum_rows<L: Leaf>(rows: &L) -> L::Sum {
+    (0..rows.rows()).fold(L::Sum::default(), |s, i| s.add(L::sum(rows.value(i))))
+}
+
+/// The place in `rows` of the first one whose digit at `at` is `d` or more.
+fn first_from<L: Leaf>(rows: &L, at: u32, d: usize) -> usize {
+    let (mut lo, mut hi) = (0, rows.rows());
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if digit(rows.id(mid).to_u128(), at) < d { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+impl<L: Leaf> Branch<L> {
     /// A branch with no children yet.
-    fn new(at: u32, head: u128) -> Branch<V> {
+    fn new(at: u32, head: u128) -> Branch<L> {
         let (kids, cover) = (std::array::from_fn(|_| None), std::array::from_fn(|d| d as u8));
-        Branch { at, head, kids, cover, len: 0, sum: V::Sum::default() }
+        Branch { at, head, kids, cover, len: 0, sum: L::Sum::default() }
     }
 
     fn total(&mut self) {
-        (self.len, self.sum) = (0, V::Sum::default());
+        (self.len, self.sum) = (0, L::Sum::default());
         for k in self.kids.iter().flatten() {
             self.len += k.len();
-            self.sum = self.sum.add(k.sum());
+            self.sum = self.sum.add(Node::sum(k));
         }
     }
 
-    fn put(&mut self, from: usize, wide: usize, kid: Node<V>) {
+    fn put(&mut self, from: usize, wide: usize, kid: Node<L>) {
         self.kids[from] = Some(Arc::new(kid));
         self.cover[from..from + wide].fill(from as u8);
     }
 
     /// The child at `from`, which covers `wide` digits, goes.
-    fn clear(&mut self, from: usize, wide: usize) -> Option<Arc<Node<V>>> {
+    fn clear(&mut self, from: usize, wide: usize) -> Option<Arc<Node<L>>> {
         for d in from..from + wide {
             self.cover[d] = d as u8;
         }
@@ -171,23 +308,22 @@ impl<V: Row> Branch<V> {
     }
 
     /// Rows (in id order) for the digits `from..from + wide`, which nothing covers: one leaf, or split until they fit.
-    fn place(&mut self, mut rows: Vec<(ObjectId, V)>, from: usize, wide: usize) {
-        if rows.is_empty() {
+    fn place(&mut self, mut rows: L, from: usize, wide: usize) {
+        if rows.rows() == 0 {
             return;
         }
-        if rows.len() <= LEAF_ROWS || wide == 1 {
+        if rows.rows() <= LEAF_ROWS || wide == 1 {
             return self.put(from, wide, Node::build(rows));
         }
         let mid = from + wide / 2;
-        let at = self.at;
-        let high = rows.split_off(rows.partition_point(|(id, _)| digit(id.to_u128(), at) < mid));
+        let high = rows.split_off(first_from(&rows, self.at, mid));
         self.place(rows, from, wide / 2);
         self.place(high, mid, wide / 2);
     }
 
     /// A first row for a digit nothing covers: a leaf over the largest part around it, short of the whole, with no child.
     /// (The part twice as large holds more than a leaf's rows, or one leaf would cover it already.)
-    fn first(&mut self, d: usize, id: ObjectId, value: V) {
+    fn first(&mut self, d: usize, id: ObjectId, value: L::New<'_>) {
         let (mut from, mut wide) = (d, 1);
         while wide * 2 < FAN {
             let up = from & !(wide * 2 - 1);
@@ -196,7 +332,7 @@ impl<V: Row> Branch<V> {
             }
             (from, wide) = (up, wide * 2);
         }
-        self.put(from, wide, Node::leaf(vec![(id, value)]));
+        self.put(from, wide, Node::leaf(L::one(id, value)));
     }
 
     /// After a row went from the child at `from`, over `wide` digits: the parts around it, short of the whole, whose rows
@@ -212,72 +348,151 @@ impl<V: Row> Branch<V> {
             for d in from..from + wide {
                 (self.kids[d], self.cover[d]) = (None, d as u8);
             }
-            if !rows.is_empty() {
+            if let Some(rows) = rows {
                 self.put(from, wide, Node::leaf(rows));
             }
         }
     }
 }
 
-/// The rows below `kids`, in id order.
-fn rows_of<V: Row>(kids: &[Option<Arc<Node<V>>>]) -> Vec<(ObjectId, V)> {
-    let mut rows = Vec::with_capacity(LEAF_ROWS);
-    for k in kids.iter().flatten() {
-        k.each(&mut |id, v| rows.push((id, v.clone())));
+/// The rows below `kids`, in id order, as one leaf's; `None` if there are none.
+fn rows_of<L: Leaf>(kids: &[Option<Arc<Node<L>>>]) -> Option<L> {
+    fn add<L: Leaf>(kids: &[Option<Arc<Node<L>>>], out: &mut Option<L>) {
+        for k in kids.iter().flatten() {
+            visit();
+            match (&**k, &mut *out) {
+                (Node::Leaf { rows, .. }, Some(all)) => all.append(rows),
+                (Node::Leaf { rows, .. }, None) => *out = Some(rows.clone()),
+                (Node::Branch(b), _) => add(&b.kids, out),
+            }
+        }
     }
-    rows
+    let mut out = None;
+    add(kids, &mut out);
+    out
 }
 
-impl<V: Row> Node<V> {
+impl<L: Leaf> Node<L> {
     fn len(&self) -> usize {
         match self {
-            Node::Leaf { rows, .. } => rows.len(),
+            Node::Leaf { rows, .. } => rows.rows(),
             Node::Branch(b) => b.len,
         }
     }
 
-    fn sum(&self) -> V::Sum {
+    fn sum(&self) -> L::Sum {
         match self {
             Node::Leaf { sum, .. } => *sum,
             Node::Branch(b) => b.sum,
         }
     }
 
-    fn leaf(rows: Vec<(ObjectId, V)>) -> Node<V> {
+    fn leaf(rows: L) -> Node<L> {
         let sum = sum_rows(&rows);
         Node::Leaf { rows, sum }
     }
 
     /// The node of `rows` (in id order, no id twice, at least one).
-    fn build(mut rows: Vec<(ObjectId, V)>) -> Node<V> {
+    fn build(mut rows: L) -> Node<L> {
         visit();
-        if rows.len() <= LEAF_ROWS {
+        if rows.rows() <= LEAF_ROWS {
+            rows.fit();
             return Node::leaf(rows);
         }
-        let first = rows[0].0.to_u128();
-        let at = split(first, rows[rows.len() - 1].0.to_u128());
+        let first = rows.id(0).to_u128();
+        let at = split(first, rows.id(rows.rows() - 1).to_u128());
         let mut b = Branch::new(at, head(first, at));
-        let high = rows.split_off(rows.partition_point(|(id, _)| digit(id.to_u128(), at) < FAN / 2));
+        let high = rows.split_off(first_from(&rows, at, FAN / 2));
         b.place(rows, 0, FAN / 2);
         b.place(high, FAN / 2, FAN / 2);
         b.total();
         Node::Branch(b)
     }
 
-    fn get(&self, id: ObjectId) -> Option<&V> {
-        let mut node = self;
+    fn get(&self, id: ObjectId) -> Option<L::Ref<'_>> {
         let key = id.to_u128();
-        loop {
+        let (mut node, mut passed) = (self, 1);
+        let found = loop {
             match node {
+                Node::Leaf { rows, .. } => break rows.find(id).ok().map(|i| rows.value(i)),
+                Node::Branch(b) => match b.kids[usize::from(b.cover[digit(key, b.at)])].as_deref() {
+                    Some(k) => (node, passed) = (k, passed + 1),
+                    None => break None,
+                },
+            }
+        };
+        LOOKED.with(|n| n.set(n.get() + passed));
+        found
+    }
+
+    /// The leaf with `id`'s row, which is there, and the row's place in it: to write the row in place.
+    fn leaf_mut(mut node: &mut Arc<Node<L>>, id: ObjectId) -> (&mut L, usize) {
+        loop {
+            visit();
+            match Arc::make_mut(node) {
                 Node::Leaf { rows, .. } => {
-                    return rows.binary_search_by_key(&id, |(i, _)| *i).ok().map(|i| &rows[i].1);
+                    let i = rows.find(id).expect("the id is there");
+                    return (rows, i);
                 }
-                Node::Branch(b) => node = b.kids[usize::from(b.cover[digit(key, b.at)])].as_deref()?,
+                Node::Branch(b) => {
+                    let from = usize::from(b.cover[digit(id.to_u128(), b.at)]);
+                    node = b.kids[from].as_mut().expect("the id is there");
+                }
             }
         }
     }
 
-    fn insert(node: &mut Arc<Node<V>>, id: ObjectId, value: V) -> Option<V> {
+    /// [`IdTree::leaves_mut`] below `node`; `n` ids come before these.
+    fn leaves_mut(mut node: &mut Arc<Node<L>>, ids: &[ObjectId], n: usize, f: &mut impl FnMut(usize, &mut L, usize)) {
+        let sums = size_of::<L::Sum>() != 0;
+        loop {
+            visit();
+            match Arc::make_mut(node) {
+                Node::Leaf { rows, sum } => {
+                    for (k, id) in ids.iter().enumerate() {
+                        if let Ok(i) = rows.find(*id) {
+                            f(n + k, rows, i);
+                        }
+                    }
+                    if sums {
+                        *sum = sum_rows(rows);
+                    }
+                    return;
+                }
+                Node::Branch(b) => {
+                    let to = |id: &ObjectId| usize::from(b.cover[digit(id.to_u128(), b.at)]);
+                    let (Some(first), Some(last)) = (ids.first(), ids.last()) else { return };
+                    // The ids of this branch, all for one child: down, without a call, if there's nothing to do on the way up.
+                    if !sums && head(first.to_u128(), b.at) == b.head && head(last.to_u128(), b.at) == b.head {
+                        let from = to(first);
+                        if from == to(last) {
+                            let Some(k) = &mut b.kids[from] else { return };
+                            node = k;
+                            continue;
+                        }
+                    }
+                    // Ids that aren't this branch's have no row in it.
+                    let begin = ids.partition_point(|id| head(id.to_u128(), b.at) < b.head);
+                    let end = ids.partition_point(|id| head(id.to_u128(), b.at) <= b.head);
+                    let mut at = begin;
+                    while at < end {
+                        let from = to(&ids[at]);
+                        let next = at + ids[at..end].partition_point(|id| to(id) <= from);
+                        if let Some(k) = &mut b.kids[from] {
+                            Node::leaves_mut(k, &ids[at..next], n + at, f);
+                        }
+                        at = next;
+                    }
+                    if sums {
+                        b.sum = b.kids.iter().flatten().fold(L::Sum::default(), |s, k| s.add(Node::sum(k)));
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    fn insert(node: &mut Arc<Node<L>>, id: ObjectId, value: L::New<'_>) -> L::Old {
         visit();
         let key = id.to_u128();
         // An id that leaves this branch's ids before `at`: a branch above it, where they differ. This one stays as it is.
@@ -290,18 +505,18 @@ impl<V: Row> Node<V> {
             up.first(digit(key, at), id, value);
             up.total();
             *node = Arc::new(Node::Branch(up));
-            return None;
+            return L::Old::default();
         }
         let (old, full) = match Arc::make_mut(node) {
             Node::Leaf { rows, sum } => {
-                let old = match rows.binary_search_by_key(&id, |(i, _)| *i) {
-                    Ok(i) => Some(std::mem::replace(&mut rows[i].1, value)),
+                let old = match rows.find(id) {
+                    Ok(i) => rows.replace(i, value),
                     Err(i) => {
-                        rows.insert(i, (id, value));
-                        None
+                        rows.insert(i, id, value);
+                        L::Old::default()
                     }
                 };
-                let full = (rows.len() > LEAF_ROWS).then(|| std::mem::take(rows));
+                let full = (rows.rows() > LEAF_ROWS).then(|| rows.split_off(0));
                 if full.is_none() {
                     *sum = sum_rows(rows);
                 }
@@ -313,20 +528,20 @@ impl<V: Row> Node<V> {
                 let old = match &mut b.kids[from] {
                     None => {
                         b.first(d, id, value);
-                        None
+                        L::Old::default()
                     }
                     Some(k) => {
                         // A full leaf over several digits is split in this branch.
                         let splits = matches!(&**k, Node::Leaf { rows, .. }
-                            if rows.len() == LEAF_ROWS && rows.binary_search_by_key(&id, |(i, _)| *i).is_err());
+                            if rows.rows() == LEAF_ROWS && rows.find(id).is_err());
                         let wide = if splits { b.width(from) } else { 1 };
                         if wide > 1 {
                             visit();
-                            let mut rows = rows_of(&b.kids[from..=from]);
-                            rows.insert(rows.partition_point(|(i, _)| *i < id), (id, value));
+                            let mut rows = rows_of(&b.kids[from..=from]).expect("a full leaf");
+                            rows.insert(rows.find(id).expect_err("seen above"), id, value);
                             b.clear(from, wide);
                             b.place(rows, from, wide);
-                            None
+                            L::Old::default()
                         } else {
                             Node::insert(b.kids[from].as_mut().expect("seen above"), id, value)
                         }
@@ -343,12 +558,11 @@ impl<V: Row> Node<V> {
     }
 
     /// Takes out `id`, which is there. The node may be left with no rows: the caller drops it then.
-    fn remove(node: &mut Arc<Node<V>>, id: ObjectId) -> V {
+    fn remove(node: &mut Arc<Node<L>>, id: ObjectId) -> L::Old {
         visit();
         let (old, instead) = match Arc::make_mut(node) {
             Node::Leaf { rows, sum } => {
-                let i = rows.binary_search_by_key(&id, |(i, _)| *i).expect("the id is there");
-                let (_, old) = rows.remove(i);
+                let old = rows.remove(rows.find(id).expect("the id is there"));
                 *sum = sum_rows(rows);
                 (old, None)
             }
@@ -364,7 +578,7 @@ impl<V: Row> Node<V> {
                 b.total();
                 let mut left = b.kids.iter().flatten();
                 let instead = if b.len <= LEAF_ROWS {
-                    Some(Arc::new(Node::leaf(rows_of(&b.kids))))
+                    rows_of(&b.kids).map(|rows| Arc::new(Node::leaf(rows)))
                 } else if let (Some(only), None) = (left.next(), left.next()) {
                     Some(Arc::clone(only))
                 } else {
@@ -380,72 +594,39 @@ impl<V: Row> Node<V> {
     }
 
     /// Every row, in id order.
-    fn each<'a>(&'a self, f: &mut dyn FnMut(ObjectId, &'a V)) {
+    fn each<'a>(&'a self, f: &mut dyn FnMut(ObjectId, L::Ref<'a>)) {
         visit();
         match self {
-            Node::Leaf { rows, .. } => rows.iter().for_each(|(id, v)| f(*id, v)),
+            Node::Leaf { rows, .. } => (0..rows.rows()).for_each(|i| f(*rows.id(i), rows.value(i))),
             Node::Branch(b) => b.kids.iter().flatten().for_each(|k| k.each(f)),
         }
     }
 
-    fn visit_if<'a>(&'a self, want: &dyn Fn(&V::Sum) -> bool, f: &mut dyn FnMut(ObjectId, &'a V)) {
+    fn visit_if<'a>(&'a self, want: &dyn Fn(&L::Sum) -> bool, f: &mut dyn FnMut(ObjectId, L::Ref<'a>)) {
         if !want(&self.sum()) {
             return;
         }
         visit();
         match self {
-            Node::Leaf { rows, .. } => rows.iter().filter(|(_, v)| want(&v.sum())).for_each(|(id, v)| f(*id, v)),
+            Node::Leaf { rows, .. } => {
+                (0..rows.rows()).filter(|&i| want(&L::sum(rows.value(i)))).for_each(|i| f(*rows.id(i), rows.value(i)))
+            }
             Node::Branch(b) => b.kids.iter().flatten().for_each(|k| k.visit_if(want, f)),
         }
     }
 
-    fn iter(&self) -> Iter<'_, V> {
-        let mut it = Iter { kids: Vec::new(), rows: [].iter(), left: self.len() };
+    fn iter(&self) -> Iter<'_, L> {
+        let mut it = Iter { left: self.len(), ..Iter::default() };
         it.enter(self);
+        it.settle();
         it
-    }
-
-    /// The rows after `id`'s place.
-    fn iter_after(&self, id: ObjectId) -> Iter<'_, V> {
-        let key = id.to_u128();
-        let mut it = Iter { kids: Vec::new(), rows: [].iter(), left: self.len() };
-        let mut node = self;
-        loop {
-            visit();
-            match node {
-                Node::Leaf { rows, .. } => {
-                    let from = rows.partition_point(|(i, _)| *i <= id);
-                    it.left -= from;
-                    it.rows = rows[from..].iter();
-                    return it;
-                }
-                Node::Branch(b) => {
-                    // An id outside this branch's: all of its rows come before it, or all after.
-                    let (from, kid) = if head(key, b.at) == b.head {
-                        let d = usize::from(b.cover[digit(key, b.at)]);
-                        (d, b.kids[d].as_deref())
-                    } else if key > b.head {
-                        (FAN, None)
-                    } else {
-                        it.kids.push(b.kids.iter());
-                        return it;
-                    };
-                    it.left -= b.kids[..from].iter().flatten().map(|k| k.len()).sum::<usize>();
-                    it.kids.push(b.kids[(from + 1).min(FAN)..].iter());
-                    match kid {
-                        Some(k) => node = k,
-                        None => return it,
-                    }
-                }
-            }
-        }
     }
 }
 
 /// [`IdMap::diff`]'s reader: a row's id and its value in each map.
-type Differs<'f, 'a, V> = dyn FnMut(ObjectId, Option<&'a V>, Option<&'a V>) + 'f;
+type Differs<'f, 'a, L> = dyn FnMut(ObjectId, Option<<L as Leaf>::Ref<'a>>, Option<<L as Leaf>::Ref<'a>>) + 'f;
 
-fn diff<'a, V: Row>(a: Option<&'a Arc<Node<V>>>, b: Option<&'a Arc<Node<V>>>, f: &mut Differs<'_, 'a, V>) {
+fn diff<'a, L: Leaf>(a: Option<&'a Arc<Node<L>>>, b: Option<&'a Arc<Node<L>>>, f: &mut Differs<'_, 'a, L>) {
     let (na, nb) = match (a, b) {
         (None, None) => return,
         (Some(a), None) => return a.each(&mut |id, v| f(id, Some(v), None)),
@@ -496,14 +677,13 @@ fn diff<'a, V: Row>(a: Option<&'a Arc<Node<V>>>, b: Option<&'a Arc<Node<V>>>, f:
 }
 
 /// [`diff`] row by row.
-fn merge<'a, V: Row>(a: Iter<'a, V>, b: Iter<'a, V>, f: &mut Differs<'_, 'a, V>) {
-    let (mut ia, mut ib) = (a.peekable(), b.peekable());
+fn merge<'a, L: Leaf>(mut ia: Iter<'a, L>, mut ib: Iter<'a, L>, f: &mut Differs<'_, 'a, L>) {
     loop {
-        match (ia.peek().map(|(id, _)| **id), ib.peek().map(|(id, _)| **id)) {
+        match (ia.peek().map(|(id, _)| *id), ib.peek().map(|(id, _)| *id)) {
             (None, None) => return,
             (x, y) if x == y => {
                 let ((&id, va), (_, vb)) = (ia.next().expect("peeked"), ib.next().expect("peeked"));
-                if !va.same(vb) {
+                if !L::same(va, vb) {
                     f(id, Some(va), Some(vb));
                 }
             }
@@ -520,20 +700,29 @@ fn merge<'a, V: Row>(a: Iter<'a, V>, b: Iter<'a, V>, f: &mut Differs<'_, 'a, V>)
 }
 
 /// A sorted map by object id whose clones share what they have in common ([module docs](self)).
+pub type IdMap<V> = IdTree<Vec<(ObjectId, V)>>;
+
+/// The tree under [`IdMap`], over leaves of any layout ([module docs](self)).
 #[derive(Clone)]
-pub struct IdMap<V: Row> {
-    root: Option<Arc<Node<V>>>,
+pub struct IdTree<L: Leaf> {
+    root: Option<Arc<Node<L>>>,
 }
 
-impl<V: Row> Default for IdMap<V> {
-    fn default() -> IdMap<V> {
-        IdMap { root: None }
+impl<L: Leaf> Default for IdTree<L> {
+    fn default() -> IdTree<L> {
+        IdTree { root: None }
     }
 }
 
-impl<V: Row> IdMap<V> {
-    pub fn new() -> IdMap<V> {
-        IdMap::default()
+impl<L: Leaf> IdTree<L> {
+    pub fn new() -> IdTree<L> {
+        IdTree::default()
+    }
+
+    /// The tree of `rows`: any number of them, in id order, no id twice.
+    pub fn of(rows: L) -> IdTree<L> {
+        debug_assert!((1..rows.rows()).all(|i| rows.id(i - 1) < rows.id(i)), "in id order, no id twice");
+        IdTree { root: (rows.rows() > 0).then(|| Arc::new(Node::build(rows))) }
     }
 
     pub fn len(&self) -> usize {
@@ -545,11 +734,11 @@ impl<V: Row> IdMap<V> {
     }
 
     /// The sum of every row. O(1).
-    pub fn sum(&self) -> V::Sum {
-        self.root.as_ref().map_or_else(V::Sum::default, |n| n.sum())
+    pub fn sum(&self) -> L::Sum {
+        self.root.as_ref().map_or_else(L::Sum::default, |n| Node::sum(n))
     }
 
-    pub fn get(&self, id: &ObjectId) -> Option<&V> {
+    pub fn get(&self, id: &ObjectId) -> Option<L::Ref<'_>> {
         self.root.as_ref()?.get(*id)
     }
 
@@ -557,56 +746,33 @@ impl<V: Row> IdMap<V> {
         self.get(id).is_some()
     }
 
-    /// Sets `id`'s row, and gives the one it replaces.
-    pub fn insert(&mut self, id: ObjectId, value: V) -> Option<V> {
-        match &mut self.root {
-            Some(n) => Node::insert(n, id, value),
-            None => {
-                self.root = Some(Arc::new(Node::leaf(vec![(id, value)])));
-                None
+    /// How many rows come before `id`, whether it has one or not.
+    pub fn rank(&self, id: &ObjectId) -> usize {
+        let key = id.to_u128();
+        let (mut before, mut node) = (0, self.root.as_deref());
+        while let Some(n) = node {
+            visit();
+            match n {
+                Node::Leaf { rows, .. } => return before + rows.find(*id).unwrap_or_else(|at| at),
+                Node::Branch(b) if head(key, b.at) > b.head => return before + b.len,
+                Node::Branch(b) if head(key, b.at) < b.head => return before,
+                Node::Branch(b) => {
+                    let from = usize::from(b.cover[digit(key, b.at)]);
+                    before += b.kids[..from].iter().flatten().map(|k| k.len()).sum::<usize>();
+                    node = b.kids[from].as_deref();
+                }
             }
         }
+        before
     }
 
-    /// Takes `id`'s row out. Copies nothing if it has none.
-    pub fn remove(&mut self, id: &ObjectId) -> Option<V> {
-        if !self.contains_key(id) {
-            return None;
-        }
-        let root = self.root.as_mut()?;
-        let old = Node::remove(root, *id);
-        if root.len() == 0 {
-            self.root = None;
-        }
-        Some(old)
-    }
-
-    /// The rows, in id order.
-    pub fn iter(&self) -> Iter<'_, V> {
-        self.root.as_ref().map_or_else(|| Iter { kids: Vec::new(), rows: [].iter(), left: 0 }, |n| n.iter())
-    }
-
-    /// The rows whose ids come after `id`, in id order, for a walk that goes on where it stopped. Costs the depth to begin.
-    pub fn iter_after(&self, id: ObjectId) -> Iter<'_, V> {
-        self.root.as_ref().map_or_else(|| Iter { kids: Vec::new(), rows: [].iter(), left: 0 }, |n| n.iter_after(id))
-    }
-
-    pub fn keys(&self) -> impl Iterator<Item = &ObjectId> {
-        self.iter().map(|(id, _)| id)
-    }
-
-    pub fn values(&self) -> impl Iterator<Item = &V> {
-        self.iter().map(|(_, v)| v)
-    }
-
-    /// The `n`th row in id order, from 0. Costs a walk down, so something that goes round a map a few rows at a time
-    /// needn't go over it.
-    pub fn nth(&self, mut n: usize) -> Option<(&ObjectId, &V)> {
+    /// The row with `n` rows before it.
+    pub fn nth(&self, mut n: usize) -> Option<(&ObjectId, L::Ref<'_>)> {
         let mut node = self.root.as_deref()?;
         loop {
             visit();
             match node {
-                Node::Leaf { rows, .. } => return rows.get(n).map(|(id, v)| (id, v)),
+                Node::Leaf { rows, .. } => return (n < rows.rows()).then(|| (rows.id(n), rows.value(n))),
                 Node::Branch(b) => {
                     node = b.kids.iter().flatten().find(|k| {
                         let here = n < k.len();
@@ -618,8 +784,65 @@ impl<V: Row> IdMap<V> {
         }
     }
 
+    /// Sets `id`'s row, and gives the one it replaces.
+    pub fn insert(&mut self, id: ObjectId, value: L::New<'_>) -> L::Old {
+        match &mut self.root {
+            Some(n) => Node::insert(n, id, value),
+            None => {
+                self.root = Some(Arc::new(Node::leaf(L::one(id, value))));
+                L::Old::default()
+            }
+        }
+    }
+
+    /// [`IdTree::leaf_mut`] for many rows at once: gives `f`, for each of `ids` (rising, none twice) that has a row, its
+    /// place in `ids`, the leaf and the row's place there. One pass over the tree, so what the rows have in common of their
+    /// ways is gone, copied and summed once. The leaf's ids must stay as they are. An id without a row is passed over, but
+    /// the leaf it would be in may be copied.
+    pub fn leaves_mut(&mut self, ids: &[ObjectId], mut f: impl FnMut(usize, &mut L, usize)) {
+        debug_assert!(ids.windows(2).all(|w| w[0] < w[1]), "rising, none twice");
+        if let Some(root) = self.root.as_mut().filter(|_| !ids.is_empty()) {
+            Node::leaves_mut(root, ids, 0, &mut f);
+        }
+    }
+
+    /// Takes `id`'s row out. Copies nothing if it has none.
+    pub fn remove(&mut self, id: &ObjectId) -> L::Old {
+        if !self.contains_key(id) {
+            return L::Old::default();
+        }
+        let root = self.root.as_mut().expect("it has the id");
+        let old = Node::remove(root, *id);
+        if root.len() == 0 {
+            self.root = None;
+        }
+        old
+    }
+
+    /// The rows, in id order.
+    pub fn iter(&self) -> Iter<'_, L> {
+        self.root.as_ref().map_or_else(Iter::default, |n| n.iter())
+    }
+
+    /// The rows whose ids come after `id`, in id order, for a walk that goes on where it stopped. Costs the depth to begin.
+    pub fn iter_after(&self, id: ObjectId) -> Iter<'_, L> {
+        let mut it = self.iter();
+        if it.seek(id).is_some() {
+            it.next();
+        }
+        it
+    }
+
+    pub fn keys(&self) -> impl Iterator<Item = &ObjectId> {
+        self.iter().map(|(id, _)| id)
+    }
+
+    pub fn values(&self) -> impl Iterator<Item = L::Ref<'_>> {
+        self.iter().map(|(_, v)| v)
+    }
+
     /// Whether the two are one map: the same nodes, so nothing differs. False for equal maps built apart.
-    pub fn ptr_eq(&self, other: &IdMap<V>) -> bool {
+    pub fn ptr_eq(&self, other: &IdTree<L>) -> bool {
         match (&self.root, &other.root) {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
             (None, None) => true,
@@ -630,13 +853,17 @@ impl<V: Row> IdMap<V> {
     /// Gives `f` every row only one of the two maps has, and every row whose values aren't the same ([`Row::same`]), in
     /// id order: its id, its value here and its value in `other`. What the maps share is passed over, so between a map
     /// and one edited from a clone of it this costs what the edits touched.
-    pub fn diff<'a>(&'a self, other: &'a IdMap<V>, mut f: impl FnMut(ObjectId, Option<&'a V>, Option<&'a V>)) {
+    pub fn diff<'a>(
+        &'a self,
+        other: &'a IdTree<L>,
+        mut f: impl FnMut(ObjectId, Option<L::Ref<'a>>, Option<L::Ref<'a>>),
+    ) {
         diff(self.root.as_ref(), other.root.as_ref(), &mut f);
     }
 
     /// Gives `f`, in id order, the rows whose sum `want` holds for, asking each node first. `want` must hold for a sum
     /// whenever it holds for a part of it ("some row is of this kind").
-    pub fn visit_if<'a>(&'a self, want: impl Fn(&V::Sum) -> bool, mut f: impl FnMut(ObjectId, &'a V)) {
+    pub fn visit_if<'a>(&'a self, want: impl Fn(&L::Sum) -> bool, mut f: impl FnMut(ObjectId, L::Ref<'a>)) {
         if let Some(n) = &self.root {
             n.visit_if(&want, &mut f);
         }
@@ -645,10 +872,13 @@ impl<V: Row> IdMap<V> {
     /// The nodes with their digit, head and ids, for tests that the shape follows from the ids.
     #[cfg(test)]
     fn shape(&self) -> String {
-        fn go<V: Row>(n: &Node<V>, out: &mut String) {
+        fn go<L: Leaf>(n: &Node<L>, out: &mut String) {
             match n {
                 Node::Leaf { rows, .. } => {
-                    out.push_str(&format!("[{:?}]", rows.iter().map(|(id, _)| id.to_u128()).collect::<Vec<_>>()));
+                    out.push_str(&format!(
+                        "[{:?}]",
+                        (0..rows.rows()).map(|i| rows.id(i).to_u128()).collect::<Vec<_>>()
+                    ));
                 }
                 Node::Branch(b) => {
                     out.push_str(&format!("({} {:x} {} {:?}:", b.at, b.head, b.len, b.cover));
@@ -668,6 +898,36 @@ impl<V: Row> IdMap<V> {
     }
 }
 
+impl<L: Leaf<Sum = ()>> IdTree<L> {
+    /// The leaf with `id`'s row and the row's place in it, to write its value in place; `None`, with nothing copied, if
+    /// there is none. The leaf's ids must stay as they are. Only where nodes keep no sum, which a write would leave
+    /// behind.
+    pub fn leaf_mut(&mut self, id: &ObjectId) -> Option<(&mut L, usize)> {
+        if !self.contains_key(id) {
+            return None;
+        }
+        Some(Node::leaf_mut(self.root.as_mut()?, *id))
+    }
+}
+
+impl<V: Row> IdMap<V> {
+    /// Sets the rows of many ids (rising, none twice). Those that replace a row go in together, so what their ways through
+    /// the tree have in common is gone, copied and summed once.
+    pub fn insert_all(&mut self, rows: impl IntoIterator<Item = (ObjectId, V)>) {
+        let (ids, mut new): (Vec<ObjectId>, Vec<Option<V>>) = rows.into_iter().map(|(id, v)| (id, Some(v))).unzip();
+        self.leaves_mut(&ids, |k, leaf, i| {
+            if let Some(v) = new[k].take() {
+                leaf[i].1 = v;
+            }
+        });
+        for (id, v) in ids.into_iter().zip(new) {
+            if let Some(v) = v {
+                self.insert(id, v);
+            }
+        }
+    }
+}
+
 impl<V: Row> FromIterator<(ObjectId, V)> for IdMap<V> {
     /// In any order; of rows with the same id the last one stays.
     fn from_iter<I: IntoIterator<Item = (ObjectId, V)>>(rows: I) -> IdMap<V> {
@@ -675,7 +935,7 @@ impl<V: Row> FromIterator<(ObjectId, V)> for IdMap<V> {
         if !rows.windows(2).all(|w| w[0].0 < w[1].0) {
             rows = rows.into_iter().collect::<std::collections::BTreeMap<_, _>>().into_iter().collect();
         }
-        IdMap { root: (!rows.is_empty()).then(|| Arc::new(Node::build(rows))) }
+        IdTree::of(rows)
     }
 }
 
@@ -692,54 +952,130 @@ impl<V: Row + fmt::Debug> fmt::Debug for IdMap<V> {
     }
 }
 
-impl<'a, V: Row> IntoIterator for &'a IdMap<V> {
-    type Item = (&'a ObjectId, &'a V);
-    type IntoIter = Iter<'a, V>;
-    fn into_iter(self) -> Iter<'a, V> {
+impl<'a, L: Leaf> IntoIterator for &'a IdTree<L> {
+    type Item = (&'a ObjectId, L::Ref<'a>);
+    type IntoIter = Iter<'a, L>;
+    fn into_iter(self) -> Iter<'a, L> {
         self.iter()
     }
 }
 
-/// [`IdMap::iter`]'s rows.
-pub struct Iter<'a, V: Row> {
-    /// The children still to come, of each branch on the way down.
-    kids: Vec<std::slice::Iter<'a, Option<Arc<Node<V>>>>>,
-    rows: std::slice::Iter<'a, (ObjectId, V)>,
+/// [`IdMap::iter`]'s rows. It stands at one row, or at the end ([`Iter::peek`]), and can jump ahead ([`Iter::seek`]).
+#[derive(Clone)]
+pub struct Iter<'a, L: Leaf> {
+    /// The way down to the leaf it is in.
+    way: Vec<Level<'a, L>>,
+    /// The leaf, and the place in it of the row it stands at.
+    leaf: Option<(&'a L, usize)>,
     left: usize,
 }
 
-impl<'a, V: Row> Iter<'a, V> {
-    fn over(kids: &'a [Option<Arc<Node<V>>>]) -> Iter<'a, V> {
+/// One branch on an [`Iter`]'s way down.
+#[derive(Clone)]
+struct Level<'a, L: Leaf> {
+    /// `None` for a part of a branch ([`Iter::over`]), which nothing seeks in.
+    branch: Option<&'a Branch<L>>,
+    kids: &'a [Option<Arc<Node<L>>>],
+    /// The next child to go to.
+    next: usize,
+}
+
+impl<L: Leaf> Default for Iter<'_, L> {
+    fn default() -> Self {
+        Iter { way: Vec::new(), leaf: None, left: 0 }
+    }
+}
+
+impl<'a, L: Leaf> Iter<'a, L> {
+    fn over(kids: &'a [Option<Arc<Node<L>>>]) -> Iter<'a, L> {
         let left = kids.iter().flatten().map(|k| k.len()).sum();
-        Iter { kids: vec![kids.iter()], rows: [].iter(), left }
+        let mut it = Iter { way: vec![Level { branch: None, kids, next: 0 }], leaf: None, left };
+        it.settle();
+        it
     }
 
-    fn enter(&mut self, node: &'a Node<V>) {
+    fn enter(&mut self, node: &'a Node<L>) {
         visit();
         match node {
-            Node::Leaf { rows, .. } => self.rows = rows.iter(),
-            Node::Branch(b) => self.kids.push(b.kids.iter()),
+            Node::Leaf { rows, .. } => self.leaf = Some((rows, 0)),
+            Node::Branch(b) => self.way.push(Level { branch: Some(b), kids: &b.kids, next: 0 }),
+        }
+    }
+
+    /// Past the end of a leaf: on to the next one.
+    fn settle(&mut self) {
+        while self.leaf.is_none_or(|(rows, i)| i == rows.rows()) {
+            self.leaf = None;
+            let Some(level) = self.way.last_mut() else { return };
+            match level.kids.get(level.next) {
+                Some(kid) => {
+                    level.next += 1;
+                    if let Some(k) = kid {
+                        self.enter(k);
+                    }
+                }
+                None => {
+                    self.way.pop();
+                }
+            }
+        }
+    }
+
+    /// The row it stands at, which [`Iterator::next`] gives.
+    pub fn peek(&self) -> Option<(&'a ObjectId, L::Ref<'a>)> {
+        self.leaf.map(|(rows, i)| (rows.id(i), rows.value(i)))
+    }
+
+    /// Goes ahead to the first row of `id` or of a later one, and gives the value if it is `id`'s. The rows before it are
+    /// passed for good, so ids are asked for in rising order. It costs the way through the tree from here to there, not
+    /// the rows between.
+    pub fn seek(&mut self, id: ObjectId) -> Option<L::Ref<'a>> {
+        let key = id.to_u128();
+        loop {
+            // In this leaf, or past all of it.
+            if let Some((rows, i)) = self.leaf {
+                let to = rows.find(id).unwrap_or_else(|to| to).max(i);
+                self.left -= to - i;
+                if to < rows.rows() {
+                    self.leaf = Some((rows, to));
+                    return Some((rows.id(to), rows.value(to))).filter(|(at, _)| **at == id).map(|(_, v)| v);
+                }
+                self.leaf = None;
+            }
+            let level = self.way.last_mut()?;
+            let from = level.next;
+            level.next = match level.branch {
+                Some(b) if head(key, b.at) == b.head => from.max(usize::from(b.cover[digit(key, b.at)])),
+                Some(b) if head(key, b.at) > b.head => FAN,
+                _ => from,
+            };
+            self.left -= level.kids[from..level.next].iter().flatten().map(|k| k.len()).sum::<usize>();
+            match level.kids.get(level.next) {
+                Some(kid) => {
+                    level.next += 1;
+                    if let Some(k) = kid {
+                        self.enter(k);
+                    }
+                }
+                None => {
+                    self.way.pop();
+                }
+            }
         }
     }
 }
 
-impl<'a, V: Row> Iterator for Iter<'a, V> {
-    type Item = (&'a ObjectId, &'a V);
+impl<'a, L: Leaf> Iterator for Iter<'a, L> {
+    type Item = (&'a ObjectId, L::Ref<'a>);
 
     fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            if let Some((id, v)) = self.rows.next() {
-                self.left -= 1;
-                return Some((id, v));
-            }
-            match self.kids.last_mut()?.next() {
-                Some(Some(k)) => self.enter(k),
-                Some(None) => {}
-                None => {
-                    self.kids.pop();
-                }
-            }
+        let at = self.peek()?;
+        self.left -= 1;
+        if let Some((_, i)) = &mut self.leaf {
+            *i += 1;
         }
+        self.settle();
+        Some(at)
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -747,8 +1083,8 @@ impl<'a, V: Row> Iterator for Iter<'a, V> {
     }
 }
 
-impl<V: Row> ExactSizeIterator for Iter<'_, V> {}
-impl<V: Row> FusedIterator for Iter<'_, V> {}
+impl<L: Leaf> ExactSizeIterator for Iter<'_, L> {}
+impl<L: Leaf> FusedIterator for Iter<'_, L> {}
 
 #[cfg(test)]
 mod tests {
@@ -886,6 +1222,18 @@ mod tests {
         }
     }
 
+    /// Every look-up by id counts, and nothing else does.
+    #[test]
+    fn a_look_up_counts_the_nodes_it_passes() {
+        let map: IdMap<V> = (1..=500u128).map(|n| (ObjectId::from_u128(n), V(1))).collect();
+        let (walked, from) = (visits(), looked());
+        assert!(map.contains_key(&ObjectId::from_u128(7)) && map.get(&ObjectId::from_u128(900)).is_none());
+        let passed = looked() - from;
+        assert!((2..=20).contains(&passed) && visits() == walked, "{passed}");
+        let (rows, from) = (map.iter().count(), looked());
+        assert_eq!((rows, looked()), (500, from), "a walk isn't a look-up");
+    }
+
     /// The point of it: an edit of a clone, the comparison after it, and the search for a rare row walk as many nodes in
     /// a map of 64,000 rows as in one of 250, but for the tree's depth.
     #[test]
@@ -977,7 +1325,7 @@ mod tests {
     /// An edit makes new nodes on its path only, a new branch near the root included: every other node is the same `Arc`.
     #[test]
     fn an_edit_shares_every_node_off_its_path() {
-        fn nodes(n: &Arc<Node<V>>, out: &mut std::collections::BTreeSet<usize>) {
+        fn nodes(n: &Arc<Node<Vec<(ObjectId, V)>>>, out: &mut std::collections::BTreeSet<usize>) {
             out.insert(Arc::as_ptr(n) as usize);
             if let Node::Branch(b) = &**n {
                 b.kids.iter().flatten().for_each(|k| nodes(k, out));
@@ -1010,6 +1358,165 @@ mod tests {
         }
     }
 
+    /// A walk that jumps ahead gives what a search from the top gives, and stands at the next row, whatever the ids.
+    #[test]
+    fn a_walk_that_jumps_finds_the_same_rows() {
+        for kind in 0..4 {
+            let mut r = Rng(700 + kind as u64);
+            let truth: BTreeMap<ObjectId, V> = (0..300).map(|n| (id(kind, &mut r), V(n))).collect();
+            let map: IdMap<V> = truth.iter().map(|(a, b)| (*a, *b)).collect();
+            for wanted in [1, 3, 40, 400] {
+                let mut ask: Vec<ObjectId> = (0..wanted).map(|_| id(kind, &mut r)).collect();
+                ask.extend([ObjectId::from_u128(0), ObjectId::from_u128(3 << 100)]);
+                ask.sort_unstable();
+                let mut walk = map.iter();
+                // The last row given by `next`: passed for good.
+                let mut given = None;
+                for i in ask {
+                    let n = map.rank(&i);
+                    assert_eq!((n, map.nth(n)), (truth.range(..i).count(), truth.range(i..).next()));
+                    let rest = || truth.range(i..).filter(|(at, _)| Some(**at) > given);
+                    assert_eq!(walk.seek(i), truth.get(&i).filter(|_| Some(i) > given), "kind {kind}, {i:?}");
+                    assert_eq!(walk.peek(), rest().next());
+                    assert_eq!(walk.len(), rest().count());
+                    assert!(walk.clone().eq(rest()));
+                    if r.below(4) == 0 {
+                        let next = rest().next();
+                        assert_eq!(walk.next(), next);
+                        given = next.map(|(at, _)| *at).or(given);
+                    }
+                }
+                assert_eq!(walk.seek(ObjectId::from_u128(u128::MAX)), None);
+            }
+        }
+    }
+
+    /// The rows of a few among many cost those few.
+    #[test]
+    fn a_jump_passes_over_what_lies_between() {
+        let ids: Vec<ObjectId> = (1..=64_000u128).map(ObjectId::from_u128).collect();
+        let map: IdMap<V> = ids.iter().map(|&i| (i, V(1))).collect();
+        let from = visits();
+        let mut walk = map.iter();
+        for n in [5, 30_000, 63_999] {
+            assert_eq!(walk.seek(ids[n]), Some(&V(1)));
+        }
+        assert!(visits() - from < 3 * 20, "{}", visits() - from);
+    }
+
+    /// A row written in place, in a clone: only the clone has it.
+    #[test]
+    fn a_row_written_in_place_stays_in_its_own_copy() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        struct Plain(u64);
+        impl Row for Plain {
+            type Sum = ();
+            fn sum(&self) {}
+            fn same(&self, other: &Plain) -> bool {
+                self == other
+            }
+        }
+        let at = |n: u128| ObjectId::from_u128(n);
+        let map: IdMap<Plain> = (1..=500u128).map(|n| (at(n), Plain(0))).collect();
+        let mut edited = map.clone();
+        assert!(
+            edited.leaf_mut(&at(501)).is_none() && edited.ptr_eq(&map),
+            "nothing copied for a row that isn't there"
+        );
+        let (leaf, i) = edited.leaf_mut(&at(77)).expect("it is there");
+        leaf[i].1 = Plain(9);
+        assert_eq!((edited.get(&at(77)), map.get(&at(77))), (Some(&Plain(9)), Some(&Plain(0))));
+        let mut found = Vec::new();
+        map.diff(&edited, |id, _, _| found.push(id));
+        assert_eq!(found, [at(77)]);
+    }
+
+    #[test]
+    fn the_nth_row_is_the_one_a_walk_comes_to() {
+        for kind in 0..4 {
+            let mut r = Rng(900 + kind as u64);
+            let map: IdMap<V> = (0..500).map(|n| (id(kind, &mut r), V(n))).collect();
+            assert!(map.iter().enumerate().all(|(n, row)| map.nth(n) == Some(row)), "kind {kind}");
+            assert_eq!(map.nth(map.len()), None);
+        }
+        assert_eq!(IdMap::<V>::new().nth(0), None);
+    }
+
+    /// Many rows set together are the rows set one by one, sums and shape included, and a copy keeps its own.
+    #[test]
+    fn many_rows_set_together_are_the_rows_set_one_by_one() {
+        for kind in 0..4 {
+            let mut r = Rng(1300 + kind as u64);
+            let truth: BTreeMap<ObjectId, V> = (0..300).map(|n| (id(kind, &mut r), V(n))).collect();
+            let map: IdMap<V> = truth.iter().map(|(a, b)| (*a, *b)).collect();
+            for wanted in [0, 1, 3, 40, 400] {
+                // Some of the rows, some new ones, and the first and last id there can be.
+                let mut set: BTreeMap<ObjectId, V> = (0..wanted).map(|n| (id(kind, &mut r), V(1_000 + n))).collect();
+                for n in 0..wanted {
+                    let (at, _) = map.nth(r.below(map.len() as u64) as usize).expect("a row");
+                    set.insert(*at, V(2_000 + n));
+                }
+                set.extend([0, u128::MAX].map(|n| (ObjectId::from_u128(n), V(3))));
+                let (mut together, mut now) = (map.clone(), truth.clone());
+                together.insert_all(set.iter().map(|(a, b)| (*a, *b)));
+                now.extend(set);
+                check(&together, &now);
+                check(&map, &truth);
+            }
+            let mut none = IdMap::new();
+            none.insert_all(truth.iter().map(|(a, b)| (*a, *b)));
+            check(&none, &truth);
+        }
+    }
+
+    /// Each node is gone to once, however many of the rows lie below it.
+    #[test]
+    fn rows_set_together_go_to_each_node_once() {
+        let ids: Vec<ObjectId> = (1..=1_000u128).map(ObjectId::from_u128).collect();
+        let mut map: IdMap<V> = ids.iter().map(|&i| (i, V(1))).collect();
+        let nodes = {
+            let from = visits();
+            map.iter().for_each(drop);
+            visits() - from
+        };
+        let from = visits();
+        map.insert_all(ids.iter().map(|&i| (i, V(2))));
+        assert_eq!(visits() - from, nodes);
+    }
+
+    /// Many rows written in one pass are the rows one write each gives, whatever the ids, and a copy keeps its own.
+    #[test]
+    fn many_rows_written_in_one_pass_are_the_rows_written_one_by_one() {
+        let leaf = |m: &IdMap<ObjectId>| m.iter().map(|(a, b)| (*a, *b)).collect::<Vec<_>>();
+        for kind in 0..4 {
+            let mut r = Rng(1200 + kind as u64);
+            let rows: IdMap<ObjectId> = (0..300).map(|_| id(kind, &mut r)).map(|i| (i, i)).collect();
+            let was = leaf(&rows);
+            for wanted in [0, 1, 3, 40, 400] {
+                // Some of the rows, and ids that have none.
+                let mut ask: Vec<ObjectId> = (0..wanted).map(|_| id(kind, &mut r)).collect();
+                ask.extend((0..wanted).map(|_| rows.nth(r.below(rows.len() as u64) as usize).expect("a row").0));
+                ask.extend([ObjectId::from_u128(0), ObjectId::from_u128(3 << 100), ObjectId::from_u128(u128::MAX)]);
+                ask.sort_unstable();
+                ask.dedup();
+                let (mut once, mut each) = (rows.clone(), rows.clone());
+                let new = |k: usize| ObjectId::from_u128(k as u128 + 7);
+                let mut seen = Vec::new();
+                once.leaves_mut(&ask, |k, leaf, i| {
+                    assert_eq!(leaf[i].0, ask[k]);
+                    leaf[i].1 = new(k);
+                    seen.push(k);
+                });
+                assert!(seen.iter().copied().eq((0..ask.len()).filter(|&k| rows.contains_key(&ask[k]))), "kind {kind}");
+                for &k in &seen {
+                    each.insert(ask[k], new(k));
+                }
+                assert_eq!(leaf(&once), leaf(&each), "kind {kind}, {wanted}");
+                assert_eq!(leaf(&rows), was, "the copy it was made from is as it was");
+            }
+        }
+    }
+
     /// A row written with the value it had, in an unshared copy of its leaf: no difference.
     #[test]
     fn a_row_written_with_its_old_value_is_no_difference() {
@@ -1022,16 +1529,5 @@ mod tests {
         assert!(differs(&map, &again).is_empty());
         again.insert(ObjectId::from_u128(8), V(0));
         assert_eq!(differs(&map, &again), [(ObjectId::from_u128(8), Some(V(8)), Some(V(0)))]);
-    }
-
-    #[test]
-    fn the_nth_row_is_the_one_a_walk_comes_to() {
-        for kind in 0..4 {
-            let mut r = Rng(900 + kind as u64);
-            let map: IdMap<V> = (0..500).map(|n| (id(kind, &mut r), V(n))).collect();
-            assert!(map.iter().enumerate().all(|(n, row)| map.nth(n) == Some(row)), "kind {kind}");
-            assert_eq!(map.nth(map.len()), None);
-        }
-        assert_eq!(IdMap::<V>::new().nth(0), None);
     }
 }

@@ -165,7 +165,7 @@ impl ScriptRunner for Mover {
                 out.missing.push(s.asset);
                 continue;
             }
-            let tagged: Vec<ObjectId> = store.column_raw(tag_desc(&s.version).id()).0.to_vec();
+            let tagged: Vec<ObjectId> = store.rows(tag_desc(&s.version).id()).map(|(id, _)| id).collect();
             if stage == Stage::LogicPostPhysics {
                 for &object in &tagged {
                     let bytes = w.frame.0.to_le_bytes().to_vec();
@@ -485,7 +485,7 @@ impl ScriptRunner for Popper {
             return out;
         }
         for s in scripts {
-            for object in store.column_raw(tag_desc(&s.version).id()).0.to_vec() {
+            for object in store.rows(tag_desc(&s.version).id()).map(|(id, _)| id).collect::<Vec<_>>() {
                 let event =
                     ScriptEvent { asset: s.asset, system: "popper".into(), name: "pop".into(), object, bytes: vec![] };
                 out.events.push(event);
@@ -658,6 +658,7 @@ fn rows_of(w: &World) -> Vec<ScriptRow> {
         version: m.v(),
         components: m.components.clone(),
         born: m.born,
+        activated: m.activate_at,
     };
     w.modules().iter().map(row).collect()
 }
@@ -671,6 +672,7 @@ fn fixture_of(w: &World) -> Fixture {
         version: v1(),
         components: vec![tag()],
         born: Frame(0),
+        activated: Frame(0),
     });
     Fixture { store: w.store().clone(), scripts, line: LineId::origin(), rate_hz: 60, frames: 8 }
 }
@@ -1601,6 +1603,7 @@ mod lamp {
                 pins: &std::sync::Arc::default(),
                 modules: None,
                 members: &Default::default(),
+                touches: true,
             };
             let pre = r.run_stage(Stage::LogicPrePhysics, &fx.scripts, &mut store, &world);
             let post = r.run_stage(Stage::LogicPostPhysics, &fx.scripts, &mut store, &world);
@@ -1629,7 +1632,7 @@ mod lamp {
                 run::component_desc(c, script_component_id(&v(), &c.name, fields).unwrap()).unwrap()
             };
             let descs: Vec<ComponentDesc> =
-                m.components.iter().filter(|c| !c.name.starts_with("pe.")).map(desc).collect();
+                m.components.iter().filter(|c| pe_logic::manifest::is_own(&c.name)).map(desc).collect();
             let id_of = |name: &str| descs.iter().find(|d| d.name() == name).expect("a tally component").id();
             let mut w = floor_and_ball();
             let keys = keys();
@@ -1761,7 +1764,7 @@ mod lamp {
             let module = script.module_hash();
             let manifest = run::read_manifest(&script).unwrap();
             let mut components = vec![tag_desc(&v())];
-            for component in manifest.components.iter().filter(|c| !c.name.starts_with("pe.")) {
+            for component in manifest.components.iter().filter(|c| pe_logic::manifest::is_own(&c.name)) {
                 let fields = run::component_desc(component, ComponentId(0)).unwrap().fields().to_vec();
                 let id = script_component_id(&v(), &component.name, fields).unwrap();
                 components.push(run::component_desc(component, id).unwrap());
@@ -1868,7 +1871,7 @@ mod lamp {
             let module = runner.insert(wasm).expect("the tally loads");
             let s = Settings::default();
             let m = run::read_manifest(&Script::load(&runtime::engine(&s).unwrap(), s, wasm).unwrap()).unwrap();
-            let own = m.components.iter().filter(|c| !c.name.starts_with("pe."));
+            let own = m.components.iter().filter(|c| pe_logic::manifest::is_own(&c.name));
             let desc = |c: &pe_logic::manifest::Component| {
                 let fields = run::component_desc(c, ComponentId(0)).unwrap().fields().to_vec();
                 run::component_desc(c, script_component_id(&v(), &c.name, fields).unwrap()).unwrap()
@@ -2038,6 +2041,7 @@ mod lamp {
                 pins: &std::sync::Arc::default(),
                 modules: None,
                 members: &members,
+                touches: true,
             };
             let mut r = runner();
             let pre = r.run_stage(Stage::LogicPrePhysics, &fx.scripts, &mut store, &world);
@@ -2045,6 +2049,84 @@ mod lamp {
             assert!(pre.report.faults.is_empty(), "{:?}", pre.report.faults);
             let post = r.run_stage(Stage::LogicPostPhysics, &fx.scripts, &mut store, &world);
             assert_eq!(post.report.faults.len(), 1, "{:?}", post.report.faults);
+        });
+    }
+
+    /// The budget of work a step's scripts share (logic.md 4.5), with pe-logic's `busy`: an edit makes its object count
+    /// far more, the budget runs out in that very step, and the script stops there. An earlier delete of that object,
+    /// arriving late, undoes the stop; the edit, arriving late, brings it at the same step. Either way every machine
+    /// has the same roots.
+    #[test]
+    fn a_script_stopped_for_too_much_work_is_stopped_at_the_same_step_after_a_rollback() {
+        big_stack(|| {
+            const HEAVY: u128 = 92;
+            static W: OnceLock<Vec<u8>> = OnceLock::new();
+            let wasm = W.get_or_init(|| {
+                let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../pe-logic/tests/scripts/busy");
+                let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("scripts");
+                pe_logic::build::build(&toolchain(), &dir, &pe_logic::build::engine_sdk(), &target, true)
+                    .unwrap_or_else(|e| panic!("{e}"))
+            });
+            let runner = || {
+                let run = RunSettings { fuel_per_step: 4_000_000, fuel_per_call: 3_900_000, ..RunSettings::default() };
+                let mut r = LogicRunner::new(Settings::default(), run).expect("a runner");
+                r.insert(wasm).expect("the busy script loads");
+                Box::new(r)
+            };
+            let d = runner().inbox().describe(wasm, &v()).unwrap_or_else(|e| panic!("{e}"));
+            let busy = d.components.iter().find(|c| c.name() == "Busy").expect("a component").id();
+            let keys = keys();
+            let mut b = EntryBuilder::new(&keys, 0);
+            let mut w = floor_and_ball();
+            let mut components = vec![tag_desc(&v())];
+            components.extend(d.components.iter().cloned());
+            let commit = tx(vec![
+                Op::Register { components, modes: vec![] },
+                Op::commit_script(AssetTarget::New(0), None, source(), Hash([1; 32]), Hash([2; 32]), d.module, 0),
+            ]);
+            applied(&w.apply_edit(Frame(0), &b.next(Class::Edit, Frame(0), Bytes::from(commit.encode()))).0);
+            assert_eq!(w.end_frame(Frame(0)).activated.len(), 1, "active from frame 1 (6.2a)");
+            w.create(oid(HEAVY), None, MemberKey([1; 32]), GENESIS).expect("an object");
+            let set = |component, bytes| Op::SetRow {
+                id: Target::Existing(oid(HEAVY)),
+                row: Row { component, instance: 0, bytes },
+            };
+            let spins = |n: u32| set(busy, [n, 0, 0].iter().flat_map(|x| x.to_le_bytes()).collect());
+            let rows = vec![spins(10), set(tag_desc(&v()).id(), vec![])];
+            applied(&w.apply_edit(Frame(0), &edit(&mut b, 0, rows)).0);
+
+            // Either stage's count fits by itself; the two together don't.
+            let delete = edit(&mut b, 12, vec![Op::Delete { id: Target::Existing(oid(HEAVY)) }]);
+            let grow = edit(&mut b, 20, vec![spins(200_000)]);
+            let stopped = |r: &ReplicaImpl<PeWorld>| r.world().world().modules()[&asset()].faulted;
+            for (first, late, stops) in [(vec![grow.clone()], delete.clone(), false), (vec![], grow.clone(), true)] {
+                let mut all = Source::default();
+                let mut s = Source::default();
+                for e in &first {
+                    all.add(e.clone());
+                    s.add(e.clone());
+                }
+                all.add(late.clone());
+                let mut knew = replica_of(w.clone()).with_runner(runner());
+                knew.advance(Frame(48), &mut all);
+                assert_eq!(
+                    stopped(&knew).map(|(f, code)| ((20..=21).contains(&f.0), code)),
+                    stops.then_some((true, 1))
+                );
+                let mut r = replica_of(w.clone()).with_runner(runner());
+                r.advance(Frame(30), &mut s);
+                assert_eq!(stopped(&r).is_some(), !stops, "with what it knew then");
+                if !stops {
+                    let why = r.script_notes().faults[&asset()].clone();
+                    assert!(why.starts_with("all the scripts here did more work"), "{why}");
+                }
+                s.add(late);
+                let adv = r.advance(Frame(48), &mut s);
+                assert!(adv.rolled_back_to.is_some_and(|f| f.0 <= 20), "rolled back: {adv:?}");
+                assert_eq!(stopped(&r), stopped(&knew));
+                assert_eq!((knew.faults(), r.faults()), (0, 0));
+                assert_eq!(roots(&mut r, 48), roots(&mut knew, 48));
+            }
         });
     }
 
@@ -2110,6 +2192,7 @@ mod lamp {
                 pins: &no_pins,
                 modules: None,
                 members: &nobody,
+                touches: true,
             };
             assert!(inbox.load(b"not a module").is_err());
             let pre = r.run_stage(Stage::LogicPrePhysics, &fx.scripts, &mut store, &world(0));
@@ -2218,6 +2301,7 @@ mod lamp {
                 pins: &std::sync::Arc::default(),
                 modules: None,
                 members: &Default::default(),
+                touches: true,
             };
             let without: Vec<ScriptRow> = fx.scripts.iter().filter(|s| s.asset != asset()).cloned().collect();
             let mut stage = |scripts: &[ScriptRow]| {
@@ -2344,6 +2428,7 @@ mod lamp {
                 pins: &std::sync::Arc::default(),
                 modules: None,
                 members: &Default::default(),
+                touches: true,
             };
             let out = r.run_stage(Stage::LogicPrePhysics, &fx.scripts, &mut fx.store.clone(), &world);
             assert!(!r.holds(&d.module));
@@ -2376,14 +2461,21 @@ mod lamp {
             let mut registry = pe_world::components::engine_registry();
             let mut ids = vec![tag_desc(&v()).id()];
             registry.register(tag_desc(&v())).unwrap();
-            for c in m.components.iter().filter(|c| !c.name.starts_with("pe.")) {
+            for c in m.components.iter().filter(|c| pe_logic::manifest::is_own(&c.name)) {
                 let fields = run::component_desc(c, ComponentId(0)).unwrap().fields().to_vec();
                 let d = run::component_desc(c, script_component_id(&v(), &c.name, fields).unwrap()).unwrap();
                 ids.push(d.id());
                 registry.register(d).unwrap();
             }
             ids.sort();
-            let row = ScriptRow { asset: [8; 32], module, version: v(), components: ids, born: Frame(0) };
+            let row = ScriptRow {
+                asset: [8; 32],
+                module,
+                version: v(),
+                components: ids,
+                born: Frame(0),
+                activated: Frame(0),
+            };
             let mut store = SimStore::new(Arc::new(registry), 1);
             let faulted = BTreeSet::new();
             let guard: pe_world::script::StageGuard = Arc::new(|_| false);
@@ -2400,6 +2492,7 @@ mod lamp {
                 pins: &std::sync::Arc::default(),
                 modules: None,
                 members: &Default::default(),
+                touches: true,
             };
             for stage in [Stage::LogicPrePhysics, Stage::LogicPostPhysics] {
                 let out = r.run_stage(stage, std::slice::from_ref(&row), &mut store, &world);
@@ -2664,7 +2757,9 @@ fn motion(r: &ReplicaImpl<PeWorld>) -> (Motion, Vec<[u8; 32]>) {
 /// frames, at every frame, also after a late entry rolled the second back over cuts: a box falls, is thrown up again by
 /// that entry, comes to rest and sleeps, another is made and the first is deleted, so rows come and go. The signed
 /// roots are the same. Red with the cuts between written only with their root: the script reads the last signature
-/// frame's rows. Red with a row's awake flag, or a new body's row, left to the root.
+/// frame's rows. Red with a row's awake flag, or a new body's row, left to the root. The same where signature frames'
+/// roots are taken off the step: a script reads a speed fresh at the signature frame at 48 too, on time and in a re-step.
+/// Red with nothing written there.
 #[test]
 fn a_script_reads_the_same_of_every_body_whether_its_machine_roots_the_cut_or_not() {
     const END: u64 = 240;
@@ -2691,15 +2786,20 @@ fn a_script_reads_the_same_of_every_body_whether_its_machine_roots_the_cut_or_no
     let deleted = edit(&mut b, 210, vec![Op::Delete { id: Target::Existing(oid(BALL)) }]);
     // Per frame: what the script may read, the digests, and where the marker is.
     type Seen = Vec<(Motion, Vec<[u8; 32]>, u64)>;
-    let run = |skip: bool, late: u64| -> (ReplicaImpl<PeWorld>, Seen) {
+    let run = |skip: bool, late: u64, off_step: bool| -> (ReplicaImpl<PeWorld>, Seen, BTreeMap<Frame, Hash>) {
         let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
         config.on_loop_cap = u64::MAX;
         config.cut_every = K;
         config.sig_every = 120;
         (config.skip_unsigned_roots, config.skip_replay_roots) = (skip, skip);
-        let mut r = ReplicaImpl::new(PeWorld::new(world.clone(), DomainId(0)), config)
+        if off_step {
+            (config.sig_every, config.on_loop_cap) = (48, 32);
+        }
+        let r = ReplicaImpl::new(PeWorld::new(world.clone(), DomainId(0)), config)
             .expect("a replica")
             .with_runner(Box::new(Census));
+        let mut r = if off_step { r.with_sig_check(true).with_sig_thread_inline() } else { r };
+        let mut signed = BTreeMap::new();
         let mut s = Source::default();
         let mut seen = Vec::new();
         for e in [&made, &deleted] {
@@ -2711,18 +2811,27 @@ fn a_script_reads_the_same_of_every_body_whether_its_machine_roots_the_cut_or_no
             }
             let adv = r.advance(Frame(f), &mut s);
             assert_eq!(adv.rolled_back_to.is_some(), f == late && late > 45, "{f}: {adv:?}");
+            signed.extend(r.sig_points_due(None, 64, &s).into_iter().map(|q| (q.frame, q.root)));
             let (rows, digests) = motion(&r);
             let x = r.world().world().store().get::<Transform>(oid(MARKER)).expect("the marker").pos[0];
             seen.push((rows, digests, x.to_bits()));
         }
         assert_eq!(r.faults(), 0);
-        (r, seen)
+        (r, seen, signed)
     };
-    let (every, want) = run(false, 45);
-    let (only, got) = run(true, 45);
+    let (every, want, _) = run(false, 45, false);
+    let (only, got, _) = run(true, 45, false);
     // Late by 15 frames, so the re-step goes over the cuts at 48 and 56.
-    let (rolled, back) = run(true, 60);
-    for (name, seen, from) in [("on time", &got, 1), ("rolled back", &back, 60)] {
+    let (rolled, back, _) = run(true, 60, false);
+    let (_, off, off_signed) = run(true, 45, true);
+    let (_, off_back, off_back_signed) = run(true, 60, true);
+    let runs = [
+        ("on time", &got, 1),
+        ("rolled back", &back, 60),
+        ("off the step", &off, 1),
+        ("off the step, rolled back", &off_back, 60),
+    ];
+    for (name, seen, from) in runs {
         for f in from..=END {
             let (a, b) = (&seen[f as usize - 1], &want[f as usize - 1]);
             assert_eq!(a.0, b.0, "{name}: what a script may read at {f}");
@@ -2747,6 +2856,10 @@ fn a_script_reads_the_same_of_every_body_whether_its_machine_roots_the_cut_or_no
         }
     }
     assert!(cuts().all(|f| every.live_root(Frame(f)).is_some()), "the other machine roots every cut");
+    for signed in [off_signed, off_back_signed] {
+        assert_eq!(signed.keys().map(|f| f.0).collect::<Vec<_>>(), [48, 96, 144, 192], "signed off the step");
+        assert!(signed.iter().all(|(f, root)| every.live_root(*f) == Some(*root)), "with the step's roots");
+    }
 }
 
 /// `ReplicaConfig::skip_unsigned_roots`, as a session has it, with a script added part-way (@coordinator-opus): the

@@ -133,19 +133,32 @@ impl SimStore {
     /// reached, and an index decides no verdict; @design-reviewer).
     pub fn index_in(&self, parent: ObjectId, id: ObjectId) -> Option<usize> {
         self.note(crate::StoreRead::Row(ComponentId::NODE, id));
+        if self.places.has(parent) {
+            return self.places.place(parent, id);
+        }
+        self.linked(parent).position(|c| c == id)
+    }
+
+    /// The children of `parent` by their links, with no read noted.
+    fn linked(&self, parent: ObjectId) -> impl Iterator<Item = ObjectId> + '_ {
         let quiet = |x: ObjectId| -> Node {
             self.row_quiet(ComponentId::NODE, x).map_or(Node::ROOT, |b| *bytemuck::from_bytes(b))
         };
         let mut at = quiet(parent).first_child;
-        let mut i = 0;
-        while let Some(c) = at.some() {
-            if c == id {
-                return Some(i);
-            }
+        std::iter::from_fn(move || {
+            let c = at.some()?;
             at = quiet(c).next_sibling;
-            i += 1;
+            Some(c)
+        })
+    }
+
+    /// Counts the children of `parent` out, if they aren't, for [`SimStore::index_in`]: the first edit in a folder after a
+    /// load walks it, no later one. No state.
+    pub fn list_places(&mut self, parent: ObjectId) {
+        if !self.places.has(parent) {
+            let children: Vec<ObjectId> = self.linked(parent).collect();
+            self.places.list(parent, children);
         }
-        None
     }
 
     pub fn children(&self, id: ObjectId) -> Children<'_> {
@@ -155,8 +168,7 @@ impl SimStore {
 
     /// Roots (objects without a parent), in id order.
     pub fn roots(&self) -> impl Iterator<Item = ObjectId> + '_ {
-        let (ids, nodes) = self.column::<Node>();
-        ids.iter().zip(nodes).filter(|(_, n)| n.parent.is_none()).map(|(&id, _)| id)
+        self.roots.keys().copied()
     }
 
     /// Whether `ancestor` is `id` or one of its ancestors.
@@ -175,6 +187,8 @@ impl SimStore {
     pub(crate) fn unlink(&mut self, id: ObjectId) {
         let n = self.node(id);
         let Some(p) = n.parent.some() else { return };
+        self.list_places(p);
+        self.places.remove(p, id);
         if let Some(prev) = n.prev_sibling.some() {
             let mut pn = self.node(prev);
             pn.next_sibling = n.next_sibling;
@@ -216,7 +230,7 @@ impl SimStore {
 
     /// The objects whose frame a move of `child` changes: `child` if it has a `Transform`, else the
     /// transformed objects below it.
-    fn moved_by(&self, child: ObjectId) -> Vec<ObjectId> {
+    pub(crate) fn moved_by(&self, child: ObjectId) -> Vec<ObjectId> {
         if self.has::<crate::Transform>(child) { vec![child] } else { self.frame_children(child) }
     }
 
@@ -275,8 +289,13 @@ impl SimStore {
     fn relink(&mut self, child: ObjectId, parent: Option<ObjectId>, index: Option<usize>) {
         self.unlink(child);
         let Some(p) = parent else { return };
-        // The sibling to insert before, if any.
-        let before = index.and_then(|i| self.children(p).nth(i));
+        self.list_places(p);
+        // The sibling to insert before, if any: the list is read, and of the children only that one.
+        let before = index.and_then(|i| {
+            self.note(crate::StoreRead::Children(p));
+            self.places.at(p, i)
+        });
+        self.places.insert(p, child, before);
         let mut cn = self.node(child);
         cn.parent = p;
         let mut pn = self.node(p);
@@ -329,7 +348,7 @@ impl SimStore {
     /// Every object depth-first: roots in id order, children in list order.
     pub fn depth_first(&self) -> Vec<ObjectId> {
         let roots: Vec<ObjectId> = self.roots().collect();
-        let mut out = Vec::with_capacity(self.objects().len());
+        let mut out = Vec::with_capacity(self.count(ComponentId::NODE));
         for r in roots {
             out.extend(self.subtree(r));
         }

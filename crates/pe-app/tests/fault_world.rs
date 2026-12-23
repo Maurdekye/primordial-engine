@@ -27,12 +27,13 @@ const K: u64 = 8;
 const CLOCK: MockClock = MockClock { rate: pe_seams::SimRate::DEFAULT, start: HostTime(1_000_000_000) };
 
 /// Every `WorldModel` method, as pe-replica's `world.rs` declares them.
-const METHODS: [&str; 67] = [
+const METHODS: [&str; 73] = [
     "ancestry",
     "ancestry_in",
     "apply",
     "begin_reads",
     "body",
+    "check_kept",
     "claims",
     "copy_objects_from",
     "copy_table_rows_from",
@@ -53,16 +54,21 @@ const METHODS: [&str; 67] = [
     "object_rows_of",
     "object_ids",
     "objects_in",
+    "is_physical",
     "is_pose",
     "phase",
     "physical",
+    "physical_changed",
     "physical_key",
+    "physical_mark",
     "physical_players",
+    "place_in_view",
     "players",
     "predicted_from",
     "preview_move",
     "preview_pose",
     "record_diff",
+    "report_touches",
     "reports_non_entry_writes",
     "reports_owners",
     "reports_reads",
@@ -389,6 +395,42 @@ fn through_pe_app_s_world_a_late_push_re_runs_masked_as_over_pe_world() {
     assert_eq!(fault.2, pe.2, "the same final roots");
     assert_eq!(fault.3, pe.3, "the same root log rows");
     assert_eq!(fault.4, pe.4, "the same faults");
+}
+
+/// A build's replica takes the root of a signature frame off the step, on a thread of its own: the step leaves none, and
+/// the frame is signed once the floor has passed it, with the root a replica takes that does it in the step. Red:
+/// `pe_app::world::threaded` without `with_sig_thread`, which would change nothing but bring back the long frame every 2 s.
+#[test]
+fn a_build_s_replica_takes_its_signature_roots_off_the_step() {
+    let mut config = config();
+    config.skip_unsigned_roots = true;
+    let sig = Frame(pe_seams::sig_interval(config.sig_every, K));
+    let run = |build: bool| {
+        let (world, mut s, late) = pushed_pit();
+        s.add(late);
+        let r = ReplicaImpl::new(FaultWorld::new(PeWorld::new(world, DomainId(0)), None), config.clone());
+        let mut r = r.expect("a replica");
+        if build {
+            r = pe_app::world::with_reruns(r);
+        }
+        r.set_on_loop_cap(0);
+        let (mut in_step, mut signed) = (None, None);
+        for f in (K..=sig.0 + 4 * K).step_by(K as usize) {
+            s.horizon = Some(Frame(f));
+            r.advance(Frame(f), &mut s);
+            if f == sig.0 {
+                in_step = r.live_root(sig);
+            }
+            r.finish_sig_roots();
+            let due = pe_seams::Replica::sig_points_due(&mut r, s.horizon, 64, &s);
+            signed = signed.or(due.into_iter().find(|q| q.frame == sig));
+        }
+        assert_eq!(r.faults(), 0);
+        (in_step, signed.expect("the frame is signed"))
+    };
+    let ((none, signed), (root, want)) = (run(true), run(false));
+    assert_eq!((none, root), (None, Some(want.root)), "a root in the step");
+    assert_eq!(signed, want);
 }
 
 /// The re-run threading fix (@neon-reviewer's Medium): a build's replica runs each re-run job on a thread of its own.

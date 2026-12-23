@@ -109,7 +109,7 @@ instructions, so turn it on only while you use it.
   default is 3.
 - **The game runs slower than before and you want to rule out its replay-cost measuring:** it's on by default
   (the end line's `replay_costs`), and `$env:PE_REPLAY_COSTS = 0` before starting turns it off. Its measured cost
-  is within noise.
+  is within noise. `all` measures more, for finding a fault, and makes every rollback 2 to 8 % slower.
 - **The object limit is 52,000 collision shapes, 100 times the last test's,** for a stress test: near it, either
   machine may slow to a crawl, by design. Type `limit` in the game's window to see it, and `limit shapes <n>` to
   change it for both players at once (only the session's players may; 0 is refused).

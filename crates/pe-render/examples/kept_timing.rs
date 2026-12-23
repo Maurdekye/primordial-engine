@@ -8,6 +8,9 @@
 //! The objects have five meshes. "In view" strews them over the ground, one for each 10 m2, and looks over them from
 //! above their edge; "elsewhere" puts all but 100 of them 20 km away; "one hall" stacks them, all boxes, in towers
 //! over a square of 40 m, with the player at its edge. The head moves and turns a little in every picture.
+//!
+//! "Far" is as the game draws them, with simpler models and stand-ins for far cells, once those are made; "kept" draws
+//! each in full, and "listed" writes each anew too.
 
 use glam::DQuat;
 use pe_render::camera::{Camera, DepthRange, Fov};
@@ -94,16 +97,18 @@ fn main() {
     for lie in [Lie::Elsewhere, Lie::InView, Lie::Hall] {
         for n in [100, 1_000, 4_000, 20_000, 100_000, 1_000_000].into_iter().filter(|n| *n <= most) {
             let objects: Vec<KeptObject> = (0..n).map(|i| thing(i, lie)).collect();
-            for keep in [true, false] {
+            for mode in ["far", "kept", "listed"] {
+                r.set_simplify(mode == "far");
                 let mut s = Scene::default();
-                if keep {
-                    s.kept = objects.iter().map(|o| (o.item.as_ref().unwrap().id, o.clone())).collect();
+                if mode != "listed" {
+                    s.kept = objects.iter().map(|o| (o.item.as_ref().unwrap().id, o.clone().into())).collect();
                 } else {
                     s.items = objects.iter().filter_map(|o| o.item.clone()).collect();
                 }
                 let edge = (n as f64 * 10.0 / std::f64::consts::PI).sqrt();
                 let (mut cpu, mut listing, mut gpu, mut last) = (Vec::new(), Vec::new(), Vec::new(), None);
-                for k in 0..frames {
+                let (start, mut ready, mut k) = (std::time::Instant::now(), 0.0, 0);
+                while k < frames {
                     let f = k as f64;
                     let rot = DQuat::from_rotation_y((f * 0.05).sin() * 0.05) * DQuat::from_rotation_x(-0.15);
                     let from = match lie {
@@ -117,7 +122,15 @@ fn main() {
                         Camera::placed(WorldPose { pos, rot }, Fov::symmetric(1.2, aspect), DepthRange::DESKTOP);
                     let st = r.render_views(&s, &[EyeView { camera, color: &color, format: FORMAT, size }]);
                     let _ = r.context().device.poll(wgpu::PollType::wait_indefinitely());
-                    if k >= warm {
+                    // The same picture again until the stand-ins are made, 2 minutes at most.
+                    if k == warm && ready == 0.0 {
+                        if !r.at_rest() && start.elapsed().as_secs() < 120 {
+                            continue;
+                        }
+                        ready = start.elapsed().as_secs_f64();
+                    }
+                    k += 1;
+                    if k > warm {
                         cpu.push(st.cpu_record_ms);
                         listing.push(st.prepare_ms);
                         gpu.extend(st.gpu_ms);
@@ -126,14 +139,13 @@ fn main() {
                 }
                 let st = last.expect("frames were drawn");
                 println!(
-                    "{:<9} {n:>7} {:<6}  processor {:>7.3} / {:>7.3}, of it listing {:>7.3}  card {:>7.3} / {:>7.3}  {:>6} drawn, {:>4} draws, \
-                     {:>4} regions",
+                    "{:<9} {n:>7} {mode:<6}  processor {:>7.3} / {:>7.3}, of it listing {:>7.3}  card {:>7.3} / {:>7.3}  {:>6} drawn, {:>4} draws, \
+                     {:>4} regions, {:>4} stand-ins, {:>9} triangles, ready after {ready:.1} s",
                     match lie {
                         Lie::Elsewhere => "elsewhere",
                         Lie::InView => "in view",
                         Lie::Hall => "one hall",
                     },
-                    if keep { "kept" } else { "listed" },
                     quantile(&mut cpu, 0.5),
                     quantile(&mut cpu, 0.95),
                     quantile(&mut listing, 0.5),
@@ -142,6 +154,8 @@ fn main() {
                     st.instances,
                     st.draws,
                     st.regions,
+                    st.stand_ins,
+                    st.kept_triangles,
                 );
             }
         }

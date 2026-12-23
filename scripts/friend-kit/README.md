@@ -134,5 +134,5 @@ machine during the session.
   coalescing; the default is 3.
 - **The game runs slower than before and you want to rule out its replay-cost measuring:** it's on by default
   (the end line's `replay_costs`), and `PE_REPLAY_COSTS=0 ./run.sh ...` turns it off. Its measured cost is within
-  noise.
+  noise. `PE_REPLAY_COSTS=all` measures more, for finding a fault, and makes every rollback 2 to 8 % slower.
 - Either way, run `./collect-logs.sh` and send the file.

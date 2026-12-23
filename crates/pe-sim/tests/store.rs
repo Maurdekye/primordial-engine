@@ -4,7 +4,7 @@ mod scenario;
 
 use pe_core::{Error, ObjectId};
 use pe_sim::registry::ComponentId;
-use pe_sim::{Node, SimStore, Transform, WorldTransform};
+use pe_sim::{Node, RowVersion, SimStore, Transform, WorldTransform};
 use scenario::*;
 
 fn kids(s: &SimStore, p: ObjectId) -> Vec<ObjectId> {
@@ -23,8 +23,48 @@ fn objects_by_given_id() {
     s.destroy(b).unwrap();
     assert!(!s.exists(b));
     s.create(b).unwrap(); // the store keeps no counter: re-creating a destroyed id is the caller's choice
-    assert_eq!(s.objects(), &[a, b]);
+    assert!(s.objects().eq([a, b]));
     assert_eq!(s.count(ComponentId::NODE), 2);
+}
+
+/// Many rows inserted together are the rows inserted one by one, and refused as those are.
+#[test]
+fn rows_inserted_together_are_those_inserted_one_by_one() {
+    let mut s = new_store();
+    let ids: Vec<ObjectId> = (1..=200).map(|n| s.mk(n)).collect();
+    for id in ids.iter().step_by(2) {
+        s.insert_raw(HEAT, *id, &heat_row(1.0, 0, false)).unwrap();
+    }
+    s.refresh_hashes(|_, _| [1; 32]);
+    let kept = s.clone();
+    let stale = |s: &SimStore| s.stale_hashes().map(|h| h.keys().copied().collect::<Vec<_>>());
+    let row = heat_row(2.0, 3, true);
+    let sets: [Vec<ObjectId>; 4] = [
+        ids[20..120].to_vec(),
+        ids[20..120].iter().step_by(2).copied().collect(),
+        vec![ids[7]],
+        ids.iter().rev().copied().collect(),
+    ];
+    for at in sets {
+        let (mut together, mut alone) = (kept.clone(), kept.clone());
+        let rows: Vec<(ObjectId, &[u8])> = at.iter().map(|&id| (id, &row[..])).collect();
+        together.insert_rows(HEAT, &rows).unwrap();
+        for (id, row) in rows {
+            alone.insert_raw(HEAT, id, row).unwrap();
+        }
+        assert_eq!(together.snapshot().to_bytes(), alone.snapshot().to_bytes());
+        assert_eq!(together.count(HEAT), alone.count(HEAT));
+        assert_eq!(stale(&together), stale(&alone));
+        assert!(!stale(&together).unwrap().is_empty());
+        assert!(together.column_gens(HEAT).1 != kept.column_gens(HEAT).1);
+    }
+    assert_eq!(kept.get_raw(HEAT, ids[20]), Some(&heat_row(1.0, 0, false)[..]), "a copy keeps its own");
+    let (ghost, short) = (oid(9, 9), [0u8; 8]);
+    for (bad, with) in [(ghost, &row[..]), (ids[3], &short[..]), (ids[3], &heat_row(f64::INFINITY, 0, false)[..])] {
+        let mut rows: Vec<(ObjectId, &[u8])> = vec![(ids[2], &row[..]), (bad, with)];
+        rows.sort_by_key(|r| r.0);
+        assert_eq!(kept.clone().insert_rows(HEAT, &rows), kept.clone().insert_raw(HEAT, bad, with));
+    }
 }
 
 #[test]
@@ -76,9 +116,8 @@ fn columns_stay_sorted() {
     for i in (0..50).step_by(3) {
         s.destroy(ids[i]).unwrap();
     }
-    let (cids, rows) = s.column::<Velocity>();
-    assert!(cids.windows(2).all(|w| w[0] < w[1]));
-    assert!(rows.iter().all(|v| !(v.v[0] as usize).is_multiple_of(3)));
+    assert!(s.iter::<Velocity>().map(|(id, _)| id).is_sorted());
+    assert!(s.iter::<Velocity>().all(|(_, v)| !(v.v[0] as usize).is_multiple_of(3)));
 }
 
 #[test]
@@ -442,20 +481,17 @@ fn row_versions_sit_beside_rows() {
 }
 
 #[test]
-fn column_raw_matches_the_typed_column() {
-    // WS-logic's N12: script components have no host type, so the batch runner reads packed rows by id.
+fn rows_match_the_typed_ones() {
+    // WS-logic's N12: script components have no host type, so the batch runner reads rows as bytes.
     let mut s = new_store();
     let (a, b) = (s.mk(1), s.mk(2));
     let id = <Velocity as pe_sim::Component>::ID;
-    assert_eq!(s.column_raw(id), (&[][..], &[][..]));
+    assert_eq!(s.rows(id).count(), 0);
     s.insert(b, Velocity { v: [4.0, 5.0, 6.0], spin: 1.0 }).unwrap();
     s.insert(a, Velocity { v: [1.0, 2.0, 3.0], spin: 0.5 }).unwrap();
-    let (ids, rows) = s.column_raw(id);
-    let (tids, trows) = s.column::<Velocity>();
-    assert_eq!(ids, tids);
-    assert_eq!(rows, bytemuck::cast_slice::<Velocity, u8>(trows));
-    assert_eq!(rows.len(), 2 * std::mem::size_of::<Velocity>());
-    assert!(ids.windows(2).all(|w| w[0] < w[1]));
+    assert_eq!(s.rows(id).len(), 2);
+    assert!(s.rows(id).eq(s.iter::<Velocity>().map(|(id, v)| (id, bytemuck::bytes_of(v)))));
+    assert!(s.rows(id).map(|(id, _)| id).eq([a, b]));
 }
 
 /// world-model.md 6.4: every write marks its object's cached hash stale, a restore marks them all, and a refresh
@@ -475,7 +511,7 @@ fn cached_hashes_go_stale_on_every_write() {
         h[16..24].copy_from_slice(&s.frame().0.to_le_bytes());
         h
     };
-    assert_eq!(s.stale_hashes(), None, "a fresh store has nothing cached");
+    assert!(s.stale_hashes().is_none(), "a fresh store has nothing cached");
     assert_eq!(s.cached_hash(a), None);
     s.refresh_hashes(tag);
     assert!(s.stale_hashes().unwrap().is_empty());
@@ -484,16 +520,12 @@ fn cached_hashes_go_stale_on_every_write() {
         s.refresh_hashes(tag);
         assert!(s.stale_hashes().unwrap().is_empty());
     };
-    let stale = |s: &SimStore| s.stale_hashes().unwrap().iter().copied().collect::<Vec<_>>();
+    let stale = |s: &SimStore| s.stale_hashes().unwrap().keys().copied().collect::<Vec<_>>();
 
     s.get_mut::<Velocity>(a).unwrap().spin = 1.0;
     assert_eq!(stale(&s), [a]);
     assert_eq!(s.cached_hash(a), None);
     assert!(s.cached_hash(b).is_some());
-    fresh(&mut s);
-
-    let _ = s.column_mut::<Velocity>();
-    assert_eq!(stale(&s), [a, b, c], "a column handed out marks every object in it");
     fresh(&mut s);
 
     s.set_parent(c, Some(a), None).unwrap();
@@ -517,8 +549,40 @@ fn cached_hashes_go_stale_on_every_write() {
     let copy = s.clone();
     assert_eq!(copy.cached_hash(b), s.cached_hash(b));
     s.restore(&snap).unwrap();
-    assert_eq!(s.stale_hashes(), None);
+    assert!(s.stale_hashes().is_none());
     assert_eq!(s.cached_hash(b), None);
+}
+
+/// A world that keeps making and destroying objects between two refreshes, as a script may for hours, keeps no mark for
+/// each: the stale marks stay within the live objects and the stored hashes, and a refresh still drops the hash of an
+/// object that went meanwhile. Red without the trim: 20,000 marks.
+#[test]
+fn objects_made_and_destroyed_between_refreshes_leave_no_marks_behind() {
+    let mut s = new_store();
+    let (kept, gone) = (oid(1, 1), oid(1, 2));
+    s.create(kept).unwrap();
+    s.create(gone).unwrap();
+    let tag = |_: &SimStore, id: ObjectId| {
+        let mut h = [0u8; 32];
+        h[..16].copy_from_slice(&id.to_u128().to_le_bytes());
+        h
+    };
+    s.refresh_hashes(tag);
+    s.destroy(gone).unwrap();
+    let mut most = 0;
+    for i in 0..20_000 {
+        let id = oid(2, i);
+        s.create(id).unwrap();
+        s.insert(id, Velocity { v: [0.0; 3], spin: 0.0 }).unwrap();
+        s.destroy(id).unwrap();
+        most = most.max(s.stale_hashes().unwrap().len());
+    }
+    assert!(most <= 1_100, "{most} stale marks with one live object");
+    let last = oid(3, 1);
+    s.create(last).unwrap();
+    let listed = s.refresh_hashes(tag);
+    assert!(listed.contains(&(gone, None)) && listed.contains(&(last, Some(tag(&s, last)))));
+    assert_eq!((s.cached_hash(gone), s.cached_hash(kept)), (None, Some(tag(&s, kept))));
 }
 
 /// A script's tag (world-model.md 7.9): a zero-size component registered in a live world, with empty rows, whose
@@ -557,8 +621,8 @@ fn a_zero_size_component_registers_live_and_rolls_back() {
     assert_eq!(s.get_raw(tag, a), None);
 }
 
-/// Column generations (E4): a row added or removed moves both, a write only `rows` (through `get_mut`, `insert` over a
-/// row or `column_mut`); two branches from one snapshot, each with one change, never share a value, and a restore
+/// Column generations (E4): a row added or removed moves both, a write only `rows` (through `get_mut` or `insert` over a
+/// row); two branches from one snapshot, each with one change, never share a value, and a restore
 /// gives back the snapshot's.
 #[test]
 fn column_generations_move_with_every_change_and_never_repeat_across_branches() {
@@ -576,8 +640,8 @@ fn column_generations_move_with_every_change_and_never_repeat_across_branches() 
     s.insert(a, v).unwrap();
     assert!(s.column_gens(id).0 == g0.0 && s.column_gens(id).1 != g1.1, "an overwrite moves rows only");
     let g2 = s.column_gens(id);
-    s.column_mut::<Velocity>().1[0].spin = 2.0;
-    assert!(s.column_gens(id).0 == g0.0 && s.column_gens(id).1 != g2.1, "a column_mut write moves rows only");
+    s.set_row_version(id, a, RowVersion { op: 1, ..RowVersion::NONE });
+    assert_eq!(s.column_gens(id), g2, "an edit version isn't the row");
     let snap = s.snapshot();
     let at_snap = s.column_gens(id);
     s.insert(b, v).unwrap();
@@ -694,11 +758,15 @@ fn a_maintenance_pass_after_a_write_looks_again() {
     assert_eq!((pass(&mut s), s.column_gens(t)), (0, gens), "nothing written");
     s.get_mut::<Transform>(b).unwrap().pos[0] = 2048.5;
     assert_eq!(pass(&mut s), 1, "a write through get_mut");
-    s.column_mut::<Transform>().1[0].pos[1] = -1.0;
-    assert_eq!(pass(&mut s), 1, "one through column_mut");
     s.insert(a, Transform::local([0.0, 0.0, 1024.0])).unwrap();
     assert_eq!(pass(&mut s), 1, "an insert over a row");
     assert_eq!(pass(&mut s), 0);
+    // Set back to what it was before a pass moved it into its chunk.
+    let far = Transform::local([5000.0, 0.0, 0.0]);
+    s.insert(b, far).unwrap();
+    assert_eq!(pass(&mut s), 1);
+    s.insert(b, far).unwrap();
+    assert_eq!((pass(&mut s), pass(&mut s)), (1, 0), "the same row again needs the same again");
     // Out of the limits and as far as a repair goes: what it leaves needs no more.
     s.get_mut::<Transform>(a).unwrap().rot = [f32::NAN; 4];
     assert_eq!((s.maintain_transforms(), s.maintain_transforms()), (1, 0));
@@ -718,17 +786,18 @@ fn maintenance_passes_match_ones_that_keep_nothing() {
     };
     let mut s = new_store();
     let ids: Vec<ObjectId> = (0..24).map(|_| s.mk(1)).collect();
-    // Objects at rest, so that a few writes are fewer than a pass goes over one by one.
+    // Objects at rest.
     for k in 0..200 {
         let id = s.mk(1);
         s.insert(id, Transform::local([f64::from(k), 0.0, 1.0])).unwrap();
     }
     let mut kept = vec![s.clone()];
-    let (mut changed, mut refused) = (0, 0);
+    let (mut changed, mut refused, mut many) = (0, 0, 0);
     for _ in 0..4000 {
         let (a, b) = (ids[below(ids.len())], ids[below(ids.len())]);
-        let r = match below(14) {
-            0..=2 => s.set_parent(a, Some(b), None),
+        let r = match below(17) {
+            0 | 1 => s.set_parent(a, Some(b), None),
+            2 => s.set_parent(a, Some(b), Some(below(5))),
             3 => s.set_parent(a, None, None),
             4 => s.set_parent_keep_world(a, Some(b), Some(0)),
             5 | 6 => s.insert(a, Transform::local([below(9000) as f64 - 4500.0, 0.0, 1.0])),
@@ -746,9 +815,57 @@ fn maintenance_passes_match_ones_that_keep_nothing() {
                 Ok(())
             }
             12 => {
-                let (_, rows) = s.column_mut::<Transform>();
-                let k = below(rows.len());
-                rows[k].pos[2] = below(9000) as f64 - 4500.0;
+                // Many at once.
+                let all: Vec<ObjectId> = s.iter::<Transform>().map(|(id, _)| id).skip(below(9)).step_by(3).collect();
+                for id in all {
+                    s.get_mut::<Transform>(id).expect("listed").pos[2] = below(9000) as f64 - 4500.0;
+                }
+                Ok(())
+            }
+            13 => {
+                // A repair: the objects that differ from another state come in from it, and nothing else.
+                let there = &kept[below(kept.len())];
+                for id in there.records_differ(&s) {
+                    if there.exists(id) {
+                        s.import_object(id, &there.node(id), &there.object_rows(id)).expect("a record it had");
+                    } else {
+                        s.import_remove(id);
+                    }
+                }
+                s.settle_places();
+                assert_eq!(s.records_differ(there), []);
+                Ok(())
+            }
+            14 | 15 => {
+                // The write-back's way for many roots at once: as an insert each. Some ids have no object, no
+                // `Transform` or a parent, some places are far out of their chunk, and some outside the limits.
+                let mut some: Vec<ObjectId> = s.objects().skip(below(9)).step_by(1 + below(4)).collect();
+                some.extend(ids.iter().filter(|_| below(2) == 0));
+                some.sort_unstable();
+                some.dedup();
+                let to: Vec<Transform> = some
+                    .iter()
+                    .map(|_| {
+                        let x = if below(9) == 0 { f64::NAN } else { below(9000) as f64 - 4500.0 };
+                        Transform { chunk: [below(3) as i64; 3], ..Transform::local([x, 0.0, 2.0]) }
+                    })
+                    .collect();
+                if below(2) == 0 {
+                    s.refresh_hashes(|_, _| [1; 32]);
+                }
+                let mut each = s.clone();
+                let (mut others, mut not) = (Vec::new(), Vec::new());
+                for (k, &id) in some.iter().enumerate() {
+                    if !each.exists(id) || each.parent(id).is_some() {
+                        others.push(k);
+                    } else if !each.has::<Transform>(id) || each.insert(id, to[k]).is_err() {
+                        not.push(k);
+                    }
+                }
+                let kept_hashes = |s: &SimStore| s.stale_hashes().map(|h| h.keys().copied().collect::<Vec<_>>());
+                assert_eq!(s.place_roots(&some, |k, _| Some(to[k])), (others, not));
+                assert_eq!((s.state_hash(), kept_hashes(&s)), (each.state_hash(), kept_hashes(&each)));
+                many += 1;
                 Ok(())
             }
             _ => {
@@ -757,9 +874,16 @@ fn maintenance_passes_match_ones_that_keep_nothing() {
             }
         };
         refused += usize::from(r.is_err());
+        // What is kept beside the links is what they say.
+        assert!(s.roots().eq(s.iter::<Node>().filter(|(_, n)| n.parent.is_none()).map(|(id, _)| id)));
+        let p = ids[below(ids.len())];
+        for (k, c) in kids(&s, p).into_iter().enumerate() {
+            assert_eq!(s.index_in(p, c), Some(k));
+        }
         if below(3) == 0 {
             changed += pass(&mut s);
         }
     }
     assert!(changed > 100 && refused > 100, "{changed} rows changed, {refused} operations refused");
+    assert!(many > 100, "{many} times many at once");
 }

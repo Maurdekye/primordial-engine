@@ -17,7 +17,6 @@ use pe_sim::{ComponentId, SimStore, Transform};
 use crate::components::Name;
 use crate::components::{Body, Folder, Player, body_kind, ids};
 use crate::templates::{inert_in, is_folder_name_ref, is_template_folder_in, playback_at};
-use crate::world::Tombstone;
 
 /// The most objects one copy may make: host work fuel doesn't meter, so a copy past it faults.
 pub const MAX_COPY: usize = 4096;
@@ -62,7 +61,7 @@ pub struct StageActs {
     /// The world's shape limit (`World::shape_limit`).
     pub shape_limit: usize,
     /// The world's tombstones: a copy's new id may not have one, as for the edit `Copy`.
-    pub tombstones: Arc<BTreeMap<ObjectId, Tombstone>>,
+    pub tombstones: Arc<crate::stones::Stones>,
 }
 
 fn refused<T>(why: &str) -> Result<T, ActError> {
@@ -146,7 +145,9 @@ impl StageActs {
         }
         let new_of: BTreeMap<ObjectId, ObjectId> = subtree.iter().copied().zip(new.iter().copied()).collect();
         let registry = store.registry().clone();
-        let skip = |c: ComponentId| c == ComponentId::NODE || c == ids::BODY_STATE;
+        // A script's marks (logic.md 3.7) say what its links saw on the source.
+        let marks = |d: &pe_sim::ComponentDesc| d.name() == crate::script::MARKS_NAME;
+        let skip = |d: &pe_sim::ComponentDesc| d.id() == ComponentId::NODE || d.id() == ids::BODY_STATE || marks(d);
         let other = |e: pe_core::Error| ActError::Fault(format!("copy: {e}"));
         for (j, &x) in subtree.iter().enumerate() {
             let id = new[j];
@@ -155,7 +156,7 @@ impl StageActs {
                 let p = store.parent(x).expect("below the source");
                 store.set_parent(id, Some(new_of[&p]), None).map_err(other)?;
             }
-            for desc in registry.iter().filter(|d| !skip(d.id())) {
+            for desc in registry.iter().filter(|d| !skip(d)) {
                 let c = desc.id();
                 let Some(row) = store.get_raw(c, x).map(<[u8]>::to_vec) else { continue };
                 if j == 0 && c == ComponentId::TRANSFORM {
@@ -319,6 +320,23 @@ mod tests {
         assert!(s.exists(oid(BALL)), "the source stays");
     }
 
+    /// What a script's links last saw on the source says nothing of its copy (logic.md 3.7).
+    #[test]
+    fn a_copy_has_no_marks() {
+        use pe_sim::{ComponentDesc, FieldDesc, FieldKind};
+        let mut w = world();
+        let desc = |id: u128, name: &str| {
+            ComponentDesc::new(ComponentId(id), name, vec![FieldDesc::new("glow", FieldKind::U32, 0, 4)]).unwrap()
+        };
+        let own = [desc(1 << 40, crate::script::MARKS_NAME), desc((1 << 40) + 1, "Glow")];
+        for d in &own {
+            w.store.register(d.clone()).unwrap();
+            w.store.insert_raw(d.id(), oid(BALL), &[1; 16]).unwrap();
+        }
+        let made = copy(&mut w, &acts(), BALL).expect("copied");
+        assert_eq!(own.each_ref().map(|d| w.store.get_raw(d.id(), made[0]).is_some()), [false, true]);
+    }
+
     /// A chime made from a playing template an hour on starts where the template was left (@world-model).
     #[test]
     fn a_copy_of_a_template_s_song_starts_now() {
@@ -382,7 +400,7 @@ mod tests {
         let taken = acts().copy(&mut w.store, oid(BALL), pos(0.0, 0.0, 0.0), UNIT, &mut ids(LIVE - 1));
         assert!(is_refused(taken), "an id already taken");
         assert!(!w.store.exists(oid(LIVE + 1)), "nothing made");
-        let gone = Tombstone {
+        let gone = crate::world::Tombstone {
             by: pe_core::EntryRef::default(),
             frame: pe_core::Frame(0),
             expires: pe_core::Frame(9),
@@ -393,7 +411,7 @@ mod tests {
             rows: vec![],
             modes: vec![],
         };
-        let tombstoned = StageActs { tombstones: Arc::new(BTreeMap::from([(oid(102), gone)])), ..acts() };
+        let tombstoned = StageActs { tombstones: Arc::new([(oid(102), gone)].into_iter().collect()), ..acts() };
         assert!(is_refused(copy(&mut w, &tombstoned, BALL)), "an id with a tombstone, as the edit Copy refuses");
         assert!(!w.store.exists(oid(101)), "nothing made");
     }
