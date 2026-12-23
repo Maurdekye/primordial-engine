@@ -47,6 +47,16 @@ fn field(n: u32) -> PhysicsWorld {
     pw
 }
 
+/// The nodes this thread's maps have walked over or copied so far, and those their look-ups by id have passed.
+fn nodes() -> [u64; 2] {
+    [pe_core::idmap::visits(), pe_core::idmap::looked()]
+}
+
+fn since(from: [u64; 2]) -> [u64; 2] {
+    let now = nodes();
+    [now[0] - from[0], now[1] - from[1]]
+}
+
 fn grouped(k: &Keyframe) -> &GroupedImage {
     let Keyframe::Grouped(g) = k else { panic!("a whole keyframe") };
     g
@@ -184,18 +194,20 @@ fn a_rollback_doesnt_walk_what_rests() {
         };
         go(&mut pw, &mut ring);
         go(&mut pw, &mut ring);
-        let from = pe_core::idmap::visits();
+        let from = nodes();
         let back = ring.len() - 4;
         pw.restore_keyframe(&ring[back]).unwrap();
         ring.truncate(back + 1);
         go(&mut pw, &mut ring);
         assert!(pw.last_restore().put_back <= 5 && pw.last_restore().left >= standing as usize - 5);
-        pe_core::idmap::visits() - from
+        since(from)
     };
-    let (small, large) = (cost(250), cost(4000));
+    let ([small, few], [large, many]) = (cost(250), cost(4000));
     // Five groups at four states, each a path of at most four more nodes, in the two maps and the reference.
     assert!(large < small + 5 * 4 * 4 * 3, "{small} nodes walked with 250 cubes at rest, {large} with 4,000");
     assert!(large < 2000, "{large}");
+    // Not one look-up for each cube at rest, whatever a few more for the moving ones cost in a deeper map.
+    assert!(many < few + 3750 / 2, "{few} nodes looked up with 250 cubes at rest, {many} with 4,000");
 }
 
 /// A world built from a grouped keyframe takes its groups as the marks' reference: its first save shares them all.
@@ -393,7 +405,7 @@ fn a_wall_doesnt_cost_the_other_walls() {
         let first = pw.save_keyframe(None, 0.0).unwrap().0;
         let k0 = pw.save_keyframe(Some(&first), 0.0).unwrap().0;
         pw.step(DT).unwrap();
-        let from = pe_core::idmap::visits();
+        let from = nodes();
         wall(&mut pw, 900, [1.0, 60.0, 1.0], [0.5; 3]);
         pw.step(DT).unwrap();
         let k1 = pw.save_keyframe(Some(&k0), 0.0).unwrap().0;
@@ -402,10 +414,11 @@ fn a_wall_doesnt_cost_the_other_walls() {
         assert!(!pw.has_body(oid(900)) && pw.last_restore().put_back == 0);
         pw.restore_keyframe(&k1).unwrap();
         assert!(pw.has_body(oid(900)) && pw.last_restore().put_back == 0);
-        pe_core::idmap::visits() - from
+        since(from)
     };
-    let (few, many) = (cost(20), cost(2000));
+    let ([few, some], [many, more]) = (cost(20), cost(2000));
     assert!(many < few + 8 * 6, "{few} nodes walked with 20 walls, {many} with 2,000");
+    assert!(more < some + 1980 / 2, "{some} nodes looked up with 20 walls, {more} with 2,000");
 }
 
 /// Nor in a world with 4,000 boxes at rest: the save after it stays grouped, takes afresh only the box the wall touches, and
@@ -419,7 +432,7 @@ fn a_wall_doesnt_cost_the_boxes_at_rest() {
         let first = pw.save_keyframe(None, GROUPED_MIN_RESTING).unwrap().0;
         let k0 = pw.save_keyframe(Some(&first), GROUPED_MIN_RESTING).unwrap().0;
         let at = pw.pose(oid(5)).unwrap().position;
-        let from = pe_core::idmap::visits();
+        let from = nodes();
         wall(&mut pw, 1_000_000, [at[0] + 0.52, 0.5, at[2]], [0.1, 0.5, 0.5]);
         pw.step(DT).unwrap();
         let (k1, counts) = pw.save_keyframe(Some(&k0), GROUPED_MIN_RESTING).unwrap();
@@ -430,13 +443,14 @@ fn a_wall_doesnt_cost_the_boxes_at_rest() {
             assert_eq!(pw.has_body(oid(1_000_000)), there);
             assert!(pw.last_restore().put_back <= 1, "{:?}", pw.last_restore());
         }
-        pe_core::idmap::visits() - from
+        since(from)
     };
-    let (few, many) = (cost(250), cost(4000));
+    let ([few, some], [many, more]) = (cost(250), cost(4000));
     println!("{few} nodes walked with 250 boxes, {many} with 4,000");
     // One box at three states, looked up or put into a tree at most ten times each, at most four nodes deeper. Going over all
     // boxes once is 250 nodes at least.
     assert!(many < few + 3 * 10 * 4, "{few} nodes walked with 250 boxes, {many} with 4,000");
+    assert!(more < some + 3750 / 2, "{some} nodes looked up with 250 boxes, {more} with 4,000");
 }
 
 /// With every moving body awake, the states of a world of walls are still kept by group, and a save and a restore cost no
@@ -457,23 +471,26 @@ fn awake_bodies_dont_make_a_state_copy_the_walls() {
         let first = pw.save_keyframe(None, GROUPED_MIN_RESTING).unwrap().0;
         let k0 = pw.save_keyframe(Some(&first), GROUPED_MIN_RESTING).unwrap().0;
         stir(&mut pw);
-        let from = pe_core::idmap::visits();
+        let mut parts = Vec::new();
+        let from = nodes();
         let k1 = pw.save_keyframe(Some(&k0), GROUPED_MIN_RESTING).unwrap().0;
+        parts.push(since(from));
         assert_eq!((grouped(&k0).groups.sum().awake, grouped(&k1).groups.sum().awake), (50, 50));
         stir(&mut pw);
-        let mut walked = pe_core::idmap::visits() - from;
         for k in [&k0, &k1] {
-            let from = pe_core::idmap::visits();
+            let from = nodes();
             pw.restore_keyframe(k).unwrap();
-            walked += pe_core::idmap::visits() - from;
+            parts.push(since(from));
             // Not counted: an image's hash reads every wall's record.
             assert_eq!(Some(pw.physics_hash().unwrap()), grouped(k).physics_hash());
         }
-        walked
+        [0, 1].map(|i| parts.iter().map(|p| p[i]).sum::<u64>())
     };
     let (few, many) = (cost(200), cost(2000));
-    println!("{few} nodes walked with 200 walls, {many} with 2,000");
-    assert!(many < few + 8 * 6, "{few} nodes walked with 200 walls, {many} with 2,000");
+    println!("{few:?} nodes walked and looked up with 200 walls, {many:?} with 2,000");
+    for i in 0..2 {
+        assert!(many[i] < few[i] + 8 * 6, "{few:?} nodes walked and looked up with 200 walls, {many:?} with 2,000");
+    }
 }
 
 /// A cube on its own, at rest, is edited to a fixed one and back, or the other way round (the game rebuilds the body under
