@@ -37,8 +37,7 @@ const COMMAND: u64 = 2_000;
 const WALKED: u64 = 1_000;
 /// An object a command makes.
 const OBJECT: u64 = 13_000;
-/// An object a command removes. That takes about three times as long as this says: a script must be able to remove all it
-/// may have made ([`MAX_SCRIPT_OBJECTS`]) in one step, and it can't go on removing without making.
+/// An object a command removes: a script must be able to remove all it may have made ([`MAX_SCRIPT_OBJECTS`]) in one step.
 const REMOVED: u64 = 8_000;
 /// A script's first run in a frame, besides the bytes of its memory.
 const WAKE: u64 = 4_000;

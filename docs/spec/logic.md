@@ -1078,8 +1078,8 @@ query pays for the objects near its centre (3.4).
   quarter of it in a pass before a display frame. Past it one stops there, by the same rule, on that machine only.
 
 **What a unit is.** Most instructions cost one, slow ones more (5.2), and the engine's work is priced from measurements,
-so that a unit takes about half a nanosecond at most, except for reads all over memory and for removals. The prices are part of the runner's
-identity: machines with other prices would stop other scripts.
+so that a unit takes about half a nanosecond at most, except for reads all over memory. The prices are part of the
+runner's identity: machines with other prices would stop other scripts.
 
 | Kind of work | ns a unit [V] |
 |---|---|
@@ -1089,30 +1089,24 @@ identity: machines with other prices would stop other scripts.
 | copies, velocities, events | 0.1-0.5 |
 | poses, other objects' rows, random numbers, small calls of the engine | 0.4-0.5 |
 | a link's run, a method's call | 0.4 |
-| searches near an object | 0.3-0.5, calculated from a run with other prices; one that finds nothing isn't measured |
-| removing objects | 1.6-2.5, see below |
+| searches near an object | 0.2-0.4 on GitHub's Linux |
+| making and removing objects | 0.1-0.2 on GitHub's Linux |
 
 [V pe-logic `tests/runtime.rs`, `time_of_a_unit_of_fuel`; `tests/work.rs`, `time_of_a_unit_of_work`; `tests/acts.rs`,
 `time_of_a_command`: release, the best of ten steps, an 8-core desktop PC (Ryzen 7 9700X) with other work. GitHub's
 Linux and Windows machines give 0.1-0.6 for the kinds of `time_of_a_unit_of_work`.]
 
-- **A removal costs less than it takes,** 11,000 units an object: a script must be able to remove all 4,096 objects scripts
-  may have made in one step, as a game that starts over does. [V `tests/work.rs`,
+- **A removal costs 11,000 units an object:** a script must be able to remove all 4,096 objects scripts may have made in
+  one step, as a game that starts over does. [V `tests/work.rs`,
   `a_script_can_remove_all_it_made_in_one_step`] Objects a person attached the script to count too: beyond about 5,400
   removals in one step it is stopped.
 
 **Why 60 million.** A step in which scripts use all of it takes them about 30 ms on those machines, and one that only
-calculates about 7 ms. So without removals the worst case is about two steps long. **With them it is longer:**
+calculates about 7 ms. So the worst case is about two steps long. Removals aren't worse: an object takes about 2.5 us
+[V `time_of_a_command`, 500 at a time on GitHub's Linux], so 4,096 of them take about 10 ms [I].
 
-- *Once:* removing 4,096 objects takes about 70-110 ms, and a step that does nothing but remove up to its budget 100-150 ms.
-- *In every step:* scripts that remove what they made the step before can go on for as long as they run. A script may make
-  1,024 objects a step, and making and removing one costs about 27,000 units, so two such scripts stay within the budget.
-  That takes them about 35 ms a step with small objects [V `time_of_a_unit_of_work`], and up to about 70 ms with objects
-  that have others beneath them [I, from `time_of_a_command`].
-
-Half as much would already stop honest worlds: 256
-small scripts of twelve systems each, all with something to do, use 43 million. One script that makes 1,000 objects uses
-16 million in that step.
+Half as much would already stop honest worlds: 256 small scripts of twelve systems each, all with something to do, use
+43 million. One script that makes 1,000 objects uses 16 million in that step.
 
 ## 5. The runtime: wasmtime with Cranelift
 
