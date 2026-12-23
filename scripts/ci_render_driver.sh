@@ -9,7 +9,7 @@ summary=${GITHUB_STEP_SUMMARY:-/dev/null}
 expect() { echo "PE_RENDER_EXPECT=$1" | tee -a "${GITHUB_ENV:-/dev/null}"; }
 case $(uname -s) in
   Linux) ;;
-  MINGW*|MSYS*) expect "adapter"; exit 0 ;;
+  MINGW*|MSYS*) expect "adapter timestamps"; exit 0 ;;
   *) echo "ci_render_driver: no software renderer is known for $(uname -s)"; exit 1 ;;
 esac
 packages=(mesa-vulkan-drivers libvulkan1)
@@ -21,7 +21,7 @@ for try in 1 2 3; do
   echo "ci_render_driver: try $try failed"
   [ $try = 3 ] || sleep $((try * 20))
 done
-[ $got = 1 ] || { echo "::error::ci_render_driver: Ubuntu's archive didn't give ${packages[*]} in three tries"; exit 1; }
+[ $got = 1 ] || { echo "::warning::ci_render_driver: Ubuntu's archive didn't give ${packages[*]} in three tries"; exit 1; }
 sudo apt-get install -y -q --no-install-recommends --no-download "${packages[@]}" || exit 1
 version=$(dpkg-query -W -f '${Version}' mesa-vulkan-drivers) || exit 1
 echo "ci_render_driver: lavapipe from mesa-vulkan-drivers $version"

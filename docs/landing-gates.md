@@ -396,8 +396,9 @@ publishing rules.
   summary, since an update can change what's drawn. The script also sets `PE_RENDER_EXPECT`, what that renderer is
   supposed to have (`adapter`, `timestamps`, `multiview`). A test that lacks one of those fails instead of skipping
   itself; any other skip is named in the job summary. Every skip goes through `pe_render::testing::skip`, and a test
-  there refuses one written by hand. The candidate jobs, the rows (not `ci/check-*`) and the ignored pass use it.
-  Tier 2 doesn't yet, so its Linux and macOS jobs still skip these tests.
+  there refuses one written by hand. The candidate jobs, the rows (not `ci/check-*`), the ignored
+  pass and tier 2 use it. In tier 2 a failed install only makes these tests skip themselves, so that an outage of
+  Ubuntu's archive doesn't turn main red. macOS has no such renderer: its job skips them and names them.
 * **Windows crash evidence** comes from `scripts/ci_crash_watch.ps1` in candidate and tier 2 jobs.
   It enables WER minidumps and samples commit charge every 5 seconds in `commit-samples.log`.
   Git bash disables WER for its children, so `scripts/ci_crash_run.ps1` clears that flag for candidate cargo

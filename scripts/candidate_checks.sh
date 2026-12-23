@@ -110,18 +110,6 @@ step() {  # name, then the command; its output is shown and kept in <out>/<name>
   fi
 }
 
-# The tests that skipped themselves for want of a renderer, by name, from every step's log (pe_render::testing prints
-# the lines; where the renderer is supposed to be there, scripts/ci_render_driver.sh, such a test fails instead).
-list_skips() {
-  local s n
-  s=$(cat "$out"/*.log 2> /dev/null | tr -d "$cr" | grep -oE 'SKIPPED: .+ \([^ ()]+:[0-9]+\): .*' | sort -u)
-  [ -n "$s" ] || return 0
-  n=$(printf '%s\n' "$s" | wc -l)
-  echo "candidate: $n renderer tests skipped themselves and count as passed:"; printf '%s\n' "$s"
-  { printf '\n**%s renderer tests skipped themselves and count as passed:**\n\n' "$n"
-    printf '%s\n' "$s" | sed 's/^SKIPPED: /- /'; } >> "$summary"
-}
-
 touched() {  # path prefixes: true when the diff base..HEAD touches one of them
   git diff --name-only "$base" HEAD -- "$@" | grep -q .
 }
@@ -211,7 +199,7 @@ if [ "$pass" = ignored ]; then
     --include-ignored --test-threads=1
   # The rows that bound ticks in wall time, alone: under the parallel pass's load they measure the machine.
   step timed cargo test -p pe-app --release --locked --lib -- sim::tests::timed:: --include-ignored --test-threads=1
-  list_skips
+  bash scripts/list_skips.sh "$out"
   if [ ${#fails[@]} -gt 0 ]; then
     echo "candidate: FAIL, the ignored pass on $where: ${fails[*]}"
     exit 1
@@ -305,7 +293,7 @@ if in_part sim && touched crates; then
   step timed "${pe_app[@]}" "${timed_args[@]}"
 fi
 
-list_skips
+bash scripts/list_skips.sh "$out"
 if [ ${#fails[@]} -gt 0 ]; then
   echo "candidate: FAIL on $where: ${fails[*]}"
   exit 1
