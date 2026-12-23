@@ -543,6 +543,37 @@ the replay evidence, section 6), then decides, in this order:
    seconds (a history fetch whose holders stay silent asks them again, and can take over half a minute) and a
    `NotHeld` would make its asker drop it for good, and `NotHeld` otherwise. Whatever the driver names,
    `serve_image` refuses a state at or above that frame (`NotHeld`).
+   **The last one left goes on without it** [V pe-app's `whoever_is_left_with_a_hole_*` and
+   `a_player_cut_off_for_a_moment_lets_go_of_nothing`]. A player came in while another was cut off, and heard of what
+   that one did only through a third, who then quit or crashed. Nobody can give the world those actions belong in any
+   more. Refused for good, the one who was cut off could never come back, nor anybody new come in. So, asked for its
+   world, such a machine lets go of what it lacks and gives it (`Replica::start_over`, replica.md 14.3; pe-app's
+   `Sim::start_over`).
+   - **When** (`image::left_alone`). Every other present player has left, or hasn't been heard for 30 s while somebody has
+     been asking for 10 s. Those who are only joining don't count (`responding::Joining`). Whoever asks while they play
+     does count: what they did alone may be what the world lacks, and let go of, it would be lost to them once they took
+     that world. With somebody heard in the last 5 s everything is as above; in between, and while a world that somebody has
+     given comes in, the answer is `NotYet`. A fetch or a take nobody has answered yet doesn't count: it asks those who are
+     gone, or are only joining, and alone this machine starts one after the other. It is dropped then. The 10 s are for a
+     machine that was cut off itself: the first to ask may link to it before the others do. Without an ask nothing is let
+     go of, nor while a state is being put together for somebody (`Sim::joiner_waits`).
+   - **While this machine takes a world itself,** somebody who is only joining is told `NotYet` (`Diverge::set_joining`), as
+     they have no world to swap. The driver hears of it (`ImageEvent::JoinerWaits`), and lets go as for any other ask; the take
+     ends with that (`Diverge::started_over`). Anybody else is refused `NotHeld` as before. The one left with a hole is out of sync with
+     those who are gone and asks them for a world every now and then, so every joiner's ask could meet that.
+   - A joiner asks for a state 10 s back, so for the first 10 s after that it is told `NotYet` once more. That fits into the
+     30 s it waits for a donor, unless a player crashed less than 20 s before it asked; then it has to join again.
+   - **Nothing is deleted.** Agreement starts again from the present world, as from a world taken (`rebase_live`). If
+     those actions come after all, they lie below its base, and the history is asked for as for any late action.
+   - **Its price:** the heads now name actions the world doesn't have. Somebody whose world has them is out of sync with it
+     once they meet, and one of the two takes the other's world. Which one isn't sure: the check that a world leaves nothing
+     out goes by the names, so whoever did those actions alone, and was cut off while somebody else was let in, can lose them
+     then. The admission rule planned for v0.4.0 has to cover it. Two players who both lack the same actions and are linked
+     to each other each hear somebody, so neither lets go.
+   - The log names each such chain, from which action to which the world goes without, and the last one known of. If the
+     replica can't, it says why. One such reason is for good: the last action it lacks of a chain must still be readable, and
+     one from before this world's own start is neither in memory nor on disk once pruned. The last linked action of every
+     chain stays in memory, so this isn't expected in play.
    **A history this machine gave up for good is such a lack too** (`Diverge::history_given_up`, told by pe-app as it gives
    up the hole): a failed self-check, and the desynced peers' world is taken at once. It knows what is wrong, so there is
    nothing for its player to choose, and with two players there's never a group to be the odd one out against. It counts

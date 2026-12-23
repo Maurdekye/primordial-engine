@@ -1745,6 +1745,12 @@ pub fn imported_here() -> String {
     "Joined: catching up to the present.".into()
 }
 
+/// This player's world went on without actions nobody here can give any more ([`crate::sim::Sim`]'s `start_over`).
+pub const STARTED_OVER: &str = concat!(
+    "Some of what a player did while they were cut off never got here, and nobody is left who could send it. Your world ",
+    "goes on without it, so others can join you again."
+);
+
 /// (The slow member's jump) The player's notice once a slow machine's view skipped forward to where the others are.
 pub fn caught_up(secs: u64) -> String {
     format!("Caught up: skipped {secs} s to where the others are.")
