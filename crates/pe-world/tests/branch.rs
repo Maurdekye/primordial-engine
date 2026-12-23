@@ -56,7 +56,7 @@ fn sealed(e: &SignedEntry) -> Sealed {
 
 /// The transforms of every object, in id order: the state an edit sets, apart from the versions naming entries.
 fn transforms(w: &World) -> Vec<(ObjectId, Transform)> {
-    w.store().objects().iter().map(|&id| (id, *w.store().get::<Transform>(id).unwrap())).collect()
+    w.store().objects().map(|id| (id, *w.store().get::<Transform>(id).unwrap())).collect()
 }
 
 fn line(n: u8) -> LineId {
@@ -134,7 +134,7 @@ fn a_re_issued_tail_makes_the_ids_and_state_its_original_made() {
         transforms(&f.full),
         "the edit of a pre-f object and of a re-issued one, and the new one"
     );
-    assert!(w.store().objects().contains(&f.x));
+    assert!(w.store().exists(f.x));
     assert!(!w.is_sealed(f.a[1].entry.chain, 2) && !w.is_sealed(f.a[2].entry.chain, 3), "each is re-issued once");
     // A plain edit on L' takes L''s coordinates, as any edit does.
     let plain = edit(&mut a2, &create(4.0));
@@ -249,7 +249,7 @@ fn a_joiner_imports_the_branch_record_and_re_issues_check_alike() {
     let f = fx();
     let target = branched(&f);
     let t = target.tree(D);
-    let mut keys: Vec<LeafKey> = target.store().objects().iter().map(|&id| LeafKey::Object(id)).collect();
+    let mut keys: Vec<LeafKey> = target.store().objects().map(LeafKey::Object).collect();
     keys.extend((0..table::COUNT as u8).map(LeafKey::Table));
     keys.push(LeafKey::Config);
     let import = CutImport {

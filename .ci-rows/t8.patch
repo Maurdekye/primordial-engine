@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/blobs.rs b/crates/pe-app/src/blobs.rs
+index a29dcaec5981a9283513b3a3730d1865f91c28c3..943244a0129e4ee198b5f909166d1e2326b082fe 100644
+--- a/crates/pe-app/src/blobs.rs
++++ b/crates/pe-app/src/blobs.rs
+@@ -127,7 +127,7 @@ impl BlobLoop {
+         // finds it again.
+         for n in new {
+             // A file always: known as a plain blob, or as another file's chunk, its own chunks weren't asked for.
+-            if n.file || !self.fetcher.serves(&n.r) {
++            if n.file && !self.fetcher.serves(&n.r) {
+                 self.note(n, None, present.blob_store());
+             }
+         }

@@ -1,0 +1,23 @@
+diff --git a/crates/pe-core/src/idmap.rs b/crates/pe-core/src/idmap.rs
+index 313a37dabf316969d1c033520842e445c53a1912..59adec88a4fcbd9ee803a5700a6f7a2b191fedf3 100644
+--- a/crates/pe-core/src/idmap.rs
++++ b/crates/pe-core/src/idmap.rs
+@@ -915,11 +915,13 @@ impl<V: Row> IdMap<V> {
+     /// the tree have in common is gone, copied and summed once.
+     pub fn insert_all(&mut self, rows: impl IntoIterator<Item = (ObjectId, V)>) {
+         let (ids, mut new): (Vec<ObjectId>, Vec<Option<V>>) = rows.into_iter().map(|(id, v)| (id, Some(v))).unzip();
+-        self.leaves_mut(&ids, |k, leaf, i| {
+-            if let Some(v) = new[k].take() {
+-                leaf[i].1 = v;
+-            }
+-        });
++        for j in 0..ids.len() {
++            self.leaves_mut(&ids[j..=j], |_, leaf, i| {
++                if let Some(v) = new[j].take() {
++                    leaf[i].1 = v;
++                }
++            });
++        }
+         for (id, v) in ids.into_iter().zip(new) {
+             if let Some(v) = v {
+                 self.insert(id, v);

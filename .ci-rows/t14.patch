@@ -1,0 +1,12 @@
+diff --git a/crates/pe-world/src/per_player.rs b/crates/pe-world/src/per_player.rs
+index bb39dbb817263ff3f2037f7b29f95cd1595a449b..bfa60aab76db5d9e296f684302d41354aca5f598 100644
+--- a/crates/pe-world/src/per_player.rs
++++ b/crates/pe-world/src/per_player.rs
+@@ -652,7 +652,6 @@ impl PerPlayerView {
+         // Every stage has a view of its own, mostly of the same tables.
+         if !std::sync::Arc::ptr_eq(&self.tables, &was.tables) {
+             out.extend(self.tables.modes.objects.changed_since(&was.tables.modes.objects));
+-            out.extend(self.tables.feed.changed_since(&was.tables.feed));
+         }
+         let holder = |v: &PerPlayerView, o| v.holders.get(o).copied();
+         out.extend(self.holders.keys().chain(was.holders.keys()).filter(|o| holder(self, o) != holder(was, o)));

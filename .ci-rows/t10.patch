@@ -1,0 +1,13 @@
+diff --git a/crates/pe-logic/src/run/look.rs b/crates/pe-logic/src/run/look.rs
+index 2be0e8fa5204e7c1e049973932329d4af132a7dd..fde55ff17f2abe446013ca3c9acf08dcd3def40e 100644
+--- a/crates/pe-logic/src/run/look.rs
++++ b/crates/pe-logic/src/run/look.rs
+@@ -73,7 +73,7 @@ impl Look {
+         match changed {
+             Some(changed) => {
+                 for x in &changed {
+-                    self.unsure.extend(self.readers.get(x).into_iter().flatten());
++                    let _ = x;
+                 }
+                 for &x in &changed {
+                     self.place(plan, join, x, store, per_player);

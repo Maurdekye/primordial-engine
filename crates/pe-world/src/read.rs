@@ -13,9 +13,9 @@ use pe_core::{EntryRef, Frame, Hash, MemberKey, ObjectId, Offset, Pos};
 use pe_sim::{ComponentDesc, ComponentId, FieldKind, SimStore, Transform, WorldTransform};
 
 use crate::apply::Draft;
-use crate::components::{BlobRef, Name, Protection};
+use crate::components::{BlobRef, Name};
 use crate::edit::Transaction;
-use crate::world::{BlobStore, Claim, DEPTH_LIMIT_MAX, World};
+use crate::world::{BlobStore, Claim, World};
 use pe_seams::Version;
 
 /// One object as WorldApi's `query` reports it, without its component values.
@@ -157,8 +157,8 @@ impl WorldSnapshot {
     }
 
     /// Every object, in id order (the order paging follows).
-    pub fn all(&self) -> &[ObjectId] {
-        self.store.objects()
+    pub fn all(&self) -> Vec<ObjectId> {
+        self.store.objects().collect()
     }
 
     /// Children in their order. Empty for an unknown object.
@@ -188,6 +188,25 @@ impl WorldSnapshot {
     /// A component's description by id, `None` if it isn't registered.
     pub fn component_desc(&self, c: ComponentId) -> Option<&ComponentDesc> {
         self.store.registry().get(c)
+    }
+
+    /// The rows that can name a blob, kept to find later which of them differ ([`WorldSnapshot::blob_rows_changed`]).
+    pub fn blob_rows(&self) -> pe_sim::KeptRows {
+        self.store.keep_rows(&self.blobless())
+    }
+
+    /// The objects with a row that can name a blob and isn't as `was` has it, those that went among them, in id order:
+    /// all that have such a row, for the rows of no state (the default). It costs what differs between the two states,
+    /// whatever led from one to the other.
+    pub fn blob_rows_changed(&self, was: &pe_sim::KeptRows) -> Vec<ObjectId> {
+        self.store.changed_since(was, &self.blobless())
+    }
+
+    /// The components no field of which names a blob.
+    fn blobless(&self) -> Vec<ComponentId> {
+        let names =
+            |d: &ComponentDesc| d.fields().iter().any(|f| matches!(f.kind, FieldKind::BlobRef | FieldKind::SimBlobRef));
+        self.store.registry().iter().filter(|d| !names(d)).map(|d| d.id()).collect()
     }
 
     /// The components with a row on the object, in the order of [`ObjectInfo::types`] (registry order) and without
@@ -328,14 +347,7 @@ impl WorldSnapshot {
 
     /// The owner of the nearest `Protection` at or above `id`. Iterative and bounded (3.3).
     pub fn protected_by(&self, id: ObjectId) -> Option<MemberKey> {
-        let mut at = id;
-        for _ in 0..=DEPTH_LIMIT_MAX {
-            if let Some(p) = self.store.get::<Protection>(at) {
-                return Some(p.owner);
-            }
-            at = self.store.parent(at)?;
-        }
-        None
+        crate::apply::protector(&self.store, id)
     }
 
     /// One component's fields, by name, decoded through the registry, without padding fields. `None` if the object

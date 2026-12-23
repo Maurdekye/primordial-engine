@@ -120,7 +120,7 @@ fn parts() -> &'static (Hash, Vec<ComponentDesc>) {
             let fields = run::component_desc(c, ComponentId(0)).expect("a desc").fields().to_vec();
             run::component_desc(c, script_component_id(&v(), &c.name, fields).expect("an id")).expect("a desc")
         };
-        let own = m.components.iter().filter(|c| !c.name.starts_with("pe.")).map(desc).collect();
+        let own = m.components.iter().filter(|c| pe_logic::manifest::is_own(&c.name)).map(desc).collect();
         (script.module_hash(), own)
     })
 }

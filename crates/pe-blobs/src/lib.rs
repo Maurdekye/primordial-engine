@@ -14,10 +14,11 @@
 //!
 //! [`Fetcher`] is sans-IO: pe-app gives it every Bulk message, the links' ups and downs and the references its world
 //! names, and sends what [`Fetcher::poll`] returns on the Bulk lane. [`refs`] finds the references in a transaction
-//! or a whole snapshot. [`Fetcher::missing`] is the "hold until held" seam: a caller that must not go on without
-//! certain blobs (a joiner, before it steps past the cut, with a script's archive) notes them and waits until none is
-//! missing.
+//! or a whole snapshot, [`names`] keeps a world's from state to state. [`Fetcher::missing`] is the "hold until held"
+//! seam: a caller that must not go on without certain blobs (a joiner, before it steps past the cut, with a script's
+//! archive) notes them and waits until none is missing.
 
+pub mod names;
 pub mod refs;
 pub mod wire;
 
@@ -198,6 +199,16 @@ struct Asked {
     bytes: u64,
 }
 
+impl Want {
+    /// No longer parked, and asked of everyone from the start.
+    fn ask_again(&mut self) {
+        self.parked = false;
+        self.rounds = 0;
+        self.lacked.clear();
+        self.not_before = HostTime(i64::MIN);
+    }
+}
+
 /// One author's charge: blobs its entries named that are wanted, and bytes wanted plus fetched.
 #[derive(Clone, Copy, Debug, Default)]
 struct Load {
@@ -232,9 +243,13 @@ pub struct Fetcher {
     up: BTreeSet<PeerId>,
     /// Every blob this machine's world has named: the ones it serves.
     known: BTreeSet<[u8; 32]>,
+    /// Those of them named since the last [`Fetcher::recheck`], again or for the first time: it may be no more.
+    unsure: BTreeSet<[u8; 32]>,
     wanted: BTreeMap<[u8; 32], Want>,
     /// The files among them ([`Fetcher::note_file`]).
     files: BTreeMap<[u8; 32], FileNote>,
+    /// How many times the files' manifests name each chunk.
+    chunks: BTreeMap<[u8; 32], usize>,
     /// Bytes of the wanted set.
     wanted_bytes: u64,
     load: BTreeMap<PeerId, Load>,
@@ -278,6 +293,8 @@ impl Fetcher {
     pub fn know(&mut self, r: BlobRef) {
         if !r.is_none() && r.len > 0 {
             self.known.insert(r.hash);
+            // Known already, it may be named as something else now: a file's chunk as a file.
+            self.unsure.insert(r.hash);
         }
     }
 
@@ -311,6 +328,7 @@ impl Fetcher {
         self.stats.bad_files += u64::from(manifest.is_none());
         let chunks: Vec<BlobRef> = manifest.iter().flat_map(|m| m.chunks()).collect();
         f.chunks = Some(chunks.clone());
+        chunks.iter().for_each(|c| *self.chunks.entry(c.hash).or_default() += 1);
         let hint = f.hint;
         chunks.into_iter().for_each(|c| self.note(c, hint, store));
     }
@@ -319,13 +337,10 @@ impl Fetcher {
         if r.is_none() || r.len == 0 {
             return;
         }
-        self.known.insert(r.hash);
+        self.know(r);
         if let Some(w) = self.wanted.get_mut(&r.hash) {
             if rearm && w.parked {
-                w.parked = false;
-                w.rounds = 0;
-                w.lacked.clear();
-                w.not_before = HostTime(i64::MIN);
+                w.ask_again();
                 self.dirty = true;
             }
             return;
@@ -384,6 +399,15 @@ impl Fetcher {
         Some(w)
     }
 
+    /// Each parked want is asked again, as if it were named anew: after an import, whose members may hold what those
+    /// asked before lacked.
+    pub fn ask_parked_again(&mut self) {
+        for w in self.wanted.values_mut().filter(|w| w.parked) {
+            w.ask_again();
+            self.dirty = true;
+        }
+    }
+
     /// Of `refs`, those the store lacks: empty means the caller may go on (the hold-until-held seam). Notes each one
     /// first, so a caller needs no other call. Calling it each tick doesn't re-arm a parked want.
     pub fn missing(&mut self, refs: &[BlobRef], store: &BlobStore) -> Vec<BlobRef> {
@@ -417,21 +441,38 @@ impl Fetcher {
         self.recheck && self.last_recheck.is_none_or(|t| now >= t.plus(self.p.retry))
     }
 
-    /// The world names exactly the blobs whose hashes are in `named` (`refs::of_snapshot`), and with a file it names
-    /// that file's chunks: every want it no longer names is retired, and every blob it no longer names is no longer
-    /// served.
-    pub fn recheck(&mut self, named: &BTreeSet<[u8; 32]>, now: HostTime) {
+    /// The world names exactly the blobs whose hash `named` holds for, and with a file it names that file's chunks:
+    /// every want it no longer names is retired, and every blob it no longer names is no longer served. Of those it
+    /// named at the last recheck, `gone` has every one it names no more ([`names::Names::take_gone`]), so this looks at
+    /// those and at what was noted since, not at every blob of the world.
+    pub fn recheck(
+        &mut self,
+        gone: impl IntoIterator<Item = [u8; 32]>,
+        named: impl Fn(&[u8; 32]) -> bool,
+        now: HostTime,
+    ) {
         self.recheck = false;
         self.last_recheck = Some(now);
-        self.files.retain(|h, _| named.contains(h));
-        let chunks: BTreeSet<[u8; 32]> =
-            self.files.values().flat_map(|f| f.chunks.iter().flatten()).map(|c| c.hash).collect();
-        let stays = |h: &[u8; 32]| named.contains(h) || chunks.contains(h);
-        self.known.retain(|h| stays(h));
-        let gone: Vec<[u8; 32]> = self.wanted.keys().filter(|h| !stays(h)).copied().collect();
-        for h in gone {
-            self.unwant(&h, false);
-            self.stats.retired += 1;
+        let mut look = std::mem::take(&mut self.unsure);
+        look.extend(gone);
+        look.retain(|h| !named(h));
+        // The files first: a chunk stays for as long as one of its files does.
+        let files: Vec<FileNote> = look.iter().filter_map(|h| self.files.remove(h)).collect();
+        for c in files.iter().flat_map(|f| f.chunks.iter().flatten()) {
+            let held = self.chunks.get_mut(&c.hash).expect("a file's chunks are counted");
+            *held -= 1;
+            if *held == 0 {
+                self.chunks.remove(&c.hash);
+                if !named(&c.hash) {
+                    look.insert(c.hash);
+                }
+            }
+        }
+        for h in look.into_iter().filter(|h| !self.chunks.contains_key(h)).collect::<Vec<_>>() {
+            self.known.remove(&h);
+            if self.unwant(&h, false).is_some() {
+                self.stats.retired += 1;
+            }
         }
     }
 

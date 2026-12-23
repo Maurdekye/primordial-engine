@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use pe_seams::idmap::{IdMap, Row, Sum};
-use pe_seams::{FrameView, ObjectId, ViewObjects};
+use pe_seams::{FrameView, ObjectId, Shared, ViewObjects};
 
 use crate::display::DisplayFrame;
 use crate::faces::FaceItem;
@@ -20,6 +20,9 @@ pub struct KeptObject {
     pub light: Option<LightItem>,
     pub faces: Vec<FaceItem>,
 }
+
+/// A [`KeptObject`] as a scene's map holds it.
+pub type Kept = Shared<KeptObject>;
 
 /// What some object among several has, to find those with a light or a face without going over the rest.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -49,7 +52,7 @@ impl Row for KeptObject {
 /// [`Scene::displayed_to`] builds the same picture from nothing; a test holds the two against each other.
 #[derive(Default)]
 pub struct SceneKeeper {
-    kept: IdMap<KeptObject>,
+    kept: IdMap<Kept>,
     /// The view the last picture showed.
     view: ViewObjects,
     /// The objects the last picture didn't draw simply as the view has them, or drew in the scene's lists: the next one
@@ -80,12 +83,13 @@ impl SceneKeeper {
     /// Whether `id`, which nothing says has changed, is kept as it is drawn now.
     fn right(&self, view: &FrameView, frame: &DisplayFrame, id: ObjectId, own: Option<&OwnLook>) -> bool {
         let kept = self.kept.get(&id);
-        let Some((o, d)) = view.object(id).zip(frame.object(view, id)) else { return kept.is_none() };
+        let Some(o) = view.object(id) else { return kept.is_none() };
+        let d = frame.of(o);
         let Drew { object, front } = Scene::draw(o, &d, own, None);
         if front || o.hand_of.is_some() || o.body_of.is_some() {
             return kept.is_none();
         }
-        let kept = kept.cloned().unwrap_or_default();
+        let kept = kept.map_or_else(KeptObject::default, |kept| KeptObject::clone(kept));
         // By their print too: a NaN isn't equal to itself.
         kept == object || format!("{kept:?}") == format!("{object:?}")
     }
@@ -93,11 +97,11 @@ impl SceneKeeper {
     /// Spoils what is kept of `id` for a test: it is gone, or stands a metre higher, and nothing says so.
     #[doc(hidden)]
     pub fn spoil(&mut self, id: ObjectId, gone: bool) {
-        let mut o = self.kept.remove(&id).expect("a kept object");
+        let mut o = self.kept.remove(&id).expect("a kept object").take();
         let item = o.item.as_mut().expect("drawn");
         item.pose.pos = item.pose.pos.checked_add(pe_seams::Offset([0.0, 1.0, 0.0])).expect("in range");
         if !gone {
-            self.kept.insert(id, o);
+            self.kept.insert(id, o.into());
         }
     }
 
@@ -149,11 +153,13 @@ impl SceneKeeper {
         }
         ids.extend(looked);
         let mut scene = Scene::default();
+        let mut fresh = Vec::new();
         for id in ids {
-            let Some((o, d)) = view.object(id).zip(frame.object(view, id)) else {
+            let Some(o) = view.object(id) else {
                 self.kept.remove(&id);
                 continue;
             };
+            let d = frame.of(o);
             let moved = placed.get(&id);
             let Drew { object, front } = Scene::draw(o, &d, own.get(&id), moved);
             let loose = front || d.cue.is_some() || o.hand_of.is_some() || o.body_of.is_some();
@@ -165,10 +171,11 @@ impl SceneKeeper {
                 scene.push(object, front);
             } else if object == KeptObject::default() {
                 self.kept.remove(&id);
-            } else if self.kept.get(&id) != Some(&object) {
-                self.kept.insert(id, object);
+            } else if self.kept.get(&id).is_none_or(|kept| **kept != object) {
+                fresh.push((id, object.into()));
             }
         }
+        self.kept.insert_all(fresh);
         scene.push_heads(frame);
         scene.kept = self.kept.clone();
         scene

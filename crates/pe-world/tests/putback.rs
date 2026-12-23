@@ -717,3 +717,33 @@ fn a_merge_refuses_the_same_scripts_on_every_machine() {
     assert_eq!(w.pending().len(), MAX_SCRIPTS + 1);
     assert!(refused(&w.apply_edit(Frame(1), &script(&mut b, 3_000)).0), "over the limit, nothing new fits");
 }
+
+/// A place given by its number reads the child list, not the children before it: the one B moved away stays away, so the
+/// entry's object lies elsewhere among its siblings than in O. Both ways round W is the same for everyone, and the verdict
+/// is O's.
+#[test]
+fn a_place_by_number_brings_back_no_sibling_before_it() {
+    let mut o = base();
+    o.create(oid(4), Some(oid(1)), MemberKey([1; 32]), GENESIS).expect("a third child");
+    let mut w = o.clone();
+    let mut b = EntryBuilder::new(&keys(), 0);
+    let mut them = EntryBuilder::new(&keys(), 1);
+    let to = |id, parent, index| Op::Reparent {
+        id: Target::Existing(oid(id)),
+        parent: Target::Existing(oid(parent)),
+        index,
+        keep_world: true,
+    };
+    // B moves 2 away, and renames 5, which makes the others' entry stale in W.
+    edit(&mut w, &mut b, vec![to(2, 5, None)]);
+    let mine = signed(&mut b, vec![], vec![rename_op(&w, 5, "B's")]);
+    assert!(matches!(w.apply_edit(Frame(1), &mine).0, Outcome::Applied { .. }));
+    let guard = Precondition::Version { id: oid(5), component: Name::ID, instance: 0, is: GENESIS };
+    let e = signed(&mut them, vec![guard], vec![plain(to(6, 1, Some(2)))]);
+    let (reads, put) = merge(&mut o, &mut w, &e);
+    assert!(put.is_some() && reads.contains(&Read::Children(oid(1))));
+    let children = |w: &World, p| w.store().children(oid(p)).collect::<Vec<_>>();
+    assert_eq!(children(&o, 1), [oid(2), oid(3), oid(6), oid(4)]);
+    assert_eq!(children(&w, 1), [oid(3), oid(4), oid(6)], "2 stays where B moved it");
+    assert_eq!(w.store().parent(oid(2)), Some(oid(5)));
+}

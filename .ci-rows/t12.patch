@@ -1,0 +1,15 @@
+diff --git a/crates/pe-logic/src/run/look.rs b/crates/pe-logic/src/run/look.rs
+index 2be0e8fa5204e7c1e049973932329d4af132a7dd..8571b210fc3b9fc5033cbe322c4ab50f88d86326 100644
+--- a/crates/pe-logic/src/run/look.rs
++++ b/crates/pe-logic/src/run/look.rs
+@@ -263,9 +263,7 @@ fn changed(
+         // What hangs below it moves with it.
+         let mut moved = BTreeSet::new();
+         while let Some(x) = tops.pop() {
+-            if moved.insert(x) {
+-                tops.extend(store.children(x));
+-            }
++            moved.insert(x);
+         }
+         out.append(&mut moved);
+     }

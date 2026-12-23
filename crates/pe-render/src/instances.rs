@@ -27,7 +27,7 @@ use pe_seams::{BlobRef, ObjectId, Pos};
 use crate::camera::ViewVolume;
 use crate::faces::FaceItem;
 use crate::far::{FEW, GIVES_WAY_PX, Part, StandIn, TAKES_OVER_PX};
-use crate::kept::KeptObject;
+use crate::kept::{Kept, KeptObject};
 use crate::pose::{WorldPose, offset_vec};
 use crate::regions::{Made, Region, Regions, region_of};
 use crate::scene::{DrawItem, LightItem, MeshKey};
@@ -277,7 +277,7 @@ impl Things {
 #[derive(Default)]
 pub(crate) struct Resting {
     /// The kept world it was brought up to.
-    last: IdMap<KeptObject>,
+    last: IdMap<Kept>,
     places: HashMap<ObjectId, Place>,
     things: Regions<Things>,
     lights: Regions<Vec<(ObjectId, LightItem)>>,
@@ -328,13 +328,13 @@ impl Resting {
     }
 
     /// Bring everything up to `now`. `fit` says how an item is drawn. This costs what differs from the last time.
-    pub fn follow(&mut self, now: &IdMap<KeptObject>, fit: &mut dyn FnMut(&DrawItem) -> Fitted) {
+    pub fn follow(&mut self, now: &IdMap<Kept>, fit: &mut dyn FnMut(&DrawItem) -> Fitted) {
         if self.off() {
             // Nothing is at rest for long, so no stand-ins are made either.
             *self = Resting { misses: self.misses, era: self.era + 1, now: self.now, ..Resting::default() };
         }
         let last = std::mem::replace(&mut self.last, now.clone());
-        now.diff(&last, |id, object, _| self.put(id, object, fit));
+        now.diff(&last, |id, object, _| self.put(id, object.map(|o| &**o), fit));
         if self.last.is_empty() {
             *self = Resting { era: self.era + 1, now: self.now, ..Default::default() };
         }
@@ -350,7 +350,7 @@ impl Resting {
             if has(&blob) {
                 for id in self.waiting.remove(&blob).into_iter().flatten() {
                     let object = self.last.get(&id).cloned();
-                    self.put(id, object.as_ref(), fit);
+                    self.put(id, object.as_deref(), fit);
                 }
             }
         }
@@ -1184,7 +1184,7 @@ mod tests {
         ObjectId::from_u128(n as u128 * 0x9e37_79b9_7f4a_7c15 + 1)
     }
 
-    fn ball(n: usize, p: DVec3, radius: f32) -> KeptObject {
+    fn ball(n: usize, p: DVec3, radius: f32) -> Kept {
         let pose = WorldPose { pos: at(p), rot: glam::DQuat::IDENTITY };
         let item = DrawItem {
             id: id(n),
@@ -1196,7 +1196,7 @@ mod tests {
             outline: None,
             ghost: None,
         };
-        KeptObject { item: Some(item), ..Default::default() }
+        KeptObject { item: Some(item), ..Default::default() }.into()
     }
 
     /// Spheres as they are, and as boxes those whose radius is over 1.
@@ -1246,7 +1246,7 @@ mod tests {
     #[test]
     fn a_picture_draws_what_the_world_holds_after_any_edits() {
         let mut rng = Rng(3);
-        let mut world = IdMap::<KeptObject>::default();
+        let mut world = IdMap::<Kept>::default();
         let (mut r, mut card) = (Resting::default(), Card::default());
         let mut compared = 0;
         for round in 0..60 {
@@ -1314,7 +1314,7 @@ mod tests {
     #[test]
     fn what_rests_elsewhere_costs_nothing() {
         let cost = |elsewhere: usize| {
-            let mut world: IdMap<KeptObject> = (0..50)
+            let mut world: IdMap<Kept> = (0..50)
                 .map(|n| (id(n), ball(n, DVec3::new(n as f64 * 0.3 - 7.0, 0.0, -20.0), 0.1)))
                 .chain((0..elsewhere).map(|k| {
                     let p = DVec3::new((k % 100) as f64, 0.0, 30_000.0 + (k / 100) as f64);
@@ -1349,9 +1349,9 @@ mod tests {
         let lamp = |n: usize, range: f32| {
             let light = Light { kind: LightKind::Point, color: [1.0; 3], intensity: 1.0, range };
             let pose = WorldPose { pos: at(DVec3::new(0.0, 0.0, -10.0)), rot: glam::DQuat::IDENTITY };
-            KeptObject { light: Some(LightItem { id: id(n), pose, light }), ..Default::default() }
+            Kept::from(KeptObject { light: Some(LightItem { id: id(n), pose, light }), ..Default::default() })
         };
-        let world: IdMap<KeptObject> = (0..100)
+        let world: IdMap<Kept> = (0..100)
             .map(|n| (id(n), ball(n, DVec3::new(0.0, n as f64 * 0.01, -20.0), 0.1)))
             .chain([(id(200), lamp(200, 3.0)), (id(201), lamp(201, 0.0))])
             .collect();
@@ -1431,8 +1431,7 @@ mod tests {
     /// head is: two equal faces never swap which one shows.
     #[test]
     fn the_order_never_changes() {
-        let mut world: IdMap<KeptObject> =
-            (0..200).map(|n| (id(n), ball(n, DVec3::new(0.0, 0.0, -9.0), 0.5))).collect();
+        let mut world: IdMap<Kept> = (0..200).map(|n| (id(n), ball(n, DVec3::new(0.0, 0.0, -9.0), 0.5))).collect();
         let mut r = Resting::default();
         let mut rng = Rng(5);
         let order = |r: &Resting, cam: Camera| {
@@ -1466,9 +1465,9 @@ mod tests {
         let lamp = |n: usize, p: DVec3, range: f32| {
             let light = Light { kind: LightKind::Point, color: [1.0; 3], intensity: 1.0, range };
             let pose = WorldPose { pos: at(p), rot: glam::DQuat::IDENTITY };
-            KeptObject { light: Some(LightItem { id: id(n), pose, light }), ..Default::default() }
+            Kept::from(KeptObject { light: Some(LightItem { id: id(n), pose, light }), ..Default::default() })
         };
-        let mut world = IdMap::<KeptObject>::default();
+        let mut world = IdMap::<Kept>::default();
         world.insert(id(1), lamp(1, DVec3::new(0.0, 0.0, -10.0), 3.0));
         world.insert(id(2), lamp(2, DVec3::new(0.0, 0.0, 100.0), 3.0));
         world.insert(id(3), lamp(3, DVec3::new(0.0, 0.0, 100.0), 0.0));
@@ -1514,7 +1513,7 @@ mod tests {
 
     /// Pictures of a kept world with stand-ins, 10 a second.
     struct Pictures {
-        world: IdMap<KeptObject>,
+        world: IdMap<Kept>,
         resting: Resting,
         card: Card,
         now: Duration,
@@ -1525,7 +1524,7 @@ mod tests {
     }
 
     impl Pictures {
-        fn new(world: IdMap<KeptObject>) -> Pictures {
+        fn new(world: IdMap<Kept>) -> Pictures {
             let (resting, card) = Default::default();
             Pictures { world, resting, card, now: Duration::ZERO, coming: VecDeque::new(), made: 0, shows: None }
         }
@@ -1582,7 +1581,7 @@ mod tests {
         // Pictures that show something else from time to time.
         for n in 0..5 {
             let pos = at(place(&mut rng));
-            all.world.insert(id(2_000 + n), KeptObject { faces: vec![picture_at(pos)], ..Default::default() });
+            all.world.insert(id(2_000 + n), KeptObject { faces: vec![picture_at(pos)], ..Default::default() }.into());
         }
         let mut changed = HashMap::new();
         let (mut held, mut alone) = (0, 0);
@@ -1756,10 +1755,10 @@ mod tests {
     #[test]
     fn a_far_picture_that_changes_has_its_stand_in_made_anew() {
         let mut rng = Rng(12);
-        let mut world: IdMap<KeptObject> =
+        let mut world: IdMap<Kept> =
             (0..100).map(|k| (id(k), ball(k, rng.point(6.0) + DVec3::new(8.0, 8.0, -72.0), 0.3))).collect();
         let face = picture_at(at(DVec3::new(8.0, 8.0, -65.0)));
-        world.insert(id(500), KeptObject { faces: vec![face], ..Default::default() });
+        world.insert(id(500), KeptObject { faces: vec![face], ..Default::default() }.into());
         let mut all = Pictures::new(world);
         let cam = looking(DVec3::new(8.0, 8.0, 0.0), 0.0);
         let red = |all: &Pictures, p: &Picked| {

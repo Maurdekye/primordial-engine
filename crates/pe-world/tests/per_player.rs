@@ -246,15 +246,148 @@ fn the_op_and_the_input_round_trip_canonically() {
 }
 
 #[test]
-fn the_stage_view_asks_an_owner_only_for_objects_with_published_values() {
-    // An owner selector on an object nobody has published to reads the base value whoever owns it, so the view
-    // doesn't look the owner up (@shader-reviewer: no walk of the column every stage).
+fn the_stage_view_finds_an_owner_when_asked_and_as_of_its_start() {
+    // It looks an owner up only when a selector reads it (@shader-reviewer: no walk of the column every stage).
     let mut f = fx();
     assert!(applied(&edit(&mut f.w, 1, &mut f.b, vec![set_mode(OTHER, INTENSITY, decoupled(Selector::Owner))])));
-    assert!(f.w.per_player_view().expect("a mode row").owners.is_empty());
     assert!(applied(&input(&mut f.w, 2, &mut f.a, publish(OTHER, INTENSITY, &3.0f32.to_le_bytes()))));
     let v = f.w.per_player_view().expect("a mode row");
-    assert_eq!(v.owners.into_iter().collect::<Vec<_>>(), vec![(oid(OTHER), f.kb)]);
+    assert_eq!((v.owner(oid(OTHER)), v.owner(oid(LAMP))), (Some(f.kb), None));
+    f.w.insert(oid(OTHER), Protection { owner: f.ka }).unwrap();
+    assert_eq!(v.owner(oid(OTHER)), Some(f.kb), "as it was when the stage began");
+}
+
+/// What the runner looks at again (logic.md 3.7): each object whose per-player field may read otherwise, in either
+/// direction, and no other.
+#[test]
+fn a_view_names_the_objects_that_changed_since_another() {
+    let mut f = fx();
+    let mode = |f: &mut Fx, at, object, m| {
+        let by = if object == LAMP { &mut f.a } else { &mut f.b };
+        assert!(applied(&edit(&mut f.w, at, by, vec![set_mode(object, INTENSITY, m)])));
+    };
+    mode(&mut f, 1, LAMP, decoupled(Selector::Latest));
+    mode(&mut f, 1, OTHER, decoupled(Selector::Latest));
+    let view = |f: &Fx| f.w.per_player_view().expect("a mode row");
+    let mut was = view(&f);
+    assert_eq!(view(&f).changed_since(&was), Some(vec![]));
+    let mut expect = |f: &Fx, objects: &[u128]| {
+        let now = view(f);
+        let of = Some(objects.iter().map(|&o| oid(o)).collect::<Vec<_>>());
+        assert_eq!((now.changed_since(&was), was.changed_since(&now)), (of.clone(), of));
+        was = now;
+    };
+    assert!(applied(&input(&mut f.w, 2, &mut f.b, publish(LAMP, INTENSITY, &3.0f32.to_le_bytes()))));
+    expect(&f, &[LAMP]);
+    assert!(applied(&input(&mut f.w, 3, &mut f.b, publish(LAMP, INTENSITY, &4.0f32.to_le_bytes()))));
+    expect(&f, &[LAMP]);
+    mode(&mut f, 4, OTHER, decoupled(Selector::Owner));
+    expect(&f, &[OTHER]);
+    assert!(applied(&input(&mut f.w, 5, &mut f.a, publish(OTHER, INTENSITY, &3.0f32.to_le_bytes()))));
+    expect(&f, &[OTHER]);
+    mode(&mut f, 6, LAMP, None);
+    expect(&f, &[LAMP]);
+    // Whoever joins or leaves may change what every gathered field reads.
+    let was = view(&f);
+    let third = TestKeys::new(1, 3).key(2);
+    f.w.admit(m1_line(), third, perm::EDIT, Frame(7), Pos::ORIGIN).unwrap();
+    assert_eq!(view(&f).changed_since(&was), None);
+}
+
+/// It also names each object with a published value whose owner may be another now (world-model.md 7.8): by its own
+/// protection or one above it, or because it or a folder above it hangs elsewhere.
+#[test]
+fn a_view_names_the_objects_whose_owner_may_have_changed() {
+    // TOP holds FOLDER, which holds SHADE, whose value B published; BESIDE is a root, and UNPUBLISHED is a second lamp in
+    // FOLDER that nobody published on.
+    const TOP: u128 = 20;
+    const FOLDER: u128 = 21;
+    const SHADE: u128 = 22;
+    const UNPUBLISHED: u128 = 23;
+    const BESIDE: u128 = 24;
+    let world = || {
+        let mut f = fx();
+        let light = *f.w.store().get::<Light>(oid(LAMP)).unwrap();
+        for (n, parent) in
+            [(TOP, None), (FOLDER, Some(TOP)), (SHADE, Some(FOLDER)), (UNPUBLISHED, Some(FOLDER)), (BESIDE, None)]
+        {
+            f.w.create(oid(n), parent.map(oid), f.ka, pe_world::GENESIS).unwrap();
+        }
+        for n in [SHADE, UNPUBLISHED] {
+            f.w.insert(oid(n), Transform::local([0.0; 3])).unwrap();
+            f.w.insert(oid(n), light).unwrap();
+            assert!(applied(&edit(&mut f.w, 1, &mut f.a, vec![set_mode(n, INTENSITY, decoupled(Selector::Owner))])));
+        }
+        assert!(applied(&input(&mut f.w, 2, &mut f.b, publish(SHADE, INTENSITY, &3.0f32.to_le_bytes()))));
+        f
+    };
+    let protect = |f: &mut Fx, n, owner| f.w.insert(oid(n), Protection { owner }).unwrap();
+    let hang = |f: &mut Fx, n, parent: Target| {
+        let op = Op::Reparent { id: Target::Existing(oid(n)), parent, index: None, keep_world: false };
+        assert!(applied(&edit(&mut f.w, 3, &mut f.a, vec![op])));
+    };
+    let view = |f: &Fx| f.w.per_player_view().expect("a mode row");
+    // What stood before, what is done, and SHADE's owner before and after. Each way also tells of the way back.
+    type Do<'a> = &'a dyn Fn(&mut Fx);
+    type Case<'a> = (&'a str, Do<'a>, Do<'a>, Option<MemberKey>, Option<MemberKey>);
+    let keys = world();
+    let (ka, kb) = (keys.ka, keys.kb);
+    let cases: [Case<'_>; 8] = [
+        ("its own protection comes", &|_| {}, &|f| protect(f, SHADE, ka), None, Some(ka)),
+        ("its own names someone else", &|f| protect(f, SHADE, ka), &|f| protect(f, SHADE, kb), Some(ka), Some(kb)),
+        ("one above it comes", &|_| {}, &|f| protect(f, TOP, ka), None, Some(ka)),
+        ("one above it names someone else", &|f| protect(f, TOP, ka), &|f| protect(f, TOP, kb), Some(ka), Some(kb)),
+        (
+            "it moves out from under a protected folder",
+            &|f| protect(f, FOLDER, ka),
+            &|f| hang(f, SHADE, Target::Root),
+            Some(ka),
+            None,
+        ),
+        (
+            "it moves to another's folder",
+            &|f| {
+                protect(f, TOP, ka);
+                protect(f, BESIDE, ka);
+                protect(f, FOLDER, kb);
+            },
+            &|f| {
+                protect(f, FOLDER, ka);
+                hang(f, SHADE, Target::Existing(oid(BESIDE)));
+            },
+            Some(kb),
+            Some(ka),
+        ),
+        (
+            "the folder it lies in moves",
+            &|f| protect(f, TOP, ka),
+            &|f| hang(f, FOLDER, Target::Existing(oid(BESIDE))),
+            Some(ka),
+            None,
+        ),
+        (
+            "the folder it lies in moves to the top",
+            &|f| protect(f, TOP, ka),
+            &|f| hang(f, FOLDER, Target::Root),
+            Some(ka),
+            None,
+        ),
+    ];
+    for (what, before, act, from, to) in cases {
+        let mut f = world();
+        before(&mut f);
+        let was = view(&f);
+        act(&mut f);
+        let now = view(&f);
+        assert_eq!((was.owner(oid(SHADE)), now.owner(oid(SHADE))), (from, to), "{what}");
+        assert_eq!(now.changed_since(&was), Some(vec![oid(SHADE)]), "{what}");
+        assert_eq!(was.changed_since(&now), Some(vec![oid(SHADE)]), "{what}, and back");
+    }
+    // A new object beside it writes the links of its neighbours, and changes nobody's owner.
+    let mut f = world();
+    let was = view(&f);
+    f.w.create(oid(25), Some(oid(FOLDER)), f.ka, pe_world::GENESIS).unwrap();
+    assert_eq!(view(&f).changed_since(&was), Some(vec![]));
 }
 
 /// The user's ruling A (2026-11-28; logic.md 7.4): a hand edit of a per-player field changes the editor's own value,

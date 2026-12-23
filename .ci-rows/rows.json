@@ -1,0 +1,321 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "528603bafe09efa050bc308774c5aba3a3e54e5b",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-replica",
+    "--test",
+    "peworld",
+    "--",
+    "a_kept_view_shows_a_fall_a_rest_and_a_correction"
+   ],
+   "fails": [
+    "a_kept_view_shows_a_fall_a_rest_and_a_correction"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "8f432095263fe0c3c9ce098b76e594a8dec01c66",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-replica",
+    "--test",
+    "peworld",
+    "--",
+    "a_kept_view_shows_what_changes_above_an_object_and_beside_its_rows"
+   ],
+   "fails": [
+    "a_kept_view_shows_what_changes_above_an_object_and_beside_its_rows"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "1aea7515aa5c8e5b6cabc1fbc57c55ae9744c46e",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-replica",
+    "--test",
+    "peworld",
+    "--",
+    "a_moving_object_the_kept_view_has_wrong_is_found_by_looking_round"
+   ],
+   "fails": [
+    "a_moving_object_the_kept_view_has_wrong_is_found_by_looking_round"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "4e863206dab54bba52a4d57dacc0e895d5de4716",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-blobs",
+    "--lib",
+    "--",
+    "names::tests::the_names_kept_are_those_a_search_finds"
+   ],
+   "fails": [
+    "names::tests::the_names_kept_are_those_a_search_finds"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "13c7309ef31d4fe1b21abba70979098350430ae3",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-blobs",
+    "--test",
+    "fetch",
+    "--",
+    "a_parked_blob_is_asked_again_after_an_import"
+   ],
+   "fails": [
+    "a_parked_blob_is_asked_again_after_an_import"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 6",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "5d1d6d7bdeab4b905a0757accaab39f5c893f469",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-blobs",
+    "--test",
+    "fetch",
+    "--",
+    "a_recheck_keeps_a_named_file_s_chunks"
+   ],
+   "fails": [
+    "a_recheck_keeps_a_named_file_s_chunks"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "red 7",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "e0981170d0c2134ea1647f03ad99a08748ee9372",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-blobs",
+    "--test",
+    "fetch",
+    "--",
+    "a_chunk_that_was_named_as_a_file_for_a_while_brings_nothing_that_stays"
+   ],
+   "fails": [
+    "a_chunk_that_was_named_as_a_file_for_a_while_brings_nothing_that_stays"
+   ],
+   "patch": "t7.patch"
+  },
+  {
+   "name": "red 8",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "f2dff7a0f080aa77b527e864e25bb646ba964992",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "blobs::tests::a_name_no_record_told_of_is_noted_at_the_recheck"
+   ],
+   "fails": [
+    "blobs::tests::a_name_no_record_told_of_is_noted_at_the_recheck"
+   ],
+   "patch": "t8.patch"
+  },
+  {
+   "name": "red 9",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "52d047b2691a0c50278a288c509aca0f1ac7276a",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-core",
+    "--lib",
+    "--",
+    "idmap::tests::rows_set_together_go_to_each_node_once"
+   ],
+   "fails": [
+    "idmap::tests::rows_set_together_go_to_each_node_once"
+   ],
+   "patch": "t9.patch"
+  },
+  {
+   "name": "red 10",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "3dd69e6b75c7df2bfa26106a3477aa0fb0cfac3a",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-logic",
+    "--test",
+    "links",
+    "--",
+    "objects_at_rest_cost_a_link_nothing"
+   ],
+   "fails": [
+    "objects_at_rest_cost_a_link_nothing"
+   ],
+   "patch": "t10.patch"
+  },
+  {
+   "name": "red 11",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "d560af46125cb1cf452e2b5a02d5533d288bbd20",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-logic",
+    "--test",
+    "links",
+    "--",
+    "objects_at_rest_cost_a_link_nothing"
+   ],
+   "fails": [
+    "objects_at_rest_cost_a_link_nothing"
+   ],
+   "patch": "t11.patch"
+  },
+  {
+   "name": "red 12",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "990bfd5cb55d36a3e1d931b85f33f02fb6f27928",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-logic",
+    "--test",
+    "links",
+    "--",
+    "objects_at_rest_cost_a_link_nothing"
+   ],
+   "fails": [
+    "objects_at_rest_cost_a_link_nothing"
+   ],
+   "patch": "t12.patch"
+  },
+  {
+   "name": "red 13",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "ebfcdcdc7dcba6dfc9c7c7ae61c1c867440d8a6f",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-logic",
+    "--test",
+    "work",
+    "--",
+    "links_that_are_due_on_too_many_objects_take_turns"
+   ],
+   "fails": [
+    "links_that_are_due_on_too_many_objects_take_turns"
+   ],
+   "patch": "t13.patch"
+  },
+  {
+   "name": "red 14",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "47fcfd176e6469b013270b8b5d0c27edcfbe8320",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-world",
+    "--test",
+    "per_player",
+    "--",
+    "a_view_names_the_objects_that_changed_since_another"
+   ],
+   "fails": [
+    "a_view_names_the_objects_that_changed_since_another"
+   ],
+   "patch": "t14.patch"
+  },
+  {
+   "name": "red 15",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "2ba603765888cb5c0b172b8da551205486999978",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-logic",
+    "--test",
+    "links",
+    "--",
+    "an_object_left_out_is_found_and_the_memory_given_up"
+   ],
+   "fails": [
+    "an_object_left_out_is_found_and_the_memory_given_up"
+   ],
+   "patch": "t15.patch"
+  },
+  {
+   "name": "red 16",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "87da3f2183316b9b089f3ee82aabe238a08d0241",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-world",
+    "--test",
+    "per_player",
+    "--",
+    "a_view_names_the_objects_whose_owner_may_have_changed"
+   ],
+   "fails": [
+    "a_view_names_the_objects_whose_owner_may_have_changed"
+   ],
+   "patch": "t16.patch"
+  }
+ ]
+}

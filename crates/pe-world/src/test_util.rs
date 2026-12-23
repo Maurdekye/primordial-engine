@@ -12,6 +12,7 @@ use pe_sim::{ComponentDesc, ComponentId, FieldDesc, FieldKind, Transform};
 
 use crate::components::{BodyState, Hand};
 use crate::input::{HandPose, Pack};
+use crate::per_player::FeedValue;
 use crate::script::{ModuleRow, PendingCommit, script_component_id, tag_desc};
 use crate::tree::table;
 use crate::{BlobStore, Claim, GENESIS, World, perm};
@@ -205,7 +206,7 @@ pub fn five_kinds() -> World {
 pub fn divergence(w: &mut World, kind: Kind) -> Option<LeafKey> {
     match kind {
         Kind::Field => {
-            let id = *w.store.objects().iter().find(|&&id| w.store.get::<Transform>(id).is_some())?;
+            let id = w.store.objects().find(|&id| w.store.get::<Transform>(id).is_some())?;
             let mut t = *w.store.get::<Transform>(id)?;
             t.pos[0] += 0.001;
             w.store.insert(id, t).ok()?;
@@ -222,10 +223,11 @@ pub fn divergence(w: &mut World, kind: Kind) -> Option<LeafKey> {
             Some(LeafKey::Table(table::CLAIMS))
         }
         Kind::LogicState => {
-            let (c, id) = w.modules.values().flat_map(|m| m.components.iter()).find_map(|&c| {
-                let (ids, _) = w.store.column_raw(c);
-                ids.first().map(|&id| (c, id)).filter(|&(c, id)| w.store.get_raw(c, id).is_some_and(|r| !r.is_empty()))
-            })?;
+            let (c, id) = w
+                .modules
+                .values()
+                .flat_map(|m| m.components.iter())
+                .find_map(|&c| w.store.rows(c).next().filter(|(_, row)| !row.is_empty()).map(|(id, _)| (c, id)))?;
             let mut row = w.store.get_raw(c, id)?.to_vec();
             row[0] ^= 1;
             w.store.insert_raw(c, id, &row).ok()?;
@@ -238,7 +240,7 @@ pub fn divergence(w: &mut World, kind: Kind) -> Option<LeafKey> {
             Some(LeafKey::Table(table::MODULES))
         }
         Kind::BodyState => {
-            let id = *w.store.objects().iter().find(|&&id| w.store.get::<BodyState>(id).is_some())?;
+            let id = w.store.objects().find(|&id| w.store.get::<BodyState>(id).is_some())?;
             let mut b = *w.store.get::<BodyState>(id)?;
             b.linear[0] += 0.001;
             w.store.insert(id, b).ok()?;
@@ -261,7 +263,7 @@ pub fn divergence(w: &mut World, kind: Kind) -> Option<LeafKey> {
         }
         Kind::Tombstone => {
             let id = *w.tombstones.keys().next()?;
-            Arc::make_mut(&mut w.tombstones).get_mut(&id)?.expires.0 += 1;
+            Arc::make_mut(&mut w.tombstones).change(&id, |t| t.expires.0 += 1)?;
             Some(LeafKey::Table(table::TOMBSTONES))
         }
         Kind::HandPack => {
@@ -275,13 +277,14 @@ pub fn divergence(w: &mut World, kind: Kind) -> Option<LeafKey> {
             Some(LeafKey::Table(table::PUSH_WINDOWS))
         }
         Kind::FieldMode => {
-            let k = *w.per_player.modes.keys().next()?;
-            Arc::make_mut(&mut w.per_player).modes.get_mut(&k)?.selector = crate::per_player::Selector::Owner;
+            let (k, r) = w.per_player.modes.iter().next()?;
+            let owner = crate::per_player::ModeRow { selector: crate::per_player::Selector::Owner, ..*r };
+            Arc::make_mut(&mut w.per_player).modes.insert(k, owner);
             Some(LeafKey::Table(table::FIELD_MODES))
         }
         Kind::Feed => {
-            let k = *w.per_player.feed.keys().next()?;
-            Arc::make_mut(&mut w.per_player).feed.get_mut(&k)?.index += 1;
+            let (k, v) = w.per_player.feed.iter().next().map(|(k, v)| (k, v.clone()))?;
+            Arc::make_mut(&mut w.per_player).feed.insert(k, FeedValue { index: v.index + 1, ..v });
             Some(LeafKey::Table(table::FEED))
         }
         Kind::CyclePin => {
@@ -291,7 +294,7 @@ pub fn divergence(w: &mut World, kind: Kind) -> Option<LeafKey> {
         }
         Kind::RowVersion => {
             let c = ComponentId::TRANSFORM;
-            let id = *w.store.objects().iter().find(|&&id| w.store.row_version(c, id).is_some())?;
+            let id = w.store.objects().find(|&id| w.store.row_version(c, id).is_some())?;
             let mut v = w.store.row_version(c, id)?;
             v.op = v.op.wrapping_add(1);
             w.store.set_row_version(c, id, v).then_some(LeafKey::Object(id))

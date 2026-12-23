@@ -1019,8 +1019,8 @@ impl World {
         // Another member's claim on the object or anything in its subtree; the first in id order names the holder.
         // While recording (`crate::putback`), the same verdict by walking the subtree down and reading each claim in
         // it, so the reads are the subtree's records, all of them (a scan's whole range), and never another held
-        // object's chain.
-        if self.store.recording() {
+        // object's chain. So too where many objects are held, so a grab doesn't cost more the more others hold.
+        if self.store.recording() || self.claims.len() > FEW_CLAIMS {
             let mut inside = self.store.subtree(object);
             inside.sort_unstable();
             let holder = inside
@@ -1083,12 +1083,37 @@ impl World {
     /// 3. the nearer centre;
     /// 4. the lower id.
     ///
-    /// `None` when none is in reach. Changes nothing.
+    /// `None` when none is in reach. Changes nothing. It looks only at the bodies near `target` ([`crate::near`]);
+    /// debug builds compare it with [`World::pick_grab_among_all`].
     pub fn pick_grab(&self, now: Frame, author: MemberKey, hand: ObjectId, target: Pos) -> Option<ObjectId> {
         let reach = f64::from(self.input_settings.reach_mm) / 1000.0;
+        let Some(near) = self.near.of(self, target, reach) else {
+            return self.pick_grab_among_all(now, author, hand, target);
+        };
+        let pick = self.pick_among(near, now, author, hand, target);
+        debug_assert_eq!(pick, self.pick_grab_among_all(now, author, hand, target), "a pick near {target:?}");
+        pick
+    }
+
+    /// [`World::pick_grab`] with no index: it goes over every body of the world. The measure of what that saves, and what
+    /// it is checked against.
+    pub fn pick_grab_among_all(&self, now: Frame, author: MemberKey, hand: ObjectId, target: Pos) -> Option<ObjectId> {
+        self.pick_among(self.store.iter::<Body>().map(|(id, _)| id), now, author, hand, target)
+    }
+
+    /// The best pick among `bodies`, in whatever order they come.
+    fn pick_among(
+        &self,
+        bodies: impl IntoIterator<Item = ObjectId>,
+        now: Frame,
+        author: MemberKey,
+        hand: ObjectId,
+        target: Pos,
+    ) -> Option<ObjectId> {
+        let reach = f64::from(self.input_settings.reach_mm) / 1000.0;
         let mut best: Option<(Pick, ObjectId)> = None;
-        for (id, body) in self.store.iter::<Body>() {
-            if body.grabbable == 0 || self.store.has::<Hand>(id) {
+        for id in bodies {
+            if !self.grabbable(id) {
                 continue;
             }
             let Some(d) = self.shape_distance(id, target).filter(|&d| d <= reach) else { continue };
@@ -1103,6 +1128,11 @@ impl World {
             }
         }
         best.map(|(_, id)| id)
+    }
+
+    /// Whether a closing hand can take `id` at all: a body marked so that isn't a hand.
+    pub(crate) fn grabbable(&self, id: ObjectId) -> bool {
+        self.store.get::<Body>(id).is_some_and(|b| b.grabbable != 0) && !self.store.has::<Hand>(id)
     }
 
     /// The distance from `p` to a body's real shape: its own `Shape` and each compound child's (as [`World::bounds`]
@@ -1245,14 +1275,14 @@ impl World {
     }
 
     /// An object's world pose: its own, or its frame's if it has no `Transform` (3.3).
-    fn placed(&self, id: ObjectId) -> Option<pe_sim::WorldTransform> {
+    pub(crate) fn placed(&self, id: ObjectId) -> Option<pe_sim::WorldTransform> {
         self.store.world_transform(id).or_else(|| self.store.frame_of(id).and_then(|f| self.store.world_transform(f)))
     }
 
     /// A body's bounding spheres (7.2): for its own `Shape` and each compound child's (a descendant reached without
     /// passing another `Body`), the shape's world centre and a radius covering it, scaled by the largest axis of its
     /// world scale. A box, mesh or hull is bounded by its `size` read as half extents.
-    fn bounds(&self, body: ObjectId) -> Vec<(Pos, f64)> {
+    pub(crate) fn bounds(&self, body: ObjectId) -> Vec<(Pos, f64)> {
         let mut out = Vec::new();
         let mut stack = vec![body];
         while let Some(x) = stack.pop() {
@@ -1349,6 +1379,9 @@ impl World {
         }
     }
 }
+
+/// Up to this many claims, a grab looks for one below its object by walking up from each.
+const FEW_CLAIMS: usize = 16;
 
 /// The radius of a hand's body, m: the pick measures from its surface (pe-replica builds the hand body with the same
 /// value, `pe_replica::world::HAND_RADIUS`).

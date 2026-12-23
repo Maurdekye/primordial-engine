@@ -5,8 +5,8 @@
 //!   by WASM logic modules (16.5) are stored, validated, snapshotted and hashed the same way.
 //! * [`SimStore`]: the objects of one world and one sorted column per component. Columns are sorted by
 //!   [`ObjectId`](pe_core::ObjectId), so iteration order is a function of the state alone (4.3 rule 4).
-//!   Columns are copy-on-write: a [`Snapshot`] shares them, and the first write after a snapshot copies
-//!   only the columns it touches.
+//!   Copies of a store and [`Snapshot`]s share their rows, in small blocks: a write copies the block it
+//!   is in, and [`KeptRows`] finds what differs between two states by what they don't share.
 //! * [`hierarchy`]: parents and ordered children, kept in the built-in [`Node`] component.
 //! * [`transform`]: the built-in [`Transform`] component (`f64` position, `f32` rotation and scale,
 //!   roots placed by chunk: 25.2) and deterministic world-transform propagation.
@@ -18,12 +18,14 @@
 mod column;
 pub mod hierarchy;
 mod kept;
+mod order;
 pub mod registry;
 pub mod schedule;
 pub mod snapshot;
 mod store;
 pub mod transform;
 pub mod unit;
+mod walk;
 
 pub use column::RowVersion;
 pub use hierarchy::Node;
@@ -34,3 +36,4 @@ pub use snapshot::Snapshot;
 pub use store::{SimStore, StoreRead};
 pub use transform::{Transform, WorldTransform};
 pub use unit::canonical_unit;
+pub use walk::Rows;

@@ -16,7 +16,9 @@
 //! - **Both copies have `x`:** each record read becomes O's. A row read is O's row and version, or none. A `Node` read
 //!   is the parent link and place: O's parent, if W has it (else W's stays), after the nearest of `x`'s earlier
 //!   siblings in O that is under it in W, else first; the record's other fields (creator, versions, `born_on`) are O's.
-//!   The child list is never copied: a child only W has stays under `x`. Existence and a child-list read change
+//!   The child list is never copied: a child only W has stays under `x`. An edit that gives a place by its number reads
+//!   the list, not the children before it: one of those that B moved away stays away, and the edit's object can then lie
+//!   further along than in O. A place decides no verdict, and every member gets the same one. Existence and a child-list read change
 //!   nothing here. A body's pose follows the `Transform` rows read, the ancestors' included.
 //! - **O has `x` and W lacks it** (B deleted it): it comes back whole, with every row, its record, its parent (O's,
 //!   if W has it), O's world pose, claim, input-table entries and per-player rows, since it needs a body (9.3).
@@ -310,14 +312,12 @@ impl World {
             match *r {
                 Read::Mode(k) => {
                     for w in [from, self] {
-                        out.extend(
-                            w.per_player
-                                .feed
-                                .keys()
-                                .filter(|f| f.component == k.component && f.field == k.field)
-                                .filter(|f| k.object.is_none_or(|o| o == f.object))
-                                .map(|f| Read::Feed(*f)),
-                        );
+                        let of_field = |f: &FeedKey| f.component == k.component && f.field == k.field;
+                        let feed = &w.per_player.feed;
+                        match k.object {
+                            Some(o) => out.extend(feed.of(o).map(|(f, _)| f).filter(of_field).map(Read::Feed)),
+                            None => out.extend(feed.keys().filter(of_field).map(Read::Feed)),
+                        }
                     }
                 }
                 Read::Pack(h, 0) => {
@@ -411,16 +411,26 @@ impl World {
                 differs
             }
             Read::Mode(k) => {
-                let differs = !same(&self.per_player.modes, &from.per_player.modes, &k);
+                let theirs = from.per_player.modes.get(&k);
+                let differs = self.per_player.modes.get(&k) != theirs;
                 if differs {
-                    set(&mut Arc::make_mut(&mut self.per_player).modes, &from.per_player.modes, &k);
+                    let modes = &mut Arc::make_mut(&mut self.per_player).modes;
+                    match theirs {
+                        Some(r) => modes.insert(k, *r),
+                        None => modes.remove(&k),
+                    };
                 }
                 differs
             }
             Read::Feed(k) => {
-                let differs = !same(&self.per_player.feed, &from.per_player.feed, &k);
+                let theirs = from.per_player.feed.get(&k);
+                let differs = self.per_player.feed.get(&k) != theirs;
                 if differs {
-                    set(&mut Arc::make_mut(&mut self.per_player).feed, &from.per_player.feed, &k);
+                    let feed = &mut Arc::make_mut(&mut self.per_player).feed;
+                    match theirs {
+                        Some(v) => feed.insert(k, v.clone()),
+                        None => feed.remove(&k),
+                    };
                 }
                 differs
             }
@@ -540,12 +550,17 @@ impl World {
             Some(_) => None,
         };
         // After the nearest earlier sibling in O that W has under the same parent; else first.
+        // Found from `x` backwards, so only the siblings W lacks are passed, not the folder.
         let index = target.map(|p| {
-            let mine: Vec<ObjectId> = self.store.children(p).filter(|&c| c != x).collect();
-            let earlier: Vec<ObjectId> = from.store.children(p).take_while(|&c| c != x).collect();
-            earlier.iter().rev().find_map(|s| mine.iter().position(|m| m == s)).map_or(0, |i| i + 1)
+            let before = |c: ObjectId| from.store.node(c).prev_sibling.some();
+            let earlier = std::iter::successors(before(x), |&c| before(c))
+                .filter(|&c| self.store.parent(c) == Some(p))
+                .find_map(|c| self.store.index_in(p, c));
+            // Its place once `x` itself is taken out.
+            let gone = self.store.index_in(p, x).is_some_and(|k| earlier.is_some_and(|e| k < e));
+            earlier.map_or(0, |e| e + 1 - usize::from(gone))
         });
-        let at = |w: &World| target.map(|p| w.store.children(p).position(|c| c == x));
+        let at = |w: &World| target.map(|p| w.store.index_in(p, x));
         if was == target && at(self) == index.map(Some) {
             return Ok(());
         }
@@ -608,7 +623,7 @@ impl World {
             let t = Arc::make_mut(&mut self.tombstones);
             match theirs {
                 Some(s) => {
-                    t.insert(x, s.clone());
+                    t.put(x, Arc::clone(s));
                 }
                 None => {
                     t.remove(&x);
@@ -832,9 +847,7 @@ impl World {
             if self.inputs.cooldowns.keys().any(|(_, o)| gone.contains(o)) {
                 Arc::make_mut(&mut self.inputs).cooldowns.retain(|(_, o), _| !gone.contains(o));
             }
-            if self.per_player.modes.keys().any(|k| k.object.is_some_and(|o| gone.contains(&o)))
-                || self.per_player.feed.keys().any(|k| gone.contains(&k.object))
-            {
+            if gone.iter().any(|&o| self.per_player.names(o)) {
                 let t = Arc::make_mut(&mut self.per_player);
                 for &o in &gone {
                     t.drop_object(o);

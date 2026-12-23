@@ -369,6 +369,9 @@ impl WorldModel for MockWorld {
         Some(Arc::new(saved.clone()))
     }
 
+    /// It has no scripts.
+    fn report_touches(&mut self, _on: bool) {}
+
     /// Two phases, the mock's stand-in for pe-world's hand-first order: a frame's inputs apply before its edits.
     fn phase(entry: &SignedEntry) -> Phase {
         if entry.entry.class == Class::Input { Phase::First } else { Phase::Second }

@@ -1,0 +1,26 @@
+diff --git a/crates/pe-logic/src/run/link.rs b/crates/pe-logic/src/run/link.rs
+index 81c77692a3b9c041ab29dc6ec679d3dd740f7057..3d77a38a0f7f9bb6a12bdc2ab2d10158a29c1af5 100644
+--- a/crates/pe-logic/src/run/link.rs
++++ b/crates/pe-logic/src/run/link.rs
+@@ -145,7 +145,7 @@ pub(super) fn call(
+     }
+     report.join_steps += look.unsure.len() as u64;
+     // One it runs on may still not rest: a hold refused its write, or it reads what this pass writes.
+-    look.unsure = due.iter().map(|d| d.1).collect();
++    look.unsure.clear();
+     if due.is_empty() {
+         return Ok((Vec::new(), Vec::new(), Vec::new()));
+     }
+diff --git a/crates/pe-logic/src/run/look.rs b/crates/pe-logic/src/run/look.rs
+index 2be0e8fa5204e7c1e049973932329d4af132a7dd..5367c7e70a1ac6d121bbfe637839e02f29333fec 100644
+--- a/crates/pe-logic/src/run/look.rs
++++ b/crates/pe-logic/src/run/look.rs
+@@ -114,7 +114,7 @@ impl Look {
+         store: &SimStore,
+         rests: impl Fn(ObjectId) -> bool,
+     ) -> (u64, bool) {
+-        if self.given_up {
++        if !self.given_up {
+             return (0, false);
+         }
+         let bound = |x: ObjectId| join.iter().all(|&c| store.get_raw(c, x).is_some());

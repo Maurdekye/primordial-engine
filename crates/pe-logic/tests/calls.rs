@@ -365,6 +365,24 @@ fn a_method_that_never_ends_stops_its_caller() {
     });
 }
 
+/// What a method does counts for the script that called it, against the budget all scripts share too (4.5): when that
+/// is what runs out, the caller is the one that used it.
+#[test]
+fn a_methods_work_counts_for_its_caller() {
+    big_stack(|| {
+        let mut m = Machine::new(door_and_button());
+        let (first, stuck) = (m.door(1, OPEN), m.door(2, HANGS));
+        m.button(10, BUTTON, first, OPENS, 1.0);
+        m.button(11, BUTTON, stuck, OPENS, 1.0);
+        // One call may have all of it, so the step's runs out before the call's.
+        let budget = 40_000_000;
+        let settings = RunSettings { fuel_per_step: budget, fuel_per_call: budget, ..RunSettings::default() };
+        m.logic = runner(&m.scripts, &m.store, settings);
+        assert_eq!(faults(&m.step(0)), [(BUTTON, "", Fault::StepFuel { budget })]);
+        assert_eq!(m.angle(first), (0.0, 0), "all the caller did is dropped");
+    });
+}
+
 /// A caller that faults takes back what its methods wrote; a method that broke stays stopped.
 #[test]
 fn a_caller_that_faults_takes_its_methods_writes_with_it() {

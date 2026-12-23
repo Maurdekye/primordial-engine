@@ -1,0 +1,14 @@
+diff --git a/crates/pe-blobs/src/lib.rs b/crates/pe-blobs/src/lib.rs
+index 91a08ee247dc4e6030b884c171c2e5597236fbe3..f68a7d38946e212e6ade7f1a10c851a426b8a22c 100644
+--- a/crates/pe-blobs/src/lib.rs
++++ b/crates/pe-blobs/src/lib.rs
+@@ -403,8 +403,8 @@ impl Fetcher {
+     /// asked before lacked.
+     pub fn ask_parked_again(&mut self) {
+         for w in self.wanted.values_mut().filter(|w| w.parked) {
+-            w.ask_again();
+             self.dirty = true;
++            let _ = w;
+         }
+     }
+ 

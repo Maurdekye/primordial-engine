@@ -117,6 +117,9 @@ impl WorldModel for Faulty {
     fn scripted(&self) -> bool {
         self.inner.scripted()
     }
+    fn report_touches(&mut self, on: bool) {
+        self.inner.report_touches(on)
+    }
     fn logic_stage(&mut self, frame: Frame, stage: Stage, runner: &mut dyn ScriptRunner) -> LogicFx {
         self.inner.logic_stage(frame, stage, runner)
     }

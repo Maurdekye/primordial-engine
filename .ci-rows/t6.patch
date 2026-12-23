@@ -1,0 +1,12 @@
+diff --git a/crates/pe-blobs/src/lib.rs b/crates/pe-blobs/src/lib.rs
+index 91a08ee247dc4e6030b884c171c2e5597236fbe3..c98ec9b9390ed864b43b29f7444b25ee57e2a9a3 100644
+--- a/crates/pe-blobs/src/lib.rs
++++ b/crates/pe-blobs/src/lib.rs
+@@ -460,7 +460,6 @@ impl Fetcher {
+         let files: Vec<FileNote> = look.iter().filter_map(|h| self.files.remove(h)).collect();
+         for c in files.iter().flat_map(|f| f.chunks.iter().flatten()) {
+             let held = self.chunks.get_mut(&c.hash).expect("a file's chunks are counted");
+-            *held -= 1;
+             if *held == 0 {
+                 self.chunks.remove(&c.hash);
+                 if !named(&c.hash) {
