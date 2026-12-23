@@ -215,3 +215,45 @@ fn a_leave_that_comes_first_has_its_closed_chain_asked_for() {
     assert_eq!((node.linked_seq(&closed), node.linked_seq(&open)), (5, 2));
     assert!(!Agreement::present(&node).contains(&one), "all of it is here: the leaver goes");
 }
+
+/// Seen in an ordinary session: a player left a moment after another was cut off, so only the third had the end of its
+/// chain, with its `Leave`. The one who came back asked the third for it, who had enough on its way to it already and didn't
+/// answer. After five asks it gave up, and ignored for good that the third holds more: it waited for the player who had left,
+/// and nothing settled for it any more. Now it asks again a little later. Red with a claim given up for good.
+#[test]
+fn the_end_of_a_leaver_s_chain_is_asked_for_again_though_it_was_given_up_once() {
+    let mut s = Sim::new(3, 9406);
+    s.per_frame = vec![Some((2, 0)); 3];
+    s.partition = Some((1, 2_000, 8_000));
+    s.run(3_000);
+    let (old, gone) = (chain_of(&s, 2), s.keys.key(2));
+    super::leave(&mut s, 2);
+    run_on(&mut s, 500);
+    s.per_frame[2] = None;
+    s.down_from[2] = s.now / MS;
+    s.run(8_000);
+    let end = s.nodes[0].linked_seq(&old);
+    assert!(!Agreement::present(&s.nodes[0]).contains(&gone), "member 0 has the Leave");
+    assert!(s.nodes[1].linked_seq(&old) < end, "member 1 lacks the end");
+    // As the driver tells it; through the seam, since the provided default takes nothing in.
+    let one = s.keys.key(1);
+    let owed = |s: &mut Sim, bytes: u64| {
+        let seam: &mut dyn Agreement = &mut s.nodes[0];
+        seam.answers_owed([(one, bytes)].into());
+    };
+    owed(&mut s, crate::node::ANSWERS_OWED_MOST + 1);
+    run_on(&mut s, 18_000);
+    assert!(Agreement::stats(&s.nodes[0]).answers_held >= 5, "its asks got no answer");
+    assert_eq!(s.nodes[1].vote_claims().1, 1, "the claim is given up");
+    assert!(Agreement::present(&s.nodes[1]).contains(&gone), "it still waits for the player who left");
+    // The line is free: what it is given arrives, as the driver says each time.
+    for _ in 0..600 {
+        owed(&mut s, 0);
+        run_on(&mut s, 20);
+    }
+    assert_eq!(s.nodes[1].linked_seq(&old), end, "all of the chain is here");
+    assert!(!Agreement::present(&s.nodes[1]).contains(&gone), "the player who left is gone");
+    let present = s.clock.frame_at(HostTime(s.now)).unwrap();
+    assert!(s.final_frame(1).0 + 120 > present.0, "h stands at {:?} of {present:?}", s.final_frame(1));
+    nobody_is_blamed(&s);
+}

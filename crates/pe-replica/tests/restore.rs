@@ -3113,6 +3113,75 @@ fn a_history_job_waits_on_h_inside_the_gap() {
     assert_eq!(live.grid_root(Frame(next)), oracle.grid_root(Frame(next)), "the oracle's line at {next}");
 }
 
+/// A history job based at 48 with the member's old base at 160 and h at `h`: this member, its source, the present, and the
+/// fault count.
+fn in_a_gap(h: u64) -> (ReplicaImpl<PeWorld>, Source, u64, u64) {
+    let (live, mut s, late) = small_pit(400, 16, 10_000, Some(0), Some(60));
+    let mut live = live.with_reruns().with_swaps(15);
+    drive(&mut live, &mut s, 160, Some(0), None);
+    s.add(late.expect("held back"));
+    s.changed = None;
+    let (mut oracle, mut all, _) = small_pit(400, 16, 10_000, None, None);
+    oracle.advance(Frame(160), &mut all);
+    let c48 = cut_at(&all, 5000, 48);
+    let import = full_import(&mut oracle, &mut all, &c48);
+    let (g, theirs) = (import.cut.at.frame, import.target_root);
+    s.kept = Frame(160);
+    assert_eq!(live.rerun_from_signed(g, theirs, import, &s), Ok(theirs));
+    s.horizon = Some(Frame(h));
+    let faults = live.faults();
+    (live, s, 160, faults)
+}
+
+/// Seen in a session: a player that hadn't settled for longer than its memory reaches back took a world. Agreement starts
+/// again from that only once it is live, so h stood below the source's kept start, the job waited for h at each frame
+/// above it, 30 s a frame, and nothing settled any more. A world taken waits for no h: it goes live at once, on the oracle's
+/// line. Red with the job not told so.
+#[test]
+fn a_world_taken_is_not_held_up_by_an_h_that_waits_for_it() {
+    let (mut live, mut s, mut present, faults) = in_a_gap(100);
+    pe_seams::Replica::history_is_taken(&mut live);
+    while live.reruns().history_swaps == 0 && present < 400 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    assert_eq!((live.reruns().history_swaps, live.faults()), (1, faults), "at {present}: {:?}", live.reruns());
+    let (mut oracle, mut all, _) = small_pit(400, 16, 10_000, None, None);
+    present += 16;
+    live.advance(Frame(present), &mut s);
+    oracle.advance(Frame(present), &mut all);
+    let next = present / 8 * 8;
+    assert_eq!(live.grid_root(Frame(next)), oracle.grid_root(Frame(next)), "the oracle's line at {next}");
+}
+
+/// A gap that fills slowly is waited for as long as h moves, whatever the time in all; one nobody fills any more is waited for
+/// 30 s once, not at each of its frames. Red with the wait never starting again as h moves: frames above h are read too
+/// early. Red with it starting again at each frame: the job never gets through.
+#[test]
+fn a_history_job_waits_for_a_gap_once_and_as_long_as_h_moves() {
+    let (mut live, mut s, mut present, faults) = in_a_gap(50);
+    let hz = u64::from(pe_seams::SimRate::DEFAULT.hz());
+    let copy = |live: &ReplicaImpl<PeWorld>, present: u64| {
+        let job = pe_seams::Replica::rerun_status(live).job.expect("the job runs");
+        present - job.gap
+    };
+    for h in [50, 60, 70] {
+        s.horizon = Some(Frame(h));
+        for _ in 0..10 * hz {
+            present += 2;
+            live.advance(Frame(present), &mut s);
+        }
+        assert!(copy(&live, present) <= h, "h at {h}, the copy at {}", copy(&live, present));
+    }
+    let from = present;
+    while live.reruns().history_swaps == 0 && present < from + 60 * hz {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    let took = (present - from) / hz;
+    assert_eq!((live.reruns().history_swaps, live.faults()), (1, faults), "after {took} s: {:?}", live.reruns());
+}
+
 /// (M2 A4, @engine-architect's condition 4) A change below g reported while a history job runs: the job can't take it
 /// (its base is g) and the new history holds no state below g. It is never silent, and no loss either: what the image
 /// lacks of it is noted, and the rest is in the image. Red before: a re-run with no base after the swap, counted as a
@@ -5826,6 +5895,60 @@ fn a_follow_up_behind_a_copy_that_outran_the_backlog_starts_near_its_change() {
         base.0 + 60 >= followup.0 && base <= followup,
         "the follow-up's base {base:?} for its change at {followup:?}"
     );
+}
+
+/// Seen in a session: a player came back after two minutes, nothing settled (the horizon stands at 0), and the others' actions
+/// kept arriving 20 s late, one after the other. A swap handed over only the copy's newest 8 states, one a second, so each of
+/// them was re-run from the horizon, a little further back every time. Each is re-run from a state of about its own age now,
+/// and the live line ends at the oracle's state. Red with the newest 8 alone in the copy, and with the newest 16 alone
+/// where the swap puts them.
+#[test]
+fn a_late_change_is_re_run_from_near_it_though_nothing_has_settled_for_long() {
+    const LATE: u64 = 1200;
+    const TO: u64 = 4800;
+    let (live, mut s, first) = small_pit(TO, 600, 10_000, Some(0), Some(60));
+    let mut live = live.with_reruns().with_swaps(15);
+    let mut pieces: Vec<(u64, Vec<SignedEntry>)> = (0..10)
+        .map(|n| 1500 + 120 * n)
+        .map(|f| (f, s.entries.remove(&Frame(f)).expect("a push every 6 frames")))
+        .collect();
+    drive(&mut live, &mut s, 2400, Some(0), None);
+    live.set_on_loop_cap(16);
+    // The re-run of `late`, brought now, with the present moving on 2 frames each fourth advance. The present after it.
+    let bring = |live: &mut ReplicaImpl<PeWorld>, s: &mut Source, late: Vec<SignedEntry>, mut at: u64| {
+        let swaps = live.reruns().swaps;
+        late.into_iter().for_each(|e| s.add(e));
+        for n in 0..4_000 {
+            at += if n % 4 == 0 { 2 } else { 0 };
+            live.advance(Frame(at), s);
+            if live.reruns().swaps > swaps && live.rerun_idle() {
+                return at;
+            }
+        }
+        panic!("no swap by {at}: {:?}", live.reruns());
+    };
+    let mut at = bring(&mut live, &mut s, vec![first.expect("held back")], 2400);
+    let mut runs = Vec::new();
+    for (f, late) in pieces.drain(..) {
+        while at < f + LATE {
+            at += 2;
+            live.advance(Frame(at), &mut s);
+        }
+        let age = at - f;
+        at = bring(&mut live, &mut s, late, at);
+        runs.push((f, age, live.last_rerun().expect("swapped").base.0));
+    }
+    println!("changes, their ages and where their re-runs began: {runs:?}; {:?}", live.reruns());
+    for (f, age, base) in &runs {
+        assert!(base <= f && f - base <= age / 2 + 60, "the change at {f}, {age} old, re-ran from {base}: {runs:?}");
+    }
+    assert_eq!((live.faults(), live.reruns().no_base), (0, 0), "{:?}", live.reruns());
+    let (mut oracle, mut all, _) = small_pit(TO, 600, 10_000, None, None);
+    let end = (at / K + 2) * K;
+    live.advance(Frame(end), &mut s);
+    oracle.advance(Frame(end), &mut all);
+    assert_eq!(live.vector(), oracle.vector());
+    assert_eq!(live.grid_root(Frame(end)), oracle.grid_root(Frame(end)), "the oracle's line at {end}");
 }
 
 /// The freeze fix's B1 under L4 (@engine-architect's merge review): a follow-up queued while a masked chase runs, with
@@ -9468,6 +9591,115 @@ fn an_inline_rollback_below_a_deferred_change_drops_its_job() {
     let (mut oracle, mut all, _) = small_pit(400, 16, 10_000, None, None);
     oracle.advance(Frame(126), &mut all);
     assert_eq!(live.vector(), oracle.vector(), "the live line holds the push");
+}
+
+/// R2 beside a world taken: the push at 60 is deferred to a job, then the re-run of a world signed at 48 takes that job's
+/// place, and a push at 30, below that world, goes inline (the budget is lifted, so it fits). The roll-back brings the deferred
+/// push into the live line, but the world is still wanted: it goes live, and nothing is left waiting. If the world has the
+/// push at 30, the line is the oracle's. If it lacks it, the replica says so, and a second world that has it brings it in.
+fn a_world_taken_with_an_inline_rollback_below_it(world_has_it: bool) {
+    let (live, mut s, held) = small_pit(1_000, 16, 10_000, Some(0), Some(60));
+    let mut live = live.with_reruns().with_swaps(15);
+    let below = {
+        let at = s.entries.get_mut(&Frame(30)).expect("a push at 30");
+        let e = at.remove(0);
+        if at.is_empty() {
+            s.entries.remove(&Frame(30));
+        }
+        e
+    };
+    drive(&mut live, &mut s, 24, Some(0), None);
+    live.advance(Frame(160), &mut s);
+    live.seed_resim_costs(Duration::from_millis(5), Duration::from_millis(1));
+    live.set_inline_budget(Some(Duration::from_millis(1)));
+    live.fix_swap_cost(Duration::ZERO);
+    let (mut oracle, mut all, _) = small_pit(1_000, 16, 10_000, None, None);
+    oracle.advance(Frame(56), &mut all);
+    let c48 = cut_at(&all, 5000, 48);
+    let whole = full_import(&mut oracle, &mut all, &c48);
+    let import = if world_has_it {
+        whole.clone()
+    } else {
+        let (mut other, mut theirs, _) = small_pit(1_000, 16, 10_000, None, None);
+        for es in theirs.entries.range_mut(Frame(30)..Frame(48)).map(|(_, es)| es) {
+            es.retain(|e| e.entry.chain != below.entry.chain);
+        }
+        other.advance(Frame(56), &mut theirs);
+        let c48 = cut_at(&theirs, 5000, 48);
+        full_import(&mut other, &mut theirs, &c48)
+    };
+    s.add(held.expect("held back"));
+    live.advance(Frame(162), &mut s);
+    let counts = live.reruns();
+    assert_eq!((counts.deferred, counts.swaps), (1, 0), "the push at 60 waits for its job: {counts:?}");
+    let (g, root) = (import.cut.at.frame, import.target_root);
+    assert!(g > Frame(30) && g < Frame(60), "{g:?}");
+    assert_eq!(live.rerun_from_signed(g, root, import, &s), Ok(root));
+    pe_seams::Replica::history_is_taken(&mut live);
+    live.set_inline_budget(None);
+    let faults = live.faults();
+    s.add(below);
+    let out = live.advance(Frame(164), &mut s);
+    assert!(out.rolled_back_to.is_some_and(|k| k <= Frame(30)), "the push at 30 went inline: {out:?}");
+    let mut present = 164;
+    let mut goes_live = |live: &mut ReplicaImpl<PeWorld>, s: &mut Source, swaps: u64| {
+        let until = present + 200;
+        while live.reruns().history_swaps < swaps && present < until {
+            present += 2;
+            live.advance(Frame(present), s);
+        }
+        // A push that came since goes in with a re-run of its own.
+        let waits = |live: &ReplicaImpl<PeWorld>| pe_seams::Replica::rerun_status(live).under_way;
+        for n in 0..150 {
+            if n >= 16 && !waits(live) {
+                break;
+            }
+            present += 2;
+            live.advance(Frame(present), s);
+        }
+        let (counts, status) = (live.reruns(), pe_seams::Replica::rerun_status(live));
+        assert_eq!((counts.history_swaps, live.faults()), (swaps, faults), "the world isn't live: {counts:?}");
+        assert!(status.job.is_none() && !status.under_way, "something still waits: {status:?}");
+        assert_eq!(status.lost, None, "nothing is lost");
+        (status.lacked_from, present)
+    };
+    let (lacked, mut at) = goes_live(&mut live, &mut s, 1);
+    assert_eq!(lacked, (!world_has_it).then_some(Frame(30)), "what the world lacks");
+    if !world_has_it {
+        let (g, root) = (whole.cut.at.frame, whole.target_root);
+        assert_eq!(live.rerun_from_signed(g, root, whole, &s), Ok(root));
+        pe_seams::Replica::history_is_taken(&mut live);
+        let lacked;
+        (lacked, at) = goes_live(&mut live, &mut s, 2);
+        assert_eq!(lacked, None, "the second world has the push at 30");
+    }
+    oracle.advance(Frame(at), &mut all);
+    let next = at / 8 * 8;
+    assert_eq!(live.grid_root(Frame(next)), oracle.grid_root(Frame(next)), "the oracle's line at {next}");
+}
+
+/// Red with the roll-back dropping the world's job: it counted neither as live nor as failed, and its driver waited for good.
+#[test]
+fn an_inline_rollback_below_a_world_taken_leaves_it_running() {
+    a_world_taken_with_an_inline_rollback_below_it(true);
+}
+
+/// Red likewise. The push the world lacks is there at the end.
+#[test]
+fn an_inline_rollback_to_a_change_the_world_taken_lacks_loses_neither() {
+    a_world_taken_with_an_inline_rollback_below_it(false);
+}
+
+/// DIAGNOSTIC, never lands: both rows above as they are, and with the job dropped, in one run.
+#[test]
+fn a_world_taken_and_a_roll_back_green_and_red() {
+    let run = |has: bool| std::panic::catch_unwind(move || a_world_taken_with_an_inline_rollback_below_it(has)).is_ok();
+    let green = [run(true), run(false)];
+    // SAFETY: a diagnostic run by itself; nothing else reads the environment while it changes.
+    unsafe { std::env::set_var("PE_DROP_TAKEN", "1") };
+    let red = [run(true), run(false)];
+    println!("#### the world has the push, lacks it: as it is {green:?}, with the job dropped {red:?}");
+    assert_eq!((green, red), ([true, true], [false, false]));
 }
 
 /// One run of the outcome-floor rows (@coordinator-opus's ruling on @engine-architect's design, 2026-12-16): the pit

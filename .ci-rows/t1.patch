@@ -1,0 +1,180 @@
+diff --git a/crates/pe-agree/src/node.rs b/crates/pe-agree/src/node.rs
+index 93c5590f618757f405359f9d80105943898ff059..9c0cb6f5c8d604d9412ecb09886aec17f917a83b 100644
+--- a/crates/pe-agree/src/node.rs
++++ b/crates/pe-agree/src/node.rs
+@@ -683,11 +683,10 @@ pub struct Node {
+     /// asks run out unanswered (@design-reviewer's Low 1), and each author has at most [`MAX_VOTE_CHAINS`] chains
+     /// claimed this way.
+     vote_high: BTreeMap<ChainKey, (u64, MemberKey)>,
+-    /// Per (chain, voter): a voter whose claim on the chain went unanswered, with the seq it claimed and when that was
+-    /// given up. Its claims on that chain are ignored for [`CLAIM_AGAIN_NS`], or until the chain's checked seq reaches that.
+-    /// Not for good: an honest voter may have had no room to answer ([`ANSWERS_OWED_MOST`]), and it can be the only one
+-    /// that holds the end of a chain whose author left.
+-    vote_ignored: BTreeMap<(ChainKey, MemberKey), (u64, i64)>,
++    /// Per (chain, voter): a voter whose claim on the chain went unanswered, with the seq it claimed. Its claims on
++    /// that chain are ignored until the chain's checked seq reaches that (an honest voter's claim is answered by the
++    /// voter itself, so only an unreachable or lying voter is ignored, and its entries still come by relay and cuts).
++    vote_ignored: BTreeMap<(ChainKey, MemberKey), u64>,
+     /// Per chain: a gap seen and not yet asked for (its first missing seq, and since when). A gap is asked for only
+     /// once it has lasted [`GAP_WAIT_NS`], so an entry merely reordered in flight isn't fetched twice.
+     gap_since: BTreeMap<ChainKey, (u64, i64)>,
+@@ -1189,9 +1188,6 @@ const MAX_VOTE_CHAINS: usize = codec::MAX_ANN_CHAINS;
+ /// A range refetch claimed only by a vote's heads is given up after this many unanswered asks (the retry doubles,
+ /// so about 15 s at the default retry).
+ const RANGE_GIVE_UP: u32 = 5;
+-/// This long after a claim was given up it counts again, if its voter still makes it, and is asked for anew. A lying voter
+-/// costs a round of [`RANGE_GIVE_UP`] asks every 25 s or so.
+-const CLAIM_AGAIN_NS: i64 = 10_000_000_000;
+ /// A gap is asked for by range only once it has lasted this long (a reorder in flight closes sooner).
+ const GAP_WAIT_NS: i64 = 150_000_000;
+ /// How long a hinted fetch stays asked for before it is dropped.
+@@ -2992,7 +2988,7 @@ impl Node {
+             return;
+         }
+         match self.vote_ignored.get(&(key, holder)) {
+-            Some(&(claimed, at)) if checked < claimed && self.now.0.saturating_sub(at) < CLAIM_AGAIN_NS => return,
++            Some(&claimed) if checked < claimed => return,
+             Some(_) => {
+                 self.vote_ignored.remove(&(key, holder));
+             }
+@@ -3012,8 +3008,7 @@ impl Node {
+                     .filter(|k| k.author == key.author)
+                     .copied()
+                     .collect();
+-                // One given up for another voter keeps its own.
+-                if known || claimed.contains(&key) || claimed.len() < MAX_VOTE_CHAINS {
++                if known || claimed.len() < MAX_VOTE_CHAINS {
+                     self.vote_high.insert(key, (seq, holder));
+                 }
+             }
+@@ -3268,8 +3263,8 @@ impl Node {
+         }
+         for key in give_up {
+             if let Some((seq, voter)) = self.vote_high.remove(&key) {
+-                let (s, at) = self.vote_ignored.entry((key, voter)).or_default();
+-                (*s, *at) = ((*s).max(seq), now);
++                let s = self.vote_ignored.entry((key, voter)).or_default();
++                *s = (*s).max(seq);
+             }
+             self.range_asked.remove(&key);
+         }
+diff --git a/crates/pe-agree/src/node_tests/chains.rs b/crates/pe-agree/src/node_tests/chains.rs
+index 0e0677f19d52fdeb5670342dd5540752ec8cad77..11e8a1a67c52d23711a8442f93d1190dc77e8b20 100644
+--- a/crates/pe-agree/src/node_tests/chains.rs
++++ b/crates/pe-agree/src/node_tests/chains.rs
+@@ -215,45 +215,3 @@ fn a_leave_that_comes_first_has_its_closed_chain_asked_for() {
+     assert_eq!((node.linked_seq(&closed), node.linked_seq(&open)), (5, 2));
+     assert!(!Agreement::present(&node).contains(&one), "all of it is here: the leaver goes");
+ }
+-
+-/// Seen in an ordinary session: a player left a moment after another was cut off, so only the third had the end of its
+-/// chain, with its `Leave`. The one who came back asked the third for it, who had enough on its way to it already and didn't
+-/// answer. After five asks it gave up, and ignored for good that the third holds more: it waited for the player who had left,
+-/// and nothing settled for it any more. Now it asks again a little later. Red with a claim given up for good.
+-#[test]
+-fn the_end_of_a_leaver_s_chain_is_asked_for_again_though_it_was_given_up_once() {
+-    let mut s = Sim::new(3, 9406);
+-    s.per_frame = vec![Some((2, 0)); 3];
+-    s.partition = Some((1, 2_000, 8_000));
+-    s.run(3_000);
+-    let (old, gone) = (chain_of(&s, 2), s.keys.key(2));
+-    super::leave(&mut s, 2);
+-    run_on(&mut s, 500);
+-    s.per_frame[2] = None;
+-    s.down_from[2] = s.now / MS;
+-    s.run(8_000);
+-    let end = s.nodes[0].linked_seq(&old);
+-    assert!(!Agreement::present(&s.nodes[0]).contains(&gone), "member 0 has the Leave");
+-    assert!(s.nodes[1].linked_seq(&old) < end, "member 1 lacks the end");
+-    // As the driver tells it; through the seam, since the provided default takes nothing in.
+-    let one = s.keys.key(1);
+-    let owed = |s: &mut Sim, bytes: u64| {
+-        let seam: &mut dyn Agreement = &mut s.nodes[0];
+-        seam.answers_owed([(one, bytes)].into());
+-    };
+-    owed(&mut s, crate::node::ANSWERS_OWED_MOST + 1);
+-    run_on(&mut s, 18_000);
+-    assert!(Agreement::stats(&s.nodes[0]).answers_held >= 5, "its asks got no answer");
+-    assert_eq!(s.nodes[1].vote_claims().1, 1, "the claim is given up");
+-    assert!(Agreement::present(&s.nodes[1]).contains(&gone), "it still waits for the player who left");
+-    // The line is free: what it is given arrives, as the driver says each time.
+-    for _ in 0..600 {
+-        owed(&mut s, 0);
+-        run_on(&mut s, 20);
+-    }
+-    assert_eq!(s.nodes[1].linked_seq(&old), end, "all of the chain is here");
+-    assert!(!Agreement::present(&s.nodes[1]).contains(&gone), "the player who left is gone");
+-    let present = s.clock.frame_at(HostTime(s.now)).unwrap();
+-    assert!(s.final_frame(1).0 + 120 > present.0, "h stands at {:?} of {present:?}", s.final_frame(1));
+-    nobody_is_blamed(&s);
+-}
+diff --git a/crates/pe-agree/src/node_tests/hostile.rs b/crates/pe-agree/src/node_tests/hostile.rs
+index e174edc6488dddcfa40323a19557bbea95f49f7a..5cd7b130b4f39af34ea11d7551a0c62aa0b87c06 100644
+--- a/crates/pe-agree/src/node_tests/hostile.rs
++++ b/crates/pe-agree/src/node_tests/hostile.rs
+@@ -1780,41 +1780,6 @@ fn a_lying_receipt_about_a_flapping_author_is_given_up() {
+     assert!(claims.1 >= 1, "given up: {claims:?}");
+ }
+ 
+-/// A member that says without end that it holds what nobody does, ten times a second as `Progress` goes: node 0 asks for it five
+-/// times, then not at all for ten seconds, and so on. Red with a claim that counts again as soon as it is made again, and
+-/// with one given up for good.
+-#[test]
+-fn a_lying_receipt_made_again_and_again_costs_five_asks_a_round() {
+-    let mut s = Sim::new(3, 706);
+-    s.every_ms = vec![0; 3];
+-    s.run(1_000);
+-    let (k1, k2) = (s.keys.key(1), s.keys.key(2));
+-    let chain = s.builders[2].chain();
+-    let head = pe_seams::ChainHead { chain, author: k2, seq: 50, entry: EntryRef(Hash([5; 32])) };
+-    let asked = |s: &Sim| s.tally[0].get("fetch-entries").map_or(0, |t| t.0);
+-    assert_eq!(asked(&s), 0, "nothing is missing before");
+-    let (t0, mut at, mut before) = (s.now / MS, Vec::new(), 0);
+-    while s.now / MS < t0 + 62_000 {
+-        let stepped = s.clock.frame_at(HostTime(s.now)).unwrap();
+-        let w = crate::codec::Wire::Progress { stepped, heads: vec![head], lateness: Vec::new() };
+-        let bytes = Bytes::from(crate::codec::encode(&w));
+-        s.nodes[0].receive(k1, Lane::Protocol, &bytes, HostTime(s.now)).expect("taken");
+-        for _ in 0..5 {
+-            s.run(s.now / MS + 20);
+-            let n = asked(&s);
+-            if n > before {
+-                at.push(s.now / MS - t0);
+-            }
+-            before = n;
+-        }
+-    }
+-    let pauses: Vec<i64> = at.windows(2).map(|w| w[1] - w[0]).collect();
+-    eprintln!("asked at {at:?} ms");
+-    // The fifth ask waits as long as the ones before it did, and then the pause begins.
+-    let rounds: Vec<usize> = pauses.split(|p| *p > 10_000).map(|r| r.len() + 1).collect();
+-    assert_eq!(rounds, vec![5, 5, 5], "five asks a round: {at:?}");
+-}
+-
+ /// (M2 F6, the twin-flood split; @engine-architect's check) Every entry that becomes served reports its stamp as a
+ /// change, on every path that links it: arrival, admission from the deferred queue (over its author's allowance), and
+ /// a relink when a hole fills. Otherwise a replica already past that frame never learns of it. n = 3 (seed 706):
+diff --git a/docs/spec/agreement.md b/docs/spec/agreement.md
+index af408f4e5d58d526f13908ec0002852881c6c8ed..b99e271bf68baf5888b8fa8e04eda5d02d3fba09 100644
+--- a/docs/spec/agreement.md
++++ b/docs/spec/agreement.md
+@@ -483,15 +483,12 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
+         nobody settled any more.
+       - **A vote's heads are a claim, not evidence.** Only a checked entry, which only its author can sign, raises
+         what a member knows of a chain for good. A seq named only by a vote's heads is asked for, and forgotten once
+-        its asks run out unanswered (five, about 15 s); that voter's claims on that chain are then ignored for 10 s
+-        (`CLAIM_AGAIN_NS`), or until the chain's checked seq reaches the forgotten claim. If the voter still makes the
+-        claim after that, it is asked for anew. An honest voter may have had no room to answer (above), and when a player
+-        left while another was cut off, one voter alone may hold the end of its chain and its `Leave`. Ignored for good, as
+-        it was, that voter could never bring them: the one who came back waited for the player who had left, and nothing
+-        settled for it any more [V: an ordinary session, read from the stuck game's memory]. At most four chains per
++        its asks run out unanswered (five, about 15 s); that voter's claims on that chain are then ignored until the
++        chain's checked seq reaches the forgotten claim. An honest voter answers its own claim, so only an
++        unreachable or lying voter is ignored, and the entries still come by other voters' heads and cuts. At most four chains per
+         author are tracked from votes alone, given-up ones included, so fabricated chain ids can't grow the maps
+         (@design-reviewer's Low 1). Measured [V]: a claim of seq 2^60 on an honest chain is asked for 13 times
+-        (one ask, then four retries to three peers) in each round, so at most every 25 s or so.
++        (one ask, then four retries to three peers) and never again.
+     - **Filling a hole is exempt from the pending cap**, though not from the tokens: an entry that extends the linked
+       head while entries beyond it are held. Otherwise a cap full of entries behind a hole could never drain. A hole
+       fills once, so an author's held entries stay within about twice the cap.

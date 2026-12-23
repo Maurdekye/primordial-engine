@@ -1606,6 +1606,17 @@ impl Keyframe {
             Keyframe::Whole { image, .. } => image.world_bytes().len(),
         }
     }
+
+    /// About how many of them no other keyframe shares: those of the bodies that were awake. All of a whole image's.
+    pub fn awake_bytes(&self) -> usize {
+        match self {
+            Keyframe::Grouped(g) => {
+                let all = g.groups.sum();
+                all.bytes / all.bodies.max(1) * all.awake
+            }
+            Keyframe::Whole { .. } => self.bytes(),
+        }
+    }
 }
 
 /// The resting share at or above which a keyframe is grouped [V, example grouped_images, 2026-12-01]: an unshared
