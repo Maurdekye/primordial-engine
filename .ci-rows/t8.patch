@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica.rs b/crates/pe-replica/src/replica.rs
+index 9c8af0ef5fd79da6d2229f52567ed80c0c7cd299..7901ed290a5cf6849790118f4df4bbcc8417910f 100644
+--- a/crates/pe-replica/src/replica.rs
++++ b/crates/pe-replica/src/replica.rs
+@@ -7474,7 +7474,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+                 }
+                 Some(answer) => self.hold_answer = Some((answer, self.epoch)),
+                 None => {
+-                    let answer = match job.ordinary {
++                    let answer = match job.ordinary.filter(|_| false) {
+                         Some((at_or_below, at_least)) => self.hold_ordinary(at_or_below, at_least, job.on_fail, source),
+                         None => self.hold_failed(job.on_fail),
+                     };

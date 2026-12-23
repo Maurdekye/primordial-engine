@@ -1,0 +1,264 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "d638cc75294a55776c7117e1b1d63a3a56a8735c",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-physics",
+    "--test",
+    "saved_rows",
+    "a_saved_state_s_rows_are"
+   ],
+   "fails": [
+    "a_saved_state_s_rows_are_its_world_s_and_the_changed_ones_bring_an_older_state_s_up_to_it"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "be018919badfec886e13d958c9529156e3e2709e",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-physics",
+    "--test",
+    "saved_rows",
+    "a_saved_state_s_rows_are"
+   ],
+   "fails": [
+    "a_saved_state_s_rows_are_its_world_s_and_the_changed_ones_bring_an_older_state_s_up_to_it"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "cd20365226601b251a27e67ea5e99a68f99b1a2f",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-physics",
+    "--test",
+    "saved_rows",
+    "a_saved_state_s_rows_are"
+   ],
+   "fails": [
+    "a_saved_state_s_rows_are_its_world_s_and_the_changed_ones_bring_an_older_state_s_up_to_it"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "81e9c06d3d78e3bb539ab061546b40b1280fcbba",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-physics",
+    "--test",
+    "saved_rows",
+    "a_saved_state_s_rows_are"
+   ],
+   "fails": [
+    "a_saved_state_s_rows_are_its_world_s_and_the_changed_ones_bring_an_older_state_s_up_to_it"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "3208c3905e968287f81f6b5d0fad470252638b4e",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-physics",
+    "--test",
+    "saved_rows",
+    "a_saved_state_hashes_only_what_moved_however_many_bodies_rest"
+   ],
+   "fails": [
+    "a_saved_state_hashes_only_what_moved_however_many_bodies_rest"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 6",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "c8145182f91e474b0d0462f27da42bcc0a16ec1c",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-physics",
+    "--test",
+    "meshes",
+    "images_of_a_world_and_of_its_copy"
+   ],
+   "fails": [
+    "images_of_a_world_and_of_its_copy_restore_into_each_other"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "red 7",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "a83440557d377b99e781e98766920fb8fe429c48",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "a_state_kept_at_the_frame_is_put_together"
+   ],
+   "fails": [
+    "replica::f6e_tests::a_state_kept_at_the_frame_is_put_together_on_the_hold_s_thread"
+   ],
+   "patch": "t7.patch"
+  },
+  {
+   "name": "red 8",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "c99095132d851bb18f9a564c964c93f3591a363e",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "a_failed_hold_over_a_late_entry_falls_back"
+   ],
+   "fails": [
+    "replica::f6e_tests::a_failed_hold_over_a_late_entry_falls_back_to_the_ordinary_states"
+   ],
+   "patch": "t8.patch"
+  },
+  {
+   "name": "red 9",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "fb7b8e63a66fb3099564bada3ebd19e51a855923",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "a_wrong_row_found_in_a_copy"
+   ],
+   "fails": [
+    "replica::f6e_tests::a_wrong_row_found_in_a_copy_is_counted_by_the_live_replica"
+   ],
+   "patch": "t9.patch"
+  },
+  {
+   "name": "red 10",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "27b3d0e309002ea8d18d8820cb31b05e9f1fb3bb",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-replica",
+    "--test",
+    "logic",
+    "a_body_that_came_and_went"
+   ],
+   "fails": [
+    "a_body_that_came_and_went_in_a_re_run_leaves_no_row"
+   ],
+   "patch": "t10.patch"
+  },
+  {
+   "name": "red 11",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "8e76b9b52904b8e257ecdb52646abac6c78f98d1",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "a_world_with_a_wrong_resting_body"
+   ],
+   "fails": [
+    "replica::f6e_tests::a_world_with_a_wrong_resting_body_never_stands_by"
+   ],
+   "patch": "t11.patch"
+  },
+  {
+   "name": "red 12",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "4ef01a1b197831891aa18118211370c9874181c6",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "a_wrong_row_of_a_resting_body"
+   ],
+   "fails": [
+    "replica::f6e_tests::a_wrong_row_of_a_resting_body_is_found_and_put_right"
+   ],
+   "patch": "t12.patch"
+  },
+  {
+   "name": "red 13",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "78366f3647111a3119ae849a626f8aec97524a0f",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "a_wrong_row_of_a_resting_body"
+   ],
+   "fails": [
+    "replica::f6e_tests::a_wrong_row_of_a_resting_body_is_found_and_put_right"
+   ],
+   "patch": "t13.patch"
+  },
+  {
+   "name": "red 14",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "27b3d0e309002ea8d18d8820cb31b05e9f1fb3bb",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-physics",
+    "--test",
+    "saved_rows",
+    "a_body_that_came_and_went"
+   ],
+   "fails": [
+    "a_body_that_came_and_went_is_named_among_what_changed"
+   ],
+   "patch": "t10.patch"
+  }
+ ]
+}

@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica/spare.rs b/crates/pe-replica/src/replica/spare.rs
+index 6be602f95f1defb2d2a2fb2a2b120c27f93b9cb9..ef863807b656ef91a12c4e0beaaadba898abf990 100644
+--- a/crates/pe-replica/src/replica/spare.rs
++++ b/crates/pe-replica/src/replica/spare.rs
+@@ -39,7 +39,7 @@ pub(super) struct Checked {
+ }
+ 
+ /// How many resting bodies are compared before a world stands by.
+-const COMPARED: usize = 32;
++const COMPARED: usize = 0;
+ 
+ /// The live replica's and its copies' shared place for it.
+ #[derive(Clone, Default)]

@@ -1,0 +1,13 @@
+diff --git a/crates/pe-physics/src/image.rs b/crates/pe-physics/src/image.rs
+index 2579bb2523f35b86e0708e2dc75d7b3fb05ca903..00c2eb1049dfea260673790a86cb99ef61643fd2 100644
+--- a/crates/pe-physics/src/image.rs
++++ b/crates/pe-physics/src/image.rs
+@@ -89,7 +89,7 @@ impl ImageRegistry {
+             registry: GeometryRegistry::new(),
+             slots: Vec::new(),
+             id: snapshot.id,
+-            family: snapshot.family.clone(),
++            family: Arc::new(Mutex::new(blobs(&snapshot.family).clone())),
+         };
+         new.catch_up();
+         new

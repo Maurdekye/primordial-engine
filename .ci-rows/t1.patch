@@ -1,0 +1,13 @@
+diff --git a/crates/pe-physics/src/saved_rows.rs b/crates/pe-physics/src/saved_rows.rs
+index e12dce6c354c3f056df3e52e20ccb411daf668f6..0e44564f7233f06af1aaf2e94d806307b4dc1934 100644
+--- a/crates/pe-physics/src/saved_rows.rs
++++ b/crates/pe-physics/src/saved_rows.rs
+@@ -63,7 +63,7 @@ pub(crate) fn rows_of_group(g: &BodyGroup) -> Vec<BodyRow> {
+                     other: other_id,
+                     own_shape: own.1 as u32,
+                     other_shape: other.1 as u32,
+-                    is_a,
++                    is_a: !is_a,
+                     manifolds: &c.contact.manifolds,
+                 });
+             }

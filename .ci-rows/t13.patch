@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica.rs b/crates/pe-replica/src/replica.rs
+index 9c8af0ef5fd79da6d2229f52567ed80c0c7cd299..9baf8bc540d300758a200a83cba69b3d23a4b01e 100644
+--- a/crates/pe-replica/src/replica.rs
++++ b/crates/pe-replica/src/replica.rs
+@@ -9410,7 +9410,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+     fn check_motion_rows(&mut self, at: Frame, hands: &[HandRow]) {
+         const COMPARED: usize = 4;
+         let bodies = self.physics.objects_after(self.motion_rows_at[0], COMPARED);
+-        let rows = self.world.motion_rows_after(self.motion_rows_at[1], COMPARED);
++        let rows: Vec<ObjectId> = Vec::new();
+         self.motion_rows_at = [&bodies, &rows].map(|ids| ids.last().copied().filter(|_| ids.len() == COMPARED));
+         let compared = (bodies.len() + rows.len()) as u64;
+         let ids: BTreeSet<ObjectId> = bodies.into_iter().chain(rows).collect();

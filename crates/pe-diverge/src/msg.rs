@@ -17,8 +17,11 @@ use crate::merging::{MAX_MEMBER_ENTRY, MAX_ROW_MEMBERS, MAX_ROWS, MergeRow, Merg
 /// 2: a record reply carries the inline blobs its records' rows reference (inline blobs phase 3b). 3: blobs up to
 /// [`MAX_BLOB`]; what does not fit a reply is named in it and pulled: blobs by hash, records over the reply budget in
 /// numbered pieces (divergence.md 4.2, step 3; @coordinator-opus). Tags 15-17 (M2 F5's image at a signed frame,
-/// [`crate::image`]) were added within 3, and tag 18 (M3 A8's merge reports, [`crate::merging`]) within 4. 4 (M2 F6): every message is keyed by a [`Key`], the line and a frame, not a
-/// cut; v0.1.3's refresh tags 12-14 are gone (the frame signatures replace the refresh).
+/// [`crate::image`]) were added within 3, and tag 18 (M3 A8's merge reports, [`crate::merging`]) within 4, as were
+/// the paths and the node of a domain's physics (`TreePath::Physics`, `Statics`, `Groups`; `Node::Physics`): the signed
+/// value changed with them, so a build without them is refused before it could be asked. 4 (M2 F6): every message is
+/// keyed by a [`Key`], the line and a frame, not a cut; v0.1.3's refresh tags 12-14 are gone (the frame signatures
+/// replace the refresh).
 const VERSION: u8 = 4;
 /// Most items in one message.
 pub const MAX_ITEMS: usize = 4096;
@@ -614,6 +617,20 @@ fn put_path(w: &mut Vec<u8>, p: &TreePath) {
             w.extend_from_slice(&domain.0.to_le_bytes());
             put_nibbles(w, prefix);
         }
+        TreePath::Physics(d) => {
+            w.push(4);
+            w.extend_from_slice(&d.0.to_le_bytes());
+        }
+        TreePath::Statics { domain, prefix } => {
+            w.push(5);
+            w.extend_from_slice(&domain.0.to_le_bytes());
+            put_nibbles(w, prefix);
+        }
+        TreePath::Groups { domain, prefix } => {
+            w.push(6);
+            w.extend_from_slice(&domain.0.to_le_bytes());
+            put_nibbles(w, prefix);
+        }
     }
 }
 
@@ -689,6 +706,12 @@ fn put_node(w: &mut Vec<u8>, node: &Node) -> Result<(), EncodeError> {
             w.extend_from_slice(&object_hash.0);
         }
         Node::Empty => w.push(5),
+        Node::Physics { world, statics, groups } => {
+            w.push(6);
+            for h in [world, statics, groups] {
+                w.extend_from_slice(&h.0);
+            }
+        }
     }
     Ok(())
 }
@@ -715,6 +738,7 @@ pub fn node_size(n: &Node) -> usize {
         Node::Inner { prefix, children } => 1 + prefix.len() + 1 + 33 * children.len(),
         Node::Leaf { .. } => 16 + 32,
         Node::Empty => 0,
+        Node::Physics { .. } => 96,
     }
 }
 
@@ -722,8 +746,10 @@ pub fn node_size(n: &Node) -> usize {
 pub fn path_size(p: &TreePath) -> usize {
     match p {
         TreePath::World | TreePath::Tables => 1,
-        TreePath::Domain(_) => 9,
-        TreePath::Objects { prefix, .. } => 10 + prefix.len(),
+        TreePath::Domain(_) | TreePath::Physics(_) => 9,
+        TreePath::Objects { prefix, .. } | TreePath::Statics { prefix, .. } | TreePath::Groups { prefix, .. } => {
+            10 + prefix.len()
+        }
     }
 }
 
@@ -860,6 +886,9 @@ impl<'a> Reader<'a> {
             1 => Ok(TreePath::Tables),
             2 => Ok(TreePath::Domain(DomainId(self.u64()?))),
             3 => Ok(TreePath::Objects { domain: DomainId(self.u64()?), prefix: self.nibbles()? }),
+            4 => Ok(TreePath::Physics(DomainId(self.u64()?))),
+            5 => Ok(TreePath::Statics { domain: DomainId(self.u64()?), prefix: self.nibbles()? }),
+            6 => Ok(TreePath::Groups { domain: DomainId(self.u64()?), prefix: self.nibbles()? }),
             _ => Err(DecodeError::Tag),
         }
     }
@@ -908,6 +937,7 @@ impl<'a> Reader<'a> {
             }
             4 => Ok(Node::Leaf { id: ObjectId::from_u128(self.u128()?), object_hash: self.hash()? }),
             5 => Ok(Node::Empty),
+            6 => Ok(Node::Physics { world: self.hash()?, statics: self.hash()?, groups: self.hash()? }),
             _ => Err(DecodeError::Tag),
         }
     }
@@ -985,6 +1015,9 @@ mod tests {
                     TreePath::Tables,
                     TreePath::Domain(d),
                     TreePath::Objects { domain: d, prefix: nib(&[3, 4]) },
+                    TreePath::Physics(d),
+                    TreePath::Statics { domain: d, prefix: nib(&[1]) },
+                    TreePath::Groups { domain: d, prefix: nib(&[2, 0xf]) },
                 ],
             },
             Msg::NodeReply {
@@ -1011,6 +1044,10 @@ mod tests {
                         Node::Leaf { id: ObjectId::from_u128(77), object_hash: Hash([7; 32]) },
                     ),
                     (TreePath::Objects { domain: d, prefix: nib(&[2]) }, Node::Empty),
+                    (
+                        TreePath::Physics(d),
+                        Node::Physics { world: Hash([1; 32]), statics: Hash([2; 32]), groups: Hash([3; 32]) },
+                    ),
                 ],
             },
             Msg::RecordRequest {

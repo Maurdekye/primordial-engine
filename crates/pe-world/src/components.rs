@@ -255,6 +255,13 @@ pub struct BodyState {
     pub digest: [u8; 32],
 }
 
+impl BodyState {
+    /// Whether every number in it is one: the store takes no other row, and the body has none then.
+    pub fn is_finite(&self) -> bool {
+        self.linear.iter().chain(&self.angular).chain([&self.sleep_time]).all(|x| x.is_finite())
+    }
+}
+
 impl Component for BodyState {
     const ID: ComponentId = ids::BODY_STATE;
     const NAME: &'static str = "BodyState";

@@ -2,9 +2,10 @@
 //! part of a state transfer to a joining peer (9.5).
 //!
 //! * A [`WorldImage`] is Box3D's own world serialization plus the engine's binding and joint
-//!   tables. Geometry (hulls, meshes) is not repeated in every image: it is interned once per
-//!   world in a registry that only grows, and images refer to it by index. Images restore only
-//!   into the world that saved them (rollback). They are trusted local data: the only way to
+//!   tables. Geometry (hulls, meshes) is not repeated in every image: it is interned once in a
+//!   registry that only grows, and images refer to it by index. A world built from another's image
+//!   ([`PhysicsWorld::from_image_with`]) shares that registry, so an image of one restores into the
+//!   other (a re-run's copy takes the live world's place this way). Images of unrelated worlds don't mix. They are trusted local data: the only way to
 //!   get one is [`PhysicsWorld::save_image`], and they are never read from bytes (outside the
 //!   `raw` test feature).
 //! * A [`Transfer`] is an image saved against a fresh registry, with exactly the geometry it
@@ -21,6 +22,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use box3d_rust::body::{body_get_motion_locks, body_get_type, body_is_valid};
 use box3d_rust::id::{BodyId, JointId};
@@ -38,14 +40,29 @@ use crate::error::PhysicsError;
 use crate::player::PlayerState;
 use crate::world::{JointEntry, JointKey, JointKind, PhysicsWorld};
 
-/// Per-world geometry registry and the reader slots built from it.
+/// One geometry blob of a family's list.
+#[derive(Debug)]
+struct Blob {
+    kind: GeometryKind,
+    hash: u64,
+    bytes: Vec<u8>,
+}
+
+/// The geometry list the worlds of one family intern into: a world and those built from its images. It only grows, so an
+/// index means the same blob in each of them for good.
+type Family = Arc<Mutex<Vec<Arc<Blob>>>>;
+
+/// A world's own copy of its family's geometry registry, a prefix of the family's list, and the reader slots built from
+/// it. Saving interns into the copy, so no save waits for another world's; new blobs are then put in the list
+/// ([`Self::publish`]).
 pub(crate) struct ImageRegistry {
     registry: GeometryRegistry,
     slots: Vec<RegistrySlot>,
-    /// Which registry this is, unique in the process (review CMP-1). Images carry it, because
+    /// Which registry this is, unique in the process and one for a family (review CMP-1). Images carry it, because
     /// their geometry indices mean something only in the registry they were saved against.
     /// Never hashed or stepped, so it may differ between peers.
     id: u64,
+    family: Family,
 }
 
 /// The next registry id. Ids are compared, never ordered or hashed.
@@ -58,44 +75,95 @@ impl Default for ImageRegistry {
 }
 
 impl ImageRegistry {
+    /// A new family's first, with `registry`'s blobs.
     fn new(registry: GeometryRegistry) -> Self {
         let id = NEXT_REGISTRY_ID.fetch_add(1, Ordering::Relaxed);
-        ImageRegistry { slots: registry.to_slots(), registry, id }
+        let mut new = ImageRegistry { slots: registry.to_slots(), registry, id, family: Family::default() };
+        new.publish(0);
+        new
+    }
+
+    /// The registry of a world built from another's image: of the same family.
+    fn of(snapshot: &RegistrySnapshot) -> Self {
+        let mut new = ImageRegistry {
+            registry: GeometryRegistry::new(),
+            slots: Vec::new(),
+            id: snapshot.id,
+            family: snapshot.family.clone(),
+        };
+        new.catch_up();
+        new
+    }
+
+    /// Takes in the blobs the family's other worlds have added.
+    fn catch_up(&mut self) {
+        let from = self.registry.entries.len();
+        let new: Vec<Arc<Blob>> = blobs(&self.family)[from..].to_vec();
+        for b in new {
+            self.registry.append(b.kind, b.hash, b.bytes.clone());
+        }
+    }
+
+    /// Puts the blobs a save interned past the first `from` in the family's list. False, with nothing changed there, when
+    /// another world added some since [`Self::catch_up`], so the indices the save wrote are taken.
+    fn publish(&mut self, from: usize) -> bool {
+        let new = &self.registry.entries[from..];
+        if new.is_empty() {
+            return true;
+        }
+        let mut list = blobs(&self.family);
+        if list.len() != from {
+            return false;
+        }
+        list.extend(new.iter().map(|e| Arc::new(Blob { kind: e.kind, hash: e.content_hash, bytes: e.bytes.clone() })));
+        true
+    }
+
+    /// Back to the first `n` blobs, for a save that lost its indices to another world's.
+    fn keep(&mut self, n: usize) {
+        let mut kept = GeometryRegistry::new();
+        for e in std::mem::take(&mut self.registry.entries).into_iter().take(n) {
+            kept.append(e.kind, e.content_hash, e.bytes);
+        }
+        self.registry = kept;
     }
 
     fn refresh_slots(&mut self) {
-        if self.slots.len() != self.registry.entries.len() {
-            self.slots = self.registry.to_slots();
-        }
+        self.catch_up();
+        // The list only grows, and a slot is made once its blob is in the family's list, so the slots there are stay right.
+        self.slots.extend(self.registry.slots_from(self.slots.len()));
     }
 }
 
-/// A copy of a world's geometry registry at one instant (v0.1.3 part (1), P3): with it, another thread builds a new
-/// world from an image this world saved before it ([`PhysicsWorld::from_image_with`]), as an off-loop re-run does from
-/// a kept keyframe, with nothing serialized on the live thread. The registry only grows until
-/// [`PhysicsWorld::compact_images`], so a snapshot covers every geometry index of every image saved against the same
-/// registry before it; a compaction gives the registry a new id, and the snapshot no longer matches. Its bytes are
-/// copied (a `Vec` per entry), so a large level mesh would be copied on the live thread at each snapshot; `Arc`'d
-/// bytes are the fix if that ever shows (inferred; measured: 9 entries, 7,512 bytes in the mesh test scene).
+/// The family's list, also after a thread panicked holding it: each push is whole.
+fn blobs(family: &Family) -> MutexGuard<'_, Vec<Arc<Blob>>> {
+    family.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A world's geometry registry, by pointer (v0.1.3 part (1), P3): with it, another thread builds a new world from an
+/// image this world saved ([`PhysicsWorld::from_image_with`]), as an off-loop re-run does from a kept keyframe, with
+/// nothing serialized or copied on the live thread. The registry only grows until [`PhysicsWorld::compact_images`], so it
+/// covers every geometry index of every image saved against it; a compaction gives the world another registry, and this
+/// one no longer matches.
 #[derive(Clone, Debug)]
 pub struct RegistrySnapshot {
     id: u64,
-    entries: Vec<(GeometryKind, u64, Vec<u8>)>,
+    family: Family,
 }
 
 impl RegistrySnapshot {
-    /// How many geometry blobs it holds.
+    /// How many geometry blobs it holds now.
     pub fn len(&self) -> usize {
-        self.entries.len()
+        blobs(&self.family).len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.len() == 0
     }
 
     /// Their bytes in all.
     pub fn bytes(&self) -> usize {
-        self.entries.iter().map(|(_, _, b)| b.len()).sum()
+        blobs(&self.family).iter().map(|b| b.bytes.len()).sum()
     }
 }
 
@@ -455,6 +523,16 @@ impl Transfer {
         CheckHash::of(&self.to_bytes())
     }
 
+    /// Its geometry as a registry, in its order.
+    fn registry(&self) -> GeometryRegistry {
+        let mut registry = GeometryRegistry::new();
+        for (kind, bytes) in &self.geometry {
+            let h = box3d_rust::core::hash64_non_zero(bytes);
+            registry.append(kind_of(*kind).expect("checked by from_bytes"), h, bytes.clone());
+        }
+        registry
+    }
+
     /// The number of geometry blobs it carries.
     pub fn geometry_count(&self) -> usize {
         self.geometry.len()
@@ -462,14 +540,24 @@ impl Transfer {
 }
 
 impl PhysicsWorld {
-    /// Save the physics state for rollback. Images of one world share its geometry registry.
+    /// Save the physics state for rollback. Images of one world, and of the worlds built from them, share its geometry
+    /// registry.
     /// Refused while poisoned: a half-restored world must not enter the ring (review P22R-4).
     pub fn save_image(&mut self) -> Result<WorldImage, PhysicsError> {
         self.usable()?;
         self.not_parked()?;
-        let mut buf = RecBuffer::new();
-        serialize_world(&self.world, &mut buf, &mut self.images.registry);
-        Ok(self.image_with(buf.data, Some(self.images.id)))
+        loop {
+            self.images.catch_up();
+            let known = self.images.registry.entries.len();
+            let mut buf = RecBuffer::new();
+            crate::count::walk();
+            serialize_world(&self.world, &mut buf, &mut self.images.registry);
+            if self.images.publish(known) {
+                return Ok(self.image_with(buf.data, Some(self.images.id)));
+            }
+            // Another world of the family added a shape of its own meanwhile: save again, after it.
+            self.images.keep(known);
+        }
     }
 
     fn image_with(&self, world: Vec<u8>, registry: Option<u64>) -> WorldImage {
@@ -495,12 +583,11 @@ impl PhysicsWorld {
         }
     }
 
-    /// Restore an image saved from this world (or from a world restored from the same
-    /// transfer): local rollback only. Images are trusted, so nothing here is hash-checked;
+    /// Restore an image saved from this world, or from one built from an image of it: local rollback only. Images are trusted, so nothing here is hash-checked;
     /// state from another peer arrives as a [`Transfer`]. Box3D's world value is overwritten in
     /// place, so the worker threads and the configuration stay. An image whose settings differ
     /// from this world's is refused before anything is written, and so is one saved against
-    /// another registry: another world's, or this world's before [`Self::compact_images`]
+    /// another registry: an unrelated world's, or this world's before [`Self::compact_images`]
     /// (review CMP-1; its geometry indices would name other blobs). If Box3D refuses the bytes
     /// after it has started writing, the world is poisoned ([`PhysicsError::Poisoned`]) until a
     /// good image is restored (the one call a poisoned world accepts).
@@ -531,12 +618,7 @@ impl PhysicsWorld {
         if self.world.locked {
             return Err(PhysicsError::Locked);
         }
-        let mut registry = GeometryRegistry::new();
-        for (kind, bytes) in &transfer.geometry {
-            let h = box3d_rust::core::hash64_non_zero(bytes);
-            registry.append(kind_of(*kind).expect("checked by from_bytes"), h, bytes.clone());
-        }
-        let mut slots = registry.to_slots();
+        let mut slots = transfer.registry().to_slots();
         self.restore_through(&transfer.image, Some(&mut slots))
     }
 
@@ -643,6 +725,7 @@ impl PhysicsWorld {
     }
 
     fn transfer(&self) -> Transfer {
+        crate::count::walk();
         let mut registry = GeometryRegistry::new();
         let mut buf = RecBuffer::new();
         serialize_world(&self.world, &mut buf, &mut registry);
@@ -681,11 +764,7 @@ impl PhysicsWorld {
         if transfer.check_hash() != *confirmed {
             return Err(PhysicsError::BadImage("check hash differs from the confirmed one"));
         }
-        let geometry = transfer.geometry.iter().map(|(kind, bytes)| {
-            let h = box3d_rust::core::hash64_non_zero(bytes);
-            (kind_of(*kind).expect("checked by from_bytes"), h, bytes.clone())
-        });
-        let pw = PhysicsWorld::built(config, &transfer.image, geometry)?;
+        let pw = PhysicsWorld::built(config, &transfer.image, ImageRegistry::new(transfer.registry()))?;
         if pw.transfer() != *transfer {
             return Err(PhysicsError::BadImage("transfer is not canonical: it does not save back to itself"));
         }
@@ -709,32 +788,27 @@ impl PhysicsWorld {
     }
 
     /// `other`'s state as an image this world can restore (pe-replica's L4 piece 7: the base's whole state at K, which a
-    /// masked copy, parked, can't save itself): `other`'s image, written against this world's geometry registry. Only
-    /// when the two registries hold the same blobs in the same order after `other`'s save (two worlds built from one
-    /// [`RegistrySnapshot`], neither having added geometry since), so every geometry index means the same in both;
-    /// otherwise refused. Refused too, as [`Self::save_image`], when `other` is poisoned or parked.
+    /// masked copy, parked, can't save itself): `other`'s image, without its bookkeeping. Only for two worlds of one
+    /// registry (one built from the other's image, or both from a third's), so every geometry index means the same in
+    /// both; otherwise refused. Refused too, as [`Self::save_image`], when `other` is poisoned or parked.
     pub fn adopt_image(&self, other: &mut PhysicsWorld) -> Result<WorldImage, PhysicsError> {
-        let mut image = other.save_image()?;
-        let same = |a: &GeometryRegistry, b: &GeometryRegistry| {
-            a.entries.len() == b.entries.len()
-                && (a.entries.iter().zip(&b.entries))
-                    .all(|(x, y)| (x.kind, x.content_hash, &x.bytes) == (y.kind, y.content_hash, &y.bytes))
-        };
-        if !same(&self.images.registry, &other.images.registry) {
-            return Err(PhysicsError::BadImage("another world's geometry registry, with other blobs than this one's"));
+        if self.images.id != other.images.id {
+            return Err(PhysicsError::BadImage("another world's geometry registry"));
         }
-        image.registry = Some(self.images.id);
+        let mut image = other.save_image()?;
         // `other`'s bookkeeping, which this world never takes: it would only keep `other`'s group images alive.
         image.forget_marks();
         Ok(image)
     }
 
-    /// A copy of this world's geometry registry now ([`RegistrySnapshot`]), its id taken under the same borrow. Cheap:
-    /// only hulls, meshes, height fields and compounds are interned, deduplicated by content.
+    /// Whether this world's registry is `snapshot`'s: each may restore what the other saved.
+    pub fn shares_registry(&self, snapshot: &RegistrySnapshot) -> bool {
+        self.images.id == snapshot.id
+    }
+
+    /// This world's geometry registry, by pointer ([`RegistrySnapshot`]).
     pub fn registry_snapshot(&self) -> RegistrySnapshot {
-        let registry = &self.images.registry;
-        let entries = registry.entries.iter().map(|e| (e.kind, e.content_hash, e.bytes.clone())).collect();
-        RegistrySnapshot { id: self.images.id, entries }
+        RegistrySnapshot { id: self.images.id, family: self.images.family.clone() }
     }
 
     /// A new world from an image this world's registry `snapshot` covers (v0.1.3 part (1), P3): the off-loop re-run's
@@ -742,7 +816,8 @@ impl PhysicsWorld {
     /// registry (another world's, or this one's before [`Self::compact_images`], would name other blobs), or if its
     /// settings differ from `config`'s. It is [`Self::from_transfer`]'s build with the snapshot's blobs, in their
     /// order, so every index means what it meant; with no check hash or save-back check, since an image is this
-    /// machine's own data. The new world has a fresh registry of its own. Box3D's canonical rules are in neither the
+    /// machine's own data. The new world shares the registry, so its own images restore into the source world, and the
+    /// source's into it. Box3D's canonical rules are in neither the
     /// image: the copy runs them as `config` says ([`PhysicsConfig::canonical_rules`]), its shapes and joints keyed.
     /// Its `save_transfer` equals the source world's at the image's state. What no image carries, a re-run's caller
     /// sets on the copy as it needs: the contact caps ([`Self::set_contact_cap`], in no image or hash), the couplings log
@@ -758,19 +833,16 @@ impl PhysicsWorld {
                  compact_images)",
             ));
         }
-        PhysicsWorld::built(config, image, snapshot.entries.iter().cloned())
+        PhysicsWorld::built(config, image, ImageRegistry::of(snapshot))
     }
 
-    /// A new world from `config`, with `geometry` as its registry, in order, and `image` restored into it: the part
+    /// A new world from `config` with the registry `images`, and `image` restored into it: the part
     /// [`Self::from_transfer`] and [`Self::from_image_with`] share.
-    fn built(
-        config: PhysicsConfig,
-        image: &WorldImage,
-        geometry: impl IntoIterator<Item = (GeometryKind, u64, Vec<u8>)>,
-    ) -> Result<PhysicsWorld, PhysicsError> {
+    fn built(config: PhysicsConfig, image: &WorldImage, images: ImageRegistry) -> Result<PhysicsWorld, PhysicsError> {
         let mut pw = PhysicsWorld::new(config)?;
         check_settings(&pw.world, image)?;
-        pw.take_geometry(geometry);
+        pw.images = images;
+        pw.images.refresh_slots();
         restore_into(&mut pw.world, &mut pw.images.slots, image)?;
         pw.set_tables(image)?;
         // Under the canonical rules (`PhysicsConfig::canonical_rules`), key what the image restored.
@@ -780,18 +852,12 @@ impl PhysicsWorld {
         Ok(pw)
     }
 
-    fn take_geometry(&mut self, geometry: impl IntoIterator<Item = (GeometryKind, u64, Vec<u8>)>) {
-        for (kind, hash, bytes) in geometry {
-            self.images.registry.append(kind, hash, bytes);
-        }
-        self.images.refresh_slots();
-    }
-
-    /// A new world with no body, and `snapshot`'s geometry in its registry, so that what it saves can be adopted by another
-    /// world made from the same snapshot ([`Self::adopt_image`]).
+    /// A new world with no body that shares `snapshot`'s registry, so that what it saves can be adopted by another world of
+    /// the same registry ([`Self::adopt_image`]).
     pub(crate) fn empty_with(config: PhysicsConfig, snapshot: &RegistrySnapshot) -> Result<PhysicsWorld, PhysicsError> {
         let mut pw = PhysicsWorld::new(config)?;
-        pw.take_geometry(snapshot.entries.iter().cloned());
+        pw.images = ImageRegistry::of(snapshot);
+        pw.images.refresh_slots();
         Ok(pw)
     }
 
@@ -875,6 +941,7 @@ fn check_settings(world: &World, image: &WorldImage) -> Result<(), PhysicsError>
 }
 
 fn restore_into(world: &mut World, slots: &mut [RegistrySlot], image: &WorldImage) -> Result<(), PhysicsError> {
+    crate::count::walk();
     if deserialize_into_shell(&image.world, world, slots) {
         Ok(())
     } else {

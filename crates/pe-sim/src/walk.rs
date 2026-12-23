@@ -20,7 +20,16 @@ pub struct Rows<'a>(Iter<'a, Block>);
 impl SimStore {
     /// The rows of `c`, from the first on. None for a component no object has.
     pub fn rows(&self, c: ComponentId) -> Rows<'_> {
-        Rows(self.columns.get(&c).map_or_else(Iter::default, |col| col.rows.iter()))
+        self.rows_after(c, None)
+    }
+
+    /// The rows of `c` whose ids come after `after`, or all of them, for a walk that goes on where it stopped.
+    pub fn rows_after(&self, c: ComponentId, after: Option<ObjectId>) -> Rows<'_> {
+        Rows(match (self.columns.get(&c), after) {
+            (None, _) => Iter::default(),
+            (Some(col), None) => col.rows.iter(),
+            (Some(col), Some(id)) => col.rows.iter_after(id),
+        })
     }
 }
 

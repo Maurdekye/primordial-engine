@@ -1,0 +1,13 @@
+diff --git a/crates/pe-physics/src/saved_rows.rs b/crates/pe-physics/src/saved_rows.rs
+index e12dce6c354c3f056df3e52e20ccb411daf668f6..b832a954bfc60d8c507e50b09d44d4201fd70740 100644
+--- a/crates/pe-physics/src/saved_rows.rs
++++ b/crates/pe-physics/src/saved_rows.rs
+@@ -92,7 +92,7 @@ impl GroupedImage {
+         });
+         self.statics().diff(before.statics(), |id, now, _| {
+             if let Some(s) = now {
+-                out.insert(id, Some(s.row(id)));
++                let _ = s;
+             }
+         });
+         out.remove(&crate::world::ANCHOR);

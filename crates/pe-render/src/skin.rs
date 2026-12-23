@@ -30,6 +30,15 @@ pub struct AvatarItem {
     pub near_clip: f32,
 }
 
+/// Which of the frame's foxes to draw.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Foxes {
+    All,
+    Others,
+    /// The player's own, as they see it in a headset: its hands are often in front of the menu.
+    Own,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct AvatarSlot {
@@ -98,6 +107,8 @@ pub(crate) struct SkinGpu {
     pipelines: BTreeMap<(u32, u32, bool), wgpu::RenderPipeline>,
     /// Avatars uploaded this frame: the instance count to draw.
     count: u32,
+    /// How many of them, the first ones, aren't the own fox.
+    others: u32,
     /// Scratch, kept between frames.
     matrices: Vec<pe_anim::Mat4>,
     slots_scratch: Vec<AvatarSlot>,
@@ -226,6 +237,7 @@ impl SkinGpu {
             shadow_pipeline,
             pipelines: BTreeMap::new(),
             count: 0,
+            others: 0,
             matrices: Vec::new(),
             slots_scratch: Vec::new(),
         }
@@ -250,7 +262,7 @@ impl SkinGpu {
     }
 
     /// Upload this frame's avatars, relative to `anchor`. An avatar whose pose doesn't match the skeleton (not posed
-    /// yet) is skipped. Returns how many are drawn.
+    /// yet) is skipped. The own fox, which has a near clip, comes last ([`Foxes`]). Returns how many are drawn.
     pub(crate) fn prepare(
         &mut self,
         device: &wgpu::Device,
@@ -261,7 +273,10 @@ impl SkinGpu {
         self.matrices.clear();
         self.slots_scratch.clear();
         let palettes = self.palettes.max(1);
-        for a in avatars.iter().filter(|a| a.pose.model.len() == self.joint_count) {
+        let own = |a: &AvatarItem| a.near_clip > 0.0;
+        let posed = |a: &&AvatarItem| a.pose.model.len() == self.joint_count;
+        self.others = avatars.iter().filter(posed).filter(|a| !own(a)).count() as u32;
+        for a in avatars.iter().filter(|a| !own(a)).chain(avatars.iter().filter(|a| own(a))).filter(posed) {
             // The origin minus the anchor in f64, then cast: no absolute coordinate reaches the GPU.
             let o = offset_vec(a.origin - anchor);
             let shift = Transform { t: [o.x as f32, o.y as f32, o.z as f32], ..Transform::IDENTITY };
@@ -343,11 +358,17 @@ impl SkinGpu {
         self.pipelines.insert(key, p);
     }
 
-    /// Draw this frame's avatars in a scene pass whose groups 0 and 1 are bound. Returns the draw calls.
-    pub(crate) fn draw(&self, rp: &mut wgpu::RenderPass<'_>, key: (u32, u32, bool)) -> u32 {
-        let Some(p) = self.pipelines.get(&key).filter(|_| self.count > 0) else { return 0 };
+    /// Draw this frame's avatars, or some of them, in a scene pass whose groups 0 and 1 are bound. Returns the draw
+    /// calls.
+    pub(crate) fn draw(&self, rp: &mut wgpu::RenderPass<'_>, key: (u32, u32, bool), which: Foxes) -> u32 {
+        let which = match which {
+            Foxes::All => 0..self.count,
+            Foxes::Others => 0..self.others,
+            Foxes::Own => self.others..self.count,
+        };
+        let Some(p) = self.pipelines.get(&key).filter(|_| !which.is_empty()) else { return 0 };
         rp.set_pipeline(p);
-        self.draw_with(rp);
+        self.draw_with(rp, which);
         1
     }
 
@@ -357,14 +378,14 @@ impl SkinGpu {
             return 0;
         }
         rp.set_pipeline(&self.shadow_pipeline);
-        self.draw_with(rp);
+        self.draw_with(rp, 0..self.count);
         1
     }
 
-    fn draw_with(&self, rp: &mut wgpu::RenderPass<'_>) {
+    fn draw_with(&self, rp: &mut wgpu::RenderPass<'_>, which: std::ops::Range<u32>) {
         rp.set_bind_group(2, &self.bg, &[]);
         rp.set_vertex_buffer(0, self.vb.slice(..));
         rp.set_index_buffer(self.ib.slice(..), wgpu::IndexFormat::Uint16);
-        rp.draw_indexed(0..self.n, 0, 0..self.count);
+        rp.draw_indexed(0..self.n, 0, which);
     }
 }

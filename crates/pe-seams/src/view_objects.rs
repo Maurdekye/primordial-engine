@@ -306,7 +306,7 @@ impl FusedIterator for Iter<'_> {}
 mod tests {
     use std::collections::BTreeMap;
 
-    use pe_core::idmap;
+    use pe_core::idmap::visits;
 
     use super::*;
     use crate::Pos;
@@ -393,7 +393,7 @@ mod tests {
     fn a_change_costs_the_same_in_a_world_of_any_size() {
         let cost = |n: u64| {
             let was: ViewObjects = (0..n).map(object).collect();
-            let from = idmap::visits();
+            let from = visits();
             let mut now = was.clone();
             now.edit(id(7), |o| o.radius = 1.0);
             // A resting hand is built again each time, and is as it was.
@@ -402,7 +402,7 @@ mod tests {
             now.diff(&was, |_| found += 1);
             assert_eq!(found, 1);
             assert!(now.having(ViewHas::LIGHT).is_empty());
-            idmap::visits() - from
+            visits() - from
         };
         assert!(cost(20_000) <= 40, "{} nodes", cost(20_000));
     }

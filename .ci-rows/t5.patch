@@ -1,0 +1,12 @@
+diff --git a/crates/pe-physics/src/grouped.rs b/crates/pe-physics/src/grouped.rs
+index e8740e0e3f9d2977d77c8d4f9f3ba7185721cbd6..a69b1417342e98109243efaf3bb500ad1ca8fc36 100644
+--- a/crates/pe-physics/src/grouped.rs
++++ b/crates/pe-physics/src/grouped.rs
+@@ -170,6 +170,7 @@ impl SavedGroup {
+ 
+     /// What a root says of each member ([`GroupedImage::body_rows_since`]), in id order.
+     pub(crate) fn rows(&self) -> &[(ObjectId, BodyRow)] {
++        let _ = rows_of_group(&self.group);
+         self.rows.get_or_init(|| {
+             let mut rows: Vec<_> = self.group.objects.iter().copied().zip(rows_of_group(&self.group)).collect();
+             rows.sort_unstable_by_key(|r| r.0);

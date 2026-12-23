@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica.rs b/crates/pe-replica/src/replica.rs
+index 9c8af0ef5fd79da6d2229f52567ed80c0c7cd299..019ee6a8cccc2daa0b63048772e28899e98d5d0e 100644
+--- a/crates/pe-replica/src/replica.rs
++++ b/crates/pe-replica/src/replica.rs
+@@ -9409,7 +9409,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+     /// fault, and every row is written.
+     fn check_motion_rows(&mut self, at: Frame, hands: &[HandRow]) {
+         const COMPARED: usize = 4;
+-        let bodies = self.physics.objects_after(self.motion_rows_at[0], COMPARED);
++        let bodies: Vec<ObjectId> = Vec::new();
+         let rows = self.world.motion_rows_after(self.motion_rows_at[1], COMPARED);
+         self.motion_rows_at = [&bodies, &rows].map(|ids| ids.last().copied().filter(|_| ids.len() == COMPARED));
+         let compared = (bodies.len() + rows.len()) as u64;

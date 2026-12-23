@@ -22,6 +22,7 @@ use glam::{DMat3, DQuat, DVec3, Mat4, Vec3, Vec4};
 use pe_seams::idmap::IdMap;
 use pe_seams::{Appearance, FrameView, ObjectId, Pos, Shape, ViewFlags, ViewObject};
 
+use crate::backdrop::{Backdrop, BackdropGpu, BackdropPipelines};
 use crate::camera::{Camera, ViewVolume};
 use crate::display::{DisplayFrame, DrawnObject};
 use crate::gpu::GpuContext;
@@ -34,6 +35,7 @@ use crate::own_looks::{OwnLook, OwnLooks};
 use crate::placements::{Drawn, Placements};
 use crate::pose::{WorldPose, offset_vec};
 use crate::simpler::Triangle;
+use crate::skin::Foxes;
 
 pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const SHADOW_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -169,6 +171,9 @@ pub struct Overlay {
     /// A positive radius curves the surface around a vertical axis this far along local +Z.
     /// The pose remains the centre tangent. None keeps the original flat quad.
     pub radius: Option<f32>,
+    /// How much of the world behind it is out of focus, 0 (none) to 1: a soft patch as large as the surface, fading in
+    /// from its edges, under every overlay (backdrop.rs).
+    pub blur: f32,
 }
 
 /// Another player's head (locomotion L4b): a sphere of this radius at the view's head pose, m [I, tuning].
@@ -698,6 +703,8 @@ struct Pipelines {
     outline: wgpu::RenderPipeline,
     face: wgpu::RenderPipeline,
     overlay: wgpu::RenderPipeline,
+    /// The blurred world behind an overlay, and what makes the blur (backdrop.rs): none without MSAA.
+    backdrop: Option<(wgpu::RenderPipeline, BackdropPipelines)>,
 }
 
 /// The overlay's uniform: its anchored model matrix, size included.
@@ -705,7 +712,7 @@ struct Pipelines {
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct OverlayUniform {
     model: [[f32; 4]; 4],
-    // Total angle, strip count and padding for the uniform's 16-byte alignment.
+    // Total angle, strip count, width over height, and how much the world behind it is blurred.
     arc: [f32; 4],
 }
 
@@ -713,6 +720,8 @@ struct OverlayUniform {
 struct OverlayGpu {
     bgl: wgpu::BindGroupLayout,
     layout: wgpu::PipelineLayout,
+    /// The blurred patches': the overlays' groups, then the blurred world.
+    backdrop_layout: wgpu::PipelineLayout,
     sampler: wgpu::Sampler,
     slots: Vec<OverlaySlot>,
     /// This frame's overlays, in drawing order, as indices into `slots`.
@@ -722,6 +731,8 @@ struct OverlayGpu {
 /// One overlay's uniform, and the image it shows with its texture and bind group.
 struct OverlaySlot {
     vertices: u32,
+    /// Whether the world behind it is blurred.
+    blur: bool,
     uniform: wgpu::Buffer,
     current: Option<SlotImage>,
 }
@@ -794,6 +805,9 @@ pub struct Renderer {
     /// The kept world, as far as this renderer has followed it.
     resting: Resting,
     targets: Vec<Targets>,
+    backdrop_gpu: BackdropGpu,
+    /// The blurred worlds behind the menu, as `targets`, each made when one is first drawn (backdrop.rs).
+    backdrops: Vec<Option<Backdrop>>,
     timer: Option<GpuTimer>,
     overlay: OverlayGpu,
     /// The pictures and cards on objects (faces.rs).
@@ -985,8 +999,9 @@ impl Renderer {
             crate::avatar::AvatarAsset::fox(),
             SHADOW_FORMAT,
         );
+        let backdrop_gpu = BackdropGpu::new(device);
         drop(compiling);
-        let overlay = OverlayGpu::new(device, globals_bgl, &lighting.bgl);
+        let overlay = OverlayGpu::new(device, globals_bgl, &lighting.bgl, &backdrop_gpu.shown);
         let faces = crate::faces::FaceGpu::new(device, globals_bgl, &lighting.bgl);
         let globals_slots = 4;
         let globals = Self::globals_buffer(device, globals_slots);
@@ -1023,6 +1038,8 @@ impl Renderer {
             instances,
             resting: Resting::default(),
             targets: Vec::new(),
+            backdrop_gpu,
+            backdrops: Vec::new(),
             timer: None,
             overlay,
             faces,
@@ -1147,11 +1164,48 @@ impl Renderer {
                 multiview_mask: mask,
                 cache: None,
             });
+            // Made with the others, though a menu may never open: a pipeline made as one opens would drop frames.
+            let backdrop = (samples > 1).then(|| {
+                let patch = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("backdrop patch"),
+                    layout: Some(&self.overlay.backdrop_layout),
+                    vertex: wgpu::VertexState {
+                        module,
+                        entry_point: Some("vs_overlay"),
+                        compilation_options: Default::default(),
+                        buffers: &[],
+                    },
+                    primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
+                    // As the overlays.
+                    depth_stencil: Some(wgpu::DepthStencilState {
+                        format: DEPTH_FORMAT,
+                        depth_write_enabled: Some(false),
+                        depth_compare: Some(wgpu::CompareFunction::Always),
+                        stencil: Default::default(),
+                        bias: Default::default(),
+                    }),
+                    multisample: wgpu::MultisampleState { count: samples, ..Default::default() },
+                    fragment: Some(wgpu::FragmentState {
+                        module,
+                        entry_point: Some("fs_backdrop"),
+                        compilation_options: Default::default(),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format,
+                            blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                    }),
+                    multiview_mask: mask,
+                    cache: None,
+                });
+                (patch, self.backdrop_gpu.pipelines(device, format))
+            });
             let p = Pipelines {
                 key,
                 overlay,
                 // Never culled: the shader knows a face's back by where the eye is.
                 face: make_with(&self.faces.layout, "face", "vs_face", "fs_face", None, true, None),
+                backdrop,
                 main: make("scene", "vs_main", "fs_main", Some(wgpu::Face::Back), true, None),
                 far: make_from(
                     &crate::far::LAYOUTS,
@@ -1419,6 +1473,16 @@ impl Renderer {
         self.targets[i] = t;
     }
 
+    /// The blurred world behind the menu for target `i`, made when it is first wanted.
+    fn backdrop_for(&mut self, i: usize, size: [u32; 2], format: wgpu::TextureFormat, layers: u32) {
+        if self.backdrops.len() <= i {
+            self.backdrops.resize_with(i + 1, || None);
+        }
+        if !self.backdrops[i].as_ref().is_some_and(|b| b.fits(size, format, layers)) {
+            self.backdrops[i] = Some(Backdrop::new(&self.ctx.device, &self.backdrop_gpu, size, format, layers));
+        }
+    }
+
     /// Whether this device can draw both eyes in one pass at `samples` (render.md 5): Vulkan's multiview, and with
     /// MSAA also multisampled array textures. Otherwise one pass per eye (the D3D12 fallback under FXC).
     pub fn multiview_available(&self, samples: u32) -> bool {
@@ -1469,8 +1533,12 @@ impl Renderer {
                 &self.globals_for(&p, [vp; 2], [eye; 2], (i as u64, &lights), !v.format.is_srgb()),
             );
         }
+        let blurs = p.blurs && samples > 1;
         for (i, v) in views.iter().enumerate() {
             self.target_for(i, v.size, v.format, samples, TargetUse { layers: 1, sampled_depth: false });
+            if blurs {
+                self.backdrop_for(i, v.size, v.format, 1);
+            }
         }
         for v in views {
             self.pipelines(v.format, samples, false);
@@ -1491,6 +1559,7 @@ impl Renderer {
                 depth: &t.depth,
                 store_depth: false,
                 extent: v.size,
+                backdrop: self.backdrops.get(i).and_then(Option::as_ref).filter(|_| blurs),
                 multiview: false,
                 encode: !v.format.is_srgb(),
             };
@@ -1552,8 +1621,12 @@ impl Renderer {
             }
         }
         let base = STEREO_TARGETS;
+        let blurs = p.blurs && samples > 1;
         for i in 0..scene_slots as usize {
             self.target_for(base + i, size, format, samples, want);
+            if blurs {
+                self.backdrop_for(base + i, size, format, want.layers);
+            }
         }
         self.pipelines(format, samples, multiview);
         let depth_format = xr_depth.map(|d| d.format());
@@ -1589,6 +1662,7 @@ impl Renderer {
                 depth: if direct_depth { depth_out.expect("direct depth has a target") } else { &t.depth },
                 store_depth: direct_depth || copy_depth,
                 extent,
+                backdrop: self.backdrops.get(base + i).and_then(Option::as_ref).filter(|_| blurs),
                 multiview,
                 encode,
             };
@@ -1741,8 +1815,10 @@ impl Renderer {
         stats.instances = all.len() as u32 + stats.kept;
         stats.kept_written = self.instances.write(&self.ctx, &all, &mut picked, &mut self.resting);
         let overlays = self.prepare_overlays(&scene.overlays, anchor, stats);
+        let blurs = self.overlay.order[..overlays].iter().any(|&k| self.overlay.slots[k].blur);
         Prepared {
             overlays,
+            blurs,
             ranges,
             kept: picked.view,
             far: picked.far.iter().map(|(i, _)| *i).collect(),
@@ -1914,6 +1990,8 @@ impl Renderer {
         draws.len() as u32
     }
 
+    /// Draw the scene: the avatars, the items, the overlays, then the front items. With an overlay that blurs what is
+    /// behind it, in two passes: the world up to the overlays, whose blurred picture the second pass draws under them.
     fn scene_pass(
         &self,
         enc: &mut wgpu::CommandEncoder,
@@ -1926,27 +2004,90 @@ impl Renderer {
         let mut draws = 0;
         // The sky is the fog's colour too: on a target the shader encodes for, encode it the same way.
         let sky = if t.encode { p.sky.map(srgb_encode) } else { p.sky };
+        let sky = wgpu::Color { r: sky[0] as f64, g: sky[1] as f64, b: sky[2] as f64, a: 1.0 };
+        let behind = t.backdrop.zip(pl.backdrop.as_ref());
+        // The frame's first pass writes the timer's start and its last the end: here that may be the two halves.
+        let (start, end) = match (&ts, behind) {
+            (Some(w), Some(_)) => {
+                let half = |begin: Option<u32>, end: Option<u32>| {
+                    (begin.is_some() || end.is_some()).then_some(wgpu::RenderPassTimestampWrites {
+                        query_set: w.query_set,
+                        beginning_of_pass_write_index: begin,
+                        end_of_pass_write_index: end,
+                    })
+                };
+                (half(w.beginning_of_pass_write_index, None), half(None, w.end_of_pass_write_index))
+            }
+            _ => (ts, None),
+        };
+        {
+            let resolve = behind.map_or(t.resolve, |(b, _)| Some(&b.world));
+            let mut rp = self.begin_scene(enc, slot, t, (Some(sky), resolve, behind.is_some()), start);
+            // The avatars first: opaque, so before anything blended.
+            draws += self.skin.draw(&mut rp, pl.key, if behind.is_some() { Foxes::Others } else { Foxes::All });
+            rp.set_vertex_buffer(1, self.instances.list());
+            rp.set_pipeline(&pl.main);
+            draws += self.kept_draw(&mut rp, &p.kept, slot);
+            draws += self.far_draw(&mut rp, p, pl);
+            draws += self.items_draw(&mut rp, p, pl, 0..=0);
+            // The faces are opaque too.
+            draws += self.faces_draw(&mut rp, p, pl, false);
+            draws += self.items_draw(&mut rp, p, pl, 1..=2);
+            if behind.is_none() {
+                draws += self.front_draw(&mut rp, p, pl);
+            }
+        }
+        if let Some((b, (patch, blur))) = behind {
+            b.blur(&self.ctx.queue, enc, blur, t.extent);
+            let mut rp = self.begin_scene(enc, slot, t, (None, t.resolve, false), end);
+            rp.set_pipeline(patch);
+            rp.set_bind_group(3, &b.shown, &[]);
+            for &k in &self.overlay.order[..p.overlays] {
+                let s = &self.overlay.slots[k];
+                let Some(SlotImage { bind, .. }) = s.current.as_ref().filter(|_| s.blur) else { continue };
+                rp.set_bind_group(2, bind, &[]);
+                rp.draw(0..s.vertices, 0..1);
+                draws += 1;
+            }
+            // Its hands stay sharp, as what they hold does.
+            draws += self.skin.draw(&mut rp, pl.key, Foxes::Own);
+            draws += self.front_draw(&mut rp, p, pl);
+        }
+        draws
+    }
+
+    /// What lies over the world: the overlays, then the front items and their faces.
+    fn front_draw(&self, rp: &mut wgpu::RenderPass<'_>, p: &Prepared, pl: &Pipelines) -> u32 {
+        self.overlay_draw(rp, p, pl) + self.items_draw(rp, p, pl, 3..=3) + self.faces_draw(rp, p, pl, true)
+    }
+
+    /// Begin a scene pass into `t`, its groups 0 and 1 bound. `clear`: the sky to start from, or `None` to go on from
+    /// what is there; `resolve`: where the samples go at its end; `go_on`: another pass goes on from this one.
+    fn begin_scene<'e>(
+        &self,
+        enc: &'e mut wgpu::CommandEncoder,
+        slot: u64,
+        t: &PassTarget<'_>,
+        (clear, resolve, go_on): (Option<wgpu::Color>, Option<&wgpu::TextureView>, bool),
+        ts: Option<wgpu::RenderPassTimestampWrites<'_>>,
+    ) -> wgpu::RenderPass<'e> {
+        let store = |keep: bool| if keep { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard };
         let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("scene"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: t.color,
                 depth_slice: None,
-                resolve_target: t.resolve,
+                resolve_target: resolve,
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color {
-                        r: sky[0] as f64,
-                        g: sky[1] as f64,
-                        b: sky[2] as f64,
-                        a: 1.0,
-                    }),
-                    store: if t.resolve.is_some() { wgpu::StoreOp::Discard } else { wgpu::StoreOp::Store },
+                    load: clear.map_or(wgpu::LoadOp::Load, wgpu::LoadOp::Clear),
+                    store: store(go_on || resolve.is_none()),
                 },
             })],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: t.depth,
                 depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(0.0),
-                    store: if t.store_depth { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard },
+                    load: clear.map_or(wgpu::LoadOp::Load, |_| wgpu::LoadOp::Clear(0.0)),
+                    store: store(go_on || t.store_depth),
                 }),
                 stencil_ops: None,
             }),
@@ -1958,38 +2099,29 @@ impl Renderer {
         rp.set_scissor_rect(0, 0, t.extent[0], t.extent[1]);
         rp.set_bind_group(0, self.instances.loose(), &[(slot * SLOT) as u32]);
         rp.set_bind_group(1, &self.lighting.bind, &[]);
-        // The avatars first: opaque, so before anything blended.
-        draws += self.skin.draw(&mut rp, pl.key);
+        rp
+    }
+
+    /// The scene's items of these passes ([`Prepared::ranges`]).
+    fn items_draw(
+        &self,
+        rp: &mut wgpu::RenderPass<'_>,
+        p: &Prepared,
+        pl: &Pipelines,
+        passes: std::ops::RangeInclusive<u8>,
+    ) -> u32 {
+        let mut draws = 0;
         rp.set_vertex_buffer(1, self.instances.list());
-        rp.set_pipeline(&pl.main);
-        draws += self.kept_draw(&mut rp, &p.kept, slot);
-        draws += self.far_draw(&mut rp, p, pl);
-        let (mut overlay_drawn, mut faces_drawn) = (false, false);
-        for (pass, k, r) in &p.ranges {
-            // Opaque, so before anything blended.
-            if *pass > 0 && !faces_drawn {
-                draws += self.faces_draw(&mut rp, p, pl, false);
-                faces_drawn = true;
-            }
-            if *pass == 3 && !overlay_drawn {
-                draws += self.overlay_draw(&mut rp, p, pl);
-                overlay_drawn = true;
-            }
+        for (pass, k, r) in p.ranges.iter().filter(|(pass, ..)| passes.contains(pass)) {
             rp.set_pipeline(match pass {
                 0 | 3 => &pl.main,
                 1 => &pl.ghost,
                 _ => &pl.outline,
             });
-            self.meshes[k].full.draw(&mut rp, r.clone());
+            self.meshes[k].full.draw(rp, r.clone());
             draws += 1;
         }
-        if !faces_drawn {
-            draws += self.faces_draw(&mut rp, p, pl, false);
-        }
-        if !overlay_drawn {
-            draws += self.overlay_draw(&mut rp, p, pl);
-        }
-        draws + self.faces_draw(&mut rp, p, pl, true)
+        draws
     }
 
     /// The faces on the front items, or on the rest.
@@ -2102,13 +2234,15 @@ impl Renderer {
                 _ => ([w, h, 1.], 0., 1),
             };
             self.overlay.slots[k].vertices = strips * 6;
+            let blur = if ov.blur > 0.0 { ov.blur.min(1.0) } else { 0.0 };
+            self.overlay.slots[k].blur = blur > 0.0;
             let model = anchored_model(anchor, &ov.pose, scale);
             self.ctx.queue.write_buffer(
                 &self.overlay.slots[k].uniform,
                 0,
                 bytemuck::bytes_of(&OverlayUniform {
                     model: model.to_cols_array_2d(),
-                    arc: [angle, strips as f32, 0., 0.],
+                    arc: [angle, strips as f32, w / h, blur],
                 }),
             );
             self.overlay.order.push(k);
@@ -2247,6 +2381,8 @@ struct PassTarget<'a> {
     depth: &'a wgpu::TextureView,
     store_depth: bool,
     extent: [u32; 2],
+    /// The blurred world, when an overlay of this frame has it behind it.
+    backdrop: Option<&'a Backdrop>,
     multiview: bool,
     /// The target's format isn't sRGB, so the shader encodes; the clear colour is encoded the same way.
     encode: bool,
@@ -2271,6 +2407,8 @@ struct Prepared {
     faces: Vec<DrawFace>,
     /// The overlays' uniforms and textures uploaded, in their slots 0.. in order: draw that many.
     overlays: usize,
+    /// One of them blurs the world behind it.
+    blurs: bool,
     anchor: Pos,
     light_vp: Mat4,
     key_dir: Vec3,
@@ -2293,7 +2431,7 @@ pub struct StereoTarget<'a> {
 }
 
 /// One array layer of a texture, as a 2D view.
-fn layer_view(t: &wgpu::Texture, layer: u32) -> wgpu::TextureView {
+pub(crate) fn layer_view(t: &wgpu::Texture, layer: u32) -> wgpu::TextureView {
     t.create_view(&wgpu::TextureViewDescriptor {
         dimension: Some(wgpu::TextureViewDimension::D2),
         base_array_layer: layer,
@@ -2302,25 +2440,30 @@ fn layer_view(t: &wgpu::Texture, layer: u32) -> wgpu::TextureView {
     })
 }
 
-/// A two-layer texture as one array view (multiview).
-fn array_view(t: &wgpu::Texture) -> wgpu::TextureView {
+/// All of a texture's layers as one array view.
+pub(crate) fn array_view(t: &wgpu::Texture) -> wgpu::TextureView {
     t.create_view(&wgpu::TextureViewDescriptor {
         dimension: Some(wgpu::TextureViewDimension::D2Array),
         base_array_layer: 0,
-        array_layer_count: Some(2),
+        array_layer_count: Some(t.depth_or_array_layers()),
         ..Default::default()
     })
 }
 
 /// An object's model matrix relative to the frame's anchor, along world axes: the f64 difference, then f32.
 impl OverlayGpu {
-    fn new(device: &wgpu::Device, globals: &wgpu::BindGroupLayout, shadow: &wgpu::BindGroupLayout) -> OverlayGpu {
+    fn new(
+        device: &wgpu::Device,
+        globals: &wgpu::BindGroupLayout,
+        shadow: &wgpu::BindGroupLayout,
+        shown: &wgpu::BindGroupLayout,
+    ) -> OverlayGpu {
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("overlay"),
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
@@ -2352,13 +2495,18 @@ impl OverlayGpu {
             bind_group_layouts: &[Some(globals), Some(shadow), Some(&bgl)],
             immediate_size: 0,
         });
+        let backdrop_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("backdrop patch"),
+            bind_group_layouts: &[Some(globals), Some(shadow), Some(&bgl), Some(shown)],
+            immediate_size: 0,
+        });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("overlay"),
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        OverlayGpu { bgl, layout, sampler, slots: Vec::new(), order: Vec::new() }
+        OverlayGpu { bgl, layout, backdrop_layout, sampler, slots: Vec::new(), order: Vec::new() }
     }
 
     fn slot(device: &wgpu::Device) -> OverlaySlot {
@@ -2368,7 +2516,7 @@ impl OverlayGpu {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        OverlaySlot { uniform, current: None, vertices: 6 }
+        OverlaySlot { uniform, current: None, vertices: 6, blur: false }
     }
 
     fn upload(

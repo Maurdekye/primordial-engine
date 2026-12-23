@@ -11,6 +11,8 @@ description = "Primordial Engine physics: the engine's only door to the box3d fo
 blake3 = { version = "1.8", default-features = false, features = ["std", "pure"] }
 box3d-rust.workspace = true
 pe-core = { path = "../pe-core" }
+# The hash tree's nodes, which peers compare.
+pe-seams = { path = "../pe-seams" }
 pe-sim = { path = "../pe-sim" }
 
 [features]

@@ -281,6 +281,7 @@ impl Gnomon {
         let mut push = |image: Arc<OverlayImage>, p: DVec3, q: DQuat, size: [f64; 2]| {
             out.push(Overlay {
                 radius: None,
+                blur: 0.0,
                 image,
                 pose: place(self.anchor, self.scale, p, q),
                 size: size.map(|x| (x * self.scale) as f32),
@@ -372,6 +373,7 @@ pub fn outline_overlays(anchor: &WorldPose, scale: f64, a: &Arrangement) -> [Ove
     });
     let at = |p, q, size: [f64; 2]| Overlay {
         radius: None,
+        blur: 0.0,
         image: blank.clone(),
         pose: place(*anchor, scale, p, q),
         size: size.map(|x| (x * scale) as f32),

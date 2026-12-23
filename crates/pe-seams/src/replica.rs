@@ -555,6 +555,13 @@ pub enum TreePath {
     /// The node of a domain's objects trie that covers this prefix: the shallowest node whose own prefix starts with
     /// it, passing through path-compressed segments, or `Node::Empty` if no object id there starts with it.
     Objects { domain: DomainId, prefix: Nibbles },
+    /// (S2 v1.40) The root of a domain's physics: its children are its static bodies' trie and its groups'.
+    Physics(DomainId),
+    /// A node of the trie over a domain's static bodies, by object id, as [`TreePath::Objects`] names one.
+    Statics { domain: DomainId, prefix: Nibbles },
+    /// A node of the trie over a domain's groups (an island, or a moving body in none), each by its least member's id.
+    /// That names a group within one state only: the next may have it merged or split.
+    Groups { domain: DomainId, prefix: Nibbles },
 }
 
 /// (S2 v1.34) What a source's predicted path holds at one seq of a chain ([`EntrySource::path_id`]).
@@ -604,6 +611,10 @@ pub enum Node {
     Leaf { id: ObjectId, object_hash: Hash },
     /// A subtree with no objects.
     Empty,
+    /// (S2 v1.40) A domain's physics, whose hash is its `physics_global`: `world` for its settings and the state that
+    /// steps, whose size doesn't follow the bodies'; the root of its static bodies' trie; and that of its groups'. A leaf
+    /// there is `Leaf`, with the body's or the group's digest (pe-physics's) as `object_hash`.
+    Physics { world: Hash, statics: Hash, groups: Hash },
 }
 
 impl Node {
@@ -616,7 +627,8 @@ impl Node {
     ///   bytes, the low half zero when the depth is odd) ‖ the child mask u16 ‖ the present children's hashes, in
     ///   nibble order`;
     /// - `Leaf`: `BLAKE3-derive("pe.leaf") ‖ id as u128 ‖ object leaf hash`;
-    /// - `Empty`: `BLAKE3-derive("pe.empty")` of no bytes.
+    /// - `Empty`: `BLAKE3-derive("pe.empty")` of no bytes;
+    /// - `Physics`: `BLAKE3-derive("pe.physics") ‖ world ‖ statics root ‖ groups root`.
     ///
     /// Integers are little-endian. `None` when the node is malformed, so a peer's bad node is a fault, never a panic:
     /// domains not in strictly increasing id order; an inner node at depth 32, with no children, or with a child
@@ -669,6 +681,11 @@ impl Node {
                 h.finish()
             }
             Node::Empty => Hash::of("pe.empty", &[]),
+            Node::Physics { world, statics, groups } => {
+                let mut h = Hasher::new("pe.physics");
+                h.write_hash(world).write_hash(statics).write_hash(groups);
+                h.finish()
+            }
         };
         Some(h)
     }
@@ -697,7 +714,8 @@ pub struct Mismatch {
 pub trait Tree {
     fn root(&self) -> Hash;
     fn frame(&self) -> Frame;
-    /// The node at, or for an objects prefix covering, the path; `None` only for a domain this root does not have.
+    /// The node at, or for an objects prefix covering, the path; `None` only for a domain this root does not have, and for
+    /// the paths in a domain's physics where the tree was made without it (pe-world's; pe-physics has them).
     fn node(&self, path: &TreePath) -> Option<Node>;
     /// The records of these leaves (objects and tables), with their proofs. A leaf absent here is absent from the
     /// result; a verified node proves its absence. A `LeafKey::Physics` key gives no record: the physics travels as
@@ -718,6 +736,31 @@ pub trait Tree {
     }
 }
 
+/// A shared tree answers as the tree itself: what a replica keeps beside a state it serves.
+impl<T: Tree + ?Sized> Tree for std::sync::Arc<T> {
+    fn root(&self) -> Hash {
+        (**self).root()
+    }
+    fn frame(&self) -> Frame {
+        (**self).frame()
+    }
+    fn node(&self, path: &TreePath) -> Option<Node> {
+        (**self).node(path)
+    }
+    fn export(&self, keys: &[LeafKey]) -> Vec<Record> {
+        (**self).export(keys)
+    }
+    fn object_hashes(&self, ids: &[ObjectId]) -> Vec<(ObjectId, Option<Hash>)> {
+        (**self).object_hashes(ids)
+    }
+    fn verify(&self) -> Result<(), Mismatch> {
+        (**self).verify()
+    }
+    fn export_blobs(&self, keys: &[LeafKey]) -> Vec<Bytes> {
+        (**self).export_blobs(keys)
+    }
+}
+
 /// One domain's physics at a root: its canonical transfer, checked against the root's `physics_global` before use
 /// (replica.md 6.2). Rung 2 and a joiner restore bound bodies only this way.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -727,6 +770,21 @@ pub struct PhysicsImage {
     /// The root's `physics_global`: the id-free `physics_hash` of the world the transfer rebuilds (L1).
     pub global: Hash,
     pub bytes: Bytes,
+}
+
+/// A kept state, to be put together on another thread ([`Replica::state_makings`]).
+pub struct StateMakings {
+    pub frame: Frame,
+    /// The heads of the set its state applied.
+    pub heads: Vec<ChainHead>,
+    /// Puts it together, going over the whole world. `None` when it can't be had after all.
+    pub make: Box<dyn FnOnce() -> Option<MadeState> + Send>,
+}
+
+/// What [`StateMakings::make`] gives: the state's tree, with its root, and its physics.
+pub struct MadeState {
+    pub tree: std::sync::Arc<dyn Tree + Send + Sync>,
+    pub physics: PhysicsImage,
 }
 
 /// What rung 2 or a joiner imports at a cut.
@@ -975,6 +1033,14 @@ pub trait Replica: Send {
     fn hold_at(&mut self, at_or_below: Frame, at_least: Option<Frame>, source: &dyn EntrySource) -> HoldAt {
         let _ = (at_or_below, at_least, source);
         HoldAt::Nothing
+    }
+
+    /// (Fault bundles, divergence.md 6) The newest state [`Replica::hold_at`] would find at or below `at_or_below`, as
+    /// makings another thread puts together: copying them is cheap, however large the world. Nothing is held, and a hold
+    /// in progress goes on. The default keeps none.
+    fn state_makings(&mut self, at_or_below: Frame, source: &dyn EntrySource) -> Option<StateMakings> {
+        let _ = (at_or_below, source);
+        None
     }
 
     /// (M2 F6 E) The answer of a pending [`Replica::hold_at`]: `None` while it runs (or with none pending); else what
@@ -1483,6 +1549,13 @@ pub struct ResimRouting {
     /// that differed. Any is a fault of the engine: something changed a body at rest without saying so.
     pub resting_checked: u64,
     pub resting_wrong: u64,
+    /// The same of what roots keep from one to the next (the hash trees of the physics, the objects and the tables, and the
+    /// rows of the bodies): entries compared with what they stand for, and the wrong ones.
+    pub leaves_checked: u64,
+    pub leaves_wrong: u64,
+    /// Swaps whose handed-over physics world was compared with one built anew, in debug builds and long runs. One that
+    /// differs is refused.
+    pub handed_checked: u64,
     /// The same for what the world keeps beside its rows to find them by: what was compared, and what no longer agreed.
     /// Any is a fault of the engine, and this machine may have been out of step.
     pub kept_checked: u64,

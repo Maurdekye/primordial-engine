@@ -1,0 +1,13 @@
+diff --git a/crates/pe-physics/src/saved_rows.rs b/crates/pe-physics/src/saved_rows.rs
+index e12dce6c354c3f056df3e52e20ccb411daf668f6..c4f018f7542f55d205a36b54cef1d4819610b60d 100644
+--- a/crates/pe-physics/src/saved_rows.rs
++++ b/crates/pe-physics/src/saved_rows.rs
+@@ -82,7 +82,7 @@ impl GroupedImage {
+         let before = before.unwrap_or(&none);
+         // What `before` had first, so that what this state has takes its place, whichever groups the bodies were in.
+         self.groups.diff(&before.groups, |_, _, was| {
+-            out.extend(was.into_iter().flat_map(|g| g.members.iter().map(|&id| (id, None))));
++            out.extend(was.into_iter().flat_map(|g| g.members.iter().take(0).map(|&id| (id, None))));
+         });
+         self.statics().diff(before.statics(), |id, _, _| {
+             out.insert(id, None);

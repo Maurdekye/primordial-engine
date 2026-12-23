@@ -24,7 +24,8 @@ impl World {
     /// ([`crate::near`]). How many it compared, and how many differences it found: any is a fault, and is put right for this
     /// state and those that come of it.
     ///
-    /// It costs the same however large the world is; the end of a round over the tombstones costs their ways.
+    /// Being called once in each new frame, it also makes the grab search's grid bit by bit after a start
+    /// ([`crate::near`]). It costs the same however large the world is.
     pub fn check_kept(&mut self, round: &mut KeptRound, most: usize) -> (u64, u64) {
         let next: Vec<ObjectId> = self.store.ids_after(ComponentId::NODE, round.after).take(most).collect();
         round.after = next.last().copied().filter(|_| next.len() == most).unwrap_or(ObjectId::NONE);
@@ -40,6 +41,7 @@ impl World {
         if off > 0 {
             self.tombstones = Arc::new(self.tombstones.made_anew());
         }
+        self.near.build(self);
         let (spheres, far) = self.near.counted();
         (compared + stones + spheres, wrong + off + far)
     }

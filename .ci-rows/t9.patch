@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica.rs b/crates/pe-replica/src/replica.rs
+index 9c8af0ef5fd79da6d2229f52567ed80c0c7cd299..bc3616e2c4fc98f9a782dc6bd890e38d69ce7fa6 100644
+--- a/crates/pe-replica/src/replica.rs
++++ b/crates/pe-replica/src/replica.rs
+@@ -9421,7 +9421,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         let wrong = ids.iter().filter(|id| !right(id)).count() as u64;
+         self.faults += wrong;
+         // Nobody reads a copy's own counts once its job has ended: the live replica collects them where it does what stands by.
+-        match &self.stands_by {
++        match None::<&spare::Spare> {
+             Some(spare) => spare.note_rows(compared, wrong),
+             None => {
+                 self.reruns.leaves_checked += compared;

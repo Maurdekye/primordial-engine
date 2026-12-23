@@ -402,6 +402,10 @@ pub const HOME_IS_NEWER: &str = "A newer version of Primordial Engine saved My D
 pub const HOME_IS_ANOTHERS: &str = "Another version of Primordial Engine saved My Domain in a way this version can't read, \
      so it started you in Built-ins instead. Nothing in My Domain was changed. The version that saved it still opens it.";
 
+/// My Domain's page says this once after part of its file was damaged.
+pub const MENDED: &str = "Part of My Domain's file was damaged. Everything that could still be read is here, but some \
+     things may be missing or older. The damaged file is kept in the home's folder.";
+
 /// What the menu says when My Domain couldn't be read or written (`e`), so the empty courtyard opened in its place
 /// (@coordinator-opus, 2026-12-22): what is wrong, that nothing was changed, and what to try. The log has `e` itself.
 fn home_unopened(e: &std::io::Error) -> &'static str {
@@ -436,6 +440,7 @@ struct Home {
     /// Its write lock, held since before it was read, or why this session can't save it.
     lock: Result<crate::home::Lock, String>,
     older_played: bool,
+    mended: bool,
     /// The older version's home it found ([`crate::home::Loaded::before`]).
     before: Option<String>,
 }
@@ -600,9 +605,9 @@ pub fn start_with(
         };
         let loaded = if lock.is_ok() { store.load() } else { store.read() };
         match loaded {
-            Ok(crate::home::Loaded { content, settings, note, older_played, before }) => {
+            Ok(crate::home::Loaded { content, settings, note, older_played, mended, before }) => {
                 crate::out!("home: {note} ({})", store.dir().display());
-                home = Some(Home { store, content: Arc::new(content), settings, lock, older_played, before });
+                home = Some(Home { store, content: Arc::new(content), settings, lock, older_played, mended, before });
             }
             Err(e) if crate::home::refusal(&e).is_some() => {
                 crate::err!("My Domain didn't open ({}): {e}; starting in Built-ins", store.dir().display());
@@ -919,12 +924,15 @@ pub fn start_with(
         serve.attach(ports.shared.clone(), ctx, running.label.clone());
         running.serve = Some(serve);
     }
-    if let (Some(Home { store, content, lock, older_played, before, .. }), Some(line)) = (home, home_line) {
+    if let (Some(Home { store, content, lock, older_played, mended, before, .. }), Some(line)) = (home, home_line) {
         let browsable = (home_browsable.unwrap_or(false), browsable_carried.clone());
         let private = home_private.clone().unwrap_or((true, Vec::new()));
         let own_reach = home_reach.clone().unwrap_or_else(|| Arc::new(Mutex::new(pe_world::components::Reach::Lan)));
         let mut told = !older_played;
-        if let (true, Some(md)) = (older_played, &running.my_domain) {
+        // This one first: the other is said again at the next opening.
+        if let (true, Some(md)) = (mended, &running.my_domain) {
+            md.warn(Some(MENDED.into()));
+        } else if let (true, Some(md)) = (older_played, &running.my_domain) {
             md.warn(Some(OLDER_PLAYED.into()));
             told = true;
         }
@@ -934,7 +942,7 @@ pub fn start_with(
         }
         let shared = ports.shared.clone();
         let saver = lock.and_then(|lock| {
-            crate::home::Saver::start(store, lock, shared, line, WORLD_SEED, &content, browsable, private, own_reach)
+            crate::home::Saver::start(store, lock, shared, line, WORLD_SEED, content, browsable, private, own_reach)
                 .map_err(|e| e.to_string())
         });
         match saver {
@@ -3238,8 +3246,7 @@ mod tests {
         assert!(first.home.is_some(), "a home session saves");
         let report = first.stop(&AtomicBool::new(false));
         assert!(report.left_behind.is_empty(), "{:?}", report.left_behind);
-        let saved = pe_world::content::Content::decode(&std::fs::read(store.dir().join(crate::home::CONTENT)).unwrap())
-            .expect("the save decodes");
+        let saved = crate::home::content_of(&std::fs::read(store.dir().join(crate::home::CONTENT)).unwrap());
         // A new home starts in the courtyard, with its arrival marker and its dawn ambience, and none of the built-ins
         // in it (the user's rulings, 11-28 and v0.2.0).
         let mut tops: Vec<String> = saved.tops().filter_map(|t| saved.top_view(t)).map(|v| v.name).collect();
@@ -3586,7 +3593,7 @@ mod tests {
         // Each is still there, the same in all else.
         let content = std::path::Path::new(crate::home::CONTENT);
         let objects = |files: &std::collections::BTreeMap<PathBuf, Vec<u8>>| {
-            let mut c = pe_world::content::Content::decode(&files[content]).expect("a home that reads");
+            let mut c = crate::home::content_of(&files[content]);
             for it in &mut c.items {
                 it.rows
                     .retain(|r| ![pe_sim::ComponentId::TRANSFORM, pe_world::components::ids::SIM_SIZE].contains(&r.0));
@@ -5268,7 +5275,7 @@ mod tests {
             until(crate::home::SAVE_EVERY + LIVENESS, || saved().is_some_and(|now| now != before)),
             "the home saved the move while B is away"
         );
-        pe_world::content::Content::decode(&saved().expect("saved")).expect("the save decodes");
+        crate::home::content_of(&saved().expect("saved"));
         assert_eq!(ask.view().role, Some(in_a), "B is still in A's domain");
         m.quit();
         let _ = a.stop(&AtomicBool::new(false));
@@ -5354,7 +5361,7 @@ mod tests {
             assert!(applied, "{how}: the move went into the home: {last:?}");
             // In the file at its new place: any other autosave changes the file too.
             let kept_it = until(crate::home::SAVE_EVERY + LIVENESS, || {
-                let Some(c) = saved().and_then(|b| pe_world::content::Content::decode(&b).ok()) else { return false };
+                let Some(c) = saved().map(|b| crate::home::content_of(&b)) else { return false };
                 c.tops().filter_map(|t| c.top_view(t)).any(|v| {
                     let off = (v.pos[0] - to[0]).abs().max((v.pos[2] - to[1]).abs());
                     v.name == pe_world::preset::ARRIVAL && off < 1e-3

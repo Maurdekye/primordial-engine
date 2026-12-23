@@ -885,6 +885,23 @@ the buttons do and where the panels sit (app.md 4.1).
   inside a wall. The menus come first and the notices' strip (section 8.1) last, so an open menu never hides a
   notice (@ballpit-viz's L1 on S3). A ray is a thin quad from the hand to its hit,
   turned toward the eye as far as its direction allows; the cursor is a small disc facing the eye.
+- **The world behind the pages is out of focus** [the user, 2026-12-22: "blur behind the menu, to make it more legible
+  in a compound way"], with no panel and no tint (backdrop.rs). `Overlay::blur` says how much, 0 to 1; only the two
+  pages have it. Each gets a patch as large as itself, with round corners, that fades in from its edges, so no
+  rectangle shows.
+  - The scene pass is then drawn in two halves. The first is the world, resolved into a picture of our own. That is
+    made an eighth of the size and blurred by a Gaussian of 16 pixels. The second half draws the patches, then the
+    own fox (8.5), every overlay and the front items. So nothing of the menu, the own hands or what they hold is ever
+    blurred. Other players are part of the world.
+  - A frame with no blurred overlay is drawn in one pass, as before, so a closed menu costs nothing. The pipelines are
+    made with the others; the pictures (about 40 MB for two eyes of 2016 x 2240) are made at the first opening and
+    kept.
+  - It costs 0.15 ms for both eyes of 2016 x 2240 and 0.18 ms at 2688 x 2880, on an RTX 3080 Ti
+    (`examples/backdrop_timing.rs`).
+  - The blur is a fixed number of pixels: in a lower render scale it is wider to the eye, and on a sharper headset
+    narrower.
+  - Without MSAA there is no blur: the scene pass draws straight into the swapchain's image, which can't be read back.
+    That is only the desktop's last quality steps (section 10). The lettering has its own outline.
 - **Curved surfaces.** An overlay with a positive radius wraps its width as arc length around a vertical cylinder.
   Its centre tangent is the pose's XY plane and the axis runs through local (0, 0, radius). The vertex shader
   draws 64 strips per radian (rounded up, at most 256) in one draw with continuous texture coordinates.

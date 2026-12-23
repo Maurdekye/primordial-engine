@@ -24,9 +24,9 @@ use box3d_rust::body::{
     body_get_transform, body_is_awake,
 };
 use box3d_rust::core::NULL_INDEX;
-use box3d_rust::events::ContactData;
 use box3d_rust::id::BodyId;
-use box3d_rust::math_functions::Vec3;
+use box3d_rust::manifold::Manifold;
+use box3d_rust::math_functions::{Vec3, WorldTransform};
 use box3d_rust::types::BodyType;
 use box3d_rust::world::World;
 use pe_core::ids::ObjectId;
@@ -106,7 +106,78 @@ fn covers(world: &World, own: usize, own_id: ObjectId, other: usize, other_id: O
     if is_static(own) {
         return false;
     }
-    is_static(other) || other_id > own_id
+    covered_by(own_id, other_id, is_static(other))
+}
+
+/// [`covers`] for a body that isn't static.
+pub(crate) fn covered_by(own: ObjectId, other: ObjectId, other_static: bool) -> bool {
+    other_static || other > own
+}
+
+/// What a body's digest covers besides its contacts.
+pub(crate) struct Parts {
+    pub transform: WorldTransform,
+    pub linear: Vec3,
+    pub angular: Vec3,
+    pub awake: bool,
+    pub sleep_time: f32,
+}
+
+/// A touching contact a body's digest covers.
+pub(crate) struct Covered<M> {
+    pub other: ObjectId,
+    /// The shapes' places on their bodies ([`shape_position`]).
+    pub own_shape: u32,
+    pub other_shape: u32,
+    /// Whether this body's shape is Box3D's shape A.
+    pub is_a: bool,
+    pub manifolds: M,
+}
+
+/// The digest of body `id` ([`PhysicsWorld::body_digests`] says what it covers): of one in a world and of one in a saved
+/// state alike.
+pub(crate) fn digest_of<M: AsRef<[Manifold]>>(id: ObjectId, b: &Parts, mut contacts: Vec<Covered<M>>) -> BodyDigest {
+    HASHED.set(HASHED.get() + 1);
+    let mut w = Writer(pe_core::commit::Hasher::new(BODY_DIGEST_CONTEXT));
+    w.id(id);
+    w.f64(b.transform.p.x);
+    w.f64(b.transform.p.y);
+    w.f64(b.transform.p.z);
+    w.vec3(b.transform.q.v);
+    w.f32(b.transform.q.s);
+    w.vec3(b.linear);
+    w.vec3(b.angular);
+    w.u8(b.awake as u8);
+    w.f32(b.sleep_time);
+    contacts.sort_by_key(|c| (c.other, c.own_shape, c.other_shape));
+    w.u32(contacts.len() as u32);
+    for c in &contacts {
+        w.id(c.other);
+        w.u32(c.own_shape);
+        w.u32(c.other_shape);
+        w.u8(c.is_a as u8);
+        w.u32(c.manifolds.as_ref().len() as u32);
+        for m in c.manifolds.as_ref() {
+            w.vec3(m.normal);
+            w.f32(m.twist_impulse);
+            w.vec3(m.friction_impulse);
+            w.vec3(m.rolling_impulse);
+            w.i32(m.point_count);
+            for p in m.points.iter().take(m.point_count.clamp(0, m.points.len() as i32) as usize) {
+                w.vec3(p.anchor_a);
+                w.vec3(p.anchor_b);
+                w.f32(p.separation);
+                w.f32(p.base_separation);
+                w.f32(p.normal_impulse);
+                w.f32(p.total_normal_impulse);
+                w.f32(p.normal_velocity);
+                w.u32(p.feature_id);
+                w.i32(p.triangle_index);
+                w.u8(p.persisted as u8);
+            }
+        }
+    }
+    BodyDigest(w.0.finish().0)
 }
 
 thread_local! {
@@ -156,21 +227,8 @@ impl PhysicsWorld {
         let mut out = Vec::with_capacity(of.size_hint().0);
         for (id, body) in of {
             let index = (body.index1 - 1) as usize;
-            let mut w = Writer(pe_core::commit::Hasher::new(BODY_DIGEST_CONTEXT));
-            w.id(id);
-            let xf = body_get_transform(world, body);
-            w.f64(xf.p.x as f64);
-            w.f64(xf.p.y as f64);
-            w.f64(xf.p.z as f64);
-            w.vec3(xf.q.v);
-            w.f32(xf.q.s);
-            w.vec3(body_get_linear_velocity(world, body));
-            w.vec3(body_get_angular_velocity(world, body));
-            w.u8(body_is_awake(world, body) as u8);
-            w.f32(world.bodies[index].sleep_time);
-
             let capacity = body_get_contact_capacity(world, body).max(0) as usize;
-            let mut contacts: Vec<(ObjectId, u32, u32, bool, ContactData)> = Vec::new();
+            let mut contacts: Vec<Covered<Vec<Manifold>>> = Vec::new();
             for cd in body_get_contact_data(world, body, capacity) {
                 let shape_a = (cd.shape_id_a.index1 - 1) as usize;
                 let shape_b = (cd.shape_id_b.index1 - 1) as usize;
@@ -183,39 +241,18 @@ impl PhysicsWorld {
                 if !covers(world, index, id, world.shapes[other].body_id as usize, other_id) {
                     continue;
                 }
-                contacts.push((other_id, shape_position(world, own), shape_position(world, other), is_a, cd));
+                let (own_shape, other_shape) = (shape_position(world, own), shape_position(world, other));
+                contacts.push(Covered { other: other_id, own_shape, other_shape, is_a, manifolds: cd.manifolds });
             }
-            contacts.sort_by_key(|c| (c.0, c.1, c.2));
-            w.u32(contacts.len() as u32);
-            for (other_id, own_pos, other_pos, is_a, cd) in &contacts {
-                w.id(*other_id);
-                w.u32(*own_pos);
-                w.u32(*other_pos);
-                w.u8(*is_a as u8);
-                w.u32(cd.manifolds.len() as u32);
-                for m in &cd.manifolds {
-                    w.vec3(m.normal);
-                    w.f32(m.twist_impulse);
-                    w.vec3(m.friction_impulse);
-                    w.vec3(m.rolling_impulse);
-                    w.i32(m.point_count);
-                    for p in m.points.iter().take(m.point_count.clamp(0, m.points.len() as i32) as usize) {
-                        w.vec3(p.anchor_a);
-                        w.vec3(p.anchor_b);
-                        w.f32(p.separation);
-                        w.f32(p.base_separation);
-                        w.f32(p.normal_impulse);
-                        w.f32(p.total_normal_impulse);
-                        w.f32(p.normal_velocity);
-                        w.u32(p.feature_id);
-                        w.i32(p.triangle_index);
-                        w.u8(p.persisted as u8);
-                    }
-                }
-            }
-            out.push((id, BodyDigest(w.0.finish().0)));
+            let parts = Parts {
+                transform: body_get_transform(world, body),
+                linear: body_get_linear_velocity(world, body),
+                angular: body_get_angular_velocity(world, body),
+                awake: body_is_awake(world, body),
+                sleep_time: world.bodies[index].sleep_time,
+            };
+            out.push((id, digest_of(id, &parts, contacts)));
         }
-        HASHED.set(HASHED.get() + out.len() as u64);
         Ok(out)
     }
 

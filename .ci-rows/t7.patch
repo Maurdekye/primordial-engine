@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica.rs b/crates/pe-replica/src/replica.rs
+index 9c8af0ef5fd79da6d2229f52567ed80c0c7cd299..7e50b536da435d8443de58d8d2b18c5c09e0593a 100644
+--- a/crates/pe-replica/src/replica.rs
++++ b/crates/pe-replica/src/replica.rs
+@@ -7188,7 +7188,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         let mut rest = candidates.into_iter().take(HOLD_TRIES);
+         while let Some((f, held, vector)) = rest.next() {
+             if held.is_none()
+-                && let Some((on_start, spawn)) = self.hold_thread
++                && let Some((on_start, spawn)) = self.hold_thread.filter(|_| stepped.contains(&Some(f)))
+             {
+                 let swapped =
+                     (stepped[1] == Some(f)).then(|| self.rerun_passed.get(&f).is_some_and(|(v, _)| *v == vector));

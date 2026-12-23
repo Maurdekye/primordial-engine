@@ -1,0 +1,13 @@
+diff --git a/crates/pe-physics/src/saved_rows.rs b/crates/pe-physics/src/saved_rows.rs
+index e12dce6c354c3f056df3e52e20ccb411daf668f6..9c9115e0801262eeed7d85b4cdff9767289a397f 100644
+--- a/crates/pe-physics/src/saved_rows.rs
++++ b/crates/pe-physics/src/saved_rows.rs
+@@ -32,7 +32,7 @@ fn row_of(id: ObjectId, b: &GroupBody, player: bool, contacts: Vec<Covered<&[Man
+     let state =
+         |v: fn(&box3d_rust::body::BodyState) -> box3d_rust::math_functions::Vec3| b.state.as_ref().map_or(VEC3_ZERO, v);
+     let (linear, angular) = (state(|s| s.linear_velocity), state(|s| s.angular_velocity));
+-    let (awake, sleep_time) = (b.state.is_some(), b.body.sleep_time);
++    let (awake, sleep_time) = (true, b.body.sleep_time);
+     let parts = Parts { transform: b.sim.transform, linear, angular, awake, sleep_time };
+     let digest = digest_of(id, &parts, contacts);
+     let of = |v: box3d_rust::math_functions::Vec3| [v.x, v.y, v.z];
