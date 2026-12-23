@@ -401,10 +401,12 @@ its own (6) [C].
     (`Diverge::heard`). It leaves it anyway `T_join` (25 s) after the last answer or the last byte of one: a source
     that is alive but sends nothing of what was asked. While bytes keep arriving only the outer limit ends
     the pull.
-  - *The donor* closes a peer's serve `T_join_peer` after its last movement: the peer's last request, or the last
-    change in what this machine still owes it (`repair_out`, `repair_owed`). While a reply is owed that is `T_join`
-    instead, because the peer can't ask for the next part before this one is in. The peer's other messages don't count:
-    a member that plays but asks for nothing needs no serve.
+  - *The donor* closes a peer's serve `T_join` after its last movement: the offer, the peer's last request, or the last
+    change in what this machine still owes it (`repair_out`, `repair_owed`). The peer can't ask for the next part before
+    this one is in, and on a slow machine it may be at work for seconds before it asks: it makes its own world's tree
+    first, and puts the groups it got into its own physics. The donor too may take seconds between the ask and the
+    offer. The peer's other messages don't count: a member that plays but asks for nothing needs no serve. The cost: a
+    finished pull's state is held 25 s instead of 5 s.
   - *The outer limits.* A donor ends a serve `T_serve` (5 min) after its first request, whatever moves: that is what
     stops a peer that asks for ever from holding a state. At 1 Mbit/s it is about 37 MB. A puller leaves a source
     `T_serve` + `T_join` after it first asked it, whatever arrives, so that an honest donor's last reply can still land:
@@ -541,6 +543,19 @@ the replay evidence, section 6), then decides, in this order:
    seconds (a history fetch whose holders stay silent asks them again, and can take over half a minute) and a
    `NotHeld` would make its asker drop it for good, and `NotHeld` otherwise. Whatever the driver names,
    `serve_image` refuses a state at or above that frame (`NotHeld`).
+   **A history this machine gave up for good is such a lack too** (`Diverge::history_given_up`, told by pe-app as it gives
+   up the hole): a failed self-check, and the desynced peers' world is taken at once. It knows what is wrong, so there is
+   nothing for its player to choose, and with two players there's never a group to be the odd one out against. It counts
+   until a world went in or the episode ends in step. What merely isn't in yet (`lacked_from`) still takes nothing.
+   Its take is a patient one: a member that doesn't answer within 5 s is asked again, and its late offer still counts, until
+   30 s have passed (`Joiner::take`, pe-app), as for a history fetch. The others may be busy with the same late actions, and
+   this machine has no other way back. Every other take passes such a member over.
+   A `NotYet`, however late, starts that member's `T_join` again, for 3 minutes (`TAKE_PATIENCE`): it is at work on a re-run.
+   Each ask names the newest frame, a second back: a member that has just re-run a stretch can give no state in it for a
+   while, but a newer one, and this machine's own last second may not be there yet. An offer that lacks an action held here is
+   turned down as ever, and asked for again up to 4 times (`SHORT_TRIES`). The take goes before this machine's other
+   fetches: a history fetch without an image yet ends, and is taken up again if the take fails; any other take is waited for,
+   with no failed take counted, and nothing new is asked for meanwhile.
 3. **Otherwise, the others' grouping** (from the pair states I hold) [C, after @fable-reviewer]: the
    other present members are grouped by being in step with each other at or above the latest `since` of my desynced
    pairs.
@@ -668,7 +683,9 @@ the offer and the pull; pe-replica holds the donor's state and imports the joine
   chain nonce, signs the frame (pe-agree's `sign_on_demand`) and calls `Diverge::serve_image`, or `refuse_image`
   (`NotHeld`) when nothing is held or a nonce or the signature can't be had. `serve_image` answers only an ask it
   surfaced, once, and refuses `NotHeld` a frame above the one asked, a root whose state isn't held, or a signature over
-  512 bytes. The served root is then servable to the asker as an open serve from the ask (4.5a).
+  512 bytes. The served root is then servable to the asker as an open serve from the offer (4.5a).
+  An ask still open when its asker leaves the members is dropped then: the driver stops working on it, and the asker's
+  next one, after joining again, has to surface anew.
 - **The pull** (`Diverge::accept_offer`): after pe-app's checks the joiner pulls the image as rung 2 pulls a `Damaged`
   cut's whole state (4.5), keyed by the signed-frame key `CutRef { line, height: u64::MAX, frame }` instead of a cut,
   from the donor alone, waiting on it as 4.2 says (a donor that is alive is waited for), and imports it with
@@ -936,7 +953,7 @@ pe-diverge keeps them; pe-app shows them, and MCP exposes them (WS-api). They ar
 | `rechecks`, `rechecks_changed` | Step 1's rechecks, and those whose swap changed my state (4.1) | pe-diverge |
 | `takes`, `takes_failed` | Worlds taken (asked of pe-app's history fetch), and those that failed (4.2) | pe-diverge |
 | `take_retries` | Failed takes decided again after their back-off (4.3) | pe-diverge |
-| `self_checks`, `self_checks_failed` | Self-checks run at step 2-3, and those that failed: the physics self-test, or a late action I couldn't apply (4.3) | pe-diverge |
+| `self_checks`, `self_checks_failed` | Self-checks run at step 2-3, and those that failed: the physics self-test, a late action I couldn't apply, or a history I gave up (4.3) | pe-diverge |
 | `standing` | Episodes left standing (4.3) | pe-diverge |
 | `cured_by_rung[1..2]` | Cures by the recheck (rung 1) and by a world taken (rung 2) | pe-diverge |
 | `rung_failures` | Rung attempts that failed | pe-diverge |
@@ -2368,6 +2385,7 @@ impl Diverge {
     pub fn actions(&mut self) -> Vec<Action>;         // RunSelfTest, TakeWorld { from, at_least }, WriteBundle
     pub fn self_test_done(&mut self, failed: bool, now: HostTime);
     pub fn world_taken(&mut self, ok: bool, now: HostTime);
+    pub fn history_given_up(&mut self, low: Frame);   // no member had it to give: a failed self-check (4.3)
     pub fn take_world(&mut self, peer: MemberKey, now: HostTime) -> bool;   // a player's choice (4.3)
     pub fn evidence_makings(&mut self, b: &FaultBundle, replica: &mut dyn Replica, source: &dyn EntrySource,
                             rate_hz: u32) -> Option<EvidenceMakings>;   // 6; filled in on the writer's thread

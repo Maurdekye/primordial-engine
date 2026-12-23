@@ -247,6 +247,10 @@ impl Replica for Timed<'_> {
         self.inner.recheck(from, source)
     }
 
+    fn history_is_taken(&mut self) {
+        self.inner.history_is_taken()
+    }
+
     fn cancel_history(&mut self) {
         self.inner.cancel_history()
     }

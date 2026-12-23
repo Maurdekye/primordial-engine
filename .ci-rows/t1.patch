@@ -1,0 +1,14 @@
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index 514ab030256b6fb85ebabe87960c42711d8dfef3..bd423db4a0f2c08b74349a0d3cab5ecf18e702fc 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -5907,9 +5907,6 @@ impl Sim {
+                 for o in out {
+                     net.send(o.to, o.lane, o.bytes);
+                 }
+-                // With what just went out among it: agreement counts on from here itself.
+-                let owed = self.agree.present().into_iter().map(|m| (m, net.link(m).answers_owed)).collect();
+-                self.agree.answers_owed(owed);
+             }
+             None => self.stats.unsent += out.len() as u64,
+         }

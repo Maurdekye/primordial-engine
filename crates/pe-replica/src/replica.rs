@@ -939,7 +939,7 @@ impl EntrySource for SetSource<'_> {
 
 /// A re-run (P3): frames fed to the job per advance (about 2 s at 60 Hz; engine-architect's lazy feed), frames it
 /// steps per advance while it runs on this thread, frames the base search folds per advance, and the job's own kept
-/// states (one a second, the newest eight).
+/// states (one a second for the newest eight, fewer the older they are: [`crate::rerun::thin_states`]).
 const RERUN_FEED_FRAMES: u64 = 120;
 /// How far the feed runs ahead of the job's own frame (@fable-reviewer on P2-8's replica side): a long absence's
 /// entries, read from the entry log on disk, never wait in the job's queue in memory, which is what that log exists to
@@ -1179,10 +1179,13 @@ struct HistoryRun<S> {
     cell: Arc<HistoryCell<S>>,
     open: bool,
     /// The top of the gap the fetch fills: the source's kept start when the job began (the member's old base). Below
-    /// it a frame at or above the source's h isn't complete yet: agreement is still relinking it after its re-base.
+    /// it a frame at or above the source's h isn't complete yet: agreement is still relinking it after its re-base. A world
+    /// taken has none ([`Replica::history_is_taken`]).
     gap_top: Frame,
-    /// The present when its feed first waited on a frame not complete yet, while it waits.
+    /// The present when its feed first waited on a frame not complete yet, while it waits, and the source's h it last waited
+    /// at: the wait starts again when that moves.
     waiting: Option<Frame>,
+    waited_h: Option<Frame>,
 }
 
 /// (M2 A4) How long a history fetch's job waits for a gap frame not complete yet, in seconds of present: as long as
@@ -3416,15 +3419,21 @@ impl<W: WorldModel> ReplicaImpl<W> {
         {
             let g = self.rerun_fed;
             // (M2 A4) A history job's gap frame at or above the source's h isn't complete yet: wait for it, no fault,
-            // up to `HISTORY_FEED_WAIT_S`; past that it is fed as it stands, and what links later comes as a change.
+            // up to `HISTORY_FEED_WAIT_S` since h last moved; past that it is fed as it stands, and what links later
+            // comes as a change.
             if let Some(h) = self.history.as_mut()
                 && g < h.gap_top
                 && source.horizon().is_none_or(|hz| g >= hz)
             {
+                if h.waited_h != source.horizon() {
+                    (h.waited_h, h.waiting) = (source.horizon(), None);
+                }
                 let since = *h.waiting.get_or_insert(present);
                 if present.0.saturating_sub(since.0) <= history_wait {
                     break;
                 }
+                // h stood still that long: nobody fills the gap now. Not waited for again at each frame of it.
+                h.gap_top = g;
             }
             debug_assert!(g < self.frame, "the job read {g:?}, which the live line hasn't stepped ({:?})", self.frame);
             // A frame the source keeps neither in memory nor on disk is never stepped as an empty one: the copy would
@@ -4006,9 +4015,13 @@ impl<W: WorldModel> ReplicaImpl<W> {
     }
 
     /// R2: an inline roll-back to `k` brought back every late entry a job was running for (all were deferred changes at
-    /// or above it, no swap standing): the job would only swap in what the live line now steps, so it goes.
+    /// or above it, no swap standing): the job would only swap in what the live line now steps, so it goes. Not a history's
+    /// or a taken world's, which brings more than that (@physics-2, @design-reviewer): dropped here, it counted neither as in
+    /// nor as failed, so its driver waited for it for good.
     fn drop_deferred_job(&mut self, k: Frame) {
-        let covered = k <= self.rerun_low
+        // DIAGNOSTIC, never lands: the version that drops a world taken, in one build.
+        let covered = (self.history.is_none() || std::env::var_os("PE_DROP_TAKEN").is_some())
+            && k <= self.rerun_low
             && self.rerun_followup.is_none_or(|g| k <= g)
             && self.rerun_pending.is_none_or(|g| k <= g)
             && self.rerun_floor.is_none()
@@ -4553,12 +4566,13 @@ impl<W: WorldModel> ReplicaImpl<W> {
             (swap.states.into_iter().filter(|(f, ..)| *f >= tail))
                 .map(|(f, world, image, vector)| (f, RerunState { world, image, vector, registry: registry.clone() })),
         );
-        // B1: the newest state at or below the queued follow-up's change stays, whatever its age: the follow-up's base.
-        let keep = self.rerun_followup.and_then(|f| self.rerun_states.range(..=f).next_back().map(|(g, _)| *g));
-        while self.rerun_states.len() > 2 * RERUN_STATES {
-            let Some(g) = self.rerun_states.keys().copied().find(|g| Some(*g) != keep) else { break };
-            self.rerun_states.remove(&g);
-        }
+        // Thinned out with age as the copy's own are, the earlier copies' with them. B1: the newest state at or below the
+        // queued follow-up's change stays, whatever its age: the follow-up's base. So does the one at or below the
+        // horizon, which a change as old as any still to come starts from.
+        let below = |f: Option<Frame>| f.and_then(|f| self.rerun_states.range(..=f).next_back().map(|(g, _)| *g));
+        let pins = [below(self.rerun_followup), below(self.horizon)];
+        let every = u64::from(self.rate.hz()).max(1);
+        crate::rerun::thin_states(&mut self.rerun_states, t, every, RERUN_STATES, pins, |s| &s.image);
         // The fold marks a state's frame only as it passes it: wind it back below the handed-over states, so the
         // follow-up's base search can take them (else it starts below the earlier job's late entries, and the spans
         // compound). The marks below stay: the set there is unchanged.
@@ -7226,8 +7240,19 @@ impl<W: WorldModel> ReplicaImpl<W> {
             open: false,
             gap_top,
             waiting: None,
+            waited_h: None,
         });
         Ok(root)
+    }
+
+    /// S2's [`Replica::history_is_taken`]. Agreement goes on from where it was until the world is live, so h can stand below the
+    /// source's kept start all the while: a member that hadn't settled for longer than its memory reaches back waited
+    /// for h, frame by frame, and h for the swap.
+    pub fn history_is_taken(&mut self) {
+        if let Some(h) = &mut self.history {
+            h.gap_top = h.base;
+            h.waiting = None;
+        }
     }
 
     /// (M2 A4; S2's [`Replica::cancel_history`]) The history fetch's job, if one runs, ends without its swap: the live
@@ -12275,6 +12300,10 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         source: &mut dyn EntrySource,
     ) -> Result<Hash, ImportError> {
         ReplicaImpl::rerun_from_signed(self, frame, root, import, source)
+    }
+
+    fn history_is_taken(&mut self) {
+        ReplicaImpl::history_is_taken(self)
     }
 
     fn cancel_history(&mut self) {
