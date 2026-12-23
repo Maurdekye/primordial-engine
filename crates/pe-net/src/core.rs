@@ -74,7 +74,7 @@ const K_WELCOME: u8 = 0x81;
 const K_UP: u8 = 0x82;
 const K_RENDEZVOUS: u8 = 0x83;
 /// The datagram payload before quinn reports one (QUIC's minimum path MTU, transport.md 3.6).
-const MIN_DGRAM: usize = 1162;
+pub(crate) const MIN_DGRAM: usize = 1162;
 
 /// `T_idle` for M1 (transport.md 6.5, 10): 30 s, the longest outage a session survives.
 pub const T_IDLE_M1: Duration = Duration::from_secs(30);

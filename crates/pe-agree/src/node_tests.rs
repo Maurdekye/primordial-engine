@@ -2412,7 +2412,9 @@ fn a_player_with_enough_answers_on_their_way_gets_no_more_until_there_is_room() 
         now += 5 * SEC;
         let at = HostTime(now);
         let _ = node.tick(at, &clock);
-        node.answers_owed(owed.map(|b| (k3, b)).into_iter().collect());
+        // Through the seam, as pe-app tells it: the provided default takes nothing in.
+        let seam: &mut dyn Agreement = node;
+        seam.answers_owed(owed.map(|b| (k3, b)).into_iter().collect());
         for n in 0..9 {
             node.receive(k3, Lane::Protocol, &range(1 + n), at).expect("taken");
         }

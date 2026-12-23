@@ -5885,10 +5885,6 @@ impl Sim {
         let stepped = self.replica.frame();
         self.stamp_floor = self.stamp_floor.max(stepped);
         self.agree.stepped(stepped);
-        if let Some(net) = &self.net {
-            let owed = self.agree.present().into_iter().map(|m| (m, net.link(m).answers_owed)).collect();
-            self.agree.answers_owed(owed);
-        }
         let out = self.agree.tick(now, &*self.clock);
         match &mut self.net {
             Some(net) => {
@@ -5896,6 +5892,9 @@ impl Sim {
                 for o in out {
                     net.send(o.to, o.lane, o.bytes);
                 }
+                // With what just went out among it: agreement counts on from here itself.
+                let owed = self.agree.present().into_iter().map(|m| (m, net.link(m).answers_owed)).collect();
+                self.agree.answers_owed(owed);
             }
             None => self.stats.unsent += out.len() as u64,
         }

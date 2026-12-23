@@ -4843,7 +4843,7 @@ impl Node {
     }
 
     /// Entries `to` asked for, as many of them as go in one message. They count as on their way at once: the driver says
-    /// what is only before the next tick.
+    /// what is only after the next tick, with these among it.
     fn send_answer(&mut self, to: PeerId, es: Vec<SignedEntry>) {
         if es.is_empty() {
             return;
@@ -7250,6 +7250,10 @@ impl Agreement for Node {
 
     fn log_notes(&mut self) -> Vec<pe_seams::LogNote> {
         std::mem::take(&mut self.log_keep.notes)
+    }
+
+    fn answers_owed(&mut self, owed: BTreeMap<MemberKey, u64>) {
+        self.answers_owed = Some(owed);
     }
 
     fn disk_io(&self) -> pe_seams::DiskIo {

@@ -474,7 +474,7 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
         Action lane: they are signed entries, as urgent for their author as live ones; if contention shows in a
         measurement, the fix is pe-net's order within the lane, fresh before refetched (@engine-architect).
       - **And only as much is on its way as the link carries soon** (S3 v1.35, `Agreement::answers_owed`). The driver
-        says before each tick how many bytes of answers each player hasn't got whole yet, those on a stream already
+        says after each tick how many bytes of answers each player hasn't got whole yet, those on a stream already
         among them. Over 64 KB (`ANSWERS_OWED_MOST`), that player's `FetchRange` and `FetchEntries` go unanswered,
         and an answer being read from disk waits; an answer just given counts at once. The asker asks again, and an
         unanswered ask costs it nothing of the allowance above. Live entries are never held back. Without it a player

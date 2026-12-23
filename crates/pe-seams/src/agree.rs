@@ -870,7 +870,7 @@ pub trait Agreement: EntrySource + Send {
     /// ([`crate::LinkStats::answers_owed`]); each call replaces the last, and a player it doesn't name has none. While there are
     /// many, that player's asks go unanswered: it asks again. Without that, a player far behind asked for the same entries
     /// again before the answer was there, each time cut differently, and the queue to it only grew. The driver calls it
-    /// before each [`Agreement::tick`]; in a source never told, every ask is answered.
+    /// after each [`Agreement::tick`], once what that returned is sent; in a source never told, every ask is answered.
     fn answers_owed(&mut self, owed: std::collections::BTreeMap<MemberKey, u64>) {
         let _ = owed;
     }
