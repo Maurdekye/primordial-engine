@@ -51,7 +51,8 @@ checks either.
    * Findings print with the secret redacted.
 2. **Native-code audit** (the "100% Rust" ruling, D1): `scripts/audit_native.py --check`.
    * It finds every Cargo workspace in the export by itself, so new crates and new workspaces are covered as they
-     appear. A crate that is in no audited workspace fails.
+     appear. A crate that is in no audited workspace fails, and so does each `Cargo.lock` that no longer matches its
+     manifests.
    * A package with its own `Cargo.lock` is a root of its own only if no audited workspace already covers it (a
      vendored crate may ship a lock).
    * For each workspace and each target in the allow file, it asks `cargo tree` which packages are built. The
@@ -374,6 +375,7 @@ publishing rules.
   history, ids or names are published. The push refuses unless that local main is already published, the public
   tree equals it (the cleaning is then the identity, and the script never rewrites), the publishing step's own
   checks and the replacement rules pass over everything the candidate adds, and `scripts/gate.sh` passes over it.
+  The push leaves out the gate's native-code audit; the candidate's `workspace` part on Linux runs it instead.
 * **What a candidate may not change:** `.github/`, `scripts/candidate_checks.sh` and `scripts/ci_rows.py`, which
   decides whether a red failed as it must. A pushed workflow runs as
   written and could raise its own token's permissions, so only an infra landing the coordinator names may.

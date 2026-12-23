@@ -88,6 +88,10 @@ CLASSES = ["compiles-native", "native-helper", "native-sources", "windows-import
 IMPORTLIB = re.compile(r"^windows_(x86_64|i686|aarch64)_(msvc|gnu|gnullvm)$")
 
 
+# What cargo says when a lock file would have to change and --locked forbids it.
+STALE_LOCK = "because --locked was passed"
+
+
 class GateError(Exception):
     pass
 
@@ -559,9 +563,10 @@ def check(tree, allow, offline, md, policy=None, policy_only=False):
     # audited as part of it, not as a root of its own.
     roots = [r for r in manifests if info[r]["ws"]] + \
         [r for r in manifests if not info[r]["ws"] and info[r]["pkg"] and info[r]["lock"]]
-    problems, covered, results, skipped, shipped_seen = [], set(), [], [], {}
+    problems, covered, results, skipped, shipped_seen, stale = [], set(), [], [], {}, []
     for rel in roots:
-        if not info[rel]["ws"] and os.path.normcase(rel).replace(os.sep, "/") in covered:
+        # With a stale lock file, what its workspace covers isn't known: a crate with only its own lock may be part of it.
+        if not info[rel]["ws"] and (stale or os.path.normcase(rel).replace(os.sep, "/") in covered):
             continue
         d = info[rel]["dir"]
         ex = allow.excluded(d)
@@ -572,7 +577,16 @@ def check(tree, allow, offline, md, policy=None, policy_only=False):
         if not info[rel]["lock"]:
             problems.append(f"{d}: a workspace without a committed Cargo.lock (the gate audits locked graphs)")
             continue
-        meta = metadata(root, offline)
+        try:
+            meta = metadata(root, offline)
+        except GateError as e:
+            if STALE_LOCK not in str(e):
+                raise
+            # Told with the other problems, so that one run names every stale lock file.
+            stale.append(d)
+            problems.append(f"{d}: its Cargo.lock doesn't match the manifests it covers; run `cargo metadata "
+                            f"--manifest-path {os.path.join(d, 'Cargo.toml').replace(os.sep, '/')}` and commit the lock file")
+            continue
         for p in meta["packages"]:
             if p["source"] is None:
                 covered.add(rel_of(tree, p["manifest_path"]))
@@ -585,11 +599,12 @@ def check(tree, allow, offline, md, policy=None, policy_only=False):
         for t, r in res.items():
             problems += [f"{d} [{t}]: {p}" for p in r["problems"]]
     for rel in manifests:
-        if not policy_only and info[rel]["pkg"] and os.path.normcase(rel).replace(os.sep, "/") not in covered \
+        # Nor does this say anything then.
+        if not policy_only and not stale and info[rel]["pkg"] and os.path.normcase(rel).replace(os.sep, "/") not in covered \
                 and not allow.excluded(info[rel]["dir"]):
             problems.append(f"{rel}: a crate in no workspace the gate audits; make it a member of one (or give it "
                             f"its own workspace with a Cargo.lock), or add an exclude line with a reason")
-    unused = [] if policy_only else [e for e in allow.entries if not e["used"]]
+    unused = [] if policy_only or stale else [e for e in allow.entries if not e["used"]]
     write_report(md, tree, results, skipped, problems, unused, allow, check_mode=True)
     for d, triples, res in results:
         for t, r in res.items():

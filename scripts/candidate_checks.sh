@@ -12,6 +12,8 @@
 # path-selected steps run. The workflow runs the four parts side by side on each platform; without --part they run
 # here one after another. The steps, by part, each run even after one fails:
 #   workspace
+#     audit         on linux-x64: the native-code audit the landing's gate runs, over every workspace of the repository. A
+#                   batch's push leaves it out, so a stale lock file or new native code shows here, not at the landing
 #     check         cargo check --workspace --all-targets --locked
 #     tier1         scripts/tier1.sh --base <base> --run (tier 1's own table, the dependents included), less what
 #                   engine's tier1-engine takes: a check added to the table runs here
@@ -89,7 +91,7 @@ summary=${GITHUB_STEP_SUMMARY:-/dev/null}
 annotate() {  # step name, exit code, log: one error annotation with the failing tests, their panics and the errors
   [ "${GITHUB_ACTIONS:-}" = true ] || return 0
   local lines
-  lines=$(tr -d "$cr" < "$3" | grep -E '^test .* \.\.\. FAILED$|panicked at|^error(\[[A-Za-z0-9_]+\])?:|^tier1: .*: FAIL' |
+  lines=$(tr -d "$cr" < "$3" | grep -E '^test .* \.\.\. FAILED$|panicked at|^error(\[[A-Za-z0-9_]+\])?:|^tier1: .*: FAIL|^audit_native: (FAIL|ERROR)' |
     awk '!seen[$0]++' | cut -c1-300 | head -40 | sed 's/%/%25/g' | awk '{ printf "%s%%0A", $0 }')
   echo "::error title=candidate $where $1::the step failed (exit $2)%0A$lines"
 }
@@ -234,6 +236,10 @@ logic_ran() {  # all of pe-replica's tests/reach_scripts.rs is behind the featur
   return 1
 }
 if in_part workspace; then
+  if [ "$where" = linux-x64 ]; then
+    step audit python3 -I scripts/audit_native.py --check --tree . --allow scripts/native_allow.txt \
+      --forbid scripts/feature_policy.txt --md "$out/native-audit.md"
+  fi
   step check cargo check --workspace --all-targets --locked
   step tier1 env PE_TIER1_SPLIT="$tier1_split" PE_TIER1_SIDE=less bash scripts/tier1.sh --base "$base" --run HEAD
   if touched crates/pe-logic crates/pe-replica && logic_in_tier1; then
