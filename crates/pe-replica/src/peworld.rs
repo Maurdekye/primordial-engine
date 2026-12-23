@@ -86,6 +86,9 @@ const IDENTITY_ROTATION: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 /// frames a second.
 const KEPT_A_FRAME: usize = 4;
 
+/// The leaves a write of the physics refreshed: each object's hash, `None` for one gone.
+type CutLeaves = Vec<(ObjectId, Option<Hash>)>;
+
 /// pe-world's world, for one domain.
 #[derive(Clone, Debug)]
 pub struct PeWorld {
@@ -103,8 +106,9 @@ pub struct PeWorld {
     recorded: Option<Vec<pe_world::Read>>,
     /// L4 (b): the objects the last applied entry wrote itself ([`crate::world::EntryReads::wrote`]).
     wrote: Option<Vec<ObjectId>>,
-    /// The leaves the last `write_physics` refreshed, until taken (re-solve step 4, L4's live leaf log). Not state.
-    cut_leaves: Option<Vec<(ObjectId, Option<Hash>)>>,
+    /// The leaves the last `write_physics` refreshed, until taken (re-solve step 4, L4's live leaf log). Not state. Shared
+    /// by clones: after a whole write it names every object, and only L4's log ever takes it.
+    cut_leaves: Option<Arc<CutLeaves>>,
     /// [`WorldModel::report_touches`]. Not state.
     touches: bool,
     /// Where [`WorldModel::check_kept`] is. Not state.
@@ -1214,7 +1218,7 @@ impl WorldModel for PeWorld {
         // The last write before a cut's root (the replica's take_root): store the leaf hash of every object written
         // since the last cut, so this root and later ones rehash only what changed (world-model.md 6.4;
         // @chunks-reviewer's Low on 5e7effd2). Roots are the same either way.
-        self.cut_leaves = Some(self.world.refresh_tree_cache());
+        self.cut_leaves = Some(Arc::new(self.world.refresh_tree_cache()));
     }
 
     fn write_physics_since(
@@ -1261,7 +1265,7 @@ impl WorldModel for PeWorld {
     }
 
     fn take_cut_leaves(&mut self) -> Option<Vec<(ObjectId, Option<Hash>)>> {
-        self.cut_leaves.take()
+        self.cut_leaves.take().map(Arc::unwrap_or_clone)
     }
 
     fn root_with(&self, leaves: &[(ObjectId, Option<Hash>)], rows: &[crate::world::TableRowRec]) -> Option<Hash> {
