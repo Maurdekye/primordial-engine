@@ -13,8 +13,8 @@
 //!    of them in step with each other, is the largest. I take a world from it ([`Action::TakeWorld`]: pe-app's history
 //!    fetch of a signed image, at or above the desync's frame), with no prompt.
 //! 3. **Otherwise** my self-check runs once, alone or with a group that isn't the single largest. It fails on a failed
-//!    physics self-test, or a late action I know I couldn't apply; then I take a world. If it passes, the episode
-//!    stands, and a player here may take another's world ([`Diverge::take_world`]). In the single largest group I stand
+//!    physics self-test, a late action I know I couldn't apply, or a history I gave up; then I take a world. If it
+//!    passes, the episode stands, and a player here may take another's world ([`Diverge::take_world`]). In the single largest group I stand
 //!    too: the others take, or their players choose.
 //!
 //! A script this machine couldn't build, or never got, is the build-asymmetry case at any n: a taken world would still
@@ -144,7 +144,7 @@ pub(crate) enum TakeWhy {
     OddOneOut(Vec<MemberKey>),
     /// My self-check failed (step 3): a fault this machine found in itself, whoever is in step with it.
     SelfCheck,
-    /// A late action this machine knows it couldn't apply.
+    /// A late action this machine knows it couldn't apply, or a history it gave up.
     Unapplied,
     /// A player's choice ([`Diverge::take_world`]): never dropped here.
     Player,
@@ -262,7 +262,7 @@ impl Diverge {
         let Step::Taking { .. } = ep.step else { return };
         let holds = match &ep.take_why {
             None | Some(TakeWhy::Player | TakeWhy::SelfCheck) => true,
-            Some(TakeWhy::Unapplied) => self.unapplied.is_some(),
+            Some(TakeWhy::Unapplied) => self.knows_a_lack(),
             Some(TakeWhy::OddOneOut(group)) => match self.verdict() {
                 Verdict::OddOneOut(mut g) => {
                     g.sort();
@@ -309,6 +309,11 @@ impl Diverge {
     fn end_episode(&mut self, back_in_step: bool, now: HostTime) {
         let Some(ep) = self.episode.take() else { return };
         self.counters.episodes_ended += 1;
+        // In step with a member at a frame past the hole: nothing of it is missing any more. If my peers only left, my
+        // world still lacks it.
+        if back_in_step {
+            self.given_up = None;
+        }
         // An automatic take decided this tick on the view read last tick is no longer wanted (recovery finding 3); a
         // player's choice goes as pressed.
         if matches!(ep.step, Step::Taking { .. }) && ep.take_why.as_ref().is_some_and(|w| *w != TakeWhy::Player) {
@@ -477,7 +482,7 @@ impl Diverge {
         if let Some((module, failed)) = self.lacking(replica) {
             return Some(Standing::Module { module, failed });
         }
-        if self.unapplied.is_some() {
+        if self.knows_a_lack() {
             return None;
         }
         let passed = self.episode.as_ref().and_then(|ep| ep.self_check) == Some(true);
@@ -515,8 +520,9 @@ impl Diverge {
         }
         // A late action this machine knows it couldn't apply fails its self-check at once, whoever is in step with it
         // (@coordinator-opus's rulings, 2026-12-10): the world of a member desynced with it holds the action. Its own
-        // images are refused meanwhile (`on_image_ask`), so a group that can't apply it imports nobody's.
-        if self.unapplied.is_some() {
+        // images are refused meanwhile (`on_image_ask`), so a group that can't apply it imports nobody's. The same for a
+        // history it gave up: it knows what is wrong, so there is nothing for its player to choose.
+        if self.knows_a_lack() {
             if let Some(ep) = self.episode.as_mut().filter(|ep| ep.self_check.is_none()) {
                 ep.self_check = Some(false);
                 self.counters.self_checks += 1;
@@ -736,9 +742,22 @@ impl Diverge {
         if ok {
             ep.step = Step::Settling { until: now.plus(self.cfg.t_settle), rung: 2 };
             ep.cure = Some(2);
+            self.given_up = None;
         } else {
             self.take_failed("no member's world could be taken", now);
         }
+    }
+
+    /// The driver gave up this machine's history from `low` for good: no member had it to give
+    /// (`Agreement::give_up_hole`). The world here lacks actions from there, so a desync's self-check fails and a world is
+    /// taken at once, whoever is in step with whom.
+    pub fn history_given_up(&mut self, low: Frame) {
+        self.given_up = Some(self.given_up.map_or(low, |f| f.min(low)));
+    }
+
+    /// This machine knows that its world lacks something it won't get by itself.
+    fn knows_a_lack(&self) -> bool {
+        self.unapplied.is_some() || self.given_up.is_some()
     }
 
     /// A rung runs: step 1's recheck or its settling, or a world being taken. Health reads `Repairing` only then.

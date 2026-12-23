@@ -4092,6 +4092,9 @@ impl Sim {
             self.arriving.given_up();
             if let Some(low) = low {
                 self.agree.give_up_hole(low);
+                if let Some(d) = self.diverge.as_mut() {
+                    d.d.history_given_up(low);
+                }
             }
             return;
         }
@@ -13038,6 +13041,10 @@ pub(crate) mod tests {
         let why = crate::leave::capitalized(crate::join::NO_HISTORY_KEEPER.to_string());
         let told = seen.b_notices.iter().any(|n| n.contains("Out of sync") && n.contains(&why));
         assert!(told, "B's player wasn't told what is going on: {:?}", seen.b_notices);
+        // B knows what is wrong with its world, so it takes another without going by who is in step with whom.
+        assert_eq!(seen.b.diverge.self_checks_failed, 1, "B's repair didn't hear of the history given up: {seen}");
+        let choose = |n: &String| n.contains("which world to keep");
+        assert!(!seen.b_notices.iter().any(choose), "B's player is asked to choose: {:?}", seen.b_notices);
     }
 
     /// (S1; @fable-reviewer's row (a) on @ticket:primordial-engine/pe-diverge-pe-app-a-member-that-gave-up-a-hole-n,
