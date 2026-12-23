@@ -108,6 +108,7 @@ pub fn map_refusal(snap: &WorldSnapshot, e: &WorldEdit, op: Option<u32>, reason:
                 Some(Op::Create { rows, .. }) => rows.iter().map(|r| r.component).collect(),
                 Some(
                     Op::SetField { component, .. }
+                    | Op::SetLink { component, .. }
                     | Op::SetFieldIn { component, .. }
                     | Op::RemoveRow { component, .. }
                     | Op::SetFieldMode { component, .. },
@@ -307,6 +308,7 @@ fn op_object(op: &Op) -> Option<pe_core::ObjectId> {
         Op::Delete { id }
         | Op::SetRow { id, .. }
         | Op::SetField { id, .. }
+        | Op::SetLink { id, .. }
         | Op::RemoveRow { id, .. }
         | Op::SetFieldIn { id, .. }
         | Op::SetFieldMode { id, .. } => id,
@@ -558,8 +560,8 @@ mod tests {
     /// [`world`], with `more` done to it before its snapshot.
     fn world_with(more: impl FnOnce(&mut World)) -> (Arc<WorldSnapshot>, WorldView) {
         let mut w = World::new(1, BlobStore::default());
-        w.set_member(ALICE, perm::EDIT);
-        w.set_member(BOB, perm::EDIT);
+        w.set_member(ALICE, perm::EDITOR);
+        w.set_member(BOB, perm::EDITOR);
         for (n, name, parent) in [
             (10u128, "Table", None),
             (20, "Lamp", Some(10)),
@@ -593,6 +595,30 @@ mod tests {
         let r = resolve_tx(&v, &tx, seen).map_err(|e| e.message).unwrap();
         let e = to_world(&r, Actor::Person, &s, None).map_err(|e| format!("{e:?}")).unwrap();
         dry_run(&s, &r, &e, &draft(author))
+    }
+
+    /// One change makes two objects that link to each other and to an old one: the world takes it whole.
+    #[test]
+    fn a_change_links_the_objects_it_makes() {
+        let (s, v) = world_with(pe_world::test_util::register_links);
+        let lamp = ObjectId::from(id(20)).to_string();
+        let ops = json!([
+            {"op": "create", "as": "$a", "parent": "/Floor", "name": "A", "components": {"Links": {"to": "$b"}}},
+            {"op": "create", "as": "$b", "parent": "/Floor", "name": "B", "components": {"Links": {"two": ["$a", lamp]}}},
+        ]);
+        let tx: ApiTx = serde_json::from_value(json!({ "label": "t", "ops": ops })).unwrap();
+        let r = resolve_tx(&v, &tx, &|_| None).map_err(|e| e.message).unwrap();
+        let e = to_world(&r, Actor::Person, &s, None).map_err(|e| format!("{e:?}")).unwrap();
+        let o = dry_run(&s, &r, &e, &draft(BOB));
+        assert_eq!(o.status, Status::Accepted, "{o:?}");
+        assert_eq!(o.created.keys().collect::<Vec<_>>(), ["$a", "$b"]);
+        let (_, after) = s.dry_run_state(CoreFrame(s.frame().0), &draft(BOB), &e.tx);
+        let view = WorldView::new(after, None);
+        let parent = pe_seams::world_api::ObjRef("parent".into());
+        use crate::ports::Snapshot as _;
+        let links = |k: &str| view.fields(o.created[k].id, "Links", &parent).expect("its links");
+        assert_eq!(links("$a")["to"], json!(o.created["$b"].id.to_string()));
+        assert_eq!(links("$b")["two"], json!([o.created["$a"].id.to_string(), lamp]));
     }
 
     /// G8 (world edits' acceptance): every pe-world refusal reason has its own arm, with its own code and a message

@@ -6,8 +6,8 @@
 
 use bytemuck::{Pod, Zeroable};
 use core::mem::offset_of;
-use pe_core::MemberKey;
-use pe_sim::{Component, ComponentId, FieldDesc, FieldKind, Registry};
+use pe_core::{MemberKey, ObjectId};
+use pe_sim::{Component, ComponentId, FieldDesc, FieldKind, LinkType, Registry};
 
 /// A reference to a content-addressed blob (3.4): its BLAKE3 hash and its length. All zero is "none". The same
 /// layout serves `BlobRef` (display) and `SimBlobRef` (simulation) fields; the field's kind says which.
@@ -70,13 +70,25 @@ pub mod ids {
     pub const PLAYER_NAME: ComponentId = ComponentId(23);
     /// The sound files an object plays in turn (3.2): registered in every world, like [`SOUND`].
     pub const PLAYLIST: ComponentId = ComponentId(24);
+    /// How an object is drawn.
+    pub const RENDERER: ComponentId = ComponentId(26);
+    /// What of an object is solid.
+    pub const COLLIDER: ComponentId = ComponentId(27);
+    /// How an object moves ([`RigidBody`](super::RigidBody)).
+    pub const RIGID_BODY: ComponentId = ComponentId(28);
+    pub const MATERIAL: ComponentId = ComponentId(29);
+    /// The built-in shader's inputs.
+    pub const STANDARD: ComponentId = ComponentId(30);
+    /// Registered when a guest first makes something ([`Made`](super::Made)).
+    pub const MADE: ComponentId = ComponentId(35);
     /// Ids that named a component once and name none now. The list only grows: a retired id is never given to anything
     /// else, since a save may still hold its rows (3.2; `tests/saved_layouts.rs` checks it).
     pub const RETIRED: [ComponentId; 0] = [];
     /// The highest engine component id: move it when adding one.
-    pub const LAST: ComponentId = PLAYLIST;
+    pub const LAST: ComponentId = MADE;
     /// Ids below [`LAST`] given to components that haven't landed yet; each leaves the list as it lands.
-    pub const RESERVED: &[ComponentId] = &[ComponentId(22)];
+    pub const RESERVED: &[ComponentId] =
+        &[ComponentId(22), ComponentId(25), ComponentId(31), ComponentId(32), ComponentId(33), ComponentId(34)];
 }
 
 /// `"name": field, Kind, count;` or, with a unit (world-model.md 3.6), `"name": field, Kind, count, "unit";`.
@@ -86,6 +98,14 @@ macro_rules! fields {
     };
 }
 
+/// Says what each named link takes (3.6a).
+fn takes(mut fields: Vec<FieldDesc>, links: &[(&str, LinkType)]) -> Vec<FieldDesc> {
+    for &(name, link) in links {
+        fields.iter_mut().find(|f| f.name == name).expect("a field of that name").link = Some(link);
+    }
+    fields
+}
+
 /// Marks the named fields as colours in linear sRGB (3.6; @coordinator-opus).
 fn colours(mut fields: Vec<FieldDesc>, names: &[&str]) -> Vec<FieldDesc> {
     for f in fields.iter_mut().filter(|f| names.contains(&f.name.as_str())) {
@@ -93,6 +113,9 @@ fn colours(mut fields: Vec<FieldDesc>, names: &[&str]) -> Vec<FieldDesc> {
     }
     fields
 }
+
+mod object;
+pub use object::*;
 
 /// An object's name: UTF-8 bytes in a display blob.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
@@ -145,13 +168,14 @@ impl Component for Shape {
     const ID: ComponentId = ids::SHAPE;
     const NAME: &'static str = "Shape";
     fn fields() -> Vec<FieldDesc> {
-        fields![Shape;
+        let f = fields![Shape;
             "kind": kind, U32, 1;
             "density": density, F32, 1, "kg/m^3";
             "size": size, F32, 3, "m";
             "_pad": _pad, U32, 1;
             "mesh": mesh, SimBlobRef, 1;
-        ]
+        ];
+        takes(f, &[("mesh", LinkType::CollisionMesh)])
     }
 }
 
@@ -253,6 +277,13 @@ pub struct BodyState {
     pub _pad: [u8; 3],
     /// The body's physics digest (6.3).
     pub digest: [u8; 32],
+}
+
+impl BodyState {
+    /// Whether every number in it is one: the store takes no other row, and the body has none then.
+    pub fn is_finite(&self) -> bool {
+        self.linear.iter().chain(&self.angular).chain([&self.sleep_time]).all(|x| x.is_finite())
+    }
 }
 
 impl Component for BodyState {
@@ -476,7 +507,7 @@ impl Component for Sound {
     const ID: ComponentId = ids::SOUND;
     const NAME: &'static str = "Sound";
     fn fields() -> Vec<FieldDesc> {
-        fields![Sound;
+        let f = fields![Sound;
             "kind": kind, U32, 1;
             "generator": generator, U32, 1;
             "flags": flags, U32, 1;
@@ -485,7 +516,8 @@ impl Component for Sound {
             "radius": radius, F32, 1, "m";
             "params": params, F32, 8;
             "asset": asset, BlobRef, 1;
-        ]
+        ];
+        takes(f, &[("asset", LinkType::Sound)])
     }
 }
 
@@ -530,12 +562,13 @@ impl Component for File {
     const ID: ComponentId = ids::FILE;
     const NAME: &'static str = "File";
     fn fields() -> Vec<FieldDesc> {
-        fields![File;
+        let f = fields![File;
             "content": content, BlobRef, 1;
             "len": len, U64, 1;
             "kind": kind, U32, 1;
             "_pad": _pad, U32, 1;
-        ]
+        ];
+        takes(f, &[("content", LinkType::File)])
     }
 }
 
@@ -716,13 +749,14 @@ impl Component for Playlist {
     const ID: ComponentId = ids::PLAYLIST;
     const NAME: &'static str = "Playlist";
     fn fields() -> Vec<FieldDesc> {
-        fields![Playlist;
+        let f = fields![Playlist;
             "clips": clips, BlobRef, Playlist::MAX_CLIPS as u32;
             "lengths": lengths, U64, Playlist::MAX_CLIPS as u32;
             "gap": gap, U64, 1;
             "flags": flags, U32, 1;
             "_pad": _pad, U32, 1;
-        ]
+        ];
+        takes(f, &[("clips", LinkType::Sound)])
     }
 }
 
@@ -769,12 +803,13 @@ impl Component for Picture {
     const ID: ComponentId = ids::PICTURE;
     const NAME: &'static str = "Picture";
     fn fields() -> Vec<FieldDesc> {
-        fields![Picture;
+        let f = fields![Picture;
             "content": content, BlobRef, 1;
             "size": size, F32, 2, "m";
             "flags": flags, U32, 1;
             "_pad": _pad, U32, 1;
-        ]
+        ];
+        takes(f, &[("content", LinkType::Texture2D)])
     }
 }
 
@@ -1117,11 +1152,64 @@ impl Reach {
     }
 }
 
+/// Who may join or browse a domain (the user, 2026-12-22: "visibility (3 options)"), within its reach.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Who {
+    #[default]
+    Anyone,
+    /// The keys on the [`Invited`] list.
+    Invited,
+    /// Those, and whoever a player here who may admit friends has added. The lists are the players' own and never world
+    /// state, so each member's machine judges by its own player's (pe-app's `address::WorldAccess`).
+    Friends,
+}
+
+impl Who {
+    pub const ALL: [Who; 3] = [Who::Invited, Who::Friends, Who::Anyone];
+
+    /// The row's value, [`Access::private`]'s: a world saved before friends were a choice reads as it did.
+    pub fn code(self) -> u32 {
+        match self {
+            Who::Anyone => 0,
+            Who::Invited => 1,
+            Who::Friends => 2,
+        }
+    }
+
+    /// What a row's value names; `None` for any other.
+    pub fn of_code(c: u32) -> Option<Self> {
+        Who::ALL.into_iter().find(|w| w.code() == c)
+    }
+
+    /// The text form (the console): `anyone`, `invited`, `friends`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Who::Anyone => "anyone",
+            Who::Invited => "invited",
+            Who::Friends => "friends",
+        }
+    }
+
+    /// What a text form names (case-insensitive); `None` for any other text.
+    pub fn parse(s: &str) -> Option<Self> {
+        Who::ALL.into_iter().find(|w| w.as_str().eq_ignore_ascii_case(s.trim()))
+    }
+
+    /// What a player reads.
+    pub fn label(self) -> &'static str {
+        match self {
+            Who::Anyone => "Anyone",
+            Who::Invited => "Invite only",
+            Who::Friends => "Friends",
+        }
+    }
+}
+
 /// The world's access row: world state, so an admin's edit changes it and every member takes it at that edit's frame,
 /// as [`Limits`]. On the `World settings` root. Only an admin changes it, and only to values its fields name. The first
 /// row in id order counts; without one, the world takes no join and isn't browsable.
 ///
-/// Three settings, independent (the user's 12-16 ruling, "two separate toggles, "joinable" and "browsable", and then
+/// Four settings, independent (the user's 12-16 ruling, "two separate toggles, "joinable" and "browsable", and then
 /// a separate network access level"):
 /// - `reach` ([`Reach::code`]): how far joins and browsing reach, LAN and VPN or anyone; it bounds both (the user:
 ///   "if the session is lan/vpn only, browsable is also lan/vpn only").
@@ -1130,10 +1218,10 @@ impl Reach {
 /// - `browsable` (0 or 1; M2's domain browser Q6, the user's 11-27 ruling): whether a player who isn't a member may
 ///   list this domain's objects and copy them out, within the reach. Each member's machine reads it from its own
 ///   replica and decides alone whether it answers a browse ([`World::browsable`](crate::World::browsable)).
-/// - `private` (0 or 1; the user's 12-16 ruling, "a new setting for domains, to be "private" / "invite only""): not
-///   listed or announced; a player who isn't a member joins or browses it only if its key is on the [`Invited`] list
-///   (each member's machine decides alone, from its own replica: [`World::admits_key`](crate::World::admits_key)).
-///   When an edit turns it on, its apply puts every member of that frame on the list.
+/// - `private` ([`Who::code`]; the user's 12-16 ruling, "a new setting for domains, to be "private" / "invite only"",
+///   and 2026-12-22's third choice, friends): who may join or browse it. Unless that is anyone, it isn't listed or
+///   announced, and each member's machine decides alone, from its own replica, and for friends its own player's list.
+///   When an edit makes it invite only, its apply puts every member of that frame on the [`Invited`] list.
 ///
 /// Every preset starts at LAN and VPN, joinable, not browsable, not private (C10).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
@@ -1145,7 +1233,7 @@ pub struct Access {
     pub joinable: u32,
     /// 1 if the domain may be browsed without joining, else 0.
     pub browsable: u32,
-    /// 1 if the domain is private (invite only), else 0.
+    /// [`Who::code`].
     pub private: u32,
 }
 
@@ -1159,7 +1247,10 @@ impl Default for Access {
 impl Access {
     /// Whether every field holds a value it names (an edit can't write any other).
     pub fn valid(&self) -> bool {
-        Reach::of_code(self.reach).is_some() && self.joinable <= 1 && self.browsable <= 1 && self.private <= 1
+        Reach::of_code(self.reach).is_some()
+            && self.joinable <= 1
+            && self.browsable <= 1
+            && Who::of_code(self.private).is_some()
     }
 }
 
@@ -1209,9 +1300,9 @@ impl crate::World {
         self.access().is_some_and(|a| a.browsable == 1)
     }
 
-    /// Whether the domain is Private, invite only (the user's 12-16 ruling); not without an Access row.
-    pub fn private(&self) -> bool {
-        self.access().is_some_and(|a| a.private == 1)
+    /// Who may join or browse the domain; without an Access row nobody can, whoever this says.
+    pub fn who(&self) -> Who {
+        self.access().and_then(|a| Who::of_code(a.private)).unwrap_or_default()
     }
 
     /// The object carrying the world's [`Access`] row (the `World settings` root), which carries [`Invited`] too.
@@ -1232,32 +1323,55 @@ impl crate::World {
         self.invited_row().map_or_else(Vec::new, |(_, row)| row.keys().to_vec())
     }
 
-    /// The invited list's own test at this frame: true when the domain isn't Private, else whether `key` is on
+    /// Those of [`World::invited`] whom an admin invited by name. The rest are there because they were in the domain
+    /// when it was made invite only: they may come back, but that says nothing of what they are to anybody.
+    pub fn invited_by_name(&self) -> Vec<MemberKey> {
+        self.invited_row().map_or_else(Vec::new, |(_, row)| row.by_name().collect())
+    }
+
+    /// A home's [`HomeAccess`](crate::preset::HomeAccess) as it stands now.
+    pub fn home_access(&self) -> crate::preset::HomeAccess {
+        crate::preset::HomeAccess { who: self.who(), invited: self.invited(), by_name: self.invited_by_name() }
+    }
+
+    /// The invited list's own test at this frame: true when the domain is open to anyone, else whether `key` is on
     /// [`Invited`]. It isn't the whole admission rule: pe-app's (`address::WorldAccess::admits_key`) also admits the
-    /// domain's admins (@coordinator-opus, 2026-12-17), and never judges a current member by the list (taking a key off
-    /// stops its next rejoin, and removes nobody). Joinable, Browsable and the reach are separate tests.
+    /// domain's admins (@coordinator-opus, 2026-12-17) and friends, and never judges a current member by the list
+    /// (taking a key off stops its next rejoin, and removes nobody). Joinable, Browsable and the reach are separate
+    /// tests.
     pub fn admits_key(&self, key: MemberKey) -> bool {
-        !self.private() || self.invited().contains(&key)
+        self.who() == Who::Anyone || self.invited().contains(&key)
     }
 
     /// Adds each of `keys` not on the invited list yet, in order, while there is room; whether any was added. The row
     /// goes on the settings object, registered then if it wasn't. `Err(Full)` if one didn't fit (those before it are
     /// added); `Err(Invalid)` without an Access row.
     ///
-    /// Not an edit: the `Invite` input's and the seeding's apply, or trusted construction (a test).
+    /// None of them is invited by name for it, and one who was stays so. Not an edit: the seeding's apply, or trusted
+    /// construction (a test).
     pub fn add_invited(&mut self, keys: impl IntoIterator<Item = MemberKey>) -> Result<bool, pe_seams::Reason> {
+        self.invite(keys, false)
+    }
+
+    /// The `Invite` input's apply: `key` is on the list by name now, whether or not it was on it. Whether that changed
+    /// anything, and the refusals, as [`World::add_invited`].
+    pub fn invite_by_name(&mut self, key: MemberKey) -> Result<bool, pe_seams::Reason> {
+        self.invite([key], true)
+    }
+
+    fn invite(&mut self, keys: impl IntoIterator<Item = MemberKey>, by_name: bool) -> Result<bool, pe_seams::Reason> {
         let id = self.settings_object().ok_or(pe_seams::Reason::Invalid { field: None })?;
         let mut row = self.invited_row().map_or_else(Invited::zeroed, |(_, r)| r);
         let (mut added, mut full) = (false, false);
         for k in keys {
-            if row.keys().contains(&k) {
-                continue;
+            if !row.keys().contains(&k) {
+                if !row.push(k) {
+                    full = true;
+                    break;
+                }
+                added = true;
             }
-            if !row.push(k) {
-                full = true;
-                break;
-            }
-            added = true;
+            added |= by_name && row.name(k);
         }
         if added {
             register_invited(&mut self.store);
@@ -1271,24 +1385,32 @@ impl crate::World {
         self.invited_row().map(|(id, _)| (id, ids::INVITED))
     }
 
-    /// (The Private item) A home's Private and invited list as its `domain.toml` keeps them, set by world logic at
-    /// genesis after its members are admitted (pe-app's genesis): `private` on the Access row, then on the list, when
-    /// Private, every member (the owner) first, as turning it on would, then `invited`. Not an edit: no window opens
-    /// between the home's start and its settings (@design-reviewer's M1), and the list lasts from one opening to the
-    /// next (H1). Keys past [`MAX_INVITED`] are left off, never a failed opening (@design-reviewer's M1 on 53d06cdfe):
-    /// members first, so the owner is always on.
-    pub fn set_home_access(&mut self, private: bool, invited: &[MemberKey]) -> Result<(), pe_seams::Reason> {
+    /// (The Private item) Who may join a home, and its invited list, as its `domain.toml` keeps them, set by world
+    /// logic at genesis after its members are admitted (pe-app's genesis): `who` on the Access row, then on the list,
+    /// unless it is open to anyone, every member (the owner) first, as an edit to it would, then `invited`; `by_name` are
+    /// marked as invited by name where they are on it. Not an edit: no window opens between the home's start and its
+    /// settings (@design-reviewer's M1), and the list lasts from one opening to the next (H1). Keys past [`MAX_INVITED`]
+    /// are left off, never a failed opening (@design-reviewer's M1 on 53d06cdfe): members first, so the owner is always on.
+    pub fn set_home_access(&mut self, to: &crate::preset::HomeAccess) -> Result<(), pe_seams::Reason> {
+        let crate::preset::HomeAccess { who, invited, by_name } = to;
+        let who = *who;
         let id = self.settings_object().ok_or(pe_seams::Reason::Invalid { field: None })?;
         let mut access = self.access().ok_or(pe_seams::Reason::Invalid { field: None })?;
-        access.private = u32::from(private);
+        access.private = who.code();
         self.store.insert(id, access).map_err(|_| pe_seams::Reason::Invalid { field: None })?;
-        let members: Vec<MemberKey> = if private { self.members.keys().copied().collect() } else { Vec::new() };
+        let members: Vec<MemberKey> =
+            if who != Who::Anyone { self.members.keys().copied().collect() } else { Vec::new() };
         let keys = members.into_iter().chain(invited.iter().copied()).filter(|k| *k != MemberKey::LOGIC);
         let list: Vec<MemberKey> = keys.collect();
         match self.add_invited(list) {
-            Ok(_) | Err(pe_seams::Reason::Full { .. }) => Ok(()),
-            Err(e) => Err(e),
+            Ok(_) | Err(pe_seams::Reason::Full { .. }) => {}
+            Err(e) => return Err(e),
         }
+        let on = self.invited();
+        for &k in by_name.iter().filter(|k| on.contains(k)) {
+            self.invite_by_name(k)?;
+        }
+        Ok(())
     }
 
     /// Takes `key` off the invited list; whether it was on it.
@@ -1309,16 +1431,21 @@ pub const MAX_INVITED: usize = 64;
 /// several admins act at once, and a whole-row write would lose a crossing invite or bring back a key just removed):
 /// - an admin's `Invite` and `Uninvite` inputs ([`crate::input::Input`]), each applied to the row as it stands at its
 ///   frame;
-/// - an edit that turns [`Access::private`] on: its apply adds every member of that frame (@engine-architect's 1);
+/// - an edit that makes the domain invite only ([`Who::Invited`]): its apply adds every member of that frame
+///   (@engine-architect's 1), none of them by name;
 /// - a removal for cause (an admin's kick, or the game's split): pe-replica takes the key off at the removal's apply.
 ///
-/// `keys[..count]` are the invited keys, in the order they were added, no key twice; the rest are zero.
+/// `keys[..count]` are the invited keys, in the order they were added, no key twice; the rest are zero. Bit `i` of
+/// `by_name` says that an admin invited `keys[i]` by name, which is what gives a player a friend's role
+/// (@ticket:primordial-engine/guest-rights-piece-5-which-role-somebody-gets-wh); an `Invite` of a key that is on the
+/// list already sets it, nothing but the key's removal clears it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
 #[repr(C)]
 pub struct Invited {
     /// How many of `keys` are in use, at most [`MAX_INVITED`].
     pub count: u32,
     pub keys: [MemberKey; MAX_INVITED],
+    pub by_name: [u32; MAX_INVITED / 32],
 }
 
 impl Invited {
@@ -1327,7 +1454,32 @@ impl Invited {
         self.keys.get(..self.count as usize).unwrap_or(&[])
     }
 
-    /// Adds `key` at the end; false if the list is full.
+    /// The keys an admin invited by name.
+    pub fn by_name(&self) -> impl Iterator<Item = MemberKey> + '_ {
+        self.keys().iter().enumerate().filter(|&(i, _)| self.named(i)).map(|(_, &k)| k)
+    }
+
+    fn named(&self, i: usize) -> bool {
+        self.by_name[i / 32] >> (i % 32) & 1 != 0
+    }
+
+    fn set_named(&mut self, i: usize, on: bool) {
+        let bit = 1 << (i % 32);
+        self.by_name[i / 32] = if on { self.by_name[i / 32] | bit } else { self.by_name[i / 32] & !bit };
+    }
+
+    /// Marks `key` as invited by name; false if it was, or isn't on the list.
+    fn name(&mut self, key: MemberKey) -> bool {
+        match self.keys().iter().position(|&k| k == key) {
+            Some(i) if !self.named(i) => {
+                self.set_named(i, true);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Adds `key` at the end, not by name; false if the list is full.
     fn push(&mut self, key: MemberKey) -> bool {
         let n = self.keys().len();
         if n >= MAX_INVITED {
@@ -1343,6 +1495,9 @@ impl Invited {
         let n = self.keys().len();
         let Some(i) = self.keys().iter().position(|&k| k == key) else { return false };
         self.keys.copy_within(i + 1..n, i);
+        for j in i..n {
+            self.set_named(j, j + 1 < n && self.named(j + 1));
+        }
         self.keys[n - 1] = MemberKey::default();
         self.count = n as u32 - 1;
         true
@@ -1353,7 +1508,8 @@ impl Component for Invited {
     const ID: ComponentId = ids::INVITED;
     const NAME: &'static str = "Invited";
     fn fields() -> Vec<FieldDesc> {
-        fields![Invited; "count": count, U32, 1; "keys": keys, MemberKey, MAX_INVITED as u32;]
+        fields![Invited; "count": count, U32, 1; "keys": keys, MemberKey, MAX_INVITED as u32;
+            "by_name": by_name, U32, MAX_INVITED as u32 / 32;]
     }
 }
 
@@ -1418,6 +1574,32 @@ impl Component for PlayerName {
 /// Registers [`PlayerName`] in `store`'s registry.
 pub fn register_player_name(store: &mut pe_sim::SimStore) {
     store.register_engine(PlayerName::desc()).expect("the engine's PlayerName description");
+}
+
+/// How an object that a guest made is counted (world-model.md 7.8a; [`crate::guests`]). World logic writes it as the object
+/// is made; no edit and no script does, and a copy gets its own. A home saves it with the object's maker, and nothing else
+/// that is saved has it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+#[repr(C)]
+pub struct Made {
+    /// The 64 m cube of the domain it was made in: its topmost object's place, divided by 64 m and rounded down.
+    pub cube: [i64; 3],
+    /// 1 for one that stands under nothing its maker made.
+    pub thing: u8,
+    pub _pad: [u8; 7],
+}
+
+impl Component for Made {
+    const ID: ComponentId = ids::MADE;
+    const NAME: &'static str = "Made";
+    fn fields() -> Vec<FieldDesc> {
+        fields![Made; "cube": cube, I64, 3; "thing": thing, Bool, 1; "_pad": _pad, U8, 7;]
+    }
+}
+
+/// Registers [`Made`] in `store`'s registry.
+pub fn register_made(store: &mut pe_sim::SimStore) {
+    store.register_engine(Made::desc()).expect("the engine's Made description");
 }
 
 /// A member's player body (world-model.md 8.2): world logic makes it at admission in a preset with bodies, then

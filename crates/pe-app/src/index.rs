@@ -109,10 +109,6 @@ fn driven_by(d: &DrivenField) -> String {
     format!("  {LINK_MARK} {} ({})", d.link, short(&d.script))
 }
 
-/// The lines above an object's scripts: what a player should know before they rely on one. Two, since one so long would
-/// be drawn smaller than the rest.
-const SCRIPTS_UNSAVED: [&str; 2] = ["Scripts aren't saved yet:", "they're gone once this domain closes."];
-
 /// The panel's title and lines for one object as the query returned it: who made it, who holds or protects it, the
 /// engine's components and their fields, then each script's (the user's D3: "lists an object's scripts
 /// by name and shows their data fields"). `scripts` maps a component's key to the script that declares it
@@ -146,10 +142,6 @@ pub fn rows(o: &ObjectView, scripts: &BTreeMap<String, String>) -> (String, Vec<
             None => component(&mut lines, key.strip_suffix("@engine").unwrap_or(key), None, fields, ""),
             Some(script) => by_script.entry(script).or_default().push((key.split('@').next().unwrap_or(key), fields)),
         }
-    }
-    // Until a save carries them (app.md, My Domain).
-    if !by_script.is_empty() {
-        lines.extend(SCRIPTS_UNSAVED.map(String::from));
     }
     for (script, comps) in by_script {
         lines.push(format!("Script {}", short(script)));
@@ -646,8 +638,6 @@ mod tests {
             [
                 "Transform",
                 "  scale  1 1 1",
-                SCRIPTS_UNSAVED[0],
-                SCRIPTS_UNSAVED[1],
                 "Script a:1a1a1a1a…",
                 "  Score",
                 "    points  3",
@@ -684,8 +674,6 @@ mod tests {
                 "Light".to_string(),
                 format!("  intensity  0.5  {LINK_MARK} glow (a:1a1a1a1a…)"),
                 "  range  4".into(),
-                SCRIPTS_UNSAVED[0].into(),
-                SCRIPTS_UNSAVED[1].into(),
                 "Script a:1a1a1a1a…".into(),
                 "  Dial".into(),
                 "    level  0.5".into(),
@@ -852,7 +840,7 @@ mod tests {
         let me = MemberKey([1; 32]);
         let line = pe_seams::LineId(pe_seams::Hash([7; 32]));
         let mut w = pe_world::preset::plane_on(line, 5, pe_world::BlobStore::default(), Pos::ORIGIN);
-        w.set_member(me, pe_world::perm::EDIT);
+        w.set_member(me, pe_world::perm::EDITOR);
         w.set_frame(pe_seams::Frame(4));
         let facts =
             crate::api::Facts { world_name: "Plane".into(), line, rate: pe_seams::SimRate::DEFAULT, me: Some(me) };

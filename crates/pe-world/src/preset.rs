@@ -113,7 +113,7 @@ pub fn ball_pit_with_annex(
     tx.ops.pop();
     tx.label = Some("M1 ball pit annex (measurement)".into());
     let mut w = w;
-    w.set_member(MemberKey::LOGIC, perm::EDIT);
+    w.set_member(MemberKey::LOGIC, perm::EDITOR);
     let (outcome, mut w) = w.dry_run_draft_state(Frame(0), &draft_in("pe.m1.ball-pit.annex", m1_line(), seed), &tx);
     assert!(matches!(outcome, Outcome::Applied { .. }), "the annex's transaction was refused: {outcome:?}");
     w.set_member(MemberKey::LOGIC, 0);
@@ -137,7 +137,7 @@ pub fn ball_pit_on(line: LineId, seed: u64, blobs: BlobStore, origin: Pos, balls
     crate::components::register_access(&mut w.store);
     let tx = transaction(seed, &blobs, origin, balls);
     // World logic authors the preset. Logic is no member, so it holds `EDIT` only while the transaction applies.
-    w.set_member(MemberKey::LOGIC, perm::EDIT);
+    w.set_member(MemberKey::LOGIC, perm::EDITOR);
     let (outcome, mut w) = w.dry_run_draft_state(Frame(0), &draft(line, seed), &tx);
     assert!(matches!(outcome, Outcome::Applied { .. }), "the ball-pit transaction was refused: {outcome:?}");
     w.set_member(MemberKey::LOGIC, 0);
@@ -210,25 +210,29 @@ pub fn m1_session_with(
     blobs: BlobStore,
     home: Option<&crate::content::Content>,
 ) -> Result<World, SessionError> {
-    m1_session_home(s, blobs, home, None)
+    m1_session_home(s, blobs, home, None).map(|(w, _)| w)
 }
 
-/// (The Private item) A home's Private and invited list, as its `domain.toml` keeps them: world logic sets them at
-/// genesis ([`World::set_home_access`]).
+/// (The Private item) Who may join a home, and its invited list, as its `domain.toml` keeps them: world logic sets them
+/// at genesis ([`World::set_home_access`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HomeAccess {
-    pub private: bool,
+    pub who: crate::components::Who,
     pub invited: Vec<MemberKey>,
+    /// Those of `invited` whom an admin invited by name ([`World::invited_by_name`]).
+    pub by_name: Vec<MemberKey>,
 }
 
 /// [`m1_session_with`], with a [`Preset::Home`]'s access (`None`: as the preset has it, not Private and no list),
-/// set after the members are admitted so a Private home's owner is on its list. Other presets ignore `access`.
+/// set after the members are admitted so a Private home's owner is on its list, and what of `home` was left out
+/// ([`home::Home::left`]). Other presets ignore `access`.
 pub fn m1_session_home(
     s: &Session,
     blobs: BlobStore,
     home: Option<&crate::content::Content>,
     access: Option<&HomeAccess>,
-) -> Result<World, SessionError> {
+) -> Result<(World, crate::content::Placed), SessionError> {
+    let mut left = crate::content::Placed::default();
     let mut w = match s.preset {
         Preset::BallPit { balls } => ball_pit_on(s.line, s.seed, blobs, s.origin, balls),
         Preset::Plane => plane_on(s.line, s.seed, blobs, s.origin),
@@ -236,7 +240,10 @@ pub fn m1_session_home(
         Preset::Gym => gym::gym_on(s.line, s.seed, blobs, s.origin),
         Preset::Home => {
             let empty = crate::content::Content::default();
-            home::home_on(s.line, s.seed, blobs, s.origin, home.unwrap_or(&empty)).map_err(SessionError::Home)?.world
+            let h =
+                home::home_on(s.line, s.seed, blobs, s.origin, home.unwrap_or(&empty)).map_err(SessionError::Home)?;
+            left = h.left;
+            h.world
         }
     };
     w.set_rate(s.rate);
@@ -253,10 +260,9 @@ pub fn m1_session_home(
         w.admit(s.line, m, perms, Frame(0), feet).map_err(SessionError::World)?;
     }
     if let (Preset::Home, Some(a)) = (s.preset, access) {
-        w.set_home_access(a.private, &a.invited)
-            .map_err(|e| SessionError::Home(home::HomeError::Refused(format!("its access: {e:?}"))))?;
+        w.set_home_access(a).map_err(|e| SessionError::Home(home::HomeError::Refused(format!("its access: {e:?}"))))?;
     }
-    Ok(w)
+    Ok((w, left))
 }
 
 /// The coordinates the ball pit's ids derive from (2.1): world logic on `line`, with a chain from the seed.
@@ -382,7 +388,7 @@ pub fn plane_on(line: LineId, seed: u64, blobs: BlobStore, origin: Pos) -> World
     // Who may join by address (M2), on the same root: LAN and VPN until an admin changes it (the user's 2a).
     crate::components::register_access(&mut w.store);
     let tx = plane_transaction(&blobs, origin);
-    w.set_member(MemberKey::LOGIC, perm::EDIT);
+    w.set_member(MemberKey::LOGIC, perm::EDITOR);
     let (outcome, mut w) = w.dry_run_draft_state(Frame(0), &draft_in("pe.m1.plane.chain", line, seed), &tx);
     assert!(matches!(outcome, Outcome::Applied { .. }), "the plane transaction was refused: {outcome:?}");
     w.set_member(MemberKey::LOGIC, 0);
@@ -426,7 +432,7 @@ pub fn tower_on(line: LineId, seed: u64, blobs: BlobStore, origin: Pos, standing
         ops,
         blobs: used,
     };
-    w.set_member(MemberKey::LOGIC, perm::EDIT);
+    w.set_member(MemberKey::LOGIC, perm::EDITOR);
     let (outcome, mut w) = w.dry_run_draft_state(Frame(0), &draft_in("pe.m1.tower.chain", line, seed), &tx);
     assert!(matches!(outcome, Outcome::Applied { .. }), "the tower transaction was refused: {outcome:?}");
     w.set_member(MemberKey::LOGIC, 0);
@@ -793,6 +799,24 @@ impl World {
         Ok(admitted)
     }
 
+    /// [`World::admission`] of a player a membership entry lets in: the table as that entry left it, with their row, and
+    /// then their body and hands.
+    pub fn admission_by(
+        &mut self,
+        gov: pe_seams::GovTable,
+        line: LineId,
+        member: MemberKey,
+        frame: Frame,
+        spawn: Pos,
+    ) -> Result<Admitted, crate::WorldError> {
+        let before = (!self.members.contains_key(&member)).then(|| self.members.clone());
+        self.set_gov(gov);
+        if let Some(before) = before {
+            self.members_changed_from(before);
+        }
+        self.admission_of(line, member, 0, frame, spawn)
+    }
+
     /// [`World::admission`]'s work.
     fn admission_of(
         &mut self,
@@ -813,7 +837,7 @@ impl World {
             Err(e) => {
                 // A returning key keeps its own row (and the map isn't copied for it).
                 if !self.members.contains_key(&member) {
-                    self.set_member(member, perms);
+                    self.set_member_since(member, perms, frame);
                 }
                 Ok(Admitted { hands: None, spawn_failed: Some(e) })
             }
@@ -912,7 +936,9 @@ impl World {
             w.insert(id, Hand { owner: member, side: side as u32, strength, ..Hand::default() })?;
             w.insert(id, SimSize { metres: 1.0 })?;
         }
-        w.set_member(member, returning.unwrap_or(perms));
+        if returning.is_none() {
+            w.set_member_since(member, perms, frame);
+        }
         Ok((Some(w), ids))
     }
 }

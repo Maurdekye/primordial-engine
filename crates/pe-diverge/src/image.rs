@@ -230,7 +230,7 @@ impl Diverge {
             replica.keep_diff_base(Some(at.frame));
             self.diff_pin = Some(at.frame);
         }
-        self.start_pull(Key::new(at.line, at.frame), heads, at.root, vec![donor], replica, now);
+        self.start_pull(Key::new(at.line, at.frame), heads, at.root, vec![donor], history, replica, now);
     }
 
     /// (M2 F6) An ask for my world at `frame` refused while I take one myself, from a member I'm desynced with: it was

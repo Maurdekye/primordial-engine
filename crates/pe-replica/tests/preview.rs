@@ -71,8 +71,8 @@ fn keys() -> TestKeys {
 fn world() -> World {
     let keys = keys();
     let mut world = pe_world::preset::ball_pit_with(7, BlobStore::default(), Pos::ORIGIN, 12);
-    world.set_member(keys.key(0), perm::EDIT);
-    world.set_member(keys.key(1), perm::EDIT);
+    world.set_member(keys.key(0), perm::EDITOR);
+    world.set_member(keys.key(1), perm::EDITOR);
     let h = ObjectId::from_u128(HAND);
     world.create(h, None, keys.key(1), pe_world::GENESIS).expect("the hand");
     world.insert(h, Transform::at(at(0))).expect("its transform");

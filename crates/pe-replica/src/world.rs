@@ -361,6 +361,14 @@ pub struct PhysicsSettings {
 
 // ---- what the replica writes ---------------------------------------------------------------------------------------
 
+/// The bodies of a saved state, as [`WorldModel::write_physics_since`] compares a few rows with them.
+pub trait SavedBodies {
+    /// The first `most` bodies after `after` (from the first with `None`), in id order.
+    fn after(&self, after: Option<ObjectId>, most: usize) -> Vec<ObjectId>;
+    /// A body's row; `None` for one that has none.
+    fn row(&self, id: ObjectId) -> Option<BodyStateRow>;
+}
+
 /// A bound body's `BodyState` row at a cut frame (replica.md 2.3): derived, hashed, never read by the step.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BodyStateRow {
@@ -399,6 +407,9 @@ pub fn apply_order<'a>(
     order.sort_by_key(|e| phase(e));
     order
 }
+
+/// A saved state's tree, owning the state ([`WorldModel::own_tree`]).
+pub type OwnedTree = Arc<dyn Tree + Send + Sync>;
 
 // ---- the trait -----------------------------------------------------------------------------------------------------
 
@@ -743,12 +754,40 @@ pub trait WorldModel: Send {
     /// every `BodyState` row: a body missing from `rows` has none afterwards. The root of a `save()` taken right after
     /// it, once restored, is the root taken then (rung 1 checks `Cv` that way).
     fn write_physics(&mut self, rows: &[(ObjectId, BodyStateRow)], global: Hash);
-    /// At cut `at` of a world with scripts, where no root is taken: [`WorldModel::write_physics`]'s rows but for their
-    /// digests, which stay as they were, as `physics_global` does. What a script reads of a body is written, and the same
-    /// bodies have a row. A `save()` carries that it was done ([`WorldModel::motion_at`]). A model without scripts, the
-    /// default, needs none.
+    /// The same rows as [`WorldModel::write_physics`] writes, from those of `last`, a state it was called for: `rows` are the
+    /// objects whose row may be another since, `None` for no row. What it doesn't name isn't looked at, but for a few rows
+    /// compared with `bodies`, going round. `false` if one was wrong, now or in an earlier check: [`WorldModel::write_physics`]
+    /// has to write them all. For a root taken off the live line: it refreshes no stored leaf hash.
+    #[must_use]
+    fn write_physics_since(
+        &mut self,
+        last: &Self::Saved,
+        rows: &[(ObjectId, Option<BodyStateRow>)],
+        global: Hash,
+        bodies: &dyn SavedBodies,
+    ) -> bool;
+    /// How much of what roots keep from one to the next was compared with what it stands for since this was last asked, in
+    /// this world and every copy of it, and how much of that was wrong (a fault; nothing is kept from then on).
+    fn take_kept_check(&self) -> (u64, u64);
+    /// At cut `at` where no root is taken: [`WorldModel::write_physics`]'s rows but for their digests, which stay as they
+    /// were, as `physics_global` does. What a script reads of a body is written, and the same bodies have a row. A `save()`
+    /// carries that it was done ([`WorldModel::motion_at`]). A model without scripts, the default, needs none.
     fn write_motion(&mut self, _rows: &[(ObjectId, BodyStateRow)], _at: Frame) {}
-    /// The cut of the last [`WorldModel::write_motion`] on this state's history.
+    /// [`WorldModel::write_motion`] where only these objects may have another row than they hold, `None` for no row.
+    fn write_motion_of(&mut self, _rows: &[(ObjectId, Option<BodyStateRow>)], _at: Frame) {}
+    /// Whether the rows are those `write_motion` would write from `rows` (the check of `write_motion_of`).
+    fn motion_is(&self, _rows: &[(ObjectId, BodyStateRow)]) -> bool {
+        true
+    }
+    /// Whether `id`'s row is the one `write_motion_of` would write from `row`.
+    fn motion_row_is(&self, _id: ObjectId, _row: Option<BodyStateRow>) -> bool {
+        true
+    }
+    /// The first `most` objects after `after` (from the first with `None`) that have such a row, in id order.
+    fn motion_rows_after(&self, _after: Option<ObjectId>, _most: usize) -> Vec<ObjectId> {
+        Vec::new()
+    }
+    /// The cut of the last [`WorldModel::write_motion`] or [`WorldModel::write_motion_of`] on this state's history.
     fn motion_at(&self) -> Option<Frame> {
         None
     }
@@ -757,6 +796,8 @@ pub trait WorldModel: Send {
 
     /// The root of the current state; at a cut frame, after `write_physics`.
     fn root(&self) -> Hash;
+    /// [`Self::root`] with nothing taken from an earlier root's making: the same value, for a check on what is kept.
+    fn root_anew(&self) -> Hash;
     /// The objects whose leaves the last `write_physics` refreshed, each with its leaf hash then (`None`: gone), in id
     /// order, taken once: every object written since the refresh before it (re-solve step 4, L4's live leaf log).
     /// Optional with [`Self::root_with`]: `None` (the default) runs every re-run job whole.
@@ -843,6 +884,9 @@ pub trait WorldModel: Send {
     fn restore(&mut self, saved: &Self::Saved);
     /// The S2 tree calls on a saved root.
     fn tree<'a>(&'a self, saved: &'a Self::Saved) -> Box<dyn Tree + 'a>;
+    /// [`Self::tree`], owning the state it reads. Building one goes over the whole world, so a state that is served
+    /// keeps its own.
+    fn own_tree(&self, saved: Self::Saved) -> OwnedTree;
     /// The state with no objects, no rows and empty world tables. Not genesis, which would bring the registry and the
     /// settings along. It is only ever an import base, for an import from empty (a joiner, or a replica that answered
     /// `Damaged` at the cut), never a state to step from (@world-model).

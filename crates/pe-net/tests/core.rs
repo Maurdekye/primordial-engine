@@ -1504,6 +1504,88 @@ fn a_link_degraded_long_after_joining_stays_open() {
     assert!(net.nodes[a].got.iter().any(|r| r.from == kb && r.bytes == Bytes::from_static(b"still here")));
 }
 
+/// The notes node `i`'s app was told, in order.
+fn notes(net: &Net, i: usize) -> Vec<(PeerId, Vec<u8>)> {
+    let note = |l: &Lifecycle| match l {
+        Lifecycle::Note { peer, bytes } => Some((*peer, bytes.clone())),
+        _ => None,
+    };
+    net.nodes[i].life.iter().filter_map(note).collect()
+}
+
+/// (6.11) Either side's app can tell the other something on a link that is up, whichever let the other in, and a note
+/// that overtakes the record that brings the link up for the other waits for it. Without a link there is nothing to tell
+/// it on.
+#[test]
+fn an_app_tells_the_other_side_s_app_a_note_once_the_link_is_up() {
+    let mut net = Net::new();
+    let a = net.add(1, "10.0.0.1:4433", true, "pe 0.1");
+    let b = net.add(2, "10.0.0.2:4433", false, "pe 0.1");
+    let (ka, kb) = (net.nodes[a].key, net.nodes[b].key);
+    assert!(!net.nodes[b].core.send_note(&ka, b"nobody there"));
+    let inv = net.invite(a);
+    let now = net.now;
+    net.nodes[b].core.dial(now, &inv);
+    net.run(100);
+    assert!(!net.nodes[b].core.send_note(&ka, b"not let in"), "nothing before the welcome");
+    net.admit_all(a);
+    // B is up a trip before A, which waits for B's up record: that comes 30 ms late, and B's note on time.
+    let (from_b, to_a) = (net.nodes[b].addr, net.nodes[a].addr);
+    let late = std::rc::Rc::new(std::cell::Cell::new(true));
+    let l = late.clone();
+    net.extra = Some(Box::new(move |_, f, t, _| if (f, t) == (from_b, to_a) && l.get() { 30 } else { 0 }));
+    for _ in 0..200 {
+        if !net.up(b, ka) {
+            net.run(1);
+        }
+    }
+    assert!(net.up(b, ka), "{:?}", net.nodes[b].life);
+    net.run(2); // Its up record is on the way.
+    late.set(false);
+    assert!(net.nodes[b].core.send_note(&ka, b"hello from b"));
+    net.run(15);
+    assert!(!net.up(a, kb) && notes(&net, a).is_empty(), "the note is there, and the up record isn't");
+    net.run(100);
+    assert!(net.nodes[a].core.send_note(&kb, &[7; 64]), "the longest");
+    assert!(!net.nodes[a].core.send_note(&kb, &[7; 65]), "one byte over");
+    net.run(100);
+    assert_eq!(notes(&net, a), [(kb, b"hello from b".to_vec())]);
+    assert_eq!(notes(&net, b), [(ka, vec![7; 64])]);
+    assert!(net.up(a, kb) && net.up(b, ka), "{:?} / {:?}", net.nodes[a].life, net.nodes[b].life);
+}
+
+/// (6.11) Streams come in any order: a note that a newer one overtook is dropped, so the last word stands. More than
+/// 64 in 10 s, or one over its bound, is a fault.
+#[test]
+fn an_overtaken_note_is_dropped_and_too_many_are_a_fault() {
+    let note = |n: u32, what: &[u8]| [&[0x84u8][..], &n.to_be_bytes(), what].concat();
+    let (mut net, a, b) = joined();
+    let (ka, kb) = (net.nodes[a].key, net.nodes[b].key);
+    for (n, what) in [(1, b"one"), (3, b"new"), (2, b"old"), (3, b"dup")] {
+        net.nodes[b].core.testing_send_record(&ka, note(n, what));
+        net.run(30);
+    }
+    assert_eq!(notes(&net, a), [(kb, b"one".to_vec()), (kb, b"new".to_vec())]);
+    for n in 5..65u32 {
+        net.nodes[b].core.testing_send_record(&ka, note(n, b""));
+        if n % 16 == 0 {
+            net.run(30);
+        }
+    }
+    net.run(300);
+    assert!(net.up(a, kb) && !faulted(&net.nodes[a], ""), "64 are taken: {:?}", net.nodes[a].life);
+    net.nodes[b].core.testing_send_record(&ka, note(65, b""));
+    net.run(100);
+    assert!(faulted(&net.nodes[a], "too many notes"), "{:?}", net.nodes[a].life);
+    for bad in [note(1, &[0; 65]), vec![0x84, 0, 0]] {
+        let (mut net, a, b) = joined();
+        let ka = net.nodes[a].key;
+        net.nodes[b].core.testing_send_record(&ka, bad);
+        net.run(100);
+        assert!(faulted(&net.nodes[a], "") && notes(&net, a).is_empty(), "{:?}", net.nodes[a].life);
+    }
+}
+
 /// `n` addresses nobody answers, in a block of their own.
 fn nowhere(block: u8, n: u8) -> Vec<SocketAddr> {
     (1..=n).map(|i| format!("198.51.{block}.{i}:4433").parse().unwrap()).collect()
@@ -3210,6 +3292,55 @@ fn an_introduction_of_a_new_game_is_kept_until_it_is_adopted() {
     net.nodes[c].core.adopt_game(now, kb, Some(NEW));
     net.run(300);
     assert_eq!(asked(&mut net, b2, kc).len(), 1, "C never dialled the new game: {:?}", net.nodes[c].life);
+}
+
+/// (@ticket:primordial-engine/two-players-never-get-their-direct-link-back-whe) C, out of touch while B left and was let in
+/// again, is introduced to B's new game and learns of the leaving and the admission one by one: B's key goes off its list
+/// and back on. C dials the new game then, by its tag and where it was introduced, whether the introduction came before
+/// the leaving (red before: it went with the leaving, and C dialled the old game, which nothing answers) or after it
+/// (red before: C knew the tag, but dialled B's old address). Without one it dials B's last address, as ever.
+#[test]
+fn a_player_let_in_again_is_dialled_at_the_game_it_was_introduced_with() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Introduced {
+        Before,
+        After,
+        Never,
+    }
+    for when in [Introduced::Before, Introduced::After, Introduced::Never] {
+        let (mut net, a, b) = with_an_old_game(false);
+        let (ka, kb) = (net.nodes[a].key, net.nodes[b].key);
+        let c = net.add(3, "10.0.0.3:4433", true, "pe 0.1");
+        let kc = net.nodes[c].key;
+        dial(&mut net, c, a);
+        net.nodes[b].core.note_tag(kc, [0; 4]);
+        for _ in 0..100 {
+            net.run(10);
+            [a, b, c].iter().for_each(|i| net.admit_all(*i));
+        }
+        assert!(net.up(c, kb), "C met B's old game: {:?}", net.nodes[c].life);
+        net.nodes[c].core.set_clock_members(vec![ka, kb]);
+        let b2 = new_game(&mut net, false, true);
+        let at = [net.nodes[b2].addr];
+        if when != Introduced::Never {
+            net.dead = vec![net.nodes[b].addr]; // the old game has ended
+        }
+        for step in [Introduced::Before, Introduced::After] {
+            if when == step {
+                net.nodes[a].core.testing_send_record(&kc, tagged(kb, NEW, &at));
+            }
+            net.run(300);
+            for i in [b, b2] {
+                assert!(asked(&mut net, i, kc).is_empty(), "{when:?}: dialled before B was let in again");
+            }
+            net.nodes[c].core.set_clock_members(vec![ka]);
+        }
+        net.nodes[c].core.set_clock_members(vec![ka, kb]);
+        net.run(300);
+        let (old, new) = (asked(&mut net, b, kc).len(), asked(&mut net, b2, kc).len());
+        let expected = if when == Introduced::Never { (1, 0) } else { (0, 1) };
+        assert_eq!((old, new), expected, "{when:?}: {:?}", net.nodes[c].life);
+    }
 }
 
 /// (@shader-lang) The same with a dial held beside the player's old link, which the app refuses or leaves without an

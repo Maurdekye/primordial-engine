@@ -114,8 +114,8 @@ fn keys() -> TestKeys {
 fn pit(balls: usize) -> (World, Vec<ObjectId>) {
     let keys = keys();
     let mut world = pe_world::preset::ball_pit_with(7, BlobStore::default(), Pos::ORIGIN, balls);
-    world.set_member(keys.key(0), perm::EDIT);
-    world.set_member(keys.key(1), perm::EDIT);
+    world.set_member(keys.key(0), perm::EDITOR);
+    world.set_member(keys.key(1), perm::EDITOR);
     let ids = (0..balls).map(|i| pe_world::preset::find(&world, &format!("Ball {i}")).expect("a ball")).collect();
     (world, ids)
 }
@@ -378,8 +378,8 @@ fn checked_hand(red: Red) -> ReachStats {
     let keys = keys();
     let mut world = pe_world::preset::ball_pit_with(7, BlobStore::default(), Pos::ORIGIN, 24);
     let spawn = Pos::ORIGIN.checked_add(pe_seams::Offset([0.0, 0.5, 0.0])).expect("in range");
-    let [left, _] = world.admit(LINE, keys.key(0), perm::ADMIN | perm::EDIT, Frame(0), spawn).expect("admitted");
-    world.set_member(keys.key(1), perm::EDIT);
+    let [left, _] = world.admit(LINE, keys.key(0), perm::ADMIN | perm::EDITOR, Frame(0), spawn).expect("admitted");
+    world.set_member(keys.key(1), perm::EDITOR);
     let ball = pe_world::preset::find(&world, "Ball 0").expect("a ball");
     let at = world.store().world_transform(ball).expect("placed").pos;
     let over = |dx: f64| at.checked_add(pe_seams::Offset([dx, 0.08, 0.0])).expect("in range");
@@ -455,7 +455,7 @@ fn checked_grab_range(red: Red, toward: bool) -> (ReachStats, bool) {
 fn grab_scene(red: Red, start: f64, push: (u64, u64, f32)) -> (ReachStats, bool) {
     let keys = keys();
     let mut world = pe_world::preset::ball_pit_with(7, BlobStore::default(), Pos::ORIGIN, 24);
-    world.set_member(keys.key(1), perm::EDIT);
+    world.set_member(keys.key(1), perm::EDITOR);
     // A long reach (400 + 50 mm slack), so the hand can be in grab range from 0.4 m over the ball. With the default
     // 100 mm the hand had to be within about 0.2 m, and there the physics' couplings already paired the resting hand
     // and ball in the replaced history (at 0.205 m too), so growth took the hand and the red couldn't fail [V,
@@ -469,7 +469,8 @@ fn grab_scene(red: Red, start: f64, push: (u64, u64, f32)) -> (ReachStats, bool)
     // resting ball's, so a grab is in range (0.51 m between centres) within 31.6 cm of x = 0.8 horizontally.
     world.insert(ball, pe_sim::Transform::local([start, y, 0.6])).expect("the ball");
     let at = |x: f64, y: f64| Pos::ORIGIN.checked_add(pe_seams::Offset([x, y, 0.6])).expect("in range");
-    let [left, _] = world.admit(LINE, keys.key(0), perm::ADMIN | perm::EDIT, Frame(0), at(1.5, 0.0)).expect("admitted");
+    let [left, _] =
+        world.admit(LINE, keys.key(0), perm::ADMIN | perm::EDITOR, Frame(0), at(1.5, 0.0)).expect("admitted");
     let mut a = EntryBuilder::on_line(&keys, 0, LINE);
     let mut b = EntryBuilder::new(&keys, 1);
     let mut entries: Vec<(u64, SignedEntry)> = Vec::new();
@@ -581,7 +582,7 @@ fn checked_player(red: Red) -> (ReachStats, f64) {
         rate: pe_seams::SimRate::DEFAULT,
         gravity: pe_world::GRAVITY,
         agree: b"pe-agree's settings".to_vec(),
-        members: vec![(keys.key(0), perm::ADMIN | perm::EDIT), (keys.key(1), perm::EDIT)],
+        members: vec![(keys.key(0), perm::ADMIN | perm::EDITOR), (keys.key(1), perm::EDITOR)],
     };
     let mut world = pe_world::preset::m1_session(&s, BlobStore::default()).expect("the plane");
     let body = world.body_of(keys.key(0)).expect("member 0's body");
@@ -740,7 +741,7 @@ fn script_scene(red: Red, reads_other: bool) -> (ReachStats, [ObjectId; 3]) {
     let keys = keys();
     let offset = 3.0;
     let mut world = World::new(1, BlobStore::default());
-    world.set_member(keys.key(0), perm::EDIT);
+    world.set_member(keys.key(0), perm::EDITOR);
     let id = |n: u128| ObjectId::from_u128(n);
     let at = |x: f64, y: f64| {
         pe_sim::Transform::at(Pos::ORIGIN.checked_add(pe_seams::Offset([x, y, 0.0])).expect("in range"))
@@ -791,7 +792,7 @@ fn script_scene(red: Red, reads_other: bool) -> (ReachStats, [ObjectId; 3]) {
             k0.next(Class::Edit, Frame(0), Bytes::from(tx(vec![Op::SetRow { id: Target::Existing(o), row }]).encode()));
         applied(&world.apply_edit(Frame(0), &e).0);
     }
-    world.set_member(keys.key(1), perm::EDIT);
+    world.set_member(keys.key(1), perm::EDITOR);
     let mut k1 = EntryBuilder::new(&keys, 1);
     // 1.5 N s: the world's push budget is 2 N s a second (InputSettings::push_budget, 2,000 mN s).
     let late = push(&mut k1, 20, a, [1.5, 0.0, 0.0]);

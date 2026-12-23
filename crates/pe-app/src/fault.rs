@@ -30,7 +30,7 @@ use std::sync::{Arc, OnceLock};
 
 use pe_replica::world::{
     BaseRowsRec, BodyKind, BodyRow, BodyStateRow, ClaimRow, CutRowsRec, Effects, EntryReads, HandRow, LogicFx,
-    PhysicalMark, PhysicsSettings, Place, PlayerRow, TableRowRec, Unbuildable, ViewChanged, ViewMark,
+    PhysicalMark, PhysicsSettings, Place, PlayerRow, SavedBodies, TableRowRec, Unbuildable, ViewChanged, ViewMark,
 };
 use pe_replica::{PeWorld, Phase, ScriptRunner, WorldModel};
 use pe_seams::{
@@ -464,14 +464,41 @@ impl WorldModel for FaultWorld {
     fn write_physics(&mut self, rows: &[(ObjectId, BodyStateRow)], global: Hash) {
         self.inner.write_physics(rows, global)
     }
+    fn write_physics_since(
+        &mut self,
+        last: &World,
+        rows: &[(ObjectId, Option<BodyStateRow>)],
+        global: Hash,
+        bodies: &dyn SavedBodies,
+    ) -> bool {
+        self.inner.write_physics_since(last, rows, global, bodies)
+    }
+    fn take_kept_check(&self) -> (u64, u64) {
+        self.inner.take_kept_check()
+    }
     fn write_motion(&mut self, rows: &[(ObjectId, BodyStateRow)], at: Frame) {
         self.inner.write_motion(rows, at)
+    }
+    fn write_motion_of(&mut self, rows: &[(ObjectId, Option<BodyStateRow>)], at: Frame) {
+        self.inner.write_motion_of(rows, at)
+    }
+    fn motion_is(&self, rows: &[(ObjectId, BodyStateRow)]) -> bool {
+        self.inner.motion_is(rows)
+    }
+    fn motion_row_is(&self, id: ObjectId, row: Option<BodyStateRow>) -> bool {
+        self.inner.motion_row_is(id, row)
+    }
+    fn motion_rows_after(&self, after: Option<ObjectId>, most: usize) -> Vec<ObjectId> {
+        self.inner.motion_rows_after(after, most)
     }
     fn motion_at(&self) -> Option<Frame> {
         self.inner.motion_at()
     }
     fn root(&self) -> Hash {
         self.inner.root()
+    }
+    fn root_anew(&self) -> Hash {
+        self.inner.root_anew()
     }
     fn save(&self) -> World {
         self.inner.save()
@@ -481,6 +508,9 @@ impl WorldModel for FaultWorld {
     }
     fn tree<'a>(&'a self, saved: &'a World) -> Box<dyn Tree + 'a> {
         self.inner.tree(saved)
+    }
+    fn own_tree(&self, saved: World) -> pe_replica::world::OwnedTree {
+        self.inner.own_tree(saved)
     }
     fn empty(&self) -> World {
         self.inner.empty()

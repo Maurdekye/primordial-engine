@@ -73,7 +73,7 @@ impl NodeUnderTest for Borrowed<'_> {
 }
 
 fn template() -> Template {
-    Template::Public { owners: vec![1, 2, 3], joiner: 1, joiner_perms: perm::EDIT }
+    Template::Public { owners: vec![1, 2, 3], joiner: 1, joiner_perms: perm::EDITOR }
 }
 
 fn frame_at(f: u64) -> u64 {

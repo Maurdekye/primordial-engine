@@ -25,7 +25,7 @@ pub mod spill;
 pub mod store;
 
 pub use node::log_keep::FREE_FLOOR as LOG_FREE_FLOOR;
-pub use node::{INGEST_BUDGET_NS, JoinBase, LEAVE, Node, NodeConfig, RateBudget, VoterRule, is_leave};
+pub use node::{INGEST_BUDGET_NS, JoinBase, LEAVE, Node, NodeConfig, RELINK_STALLED, RateBudget, VoterRule, is_leave};
 
 #[cfg(test)]
 mod journal_tests;

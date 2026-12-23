@@ -3,8 +3,9 @@
 //!
 //! - **The step** takes no root at a signature frame: it keeps the state there and owes it ([`Ring::owe`]), in a first
 //!   step and in a re-step alike.
-//! - **The floor passes the frame:** no rollback reaches it any more. The kept state goes to a thread, which builds the
-//!   physics and the world from it, writes the rows there and takes the root, as the step did. It is the same root.
+//! - **The floor passes the frame:** no rollback reaches it any more. The kept state goes to a thread, which reads the
+//!   physics' hash and rows from it, writes them into a copy of the world and takes the root, as the step did. It is the
+//!   same root. No physics is built, and what rested since the last signature isn't hashed again ([`saved_rows`]).
 //! - **The next [`ReplicaImpl::sig_points`]** puts the root into the frame's record, which is then signed by the rules it
 //!   always was. While its root is under way the frame isn't due.
 //! - **A result belongs to a record,** not to a frame: each job has a number, and the record holds the number of the job
@@ -16,7 +17,8 @@
 //!
 //! **The check** ([`ReplicaImpl::with_sig_check`], and every debug build) takes each root in the step as well and compares
 //! them. It keeps the state first and takes that root on a clone of the world, so the thread still gets the state a
-//! machine without the check gives it, its rows unwritten.
+//! machine without the check gives it, its rows unwritten. Its root takes nothing from an earlier one's making
+//! ([`WorldModel::root_anew`]), so a wrong kept node shows as a difference.
 
 use pe_physics::RegistrySnapshot;
 
@@ -27,13 +29,14 @@ const TENTH: u64 = 10;
 
 /// Where a job runs: on a thread of its own (with what it runs first there), or, `None`, at once on this one.
 type Thread = Option<Option<fn()>>;
-type Slot = Arc<std::sync::Mutex<Option<Hash>>>;
+type Slot<S> = Arc<std::sync::Mutex<Option<(Hash, Option<Rooted<S>>)>>>;
+type Start<W> = fn(Seed<W>, Thread) -> std::io::Result<Started<<W as WorldModel>::Saved>>;
 
 /// What the replica needs `W: Clone + 'static` for.
 struct Makings<W: WorldModel> {
     thread: Thread,
     world: fn(&W) -> W,
-    start: fn(Seed<W>, Thread) -> std::io::Result<Started>,
+    start: Start<W>,
 }
 
 /// A job's makings, `Send`: a clone of the world model, the copy-on-write save and the shared image.
@@ -43,6 +46,8 @@ struct Seed<W: WorldModel> {
     world: W,
     saved: W::Saved,
     image: Arc<Keyframe>,
+    /// The last job's state, taken as this one starts.
+    last: Option<Rooted<W::Saved>>,
     registry: Arc<RegistrySnapshot>,
     engine: PhysicsConfig,
     #[cfg(test)]
@@ -66,16 +71,16 @@ pub(super) struct Expected {
     live: bool,
 }
 
-struct Started {
-    out: Slot,
+struct Started<S> {
+    out: Slot<S>,
     stop: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
-struct Running {
+struct Running<S> {
     job: u64,
     frame: Frame,
-    started: Started,
+    started: Started<S>,
 }
 
 /// The signature roots' state in the live replica.
@@ -84,10 +89,10 @@ pub(super) struct SigRoots<W: WorldModel> {
     check: bool,
     /// The last job's number.
     jobs: u64,
-    running: Option<Running>,
+    running: Option<Running<W::Saved>>,
+    /// What the next job starts from. It holds what changed since in memory twice, and what rests once.
+    pub(super) last: Option<Rooted<W::Saved>>,
     waiting: Option<Seed<W>>,
-    /// The physics world's geometry as last copied, with the epoch and the length it had then: it only grows.
-    registry: Option<(u64, usize, Arc<RegistrySnapshot>)>,
     #[cfg(test)]
     pub(super) fault: Option<Fault>,
 }
@@ -99,8 +104,8 @@ impl<W: WorldModel> SigRoots<W> {
             check: cfg!(debug_assertions),
             jobs: 0,
             running: None,
+            last: None,
             waiting: None,
-            registry: None,
             #[cfg(test)]
             fault: None,
         }
@@ -118,18 +123,8 @@ impl<W: WorldModel> SigRoots<W> {
     }
 }
 
-/// `world`'s root with the rows of `physics` written, as a cut's step takes it ([`ReplicaImpl::take_root_at`]). `None`
-/// where the physics can't be read, or once `stop` is set.
-fn root_of<W: WorldModel>(world: &mut W, physics: &PhysicsWorld, stop: &AtomicBool) -> Option<Hash> {
-    let stopped = || stop.load(Ordering::Acquire);
-    let rows = body_rows(physics, &world.hands()).ok().filter(|_| !stopped())?;
-    let global = Hash(physics.physics_hash().ok()?);
-    world.write_physics(&rows, global);
-    (!stopped()).then(|| world.root())
-}
-
 impl<W: WorldModel> Seed<W> {
-    fn run(mut self, stop: &AtomicBool) -> Option<Hash> {
+    fn run(mut self, stop: &AtomicBool) -> Option<(Hash, Option<Rooted<W::Saved>>)> {
         #[cfg(test)]
         match self.fault.take() {
             Some(Fault::Panic) => panic!("a test's job"),
@@ -144,14 +139,21 @@ impl<W: WorldModel> Seed<W> {
             return None;
         }
         self.world.restore(&self.saved);
-        let settings = self.world.settings();
-        let config = physics_config(self.engine, &settings, settings.rate).ok()?;
-        let physics = PhysicsWorld::from_keyframe_with(config, &self.image, &self.registry).ok()?;
-        root_of(&mut self.world, &physics, stop)
+        // From the saved state alone, and only for the bodies that changed since the last signature. A whole keyframe, of a
+        // world that mostly moves, has nothing to share.
+        let rooted = write_saved_rows(&mut self.world, &self.image, self.last.as_ref());
+        if rooted.is_none() {
+            let settings = self.world.settings();
+            let config = physics_config(self.engine, &settings, settings.rate).ok()?;
+            let physics = PhysicsWorld::from_keyframe_with(config, &self.image, &self.registry).ok()?;
+            let (rows, global) = live_rows(&physics, &self.world.hands())?;
+            self.world.write_physics(&rows, global);
+        }
+        (!stop.load(Ordering::Acquire)).then(|| (self.world.root(), rooted))
     }
 }
 
-fn start<W: WorldModel + 'static>(seed: Seed<W>, thread: Thread) -> std::io::Result<Started>
+fn start<W: WorldModel + 'static>(seed: Seed<W>, thread: Thread) -> std::io::Result<Started<W::Saved>>
 where
     W::Saved: 'static,
 {
@@ -209,6 +211,12 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self
     }
 
+    /// Whether each physics world a swap is handed is compared with one built anew ([`ReplicaConfig::check_handed`]).
+    pub fn with_handed_check(mut self, check: bool) -> Self {
+        self.config.check_handed = check;
+        self
+    }
+
     /// Whether signature frames' roots are taken off the step.
     pub(super) fn sig_roots_on(&self) -> bool {
         self.sig_roots.makings.is_some() && self.config.skip_unsigned_roots && !self.config.masked_jobs
@@ -219,7 +227,10 @@ impl<W: WorldModel> ReplicaImpl<W> {
     pub(super) fn sig_expect(&mut self, at: Frame) {
         let Some(makings) = self.sig_roots.makings.as_ref().filter(|_| self.sig_roots.check) else { return };
         let mut world = (makings.world)(&self.world);
-        let root = root_of(&mut world, &self.physics, &AtomicBool::new(false));
+        let root = live_rows(&self.physics, &world.hands()).map(|(rows, global)| {
+            world.write_physics(&rows, global);
+            world.root_anew()
+        });
         if let Some(state) = self.sig_heads.get_mut(&at) {
             state.expect = root.map(|root| Expected { root, live: true });
         }
@@ -248,7 +259,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
             world,
             saved: key.world,
             image: key.image,
-            registry: self.sig_registry(),
+            last: None,
+            registry: Arc::new(self.physics.registry_snapshot()),
             engine: self.config.physics,
             #[cfg(test)]
             fault: self.sig_roots.fault.clone(),
@@ -278,20 +290,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
         }
     }
 
-    /// The physics world's geometry, copied again only once it has grown or an import has replaced it.
-    fn sig_registry(&mut self) -> Arc<RegistrySnapshot> {
-        let now = (self.epoch, self.physics.registry_len());
-        if let Some((epoch, len, registry)) = &self.sig_roots.registry
-            && (*epoch, *len) == now
-        {
-            return registry.clone();
-        }
-        let registry = Arc::new(self.physics.registry_snapshot());
-        self.sig_roots.registry = Some((now.0, now.1, registry.clone()));
-        registry
-    }
-
-    fn start_sig_job(&mut self, seed: Seed<W>) {
+    fn start_sig_job(&mut self, mut seed: Seed<W>) {
+        seed.last = self.sig_roots.last.take();
         let Some((start, thread)) = self.sig_roots.makings.as_ref().map(|m| (m.start, m.thread)) else { return };
         let (job, frame) = (seed.job, seed.frame);
         match start(seed, thread) {
@@ -306,9 +306,11 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// Takes a finished job's root, and starts the one that waits.
     pub(super) fn sig_roots_poll(&mut self) {
         // Only an ended thread is taken, so nothing here waits for one; one without a root couldn't have it, or panicked.
-        let ended = |r: &mut Running| r.started.handle.as_ref().is_none_or(|h| h.is_finished());
+        let ended = |r: &mut Running<W::Saved>| r.started.handle.as_ref().is_none_or(|h| h.is_finished());
         let Some(r) = self.sig_roots.running.take_if(ended) else { return };
-        let root = r.started.out.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let (root, last) = r.started.out.lock().unwrap_or_else(|e| e.into_inner()).take().unzip();
+        // After a job that came to nothing the next one starts afresh.
+        self.sig_roots.last = last.flatten();
         self.sig_root_done(r.job, r.frame, root);
         if let Some(seed) = self.sig_waiting() {
             self.start_sig_job(seed);

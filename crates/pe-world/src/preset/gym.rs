@@ -38,7 +38,7 @@ pub fn gym_on(line: LineId, seed: u64, blobs: BlobStore, origin: Pos) -> World {
     let mut w = plane_on(line, seed, blobs.clone(), origin);
     w.set_player_kind(PlayerKind::Physical);
     let tx = transaction(&blobs, origin);
-    w.set_member(MemberKey::LOGIC, perm::EDIT);
+    w.set_member(MemberKey::LOGIC, perm::EDITOR);
     let (outcome, mut w) = w.dry_run_draft_state(Frame(0), &draft_in("pe.a4.gym.chain", line, seed), &tx);
     assert!(matches!(outcome, Outcome::Applied { .. }), "the gym's transaction was refused: {outcome:?}");
     w.set_member(MemberKey::LOGIC, 0);

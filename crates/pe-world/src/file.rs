@@ -20,6 +20,12 @@ pub const MAX_FILE: u64 = 16 << 20;
 const MAGIC: [u8; 4] = *b"PEF1";
 const HEADER: usize = 4 + 8;
 
+/// Whether field `f`'s blobs are files' manifests: what it takes says so (3.6a).
+pub fn takes_files(f: &pe_sim::FieldDesc) -> bool {
+    use pe_sim::LinkType::{File, Sound, Texture2D};
+    matches!(f.link, Some(File | Sound | Texture2D))
+}
+
 /// The components whose blobs are files' manifests: every blob field of theirs holds manifests only (`File.content`,
 /// `Sound.asset`, `Picture.content`, each of `Playlist.clips`), and no other component's ever does.
 pub fn holds_file(c: ComponentId) -> bool {

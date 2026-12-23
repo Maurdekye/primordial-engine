@@ -73,6 +73,7 @@ const K_HELLO: u8 = 0x80;
 const K_WELCOME: u8 = 0x81;
 const K_UP: u8 = 0x82;
 const K_RENDEZVOUS: u8 = 0x83;
+const K_NOTE: u8 = 0x84;
 /// The datagram payload before quinn reports one (QUIC's minimum path MTU, transport.md 3.6).
 const MIN_DGRAM: usize = 1162;
 
@@ -257,6 +258,9 @@ pub enum Lifecycle {
     /// again. Never raised for a link the peer dialled, nor for a dial to an address another machine saw it at (an
     /// introduction, a redial), since its router may have opened that port only for a while.
     Reached { peer: PeerId, addr: SocketAddr },
+    /// The peer's app says this now (6.11, [`Core::send_note`]), in place of any note it sent before on this link. At
+    /// most [`MAX_NOTE`] bytes, the peer's own word: its key is proven, what it says isn't.
+    Note { peer: PeerId, bytes: Vec<u8> },
     /// (Q6) A browse connection's news (6.9).
     Browse(BrowseEvent),
 }
@@ -424,6 +428,11 @@ struct Conn {
     early_welcome: Option<Vec<u8>>,
     /// Rendezvous records that overtook the peer's welcome, held until it comes (6.7): at most [`R_RDV`].
     early_rdv: Vec<Vec<u8>>,
+    /// The number of the last note sent to the peer, and of the newest one taken from it (6.11).
+    note_out: u32,
+    note_in: u32,
+    /// When the window its notes are counted in began, and how many came in it ([`R_NOTE`]).
+    notes: (HostTime, u32),
     /// `L_msg` and `L_bulk`, the bounds of incoming lane streams.
     limits: (usize, usize),
 }
@@ -451,6 +460,9 @@ fn game_of(
 /// `T_rdv` and `R_rdv`: at most `R_rdv` rendezvous records from one peer per `T_rdv` (6.7).
 const T_RDV: Duration = Duration::from_secs(10);
 const R_RDV: u32 = 64;
+/// The longest note one app gives the other (6.11), and how many a peer may send per [`T_RDV`].
+pub const MAX_NOTE: usize = 64;
+const R_NOTE: u32 = 64;
 /// The mesh and rendezvous dials (addresses) queued or under way past which a rendezvous record adds none (6.7).
 const MAX_RDV_DIALS: usize = 64;
 
@@ -995,8 +1007,17 @@ impl Core {
         let now = self.now;
         let me = self.me();
         let next: BTreeSet<PeerId> = members.iter().copied().collect();
-        let views: BTreeMap<PeerId, LinkView> =
+        let mut views: BTreeMap<PeerId, LinkView> =
             self.presence.members().union(&next).map(|k| (*k, self.link_view(k))).collect();
+        // (M3 A8, 1i) With a member that leaves the list, its game known here ends. If a member introduced another of its
+        // since, that is the one to dial once the key is back: its tag, and its addresses first. No introduction comes
+        // again, and a dial that names the ended game's tag is dropped without an answer (6.1).
+        for (k, v) in views.iter_mut().filter(|(k, _)| !next.contains(k)) {
+            if let Some((tag, told)) = self.told_games.remove(k) {
+                self.tags.insert(*k, tag);
+                crate::presence::put_first(&mut v.addrs, told);
+            }
+        }
         let actions = self.presence.update(me, &next, |k| views.get(k).cloned().unwrap_or_default());
         self.members = next;
         let mut moved = false;
@@ -2019,6 +2040,22 @@ impl Core {
         self.dials.retain(|d| d.2 != k || !d.3.is_empty());
     }
 
+    /// Tell the app of `peer` something, at most [`MAX_NOTE`] bytes, in place of what was said before (6.11). Only on a
+    /// link that is up: the app says it again when one comes up. Whether it was sent.
+    pub fn send_note(&mut self, peer: &PeerId, bytes: &[u8]) -> bool {
+        let Some(c) = self.peers.get(peer).and_then(|h| self.conns.get_mut(h)) else { return false };
+        if c.closed || !(c.open_send && c.open_recv) || bytes.len() > MAX_NOTE {
+            return false;
+        }
+        c.note_out += 1;
+        let mut b = vec![K_NOTE];
+        b.extend_from_slice(&c.note_out.to_be_bytes());
+        b.extend_from_slice(bytes);
+        open_stream(c, 2, b.into());
+        self.dirty = true;
+        true
+    }
+
     /// A member introduces each newly up peer to its other up peers, and them to it (6.7). `true` if it did.
     fn introduce(&mut self) -> bool {
         let up = |c: &Conn| c.state == LinkState::Up && !c.closed && c.peer.is_some();
@@ -2629,6 +2666,32 @@ impl Core {
                     self.on_stream(now, t, h, r);
                 }
             }
+            K_NOTE => {
+                // As an introduction, it may overtake the welcome or the up record it follows.
+                if c.member && c.admitted && !c.welcomed && !c.open_send && c.early_rdv.len() < R_RDV as usize {
+                    c.early_rdv.push(bytes);
+                    return;
+                }
+                if !(c.open_send && c.open_recv) {
+                    return fault(c, t, Some(peer), &mut self.lifecycle, "a note before the welcome".into());
+                }
+                if now >= c.notes.0.plus(T_RDV) {
+                    c.notes = (now, 0);
+                }
+                c.notes.1 += 1;
+                if c.notes.1 > R_NOTE {
+                    return fault(c, t, Some(peer), &mut self.lifecycle, "too many notes".into());
+                }
+                let Some((n, said)) = body.split_first_chunk::<4>() else {
+                    return fault(c, t, Some(peer), &mut self.lifecycle, "a note without its number".into());
+                };
+                // Streams aren't ordered: one that a newer note overtook says nothing any more.
+                let n = u32::from_be_bytes(*n);
+                if n > c.note_in {
+                    c.note_in = n;
+                    self.lifecycle.push_back(Lifecycle::Note { peer, bytes: said.to_vec() });
+                }
+            }
             K_RENDEZVOUS => {
                 // Only a member introduces (6.7), and only once the link is up: its word is what starts a dial.
                 // A peer is a member if it welcomed me (only members send welcomes) or the app lists it.
@@ -2712,7 +2775,12 @@ impl Core {
                 // and so is an address I'm already dialling it at. Not the others: a joiner is always dialling what its
                 // welcome lists, which may be only the member's addresses at home, and the introduction names the one
                 // that works. At most `MAX_RDV_DIALS` dials wait at once.
-                if key == me || self.live(&key) || self.presence.is_removed(&key) {
+                // A removed key isn't dialled, but where it is now is kept for its return.
+                if self.presence.is_removed(&key) {
+                    self.presence.told(&key, addrs);
+                    return;
+                }
+                if key == me || self.live(&key) {
                     return;
                 }
                 let room = MAX_RDV_DIALS.saturating_sub(self.pending_dials());
@@ -3019,6 +3087,9 @@ impl Conn {
             in_flight: BTreeMap::new(),
             early_welcome: None,
             early_rdv: Vec::new(),
+            note_out: 0,
+            note_in: 0,
+            notes: (HostTime(0), 0),
             limits: (lanes.l_msg, lanes.l_bulk),
         }
     }
@@ -3036,7 +3107,7 @@ fn addresses(c: &Conn) -> Vec<SocketAddr> {
 }
 
 /// The duplicate tag (6.2): a TLS exporter value, the same on both sides of a connection and unique to it.
-fn dup_tag(q: &Connection) -> [u8; 16] {
+pub(crate) fn dup_tag(q: &Connection) -> [u8; 16] {
     let mut o = [0xff; 16];
     // rustls exports from any TLS 1.3 session once the handshake is complete, which it is here. Were it ever to
     // fail, both tags would be all-ones and the rule would fall back to keeping the connection already held.
@@ -3045,7 +3116,7 @@ fn dup_tag(q: &Connection) -> [u8; 16] {
     o
 }
 
-fn peer_key(q: &Connection) -> Option<PeerId> {
+pub(crate) fn peer_key(q: &Connection) -> Option<PeerId> {
     let certs =
         q.crypto_session().peer_identity()?.downcast::<Vec<rustls::pki_types::CertificateDer<'static>>>().ok()?;
     peer_id_of(certs.first()?.as_ref()).map(MemberKey)
@@ -3264,6 +3335,7 @@ fn read_stream(c: &mut Conn, id: StreamId) -> Option<Result<Vec<u8>, String>> {
                         K_WELCOME => 1 + MAX_WELCOME,
                         K_UP => 1,
                         K_RENDEZVOUS => 1 + MAX_RENDEZVOUS,
+                        K_NOTE => 1 + 4 + MAX_NOTE,
                         0 | 1 => 1 + 8 + lanes_msg.0,
                         3 | 4 => 1 + 8 + lanes_msg.1,
                         k => {

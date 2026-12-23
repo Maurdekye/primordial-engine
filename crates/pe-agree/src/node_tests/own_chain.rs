@@ -43,7 +43,7 @@ fn present(s: &Sim) -> Frame {
 
 /// The world at `g`, to start again from.
 fn world_at(s: &Sim, g: Frame) -> crate::JoinBase {
-    let table = Agreement::present_roles(&s.nodes[0]);
+    let table = Agreement::present_table(&s.nodes[0]);
     crate::JoinBase { frame: g, table, heads: super::admission::heads_below(s, &[0, 1, 2], g) }
 }
 
@@ -215,7 +215,7 @@ fn a_re_base_the_log_on_disk_covers_leaves_every_chain_linked() {
     let nodes = std::mem::take(&mut s.nodes);
     s.nodes = nodes.into_iter().map(with_log).collect();
     s.run(8_000);
-    let table = Agreement::present_roles(&s.nodes[0]);
+    let table = Agreement::present_table(&s.nodes[0]);
     let g = Frame(present(&s).0 - 60);
     let _ = super::remove::remove(&mut s, 0, 3, RemoveReason::Admin);
     s.run(20_000);
@@ -272,7 +272,7 @@ fn a_re_base_forward_and_then_back_below_it_loses_nothing() {
     s.run(25_000);
     let forward = Frame(present(&s).0 - 10);
     s.cut_off = None;
-    let table = Agreement::present_roles(&s.nodes[0]);
+    let table = Agreement::present_table(&s.nodes[0]);
     // Its own chain as it holds it, the others' as they do.
     let heads = super::admission::heads_below(&s, &[0, 1, 2], forward);
     s.nodes[2].rebase(crate::JoinBase { frame: forward, table, heads });

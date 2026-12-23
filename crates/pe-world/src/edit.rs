@@ -198,6 +198,10 @@ pub enum Op {
     SetFieldMode { id: Target, component: ComponentId, field: u16, mode: Option<crate::per_player::ModeRow> },
     /// `SetField` with whose value it sets ([`Scope`]; logic.md 7.4). A plain `SetField` is [`Scope::ByMode`].
     SetFieldIn { id: Target, component: ComponentId, instance: u16, field: u16, value: Vec<u8>, scope: Scope },
+    /// Points element `element` of the `ObjectRef` field `field` at `to` (3.2): an existing object, one this transaction
+    /// creates, also in a later op, or nothing (`Root`). `Invalid` if no op of the transaction creates `New(k)`. Nothing
+    /// is checked about an existing object, which may be gone by now: a link to a missing object counts as empty.
+    SetLink { id: Target, component: ComponentId, instance: u16, field: u16, element: u32, to: Target },
     /// The inverse of an edit that set a member's own per-player value (logic.md 7.4): `member`'s feed row of the
     /// field back to `row`, or removed. Only `member`'s own entry applies it, so no one sets another's input.
     RestoreFeed {
@@ -515,7 +519,7 @@ impl Transaction {
                             w.u8(crate::tree::field_byte(f));
                             w.u32(f.offset);
                             w.u32(f.count);
-                            w.text(&f.unit);
+                            w.text(f.note());
                         }
                     }
                     w.len(modes.len());
@@ -591,6 +595,15 @@ impl Transaction {
                     w.u16(*field);
                     w.bytes(value);
                     w.u8(scope.code());
+                }
+                Op::SetLink { id, component, instance, field, element, to } => {
+                    w.u8(18);
+                    w.target(*id);
+                    w.u128(component.0);
+                    w.u16(*instance);
+                    w.u16(*field);
+                    w.u32(*element);
+                    w.target(*to);
                 }
                 Op::RestoreFeed { id, component, field, member, row } => {
                     w.u8(15);
@@ -829,8 +842,8 @@ impl<'a> R<'a> {
                             let (kind, color) = crate::tree::field_of_byte(self.u8()?)?;
                             let offset = self.u32()?;
                             let count = self.u32()?;
-                            let unit = self.text(u16::MAX as usize)?;
-                            let mut f = FieldDesc::new(&fname, kind, offset as usize, count).with_unit(&unit);
+                            let note = self.text(u16::MAX as usize)?;
+                            let mut f = FieldDesc::new(&fname, kind, offset as usize, count).with_note(&note)?;
                             f.color = color;
                             fields.push(f);
                         }
@@ -941,6 +954,14 @@ impl<'a> R<'a> {
                     };
                     Op::RestoreFeed { id, component, field, member, row }
                 }
+                18 => Op::SetLink {
+                    id: self.target()?,
+                    component: self.component()?,
+                    instance: self.u16()?,
+                    field: self.u16()?,
+                    element: self.u32()?,
+                    to: self.target()?,
+                },
                 _ => return None,
             });
         }

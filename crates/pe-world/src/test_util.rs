@@ -24,6 +24,8 @@ pub enum Kind {
     Field,
     /// The governance table (a member's permission bits).
     Governance,
+    /// The table of roles (the frame a member came in at).
+    Roles,
     /// The claims table (a hold's expiry).
     Claim,
     /// A script component row (logic state).
@@ -50,15 +52,18 @@ pub enum Kind {
     Feed,
     /// The pinned cycle breaks (logic.md 3.5): a pin's row.
     CyclePin,
+    /// The guests' counts (7.8a): how many things one has made.
+    Guests,
     /// A row's edit version alone (7.3), its bytes unchanged: hashed in the object's leaf, read by preconditions and
     /// merges, and the damage a repair comparing only row bytes would miss (@chunks-reviewer).
     RowVersion,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 16] = [
+    pub const ALL: [Kind; 18] = [
         Kind::Field,
         Kind::Governance,
+        Kind::Roles,
         Kind::Claim,
         Kind::LogicState,
         Kind::ModuleVersion,
@@ -72,6 +77,7 @@ impl Kind {
         Kind::FieldMode,
         Kind::Feed,
         Kind::CyclePin,
+        Kind::Guests,
         Kind::RowVersion,
     ];
 }
@@ -91,8 +97,8 @@ pub fn five_kinds() -> World {
     let (a, b) = (MemberKey([1; 32]), MemberKey([2; 32]));
     let (lamp, hand, gone) = (ObjectId::from_u128(100), ObjectId::from_u128(101), ObjectId::from_u128(102));
     let mut w = World::new(1, BlobStore::default());
-    w.set_member(a, perm::EDIT);
-    w.set_member(b, perm::EDIT);
+    w.set_member(a, perm::EDITOR);
+    w.set_member(b, perm::EDITOR);
     for id in [lamp, hand, gone] {
         w.create(id, None, a, GENESIS).expect("fresh id");
         w.insert(id, Transform::at(Pos::ORIGIN)).expect("live object");
@@ -100,6 +106,10 @@ pub fn five_kinds() -> World {
     // A hand is an object with a `Hand` row; without one the input stage drops its pack on the next frame
     // (@diverge-eng).
     w.insert(hand, Hand { owner: a, ..Hand::default() }).expect("live object");
+    // The lamp counts as a guest's.
+    let before = w.store().clone();
+    w.mark_made(&[lamp]);
+    w.settle_guests(&before, [lamp]);
     let stone = crate::apply::tombstone_of(&w.store, gone, EntryRef(Hash([11; 32])), Frame(3), Frame(3603), None, 2);
     w.store.destroy(gone).expect("live object");
     Arc::make_mut(&mut w.tombstones).insert(gone, stone);
@@ -148,7 +158,8 @@ pub fn five_kinds() -> World {
         components,
         activate_at: Frame(1),
         faulted: None,
-        born: Frame(1),
+        born: 1,
+        changed: 1,
         local: false,
     };
     let pending = PendingCommit {
@@ -184,6 +195,21 @@ pub fn five_kinds() -> World {
     w
 }
 
+/// Moves the first object that has a transform, and keeps the hash it had: a row that changed with nobody noting it. The
+/// world's tree reads as before, and only a new hash of the row shows it ([`World::verify_tree_cache`]). `None` if no
+/// object has a kept hash.
+pub fn move_unnoticed(w: &mut World) -> Option<ObjectId> {
+    let leaf = |s: &pe_sim::SimStore, id| crate::tree::leaf_in(s, id).expect("a live object has a record").0;
+    w.store.refresh_hashes(leaf);
+    let id = w.store.objects().find(|&id| w.store.get::<Transform>(id).is_some())?;
+    let kept = w.store.cached_hash(id)?;
+    let mut t = *w.store.get::<Transform>(id)?;
+    t.pos[0] += 0.001;
+    w.store.insert(id, t).ok()?;
+    w.store.refresh_hashes(|s, i| if i == id { kept } else { leaf(s, i) });
+    Some(id)
+}
+
 /// Damages one record of `kind` in `w` and returns the leaf that now differs from an undamaged twin; `None` if `w`
 /// has nothing of that kind. Each damage is small and keeps the record well-formed:
 /// - `Field`: the first object with a `Transform` moves 1 mm along x;
@@ -197,6 +223,7 @@ pub fn five_kinds() -> World {
 /// - `Registry`: the first script component's registering asset has its last byte's lowest bit flipped;
 /// - `Cooldown`: the first cooldown ends one frame later;
 /// - `Tombstone`: the first tombstone expires one frame later;
+/// - `Roles`: the first member came in one frame later;
 /// - `HandPack`: the first pending hand pack's stamp is one frame later;
 /// - `PushWindow`: the first member's newest push grows by 0.001 N·s;
 /// - `FieldMode`: the first field modes row's selector becomes the owner;
@@ -216,6 +243,14 @@ pub fn divergence(w: &mut World, kind: Kind) -> Option<LeafKey> {
             let (&key, &perms) = w.members.iter().next()?;
             Arc::make_mut(&mut w.members).insert(key, perms ^ perm::AGENT);
             Some(LeafKey::Table(table::GOVERNANCE))
+        }
+        Kind::Roles => {
+            let (&key, &perms) = w.members.iter().next()?;
+            let since = w.gov.members().get(&key)?.since;
+            let gov = Arc::make_mut(&mut w.gov);
+            gov.set_rights(key, 0, since);
+            gov.set_rights(key, perms, pe_core::Frame(since.0 + 1));
+            Some(LeafKey::Table(table::ROLES))
         }
         Kind::Claim => {
             let object = *w.claims.keys().next()?;
@@ -292,6 +327,10 @@ pub fn divergence(w: &mut World, kind: Kind) -> Option<LeafKey> {
             *Arc::make_mut(&mut w.cycle_pins).get_mut(&k)? = crate::cycle_pins::PinRow::Kept;
             Some(LeafKey::Table(table::CYCLE_PINS))
         }
+        Kind::Guests => {
+            Arc::make_mut(&mut w.guests).members.values_mut().next()?.parts += 1;
+            Some(LeafKey::Table(table::GUESTS))
+        }
         Kind::RowVersion => {
             let c = ComponentId::TRANSFORM;
             let id = w.store.objects().find(|&id| w.store.row_version(c, id).is_some())?;
@@ -334,6 +373,27 @@ pub fn format_1(c: &crate::content::Content) -> Vec<u8> {
 /// without 256 MiB of state. Each test runs on its own thread, so it leaks into no other.
 pub fn set_record_limit(bytes: usize) {
     crate::tree::RECORD_LIMIT.with(|c| c.set(bytes));
+}
+
+/// A component of links to objects, for tests: `to`, then `two`, an array of two.
+pub fn link_desc() -> pe_sim::ComponentDesc {
+    use pe_sim::{ComponentDesc, ComponentId, FieldDesc, FieldKind::ObjectRef};
+    let fields = vec![FieldDesc::new("to", ObjectRef, 0, 1), FieldDesc::new("two", ObjectRef, 16, 2)];
+    ComponentDesc::new(ComponentId(ComponentId::FIRST_USER + 7), "Links", fields).expect("a description")
+}
+
+/// `w` with [`link_desc`] registered.
+pub fn register_links(w: &mut World) {
+    w.store.register(link_desc()).expect("registered");
+}
+
+/// `w` with the components of a look registered: `Renderer`, `Material` and `Standard`.
+pub fn register_looks(w: &mut World) {
+    use crate::components::{Material, Renderer, Standard};
+    use pe_sim::Component;
+    for d in [Renderer::desc(), Material::desc(), Standard::desc()] {
+        w.store.register_engine(d).expect("registered");
+    }
 }
 
 /// Marks `asset`'s current version local (logic.md 7.5), as if it had been committed so.

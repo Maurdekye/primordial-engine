@@ -122,7 +122,12 @@ impl GeometryRegistry {
     /// Build reader slots from registry entries (id == index). Compound entries are parsed
     /// like the loaded ones; interned compounds are always valid.
     pub fn to_slots(&self) -> Vec<RegistrySlot> {
-        self.entries
+        self.slots_from(0)
+    }
+
+    /// [`Self::to_slots`] of the entries from `first` on.
+    pub fn slots_from(&self, first: usize) -> Vec<RegistrySlot> {
+        self.entries[first..]
             .iter()
             .map(|e| RegistrySlot {
                 kind: e.kind as u8,

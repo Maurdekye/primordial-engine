@@ -70,7 +70,7 @@ fn on_a_platform() -> (World, ObjectId, ObjectId) {
         rate: pe_seams::SimRate::DEFAULT,
         gravity: pe_world::GRAVITY,
         agree: b"pe-agree's settings".to_vec(),
-        members: vec![(member(0), perm::ADMIN | perm::EDIT), (member(1), perm::EDIT)],
+        members: vec![(member(0), perm::ADMIN | perm::EDITOR), (member(1), perm::EDITOR)],
     };
     let mut world = m1_session(&s, BlobStore::default()).expect("the plane");
     let body = world.body_of(member(0)).expect("member 0's body");

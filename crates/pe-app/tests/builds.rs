@@ -96,7 +96,7 @@ fn tx(ops: Vec<Op>) -> Transaction {
 fn commit_world(source: &[u8], built: Option<&Built>, ids: (Hash, Hash), module: Hash) -> World {
     let mut w = World::new(1, BlobStore::default());
     for k in 0..2 {
-        w.set_member(keys().key(k), perm::EDIT);
+        w.set_member(keys().key(k), perm::EDITOR);
     }
     let mut descs = vec![tag_desc(&Hash(BlobRef::of(source).hash))];
     descs.extend(built.iter().flat_map(|b| b.described.components.iter().cloned()));
@@ -433,7 +433,7 @@ fn the_build_port_answers_as_the_authors_build() {
         assert_eq!(api.peak_bytes.is_some(), cfg!(any(windows, target_os = "linux")));
         // What pe-api's `code` op registers under the commit is exactly these, and pe-world takes the commit.
         let mut w = World::new(1, BlobStore::default());
-        w.set_member(keys().key(0), perm::EDIT);
+        w.set_member(keys().key(0), perm::EDITOR);
         let (ids, module) = ((api.toolchain, api.sdk), api.module);
         let commit = tx(vec![
             Op::Register { components: api.components.clone(), modes: vec![] },

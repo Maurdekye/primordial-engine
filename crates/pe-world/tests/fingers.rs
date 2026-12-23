@@ -33,7 +33,7 @@ fn at(x: f64) -> Pos {
 fn free_hand(keys: &TestKeys) -> World {
     let k = keys.key(0);
     let mut w = World::new(1, BlobStore::default());
-    w.set_member(k, perm::EDIT);
+    w.set_member(k, perm::EDITOR);
     w.create(oid(HAND), None, k, pe_world::GENESIS).unwrap();
     w.insert(oid(HAND), Transform::at(at(0.5))).unwrap();
     w.insert(oid(HAND), Hand { owner: k, ..Hand::default() }).unwrap();
@@ -50,7 +50,7 @@ fn plane(keys: &TestKeys) -> World {
         rate: pe_seams::SimRate::DEFAULT,
         gravity: pe_world::GRAVITY,
         agree: b"pe-agree's settings".to_vec(),
-        members: vec![(keys.key(0), perm::ADMIN | perm::EDIT), (keys.key(1), perm::EDIT)],
+        members: vec![(keys.key(0), perm::ADMIN | perm::EDITOR), (keys.key(1), perm::EDITOR)],
     };
     m1_session(&s, BlobStore::default()).expect("the plane")
 }
@@ -306,7 +306,7 @@ fn a_hand_goes_only_by_the_leave_and_takes_its_fingers_with_it() {
     let parented = || {
         let k = keys.key(0);
         let mut w = World::new(1, BlobStore::default());
-        w.set_member(k, perm::EDIT);
+        w.set_member(k, perm::EDITOR);
         w.create(oid(PARENT), None, k, pe_world::GENESIS).unwrap();
         w.insert(oid(PARENT), Transform::at(at(0.0))).unwrap();
         w.create(oid(HAND), Some(oid(PARENT)), k, pe_world::GENESIS).unwrap();

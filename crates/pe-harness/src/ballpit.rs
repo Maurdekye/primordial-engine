@@ -215,7 +215,7 @@ pub fn genesis(seed: u64, balls: usize, keys: &TestKeys) -> Option<World> {
         let mut off = SPAWNS[i % SPAWNS.len()];
         off[0] += 0.6 * (i / SPAWNS.len()) as f64;
         let spawn = Pos::ORIGIN.checked_add(pe_seams::Offset(off)).ok()?;
-        w.admit(preset::m1_line(), key, perm::EDIT, Frame(0), spawn).ok()?;
+        w.admit(preset::m1_line(), key, perm::EDITOR, Frame(0), spawn).ok()?;
     }
     Some(w)
 }

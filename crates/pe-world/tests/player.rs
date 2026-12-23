@@ -27,7 +27,7 @@ fn session(preset: Preset) -> Session {
         rate: pe_seams::SimRate::DEFAULT,
         gravity: pe_world::GRAVITY,
         agree: b"pe-agree's settings".to_vec(),
-        members: vec![(keys.key(0), perm::ADMIN | perm::EDIT), (keys.key(1), perm::EDIT)],
+        members: vec![(keys.key(0), perm::ADMIN | perm::EDITOR), (keys.key(1), perm::EDITOR)],
     }
 }
 
@@ -295,7 +295,7 @@ fn leaving_removes_the_body_with_its_hands_and_a_rejoin_makes_a_new_one() {
     assert_eq!(w.players().len(), 1);
     w.end_frame(Frame(1));
     let spawn = w.join_spawn();
-    w.admit(LINE, k, perm::EDIT, Frame(9), spawn).expect("a rejoin");
+    w.admit(LINE, k, perm::EDITOR, Frame(9), spawn).expect("a rejoin");
     let again = w.body_of(k).expect("a new body");
     assert_ne!(again, body, "the ids include the admission frame");
     assert_eq!(again, ObjectId::body(LINE, k, 0, Frame(9)));
@@ -913,12 +913,12 @@ fn an_admission_whose_body_id_is_taken_records_the_member_without_a_body() {
     assert!(!w.permits(key, 0) && w.body_of(key).is_none(), "a key that isn't a member");
     let taken = ObjectId::body(LINE, key, 0, Frame(4));
     w.create(taken, None, MemberKey::LOGIC, pe_world::GENESIS).unwrap();
-    let a = w.admission(LINE, key, perm::EDIT, Frame(4), Pos::ORIGIN).unwrap();
+    let a = w.admission(LINE, key, perm::EDITOR, Frame(4), Pos::ORIGIN).unwrap();
     assert_eq!((a.hands, a.spawn_failed), (None, Some(WorldError::Duplicate(taken))));
     assert_eq!(w.body_of(key), None);
     assert!(w.store().iter::<Hand>().all(|(_, h)| h.owner != key));
-    assert!(w.permits(key, perm::EDIT), "the member recorded");
-    let a = w.admission(LINE, key, perm::EDIT, Frame(5), Pos::ORIGIN).unwrap();
+    assert!(w.permits(key, perm::EDITOR), "the member recorded");
+    let a = w.admission(LINE, key, perm::EDITOR, Frame(5), Pos::ORIGIN).unwrap();
     let body = w.body_of(key).expect("a body at its next admission");
     assert_eq!(body, ObjectId::body(LINE, key, 0, Frame(5)));
     for h in a.hands.expect("its hands") {
@@ -933,7 +933,7 @@ fn a_member_with_no_body_or_hands_has_its_inputs_refused_and_keeps_its_role() {
     let mut w = plane();
     let taken = ObjectId::body(LINE, key, 0, Frame(4));
     w.create(taken, None, MemberKey::LOGIC, pe_world::GENESIS).unwrap();
-    let a = w.admission(LINE, key, perm::ADMIN | perm::EDIT, Frame(4), Pos::ORIGIN).unwrap();
+    let a = w.admission(LINE, key, perm::ADMIN | perm::EDITOR, Frame(4), Pos::ORIGIN).unwrap();
     assert_eq!(a.hands, None);
     let objects = w.store().objects().collect::<Vec<_>>();
     let mut b = EntryBuilder::new(&nine, 0);
@@ -961,12 +961,12 @@ fn a_member_with_no_body_or_hands_has_its_inputs_refused_and_keeps_its_role() {
     assert!(w.store().objects().eq(objects), "nothing made or removed");
     assert_eq!(w.body_of(key), None);
     // It keeps its role: it is an admin like any other.
-    assert!(w.permits(key, perm::ADMIN | perm::EDIT));
+    assert!(w.permits(key, perm::ADMIN | perm::EDITOR));
     // A returning member with its body and hands needs no spawn: a spawn point out of range doesn't matter.
     let edge = Pos::at_chunk([i64::MAX, 0, 0]).unwrap().checked_add(Offset([1023.9, 0.0, 0.0])).unwrap();
     let whole = keys().key(1);
     let before = w.store().objects().collect::<Vec<_>>();
-    let a = w.admission(LINE, whole, perm::EDIT, Frame(9), edge).unwrap();
+    let a = w.admission(LINE, whole, perm::EDITOR, Frame(9), edge).unwrap();
     assert_eq!(a.spawn_failed, None);
     assert!(a.hands.is_some());
     assert!(w.store().objects().eq(before));

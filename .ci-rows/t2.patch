@@ -1,0 +1,12 @@
+diff --git a/crates/pe-app/src/asking.rs b/crates/pe-app/src/asking.rs
+index 2fcc628ab672b20f29fcb06f30844490d8aebaf7..acc672d390297ee7daf6e90e635dd694273e0785 100644
+--- a/crates/pe-app/src/asking.rs
++++ b/crates/pe-app/src/asking.rs
+@@ -58,7 +58,6 @@ impl Asking {
+         let mut a = self.lock();
+         if a.mine != Mine::Refused {
+             a.mine = Mine::Asked(right);
+-            a.out.push([TAG, &[ASK], &right.to_le_bytes()].concat());
+         }
+     }
+ 

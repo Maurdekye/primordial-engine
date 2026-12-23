@@ -384,6 +384,9 @@ pub struct Mock {
     /// Every record imported, with the frame it was imported at; and every import asked for.
     pub imported: Vec<(u64, Record)>,
     pub imports: Vec<CutImport>,
+    /// Calls that handed an import over, and those that only asked what came of it.
+    pub imports_given: usize,
+    pub imports_asked_again: usize,
     /// Replays and imports answer `Pending` for this many frames after they start.
     pub pending_frames: u64,
     replay: Option<(CutRef, u64)>,
@@ -432,6 +435,8 @@ impl Mock {
             bound: (1..=objects).filter(|k| k % 10 == 0).map(spread).collect(),
             imported: Vec::new(),
             imports: Vec::new(),
+            imports_given: 0,
+            imports_asked_again: 0,
             pending_frames: 0,
             replay: None,
             replayed: None,
@@ -657,7 +662,20 @@ impl Replica for Mock {
     ) -> Result<Hash, ImportError> {
         import.cut.at.frame = frame;
         import.target_root = root;
+        self.imports_given += 1;
         self.import(import, true)
+    }
+    fn import_again(&mut self, frame: Frame, root: Hash, _source: &mut dyn EntrySource) -> Result<Hash, ImportError> {
+        self.imports_asked_again += 1;
+        match self.importing {
+            Some((at, target, _)) if at.frame != frame || target != root => Err(ImportError::NotKept),
+            Some((.., ready)) if self.now < ready => Err(ImportError::Pending),
+            Some(_) => {
+                self.importing = None;
+                Ok(root)
+            }
+            None => Err(ImportError::NotKept),
+        }
     }
     fn view(&self) -> Arc<FrameView> {
         self.view_now()
@@ -668,13 +686,12 @@ impl Mock {
     /// An import at `import.cut`'s frame: onto my own state there, or (`whole`, a signed image) onto an empty one.
     fn import(&mut self, import: CutImport, whole: bool) -> Result<Hash, ImportError> {
         let at = import.cut.at;
-        if let Some((c, target, ready)) = self.importing.filter(|i| i.0 == at && i.1 == import.target_root) {
+        if let Some((.., ready)) = self.importing.filter(|i| i.0 == at && i.1 == import.target_root) {
             if self.now < ready {
                 return Err(ImportError::Pending);
             }
             self.importing = None;
-            let _ = c;
-            return Ok(target);
+            return Ok(import.target_root);
         }
         self.imports.push(import.clone());
         if let Some(e) = &self.refuse {

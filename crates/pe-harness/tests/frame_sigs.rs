@@ -54,7 +54,7 @@ fn world(keys: &TestKeys, odd: bool) -> World {
     let balls = if odd { 13 } else { 12 };
     let mut w = pe_world::preset::ball_pit_with(7, BlobStore::default(), Pos::ORIGIN, balls);
     for k in keys.sorted_keys() {
-        w.set_member(k, perm::EDIT);
+        w.set_member(k, perm::EDITOR);
     }
     w
 }

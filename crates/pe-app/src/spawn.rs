@@ -818,8 +818,9 @@ fn has_spawned(api: &dyn WorldApi, c: &Caller) -> Result<(), String> {
     }
 }
 
-/// Every id of `/Spawned`'s children, page by page.
-fn children(api: &dyn WorldApi, c: &Caller) -> Result<Vec<String>, String> {
+/// Every id of `/Spawned`'s children, page by page; with `own` only of those `c`'s member made.
+fn children(api: &dyn WorldApi, c: &Caller, own: bool) -> Result<Vec<String>, String> {
+    let me = own.then(|| serde_json::to_value(c.member).unwrap_or_default());
     let mut ids = Vec::new();
     let mut cursor: Option<Value> = None;
     loop {
@@ -831,10 +832,10 @@ fn children(api: &dyn WorldApi, c: &Caller) -> Result<Vec<String>, String> {
         let r = api.query(c, &q).map_err(|e| format!("{e:?}"))?;
         let v = serde_json::to_value(&r).map_err(|e| e.to_string())?;
         let page = v["objects"].as_array().map_or_else(Vec::new, |o| {
-            o.iter().filter_map(|o| o["id"].as_str().map(str::to_string)).collect::<Vec<_>>()
+            o.iter().filter_map(|o| Some((o["id"].as_str()?.to_string(), o["creator"].clone()))).collect::<Vec<_>>()
         });
         let empty = page.is_empty();
-        ids.extend(page);
+        ids.extend(page.into_iter().filter(|(_, by)| me.as_ref().is_none_or(|me| me == by)).map(|(id, _)| id));
         match v.get("more").filter(|m| !m.is_null()) {
             Some(m) if !empty => cursor = Some(m.clone()),
             _ => return Ok(ids),
@@ -842,7 +843,7 @@ fn children(api: &dyn WorldApi, c: &Caller) -> Result<Vec<String>, String> {
     }
 }
 
-/// Delete `/Spawned`'s children: everyone's, as built (app.md 4.2). A batch refused because another player holds
+/// Delete `/Spawned`'s children: everyone's, or `own` alone for a guest (app.md 4.2). A batch refused because another player holds
 /// something in it (pe-world refuses that delete, `Held`; the author's own holds end with the delete) is sent again
 /// without the held one, which is left (@world-model's M1 on S4).
 ///
@@ -850,23 +851,31 @@ fn children(api: &dyn WorldApi, c: &Caller) -> Result<Vec<String>, String> {
 /// the wait) is sent all the same: the clear goes on with the next batch, and doesn't send those ids again. Before
 /// the friend test 11-27's fix it stopped there, after the first 32 (@coordinator-opus).
 fn clear(api: &dyn WorldApi, c: &Caller) -> String {
-    clear_with(api, c, &ApplyOpts::default(), CLEAR_ROUNDS)
+    let own = !crate::may::May::here(Some(c.member.into())).others;
+    clear_with(api, c, &ApplyOpts::default(), CLEAR_ROUNDS, own)
 }
 
 /// [`clear`] with `opts` and at most `rounds` rounds (a test's dry run takes one: nothing is removed between rounds).
-fn clear_with(api: &dyn WorldApi, c: &Caller, opts: &ApplyOpts, rounds: usize) -> String {
+fn clear_with(api: &dyn WorldApi, c: &Caller, opts: &ApplyOpts, rounds: usize, own: bool) -> String {
     type Answer = Result<Outcome, pe_seams::world_api::ApiError>;
     let (mut removed, mut queued) = (0, 0);
-    let (mut held, mut sent) = (BTreeSet::new(), BTreeSet::new());
+    // What stays: held, or with something in it that isn't the guest's to delete.
+    let (mut held, mut full, mut sent) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
     let status = |r: &Answer| r.as_ref().ok().map(|o| o.status);
-    // The index of the delete a `Held` refusal names, within its batch (pe-api's `op`).
+    // The index of the delete a refusal of one object names, within its batch (pe-api's `op`).
     let held_at = |r: &Answer| match r {
-        Ok(Outcome { refusal: Some(f), .. }) if f.code == RefusalCode::Held => Some(f.op.map(|k| k as usize)),
+        Ok(Outcome { refusal: Some(f), .. }) if f.code == RefusalCode::Held => Some((f.op.map(|k| k as usize), true)),
+        Ok(Outcome { refusal: Some(f), .. }) if own && f.code == RefusalCode::NotPermitted => {
+            Some((f.op.map(|k| k as usize), false))
+        }
         _ => None,
     };
     for _ in 0..rounds {
-        let ids: Vec<String> = match children(api, c) {
-            Ok(ids) => ids.into_iter().filter(|id| !held.contains(id) && !sent.contains(id)).collect(),
+        let ids: Vec<String> = match children(api, c, own) {
+            Ok(ids) => {
+                let done = |id: &String| held.contains(id) || full.contains(id) || sent.contains(id);
+                ids.into_iter().filter(|id| !done(id)).collect()
+            }
             Err(e) => return format!("Clear: couldn't read Spawned ({e})"),
         };
         if ids.is_empty() {
@@ -879,20 +888,22 @@ fn clear_with(api: &dyn WorldApi, c: &Caller, opts: &ApplyOpts, rounds: usize) -
                 match (status(&r), held_at(&r)) {
                     (Some(Status::Accepted | Status::Settled), _) => removed += batch.len(),
                     (Some(Status::Queued), _) => queued += batch.len(),
-                    // The held one stays; the rest go again.
-                    (_, Some(Some(k))) if k < batch.len() => {
-                        held.insert(batch.remove(k));
+                    // That one stays; the rest go again.
+                    (_, Some((Some(k), hand))) if k < batch.len() => {
+                        let stays = if hand { &mut held } else { &mut full };
+                        stays.insert(batch.remove(k));
                         continue;
                     }
-                    // A hold the refusal doesn't place: one at a time.
+                    // One the refusal doesn't place: one at a time.
                     (_, Some(_)) => {
                         for id in std::mem::take(&mut batch) {
                             let one = paced(api, c, &clear_tx(std::slice::from_ref(&id)), opts);
                             match (status(&one), held_at(&one)) {
                                 (Some(Status::Accepted | Status::Settled), _) => removed += 1,
                                 (Some(Status::Queued), _) => queued += 1,
-                                (_, Some(_)) => {
-                                    held.insert(id);
+                                (_, Some((_, hand))) => {
+                                    let stays = if hand { &mut held } else { &mut full };
+                                    stays.insert(id);
                                     continue;
                                 }
                                 _ => return said("Clear", one),
@@ -912,11 +923,18 @@ fn clear_with(api: &dyn WorldApi, c: &Caller, opts: &ApplyOpts, rounds: usize) -
     } else {
         String::new()
     };
-    match (removed + queued, held.len()) {
-        (0, 0) => "Nothing to clear".into(),
-        (_, 0) => format!("Cleared {removed}{behind}"),
-        (_, k) => format!("Cleared {removed}{behind}, {k} held"),
+    if removed + queued + held.len() + full.len() == 0 {
+        return if own { "Nothing of yours to clear" } else { "Nothing to clear" }.into();
     }
+    let whose = if own { " of yours" } else { "" };
+    let mut said = format!("Cleared {removed}{whose}{behind}");
+    if !held.is_empty() {
+        said += &format!(", {} held", held.len());
+    }
+    if !full.is_empty() {
+        said += &format!(", {} left with something of someone else's in it", full.len());
+    }
+    said
 }
 
 /// `api.apply`, asked again after each `rate_limited` answer once its `retry_after_ms` (at most [`RATE_WAIT_MAX`]) has
@@ -1057,7 +1075,7 @@ mod tests {
         } else {
             pe_world::preset::ball_pit_with(5, blobs, pe_seams::Pos::ORIGIN, 8)
         };
-        w.set_member(me, pe_world::perm::EDIT | pe_world::perm::ADMIN);
+        w.set_member(me, pe_world::perm::EDITOR | pe_world::perm::ADMIN);
         w.set_frame(pe_seams::Frame(4));
         let facts =
             crate::api::Facts { world_name: "Plane".into(), line, rate: pe_seams::SimRate::DEFAULT, me: Some(me) };
@@ -1078,7 +1096,7 @@ mod tests {
         let guest = MemberKey([2; 32]);
         let line = pe_seams::LineId(pe_seams::Hash([7; 32]));
         let mut w = pe_world::preset::plane_on(line, 5, pe_world::BlobStore::default(), pe_seams::Pos::ORIGIN);
-        w.set_member(guest, pe_world::perm::EDIT);
+        w.set_member(guest, pe_world::perm::EDITOR);
         w.set_frame(pe_seams::Frame(4));
         let facts =
             crate::api::Facts { world_name: "Plane".into(), line, rate: pe_seams::SimRate::DEFAULT, me: Some(guest) };
@@ -1096,7 +1114,7 @@ mod tests {
     fn every_spawn_is_accepted_on_the_plane_and_the_pit_has_no_spawned() {
         let me = MemberKey([1; 32]);
         let (api, c) = (plane_api(me, true), person(me));
-        assert_eq!(children(&*api, &c), Ok(vec![]), "the plane starts with nothing spawned");
+        assert_eq!(children(&*api, &c, false), Ok(vec![]), "the plane starts with nothing spawned");
         let dry = ApplyOpts { mode: pe_seams::world_api::Mode::DryRun, ..Default::default() };
         for k in Kind::ALL {
             let at = in_front([0.0, 1.6, 0.0], [0.0, 0.0, -1.0], k, &[]);
@@ -1123,7 +1141,7 @@ mod tests {
         std::thread::sleep(LOOK_AGAIN * 2);
         assert!(!s.available(), "no Spawned in the empty world");
         let mut w = pe_world::preset::plane_on(line, 5, pe_world::BlobStore::default(), pe_seams::Pos::ORIGIN);
-        w.set_member(me, pe_world::perm::EDIT | pe_world::perm::ADMIN);
+        w.set_member(me, pe_world::perm::EDITOR | pe_world::perm::ADMIN);
         w.set_frame(pe_seams::Frame(4));
         ports.shared.keep(w.snapshot(pe_seams::Frame(4)));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -1141,7 +1159,7 @@ mod tests {
         let me = MemberKey([1; 32]);
         let line = pe_seams::LineId(pe_seams::Hash([7; 32]));
         let mut w = pe_world::preset::plane_on(line, 5, pe_world::BlobStore::default(), pe_seams::Pos::ORIGIN);
-        w.set_member(me, pe_world::perm::EDIT | pe_world::perm::ADMIN);
+        w.set_member(me, pe_world::perm::EDITOR | pe_world::perm::ADMIN);
         w.set_frame(pe_seams::Frame(4));
         let facts =
             crate::api::Facts { world_name: "Plane".into(), line, rate: pe_seams::SimRate::DEFAULT, me: Some(me) };
@@ -1178,7 +1196,7 @@ mod tests {
         let user = keys.key(0);
         let [saved, added, other, reparented, child, gone] = [1, 2, 3, 4, 5, 6].map(WorldId::from_u128);
         let mut world = World::new(1, BlobStore::default());
-        world.set_member(user, perm::ADMIN | perm::EDIT);
+        world.set_member(user, perm::ADMIN | perm::EDITOR);
         for id in [saved, added, other] {
             world.create(id, None, user, GENESIS).unwrap();
         }
@@ -1243,7 +1261,7 @@ mod tests {
             rate: pe_seams::SimRate::DEFAULT,
             gravity: pe_world::GRAVITY,
             agree: b"settings".to_vec(),
-            members: vec![(ka, pe_world::perm::ADMIN | pe_world::perm::EDIT), (kb, pe_world::perm::EDIT)],
+            members: vec![(ka, pe_world::perm::ADMIN | pe_world::perm::EDITOR), (kb, pe_world::perm::EDITOR)],
         };
         let mut w = m1_session(&s, pe_world::BlobStore::default()).expect("the plane");
         let (template, spawned, plane) =
@@ -1280,14 +1298,17 @@ mod tests {
             crate::api::Facts { world_name: "Plane".into(), line, rate: pe_seams::SimRate::DEFAULT, me: Some(ka) };
         let api = crate::api::Ports::new(w.snapshot(pe_seams::Frame(4)), facts, || {}).api();
         let (a, dry) = (person(ka), ApplyOpts { mode: pe_seams::world_api::Mode::DryRun, ..Default::default() });
-        assert_eq!(children(&*api, &a).unwrap().len(), 3);
-        assert_eq!(clear_with(&*api, &a, &dry, 1), "Cleared 2, 1 held");
+        assert_eq!(children(&*api, &a, false).unwrap().len(), 3);
+        assert_eq!(clear_with(&*api, &a, &dry, 1, false), "Cleared 2, 1 held");
         // Unheld, all three go in one batch.
         w.set_claim(copies[1], pe_world::Claim { member: ka, ..claim }).unwrap();
         let facts =
             crate::api::Facts { world_name: "Plane".into(), line, rate: pe_seams::SimRate::DEFAULT, me: Some(ka) };
         let api = crate::api::Ports::new(w.snapshot(pe_seams::Frame(4)), facts, || {}).api();
-        assert_eq!(clear_with(&*api, &a, &dry, 1), "Cleared 3", "A's own hold ends with the delete");
+        assert_eq!(clear_with(&*api, &a, &dry, 1, false), "Cleared 3", "A's own hold ends with the delete");
+        // A guest's takes only what they made.
+        assert_eq!(clear_with(&*api, &a, &dry, 1, true), "Cleared 3 of yours");
+        assert_eq!(clear_with(&*api, &person(kb), &dry, 1, true), "Nothing of yours to clear");
     }
 
     #[test]
@@ -1474,7 +1495,7 @@ mod tests {
             rate: pe_seams::SimRate::DEFAULT,
             gravity: pe_world::GRAVITY,
             agree: b"settings".to_vec(),
-            members: vec![(ka, pe_world::perm::ADMIN | pe_world::perm::EDIT)],
+            members: vec![(ka, pe_world::perm::ADMIN | pe_world::perm::EDITOR)],
         };
         let mut w = m1_session(&s, pe_world::BlobStore::default()).expect("the plane");
         let (template, spawned) = (find(&w, n::BOX).unwrap(), find(&w, n::SPAWNED).unwrap());
@@ -1502,10 +1523,10 @@ mod tests {
             crate::api::Facts { world_name: "Plane".into(), line, rate: pe_seams::SimRate::DEFAULT, me: Some(ka) };
         let api = crate::api::Ports::new(w.snapshot(pe_seams::Frame(2)), facts, || {}).api();
         let a = person(ka);
-        let roots = children(&*api, &a).unwrap();
+        let roots = children(&*api, &a, false).unwrap();
         assert_eq!(roots.len(), ROOTS, "every root, past one page");
         let behind = Behind { inner: api, deleted: Mutex::new(vec![]) };
-        let said = clear_with(&behind, &a, &ApplyOpts::default(), CLEAR_ROUNDS);
+        let said = clear_with(&behind, &a, &ApplyOpts::default(), CLEAR_ROUNDS, false);
         let mut deleted = behind.deleted.into_inner().unwrap();
         deleted.sort();
         let mut want = roots;

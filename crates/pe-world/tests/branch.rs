@@ -81,7 +81,7 @@ fn fx() -> Fx {
     let mut w = World::new(1, BlobStore::default());
     w.switch_line(line(1));
     for i in 0..2 {
-        w.set_member(keys.key(i), perm::EDIT);
+        w.set_member(keys.key(i), perm::EDITOR);
     }
     let mut a = EntryBuilder::on_line(&keys, 0, line(1));
     let a1 = edit(&mut a, &create(1.0));

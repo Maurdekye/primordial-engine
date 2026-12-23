@@ -151,8 +151,13 @@ impl Sim {
             1 => Remove { key, reason: RemoveReason::Silent }.encode(),
             2 => Remove { key, reason: RemoveReason::Departed }.encode(),
             3 => Admit::new(key, ROLE_ADMIN).encode(),
-            4 => Admit { key, role: u32::MAX, request: Bytes::from(vec![7; 300]), vouches: vec![Bytes::new(); 40] }
-                .encode(),
+            4 => Admit {
+                held: Some(pe_seams::Held { role: u32::MAX, own: Some(u32::MAX) }),
+                request: Bytes::from(vec![7; 300]),
+                vouches: vec![Bytes::new(); 40],
+                ..Admit::by(key, pe_seams::Relation::Confidant)
+            }
+            .encode(),
             5 => {
                 // A truncated `Remove` or `Admit`.
                 let full = if self.rng.next().is_multiple_of(2) {

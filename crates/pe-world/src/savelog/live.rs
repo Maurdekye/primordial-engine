@@ -4,14 +4,16 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use pe_core::{ObjectId, Pos};
-use pe_sim::SimStore;
+use pe_sim::{ComponentId, SimStore};
 
-use super::{Change, Entry, State, row_size};
+use super::{Change, Entry, State, at_number, entry_size, is_script, number_at};
 use crate::WorldSnapshot;
 use crate::components::{BlobRef, Playback, ids};
 use crate::content::{ContentError, blobs_of, object_rows, root_of, row_at_rest};
-use crate::file::{Manifest, holds_file};
-use crate::saved::saved_desc;
+use crate::file::Manifest;
+use crate::links::{links, relink};
+use crate::saved_scripts::{kept_of, modes_bytes, row_fits};
+use crate::script::AssetId;
 
 /// How many objects each save reads again although nothing says they changed ([`Tracker::next`]).
 const AGAIN: usize = 100;
@@ -29,6 +31,12 @@ pub struct Tracker {
     /// How many bytes a base would take now, about: blobs that nothing uses any more count until the next opening.
     size: u64,
     next: u64,
+    /// Which objects link to each object, whether the file has that one or not: one that comes or goes changes the entries
+    /// of those that link to it, though nothing changed on them.
+    linked: HashMap<ObjectId, BTreeSet<ObjectId>>,
+    /// Of each script as saved, the hash and the components.
+    scripts: BTreeMap<AssetId, ([u8; 32], Vec<ComponentId>)>,
+    steps: u64,
     /// The state last saved. `None` until this session's first save, which compares every object.
     then: Option<Arc<WorldSnapshot>>,
     /// The number after the last one read again.
@@ -43,6 +51,8 @@ struct Held {
     size: u64,
     /// Of the entry as saved.
     digest: [u8; 16],
+    /// What it links to, in the world.
+    links: Vec<ObjectId>,
 }
 
 /// One save, ready to be written. [`Tracker::saved`] takes it back once it is on the disk; if it never is, the tracker
@@ -53,13 +63,17 @@ pub struct Next {
     pub next: u64,
     /// How many objects differed although nothing said they had changed: a fault in the comparison, put right here.
     pub missed: usize,
-    /// Rows of scripts' components, which no save keeps yet, on the objects that changed.
+    /// Rows on the objects that changed of scripts whose first version is still being built, which no save keeps.
     pub skipped: usize,
     /// The parts of files that some object names and that aren't here yet. A later save adds them.
     missing: Missing,
     /// How many of them the file has: in a new base they would be gone.
     pub lost: usize,
-    ids: Vec<(u64, ObjectId)>,
+    /// The objects in `change.put`, and what each links to.
+    ids: Vec<(u64, ObjectId, Vec<ObjectId>)>,
+    scripts: BTreeMap<AssetId, ([u8; 32], Vec<ComponentId>)>,
+    /// The domain's steps now, if they are to be saved ([`crate::content::Content::steps`]).
+    steps: Option<u64>,
     again: u64,
     snap: Arc<WorldSnapshot>,
     whole: bool,
@@ -69,6 +83,11 @@ impl Next {
     /// How many blobs, parts of files among them, aren't here yet and are saved once they are.
     pub fn missing(&self) -> usize {
         self.missing.len()
+    }
+
+    /// For the last save of a session: scripts count on from here, so the steps are saved though nothing else changed.
+    pub fn closing(&mut self) {
+        self.change.steps = self.steps;
     }
 }
 
@@ -84,22 +103,47 @@ impl Tracker {
             missing: Missing::new(),
             size: state.blobs.values().map(|b| b.len() as u64 + 8).sum(),
             next: state.next,
+            linked: HashMap::new(),
+            scripts: state.scripts.iter().map(|(a, k)| (*a, saved_as(k))).collect(),
+            steps: state.steps,
             then: None,
             again: 0,
         };
+        let real: HashMap<u64, ObjectId> = numbers.iter().copied().zip(ids.iter().copied()).collect();
+        let descs: HashMap<ComponentId, &pe_sim::ComponentDesc> =
+            state.scripts.values().flat_map(|k| &k.script.components).map(|d| (d.id(), d)).collect();
         for (&id, n) in ids.iter().zip(numbers) {
             if let Some(e) = state.objects.get(n) {
-                t.hold(*n, id, e);
+                let desc = |c| crate::saved::saved_desc(c).or_else(|| descs.get(&c).copied());
+                let to = e.rows.iter().filter_map(|(c, row)| Some(links(desc(*c)?, row).collect::<Vec<_>>())).flatten();
+                let to = to.filter_map(|l| real.get(&number_at(l)?).copied()).collect();
+                t.hold(*n, id, e, to);
             }
         }
         t
     }
 
-    fn hold(&mut self, n: u64, id: ObjectId, e: &Entry) {
-        let size = row_size(&e.rows) as u64;
+    fn hold(&mut self, n: u64, id: ObjectId, e: &Entry, links: Vec<ObjectId>) {
+        let size = entry_size(e) as u64;
         self.size += size;
-        if let Some(old) = self.held.insert(n, Held { id, size, digest: digest(e) }) {
-            self.size -= old.size;
+        if let Some(old) = self.held.remove(&n) {
+            self.let_go(&old);
+        }
+        for to in &links {
+            self.linked.entry(*to).or_default().insert(id);
+        }
+        self.held.insert(n, Held { id, size, digest: digest(e), links });
+    }
+
+    fn let_go(&mut self, old: &Held) {
+        self.size -= old.size;
+        for to in &old.links {
+            if let Some(from) = self.linked.get_mut(to) {
+                from.remove(&old.id);
+                if from.is_empty() {
+                    self.linked.remove(to);
+                }
+            }
         }
     }
 
@@ -127,6 +171,30 @@ impl Tracker {
             }
             _ => store.objects().chain(self.numbers.keys().copied()).collect(),
         };
+        // The scripts, gone over whole only where one of them, its pins or its modes changed, or the source of one came.
+        let world = &snap.world;
+        let all = world.modules().len() + world.idle_scripts().len();
+        let kept = match &self.then {
+            Some(then) if !whole && all == self.scripts.len() && same_scripts(world, &then.world) => None,
+            _ => Some(kept_of(world)),
+        };
+        let mut scripts = self.scripts.clone();
+        let mut change = Change::default();
+        if let Some(kept) = kept {
+            scripts = kept.iter().map(|k| (k.script.asset, saved_as(k))).collect();
+            change.scripts_gone =
+                self.scripts.keys().filter(|a| !whole && !scripts.contains_key(*a)).copied().collect();
+            let new = |a: &AssetId| whole || self.scripts.get(a) != scripts.get(a);
+            change.scripts = kept.into_iter().filter(|k| new(&k.script.asset)).collect();
+        }
+        let theirs = |s: &BTreeMap<AssetId, ([u8; 32], Vec<ComponentId>)>| -> BTreeSet<ComponentId> {
+            s.values().flat_map(|k| &k.1).copied().collect()
+        };
+        let (ours, before) = (theirs(&scripts), theirs(&self.scripts));
+        // One that can be saved from now on has its rows already.
+        for c in ours.difference(&before) {
+            look.extend(store.rows(*c).map(|r| r.0));
+        }
         // Some that nothing was said about, in turn, whatever the home's size.
         let mut checked = BTreeSet::new();
         let mut again = 0;
@@ -138,13 +206,15 @@ impl Tracker {
         }
 
         let mut next = Next {
-            change: Change::default(),
+            change,
             next: self.next,
             missed: 0,
             skipped: 0,
             missing: if whole { Missing::new() } else { self.missing.clone() },
             lost: 0,
             ids: Vec::new(),
+            steps: (!scripts.is_empty() && self.steps != world.steps()).then(|| world.steps()),
+            scripts,
             again,
             snap: snap.clone(),
             whole,
@@ -172,6 +242,14 @@ impl Tracker {
                 }
             }
         }
+        let sources: Vec<BlobRef> = next.change.scripts.iter().map(|k| k.script.source).collect();
+        for r in sources {
+            if (whole || !self.blobs.contains(&r.hash)) && blobs.insert(r.hash) {
+                let bytes = snap.blobs.get(&r).ok_or(ContentError::MissingBlob(r))?;
+                next.change.blobs.push(bytes.to_vec());
+            }
+        }
+        let linkers = |x: ObjectId| self.linked.get(&x).into_iter().flatten().copied();
         let mut queue: VecDeque<ObjectId> = look.iter().copied().collect();
         // With any real change, where the songs that play have got to.
         let mut playing: Option<BTreeSet<ObjectId>> = None;
@@ -190,39 +268,75 @@ impl Tracker {
             if !is_content(x) {
                 // With everything under it that the file has: only the top one's place need have changed.
                 let under = if store.exists(x) { store.subtree(x) } else { vec![x] };
-                gone.extend(under.iter().filter_map(|y| self.numbers.get(y)));
+                for y in under {
+                    if self.numbers.get(&y).is_some_and(|n| gone.insert(*n)) {
+                        queue.extend(linkers(y));
+                    }
+                }
                 continue;
             }
             let fresh = !self.numbers.contains_key(&x) && !new.contains_key(&x);
             // It gets a number on the way, and is looked at itself, if it has none.
-            let mut number = |y: ObjectId, queue: &mut VecDeque<ObjectId>| {
+            let mut number = |y: ObjectId, queue: &mut VecDeque<ObjectId>, new: &mut HashMap<ObjectId, u64>| {
                 self.numbers.get(&y).copied().unwrap_or_else(|| {
                     *new.entry(y).or_insert_with(|| {
                         queue.push_back(y);
+                        queue.extend(linkers(y));
                         next.next += 1;
                         next.next - 1
                     })
                 })
             };
             if fresh {
-                number(x, &mut queue);
+                number(x, &mut queue, &mut new);
                 // It came into the home, and what is under it with it.
                 for y in store.subtree(x) {
-                    number(y, &mut queue);
+                    number(y, &mut queue, &mut new);
                 }
                 continue;
             }
             let node = store.node(x);
-            let parent = node.parent.some().map(|p| number(p, &mut queue));
-            let before = parent.and(node.prev_sibling.some()).map(|p| number(p, &mut queue));
-            let n = number(x, &mut queue);
-            let (rows, skipped) = object_rows(&snap.world, x, parent.is_none().then_some(Pos::ORIGIN))?;
-            next.skipped += skipped;
-            let entry = Entry { parent, before, rows };
+            let parent = node.parent.some().map(|p| number(p, &mut queue, &mut new));
+            let before = parent.and(node.prev_sibling.some()).map(|p| number(p, &mut queue, &mut new));
+            let n = number(x, &mut queue, &mut new);
+            // What scripts hold on it is looked at here.
+            let (mut rows, _) = object_rows(world, x, parent.is_none().then_some(Pos::ORIGIN))?;
+            for d in store.registry().iter().filter(|d| is_script(d.id())) {
+                match store.get_raw(d.id(), x).filter(|row| row_fits(d, row)) {
+                    Some(row) if ours.contains(&d.id()) => rows.push((d.id(), row.to_vec())),
+                    Some(_) => next.skipped += 1,
+                    None => {}
+                }
+            }
+            rows.sort_by_key(|r| r.0);
+            let mut to = Vec::new();
+            for (c, row) in &mut rows {
+                let Some(d) = store.registry().get(*c) else { continue };
+                let named: Vec<ObjectId> = links(d, row).collect();
+                if named.is_empty() {
+                    continue;
+                }
+                let mut at = HashMap::new();
+                for y in named {
+                    to.push(y);
+                    if is_content(y) {
+                        if !self.numbers.contains_key(&y) && !new.contains_key(&y) {
+                            for z in store.subtree(y) {
+                                number(z, &mut queue, &mut new);
+                            }
+                        }
+                        at.insert(y, number(y, &mut queue, &mut new));
+                    }
+                }
+                relink(d, row, |y| at.get(&y).map_or(ObjectId::NONE, |n| at_number(*n)));
+            }
+            let modes = world.per_player().modes.of(x).map(|(k, m)| (k.component, k.field, m));
+            let modes = modes.filter(|m| !is_script(m.0) || ours.contains(&m.0)).collect();
+            let entry = Entry { parent, before, rows, modes, maker: crate::guests::maker_of(store, x) };
             let same = self.held.get(&n).is_some_and(|h| h.digest == digest(&entry));
             next.missed += usize::from(!same && checked.contains(&x) && self.then.is_some());
             for (c, row) in &entry.rows {
-                let Some(d) = saved_desc(*c) else { continue };
+                let Some(d) = store.registry().get(*c) else { continue };
                 for (r, sim) in blobs_of(d, row, |r| snap.blobs.get(r)) {
                     if (!whole && self.blobs.contains(&r.hash)) || blobs.contains(&r.hash) {
                         continue;
@@ -235,19 +349,28 @@ impl Tracker {
                         None if sim => return Err(ContentError::MissingBlob(r)),
                         None => {
                             next.lost += usize::from(self.blobs.contains(&r.hash));
-                            next.missing.insert(r.hash, (r, holds_file(*c) && names(d, row, &r)));
+                            next.missing.insert(r.hash, (r, is_manifest(d, row, &r)));
                         }
                     }
                 }
             }
-            if same && !whole && !playing.as_ref().is_some_and(|p| p.contains(&x)) {
+            // One looked at twice is as it is found the second time.
+            let put = next.change.put.contains_key(&n);
+            if same && !whole && !put && !playing.as_ref().is_some_and(|p| p.contains(&x)) {
                 continue;
             }
-            next.ids.push((n, x));
+            if !put {
+                next.ids.push((n, x, to));
+            } else if let Some(i) = next.ids.iter_mut().find(|i| i.0 == n) {
+                i.2 = to;
+            }
             next.change.put.insert(n, entry);
         }
         if !whole {
             next.change.gone = gone.into_iter().collect();
+        }
+        if whole || !next.change.is_empty() {
+            next.change.steps = next.steps;
         }
         Ok(next)
     }
@@ -255,18 +378,20 @@ impl Tracker {
     /// `next` is on the disk, or there was nothing in it to write.
     pub fn saved(&mut self, next: Next) {
         if next.whole {
-            (self.numbers, self.held, self.blobs, self.size) = Default::default(); // `missing` comes with `next`
+            (self.numbers, self.held, self.blobs, self.size, self.linked) = Default::default(); // `missing` comes with `next`
         }
         for n in &next.change.gone {
             if let Some(h) = self.held.remove(n) {
                 self.numbers.remove(&h.id);
-                self.size -= h.size;
+                self.let_go(&h);
             }
         }
-        for (n, id) in next.ids {
+        for (n, id, links) in next.ids {
             self.numbers.insert(id, n);
-            self.hold(n, id, &next.change.put[&n]);
+            self.hold(n, id, &next.change.put[&n], links);
         }
+        self.scripts = next.scripts;
+        self.steps = next.change.steps.unwrap_or(self.steps);
         for b in &next.change.blobs {
             self.blobs.insert(BlobRef::of(b).hash);
             self.size += b.len() as u64 + 8;
@@ -285,22 +410,44 @@ fn not_content(store: &SimStore, exclude: &[ObjectId]) -> BTreeSet<ObjectId> {
     few.map(|(x, _)| root_of(store, x)).chain(exclude.iter().copied()).collect()
 }
 
-/// Whether the row itself names `r`, rather than a file it names.
-fn names(d: &pe_sim::ComponentDesc, row: &[u8], r: &BlobRef) -> bool {
-    crate::inline::row_blobs(d, row).is_some_and(|b| b.iter().any(|(n, _)| n.hash == r.hash))
+/// Whether the row names `r` as a file, whose manifest it is, and not as a part of one.
+fn is_manifest(d: &pe_sim::ComponentDesc, row: &[u8], r: &BlobRef) -> bool {
+    crate::inline::named(d, row).iter().any(|b| b.file && b.r.hash == r.hash)
 }
 
-/// Whether some object of the home has a script, which no save keeps yet. Looks at objects with scripts only, until it finds
-/// one.
-pub fn has_scripts(snap: &WorldSnapshot, exclude: &[ObjectId]) -> bool {
+/// How the tracker knows a script that was saved.
+fn saved_as(k: &crate::saved_scripts::Kept) -> ([u8; 32], Vec<ComponentId>) {
+    (BlobRef::of(&k.encode()).hash, k.script.components.iter().map(|d| d.id()).collect())
+}
+
+/// Whether both have the same scripts, running or not, with the same pins and modes.
+fn same_scripts(a: &crate::World, b: &crate::World) -> bool {
+    Arc::ptr_eq(&a.modules, &b.modules)
+        && Arc::ptr_eq(&a.idle, &b.idle)
+        && Arc::ptr_eq(&a.cycle_pins, &b.cycle_pins)
+        && (Arc::ptr_eq(&a.per_player, &b.per_player) || a.per_player.modes.same_wide(&b.per_player.modes))
+}
+
+/// Whether some object of the home has data of a script whose first version is still being built, which no save keeps until
+/// it runs. Looks at objects with such scripts only, until it finds one.
+pub fn unsaved_scripts(snap: &WorldSnapshot, exclude: &[ObjectId]) -> bool {
     let store = &snap.store;
+    let world = &snap.world;
+    let saved: BTreeSet<ComponentId> = (world.modules().values().map(|m| (m.source, &m.components)))
+        .chain(world.idle_scripts().values().map(|i| (i.source, &i.components)))
+        .filter(|(source, _)| snap.blobs.get(source).is_some())
+        .flat_map(|(_, c)| c.iter().copied())
+        .collect();
+    let mut left = store.registry().iter().filter(|d| is_script(d.id()) && !saved.contains(&d.id())).peekable();
+    if left.peek().is_none() {
+        return false;
+    }
     let out = not_content(store, exclude);
-    let scripts = store.registry().iter().filter(|d| d.id().0 >= pe_sim::ComponentId::FIRST_USER);
-    scripts.flat_map(|d| store.rows(d.id())).any(|(x, _)| !out.contains(&root_of(store, x)))
+    left.flat_map(|d| store.rows(d.id())).any(|(x, _)| !out.contains(&root_of(store, x)))
 }
 
 fn digest(e: &Entry) -> [u8; 16] {
-    let mut w = Vec::with_capacity(16 + row_size(&e.rows));
+    let mut w = Vec::with_capacity(entry_size(e));
     for x in [e.parent, e.before] {
         w.extend_from_slice(&x.unwrap_or(u64::MAX).to_le_bytes());
     }
@@ -310,6 +457,8 @@ fn digest(e: &Entry) -> [u8; 16] {
         w.extend_from_slice(&(b.len() as u64).to_le_bytes());
         w.extend_from_slice(&b);
     }
+    w.extend_from_slice(&modes_bytes(&e.modes));
+    w.extend_from_slice(&crate::guests::Maker::bytes(e.maker.as_ref()));
     let h = BlobRef::of(&w).hash;
     std::array::from_fn(|i| h[i])
 }
@@ -344,7 +493,7 @@ mod tests {
             rate: pe_seams::SimRate::DEFAULT,
             gravity: [0.0, -9.81, 0.0],
             agree: vec![],
-            members: vec![(MemberKey([7; 32]), crate::perm::ADMIN | crate::perm::EDIT)],
+            members: vec![(MemberKey([7; 32]), crate::perm::ADMIN | crate::perm::EDITOR)],
         };
         let w = m1_session_with(&session, BlobStore::default(), Some(content)).unwrap();
         let exclude = crate::preset::home::scenery_ids(session.line, session.seed).to_vec();
@@ -367,7 +516,7 @@ mod tests {
         /// The file against the whole home, collected as it always was.
         fn check(&self, what: &str) {
             let roots = self.w.content_roots(&self.t.exclude);
-            let whole = Content::from_world(&self.w, &roots, Pos::ORIGIN).unwrap();
+            let whole = Content::from_world(&self.w, &roots, Pos::ORIGIN, None).unwrap();
             let saved = read(&self.bytes).unwrap();
             let c = saved.state.content().0;
             assert_eq!(c.blobs, whole.blobs, "{what}");
@@ -533,8 +682,7 @@ mod tests {
         let r = read(&h.bytes).unwrap();
         let (content, numbers) = r.state.content();
         let mut again = open(&content);
-        let snap = again.w.snapshot(Frame(0));
-        let ids = crate::preset::home::content_ids(&snap, LineId(pe_core::Hash([4; 32])), 5, &content).unwrap();
+        let ids = crate::preset::home::content_ids(LineId(pe_core::Hash([4; 32])), 5, &content);
         again.t = Tracker::open(&r.state, &ids, &numbers, again.t.exclude.clone());
         (again.bytes, again.at) = (h.bytes.clone(), r.at);
         assert_eq!(again.write(false), (0, 0), "the same home");

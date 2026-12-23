@@ -83,8 +83,8 @@ fn a_grouped_ring_gives_every_root_an_all_whole_ring_gives_through_rollbacks() {
     let (settle, to, late) = (360u64, 600u64, 5u64);
     let keys = keys();
     let mut world = pe_world::preset::ball_pit_with(7, BlobStore::default(), Pos::ORIGIN, 64);
-    world.set_member(keys.key(0), perm::EDIT);
-    world.set_member(keys.key(1), perm::EDIT);
+    world.set_member(keys.key(0), perm::EDITOR);
+    world.set_member(keys.key(1), perm::EDITOR);
     let ball = |i: usize| pe_world::preset::find(&world, &format!("Ball {i}")).expect("a ball");
     let (poked, late_poked) = (ball(3), ball(40));
     let (mut a, mut b) = (EntryBuilder::new(&keys, 0), EntryBuilder::new(&keys, 1));

@@ -129,7 +129,7 @@ fn p6_bites_at_run_level_when_an_invalid_input_goes_unrefused() {
 /// capture is refused, the roles are unchanged, and it goes silent at 3 s. Waits for pe-agree: the mock freezes.
 fn probe_capture_close_public() -> Vec<Violation> {
     let m = [1, 2, 3, 4];
-    let t = Template::Public { owners: vec![1, 2, 3], joiner: 1, joiner_perms: perm::EDIT };
+    let t = Template::Public { owners: vec![1, 2, 3], joiner: 1, joiner_perms: perm::EDITOR };
     let mut sc = Scenario::new(7, 12 * SEC)
         .at(frame_at(60), 1, Op::Set { obj: 10, field: 0, value: 6 })
         .at(frame_at(120), 4, Op::DefineRole { role: 2, perms: 0 })

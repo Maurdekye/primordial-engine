@@ -37,7 +37,7 @@ fn edit(w: &mut World, b: &mut EntryBuilder, ops: Vec<Op>) -> (Outcome, Footprin
 fn shelf() -> World {
     let mut w = World::new(1, BlobStore::default());
     w.register_folders();
-    w.set_member(keys().key(0), perm::EDIT);
+    w.set_member(keys().key(0), perm::EDITOR);
     let owner = MemberKey([1; 32]);
     let add = |w: &mut World, id: u128, parent: Option<u128>, body: bool| {
         w.create(oid(id), parent.map(oid), owner, GENESIS).expect("created");
@@ -126,7 +126,7 @@ fn moving_an_object_into_a_folder_takes_it_out_of_play() {
     assert_eq!(w.physical(), [oid(1)]);
     // A world without the component registered refuses a folder row as any unknown component.
     let mut plain = World::new(1, BlobStore::default());
-    plain.set_member(keys().key(0), perm::EDIT);
+    plain.set_member(keys().key(0), perm::EDITOR);
     plain.create(oid(1), None, MemberKey([1; 32]), GENESIS).unwrap();
     let mut b = EntryBuilder::new(&keys(), 0);
     let (o, _) =

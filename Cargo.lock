@@ -2716,11 +2716,13 @@ name = "pe-app"
 version = "0.2.1"
 dependencies = [
  "arboard",
+ "blake3",
  "bytemuck",
  "bytes",
  "cpal",
  "getrandom 0.4.3",
  "glam",
+ "httparse",
  "image",
  "libc",
  "libloading",
@@ -2908,6 +2910,7 @@ dependencies = [
  "box3d-rust",
  "pe-core",
  "pe-physics",
+ "pe-seams",
  "pe-sim",
 ]
 

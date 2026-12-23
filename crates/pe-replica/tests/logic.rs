@@ -99,7 +99,7 @@ fn applied(o: &Outcome) {
 /// A static floor (1) and a ball 1 m above it (`BALL`), with an editor (key 0).
 fn floor_and_ball() -> World {
     let mut w = World::new(1, BlobStore::default());
-    w.set_member(keys().key(0), perm::EDIT);
+    w.set_member(keys().key(0), perm::EDITOR);
     w.create(oid(1), None, MemberKey([1; 32]), GENESIS).expect("floor");
     w.insert(oid(1), Transform::at(pos(0.0, -0.5, 0.0))).expect("floor transform");
     w.insert(oid(1), Body { friction: 0.6, ..Body::default() }).expect("floor body");
@@ -416,7 +416,7 @@ fn without_a_runner_a_pending_commit_does_not_stop_the_replica_until_it_activate
     let keys = keys();
     let (mut author, mut voter) = (EntryBuilder::new(&keys, 0), EntryBuilder::new(&keys, 1));
     let mut world = floor_and_ball();
-    world.set_member(keys.key(1), perm::EDIT);
+    world.set_member(keys.key(1), perm::EDITOR);
     let mut s = Source::default();
     s.add(commit_activating(&mut author, 3, 9));
     s.add(commit(&mut author, 5));
@@ -657,8 +657,8 @@ fn rows_of(w: &World) -> Vec<ScriptRow> {
         module: m.author_module,
         version: m.v(),
         components: m.components.clone(),
-        born: m.born,
-        activated: m.activate_at,
+        born: Frame(m.born),
+        activated: Frame(m.changed),
     };
     w.modules().iter().map(row).collect()
 }
@@ -748,7 +748,7 @@ fn predicted_entries(decide: impl FnOnce(&mut EntryBuilder) -> SignedEntry) -> (
     let keys = keys();
     let (mut a, mut b) = (EntryBuilder::new(&keys, 0), EntryBuilder::new(&keys, 1));
     let mut world = floor_and_ball();
-    world.set_member(keys.key(1), perm::EDIT);
+    world.set_member(keys.key(1), perm::EDITOR);
     let tag_row = || Row { component: tag(), instance: 0, bytes: vec![] };
     let mut s = Source::default();
     s.add(commit(&mut a, 5));
@@ -891,7 +891,7 @@ fn a_final_cut_under_the_author_s_first_prediction_keeps_the_held_state() {
     let keys = keys();
     let (mut a, mut b) = (EntryBuilder::new(&keys, 0), EntryBuilder::new(&keys, 1));
     let mut world = floor_and_ball();
-    world.set_member(keys.key(1), perm::EDIT);
+    world.set_member(keys.key(1), perm::EDITOR);
     let tag_row = || Row { component: tag(), instance: 0, bytes: vec![] };
     let late = edit(&mut b, 10, vec![]);
     let attest = edit(&mut b, 60, vec![Op::AttestBuild { script: asset(), version: v1(), module: MODULE }]);
@@ -1119,7 +1119,7 @@ fn a_re_step_for_a_cut_s_root_never_predicts() {
     let keys = keys();
     let (mut a, mut b) = (EntryBuilder::new(&keys, 0), EntryBuilder::new(&keys, 1));
     let mut world = scripted();
-    world.set_member(keys.key(1), perm::EDIT);
+    world.set_member(keys.key(1), perm::EDITOR);
     let first = world.modules()[&asset()].version;
     let (theirs, mine) = (commit_second(&mut b, 3, first), commit_second(&mut a, 5, first));
     let mut s = Source::default();
@@ -1146,7 +1146,7 @@ fn rollbacks_while_a_prediction_stands_keep_it_and_the_roots_agree() {
     let keys = keys();
     let (mut a, mut b) = (EntryBuilder::new(&keys, 0), EntryBuilder::new(&keys, 1));
     let mut world = floor_and_ball();
-    world.set_member(keys.key(1), perm::EDIT);
+    world.set_member(keys.key(1), perm::EDITOR);
     let push = |b: &mut EntryBuilder, at: u64| {
         let input = pe_world::Input::Push { object: oid(BALL), impulse: [0.0, 0.2, 0.0], at: None };
         b.next(Class::Input, Frame(at), Bytes::from(input.encode()))
@@ -1193,7 +1193,7 @@ fn a_prediction_that_reaches_d_steps_again_with_the_old_code_throughout() {
     let keys = keys();
     let mut a = EntryBuilder::new(&keys, 0);
     let mut world = floor_and_ball();
-    world.set_member(keys.key(1), perm::EDIT);
+    world.set_member(keys.key(1), perm::EDITOR);
     let mut s = Source::default();
     s.add(commit(&mut a, 5));
     s.add(edit(&mut a, 6, tag_ball()));
@@ -1262,8 +1262,8 @@ fn a_late_leave_before_c_does_not_end_the_prediction() {
     let keys = TestKeys::new(5, 3);
     let [mut a, mut b, mut c] = [0, 1, 2].map(|i| EntryBuilder::new(&keys, i));
     let mut world = floor_and_ball();
-    world.set_member(keys.key(1), perm::EDIT);
-    world.set_member(keys.key(2), perm::EDIT);
+    world.set_member(keys.key(1), perm::EDITOR);
+    world.set_member(keys.key(2), perm::EDITOR);
     let mine = [commit(&mut a, 5), edit(&mut a, 6, tag_ball()), edit(&mut a, 13, tag_ball())];
     let leave = b.next(Class::Protocol, Frame(3), Bytes::from_static(pe_seams::LEAVE));
     let attest = edit(&mut c, 12, vec![Op::AttestBuild { script: asset(), version: v1(), module: MODULE }]);
@@ -1389,7 +1389,7 @@ fn an_off_loop_copy_of_the_author_s_replica_never_predicts_its_commit() {
     let keys = keys();
     let mut a = EntryBuilder::new(&keys, 0);
     let mut world = floor_and_ball();
-    world.set_member(keys.key(1), perm::EDIT);
+    world.set_member(keys.key(1), perm::EDITOR);
     let mine = [commit(&mut a, 5), edit(&mut a, 6, tag_ball())];
     let (mut s, mut ps) = (Source::default(), Source::default());
     for e in &mine {
@@ -1775,7 +1775,7 @@ mod lamp {
             let line = LineId(Hash([1; 32]));
             let mut world = pe_world::preset::plane_on(line, 1, BlobStore::default(), Pos::ORIGIN);
             let keys = keys();
-            world.set_member(keys.key(0), perm::EDIT);
+            world.set_member(keys.key(0), perm::EDITOR);
             world.create(oid(BALL), None, MemberKey([1; 32]), GENESIS).unwrap();
             world.insert(oid(BALL), Transform::at(pos(0.0, 1.0, 0.0))).unwrap();
             world.insert(oid(BALL), Body { kind: body_kind::DYNAMIC, gravity_scale: 1.0, ..Body::default() }).unwrap();
@@ -1958,9 +1958,9 @@ mod lamp {
             let keys = TestKeys::new(5, 4);
             let [mut a, mut b] = [0, 1].map(|i| EntryBuilder::new(&keys, i));
             let mut w = floor_and_ball();
-            w.set_member(keys.key(0), perm::EDIT | perm::ADMIN);
-            w.set_member(keys.key(1), perm::EDIT);
-            w.set_member(keys.key(2), perm::EDIT);
+            w.set_member(keys.key(0), perm::EDITOR | perm::ADMIN);
+            w.set_member(keys.key(1), perm::EDITOR);
+            w.set_member(keys.key(2), perm::EDITOR);
             let mut components = vec![tag_desc(&v())];
             components.extend(d.components.iter().cloned());
             let commit = tx(vec![
@@ -1985,7 +1985,7 @@ mod lamp {
                 applied(&w.apply_edit(Frame(0), &edit(&mut a, 0, ops)).0);
             }
             // The key with the job leaves at 20; another joins at 10.
-            let admit = pe_seams::Admit::new(keys.key(3), perm::EDIT);
+            let admit = pe_seams::Admit::new(keys.key(3), perm::EDITOR);
             let admit = a.next(Class::Protocol, Frame(10), admit.encode());
             let leave = b.next(Class::Protocol, Frame(20), Bytes::from_static(pe_seams::LEAVE));
             let read = |r: &ReplicaImpl<PeWorld>| {
@@ -2330,7 +2330,7 @@ mod lamp {
             let keys = keys();
             let (module, descs) = parts();
             let mut world = floor_and_ball();
-            world.set_member(keys.key(1), perm::EDIT);
+            world.set_member(keys.key(1), perm::EDITOR);
             for (k, &n) in LAMPS.iter().enumerate() {
                 world.create(oid(n), None, MemberKey([1; 32]), GENESIS).expect("a lamp");
                 world.insert(oid(n), Transform::at(pos(k as f64, 2.0, 0.0))).expect("its transform");
@@ -2548,8 +2548,8 @@ fn measure_the_author_s_cost_while_it_predicts() {
     let keys = keys();
     let mut a = EntryBuilder::new(&keys, 0);
     let mut world = pe_world::preset::ball_pit_with(7, BlobStore::default(), Pos::ORIGIN, balls);
-    world.set_member(keys.key(0), perm::EDIT);
-    world.set_member(keys.key(1), perm::EDIT);
+    world.set_member(keys.key(0), perm::EDITOR);
+    world.set_member(keys.key(1), perm::EDITOR);
     let ball = pe_world::preset::find(&world, "Ball 0").expect("a ball");
     let tag_row = Row { component: tag(), instance: 0, bytes: vec![] };
     let mine = [commit(&mut a, 5), edit(&mut a, 6, vec![Op::SetRow { id: Target::Existing(ball), row: tag_row }])];
@@ -2598,7 +2598,7 @@ fn under_a_prediction_the_author_s_check_compares_with_the_old_code_s_history() 
     let keys = keys();
     let (mut a, mut b) = (EntryBuilder::new(&keys, 0), EntryBuilder::new(&keys, 1));
     let mut world = floor_and_ball();
-    world.set_member(keys.key(1), perm::EDIT);
+    world.set_member(keys.key(1), perm::EDITOR);
     let push = pe_world::Input::Push { object: oid(BALL), impulse: [0.0, 0.2, 0.0], at: None };
     let mine =
         [commit(&mut a, 5), edit(&mut a, 6, tag_ball()), a.next(Class::Input, Frame(20), Bytes::from(push.encode()))];
@@ -2639,7 +2639,7 @@ fn a_scripted_world_s_re_steps_take_no_roots() {
     let keys = keys();
     let (mut a, mut b) = (EntryBuilder::new(&keys, 0), EntryBuilder::new(&keys, 1));
     let mut world = floor_and_ball();
-    world.set_member(keys.key(1), perm::EDIT);
+    world.set_member(keys.key(1), perm::EDITOR);
     let mut s = Source::default();
     s.add(commit(&mut a, 5));
     s.add(edit(&mut a, 6, tag_ball()));
@@ -2671,7 +2671,7 @@ fn a_script_activated_after_a_cut_a_replay_left_to_its_vote_reads_that_cut_s_row
     let keys = keys();
     let (mut a, mut b) = (EntryBuilder::new(&keys, 0), EntryBuilder::new(&keys, 1));
     let mut world = floor_and_ball();
-    world.set_member(keys.key(1), perm::EDIT);
+    world.set_member(keys.key(1), perm::EDITOR);
     let input = pe_world::Input::Push { object: oid(BALL), impulse: [0.0, 0.5, 0.0], at: None };
     let late = [
         b.next(Class::Input, Frame(20), Bytes::from(input.encode())),
@@ -2865,14 +2865,15 @@ fn a_script_reads_the_same_of_every_body_whether_its_machine_roots_the_cut_or_no
 /// `ReplicaConfig::skip_unsigned_roots`, as a session has it, with a script added part-way (@coordinator-opus): the
 /// line roots its signature frames alone, before the script and after, and writes the rows of the last cut it passed
 /// before the script first reads them, as a line that rooted every cut has them. All on time, so no
-/// re-step is involved. The script moves the ball by its `BodyState` vertical speed. Red with no catch-up: it reads the
-/// rows of frame 0 and the ball goes elsewhere.
+/// re-step is involved. The script moves the ball by its `BodyState` vertical speed. The rows are written at every cut,
+/// before the world has a script too, so none is caught up from an older state. Red with the rows of a world without
+/// scripts left unwritten: they are caught up.
 #[test]
 fn a_script_added_to_a_line_rooting_only_signature_frames_reads_the_last_cut_s_rows() {
     let keys = keys();
     let (mut a, mut b) = (EntryBuilder::new(&keys, 0), EntryBuilder::new(&keys, 1));
     let mut world = floor_and_ball();
-    world.set_member(keys.key(1), perm::EDIT);
+    world.set_member(keys.key(1), perm::EDITOR);
     let input = pe_world::Input::Push { object: oid(BALL), impulse: [0.0, 0.5, 0.0], at: None };
     let mut s = Source::default();
     s.add(b.next(Class::Input, Frame(20), Bytes::from(input.encode())));
@@ -2904,6 +2905,362 @@ fn a_script_added_to_a_line_rooting_only_signature_frames_reads_the_last_cut_s_r
     }
     assert!((ball_x(&only) - ball_x(&every)).abs() < 1e-12 && ball_x(&every) > 0.2, "moved by the script alike");
     assert_eq!((every.faults(), only.faults()), (0, 0));
+    assert_eq!(only.motion_counts().1, 0, "no cut's rows are caught up");
+}
+
+/// (Isolation Invariance) What scripts read of the bodies costs what moves: beside 40 and beside 300 boxes at rest, the
+/// cuts look at the same bodies for one ball that is pushed on, also where a late push takes the line back over cuts, a
+/// box is made and one is deleted. With everything at rest they look at none. That every row is right is checked at each
+/// cut ([`ReplicaConfig::check_kept_view`], on here). Red with every body looked at.
+#[test]
+fn the_rows_scripts_read_cost_what_moves_however_many_bodies_rest() {
+    const FROM: u64 = 240;
+    const END: u64 = 480;
+    let keys = keys();
+    let looked = |resting: usize| -> (u64, u64) {
+        let mut world = floor_and_ball();
+        let body =
+            Body { kind: body_kind::DYNAMIC, friction: 0.6, gravity_scale: 1.0, may_sleep: 1, ..Body::default() };
+        let cube = Shape { kind: shape_kind::BOX, density: 500.0, size: [0.1; 3], ..Shape::default() };
+        let places = (0..19 * 19).map(|i| (f64::from(i % 19) - 9.0, f64::from(i / 19) - 9.0));
+        for (i, (x, z)) in places.filter(|(x, z)| x.abs() + z.abs() > 3.0).take(resting).enumerate() {
+            let id = oid(1000 + i as u128);
+            world.create(id, None, MemberKey([1; 32]), GENESIS).expect("a box");
+            world.insert(id, Transform::at(pos(x, 0.1, z))).expect("its place");
+            world.insert(id, body).expect("its body");
+            world.insert(id, cube).expect("its shape");
+        }
+        let mut b = EntryBuilder::new(&keys, 0);
+        let mut s = Source::default();
+        let mut late = None;
+        for at in (FROM..END - 60).step_by(20) {
+            if at == FROM + 40 {
+                let rows = vec![
+                    Row {
+                        component: Transform::ID,
+                        instance: 0,
+                        bytes: bytemuck::bytes_of(&Transform::at(pos(1.0, 0.3, 0.0))).to_vec(),
+                    },
+                    Row { component: Body::ID, instance: 0, bytes: bytemuck::bytes_of(&body).to_vec() },
+                    Row { component: Shape::ID, instance: 0, bytes: bytemuck::bytes_of(&cube).to_vec() },
+                ];
+                s.add(edit(&mut b, at, vec![Op::Create { new: 0, parent: Target::Root, index: None, rows }]));
+                s.add(edit(&mut b, at + 2, vec![Op::Delete { id: Target::Existing(oid(1000)) }]));
+            }
+            let push = pe_world::Input::Push { object: oid(BALL), impulse: [0.3, 0.5, 0.0], at: None };
+            let push = b.next(Class::Input, Frame(at + 5), Bytes::from(push.encode()));
+            if at + 20 >= END - 60 { late = Some(push) } else { s.add(push) }
+        }
+        let late = late.expect("the last push");
+        let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
+        (config.cut_every, config.on_loop_cap, config.sig_every) = (K, u64::MAX, 4000);
+        (config.skip_unsigned_roots, config.skip_replay_roots, config.check_kept_view) = (true, true, true);
+        let mut r = ReplicaImpl::new(PeWorld::new(world, DomainId(0)), config).expect("a replica");
+        let (mut before, mut idle) = (0, 0);
+        for f in 1..=END {
+            if f == late.entry.stamp.0 + 20 {
+                s.add(late.clone());
+            }
+            let at_rest = r.motion_counts().0;
+            let adv = r.advance(Frame(f), &mut s);
+            assert_eq!(adv.rolled_back_to.is_some(), f == late.entry.stamp.0 + 20, "{f}: {adv:?}");
+            if f == FROM {
+                assert_eq!(r.physics().awake_body_count(), 0, "all at rest at first");
+                (before, idle) = (r.motion_counts().0, r.motion_counts().0 - at_rest);
+            }
+        }
+        assert_eq!(r.faults(), 0);
+        (r.motion_counts().0 - before, idle)
+    };
+    let (few, many) = (looked(40), looked(300));
+    assert_eq!((few.1, many.1), (0, 0), "a cut at rest looks at no body");
+    assert_eq!(few.0, many.0, "one ball, one box made and one deleted, beside 40 boxes and beside 300");
+    assert!((20..200).contains(&many.0), "{many:?}");
+}
+
+/// (`ReplicaConfig::skip_unsigned_roots`) A re-run's copy that takes no root at a cut nobody reads one of still writes
+/// what a script may read there, also before its world has a script: the push at 20 comes below the floor, so a copy
+/// steps from the start over the commit at 25, and the script first runs between the cuts at 24 and 32. The swapped-in
+/// line is that of a replica which had the push in time and roots every cut. Red with nothing written before the script
+/// runs: it reads the rows of the copy's base and moves the ball elsewhere.
+#[test]
+fn a_script_added_within_a_re_run_reads_the_last_cut_s_rows() {
+    // Its own author, whose chain the late push leaves no hole in.
+    let keys = TestKeys::new(5, 3);
+    let (mut a, mut b) = (EntryBuilder::new(&keys, 0), EntryBuilder::new(&keys, 1));
+    let mut world = floor_and_ball();
+    world.set_member(keys.key(1), perm::EDITOR);
+    let mut c = EntryBuilder::new(&keys, 2);
+    world.set_member(keys.key(2), perm::EDITOR);
+    let input = pe_world::Input::Push { object: oid(BALL), impulse: [0.0, 0.5, 0.0], at: None };
+    let push = c.next(Class::Input, Frame(20), Bytes::from(input.encode()));
+    let mut s = Source { horizon: Some(Frame(0)), ..Source::default() };
+    s.add(commit(&mut a, 25));
+    s.add(edit(&mut b, 27, vec![Op::AttestBuild { script: asset(), version: v1(), module: MODULE }]));
+    s.add(edit(&mut a, 29, tag_ball()));
+    let reader = || Mover { holds: MODULE, reads_state: true };
+    let build = |skip: bool| {
+        let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
+        config.on_loop_cap = u64::MAX;
+        config.cut_every = K;
+        (config.skip_unsigned_roots, config.sig_every) = (skip, 240);
+        let have = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        ReplicaImpl::new(PeWorld::new(world.clone(), DomainId(0)), config)
+            .expect("a replica")
+            .with_runner(Box::new(Forking { inner: reader(), fork: Some(have) }))
+    };
+    let mut r = build(true).with_reruns().with_swaps(15);
+    r.set_on_loop_cap(0);
+    for f in (K..=64).step_by(K as usize) {
+        r.advance(Frame(f), &mut s);
+    }
+    assert_eq!(r.floor_frame(), Frame(64));
+    r.set_on_loop_cap(u64::MAX);
+    s.add(push);
+    let mut present = 64;
+    while r.reruns().swaps == 0 && present < 400 {
+        present += 2;
+        r.advance(Frame(present), &mut s);
+    }
+    let counts = r.reruns();
+    assert_eq!((counts.started, counts.failed, counts.swaps), (1, 0, 1), "{counts:?}");
+    let base = r.last_rerun().map(|j| j.base);
+    assert!(base.is_some_and(|b| b < Frame(20)), "the copy starts below the push: {base:?}");
+    // The swap's tick leaves the line at the swap's frame: the ones after it bring it back to the present.
+    while r.world().world().frame() < Frame(present) {
+        r.advance(Frame(present), &mut s);
+    }
+    let mut on_time = build(false);
+    let mut all = Source { entries: s.entries.clone(), ..Source::default() };
+    on_time.advance(Frame(present), &mut all);
+    let active = on_time.world().world().modules()[&asset()].activate_at;
+    assert!((Frame(25)..Frame(32)).contains(&active), "the script runs between the cuts at 24 and 32: {active:?}");
+    assert_eq!(ball_x(&r).to_bits(), ball_x(&on_time).to_bits(), "{} vs {}", ball_x(&r), ball_x(&on_time));
+    assert!(ball_x(&r) > 0.2, "moved by the script: {}", ball_x(&r));
+    assert_eq!((r.faults(), on_time.faults()), (0, 0));
+}
+
+/// (Isolation Invariance; @design-reviewer) An object that had no body when a re-run's copy began gets one, which has its row at
+/// the cuts at 48 and 56, and loses it again at 58. The copy keeps a state at 60, and with it takes the marks of what was
+/// written, before the cut at 64. The row is gone after that cut all the same, in the copy and in the line it is swapped in
+/// as. Red with what changed found from the states and the marks alone: both hold nothing of such a body.
+#[test]
+fn a_body_that_came_and_went_in_a_re_run_leaves_no_row() {
+    let thing = oid(500);
+    let mut world = floor_and_ball();
+    world.create(thing, None, MemberKey([1; 32]), GENESIS).expect("an object");
+    world.insert(thing, Transform::at(pos(4.0, 3.0, 4.0))).expect("its place");
+    let keys = TestKeys::new(5, 2);
+    world.set_member(keys.key(1), perm::EDITOR);
+    let (mut a, mut late) = (EntryBuilder::new(&keys, 0), EntryBuilder::new(&keys, 1));
+    let body = Body { kind: body_kind::DYNAMIC, friction: 0.6, gravity_scale: 1.0, may_sleep: 1, ..Body::default() };
+    let ball = Shape { kind: shape_kind::SPHERE, density: 800.0, size: [0.1, 0.0, 0.0], ..Shape::default() };
+    let on = Target::Existing(thing);
+    let set = |component: ComponentId, bytes: &[u8]| Op::SetRow {
+        id: on,
+        row: Row { component, instance: 0, bytes: bytes.to_vec() },
+    };
+    let mut s = Source { horizon: Some(Frame(0)), ..Source::default() };
+    let made =
+        edit(&mut a, 45, vec![set(Shape::ID, bytemuck::bytes_of(&ball)), set(Body::ID, bytemuck::bytes_of(&body))]);
+    let e = &made.entry;
+    let tag = |op: u32| pe_world::edit::row_tag(e.line, e.author, e.chain, e.seq, op);
+    let gone = |component: ComponentId, op: u32| Op::RemoveRow { id: on, component, instance: 0, tag: tag(op) };
+    let removed = vec![gone(Body::ID, 1), gone(Shape::ID, 0)];
+    s.add(made);
+    s.add(edit(&mut a, 58, removed));
+    let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
+    (config.cut_every, config.sig_every, config.on_loop_cap) = (K, 4_000, u64::MAX);
+    config.skip_unsigned_roots = true;
+    let live = ReplicaImpl::new(PeWorld::new(world, DomainId(0)), config).expect("a replica");
+    let mut live = live.with_reruns().with_swaps(15);
+    let has_row = |r: &ReplicaImpl<PeWorld>| r.world().world().store().get::<BodyState>(thing).is_some();
+    live.set_on_loop_cap(0);
+    let mut seen = Vec::new();
+    for f in 1..=128 {
+        live.advance(Frame(f), &mut s);
+        if has_row(&live) {
+            seen.push(f);
+        }
+    }
+    assert_eq!((seen.first(), seen.last()), (Some(&48), Some(&63)), "its row, from one cut to another");
+    live.set_on_loop_cap(u64::MAX);
+    let input = pe_world::Input::Push { object: oid(BALL), impulse: [0.0, 0.5, 0.0], at: None };
+    s.add(late.next(Class::Input, Frame(20), Bytes::from(input.encode())));
+    let mut present = 128;
+    while live.reruns().swaps == 0 && present < 600 {
+        present += 1;
+        live.advance(Frame(present), &mut s);
+    }
+    let counts = live.reruns();
+    assert_eq!((counts.started, counts.failed, counts.swaps), (1, 0, 1), "{counts:?}");
+    let base = live.last_rerun().map(|j| j.base);
+    assert!(base.is_some_and(|b| b < Frame(45)), "the copy starts before the body: {base:?}");
+    assert!(!live.physics().has_body(thing) && !has_row(&live), "no body, and no row");
+    for _ in 0..2 * K {
+        present += 1;
+        live.advance(Frame(present), &mut s);
+        assert!(!has_row(&live), "nor at {present}");
+    }
+    assert_eq!(live.faults(), 0);
+}
+
+/// (Isolation Invariance) The tick a swap goes in passes over the world no more often than any tick that saves a state:
+/// this thread makes no whole saved state, transfer, restore or hash for it, with 8 balls at rest beside the pushed one
+/// or 64. The push comes 80 frames late, below the floor, so a copy brings it in on its own thread. Red with the
+/// transfer written into the live world: a backup, the restore, the check's root, a whole key and the held hash.
+#[test]
+fn a_swap_goes_over_no_untouched_object() {
+    let world = |resting: u32| {
+        let mut w = floor_and_ball();
+        for n in 0..resting {
+            let id = oid(1_000 + u128::from(n));
+            w.create(id, None, MemberKey([1; 32]), GENESIS).expect("a ball");
+            let at = pos(-9.0 + 1.0 * f64::from(n % 16), 0.1, -9.0 + 2.0 * f64::from(n / 16));
+            w.insert(id, Transform::at(at)).expect("its place");
+            let body =
+                Body { kind: body_kind::DYNAMIC, friction: 0.6, gravity_scale: 1.0, may_sleep: 1, ..Body::default() };
+            w.insert(id, body).expect("its body");
+            let ball = Shape { kind: shape_kind::SPHERE, density: 800.0, size: [0.1, 0.0, 0.0], ..Shape::default() };
+            w.insert(id, ball).expect("its shape");
+        }
+        w
+    };
+    let run = |resting: u32| {
+        let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
+        (config.cut_every, config.sig_every, config.on_loop_cap) = (K, 120, 60);
+        (config.skip_unsigned_roots, config.check_handed) = (true, false);
+        let live = ReplicaImpl::new(PeWorld::new(world(resting), DomainId(0)), config).expect("a replica");
+        let mut live = live.with_threaded_reruns(None).with_swaps(15).with_sig_thread(None).with_sig_check(false);
+        let mut s = Source { horizon: Some(Frame(0)), ..Source::default() };
+        let mut present = 600;
+        live.advance(Frame(present), &mut s);
+        let input = pe_world::Input::Push { object: oid(BALL), impulse: [0.0, 1.5, 0.0], at: None };
+        let push = EntryBuilder::new(&keys(), 0).next(Class::Input, Frame(520), Bytes::from(input.encode()));
+        s.add(push);
+        // The most passes in one tick, and those of the tick the swap goes in.
+        let (mut most, mut swapped) = (0, None);
+        while swapped.is_none() && present < 1_500 {
+            present += 1;
+            let before = pe_physics::count::whole_walks();
+            live.advance(Frame(present), &mut s);
+            let walks = pe_physics::count::whole_walks() - before;
+            if live.reruns().swaps == 1 {
+                swapped = Some(walks);
+            } else {
+                most = most.max(walks);
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let counts = live.reruns();
+        assert_eq!((counts.swaps, counts.install_failed, live.faults()), (1, 0, 0), "{resting}: {counts:?}");
+        // The swap's tick leaves the line at the swap's frame: the ones after it bring it back to the present.
+        while live.world().world().frame() < Frame(present) {
+            live.advance(Frame(present), &mut s);
+        }
+        let mut on_time = Source { entries: s.entries.clone(), ..Source::default() };
+        let mut oracle = replica_of(world(resting));
+        oracle.advance(Frame(present), &mut on_time);
+        let hash = |r: &ReplicaImpl<PeWorld>| r.physics().physics_hash().expect("a hash");
+        assert_eq!(hash(&live), hash(&oracle), "{resting}: the push in time");
+        // The first signature frame after the handover, signed from the thread: in a released game that root is what shows a
+        // wrong world (@design-reviewer).
+        let first = Frame((present / 120 + 1) * 120);
+        let mut signed = None;
+        while signed.is_none() && present < first.0 + 600 {
+            present += 1;
+            live.advance(Frame(present), &mut s);
+            oracle.advance(Frame(present), &mut on_time);
+            live.finish_sig_roots();
+            let due = live.sig_points_due(None, 64, &s);
+            signed = due.into_iter().find(|p| p.frame == first).map(|p| p.root);
+        }
+        assert!(signed.is_some(), "{resting}: signed at {first:?}");
+        assert_eq!(signed, oracle.live_root(first), "{resting}: its root");
+        assert_eq!(live.faults(), 0);
+        (most, swapped.expect("a swap"))
+    };
+    let (few, many) = (run(8), run(64));
+    assert_eq!(few, many, "(the most in another tick, the swap's tick): as many beside 8 balls as beside 64");
+    assert_eq!(many.1, 0, "the swap's tick");
+}
+
+/// A measurement, not a check (run alone, in release): the longest tick while a job brings in a push that comes late, the
+/// tick its swap goes in and the two after it, beside 1,000 and 4,000 balls at rest; and the same for a second late push that
+/// comes ten ticks after the first one's swap. Each is the middle one of seven runs.
+#[test]
+#[ignore = "measures; run alone, in release, with --nocapture"]
+fn measure_the_ticks_around_a_swap() {
+    let world = |resting: usize| {
+        let mut w = floor_and_ball();
+        let body =
+            Body { kind: body_kind::DYNAMIC, friction: 0.6, gravity_scale: 1.0, may_sleep: 1, ..Body::default() };
+        let ball = Shape { kind: shape_kind::SPHERE, density: 800.0, size: [0.1, 0.0, 0.0], ..Shape::default() };
+        // Not near the pushed ball, in the middle.
+        let places = (0..64 * 64).map(|i| (f64::from(i % 64) * 0.3 - 9.45, f64::from(i / 64) * 0.3 - 9.45));
+        for (n, (x, z)) in places.filter(|(x, z)| x.abs().max(z.abs()) > 0.8).take(resting).enumerate() {
+            let id = oid(1_000 + n as u128);
+            w.create(id, None, MemberKey([1; 32]), GENESIS).expect("a ball");
+            w.insert(id, Transform::at(pos(x, 0.1, z))).expect("its place");
+            w.insert(id, body).expect("its body");
+            w.insert(id, ball).expect("its shape");
+        }
+        w
+    };
+    let run = |resting: usize| -> Vec<Duration> {
+        let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
+        (config.cut_every, config.sig_every, config.on_loop_cap) = (K, 120, 60);
+        (config.skip_unsigned_roots, config.check_handed, config.check_kept_view) = (true, false, false);
+        let live = ReplicaImpl::new(PeWorld::new(world(resting), DomainId(0)), config).expect("a replica");
+        let mut live = live.with_threaded_reruns(None).with_swaps(15).with_sig_thread(None).with_sig_check(false);
+        let mut s = Source { horizon: Some(Frame(0)), ..Source::default() };
+        let (mut present, mut pushes, keys) = (600, Vec::new(), keys());
+        live.advance(Frame(present), &mut s);
+        assert_eq!(live.physics().awake_body_count(), 0, "all at rest");
+        let mut b = EntryBuilder::new(&keys, 0);
+        let mut out = Vec::new();
+        for swaps in 1..=2 {
+            let input = pe_world::Input::Push { object: oid(BALL), impulse: [0.0, 1.0, 0.0], at: None };
+            pushes.push(present - 80);
+            s.add(b.next(Class::Input, Frame(present - 80), Bytes::from(input.encode())));
+            let (mut longest, mut after) = (Duration::ZERO, 0);
+            while after < 12 {
+                present += 1;
+                let at = std::time::Instant::now();
+                live.advance(Frame(present), &mut s);
+                let took = at.elapsed();
+                if live.reruns().swaps < swaps {
+                    longest = longest.max(took);
+                } else {
+                    // The swap's own tick and the two after it.
+                    if after == 0 {
+                        out.push(longest);
+                    }
+                    if after < 3 {
+                        out.push(took);
+                    }
+                    after += 1;
+                }
+                assert!(present < 3_000, "no swap");
+                std::thread::sleep(Duration::from_millis(16).saturating_sub(took));
+            }
+        }
+        assert_eq!((live.reruns().install_failed, live.faults()), (0, 0));
+        out
+    };
+    for resting in [1_000, 4_000] {
+        let runs: Vec<Vec<Duration>> = (0..7).map(|_| run(resting)).collect();
+        let middle = |i: usize| {
+            let mut of: Vec<Duration> = runs.iter().map(|r| r[i]).collect();
+            of.sort_unstable();
+            of[of.len() / 2].as_secs_f64() * 1e3
+        };
+        let ms: Vec<String> = (0..8).map(|i| format!("{:.2}", middle(i))).collect();
+        println!(
+            "{resting} at rest, ms: before, the swap, after it, after that; and for the second push: {}",
+            ms.join(" ")
+        );
+    }
 }
 
 /// A mover whose module arrives when `have` is set: a late build or attestation on this machine.
@@ -3870,7 +4227,7 @@ fn a_re_run_from_a_stale_grid_frame_base_writes_its_rows_before_a_script_reads_t
     let keys = keys();
     let (mut a, mut b) = (EntryBuilder::new(&keys, 0), EntryBuilder::new(&keys, 1));
     let mut world = floor_and_ball();
-    world.set_member(keys.key(1), perm::EDIT);
+    world.set_member(keys.key(1), perm::EDITOR);
     let input = pe_world::Input::Push { object: oid(BALL), impulse: [0.0, 0.5, 0.0], at: None };
     let push = b.next(Class::Input, Frame(30), Bytes::from(input.encode()));
     let late = [

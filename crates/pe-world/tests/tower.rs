@@ -21,7 +21,7 @@ fn session(members: usize) -> Session {
         rate: pe_seams::SimRate::DEFAULT,
         gravity: pe_world::GRAVITY,
         agree: b"pe-agree's settings".to_vec(),
-        members: (0..members).map(|i| (keys.key(i), perm::ADMIN | perm::EDIT)).collect::<Vec<(MemberKey, u32)>>(),
+        members: (0..members).map(|i| (keys.key(i), perm::ADMIN | perm::EDITOR)).collect::<Vec<(MemberKey, u32)>>(),
     }
 }
 

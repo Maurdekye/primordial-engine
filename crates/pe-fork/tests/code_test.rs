@@ -57,7 +57,7 @@ fn tag() -> ComponentId {
 fn genesis_of(members: usize) -> World {
     let mut w = World::new(1, BlobStore::default());
     for k in 0..members {
-        w.set_member(keys().key(k), perm::EDIT);
+        w.set_member(keys().key(k), perm::EDITOR);
     }
     w.create(oid(1), None, MemberKey([1; 32]), GENESIS).expect("floor");
     w.insert(oid(1), Transform::at(pos(0.0, -0.5, 0.0))).expect("floor transform");
