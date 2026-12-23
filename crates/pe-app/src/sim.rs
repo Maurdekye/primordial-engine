@@ -1530,6 +1530,10 @@ pub trait NetHook: Send {
     fn take_notices(&mut self) -> Vec<String> {
         Vec::new()
     }
+    /// Whether the player has been told that somebody here and they can't find each other again (app.md 4).
+    fn apart(&self) -> bool {
+        false
+    }
     /// The members whose links the transport lost for good since the last call: closed with a close, or redialled
     /// for `T_redial` in vain (pe-net's `Lost`, transport.md 6.5). Asked once a tick, after [`NetHook::on_tick`].
     fn take_lost(&mut self) -> Vec<MemberKey> {
@@ -4840,6 +4844,7 @@ impl Sim {
             linked: &linked,
             join_grace_frames: crate::join::T_JOIN.as_secs() * u64::from(self.clock.rate_hz()),
             catching_up: &catching_up,
+            apart: self.net_hook.as_ref().is_some_and(|h| h.apart()),
         };
         let said = self.responding.observe(&reading);
         self.notices.extend(said.notices);
