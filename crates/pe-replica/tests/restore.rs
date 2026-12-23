@@ -10434,3 +10434,155 @@ fn a_line_one_late_push_starts_ends_and_its_swaps_stop() {
 fn a_line_one_late_push_starts_ends_under_the_inline_budget() {
     a_line_one_late_push_starts_ends(Some(Duration::from_millis(70)));
 }
+
+// ---- A world that goes on without what nobody can give (`Replica::start_over`) ----
+
+/// (Seen in v0.3.0's sessions) A player came in while another was cut off, at 96. At `CAME` they hear of what that one did:
+/// two actions from below their world's start, and two from above it, whose re-run is lost. Then nobody is left who has the
+/// world those belong in. The world refuses itself to everybody; started over, it is served, with heads that name all four.
+///
+/// It is the world it was: at every frame the one of a twin who never heard of any of it. Whoever starts from it has the
+/// same, also after an action that comes late and is re-run on both. Red with only the heads raised, the states before kept:
+/// the re-run finds no state to start from.
+#[test]
+fn a_world_started_over_is_served_and_steps_as_if_it_had_never_heard_of_what_it_lacks() {
+    let to = 1_600;
+    let pit = || path_pit(to, &|_| Vec::new());
+    let (mut donor, mut d, _) = small_pit_signing(to, 16, 10_000, None, None, K);
+    donor.advance(Frame(160), &mut d);
+    let c = cut_at(&d, 900, 96);
+    let import = full_import(&mut donor, &mut d, &c);
+    let (e, root) = (import.cut.at.frame, import.target_root);
+    let ((mut live, mut s), (mut twin, mut t)) = (pit(), pit());
+    for (r, s) in [(&mut live, &mut s), (&mut twin, &mut t)] {
+        (s.by_chain, s.lists_past) = (true, true);
+        r.advance(Frame(160), s);
+        assert_eq!(r.import_signed(e, root, import.clone(), s), Ok(root), "the import");
+        sign_through(r, s, e.0 + 2, CAME, None);
+    }
+    assert_eq!(live.start_over(&s).map_err(|e| e.later), Err(false), "it lacks nothing");
+    let gone = side_chain(&s, &[60, 84, 132, 138], &[66, 72, 78, 84]);
+    let faults = live.faults();
+    s.missing = Some(Frame(140));
+    gone[..2].iter().for_each(|e| s.add(e.clone()));
+    live.advance(Frame(CAME + 2), &mut s);
+    gone[2..].iter().for_each(|e| s.add(e.clone()));
+    live.advance(Frame(CAME + 4), &mut s);
+    let mut f = CAME + 4;
+    let status = |r: &ReplicaImpl<PeWorld>| pe_seams::Replica::rerun_status(r);
+    while status(&live).lost.is_none() {
+        f += 2;
+        live.advance(Frame(f), &mut s);
+        assert!(f < CAME + 200, "the re-run is lost: {:?}", status(&live));
+    }
+    s.missing = None;
+    let ask = |r: &mut ReplicaImpl<PeWorld>, s: &Source, f: u64| r.hold_within(Frame(f), Some(Frame(CAME)), s);
+    assert!(matches!(ask(&mut live, &s, f), pe_seams::HoldAt::Lacking { .. }), "refused");
+    // An ordinary late action that hasn't gone in yet isn't let go of: it goes in first.
+    let push = s.entries[&Frame(90)][0].entry.payload.clone();
+    let late = |n, at| EntryBuilder::on_chain(&keys(), 2, LINE, n).next(Class::Input, Frame(at), push.clone());
+    let near = late(1, f - 2);
+    s.add(near.clone());
+    assert_eq!(live.start_over(&s).map_err(|e| e.later), Err(true), "a late action waits");
+    t.add(near.clone());
+    f += 4;
+    live.advance(Frame(f), &mut s);
+    let over = live.start_over(&s).expect("nothing is left to wait for");
+    let last = gone.last().expect("four");
+    let head = ChainHead { chain: last.entry.chain, author: last.entry.author, seq: 4, entry: last.id() };
+    assert_eq!(over.without, [(0, head)]);
+    assert!(over.heads.contains(&head) && over.frame > Frame(CAME) && over.frame <= Frame(f), "{over:?}");
+    assert!(over.heads.iter().any(|h| h.entry == near.id()), "the late action is in");
+    assert_eq!((status(&live).lost, status(&live).lacked_from), (None, None));
+    // Somebody comes in, and all three play on.
+    let from = over.frame.0 + 4 * K;
+    live.advance(Frame(from + K), &mut s);
+    let cut = Cut { at: CutRef { line: LINE, height: 1, frame: Frame(from) }, heads: over.heads.clone() };
+    let given = full_import(&mut live, &mut s, &cut);
+    assert!(given.cut.at.frame >= over.frame && given.cut.heads.contains(&head), "{:?}", given.cut);
+    let (mut new, mut n) = pit();
+    (n.by_chain, n.lists_past) = (true, true);
+    gone.iter().chain([&near]).for_each(|e| n.add(e.clone()));
+    n.changed = None;
+    let (e, root) = (given.cut.at.frame, given.target_root);
+    assert_eq!(new.import_signed(e, root, given, &n), Ok(root), "the newcomer's import");
+    // The action from just after the newcomer's start comes when all three have long passed it.
+    let (came, end) = (e.0 + 100, e.0 + 300);
+    let action = late(2, e.0 + 6);
+    let mut roots = Vec::new();
+    for (r, s) in [(&mut live, &mut s), (&mut twin, &mut t), (&mut new, &mut n)] {
+        let started = r.reruns().started;
+        let from = r.frame().0 + 2;
+        sign_through(r, s, from, came, None);
+        s.add(action.clone());
+        let mut seen = BTreeMap::new();
+        for f in (came + 2..=end).step_by(2) {
+            r.advance(Frame(f), s);
+            if f > came + 100 && f.is_multiple_of(K) {
+                seen.insert(f, r.grid_root(Frame(f - K)));
+            }
+        }
+        assert!(r.reruns().started > started && r.reruns().swaps > 0, "re-run: {:?}", r.reruns());
+        assert_eq!((status(r).lost, status(r).lacked_from), (None, None));
+        assert!(seen.len() > 10 && seen.values().all(Option::is_some), "{seen:?}");
+        roots.push(seen);
+    }
+    assert_eq!(roots[0], roots[1], "as its twin's, who never heard of them");
+    assert_eq!(roots[0], roots[2], "as the newcomer's");
+    assert_eq!((live.faults(), new.faults()), (faults, 0));
+}
+
+/// While a re-run is under way that may still bring in some of what it lacks, a world isn't started over, and the driver is told
+/// to try again. Then it is, and names what the re-run brought in.
+#[test]
+fn a_world_is_not_started_over_while_a_re_run_may_still_bring_some_in() {
+    let to = 1_600;
+    let (mut donor, mut d, _) = small_pit_signing(to, 16, 10_000, None, None, K);
+    donor.advance(Frame(160), &mut d);
+    let cut = cut_at(&d, 900, 96);
+    let import = full_import(&mut donor, &mut d, &cut);
+    let (e, root) = (import.cut.at.frame, import.target_root);
+    let (mut live, mut s) = path_pit(to, &|_| Vec::new());
+    (s.by_chain, s.lists_past) = (true, true);
+    live.advance(Frame(160), &mut s);
+    assert_eq!(live.import_signed(e, root, import, &s), Ok(root), "the import");
+    sign_through(&mut live, &mut s, e.0 + 2, CAME, None);
+    let gone = side_chain(&s, &[60, 84, 132, 138], &[66, 72, 78, 84]);
+    gone[..2].iter().for_each(|e| s.add(e.clone()));
+    live.advance(Frame(CAME + 2), &mut s);
+    gone[2..].iter().for_each(|e| s.add(e.clone()));
+    let mut waited = 0;
+    let mut f = CAME + 2;
+    let over = loop {
+        f += 2;
+        live.advance(Frame(f), &mut s);
+        let job = pe_seams::Replica::rerun_status(&live).job.is_some();
+        match live.start_over(&s) {
+            Ok(over) => break over,
+            Err(e) => assert!(e.later, "{e:?}"),
+        }
+        waited += u32::from(job);
+        assert!(f < CAME + 400, "the re-run ends");
+    };
+    assert!(waited > 0 && live.reruns().swaps == 1, "a re-run was waited for: {waited}, {:?}", live.reruns());
+    assert!(over.heads.iter().any(|h| h.chain == gone[3].entry.chain && h.seq == 4), "{over:?}");
+    assert_eq!(pe_seams::Replica::rerun_status(&live).lacked_from, None);
+}
+
+/// Only a world that came from another player's is started over. One that has stepped the domain's whole history has nobody
+/// else's part missing below it: a lost re-run there is brought in by its own states.
+#[test]
+fn a_world_with_its_whole_history_is_not_started_over() {
+    let (mut live, mut s) = path_pit(1_000, &|_| Vec::new());
+    s.lists_past = true;
+    sign_through(&mut live, &mut s, 2, CAME, None);
+    s.missing = Some(Frame(140));
+    side_chain(&s, &[132], &[66]).into_iter().for_each(|e| s.add(e));
+    let mut f = CAME;
+    while pe_seams::Replica::rerun_status(&live).lost.is_none() {
+        f += 2;
+        live.advance(Frame(f), &mut s);
+        assert!(f < CAME + 200, "the re-run is lost");
+    }
+    assert_eq!(live.start_over(&s).map_err(|e| e.later), Err(false));
+}

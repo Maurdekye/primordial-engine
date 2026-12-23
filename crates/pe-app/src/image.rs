@@ -112,6 +112,38 @@ pub fn lacking_answer(why: pe_seams::Lacking, flight: InFlight) -> Option<Durati
     brings.then_some(FETCH_WAIT)
 }
 
+/// Nobody else here may be able to give what a donor's world lacks ([`left_alone`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Alone {
+    /// Somebody here was heard a moment ago.
+    No,
+    /// Nobody was, and it isn't sure yet that nobody will be: whoever asks is told to ask again.
+    Maybe,
+    /// Nobody is left who could.
+    Yes,
+}
+
+/// A player not heard for this long may be gone, crashed perhaps ([`Alone::Maybe`]).
+pub const QUIET_AFTER: Duration = Duration::from_secs(5);
+/// Not heard for this long, they count as gone here.
+pub const GONE_AFTER: Duration = Duration::from_secs(30);
+/// Nor before somebody has been asking for this long: a machine back from a dropout of its own has heard nobody either, and
+/// the first to ask may link to it before the others do.
+pub const ASKED_FOR: Duration = Duration::from_secs(10);
+
+/// Whether anybody else could still give what this machine's world lacks. `unheard`: how long each other present player hasn't
+/// been heard (`None`: never), those who are only joining aside. `asked`: how long somebody has been asking for this
+/// machine's world.
+pub fn left_alone(unheard: impl IntoIterator<Item = Option<Duration>>, asked: Duration) -> Alone {
+    let least = unheard.into_iter().map(|d| d.unwrap_or(Duration::MAX)).min();
+    match least {
+        None => Alone::Yes,
+        Some(d) if d < QUIET_AFTER => Alone::No,
+        Some(d) if d < GONE_AFTER || asked < ASKED_FOR => Alone::Maybe,
+        Some(_) => Alone::Yes,
+    }
+}
+
 /// Why an offer isn't taken ([`check_offer`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OfferCheck {
@@ -1341,6 +1373,30 @@ mod tests {
         }
         // Past the ask limit, so the joiner defers this donor while another is left (`Joiner::not_yet`).
         assert!(FETCH_WAIT > ASK_LIMIT);
+    }
+
+    /// A machine whose world lacks something goes on without it only once nobody else can still have it: each other player has
+    /// left, or hasn't been heard for half a minute while somebody has been asking for ten seconds. So one that was cut off
+    /// itself lets go of nothing: it hears the others again within those ten seconds, whoever asks first.
+    #[test]
+    fn a_donor_is_left_alone_only_after_everybody_else_has_been_silent_for_long() {
+        let s = Duration::from_secs;
+        let rows: [(&[Option<Duration>], u64, Alone); 9] = [
+            (&[], 0, Alone::Yes),
+            (&[Some(s(1))], 60, Alone::No),
+            (&[Some(s(12))], 60, Alone::Maybe),
+            (&[Some(s(29))], 60, Alone::Maybe),
+            (&[Some(s(31))], 60, Alone::Yes),
+            (&[Some(s(40))], 0, Alone::Maybe),
+            (&[None], 9, Alone::Maybe),
+            (&[None, Some(s(31))], 10, Alone::Yes),
+            (&[None, Some(s(300)), Some(s(2))], 60, Alone::No),
+        ];
+        for (unheard, asked, alone) in rows {
+            assert_eq!(left_alone(unheard.iter().copied(), s(asked)), alone, "{unheard:?}, asked for {asked} s");
+        }
+        // Whoever asks waits that long, from the donor's first `NotYet` ([`Joiner`]).
+        assert!(GONE_AFTER <= crate::join::T_JOIN && ASKED_FOR < crate::join::T_JOIN);
     }
 
     /// Not yet is not no (@fable-reviewer): `Busy` is waited out and the same donor asked again, [`BUSY_TRIES`]
