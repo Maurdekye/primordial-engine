@@ -550,9 +550,10 @@ the replay evidence, section 6), then decides, in this order:
    world, such a machine lets go of what it lacks and gives it (`Replica::start_over`, replica.md 14.3; pe-app's
    `Sim::start_over`).
    - **When** (`image::left_alone`). Every other present player has left, or hasn't been heard for 30 s while somebody has
-     been asking for 10 s. Those who are only joining don't count (`responding::Joining`). Whoever asks while they play
-     does count: what they did alone may be what the world lacks, and let go of, it would be lost to them once they took
-     that world. With somebody heard in the last 5 s everything is as above; in between, and while a world that somebody has
+     been asking for 10 s, with less than 20 s between two asks: whoever joins asks the crashed players too, who still
+     count as members, and waits 5 s for each. Those who are only joining don't count (`responding::Joining`). Whoever asks
+     while they play does count: what they did alone may be what the world lacks, and let go of, it would be lost to them
+     once they took that world. With somebody heard in the last 5 s everything is as above; in between, and while a world that somebody has
      given comes in, the answer is `NotYet`. A fetch or a take nobody has answered yet doesn't count: it asks those who are
      gone, or are only joining, and alone this machine starts one after the other. It is dropped then. The 10 s are for a
      machine that was cut off itself: the first to ask may link to it before the others do. Without an ask nothing is let
@@ -563,9 +564,9 @@ the replay evidence, section 6), then decides, in this order:
      out of sync with those who are gone and asks them for a world every now and then, so every joiner's ask could meet
      that.
    - A joiner asks for a state 10 s back from when it began, which no machine that started its world over since can give. So
-     once a donor has said `NotYet` for 10 s, its bound moves up by the time it has been asking (`image::Joiner`), and for the
-     first 10 s after starting over it is told `NotYet` once more. That fits into the 30 s it waits for a donor, unless a
-     player crashed less than 20 s before it asked; then it has to join again.
+     once a donor has been saying `NotYet` for 10 s, it asks for its newest state, a second back (`image::Joiner`). It
+     waits 30 s for a donor. If a player crashed only a few seconds before it asked, that isn't enough, and it has to join
+     again; by then this machine has started over.
    - **Nothing is deleted.** Agreement starts again from the present world, as from a world taken (`rebase_live`). If
      those actions come after all, they lie below its base, and the history is asked for as for any late action.
    - **Its price:** the heads now name actions the world doesn't have. Somebody whose world has them is out of sync with it

@@ -3148,7 +3148,7 @@ impl Sim {
         let since = |t: HostTime| Duration::from_nanos(u64::try_from(now.0.saturating_sub(t.0)).unwrap_or(0));
         // An ask from long ago says nothing of who can be heard now.
         let (first, _) =
-            self.asked_alone.filter(|(_, last)| since(*last) < crate::image::ASKED_FOR).unwrap_or((now, now));
+            self.asked_alone.filter(|(_, last)| since(*last) < crate::image::ASKS_APART).unwrap_or((now, now));
         self.asked_alone = Some((first, now));
         let asked = since(first);
         let others = self.agree.present().into_iter();
@@ -14389,6 +14389,11 @@ pub(crate) mod tests {
                     };
                     let key = sim.local_member().expect("a member");
                     sim.linked = near(&[Some(x), with_d.then_some(d)]);
+                    if who == Comes::New {
+                        // As in the game: whoever joins asks all who count as members, A and C too, whose games are gone. So
+                        // it asks X only every ten seconds. Red with an ask forgotten after ten.
+                        sim.linked.extend([a, c]);
+                    }
                     for old in [&mut x_sim, &mut d_sim].into_iter().flatten() {
                         old.linked.push(key);
                     }
