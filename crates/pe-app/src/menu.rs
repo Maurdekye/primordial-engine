@@ -3057,6 +3057,8 @@ mod tests {
         tap(&mut m, Key::Left);
         tap(&mut m, Key::Backspace);
         assert_eq!(m.sessions_page.typed(), "sm");
+        // The next language's board, which the menu would have made meanwhile: until it shows, no press counts.
+        pe_render::keyboard::make_ready(Language::German);
         tap(&mut m, Key::Language);
         assert_eq!(settings.get(LANGUAGE), Some(crate::settings::SettingValue::Text("DE".into())));
         // Its handle, taken and carried to the right.
@@ -3149,7 +3151,10 @@ mod tests {
     fn a_press_on_a_key_never_reaches_the_menu_behind_it() {
         use pe_render::keyboard::layout::Key;
         let (mut m, dir) = typing("behind");
-        let still = input(None, 0, false, false);
+        // The dial has unfolded: before that its stations lie on one another.
+        let input = |to, clicks| UiInput { now: HostTime::from_millis(3_000), ..input(to, clicks, false, false) };
+        let still = input(None, 0);
+        m.frame(&still);
         let behind = node(&m, Section::People.node()).expect("on the dial");
         let other = node(&m, Section::Settings.node()).expect("on the dial");
         let to = |p: Pos| pe_render::pose::offset_vec(p - still.head.pos);
@@ -3164,14 +3169,14 @@ mod tests {
         let letter = found.expect("a letter whose board leaves the second one free");
         let pose = m.board.as_ref().unwrap().pose;
         m.board_at = Some(lies_from(&still.parent, &pose, 1.0));
-        assert!(m.frame(&input(Some(behind), 1, false, false)).took[1]);
+        assert!(m.frame(&input(Some(behind), 1)).took[1]);
         assert_eq!(m.sessions_page.typed(), letter.to_string(), "the key was pressed");
-        let mut held = input(Some(other), 0, false, false);
+        let mut held = input(Some(other), 0);
         held.rays[0].pressed = true;
         for _ in 0..3 {
             assert!(m.frame(&held).took[1], "the world doesn't see it");
         }
-        m.frame(&input(Some(other), 0, false, false));
+        m.frame(&input(Some(other), 0));
         assert_eq!(m.section(), Section::Sessions);
         assert!(m.board.is_some() && m.sessions_page.focused());
         let _ = std::fs::remove_dir_all(dir);
