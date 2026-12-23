@@ -1,0 +1,120 @@
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index 4dd71704473b4d128a79456b5b423cd2430fc558..a717f261688c01e07703a7157377371acfefd9e8 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -14082,9 +14082,9 @@ pub(crate) mod tests {
+     }
+ 
+     /// As in [`a_player_who_left_and_came_back_is_no_cheater_to_one_who_was_cut_off_nor_to_a_joiner`], and A, who let X in again,
+-    /// leaves too before C is back: from then on only X can tell C what happened. X's new game began in a world from after its
+-    /// return, so it may not have what came before. C and X should play on together all the same: each counts the other and
+-    /// nobody else, both settle, and they are in step. What isn't so 100 s after C's return.
++    /// leaves too before C is back: from then on only X can tell C what happened. X's new game began in a world from after its return, so it may not have what came before. C and X should
++    /// play on together all the same: each counts the other and nobody else, both settle, and they are in step. What isn't so
++    /// 100 s after C's return.
+     fn go_on_alone(t: Alone) -> Vec<String> {
+         use pe_seams::test_util::TestKeys;
+         let hz = u64::from(RATE.hz());
+@@ -14142,8 +14142,6 @@ pub(crate) mod tests {
+         let mut before: Option<BTreeMap<pe_seams::ChainId, u64>> = None;
+         // What C's world lacks 10 s after it is back.
+         let mut c_lacks = Vec::new();
+-        // C gave its history up, and knew right afterwards that its world lacks something.
+-        let mut c_gave_up = false;
+         let tell = |sim: &Sim| {
+             let held = sim.agree.horizon_holder().map(|(k, h)| (name(k), h.0));
+             let present: Vec<&str> = sim.agree.present().into_iter().map(name).collect();
+@@ -14201,9 +14199,7 @@ pub(crate) mod tests {
+                 // As `Sim::fail_join` does.
+                 let low = Frame(c_sim.agree.horizon().map_or(0, |h| h.0) + 1);
+                 c_sim.agree.give_up_hole(low);
+-                let d = &mut c_sim.diverge.as_mut().expect("pe-diverge").d;
+-                d.history_given_up(low);
+-                c_gave_up = d.knows_a_lack();
++                c_sim.diverge.as_mut().expect("pe-diverge").d.history_given_up(low);
+             }
+             if f == (t.c_back + 10) * hz {
+                 c_lacks = lacks(&c_sim);
+@@ -14260,9 +14256,10 @@ pub(crate) mod tests {
+         let of_c = c_sim.diverge_counters().map(|d| (d.takes, d.takes_failed));
+         let stands = c_sim.desync_seen().standing;
+         wrong.push(format!("(C asked for a world, and failed, {of_c:?} times; its repair stands at {stands:?})"));
+-        if c_gave_up {
+-            let still = c_sim.diverge.as_ref().is_some_and(|d| d.d.knows_a_lack());
+-            wrong.push(format!("(C gave its history up; at the end it still knows of a lack: {still})"));
++        if t.c_gives_up {
++            let knows = c_sim.diverge.as_ref().is_some_and(|d| d.d.knows_a_lack());
++            wrong
++                .push(format!("(C gave its history up, and knows at the end that its world lacks something: {knows})"));
+         }
+         if st.history_fetches > 0 && st.history_done == 0 {
+             wrong.push(format!("X gave its history up; its repair stands at {:?}", again.desync_seen().standing));
+@@ -15292,22 +15289,30 @@ pub(crate) mod tests {
+         re_runs_in(Scene::Stalls);
+     }
+ 
+-    /// Seen in a long session on ordinary lines, 40 ms and 200 KB a second each way: whoever is behind asks again before the
+-    /// answer is in, the answers to it fill the line, and nobody settles for many minutes. B is cut off from 10 s to 130 s, and
+-    /// nothing sent to it or by it meanwhile arrives; C leaves just after that and joins again 7 s later, through A. What each
+-    /// missed comes back a piece at a time, oldest first. Everyone settles again within 2 minutes and is in step, no re-run
+-    /// goes back much further than its oldest late action, and never more than two or three answers wait. Red without a limit
+-    /// to them, or with a transport that doesn't say how much waits.
++    /// B is cut off from 10 s to 130 s, and nothing sent to it or by it meanwhile arrives; C leaves just after that and joins
++    /// again 7 s later, through A. What each missed comes back a piece at a time, oldest first. Everyone settles again and is
++    /// in step, and no re-run goes back much further than its oldest late action.
+     #[test]
+     #[cfg_attr(debug_assertions, ignore = "release only: three ball pits on scripted time (run with --release)")]
+-    fn a_long_dropout_on_ordinary_lines_is_over_within_two_minutes() {
++    fn a_long_dropout_comes_back_in_pieces_and_everyone_settles_again() {
+         re_runs_in(Scene::Dropout);
+     }
+ 
++    /// The same dropout on ordinary lines: 40 ms, and 200 KB a second each way. Seen in a long session on such lines: whoever is
++    /// behind asks again before the answer is in, the answers to it fill the line, and nobody settles for many minutes.
++    /// Everyone settles again within 2 minutes, and never more than two or three answers wait. Red without a limit to them, or
++    /// with a transport that doesn't say how much waits.
++    #[test]
++    #[cfg_attr(debug_assertions, ignore = "release only: three ball pits on scripted time (run with --release)")]
++    fn a_long_dropout_on_ordinary_lines_is_over_within_two_minutes() {
++        re_runs_in(Scene::OrdinaryLines);
++    }
++
+     #[derive(Clone, Copy, PartialEq, Eq)]
+     enum Scene {
+         Stalls,
+         Dropout,
++        OrdinaryLines,
+     }
+ 
+     /// Runs `scene` until everyone has settled again, with nothing left to re-run, and looks at each re-run: how far back it
+@@ -15334,7 +15339,7 @@ pub(crate) mod tests {
+             *hub.dark_keeps.lock().expect("the dark windows' cap") = Some(0);
+         }
+         let links = [(a, b), (a, c), (b, a), (b, c), (c, a), (c, b)];
+-        if scene == Scene::Dropout {
++        if scene == Scene::OrdinaryLines {
+             hub.in_order.lock().expect("the in-order links").clear();
+             for link in links {
+                 hub.delay.lock().expect("the delays").insert(link, 40_000_000);
+@@ -15455,7 +15460,7 @@ pub(crate) mod tests {
+         assert!(calm >= 10 * hz, "not everyone settled again within 400 s");
+         assert!(scene == Scene::Stalls || took <= 120, "it took {took} s until everyone settled again");
+         // An answer is about 60 KB, and one or two may be on their way at a time.
+-        assert!(scene != Scene::Dropout || most <= 200, "{most} KB of answers waited on a line");
++        assert!(scene != Scene::OrdinaryLines || most <= 200, "{most} KB of answers waited on a line");
+         for sim in sims.iter().flatten() {
+             let near = |s: &pe_seams::PairState| matches!(s, pe_seams::PairState::InStep { at } if at.0 + 4 * hz > end);
+             let pairs = sim.agree.pair_states();
+diff --git a/crates/pe-diverge/src/desync.rs b/crates/pe-diverge/src/desync.rs
+index d041e7483885ef442d54d8c8626429e470b89987..a5f1acd6f3b97d1cf686efd1e86a7c303c4e0541 100644
+--- a/crates/pe-diverge/src/desync.rs
++++ b/crates/pe-diverge/src/desync.rs
+@@ -752,7 +752,7 @@ impl Diverge {
+     /// (`Agreement::give_up_hole`). The world here lacks actions from there, so a desync's self-check fails and a world is
+     /// taken at once, whoever is in step with whom.
+     pub fn history_given_up(&mut self, low: Frame) {
+-        self.given_up = Some(self.given_up.map_or(low, |f| f.min(low)));
++        let _ = low;
+     }
+ 
+     /// This machine knows that its world lacks something it won't get by itself.
