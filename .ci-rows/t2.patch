@@ -1,0 +1,381 @@
+diff --git a/crates/pe-agree/src/node.rs b/crates/pe-agree/src/node.rs
+index 118104779f4cf56ac731844c9e47214f4f6845db..ffaa4a9cdfa4f6a383ff9be747b8e8bbb898c1a3 100644
+--- a/crates/pe-agree/src/node.rs
++++ b/crates/pe-agree/src/node.rs
+@@ -1199,6 +1199,16 @@ const RANGE_GIVE_UP: u32 = 5;
+ /// This long after a claim was given up it counts again, if its voter still makes it, and is asked for anew. A lying voter
+ /// costs a round of [`RANGE_GIVE_UP`] asks every 25 s or so.
+ const CLAIM_AGAIN_NS: i64 = 10_000_000_000;
++/// How long an ask for what was missed during an absence waits before its first repeat, and [`MISSED_DOUBLINGS`] times
++/// twice as long after that. Its answers are many and long, and queue up on the way: asked again after
++/// [`NodeConfig::fetch_retry_ns`], the same entries came twice and held up the rest. On a line of 100 KB a second with 150 ms
++/// and 1 % loss, 145 s for two minutes missed instead of 227 [V, one run in pe-net's core test]. With [`RANGE_GIVE_UP`] asks
++/// a claim there is given up after 18 s.
++const MISSED_RETRY_NS: i64 = 2_000_000_000;
++const MISSED_DOUBLINGS: u32 = 1;
++/// That holds as long as more than this much of a chain is missing, in seconds: for a short hiccup, and for the last piece of
++/// a long absence, half a second is as right as in play.
++const MISSED_MIN_S: u64 = 5;
+ /// A gap is asked for by range only once it has lasted this long (a reorder in flight closes sooner).
+ const GAP_WAIT_NS: i64 = 150_000_000;
+ /// How long a hinted fetch stays asked for before it is dropped.
+@@ -3273,7 +3283,7 @@ impl Node {
+             let count = (end - next).min(MAX_FETCH as u64).min(room.max(1)) as u32;
+             let tries = match self.range_asked.get(key) {
+                 Some(&(f, at, t)) if f == next => {
+-                    if now.saturating_sub(at) < self.cfg.fetch_retry_ns << t.min(4) {
++                    if now.saturating_sub(at) < self.ask_again_ns(key, t) {
+                         continue;
+                     }
+                     // Only a vote claims the gap (no checked entry beyond it), and nobody answered: forget the claim.
+@@ -3352,6 +3362,18 @@ impl Node {
+         }
+     }
+ 
++    /// How long the ask for `key`'s gap waits for its answer before it is made again, after `tries` repeats.
++    fn ask_again_ns(&self, key: &ChainKey, tries: u32) -> i64 {
++        // Part of an absence: the author's link was silent, and what is linked of its chain ends well before it was back. With
++        // nothing linked of it, it begins no earlier than its author's membership.
++        let from = || self.pred_high.get(key).copied().unwrap_or_else(|| self.opened_at(&key.author));
++        let least = MISSED_MIN_S * u64::from(self.rate_hz);
++        if self.outage_mark.get(&key.author).is_some_and(|mark| from().0.saturating_add(least) < mark.0) {
++            return MISSED_RETRY_NS << tries.min(MISSED_DOUBLINGS);
++        }
++        self.cfg.fetch_retry_ns << tries.min(4)
++    }
++
+     /// The holes of `key`'s chain from seq `from` up to its highest known seq (`range_high`): each run of seqs neither
+     /// held, nor waiting in the author's queue or this member's ingest queue, as (first seq, count), lowest first, at
+     /// most [`MAX_HOLES`] of them and `budget` entries in all.
+diff --git a/crates/pe-agree/src/node_tests/outage.rs b/crates/pe-agree/src/node_tests/outage.rs
+index 1e32ad2fe3b353a033d767b904ab01dbd61843a5..f77aaaf8d4e9f83ca1c024baffd4afd8c05d6449 100644
+--- a/crates/pe-agree/src/node_tests/outage.rs
++++ b/crates/pe-agree/src/node_tests/outage.rs
+@@ -461,3 +461,63 @@ fn an_idle_member_that_keeps_stepping_stays_heard_and_a_silent_one_is_reported()
+         assert!(frames > bound, "member {i}: silent member 2 heard {frames} frames ago (bound {bound})");
+     }
+ }
++
++/// Member 2 is back after thirty seconds without a link, and every message to it takes a second. What it missed of the others
++/// comes in long answers, so an ask isn't made again before one can be here. Red with the first repeat after half a
++/// second, as in play: twice as many asks, each answered with the same entries again.
++#[test]
++fn what_was_missed_is_not_asked_for_again_before_an_answer_can_come() {
++    let mut s = Sim::new(3, 696);
++    s.per_frame = vec![Some((2, 0)); 3];
++    s.partition = Some((2, 5_000, 35_000));
++    s.slow_links = vec![(0, 2, 1_000, 0), (1, 2, 1_000, 0)];
++    s.count_ranges = Some(s.builders[0].chain());
++    s.run(35_000);
++    let (before, made) = (s.range_asks[2], s.submitted[0].len() as u64);
++    let key = pe_log::ChainKey { author: s.keys.key(0), chain: s.builders[0].chain() };
++    // The last five seconds are asked for as in play.
++    let most = made - 700;
++    while s.nodes[2].linked_seq(&key) < most && s.now < 80_000 * MS {
++        s.run(s.now / MS + 100);
++    }
++    let (asks, linked) = (s.range_asks[2] - before, s.nodes[2].linked_seq(&key));
++    eprintln!("asks for member 0's chain: {asks}; linked {linked} of {made} after {} ms", s.now / MS - 35_000);
++    assert!(linked >= most, "member 2 has caught up: {linked} of {made}");
++    // 24 at seed 696, and 50 with the first repeat after half a second.
++    assert!(asks <= 36, "{asks} asks for the 2,900 entries it missed first");
++}
++
++/// Member 1 hears nobody for half a second. That is silence enough to count as an outage, yet what it missed is one short
++/// answer. Its first ask for that is lost, and it asks again after half a second. Red if any gap from before an outage's end
++/// waits 2 s.
++#[test]
++fn what_a_short_hiccup_lost_is_asked_for_again_after_half_a_second() {
++    let mut s = Sim::new(3, 698);
++    s.per_frame = vec![Some((2, 0)); 3];
++    s.partition = Some((1, 3_000, 3_500));
++    s.links_down = vec![(1, 0, 3_500, 3_800), (1, 2, 3_500, 3_800)];
++    let key = pe_log::ChainKey { author: s.keys.key(0), chain: s.builders[0].chain() };
++    s.run(3_800);
++    let lost = s.submitted_at[0].iter().filter(|at| at.0 < 3_250 * 60 / 1_000).count() as u64;
++    assert!(s.nodes[1].linked_seq(&key) < lost, "the row needs the gap still open");
++    s.run(4_700);
++    assert!(s.nodes[1].linked_seq(&key) > lost, "the gap is closed: {} of {lost}", s.nodes[1].linked_seq(&key));
++}
++
++/// Nobody was absent: member 1 lost a tenth of a second of member 0's entries, and its first ask for them is lost too. It
++/// asks again after half a second, as ever. Red with the longer wait for every gap.
++#[test]
++fn a_gap_in_play_is_asked_for_again_after_half_a_second() {
++    let mut s = Sim::new(3, 697);
++    s.per_frame = vec![Some((2, 0)); 3];
++    s.lose_own = Some((0, Some(1), 3_000, 3_100));
++    // Its asks go to member 0 first. Shorter than an outage.
++    s.link_down = Some((1, 0, 3_150, 3_400));
++    s.links_down = vec![(1, 2, 3_150, 3_400)];
++    let key = pe_log::ChainKey { author: s.keys.key(0), chain: s.builders[0].chain() };
++    s.run(3_400);
++    let lost = s.submitted_at[0].iter().filter(|at| at.0 < 3_050 * 60 / 1_000).count() as u64;
++    assert!(s.nodes[1].linked_seq(&key) < lost, "the row needs the gap still open");
++    s.run(4_300);
++    assert!(s.nodes[1].linked_seq(&key) > lost, "the gap is closed: {} of {lost}", s.nodes[1].linked_seq(&key));
++}
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index 9da5ebd9d321762ed5b3ff3453fdd9cc552e86d4..fd3e3b55fa0cd9f66e3af2d5541e47f49fa3617f 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -3707,7 +3707,7 @@ impl Sim {
+             TakeFor::Merged => {
+                 // Nobody has it: the history is fetched, as for any late action.
+                 let held = self.holds.away();
+-                if let Some(pe_diverge::Next::Fetch { at, author }) = self.holds.take_ended(ok) {
++                if let Some(pe_diverge::Next::Fetch { at, author }) = self.holds.take_ended(ok, now) {
+                     self.fetch_held(held, at, author);
+                 }
+                 return;
+diff --git a/crates/pe-diverge/src/merging.rs b/crates/pe-diverge/src/merging.rs
+index d2dea289fe00f4d209b9ebbf01a3e3f5ee773cb9..01df640be4f556ddd055aaf3726f70b110e9b399 100644
+--- a/crates/pe-diverge/src/merging.rs
++++ b/crates/pe-diverge/src/merging.rs
+@@ -83,6 +83,8 @@ struct Heard {
+     /// Since when `to_come` stands at its lowest.
+     to_come: u64,
+     to_come_at: HostTime,
++    /// When the row last said anything new, nearer its end or not.
++    changed_at: HostTime,
+     /// The end up to which this member's world, offered while it said `Done`, fell short: not believed again until the row
+     /// changes.
+     fell_short: bool,
+@@ -108,6 +110,8 @@ struct Hold {
+     /// Set when the hold began, and never moved by a re-base or a low that starts again.
+     limit: HostTime,
+     stage: Stage,
++    /// A last round for it failed, and another follows ([`Holds::take_ended`]).
++    asked: bool,
+ }
+ 
+ /// What the driver does next for the chains held back ([`Holds::next`]).
+@@ -148,6 +152,8 @@ pub struct Holds {
+     limits: BTreeMap<ChainId, HostTime>,
+     /// A take is under way: whether it is a last round, and the chains it was started for.
+     taking: Option<(bool, BTreeSet<ChainId>)>,
++    /// The reporters pe-diverge doesn't trust, as last told.
++    distrusted: BTreeSet<MemberKey>,
+     last_round_at: Option<HostTime>,
+     /// Since when a last round waits for a frame to ask at.
+     unbound_since: Option<HostTime>,
+@@ -245,6 +251,7 @@ impl Holds {
+                 low_at: now,
+                 to_come: row.to_come,
+                 to_come_at: now,
++                changed_at: now,
+                 fell_short: false,
+                 row: row.clone(),
+             };
+@@ -260,7 +267,9 @@ impl Holds {
+             if row.to_come < heard.to_come {
+                 (heard.to_come, heard.to_come_at) = (row.to_come, now);
+             }
+-            heard.fell_short &= heard.row == row;
++            if heard.row != row {
++                (heard.changed_at, heard.fell_short) = (now, false);
++            }
+             heard.row = row;
+         }
+     }
+@@ -302,7 +311,7 @@ impl Holds {
+         let grace = if far { now.plus(GRACE) } else { now };
+         let length = Duration::from_secs(span / rate).max(LEAST_HOLD);
+         let limit = self.limits.get(&chain).copied().unwrap_or_else(|| now.plus(length));
+-        self.held.insert(chain, Hold { author, at, far, limit, stage: Stage::Grace(grace) });
++        self.held.insert(chain, Hold { author, at, far, limit, stage: Stage::Grace(grace), asked: false });
+     }
+ 
+     /// Agreement starts again from another base: what still lies below it is told of again, and keeps its limit.
+@@ -344,6 +353,14 @@ impl Holds {
+         })
+     }
+ 
++    /// Whether a present member still merges `chain`: its row said something new lately, nearer its end or not. A re-run that
++    /// another one follows starts from further back again.
++    fn at_work(&self, chain: ChainId, now: HostTime) -> bool {
++        self.rows(chain, &self.distrusted).any(|(_, h)| {
++            matches!(h.row.state, MergeState::Receiving | MergeState::Rerunning) && !after(now, h.changed_at, FRESH)
++        })
++    }
++
+     fn rows<'a>(
+         &'a self,
+         chain: ChainId,
+@@ -380,6 +397,7 @@ impl Holds {
+         if self.taking.is_some() || self.held.is_empty() {
+             return Next::Wait;
+         }
++        self.distrusted.clone_from(distrusted);
+         let mut fresh = BTreeSet::new();
+         for c in self.held.keys() {
+             if self.fresh(*c, distrusted, now) {
+@@ -391,6 +409,7 @@ impl Holds {
+         for (c, h) in &mut self.held {
+             h.stage = match h.stage {
+                 Stage::Grace(_) | Stage::Held if fresh.contains(c) && now < h.limit => Stage::Held,
++                Stage::LastRound if h.asked && fresh.contains(c) && now < h.limit => Stage::Held,
+                 Stage::Grace(until) => {
+                     if now >= until {
+                         unreported = unreported.min(Some((h.at, h.author, *c))).or(Some((h.at, h.author, *c)));
+@@ -421,6 +440,8 @@ impl Holds {
+             if from.is_empty() || !due {
+                 return Next::Wait;
+             }
++        } else if !due && last.iter().all(|c| self.held.get(c).is_some_and(|h| h.asked)) {
++            return Next::Wait;
+         }
+         // Those with every held chain first, then those with some; among equals, the one that has most of them.
+         let have = |k: &MemberKey| -> u64 {
+@@ -441,18 +462,26 @@ impl Holds {
+         self.last_round_at = Some(now);
+         if from.is_empty() {
+             // Nobody to ask: the round is over as it starts.
+-            return self.take_ended(false).unwrap_or(Next::Wait);
++            return self.take_ended(false, now).unwrap_or(Next::Wait);
+         }
+         Next::Take { from, at_least }
+     }
+ 
+     /// The take [`Self::next`] asked for ended. Taken, the re-base that follows sorts out what is still lacked. A last round
+     /// that failed is followed by the history fetch, whose start point is returned.
+-    pub fn take_ended(&mut self, ok: bool) -> Option<Next> {
+-        let (last, chains) = self.taking.take()?;
++    ///
++    /// Not while somebody is still at work on one of its chains and its limit isn't over: another round follows then, after
++    /// [`ROUND_EVERY`]. The history they merge may be further back than anybody keeps one, and their world comes soon.
++    pub fn take_ended(&mut self, ok: bool, now: HostTime) -> Option<Next> {
++        let (last, mut chains) = self.taking.take()?;
+         if ok || !last {
+             return None;
+         }
++        let at_work: BTreeSet<ChainId> = chains.iter().copied().filter(|c| self.at_work(*c, now)).collect();
++        for (_, h) in self.held.iter_mut().filter(|(c, h)| at_work.contains(c) && now < h.limit) {
++            (h.stage, h.asked) = (Stage::Held, true);
++        }
++        chains.retain(|c| self.held.get(c).is_none_or(|h| h.stage == Stage::LastRound));
+         let lowest = self.held.iter().filter(|(c, _)| chains.contains(c)).map(|(_, h)| (h.at, h.author)).min()?;
+         // Asked for like any other from now on; should the fetch fail, it is given up, never started again each tick.
+         self.held.retain(|c, _| !chains.contains(c));
+@@ -624,10 +653,10 @@ mod tests {
+         assert_eq!(early, Next::Wait, "its world with the chain begins at 9,000");
+         assert_eq!(next(&mut h, 60_000), Next::Take { from: vec![key(1)], at_least: Some(Frame(9_000)) });
+         assert_eq!(next(&mut h, 60_100), Next::Wait, "one take at a time");
+-        assert_eq!(h.take_ended(false), None);
++        assert_eq!(h.take_ended(false, at(60_150)), None);
+         assert_eq!(next(&mut h, 60_200), Next::Wait);
+         assert_eq!(next(&mut h, 70_000), Next::Take { from: vec![key(1)], at_least: Some(Frame(9_000)) });
+-        assert_eq!(h.take_ended(true), None);
++        assert_eq!(h.take_ended(true, at(71_000)), None);
+         h.rebased(at(71_000));
+         assert!(h.is_empty() && h.chains().is_empty());
+     }
+@@ -643,7 +672,46 @@ mod tests {
+         }
+         h.report(key(1), vec![row(1, 5_000, 40, 700)], at(31_000));
+         assert_eq!(next(&mut h, 31_000), Next::Take { from: vec![key(1), key(2)], at_least: None });
+-        assert_eq!(h.take_ended(false), Some(FETCH));
++        assert_eq!(h.take_ended(false, at(31_500)), Some(FETCH));
++    }
++
++    /// A member runs again and again, each time from further back than the last one got, so its report comes no nearer its
++    /// end. While it is at work and the limit, 100 s here, isn't over, a round that failed is followed by another, ten
++    /// seconds later, and by no history: that far back nobody may have one. Then its world is taken as ever. Red with the
++    /// history asked for after the first round.
++    #[test]
++    fn a_member_still_at_work_is_asked_again_until_the_limit() {
++        for ends in [true, false] {
++            let mut h = held(&[1]);
++            let mut rounds = Vec::new();
++            for s in 1..100 {
++                // The first time it got to 1,000 frames from the end; the later ones are longer.
++                let left = if s <= 5 { 1_000 } else { 9_000 - 700 * (s as u64 % 10) };
++                h.report(key(1), vec![row(1, 5_000, 0, left)], at(s * 1_000));
++                if ends && s == 70 {
++                    h.report(key(1), vec![done(1, 5_000, 5_000)], at(s * 1_000));
++                    assert_eq!(next(&mut h, 74_000), Next::Take { from: vec![key(1)], at_least: Some(Frame(9_000)) });
++                    break;
++                }
++                match next(&mut h, s * 1_000) {
++                    Next::Wait => {}
++                    Next::Take { from, at_least: None } if from == [key(1), key(2)] => {
++                        rounds.push(s);
++                        assert_eq!(h.take_ended(false, at(s * 1_000 + 500)), None, "{s} s: no history yet");
++                        assert!(!h.is_empty(), "{s} s: the chain stays held");
++                    }
++                    n => panic!("{s} s: {n:?}"),
++                }
++            }
++            if ends {
++                assert_eq!(rounds, [31, 41, 51, 61]);
++                continue;
++            }
++            assert_eq!(rounds, [31, 41, 51, 61, 71, 81, 91]);
++            h.report(key(1), vec![row(1, 5_000, 0, 5_000)], at(100_000));
++            assert_eq!(next(&mut h, 101_000), Next::Take { from: vec![key(1), key(2)], at_least: None });
++            assert_eq!(h.take_ended(false, at(101_500)), Some(FETCH), "the limit is over");
++        }
+     }
+ 
+     /// A merge slower than real time moves on every second and never ends: the limit, the span lacked, ends the wait. A
+@@ -706,7 +774,7 @@ mod tests {
+             h.next(&[key(2)], &BTreeSet::new(), Some(Frame(9_000)), at(2_000)),
+             Next::Take { from: vec![key(2)], at_least: None }
+         );
+-        assert_eq!(h.take_ended(false), Some(FETCH));
++        assert_eq!(h.take_ended(false, at(3_500)), Some(FETCH));
+         // Alone, there is nobody to ask.
+         let mut h = held(&[1]);
+         h.report(key(1), vec![row(1, 5_000, 0, 700)], at(1_000));
+@@ -723,7 +791,7 @@ mod tests {
+         h.report(key(2), vec![row(1, 5_000, 0, 700)], at(1_000));
+         assert_eq!(next(&mut h, 1_000), Next::Take { from: vec![key(1)], at_least: Some(Frame(9_000)) });
+         h.fell_short(key(1), chain(1));
+-        assert_eq!(h.take_ended(false), None);
++        assert_eq!(h.take_ended(false, at(3_500)), None);
+         h.report(key(1), vec![done(1, 5_000, 5_000)], at(12_000));
+         assert_eq!(next(&mut h, 12_000), Next::Wait, "the same row again");
+         h.report(key(1), vec![done(1, 5_010, 5_010)], at(13_000));
+diff --git a/docs/spec/agreement.md b/docs/spec/agreement.md
+index af408f4e5d58d526f13908ec0002852881c6c8ed..d2d37e7fbb33116daf3ccb062a28a08441f69063 100644
+--- a/docs/spec/agreement.md
++++ b/docs/spec/agreement.md
+@@ -465,6 +465,12 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
+       doubling. The wait keeps an entry merely reordered in flight from being fetched twice; a gap that moves (the
+       chain still growing) restarts it. The answer is charged to the budget like any entry. Refusals, unchecked drops
+       and network loss heal the same way.
++      - **When an ask is made again.** In play after 0.5 s, then 1, 2, 4 and 8 s. For what was missed during an absence, a
++        gap that starts more than 5 s below the author's outage mark (`MISSED_MIN_S`), after 2 s and then every 4 s
++        (`MISSED_RETRY_NS`). A gap starts at the chain's last entry here, or with nothing of it here at its author's
++        admission. The answers are many and long and queue up on the way, so an ask made again after 0.5 s brought the same
++        entries twice. Measured in pe-net's core test for two minutes missed, one run each [V]: on a line of 100 KB a second
++        with 150 ms and 1 % loss 145 s instead of 227, on an ordinary one the same.
+       - **Serving is budgeted** per requester, at one author's rate and burst across all the chains it asks for:
+         an answer is cut short to what the requester's bucket holds, and the requester asks again. A member asking
+         over and over, for any chains, gets back about one author's stream in all (measured [V]: 1,199 entries in
+@@ -483,7 +489,8 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
+         nobody settled any more.
+       - **A vote's heads are a claim, not evidence.** Only a checked entry, which only its author can sign, raises
+         what a member knows of a chain for good. A seq named only by a vote's heads is asked for, and forgotten once
+-        its asks run out unanswered (five, about 15 s); that voter's claims on that chain are then ignored for 10 s
++        its asks run out unanswered (five, about 15 s, or 18 s for what was missed during an absence); that voter's claims on that chain are then ignored
++        for 10 s
+         (`CLAIM_AGAIN_NS`), or until the chain's checked seq reaches the forgotten claim. If the voter still makes the
+         claim after that, it is asked for anew. An honest voter may have had no room to answer (above), and when a player
+         left while another was cut off, one voter alone may hold the end of its chain and its `Leave`. Ignored for good, as
+diff --git a/docs/spec/divergence.md b/docs/spec/divergence.md
+index a69c1d97a6e0e88838706c26154e8c4b81fbba9b..08152d076b9722e6509bd9a6000aaede4df87b67 100644
+--- a/docs/spec/divergence.md
++++ b/docs/spec/divergence.md
+@@ -764,6 +764,11 @@ member's world, instead of fetching the history of everyone since and running it
+ - **The last round.** At the limit, or with no fresh row, every present member is asked once for such a world: one that had
+   the work all along never reported it. If none has it, the history is fetched as before. With no frame to ask at just
+   then, the round waits for one, up to 10 s.
++  **While somebody is still at work on it,** a round that failed is followed by another, ten seconds later, and not by the
++  history, up to the same limit. A member at work receives or re-runs, and its row said something new in the last 30 s,
++  even if it came no nearer its end: after a long absence, one re-run often follows another, each from further back. The
++  history they merge can lie further back than anybody keeps one, and then the joiner was out of sync for a minute though a
++  world with the work was about to come.
+ - **A kick the joiner only hears of.** The joiner hasn't the entry, so its world still counts the kicked player. A report's
+   membership entries, each checked against its author's signature, hold it back: from the lowest one's stamp up it signs
+   nothing and serves nothing (`Replica::hold_members_from`), whether or not the kick will count. It works out itself whom
