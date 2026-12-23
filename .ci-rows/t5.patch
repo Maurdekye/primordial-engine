@@ -1,0 +1,14 @@
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index fc8e5316c36d7f67b77cc051701a6adeba88c079..e47ccee7b27e530d3f07c98f49c02b3dc78c473f 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -3114,7 +3114,8 @@ impl Sim {
+         let asked = since(first);
+         let others = self.agree.present().into_iter();
+         let others = others.filter(|k| Some(*k) != me && !joining.contains(k));
+-        let alone = crate::image::left_alone(others.map(|k| self.agree.last_heard(k).map(since)), asked);
++        let _ = (others.count(), asked);
++        let alone = crate::image::Alone::Yes;
+         if alone == crate::image::Alone::No {
+             self.asked_alone = None;
+         }

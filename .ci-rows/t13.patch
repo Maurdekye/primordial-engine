@@ -1,0 +1,13 @@
+diff --git a/crates/pe-diverge/src/image.rs b/crates/pe-diverge/src/image.rs
+index 24187b7c76eb252535a4f8ffca484f34c79ef710..bc9f6668a3dec48dabcb97e8456970889a49bd9a 100644
+--- a/crates/pe-diverge/src/image.rs
++++ b/crates/pe-diverge/src/image.rs
+@@ -471,7 +471,7 @@ impl Diverge {
+             if why == ImageRefusal::NotHeld {
+                 self.note_refused_taker(asker, at.frame);
+             }
+-            if matches!(why, ImageRefusal::NotYet { .. }) && self.joining.contains(&asker) {
++            if false && matches!(why, ImageRefusal::NotYet { .. }) && self.joining.contains(&asker) {
+                 self.images.events.push(ImageEvent::JoinerWaits { asker, line: at.line, at_or_below: at.frame });
+             }
+             self.counters.image_refused += 1;

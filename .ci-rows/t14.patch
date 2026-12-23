@@ -1,0 +1,14 @@
+diff --git a/crates/pe-replica/src/replica.rs b/crates/pe-replica/src/replica.rs
+index 0b890a6702f2ae9aeacb2e8d9f469c5e20b7e0b2..3be5a5dbd5c4d85ed63d1aa19b2d48b863d3f0ba 100644
+--- a/crates/pe-replica/src/replica.rs
++++ b/crates/pe-replica/src/replica.rs
+@@ -7042,7 +7042,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         for ((chain, author), (seq, stamp)) in last {
+             // By its place in the chain, not by what is at its frame: most of what a world lacks is from before its own start,
+             // and no source keeps the frames there.
+-            let id = match source.path_id(&chain, &author, seq) {
++            let _ = author;
++            let id = match pe_seams::PathAt::Unknown {
+                 pe_seams::PathAt::Entry(id) => Some(id),
+                 pe_seams::PathAt::Unknown => entries_kept(source, stamp, &self.spill_reads)
+                     .and_then(|es| Some(es.iter().find(|e| e.entry.chain == chain && e.entry.seq == seq)?.id())),

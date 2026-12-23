@@ -1,0 +1,18 @@
+diff --git a/crates/pe-app/src/image.rs b/crates/pe-app/src/image.rs
+index ffd9e45584672202b834087b5da318989eb9a4a1..5cff5dffb2274c94fcdfe9e0986ea490577edba7 100644
+--- a/crates/pe-app/src/image.rs
++++ b/crates/pe-app/src/image.rs
+@@ -445,8 +445,11 @@ impl Joiner {
+         }
+         let back = BASE_BACK.as_secs().saturating_mul(self.rate_hz);
+         let long = |first: &Frame| present.0 >= first.0.saturating_add(self.frames(ASKED_FOR));
+-        let waited =
+-            if self.not_yet.get(&donor).is_some_and(long) { present.0.saturating_sub(self.began.0) } else { 0 };
++        let waited = if self.not_yet.get(&donor).is_some_and(|f| long(f) && f.0 == 0) {
++            present.0.saturating_sub(self.began.0)
++        } else {
++            0
++        };
+         let from = self.next.get(&donor).map_or(present.0, |next| next.0.saturating_add(waited));
+         let bound = from.saturating_sub(back);
+         match self.floor {

@@ -1,0 +1,13 @@
+diff --git a/crates/pe-diverge/src/desync.rs b/crates/pe-diverge/src/desync.rs
+index dd372f00993c915ed0dbefa37e418f7effc8c598..991f301d97f2ab82d8870c8ef16921f59c0d4997 100644
+--- a/crates/pe-diverge/src/desync.rs
++++ b/crates/pe-diverge/src/desync.rs
+@@ -761,7 +761,7 @@ impl Diverge {
+     pub fn started_over(&mut self, now: HostTime) {
+         (self.given_up, self.unapplied, self.unservable) = (None, None, None);
+         self.drop_queued_take("this machine's world was made whole without what it lacked");
+-        if let Some(ep) = self.episode.as_mut() {
++        if let Some(ep) = self.episode.as_mut().filter(|_| now.0 < 0) {
+             ep.step = Step::Settling { until: now.plus(self.cfg.t_settle), rung: 2 };
+             (ep.cure, ep.take_why, ep.retry_at, ep.stale_take) = (None, None, None, false);
+             ep.took_from.clear();

@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica.rs b/crates/pe-replica/src/replica.rs
+index 0b890a6702f2ae9aeacb2e8d9f469c5e20b7e0b2..a4ee26cdf776e0582b74c80f6d48ec22f6272b33 100644
+--- a/crates/pe-replica/src/replica.rs
++++ b/crates/pe-replica/src/replica.rs
+@@ -7031,7 +7031,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         for (author, chain, seq, stamp) in past {
+             // Below the floor nothing brings it in: no re-run is due, and one reported together with an action from below my
+             // import isn't in `lacked`, as a report names the lowest alone.
+-            if stamp >= floor {
++            if stamp > c {
+                 // An ordinary late action: the next advance steps it, or a re-run brings it in.
+                 return Err(later("a late action still has to go in"));
+             }
