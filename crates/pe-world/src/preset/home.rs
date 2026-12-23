@@ -119,6 +119,26 @@ pub fn scenery_ids(line: LineId, seed: u64) -> [ObjectId; 3] {
     [0, 1, 2].map(|k| ObjectId::created(line, d.author, d.chain, 0, k))
 }
 
+/// The ids [`home_on`] gave the objects of `content` on `line` with `seed`, one for each item, for the saver that writes
+/// only what changed ([`crate::savelog`]). `snap` is any state of that home: it lends its layouts and its blobs.
+pub fn content_ids(
+    snap: &crate::WorldSnapshot,
+    line: LineId,
+    seed: u64,
+    content: &Content,
+) -> Result<Vec<ObjectId>, ContentError> {
+    let d = draft_in(CHAIN, line, seed);
+    let registry = snap.world.store.registry();
+    let txs = content.transactions(registry, &snap.blobs, Target::Root, Pos::ORIGIN, Actor::Person, "My Domain")?;
+    let made = txs.iter().enumerate().flat_map(|(k, tx)| {
+        tx.ops.iter().filter_map(move |op| match op {
+            crate::edit::Op::Create { new, .. } => Some(ObjectId::created(line, d.author, d.chain, k as u64 + 1, *new)),
+            _ => None,
+        })
+    });
+    Ok(made.collect())
+}
+
 /// How far under the court floor ([`super::courtyard::COURT_FLOOR_Y`]) the floor's top lies when the content brings
 /// its own ground ([`has_ground`]), in metres: below the pond's basin floor (0.27 m under the court), so it never shows
 /// through the court.

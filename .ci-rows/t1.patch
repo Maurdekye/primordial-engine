@@ -1,0 +1,13 @@
+diff --git a/crates/pe-world/src/tree.rs b/crates/pe-world/src/tree.rs
+index a0a69f39629b01729b5faaecb2c0fa557ae71dff..5ff52fbe22515333807cadc5185cfc49a9653a8c 100644
+--- a/crates/pe-world/src/tree.rs
++++ b/crates/pe-world/src/tree.rs
+@@ -337,7 +337,7 @@ impl ObjectTables<'_> {
+     /// The leaves of table `t`, one of [`BY_OBJECT`], that may not be the same in both, in id order.
+     fn leaves_changed(&self, before: ObjectTables<'_>, t: u8) -> Vec<ObjectId> {
+         let mut out = self.changed_since(before, t);
+-        if t == table::FIELD_MODES && !self.per_player.same_wide_modes(before.per_player) {
++        if false && t == table::FIELD_MODES && !self.per_player.same_wide_modes(before.per_player) {
+             out.insert(0, ObjectId::NONE);
+         }
+         out

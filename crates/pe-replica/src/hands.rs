@@ -273,6 +273,19 @@ impl Passes {
     pub fn active(check: bool) -> Passes {
         Passes { active: true, check, ..Passes::default() }
     }
+
+    /// Goes on with what `copy` found, whose physics world comes with it (a swap): the inputs name that world's
+    /// generation, so the next step finds them unchanged and goes over no body. The settings and the counts stay.
+    pub fn go_on_from(&mut self, copy: Passes) {
+        let Passes { active: _, check: _, misses, skips: _, clean } = copy;
+        self.misses += misses;
+        self.clean = clean;
+    }
+
+    /// What was found, for whoever goes on with the physics world ([`Self::go_on_from`]). Nothing stays here.
+    pub(crate) fn hand_on(&mut self) -> Passes {
+        Passes { clean: self.clean.take(), ..Passes::default() }
+    }
 }
 
 /// Bring the hand bodies in line with the world model's hands, before a frame's step: a body for every physical

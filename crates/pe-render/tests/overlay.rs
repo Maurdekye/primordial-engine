@@ -9,15 +9,21 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use glam::DQuat;
+use pe_render::avatar::AvatarAsset;
+use pe_render::avatars::OWN_NEAR_CLIP;
 use pe_render::camera::{Camera, DepthRange, Fov};
 use pe_render::capture::Image;
+use pe_render::faces::{FaceImage, FaceItem, FaceSource};
+use pe_render::fox::{FoxDriver, FoxInput, FoxPose, FoxRig, fingers_from_grip};
 use pe_render::gpu::AdapterChoice;
+use pe_render::kept::{Kept, KeptObject};
 use pe_render::notices::{Line, Panel, PanelSettings, head_of, strip, window_overlay, window_text_px};
 use pe_render::pose::WorldPose;
 use pe_render::scene::{DEFAULT_APPEARANCE, DrawItem, RenderSettings, Renderer, Scene, StereoTarget};
+use pe_render::skin::AvatarItem;
 use pe_render::testing::TestRenderer;
 use pe_render::wgpu;
-use pe_seams::{Appearance, HostTime, ObjectId, Offset, Pos, Shape};
+use pe_seams::{Appearance, BlobRef, Face, Hash, HostTime, MemberKey, ObjectId, Offset, Pos, Shape, Shows};
 
 const SIZE: [u32; 2] = [320, 180];
 
@@ -207,6 +213,7 @@ fn several_overlays_draw_in_order() {
     // 1 m ahead: blue on the left half and the middle, green on the middle and the right half.
     let quad = |x: f64, c: [u8; 3]| Overlay {
         radius: None,
+        blur: 0.0,
         image: solid(c),
         pose: WorldPose { pos: at([x, 0.0, -1.0]), rot: DQuat::IDENTITY },
         size: [0.4, 0.3],
@@ -250,6 +257,7 @@ fn one_image_follows_the_arc_and_returns_to_flat_in_the_same_slot() {
             pose: WorldPose { pos: at([0., 0., -1.]), rot: DQuat::IDENTITY },
             size: [1.4, 0.3],
             radius,
+            blur: 0.0,
         };
         let scene = Scene { items: vec![wall()], overlays: vec![panel], ..Scene::default() };
         let img =
@@ -345,6 +353,7 @@ fn overlays_keep_their_textures_by_image_then_by_size() {
     };
     let quad = |image: &Arc<OverlayImage>, x: f64| Overlay {
         radius: None,
+        blur: 0.0,
         image: image.clone(),
         pose: WorldPose { pos: at([x, 0.0, -1.0]), rot: DQuat::IDENTITY },
         size: [0.2, 0.2],
@@ -365,4 +374,316 @@ fn overlays_keep_their_textures_by_image_then_by_size() {
     eprintln!("left {left:?}, right {right:?}");
     assert!(left[2] > 200 && left[0] < 60, "blue stays on the left: {left:?}");
     assert!(right[0] > 200 && right[1] < 60, "the written texture shows red, not the old green: {right:?}");
+}
+
+/// A page of the menu with nothing on it: only what it does to the world behind it shows.
+fn clear_page(size: [f32; 2], blur: f32) -> pe_render::scene::Overlay {
+    pe_render::scene::Overlay {
+        radius: None,
+        blur,
+        image: Arc::new(pe_render::scene::OverlayImage { width: 4, height: 4, rgba: vec![0; 64] }),
+        pose: WorldPose { pos: at([0.0, 0.0, -1.0]), rot: DQuat::IDENTITY },
+        size,
+    }
+}
+
+/// The red wall, its right half covered by a green one: a sharp upright edge at x = 0.
+fn two_walls() -> Vec<DrawItem> {
+    let half = Shape::Box { half_extents: [10.0, 20.0, 0.1] };
+    vec![wall(), item(2, at([10.0, 0.0, -4.9]), half, [0.05, 0.8, 0.05])]
+}
+
+fn desktop_camera() -> Camera {
+    Camera::placed(
+        WorldPose { pos: Pos::ORIGIN, rot: DQuat::IDENTITY },
+        Fov::symmetric(1.0, 16.0 / 9.0),
+        DepthRange::DESKTOP,
+    )
+}
+
+fn shot(r: &mut TestRenderer, s: &Scene) -> Image {
+    r.capture(s, desktop_camera(), SIZE).expect("capture").wait(&r.context().device, Duration::from_secs(60)).unwrap()
+}
+
+/// How many pixels of `row`, pixels from left to right, lie between red and green (the front wall's shadow on the other is
+/// fainter than what counts).
+fn between(row: &[[u8; 4]]) -> usize {
+    let (first, last) = (row[0][1] as i32, row[row.len() - 1][1] as i32);
+    let mixed = |p: &&[u8; 4]| (p[1] as i32 - first).abs() > 20 && (p[1] as i32 - last).abs() > 20;
+    row.iter().filter(mixed).count()
+}
+
+/// The user, 2026-12-22: a blur behind the menu. The world's sharp edge is soft behind the page and stays where it was,
+/// nothing outside the page changes, and the patch has no edge of its own.
+#[test]
+fn a_page_blurs_the_world_behind_it_and_nothing_else() {
+    let Some(mut r) = renderer(RenderSettings::default()) else { return };
+    let scene = |blur| Scene { items: two_walls(), overlays: vec![clear_page([0.9, 0.5], blur)], ..Scene::default() };
+    let (sharp, soft) = (shot(&mut r, &scene(0.0)), shot(&mut r, &scene(1.0)));
+    let row = |img: &Image, y| -> Vec<[u8; 4]> { (110..210).map(|x| px(img, x, y)).collect() };
+    let (a, b) = (row(&sharp, 90), row(&soft, 90));
+    eprintln!("mixed pixels across the edge: {} sharp, {} blurred", between(&a), between(&b));
+    assert!(between(&a) <= 2, "{a:?}");
+    assert!(between(&b) >= 20, "{b:?}");
+    // The edge doesn't move: as far to its left as to its right, half of the way.
+    let green = |x: u32| px(&soft, x, 90)[1] as f32;
+    let linear = |v: f32| (v / 255.0).powf(2.2);
+    let half = (linear(green(115)) + linear(green(205))) / 2.0;
+    let crossing = (115..205).find(|&x| linear(green(x)) >= half).unwrap();
+    assert!((158..=162).contains(&crossing), "the blurred edge is at {crossing}, not 160");
+    // The page is 0.9 m by 0.5 m at 1 m: 148 pixels wide and 82 high, so x 86 to 234 and y 49 to 131.
+    let mut changed = 0;
+    for y in 0..SIZE[1] {
+        for x in 0..SIZE[0] {
+            let (p, q) = (px(&sharp, x, y), px(&soft, x, y));
+            let most = (0..3).map(|k| p[k].abs_diff(q[k])).max().unwrap();
+            if !(85..236).contains(&x) || !(48..133).contains(&y) {
+                assert_eq!(p, q, "outside the page at {x}, {y}");
+            }
+            // The walls are plain but for the light on them, so where the blur can't reach their edge (it reads 56 pixels
+            // far) a patch shows only if it is wrong.
+            if !(100..220).contains(&x) {
+                assert!(most <= 3, "the patch shows at {x}, {y}: {p:?} to {q:?}");
+            }
+            changed += (most > 8) as u32;
+        }
+    }
+    assert!(changed > 1000, "{changed}");
+    // Along the world's edge the blur comes in softly at the page's top: no row jumps from sharp to blurred.
+    let depth = |y| px(&soft, 156, y)[1] as i32 - px(&sharp, 156, y)[1] as i32;
+    let steps: Vec<i32> = (44..90).map(depth).collect();
+    let jump = steps.windows(2).map(|w| (w[1] - w[0]).abs()).max().unwrap();
+    assert!(steps[45] > 40 && jump < steps[45] / 3, "{steps:?}");
+}
+
+/// What the graphics card keeps is behind the page too: blurred, it looks as the same things drawn anew.
+#[test]
+fn what_is_kept_is_blurred_as_well() {
+    let Some(mut r) = renderer(RenderSettings::default()) else { return };
+    let page = || vec![clear_page([0.9, 0.5], 1.0)];
+    let listed = shot(&mut r, &Scene { items: two_walls(), overlays: page(), ..Scene::default() });
+    let kept = two_walls()
+        .into_iter()
+        .map(|it| (it.id, Kept::from(KeptObject { item: Some(it), ..Default::default() })))
+        .collect();
+    let kept = shot(&mut r, &Scene { kept, overlays: page(), ..Scene::default() });
+    let row: Vec<[u8; 4]> = (110..210).map(|x| px(&kept, x, 90)).collect();
+    assert!(between(&row) >= 20, "{row:?}");
+    let most = listed.rgba.iter().zip(&kept.rgba).map(|(a, b)| a.abs_diff(*b)).max();
+    assert!(most <= Some(3), "a pixel is {most:?} levels off");
+}
+
+/// A fox with its feet at `feet`, its hands at these places from there.
+fn fox(feet: [f64; 3], hands: [[f32; 3]; 2], near_clip: f32) -> AvatarItem {
+    const ID: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
+    let asset = AvatarAsset::fox();
+    let open = Some(fingers_from_grip(0.0));
+    let input = FoxInput {
+        time: 1.0,
+        feet: [0.0; 3],
+        moved: [0.0; 3],
+        velocity: [0.0; 3],
+        head: Some(([0.0, 1.6, 0.0], ID)),
+        hands: hands.map(|h| Some((h, ID))),
+        hide_head: near_clip > 0.0,
+        fingers: [open, open],
+        palms: [None, None],
+        eyes_shut: 0.0,
+    };
+    let mut pose = FoxPose::default();
+    FoxDriver::default().pose(asset, &FoxRig::of(asset).expect("the rig"), &input, &mut pose);
+    AvatarItem { origin: at(feet), pose, palette: 0, near_clip }
+}
+
+/// The own hand in front of a page is as sharp as without the blur, edges and all, and nothing of it smears the world
+/// behind. Another player's fox in the same place belongs to that world.
+#[test]
+fn the_own_hands_stay_sharp_in_front_of_a_page() {
+    let Some(mut r) = renderer(RenderSettings::default()) else { return };
+    let mut differ = |near_clip, blur| {
+        let mut s = Scene { overlays: vec![clear_page([0.9, 0.5], blur)], ..Scene::default() };
+        s.environment.ambient = [0.5; 3];
+        let bare = shot(&mut r, &s);
+        // The eyes at the height of the hands, 45 cm behind them.
+        s.avatars = vec![fox([0.0, -1.35, 0.0], [[-0.12, 1.35, -0.45], [0.12, 1.35, -0.45]], near_clip)];
+        let with = shot(&mut r, &s);
+        s.overlays[0].blur = 0.0;
+        let sharp = shot(&mut r, &s);
+        let count = |a: &Image, b: &Image| {
+            let far = |(p, q): &(&[u8], &[u8])| p.iter().zip(*q).any(|(x, y)| x.abs_diff(*y) > 3);
+            a.rgba.chunks(4).zip(b.rgba.chunks(4)).filter(far).count()
+        };
+        (count(&with, &bare), count(&with, &sharp))
+    };
+    let (covers, blurred) = differ(OWN_NEAR_CLIP, 1.0);
+    assert!(covers > 1000 && blurred == 0, "the own hands: {covers} pixels, {blurred} of them blurred");
+    let (covers, blurred) = differ(0.0, 1.0);
+    assert!(covers > 1000 && blurred > 500, "another's: {covers} pixels, {blurred} of them blurred");
+}
+
+/// A white image on every face.
+struct White;
+
+impl FaceSource for White {
+    fn face(&self, _: &Face) -> Option<Arc<FaceImage>> {
+        FaceImage::new(8, 8, [255; 256].to_vec(), 8).map(Arc::new)
+    }
+}
+
+/// Everything of the world is behind a page, blurred: another player, a picture on an object, a held thing's ghost, and
+/// what is so far away that one model stands in for all of it. What is kept has its own test above.
+#[test]
+fn everything_of_the_world_is_blurred_behind_a_page() {
+    let Some(mut r) = renderer(RenderSettings::default()) else { return };
+    r.set_face_source(Arc::new(White));
+    let ball = |x| item(1, at([x, 0.0, -3.0]), Shape::Sphere { radius: 0.3 }, [0.7, 0.1, 0.1]);
+    let ghost = DrawItem { ghost: Some((ball(0.5).pose, 0.9)), ..ball(-0.5) };
+    let shows = Shows::Picture { file: BlobRef(Hash([1; 32])), both_sides: false };
+    let picture = FaceItem {
+        face: Arc::new(Face { shows, size: [1.0; 2], lift: 0.0, take: None, by: MemberKey([0; 32]) }),
+        pose: WorldPose { pos: at([0.0, 0.0, -3.0]), rot: DQuat::IDENTITY },
+        size: [1.0; 2],
+        front: false,
+    };
+    // 36 boxes in one cell of 16 m, 40 m away.
+    let tower = (0..36u32).map(|k| {
+        let p = at([f64::from(k % 6) * 1.2 + 1.0, f64::from(k / 6) * 1.2 + 1.0, -40.0]);
+        let it = item(10 + u128::from(k), p, Shape::Box { half_extents: [0.55; 3] }, [0.1, 0.1, 0.6]);
+        (it.id, Kept::from(KeptObject { item: Some(it), ..Default::default() }))
+    });
+    let empty = Scene::default;
+    let things = [
+        (
+            "a fox",
+            empty(),
+            Scene { avatars: vec![fox([0.0, -1.0, -3.0], [[-0.3, 1.0, 0.0], [0.3, 1.0, 0.0]], 0.0)], ..empty() },
+        ),
+        ("a ghost", Scene { items: vec![ball(-0.5)], ..empty() }, Scene { items: vec![ghost], ..empty() }),
+        ("a picture", empty(), Scene { faces: vec![picture], ..empty() }),
+        ("a far tower", empty(), Scene { kept: tower.collect(), ..empty() }),
+    ];
+    // The largest difference between two pixels side by side, well inside the page.
+    let step = |img: &Image| {
+        let pairs = (58..122).flat_map(|y| (95..225).map(move |x| (x, y)));
+        pairs
+            .map(|(x, y)| (0..3).map(|k| px(img, x, y)[k].abs_diff(px(img, x + 1, y)[k])).max().unwrap())
+            .max()
+            .unwrap()
+    };
+    for (what, without, with) in things {
+        let mut draw = |mut s: Scene, blur| {
+            s.environment.ambient = [0.5; 3];
+            s.overlays = vec![clear_page([0.9, 0.5], blur)];
+            let until = std::time::Instant::now() + Duration::from_secs(60);
+            loop {
+                let ready = r.at_rest();
+                let img = shot(&mut r, &s);
+                if ready && r.at_rest() {
+                    return img;
+                }
+                assert!(std::time::Instant::now() < until, "{what}: its simpler model is never made");
+            }
+        };
+        let (sharp, soft) = (draw(with.clone(), 0.0), draw(with, 1.0));
+        let bare = draw(without, 1.0);
+        let there = soft.rgba.iter().zip(&bare.rgba).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+        let (hard, soft) = (step(&sharp), step(&soft));
+        eprintln!("{what}: steps of {hard} sharp and {soft} blurred, {there} from without it");
+        assert!(there >= 12, "{what} isn't behind the page: {there}");
+        assert!(hard >= 40 && soft <= hard / 4, "{what} is sharp behind the page: {soft} of {hard}");
+    }
+}
+
+/// What belongs to the menu stays sharp, whichever is drawn first, and so does what is in the player's hand.
+#[test]
+fn the_blur_lies_under_every_overlay_and_the_front_items() {
+    let Some(mut r) = renderer(RenderSettings::default()) else { return };
+    let ray = pe_render::scene::Overlay {
+        image: Arc::new(pe_render::scene::OverlayImage { width: 4, height: 4, rgba: [0, 0, 255, 255].repeat(16) }),
+        size: [0.02, 0.4],
+        pose: WorldPose { pos: at([-0.15, 0.0, -1.0]), rot: DQuat::IDENTITY },
+        ..clear_page([0.0; 2], 0.0)
+    };
+    let page = clear_page([0.9, 0.5], 1.0);
+    let mut s = Scene { items: two_walls(), overlays: vec![ray.clone(), page.clone()], ..Scene::default() };
+    s.front.push(item(3, at([0.1, 0.0, -0.5]), Shape::Sphere { radius: 0.02 }, [0.1, 0.1, 0.9]));
+    let first = shot(&mut r, &s);
+    s.overlays = vec![page, ray];
+    assert_eq!(first, shot(&mut r, &s), "a ray drawn before the page is as sharp as one drawn after it");
+    let (on_ray, on_ball) = (px(&first, 135, 90), px(&first, 193, 90));
+    assert!(on_ray[2] > 240 && on_ray[0] < 10, "{on_ray:?}");
+    assert!(on_ball[2] > 200 && on_ball[1] < 120, "{on_ball:?}");
+}
+
+/// Without MSAA the world's picture can't be read back: the page still draws, with the world sharp behind it.
+#[test]
+fn without_msaa_a_page_draws_and_blurs_nothing() {
+    let Some(mut r) = renderer(RenderSettings { msaa: 1, ..Default::default() }) else { return };
+    let scene = |blur| Scene { items: two_walls(), overlays: vec![clear_page([0.9, 0.5], blur)], ..Scene::default() };
+    assert_eq!(shot(&mut r, &scene(0.0)), shot(&mut r, &scene(1.0)));
+}
+
+/// Each eye blurs its own picture, in one pass for both where the device can (the real card with
+/// PE_RENDER_TEST_HARDWARE=1, as stereo.rs) or in one each. Only a part of the target is drawn, as the render scale
+/// does, and nothing from the rest of it reaches a page at the picture's edge.
+#[test]
+fn both_eyes_blur_their_own_picture_up_to_the_drawn_edge() {
+    let hardware = std::env::var_os("PE_RENDER_TEST_HARDWARE").is_some_and(|v| v == "1");
+    let choice = if hardware { AdapterChoice::Any } else { AdapterChoice::SoftwareOnly };
+    let Some(mut r) = TestRenderer::new(choice, RenderSettings::default()) else { return };
+    println!("one pass for both eyes: {}", r.multiview_available(r.settings().msaa));
+    let fov = Fov { left: -0.8, right: 0.8, up: 0.8, down: -0.8 };
+    // Far apart, so that the wall's edge is at another place in each eye.
+    let eye = |x: f64| Camera::placed(WorldPose { pos: at([x, 0.0, 0.0]), rot: DQuat::IDENTITY }, fov, DepthRange::VR);
+    let eyes = [eye(-0.5), eye(0.5)];
+    let (size, extent) = ([260u32, 250], [200u32, 197]);
+    let color = r.context().device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("eyes"),
+        size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 2 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let mut draw = |blur: f32| -> [Vec<u8>; 2] {
+        // Wider and higher than the view: the patch reaches every edge of the picture.
+        let s = Scene { items: two_walls(), overlays: vec![clear_page([8.0, 8.0], blur)], ..Scene::default() };
+        r.render_stereo(&s, eyes, &StereoTarget { color: &color, depth: None, extent });
+        [0, 1].map(|layer| read_layer(&r, &color, layer, size))
+    };
+    let (sharp, soft) = (draw(0.0), draw(1.0));
+    let mut edges = Vec::new();
+    for e in 0..2 {
+        let at = |img: &[u8], x: u32, y: u32| -> [u8; 4] {
+            let i = ((y * size[0] + x) * 4) as usize;
+            img[i..i + 4].try_into().unwrap()
+        };
+        let row = |img: &[u8]| -> Vec<[u8; 4]> { (0..extent[0]).map(|x| at(img, x, 98)).collect() };
+        let (a, b) = (row(&sharp[e]), row(&soft[e]));
+        assert!(between(&a) <= 2 && between(&b) >= 20, "eye {e}: {} and {}", between(&a), between(&b));
+        let edge = |row: &[[u8; 4]]| row.iter().position(|p| p[1] > p[0]).unwrap() as u32;
+        edges.push(edge(&a));
+        assert!(edge(&a).abs_diff(edge(&b)) <= 6, "eye {e}: the edge at {}, blurred at {}", edge(&a), edge(&b));
+        // Up to the picture's last pixel, a blurred one lies within the range of the sharp ones it is made from, all of
+        // the drawn part and at most 56 pixels away.
+        for y in [0, 98, extent[1] - 1] {
+            for x in (0..extent[0]).step_by(3).chain([extent[0] - 1]) {
+                let (mut low, mut high) = ([255; 3], [0; 3]);
+                for v in y.saturating_sub(60)..(y + 61).min(extent[1]) {
+                    for u in x.saturating_sub(60)..(x + 61).min(extent[0]) {
+                        let p = at(&sharp[e], u, v);
+                        for k in 0..3 {
+                            (low[k], high[k]) = (p[k].min(low[k]), p[k].max(high[k]));
+                        }
+                    }
+                }
+                let q = at(&soft[e], x, y);
+                let within = (0..3).all(|k| q[k] >= low[k].saturating_sub(2) && q[k] <= high[k].saturating_add(2));
+                assert!(within, "eye {e} at {x}, {y}: {q:?}, not {low:?} to {high:?}");
+            }
+        }
+    }
+    assert!(edges[0].abs_diff(edges[1]) > 15, "each eye's own picture: {edges:?}");
 }

@@ -192,6 +192,8 @@ pub struct World {
     /// state: no root, save or import takes it, and a fresh or imported world has none. A clone carries it, so a
     /// save restored later diffs against its own history's last cut.
     pub(crate) cut_base: Option<Arc<crate::tree::CutBase>>,
+    /// The last tree built of this world or a clone of it, on any thread. Not state: it only saves work.
+    pub(crate) last_tree: crate::tree::LastTree,
     /// The per-player tables (logic.md 7.4): field modes and the feed of published values.
     pub(crate) per_player: Arc<crate::per_player::Tables>,
     /// The pinned cycle breaks (logic.md 3.5): where a cycle of script reads is cut.
@@ -264,6 +266,7 @@ impl World {
             script_ids: Arc::new(BTreeMap::new()),
             stage_start: None,
             cut_base: None,
+            last_tree: Default::default(),
             per_player: Arc::default(),
             cycle_pins: Arc::default(),
             caps: crate::apply::Caps::Judge,

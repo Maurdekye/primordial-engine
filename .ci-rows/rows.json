@@ -1,0 +1,22 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "ee35c6c053c833ba2c980b07f73ef707e42f5827",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-world",
+    "--lib",
+    "the_kept_tables_are_the_ones_made_anew"
+   ],
+   "fails": [
+    "tree::table_row_tests::the_kept_tables_are_the_ones_made_anew"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}

@@ -97,6 +97,25 @@ fn every_node_checks_against_its_parent_from_the_root() {
     assert!(missing.into_iter().any(|p| t.node(&TreePath::Objects { domain: D, prefix: p }) == Some(Node::Empty)));
 }
 
+/// The tree a served state keeps (`World::into_tree`), shared, answers as the one built from the state each time.
+#[test]
+fn a_tree_that_owns_its_state_answers_as_the_state_s_own() {
+    let set = ids(300, 5);
+    let w = world_with(&set);
+    let own: std::sync::Arc<dyn Tree + Send + Sync> = std::sync::Arc::new(w.clone().into_tree(D));
+    let t = w.tree(D);
+    assert_eq!((own.root(), own.frame()), (t.root(), t.frame()));
+    let Some(Node::Domain { objects, .. }) = own.node(&TreePath::Domain(D)) else { panic!("a domain") };
+    let mut leaves = Vec::new();
+    walk(&own, Nibbles::new(Vec::new()).unwrap(), objects, &mut leaves);
+    assert_eq!(leaves.len(), set.len());
+    let keys: Vec<LeafKey> = set.iter().map(|&id| LeafKey::Object(id)).chain([LeafKey::Config]).collect();
+    assert_eq!(own.export(&keys), t.export(&keys));
+    assert_eq!(own.export_blobs(&keys), t.export_blobs(&keys));
+    assert_eq!(own.object_hashes(&set), t.object_hashes(&set));
+    assert!(own.verify().is_ok());
+}
+
 #[test]
 fn an_empty_world_has_the_empty_trie() {
     let w = World::new(1, BlobStore::default());
@@ -132,7 +151,7 @@ fn an_exported_record_proves_itself_against_the_root() {
     let r = &recs[1];
     let Node::Tables(hashes) = &r.proof[1] else { panic!() };
     assert_eq!(hashes.len(), table::COUNT);
-    assert_eq!(hashes[table::REGISTRY as usize], table_hash(table::REGISTRY, &r.bytes));
+    assert_eq!(Some(hashes[table::REGISTRY as usize]), table_hash(table::REGISTRY, &r.bytes));
     // An absent object gives no record.
     assert!(t.export(&[LeafKey::Object(ObjectId::from_u128(99))]).is_empty());
 }
@@ -217,8 +236,9 @@ fn the_tree_is_deterministic_for_the_ball_pit() {
 /// row became reach, joinable, browsable and private (Q6; the user's 12-16 rulings), which moves the pit's and the
 /// plane's (five kinds has no `Access` row), and when the config gained item 9, the player kind (6.6), which
 /// moves every root, and when the plane began to build meshes and hulls (item 8), which moves the plane's, and when the
-/// registry gained `File`, `Playback`, `Picture` and `Playlist` (3.2), which moves every root; the root, and the root with
-/// nothing given (no leaves, no rows), are still the same bytes.
+/// registry gained `File`, `Playback`, `Picture` and `Playlist` (3.2), which moves every root, and when the
+/// deleted objects, field modes and published values got a leaf for each object (6.2), which moves every root; the root,
+/// and the root with nothing given (no leaves, no rows), are still the same bytes.
 #[test]
 fn fixture_roots_are_pinned_and_the_root_with_nothing_given_is_the_root() {
     let mut pit = ball_pit(9, BlobStore::default(), Pos::ORIGIN);
@@ -231,9 +251,9 @@ fn fixture_roots_are_pinned_and_the_root_with_nothing_given_is_the_root() {
     // All of them at once, so a change that moves them shows every new value.
     let mut moved = Vec::new();
     for (name, w, pinned) in [
-        ("ball pit", &pit, "503f83b9517070d1d509a521d2971144de231b95745369d088c119f2cb7b9a69"),
-        ("five kinds", &five, "e021e8ffdca701eb3aa2527f4c6e2d943729fb03a07b1e5f487217c39152d483"),
-        ("plane", &plane, "0c9077d773aa75fbd2c862d9ffe3f5042e237334522e9cc86152e9f278a85970"),
+        ("ball pit", &pit, "599b92f5cce2c98a3b2d05f9550aa7558ababe198cdeb4d4fe624a4588cdf4ce"),
+        ("five kinds", &five, "dcd45281b7cf07d485cef32bc639256dee9f5751bc4016f7976262e271e56025"),
+        ("plane", &plane, "03b438f3089943cd13622287805e59e460f4a3e62f59732df7e5d0244ed78485"),
     ] {
         let root = w.root_hash(D).to_string();
         if root != pinned {

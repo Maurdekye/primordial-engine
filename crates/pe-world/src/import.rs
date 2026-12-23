@@ -258,7 +258,7 @@ fn check_table(target: Hash, index: u8, bytes: &[u8], proof: &[Node]) -> Option<
         return None;
     }
     let Node::Tables(hashes) = tables else { return None };
-    (*hashes.get(index as usize)? == table_hash(index, bytes)).then_some(())
+    (*hashes.get(index as usize)? == table_hash(index, bytes)?).then_some(())
 }
 
 /// A table record's entries: `count u64 ‖ lp(key) ‖ lp(value) …`.
@@ -312,7 +312,7 @@ fn decode_registry(bytes: &[u8]) -> Option<Vec<(AssetId, pe_sim::ComponentDesc)>
     Some(out)
 }
 
-fn table_entries(bytes: &[u8]) -> Option<Vec<(&[u8], &[u8])>> {
+pub(crate) fn table_entries(bytes: &[u8]) -> Option<Vec<(&[u8], &[u8])>> {
     let mut r = Rd(bytes);
     let n = r.u64()?;
     let mut out = Vec::new();

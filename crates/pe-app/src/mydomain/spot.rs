@@ -17,6 +17,7 @@
 //!   rings, and then the object is put on top of whatever stands at the centre, or on the floor if that is past
 //!   [`HIGHEST`].
 
+use std::rc::Rc;
 use std::sync::Arc;
 
 use glam::{DVec2, DVec3};
@@ -65,7 +66,7 @@ struct Tri {
 }
 
 /// The home as the search sees it.
-struct Scene {
+pub(crate) struct Scene {
     tris: Vec<Tri>,
     /// Each object's run of `tris` with its bounds, so a place reads only the objects near it.
     runs: Vec<(DVec3, DVec3, std::ops::Range<usize>)>,
@@ -73,6 +74,8 @@ struct Scene {
     others: Vec<(DVec3, DVec3)>,
     /// Where players arrive.
     arrival: DVec2,
+    /// The bounds of what each item of the content added, if anything.
+    bounds: Vec<Option<(DVec3, DVec3)>>,
 }
 
 /// The piece's bounds with its root at the origin, at least [`LEAST`] in size.
@@ -84,21 +87,70 @@ struct Piece {
 /// Where `piece`'s top object goes in the home `content`: near `wanted` (x and z) when asked for, else anywhere that
 /// fits (module doc). In metres from the home's origin; the height is its own rest height there.
 pub fn find(content: &Content, piece: &Content, wanted: Option<[f64; 2]>) -> [f64; 3] {
-    let scene = Scene::of(content);
+    let whole = Whole { scene: Rc::new(Scene::of(content)), floor: floor_top(content), objects: content.items.len() };
+    find_in(&whole, piece, wanted)
+}
+
+/// A home as the search asks for it.
+pub(crate) trait Home {
+    /// Where players arrive.
+    fn arrival(&self) -> DVec2;
+    /// The plain floor's top ([`floor_top`]).
+    fn floor(&self) -> f64;
+    /// How many objects it holds.
+    fn objects(&self) -> usize;
+    /// At least everything that reaches over the box from `lo` to `hi`, seen from above.
+    fn around(&self, lo: DVec2, hi: DVec2) -> Rc<Scene>;
+}
+
+/// A home read whole.
+struct Whole {
+    scene: Rc<Scene>,
+    floor: f64,
+    objects: usize,
+}
+
+impl Home for Whole {
+    fn arrival(&self) -> DVec2 {
+        self.scene.arrival
+    }
+
+    fn floor(&self) -> f64 {
+        self.floor
+    }
+
+    fn objects(&self) -> usize {
+        self.objects
+    }
+
+    fn around(&self, _: DVec2, _: DVec2) -> Rc<Scene> {
+        self.scene.clone()
+    }
+}
+
+/// [`find`] in any [`Home`].
+pub(crate) fn find_in(home: &impl Home, piece: &Content, wanted: Option<[f64; 2]>) -> [f64; 3] {
     let (min, max) = shape_bounds(piece).unwrap_or((DVec3::ZERO, DVec3::ZERO));
     let mid = (min + max) / 2.0;
     let half = ((max - min) / 2.0).max(DVec3::splat(LEAST / 2.0));
     let piece_box = Piece { min: mid - half, max: mid + half };
-    let mut draw = Draw::new(content, piece);
+    let mut draw = Draw::new(home.objects(), piece);
+    // What is near the footprint at `at`, the room it needs included.
+    let around = |at: DVec2| {
+        let room = DVec2::splat(GAP.max(WALL_GAP));
+        let (lo, hi) = (piece_box.min, piece_box.max);
+        home.around(at + DVec2::new(lo.x, lo.z) - room, at + DVec2::new(hi.x, hi.z) + room)
+    };
+    let fits = |at: DVec2| if clear(&piece_box, at, home.arrival()) { around(at).fits(&piece_box, at) } else { None };
     let place = |at: DVec2, y: f64| [at.x, y - min.y, at.y];
     if let Some(w) = wanted {
         let w = DVec2::from_array(w);
         // A sunflower spiral, its nearest point first: the closest place that fits, to about a third of a metre.
-        let mut around = (0..ASKED_TRIES).map(|k| {
+        let mut spiral = (0..ASKED_TRIES).map(|k| {
             let r = ASKED_REACH * (k as f64 / ASKED_TRIES as f64).sqrt();
             w + DVec2::from_angle(k as f64 * 2.399_963_229_728_653) * r
         });
-        if let Some((at, y)) = around.find_map(|at| Some((at, scene.fits(&piece_box, at)?))) {
+        if let Some((at, y)) = spiral.find_map(|at| Some((at, fits(at)?))) {
             return place(at, y);
         }
     }
@@ -108,23 +160,34 @@ pub fn find(content: &Content, piece: &Content, wanted: Option<[f64; 2]>) -> [f6
             k => (NEAR * k as f64, NEAR * (k + 1) as f64, RING_TRIES),
         };
         for _ in 0..tries {
-            let at = scene.arrival + draw.in_ring(from, to);
-            if let Some(y) = scene.fits(&piece_box, at) {
+            let at = home.arrival() + draw.in_ring(from, to);
+            if let Some(y) = fits(at) {
                 return place(at, y);
             }
         }
     }
-    let at = wanted.map_or(scene.arrival + DVec2::new(0.0, -2.0 * ARRIVAL_CLEAR), DVec2::from_array);
-    place(at, scene.top_at(&piece_box, at).filter(|y| y.abs() < HIGHEST).unwrap_or(floor_top(content)))
+    let at = wanted.map_or(home.arrival() + DVec2::new(0.0, -2.0 * ARRIVAL_CLEAR), DVec2::from_array);
+    place(at, around(at).top_at(&piece_box, at).filter(|y| y.abs() < HIGHEST).unwrap_or(home.floor()))
+}
+
+/// Whether the piece at `at` leaves players room to arrive.
+fn clear(piece: &Piece, at: DVec2, arrival: DVec2) -> bool {
+    let (lo, hi) = (at + DVec2::new(piece.min.x, piece.min.z), at + DVec2::new(piece.max.x, piece.max.z));
+    arrival.clamp(lo, hi).distance(arrival) >= ARRIVAL_CLEAR
+}
+
+/// What each item of `content` takes up in the search, if anything.
+pub(crate) fn bounds(content: &Content) -> Vec<Option<(DVec3, DVec3)>> {
+    Scene::with(content, 0.0, DVec2::ZERO).bounds
 }
 
 /// The seeded draw (splitmix64).
 struct Draw(u64);
 
 impl Draw {
-    fn new(content: &Content, piece: &Content) -> Draw {
+    fn new(objects: usize, piece: &Content) -> Draw {
         let h = BlobRef::of(&piece.encode()).hash;
-        Draw(u64::from_le_bytes(h[..8].try_into().expect("eight bytes")) ^ content.items.len() as u64)
+        Draw(u64::from_le_bytes(h[..8].try_into().expect("eight bytes")) ^ objects as u64)
     }
 
     /// In [0, 1).
@@ -145,11 +208,18 @@ impl Draw {
 
 impl Scene {
     fn of(content: &Content) -> Scene {
-        let mut s = Scene { tris: Vec::new(), runs: Vec::new(), others: Vec::new(), arrival: DVec2::ZERO };
+        let mut views = content.tops().filter_map(|t| content.top_view(t));
+        let arrival = views.find(|v| v.name == pe_world::preset::ARRIVAL);
+        let arrival = arrival.map_or(DVec2::ZERO, |v| DVec2::new(v.pos[0], v.pos[2]));
+        Scene::with(content, floor_top(content), arrival)
+    }
+
+    /// The shapes of `content` over the plain floor, whose top is at `floor`.
+    pub(crate) fn with(content: &Content, floor: f64, arrival: DVec2) -> Scene {
+        let mut s = Scene { tris: Vec::new(), runs: Vec::new(), others: Vec::new(), arrival, bounds: Vec::new() };
         // The plain floor every home has, which isn't in its content.
         let side = HOME_SIDE / 2.0;
-        let top = floor_top(content);
-        push_box(&mut s.tris, |p| DVec3::new(p.x * side, top - 0.5 + p.y * 0.5, p.z * side));
+        push_box(&mut s.tris, |p| DVec3::new(p.x * side, floor - 0.5 + p.y * 0.5, p.z * side));
         s.end_run(0);
         let mut store = SimStore::new(Arc::new(engine_registry()), 0);
         let id = |i: usize| ObjectId::from_u128(i as u128 + 1);
@@ -169,21 +239,17 @@ impl Scene {
             let body = store.get::<Body>(id(i)).map(|b| b.kind == body_kind::STATIC);
             fixed.push(body.or_else(|| it.parent.and_then(|p| fixed.get(p as usize).copied().flatten())));
         }
-        for t in content.tops() {
-            if let Some(v) = content.top_view(t)
-                && v.name == pe_world::preset::ARRIVAL
-            {
-                s.arrival = DVec2::new(v.pos[0], v.pos[2]);
-                break;
-            }
-        }
         for (i, fixed) in fixed.iter().enumerate() {
             let (Some(shape), Some(t)) = (store.get::<Shape>(id(i)).copied(), store.world_transform(id(i))) else {
+                s.bounds.push(None);
                 continue;
             };
-            let from = s.tris.len();
+            let (from, runs, others) = (s.tris.len(), s.runs.len(), s.others.len());
             s.add(content, &shape, &t, *fixed);
             s.end_run(from);
+            let run = s.runs.get(runs).map(|r| (r.0, r.1));
+            let bounds = run.or_else(|| s.others.get(others).copied());
+            s.bounds.push(bounds);
         }
         s
     }
@@ -242,13 +308,6 @@ impl Scene {
     /// The ground's height when the piece fits with its root at `at` (module doc).
     fn fits(&self, piece: &Piece, at: DVec2) -> Option<f64> {
         let (lo, hi) = (piece.min + DVec3::new(at.x, 0.0, at.y), piece.max + DVec3::new(at.x, 0.0, at.y));
-        let clear = |p: DVec2| {
-            let near = p.clamp(DVec2::new(lo.x, lo.z), DVec2::new(hi.x, hi.z));
-            near.distance(p) >= ARRIVAL_CLEAR
-        };
-        if !clear(self.arrival) {
-            return None;
-        }
         // Only what is over or beside the footprint matters from here on.
         let room = DVec3::new(WALL_GAP, 0.0, WALL_GAP);
         let (rlo, rhi) = (lo - room, hi + room);
@@ -296,7 +355,8 @@ impl Scene {
 /// The lowest height at (`x`, `z`) with `room` over it that an object can stand at, among `tris` (module doc).
 fn standable(tris: &[&Tri], x: f64, z: f64, room: f64) -> Option<f64> {
     let mut hits: Vec<(f64, bool, bool)> = tris.iter().filter_map(|t| cross(t, x, z)).collect();
-    hits.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // The same whatever order the objects come in.
+    hits.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
     // A point on an edge two triangles share is crossed twice.
     hits.dedup_by(|b, a| {
         let same = b.0 - a.0 < SAME && b.1 == a.1;

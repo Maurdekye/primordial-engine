@@ -1442,8 +1442,8 @@ the user's rulings, 11-27; @coordinator-opus).
   disables this return and says Safe mode. A home that failed to open can still be tried again.
   While playing a locally opened course or tower, the current row replaces its starter and offers Start over
   with the same confirmation. A visited domain with the same name is a separate place.
-- **Its files** (crate::home): `domains/home/` beside the identity file. `home.bin` is pe-world's encoded content
-  (world-model.md 2.5), `domain.toml` its label ("My Domain") and settings (`browsable`, off by default, C10; other
+- **Its files** (crate::home): `domains/home/` beside the identity file. `home.bin` holds the player's objects
+  (below), `domain.toml` its label ("My Domain") and settings (`browsable`, off by default, C10; other
   modules' keys, such as the visibility, are kept as written). The first run writes an empty home: the player
   chooses what goes in it (the user's rulings, 11-28). A home with no save that decodes starts over
   empty.
@@ -1451,11 +1451,39 @@ the user's rulings, 11-27; @coordinator-opus).
   session's line, so a joiner imports it at a cut like any world. The genesis record names preset `home` v1; the
   content isn't in the record's bytes, the frame-0 root covers it.
 - **Saving** (C3): only this machine saves its home, and only while it is in it. A thread (`pe-home-save`) saves the
-  newest published snapshot every 30 s when its content changed, and the session's stop saves its last state. A
-  save is atomic (a temporary file renamed over `home.bin`) and keeps the 5 saves before it. The save the session
-  opened from is also written once, as `home.bin.opened`, and never rotated, since 5 changed saves are only
-  minutes of play: at worst a session's changes are lost, never the home (@shader-reviewer). A file that doesn't
-  decode opens the newest older save that does (`.1` to `.5`, then `.opened`), and is kept beside it as
+  newest published snapshot every 30 s when its content changed, and the session's stop saves its last state.
+  - **A save costs what changed, not what the home holds** (Isolation Invariance; pe-world's `savelog`). `home.bin` only
+    grows: it starts with a **base**, the whole home, and each save adds a piece with the objects that changed or went
+    and the bytes of blobs it doesn't have yet. If nothing changed, nothing is written. Each object has a number in the
+    file, since ids are new at every opening. What changed is found by comparing the snapshot with the one last saved;
+    each save also reads 100 other objects again, in turn, and logs and saves one that had changed unnoticed.
+  - **What is in the file is never written again.** Each piece carries its own hash and place. A save that was cut off
+    is left out at the next opening, and cut off, flushed, before the next one is added. A save that failed is written
+    again whole.
+  - **A damaged spot costs what was written there.** The pieces behind it are found again and read, objects it held come
+    back from the file before it if that has them, the page says that something may be missing or older, and the damaged
+    file is kept. So a base is made of pieces of 256 KiB.
+  - **A new base** is written to a file of its own, flushed, read back, and then takes the name: at an opening, if
+    something was saved since the last one and that is over a day old or there is no older file yet; and while running,
+    once the file holds more that is out of date than the home is large, and at least 64 MiB of it. Only this goes over
+    the whole home, and only after an opening, which does so too, or after changes have written as much.
+  - **A save counts whole or not at all.** Its first and its last piece are marked. A save cut off at its end is left out
+    without a word; one with a hole (a power cut can keep later pieces and lose earlier ones) is left out too, and the
+    page says that part of the file was damaged. Each save is read back before it is written, so one this version
+    couldn't open fails while the home is still in memory.
+  - **A file put in `home.bin`'s place while the home runs** (an older copy, say) is kept as `home.bin.found-<unix
+    seconds>`, and the running home is written anew. The game knows its own file by the last piece it wrote.
+  - **Two older files stay**, `home.bin.1` and `.2`, one of them at least a day old once there is one. **What a player
+    deletes, a picture too, stays in the file until the next base and in the older files after that.** Every save since a
+    file's base can still be read from it, though nothing offers that yet.
+  - **Keeping or moving an object from another domain** writes only that object. The whole home is read once per visit, on
+    a thread of its own, by whichever comes first: My Domain's page or the first keep. After that, each read takes in only
+    what was added to the file, by another instance too; a file that was replaced is read whole again.
+  - **Homes in one piece** (content format 2, as test builds before v0.3.0 wrote them, with older saves up to `.5` and
+    `.opened`) are read, and written as a growing file at the next save. Those builds refuse a growing one as a later
+    version's.
+- **Damage and recovery.** A file that doesn't open at all gives way to the newest older one that does, and is kept beside
+  it as
   `home.bin.damaged-<unix seconds>`. A missing `home.bin` with an older save that decodes is a recovery too, not
   a first run: that save opens and is written back. The damaged file is copied aside (flushed; once, however often the
   recovery is tried), not renamed, so its replacement goes over it atomically and a stop or a failed write leaves it
@@ -1876,9 +1904,12 @@ name), one of the built-ins, as the Index is, so it is taken out or added to My 
   Domain" is on the first screen, and an allowed folder that holds a saved domain (a `home.bin`, or an older version's
   `content.bin`, such as in a copy of My Domain's folder) offers "Show its objects". Both list the domain's objects and
   what its folders hold, as 4.1g does, 8 to a page. A click puts a copy of that object, as it was when listed, in front
-  of the player, unless someone else protected it (world-model.md 7.8). The files are only read. A damaged one is
-  refused as that; My Domain's older saves are looked for only in My Domain's own folder (4.1a). My Domain itself is
+  of the player, unless someone else protected it (world-model.md 7.8). The files are only read. One of which
+  nothing can be read is refused as damaged; My Domain's older saves are looked for only in My Domain's own folder (4.1a). My Domain itself is
   entered from the menu. A copied folder can't be entered: the game keeps one saved domain so far.
+  Of a partly damaged `home.bin` the page shows what could still be read, and says it is a part. A growing file may be twice
+  the 256 MiB limit, since up to half of it is out of date. One made to be slow to read is given up on (pe-world
+  `savelog`, `VAIN`).
 - **Every other file** goes to the first import sink that takes its extension (crate::files): the sink gets the opened
   file and its name, never a path. No sink is installed yet.
 - **Off the render thread:** a worker (`pe-archive`) lists folders, reads files and works out colliders; the panel is

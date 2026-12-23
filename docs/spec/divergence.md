@@ -871,14 +871,15 @@ sources). A rung-1 cure writes none. Format version 8; the name is `fault-<line4
   hash, with its metered bytes while the evidence stays within `evidence_max_bytes`, past it the hash alone. A world
   without modules carries none. The bundle is a local file, so this sends no module anywhere (logic.md Q3c).
 
-**Capture** (`Diverge::capture_evidence`; pe-app calls it on the episode's first bundle, before a world taken
-replaces my state): `hold_at` gives the newest state I hold at or below j (at or below `at` with no j), and pe-diverge
-exports its whole tree and physics image; the entries come from the entry source; a second `hold_at` at `at` gives my
-heads there. pe-app captures only while no serve's hold is pending, since a new `hold_at` cancels a pending one. The
-evidence is left out, and counted (`evidence_skipped`), when the base isn't held at once, an entry frame isn't kept,
-the whole is over `evidence_max_bytes`, or a serve's hold was pending. Measured [V, release, a loaded machine;
+**Capture** (`Diverge::evidence_makings`; pe-app calls it on the episode's first bundle, before a world taken
+replaces my state): `Replica::state_makings` gives the newest state I hold at or below j (at or below `at` with no j)
+as makings, whose copying costs the same in any world; the entries come from the entry source; the makings at `at`
+give my heads there. The thread that writes the bundle puts the state together and exports its whole tree and physics
+image (`EvidenceMakings::fill`), so the simulation thread never goes over the world for it, and a serve's pending hold
+is left alone. The evidence is left out when no such state is held or an entry frame isn't kept (counted,
+`evidence_skipped`), or the whole is over `evidence_max_bytes`. Before that split [V, release, a loaded machine;
 `tests/replay.rs` `the_capture_s_cost_on_the_m1_pit`]: 7-8 ms and about 1 MB at the M1 pit's 200 balls, 21-27 ms
-and about 3 MB at 500, on the simulation thread once per episode: a hitch of one to two frames at 500 balls.
+and about 3 MB at 500, all of it on the simulation thread.
 
 **Rules:**
 - It is self-contained: `replay-bundle <file> [--max-frames N] [--allow-runner-mismatch]`, an example of the crate,
@@ -2344,8 +2345,8 @@ impl Diverge {
     pub fn self_test_done(&mut self, failed: bool, now: HostTime);
     pub fn world_taken(&mut self, ok: bool, now: HostTime);
     pub fn take_world(&mut self, peer: MemberKey, now: HostTime) -> bool;   // a player's choice (4.3)
-    pub fn capture_evidence(&mut self, b: &mut FaultBundle, replica: &mut dyn Replica,
-                            source: &dyn EntrySource, rate_hz: u32) -> bool;   // 6
+    pub fn evidence_makings(&mut self, b: &FaultBundle, replica: &mut dyn Replica, source: &dyn EntrySource,
+                            rate_hz: u32) -> Option<EvidenceMakings>;   // 6; filled in on the writer's thread
     pub fn standing(&self) -> Option<&Standing>;      // why the episode stands (4.3)
     pub fn takers(&self) -> Vec<MemberKey>;           // peers taking my world now (observed, grants nothing)
     pub fn groups(&self) -> Vec<Vec<MemberKey>>;      // as step 2 groups them, mine first

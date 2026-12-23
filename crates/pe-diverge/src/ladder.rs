@@ -21,8 +21,8 @@ use std::time::Duration;
 use bytes::Bytes;
 use pe_seams::{
     ChainHead, Cut, CutImport, CutRef, DivergeEvent, DomainId, EntrySource, Fault, FaultKind, Frame, FrameClock, Hash,
-    HoldAt, HostTime, ImportError, Lane, LeafKey, LineId, LinkStats, MemberKey, Nibbles, Node, Outgoing, PeerId,
-    PhysicsImage, Record, Replica, Rung, Tree, TreePath,
+    HostTime, ImportError, Lane, LeafKey, LineId, LinkStats, MemberKey, Nibbles, Node, Outgoing, PeerId, PhysicsImage,
+    Record, Replica, Rung, SignedEntry, StateMakings, Tree, TreePath,
 };
 
 use crate::bundle::FaultBundle;
@@ -322,9 +322,6 @@ const SERVES_PER_PEER: usize = 2;
 /// The height a signed image's key takes in the replica's [`CutImport`], whose seam type still names a cut: no cut has
 /// it (a cut's height counted final cuts from genesis).
 const SIGNED_HEIGHT: u64 = u64::MAX;
-
-/// A bundle's `runner` and `modules` (6).
-pub(crate) type ScriptEvidence = (Option<Bytes>, Vec<(Hash, Option<Bytes>)>);
 
 pub struct Diverge {
     pub(crate) cfg: Config,
@@ -1571,105 +1568,53 @@ impl Diverge {
         false
     }
 
-    /// (D7, divergence.md 6) Fill the replay evidence into `b`, an episode's first bundle (rung 0, written when the
-    /// episode decides, before a world taken replaces my state): my whole state at the newest state I hold at or below
-    /// the last frame in step (`hold_at`; at or below `at` with none), the entries I hold from it up to `at`, my heads
-    /// at `at` when I hold that state at once, and the script runner's identity with the world's modules. `rate_hz` is
-    /// the world's rate. Left out, counted in `evidence_skipped`, when the base isn't held at once (a `Pending` hold is
-    /// cancelled), an entry frame isn't kept, or the whole is over `evidence_max_bytes`.
-    ///
-    /// The driver calls it only while no serve's hold is pending: a new `hold_at` cancels a pending one, and releases a
-    /// held state no serve has named yet (pe-app's `hold_waiters`). The state held last stays held until the next
-    /// [`Replica::set_served`], which the next tick's serve naming makes.
-    pub fn capture_evidence(
+    /// (D7, divergence.md 6) The makings of the replay evidence of `b`, an episode's first bundle (rung 0, written when
+    /// the episode decides, before a world taken replaces my state): my whole state at the newest state I hold at or
+    /// below the last frame in step ([`Replica::state_makings`]; at or below `at` with none), the entries I hold from it
+    /// up to `at`, my heads at `at` when I hold that state, and the script runner's identity with the world's modules.
+    /// `rate_hz` is the world's rate. Cheap here, however large the world: [`EvidenceMakings::fill`] puts the evidence
+    /// together and into the bundle, on the thread that writes it. `None`, counted in `evidence_skipped`, when no such
+    /// state is held or an entry frame isn't kept.
+    pub fn evidence_makings(
         &mut self,
-        b: &mut FaultBundle,
+        b: &FaultBundle,
         replica: &mut dyn Replica,
         source: &dyn EntrySource,
         rate_hz: u32,
-    ) -> bool {
-        let captured = self.evidence(b, replica, source, rate_hz).is_some();
-        if !captured {
-            self.counters.evidence_skipped += 1;
-        }
-        captured
+    ) -> Option<EvidenceMakings> {
+        let makings = self.makings(b, replica, source, rate_hz);
+        self.counters.evidence_skipped += u64::from(makings.is_none());
+        makings
     }
 
-    /// (D7) A bundle written without its evidence (a serve's hold was pending): counted in `evidence_skipped`.
-    pub fn skip_evidence(&mut self) {
-        self.counters.evidence_skipped += 1;
-    }
-
-    fn evidence(
+    fn makings(
         &self,
-        b: &mut FaultBundle,
+        b: &FaultBundle,
         replica: &mut dyn Replica,
         source: &dyn EntrySource,
         rate_hz: u32,
-    ) -> Option<()> {
-        let max = self.cfg.evidence_max_bytes;
+    ) -> Option<EvidenceMakings> {
         let at = b.at;
-        let below = b.last_in_step.map_or(at, |j| j.min(at));
-        let (base, root, heads) = match replica.hold_at(below, None, source) {
-            HoldAt::Held(f, root, heads) => (f, root, heads),
-            HoldAt::Pending => {
-                replica.cancel_hold();
-                return None;
-            }
-            // `Stale` comes only from `hold_done`, never this inline `hold_at`.
-            HoldAt::Nothing | HoldAt::Stale | HoldAt::NotYet { .. } | HoldAt::Lacking { .. } => return None,
-        };
-        let records = {
-            let tree = replica.tree(&root)?;
-            let keys = crate::evidence::all_keys(&*tree)?;
-            let records = tree.export(&keys);
-            (records.len() == keys.len()).then_some(records)?
-        };
-        let physics = replica.physics_image(&root);
-        // Over the bound: bail before encoding, from the sizes in hand (@design-reviewer, Low 2).
-        let size = records.iter().map(record_size).sum::<usize>()
-            + physics.as_ref().map_or(0, |p| p.bytes.len())
-            + heads.len() * 104;
-        (size <= max).then_some(())?;
-        let state = crate::evidence::BaseState {
-            frame: base,
-            heads,
-            root,
+        let state = replica.state_makings(b.last_in_step.map_or(at, |j| j.min(at)), source)?;
+        let mut entries = Vec::new();
+        for f in state.frame.0..at.0 {
+            entries.extend_from_slice(source.entries_at(Frame(f))?);
+        }
+        // My heads at `at`, from the state I hold there; without them a replay steps every carried entry.
+        let at_heads = replica.state_makings(at, source).filter(|m| m.frame == at).map_or(Vec::new(), |m| m.heads);
+        // What was held here for the makings goes at once, the serves' roots named again (@neon-reviewer's Low).
+        replica.set_served(&self.served_named);
+        let modules = replica.module_sources().into_iter().map(|(h, _)| (h, replica.module(&h))).collect();
+        Some(EvidenceMakings {
+            state,
             domain: replica.domain(),
             rate_hz,
-            records,
-            physics,
-        };
-        let state = state.encode().ok().filter(|s| s.len() <= max)?;
-        let mut room = max - state.len();
-        let mut entries = Vec::new();
-        for f in base.0..at.0 {
-            for e in source.entries_at(Frame(f))? {
-                let e = Bytes::from(e.encode());
-                room = room.checked_sub(e.len())?;
-                entries.push(e);
-            }
-        }
-        // My heads at `at`, from the state I hold there when I hold it at once; without them a replay steps every
-        // carried entry.
-        let at_heads = match replica.hold_at(at, None, source) {
-            HoldAt::Held(f, _, h) if f == at => h,
-            HoldAt::Pending => {
-                replica.cancel_hold();
-                Vec::new()
-            }
-            _ => Vec::new(),
-        };
-        let (runner, modules) = script_evidence(replica, room);
-        // The states held for the capture go at once, the serves' roots named again (@neon-reviewer's Low).
-        replica.set_served(&self.served_named);
-        b.base = Some((base, root));
-        b.state_at_base = state;
-        b.entries = entries;
-        b.heads = at_heads;
-        b.runner = runner;
-        b.modules = modules;
-        Some(())
+            entries,
+            at_heads,
+            runner: replica.runner_identity().map(|r| r.0),
+            modules,
+            max: self.cfg.evidence_max_bytes,
+        })
     }
 
     pub(crate) fn bundle(&mut self, b: FaultBundle) {
@@ -1679,22 +1624,71 @@ impl Diverge {
     }
 }
 
-/// The script evidence of a bundle (divergence.md 6): the runner's identity, and each module the world names
-/// (`Replica::module_sources`, by hash) with its metered bytes (`Replica::module`) while they fit in `room`, the
-/// evidence's bytes left under `B_evidence`; past it, and for a module this machine lacks, the hash alone. In hash order,
-/// so two machines' bundles for one fault carry the same modules.
-pub(crate) fn script_evidence(replica: &dyn Replica, mut room: usize) -> ScriptEvidence {
-    let runner = replica.runner_identity().map(|r| r.0);
+/// A fault bundle's replay evidence before it is put together ([`Diverge::evidence_makings`]).
+pub struct EvidenceMakings {
+    state: StateMakings,
+    domain: DomainId,
+    rate_hz: u32,
+    entries: Vec<SignedEntry>,
+    at_heads: Vec<ChainHead>,
+    runner: Option<Bytes>,
+    modules: Vec<(Hash, Option<Bytes>)>,
+    max: usize,
+}
+
+impl EvidenceMakings {
+    /// Puts the evidence together and into `b`, going over the whole world: never on the simulation thread. `false`, with
+    /// `b` as it was, when the state can't be had after all or the whole is over [`Config::evidence_max_bytes`].
+    pub fn fill(self, b: &mut FaultBundle) -> bool {
+        self.fill_in(b).is_some()
+    }
+
+    fn fill_in(self, b: &mut FaultBundle) -> Option<()> {
+        let EvidenceMakings { state, domain, rate_hz, entries, at_heads, runner, modules, max } = self;
+        let (base, heads) = (state.frame, state.heads);
+        let made = (state.make)()?;
+        let root = made.tree.root();
+        let records = {
+            let keys = crate::evidence::all_keys(&*made.tree)?;
+            let records = made.tree.export(&keys);
+            (records.len() == keys.len()).then_some(records)?
+        };
+        // Over the bound: bail before encoding, from the sizes in hand (@design-reviewer, Low 2).
+        let size = records.iter().map(record_size).sum::<usize>() + made.physics.bytes.len() + heads.len() * 104;
+        (size <= max).then_some(())?;
+        let physics = Some(made.physics);
+        let state = crate::evidence::BaseState { frame: base, heads, root, domain, rate_hz, records, physics };
+        let state = state.encode().ok().filter(|s| s.len() <= max)?;
+        let mut room = max - state.len();
+        let mut encoded = Vec::with_capacity(entries.len());
+        for e in entries {
+            let e = Bytes::from(e.encode());
+            room = room.checked_sub(e.len())?;
+            encoded.push(e);
+        }
+        b.base = Some((base, root));
+        b.state_at_base = state;
+        b.entries = encoded;
+        b.heads = at_heads;
+        b.runner = runner;
+        b.modules = fitting(modules, room);
+        Some(())
+    }
+}
+
+/// The modules the world names, by hash (`Replica::module_sources`), each with its metered bytes (`Replica::module`)
+/// while they fit in `room`, the evidence's bytes left under `B_evidence`; past it, and for a module this machine lacks,
+/// the hash alone. In hash order, so two machines' bundles for one fault carry the same modules.
+fn fitting(modules: Vec<(Hash, Option<Bytes>)>, mut room: usize) -> Vec<(Hash, Option<Bytes>)> {
     let mut full = false;
-    let modules = (replica.module_sources().into_iter())
-        .map(|(h, _)| {
-            let bytes = replica.module(&h).filter(|b| !full && b.len() <= room);
-            full |= bytes.is_none() && replica.module(&h).is_some();
-            room -= bytes.as_ref().map_or(0, Bytes::len);
-            (h, bytes)
-        })
-        .collect();
-    (runner, modules)
+    let fit = |(h, bytes): (Hash, Option<Bytes>)| {
+        let held = bytes.is_some();
+        let bytes = bytes.filter(|b| !full && b.len() <= room);
+        full |= held && bytes.is_none();
+        room -= bytes.as_ref().map_or(0, Bytes::len);
+        (h, bytes)
+    };
+    modules.into_iter().map(fit).collect()
 }
 
 /// Keep a hashed blob for a later attempt, while the cache holds at most `R_MAX` bytes.
@@ -1771,7 +1765,8 @@ fn children(path: &TreePath, node: &Node) -> Vec<(TreePath, Hash)> {
                 .filter_map(|(n, h)| prefix.child(*n).map(|p| (TreePath::Objects { domain, prefix: p }, *h)))
                 .collect()
         }
-        Node::Tables(_) | Node::Leaf { .. } | Node::Empty => Vec::new(),
+        // A repair takes a domain's physics whole for now, so it never asks for the nodes below it.
+        Node::Tables(_) | Node::Leaf { .. } | Node::Empty | Node::Physics { .. } => Vec::new(),
     }
 }
 
@@ -1875,6 +1870,7 @@ fn compare(
             }
         }
         Node::Empty => leaves_under(tree, path, &mut rep.absent),
+        Node::Physics { .. } => {}
     }
 }
 
