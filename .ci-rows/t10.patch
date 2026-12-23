@@ -1,0 +1,12 @@
+diff --git a/crates/pe-logic/src/run/near.rs b/crates/pe-logic/src/run/near.rs
+index 5ab763d8d5990a1a13d18722410ff99790b1ab9e..8b8dce116cc35ff6d767a36a65aaa3b71780db7a 100644
+--- a/crates/pe-logic/src/run/near.rs
++++ b/crates/pe-logic/src/run/near.rs
+@@ -240,6 +240,7 @@ impl Near {
+             Cells { at, used: 0 }
+         });
+         cells.used = self.clock;
++        charge(fuel, 16 * points.at.len() as u64, "query_near candidates")?;
+         let mut paid = Ok(());
+         'cells: for x in mid[0] - 1..=mid[0] + 1 {
+             for y in mid[1] - 1..=mid[1] + 1 {

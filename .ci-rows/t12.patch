@@ -1,0 +1,13 @@
+diff --git a/crates/pe-logic/src/run.rs b/crates/pe-logic/src/run.rs
+index 517082978679c33a4f72b97097b28c198f6cf98a..372711f4335b48bc3c70a4c269a0b6fd7dda2ac0 100644
+--- a/crates/pe-logic/src/run.rs
++++ b/crates/pe-logic/src/run.rs
+@@ -2039,7 +2039,7 @@ impl Logic {
+                 let key = script.key;
+                 // A script's touches gather over all its calls in this stage, which the order may interleave with
+                 // other scripts' calls; each script's are reported at the end, in script order, as before.
+-                let gather = gathers.entry(si).or_insert_with(|| Gather { off: !ctx.touches, ..Gather::default() });
++                let gather = gathers.entry(si).or_insert_with(|| Gather::default());
+                 let plan = script.plans[pi].clone();
+                 // So does one that faulted earlier this frame.
+                 // Every script does once the budget has run out.

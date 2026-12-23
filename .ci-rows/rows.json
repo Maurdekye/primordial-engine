@@ -1,0 +1,293 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "a582ea3b6465e5a6847d3432e06c3e749d3eb2a7",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "box3d-rust",
+    "--lib",
+    "in_place_tests"
+   ],
+   "fails": [
+    "the_room_of_deleted_boxes_is_given_back"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "05a49771d3c9eeef1e4328bc450403f94e814a24",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "box3d-rust",
+    "--lib",
+    "in_place_tests"
+   ],
+   "fails": [
+    "a_step_after_a_load_makes_room_for_what_moved_alone"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "pass 1 tip",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "5899bbadb408af3f3e594edd902e0eb9825afcfb",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "box3d-rust",
+    "--lib"
+   ],
+   "patch": null
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "448b9805a2816bb52eb1773ae39d5a1147aa8913",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--locked",
+    "--lib",
+    "--",
+    "the_states_a_swap_hands_over_keep_no_marks"
+   ],
+   "fails": [
+    "the_states_a_swap_hands_over_keep_no_marks"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "a4e268ef6594e99da76e21b534d3e5437eb00f93",
+   "args": [
+    "test",
+    "-p",
+    "pe-sim",
+    "--test",
+    "store",
+    "--",
+    "a_maintenance_pass_sees_a_frame_gained_or_lost_without_a_write"
+   ],
+   "fails": [
+    "a_maintenance_pass_sees_a_frame_gained_or_lost_without_a_write"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "b5058e6b4709cd5f7a64ab3e481ca253289bcc24",
+   "args": [
+    "test",
+    "-p",
+    "pe-world",
+    "--test",
+    "replica",
+    "--",
+    "write_physics_writes_only_changed_rows_with_the_full_rewrites_result"
+   ],
+   "fails": [
+    "write_physics_writes_only_changed_rows_with_the_full_rewrites_result"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 6",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "d475f484db43bdc2d761b8cd57b6ec4fbb5e6aea",
+   "args": [
+    "test",
+    "-p",
+    "pe-world",
+    "--lib",
+    "--",
+    "stones::tests::what_is_kept_beside_the_map_is_what_going_over_it_gives"
+   ],
+   "fails": [
+    "stones::tests::what_is_kept_beside_the_map_is_what_going_over_it_gives"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "red 7",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "2b6f37bdc93dfd8a47661f7cbb74fb3a958ddf31",
+   "args": [
+    "test",
+    "-p",
+    "pe-sim",
+    "--lib",
+    "--",
+    "order::tests::an_import_s_children_are_put_where_the_links_have_them"
+   ],
+   "fails": [
+    "order::tests::an_import_s_children_are_put_where_the_links_have_them"
+   ],
+   "patch": "t7.patch"
+  },
+  {
+   "name": "red 8",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "96aa5a355200c4c7d87afed6e2fcc9ff2553b1d0",
+   "args": [
+    "test",
+    "-p",
+    "pe-world",
+    "--lib",
+    "--",
+    "near::tests::a_pick_near_the_hand_is_the_pick_among_all"
+   ],
+   "fails": [
+    "near::tests::a_pick_near_the_hand_is_the_pick_among_all"
+   ],
+   "patch": "t8.patch"
+  },
+  {
+   "name": "red 9",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "e368c9e7a197976524ac5e01221f741669ffd29a",
+   "args": [
+    "test",
+    "-p",
+    "pe-logic",
+    "--lib",
+    "--",
+    "run::near::tests::a_kept_grid_finds_what_a_look_at_every_object_does"
+   ],
+   "fails": [
+    "run::near::tests::a_kept_grid_finds_what_a_look_at_every_object_does"
+   ],
+   "patch": "t9.patch"
+  },
+  {
+   "name": "red 10",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "7bbcb46e702597dcbe03fc2841b5903dd903f820",
+   "args": [
+    "test",
+    "-p",
+    "pe-logic",
+    "--lib",
+    "--",
+    "run::near::tests::a_search_costs_the_same_however_large_the_world_is"
+   ],
+   "fails": [
+    "run::near::tests::a_search_costs_the_same_however_large_the_world_is"
+   ],
+   "patch": "t10.patch"
+  },
+  {
+   "name": "red 11",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "6f905f2611b98f95ede73f16233e834610df0ef0",
+   "args": [
+    "test",
+    "-p",
+    "pe-logic",
+    "--lib",
+    "--",
+    "run::near::tests::an_unused_grid_is_dropped"
+   ],
+   "fails": [
+    "run::near::tests::an_unused_grid_is_dropped"
+   ],
+   "patch": "t11.patch"
+  },
+  {
+   "name": "red 12",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "1f9ef32cea3f11a57be8598aa5d9db3fe8e94a04",
+   "args": [
+    "test",
+    "-p",
+    "pe-logic",
+    "--test",
+    "run",
+    "--",
+    "touches_are_reported_only_where_asked_for"
+   ],
+   "fails": [
+    "touches_are_reported_only_where_asked_for"
+   ],
+   "patch": "t12.patch"
+  },
+  {
+   "name": "red 13",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "f3cf8cc4249f8abb650358d7989a24cfed4e0820",
+   "args": [
+    "test",
+    "-p",
+    "pe-logic",
+    "--lib",
+    "--",
+    "run::near::tests::a_wrong_grid_is_found_within_a_round_and_given_up"
+   ],
+   "fails": [
+    "run::near::tests::a_wrong_grid_is_found_within_a_round_and_given_up"
+   ],
+   "patch": "t13.patch"
+  },
+  {
+   "name": "red 14",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "80a8162db521d1eecce36319a66185627c654296",
+   "args": [
+    "test",
+    "-p",
+    "pe-logic",
+    "--lib",
+    "--",
+    "run::near::tests::a_wrong_grid_is_found_within_a_round_and_given_up"
+   ],
+   "fails": [
+    "run::near::tests::a_wrong_grid_is_found_within_a_round_and_given_up"
+   ],
+   "patch": "t14.patch"
+  },
+  {
+   "name": "red 15",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "04c245631f4155422bbd4b13ae62f8e6bece72a5",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-seams",
+    "--lib",
+    "--",
+    "view_objects::tests::an_edit_copies_no_other_object"
+   ],
+   "fails": [
+    "view_objects::tests::an_edit_copies_no_other_object"
+   ],
+   "patch": "t15.patch"
+  }
+ ]
+}

@@ -43,7 +43,11 @@ pub use runtime::Settings;
 /// - 5: methods run (logic.md 3.8).
 /// - 6: a script makes a limited number of objects (logic.md 4.4), and can ask how many more.
 /// - 7: a script is given zeros for the hash in a body's row (logic.md 3.2).
-pub const RESULT_VERSION: u32 = 7;
+/// - 8: all scripts of a step share one budget of work (logic.md 4.5).
+/// - 9: what a link last saw is in the world, and links that are due take turns (logic.md 3.7).
+/// - 10: SDK 5 manifests decode, and systems can wait for a change (logic.md 3.5b).
+/// - 11: `pe.query_near` is paid for by what is near its centre, not by the world's size (logic.md 3.4).
+pub const RESULT_VERSION: u32 = 11;
 
 /// The wasmtime release pe-logic runs on, as pinned in the workspace manifest (`=50.0.1`). A test checks it against
 /// Cargo.lock.
@@ -69,8 +73,12 @@ pub fn identity(settings: &Settings, run: &run::RunSettings) -> Vec<u8> {
     b.push(*nan_observe as u8);
     b.extend_from_slice(&(*max_wasm_stack as u64).to_le_bytes());
     b.extend_from_slice(&(*max_memory as u64).to_le_bytes());
-    let run::RunSettings { fuel_per_call, skip_unchanged: _, reset: _, order } = run;
+    let run::RunSettings { fuel_per_call, fuel_per_step, skip_unchanged: _, reset: _, order } = run;
     b.extend_from_slice(&fuel_per_call.to_le_bytes());
+    b.extend_from_slice(&fuel_per_step.to_le_bytes());
+    for price in run::PRICES.iter().chain(&runtime::HOST_PRICES).chain([&run::SMALL_SHARE]) {
+        b.extend_from_slice(&price.to_le_bytes());
+    }
     b.extend_from_slice(&run::LINK_FUEL.to_le_bytes());
     b.extend_from_slice(&run::CALL_FUEL.to_le_bytes());
     b.extend_from_slice(&(run::MAX_CHAIN as u32).to_le_bytes());
@@ -119,6 +127,7 @@ mod identity_tests {
         m.max_memory += 1;
         v.push(identity(&m, &r));
         v.push(identity(&s, &run::RunSettings { fuel_per_call: r.fuel_per_call + 1, ..r }));
+        v.push(identity(&s, &run::RunSettings { fuel_per_step: r.fuel_per_step + 1, ..r }));
         for (i, x) in v.iter().enumerate() {
             assert_ne!(*x, base, "setting {i} left the identity unchanged");
         }

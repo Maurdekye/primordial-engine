@@ -1,0 +1,13 @@
+diff --git a/crates/pe-seams/src/view_objects.rs b/crates/pe-seams/src/view_objects.rs
+index bdb3c0f15f41cae6c3dcef1ada603b4385886e4f..5f75af318f2405c49de8bb65e94b85e2d69ff108 100644
+--- a/crates/pe-seams/src/view_objects.rs
++++ b/crates/pe-seams/src/view_objects.rs
+@@ -95,7 +95,7 @@ impl<T: Row> Shared<T> {
+ 
+ impl<T: Row> Clone for Shared<T> {
+     fn clone(&self) -> Shared<T> {
+-        Shared { row: Arc::clone(&self.row), sum: self.sum }
++        Shared { row: Arc::new(T::clone(&self.row)), sum: self.sum }
+     }
+ }
+ 

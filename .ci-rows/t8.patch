@@ -1,0 +1,13 @@
+diff --git a/crates/pe-world/src/near.rs b/crates/pe-world/src/near.rs
+index 0d4dd97ceaae4149ec25e7ac12b02ece216bc7b1..d77f060b22eaf42f4ab43c57634b350a80ead245 100644
+--- a/crates/pe-world/src/near.rs
++++ b/crates/pe-world/src/near.rs
+@@ -247,7 +247,7 @@ fn shapes(w: &World, body: ObjectId) -> usize {
+ fn changed_bodies(s: &SimStore, kept: &KeptRows) -> BTreeSet<ObjectId> {
+     let mut t = Touched::new(s, kept);
+     // All that hangs below what moved moved with it, and the body it is a part of has another shape.
+-    let mut moved = t.rehung();
++    let mut moved = Vec::new();
+     moved.extend(t.rows(ComponentId::TRANSFORM));
+     t.below(moved);
+     for x in t.rows(Shape::ID) {

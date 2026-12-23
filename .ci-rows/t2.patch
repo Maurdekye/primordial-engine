@@ -1,0 +1,12 @@
+diff --git a/crates/box3d-fork/src/dynamic_tree/rebuild.rs b/crates/box3d-fork/src/dynamic_tree/rebuild.rs
+index 686717e5ec48c99eb52023c750af4bd4f37e15ee..9cad4144e299007daabeef0177defef1757e3e77 100644
+--- a/crates/box3d-fork/src/dynamic_tree/rebuild.rs
++++ b/crates/box3d-fork/src/dynamic_tree/rebuild.rs
+@@ -415,6 +415,7 @@ impl DynamicTree {
+         // from an image has none and would pay for all of it at its first step.
+         self.leaf_indices.clear();
+         self.leaf_nodes.clear();
++        self.leaf_nodes.reserve(proxy_count as usize);
+         self.leaf_centers.clear();
+ 
+         // Gather build leaves. A marked internal node is descended and abandoned in the old

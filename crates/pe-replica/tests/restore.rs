@@ -290,20 +290,17 @@ fn vector_below(s: &Source, k: u64) -> Vector {
     v
 }
 
-/// The bytes of `b`'s store that it doesn't share with `a`'s: every column whose ids or rows sit in another buffer
-/// (a copy-on-write column copied since), plus the object list if copied. Row versions and the hash cache are not
-/// visible through the store's API and are left out [I: each is about a tenth of its column].
+/// The bytes of `b`'s rows that it doesn't share with `a`'s: those that lie elsewhere (their block was copied since), with
+/// their ids. Row versions and the hash cache are not visible through the store's API and are left out.
 fn unshared(a: &World, b: &World) -> usize {
     let (sa, sb) = (a.store(), b.store());
     let mut n = 0;
     for desc in sb.registry().iter() {
-        let (ia, ra) = sa.column_raw(desc.id());
-        let (ib, rb) = sb.column_raw(desc.id());
-        if ib.as_ptr() != ia.as_ptr() {
-            n += std::mem::size_of_val(ib);
-        }
-        if rb.as_ptr() != ra.as_ptr() {
-            n += rb.len();
+        let mut old = sa.rows(desc.id());
+        for (id, row) in sb.rows(desc.id()) {
+            if old.seek(id).is_none_or(|was| was.as_ptr() != row.as_ptr()) {
+                n += size_of::<ObjectId>() + row.len();
+            }
         }
     }
     n
@@ -311,7 +308,7 @@ fn unshared(a: &World, b: &World) -> usize {
 
 fn total(w: &World) -> usize {
     let s = w.store();
-    s.registry().iter().map(|d| s.column_raw(d.id())).map(|(i, r)| std::mem::size_of_val(i) + r.len()).sum()
+    s.registry().iter().map(|d| s.count(d.id()) * (size_of::<ObjectId>() + d.size())).sum()
 }
 
 /// The cost of one off-loop copy by world size (a user question, 2026-11-30; run alone, release: `cargo test -p
@@ -2486,8 +2483,7 @@ fn full_import(donor: &mut ReplicaImpl<PeWorld>, s: &mut Source, cut: &Cut) -> C
     // signed frame (`import.cut.at.frame`).
     let (frame, root, heads) = donor.hold_at(cut.at.frame, s).expect("the donor's state");
     let cut = &Cut { at: CutRef { frame, ..cut.at }, heads };
-    let mut keys: Vec<LeafKey> =
-        donor.world().world().store().objects().iter().map(|&id| LeafKey::Object(id)).collect();
+    let mut keys: Vec<LeafKey> = donor.world().world().store().objects().map(LeafKey::Object).collect();
     keys.extend((0..pe_world::tree::table::COUNT as u8).map(LeafKey::Table));
     keys.push(LeafKey::Config);
     let records = donor.tree(&root).expect("held").export(&keys);

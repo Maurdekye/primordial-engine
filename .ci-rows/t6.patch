@@ -1,0 +1,12 @@
+diff --git a/crates/pe-world/src/stones.rs b/crates/pe-world/src/stones.rs
+index 2807cd786bb5114f07b1fa676cae40da19cec40a..10176626b05f3bb74a30c08860ffc6864f2e0461 100644
+--- a/crates/pe-world/src/stones.rs
++++ b/crates/pe-world/src/stones.rs
+@@ -94,7 +94,6 @@ impl Stones {
+             self.by.insert(half(&t.by), by)
+         };
+         let mut ends = self.ends.get(&at(t.expires)).cloned().unwrap_or_default();
+-        Arc::make_mut(&mut ends).remove(id);
+         if ends.is_empty() {
+             self.ends.remove(&at(t.expires))
+         } else {

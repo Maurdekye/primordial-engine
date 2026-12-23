@@ -1,0 +1,13 @@
+diff --git a/crates/pe-logic/src/run/near.rs b/crates/pe-logic/src/run/near.rs
+index 5ab763d8d5990a1a13d18722410ff99790b1ab9e..4cccaaa1238431b5b0ade64d5b7893791c72d414 100644
+--- a/crates/pe-logic/src/run/near.rs
++++ b/crates/pe-logic/src/run/near.rs
+@@ -181,7 +181,7 @@ impl Near {
+         });
+         // Each object in its own cell and as many in the cells as there are: none is left over in another.
+         let whole = points.sizes.values().all(|c| c.at.len() == points.at.len());
+-        if !(right && whole) {
++        if !right {
+             self.counts.1 += 1;
+             (self.given_up, self.kept) = (true, None);
+             self.of.clear();

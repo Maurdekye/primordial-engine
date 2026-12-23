@@ -1,0 +1,12 @@
+diff --git a/crates/pe-logic/src/run/near.rs b/crates/pe-logic/src/run/near.rs
+index 5ab763d8d5990a1a13d18722410ff99790b1ab9e..500fa74215abd60c55f66e64359d210e64165023 100644
+--- a/crates/pe-logic/src/run/near.rs
++++ b/crates/pe-logic/src/run/near.rs
+@@ -219,7 +219,6 @@ impl Near {
+         };
+         // Once a frame in any case, so that rows written as they were aren't compared again at each search.
+         let keep = self.follow(store) || self.kept_in != self.clock || !self.of.contains_key(&component);
+-        self.compare(store, component);
+         if self.given_up {
+             for (id, _) in store.rows(component) {
+                 let Some(p) = store.world_transform(id).map(|w| w.pos) else { continue };

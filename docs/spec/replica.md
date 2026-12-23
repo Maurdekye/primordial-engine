@@ -1812,6 +1812,9 @@ back in time, and the first view there marks what it corrected (below). The repl
   - hands, players' bodies and their parts, held objects, whatever plays, and a file whose name wasn't here;
   - the bodies awake now, and whatever the last view gave a velocity or a flag.
 
+  Of these, one that can only have moved (nothing but a `Transform` differs, its own or one above it) keeps its last entry
+  and gets its new place, `WorldModel::place_in_view`; the others are built from their rows.
+
   **Views share what they have in common:** the objects are a tree of small blocks by id (`pe_core::idmap::IdMap`), so a
   copy is one pointer, a changed object copies its block and the few above it, and one built again just as it was copies
   nothing. A reader finds what changed since any view it holds by comparing the two (`ViewObjects::diff`), which skips
@@ -1826,6 +1829,7 @@ back in time, and the first view there marks what it corrected (below). The repl
 
   **A few objects are built again in every view though nothing says that they changed** (`KeptView::round`): four of the
   last view's and four of the world's, another four each time, so that all of them come round, in the released game too.
+  One that moves is built from its rows as well, and compared but for its place, velocities and flags.
   No signature covers a view, so a change that was missed would otherwise stay on show. One that differs is right from
   that view on and counts in `ViewCounters::missed`, which pe-app reports: each is a bug. What left it wrong may have
   left others, so the next view builds every object. If one is found wrong again after that, every view of this replica

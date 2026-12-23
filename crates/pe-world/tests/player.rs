@@ -305,7 +305,7 @@ fn leaving_removes_the_body_with_its_hands_and_a_rejoin_makes_a_new_one() {
 /// Every object and table of `target`, and its config, as records.
 fn full_import(target: &World) -> CutImport {
     let t = target.tree(D);
-    let mut keys: Vec<LeafKey> = target.store().objects().iter().map(|&id| LeafKey::Object(id)).collect();
+    let mut keys: Vec<LeafKey> = target.store().objects().map(LeafKey::Object).collect();
     keys.extend((0..table::COUNT as u8).map(LeafKey::Table));
     keys.push(LeafKey::Config);
     let physics = PhysicsImage { domain: D, frame: target.frame(), global: Hash::ZERO, bytes: Default::default() };
@@ -935,7 +935,7 @@ fn a_member_with_no_body_or_hands_has_its_inputs_refused_and_keeps_its_role() {
     w.create(taken, None, MemberKey::LOGIC, pe_world::GENESIS).unwrap();
     let a = w.admission(LINE, key, perm::ADMIN | perm::EDIT, Frame(4), Pos::ORIGIN).unwrap();
     assert_eq!(a.hands, None);
-    let objects = w.store().objects().to_vec();
+    let objects = w.store().objects().collect::<Vec<_>>();
     let mut b = EntryBuilder::new(&nine, 0);
     // The ids its spawn would have made: none exists, or (the body's) isn't a body.
     let [left, right] = [0, 1].map(|side| ObjectId::hand(LINE, key, side, Frame(4)));
@@ -958,18 +958,18 @@ fn a_member_with_no_body_or_hands_has_its_inputs_refused_and_keeps_its_role() {
         let (o, _) = input(&mut w, 5 + f as u64, &mut b, i);
         assert!(matches!(o, Outcome::Refused { .. }), "{i:?}: {o:?}");
     }
-    assert_eq!(w.store().objects(), &objects[..], "nothing made or removed");
+    assert!(w.store().objects().eq(objects), "nothing made or removed");
     assert_eq!(w.body_of(key), None);
     // It keeps its role: it is an admin like any other.
     assert!(w.permits(key, perm::ADMIN | perm::EDIT));
     // A returning member with its body and hands needs no spawn: a spawn point out of range doesn't matter.
     let edge = Pos::at_chunk([i64::MAX, 0, 0]).unwrap().checked_add(Offset([1023.9, 0.0, 0.0])).unwrap();
     let whole = keys().key(1);
-    let before = w.store().objects().to_vec();
+    let before = w.store().objects().collect::<Vec<_>>();
     let a = w.admission(LINE, whole, perm::EDIT, Frame(9), edge).unwrap();
     assert_eq!(a.spawn_failed, None);
     assert!(a.hands.is_some());
-    assert_eq!(w.store().objects(), &before[..]);
+    assert!(w.store().objects().eq(before));
 }
 
 /// A grabbable ball 0.08 m to the right of `hand`, well within its reach.

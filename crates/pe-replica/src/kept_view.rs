@@ -6,9 +6,9 @@
 //!   (`ReplicaImpl::built_again`).
 //! - **The rest is shared** with the last view ([`ViewObjects`]), whoever still holds it, and never written.
 
-use pe_seams::{ObjectId, ViewObject, ViewObjects};
+use pe_seams::{ObjectId, ViewFlags, ViewObject, ViewObjects};
 
-use crate::world::ViewMark;
+use crate::world::{Place, ViewChanged, ViewMark, WorldModel};
 
 #[derive(Default)]
 pub(crate) struct KeptView {
@@ -47,25 +47,82 @@ impl KeptView {
     }
 }
 
+/// The entries of `again` (in id order) as the world model has them now. Those not in `changed.any` or `looked` (sorted) may
+/// only have moved since the view with `last`: such an entry is the last one at its new place, which takes a fraction of
+/// building it.
+pub(crate) fn build<W: WorldModel>(
+    world: &W,
+    last: &ViewObjects,
+    again: &[ObjectId],
+    changed: &ViewChanged,
+    looked: &[ObjectId],
+) -> Vec<ViewObject> {
+    let (mut whole, mut moved) = (Vec::new(), Vec::new());
+    for id in again {
+        let known = changed.any.binary_search(id).is_err() && looked.binary_search(id).is_err();
+        let was = if known { last.get(*id) } else { None };
+        // A bounding radius goes by the scale.
+        match was.and_then(|was| Some((was, world.place_in_view(*id)?))).filter(|(was, p)| was.scale == p.2) {
+            Some((was, place)) => moved.push((was, place)),
+            None => whole.push(*id),
+        }
+    }
+    let mut whole = world.view_some(&whole).into_iter().peekable();
+    let mut moved = moved.into_iter().peekable();
+    let mut out = Vec::with_capacity(again.len());
+    for id in again {
+        match moved.next_if(|(was, _)| was.id == *id) {
+            Some((was, place)) => out.push(at(was, place)),
+            None => out.extend(whole.next_if(|o| o.id == *id)),
+        }
+    }
+    out
+}
+
+/// `was` at `place`, without what the replica adds to an entry.
+fn at(was: &ViewObject, (pos, rotation, scale): Place) -> ViewObject {
+    ViewObject {
+        pos,
+        rotation,
+        scale,
+        linear_velocity: [0.0; 3],
+        angular_velocity: [0.0; 3],
+        flags: ViewFlags::default(),
+        ..was.clone()
+    }
+}
+
+/// `was` with all that a move alone changes as `now` has it. The radius goes by the scale, so it is `now`'s too if that
+/// differs.
+pub(crate) fn follow(was: &ViewObject, now: &ViewObject) -> ViewObject {
+    ViewObject {
+        linear_velocity: now.linear_velocity,
+        angular_velocity: now.angular_velocity,
+        flags: now.flags,
+        radius: if was.scale == now.scale { was.radius } else { now.radius },
+        ..at(was, (now.pos, now.rotation, now.scale))
+    }
+}
+
 /// `last` with `ids`' objects as `fresh` has them: replaced, put in or, those `fresh` lacks, left out. `ids` and `fresh`
 /// are in id order.
 pub(crate) fn put(last: &ViewObjects, ids: &[ObjectId], fresh: Vec<ViewObject>) -> ViewObjects {
     let mut objects = last.clone();
-    let mut fresh = fresh.into_iter().peekable();
+    let mut built = fresh.iter().peekable();
     for id in ids {
-        match fresh.next_if(|o| o.id == *id) {
-            Some(o) => objects.put(o),
-            None => drop(objects.remove(*id)),
+        if built.next_if(|o| o.id == *id).is_none() {
+            objects.remove(*id);
         }
     }
-    debug_assert!(fresh.next().is_none(), "one built that wasn't asked for");
+    debug_assert!(built.next().is_none(), "one built that wasn't asked for");
+    objects.put_all(fresh);
     objects
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pe_seams::{Pos, ViewFlags};
+    use pe_seams::Pos;
 
     fn oid(n: u128) -> ObjectId {
         ObjectId::from_u128(n)
