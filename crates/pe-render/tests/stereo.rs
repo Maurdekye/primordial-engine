@@ -309,7 +309,7 @@ fn multiview_draws_a_far_heap_as_two_passes_do() {
     };
     let Some(mut one) = renderer(RenderSettings::default()) else { return };
     if !one.multiview_available(one.settings().msaa) {
-        eprintln!("SKIPPED: the software adapter has no multiview (with MSAA)");
+        skip(Need::Multiview, "the software adapter has no multiview (with MSAA)");
         return;
     }
     let multiview = draw(&mut one);
