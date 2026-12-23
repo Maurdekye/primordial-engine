@@ -1,0 +1,17 @@
+diff --git a/crates/pe-replica/src/rerun.rs b/crates/pe-replica/src/rerun.rs
+index 71d2035f79a2f860815f21fe1d728ef9bf8f9187..5a315ef10782a592bbfded131b0c75055fd62744 100644
+--- a/crates/pe-replica/src/rerun.rs
++++ b/crates/pe-replica/src/rerun.rs
+@@ -1715,7 +1715,11 @@ impl<W: WorldModel + Clone> RerunJob<W> {
+         self.states.insert(self.copy.frame(), CopyState { world, image, vector });
+         // The pinned one (B1) stays whatever its age.
+         let pinned = self.pin.and_then(|p| self.states.range(..=p).next_back().map(|(k, _)| *k));
+-        thin_states(&mut self.states, self.copy.frame(), self.every, self.window, [pinned, None], |s| &s.image);
++        let window = self.window + usize::from(pinned.is_some_and(|k| self.states.range(k..).count() > self.window));
++        while self.states.len() > window {
++            let Some(k) = self.states.keys().copied().find(|k| Some(*k) != pinned) else { break };
++            self.states.remove(&k);
++        }
+         // What was fed is kept from the oldest state on that the copy itself goes back to: the pinned one, or one in the
+         // window. Two minutes of everybody's hands are tens of thousands of entries.
+         let window = Frame(self.copy.frame().0.saturating_sub(self.every.saturating_mul(self.window as u64)));

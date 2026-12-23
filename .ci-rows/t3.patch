@@ -1,0 +1,13 @@
+diff --git a/crates/pe-diverge/src/ladder.rs b/crates/pe-diverge/src/ladder.rs
+index 79382995325a4121a8f6a3933e033f98fba4d5c9..3a8a4381f2f14ea0acc6dd1ddf702beeed9696f6 100644
+--- a/crates/pe-diverge/src/ladder.rs
++++ b/crates/pe-diverge/src/ladder.rs
+@@ -542,7 +542,7 @@ impl Diverge {
+     ) -> Vec<Outgoing> {
+         for s in self.serving.values_mut() {
+             if std::mem::take(&mut s.offered) {
+-                s.moved = now;
++                let _ = (s, now);
+             }
+         }
+         self.name_served(replica, now);

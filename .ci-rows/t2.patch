@@ -1,0 +1,17 @@
+diff --git a/crates/pe-replica/src/replica.rs b/crates/pe-replica/src/replica.rs
+index d489504af573a82d471d5fe47729cb5e2c507541..e6e50205301d3f7953a91f77a5e7002e18c69d4d 100644
+--- a/crates/pe-replica/src/replica.rs
++++ b/crates/pe-replica/src/replica.rs
+@@ -4571,7 +4571,11 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         let below = |f: Option<Frame>| f.and_then(|f| self.rerun_states.range(..=f).next_back().map(|(g, _)| *g));
+         let pins = [below(self.rerun_followup), below(self.horizon)];
+         let every = u64::from(self.rate.hz()).max(1);
+-        crate::rerun::thin_states(&mut self.rerun_states, t, every, RERUN_STATES, pins, |s| &s.image);
++        let _ = (every, pins[1]);
++        while self.rerun_states.len() > 2 * RERUN_STATES {
++            let Some(g) = self.rerun_states.keys().copied().find(|g| Some(*g) != pins[0]) else { break };
++            self.rerun_states.remove(&g);
++        }
+         // The fold marks a state's frame only as it passes it: wind it back below the handed-over states, so the
+         // follow-up's base search can take them (else it starts below the earlier job's late entries, and the spans
+         // compound). The marks below stay: the set there is unchanged.

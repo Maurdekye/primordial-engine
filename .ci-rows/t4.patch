@@ -1,0 +1,13 @@
+diff --git a/crates/pe-diverge/src/ladder.rs b/crates/pe-diverge/src/ladder.rs
+index 79382995325a4121a8f6a3933e033f98fba4d5c9..65142fa289e7486ba4d5eae45741f7a1eff64c94 100644
+--- a/crates/pe-diverge/src/ladder.rs
++++ b/crates/pe-diverge/src/ladder.rs
+@@ -653,7 +653,7 @@ impl Diverge {
+     /// serves past their bounds: `t_join` since the offer, the peer's last request or the last movement of a reply to it,
+     /// and `t_serve` in all. Told again only when the list changes.
+     pub(crate) fn name_served(&mut self, replica: &mut dyn Replica, now: HostTime) {
+-        let (still, most) = (self.cfg.t_join, self.cfg.t_serve);
++        let (still, most) = (self.cfg.t_join_peer, self.cfg.t_serve);
+         self.serving.retain(|_, s| now <= s.moved.plus(still) && now <= s.first.plus(most));
+         let serving = &self.serving;
+         self.exports.retain(|k, e| serving.contains_key(&(k.0, e.root)));

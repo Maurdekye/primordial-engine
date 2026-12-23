@@ -650,7 +650,11 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
     on the job's thread when threaded.
   - **The job** (`RerunJob`) steps every fed entry: 120 frames fed an advance, never more than 240 ahead of its own
     frame (`RERUN_FEED_AHEAD`), so a long backlog read from the entry log on disk doesn't wait in its queue in memory. It keeps a state of its own
-    every second, the newest eight, and one more pinned for the next follow-up (B1, below). A change at or above its
+    every second: all of the last eight seconds, two for each doubling of the distance beyond that (the ring's rule;
+    at most 64 MB of moving bodies there), and one more pinned for the next follow-up (B1, below). The live line thins
+    the states a swap hands over in the same way. So a late change is re-run from at most about one and a half times as
+    far back as it lies. With the newest eight alone, one older than those went back to the last settled frame, and
+    while nothing settled every re-run was longer than the last. A change at or above its
     frame is fed to it. A change below it waits for one
     follow-up job (P6, below): the job is never rewound and never held. (`RerunJob` still restarts from its own
     state when fed a frame it passed, and `set_hold` remains; the replica no longer does either.)
@@ -2975,10 +2979,16 @@ The user's C5 (b): a member fetching history below its base never freezes. The i
   against it) ends the job as `history_mismatches`, with nothing changed. Once the root holds, `RerunStatus::history`
   reports it `checked` and `history_base_snapshot` gives the image's world snapshot; the driver re-bases agreement
   there, and the job is fed from the next advance on. Below the member's old base (the source's kept start when the
-  job began) agreement is still relinking: a frame there at or above the source's h waits, with no fault, up to 30 s
-  of present (`T_join`), then is fed as it stands, later links coming as changes; a frame the source answers `None`
+  job began) agreement is still relinking: a frame there at or above the source's h waits, with no fault, as long
+  as h moves. Once h has stood for 30 s of present (`T_join`) the rest of the gap is fed as it stands, with no wait at each
+  frame, later links coming as changes; a frame the source answers `None`
   for at or above its kept start waits too, and one below it is a dropped feed (@world-chunks; @api-eng's e2e run,
   where the first feed came before the relink and failed).
+- **A world taken** (divergence.md 4.2, 4.5d) is based the same way, but the driver re-bases agreement only once it is
+  live, so h can't move before its swap. The driver says so at the check (`Replica::history_is_taken`), and the job waits for
+  no h: agreement holds every frame from the image up, in memory or on disk. Without that, a member that hadn't settled
+  for longer than its memory reaches back (70 s) never settled again: the job waited for h and h for its swap.
+- **A roll-back that covers the changes a job runs for** drops the job, but never this one: it brings more than they do.
 - **The bundle-only diff** (S2 v1.35; coordinator ruling 2026-12-17, the pin): when pe-diverge accepts a take's
   offer at g it pins my state there (`Replica::keep_diff_base(Some(g))`): a copy-on-write clone of the ring's key at
   exactly g, as my live line stepped it (none a preview saved, none of a replaced line), with the entry set it stepped (its absolute heads). My line is then a few frames past g, inside the

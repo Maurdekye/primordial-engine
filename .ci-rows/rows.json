@@ -1,0 +1,133 @@
+{
+ "rows": [
+  {
+   "name": "pass 1 tip",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "95848bdbbccd3f7b4748c00aec71df1d391b4d5b",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--test",
+    "restore",
+    "--locked",
+    "--",
+    "a_late_change_is_re_run_from_near_it_though_nothing_has_settled_for_long",
+    "--exact",
+    "--nocapture"
+   ],
+   "patch": null
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "88c4f478d15d09afa9734d52e3e539173e8080ac",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--test",
+    "restore",
+    "--locked",
+    "--",
+    "a_late_change_is_re_run_from_near_it_though_nothing_has_settled_for_long",
+    "--exact",
+    "--nocapture"
+   ],
+   "fails": [
+    "a_late_change_is_re_run_from_near_it_though_nothing_has_settled_for_long"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "09025b4d4fe9fd0e5589563ebd2f3df9518a3936",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--test",
+    "restore",
+    "--locked",
+    "--",
+    "a_late_change_is_re_run_from_near_it_though_nothing_has_settled_for_long",
+    "--exact",
+    "--nocapture"
+   ],
+   "fails": [
+    "a_late_change_is_re_run_from_near_it_though_nothing_has_settled_for_long"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "cd755b7bc38b60daf89711aca92d09e2b2e33626",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--release",
+    "--locked",
+    "--test",
+    "image",
+    "--",
+    "an_image_offered_late_is_kept_for_a_joiner_that_asks_late",
+    "a_slow_pull_that_keeps_moving_completes"
+   ],
+   "fails": [
+    "an_image_offered_late_is_kept_for_a_joiner_that_asks_late"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "424541c76d09e70661094b99f2ddffb34d8b896d",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--release",
+    "--locked",
+    "--test",
+    "image",
+    "--",
+    "an_image_offered_late_is_kept_for_a_joiner_that_asks_late",
+    "a_slow_pull_that_keeps_moving_completes"
+   ],
+   "fails": [
+    "an_image_offered_late_is_kept_for_a_joiner_that_asks_late"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "pass 2 tip",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "95848bdbbccd3f7b4748c00aec71df1d391b4d5b",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--release",
+    "--locked",
+    "--test",
+    "image",
+    "--",
+    "an_image_offered_late_is_kept_for_a_joiner_that_asks_late",
+    "a_slow_pull_that_keeps_moving_completes"
+   ],
+   "patch": null
+  }
+ ]
+}
