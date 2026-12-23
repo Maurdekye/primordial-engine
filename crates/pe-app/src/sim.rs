@@ -18037,9 +18037,11 @@ pub(crate) mod tests {
     /// repair lane to B (the images) held for the first 96 s: every image B asks for comes too late, so each jump
     /// fails and is tried again every `JUMP_RETRY`, until B is past pe-agree's 70 s keep time behind. Once images
     /// arrive the next jump goes in from there: B's view skips more than 70 s at once, and nothing is voided, taken or
-    /// desynced.
+    /// desynced. The pair is compared again only once B, two frames a tick, is about 110 frames past the image: so the row
+    /// goes on for 16 s. With 14 s that came in its last ticks, and an image two frames older, from a machine whose A was
+    /// slower, came one tick too late.
     #[test]
-    #[cfg_attr(debug_assertions, ignore = "release only: two ball pits for 110 s of scripted time (--release)")]
+    #[cfg_attr(debug_assertions, ignore = "release only: two ball pits for 112 s of scripted time (--release)")]
     fn a_member_far_behind_past_the_keep_time_still_jumps_once_images_arrive() {
         let hz = u64::from(RATE.hz());
         let mut pair = SlowPair::new(41, [sweeping(), sweeping()]);
@@ -18047,8 +18049,19 @@ pub(crate) mod tests {
         let open = pair.at(96 * hz).0;
         pair.hub.hold.lock().expect("the holds").insert((a_key, b_key), (0, open));
         *pair.hub.hold_lane.lock().expect("the hold lane") = Some(Lane::Repair);
-        pair.drive(1..=110 * hz, |f| f.is_multiple_of(8), |_, _| {});
+        let mut compared = None;
+        let each = |f: u64, pair: &mut SlowPair| {
+            let near = |s: &pe_seams::PairState| matches!(s, pe_seams::PairState::InStep { at } if Some(at.0) >= pair.jumped_to);
+            if compared.is_none()
+                && pair.jumped_to.is_some()
+                && pair.sims[0].pair_states().iter().all(|p| near(&p.state))
+            {
+                compared = Some((f, pair.sims[1].replica.frame().0));
+            }
+        };
+        pair.drive(1..=112 * hz, |f| f.is_multiple_of(8), each);
         pair.say("far-behind row");
+        println!("far-behind row: jumped to {:?}, A's pair in step since (frame, B's) {compared:?}", pair.jumped_to);
         let b = pair.sims[1].stats();
         assert!(b.jumps_failed >= 1, "the held images failed jumps: {b:?}");
         assert!(b.jumps >= 1, "B jumped once they came: {b:?}");
