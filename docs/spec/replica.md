@@ -2884,6 +2884,22 @@ elsewhere.
   entries above it, and the asker's world stood still from there. An ask with nothing left to offer gets
   `HoldAt::Nothing`, and the asker takes a newer world (divergence.md 4.5c). `keeps` reads nothing and counts no
   miss (agreement.md 5). Test: `a_donor_offers_no_state_whose_following_entries_are_gone`.
+- **A world that goes on without what it lacks** (`Replica::start_over`, S2 v1.42). While the world lacks an action this
+  machine holds, or one whose re-run was lost, no state from there on is offered (`HoldAt::Lacking`). Where the driver
+  knows that nobody can give what's missing any more (divergence.md 4.5), this call ends that.
+  - **The newest own state becomes the start of a new history,** at its frame c, by the way an import goes in. The state is
+    the same, bit for bit. On each chain with actions it lacks, the head becomes the last one linked here and stamped below
+    c; the other heads are the state's own. What is stamped from c on is stepped as ever.
+  - **Why not only the heads:** the states before c were stepped without those actions, while the source goes on giving
+    them. A later re-run from such a state would step some of them after all, or find no state with the set it needs. So
+    none from before c is kept to re-run from, as after an import.
+  - Nothing played or shown is taken back. The outcomes below c aren't told any more, as after an import.
+  - **Refused, with nothing changed,** and to be tried again: while a re-run runs or is due, while an action it could still
+    step waits, or under the player's own code's preview. Refused for good: a world that came from nobody else, one whose
+    script's code is missing, and a last action that can't be read.
+  - Cost: root, transfer and image of the whole world, once, on the driver's thread.
+  - Tests: `a_world_started_over_is_served_and_steps_as_if_it_had_never_heard_of_what_it_lacks`,
+    `a_world_with_its_whole_history_is_not_started_over`.
 - **With `at_least`** (fix (a): a joiner's `Admit` stamp), no state below it is served. While the newest grid frame
   at or below the bound is under it, the answer is `HoldAt::NotYet { retry_after_frames }`.
   The same answer applies if both endpoints of the interval from `at_least` through the effective bound

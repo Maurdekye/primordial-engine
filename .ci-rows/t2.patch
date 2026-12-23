@@ -1,0 +1,16 @@
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index fc8e5316c36d7f67b77cc051701a6adeba88c079..d83d1477081592f2065b44073b78f421b992777a 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -3155,7 +3155,10 @@ impl Sim {
+         }
+         // Alone, this machine asks for a world again and again, the players who are gone and the one joining too. Only one
+         // that somebody has given may still bring the actions in: the others would keep whoever joins waiting for good.
+-        let given = self.image_join.as_ref().and_then(|r| r.joiner.as_ref()).is_some_and(|j| j.taken().is_some())
++        let given = self.image_join.is_some()
++            || self.history_check.is_some()
++            || self.take_waiting.is_some()
++            || self.image_join.as_ref().and_then(|r| r.joiner.as_ref()).is_some_and(|j| j.taken().is_some())
+             || (self.history_check.as_ref())
+                 .is_some_and(|c| c.swaps.is_some() && (c.base.is_some() || c.pending.is_some() || c.taken.is_some()));
+         if alone == crate::image::Alone::Maybe || given {

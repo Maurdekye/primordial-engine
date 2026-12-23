@@ -1,0 +1,21 @@
+diff --git a/crates/pe-replica/src/replica.rs b/crates/pe-replica/src/replica.rs
+index 93ba8603b7aeb07277417ac460a9ce567861f35b..e1133a40b24a5f1aa22fc0f1a23e1e45f20a2038 100644
+--- a/crates/pe-replica/src/replica.rs
++++ b/crates/pe-replica/src/replica.rs
+@@ -7068,7 +7068,15 @@ impl<W: WorldModel> ReplicaImpl<W> {
+             Cut { at: CutRef { line: pe_seams::LineId::origin(), height: u64::MAX, frame: c }, heads: heads.clone() };
+         // What was played and shown until now was this history's: none of it is taken back.
+         let (played, acts) = (self.retract.len(), self.acts_retract.len());
+-        self.start_from_import(&cut, root, image, held, source);
++        let _ = (image, held);
++        self.import_heads = cut.heads.iter().map(|h| (h.chain, h.seq)).collect();
++        self.import_chain_heads = cut.heads.clone();
++        self.reset_lacked_read();
++        self.lacked.clear();
++        self.lacked_members.clear();
++        self.rerun_lost = None;
++        self.sig_heads.clear();
++        self.publish();
+         self.retract.truncate(played);
+         self.acts_retract.truncate(acts);
+         self.told_members = None;

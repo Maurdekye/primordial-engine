@@ -1,0 +1,14 @@
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index fc8e5316c36d7f67b77cc051701a6adeba88c079..78acab4529257bb2bc6f3a92b68bdadb01886dfe 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -3113,7 +3113,8 @@ impl Sim {
+         self.asked_alone = Some((first, now));
+         let asked = since(first);
+         let others = self.agree.present().into_iter();
+-        let others = others.filter(|k| Some(*k) != me && !joining.contains(k));
++        let asks = |k: &MemberKey| self.diverge.as_ref().is_some_and(|d| d.d.image_ask(*k).is_some());
++        let others = others.filter(|k| Some(*k) != me && !joining.contains(k) && !asks(k));
+         let alone = crate::image::left_alone(others.map(|k| self.agree.last_heard(k).map(since)), asked);
+         if alone == crate::image::Alone::No {
+             self.asked_alone = None;

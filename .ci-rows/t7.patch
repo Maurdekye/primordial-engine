@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/responding.rs b/crates/pe-app/src/responding.rs
+index 18e946591e107e368095da4271555eec76ff8b41..d777d7448f859ed2fcefb29b8b2d4f0d7a1f91a8 100644
+--- a/crates/pe-app/src/responding.rs
++++ b/crates/pe-app/src/responding.rs
+@@ -161,7 +161,7 @@ impl Joining {
+                 } else {
+                     continue;
+                 };
+-                if self.keys.get(&other).is_some_and(|(_, let_in)| f >= *let_in) {
++                if self.keys.get(&other).is_some_and(|(_, let_in)| f >= *let_in || f < *let_in) {
+                     self.keys.remove(&other);
+                 }
+             }

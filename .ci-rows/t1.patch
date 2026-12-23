@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index fc8e5316c36d7f67b77cc051701a6adeba88c079..d0cbdd3a7008c6e94665d48e874f86dbe6c3c164 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -3146,7 +3146,7 @@ impl Sim {
+     ///
+     /// `Some(true)`: it did. `Some(false)`: not yet, ask again. `None`: it isn't for this machine to do.
+     fn start_over(&mut self, why: pe_seams::Lacking, now: HostTime) -> Option<bool> {
+-        if why == pe_seams::Lacking::ModuleGone || self.importing() || self.leaving != Leaving::Staying {
++        if why != pe_seams::Lacking::ModuleGone || self.importing() || self.leaving != Leaving::Staying {
+             return None;
+         }
+         let alone = self.nobody_else(now);

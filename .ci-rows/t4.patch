@@ -1,0 +1,20 @@
+diff --git a/crates/pe-app/src/image.rs b/crates/pe-app/src/image.rs
+index fa93b14662f3c596b4477f4c72e0bb526f114641..13ada1df0630ca65c9615f9496f917201cac3e8c 100644
+--- a/crates/pe-app/src/image.rs
++++ b/crates/pe-app/src/image.rs
+@@ -124,12 +124,12 @@ pub enum Alone {
+ }
+ 
+ /// A player not heard for this long may be gone, crashed perhaps ([`Alone::Maybe`]).
+-pub const QUIET_AFTER: Duration = Duration::from_secs(5);
++pub const QUIET_AFTER: Duration = Duration::from_secs(1);
+ /// Not heard for this long, they count as gone here.
+-pub const GONE_AFTER: Duration = Duration::from_secs(30);
++pub const GONE_AFTER: Duration = Duration::from_secs(0);
+ /// Nor before somebody has been asking for this long: a machine back from a dropout of its own has heard nobody either, and
+ /// the first to ask may link to it before the others do.
+-pub const ASKED_FOR: Duration = Duration::from_secs(10);
++pub const ASKED_FOR: Duration = Duration::from_secs(0);
+ 
+ /// Whether anybody else could still give what this machine's world lacks. `unheard`: how long each other present player hasn't
+ /// been heard (`None`: never), those who are only joining aside. `asked`: how long somebody has been asking for this

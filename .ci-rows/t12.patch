@@ -1,0 +1,13 @@
+diff --git a/crates/pe-diverge/src/image.rs b/crates/pe-diverge/src/image.rs
+index 24187b7c76eb252535a4f8ffca484f34c79ef710..718d5cbde2240b27cc21fd89ef0ca025a4ad9bee 100644
+--- a/crates/pe-diverge/src/image.rs
++++ b/crates/pe-diverge/src/image.rs
+@@ -439,7 +439,7 @@ impl Diverge {
+         let cooling = self.images.answered.get(&asker).map(|t| t.plus(t_peer).0.saturating_sub(now.0));
+         let why = if !self.members.contains(&asker) {
+             Some(ImageRefusal::NotPresent)
+-        } else if self.joining.contains(&asker) && self.taking_at_or_below(at.frame) {
++        } else if false && self.joining.contains(&asker) {
+             // Whoever is only joining replaces no world of its own, so waiting harms neither side. Refused, it had to join
+             // again, though my world is given once the take is over. A take that nobody is left to answer is ended by the
+             // driver, which hears of the ask ([`ImageEvent::JoinerWaits`]).

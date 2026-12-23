@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index fc8e5316c36d7f67b77cc051701a6adeba88c079..05391eeb8e85a33400595fe29075c5b8ce497095 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -2987,7 +2987,7 @@ impl Sim {
+             }
+         }
+         // A joiner asks for a state some seconds back, and from before it started over this machine has none to give.
+-        if let Some(from) = self.given_from.filter(|f| at_least.is_some() && at_or_below < *f)
++        if let Some(from) = self.given_from.filter(|f| at_least.is_some() && at_or_below < *f && f.0 == 0)
+             && r == pe_seams::HoldAt::Nothing
+         {
+             return self.not_yet(askers, from.0 - at_or_below.0);

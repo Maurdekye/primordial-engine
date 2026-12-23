@@ -1,0 +1,14 @@
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index fc8e5316c36d7f67b77cc051701a6adeba88c079..04bcf4223a07066da34844bd1043270360aa29ae 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -3126,9 +3126,6 @@ impl Sim {
+     /// it is then. Not while a state is being put together for somebody: the replica would drop that, and they'd wait for it
+     /// for good (@engine-architect, @design-reviewer). The next ask comes within two seconds.
+     fn joiner_waits(&mut self, at_or_below: Frame, now: HostTime) {
+-        if self.hold_waiters.is_some() {
+-            return;
+-        }
+         let s = self.replica.rerun_status();
+         let entries = s.lacked_from.map(|f| (f, pe_seams::Lacking::Entries));
+         let why = entries.or(s.lost.map(|f| (f, pe_seams::Lacking::LostRerun)));
