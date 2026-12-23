@@ -2297,6 +2297,8 @@ mod tests {
     #[test]
     fn an_older_version_s_home_moves_into_home_bin_and_stays_as_it_was() {
         older_home_moves("0.2.0", V0_2_0);
+        // This one the released v0.2.1 program saved itself.
+        older_home_moves("0.2.1", include_bytes!("../../pe-world/tests/data/home-v0.2.1.bin"));
     }
 
     fn older_home_moves(version: &str, old: &[u8]) {
