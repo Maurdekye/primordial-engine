@@ -113,7 +113,7 @@ fn measure(name: &str, mut pw: PhysicsWorld, stir: fn(&mut PhysicsWorld, u64)) {
             let new: usize = g
                 .groups
                 .iter()
-                .filter(|(k, s)| !prev.as_ref().and_then(|p| p.groups.get(*k)).is_some_and(|o| Arc::ptr_eq(o, s)))
+                .filter(|(k, s)| !prev.as_ref().and_then(|p| p.groups.get(k)).is_some_and(|o| Arc::ptr_eq(o, s)))
                 .map(|(_, s)| s.group().bytes())
                 .sum();
             whole += w;
@@ -171,7 +171,7 @@ fn measure_ring(name: &str, mut pw: PhysicsWorld, stir: fn(&mut PhysicsWorld, u6
                     };
                     g.groups
                         .iter()
-                        .filter(|(k, s)| !p.and_then(|p| p.groups.get(*k)).is_some_and(|o| Arc::ptr_eq(o, s)))
+                        .filter(|(k, s)| !p.and_then(|p| p.groups.get(k)).is_some_and(|o| Arc::ptr_eq(o, s)))
                         .map(|(_, s)| s.group().bytes())
                         .sum()
                 }
