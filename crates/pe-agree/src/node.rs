@@ -1199,6 +1199,16 @@ const RANGE_GIVE_UP: u32 = 5;
 /// This long after a claim was given up it counts again, if its voter still makes it, and is asked for anew. A lying voter
 /// costs a round of [`RANGE_GIVE_UP`] asks every 25 s or so.
 const CLAIM_AGAIN_NS: i64 = 10_000_000_000;
+/// How long an ask for what was missed during an absence waits before its first repeat, and [`MISSED_DOUBLINGS`] times
+/// twice as long after that. Its answers are many and long, and queue up on the way: asked again after
+/// [`NodeConfig::fetch_retry_ns`], the same entries came twice and held up the rest. On a line of 100 KB a second with 150 ms
+/// and 1 % loss, 145 s for two minutes missed instead of 227 [V, one run in pe-net's core test]. With [`RANGE_GIVE_UP`] asks
+/// a claim there is given up after 18 s.
+const MISSED_RETRY_NS: i64 = 2_000_000_000;
+const MISSED_DOUBLINGS: u32 = 1;
+/// That holds as long as more than this much of a chain is missing, in seconds: for a short hiccup, and for the last piece of
+/// a long absence, half a second is as right as in play.
+const MISSED_MIN_S: u64 = 5;
 /// A gap is asked for by range only once it has lasted this long (a reorder in flight closes sooner).
 const GAP_WAIT_NS: i64 = 150_000_000;
 /// How long a hinted fetch stays asked for before it is dropped.
@@ -3273,7 +3283,7 @@ impl Node {
             let count = (end - next).min(MAX_FETCH as u64).min(room.max(1)) as u32;
             let tries = match self.range_asked.get(key) {
                 Some(&(f, at, t)) if f == next => {
-                    if now.saturating_sub(at) < self.cfg.fetch_retry_ns << t.min(4) {
+                    if now.saturating_sub(at) < self.ask_again_ns(key, t) {
                         continue;
                     }
                     // Only a vote claims the gap (no checked entry beyond it), and nobody answered: forget the claim.
@@ -3350,6 +3360,18 @@ impl Node {
                 self.vote_high.remove(&k);
             }
         }
+    }
+
+    /// How long the ask for `key`'s gap waits for its answer before it is made again, after `tries` repeats.
+    fn ask_again_ns(&self, key: &ChainKey, tries: u32) -> i64 {
+        // Part of an absence: the author's link was silent, and what is linked of its chain ends well before it was back. With
+        // nothing linked of it, it begins no earlier than its author's membership.
+        let from = || self.pred_high.get(key).copied().unwrap_or_else(|| self.opened_at(&key.author));
+        let least = MISSED_MIN_S * u64::from(self.rate_hz);
+        if self.outage_mark.get(&key.author).is_some_and(|mark| from().0.saturating_add(least) < mark.0) {
+            return MISSED_RETRY_NS << tries.min(MISSED_DOUBLINGS);
+        }
+        self.cfg.fetch_retry_ns << tries.min(4)
     }
 
     /// The holes of `key`'s chain from seq `from` up to its highest known seq (`range_high`): each run of seqs neither

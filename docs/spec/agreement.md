@@ -465,6 +465,12 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
       doubling. The wait keeps an entry merely reordered in flight from being fetched twice; a gap that moves (the
       chain still growing) restarts it. The answer is charged to the budget like any entry. Refusals, unchecked drops
       and network loss heal the same way.
+      - **When an ask is made again.** In play after 0.5 s, then 1, 2, 4 and 8 s. For what was missed during an absence, a
+        gap that starts more than 5 s below the author's outage mark (`MISSED_MIN_S`), after 2 s and then every 4 s
+        (`MISSED_RETRY_NS`). A gap starts at the chain's last entry here, or with nothing of it here at its author's
+        admission. The answers are many and long and queue up on the way, so an ask made again after 0.5 s brought the same
+        entries twice. Measured in pe-net's core test for two minutes missed, one run each [V]: on a line of 100 KB a second
+        with 150 ms and 1 % loss 145 s instead of 227, on an ordinary one the same.
       - **Serving is budgeted** per requester, at one author's rate and burst across all the chains it asks for:
         an answer is cut short to what the requester's bucket holds, and the requester asks again. A member asking
         over and over, for any chains, gets back about one author's stream in all (measured [V]: 1,199 entries in
@@ -483,7 +489,8 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
         nobody settled any more.
       - **A vote's heads are a claim, not evidence.** Only a checked entry, which only its author can sign, raises
         what a member knows of a chain for good. A seq named only by a vote's heads is asked for, and forgotten once
-        its asks run out unanswered (five, about 15 s); that voter's claims on that chain are then ignored for 10 s
+        its asks run out unanswered (five, about 15 s, or 18 s for what was missed during an absence); that voter's claims on that chain are then ignored
+        for 10 s
         (`CLAIM_AGAIN_NS`), or until the chain's checked seq reaches the forgotten claim. If the voter still makes the
         claim after that, it is asked for anew. An honest voter may have had no room to answer (above), and when a player
         left while another was cut off, one voter alone may hold the end of its chain and its `Leave`. Ignored for good, as
