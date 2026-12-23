@@ -34,7 +34,7 @@ pub(crate) fn region_of(pos: Pos, radius: f64) -> Region {
     let level = if size > 16.0 { level(size) } else { level(size * TINY).min(ORDINARY) };
     let level = if size.is_finite() { level } else { 0 };
     let cell = pos.cell(level).expect("a level within the supported ones");
-    Region { cell, huge: !(size <= CHUNK) }
+    Region { cell, huge: size > CHUNK || size.is_nan() }
 }
 
 impl Region {
