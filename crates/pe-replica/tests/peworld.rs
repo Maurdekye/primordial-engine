@@ -1213,8 +1213,7 @@ fn full_import(donor: &mut ReplicaImpl<PeWorld>, s: &mut Source, cut: &Cut) -> C
     // signed frame.
     let (frame, root, heads) = donor.hold_at(cut.at.frame, s).expect("the donor's state");
     let cut = &Cut { at: CutRef { frame, ..cut.at }, heads };
-    let mut keys: Vec<LeafKey> =
-        donor.world().world().store().objects().iter().map(|&id| LeafKey::Object(id)).collect();
+    let mut keys: Vec<LeafKey> = donor.world().world().store().objects().map(LeafKey::Object).collect();
     keys.extend((0..pe_world::tree::table::COUNT as u8).map(LeafKey::Table));
     keys.push(LeafKey::Config);
     let records = donor.tree(&root).expect("held").export(&keys);
@@ -1373,9 +1372,9 @@ fn a_cut_s_root_leaves_every_leaf_cached_and_true() {
     let mut r = replica();
     r.advance(Frame(64), &mut s);
     let world = r.world().world();
-    let objects = world.store().objects();
+    let mut objects = world.store().objects();
     assert_eq!(objects.len(), 3, "the floor and two balls");
-    assert!(objects.iter().all(|&id| world.store().cached_hash(id).is_some()), "every leaf is cached at the cut");
+    assert!(objects.all(|id| world.store().cached_hash(id).is_some()), "every leaf is cached at the cut");
     assert!(world.verify_tree_cache(DomainId(0)).is_ok(), "and every cached leaf is its rows' hash");
 }
 
@@ -2385,7 +2384,7 @@ fn a_grab_hold_and_throw_write_only_the_physics_table_s_fields() {
         let after = r.world().world().store();
         moved |= only_physics_writes(&before, after, &[hand]).unwrap_or_else(|e| panic!("frame {f}: {e}"));
         let state = pe_world::components::ids::BODY_STATE;
-        cut |= before.column_raw(state) != after.column_raw(state);
+        cut |= !before.same_rows(after, state);
     }
     assert!(moved, "the ball was lifted and thrown");
     assert!(cut, "the moving ball's BodyState changes at cut frames");
@@ -2405,20 +2404,19 @@ fn only_physics_writes(
     let mut moved = false;
     for d in after.registry().iter() {
         let c = d.id();
-        let (old, new) = (before.column_raw(c), after.column_raw(c));
-        if old == new || also.contains(&c) || table.writes.contains(&(c, pe_logic::run::WHOLE)) {
+        if before.same_rows(after, c) || also.contains(&c) || table.writes.contains(&(c, pe_logic::run::WHOLE)) {
             continue;
         }
         let written: Vec<u32> = table.writes.iter().filter(|f| f.0 == c).map(|f| f.1).collect();
-        if written.is_empty() || old.0 != new.0 {
+        let (old, new) = (before.rows(c), after.rows(c));
+        if written.is_empty() || !old.clone().map(|r| r.0).eq(new.clone().map(|r| r.0)) {
             return Err(format!("{} changed, and the physics table doesn't list it", d.name()));
         }
-        let size = d.size();
-        for (k, o) in new.0.iter().enumerate() {
+        for ((_, was), (o, is)) in old.zip(new) {
             for (i, f) in d.fields().iter().enumerate() {
-                let at = k * size + f.offset as usize;
+                let at = f.offset as usize;
                 let len = (f.kind.size() * f.count) as usize;
-                if old.1[at..at + len] != new.1[at..at + len] {
+                if was[at..at + len] != is[at..at + len] {
                     if !written.contains(&(i as u32)) {
                         return Err(format!(
                             "{}.{} of {o:?} changed, and the physics table doesn't list it",
@@ -5529,6 +5527,45 @@ fn a_change_the_kept_view_missed_is_found_by_looking_round() {
             assert_eq!((wrong(&v), v.counters.missed, r.whole_views()), (0, 2, 2 + k), "gone: {gone}");
         }
     }
+}
+
+/// An object that moves in every view keeps its last entry at a new place in each, so one kept wrong would stay so for as
+/// long as it moves: looking round finds it too. The move itself is no fault.
+#[test]
+fn a_moving_object_the_kept_view_has_wrong_is_found_by_looking_round() {
+    const BALL: u128 = 1_300;
+    let mut w = genesis();
+    for n in 0..60 {
+        w.create(oid(1_000 + n), None, keys().key(0), GENESIS).expect("an object");
+        w.insert(oid(1_000 + n), Transform::at(pos(n as f64, 5.0, 9.0))).expect("its place");
+        w.insert(oid(1_000 + n), cuboid([0.1; 3])).expect("its shape");
+    }
+    w.create(oid(BALL), None, keys().key(0), GENESIS).expect("a ball");
+    w.insert(oid(BALL), Transform::at(pos(0.0, 300.0, 0.0))).expect("its place");
+    w.insert(oid(BALL), dynamic()).expect("its body");
+    w.insert(oid(BALL), sphere(0.25)).expect("its shape");
+    let mut config = config();
+    config.check_kept_view = false;
+    let mut r = ReplicaImpl::new(PeWorld::new(w, DomainId(0)), config).expect("a replica");
+    let mut none = Source::default();
+    let mut on = |r: &mut ReplicaImpl<PeWorld>| {
+        let before = r.view().object(oid(BALL)).expect("the ball").pos;
+        r.advance(Frame(r.view().frame.0 + 1), &mut none);
+        let v = r.view();
+        let ball = v.object(oid(BALL)).expect("the ball");
+        assert_ne!(ball.pos, before, "it falls");
+        (ball.radius, v.counters.missed)
+    };
+    let round = r.view().objects.len() / 4 + 1;
+    let radius = r.view().object(oid(BALL)).expect("the ball").radius;
+    for _ in 0..2 * round {
+        assert_eq!(on(&mut r), (radius, 0));
+    }
+    r.spoil_view(oid(BALL), false);
+    let seen: Vec<(f32, u32)> = (0..round).map(|_| on(&mut r)).collect();
+    let found = seen.iter().position(|s| s.1 == 1).expect("found within a round");
+    assert!(seen[..found].iter().all(|s| *s == (radius + 1.0, 0)), "wrong until then: {seen:?}");
+    assert!(seen[found..].iter().all(|s| *s == (radius, 1)), "right from then on, and counted once: {seen:?}");
 }
 
 const GROUP: u128 = 70;

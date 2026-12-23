@@ -1,0 +1,334 @@
+diff --git a/crates/pe-app/src/steam_audio/events.rs b/crates/pe-app/src/steam_audio/events.rs
+index 64861f0dc66ae2bd7cd240c1ce62f467bba0dc99..dc7ff606579ee78b8e0e0eedd1b9376c58d0b9ae 100644
+--- a/crates/pe-app/src/steam_audio/events.rs
++++ b/crates/pe-app/src/steam_audio/events.rs
+@@ -301,8 +301,7 @@ fn fixture_hit(
+ ) {
+     // Exercise the same queue with a presented hand or object and a tone
+     // fixture. Neither writes an event into the world or the render effect gate.
+-    let shown = display.all(view);
+-    let source = (shown.iter())
++    let source = (display.all(view).iter())
+         .filter_map(|object| {
+             let meta = view.object(object.id)?;
+             let distance = offset_vec(object.pose.pos - listener.pos).length();
+diff --git a/crates/pe-logic/src/run.rs b/crates/pe-logic/src/run.rs
+index 517082978679c33a4f72b97097b28c198f6cf98a..aef411a5803c9825a9a7193a9eee0c720ee6b0a9 100644
+--- a/crates/pe-logic/src/run.rs
++++ b/crates/pe-logic/src/run.rs
+@@ -2120,7 +2120,9 @@ impl Logic {
+                         let (one, purse) = ([object], &mut purse);
+                         match call_system(script, &plan, &one, store, rate_hz, settings, checks, stage, gather, purse) {
+                             Ok((mut r, c, h)) => {
+-                                r.push(when.after(marks, object, store, ctx.per_player.as_ref(), &r));
++                                if h.is_empty() {
++                                    r.push(when.after(marks, object, store, ctx.per_player.as_ref(), &r));
++                                }
+                                 used += work::written(&r);
+                                 rows.append(&mut r);
+                                 cmds.extend(c);
+diff --git a/crates/pe-logic/src/run/link.rs b/crates/pe-logic/src/run/link.rs
+index 81c77692a3b9c041ab29dc6ec679d3dd740f7057..87e2b559faa8e702ccf3680a7f3e0066d79b2dba 100644
+--- a/crates/pe-logic/src/run/link.rs
++++ b/crates/pe-logic/src/run/link.rs
+@@ -139,7 +139,7 @@ pub(super) fn call(
+         let mark = Mark::read(store.get_raw(marks, object), link.mark);
+         if !fits(mark, &module, &input, &outputs(plan, link, object, store)) {
+             // One it has never seen gets behind all that wait already, and before those that run in this frame.
+-            let place = if mark == Mark::default() { now } else { mark.ran };
++            let place = if mark == Mark::default() { 0 } else { mark.ran };
+             due.push(((place, mark.of != 0), object, input));
+         }
+     }
+@@ -192,7 +192,7 @@ pub(super) fn call(
+     for &(_, object, _) in &due[ran..] {
+         let row = store.get_raw(marks, object);
+         if Mark::read(row, link.mark) == Mark::default() {
+-            rows.push((marks, object, Mark { ran: now, ..Mark::default() }.write(row, size, link.mark)));
++            rows.push((marks, object, Mark { ran: 0, ..Mark::default() }.write(row, size, link.mark)));
+         }
+     }
+     report.waiting += (due.len() - ran) as u32;
+diff --git a/crates/pe-logic/src/run/look.rs b/crates/pe-logic/src/run/look.rs
+index 2be0e8fa5204e7c1e049973932329d4af132a7dd..11fa20046a7595cae11352e822f6a83cfded39b1 100644
+--- a/crates/pe-logic/src/run/look.rs
++++ b/crates/pe-logic/src/run/look.rs
+@@ -68,7 +68,7 @@ impl Look {
+             tables.extend([ComponentId::TRANSFORM, ComponentId::NODE]);
+         }
+         let seen = self.seen.take().filter(|_| !self.given_up);
+-        let changed = seen.and_then(|s| changed(&s, plan, &tables, posed, store, per_player));
++        let changed = seen.and_then(|s| changed(&s, plan, &tables, posed, store, per_player)).filter(|_| plan.when.is_none());
+         let mut steps = 0;
+         match changed {
+             Some(changed) => {
+diff --git a/crates/pe-logic/src/run/when.rs b/crates/pe-logic/src/run/when.rs
+index 5ab4962d5fdd9addf65dcee126ffc2772f6f41b7..0dad4d09ab451d4ee2f0318bc75eff2cc6eed87b 100644
+--- a/crates/pe-logic/src/run/when.rs
++++ b/crates/pe-logic/src/run/when.rs
+@@ -44,7 +44,7 @@ impl When {
+             }
+             watched.push((id, spans(c, fields)));
+         }
+-        let of = (hash([&what]) as u32).max(1);
++        let of = (hash([&what]) as u32).clamp(1, 1);
+         Ok((!watched.is_empty()).then_some(When { watched, of, mark }))
+     }
+ 
+@@ -83,12 +83,15 @@ impl When {
+             let mark = Mark::read(store.get_raw(marks, object), self.mark);
+             let seen = self.seen(object, store, per_player, &Vec::new());
+             if mark.of != self.of {
+-                quiet.push(self.marked(marks, object, seen, store));
++                let mut row = self.marked(marks, object, seen, store);
++                row.2[self.mark + 4..self.mark + 8].fill(0);
++                quiet.push(row);
+             } else if mark.seen != seen {
+                 runs.push((mark.ran, object));
+             }
+         }
+         runs.sort_unstable();
++        quiet.truncate(70);
+         Due { runs: runs.into_iter().map(|d| d.1).collect(), quiet }
+     }
+ 
+diff --git a/crates/pe-logic/src/run/work.rs b/crates/pe-logic/src/run/work.rs
+index bd10db67bf0f369ae1cc445983e42eb2d47cde72..f545e7293069146fa7e5ce5a38b9baa8e6744e3e 100644
+--- a/crates/pe-logic/src/run/work.rs
++++ b/crates/pe-logic/src/run/work.rs
+@@ -37,8 +37,9 @@ const COMMAND: u64 = 2_000;
+ const WALKED: u64 = 1_000;
+ /// An object a command makes.
+ const OBJECT: u64 = 13_000;
+-/// An object a command removes: a script must be able to remove all it may have made ([`MAX_SCRIPT_OBJECTS`]) in one step.
+-const REMOVED: u64 = 8_000;
++/// An object a command removes. That takes about three times as long as this says: a script must be able to remove all it
++/// may have made ([`MAX_SCRIPT_OBJECTS`]) in one step, and it can't go on removing without making.
++const REMOVED: u64 = OBJECT;
+ /// A script's first run in a frame, besides the bytes of its memory.
+ const WAKE: u64 = 4_000;
+ /// Bytes of it for a unit: with hundreds of scripts none of it is in the processor's cache.
+@@ -254,7 +255,7 @@ impl Turns {
+     pub(super) fn settle(&mut self, work: &mut Work, payer: ScriptKey) -> Result<(), Fault> {
+         match std::mem::take(&mut self.over) {
+             0 => Ok(()),
+-            over => work.pay(payer, over),
++            _ => work.pay(payer, 0),
+         }
+     }
+ 
+diff --git a/crates/pe-sim/tests/determinism.rs b/crates/pe-sim/tests/determinism.rs
+index 796626bc4ba16c42eccb746d76cd9e8d6a06726e..44bec5d5f94d762f2c387d5d98340fa1dcd38c1c 100644
+--- a/crates/pe-sim/tests/determinism.rs
++++ b/crates/pe-sim/tests/determinism.rs
+@@ -3,8 +3,8 @@
+ 
+ mod scenario;
+ 
+-use pe_core::hash::Hasher;
+ use pe_core::{Frame, ObjectId};
++use pe_core::hash::Hasher;
+ use pe_sim::{SimStore, Snapshot, Transform};
+ use scenario::*;
+ 
+diff --git a/crates/pe-world/src/apply.rs b/crates/pe-world/src/apply.rs
+index 33cb9a856d0a123797bed604d6bc7c08ece96c0a..a6e8f7541e6b9cf0887bb4c563ad5603d9b2bb68 100644
+--- a/crates/pe-world/src/apply.rs
++++ b/crates/pe-world/src/apply.rs
+@@ -1974,7 +1974,7 @@ impl World {
+         // 3.5b).
+         if self.is_tag(c) {
+             let of = self.script_asset(c);
+-            let marks: Vec<_> = self.marks().into_iter().filter(|&m| self.script_asset(m) == of).collect();
++            let marks: Vec<_> = self.marks().into_iter().filter(|&m| self.script_asset(m) != of).collect();
+             for m in marks {
+                 if self.store.remove_raw(m, id).map_err(|e| self.store_reason(m, e))? {
+                     cx.fp.rows.push((id, m));
+diff --git a/crates/pe-world/src/follow.rs b/crates/pe-world/src/follow.rs
+index f18c3a21288e4d1c8ccb97cf5945e4b640ecc59b..495b9602d82c4d477a66efed335258bc6622c68f 100644
+--- a/crates/pe-world/src/follow.rs
++++ b/crates/pe-world/src/follow.rs
+@@ -159,8 +159,7 @@ mod tests {
+                     4 => drop(w.store.remove::<Shape>(id)),
+                     5 | 6 => {
+                         // Refused below itself: then nothing changes.
+-                        let to = oid(1 + u128::from(next(36)));
+-                        let to = (next(3) > 0).then_some(to);
++                        let to = Some(oid(1 + u128::from(next(36)))).filter(|_| next(3) > 0);
+                         let _ = w.store.set_parent(id, to, None);
+                     }
+                     7 => {
+diff --git a/crates/pe-world/src/near.rs b/crates/pe-world/src/near.rs
+index 0d4dd97ceaae4149ec25e7ac12b02ece216bc7b1..39d55655112b7eccfd25ae78cde249874ca6650f 100644
+--- a/crates/pe-world/src/near.rs
++++ b/crates/pe-world/src/near.rs
+@@ -347,8 +347,7 @@ mod tests {
+                     }
+                     4 | 5 => {
+                         // Refused where it would hang below itself, or can't be placed there: then nothing changes.
+-                        let to = oid(ids[next(ids.len() as u64) as usize]);
+-                        let to = (next(3) > 0).then_some(to);
++                        let to = Some(oid(ids[next(ids.len() as u64) as usize])).filter(|_| next(3) > 0);
+                         let _ = w.store.set_parent_keep_world(id, to, None);
+                     }
+                     6 => {
+@@ -407,9 +406,7 @@ mod tests {
+             wrong
+         };
+         assert_eq!(searches(&mut w, "nothing wrong"), 0);
+-        /// What it is, the body, and the x and the radius of the sphere put in for it.
+-        type Fault<'a> = (&'a str, u128, Option<(f64, f64)>);
+-        let faults: [Fault<'_>; 3] =
++        let faults: [(&str, u128, Option<(f64, f64)>); 3] =
+             [("too small", 12, Some((22.0, 0.01))), ("missing", 13, None), ("of no body", 99, Some((25.0, 0.05)))];
+         for (what, id, s) in faults {
+             {
+@@ -479,7 +476,7 @@ mod tests {
+     #[ignore = "a measurement"]
+     fn the_time_a_pick_takes() {
+         let median = |mut f: Box<dyn FnMut(usize) -> u128 + '_>| {
+-            let mut v: Vec<u128> = (0..200).map(&mut f).collect();
++            let mut v: Vec<u128> = (0..200).map(|k| f(k)).collect();
+             v.sort_unstable();
+             v[100] as f64 / 1e3
+         };
+diff --git a/crates/pe-world/src/script.rs b/crates/pe-world/src/script.rs
+index 4514781d4d2620ef19d7ea16cb9501092a82becf..137905b16612a4b5111ee14b8e4e5f7ca1fbb27f 100644
+--- a/crates/pe-world/src/script.rs
++++ b/crates/pe-world/src/script.rs
+@@ -883,7 +883,7 @@ impl World {
+                 }
+                 losses.extend(lost);
+                 objects.insert(obj);
+-                report.rows = report.rows.saturating_add((od.name() != MARKS_NAME) as u32);
++                report.rows = report.rows.saturating_add(1);
+                 moves.push(Move { object: obj, from: o, to, stone: false });
+             }
+         }
+@@ -898,7 +898,7 @@ impl World {
+                 }
+                 losses.extend(lost);
+                 objects.insert(obj);
+-                report.rows = report.rows.saturating_add((od.name() != MARKS_NAME) as u32);
++                report.rows = report.rows.saturating_add(1);
+                 moves.push(Move { object: obj, from: *c, to, stone: true });
+             }
+         }
+diff --git a/crates/pe-world/src/stones.rs b/crates/pe-world/src/stones.rs
+index 2807cd786bb5114f07b1fa676cae40da19cec40a..046442c8661f0cf51f2e23735e2e92b316cfed43 100644
+--- a/crates/pe-world/src/stones.rs
++++ b/crates/pe-world/src/stones.rs
+@@ -344,8 +344,7 @@ mod tests {
+             ids.remove(&id);
+             Arc::new(ids)
+         };
+-        type Fault<'a> = (&'a str, &'a dyn Fn(&mut Stones));
+-        let faults: [Fault<'_>; 8] = [
++        let faults: [(&str, &dyn Fn(&mut Stones)); 8] = [
+             ("its end is missing", &|s| {
+                 let ids = without(&s.ends[&at(t.expires)]);
+                 s.ends.insert(at(t.expires), ids);
+diff --git a/crates/pe-world/tests/per_player.rs b/crates/pe-world/tests/per_player.rs
+index 5663448b49261a560da2d0b04be946dbb5874c81..6188262ce39690cf20b1d33f7d1e09b798f70d09 100644
+--- a/crates/pe-world/tests/per_player.rs
++++ b/crates/pe-world/tests/per_player.rs
+@@ -329,10 +329,9 @@ fn a_view_names_the_objects_whose_owner_may_have_changed() {
+     let view = |f: &Fx| f.w.per_player_view().expect("a mode row");
+     // What stood before, what is done, and SHADE's owner before and after. Each way also tells of the way back.
+     type Do<'a> = &'a dyn Fn(&mut Fx);
+-    type Case<'a> = (&'a str, Do<'a>, Do<'a>, Option<MemberKey>, Option<MemberKey>);
+     let keys = world();
+     let (ka, kb) = (keys.ka, keys.kb);
+-    let cases: [Case<'_>; 8] = [
++    let cases: [(&str, Do<'_>, Do<'_>, Option<MemberKey>, Option<MemberKey>); 8] = [
+         ("its own protection comes", &|_| {}, &|f| protect(f, SHADE, ka), None, Some(ka)),
+         ("its own names someone else", &|f| protect(f, SHADE, ka), &|f| protect(f, SHADE, kb), Some(ka), Some(kb)),
+         ("one above it comes", &|_| {}, &|f| protect(f, TOP, ka), None, Some(ka)),
+diff --git a/docs/spec/logic.md b/docs/spec/logic.md
+index 4545dea4e0631df65cce9411d4b43a87077d5a73..5d6a8e8565f210564035ac57dc98a59b6353d480 100644
+--- a/docs/spec/logic.md
++++ b/docs/spec/logic.md
+@@ -1078,8 +1078,8 @@ query pays for the objects near its centre (3.4).
+   quarter of it in a pass before a display frame. Past it one stops there, by the same rule, on that machine only.
+ 
+ **What a unit is.** Most instructions cost one, slow ones more (5.2), and the engine's work is priced from measurements,
+-so that a unit takes about half a nanosecond at most, except for reads all over memory. The prices are part of the
+-runner's identity: machines with other prices would stop other scripts.
++so that a unit takes about half a nanosecond at most, except for reads all over memory and for removals. The prices are part of the runner's
++identity: machines with other prices would stop other scripts.
+ 
+ | Kind of work | ns a unit [V] |
+ |---|---|
+@@ -1089,24 +1089,30 @@ runner's identity: machines with other prices would stop other scripts.
+ | copies, velocities, events | 0.1-0.5 |
+ | poses, other objects' rows, random numbers, small calls of the engine | 0.4-0.5 |
+ | a link's run, a method's call | 0.4 |
+-| searches near an object | 0.2-0.4 on GitHub's Linux |
+-| making and removing objects | 0.1-0.2 on GitHub's Linux |
++| searches near an object | 0.3-0.5, calculated from a run with other prices; one that finds nothing isn't measured |
++| removing objects | 1.6-2.5, see below |
+ 
+ [V pe-logic `tests/runtime.rs`, `time_of_a_unit_of_fuel`; `tests/work.rs`, `time_of_a_unit_of_work`; `tests/acts.rs`,
+ `time_of_a_command`: release, the best of ten steps, an 8-core desktop PC (Ryzen 7 9700X) with other work. GitHub's
+ Linux and Windows machines give 0.1-0.6 for the kinds of `time_of_a_unit_of_work`.]
+ 
+-- **A removal costs 11,000 units an object:** a script must be able to remove all 4,096 objects scripts may have made in
+-  one step, as a game that starts over does. [V `tests/work.rs`,
++- **A removal costs less than it takes,** 11,000 units an object: a script must be able to remove all 4,096 objects scripts
++  may have made in one step, as a game that starts over does. [V `tests/work.rs`,
+   `a_script_can_remove_all_it_made_in_one_step`] Objects a person attached the script to count too: beyond about 5,400
+   removals in one step it is stopped.
+ 
+ **Why 60 million.** A step in which scripts use all of it takes them about 30 ms on those machines, and one that only
+-calculates about 7 ms. So the worst case is about two steps long. Removals aren't worse: an object takes about 2.5 us
+-[V `time_of_a_command`, 500 at a time on GitHub's Linux], so 4,096 of them take about 10 ms [I].
++calculates about 7 ms. So without removals the worst case is about two steps long. **With them it is longer:**
+ 
+-Half as much would already stop honest worlds: 256 small scripts of twelve systems each, all with something to do, use
+-43 million. One script that makes 1,000 objects uses 16 million in that step.
++- *Once:* removing 4,096 objects takes about 70-110 ms, and a step that does nothing but remove up to its budget 100-150 ms.
++- *In every step:* scripts that remove what they made the step before can go on for as long as they run. A script may make
++  1,024 objects a step, and making and removing one costs about 27,000 units, so two such scripts stay within the budget.
++  That takes them about 35 ms a step with small objects [V `time_of_a_unit_of_work`], and up to about 70 ms with objects
++  that have others beneath them [I, from `time_of_a_command`].
++
++Half as much would already stop honest worlds: 256
++small scripts of twelve systems each, all with something to do, use 43 million. One script that makes 1,000 objects uses
++16 million in that step.
+ 
+ ## 5. The runtime: wasmtime with Cranelift
+ 
+diff --git a/docs/spec/world-model.md b/docs/spec/world-model.md
+index 03adc5c8157c4fb06ec49a43720b61a9e73984b9..09f4bb4ae7ec4b56c61c3c47b228b9741bc5cdcb 100644
+--- a/docs/spec/world-model.md
++++ b/docs/spec/world-model.md
+@@ -2762,29 +2762,6 @@ cooldown expiry, so at the start of frame `f + 1` the `Transform` holds that fra
+ pack is dropped and the hand keeps its last pose, with `engaged` as last sent: releasing a grip is the input's to
+ say, never a timeout's.
+ 
+-**A late pose or move, previewed** (`World::preview_pose`, `World::preview_move`; pe-app's coalescer, app.md 3). An
+-input that arrives after its stamp needn't cost a rollback at once: the replica can first write on its live state what
+-the input would have left there. Both take the entry, its stamp and the next frame to step, `next`, and both write only
+-what a step of the entry at its stamp would have left at the start of `next`.
+-- **A `Hand` or `BodyHand` pose** writes the hand's row with the input's stamp and span, the transform its pack would
+-  have placed for `next`, the fingers up to there, and the pack as `end_frame` would have left it. An engaged one renews
+-  the hand's claims to at least `stamp + claim frames`.
+-- **A `Move`** writes the body's row, not its place: the mover carries the body on from where it stands. The head and
+-  heading of the frame before stay the live line's, so that the next frame's room-scale step and turn are taken once. A
+-  body's first `Move` takes them from its first sample, as its step does.
+-- **Neither writes anything** for another kind of input, for a stamp at or past `next`, for a row that already has this
+-  stamp or a newer one (a body's `Away` counts too, so a `Move` from before the player went away never shows), or for an
+-  input the step would refuse. The frame's input order (`publish`) is untouched.
+-- **It is a prediction, no step's result.** From there on the replica counts its live history as no cut's (replica.md). A
+-  rollback, a swap or an import then replaces what was written, from a state that never had it: at most 100 ms after the
+-  first held input, by pe-app's coalescer. Where the entry still counts, it is stepped at its stamp then. Until that,
+-  three things can differ from a step:
+-  - a claim that `end_frame` ended between the stamp and `next` doesn't come back (possible only with a `claim_ms` near
+-    its lower bound);
+-  - of a pack only the pose for `next` is tried, placed in the hand's frame as it is now. If it can't be placed, the hand
+-    stays at the pack's first pose, where a step would have gone through those between;
+-  - the frames a body walked meanwhile on the older input stay walked.
+-
+ **Order within a frame** (M2.3, M2.4). At frame `f`, all hand inputs stamped `f` apply first, in agreed order;
+ then grabs, releases, pushes and every other entry, in agreed order (the full rule is under "As built" below). So a `Grab`'s reach is measured from the hand's target after
+ `f`'s hand inputs, and a `Release` and a `Grab` by different members in one frame resolve in agreed order. The

@@ -7,7 +7,7 @@
 
 use pe_core::commit::Hasher;
 use pe_core::coords::PosRow;
-use pe_core::{Hash, LineId, ObjectId, Pos};
+use pe_core::{Hash, LineId, MemberKey, ObjectId, Pos};
 use pe_seams::{DomainId, Frame, LeafKey, Mismatch, Nibbles, Node, Record, Tree, TreePath};
 use pe_sim::{ComponentDesc, ComponentId, FieldKind, RowVersion, WorldTransform};
 
@@ -184,40 +184,248 @@ pub struct BaseRows {
 /// The next take's id ([`CutRows::take`]).
 static NEXT_TAKE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-/// The object-keyed tables at a history's last cut (L4 (b) ruling E): the cut's frame, the tables' shared copies
-/// (so a table unwritten since is skipped without listing it) and their rows as the root hashed them then. Not state.
+/// The object-keyed tables at a history's last cut (L4 (b) ruling E): the cut's frame and the tables as they were, which
+/// share what wasn't written since. Not state.
 #[derive(Clone, Debug)]
 pub(crate) struct CutBase {
     at: Frame,
     take: u64,
     claims: Arc<BTreeMap<ObjectId, crate::world::Claim>>,
-    tombstones: Arc<BTreeMap<ObjectId, crate::world::Tombstone>>,
+    tombstones: Arc<crate::stones::Stones>,
     inputs: Arc<crate::input::InputTables>,
     per_player: Arc<crate::per_player::Tables>,
     /// A tombstone's rows encode through the registry.
     registry: Arc<pe_sim::Registry>,
-    /// Each object-keyed table's rows that name an object, by table index.
-    tables: BTreeMap<u8, Arc<Entries>>,
 }
 
 impl CutBase {
-    /// Whether table `t` is the base's shared copy in `w`, so unchanged. False whenever unsure.
-    fn unchanged_in(&self, w: &World, t: u8) -> bool {
-        match t {
-            table::CLAIMS => Arc::ptr_eq(&self.claims, &w.claims),
-            table::COOLDOWNS | table::HAND_PACKS => Arc::ptr_eq(&self.inputs, &w.inputs),
-            table::TOMBSTONES => {
-                Arc::ptr_eq(&self.tombstones, &w.tombstones) && Arc::ptr_eq(&self.registry, w.store.registry())
-            }
-            table::FIELD_MODES | table::FEED => Arc::ptr_eq(&self.per_player, &w.per_player),
-            _ => false,
+    fn tables(&self) -> ObjectTables<'_> {
+        ObjectTables {
+            claims: &self.claims,
+            tombstones: &self.tombstones,
+            inputs: &self.inputs,
+            per_player: &self.per_player,
+            registry: &self.registry,
         }
     }
 }
 
-/// Table `t`'s rows in `w` whose key names an object (`f`, its side), in key order.
-fn named_rows(w: &World, t: u8, f: fn(&[u8]) -> Option<ObjectId>) -> Entries {
-    w.table_entries(t).into_iter().filter(|(k, _)| f(k).is_some()).collect()
+/// The object-keyed tables ([`TABLE_SIDES`]) of a world, or of its last cut.
+#[derive(Clone, Copy)]
+struct ObjectTables<'a> {
+    claims: &'a Arc<BTreeMap<ObjectId, crate::world::Claim>>,
+    tombstones: &'a Arc<crate::stones::Stones>,
+    inputs: &'a Arc<crate::input::InputTables>,
+    per_player: &'a Arc<crate::per_player::Tables>,
+    registry: &'a Arc<pe_sim::Registry>,
+}
+
+/// The object-keyed tables' indices, in order.
+fn object_tables() -> impl Iterator<Item = u8> {
+    (0..table::COUNT as u8).filter(|&t| matches!(TABLE_SIDES[usize::from(t)], TableSide::Object(_)))
+}
+
+/// The keys whose values aren't the same in both, or that only one has.
+fn differing<K: Ord + Copy, V: PartialEq>(a: &BTreeMap<K, V>, b: &BTreeMap<K, V>) -> impl Iterator<Item = K> {
+    let gone = a.keys().filter(|k| !b.contains_key(k)).copied();
+    let new = b.iter().filter(|(k, v)| a.get(k) != Some(*v)).map(|(k, _)| *k);
+    gone.chain(new)
+}
+
+impl ObjectTables<'_> {
+    /// The rows of table `t` that name `id` by their key, in key order.
+    fn rows_of(&self, t: u8, id: ObjectId) -> Entries {
+        let mut e: Entries = Vec::new();
+        match t {
+            table::CLAIMS => e.extend(self.claims.get(&id).map(|c| claim_entry(id, c))),
+            table::COOLDOWNS => {
+                let of = self.inputs.cooldowns.iter().filter(|((_, o), _)| *o == id);
+                e.extend(of.map(|((m, o), u)| cooldown_entry(m, *o, *u)));
+            }
+            table::TOMBSTONES => e.extend(self.tombstones.get(&id).map(|s| stone_entry(id, s, self.registry))),
+            table::HAND_PACKS => {
+                let i = self.inputs;
+                e.extend(i.packs.get(&id).map(|p| pack_entry(id, p)));
+                e.extend(i.body_packs.get(&id).map(|p| body_pack_entry(id, p)));
+                e.extend(i.moves.get(&id).map(|p| move_entry(id, p)));
+                e.extend(i.grounds.get(&id).map(|g| ground_entry(id, *g)));
+                e.extend(i.fingers.get(&id).map(|s| fingers_entry(id, s)));
+            }
+            table::FIELD_MODES => e = self.per_player.mode_entries_of(id),
+            table::FEED => e = self.per_player.feed_entries_of(id),
+            _ => {}
+        }
+        e.sort_unstable();
+        e
+    }
+
+    /// The objects named by a row of table `t` that isn't the same in both, in id order. It costs what differs, but for
+    /// the tables of what players hold and do (claims, cooldowns, packs), which it goes over.
+    fn changed_since(&self, before: ObjectTables<'_>, t: u8) -> Vec<ObjectId> {
+        let mut out = match t {
+            table::CLAIMS if !Arc::ptr_eq(self.claims, before.claims) => {
+                differing(before.claims, self.claims).collect()
+            }
+            table::COOLDOWNS if !Arc::ptr_eq(self.inputs, before.inputs) => {
+                differing(&before.inputs.cooldowns, &self.inputs.cooldowns).map(|(_, o)| o).collect()
+            }
+            // All of them: whether a pose is the same is a question of its bytes (a zero has two).
+            table::HAND_PACKS if !Arc::ptr_eq(self.inputs, before.inputs) => [before.inputs, self.inputs]
+                .into_iter()
+                .flat_map(|i| {
+                    let hands = i.packs.keys().chain(i.body_packs.keys()).chain(i.fingers.keys());
+                    hands.chain(i.moves.keys()).chain(i.grounds.keys()).copied()
+                })
+                .collect(),
+            table::TOMBSTONES => {
+                let mut out = Vec::new();
+                before.tombstones.diff(self.tombstones, |id, _, _| out.push(id));
+                if !Arc::ptr_eq(self.registry, before.registry) {
+                    // Their rows are written through it: those of a component it has otherwise may read otherwise.
+                    out.extend(self.tombstones.with_any(&self.registry.differ(before.registry)));
+                }
+                out
+            }
+            table::FIELD_MODES => self.per_player.modes_changed_since(before.per_player),
+            table::FEED => self.per_player.feed.changed_since(&before.per_player.feed),
+            _ => Vec::new(),
+        };
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// The rows of the object-keyed tables that differ from `before`: each with its value now, `None` for one only
+    /// `before` has. By table then key.
+    fn rows_since(&self, before: ObjectTables<'_>) -> Vec<TableRow> {
+        let mut out = Vec::new();
+        for t in object_tables() {
+            for id in self.changed_since(before, t) {
+                out.extend(rows_between(t, &before.rows_of(t, id), &self.rows_of(t, id)));
+            }
+        }
+        // A cooldown's and a mode's key doesn't begin with the object.
+        out.sort_unstable();
+        out
+    }
+
+    /// Every row of table `t` that names an object, in key order.
+    fn rows(&self, t: u8) -> Entries {
+        let mut e: Entries = match t {
+            table::CLAIMS => self.claims.iter().map(|(o, c)| claim_entry(*o, c)).collect(),
+            table::COOLDOWNS => self.inputs.cooldowns.iter().map(|((m, o), u)| cooldown_entry(m, *o, *u)).collect(),
+            table::TOMBSTONES => self.tombstones.iter().map(|(id, s)| stone_entry(*id, s, self.registry)).collect(),
+            table::HAND_PACKS => {
+                // Player bodies' packs (8.2) have 17-byte keys: none in a world without bodies, so its table is the one
+                // it always had.
+                let i = self.inputs;
+                let mut e: Entries = i.packs.iter().map(|(id, p)| pack_entry(*id, p)).collect();
+                e.extend(i.body_packs.iter().map(|(id, p)| body_pack_entry(*id, p)));
+                e.extend(i.moves.iter().map(|(id, p)| move_entry(*id, p)));
+                e.extend(i.grounds.iter().map(|(id, g)| ground_entry(*id, *g)));
+                e.extend(i.fingers.iter().map(|(id, s)| fingers_entry(*id, s)));
+                e
+            }
+            table::FIELD_MODES => {
+                self.per_player.mode_entries().into_iter().filter(|(k, _)| mode_object(k).is_some()).collect()
+            }
+            table::FEED => self.per_player.feed_entries(),
+            _ => Vec::new(),
+        };
+        e.sort_unstable();
+        e
+    }
+
+    /// Every row that names an object, by table then key.
+    fn all(&self) -> Vec<TableRow> {
+        object_tables()
+            .flat_map(|t| self.rows(t).into_iter().map(move |(key, v)| TableRow { table: t, key, value: Some(v) }))
+            .collect()
+    }
+}
+
+fn claim_entry(o: ObjectId, c: &crate::world::Claim) -> (Vec<u8>, Vec<u8>) {
+    let mut v = c.hand.to_u128().to_le_bytes().to_vec();
+    v.extend_from_slice(&c.member.0);
+    v.extend_from_slice(&c.since.0.to_le_bytes());
+    v.extend_from_slice(&c.until.0.to_le_bytes());
+    (id_be(o).to_vec(), v)
+}
+
+fn cooldown_entry(m: &MemberKey, o: ObjectId, until: Frame) -> (Vec<u8>, Vec<u8>) {
+    let mut k = m.0.to_vec();
+    k.extend_from_slice(&id_be(o));
+    (k, until.0.to_le_bytes().to_vec())
+}
+
+/// Keep [`stone_len`] in step with this encoding (6.6, R_max).
+fn stone_entry(id: ObjectId, t: &crate::world::Tombstone, reg: &pe_sim::Registry) -> (Vec<u8>, Vec<u8>) {
+    let mut v = t.by.0.0.to_vec();
+    v.extend_from_slice(&t.frame.0.to_le_bytes());
+    v.extend_from_slice(&t.expires.0.to_le_bytes());
+    match t.parent {
+        None => v.push(0),
+        Some(p) => {
+            v.push(1);
+            v.extend_from_slice(&p.to_u128().to_le_bytes());
+        }
+    }
+    v.extend_from_slice(&t.place.to_le_bytes());
+    world_pose_bytes(&mut v, &t.world);
+    node_bytes(&mut v, &t.node);
+    let mut rows: Vec<_> = t.rows.iter().collect();
+    rows.sort_by_key(|(c, ..)| *c);
+    v.extend_from_slice(&(rows.len() as u32).to_le_bytes());
+    for (c, bytes, rv) in rows {
+        v.extend_from_slice(&c.0.to_le_bytes());
+        version_bytes(&mut v, rv);
+        match reg.get(*c) {
+            Some(d) => lp(&mut v, &canonical_row(d, bytes)),
+            None => lp(&mut v, bytes),
+        }
+    }
+    // Its per-player field modes (logic.md 7.4), only when it had any, so a tombstone without them
+    // has the bytes it always had: a count (at least 1), then each row's key and value bytes.
+    crate::per_player::tombstone_modes_bytes(&mut v, &t.modes);
+    (id_be(id).to_vec(), v)
+}
+
+fn pack_entry(hand: ObjectId, p: &crate::input::Pack) -> (Vec<u8>, Vec<u8>) {
+    let mut v = p.stamp.0.to_le_bytes().to_vec();
+    v.push(p.hold);
+    v.extend_from_slice(&(p.poses.len() as u32).to_le_bytes());
+    for q in &p.poses {
+        q.pos.encode(&mut v);
+        for x in q.rot.iter().chain([&q.grip]) {
+            v.extend_from_slice(&x.to_le_bytes());
+        }
+        v.push(u8::from(q.engaged));
+    }
+    let sets: Vec<_> = p.poses.iter().map(|q| q.fingers).collect();
+    crate::fingers::write_section(&mut v, &sets);
+    (id_be(hand).to_vec(), v)
+}
+
+fn body_pack_entry(hand: ObjectId, p: &crate::player::Pending<crate::player::BodyHandPose>) -> (Vec<u8>, Vec<u8>) {
+    (tagged(hand, crate::player::KEY_BODY_HAND), crate::player::encode_body_pack(p))
+}
+
+fn move_entry(body: ObjectId, p: &crate::player::Pending<crate::player::MoveSample>) -> (Vec<u8>, Vec<u8>) {
+    (tagged(body, crate::player::KEY_MOVE), crate::player::encode_move_pack(p))
+}
+
+fn ground_entry(body: ObjectId, (ground, until): (ObjectId, Frame)) -> (Vec<u8>, Vec<u8>) {
+    (tagged(body, crate::player::KEY_GROUND), crate::player::encode_ground(ground, until))
+}
+
+fn fingers_entry(hand: ObjectId, s: &crate::fingers::FingerSet) -> (Vec<u8>, Vec<u8>) {
+    (tagged(hand, crate::player::KEY_FINGERS), s.to_vec())
+}
+
+fn tagged(id: ObjectId, tag: u8) -> Vec<u8> {
+    let mut k = id_be(id).to_vec();
+    k.push(tag);
+    k
 }
 
 /// The rows of table `t` that differ from `then` to `now` (both in key order): each with its value in `now`, `None`
@@ -406,19 +614,19 @@ pub fn record_len(store: &pe_sim::SimStore, id: ObjectId) -> Option<usize> {
 /// The length of the tombstones table's record (`table_record` of its entries) without building it. Checked against
 /// [`MAX_RECORD_BYTES`] after an edit that adds tombstones.
 pub fn tombstones_record_len(w: &World) -> usize {
-    let reg = w.store.registry();
-    let mut n = 8;
-    for t in w.tombstones.values() {
-        let mut pose = Vec::new();
-        world_pose_bytes(&mut pose, &t.world);
-        let mut v = 32 + 8 + 8 + if t.parent.is_some() { 17 } else { 1 } + 4 + pose.len() + NODE_LEN + 4;
-        for (c, bytes, _) in &t.rows {
-            v += 16 + VERSION_LEN + 8 + reg.get(*c).map_or(bytes.len(), |d| canonical_len(d, bytes));
-        }
-        v += crate::per_player::tombstone_modes_len(&t.modes);
-        n += 8 + 16 + 8 + v;
+    8 + w.tombstones.entries_len(w.store.registry())
+}
+
+/// The length of one tombstone's entry in the table's record, its key and both lengths among it.
+pub(crate) fn stone_len(reg: &pe_sim::Registry, t: &crate::world::Tombstone) -> usize {
+    let mut pose = Vec::new();
+    world_pose_bytes(&mut pose, &t.world);
+    let mut v = 32 + 8 + 8 + if t.parent.is_some() { 17 } else { 1 } + 4 + pose.len() + NODE_LEN + 4;
+    for (c, bytes, _) in &t.rows {
+        v += 16 + VERSION_LEN + 8 + reg.get(*c).map_or(bytes.len(), |d| canonical_len(d, bytes));
     }
-    n
+    v += crate::per_player::tombstone_modes_len(&t.modes);
+    8 + 16 + 8 + v
 }
 
 /// A `Node` record's bytes (6.6); keep [`NODE_LEN`] in step: the five links, creator, the two version entries, the two ops, `born_on`, then 4
@@ -534,9 +742,8 @@ impl World {
         rows: &[TableRow],
     ) -> Hash {
         debug_assert!(leaves.windows(2).all(|w| w[0].0 < w[1].0), "leaves in id order, no repeats");
-        let mut items: BTreeMap<ObjectId, Hash> = (self.store.objects().iter())
-            .map(|&id| (id, self.object_hash(id).expect("a live object has a record")))
-            .collect();
+        let mut items: BTreeMap<ObjectId, Hash> =
+            (self.store.objects()).map(|id| (id, self.object_hash(id).expect("a live object has a record"))).collect();
         for &(id, h) in leaves {
             match h {
                 Some(h) => items.insert(id, h),
@@ -552,46 +759,43 @@ impl World {
     /// Every row of the object-keyed tables ([`TABLE_SIDES`]) whose key names one of `ids`, with its value, by table
     /// then key (L4 (b): a leaf-side object's rows at K).
     pub fn table_rows_of(&self, ids: &BTreeSet<ObjectId>) -> Vec<TableRow> {
+        let tables = self.object_tables();
         let mut out = Vec::new();
-        for (t, side) in TABLE_SIDES.iter().enumerate() {
-            let TableSide::Object(f) = side else { continue };
-            for (key, value) in self.table_entries(t as u8) {
-                if f(&key).is_some_and(|o| ids.contains(&o)) {
-                    out.push(TableRow { table: t as u8, key, value: Some(value) });
-                }
+        for t in object_tables() {
+            for &id in ids {
+                out.extend(tables.rows_of(t, id).into_iter().map(|(key, v)| TableRow {
+                    table: t,
+                    key,
+                    value: Some(v),
+                }));
             }
         }
+        out.sort_unstable();
         out
+    }
+
+    fn object_tables(&self) -> ObjectTables<'_> {
+        ObjectTables {
+            claims: &self.claims,
+            tombstones: &self.tombstones,
+            inputs: &self.inputs,
+            per_player: &self.per_player,
+            registry: self.store.registry(),
+        }
     }
 
     /// The rows of the object-keyed tables that differ between `prev` and this world, two states of one world (L4
     /// (b)'s live log, per cut): each row this world has with another value or `prev` lacks, with its value, and each
     /// row only `prev` has, as `None`. By table then key. Rows that name no object (a whole component's mode) are left
-    /// out: they are no leaf-side object's. A table both states still share is skipped without listing it.
+    /// out: they are no leaf-side object's. It lists the rows of the objects that differ, not the tables.
     pub fn object_rows_changed_since(&self, prev: &World) -> Vec<TableRow> {
-        let mut out = Vec::new();
-        for (t, side) in TABLE_SIDES.iter().enumerate() {
-            let TableSide::Object(f) = side else { continue };
-            let t = t as u8;
-            if self.table_shared_with(prev, t) {
-                continue;
-            }
-            let (now, then) = (named_rows(self, t, *f), named_rows(prev, t, *f));
-            out.extend(rows_between(t, &then, &now));
-        }
-        out
+        self.object_tables().rows_since(prev.object_tables())
     }
 
     /// Every row of the object-keyed tables ([`TABLE_SIDES`]) whose key names an object, with its value, by table then
     /// key: a full listing, as a take with no base gives.
     pub fn object_rows(&self) -> Vec<TableRow> {
-        let mut out = Vec::new();
-        for (t, side) in TABLE_SIDES.iter().enumerate() {
-            let TableSide::Object(f) = side else { continue };
-            let rows = named_rows(self, t as u8, *f).into_iter();
-            out.extend(rows.map(|(key, value)| TableRow { table: t as u8, key, value: Some(value) }));
-        }
-        out
+        self.object_tables().all()
     }
 
     /// Takes this history's object-keyed rows at cut `at` (L4 (b) ruling E: the live root log's rows per cut): the
@@ -606,20 +810,8 @@ impl World {
     /// names, never from the record below it in the log.
     pub fn take_cut_rows(&mut self, at: Frame) -> CutRows {
         let old = self.cut_base.take();
-        let mut rows = Vec::new();
-        let mut tables = BTreeMap::new();
-        for (t, side) in TABLE_SIDES.iter().enumerate() {
-            let TableSide::Object(f) = side else { continue };
-            let t = t as u8;
-            if let Some(b) = old.as_deref().filter(|b| b.unchanged_in(self, t)) {
-                tables.insert(t, b.tables[&t].clone());
-                continue;
-            }
-            let now = named_rows(self, t, *f);
-            let then = old.as_deref().map_or(&[][..], |b| b.tables[&t].as_slice());
-            rows.extend(rows_between(t, then, &now));
-            tables.insert(t, Arc::new(now));
-        }
+        let now = self.object_tables();
+        let rows = old.as_deref().map_or_else(|| now.all(), |b| now.rows_since(b.tables()));
         let take = NEXT_TAKE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.cut_base = Some(Arc::new(CutBase {
             at,
@@ -629,7 +821,6 @@ impl World {
             inputs: self.inputs.clone(),
             per_player: self.per_player.clone(),
             registry: self.store.registry().clone(),
-            tables,
         }));
         let base = old.map_or(RowsBase::Full, |b| RowsBase::Since { frame: b.at, take: b.take });
         CutRows { take, base, rows }
@@ -641,33 +832,13 @@ impl World {
     /// tables, which may hold a value written after that take and written back before the next.
     pub fn cut_base_rows(&self) -> Option<BaseRows> {
         let b = self.cut_base.as_deref()?;
-        let mut rows = Vec::new();
-        for (&t, entries) in &b.tables {
-            rows.extend(entries.iter().map(|(k, v)| TableRow { table: t, key: k.clone(), value: Some(v.clone()) }));
-        }
-        Some(BaseRows { frame: b.at, take: b.take, rows })
-    }
-
-    /// Whether table `t` is the same shared table in both worlds (copy-on-write: an unwritten table stays shared), so
-    /// equal without comparing rows. False whenever unsure.
-    fn table_shared_with(&self, other: &World, t: u8) -> bool {
-        match t {
-            table::CLAIMS => Arc::ptr_eq(&self.claims, &other.claims),
-            table::COOLDOWNS | table::HAND_PACKS => Arc::ptr_eq(&self.inputs, &other.inputs),
-            // A tombstone's rows are written canonically through the registry.
-            table::TOMBSTONES => {
-                Arc::ptr_eq(&self.tombstones, &other.tombstones)
-                    && Arc::ptr_eq(self.store.registry(), other.store.registry())
-            }
-            table::FIELD_MODES | table::FEED => Arc::ptr_eq(&self.per_player, &other.per_player),
-            _ => false,
-        }
+        Some(BaseRows { frame: b.at, take: b.take, rows: b.tables().all() })
     }
 
     /// Rehashes every object from its rows alone and compares it with its cached leaf (@diverge-eng's R-H3): the
     /// first object whose cached hash differs, as a mismatch at its objects path.
     pub fn verify_tree_cache(&self, domain: DomainId) -> Result<(), Mismatch> {
-        for &id in self.store.objects() {
+        for id in self.store.objects() {
             let Some(cached) = self.store.cached_hash(id) else { continue };
             let computed = leaf_in(&self.store, id).expect("a live object has a record");
             if computed.0 != cached {
@@ -757,97 +928,8 @@ impl World {
                     e.push((k.0.to_vec(), p.to_le_bytes().to_vec()));
                 }
             }
-            table::CLAIMS => {
-                for (o, c) in self.claims.iter() {
-                    let mut v = c.hand.to_u128().to_le_bytes().to_vec();
-                    v.extend_from_slice(&c.member.0);
-                    v.extend_from_slice(&c.since.0.to_le_bytes());
-                    v.extend_from_slice(&c.until.0.to_le_bytes());
-                    e.push((id_be(*o).to_vec(), v));
-                }
-            }
-            table::COOLDOWNS => {
-                for ((m, o), u) in self.inputs.cooldowns.iter() {
-                    let mut k = m.0.to_vec();
-                    k.extend_from_slice(&id_be(*o));
-                    e.push((k, u.0.to_le_bytes().to_vec()));
-                }
-            }
-            table::TOMBSTONES => {
-                // Keep `tombstones_record_len` in step with this encoding (6.6, R_max).
-                for (id, t) in self.tombstones.iter() {
-                    let mut v = t.by.0.0.to_vec();
-                    v.extend_from_slice(&t.frame.0.to_le_bytes());
-                    v.extend_from_slice(&t.expires.0.to_le_bytes());
-                    match t.parent {
-                        None => v.push(0),
-                        Some(p) => {
-                            v.push(1);
-                            v.extend_from_slice(&p.to_u128().to_le_bytes());
-                        }
-                    }
-                    v.extend_from_slice(&t.place.to_le_bytes());
-                    world_pose_bytes(&mut v, &t.world);
-                    node_bytes(&mut v, &t.node);
-                    let mut rows: Vec<_> = t.rows.iter().collect();
-                    rows.sort_by_key(|(c, ..)| *c);
-                    v.extend_from_slice(&(rows.len() as u32).to_le_bytes());
-                    for (c, bytes, rv) in rows {
-                        v.extend_from_slice(&c.0.to_le_bytes());
-                        version_bytes(&mut v, rv);
-                        match self.store.registry().get(*c) {
-                            Some(d) => lp(&mut v, &canonical_row(d, bytes)),
-                            None => lp(&mut v, bytes),
-                        }
-                    }
-                    // Its per-player field modes (logic.md 7.4), only when it had any, so a tombstone without them
-                    // has the bytes it always had: a count (at least 1), then each row's key and value bytes.
-                    crate::per_player::tombstone_modes_bytes(&mut v, &t.modes);
-                    e.push((id_be(*id).to_vec(), v));
-                }
-            }
-            table::HAND_PACKS => {
-                for (hand, p) in self.inputs.packs.iter() {
-                    let mut v = p.stamp.0.to_le_bytes().to_vec();
-                    v.push(p.hold);
-                    v.extend_from_slice(&(p.poses.len() as u32).to_le_bytes());
-                    for q in &p.poses {
-                        q.pos.encode(&mut v);
-                        for x in q.rot.iter().chain([&q.grip]) {
-                            v.extend_from_slice(&x.to_le_bytes());
-                        }
-                        v.push(u8::from(q.engaged));
-                    }
-                    let sets: Vec<_> = p.poses.iter().map(|q| q.fingers).collect();
-                    crate::fingers::write_section(&mut v, &sets);
-                    e.push((id_be(*hand).to_vec(), v));
-                }
-                // Player bodies' packs (8.2), under 17-byte keys: none in a world without bodies, so its table is
-                // the one it always had. Then the whole table in key order.
-                if !self.inputs.body_packs.is_empty()
-                    || !self.inputs.moves.is_empty()
-                    || !self.inputs.grounds.is_empty()
-                    || !self.inputs.fingers.is_empty()
-                {
-                    let key = |id: ObjectId, tag: u8| {
-                        let mut k = id_be(id).to_vec();
-                        k.push(tag);
-                        k
-                    };
-                    for (hand, p) in self.inputs.body_packs.iter() {
-                        e.push((key(*hand, crate::player::KEY_BODY_HAND), crate::player::encode_body_pack(p)));
-                    }
-                    for (body, p) in self.inputs.moves.iter() {
-                        e.push((key(*body, crate::player::KEY_MOVE), crate::player::encode_move_pack(p)));
-                    }
-                    for (body, &(ground, until)) in self.inputs.grounds.iter() {
-                        e.push((key(*body, crate::player::KEY_GROUND), crate::player::encode_ground(ground, until)));
-                    }
-                    for (hand, s) in self.inputs.fingers.iter() {
-                        e.push((key(*hand, crate::player::KEY_FINGERS), s.to_vec()));
-                    }
-                    e.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-                }
+            table::CLAIMS | table::COOLDOWNS | table::TOMBSTONES | table::HAND_PACKS | table::FEED => {
+                e = self.object_tables().rows(index);
             }
             table::PUSH_WINDOWS => {
                 for (m, q) in self.inputs.pushes.iter() {
@@ -862,7 +944,6 @@ impl World {
             // The branch record (F3's n = 2 branch); empty for a world that never branched, as in all of M1's sessions.
             table::LINES => e = self.branch.entries(),
             table::FIELD_MODES => e = self.per_player.mode_entries(),
-            table::FEED => e = self.per_player.feed_entries(),
             table::CYCLE_PINS => e = crate::cycle_pins::entries(&self.cycle_pins),
             _ => {}
         }
@@ -970,8 +1051,7 @@ fn trie_of(world: &World) -> Option<Trie> {
     let items: Vec<(ObjectId, Nibbles, Hash)> = world
         .store
         .objects()
-        .iter()
-        .map(|&id| (id, Nibbles::of_id(id), world.object_hash(id).expect("a live object has a record")))
+        .map(|id| (id, Nibbles::of_id(id), world.object_hash(id).expect("a live object has a record")))
         .collect();
     (!items.is_empty()).then(|| Trie::build(&items, 0))
 }
@@ -1531,7 +1611,7 @@ mod table_row_tests {
         rows_for(&mut w, a, b, 1);
         let _ = w.take_cut_rows(Frame(8));
         let t = w.tree(D);
-        let mut keys: Vec<LeafKey> = w.store().objects().iter().map(|&id| LeafKey::Object(id)).collect();
+        let mut keys: Vec<LeafKey> = w.store().objects().map(LeafKey::Object).collect();
         keys.extend((0..table::COUNT as u8).map(LeafKey::Table));
         keys.push(LeafKey::Config);
         let imp = pe_seams::CutImport {
@@ -1588,7 +1668,7 @@ mod table_row_tests {
         let spot = ComponentId(0x5907_7E57);
         let at = Pos::ORIGIN.checked_add(pe_core::Offset([1.0, 2.0, 3.0])).unwrap().to_row();
         let row = (spot, bytemuck::bytes_of(&at).to_vec(), RowVersion::default());
-        Arc::make_mut(&mut w.tombstones).get_mut(&a).unwrap().rows.push(row);
+        Arc::make_mut(&mut w.tombstones).change(&a, |t| t.rows.push(row)).unwrap();
         let _ = w.take_cut_rows(Frame(8));
         let stone = |w: &World| w.table_rows_of(&ids(&[a])).into_iter().find(|r| r.table == table::TOMBSTONES);
         let before = (stone(&w).unwrap(), w.tombstones.clone());

@@ -99,7 +99,7 @@ fn engine() -> Vec<EngineComponent<'static>> {
 /// version's own under V's ids, and its tag. With the store it binds over.
 fn bind(v: &Hash, wasm: &[u8]) -> (Result<Loaded, String>, SimStore) {
     let (script, m) = script_of(wasm);
-    let own: Vec<&Component> = m.components.iter().filter(|c| !c.name.starts_with("pe.")).collect();
+    let own: Vec<&Component> = m.components.iter().filter(|c| pe_logic::manifest::is_own(&c.name)).collect();
     let mut registry = pe_world::components::engine_registry();
     for c in &own {
         registry.register(run::component_desc(c, id_of(v, c)).unwrap()).unwrap();

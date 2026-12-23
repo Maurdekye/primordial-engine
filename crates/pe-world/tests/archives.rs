@@ -24,7 +24,7 @@ fn import_of(w: &World, keys: &[LeafKey]) -> CutImport {
 }
 
 fn all_keys(w: &World) -> Vec<LeafKey> {
-    let mut keys: Vec<LeafKey> = w.store().objects().iter().map(|&id| LeafKey::Object(id)).collect();
+    let mut keys: Vec<LeafKey> = w.store().objects().map(LeafKey::Object).collect();
     keys.extend((0..table::COUNT as u8).map(LeafKey::Table));
     keys.push(LeafKey::Config);
     keys

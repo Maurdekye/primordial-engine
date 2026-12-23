@@ -95,7 +95,7 @@ impl World {
         let e = runtime::engine(&s).unwrap();
         let script = Script::load(&e, s, cannon()).unwrap_or_else(|e| panic!("{e}"));
         let m = run::read_manifest(&script).unwrap();
-        let own: Vec<_> = m.components.iter().filter(|c| !c.name.starts_with("pe.")).cloned().collect();
+        let own: Vec<_> = m.components.iter().filter(|c| pe_logic::manifest::is_own(&c.name)).cloned().collect();
         let ids: Vec<ComponentId> =
             (0..own.len()).map(|k| ComponentId(ComponentId::FIRST_USER + 100 + k as u128)).collect();
         let mut registry = engine_registry();
@@ -441,5 +441,82 @@ fn a_copy_without_room_is_refused_and_the_script_runs_on() {
         assert_eq!(r.refused, [(oid(SHOOTER), Refused::NoRoom(NoRoom::World))]);
         assert_eq!(r.no_room.len(), 1);
         assert_eq!(w.store.count(TAG), most);
+    });
+}
+
+/// What each command to the world takes against what it costs (logic.md 4.5), as `tests/work.rs` measures the rest. It
+/// prints; run it alone, in release: `cargo test -p pe-logic --release --test acts -- --ignored --nocapture`.
+#[test]
+#[ignore = "a measurement, not a check"]
+fn time_of_a_command() {
+    big_stack(|| {
+        const N: usize = 500;
+        // Each of `N` shooters gives this order in every step: `pieces` is how large what it copies or destroys is.
+        for (what, kind, pieces) in [
+            ("no order", 0, 1),
+            ("a copy of 1 object", 1, 1),
+            ("a copy of 2 objects", 1, 2),
+            ("a velocity", 2, 1),
+            ("a player placed", 3, 1),
+            ("a destroy of 1 object", 4, 1),
+            ("a destroy of 8 objects", 4, 8),
+            ("a destroy of what is gone", 4, 0),
+        ] {
+            let mut w = World::new();
+            for k in 1..pieces {
+                let o = oid(200 + k as u128);
+                w.store.create(o).unwrap();
+                w.store.set_parent(o, Some(oid(BALL)), None).unwrap();
+                w.store.insert(o, Transform::default()).unwrap();
+            }
+            let row = w.id("Order");
+            let tree = |k: usize, p: usize| oid(10_000 + (k * 10 + p) as u128);
+            let at = pos(3.0, 2.0, 1.0);
+            for k in 0..N {
+                let o = oid(100_000 + k as u128);
+                let target = match kind {
+                    1 => oid(BALL),
+                    2 => oid(LIVE),
+                    3 => oid(BODY),
+                    _ => tree(k, 0),
+                };
+                w.store.create(o).unwrap();
+                w.store.insert_raw(TAG, o, &[]).unwrap();
+                w.store.insert_raw(row, o, &order(kind, target, at, STILL, STILL)).unwrap();
+            }
+            let mut runs: Vec<(u128, u64)> = (1..=12)
+                .map(|f| {
+                    for k in (0..N).filter(|_| kind == 4) {
+                        for p in 0..pieces {
+                            w.store.create(tree(k, p)).unwrap();
+                            w.store.insert_raw(TAG, tree(k, p), &[]).unwrap();
+                            w.store.insert(tree(k, p), Transform::default()).unwrap();
+                            if p > 0 {
+                                w.store.set_parent(tree(k, p), Some(tree(k, p - 1)), None).unwrap();
+                            }
+                        }
+                    }
+                    let start = std::time::Instant::now();
+                    let r = w.frame(f, &[], true);
+                    let ns = start.elapsed().as_nanos();
+                    assert!(r.faults.is_empty() && r.refused.is_empty(), "{what}: {:?} {:?}", r.faults, r.refused);
+                    let copies = r.copied.iter().filter(|&&o| w.store.parent(o).is_none()).copied();
+                    for o in copies.collect::<Vec<_>>() {
+                        w.store.destroy(o).unwrap();
+                    }
+                    (ns, r.work)
+                })
+                .skip(2)
+                .collect();
+            runs.sort_unstable();
+            let ((ns, work), worst) = (runs[0], runs[9].0);
+            println!(
+                "{:7.3} ns a unit: {what}, {N} times ({:.3} ms, to {:.3}; {:.2}M units)",
+                ns as f64 / work as f64,
+                ns as f64 / 1e6,
+                worst as f64 / 1e6,
+                work as f64 / 1e6
+            );
+        }
     });
 }

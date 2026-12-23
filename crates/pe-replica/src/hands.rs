@@ -83,7 +83,7 @@ use pe_physics::{
 use pe_seams::Hasher;
 use pe_seams::{Frame, MemberKey, ObjectId, Pos, SimRate, frames_ceil};
 
-use crate::world::{ClaimRow, HAND_RADIUS, HandRow, PlayerRow, ThrowFx, WorldModel};
+use crate::world::{ClaimRow, HAND_RADIUS, HandRow, PhysicalMark, PlayerRow, ThrowFx, WorldModel};
 
 /// D18b's two modes, as pe-world's `Hand.mode` holds them (world-model.md 8.1).
 pub mod hand_mode {
@@ -210,7 +210,7 @@ pub fn is_physical(hand: &HandRow, holding: bool) -> bool {
 }
 
 /// What [`sync`] keeps from step to step to skip the passes that provably change nothing (E4, re-solve step 2;
-/// diverge-eng/resolve-e4-design.md): the stale-body pass only when its inputs changed, and the grab pass only over
+/// diverge-eng/resolve-e4-design.md): the stale-body pass only over what can have become stale, and the grab pass only over
 /// claimed objects and the objects of existing grab joints. Either way the same calls on the physics, in the same order,
 /// so the same faults and the same state. Off ([`Passes::full`]), every step runs both passes over every body.
 #[derive(Clone, Debug, Default)]
@@ -219,22 +219,48 @@ pub struct Passes {
     pub active: bool,
     /// Whether each active pass is checked against the full one beside it (tests): a disagreement adds to `misses`.
     pub check: bool,
-    /// The disagreements [`Passes::check`] found: each stale body the full pass would remove that the active one
-    /// skipped, each grab the full pass would change outside the active set, each grab joint not under its object's
-    /// [`grab_key`], and each wrong cached physical list.
+    /// The disagreements [`Passes::check`] found: each body one pass takes for stale and the other doesn't, each grab the
+    /// full pass would change outside the active set, and each grab joint not under its object's [`grab_key`].
     pub misses: u64,
     /// The steps whose stale-body pass was skipped, its inputs unchanged.
     pub skips: u64,
-    /// The world model's physical objects, sorted, and the [`WorldModel::physical_key`] they were read at.
-    physical: Option<([u64; 4], Vec<ObjectId>)>,
-    /// The inputs of the latest stale-body pass that found nothing to remove: the world model's key, the physics'
-    /// [`PhysicsWorld::bodies_gen`] and the physical hands. While they are the same, the pass finds nothing again: the
-    /// stale bodies are the bound bodies outside the physical objects, the physical hands and the players, and the first
-    /// two are functions of the key, the bound bodies and the players of the generation. A pass that removed a body or
-    /// was refused is never kept (its next run must retry, as the full pass does). Restores need no clearing: a
-    /// restored world model's key is the one its rows had (keys never repeat across states), and every physics image
-    /// restore takes a new generation.
-    clean: Option<([u64; 4], u64, Vec<ObjectId>)>,
+    /// What the latest stale-body pass left behind.
+    clean: Option<Clean>,
+}
+
+/// The state a stale-body pass left: no bound body is stale but those in `owed`. A body is stale if it is none of the
+/// world model's physical objects, the physical hands and the players. So a later pass has to look only at the bodies
+/// added since, the objects that stopped being physical, the hands that were physical, and what is owed. That holds
+/// between any two states, so a restore needs no clearing: the world model compares its rows, and the physics says which
+/// bodies a restore put in, or that it can't.
+#[derive(Clone, Debug)]
+struct Clean {
+    /// The world model's key: while this, the generation and the hands are the same, nothing can have become stale.
+    key: [u64; 5],
+    /// The physics' [`PhysicsWorld::bodies_gen`].
+    bodies: u64,
+    /// The physical hands, sorted.
+    hands: Vec<ObjectId>,
+    /// `None` where the model can't say what changed.
+    world: Option<PhysicalMark>,
+    /// Stale, and still there: parked ones, which are another history's for now, and any the physics refused to remove.
+    owed: Vec<ObjectId>,
+}
+
+/// The world model's physical objects, as [`sync_with`] asks for them.
+struct Listed<'a> {
+    /// Whether an object is one.
+    is: &'a dyn Fn(ObjectId) -> bool,
+    /// All of them, sorted. Only the passes over every body ask, and the checks.
+    all: &'a dyn Fn() -> Vec<ObjectId>,
+    follow: Option<Follow<'a>>,
+}
+
+/// How the stale-body pass finds what changed in the world model.
+struct Follow<'a> {
+    key: [u64; 5],
+    mark: &'a dyn Fn() -> Option<PhysicalMark>,
+    changed: &'a dyn Fn(&PhysicalMark) -> Option<Vec<ObjectId>>,
 }
 
 impl Passes {
@@ -272,7 +298,7 @@ pub fn sync<W: WorldModel + ?Sized>(
     // A body the world model lists neither as a physical object nor as a physical hand: a hand that opened, changed
     // mode or is gone. Players are crate::players's, synced before the hands.
     let Some(key) = passes.active.then(|| world.physical_key()).flatten() else {
-        (passes.physical, passes.clean) = (None, None);
+        passes.clean = None;
         let mut bodies = world.physical();
         bodies.sort_unstable();
         return sync_with(
@@ -282,8 +308,7 @@ pub fn sync<W: WorldModel + ?Sized>(
             &owners,
             &claims,
             &physical_hands,
-            &bodies,
-            None,
+            &Listed { is: &|id| bodies.binary_search(&id).is_ok(), all: &|| bodies.clone(), follow: None },
             origin,
             rate,
             frame,
@@ -291,40 +316,31 @@ pub fn sync<W: WorldModel + ?Sized>(
             passes,
         );
     };
-    match &passes.physical {
-        Some((k, kept)) if *k == key => {
-            if passes.check {
-                let mut fresh = world.physical();
-                fresh.sort_unstable();
-                passes.misses += u64::from(*kept != fresh);
-            }
-        }
-        _ => {
-            let mut bodies = world.physical();
-            bodies.sort_unstable();
-            passes.physical = Some((key, bodies));
-        }
-    }
-    let bodies = std::mem::take(&mut passes.physical.as_mut().expect("kept above").1);
-    let out = sync_with(
+    let all = || {
+        let mut bodies = world.physical();
+        bodies.sort_unstable();
+        bodies
+    };
+    let (mark, changed) = (|| world.physical_mark(), |m: &PhysicalMark| world.physical_changed(m));
+    let listed = Listed {
+        is: &|id| world.is_physical(id),
+        all: &all,
+        follow: Some(Follow { key, mark: &mark, changed: &changed }),
+    };
+    sync_with(
         world.settings().gravity,
         physics,
         hands,
         &owners,
         &claims,
         &physical_hands,
-        &bodies,
-        Some(key),
+        &listed,
         origin,
         rate,
         frame,
         grab_ns,
         passes,
-    );
-    if let Some((_, kept)) = passes.physical.as_mut() {
-        *kept = bodies;
-    }
-    out
+    )
 }
 
 /// Each member's player body, for the hands that ride one ([`Rider`]).
@@ -382,11 +398,52 @@ pub(crate) fn sync_recorded(
     let mut passes = Passes::full();
     let (claims, owners, gravity) = (&inputs.claims, &inputs.owners, inputs.gravity);
     let hold = &physical_hands;
-    sync_with(gravity, physics, hands, owners, claims, hold, &bodies, None, origin, rate, frame, None, &mut passes)
+    let listed = Listed { is: &|id| bodies.binary_search(&id).is_ok(), all: &|| bodies.clone(), follow: None };
+    sync_with(gravity, physics, hands, owners, claims, hold, &listed, origin, rate, frame, None, &mut passes)
 }
 
-/// [`sync`] on `bodies`, the world model's physical objects, sorted, read at `key` (`None`: no key, no reuse), under
-/// the world model's `gravity`.
+/// The stale bodies ([`Clean`]) among those that can be, in id order, parked ones too: `None` where nothing can have
+/// become stale since the latest pass. It goes over every body where it can't be told which can.
+fn stale_bodies(
+    physics: &PhysicsWorld,
+    physical_hands: &[&HandRow],
+    hand_ids: &[ObjectId],
+    listed: &Listed,
+    clean: Option<&Clean>,
+) -> Option<Vec<ObjectId>> {
+    let stale = |id: &ObjectId, physical: &dyn Fn(ObjectId) -> bool| {
+        !physical(*id) && !physical_hands.iter().any(|h| h.hand == *id) && !physics.is_player(*id)
+    };
+    let since = |c: &Clean| -> Option<Vec<ObjectId>> {
+        let follow = listed.follow.as_ref()?;
+        let mut ids = if c.key == follow.key { Vec::new() } else { (follow.changed)(c.world.as_ref()?)? };
+        if c.bodies != physics.bodies_gen() {
+            ids.extend(physics.bodies_added_since(c.bodies)?);
+        }
+        ids.extend(c.hands.iter().chain(&c.owed));
+        ids.sort_unstable();
+        ids.dedup();
+        ids.retain(|id| physics.has_body(*id) && stale(id, listed.is));
+        Some(ids)
+    };
+    if physics.is_poisoned() {
+        let all = (listed.all)();
+        return Some(physics.objects().filter(|id| stale(id, &|id| all.binary_search(&id).is_ok())).collect());
+    }
+    if let Some(c) = clean {
+        let same = listed.follow.as_ref().is_some_and(|f| f.key == c.key) && c.bodies == physics.bodies_gen();
+        if same && c.hands == hand_ids && c.owed.is_empty() {
+            return None;
+        }
+        if let Some(ids) = since(c) {
+            return Some(ids);
+        }
+    }
+    let all = (listed.all)();
+    Some(physics.objects().filter(|id| stale(id, &|id| all.binary_search(&id).is_ok())).collect())
+}
+
+/// [`sync`] on the world model's physical objects as `listed` gives them, under the world model's `gravity`.
 #[allow(clippy::too_many_arguments)]
 fn sync_with(
     gravity: [f32; 3],
@@ -395,8 +452,7 @@ fn sync_with(
     owners: &[(MemberKey, ObjectId)],
     claims: &[ClaimRow],
     physical_hands: &[&HandRow],
-    bodies: &[ObjectId],
-    key: Option<[u64; 4]>,
+    listed: &Listed,
     origin: Pos,
     rate: SimRate,
     frame: Frame,
@@ -404,46 +460,46 @@ fn sync_with(
     passes: &mut Passes,
 ) -> (u64, Holds) {
     // L4's masked chase: a parked hand or body is the replaced history's (at P0) and is never written, so the sync
-    // drives and grabs the reach only.
-    let (kept_hands, kept_bodies): (Vec<&HandRow>, Vec<ObjectId>);
-    let (physical_hands, bodies) = if physics.parked().is_some() {
+    // drives and grabs the reach only. `listed` keeps the parked ones: only what a hand holds is asked about below.
+    let kept_hands: Vec<&HandRow>;
+    let physical_hands = if physics.parked().is_some() {
         kept_hands = physical_hands.iter().copied().filter(|h| !physics.is_parked(h.hand)).collect();
-        kept_bodies = bodies.iter().copied().filter(|&b| !physics.is_parked(b)).collect();
-        (&kept_hands[..], &kept_bodies[..])
+        &kept_hands[..]
     } else {
-        (physical_hands, bodies)
-    };
-    let stale_of = |physics: &PhysicsWorld| -> Vec<ObjectId> {
-        physics
-            .objects()
-            .filter(|id| {
-                bodies.binary_search(id).is_err()
-                    && !physical_hands.iter().any(|h| h.hand == *id)
-                    && !physics.is_player(*id)
-                    // L4's in-place replay: a parked body (another member's hand outside the reach) is the live
-                    // world's at p, never stale.
-                    && !physics.is_parked(*id)
-            })
-            .collect()
+        physical_hands
     };
     let mut hand_ids: Vec<ObjectId> = physical_hands.iter().map(|h| h.hand).collect();
     hand_ids.sort_unstable();
-    let inputs = key.map(|k| (k, physics.bodies_gen(), hand_ids));
     let mut faults: u64 = 0;
-    if inputs.is_some() && passes.clean == inputs && !physics.is_poisoned() {
-        passes.skips += 1;
-        if passes.check {
-            passes.misses += stale_of(physics).len() as u64;
+    let found = stale_bodies(physics, physical_hands, &hand_ids, listed, passes.clean.as_ref());
+    if passes.check {
+        let full = stale_bodies(physics, physical_hands, &hand_ids, listed, None).unwrap_or_default();
+        let found = found.as_deref().unwrap_or_default();
+        let one = |a: &[ObjectId], b: &[ObjectId]| a.iter().filter(|id| b.binary_search(id).is_err()).count() as u64;
+        passes.misses += one(&full, found) + one(found, &full);
+    }
+    match found {
+        None => passes.skips += 1,
+        Some(stale) => {
+            let mut owed = Vec::new();
+            for id in stale {
+                // L4's in-place replay: a parked body (another member's hand outside the reach) is the live world's at p,
+                // so it stays for now.
+                if physics.is_parked(id) {
+                    owed.push(id);
+                } else if physics.remove_body(id).is_err() {
+                    faults += 1;
+                    owed.push(id);
+                }
+            }
+            passes.clean = listed.follow.as_ref().map(|f| Clean {
+                key: f.key,
+                bodies: physics.bodies_gen(),
+                hands: hand_ids,
+                world: (f.mark)(),
+                owed,
+            });
         }
-    } else {
-        let stale = stale_of(physics);
-        let removed = !stale.is_empty();
-        for id in stale {
-            faults += u64::from(physics.remove_body(id).is_err());
-        }
-        // Kept only after a pass that found nothing: a removal takes a new generation anyway, and a refused one must
-        // be retried next step, as the full pass would.
-        passes.clean = if removed || faults > 0 { None } else { inputs };
     }
     let g = (gravity[0] * gravity[0] + gravity[1] * gravity[1] + gravity[2] * gravity[2]).sqrt();
     let mut riders: Vec<Rider> = Vec::new();
@@ -467,16 +523,16 @@ fn sync_with(
     }
     let t = grab_ns.is_some().then(std::time::Instant::now);
     if !owners.is_empty() {
-        faults += grabs_with_riders(physics, claims, bodies, hands, &riders);
+        faults += grabs_with_riders(physics, claims, listed.is, hands, &riders);
     } else if passes.active && !physics.is_poisoned() {
-        let held = held_objects(physics, claims, bodies);
+        let held = held_objects(physics, claims, listed.is);
         if passes.check {
-            passes.misses += grab_misses(physics, claims, bodies, &held);
+            passes.misses += grab_misses(physics, claims, &(listed.all)(), &held);
         }
         faults += grabs(physics, claims, &held, hands);
         debug_assert_eq!(passes.misses, 0, "the hand sync's active passes disagree with the full ones at {frame:?}");
     } else {
-        faults += grabs(physics, claims, bodies, hands);
+        faults += grabs(physics, claims, &(listed.all)(), hands);
     }
     if let (Some(ns), Some(t)) = (grab_ns, t) {
         *ns += crate::costs::since(t);
@@ -499,27 +555,27 @@ fn player_of(riders: &[Rider], hand: ObjectId) -> Option<ObjectId> {
     riders.iter().find(|r| r.hand == hand).map(|r| r.player)
 }
 
-/// The objects [`grabs`] can act on, sorted: of `bodies`, those a claim names with a hand, and those with a grab joint
-/// (each joint's `b`, so a key that is not its object's [`grab_key`] is still found, and checked as the full pass
-/// checks it). Every arm of `grabs` needs a grab joint under the object's key or a claim with a hand, so `grabs` over
+/// The objects [`grabs`] can act on, sorted: of the `physical` ones that aren't parked, those a claim names with a hand, and those
+/// with a grab joint (each joint's `b`, so a key that is not its object's [`grab_key`] is still found, and checked as the
+/// full pass checks it). Every arm of `grabs` needs a grab joint under the object's key or a claim with a hand, so `grabs` over
 /// these makes the same calls, in the same order, as over every body (@design-reviewer).
-fn held_objects(physics: &PhysicsWorld, claims: &[ClaimRow], bodies: &[ObjectId]) -> Vec<ObjectId> {
+fn held_objects(physics: &PhysicsWorld, claims: &[ClaimRow], physical: &dyn Fn(ObjectId) -> bool) -> Vec<ObjectId> {
     let joined = physics.grab_joints().filter_map(|k| physics.joint_objects(k).and_then(|(_, b)| b));
     let mut ids: Vec<ObjectId> = claims
         .iter()
         .filter(|c| c.hand != ObjectId::NONE)
         .map(|c| c.object)
         .chain(joined)
-        .filter(|id| bodies.binary_search(id).is_ok())
+        .filter(|&id| physical(id) && !physics.is_parked(id))
         .collect();
     ids.sort_unstable();
     ids.dedup();
     ids
 }
 
-/// The check beside the grab pass over `held` ([`Passes::check`]): each object of `bodies` outside `held` that the full
-/// pass would act on, and each grab joint not under its object's [`grab_key`] (only [`hold`] makes grab joints, always
-/// under that key).
+/// The check beside the grab pass over `held` ([`Passes::check`]): each unparked object of `bodies` outside `held` that
+/// the full pass would act on, and each grab joint not under its object's [`grab_key`] (only [`hold`] makes grab joints,
+/// always under that key).
 fn grab_misses(physics: &PhysicsWorld, claims: &[ClaimRow], bodies: &[ObjectId], held: &[ObjectId]) -> u64 {
     let hand_of = |id: ObjectId| claims.iter().find(|c| c.object == id && c.hand != ObjectId::NONE).map(|c| c.hand);
     let acts = |object: ObjectId| {
@@ -531,7 +587,8 @@ fn grab_misses(physics: &PhysicsWorld, claims: &[ClaimRow], bodies: &[ObjectId],
             _ => false,
         }
     };
-    let outside = bodies.iter().filter(|&&o| held.binary_search(&o).is_err() && acts(o)).count() as u64;
+    let missed = |o: ObjectId| held.binary_search(&o).is_err() && !physics.is_parked(o) && acts(o);
+    let outside = bodies.iter().filter(|&&o| missed(o)).count() as u64;
     let misplaced = physics
         .grab_joints()
         .filter(|&k| physics.joint_objects(k).and_then(|(_, b)| b).map(grab_key) != Some(k))
@@ -859,14 +916,18 @@ pub fn grab_key(object: ObjectId) -> JointKey {
 
 /// The grab joints for `claims`, after the hands are driven: one for each claim by a hand with a body on an object
 /// with one, and none other. `bodies` are the world model's physical objects, in id order: every object a grab
-/// joint can hold, so probing their keys finds every grab joint (a removed body takes its joints with it). `hands`
-/// are the world model's, in id order, for each holder's strength.
+/// joint can hold, so probing their keys finds every grab joint (a removed body takes its joints with it). A parked
+/// one's joint is the replaced history's and stays. `hands` are the world model's, in id order, for each holder's
+/// strength.
 fn grabs(physics: &mut PhysicsWorld, claims: &[ClaimRow], bodies: &[ObjectId], hands: &[HandRow]) -> u64 {
     let mut faults = 0;
     let held = |id: ObjectId| claims.iter().find(|c| c.object == id && c.hand != ObjectId::NONE).map(|c| c.hand);
     // A hand with a body is one of `hands` (`sync` removes any other), so a missing one never holds.
     let strength = |hand: ObjectId| hands.binary_search_by_key(&hand, |h| h.hand).map_or(0.0, |i| hands[i].strength);
     for &object in bodies {
+        if physics.is_parked(object) {
+            continue;
+        }
         let key = grab_key(object);
         let joint = physics.joint_kind(key);
         let hand = held(object).filter(|&hand| physics.has_body(hand) && physics.has_body(object));
@@ -910,14 +971,15 @@ fn apart_key(object: ObjectId) -> JointKey {
 fn grabs_with_riders(
     physics: &mut PhysicsWorld,
     claims: &[ClaimRow],
-    bodies: &[ObjectId],
+    physical: &dyn Fn(ObjectId) -> bool,
     hands: &[HandRow],
     riders: &[Rider],
 ) -> u64 {
     let mut faults = 0;
     // Each held object's hand, by its first claim, as `grabs` takes it.
     let mut held: BTreeMap<ObjectId, ObjectId> = BTreeMap::new();
-    for c in claims.iter().filter(|c| c.hand != ObjectId::NONE && bodies.binary_search(&c.object).is_ok()) {
+    let there = |id: ObjectId| physical(id) && !physics.is_parked(id);
+    for c in claims.iter().filter(|c| c.hand != ObjectId::NONE && there(c.object)) {
         if physics.has_body(c.hand) && physics.has_body(c.object) {
             held.entry(c.object).or_insert(c.hand);
         }
@@ -1159,6 +1221,70 @@ fn capped(v: [f32; 3], max: f32) -> [f32; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What is parked is another history's: its hold stays when its claim is gone, and no hand of the reach takes it. What
+    /// isn't parked is held and let go as ever. Alike with the passes over every body and over what is active.
+    #[test]
+    fn a_parked_hold_is_left_alone() {
+        use pe_physics::PhysicsConfig;
+        let id = |n: u128| ObjectId::from_u128((9 << 32) | n);
+        let me = MemberKey([7; 32]);
+        let (crates, by) = ([id(1), id(2)], [id(3), id(4)]);
+        for active in [true, false] {
+            let mut pw = PhysicsWorld::new(PhysicsConfig::engine()).unwrap();
+            for (n, crate_) in crates.into_iter().enumerate() {
+                let shape = ShapeDesc::new(Geometry::Box { half_extents: [0.1; 3] });
+                let at = [4.0 * n as f64, 1.0, 0.0];
+                pw.add_body(crate_, &BodyDesc::new(BodyKind::Dynamic, at).with_shape(shape)).unwrap();
+            }
+            let rows: Vec<HandRow> = (by.into_iter().enumerate())
+                .map(|(n, hand)| HandRow {
+                    hand,
+                    owner: me,
+                    target: Pos::ORIGIN.checked_add(pe_seams::Offset([4.0 * n as f64, 1.0, 0.3])).unwrap(),
+                    rotation: [0.0, 0.0, 0.0, 1.0],
+                    grip: 1.0,
+                    engaged: true,
+                    stamp: Frame(0),
+                    span: 1,
+                    previous: None,
+                    mode: hand_mode::CLOSED_HAND,
+                    strength: 1500.0,
+                    body_target: None,
+                })
+                .collect();
+            let claim = |object, hand| ClaimRow { object, hand, member: me, since: Frame(0) };
+            let sync = |pw: &mut PhysicsWorld, claims: &[ClaimRow]| {
+                let mut passes = if active { Passes::active(true) } else { Passes::full() };
+                let (hold, gravity) = (physical_hands(&rows, claims), [0.0, -9.81, 0.0]);
+                let rate = SimRate::DEFAULT;
+                let listed = Listed { is: &|id| crates.contains(&id), all: &|| crates.to_vec(), follow: None };
+                let (faults, _) = sync_with(
+                    gravity,
+                    pw,
+                    &rows,
+                    &[],
+                    claims,
+                    &hold,
+                    &listed,
+                    Pos::ORIGIN,
+                    rate,
+                    Frame(0),
+                    None,
+                    &mut passes,
+                );
+                assert_eq!((faults, passes.misses), (0, 0));
+                crates.map(|c| pw.joint_kind(grab_key(c)) == Some(JointKind::Grab))
+            };
+            let both = [claim(crates[0], by[0]), claim(crates[1], by[1])];
+            assert_eq!(sync(&mut pw, &both), [true, true]);
+            pw.park_except(&[crates[0], by[0]]).unwrap();
+            assert_eq!(sync(&mut pw, &both), [true, true]);
+            assert_eq!(sync(&mut pw, &both[..1]), [true, true], "the parked hold stays without its claim");
+            assert_eq!(sync(&mut pw, &[claim(crates[1], by[0])]), [false, true], "nor does the other hand take it");
+            assert_eq!(sync(&mut pw, &both), [true, true], "the hand holds its own again");
+        }
+    }
 
     /// (@physics-2) A physics-based player put 0.3 m aside while it holds a crate, too near for its hand to be placed
     /// anew, still holds it exactly where it did. Red with the hand left behind and the hold made again: 0.3 m off.

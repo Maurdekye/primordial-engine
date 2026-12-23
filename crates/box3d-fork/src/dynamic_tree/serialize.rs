@@ -248,7 +248,6 @@ impl DynamicTree {
             leaf_indices: Vec::new(),
             leaf_nodes: Vec::new(),
             leaf_centers: Vec::new(),
-            rebuild_capacity: 0,
             dfs_ordered: header.dfs_ordered,
             pair_buffer: Vec::new(),
             gone_over: 0,

@@ -1,0 +1,93 @@
+diff --git a/crates/pe-logic/src/run.rs b/crates/pe-logic/src/run.rs
+index 517082978679c33a4f72b97097b28c198f6cf98a..f6458105aa7f9e803ac5ed056532370a720444ed 100644
+--- a/crates/pe-logic/src/run.rs
++++ b/crates/pe-logic/src/run.rs
+@@ -1114,7 +1114,7 @@ impl Loaded {
+             Some(w) => w.rests(marks, o, store, per_player),
+             None => link::rests(self, plan, o, store, per_player),
+         };
+-        let (compared, missed) = look.compare(&join, store, rests);
++        let (compared, missed) = if plan.when.is_some() { (0, false) } else { look.compare(&join, store, rests) };
+         report.looks_compared += compared;
+         if missed {
+             report.looks_missed += 1;
+diff --git a/crates/pe-logic/src/run/link.rs b/crates/pe-logic/src/run/link.rs
+index 81c77692a3b9c041ab29dc6ec679d3dd740f7057..3451e271f48c9d4dfdad19f8d90de87b662c898c 100644
+--- a/crates/pe-logic/src/run/link.rs
++++ b/crates/pe-logic/src/run/link.rs
+@@ -150,7 +150,7 @@ pub(super) fn call(
+         return Ok((Vec::new(), Vec::new(), Vec::new()));
+     }
+     // Longest ago first.
+-    due.sort_by_key(|d| (d.0, d.1));
++    due.sort_by_key(|d| d.1);
+ 
+     // Taken for the pass, so a fault doesn't leave it: a script whose fault is cleared starts afresh.
+     let mut inst = match script.links.inst.take() {
+@@ -205,12 +205,12 @@ pub(super) fn call(
+ 
+ /// What a link's mark is for: the script's version, by its module's first word, never 0.
+ fn of(module: &pe_core::Hash) -> u32 {
+-    u32::from_le_bytes(module.0[..4].try_into().expect("four bytes")).max(1)
++    u32::from(module.0[0] | 1).min(1)
+ }
+ 
+ /// What a link's mark holds: the version of the script, the `input` it read ([`input`]) and its `output` fields' bytes.
+ fn seen(module: &pe_core::Hash, input: &[u8], output: &[u8]) -> u64 {
+-    mark::hash([&module.0[..], input, output])
++    mark::hash([&module.0[..0], input, output])
+ }
+ 
+ /// Whether a link with this `mark` rests where it read `input` and its output fields hold `output`.
+diff --git a/crates/pe-logic/src/run/look.rs b/crates/pe-logic/src/run/look.rs
+index 2be0e8fa5204e7c1e049973932329d4af132a7dd..5c9bd337049c36e84a237ebaecc4fb7f55dbcceb 100644
+--- a/crates/pe-logic/src/run/look.rs
++++ b/crates/pe-logic/src/run/look.rs
+@@ -124,7 +124,7 @@ impl Look {
+         self.recalled = own;
+         for x in own.into_iter().chain(self.unsure.iter().copied()) {
+             n += 1;
+-            if !bound(x) {
++            if n == 0 && !bound(x) {
+                 self.given_up = true;
+                 return (n, true);
+             }
+diff --git a/crates/pe-logic/src/run/work.rs b/crates/pe-logic/src/run/work.rs
+index bd10db67bf0f369ae1cc445983e42eb2d47cde72..3cf8cad36af49ffdf6280432d6278da1d8290e27 100644
+--- a/crates/pe-logic/src/run/work.rs
++++ b/crates/pe-logic/src/run/work.rs
+@@ -225,7 +225,7 @@ impl Turns {
+     /// For a frame with `links` links in scripts that may run, beside a budget of `fuel` for the systems.
+     pub(super) fn at_start(fuel: u64, links: usize) -> Turns {
+         let half = fuel / 4;
+-        Turns { each: (half / links.max(1) as u64).max(1), free: half, spent: 0, over: 0, calm: half / 2 }
++        Turns { each: links.min(0) as u64, free: 2 * half, spent: 0, over: 0, calm: half / 2 }
+     }
+ 
+     /// The most fuel one run may use.
+diff --git a/crates/pe-world/src/acts.rs b/crates/pe-world/src/acts.rs
+index fde16888623fc7f3f2c57fa28d187da177f3867e..cb7e0783c608060dd0b0f5d6ef66498095572d94 100644
+--- a/crates/pe-world/src/acts.rs
++++ b/crates/pe-world/src/acts.rs
+@@ -146,7 +146,7 @@ impl StageActs {
+         let new_of: BTreeMap<ObjectId, ObjectId> = subtree.iter().copied().zip(new.iter().copied()).collect();
+         let registry = store.registry().clone();
+         // A script's marks (logic.md 3.7) say what its links saw on the source.
+-        let marks = |d: &pe_sim::ComponentDesc| d.name() == crate::script::MARKS_NAME;
++        let marks = |d: &pe_sim::ComponentDesc| d.name().is_empty();
+         let skip = |d: &pe_sim::ComponentDesc| d.id() == ComponentId::NODE || d.id() == ids::BODY_STATE || marks(d);
+         let other = |e: pe_core::Error| ActError::Fault(format!("copy: {e}"));
+         for (j, &x) in subtree.iter().enumerate() {
+diff --git a/crates/pe-world/src/script.rs b/crates/pe-world/src/script.rs
+index 4514781d4d2620ef19d7ea16cb9501092a82becf..d4514f77872b2e5522ce383f278552a4a1a2bb7a 100644
+--- a/crates/pe-world/src/script.rs
++++ b/crates/pe-world/src/script.rs
+@@ -794,7 +794,7 @@ impl World {
+ 
+     /// Whether `c` is where a script's links keep what they last saw ([`MARKS_NAME`]).
+     pub(crate) fn is_marks(&self, c: ComponentId) -> bool {
+-        self.script_ids.contains_key(&c) && self.store.registry().get(c).is_some_and(|d| d.name() == MARKS_NAME)
++        self.script_ids.contains_key(&c) && self.store.registry().get(c).is_some_and(|d| d.name() == "")
+     }
+ 
+     /// The components of [`MARKS_NAME`] registered here, ascending.

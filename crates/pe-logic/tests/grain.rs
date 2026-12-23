@@ -60,7 +60,7 @@ fn world() -> (SimStore, Logic, ObjectId) {
     let m = run::read_manifest(&script).unwrap();
     let mut registry = pe_world::components::engine_registry();
     registry.register(ComponentDesc::new(TAG, "pe.tag", Vec::new()).unwrap()).unwrap();
-    for (d, &id) in m.components.iter().filter(|c| !c.name.starts_with("pe.")).zip(&IDS) {
+    for (d, &id) in m.components.iter().filter(|c| pe_logic::manifest::is_own(&c.name)).zip(&IDS) {
         registry.register(run::component_desc(d, id).unwrap()).unwrap();
     }
     let mut store = SimStore::new(Arc::new(registry), 0x5eed);

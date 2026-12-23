@@ -6,7 +6,7 @@
 pub const MANIFEST_MAGIC: [u8; 4] = *b"PEM1";
 
 /// pe-sdk's version, recorded in the manifest and pinned under the SDK hash in `CommitScript`.
-pub const SDK_VERSION: u32 = 4;
+pub const SDK_VERSION: u32 = 5;
 
 /// The most components one system may bind.
 pub const MAX_BOUND: usize = 8;
@@ -37,6 +37,9 @@ pub struct BatchHeader {
     pub cmd_len: u32,
     /// Offset of each bound component's column, in the order of the system's `bound` list.
     pub columns: [u32; MAX_BOUND],
+    /// 1 if a pure link that drives something the system reads has objects waiting for their turn (logic.md 3.7).
+    pub late: u32,
+    pub _pad: u32,
 }
 
 pub const HEADER_BYTES: usize = core::mem::size_of::<BatchHeader>();
@@ -48,7 +51,7 @@ impl BatchHeader {
         b[0..8].copy_from_slice(&self.frame.to_le_bytes());
         b[8..16].copy_from_slice(&self.seed.to_le_bytes());
         let words = [self.rate_hz, self.n, self.ids, self.cmd, self.cmd_cap, self.cmd_len];
-        for (k, w) in words.iter().chain(self.columns.iter()).enumerate() {
+        for (k, w) in words.iter().chain(&self.columns).chain(&[self.late, self._pad]).enumerate() {
             b[16 + 4 * k..20 + 4 * k].copy_from_slice(&w.to_le_bytes());
         }
         b
@@ -70,6 +73,8 @@ impl BatchHeader {
             cmd_cap: w(4),
             cmd_len: w(5),
             columns,
+            late: w(6 + MAX_BOUND),
+            _pad: w(7 + MAX_BOUND),
         }
     }
 }

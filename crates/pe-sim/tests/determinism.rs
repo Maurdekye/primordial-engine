@@ -3,8 +3,8 @@
 
 mod scenario;
 
-use pe_core::Frame;
 use pe_core::hash::Hasher;
+use pe_core::{Frame, ObjectId};
 use pe_sim::{SimStore, Snapshot, Transform};
 use scenario::*;
 
@@ -65,11 +65,12 @@ fn snapshot_is_isolated_from_later_writes() {
     let mut sched = schedule();
     sched.run(&mut store, 50);
     // Direct writes through every mutable path.
-    let first = store.objects()[0];
+    let first = store.objects().next().unwrap();
     if let Some(t) = store.get_mut::<Transform>(first) {
         t.pos[0] += 1.0;
     }
-    store.column_mut::<Velocity>().1.iter_mut().for_each(|v| v.spin = 0.0);
+    let moving: Vec<ObjectId> = store.iter::<Velocity>().map(|(id, _)| id).collect();
+    moving.into_iter().for_each(|id| store.get_mut::<Velocity>(id).unwrap().spin = 0.0);
     assert_ne!(store.state_hash(), before);
     assert_eq!(snap.state_hash(), before);
     assert_eq!(snap.to_bytes(), bytes);

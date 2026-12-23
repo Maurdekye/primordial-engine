@@ -65,12 +65,17 @@ pub fn of_object(snap: &WorldSnapshot, id: ObjectId) -> Vec<Named> {
     out
 }
 
-/// Every reference `snap` holds: each live object's rows, and each script's active and pending source archive. What
-/// a machine notes after it imports a state, or at startup. Each once.
+/// The source archives of `snap`'s scripts, active and pending.
+pub fn of_scripts(snap: &WorldSnapshot) -> Vec<Named> {
+    let sources = snap.modules().values().map(|m| m.source).chain(snap.pending().values().map(|p| p.source));
+    dedup(sources.map(|r| Named { r, file: false }).collect())
+}
+
+/// Every reference `snap` holds: each live object's rows, and each script's active and pending source archive. Each
+/// once. It goes over the whole world: [`crate::names::Names`] keeps the same from state to state.
 pub fn of_snapshot(snap: &WorldSnapshot) -> Vec<Named> {
     let mut out: Vec<Named> = snap.all().iter().flat_map(|&id| of_object(snap, id)).collect();
-    out.extend(snap.modules().values().map(|m| Named { r: m.source, file: false }));
-    out.extend(snap.pending().values().map(|p| Named { r: p.source, file: false }));
+    out.extend(of_scripts(snap));
     dedup(out)
 }
 

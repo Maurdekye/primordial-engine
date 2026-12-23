@@ -75,11 +75,16 @@ use pe_world::{Footprint, FrameEnd, RekeyReport, VoidKind, World, input_phase, p
 use crate::blobs::{BlobShapes, Built, Read};
 use crate::logic::{ScriptRow, ScriptRunner, StageWorld};
 use crate::world::{
-    BodyKind, BodyRow, BodyStateRow, Change, ClaimRow, Effects, HAND_RADIUS, HandRow, LogicFx, Phase, PhysicsSettings,
-    PlayerRow, PushFx, ShapePart, ShapeReason, ShapeRow, ThrowFx, Unbuildable, ViewMark, WorldModel,
+    BodyKind, BodyRow, BodyStateRow, Change, ClaimRow, Effects, HAND_RADIUS, HandRow, LogicFx, Phase, PhysicalMark,
+    PhysicsSettings, Place, PlayerRow, PushFx, ShapePart, ShapeReason, ShapeRow, ThrowFx, Unbuildable, ViewChanged,
+    ViewMark, WorldModel,
 };
 
 const IDENTITY_ROTATION: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
+
+/// How many objects and tombstones [`WorldModel::check_kept`] looks at in a frame: once round 10,000 objects in 42 s at 60
+/// frames a second.
+const KEPT_A_FRAME: usize = 4;
 
 /// pe-world's world, for one domain.
 #[derive(Clone, Debug)]
@@ -100,6 +105,10 @@ pub struct PeWorld {
     wrote: Option<Vec<ObjectId>>,
     /// The leaves the last `write_physics` refreshed, until taken (re-solve step 4, L4's live leaf log). Not state.
     cut_leaves: Option<Vec<(ObjectId, Option<Hash>)>>,
+    /// [`WorldModel::report_touches`]. Not state.
+    touches: bool,
+    /// Where [`WorldModel::check_kept`] is. Not state.
+    kept: pe_world::KeptRound,
 }
 
 /// The author's prediction of its own code commit (logic.md 6.2a's option (i); @coordinator-opus).
@@ -146,9 +155,6 @@ struct Prediction {
     from: Frame,
 }
 
-/// The columns [`PeWorld`]'s view never reads: a `BodyState` is the physics', written anew at every cut.
-const NOT_DRAWN: [ComponentId; 1] = [BodyState::ID];
-
 /// [`PeWorld`]'s [`ViewMark`]. It finds what changed by comparing the rows, so no write has to say that it wrote: a step,
 /// an edit, a script, a rollback, a swapped-in copy and an import are all found alike.
 struct Marked {
@@ -160,6 +166,12 @@ struct Marked {
 }
 
 impl PeWorld {
+    /// The columns the view never reads: a `BodyState` is the physics', written anew at every cut, and a script's marks
+    /// (logic.md 3.7) are the runner's.
+    fn not_drawn(&self) -> Vec<ComponentId> {
+        [BodyState::ID].into_iter().chain(self.world.marks()).collect()
+    }
+
     /// [`sound_clips`] for `id`'s sound `s` at this state's frame. A stored one (in a folder or a template) doesn't play.
     fn view_clips(&self, id: ObjectId, s: &Sound) -> Option<pe_seams::SoundClips> {
         let store = self.world.store();
@@ -272,7 +284,17 @@ impl PeWorld {
 
     pub fn new(world: World, domain: DomainId) -> PeWorld {
         let shapes = BlobShapes::default();
-        PeWorld { world, domain, predict: Predict::default(), shapes, recorded: None, wrote: None, cut_leaves: None }
+        PeWorld {
+            world,
+            domain,
+            predict: Predict::default(),
+            shapes,
+            recorded: None,
+            wrote: None,
+            cut_leaves: None,
+            touches: false,
+            kept: pe_world::KeptRound::default(),
+        }
     }
 
     pub fn world(&self) -> &World {
@@ -884,12 +906,17 @@ impl WorldModel for PeWorld {
         all.into_iter().collect()
     }
 
+    fn report_touches(&mut self, on: bool) {
+        self.touches = on;
+    }
+
     /// pe-world's hooks around the runner: `World::logic_stage` hands it the store, the guard, the faulted assets and
     /// the row check; `World::after_logic` records what it reported and gives the footprint, whose physics effects are
     /// found as an entry's are (module doc), with every `Transform` write and removal the runner reported. Each event
     /// is placed at its object's world position after the stage, or where it was at the stage's start if the stage
     /// removed it.
     fn logic_stage(&mut self, frame: Frame, stage: Stage, runner: &mut dyn ScriptRunner) -> LogicFx {
+        let touches = self.touches;
         let scripts: Vec<ScriptRow> = self
             .world
             .shared_modules()
@@ -900,6 +927,7 @@ impl WorldModel for PeWorld {
                 version: m.v(),
                 components: m.components.clone(),
                 born: m.born,
+                activated: m.activate_at,
             })
             .collect();
         if scripts.is_empty() {
@@ -923,6 +951,7 @@ impl WorldModel for PeWorld {
                 pins: &pins,
                 modules: Some(before.modules()),
                 members: &members,
+                touches,
             };
             runner.run_stage(stage, &scripts, store, &world)
         });
@@ -962,6 +991,7 @@ impl WorldModel for PeWorld {
             events,
             host_faults: out.host_faults,
             fp_resets: out.fp_resets,
+            looks: out.looks,
             missing: out.missing,
             scripts,
         }
@@ -975,8 +1005,20 @@ impl WorldModel for PeWorld {
         self.world.physical()
     }
 
-    fn physical_key(&self) -> Option<[u64; 4]> {
+    fn physical_key(&self) -> Option<[u64; 5]> {
         Some(self.world.physical_key())
+    }
+
+    fn is_physical(&self, id: ObjectId) -> bool {
+        self.world.is_physical(id)
+    }
+
+    fn physical_mark(&self) -> Option<PhysicalMark> {
+        Some(Arc::new(self.world.physical_rows()))
+    }
+
+    fn physical_changed(&self, mark: &PhysicalMark) -> Option<Vec<ObjectId>> {
+        Some(self.world.physical_changed(mark.downcast_ref::<pe_sim::KeptRows>()?))
     }
 
     fn hands(&self) -> Vec<HandRow> {
@@ -1086,24 +1128,31 @@ impl WorldModel for PeWorld {
             Some(again) => again.iter().copied().filter(|id| s.has::<File>(*id)).filter(unread).collect(),
             None => s.iter::<File>().map(|(id, _)| id).filter(unread).collect(),
         };
-        Some(Box::new(Marked { rows: s.keep_rows(&NOT_DRAWN), held, unread }))
+        Some(Box::new(Marked { rows: s.keep_rows(&self.not_drawn()), held, unread }))
     }
 
-    fn view_changed(&self, mark: &ViewMark) -> Option<Vec<ObjectId>> {
+    fn view_changed(&self, mark: &ViewMark) -> Option<ViewChanged> {
         let mark = mark.downcast_ref::<Marked>()?;
         let s = self.world.store();
-        // A world pose, whose body an object is part of and whether it is stored in a folder come from what is above it.
-        let mut out = s.changed_since(&mark.rows, &NOT_DRAWN);
-        let mut below: Vec<ObjectId> = out.clone();
-        let mut walked = BTreeSet::new();
-        while let Some(id) = below.pop() {
-            let before = below.len();
-            below.extend(s.children(id));
-            if below.len() > before && !walked.insert(id) {
-                below.truncate(before);
+        let with_below = |mut out: Vec<ObjectId>| {
+            let mut below: Vec<ObjectId> = out.clone();
+            let mut walked = BTreeSet::new();
+            while let Some(id) = below.pop() {
+                let before = below.len();
+                below.extend(s.children(id));
+                if below.len() > before && !walked.insert(id) {
+                    below.truncate(before);
+                }
+                out.extend_from_slice(&below[before..]);
             }
-            out.extend_from_slice(&below[before..]);
-        }
+            out
+        };
+        // Whose body an object is part of and whether it is stored in a folder come from what is above it, and so does
+        // its place: that alone, if only `Transform`s differ there.
+        let mut skip = self.not_drawn();
+        let mut moved = with_below(s.changed_since(&mark.rows, &skip));
+        skip.push(Transform::ID);
+        let mut out = with_below(s.changed_since(&mark.rows, &skip));
         // What the view shows of an object that is in no row of it, nor of anything above it.
         out.extend(s.iter::<Hand>().map(|(id, _)| id));
         for (body, _) in s.iter::<Player>() {
@@ -1115,9 +1164,16 @@ impl WorldModel for PeWorld {
         out.extend_from_slice(&mark.unread);
         out.extend(self.world.claims().map(|(object, _)| object));
         out.extend_from_slice(&mark.held);
-        out.sort_unstable();
-        out.dedup();
-        Some(out)
+        for ids in [&mut out, &mut moved] {
+            ids.sort_unstable();
+            ids.dedup();
+        }
+        moved.retain(|id| out.binary_search(id).is_err());
+        Some(ViewChanged { any: out, moved })
+    }
+
+    fn place_in_view(&self, id: ObjectId) -> Option<Place> {
+        self.world.store().world_transform(id).map(|t| (t.pos, t.rot, t.scale))
     }
 
     fn view_some(&self, ids: &[ObjectId]) -> Vec<ViewObject> {
@@ -1131,8 +1187,7 @@ impl WorldModel for PeWorld {
     fn view_placed(&self, n: usize) -> Option<ObjectId> {
         let s = self.world.store();
         // Whatever is in the view has a place.
-        let (ids, _) = s.column::<Transform>();
-        ids.get(n.checked_rem(ids.len())?).copied()
+        s.nth_id(Transform::ID, n.checked_rem(s.count(Transform::ID))?)
     }
 
     fn write_poses(&mut self, poses: &[(ObjectId, Pos, [f32; 4])]) -> Vec<ObjectId> {
@@ -1141,6 +1196,10 @@ impl WorldModel for PeWorld {
 
     fn write_grounds(&mut self, grounds: &[(ObjectId, Option<ObjectId>)]) {
         self.world.write_grounds(grounds);
+    }
+
+    fn check_kept(&mut self) -> (u64, u64) {
+        self.world.check_kept(&mut self.kept, KEPT_A_FRAME)
     }
 
     fn maintain_transforms(&mut self) -> u32 {
@@ -1175,7 +1234,7 @@ impl WorldModel for PeWorld {
     }
 
     fn leaves_of(saved: &World) -> Option<Vec<(ObjectId, Hash)>> {
-        Some(saved.store().objects().iter().map(|&id| (id, saved.object_hash(id).expect("a live object"))).collect())
+        Some(saved.store().objects().map(|id| (id, saved.object_hash(id).expect("a live object"))).collect())
     }
 
     fn copy_objects_from(&mut self, from: &World, ids: &[ObjectId]) -> bool {
@@ -1213,11 +1272,11 @@ impl WorldModel for PeWorld {
         let mut out = BTreeSet::new();
         match (was.stale_hashes(), now.stale_hashes()) {
             (Some(then), Some(since)) => {
-                out.extend(since.difference(then).copied());
-                out.extend(then.iter().copied().filter(|&id| check(id) && record_differs(was, now, id)));
+                then.diff(since, |id, before, _| out.extend(before.is_none().then_some(id)));
+                out.extend(then.keys().copied().filter(|&id| check(id) && record_differs(was, now, id)));
             }
             _ => {
-                let all = was.objects().iter().chain(now.objects()).copied();
+                let all = was.objects().chain(now.objects());
                 out.extend(all.filter(|&id| check(id) && record_differs(was, now, id)));
             }
         }
@@ -1297,11 +1356,11 @@ impl WorldModel for PeWorld {
     }
 
     fn object_ids(&self) -> Vec<ObjectId> {
-        self.world.store().objects().to_vec()
+        self.world.store().objects().collect::<Vec<_>>()
     }
 
     fn objects_in(saved: &World) -> Vec<ObjectId> {
-        saved.store().objects().to_vec()
+        saved.store().objects().collect::<Vec<_>>()
     }
 
     fn ancestry_in(saved: &World, id: ObjectId) -> Vec<ObjectId> {

@@ -1,0 +1,75 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "d0e313f314d042ef974e42461a658117ac751601",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-logic",
+    "-p",
+    "pe-world",
+    "--lib",
+    "--test",
+    "links",
+    "--test",
+    "when",
+    "--test",
+    "work",
+    "--test",
+    "script"
+   ],
+   "fails": [
+    "a_links_new_formula_runs_on_objects_at_rest",
+    "an_object_that_is_gone_is_forgotten",
+    "a_missed_change_is_found_within_a_round",
+    "links_that_are_due_on_too_many_objects_take_turns",
+    "every_scripts_links_have_a_share_of_their_own",
+    "acts::tests::a_copy_has_no_marks"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "96693fdcc21f7c9b2c35497a3d762a52993a32b9",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-logic",
+    "-p",
+    "pe-world",
+    "--lib",
+    "--test",
+    "links",
+    "--test",
+    "when",
+    "--test",
+    "work",
+    "--test",
+    "script"
+   ],
+   "fails": [
+    "run::work::tests::what_links_use_beyond_their_turns_comes_out_of_the_budget",
+    "a_new_version_that_waits_for_more_starts_nothing",
+    "new_objects_dont_keep_an_old_one_waiting",
+    "changes_that_dont_fit_wait_and_first_looks_never_do",
+    "a_refused_write_doesnt_start_it_again",
+    "objects_at_rest_cost_a_waiting_system_nothing",
+    "what_heavy_systems_use_beyond_their_turns_can_stop_their_script",
+    "new_objects_dont_keep_old_ones_waiting",
+    "a_script_can_remove_all_it_made_in_one_step",
+    "a_scripts_marks_go_with_its_tag",
+    "a_links_marks_are_not_edited_copied_or_missed"
+   ],
+   "patch": "t2.patch"
+  }
+ ]
+}

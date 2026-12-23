@@ -706,8 +706,8 @@ impl pe_replica::ScriptRunner for Follower {
                 out.missing.push(s.asset);
                 continue;
             }
-            let mut tagged: Vec<ObjectId> = store.column_raw(pe_world::script::tag_desc(&s.version).id()).0.to_vec();
-            tagged.sort();
+            let tag = pe_world::script::tag_desc(&s.version).id();
+            let tagged: Vec<ObjectId> = store.rows(tag).map(|(id, _)| id).collect();
             out.report.scripts.push(pe_world::script::ScriptTouch {
                 script: s.asset,
                 reads_other: self.reads_other,
