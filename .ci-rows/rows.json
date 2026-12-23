@@ -1,0 +1,193 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "e78a3d5c7c7cc7132f75fa15333953d47340f49f",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "node_tests::keeps::after_a_yes"
+   ],
+   "fails": [
+    "node_tests::keeps::after_a_yes_nothing_has_to_come_from_anybody"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "5da0bf9ea61e27140db0c41986388c74cad513ec",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "node_tests::keeps::a_world_is_measured"
+   ],
+   "fails": [
+    "node_tests::keeps::a_world_is_measured_by_what_the_one_here_has_not_by_what_is_linked"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "6df0ce98ad5481abad9bf21803f3c172f41fc537",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "node_tests::keeps::an_action_that_is_here"
+   ],
+   "fails": [
+    "node_tests::keeps::an_action_that_is_here_but_from_before_the_other_world_is_lost_with_it"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "3592707daffd567e102bb4d55cc8adc32d996b46",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "node_tests::keeps::what_somebody_did_after"
+   ],
+   "fails": [
+    "node_tests::keeps::what_somebody_did_after_an_admin_kicked_them_is_not_missed"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "32ad665f74879370bcf73a8a7d9086063e6bb46c",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::a_joiner_doesn_t_go_back_to_a_world_from_before_it_joined",
+    "--exact",
+    "--include-ignored",
+    "--test-threads=1"
+   ],
+   "fails": [
+    "sim::tests::a_joiner_doesn_t_go_back_to_a_world_from_before_it_joined"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 6",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "32ad665f74879370bcf73a8a7d9086063e6bb46c",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::the_only_world_that_has_what_others_did_stays",
+    "--exact",
+    "--include-ignored",
+    "--test-threads=1"
+   ],
+   "fails": [
+    "sim::tests::the_only_world_that_has_what_others_did_stays"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 7",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "e24309a726944ce9ae5a117821767093d96a14d1",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::a_world_is_asked_about_again_before_it_replaces_the_one_here",
+    "--exact",
+    "--include-ignored",
+    "--test-threads=1"
+   ],
+   "fails": [
+    "sim::tests::a_world_is_asked_about_again_before_it_replaces_the_one_here"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "red 8",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "e569a2dcc338c1c4dc80e2ef6fdd6fad3bd3e8e4",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "node_tests::keeps::what_somebody_did_before"
+   ],
+   "fails": [
+    "node_tests::keeps::what_somebody_did_before_a_kick_is_missed"
+   ],
+   "patch": "t7.patch"
+  },
+  {
+   "name": "red 9",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "40054b7f43184c635075fb6a2ae7ab4f98ecf0f9",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "a_world_has_what_it_began_with"
+   ],
+   "fails": [
+    "replica::exact_tests::a_world_has_what_it_began_with_and_what_it_stepped"
+   ],
+   "patch": "t8.patch"
+  }
+ ]
+}

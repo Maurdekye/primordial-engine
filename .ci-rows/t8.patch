@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica.rs b/crates/pe-replica/src/replica.rs
+index 8b819f5ba8c797dc3a2a1307f8a0a52e0786739c..dc6a0acfb1f26b2bb5c83dfb6ae0f253446aa911 100644
+--- a/crates/pe-replica/src/replica.rs
++++ b/crates/pe-replica/src/replica.rs
+@@ -12476,7 +12476,7 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
+         let mut runs: Vec<_> = match self.vector.base() {
+             None => Vec::new(),
+             Some(r) if self.import_root == Some(r) => {
+-                self.import_chain_heads.iter().map(|h| (h.chain, 1, h.seq)).collect()
++                Vec::new()
+             }
+             Some(_) => return None,
+         };

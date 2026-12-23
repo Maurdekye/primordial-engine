@@ -1,0 +1,13 @@
+diff --git a/crates/pe-agree/src/node/keeps.rs b/crates/pe-agree/src/node/keeps.rs
+index 93d9562d4ed71608b1bdb2e2be37f99606570e29..eb87b69fffcfc8c07663c5759e94907715af8265 100644
+--- a/crates/pe-agree/src/node/keeps.rs
++++ b/crates/pe-agree/src/node/keeps.rs
+@@ -144,7 +144,7 @@ impl Node {
+         let began_after = |k: &ChainKey| seq <= self.base_seq(k) && self.final_heads.at.frame > kick;
+         let after = |k: &ChainKey| match self.path_high.get(k).and_then(|m| m.get(&seq)) {
+             Some((_, high)) => *high >= kick,
+-            None => began_after(k),
++            None => true,
+         };
+         !all().any(back) && key.is_some_and(after)
+     }

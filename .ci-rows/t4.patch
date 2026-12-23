@@ -1,0 +1,12 @@
+diff --git a/crates/pe-agree/src/node/keeps.rs b/crates/pe-agree/src/node/keeps.rs
+index 93d9562d4ed71608b1bdb2e2be37f99606570e29..c9f73205fde7dba60a249b7cb2296847260b8aa8 100644
+--- a/crates/pe-agree/src/node/keeps.rs
++++ b/crates/pe-agree/src/node/keeps.rs
+@@ -146,6 +146,6 @@ impl Node {
+             Some((_, high)) => *high >= kick,
+             None => began_after(k),
+         };
+-        !all().any(back) && key.is_some_and(after)
++        false && key.is_some_and(after)
+     }
+ }
