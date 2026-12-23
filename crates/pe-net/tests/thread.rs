@@ -93,6 +93,54 @@ fn a_joiner_connects_over_loopback_and_messages_flow() {
     b.stop().unwrap();
 }
 
+/// How much of answers is on its way to a peer is right at any time, though the thread's statistics come only every 100 ms:
+/// what was given since the last ones counts, each once, and a small live message in none. Red without it: at once after
+/// six answers the handle said 0, and pe-agree, told so every tick, went on answering.
+#[test]
+fn what_was_just_given_counts_as_owed_before_the_next_statistics() {
+    let start = Instant::now();
+    let clock: HostClock = Arc::new(move || HostTime(start.elapsed().as_nanos() as i64));
+    let (ia, ib) = (Identity::from_seed(&[1; 32]), Identity::from_seed(&[2; 32]));
+    let (ka, kb) = (MemberKey(ia.public()), MemberKey(ib.public()));
+    let sa = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let sb = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr_a = sa.local_addr().unwrap();
+    let ca = Core::new(Config::new(hello(), true), ia, [1; 32]).unwrap();
+    let cb = Core::new(Config::new(hello(), false), ib, [2; 32]).unwrap();
+    let mut a = NetHandle::spawn(ca, sa, clock.clone(), 4096).unwrap();
+    let mut b = NetHandle::spawn(cb, sb, clock, 4096).unwrap();
+    let invite = Invite { tag: [0; 4], id: [5; 8], key: ka.0, expiry_unix_s: u64::MAX, addrs: vec![addr_a], pin: None };
+    assert!(b.command(Command::Dial(invite)));
+    let mut a_events = Vec::new();
+    assert!(until(|| {
+        a_events.extend(a.events());
+        a_events.iter().any(|e| matches!(e, NetEvent::JoinRequest { peer, .. } if *peer == kb))
+    }));
+    let welcome = Welcome { tags: vec![], line: [9; 32], epoch_ns: 0, rate_hz: 60, members: vec![], agree: vec![] };
+    assert!(a.command(Command::Admit { peer: kb, welcome }));
+    assert!(until(|| {
+        a.events();
+        a.link(kb).state == pe_seams::LinkState::Up
+    }));
+    a.send(kb, Lane::Action, Bytes::from_static(b"live"));
+    assert_eq!(a.link(kb).answers_owed, 0);
+    // Six ticks' worth of answers, with nothing taken in between.
+    for n in 1..=6u8 {
+        a.send(kb, Lane::Action, Bytes::from(vec![n; 40_000]));
+        assert_eq!(a.link(kb).answers_owed, u64::from(n) * 40_000);
+    }
+    let mut got = 0;
+    assert!(until(|| {
+        a.events();
+        got += std::iter::from_fn(|| b.poll()).count();
+        // Each once, whether the thread has it yet or not, with a few bytes of framing on a stream.
+        assert!(a.link(kb).answers_owed < 6 * 40_020, "{}", a.link(kb).answers_owed);
+        got == 7 && a.link(kb).answers_owed == 0
+    }));
+    a.stop().unwrap();
+    b.stop().unwrap();
+}
+
 #[test]
 fn events_never_drop_a_received_message_and_poll_serves_them_in_order() {
     // Reliable lanes deliver each message once (5.1), so `events`, which drains the whole queue, must keep the

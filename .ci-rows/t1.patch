@@ -1,0 +1,12 @@
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index 4485e2fe167390a7f01c3b841b5b9e0b68581355..b89ec840b5a6411b36e9a498fca3b29d178804a8 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -2770,7 +2770,6 @@ impl Sim {
+             j.set_merging(self.holds.reporters());
+             let bound = match self.history_check.as_ref().filter(|c| c.take.is_some()).map(|c| c.take_for) {
+                 Some(TakeFor::Desync) => self.take_bound(None),
+-                Some(TakeFor::Merged) => self.merged_bound(None),
+                 _ => None,
+             };
+             if let Some(bound) = bound {

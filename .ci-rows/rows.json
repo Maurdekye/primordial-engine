@@ -1,0 +1,112 @@
+{
+ "rows": [
+  {
+   "name": "pass 1 tip",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "9c9375e158dedb9f433b1d1c6c696c653b02684f",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::a_long_dropout_on_ordinary_lines_is_over_within_two_minutes",
+    "--exact",
+    "--include-ignored",
+    "--nocapture",
+    "--test-threads=1"
+   ],
+   "patch": null
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "9df2b6fa8484c6b33f8d7b8a679f0a933c5cc898",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::a_long_dropout_on_ordinary_lines_is_over_within_two_minutes",
+    "--exact",
+    "--include-ignored",
+    "--nocapture",
+    "--test-threads=1"
+   ],
+   "fails": [
+    "sim::tests::a_long_dropout_on_ordinary_lines_is_over_within_two_minutes"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "d0d03640d9d8a5229a823162ee4004ecbe689971",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::a_long_dropout_on_ordinary_lines_is_over_within_two_minutes",
+    "--exact",
+    "--include-ignored",
+    "--nocapture",
+    "--test-threads=1"
+   ],
+   "fails": [
+    "sim::tests::a_long_dropout_on_ordinary_lines_is_over_within_two_minutes"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "dd43d42490b05dd534c2bcce55e32553a4432551",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "image::tests::a_take_that_follows_is_asked_for_at_the_newest_frame_each_time",
+    "--exact"
+   ],
+   "fails": [
+    "image::tests::a_take_that_follows_is_asked_for_at_the_newest_frame_each_time"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "pass 2 tip",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "9c9375e158dedb9f433b1d1c6c696c653b02684f",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "image::tests::a_take_that_follows_is_asked_for_at_the_newest_frame_each_time",
+    "--exact"
+   ],
+   "patch": null
+  }
+ ]
+}

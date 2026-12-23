@@ -1,0 +1,284 @@
+diff --git a/crates/pe-agree/src/node.rs b/crates/pe-agree/src/node.rs
+index 9c0cb6f5c8d604d9412ecb09886aec17f917a83b..79bfaecdedcf56636d9c31b0168c5b5335683cdf 100644
+--- a/crates/pe-agree/src/node.rs
++++ b/crates/pe-agree/src/node.rs
+@@ -4843,7 +4843,7 @@ impl Node {
+     }
+ 
+     /// Entries `to` asked for, as many of them as go in one message. They count as on their way at once: the driver says
+-    /// what is only after the next tick, with these among it.
++    /// what is only before the next tick.
+     fn send_answer(&mut self, to: PeerId, es: Vec<SignedEntry>) {
+         if es.is_empty() {
+             return;
+@@ -7252,10 +7252,6 @@ impl Agreement for Node {
+         std::mem::take(&mut self.log_keep.notes)
+     }
+ 
+-    fn answers_owed(&mut self, owed: BTreeMap<MemberKey, u64>) {
+-        self.answers_owed = Some(owed);
+-    }
+-
+     fn disk_io(&self) -> pe_seams::DiskIo {
+         pe_seams::DiskIo {
+             spill: self.spill.as_ref().map(|s| s.borrow().io()).unwrap_or_default(),
+diff --git a/crates/pe-agree/src/node_tests.rs b/crates/pe-agree/src/node_tests.rs
+index 351db4aa26c9f76eac50ceab5ede1e424eab491c..2ccd9df9acdb617d3b6c710990a3e2924b6e7965 100644
+--- a/crates/pe-agree/src/node_tests.rs
++++ b/crates/pe-agree/src/node_tests.rs
+@@ -2412,9 +2412,7 @@ fn a_player_with_enough_answers_on_their_way_gets_no_more_until_there_is_room()
+         now += 5 * SEC;
+         let at = HostTime(now);
+         let _ = node.tick(at, &clock);
+-        // Through the seam, as pe-app tells it: the provided default takes nothing in.
+-        let seam: &mut dyn Agreement = node;
+-        seam.answers_owed(owed.map(|b| (k3, b)).into_iter().collect());
++        node.answers_owed(owed.map(|b| (k3, b)).into_iter().collect());
+         for n in 0..9 {
+             node.receive(k3, Lane::Protocol, &range(1 + n), at).expect("taken");
+         }
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index 4485e2fe167390a7f01c3b841b5b9e0b68581355..512784e7c205c3fa563cc88a6ff734c21a0b08f4 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -5905,6 +5905,10 @@ impl Sim {
+         let stepped = self.replica.frame();
+         self.stamp_floor = self.stamp_floor.max(stepped);
+         self.agree.stepped(stepped);
++        if let Some(net) = &self.net {
++            let owed = self.agree.present().into_iter().map(|m| (m, net.link(m).answers_owed)).collect();
++            self.agree.answers_owed(owed);
++        }
+         let out = self.agree.tick(now, &*self.clock);
+         match &mut self.net {
+             Some(net) => {
+@@ -5912,9 +5916,6 @@ impl Sim {
+                 for o in out {
+                     net.send(o.to, o.lane, o.bytes);
+                 }
+-                // With what just went out among it: agreement counts on from here itself.
+-                let owed = self.agree.present().into_iter().map(|m| (m, net.link(m).answers_owed)).collect();
+-                self.agree.answers_owed(owed);
+             }
+             None => self.stats.unsent += out.len() as u64,
+         }
+diff --git a/crates/pe-net/src/core.rs b/crates/pe-net/src/core.rs
+index cce0ec6c7eb1ed6d23673b5ec1d8cd06e2e47442..70a5c230aeb1087a4702581449191f99fa6cbef6 100644
+--- a/crates/pe-net/src/core.rs
++++ b/crates/pe-net/src/core.rs
+@@ -74,7 +74,7 @@ const K_WELCOME: u8 = 0x81;
+ const K_UP: u8 = 0x82;
+ const K_RENDEZVOUS: u8 = 0x83;
+ /// The datagram payload before quinn reports one (QUIC's minimum path MTU, transport.md 3.6).
+-pub(crate) const MIN_DGRAM: usize = 1162;
++const MIN_DGRAM: usize = 1162;
+ 
+ /// `T_idle` for M1 (transport.md 6.5, 10): 30 s, the longest outage a session survives.
+ pub const T_IDLE_M1: Duration = Duration::from_secs(30);
+diff --git a/crates/pe-net/src/thread.rs b/crates/pe-net/src/thread.rs
+index 55efdc423a9b30a50409dddbe2dfbf1cbc33ebb5..ce621abea62e4ee4372c4bed1cd8bf5a9f6c075b 100644
+--- a/crates/pe-net/src/thread.rs
++++ b/crates/pe-net/src/thread.rs
+@@ -43,7 +43,7 @@ use bytes::Bytes;
+ use pe_net_crypto::identity::{Invite, Reply};
+ use pe_seams::{HostTime, Lane, LinkStats, NetEvent, PeerId, Received, Transport};
+ 
+-use crate::core::{Core, Lifecycle, MIN_DGRAM, VoiceReceived, VoiceTier};
++use crate::core::{Core, Lifecycle, VoiceReceived, VoiceTier};
+ use crate::lifecycle::{Refusal, Welcome};
+ 
+ /// How often link statistics come back.
+@@ -152,8 +152,7 @@ pub enum Command {
+ pub enum Output {
+     Received(Received),
+     Event(NetEvent),
+-    /// With the bytes of answers the Core had been given for that peer by then ([`answer_bytes`]).
+-    Stats(PeerId, LinkStats, u64),
++    Stats(PeerId, LinkStats),
+ }
+ 
+ /// The host clock, shared with the simulation (seam S5).
+@@ -185,9 +184,6 @@ pub struct NetHandle {
+     /// peer's link budget (3.3).
+     received: VecDeque<Received>,
+     stats: BTreeMap<PeerId, LinkStats>,
+-    /// The bytes of answers given for each peer so far, and how many of them its last statistics know of: the rest is on
+-    /// its way to the thread, and counts as owed ([`LinkStats::answers_owed`]).
+-    answers: BTreeMap<PeerId, (u64, u64)>,
+     /// The voice end's channels, until [`NetHandle::voice`] takes them.
+     voice: Option<(SyncSender<VoiceOut>, Receiver<VoiceReceived>)>,
+     voice_shared: Arc<VoiceShared>,
+@@ -406,7 +402,6 @@ impl NetHandle {
+             overflow: VecDeque::new(),
+             received: VecDeque::new(),
+             stats: BTreeMap::new(),
+-            answers: BTreeMap::new(),
+             voice: Some((voice_out_tx, voice_in_rx)),
+             voice_shared,
+         })
+@@ -499,9 +494,8 @@ impl NetHandle {
+                 Output::Received(r) if until_received => return Some(r),
+                 Output::Received(r) => self.received.push_back(r),
+                 Output::Event(e) => self.events.push(e),
+-                Output::Stats(p, s, answers) => {
++                Output::Stats(p, s) => {
+                     self.stats.insert(p, s);
+-                    self.answers.entry(p).or_default().1 = answers;
+                 }
+             }
+         }
+@@ -534,10 +528,7 @@ impl Drop for NetHandle {
+ 
+ impl Transport for NetHandle {
+     fn send(&mut self, to: PeerId, lane: Lane, bytes: Bytes) {
+-        let answer = answer_bytes(lane, &bytes);
+-        if self.command(Command::Send { to, lane, bytes }) {
+-            self.answers.entry(to).or_default().0 += answer;
+-        } else {
++        if !self.command(Command::Send { to, lane, bytes }) {
+             self.events.push(NetEvent::QueueFull { lane });
+         }
+     }
+@@ -547,12 +538,9 @@ impl Transport for NetHandle {
+     }
+ 
+     /// The latest statistics taken in by `poll` or `events` (they come every `STATS_EVERY`; `link` itself takes
+-    /// `&self` and can't drain the queue). `answers_owed` alone is up to date: what was given since counts too.
++    /// `&self` and can't drain the queue).
+     fn link(&self, peer: PeerId) -> LinkStats {
+-        let mut stats = self.stats.get(&peer).cloned().unwrap_or_default();
+-        let (given, known) = self.answers.get(&peer).copied().unwrap_or_default();
+-        stats.answers_owed += given.saturating_sub(known);
+-        stats
++        self.stats.get(&peer).cloned().unwrap_or_default()
+     }
+ 
+     fn events(&mut self) -> Vec<NetEvent> {
+@@ -625,12 +613,6 @@ impl Inbox<'_> {
+     }
+ }
+ 
+-/// The bytes of a message that counts in [`LinkStats::answers_owed`] once the Core has it: an Action message too large for a
+-/// datagram with others. 0 for any other.
+-fn answer_bytes(lane: Lane, bytes: &Bytes) -> u64 {
+-    if lane == Lane::Action && bytes.len() > MIN_DGRAM / 2 { bytes.len() as u64 } else { 0 }
+-}
+-
+ fn run(
+     core: Core,
+     socket: Socket,
+@@ -674,8 +656,6 @@ fn run_on(
+     let mut life_backlog: VecDeque<Lifecycle> = VecDeque::new();
+     let mut life_open = true;
+     let mut next_stats = clock();
+-    // The bytes of answers the Core has been given for each peer.
+-    let mut answers: BTreeMap<PeerId, u64> = BTreeMap::new();
+     // The last time the Core was given: a datagram's time is its receive time but never earlier than this, so the
+     // Core's time never goes back.
+     let mut given = clock();
+@@ -689,10 +669,7 @@ fn run_on(
+         given = now;
+         while let Ok(c) = cmds.try_recv() {
+             match c {
+-                Command::Send { to, lane, bytes } => {
+-                    *answers.entry(to).or_default() += answer_bytes(lane, &bytes);
+-                    core.send(to, lane, bytes);
+-                }
++                Command::Send { to, lane, bytes } => core.send(to, lane, bytes),
+                 Command::Dial(i) => core.dial(now, &i),
+                 Command::TakeReply(r) => core.take_reply(now, &r),
+                 Command::WelcomeDial { peer, welcome, refusal } => core.welcome_dial(now, peer, &welcome, refusal),
+@@ -773,7 +750,7 @@ fn run_on(
+         if now >= next_stats {
+             next_stats = now.plus(STATS_EVERY);
+             for p in core.peers() {
+-                backlog.push_back(Output::Stats(p, core.link(p), answers.get(&p).copied().unwrap_or(0)));
++                backlog.push_back(Output::Stats(p, core.link(p)));
+             }
+         }
+         // A full outgoing queue waits here: the simulation thread is behind, and nothing is dropped.
+diff --git a/crates/pe-net/tests/thread.rs b/crates/pe-net/tests/thread.rs
+index 3513e30105c425ca233c14b4d5325050c566959e..3c15a7682619abd7dea6422c8682ae3b4d7c515c 100644
+--- a/crates/pe-net/tests/thread.rs
++++ b/crates/pe-net/tests/thread.rs
+@@ -93,54 +93,6 @@ fn a_joiner_connects_over_loopback_and_messages_flow() {
+     b.stop().unwrap();
+ }
+ 
+-/// How much of answers is on its way to a peer is right at any time, though the thread's statistics come only every 100 ms:
+-/// what was given since the last ones counts, each once, and a small live message in none. Red without it: at once after
+-/// six answers the handle said 0, and pe-agree, told so every tick, went on answering.
+-#[test]
+-fn what_was_just_given_counts_as_owed_before_the_next_statistics() {
+-    let start = Instant::now();
+-    let clock: HostClock = Arc::new(move || HostTime(start.elapsed().as_nanos() as i64));
+-    let (ia, ib) = (Identity::from_seed(&[1; 32]), Identity::from_seed(&[2; 32]));
+-    let (ka, kb) = (MemberKey(ia.public()), MemberKey(ib.public()));
+-    let sa = UdpSocket::bind("127.0.0.1:0").unwrap();
+-    let sb = UdpSocket::bind("127.0.0.1:0").unwrap();
+-    let addr_a = sa.local_addr().unwrap();
+-    let ca = Core::new(Config::new(hello(), true), ia, [1; 32]).unwrap();
+-    let cb = Core::new(Config::new(hello(), false), ib, [2; 32]).unwrap();
+-    let mut a = NetHandle::spawn(ca, sa, clock.clone(), 4096).unwrap();
+-    let mut b = NetHandle::spawn(cb, sb, clock, 4096).unwrap();
+-    let invite = Invite { tag: [0; 4], id: [5; 8], key: ka.0, expiry_unix_s: u64::MAX, addrs: vec![addr_a], pin: None };
+-    assert!(b.command(Command::Dial(invite)));
+-    let mut a_events = Vec::new();
+-    assert!(until(|| {
+-        a_events.extend(a.events());
+-        a_events.iter().any(|e| matches!(e, NetEvent::JoinRequest { peer, .. } if *peer == kb))
+-    }));
+-    let welcome = Welcome { tags: vec![], line: [9; 32], epoch_ns: 0, rate_hz: 60, members: vec![], agree: vec![] };
+-    assert!(a.command(Command::Admit { peer: kb, welcome }));
+-    assert!(until(|| {
+-        a.events();
+-        a.link(kb).state == pe_seams::LinkState::Up
+-    }));
+-    a.send(kb, Lane::Action, Bytes::from_static(b"live"));
+-    assert_eq!(a.link(kb).answers_owed, 0);
+-    // Six ticks' worth of answers, with nothing taken in between.
+-    for n in 1..=6u8 {
+-        a.send(kb, Lane::Action, Bytes::from(vec![n; 40_000]));
+-        assert_eq!(a.link(kb).answers_owed, u64::from(n) * 40_000);
+-    }
+-    let mut got = 0;
+-    assert!(until(|| {
+-        a.events();
+-        got += std::iter::from_fn(|| b.poll()).count();
+-        // Each once, whether the thread has it yet or not, with a few bytes of framing on a stream.
+-        assert!(a.link(kb).answers_owed < 6 * 40_020, "{}", a.link(kb).answers_owed);
+-        got == 7 && a.link(kb).answers_owed == 0
+-    }));
+-    a.stop().unwrap();
+-    b.stop().unwrap();
+-}
+-
+ #[test]
+ fn events_never_drop_a_received_message_and_poll_serves_them_in_order() {
+     // Reliable lanes deliver each message once (5.1), so `events`, which drains the whole queue, must keep the
+diff --git a/crates/pe-seams/src/agree.rs b/crates/pe-seams/src/agree.rs
+index 6395570060f939d40f5574d60266f4435067e8ae..063f957f0fa8e5796b2bdc9133119fd7d06af1a5 100644
+--- a/crates/pe-seams/src/agree.rs
++++ b/crates/pe-seams/src/agree.rs
+@@ -870,7 +870,7 @@ pub trait Agreement: EntrySource + Send {
+     /// ([`crate::LinkStats::answers_owed`]); each call replaces the last, and a player it doesn't name has none. While there are
+     /// many, that player's asks go unanswered: it asks again. Without that, a player far behind asked for the same entries
+     /// again before the answer was there, each time cut differently, and the queue to it only grew. The driver calls it
+-    /// after each [`Agreement::tick`], once what that returned is sent; in a source never told, every ask is answered.
++    /// before each [`Agreement::tick`]; in a source never told, every ask is answered.
+     fn answers_owed(&mut self, owed: std::collections::BTreeMap<MemberKey, u64>) {
+         let _ = owed;
+     }
+diff --git a/docs/spec/agreement.md b/docs/spec/agreement.md
+index b99e271bf68baf5888b8fa8e04eda5d02d3fba09..924ce7c865950d5d3212155b545eb41b4ce471fa 100644
+--- a/docs/spec/agreement.md
++++ b/docs/spec/agreement.md
+@@ -474,7 +474,7 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
+         Action lane: they are signed entries, as urgent for their author as live ones; if contention shows in a
+         measurement, the fix is pe-net's order within the lane, fresh before refetched (@engine-architect).
+       - **And only as much is on its way as the link carries soon** (S3 v1.35, `Agreement::answers_owed`). The driver
+-        says after each tick how many bytes of answers each player hasn't got whole yet, those on a stream already
++        says before each tick how many bytes of answers each player hasn't got whole yet, those on a stream already
+         among them. Over 64 KB (`ANSWERS_OWED_MOST`), that player's `FetchRange` and `FetchEntries` go unanswered,
+         and an answer being read from disk waits; an answer just given counts at once. The asker asks again, and an
+         unanswered ask costs it nothing of the allowance above. Live entries are never held back. Without it a player
