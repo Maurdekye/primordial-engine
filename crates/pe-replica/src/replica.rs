@@ -1179,10 +1179,13 @@ struct HistoryRun<S> {
     cell: Arc<HistoryCell<S>>,
     open: bool,
     /// The top of the gap the fetch fills: the source's kept start when the job began (the member's old base). Below
-    /// it a frame at or above the source's h isn't complete yet: agreement is still relinking it after its re-base.
+    /// it a frame at or above the source's h isn't complete yet: agreement is still relinking it after its re-base. A world
+    /// taken has none ([`Replica::history_is_taken`]).
     gap_top: Frame,
-    /// The present when its feed first waited on a frame not complete yet, while it waits.
+    /// The present when its feed first waited on a frame not complete yet, while it waits, and the source's h it last waited
+    /// at: the wait starts again when that moves.
     waiting: Option<Frame>,
+    waited_h: Option<Frame>,
 }
 
 /// (M2 A4) How long a history fetch's job waits for a gap frame not complete yet, in seconds of present: as long as
@@ -3416,15 +3419,21 @@ impl<W: WorldModel> ReplicaImpl<W> {
         {
             let g = self.rerun_fed;
             // (M2 A4) A history job's gap frame at or above the source's h isn't complete yet: wait for it, no fault,
-            // up to `HISTORY_FEED_WAIT_S`; past that it is fed as it stands, and what links later comes as a change.
+            // up to `HISTORY_FEED_WAIT_S` since h last moved; past that it is fed as it stands, and what links later
+            // comes as a change.
             if let Some(h) = self.history.as_mut()
                 && g < h.gap_top
                 && source.horizon().is_none_or(|hz| g >= hz)
             {
+                if h.waited_h != source.horizon() {
+                    (h.waited_h, h.waiting) = (source.horizon(), None);
+                }
                 let since = *h.waiting.get_or_insert(present);
                 if present.0.saturating_sub(since.0) <= history_wait {
                     break;
                 }
+                // h stood still that long: nobody fills the gap now. Not waited for again at each frame of it.
+                h.gap_top = g;
             }
             debug_assert!(g < self.frame, "the job read {g:?}, which the live line hasn't stepped ({:?})", self.frame);
             // A frame the source keeps neither in memory nor on disk is never stepped as an empty one: the copy would
@@ -4006,9 +4015,12 @@ impl<W: WorldModel> ReplicaImpl<W> {
     }
 
     /// R2: an inline roll-back to `k` brought back every late entry a job was running for (all were deferred changes at
-    /// or above it, no swap standing): the job would only swap in what the live line now steps, so it goes.
+    /// or above it, no swap standing): the job would only swap in what the live line now steps, so it goes. Not a history's
+    /// or a taken world's, which brings more than that (@physics-2, @design-reviewer): dropped here, it counted neither as in
+    /// nor as failed, so its driver waited for it for good.
     fn drop_deferred_job(&mut self, k: Frame) {
-        let covered = k <= self.rerun_low
+        let covered = self.history.is_none()
+            && k <= self.rerun_low
             && self.rerun_followup.is_none_or(|g| k <= g)
             && self.rerun_pending.is_none_or(|g| k <= g)
             && self.rerun_floor.is_none()
@@ -7226,8 +7238,19 @@ impl<W: WorldModel> ReplicaImpl<W> {
             open: false,
             gap_top,
             waiting: None,
+            waited_h: None,
         });
         Ok(root)
+    }
+
+    /// S2's [`Replica::history_is_taken`]. Agreement goes on from where it was until the world is live, so h can stand below the
+    /// source's kept start all the while: a member that hadn't settled for longer than its memory reaches back waited
+    /// for h, frame by frame, and h for the swap.
+    pub fn history_is_taken(&mut self) {
+        if let Some(h) = &mut self.history {
+            h.gap_top = h.base;
+            h.waiting = None;
+        }
     }
 
     /// (M2 A4; S2's [`Replica::cancel_history`]) The history fetch's job, if one runs, ends without its swap: the live
@@ -12275,6 +12298,10 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         source: &mut dyn EntrySource,
     ) -> Result<Hash, ImportError> {
         ReplicaImpl::rerun_from_signed(self, frame, root, import, source)
+    }
+
+    fn history_is_taken(&mut self) {
+        ReplicaImpl::history_is_taken(self)
     }
 
     fn cancel_history(&mut self) {

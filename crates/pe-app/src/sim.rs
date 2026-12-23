@@ -3160,6 +3160,7 @@ impl Sim {
             };
             c.base = Some(frame);
             c.taken = Some(TakenBase { frame, table, heads, nonces });
+            self.replica.history_is_taken();
             return;
         }
         let rebased = table.map(|t| self.agree.rebase(frame, &t, &heads));
@@ -11395,6 +11396,9 @@ pub(crate) mod tests {
                 return None;
             }
             self.inner.history_base_snapshot()
+        }
+        fn history_is_taken(&mut self) {
+            self.inner.history_is_taken()
         }
         fn cancel_history(&mut self) {
             if self.checked_history.take().is_some() {
