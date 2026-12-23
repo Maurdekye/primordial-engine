@@ -43,10 +43,10 @@ pub struct Config {
     /// An image pull's wait for its source (divergence.md 4.5) from the last sign of life from it: any message of its
     /// ([`Diverge::heard`]) or more of a reply on its way ([`Diverge::link_progress`]). A whole-state reply, the
     /// physics image among them, can be megabytes, and arrives only whole. Also the least time before a donor serves
-    /// one peer the same image again, and how long a donor holds a serve its asker went quiet on.
+    /// one peer the same image again.
     pub t_join_peer: Duration,
     /// The longest a pull waits on a source that is alive with nothing of its reply arriving, and the longest a donor
-    /// holds a serve open while a reply it owes stands still (4.5a).
+    /// holds a serve open with no request and no reply moving (4.5a): the asker may be at work on what it has.
     pub t_join: Duration,
     /// The longest a donor holds a serve open in all, from its first request: what stops a peer that asks for ever. A
     /// pull leaves a source `t_join` past that, whatever arrives.
@@ -344,16 +344,12 @@ enum Serve {
 #[derive(Clone, Copy, Debug)]
 struct Open {
     first: HostTime,
-    /// When the peer last asked, or a reply owed to it last moved ([`Diverge::link_progress`]).
+    /// When the image was offered, the peer last asked, or a reply owed to it last moved ([`Diverge::link_progress`]).
     moved: HostTime,
+    /// Offered since the last tick: `moved` is that tick's time, not the ask's, which may be long ago.
+    pub(crate) offered: bool,
     /// The link's `repair_out` and `repair_owed` as last seen.
     link: Option<(u64, u64)>,
-}
-
-impl Open {
-    fn owed(&self) -> bool {
-        self.link.is_some_and(|(_, owed)| owed > 0)
-    }
 }
 
 /// The open serves one peer may hold (divergence.md 4.2's fetch time): the newest, and the one it may still be finishing.
@@ -425,6 +421,10 @@ pub struct Diverge {
     /// action), as the replica said at the last tick: its images there are refused, and its self-check fails
     /// (@coordinator-opus's rulings, 2026-12-10).
     pub(crate) unapplied: Option<Frame>,
+    /// The lowest frame whose history this machine gave up for good, no member having it to give
+    /// ([`Diverge::history_given_up`]): its world lacks actions from there. A failed self-check, as `unapplied` is, until
+    /// a world went in or an episode ended in step.
+    pub(crate) given_up: Option<Frame>,
     /// (S1, the no-keeper serve guard) The lowest frame from which this machine's images are refused
     /// (`crate::desync::unservable`): `unapplied`, or the lowest stamp of an entry its world lacks, as the replica said
     /// at the last tick.
@@ -465,6 +465,7 @@ impl Diverge {
             episode: None,
             build_failed: BTreeSet::new(),
             unapplied: None,
+            given_up: None,
             unservable: None,
             #[cfg(feature = "mutants")]
             mutant: None,
@@ -539,6 +540,9 @@ impl Diverge {
         replica: &mut dyn Replica,
         source: &mut dyn EntrySource,
     ) -> Vec<Outgoing> {
+        for s in self.serving.values_mut().filter(|s| std::mem::take(&mut s.offered)) {
+            s.moved = now;
+        }
         self.name_served(replica, now);
         self.unapplied = crate::desync::unapplied(replica);
         self.unservable = crate::desync::unservable(replica);
@@ -644,14 +648,11 @@ impl Diverge {
     }
 
     /// Names the roots under an open serve to the replica (S2 v1.9 `set_served`, level-triggered), after dropping
-    /// serves past their bounds: `t_join_peer` since the peer last asked or a reply to it last moved, `t_join` since
-    /// then while a reply is owed, and `t_serve` in all. Told again only when the list changes.
+    /// serves past their bounds: `t_join` since the offer, the peer's last request or the last movement of a reply to it,
+    /// and `t_serve` in all. Told again only when the list changes.
     pub(crate) fn name_served(&mut self, replica: &mut dyn Replica, now: HostTime) {
-        let (idle, stuck, most) = (self.cfg.t_join_peer, self.cfg.t_join, self.cfg.t_serve);
-        self.serving.retain(|_, s| {
-            let still = if s.owed() { stuck } else { idle };
-            now <= s.moved.plus(still) && now <= s.first.plus(most)
-        });
+        let (still, most) = (self.cfg.t_join, self.cfg.t_serve);
+        self.serving.retain(|_, s| now <= s.moved.plus(still) && now <= s.first.plus(most));
         let serving = &self.serving;
         self.exports.retain(|k, e| serving.contains_key(&(k.0, e.root)));
         // An image served at a signed frame is servable only while a serve names it (@neon-reviewer's 2): nothing else
@@ -895,7 +896,7 @@ impl Diverge {
     /// newest (@design-reviewer's L1 on fe61d5f1): a fetch only moves to a newer cut, so an honest peer loses nothing,
     /// and a flooding one can't pin a snapshot per final cut for `t_serve`.
     pub(crate) fn open_serve(&mut self, peer: MemberKey, root: Hash, now: HostTime) {
-        let open = Open { first: now, moved: now, link: None };
+        let open = Open { first: now, moved: now, offered: false, link: None };
         self.serving.entry((peer, root)).and_modify(|s| s.moved = now).or_insert(open);
         loop {
             let mine: Vec<Hash> = self.serving.keys().filter(|k| k.0 == peer).map(|k| k.1).collect();
