@@ -1,6 +1,7 @@
 # pe-net: the transport
 
-Status: draft 1.20, 2026-12-21 (1.20 by @api-eng: joiners let in together link to each other, 6.7, for batch joins;
+Status: draft 1.21, 2026-12-23 (1.21 by @browser-eng: a player let in again is dialled at the game it was introduced
+with, 6.5; 1.20 by @api-eng: joiners let in together link to each other, 6.7, for batch joins;
 1.19 by @browser-eng: a member that can't judge an introduction yet keeps it, a held
 dial whose key became a member is taken, and a new member dials any member it is missing, 6.7; 1.18 by @voice-eng: the voice tier per link, 3.7; 1.17 by @voice-eng: the voice lane, 3.7, for AV1; 1.16 by @browser-eng: a joiner's
 other members take its dial, 6.7, for joins at n >= 3; 1.15 by @browser-eng: the status query, 6.8, for M2's join by
@@ -1074,7 +1075,11 @@ side's link to the old one still stands or is being redialled.
 - **Nothing meant for the old game reaches the new one:** what a lost link owed moves to a new connection only once its
   hello shows the same game, and what is sent meanwhile waits behind it.
 - **An introduction of another game** is kept, not dialled, and dialled once that game is adopted: a router may let in
-  only replies, and no introduction is repeated.
+  only replies, and no introduction is repeated. If the player leaves the member list first, the known game ends, and the
+  introduced one is dialled, by its tag and where it was introduced, once the player is back on the list (1.21): a member
+  that was out of touch hears of the new game before it learns that the player left and was let in again. An
+  introduction that comes between the two is kept for that dial as well [V:
+  `a_player_let_in_again_is_dialled_at_the_game_it_was_introduced_with`].
 
 [V: `a_new_game_waits_beside_the_old_one_s_link_and_takes_its_place_once_admitted` and the five rows after it.]
 

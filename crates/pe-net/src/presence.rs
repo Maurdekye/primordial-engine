@@ -37,7 +37,7 @@ use pe_seams::PeerId;
 
 #[cfg(test)]
 use crate::lifecycle::CloseCode;
-use crate::lifecycle::{Hello, Refusal};
+use crate::lifecycle::{Hello, MAX_ADDRS, Refusal};
 
 /// What a handshake asks for, read from its hello's token (6.3): an invite's token asks to join the session; no
 /// token asks for one of the session's own links (a redial, a mesh dial, the clock, entry exchange, rendezvous).
@@ -84,6 +84,16 @@ pub struct Presence {
     split: BTreeSet<PeerId>,
     /// A removed key's last known addresses, kept for its re-entry dial.
     addrs: BTreeMap<PeerId, Vec<SocketAddr>>,
+}
+
+/// Put `new` ahead of `addrs`, each address once, at most [`MAX_ADDRS`] in all.
+pub(crate) fn put_first(addrs: &mut Vec<SocketAddr>, new: Vec<SocketAddr>) {
+    let old = std::mem::take(addrs);
+    for a in new.into_iter().chain(old) {
+        if addrs.len() < MAX_ADDRS && !addrs.contains(&a) {
+            addrs.push(a);
+        }
+    }
 }
 
 impl Presence {
@@ -150,6 +160,14 @@ impl Presence {
     /// mesh dial or a rendezvous skips it).
     pub fn is_removed(&self, peer: &PeerId) -> bool {
         self.removed.contains(peer) || self.split.contains(peer)
+    }
+
+    /// A member introduced `peer`, which is removed: its game is at `addrs` now, and those come first in its re-entry dial.
+    /// Nothing is kept for any other key.
+    pub fn told(&mut self, peer: &PeerId, addrs: Vec<SocketAddr>) {
+        if self.removed.contains(peer) && !self.split.contains(peer) {
+            put_first(self.addrs.entry(*peer).or_default(), addrs);
+        }
     }
 
     /// (The split-on-proof item) The session split from `peer`: from now on every handshake of it is refused
