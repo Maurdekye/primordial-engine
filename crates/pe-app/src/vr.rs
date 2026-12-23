@@ -812,6 +812,15 @@ impl Ahead {
     }
 }
 
+/// `PE_VR_ONE_PASS=0` draws the headset's eyes one after the other: a way out where a graphics driver has trouble with
+/// both in one pass.
+pub const ONE_PASS_VAR: &str = "PE_VR_ONE_PASS";
+
+/// How the headset's picture is drawn. `one_pass`: what [`ONE_PASS_VAR`] is set to.
+pub fn render_settings(one_pass: Option<&str>) -> RenderSettings {
+    RenderSettings { multiview: one_pass.map(str::trim) != Some("0"), ..RenderSettings::default() }
+}
+
 pub struct Drawing {
     pub presenter: Presenter,
     pub render: RenderSettings,
@@ -849,6 +858,14 @@ pub fn start(
     let mut session = parts.session;
     session.set_moves(moves);
     let mut renderer = Renderer::new(shared(&gpu), render);
+    crate::out!(
+        "vr: the eyes are drawn {}",
+        match (render.multiview, renderer.multiview_available(render.msaa)) {
+            (false, _) => format!("one after the other ({ONE_PASS_VAR}=0)"),
+            (true, false) => "one after the other: this graphics card can't draw both in one pass".into(),
+            (true, true) => format!("in one pass (if the picture is wrong, set {ONE_PASS_VAR}=0)"),
+        }
+    );
     if let Some(source) = presenter.mesh_source() {
         renderer.set_mesh_source(source);
     }
@@ -1174,6 +1191,20 @@ mod tests {
         assert_eq!(Ahead::rule(delay, 60, true), DrawnTime::shown(delay, 60));
         assert_eq!(Ahead::rule(delay, 60, false), DrawnTime::present(60));
         assert!(matches!(Ahead::rule(delay, 90, false), DrawnTime::Present { .. }));
+    }
+
+    /// Only `0` draws the eyes one after the other.
+    #[test]
+    fn the_eyes_are_drawn_in_one_pass_unless_told_otherwise() {
+        for (value, one_pass) in
+            [(None, true), (Some(""), true), (Some("1"), true), (Some("0"), false), (Some(" 0 "), false)]
+        {
+            assert_eq!(
+                render_settings(value),
+                RenderSettings { multiview: one_pass, ..Default::default() },
+                "{value:?}"
+            );
+        }
     }
 
     /// Without a runtime VR does not start, and nothing is spawned: pe-app goes to the desktop. Tests never use

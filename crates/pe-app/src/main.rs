@@ -1266,7 +1266,7 @@ fn main() {
                     ))]
                     audio.as_ref(),
                 ),
-                render: RenderSettings::default(),
+                render: vr::render_settings(std::env::var(vr::ONE_PASS_VAR).ok().as_deref()),
                 effects: Box::new(LogEffects),
                 captures: captures.clone(),
                 report: report.clone(),

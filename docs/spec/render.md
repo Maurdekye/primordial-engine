@@ -212,6 +212,8 @@ impl Renderer {
   ant's world both fit the depth range [I].
 - **Stereo:** with `Features::MULTIVIEW` (Vulkan), both eyes in one pass. Without it, which includes the D3D12
   fallback under FXC, one pass per eye, as the M0 check does; that cost is measured at the headset test.
+  - **A way out:** `PE_VR_ONE_PASS=0` makes pe-app draw one pass per eye on any device, for a graphics driver that has
+    trouble with both in one. The log says at VR's start which of the two it is.
   - **Multiview with MSAA** also needs `Features::MULTISAMPLE_ARRAY` (a multisampled two-layer target; Vulkan only).
     Without it, MSAA in VR draws two passes. `gpu::wanted_features` asks for both, and timestamp queries, where the
     adapter offers them; pe-xr opens its device through the runtime with exactly those.
