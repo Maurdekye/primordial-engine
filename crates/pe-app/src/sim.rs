@@ -12577,6 +12577,8 @@ pub(crate) mod tests {
             }
             if open_now {
                 pace_while_open();
+            } else {
+                pace_while_held(sims.iter().map(|(sim, _, _)| sim));
             }
         }
         let stats = |v: &[Duration]| {
@@ -13272,6 +13274,7 @@ pub(crate) mod tests {
             let now = clock.host_time_of(Frame(f));
             hub.now.store(now.0, Ordering::SeqCst);
             a_sim.tick(now).expect("ticked");
+            pace_while_held([&a_sim]);
             if let Some(b_sim) = &mut b_sim {
                 let _ = b_sim.tick(now);
                 if joined.is_none() && !b_sim.joining() && b_sim.join_failed().is_none() {
@@ -13322,6 +13325,7 @@ pub(crate) mod tests {
             let frozen = froze.is_some_and(|at| f > at && freeze.is_none_or(|n| f <= at + n));
             if !frozen {
                 a_sim.tick(now).expect("ticked");
+                pace_while_held([&a_sim]);
             }
             if let Some(b_sim) = &mut b_sim {
                 let _ = b_sim.tick(now);
@@ -13339,7 +13343,11 @@ pub(crate) mod tests {
                 b_sim = Some(set.joiner(1, a, 0, stamp, now));
             }
         }
-        (a_sim, b_sim.expect("A wrote B's Admit"), froze.expect("B's download started"), joined, end)
+        let b_sim = b_sim.expect("A wrote B's Admit");
+        let why = b_sim.join_failed();
+        let froze =
+            froze.unwrap_or_else(|| panic!("B's download never started, to frame {end}: in at {joined:?}, {why:?}"));
+        (a_sim, b_sim, froze, joined, end)
     }
 
     /// The only player who can send the world freezes for 8 s while sending it: the joiner asks them again and gets in,
@@ -14003,6 +14011,7 @@ pub(crate) mod tests {
             for sim in &mut founders {
                 sim.tick(now).expect("ticked");
             }
+            pace_while_held(&founders);
             let w = written.lock().expect("the written entries").clone();
             if let Some(bs) = &mut b_sim {
                 let _ = bs.tick(now);
@@ -14237,6 +14246,7 @@ pub(crate) mod tests {
             let now = clock.host_time_of(Frame(f));
             hub.now.store(now.0, Ordering::SeqCst);
             a_sim.tick(now).expect("ticked");
+            pace_while_held([&a_sim]);
             let w = written.lock().expect("the written entries").clone();
             if let Some(b_sim) = &mut b_sim {
                 let _ = b_sim.tick(now);
@@ -14316,6 +14326,7 @@ pub(crate) mod tests {
             for sim in &mut founders {
                 sim.tick(now).expect("ticked");
             }
+            pace_while_held(&founders);
             let w = written.lock().expect("the written entries").clone();
             if f == 15 * hz {
                 old_hands = hands_of(&founders[0], b);
@@ -15937,6 +15948,15 @@ pub(crate) mod tests {
     /// its pairs never read in step; seen on GitHub's Windows runner and on one or two pinned cores).
     fn pace_while_open() {
         std::thread::sleep(Duration::from_secs(1) / RATE.hz());
+    }
+
+    /// [`pace_while_open`] after a tick in which one of `donors` still puts a world together for a joiner. It does that on
+    /// its hold thread, always since step 16, and the joiner gives its only donor up after 30 s of the row's own time.
+    /// Unpaced, those passed in under a second of real time on GitHub's Windows runner, before the thread had answered.
+    fn pace_while_held<'a>(donors: impl IntoIterator<Item = &'a Sim>) {
+        if donors.into_iter().any(|sim| sim.hold_waiters.is_some()) {
+            pace_while_open();
+        }
     }
 
     /// The first re-run job a replica starts on this thread steps at most one frame a call, one call a tick: never
