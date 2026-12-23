@@ -1,0 +1,144 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "9e0ea7d7da7719cecad8d5d06cf83667a0d85d24",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--test",
+    "idle_ticks"
+   ],
+   "fails": [
+    "a_shared_list_of_leaves_is_let_go_without_a_copy"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "6a9e0f629d481559d246bd91630323d33cadf0cf",
+   "args": [
+    "test",
+    "-p",
+    "pe-render",
+    "--lib",
+    "--",
+    "present::tests::the_verdicts_of_lost_views_are_told_once_and_as_last_decided"
+   ],
+   "fails": [
+    "present::tests::the_verdicts_of_lost_views_are_told_once_and_as_last_decided"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "17a9aa45e7a4211cd9c7d64a2e8499e2f8fd78a1",
+   "args": [
+    "test",
+    "-p",
+    "pe-render",
+    "--lib",
+    "--",
+    "present::tests::the_verdicts_of_lost_views_are_told_once_and_as_last_decided"
+   ],
+   "fails": [
+    "present::tests::the_verdicts_of_lost_views_are_told_once_and_as_last_decided"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "bc65fef580ea4139f1ee88e2a0fa2f33f9658756",
+   "args": [
+    "test",
+    "-p",
+    "pe-logic",
+    "--lib",
+    "--test",
+    "build_for_row"
+   ],
+   "fails": [
+    "build::tests::only_the_newest_bug_bundles_are_kept",
+    "a_refused_builds_output_is_cleared_and_pe_sdks_kept",
+    "a_half_deleted_script_folder_is_cleaned_up_and_a_strangers_never"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "71f6b03a39f462328d7aac579207a2898e9e6d9e",
+   "args": [
+    "test",
+    "-p",
+    "pe-world",
+    "--lib",
+    "--",
+    "near::tests::the_first_frame_makes_the_grid_and_the_later_ones_nothing"
+   ],
+   "fails": [
+    "near::tests::the_first_frame_makes_the_grid_and_the_later_ones_nothing"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 6",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "476870ca07d250d4ffa6528cccc1dca5c25f06a2",
+   "args": [
+    "test",
+    "-p",
+    "pe-world",
+    "--lib",
+    "--",
+    "near::tests::the_first_frame_makes_the_grid_and_the_later_ones_nothing"
+   ],
+   "fails": [
+    "near::tests::the_first_frame_makes_the_grid_and_the_later_ones_nothing"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "pass 1 tip",
+   "kind": "pass",
+   "platform": "windows-x64",
+   "tree": "848bee5575207feebb8bcbae1030c2848743de79",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--test",
+    "idle_ticks"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2 tip",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "848bee5575207feebb8bcbae1030c2848743de79",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--test",
+    "idle_ticks"
+   ],
+   "patch": null
+  }
+ ]
+}

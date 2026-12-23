@@ -97,11 +97,25 @@ fn a_module_committed_below_the_joiner_s_image_runs_on_the_joiner_too() {
     }
     // While B lacks the lamp's module past its activation its final reads are held, and the hold ends once the module
     // is in and its re-step lands (@vdw-physics' first_unvouched; pe-app's FaultWorld forwarding the activations).
-    let waited = lines.iter().any(|l| l.contains("waits for its module here"));
-    let held = lines.iter().any(|l| l.contains("replica: final reads held below frame"));
-    let ended = lines.iter().any(|l| l.contains("replica: final reads no longer held"));
-    if waited {
-        assert!(held && ended, "B lacked the module, but its final reads weren't held and released\n{}", logs(&dir));
+    // The hold is the module's: from its activation, or from the frame after it, the first that runs it (@design-reviewer).
+    // One of another cause lies near B's present, seconds further on.
+    let frame_after = |l: &str, text: &str| -> Option<u64> {
+        let rest = l.split(text).nth(1)?;
+        rest.chars().take_while(char::is_ascii_digit).collect::<String>().parse().ok()
+    };
+    let waited = (lines.iter().filter(|l| l.contains("waits for its module here")))
+        .find_map(|l| frame_after(l, "active from frame "));
+    if let Some(active) = waited {
+        let held = lines
+            .iter()
+            .position(|l| frame_after(l, "replica: final reads held below frame ").is_some_and(|f| f <= active + 1));
+        let ended =
+            held.is_some_and(|at| lines[at..].iter().any(|l| l.contains("replica: final reads no longer held")));
+        assert!(
+            ended,
+            "B lacked the module from frame {active}, but its final reads weren't held from there and released\n{}",
+            logs(&dir)
+        );
     } else {
         println!("B held the module by its activation: no hold to see in this run");
     }

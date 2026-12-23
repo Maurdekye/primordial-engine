@@ -3,16 +3,20 @@
 A peer-to-peer game engine in Rust for shared physics worlds, with VR as the end goal. There is no
 server: every peer runs the same deterministic fixed-step simulation, and peers agree on one history
 through a signed session log with rollback. Physics is Box3D, via a fork of the pure-Rust `box3d-rust`
-port. Graphics will be wgpu, game logic live-editable Rust compiled to WASM, VR through OpenXR. AI agents
-are first-class users: every peer exposes an MCP server, so an agent can read the world and act in it.
+port. Graphics go through wgpu, game logic is live-editable Rust compiled to WASM, and VR runs through OpenXR. AI
+agents are first-class users: every peer has an MCP server that its player can switch on, so an agent can read the world
+and act in it.
 
 ## Status
 
-**Re-founding, milestone M0.** An independent review on 2026-11-10 found the deterministic base sound and the
-work above it the wrong shape for what remains, and the project owner ordered a rewrite above the base. The
-plan is [docs/refound-plan.md](docs/refound-plan.md): a vertical slice first (see, touch in VR and edit through
-an agent, between two machines), then authoring, sessions that survive real networks, regions, and the platform.
-This is a research codebase, not a usable engine: there is no renderer, no VR and no game yet.
+**An early build to play with friends.** The [releases](https://github.com/Maurdekye/primordial-engine/releases) run
+on Windows and Linux, in VR or in a window. Every player has a home that is saved on their own PC, and visits others by
+address. Together you spawn, throw and stack physics objects, with spatial sound, voice chat and a small tower game.
+Expect rough edges: this is still a research codebase, and different versions can't play together.
+
+An independent review on 2026-11-10 found the deterministic base sound and the work above it the wrong shape for what
+remained, so everything above the base was written anew. The plan and its milestones are in
+[docs/refound-plan.md](docs/refound-plan.md).
 
 What is on `main` now:
 
@@ -23,7 +27,7 @@ What is on `main` now:
 | `crates/pe-physics` | The engine's interface to the Box3D fork: bodies bound to sim objects, deterministic stepping, state hashes |
 | `crates/box3d-fork` | Our fork of box3d-rust 0.5.0 (MIT); see its [FORK.md](crates/box3d-fork/FORK.md) for every change |
 | `crates/pe-seams` | The six seams every workstream codes against (entries, replica, agreement, transport, frame view, WorldApi), v0; its [RULINGS.md](crates/pe-seams/RULINGS.md) settles the owners' proposals |
-| `crates/pe-*` (the rest) | Skeletons of every M1 crate, filled in by their workstreams (plan 3.1). `crates/pe-logic/vendor` holds wasmtime 50.0.1 with no C on any target ([PATCHES.md](crates/pe-logic/vendor/PATCHES.md)) |
+| `crates/pe-*` (the rest) | The app (`pe-app`), renderer, VR, networking, agreement, scripting and the world model, each specified in `docs/spec/`. `crates/pe-logic/vendor` holds wasmtime 50.0.1 with no C on any target ([PATCHES.md](crates/pe-logic/vendor/PATCHES.md)) |
 | `docs/spec/` | Short specifications of the new subsystems, one per workstream |
 | `archive/` | The old engine's session core, its harness and simulator, its MCP server and peer, and the physics spike, kept for reading while the new crates port from them. Not built. Removed at milestone M3 |
 | `spikes/` | References with their own builds: the chunk benchmarks, the WASM guests, the iteration benchmark, a native-code audit of candidate dependencies |

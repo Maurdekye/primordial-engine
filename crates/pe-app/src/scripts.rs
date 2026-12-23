@@ -55,6 +55,42 @@ pub enum Line {
     Err(String),
 }
 
+/// What the console was told of holds of the final reads. A frame's signature lags the present by a few frames in any
+/// healthy run, so a hold is said only once it has stood for a second (the replica's own frames), and its end only after
+/// it was said: not twice a frame (row 2's log had 3,233). The one a script's missing module brings is said at once, as a
+/// build that is quick here ends it within that second; but once for each wait, since a module that never comes leaves its
+/// script waiting for good, through every short hold of another cause (@design-reviewer).
+#[derive(Default)]
+pub struct HoldWatch {
+    /// The frame the hold that stands was first seen at, and whether it was said.
+    since: Option<(Frame, bool)>,
+    /// Whether a hold was said at once for the scripts that wait now.
+    said_waiting: bool,
+}
+
+impl HoldWatch {
+    /// The replica can't vouch for its state from `unvouched`, looked at in its frame `here`; `waits`: a script waits for
+    /// its module ([`ScriptWatch::waits`]). `second`: a second's frames.
+    pub fn look(&mut self, unvouched: Option<Frame>, here: Frame, waits: bool, second: u64) -> Option<String> {
+        self.said_waiting &= waits;
+        let at_once = waits && !self.said_waiting;
+        match (unvouched, self.since) {
+            (Some(f), None | Some((_, false))) => {
+                let since = self.since.map_or(here, |(at, _)| at);
+                let say = at_once || here.0 >= since.0 + second;
+                self.since = Some((since, say));
+                self.said_waiting |= say && waits;
+                say.then(|| format!("replica: final reads held below frame {} (not vouched for here yet)", f.0))
+            }
+            (None, Some((_, said))) => {
+                self.since = None;
+                said.then(|| "replica: final reads no longer held".to_string())
+            }
+            _ => None,
+        }
+    }
+}
+
 /// The scripts' states as last logged (module doc).
 #[derive(Default)]
 pub struct ScriptWatch {
@@ -69,6 +105,11 @@ pub struct ScriptWatch {
 }
 
 impl ScriptWatch {
+    /// Whether an active script waited for its module here at the last look.
+    pub fn waits(&self) -> bool {
+        self.seen.values().any(|(_, state)| matches!(state, State::NotRun { held: false, .. }))
+    }
+
     /// Compares `snap`'s active scripts (a row whose `activate_at` is at or before its frame) with `notes`, and returns
     /// a line for each script whose version or state differs from what was last said of it. A script that stops being
     /// active (removed, or a rollback before its activation) is left out of the API's list without a line.
@@ -170,6 +211,31 @@ mod tests {
         }
     }
 
+    /// A hold is said once it has stood for a second, and its end only if it was said. The first one while a script waits for
+    /// its module is said at once, and none of the short ones after it, however long the script waits: its module may never
+    /// come. Red without the mark for the wait: every short hold is said.
+    #[test]
+    fn a_hold_is_said_after_a_second_or_once_at_once_while_a_script_waits() {
+        let held = |f: u64| Some(format!("replica: final reads held below frame {f} (not vouched for here yet)"));
+        let ended = Some("replica: final reads no longer held".to_string());
+        let mut w = HoldWatch::default();
+        let mut look = |from: Option<u64>, here: u64, waits: bool| w.look(from.map(Frame), Frame(here), waits, 60);
+        assert_eq!((look(Some(8), 10, false), look(Some(8), 69, false), look(None, 69, false)), (None, None, None));
+        assert_eq!((look(Some(70), 80, false), look(Some(70), 140, false)), (None, held(70)), "a second long");
+        assert_eq!((look(Some(70), 141, false), look(None, 142, false)), (None, ended.clone()));
+        // A script waits: its hold is said at once, and its end.
+        assert_eq!((look(Some(150), 151, true), look(None, 160, true)), (held(150), ended.clone()));
+        // It waits on, as its module never comes: the short ones of another cause aren't, a long one is.
+        for f in 170..180 {
+            assert_eq!((look(Some(f), f, true), look(None, f, true)), (None, None), "at {f}");
+        }
+        assert_eq!((look(Some(180), 180, true), look(Some(180), 240, true)), (None, held(180)));
+        assert_eq!(look(None, 241, true), ended.clone());
+        // Its module came, and later another script waits. Its hold began before the wait was seen.
+        assert_eq!((look(None, 250, false), look(Some(300), 300, false)), (None, None));
+        assert_eq!((look(Some(300), 301, true), look(None, 302, false)), (held(300), ended));
+    }
+
     /// Each change of an active script's state is one line, said once; the API's list has the scripts that don't run.
     #[test]
     fn each_change_of_a_script_s_state_is_said_once() {
@@ -200,11 +266,13 @@ mod tests {
             "the same version, running, isn't said again"
         );
 
+        assert!(!watch.waits());
         // A module not held here: an info line, and listed (the attester names it only once its build failed).
         let lines = watch.update(&snap, &notes(&[(ASSET, NOT_HELD)], &[]), &LocalNotes::default());
         let waits = format!("scripts: script {id} waits for its module here (active from frame 1)");
         assert_eq!(lines, [Line::Out(waits)]);
         assert_eq!(watch.not_running(), [(ASSET, Frame(1), NOT_HELD.to_string())]);
+        assert!(watch.waits());
         assert!(watch.update(&snap, &notes(&[(ASSET, NOT_HELD)], &[]), &LocalNotes::default()).is_empty(), "said once");
 
         // It faults: world state, with the runner's detail.

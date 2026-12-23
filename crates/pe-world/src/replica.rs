@@ -176,6 +176,36 @@ impl World {
         self.physics_global = global;
     }
 
+    /// [`World::write_physics`] from the rows of `last`, a state it was written into: `rows` are the bodies whose row may be
+    /// another since, `None` for one that has none now. Every other body's row is shared with `last`, so the next root,
+    /// if the last one made was `last`'s, looks at nothing that rests.
+    ///
+    /// A few of all the rows are then compared with the bodies' own, going round: `after` lists the first few bodies after an
+    /// id, and `held` gives a body's row. `false` if one was wrong, now or in an earlier check: [`World::write_physics`] has
+    /// to write them all.
+    #[must_use]
+    pub fn write_physics_since(
+        &mut self,
+        last: &World,
+        rows: &[(ObjectId, Option<BodyState>)],
+        global: Hash,
+        after: &dyn Fn(Option<ObjectId>, usize) -> Vec<ObjectId>,
+        held: &dyn Fn(ObjectId) -> Option<BodyState>,
+    ) -> bool {
+        if !self.may_keep() {
+            return false;
+        }
+        self.store.share_column(&last.store, BodyState::ID);
+        for &(id, row) in rows {
+            let row = row.filter(|_| self.store.exists(id));
+            if !row.is_some_and(|row| self.store.insert(id, row).is_ok()) {
+                let _ = self.store.remove_raw(BodyState::ID, id);
+            }
+        }
+        self.physics_global = global;
+        self.check_body_rows(after, held)
+    }
+
     /// [`World::write_physics`] at cut `at` for a world with scripts whose root nobody takes there: the same rows, the
     /// same bodies with and without one, but each row's `digest` stays what it was (zero in a new row), and so does
     /// `physics_global`. A script may read a body's speed, sleep timer and awake flag at any frame, so those are every
@@ -189,7 +219,51 @@ impl World {
         self.motion_at = Some(at);
     }
 
-    /// The cut of the last [`World::write_motion`] on this world's history.
+    /// [`World::write_motion`] where only `rows`' objects may have another row than they hold: each gets its row, or loses
+    /// it (`None`). Every other object keeps its own, looked at by nobody.
+    pub fn write_motion_of(&mut self, rows: &[(ObjectId, Option<BodyState>)], at: Frame) {
+        for &(id, row) in rows {
+            let held = self.store.get::<BodyState>(id).copied();
+            let row = row.filter(|_| self.store.exists(id));
+            let row = row.map(|row| BodyState { digest: held.map_or([0; 32], |h| h.digest), ..row });
+            let same = |a: &BodyState, b: &BodyState| bytemuck::bytes_of(a) == bytemuck::bytes_of(b);
+            let written = match (held, row) {
+                (Some(held), Some(row)) if same(&held, &row) => true,
+                (_, Some(row)) => self.store.insert(id, row).is_ok(),
+                (_, None) => false,
+            };
+            if !written && held.is_some() {
+                let _ = self.store.remove_raw(crate::components::ids::BODY_STATE, id);
+            }
+        }
+        self.motion_at = Some(at);
+    }
+
+    /// Whether the `BodyState` rows are those [`World::write_motion`] would write from `rows`, whatever their digests.
+    pub fn motion_is(&self, rows: &[(ObjectId, BodyState)]) -> bool {
+        let bare = |b: &BodyState| BodyState { digest: [0; 32], ..*b };
+        let mut want: Vec<(ObjectId, BodyState)> =
+            rows.iter().filter(|(id, _)| self.store.exists(*id)).map(|(id, b)| (*id, bare(b))).collect();
+        want.sort_by_key(|&(id, _)| id);
+        let held = self.store.iter::<BodyState>().map(|(id, b)| (id, bare(b)));
+        let same = |((a, x), (b, y)): ((ObjectId, BodyState), &(ObjectId, BodyState))| {
+            a == *b && bytemuck::bytes_of(&x) == bytemuck::bytes_of(y)
+        };
+        self.store.iter::<BodyState>().count() == want.len() && held.zip(&want).all(same)
+    }
+
+    /// Whether `id`'s `BodyState` row is the one [`World::write_motion_of`] would write from `row`, whatever its digest: none
+    /// for an object that is gone, or for a state the store refuses.
+    pub fn motion_row_is(&self, id: ObjectId, row: Option<BodyState>) -> bool {
+        let bare = |b: BodyState| BodyState { digest: [0; 32], ..b };
+        let want = row.filter(|row| self.store.exists(id) && row.is_finite()).map(bare);
+        match (self.store.get::<BodyState>(id).copied().map(bare), want) {
+            (Some(held), Some(want)) => bytemuck::bytes_of(&held) == bytemuck::bytes_of(&want),
+            (held, want) => held.is_none() && want.is_none(),
+        }
+    }
+
+    /// The cut of the last [`World::write_motion`] or [`World::write_motion_of`] on this world's history.
     pub fn motion_at(&self) -> Option<Frame> {
         self.motion_at
     }

@@ -1690,7 +1690,10 @@ pub fn couldnt_join(m: MemberKey, why: &str) -> String {
 
 /// Why this machine's pairs go out of sync when its history fetch failed with no member able to serve it (F5 owed row
 /// 3, @engine-architect's ruling: no keeper is any desync), said with the desync notice.
-pub const NO_HISTORY_KEEPER: &str = "this machine couldn't get the history it lacks from any other player";
+pub const NO_HISTORY_KEEPER: &str = concat!(
+    "this machine couldn't get all the actions it missed from the other players, ",
+    "so it asks them for a newer copy of the world"
+);
 
 /// Why a join ends when the joiner's player quit before its import ([`AppMsg::JoinCancelled`]).
 pub const JOIN_CANCELLED: &str = "they cancelled the join";

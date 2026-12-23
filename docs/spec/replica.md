@@ -184,8 +184,9 @@ replica builds reads, at its start and at each import (6.2). A pose further than
 ### 2.3 `BodyState` is derived
 
 - **pe-replica writes it for every bound body at each cut frame it roots,** before the root is taken (3, step 10; in a
-  session, the signature frames, in the copy their root is taken from, 5.3). **In a world with scripts** the live line gets
-  everything but the digest at every cut frame it doesn't root (`ReplicaImpl::write_motion`, 5.3), for the scripts. It holds
+  session, the signature frames, in the copy their root is taken from, 5.3). The live line gets
+  everything but the digest at every cut frame it doesn't root (`ReplicaImpl::write_motion`, 5.3), for scripts, those a
+  commit brings at the next frame included. Only the bodies that changed since the last write are looked at. It holds
   the linear and angular velocity, the awake flag, the sleep timer, and the body's physics digest (5.1) [V
   `crates/pe-replica/src/replica.rs`, `physics_rows`].
 - **A hand's body has no row:** the world model has no `Body` for it. `physics_global` still covers it (5.1).
@@ -966,6 +967,11 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
     late would hold the swap off for good.
   - **Votes passed on:** each new job's start clears the wanted cuts and their vectors, so cuts the first job couldn't
     match are wanted from the follow-up.
+  - **One physics world stands by for the next copy** (`replica/spare.rs`): the last copy's, or after a swap the live one
+    it took the place of. The next copy takes it to its base as a rollback does, so what rested since costs nothing. Before a
+    world stands by, 32 of its resting bodies are compared with their saved images, going round: a write that marked
+    nothing would otherwise pass from copy to copy into the live line. A wrong one is a fault (`resting_wrong`), and the
+    world is freed [V `a_world_with_a_wrong_resting_body_never_stands_by`]. The check of masked rollbacks builds its own worlds and never takes this one.
   - **Saved states handed over:** the swap carries the copy's own saved states below T, each with the registry of the
     copy that wrote its image (each copy's physics has its own). They become bases (`rerun_states`, the newest 16 and the pinned one, B1), and
     the swap winds the base fold back below them, so it marks them. The follow-up then starts near its change, not
@@ -1242,9 +1248,17 @@ pe-replica puts the physics into it in two places, both written at each cut fram
 - **`physics_global`, in the domain's node:** pe-physics's id-free physics hash (`PhysicsWorld::physics_hash`,
   re-solve step 4's L1). It covers the whole physics world's content, the hands' bodies, the grab joints and a
   contact with a body that has no object id (a grab's anchor) included, which no per-body digest covers. It names
-  each record by its owner's keys, never by Box3D's ids, array slots or order, and composes per group: a hash of the
-  shared part (statics, world state) and each group's (an island, or a lone non-static body) digest in key order
-  [V `crates/pe-physics/src/groups_digest.rs`, `crates/box3d-fork/src/id_free.rs`]. A static body's record leaves out
+  each record by its owner's keys, never by Box3D's ids, array slots or order, and it is the hash of a small tree
+  (`Node::Physics`, world-model.md 6.2): the digest of the world's own state, a trie over the static bodies' digests,
+  and one over the groups' (an island, or a lone non-static body), each by its least member
+  [V `crates/pe-physics/src/groups_digest.rs`, `crates/box3d-fork/src/id_free.rs`]. A saved state's tree
+  (`GroupedImage::physics_tree`) starts from the last one made of any of its world's states: comparing the two states
+  finds the groups and statics that differ, and only the nodes above those are hashed, so nothing at rest costs anything
+  [V `crates/pe-physics/tests/physics_tree.rs`]. Each tree made so is checked in at most 64 places before its hash is
+  used, going round: a wrong, missing or left-over leaf counts as a fault (`leaves_wrong`), and that tree and all later
+  ones are made anew [V `crates/pe-physics/src/groups_digest.rs`]. A group at rest and a static body have the same leaf
+  at every frame;
+  the world's own digest counts the steps. A static body's record leaves out
   its contact and joint counts: they total every group's contacts and joints with it, so with them the shared part
   couldn't compose with groups from another history (L4's masked root), and each is the number of hashed contact or
   joint records with an edge on that static [V `crates/pe-physics/tests/l1_property.rs`
@@ -1301,12 +1315,24 @@ pe-replica puts the physics into it in two places, both written at each cut fram
   `replica_config`; 2026-12-21). Since the vote's retirement nobody signs or compares a root at any other cut, so
   a step to one, first-time or re-stepped, takes no root and writes no rows, but for what scripts read. Its keyframe is
   still saved, marked with the cut whose rows it lacks (E3's `stale`).
-  - **In a world with scripts** such a cut still gets what a script reads of each body: the `BodyState` rows without their
+  - **Such a cut still gets what a script reads of each body:** the `BodyState` rows without their
     digests, written from the physics with nothing hashed (`write_motion`), for the same bodies as a root's own row write
     has. So a script reads the same on a machine that roots the cut (a signature frame's is one on every machine; a take's
     diff pins others), on one that doesn't, and in every re-step. The digests stay an older cut's, so what a script is
-    given of a row has none. The world model notes, outside the root, at which cut it was done, and a save carries that: a
-    script added after the last cut has the rows of that cut written first, from its keyframe (E3).
+    given of a row has none.
+    - **Only what changed is looked at.** The world model notes, outside the root, at which cut it was done, and a save
+      carries that. A keyframe of this line at or before that cut names the bodies that may differ since
+      (`PhysicsWorld::changed_from`), so resting bodies cost nothing [V
+      `the_rows_scripts_read_cost_what_moves_however_many_bodies_rest`]. Every body is looked at where there is none, after
+      a static body came or went, and where a debug build checks the rows (`ReplicaConfig::check_kept_view`).
+      - **A body that came and went since that keyframe** is in neither state, so the physics' list of added bodies names
+        it (`PhysicsWorld::bodies_added_since`), and its row goes [V
+        `a_body_that_came_and_went_in_a_re_run_leaves_no_row`]. Every body is looked at where that list doesn't reach back.
+      - **Four bodies' rows and four of the rows there are** are compared with the physics at each such cut, going round, in a
+        released game too. A wrong, missing or left-over one is a fault (`leaves_wrong`), and every row is written
+        [V `a_wrong_row_of_a_resting_body_is_found_and_put_right`].
+    - **In a world without scripts too,** so that a script added after the last cut has that cut's rows. Under a masked
+      replay they stay unwritten there, and are written from the cut's keyframe before the script runs (E3).
     - **Why** [V, the laptop, one heap at rest, one script that does nothing]: a root at every cut took 4, 18 and 74 ms at
       252, 968 and 3,872 cubes, ten times a second.
     - [V `a_script_reads_the_same_of_every_body_whether_its_machine_roots_the_cut_or_not`]
@@ -1322,9 +1348,9 @@ pe-replica puts the physics into it in two places, both written at each cut fram
     these are at most a cut interval older than on a line that roots every cut [V
     `a_line_rooting_only_signature_frames_settles_holds_and_forks_as_near`]. The derived states below the ring (one
     per kept slot, 10 s) come from cuts alone on such a line, so the one that takes a slot can be another.
-  - **What still takes a root elsewhere:** a cut at or below the frame
-    a take's diff has pinned; and a line with L4's masked jobs on (14.1). A recheck alone compares the root at its swap
-    from the keyframe there.
+  - **What still takes a root elsewhere:** a line with L4's masked jobs on (14.1). A recheck alone compares my root at
+    its swap from the keyframe there, taken beside the driver's thread while the swap waits, since a root goes over the
+    whole world (`ReplicaImpl::recheck_waits`; `RerunCounts::key_roots` counts any still taken on it).
     Every recheck's swap drops every state kept of the replaced line above its frame, whatever may have made it wrong:
     keyframes, derived states, earlier copies' states, live roots and held states. No entry changed, so their vectors
     still fit, and a late input would start from one and bring the wrong world back. A serve of such a state ends (its
@@ -1354,8 +1380,10 @@ pe-replica puts the physics into it in two places, both written at each cut fram
   - **Still on the simulation thread:** the roots of a swap, an import, a donor's hold, a take's pin and a recheck.
   - **The check** (`with_sig_check`; on in debug builds) takes each root in the step too, on a clone of the world after the
     state is kept, and compares. A difference is a fault (`SigCounts::check_failed`), and the step's root is signed.
-  - pe-app: `PE_SIG_THREAD=0` takes the roots in the step, and `PE_SIG_CHECK=1` turns the check on. Each says so at
-    the start. The log then gives the number of roots compared every 30, and the first frame that differs.
+  - pe-app: `PE_SIG_THREAD=0` takes the roots in the step, and `PE_SIG_CHECK=1` turns the check on, with it the one of the
+    physics worlds that swaps hand over (`ReplicaConfig::check_handed`, on in debug builds): each is compared with one
+    built anew, and refused if it differs. Each says so at the start. The log then gives both counts every 30 roots, and the
+    first frame that differs.
   - [V `a_line_whose_signature_roots_are_taken_off_the_step_signs_what_the_step_signs`,
     `a_machine_too_slow_for_its_signature_roots_leaves_frames_out_and_keeps_the_tenth`,
     `a_signature_root_that_ends_after_a_swap_replaced_its_record_goes_unused`]
@@ -1725,6 +1753,11 @@ note is covered now by pe-replica's `lacked_tests` (`a_joiner_linking_late_entri
     `physics_hash` is the target's `physics_global`); and the patched state's root
     against the target (`RootMismatch`, which also covers absent leaves and a missing config record). A failed check
     changes nothing.
+  - **Beside the driver's thread** (Isolation Invariance, step 18; `ReplicaImpl::import_beside`): where jobs have
+    threads, all of that happens on one, on a copy, and the call answers `Pending` until it is done. Then the driver's
+    thread takes over the finished physics world, its keyframe, transfer and tree, as at a swap, and goes over none of
+    it. My line steps on meanwhile. That is a joining player's path, and a slow member's that jumps ahead while it
+    plays (divergence.md 4.6) [V `an_imported_world_is_made_beside_the_driver_s_thread_and_only_taken_over_on_it`].
   - **The imported world's settings, never mine** (world-model.md 6.6; @coordinator-opus): the new
     physics world takes the imported gravity and origin. A world runs at one rate in M1, so a rate other than the
     replica's is refused, `RateMismatch`, a fault to report and never a rate to adopt (S2 v1.4; @coordinator-opus). Tests [V]:
@@ -2839,6 +2872,14 @@ elsewhere.
     once the cursor has passed it. A deep change just before an ask (row 5's case) never puts a long fold on the
     donor's tick.
   - **Memory:** one `Vector` (one mark per chain) every 64 frames over the tail window.
+- **No state whose following entries may be gone** (`EntrySource::keeps`, S2 v1.41): whoever takes a state asks the
+  others for every entry from its frame on. The log is kept from the tail or the kept window's start, whichever is lower.
+  So a donor offers none below both, though the log can reach further back while a player is away: it goes once they are
+  back. And it offers none below where the log on disk starts, which can be higher on a nearly full drive. The first state is
+  kept for this machine's own last resort only. Before, an ask far enough back got it, however old: nobody had the
+  entries above it, and the asker's world stood still from there. An ask with nothing left to offer gets
+  `HoldAt::Nothing`, and the asker takes a newer world (divergence.md 4.5c). `keeps` reads nothing and counts no
+  miss (agreement.md 5). Test: `a_donor_offers_no_state_whose_following_entries_are_gone`.
 - **With `at_least`** (fix (a): a joiner's `Admit` stamp), no state below it is served. While the newest grid frame
   at or below the bound is under it, the answer is `HoldAt::NotYet { retry_after_frames }`.
   The same answer applies if both endpoints of the interval from `at_least` through the effective bound
@@ -2929,7 +2970,8 @@ The user's C5 (b): a member fetching history below its base never freezes. The i
 
 - **The start:** the call only starts the job, replacing any job running, pending or queued (its base is below their
   changes). The job's own thread patches the image onto an empty world, builds its physics and checks its root
-  against the signed one; nothing of it runs on the driver's thread. A wrong root (or a record failing its proof
+  against the signed one (with `rerun_onto_own`, onto the state of mine it was compared with, whose rows it first hashes
+  again; divergence.md 4.2); nothing of it runs on the driver's thread. A wrong root (or a record failing its proof
   against it) ends the job as `history_mismatches`, with nothing changed. Once the root holds, `RerunStatus::history`
   reports it `checked` and `history_base_snapshot` gives the image's world snapshot; the driver re-bases agreement
   there, and the job is fed from the next advance on. Below the member's old base (the source's kept start when the
@@ -2939,8 +2981,7 @@ The user's C5 (b): a member fetching history below its base never freezes. The i
   where the first feed came before the relink and failed).
 - **The bundle-only diff** (S2 v1.35; coordinator ruling 2026-12-17, the pin): when pe-diverge accepts a take's
   offer at g it pins my state there (`Replica::keep_diff_base(Some(g))`): a copy-on-write clone of the ring's key at
-  exactly g, as my live line stepped it (none a preview saved, none with rows a re-step left unwritten, none of a
-  replaced line), with the entry set it stepped (its absolute heads). My line is then a few frames past g, inside the
+  exactly g, as my live line stepped it (none a preview saved, none of a replaced line), with the entry set it stepped (its absolute heads). My line is then a few frames past g, inside the
   ring's dense keys, which it thins long before a slow fetch's job swaps in. While my line trails g, it saves g as it
   steps it; a re-step through g (a rollback for a late entry below it) replaces the pinned state, so the pin is the
   line as it stands; another job's swap over g makes it unknown. Just before this job's swap installs, the replica
@@ -2952,7 +2993,10 @@ The user's C5 (b): a member fetching history below its base never freezes. The i
   a record), released at the job's end, by `keep_diff_base(None)` (a pull that failed) or by the next pin: at most
   687 KB of records at 500 balls (282 KB at 200, 23 KB at 8), shared copy-on-write with the live line, so less while
   little moves [V, release fault rows, 2026-12-17; the physics image, 1.57 MB at 500 balls, isn't held]. On the tick
-  the clone took at most 16 µs and the compare at most 0.67 ms at 500 balls, once per take [V, same runs]. Counts:
+  the clone took at most 16 µs and the compare at most 0.67 ms at 500 balls, once per take [V, same runs]. Since
+  Isolation Invariance's step 18 the compare runs on a thread of its own, as it builds two whole trees, and
+  `differing_at` answers `NotYet` until it is done. A key whose rows were never written is pinned with its physics
+  image, and that thread writes them first (`with_rows`), so neither the pin nor the step at g takes a root for it. Counts:
   `RerunCounts::diff_pins`, `diff_pins_known`, `diff_unknown`, and on the tick `diff_pin_ns_max` and
   `diff_compare_ns_max`. pe-diverge puts the answer in a take's rung-2 bundle (divergence.md 6).
 - **The swap, a new history based at the signed frame g:** as any swap at T near the present, plus what an import at
@@ -3040,12 +3084,13 @@ The user's C5 (b): a member fetching history below its base never freezes. The i
   failure, a dropped feed, a stale or refused swap or a cancel by an import; `cancel_history` ends it uncounted. On
   every end without the swap, the late changes the job superseded at its start go back pending and its lost change
   lost again, so the ordinary path re-runs or counts them (@engine-architect's M1). A change reported below g while it
-  runs has no base after the swap: a counted no-base, as any.
+  runs has no base after the swap. What the image lacks of it is noted (6.1a), as for a change that comes later, and the
+  rest is in the image: no fault, and nothing lost. Before, the driver took a second world for it.
 - Tests [V], `restore.rs`: the swap ends on the never-late oracle's line, with no held state of the old line left
   (red: the old line's held states kept) and every signature record made (red: the import base not moved, one
   unrecorded); a wrong root changes nothing; a dropped feed fails and leaves the live line; a later push just above g
-  re-runs from the new history's states, never the old line's; a change below g is a counted no-base; a cancel after
-  the check changes nothing; a superseded change comes back after a wrong root or a cancel (red: not put back); the
+  re-runs from the new history's states, never the old line's; a change below g is no loss when the image has it, and
+  is noted when it lacks it (red: a no-base and a lost change); a cancel after the check changes nothing; a superseded change comes back after a wrong root or a cancel (red: not put back); the
   job waits on h inside its gap (red: it swaps while h is low) and on frames the source doesn't hold yet (red: a
   dropped feed); after a history swap `hold_at` serves nothing below T while it stands; a history swap notes records
   only from the member's import, outcomes below it `None` and at or above it the oracle's, `history_noted` the

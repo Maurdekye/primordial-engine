@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/peworld.rs b/crates/pe-replica/src/peworld.rs
+index e5ebaf60666f6f8ea7ccf3a34585a3e1509f89b1..4bc5187e8a19a579c096bc6fa8885e8b20b8561f 100644
+--- a/crates/pe-replica/src/peworld.rs
++++ b/crates/pe-replica/src/peworld.rs
+@@ -1262,7 +1262,7 @@ impl WorldModel for PeWorld {
+     }
+ 
+     fn take_cut_leaves(&mut self) -> Option<Arc<CutLeaves>> {
+-        self.cut_leaves.take()
++        self.cut_leaves.take().map(|l| Arc::new(Arc::unwrap_or_clone(l)))
+     }
+ 
+     fn root_with(&self, leaves: &[(ObjectId, Option<Hash>)], rows: &[crate::world::TableRowRec]) -> Option<Hash> {

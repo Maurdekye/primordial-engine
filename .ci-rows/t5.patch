@@ -1,0 +1,13 @@
+diff --git a/crates/pe-world/src/near.rs b/crates/pe-world/src/near.rs
+index e82548b63aa3342399ecc8eabdcdca5d8966eed6..27f7be2186542e386acaaa0ce4520aaa1bff8f5c 100644
+--- a/crates/pe-world/src/near.rs
++++ b/crates/pe-world/src/near.rs
+@@ -120,7 +120,7 @@ impl Near {
+             Err(TryLockError::Poisoned(e)) => e.into_inner(),
+             Err(TryLockError::WouldBlock) => return 0,
+         };
+-        if grid.is_some() || w.store.recording() {
++        if w.store.recording() {
+             return 0;
+         }
+         let mut g = Grid::default();

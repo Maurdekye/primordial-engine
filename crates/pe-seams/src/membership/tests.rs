@@ -627,3 +627,23 @@ fn an_opening_is_the_newest_that_took_effect() {
     }
     assert_eq!(m.opening(&other), None, "no frame follows the last one");
 }
+
+/// Whether an admin let a key in at a frame, though it opened nothing there: of two admins who let one player in, the second.
+/// Not the key itself (that counts as none held), nor an admin that was kicked just before.
+#[test]
+fn an_admin_s_admit_lets_a_key_in_even_where_it_opens_nothing() {
+    let keys = TestKeys::new(4, 6);
+    let joiner = keys.key(4);
+    let mut b: Vec<EntryBuilder> = (0..5).map(|i| EntryBuilder::new(&keys, i)).collect();
+    let mut m = genesis(&keys);
+    m.insert(&b[0].next(Class::Protocol, Frame(3), admit(joiner, PLAIN)));
+    m.insert(&b[1].next(Class::Protocol, Frame(5), admit(joiner, PLAIN)));
+    m.insert(&b[4].next(Class::Protocol, Frame(6), admit(joiner, PLAIN)));
+    assert_eq!(m.opening(&joiner).map(|o| o.at.0), Some(Frame(3)));
+    for (f, want) in [(3, Some(true)), (4, None), (5, Some(true)), (6, None)] {
+        assert_eq!(m.let_in_at(&joiner, Frame(f)), want, "at {f}");
+    }
+    let k1 = keys.key(1);
+    m.insert(&b[0].next(Class::Protocol, Frame(4), kick(k1)));
+    assert_eq!(m.let_in_at(&joiner, Frame(5)), Some(false), "its author was no admin any more");
+}

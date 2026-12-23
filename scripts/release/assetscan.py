@@ -35,9 +35,10 @@ usage: python -I scripts/release/assetscan.py [--terms <file>] [--no-terms] [--a
   --public   scripts/release/assetscan-public.txt: public stems (each holding '@') that are not ours to hide, each
              with its reason, such as a font designer's address inside an embedded font, or pe-api's component
              names (`Transform@engine`). An e-mail match that starts with one is allowed (a stem written with a
-             leading dot may also follow a dot inside the match); the stems apply to the
-             e-mail check only, never to the terms, mail ids, profile paths or tailnet addresses. Unlike --allow,
-             the list is in the repository, so it names nothing private, and its tokens hold no term.
+             leading dot may also follow a dot inside the match; one written `?@...` allows any local part of at
+             most 7 bytes, the end of a number that the linker put before one of our own markers); the stems
+             apply to the e-mail check only, never to the terms, mail ids, profile paths or tailnet addresses.
+             Unlike --allow, the list is in the repository, so it names nothing private, and its tokens hold no term.
 A FAIL line shows the token, term matches included, so the output is for the local review only; never paste it
 into anything public. The release workflow runs it with --no-terms in a public log: there a FAIL line can show
 only what the archive it scanned already holds, and the failure stops the run before that archive is uploaded.
@@ -205,7 +206,7 @@ def main():
         # Nothing public may match a term (when a term file is loaded: release.sh's local scan).
         for stem in stems:
             for label, rx in terms:
-                if rx.search(stem.lstrip(b".")):
+                if rx.search(stem.lstrip(b".?")):
                     die(f"{public_path}: a stem matches the term file ({label}); remove it from the public list")
     public_hits = Counter()
 
@@ -249,9 +250,13 @@ def main():
                         # found further in would also allow `x<stem>` (@design-reviewer's F1).
                         # A stem written with a leading dot may also follow a dot inside the local part, where
                         # the linker joins another string's tail (`chunk.Transform@engine`).
+                        # A stem written `?@<marker>` takes any local part of at most 7 bytes: a number's last bytes,
+                        # when its top byte is 0x40, '@' (48.0 ends in `H@`), right before the marker.
                         text = m.group(0)
+                        at = text.index(b"@")
                         stem = next((st for st in stems if text.startswith(st.lstrip(b"."))
-                                     or st.startswith(b".") and st in text), None)
+                                     or st.startswith(b".") and st in text
+                                     or st.startswith(b"?@") and at <= 7 and text[at:].startswith(st[1:])), None)
                         if stem:
                             public_hits[stem.decode()] += 1
                         else:

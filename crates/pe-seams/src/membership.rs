@@ -322,6 +322,21 @@ impl Membership {
         self.opened.last_key_value().and_then(|(_, o)| o.get(key)).copied()
     }
 
+    /// Whether an `Admit` of `key` stamped `at`, written by another member, was an admin's at its place. It needn't have opened
+    /// anything: of two admins who let the same player in, only the first does. `None` if the fold holds no such `Admit`.
+    pub fn let_in_at(&self, key: &MemberKey, at: Frame) -> Option<bool> {
+        let mut rows = Overlay { base: self.below(at), changes: Vec::new() };
+        let mut found = None;
+        for ((p, _), op) in self.in_frame(at) {
+            if matches!(op, GovOp::Admit { key: k, role } if k == key && *role != 0) && p.2 != *key {
+                let admin = rows.role(&p.2).is_some_and(|r| r & ROLE_ADMIN != 0);
+                found = Some(found.unwrap_or(false) || admin);
+            }
+            op.step_rows(p.2, &mut rows);
+        }
+        found
+    }
+
     /// Whether the held membership entry `e` has an effect where it applies ([`GovOp::step`]). `None` if the fold doesn't
     /// hold it.
     pub fn takes_effect(&self, e: &SignedEntry) -> Option<bool> {

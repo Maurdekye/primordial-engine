@@ -107,7 +107,7 @@ pub(crate) fn ser_contact_cache(buf: &mut RecBuffer, c: &ContactCache) {
     }
 }
 
-fn des_contact_cache(r: &mut SnapReader<'_>) -> ContactCache {
+pub(crate) fn des_contact_cache(r: &mut SnapReader<'_>) -> ContactCache {
     match r.u8() {
         0 => ContactCache::Sat(SatCache {
             separation: r.f32(),
@@ -377,7 +377,7 @@ pub fn des_shapes(r: &mut SnapReader<'_>, world: &mut World, slots: &mut [Regist
     }
 }
 
-fn des_shape_scalars(r: &mut SnapReader<'_>) -> Shape {
+pub(crate) fn des_shape_scalars(r: &mut SnapReader<'_>) -> Shape {
     Shape {
         id: r.i32(),
         body_id: r.i32(),
@@ -545,7 +545,7 @@ pub fn des_contacts(r: &mut SnapReader<'_>) -> Vec<Contact> {
     out
 }
 
-fn des_contact_scalars(r: &mut SnapReader<'_>) -> Contact {
+pub(crate) fn des_contact_scalars(r: &mut SnapReader<'_>) -> Contact {
     let set_index = r.i32();
     let color_index = r.i32();
     let local_index = r.i32();

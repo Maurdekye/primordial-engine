@@ -249,10 +249,8 @@ impl Notices {
         self.told_total
     }
 
-    /// The next view follows a gap (render.md 3): the views between are lost, and with them perhaps a newer record of
-    /// an entry held pending, so everything pending goes untold (@coordinator-opus's ruling). A refusal
-    /// can be lost this way after a hitch of 250 ms or more; reading WorldApi's lossless `ChangeLog` fixes that after
-    /// M1.
+    /// Records before the next ones are lost (render.md 3), and with them perhaps a newer one of an entry held pending,
+    /// so everything pending goes untold (@coordinator-opus's ruling).
     pub fn gap(&mut self) {
         self.dropped_at_gaps += self.pending.len() as u64;
         self.pending.clear();
@@ -284,8 +282,42 @@ impl Notices {
             Health::Repairing { .. } => Some(self.repairing_since.unwrap_or(now)),
             Health::Agreed => None,
         };
+        self.records(&view.changes, now);
+        let tell_at = self.settings.tell_at;
+        let mut due: Vec<StepRecord> = Vec::new();
+        self.pending.retain(|_, r| {
+            let now_due = match tell_at {
+                TellAt::AtOnce => true,
+                // A cut at `f` covers the entries stamped below `f` (S3): one stamped at `f` can still change.
+                TellAt::Final => view.final_frame.is_some_and(|f| r.frame < f),
+            };
+            if now_due {
+                due.push(r.clone());
+            }
+            !now_due
+        });
+        due.sort_by_key(|r| (r.frame, r.entry.0.0));
+        for rec in due {
+            match self.refusal_text(&rec, view) {
+                Some(text) => {
+                    self.remember(rec.entry, Told::Refusal);
+                    let cooldown_end = self.cooldown_end(&rec, view, now);
+                    self.tell_line(text, cooldown_end, Some(rec.entry), now);
+                }
+                None => self.remember(rec.entry, Told::Silent),
+            }
+        }
+    }
+
+    /// The records of the views that were lost before the next one: that one says what is final by now.
+    pub fn missed(&mut self, records: &[StepRecord], now: HostTime) {
+        self.records(records, now);
+    }
+
+    /// Follow these records: what they decide at once is told, a refusal is held until it is final.
+    fn records(&mut self, records: &[StepRecord], now: HostTime) {
         let mut unknown: Vec<CutRef> = Vec::new();
-        for rec in &view.changes {
+        for rec in records {
             self.authors.push_back((now, rec.entry, rec.author));
             if rec.author != self.local || rec.corrected {
                 continue;
@@ -342,30 +374,6 @@ impl Notices {
         }
         while self.authors.front().is_some_and(|a| now.secs_since(a.0) > self.settings.authors_s) {
             self.authors.pop_front();
-        }
-        let tell_at = self.settings.tell_at;
-        let mut due: Vec<StepRecord> = Vec::new();
-        self.pending.retain(|_, r| {
-            let now_due = match tell_at {
-                TellAt::AtOnce => true,
-                // A cut at `f` covers the entries stamped below `f` (S3): one stamped at `f` can still change.
-                TellAt::Final => view.final_frame.is_some_and(|f| r.frame < f),
-            };
-            if now_due {
-                due.push(r.clone());
-            }
-            !now_due
-        });
-        due.sort_by_key(|r| (r.frame, r.entry.0.0));
-        for rec in due {
-            match self.refusal_text(&rec, view) {
-                Some(text) => {
-                    self.remember(rec.entry, Told::Refusal);
-                    let cooldown_end = self.cooldown_end(&rec, view, now);
-                    self.tell_line(text, cooldown_end, Some(rec.entry), now);
-                }
-                None => self.remember(rec.entry, Told::Silent),
-            }
         }
     }
 

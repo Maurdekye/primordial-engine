@@ -53,15 +53,22 @@ fn a_pulled_image_replaces_the_member_s_state_whole() {
     assert_eq!((c.images_imported, c.image_failures, c.source_faults), (1, 0, 0), "{c:?}");
 }
 
+/// It hands the import over once, and on the ticks after that only asks what came of it: a copy of every record on each
+/// tick would cost a joiner's game thread the whole world each time (@world-chunks). Red with the import given again.
 #[test]
 fn a_pull_waits_for_an_import_that_takes_several_ticks() {
-    let mut net = Net::new(3, 40, &[]);
-    net.peers[VICTIM].r.pending_frames = 5;
-    damaged_then_pull(&mut net, &[5]);
-    assert!(!imported(&net, VICTIM), "pending");
-    net.run(10);
-    assert!(imported(&net, VICTIM));
-    assert!(net.converged());
+    for objects in [40, 160] {
+        let mut net = Net::new(3, objects, &[]);
+        net.peers[VICTIM].r.pending_frames = 5;
+        damaged_then_pull(&mut net, &[5]);
+        assert!(!imported(&net, VICTIM), "pending");
+        net.run(10);
+        assert!(imported(&net, VICTIM));
+        assert!(net.converged());
+        let r = &net.peers[VICTIM].r;
+        assert_eq!(r.imports_given, 1, "{objects} objects");
+        assert!(r.imports_asked_again >= 3, "{objects} objects: asked {} times", r.imports_asked_again);
+    }
 }
 
 /// Object 20 is a bound body: its record alone cannot be imported (`NeedsPhysicsImage`), so the image comes too.

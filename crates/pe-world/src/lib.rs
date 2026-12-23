@@ -61,7 +61,7 @@ pub use script::{
     VoidKind, script_component_id,
 };
 pub use stones::Stones;
-pub use tree::{StateDiff, WorldTree};
+pub use tree::{KeptCheck, StateDiff, WorldTree};
 pub use world::{
     BlobStore, Claim, DEPTH_LIMIT, DEPTH_LIMIT_MAX, GENESIS, MemberList, TOMBSTONE_SECONDS, Tombstone, World,
     WorldError, perm,

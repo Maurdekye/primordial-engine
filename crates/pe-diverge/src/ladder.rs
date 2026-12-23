@@ -16,13 +16,14 @@
 //!   failed.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::Duration;
 
 use bytes::Bytes;
 use pe_seams::{
-    ChainHead, Cut, CutImport, CutRef, DivergeEvent, DomainId, EntrySource, Fault, FaultKind, Frame, FrameClock, Hash,
-    HoldAt, HostTime, ImportError, Lane, LeafKey, LineId, LinkStats, MemberKey, Nibbles, Node, Outgoing, PeerId,
-    PhysicsImage, Record, Replica, Rung, Tree, TreePath,
+    ChainHead, Cut, CutImport, CutRef, DivergeEvent, DomainId, EntrySource, Fault, FaultKind, Frame, FrameClock,
+    GroupsTaken, Hash, HostTime, ImportError, Lane, LeafKey, LineId, LinkStats, MemberKey, Nibbles, Node, ObjectId,
+    Outgoing, PeerId, PhysicsImage, PullBase, Record, Replica, Rung, SignedEntry, StateMakings, Tree, TreePath,
 };
 
 use crate::bundle::FaultBundle;
@@ -144,10 +145,13 @@ enum Phase {
         asked: Pull,
     },
     Physics,
-    /// The import is with the replica, which answered `Pending`: asked again, unchanged, on each tick (S2 v1.1).
-    Importing {
-        import: Box<CutImport>,
+    /// (Isolation Invariance, step 18) Only the physics groups that differ from my state's: `asked`, then with the
+    /// replica, which puts them into that state ([`Replica::take_groups`]).
+    Groups {
+        asked: bool,
     },
+    /// The import is with the replica, which answered `Pending`: asked for on each tick ([`Replica::import_again`]).
+    Importing,
 }
 
 impl Phase {
@@ -158,7 +162,8 @@ impl Phase {
             Phase::Records { .. } => "the records",
             Phase::Parts { .. } => "blobs or pieces",
             Phase::Physics => "the physics image",
-            Phase::Importing { .. } => "the import",
+            Phase::Groups { .. } => "the physics groups",
+            Phase::Importing => "the import",
         }
     }
 }
@@ -214,9 +219,9 @@ struct Repair {
     at: Key,
     heads: Vec<ChainHead>,
     target: Hash,
-    /// My root at the key, to diff against: `None` for a whole image, every leaf fetched (the tree-walk diff, a
-    /// follow-up within M2, sets it).
-    my_root: Option<Hash>,
+    /// (Isolation Invariance, step 18) What the image is compared with: a state of mine ([`Replica::pull_base`]), so that
+    /// only the leaves that differ are fetched and the replica patches them onto it. `None` for a whole image.
+    base: PullBase,
     sources: Vec<MemberKey>,
     src: usize,
     /// A request is ready but held back: the source would refuse it (pacing, 4.2 step 2). Not a silent source.
@@ -234,12 +239,13 @@ struct Repair {
     /// The source's `repair_in` as `sent_at` last counted it ([`Diverge::link_progress`]).
     arrived: Option<u64>,
     phase: Phase,
-    /// My tree at the key passed its full rehash: hashes can be compared. If not, every leaf is fetched.
-    trusted: bool,
     /// Object and table leaves to fetch records for.
     leaves: Vec<LeafKey>,
     absent: BTreeSet<LeafKey>,
+    /// The whole physics image is to be fetched.
     physics: Option<DomainId>,
+    /// Only the physics that differ from my state's are ([`Groups`]).
+    groups: Option<Groups>,
     records: Vec<Record>,
     /// The blobs (inline and carried) the sources sent with the records or after them, by hash: once each, in the
     /// order `CutImport.blobs` takes.
@@ -255,7 +261,41 @@ struct Repair {
     bytes: u64,
 }
 
+/// The physics a pull takes by group (Isolation Invariance, step 18).
+#[derive(Default)]
+struct Groups {
+    /// The signed root's `physics_global`, from a verified node: what the groups and the rest of mine must hash to.
+    global: Hash,
+    /// A body of each group, and each static body, that only one side has or that differ. A group's leaf goes by its least
+    /// member, which says nothing about who else is in it, so whoever I drop with a group of mine is asked for too.
+    ids: BTreeSet<ObjectId>,
+    /// Requests sent.
+    rounds: u32,
+    /// They are in my state's physics, which hash as signed.
+    taken: bool,
+}
+
+/// How often the groups may be asked for again, for bodies that mine held and the source's didn't: past that the whole image
+/// is fetched. Each time names all of them again.
+const GROUP_ROUNDS: u32 = 4;
+
 impl Repair {
+    /// Takes the whole physics image after all.
+    fn whole_physics(&mut self, domain: DomainId) {
+        self.groups = None;
+        self.physics = Some(domain);
+    }
+    /// The phase that fetches the physics, if they are still to be had.
+    fn physics_phase(&self) -> Option<Phase> {
+        match &self.groups {
+            Some(g) if !g.taken => Some(Phase::Groups { asked: false }),
+            _ => (self.physics.is_some() && self.image.is_none()).then_some(Phase::Physics),
+        }
+    }
+    /// Only what differs from a state of mine is fetched.
+    fn onto_own(&self) -> bool {
+        self.base == PullBase::Ready
+    }
     fn first_phase(&self) -> Phase {
         Phase::Nodes { asked: Vec::new(), queued: vec![(TreePath::World, self.target)] }
     }
@@ -323,8 +363,8 @@ const SERVES_PER_PEER: usize = 2;
 /// it (a cut's height counted final cuts from genesis).
 const SIGNED_HEIGHT: u64 = u64::MAX;
 
-/// A bundle's `runner` and `modules` (6).
-pub(crate) type ScriptEvidence = (Option<Bytes>, Vec<(Hash, Option<Bytes>)>);
+/// When a member whose part of my physics is still being made may ask for another.
+const PART_RETRY_US: u64 = 100_000;
 
 pub struct Diverge {
     pub(crate) cfg: Config,
@@ -337,6 +377,8 @@ pub struct Diverge {
     /// (The bundle-only diff) The frame whose state a take's pull pinned on the replica ([`Replica::keep_diff_base`]),
     /// released once neither the pull nor its diff is under way.
     pub(crate) diff_pin: Option<Frame>,
+    /// The replica keeps a state of mine for a pull ([`Replica::pull_base`]): let go when the pull has ended.
+    base_kept: bool,
     /// The session's present set ([`Diverge::set_members`]): asks from anyone else are refused, and pair states with
     /// anyone else are left out.
     pub(crate) members: Vec<MemberKey>,
@@ -349,6 +391,8 @@ pub struct Diverge {
     ask_buckets: BTreeMap<MemberKey, Bucket>,
     /// When each peer was last served each root's physics image.
     physics_served: BTreeMap<(MemberKey, Hash), HostTime>,
+    /// Donor side: the part of my physics that each member asked for and my replica still makes.
+    parts: BTreeMap<MemberKey, (Key, Hash, Receiver<Bytes>)>,
     /// Roots this machine is serving a peer (divergence.md 4.5a): named to the replica ([`Replica::set_served`]) so
     /// their state stays held while a pull runs, within [`Diverge::name_served`]'s bounds.
     serving: BTreeMap<(MemberKey, Hash), Open>,
@@ -397,12 +441,14 @@ impl Diverge {
             repair: None,
             take_diff: None,
             diff_pin: None,
+            base_kept: false,
             members: Vec::new(),
             line: None,
             servable: BTreeMap::new(),
             buckets: BTreeMap::new(),
             ask_buckets: BTreeMap::new(),
             physics_served: BTreeMap::new(),
+            parts: BTreeMap::new(),
             serving: BTreeMap::new(),
             served_named: Vec::new(),
             exports: BTreeMap::new(),
@@ -496,10 +542,13 @@ impl Diverge {
         self.name_served(replica, now);
         self.unapplied = crate::desync::unapplied(replica);
         self.unservable = crate::desync::unservable(replica);
-        if matches!(self.repair.as_ref().map(|r| &r.phase), Some(Phase::Importing { .. })) {
-            self.try_import(replica, source, now, clock);
+        if matches!(self.repair.as_ref().map(|r| &r.phase), Some(Phase::Importing)) {
+            self.try_import(None, replica, source, now, clock);
         }
         self.diff_take(replica);
+        self.pull_base_tick(replica, now);
+        self.groups_tick(replica, source, now, clock);
+        self.serve_parts();
         if self.repair.as_ref().is_some_and(|r| r.due) {
             self.ask(now);
         }
@@ -514,7 +563,8 @@ impl Diverge {
         let (wait, whole) = (self.cfg.t_join_peer, self.cfg.t_join);
         let most = self.cfg.t_serve + whole;
         let silent = |r: &Repair| {
-            let waiting = !r.due && !matches!(r.phase, Phase::Importing { .. });
+            let mine = matches!(r.phase, Phase::Importing | Phase::Groups { asked: false });
+            let waiting = !r.due && !mine && r.base != PullBase::Making;
             let quiet = now > r.sent_at.max(r.heard_at).plus(wait) || now > r.sent_at.plus(whole);
             waiting && (quiet || now > r.asked_at.plus(most))
         };
@@ -640,8 +690,9 @@ impl Diverge {
                 if !self.may_serve(from, cut, root, now) {
                     return Ok(());
                 }
-                let nodes: Option<Vec<(TreePath, Node)>> =
-                    replica.tree(&root).map(|t| paths.into_iter().filter_map(|p| t.node(&p).map(|n| (p, n))).collect());
+                let nodes: Option<Vec<(TreePath, Node)>> = replica
+                    .tree(&root)
+                    .map(|t| paths.into_iter().filter_map(|p| node_of(&*t, &p).map(|n| (p, n))).collect());
                 match nodes {
                     Some(nodes) => {
                         let budget = self.cfg.reply_budget;
@@ -766,6 +817,24 @@ impl Diverge {
                     None => self.not_held(from, cut, root),
                 }
             }
+            // (Isolation Invariance, step 18) Only some of its physics: within the asker's bytes, as its records are.
+            Msg::GroupsRequest { at: cut, root, ids } => {
+                if !self.may_serve(from, cut, root, now) {
+                    return Ok(());
+                }
+                // One at a time for each member: each takes the replica a thread.
+                if self.parts.contains_key(&from) {
+                    self.send(from, Msg::Busy { at: cut, root, retry_after_us: PART_RETRY_US });
+                    return Ok(());
+                }
+                match replica.physics_part(&root, &ids) {
+                    Some(part) => {
+                        self.parts.insert(from, (cut, root, part));
+                        self.serve_parts();
+                    }
+                    None => self.not_held(from, cut, root),
+                }
+            }
             // M2 F5's image at a signed frame (`crate::image`).
             Msg::ImageAsk { at, at_least, .. } => self.on_image_ask(from, at, at_least, now),
             offer @ Msg::ImageAt { .. } => self.on_image_at(from, offer),
@@ -778,7 +847,7 @@ impl Diverge {
                 // While the replica imports, every part is in hand: a late `NotHeld`, `Busy` or reply from the source
                 // (an earlier attempt's, crossing the image it already sent) is stale, not a fault (@engine-architect,
                 // F1 race (d)).
-                if !expected || matches!(self.repair.as_ref().map(|r| &r.phase), Some(Phase::Importing { .. })) {
+                if !expected || matches!(self.repair.as_ref().map(|r| &r.phase), Some(Phase::Importing)) {
                     self.counters.stale_replies += 1;
                     return Ok(());
                 }
@@ -799,6 +868,7 @@ impl Diverge {
                         self.on_pieces((key, first, pieces), replica, source, now, clock)
                     }
                     Msg::PhysicsReply { image, .. } => self.on_physics(image, replica, source, now, clock),
+                    Msg::GroupsReply { part, .. } => self.on_groups(part, replica, source, now, clock),
                     _ => self.source_fault(LostWhy::NotHeld, replica, source, now, clock),
                 }
             }
@@ -807,6 +877,19 @@ impl Diverge {
     }
 
     // ---- serving -------------------------------------------------------------------------------------------------
+
+    /// Sends each part asked for that the replica has made by now ([`Replica::physics_part`]).
+    fn serve_parts(&mut self) {
+        for (to, (at, root, part)) in std::mem::take(&mut self.parts) {
+            match part.try_recv() {
+                Ok(part) => self.serve(to, Msg::GroupsReply { at, root, part }),
+                Err(TryRecvError::Empty) => {
+                    self.parts.insert(to, (at, root, part));
+                }
+                Err(TryRecvError::Disconnected) => self.not_held(to, at, root),
+            }
+        }
+    }
 
     /// Opens, or refreshes, a serve of `root` to `peer` at `now`. At most `SERVES_PER_PEER` open serves per peer, its
     /// newest (@design-reviewer's L1 on fe61d5f1): a fetch only moves to a newer cut, so an honest peer loses nothing,
@@ -916,22 +999,20 @@ impl Diverge {
     // ---- the pull of a signed image -------------------------------------------------------------------------------
 
     /// Pull the whole state at `at` (its set's `heads`), whose signed root is `target`, from `sources` in turn: an
-    /// accepted image's ([`crate::image`]). Every leaf is fetched, and the replica imports it from empty.
+    /// accepted image's ([`crate::image`]). A joiner's is fetched whole, and the replica imports it from empty. A history
+    /// fetch's (`history`) is compared with a state of mine, and only the leaves that differ are fetched: the cost follows
+    /// what differs, not the world (Isolation Invariance, step 18).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn start_pull(
         &mut self,
         at: Key,
         heads: Vec<ChainHead>,
         target: Hash,
         sources: Vec<MemberKey>,
+        history: bool,
         replica: &mut dyn Replica,
         now: HostTime,
     ) {
-        let my_root: Option<Hash> = None;
-        // Diff against an honest tree: rehash mine first; a stale cache would hide damage (4.2, step 2).
-        let trusted = match my_root.and_then(|r| replica.tree(&r)) {
-            Some(t) => t.verify().is_ok(),
-            None => false,
-        };
         let sources: Vec<MemberKey> = sources.into_iter().filter(|v| *v != self.me).collect();
         if sources.is_empty() {
             self.fail(2, at.frame, "no other member holds the root");
@@ -941,7 +1022,7 @@ impl Diverge {
             at,
             heads,
             target,
-            my_root,
+            base: PullBase::None,
             sources,
             src: 0,
             due: false,
@@ -952,10 +1033,10 @@ impl Diverge {
             heard_at: now,
             arrived: None,
             phase: Phase::Physics,
-            trusted,
             leaves: Vec::new(),
             absent: BTreeSet::new(),
             physics: None,
+            groups: None,
             records: Vec::new(),
             blobs: BTreeMap::new(),
             large: BTreeMap::new(),
@@ -965,8 +1046,35 @@ impl Diverge {
             bytes: 0,
         };
         rep.phase = rep.first_phase();
+        // My state's kept hashes are taken as they are here: rehashing it would go over the whole world on this thread.
+        // The replica's job checks them on its own before it patches anything onto that state.
+        if history {
+            let _ = replica.pull_base(None);
+            rep.base = replica.pull_base(Some(at.frame));
+            self.base_kept = rep.base != PullBase::None;
+        }
+        self.counters.pulls_onto_own += u64::from(rep.base != PullBase::None);
         self.repair = Some(rep);
         self.ask(now);
+    }
+
+    /// (Isolation Invariance, step 18) The state of mine a pull compares with: its first request goes once that state's
+    /// tree is built, and the state is let go when the pull ends.
+    fn pull_base_tick(&mut self, replica: &mut dyn Replica, now: HostTime) {
+        let Some(rep) = &mut self.repair else {
+            if std::mem::take(&mut self.base_kept) {
+                let _ = replica.pull_base(None);
+            }
+            return;
+        };
+        if rep.base != PullBase::Making {
+            return;
+        }
+        rep.base = replica.pull_base(Some(rep.at.frame));
+        if rep.base != PullBase::Making {
+            (rep.asked_at, rep.sent_at, rep.heard_at) = (now, now, now);
+            self.ask(now);
+        }
     }
 
     /// Send the next request of the current phase to the current source.
@@ -975,8 +1083,8 @@ impl Diverge {
         let budget = self.cfg.reply_budget;
         let (burst, rate) = self.ask_budget();
         let Some(rep) = &mut self.repair else { return };
-        if matches!(rep.phase, Phase::Importing { .. }) {
-            // Nothing to ask a peer: the import is with the replica.
+        if matches!(rep.phase, Phase::Importing) || rep.base == PullBase::Making {
+            // Nothing to ask a peer: the import is with the replica, or my own tree isn't built yet.
             return;
         }
         // Pace to the source's serving budget (4.2, step 2): a request it would answer `Busy` waits here, and so does
@@ -998,6 +1106,7 @@ impl Diverge {
             Phase::Records { asked, queued } => {
                 let n = queued.len().min(nk);
                 let keys: Vec<LeafKey> = queued.drain(..n).collect();
+                self.counters.records_asked += n as u64;
                 *asked = keys.iter().copied().collect();
                 Msg::RecordRequest { at: cut, root, keys }
             }
@@ -1024,7 +1133,16 @@ impl Diverge {
                 }
             }
             Phase::Physics => Msg::PhysicsRequest { at: cut, root },
-            Phase::Importing { .. } => unreachable!("returned above"),
+            Phase::Groups { asked } => {
+                // With the replica already ([`Self::groups_tick`]), or nothing to ask for: neither comes here.
+                let Some(g) = rep.groups.as_mut().filter(|_| !*asked) else { return };
+                *asked = true;
+                g.rounds += 1;
+                self.counters.group_requests += 1;
+                self.counters.groups_asked += g.ids.len() as u64;
+                Msg::GroupsRequest { at: cut, root, ids: g.ids.iter().copied().collect() }
+            }
+            Phase::Importing => unreachable!("returned above"),
         };
         rep.sent_at = now;
         self.send(to, msg);
@@ -1044,6 +1162,7 @@ impl Diverge {
             rep.leaves.clear();
             rep.absent.clear();
             rep.physics = None;
+            rep.groups = None;
             rep.records.clear();
             rep.blobs.clear();
             rep.large.clear();
@@ -1116,7 +1235,7 @@ impl Diverge {
         let wait_max = self.cfg.busy_wait_max;
         let Some(rep) = &mut self.repair else { return };
         match &mut rep.phase {
-            Phase::Importing { .. } => {
+            Phase::Importing => {
                 self.counters.stale_replies += 1;
                 return;
             }
@@ -1131,6 +1250,7 @@ impl Diverge {
             }
             Phase::Parts { asked } => *asked = Pull::None,
             Phase::Physics => {}
+            Phase::Groups { asked } => *asked = false,
         }
         rep.busy += 1;
         if rep.busy >= max {
@@ -1163,7 +1283,7 @@ impl Diverge {
         let Phase::Nodes { mut asked, mut queued } = std::mem::replace(&mut rep.phase, Phase::Physics) else {
             unreachable!("checked above")
         };
-        let tree = rep.my_root.and_then(|r| replica.tree(&r));
+        let tree = replica.pull_base_tree().filter(|_| rep.onto_own());
         let mut ok = true;
         let mut answered = false;
         // A reply may be one of several (split by bytes): take the nodes asked for, wait for the rest. A source that
@@ -1172,6 +1292,12 @@ impl Diverge {
             let Some(i) = asked.iter().position(|a| a.0 == *path) else { continue };
             let (_, expected) = asked.swap_remove(i);
             answered = true;
+            // The source has these physics only as a whole ([`node_of`]).
+            if let (TreePath::Physics(domain), Node::Empty) = (path, node) {
+                rep.whole_physics(*domain);
+                self.counters.groups_to_whole += 1;
+                continue;
+            }
             // Every node must hash to what its verified parent named, from the target root down (S2 v1's
             // `Node::hash`): a lying source is caught at its first lie (@design-reviewer, Medium 3).
             if !unchecked && (node.hash() != Some(expected) || !extends(path, node)) {
@@ -1179,9 +1305,8 @@ impl Diverge {
                 break;
             }
             let mine = tree.as_ref().and_then(|t| t.node(path));
-            compare(&mut rep, tree.as_deref(), path, node, mine.as_ref(), &mut queued);
+            compare(&mut rep, tree, path, node, mine.as_ref(), &mut queued);
         }
-        drop(tree);
         let complete = asked.is_empty();
         rep.phase = Phase::Nodes { asked, queued };
         // Only a reply that answered something I asked shows the source is working: an empty one does not hold the
@@ -1207,14 +1332,22 @@ impl Diverge {
         // The descent is done. A leaf the source has is fetched, not removed, even if my side listed it as absent.
         let fetched: BTreeSet<LeafKey> = rep.leaves.iter().copied().collect();
         rep.absent.retain(|k| !fetched.contains(k));
+        let domain = replica.domain();
+        // Where mine can't be had by group, the job builds its physics from the image alone, so one is needed even where
+        // mine is the same.
+        let by_group = || replica.pull_base_tree().is_some_and(|t| t.node(&TreePath::Physics(domain)).is_some());
+        if rep.onto_own() && rep.physics.is_none() && rep.groups.is_none() && !by_group() {
+            rep.physics = Some(domain);
+        }
+        if rep.groups.as_ref().is_some_and(|g| g.ids.len() > MAX_ITEMS) {
+            rep.whole_physics(domain);
+            self.counters.groups_to_whole += 1;
+        }
         if !rep.leaves.is_empty() {
             rep.phase = Phase::Records { asked: BTreeSet::new(), queued: rep.leaves.clone() };
             self.ask(now);
-        } else if rep.physics.is_some() && rep.image.is_none() {
-            rep.phase = Phase::Physics;
-            self.ask(now);
         } else {
-            self.import(replica, source, now, clock);
+            self.after_records(replica, source, now, clock);
         }
     }
 
@@ -1322,8 +1455,8 @@ impl Diverge {
         if rep.parts_left() {
             rep.phase = Phase::Parts { asked: Pull::None };
             self.ask(now);
-        } else if rep.physics.is_some() && rep.image.is_none() {
-            rep.phase = Phase::Physics;
+        } else if let Some(phase) = rep.physics_phase() {
+            rep.phase = phase;
             self.ask(now);
         } else {
             self.import(replica, source, now, clock);
@@ -1435,6 +1568,61 @@ impl Diverge {
         self.import(replica, source, now, clock);
     }
 
+    /// The groups asked for: the replica puts them into my state's physics, beside this thread where it can.
+    fn on_groups(
+        &mut self,
+        part: Bytes,
+        replica: &mut dyn Replica,
+        source: &mut dyn EntrySource,
+        now: HostTime,
+        clock: &dyn FrameClock,
+    ) {
+        let Some(rep) = &mut self.repair else { return };
+        let (Phase::Groups { asked: asked @ true }, Some(g)) = (&mut rep.phase, &rep.groups) else {
+            self.counters.stale_replies += 1;
+            return;
+        };
+        *asked = false;
+        rep.bytes += part.len() as u64;
+        rep.sent_at = now;
+        rep.busy = 0;
+        replica.take_groups(g.global, part);
+        self.groups_tick(replica, source, now, clock);
+    }
+
+    /// What came of the groups the replica was given. The whole image is fetched when mine and theirs don't make the signed
+    /// physics: a damaged group of mine may read as the same.
+    fn groups_tick(
+        &mut self,
+        replica: &mut dyn Replica,
+        source: &mut dyn EntrySource,
+        now: HostTime,
+        clock: &dyn FrameClock,
+    ) {
+        let Some(rep) = &mut self.repair else { return };
+        // `due` holds a request back that isn't sent yet: nothing is with the replica.
+        let (Phase::Groups { asked: false }, false, Some(g)) = (&rep.phase, rep.due, &mut rep.groups) else { return };
+        let more = match replica.groups_taken() {
+            GroupsTaken::Making => return,
+            GroupsTaken::Ready => {
+                g.taken = true;
+                return self.import(replica, source, now, clock);
+            }
+            GroupsTaken::More(ids) => {
+                let before = g.ids.len();
+                g.ids.extend(ids);
+                g.ids.len() > before && g.ids.len() <= MAX_ITEMS && g.rounds < GROUP_ROUNDS
+            }
+            GroupsTaken::None | GroupsTaken::Refused => false,
+        };
+        if !more {
+            self.counters.groups_to_whole += 1;
+            rep.whole_physics(replica.domain());
+            rep.phase = Phase::Physics;
+        }
+        self.ask(now);
+    }
+
     /// Hand the pulled parts to the replica, which checks each against the signed root.
     fn import(
         &mut self,
@@ -1444,7 +1632,9 @@ impl Diverge {
         clock: &dyn FrameClock,
     ) {
         let Some(rep) = &mut self.repair else { return };
-        let mut records = rep.records.clone();
+        // Wanted again only where the physics image comes after them (`NeedsPhysicsImage`): with it here they may be a whole
+        // world's, not to be copied on the game's thread. Another source starts from none.
+        let mut records = if rep.image.is_some() { std::mem::take(&mut rep.records) } else { rep.records.clone() };
         records.extend(rep.large.iter().filter_map(|(k, p)| p.whole(*k)));
         let at = CutRef { line: rep.at.line, height: SIGNED_HEIGHT, frame: rep.at.frame };
         let import = CutImport {
@@ -1455,14 +1645,16 @@ impl Diverge {
             absent: rep.absent.iter().copied().collect(),
             physics: rep.image.clone(),
         };
-        rep.phase = Phase::Importing { import: Box::new(import) };
-        self.try_import(replica, source, now, clock);
+        rep.phase = Phase::Importing;
+        self.try_import(Some(import), replica, source, now, clock);
     }
 
-    /// Give the replica the import (again, unchanged, while it answers `Pending`), and act on its answer: a joiner's
+    /// Give the replica the import, or ask what came of the one it has (`None`, while it answers `Pending`: a copy of the
+    /// import on each of those ticks would go over the whole world), and act on its answer: a joiner's
     /// import at the signed frame (`import_signed`), or a history fetch's re-run base (`rerun_from_signed`).
     fn try_import(
         &mut self,
+        import: Option<CutImport>,
         replica: &mut dyn Replica,
         source: &mut dyn EntrySource,
         now: HostTime,
@@ -1471,7 +1663,9 @@ impl Diverge {
         let history = self.imaging_history();
         let ahead = self.images.joiner.as_ref().is_some_and(|f| f.importing && f.ahead);
         let Some(rep) = &mut self.repair else { return };
-        let Phase::Importing { import } = &rep.phase else { return };
+        if !matches!(rep.phase, Phase::Importing) {
+            return;
+        }
         let (frame, target, has_image) = (rep.at.frame, rep.target, rep.image.is_some());
         // (The slow member's jump) An import accepted only ahead of the live frame is dropped once the live frame has
         // reached the image's: it would put the live line back.
@@ -1479,13 +1673,14 @@ impl Diverge {
             self.repair = None;
             return self.image_ended(|donor| ImageEvent::Overtaken { donor, frame });
         }
-        let result = if history {
+        let result = match import {
+            None => replica.import_again(frame, target, source),
             // M2 A4: a history fetch's image becomes a re-run job's base; its root is checked on the job's thread, so
             // `Ok` here means the job is based (`Imported`), and the live world stays the replica's.
-            replica.rerun_from_signed(frame, target, (**import).clone(), source)
-        } else {
+            Some(import) if history && rep.onto_own() => replica.rerun_onto_own(frame, target, import, source),
+            Some(import) if history => replica.rerun_from_signed(frame, target, import, source),
             // M2 F5: an image at a signed frame, checked against the signed root.
-            replica.import_signed(frame, target, (**import).clone(), source)
+            Some(import) => replica.import_signed(frame, target, import, source),
         };
         // Its root matched or didn't (the donor's fault: nothing was mine to trust), or a local error: the fetch ends.
         // The source's faults go to the next source, which ends it as `Lost` (`fail`) when none is left; `Pending` and
@@ -1571,105 +1766,53 @@ impl Diverge {
         false
     }
 
-    /// (D7, divergence.md 6) Fill the replay evidence into `b`, an episode's first bundle (rung 0, written when the
-    /// episode decides, before a world taken replaces my state): my whole state at the newest state I hold at or below
-    /// the last frame in step (`hold_at`; at or below `at` with none), the entries I hold from it up to `at`, my heads
-    /// at `at` when I hold that state at once, and the script runner's identity with the world's modules. `rate_hz` is
-    /// the world's rate. Left out, counted in `evidence_skipped`, when the base isn't held at once (a `Pending` hold is
-    /// cancelled), an entry frame isn't kept, or the whole is over `evidence_max_bytes`.
-    ///
-    /// The driver calls it only while no serve's hold is pending: a new `hold_at` cancels a pending one, and releases a
-    /// held state no serve has named yet (pe-app's `hold_waiters`). The state held last stays held until the next
-    /// [`Replica::set_served`], which the next tick's serve naming makes.
-    pub fn capture_evidence(
+    /// (D7, divergence.md 6) The makings of the replay evidence of `b`, an episode's first bundle (rung 0, written when
+    /// the episode decides, before a world taken replaces my state): my whole state at the newest state I hold at or
+    /// below the last frame in step ([`Replica::state_makings`]; at or below `at` with none), the entries I hold from it
+    /// up to `at`, my heads at `at` when I hold that state, and the script runner's identity with the world's modules.
+    /// `rate_hz` is the world's rate. Cheap here, however large the world: [`EvidenceMakings::fill`] puts the evidence
+    /// together and into the bundle, on the thread that writes it. `None`, counted in `evidence_skipped`, when no such
+    /// state is held or an entry frame isn't kept.
+    pub fn evidence_makings(
         &mut self,
-        b: &mut FaultBundle,
+        b: &FaultBundle,
         replica: &mut dyn Replica,
         source: &dyn EntrySource,
         rate_hz: u32,
-    ) -> bool {
-        let captured = self.evidence(b, replica, source, rate_hz).is_some();
-        if !captured {
-            self.counters.evidence_skipped += 1;
-        }
-        captured
+    ) -> Option<EvidenceMakings> {
+        let makings = self.makings(b, replica, source, rate_hz);
+        self.counters.evidence_skipped += u64::from(makings.is_none());
+        makings
     }
 
-    /// (D7) A bundle written without its evidence (a serve's hold was pending): counted in `evidence_skipped`.
-    pub fn skip_evidence(&mut self) {
-        self.counters.evidence_skipped += 1;
-    }
-
-    fn evidence(
+    fn makings(
         &self,
-        b: &mut FaultBundle,
+        b: &FaultBundle,
         replica: &mut dyn Replica,
         source: &dyn EntrySource,
         rate_hz: u32,
-    ) -> Option<()> {
-        let max = self.cfg.evidence_max_bytes;
+    ) -> Option<EvidenceMakings> {
         let at = b.at;
-        let below = b.last_in_step.map_or(at, |j| j.min(at));
-        let (base, root, heads) = match replica.hold_at(below, None, source) {
-            HoldAt::Held(f, root, heads) => (f, root, heads),
-            HoldAt::Pending => {
-                replica.cancel_hold();
-                return None;
-            }
-            // `Stale` comes only from `hold_done`, never this inline `hold_at`.
-            HoldAt::Nothing | HoldAt::Stale | HoldAt::NotYet { .. } | HoldAt::Lacking { .. } => return None,
-        };
-        let records = {
-            let tree = replica.tree(&root)?;
-            let keys = crate::evidence::all_keys(&*tree)?;
-            let records = tree.export(&keys);
-            (records.len() == keys.len()).then_some(records)?
-        };
-        let physics = replica.physics_image(&root);
-        // Over the bound: bail before encoding, from the sizes in hand (@design-reviewer, Low 2).
-        let size = records.iter().map(record_size).sum::<usize>()
-            + physics.as_ref().map_or(0, |p| p.bytes.len())
-            + heads.len() * 104;
-        (size <= max).then_some(())?;
-        let state = crate::evidence::BaseState {
-            frame: base,
-            heads,
-            root,
+        let state = replica.state_makings(b.last_in_step.map_or(at, |j| j.min(at)), source)?;
+        let mut entries = Vec::new();
+        for f in state.frame.0..at.0 {
+            entries.extend_from_slice(source.entries_at(Frame(f))?);
+        }
+        // My heads at `at`, from the state I hold there; without them a replay steps every carried entry.
+        let at_heads = replica.state_makings(at, source).filter(|m| m.frame == at).map_or(Vec::new(), |m| m.heads);
+        // What was held here for the makings goes at once, the serves' roots named again (@neon-reviewer's Low).
+        replica.set_served(&self.served_named);
+        let modules = replica.module_sources().into_iter().map(|(h, _)| (h, replica.module(&h))).collect();
+        Some(EvidenceMakings {
+            state,
             domain: replica.domain(),
             rate_hz,
-            records,
-            physics,
-        };
-        let state = state.encode().ok().filter(|s| s.len() <= max)?;
-        let mut room = max - state.len();
-        let mut entries = Vec::new();
-        for f in base.0..at.0 {
-            for e in source.entries_at(Frame(f))? {
-                let e = Bytes::from(e.encode());
-                room = room.checked_sub(e.len())?;
-                entries.push(e);
-            }
-        }
-        // My heads at `at`, from the state I hold there when I hold it at once; without them a replay steps every
-        // carried entry.
-        let at_heads = match replica.hold_at(at, None, source) {
-            HoldAt::Held(f, _, h) if f == at => h,
-            HoldAt::Pending => {
-                replica.cancel_hold();
-                Vec::new()
-            }
-            _ => Vec::new(),
-        };
-        let (runner, modules) = script_evidence(replica, room);
-        // The states held for the capture go at once, the serves' roots named again (@neon-reviewer's Low).
-        replica.set_served(&self.served_named);
-        b.base = Some((base, root));
-        b.state_at_base = state;
-        b.entries = entries;
-        b.heads = at_heads;
-        b.runner = runner;
-        b.modules = modules;
-        Some(())
+            entries,
+            at_heads,
+            runner: replica.runner_identity().map(|r| r.0),
+            modules,
+            max: self.cfg.evidence_max_bytes,
+        })
     }
 
     pub(crate) fn bundle(&mut self, b: FaultBundle) {
@@ -1679,22 +1822,71 @@ impl Diverge {
     }
 }
 
-/// The script evidence of a bundle (divergence.md 6): the runner's identity, and each module the world names
-/// (`Replica::module_sources`, by hash) with its metered bytes (`Replica::module`) while they fit in `room`, the
-/// evidence's bytes left under `B_evidence`; past it, and for a module this machine lacks, the hash alone. In hash order,
-/// so two machines' bundles for one fault carry the same modules.
-pub(crate) fn script_evidence(replica: &dyn Replica, mut room: usize) -> ScriptEvidence {
-    let runner = replica.runner_identity().map(|r| r.0);
+/// A fault bundle's replay evidence before it is put together ([`Diverge::evidence_makings`]).
+pub struct EvidenceMakings {
+    state: StateMakings,
+    domain: DomainId,
+    rate_hz: u32,
+    entries: Vec<SignedEntry>,
+    at_heads: Vec<ChainHead>,
+    runner: Option<Bytes>,
+    modules: Vec<(Hash, Option<Bytes>)>,
+    max: usize,
+}
+
+impl EvidenceMakings {
+    /// Puts the evidence together and into `b`, going over the whole world: never on the simulation thread. `false`, with
+    /// `b` as it was, when the state can't be had after all or the whole is over [`Config::evidence_max_bytes`].
+    pub fn fill(self, b: &mut FaultBundle) -> bool {
+        self.fill_in(b).is_some()
+    }
+
+    fn fill_in(self, b: &mut FaultBundle) -> Option<()> {
+        let EvidenceMakings { state, domain, rate_hz, entries, at_heads, runner, modules, max } = self;
+        let (base, heads) = (state.frame, state.heads);
+        let made = (state.make)()?;
+        let root = made.tree.root();
+        let records = {
+            let keys = crate::evidence::all_keys(&*made.tree)?;
+            let records = made.tree.export(&keys);
+            (records.len() == keys.len()).then_some(records)?
+        };
+        // Over the bound: bail before encoding, from the sizes in hand (@design-reviewer, Low 2).
+        let size = records.iter().map(record_size).sum::<usize>() + made.physics.bytes.len() + heads.len() * 104;
+        (size <= max).then_some(())?;
+        let physics = Some(made.physics);
+        let state = crate::evidence::BaseState { frame: base, heads, root, domain, rate_hz, records, physics };
+        let state = state.encode().ok().filter(|s| s.len() <= max)?;
+        let mut room = max - state.len();
+        let mut encoded = Vec::with_capacity(entries.len());
+        for e in entries {
+            let e = Bytes::from(e.encode());
+            room = room.checked_sub(e.len())?;
+            encoded.push(e);
+        }
+        b.base = Some((base, root));
+        b.state_at_base = state;
+        b.entries = encoded;
+        b.heads = at_heads;
+        b.runner = runner;
+        b.modules = fitting(modules, room);
+        Some(())
+    }
+}
+
+/// The modules the world names, by hash (`Replica::module_sources`), each with its metered bytes (`Replica::module`)
+/// while they fit in `room`, the evidence's bytes left under `B_evidence`; past it, and for a module this machine lacks,
+/// the hash alone. In hash order, so two machines' bundles for one fault carry the same modules.
+fn fitting(modules: Vec<(Hash, Option<Bytes>)>, mut room: usize) -> Vec<(Hash, Option<Bytes>)> {
     let mut full = false;
-    let modules = (replica.module_sources().into_iter())
-        .map(|(h, _)| {
-            let bytes = replica.module(&h).filter(|b| !full && b.len() <= room);
-            full |= bytes.is_none() && replica.module(&h).is_some();
-            room -= bytes.as_ref().map_or(0, Bytes::len);
-            (h, bytes)
-        })
-        .collect();
-    (runner, modules)
+    let fit = |(h, bytes): (Hash, Option<Bytes>)| {
+        let held = bytes.is_some();
+        let bytes = bytes.filter(|b| !full && b.len() <= room);
+        full |= held && bytes.is_none();
+        room -= bytes.as_ref().map_or(0, Bytes::len);
+        (h, bytes)
+    };
+    modules.into_iter().map(fit).collect()
 }
 
 /// Keep a hashed blob for a later attempt, while the cache holds at most `R_MAX` bytes.
@@ -1758,27 +1950,32 @@ fn children(path: &TreePath, node: &Node) -> Vec<(TreePath, Hash)> {
             c.extend(domains.iter().map(|(d, h)| (TreePath::Domain(*d), *h)));
             c
         }
+        // Its physics are compared apart ([`compare`]): only where mine can be had by group.
         Node::Domain { domain, objects, .. } => {
             vec![(TreePath::Objects { domain: *domain, prefix: Nibbles::default() }, *objects)]
         }
+        // `world` has no node below it: what the world steps by comes with any part ([`Msg::GroupsRequest`]).
+        Node::Physics { statics, groups, .. } => {
+            let TreePath::Physics(domain) = *path else { return Vec::new() };
+            let prefix = Nibbles::default();
+            vec![
+                (TreePath::Statics { domain, prefix: prefix.clone() }, *statics),
+                (TreePath::Groups { domain, prefix }, *groups),
+            ]
+        }
         Node::Inner { prefix, children } => {
-            let domain = match path {
-                TreePath::Objects { domain, .. } => *domain,
-                _ => return Vec::new(),
-            };
-            children
-                .iter()
-                .filter_map(|(n, h)| prefix.child(*n).map(|p| (TreePath::Objects { domain, prefix: p }, *h)))
-                .collect()
+            if prefix_of(path).is_none() {
+                return Vec::new();
+            }
+            children.iter().filter_map(|(n, h)| prefix.child(*n).map(|p| (with_prefix(path, p), *h))).collect()
         }
         Node::Tables(_) | Node::Leaf { .. } | Node::Empty => Vec::new(),
     }
 }
 
 /// Compare one of the source's (verified) nodes with mine at the same path, and note what to fetch, what to remove
-/// and where to descend. Hashes are compared only if my tree passed its rehash; structure always is. Two objects-trie
-/// nodes with different prefixes are a structural difference: fetch everything under theirs, remove everything under
-/// mine (what both have is fetched, not removed).
+/// and where to descend. Two trie nodes with different prefixes are a structural difference: each of their children is
+/// compared with what I have there, and what I have beside them goes.
 fn compare(
     rep: &mut Repair,
     tree: Option<&dyn Tree>,
@@ -1787,10 +1984,9 @@ fn compare(
     mine: Option<&Node>,
     queued: &mut Vec<(TreePath, Hash)>,
 ) {
-    let trusted = rep.trusted;
-    let same = |a: Option<Hash>, b: Option<Hash>| trusted && a.is_some() && a == b;
+    let same = |a: Option<Hash>, b: Option<Hash>| a.is_some() && a == b;
     match node {
-        Node::World { .. } | Node::Domain { .. } => {
+        Node::World { .. } | Node::Domain { .. } | Node::Physics { .. } => {
             // The world's config bytes are a leaf of the world node (S2 v1.3): fetched like a table when they differ,
             // and always on a whole-state fetch.
             if let Node::World { config, .. } = node {
@@ -1808,7 +2004,13 @@ fn compare(
                     _ => None,
                 };
                 if !same(Some(*physics), my_physics) {
-                    rep.physics = Some(*domain);
+                    let below = TreePath::Physics(*domain);
+                    if tree.is_some_and(|t| t.node(&below).is_some()) {
+                        rep.groups = Some(Groups { global: *physics, ..Groups::default() });
+                        queued.push((below, *physics));
+                    } else {
+                        rep.physics = Some(*domain);
+                    }
                 }
             }
             let mine_children: BTreeMap<TreePath, Hash> =
@@ -1820,7 +2022,7 @@ fn compare(
             }
             for p in mine_children.keys() {
                 if !children(path, node).iter().any(|c| &c.0 == p) {
-                    leaves_under(tree, p, &mut rep.absent);
+                    leaves_under(tree, p, rep);
                 }
             }
         }
@@ -1853,16 +2055,20 @@ fn compare(
                         if !theirs.iter().any(|c| c.0 == *n)
                             && let Some(p) = prefix.child(*n)
                         {
-                            leaves_under(tree, &with_prefix(path, p), &mut rep.absent);
+                            leaves_under(tree, &with_prefix(path, p), rep);
                         }
                     }
                 }
                 _ => {
-                    // Structural: the tries differ in shape here.
-                    leaves_under(tree, path, &mut rep.absent);
-                    for (n, h) in theirs {
-                        if let Some(p) = prefix.child(*n) {
-                            queued.push((with_prefix(path, p), *h));
+                    // Structural: the tries differ in shape here. What of mine lies under one of theirs is compared
+                    // there, or is the same; the rest goes.
+                    let below: Vec<(Nibbles, Hash)> =
+                        theirs.iter().filter_map(|(n, h)| prefix.child(*n).map(|p| (p, *h))).collect();
+                    leaves_outside(tree, path, &below, rep);
+                    for (p, h) in below {
+                        let at = with_prefix(path, p);
+                        if !same(Some(h), tree.and_then(|t| t.node(&at)).and_then(|m| m.hash())) {
+                            queued.push((at, h));
                         }
                     }
                 }
@@ -1870,18 +2076,28 @@ fn compare(
         }
         Node::Leaf { id, .. } => {
             if !same(node.hash(), mine.and_then(|m| m.hash())) {
-                leaves_under(tree, path, &mut rep.absent);
-                rep.leaves.push(LeafKey::Object(*id));
+                leaves_under(tree, path, rep);
+                match (path, &mut rep.groups) {
+                    (TreePath::Objects { .. }, _) => rep.leaves.push(LeafKey::Object(*id)),
+                    (_, Some(g)) => drop(g.ids.insert(*id)),
+                    _ => {}
+                }
             }
         }
-        Node::Empty => leaves_under(tree, path, &mut rep.absent),
+        Node::Empty => leaves_under(tree, path, rep),
     }
+}
+
+/// The node a source answers with. Of physics it doesn't have by group, [`Node::Empty`]: no such node hashes to what was
+/// asked for, and whoever asks then takes the whole image.
+fn node_of(tree: &dyn Tree, path: &TreePath) -> Option<Node> {
+    tree.node(path).or_else(|| matches!(path, TreePath::Physics(_)).then_some(Node::Empty))
 }
 
 /// An objects-trie node returned for a prefix must lie under it: its own prefix, or a leaf's id, extends the prefix
 /// asked for. Redundant with the hash check, but a clearer fault (@design-reviewer's Low on S2 v1).
 fn extends(path: &TreePath, node: &Node) -> bool {
-    let TreePath::Objects { prefix: asked, .. } = path else { return true };
+    let Some(asked) = prefix_of(path) else { return true };
     match node {
         Node::Inner { prefix, .. } => prefix.starts_with(asked),
         Node::Leaf { id, .. } => Nibbles::of_id(*id).starts_with(asked),
@@ -1893,22 +2109,50 @@ fn extends(path: &TreePath, node: &Node) -> bool {
 fn with_prefix(path: &TreePath, prefix: Nibbles) -> TreePath {
     match path {
         TreePath::Objects { domain, .. } => TreePath::Objects { domain: *domain, prefix },
-        other => other.clone(),
+        TreePath::Statics { domain, .. } => TreePath::Statics { domain: *domain, prefix },
+        TreePath::Groups { domain, .. } => TreePath::Groups { domain: *domain, prefix },
+        TreePath::World | TreePath::Tables | TreePath::Domain(_) | TreePath::Physics(_) => path.clone(),
     }
 }
 
-/// Every leaf of my tree under `path`: what removing that subtree removes.
-fn leaves_under(tree: Option<&dyn Tree>, path: &TreePath, out: &mut BTreeSet<LeafKey>) {
+/// The place in its trie, of a path into one.
+fn prefix_of(path: &TreePath) -> Option<&Nibbles> {
+    match path {
+        TreePath::Objects { prefix, .. } | TreePath::Statics { prefix, .. } | TreePath::Groups { prefix, .. } => {
+            Some(prefix)
+        }
+        TreePath::World | TreePath::Tables | TreePath::Domain(_) | TreePath::Physics(_) => None,
+    }
+}
+
+/// Every leaf of my tree under `path`: what removing that subtree removes. A body of mine is asked for by name: the source
+/// says that it has none, or what group it is in now.
+fn leaves_under(tree: Option<&dyn Tree>, path: &TreePath, rep: &mut Repair) {
+    leaves_outside(tree, path, &[], rep);
+}
+
+/// [`leaves_under`] but for what lies under one of `but`: it costs what goes, and the way there.
+fn leaves_outside(tree: Option<&dyn Tree>, path: &TreePath, but: &[(Nibbles, Hash)], rep: &mut Repair) {
     let Some(t) = tree else { return };
     let mut stack = vec![path.clone()];
     while let Some(p) = stack.pop() {
         let Some(node) = t.node(&p) else { continue };
+        let at = match &node {
+            Node::Inner { prefix, .. } => Some(prefix.clone()),
+            Node::Leaf { id, .. } => Some(Nibbles::of_id(*id)),
+            _ => None,
+        };
+        if at.is_some_and(|at| but.iter().any(|(b, _)| at.starts_with(b))) {
+            continue;
+        }
         match &node {
-            Node::Leaf { id, .. } => {
-                out.insert(LeafKey::Object(*id));
-            }
+            Node::Leaf { id, .. } => match (&p, &mut rep.groups) {
+                (TreePath::Objects { .. }, _) => drop(rep.absent.insert(LeafKey::Object(*id))),
+                (_, Some(g)) => drop(g.ids.insert(*id)),
+                _ => {}
+            },
             Node::Tables(hs) => {
-                out.extend((0..hs.len()).map(|i| LeafKey::Table(i as u8)));
+                rep.absent.extend((0..hs.len()).map(|i| LeafKey::Table(i as u8)));
             }
             _ => stack.extend(children(&p, &node).into_iter().map(|c| c.0)),
         }

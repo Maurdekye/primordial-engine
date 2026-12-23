@@ -1,0 +1,13 @@
+diff --git a/crates/pe-render/src/present.rs b/crates/pe-render/src/present.rs
+index 403fc6fca6069f7cf465a03fab53c5469faeef89..bb3cc2045545e06bc012be912cc75b442293756f 100644
+--- a/crates/pe-render/src/present.rs
++++ b/crates/pe-render/src/present.rs
+@@ -583,7 +583,7 @@ impl Presenter {
+             if self.next.is_some_and(|next| batch.missed_from > next) {
+                 n.gap();
+             }
+-            n.missed(&batch.missed, local.display_time);
++            n.missed(&[], local.display_time);
+         }
+         if !batch.views.is_empty() {
+             self.next = Some(batch.end());

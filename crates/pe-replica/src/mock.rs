@@ -4,6 +4,7 @@
 //! nothing, and the root covers every row, the physics rows and the frame. Input entries carry the same codec, and
 //! within a frame they apply before the edits (two phases, as pe-world's hand inputs do).
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
@@ -14,8 +15,8 @@ use pe_seams::{
 };
 
 use crate::world::{
-    BodyKind, BodyRow, BodyStateRow, Change, ClaimRow, Effects, HandRow, Phase, PhysicsSettings, PushFx, ShapePart,
-    ShapeRow, Unbuildable, WorldModel,
+    BodyKind, BodyRow, BodyStateRow, Change, ClaimRow, Effects, HandRow, OwnedTree, Phase, PhysicsSettings, PushFx,
+    SavedBodies, ShapePart, ShapeRow, Unbuildable, WorldModel,
 };
 
 /// Farthest a body may be from the origin, in metres: pe-physics's `MAX_POSITION`.
@@ -453,6 +454,32 @@ impl WorldModel for MockWorld {
         self.global = global;
     }
 
+    fn write_physics_since(
+        &mut self,
+        last: &MockWorld,
+        rows: &[(ObjectId, Option<BodyStateRow>)],
+        global: Hash,
+        _bodies: &dyn SavedBodies,
+    ) -> bool {
+        self.physics = last.physics.clone();
+        for (id, row) in rows {
+            match row {
+                Some(row) => self.physics.insert(*id, *row),
+                None => self.physics.remove(id),
+            };
+        }
+        self.global = global;
+        true
+    }
+
+    fn take_kept_check(&self) -> (u64, u64) {
+        (0, 0)
+    }
+
+    fn root_anew(&self) -> Hash {
+        self.root()
+    }
+
     fn root(&self) -> Hash {
         let mut h = Hasher::new("pe-replica.mock.root");
         h.write_u64(self.domain.0);
@@ -474,7 +501,11 @@ impl WorldModel for MockWorld {
     }
 
     fn tree<'a>(&'a self, saved: &'a MockWorld) -> Box<dyn Tree + 'a> {
-        Box::new(MockTree(saved))
+        Box::new(MockTree(Cow::Borrowed(saved)))
+    }
+
+    fn own_tree(&self, saved: MockWorld) -> OwnedTree {
+        Arc::new(MockTree(Cow::Owned(saved)))
     }
 
     /// No objects and no physics rows. It keeps my settings: an import without the config record keeps them, and the
@@ -670,7 +701,7 @@ fn decode_settings(bytes: &[u8]) -> Option<PhysicsSettings> {
 
 /// The mock's tree: its root, its objects' hashes and their records. It has no inner nodes, so `node` finds nothing,
 /// and its records carry no proof.
-struct MockTree<'a>(&'a MockWorld);
+struct MockTree<'a>(Cow<'a, MockWorld>);
 
 impl Tree for MockTree<'_> {
     fn root(&self) -> Hash {
@@ -683,7 +714,7 @@ impl Tree for MockTree<'_> {
         None
     }
     fn export(&self, keys: &[LeafKey]) -> Vec<Record> {
-        let w = self.0;
+        let w = &*self.0;
         let record = |key| {
             let bytes = match key {
                 LeafKey::Object(id) => encode_object(w.bodies.get(&id)?, w.physics.get(&id)),
