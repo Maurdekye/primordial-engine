@@ -2706,6 +2706,12 @@ impl Node {
         self.log.get(chain, id).cloned()
     }
 
+    /// Whether it asks for a gap in this chain now.
+    #[cfg(test)]
+    pub(crate) fn asks_for_gap(&self, chain: &ChainKey) -> bool {
+        self.range_asked.contains_key(chain)
+    }
+
     /// The stamp of the `Admit` or `Return` that last opened `k`'s membership.
     #[cfg(test)]
     pub(crate) fn opening_admit_for_test(&self, k: &MemberKey) -> Option<Frame> {
