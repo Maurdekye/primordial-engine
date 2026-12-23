@@ -2531,7 +2531,7 @@ mod tests {
         let c = Ctx { here_line: Some([118; 32]), label: "My Domain", ..ctx(&l) };
         let mut p = SessionsPage::default();
         let page = p.visible(&c);
-        assert!(p.directory[0].label.starts_with("My Domain via "));
+        assert!(p.directory[0].label.starts_with("Copy of My Domain, via "));
         let row = &page.sections[0].rows[0];
         assert_eq!(row.marks.unwrap().saved, Some(false));
         assert!(!row.buttons.iter().any(|b| b.label == "Inventory"));

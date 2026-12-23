@@ -119,7 +119,7 @@ impl SessionsPage {
                     // Another timeline reported by one of the home's people
                     // still has none of the local home's controls.
                     if let Some(card) = home.and_then(|h| h.sessions.iter().find(|s| s.row.line == session.line)) {
-                        row.text = format!("My Domain via {}", via(card));
+                        row.text = format!("Copy of My Domain, via {}", via(card));
                         if let Some(marks) = &mut row.marks {
                             marks.friend_open = Some(true);
                         }
