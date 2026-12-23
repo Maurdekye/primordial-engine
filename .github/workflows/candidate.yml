@@ -73,6 +73,9 @@ jobs:
             target/release/deps
           key: ${{ steps.key.outputs.key }}
           restore-keys: ${{ steps.key.outputs.prefix }}
+      - name: The software renderer the renderer tests draw on
+        timeout-minutes: 15
+        run: bash scripts/ci_render_driver.sh
       # Windows only: a crash dump of any process that dies, its crashing stack, and the commit charge every 5 s
       # (scripts/ci_crash_watch.ps1; the pe-net stack overflow ticket, windows-pe-app-release-lib-occasionally-dies-wit).
       - name: Crash dumps and commit samples (windows)

@@ -17,7 +17,8 @@
 # on every platform, never a timing or anything that depends on the machine.
 # On GitHub Actions each failed step is also written as an error annotation that names its failing tests, with their
 # panic messages, and its errors, with what a failed linker said, since GitHub's public API serves annotations
-# (scripts/ci_status.py --run reads them) and logs need a login.
+# (scripts/ci_status.py --run reads them) and logs need a login. The job's summary names the tests that skipped
+# themselves for want of a renderer.
 # Exit 0 if every step passes, 1 if one fails, 2 on an error.
 set -u
 die() { echo "tier2: ERROR: $*" >&2; exit 2; }
@@ -169,6 +170,7 @@ digest() {  # profile, then the logs
 }
 digest release "$out/kept-release.log"
 digest debug "$out/kept-debug.log" "$out/others-debug.log"
+bash scripts/list_skips.sh "$out"
 
 if [ ${#fails[@]} -gt 0 ]; then
   echo "tier2: FAIL on $where: ${fails[*]}"

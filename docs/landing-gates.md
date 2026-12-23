@@ -51,7 +51,8 @@ checks either.
    * Findings print with the secret redacted.
 2. **Native-code audit** (the "100% Rust" ruling, D1): `scripts/audit_native.py --check`.
    * It finds every Cargo workspace in the export by itself, so new crates and new workspaces are covered as they
-     appear. A crate that is in no audited workspace fails.
+     appear. A crate that is in no audited workspace fails, and so does each `Cargo.lock` that no longer matches its
+     manifests.
    * A package with its own `Cargo.lock` is a root of its own only if no audited workspace already covers it (a
      vendored crate may ship a lock).
    * For each workspace and each target in the allow file, it asks `cargo tree` which packages are built. The
@@ -374,6 +375,7 @@ publishing rules.
   history, ids or names are published. The push refuses unless that local main is already published, the public
   tree equals it (the cleaning is then the identity, and the script never rewrites), the publishing step's own
   checks and the replacement rules pass over everything the candidate adds, and `scripts/gate.sh` passes over it.
+  The push leaves out the gate's native-code audit; the candidate's `workspace` part on Linux runs it instead.
 * **What a candidate may not change:** `.github/`, `scripts/candidate_checks.sh` and `scripts/ci_rows.py`, which
   decides whether a red failed as it must. A pushed workflow runs as
   written and could raise its own token's permissions, so only an infra landing the coordinator names may.
@@ -391,6 +393,14 @@ publishing rules.
   built from this repository: `candidate_checks.sh --pass warm` deletes those and checks that none is left. GitHub
   keeps a branch's caches from every other branch, so a candidate can't change what main or another candidate reads.
   Tier 2, the release and the local gate don't use it. To drop a cache, raise the number in the script's cache key.
+* **The renderer tests draw on a software renderer:** WARP on Windows, and on Linux Mesa's lavapipe, which
+  `scripts/ci_render_driver.sh` installs from Ubuntu's archive (three tries) and whose version it prints in the job
+  summary, since an update can change what's drawn. The script also sets `PE_RENDER_EXPECT`, what that renderer is
+  supposed to have (`adapter`, `timestamps`, `multiview`). A test that lacks one of those fails instead of skipping
+  itself; any other skip is named in the job summary. Every skip goes through `pe_render::testing::skip`, and a test
+  there refuses one written by hand. The candidate jobs, the rows (not `ci/check-*`), the ignored
+  pass and tier 2 use it. In tier 2 a failed install only makes these tests skip themselves, so that an outage of
+  Ubuntu's archive doesn't turn main red. macOS has no such renderer: its job skips them and names them.
 * **Windows crash evidence** comes from `scripts/ci_crash_watch.ps1` in candidate and tier 2 jobs.
   It enables WER minidumps and samples commit charge every 5 seconds in `commit-samples.log`.
   Git bash disables WER for its children, so `scripts/ci_crash_run.ps1` clears that flag for candidate cargo

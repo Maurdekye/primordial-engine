@@ -145,7 +145,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    use pe_render::gpu::{AdapterChoice, GpuContext};
+    use pe_render::gpu::AdapterChoice;
     use pe_render::present::FrameSlot;
     use pe_seams::world_api::{Caller, CaptureRequest, ConnectionId, ErrorCode, Producer, ProducerKind, Scope};
     use pe_seams::{Frame, FrameClock, HostTime, SimRate};
@@ -177,15 +177,14 @@ mod tests {
 
     /// api.md 14's capture test: M1's ball pit captured headless through a software adapter (WARP on Windows,
     /// lavapipe on Linux) within the deadline, from an orbit around a ball, with `visible` naming the ball; the
-    /// player's own view is refused, since a headless machine draws none. With no software adapter it reports
-    /// itself skipped and passes, as pe-render's GPU tests do.
+    /// player's own view is refused, since a headless machine draws none. With no software adapter it skips
+    /// itself as pe-render's GPU tests do (pe_render::testing).
     #[test]
     fn the_ball_pit_is_captured_headless_through_a_software_adapter() {
         // The probe's device, then the capture thread's: one at a time with any other headless test's (WARP crashes
         // with two at once, pe_render::testing).
         let _one = pe_render::testing::one_device_at_a_time();
-        if let Err(e) = GpuContext::headless(AdapterChoice::SoftwareOnly) {
-            eprintln!("skipped: no software adapter ({e:?})");
+        if !pe_render::testing::has_software_adapter() {
             return;
         }
         let rate = SimRate::DEFAULT;

@@ -11,10 +11,11 @@ use pe_render::gpu::{AdapterChoice, ContextError, GpuContext};
 use pe_render::labels::place_labels;
 use pe_render::pose::WorldPose;
 use pe_render::scene::{DEFAULT_APPEARANCE, DrawItem, HIGHLIGHT_COLOR, RenderSettings, Renderer, Scene};
-use pe_render::testing::TestRenderer;
+use pe_render::testing::{Need, TestRenderer, skip};
 use pe_seams::{Appearance, ObjectId, Offset, Pos, Shape};
 
 /// One test's device at a time (pe_render::testing: WARP crashes with two at once).
+#[track_caller]
 fn renderer() -> Option<TestRenderer> {
     TestRenderer::new(AdapterChoice::SoftwareOnly, RenderSettings::default())
 }
@@ -281,7 +282,7 @@ fn no_adapter_is_capture_unavailable() {
 fn gpu_time_arrives_from_timestamps() {
     let Some(mut r) = renderer() else { return };
     if !r.context().device.features().contains(pe_render::wgpu::Features::TIMESTAMP_QUERY) {
-        eprintln!("SKIPPED: the software adapter has no timestamp queries");
+        skip(Need::Timestamps, "the software adapter has no timestamp queries");
         return;
     }
     let (s, cam) = scene_at(Pos::ORIGIN);

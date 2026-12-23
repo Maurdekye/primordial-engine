@@ -18,6 +18,7 @@ use pe_xr::binding;
 const SIZE: [u32; 2] = [160, 176];
 
 /// One test's device at a time (pe_render::testing: WARP crashes with two at once).
+#[track_caller]
 fn renderer() -> Option<TestRenderer> {
     TestRenderer::new(AdapterChoice::SoftwareOnly, RenderSettings { multiview: false, ..Default::default() })
 }
