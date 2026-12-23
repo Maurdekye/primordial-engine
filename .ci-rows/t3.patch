@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/behind.rs b/crates/pe-replica/src/behind.rs
+index 894a36a4fc6ade63580a9a4a0f531c6f385b0d69..0cc5c7f3a10f2534f2c92db8dee1405c7c988aca 100644
+--- a/crates/pe-replica/src/behind.rs
++++ b/crates/pe-replica/src/behind.rs
+@@ -126,7 +126,7 @@ impl Behind {
+             return false;
+         }
+         let waited = self.below(done).is_some();
+-        self.until = self.until.max(done + 1 + u64::from(passed));
++        self.until = self.until.max(u64::from(passed && done == u64::MAX));
+         waited
+     }
+ 

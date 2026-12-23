@@ -473,6 +473,14 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
         asks each author for its own chain first, and each server keeps a separate bucket for it. Answers go on the
         Action lane: they are signed entries, as urgent for their author as live ones; if contention shows in a
         measurement, the fix is pe-net's order within the lane, fresh before refetched (@engine-architect).
+      - **And only as much is on its way as the link carries soon** (S3 v1.35, `Agreement::answers_owed`). The driver
+        says after each tick how many bytes of answers each player hasn't got whole yet, those on a stream already
+        among them. Over 64 KB (`ANSWERS_OWED_MOST`), that player's `FetchRange` and `FetchEntries` go unanswered,
+        and an answer being read from disk waits; an answer just given counts at once. The asker asks again, and an
+        unanswered ask costs it nothing of the allowance above. Live entries are never held back. Without it a player
+        back from two minutes asked for the same entries again before the answers were there, each time cut
+        differently: the queue to it reached 22 MB in an ordinary session, seven eighths of it repeats, and
+        nobody settled any more.
       - **A vote's heads are a claim, not evidence.** Only a checked entry, which only its author can sign, raises
         what a member knows of a chain for good. A seq named only by a vote's heads is asked for, and forgotten once
         its asks run out unanswered (five, about 15 s); that voter's claims on that chain are then ignored until the

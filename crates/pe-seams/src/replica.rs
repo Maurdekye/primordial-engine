@@ -303,6 +303,14 @@ pub trait EntrySource {
     fn horizon_holder(&self) -> Option<(MemberKey, Frame)> {
         None
     }
+
+    /// Every present member with its own `H_a` ([`EntrySource::horizon`]): through where that member's entries are here
+    /// without a gap. A re-run asks for it once h lies far back, to wait for somebody whose missed entries are still
+    /// coming in. A source that wraps another forwards it. The default names nobody, so no re-run waits.
+    fn horizons(&self) -> Vec<(MemberKey, Frame)> {
+        Vec::new()
+    }
+
     /// (M2 F6, piece E.) D_on, the depth of the on-loop rollback window in frames: how late other members' entries
     /// arrive here (pe-agree's lateness lag: the 95th percentile of arrival against stamp, or the largest lately, plus
     /// a margin, clamped to 0.05-1 s). The replica's floor trails the present by `min(D_on, D_cap)`, D_cap being
@@ -1193,6 +1201,11 @@ pub trait Replica: Send {
     fn history_base_snapshot(&self) -> Option<(Frame, Arc<dyn Any + Send + Sync>)> {
         None
     }
+
+    /// The job based by [`Replica::rerun_from_signed`] is a world taken, not a history: the driver re-bases agreement only
+    /// once it is live, so until then h stays where it is, and the job waits for none of the frames above it. Told at its check
+    /// ([`HistoryJob::checked`]), before it is fed. What isn't here yet comes as a change, as any late entry does.
+    fn history_is_taken(&mut self) {}
 
     /// (M2 A4) End the history fetch's job, if one is based ([`Replica::rerun_from_signed`]), without its swap: the
     /// live line as it is, nothing counted (`history_swaps`, `history_mismatches` and `history_failed` unmoved), and

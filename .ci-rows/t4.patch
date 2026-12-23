@@ -1,0 +1,22 @@
+diff --git a/crates/pe-replica/src/behind.rs b/crates/pe-replica/src/behind.rs
+index 894a36a4fc6ade63580a9a4a0f531c6f385b0d69..cdb6da6161e9a0b41a2484b21532f96020f4dc30 100644
+--- a/crates/pe-replica/src/behind.rs
++++ b/crates/pe-replica/src/behind.rs
+@@ -126,7 +126,7 @@ impl Behind {
+             return false;
+         }
+         let waited = self.below(done).is_some();
+-        self.until = self.until.max(done + 1 + u64::from(passed));
++        self.until = if waited { self.until.max(done + 1 + u64::from(passed)) } else { self.until };
+         waited
+     }
+ 
+@@ -135,7 +135,7 @@ impl Behind {
+     /// so only the one after it can save anything.
+     pub fn feed_to(&mut self, fed: Frame, done: u64) -> Option<Frame> {
+         let below = self.below(done)?;
+-        if below < fed {
++        if below < fed && done == u64::MAX {
+             self.until = done + 1;
+             return None;
+         }

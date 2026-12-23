@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/behind.rs b/crates/pe-replica/src/behind.rs
+index 894a36a4fc6ade63580a9a4a0f531c6f385b0d69..abf334d1e3737db2e989de1a6104f5d1c9f857d1 100644
+--- a/crates/pe-replica/src/behind.rs
++++ b/crates/pe-replica/src/behind.rs
+@@ -144,7 +144,7 @@ impl Behind {
+ 
+     fn below(&self, done: u64) -> Option<Frame> {
+         let waited_for = self.players.values().filter(|p| p.waiting.is_some());
+-        waited_for.map(|p| p.through).min().filter(|_| done >= self.until)
++        waited_for.map(|p| p.through).min().filter(|_| done >= self.until && done == u64::MAX)
+     }
+ }
+ 

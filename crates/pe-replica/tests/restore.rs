@@ -59,6 +59,8 @@ struct Source {
     changed: Option<Frame>,
     /// The history horizon it gives (P2), and the tail the replica last asked it to keep entries from.
     horizon: Option<Frame>,
+    /// Through where each member's entries are here (`horizons`); empty, it can't tell.
+    through: Vec<(pe_seams::MemberKey, Frame)>,
     tail: Option<Frame>,
     /// Every tail it was told, in order.
     tails: Vec<Frame>,
@@ -170,6 +172,9 @@ impl EntrySource for Source {
     }
     fn horizon(&self) -> Option<Frame> {
         self.horizon
+    }
+    fn horizons(&self) -> Vec<(pe_seams::MemberKey, Frame)> {
+        self.through.clone()
     }
     fn keep_from(&mut self, tail: Frame) {
         self.tail = Some(tail);
@@ -3113,6 +3118,75 @@ fn a_history_job_waits_on_h_inside_the_gap() {
     assert_eq!(live.grid_root(Frame(next)), oracle.grid_root(Frame(next)), "the oracle's line at {next}");
 }
 
+/// A history job based at 48 with the member's old base at 160 and h at `h`: this member, its source, the present, and the
+/// fault count.
+fn in_a_gap(h: u64) -> (ReplicaImpl<PeWorld>, Source, u64, u64) {
+    let (live, mut s, late) = small_pit(400, 16, 10_000, Some(0), Some(60));
+    let mut live = live.with_reruns().with_swaps(15);
+    drive(&mut live, &mut s, 160, Some(0), None);
+    s.add(late.expect("held back"));
+    s.changed = None;
+    let (mut oracle, mut all, _) = small_pit(400, 16, 10_000, None, None);
+    oracle.advance(Frame(160), &mut all);
+    let c48 = cut_at(&all, 5000, 48);
+    let import = full_import(&mut oracle, &mut all, &c48);
+    let (g, theirs) = (import.cut.at.frame, import.target_root);
+    s.kept = Frame(160);
+    assert_eq!(live.rerun_from_signed(g, theirs, import, &s), Ok(theirs));
+    s.horizon = Some(Frame(h));
+    let faults = live.faults();
+    (live, s, 160, faults)
+}
+
+/// Seen in a session: a player that hadn't settled for longer than its memory reaches back took a world. Agreement starts
+/// again from that only once it is live, so h stood below the source's kept start, the job waited for h at each frame
+/// above it, 30 s a frame, and nothing settled any more. A world taken waits for no h: it goes live at once, on the oracle's
+/// line. Red with the job not told so.
+#[test]
+fn a_world_taken_is_not_held_up_by_an_h_that_waits_for_it() {
+    let (mut live, mut s, mut present, faults) = in_a_gap(100);
+    pe_seams::Replica::history_is_taken(&mut live);
+    while live.reruns().history_swaps == 0 && present < 400 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    assert_eq!((live.reruns().history_swaps, live.faults()), (1, faults), "at {present}: {:?}", live.reruns());
+    let (mut oracle, mut all, _) = small_pit(400, 16, 10_000, None, None);
+    present += 16;
+    live.advance(Frame(present), &mut s);
+    oracle.advance(Frame(present), &mut all);
+    let next = present / 8 * 8;
+    assert_eq!(live.grid_root(Frame(next)), oracle.grid_root(Frame(next)), "the oracle's line at {next}");
+}
+
+/// A gap that fills slowly is waited for as long as h moves, whatever the time in all; one nobody fills any more is waited for
+/// 30 s once, not at each of its frames. Red with the wait never starting again as h moves: frames above h are read too
+/// early. Red with it starting again at each frame: the job never gets through.
+#[test]
+fn a_history_job_waits_for_a_gap_once_and_as_long_as_h_moves() {
+    let (mut live, mut s, mut present, faults) = in_a_gap(50);
+    let hz = u64::from(pe_seams::SimRate::DEFAULT.hz());
+    let copy = |live: &ReplicaImpl<PeWorld>, present: u64| {
+        let job = pe_seams::Replica::rerun_status(live).job.expect("the job runs");
+        present - job.gap
+    };
+    for h in [50, 60, 70] {
+        s.horizon = Some(Frame(h));
+        for _ in 0..10 * hz {
+            present += 2;
+            live.advance(Frame(present), &mut s);
+        }
+        assert!(copy(&live, present) <= h, "h at {h}, the copy at {}", copy(&live, present));
+    }
+    let from = present;
+    while live.reruns().history_swaps == 0 && present < from + 60 * hz {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    let took = (present - from) / hz;
+    assert_eq!((live.reruns().history_swaps, live.faults()), (1, faults), "after {took} s: {:?}", live.reruns());
+}
+
 /// (M2 A4, @engine-architect's condition 4) A change below g reported while a history job runs: the job can't take it
 /// (its base is g) and the new history holds no state below g. It is never silent, and no loss either: what the image
 /// lacks of it is noted, and the rest is in the image. Red before: a re-run with no base after the swap, counted as a
@@ -5826,6 +5900,196 @@ fn a_follow_up_behind_a_copy_that_outran_the_backlog_starts_near_its_change() {
         base.0 + 60 >= followup.0 && base <= followup,
         "the follow-up's base {base:?} for its change at {followup:?}"
     );
+}
+
+/// Seen in a session: a player came back after two minutes, nothing settled (the horizon stands at 0), and the others' actions
+/// kept arriving 20 s late, one after the other. A swap handed over only the copy's newest 8 states, one a second, so each of
+/// them was re-run from the horizon, a little further back every time. Each is re-run from a state of about its own age now,
+/// and the live line ends at the oracle's state. Red with the newest 8 alone in the copy, and with the newest 16 alone
+/// where the swap puts them.
+#[test]
+fn a_late_change_is_re_run_from_near_it_though_nothing_has_settled_for_long() {
+    const LATE: u64 = 1200;
+    const TO: u64 = 4800;
+    let (live, mut s, first) = small_pit(TO, 600, 10_000, Some(0), Some(60));
+    let mut live = live.with_reruns().with_swaps(15);
+    let mut pieces: Vec<(u64, Vec<SignedEntry>)> = (0..10)
+        .map(|n| 1500 + 120 * n)
+        .map(|f| (f, s.entries.remove(&Frame(f)).expect("a push every 6 frames")))
+        .collect();
+    drive(&mut live, &mut s, 2400, Some(0), None);
+    live.set_on_loop_cap(16);
+    // The re-run of `late`, brought now, with the present moving on 2 frames each fourth advance. The present after it.
+    let bring = |live: &mut ReplicaImpl<PeWorld>, s: &mut Source, late: Vec<SignedEntry>, mut at: u64| {
+        let swaps = live.reruns().swaps;
+        late.into_iter().for_each(|e| s.add(e));
+        for n in 0..4_000 {
+            at += if n % 4 == 0 { 2 } else { 0 };
+            live.advance(Frame(at), s);
+            if live.reruns().swaps > swaps && live.rerun_idle() {
+                return at;
+            }
+        }
+        panic!("no swap by {at}: {:?}", live.reruns());
+    };
+    let mut at = bring(&mut live, &mut s, vec![first.expect("held back")], 2400);
+    let mut runs = Vec::new();
+    for (f, late) in pieces.drain(..) {
+        while at < f + LATE {
+            at += 2;
+            live.advance(Frame(at), &mut s);
+        }
+        let age = at - f;
+        at = bring(&mut live, &mut s, late, at);
+        runs.push((f, age, live.last_rerun().expect("swapped").base.0));
+    }
+    println!("changes, their ages and where their re-runs began: {runs:?}; {:?}", live.reruns());
+    for (f, age, base) in &runs {
+        assert!(base <= f && f - base <= age / 2 + 60, "the change at {f}, {age} old, re-ran from {base}: {runs:?}");
+    }
+    assert_eq!((live.faults(), live.reruns().no_base), (0, 0), "{:?}", live.reruns());
+    let (mut oracle, mut all, _) = small_pit(TO, 600, 10_000, None, None);
+    let end = (at / K + 2) * K;
+    live.advance(Frame(end), &mut s);
+    oracle.advance(Frame(end), &mut all);
+    assert_eq!(live.vector(), oracle.vector());
+    assert_eq!(live.grid_root(Frame(end)), oracle.grid_root(Frame(end)), "the oracle's line at {end}");
+}
+
+/// What [`forty_seconds_in_pieces`] saw.
+#[derive(Debug)]
+struct Pieces {
+    /// The re-runs started until all pieces were in, and by the end.
+    started: (u64, u64),
+    /// The advances in which one stayed behind, and how often that was interrupted.
+    behind: (u64, u64),
+    /// For each late push of the fourth player's: the advances until the re-run that takes it was swapped in.
+    corrected: Vec<u64>,
+}
+
+/// The fourth player's late pushes in [`forty_seconds_in_pieces`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Fourth {
+    OnTime,
+    /// About one a second, a second late.
+    EverySecond,
+    /// One, ten seconds late, just before the first piece: its re-run is under way when that comes.
+    Before,
+}
+
+/// Three players' pushes of 40 s come in within four, a piece of 3 s every quarter of a second, oldest first, as after a
+/// dropout. The fourth's come on time but for what `fourth` says. `named`: the source says through where everybody's are
+/// here.
+fn forty_seconds_in_pieces(named: bool, fourth: Fourth) -> Pieces {
+    const GONE: u64 = 600;
+    const BACK: u64 = 3_000;
+    let (live, mut s, _) = small_pit(4_800, 600, 10_000, Some(0), None);
+    let mut live = live.with_reruns().with_swaps(15);
+    let on_time = keys().key(3);
+    let mut missing: Vec<SignedEntry> = Vec::new();
+    // By the frame they come at, between two pieces.
+    let mut late: BTreeMap<u64, SignedEntry> = BTreeMap::new();
+    for (f, es) in s.entries.range_mut(Frame(GONE)..) {
+        missing.extend(es.extract_if(.., |e| e.entry.author != on_time));
+        match fourth {
+            Fourth::EverySecond if f.0 >= BACK && f.0.is_multiple_of(72) => {
+                late.extend(es.pop().map(|e| (f.0 + 63, e)));
+            }
+            Fourth::Before if f.0 == BACK - 600 => late.extend(es.pop().map(|e| (BACK, e))),
+            _ => {}
+        }
+    }
+    let through = |three: Frame, on_time_to: u64| {
+        let mut all: Vec<_> = (0..3).map(|i| (keys().key(i), three)).collect();
+        all.push((on_time, Frame(on_time_to)));
+        if named { all } else { Vec::new() }
+    };
+    // Known to be missing before the first piece comes.
+    s.through = through(Frame(GONE - 1), BACK);
+    drive(&mut live, &mut s, BACK, Some(0), None);
+    live.set_on_loop_cap(16);
+    let (mut advances, mut all_in) = (0, None);
+    // The advance each of the fourth's came at, and the swap that brings it in.
+    let mut waiting: Vec<(u64, u64)> = Vec::new();
+    let mut corrected = Vec::new();
+    for present in BACK..BACK + 600 {
+        let pieces = (present - BACK + 13) / 15;
+        let here = Frame(present.min(GONE - 1 + 180 * pieces));
+        let after = missing.split_off(missing.partition_point(|e| e.entry.stamp <= here));
+        std::mem::replace(&mut missing, after).into_iter().for_each(|e| s.add(e));
+        if let Some(e) = late.remove(&present) {
+            // The running re-run takes it unless it has read that frame already.
+            let passed = live.rerun_reads().is_some_and(|(fed, _)| e.entry.stamp < fed);
+            waiting.push((advances, live.reruns().swaps + 1 + u64::from(passed)));
+            s.add(e);
+        }
+        s.horizon = Some(here);
+        s.through = through(here, present);
+        for _ in 0..16 {
+            live.advance(Frame(present), &mut s);
+            advances += 1;
+            let swaps = live.reruns().swaps;
+            corrected.extend(waiting.extract_if(.., |(_, swap)| *swap <= swaps).map(|(from, _)| advances - from));
+        }
+        if here.0 == present && all_in.is_none() {
+            all_in = Some(live.reruns().started);
+        }
+    }
+    let counts = live.reruns();
+    let out = Pieces {
+        started: (all_in.expect("all pieces came"), counts.started),
+        behind: (counts.behind, counts.behind_left),
+        corrected,
+    };
+    println!("named {named}, {fourth:?}: {out:?}; {counts:?}");
+    assert!(live.rerun_idle() && waiting.is_empty(), "nothing runs any more: {counts:?}");
+    assert_eq!((live.faults(), counts.no_base), (0, 0), "{counts:?}");
+    let (mut oracle, mut all, _) = small_pit(4_800, 600, 10_000, None, None);
+    let end = Frame((BACK + 600) / K * K + K);
+    missing.into_iter().chain(late.into_values()).filter(|e| e.entry.stamp < end).for_each(|e| s.add(e));
+    for _ in 0..1_000 {
+        live.advance(end, &mut s);
+        if live.rerun_idle() {
+            break;
+        }
+    }
+    oracle.advance(end, &mut all);
+    assert_eq!(live.vector(), oracle.vector());
+    assert_eq!(live.grid_root(end), oracle.grid_root(end), "the oracle's line at {end:?}");
+    out
+}
+
+/// Seen in a session: a player who came back after two minutes got the others' actions in nine pieces, and each started a
+/// re-run nearly two minutes long. Now the re-run after the first piece's stays behind them and takes all the rest. Red
+/// without the wait, which a source that can't tell shows beside it.
+#[test]
+fn pieces_of_a_long_dropout_take_one_re_run() {
+    let each = forty_seconds_in_pieces(false, Fourth::OnTime);
+    assert!(each.started.1 >= 5, "a re-run after another before: {each:?}");
+    let one = forty_seconds_in_pieces(true, Fourth::OnTime);
+    assert!(one.started.1 <= 2 && one.behind.0 > 0, "{one:?}");
+}
+
+/// Somebody else is a second late once a second while the pieces come in, as some of everybody's actions always are. The
+/// wait still saves re-runs, and theirs are corrected no later than without it. Red when their first late action ends the
+/// wait for good, and red when it doesn't interrupt it.
+#[test]
+fn somebody_else_s_late_actions_only_interrupt_the_wait_for_the_pieces() {
+    let [without, with] = [false, true].map(|named| forty_seconds_in_pieces(named, Fourth::EverySecond));
+    assert!(with.behind.1 >= 2, "interrupted more than once: {with:?}");
+    assert!(3 * with.started.0 <= 2 * without.started.0, "fewer re-runs: {with:?}, before {without:?}");
+    let longest = |p: &Pieces| p.corrected.iter().copied().max().expect("corrected");
+    assert!(longest(&with) <= longest(&without) + 16, "corrected as soon: {with:?}, before {without:?}");
+}
+
+/// A re-run for somebody else's late action is under way when the first piece comes. It isn't held for the pieces, which
+/// land behind it anyway, so theirs is corrected as soon as without the wait. Red when only an action that interrupts a
+/// wait lets its re-run go on.
+#[test]
+fn a_re_run_under_way_is_not_held_for_the_pieces() {
+    let [without, with] = [false, true].map(|named| forty_seconds_in_pieces(named, Fourth::Before));
+    assert_eq!(with.corrected, without.corrected, "{with:?}, before {without:?}");
+    assert!(with.started.1 <= 3, "the pieces still take one or two: {with:?}");
 }
 
 /// The freeze fix's B1 under L4 (@engine-architect's merge review): a follow-up queued while a masked chase runs, with

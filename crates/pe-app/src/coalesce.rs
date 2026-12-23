@@ -443,6 +443,11 @@ impl EntrySource for Coalesced<'_> {
         let h = self.inner.horizon()?;
         Some(self.coalesce.held.map_or(h, |(f, _)| h.min(f)))
     }
+    fn horizons(&self) -> Vec<(pe_seams::MemberKey, Frame)> {
+        // Nor above a held change, as h.
+        let held = self.coalesce.held.map_or(Frame(u64::MAX), |(f, _)| f);
+        self.inner.horizons().into_iter().map(|(m, f)| (m, f.min(held))).collect()
+    }
     fn keep_from(&mut self, tail: Frame) {
         self.inner.keep_from(tail)
     }

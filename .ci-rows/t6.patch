@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/behind.rs b/crates/pe-replica/src/behind.rs
+index 894a36a4fc6ade63580a9a4a0f531c6f385b0d69..6d3a2d3ca98a333cc5281c1afc9450cab0942572 100644
+--- a/crates/pe-replica/src/behind.rs
++++ b/crates/pe-replica/src/behind.rs
+@@ -91,7 +91,7 @@ impl Behind {
+             p.missing = present;
+             match p.waiting.as_mut() {
+                 None => {
+-                    if gap > LONG_S * hz && p.moved_from.is_some() && !p.waited {
++                    if gap > LONG_S * hz && p.moved_from.is_some() {
+                         p.waiting = Some([(present, gap)].into());
+                     }
+                 }

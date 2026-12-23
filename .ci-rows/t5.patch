@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/behind.rs b/crates/pe-replica/src/behind.rs
+index 894a36a4fc6ade63580a9a4a0f531c6f385b0d69..7439dbaa144be6d4e90612b574112ed60f5fc895 100644
+--- a/crates/pe-replica/src/behind.rs
++++ b/crates/pe-replica/src/behind.rs
+@@ -105,7 +105,7 @@ impl Behind {
+                     }
+                     let (then, was) = gaps[0];
+                     let past = present.0.saturating_sub(then.0);
+-                    if past >= OVER_S * hz && gap + past / 2 > was {
++                    if past >= OVER_S * hz && gap + past / 2 > was + (1 << 40) {
+                         (p.waited, p.waiting) = (true, None);
+                         self.ended.1 += 1;
+                     }

@@ -11,7 +11,8 @@
 //!   own newest kept state at or below it, at once (running on would be wasted), or, with none, answers
 //!   [`Fed::Missed`] for the live thread to start a new job.
 //! - **Its own kept states:** at each `every` frames it passes, the copy keeps its world save, physics image and
-//!   vector, the bases of those restarts (the note's 3.4; fable's point 3).
+//!   vector, the bases of those restarts (the note's 3.4; fable's point 3) and, handed over with the swap, of later
+//!   re-runs: every one of the last few seconds, and fewer the further back ([`thin_states`]).
 //! - **The hold** ([`RerunJob::set_hold`]): it never steps past the horizon while a backlog may still arrive below it
 //!   (fable's point 4), so it trails the stream rather than overtaking it.
 //! - **Parked:** having stepped every fed frame up to the present the live thread last gave, it waits there for the
@@ -25,12 +26,42 @@ use pe_physics::Keyframe;
 use pe_seams::{CutRef, Frame, Hash, SignedEntry};
 
 use crate::offloop::{OffLoop, OffLoopError};
+use crate::ring::Policy;
 use crate::vector::Vector;
 use crate::world::{WorldModel, apply_order};
 
 /// How many cut-grid frames the job remembers having passed (vector and root), for a wanted cut that arrives after
 /// the copy passed its frame. Older ones are answered `Pending` (counted unmatched).
 pub const PASSED_KEPT: usize = 4096;
+
+/// The most bytes of moving bodies that the states of a re-run hold beyond its newest ones ([`thin_states`]).
+const OLDER_BYTES: usize = 64 << 20;
+
+/// Which of the states kept every `every` frames stay, seen from `at`: every one of the last `window` such steps, and
+/// further back two for each doubling of the distance, as the ring keeps its keyframes ([`Policy::keeps`]). So a change that comes
+/// late is re-run from at most about one and a half times as far back as it lies, however long ago the last settled frame is.
+/// With the newest ones and nothing else, every change older than those went back to the settled frame, and while nothing
+/// settled each re-run was longer than the last.
+///
+/// `pins` stay however old. Past [`OLDER_BYTES`] the oldest of the others beyond the window go.
+pub(crate) fn thin_states<S>(
+    states: &mut BTreeMap<Frame, S>,
+    at: Frame,
+    every: u64,
+    window: usize,
+    pins: [Option<Frame>; 2],
+    image: impl Fn(&S) -> &Keyframe,
+) {
+    let policy = Policy { spacing: every.saturating_mul(2), dense: (window as u64).div_ceil(2) };
+    let pinned = |k: Frame| pins.contains(&Some(k));
+    states.retain(|&k, _| pinned(k) || policy.keeps(k, at));
+    let young = Frame(at.0.saturating_sub(policy.spacing.saturating_mul(policy.dense)));
+    let mut held: usize = states.range(..young).map(|(_, s)| image(s).awake_bytes()).sum();
+    while held > OLDER_BYTES {
+        let Some(k) = states.range(..young).map(|(&k, _)| k).find(|&k| !pinned(k)) else { break };
+        held -= states.remove(&k).map_or(0, |s| image(&s).awake_bytes());
+    }
+}
 
 /// What a fed frame did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -781,6 +812,13 @@ pub struct RerunCounts {
     /// `started` = `done` + `failed` + `missed` + `feed_gone` + `jobs_covered` + `history_cancelled` + the
     /// jobs otherwise cancelled or still running.
     pub feed_gone: u64,
+    /// Advances in which a job wasn't fed on, because somebody's missed actions were still coming in
+    /// (the `behind` module).
+    pub behind: u64,
+    /// How often such a wait was interrupted by somebody else's late action.
+    pub behind_left: u64,
+    /// How many such waits have ended because everything was here, and because it came too slowly or its player left.
+    pub behind_ended: (u64, u64),
     /// Re-bases below a standing T that kept the swap's line ((ii)): a cut below T, made before the late entries came,
     /// going final after the swap.
     pub kept_rebases: u64,
@@ -1089,7 +1127,7 @@ pub struct RerunJob<W: WorldModel + Clone> {
     copy: OffLoop<W>,
     /// The ids it applied at each frame, as the live step records `stepped` ((b): the swap hands them over).
     stepped: BTreeMap<Frame, Vec<pe_seams::EntryRef>>,
-    /// The fed frames' sets, from the oldest kept state's frame up (a restart steps them again).
+    /// The fed frames' sets, from the pinned state's frame or the window's oldest up (a restart steps them again).
     entries: BTreeMap<Frame, Vec<SignedEntry>>,
     /// The present the live thread last gave: the copy parks once it has stepped every frame below it.
     present: Frame,
@@ -1144,7 +1182,8 @@ pub struct RerunJob<W: WorldModel + Clone> {
 }
 
 impl<W: WorldModel + Clone> RerunJob<W> {
-    /// A job stepping `copy` on from its frame, keeping a state of its own every `every` frames, the newest `window`.
+    /// A job stepping `copy` on from its frame, keeping a state of its own every `every` frames: the newest `window`, and
+    /// fewer the older they are ([`thin_states`]). A masked copy keeps none on its way.
     pub fn new(mut copy: OffLoop<W>, every: u64, window: usize) -> RerunJob<W> {
         copy.keep_records();
         let present = copy.frame();
@@ -1410,6 +1449,7 @@ impl<W: WorldModel + Clone> RerunJob<W> {
     pub fn feed(&mut self, frame: Frame, set: Vec<SignedEntry>, present: Frame) -> Result<Fed, OffLoopError> {
         self.present = self.present.max(present);
         let changed = self.entries.get(&frame).is_none_or(|old| old != &set);
+        let fed_from = self.entries.keys().next().copied().unwrap_or(frame);
         self.entries.insert(frame, set);
         if frame >= self.copy.frame() || !changed {
             return Ok(Fed::Queued);
@@ -1424,11 +1464,12 @@ impl<W: WorldModel + Clone> RerunJob<W> {
             return Ok(Fed::Restarted(self.copy.frame()));
         }
         match self.states.range(..=frame).next_back().map(|(k, _)| *k) {
-            Some(k) => {
+            // The older ones are for later re-runs: what was fed from there on isn't kept.
+            Some(k) if k >= fed_from => {
                 self.restart_at(k)?;
                 Ok(Fed::Restarted(k))
             }
-            None => Ok(Fed::Missed(frame)),
+            _ => Ok(Fed::Missed(frame)),
         }
     }
 
@@ -1679,14 +1720,13 @@ impl<W: WorldModel + Clone> RerunJob<W> {
         let Some((world, image)) = self.copy.save_state() else { return };
         let vector = self.copy.replica().vector().clone();
         self.states.insert(self.copy.frame(), CopyState { world, image, vector });
-        // The window's newest states, and the pinned one (B1) whatever its age.
+        // The pinned one (B1) stays whatever its age.
         let pinned = self.pin.and_then(|p| self.states.range(..=p).next_back().map(|(k, _)| *k));
-        let window = self.window + usize::from(pinned.is_some_and(|k| self.states.range(k..).count() > self.window));
-        while self.states.len() > window {
-            let Some(k) = self.states.keys().copied().find(|k| Some(*k) != pinned) else { break };
-            self.states.remove(&k);
-        }
-        if let Some(&oldest) = self.states.keys().next() {
+        thin_states(&mut self.states, self.copy.frame(), self.every, self.window, [pinned, None], |s| &s.image);
+        // What was fed is kept from the oldest state on that the copy itself goes back to: the pinned one, or one in the
+        // window. Two minutes of everybody's hands are tens of thousands of entries.
+        let window = Frame(self.copy.frame().0.saturating_sub(self.every.saturating_mul(self.window as u64)));
+        if let Some(oldest) = self.states.keys().copied().find(|k| Some(*k) == pinned || *k >= window) {
             self.entries.retain(|f, _| *f >= oldest);
         }
     }

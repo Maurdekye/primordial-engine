@@ -68,6 +68,9 @@ impl EntrySource for Witness {
     fn horizon(&self) -> Option<Frame> {
         Some(Frame(9))
     }
+    fn horizons(&self) -> Vec<(pe_seams::MemberKey, Frame)> {
+        vec![(self.entry.entry.author, Frame(9))]
+    }
     fn keep_from(&mut self, tail: Frame) {
         self.kept_tail = Some(tail);
     }
@@ -137,6 +140,7 @@ pub fn differences(wrapped: &dyn EntrySource) -> Vec<&'static str> {
     check("entries_of_set", ids(wrapped.entries_of_set(cut, AT)) == ids(w.entries_of_set(cut, AT)));
     check("kept_from", wrapped.kept_from() == w.kept_from());
     check("horizon", wrapped.horizon() == w.horizon());
+    check("horizons", wrapped.horizons() == w.horizons());
     check("void_reason", wrapped.void_reason(&e) == w.void_reason(&e));
     check("entries_spilled", ids(wrapped.entries_spilled(AT)) == ids(w.entries_spilled(AT)));
     check("keeps", [1, 2].map(|f| wrapped.keeps(Frame(f))) == [true, false]);
