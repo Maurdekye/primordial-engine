@@ -362,6 +362,9 @@ const PAGE_GAP: f64 = 0.04;
 /// The opening radius through the globe centre, independent of the player's physical lean.
 const VR_RADIUS: f64 = 0.856;
 const GLOBE_Z: f64 = -0.056;
+/// How much of the world behind the two pages is out of focus: all of it. At three quarters, the edges of steps and
+/// walls still ran through the lettering.
+const PAGE_BLUR: f32 = 1.0;
 // Keep the outside right edge in both eyes and the inside clear of the armillary.
 const PAGE_WIDTH: f64 = 0.578;
 const PAGE_X: f64 = 0.548;
@@ -623,7 +626,7 @@ impl Gnomon {
                 // Place the quad from exactly the layout that was just shown.
                 let image = v.image(page.0, page.1);
                 self.place_page();
-                Overlay { radius: None, image, pose: self.page_pose, size: f(self.page_size()) }
+                Overlay { radius: None, blur: 0.0, image, pose: self.page_pose, size: f(self.page_size()) }
             }
             None => {
                 let b = match page.0 {
@@ -634,15 +637,23 @@ impl Gnomon {
             }
         };
         right.radius = Some(self.arc_radius() as f32);
+        right.blur = PAGE_BLUR;
         if let Some(p) = &mut self.directory {
             let mut left = p.overlay(hover, hover.filter(|_| page.1));
             left.radius = right.radius;
+            left.blur = PAGE_BLUR;
             self.guides(&mut out, [&left, &right]);
             out.push(left);
         }
         self.draw_rails(&mut out);
         out.push(right);
-        out.push(Overlay { radius: None, image: grip_image(grip), pose: self.grip_pose(), size: f(self.grip_size()) });
+        out.push(Overlay {
+            radius: None,
+            blur: 0.0,
+            image: grip_image(grip),
+            pose: self.grip_pose(),
+            size: f(self.grip_size()),
+        });
         out
     }
 }
@@ -707,6 +718,17 @@ mod tests {
         assert!(at(10)[3] > 0.4 && at(10)[0] < 0.05);
         assert!(at(17)[3] > 0. && at(17)[3] < 0.3);
         assert_eq!(at(24)[3], 0.);
+    }
+
+    /// The world is out of focus behind the two pages, and behind nothing else of the menu.
+    #[test]
+    fn only_the_two_pages_blur_the_world() {
+        let mut g = gnomon();
+        g.set_directory(page(), [Some(0.4), Some(0.2)]);
+        let out = g.overlays((None, None), (None, false), Grip::Plain);
+        let blurred: Vec<_> = out.iter().filter(|o| o.blur > 0.0).map(|o| (o.pose, o.blur)).collect();
+        assert_eq!(blurred, [(g.directory.as_ref().unwrap().pose, 1.0), (g.page_pose, 1.0)]);
+        assert!(out.len() > 4, "{}", out.len());
     }
 
     #[test]

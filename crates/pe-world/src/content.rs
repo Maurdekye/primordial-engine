@@ -23,10 +23,10 @@
 //!
 //! Decoding is checked everywhere: malformed bytes give a [`ContentError`], never a panic.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use pe_core::{ObjectId, Offset, Pos};
-use pe_sim::{ComponentId, Registry, Transform};
+use pe_sim::{ComponentDesc, ComponentId, Registry, SimStore, Transform};
 
 use crate::components::{BlobRef, Hand, Name, Playback, Player, ids};
 use crate::edit::{Actor, MAX_EDIT_BYTES, MAX_ROW_BYTES, Op, Row, Target, Transaction};
@@ -211,45 +211,22 @@ impl Content {
                     return Err(ContentError::MemberObject(x));
                 }
                 let parent = if j == 0 { None } else { store.parent(x).and_then(|p| index.get(&p).copied()) };
-                let mut rows = Vec::new();
-                for desc in registry.iter().filter(|d| d.id() != ComponentId::NODE && d.id() != ids::BODY_STATE) {
-                    let id = desc.id();
-                    let Some(row) = store.get_raw(id, x) else { continue };
-                    if id.0 >= ComponentId::FIRST_USER {
-                        c.skipped_rows += 1;
-                        continue;
-                    }
-                    let row = match (j, id, store.parent(root)) {
-                        // A non-root's place is its world pose (`object_from_world`).
-                        (0, ComponentId::TRANSFORM, Some(_)) => {
-                            let wt = store.world_transform(root).ok_or(ContentError::OutOfRange)?;
-                            relative(bytemuck::bytes_of(&wt.local_in(None)), origin)?
+                // The top one's place is its world pose, also when it isn't a root (`object_from_world`).
+                let (rows, skipped) = object_rows(world, x, (j == 0).then_some(origin))?;
+                c.skipped_rows += skipped;
+                for (id, row) in &rows {
+                    let Some(desc) = registry.get(*id) else { continue };
+                    for (r, sim) in blobs_of(desc, row, |r| world.blobs().get(r)) {
+                        if c.blobs.contains_key(&r.hash) {
+                            continue;
                         }
-                        (0, ComponentId::TRANSFORM, None) => relative(row, origin)?,
-                        // A frame of this world means nothing in another: where it has got to, from frame 0 (3.2).
-                        (_, ids::PLAYBACK, _) => {
-                            let now =
-                                playback_at(store, x, world.frame().0, world.rate().hz()).expect("it has the row");
-                            bytemuck::bytes_of(&Playback { anchor: 0, ..now }).to_vec()
-                        }
-                        _ => row.to_vec(),
-                    };
-                    for (r, sim) in inline::row_blobs(desc, &row).unwrap_or_default() {
-                        let chunks = holds_file(id).then(|| Manifest::of(world.blobs(), &r)).flatten();
-                        for r in std::iter::once(r).chain(chunks.iter().flat_map(Manifest::chunks)) {
-                            if r.is_none() || c.blobs.contains_key(&r.hash) {
-                                continue;
-                            }
-                            match world.blobs().get(&r) {
-                                Some(bytes) => drop(c.blobs.insert(r.hash, bytes.to_vec())),
-                                None if sim => return Err(ContentError::MissingBlob(r)),
-                                None => c.missing += 1,
-                            }
+                        match world.blobs().get(&r) {
+                            Some(bytes) => drop(c.blobs.insert(r.hash, bytes.to_vec())),
+                            None if sim => return Err(ContentError::MissingBlob(r)),
+                            None => c.missing += 1,
                         }
                     }
-                    rows.push((id, row));
                 }
-                rows.sort_by_key(|r| r.0);
                 index.insert(x, c.items.len() as u32);
                 c.items.push(Item { parent, rows });
             }
@@ -661,7 +638,7 @@ impl Content {
 }
 
 /// Whether this build reads rows of component `c` that were written in the layout `hash` names.
-fn readable(c: ComponentId, hash: u64) -> Result<(), ContentError> {
+pub(crate) fn readable(c: ComponentId, hash: u64) -> Result<(), ContentError> {
     let d = saved_desc(c).ok_or(ContentError::Component(c))?;
     if d.schema_hash() == hash { Ok(()) } else { Err(ContentError::Layout(d.name())) }
 }
@@ -825,6 +802,26 @@ impl crate::WorldSnapshot {
         Content::shape_in_world(&self.world, root)
     }
 
+    /// The objects whose content rows, or whose place in the tree, differ between `then` and now, two states of one
+    /// world: made, changed or gone. Players' bodies and hands aren't content, nor what is under them, so a player who
+    /// only moves changes nothing here. It costs what was written between the two, not the home's size. An object is
+    /// listed too often rather than too seldom: a neighbour in the list of roots is in its `Node`.
+    pub fn content_changes(&self, then: &Self) -> BTreeSet<ObjectId> {
+        let (new, old) = (self.world.store(), then.world.store());
+        let skip = [ids::BODY_STATE];
+        let mut out: BTreeSet<ObjectId> = new.changed_since(&old.keep_rows(&skip), &skip).into_iter().collect();
+        // Content now or then: not in the tree of a player's body or hand, as `World::content_roots` has it.
+        let members = |s: &SimStore| -> BTreeSet<ObjectId> {
+            s.rows(ids::HAND).chain(s.rows(ids::PLAYER)).map(|(x, _)| root_of(s, x)).collect()
+        };
+        let (new_members, old_members) = (members(new), members(old));
+        out.retain(|&x| {
+            (new.exists(x) && !new_members.contains(&root_of(new, x)))
+                || (old.exists(x) && !old_members.contains(&root_of(old, x)))
+        });
+        out
+    }
+
     /// [`World::content_roots`] of the world this snapshot shows.
     pub fn content_roots(&self, exclude: &[ObjectId]) -> Vec<ObjectId> {
         self.world.content_roots(exclude)
@@ -846,6 +843,78 @@ impl World {
             })
             .collect()
     }
+}
+
+/// One object's rows ([`Item::rows`]).
+pub(crate) type Rows = Vec<(ComponentId, Vec<u8>)>;
+
+/// The rows of one object as content has them, in ascending component order, and how many a script's component has, which
+/// content doesn't keep yet. `top`: it stands at the top, its place relative to that origin.
+pub(crate) fn object_rows(world: &World, x: ObjectId, top: Option<Pos>) -> Result<(Rows, usize), ContentError> {
+    let store = world.store();
+    let (mut rows, mut skipped) = (Vec::new(), 0);
+    for desc in store.registry().iter().filter(|d| d.id() != ComponentId::NODE && d.id() != ids::BODY_STATE) {
+        let id = desc.id();
+        let Some(row) = store.get_raw(id, x) else { continue };
+        if id.0 >= ComponentId::FIRST_USER {
+            skipped += 1;
+            continue;
+        }
+        let row = match top {
+            Some(origin) if id == ComponentId::TRANSFORM && store.parent(x).is_some() => {
+                let wt = store.world_transform(x).ok_or(ContentError::OutOfRange)?;
+                relative(bytemuck::bytes_of(&wt.local_in(None)), origin)?
+            }
+            Some(origin) if id == ComponentId::TRANSFORM => relative(row, origin)?,
+            // A frame of this world means nothing in another: where it has got to, from frame 0 (3.2).
+            _ if id == ids::PLAYBACK => {
+                let now = playback_at(store, x, world.frame().0, world.rate().hz()).expect("it has the row");
+                bytemuck::bytes_of(&Playback { anchor: 0, ..now }).to_vec()
+            }
+            _ => row.to_vec(),
+        };
+        rows.push((id, row));
+    }
+    rows.sort_by_key(|r| r.0);
+    Ok((rows, skipped))
+}
+
+/// The blobs that a row of `desc`'s component names, a file's chunks behind its manifest, and whether the simulation reads
+/// each. `get` gives a blob's bytes, if they are here: a file whose manifest isn't names no chunks yet.
+pub(crate) fn blobs_of<B: AsRef<[u8]>>(
+    desc: &ComponentDesc,
+    row: &[u8],
+    get: impl Fn(&BlobRef) -> Option<B>,
+) -> Vec<(BlobRef, bool)> {
+    let mut out = Vec::new();
+    for (r, sim) in inline::row_blobs(desc, row).unwrap_or_default().into_iter().filter(|(r, _)| !r.is_none()) {
+        out.push((r, sim));
+        if holds_file(desc.id())
+            && let Some(m) = get(&r).and_then(|b| Manifest::decode(b.as_ref(), crate::file::MAX_FILE))
+        {
+            out.extend(m.chunks().map(|c| (c, sim)));
+        }
+    }
+    out
+}
+
+/// A row as it is compared with a saved one: a playing `Playback` at 0, since a song that only played on is no change.
+/// Nor is a skip while it plays: its place is saved with the next real change (3.2).
+pub(crate) fn row_at_rest(id: ComponentId, row: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    match bytemuck::try_pod_read_unaligned::<Playback>(row) {
+        Ok(p) if id == ids::PLAYBACK && p.playing != 0 => {
+            bytemuck::bytes_of(&Playback { position: 0, ..p }).to_vec().into()
+        }
+        _ => row.into(),
+    }
+}
+
+/// The root of the tree `x` is in.
+pub(crate) fn root_of(s: &SimStore, mut x: ObjectId) -> ObjectId {
+    while let Some(p) = s.parent(x) {
+        x = p;
+    }
+    x
 }
 
 /// A root transform's row made relative to `origin`.
@@ -898,10 +967,11 @@ fn shift(mut t: Transaction, by: u32) -> Transaction {
     t
 }
 
-struct Rd<'a>(&'a [u8]);
+/// Checked reading of saved bytes ([`crate::savelog`] reads with it too).
+pub(crate) struct Rd<'a>(pub(crate) &'a [u8]);
 
 impl<'a> Rd<'a> {
-    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+    pub(crate) fn take(&mut self, n: usize) -> Option<&'a [u8]> {
         if self.0.len() < n {
             return None;
         }
@@ -909,13 +979,13 @@ impl<'a> Rd<'a> {
         self.0 = b;
         Some(a)
     }
-    fn u16(&mut self) -> Option<u16> {
+    pub(crate) fn u16(&mut self) -> Option<u16> {
         Some(u16::from_le_bytes(self.take(2)?.try_into().ok()?))
     }
-    fn u32(&mut self) -> Option<u32> {
+    pub(crate) fn u32(&mut self) -> Option<u32> {
         Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
     }
-    fn u128(&mut self) -> Option<u128> {
+    pub(crate) fn u128(&mut self) -> Option<u128> {
         Some(u128::from_le_bytes(self.take(16)?.try_into().ok()?))
     }
     /// Format 2's component table: the components it names, each one this build reads as written.
@@ -939,8 +1009,69 @@ impl<'a> Rd<'a> {
         Ok(t)
     }
     /// A u64 count, at most `max`.
-    fn count(&mut self, max: usize) -> Option<usize> {
+    pub(crate) fn count(&mut self, max: usize) -> Option<usize> {
         let n = u64::from_le_bytes(self.take(8)?.try_into().ok()?);
         usize::try_from(n).ok().filter(|&n| n <= max)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::BlobStore;
+    use crate::preset::home::starter;
+    use crate::preset::{Preset, Session, m1_session_with};
+    use pe_core::{Frame, LineId, MemberKey};
+
+    /// What a home's saver asks before it collects anything: a player who moves changes no content, a moved, deleted or
+    /// taken object does, and only that one is named. Red with the filter for players' trees off, and with any one table
+    /// left out of the comparison.
+    #[test]
+    fn content_changes_names_what_changed_and_no_player() {
+        let session = Session {
+            seed: 5,
+            origin: Pos::ORIGIN,
+            preset: Preset::Home,
+            line: LineId(pe_core::Hash([4; 32])),
+            rate: pe_seams::SimRate::DEFAULT,
+            gravity: [0.0, -9.81, 0.0],
+            agree: vec![],
+            members: vec![(MemberKey([7; 32]), crate::perm::ADMIN | crate::perm::EDIT)],
+        };
+        let start = m1_session_with(&session, BlobStore::default(), Some(&starter())).unwrap();
+        let then = start.snapshot(Frame(0));
+        let changes = |w: &World| w.snapshot(Frame(1)).content_changes(&then).into_iter().collect::<Vec<_>>();
+        let nudge = |w: &mut World, x: ObjectId| w.store.get_mut::<Transform>(x).unwrap().scale[0] += 0.5;
+        assert_eq!(changes(&start), [], "the same state");
+
+        let hand = start.store.rows(ids::HAND).next().unwrap().0;
+        let mut w = start.clone();
+        for x in w.store.subtree(root_of(&start.store, hand)) {
+            if w.store.has::<Transform>(x) {
+                nudge(&mut w, x);
+            }
+        }
+        assert_eq!(changes(&w), [], "a player moved");
+
+        let tops = start.content_roots(&[]);
+        nudge(&mut w, tops[1]);
+        assert_eq!(changes(&w), [tops[1]], "one object moved");
+        nudge(&mut w, tops[1]);
+        w.store.get_mut::<Transform>(tops[1]).unwrap().scale[0] -= 1.0;
+        assert_eq!(changes(&w), [], "and is back");
+
+        w.store.remove::<Name>(tops[2]).unwrap();
+        assert_eq!(changes(&w), [tops[2]], "a row went");
+
+        let mut w = start.clone();
+        w.store.set_parent_keep_world(tops[1], Some(hand), None).unwrap();
+        assert!(changes(&w).contains(&tops[1]), "into a hand: it left the content");
+        let held = w.snapshot(Frame(1));
+        nudge(&mut w, tops[1]);
+        assert!(w.snapshot(Frame(2)).content_changes(&held).is_empty(), "held, it moves with the player");
+
+        let mut w = start.clone();
+        w.store.destroy(tops[1]).unwrap();
+        assert!(changes(&w).contains(&tops[1]), "deleted");
     }
 }

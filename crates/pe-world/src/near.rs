@@ -9,6 +9,10 @@
 //! ([`pe_sim::KeptRows`]). So it needs no notice of a write, and it is right for any copy of the world: a rollback, a
 //! swap, an older snapshot. Only the bodies that a changed row can have moved or reshaped are looked at again.
 //!
+//! **How it comes to be:** a running game makes it a few bodies in each frame from the first one on ([`Near::build`]), so
+//! that no grab pays for a whole world at rest. A grab before it is done looks at every body. Once it is done only a search
+//! brings it up to date, so the first grab after a while pays for the bodies that moved meanwhile, each once.
+//!
 //! It is no state: never hashed, saved or sent, and it decides nothing. It only leaves out bodies that are too far away
 //! to be picked.
 
@@ -41,6 +45,9 @@ const ROUNDING: (f64, f64) = (1.0e-6, 1.0e-3);
 
 /// How many bodies' spheres each search compares with ones made anew, going round ([`Grid::check`]).
 const CHECKED: usize = 2;
+
+/// How many bodies' spheres [`Near::build`] makes in a frame.
+const BUILT: usize = 32;
 
 /// The grid, shared by every copy of a world.
 #[derive(Clone, Default)]
@@ -82,12 +89,14 @@ struct Grid {
     at: BTreeMap<ObjectId, Option<CellKey>>,
     /// Where [`Grid::check`] stopped.
     checked: ObjectId,
+    /// The bodies whose spheres are still to be made ([`Near::build`]): no search can use the grid before that.
+    pending: Vec<ObjectId>,
 }
 
 impl Near {
     /// The bodies whose shapes can be within `reach` of `target` in `w`, and maybe others. `None` where that can't be
-    /// told: next to the end of the space, while `w` notes what is read, since this would read other rows, or while
-    /// another thread's search has the grid, which this one doesn't wait for.
+    /// told: next to the end of the space, while `w` notes what is read, since this would read other rows, while the grid
+    /// is still being made ([`Near::build`]), or while another thread has it, which this one doesn't wait for.
     pub fn of(&self, w: &World, target: Pos, reach: f64) -> Option<Vec<ObjectId>> {
         if w.store.recording() {
             return None;
@@ -97,6 +106,9 @@ impl Near {
             Err(TryLockError::Poisoned(e)) => e.into_inner(),
             Err(TryLockError::WouldBlock) => return None,
         };
+        if grid.as_ref().is_some_and(|g| !g.pending.is_empty()) {
+            return None;
+        }
         // Taken out while it changes: a panic halfway leaves none, and the next search makes a new one.
         let mut g = grid.take().unwrap_or_default();
         g.follow(w);
@@ -106,6 +118,38 @@ impl Near {
         let found = g.within(target, reach);
         *grid = Some(g);
         found
+    }
+
+    /// Makes the grid a little more, if it isn't done: called once in each new frame. Whether it is done.
+    pub fn build(&self, w: &World) -> bool {
+        let mut grid = match self.0.grid.try_lock() {
+            Ok(grid) => grid,
+            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(TryLockError::WouldBlock) => return false,
+        };
+        if grid.as_ref().is_some_and(|g| g.pending.is_empty()) {
+            return true;
+        }
+        if w.store.recording() {
+            return false;
+        }
+        let mut g = match grid.take() {
+            Some(mut g) => {
+                g.follow(w);
+                g
+            }
+            None => Grid {
+                kept: Some(w.store.keep_columns(&READ)),
+                pending: w.store.ids_after(Body::ID, ObjectId::NONE).collect(),
+                ..Grid::default()
+            },
+        };
+        for id in g.pending.split_off(g.pending.len().saturating_sub(BUILT)) {
+            g.put(id, sphere(w, id));
+        }
+        let done = g.pending.is_empty();
+        *grid = Some(g);
+        done
     }
 
     /// The spheres compared with ones made anew since this was last asked, and how many of them were wrong.
@@ -425,6 +469,40 @@ mod tests {
         }
     }
 
+    /// Made a few bodies at a time while others move, come and go, the grid is the one made at once. A search meanwhile looks
+    /// at every body, and each step makes no more spheres in a larger world.
+    #[test]
+    fn a_grid_made_bit_by_bit_is_the_one_made_at_once() {
+        for n in [0u128, 1, 32, 33, 300] {
+            let mut w = world();
+            for k in 0..n {
+                body(&mut w, 100 + k, pos(0.2 * (k % 20) as f64, 0.0, 0.2 * (k / 20) as f64), ball(0.05));
+            }
+            let target = pos(0.21, 0.0, 0.0);
+            let mut steps = 1;
+            while !w.near.build(&w) {
+                assert!(w.near.of(&w, target, 0.1).is_none(), "{n} bodies, step {steps}: not done");
+                same(&w, target, "while it's made");
+                // One moves, one goes and one comes, among those made and those still to come.
+                let k = 7 * steps as u128 % n;
+                if w.store.exists(oid(100 + k)) {
+                    w.insert(oid(100 + k), Transform::at(pos(0.25, 0.0, 0.1 * steps as f64))).expect("moved");
+                }
+                let _ = w.store.destroy(oid(100 + (k + n / 2) % n));
+                body(&mut w, 1000 + steps as u128, pos(0.3, 0.0, 0.05 * steps as f64), ball(0.03));
+                steps += 1;
+            }
+            assert_eq!(steps, (n as usize).div_ceil(BUILT).max(1), "{n} bodies");
+            assert!(w.near.build(&w), "it stays done");
+            w.near.of(&w, target, 0.1).expect("done");
+            let bit_by_bit = std::mem::take(&mut w.near);
+            w.near.of(&w, target, 0.1).expect("made at once");
+            let (a, b) = (bit_by_bit.0.grid.lock().expect("no panic"), w.near.0.grid.lock().expect("no panic"));
+            let (a, b) = (a.as_ref().expect("a grid"), b.as_ref().expect("a grid"));
+            assert_eq!((&a.cells, &a.levels, &a.any, &a.at), (&b.cells, &b.levels, &b.any, &b.at), "{n} bodies");
+        }
+    }
+
     /// A search that finds the grid taken by another thread doesn't wait: every body is looked at then, with the same pick.
     #[test]
     fn a_search_waits_for_no_other() {
@@ -496,6 +574,19 @@ mod tests {
                 t.elapsed().as_nanos()
             };
             let first = took(&|| w.pick_grab(Frame(1), ME, oid(HAND), target)) as f64 / 1e3;
+            // The same after a start whose frames made the grid, and the longest of those frames' parts.
+            w.near = Near::default();
+            let mut part = 0;
+            loop {
+                let t = std::time::Instant::now();
+                let done = w.near.build(&w);
+                part = part.max(t.elapsed().as_nanos());
+                if done {
+                    break;
+                }
+            }
+            let built = took(&|| w.pick_grab(Frame(1), ME, oid(HAND), target)) as f64 / 1e3;
+            let part = part as f64 / 1e3;
             let all = median(Box::new(|_| took(&|| w.pick_grab_among_all(Frame(1), ME, oid(HAND), target))));
             let rest = median(Box::new(|_| took(&|| w.pick_grab(Frame(1), ME, oid(HAND), target))));
             let mut moved = |count: u128| {
@@ -510,7 +601,7 @@ mod tests {
             };
             let (five, half) = (moved(5), moved(n / 2));
             println!(
-                "{n} bodies: among all {all:.1} us; near {rest:.1}, with 5 moved {five:.1}, half {half:.1}; first {first:.1}"
+                "{n} bodies: among all {all:.1} us; near {rest:.1}, with 5 moved {five:.1}, half {half:.1}; first {first:.1}, once made in frames {built:.1}, a frame's part at most {part:.1}"
             );
         }
     }

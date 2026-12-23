@@ -22,6 +22,7 @@
 
 pub mod avatar;
 pub mod avatars;
+mod backdrop;
 pub mod camera;
 pub mod capture;
 pub mod capture_service;

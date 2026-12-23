@@ -52,7 +52,7 @@ impl PhysicsWorld {
             ));
             parts.extend(g.records.iter().map(|r| part(Some(key), r)));
         }
-        parts.extend(e.shared.iter().map(|r| part(None, r)));
+        parts.extend(e.statics.iter().flat_map(|s| &s.records).chain(&e.shared).map(|r| part(None, r)));
         parts.sort();
         parts
     }

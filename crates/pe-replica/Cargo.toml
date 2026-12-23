@@ -31,4 +31,5 @@ wasmtime = { workspace = true, optional = true }
 
 [dev-dependencies]
 bytemuck = "1.25"
+pe-physics = { path = "../pe-physics", features = ["raw"] }
 pe-seams = { path = "../pe-seams", features = ["test-util"] }

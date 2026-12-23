@@ -2908,6 +2908,7 @@ dependencies = [
  "box3d-rust",
  "pe-core",
  "pe-physics",
+ "pe-seams",
  "pe-sim",
 ]
 
