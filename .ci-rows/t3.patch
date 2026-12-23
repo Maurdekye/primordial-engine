@@ -1,0 +1,24 @@
+diff --git a/crates/pe-app/src/image.rs b/crates/pe-app/src/image.rs
+index 66db742cb64b63d1469ca7a3b05d9973e426960e..380222afe3a38fb44c80d39cf40e1f6b34971a45 100644
+--- a/crates/pe-app/src/image.rs
++++ b/crates/pe-app/src/image.rs
+@@ -50,7 +50,7 @@ pub const BASE_BACK: Duration = Duration::from_secs(10);
+ 
+ /// How far back of its present a joiner asks a donor that has been saying "not yet" for [`ASKED_FOR`]
+ /// ([`Joiner::at_or_below`]).
+-pub const NEWEST_BACK: Duration = Duration::from_secs(1);
++pub const NEWEST_BACK: Duration = Duration::from_secs(10);
+ 
+ /// How long an ask may go unanswered before the next donor is asked [I]: pe-diverge puts no limit on an ask, and a
+ /// donor that went silent or offered above the frame asked sends nothing more (@fable-reviewer).
+@@ -1369,8 +1369,8 @@ mod tests {
+         // Alone, still far behind, inside T_join (1_800 frames) from its first NotYet at 2_500: waited on (2 s).
+         assert_eq!(j.on_event(&not_yet(a.key(), 30_000_000), &v, Frame(4_299)), vec![]);
+         assert_eq!(j.state(), JoinerState::Waiting { until: Frame(4_419) });
+-        // A announced no next stamp, and has said "not yet" for more than 10 s: asked at this machine's present less a second.
+-        let at = vec![JoinerAct::Ask { from: a.key(), at_or_below: Frame(4_419 - 60), at_least: Some(admit) }];
++        // A announced no next stamp: asked at this machine's present less 10 s now, above the Admit's grid frame.
++        let at = vec![JoinerAct::Ask { from: a.key(), at_or_below: Frame(4_419 - 600), at_least: Some(admit) }];
+         assert_eq!(j.tick(Frame(4_419)), at);
+         // Past T_join from that first NotYet, not from its revisit: the join fails, with no donor left.
+         assert!(matches!(&j.on_event(&not_yet(a.key(), 1), &v, Frame(4_419))[..], [JoinerAct::Failed(_)]));

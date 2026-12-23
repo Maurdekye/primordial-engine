@@ -1,0 +1,180 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "782e402f6ac9c43bbf7cb2399c7acc62904ef525",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::whoever_is_left_with_a_hole_lets_somebody_new_in",
+    "sim::tests::whoever_is_left_with_a_hole_lets_somebody_new_in_while_the_other_plays_on",
+    "--exact",
+    "--include-ignored",
+    "--nocapture",
+    "--test-threads=1"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "782e402f6ac9c43bbf7cb2399c7acc62904ef525",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::whoever_is_left_with_a_hole_lets_the_returned_player_in",
+    "sim::tests::whoever_is_left_with_a_hole_lets_a_player_who_left_in_again",
+    "--exact",
+    "--include-ignored",
+    "--nocapture",
+    "--test-threads=1"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "782e402f6ac9c43bbf7cb2399c7acc62904ef525",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::a_player_cut_off_for_a_moment_lets_go_of_nothing",
+    "sim::tests::whoever_let_go_and_somebody_who_has_it_after_all_end_up_in_one_world",
+    "--exact",
+    "--include-ignored",
+    "--nocapture",
+    "--test-threads=1"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "782e402f6ac9c43bbf7cb2399c7acc62904ef525",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::a_hole_somebody_here_can_fill_is_not_let_go_of",
+    "sim::tests::whoever_still_plays_and_asks_for_a_world_with_a_hole_keeps_it_from_letting_go",
+    "--exact",
+    "--include-ignored",
+    "--nocapture",
+    "--test-threads=1"
+   ],
+   "patch": null
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "504f91445fa18ab01426b735ae438793b0955769",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::whoever_is_left_with_a_hole_lets_somebody_new_in",
+    "--exact",
+    "--include-ignored",
+    "--test-threads=1"
+   ],
+   "fails": [
+    "sim::tests::whoever_is_left_with_a_hole_lets_somebody_new_in"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "d0c31a417e48984e4eaaf6272f92d3c18b3f25c1",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::a_player_cut_off_for_a_moment_lets_go_of_nothing",
+    "--exact",
+    "--include-ignored",
+    "--test-threads=1"
+   ],
+   "fails": [
+    "sim::tests::a_player_cut_off_for_a_moment_lets_go_of_nothing"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "b2df4aae5af18ee7fa6741d7e21acb32504b3cca",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "image::tests::repeated_swap_waits_reach_the_backup_at_the_join_budget",
+    "--exact"
+   ],
+   "fails": [
+    "image::tests::repeated_swap_waits_reach_the_backup_at_the_join_budget"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "788d9596c18afa386a46b08b7acb650eea889930",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "image::tests::repeated_swap_waits_reach_the_backup_at_the_join_budget",
+    "--exact"
+   ],
+   "fails": [
+    "image::tests::repeated_swap_waits_reach_the_backup_at_the_join_budget"
+   ],
+   "patch": "t4.patch"
+  }
+ ]
+}
