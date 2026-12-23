@@ -27,7 +27,7 @@ const K: u64 = 8;
 const CLOCK: MockClock = MockClock { rate: pe_seams::SimRate::DEFAULT, start: HostTime(1_000_000_000) };
 
 /// Every `WorldModel` method, as pe-replica's `world.rs` declares them.
-const METHODS: [&str; 66] = [
+const METHODS: [&str; 67] = [
     "ancestry",
     "ancestry_in",
     "apply",
@@ -88,6 +88,7 @@ const METHODS: [&str; 66] = [
     "view_changed",
     "view_mark",
     "view_objects",
+    "view_placed",
     "view_some",
     "write_grounds",
     "write_motion",
