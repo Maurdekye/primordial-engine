@@ -2752,6 +2752,29 @@ cooldown expiry, so at the start of frame `f + 1` the `Transform` holds that fra
 pack is dropped and the hand keeps its last pose, with `engaged` as last sent: releasing a grip is the input's to
 say, never a timeout's.
 
+**A late pose or move, previewed** (`World::preview_pose`, `World::preview_move`; pe-app's coalescer, app.md 3). An
+input that arrives after its stamp needn't cost a rollback at once: the replica can first write on its live state what
+the input would have left there. Both take the entry, its stamp and the next frame to step, `next`, and both write only
+what a step of the entry at its stamp would have left at the start of `next`.
+- **A `Hand` or `BodyHand` pose** writes the hand's row with the input's stamp and span, the transform its pack would
+  have placed for `next`, the fingers up to there, and the pack as `end_frame` would have left it. An engaged one renews
+  the hand's claims to at least `stamp + claim frames`.
+- **A `Move`** writes the body's row, not its place: the mover carries the body on from where it stands. The head and
+  heading of the frame before stay the live line's, so that the next frame's room-scale step and turn are taken once. A
+  body's first `Move` takes them from its first sample, as its step does.
+- **Neither writes anything** for another kind of input, for a stamp at or past `next`, for a row that already has this
+  stamp or a newer one (a body's `Away` counts too, so a `Move` from before the player went away never shows), or for an
+  input the step would refuse. The frame's input order (`publish`) is untouched.
+- **It is a prediction, no step's result.** From there on the replica counts its live history as no cut's (replica.md). A
+  rollback, a swap or an import then replaces what was written, from a state that never had it: at most 100 ms after the
+  first held input, by pe-app's coalescer. Where the entry still counts, it is stepped at its stamp then. Until that,
+  three things can differ from a step:
+  - a claim that `end_frame` ended between the stamp and `next` doesn't come back (possible only with a `claim_ms` near
+    its lower bound);
+  - of a pack only the pose for `next` is tried, placed in the hand's frame as it is now. If it can't be placed, the hand
+    stays at the pack's first pose, where a step would have gone through those between;
+  - the frames a body walked meanwhile on the older input stay walked.
+
 **Order within a frame** (M2.3, M2.4). At frame `f`, all hand inputs stamped `f` apply first, in agreed order;
 then grabs, releases, pushes and every other entry, in agreed order (the full rule is under "As built" below). So a `Grab`'s reach is measured from the hand's target after
 `f`'s hand inputs, and a `Release` and a `Grab` by different members in one frame resolve in agreed order. The
