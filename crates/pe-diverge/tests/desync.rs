@@ -584,6 +584,55 @@ fn an_unapplied_action_found_while_standing_takes_a_world() {
     assert_eq!(Me::takes(&acts), vec![(vec![b], Some(Frame(240)))], "{acts:?}");
 }
 
+/// A machine that gave up its history (no member had it to give) knows that its world lacks actions. With one other player
+/// there is no group to be the odd one out against, and its self-check would pass: it takes the other's world all the
+/// same, with no prompt, tries again if that fails, and stops once it's in step.
+#[test]
+fn a_history_given_up_takes_the_other_s_world_with_two_players() {
+    let (a, b) = (key(0), key(1));
+    let mut m = Me::new(a, &[a, b], Rep::keeping());
+    let pairs = [desynced(a, b)];
+    m.d.history_given_up(Frame(240));
+    let mut acts = m.tick(&pairs);
+    acts.extend(m.tick(&pairs));
+    m.rep.recheck_ends(false);
+    acts.extend(m.tick(&pairs));
+    assert_eq!(Me::takes(&acts), vec![(vec![b], Some(Frame(240)))], "{acts:?}");
+    assert_eq!((Me::self_tests(&acts), m.d.counters().self_checks_failed), (0, 1), "{acts:?}");
+    // The take fails: it is tried again by itself, for the same reason.
+    m.d.world_taken(false, m.now());
+    assert_eq!(m.d.standing(), Some(&Standing::TakeFailed));
+    let again = (0..40 * 60).any(|_| !Me::takes(&m.tick(&pairs)).is_empty());
+    assert!(again, "the failed take wasn't tried again");
+    // The world goes in and the pair compares: a later desync is judged anew, by its own self-check.
+    m.d.world_taken(true, m.now());
+    m.tick(&[in_step(a, b, 900)]);
+    assert!(m.d.standing().is_none() && !m.d.taking(), "the episode ended");
+    m.tick(&pairs);
+    m.tick(&pairs);
+    m.rep.recheck_ends(false);
+    let acts = m.tick(&pairs);
+    assert!(Me::takes(&acts).is_empty(), "the old hole counts no more: {acts:?}");
+    assert_eq!(Me::self_tests(&acts), 1, "{acts:?}");
+}
+
+/// Given up while the episode already stands for a player's choice: it decides again and takes the other's world.
+#[test]
+fn a_history_given_up_while_standing_takes_a_world() {
+    let (a, b) = (key(0), key(1));
+    let mut m = Me::new(a, &[a, b], Rep::keeping());
+    let pairs = [desynced(a, b)];
+    m.tick(&pairs);
+    m.tick(&pairs);
+    m.rep.recheck_ends(false);
+    m.tick(&pairs);
+    m.d.self_test_done(false, m.now());
+    assert_eq!(m.d.standing(), Some(&Standing::Choice));
+    m.d.history_given_up(Frame(240));
+    let acts = m.tick(&pairs);
+    assert_eq!(Me::takes(&acts), vec![(vec![b], Some(Frame(240)))], "{acts:?}");
+}
+
 /// An automatic take that failed (the donor busy, the link down) is retried after `t_settle`, doubling, and cures
 /// (@fable-reviewer's item 1): no player needs to act.
 #[test]

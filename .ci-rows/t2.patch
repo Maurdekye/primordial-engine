@@ -1,0 +1,665 @@
+diff --git a/crates/pe-app/src/phases.rs b/crates/pe-app/src/phases.rs
+index 6ffc6ca9f1e4c105a97c4be6f7bcd59c26b5dc64..1209cacbe0e6bc95d234c757ae21c1a384b9dbfd 100644
+--- a/crates/pe-app/src/phases.rs
++++ b/crates/pe-app/src/phases.rs
+@@ -247,10 +247,6 @@ impl Replica for Timed<'_> {
+         self.inner.recheck(from, source)
+     }
+ 
+-    fn history_is_taken(&mut self) {
+-        self.inner.history_is_taken()
+-    }
+-
+     fn cancel_history(&mut self) {
+         self.inner.cancel_history()
+     }
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index bfefa3a67866b10fddf08fe50c39a854f4b2d28e..7ad38ebf81584f3863f0b8c81b2da3ee40d3b713 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -3164,10 +3164,6 @@ impl Sim {
+             };
+             c.base = Some(frame);
+             c.taken = Some(TakenBase { frame, table, heads, nonces });
+-            // DIAGNOSTIC, never lands: PE_NOT_TAKEN, the version whose re-run waits, in one build.
+-            if std::env::var_os("PE_NOT_TAKEN").is_none() {
+-                self.replica.history_is_taken();
+-            }
+             return;
+         }
+         let rebased = table.map(|t| self.agree.rebase(frame, &t, &heads));
+@@ -3237,10 +3233,6 @@ impl Sim {
+     /// ([`crate::image::lacks_held`]). The fold takes in nothing below a base, so agreement would forget it there. The job
+     /// is dropped and a world asked for again, one that has it. Any other late entry is told of by the re-base itself.
+     fn check_taken_members(&mut self, p: Frame, now: HostTime) {
+-        // DIAGNOSTIC, never lands: without this guard and lacks_held's, in one build.
+-        if std::env::var_os("PE_NO_GUARD").is_some() {
+-            return;
+-        }
+         let Some(c) = self.history_check.as_ref().filter(|c| c.take.is_some() && c.swaps.is_some()) else { return };
+         let taken = c.taken.as_ref().map(|t| (t.frame, &t.heads));
+         let Some((frame, heads)) = taken.or(c.pending.as_ref().map(|(f, heads, _)| (*f, heads))) else { return };
+@@ -8381,8 +8373,6 @@ pub(crate) mod tests {
+                 history_cancels: Arc::default(),
+                 hold_script: None,
+                 hold_scripted: None,
+-                hold_late: Arc::default(),
+-                hold_ready: None,
+                 refuse_history: None,
+                 silent: false,
+                 bad_history_roots: 0,
+@@ -8441,8 +8431,6 @@ pub(crate) mod tests {
+             history_cancels: Arc::default(),
+             hold_script: None,
+             hold_scripted: None,
+-            hold_late: Arc::default(),
+-            hold_ready: None,
+             refuse_history: None,
+             silent: false,
+             bad_history_roots: 0,
+@@ -8528,8 +8516,6 @@ pub(crate) mod tests {
+             history_cancels: Arc::default(),
+             hold_script: None,
+             hold_scripted: None,
+-            hold_late: Arc::default(),
+-            hold_ready: None,
+             refuse_history: None,
+             silent: false,
+             bad_history_roots: 0,
+@@ -11143,10 +11129,6 @@ pub(crate) mod tests {
+         /// this answer (`hold_scripted` while it runs): a donor whose ask first waited and then came back not yet.
+         hold_script: Option<pe_seams::HoldAt>,
+         hold_scripted: Option<pe_seams::HoldAt>,
+-        /// How many frames late this member has a world ready that it was asked for, as on an overloaded machine (0: on
+-        /// time); and the one it holds back, with the frame it is given at.
+-        hold_late: Arc<std::sync::atomic::AtomicU64>,
+-        hold_ready: Option<(Frame, pe_seams::HoldAt)>,
+         /// (F5 owed row 3) If set, a history ask (no `at_least`) finds nothing held here: a member that keeps no history.
+         /// And from when it is true, no ask does. A world taken to repair a desync would bring in what the history lacks.
+         refuse_history: Option<Arc<std::sync::atomic::AtomicBool>>,
+@@ -11180,7 +11162,6 @@ pub(crate) mod tests {
+             if let Some(seen) = &self.seen {
+                 let mut c = seen.lock().expect("the counts");
+                 (c.faults, c.reruns) = (self.inner.faults(), self.inner.reruns());
+-                c.stale_holes = self.inner.sig_counts().stale_holes;
+                 c.rollbacks_above_reached = self.inner.rollbacks_above_reached();
+                 c.swap_window = (self.inner.t_line_from(), self.inner.rerun_floor());
+             }
+@@ -11371,14 +11352,7 @@ pub(crate) mod tests {
+             if self.refuse_history.as_ref().is_some_and(|all| at_least.is_none() || all.load(Ordering::SeqCst)) {
+                 return pe_seams::HoldAt::Nothing;
+             }
+-            self.hold_ready = None;
+-            let now = Replica::hold_at(&mut self.inner, at_or_below, at_least, source);
+-            let late = self.hold_late.load(Ordering::SeqCst);
+-            if late > 0 && matches!(now, pe_seams::HoldAt::Held(..)) {
+-                self.hold_ready = Some((Frame(self.inner.frame().0 + late), now));
+-                return pe_seams::HoldAt::Pending;
+-            }
+-            now
++            Replica::hold_at(&mut self.inner, at_or_below, at_least, source)
+         }
+         fn state_makings(
+             &mut self,
+@@ -11391,15 +11365,10 @@ pub(crate) mod tests {
+             if let Some(answer) = self.hold_scripted.take() {
+                 return Some(answer);
+             }
+-            if self.hold_ready.is_none() {
+-                let done = self.inner.hold_done()?;
+-                self.hold_ready = Some((Frame(self.inner.frame().0 + self.hold_late.load(Ordering::SeqCst)), done));
+-            }
+-            self.hold_ready.take_if(|(at, _)| *at <= self.inner.frame()).map(|(_, done)| done)
++            self.inner.hold_done()
+         }
+         fn cancel_hold(&mut self) {
+             self.hold_scripted = None;
+-            self.hold_ready = None;
+             self.inner.cancel_hold()
+         }
+         fn first_unvouched(&self) -> Option<Frame> {
+@@ -11468,9 +11437,6 @@ pub(crate) mod tests {
+             }
+             self.inner.history_base_snapshot()
+         }
+-        fn history_is_taken(&mut self) {
+-            self.inner.history_is_taken()
+-        }
+         fn cancel_history(&mut self) {
+             if self.checked_history.take().is_some() {
+                 self.history_cancels.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+@@ -11651,8 +11617,6 @@ pub(crate) mod tests {
+                 history_cancels: Arc::default(),
+                 hold_script: None,
+                 hold_scripted: None,
+-                hold_late: Arc::default(),
+-                hold_ready: None,
+                 refuse_history: None,
+                 silent: false,
+                 bad_history_roots: 0,
+@@ -11806,9 +11770,6 @@ pub(crate) mod tests {
+     #[derive(Clone, Copy, Debug, Default)]
+     struct SeenCounts {
+         faults: u64,
+-        /// Those of them that count a gap in someone's actions that kept signatures waiting for 30 s
+-        /// ([`pe_seams::SigCounts::stale_holes`]).
+-        stale_holes: u64,
+         reruns: pe_replica::rerun::RerunCounts,
+         import_cancelled: u64,
+         /// pe-replica's roll-backs to a key above `reached` (`rollbacks_above_reached`): nonzero means the live frame
+@@ -11843,8 +11804,6 @@ pub(crate) mod tests {
+             history_cancels: Arc::default(),
+             hold_script: None,
+             hold_scripted: None,
+-            hold_late: Arc::default(),
+-            hold_ready: None,
+             refuse_history: None,
+             silent: false,
+             bad_history_roots: 0,
+@@ -11872,7 +11831,6 @@ pub(crate) mod tests {
+         diverge: pe_diverge::Counters,
+         /// pe-replica's protocol faults and re-run counts ([`Damaged::seen`]).
+         replica_faults: u64,
+-        stale_holes: u64,
+         reruns: pe_replica::rerun::RerunCounts,
+         /// Agreement's faults, as it reported them.
+         agree_faults: Vec<String>,
+@@ -11978,7 +11936,7 @@ pub(crate) mod tests {
+         /// (The same) B's last action before it was in step again; and up to which of B's actions each founder has them at the
+         /// end, without a hole.
+         b_own_till_cured: Option<u64>,
+-        /// (The same) Whether another history waited to be asked for, or was, after B had given the first one up.
++        /// (The same) Whether another history waited to be asked for while B asked for the one it gave up.
+         b_next_waits: bool,
+         /// (The same) When the re-run of the first world B took started, and then: its base, B's settled frame and the first
+         /// in B's memory; and when that re-run was over.
+@@ -12066,7 +12024,7 @@ pub(crate) mod tests {
+                     f,
+                     "{who}: final {:?}; desyncs {} (episodes {}), rechecks {} (changed {}), takes {} (failed {}), rung \
+                      failures {}, images imported {} (failed {}); \
+-                     replica faults {} (stale holes {}), roll-backs above reached {}, refresh misses {}, lacked re-reads {} ({} during a \
++                     replica faults {}, roll-backs above reached {}, refresh misses {}, lacked re-reads {} ({} during a \
+                      history fetch), entries noted lacked {} ({} during a history fetch); re-runs started {}, done {}, \
+                      missed {}, failed {}, no base {}, feed gone {}, covered by the live line {}, \
+                      history jobs cancelled {}, lowered {} (longest {:.1} ms, {} frames), cancelled by an import {}, \
+@@ -12082,7 +12040,6 @@ pub(crate) mod tests {
+                     d.images_imported,
+                     d.image_failures,
+                     m.replica_faults,
+-                    m.stale_holes,
+                     m.rollbacks_above_reached,
+                     r.refresh_misses,
+                     r.lacked_rereads,
+@@ -12285,10 +12242,8 @@ pub(crate) mod tests {
+         NewerUnseen,
+         /// As `NewerUnseen`, and from B's giving up on nobody hears its asks for 32 s: its first take fails.
+         NewerUnheard,
+-        /// As `NewerUnseen`, and from B's giving up on everyone needs 7 s to get a world ready for it, as on an overloaded
+-        /// machine.
+-        NewerSlow,
+-        /// As `NewerUnseen`, and from B's giving up on every answer to its asks takes 7 s on its way.
++        /// As `NewerUnseen`, and from B's giving up on every answer to its asks comes 7 s late, as from a member whose machine
++        /// is overloaded.
+         NewerLate,
+         /// As `NewerUnseen`, but D's actions come late too, 2 s before C's, and every answer to B takes 2 s once it is in: while
+         /// B asks for the history of one chain, the other's waits to be asked for next.
+@@ -12302,12 +12257,7 @@ pub(crate) mod tests {
+         fn unseen(self) -> bool {
+             matches!(
+                 self,
+-                Keep::NewerUnseen
+-                    | Keep::NewerUnheard
+-                    | Keep::NewerSlow
+-                    | Keep::NewerLate
+-                    | Keep::NewerTwice
+-                    | Keep::NewerUnsettled
++                Keep::NewerUnseen | Keep::NewerUnheard | Keep::NewerLate | Keep::NewerTwice | Keep::NewerUnsettled
+             )
+         }
+     }
+@@ -12363,12 +12313,9 @@ pub(crate) mod tests {
+         let no_keeper = !matches!(keep, Keep::All);
+         // With `Keep::Refused`, the founders serve nothing any more once B is in; B itself goes on answering.
+         let no_worlds = Arc::new(std::sync::atomic::AtomicBool::new(false));
+-        // (`Keep::NewerSlow`) How many frames each needs to get a world ready.
+-        let hold_late = Arc::new(std::sync::atomic::AtomicU64::new(0));
+         let damaged =
+             |inner: ReplicaImpl<crate::fault::FaultWorld>, none: Arc<std::sync::atomic::AtomicBool>| Damaged {
+                 refuse_history: no_keeper.then_some(none),
+-                hold_late: hold_late.clone(),
+                 // These rows are of the history fetch.
+                 silent: true,
+                 ..counted(inner)
+@@ -12591,10 +12538,8 @@ pub(crate) mod tests {
+                 let took = timed_tick(&mut sims[nf].0, now);
+                 let bs = &sims[nf].0;
+                 if keep.unseen() {
+-                    // Another history waits to be asked for, or is, once B has given the first up and until it is in step again.
+-                    let fetching = bs.history_check.as_ref().is_some_and(|c| c.take.is_none());
+-                    let apart = seen.b_apart.is_some() && seen.b_own_till_cured.is_none();
+-                    seen.b_next_waits |= apart && (bs.below.is_some() || fetching);
++                    // Another history waits to be asked for while B asks for one.
++                    seen.b_next_waits |= seen.b_apart.is_none() && bs.below.is_some() && bs.image_join.is_some();
+                     let pairs = bs.agree.pair_states();
+                     let state = |v: &pe_seams::PairView| v.state.clone();
+                     let of = |x: MemberKey| pairs.iter().find(|v| (v.a, v.b) == (x.min(b), x.max(b))).map(state);
+@@ -12615,9 +12560,6 @@ pub(crate) mod tests {
+                             hub.hold.lock().expect("the holds").extend([a, b, d].map(|k| ((c, k), silent)));
+                             seen.c_heard_again = Some(f + 140 * hz);
+                         }
+-                        if keep == Keep::NewerSlow {
+-                            hold_late.store(7 * hz, Ordering::SeqCst);
+-                        }
+                         if keep == Keep::NewerLate {
+                             let mut late = hub.repair_late.lock().expect("the repair lanes' delays");
+                             late.extend([a, c, d].map(|k| ((k, b), 7_000_000_000)));
+@@ -12837,7 +12779,6 @@ pub(crate) mod tests {
+             JoinMember {
+                 diverge: sim.diverge_counters().cloned().unwrap_or_default(),
+                 replica_faults: c.faults,
+-                stale_holes: c.stale_holes,
+                 reruns: c.reruns,
+                 agree_faults: log
+                     .lock()
+@@ -13314,13 +13255,11 @@ pub(crate) mod tests {
+         assert!(d.takes_failed >= 1 && d.takes == d.takes_failed + 1, "B's first take didn't fail: {d:?}");
+     }
+ 
+-    /// The same, and every answer to B's asks for a world takes 7 s: longer than an ask is waited for before the next member is
+-    /// asked ([`crate::image::ASK_LIMIT`]). Once as the others' machines are overloaded and take that long to get a world
+-    /// ready, once as the answer is that long on its way.
++    /// The same, and every answer to B's asks for a world takes 7 s, as long as the others' machines are overloaded: longer
++    /// than an ask is waited for before the next member is asked ([`crate::image::ASK_LIMIT`]).
+     #[test]
+     #[cfg_attr(debug_assertions, ignore = "release only: four ball pits on scripted time (run with --release)")]
+     fn a_history_given_up_ends_in_step_though_every_answer_comes_late() {
+-        given_up_unseen(Keep::NewerSlow, 240);
+         given_up_unseen(Keep::NewerLate, 240);
+     }
+ 
+@@ -13374,9 +13313,7 @@ pub(crate) mod tests {
+         assert_eq!(ok, all, "not every pair in step at the end: {:?}; B's: {:?}", seen.out_pairs, seen.b_out_pairs);
+         assert!(seen.b_out_pairs.is_empty(), "B's pairs out at the end: {:?}", seen.b_out_pairs);
+         assert!(!seen.b_catching_up_at_end, "B's status still says it is catching up: {seen}");
+-        // The gaps B knew of until it took a world may count as stale.
+-        let other = seen.b.replica_faults - seen.b.stale_holes;
+-        assert_eq!((seen.b.reruns.no_base, other), (0, 0), "B counted a loss: {seen}");
++        assert_eq!((seen.b.reruns.no_base, seen.b.replica_faults), (0, 0), "B counted a loss: {seen}");
+         let choose = |n: &String| n.contains("which world to keep");
+         assert!(!seen.b_notices.iter().any(choose), "B's player is asked to choose: {:?}", seen.b_notices);
+         // Nothing waits any more, and everybody goes on settling.
+@@ -14272,7 +14209,6 @@ pub(crate) mod tests {
+         assert!(any("X gave its history up"), "it didn't: the row tests nothing: {seen:?}");
+         assert!(any("(C lacks A's actions"), "C's world has them: the row tests nothing: {seen:?}");
+         assert!(!any("X asked for a world 0 times"), "it tried none: the row tests nothing: {seen:?}");
+-        assert!(!any("it turned 0 down itself"), "C gave none: X's own check wasn't needed: {seen:?}");
+     }
+ 
+     /// Both have given their history up: what comes of it. X loses nothing it had, whoever takes whose world.
+@@ -14298,7 +14234,7 @@ pub(crate) mod tests {
+     #[test]
+     #[cfg_attr(debug_assertions, ignore = "release only: ball pits on scripted time (run with --release)")]
+     fn given_up_all() {
+-        let rows: [(&str, fn()); 9] = [
++        let rows: [(&str, fn()); 10] = [
+             ("from the settled frame", a_world_from_the_settled_frame_goes_live_though_memory_has_left_it),
+             ("nobody seen in step", a_history_given_up_ends_in_step_though_nobody_else_is_seen_in_step),
+             ("the leaver's actions", a_history_given_up_takes_no_world_that_lacks_what_a_leaver_did),
+@@ -14308,6 +14244,7 @@ pub(crate) mod tests {
+             ("while nobody settles", a_world_taken_while_nobody_settles_goes_in_without_waiting),
+             ("both gave up", two_who_both_gave_their_history_up_lose_no_leaver_s_actions),
+             ("others in step", a_history_no_log_reaches_ends_in_step_on_a_newer_world),
++            ("by times", alone_by_times),
+         ];
+         let mut failed = Vec::new();
+         for (what, row) in rows {
+@@ -14348,15 +14285,6 @@ pub(crate) mod tests {
+         assert!(green.is_empty(), "green without its part of the fix: {green:?}");
+     }
+ 
+-    /// DIAGNOSTIC, never lands: [`given_up_all`] and [`given_up_reds`] in one run.
+-    #[test]
+-    #[cfg_attr(debug_assertions, ignore = "release only: ball pits on scripted time (run with --release)")]
+-    fn given_up_green_and_red() {
+-        let green = std::panic::catch_unwind(given_up_all).is_ok();
+-        let red = std::panic::catch_unwind(given_up_reds).is_ok();
+-        assert!(green && red, "all cases green: {green}, all failing versions red: {red}");
+-    }
+-
+     /// DIAGNOSTIC, never lands: which of the differences between this row and harness-eng's long session keeps C from settling;
+     /// and first, what happens if A goes soon after C is back, while X may be fetching what A did before X's world.
+     #[test]
+@@ -15929,8 +15857,6 @@ pub(crate) mod tests {
+                 history_cancels: Arc::default(),
+                 hold_script: None,
+                 hold_scripted: None,
+-                hold_late: Arc::default(),
+-                hold_ready: None,
+                 refuse_history: None,
+                 silent: false,
+                 bad_history_roots: 0,
+diff --git a/crates/pe-diverge/src/image.rs b/crates/pe-diverge/src/image.rs
+index 6fe88f8c0e509b8d0c8c2936e9b0db611cc10349..02a426b89d3157cece093d1dac86139a2188ea3f 100644
+--- a/crates/pe-diverge/src/image.rs
++++ b/crates/pe-diverge/src/image.rs
+@@ -334,7 +334,7 @@ impl Diverge {
+ 
+     /// Donor: answer `asker` with my image at `frame` (from `Replica::hold_at`), signed by pe-app, with the heads and
+     /// their chains' nonces; the image's parts are then served from `replica` as the asker pulls them, under the
+-    /// signed key, as an open serve from the offer (4.5a). Only an ask surfaced as [`ImageEvent::Asked`] and not
++    /// signed key, as an open serve from the ask (4.5a). Only an ask surfaced as [`ImageEvent::Asked`] and not
+     /// answered yet is answered. A frame outside the ask's bounds (above `at_or_below`, below `at_least`), a root whose
+     /// state I don't hold, or a signature longer than [`MAX_SIG`] is refused `NotHeld` instead: the asker couldn't use
+     /// it.
+@@ -379,9 +379,6 @@ impl Diverge {
+         }
+         self.open_serve(asker, root, asked);
+         self.name_served(replica, asked);
+-        if let Some(s) = self.serving.get_mut(&(asker, root)) {
+-            s.offered = true;
+-        }
+         self.images.checked_for.remove(&asker);
+         self.counters.images_offered += 1;
+         self.send(asker, Msg::ImageAt { at: key, root, sig, heads });
+diff --git a/crates/pe-diverge/src/ladder.rs b/crates/pe-diverge/src/ladder.rs
+index ff533eab557c212ed341500b6c53fa42b0cd31a1..aeb4a9dcd7bacdc1c736c13e5cf35a12b45c2e76 100644
+--- a/crates/pe-diverge/src/ladder.rs
++++ b/crates/pe-diverge/src/ladder.rs
+@@ -43,10 +43,10 @@ pub struct Config {
+     /// An image pull's wait for its source (divergence.md 4.5) from the last sign of life from it: any message of its
+     /// ([`Diverge::heard`]) or more of a reply on its way ([`Diverge::link_progress`]). A whole-state reply, the
+     /// physics image among them, can be megabytes, and arrives only whole. Also the least time before a donor serves
+-    /// one peer the same image again.
++    /// one peer the same image again, and how long a donor holds a serve its asker went quiet on.
+     pub t_join_peer: Duration,
+     /// The longest a pull waits on a source that is alive with nothing of its reply arriving, and the longest a donor
+-    /// holds a serve open with no request and no reply moving (4.5a): the asker may be at work on what it has.
++    /// holds a serve open while a reply it owes stands still (4.5a).
+     pub t_join: Duration,
+     /// The longest a donor holds a serve open in all, from its first request: what stops a peer that asks for ever. A
+     /// pull leaves a source `t_join` past that, whatever arrives.
+@@ -344,14 +344,18 @@ enum Serve {
+ #[derive(Clone, Copy, Debug)]
+ struct Open {
+     first: HostTime,
+-    /// When the image was offered, the peer last asked, or a reply owed to it last moved ([`Diverge::link_progress`]).
++    /// When the peer last asked, or a reply owed to it last moved ([`Diverge::link_progress`]).
+     moved: HostTime,
+-    /// Offered since the last tick: `moved` is that tick's time, not the ask's, which may be long ago.
+-    pub(crate) offered: bool,
+     /// The link's `repair_out` and `repair_owed` as last seen.
+     link: Option<(u64, u64)>,
+ }
+ 
++impl Open {
++    fn owed(&self) -> bool {
++        self.link.is_some_and(|(_, owed)| owed > 0)
++    }
++}
++
+ /// The open serves one peer may hold (divergence.md 4.2's fetch time): the newest, and the one it may still be finishing.
+ const SERVES_PER_PEER: usize = 2;
+ 
+@@ -540,9 +544,6 @@ impl Diverge {
+         replica: &mut dyn Replica,
+         source: &mut dyn EntrySource,
+     ) -> Vec<Outgoing> {
+-        for s in self.serving.values_mut().filter(|s| std::mem::take(&mut s.offered)) {
+-            s.moved = now;
+-        }
+         self.name_served(replica, now);
+         self.unapplied = crate::desync::unapplied(replica);
+         self.unservable = crate::desync::unservable(replica);
+@@ -648,11 +649,14 @@ impl Diverge {
+     }
+ 
+     /// Names the roots under an open serve to the replica (S2 v1.9 `set_served`, level-triggered), after dropping
+-    /// serves past their bounds: `t_join` since the offer, the peer's last request or the last movement of a reply to it,
+-    /// and `t_serve` in all. Told again only when the list changes.
++    /// serves past their bounds: `t_join_peer` since the peer last asked or a reply to it last moved, `t_join` since
++    /// then while a reply is owed, and `t_serve` in all. Told again only when the list changes.
+     pub(crate) fn name_served(&mut self, replica: &mut dyn Replica, now: HostTime) {
+-        let (still, most) = (self.cfg.t_join, self.cfg.t_serve);
+-        self.serving.retain(|_, s| now <= s.moved.plus(still) && now <= s.first.plus(most));
++        let (idle, stuck, most) = (self.cfg.t_join_peer, self.cfg.t_join, self.cfg.t_serve);
++        self.serving.retain(|_, s| {
++            let still = if s.owed() { stuck } else { idle };
++            now <= s.moved.plus(still) && now <= s.first.plus(most)
++        });
+         let serving = &self.serving;
+         self.exports.retain(|k, e| serving.contains_key(&(k.0, e.root)));
+         // An image served at a signed frame is servable only while a serve names it (@neon-reviewer's 2): nothing else
+@@ -896,7 +900,7 @@ impl Diverge {
+     /// newest (@design-reviewer's L1 on fe61d5f1): a fetch only moves to a newer cut, so an honest peer loses nothing,
+     /// and a flooding one can't pin a snapshot per final cut for `t_serve`.
+     pub(crate) fn open_serve(&mut self, peer: MemberKey, root: Hash, now: HostTime) {
+-        let open = Open { first: now, moved: now, offered: false, link: None };
++        let open = Open { first: now, moved: now, link: None };
+         self.serving.entry((peer, root)).and_modify(|s| s.moved = now).or_insert(open);
+         loop {
+             let mine: Vec<Hash> = self.serving.keys().filter(|k| k.0 == peer).map(|k| k.1).collect();
+diff --git a/crates/pe-diverge/tests/image.rs b/crates/pe-diverge/tests/image.rs
+index c50ecae29cc661a6373441686746f7f003322cbf..5402acfa098f0859ae149433f28a1ca63c440b60 100644
+--- a/crates/pe-diverge/tests/image.rs
++++ b/crates/pe-diverge/tests/image.rs
+@@ -816,7 +816,7 @@ fn a_pull_ends_at_its_outer_limit_however_many_bytes_arrive() {
+ /// (Point 7, the donor's half; @engine-architect and @diverge-eng) A pull over a slow link, each reply 12 s on its way
+ /// and moving all along, takes over 40 s and completes: the donor keeps the serve open while what it owes moves. Red
+ /// before twice over: `t_join_peer` (5 s) after the joiner's last ask, and `t_join` (25 s) after its first. A donor that
+-/// owes nothing for longer than `t_join` lets the serve go, and the pull ends on its `NotHeld`.
++/// owes nothing for as long lets the serve go, and the pull ends on its `NotHeld`.
+ #[test]
+ fn a_slow_pull_that_keeps_moving_completes() {
+     for moving in [true, false] {
+@@ -835,7 +835,7 @@ fn a_slow_pull_that_keeps_moving_completes() {
+                 let _ = donor.d.receive(joiner.key, &o.bytes, &mut donor.r, &mut donor.s, t, &CLOCK);
+             }
+             let replies = donor.d.tick(t, &CLOCK, &mut donor.r, &mut donor.s);
+-            for _ in 0..if moving { 12 } else { 26 } {
++            for _ in 0..12 {
+                 t = t.plus(SECOND);
+                 bytes += 1_000;
+                 let owed = if moving { 50_000 } else { 0 };
+@@ -863,31 +863,6 @@ fn a_slow_pull_that_keeps_moving_completes() {
+     }
+ }
+ 
+-/// A donor that takes long to put its image together, for a joiner that takes long before it asks for the first part (it
+-/// makes its own world's tree meanwhile), as on two slow machines: the image is still there. Red with the serve counted
+-/// from the ask, and red with it kept only `t_join_peer`: the joiner's first request is told `NotHeld`.
+-#[test]
+-fn an_image_offered_late_is_kept_for_a_joiner_that_asks_late() {
+-    for (offered_s, asks_s) in [(20, 0), (0, 20), (20, 20)] {
+-        let (mut donor, mut joiner) = pair();
+-        let now = now_at(PRESENT);
+-        joiner.d.ask_image(donor.key, LINE, Frame(ASK), None, now);
+-        deliver(&mut donor, &mut joiner, now);
+-        let offered = now.plus(Duration::from_secs(offered_s));
+-        let (frame, root, _) = serve(&mut donor).expect("held");
+-        deliver(&mut donor, &mut joiner, offered);
+-        joiner.events.clear();
+-        for s in 1..=asks_s {
+-            let _ = donor.d.tick(offered.plus(Duration::from_secs(s)), &CLOCK, &mut donor.r, &mut donor.s);
+-        }
+-        let asks = offered.plus(Duration::from_secs(asks_s));
+-        joiner.d.accept_offer(donor.key, &mut joiner.r, asks);
+-        deliver(&mut donor, &mut joiner, asks);
+-        let imported = ImageEvent::Imported { donor: donor.key, frame, root };
+-        assert_eq!(joiner.events, vec![imported], "offered after {offered_s} s, asked for {asks_s} s later");
+-    }
+-}
+-
+ /// (Point 7, a serve's bounds) A reply owed that stands still ends the serve `t_join` after it last moved; and a serve
+ /// that never stops moving, a peer that asks for ever, ends `t_serve` after its first request.
+ #[test]
+diff --git a/crates/pe-replica/src/replica.rs b/crates/pe-replica/src/replica.rs
+index c393762fb549579cc12891b52c74f45f0560e1ef..d03fb95f4142801cef56fdc65faa2204237de74e 100644
+--- a/crates/pe-replica/src/replica.rs
++++ b/crates/pe-replica/src/replica.rs
+@@ -1179,13 +1179,10 @@ struct HistoryRun<S> {
+     cell: Arc<HistoryCell<S>>,
+     open: bool,
+     /// The top of the gap the fetch fills: the source's kept start when the job began (the member's old base). Below
+-    /// it a frame at or above the source's h isn't complete yet: agreement is still relinking it after its re-base. A world
+-    /// taken has none ([`Replica::history_is_taken`]).
++    /// it a frame at or above the source's h isn't complete yet: agreement is still relinking it after its re-base.
+     gap_top: Frame,
+-    /// The present when its feed first waited on a frame not complete yet, while it waits, and the source's h it last waited
+-    /// at: the wait starts again when that moves.
++    /// The present when its feed first waited on a frame not complete yet, while it waits.
+     waiting: Option<Frame>,
+-    waited_h: Option<Frame>,
+ }
+ 
+ /// (M2 A4) How long a history fetch's job waits for a gap frame not complete yet, in seconds of present: as long as
+@@ -3419,21 +3416,15 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         {
+             let g = self.rerun_fed;
+             // (M2 A4) A history job's gap frame at or above the source's h isn't complete yet: wait for it, no fault,
+-            // up to `HISTORY_FEED_WAIT_S` since h last moved; past that it is fed as it stands, and what links later
+-            // comes as a change.
++            // up to `HISTORY_FEED_WAIT_S`; past that it is fed as it stands, and what links later comes as a change.
+             if let Some(h) = self.history.as_mut()
+                 && g < h.gap_top
+                 && source.horizon().is_none_or(|hz| g >= hz)
+             {
+-                if h.waited_h != source.horizon() {
+-                    (h.waited_h, h.waiting) = (source.horizon(), None);
+-                }
+                 let since = *h.waiting.get_or_insert(present);
+                 if present.0.saturating_sub(since.0) <= history_wait {
+                     break;
+                 }
+-                // h stood still that long: nobody fills the gap now. Not waited for again at each frame of it.
+-                h.gap_top = g;
+             }
+             debug_assert!(g < self.frame, "the job read {g:?}, which the live line hasn't stepped ({:?})", self.frame);
+             // A frame the source keeps neither in memory nor on disk is never stepped as an empty one: the copy would
+@@ -4015,13 +4006,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
+     }
+ 
+     /// R2: an inline roll-back to `k` brought back every late entry a job was running for (all were deferred changes at
+-    /// or above it, no swap standing): the job would only swap in what the live line now steps, so it goes. Not a history's
+-    /// or a taken world's, which brings more than that (@physics-2, @design-reviewer): dropped here, it counted neither as in
+-    /// nor as failed, so its driver waited for it for good.
++    /// or above it, no swap standing): the job would only swap in what the live line now steps, so it goes.
+     fn drop_deferred_job(&mut self, k: Frame) {
+-        // DIAGNOSTIC, never lands: the version that drops a world taken, in one build.
+-        let covered = (self.history.is_none() || std::env::var_os("PE_DROP_TAKEN").is_some())
+-            && k <= self.rerun_low
++        let covered = k <= self.rerun_low
+             && self.rerun_followup.is_none_or(|g| k <= g)
+             && self.rerun_pending.is_none_or(|g| k <= g)
+             && self.rerun_floor.is_none()
+@@ -7239,21 +7226,10 @@ impl<W: WorldModel> ReplicaImpl<W> {
+             open: false,
+             gap_top,
+             waiting: None,
+-            waited_h: None,
+         });
+         Ok(root)
+     }
+ 
+-    /// S2's [`Replica::history_is_taken`]. Agreement goes on from where it was until the world is live, so h can stand below the
+-    /// source's kept start all the while: a member that hadn't settled for longer than its memory reaches back waited
+-    /// for h, frame by frame, and h for the swap.
+-    pub fn history_is_taken(&mut self) {
+-        if let Some(h) = &mut self.history {
+-            h.gap_top = h.base;
+-            h.waiting = None;
+-        }
+-    }
+-
+     /// (M2 A4; S2's [`Replica::cancel_history`]) The history fetch's job, if one runs, ends without its swap: the live
+     /// line as it is, the job counted in `RerunCounts::history_cancelled`. The late changes it had superseded go back
+     /// pending (@engine-architect's M1).
+@@ -12301,10 +12277,6 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
+         ReplicaImpl::rerun_from_signed(self, frame, root, import, source)
+     }
+ 
+-    fn history_is_taken(&mut self) {
+-        ReplicaImpl::history_is_taken(self)
+-    }
+-
+     fn cancel_history(&mut self) {
+         ReplicaImpl::cancel_history(self)
+     }
+diff --git a/crates/pe-replica/tests/restore.rs b/crates/pe-replica/tests/restore.rs
+index fcc9380b7fad668a2837b436ab141293253fc76d..bc8695e8a309405fdbaa72844ebe2313589fdd7c 100644
+--- a/crates/pe-replica/tests/restore.rs
++++ b/crates/pe-replica/tests/restore.rs
+@@ -3123,8 +3123,7 @@ fn in_a_gap(h: u64) -> (ReplicaImpl<PeWorld>, Source, u64, u64) {
+     s.changed = None;
+     let (mut oracle, mut all, _) = small_pit(400, 16, 10_000, None, None);
+     oracle.advance(Frame(160), &mut all);
+-    let c48 = cut_at(&all, 5000, 48);
+-    let import = full_import(&mut oracle, &mut all, &c48);
++    let import = full_import(&mut oracle, &mut all, &cut_at(&all, 5000, 48));
+     let (g, theirs) = (import.cut.at.frame, import.target_root);
+     s.kept = Frame(160);
+     assert_eq!(live.rerun_from_signed(g, theirs, import, &s), Ok(theirs));
+@@ -9630,18 +9629,6 @@ fn an_inline_rollback_to_a_change_the_world_taken_lacks_loses_neither() {
+     a_world_taken_with_an_inline_rollback_below_it(false);
+ }
+ 
+-/// DIAGNOSTIC, never lands: both rows above as they are, and with the job dropped, in one run.
+-#[test]
+-fn a_world_taken_and_a_roll_back_green_and_red() {
+-    let run = |has: bool| std::panic::catch_unwind(move || a_world_taken_with_an_inline_rollback_below_it(has)).is_ok();
+-    let green = [run(true), run(false)];
+-    // SAFETY: a diagnostic run by itself; nothing else reads the environment while it changes.
+-    unsafe { std::env::set_var("PE_DROP_TAKEN", "1") };
+-    let red = [run(true), run(false)];
+-    println!("#### the world has the push, lacks it: as it is {green:?}, with the job dropped {red:?}");
+-    assert_eq!((green, red), ([true, true], [false, false]));
+-}
+-
+ /// One run of the outcome-floor rows (@coordinator-opus's ruling on @engine-architect's design, 2026-12-16): the pit
+ /// with two deletes, the first at `late_at` held back, and an outcome window of `window` frames, stepped to `add_at`
+ /// two frames an advance with h 100 frames behind the present and the live floor 40 behind it. Then the late delete
+diff --git a/crates/pe-seams/src/replica.rs b/crates/pe-seams/src/replica.rs
+index 74f71cfd0b41a27bd6694fa2558b104790457bba..908ee0f8b1f2551136741f6e89c22a248610b44d 100644
+--- a/crates/pe-seams/src/replica.rs
++++ b/crates/pe-seams/src/replica.rs
+@@ -1194,11 +1194,6 @@ pub trait Replica: Send {
+         None
+     }
+ 
+-    /// The job based by [`Replica::rerun_from_signed`] is a world taken, not a history: the driver re-bases agreement only
+-    /// once it is live, so until then h stays where it is, and the job waits for none of the frames above it. Told at its check
+-    /// ([`HistoryJob::checked`]), before it is fed. What isn't here yet comes as a change, as any late entry does.
+-    fn history_is_taken(&mut self) {}
+-
+     /// (M2 A4) End the history fetch's job, if one is based ([`Replica::rerun_from_signed`]), without its swap: the
+     /// live line as it is, nothing counted (`history_swaps`, `history_mismatches` and `history_failed` unmoved), and
+     /// [`RerunStatus::history`] `None` after. For a driver that couldn't re-base agreement at the checked frame, which
+diff --git a/docs/spec/divergence.md b/docs/spec/divergence.md
+index f180086ef61d46772ecbcda8946a2c7c88380666..24f44912f73e76cb1ee838a06d6b2cd9ce56fcc7 100644
+--- a/docs/spec/divergence.md
++++ b/docs/spec/divergence.md
+@@ -401,12 +401,10 @@ its own (6) [C].
+     (`Diverge::heard`). It leaves it anyway `T_join` (25 s) after the last answer or the last byte of one: a source
+     that is alive but sends nothing of what was asked. While bytes keep arriving only the outer limit ends
+     the pull.
+-  - *The donor* closes a peer's serve `T_join` after its last movement: the offer, the peer's last request, or the last
+-    change in what this machine still owes it (`repair_out`, `repair_owed`). The peer can't ask for the next part before
+-    this one is in, and on a slow machine it may be at work for seconds before it asks: it makes its own world's tree
+-    first, and puts the groups it got into its own physics. The donor too may take seconds between the ask and the
+-    offer. The peer's other messages don't count: a member that plays but asks for nothing needs no serve. The cost: a
+-    finished pull's state is held 25 s instead of 5 s.
++  - *The donor* closes a peer's serve `T_join_peer` after its last movement: the peer's last request, or the last
++    change in what this machine still owes it (`repair_out`, `repair_owed`). While a reply is owed that is `T_join`
++    instead, because the peer can't ask for the next part before this one is in. The peer's other messages don't count:
++    a member that plays but asks for nothing needs no serve.
+   - *The outer limits.* A donor ends a serve `T_serve` (5 min) after its first request, whatever moves: that is what
+     stops a peer that asks for ever from holding a state. At 1 Mbit/s it is about 37 MB. A puller leaves a source
+     `T_serve` + `T_join` after it first asked it, whatever arrives, so that an honest donor's last reply can still land:
+@@ -683,7 +681,7 @@ the offer and the pull; pe-replica holds the donor's state and imports the joine
+   chain nonce, signs the frame (pe-agree's `sign_on_demand`) and calls `Diverge::serve_image`, or `refuse_image`
+   (`NotHeld`) when nothing is held or a nonce or the signature can't be had. `serve_image` answers only an ask it
+   surfaced, once, and refuses `NotHeld` a frame above the one asked, a root whose state isn't held, or a signature over
+-  512 bytes. The served root is then servable to the asker as an open serve from the offer (4.5a).
++  512 bytes. The served root is then servable to the asker as an open serve from the ask (4.5a).
+ - **The pull** (`Diverge::accept_offer`): after pe-app's checks the joiner pulls the image as rung 2 pulls a `Damaged`
+   cut's whole state (4.5), keyed by the signed-frame key `CutRef { line, height: u64::MAX, frame }` instead of a cut,
+   from the donor alone, waiting on it as 4.2 says (a donor that is alive is waited for), and imports it with

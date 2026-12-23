@@ -1,0 +1,225 @@
+{
+ "rows": [
+  {
+   "name": "pass 1 tip",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "e0067d58193d5255ce6241e2321e0428b3ce7f8a",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::a_history_given_up_ends_in_step_though_every_answer_comes_late",
+    "--exact",
+    "--include-ignored",
+    "--nocapture",
+    "--test-threads=1"
+   ],
+   "patch": null
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "b667b04c7d151a795fb654d9f6557efb63e3b8ac",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::a_history_given_up_ends_in_step_though_every_answer_comes_late",
+    "--exact",
+    "--include-ignored",
+    "--nocapture",
+    "--test-threads=1"
+   ],
+   "fails": [
+    "sim::tests::a_history_given_up_ends_in_step_though_every_answer_comes_late"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2 tip",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "e0067d58193d5255ce6241e2321e0428b3ce7f8a",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::given_up_reds",
+    "--exact",
+    "--include-ignored",
+    "--nocapture",
+    "--test-threads=1"
+   ],
+   "patch": null
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "c5208478675aff2adb7ef332a828bc7d6b987e33",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::a_world_from_the_settled_frame_goes_live_though_memory_has_left_it",
+    "--exact",
+    "--include-ignored",
+    "--nocapture",
+    "--test-threads=1"
+   ],
+   "fails": [
+    "sim::tests::a_world_from_the_settled_frame_goes_live_though_memory_has_left_it"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "pass 3 tip",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "e0067d58193d5255ce6241e2321e0428b3ce7f8a",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::a_world_from_the_settled_frame_goes_live_though_memory_has_left_it",
+    "sim::tests::a_world_taken_while_nobody_settles_goes_in_without_waiting",
+    "--exact",
+    "--include-ignored",
+    "--nocapture",
+    "--test-threads=1"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 4 tip",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "e0067d58193d5255ce6241e2321e0428b3ce7f8a",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::a_world_taken_for_a_history_given_up_goes_before_the_next_ask_for_one",
+    "sim::tests::a_history_given_up_ends_in_step_though_nobody_else_is_seen_in_step",
+    "--exact",
+    "--include-ignored",
+    "--nocapture",
+    "--test-threads=1"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 5 tip",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "e0067d58193d5255ce6241e2321e0428b3ce7f8a",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::a_history_given_up_ends_in_step_though_the_first_ask_goes_unheard",
+    "sim::tests::a_history_no_log_reaches_ends_in_step_on_a_newer_world",
+    "--exact",
+    "--include-ignored",
+    "--nocapture",
+    "--test-threads=1"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 6 tip",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "e0067d58193d5255ce6241e2321e0428b3ce7f8a",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::a_history_given_up_takes_no_world_that_lacks_what_a_leaver_did",
+    "sim::tests::two_who_both_gave_their_history_up_lose_no_leaver_s_actions",
+    "--exact",
+    "--include-ignored",
+    "--nocapture",
+    "--test-threads=1"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 7 tip",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "e0067d58193d5255ce6241e2321e0428b3ce7f8a",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--test",
+    "restore",
+    "--locked",
+    "--",
+    "an_inline_rollback_below_a_world_taken_leaves_it_running",
+    "an_inline_rollback_to_a_change_the_world_taken_lacks_loses_neither",
+    "--exact",
+    "--include-ignored",
+    "--nocapture"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 8 tip",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "e0067d58193d5255ce6241e2321e0428b3ce7f8a",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--test",
+    "restore",
+    "--locked",
+    "--",
+    "a_world_taken_and_a_roll_back_green_and_red",
+    "--exact",
+    "--include-ignored",
+    "--nocapture"
+   ],
+   "patch": null
+  }
+ ]
+}
