@@ -241,11 +241,11 @@ def main():
             for label, rx in FAILS.items():
                 if label == "e-mail" and LICENCE_FILE.match(base) or not ours and label != "mail id":
                     continue
-                ms = list(rx.finditer(data))
+                ms = list(rx.finditer(data)) if label != "e-mail" or not stems else []
                 if label == "e-mail" and stems:
                     # The public stems: an e-mail match that holds one is not ours (--public).
-                    kept = []
-                    for m in ms:
+                    kept, m = [], rx.search(data)
+                    while m:
                         # At the start of the match only: the local part reaches left as far as it can, so a stem
                         # found further in would also allow `x<stem>` (@design-reviewer's F1).
                         # A stem written with a leading dot may also follow a dot inside the local part, where
@@ -257,10 +257,16 @@ def main():
                         stem = next((st for st in stems if text.startswith(st.lstrip(b"."))
                                      or st.startswith(b".") and st in text
                                      or st.startswith(b"?@") and at <= 7 and text[at:].startswith(st[1:])), None)
+                        end = m.end()
                         if stem:
                             public_hits[stem.decode()] += 1
+                            # On from the stem's end, not the match's: the match runs into whatever the linker put
+                            # after the stem, and that could be the start of a real address.
+                            body = stem[1:] if stem.startswith(b"?@") else stem.lstrip(b".")
+                            end = m.start() + text.index(body) + len(body)
                         else:
                             kept.append(m)
+                        m = rx.search(data, end)
                     ms = kept
                 found = Counter(token(data, m) for m in ms)
                 for text, n in found.most_common():

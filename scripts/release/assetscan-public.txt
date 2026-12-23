@@ -25,3 +25,10 @@ jimmac@
 # 48.0 as an f64 ends in `H@`, so the Linux kit held `H@pe.content` (release trial, 2026-12-23). What stands before
 # the '@' is any number's bytes, at most 7 of them.
 ?@pe.
+
+# Not an address: the home's file name (CONTENT, crates/pe-app/src/home.rs). Being 8 bytes long, it lies in the Linux
+# kit's table of 8-byte constants, next to our numbers: 34.38 as an f64 ends in `0A@` (the globe's tilt,
+# crates/pe-render/src/gnomon.rs), and the release build of 2026-12-23 put `home.bin` right after it and the field name
+# `proposer` after that: `0A@home.binproposer`. As above, at most 7 bytes of a number stand before the '@'; what
+# follows the name is whatever the linker puts there, and the scan goes on right after the name.
+?@home.bin
