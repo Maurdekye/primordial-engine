@@ -10,6 +10,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -273,6 +274,14 @@ class RoundTrip(unittest.TestCase):
             self.assertEqual([len(j) for j in jobs], want)
             self.assertEqual(sorted(int(i) for j in jobs for i in j), list(range(n)), "every row runs once")
 
+    def test_a_red_that_may_build_elsewhere_has_its_own_job(self):
+        red = f"red {self.red}\n run cargo test %s\n fails t\n"
+        for own in ("--manifest-path a/Cargo.toml", "-p a --target x86_64-unknown-linux-gnu", "-p a --target-dir b", "-p a --config c=1",
+                    "--workspace", "-p a --profile q"):
+            shutil.rmtree(".ci-rows", ignore_errors=True)
+            self.push("rows", red % own * 2 + red % "-p a --tests" + red % "-p a --test b")
+            self.assertEqual([j["i"] for j in self.matrix()], ["0", "1", "2,3"], own)
+
     def test_checks_of_one_platform_share_a_job(self):
         self.push("check", f"check {self.red}\n crates a\n on linux-x64\n on windows-x64\ncheck {self.piece1}\n crates b c\n features f\n")
         self.assertEqual([(j["i"], j["name"], j["platform"]) for j in self.matrix("check")],
@@ -304,6 +313,7 @@ class RoundTrip(unittest.TestCase):
         shutil.rmtree(folder, ignore_errors=True)
         shutil.copytree(".ci-rows", folder)
         n = len(R.load(".ci-rows", "rows"))
+        os.makedirs("target", exist_ok=True)
         R.prepare("0", folder)
         real, saw = subprocess.Popen, []
 
@@ -313,8 +323,8 @@ class RoundTrip(unittest.TestCase):
             known = "target/debug/.fingerprint"
             saw.append({"tree": R.out("rev-parse", "HEAD^{tree}"), "tmp": kw["env"]["TMPDIR"], "left": os.path.exists("left.txt"),
                         "known": sorted(os.listdir(known)) if os.path.isdir(known) else None})
-            text, code = says(len(saw))
-            return real([sys.executable, "-I", "-c", f"import sys; sys.stdout.write({text!r}); sys.exit({code})"], **kw)
+            text, code, more = (*says(len(saw)), "")[:3]
+            return real([sys.executable, "-I", "-c", f"import sys; sys.stdout.write({text!r}); sys.stdout.flush(); {more}sys.exit({code})"], **kw)
 
         R.subprocess.Popen = popen
         said = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
@@ -359,6 +369,25 @@ class RoundTrip(unittest.TestCase):
         self.assertEqual((code, len(saw)), (1, 3))
         for line in ("OK   red 1", "FAIL red 2", "OK   red 3", "2 of 3 rows did what they must"):
             self.assertIn(line, said)
+
+    def test_a_row_that_never_ends_fails_and_the_next_goes_on(self):
+        self.push("rows", f"red {self.red}\n run cargo test -p a\n fails t\n" * 3)
+        keep, R.LONGEST = R.LONGEST, 5 / 60
+        try:
+            code, said, saw = self.lane_of(lambda k: ("test t ... FAILED\n", 101, "import time; time.sleep(600); " if k == 2 else ""))
+        finally:
+            R.LONGEST = keep
+        self.assertEqual((code, len(saw)), (1, 3))
+        self.assertIn("FAIL red 2 on linux-x64: ran too long", said)
+        self.assertIn("2 of 3 rows did what they must", said)
+
+    def test_a_process_left_behind_with_the_output_open_holds_nobody_up(self):
+        self.push("rows", f"red {self.red}\n run cargo test -p a\n fails t\n" * 2)
+        leave = "import subprocess; subprocess.Popen([sys.executable, '-I', '-c', 'import time; time.sleep(100)'], cwd=sys.prefix); "
+        start = time.monotonic()
+        code, said, saw = self.lane_of(lambda k: ("test t ... FAILED\n", 101, leave if k == 1 else ""))
+        self.assertEqual((code, len(saw)), (0, 2), said)
+        self.assertLess(time.monotonic() - start, 90)
 
     def test_a_row_that_can_t_be_put_in_place_fails_and_the_next_goes_on(self):
         R.git("checkout", "-q", "-f", self.tip)

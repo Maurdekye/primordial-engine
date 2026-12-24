@@ -7,7 +7,9 @@ A row is one cargo command on one tree. Three kinds of push, told apart by the b
   ci/check-<time>  `cargo check` of single pieces: this kind can't run a test
 Every row has a job of its own on a fresh machine, but two kinds share one, a few after another (LANE), because nearly
 all of their time goes into compiling what they have in common (lanes and between below): a batch's reds that build the
-same packages alike, and the checks for one platform. A test that must pass never shares one.
+same packages alike, and the checks for one platform. A test that must pass never shares one. A row that shares its job
+is ended after LONGEST minutes and fails, and the next goes on. On Linux whatever its tests left running is ended too; on
+Windows such a process can keep the next row from building, which turns that one wrongly red, never wrongly right.
 The pushed commit is the batch's tree (for one- and check-, the published main's) plus .ci-rows/: rows.json, and a patch
 from that tree to each row's. So the publication and secret checks, which read the pushed commit, read every row too.
 
@@ -45,11 +47,13 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 
 KINDS = {"rows": {"red", "pass"}, "one": {"one"}, "check": {"check"}}
 LIMIT = {"rows": 32, "one": 8, "check": 12}     # rows a push (ci_try.sh sends up all that wait for one in one push)
 PARALLEL = {"rows": 6, "one": 4, "check": 6}    # jobs at once, so the batches' own checks don't wait
 LANE = {"red": 8, "check": 4}                   # rows a job, at most (GitHub keeps 10 annotations of a kind a step)
+LONGEST = 40                                    # minutes for a row that shares its job (rows.yml's limit holds 8 of them)
 OSES = {"linux-x64": "ubuntu-latest", "windows-x64": "windows-latest"}
 ZERO_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 TEST_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(::[A-Za-z_][A-Za-z0-9_]*)*")
@@ -312,13 +316,19 @@ def lane_key(row, files):
         return None
     if row["kind"] == "check":
         return row["platform"], "check"
+    # Only what is known to build in target/ may share: `between` forgets builds there and nowhere else. So a row with
+    # --manifest-path, --target-dir, --config or anything else has a job of its own.
     cut = row["argv"].index("--") if "--" in row["argv"] else len(row["argv"])
-    build, args = [], iter(row["argv"][:cut])
+    build, args = [], iter(row["argv"][1:cut])
     for a in args:
-        if a in ("--test", "--bin"):
-            next(args, None)
-        elif a not in ("--lib", "--locked", "--no-fail-fast"):
+        if a in ("-p", "--features"):
+            build += [a, next(args, "")]
+        elif a in ("--release", "--no-default-features"):
             build.append(a)
+        elif a in ("--test", "--bin"):
+            next(args, None)
+        elif a not in ("--lib", "--tests", "--locked", "--no-fail-fast"):
+            return None
     return (row["platform"], *build)
 
 
@@ -452,15 +462,14 @@ def package_of(path):
     return None
 
 
-def between(index, folder):
-    """Puts the job's next row in place of the one before it. Cargo compiles a file again when it's newer than what was
+def between(index, folder, built):
+    """Puts the job's next row in place of the one before it. <built> is the tree of the last row that cargo ran on. Cargo compiles a file again when it's newer than what was
     built from it, and a checkout writes every file that differs anew. No row may be judged by a build of the one before,
     so this doesn't rest on times alone: cargo also forgets every build of a package with a changed file, and so builds it
     and all that depend on it again."""
-    before = out("rev-parse", "HEAD")
     prepare(index, folder)
     git("clean", "-f", "-d", "-q", "-e", "/target")
-    changed = git("diff", "--name-only", "--no-renames", "-z", before, "HEAD").stdout.decode("utf-8", "replace").split("\0")
+    changed = git("diff", "--name-only", "--no-renames", "-z", built, "HEAD").stdout.decode("utf-8", "replace").split("\0")
     packages = sorted({p for p in map(package_of, changed) if p})
     gone = 0
     for profile in os.listdir("target") if os.path.isdir("target") else []:
@@ -474,7 +483,7 @@ def between(index, folder):
 
 def lane(indices, folder, outdir):
     """A job's rows. Each is judged and told by itself; one that can't be put in place fails, and the next goes on."""
-    indices, bad = indices.split(","), 0
+    indices, bad, built = indices.split(","), 0, out("rev-parse", "HEAD^{tree}")
     if len(indices) == 1:
         return run(indices[0], folder, outdir)
     for n, i in enumerate(indices):
@@ -482,10 +491,11 @@ def lane(indices, folder, outdir):
         print(f"\nci_rows: ===== {row['name']}, {n + 1} of {len(indices)} in this job", flush=True)
         try:
             if n:
-                between(i, folder)
+                between(i, folder, built)
             # Its own folder for temporary files, so nothing a test left there meets the next row's tests.
             temp = os.path.abspath(os.path.join(folder, f"tmp-{i}"))
             os.makedirs(temp)
+            built = row["tree"]
             bad += run(i, folder, os.path.join(outdir, row["name"].replace(" ", "-")), temp) != 0
         except (Bad, OSError) as e:
             bad += 1
@@ -505,9 +515,21 @@ def tell(row, ok, message):
     sys.stdout.flush()
 
 
+def end(p, group):
+    """Ends a row's cargo with all it started; on Linux also what outlived it."""
+    if group:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    elif p.poll() is None:
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], capture_output=True)
+        p.kill()
+
+
 def run(index, folder, outdir, temp=None):
-    """One row, whose tree is in place. With <temp>, others follow it in the job: its tests get that folder for temporary
-    files, and a process they leave behind is ended."""
+    """One row, whose tree is in place. With <temp>, others may follow it in the job: its tests get that folder for
+    temporary files, it is ended after LONGEST minutes, and nothing its tests leave behind holds up the next."""
     row = row_at(index, folder)
     os.makedirs(outdir, exist_ok=True)
     env = dict(os.environ)
@@ -517,22 +539,39 @@ def run(index, folder, outdir, temp=None):
     for k, v in (("CARGO_PROFILE_DEV_DEBUG", "0"), ("CARGO_INCREMENTAL", "0"), ("CARGO_TERM_COLOR", "never")):
         env.setdefault(k, v)
     print("ci_rows: cargo " + " ".join(row["argv"]), flush=True)
-    lines = []
-    with open(os.path.join(outdir, "row.log"), "wb") as log:
-        p = subprocess.Popen(["cargo", *row["argv"]], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env,
-                             start_new_session=group)
+    lines, over = [], threading.Event()
+    p = subprocess.Popen(["cargo", *row["argv"]], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env,
+                         start_new_session=group)
+
+    log = open(os.path.join(outdir, "row.log"), "wb")
+
+    def read():
         for raw in p.stdout:
+            if over.is_set():
+                return
             log.write(raw)
             sys.stdout.buffer.write(raw)
             sys.stdout.buffer.flush()
             lines.append(ANSI.sub(b"", raw).decode("utf-8", "replace").rstrip("\r\n"))
-        rc = p.wait()
-    if group:
+    reader, late = threading.Thread(target=read, daemon=True), False
+    reader.start()
+    if temp:
         try:
-            os.killpg(p.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+            p.wait(LONGEST * 60)
+        except subprocess.TimeoutExpired:
+            late = True
+        end(p, group)
+        rc = p.wait()
+        reader.join(30)  # a process its tests left behind may hold the output open for good
+    else:
+        reader.join()
+        rc = p.wait()
+    over.set()
+    log.close()  # here, not in the reader, which may still wait for that process
+    lines = lines[:]
     ok, say = judge(row, rc, lines)
+    if late:
+        ok, say = False, f"ran too long: ended after {LONGEST} minutes, so that the job's other rows get their turn"
     errors = [] if ok else [x for x in dict.fromkeys(lines) if re.match(r"error(\[\w+\])?:|.*panicked at", x)][:20]
     message = "\n".join([say, "cargo " + " ".join(row["argv"]), *(e[:300] for e in errors)])
     print(f"ci_rows: {'OK  ' if ok else 'FAIL'} {row['name']} on {row['platform']}: {say}")

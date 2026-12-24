@@ -425,7 +425,8 @@ publishing rules.
     job, up to 8 one after another: nearly all of a red's time went into compiling what they have in common
     (measured 2026-12-24: about 6 minutes for a pe-app row whose test takes seconds). Before the next red, cargo forgets
     every build of a package with a changed file, so no red can fail by the fault of the one before. Each red is still
-    judged by itself and has its own annotation and log.
+    judged by itself and has its own annotation and log. One that runs for 40 minutes is ended and fails, and the next
+    goes on.
   * `ci/one-*`: one named test on one commit, to look into a failure. A push may carry up to 8 such rows from several
     builders, one each; 4 run at once.
   * `ci/check-*`: `cargo check` of up to 12 pieces, up to 4 one after another in a job, as the reds share one. It can't
