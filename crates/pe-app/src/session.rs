@@ -1439,6 +1439,7 @@ impl Running {
         }
         if let Some(p) = &self.ports {
             crate::cycles::install(p.queue.clone());
+            crate::gov_desk::install(p.gov.clone());
         }
     }
 
@@ -1461,6 +1462,7 @@ impl Running {
         }
         if let Some(p) = &self.ports {
             crate::cycles::uninstall_if(&p.queue);
+            crate::gov_desk::uninstall_if(&p.gov);
         }
     }
 
@@ -1507,6 +1509,7 @@ impl Running {
         }
         if let Some(p) = &self.ports {
             crate::cycles::uninstall_if(&p.queue);
+            crate::gov_desk::uninstall_if(&p.gov);
         }
         if let Some(a) = self.access.take() {
             a.end();

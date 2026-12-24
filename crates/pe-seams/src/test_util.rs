@@ -178,3 +178,87 @@ impl EntryBuilder {
 pub trait Corrupt {
     fn corrupt(&mut self, object: ObjectId, field: u32) -> bool;
 }
+
+/// A payload that changes who is a member or what somebody may do, any there is, by the member with key `author`: about one
+/// of the first `n` keys, stamped `at` on `line`. It can carry one of `before` as its proof. `rnd(n)` gives a number below
+/// `n`.
+pub fn gov_payload(
+    keys: &TestKeys,
+    n: usize,
+    author: usize,
+    line: LineId,
+    at: Frame,
+    before: &[SignedEntry],
+    rnd: &mut dyn FnMut(u64) -> u64,
+) -> Bytes {
+    let payload = gov_action(keys, n, author, line, at, rnd);
+    // One in four carries another entry as its proof, whether it proves anything or not: mostly one that could, about the
+    // author and no later.
+    let could = |e: &&SignedEntry| {
+        e.entry.stamp <= at && crate::membership::GovOp::of(e).is_some_and(|op| op.can_give(&keys.key(author)))
+    };
+    let could: Vec<&SignedEntry> = before.iter().filter(could).collect();
+    let proof = match rnd(4) {
+        0 if !could.is_empty() && rnd(4) != 0 => Some(could[rnd(could.len() as u64) as usize]),
+        0 if !before.is_empty() => Some(&before[rnd(before.len() as u64) as usize]),
+        _ => None,
+    };
+    proof.and_then(|p| crate::gov::with_proof(&payload, p)).unwrap_or(payload)
+}
+
+fn gov_action(
+    keys: &TestKeys,
+    n: usize,
+    author: usize,
+    line: LineId,
+    at: Frame,
+    rnd: &mut dyn FnMut(u64) -> u64,
+) -> Bytes {
+    use crate::gov::{Admit, BackRequest, GovReport, Remove, RemoveReason, Return};
+    use crate::table::{Held, KeptOut, ROLE_ADMIT, Relation, Row, SetMatrix, SetStanding};
+    let target = rnd(n as u64) as usize;
+    let key = keys.key(target);
+    let role = |rnd: &mut dyn FnMut(u64) -> u64| [0, 1, 1, 7, 8][rnd(5) as usize];
+    let held = |rnd: &mut dyn FnMut(u64) -> u64| match rnd(6) {
+        0 => Held::of_rights(1 | ROLE_ADMIT),
+        1 => Held::of_rights(1),
+        2 => Held::ADMIN,
+        _ => Held { role: role(rnd), own: None },
+    };
+    let relation = |rnd: &mut dyn FnMut(u64) -> u64| Relation::from_byte(rnd(3) as u8).expect("one of the three");
+    match rnd(16) {
+        0 => Bytes::from_static(crate::agree::LEAVE),
+        1 => Remove { key, reason: RemoveReason::Admin }.encode(),
+        2 => Remove { key, reason: RemoveReason::Departed }.encode(),
+        3 | 4 => Admit { held: Some(held(rnd)), ..Admit::by(key, relation(rnd)) }.encode(),
+        5..=7 => Admit::by(key, relation(rnd)).encode(),
+        8 => Return::of_member(key).encode(),
+        9 => {
+            let asked = keys.key(if rnd(4) == 0 { target } else { author });
+            let since = Frame(rnd(at.0 + 3));
+            let until = Frame(at.0.saturating_sub(1) + rnd(20));
+            let mut q = BackRequest { line, tag: [1; 4], asked, since, until, sig: Signature([0; 64]) };
+            q.sig = keys.signer(target).sign(&q.signed_bytes(&key));
+            Return { key, request: Some(q) }.encode()
+        }
+        10 | 11 => {
+            let mut s = SetStanding::about(key);
+            s.saved = (rnd(3) == 0).then(|| rnd(2) == 0);
+            s.kept_out = [None, None, Some(KeptOut::No), Some(KeptOut::UntilClosed)][rnd(4) as usize];
+            s.chosen = (rnd(3) != 0 || (s.saved.is_none() && s.kept_out.is_none())).then(|| held(rnd));
+            s.encode()
+        }
+        12 | 13 => {
+            let relation = if rnd(2) == 0 { Relation::Friend } else { Relation::Confidant };
+            GovReport { key, relation, gives: rnd(2) == 0 }.encode()
+        }
+        _ => match rnd(8) {
+            0 => SetMatrix::Rights { role: role(rnd), rights: rnd(32) as u32 },
+            1 => SetMatrix::Place { role: role(rnd), place: rnd(4) as u8 },
+            2 => SetMatrix::Drop { role: role(rnd) },
+            3 | 4 => SetMatrix::New { role: 7 + rnd(2) as u32, name: "Builder".into(), rights: rnd(32) as u32 },
+            _ => SetMatrix::Cell { row: Row::ALL[rnd(4) as usize], role: role(rnd) },
+        }
+        .encode(),
+    }
+}

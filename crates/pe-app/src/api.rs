@@ -72,6 +72,8 @@ pub struct Ports {
     pub builds: Option<Arc<dyn Builds>>,
     /// The capture port (api.md 8): pe-app's renderer, without which `view_capture` answers `capture_unavailable`.
     pub captures: Option<Arc<dyn pe_api::capture::Captures>>,
+    /// The menu's side of the agreed table of roles.
+    pub gov: Arc<crate::gov_desk::GovDesk>,
 }
 
 impl Ports {
@@ -81,7 +83,8 @@ impl Ports {
         let queue = Arc::new(EditQueue::new(QUEUE, wake));
         let log = Arc::new(ChangeLog::new());
         queue.track_into(log.clone());
-        Ports { shared: Arc::new(ApiShared::new(genesis, facts)), queue, log, builds: None, captures: None }
+        let shared = Arc::new(ApiShared::new(genesis, facts));
+        Ports { shared, queue, log, builds: None, captures: None, gov: Arc::default() }
     }
 
     /// The words pe-api answers with once the session's ports are closed.

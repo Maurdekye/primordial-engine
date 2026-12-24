@@ -24,6 +24,8 @@ pub enum Kind {
     Field,
     /// The governance table (a member's permission bits).
     Governance,
+    /// The table of roles (the frame a member came in at).
+    Roles,
     /// The claims table (a hold's expiry).
     Claim,
     /// A script component row (logic state).
@@ -58,9 +60,10 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub const ALL: [Kind; 17] = [
+    pub const ALL: [Kind; 18] = [
         Kind::Field,
         Kind::Governance,
+        Kind::Roles,
         Kind::Claim,
         Kind::LogicState,
         Kind::ModuleVersion,
@@ -222,6 +225,7 @@ pub fn move_unnoticed(w: &mut World) -> Option<ObjectId> {
 /// - `Registry`: the first script component's registering asset has its last byte's lowest bit flipped;
 /// - `Cooldown`: the first cooldown ends one frame later;
 /// - `Tombstone`: the first tombstone expires one frame later;
+/// - `Roles`: the first member came in one frame later;
 /// - `HandPack`: the first pending hand pack's stamp is one frame later;
 /// - `PushWindow`: the first member's newest push grows by 0.001 N·s;
 /// - `FieldMode`: the first field modes row's selector becomes the owner;
@@ -241,6 +245,14 @@ pub fn divergence(w: &mut World, kind: Kind) -> Option<LeafKey> {
             let (&key, &perms) = w.members.iter().next()?;
             Arc::make_mut(&mut w.members).insert(key, perms ^ perm::AGENT);
             Some(LeafKey::Table(table::GOVERNANCE))
+        }
+        Kind::Roles => {
+            let (&key, &perms) = w.members.iter().next()?;
+            let since = w.gov.members().get(&key)?.since;
+            let gov = Arc::make_mut(&mut w.gov);
+            gov.set_rights(key, 0, since);
+            gov.set_rights(key, perms, pe_core::Frame(since.0 + 1));
+            Some(LeafKey::Table(table::ROLES))
         }
         Kind::Claim => {
             let object = *w.claims.keys().next()?;

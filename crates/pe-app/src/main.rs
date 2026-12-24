@@ -279,7 +279,8 @@ struct Options {
     inject_fault_at: Option<Frame>,
     /// `--arm-fault`: the console's typed `fault` injects that test fault at the next frame.
     arm_fault: bool,
-    /// `--arm-kick`: the console's `kick <short key>` writes an admin's kick (pe_app::kick, for test harnesses).
+    /// `--arm-kick`: the console's `kick`, `role` and `row` write an admin's entries (pe_app::kick, for test
+    /// harnesses).
     arm_kick: bool,
     /// `--slow-frame <ms>`: every simulated frame waits that long, and the console's `slow <ms>` changes it
     /// (pe_app::slowframe; K4's R3').
@@ -674,9 +675,12 @@ fn read_console(
                 }
                 continue;
             }
-            // A test harness's admin kick (pe_app::kick): `kick <short key>`, with --arm-kick.
-            if let Some(arg) = line.strip_prefix("kick").filter(|a| a.is_empty() || a.starts_with(' ')) {
-                match pe_app::kick::on_command(arg) {
+            // A test harness's admin verbs (pe_app::kick): `kick`, `role` and `row`, with --arm-kick.
+            if let Some((word, args)) = ["kick", "role", "row"]
+                .into_iter()
+                .find_map(|w| line.strip_prefix(w).filter(|a| a.is_empty() || a.starts_with(' ')).map(|args| (w, args)))
+            {
+                match pe_app::kick::on_command(word, args) {
                     Ok(said) => pe_app::out!("{said}"),
                     Err(e) => pe_app::err!("pe-app: {e}"),
                 }
@@ -749,8 +753,8 @@ fn read_console(
                 "pe-app: `{line}` isn't a command here: `quit`, `new`, `join <address>`, `cancel`, \
                  `status <address>`, `visibility [invited|friends|anyone|lan on|off|joinable on|off|\
                  browsable on|off]`, `hands <routine|file|stop>`, \
-                 `spawn box|sphere|capsule|stack [count]|clear`, `fault` (with --arm-fault), `kick <short key>` (with \
-                 --arm-kick), `slow <ms>` (with \
+                 `spawn box|sphere|capsule|stack [count]|clear`, `fault` (with --arm-fault), `kick <short key>`, \
+                 `role <short key> admin|guest|out|in` or `row <1 to 4> admin|guest` (with --arm-kick), `slow <ms>` (with \
                  --slow-frame), `replay` (--check-replay), `hand-mode closed|reach`, `draw latched|simulated`, \
                  `groups on|off`, `markers on|off` or `lag on|off`"
             );

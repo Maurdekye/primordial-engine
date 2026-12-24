@@ -3267,6 +3267,11 @@ mod tests {
         }
     }
 
+    /// A joiner's base table in which these keys have these rights.
+    fn rights(table: &[(MemberKey, u32)]) -> pe_seams::GovTable {
+        pe_seams::GovTable::of_rights(pe_seams::Frame(0), table.iter().copied())
+    }
+
     fn loopback() -> SocketAddr {
         "127.0.0.1:0".parse().unwrap()
     }
@@ -4030,7 +4035,7 @@ mod tests {
             let (me, them) = (d.me, b.me);
             let mut table = vec![(me, pe_seams::ROLE_ADMIN | 1), (them, 1)];
             table.sort();
-            Agreement::rebase(&mut node, pe_seams::Frame(600), &table, &[]).expect("a base");
+            Agreement::rebase(&mut node, pe_seams::Frame(600), &rights(&table), &[]).expect("a base");
             assert!(node.present().contains(&them));
             let refuse = |b: &mut Endpoint, refusal: Refusal| {
                 b.command(Command::Refuse { peer: me, refusal }).unwrap();
@@ -4193,7 +4198,7 @@ mod tests {
         }
         let (mut d, mut b, mut hook, mut node) = awaiting_donor(true);
         let table = [(d.me, pe_seams::ROLE_ADMIN | 1), (b.me, 1)];
-        Agreement::rebase(&mut node, pe_seams::Frame(600), &table, &[]).expect("a base");
+        Agreement::rebase(&mut node, pe_seams::Frame(600), &rights(&table), &[]).expect("a base");
         assert!(node.membership_of(b.me).is_some_and(|m| m.opened.is_none()), "the fold starts above B's opening");
         b.command(Command::Connect { peer: d.me, addrs: d.addrs.clone() }).unwrap();
         let until = Instant::now() + Duration::from_secs(10);
@@ -4267,7 +4272,7 @@ mod tests {
             assert_eq!(pe_seams::Signer::key(&id_b), back);
             let mut table = vec![(me, pe_seams::ROLE_ADMIN | 1), (back, 1), (a, pe_seams::ROLE_ADMIN | 1)];
             table.sort();
-            Agreement::rebase(&mut node, pe_seams::Frame(600), &table, &[]).expect("a base");
+            Agreement::rebase(&mut node, pe_seams::Frame(600), &rights(&table), &[]).expect("a base");
             let _ = Agreement::tick(&mut node, host(), &clock);
             if case == Case::Since {
                 node.let_in(pe_seams::Frame(700));
@@ -4378,7 +4383,7 @@ mod tests {
         let a = pe_seams::Signer::key(&id_a);
         let mut table = vec![(d.me, pe_seams::ROLE_ADMIN | 1), (a, pe_seams::ROLE_ADMIN | 1)];
         table.sort();
-        Agreement::rebase(&mut node, pe_seams::Frame(600), &table, &[]).expect("a base");
+        Agreement::rebase(&mut node, pe_seams::Frame(600), &rights(&table), &[]).expect("a base");
         let _ = Agreement::tick(&mut node, host(), &clock);
         // B's first game came in while D was there, so D's fold tells when.
         let line = Agreement::line(&node);
@@ -4487,7 +4492,7 @@ mod tests {
             let mut table = vec![(me_a, pe_seams::ROLE_ADMIN | 1), (me_b, 1), (d, 1)];
             table.sort();
             let base = cj.admitted.0 + 60;
-            Agreement::rebase(&mut cj.node, pe_seams::Frame(base), &table, &[]).expect("a base");
+            Agreement::rebase(&mut cj.node, pe_seams::Frame(base), &rights(&table), &[]).expect("a base");
             // A clock that stands five seconds above that base.
             let since = i64::try_from((base + 300) * 1_000_000_000 / u64::from(RATE.hz())).unwrap();
             let clock = crate::clock::LocalClock::new(HostTime(host().0 - since), RATE);
@@ -4758,7 +4763,7 @@ mod tests {
         cj.hook.on_tick(host(), &mut cj.node, &Empty);
         let mut table = vec![(me_a, pe_seams::ROLE_ADMIN | 1), (me_b, 1)];
         table.sort();
-        Agreement::rebase(&mut cj.node, pe_seams::Frame(cj.admitted.0 + 60), &table, &[]).expect("a base");
+        Agreement::rebase(&mut cj.node, pe_seams::Frame(cj.admitted.0 + 60), &rights(&table), &[]).expect("a base");
         let told = run_until(&mut sim, &host, &mut notices, Duration::from_secs(20), |_| {
             cj.hook.on_tick(host(), &mut cj.node, &Empty);
             friends::locked(&of_a).friends().is_added_by(&me_b)

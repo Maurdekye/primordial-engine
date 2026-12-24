@@ -1101,8 +1101,8 @@ with @fable-reviewer's refinements, and):
        frame can't be told apart. A member that never had a link to the old game may say once that the connection is back.
        What the old game did that reached nobody is gone.
      No line tells an admin to remove the player and invite them again: players have no Kick (the console's is
-     for test harnesses, `--arm-kick`), and People's "Take back invite" only takes a player off a Private world's
-     invited list (@coordinator-opus's ruling on 1h of
+     for test harnesses, `--arm-kick`, as are its `role` and `row`), and People's "Take back invite" only takes a player off
+     a Private world's invited list (@coordinator-opus's ruling on 1h of
      @ticket:primordial-engine/m3-a8-merge-beyond-today-s-limit-so-longer-absen; it replaces the vote-era texts of
      @ticket:primordial-engine/pe-app-can-t-go-on-and-won-t-be-shared-link-mess and
      @item:primordial-engine/friend-test-rejoining-after-a-drop-is-refused-wi).

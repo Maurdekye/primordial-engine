@@ -4,6 +4,13 @@
 use super::*;
 use pe_seams::agree::SubmitError;
 
+/// The table of a world from before `key` came in.
+fn without(table: &GovTable, key: MemberKey) -> GovTable {
+    let mut t = table.clone();
+    t.set_rights(key, 0, Frame(0));
+    t
+}
+
 /// pe-net's `L_msg` default: the largest Action message it carries (`LaneParams::l_msg`, 2 MiB). A larger one is refused
 /// as too large, and an answer refused that way is asked for again for good (@shader-lang's pe-net audit, L5).
 const L_MSG: usize = 2 << 20;
@@ -396,8 +403,8 @@ fn a_joiner_gives_out_its_own_admit_before_and_after_its_base() {
         let (lane, bytes) = Agreement::admit_message(&s.nodes[0], k3).expect("node 0 holds the Admit");
         let present = s.clock.frame_at(HostTime(s.now)).unwrap();
         let j = Frame(present.0 - 30);
-        let table = Agreement::present_roles(&s.nodes[0]);
-        assert!(table.iter().any(|(k, _)| *k == k4), "seed {seed}: key 4 is a member");
+        let table = Agreement::present_table(&s.nodes[0]);
+        assert!(table.contains(&k4), "seed {seed}: key 4 is a member");
         let mut cfg = s.base.clone();
         // The welcome's members: the genesis three and key 4.
         cfg.members = [0, 1, 2, 4].iter().map(|&i| s.keys.key(i)).collect();
@@ -518,8 +525,8 @@ fn a_rebase_below_its_own_base_relinks_and_keeps_its_present_set() {
         s.run(t + 1_500);
         let present = s.clock.frame_at(HostTime(s.now)).unwrap();
         let j = Frame(present.0 - 30);
-        let table = Agreement::present_roles(&s.nodes[0]);
-        assert!(table.iter().any(|(k, _)| *k == k3), "seed {seed}: member 0 holds the Admit");
+        let table = Agreement::present_table(&s.nodes[0]);
+        assert!(table.contains(&k3), "seed {seed}: member 0 holds the Admit");
         let mut cfg = s.base.clone();
         cfg.members = (0..3).map(|i| s.keys.key(i)).collect();
         cfg.members.sort();
@@ -545,7 +552,7 @@ fn a_rebase_below_its_own_base_relinks_and_keeps_its_present_set() {
         assert!(h_join > j, "seed {seed}: node 3's h {h_join:?} never passed its base {j:?}");
         // The re-base below: g under the Admit; the table there is the genesis members'.
         let g = Frame(a.0 - 20);
-        let low: Vec<(MemberKey, u32)> = table.iter().filter(|(k, _)| *k != k3).copied().collect();
+        let low = without(&table, k3);
         let heads = heads_below(&s, &[0, 1, 2], g);
         let events = s.events[3].len();
         let admit_chain = pe_log::ChainKey { author: s.keys.key(0), chain: s.builders[0].chain() };
@@ -679,7 +686,7 @@ fn a_gap_relinked_below_kept_from_after_a_rebase_reads_back_from_the_spill() {
     s.run(t + 1_500);
     let present = s.clock.frame_at(HostTime(s.now)).unwrap();
     let j = Frame(present.0 - 30);
-    let table = Agreement::present_roles(&s.nodes[0]);
+    let table = Agreement::present_table(&s.nodes[0]);
     let mut cfg = s.base.clone();
     cfg.members = (0..3).map(|i| s.keys.key(i)).collect();
     cfg.members.sort();
@@ -708,7 +715,7 @@ fn a_gap_relinked_below_kept_from_after_a_rebase_reads_back_from_the_spill() {
     s.run(t + 3_000);
     assert!(s.nodes[3].kept_from() > j, "node 3's spill started: kept from {:?}", s.nodes[3].kept_from());
     let g = Frame(a.0 - 20);
-    let low: Vec<(MemberKey, u32)> = table.iter().filter(|(k, _)| *k != k3).copied().collect();
+    let low = without(&table, k3);
     let heads = heads_below(&s, &[0, 1, 2], g);
     s.nodes[3].rebase(crate::JoinBase { frame: g, table: low, heads });
     let t = s.now / MS;
@@ -839,8 +846,8 @@ fn a_joiner_re_based_below_its_admit_keeps_it_when_late_entries_link_at_its_fram
     s.run(t + 1_500);
     let present = s.clock.frame_at(HostTime(s.now)).unwrap();
     let j = Frame(present.0 - 30);
-    let table = Agreement::present_roles(&s.nodes[0]);
-    assert!(table.iter().any(|(k, _)| *k == k3), "member 0 admitted member 3");
+    let table = Agreement::present_table(&s.nodes[0]);
+    assert!(table.contains(&k3), "member 0 admitted member 3");
     let mut cfg = s.base.clone();
     cfg.members = (0..3).map(|i| s.keys.key(i)).collect();
     cfg.members.sort();
@@ -868,7 +875,7 @@ fn a_joiner_re_based_below_its_admit_keeps_it_when_late_entries_link_at_its_fram
     let t = s.now / MS;
     s.run(t + 500);
     // The history fetch: a re-base at g, below the Admit, with the table there (no member 3).
-    let low: Vec<(MemberKey, u32)> = table.iter().filter(|(k, _)| *k != k3).copied().collect();
+    let low = without(&table, k3);
     s.nodes[3].rebase(crate::JoinBase { frame: g, table: low, heads: low_heads });
     let end = s.now / MS + 10_000;
     while s.nodes[3].kept_from().0 <= a.0 + 30 && s.now / MS < end {
@@ -1091,7 +1098,7 @@ fn a_rebase_to_an_earlier_frame_never_takes_the_next_stamp_frame_below_an_announ
     s.run(t + 1_500);
     let present = s.clock.frame_at(HostTime(s.now)).unwrap();
     let j = Frame(present.0 - 30);
-    let table = Agreement::present_roles(&s.nodes[0]);
+    let table = Agreement::present_table(&s.nodes[0]);
     let mut cfg = s.base.clone();
     cfg.members = (0..3).map(|i| s.keys.key(i)).collect();
     cfg.members.sort();
@@ -1108,7 +1115,7 @@ fn a_rebase_to_an_earlier_frame_never_takes_the_next_stamp_frame_below_an_announ
     let ann = (s.nodes[0].announcements().into_iter().find(|h| h.author == k3)).expect("member 3 announced").next;
     assert!(ann >= j, "member 3 announced {ann:?}, below its base {j:?}");
     let g = Frame(a.0 - 20);
-    let low: Vec<(MemberKey, u32)> = table.iter().filter(|(k, _)| *k != k3).copied().collect();
+    let low = without(&table, k3);
     let heads = heads_below(&s, &[0, 1, 2], g);
     s.nodes[3].rebase(crate::JoinBase { frame: g, table: low, heads });
     // At `g` member 3's `Admit` is in the fold: its admission floor is `a` now, below the announced frame.
@@ -1152,8 +1159,8 @@ fn left_and_admitted_again(seed: u64) -> (Sim, Frame) {
     let at = *s.submitted_at[0].last().unwrap();
     let t = s.now / MS;
     s.run(t + 1_500);
-    let table = Agreement::present_roles(&s.nodes[0]);
-    assert!(table.iter().any(|(k, _)| *k == k1), "seed {seed}: key 1 is a member again");
+    let table = Agreement::present_table(&s.nodes[0]);
+    assert!(table.contains(&k1), "seed {seed}: key 1 is a member again");
     (s, at)
 }
 
@@ -1162,7 +1169,7 @@ fn left_and_admitted_again(seed: u64) -> (Sim, Frame) {
 pub(super) fn restart_member_1(s: &mut Sim, held: &[usize], founders: &[usize]) {
     let present = s.clock.frame_at(HostTime(s.now)).unwrap();
     let j = Frame(present.0 - 30);
-    let table = Agreement::present_roles(&s.nodes[0]);
+    let table = Agreement::present_table(&s.nodes[0]);
     let heads = heads_below(s, held, j);
     let mut cfg = s.base.clone();
     cfg.members = founders.iter().map(|i| s.keys.key(*i)).collect();

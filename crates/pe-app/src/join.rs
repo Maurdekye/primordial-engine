@@ -922,7 +922,7 @@ impl Inviter {
                     continue;
                 }
                 self.admit_out = Some((key, stamp));
-                return Some(pe_seams::Return { key }.encode().to_vec());
+                return Some(pe_seams::Return::of_member(key).encode().to_vec());
             }
             if self.full(&members) {
                 self.fail_key(key, crate::address::FULL, &members);
@@ -2600,11 +2600,12 @@ mod tests {
                     kick.clone(),
                 );
                 let signed = pe_seams::SignedEntry { entry, sig: pe_seams::Signature([0; 64]) };
-                let op = pe_seams::GovOp::of(&signed);
-                assert_eq!(op, Some(pe_seams::GovOp::Departed { key: B }));
-                let mut table = BTreeMap::from([(A, pe_seams::ROLE_ADMIN), (B, pe_seams::ROLE_ADMIN)]);
-                assert!(op.unwrap().step(A, &mut table));
-                assert_eq!(table.keys().copied().collect::<Vec<_>>(), vec![A]);
+                let act = pe_seams::Act::of(&signed).expect("a membership action");
+                assert_eq!(act.op, pe_seams::GovOp::Departed { key: B });
+                let both = [(A, pe_seams::ROLE_ADMIN), (B, pe_seams::ROLE_ADMIN)];
+                let mut table = pe_seams::GovTable::of_rights(Frame(0), both);
+                assert!(table.step(&act).has_effect());
+                assert_eq!(table.members().keys().copied().collect::<Vec<_>>(), vec![A]);
             }
         }
         // Without the grant the kick isn't stamped: a present admin's client does it (module doc).
@@ -3237,7 +3238,7 @@ mod tests {
         returning(&mut inv, &members);
         inv.tick(&returning_at(&members, open_at(5), 120), T0);
         assert_eq!(inv.take_entry(&[], false, Frame(119), T0), None, "the old game may have stamped up to 120");
-        assert_eq!(inv.take_entry(&[], false, Frame(120), T0), Some(pe_seams::Return { key: B }.encode().to_vec()));
+        assert_eq!(inv.take_entry(&[], false, Frame(120), T0), Some(pe_seams::Return::of_member(B).encode().to_vec()));
         inv.entry_written(Ok(()), &members, T0);
         assert!(inv.take_acts().contains(&Act::Send(B, AppMsg::JoinAdmitted { stamp: Frame(120), back: true })));
         inv.on_link_up(B);
