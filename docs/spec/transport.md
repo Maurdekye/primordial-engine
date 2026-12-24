@@ -1,6 +1,7 @@
 # pe-net: the transport
 
-Status: draft 1.21, 2026-12-23 (1.21 by @browser-eng: a player let in again is dialled at the game it was introduced
+Status: draft 1.22, 2026-12-24 (1.22 by @browser-eng: every link that was up and ends is told down, whoever closed it,
+6.2, and a member is dialled where it was last introduced, 6.7; 1.21 by @browser-eng: a player let in again is dialled at the game it was introduced
 with, 6.5, and every member keeps dialling a present member it has no link to, 6.7; 1.20 by @api-eng: joiners let in
 together link to each other, 6.7, for batch joins;
 1.19 by @browser-eng: a member that can't judge an introduction yet keeps it, a held
@@ -874,6 +875,11 @@ its frame this way (seam S3).
     the link, or this one never did and another is live. Otherwise the loss is reported as any loss is,
     whatever the close says [@design-reviewer's Medium on v1b]; a duplicate close is not a refusal only while
     another connection to that peer is still opening.
+  - **Every link that was up ends in one `LinkDown`** (1.22), whichever side ended it: also one this side closes (the peer
+    left the member list, a refusal, a split, a fault, a stop), for which quinn reports no loss, and one replaced by a
+    connection that is lost before it comes up itself. Only a link another connection takes over says nothing. Before
+    1.22 the app took such a link for up from then on, and never dialled that player again (6.7) [V `pe-net/tests/core.rs`
+    `a_link_this_side_closes_is_told_down_here_too`, `a_link_lost_with_the_connection_that_took_its_place_is_told_down`].
 
 ### 6.3 Hello and the connection guards
 
@@ -1205,6 +1211,10 @@ the other side of a 2-player split reads to split in turn. (pe-net `presence.rs`
     Such a pair could be without a direct link until the session's end: the introduction by a member that reaches both
     starts one dial each, and no more. Both sides dial: behind routers, two may meet only so [V: pe-app's
     `a_present_member_without_a_link_is_dialled_for_as_long_as_the_session_runs`].
+    They go to where the member was last introduced and to what it lists (1.22), so one who left and came back from
+    elsewhere is found: pe-net reports a record that names a member too (`Lifecycle::Whereabouts { peer, addrs }`, which
+    lets nobody in), and pe-app keeps the newest 16 addresses of each member, and of whoever was just let in [V: pe-app's
+    `a_player_who_came_back_from_elsewhere_is_dialled_where_it_is_now`].
   - **Before the first image**, the joiner retries missing links to the keys in its checked welcome.
     An early dial can expire before the other member sees the admission. Once both ends must welcome (6.4),
     the joiner reciprocates only on a live outgoing dial pinned to such a key, excluding itself and the
