@@ -1652,7 +1652,7 @@ so.
   has Quieter, Louder (10 % steps, 0 to 200 %) and Mute, written to `voice.player.<member key>.volume` and `.muted`;
   the row shows the value, and a muted row is greyed. A player keeps their button ids for the page's life, so a press
   names the player who was shown. The list is read only while Kin shows.
-- **Configuration** lists Display, Sound, System, Debug views and Leave and Quit on the left.
+- **Configuration** lists Display, Sound, System, Network, Debug views and Leave and Quit on the left.
   The fallback without launch settings lists Voice, Debug views and Leave and Quit.
   Sound has Voices quieter and Voices louder
   (`voice.volume`, 10 % steps) with the current value. Debug views holds the lag readout, group tint, debug markers,
@@ -2366,6 +2366,11 @@ list. References to the Sessions page below refer to this atlas.
   - **When:** while the run holds the set port, "Ask my router to open the port" (`net.ask_router`, on by default) is on, and
     so is "Let other players find me"; never in a `--headless` run, which has no player. Either one off, or quitting, closes
     it. A refusal, or no answer, is asked again after 15 minutes. Only one line on the settings page says how it went; it never interrupts.
+  - **Network under Configuration** shows both switches, even without voice. Turning off "Let other players find me"
+    greys out the router switch and shows it as off. Turning discovery back on restores the router preference.
+    With discovery off, friends cannot see each other online. An open domain can still be found at its address.
+    The router status appears below the switches, wrapping to fit. It reads "Off" when either switch is off or
+    the router service is absent. The outside address stays on this page, out of messages and logs.
   - **What the line says** (`router::State::line`): "Your router says it opened the port", with the address to give to
     others; that another router stands behind it, so it may not help; that it refused; or that it doesn't take such
     requests. It doesn't say that it works, since only someone who gets in proves that.
@@ -2688,9 +2693,10 @@ signature frames …", or the first signature frame whose root differs, or why i
 - B: `pe-app --join <invite> --advertise <B's address>:4433`. It prints its reply code for A, then joins.
 
 **How a player's run starts** (crate::launch; the user, 2026-12-22: "All five in v0.3.0"). A player's run is one without
-`--headless` or `--alone`. Configuration lists Display, Sound and System on the left. The right panel
-shows the selected controls. Display carries the restart and the runtime choice, Sound both the game and voice
-levels, and System the log folder and agent access. The access explanation wraps beside the switch.
+`--headless` or `--alone`. Configuration lists Display, Sound, System and Network on the left.
+The right panel shows the selected controls. Display carries the restart and the runtime choice, Sound both the
+game and voice levels, System the log folder and agent access, and Network the discovery and router switches.
+The access explanation wraps beside the switch.
 - **Display:** it opens VR if a headset is ready, else the window; `--window` goes to the window at once. The menu's
   Restart ends the run and starts it on the other display (`Relaunch::Display`), asking first.
 - **The VR program** (`vr.runtime`, an OpenXR manifest; empty is the PC's own default). The menu lists the runtimes that

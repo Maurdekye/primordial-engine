@@ -1,9 +1,9 @@
 //! What the menu decides about how the game starts (the user, 2026-12-22: "no more separate launch options … i want
 //! everything accessible from ingame menus", and "All five in v0.3.0"): the headset or the desktop, which VR program
-//! runs the headset, the game's sound, the logs folder, and whether an AI agent may connect.
+//! runs the headset, the game's sound, the logs folder, network settings and whether an AI agent may connect.
 //!
-//! - **The menu draws [`Group`]s** ([`Launch::display`], [`Launch::sound`], [`Launch::system`]): lines and buttons, whose
-//!   ids are `menu::id`'s and whose presses go to [`Launch::press`].
+//! - **The menu draws [`Group`]s** ([`Launch::display`], [`Launch::sound`], [`Launch::system`], [`Launch::network`]).
+//!   Buttons use `menu::id` and their presses go to [`Launch::press`].
 //! - **A choice that only counts at the next start says so.** What this run started with is in [`Launch`]; the choices
 //!   are in the settings store.
 //! - **A wrong VR program never locks anyone out.** One that doesn't open is passed over for the PC's own default, then
@@ -208,6 +208,32 @@ impl Launch {
         (s.get_bool(SOUND_ON).unwrap_or(true), s.get_int(SOUND_VOLUME).unwrap_or(100))
     }
 
+    /// The router can report the player's address. Keep that line on this page alone,
+    /// out of press results (which are logged), and hide it as soon as either switch turns off.
+    pub fn network(&self, state: &crate::router::State) -> Group {
+        let find = self.settings().get_bool(crate::standing::FIND_ME).unwrap_or(true);
+        let ask = find && self.settings().get_bool(crate::router::ASK).unwrap_or(true);
+        let switch = |id, name: &str, on, enabled| Button {
+            id,
+            label: format!("{name}: {}", if on { "on" } else { "off" }),
+            enabled,
+        };
+        let mut lines = vec![if ask { state.line() } else { crate::router::State::Off.line() }];
+        if !find {
+            lines.push(
+                "You and your friends can't see each other online. An open domain can still be found at your address."
+                    .into(),
+            );
+        }
+        Group {
+            buttons: vec![
+                switch(id::FIND_ME, "Let other players find me", find, true),
+                switch(id::ASK_ROUTER, "Ask my router to open the port", ask, find),
+            ],
+            lines,
+        }
+    }
+
     /// The logs folder, and agent access.
     pub fn system(&self) -> Group {
         let (now, next) = self.agents();
@@ -262,6 +288,18 @@ impl Launch {
                 let said = if on { "Game sound off" } else { "Game sound on" };
                 self.set(SOUND_ON, SettingValue::Bool(!on), said.into())
             }
+            id::FIND_ME | id::ASK_ROUTER => {
+                // Recheck a press from before discovery was turned off. Keep the router preference for next time.
+                let key = if b == id::FIND_ME {
+                    crate::standing::FIND_ME
+                } else if self.settings().get_bool(crate::standing::FIND_ME).unwrap_or(true) {
+                    crate::router::ASK
+                } else {
+                    return None;
+                };
+                let on = !self.settings().get_bool(key).unwrap_or(true);
+                self.set(key, SettingValue::Bool(on), String::new())
+            }
             id::LOGS => {
                 match crate::log::folder().ok_or_else(|| "this run keeps no log".into()).and_then(open_folder) {
                     Ok(()) => "The logs folder is open on your desktop".into(),
@@ -298,7 +336,10 @@ impl Launch {
         match self.settings().set(key, value) {
             Ok(()) => said,
             // Set in memory only, so a choice for the next start is lost with this run.
-            Err(SetError::Save(e)) => format!("{said}\nIt couldn't be saved, so it lasts for this run only: {e}"),
+            Err(SetError::Save(e)) => {
+                let sep = if said.is_empty() { "" } else { "\n" };
+                format!("{said}{sep}It couldn't be saved, so it lasts for this run only: {e}")
+            }
             Err(e) => format!("Couldn't change it: {e}"),
         }
     }
