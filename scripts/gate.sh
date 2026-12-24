@@ -192,6 +192,36 @@ tier2() {  # the file that explains red runs (step 5); sets fail
     *) die "pe.gate.tier2 (or PE_GATE_TIER2) is '$t2'; it must be on, note or off" ;;
   esac
 }
+notes() {  # what this landing changes that its reviewer has to approve: said by hand and at the landing
+  if [ -n "$bsha" ]; then
+    allowd=$(G diff --name-only "$bsha" "$sha" -- .gitleaks.toml scripts/native_allow.txt scripts/tier2_explained.txt)
+    coded=$(G diff --name-only "$bsha" "$sha" -- scripts/gate.sh scripts/audit_native.py scripts/install_gitleaks.sh \
+      scripts/install_gate_hook.sh scripts/hooks scripts/publish_check.sh scripts/publish_history.py \
+      scripts/publish_allow.py scripts/feature_policy.txt scripts/gate_receipt.py scripts/ci_status.py .github/workflows \
+      ':(glob,icase)**/.cargo/config' ':(glob,icase)**/.cargo/config.toml' \
+      ':(glob,icase)**/rust-toolchain' ':(glob,icase)**/rust-toolchain.toml')
+    if [ -n "$allowd" ]; then
+      echo "gate: NOTE: this landing changes the gate's allow files, which apply to it; its reviewer approves these lines:"
+      echo "$allowd" | sed 's/^/gate:   /;s/\.gitleaks\.toml$/.gitleaks.toml (its [[allowlists]] entries apply now; any other change from the next landing)/'
+    fi
+    if [ -n "$coded" ] && [ "$code" = "$bsha" ]; then
+      echo "gate: NOTE: this landing changes the gate's code; it is judged by the base's, the change applies from the next landing (hosted CI runs the landing's workflow at once), and its reviewer approves it:"
+      echo "$coded" | sed 's/^/gate:   /'
+    elif [ -n "$coded" ]; then
+      echo "gate: NOTE: this landing changes the gate's code, which judges it (the base has none); its reviewer approves it:"
+      echo "$coded" | sed 's/^/gate:   /'
+    fi
+    # The release's publication guard: the asset scan, its public stems, the two pin lists whose files it trusts,
+    # kit_toolchain.py (which files are checked against the pins) and release.yml (the flags the scan is given).
+    guardd=$(G diff --name-only "$bsha" "$sha" -- scripts/release/assetscan.py scripts/release/assetscan-public.txt \
+      scripts/release/deps.txt scripts/friend-kit/toolchain.sha256 scripts/release/release.sh \
+      scripts/friend-kit/kit_toolchain.py .github/workflows/release.yml)
+    if [ -n "$guardd" ]; then
+      echo "gate: NOTE: this landing changes the release's publication guard (the asset scan or the pins it trusts); its reviewer approves it as a scan change:"
+      echo "$guardd" | sed 's/^/gate:   /'
+    fi
+  fi
+}
 # The receipt of a gate that already passed for exactly this commit on this base (scripts/gate_receipt.py). It stands for
 # every step but tier 2's state, which can change from one minute to the next.
 G show "$code:scripts/gate_receipt.py" > "$c/scripts/gate_receipt.py" 2> /dev/null || rm -f "$c/scripts/gate_receipt.py"
@@ -206,6 +236,7 @@ receipt() {  # start, check or write
 if [ "${PE_GATE_RECEIPT:-}" = use ]; then
   if receipt check; then
     echo "gate: ${sha:0:10} on ${bsha:0:10}: PASS by its receipt ($(sed 's/^gate_receipt: //' "$tmp/receipt.out")) for the secret scan, the native audit, the publication and process checks and the workflow check"
+    notes
     G show "$sha:scripts/tier2_explained.txt" > "$tmp/explained.txt" 2> /dev/null
     fail=0; tier2 "$tmp/explained.txt"
     [ $fail = 0 ] || { echo "gate: FAIL for ${sha:0:10}: not landable (above)"; exit 1; }
@@ -335,34 +366,7 @@ echo "gate: checking ${sha:0:10}$([ "$name" = "$sha" ] || echo " ($name)") with 
 if [ -n "$bsha" ] && [ "$code" = "$sha" ]; then
   echo "gate: NOTE: the base ${bsha:0:10} has no gate yet, so this landing is judged by its own code"
 fi
-if [ -n "$bsha" ]; then
-  allowd=$(G diff --name-only "$bsha" "$sha" -- .gitleaks.toml scripts/native_allow.txt scripts/tier2_explained.txt)
-  coded=$(G diff --name-only "$bsha" "$sha" -- scripts/gate.sh scripts/audit_native.py scripts/install_gitleaks.sh \
-    scripts/install_gate_hook.sh scripts/hooks scripts/publish_check.sh scripts/publish_history.py \
-    scripts/publish_allow.py scripts/feature_policy.txt scripts/gate_receipt.py scripts/ci_status.py .github/workflows \
-    ':(glob,icase)**/.cargo/config' ':(glob,icase)**/.cargo/config.toml' \
-    ':(glob,icase)**/rust-toolchain' ':(glob,icase)**/rust-toolchain.toml')
-  if [ -n "$allowd" ]; then
-    echo "gate: NOTE: this landing changes the gate's allow files, which apply to it; its reviewer approves these lines:"
-    echo "$allowd" | sed 's/^/gate:   /;s/\.gitleaks\.toml$/.gitleaks.toml (its [[allowlists]] entries apply now; any other change from the next landing)/'
-  fi
-  if [ -n "$coded" ] && [ "$code" = "$bsha" ]; then
-    echo "gate: NOTE: this landing changes the gate's code; it is judged by the base's, the change applies from the next landing (hosted CI runs the landing's workflow at once), and its reviewer approves it:"
-    echo "$coded" | sed 's/^/gate:   /'
-  elif [ -n "$coded" ]; then
-    echo "gate: NOTE: this landing changes the gate's code, which judges it (the base has none); its reviewer approves it:"
-    echo "$coded" | sed 's/^/gate:   /'
-  fi
-  # The release's publication guard: the asset scan, its public stems, the two pin lists whose files it trusts,
-  # kit_toolchain.py (which files are checked against the pins) and release.yml (the flags the scan is given).
-  guardd=$(G diff --name-only "$bsha" "$sha" -- scripts/release/assetscan.py scripts/release/assetscan-public.txt \
-    scripts/release/deps.txt scripts/friend-kit/toolchain.sha256 scripts/release/release.sh \
-    scripts/friend-kit/kit_toolchain.py .github/workflows/release.yml)
-  if [ -n "$guardd" ]; then
-    echo "gate: NOTE: this landing changes the release's publication guard (the asset scan or the pins it trusts); its reviewer approves it as a scan change:"
-    echo "$guardd" | sed 's/^/gate:   /'
-  fi
-fi
+notes
 
 fail=0
 # 2. The secret scan. Exit 3 means leaks; anything else but 0 is an error.
@@ -710,7 +714,7 @@ if [ "$fail" != 0 ]; then
   exit 1
 fi
 if [ $audited = ran ] && [ -n "$bsha" ] && [ -z "${PE_GATE_RECEIPT:-}" ]; then
-  receipt write || echo "gate: NOTE: no receipt left for the hook, which will audit again: $(tail -1 "$tmp/receipt.out" 2> /dev/null | sed 's/^gate_receipt: //')"
+  receipt write || echo "gate: NOTE: no receipt left for the hook, which will check everything again: $(tail -1 "$tmp/receipt.out" 2> /dev/null | sed 's/^gate_receipt: //')"
 fi
 if [ $audited = no ]; then
   echo "gate: PASS for ${sha:0:10} EXCEPT the native audit, which did not run"

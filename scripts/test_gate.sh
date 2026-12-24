@@ -1321,6 +1321,9 @@ else r_bad "policy-check-that-did-not-run-fails (exit $rc)" "$tmp/r-half.log"; f
 grep -q "own feature policy PASS" "$tmp/r-both.log" || r_bad "policy-check-by-hand" "$tmp/r-both.log"
 git -C "$R" config pe.gate.wrap "sh '$tmp/no-audit.sh'"
 land receipt-covers-a-changed-policy in "$rp" "$sha"
+grep -q "NOTE: this landing changes the gate's code" "$tmp/receipt-covers-a-changed-policy.log" &&
+  grep -q "^gate:   scripts/feature_policy.txt$" "$tmp/receipt-covers-a-changed-policy.log" ||
+  r_bad "receipt-covers-a-changed-policy still says what the reviewer approves" "$tmp/receipt-covers-a-changed-policy.log"
 g update-ref refs/heads/main "$sha"
 none() {  # name, wanted exit (or "killed"), the wrapper, the commit, [a gate.sh to run as the base's]: it leaves no receipt
   local rc

@@ -118,7 +118,7 @@ and are never built. The secret scan of the whole history finds nothing.
 * **The receipt.** When that check passes in full, it leaves a receipt in the common git folder (`pe-gate-receipts/`,
   `scripts/gate_receipt.py`), and the hook takes it instead of running the same steps again under main's lock.
   * It covers the secret scan, the native audit, the publication and process checks and the workflow check. Tier 2's state
-    is read again at the landing, since it changes with time.
+    is read again at the landing, since it changes with time, and the NOTE lines for the reviewer come there too.
   * It counts only for exactly this commit, this base (which the gate's code comes from), these two local files of the
     publication check and this cargo. If main has moved, or anything differs, the hook checks everything and says why, so
     check again right before landing.
