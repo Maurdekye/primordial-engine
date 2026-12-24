@@ -1,0 +1,65 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "5ab067dffd2f133ef1b92bf5585eb43837ba82b3",
+   "args": [
+    "test",
+    "--release",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--locked",
+    "--",
+    "--nocapture",
+    "sim::tests::when_the_giver_goes_silent_somebody_else_gives_the_rest",
+    "--exact"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "61538afda259865df5bdcbf07eb28360a7155b10",
+   "args": [
+    "test",
+    "--release",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::when_the_giver_goes_silent_somebody_else_gives_the_rest",
+    "--exact"
+   ],
+   "fails": [
+    "sim::tests::when_the_giver_goes_silent_somebody_else_gives_the_rest"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "b8ce0b09640fd9f9f584341aebf79be827e77d8a",
+   "args": [
+    "test",
+    "--release",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::when_the_giver_goes_silent_somebody_else_gives_the_rest",
+    "--exact"
+   ],
+   "fails": [
+    "sim::tests::when_the_giver_goes_silent_somebody_else_gives_the_rest"
+   ],
+   "patch": "t3.patch"
+  }
+ ]
+}
