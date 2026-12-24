@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock, mpsc};
 
 use pe_render::mesh::MeshSource;
+use pe_render::present::WorldLook;
 use pe_render::scene::Environment;
 
 /// How long the white void takes to lift when a world is entered, in seconds of this machine's display time [I, to
@@ -26,6 +27,32 @@ pub fn home_environment() -> Environment {
         // The mist scatters light into the shade: a brighter, cooler ambient than the dark default sky's.
         ambient: [0.34, 0.36, 0.40],
         ..Environment::default()
+    }
+}
+
+/// The own look of a world on `preset`, or `None` for the home's, which every other world has. A function of the genesis
+/// record's preset, so every member sees the same one, and nothing about it is agreed or sent.
+pub fn of(preset: pe_world::preset::Preset) -> Option<WorldLook> {
+    matches!(preset, pe_world::preset::Preset::Mercaz).then(mercaz)
+}
+
+/// The Mercaz at twilight, after its VRChat version: a dusky violet haze that hides the ends of the city from about
+/// 300 m, a moon low in the north, and little light but the lamps'.
+fn mercaz() -> WorldLook {
+    WorldLook {
+        environment: Environment {
+            sky: [0.088, 0.068, 0.106],
+            fog_density: 0.0045,
+            // Warm, as the lamps' light is that the walls throw back: fitted to the VRChat version's shade, as the moon's is.
+            ambient: [0.155, 0.138, 0.128],
+            // The way the moon's light travels, and its colour.
+            key_dir: [0.339, -0.4287, 0.8375],
+            key_color: [0.34, 0.31, 0.43],
+            shadow_extent: 40.0,
+            ..Environment::default()
+        },
+        // White for 1.5 s, as the user set the VRChat version's.
+        reveal_secs: 6.0,
     }
 }
 
@@ -121,6 +148,17 @@ impl MeshSource for MeshStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only The Mercaz has a look of its own: the home and the other worlds stay in the home's mist.
+    #[test]
+    fn only_the_mercaz_has_its_own_look() {
+        use pe_world::preset::Preset;
+        for p in [Preset::Home, Preset::Plane, Preset::Tower, Preset::Gym, Preset::BallPit { balls: 1 }] {
+            assert_eq!(of(p), None, "{p:?}");
+        }
+        let l = of(Preset::Mercaz).expect("a look");
+        assert!(l.environment.sky.iter().zip(MIST).all(|(own, mist)| *own < mist / 4.0), "dusk");
+    }
 
     #[test]
     fn the_mesh_store_reads_the_followed_worlds_blobs() {

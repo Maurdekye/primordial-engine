@@ -58,7 +58,8 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
 - **Chains another member is merging** (M3 A8, 1c-4; S3 v1.33). A joiner that waits to take a merged world asks nobody for
   the chains it holds back (`Agreement::hold_fetch`); what comes of them unasked is taken in. `horizon_but_held` is the
   settled frame with those chains left out, and the members nothing has come from for 3 s: a second player still away doesn't
-  keep the joiner from the world that is there. It is an upper bound to ask a world at, never one to sign or settle by. An entry below
+  keep the joiner from the world that is there. Left out as well is whoever a reported kick takes out, before this member has the
+  kick itself: they sign nothing more, so the frame would stay where they stopped. It is an upper bound to ask a world at, never one to sign or settle by. An entry below
   the base is told of once per chain and lower stamp (`BelowBase`), so holding one chain hides no other of its author's.
   (Rows in `node_tests/held_chains.rs`.) `Agreement::behind` names what a world lacks of each chain, by its heads, for the
   report of a merge (divergence.md 4.5d) and for the check of an offered world. It has the kicks and admissions among them
@@ -134,7 +135,16 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     (the back-stamp rule), and a (seq, stamp) checkpoint for the first pruned entry, every 256th seq, each entry
     stamped over 60 frames after the previous pruned one (an idle gap), and each over 300 frames past the last
     checkpoint (a slow author). A read from a checkpoint to any pruned entry so crosses no idle gap and at most 300
-    frames (@engine-architect's M2, @neon-reviewer's High 1).
+    frames (@engine-architect's M2, @neon-reviewer's High 1). And the highest pruned seq that a world has stepped
+    (`ChainLog::served_floor`): what a member still did after it was taken out, before it heard of it, lies on its chain but in no
+    world, and neither does a void entry. `entries_past` and `entries_past_from` go by this one, or a world that ends at a kick
+    would count as lacking something for good, and nobody could be given a world any more. It's judged as an entry leaves memory, and
+    again when the membership changes below what memory holds or the base moves: a kick by somebody who was away for longer than
+    `keep_s` comes when what followed it has left memory, as if it counted. Then the log on disk is read back from the end of the
+    membership to the chain's last entry before it (`Node::judge_served`, a few frames a tick). Until that is done, and for good
+    where the log doesn't answer, all that was pruned of the chain counts
+    [`a_kick_that_comes_after_what_followed_it_left_memory_still_ends_what_counts`,
+    `what_followed_a_kick_that_turns_out_void_counts_again`].
   - **Intake below the floor.** Entries link in seq order, so the linked set is a prefix of the chain and everything
     pruned was linked: an entry at or below the floor is a copy or a fork, never a hole's filler. A lone one is
     dropped and counted (`AgreeStats::below_floor`) before any signature check, and charges no budget. Two different
@@ -1671,6 +1681,9 @@ The per-author rate budget is in section 2, and what counts as a fault in sectio
       is held, or comes later, the author's leave is still missing here, and the announcement doesn't count (any more).
     Any other is ignored: no promise, no relay, no life sign, and the one held before stays, which names the ends of the
     chains it knew. A relayed proof of a broken promise is judged by the same test, and its entry is taken in either way.
+    **Those before the newest hold as well** (`node/promises.rs`): they are kept while anything that the newest names is
+    missing here, at most 32 of an author, spread over the whole time, and every entry that comes in is held against them too.
+    An honest player's entries keep to all of them, late or out of order [node_tests/promises.rs].
     Only entries stamped from the later of the membership's start and `back` on can break the promise. The author names
     what it was told as it joined, whatever base it takes, or 0 if it was told nothing. It never takes over a newer opening
     from its own fold: that one is another game's of the same player's, and an old game that still runs, cut off, would
@@ -2036,10 +2049,15 @@ automatic removal of a silent member (below); `Rechain` is not built yet.
   - **A report** (`GovReport`) by any member's game, of what another member is to its own player: confidant or friend. By an
     admin it counts for the first or second row, by anybody else for the third. It raises the role to that row's if that is
     the higher, and never lowers one or touches a chosen one.
-  - **`SetMatrix`**, by an admin: a cell, or a role's rights, place or name, a new role, or one taken away that nothing uses.
+  - **`SetMatrix`**, by an admin: a cell, or a role's rights, place or name, a new role, or one taken away that nothing uses; or how
+    long the domain stays open while no admin is reached (5 s to an hour, 30 s at first [U]; app.md 4.1h).
 - **An `Admit`** says what the newcomer is to its author and can name a role. A role counts only from an admin and is then
   the chosen one. Otherwise the role chosen before counts, else the matrix'. Nobody can let in a player who is kept out. A
   member with `ADMIT` and without `ADMIN` lets in by the third row.
+- **A newcomer whose table is wrong** ends with the others'. The table is hashed with the world, so it shows at the first
+  comparison of signed frames, and a player who is alone with it takes the others' world; agreement starts again from the table
+  in there. With only one other player there is nobody else to ask, and that one's table counts (divergence.md 4.5c)
+  [V: `a_player_told_a_wrong_table_of_roles_ends_with_the_others_table`].
 - **Who is a forger:** a claim over another member (`Admit`, `Return`, a kick, another's departure, `SetStanding`) by a member
   without the right for it does nothing. Its author goes as well, unless they are `named`, or the claim carries the entry
   that gave them the right (`gov::with_proof`). That entry is of this line, stamped no later than the claim, by somebody else

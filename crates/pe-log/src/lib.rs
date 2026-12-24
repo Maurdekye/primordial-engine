@@ -98,6 +98,8 @@ struct Chain {
     by_seq: BTreeMap<u64, Vec<EntryRef>>,
     /// (The trim) The highest seq pruned ([`ChainLog::prune`]), 0 before any.
     floor: u64,
+    /// [`ChainLog::served_floor`].
+    served_floor: u64,
     /// Seq 1's nonce, kept once seq 1 is pruned ([`ChainLog::nonce`]).
     nonce: Option<[u8; 32]>,
     /// The highest stamp among the pruned entries ([`ChainLog::high_through`]).
@@ -272,6 +274,12 @@ impl ChainLog {
     /// keeps what later reads need below it: seq 1's nonce, the highest stamp, and a checkpoint of (seq, stamp). False
     /// if it isn't held.
     pub fn prune(&mut self, key: &ChainKey, id: &EntryRef) -> bool {
+        self.prune_as(key, id, true)
+    }
+
+    /// [`ChainLog::prune`]; `served` is false for an entry that no world has stepped, since its author was no member any
+    /// more. [`ChainLog::served_floor`] doesn't count it.
+    pub fn prune_as(&mut self, key: &ChainKey, id: &EntryRef, served: bool) -> bool {
         let Some(chain) = self.chains.get_mut(key) else { return false };
         let Some(e) = chain.by_id.remove(id) else { return false };
         let (seq, stamp) = (e.entry.seq, e.entry.stamp);
@@ -285,6 +293,9 @@ impl ChainLog {
             chain.floor_id = Some(*id);
         }
         chain.floor = chain.floor.max(seq);
+        if served {
+            chain.served_floor = chain.served_floor.max(seq);
+        }
         if let Some(n) = e.entry.nonce {
             chain.nonce = Some(n);
         }
@@ -313,6 +324,7 @@ impl ChainLog {
             && seq < c.floor
         {
             c.floor = seq;
+            c.served_floor = c.served_floor.min(seq);
             c.floor_id = id;
             c.pruned_high = high;
             c.checkpoints.retain(|s, _| *s <= seq);
@@ -344,6 +356,31 @@ impl ChainLog {
     /// The chain's floor: the highest seq pruned, 0 before any.
     pub fn floor(&self, key: &ChainKey) -> u64 {
         self.chains.get(key).map_or(0, |c| c.floor)
+    }
+
+    /// The highest seq pruned of an entry that worlds have stepped ([`ChainLog::prune_as`]), 0 before any: a world whose head is
+    /// here lacks nothing of what was pruned, however far the floor lies above it.
+    pub fn served_floor(&self, key: &ChainKey) -> u64 {
+        self.chains.get(key).map_or(0, |c| c.served_floor)
+    }
+
+    /// The author's membership below what memory holds is another now: `seq` is the highest pruned one that worlds have stepped.
+    pub fn set_served_floor(&mut self, key: &ChainKey, seq: u64) {
+        if let Some(c) = self.chains.get_mut(key) {
+            c.served_floor = seq.min(c.floor);
+        }
+    }
+
+    /// The first entry pruned of the chain that is still noted, and its stamp.
+    pub fn first_pruned(&self, key: &ChainKey) -> Option<(u64, Frame)> {
+        self.chains.get(key)?.checkpoints.first_key_value().map(|(seq, at)| (*seq, *at))
+    }
+
+    /// The highest frame the last pruned entry stamped at or below `at` can have: at most [`CHECKPOINT_SPAN`] past the
+    /// checkpoint before it. `None` where none is noted that low.
+    pub fn last_pruned_by(&self, key: &ChainKey, at: Frame) -> Option<Frame> {
+        let noted = self.chains.get(key)?.checkpoints.values().rev().find(|c| **c <= at)?;
+        Some(at.min(Frame(noted.0.saturating_add(CHECKPOINT_SPAN))))
     }
 
     /// The linked entry at the chain's floor ([`ChainLog::lower_floor`]'s or the last pruned one), if known.
