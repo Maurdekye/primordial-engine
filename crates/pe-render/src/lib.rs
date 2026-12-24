@@ -43,6 +43,7 @@ pub mod gpu;
 pub mod graph_frame;
 pub mod groups;
 pub mod hands;
+mod images;
 mod instances;
 pub mod kept;
 pub mod keyboard;

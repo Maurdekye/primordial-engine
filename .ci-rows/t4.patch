@@ -1,0 +1,13 @@
+diff --git a/crates/pe-agree/src/node.rs b/crates/pe-agree/src/node.rs
+index 7f0514b06df65d22a507fe7a28c51b419fe6fcb8..493d8876f87ce7d4d004d49ea6faec942a3ef8b8 100644
+--- a/crates/pe-agree/src/node.rs
++++ b/crates/pe-agree/src/node.rs
+@@ -5049,7 +5049,7 @@ impl Node {
+                 job.missing += 1;
+             }
+             let Some(low) = self.log.low_stamp(&job.key, job.missing) else { return true };
+-            job.at = self.first_on_disk(job.at.max(low), self.kept_from);
++            job.at = job.at.max(low);
+             if job.at >= self.kept_from {
+                 return true;
+             }

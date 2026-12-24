@@ -14,17 +14,19 @@
 //!   a job while it hasn't. A joiner's world is empty until the cut's state arrives, so a miss is never final
 //!   (@engine-architect's M1 on S4). Until it is found (and in the ball pit, always) the panel isn't shown, and a job
 //!   says that spawning needs the plane.
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::api::{ApiShared, Ports};
 use pe_seams::MemberKey;
 use pe_seams::world_api::{
     ApiError, ApplyOpts, Caller, ConnectionId, Cursor, Filter, ObjRef, ObjectId, ObjectView, Outcome, Producer,
     ProducerKind, Query, RefusalCode, Scope, Selector, Status, Transaction, TxId, WorldApi,
 };
+use pe_world::WorldSnapshot;
 use serde_json::{Value, json};
 
 /// What a button or the console spawns: the plane's templates (pe-world `preset::plane_names`).
@@ -165,6 +167,10 @@ pub enum Job {
     AddHome(String, Transaction),
     /// Clear only the surviving roots added through AddHome in this session.
     ClearHome,
+    /// Delete everything this player made, wherever it is, in any world: an admin's, from Kin.
+    ClearOf(MemberKey),
+    /// Count what [`Job::ClearOf`] would delete, for its question.
+    CountOf(MemberKey),
     /// Set the world's shape limit (`/World settings`' `Limits.max_shapes`, world-model.md 7.1): an ordinary edit,
     /// so every member switches at its frame.
     Limit(u32),
@@ -172,6 +178,9 @@ pub enum Job {
     /// or without `/Spawned`.
     Tx(String, Transaction),
 }
+
+/// How many things of whose a [`Job::CountOf`] found.
+pub type Counted = (MemberKey, usize);
 
 /// How often the worker looks for `/Spawned` while it hasn't found it.
 pub const LOOK_AGAIN: std::time::Duration = std::time::Duration::from_millis(500);
@@ -234,6 +243,10 @@ struct State {
     /// The last job's result, for the panel and the console.
     status: Option<String>,
     clear_status: Option<String>,
+    /// What became of the last [`Job::ClearOf`], until Kin takes it.
+    of_status: Option<String>,
+    /// The last [`Job::CountOf`]'s answer, until Kin takes it.
+    counted: Option<Counted>,
     /// Jobs queued and not yet done.
     pending: usize,
     /// Console spawns so far, for their row.
@@ -245,10 +258,10 @@ struct State {
 /// The current session's spawner: a slot, since each session has its own over its own pe-api (app.md 4.1).
 static INSTALLED: Mutex<Option<Arc<Spawner>>> = Mutex::new(None);
 
-/// The session's spawner over `api`, as `member`: a worker thread, and the handle the menu and the console use. It
+/// The session's spawner over `ports`, as `member`: a worker thread, and the handle the menu and the console use. It
 /// takes the place of any spawner installed before, which the caller has stopped ([`uninstall_if`]).
-pub fn install(api: Arc<dyn WorldApi>, member: MemberKey) -> Option<Arc<Spawner>> {
-    let s = Spawner::start(api, member)?;
+pub fn install(ports: &Ports, member: MemberKey) -> Option<Arc<Spawner>> {
+    let s = Spawner::start(ports, member)?;
     *INSTALLED.lock().unwrap_or_else(|e| e.into_inner()) = Some(s.clone());
     Some(s)
 }
@@ -274,7 +287,8 @@ pub fn uninstall_if(mine: &Arc<Spawner>) -> bool {
 
 impl Spawner {
     /// A spawner and its worker, not installed (for a test, or a second world).
-    pub fn start(api: Arc<dyn WorldApi>, member: MemberKey) -> Option<Arc<Spawner>> {
+    pub fn start(ports: &Ports, member: MemberKey) -> Option<Arc<Spawner>> {
+        let (api, world) = (ports.api(), ports.shared.clone());
         let (tx, rx) = channel();
         let state = Arc::new(Mutex::new(State::default()));
         let stop = Arc::new(AtomicBool::new(false));
@@ -284,8 +298,9 @@ impl Spawner {
             Box::new(move || limits_now(&*api, &caller))
         };
         let (st, halt) = (state.clone(), stop.clone());
-        let started =
-            std::thread::Builder::new().name("pe-spawn".into()).spawn(move || work(&*api, &caller, &rx, &st, &halt));
+        let started = std::thread::Builder::new()
+            .name("pe-spawn".into())
+            .spawn(move || work(&*api, &world, &caller, &rx, &st, &halt));
         let worker = match started {
             Ok(h) => h,
             Err(e) => {
@@ -335,6 +350,8 @@ impl Spawner {
         st.status = Some(match &job {
             Job::Spawn(k, _) => format!("{}: spawning…{queued}", k.name()),
             Job::Clear | Job::ClearHome => format!("Clearing…{queued}"),
+            Job::ClearOf(k) => format!("Deleting what {} brought…{queued}", crate::leave::player(*k)),
+            Job::CountOf(k) => format!("Counting what {} brought…{queued}", crate::leave::player(*k)),
             Job::Limit(n) => format!("Shape limit {n}: setting…{queued}"),
             Job::Tx(what, _) | Job::AddHome(what, _) => format!("{what}…{queued}"),
         });
@@ -346,6 +363,16 @@ impl Spawner {
 
     pub(crate) fn clear_status(&self) -> Option<String> {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).clear_status.clone()
+    }
+
+    /// What became of the last [`Job::ClearOf`], once.
+    pub(crate) fn take_of_status(&self) -> Option<String> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).of_status.take()
+    }
+
+    /// The last [`Job::CountOf`]'s answer, once.
+    pub(crate) fn take_counted(&self) -> Option<Counted> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).counted.take()
     }
 
     /// Whether the panel should show: `/Spawned` has been found.
@@ -612,7 +639,14 @@ pub fn clear_tx(ids: &[String]) -> Transaction {
     serde_json::from_value(json!({"label": "Clear spawned", "ops": ops})).expect("a clear is a transaction")
 }
 
-fn work(api: &dyn WorldApi, c: &Caller, rx: &Receiver<Job>, state: &Mutex<State>, stop: &AtomicBool) {
+fn work(
+    api: &dyn WorldApi,
+    world: &ApiShared,
+    c: &Caller,
+    rx: &Receiver<Job>,
+    state: &Mutex<State>,
+    stop: &AtomicBool,
+) {
     use std::sync::mpsc::RecvTimeoutError;
     let mut found = false;
     let mut told = false;
@@ -665,6 +699,12 @@ fn work(api: &dyn WorldApi, c: &Caller, rx: &Receiver<Job>, state: &Mutex<State>
             },
             Job::AddHome(what, tx) => home.add(api, c, what, tx),
             Job::ClearHome => home.clear(api, c),
+            Job::ClearOf(k) => clear_with(api, c, &ApplyOpts::default(), CLEAR_ROUNDS, Whose::Of(world, *k)),
+            Job::CountOf(k) => {
+                let n = made_by(&world.newest(), *k).0.len();
+                state.lock().unwrap_or_else(|e| e.into_inner()).counted = Some((*k, n));
+                format!("What {} brought: {n}", crate::leave::player(*k))
+            }
             _ if !look(&mut found) => "This world has no Spawned folder: spawning needs the test course".into(),
             Job::Spawn(k, at) => said(k.name(), paced(api, c, &spawn_tx(*k, *at), &ApplyOpts::default())),
             Job::Clear => clear(api, c),
@@ -680,6 +720,9 @@ fn work(api: &dyn WorldApi, c: &Caller, rx: &Receiver<Job>, state: &Mutex<State>
         st.pending = st.pending.saturating_sub(1);
         if matches!(job, Job::Clear | Job::ClearHome) {
             st.clear_status = Some(said.clone());
+        }
+        if matches!(job, Job::ClearOf(_)) {
+            st.of_status = Some(said.clone());
         }
         st.status = Some(said);
     }
@@ -818,8 +861,9 @@ fn has_spawned(api: &dyn WorldApi, c: &Caller) -> Result<(), String> {
     }
 }
 
-/// Every id of `/Spawned`'s children, page by page.
-fn children(api: &dyn WorldApi, c: &Caller) -> Result<Vec<String>, String> {
+/// Every id of `/Spawned`'s children, page by page; with `own` only of those `c`'s member made.
+fn children(api: &dyn WorldApi, c: &Caller, own: bool) -> Result<Vec<String>, String> {
+    let me = own.then(|| serde_json::to_value(c.member).unwrap_or_default());
     let mut ids = Vec::new();
     let mut cursor: Option<Value> = None;
     loop {
@@ -831,10 +875,10 @@ fn children(api: &dyn WorldApi, c: &Caller) -> Result<Vec<String>, String> {
         let r = api.query(c, &q).map_err(|e| format!("{e:?}"))?;
         let v = serde_json::to_value(&r).map_err(|e| e.to_string())?;
         let page = v["objects"].as_array().map_or_else(Vec::new, |o| {
-            o.iter().filter_map(|o| o["id"].as_str().map(str::to_string)).collect::<Vec<_>>()
+            o.iter().filter_map(|o| Some((o["id"].as_str()?.to_string(), o["creator"].clone()))).collect::<Vec<_>>()
         });
         let empty = page.is_empty();
-        ids.extend(page);
+        ids.extend(page.into_iter().filter(|(_, by)| me.as_ref().is_none_or(|me| me == by)).map(|(id, _)| id));
         match v.get("more").filter(|m| !m.is_null()) {
             Some(m) if !empty => cursor = Some(m.clone()),
             _ => return Ok(ids),
@@ -842,7 +886,41 @@ fn children(api: &dyn WorldApi, c: &Caller) -> Result<Vec<String>, String> {
     }
 }
 
-/// Delete `/Spawned`'s children: everyone's, as built (app.md 4.2). A batch refused because another player holds
+/// Whose things a clear takes.
+#[derive(Clone, Copy)]
+enum Whose<'a> {
+    /// Everyone's under `/Spawned`.
+    Everyone,
+    /// The author's own under `/Spawned`.
+    Own,
+    /// This player's, wherever they are in the newest world of these ports.
+    Of(&'a ApiShared, MemberKey),
+}
+
+/// The topmost things `who` made in `world`, wherever they are, and those of them that stay: with something in it that
+/// somebody else made, a thing stays whole. What world logic made, such as a script's parts, is nobody's. Goes over the
+/// whole world once, off the frame's thread and only when an admin asks.
+fn made_by(world: &WorldSnapshot, who: MemberKey) -> (Vec<String>, BTreeSet<String>) {
+    let info = |id: pe_seams::ObjectId| world.info(id).map(|o| (id, (o.parent, o.creator)));
+    let all: BTreeMap<_, _> = world.all().into_iter().filter_map(info).collect();
+    let above = |id: pe_seams::ObjectId| std::iter::successors(Some(id), |i| all.get(i).and_then(|o| o.0));
+    let theirs = |id: &pe_seams::ObjectId| all.get(id).is_some_and(|o| o.1 == who);
+    let tops = all.iter().filter(|(id, o)| theirs(id) && !o.0.is_some_and(|p| theirs(&p)));
+    // Everything above what somebody else made has something of someone else's in it.
+    let mut mixed = BTreeSet::new();
+    for (id, _) in all.iter().filter(|(_, o)| o.1 != who && !o.1.is_logic()) {
+        for up in above(*id).skip(1) {
+            if !mixed.insert(up) {
+                break;
+            }
+        }
+    }
+    let (stay, go): (Vec<_>, Vec<_>) = tops.map(|(id, _)| *id).partition(|id| mixed.contains(id));
+    let text = |id: pe_seams::ObjectId| ObjectId::from(id).to_string();
+    (go.into_iter().map(text).collect(), stay.into_iter().map(text).collect())
+}
+
+/// Delete `/Spawned`'s children: everyone's, or `own` alone for a guest (app.md 4.2). A batch refused because another player holds
 /// something in it (pe-world refuses that delete, `Held`; the author's own holds end with the delete) is sent again
 /// without the held one, which is left (@world-model's M1 on S4).
 ///
@@ -850,24 +928,46 @@ fn children(api: &dyn WorldApi, c: &Caller) -> Result<Vec<String>, String> {
 /// the wait) is sent all the same: the clear goes on with the next batch, and doesn't send those ids again. Before
 /// the friend test 11-27's fix it stopped there, after the first 32 (@coordinator-opus).
 fn clear(api: &dyn WorldApi, c: &Caller) -> String {
-    clear_with(api, c, &ApplyOpts::default(), CLEAR_ROUNDS)
+    let own = !crate::may::May::here(Some(c.member.into())).others;
+    let whose = if own { Whose::Own } else { Whose::Everyone };
+    clear_with(api, c, &ApplyOpts::default(), CLEAR_ROUNDS, whose)
 }
 
 /// [`clear`] with `opts` and at most `rounds` rounds (a test's dry run takes one: nothing is removed between rounds).
-fn clear_with(api: &dyn WorldApi, c: &Caller, opts: &ApplyOpts, rounds: usize) -> String {
+fn clear_with(api: &dyn WorldApi, c: &Caller, opts: &ApplyOpts, rounds: usize, whose: Whose) -> String {
+    let own = matches!(whose, Whose::Own);
+    let what = match whose {
+        Whose::Of(_, k) => format!("What {} brought", crate::leave::player(k)),
+        _ => "Clear".into(),
+    };
     type Answer = Result<Outcome, pe_seams::world_api::ApiError>;
     let (mut removed, mut queued) = (0, 0);
-    let (mut held, mut sent) = (BTreeSet::new(), BTreeSet::new());
+    // What stays: held, or with something in it that isn't the guest's to delete.
+    let (mut held, mut full, mut sent) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
     let status = |r: &Answer| r.as_ref().ok().map(|o| o.status);
-    // The index of the delete a `Held` refusal names, within its batch (pe-api's `op`).
+    // The index of the delete a refusal of one object names, within its batch (pe-api's `op`).
     let held_at = |r: &Answer| match r {
-        Ok(Outcome { refusal: Some(f), .. }) if f.code == RefusalCode::Held => Some(f.op.map(|k| k as usize)),
+        Ok(Outcome { refusal: Some(f), .. }) if f.code == RefusalCode::Held => Some((f.op.map(|k| k as usize), true)),
+        Ok(Outcome { refusal: Some(f), .. }) if own && f.code == RefusalCode::NotPermitted => {
+            Some((f.op.map(|k| k as usize), false))
+        }
         _ => None,
     };
     for _ in 0..rounds {
-        let ids: Vec<String> = match children(api, c) {
-            Ok(ids) => ids.into_iter().filter(|id| !held.contains(id) && !sent.contains(id)).collect(),
-            Err(e) => return format!("Clear: couldn't read Spawned ({e})"),
+        let found = match whose {
+            Whose::Of(world, k) => {
+                let (go, stay) = made_by(&world.newest(), k);
+                full.extend(stay);
+                Ok(go)
+            }
+            _ => children(api, c, own),
+        };
+        let ids: Vec<String> = match found {
+            Ok(ids) => {
+                let done = |id: &String| held.contains(id) || full.contains(id) || sent.contains(id);
+                ids.into_iter().filter(|id| !done(id)).collect()
+            }
+            Err(e) => return format!("{what}: couldn't read what is here ({e})"),
         };
         if ids.is_empty() {
             break;
@@ -879,29 +979,31 @@ fn clear_with(api: &dyn WorldApi, c: &Caller, opts: &ApplyOpts, rounds: usize) -
                 match (status(&r), held_at(&r)) {
                     (Some(Status::Accepted | Status::Settled), _) => removed += batch.len(),
                     (Some(Status::Queued), _) => queued += batch.len(),
-                    // The held one stays; the rest go again.
-                    (_, Some(Some(k))) if k < batch.len() => {
-                        held.insert(batch.remove(k));
+                    // That one stays; the rest go again.
+                    (_, Some((Some(k), hand))) if k < batch.len() => {
+                        let stays = if hand { &mut held } else { &mut full };
+                        stays.insert(batch.remove(k));
                         continue;
                     }
-                    // A hold the refusal doesn't place: one at a time.
+                    // One the refusal doesn't place: one at a time.
                     (_, Some(_)) => {
                         for id in std::mem::take(&mut batch) {
                             let one = paced(api, c, &clear_tx(std::slice::from_ref(&id)), opts);
                             match (status(&one), held_at(&one)) {
                                 (Some(Status::Accepted | Status::Settled), _) => removed += 1,
                                 (Some(Status::Queued), _) => queued += 1,
-                                (_, Some(_)) => {
-                                    held.insert(id);
+                                (_, Some((_, hand))) => {
+                                    let stays = if hand { &mut held } else { &mut full };
+                                    stays.insert(id);
                                     continue;
                                 }
-                                _ => return said("Clear", one),
+                                _ => return said(&what, one),
                             }
                             sent.insert(id);
                         }
                         continue;
                     }
-                    _ => return said("Clear", r),
+                    _ => return said(&what, r),
                 }
                 sent.extend(std::mem::take(&mut batch));
             }
@@ -912,11 +1014,25 @@ fn clear_with(api: &dyn WorldApi, c: &Caller, opts: &ApplyOpts, rounds: usize) -
     } else {
         String::new()
     };
-    match (removed + queued, held.len()) {
-        (0, 0) => "Nothing to clear".into(),
-        (_, 0) => format!("Cleared {removed}{behind}"),
-        (_, k) => format!("Cleared {removed}{behind}, {k} held"),
+    if removed + queued + held.len() + full.len() == 0 {
+        return match whose {
+            Whose::Everyone => "Nothing to clear".into(),
+            Whose::Own => "Nothing of yours to clear".into(),
+            Whose::Of(..) => format!("{what}: nothing is here"),
+        };
     }
+    let mut said = match whose {
+        Whose::Everyone => format!("Cleared {removed}{behind}"),
+        Whose::Own => format!("Cleared {removed} of yours{behind}"),
+        Whose::Of(..) => format!("{what}: deleted {removed}{behind}"),
+    };
+    if !held.is_empty() {
+        said += &format!(", {} held", held.len());
+    }
+    if !full.is_empty() {
+        said += &format!(", {} left with something of someone else's in it", full.len());
+    }
+    said
 }
 
 /// `api.apply`, asked again after each `rate_limited` answer once its `retry_after_ms` (at most [`RATE_WAIT_MAX`]) has
@@ -1096,7 +1212,7 @@ mod tests {
     fn every_spawn_is_accepted_on_the_plane_and_the_pit_has_no_spawned() {
         let me = MemberKey([1; 32]);
         let (api, c) = (plane_api(me, true), person(me));
-        assert_eq!(children(&*api, &c), Ok(vec![]), "the plane starts with nothing spawned");
+        assert_eq!(children(&*api, &c, false), Ok(vec![]), "the plane starts with nothing spawned");
         let dry = ApplyOpts { mode: pe_seams::world_api::Mode::DryRun, ..Default::default() };
         for k in Kind::ALL {
             let at = in_front([0.0, 1.6, 0.0], [0.0, 0.0, -1.0], k, &[]);
@@ -1119,7 +1235,7 @@ mod tests {
         let facts =
             crate::api::Facts { world_name: "Plane".into(), line, rate: pe_seams::SimRate::DEFAULT, me: Some(me) };
         let ports = crate::api::Ports::new(empty.snapshot(pe_seams::Frame(0)), facts, || {});
-        let s = Spawner::start(ports.api(), me).expect("the worker");
+        let s = Spawner::start(&ports, me).expect("the worker");
         std::thread::sleep(LOOK_AGAIN * 2);
         assert!(!s.available(), "no Spawned in the empty world");
         let mut w = pe_world::preset::plane_on(line, 5, pe_world::BlobStore::default(), pe_seams::Pos::ORIGIN);
@@ -1148,7 +1264,7 @@ mod tests {
         // No simulation drains these ports; the worker still runs jobs at the change rate, so some are left at the stop.
         let ports = crate::api::Ports::new(w.snapshot(pe_seams::Frame(4)), facts, || {});
         // Not installed: the process's slot is the session tests' too, and they run in parallel.
-        let s = Spawner::start(ports.api(), me).expect("the worker");
+        let s = Spawner::start(&ports, me).expect("the worker");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while !s.available() && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(20));
@@ -1280,14 +1396,105 @@ mod tests {
             crate::api::Facts { world_name: "Plane".into(), line, rate: pe_seams::SimRate::DEFAULT, me: Some(ka) };
         let api = crate::api::Ports::new(w.snapshot(pe_seams::Frame(4)), facts, || {}).api();
         let (a, dry) = (person(ka), ApplyOpts { mode: pe_seams::world_api::Mode::DryRun, ..Default::default() });
-        assert_eq!(children(&*api, &a).unwrap().len(), 3);
-        assert_eq!(clear_with(&*api, &a, &dry, 1), "Cleared 2, 1 held");
+        assert_eq!(children(&*api, &a, false).unwrap().len(), 3);
+        assert_eq!(clear_with(&*api, &a, &dry, 1, Whose::Everyone), "Cleared 2, 1 held");
         // Unheld, all three go in one batch.
         w.set_claim(copies[1], pe_world::Claim { member: ka, ..claim }).unwrap();
         let facts =
             crate::api::Facts { world_name: "Plane".into(), line, rate: pe_seams::SimRate::DEFAULT, me: Some(ka) };
         let api = crate::api::Ports::new(w.snapshot(pe_seams::Frame(4)), facts, || {}).api();
-        assert_eq!(clear_with(&*api, &a, &dry, 1), "Cleared 3", "A's own hold ends with the delete");
+        assert_eq!(clear_with(&*api, &a, &dry, 1, Whose::Everyone), "Cleared 3", "A's own hold ends with the delete");
+        // A guest's takes only what they made.
+        assert_eq!(clear_with(&*api, &a, &dry, 1, Whose::Own), "Cleared 3 of yours");
+        assert_eq!(clear_with(&*api, &person(kb), &dry, 1, Whose::Own), "Nothing of yours to clear");
+        // An admin deletes what one player made: what stands alone, not what holds something of somebody else's.
+        let mut other = EntryBuilder::on_line(&keys, 1, line);
+        let (_, spare) = (copies.remove(0), copies.remove(0));
+        for (f, parent) in [(5, spawned), (6, copies[0])] {
+            let (source, parent) = (Target::Existing(template), Target::Existing(parent));
+            let t = pe_world::edit::Transaction {
+                inline: vec![],
+                actor: Actor::Person,
+                label: None,
+                preconditions: vec![],
+                ops: vec![Op::Copy { source, new: 0, parent, index: None, size: 1 }],
+                blobs: vec![],
+            };
+            let e = other.next(pe_seams::Class::Edit, pe_seams::Frame(f), bytes::Bytes::from(t.encode()));
+            assert!(matches!(w.apply_edit(pe_seams::Frame(f), &e).0, pe_seams::Outcome::Applied { .. }));
+        }
+        w.set_claim(spare, pe_world::Claim { member: kb, ..claim }).unwrap();
+        w.set_frame(pe_seams::Frame(7));
+        let facts =
+            crate::api::Facts { world_name: "Plane".into(), line, rate: pe_seams::SimRate::DEFAULT, me: Some(kb) };
+        let ports = crate::api::Ports::new(w.snapshot(pe_seams::Frame(7)), facts, || {});
+        let (api, world) = (ports.api(), &ports.shared);
+        let (go, stay) = made_by(&world.newest(), ka);
+        assert_eq!(
+            (go.len(), stay),
+            (2, BTreeSet::from([ObjectId::from(copies[0]).to_string()])),
+            "one of A's holds a box of B's"
+        );
+        // B's own box, and the one inside A's.
+        let (go, stay) = made_by(&world.newest(), kb);
+        assert_eq!((go.len(), stay.len()), (2, 0));
+        let said = clear_with(&*api, &a, &dry, 1, Whose::Of(world, ka));
+        assert!(said.ends_with(" brought: deleted 1, 1 held, 1 left with something of someone else's in it"), "{said}");
+    }
+
+    /// How long the count behind Delete all takes beside many things, off the frame's thread: a measurement.
+    #[test]
+    #[ignore = "a measurement"]
+    fn how_long_counting_what_somebody_brought_takes() {
+        use pe_seams::test_util::{EntryBuilder, TestKeys};
+        use pe_world::edit::{Actor, Op, Target};
+        use pe_world::preset::{Preset, Session, find, m1_session, plane_names as n};
+        let keys = TestKeys::new(3, 1);
+        let (ka, line) = (keys.key(0), pe_seams::LineId(pe_seams::Hash([7; 32])));
+        let s = Session {
+            seed: 5,
+            origin: pe_seams::Pos::ORIGIN,
+            preset: Preset::Plane,
+            line,
+            rate: pe_seams::SimRate::DEFAULT,
+            gravity: pe_world::GRAVITY,
+            agree: b"settings".to_vec(),
+            members: vec![(ka, pe_world::perm::ADMIN | pe_world::perm::EDITOR)],
+        };
+        let mut w = m1_session(&s, pe_world::BlobStore::default()).expect("the plane");
+        let (template, spawned) = (find(&w, n::BOX).unwrap(), find(&w, n::SPAWNED).unwrap());
+        let mut author = EntryBuilder::on_line(&keys, 0, line);
+        let mut there = 0;
+        for (f, many) in [(1, 1_000), (2, 3_000)] {
+            let copy = |new| Op::Copy {
+                source: Target::Existing(template),
+                new,
+                parent: Target::Existing(spawned),
+                index: None,
+                size: 1,
+            };
+            let t = pe_world::edit::Transaction {
+                inline: vec![],
+                actor: Actor::Person,
+                label: None,
+                preconditions: vec![],
+                ops: (0..many).map(copy).collect(),
+                blobs: vec![],
+            };
+            let e = author.next(pe_seams::Class::Edit, pe_seams::Frame(f), bytes::Bytes::from(t.encode()));
+            let r = w.apply_edit(pe_seams::Frame(f), &e).0;
+            assert!(matches!(r, pe_seams::Outcome::Applied { .. }), "{r:?}");
+            there += many;
+            w.set_frame(pe_seams::Frame(f + 1));
+            let facts =
+                crate::api::Facts { world_name: "Plane".into(), line, rate: pe_seams::SimRate::DEFAULT, me: Some(ka) };
+            let world = crate::api::Ports::new(w.snapshot(pe_seams::Frame(f + 1)), facts, || {}).shared;
+            for _ in 0..3 {
+                let start = std::time::Instant::now();
+                let (go, _) = made_by(&world.newest(), ka);
+                println!("{there} things: {} counted in {:.1} ms", go.len(), start.elapsed().as_secs_f64() * 1e3);
+            }
+        }
     }
 
     #[test]
@@ -1502,10 +1709,10 @@ mod tests {
             crate::api::Facts { world_name: "Plane".into(), line, rate: pe_seams::SimRate::DEFAULT, me: Some(ka) };
         let api = crate::api::Ports::new(w.snapshot(pe_seams::Frame(2)), facts, || {}).api();
         let a = person(ka);
-        let roots = children(&*api, &a).unwrap();
+        let roots = children(&*api, &a, false).unwrap();
         assert_eq!(roots.len(), ROOTS, "every root, past one page");
         let behind = Behind { inner: api, deleted: Mutex::new(vec![]) };
-        let said = clear_with(&behind, &a, &ApplyOpts::default(), CLEAR_ROUNDS);
+        let said = clear_with(&behind, &a, &ApplyOpts::default(), CLEAR_ROUNDS, Whose::Everyone);
         let mut deleted = behind.deleted.into_inner().unwrap();
         deleted.sort();
         let mut want = roots;

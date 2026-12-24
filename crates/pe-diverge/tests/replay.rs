@@ -417,7 +417,7 @@ mod lamp {
             let toolchain = pe_logic::build::Toolchain::current().unwrap_or_else(|e| panic!("{e}"));
             let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../pe-logic/tests/scripts/lamp");
             let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("scripts");
-            pe_logic::build::build(&toolchain, &dir, &pe_logic::build::engine_sdk(), &target, true)
+            pe_logic::build::build(&toolchain, &dir, &pe_logic::build::engine_sdk(), &target)
                 .unwrap_or_else(|e| panic!("{e}"))
         })
     }

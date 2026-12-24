@@ -86,8 +86,7 @@ fn load(name: &str) -> (Script, Manifest) {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("scripts").join(name);
         let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("scripts");
         let tools = pe_logic::build::Toolchain::current().unwrap();
-        pe_logic::build::build(&tools, &dir, &pe_logic::build::engine_sdk(), &target, true)
-            .unwrap_or_else(|e| panic!("{e}"))
+        pe_logic::build::build(&tools, &dir, &pe_logic::build::engine_sdk(), &target).unwrap_or_else(|e| panic!("{e}"))
     });
     let s = Settings::default();
     let script = Script::load(&runtime::engine(&s).unwrap(), s, wasm).unwrap();

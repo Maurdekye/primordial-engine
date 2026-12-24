@@ -48,7 +48,7 @@ fn lamp_with(root: &Path, before: &str, after: &str) -> Vec<u8> {
 
 fn author_module(archive: &[u8], root: &Path) -> pe_core::Hash {
     let s = Settings::default();
-    let wasm = build_archive(&tc(), archive, &engine_sdk(), &root.join("author-w"), &root.join("author-t"), true)
+    let wasm = build_archive(&tc(), archive, &engine_sdk(), &root.join("author-w"), &root.join("author-t"))
         .unwrap_or_else(|e| panic!("{e}"));
     Script::load(&engine(&s).unwrap(), s, &wasm).unwrap().module_hash()
 }
@@ -60,7 +60,7 @@ fn for_row(
     expected: pe_core::Hash,
 ) -> Result<Script, pe_logic::build::Failed> {
     let s = Settings::default();
-    build_for_row(tc, archive, &engine_sdk(), &root.join("w"), &root.join("t"), true, &engine(&s).unwrap(), s, expected)
+    build_for_row(tc, archive, &engine_sdk(), &root.join("w"), &root.join("t"), &engine(&s).unwrap(), s, expected)
 }
 
 #[test]
@@ -94,7 +94,7 @@ fn a_compile_error_is_reported_at_once() {
 fn a_local_failure_is_retried_twice_before_it_is_reported() {
     let root = scratch("local");
     let archive = pack(&lamp_dir()).unwrap();
-    let gone = Toolchain { cargo: root.join("no-such-cargo"), rustc: root.join("no-such-rustc") };
+    let gone = Toolchain { rustc: root.join("no-such-rustc") };
     let f = for_row(&archive, &root, &gone, pe_core::Hash::of("x", b"")).err().expect("a local failure");
     assert_eq!((f.reason, f.attempts), (FailReason::Local, 3), "{}", f.detail);
 }
@@ -116,7 +116,7 @@ fn a_raised_compiler_limit_is_refused_before_the_build() {
     {
         let root = scratch(tag);
         let archive = lamp_with(&root, attr, "");
-        match build_archive(&tc(), &archive, &engine_sdk(), &root.join("w"), &root.join("t"), true) {
+        match build_archive(&tc(), &archive, &engine_sdk(), &root.join("w"), &root.join("t")) {
             Err(BuildError::Refused(e)) => assert!(e.contains("limit"), "{tag}: {e}"),
             other => panic!("{tag}: {other:?}"),
         }
@@ -146,7 +146,7 @@ fn a_rustc_failure_is_compile_only_with_an_error_at_a_place_in_the_source() {
         r(vec![diag("error", "cannot find value `x`", at), diag("error", "aborting", None)]),
         FailReason::Compile
     );
-    // No diagnostic (cargo failed first, a killed compiler), only a warning, or an error at no place: Local.
+    // No diagnostic (a killed compiler), only a warning, or an error at no place: Local.
     assert_eq!(r(vec![]), FailReason::Local);
     assert_eq!(r(vec![diag("warning", "unused", at)]), FailReason::Local);
     assert_eq!(r(vec![diag("error", "could not write the output", None)]), FailReason::Local);
@@ -180,7 +180,7 @@ fn rustcs_diagnostics_come_back_parsed_with_the_scripts_own_file_names() {
     let root = scratch("diagnostics");
     let archive = lamp_with(&root, "", "\npub fn broken() -> u32 { no_such_name }\n");
     let lines = std::fs::read_to_string(lamp_dir().join("src/lib.rs")).unwrap().lines().count() as u32;
-    match build_archive(&tc(), &archive, &engine_sdk(), &root.join("w"), &root.join("t"), true) {
+    match build_archive(&tc(), &archive, &engine_sdk(), &root.join("w"), &root.join("t")) {
         Err(BuildError::Rustc { text, diagnostics, .. }) => {
             let e = diagnostics.iter().find(|d| d.level == "error").unwrap_or_else(|| panic!("{diagnostics:?}"));
             assert_eq!(e.code.as_deref(), Some("E0425"), "{e:?}");
@@ -222,7 +222,6 @@ fn the_authors_commit_is_the_archive_and_the_module_every_attester_builds() {
         &engine_sdk(),
         &root.join("aw"),
         &root.join("at"),
-        true,
         &e,
         s,
         AUTHOR_MAX_BUILD,
@@ -246,7 +245,6 @@ fn a_build_slower_than_the_authors_margin_is_not_committed() {
         &engine_sdk(),
         &root.join("w"),
         &root.join("t"),
-        true,
         &e,
         s,
         std::time::Duration::ZERO,
@@ -277,7 +275,7 @@ fn a_clean_rebuild_deletes_only_what_the_service_wrote() {
 fn a_half_deleted_script_folder_is_cleaned_up_and_a_strangers_never() {
     let root = scratch("half-deleted");
     let archive = pack(&lamp_dir()).unwrap();
-    let build = |work: &Path| build_archive(&tc(), &archive, &engine_sdk(), work, &root.join("t"), true);
+    let build = |work: &Path| build_archive(&tc(), &archive, &engine_sdk(), work, &root.join("t"));
     let work = root.join("w");
     let module = build(&work).unwrap_or_else(|e| panic!("{e}"));
     let toml = work.join("script/Cargo.toml");
@@ -318,11 +316,10 @@ fn a_locked_file_inside_the_script_is_a_local_failure() {
     std::fs::write(&lib, format!("{src}\npub const TABLE: &str = include_str!(\"table.rs\");\n")).unwrap();
     let archive = pack(&dir).unwrap();
     // Unpacked and built once, so `w/script` is the service's; then rebuilt into a fresh target with the file held.
-    build_archive(&tc(), &archive, &engine_sdk(), &root.join("w"), &root.join("t"), true)
-        .unwrap_or_else(|e| panic!("{e}"));
+    build_archive(&tc(), &archive, &engine_sdk(), &root.join("w"), &root.join("t")).unwrap_or_else(|e| panic!("{e}"));
     let held = root.join("w/script/src/table.rs");
     let _lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(&held).unwrap();
-    match pe_logic::build::build(&tc(), &root.join("w/script"), &engine_sdk(), &root.join("t2"), true) {
+    match pe_logic::build::build(&tc(), &root.join("w/script"), &engine_sdk(), &root.join("t2")) {
         Err(e @ BuildError::Rustc { .. }) => {
             assert_eq!(e.reason(), FailReason::Local, "{e}");
             assert!(e.to_string().contains("couldn't read"), "{e}");
@@ -349,7 +346,6 @@ fn the_authors_commit_carries_rustcs_warnings_about_the_script_only() {
         &engine_sdk(),
         &root.join("w"),
         &root.join("t"),
-        true,
         &engine(&s).unwrap(),
         s,
         AUTHOR_MAX_BUILD,
@@ -368,7 +364,6 @@ fn the_authors_commit_carries_rustcs_warnings_about_the_script_only() {
         &engine_sdk(),
         &root.join("w2"),
         &root.join("t2"),
-        true,
         &engine(&s).unwrap(),
         s,
         AUTHOR_MAX_BUILD,
@@ -426,7 +421,7 @@ fn a_mismatch_saves_a_bug_bundle_with_what_finding_the_gap_needs() {
     let name = dir.file_name().unwrap().to_str().unwrap();
     assert!(name.is_ascii() && name.starts_with("bug-"), "{name}");
     let sdk = std::fs::read_to_string(dir.join("sdk-files.txt")).unwrap();
-    assert!(sdk.lines().any(|l| l.starts_with("Cargo.toml ")) && sdk.lines().any(|l| l.starts_with("src/lib.rs ")));
+    assert!(sdk.lines().any(|l| l.starts_with("src/lib.rs ")));
     // A second bundle of the same failure gets its own folder.
     let again = pe_logic::build::save_bug_bundle(
         &tc(),
@@ -525,37 +520,36 @@ fn a_script_that_takes_too_much_is_refused_when_it_is_built() {
     }
 }
 
-/// The names in the output folders of builds in `target` that hold `what`.
-fn outputs(target: &Path, what: &str) -> Vec<String> {
-    let out = target.join("wasm32-unknown-unknown/release");
-    let dirs = [out.clone(), out.join("deps"), out.join(".fingerprint")];
-    let names = dirs.iter().flat_map(|d| std::fs::read_dir(d).unwrap().flatten());
-    names.map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.contains(what)).collect()
+/// What lies in `dir`, by name, in order.
+fn names_in(dir: &Path) -> Vec<String> {
+    let all = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    let mut names: Vec<_> = all.map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    names.sort();
+    names
 }
 
 /// A script refused for its size has put its whole output on disk by then. Clearing takes that and the unpacked source, and
-/// keeps pe-sdk's half, which the next build uses. No build leaves its temporary files.
+/// keeps pe-sdk's library, which the next build uses. No build leaves its own folder.
 #[test]
 fn a_refused_builds_output_is_cleared_and_pe_sdks_kept() {
     let root = scratch("cleared");
     let (work, target) = (root.join("w"), root.join("t"));
     let big = lamp_with_array(&root, 256 << 10, 0x0102_0304);
-    let build = |archive: &[u8]| build_archive(&tc(), archive, &engine_sdk(), &work, &target, true);
+    let build = |archive: &[u8]| build_archive(&tc(), archive, &engine_sdk(), &work, &target);
     let e = build(&big).expect_err("too long");
     assert!(matches!(e, BuildError::TooBig(_)), "{e}");
-    let module = target.join("wasm32-unknown-unknown/release/script.wasm");
-    assert!(std::fs::metadata(&module).unwrap().len() > 1 << 20, "it was all written");
-    assert!(!target.join("tmp").exists(), "its temporary files went with it");
-    let sdk = outputs(&target, "pe_sdk");
+    assert!(std::fs::metadata(target.join("last/script.wasm")).unwrap().len() > 1 << 20, "it was all written");
+    let left = names_in(&target);
+    assert!(left.len() == 2 && left[0] == "last" && left[1].starts_with("pe-sdk-"), "{left:?}");
+    let made = std::fs::metadata(target.join(&left[1]).join("libpe_sdk.rlib")).unwrap().modified().unwrap();
     // What a killed build leaves.
-    std::fs::create_dir_all(target.join("tmp/rustcAbC123")).unwrap();
-    std::fs::create_dir_all(target.join("wasm32-unknown-unknown/release/deps/rmetaXyZ")).unwrap();
+    std::fs::create_dir_all(target.join("build-1-7/tmp/rustcAbC123")).unwrap();
     pe_logic::build::clear_script(&work, &target, true);
-    assert_eq!(outputs(&target, "script"), Vec::<String>::new());
-    assert!(!target.join("wasm32-unknown-unknown/release/deps/rmetaXyZ").exists());
-    assert!(!work.join("script").exists() && !target.join("tmp").exists());
-    assert!(!sdk.is_empty() && outputs(&target, "pe_sdk") == sdk, "{sdk:?}");
+    assert_eq!(names_in(&target), left[1..]);
+    assert!(!work.join("script").exists());
     build(&pack(&lamp_dir()).unwrap()).unwrap_or_else(|e| panic!("the next one builds: {e}"));
+    let library = target.join(&left[1]).join("libpe_sdk.rlib");
+    assert_eq!(std::fs::metadata(library).unwrap().modified().unwrap(), made, "pe-sdk isn't built again");
     // A folder that isn't the service's keeps its `script`.
     let other = root.join("not-the-services");
     std::fs::create_dir_all(other.join("script")).unwrap();

@@ -1,0 +1,12 @@
+diff --git a/crates/pe-agree/src/spill.rs b/crates/pe-agree/src/spill.rs
+index d4f87da0faf8e3a9b9cc09d0100fb4af9dce9a57..3944a79772924b150a646c977665624f2b37f530 100644
+--- a/crates/pe-agree/src/spill.rs
++++ b/crates/pe-agree/src/spill.rs
+@@ -305,7 +305,6 @@ fn run_writer<F: Fs>(
+     while let Ok(job) = rx.recv() {
+         match job {
+             // Nothing is written any more: no file for it either (@neon-reviewer).
+-            Job::Create(_) if shared.closing.load(Acquire) || shared.failed.load(Acquire) => {}
+             Job::Create(n) => {
+                 read_free(&mut fs);
+                 cur = None;

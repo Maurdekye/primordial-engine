@@ -1,0 +1,12 @@
+diff --git a/crates/pe-agree/src/node.rs b/crates/pe-agree/src/node.rs
+index 7f0514b06df65d22a507fe7a28c51b419fe6fcb8..706933744d68f3cf6d736fdabd43eaf73215d0a2 100644
+--- a/crates/pe-agree/src/node.rs
++++ b/crates/pe-agree/src/node.rs
+@@ -2235,7 +2235,6 @@ impl Node {
+         let (id, seq) = (e.id(), e.entry.seq);
+         if self.past_forks.get(key).is_some_and(|q| q.contains(&seq))
+             && self.log.get(key, &id).is_none()
+-            && self.head_at(key, seq) != Some(id)
+         {
+             self.past_fork_copies += 1;
+             return true;

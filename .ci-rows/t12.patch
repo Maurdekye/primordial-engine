@@ -1,0 +1,13 @@
+diff --git a/crates/pe-agree/src/node.rs b/crates/pe-agree/src/node.rs
+index 7f0514b06df65d22a507fe7a28c51b419fe6fcb8..2de8dae43e166fa80ce0aff00758e36296dc5d3f 100644
+--- a/crates/pe-agree/src/node.rs
++++ b/crates/pe-agree/src/node.rs
+@@ -7381,7 +7381,7 @@ impl Agreement for Node {
+         let has = |m: &&MemberKey| self.receipts.get(*m).and_then(|r| r.get(&key)).is_some_and(|s| *s >= seq);
+         let silent = |m: &&MemberKey| self.last_heard.get(*m).is_none_or(|t| at.saturating_sub(t.0) >= AWAY_NS);
+         let (silent, there): (Vec<_>, Vec<_>) = self.cfg.members.iter().filter(|m| **m != self.me).partition(silent);
+-        let all = if there.is_empty() { silent.iter().all(has) } else { there.iter().all(has) };
++        let all = silent.iter().chain(&there).all(has);
+         all || self.now.0.saturating_sub(at) >= LEAVE_SETTLE_LIMIT_NS
+     }
+ 

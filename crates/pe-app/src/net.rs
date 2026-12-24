@@ -1125,7 +1125,7 @@ impl Endpoint {
         let (replies, taken) = mpsc::channel();
         let (me, seed) = (self.me, self.seed);
         // Its admin grant until its first agreed state: the genesis record's role (M2 F5 piece A).
-        let admin = genesis.members.iter().any(|(k, role)| *k == me && role.perms() & pe_world::perm::ADMIN != 0);
+        let role = genesis.members.iter().find(|(k, _)| *k == me).map_or(0, |(_, role)| role.perms());
         let mut session = self.into_session(members, replica, cfg, frames, genesis.agree)?;
         // Join by address (M2): the card names the domain; @domain-eng's session label replaces this default.
         let label = domain_label(&genesis);
@@ -1136,7 +1136,7 @@ impl Endpoint {
         session.hook.set_domain(genesis.domain, &label, line, how);
         session.hook.inviter = Some(
             Inviter::new(me, line, invite.clone(), taken, t_join)
-                .with_start_grant(admin)
+                .with_start_grant(crate::join::LetsIn::by_rights(role))
                 .with_address(seed, label, genesis.domain)
                 .with_invite_slot(invite_now.clone()),
         );
@@ -1321,6 +1321,7 @@ impl Endpoint {
         }
         self.command(Command::Send { to: opener, lane: Lane::Protocol, bytes: AppMsg::JoinReady.encode().into() })?;
         let mut start_by = Instant::now() + t_join;
+        let mut word = crate::join::Word::default();
         let (admitted, back) = 'wait: loop {
             // Only a quit, after `JoinReady` (the manager refuses Cancel from here). The inviter may have written the
             // `Admit` already: it is told, so it writes a departure, not a kick (F5 follow-ups, piece 1).
@@ -1350,6 +1351,15 @@ impl Endpoint {
                         if r.lane == Lane::Protocol && r.from == opener =>
                     {
                         break 'wait (stamp, back);
+                    }
+                    // This player is a member already, and that member needs their word to let this game in.
+                    Some(Some(AppMsg::JoinSign { since })) if r.lane == Lane::Protocol && r.from == opener => {
+                        let clock = &self.handle.frame_clock;
+                        let (present, hz) = (clock.frame_at((self.host)()), clock.rate_hz());
+                        let me = Identity::from_seed(&self.seed);
+                        if let Some(m) = word.give(&me, (record.line(), self.tag, opener), since, present, hz) {
+                            self.command(Command::Send { to: opener, lane: Lane::Protocol, bytes: m.encode().into() })?;
+                        }
                     }
                     // A script newer than the first batch (app.md 4): built, then ready again.
                     Some(Some(AppMsg::JoinScript(s))) if r.lane == Lane::Protocol && r.from == opener => batch.push(s),
@@ -1959,6 +1969,8 @@ pub struct MemberHook {
     /// every member gives pe-net the new set at a change, not only the inviter (transport.md 5.4, 6.7: whose
     /// rendezvous it takes).
     clock_rev: Option<u64>,
+    /// (Guest rights) Whose role this player's friends list may raise ([`crate::raise`]).
+    reports: crate::raise::Reports,
     /// This member's `Leave` went out ([`NetHook::left`]): a code 9 from another member is then this leave taking
     /// effect there, not a removal (M2 F6 A).
     left: bool,
@@ -1994,10 +2006,12 @@ pub struct MemberHook {
 /// stands (the session-row flake).
 fn note_access(i: &mut Inviter, token: &[u8], world: &dyn WorldFacts) {
     if i.address().is_some_and(|a| a.takes_token(token, crate::net::unix_now()))
-        && let Some(crate::address::WorldAccess { visibility, who, invited, .. }) = world.access()
+        && let Some(crate::address::WorldAccess { visibility, who, invited, by_name, kept_out, .. }) = world.access()
     {
         i.note_visibility(visibility);
         i.note_who(who, invited);
+        i.note_by_name(by_name);
+        i.note_kept_out(kept_out);
     }
 }
 
@@ -2221,6 +2235,7 @@ impl MemberHook {
             blind_until: None,
             me,
             clock_rev: None,
+            reports: Default::default(),
             left: false,
             left_confirmed: Vec::new(),
             splits: crate::split::Splits::default(),
@@ -2408,10 +2423,10 @@ impl MemberHook {
             self.returning.insert(peer, (now, hello.addrs));
             return;
         }
-        let opened = agree.membership_of(peer).and_then(|m| m.opened);
+        let game = crate::join::NewGame { opened: agree.membership_of(peer).and_then(|m| m.opened), tag: hello.tag };
         let taken = self.inviter.as_mut().is_some_and(|i| {
             note_access(i, &hello.token, world);
-            i.on_return_request(peer, &hello.token, from, opened, &members, now)
+            i.on_return_request(peer, &hello.token, from, game, &members, now)
         });
         if taken {
             self.join_taken(peer, Some(&hello), &members, world);
@@ -2480,12 +2495,12 @@ impl MemberHook {
         let mut intros = std::mem::take(&mut self.unjudged);
         intros.extend(introduced.into_iter().map(|(by, peer)| (by, peer, now)));
         if !intros.is_empty() {
-            // Who may introduce: the admins of this member's own fold at its present, as the inviter's grant is read
-            // (M2 F5 on the switch); an empty table is "not known yet".
+            // Who may introduce: whoever may let in, by this member's own fold at its present, as the inviter's right is
+            // read (M2 F5 on the switch); an empty table is "not known yet".
             let roles = agree.present_roles();
-            let admins = (!roles.is_empty()).then(|| {
-                (roles.iter()).filter(|(_, r)| r & pe_seams::ROLE_ADMIN != 0).map(|(k, _)| *k).collect::<Vec<_>>()
-            });
+            let lets_in = |r: u32| crate::join::LetsIn::by_rights(r) != crate::join::LetsIn::Nobody;
+            let admins = (!roles.is_empty())
+                .then(|| (roles.iter()).filter(|(_, r)| lets_in(*r)).map(|(k, _)| *k).collect::<Vec<_>>());
             #[cfg(test)]
             let admins = self.blind(admins, fresh);
             for (by, peer, at) in intros {
@@ -2515,7 +2530,7 @@ impl MemberHook {
                     continue;
                 };
                 if !admins.contains(&by) {
-                    crate::err!("net: {} introduced {}, but isn't an admin: ignored", short(&by), short(&peer));
+                    crate::err!("net: {} introduced {}, but may let nobody in: ignored", short(&by), short(&peer));
                     continue;
                 }
                 self.introduced.insert(peer, at);
@@ -2713,6 +2728,36 @@ impl MemberHook {
         }
     }
 
+    /// The inviter's next entry: a removal of a joiner that didn't finish, or a joiner's `Admit`.
+    fn inviter_entry(&mut self, world: &dyn WorldFacts, agree: &dyn Agreement, now: HostTime) -> Option<Vec<u8>> {
+        let inviter = self.inviter.as_mut()?;
+        // Only a kick or an `Admit` waiting is worth the world's snapshot. v0.1.3's join guard is gone with the
+        // epochs (F6 site 8): an `Admit` takes effect at its own stamp in every fold.
+        let kick = inviter.kick_waiting();
+        if !kick && !inviter.admit_waiting() {
+            return None;
+        }
+        let stamp = world.stamp()?;
+        let members = agree.present();
+        if !kick && inviter.awaits_departure(&agree.awaiting_departure(), now) {
+            self.act(&members);
+            return None;
+        }
+        let entry = inviter.take_entry(&world.join_scripts(), world.unstepped_script(), stamp, now);
+        self.act(&members);
+        entry
+    }
+
+    /// (Guest rights) The next report that raises somebody here ([`crate::raise`]).
+    fn report(&mut self, world: &dyn WorldFacts, agree: &dyn Agreement) -> Option<Vec<u8>> {
+        if !self.reports.waits() {
+            return None;
+        }
+        let stamp = world.stamp()?;
+        let invited = world.access().map(|a| a.by_name);
+        self.reports.take(self.me, stamp, &agree.present_table(), invited.as_deref())
+    }
+
     /// The inviter's side of joins, when this machine opened alone.
     pub fn inviter(&self) -> Option<&Inviter> {
         self.inviter.as_ref()
@@ -2805,6 +2850,11 @@ impl NetHook for MemberHook {
         let (admin, members) = (self.own_admin(agree), agree.present());
         let steps = self.splits.decide(self.me, admin, &members, self.joining());
         self.split_steps(steps);
+        for e in events {
+            if let pe_seams::AgreeEvent::Joined { member, undone: false, .. } = e {
+                self.reports.came_in(*member);
+            }
+        }
         // (M3 A8, 1i) A member came back from another game: its link is that game's from now on.
         for e in events {
             if let pe_seams::AgreeEvent::Returned { member, undone: false, .. } = e
@@ -2814,13 +2864,15 @@ impl NetHook for MemberHook {
             }
         }
         let Some(i) = &mut self.inviter else { return };
+        // Who isn't an admin can't remove a joiner that never finishes, so an admin's game needn't wait for them to.
+        let is_admin = |k: &MemberKey| agree.present_table().is_admin(k);
         for e in events {
             match e {
                 pe_seams::AgreeEvent::Joined { member, at, undone, by, .. } => {
-                    i.note_joined(*member, *at, *undone, Some(*by), now);
+                    i.note_joined(*member, *at, *undone, Some(*by).filter(|k| is_admin(k)), now);
                 }
                 pe_seams::AgreeEvent::Returned { member, at, undone, by } => {
-                    i.note_returned(*member, *at, *undone, *by, now);
+                    i.note_returned(*member, *at, *undone, Some(*by).filter(|k| is_admin(k)), now);
                 }
                 _ => {}
             }
@@ -3005,14 +3057,17 @@ impl NetHook for MemberHook {
         let present = agree.present();
         self.tick_mesh(&present);
         self.tick_unlinked(&present);
+        if !agree.present_roles().is_empty() {
+            self.reports.tick(revision, self.own_admin(&*agree), &present);
+        }
         if let Some(i) = &mut self.inviter {
-            // A member without an admin grant lets nobody in (M2 F5 piece A).
-            // The grant from this member's own fold at its present (@coordinator-opus's ruling, F5 on the switch), not
-            // the agreed world's: an empty table is "not known", and the last answer stands.
+            // Whom this member may let in (M2 F5 piece A), by its own fold at its present (@coordinator-opus's ruling, F5
+            // on the switch), not by the agreed world: an empty table is "not known", and the last answer stands.
             let roles = agree.present_roles();
-            let admins: Vec<MemberKey> =
-                (roles.iter()).filter(|(_, r)| r & pe_seams::ROLE_ADMIN != 0).map(|(k, _)| *k).collect();
-            i.set_admins((!roles.is_empty()).then_some(&admins[..]), &agree.present());
+            if !roles.is_empty() {
+                let mine = roles.iter().find(|(k, _)| *k == self.me).map_or(0, |(_, r)| *r);
+                i.set_lets_in(crate::join::LetsIn::by_rights(mine), &agree.present());
+            }
             i.on_tick(&*agree, now);
             self.offer_scripts(world);
             let members = agree.present();
@@ -3058,22 +3113,7 @@ impl NetHook for MemberHook {
             self.split_out = Some(key);
             return Some(pe_seams::Remove { key, reason: pe_seams::RemoveReason::Split }.encode().to_vec());
         }
-        let inviter = self.inviter.as_mut()?;
-        // Only a kick or an `Admit` waiting is worth the world's snapshot. v0.1.3's join guard is gone with the
-        // epochs (F6 site 8): an `Admit` takes effect at its own stamp in every fold.
-        let kick = inviter.kick_waiting();
-        if !kick && !inviter.admit_waiting() {
-            return None;
-        }
-        let stamp = world.stamp()?;
-        let members = agree.present();
-        if !kick && inviter.awaits_departure(&agree.awaiting_departure(), now) {
-            self.act(&members);
-            return None;
-        }
-        let entry = inviter.take_entry(&world.join_scripts(), world.unstepped_script(), stamp, now);
-        self.act(&members);
-        entry
+        self.inviter_entry(world, agree, now).or_else(|| self.report(world, agree))
     }
 
     fn leaving(&mut self, agree: &dyn Agreement) {
@@ -3116,6 +3156,9 @@ impl NetHook for MemberHook {
                 }
                 self.split_queue.push_front(key);
             }
+            return;
+        }
+        if self.reports.written(written.is_ok()) {
             return;
         }
         let members = agree.present();
@@ -3265,6 +3308,11 @@ mod tests {
                 fingers: None,
             })
         }
+    }
+
+    /// A joiner's base table in which these keys have these rights.
+    fn rights(table: &[(MemberKey, u32)]) -> pe_seams::GovTable {
+        pe_seams::GovTable::of_rights(pe_seams::Frame(0), table.iter().copied())
     }
 
     fn loopback() -> SocketAddr {
@@ -4030,7 +4078,7 @@ mod tests {
             let (me, them) = (d.me, b.me);
             let mut table = vec![(me, pe_seams::ROLE_ADMIN | 1), (them, 1)];
             table.sort();
-            Agreement::rebase(&mut node, pe_seams::Frame(600), &table, &[]).expect("a base");
+            Agreement::rebase(&mut node, pe_seams::Frame(600), &rights(&table), &[]).expect("a base");
             assert!(node.present().contains(&them));
             let refuse = |b: &mut Endpoint, refusal: Refusal| {
                 b.command(Command::Refuse { peer: me, refusal }).unwrap();
@@ -4193,7 +4241,7 @@ mod tests {
         }
         let (mut d, mut b, mut hook, mut node) = awaiting_donor(true);
         let table = [(d.me, pe_seams::ROLE_ADMIN | 1), (b.me, 1)];
-        Agreement::rebase(&mut node, pe_seams::Frame(600), &table, &[]).expect("a base");
+        Agreement::rebase(&mut node, pe_seams::Frame(600), &rights(&table), &[]).expect("a base");
         assert!(node.membership_of(b.me).is_some_and(|m| m.opened.is_none()), "the fold starts above B's opening");
         b.command(Command::Connect { peer: d.me, addrs: d.addrs.clone() }).unwrap();
         let until = Instant::now() + Duration::from_secs(10);
@@ -4267,7 +4315,7 @@ mod tests {
             assert_eq!(pe_seams::Signer::key(&id_b), back);
             let mut table = vec![(me, pe_seams::ROLE_ADMIN | 1), (back, 1), (a, pe_seams::ROLE_ADMIN | 1)];
             table.sort();
-            Agreement::rebase(&mut node, pe_seams::Frame(600), &table, &[]).expect("a base");
+            Agreement::rebase(&mut node, pe_seams::Frame(600), &rights(&table), &[]).expect("a base");
             let _ = Agreement::tick(&mut node, host(), &clock);
             if case == Case::Since {
                 node.let_in(pe_seams::Frame(700));
@@ -4378,7 +4426,7 @@ mod tests {
         let a = pe_seams::Signer::key(&id_a);
         let mut table = vec![(d.me, pe_seams::ROLE_ADMIN | 1), (a, pe_seams::ROLE_ADMIN | 1)];
         table.sort();
-        Agreement::rebase(&mut node, pe_seams::Frame(600), &table, &[]).expect("a base");
+        Agreement::rebase(&mut node, pe_seams::Frame(600), &rights(&table), &[]).expect("a base");
         let _ = Agreement::tick(&mut node, host(), &clock);
         // B's first game came in while D was there, so D's fold tells when.
         let line = Agreement::line(&node);
@@ -4487,7 +4535,7 @@ mod tests {
             let mut table = vec![(me_a, pe_seams::ROLE_ADMIN | 1), (me_b, 1), (d, 1)];
             table.sort();
             let base = cj.admitted.0 + 60;
-            Agreement::rebase(&mut cj.node, pe_seams::Frame(base), &table, &[]).expect("a base");
+            Agreement::rebase(&mut cj.node, pe_seams::Frame(base), &rights(&table), &[]).expect("a base");
             // A clock that stands five seconds above that base.
             let since = i64::try_from((base + 300) * 1_000_000_000 / u64::from(RATE.hz())).unwrap();
             let clock = crate::clock::LocalClock::new(HostTime(host().0 - since), RATE);
@@ -4758,7 +4806,7 @@ mod tests {
         cj.hook.on_tick(host(), &mut cj.node, &Empty);
         let mut table = vec![(me_a, pe_seams::ROLE_ADMIN | 1), (me_b, 1)];
         table.sort();
-        Agreement::rebase(&mut cj.node, pe_seams::Frame(cj.admitted.0 + 60), &table, &[]).expect("a base");
+        Agreement::rebase(&mut cj.node, pe_seams::Frame(cj.admitted.0 + 60), &rights(&table), &[]).expect("a base");
         let told = run_until(&mut sim, &host, &mut notices, Duration::from_secs(20), |_| {
             cj.hook.on_tick(host(), &mut cj.node, &Empty);
             friends::locked(&of_a).friends().is_added_by(&me_b)
@@ -5242,9 +5290,10 @@ B's console {notices_b:?}",
         assert!(both_past(&sim, &sim_b, e), "both settle past E, in step: {settled:?} {:?}", sim.pair_states());
         assert_eq!(sim_b.diverge_counters().map(|c| (c.images_imported, c.image_failures)), Some((1, 0)));
         let world = sim_b.world().expect("B's world");
-        let all = pe_world::perm::ADMIN | pe_world::perm::EDITOR | pe_world::perm::AGENT;
+        // A's row is genesis's. B was let in as an admin, so its row has every right the table of roles gives one.
+        let opener = pe_world::perm::ADMIN | pe_world::perm::EDITOR | pe_world::perm::AGENT;
         let rows = (world.perms(me_a), world.perms(me_b));
-        assert_eq!(rows, (Some(all), Some(all)), "both member rows, with their roles");
+        assert_eq!(rows, (Some(opener), Some(pe_seams::ADMIN_RIGHTS)), "both member rows, with their roles");
         let v = slot_b.newest().expect("B's view");
         let hands = v.objects.iter().filter(|o| o.hand_of.is_some_and(|h| h.0 == me_b)).count();
         assert_eq!(hands, 2, "B's world holds B's hands");

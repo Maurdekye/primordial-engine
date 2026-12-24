@@ -485,6 +485,10 @@ impl World {
             let i = import.records.iter().position(|r| std::ptr::eq(r, rec)).unwrap_or(0);
             w.import_table(t, &rec.bytes).ok_or(ImportError::BadProof(i))??;
         }
+        // The members' rights and the table that gives them are two tables of one thing.
+        if !w.members.iter().map(|(k, p)| (*k, *p)).eq(w.gov.all_rights()) {
+            return Err(mismatch());
+        }
         // Prune to the target's registry: a component it lacks must have no rows left, or the patched world cannot
         // be the target's (`RootMismatch`); the importer itself is untouched either way.
         if let Some(entries) = target_registry {
@@ -609,6 +613,7 @@ impl World {
                 self.members = Arc::default();
                 self.members_before = None;
             }
+            table::ROLES => self.gov = Arc::default(),
             table::CLAIMS => self.claims = Arc::default(),
             table::COOLDOWNS => Arc::make_mut(&mut self.inputs).cooldowns.clear(),
             table::TOMBSTONES => self.tombstones = Arc::default(),
@@ -672,6 +677,7 @@ impl World {
                 self.members = Arc::new(m);
                 self.members_before = None;
             }
+            table::ROLES => self.gov = Arc::new(pe_seams::GovTable::from_rows(entries)?),
             table::CLAIMS => {
                 let mut m = BTreeMap::new();
                 for (k, v) in entries {

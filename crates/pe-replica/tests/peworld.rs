@@ -3505,7 +3505,7 @@ fn a_return_gives_a_member_fresh_hands_at_its_place() {
             // B's chain begins with the grab.
             input(&mut b, 3, &Input::Grab { object: oid(BALL), hand: Some(oid(B_HAND)) });
         }
-        b.next(Class::Protocol, Frame(10), pe_seams::Return { key: k }.encode())
+        b.next(Class::Protocol, Frame(10), pe_seams::Return::of_member(k).encode())
     };
     let hands = |r: &ReplicaImpl<PeWorld>, k| {
         let mut h: Vec<_> = r.world().hands().into_iter().filter(|h| h.owner == k).map(|h| h.hand).collect();

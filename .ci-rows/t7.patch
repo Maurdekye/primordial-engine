@@ -1,0 +1,14 @@
+diff --git a/crates/pe-agree/src/spill.rs b/crates/pe-agree/src/spill.rs
+index d4f87da0faf8e3a9b9cc09d0100fb4af9dce9a57..a63e0e44e6e204891c3525b1129e898b567b7f5a 100644
+--- a/crates/pe-agree/src/spill.rs
++++ b/crates/pe-agree/src/spill.rs
+@@ -262,7 +262,8 @@ impl Writer {
+         let bytes = |(job, seg, at): &(u64, u32, u32)| {
+             self.pending.get(&(*seg, *at)).filter(|(j, _)| j == job).map_or(0, |(_, b)| b.len() as u64)
+         };
+-        self.pending_bytes - done.map(bytes).sum::<u64>()
++        let _ = done.map(bytes).sum::<u64>();
++        self.pending_bytes
+     }
+ 
+     /// Forget segment `n`'s pending runs (it is shed).

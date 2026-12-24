@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index f2fb209e08a71bda2bc9e9e02582e1f8304369bb..5edeef3b41aeaaa36fb3e343b5615e00592005c8 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -3750,7 +3750,7 @@ impl Sim {
+             );
+         }
+         let lowest = self.holds.reported_members().first().map(|e| e.entry.stamp);
+-        self.replica.hold_members_from(lowest);
++        self.replica.hold_members_from(lowest.filter(|_| false));
+     }
+ 
+     /// The members no world is taken from and whose reports don't count: those a reported kick takes out, by this

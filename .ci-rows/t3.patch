@@ -1,0 +1,13 @@
+diff --git a/crates/pe-agree/src/node.rs b/crates/pe-agree/src/node.rs
+index 7f0514b06df65d22a507fe7a28c51b419fe6fcb8..084742e161f8854b7943ee762114c073071a8dbf 100644
+--- a/crates/pe-agree/src/node.rs
++++ b/crates/pe-agree/src/node.rs
+@@ -5067,7 +5067,7 @@ impl Node {
+                 }
+             }
+             // What comes before the last one here isn't at any later frame.
+-            job.missing = job.missing.max(last);
++            let _ = last;
+             job.at = Frame(job.at.0.saturating_add(1));
+         }
+     }

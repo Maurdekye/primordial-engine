@@ -786,6 +786,8 @@ pub const LOST_ALONE: &str = concat!(
 /// How long a lost re-run's catch-up may take before the player is told ([`LOST_NOTICE`]): a quick one says nothing
 /// (@engine-architect).
 const LOST_SHOWN_AFTER_NS: i64 = 3_000_000_000;
+/// Whoever nothing was heard of for this long when this member leaves isn't waited for (app.md 4).
+const SILENT_AT_LEAVE_NS: i64 = 3_000_000_000;
 /// (S1 finding 3; @engine-architect's bound, ruled by @coordinator-opus) Failed catch-ups for a lost re-run before this
 /// machine gives that frame up (`Agreement::give_up_hole`): its pairs then read out of sync, and pe-diverge repairs it.
 /// One take already asks every present holder in turn, so this is three rounds, about 20-30 s with the back-off.
@@ -933,6 +935,8 @@ pub struct Sim {
     /// (@engine-architect's ruling 2026-12-10) Why agreement last refused this member's `Leave`: the console says the
     /// first refusal and each change of reason, so a quit that ends `NotSent` says why.
     leave_refused_why: Option<String>,
+    /// Of whom nothing had been heard for [`SILENT_AT_LEAVE_NS`] when this member's `Leave` went out.
+    silent_at_leave: std::collections::BTreeSet<MemberKey>,
     /// The members whose link is down (S4's `LinkDown`, until a `LinkUp`).
     down: std::collections::BTreeSet<MemberKey>,
     /// The members whose link went quiet (S4's `LinkDegraded`) or closed with no `Leave`, until a `LinkUp` or pe-net's
@@ -1374,13 +1378,17 @@ impl WorldFacts for ReplicaFacts<'_> {
     fn access(&self) -> Option<crate::address::WorldAccess> {
         let s = crate::api::agreed_of(self.0)?;
         let admins = s.members().filter(|(_, p)| p & pe_world::perm::ADMIN != 0).map(|(k, _)| k).collect();
+        // At most 256 rows (agreement.md 8).
+        let kept_out = s.gov().standings().iter().filter(|(_, r)| r.kept_out != pe_seams::KeptOut::No);
         Some(crate::address::WorldAccess {
             visibility: s.visibility(),
             reach: s.reach(),
             browsable: s.browsable(),
             who: s.who(),
             invited: s.invited(),
+            by_name: s.invited_by_name(),
             admins,
+            kept_out: kept_out.map(|(k, _)| *k).collect(),
             friends: Vec::new(),
         })
     }
@@ -1622,10 +1630,10 @@ enum TakeFor {
     Merged,
 }
 
-/// (M3 A8, 1c-4) A world taken: its frame, its heads and their nonces, and its member table, read while its job holds it.
+/// (M3 A8, 1c-4) A world taken: its frame, its heads and their nonces, and its table of roles, read while its job holds it.
 struct TakenBase {
     frame: Frame,
-    table: Vec<(MemberKey, u32)>,
+    table: pe_seams::GovTable,
     heads: Vec<pe_seams::ChainHead>,
     nonces: Vec<(pe_seams::ChainId, pe_diverge::Nonce)>,
 }
@@ -1962,6 +1970,7 @@ impl Sim {
             view_time: ViewTime::default(),
             leave_wait: None,
             leave_refused_why: None,
+            silent_at_leave: std::collections::BTreeSet::new(),
             down: std::collections::BTreeSet::new(),
             quiet: std::collections::BTreeSet::new(),
             drop_pending: std::collections::BTreeMap::new(),
@@ -2203,7 +2212,7 @@ impl Sim {
         // A member that closed its link with code 9 after this `Leave` has taken it off its list (M2 F6 A): the leave
         // took effect there, which is what its confirmation says.
         let confirmed = self.net_hook.as_ref().map(|h| h.left_confirmed()).unwrap_or_default();
-        LeaveStatus::once_left(false, &others, &confirmed, &self.down)
+        LeaveStatus::once_left(false, &others, &confirmed, &self.down, &self.silent_at_leave)
     }
 
     /// The quit's bound: the local setting, or [`crate::leave::VIEWS`] smoothed view times between 5 and 15 s.
@@ -2974,8 +2983,7 @@ impl Sim {
             JoinerAct::Rebase { frame, heads, nonces } => {
                 // The member table at the image's frame, read from the imported world, whose root matched the
                 // signed one (never from the offer: @fable-reviewer).
-                let Some(table) = crate::api::snapshot_of(&*self.replica).map(|w| w.members().collect::<Vec<_>>())
-                else {
+                let Some(table) = crate::api::snapshot_of(&*self.replica).map(|w| w.gov().clone()) else {
                     return self.fail_join("the imported world has no member table".into(), now);
                 };
                 if let Err(e) = self.agree.rebase(frame, &table, &heads) {
@@ -3230,7 +3238,7 @@ impl Sim {
                 return e.later.then_some(false);
             }
         };
-        let Some(table) = crate::api::snapshot_of(&*self.replica).map(|w| w.members().collect::<Vec<_>>()) else {
+        let Some(table) = crate::api::snapshot_of(&*self.replica).map(|w| w.gov().clone()) else {
             crate::out!("world: it has no member table to go on from");
             return None;
         };
@@ -3427,7 +3435,7 @@ impl Sim {
         let Some((frame, heads, nonces)) = c.pending.take() else { return };
         let table = (self.replica.history_base_snapshot())
             .and_then(|(_, s)| s.downcast::<pe_world::WorldSnapshot>().ok())
-            .map(|w| w.members().collect::<Vec<_>>());
+            .map(|w| w.gov().clone());
         if c.take.is_some() {
             // (M3 A8, 1c-4) Agreement starts again from a world taken only once it is live ([`Self::rebase_taken`]): until
             // then the live line still steps, and rolls back to, frames below it. The job is fed from agreement as it
@@ -3748,7 +3756,7 @@ impl Sim {
     /// The members no world is taken from and whose reports don't count: those a reported kick takes out, by this
     /// member's own table ([`pe_diverge::Holds::taken_out`]).
     fn taken_out(&self) -> std::collections::BTreeSet<MemberKey> {
-        self.holds.taken_out(&self.agree.present_roles().into_iter().collect())
+        self.holds.taken_out(&self.agree.present_table())
     }
 
     /// (M3 A8, 1c-4) What to do for the chains held back, while no fetch or take runs: go on waiting, take a merged world, or
@@ -5112,33 +5120,78 @@ impl Sim {
         }
     }
 
-    /// (crate::kick) A test harness's admin kick: the one present member whose key starts with `short` (hex), kicked by
-    /// this member with the same `Remove{key, Admin}` an admin's kick writes, at `stamp` on this member's chain.
-    /// Refused unless this member is an admin; a prefix naming no other present member, or more than one, is refused.
-    fn harness_kick(&mut self, short: &str, stamp: Frame) -> Result<String, String> {
-        let me = self.local_member().ok_or("`kick` needs a session with a member")?;
+    /// (crate::gov_desk) Signs a change the menu asked for, as an entry of this member's stamped `stamp`: what it does.
+    fn gov_change(&mut self, change: &crate::gov_desk::Change, stamp: Frame, leaving: bool) -> crate::gov_desk::Answer {
+        use crate::gov_desk::Answer;
+        let Some(l) = self.local.as_mut().filter(|_| !leaving) else { return Answer::NotWritten };
+        let entry = l.chain.entry(self.replica.domain(), stamp, Class::Protocol, change.encode());
+        let Ok(signed) = self.agree.submit(entry) else { return Answer::NotWritten };
+        l.chain.took(&signed);
+        match self.agree.does(&signed) {
+            Some(pe_seams::Verdict::Nothing(why)) => Answer::Nothing(why),
+            Some(verdict) => Answer::Took(verdict),
+            None => Answer::NotWritten,
+        }
+    }
+
+    /// (crate::kick) What a test harness asked for, as an admin's own entry on this member's chain, stamped `stamp`: a kick is
+    /// the same `Remove{key, Admin}` an admin's writes. Refused unless this member is an admin; so is the start of a key (hex)
+    /// that names no other player, or more than one.
+    fn harness_ask(&mut self, ask: &crate::kick::Ask, stamp: Frame) -> Result<String, String> {
+        use crate::kick::Ask;
+        use pe_seams::{KeptOut, SetMatrix, SetStanding};
+        let verb = match ask {
+            Ask::Kick(_) => "kick",
+            Ask::Role(..) | Ask::KeepOut(..) => "role",
+            Ask::Row(..) => "row",
+        };
+        let me = self.local_member().ok_or(format!("`{verb}` needs a session with a member"))?;
         if !self.is_admin(Some(me)) {
-            return Err("`kick` is refused: this member isn't an admin".into());
+            return Err(format!("`{verb}` is refused: this member isn't an admin"));
         }
         let hex = |k: &MemberKey| k.0.iter().map(|b| format!("{b:02x}")).collect::<String>();
-        let named: Vec<MemberKey> =
-            self.agree.present().into_iter().filter(|k| *k != me && hex(k).starts_with(short)).collect();
-        let key = match named[..] {
-            [k] => k,
-            [] => return Err(format!("`kick`: no other present member's key starts with {short}")),
-            _ => {
-                return Err(format!(
-                    "`kick`: {} present members' keys start with {short}; give more of it",
-                    named.len()
-                ));
+        // Who is kept out isn't here, and is in the table all the same.
+        let table = self.agree.present_table();
+        let known: Vec<MemberKey> = match ask {
+            Ask::KeepOut(_, false) => table.standings().keys().copied().collect(),
+            _ => self.agree.present(),
+        };
+        let one = |short: &str| {
+            let named: Vec<MemberKey> =
+                known.iter().filter(|k| **k != me && hex(k).starts_with(short)).copied().collect();
+            match named[..] {
+                [k] => Ok(k),
+                [] => Err(format!("`{verb}`: no other present member's key starts with {short}")),
+                _ => Err(format!("`{verb}`: {} members' keys start with {short}; give more of it", named.len())),
             }
         };
-        let l = self.local.as_mut().ok_or("`kick` needs a session with a member")?;
-        let payload = pe_seams::Remove { key, reason: pe_seams::RemoveReason::Admin }.encode();
+        let (payload, what) = match ask {
+            Ask::Kick(short) => {
+                let key = one(short)?;
+                let kick = pe_seams::Remove { key, reason: pe_seams::RemoveReason::Admin };
+                (kick.encode(), format!("the Remove of {}", crate::leave::player(key)))
+            }
+            Ask::Role(short, held) => {
+                let key = one(short)?;
+                let set = SetStanding { chosen: Some(*held), ..SetStanding::about(key) };
+                (set.encode(), format!("the role of {}", crate::leave::player(key)))
+            }
+            Ask::KeepOut(short, out) => {
+                let key = one(short)?;
+                let kept_out = Some(if *out { KeptOut::UntilClosed } else { KeptOut::No });
+                let set = SetStanding { kept_out, ..SetStanding::about(key) };
+                (set.encode(), format!("whether {} is kept out", crate::leave::player(key)))
+            }
+            Ask::Row(row, role) => (
+                SetMatrix::Cell { row: *row, role: *role }.encode(),
+                format!("the role of whoever comes in by {row:?}"),
+            ),
+        };
+        let l = self.local.as_mut().ok_or(format!("`{verb}` needs a session with a member"))?;
         let entry = l.chain.entry(self.replica.domain(), stamp, Class::Protocol, payload.to_vec());
-        let signed = self.agree.submit(entry).map_err(|e| format!("`kick`: the Remove wasn't signed: {e:?}"))?;
+        let signed = self.agree.submit(entry).map_err(|e| format!("`{verb}`: it wasn't signed: {e:?}"))?;
         l.chain.took(&signed);
-        Ok(format!("kick: wrote the Remove of {} at frame {}", crate::leave::player(key), stamp.0))
+        Ok(format!("{verb}: wrote {what} at frame {}", stamp.0))
     }
 
     /// Whether `me` holds the admin grant in the agreed world (C2), as `access` reads it.
@@ -5718,6 +5771,14 @@ impl Sim {
                 // pe-app's own messages (the join's) ride the Protocol lane under their own tag: the hook takes them
                 // before agreement could count them as a peer's bad bytes.
                 let part = Instant::now();
+                if r.lane == Lane::Protocol && crate::asking::Asking::is_one(&r.bytes) {
+                    self.stats.app_in += 1;
+                    if let Some(api) = &self.api {
+                        let me = self.local.as_ref().map(|l| l.chain.me());
+                        api.ports.gov.asking().heard(&self.agree.present_table(), me, r.from, &r.bytes);
+                    }
+                    continue;
+                }
                 if r.lane == Lane::Protocol
                     && let Some(hook) = &mut self.net_hook
                     && hook.claim(r.from, &r.bytes, now, &*self.agree)
@@ -5892,6 +5953,11 @@ impl Sim {
                 Ok(signed) => {
                     l.chain.took(&signed);
                     self.leaving = Leaving::Left { stamp };
+                    let agree = &self.agree;
+                    let silent = |m: &MemberKey| {
+                        agree.last_heard(*m).is_none_or(|t| now.0.saturating_sub(t.0) >= SILENT_AT_LEAVE_NS)
+                    };
+                    self.silent_at_leave = agree.present().into_iter().filter(silent).collect();
                     if let Some(h) = &mut self.net_hook {
                         h.left();
                     }
@@ -5967,13 +6033,32 @@ impl Sim {
                 }
             }
         }
-        // A test harness's admin kick (crate::kick): the console's ask, taken at this frame.
+        // The menu's changes of roles (crate::gov_desk), and the table it reads.
+        if let Some(desk) = self.api.as_ref().map(|a| a.ports.gov.clone()) {
+            for (n, change) in desk.take_asked() {
+                desk.tell(n, self.gov_change(&change, stamp, leaving));
+            }
+            if desk.wanted() {
+                desk.show(self.agree.present_table());
+            }
+            // What guests ask and admins answer (crate::asking).
+            let me = self.local.as_ref().map(|l| l.chain.me());
+            for bytes in desk.asking().take_out() {
+                let bytes = bytes::Bytes::from(bytes);
+                for k in self.agree.present().into_iter().filter(|k| Some(*k) != me) {
+                    if let Some(net) = &mut self.net {
+                        net.send(k, Lane::Protocol, bytes.clone());
+                    }
+                }
+            }
+        }
+        // A test harness's admin verbs (crate::kick): the console's ask, taken at this frame.
         if !leaving
             && self.present
             && crate::kick::armed()
-            && let Some(short) = crate::kick::take_asked()
+            && let Some(ask) = crate::kick::take_asked()
         {
-            match self.harness_kick(&short, stamp) {
+            match self.harness_ask(&ask, stamp) {
                 Ok(said) => crate::out!("{said}"),
                 Err(e) => crate::err!("pe-app: {e}"),
             }
@@ -11367,9 +11452,12 @@ pub(crate) mod tests {
     /// writes, and every member then has member 2 out of its present set.
     #[test]
     fn the_harness_kick_writes_an_admin_s_remove_and_refuses_a_non_admin() {
+        use crate::gov_desk::{Answer, Change};
+        use crate::kick::Ask;
         use pe_agree::Node;
         use pe_seams::agree::{Cut, CutRef};
         use pe_seams::test_util::TestKeys;
+        use pe_seams::{GUEST_ROLE, Held, KeptOut, Row, SetMatrix, SetStanding, Verdict, Why};
         let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
         let keys = TestKeys::new(31, 3);
         let members = keys.sorted_keys();
@@ -11421,16 +11509,69 @@ pub(crate) mod tests {
         let short: String = target.0[..4].iter().map(|b| format!("{b:02x}")).collect();
         // A second ahead of the present: past any stamp lead the hands used, within `stamp_ahead_s`.
         let stamp = Frame(120 + 60);
-        let refused = sims[1].harness_kick(&short, stamp).expect_err("member 1 isn't an admin");
+        let refused = sims[1].harness_ask(&Ask::Kick(short.clone()), stamp).expect_err("member 1 isn't an admin");
         assert_eq!(refused, "`kick` is refused: this member isn't an admin");
-        let nobody = sims[0].harness_kick("ffffffffffff", stamp).expect_err("no such member");
+        let nobody = sims[0].harness_ask(&Ask::Kick("ffffffffffff".into()), stamp).expect_err("no such member");
         assert!(nobody.contains("no other present member"), "{nobody}");
-        let said = sims[0].harness_kick(&short, stamp).expect("member 0 is an admin");
+        let said = sims[0].harness_ask(&Ask::Kick(short), stamp).expect("member 0 is an admin");
         assert!(said.starts_with("kick: wrote the Remove of "), "{said}");
         run(&mut sims, 121, 360);
         for (i, s) in sims.iter().enumerate().take(2) {
             assert!(!s.agree.present().contains(&target), "member {i}: member 2 still present after the kick");
         }
+        // `role` and `row`: agreement's table and the world's say the same, for both who are left.
+        let short = |i: usize| keys.key(i).0[..4].iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let asks = [
+            Ask::Role(short(1), Held::GUEST),
+            Ask::Row(Row::Stranger, GUEST_ROLE),
+            Ask::KeepOut(short(1), true),
+            Ask::KeepOut(short(1), false),
+        ];
+        let mut from = 360;
+        for ask in asks {
+            if let Some(one) = sims.get_mut(1) {
+                assert!(one.harness_ask(&ask, Frame(from + 60)).is_err(), "member 1 is no admin in its world");
+            }
+            sims[0].harness_ask(&ask, Frame(from + 60)).expect("member 0 is an admin");
+            run(&mut sims, from + 1, from + 180);
+            from += 180;
+            for (i, s) in sims.iter().enumerate().take(2) {
+                let world = crate::api::snapshot_of(&*s.replica).expect("a world").gov().clone();
+                let agreed = s.agree.present_table();
+                for (t, whose) in [(&world, "the world"), (&agreed, "agreement")] {
+                    // Whoever is out plays no further: their world stays before it.
+                    if i == 1 && whose == "the world" && matches!(ask, Ask::KeepOut(_, true)) {
+                        continue;
+                    }
+                    let one = t.members().get(&keys.key(1)).map(|m| m.held);
+                    match &ask {
+                        Ask::Role(_, held) => assert_eq!(one, Some(*held), "member {i}, {whose}"),
+                        Ask::Row(row, role) => assert_eq!(t.cell(*row), *role, "member {i}, {whose}"),
+                        Ask::KeepOut(_, out) => {
+                            assert_eq!(t.standing(&keys.key(1)).kept_out != KeptOut::No, *out, "member {i}, {whose}");
+                            assert_eq!(one, None, "member {i}, {whose}: out, and nobody let member 1 in again");
+                            // A joiner is refused by this list before any welcome.
+                            if i == 0 {
+                                let door = ReplicaFacts(&*s.replica).access().expect("an agreed world");
+                                assert_eq!(door.kept_out.contains(&keys.key(1)), *out, "at the door");
+                            }
+                        }
+                        Ask::Kick(_) => unreachable!(),
+                    }
+                }
+            }
+            if matches!(ask, Ask::KeepOut(_, true)) {
+                // It knows, and plays no further.
+                sims.truncate(1);
+            }
+        }
+        // The menu's changes (crate::gov_desk), each told what became of it.
+        let guest = SetStanding { chosen: Some(Held::GUEST), ..SetStanding::about(keys.key(0)) };
+        let row = Change::Rules(SetMatrix::Cell { row: Row::FriendOfPlayer, role: GUEST_ROLE });
+        let mut press = |change: &Change, leaving| sims[0].gov_change(change, Frame(from + 60), leaving);
+        assert_eq!(press(&Change::Standing(guest), false), Answer::Nothing(Why::LastAdmin));
+        assert_eq!(press(&row, true), Answer::NotWritten);
+        assert_eq!(press(&row, false), Answer::Took(Verdict::Rules));
     }
 
     /// [`FinalLag`]'s summary: exact below 1024 frames, one bucket above, and the `Debug` the end line prints.
@@ -12092,7 +12233,8 @@ pub(crate) mod tests {
                 pin: None,
             };
             let (_, replies) = std::sync::mpsc::channel();
-            let inv = crate::join::Inviter::new(me, line, invite, replies, crate::join::T_JOIN).with_start_grant(true);
+            let inv = crate::join::Inviter::new(me, line, invite, replies, crate::join::T_JOIN)
+                .with_start_grant(crate::join::LetsIn::Anyone);
             let seen = Arc::new(std::sync::Mutex::new(BackupSeen::default()));
             (BackupOnly { inv, admitter, joiner, unsigned, seen: seen.clone() }, seen)
         }
@@ -14675,7 +14817,7 @@ pub(crate) mod tests {
                 }
                 *entry.lock().expect("the entry") = Some(match who {
                     Comes::CAfterLeaving => admit(c),
-                    Comes::CAgain => pe_seams::Return { key: c }.encode().to_vec(),
+                    Comes::CAgain => pe_seams::Return { key: c, request: None }.encode().to_vec(),
                     _ => admit(y),
                 });
             }
@@ -14920,7 +15062,45 @@ pub(crate) mod tests {
         merging: [u64; 2],
         /// What D's player read of work not here yet (crate::arriving), and when.
         read: Vec<(u64, String)>,
+        /// The first kick D was told of.
+        told: Option<ToldKick>,
         end: u64,
+    }
+
+    /// A kick D went by from another's report, before its own world had it.
+    #[derive(Debug)]
+    struct ToldKick {
+        entry: pe_seams::SignedEntry,
+        /// When D first went by it, and when its world had it.
+        at: u64,
+        here: Option<u64>,
+        /// How many frames at or above the kick D had signed before it was told; those it signed from then on until its
+        /// world had the kick, and when.
+        before: usize,
+        over: Vec<(u64, Frame)>,
+    }
+
+    impl ToldKick {
+        /// After D's tick at `f`, in which it signed what it has beyond the first `signed`.
+        fn note(told: &mut Option<ToldKick>, d: &Sim, signed: usize, f: u64) {
+            let points = d.signed_points();
+            let Some(t) = told else {
+                if let Some(entry) = d.holds.reported_members().first().cloned() {
+                    let before = points.iter().filter(|p| p.frame >= entry.entry.stamp).count();
+                    *told = Some(ToldKick { entry, at: f, here: None, before, over: Vec::new() });
+                }
+                return;
+            };
+            let e = &t.entry.entry;
+            if t.here.is_none() {
+                let line = d.replica.live_line(&*d.agree);
+                if line.is_some_and(|l| l.heads.iter().any(|(chain, seq)| *chain == e.chain && *seq >= e.seq)) {
+                    t.here = Some(f);
+                } else {
+                    t.over.extend(points[signed..].iter().filter(|p| p.frame >= e.stamp).map(|p| (f, p.frame)));
+                }
+            }
+        }
     }
 
     /// (M3 A8, 1c-4) A, C and B play; B is cut off from 5 s to 65 s, and does nothing in its last 5 s away. A admits D at
@@ -15003,6 +15183,7 @@ pub(crate) mod tests {
         let (mut joined, mut took, mut in_step, mut merging) = (None, None, None, [0u64; 2]);
         let mut read: Vec<(u64, String)> = Vec::new();
         let mut had = Vec::new();
+        let mut told = None;
         let end = end * hz;
         for f in 1..=end {
             let now = clock.host_time_of(Frame(f));
@@ -15018,7 +15199,9 @@ pub(crate) mod tests {
                 }
             }
             if let Some(d_sim) = &mut d_sim {
+                let signed = d_sim.signed_points().len();
                 let _ = d_sim.tick(now);
+                ToldKick::note(&mut told, d_sim, signed, f);
                 if f == 65 * hz {
                     had = d_sim.replica.world_has().unwrap_or_default();
                 }
@@ -15056,6 +15239,13 @@ pub(crate) mod tests {
         let d = d_sim.expect("A wrote D's Admit");
         println!("held join: D in at {joined:?}, took {took:?}, merging {merging:?}, in step {in_step:?} of {end}");
         println!("D read {read:?}");
+        if let Some(t) = &told {
+            let (at, here, before, stamp) = (t.at, t.here, t.before, t.entry.entry.stamp);
+            println!(
+                "D told of a kick at {stamp:?}: at {at}, here {here:?}, {before} signed over it before, then {:?}",
+                t.over
+            );
+        }
         for (who, sim) in ["A", "C", "B", "E"].into_iter().zip(&founders).filter_map(|(w, s)| Some((w, s.as_ref()?))) {
             println!("{who}: {:?}; pairs {:?}", sim.replica.rerun_status(), sim.agree.pair_states());
         }
@@ -15068,7 +15258,7 @@ pub(crate) mod tests {
             d.replica.rerun_status(),
             d.agree.pair_states()
         );
-        HeldJoin { had, founders, d, joined, took, in_step, merging, read, end }
+        HeldJoin { had, founders, d, joined, took, in_step, merging, read, told, end }
     }
 
     impl HeldJoin {
@@ -15204,6 +15394,39 @@ pub(crate) mod tests {
         assert!(c.is_none_or(|c| !run.d.agree.present().contains(&c)), "D still counts C present");
         let (joined, merged) = (run.joined.unwrap_or(0), run.merging[0]);
         assert!(joined > merged && joined < merged + 5 * hz, "D in at {joined}, A's merge over at {merged}");
+    }
+
+    /// B, an admin, kicked C while it was away, and D has been in for a while when B is back. D's own line to B stays
+    /// down for 5 s more, so it hears of the kick from A's and C's reports before it has the action itself. Its world
+    /// still counts C then: from the kick on it signs nothing until its world has it, or it would vouch for a world with
+    /// C in it. It ends in step, without C. Red with the reported kick ignored ([`Sim::hear_merges`]): D signs on.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: four ball pits on scripted time (run with --release)")]
+    fn a_joiner_already_in_signs_nothing_over_a_kick_it_only_knows_from_a_report() {
+        let kick = |[_, c, _, _]: [MemberKey; 4]| {
+            pe_seams::Remove { key: c, reason: pe_seams::RemoveReason::Admin }.encode().to_vec()
+        };
+        let hz = u64::from(RATE.hz());
+        let run = held_join(68, 50, 150, Some(kick), |f, hub, _, [_, _, b, d]| {
+            if f == 1 {
+                for link in [(b, d), (d, b)] {
+                    hub.dark.lock().expect("the dark windows").insert(link, (5_000_000_000, 70_000_000_000));
+                }
+            }
+        });
+        assert!(run.joined.is_some_and(|f| f < 65 * hz), "D in at {:?}, not before B was back", run.joined);
+        let told = run.told.as_ref().expect("no report told D of the kick");
+        assert!((65 * hz..70 * hz).contains(&told.at), "told at {}, with B's own word there too", told.at);
+        assert!(told.before > 0, "D had signed nothing over the kick before: the row tests nothing");
+        // It signs every few frames: in a second it would have signed several.
+        let here = told.here.expect("D's world never got the kick");
+        assert!(here >= told.at + hz, "told at {}, in its world at {here}: the row tests nothing", told.at);
+        assert_eq!(told.over, [], "D signed over a kick its world lacks");
+        run.assert_ends_in_step();
+        let c = run.founders[1].as_ref().expect("still running");
+        assert!(c.removed().is_some(), "C heard nothing of the kick");
+        let c = pe_seams::test_util::TestKeys::new(68, 5).key(1);
+        assert!(!run.d.agree.present().contains(&c), "D still counts C present");
     }
 
     /// (The design's row 6) C is cut off from everyone for 3 s as D joins. What it did meanwhile comes in just below the start
@@ -15515,7 +15738,7 @@ pub(crate) mod tests {
         let admit = pe_seams::Admit::new(b, crate::genesis::Role::Joiner.perms()).encode().to_vec();
         let kick = pe_seams::Remove { key: b, reason: pe_seams::RemoveReason::Admin }.encode().to_vec();
         let written = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let back = pe_seams::Return { key: b }.encode().to_vec();
+        let back = pe_seams::Return::of_member(b).encode().to_vec();
         let plan = [(s(3), admit.clone()), (s(12), kick), (s(30), admit), (s(60), back)].into_iter().collect();
         let hook = Box::new(Planned { plan, written: written.clone() }) as Box<dyn NetHook>;
         let set = JoinSet { clock: clock.clone(), keys, hub: hub.clone(), line, members: vec![a], genesis };
@@ -15590,7 +15813,7 @@ pub(crate) mod tests {
         let s = |secs: i64| HostTime(secs * 1_000_000_000);
         hub.dark.lock().expect("the dark windows").insert((b, a), (s(14).0, s(19).0));
         let admit = pe_seams::Admit::new(b, crate::genesis::Role::Joiner.perms()).encode().to_vec();
-        let back = pe_seams::Return { key: b }.encode().to_vec();
+        let back = pe_seams::Return::of_member(b).encode().to_vec();
         let written = Arc::new(std::sync::Mutex::new(Vec::new()));
         let plan = [(s(5), admit), (s(17), back)].into_iter().collect();
         let mut hook = Some(Box::new(Planned { plan, written: written.clone() }) as Box<dyn NetHook>);
@@ -22157,6 +22380,35 @@ pub(crate) mod tests {
         hub.now.store(now.0, Ordering::SeqCst);
         for &i in who {
             pair[i].0.tick(now).expect("ticked");
+        }
+    }
+
+    /// One of four games crashes and is never removed. Another quits: it's done within a second, and the two that are left have
+    /// taken it out. Red with the silent one waited for: the quit takes the whole 5 s.
+    #[test]
+    fn a_quit_doesn_t_wait_for_a_game_that_crashed_before() {
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let hub = Hub::default();
+        let mut all = agreeing(4, &clock, &hub, |_| {});
+        let (mut f, hz) = (0, u64::from(RATE.hz()));
+        let mut run = |all: &mut Vec<_>, who: &[usize], frames: u64| {
+            for _ in 0..frames {
+                f += 1;
+                tick_at(all, &clock, &hub, who, f);
+            }
+        };
+        run(&mut all, &[0, 1, 2, 3], 2 * hz);
+        run(&mut all, &[0, 1, 2], 4 * hz);
+        all[1].0.leave();
+        let took = (0..6 * hz).find(|_| {
+            run(&mut all, &[0, 1, 2], 1);
+            all[1].0.leave_status() == LeaveStatus::Settled
+        });
+        assert!(took.is_some_and(|t| t < hz), "{took:?} frames");
+        run(&mut all, &[0, 2], hz);
+        let one = all[1].2;
+        for i in [0, 2] {
+            assert!(!all[i].0.other_members().contains(&one), "member {i} still has it");
         }
     }
 

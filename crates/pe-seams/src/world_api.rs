@@ -518,8 +518,9 @@ pub struct Near {
 pub enum Selector {
     Id(ObjRef),
     Ids(Vec<ObjRef>),
-    /// `*` matches one level, `**` any depth.
+    /// `*` matches one level, `**` any depth, including none.
     Path(String),
+    /// Exact.
     Name(String),
     /// Case-insensitive substring.
     NameLike(String),
@@ -527,8 +528,9 @@ pub enum Selector {
     Near(Near),
     /// Direct children, in their order.
     ChildOf(ObjRef),
-    /// The whole subtree.
+    /// Everything inside it, at any depth, but not the object itself.
     Under(ObjRef),
+    /// Objects that match every one of these.
     All(Vec<Selector>),
 }
 
