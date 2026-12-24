@@ -261,3 +261,32 @@ fn time_of_impact_test() {
     assert!(output.state == ToiState::Hit);
     ensure_small(output.fraction - 0.5, 0.005);
 }
+
+/// Primordial Engine fork: a cube lying on a floor 1 km wide, turning as it slides. In single precision the distance comes out
+/// larger than the target though they touch, so the search has nothing to stand on: it says so, stops nothing, and doesn't
+/// panic in a debug build as C does. (Captured in play: pe-physics tests/swept_local.rs.)
+#[test]
+fn a_search_from_a_wrong_distance_fails_quietly() {
+    let corners = |h: Vec3| -> Vec<Vec3> {
+        let four = [(1.0, 1.0), (-1.0, 1.0), (-1.0, -1.0), (1.0, -1.0)];
+        let all = [1.0, -1.0].into_iter().flat_map(|z| four.map(|(x, y)| (x, y, z)));
+        all.map(|(x, y, z)| v(x * h.x, y * h.y, z * h.z)).collect()
+    };
+    let still = v(-1.8733437, -1.2756511, 1.6018474);
+    let quat = |x, y, z, s| crate::math_functions::Quat { v: v(x, y, z), s };
+    let input = ToiInput {
+        proxy_a: make_proxy(&corners(v(500.0, 1.0, 500.0)), 0.0),
+        proxy_b: make_proxy(&corners(v(0.25, 0.25, 0.25)), 0.0),
+        sweep_a: Sweep { c1: still, c2: still, ..Sweep::default() },
+        sweep_b: Sweep {
+            c2: v(0.13212362, 0.0008629899, 0.18078247),
+            q1: quat(0.016215399, -0.99867374, 0.036283728, -0.03273056),
+            q2: quat(0.013788121, -0.99656177, 0.039608307, -0.07145485),
+            ..Sweep::default()
+        },
+        max_fraction: 1.0,
+    };
+    let output = time_of_impact(&input);
+    assert_eq!((output.state, output.fraction), (ToiState::Failed, 0.0), "{output:?}");
+    assert!(output.distance > 0.006, "though they touch: {output:?}");
+}

@@ -61,6 +61,7 @@ pub struct WorldServer {
 ///   about each one (kept from the archived pe-mcp; api.md 4.4). They go, with the trivial `minimum: 0` beside them;
 /// - an optional field's `anyOf: [X, {"type": "null"}]` or `type: [T, "null"]` becomes X or T: the field is already
 ///   optional by its absence from `required`, and no tool needs an explicit `null` there;
+/// - a union of objects with one key each becomes one object with exactly one of those keys ([`one_key_object`]);
 /// - a description on a variant of a tagged union repeats the flattened target's doc on every op; it goes, and the
 ///   properties keep theirs.
 fn clean_schema(v: &mut Value) {
@@ -94,6 +95,10 @@ fn clean_schema(v: &mut Value) {
                     }
                 }
             }
+            if let Some(keys) = one_key_object(m) {
+                m.remove("oneOf");
+                m.extend(keys);
+            }
             if let Some(Value::Array(vs)) = m.get_mut("oneOf") {
                 for variant in vs.iter_mut() {
                     if let Value::Object(vm) = variant
@@ -108,6 +113,44 @@ fn clean_schema(v: &mut Value) {
         Value::Array(a) => a.iter_mut().for_each(clean_schema),
         _ => {}
     }
+}
+
+/// What `m`'s `oneOf` says, as serde's `{key: value}` for an enum's variants, in one object: each variant is an object that
+/// takes one key of its own, needs it and refuses any other, so together they take an object with exactly one of the keys.
+/// Each variant's description goes to its key. `None` for any other union.
+fn one_key_object(m: &JsonObject) -> Option<JsonObject> {
+    let variants = m.get("oneOf")?.as_array()?;
+    if m.keys().any(|k| k != "oneOf" && k != "description") {
+        return None;
+    }
+    let mut properties = JsonObject::new();
+    for v in variants {
+        let v = v.as_object()?;
+        let known = ["type", "properties", "required", "additionalProperties", "description"];
+        let (key, value) = v.get("properties")?.as_object().filter(|p| p.len() == 1)?.iter().next()?;
+        let alone = v.get("type") == Some(&json!("object"))
+            && v.get("required") == Some(&json!([key]))
+            && v.get("additionalProperties") == Some(&json!(false))
+            && v.keys().all(|k| known.contains(&k.as_str()));
+        if !alone {
+            return None;
+        }
+        let mut value = value.as_object()?.clone();
+        if let Some(d) = v.get("description") {
+            value.entry("description").or_insert_with(|| d.clone());
+        }
+        if properties.insert(key.clone(), Value::Object(value)).is_some() {
+            return None;
+        }
+    }
+    let object = json!({
+        "type": "object",
+        "properties": properties,
+        "additionalProperties": false,
+        "minProperties": 1,
+        "maxProperties": 1,
+    });
+    object.as_object().cloned()
 }
 
 /// Keeps each description once per tool schema: a flattened field repeated on every op keeps its text on the first.
@@ -290,7 +333,7 @@ impl WorldServer {
         WorldServer { api, auth, tool_router, tools: Arc::new(tools) }
     }
 
-    /// Every tool as advertised, before scope filtering (for the schema file and the token budget).
+    /// Every tool as advertised, before scope filtering (for the list's budget).
     pub fn all_tools(&self) -> &[Tool] {
         &self.tools
     }

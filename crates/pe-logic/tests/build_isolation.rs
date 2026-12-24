@@ -3,8 +3,8 @@
 //! `iter_bench_toolchain_min.py` made permanent (@fable-reviewer).
 
 use pe_logic::build::{
-    BuildError, Toolchain, build, build_archive, build_archive_reporting, build_reporting, check_dep_info, check_reads,
-    engine_sdk, pack, toolchain_env,
+    BuildError, Toolchain, build, build_archive, build_reporting, check_dep_info, check_reads, engine_sdk, pack,
+    toolchain_env,
 };
 use std::path::{Path, PathBuf};
 
@@ -58,63 +58,52 @@ fn nothing_of_the_engines_environment_or_working_folder_reaches_the_module() {
     let leaky = leaky_lamp(&root);
     let archive = pack(&leaky).unwrap_or_else(|e| panic!("{e}"));
     let (unpacked, target) = (root.join("w"), root.join("t-archive"));
-    let refused = build_archive(&tc(), &archive, &engine_sdk(), &unpacked, &target, true);
+    let refused = build_archive(&tc(), &archive, &engine_sdk(), &unpacked, &target);
     assert!(matches!(refused, Err(BuildError::NotAllowed(_))), "{refused:?}");
     let clean = pack(&lamp_dir()).unwrap();
-    build_archive(&tc(), &clean, &engine_sdk(), &unpacked, &target, true).unwrap_or_else(|e| panic!("{e}"));
+    build_archive(&tc(), &clean, &engine_sdk(), &unpacked, &target).unwrap_or_else(|e| panic!("{e}"));
     let crate_dir = unpacked.join("script");
     std::fs::copy(leaky.join("src/lib.rs"), crate_dir.join("src/lib.rs")).unwrap();
     let build = |tag: &str| {
-        build(&tc(), &crate_dir, &engine_sdk(), &root.join(format!("t-{tag}")), true)
-            .unwrap_or_else(|e| panic!("{tag}: {e}"))
+        build(&tc(), &crate_dir, &engine_sdk(), &root.join(format!("t-{tag}"))).unwrap_or_else(|e| panic!("{tag}: {e}"))
     };
     let plain = build("plain");
 
     // A variable of the engine's process [V iter_bench_build_asym.py case b: it changed the hash].
     // SAFETY: no thread of this test binary reads the environment outside std (whose reads take its lock): the other
-    // tests only call `var_os` and spawn cargo, both through std (@shader-reviewer's nit on v7-r1).
+    // tests only call `var_os` and spawn rustc, both through std (@shader-reviewer's nit on v7-r1).
     unsafe { std::env::set_var("PE_ISOLATION_PROBE", "from-the-engine") };
     let with_var = build("var");
     unsafe { std::env::remove_var("PE_ISOLATION_PROBE") };
     assert!(with_var == plain, "a variable of the engine's environment reached the module");
 
     // A cargo configuration with `[env]` [V case c] and a rust-toolchain file naming another channel, in the
-    // engine's working folder.
+    // engine's working folder, and the same configuration above the script's.
     let cwd = root.join("engine-cwd");
-    std::fs::create_dir_all(cwd.join(".cargo")).unwrap();
-    std::fs::write(cwd.join(".cargo/config.toml"), "[env]\nPE_ISOLATION_PROBE = \"from-a-config\"\n").unwrap();
+    let config = "[env]\nPE_ISOLATION_PROBE = \"from-a-config\"\n";
+    for dir in [&cwd, &root] {
+        std::fs::create_dir_all(dir.join(".cargo")).unwrap();
+        std::fs::write(dir.join(".cargo/config.toml"), config).unwrap();
+    }
     std::fs::write(cwd.join("rust-toolchain.toml"), "[toolchain]\nchannel = \"nightly\"\n").unwrap();
     let old = std::env::current_dir().unwrap();
     std::env::set_current_dir(&cwd).unwrap();
     let from_cwd = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| build("cwd")));
     std::env::set_current_dir(old).unwrap();
-    assert!(from_cwd.unwrap() == plain, "the engine's working folder reached the module");
-}
-
-#[test]
-fn a_cargo_configuration_above_the_work_folder_is_refused() {
-    let root = scratch("above");
-    std::fs::create_dir_all(root.join(".cargo")).unwrap();
-    std::fs::write(root.join(".cargo/config.toml"), "[env]\nPE_ISOLATION_PROBE = \"above\"\n").unwrap();
-    let archive = pack(&lamp_dir()).unwrap();
-    match build_archive(&tc(), &archive, &engine_sdk(), &root.join("deep/w"), &root.join("t"), true) {
-        Err(BuildError::Environment(e)) => assert!(e.contains("config.toml"), "{e}"),
-        other => panic!("{other:?}"),
-    }
-    assert!(!root.join("deep/w").exists(), "refused before anything is written");
+    assert!(from_cwd.unwrap() == plain, "a folder around the build reached the module");
 }
 
 #[test]
 fn a_rustup_proxy_folder_is_not_a_toolchain() {
     let exe = |n: &str| format!("{n}{}", std::env::consts::EXE_SUFFIX);
     let dir = scratch("proxy");
-    for n in ["cargo", "rustc", "rustup"] {
+    for n in ["rustc", "rustup"] {
         std::fs::write(dir.join(exe(n)), b"").unwrap();
     }
     assert!(matches!(Toolchain::in_bin(&dir), Err(BuildError::Toolchain(_))));
     std::fs::remove_file(dir.join(exe("rustup"))).unwrap();
     let tc = Toolchain::in_bin(&dir).unwrap_or_else(|e| panic!("{e}"));
-    assert!(tc.cargo.is_absolute() && tc.rustc.is_absolute());
+    assert!(tc.rustc.is_absolute());
     assert_eq!(tc.rustc, std::path::absolute(&dir).unwrap().join(exe("rustc")));
     // The toolchain this test runs under is a real one, by absolute path, not rustup's proxy folder.
     let current = tc_current_folder();
@@ -122,7 +111,7 @@ fn a_rustup_proxy_folder_is_not_a_toolchain() {
 }
 
 fn tc_current_folder() -> PathBuf {
-    tc().cargo.parent().unwrap().to_path_buf()
+    tc().rustc.parent().unwrap().to_path_buf()
 }
 
 /// The lamp plus `extra` appended to its `src/lib.rs`, packed: one archive per way of reading outside it.
@@ -149,7 +138,8 @@ fn a_script_that_reads_outside_its_archive_is_refused_on_every_machine_alike() {
             "\npub const P: usize = match option_env!(\"PE_UNSET_FOR_SURE\") { Some(s) => s.len(), None => 0 };\n"
                 .to_string(),
         ),
-        ("env", "\npub const D: &str = env!(\"CARGO_MANIFEST_DIR\");\n".to_string()),
+        // One the service sets for every compile.
+        ("env", "\npub const D: &str = env!(\"TMPDIR\");\n".to_string()),
         ("include_bytes", format!("\npub static B: &[u8] = include_bytes!(\"{}\");\n", fwd(&outside.join("data.bin")))),
         ("path_module", format!("\n#[path = \"{}\"]\nmod far;\n", fwd(&outside.join("far.rs")))),
     ];
@@ -157,19 +147,18 @@ fn a_script_that_reads_outside_its_archive_is_refused_on_every_machine_alike() {
     for (tag, extra) in cases {
         let (work, target) = (root.join(format!("w-{tag}")), root.join(format!("t-{tag}")));
         // The source check refuses it before a compiler starts...
-        match build_archive(&tc(), &lamp_plus(&root, tag, &extra), &engine_sdk(), &work, &target, true) {
+        match build_archive(&tc(), &lamp_plus(&root, tag, &extra), &engine_sdk(), &work, &target) {
             Err(BuildError::NotAllowed(e)) => eprintln!("{tag}: refused: {e}"),
             other => panic!("{tag}: {other:?}"),
         }
         // ... and the second line, the dep-info check, still would after one: the raw compile of the same script.
-        build_archive(&tc(), &clean, &engine_sdk(), &work, &target, true).unwrap_or_else(|e| panic!("{tag}: {e}"));
+        build_archive(&tc(), &clean, &engine_sdk(), &work, &target).unwrap_or_else(|e| panic!("{tag}: {e}"));
         let script = work.join("script");
         let lib = script.join("src/lib.rs");
         let src = std::fs::read_to_string(&lib).unwrap() + &extra;
         std::fs::write(&lib, src).unwrap();
-        let built =
-            build_reporting(&tc(), &script, &engine_sdk(), &target, true).unwrap_or_else(|e| panic!("{tag}: {e}"));
-        match check_reads(&script, &engine_sdk(), &target, "script", &built.sdk_dep_info) {
+        let built = build_reporting(&tc(), &script, &engine_sdk(), &target).unwrap_or_else(|e| panic!("{tag}: {e}"));
+        match check_reads(&script, &built.dep_info) {
             Err(BuildError::Refused(e)) => eprintln!("{tag}: refused after the build: {e}"),
             other => panic!("{tag}: {other:?}"),
         }
@@ -182,7 +171,7 @@ fn a_script_that_reads_outside_its_archive_is_refused_on_every_machine_alike() {
     let src = std::fs::read_to_string(&lib).unwrap() + "\npub static T: [u8; 3] = include!(\"table.rs\");\n";
     std::fs::write(&lib, src).unwrap();
     let archive = pack(&dir).unwrap();
-    build_archive(&tc(), &archive, &engine_sdk(), &root.join("w-inside"), &root.join("t-inside"), true)
+    build_archive(&tc(), &archive, &engine_sdk(), &root.join("w-inside"), &root.join("t-inside"))
         .unwrap_or_else(|e| panic!("inside: {e}"));
 }
 
@@ -243,42 +232,74 @@ fn only_macos_gets_the_toolchain_s_library_folder_and_it_holds_llvm() {
     }
 }
 
-/// A target shared with builds against another pe-sdk copy (every deployed pe-app has its own; @api-eng) holds that copy's `pe_sdk-*.d`, which this build never read: the check passes over it. The pe-sdk
-/// this build linked is still checked: an outside read added to its dep-info is refused.
+/// pe-sdk is compiled once for a target folder and used by every script after it. One script can't change the next one's
+/// build: whatever it leaves, the same archive gives the same module as before, and as in a folder nothing was built in.
 #[test]
-fn another_pe_sdk_copy_s_dep_info_in_the_target_is_not_this_build_s() {
-    let root = scratch("sdk-copies");
-    let archive = pack(&lamp_dir()).unwrap();
-    let (work, target) = (root.join("w"), root.join("t"));
-    let built = build_archive_reporting(&tc(), &archive, &engine_sdk(), &work, &target, true)
-        .unwrap_or_else(|e| panic!("first: {e}"));
-    let deps = target.join("wasm32-unknown-unknown/release/deps");
-    assert!(!built.sdk_dep_info.is_empty(), "no pe-sdk dep-info reported");
-    for d in &built.sdk_dep_info {
-        let n = d.file_name().unwrap().to_string_lossy();
-        assert!(n.starts_with("pe_sdk-") && n.ends_with(".d") && d.is_file(), "{}", d.display());
-        assert_eq!(std::fs::canonicalize(d.parent().unwrap()).unwrap(), std::fs::canonicalize(&deps).unwrap());
+fn one_scripts_build_leaves_nothing_the_next_one_reads() {
+    let root = scratch("in-a-row");
+    let lamp = pack(&lamp_dir()).unwrap();
+    // Its glow twice as strong.
+    let twice = root.join("twice");
+    copy_tree(&lamp_dir(), &twice);
+    let src = std::fs::read_to_string(twice.join("src/lib.rs")).unwrap();
+    assert_eq!(src.matches("intensity: 1.0 }").count(), 1);
+    std::fs::write(twice.join("src/lib.rs"), src.replace("intensity: 1.0 }", "intensity: 2.0 }")).unwrap();
+    let build = |archive: &[u8], target: &str| {
+        build_archive(&tc(), archive, &engine_sdk(), &root.join("w"), &root.join(target))
+    };
+    let first = build(&lamp, "t").unwrap_or_else(|e| panic!("{e}"));
+    assert!(build(&pack(&twice).unwrap(), "t").unwrap_or_else(|e| panic!("{e}")) != first, "another script");
+    let broken = lamp_plus(&root, "broken", "\npub fn f() -> u32 { no_such_name }\n");
+    assert!(matches!(build(&broken, "t"), Err(BuildError::Rustc { .. })));
+    assert!(build(&lamp, "t").unwrap_or_else(|e| panic!("{e}")) == first, "after two other scripts");
+    assert!(build(&lamp, "fresh").unwrap_or_else(|e| panic!("{e}")) == first, "in a fresh folder");
+}
+
+/// A power cut can leave pe-sdk's library in its place with nothing in it, or with zeros. rustc would then find an error at
+/// the first line of every script. It is made again, and the script comes out as before.
+#[test]
+fn a_damaged_pe_sdk_is_made_again_and_not_the_scripts_fault() {
+    let root = scratch("damaged-sdk");
+    let lamp = pack(&lamp_dir()).unwrap();
+    let target = root.join("t");
+    let build =
+        || build_archive(&tc(), &lamp, &engine_sdk(), &root.join("w"), &target).unwrap_or_else(|e| panic!("{e}"));
+    let first = build();
+    let named = |d: &std::fs::DirEntry| d.file_name().to_string_lossy().starts_with("pe-sdk-");
+    let sdk = std::fs::read_dir(&target).unwrap().flatten().find(named).unwrap().path();
+    let library = sdk.join("libpe_sdk.rlib");
+    let whole = std::fs::read(&library).unwrap();
+    for (what, bytes) in
+        [("zeros", vec![0; whole.len()]), ("nothing", Vec::new()), ("half", whole[..whole.len() / 2].to_vec())]
+    {
+        std::fs::write(&library, bytes).unwrap();
+        assert!(build() == first, "{what}");
+        assert!(std::fs::read(&library).unwrap() == whole, "{what}: it is whole again");
     }
-    // Another copy's, as a build against S:\m1run\pe-sdk left it.
-    let other = root.join("other-sdk/src/lib.rs");
-    std::fs::create_dir_all(other.parent().unwrap()).unwrap();
-    std::fs::write(&other, "pub fn x() {}\n").unwrap();
-    let o = other.display().to_string().replace(' ', r"\ ");
-    let stale = deps.join("pe_sdk-00000000deadbeef.d");
-    std::fs::write(&stale, format!("{}: {o}\n\n{o}:\n", deps.join("libpe_sdk-00000000deadbeef.rlib").display()))
-        .unwrap();
-    let again = build_archive_reporting(&tc(), &archive, &engine_sdk(), &work, &target, true)
-        .unwrap_or_else(|e| panic!("with another copy's dep-info present: {e}"));
-    assert_eq!(again.wasm, built.wasm);
-    assert_eq!(again.sdk_dep_info, built.sdk_dep_info, "the fresh build reports the same pe-sdk unit");
-    // This build's own pe-sdk dep-info, with an outside read: refused.
-    let own = &built.sdk_dep_info[0];
-    let kept = std::fs::read_to_string(own).unwrap();
-    std::fs::write(own, format!("{kept}\n{o}:\n")).unwrap();
-    let refused = build_archive_reporting(&tc(), &archive, &engine_sdk(), &work, &target, true);
-    std::fs::write(own, kept).unwrap();
-    match refused {
-        Err(BuildError::Refused(e)) => assert!(e.contains("outside the script's src and pe-sdk's"), "{e}"),
-        other => panic!("{other:?}"),
-    }
+    std::fs::remove_file(&library).unwrap();
+    assert!(build() == first, "without it");
+    // The hash beside it is as easily lost.
+    std::fs::write(sdk.join("hash"), [0; 32]).unwrap();
+    assert!(build() == first, "with another hash");
+}
+
+/// Two builds at once in one target folder, both the first there: each makes pe-sdk's library, one stays, and both scripts
+/// come out as they do alone.
+#[test]
+fn builds_at_once_in_one_folder_dont_meet() {
+    let root = scratch("at-once");
+    let lamp = pack(&lamp_dir()).unwrap();
+    let build = |n: u32, target: &str| {
+        build_archive(&tc(), &lamp, &engine_sdk(), &root.join(format!("w{n}")), &root.join(target))
+            .unwrap_or_else(|e| panic!("{n}: {e}"))
+    };
+    let alone = build(0, "alone");
+    std::thread::scope(|s| {
+        let both = [1, 2].map(|n| s.spawn(move || build(n, "shared")));
+        for b in both {
+            assert!(b.join().unwrap() == alone);
+        }
+    });
+    let left: Vec<_> = std::fs::read_dir(root.join("shared")).unwrap().flatten().map(|e| e.file_name()).collect();
+    assert!(left.iter().all(|n| n == "last" || n.to_string_lossy().starts_with("pe-sdk-")), "{left:?}");
 }

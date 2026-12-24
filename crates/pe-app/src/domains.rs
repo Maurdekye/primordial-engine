@@ -11,6 +11,8 @@
 //!   ([`How::Fresh`]): alone, it could never be opened again. Someone an admin kicked, or whom the game split from, is
 //!   no longer one of its people ([`removed`]). Membership changes while this machine is away aren't learned; the next
 //!   admission refreshes the people.
+//! - **A domain saved here** (the home) learns its people, its name and its line only in the sessions this machine opens
+//!   from that save. In any other session of its id, which may be a stranger's copy, nobody counts, and nothing changes.
 //! - **At most [`MAX_DOMAINS`]**, the most recently admitted first; past it one that isn't saved here and has no people
 //!   goes first, else the oldest, and [`Domains::forget`] drops one. Each keeps at most [`MAX_PEOPLE`] people, the most recently seen first, each with at most
 //!   [`crate::recent::MAX_ADDRS`] addresses.
@@ -307,9 +309,13 @@ impl Domains {
     }
 
     /// This machine was admitted to a session of `id` (labelled `label`, on `line`) at `now_unix`: it goes first,
-    /// keeping its people; `saved`: it is this machine's own save. Past [`MAX_DOMAINS`] the oldest other one that isn't
+    /// keeping its people; `saved`: it is this machine's own save, which no other session of its id changes. Past [`MAX_DOMAINS`] the oldest other one that isn't
     /// saved and has no people goes (nothing could ask for it), else the oldest. Whether anything changed.
     pub fn admitted(&mut self, id: DomainId, label: &str, line: Option<[u8; 32]>, saved: bool, now_unix: u64) -> bool {
+        // Not from the save here: it may be anybody's copy.
+        if !saved && self.get(&id).is_some_and(|d| d.saved) {
+            return false;
+        }
         let label = bounded(label, MAX_LABEL);
         let at = self.list.iter().position(|d| d.id == id);
         let mut d = match at {
@@ -379,6 +385,12 @@ impl Domains {
         self.list.len() != n
     }
 
+    /// Whether what a session of `id` says of who is in it counts here, `how` being how this machine came into it: for a
+    /// domain saved here only if it was opened from that save. An id is a claim that anyone who has seen a card can copy.
+    fn counts(&self, id: &DomainId, how: How) -> bool {
+        how == How::Saved || self.get(id).is_none_or(|d| !d.saved)
+    }
+
     /// Whether `key` is one of `id`'s people: the only signer whose card may stand for a session of that remembered
     /// domain (@engine-architect's rule).
     pub fn vouches(&self, id: &DomainId, key: MemberKey) -> bool {
@@ -409,16 +421,16 @@ impl Store {
         self.changed |= self.domains.admitted(id, label, line, saved, now_unix);
     }
 
-    /// [`Domains::note`], unless `key` is this machine's.
-    pub fn note(&mut self, id: &DomainId, key: MemberKey, addrs: &[SocketAddr], now_unix: u64) {
-        if Some(key) != self.me {
+    /// [`Domains::note`], unless `key` is this machine's or the session doesn't count ([`Domains::counts`]).
+    pub fn note(&mut self, id: &DomainId, key: MemberKey, addrs: &[SocketAddr], how: How, now_unix: u64) {
+        if Some(key) != self.me && self.domains.counts(id, how) {
             self.changed |= self.domains.note(id, key, addrs, now_unix);
         }
     }
 
-    /// [`Domains::reached`], never for this machine.
-    pub fn reached(&mut self, id: &DomainId, key: MemberKey, addr: SocketAddr, now_unix: u64) {
-        if Some(key) != self.me {
+    /// [`Domains::reached`], as [`Store::note`].
+    pub fn reached(&mut self, id: &DomainId, key: MemberKey, addr: SocketAddr, how: How, now_unix: u64) {
+        if Some(key) != self.me && self.domains.counts(id, how) {
             self.changed |= self.domains.reached(id, key, addr, now_unix);
         }
     }
@@ -427,10 +439,11 @@ impl Store {
     fn take_in(&mut self, early: Domains) {
         for d in early.list.into_iter().rev() {
             self.admitted(d.id, &d.label, d.line, d.saved, d.admitted_unix);
+            let how = if d.saved { How::Saved } else { How::Welcomed };
             for p in d.people.iter().rev() {
-                self.note(&d.id, p.key, &p.addrs, p.seen_unix);
+                self.note(&d.id, p.key, &p.addrs, how, p.seen_unix);
                 if let Some(a) = p.reached {
-                    self.reached(&d.id, p.key, a, p.seen_unix);
+                    self.reached(&d.id, p.key, a, how, p.seen_unix);
                 }
             }
         }
@@ -492,7 +505,7 @@ impl Kept {
         }
     }
 
-    fn note(&mut self, id: &DomainId, key: MemberKey, addrs: &[SocketAddr], now_unix: u64) {
+    fn note(&mut self, id: &DomainId, key: MemberKey, addrs: &[SocketAddr], how: How, now_unix: u64) {
         let me = self.store.as_ref().and_then(|s| s.lock().unwrap_or_else(|e| e.into_inner()).me);
         if me == Some(key) {
             return;
@@ -505,31 +518,36 @@ impl Kept {
             self.admitted(d.id, &d.label, d.line, How::Welcomed, d.admitted_unix);
         }
         match &self.store {
-            Some(s) => s.lock().unwrap_or_else(|e| e.into_inner()).note(id, key, addrs, now_unix),
-            None => {
+            Some(s) => s.lock().unwrap_or_else(|e| e.into_inner()).note(id, key, addrs, how, now_unix),
+            None if self.early.counts(id, how) => {
                 self.early.note(id, key, addrs, now_unix);
             }
+            None => {}
         }
     }
 
-    fn reached(&mut self, id: &DomainId, key: MemberKey, addr: SocketAddr, now_unix: u64) {
+    fn reached(&mut self, id: &DomainId, key: MemberKey, addr: SocketAddr, how: How, now_unix: u64) {
         match &self.store {
-            Some(s) => s.lock().unwrap_or_else(|e| e.into_inner()).reached(id, key, addr, now_unix),
-            None => {
+            Some(s) => s.lock().unwrap_or_else(|e| e.into_inner()).reached(id, key, addr, how, now_unix),
+            None if self.early.counts(id, how) => {
                 self.early.reached(id, key, addr, now_unix);
             }
+            None => {}
         }
     }
 
-    fn removed(&mut self, id: &DomainId, key: MemberKey) {
+    fn removed(&mut self, id: &DomainId, key: MemberKey, how: How) {
         match &self.store {
             Some(s) => {
                 let mut s = s.lock().unwrap_or_else(|e| e.into_inner());
-                s.changed |= s.domains.removed(id, key);
+                if s.domains.counts(id, how) {
+                    s.changed |= s.domains.removed(id, key);
+                }
             }
-            None => {
+            None if self.early.counts(id, how) => {
                 self.early.removed(id, key);
             }
+            None => {}
         }
     }
 }
@@ -558,20 +576,21 @@ pub fn admitted(id: DomainId, label: &str, line: Option<[u8; 32]>, how: How) {
     kept().admitted(id, label, line, how, crate::net::unix_now());
 }
 
-/// `key` was removed from the session of `id` this machine is in for cause ([`Domains::removed`]). Memory only.
-pub fn removed(id: &DomainId, key: MemberKey) {
-    kept().removed(id, key);
+/// `key` was removed from the session of `id` this machine is in, by `how`, for cause ([`Domains::removed`]). Memory only.
+pub fn removed(id: &DomainId, key: MemberKey, how: How) {
+    kept().removed(id, key, how);
 }
 
-/// A session of `id`'s hook learned `key`'s addresses: one of its people now. Memory only (the simulation thread calls
-/// it).
-pub fn note(id: &DomainId, key: MemberKey, addrs: &[SocketAddr]) {
-    kept().note(id, key, addrs, crate::net::unix_now());
+/// The hook of a session of `id`, which this machine came into by `how`, learned `key`'s addresses: one of its people
+/// now, if that session counts ([`Domains::counts`]). Memory only (the simulation thread calls it).
+pub fn note(id: &DomainId, key: MemberKey, addrs: &[SocketAddr], how: How) {
+    kept().note(id, key, addrs, how, crate::net::unix_now());
 }
 
-/// This machine joined `key` at `addr`, and is in a session of `id` with it ([`Domains::reached`]).
-pub fn reached(id: &DomainId, key: MemberKey, addr: SocketAddr) {
-    kept().reached(id, key, addr, crate::net::unix_now());
+/// This machine joined `key` at `addr`, and is in a session of `id` with it, having come in by `how`
+/// ([`Domains::reached`], as [`note`]).
+pub fn reached(id: &DomainId, key: MemberKey, addr: SocketAddr, how: How) {
+    kept().reached(id, key, addr, how, crate::net::unix_now());
 }
 
 /// The domains this machine is in now (a session of each runs here), with how many of its sessions: the Domains
@@ -724,15 +743,15 @@ mod tests {
         let (id, k, me) = ([1; 16], MemberKey([5; 32]), MemberKey([9; 32]));
         let (home, open) = (at("10.0.0.5:24642"), at("203.0.113.9:24642"));
         let mut early = Kept::new();
-        early.reached(&id, k, open, 1);
+        early.reached(&id, k, open, How::Welcomed, 1);
         assert!(early.early.list.is_empty(), "no domain, nothing kept");
         early.admitted(id, "Sam's home", None, How::Welcomed, 1);
-        early.note(&id, k, &[home], 1);
-        early.reached(&id, k, open, 1);
-        early.reached(&id, me, open, 1);
+        early.note(&id, k, &[home], How::Welcomed, 1);
+        early.reached(&id, k, open, How::Welcomed, 1);
+        early.reached(&id, me, open, How::Welcomed, 1);
         let store = Arc::new(Mutex::new(Store { me: Some(me), ..Store::default() }));
         early.install(store.clone());
-        early.note(&id, k, &[home], 2);
+        early.note(&id, k, &[home], How::Welcomed, 2);
         let s = store.lock().unwrap();
         let people = &s.domains.get(&id).expect("the domain").people;
         assert_eq!(people.len(), 1, "{people:?}");
@@ -750,15 +769,15 @@ mod tests {
         let mut kept = Kept::new();
         kept.install(store.clone());
         kept.admitted(friend, "Sam's domain", None, How::Welcomed, 1);
-        kept.note(&friend, MemberKey([5; 32]), &[at("10.0.0.5:1")], 1);
+        kept.note(&friend, MemberKey([5; 32]), &[at("10.0.0.5:1")], How::Welcomed, 1);
         for i in 0..MAX_DOMAINS as u8 {
             kept.admitted([i; 16], "Ana's domain", None, How::Fresh, 10 + u64::from(i));
         }
         let ids = || store.lock().unwrap().domains.list.iter().map(|d| d.id).collect::<Vec<_>>();
         assert_eq!(ids(), [friend], "32 visits to the built-ins leave only the friend's domain");
-        kept.note(&[3; 16], me, &[at("10.0.0.9:1")], 98);
+        kept.note(&[3; 16], me, &[at("10.0.0.9:1")], How::Welcomed, 98);
         assert_eq!(ids(), [friend], "this machine itself is nobody else");
-        kept.note(&[3; 16], MemberKey([6; 32]), &[at("192.0.2.6:1")], 99);
+        kept.note(&[3; 16], MemberKey([6; 32]), &[at("192.0.2.6:1")], How::Welcomed, 99);
         assert_eq!(ids(), [[3; 16], friend], "one someone else came into is remembered");
         assert!(store.lock().unwrap().domains.vouches(&[3; 16], MemberKey([6; 32])));
     }
@@ -788,18 +807,58 @@ mod tests {
         let (id, sam) = ([1; 16], MemberKey([5; 32]));
         let mut kept = Kept::new();
         kept.admitted(id, "A", None, How::Welcomed, 1);
-        kept.note(&id, sam, &[at("10.0.0.5:1")], 1);
-        kept.removed(&id, sam);
+        kept.note(&id, sam, &[at("10.0.0.5:1")], How::Welcomed, 1);
+        kept.removed(&id, sam, How::Welcomed);
         assert!(!kept.early.vouches(&id, sam), "before the browser starts");
-        kept.note(&id, sam, &[at("10.0.0.5:1")], 2);
+        kept.note(&id, sam, &[at("10.0.0.5:1")], How::Welcomed, 2);
         let store = Arc::new(Mutex::new(Store::default()));
         kept.install(store.clone());
         assert!(store.lock().unwrap().domains.vouches(&id, sam), "let in again");
         store.lock().unwrap().changed = false;
-        kept.removed(&id, sam);
+        kept.removed(&id, sam, How::Welcomed);
         let s = store.lock().unwrap();
         assert!(!s.domains.vouches(&id, sam) && s.changed, "and after, and the file is written again");
         assert!(s.domains.get(&id).is_some(), "the domain itself stays");
+    }
+
+    /// Whoever has seen the home's card can open a domain with its id. In such a copy nobody becomes one of the home's
+    /// people, nobody stops being one, and the home keeps its name and line: also when the copy is the first session of a
+    /// run, before the browser starts. A visitor to the home itself counts. Red before: the stranger's card stood under
+    /// the home without a warning, for good.
+    #[test]
+    fn a_player_met_only_in_a_copy_of_the_home_isnt_one_of_its_people() {
+        let (home, visitor, stranger) = ([1; 16], MemberKey([5; 32]), MemberKey([6; 32]));
+        let copy = |kept: &mut Kept| {
+            kept.admitted(home, "Mallory's", Some([9; 32]), How::Welcomed, 60);
+            kept.note(&home, stranger, &[at("192.0.2.6:1")], How::Welcomed, 60);
+            kept.reached(&home, stranger, at("203.0.113.6:1"), How::Welcomed, 60);
+            kept.removed(&home, visitor, How::Welcomed);
+        };
+        let own = |kept: &mut Kept| {
+            kept.admitted(home, "Home", Some([3; 32]), How::Saved, 50);
+            kept.note(&home, visitor, &[at("192.0.2.5:1")], How::Saved, 50);
+        };
+        let right = |d: &Domains, when: &str| {
+            let h = d.get(&home).expect(when);
+            assert_eq!((h.label.as_str(), h.line), ("Home", Some([3; 32])), "{when}");
+            assert!(d.vouches(&home, visitor) && !d.vouches(&home, stranger), "{when}: {:?}", h.people);
+        };
+        let mut kept = Kept::new();
+        own(&mut kept);
+        copy(&mut kept);
+        right(&kept.early, "before the browser starts");
+        let store = Arc::new(Mutex::new(Store::default()));
+        kept.install(store.clone());
+        copy(&mut kept);
+        right(&store.lock().unwrap().domains, "after");
+        // The next run starts in the copy.
+        let mut next = Kept::new();
+        copy(&mut next);
+        next.install(store.clone());
+        right(&store.lock().unwrap().domains, "the next run");
+        // Someone who comes to the home later counts from then on.
+        next.note(&home, stranger, &[at("192.0.2.6:1")], How::Saved, 70);
+        assert!(store.lock().unwrap().domains.vouches(&home, stranger));
     }
 
     /// The first session opens before the browser starts: what it noted by then is in the store once the browser
@@ -812,15 +871,15 @@ mod tests {
         let me = MemberKey([9; 32]);
         let mut kept = Kept::new();
         kept.admitted(home, "Home", Some([3; 32]), How::Saved, 50);
-        kept.note(&home, MemberKey([5; 32]), &at(5), 51);
-        kept.note(&home, me, &at(9), 52);
+        kept.note(&home, MemberKey([5; 32]), &at(5), How::Saved, 51);
+        kept.note(&home, me, &at(9), How::Saved, 52);
         let mut store = Store { me: Some(me), ..Store::default() };
         store.domains.admitted(old, "Old", None, false, 10);
         store.domains.admitted(home, "Home", None, false, 5);
         store.domains.note(&home, MemberKey([4; 32]), &at(4), 6);
         let store = Arc::new(Mutex::new(store));
         kept.install(store.clone());
-        kept.note(&home, MemberKey([6; 32]), &at(6), 60);
+        kept.note(&home, MemberKey([6; 32]), &at(6), How::Saved, 60);
         let s = store.lock().unwrap();
         assert_eq!(s.domains.list.iter().map(|d| (d.id, d.admitted_unix)).collect::<Vec<_>>(), [(home, 50), (old, 10)]);
         let people: Vec<u8> = s.domains.get(&home).unwrap().people.iter().map(|p| p.key.0[0]).collect();
@@ -851,8 +910,8 @@ mod tests {
         save_if_changed(&s, &dir);
         assert!(!dir.join(FILE).exists(), "nothing changed, nothing written");
         s.lock().unwrap().admitted([1; 16], "A", None, false, 1);
-        s.lock().unwrap().note(&[1; 16], me, &[at("10.0.0.9:24642")], 1);
-        s.lock().unwrap().note(&[1; 16], MemberKey([2; 32]), &[at("10.0.0.2:24642")], 2);
+        s.lock().unwrap().note(&[1; 16], me, &[at("10.0.0.9:24642")], How::Welcomed, 1);
+        s.lock().unwrap().note(&[1; 16], MemberKey([2; 32]), &[at("10.0.0.2:24642")], How::Welcomed, 2);
         save_if_changed(&s, &dir);
         let back = Domains::load(&dir).unwrap();
         assert_eq!(back.list.len(), 1);
@@ -860,7 +919,7 @@ mod tests {
         // A write that fails (a folder stands where the temporary file goes) is tried again.
         let tmp = dir.join(format!("{FILE}.tmp"));
         std::fs::create_dir_all(&tmp).unwrap();
-        s.lock().unwrap().note(&[1; 16], MemberKey([3; 32]), &[at("10.0.0.3:24642")], 3);
+        s.lock().unwrap().note(&[1; 16], MemberKey([3; 32]), &[at("10.0.0.3:24642")], How::Welcomed, 3);
         save_if_changed(&s, &dir);
         std::fs::remove_dir_all(&tmp).unwrap();
         save_if_changed(&s, &dir);

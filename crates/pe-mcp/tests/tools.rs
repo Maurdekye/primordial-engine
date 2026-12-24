@@ -1,4 +1,4 @@
-//! The nine tools over a real rmcp client/server pair, against the mock world (api.md 6.2, 6.3).
+//! The ten tools over a real rmcp client/server pair, against the mock world (api.md 6.2, 6.3).
 
 use std::sync::Arc;
 
@@ -98,12 +98,57 @@ async fn ten_tools_with_underscore_names_and_clean_schemas() {
     }
 }
 
+/// (api.md 6.2) A selector is one of ten keys. The list has it as one object with exactly one of them, on each tool that
+/// takes one: every selector the engine reads fits, nothing else does, and each key says what the engine's own doc says.
+/// Red with the ten objects of schemars, which take a quarter of the whole list.
+#[tokio::test]
+async fn a_selector_is_one_object_with_one_of_its_keys() {
+    use pe_seams::world_api::Selector;
+    let (_w, c) = client().await;
+    let tools = c.list_all_tools().await.unwrap();
+    let every = json!([
+        {"id": "me"}, {"ids": ["me"]}, {"path": "/Table/*"}, {"name": "Lamp"}, {"name_like": "lam"}, {"has": "Ball"},
+        {"near": {"of": "me", "within_m": 2.0}}, {"child_of": "me"}, {"under": "me"}, {"all": [{"has": "Ball"}]},
+    ]);
+    let mut keys: Vec<String> = Vec::new();
+    for one in every.as_array().unwrap() {
+        serde_json::from_value::<Selector>(one.clone()).unwrap_or_else(|e| panic!("{one}: {e}"));
+        keys.extend(one.as_object().unwrap().keys().cloned());
+    }
+    keys.sort();
+    for refused in [json!({}), json!({"name": "a", "has": "Ball"}), json!({"nam": "a"})] {
+        assert!(serde_json::from_value::<Selector>(refused.clone()).is_err(), "{refused}");
+    }
+    let mut with_one = Vec::new();
+    for t in &tools {
+        let Some(s) = t.input_schema.get("$defs").and_then(|d| d.get("Selector")) else { continue };
+        with_one.push(t.name.to_string());
+        let mut listed: Vec<_> = s["properties"].as_object().expect("one object").keys().cloned().collect();
+        listed.sort();
+        assert_eq!(listed, keys, "{}", t.name);
+        assert_eq!((&s["type"], &s["additionalProperties"]), (&json!("object"), &json!(false)), "{}", t.name);
+        assert_eq!((&s["minProperties"], &s["maxProperties"]), (&json!(1), &json!(1)), "{}", t.name);
+        assert_eq!(
+            s["properties"]["path"]["description"], "`*` matches one level, `**` any depth, including none.",
+            "{}",
+            t.name
+        );
+        assert_eq!(s["properties"]["path"]["type"], "string", "{}", t.name);
+    }
+    with_one.sort();
+    assert_eq!(with_one, ["history_list", "world_apply", "world_query", "world_watch"]);
+}
+
 #[tokio::test]
 async fn the_tool_list_stays_within_its_budget() {
     // api.md 6.2: under 5,000 tokens. A byte proxy until the Claude Code count is recorded: about 4 bytes per token.
     let (_w, c) = client().await;
     let tools = c.list_all_tools().await.unwrap();
     let bytes = serde_json::to_string(&tools).unwrap().len();
+    for t in &tools {
+        println!("{:16} {:6} bytes", t.name, serde_json::to_string(t).unwrap().len());
+    }
+    println!("the tool list: {bytes} bytes");
     assert!(bytes < 20_000, "the tool list is {bytes} bytes, over the 5,000-token proxy");
 }
 
