@@ -1,0 +1,12 @@
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index a12b30c97cce3fd22325385d5506d49e10b77e8c..14565451820eddf4c313c5ba8c9719a8dec8d7ca 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -5123,7 +5123,6 @@ impl Sim {
+         let Ok(signed) = self.agree.submit(entry) else { return Answer::NotWritten };
+         l.chain.took(&signed);
+         match self.agree.does(&signed) {
+-            Some(pe_seams::Verdict::Nothing(why)) => Answer::Nothing(why),
+             Some(verdict) => Answer::Took(verdict),
+             None => Answer::NotWritten,
+         }

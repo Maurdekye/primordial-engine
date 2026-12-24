@@ -80,6 +80,8 @@ pub enum Outcome {
         /// WorldApi submits it as a new transaction with preconditions on the versions this one set.
         inverse: Option<Bytes>,
     },
+    /// It changed nothing. One exception: a claim refused because its author lost the right without knowing marks them in the
+    /// table of roles as having held one ([`crate::Verdict::Proven`]).
     Refused {
         /// The index of the op that failed, if one did.
         op: Option<u32>,
@@ -122,6 +124,8 @@ pub enum Note {
     /// later admission makes them. For the joiner and the admins to be shown, so a member never silently has no body;
     /// pe-app doesn't show it yet, and its display is on M2 F6's list.
     SpawnFailed { key: MemberKey },
+    /// An admin's decision to keep `key` out took it out, but there was no room to remember it: it can be let in again.
+    NotKeptOut { key: MemberKey },
     /// It removed a script (world-model.md 7.9a). Such an entry names only the script, so who reads the changes learns
     /// here which objects it touched.
     ScriptRemoved(Arc<ScriptTook>),

@@ -1,0 +1,14 @@
+diff --git a/crates/pe-app/src/address.rs b/crates/pe-app/src/address.rs
+index 93ac7d74aedb5867bf9955f6c0e0d279feed6d7d..6eea2ed2bcc01d75145c801bd4ee90024a20cb09 100644
+--- a/crates/pe-app/src/address.rs
++++ b/crates/pe-app/src/address.rs
+@@ -498,8 +498,7 @@ impl Opener {
+     /// Whether a member that may let in its friends alone lets `key` in: a friend, while the domain is open to friends or to
+     /// anyone. Never before the agreed world was read.
+     pub fn lets_friend_in(&self, key: MemberKey) -> bool {
+-        self.visibility != Visibility::Closed
+-            && self.who != Who::Invited
++        self.who != Who::Invited
+             && !self.removed.contains(&key)
+             && crate::friends::relation(self.me, key) != pe_seams::Relation::Stranger
+     }

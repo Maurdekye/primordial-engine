@@ -1,0 +1,14 @@
+diff --git a/crates/pe-world/src/putback.rs b/crates/pe-world/src/putback.rs
+index d6dd0b2412464349f33dae6a4a4e0ec3b0ff086c..1bdd6d7a2309c4275e89eea2449bd9c0f4123750 100644
+--- a/crates/pe-world/src/putback.rs
++++ b/crates/pe-world/src/putback.rs
+@@ -349,7 +349,8 @@ impl World {
+             rows.iter().filter_map(|r| if let Read::Member(m) = r { Some(*m) } else { None }).collect();
+         if rules || !keys.is_empty() {
+             let mut gov = (*self.gov).clone();
+-            gov.take(&from.gov, &keys, rules);
++            gov.take(&from.gov, &keys, false);
++            gov.take(&from.gov, &BTreeSet::new(), rules);
+             if *self.gov != gov {
+                 self.gov = Arc::new(gov);
+             }

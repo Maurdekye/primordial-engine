@@ -1,0 +1,12 @@
+diff --git a/crates/pe-app/src/friends.rs b/crates/pe-app/src/friends.rs
+index 5e0b587898d7c3e034da73317e3f3f57da40901b..5866abb0cf1cca2c320244cfbfefe82614f1b1bc 100644
+--- a/crates/pe-app/src/friends.rs
++++ b/crates/pe-app/src/friends.rs
+@@ -636,7 +636,6 @@ pub fn relation(me: MemberKey, key: MemberKey) -> pe_seams::Relation {
+     use pe_seams::Relation;
+     store_of(me).map_or(Relation::Stranger, |s| match locked(&s).friends.friend(&key) {
+         None => Relation::Stranger,
+-        Some(f) if f.confidant => Relation::Confidant,
+         Some(_) => Relation::Friend,
+     })
+ }

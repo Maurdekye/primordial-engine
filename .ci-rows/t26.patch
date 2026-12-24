@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/raise.rs b/crates/pe-app/src/raise.rs
+index 0666764893dec23f9c385af0c5ce118c3072e550..83febeb70bece6283deb7fff9e4eae5a5be90adb 100644
+--- a/crates/pe-app/src/raise.rs
++++ b/crates/pe-app/src/raise.rs
+@@ -24,7 +24,7 @@ pub struct Reports {
+ impl Reports {
+     /// Once a tick, while the agreed table is known: `revision` is [`crate::friends::revision`].
+     pub fn tick(&mut self, revision: u64, admin: bool, present: &[MemberKey]) {
+-        if self.seen.replace((revision, admin)) != Some((revision, admin)) {
++        if self.seen.replace((revision, admin)).is_some() || true {
+             self.due.extend(present);
+         }
+     }

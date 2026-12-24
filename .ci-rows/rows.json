@@ -1,0 +1,585 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "c2be66f1c90767b3aef6a9c2bfa3ad29396eb304",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "sim::tests::the_harness_kick_writes_an_admin_s_remove_and_refuses_a_non_admin"
+   ],
+   "fails": [
+    "sim::tests::the_harness_kick_writes_an_admin_s_remove_and_refuses_a_non_admin"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "f565c14d28354b4c04dfa2cfaa2f9268840a6d11",
+   "args": [
+    "test",
+    "-p",
+    "pe-world",
+    "--test",
+    "import",
+    "--",
+    "rights_that_the_table_of_roles_does_not_give_are_refused"
+   ],
+   "fails": [
+    "rights_that_the_table_of_roles_does_not_give_are_refused"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "08ea07531cb0bf8ef348e73cac873fa1f27fd7f0",
+   "args": [
+    "test",
+    "-p",
+    "pe-world",
+    "--test",
+    "covers",
+    "--",
+    "a_divergence_in_each_hashed_kind_is_found_at_exactly_its_leaf"
+   ],
+   "fails": [
+    "a_divergence_in_each_hashed_kind_is_found_at_exactly_its_leaf"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "6f2e44b6c4e3f9abb594513ed1d22885b9c67f51",
+   "args": [
+    "test",
+    "-p",
+    "pe-world",
+    "--test",
+    "state_diff",
+    "--",
+    "putting_back_a_change_of_the_roles_gives_the_table_it_came_from"
+   ],
+   "fails": [
+    "putting_back_a_change_of_the_roles_gives_the_table_it_came_from"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "6f2e44b6c4e3f9abb594513ed1d22885b9c67f51",
+   "args": [
+    "test",
+    "-p",
+    "pe-world",
+    "--test",
+    "state_diff",
+    "--",
+    "a_put_back_of_table_rows_keeps_the_others_rows"
+   ],
+   "fails": [
+    "a_put_back_of_table_rows_keeps_the_others_rows"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 6",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "815c3e9fe52341e8af98c207f9f92854701b856b",
+   "args": [
+    "test",
+    "-p",
+    "pe-world",
+    "--test",
+    "state_diff",
+    "--",
+    "putting_back_a_change_of_the_roles_gives_the_table_it_came_from"
+   ],
+   "fails": [
+    "putting_back_a_change_of_the_roles_gives_the_table_it_came_from"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 7",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "0474b657ad52e2e6340f64612f0eb4bf08936756",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "gov_desk::tests::a_press_has_one_answer"
+   ],
+   "fails": [
+    "gov_desk::tests::a_press_has_one_answer"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "red 8",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "15a0a279b120794f77b69281514052a15fef52ea",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "gov_desk::tests::the_table_is_wanted_only_while_it_is_read"
+   ],
+   "fails": [
+    "gov_desk::tests::the_table_is_wanted_only_while_it_is_read"
+   ],
+   "patch": "t7.patch"
+  },
+  {
+   "name": "red 9",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "38f8e8fba683eb0bdc9ff64afa13f3488b32e460",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "kick::tests::the_verbs_are_refused_unarmed_and_read_as_their_usage_says_armed"
+   ],
+   "fails": [
+    "kick::tests::the_verbs_are_refused_unarmed_and_read_as_their_usage_says_armed"
+   ],
+   "patch": "t8.patch"
+  },
+  {
+   "name": "red 10",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "446afea97e598f64d43c3cabbd6c13522cd206c8",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "sim::tests::the_harness_kick_writes_an_admin_s_remove_and_refuses_a_non_admin"
+   ],
+   "fails": [
+    "sim::tests::the_harness_kick_writes_an_admin_s_remove_and_refuses_a_non_admin"
+   ],
+   "patch": "t9.patch"
+  },
+  {
+   "name": "red 11",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "5016d205e8d5a89b83ef660e85f6ee7e34390894",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "join::tests::an_admit_says_what_the_joiner_is_to_this_player"
+   ],
+   "fails": [
+    "join::tests::an_admit_says_what_the_joiner_is_to_this_player"
+   ],
+   "patch": "t10.patch"
+  },
+  {
+   "name": "red 12",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "5016d205e8d5a89b83ef660e85f6ee7e34390894",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "raise::tests::a_game_reports_whom_its_player_s_list_raises_and_nobody_else"
+   ],
+   "fails": [
+    "raise::tests::a_game_reports_whom_its_player_s_list_raises_and_nobody_else"
+   ],
+   "patch": "t10.patch"
+  },
+  {
+   "name": "red 13",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "af00c02ce7bf68c5db34b05c6eef16acf8371340",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "join::tests::an_admit_says_what_the_joiner_is_to_this_player"
+   ],
+   "fails": [
+    "join::tests::an_admit_says_what_the_joiner_is_to_this_player"
+   ],
+   "patch": "t11.patch"
+  },
+  {
+   "name": "red 14",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "11440bb84ae9a1be1e38c71b88789476e71a29e7",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "join::tests::an_admit_says_what_the_joiner_is_to_this_player"
+   ],
+   "fails": [
+    "join::tests::an_admit_says_what_the_joiner_is_to_this_player"
+   ],
+   "patch": "t12.patch"
+  },
+  {
+   "name": "red 15",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "11440bb84ae9a1be1e38c71b88789476e71a29e7",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "session::tests::a_private_domain_refuses_an_uninvited_join_and_a_friend_let_in_once_comes_back"
+   ],
+   "fails": [
+    "session::tests::a_private_domain_refuses_an_uninvited_join_and_a_friend_let_in_once_comes_back"
+   ],
+   "patch": "t12.patch"
+  },
+  {
+   "name": "red 16",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "a8a63fb937f68ce6bcc18ff2f053cc4a574ed9d4",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "join::tests::a_member_with_the_right_lets_in_its_own_friends_and_nobody_else"
+   ],
+   "fails": [
+    "join::tests::a_member_with_the_right_lets_in_its_own_friends_and_nobody_else"
+   ],
+   "patch": "t13.patch"
+  },
+  {
+   "name": "red 17",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "a8a63fb937f68ce6bcc18ff2f053cc4a574ed9d4",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "session::tests::who_comes_in_gets_the_role_of_whom_they_know_and_a_guest_lets_in_their_friends"
+   ],
+   "fails": [
+    "session::tests::who_comes_in_gets_the_role_of_whom_they_know_and_a_guest_lets_in_their_friends"
+   ],
+   "patch": "t13.patch"
+  },
+  {
+   "name": "red 18",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "550a23d936a9cf4edd05a0c05a08138aa611e9e6",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "join::tests::a_member_with_the_right_lets_in_its_own_friends_and_nobody_else"
+   ],
+   "fails": [
+    "join::tests::a_member_with_the_right_lets_in_its_own_friends_and_nobody_else"
+   ],
+   "patch": "t14.patch"
+  },
+  {
+   "name": "red 19",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "550a23d936a9cf4edd05a0c05a08138aa611e9e6",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "session::tests::who_comes_in_gets_the_role_of_whom_they_know_and_a_guest_lets_in_their_friends"
+   ],
+   "fails": [
+    "session::tests::who_comes_in_gets_the_role_of_whom_they_know_and_a_guest_lets_in_their_friends"
+   ],
+   "patch": "t14.patch"
+  },
+  {
+   "name": "red 20",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "520ed8e4d1d7c9c4428bf55d084f2f401c71a762",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "join::tests::a_member_with_the_right_lets_in_its_own_friends_and_nobody_else"
+   ],
+   "fails": [
+    "join::tests::a_member_with_the_right_lets_in_its_own_friends_and_nobody_else"
+   ],
+   "patch": "t15.patch"
+  },
+  {
+   "name": "red 21",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "c3d2183a13484c44729248f2f93bf5b0db3bd6e0",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "join::tests::a_member_with_the_right_lets_in_its_own_friends_and_nobody_else"
+   ],
+   "fails": [
+    "join::tests::a_member_with_the_right_lets_in_its_own_friends_and_nobody_else"
+   ],
+   "patch": "t16.patch"
+  },
+  {
+   "name": "red 22",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "4c8d37881f7ec9839cd28814cb44b8ee5301213e",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "join::tests::a_member_with_the_right_lets_in_its_own_friends_and_nobody_else"
+   ],
+   "fails": [
+    "join::tests::a_member_with_the_right_lets_in_its_own_friends_and_nobody_else"
+   ],
+   "patch": "t17.patch"
+  },
+  {
+   "name": "red 23",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "ad494c7ba9e095e3130c163185f4aa4a3b37b48e",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "join::tests::a_member_with_the_right_lets_in_its_own_friends_and_nobody_else"
+   ],
+   "fails": [
+    "join::tests::a_member_with_the_right_lets_in_its_own_friends_and_nobody_else"
+   ],
+   "patch": "t18.patch"
+  },
+  {
+   "name": "red 24",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "2ac587eee31f1e4e7e5faa090d8f2b04a879b7b0",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "join::tests::a_member_with_the_right_lets_in_its_own_friends_and_nobody_else"
+   ],
+   "fails": [
+    "join::tests::a_member_with_the_right_lets_in_its_own_friends_and_nobody_else"
+   ],
+   "patch": "t19.patch"
+  },
+  {
+   "name": "red 25",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "44de0386e8ce6c0442c838ec2c4cf0c93fdd28bd",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "join::tests::a_member_with_the_right_lets_in_its_own_friends_and_nobody_else"
+   ],
+   "fails": [
+    "join::tests::a_member_with_the_right_lets_in_its_own_friends_and_nobody_else"
+   ],
+   "patch": "t20.patch"
+  },
+  {
+   "name": "red 26",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "870c618ca1497662ef3fedf4e3e4e9e11c884d7f",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "join::tests::a_member_with_the_right_lets_in_its_own_friends_and_nobody_else"
+   ],
+   "fails": [
+    "join::tests::a_member_with_the_right_lets_in_its_own_friends_and_nobody_else"
+   ],
+   "patch": "t21.patch"
+  },
+  {
+   "name": "red 27",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "870c618ca1497662ef3fedf4e3e4e9e11c884d7f",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "session::tests::who_comes_in_gets_the_role_of_whom_they_know_and_a_guest_lets_in_their_friends"
+   ],
+   "fails": [
+    "session::tests::who_comes_in_gets_the_role_of_whom_they_know_and_a_guest_lets_in_their_friends"
+   ],
+   "patch": "t21.patch"
+  },
+  {
+   "name": "red 28",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "5b9d53ad16bb131073de5e259e95a17952d5a722",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "join::tests::a_member_without_the_right_lets_b_s_new_game_in_on_b_s_word"
+   ],
+   "fails": [
+    "join::tests::a_member_without_the_right_lets_b_s_new_game_in_on_b_s_word"
+   ],
+   "patch": "t22.patch"
+  },
+  {
+   "name": "red 29",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "82bfdf6faed0f03a6e92d07fcacccea6b573ecb4",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "raise::tests::a_game_reports_whom_its_player_s_list_raises_and_nobody_else"
+   ],
+   "fails": [
+    "raise::tests::a_game_reports_whom_its_player_s_list_raises_and_nobody_else"
+   ],
+   "patch": "t23.patch"
+  },
+  {
+   "name": "red 30",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "fec43b995540068bb755caf729e34d2147eb2f24",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "raise::tests::a_game_reports_whom_its_player_s_list_raises_and_nobody_else"
+   ],
+   "fails": [
+    "raise::tests::a_game_reports_whom_its_player_s_list_raises_and_nobody_else"
+   ],
+   "patch": "t24.patch"
+  },
+  {
+   "name": "red 31",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "da698f623789af7adde1003bfaf1a008869f2ed6",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "raise::tests::a_game_reports_whom_its_player_s_list_raises_and_nobody_else"
+   ],
+   "fails": [
+    "raise::tests::a_game_reports_whom_its_player_s_list_raises_and_nobody_else"
+   ],
+   "patch": "t25.patch"
+  },
+  {
+   "name": "red 32",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "db4d52fd8a8f4b388c4f2e9dba49ebca561d5357",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "raise::tests::a_game_reports_whom_its_player_s_list_raises_and_nobody_else"
+   ],
+   "fails": [
+    "raise::tests::a_game_reports_whom_its_player_s_list_raises_and_nobody_else"
+   ],
+   "patch": "t26.patch"
+  }
+ ]
+}

@@ -56,7 +56,6 @@ fn build(tag: &str, src: &str) -> (Hash, Vec<u8>) {
         &lamp,
         &root.join("crates/pe-sdk"),
         &root.join("target"),
-        true,
     )
     .unwrap_or_else(|e| panic!("{e}"));
     (Hash::of("pe.test.source", src.as_bytes()), wasm)

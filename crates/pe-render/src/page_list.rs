@@ -78,8 +78,10 @@ pub struct Field {
     /// The text box's own id: a press on the box comes back as this button (the window's keyboard types into it).
     /// `None`: the box is no button.
     pub id: Option<u32>,
-    /// The box has the keyboard: drawn with a caret after the text and a brighter outline.
+    /// The box has the keyboard: drawn with its caret and a brighter outline.
     pub focused: bool,
+    /// The character of the text that the caret stands before.
+    pub caret: usize,
 }
 
 /// What the page shows, top to bottom.
@@ -119,6 +121,30 @@ struct Layout {
     field: Option<(Rect, Rect, Buttons)>,
     keys: Vec<(u32, [u32; 4])>,
     lines: Vec<([u32; 4], String)>,
+}
+
+/// A large row's height above its first detail line, and what each further detail line adds.
+const NAME_PX: u32 = 64;
+const DETAIL_PX: u32 = 52;
+/// The size of a large page's details, and the size below which one goes on on another line instead of shrinking.
+const LARGE_DETAIL: f32 = 44.;
+const LEAST_DETAIL: f32 = 36.;
+
+/// A detail in the lines it takes in `width` pixels on a large page: one, or up to three broken between words.
+fn detail_lines(detail: &str, width: u32) -> Vec<&str> {
+    let room = width.saturating_sub(2 * GAP_PX + 1) as f32;
+    let fits = |t: &str, px| crate::labels::text_width(t, px) <= room;
+    let (mut lines, mut rest) = (Vec::new(), detail);
+    while lines.len() < 2 && !fits(rest, LEAST_DETAIL) {
+        let Some(at) = rest.match_indices(' ').map(|(i, _)| i).take_while(|i| fits(&rest[..*i], LARGE_DETAIL)).last()
+        else {
+            break;
+        };
+        lines.push(&rest[..at]);
+        rest = &rest[at + 1..];
+    }
+    lines.push(rest);
+    lines
 }
 
 fn layout(spec: &ListSpec) -> Layout {
@@ -184,21 +210,21 @@ fn layout(spec: &ListSpec) -> Layout {
             s.rows
                 .iter()
                 .map(|row| {
-                    let r = take(row_px);
+                    let width = if large && row.buttons.len() <= 3 && row.marks.is_none() { 211 } else { BUTTON_W };
+                    let mut h = row_px;
+                    if large && !spec.paged && row.marks.is_none() {
+                        let r = [MARGIN_PX, 0, w - MARGIN_PX, row_px];
+                        let right = buttons(r, &row.buttons, width).first().map_or(r[2], |(_, b)| b[0]);
+                        h += DETAIL_PX * (detail_lines(&row.detail, right - r[0]).len() as u32 - 1);
+                    }
+                    let r = take(h);
                     if large && !spec.paged && s.rows.len() == 1 && row.marks.is_some() && !row.buttons.is_empty() {
                         // A selected domain has room for a full row of actions below its name.
                         let actions = take(90);
                         let width = ((actions[2] - actions[0]) / row.buttons.len() as u32).saturating_sub(GAP_PX);
                         return (r, buttons(actions, &row.buttons, width));
                     }
-                    (
-                        r,
-                        buttons(
-                            r,
-                            &row.buttons,
-                            if large && row.buttons.len() <= 3 && row.marks.is_none() { 211 } else { BUTTON_W },
-                        ),
-                    )
+                    (r, buttons(r, &row.buttons, width))
                 })
                 .collect()
         };
@@ -376,7 +402,7 @@ fn domain_key(rows: &[Row]) -> Vec<(Mark, &'static str)> {
 fn render(spec: &ListSpec, l: &Layout, hover: Option<u32>, pressed: Option<u32>) -> OverlayImage {
     let mut c = Canvas::new(l.size);
     c.reading_plate();
-    let small = if l.large { 44. } else { 23. };
+    let small = if l.large { LARGE_DETAIL } else { 23. };
     let text = if l.large && !spec.paged {
         56.
     } else if l.large {
@@ -434,7 +460,8 @@ fn render(spec: &ListSpec, l: &Layout, hover: Option<u32>, pressed: Option<u32>)
         for (row, (r, bs)) in s.rows.iter().zip(rows) {
             c.stroke(&[[32., r[3] as f32], [PAGE_PX as f32 - 32., r[3] as f32]], false, 1.45, GOLD, 0.55);
             let text_right = bs.first().filter(|(_, b)| b[1] < r[3]).map_or(r[2], |(_, b)| b[0]);
-            let half = (r[1] + r[3]) / 2;
+            let several = l.large && !spec.paged && row.marks.is_none();
+            let half = if several { r[1] + NAME_PX } else { (r[1] + r[3]) / 2 };
             let colour = if row.dim { DIM } else { CHALK };
             let left = if let Some(marks) = row.marks {
                 domain_icons(&mut c, *r, marks);
@@ -444,7 +471,12 @@ fn render(spec: &ListSpec, l: &Layout, hover: Option<u32>, pressed: Option<u32>)
             };
             let bottom = if row.marks.is_some() && row.detail.is_empty() { r[3] } else { half };
             c.text_left([left, r[1], text_right, bottom], &row.text, text, colour);
-            c.text_left([left, half, text_right, r[3]], &row.detail, small, if row.dim { DIM } else { GOLD });
+            let detail = if several { detail_lines(&row.detail, text_right - left) } else { vec![row.detail.as_str()] };
+            let high = (r[3] - half) / detail.len() as u32;
+            for (i, line) in (0..).zip(detail) {
+                let top = half + i * high;
+                c.text_left([left, top, text_right, top + high], line, small, if row.dim { DIM } else { GOLD });
+            }
             for (b, (id, br)) in row.buttons.iter().zip(bs) {
                 button(&mut c, *br, &b.label, b.enabled, glow(*id), small);
                 if let Some((_, pct)) = spec.fill.filter(|(f, _)| f == id && b.enabled) {
@@ -461,7 +493,10 @@ fn render(spec: &ListSpec, l: &Layout, hover: Option<u32>, pressed: Option<u32>)
         let e = [field[0] as f32 + 0.5, field[1] as f32 + 0.5, field[2] as f32 - 0.5, field[3] as f32 - 0.5];
         c.outline(e, if f.focused { 2.0 } else { 1.2 }, GOLD, if f.focused { 1.0 } else { 0.6 });
         let (shown, colour) = match (f.focused, f.text.is_empty()) {
-            (true, _) => (format!("{}|", f.text), CHALK),
+            (true, _) => {
+                let before: String = f.text.chars().take(f.caret).collect();
+                (format!("{before}|{}", &f.text[before.len()..]), CHALK)
+            }
             (false, true) => (f.placeholder.clone(), DIM),
             (false, false) => (f.text.clone(), CHALK),
         };
@@ -733,6 +768,33 @@ mod tests {
             for label in labels {
                 assert!(label.pixels >= 38. && !label.outside_box && label.text == label.shown, "{label:?}");
             }
+        }
+    }
+
+    /// A detail too long for its line goes on below it at a readable size, and its row grows; a short one's row doesn't.
+    #[test]
+    fn a_long_detail_takes_more_lines() {
+        let row = |detail: &str| Row {
+            text: "Friends of others".into(),
+            detail: detail.into(),
+            buttons: vec![Button::new(1, "Admin"), Button::new(2, "Guest")],
+            ..Default::default()
+        };
+        let long = "Of any other player here. Then anyone here can make anyone an admin.";
+        let rows = vec![row("Of an admin here"), row(long), row("")];
+        let spec = ListSpec { sections: vec![Section { rows, ..Default::default() }], ..Default::default() };
+        let l = layout(&spec);
+        let high: Vec<u32> = l.sections[0].1.iter().map(|(r, _)| r[3] - r[1]).collect();
+        assert_eq!((high[0], high[2]), (128, 128));
+        assert!(high[1] > 128, "{high:?}");
+        #[cfg(debug_assertions)]
+        {
+            let (_, labels) = crate::menu::audit_rendered_text(|| render(&spec, &l, None, None));
+            for label in &labels {
+                assert!(label.pixels >= 36. && !label.outside_box && label.text == label.shown, "{label:?}");
+            }
+            let shown: Vec<_> = labels.iter().map(|l| l.shown.as_str()).collect();
+            assert!(shown.join(" ").contains(long), "{shown:?}");
         }
     }
 

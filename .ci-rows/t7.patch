@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/gov_desk.rs b/crates/pe-app/src/gov_desk.rs
+index 70181c0a98f671f509e0cc504af0d43493642e7e..3549153af28a66b14b08f37c28c9d8a7d4f8b32e 100644
+--- a/crates/pe-app/src/gov_desk.rs
++++ b/crates/pe-app/src/gov_desk.rs
+@@ -94,7 +94,7 @@ impl GovDesk {
+ 
+     /// The simulation's: whether to [`GovDesk::show`] the table.
+     pub(crate) fn wanted(&self) -> bool {
+-        std::mem::take(&mut self.lock().read)
++        self.lock().read
+     }
+ 
+     pub(crate) fn show(&self, table: GovTable) {

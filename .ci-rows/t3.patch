@@ -1,0 +1,13 @@
+diff --git a/crates/pe-world/src/tree.rs b/crates/pe-world/src/tree.rs
+index 8c24a88e25f5677c6562b3a5ad4fdd3d44e65779..4133212e54ade868cc82c45e840ac0beac509d39 100644
+--- a/crates/pe-world/src/tree.rs
++++ b/crates/pe-world/src/tree.rs
+@@ -975,7 +975,7 @@ impl World {
+                     e.push((k.0.to_vec(), p.to_le_bytes().to_vec()));
+                 }
+             }
+-            table::ROLES => e = self.gov.rows(),
++            table::ROLES => {}
+             table::CLAIMS | table::COOLDOWNS | table::TOMBSTONES | table::HAND_PACKS | table::FEED => {
+                 e = self.object_tables().rows(index);
+             }

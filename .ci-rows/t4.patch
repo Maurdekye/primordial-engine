@@ -1,0 +1,13 @@
+diff --git a/crates/pe-world/src/putback.rs b/crates/pe-world/src/putback.rs
+index d6dd0b2412464349f33dae6a4a4e0ec3b0ff086c..dfcefe1e450431e426694e9fb8594c875253ef82 100644
+--- a/crates/pe-world/src/putback.rs
++++ b/crates/pe-world/src/putback.rs
+@@ -256,7 +256,7 @@ impl World {
+             for r in &rows {
+                 self.copy_table_row(from, r, &mut out)?;
+             }
+-            self.copy_gov(from, &rows);
++            let _ = Self::copy_gov;
+             let moved: Vec<ObjectId> =
+                 out.footprint.reparented.iter().map(|&(o, _)| o).chain(out.footprint.created.iter().copied()).collect();
+             self.detach_w_only(from, &walked, &mut out)?;

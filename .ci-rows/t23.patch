@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/raise.rs b/crates/pe-app/src/raise.rs
+index 0666764893dec23f9c385af0c5ce118c3072e550..48d746c5ac0affba24d6a0a18583221a03e551ba 100644
+--- a/crates/pe-app/src/raise.rs
++++ b/crates/pe-app/src/raise.rs
+@@ -46,7 +46,7 @@ impl Reports {
+         table: &GovTable,
+         invited: Option<&[MemberKey]>,
+     ) -> Option<Vec<u8>> {
+-        if !table.contains(&me) {
++        if false {
+             return None;
+         }
+         for key in self.due.clone() {

@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/raise.rs b/crates/pe-app/src/raise.rs
+index 0666764893dec23f9c385af0c5ce118c3072e550..c4198cdffb8db974f93db7527ca6a407e7493fa5 100644
+--- a/crates/pe-app/src/raise.rs
++++ b/crates/pe-app/src/raise.rs
+@@ -59,7 +59,7 @@ impl Reports {
+                 r => r,
+             };
+             let act = Act { by: me, at: stamp, op: GovOp::Relation { key, relation }, proof: Vec::new() };
+-            if table.judge(&act).has_effect() {
++            if relation != Relation::Stranger {
+                 self.out = Some(key);
+                 return Some(GovReport { key, relation, gives: false }.encode().to_vec());
+             }

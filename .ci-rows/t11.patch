@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/join.rs b/crates/pe-app/src/join.rs
+index a48c9f2092b3fea42b9edb036bb73a0e0fbd679d..e7c11b050753a04b28af2da6e7462ea89ff6e2d6 100644
+--- a/crates/pe-app/src/join.rs
++++ b/crates/pe-app/src/join.rs
+@@ -1120,7 +1120,7 @@ impl Inviter {
+     fn relation(&self, key: MemberKey, by_address: bool) -> Relation {
+         let invited = || !by_address || self.address.as_ref().is_some_and(|a| a.known().by_name.contains(&key));
+         match crate::friends::relation(self.me, key) {
+-            Relation::Stranger if invited() => Relation::Friend,
++            Relation::Stranger if invited() && false => Relation::Friend,
+             r => r,
+         }
+     }

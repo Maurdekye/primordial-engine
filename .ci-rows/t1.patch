@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/peworld.rs b/crates/pe-replica/src/peworld.rs
+index 51fce147d44a38631d5962340ee71e2d6476204d..d4d8f6496e2f73df00cbecacbd689836eeccb515 100644
+--- a/crates/pe-replica/src/peworld.rs
++++ b/crates/pe-replica/src/peworld.rs
+@@ -462,7 +462,7 @@ impl PeWorld {
+             }
+             // Rights alone: nothing in the world moves for them.
+             Verdict::Role { .. } | Verdict::Row { .. } | Verdict::Rules => {
+-                self.world.set_gov(gov);
++                drop(gov);
+                 (applied(), Effects::default())
+             }
+         }

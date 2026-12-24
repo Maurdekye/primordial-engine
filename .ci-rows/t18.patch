@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/join.rs b/crates/pe-app/src/join.rs
+index a48c9f2092b3fea42b9edb036bb73a0e0fbd679d..00741ffcf513dc1ba5b8671210309307066852fc 100644
+--- a/crates/pe-app/src/join.rs
++++ b/crates/pe-app/src/join.rs
+@@ -1832,7 +1832,7 @@ impl Inviter {
+         let Some(j) = self.joins.remove(&key) else { return };
+         self.stats.failed += 1;
+         // Only an admin's game removes a joiner that didn't finish: a guest's leaves it to theirs ([`Inviter::backup_tick`]).
+-        let admitted = j.step >= Step::Admitted && self.lets_in == Some(LetsIn::Anyone);
++        let admitted = j.step >= Step::Admitted;
+         if admitted && !self.kicks.iter().any(|(k, _)| *k == key) {
+             self.kicks.push((key, reason));
+         }

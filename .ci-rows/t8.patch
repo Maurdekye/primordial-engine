@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/kick.rs b/crates/pe-app/src/kick.rs
+index d0da81e31fa6202e33fb36a24d3f7c1c8b04bce9..494e86b4a3045f5c496b45242d0486f181cbdfc5 100644
+--- a/crates/pe-app/src/kick.rs
++++ b/crates/pe-app/src/kick.rs
+@@ -70,7 +70,7 @@ fn parse(armed: bool, word: &str, args: &str) -> Result<Ask, String> {
+         ("role", [who, "guest"]) => hex(who).map(|k| Ask::Role(k, Held::GUEST)),
+         ("role", [who, out @ ("out" | "in")]) => hex(who).map(|k| Ask::KeepOut(k, *out == "out")),
+         ("row", [n, role @ ("admin" | "guest")]) => {
+-            let row = n.parse::<u8>().ok().and_then(|n| Row::from_byte(n.checked_sub(1)?));
++            let row = n.parse::<u8>().ok().and_then(|n| Row::from_byte(n.saturating_sub(1)));
+             row.map(|r| Ask::Row(r, if *role == "admin" { ADMIN_ROLE } else { GUEST_ROLE }))
+         }
+         _ => None,

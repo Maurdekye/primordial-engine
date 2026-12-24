@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/join.rs b/crates/pe-app/src/join.rs
+index a48c9f2092b3fea42b9edb036bb73a0e0fbd679d..5c1405b6e599ed23fac1e2a38a624ae21a838a3d 100644
+--- a/crates/pe-app/src/join.rs
++++ b/crates/pe-app/src/join.rs
+@@ -1571,7 +1571,7 @@ impl Inviter {
+                     self.fail_key(from, &couldnt_build(&label), members);
+                 }
+                 // At any step before the entry: a newer script may have sent it back to building meanwhile.
+-                (AppMsg::JoinSigned { until, sig }, Step::Welcomed | Step::Ready) => {
++                (AppMsg::JoinSigned { until, sig }, Step::Ready) => {
+                     if let Some(back) = &mut j.back
+                         && let (Some(since), None) = (back.asked, back.request)
+                     {

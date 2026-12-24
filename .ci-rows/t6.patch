@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/gov_desk.rs b/crates/pe-app/src/gov_desk.rs
+index 70181c0a98f671f509e0cc504af0d43493642e7e..ca181c662b1e069a53118a8fc90aa5bb64f5e772 100644
+--- a/crates/pe-app/src/gov_desk.rs
++++ b/crates/pe-app/src/gov_desk.rs
+@@ -70,7 +70,7 @@ impl GovDesk {
+         let mut d = self.lock();
+         d.last += 1;
+         let n = d.last;
+-        if d.asked.len() < KEPT {
++        if d.asked.len() < 2 * KEPT {
+             d.asked.push_back((n, change));
+         } else {
+             d.answered(n, Answer::NotWritten);

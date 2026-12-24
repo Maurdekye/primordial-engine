@@ -1,0 +1,15 @@
+diff --git a/crates/pe-app/src/join.rs b/crates/pe-app/src/join.rs
+index a48c9f2092b3fea42b9edb036bb73a0e0fbd679d..d6668936aa1a7d06c63efd7f34532616b33c1c29 100644
+--- a/crates/pe-app/src/join.rs
++++ b/crates/pe-app/src/join.rs
+@@ -1060,10 +1060,6 @@ impl Inviter {
+         let members = self.pin_seen.as_ref().map(|(_, m, _)| m.clone()).unwrap_or_default();
+         for (_, key) in ready {
+             // The domain may have closed since, or the player taken this one off the list.
+-            if let Some(why) = self.shut(key) {
+-                self.fail_key(key, why, &members);
+-                continue;
+-            }
+             let Some(j) = self.joins.get_mut(&key) else { continue };
+             if unstepped {
+                 j.since = now;

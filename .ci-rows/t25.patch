@@ -1,0 +1,16 @@
+diff --git a/crates/pe-app/src/raise.rs b/crates/pe-app/src/raise.rs
+index 0666764893dec23f9c385af0c5ce118c3072e550..2070b55b23172461680f83df68ee05be8306143c 100644
+--- a/crates/pe-app/src/raise.rs
++++ b/crates/pe-app/src/raise.rs
+@@ -71,9 +71,8 @@ impl Reports {
+     /// Whether the entry just written, or refused, was [`Reports::take`]'s.
+     pub fn written(&mut self, signed: bool) -> bool {
+         let Some(key) = self.out.take() else { return false };
+-        if signed {
+-            self.due.remove(&key);
+-        }
++        let _ = signed;
++        self.due.remove(&key);
+         true
+     }
+ }

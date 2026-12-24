@@ -265,6 +265,11 @@ impl WorldSnapshot {
         self.world.members.iter().map(|(k, p)| (*k, *p))
     }
 
+    /// The agreed table of roles at this frame (pe-seams table.rs): each player's role, the matrix, and what an admin chose.
+    pub fn gov(&self) -> &pe_seams::GovTable {
+        &self.world.gov
+    }
+
     /// [`World::member_list`] at this frame: after a frame's end, nobody has joined or left.
     pub fn member_list(&self) -> crate::MemberList {
         self.world.member_list()
@@ -280,9 +285,9 @@ impl WorldSnapshot {
         self.world.browsable()
     }
 
-    /// Whether the domain is Private at this frame (the Private item, [`crate::components::Access`]).
-    pub fn private(&self) -> bool {
-        self.world.private()
+    /// Who may join or browse the domain at this frame ([`crate::components::Access`]).
+    pub fn who(&self) -> crate::components::Who {
+        self.world.who()
     }
 
     /// The object that holds the domain's scripts back at this frame, if it was opened without them

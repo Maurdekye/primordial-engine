@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/join.rs b/crates/pe-app/src/join.rs
+index a48c9f2092b3fea42b9edb036bb73a0e0fbd679d..dc785d0d77c79a3a332dd6462cc3b72aa78d6474 100644
+--- a/crates/pe-app/src/join.rs
++++ b/crates/pe-app/src/join.rs
+@@ -733,7 +733,7 @@ impl Inviter {
+         let a = self.address.as_ref();
+         let may = match self.lets_in? {
+             LetsIn::Anyone => true,
+-            LetsIn::Friends => a.is_some_and(|a| a.lets_friend_in(key)),
++            LetsIn::Friends => false,
+             LetsIn::Nobody => false,
+         };
+         // Who is invited knows of the domain, and one that is open to anyone hides nothing.
