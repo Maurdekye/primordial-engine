@@ -7150,13 +7150,12 @@ fn an_unaffected_grab_and_release_inside_the_window() {
     assert_eq!(faults_on, faults_off);
 }
 
-/// L4 (b), red D (@world-model's sibling links): resting ball 6 (parked) sits under a bodiless group (copy-side: no body
-/// owns it), made on time by member 2 at 1 and 2. The late entry is member 1's Create of a bodiless node as the group's
-/// last child, at 100: it links the node after ball 6, rewriting ball 6's Node record (its next sibling) with no
-/// `touch` of it. That leaf-side record is written by a failing entry, so ball 6 joins (Footprint::touched lists it).
-/// Every root and the end equal the whole run's. Red: an entry's writes without `touched`.
+/// Resting ball 6 (parked) sits under a bodiless group (copy-side: no body owns it), made on time by member 2 at 1 and 2.
+/// The late entry is member 1's Create of a bodiless node as the group's last child, at 100. No record names a sibling
+/// (world-model.md 3.3), so ball 6 has nothing to do with it and stays where it is: nothing joins. Until 2026-12-24 its record
+/// named the one after it, and it was stepped again. Every root and the end equal the whole run's.
 #[test]
-fn a_late_create_beside_a_parked_ball_under_a_group_joins_the_ball() {
+fn a_late_create_beside_a_parked_ball_under_a_group_leaves_the_ball_alone() {
     use pe_world::edit::{Actor, Op, Target, Transaction};
     let tx = |ops: Vec<Op>| Transaction {
         inline: vec![],
@@ -7220,7 +7219,7 @@ fn a_late_create_beside_a_parked_ball_under_a_group_joins_the_ball() {
         r.refused, r.violation, r.joins, r.whole_from, r.end
     );
     assert_eq!((r.refused, r.violation), (None, None), "{r:?}");
-    assert!(!r.joins.is_empty(), "ball 6 joined: {r:?}");
+    assert!(r.joins.is_empty(), "ball 6 stays parked: {r:?}");
     assert_eq!((r.mismatches, r.first_mismatch), (0, None), "every masked root is the whole copy's: {r:?}");
     assert!(whole.is_some());
     assert_eq!(masked, whole, "the same root as with masked jobs off");
