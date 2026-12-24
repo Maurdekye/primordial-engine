@@ -559,6 +559,9 @@ pub fn collide(world: &mut World, dt: f32) {
                 world.contacts[contact_id as usize].flags &= !contact_flags::SIM_STARTED_TOUCHING;
                 world.contacts[contact_id as usize].flags |= contact_flags::TOUCHING;
                 link_contact(world, contact_id);
+                // Primordial Engine fork (regions): who touches from here on, when logged.
+                let [a, b] = world.contacts[contact_id as usize].edges.each_ref().map(|e| e.body_id);
+                crate::step_log::note_touched(world, a, b);
 
                 debug_assert!(world.contacts[contact_id as usize].color_index == NULL_INDEX);
 
@@ -593,6 +596,8 @@ pub fn collide(world: &mut World, dt: f32) {
                     != 0;
 
                 unlink_contact(world, contact_id);
+                // Primordial Engine fork (regions): who touched until now, when logged.
+                crate::step_log::note_parted(world, body_id_a, body_id_b);
                 add_non_touching_contact(world, contact_id);
                 remove_contact_from_graph(
                     world,

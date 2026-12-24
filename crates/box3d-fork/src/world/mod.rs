@@ -309,6 +309,9 @@ pub struct World {
     /// Primordial Engine fork (re-solve step 4, L4 step 0).
     pub moves: Option<Box<crate::coupling::MoveLog>>,
 
+    /// Primordial Engine fork (regions, not in the image): where the steps looked, when on ([`crate::step_log`]).
+    pub step_log: Option<Box<crate::step_log::StepLog>>,
+
     pub gravity: Vec3,
     pub hit_event_threshold: f32,
     pub restitution_threshold: f32,
@@ -538,6 +541,7 @@ impl World {
             sleep_order: Default::default(),
             couplings: None,
             moves: None,
+            step_log: None,
             gravity: def.gravity,
             hit_event_threshold: def.hit_event_threshold,
             restitution_threshold: def.restitution_threshold,

@@ -326,7 +326,10 @@ pub(super) fn solve_continuous(world: &mut World, body_sim_index: i32, dt: f32) 
         ctx.fast_shape_id = shape_id;
         let swept_box = aabb_union(box1, box2);
 
+        // Primordial Engine fork (regions): what this pass searches, when logged.
+        crate::step_log::note_look(world, fast_body_id, swept_box);
         let static_ids = query_tree_shape_ids(world, BodyType::Static, swept_box);
+        crate::step_log::note_ways(world, fast_body_id, &static_ids);
         for id in static_ids {
             continuous_query_callback(world, &mut ctx, id);
         }

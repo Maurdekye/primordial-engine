@@ -98,6 +98,14 @@ impl World {
         context.contact_speed = self.contact_speed;
         context.enable_warm_starting = self.enable_warm_starting;
 
+        // Primordial Engine fork (regions): a debug build checks that every search of the step is logged.
+        #[cfg(debug_assertions)]
+        let watch = self
+            .step_log
+            .as_ref()
+            .filter(|_| self.park.is_none())
+            .map(|log| (crate::step_log::Watch::new(), log.looks.len()));
+
         crate::contact::collide(self, time_step);
         self.profile.collide = ticks.lap();
 
@@ -126,6 +134,12 @@ impl World {
         }
 
         // Update sensors (after solve; C physics_world.c runs b3OverlapSensors here)
+        #[cfg(debug_assertions)]
+        if let (Some((watch, from)), Some(log)) = (watch, &self.step_log) {
+            let looks: Vec<crate::math_functions::Aabb> = log.looks[from..].iter().map(|l| l.1).collect();
+            let missed = watch.missed(&looks);
+            assert!(missed.is_empty(), "a step searched where its log doesn't say: {missed:?}");
+        }
         crate::sensor::overlap_sensors(self);
         self.profile.sensors = ticks.lap();
 

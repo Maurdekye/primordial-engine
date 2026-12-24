@@ -579,6 +579,8 @@ impl PhysicsWorld {
         let ignored: BTreeSet<i32> = ignore.iter().filter_map(|o| self.bodies.get(o)).map(|b| b.index1).collect();
         let solid = Solid { heavy_mass: params.heavy_mass, ignored: &ignored };
         let start = body_get_transform(&self.world, body).p;
+        #[cfg(debug_assertions)]
+        let watch = self.watch_reads();
 
         let fall = max_float(0.0, params.gravity * dt - state.velocity[1]) * dt;
         let found = self.probe(start, params, &solid, params.snap + fall, None);
@@ -600,7 +602,7 @@ impl PhysicsWorld {
         let level_steep = want.grounded || v.y > 0.0;
         let (mut end, mut planes) = self.slide(start, delta, params, &solid, level_steep);
         let (apart, near) = self.apart(id, start, end, params);
-        let area = (self.couplings_on() || self.world.park.is_some())
+        let area = (self.notes_reads() || self.world.park.is_some())
             .then(|| move_area(start, delta, end, apart, params, params.snap + fall));
         // The step mask: the parked bodies this move's queries would have seen, as would-links (box3d-fork park.rs).
         if let Some(area) = area
@@ -609,7 +611,7 @@ impl PhysicsWorld {
             let mask = player_query_filter().mask_bits;
             box3d_rust::park::note_ghost_reads(&mut self.world, body.index1 - 1, area, mask, WouldKind::Mover);
         }
-        let reads = area.filter(|_| self.couplings_on());
+        let reads = area.filter(|_| self.notes_reads());
         if apart != VEC3_ZERO {
             (end, planes) = self.slide(end, apart, params, &solid, level_steep);
         }
@@ -641,6 +643,8 @@ impl PhysicsWorld {
         let ground_body = ground.filter(|_| want.grounded).map(|p| p.body);
         let velocity = add(velocity, self.knock(end, velocity, want.grounded, ground_body, params, &ignored));
 
+        #[cfg(debug_assertions)]
+        crate::looked::check_reads(watch, reads);
         if let Some(area) = reads {
             self.note_move_reads(id, area, &near);
         }

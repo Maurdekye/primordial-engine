@@ -40,11 +40,13 @@ mod groups_digest;
 mod idfree;
 mod image;
 mod legs;
+mod looked;
 mod mask;
 mod mesh;
 mod player;
 mod saved_rows;
 mod selftest;
+mod slots;
 mod world;
 
 pub mod coupling;
@@ -60,13 +62,14 @@ pub use digest::{BodyDigest, digests_taken};
 pub use error::PhysicsError;
 pub use group::{BodyGroup, LiveGroup};
 pub use grouped::{
-    GROUPED_MIN_RESTING, GroupSum, GroupedCounts, GroupedImage, Groups, Keyframe, PartError, ReachDecision,
+    GROUPED_MIN_RESTING, GroupSum, GroupedCounts, GroupedImage, Groups, Keyframe, PartError, PutIn, ReachDecision,
     ReachRestore, RestingCheck, RestoreCounts, SavedGroup, Written,
 };
 pub use groups_digest::{Digest, GroupDigest, PhysicsTree, SharedDigest, compose_physics_hash};
 pub use idfree::id_free_differences;
 pub use image::{CheckHash, RegistrySnapshot, Transfer, WorldImage};
 pub use legs::{LEGS, LegParams};
+pub use looked::{Look, Looked};
 pub use mask::{InPlace, WouldKind, WouldLink};
 pub use mesh::{HULL_MAGIC, Mesh, hull_blob_as_mesh_blob, hull_points_from_blob};
 pub use pe_core::ids::ObjectId;

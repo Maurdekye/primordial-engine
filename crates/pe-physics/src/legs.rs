@@ -36,7 +36,7 @@ use box3d_rust::joint::{
     joint_wake_bodies, leg_joint_get_target, leg_joint_set_target,
 };
 use box3d_rust::math_functions::{
-    Pos, QUAT_IDENTITY, Quat, Transform as BoxTransform, VEC3_ZERO, Vec3, add, cross, dot, inv_mul_quat,
+    Aabb, Pos, QUAT_IDENTITY, Quat, Transform as BoxTransform, VEC3_ZERO, Vec3, add, cross, dot, inv_mul_quat,
     inv_rotate_vector, length_squared, max_float, mul_quat, mul_sv, neg, normalize_quat, offset_pos, rotate_vector,
     sub, sub_pos, transform_world_point,
 };
@@ -274,6 +274,8 @@ impl PhysicsWorld {
         let ground_solid = Solid { heavy_mass: params.heavy_mass, ignored: &standing };
         let start = body_get_transform(&self.world, body).p;
         let velocity = body_get_linear_velocity(&self.world, body);
+        #[cfg(debug_assertions)]
+        let watch = self.watch_reads();
 
         // 1. The room-scale step.
         let room = cap(input.room, params.max_room_step);
@@ -303,7 +305,7 @@ impl PhysicsWorld {
         };
         let on = old.map(|j| joint_get_body_a(&self.world, j.id)).filter(still);
         let found = self.probe(at, params, &ground_solid, below, on).filter(|p| p.ground.rise >= -params.snap);
-        self.note_drive_reads(id, body, start, step, at, params, below);
+        let _area = self.note_drive_reads(id, body, start, step, at, params, below);
         let ground = found.filter(|p| {
             let n = p.ground.normal;
             let leaving = dot(sub(velocity, velocity_at(self, p.body, p.point)), Vec3 { x: n[0], y: n[1], z: n[2] });
@@ -356,6 +358,8 @@ impl PhysicsWorld {
         }
 
         self.sweep_feet(id, body, at, sub_pos(at, start), input, params, &ignored, dt);
+        #[cfg(debug_assertions)]
+        crate::looked::check_reads(watch, _area);
 
         // The body's velocity is the player's: the state keeps none.
         let next = PlayerState { velocity: [0.0; 3], grounded: ground.is_some() && !jump, coyote, buffer };
@@ -496,18 +500,19 @@ impl PhysicsWorld {
         at: Pos,
         params: &PlayerParams,
         below: f32,
-    ) {
-        if !(self.couplings_on() || self.world.park.is_some()) {
-            return;
+    ) -> Option<Aabb> {
+        if !(self.notes_reads() || self.world.park.is_some()) {
+            return None;
         }
         let area = move_area(start, step, at, VEC3_ZERO, params, below);
         if self.world.park.is_some() {
             let mask = player_query_filter().mask_bits;
             box3d_rust::park::note_ghost_reads(&mut self.world, body.index1 - 1, area, mask, WouldKind::Mover);
         }
-        if self.couplings_on() {
+        if self.notes_reads() {
             self.note_move_reads(id, area, &[]);
         }
+        Some(area)
     }
 
     /// The legs' forces in the latest sub-step under `key`: the push and the pull along the ground's normal, and the

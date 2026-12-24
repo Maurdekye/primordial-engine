@@ -348,7 +348,7 @@ impl PhysicsWorld {
     fn slot_table(&mut self) -> Arc<Vec<Option<ObjectId>>> {
         if self.slot_objects.0 != self.bodies_gen || self.slot_objects.1.len() != self.world.bodies.len() {
             let mut table = vec![None; self.world.bodies.len()];
-            for (&index1, &id) in &self.objects {
+            for (index1, id) in self.objects.iter() {
                 if let Some(t) = table.get_mut((index1 - 1) as usize) {
                     *t = Some(id);
                 }
@@ -417,10 +417,15 @@ impl PhysicsWorld {
         log.read.extend(name(sweep_reads));
     }
 
+    /// Whether what a player's move reads is noted at all.
+    pub(crate) fn notes_reads(&self) -> bool {
+        self.couplings.is_some() || self.looked.is_some()
+    }
+
     /// A player's move read the world inside `area` (Box3D's broad-phase boxes) and the players in `players` (those its
     /// step out of others found overlapping): each such object is coupled to `player` for this frame.
     pub(crate) fn note_move_reads(&mut self, player: ObjectId, area: Aabb, players: &[ObjectId]) {
-        if self.couplings.is_none() {
+        if !self.notes_reads() {
             return;
         }
         let world = &self.world;
@@ -435,37 +440,41 @@ impl PhysicsWorld {
             }
             true
         });
-        let log = self.couplings.as_mut().unwrap();
-        log.read.extend(met.into_iter().map(|o| ordered(player, o)));
-        log.areas.push((player, Bounds::of(area)));
+        if let Some(looked) = &mut self.looked {
+            looked.looks.push(crate::looked::Look { object: player, bounds: Bounds::of(area), opens: true });
+            looked.joined.push(met.iter().copied().chain([player]).collect());
+        }
+        if let Some(log) = &mut self.couplings {
+            log.read.extend(met.into_iter().map(|o| ordered(player, o)));
+            log.areas.push((player, Bounds::of(area)));
+        }
     }
 
     /// Each non-static body's box now, by object: the union of its shapes' fat boxes (`World::fat_aabbs`) and their
     /// boxes in the broad-phase tree, which is what any pair or query with it is found from. A body with no shape has
     /// none. In object id order, never the tree's order. Read-only, and on or off the coupling log.
     pub fn body_boxes(&self) -> BTreeMap<ObjectId, Bounds> {
+        self.bodies.keys().filter_map(|&id| Some((id, self.body_box(id)?))).collect()
+    }
+
+    /// One non-static body's box, as [`Self::body_boxes`] has it.
+    pub fn body_box(&self, id: ObjectId) -> Option<Bounds> {
         let world = &self.world;
-        let mut out = BTreeMap::new();
-        for (&id, b) in &self.bodies {
-            let body = &world.bodies[(b.index1 - 1) as usize];
-            if body.set_index == box3d_rust::solver_set::STATIC_SET {
-                continue;
-            }
-            let mut acc: Option<Bounds> = None;
-            let mut s = body.head_shape_id;
-            while s != box3d_rust::core::NULL_INDEX {
-                let shape = &world.shapes[s as usize];
-                let tree = &world.broad_phase.trees[box3d_rust::broad_phase::proxy_type(shape.proxy_key) as usize];
-                let tree_box = Bounds::of(tree.aabb(box3d_rust::broad_phase::proxy_id(shape.proxy_key)));
-                let one = Bounds::of(world.fat_aabbs[s as usize]).union(tree_box);
-                acc = Some(acc.map_or(one, |a| a.union(one)));
-                s = shape.next_shape_id;
-            }
-            if let Some(a) = acc {
-                out.insert(id, a);
-            }
+        let body = &world.bodies[(self.bodies.get(&id)?.index1 - 1) as usize];
+        if body.set_index == box3d_rust::solver_set::STATIC_SET {
+            return None;
         }
-        out
+        let mut acc: Option<Bounds> = None;
+        let mut s = body.head_shape_id;
+        while s != box3d_rust::core::NULL_INDEX {
+            let shape = &world.shapes[s as usize];
+            let tree = &world.broad_phase.trees[box3d_rust::broad_phase::proxy_type(shape.proxy_key) as usize];
+            let tree_box = Bounds::of(tree.aabb(box3d_rust::broad_phase::proxy_id(shape.proxy_key)));
+            let one = Bounds::of(world.fat_aabbs[s as usize]).union(tree_box);
+            acc = Some(acc.map_or(one, |a| a.union(one)));
+            s = shape.next_shape_id;
+        }
+        acc
     }
 
     /// The islands now: each one's non-static bodies by object, in id order, and the islands in order of their least

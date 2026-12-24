@@ -271,6 +271,13 @@ impl DynamicTree {
             return TreeStats::default();
         }
 
+        // Primordial Engine fork (regions): the door for rays ([`crate::step_log`]).
+        #[cfg(debug_assertions)]
+        crate::step_log::asked_along(
+            crate::math_functions::Aabb { lower_bound: input.origin, upper_bound: input.origin },
+            input.translation,
+            input.max_fraction,
+        );
         let view = make_tree_view(self);
         ray_cast_tree_view(&view, input, mask_bits, require_all_bits, callback)
     }
@@ -288,6 +295,9 @@ impl DynamicTree {
             return TreeStats::default();
         }
 
+        // Primordial Engine fork (regions): the door for swept boxes ([`crate::step_log`]).
+        #[cfg(debug_assertions)]
+        crate::step_log::asked_along(input.box_, input.translation, input.max_fraction);
         let view = make_tree_view(self);
         box_cast_tree_view(&view, input, mask_bits, require_all_bits, callback)
     }

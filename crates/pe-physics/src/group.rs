@@ -210,8 +210,8 @@ impl PhysicsWorld {
             .collect();
         groups.sort_by(|a, b| a.members[0].cmp(&b.members[0]));
         let statics = (self.objects.iter())
-            .filter(|&(&index1, _)| w.bodies[(index1 - 1) as usize].type_ == BodyType::Static)
-            .map(|(_, &id)| id)
+            .filter(|&(index1, _)| w.bodies[(index1 - 1) as usize].type_ == BodyType::Static)
+            .map(|(_, id)| id)
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .collect();

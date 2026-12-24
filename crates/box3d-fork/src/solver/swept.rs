@@ -477,6 +477,9 @@ pub(super) struct SweptPass {
     /// The step's impacts that were hard enough to report, in the order they were answered ([`finish`]).
     hits: Vec<ContactHitEvent>,
     bridge_reads: Vec<(i32, i32)>,
+    /// The step log's: every path searched, by the mover's body, and the static bodies put to a mover (`crate::step_log`).
+    looks: Vec<(i32, Aabb)>,
+    statics_met: Vec<(i32, i32)>,
     /// The step mask: (kept mover's body, parked body) for each parked shape a search's box met in the ghost tree and
     /// that passes the candidate's filters (`crate::park`'s would-links, [`crate::park::WouldKind::Swept`]).
     ghost_reads: Vec<(i32, i32)>,
@@ -511,6 +514,8 @@ impl SweptPass {
             hit_threshold: world.hit_event_threshold,
             hits: Vec::new(),
             bridge_reads: Vec::new(),
+            looks: Vec::new(),
+            statics_met: Vec::new(),
             ghost_reads: Vec::new(),
             counters: SweptCounters::default(),
             left: 0,
@@ -713,15 +718,24 @@ impl SweptPass {
         let t = from.unwrap_or(0.0);
         let path = self.path_box(world, m, t, predicted);
         self.searched.push((m, path));
+        if world.step_log.is_some() {
+            self.looks.push((self.movers[m].body_id, path));
+        }
         self.search_serial += 1;
         let wide = aabb_inflate(path, self.reach);
         let mut found: Vec<i32> = Vec::new();
-        for (tree, query) in [(BodyType::Static, path), (BodyType::Kinematic, wide), (BodyType::Dynamic, wide)] {
+        let mut ask = |tree: BodyType, query: Aabb| {
             world.broad_phase.trees[tree as usize].query(query, DEFAULT_MASK_BITS, false, |_proxy, user_data| {
                 found.push(user_data as i32);
                 true
             });
-        }
+        };
+        ask(BodyType::Static, path);
+        // Wider than what is logged: only those that may meet `path` count, below.
+        crate::step_log::unwatched(|| {
+            ask(BodyType::Kinematic, wide);
+            ask(BodyType::Dynamic, wide);
+        });
         found.sort_unstable();
         found.dedup();
         // The trees were asked as wide as the fastest body anywhere needs; what counts is each candidate's own reach.
@@ -1188,12 +1202,15 @@ impl SweptPass {
         if exhausted {
             self.counters.exhausted += 1;
         }
-        if world.couplings.is_some() {
+        if world.couplings.is_some() || world.step_log.is_some() {
             for pair in &self.pairs {
                 let a = self.movers[pair.a].body_id;
                 let b = self.movers[pair.b].body_id;
                 let (body_a, body_b) = (&world.bodies[a as usize], &world.bodies[b as usize]);
                 if body_a.type_ == BodyType::Static || body_b.type_ == BodyType::Static {
+                    if world.step_log.is_some() {
+                        self.statics_met.push((a, b));
+                    }
                     continue;
                 }
                 let same_island = body_a.type_ == BodyType::Dynamic && body_b.type_ == BodyType::Dynamic
@@ -1938,6 +1955,8 @@ pub(super) fn finish(world: &mut World, pass: &mut SweptPass) {
     }
     world.mover_of = std::mem::take(&mut pass.mover_of);
     crate::coupling::note_sweep_reads(world, &pass.bridge_reads);
+    crate::step_log::note_swept(world, &pass.looks, &pass.bridge_reads);
+    crate::step_log::note_swept(world, &[], &pass.statics_met);
     crate::park::note_swept_ghosts(world, &pass.ghost_reads);
     for p in &pass.pending {
         let body_id = p.body_id;

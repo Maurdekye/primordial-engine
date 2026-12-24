@@ -301,7 +301,7 @@ pub struct PhysicsWorld {
     pub(crate) bodies: BTreeMap<ObjectId, BodyId>,
     /// The bodies' objects by Box3D body index ([`BodyId::index1`]), for [`PhysicsWorld::hits`]: `bodies` the other
     /// way, kept where it changes.
-    pub(crate) objects: BTreeMap<i32, ObjectId>,
+    pub(crate) objects: crate::slots::Slots,
     pub(crate) joints: JointTable,
     /// The static body grabs with no `a` attach to (created on first use).
     pub(crate) anchor: Option<BodyId>,
@@ -318,6 +318,8 @@ pub struct PhysicsWorld {
     /// The coupling log when on ([`PhysicsWorld::set_couplings`]): what changed since it was last read. Not in any
     /// image.
     pub(crate) couplings: Option<crate::coupling::Couplings>,
+    /// Where steps and moves looked since it was last read, when on ([`PhysicsWorld::set_looking`]). In no image.
+    pub(crate) looked: Option<crate::looked::Looked>,
     /// The coupling log's last saved state, shared by saves while the log hasn't changed (L4's (a)).
     pub(crate) coupling_cache: Option<std::sync::Arc<crate::coupling::CouplingState>>,
     /// Restores that seeded the coupling log afresh ([`PhysicsWorld::coupling_reseeds`]).
@@ -637,7 +639,7 @@ impl PhysicsWorld {
             world,
             config,
             bodies: BTreeMap::new(),
-            objects: BTreeMap::new(),
+            objects: Default::default(),
             joints: JointTable::default(),
             anchor: None,
             contact_caps: BTreeMap::new(),
@@ -646,6 +648,7 @@ impl PhysicsWorld {
             images: crate::image::ImageRegistry::default(),
             poisoned: false,
             couplings: None,
+            looked: None,
             coupling_cache: None,
             coupling_reseeds: 0,
             gone_moves: Vec::new(),
@@ -701,6 +704,7 @@ impl PhysicsWorld {
             world,
             config,
             couplings,
+            looked,
             coupling_reseeds,
             coupling_costs,
             // A reset not told yet: this world tells it.
@@ -741,6 +745,9 @@ impl PhysicsWorld {
         }
         if couplings.is_some() && !self.couplings_on() {
             self.set_couplings(true);
+        }
+        if looked.is_some() && !self.looking() {
+            self.set_looking(true);
         }
         if world.moves.is_some() && self.world.moves.is_none() {
             self.set_moves(true);
@@ -916,8 +923,9 @@ impl PhysicsWorld {
         if self.world.moves.is_some() && !is_static {
             self.gone_moves.push(id);
         }
-        // Its couplings' ends are named while it still has its object.
+        // Its couplings' ends, and its touches in the step log, are named while it still has its object.
         self.drain_couplings();
+        self.drain_step_log();
         self.objects.remove(&body.index1);
         // Box3D destroyed the attached joints; forget their keys.
         for key in jointed {
@@ -1028,6 +1036,11 @@ impl PhysicsWorld {
 
     pub fn has_body(&self, id: ObjectId) -> bool {
         self.bodies.contains_key(&id)
+    }
+
+    /// Whether `id` is bound to a static body.
+    pub fn is_static(&self, id: ObjectId) -> bool {
+        self.static_body(id).is_some()
     }
 
     /// A generation of the bound bodies and the players: equal values, from any two states of any worlds in this
@@ -1705,6 +1718,8 @@ impl PhysicsWorld {
             body_set_max_contact_force(&mut self.world, body, Some(force));
         }
         self.world.step(dt, self.config.sub_steps);
+        self.drain_step_log();
+        self.note_carried(carried, riders);
         // A sleeping body a new static lies next to has a new contact in its record, and nothing woke it.
         for b in std::mem::take(&mut self.world.quiet_contacts) {
             if let Some(&id) = self.objects.get(&(b + 1)) {

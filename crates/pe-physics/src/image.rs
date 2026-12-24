@@ -916,7 +916,7 @@ impl PhysicsWorld {
             }
         }
         self.statics_gen = if image.statics_gen == 0 { crate::world::fresh_gen() } else { image.statics_gen };
-        self.objects = self.bodies.iter().map(|(&id, &body)| (body.index1, id)).collect();
+        self.objects.set(self.bodies.iter().map(|(&id, &body)| (body.index1, id)));
         // The latest step's events (hits included) were of the replaced state.
         self.clear_events();
         self.joints = image.joints.iter().map(|&(k, id, kind)| (k, JointEntry { id, kind })).collect();

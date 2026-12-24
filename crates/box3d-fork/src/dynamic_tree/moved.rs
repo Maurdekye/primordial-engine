@@ -172,6 +172,25 @@ impl DynamicTree {
         count as i32
     }
 
+    /// Primordial Engine fork: [`Self::gather_moved_proxies`] into a list of its own, so that it costs what moved.
+    pub fn moved_proxies(&self) -> Vec<i32> {
+        let mut out = Vec::new();
+        let root = &self.nodes[ROOT_NODE as usize];
+        let mut left = if root.is_moved() { vec![ROOT_NODE] } else { Vec::new() };
+        while let Some(n) = left.pop() {
+            let node = &self.nodes[n as usize];
+            if !node.is_moved() {
+                continue;
+            }
+            if node.is_leaf() {
+                out.push(node.proxy_id());
+            } else {
+                left.extend([node.left_child() + 1, node.left_child()]);
+            }
+        }
+        out
+    }
+
     /// Primordial Engine fork: every sibling pair with a moved node, but the root's, each after its parent's. A pair has
     /// one exactly when its parent is marked, so this goes over the marked nodes alone. False, with `pairs` incomplete,
     /// for more than `limit` of them.

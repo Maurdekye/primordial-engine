@@ -226,6 +226,9 @@ impl DynamicTree {
             return TreeStats::default();
         }
 
+        // Primordial Engine fork (regions): the one door every search by box goes through ([`crate::step_log`]).
+        #[cfg(debug_assertions)]
+        crate::step_log::asked(aabb);
         let view = make_tree_view(self);
         query_tree_view(&view, aabb, mask_bits, require_all_bits, callback)
     }

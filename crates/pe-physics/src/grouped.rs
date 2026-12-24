@@ -42,7 +42,9 @@ use crate::image::{RegistrySnapshot, WorldImage};
 use crate::saved_rows::{BodyRow, row_of_static, rows_of_group};
 use crate::world::{ANCHOR, PhysicsWorld};
 
+mod loading;
 mod part;
+pub use loading::PutIn;
 pub use part::PartError;
 
 /// The bodies written at the API since the marks were last taken ([`crate::PhysicsWorld::take_written`]).
@@ -617,16 +619,22 @@ impl PhysicsWorld {
         }
         for &name in names {
             let Some(saved) = image.statics.get(&name) else { continue };
-            let b = insert_static(&mut self.world, &saved.body);
-            let id = make_body_id(&self.world, b);
-            if name == ANCHOR {
-                self.anchor = Some(id);
-            } else {
-                self.bodies.insert(name, id);
-                self.objects.insert(id.index1, name);
-                self.bodies_changed(&[name]);
-                self.key_added(name, id);
-            }
+            self.put_static(name, saved)?;
+        }
+        Ok(())
+    }
+
+    /// Puts the static body `name` in as `saved` has it. It marks nothing written.
+    fn put_static(&mut self, name: ObjectId, saved: &SavedStatic) -> Result<(), PhysicsError> {
+        let b = insert_static(&mut self.world, &saved.body);
+        let id = make_body_id(&self.world, b);
+        if name == ANCHOR {
+            self.anchor = Some(id);
+        } else {
+            self.bodies.insert(name, id);
+            self.objects.insert(id.index1, name);
+            self.bodies_changed(&[name]);
+            self.key_added(name, id);
         }
         Ok(())
     }

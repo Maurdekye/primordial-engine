@@ -428,6 +428,8 @@ pub fn split_island(world: &mut World, base_id: i32) {
     debug_assert!(world.islands[base_id as usize].set_index == AWAKE_SET);
 
     validate_island(world, base_id);
+    // Primordial Engine fork (regions): who was one island until now, when logged.
+    crate::step_log::note_split(world, base_id);
 
     // Take the base island's arrays. C detaches the raw buffers so
     // b3DestroyIsland won't free them; mem::take is the Rust equivalent.

@@ -282,6 +282,10 @@ pub fn destroy_contact(world: &mut World, contact_id: i32, wake_bodies: bool) {
     let body_id_b = edge_b.body_id;
     let touching = (flags & contact_flags::TOUCHING) != 0;
     crate::coupling::coupling_end(world, body_id_a, body_id_b);
+    if touching {
+        // Primordial Engine fork (regions): who touched until now, when logged.
+        crate::step_log::note_parted(world, body_id_a, body_id_b);
+    }
 
     if touching && (flags & contact_flags::ENABLE_CONTACT_EVENTS) != 0 {
         let world_id = world.world_id;

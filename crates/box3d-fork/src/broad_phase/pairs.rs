@@ -616,6 +616,8 @@ pub fn update_broad_phase_pairs(world: &mut World) {
     crate::park::check_ghosts(world);
     // Primordial Engine fork (re-solve step 4, L4 step 0): the proxy-move log, when on; read by no step.
     crate::coupling::note_moves(world);
+    // Primordial Engine fork (regions): what this update searches, when logged.
+    crate::step_log::note_pair_looks(world);
     {
         let bp = &world.broad_phase;
         // Under the canonical rules an unordered tree alone is no reason (`update_trees_task`).

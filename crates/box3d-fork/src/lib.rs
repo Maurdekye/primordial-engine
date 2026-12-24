@@ -136,6 +136,7 @@ pub mod shape;
 pub(crate) mod simd_scalar;
 pub mod solver;
 pub mod solver_set;
+pub mod step_log;
 pub mod table;
 pub mod types;
 pub mod world;
