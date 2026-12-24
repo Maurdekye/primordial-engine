@@ -545,8 +545,10 @@ shows within about a second [I].
   moved on for at most the rule's `l_max` by the motion of the point under the own head over the last two views,
   with the newest view's rotation. The point under the head, not the rig's origin: in a smooth turn the origin swings
   round the head while the head stays still (@design-reviewer's M2 on L4c). A change of that velocity between view
-  pairs past `SNAP_DV` (8 m/s), or a speed past `RIG_SPEED_CAP` (40 m/s, past a fall), is a correction and snaps (the
-  user's 1a: no glide setting); it is never carried on. Another domain, a frame below the newest kept
+  pairs past `SNAP_DV` (8 m/s) is a correction and snaps (the user's 1a: no glide setting); it is never carried on. A
+  steady motion is, however fast; with only two views yet, up to 40 m/s (`UNPROVEN_SPEED`, past a fall). Set back by
+  more than 1 m from where the motion led (`CUT`), the rig is drawn where it was until the new view's time, never
+  halfway. Another domain, a frame below the newest kept
   and a gap between batches start the track over. While the newest view has the local player's own body, the rig is
   then turned about the head by the local move feed's heading lead over the view's (`rig::pivot`, the shorter way
   round, up to half a turn: a VR recentre's, xr.md 3.2), so a turn shows at once and pivots on the head, and the
