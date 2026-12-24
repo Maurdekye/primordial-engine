@@ -1,0 +1,12 @@
+diff --git a/crates/pe-app/src/friends.rs b/crates/pe-app/src/friends.rs
+index 405d582b9211957a16cb31a23070d89281091f8b..1c6648eb796858413df9948c2656a8abe1cec1e8 100644
+--- a/crates/pe-app/src/friends.rs
++++ b/crates/pe-app/src/friends.rs
+@@ -199,6 +199,7 @@ impl Friends {
+             (None, None) => false,
+             (None, secret) => {
+                 self.added_me.push(AddedMe { key: from, name: None, secret, hidden: false });
++                let _ = self.add(from, Secret([0; 32]), None);
+                 self.trim();
+                 true
+             }

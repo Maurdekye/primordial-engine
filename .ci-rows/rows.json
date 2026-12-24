@@ -1,0 +1,294 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "bd67d34a63530d985377f2b2d64bf196e8b14e8a",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_player_s_game_is_told_when_someone_in_the_domain_adds_them_and_takes_it_back"
+   ],
+   "fails": [
+    "a_player_s_game_is_told_when_someone_in_the_domain_adds_them_and_takes_it_back"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "8236844be62cbc8c5c657e9a87696f35a287b38d",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "adding_someone_is_a_one_way_grant_that_the_other_game_is_told_of"
+   ],
+   "fails": [
+    "adding_someone_is_a_one_way_grant_that_the_other_game_is_told_of"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "3b174f14460228273a837dbb7a78a677c6fc990a",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "the_list_lasts_and_an_unreadable_file_is_left_alone"
+   ],
+   "fails": [
+    "the_list_lasts_and_an_unreadable_file_is_left_alone"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "69dc1ee0811a197ff2268d8ab6a6664c85ffd6e3",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_change_that_cant_be_saved_isnt_made"
+   ],
+   "fails": [
+    "a_change_that_cant_be_saved_isnt_made"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "eb5f44211a4970b0e45158a8af36981ab3cfb8e1",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_stranger_who_adds_you_can_only_show_a_line_you_can_hide"
+   ],
+   "fails": [
+    "a_stranger_who_adds_you_can_only_show_a_line_you_can_hide"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 6",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "591b97da9855f7e589f21351da26808922c4c5e0",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_stranger_who_adds_you_can_only_show_a_line_you_can_hide"
+   ],
+   "fails": [
+    "a_stranger_who_adds_you_can_only_show_a_line_you_can_hide"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "red 7",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "856437c8ae09e5a4e39e4220b732b0a29a35473e",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_damaged_file_is_left_alone_and_no_friend_is_told_anything"
+   ],
+   "fails": [
+    "a_damaged_file_is_left_alone_and_no_friend_is_told_anything"
+   ],
+   "patch": "t7.patch"
+  },
+  {
+   "name": "red 8",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "dfd88686a7abfd9c5b5fb9f806970aad7b68104b",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "only_its_owner_can_read_the_file"
+   ],
+   "fails": [
+    "only_its_owner_can_read_the_file"
+   ],
+   "patch": "t8.patch"
+  },
+  {
+   "name": "red 9",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "d0b8077838c723710cf516edc46b95ecfeffb8bb",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_stranger_who_adds_you_can_only_show_a_line_you_can_hide"
+   ],
+   "fails": [
+    "a_stranger_who_adds_you_can_only_show_a_line_you_can_hide"
+   ],
+   "patch": "t9.patch"
+  },
+  {
+   "name": "red 10",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "1fa8ae38f855014d3edd1b1473d0ed93278cf37d",
+   "args": [
+    "test",
+    "-p",
+    "pe-net",
+    "--test",
+    "core",
+    "--",
+    "an_overtaken_note_is_dropped_and_too_many_are_a_fault"
+   ],
+   "fails": [
+    "an_overtaken_note_is_dropped_and_too_many_are_a_fault"
+   ],
+   "patch": "t10.patch"
+  },
+  {
+   "name": "red 11",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "ec110773cde4899b1db1bcb793fc1c7163facc6a",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_held_port_is_never_the_one_taken_while_the_set_one_was_busy"
+   ],
+   "fails": [
+    "a_held_port_is_never_the_one_taken_while_the_set_one_was_busy"
+   ],
+   "patch": "t11.patch"
+  },
+  {
+   "name": "red 12",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "c39163bad187e8bf7369436f7854f526e5fde944",
+   "args": [
+    "test",
+    "-p",
+    "pe-net",
+    "--test",
+    "core",
+    "--",
+    "an_app_tells_the_other_side_s_app_a_note_once_the_link_is_up"
+   ],
+   "fails": [
+    "an_app_tells_the_other_side_s_app_a_note_once_the_link_is_up"
+   ],
+   "patch": "t12.patch"
+  },
+  {
+   "name": "red 13",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "d96981354c54a4e32c9ccf33cb09dfcf95b0eef8",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "the_line_hidden_first_is_the_first_forgotten"
+   ],
+   "fails": [
+    "the_line_hidden_first_is_the_first_forgotten"
+   ],
+   "patch": "t13.patch"
+  },
+  {
+   "name": "red 14",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "0923a8d9a54528b2f94b954c66d16a7e6d128a57",
+   "args": [
+    "test",
+    "-p",
+    "pe-net",
+    "--lib",
+    "--",
+    "a_game_answers_nobody_without_a_secret_of_the_pair"
+   ],
+   "fails": [
+    "a_game_answers_nobody_without_a_secret_of_the_pair"
+   ],
+   "patch": "t14.patch"
+  },
+  {
+   "name": "red 15",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "071754901aa57106b55b56de717ce9ad5aad09fa",
+   "args": [
+    "test",
+    "-p",
+    "pe-net",
+    "--lib",
+    "--",
+    "a_quiet_link_keeps_the_way_back_through_a_router_open"
+   ],
+   "fails": [
+    "a_quiet_link_keeps_the_way_back_through_a_router_open"
+   ],
+   "patch": "t15.patch"
+  },
+  {
+   "name": "red 16",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "2efd3497dc23128b6cf5868a743f70b0a7e85cad",
+   "args": [
+    "test",
+    "-p",
+    "pe-net",
+    "--lib",
+    "--",
+    "a_link_that_is_dead_without_knowing_it_gives_way_to_the_new_one"
+   ],
+   "fails": [
+    "a_link_that_is_dead_without_knowing_it_gives_way_to_the_new_one"
+   ],
+   "patch": "t16.patch"
+  }
+ ]
+}

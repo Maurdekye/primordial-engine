@@ -1,0 +1,14 @@
+diff --git a/crates/pe-app/src/friends.rs b/crates/pe-app/src/friends.rs
+index 405d582b9211957a16cb31a23070d89281091f8b..3b2c850106d1462b8d5489bfbfe0a742de8946ac 100644
+--- a/crates/pe-app/src/friends.rs
++++ b/crates/pe-app/src/friends.rs
+@@ -510,8 +510,8 @@ fn change(store: &Mutex<Store>, f: impl Fn(&mut Friends) -> Result<(), String>)
+     let mut next = now.clone();
+     f(&mut next)?;
+     if next != now {
+-        next.save(&dir).map_err(|e| format!("your friends list couldn't be saved: {e}"))?;
+         f(&mut locked(store).friends)?;
++        next.save(&dir).map_err(|e| format!("your friends list couldn't be saved: {e}"))?;
+     }
+     Ok(())
+ }

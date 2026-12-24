@@ -1,0 +1,16 @@
+diff --git a/crates/pe-net/src/core.rs b/crates/pe-net/src/core.rs
+index a49f229c8857c82691a782150d3cf5aed3cbc052..6f9ae41dca60ba474ac2b393d751aa8e6fbb4955 100644
+--- a/crates/pe-net/src/core.rs
++++ b/crates/pe-net/src/core.rs
+@@ -2667,11 +2667,6 @@ impl Core {
+                 }
+             }
+             K_NOTE => {
+-                // As an introduction, it may overtake the welcome or the up record it follows.
+-                if c.member && c.admitted && !c.welcomed && !c.open_send && c.early_rdv.len() < R_RDV as usize {
+-                    c.early_rdv.push(bytes);
+-                    return;
+-                }
+                 if !(c.open_send && c.open_recv) {
+                     return fault(c, t, Some(peer), &mut self.lifecycle, "a note before the welcome".into());
+                 }

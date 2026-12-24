@@ -1,0 +1,13 @@
+diff --git a/crates/pe-net/src/standing.rs b/crates/pe-net/src/standing.rs
+index f1086eca72578a7c3058936ca539322da3cfea2d..5745af82a694eaf19ff0549fb6cadb680db24447 100644
+--- a/crates/pe-net/src/standing.rs
++++ b/crates/pe-net/src/standing.rs
+@@ -411,7 +411,7 @@ impl Standing {
+ 
+     /// The listed player whose secret `dcid` proves, if one's does.
+     fn proved(&self, dcid: &[u8]) -> Option<PeerId> {
+-        let known = |p: &PeerState| p.secrets.iter().any(|s| Cids::standing_proved(dcid, STANDING, s));
++        let known = |p: &PeerState| p.secrets.iter().any(|s| Cids::standing_proved(dcid, STANDING, s) || dcid.len() == 20);
+         self.peers.iter().find(|(_, p)| known(p)).map(|(k, _)| *k)
+     }
+ 

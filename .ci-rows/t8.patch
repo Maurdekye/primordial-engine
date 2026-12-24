@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/friends.rs b/crates/pe-app/src/friends.rs
+index 405d582b9211957a16cb31a23070d89281091f8b..ecc7dbe04b0ac323580e0c86fbeb8de3102ed7a9 100644
+--- a/crates/pe-app/src/friends.rs
++++ b/crates/pe-app/src/friends.rs
+@@ -380,7 +380,7 @@ impl Friends {
+         let mut o = std::fs::OpenOptions::new();
+         o.write(true).create_new(true);
+         #[cfg(unix)]
+-        std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
++        std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o644);
+         let mut f = o.open(&tmp)?;
+         io::Write::write_all(&mut f, self.to_text().as_bytes())?;
+         f.sync_all()?;

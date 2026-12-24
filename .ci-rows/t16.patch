@@ -1,0 +1,13 @@
+diff --git a/crates/pe-net/src/standing.rs b/crates/pe-net/src/standing.rs
+index f1086eca72578a7c3058936ca539322da3cfea2d..3651d8b00757b985cf4c4fee5849b8a23b0f10b5 100644
+--- a/crates/pe-net/src/standing.rs
++++ b/crates/pe-net/src/standing.rs
+@@ -727,7 +727,7 @@ impl Standing {
+                     c.probe = Some((now, acks));
+                     break;
+                 }
+-                Some((_, before)) if acks > before => {
++                Some((_, before)) if acks >= before => {
+                     c.probe = None;
+                     if let Some(l) = self.conns.get_mut(&lose) {
+                         l.close(t, code);

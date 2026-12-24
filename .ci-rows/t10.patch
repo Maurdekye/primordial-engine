@@ -1,0 +1,13 @@
+diff --git a/crates/pe-net/src/core.rs b/crates/pe-net/src/core.rs
+index a49f229c8857c82691a782150d3cf5aed3cbc052..0a7f6a256dba2131e7f710c7233dc6ca667aca0a 100644
+--- a/crates/pe-net/src/core.rs
++++ b/crates/pe-net/src/core.rs
+@@ -2687,7 +2687,7 @@ impl Core {
+                 };
+                 // Streams aren't ordered: one that a newer note overtook says nothing any more.
+                 let n = u32::from_be_bytes(*n);
+-                if n > c.note_in {
++                if n != c.note_in {
+                     c.note_in = n;
+                     self.lifecycle.push_back(Lifecycle::Note { peer, bytes: said.to_vec() });
+                 }

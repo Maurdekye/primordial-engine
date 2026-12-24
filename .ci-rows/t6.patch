@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/friends.rs b/crates/pe-app/src/friends.rs
+index 405d582b9211957a16cb31a23070d89281091f8b..0d0f8c8be6db61deeb33c95fa188da43dc0d04f7 100644
+--- a/crates/pe-app/src/friends.rs
++++ b/crates/pe-app/src/friends.rs
+@@ -210,7 +210,7 @@ impl Friends {
+     fn trim(&mut self) {
+         let friends: std::collections::BTreeSet<MemberKey> = self.list.iter().map(|f| f.key).collect();
+         for (hidden, most) in [(false, MAX_ADDED_ME), (true, MAX_HIDDEN)] {
+-            let counts = |a: &AddedMe| a.hidden == hidden && !friends.contains(&a.key);
++            let counts = |a: &AddedMe| (a.hidden == hidden || !hidden) && !friends.contains(&a.key);
+             let mut over = self.added_me.iter().filter(|a| counts(a)).count().saturating_sub(most);
+             self.added_me.retain(|a| {
+                 let goes = over > 0 && counts(a);

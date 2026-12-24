@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/friends.rs b/crates/pe-app/src/friends.rs
+index 405d582b9211957a16cb31a23070d89281091f8b..3842f52b6f170dc4c2d2c8ac222bc1fa8e4c0f4b 100644
+--- a/crates/pe-app/src/friends.rs
++++ b/crates/pe-app/src/friends.rs
+@@ -226,7 +226,7 @@ impl Friends {
+         if let Some(i) = self.added_me.iter().position(|a| a.key == key && !a.hidden) {
+             let mut a = self.added_me.remove(i);
+             a.hidden = true;
+-            self.added_me.push(a);
++            self.added_me.insert(i, a);
+             self.trim();
+         }
+     }

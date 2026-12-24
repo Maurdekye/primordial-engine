@@ -3,7 +3,8 @@
 //!
 //! - **Snapshots.** `latest()` and `at(f)` come from the snapshots the simulation thread keeps by frame for the last
 //!   2 s ([`KEEP`]), each taken with a new view. The kept ones above an advance's `rolled_back_to` are dropped, and all
-//!   of them on a repair, so none belongs to a timeline the replica replaced. `final_()` is the replica's agreed
+//!   of them once the live line starts at another player's image (a join, or a slow player's jump), so none belongs to a
+//!   timeline the replica replaced. `final_()` is the replica's agreed
 //!   snapshot, the world at `Cv`, exact and never lagging; before the first agreed cut, the frame-0 snapshot.
 //! - **Edits.** The simulation thread drains pe-api's `EditQueue` one edit a frame (`Sim`'s step 2). Each edit entry a
 //!   view's change records name is decoded once into an index that `edit()` answers from, kept as long as pe-api's
@@ -266,9 +267,9 @@ impl ApiShared {
         self.lock().kept.retain(|&f, _| f <= k.0);
     }
 
-    /// A repair replaced the replica's state: no kept snapshot is of it. `latest()` keeps the last published one, which
-    /// the view keeps too, until the next view.
-    pub fn repaired(&self) {
+    /// The live line starts again at another player's image: no kept snapshot is of it. `latest()` keeps the last
+    /// published one, which the view keeps too, until the next view.
+    pub fn restarted(&self) {
         self.lock().kept.clear();
     }
 
@@ -674,7 +675,7 @@ mod tests {
         assert_eq!(kept(&w), vec![130, 140], "the restored state's frame stays");
         assert!(w.at(200).is_none() && w.at(140).is_some());
         assert_eq!(w.latest().frame(), Frame(200), "latest is the last published until the next view");
-        w.0.repaired();
+        w.0.restarted();
         assert!(w.at(140).is_none());
     }
 

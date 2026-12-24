@@ -1,0 +1,15 @@
+diff --git a/crates/pe-app/src/session.rs b/crates/pe-app/src/session.rs
+index 603c34e809a141a5ba2ceb97c0ca91019d46bf76..ea9e696edbede70aeedfe0dd7cfc5f78eedba631 100644
+--- a/crates/pe-app/src/session.rs
++++ b/crates/pe-app/src/session.rs
+@@ -517,9 +517,7 @@ fn machine_mux(spec: &Spec, presence: &crate::address::Presence) -> Result<(Arc<
+         }
+     };
+     let (mux, _) = presence.mux(bind).map_err(Failed)?;
+-    if spec.listen.port() == 0 || mux.local_addr().is_ok_and(|a| a.port() == spec.listen.port()) {
+-        presence.keep(&mux);
+-    }
++    presence.keep(&mux);
+     // (The Private item) The machine-wide ask is taken only from a dialler that proves it knows this machine's key.
+     mux.set_here_key(Some(pe_net_crypto::identity::Identity::from_seed(&spec.seed).public()));
+     Ok((mux, warning))

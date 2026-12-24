@@ -41,6 +41,8 @@ const QUIETER: u32 = 0;
 const LOUDER: u32 = 1;
 const MUTE: u32 = 2;
 const TAKE: u32 = 3;
+/// Off the invited list. Not "Remove", which would read as out of the domain (@gnosarium-ux).
+pub(crate) const TAKE_BACK: &str = "Take back invite";
 /// (The Private item) Invite this player to the domain, or take the invite back.
 const INVITE: u32 = 4;
 /// Hide this person's pictures, sounds and files from this player, or show them again (crate::hidden).
@@ -220,7 +222,7 @@ impl PeoplePage {
             .collect();
         let invited = self.invited.clone();
         let invite = |id: u32, k: &MemberKey| {
-            invited.as_ref().map(|i| Button::new(id + INVITE, if i.contains(k) { "Remove" } else { "Invite" }))
+            invited.as_ref().map(|i| Button::new(id + INVITE, if i.contains(k) { TAKE_BACK } else { "Invite" }))
         };
         let rows = others
             .iter()
@@ -412,8 +414,9 @@ mod tests {
         assert_eq!(p.spec(&members, None), first);
     }
 
-    /// (The Private item) While the domain has an Access row, each player's row offers Invite, or Remove once invited,
-    /// voice or not; a press asks the present session to write it (crate::invite). Without one, no such button.
+    /// (The Private item) While the domain has an Access row, each player's row offers Invite, or to take it back once
+    /// invited, voice or not; a press asks the present session to write it (crate::invite). Without one, no such
+    /// button.
     #[test]
     fn a_player_s_row_offers_invite_or_remove_while_there_is_a_domain_to_invite_to() {
         let mut p = PeoplePage::default();
@@ -422,7 +425,10 @@ mod tests {
         assert!(spec.sections[0].rows.iter().all(|r| r.buttons.is_empty()), "no Access row: no Invite");
         p.set_invited(Some(vec![A]));
         let spec = p.spec(&[A, B], None);
-        assert_eq!((label(&spec, 0).as_deref(), label(&spec, 1).as_deref()), (Some("Remove"), Some("Invite")));
+        assert_eq!(
+            (label(&spec, 0).as_deref(), label(&spec, 1).as_deref()),
+            (Some("Take back invite"), Some("Invite"))
+        );
         let s = Settings::in_memory();
         let spec = p.spec(&[A, B], Some(&s));
         assert_eq!(label(&spec, 1).as_deref(), Some("Invite"), "beside the voice buttons");

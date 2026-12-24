@@ -1,0 +1,12 @@
+diff --git a/crates/pe-app/src/friends.rs b/crates/pe-app/src/friends.rs
+index 405d582b9211957a16cb31a23070d89281091f8b..38d039eeef9473c41f274fcef18262f97f1055ec 100644
+--- a/crates/pe-app/src/friends.rs
++++ b/crates/pe-app/src/friends.rs
+@@ -190,7 +190,6 @@ impl Friends {
+         };
+         let at = self.added_me.iter().position(|a| a.key == from);
+         match (at, secret) {
+-            (Some(i), None) if self.added_me[i].hidden => std::mem::take(&mut self.added_me[i].secret).is_some(),
+             (Some(i), None) => {
+                 self.added_me.remove(i);
+                 true

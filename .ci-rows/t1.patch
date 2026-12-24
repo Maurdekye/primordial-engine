@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/net.rs b/crates/pe-app/src/net.rs
+index bd3b1204f03c0c7c688892b5c42e76e524590c66..be22e90b846916a621d3b3ec4a9fe6cdd2a34fd4 100644
+--- a/crates/pe-app/src/net.rs
++++ b/crates/pe-app/src/net.rs
+@@ -2261,7 +2261,7 @@ impl MemberHook {
+ 
+     /// (Friends) Tell each of `to` whether this player added them (crate::friends), on the links that are up.
+     fn tell_friends(&mut self, to: impl IntoIterator<Item = MemberKey>) {
+-        for (peer, bytes) in crate::friends::notes_for(self.me, to) {
++        for (peer, bytes) in crate::friends::notes_for(self.me, to).into_iter().take(0) {
+             self.command(Command::Note { peer, bytes });
+         }
+     }

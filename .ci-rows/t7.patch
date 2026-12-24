@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/friends.rs b/crates/pe-app/src/friends.rs
+index 405d582b9211957a16cb31a23070d89281091f8b..da902cf7ce2e4ac97e0a18c0d8588c6fceeb1589 100644
+--- a/crates/pe-app/src/friends.rs
++++ b/crates/pe-app/src/friends.rs
+@@ -334,7 +334,7 @@ impl Friends {
+             let key = MemberKey(hex("key")?.ok_or_else(damaged)?);
+             let secret = hex("secret")?.map(Secret);
+             match (*what, secret) {
+-                ("[[friend]]", None) => return Err(damaged()),
++                ("[[friend]]", None) => {}
+                 ("[[friend]]", Some(secret)) if out.friend(&key).is_none() => {
+                     let addrs = t.get("addresses").copied().unwrap_or_default();
+                     out.list.push(Friend {

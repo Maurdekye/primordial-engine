@@ -1,0 +1,14 @@
+diff --git a/crates/pe-app/src/friends.rs b/crates/pe-app/src/friends.rs
+index 405d582b9211957a16cb31a23070d89281091f8b..f6d341aca40869f08768bce65ad06b1984f5323e 100644
+--- a/crates/pe-app/src/friends.rs
++++ b/crates/pe-app/src/friends.rs
+@@ -502,9 +502,6 @@ fn change(store: &Mutex<Store>, f: impl Fn(&mut Friends) -> Result<(), String>)
+     let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+     let (now, dir) = {
+         let s = locked(store);
+-        if let Some(why) = &s.unreadable {
+-            return Err(why.clone());
+-        }
+         (s.friends.clone(), s.dir.clone())
+     };
+     let mut next = now.clone();
