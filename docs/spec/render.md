@@ -398,9 +398,23 @@ impl DepthRange { pub fn xr_depth_info(&self) -> XrDepthInfo; }   // min/max dep
     the world says so; a card is on the front and the back.
   - Images come from a `FaceSource` the app gives the renderer (pe-app `picture`), asked each frame and never blocking. A
     file still arriving shows its progress; one that isn't a picture this build reads says so.
-  - An image has all its smaller levels, averaged in linear light. At most 4 MB are uploaded a frame, smallest level first,
-    and the face is drawn once its texture is whole. A texture is freed ~10 s after it was last drawn, like a mesh's.
+  - A picture whose file isn't all here has a notice in its place until it is whole on the graphics card, and a card keeps its
+    last look until the next one is there.
   - A face casts no shadow of its own: the object it is on does.
+- **Images** (`images.rs`): one store holds the images of all faces on the card, each once, by what it shows.
+  - An image has all its smaller levels, averaged in linear light. At most 4 MB are uploaded a frame, what looks largest
+    first and of each image the smallest level first. It is used once it is whole, and freed ~10 s after it was last drawn,
+    like a mesh.
+  - Only what is in view, or within 16 m, is asked for. Pictures farther off are a colour (`far.rs`). An image that is there
+    as it should be is asked for every 16th frame, so at rest a face costs one lookup a frame.
+  - **Together they take at most 1 GB** on a card with memory of its own, else 256 MB [I]. When that is full, the image with
+    the most pixels for how large it looks is halved, down to 64 pixels a side: nothing disappears. So many images that they
+    don't fit even at that size go past the limit. At most 16 are halved a frame; a new image that needs more room waits.
+    How large one looks goes by its distance and not by where the player looks, so turning round changes no size. The limit
+    is each renderer's own: a window beside the headset has a store too.
+  - Halving copies the smaller levels on the card. With room again, or once an image looks much larger than others, it is
+    read from its file again at twice the size, one at a time. The app keeps no second copy: it lets an image go 1 s after
+    the renderer has it.
 
 - **Batching:** one instanced draw per (mesh, pipeline). Instances are rewritten each frame from the display layer's
   drawn poses: 500 balls is 500 × 80 bytes, trivial to upload.
