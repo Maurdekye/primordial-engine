@@ -369,6 +369,43 @@ fn a_kept_mesh_loaded_beside_the_frames_is_drawn() {
     assert_same(&itself.rgba, &capture(&mut r, &listed, cam).rgba, "the meshes");
 }
 
+/// While a building's mesh file isn't here, neither eye sees the box for it from nearby, nor its shadow, though only one of
+/// them is too near. From further away both do, and a small thing has its box all along.
+#[test]
+fn a_box_for_a_missing_mesh_never_stands_before_the_eyes() {
+    let Some(mut r) = renderer() else { return };
+    let mesh = |id: u128, p: [f64; 3], radius: f32| {
+        let it = item(id, at(Pos::ORIGIN, p), 0.0, Shape::Mesh(BlobRef(Hash([id as u8; 32]))), [0.7, 0.4, 0.2]);
+        (it.id, KeptObject { item: Some(DrawItem { radius, ..it }), ..Default::default() })
+    };
+    let floor =
+        item(1, at(Pos::ORIGIN, [0.0, -1.5, 0.0]), 0.0, Shape::Box { half_extents: [60.0, 0.5, 60.0] }, [0.5; 3]);
+    let floor = (floor.id, KeptObject { item: Some(floor), ..Default::default() });
+    let (cup, building) = (mesh(2, [-1.0, 0.0, -4.0], 0.4), mesh(3, [0.0, 0.0, -15.0], 10.0));
+    // The box's middle is 15 m away, and an eye needs 15 m: the left one has 15.3 m, the right one 14.7 m.
+    let mut draw = |objects: &[(ObjectId, KeptObject)], back: f64| {
+        both(objects).map(|mut s| {
+            // Its shadow falls toward the eyes.
+            s.environment.key_dir = [0.0, -0.5, 0.86];
+            let eyes = [back + 0.3, back - 0.3].map(|z| camera(Pos::ORIGIN, [0.0, 1.6, z], 0.0, -0.2));
+            let color = color_target(&r, 2);
+            r.render_stereo(&s, eyes, &StereoTarget { color: &color, depth: None, extent: SIZE });
+            [0, 1].map(|layer| read(&r, &color, layer))
+        })
+    };
+    let (bare, street) = (draw(&[floor.clone()], 0.0), draw(&[floor.clone(), cup.clone()], 0.0));
+    let all = [floor.clone(), cup.clone(), building];
+    let (near, far) = (draw(&all, 0.0), draw(&all, 3.0));
+    let far_street = draw(&[floor, cup], 3.0);
+    for (k, way) in ["kept", "listed"].into_iter().enumerate() {
+        for (e, eye) in ["left", "right"].into_iter().enumerate() {
+            assert_eq!(differing(&near[k][e], &street[k][e]), 0, "{way}: the {eye} eye sees the building's box");
+            assert!(differing(&street[k][e], &bare[k][e]) > 300, "{way}: the {eye} eye doesn't see the cup's box");
+            assert!(differing(&far[k][e], &far_street[k][e]) > 3_000, "{way}: the {eye} eye misses the box from afar");
+        }
+    }
+}
+
 /// Both of a headset's eyes see the kept world as they see a listed one. They are turned far apart, so each sees
 /// regions that the other doesn't.
 #[test]

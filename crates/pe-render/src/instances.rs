@@ -42,6 +42,9 @@ pub(crate) const PAGE: u32 = 1 << 16;
 /// puts each in its place. The graphics layer makes a buffer for every write: when 500 of 4,000 things move, scattered
 /// over the records, a picture on a small laptop takes 2.2 ms in one write and 6 one by one (`kept_timing -- moving`).
 const WRITTEN_SINGLY: usize = 8;
+/// The box for a mesh file that isn't here yet is drawn only if every eye is so many times its sphere's radius from its
+/// middle: from there a side of it is at most 64° wide. Nearer, or inside, it would be a wall that isn't there.
+const LOOMS: f64 = 1.5;
 /// The missing mesh files asked for in one picture.
 const ASKED: usize = 16;
 /// The kept objects each picture looks at though nothing says they changed ([`Resting::look_round`]).
@@ -116,6 +119,12 @@ impl Instance {
         let [x, y, z] = self.model.map(|[a, b, c, _]| Vec3::new(a, b, c));
         x * p.x + y * p.y + z * p.z
     }
+}
+
+/// Whether the box for `it`'s missing mesh file is too near one of `views` to be drawn ([`LOOMS`]). Then none of them shows
+/// it: a wall for one eye alone is worse than one for both.
+pub(crate) fn looms(it: &DrawItem, views: &[ViewVolume]) -> bool {
+    views.iter().any(|v| v.distance_to_cube(it.pose.pos, 0.0) < LOOMS * f64::from(it.radius))
 }
 
 /// How an item is drawn: its mesh, the size the mesh is drawn at, and how far it then reaches from the item's place.
@@ -880,12 +889,18 @@ impl Resting {
                 let (page, entry) = (Some((k / PAGE) as usize), [k % PAGE, at]);
                 picked.panes.push(Pane { at: from + place.middle, id, look, mesh, version, page, entry, front: false });
             };
+            // The box for a missing mesh file, with an eye too near it: it isn't drawn, and casts no shadow.
+            let hidden = |id: &ObjectId, mesh: MeshKey| {
+                mesh == MeshKey::Bounds
+                    && self.places.get(id).is_some_and(|p| p.missing.is_some())
+                    && self.last.get(id).and_then(|o| o.item.as_ref()).is_some_and(|it| looms(it, views))
+            };
             for alike in &things.items {
                 // Its shadow is the same version's: none falls on itself from a surface that isn't drawn.
                 let (look, mesh, casts) = alike.kind;
                 let version = version(&mesh, look, alike.width / away);
                 if blends(look) {
-                    for (id, k) in alike.ids.iter().filter(|_| f.seen && !f.held) {
+                    for (id, k) in alike.ids.iter().filter(|(id, _)| f.seen && !f.held && !hidden(id, mesh)) {
                         pane(*id, alike.kind, version, *k);
                     }
                     continue;
@@ -896,13 +911,13 @@ impl Resting {
                     // Neighbours are mostly in one page.
                     for run in alike.ids.chunk_by(|a, b| a.1 / PAGE == b.1 / PAGE) {
                         let list = list.entry((look, mesh, version, run[0].1 / PAGE)).or_default();
-                        list.extend(run.iter().map(|(_, k)| [k % PAGE, at]));
+                        list.extend(run.iter().filter(|(id, _)| !hidden(id, mesh)).map(|(_, k)| [k % PAGE, at]));
                     }
                 }
             }
             for id in things.restless.keys().filter(|_| some) {
                 let Some((region, kind, k)) = self.places.get(id).and_then(|p| p.item) else { continue };
-                if region == f.i {
+                if region == f.i && !hidden(id, kind.1) {
                     let k0 = things.find(kind).expect("the item's kind");
                     let (look, mesh, _) = kind;
                     let version = version(&mesh, look, things.items[k0].width / away);
@@ -916,7 +931,7 @@ impl Resting {
         }
         let [view, shadow] = lists;
         for (lists, draws) in [(view, &mut picked.view), (shadow, &mut picked.shadow)] {
-            for ((look, mesh, version, page), list) in lists {
+            for ((look, mesh, version, page), list) in lists.into_iter().filter(|(_, l)| !l.is_empty()) {
                 let from = picked.list.len() as u32;
                 picked.list.extend(list);
                 let list = from..picked.list.len() as u32;

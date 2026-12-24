@@ -682,6 +682,8 @@ const _: () = assert!(std::mem::size_of::<Globals>() as u64 <= SLOT);
 pub(crate) enum MeshKey {
     Sphere(bool),
     Box(bool),
+    /// The box drawn for a mesh file that isn't here, or can't be read.
+    Bounds,
     /// The unit square in the XY plane: a flat rectangle, and what a face is drawn on (faces.rs).
     Square(bool),
     /// A unit-radius capsule whose half-height is this many 64ths of its radius.
@@ -1116,7 +1118,7 @@ impl Renderer {
         let globals_slots = 4;
         let globals = Self::globals_buffer(device, globals_slots);
         let mut meshes = BTreeMap::new();
-        for key in [MeshKey::Sphere(false), MeshKey::Box(false), MeshKey::Square(false)] {
+        for key in [MeshKey::Sphere(false), MeshKey::Box(false), MeshKey::Bounds, MeshKey::Square(false)] {
             meshes.insert(key, built_in(device, key));
         }
         // A tracked hand's bones (hands.rs): every whole-number aspect up to MAX_BONE_ASPECT, made now so the first
@@ -1282,7 +1284,7 @@ impl Renderer {
                 // in it already (its largest axis), so it is taken back out before the scale is applied once.
                 let size = scale.map(f32::abs);
                 let largest = size.into_iter().fold(0f32, f32::max).max(1e-12);
-                return (MeshKey::Box(false), times(size, [radius / largest / 3f32.sqrt(); 3]));
+                return (MeshKey::Bounds, times(size, [radius / largest / 3f32.sqrt(); 3]));
             }
         };
         self.meshes.entry(key).or_insert_with(|| built_in(&self.ctx.device, key));
@@ -1392,12 +1394,11 @@ impl Renderer {
         let width = f64::from(m.reach) * s.max_element();
         let reach = (m.extent.as_dvec3() * s).length().min(width);
         let missing = match (it.shape, mesh) {
-            (Shape::Mesh(blob), MeshKey::Box(_)) if !self.bad_meshes.contains_key(&blob) => Some(blob),
+            (Shape::Mesh(blob), MeshKey::Bounds) if !self.bad_meshes.contains_key(&blob) => Some(blob),
             _ => None,
         };
         // The box that stands for a mesh has the material's values, and nothing of its maps.
-        let stands_in = matches!((it.shape, mesh), (Shape::Mesh(_), MeshKey::Box(_)));
-        let has = if stands_in { Has::default() } else { m.has };
+        let has = if mesh == MeshKey::Bounds { Has::default() } else { m.has };
         let (middle, tint) = (m.middle, m.tint);
         let dress = self.materials.dress(it.material.as_deref(), has, &self.images, self.frames);
         let blend = self.materials.blend(dress.look);
@@ -1828,6 +1829,9 @@ impl Renderer {
         stats.avatars = self.skin.prepare(&self.ctx.device, &self.ctx.queue, &scene.avatars, anchor);
         for (it, is_front) in scene.items.iter().map(|i| (i, false)).chain(scene.front.iter().map(|i| (i, true))) {
             let d = self.fitted(it);
+            if d.missing.is_some() && crate::instances::looms(it, &volumes) {
+                continue;
+            }
             let (mesh, look) = (d.mesh, d.dress.look);
             let inst = |pose: &WorldPose| Instance::at(anchor, pose, d.size).looking(it, d.dress.row);
             let at = inst(&it.pose);
@@ -2783,6 +2787,7 @@ impl crate::instances::Models for Renderer {
                 self.models.entry(*mesh).or_insert_with(|| made(capsule_mesh(q as f32 / 64.0, 8, 2), m))
             }
             MeshKey::Box(m) => self.models.entry(*mesh).or_insert_with(|| made(box_mesh(), m)),
+            MeshKey::Bounds => self.models.entry(*mesh).or_insert_with(|| made(box_mesh(), false)),
             MeshKey::Square(m) => self.models.entry(*mesh).or_insert_with(|| made(square_mesh(), m)),
         };
         versions.iter().rev().find(|(o, _)| f64::from(*o) <= off).or(versions.first()).map(|(_, m)| m.clone())
@@ -2880,6 +2885,7 @@ fn built_in(device: &wgpu::Device, key: MeshKey) -> Mesh {
         MeshKey::Sphere(mirrored) => round_mesh(device, 0.0, mirrored),
         MeshKey::Capsule(q, mirrored) => round_mesh(device, q as f32 / 64.0, mirrored),
         MeshKey::Box(mirrored) => upload(device, &box_mesh().wound(mirrored), SHAPE_HAS),
+        MeshKey::Bounds => upload(device, &box_mesh(), SHAPE_HAS),
         MeshKey::Square(mirrored) => upload(device, &square_mesh().wound(mirrored), SHAPE_HAS),
         MeshKey::Blob(..) => unreachable!("a mesh file is loaded"),
     }
