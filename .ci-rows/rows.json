@@ -1,0 +1,205 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "abfb15be90eca1ed1473ce9d5121393d862bec93",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "--exact",
+    "node_tests::trim::a_range_job_doesn_t_look_for_what_can_t_come"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "abfb15be90eca1ed1473ce9d5121393d862bec93",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "--",
+    "--exact",
+    "replica::f6e_tests::a_donor_offers_no_state_whose_following_entries_are_gone"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "abfb15be90eca1ed1473ce9d5121393d862bec93",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "--",
+    "--exact",
+    "replica::f6e_tests::when_every_base_fails_the_fallback_answers_else_some_none"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "abfb15be90eca1ed1473ce9d5121393d862bec93",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-replica",
+    "--test",
+    "logic",
+    "--",
+    "--exact",
+    "a_script_reads_the_last_cut_s_speeds_after_the_line_goes_back_onto_a_copy_s_state"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 5",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "abfb15be90eca1ed1473ce9d5121393d862bec93",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-replica",
+    "--test",
+    "restore",
+    "--",
+    "--exact",
+    "a_world_started_over_is_served_and_steps_as_if_it_had_never_heard_of_what_it_lacks"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 6",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "abfb15be90eca1ed1473ce9d5121393d862bec93",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "--exact",
+    "node_tests::remove::an_admit_without_an_effect_doesn_t_hide_that_a_kick_is_undone"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 7",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "abfb15be90eca1ed1473ce9d5121393d862bec93",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "--exact",
+    "node_tests::remove::what_came_first_of_a_kick_and_a_leave_is_what_closed_them"
+   ],
+   "patch": null
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "f74ca4464879fdee0b7492a29fd7f726986324d8",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "--exact",
+    "node_tests::remove::an_admit_without_an_effect_doesn_t_hide_that_a_kick_is_undone"
+   ],
+   "fails": [
+    "node_tests::remove::an_admit_without_an_effect_doesn_t_hide_that_a_kick_is_undone"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "a88634c67fc3b5b9e0bb0c5ee10fae3d03e36e41",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "--exact",
+    "node_tests::remove::what_came_first_of_a_kick_and_a_leave_is_what_closed_them"
+   ],
+   "fails": [
+    "node_tests::remove::what_came_first_of_a_kick_and_a_leave_is_what_closed_them"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "5a3555830db76ded44dcd8d3b4ef1c2e72d7b4cc",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "--exact",
+    "node_tests::remove::what_came_first_of_a_kick_and_a_leave_is_what_closed_them"
+   ],
+   "fails": [
+    "node_tests::remove::what_came_first_of_a_kick_and_a_leave_is_what_closed_them"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "d82fc7e7339c2ce88e4ff3384adcc76decc4dd64",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "--exact",
+    "node_tests::remove::whoever_two_admins_let_in_at_once_has_joined"
+   ],
+   "fails": [
+    "node_tests::remove::whoever_two_admins_let_in_at_once_has_joined"
+   ],
+   "patch": "t4.patch"
+  }
+ ]
+}

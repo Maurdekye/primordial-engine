@@ -1,0 +1,12 @@
+diff --git a/crates/pe-agree/src/node.rs b/crates/pe-agree/src/node.rs
+index df639adf4e844828fa4f3f398fea5579e295254f..8a8cc3e3820fc5f15753f0b2fad51e7d675de7ff 100644
+--- a/crates/pe-agree/src/node.rs
++++ b/crates/pe-agree/src/node.rs
+@@ -4086,6 +4086,7 @@ impl Node {
+                     // Whoever it takes out: of a forged claim that is its author, and nobody it names.
+                     (Some(out), _) => out == *k,
+                     (None, pe_seams::GovOp::Admit { key, .. }) => key == k,
++                    (None, pe_seams::GovOp::Leave) => p.2 == *k,
+                     // (M3 A8, 1i) Without an effect it neither opened nor closed anything: what did came before it. So for a kick, a
+                     // departure or a leave of somebody who was out already.
+                     (None, pe_seams::GovOp::Return { key, .. }) => {

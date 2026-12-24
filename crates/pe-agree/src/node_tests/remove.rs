@@ -295,6 +295,174 @@ fn a_leave_settles_by_the_others_receipts_within_a_second() {
     }
 }
 
+/// One of four is gone without a word, and nobody has removed it. Another leaves: that settles as soon as the other two have
+/// its `Leave`, and they pass it on. Red when it waits for the receipt of everybody: then it takes the 5 s limit.
+#[test]
+fn a_leave_doesn_t_wait_for_somebody_who_was_silent_before() {
+    let mut s = Sim::new(4, 664);
+    s.run(1_000);
+    s.absent[3] = true;
+    s.run(5_000);
+    let _ = super::leave(&mut s, 1);
+    let mut settled = None;
+    for ms in (5_010..8_000).step_by(10) {
+        s.run(ms);
+        if Agreement::leave_settled(&s.nodes[1]) {
+            settled = Some(ms - 5_000);
+            break;
+        }
+    }
+    assert!(settled.is_some_and(|ms| ms < 1_000), "it didn't settle within 1 s: {settled:?}");
+    let one = s.keys.key(1);
+    assert!([0, 2].iter().all(|i| !Agreement::present(&s.nodes[*i]).contains(&one)), "it has left");
+}
+
+/// A plain member's modified game signs another's departure, which only an admin may: that takes the forger out and nobody else.
+/// The others report it as gone from there on, by its own doing. Red when the action that closed somebody is looked for by whom
+/// it names: then it counts as somebody whose admission was undone.
+#[test]
+fn whoever_forges_an_admin_s_claim_has_left() {
+    const PLAIN: u32 = 1;
+    let mut s = Sim::with(3, 696, |c| {
+        let plain = c.members[1];
+        let role = |m: &MemberKey| if *m == plain { PLAIN } else { pe_seams::ROLE_ADMIN };
+        c.genesis_gov = pe_seams::GovState::genesis(c.members.iter().map(|m| (*m, role(m))));
+    });
+    s.run(1_000);
+    let plain = s.base.members[1];
+    let i = (0..3).find(|i| s.keys.key(*i) == plain).expect("one of them");
+    let others: Vec<usize> = (0..3).filter(|j| *j != i).collect();
+    s.every_ms[i] = 0;
+    let _ = remove(&mut s, i, others[0], RemoveReason::Departed);
+    let at = *s.submitted_at[i].last().expect("just now");
+    s.run(2_000);
+    for j in others {
+        assert!(!Agreement::present(&s.nodes[j]).contains(&plain), "member {j}");
+        assert_eq!(Agreement::present(&s.nodes[j]).len(), 2, "whom it named stays, at member {j}");
+        let left = AgreeEvent::Left { member: plain, at, undone: false };
+        assert!(s.events[j].contains(&left), "member {j}: {:?}", s.events[j]);
+    }
+}
+
+/// Kicked, and then let in again by two admins at once: it has joined, by the first of the two that is folded in. Red when no `Admit`
+/// is looked at: then the kick counts as undone. That one without an effect doesn't count the next test shows.
+#[test]
+fn whoever_two_admins_let_in_at_once_has_joined() {
+    let mut s = Sim::new(4, 697);
+    s.run(1_000);
+    let _ = remove(&mut s, 0, 3, RemoveReason::Admin);
+    s.every_ms[3] = 0;
+    s.run(2_000);
+    let k3 = s.keys.key(3);
+    assert!(s.events[2].iter().any(|e| matches!(e, AgreeEvent::Kicked { member, .. } if *member == k3)));
+    let present = s.clock.frame_at(HostTime(s.now)).unwrap();
+    let payload = pe_seams::Admit::new(k3, pe_seams::ROLE_ADMIN).encode();
+    let both: Vec<SignedEntry> = [0, 1]
+        .map(|i| {
+            let e = s.builders[i].next_unsigned(Class::Protocol, present, payload.clone());
+            let e = s.nodes[i].submit(e).expect("an admin's");
+            s.submitted[i].push(e.id());
+            s.submitted_at[i].push(present);
+            e
+        })
+        .into();
+    s.events[2].clear();
+    let bytes = Bytes::from(crate::codec::encode(&crate::codec::Wire::Entries(both)));
+    s.nodes[2].receive(s.keys.key(0), Lane::Action, &bytes, HostTime(s.now)).expect("two members' entries");
+    s.run(3_000);
+    let of_it = |e: &&AgreeEvent| matches!(e, AgreeEvent::Joined { member, .. } | AgreeEvent::Kicked { member, .. } if *member == k3);
+    let told: Vec<&AgreeEvent> = s.events[2].iter().filter(of_it).collect();
+    let joined =
+        |e: &AgreeEvent| matches!(e, AgreeEvent::Joined { at, undone: false, by, .. } if *at == present && *by != k3);
+    assert!(told.len() == 1 && joined(told[0]), "{told:?}");
+}
+
+/// A plain member's modified game lets somebody in whom an admin had kicked, which takes the forger out and lets nobody in. Later on it turns
+/// out that this admin had been kicked before: their kick is undone, and that is what is told, though a newer `Admit` names the same
+/// player. Red when the newest `Admit` counts whatever it does: then they have joined.
+#[test]
+fn an_admit_without_an_effect_doesn_t_hide_that_a_kick_is_undone() {
+    const PLAIN: u32 = 1;
+    let mut s = Sim::with(5, 698, |c| {
+        let plain = c.members[1];
+        let role = |m: &MemberKey| if *m == plain { PLAIN } else { pe_seams::ROLE_ADMIN };
+        c.genesis_gov = pe_seams::GovState::genesis(c.members.iter().map(|m| (*m, role(m))));
+    });
+    s.run(1_000);
+    let plain = s.base.members[1];
+    let forger = (0..5).find(|i| s.keys.key(*i) == plain).expect("one of them");
+    let admins: Vec<usize> = (0..5).filter(|i| *i != forger).collect();
+    let [first, kicker, out, sees] = admins[..] else { panic!("four of them") };
+    // Nobody hears of this one yet.
+    s.cut_off = Some(first);
+    let _ = remove(&mut s, first, kicker, RemoveReason::Admin);
+    s.run(1_200);
+    let _ = remove(&mut s, kicker, out, RemoveReason::Admin);
+    s.every_ms[out] = 0;
+    s.run(1_600);
+    let present = s.clock.frame_at(HostTime(s.now)).unwrap();
+    let member = s.keys.key(out);
+    let payload = pe_seams::Admit::new(member, pe_seams::ROLE_ADMIN).encode();
+    let e = s.builders[forger].next_unsigned(Class::Protocol, present, payload);
+    let e = s.nodes[forger].submit(e).expect("its own");
+    s.submitted[forger].push(e.id());
+    s.submitted_at[forger].push(present);
+    s.every_ms[forger] = 0;
+    s.run(2_400);
+    let there = |s: &Sim, k: &MemberKey| Agreement::present(&s.nodes[sees]).contains(k);
+    assert!(!there(&s, &plain) && !there(&s, &member), "the forger is out, and so is whom it named");
+    s.events[sees].clear();
+    s.cut_off = None;
+    s.run(8_000);
+    assert!(there(&s, &member) && !there(&s, &s.keys.key(kicker)));
+    let told = s.events[sees].iter().filter_map(|e| match e {
+        AgreeEvent::Kicked { member: m, undone, .. } if *m == member => Some(("kicked", *undone)),
+        AgreeEvent::Joined { member: m, undone, .. } if *m == member => Some(("joined", *undone)),
+        _ => None,
+    });
+    assert_eq!(told.collect::<Vec<_>>(), [("kicked", true)]);
+}
+
+/// Somebody is kicked and leaves, and both get to the third member at once. The first of the two is what took them out, and that is told: a
+/// kick after they had left closed nothing, and no more did their leave after the kick. Red with either of them counted for whom it names.
+#[test]
+fn what_came_first_of_a_kick_and_a_leave_is_what_closed_them() {
+    for (seed, kick_first) in [(699, true), (700, false)] {
+        let mut s = Sim::new(4, seed);
+        s.run(1_000);
+        s.every_ms[3] = 0;
+        let k3 = s.keys.key(3);
+        let present = s.clock.frame_at(HostTime(s.now)).unwrap();
+        let [kick, leaves] = if kick_first { [present, present.next()] } else { [present.next(), present] };
+        let out = Remove { key: k3, reason: RemoveReason::Admin }.encode();
+        let leave = Bytes::from(pe_seams::leave_payload(&Agreement::closed_ends(&s.nodes[3])));
+        let both: Vec<SignedEntry> = [(0, kick, out), (3, leaves, leave)]
+            .map(|(i, at, payload)| {
+                let e = s.builders[i].next_unsigned(Class::Protocol, at, payload);
+                let e = s.nodes[i].submit(e).expect("its own");
+                s.submitted[i].push(e.id());
+                s.submitted_at[i].push(at);
+                e
+            })
+            .into();
+        s.events[2].clear();
+        let bytes = Bytes::from(crate::codec::encode(&crate::codec::Wire::Entries(both)));
+        s.nodes[2].receive(s.keys.key(0), Lane::Action, &bytes, HostTime(s.now)).expect("two members' entries");
+        s.run(3_000);
+        assert!(!Agreement::present(&s.nodes[2]).contains(&k3));
+        let told = s.events[2].iter().filter_map(|e| match e {
+            AgreeEvent::Kicked { member, at, undone: false, .. } if *member == k3 => Some(("kicked", *at)),
+            AgreeEvent::Left { member, at, undone: false } if *member == k3 => Some(("left", *at)),
+            AgreeEvent::Kicked { member, at, .. } | AgreeEvent::Left { member, at, .. } if *member == k3 => {
+                Some(("undone", *at))
+            }
+            _ => None,
+        });
+        let what = if kick_first { "kicked" } else { "left" };
+        assert_eq!(told.collect::<Vec<_>>(), [(what, present)], "seed {seed}");
+    }
+}
+
 /// (M2 F6, row 5's 180 s false withdrawal) A membership entry folded at a frame that has since left memory stays folded
 /// when a late entry at that same frame links: below `kept_from` the frame's membership set is rebuilt from what was
 /// folded there and is still linked, not from the vote's final entries (none since F6). n = 4, `keep_s` 1 s (seed 691):

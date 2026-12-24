@@ -1,0 +1,13 @@
+diff --git a/crates/pe-agree/src/node.rs b/crates/pe-agree/src/node.rs
+index df639adf4e844828fa4f3f398fea5579e295254f..dc4091b2f82523ebe8685b3d26644e35018845b4 100644
+--- a/crates/pe-agree/src/node.rs
++++ b/crates/pe-agree/src/node.rs
+@@ -4109,7 +4109,7 @@ impl Node {
+             // The newest that let it in: neither a plain member's, nor the second of two admins', which finds it a member.
+             let opened = |p: &pe_seams::GovPlace, op: &pe_seams::GovOp| {
+                 matches!(op, pe_seams::GovOp::Admit { key, .. } if key == k)
+-                    && self.fold.action_at(p).is_some_and(|(_, v)| v.opens() == Some(*k))
++                    && self.fold.closes(p) != Some(*k)
+             };
+             let admit = self.fold.ops().filter(|(p, op)| opened(p, op)).map(|(p, _)| *p).last();
+             // (The 12-21 test's point 2) An `Admit` placed after the closing told of admits the key again: news of its

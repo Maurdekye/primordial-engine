@@ -786,6 +786,8 @@ pub const LOST_ALONE: &str = concat!(
 /// How long a lost re-run's catch-up may take before the player is told ([`LOST_NOTICE`]): a quick one says nothing
 /// (@engine-architect).
 const LOST_SHOWN_AFTER_NS: i64 = 3_000_000_000;
+/// Whoever nothing was heard of for this long when this member leaves isn't waited for (app.md 4).
+const SILENT_AT_LEAVE_NS: i64 = 3_000_000_000;
 /// (S1 finding 3; @engine-architect's bound, ruled by @coordinator-opus) Failed catch-ups for a lost re-run before this
 /// machine gives that frame up (`Agreement::give_up_hole`): its pairs then read out of sync, and pe-diverge repairs it.
 /// One take already asks every present holder in turn, so this is three rounds, about 20-30 s with the back-off.
@@ -933,6 +935,8 @@ pub struct Sim {
     /// (@engine-architect's ruling 2026-12-10) Why agreement last refused this member's `Leave`: the console says the
     /// first refusal and each change of reason, so a quit that ends `NotSent` says why.
     leave_refused_why: Option<String>,
+    /// Of whom nothing had been heard for [`SILENT_AT_LEAVE_NS`] when this member's `Leave` went out.
+    silent_at_leave: std::collections::BTreeSet<MemberKey>,
     /// The members whose link is down (S4's `LinkDown`, until a `LinkUp`).
     down: std::collections::BTreeSet<MemberKey>,
     /// The members whose link went quiet (S4's `LinkDegraded`) or closed with no `Leave`, until a `LinkUp` or pe-net's
@@ -1966,6 +1970,7 @@ impl Sim {
             view_time: ViewTime::default(),
             leave_wait: None,
             leave_refused_why: None,
+            silent_at_leave: std::collections::BTreeSet::new(),
             down: std::collections::BTreeSet::new(),
             quiet: std::collections::BTreeSet::new(),
             drop_pending: std::collections::BTreeMap::new(),
@@ -2207,7 +2212,7 @@ impl Sim {
         // A member that closed its link with code 9 after this `Leave` has taken it off its list (M2 F6 A): the leave
         // took effect there, which is what its confirmation says.
         let confirmed = self.net_hook.as_ref().map(|h| h.left_confirmed()).unwrap_or_default();
-        LeaveStatus::once_left(false, &others, &confirmed, &self.down)
+        LeaveStatus::once_left(false, &others, &confirmed, &self.down, &self.silent_at_leave)
     }
 
     /// The quit's bound: the local setting, or [`crate::leave::VIEWS`] smoothed view times between 5 and 15 s.
@@ -5948,6 +5953,11 @@ impl Sim {
                 Ok(signed) => {
                     l.chain.took(&signed);
                     self.leaving = Leaving::Left { stamp };
+                    let agree = &self.agree;
+                    let silent = |m: &MemberKey| {
+                        agree.last_heard(*m).is_none_or(|t| now.0.saturating_sub(t.0) >= SILENT_AT_LEAVE_NS)
+                    };
+                    self.silent_at_leave = agree.present().into_iter().filter(silent).collect();
                     if let Some(h) = &mut self.net_hook {
                         h.left();
                     }
@@ -22289,6 +22299,35 @@ pub(crate) mod tests {
         hub.now.store(now.0, Ordering::SeqCst);
         for &i in who {
             pair[i].0.tick(now).expect("ticked");
+        }
+    }
+
+    /// One of four games crashes and is never removed. Another quits: it's done within a second, and the two that are left have
+    /// taken it out. Red with the silent one waited for: the quit takes the whole 5 s.
+    #[test]
+    fn a_quit_doesn_t_wait_for_a_game_that_crashed_before() {
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let hub = Hub::default();
+        let mut all = agreeing(4, &clock, &hub, |_| {});
+        let (mut f, hz) = (0, u64::from(RATE.hz()));
+        let mut run = |all: &mut Vec<_>, who: &[usize], frames: u64| {
+            for _ in 0..frames {
+                f += 1;
+                tick_at(all, &clock, &hub, who, f);
+            }
+        };
+        run(&mut all, &[0, 1, 2, 3], 2 * hz);
+        run(&mut all, &[0, 1, 2], 4 * hz);
+        all[1].0.leave();
+        let took = (0..6 * hz).find(|_| {
+            run(&mut all, &[0, 1, 2], 1);
+            all[1].0.leave_status() == LeaveStatus::Settled
+        });
+        assert!(took.is_some_and(|t| t < hz), "{took:?} frames");
+        run(&mut all, &[0, 2], hz);
+        let one = all[1].2;
+        for i in [0, 2] {
+            assert!(!all[i].0.other_members().contains(&one), "member {i} still has it");
         }
     }
 
