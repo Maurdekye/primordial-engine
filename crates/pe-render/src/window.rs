@@ -94,6 +94,8 @@ pub struct DesktopReport {
     pub gpu_ms: Vec<f64>,
     pub skipped: u64,
     pub quality_changes: u64,
+    /// How often the graphics card reset, and the window made everything on it again.
+    pub resets: u64,
     pub monitor_mhz: Option<u32>,
     /// The snapshot's outcome, when one was asked for.
     pub snapshot: Option<Result<std::path::PathBuf, String>>,
@@ -103,10 +105,10 @@ pub struct DesktopReport {
 
 /// A lost surface is made again on the same window and device (review L3). False if that fails, so the caller backs
 /// off instead of retrying at once.
-fn recreate_surface(g: &mut Gfx) -> bool {
+fn recreate_surface(window: &Arc<Window>, g: &mut Gfx) -> bool {
     let made = {
         let _one_at_a_time = crate::gpu::creation_lock();
-        g.renderer.context().instance.create_surface(g.window.clone())
+        g.renderer.context().instance.create_surface(window.clone())
     };
     match made {
         Ok(s) => {
@@ -158,9 +160,9 @@ fn snapshot(
     );
     ctx.queue.submit([enc.finish()]);
     buf.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-    ctx.device
-        .poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(Duration::from_secs(5)) })
-        .map_err(|e| e.to_string())?;
+    if !ctx.finish(Duration::from_secs(5)) {
+        return Err("the readback timed out".into());
+    }
     let data = buf.slice(..).get_mapped_range().map_err(|e| format!("{e:?}"))?;
     let bgra = matches!(g.config.format, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb);
     let mut rgba = Vec::with_capacity((size[0] * size[1] * 4) as usize);
@@ -226,13 +228,15 @@ fn control_index(k: PhysicalKey) -> Option<usize> {
 }
 
 /// What a key press types into a text field that has the keyboard, if anything: the layout's characters (no control
-/// characters), Backspace (repeating), Enter, Escape and Ctrl+V. With Ctrl down a letter types nothing (Ctrl+V is
+/// characters), Backspace and the left and right arrows (repeating), Enter, Escape and Ctrl+V. With Ctrl down a letter types nothing (Ctrl+V is
 /// paste), but any other character still types: Windows reports AltGr as Ctrl+Alt, and AltGr gives `[` and `]` (an
 /// IPv6 address's brackets) on German and French layouts (@engine-architect L3). winit's `text` leaves Ctrl out.
 fn typed_keys(key: &Key, text: Option<&str>, repeat: bool, ctrl: bool, out: &mut Vec<crate::menu::Typed>) {
     use crate::menu::Typed;
     match key {
         Key::Named(NamedKey::Backspace) => out.push(Typed::Backspace),
+        Key::Named(NamedKey::ArrowLeft) => out.push(Typed::Left),
+        Key::Named(NamedKey::ArrowRight) => out.push(Typed::Right),
         Key::Named(NamedKey::Enter) if !repeat => out.push(Typed::Enter),
         Key::Named(NamedKey::Escape) if !repeat => out.push(Typed::Escape),
         Key::Character(c) if ctrl && c.eq_ignore_ascii_case("v") => {
@@ -290,8 +294,8 @@ pub fn fitted_text_px(lines: &[Line], window: [u32; 2]) -> f32 {
     if widest > room && widest > 0.0 { (px * room / widest).max(8.0) } else { px }
 }
 
+/// What draws on the graphics card: all of it goes when the card resets.
 struct Gfx {
-    window: Arc<Window>,
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
     format: wgpu::TextureFormat,
@@ -305,7 +309,10 @@ pub struct DesktopView {
     slot: Arc<FrameSlot>,
     feed: Arc<DesktopHandFeed>,
     sink: Box<dyn EffectSink>,
+    window: Arc<Window>,
+    /// `None` between a card reset and the first try after it that succeeds.
     gfx: Option<Gfx>,
+    resets: Resets,
     pacer: Pacer,
     hand: DesktopHand,
     pointer: Pointer,
@@ -342,9 +349,17 @@ pub struct DesktopView {
 /// VR draws on pe-xr's context instead ([`DesktopView::on`]). The instance, adapter and device are made under the
 /// creation lock.
 pub fn surface_and_context(window: Arc<Window>) -> Result<(wgpu::Surface<'static>, GpuContext), ContextError> {
+    surface_and_context_among(window, &[false, true])
+}
+
+/// [`surface_and_context`] on hardware (`false`) and software (`true`) adapters in the order given.
+fn surface_and_context_among(
+    window: Arc<Window>,
+    kinds: &[bool],
+) -> Result<(wgpu::Surface<'static>, GpuContext), ContextError> {
     let order = desktop_order(BackendOverride::from_env()?);
     let mut failed = Vec::new();
-    for software in [false, true] {
+    for &software in kinds {
         for &backends in &order {
             match surface_and_context_on(window.clone(), backends, software) {
                 Ok(made) => return Ok(made),
@@ -400,6 +415,92 @@ fn surface_and_context_on(
     Ok((surface, ctx))
 }
 
+impl Gfx {
+    /// `surface` configured on `ctx` for `cfg`, and a renderer.
+    fn new(
+        window: &Window,
+        surface: wgpu::Surface<'static>,
+        ctx: GpuContext,
+        cfg: &DesktopConfig,
+    ) -> Result<Gfx, ContextError> {
+        let size = window.inner_size();
+        let Some(mut config) = surface.get_default_config(&ctx.adapter, size.width.max(1), size.height.max(1)) else {
+            return Err(ContextError::Device("the surface is not supported by the adapter".into()));
+        };
+        config.present_mode = cfg.present_mode;
+        config.desired_maximum_frame_latency = 2;
+        if cfg.snapshot.is_some()
+            && surface.get_capabilities(&ctx.adapter).usages.contains(wgpu::TextureUsages::COPY_SRC)
+        {
+            config.usage |= wgpu::TextureUsages::COPY_SRC;
+        }
+        // Draw through an sRGB view, so the window reads as the capture and the headset do.
+        let format = config.format.add_srgb_suffix();
+        if format != config.format {
+            config.view_formats = vec![format];
+        }
+        surface.configure(&ctx.device, &config);
+        let mut renderer = Renderer::new(ctx, cfg.render);
+        if let Some(source) = cfg.presenter.mesh_source() {
+            renderer.set_mesh_source(source);
+        }
+        if let Some(source) = cfg.presenter.face_source() {
+            renderer.set_face_source(source);
+        }
+        Ok(Gfx { surface, config, format, renderer })
+    }
+}
+
+/// Resets within this long of each other count together.
+const RESETS_WITHIN: Duration = Duration::from_secs(60);
+/// More of them than this, and the window draws in software: something on the card resets it each time.
+const RESETS_BEAR: usize = 3;
+/// How long only the card itself is tried: a driver being replaced takes a while, and the window would otherwise stay on
+/// the slow software adapter.
+const CARD_ONLY: Duration = Duration::from_secs(30);
+
+/// The window's graphics card resets (render.md 4.1), and when to try to draw again.
+#[derive(Default)]
+struct Resets {
+    /// Those of the last [`RESETS_WITHIN`].
+    recent: Vec<Instant>,
+    /// While nothing draws: since when, and when the next try is.
+    down: Option<(Instant, Instant)>,
+    /// The device that was lost drew in software.
+    was_software: bool,
+}
+
+impl Resets {
+    fn noticed(&mut self, now: Instant, was_software: bool) {
+        self.recent.retain(|t| now.saturating_duration_since(*t) < RESETS_WITHIN);
+        self.recent.push(now);
+        self.down = Some((now, now));
+        self.was_software = was_software;
+    }
+
+    /// The adapters to try now: `None` before the next try is due, else [`surface_and_context_among`]'s.
+    fn due(&self, now: Instant) -> Option<&'static [bool]> {
+        let (since, next) = self.down?;
+        if now < next {
+            return None;
+        }
+        Some(if self.recent.len() > RESETS_BEAR {
+            &[true, false]
+        } else if self.was_software || now - since >= CARD_ONLY {
+            &[false, true]
+        } else {
+            &[false]
+        })
+    }
+
+    /// A try failed: the next is a second later, and every five seconds once the card had its time.
+    fn failed(&mut self, now: Instant) {
+        if let Some((since, next)) = &mut self.down {
+            *next = now + Duration::from_secs(if now - *since < CARD_ONLY { 1 } else { 5 });
+        }
+    }
+}
+
 impl DesktopView {
     /// The view on `window`: its surface and context (see [`surface_and_context`]), configured for `cfg`.
     pub fn new(
@@ -427,30 +528,7 @@ impl DesktopView {
         sink: Box<dyn EffectSink>,
     ) -> Result<DesktopView, ContextError> {
         let report = DesktopReport { adapter: ctx.describe(), ..Default::default() };
-        let size = window.inner_size();
-        let Some(mut config) = surface.get_default_config(&ctx.adapter, size.width.max(1), size.height.max(1)) else {
-            return Err(ContextError::Device("the surface is not supported by the adapter".into()));
-        };
-        config.present_mode = cfg.present_mode;
-        config.desired_maximum_frame_latency = 2;
-        if cfg.snapshot.is_some()
-            && surface.get_capabilities(&ctx.adapter).usages.contains(wgpu::TextureUsages::COPY_SRC)
-        {
-            config.usage |= wgpu::TextureUsages::COPY_SRC;
-        }
-        // Draw through an sRGB view, so the window reads as the capture and the headset do.
-        let format = config.format.add_srgb_suffix();
-        if format != config.format {
-            config.view_formats = vec![format];
-        }
-        surface.configure(&ctx.device, &config);
-        let mut renderer = Renderer::new(ctx, cfg.render);
-        if let Some(source) = cfg.presenter.mesh_source() {
-            renderer.set_mesh_source(source);
-        }
-        if let Some(source) = cfg.presenter.face_source() {
-            renderer.set_face_source(source);
-        }
+        let gfx = Gfx::new(&window, surface, ctx, &cfg)?;
         let f = quat(cfg.eye.orientation) * DVec3::NEG_Z;
         // The inverse of eye_rot: forward is (-sin yaw cos pitch, sin pitch, -cos yaw cos pitch).
         let (yaw, pitch) = ((-f.x).atan2(-f.z), f.y.clamp(-1.0, 1.0).asin());
@@ -464,7 +542,9 @@ impl DesktopView {
             slot,
             feed,
             sink,
-            gfx: Some(Gfx { window, surface, config, format, renderer }),
+            window,
+            gfx: Some(gfx),
+            resets: Resets::default(),
             pointer: Pointer::default(),
             yaw,
             pitch,
@@ -486,7 +566,7 @@ impl DesktopView {
     }
 
     pub fn window(&self) -> &Arc<Window> {
-        &self.gfx.as_ref().expect("made in new").window
+        &self.window
     }
 
     pub fn report(&self) -> &DesktopReport {
@@ -561,6 +641,12 @@ impl DesktopView {
         if self.slot.newest().is_none() {
             return;
         }
+        if self.gfx.as_ref().is_some_and(|g| g.renderer.context().lost().is_some()) {
+            self.card_reset();
+        }
+        if self.gfx.is_none() && !self.draw_again() {
+            return;
+        }
         let Some(g) = self.gfx.as_mut() else { return };
         // Acquire first. The acquire waits for vsync, so the clock and the frame view are sampled after it, as fresh
         // as they can be (review L2, part 2a), and the wait is never counted as the frame's cost (b06783b4). A
@@ -574,7 +660,7 @@ impl DesktopView {
                         g.surface.configure(&g.renderer.context().device, &g.config);
                         true
                     }
-                    wgpu::CurrentSurfaceTexture::Lost => recreate_surface(g),
+                    wgpu::CurrentSurfaceTexture::Lost => recreate_surface(&self.window, g),
                     _ => false,
                 };
                 if !retry_now {
@@ -589,7 +675,7 @@ impl DesktopView {
         let Some(view) = batch.views.last().cloned().or_else(|| self.last_view.clone()) else { return };
         self.last_view = Some(view.clone());
         let g = self.gfx.as_ref().expect("checked above");
-        let mhz = g.window.current_monitor().and_then(|m| m.refresh_rate_millihertz());
+        let mhz = self.window.current_monitor().and_then(|m| m.refresh_rate_millihertz());
         let size = [g.config.width, g.config.height];
         let now = (self.cfg.clock)();
         let dt = self.last_frame.map_or(0.0, |t| now.secs_since(t)).clamp(0.0, 0.1);
@@ -730,7 +816,7 @@ impl DesktopView {
             self.cfg.snapshot = None;
             self.report.snapshot = Some(snapshot(g, &tex.texture, size, &path));
         }
-        g.window.pre_present_notify();
+        self.window.pre_present_notify();
         g.renderer.context().queue.present(tex);
         if let Some(r) = self.recorder.as_mut() {
             r.frame(&mut g.renderer, &frame.scene, camera, size);
@@ -758,6 +844,70 @@ impl DesktopView {
             self.report.quality_changes += 1;
             g.renderer.set_msaa(q.msaa);
         }
+    }
+
+    /// The graphics card reset (render.md 4.1): everything made on it goes, and the player's controls are let go. The game
+    /// itself doesn't need the card and runs on.
+    fn card_reset(&mut self) {
+        let Some(g) = self.gfx.take() else { return };
+        let ctx = g.renderer.context();
+        let software = ctx.adapter.get_info().device_type == wgpu::DeviceType::Cpu;
+        self.resets.noticed(Instant::now(), software);
+        self.report.resets += 1;
+        crate::gpu::log_line(&format!("the graphics card reset ({}), making it again", ctx.lost().unwrap_or_default()));
+        // The old surface goes before a new one is made: a window has one swapchain.
+        drop(g);
+        if let Some(c) = self.captures.as_mut() {
+            c.card_reset();
+        }
+        if let Some(r) = self.recorder.as_mut() {
+            r.card_reset();
+        }
+        self.stand_still();
+        self.window.set_title(&format!("{}: the graphics card reset, one moment", self.cfg.title));
+    }
+
+    /// Try to draw again after a reset, if a try is due. True once the window can.
+    fn draw_again(&mut self) -> bool {
+        let Some(kinds) = self.resets.due(Instant::now()) else { return false };
+        let made = surface_and_context_among(self.window.clone(), kinds)
+            .and_then(|(surface, ctx)| Gfx::new(&self.window, surface, ctx, &self.cfg))
+            .and_then(|g| match g.renderer.context().lost() {
+                Some(why) => Err(ContextError::Device(format!("lost again: {why}"))),
+                None => Ok(g),
+            });
+        let now = Instant::now();
+        let mut g = match made {
+            Ok(g) => g,
+            Err(e) => {
+                crate::gpu::log_line(&format!("the graphics card can't be used yet: {e}"));
+                self.resets.failed(now);
+                self.backoff_until = self.resets.down.map(|(_, next)| next);
+                return false;
+            }
+        };
+        g.renderer.set_msaa(self.pacer.quality().msaa);
+        let software = g.renderer.context().adapter.get_info().device_type == wgpu::DeviceType::Cpu;
+        let slow = software && !self.resets.was_software;
+        self.report.adapter = g.renderer.context().describe();
+        self.gfx = Some(g);
+        self.resets.down = None;
+        self.backoff_until = None;
+        self.last_present = None;
+        // What was clicked and typed at a frozen picture isn't done now.
+        let p = &mut self.pointer;
+        (p.clicks, p.turns, p.tab, p.wheel) = (0, 0, false, 0.0);
+        p.typed.clear();
+        self.window.set_title(&self.cfg.title);
+        self.cfg.presenter.note(
+            if slow {
+                "The graphics card can't be used, so the picture is slow now. Restart the game to try the card again."
+            } else {
+                "The graphics card reset. The picture is back."
+            },
+            Duration::from_secs(if slow { 20 } else { 6 }),
+        );
+        true
     }
 
     /// The window stops drawing or loses the keys (minimized, occluded, unfocused): every key, the look and the mouse's
@@ -794,13 +944,11 @@ impl DesktopView {
                 if s.width == 0 || s.height == 0 {
                     self.stand_still();
                 }
-                if let Some(g) = self.gfx.as_mut() {
-                    self.minimized = s.width == 0 || s.height == 0;
-                    if !self.minimized {
-                        g.config.width = s.width;
-                        g.config.height = s.height;
-                        g.surface.configure(&g.renderer.context().device, &g.config);
-                    }
+                self.minimized = s.width == 0 || s.height == 0;
+                if let Some(g) = self.gfx.as_mut().filter(|_| !self.minimized) {
+                    g.config.width = s.width;
+                    g.config.height = s.height;
+                    g.surface.configure(&g.renderer.context().device, &g.config);
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
@@ -993,6 +1141,37 @@ mod tests {
             Typed::Char('['),
         ];
         assert_eq!(out, want);
+    }
+
+    /// After a reset the card alone is tried once a second for a while; then software too, less often. A card that
+    /// resets again and again is given up for software first.
+    #[test]
+    fn a_reset_card_is_tried_again_and_given_up_when_it_keeps_resetting() {
+        let t = Instant::now();
+        let s = Duration::from_secs;
+        let mut r = Resets::default();
+        assert_eq!(r.due(t), None, "nothing reset");
+        r.noticed(t, false);
+        assert_eq!(r.due(t), Some(&[false][..]), "the card itself, at once");
+        r.failed(t);
+        assert_eq!(r.due(t + Duration::from_millis(900)), None);
+        assert_eq!(r.due(t + s(1)), Some(&[false][..]));
+        r.failed(t + s(29));
+        assert_eq!(r.due(t + s(30)), Some(&[false, true][..]), "a card that stays away: software too");
+        r.failed(t + s(30));
+        assert_eq!((r.due(t + s(34)), r.due(t + s(35))), (None, Some(&[false, true][..])));
+        r.down = None;
+        assert_eq!(r.due(t + s(100)), None, "it draws again");
+        for k in 0..4 {
+            r.noticed(t + s(200 + k), false);
+            assert!(r.due(t + s(200 + k)).is_some());
+        }
+        assert_eq!(r.due(t + s(203)), Some(&[true, false][..]), "four resets within a minute");
+        r.noticed(t + s(400), false);
+        assert_eq!(r.due(t + s(400)), Some(&[false][..]), "a minute without one counts afresh");
+        // A machine with no card to come back to doesn't wait for one.
+        r.noticed(t + s(900), true);
+        assert_eq!(r.due(t + s(900)), Some(&[false, true][..]));
     }
 
     /// (The user, 2026-12-22: "minimize it to just whats needed to open the menu") Only the menu's key shows by itself; H

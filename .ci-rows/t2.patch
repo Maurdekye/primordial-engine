@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/browse.rs b/crates/pe-app/src/browse.rs
+index 804aedf75aa46ca64905f698fcf6acc0f4e2edfd..ec1812374ded14687d1423d5b7c636ab7336c649 100644
+--- a/crates/pe-app/src/browse.rs
++++ b/crates/pe-app/src/browse.rs
+@@ -1096,7 +1096,7 @@ fn people_to_ask(
+         match out.iter_mut().find(|(x, _)| x == k) {
+             Some((_, a)) => {
+                 a.retain(|x| x != at);
+-                a.insert(0, *at);
++                a.push(*at);
+             }
+             None => out.push((*k, vec![*at])),
+         }

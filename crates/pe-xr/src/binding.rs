@@ -17,6 +17,7 @@
 
 use std::ffi::{CStr, c_char};
 use std::fmt;
+use std::time::Duration;
 
 use ash::vk::{self, Handle};
 use openxr as xr;
@@ -186,9 +187,8 @@ pub unsafe fn vulkan_context(xr_instance: &XrInstance, system: xr::SystemId) -> 
     let (device, queue) = unsafe { adapter.create_device_from_hal(open, &desc) }
         .map_err(|e| be("wgpu create_device_from_hal")(e.to_string()))?;
 
-    let gpu = GpuContext { instance: wgpu_instance, adapter, device, queue };
     // Logged like every context pe-render makes, for the console at start and fault bundles (render.md 4).
-    pe_render::gpu::record_context(&gpu);
+    let gpu = GpuContext::new(wgpu_instance, adapter, device, queue);
     Ok(VulkanContext {
         gpu,
         session_info: xr::vulkan::SessionCreateInfo {
@@ -222,7 +222,7 @@ pub struct XrTargets {
     pub size: [u32; 2],
     /// The device the images were wrapped on, so that dropping the wrappers without [`XrTargets::release`] (a
     /// panic, an early return) still waits for the GPU first (binding review 2, Low).
-    device: wgpu::Device,
+    gpu: GpuContext,
 }
 
 /// Wrap one runtime-owned Vulkan image of 2 layers.
@@ -318,7 +318,7 @@ impl XrTargets {
                     .push(unsafe { wrap_vulkan(gpu, img, f, size, wgpu::TextureUsages::RENDER_ATTACHMENT, w, w) }?);
             }
         }
-        Ok(XrTargets { color, depth: depth_textures, format, size, device: gpu.device.clone() })
+        Ok(XrTargets { color, depth: depth_textures, format, size, gpu: gpu.clone() })
     }
 
     /// The colour texture of an image, both layers.
@@ -358,7 +358,7 @@ impl XrTargets {
     /// Drop every wrapper, once the GPU is idle on them (review 1, L4): `FrameSink::release_swapchain` calls this,
     /// before `xrDestroySwapchain`.
     pub fn release(&mut self, gpu: &GpuContext) {
-        debug_assert!(self.device == gpu.device, "released on the device the images were wrapped on");
+        debug_assert!(self.gpu.device == gpu.device, "released on the device the images were wrapped on");
         self.release_on_own_device();
     }
 
@@ -366,8 +366,8 @@ impl XrTargets {
         if self.color.is_empty() && self.depth.is_empty() {
             return;
         }
-        // Waits until every submission so far has finished on the GPU.
-        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        // Waits until every submission so far has finished on the GPU. A lost device finishes nothing more.
+        while !self.gpu.finish(Duration::from_secs(1)) {}
         self.color.clear();
         self.depth.clear();
     }

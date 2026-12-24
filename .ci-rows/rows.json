@@ -1,0 +1,292 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "1825a537f68044ee6ed03bf90fc1c9d05cd2211c",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_friend_nobody_can_reach_is_asked_browsed_and_joined_over_the_way_back"
+   ],
+   "fails": [
+    "a_friend_nobody_can_reach_is_asked_browsed_and_joined_over_the_way_back"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "070d73d7d5c3261f3ece4de10edabc7d5dec074a",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "people_are_asked_most_recent_domain_first_each_once"
+   ],
+   "fails": [
+    "people_are_asked_most_recent_domain_first_each_once"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "f30aa757cb618f32ffd70742426f9e57c448e2f0",
+   "args": [
+    "test",
+    "-p",
+    "pe-net",
+    "--lib",
+    "--",
+    "a_query_from_the_one_port_gets_its_own_reply"
+   ],
+   "fails": [
+    "a_query_from_the_one_port_gets_its_own_reply"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "2e07b40e22c18a949b81e9f36fc8582b9cc51f82",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_friend_nobody_can_reach_is_asked_browsed_and_joined_over_the_way_back"
+   ],
+   "fails": [
+    "a_friend_nobody_can_reach_is_asked_browsed_and_joined_over_the_way_back"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "31df700dd0e836a35faf15c783c86bf14ba72094",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_slow_name_doesnt_hold_the_one_port"
+   ],
+   "fails": [
+    "a_slow_name_doesnt_hold_the_one_port"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 6",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "8b481a4ae37639790179a5ca50d4af22ee8d8a25",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_slow_name_doesnt_hold_the_one_port"
+   ],
+   "fails": [
+    "a_slow_name_doesnt_hold_the_one_port"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "red 7",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "46d87f82d8a00682e95ccddaab6672d83749bda6",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_favourite_s_own_address_goes_first"
+   ],
+   "fails": [
+    "a_favourite_s_own_address_goes_first"
+   ],
+   "patch": "t7.patch"
+  },
+  {
+   "name": "red 8",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "7968d1f80fc72fb77a2698127de625703ef5ac4b",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_friend_nobody_can_reach_is_asked_browsed_and_joined_over_the_way_back"
+   ],
+   "fails": [
+    "a_friend_nobody_can_reach_is_asked_browsed_and_joined_over_the_way_back"
+   ],
+   "patch": "t8.patch"
+  },
+  {
+   "name": "red 9",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "4200770ac0b41d1a322a475f0c1a0c60fc6acacc",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "values_and_places_are_read_strictly"
+   ],
+   "fails": [
+    "values_and_places_are_read_strictly"
+   ],
+   "patch": "t9.patch"
+  },
+  {
+   "name": "red 10",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "5ba41b99a5aa1fb381262e678622a64dd008997e",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_router_opens_the_port_by_its_small_protocols"
+   ],
+   "fails": [
+    "a_router_opens_the_port_by_its_small_protocols"
+   ],
+   "patch": "t10.patch"
+  },
+  {
+   "name": "red 11",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "e694bf7ebc678ab8d92926fff084d1f13a9a9d19",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_hostile_answer_ends_in_its_time_and_opens_nothing"
+   ],
+   "fails": [
+    "a_hostile_answer_ends_in_its_time_and_opens_nothing"
+   ],
+   "patch": "t11.patch"
+  },
+  {
+   "name": "red 12",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "77ce6f18db71afd4d5b7351bfdcc48a487f5de2a",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_hostile_answer_ends_in_its_time_and_opens_nothing"
+   ],
+   "fails": [
+    "a_hostile_answer_ends_in_its_time_and_opens_nothing"
+   ],
+   "patch": "t12.patch"
+  },
+  {
+   "name": "red 13",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "95b45de341dd83954810e81e05262d0921365e52",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_router_opens_the_port_by_upnp_and_nobody_else_loses_theirs"
+   ],
+   "fails": [
+    "a_router_opens_the_port_by_upnp_and_nobody_else_loses_theirs"
+   ],
+   "patch": "t13.patch"
+  },
+  {
+   "name": "red 14",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "2b93847e76b59e83019160ebd9a2ad3e36ac6878",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_router_opens_the_port_by_upnp_and_nobody_else_loses_theirs"
+   ],
+   "fails": [
+    "a_router_opens_the_port_by_upnp_and_nobody_else_loses_theirs"
+   ],
+   "patch": "t14.patch"
+  },
+  {
+   "name": "red 15",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "3f8812d9a28e82b783dcddcecdca90f298dcc92b",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "the_port_is_open_while_the_game_runs_and_both_switches_are_on"
+   ],
+   "fails": [
+    "the_port_is_open_while_the_game_runs_and_both_switches_are_on"
+   ],
+   "patch": "t15.patch"
+  },
+  {
+   "name": "red 16",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "b7123502fed1c028d42f272d0c790628e52536f0",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "the_port_is_open_while_the_game_runs_and_both_switches_are_on"
+   ],
+   "fails": [
+    "the_port_is_open_while_the_game_runs_and_both_switches_are_on"
+   ],
+   "patch": "t16.patch"
+  }
+ ]
+}

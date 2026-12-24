@@ -255,9 +255,9 @@ impl WorldSnapshot {
         self.world.browsable()
     }
 
-    /// Whether the domain is Private at this frame (the Private item, [`crate::components::Access`]).
-    pub fn private(&self) -> bool {
-        self.world.private()
+    /// Who may join or browse the domain at this frame ([`crate::components::Access`]).
+    pub fn who(&self) -> crate::components::Who {
+        self.world.who()
     }
 
     /// The invited list at this frame (the Private item, [`crate::components::Invited`]), in the order keys were added.
@@ -525,6 +525,16 @@ mod tests {
     use crate::script::script_component_id;
     use crate::test_util::five_kinds;
     use crate::{BlobRef, Value};
+
+    /// (@engine-architect) A published view leaves the note on what the body rows are from behind, which can hold a whole
+    /// physics image: whoever keeps the view keeps only the world.
+    #[test]
+    fn a_snapshot_leaves_the_note_on_the_body_rows_behind() {
+        let mut w = crate::World::new(1, crate::BlobStore::default());
+        w.note_rows(Some(crate::RowsOf::new(7u32)));
+        assert!(w.snapshot(Frame(0)).world.rows_of().is_none());
+        assert!(w.rows_of().is_some(), "the world itself keeps it");
+    }
 
     /// After a second version of a script, its row lives under the new version's component while the old one,
     /// same name, stays registered: the name-keyed reads find the old one, the id-keyed ones the row

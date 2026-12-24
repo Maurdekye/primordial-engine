@@ -5,12 +5,14 @@
 //! world model for tests and the harness.
 
 use std::any::Any;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use pe_seams::{
     Activation, DomainId, Frame, Hash, ImportError, MemberKey, ObjectClass, ObjectId, Outcome, Pos, SignedEntry,
     SimRate, Stage, Tree, ViewFlags, ViewObject,
 };
+use pe_world::RowsOf;
 use pe_world::script::AssetId;
 pub use pe_world::script::ScriptTouch;
 
@@ -793,6 +795,26 @@ pub trait WorldModel: Send {
     /// The cut of the last [`WorldModel::write_motion`] or [`WorldModel::write_motion_of`] on this state's history.
     fn motion_at(&self) -> Option<Frame> {
         None
+    }
+    /// What the body rows were written from, as [`WorldModel::note_rows`] left it. Every write of them takes the note away,
+    /// a `save()` carries it.
+    fn rows_of(&self) -> Option<&RowsOf> {
+        None
+    }
+    /// Notes what the body rows were written from.
+    fn note_rows(&mut self, _of: Option<RowsOf>) {}
+    /// The objects that came back since the last write of the body rows and have none until the next cut, whether or not the
+    /// physics noticed. Every write of the rows empties it, a `save()` carries it.
+    fn brought_back(&self) -> Arc<BTreeSet<ObjectId>> {
+        Arc::default()
+    }
+    /// Puts [`WorldModel::brought_back`] as it was, after a write of the rows of a cut before those came back.
+    fn note_brought_back(&mut self, _ids: Arc<BTreeSet<ObjectId>>) {}
+    /// Takes that note away from a saved state unless `keep` says otherwise.
+    fn forget_rows_of(_saved: &mut Self::Saved, _keep: &dyn Fn(&RowsOf) -> bool)
+    where
+        Self: Sized,
+    {
     }
 
     // state

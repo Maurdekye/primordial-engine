@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/router/wire.rs b/crates/pe-app/src/router/wire.rs
+index f4364b7f4304b50a800ae474af2bd2ef8477fa19..c591ba094fadf2918b54892a6199bffaaad3edb8 100644
+--- a/crates/pe-app/src/router/wire.rs
++++ b/crates/pe-app/src/router/wire.rs
+@@ -650,7 +650,7 @@ fn value<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+ /// One web request to the router: the status and the body. A redirect is an answer like any other, not followed.
+ fn http(ask: &Ask, to: &Place, method: &str, headers: &str, body: &str, limit: Limit) -> Result<(u16, String), No> {
+     let bad = |what: &str| No::Refused(format!("UPnP: {what}"));
+-    let this = limit.within(T_REQUEST);
++    let this = limit.within(12 * T_REQUEST);
+     let left = this.until.saturating_duration_since(Instant::now()).min(Duration::from_secs(2));
+     if this.wait().is_none() || left.is_zero() {
+         return Err(bad("no time left"));

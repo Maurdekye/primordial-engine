@@ -7,8 +7,10 @@
 //!   never leaves half a file. Only this subset of TOML is written or read; a line it doesn't know is skipped.
 //! - **The poller** ([`Browser`]): a thread of its own, running only while the page is open
 //!   ([`Browser::set_open`]): every [`ROUND`] it asks each favourite's address for its card and broadcasts the query
-//!   on the LAN (the limited broadcast and each private IPv4 address's /24, on [`crate::address::PORT`]), from one
-//!   socket of its own, and takes the replies until the next round. Each row says the domain's label, players, ping,
+//!   on the LAN (the limited broadcast and each private IPv4 address's /24, on [`crate::address::PORT`]). It asks
+//!   from the machine's one port and broadcasts from a socket of its own ([`crate::way`]), and takes the replies until the
+//!   next round. Names are looked up on a thread of their own ([`Names`]), and a favourite whose player is connected is
+//!   asked for there too. Each row says the domain's label, players, ping,
 //!   whether it can be joined, and for a favourite whether its key changed.
 //! - **What it can't find:** a machine on another port than 24642 is found only as a favourite; Tailscale and other
 //!   VPNs carry no broadcast, so a VPN domain is added by address. IPv6 LANs are not searched in M2.
@@ -36,18 +38,18 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use pe_net::status::{Asker, Nonce};
-use pe_net::udp::UdpReader;
 use pe_net_crypto::status::StatusCard;
 use pe_seams::{HostTime, MemberKey};
 
-use crate::address::{PORT, not_joinable, parse_address};
+use crate::address::{PORT, Target, not_joinable, parse_target};
+use crate::way::{Around, Asking, Way, random8};
 use pe_net_crypto::status::Tag;
 
 /// How often the poller asks again while the page is open.
@@ -311,6 +313,8 @@ pub struct Browser {
     dir: PathBuf,
     favourites: Arc<Mutex<Favourites>>,
     recent: Arc<Mutex<crate::recent::Store>>,
+    /// The friends list (crate::friends).
+    friends: Arc<Mutex<crate::friends::Store>>,
     /// (Remembered domains) The domains this machine was admitted to, and their people (crate::domains).
     domains: Arc<Mutex<crate::domains::Store>>,
     listing: Arc<Mutex<Listing>>,
@@ -329,21 +333,40 @@ impl Browser {
         });
         let favourites = Arc::new(Mutex::new(favs));
         let recent = Arc::new(Mutex::new(crate::recent::Store::load(&dir, me)));
+        let friends = Arc::new(Mutex::new(crate::friends::Store::load(&dir, me)));
+        {
+            // Players of earlier runs go by the names they had then, until this run sees them.
+            let (r, f) =
+                (recent.lock().unwrap_or_else(|e| e.into_inner()), friends.lock().unwrap_or_else(|e| e.into_inner()));
+            let f = f.friends();
+            let kept = (r.recent.list.iter().map(|p| (p.key, &p.name)))
+                .chain(f.list.iter().map(|p| (p.key, &p.name)))
+                .chain(f.added_me.iter().map(|p| (p.key, &p.name)));
+            crate::player_name::remember(kept.filter_map(|(k, n)| Some((k, n.clone()?))));
+        }
         crate::recent::install(recent.clone(), dir.clone());
+        crate::friends::install(friends.clone());
         let domains = Arc::new(Mutex::new(crate::domains::Store::load(&dir, me)));
         crate::domains::install(domains.clone());
         let listing = Arc::new(Mutex::new(Listing::default()));
         let (open, stop) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
         let (f, r, l, o, s) = (favourites.clone(), recent.clone(), listing.clone(), open.clone(), stop.clone());
-        let (d, m) = (dir.clone(), domains.clone());
-        let thread =
-            std::thread::Builder::new().name("pe-browse".into()).spawn(move || poll(&f, &r, &m, &l, &o, &s, me, &d))?;
-        Ok(Browser { dir, favourites, recent, domains, listing, open, stop, thread: Some(thread) })
+        let (d, m, p) = (dir.clone(), domains.clone(), friends.clone());
+        let thread = std::thread::Builder::new()
+            .name("pe-browse".into())
+            .spawn(move || poll(&f, &r, &p, &m, &l, &o, &s, me, &d))?;
+        Ok(Browser { dir, favourites, recent, friends, domains, listing, open, stop, thread: Some(thread) })
     }
 
     /// The page opened or closed: the poller runs only while it is open.
     pub fn set_open(&self, open: bool) {
-        self.open.store(open, Ordering::Release);
+        let was = self.open.swap(open, Ordering::AcqRel);
+        if open
+            && !was
+            && let Some(s) = crate::standing::installed()
+        {
+            s.look();
+        }
     }
 
     /// The page's copy of what the poller found.
@@ -354,6 +377,44 @@ impl Browser {
     /// The recent players as kept.
     pub fn recent(&self) -> crate::recent::Recent {
         self.recent.lock().unwrap_or_else(|e| e.into_inner()).recent.clone()
+    }
+
+    /// The people Kin lists besides those in the present domain: the friends, and the others this player has been with,
+    /// each with whether they are online and what they have open, if they added this player (crate::standing).
+    /// `Err`: why the friends list couldn't be read.
+    pub fn kin(&self) -> (crate::friends::Kin, Result<(), String>) {
+        let recent = self.recent();
+        let (mut kin, read) = {
+            let f = self.friends.lock().unwrap_or_else(|e| e.into_inner());
+            (f.friends().kin(&recent), f.unreadable().map_or(Ok(()), |e| Err(e.into())))
+        };
+        let online = crate::standing::installed().map(|s| s.online()).unwrap_or_default();
+        for p in kin.friends.iter_mut().chain(&mut kin.recent) {
+            p.online = online.get(&p.key).cloned();
+        }
+        (kin, read)
+    }
+
+    /// Add a player as a friend, at once and one way (crate::friends); written before it counts. `Err`: why not, for the
+    /// page. This and the next three wait for the disk (some ms): not for a frame's thread.
+    pub fn add_friend(&self, key: MemberKey) -> Result<(), String> {
+        let recent = self.recent();
+        crate::friends::add(&self.friends, key, recent.list.iter().find(|p| p.key == key))
+    }
+
+    /// Take a friend off the list: the grant ends.
+    pub fn remove_friend(&self, key: MemberKey) -> Result<(), String> {
+        crate::friends::remove(&self.friends, key)
+    }
+
+    /// This player's own name for a friend; an empty one takes it off.
+    pub fn name_friend(&self, key: MemberKey, name: &str) -> Result<(), String> {
+        crate::friends::own_name(&self.friends, key, name)
+    }
+
+    /// Hide the line that says `key` added this player.
+    pub fn hide_added(&self, key: MemberKey) -> Result<(), String> {
+        crate::friends::hide(&self.friends, key)
     }
 
     /// (Remembered domains) The remembered domains as kept.
@@ -411,12 +472,14 @@ impl Browser {
 impl Drop for Browser {
     fn drop(&mut self) {
         crate::recent::uninstall_if(&self.recent);
+        crate::friends::uninstall_if(&self.friends);
         crate::domains::uninstall_if(&self.domains);
         self.stop.store(true, Ordering::Release);
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
         crate::recent::save_if_changed(&self.recent, &self.dir);
+        crate::friends::save_if_changed(&self.friends);
         crate::domains::save_if_changed(&self.domains, &self.dir);
     }
 }
@@ -452,17 +515,12 @@ fn fill(row: &mut Row, card: &StatusCard, at: SocketAddr, rtt: Duration, now_uni
     row.domain = card.domain;
 }
 
-fn random8() -> [u8; 8] {
-    let mut b = [0u8; 8];
-    let _ = pe_net_crypto::random::os().fill(&mut b);
-    b
-}
-
 /// The poller's thread (module doc).
 #[allow(clippy::too_many_arguments)]
 fn poll(
     favourites: &Mutex<Favourites>,
     recent: &Mutex<crate::recent::Store>,
+    friends: &Mutex<crate::friends::Store>,
     domains: &Mutex<crate::domains::Store>,
     listing: &Mutex<Listing>,
     open: &AtomicBool,
@@ -470,24 +528,15 @@ fn poll(
     me: Option<MemberKey>,
     dir: &Path,
 ) {
-    let socket =
-        match UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).and_then(|s| s.set_broadcast(true).map(|()| Arc::new(s))) {
-            Ok(s) => s,
-            Err(e) => {
-                crate::err!("browse: the Sessions page's socket didn't open ({e}); the page lists nothing");
-                return;
-            }
-        };
-    // No receive timeout on the socket (pe_net::udp: on Windows one could write into this thread's stack).
-    let reader = match UdpReader::spawn(&socket, "browse-rx", 256) {
-        Ok(r) => r,
-        Err(e) => {
-            crate::err!("browse: the Sessions page's reader didn't start ({e}); the page lists nothing");
-            return;
-        }
-    };
+    // Where the queries leave from, and the broadcasts, while the page is open.
+    let mut asking: Option<Asking> = None;
+    let mut around: Option<Around> = None;
+    let mut names = Names::new(Target::lookup);
+    let mut said_why = false;
     let start = Instant::now();
-    let host = || HostTime(i64::try_from(start.elapsed().as_nanos()).unwrap_or(i64::MAX));
+    let host_at =
+        |t: Instant| HostTime(i64::try_from(t.saturating_duration_since(start).as_nanos()).unwrap_or(i64::MAX));
+    let host = || host_at(Instant::now());
     let mut asker = Asker::new(ROUND, 256);
     // LAN domains by their machine's key and their session's tag (never by address), with when they last answered.
     let mut lan: BTreeMap<(MemberKey, Tag), (Row, Instant)> = BTreeMap::new();
@@ -521,9 +570,10 @@ fn poll(
     let mut here_sent: Vec<Instant> = Vec::new();
     while !stop.load(Ordering::Acquire) {
         crate::recent::save_if_changed(recent, dir);
+        crate::friends::save_if_changed(friends);
         crate::domains::save_if_changed(domains, dir);
         if !open.load(Ordering::Acquire) {
-            was_open = false;
+            (was_open, asking, around) = (false, None, None);
             std::thread::sleep(Duration::from_millis(100));
             continue;
         }
@@ -533,6 +583,35 @@ fn poll(
             asked_in.clear();
             was_open = true;
         }
+        // From the machine's one port as soon as there is one, and never from one that is being given up.
+        let way = Way::run();
+        let any: SocketAddr = (Ipv4Addr::UNSPECIFIED, 0).into();
+        if asking.as_ref().is_some_and(|a| a.over() || (!a.is_port() && way.has_port(any))) {
+            asking = None;
+        }
+        if asking.is_none() {
+            match way.asking(any, ROUND, 256) {
+                Ok(a) => asking = Some(a),
+                Err(e) => {
+                    if !std::mem::replace(&mut said_why, true) {
+                        crate::err!("browse: the Sessions page's socket didn't open ({e}); the page lists nothing");
+                    }
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+            }
+        }
+        if around.is_none() {
+            match Around::new(256) {
+                Ok(a) => around = Some(a),
+                Err(e) if !std::mem::replace(&mut said_why, true) => {
+                    crate::err!(
+                        "browse: the socket to look around the network with didn't open ({e}); it lists nobody"
+                    );
+                }
+                Err(_) => {}
+            }
+        }
+        let Some(out) = asking.as_mut() else { continue };
         round += 1;
         let saved = favourites.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let players = recent.lock().unwrap_or_else(|e| e.into_inner()).recent.list.clone();
@@ -552,7 +631,8 @@ fn poll(
         live.retain(|_, (_, r)| round.saturating_sub(*r) < 2);
         // (Remembered domains) The people asked: remembered domains' people, the most recent domain's first, then the
         // recent players, each key once; at most MAX_ASKS of their addresses this round, in turns.
-        let people = people_to_ask(&remembered, &players, me);
+        let links = way.links();
+        let people = people_to_ask(&remembered, &players, &links, me);
         let addrs: Vec<(SocketAddr, MemberKey)> =
             people.iter().flat_map(|(k, a)| a.iter().map(move |x| (*x, *k))).collect();
         let answering =
@@ -560,20 +640,17 @@ fn poll(
         let this_round = turns(&addrs, MAX_ASKS, answering, |x| asked_in.get(x).copied());
         asked_in.retain(|x, _| addrs.contains(x));
         asked_in.extend(this_round.iter().map(|x| (*x, round)));
-        let wanted = (saved.list.iter())
-            .filter_map(|f| parse_address(&f.address).ok().map(|a| (a, Asked::Favourite(f.address.clone()))))
+        names.look(&saved);
+        let wanted = favourites_to_ask(&saved, &names, &links)
+            .into_iter()
             .chain(this_round.into_iter().map(|(a, k)| (a, Asked::Player(k))));
         for (a, who) in wanted {
-            let asks = asked_for.entry(a).or_default();
-            if asks.is_empty() {
-                let q = asker.ask(host(), a, random8(), false);
-                let _ = socket.send_to(&q, a);
-            }
-            asks.push(who);
+            ask_at(a, who, &mut asked_for, &mut asker, out, host());
         }
-        for b in broadcasts() {
-            let q = asker.ask(host(), b, random8(), true);
-            let _ = socket.send_to(&q, b);
+        if let Some(around) = &around {
+            for b in broadcasts() {
+                around.send(&asker.ask(host(), b, random8(), true), b);
+            }
         }
         // (The Private item) The machine-wide ask's answers, then new asks: a recent player that answered no status
         // query for two rounds, once when the page opened and at most every HERE_EVERY after. Never for the LAN.
@@ -610,13 +687,21 @@ fn poll(
             }
         }
         let until = Instant::now() + ROUND;
-        while Instant::now() < until && !stop.load(Ordering::Acquire) {
-            let left = until.saturating_duration_since(Instant::now()).min(Duration::from_millis(200));
-            let Ok(d) = reader.recv_timeout(left.max(Duration::from_millis(1))) else { continue };
+        while Instant::now() < until && !stop.load(Ordering::Acquire) && !out.over() {
+            // A name found just now is asked for in this round.
+            while let Some((address, at)) = names.news() {
+                if saved.list.iter().any(|f| f.address == address) {
+                    ask_at(at, Asked::Favourite(address), &mut asked_for, &mut asker, out, host());
+                }
+            }
+            // The local network's answers wait behind this machine's own: anybody there can send many.
+            let left = until.saturating_duration_since(Instant::now());
+            let next = out.recv_timeout(Duration::ZERO).or_else(|| around.as_ref()?.try_recv());
+            let wait = left.clamp(Duration::from_millis(1), Duration::from_millis(20));
+            let Some(d) = next.or_else(|| out.recv_timeout(wait)) else { continue };
             let from = d.from;
             let nonce = pe_net::status::decode_reply(&d.data).map(|(n, _, _)| n);
-            let answer = asker.answer(host(), from, &d.data);
-            reader.recycle(d.data);
+            let answer = asker.answer(host_at(d.at), from, &d.data);
             let Some(answer) = answer else { continue };
             let Ok(card) = StatusCard::verify(&answer.card) else { continue };
             let now_unix = crate::net::unix_now();
@@ -631,7 +716,7 @@ fn poll(
             let mut ask_tag = |tag: Tag, kind: Follow| {
                 let n = random8();
                 let q = asker.ask_for(host(), origin.addr(), n, false, Some(tag));
-                let _ = socket.send_to(&q, origin.addr());
+                out.send(n, &q, origin.addr());
                 follows.insert(n, (origin, key, round, kind));
             };
             let at = origin.addr();
@@ -693,6 +778,17 @@ fn poll(
                                 pin_first(favourites, dir, address, key);
                                 fav.insert(address.clone(), (row, round));
                             }
+                            // Where its player is connected stands in while nobody answers at its own address.
+                            Asked::Linked(address, k) if *k == key => {
+                                let row = fav.get(address);
+                                if keeps(row) || row.is_some_and(|r| answers_itself(r, at, round)) {
+                                    continue;
+                                }
+                                let mut row = Row { address: address.clone(), favourite: true, ..Row::empty() };
+                                fill(&mut row, &card, at, answer.rtt, now_unix);
+                                fav.insert(address.clone(), (row, round));
+                            }
+                            Asked::Linked(..) => {}
                             // Only the player's own machine answers for it: another key at its old address is someone
                             // else's.
                             Asked::Player(k) if *k == key => {
@@ -759,10 +855,123 @@ fn origin_of(asked_for: &BTreeMap<SocketAddr, Vec<Asked>>, asked: SocketAddr, fr
     if asked_for.contains_key(&asked) { Origin::Unicast(asked) } else { Origin::Lan(from) }
 }
 
+/// Whether a favourite's `row` is from an address other than `linked`, where its player is connected, and still counts.
+fn answers_itself((row, r): &(Row, u64), linked: SocketAddr, round: u64) -> bool {
+    row.at != Some(linked) && round.saturating_sub(*r) < 2
+}
+
+/// Where the favourites are asked for: at their own addresses, as far as their names are known, and where their players
+/// have a standing connection (`links`).
+fn favourites_to_ask(saved: &Favourites, names: &Names, links: &[(MemberKey, SocketAddr)]) -> Vec<(SocketAddr, Asked)> {
+    let mut out = Vec::new();
+    for f in &saved.list {
+        let own = names.of(&f.address);
+        out.extend(own.map(|a| (a, Asked::Favourite(f.address.clone()))));
+        if let Some(k) = f.key
+            && let Some((_, at)) = links.iter().find(|(x, at)| *x == k && Some(*at) != own)
+        {
+            out.push((*at, Asked::Linked(f.address.clone(), k)));
+        }
+    }
+    out
+}
+
+/// Asks `a` on behalf of `who`, once a round however many want to know.
+fn ask_at(
+    a: SocketAddr,
+    who: Asked,
+    asked_for: &mut BTreeMap<SocketAddr, Vec<Asked>>,
+    asker: &mut Asker,
+    out: &mut Asking,
+    now: HostTime,
+) {
+    let asks = asked_for.entry(a).or_default();
+    if asks.is_empty() {
+        let n = random8();
+        out.send(n, &asker.ask(now, a, n, false), a);
+    }
+    asks.push(who);
+}
+
+/// The favourites' names, looked up on a thread of their own: a lookup can take seconds, and whoever waits for one while
+/// holding the machine's one port keeps the next session from opening it again.
+struct Names {
+    find: fn(&Target) -> Result<SocketAddr, String>,
+    /// Where each was found, by the favourite's address as saved.
+    at: BTreeMap<String, SocketAddr>,
+    /// The look under way: each name's answer as it comes.
+    coming: Option<std::sync::mpsc::Receiver<(String, Option<SocketAddr>)>>,
+}
+
+impl Names {
+    fn new(find: fn(&Target) -> Result<SocketAddr, String>) -> Names {
+        Names { find, at: BTreeMap::new(), coming: None }
+    }
+
+    /// Looks every name of `saved` up again, unless the last look is still under way.
+    fn look(&mut self, saved: &Favourites) {
+        self.at.retain(|n, _| saved.list.iter().any(|f| f.address == *n));
+        if self.coming.is_some() {
+            return;
+        }
+        let named = |f: &Favourite| match parse_target(&f.address) {
+            Ok(t @ Target::Name(_)) => Some((f.address.clone(), t)),
+            _ => None,
+        };
+        let names: Vec<(String, Target)> = saved.list.iter().filter_map(named).collect();
+        if names.is_empty() {
+            return;
+        }
+        let ((tx, rx), find) = (std::sync::mpsc::channel(), self.find);
+        let look = move || {
+            for (address, t) in names {
+                if tx.send((address, find(&t).ok())).is_err() {
+                    return;
+                }
+            }
+        };
+        if std::thread::Builder::new().name("pe-browse-names".into()).spawn(look).is_ok() {
+            self.coming = Some(rx);
+        }
+    }
+
+    /// The next name that was found where it wasn't known to be; never waits.
+    fn news(&mut self) -> Option<(String, SocketAddr)> {
+        use std::sync::mpsc::TryRecvError;
+        loop {
+            match self.coming.as_ref()?.try_recv() {
+                Ok((address, Some(at))) => {
+                    if self.at.insert(address.clone(), at) != Some(at) {
+                        return Some((address, at));
+                    }
+                }
+                Ok((address, None)) => {
+                    self.at.remove(&address);
+                }
+                Err(TryRecvError::Empty) => return None,
+                Err(TryRecvError::Disconnected) => {
+                    self.coming = None;
+                    return None;
+                }
+            }
+        }
+    }
+
+    /// Where a favourite's own address is: a name's as last found.
+    fn of(&self, address: &str) -> Option<SocketAddr> {
+        match parse_target(address).ok()? {
+            Target::Name(_) => self.at.get(address).copied(),
+            Target::At(a) | Target::Session(a, _) => Some(a),
+        }
+    }
+}
+
 /// Whom a unicast query asked for.
 enum Asked {
     /// A favourite, by its address as saved.
     Favourite(String),
+    /// A favourite, by its address as saved, where its player (the saved key) has a standing connection.
+    Linked(String, MemberKey),
     /// A recent player, by key: only its own machine's card answers for it.
     Player(MemberKey),
 }
@@ -864,10 +1073,12 @@ fn publish(
 }
 
 /// (Remembered domains) Whose machines are asked, in order: the remembered domains' people, the most recently admitted
-/// domain's first, then the recent players; each key once (never this machine's), with every address known for it.
+/// domain's first, then the recent players, then whoever else has a standing connection (`links`); each key once (never
+/// this machine's), with every address known for it, the first being where that connection says they are.
 fn people_to_ask(
     domains: &crate::domains::Domains,
     players: &[crate::recent::Player],
+    links: &[(MemberKey, SocketAddr)],
     me: Option<MemberKey>,
 ) -> Vec<(MemberKey, Vec<SocketAddr>)> {
     let mut out: Vec<(MemberKey, Vec<SocketAddr>)> = Vec::new();
@@ -879,6 +1090,15 @@ fn people_to_ask(
         match out.iter_mut().find(|(x, _)| *x == k) {
             Some((_, a)) => a.extend(addrs.iter().filter(|x| !a.contains(x)).copied().collect::<Vec<_>>()),
             None => out.push((k, addrs)),
+        }
+    }
+    for (k, at) in links.iter().filter(|(k, _)| me != Some(*k)) {
+        match out.iter_mut().find(|(x, _)| x == k) {
+            Some((_, a)) => {
+                a.retain(|x| x != at);
+                a.insert(0, *at);
+            }
+            None => out.push((*k, vec![*at])),
         }
     }
     out
@@ -1083,7 +1303,8 @@ mod tests {
     #[test]
     fn a_recent_player_with_no_answer_for_two_rounds_is_not_answering() {
         let at: SocketAddr = "10.0.0.7:24642".parse().unwrap();
-        let p = crate::recent::Player { key: MemberKey([7; 32]), addrs: vec![at], reached: None, seen_unix: 1 };
+        let p =
+            crate::recent::Player { key: MemberKey([7; 32]), name: None, addrs: vec![at], reached: None, seen_unix: 1 };
         let quiet = recent_row(&p, None, None, 5);
         assert_eq!(
             (quiet.player, quiet.address.as_str(), quiet.not_joinable.as_deref()),
@@ -1266,6 +1487,70 @@ mod tests {
         assert!(mux.stop());
     }
 
+    /// A name's lookup may take seconds; the poller, which holds the machine's one port, never waits for it, and asks as
+    /// soon as the name is found. Red before: it waited, and a session that opened the port again meanwhile gave up after
+    /// 2 s and took another one.
+    #[test]
+    fn a_slow_name_doesnt_hold_the_one_port() {
+        static FOUND: AtomicBool = AtomicBool::new(false);
+        fn slow(t: &Target) -> Result<SocketAddr, String> {
+            let end = Instant::now() + Duration::from_secs(20);
+            while !FOUND.load(Ordering::Acquire) && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            match t {
+                Target::Name(n) if n.starts_with("sam-pc") => Ok("192.0.2.7:24642".parse().unwrap()),
+                _ => Err("no such name".into()),
+            }
+        }
+        let sa = |s: &str| s.parse::<SocketAddr>().unwrap();
+        let k = MemberKey([7; 32]);
+        let f = |address: &str, key| Favourite { address: address.into(), label: String::new(), key };
+        let saved = Favourites { list: vec![f("sam-pc", Some(k)), f("nobody", None), f("192.0.2.8", Some(k))] };
+        let links = [(MemberKey([9; 32]), sa("192.0.2.9:1")), (k, sa("203.0.113.7:5"))];
+        let asked = |names: &Names| -> Vec<(SocketAddr, String)> {
+            let who = |w| match w {
+                Asked::Favourite(a) => a,
+                Asked::Linked(a, _) => format!("{a} where they are"),
+                Asked::Player(_) => unreachable!(),
+            };
+            favourites_to_ask(&saved, names, &links).into_iter().map(|(a, w)| (a, who(w))).collect()
+        };
+        let mut names = Names::new(slow);
+        let start = Instant::now();
+        names.look(&saved);
+        names.look(&saved);
+        assert!(names.news().is_none() && start.elapsed() < Duration::from_secs(5), "nobody waits for it");
+        let linked = |a: &str| (sa("203.0.113.7:5"), format!("{a} where they are"));
+        let known = [linked("sam-pc"), (sa("192.0.2.8:24642"), "192.0.2.8".into()), linked("192.0.2.8")];
+        assert_eq!(asked(&names), known, "an address needs no lookup");
+        FOUND.store(true, Ordering::Release);
+        let mut found = None;
+        while found.is_none() && start.elapsed() < Duration::from_secs(20) {
+            found = names.news();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(found, Some(("sam-pc".into(), sa("192.0.2.7:24642"))));
+        assert_eq!(asked(&names)[0], (sa("192.0.2.7:24642"), "sam-pc".into()));
+        while names.coming.is_some() && start.elapsed() < Duration::from_secs(20) {
+            assert!(names.news().is_none(), "nobody is nowhere");
+        }
+        names.look(&saved);
+        while names.coming.is_some() && start.elapsed() < Duration::from_secs(20) {
+            assert!(names.news().is_none(), "still where it was");
+        }
+        assert_eq!(asked(&names).len(), 4);
+    }
+
+    /// A favourite's own address goes before the place where its player is connected, for as long as it answers.
+    #[test]
+    fn a_favourite_s_own_address_goes_first() {
+        let (own, linked) = ("192.0.2.8:1".parse().unwrap(), "203.0.113.7:5".parse().unwrap());
+        let row = |at: SocketAddr, round: u64| (Row { at: Some(at), ..Row::empty() }, round);
+        assert!(answers_itself(&row(own, 4), linked, 5) && !answers_itself(&row(own, 3), linked, 5));
+        assert!(!answers_itself(&row(linked, 5), linked, 5), "a fresh answer from there renews its own");
+    }
+
     /// (B5, @neon-reviewer's H on 6ba82d7c7) A broadcast's answer is a LAN domain's, even from an address a row asked
     /// for (a recent player's old address, now someone else's); a unicast query's answer is that row's.
     #[test]
@@ -1314,14 +1599,25 @@ mod tests {
             (1, &[(6, "192.0.2.6:1"), (5, "192.0.2.55:1")]),
         ]);
         let players = vec![
-            crate::recent::Player { key: k(7), addrs: vec![sa("10.0.0.7:1")], reached: None, seen_unix: 1 },
-            crate::recent::Player { key: k(6), addrs: vec![sa("192.0.2.66:1")], reached: None, seen_unix: 1 },
+            crate::recent::Player { key: k(7), name: None, addrs: vec![sa("10.0.0.7:1")], reached: None, seen_unix: 1 },
+            crate::recent::Player {
+                key: k(6),
+                name: None,
+                addrs: vec![sa("192.0.2.66:1")],
+                reached: None,
+                seen_unix: 1,
+            },
         ];
-        let people = people_to_ask(&d, &players, Some(k(9)));
+        let people = people_to_ask(&d, &players, &[], Some(k(9)));
         let keys: Vec<MemberKey> = people.iter().map(|(k, _)| *k).collect();
         assert_eq!(keys, [k(5), k(6), k(7)], "domain 2's people, domain 1's, then recent players; not me (9)");
         assert_eq!(people[0].1, [sa("10.0.0.5:1"), sa("192.0.2.55:1")], "every address known for a key");
         assert_eq!(people[1].1, [sa("192.0.2.6:1"), sa("192.0.2.66:1")]);
+        // Where a standing connection says someone is comes first, and whoever else has one is asked too.
+        let links = [(k(6), sa("192.0.2.66:1")), (k(9), sa("10.0.0.9:9")), (k(8), sa("203.0.113.8:1"))];
+        let people = people_to_ask(&d, &players, &links, Some(k(9)));
+        assert_eq!(people[1], (k(6), vec![sa("192.0.2.66:1"), sa("192.0.2.6:1")]));
+        assert_eq!(people[3..], [(k(8), vec![sa("203.0.113.8:1")])], "never this machine");
     }
 
     /// (Remembered domains) Past the most asked at once, everyone gets a turn, longest-waiting first; the kept ones

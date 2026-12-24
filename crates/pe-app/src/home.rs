@@ -37,6 +37,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use pe_world::components::Who;
 use pe_world::content::{Content, ContentError, VERSION};
 use pe_world::preset::courtyard::{COURT_FLOOR_Y, V0_2_0_TOP, court_y, courtyard, dawn_ambience};
 use pe_world::preset::home::has_ground;
@@ -100,9 +101,11 @@ pub struct Settings {
     pub label: String,
     /// Whether others may browse the home without entering it (C10: off by default).
     pub browsable: bool,
-    /// (The Private item) Whether the home is invite only: on for a new home (the user's 2 b, "home starts Private"),
-    /// and for a `domain.toml` written before the setting existed, which never chose.
-    pub private: bool,
+    /// (The Private item) Who may join or browse the home: the invited for a new home (the user's 2 b, "home starts
+    /// Private"), and for a `domain.toml` written before the setting existed, which never chose. Written as
+    /// `private = true` or `false`, and for friends `friends = true` too, so a build from before friends were a choice
+    /// opens such a home as invite only, never wider.
+    pub who: Who,
     /// (The Private item) The home's invited list, kept here because its `World settings` root is scenery, which the
     /// save never keeps (@design-reviewer's H1): an invite lasts until an admin removes it, across openings. Written as
     /// `invited = <hex key>,<hex key>`; a key it can't read is skipped.
@@ -123,7 +126,7 @@ impl Default for Settings {
         Settings {
             label: DEFAULT_LABEL.into(),
             browsable: false,
-            private: true,
+            who: Who::Invited,
             invited: Vec::new(),
             reach: pe_world::components::Reach::Lan,
             domain: None,
@@ -152,8 +155,11 @@ impl Settings {
             "format = 1\nlabel = {}\nbrowsable = {}\nprivate = {}\n",
             quote(&self.label),
             self.browsable,
-            self.private
+            self.who != Who::Anyone
         ));
+        if self.who == Who::Friends {
+            s.push_str("friends = true\n");
+        }
         if !self.invited.is_empty() {
             let keys: Vec<String> = self.invited.iter().map(|k| crate::recent::hex32(&k.0)).collect();
             s.push_str(&format!("invited = {}\n", keys.join(",")));
@@ -172,7 +178,7 @@ impl Settings {
 
     /// Reads [`Settings::encode`]'s lines; a line it can't read is skipped, a missing key keeps its default.
     pub fn decode(text: &str) -> Settings {
-        let mut s = Settings::default();
+        let (mut s, mut private, mut friends) = (Settings::default(), true, false);
         for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
             let Some((k, v)) = line.split_once('=') else { continue };
             let (k, v) = (k.trim(), v.trim());
@@ -186,7 +192,8 @@ impl Settings {
                 "browsable" => s.browsable = v == "true",
                 "domain" => s.domain = unhex16(v),
                 "network" => s.reach = pe_world::components::Reach::parse(v).unwrap_or(s.reach),
-                "private" => s.private = v != "false",
+                "private" => private = v != "false",
+                "friends" => friends = v == "true",
                 "invited" => {
                     s.invited = v
                         .split(',')
@@ -200,6 +207,11 @@ impl Settings {
                 _ => {}
             }
         }
+        s.who = match (private, friends) {
+            (false, _) => Who::Anyone,
+            (true, true) => Who::Friends,
+            (true, false) => Who::Invited,
+        };
         s
     }
 }
@@ -934,9 +946,9 @@ struct Job {
     /// Until then nothing is written back, so a save before the carry can't undo the file (@design-reviewer's M).
     browsable: std::sync::Mutex<bool>,
     carried: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    /// (The Private item) `domain.toml`'s private and invited list as last written. The genesis set the world's from
-    /// them, so there is no carry to wait for.
-    private: std::sync::Mutex<(bool, Vec<pe_seams::MemberKey>)>,
+    /// (The Private item) `domain.toml`'s word on who may join, and its invited list, as last written. The genesis set
+    /// the world's from them, so there is no carry to wait for.
+    who: std::sync::Mutex<(Who, Vec<pe_seams::MemberKey>)>,
     /// `domain.toml`'s network level as last written, and the home's own now. Never the world's: another admin's change
     /// holds for the session, not for the home.
     reach: std::sync::Mutex<pe_world::components::Reach>,
@@ -965,7 +977,7 @@ impl Job {
     fn save_latest(&self, why: &str) -> Result<(), String> {
         let (_, snap) = self.shared.wait_newer(0, std::time::Duration::ZERO);
         // A setting that can't be written is said too, though no object changed (@neon-reviewer).
-        let (a, b) = (self.keep_browsable(snap.browsable()), self.keep_private(snap.private(), snap.invited()));
+        let (a, b) = (self.keep_browsable(snap.browsable()), self.keep_who(snap.who(), snap.invited()));
         let unkept = a.or(b).or(self.keep_reach()).map(|e| format!("Your domain's settings aren't being saved: {e}"));
         match self.save_objects(&snap) {
             Ok(wrote) => {
@@ -1032,11 +1044,11 @@ impl Job {
         self.keep("browsable", &self.browsable, &self.carried, now, |s, v| s.browsable = v)
     }
 
-    /// (The Private item) Writes the world's private and invited list into `domain.toml` when they differ from the
-    /// file's.
-    fn keep_private(&self, private: bool, invited: Vec<pe_seams::MemberKey>) -> Option<io::Error> {
-        let now = (private, invited);
-        self.keep("private", &self.private, &crate::home::DONE, now, |s, (p, i)| (s.private, s.invited) = (p, i))
+    /// (The Private item) Writes who may join the world, and its invited list, into `domain.toml` when they differ from
+    /// the file's.
+    fn keep_who(&self, who: Who, invited: Vec<pe_seams::MemberKey>) -> Option<io::Error> {
+        let now = (who, invited);
+        self.keep("who may join", &self.who, &crate::home::DONE, now, |s, (w, i)| (s.who, s.invited) = (w, i))
     }
 
     /// Writes the home's own network level into `domain.toml` when it differs from the file's.
@@ -1098,7 +1110,7 @@ pub struct Saver {
 
 impl Saver {
     /// Starts saving the home on `line` (built with `seed`) from `shared`'s snapshots into `store`. `opened` is the
-    /// content the session started from, which counts as saved. `browsable` and `private` are `domain.toml`'s values
+    /// content the session started from, which counts as saved. `browsable` and `who` are `domain.toml`'s values
     /// and their carries' end flags; `own_reach` is the home's own network level, `domain.toml`'s now. `lock` is the
     /// home's, held since before `opened` was read ([`Store::load`]).
     #[allow(clippy::too_many_arguments)]
@@ -1110,7 +1122,7 @@ impl Saver {
         seed: u64,
         opened: std::sync::Arc<Content>,
         browsable: (bool, std::sync::Arc<std::sync::atomic::AtomicBool>),
-        private: (bool, Vec<pe_seams::MemberKey>),
+        who: (Who, Vec<pe_seams::MemberKey>),
         own_reach: crate::address::HomeReach,
     ) -> std::io::Result<Saver> {
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -1128,7 +1140,7 @@ impl Saver {
             writing: Default::default(),
             browsable: std::sync::Mutex::new(browsable.0),
             carried: browsable.1,
-            private: std::sync::Mutex::new(private),
+            who: std::sync::Mutex::new(who),
             reach: std::sync::Mutex::new(reach),
             own_reach,
             page: std::sync::OnceLock::new(),
@@ -1260,7 +1272,7 @@ mod tests {
             writing: Default::default(),
             browsable: std::sync::Mutex::new(true),
             carried: carried.clone(),
-            private: std::sync::Mutex::new((true, Vec::new())),
+            who: std::sync::Mutex::new((Who::Invited, Vec::new())),
             reach: std::sync::Mutex::new(pe_world::components::Reach::Lan),
             own_reach: std::sync::Arc::new(std::sync::Mutex::new(pe_world::components::Reach::Lan)),
             page: std::sync::OnceLock::new(),
@@ -1296,17 +1308,17 @@ mod tests {
         let (reading, begun) = std::sync::mpsc::channel();
         std::thread::scope(|t| {
             let first = t.spawn(|| {
-                job.keep("private", &job.private, &crate::home::DONE, (false, Vec::new()), |s, (p, i)| {
+                job.keep("who may join", &job.who, &crate::home::DONE, (Who::Anyone, Vec::new()), |s, (w, i)| {
                     reading.send(()).unwrap();
                     std::thread::sleep(std::time::Duration::from_millis(300));
-                    (s.private, s.invited) = (p, i);
+                    (s.who, s.invited) = (w, i);
                 })
             });
             begun.recv().unwrap();
             assert!(job.keep_browsable(false).is_none());
             assert!(first.join().unwrap().is_none());
         });
-        assert_eq!((read().private, read().browsable), (false, false), "neither is lost");
+        assert_eq!((read().who, read().browsable), (Who::Anyone, false), "neither is lost");
         job.keep_browsable(true);
         // A domain.toml that is there but can't be read (here a folder) is an error, not the defaults, and the saver
         // writes nothing over it; a missing one reads as the defaults.
@@ -1337,7 +1349,7 @@ mod tests {
             writing: Default::default(),
             browsable: std::sync::Mutex::new(false),
             carried: std::sync::Arc::default(),
-            private: std::sync::Mutex::new((true, Vec::new())),
+            who: std::sync::Mutex::new((Who::Invited, Vec::new())),
             reach: std::sync::Mutex::new(pe_world::components::Reach::Lan),
             own_reach: std::sync::Arc::new(std::sync::Mutex::new(pe_world::components::Reach::Lan)),
             page: std::sync::OnceLock::from(page.clone()),
@@ -2504,7 +2516,7 @@ mod tests {
         let mut s = Settings {
             label: "Robin's \"place\"".into(),
             browsable: true,
-            private: false,
+            who: Who::Anyone,
             invited: keys.clone(),
             reach: pe_world::components::Reach::Anyone,
             domain: Some([0x5a; 16]),
@@ -2520,7 +2532,15 @@ mod tests {
         assert_eq!(Settings::decode(&format!("domain = {}\n", "zz".repeat(16))).domain, None);
         // (The Private item) A file from before Private reads as Private with no list; a key it can't read is skipped.
         let old = Settings::decode("label = \"Robin\"\nbrowsable = false\n");
-        assert_eq!((old.private, old.invited.len()), (true, 0));
+        assert_eq!((old.who, old.invited.len()), (Who::Invited, 0));
+        // Friends: an older build, which reads `private` alone, takes the home for invite only. Its player opening the
+        // home to anyone there holds here too.
+        for who in Who::ALL {
+            let (text, read) = (Settings { who, ..old.clone() }.encode(), |t: &str| Settings::decode(t).who);
+            assert_eq!((read(&text), text.contains("private = true")), (who, who != Who::Anyone), "{text}");
+        }
+        assert_eq!(Settings::decode("private = false\nfriends = true\n").who, Who::Anyone);
+        assert_eq!(Settings::decode("private = true\nfriends = perhaps\n").who, Who::Invited);
         let k = crate::recent::hex32(&keys[1].0);
         assert_eq!(Settings::decode(&format!("invited = zz,{k}, 12\n")).invited, [keys[1]]);
     }

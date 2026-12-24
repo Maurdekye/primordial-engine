@@ -28,10 +28,13 @@ pub(crate) use pager::Pager;
 
 use glam::DVec3;
 use pe_render::gnomon::{Arrangement, DialSpec, Glyph, Gnomon, Grip, Node, PageHit, Part, Place};
+use pe_render::keyboard::layout::Language;
+use pe_render::keyboard::{Keyboard, Touch};
 use pe_render::menu::{
-    Button, MenuPanel, PanelSpec, Ui, UiInput, UiOutput, button_at, cursor_overlay, place_in_front, ray_overlay,
+    Button, MenuPanel, PanelSpec, Typed, Ui, UiInput, UiOutput, button_at, cursor_overlay, place_in_front, ray_overlay,
     wrist_place,
 };
+use pe_render::pose::WorldPose;
 
 /// The armillary has three primary sections and two subordinate pages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -219,8 +222,8 @@ pub trait MenuHost: Send {
     fn set_reach(&mut self, _r: pe_world::components::Reach) {}
     /// (Q6) Whether the world may be browsed without joining (an admin's edit).
     fn set_browsable(&mut self, _on: bool) {}
-    /// (The Private item) Whether the world is Private (an admin's edit).
-    fn set_private(&mut self, _on: bool) {}
+    /// (The Private item) Who may join or browse the world (an admin's edit).
+    fn set_who(&mut self, _who: pe_world::components::Who) {}
     /// (The Private item) The present domain's invited keys, as last read.
     fn invited(&self) -> Vec<pe_seams::MemberKey> {
         Vec::new()
@@ -369,8 +372,15 @@ pub struct Menu {
     my_domain: crate::mydomain::Screen,
     /// The Sessions page with the server browser (M2 F2, crate::sessions_page).
     sessions_page: crate::sessions_page::SessionsPage,
-    /// The last frame came from the window, which has a keyboard (VR has none): the address box can take it.
+    /// The last frame came from the window, which has a keyboard, or from VR, where the in-game one opens: the address
+    /// box can take it.
     keyboard: bool,
+    /// The in-game keyboard while a text field is being typed in VR (pe-render's `keyboard`).
+    board: Option<Keyboard>,
+    /// Where it lies in the drawn playspace: a walk carries it, as the dash.
+    board_at: Option<(DVec3, glam::DQuat)>,
+    /// Where the player last let go of it, from their head and the way they faced; `None`: below the dash.
+    board_rel: Option<(DVec3, glam::DQuat)>,
     /// The People page (crate::people_page).
     people_page: crate::people_page::PeoplePage,
     /// The other players in the shown frame, for People ([`others_in`]).
@@ -425,6 +435,7 @@ impl Menu {
             at: d.anchor.pos,
             yaw: (-f.x).atan2(-f.z) as f32,
             window: d.arrangement == Arrangement::WINDOW,
+            board: self.board.as_ref().map(|k| crate::dash_pose::BoardPose::of(&k.pose)),
         })
     }
 }
@@ -433,8 +444,9 @@ impl Menu {
 /// an outline is never drawn at a size its message claims (crate::dash_pose).
 const OTHERS_SCALE: f64 = 1.0;
 
-/// The blank outline of each other player's open dash (the user's pick D), where its owner put it in the world, for
-/// a player this machine shows, and only within `MAX_FROM_PLAYER` of their head or a hand as shown here
+/// The blank outline of each other player's open dash (the user's pick D), and of the keyboard they type with, where
+/// its owner put it in the world, for a player this machine shows, and only within `MAX_FROM_PLAYER` of their head or
+/// a hand as shown here
 /// (@fable-reviewer). A key it doesn't show (a peer linked but never admitted) draws nothing.
 fn outlines(
     theirs: &[(pe_seams::MemberKey, crate::dash_pose::DashPose)],
@@ -443,7 +455,11 @@ fn outlines(
     let mut out = Vec::new();
     let reach = crate::dash_pose::MAX_FROM_PLAYER * OTHERS_SCALE;
     for (member, p) in theirs {
-        if !seen.iter().any(|(m, at)| m == member && (p.at - *at).length() <= reach) {
+        let near = |place: pe_seams::Pos| seen.iter().any(|(m, at)| m == member && (place - *at).length() <= reach);
+        if let Some(k) = p.board.filter(|k| near(k.at)) {
+            out.push(pe_render::keyboard::outline_overlay(k.pose(), OTHERS_SCALE));
+        }
+        if !near(p.at) {
             continue;
         }
         let a = if p.window { Arrangement::WINDOW } else { Arrangement::VR };
@@ -465,6 +481,8 @@ const RAY_LEN: f64 = 2.0;
 const UNOPENED: &str = "home unopened";
 /// What the world says while a menu that started closed has why the home didn't open.
 const HOME_UNOPENED: &str = "My Domain couldn't be opened. Open the menu to see why.";
+/// The in-game keyboard's language in the settings store: its two letters, English if unset.
+pub const LANGUAGE: &str = "keyboard.language";
 /// How long a first press of Quit or Join waits for the second, in seconds.
 pub const CONFIRM_S: u64 = 10;
 /// What Join's first press says in-game (app.md 4.1): nothing restarts, and VR stays on.
@@ -578,6 +596,9 @@ impl Menu {
             my_domain: Default::default(),
             sessions_page: Default::default(),
             keyboard: false,
+            board: None,
+            board_at: None,
+            board_rel: None,
             people_page: Default::default(),
             others: Vec::new(),
             media: Vec::new(),
@@ -774,7 +795,7 @@ impl Menu {
     }
 
     /// Keys typed on the window while the Sessions page's address box has the keyboard (crate::sessions_page).
-    fn type_sessions(&mut self, keys: &[pe_render::menu::Typed]) {
+    fn type_sessions(&mut self, keys: &[Typed]) {
         let now = self.host.unix_now();
         let busy = self.leaving || self.host.sessions().is_some_and(|v| v.step.is_some());
         if let Some(action) = self.sessions_page.type_keys(keys, busy, now) {
@@ -856,15 +877,16 @@ impl Menu {
             }
             Action::SetReach(r) => {
                 self.host.set_reach(r);
-                format!("Network: setting {}…", r.label())
+                let what = if r == pe_world::components::Reach::Lan { "on" } else { "off" };
+                format!("{}: turning it {what}…", crate::address::LAN_ONLY_ROW)
             }
             Action::SetBrowsable(on) => {
                 self.host.set_browsable(on);
                 format!("Browsable: turning it {}…", if on { "on" } else { "off" })
             }
-            Action::SetPrivate(on) => {
-                self.host.set_private(on);
-                format!("Private: turning it {}…", if on { "on" } else { "off" })
+            Action::SetWho(who) => {
+                self.host.set_who(who);
+                format!("Visibility: setting {}…", who.label())
             }
             Action::Invite(k) => {
                 crate::invite::ask(k, true);
@@ -1454,12 +1476,86 @@ impl Menu {
         PanelSpec { left: false, title: None, buttons, lines: self.host.spawn_status().into_iter().collect() }
     }
 
+    /// Whether a text field is being typed where there is no other keyboard.
+    fn typing_in_vr(&self, input: &UiInput) -> bool {
+        self.open && input.draw_rays && !input.keyboard && self.sessions_shown() && self.sessions_page.focused()
+    }
+
+    /// The language the in-game keyboard opens in: the last one used.
+    fn board_language(&self) -> Language {
+        match self.host.settings().and_then(|s| s.get(LANGUAGE)) {
+            Some(crate::settings::SettingValue::Text(t)) => Language::from_code(&t).unwrap_or_default(),
+            _ => Language::default(),
+        }
+    }
+
+    /// The in-game keyboard for this frame, where it stands now, while a text field is being typed in VR.
+    fn open_board(&mut self, input: &UiInput, parent: WorldPose) -> Option<Keyboard> {
+        if !self.typing_in_vr(input) {
+            (self.board, self.board_at) = (None, None);
+            return None;
+        }
+        let scale = input.scale;
+        let mut k = self.board.take().unwrap_or_else(|| Keyboard::new(input.head, scale, self.board_language()));
+        k.scale = scale;
+        k.pose = match (self.board_at, self.board_rel, &self.dash) {
+            (Some((at, rot)), _, _) => parent.moved(parent.rot * at * scale).with_rot(parent.rot * rot),
+            (None, Some((at, rot)), _) => {
+                let yaw = level(input.head.rot);
+                input.head.moved(yaw * at * scale).with_rot(yaw * rot)
+            }
+            (None, None, Some(d)) => pe_render::keyboard::below(&d.anchor, scale),
+            (None, None, None) => return None,
+        };
+        self.place_board(&k, parent, scale);
+        Some(k)
+    }
+
+    fn place_board(&mut self, k: &Keyboard, parent: WorldPose, scale: f64) {
+        self.board_at = Some(lies_from(&parent, &k.pose, scale));
+    }
+
+    /// The keyboard's frame: what it typed. Letting go of its handle keeps its place for the next time.
+    fn step_board(&mut self, k: &mut Keyboard, input: &UiInput, parent: WorldPose, touches: &[Touch]) -> Vec<Typed> {
+        let (dragged, language) = (k.dragged(), k.language());
+        let typed = k.step(input.now, touches);
+        if dragged {
+            self.place_board(k, parent, input.scale);
+            if !k.dragged() {
+                let head = input.head.with_rot(level(input.head.rot));
+                self.board_rel = Some(lies_from(&head, &k.pose, input.scale));
+                self.host.log("menu: moved the keyboard");
+            }
+        }
+        if k.language() != language
+            && let Some(s) = self.host.settings()
+        {
+            let code = crate::settings::SettingValue::Text(k.language().code().into());
+            if let Err(e) = s.set(LANGUAGE, code) {
+                self.host.log(&format!("menu: the keyboard's language wasn't saved ({e})"));
+            }
+        }
+        typed
+    }
+
     fn attach(&mut self, parent: pe_render::pose::WorldPose, scale: f64) {
         self.attachment = self.dash.as_ref().map(|d| {
             let inv = parent.rot.inverse();
             (inv * pe_render::pose::offset_vec(d.anchor.pos - parent.pos) / scale, inv * d.anchor.rot)
         });
     }
+}
+
+/// The way a head faces, level.
+fn level(rot: glam::DQuat) -> glam::DQuat {
+    let f = rot * DVec3::NEG_Z;
+    glam::DQuat::from_rotation_y((-f.x).atan2(-f.z))
+}
+
+/// Where `at` lies from `from`, at scale 1.
+fn lies_from(from: &WorldPose, at: &WorldPose, scale: f64) -> (DVec3, glam::DQuat) {
+    let inv = from.rot.inverse();
+    (inv * pe_render::pose::offset_vec(at.pos - from.pos) / scale, inv * at.rot)
 }
 
 impl Ui for Menu {
@@ -1483,7 +1579,7 @@ impl Ui for Menu {
         self.fog_closing = closing;
         let now = self.host.unix_now();
         let mut out = UiOutput::default();
-        self.keyboard = input.keyboard;
+        self.keyboard = input.keyboard || input.draw_rays;
         let head = input.head;
         let scale = input.scale;
         // The other players for People, read only while it shows (the object list is long). Kept when a frame has no
@@ -1514,6 +1610,8 @@ impl Ui for Menu {
                 || self.camera_parent != input.camera_parent
                 || self.initial_head.is_some_and(|p| p.distance(local_head) > 1.);
             if place_now {
+                // The in-game keyboard comes along.
+                self.board_at = None;
                 self.camera_parent = input.camera_parent;
                 self.initial_head = input.draw_rays.then_some(local_head);
             }
@@ -1536,6 +1634,9 @@ impl Ui for Menu {
                 d.set_page(page);
             } else {
                 self.dash = Some(Gnomon::new(dial, page, place(), scale, arrangement));
+                if input.draw_rays && !input.keyboard {
+                    pe_render::keyboard::prepare(self.board_language());
+                }
             }
             if place_now {
                 self.attach(parent, scale);
@@ -1546,6 +1647,8 @@ impl Ui for Menu {
                 d.advance(input.now, false);
             }
         }
+        let mut board = self.open_board(input, parent);
+        let mut touches = Vec::new();
         self.head = Some(head);
         self.floor_y = input
             .view
@@ -1605,6 +1708,8 @@ impl Ui for Menu {
         let mut points = Vec::new();
         let mut hits = Vec::new();
         let mut seen = [false; 3];
+        // A press the in-game keyboard took: the field it types into keeps it.
+        let mut on_board = false;
         for r in &input.rays {
             /// What a ray meets: a part of the dash, or the wrist button and its button there.
             enum On {
@@ -1657,6 +1762,30 @@ impl Ui for Menu {
                     out.took[r.pointer] = true;
                 }
                 hits.push((r, d.tip()));
+                continue;
+            }
+            // The in-game keyboard's: a ray that holds a key or its handle, or meets it before the dash. A press begun
+            // elsewhere (a grab in the world, a button) goes on where it began.
+            if let Some(k) = &board
+                && let Some(point) = {
+                    let holds = k.holds(r.pointer);
+                    let met = k.hit(r.origin, r.dir).filter(|(_, h)| best.as_ref().is_none_or(|b| h.distance < b.1));
+                    let free = r.pointer < 3 && (!r.pressed || r.clicks > 0 || self.latch[r.pointer].is_none());
+                    match met {
+                        Some((_, h)) if holds || free => Some(h.point),
+                        _ if holds => Some(k.held_point(r.origin, r.dir).unwrap_or_else(|| r.at(RAY_LEN * scale))),
+                        _ => None,
+                    }
+                }
+            {
+                // As on the dash, only a click presses: the palm-up pinch is held without one.
+                let click = r.clicks > 0;
+                seen[r.pointer] = true;
+                self.latch[r.pointer] = r.pressed.then_some(true);
+                out.took[r.pointer] = r.pressed || click;
+                on_board |= click;
+                touches.push(Touch { pointer: r.pointer, origin: r.origin, dir: r.dir, pressed: r.pressed, click });
+                hits.push((r, point));
                 continue;
             }
             // Whose press this is: decided when it begins (a click, or a held select with no latch yet), kept
@@ -1738,7 +1867,7 @@ impl Ui for Menu {
             }
         }
         // A click that met no button lets go of the keyboard; a button's press decides for itself (Self::press).
-        if presses.is_empty() && input.rays.iter().any(|r| r.clicks > 0) {
+        if presses.is_empty() && !on_board && input.rays.iter().any(|r| r.clicks > 0) {
             self.sessions_page.unfocus();
         }
         let previous = self.section;
@@ -1747,13 +1876,21 @@ impl Ui for Menu {
             self.press(b);
         }
         self.hold_take(held_button, input.now);
+        let mut typed = input.typed.clone();
+        if let Some(k) = &mut board {
+            typed.extend(self.step_board(k, input, parent, &touches));
+            out.felt = k.felt();
+            if k.clicked() {
+                crate::click::press();
+            }
+        }
         if !self.sessions_shown() {
             self.sessions_page.unfocus();
-        } else if !input.typed.is_empty() {
-            self.type_sessions(&input.typed);
+        } else if !typed.is_empty() {
+            self.type_sessions(&typed);
         }
         out.menu_open = self.open;
-        out.text = self.keyboard && self.sessions_shown() && self.sessions_page.focused();
+        out.text = input.keyboard && self.sessions_shown() && self.sessions_page.focused();
         if self.section == Section::MyDomain {
             for uv in points {
                 self.my_domain_hit(PageHit::Point(uv));
@@ -1811,9 +1948,15 @@ impl Ui for Menu {
         if let Some(w) = self.wrist.as_mut() {
             out.overlays.push(w.overlay(wrist_hover, wrist_hover.filter(|_| wrist_held)));
         }
+        // Gone in the frame its field lets go.
+        self.board = board.filter(|_| self.typing_in_vr(input));
         if let Some(poses) = poses {
             poses.set_mine(self.dash_pose(), input.now);
             out.overlays.extend(outlines(&poses.theirs(input.now), &self.seen));
+        }
+        if let Some(k) = &mut self.board {
+            k.show(self.sessions_page.shown());
+            out.overlays.extend(k.overlays());
         }
         if input.draw_rays {
             let eye = head.pos;
@@ -2039,9 +2182,9 @@ impl MenuHost for AppHost {
         }
     }
 
-    fn set_private(&mut self, on: bool) {
+    fn set_who(&mut self, who: pe_world::components::Who) {
         if let Some(a) = crate::address::access() {
-            a.set_private(on);
+            a.set_who(who);
         }
     }
 
@@ -2430,7 +2573,7 @@ mod tests {
                     reach: pe_world::components::Reach::Anyone,
                     joinable: true,
                     browsable: false,
-                    private: false,
+                    who: Default::default(),
                 }),
                 access_status: Default::default(),
                 // The home's longer Browsable words, so the render check sees them.
@@ -2774,6 +2917,213 @@ mod tests {
         }
     }
 
+    /// A host with the Domains page's browser and the settings: `FakeHost` with both.
+    struct Browsing {
+        inner: FakeHost,
+        browser: Arc<crate::browse::Browser>,
+        settings: crate::settings::Settings,
+        poses: crate::dash_pose::DashPoses,
+    }
+
+    impl MenuHost for Browsing {
+        fn paste_in(&mut self, prefix: &str) -> Result<String, String> {
+            self.inner.paste_in(prefix)
+        }
+        fn relaunch(&mut self, r: Relaunch) {
+            self.inner.relaunch(r)
+        }
+        fn quit(&mut self) {
+            self.inner.quit()
+        }
+        fn log(&mut self, line: &str) {
+            self.inner.log(line)
+        }
+        fn unix_now(&self) -> u64 {
+            self.inner.unix_now()
+        }
+        fn settings(&self) -> Option<crate::settings::Settings> {
+            Some(self.settings.clone())
+        }
+        fn browser(&self) -> Option<Arc<crate::browse::Browser>> {
+            Some(self.browser.clone())
+        }
+        fn dash_poses(&self) -> Option<crate::dash_pose::DashPoses> {
+            Some(self.poses.clone())
+        }
+    }
+
+    /// In VR a press on the address box opens the in-game keyboard, which types into it with either hand; moved, it
+    /// opens there the next time, in the language last used; a press elsewhere on the menu closes it. The window has a
+    /// keyboard of its own, so none opens there.
+    #[test]
+    fn the_in_game_keyboard_opens_on_the_address_box_in_vr_and_types_into_it() {
+        use pe_render::keyboard::layout::Key;
+        let dir = std::env::temp_dir().join(format!("pe-menu-keyboard-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = crate::settings::Settings::in_memory();
+        let inner = FakeHost {
+            log: Log::default(),
+            paste: Err("x".into()),
+            now: 1_000,
+            spawns: false,
+            note: None,
+            builtins: false,
+        };
+        let browser = Arc::new(crate::browse::Browser::start(dir.clone(), None).unwrap());
+        let poses = crate::dash_pose::DashPoses::default();
+        let host = Browsing { inner, browser, settings: settings.clone(), poses: poses.clone() };
+        let mut m = Menu::new(Role::Opener, Box::new(host));
+        m.press(Section::Sessions.node());
+        let still = || input(None, 0, false, false);
+        m.frame(&still());
+        assert!(m.board.is_none());
+        pe_render::keyboard::make_ready(Language::English);
+        m.press(crate::sessions_page::FIELD);
+        m.frame(&still());
+        m.frame(&still());
+        assert!(m.board.is_some(), "the box has the keyboard, and VR has no other");
+        let sent = poses.due(HostTime(0)).and_then(|b| crate::dash_pose::DashPose::decode(&b)).flatten().expect("open");
+        let shown = sent.board.expect("others learn where it stands").pose();
+        let own = m.board.as_ref().unwrap().pose;
+        assert!(shown.pos == own.pos && shown.rot.dot(own.rot).abs() > 1.0 - 1e-9, "{shown:?} {own:?}");
+        // One click with the right hand's ray, which the input's own head aims.
+        let tap = |m: &mut Menu, key: Key| {
+            let to = m.board.as_ref().unwrap().key_point(key).unwrap_or_else(|| panic!("no {key:?}"));
+            let out = m.frame(&input(Some(to), 1, false, false));
+            assert!(out.took[1], "the world doesn't see the press");
+            m.frame(&still());
+        };
+        for c in "sam".chars() {
+            tap(&mut m, Key::Char(c));
+        }
+        tap(&mut m, Key::Left);
+        tap(&mut m, Key::Backspace);
+        assert_eq!(m.sessions_page.typed(), "sm");
+        // The next language's board, which the menu would have made meanwhile: until it shows, no press counts.
+        pe_render::keyboard::make_ready(Language::German);
+        tap(&mut m, Key::Language);
+        assert_eq!(settings.get(LANGUAGE), Some(crate::settings::SettingValue::Text("DE".into())));
+        // Its handle, taken and carried to the right.
+        let from = m.board.as_ref().unwrap().pose.pos;
+        let handle = m.board.as_ref().unwrap().handle_point(true);
+        m.frame(&input(Some(handle), 1, false, false));
+        let mut held = input(Some(handle), 0, false, false);
+        held.rays[0].pressed = true;
+        held.rays[0].dir = (held.rays[0].dir + DVec3::new(0.2, 0.0, 0.0)).normalize();
+        m.frame(&held);
+        m.frame(&still());
+        let moved = m.board.as_ref().unwrap().pose.pos;
+        assert!((moved - from).length() > 0.05);
+        // A press on the dial closes it; the next time it opens where it was let go.
+        m.frame(&input(node(&m, Section::People.node()), 1, false, false));
+        m.frame(&still());
+        assert!(m.board.is_none() && !m.sessions_page.focused());
+        m.press(Section::Sessions.node());
+        m.press(crate::sessions_page::FIELD);
+        m.frame(&still());
+        let k = m.board.as_ref().expect("open again");
+        assert!((k.pose.pos - moved).length() < 1e-6 && k.language() == Language::German);
+        // On the window the box is typed into without it.
+        let window = UiInput { draw_rays: false, keyboard: true, ..still() };
+        assert!(m.frame(&window).text && m.board.is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A menu whose address box is being typed into in VR, with its folder to delete.
+    fn typing(tag: &str) -> (Menu, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("pe-menu-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let inner = FakeHost {
+            log: Log::default(),
+            paste: Err("x".into()),
+            now: 1_000,
+            spawns: false,
+            note: None,
+            builtins: false,
+        };
+        let browser = Arc::new(crate::browse::Browser::start(dir.clone(), None).unwrap());
+        let settings = crate::settings::Settings::in_memory();
+        let host = Browsing { inner, browser, settings, poses: Default::default() };
+        let mut m = Menu::new(Role::Opener, Box::new(host));
+        pe_render::keyboard::make_ready(Language::English);
+        m.press(Section::Sessions.node());
+        m.press(crate::sessions_page::FIELD);
+        for _ in 0..2 {
+            m.frame(&input(None, 0, false, false));
+        }
+        assert!(m.board.is_some());
+        (m, dir)
+    }
+
+    /// The palm-up pinch holds a press without ever clicking: over a key it types nothing, as it presses no button.
+    #[test]
+    fn a_press_without_a_click_types_nothing() {
+        use pe_render::keyboard::layout::Key;
+        let (mut m, dir) = typing("pinch");
+        let mut pinch = input(m.board.as_ref().unwrap().key_point(Key::Char('a')), 0, false, false);
+        pinch.rays[0].pressed = true;
+        for _ in 0..3 {
+            m.frame(&pinch);
+        }
+        assert_eq!(m.sessions_page.typed(), "");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// When the menu is placed in front of the player again, the keyboard comes with it.
+    #[test]
+    fn the_keyboard_comes_along_when_the_menu_is_placed_again() {
+        let (mut m, dir) = typing("along");
+        let from = |m: &Menu| {
+            let (d, k) = (m.dash.as_ref().unwrap().anchor.pos, m.board.as_ref().unwrap().pose.pos);
+            (d, pe_render::pose::offset_vec(k - d))
+        };
+        let (dash, lies) = from(&m);
+        let mut there = input(None, 0, false, false);
+        there.head.pos = there.head.pos.checked_add(Offset([1.5, 0.0, 0.0])).unwrap();
+        m.frame(&there);
+        let (moved, now) = from(&m);
+        assert!((moved - dash).length() > 1.4, "the menu was placed again");
+        assert!((now - lies).length() < 1e-6, "{now:?} {lies:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A press that began on a key in front of a menu button presses no button, neither the one behind the key nor the
+    /// one the ray has reached when it is let go, and the world never sees it.
+    #[test]
+    fn a_press_on_a_key_never_reaches_the_menu_behind_it() {
+        use pe_render::keyboard::layout::Key;
+        let (mut m, dir) = typing("behind");
+        // The dial has unfolded: before that its stations lie on one another.
+        let input = |to, clicks| UiInput { now: HostTime::from_millis(3_000), ..input(to, clicks, false, false) };
+        let still = input(None, 0);
+        m.frame(&still);
+        let behind = node(&m, Section::People.node()).expect("on the dial");
+        let other = node(&m, Section::Settings.node()).expect("on the dial");
+        let to = |p: Pos| pe_render::pose::offset_vec(p - still.head.pos);
+        // The board stands before the dial, upright, with a letter on the line to the first one and clear of the second.
+        let found = ['q', 'p', 'z', 'm'].into_iter().find(|&c| {
+            let k = m.board.as_mut().unwrap();
+            k.pose = still.head.moved(to(behind) * 0.8).with_rot(glam::DQuat::IDENTITY);
+            let off = pe_render::pose::offset_vec(k.key_point(Key::Char(c)).unwrap() - k.pose.pos);
+            k.pose = k.pose.moved(-off);
+            k.hit(still.head.pos, to(other).normalize()).is_none()
+        });
+        let letter = found.expect("a letter whose board leaves the second one free");
+        let pose = m.board.as_ref().unwrap().pose;
+        m.board_at = Some(lies_from(&still.parent, &pose, 1.0));
+        assert!(m.frame(&input(Some(behind), 1)).took[1]);
+        assert_eq!(m.sessions_page.typed(), letter.to_string(), "the key was pressed");
+        let mut held = input(Some(other), 0);
+        held.rays[0].pressed = true;
+        for _ in 0..3 {
+            assert!(m.frame(&held).took[1], "the world doesn't see it");
+        }
+        m.frame(&input(Some(other), 0));
+        assert_eq!(m.section(), Section::Sessions);
+        assert!(m.board.is_some() && m.sessions_page.focused());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// A host whose world has split (crate::desync_choice): `FakeHost` with the shared choice slot.
     struct Split {
         inner: FakeHost,
@@ -2984,7 +3334,7 @@ mod tests {
     /// player (a head, or hands without one) within `MAX_FROM_PLAYER` of it; a key it doesn't show draws nothing.
     #[test]
     fn an_open_dash_goes_out_as_its_pose_and_others_show_as_blank_outlines() {
-        use crate::dash_pose::DashPose;
+        use crate::dash_pose::{BoardPose, DashPose};
         let (mut m, poses) = posed();
         // The menu starts open.
         let mine = input(None, 0, false, false);
@@ -2994,7 +3344,7 @@ mod tests {
         assert_eq!(sent.at, d.anchor.pos);
         let turn = glam::DQuat::from_rotation_y(f64::from(sent.yaw));
         assert!((turn * DVec3::NEG_Z - d.anchor.rot * DVec3::NEG_Z).length() < 1e-6, "its heading");
-        assert!(!sent.window, "a headset's dash");
+        assert!(!sent.window && sent.board.is_none(), "a headset's dash, and nobody types");
 
         // Another player 3 m away, their dash 0.7 m in front of them; a player with hands and no head (a world
         // without bodies), their dash beside their hands; one whose dash claims to stand 10 m from their head; a
@@ -3003,11 +3353,11 @@ mod tests {
         let key = |b: u8| pe_seams::MemberKey([b; 32]);
         let (them, ghost, liar, drifter, stranger) = (key(5), key(6), key(7), key(8), key(9));
         let place = |x: f64, z: f64| Pos::ORIGIN.checked_add(Offset([x, 1.1, z])).unwrap();
-        let theirs = DashPose { at: place(0.0, -2.3), yaw: std::f32::consts::PI, window: false };
-        let ghosts = DashPose { at: place(4.0, 0.0), yaw: 0.0, window: true };
-        let lies = DashPose { at: place(0.0, -13.0), yaw: 0.0, window: false };
-        let drifts = DashPose { at: place(-4.0, -10.0), yaw: 0.0, window: false };
-        let strange = DashPose { at: place(1.0, -1.0), yaw: 0.0, window: false };
+        let theirs = DashPose { at: place(0.0, -2.3), yaw: std::f32::consts::PI, window: false, board: None };
+        let ghosts = DashPose { at: place(4.0, 0.0), yaw: 0.0, window: true, board: None };
+        let lies = DashPose { at: place(0.0, -13.0), yaw: 0.0, window: false, board: None };
+        let drifts = DashPose { at: place(-4.0, -10.0), yaw: 0.0, window: false, board: None };
+        let strange = DashPose { at: place(1.0, -1.0), yaw: 0.0, window: false, board: None };
         for (k, p) in [(them, theirs), (ghost, ghosts), (liar, lies), (drifter, drifts), (stranger, strange)] {
             assert!(poses.receive(k, &DashPose::encode(Some(&p)), HostTime(0)));
         }
@@ -3036,6 +3386,15 @@ mod tests {
         }
         // A frame without a view keeps the players it checked against.
         assert_eq!(m.frame(&input(None, 0, false, false)).overlays.len(), plain + 4);
+
+        // They type: one empty rectangle more, where their keyboard stands; none for one far from them.
+        for (z, more) in [(-2.4, 5), (-9.0, 4)] {
+            let board = Some(BoardPose { at: place(0.0, z), yaw: 3.0, pitch: -0.7 });
+            assert!(poses.receive(them, &DashPose::encode(Some(&DashPose { board, ..theirs })), HostTime(0)));
+            let out = m.frame(&input(None, 0, false, false)).overlays;
+            assert_eq!(out.len(), plain + more);
+            assert_eq!(out.iter().any(|o| o.pose.pos == place(0.0, z)), more == 5);
+        }
 
         // Closed: this player's dash goes out as closed.
         m.frame(&input(None, 0, true, false));

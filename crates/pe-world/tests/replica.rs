@@ -1,11 +1,12 @@
 //! The calls pe-replica's WorldModel adapter makes (replica.md 8.1; vdw-physics).
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use pe_core::{Frame, Hash, ObjectId, Offset, Pos};
 use pe_sim::{Component, Transform};
 use pe_world::components::{Body, BodyState, Shape};
-use pe_world::{BlobStore, Claim, GRAVITY, World};
+use pe_world::{BlobStore, Claim, GRAVITY, RowsOf, World};
 
 fn oid(n: u128) -> ObjectId {
     ObjectId::from_u128(n)
@@ -59,6 +60,39 @@ fn write_poses_converts_parents_first_whatever_the_order() {
     let r = a.write_poses(&[(oid(9), at(1.0), id), (oid(4), at(1.0), id), (oid(1), at(6.0), id)]);
     assert_eq!(r, [oid(4), oid(9)]);
     assert_eq!(a.store().world_transform(oid(1)).unwrap().pos, at(6.0));
+}
+
+/// (@world-chunks) What the body rows are noted to be from goes with a clone, and every write of them takes the note away: a
+/// writer that forgets to leave one can't leave a wrong one. So it does the list of what an undelete brought back, whose rows
+/// it writes. Red with any of the four writes keeping one.
+#[test]
+fn every_write_of_the_body_rows_takes_the_note_on_them_away() {
+    let row = BodyState { sleep_time: 0.25, ..BodyState::default() };
+    let global = Hash([3; 32]);
+    let mut noted = world();
+    noted.write_physics(&[(oid(1), BodyState::default())], global);
+    let last = noted.clone();
+    noted.note_rows(Some(RowsOf::new(7u32)));
+    noted.note_brought_back(Arc::new([oid(1)].into()));
+    let note = |w: &World| w.rows_of().map(|of| (of.get::<u32>().copied(), of.get::<u64>().copied()));
+    assert_eq!(note(&noted.clone()), Some((Some(7), None)), "a clone has it, and only as what it is");
+    type Write<'a> = (&'a str, &'a dyn Fn(&mut World));
+    let writes: [Write<'_>; 4] = [
+        ("write_physics", &|w| w.write_physics(&[(oid(1), row)], global)),
+        ("write_physics_since", &|w| {
+            let held = |id| (id == oid(1)).then_some(row);
+            let after = |at: Option<ObjectId>, _: usize| if at.is_none() { vec![oid(1)] } else { Vec::new() };
+            assert!(w.write_physics_since(&last, &[(oid(1), Some(row))], global, &after, &held));
+        }),
+        ("write_motion", &|w| w.write_motion(&[(oid(1), row)], Frame(6))),
+        ("write_motion_of", &|w| w.write_motion_of(&[(oid(1), Some(row))], Frame(6))),
+    ];
+    for (name, write) in writes {
+        let mut w = noted.clone();
+        write(&mut w);
+        assert_eq!(w.store().get::<BodyState>(oid(1)).map(|b| b.sleep_time), Some(0.25), "{name} writes the row");
+        assert_eq!((note(&w), w.brought_back().len()), (None, 0), "{name}");
+    }
 }
 
 #[test]

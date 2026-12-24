@@ -105,7 +105,7 @@ pub struct SessionFacts {
     /// silent.
     pub scripts_not_running: Vec<NotRunning>,
     /// A join this machine admitted is in flight: from the joiner's ready (its `Admit` about to be written) until
-    /// the new epoch's first final cut, or the join's end if it fails. A live script commit is then `unavailable`
+    /// the join is over, however it ends. A live script commit is then `unavailable`
     /// (app.md 4, "A world with scripts: an M1 limit"): the joiner's import carries no script archive, so it could
     /// neither build nor attest a script still pending at the reconfiguring cut.
     pub joining: bool,

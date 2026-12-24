@@ -1,0 +1,12 @@
+diff --git a/crates/pe-net/src/mux.rs b/crates/pe-net/src/mux.rs
+index b80425920633a98432e6fec03ef6de54904a45ac..82965ec8299a4d58b5e714714c1683cac632a3b1 100644
+--- a/crates/pe-net/src/mux.rs
++++ b/crates/pe-net/src/mux.rs
+@@ -510,6 +510,7 @@ impl Mux {
+         let key = |e: rustls::Error| io::Error::other(format!("the mux's keys: {e}"));
+         let reset: Arc<dyn HmacKey> = Arc::new(ResetKey::new(rng).map_err(key)?);
+         let token: Arc<dyn HandshakeTokenKey> = Arc::new(TokenKey::new(rng).map_err(key)?);
++        socket.set_broadcast(true)?;
+         let socket = Arc::new(socket);
+         let wake = loopback_to(socket.local_addr()?);
+         let table = Arc::new(Table::new());

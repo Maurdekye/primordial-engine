@@ -491,12 +491,12 @@ pub struct Cids {
     claim: Option<Claim>,
 }
 
-/// (The Private item) The proof in a machine-wide ask's first id ([`Cids::initial_dcid_here`]).
-fn here_proof(key: &[u8; 32], r: &[u8]) -> [u8; 8] {
+/// The proof in a first id made from something only the right diallers know ([`Cids::proving`]).
+fn proof(what: &[u8], known: &[u8; 32], r: &[u8]) -> [u8; 8] {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
-    h.update(b"pe-here/1");
-    h.update(key);
+    h.update(what);
+    h.update(known);
     h.update(r);
     let d = h.finalize();
     let mut out = [0u8; 8];
@@ -551,22 +551,53 @@ impl Cids {
     /// machine stays silent to it ([`Cids::here_proved`]). Not bound to a time: no shared "now" is assumed, so a replay
     /// of a seen id by an on-path attacker completes a handshake (it already sees the address).
     pub fn initial_dcid_here(rng: &'static dyn Random, key: [u8; 32]) -> Arc<dyn Fn() -> ConnectionId + Send + Sync> {
-        Arc::new(move || {
-            let mut b = [0u8; Self::INITIAL_LEN];
-            let _ = rng.as_secure_random().fill(&mut b[4..12]);
-            let proof = here_proof(&key, &b[4..12]);
-            b[12..].copy_from_slice(&proof);
-            ConnectionId::new(&b)
-        })
+        Self::proving(rng, [0; 4], b"pe-here/1", key)
     }
 
     /// (The Private item) Whether `dcid` is a machine-wide ask's first id made with `key` ([`Cids::initial_dcid_here`]):
     /// the reserved tag, and the proof over its `r` (compared in constant time).
     pub fn here_proved(dcid: &[u8], key: &[u8; 32]) -> bool {
-        if dcid.len() != Self::INITIAL_LEN || dcid[..4] != [0; 4] {
+        Self::proved(dcid, [0; 4], b"pe-here/1", key)
+    }
+
+    /// (Standing connections) A standing connection's first destination id: `tag`, then the proof that the dialler knows
+    /// `secret`, which the two players' games agreed on. Without it nothing comes back, so a stranger can't tell that
+    /// the game runs here. As for the ask, a replay by who already saw the id completes a handshake and no more.
+    pub fn initial_dcid_standing(
+        rng: &'static dyn Random,
+        tag: Tag,
+        secret: [u8; 32],
+    ) -> Arc<dyn Fn() -> ConnectionId + Send + Sync> {
+        Self::proving(rng, tag, b"pe-standing/1", secret)
+    }
+
+    /// (Standing connections) Whether `dcid` was made with `tag` and `secret` ([`Cids::initial_dcid_standing`]).
+    pub fn standing_proved(dcid: &[u8], tag: Tag, secret: &[u8; 32]) -> bool {
+        Self::proved(dcid, tag, b"pe-standing/1", secret)
+    }
+
+    /// First ids of `tag`, 8 random bytes `r`, then the first 8 bytes of SHA-256(`what` || `known` || r).
+    fn proving(
+        rng: &'static dyn Random,
+        tag: Tag,
+        what: &'static [u8],
+        known: [u8; 32],
+    ) -> Arc<dyn Fn() -> ConnectionId + Send + Sync> {
+        Arc::new(move || {
+            let mut b = [0u8; Self::INITIAL_LEN];
+            b[..4].copy_from_slice(&tag);
+            let _ = rng.as_secure_random().fill(&mut b[4..12]);
+            let proof = proof(what, &known, &b[4..12]);
+            b[12..].copy_from_slice(&proof);
+            ConnectionId::new(&b)
+        })
+    }
+
+    fn proved(dcid: &[u8], tag: Tag, what: &[u8], known: &[u8; 32]) -> bool {
+        if dcid.len() != Self::INITIAL_LEN || dcid[..4] != tag {
             return false;
         }
-        let want = here_proof(key, &dcid[4..12]);
+        let want = proof(what, known, &dcid[4..12]);
         dcid[12..].iter().zip(want).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
     }
 
@@ -631,6 +662,21 @@ mod tests {
         let tagged = Cids::initial_dcid_for(crate::random::os(), [0; 4])();
         assert!(!Cids::here_proved(&tagged, &key), "random bytes in place of the proof");
         assert!(!Cids::here_proved(&id[..8], &key), "too short");
+    }
+
+    /// (Standing connections) Its first id proves the secret it was made with under its own tag, and nothing else: not
+    /// another secret, not another tag, and not the machine-wide ask's proof with the same 32 bytes.
+    #[test]
+    fn a_standing_connection_s_first_id_proves_its_secret() {
+        let (tag, secret) = ([0, 0, 0, 1], [7u8; 32]);
+        let id = Cids::initial_dcid_standing(crate::random::os(), tag, secret)();
+        assert_eq!((id.len(), Cids::tag_of_initial(&id)), (Cids::INITIAL_LEN, Some(tag)));
+        assert!(Cids::standing_proved(&id, tag, &secret));
+        assert!(!Cids::standing_proved(&id, tag, &[8; 32]), "another secret");
+        assert!(!Cids::standing_proved(&id, [0, 0, 0, 2], &secret), "another tag");
+        let mut ask = Cids::initial_dcid_here(crate::random::os(), secret)().to_vec();
+        ask[..4].copy_from_slice(&tag);
+        assert!(!Cids::standing_proved(&ask, tag, &secret), "the ask's proof");
     }
 
     fn hex(s: &str) -> Vec<u8> {

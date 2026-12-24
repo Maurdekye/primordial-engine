@@ -1099,9 +1099,9 @@ with @fable-reviewer's refinements, and):
        frame can't be told apart. A member that never had a link to the old game may say once that the connection is back.
        What the old game did that reached nobody is gone.
      No line tells an admin to remove the player and invite them again: players have no Kick (the console's is
-     for test harnesses, `--arm-kick`), and People's "Remove" only takes a player off a Private world's invited list
-     (@coordinator-opus's ruling on 1h of @ticket:primordial-engine/m3-a8-merge-beyond-today-s-limit-so-longer-absen;
-     it replaces the vote-era texts of
+     for test harnesses, `--arm-kick`), and People's "Take back invite" only takes a player off a Private world's
+     invited list (@coordinator-opus's ruling on 1h of
+     @ticket:primordial-engine/m3-a8-merge-beyond-today-s-limit-so-longer-absen; it replaces the vote-era texts of
      @ticket:primordial-engine/pe-app-can-t-go-on-and-won-t-be-shared-link-mess and
      @item:primordial-engine/friend-test-rejoining-after-a-drop-is-refused-wi).
 
@@ -1238,9 +1238,8 @@ from a menu instead of the console (crate::menu, on pe-render's panels, render.m
     thread, pe-net), then starts the next. The frame slot numbers worlds, and the presenter keeps showing the old
     world's last frame until the new world's first view (render.md 3), so the headset never gets a frame without
     layers. The OpenXR session never ends. A step that overruns its bound is left behind, named on the menu ("The
-    last session left work running: …") and in the log, and the next session starts anyway. If what was left still
-    holds the port, the next session binds an ephemeral one after the rebind wait and warns beside the invite (D8,
-    below).
+    last session left work running: …") and in the log, and the next session starts anyway. What was left
+    may still be on the machine's one socket: the next session shares it.
   - **Quit is final:** a Quit during a swap, even while a join is leaving the old session, starts nothing more: no
     join, no fallback session. A **Cancel while a join leaves the old session** cancels the join, and this machine
     opens a session of its own.
@@ -1269,9 +1268,10 @@ from a menu instead of the console (crate::menu, on pe-render's panels, render.m
     `simulation:` as before, so the scripts that read it are unchanged.
   - **Process-wide state at a swap:** an `--inject-fault-at` fault is disarmed at the first teardown, a typed
     `replay` belongs to its session, the next session installs its own spawner, and the link note starts empty.
-  - **The port:** the next session binds the same port again, since the old socket closed with its pe-net thread.
-    If another program took it meanwhile, the session binds an ephemeral port and the menu warns beside the invite
-    (D8).
+  - **The port** stays open between the two: the run holds the machine's one socket until it ends
+    (`Presence::hold_port`), so no other program can take the port meanwhile. If the port was busy to begin with, the
+    session binds an ephemeral one and the menu warns beside the invite (D8); that one isn't held, and the next session
+    tries the set port again.
   - **The joiner's reply code** is no longer printed or saved: the invite alone lets the joiner in.
 - **The relaunch, the fallback** (`PE_MENU_RELAUNCH=1`): **New session** and **Join a session** ask for a relaunch
   and quit, as before the in-game sessions. The relaunch starts pe-app again
@@ -1658,17 +1658,21 @@ so.
 ### 4.1c The outline others see of an open dash
 
 Other players see two faint hoops for the globe and band at the same anchor (`pe_render::gnomon::outline_overlays`).
-There are no labels, section marks, page, grip, selected station or input motion on this outline.
+There are no labels, section marks, page, grip, selected station or input motion on this outline. While a player types
+with the in-game keyboard (render.md 8.2a), others also see a faint empty rectangle where it stands
+(`pe_render::keyboard::outline_overlay`): that they type, never a key, a letter or the text.
 
 - **What goes out** (`crate::dash_pose`): only where the dash stands in the world (the anchor, heading,
-  and the VR or window arrangement), or that it closed. Never the section, page, hover or presses. It's the world
+  and the VR or window arrangement, and the keyboard's place and its two angles while it is open), or that it closed.
+  Never the section, page, hover or presses. It's the world
   place, not one relative to the head: an open dash stays put while its player looks around, and a place that turned
   with the head would swing for everyone else between messages (@fable-reviewer). It tells others nothing they
   couldn't work out from the player's head.
 - **How:** a message of the tag 0xD5, version 1 and flags, then for an open dash the place's canonical encoding
   (world-model.md 4.5) and the heading, on the transport's Pose lane, to every other member with a link up. It is
   display-only: the simulation never reads it and nothing agreed depends on it, so no machine decides anything for
-  another. A kit that predates it counts a Pose-lane message as unrouted and drops it, so it doesn't break the wire.
+  another. A keyboard sets a flag and follows the heading; players of one session run the same build (the hello's build
+  id), so every one of them reads it. A kit that predates it counts a Pose-lane message as unrouted and drops it, so it doesn't break the wire.
 - **When:** every 100 ms while the dash is open, at once when it opens or closes, and "closed" every 100 ms for a
   second after it closes, since the lane may lose a message. A receiver forgets a dash it hasn't heard of for a
   second, so a lost close or a dropped player leaves no outline behind. A new session starts with no one's.
@@ -1676,7 +1680,8 @@ There are no labels, section marks, page, grip, selected station or input motion
   a size the message claims (every player's rig is at scale 1 today). It draws one only for a player it shows (their
   head, or their hands in a world without bodies), and only within 3 m of that head or a hand, so a modified client
   can't stand an outline far from itself in anyone's view, nor can a peer that is linked but was never admitted. An
-  honest dash stands under a metre ahead and is placed again after the head moves a metre. The 3 m is at scale 1 and
+  honest dash stands under a metre ahead and is placed again after the head moves a metre. A keyboard its owner dragged
+  past the 3 m draws nothing for others either. The 3 m is at scale 1 and
   follows the player's shown scale once rigs get one (@fable-reviewer).
 - **Another Pose source:** the lane keeps one unsent message per peer, so a second source sending on its own would
   replace the dash's. If one appears (a head or body stream), the dash pose rides inside its message as a tagged
@@ -1946,18 +1951,48 @@ The user's M2 menu ("a minecraft style server browser, where you can enter an ip
 joinable server. no more join codes"), with U4 (manual IP, favourites and LAN only), C12-C14 and
 @coordinator-opus's B1-B7, on @ticket:primordial-engine/m2-tracks-e-f-status-query-join-by-address-visib
 (`crate::address`; transport.md 6.8). Players see "domain".
-- **The domain's access** is world state: the `Access` row on `/World settings` (pe-world `components::Access`), three
+- **The domain's access** is world state: the `Access` row on `/World settings` (pe-world `components::Access`), four
   settings, independent (the user's ruling of 12-16: "two separate toggles, "joinable" and "browsable", and then a
-  separate network access level"):
+  separate network access level"; and of 2026-12-22: "visibility (3 options), LAN toggle, joinable toggle, and browsable
+  toggle"):
   - **Joinable** (on or off): whether a player may join. Off is what Closed was (nobody can join; the user's 1a), and
     the join paths still read one join setting, `World::visibility`: Closed when not joinable, else the network level.
-  - **Network** (LAN and VPN, or Anyone): how far joins and browsing reach. It bounds both (the user: "if the session
-    is lan/vpn only, browsable is also lan/vpn only").
+  - **Network**, shown as **LAN and VPN only** (on, or off for any address; the user's "LAN toggle"): how far joins and
+    browsing reach. It bounds both (the user: "if the session is lan/vpn only, browsable is also lan/vpn only").
   - **Browsable** (on or off; M2's domain browser Q6, the user's 11-27 ruling): whether a player who isn't a member may
     list the domain's objects and copy them out, within the network level, whether or not it is joinable. Each member's
     machine reads it from its own replica and decides alone whether it answers a browse (4.5).
 
-  - **Private** (on or off; the user's rulings of 12-16, "a new setting for domains, to be "private" / "invite only"",
+  - **Visibility** (pe-world `components::Who`: invite only, friends, or anyone): who may join and browse, within the
+    network level. The row keeps the name and place it had when this was a switch, `Access.private` (0 anyone, 1 invite
+    only, 2 friends), so a saved domain means what it did. "Private" in this document and in the code's comments is any
+    domain that isn't open to anyone. What both kinds have in common is under Private, next.
+  - **Friends** (the user, 2026-12-22: "the individual world roles determine who may admit friends: by default only
+    admins may admit people they've added"; @ticket:primordial-engine/friends-list-adding-someone-is-a-one-way-grant-t):
+    besides the invited and the admins, a member's machine lets in whom its own player has added, if that player may
+    admit friends, which every admin may (`address::Opener::friends`).
+    - **Each machine judges by its own player's list only**, and tells nobody else of it. A player asked by someone they
+      haven't added refuses, though another player here may have added them, and doesn't ask the others
+      (@coordinator-opus, 2026-12-23): a friend finds the domain through the player who added them, so their join goes
+      there. The others see the signed `Admit`, and check that its author is an admin, as for any join.
+    - **One way:** having added a player here lets nobody in.
+    - A friend taken off the list is refused from then on, a browse of theirs within a second. It puts nobody out.
+    - **A player removed for cause** isn't let in as a friend by a machine that knows of the removal, for as long as its
+      session lasts; an admin's invite lets them back in.
+    - Choosing friends puts only the admin who chooses it on the invited list, and a home's owner: once they leave,
+      whoever stays need not have added them, and would refuse them their own domain (@design-reviewer). Nobody else goes
+      on it, unlike choosing invite only, or every stranger here as an open domain is narrowed could come back for good.
+      The list goes on counting [V: pe-world `making_a_domain_one_for_friends_invites_only_who_chose_it`; pe-app
+      `who_opened_a_domain_for_friends_gets_back_into_it_through_a_friend_who_hasn_t_added_them`].
+    - **Everyone who joins is an admin for now,** so whoever joins may let in the players they've added, and the page
+      says so. Once there are guests, that is a right of its own. A home stays invite only until then
+      (@coordinator-opus).
+    - [V: `a_domain_for_friends_admits_whom_its_admin_here_has_added`,
+      `a_domain_for_friends_takes_whom_its_player_added_and_nobody_for_adding_them`; pe-world
+      `turning_private_on_invites_the_members_and_only_an_admin_s_invites_change_the_list`]
+
+  - **Private** (invite only, at first a switch; the user's rulings of 12-16, "a new setting for domains, to be
+    "private" / "invite only"",
     then "1 ok 2 b 3 a"; @ticket:primordial-engine/domain-setting-private-invite-only-an-invited-pl): a player who
     isn't a member joins or browses the domain only if its key is on the domain's **invited list** (world-model.md 8.1,
     `Invited`). An invite is an admin putting a player's key on it; there are no codes, and it lasts until an admin
@@ -1971,10 +2006,12 @@ joinable server. no more join codes"), with U4 (manual IP, favourites and LAN on
       keys. A reply code an admin pastes names the joiner's key, so it is that admin's own choice and isn't judged.
     - **A browse** (4.5) by a key that isn't invited and isn't a member gets the one answer `Unavailable`, as for every
       other reason.
-    - Turning Private on puts every member of that frame on the list; turning it off keeps the list. So a first friend
-      gets in by the owner switching Private off, the friend joining, and switching it back on: the friend stays
+    - Choosing invite only puts every member of that frame on the list, and choosing friends its author; opening it to
+      anyone keeps the list. So a first
+      friend gets in by the owner choosing anyone, the friend joining, and choosing invite only again: the friend stays
       invited. Any removal of a member (a kick, a split, a forged admin claim) takes its key off; a leave keeps it.
-    - **A home starts Private** (the user's 2 b): `domain.toml` has `private = true` for a new home, and a file written
+    - **A home starts Private** (the user's 2 b): `domain.toml` has `private = true` for a new home (and `friends =
+      true` with it for friends, so an older build opens such a home as invite only), and a file written
       before the setting existed reads as Private too (@coordinator-opus, 2026-12-17; nothing recorded who played
       there before, so only the owner is invited). The home's invited list lives in `domain.toml` too (`invited =
       <hex key>,...`), since the `World settings` root is scenery the save never keeps. Both go into the home's genesis,
@@ -1985,8 +2022,8 @@ joinable server. no more join codes"), with U4 (manual IP, favourites and LAN on
       gets it unlisted, `Command::SetStatusListed`), so a broadcast, a typed address or a tag finds nothing (the user's
       3 a), and while it is the present domain no other card of the machine names its tag. Every machine answers the
       machine-wide ask (`pe-here/1`, on the present session) from all its sessions' cards (`Presence::here_for`): a
-      domain that isn't Private to any key its level admits from that source, a Private one only to its invited keys,
-      its members and its admins, and the same empty list when none admits the asker. The ask's first id proves the
+      domain that isn't Private to any key its level admits from that source, a Private one only to the keys
+      it admits and its members, and the same empty list when none admits the asker. The ask's first id proves the
       asker knows the machine's key, so a machine is silent to anyone who has only its address (transport.md 6.10).
     - **Admins are always admitted** (@coordinator-opus, 2026-12-17): a Private domain admits an admin's join, browse
       and ask as an invited key's, whether or not the admin is a member now.
@@ -1994,18 +2031,20 @@ joinable server. no more join codes"), with U4 (manual IP, favourites and LAN on
       row, a favourite with its key), asks the machine instead (`address::here_card`, through the process's browsing
       endpoint, `Browsing::ask_here`) and joins by the card it gets. The Sessions page asks each Recent player whose
       machine answers no status query once when the page opens and at most every 60 s after
-      (`browse::HERE_EVERY`), never a LAN broadcast's machines, and shows a card got that way as "Private (you're
-      invited)" (@fable-reviewer's Q3: when the invite is taken back, the row goes as if offline). Known limits: the
+      (`browse::HERE_EVERY`), never a LAN broadcast's machines, and shows a card got that way as "Open to
+      you" (@fable-reviewer's Q3: when the invite is taken back, the row goes as if offline). Known limits: the
       ask proves the asker's key, so a machine asked learns that player has the page open; an inviter who isn't among
       the Recent rows is found only by typing their address with a known key.
-    - **The page:** a Private row beside Joinable, Browsable and Network ("Only invited players can find, join or
-      browse it."), with a line of its own on how a first friend gets in; under it each invited key as "Player 1a2b"
-      (names aren't unique) with Remove. Invite and Remove on the People page's rows and on the Recent rows, while the
-      present domain has an Access row: the present session writes `Invite` or `Uninvite` on its own chain at its next
-      frame (`crate::invite`), and the world applies it only from an admin. Remove takes the invite back; the player
-      stays until they leave (a kick is governance's).
-    - **Console:** `visibility private on|off`; `invite <key>` and `uninvite <key>`, the key named by at least 4 hex
-      digits that match exactly one key on the invited list or among the recent players.
+    - **The page:** a Visibility row beside the other three (Invite only, Friends, Anyone, and under it what the one
+      chosen means); for invite only, a line of its own on how a first friend gets in; under it each invited key as
+      "Player 1a2b"
+      (names aren't unique) with Take back invite, unless the domain is open to anyone. Invite and Take back invite on
+      the People page's rows and on the Recent rows, while the present domain has an Access row: the present session
+      writes `Invite` or `Uninvite` on its own chain at its next frame (`crate::invite`), and the world applies it only
+      from an admin. The player stays until they leave (a kick is governance's).
+    - **Console:** `visibility invited|friends|anyone` (and `visibility private on|off`, invited or anyone); `invite
+      <key>` and `uninvite <key>`, the key named by at least 4 hex digits that match exactly one key on the invited list
+      or among the recent players.
 
   Every preset's record starts at **LAN and VPN, joinable, not browsable** (the user's 2a, 11-29; C10; plane version 6,
   home and tower 2, the ball pit 2, its settings root added last so no ball's id moves). **A new domain is at Anyone from
@@ -2015,38 +2054,44 @@ joinable server. no more join codes"), with U4 (manual IP, favourites and LAN on
   isn't a new domain, and stays at LAN and VPN. Any admin changes each with an ordinary
   edit, and every member takes it at that edit's frame; pe-world refuses a non-admin's change, a value a field doesn't
   name, and a second Access row. A world without the row takes no join and isn't browsable. The Sessions page shows the
-  three as rows with their switches, **Joinable** (Off, On), **Network** (LAN and VPN, Anyone) and **Browsable** (Off,
-  On), each with its own last change's result, or else what it does; Browsable's says "Lets players who could join copy
-  unprotected objects without joining.", and in the home adds "Your home is your inventory." The console's `visibility`
-  says all three; `visibility joinable on|off`, `visibility network lan|anyone` and `visibility browsable on|off`
-  change one, and the old `visibility closed|lan|internet` sets joinable and the level together
-  (`address::AccessEdit`, through pe-api as this machine's member, off the console's thread). A change made while this
-  machine is behind waits, for as long as the session runs, and its line says so ("Network: setting Anyone…"). A newer
-  change of the same setting takes its place. One that was sent, with no answer in time, is followed until the world shows
-  it, and sent again after 10 s if the world doesn't show it by then.
+  four as rows with their switches, **Joinable**, **LAN and VPN only** and **Browsable** (Off, On) and **Visibility**
+  (Invite only, Friends, Anyone), each with its own last change's result, or else what it does; Browsable's says "Lets
+  players who could join copy unprotected objects without joining.", and in the home adds "Your home is your inventory."
+  The console's `visibility` says all four; `visibility invited|friends|anyone`, `visibility lan on|off`, `visibility
+  joinable on|off` and `visibility browsable on|off` change one, and the old `visibility closed|lan|internet` sets
+  joinable and the level together (`address::AccessEdit`, through pe-api as this machine's member, off the console's
+  thread). A change made while this machine is behind waits, for as long as the session runs, and its line says so
+  ("LAN and VPN only: turning it off…"). A newer change of the same setting takes its place. One that was sent, with no
+  answer in time, is followed until the world shows it, and sent again after 10 s if the world doesn't show it by then.
 - **A home carries its own browsable** (`home::Settings::browsable` in `domain.toml`, 4.1a): a home this machine opens
   takes the file's value as its first admin edit when the world's differs (`address::carry_browsable`). The home's
   saver writes the world's value back into the file on each change, from the moment that carry-over ends (the world
   seen at the file's value, or already there, or its player's own change meanwhile answered, or given up after 10 s in
   which this machine wasn't behind), so a save before the carry can't undo the file and a change any time after it is
   kept (@design-reviewer's Medium on Q6 slice 1). Other domains start it off.
-- **This machine's choice carries over** (the bug of 11-29: it reset on every domain change): each change of joinable or
-  the network level that applies is this machine's own choice, kept in `who-may-join.txt` beside the identity
-  (`address::load_carried`: `lan joinable`, `anyone closed`, or `unset closed` while no level was chosen; an older
-  build's single word still reads, `closed` as LAN and VPN, not joinable; Anyone, joinable, until it makes one).
-  **The home has a network level of its own** (`address::HomeReach`, @design-reviewer): `domain.toml`'s `network`, LAN
-  and VPN until its player chooses Anyone in the home itself. A level chosen in another domain never reaches it, one
-  chosen in it reaches no other, and another admin's change there holds for that session only: meanwhile the row reads
-  "Network: LAN and VPN now, Anyone next time", and the level here can be pressed to keep it. The saver writes a change
-  within its 250 ms wake, not at the next autosave, so a crash doesn't undo it. What stands in for a home that can't
-  open is at LAN and VPN. So a home whose Private is switched off isn't opened to the Internet by an earlier choice.
-  Joinable carries over to it as to any other. Every session this machine opens takes its choice as its first admin edit
-  where the world's settings differ (`address::carry_over`), however long this machine is behind at first; a setting its
-  player changes meanwhile is theirs. A member that joins takes the domain's as they are, and
-  applies no carried choice there. A joiner is an admin, so it may change the level too: the change is the
-  domain's, for every member, and, like any change made on this machine, it also becomes this machine's carried choice
-  for the domains it opens later (xr-eng's N3: accepted as is). The Sessions page says the level on every member's
-  status lines ("Who may join: LAN and VPN (join at this machine's address)"), so a closed domain shows.
+- **This machine's choice carries over** (the bug of 11-29: it reset on every domain change): each change of joinable,
+  the network level or visibility that applies is this machine's own choice, kept in `who-may-join.txt` beside the
+  identity (`address::load_carried`: `lan joinable`, `anyone closed friends`, or `unset closed` while no level was
+  chosen; an older build's single word still reads, `closed` as LAN and VPN, not joinable; Anyone, joinable, until it
+  makes one). **The home has a network level of its own** (`address::HomeReach`, @design-reviewer): `domain.toml`'s
+  `network`, LAN and VPN until its player chooses Anyone in the home itself. A level chosen in another domain never
+  reaches it, one chosen in it reaches no other, and another admin's change there holds for that session only: meanwhile
+  the row reads "LAN and VPN only: on now, off next time", and the level here can be pressed to keep it. The saver
+  writes a change within its 250 ms wake, not at the next autosave, so a crash doesn't undo it. What stands in for a
+  home that can't open is at LAN and VPN. So a home whose Private is switched off isn't opened to the Internet by an
+  earlier choice. Joinable carries over to it as to any other. **Visibility never reaches the home**, whose own is in
+  `domain.toml`, and one chosen in the home reaches no other domain (@coordinator-opus, 2026-12-23). Elsewhere it is
+  taken only by a domain open to anyone, as a new one is, so a carried choice never opens a domain wider. It is kept only
+  from a domain this machine opened: what a player chooses in somebody else's says nothing of their own
+  (@design-reviewer) [V: `who_may_join_is_kept_for_the_next_domain_only_from_one_opened_here`]. A build from before
+  visibility that writes the file drops its third word, and the next new domain is then open to anyone. Every session
+  this machine opens takes its choice as its first admin edit where the world's settings differ (`address::carry_over`),
+  however long this machine is behind at first; a setting its player changes meanwhile is theirs. A member that joins
+  takes the domain's as they are, and applies no carried choice there. A joiner is an admin, so it may change the level
+  too: the change is the domain's, for every member, and, like any change of the level or joinable made on this machine,
+  it also becomes this machine's carried choice for the domains it opens later (xr-eng's N3: accepted as is). The Sessions
+  page says the level on every member's status lines ("Who may join: LAN and VPN (join at this machine's address)"), so
+  a closed domain shows.
 - **Every member's card** (`address::Opener`, inside each member's inviter, 4's "Every member takes joins"): once a
   second the hook reads the present world's access settings and admins. While the world is joinable, it sets pe-net's
   status card (transport.md 6.8), signed with this machine's key: the label (by default "<player>'s domain", after the
@@ -2077,17 +2122,20 @@ joinable server. no more join codes"), with U4 (manual IP, favourites and LAN on
   out by itself (4) [V: `a_join_by_address_past_the_cap_asks_again_by_itself_and_gets_in`], where a card that turned it
   away ended the join.
 - **Joining by address** (`Want::JoinAddress`; the console's `join <address>`, the Sessions page later): the manager asks
-  the address for its card first, from a socket of its own, while the running session goes on: three queries 0.6 s
+  the address for its card first, from the machine's one port (`crate::way`), while the running session goes on: three queries 0.6 s
   apart within 2 s. Then it checks the card's signature (pe-net-crypto `StatusCard::verify`), the build against this
   one's, "not joinable", the ticket's expiry, a favourite's saved key if one was given, and that the card isn't this
   machine's own. Only then does it leave the session and join, dialling the address it asked (not the reply's source)
   with the card's invite. A failure leaves this machine where it was, with the reason on the menu ("Couldn't join:
-  nothing answered at 192.168.1.20:24642: the domain may be closed or behind a firewall"). An address
+  …"). Where nothing this player may join answered, the line can't say whether the other is offline or lets nobody like
+  this one in, since only friends see each other online: "You can't join Sam now. They may be offline, or have no domain
+  open to you.", or, at an address with no player known, "No domain you can join answered at this address. It may be
+  offline, or not open to you." (`way::Missed`; the console says at which address and port). An address
   is `host`, `host:port`, `[v6]` or `[v6]:port`; the port is 24642 when none is given, and a name is looked up.
 - **One endpoint** (@ticket:primordial-engine/domain-browser-one-endpoint-for-every-session-b5; transport.md 6.1):
   every session a machine runs, the present one and any connected in the background, is on the machine's one socket
   (`Presence::mux`), bound by the first networked session at the set port (24642 unless `--listen` names another) and
-  closed when the last one ends. Each session has a tag there (`Endpoint::tag`), which its card, its invites and its
+  closed when the run ends (a socket on another port, taken while the set one was busy, closes with its last session). Each session has a tag there (`Endpoint::tag`), which its card, its invites and its
   reply codes carry (`pe2:`), and every dial names the tag of the session it means. So every domain open on a machine
   answers at its one port, under its own settings (the user's ruling of 2026-12-16 on one endpoint, option "a"): a tagless status query gets
   the present domain's card with the others on its also-here list, and a tagged one gets that domain's card
@@ -2109,10 +2157,19 @@ joinable server. no more join codes"), with U4 (manual IP, favourites and LAN on
   machine can tell a card for a domain it is already in (B2's guard, B7's Enter on such rows). It is the line's, not a
   lasting domain id: it changes when the line does (a desync repair that splits lines), and then the already-in guard
   falls back to the pin and the inviter's refusal.
+  A connect still joining is known by its card's line too, and by the session it goes through (that player's key and the
+  session's tag), so another player's card or a fresh invite for the same domain is refused as well, though the domain's
+  epoch has moved on: "you're connecting to … already"; nothing under way stops [V:
+  `a_domain_still_being_joined_isnt_joined_again_through_another_player`]. A connected domain is still known by the
+  session it was joined through, so an old invite of that player's is refused too. An invite names no line, so one from
+  another player is known by its pin alone. A row for a domain still being joined says "Connecting" where a connected
+  one's says "Connected". The line is the card's claim until the join is through: a card that names another domain's line
+  keeps this machine out of that domain for as long as that connect runs, and no longer, since a joined session goes by
+  the line it runs.
 - **`status <address>`** on the console says what a card holds: the label, the visibility, the players, the admins,
   the round trip, and whether it can be joined.
-- **The port** (C13): 24642 by default (`--listen` still names another). No UPnP or NAT traversal: a LAN, Tailscale
-  (100.64/10 counts as LAN and VPN) or a forwarded port. The friend kit's firewall lines name 24642.
+- **The port** (C13): 24642 by default (`--listen` still names another). A LAN, Tailscale (100.64/10
+  counts as LAN and VPN), a forwarded port, or one the router opens when asked ("Asking the router"). The friend kit's firewall lines name 24642.
 - **Trust on first use** (@design-reviewer's L4 on f4ac4171): the first card from an address is taken on trust, as an
   invite pasted from a stranger is, so an attacker on the path could answer with its own key the first time. The
   card is signed by the key the join then pins in TLS, so a forged reply can't pair one session's key with another's
@@ -2160,6 +2217,80 @@ list. References to the Sessions page below refer to this atlas.
   signed by the player's own key counts for its row. Join (asked first) joins that domain through that player's
   machine, its key pinned: any member of a session can be joined through (4, "Every member takes joins"). Save keeps
   that machine as a favourite. Following a friend into a third player's domain (presence) is M2 (the user's U2 a).
+- **Friends** (the user, 2026-12-22: "when you add someone else, that immediately grants them the ability to visit you
+  and do things with respect to you, but not the other way around"; @ticket:primordial-engine/friends-list-adding-someone-is-a-one-way-grant-t;
+  `crate::friends`): this machine's own list, at most 64, in `friends.toml` beside the identity.
+  - **A grant, one way.** Adding counts at once, with nothing to accept, and either player takes back their own at any
+    time. What it allows is decided by the machine of the player who gave it, from its own list: no server, and no list
+    is shared. Mutual is both at once; nothing needs it.
+  - **Telling the other game:** while two players are in a domain together, each game tells the other whether its player
+    added them, over the link between them (transport.md 6.11): when the link comes up, and on each change, at most every
+    0.5 s. With an addition goes a secret drawn for the two, which removing them forgets.
+  - **What a player sees** (`Browser::kin`): the friends by name, a mark on the mutual ones, then the others they've been
+    with. Someone who added this player says "Added you" there, first among those, until this player adds them back or
+    hides it, for good (the last 256 hidden are kept). Nothing says that someone took it back; the line or the mark goes.
+    A stranger can cause that line and nothing else, and at most 32 are kept besides the friends' own and the hidden ones.
+    Two players in two domains at once have two links, and a note on the slower one can count last; each link says it
+    again when it comes up, and the mark or line it leaves wrong until then grants nothing.
+  - **Names:** a name of this player's own for a friend, never sent and never logged, else the name they last went by.
+    The recent players' names are kept too, so both show by name in later runs.
+  - **The file** is written before a change counts, and is on the disk before it takes the old one's place, so a change that
+    can't be saved isn't made. On Unix only its owner can read it. One that can't be read, or isn't whole (it lacks its
+    first or last line, or a player's key, or a friend's secret), is left as it is: nobody is told anything, and the list
+    can't be changed until it can be read.
+  - **A confidant** is a friend marked as one, on this machine alone (`confidant` in the file). Their game is told nothing
+    of it. The mark goes when they are taken off the list. What a domain gives a confidant is guest rights' to say.
+  - **Console:** `friends`; `friend add|remove|hide|confide|unconfide <key>`; `friend name <key> <name>`. It names players by key, since the
+    console is logged.
+- **Who is online** (the user, 2026-12-22: "i also want the ability to see my connected friends' status and open domains";
+  who sees you online: "Friends only"; `crate::standing`; transport.md 6.12): each person in Kin says whether they are online
+  and which domains they have open (`Person::online`), if they added this player, whether or not this player added them.
+  - **How:** the two games keep one small connection open, whichever of them can be reached. Each says over it whether
+    its player added the other, and to a friend also the cards of the domains that friend may see, by each domain's own
+    settings as for the machine-wide ask (`Presence::here_for`). It says so again when either changes.
+  - **Who has one:** friends, and players who added this one unless their line is hidden. Between two who are neither,
+    nothing is sent or answered. If only one of them added the other, only the one who was added is shown anything; a
+    game that breaks the rules could still take the connection itself as a sign that the other one runs.
+  - **Taking someone off the list** tells their game first, if it is there, and then closes. If it isn't there, it finds
+    nobody when it comes: the secret is gone, so nothing answers.
+  - **It is what one machine sees.** Two may disagree for a while, and nothing depends on it. Quitting shows at once; a
+    crash or a lost network after up to 90 s.
+  - **Nobody is looked for** once they haven't been linked or played with for 7 days, since whoever has their address by
+    then would see this machine's. Opening a page that shows people looks for everyone for the rest of the run.
+  - **"Let other players find me"** (the setting `net.find_me`, on by default): off means silence. Every connection closes,
+    and nobody who looks hears anything. The port stays open, since sessions use it.
+  - **One copy of the game per machine** has them, the one with the set port.
+  - **Asking, browsing and joining over it** (`crate::way`): all three leave from the port the connection uses, so they get to
+    a player whose router lets nobody else in. The Domains page asks everyone who is connected, first where they are now.
+    A join or a browse of a known player asks there too, beside the address of the row. If the same session answers at both,
+    the connection's address is taken, which is surely theirs: a card is public, so whoever has their old address could
+    show a copy. If another session of theirs answers at the row's address, that one is taken, since one player's two PCs
+    share a key, unless its card is an old one, whose ticket has run out. If only the connection answers, the row's address
+    has 0.4 s more. If only the row's address does, the connection has the whole 2 s of the query, since its answer may be
+    lost and asked for again, and a copy would win meanwhile. A favourite whose own address answers nobody shows the domain
+    its player has open where they are connected, and says that domain's name.
+  - **Console:** `online`, and `online on|off` for that setting.
+- **Asking the router** (the user, 2026-12-22: "Ask the router to open a port", "Yes, on by default";
+  @ticket:primordial-engine/symmetric-player-to-player-connections-one-stand; `crate::router`): the game asks this home's
+  router to open its one port, so that friends reach this player without anyone setting up the router (transport.md 6.13).
+  - **When:** while the run holds the set port, "Ask my router to open the port" (`net.ask_router`, on by default) is on, and
+    so is "Let other players find me"; never in a `--headless` run, which has no player. Either one off, or quitting, closes
+    it. A refusal, or no answer, is asked again after 15 minutes. Only one line on the settings page says how it went; it never interrupts.
+  - **What the line says** (`router::State::line`): "Your router says it opened the port", with the address to give to
+    others; that another router stands behind it, so it may not help; that it refused; or that it doesn't take such
+    requests. It doesn't say that it works, since only someone who gets in proves that.
+  - **What stays after a crash:** an opening ends by itself within 2 h. A router that only makes lasting ones keeps it, so it
+    is noted in `router.txt` in the data folder before it is asked for, and closed at the next start at that router. The
+    note goes once the router says that the opening is gone. Until then it is tried again every 15 minutes, or, while an
+    opening of this run stands, with each renewal of it. A router is known by its address alone, so another one at the same
+    address may say that it is gone; the next start at home then asks for the same port, and so finds the old opening.
+  - **Left alone:** other devices' openings, and one the player set up by hand, which is used as it is and never closed. A
+    port the router doesn't say is free isn't asked for. The game knows its own opening by its name, as the router lists it.
+  - **Where it asks:** at whatever router the PC is behind. From inside, a hotel's or an office's network looks like a home,
+    and so does a VPN that takes everything, if its far end has a private address: they are asked too, and mostly say no.
+  - **The first session** of a run may start before the router has answered, so it doesn't list the outside address; those
+    after it do.
+  - **Console:** `router`, and `router on|off` for the setting. It doesn't say the address, since the console is logged.
 - **Favourites:** each saved domain with its live status: label, players of the most it takes, ping (in buckets: under
   10, 10-50, 50-150, over 150 ms, so a round whose pings moved a little draws nothing new), and why it can't be joined
   if so ("no answer", "full: …", "it runs another build"). Join and Forget. A favourite added by address is pinned on
@@ -2168,10 +2299,9 @@ list. References to the Sessions page below refer to this atlas.
   the new key and joins with it pinned.
 - **On this network:** the domains that answered the LAN broadcast within the last 10 s (not this machine's own, not
   ones already in Favourites), sorted by label. Join and Save.
-- **Join by address:** a field typed into on the window's keyboard or filled by Paste, then Join, Save, Clear and
+- **Join by address:** a field typed into on the window's keyboard or, in VR, the in-game one (render.md 8.2a), or filled by Paste, then Join, Save, Clear and
   Paste. There is no keypad (the user, 2026-11-29: "remove the digit input pad for connecting to an address in
-  sessions, we will build an in game keyboard eventually"), so in VR the field takes only Paste until then; the
-  console's `join <address>` also works. In the window a press on the field gives it the keyboard (a caret and a
+  sessions, we will build an in game keyboard eventually"). The console's `join <address>` also works. In the window a press on the field gives it the keyboard (a caret and a
   brighter outline; render.md 8.2's `UiOutput::text`): the keys type instead of walking or flying, Backspace edits,
   Enter is Join (it asks first, so two Enters join; an edit in between takes the question back), Ctrl+V is Paste.
   Escape, a press off the field and its buttons, or the dash closing or turning to another page let go. Paste takes
@@ -2217,10 +2347,11 @@ list. References to the Sessions page below refer to this atlas.
   press after the list moved joins the domain the first named, or nothing if it left (@shader-reviewer's M2 on
   f4ac4171).
 - **The poller** (`browse::Browser`, a thread of its own, from the menu's start): only while the Sessions page is open,
-  every 3 s it asks each favourite's address (a name is looked up each round) and each recent player's addresses (one
+  every 3 s it asks each favourite's address (names are looked up again and again) and each recent player's addresses (one
   query per address), and broadcasts the query on UDP 24642,
-  to 255.255.255.255 and to each private IPv4 address's /24, from one socket of its own; replies are matched by nonce
-  (transport.md 6.8). A favourite with no answer for two rounds says "no answer". It finds no machine on another port
+  to 255.255.255.255 and to each private IPv4 address's /24. The queries leave from the machine's one port, the broadcasts
+  from a socket of their own (transport.md 6.1); replies are matched by nonce (transport.md 6.8). Names are looked up on a
+  thread of their own, so the poller never holds the port while it waits for one. A favourite with no answer for two rounds says "no answer". It finds no machine on another port
   (add it by address), nothing over a VPN (no broadcast: add a Tailscale address by hand), and no IPv6 LAN in M2. The
   directed broadcast assumes a /24: on a wider subnet only the limited broadcast (255.255.255.255) finds domains. LAN
   rows list joinable domains first, then by label.
@@ -2247,7 +2378,10 @@ list. References to the Sessions page below refer to this atlas.
     own save of it (the home) or a welcome admits it; a world opened here that isn't saved (the built-ins, a preset)
     goes in only once someone else has been in it. When full, one that isn't saved here and has no people goes first,
     else the oldest; its people are the members the session's hook learns, on the same paths as Players you've been
-    with, never this machine. Membership changes while this machine is away aren't learned. Someone an admin kicked, or
+    with, never this machine. A domain saved here (the home) learns its people, name and line only in the sessions this
+    machine opens from that save: anyone who has seen a card can open a copy with the same id, and whoever is met there
+    doesn't count. Nor does it where the player comes back into their own home through somebody else, as after a crash: a kick
+    there takes nobody out of its people either, until the home is opened from its save again. Someone who counted before this rule stays in the file. Membership changes while this machine is away aren't learned. Someone an admin kicked, or
     whom the game split from, stops being one of its people until seen there again. The first session opens before the
     browser starts, so what it notes is held until the browser takes it in. Written whole and renamed, by the browser's
     thread.
@@ -2327,7 +2461,8 @@ they are in (design api-eng/q6/design.md 6; `crate::browsing`, `crate::mydomain`
 `sessions_page` and `mydomain` rows; session.rs, a browse from another machine whose copy inserts].
 - **Browse** is on a Sessions page row (Players you've been with, Favourites, On this network) whose card says browsable
   (`StatusCard::browsable`; off for a favourite whose key changed), and beside the address box for a typed address.
-- **Its own endpoint** (agreed with @api-eng): one pe-net Core per process, on a socket of its own, with this machine's
+- **Its own endpoint** (agreed with @api-eng): one pe-net Core per process, a guest on the machine's one port (transport.md
+  6.1; on a socket of its own if the run doesn't hold the port), with this machine's
   identity, so the owner of a protected object still gets its copy (the server judges by the TLS key). It runs only
   while a browse needs it, and stops at quit. Like the status asker (transport.md 6.8) it needs no session: a browse
   works from the Built-ins sandbox and outlasts an Enter. Known limits: it binds IPv4 only, as sessions listen on

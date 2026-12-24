@@ -3458,16 +3458,17 @@ its input; pe-physics moves it (L1's `move_player`, @vdw-physics); pe-replica's 
   - An `Invite` of a key already on the list notes `NoEffect`; one past 64 is refused `Full { limit: 64 }`; an
     `Uninvite` of a key not on it notes `NoEffect`. Only an admin's applies (`NoPermission` otherwise); a world without
     an Access row refuses an `Invite` `Invalid`. Phase 1. Neither names an object.
-  - **Turning Private on seeds the list**: the apply of an edit that changes `Access.private` from 0 to 1 adds every
+  - **Making a domain invite only seeds the list**: the apply of an edit that changes `Access.private` (0 anyone, 1
+    invite only, 2 friends; app.md 4.3) to 1 from another value adds every
     member of that frame but world logic's key (in key order, the ones already on it kept), so every replica seeds the
     same set and a join landing between the admin's composing and the frame isn't missed (@engine-architect's 1). The
-    edit's footprint names the row. Turning it off keeps the list.
+    edit's footprint names the row. Any other change keeps the list as it is, one to friends included.
   - **Any removal of a member takes its key off** (@engine-architect's 4; @coordinator-opus, 2026-12-17): pe-replica's
     apply of an admin's kick (`Remove{k, Admin}`), the game's split (`Split`) and a forged admin claim's removal of its
     author, so it can't join a Private domain again until an admin invites it again. A member's own leave and a
     `Departed` keep the invite. A kick of a key that has already left (its own `Leave` ordered first) is refused as
     any kick of a non-member is, and keeps the invite: the admin takes it off with `Uninvite` (@world-model's L1 (b);
-    the Sessions and People pages' Remove sends `Uninvite` alone, since a kick is governance's).
+    the Sessions and People pages' Take back invite sends `Uninvite` alone, since a kick is governance's).
   - **A home's list is set at genesis** (`World::set_home_access`, pe-world `preset::m1_session_home`): world logic
     sets `Access.private`, then, when Private, the admitted members first, then the list its `domain.toml` keeps, as
     many as fit (keys past 64 are left off, never a failed opening), so a home is

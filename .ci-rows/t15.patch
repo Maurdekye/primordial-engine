@@ -1,0 +1,12 @@
+diff --git a/crates/pe-app/src/router.rs b/crates/pe-app/src/router.rs
+index 582058addb34922dbdb679bfff10490ce6579080..2a00c178cd216448720479fc7b966f239bc21a92 100644
+--- a/crates/pe-app/src/router.rs
++++ b/crates/pe-app/src/router.rs
+@@ -282,7 +282,6 @@ impl Run {
+                 std::thread::sleep(Duration::from_millis(50));
+             }
+         }
+-        self.close(way);
+     }
+ 
+     /// Ask for the opening, or for the one there is again: when to ask next.

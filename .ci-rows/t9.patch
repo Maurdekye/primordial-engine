@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/router/wire.rs b/crates/pe-app/src/router/wire.rs
+index f4364b7f4304b50a800ae474af2bd2ef8477fa19..945dcd7ca66beb044e0670f316a66c5323536bf9 100644
+--- a/crates/pe-app/src/router/wire.rs
++++ b/crates/pe-app/src/router/wire.rs
+@@ -344,7 +344,7 @@ impl Place {
+             let (host, path) = url[7..].split_at(url[7..].find('/').unwrap_or(url.len() - 7));
+             let at = host.parse().or_else(|_| host.parse().map(|ip| SocketAddrV4::new(ip, 80))).ok()?;
+             let path = if path.is_empty() { "/".into() } else { path.into() };
+-            return (*at.ip() == router && at.port() != 0).then_some(Place { port: at.port(), path });
++            return (at.port() != 0).then_some(Place { port: at.port(), path });
+         }
+         let base = base?;
+         if url.contains("://") {

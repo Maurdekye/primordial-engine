@@ -10,6 +10,8 @@
 //! - [`pose`]: world poses as `Pos` plus an f64 rotation.
 //! - [`gpu`]: the GPU context, Vulkan first, D3D12 with FXC as the fallback (render.md 4).
 //! - [`scene`]: the scene renderer, one for the window, the eyes and the capture (render.md 6).
+//! - [`shaders`]: the shader files' text, and everything made from it.
+//! - `reload`: edited shader files swapped into a running development build (feature `shader-reload`).
 //! - [`capture`]: the offscreen capture and `visible_list` (render.md 11).
 //! - [`pacing`]: the display period and the render-scale controller (render.md 10).
 //! - [`desktop_hand`]: the mouse-ray hand and its `HandFeed` (render.md 9).
@@ -43,6 +45,7 @@ pub mod groups;
 pub mod hands;
 mod instances;
 pub mod kept;
+pub mod keyboard;
 pub mod labels;
 mod light_grid;
 mod light_limit;
@@ -61,8 +64,11 @@ pub mod pose;
 pub mod present;
 pub mod recorder;
 mod regions;
+#[cfg(any(test, feature = "shader-reload"))]
+pub mod reload;
 pub mod rig;
 pub mod scene;
+pub mod shaders;
 mod simpler;
 pub mod skin;
 #[doc(hidden)]

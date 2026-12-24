@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/router.rs b/crates/pe-app/src/router.rs
+index 582058addb34922dbdb679bfff10490ce6579080..8b0a809a11e283c4bab77666b0372e8331ca2913 100644
+--- a/crates/pe-app/src/router.rs
++++ b/crates/pe-app/src/router.rs
+@@ -249,7 +249,7 @@ impl Run {
+         let mut looked = Instant::now();
+         let (mut last, mut next) = (None, Instant::now());
+         while !self.shared.stop.load(Ordering::Acquire) {
+-            let on = [ASK, crate::standing::FIND_ME].iter().all(|k| settings.get_bool(k).unwrap_or(true));
++            let on = [ASK, ASK].iter().all(|k| settings.get_bool(k).unwrap_or(true));
+             let bound = if on { presence.held().and_then(|m| m.local_addr().ok()) } else { None };
+             if looked.elapsed() >= LOOK {
+                 (way, looked) = ((self.way)(), Instant::now());
