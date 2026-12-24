@@ -11738,7 +11738,7 @@ pub(crate) mod tests {
     /// they read at 18 s.
     fn once_the_first_admin_is_gone(
         guests: usize,
-        how: Gone,
+        how: AdminGoes,
     ) -> Vec<(Option<(crate::join::OwnEnd, u64)>, Option<String>)> {
         use crate::gov_desk::Change;
         use pe_seams::test_util::TestKeys;
@@ -11774,14 +11774,14 @@ pub(crate) mod tests {
                     );
                 }
             }
-            if f == 10 * hz && how == Gone::Leaves {
+            if f == 10 * hz && how == AdminGoes::Leaves {
                 sims[0].leave();
             }
             for (i, s) in sims.iter_mut().enumerate() {
                 let silent = match how {
-                    Gone::Leaves => false,
-                    Gone::DropsOut => f > 10 * hz,
-                    Gone::ComesBack => (10 * hz..17 * hz).contains(&f),
+                    AdminGoes::Leaves => false,
+                    AdminGoes::DropsOut => f > 10 * hz,
+                    AdminGoes::ComesBack => (10 * hz..17 * hz).contains(&f),
                 };
                 if i > 0 || !silent {
                     s.tick(now).expect("ticked");
@@ -11805,7 +11805,7 @@ pub(crate) mod tests {
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum Gone {
+    enum AdminGoes {
         Leaves,
         DropsOut,
         /// Seven seconds later.
@@ -11817,7 +11817,7 @@ pub(crate) mod tests {
     #[test]
     #[cfg_attr(debug_assertions, ignore = "release only: three ball pits on scripted time (run with --release)")]
     fn the_session_ends_for_guests_when_the_last_admin_leaves() {
-        for (end, _) in once_the_first_admin_is_gone(2, Gone::Leaves) {
+        for (end, _) in once_the_first_admin_is_gone(2, AdminGoes::Leaves) {
             let (why, at) = end.expect("it's over");
             assert!(matches!(why, crate::join::OwnEnd::AdminLeft(_)) && at < 13, "{why:?} at {at} s");
         }
@@ -11828,14 +11828,14 @@ pub(crate) mod tests {
     #[test]
     #[cfg_attr(debug_assertions, ignore = "release only: three ball pits on scripted time (run with --release)")]
     fn the_session_ends_for_guests_a_while_after_the_last_admin_dropped_out() {
-        for (end, line) in once_the_first_admin_is_gone(2, Gone::DropsOut) {
+        for (end, line) in once_the_first_admin_is_gone(2, AdminGoes::DropsOut) {
             assert!(matches!(end, Some((crate::join::OwnEnd::NoAdmin, 19..=21))), "{end:?}");
             assert!(
                 line.as_ref().is_some_and(|l| l.starts_with("No admin is here. This domain closes in ")),
                 "{line:?}"
             );
         }
-        assert_eq!(once_the_first_admin_is_gone(2, Gone::ComesBack), vec![(None, None); 2]);
+        assert_eq!(once_the_first_admin_is_gone(2, AdminGoes::ComesBack), vec![(None, None); 2]);
     }
 
     /// One of two admins goes, either way: the other one keeps it open, also if they do nothing, as a headless game that joined as an admin
@@ -11843,7 +11843,7 @@ pub(crate) mod tests {
     #[test]
     #[cfg_attr(debug_assertions, ignore = "release only: three ball pits on scripted time (run with --release)")]
     fn one_admin_is_enough_to_keep_a_session_open() {
-        for how in [Gone::Leaves, Gone::DropsOut] {
+        for how in [AdminGoes::Leaves, AdminGoes::DropsOut] {
             assert_eq!(once_the_first_admin_is_gone(1, how), vec![(None, None); 2], "{how:?}");
         }
     }
