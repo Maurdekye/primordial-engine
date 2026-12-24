@@ -5,13 +5,14 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 use pe_core::{EntryRef, Frame, Hash, LineId, MemberKey, ObjectId, Pos};
+use pe_seams::placed::{GROUPS, STATICS};
 use pe_seams::{CutImport, DomainId, ImportError, LeafKey, Nibbles, Node, Record, SimRate};
 use pe_sim::{ComponentDesc, ComponentId, FieldKind, RowVersion, WorldTransform};
 
 use crate::components::ids;
 use crate::input::{HandPose, InputSettings, Pack};
 use crate::script::AssetId;
-use crate::tree::{schema_hash, table, table_hash};
+use crate::tree::{TABLE_SIDES, TableSide, WITH_OBJECT, row_object, schema_hash, table, table_hash};
 use crate::world::{Claim, Tombstone, World};
 
 /// A reader over a record's bytes; every read is checked, so a short or malformed record is an error, never a panic.
@@ -170,6 +171,27 @@ fn check_object(target: Hash, domain: DomainId, id: ObjectId, bytes: &[u8], proo
         child = node.hash()?;
     }
     (child == *objects).then(|| (**dom).clone())
+}
+
+/// [`check_object`] for a record in the tree by cell, an object's or the rows' of a table: the root node, the domain, then
+/// down that tree ([`pe_seams::placed::proves`]). Where it lies there isn't looked at: the import works that out itself, and
+/// the root says whether it's right.
+fn check_placed(target: Hash, domain: DomainId, rec: &Record) -> Option<Node> {
+    let [world, dom, below @ ..] = &rec.proof[..] else { return None };
+    let (Node::World { domains, .. }, Node::Domain { domain: d, objects, .. }) = (&**world, &**dom) else {
+        return None;
+    };
+    let named = world.hash()? == target && *d == domain && domains.iter().find(|x| x.0 == domain)?.1 == dom.hash()?;
+    (named && pe_seams::placed::proves(*objects, below, &rec.key, &rec.bytes)).then(|| (**dom).clone())
+}
+
+/// What a table has of an object now: its rows, or none.
+type RowsNow<'a> = Vec<(&'a [u8], &'a [u8])>;
+
+/// The rows in table `t`'s record of the one object `id`, or of none at all for the zero id.
+fn rows_of_one(t: u8, id: ObjectId, record: &[u8]) -> Option<RowsNow<'_>> {
+    let rows = table_entries(record).filter(|r| !r.is_empty() && WITH_OBJECT.contains(&t))?;
+    rows.iter().all(|(k, _)| row_object(t, k).unwrap_or(ObjectId::NONE) == id).then_some(rows)
 }
 
 /// The config record (S2 v1.3's `LeafKey::Config`): its proof is `[Node::World]`, and it checks as
@@ -339,6 +361,62 @@ fn key_member(k: &[u8]) -> Option<MemberKey> {
     Some(MemberKey(k.try_into().ok()?))
 }
 
+/// Adds one row of the hand packs' table. `None` if it doesn't decode.
+fn add_pack(to: &mut crate::input::InputTables, k: &[u8], v: &[u8]) -> Option<()> {
+    // A player body's pack (8.2): the id then a tag byte.
+    if k.len() == 17 {
+        let id = key_id(&k[..16])?;
+        match k[16] {
+            crate::player::KEY_BODY_HAND => {
+                to.body_packs.insert(id, crate::player::decode_body_pack(v)?);
+            }
+            crate::player::KEY_MOVE => {
+                to.moves.insert(id, crate::player::decode_move_pack(v)?);
+            }
+            crate::player::KEY_GROUND => {
+                to.grounds.insert(id, crate::player::decode_ground(v)?);
+            }
+            crate::player::KEY_FINGERS => {
+                let s: crate::fingers::FingerSet = v.try_into().ok()?;
+                // The table holds only sets, never the empty one (it ends a hand's fingers).
+                if !crate::fingers::set_valid(&s) || s == crate::fingers::FINGERS_END {
+                    return None;
+                }
+                to.fingers.insert(id, s);
+            }
+            _ => return None,
+        }
+        return Some(());
+    }
+    let mut r = Rd(v);
+    let stamp = Frame(r.u64()?);
+    let hold = r.u8()?;
+    let n = r.u32()?;
+    let mut poses = Vec::new();
+    for _ in 0..n {
+        let pos = r.pos()?;
+        let rot = [r.f32()?, r.f32()?, r.f32()?, r.f32()?];
+        let grip = r.f32()?;
+        let engaged = match r.u8()? {
+            0 => false,
+            1 => true,
+            _ => return None,
+        };
+        poses.push(HandPose { pos, rot, grip, engaged, fingers: None });
+    }
+    // Its finger section, if any of its poses carries a set.
+    if !r.0.is_empty() {
+        let (sets, used) = crate::fingers::read_section(r.0, poses.len())?;
+        for (q, f) in poses.iter_mut().zip(sets) {
+            q.fingers = f;
+        }
+        r.0 = &r.0[used..];
+    }
+    r.end()?;
+    to.packs.insert(key_id(k)?, Pack { stamp, poses, hold });
+    Some(())
+}
+
 impl World {
     /// Rung 2's and a joiner's world-model part (6.5; pe-replica's `WorldModel::import`): this world patched from
     /// `import`'s records at the cut's frame, every record checked against `import.target_root` before anything is
@@ -369,6 +447,17 @@ impl World {
         let mut tables: Vec<(u8, &Record)> = Vec::new();
         let mut physics_leaf = None;
         let mut config = None;
+        // Of each table whose rows go with their objects, what it has now of those that come or go (the tree by cell).
+        let mut rows_now: BTreeMap<u8, BTreeMap<ObjectId, RowsNow<'_>>> = BTreeMap::new();
+        for k in &import.absent {
+            match k {
+                LeafKey::Placed(id) => {
+                    WITH_OBJECT.iter().for_each(|t| drop(rows_now.entry(*t).or_default().insert(*id, Vec::new())));
+                }
+                LeafKey::Rows { table, id } => drop(rows_now.entry(*table).or_default().insert(*id, Vec::new())),
+                _ => {}
+            }
+        }
         for (i, rec) in import.records.iter().enumerate() {
             match rec.key {
                 LeafKey::Object(id) => {
@@ -377,7 +466,30 @@ impl World {
                     if let Node::Domain { physics, .. } = dom {
                         physics_leaf = Some(physics);
                     }
-                    raw_objects.push((i, id, rec));
+                    raw_objects.push((i, id, &rec.bytes[..]));
+                }
+                LeafKey::Placed(id) => {
+                    let dom = check_placed(target, domain, rec).ok_or(ImportError::BadProof(i))?;
+                    if let Node::Domain { physics, .. } = dom {
+                        physics_leaf = Some(physics);
+                    }
+                    let (own, rows) = pe_seams::placed::read_record(&rec.bytes).ok_or(ImportError::BadProof(i))?;
+                    raw_objects.push((i, id, own));
+                    for t in WITH_OBJECT {
+                        let now = match rows.iter().find(|r| r.0 == t) {
+                            Some((_, rows)) => rows_of_one(t, id, rows).ok_or(ImportError::BadProof(i))?,
+                            None => Vec::new(),
+                        };
+                        rows_now.entry(t).or_default().insert(id, now);
+                    }
+                    if rows.iter().any(|(t, _)| !WITH_OBJECT.contains(t)) {
+                        return Err(ImportError::BadProof(i));
+                    }
+                }
+                LeafKey::Rows { table, id } => {
+                    check_placed(target, domain, rec).ok_or(ImportError::BadProof(i))?;
+                    let now = rows_of_one(table, id, &rec.bytes).ok_or(ImportError::BadProof(i))?;
+                    rows_now.entry(table).or_default().insert(id, now);
                 }
                 LeafKey::Table(t) if (t as usize) < table::COUNT => {
                     check_table(target, t, &rec.bytes, &rec.proof).ok_or(ImportError::BadProof(i))?;
@@ -424,8 +536,8 @@ impl World {
             base.script_ids = Arc::new(assets);
         }
         let mut objects = Vec::new();
-        for (i, id, rec) in raw_objects {
-            let o = decode_object(&base, &rec.bytes).filter(|o| o.id == id).ok_or(ImportError::BadProof(i))?;
+        for (i, id, bytes) in raw_objects {
+            let o = decode_object(&base, bytes).filter(|o| o.id == id).ok_or(ImportError::BadProof(i))?;
             objects.push((i, o));
         }
         let has_body = |w: &World, id| w.store.get_raw(ids::RIGID_BODY, id).is_some();
@@ -436,7 +548,7 @@ impl World {
                 }
             }
             for k in &import.absent {
-                if let LeafKey::Object(id) = k
+                if let LeafKey::Object(id) | LeafKey::Placed(id) = k
                     && has_body(self, *id)
                 {
                     return Err(ImportError::NeedsPhysicsImage(*id));
@@ -465,11 +577,12 @@ impl World {
         }
         for k in &import.absent {
             match k {
-                LeafKey::Object(id) => {
+                LeafKey::Object(id) | LeafKey::Placed(id) => {
                     w.store.import_remove(*id);
                 }
                 LeafKey::Table(t) => w.clear_table(*t),
-                LeafKey::Physics(_) | LeafKey::Config => {}
+                // With the rows, below.
+                LeafKey::Rows { .. } | LeafKey::Physics(_) | LeafKey::Config => {}
             }
         }
         for (i, o) in &objects {
@@ -484,6 +597,11 @@ impl World {
             }
             let i = import.records.iter().position(|r| std::ptr::eq(r, rec)).unwrap_or(0);
             w.import_table(t, &rec.bytes).ok_or(ImportError::BadProof(i))??;
+        }
+        for (t, now) in rows_now {
+            for (id, rows) in now {
+                w.set_rows(t, id, &rows).ok_or(ImportError::BadProof(import.records.len()))?;
+            }
         }
         // The members' rights and the table that gives them are two tables of one thing.
         if !w.members.iter().map(|(k, p)| (*k, *p)).eq(w.gov.all_rights()) {
@@ -575,32 +693,20 @@ impl World {
     /// The table rows keyed by `ids` become `from`'s (L4 (b): a masked job's handover, and a join's refresh, take a
     /// leaf-side object's table rows from P0's world or the rewind's keyframe along with its record). For each table
     /// whose rows name objects ([`crate::tree::TABLE_SIDES`]): this world's rows naming one of `ids` go, `from`'s
-    /// rows naming one of them come in, and every other row stays. Each changed table is rebuilt from its entries
-    /// through the import decoder, so it holds exactly what `from`'s rows say. `from` must be another state of the
+    /// rows naming one of them come in, and every other row stays, unread ([`World::set_rows`]). They go through the import
+    /// decoder, so the tables hold exactly what `from`'s rows say. `from` must be another state of the
     /// same world, as for [`World::copy_objects_from`]; refused, with this world unchanged, for another registry
     /// (`RootMismatch`) or a table that doesn't decode (`BadProof`, the table's index).
     pub fn copy_table_rows_from(&mut self, from: &World, ids: &[ObjectId]) -> Result<(), ImportError> {
         if self.store.registry().iter().map(|d| d.id()).ne(from.store.registry().iter().map(|d| d.id())) {
             return Err(mismatch());
         }
-        let ids: std::collections::BTreeSet<ObjectId> = ids.iter().copied().collect();
         let mut w = self.clone();
-        for (t, side) in crate::tree::TABLE_SIDES.iter().enumerate() {
-            let crate::tree::TableSide::Object(f) = side else { continue };
-            let t = t as u8;
-            let named = |k: &[u8]| f(k).is_some_and(|o| ids.contains(&o));
-            let ours = self.table_entries(t);
-            let theirs = from.table_entries(t);
-            let mut entries: Vec<(Vec<u8>, Vec<u8>)> = ours.iter().filter(|(k, _)| !named(k)).cloned().collect();
-            entries.extend(theirs.into_iter().filter(|(k, _)| named(k)));
-            entries.sort();
-            if entries == ours {
-                continue;
-            }
-            match w.import_table(t, &crate::tree::table_record(&entries)) {
-                Some(Ok(())) => {}
-                Some(Err(e)) => return Err(e),
-                None => return Err(ImportError::BadProof(t as usize)),
+        for t in crate::tree::object_tables() {
+            for &id in ids {
+                let theirs = from.rows_naming(t, id);
+                let theirs: Vec<(&[u8], &[u8])> = theirs.iter().map(|(k, v)| (&k[..], &v[..])).collect();
+                w.set_rows(t, id, &theirs).ok_or(ImportError::BadProof(usize::from(t)))?;
             }
         }
         *self = w;
@@ -635,16 +741,113 @@ impl World {
         }
     }
 
+    /// Gives `id` exactly `rows` in table `t`, one whose rows name an object; for the zero id those that name none, a whole
+    /// component's mode. Nothing is read or written of any other object's. `None` if they don't decode: the table may be half
+    /// written then.
+    fn set_rows(&mut self, t: u8, id: ObjectId, rows: &[(&[u8], &[u8])]) -> Option<()> {
+        let ours = self.rows_naming(t, id);
+        if ours.iter().map(|(k, v)| (&k[..], &v[..])).eq(rows.iter().copied()) {
+            return Some(());
+        }
+        if !ours.is_empty() {
+            self.drop_rows(t, id);
+        }
+        self.add_rows(t, rows)
+    }
+
+    /// Takes out what table `t` has of `id`, as [`World::set_rows`] has it.
+    fn drop_rows(&mut self, t: u8, id: ObjectId) {
+        match t {
+            table::CLAIMS => {
+                Arc::make_mut(&mut self.claims).remove(&id);
+            }
+            table::COOLDOWNS => Arc::make_mut(&mut self.inputs).cooldowns.retain(|(_, o), _| *o != id),
+            table::TOMBSTONES => {
+                Arc::make_mut(&mut self.tombstones).remove(&id);
+            }
+            table::HAND_PACKS => {
+                let i = Arc::make_mut(&mut self.inputs);
+                i.packs.remove(&id);
+                i.body_packs.remove(&id);
+                i.moves.remove(&id);
+                i.grounds.remove(&id);
+                i.fingers.remove(&id);
+            }
+            table::FIELD_MODES => {
+                Arc::make_mut(&mut self.per_player).modes.drop_of((id != ObjectId::NONE).then_some(id))
+            }
+            table::FEED => Arc::make_mut(&mut self.per_player).feed.drop_object(id),
+            STATICS | GROUPS => self.bodies.set(t, id, None),
+            _ => {}
+        }
+    }
+
+    /// Adds `rows` to table `t`, one whose rows name an object. `None` if one doesn't decode.
+    fn add_rows(&mut self, t: u8, rows: &[(&[u8], &[u8])]) -> Option<()> {
+        match t {
+            table::CLAIMS => {
+                let claims = Arc::make_mut(&mut self.claims);
+                for (k, v) in rows {
+                    let mut r = Rd(v);
+                    let c = Claim {
+                        hand: r.id()?,
+                        member: MemberKey(r.arr()?),
+                        since: Frame(r.u64()?),
+                        until: Frame(r.u64()?),
+                    };
+                    r.end()?;
+                    claims.insert(key_id(k)?, c);
+                }
+            }
+            table::COOLDOWNS => {
+                let cooldowns = &mut Arc::make_mut(&mut self.inputs).cooldowns;
+                for (k, v) in rows {
+                    if k.len() != 48 {
+                        return None;
+                    }
+                    let until = Frame(u64::from_le_bytes((*v).try_into().ok()?));
+                    cooldowns.insert((key_member(&k[..32])?, key_id(&k[32..])?), until);
+                }
+            }
+            table::TOMBSTONES => {
+                for (k, v) in rows {
+                    let id = key_id(k)?;
+                    let stone = self.read_tombstone(id, v)?;
+                    Arc::make_mut(&mut self.tombstones).insert(id, stone);
+                }
+            }
+            table::HAND_PACKS => {
+                let i = Arc::make_mut(&mut self.inputs);
+                rows.iter().try_for_each(|(k, v)| add_pack(i, k, v))?;
+            }
+            table::FIELD_MODES => {
+                let rows = crate::per_player::Tables::modes_from(rows)?;
+                Arc::make_mut(&mut self.per_player).modes.add(rows);
+            }
+            table::FEED => {
+                let rows = crate::per_player::Tables::feed_from(rows)?;
+                Arc::make_mut(&mut self.per_player).feed.add(rows);
+            }
+            STATICS | GROUPS => {
+                for (k, v) in rows {
+                    self.bodies.set(t, key_id(k)?, Some(Hash((*v).try_into().ok()?)));
+                }
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+
     /// Replaces table `t` from its record. `None` if the record does not decode, or is not a branch record a world
     /// could hold (the lines table, [`crate::branch`]). The registry is applied by `import` itself.
     fn import_table(&mut self, t: u8, bytes: &[u8]) -> Option<Result<(), ImportError>> {
         let entries = table_entries(bytes)?;
+        if matches!(TABLE_SIDES.get(usize::from(t))?, TableSide::Object(_)) {
+            self.clear_table(t);
+            return self.add_rows(t, &entries).map(Ok);
+        }
         match t {
             table::LINES => self.branch = Arc::new(crate::branch::BranchTable::from_entries(&entries)?),
-            table::FIELD_MODES => {
-                Arc::make_mut(&mut self.per_player).modes = crate::per_player::Tables::modes_from(&entries)?
-            }
-            table::FEED => Arc::make_mut(&mut self.per_player).feed = crate::per_player::Tables::feed_from(&entries)?,
             table::CYCLE_PINS => self.cycle_pins = Arc::new(crate::cycle_pins::from_entries(&entries)?),
             table::GUESTS => self.guests = Arc::new(crate::guests::Guests::from_entries(&entries)?),
             table::MODULES => {
@@ -678,106 +881,6 @@ impl World {
                 self.members_before = None;
             }
             table::ROLES => self.gov = Arc::new(pe_seams::GovTable::from_rows(entries)?),
-            table::CLAIMS => {
-                let mut m = BTreeMap::new();
-                for (k, v) in entries {
-                    let mut r = Rd(v);
-                    let c = Claim {
-                        hand: r.id()?,
-                        member: MemberKey(r.arr()?),
-                        since: Frame(r.u64()?),
-                        until: Frame(r.u64()?),
-                    };
-                    r.end()?;
-                    m.insert(key_id(k)?, c);
-                }
-                self.claims = Arc::new(m);
-            }
-            table::COOLDOWNS => {
-                let mut m = BTreeMap::new();
-                for (k, v) in entries {
-                    if k.len() != 48 {
-                        return None;
-                    }
-                    let until = Frame(u64::from_le_bytes(v.try_into().ok()?));
-                    m.insert((key_member(&k[..32])?, key_id(&k[32..])?), until);
-                }
-                Arc::make_mut(&mut self.inputs).cooldowns = m;
-            }
-            table::TOMBSTONES => {
-                let mut m = crate::stones::Stones::default();
-                for (k, v) in entries {
-                    let id = key_id(k)?;
-                    m.insert(id, self.read_tombstone(id, v)?);
-                }
-                self.tombstones = Arc::new(m);
-            }
-            table::HAND_PACKS => {
-                let mut m = BTreeMap::new();
-                let mut bodies = BTreeMap::new();
-                let mut moves = BTreeMap::new();
-                let mut grounds = BTreeMap::new();
-                let mut fingers = BTreeMap::new();
-                for (k, v) in entries {
-                    // A player body's pack (8.2): the id then a tag byte.
-                    if k.len() == 17 {
-                        let id = key_id(&k[..16])?;
-                        match k[16] {
-                            crate::player::KEY_BODY_HAND => {
-                                bodies.insert(id, crate::player::decode_body_pack(v)?);
-                            }
-                            crate::player::KEY_MOVE => {
-                                moves.insert(id, crate::player::decode_move_pack(v)?);
-                            }
-                            crate::player::KEY_GROUND => {
-                                grounds.insert(id, crate::player::decode_ground(v)?);
-                            }
-                            crate::player::KEY_FINGERS => {
-                                let s: crate::fingers::FingerSet = v.try_into().ok()?;
-                                // The table holds only sets, never the empty one (it ends a hand's fingers).
-                                if !crate::fingers::set_valid(&s) || s == crate::fingers::FINGERS_END {
-                                    return None;
-                                }
-                                fingers.insert(id, s);
-                            }
-                            _ => return None,
-                        }
-                        continue;
-                    }
-                    let mut r = Rd(v);
-                    let stamp = Frame(r.u64()?);
-                    let hold = r.u8()?;
-                    let n = r.u32()?;
-                    let mut poses = Vec::new();
-                    for _ in 0..n {
-                        let pos = r.pos()?;
-                        let rot = [r.f32()?, r.f32()?, r.f32()?, r.f32()?];
-                        let grip = r.f32()?;
-                        let engaged = match r.u8()? {
-                            0 => false,
-                            1 => true,
-                            _ => return None,
-                        };
-                        poses.push(HandPose { pos, rot, grip, engaged, fingers: None });
-                    }
-                    // Its finger section, if any of its poses carries a set.
-                    if !r.0.is_empty() {
-                        let (sets, used) = crate::fingers::read_section(r.0, poses.len())?;
-                        for (q, f) in poses.iter_mut().zip(sets) {
-                            q.fingers = f;
-                        }
-                        r.0 = &r.0[used..];
-                    }
-                    r.end()?;
-                    m.insert(key_id(k)?, Pack { stamp, poses, hold });
-                }
-                let t = Arc::make_mut(&mut self.inputs);
-                t.packs = m;
-                t.body_packs = bodies;
-                t.moves = moves;
-                t.grounds = grounds;
-                t.fingers = fingers;
-            }
             table::PUSH_WINDOWS => {
                 let mut m = BTreeMap::new();
                 for (k, v) in entries {

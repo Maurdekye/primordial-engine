@@ -210,6 +210,8 @@ pub struct World {
     pub(crate) steps_before: u64,
     /// The domain's `physics_global` record, from the last `write_physics` (replica.md 3.4).
     pub(crate) physics_global: Hash,
+    /// The hashes it is made of, but for the settings', for the root by cell.
+    pub(crate) bodies: crate::tree::Bodies,
     /// The cut whose bodies' speeds the `BodyState` rows hold without that cut's digests ([`World::write_motion`]). Not
     /// state: no root, save or import takes it. A clone carries it, so a save restored later knows what its rows hold.
     pub(crate) motion_at: Option<Frame>,
@@ -248,6 +250,8 @@ pub struct World {
     pub(crate) cut_base: Option<Arc<crate::tree::CutBase>>,
     /// The last tree built of this world or a clone of it, on any thread. Not state: it only saves work.
     pub(crate) last_tree: crate::tree::LastTree,
+    /// The root goes by cell ([`World::go_by_cell`]).
+    pub(crate) by_cell: bool,
     /// The per-player tables (logic.md 7.4): field modes and the feed of published values.
     pub(crate) per_player: Arc<crate::per_player::Tables>,
     /// The pinned cycle breaks (logic.md 3.5): where a cycle of script reads is cut.
@@ -320,6 +324,7 @@ impl World {
             player_kind: crate::player::PlayerKind::Walked,
             steps_before: 0,
             physics_global: Hash::ZERO,
+            bodies: Default::default(),
             motion_at: None,
             rows_of: None,
             brought_back: Arc::default(),
@@ -336,6 +341,7 @@ impl World {
             stage_start: None,
             cut_base: None,
             last_tree: Default::default(),
+            by_cell: true,
             per_player: Arc::default(),
             cycle_pins: Arc::default(),
             guests: Arc::default(),

@@ -223,8 +223,11 @@ pub fn replay_with(
         roots.push((f, replica.grid_root(Frame(f)).ok_or_else(|| "not kept".to_string())));
     }
     let at_root = roots.last().filter(|r| r.0 == at).and_then(|r| r.1.clone().ok());
-    let ids: Vec<ObjectId> =
-        b.differing.iter().filter_map(|k| if let LeafKey::Object(o) = k { Some(*o) } else { None }).collect();
+    let ids: Vec<ObjectId> = b
+        .differing
+        .iter()
+        .filter_map(|k| if let LeafKey::Object(o) | LeafKey::Placed(o) = k { Some(*o) } else { None })
+        .collect();
     let objects = match at_root.and_then(|r| replica.tree(&r)) {
         Some(tree) => tree.object_hashes(&ids),
         None => Vec::new(),

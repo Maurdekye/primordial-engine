@@ -170,7 +170,8 @@ impl PhysicsTree {
             }
             TreePath::Statics { prefix, .. } => Some(Trie::node_at(self.statics.as_ref(), prefix)),
             TreePath::Groups { prefix, .. } => Some(Trie::node_at(self.groups.as_ref(), prefix)),
-            TreePath::World | TreePath::Tables | TreePath::Domain(_) | TreePath::Objects { .. } => None,
+            TreePath::World | TreePath::Tables | TreePath::Domain(_) => None,
+            TreePath::Objects { .. } | TreePath::Placed { .. } => None,
         }
     }
 
@@ -431,6 +432,16 @@ impl PhysicsWorld {
     pub fn physics_hash(&self) -> Result<Digest, PhysicsError> {
         self.not_parked()?;
         self.physics_hash_without(&[])
+    }
+
+    /// [`Self::physics_hash`] as the tree it is the root of, made anew from the live world: a saved state's
+    /// ([`crate::GroupedImage::physics_tree`]) costs what differs, this one the whole world.
+    pub fn physics_tree(&self) -> Result<PhysicsTree, PhysicsError> {
+        self.not_parked()?;
+        let e = self.id_free_encoding(&[])?;
+        let statics = e.statics.iter().map(|s| (ObjectId::from_u128(s.members[0]), static_digest(s)));
+        let groups = e.groups.iter().map(digest_of).map(|g| (g.key, Hash(g.hash)));
+        Ok(PhysicsTree { world: world_digest(&e.shared), statics: Trie::new(statics), groups: Trie::new(groups) })
     }
 
     /// The shared part's records (a diagnostic for L4's masked root): static bodies, their shapes, joints between

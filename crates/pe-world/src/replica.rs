@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use pe_core::commit::Hasher;
 use pe_core::{Hash, ObjectId, Pos};
-use pe_seams::{Frame, SimRate};
+use pe_seams::{Frame, SimRate, Trie};
 use pe_sim::transform::quat_normalize;
 use pe_sim::{Component, Transform, WorldTransform};
 
@@ -227,6 +227,12 @@ impl World {
         self.put_body_states(rows);
         self.rows_written();
         self.physics_global = global;
+    }
+
+    /// The hashes of the domain's static bodies and groups, as pe-physics keeps them, for the root by cell. They go with
+    /// each [`World::write_physics`], and what differs from the last ones is all that is looked at.
+    pub fn set_bodies(&mut self, statics: Option<Arc<Trie>>, groups: Option<Arc<Trie>>) {
+        self.bodies = crate::tree::Bodies { statics, groups };
     }
 
     /// [`World::write_physics`] from the rows of `last`, a state it was written into: `rows` are the bodies whose row may be
