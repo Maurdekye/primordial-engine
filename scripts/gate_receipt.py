@@ -9,7 +9,8 @@ takes it instead of running the same audit again. Everything else in the gate ru
 
 A receipt is the text that receipt() builds, and counts only when the file holds exactly that text, byte for byte. It names
 the commit, the base, the gate's own files (by their content: gate.sh, audit_native.py, the feature policy and this file)
-and the cargo that answered (its version, and the configuration in its home folder). `check` builds the text again from
+and the cargo that answered (its version, the configuration in its home folder and in those above the export, and the
+variables that change what it picks). `check` builds the text again from
 what is there now, so any difference means no receipt: another commit, another base, a gate changed since, a rustup
 update, a file cut short. The running gate.sh must also be the base's own, so that a gate somebody is editing leaves none.
 
@@ -65,6 +66,16 @@ def receipt(gitdir, commit, base, gate, code, export):
     lines += ["cargo: " + line for line in ask(["cargo", "-Vv"], export).splitlines()]
     home = os.environ.get("CARGO_HOME") or os.path.join(os.path.expanduser("~"), ".cargo")
     lines += [f"cargo home {name} {blob(os.path.join(home, name))}" for name in ("config", "config.toml")]
+    # Cargo also reads the configuration of every folder above, and these variables can change what it picks for a target.
+    above = os.path.dirname(os.path.abspath(export))
+    while True:
+        found = [blob(os.path.join(above, ".cargo", name)) for name in ("config", "config.toml")]
+        lines += [f"cargo configuration above {b}" for b in found if b != "none"]
+        if os.path.dirname(above) == above:
+            break
+        above = os.path.dirname(above)
+    lines += [f"{k}={os.environ[k]!r}" for k in sorted(os.environ)
+              if k.endswith("RUSTFLAGS") or k in ("RUSTC", "CARGO_BUILD_RUSTC", "CARGO_BUILD_TARGET")]
     return ("\n".join(lines) + "\nend\n").encode()
 
 

@@ -36,7 +36,8 @@
 #      export's cargo and rustup configuration files are the base's (a committed .cargo/config.toml can name a
 #      program for cargo to run). A gate that passed in full with --base leaves a receipt in the common git folder
 #      (scripts/gate_receipt.py), and the hook, which holds main's lock, takes a receipt for exactly this commit,
-#      base and gate code in place of this step. Without one, or with any difference, it audits as ever;
+#      base and gate code in place of this step. Without one, or with any difference, it audits as ever. An audit
+#      that didn't run fails the gate, unless PE_GATE_WRAP=true asks for that by hand;
 #   4. publication check (scripts/publish_check.sh), when this clone names its term file: the tree of <rev>,
 #      and, blocking, the added lines and messages of <base>..<rev> (identities are left to the publishing step,
 #      which maps them). The terms are local files that must never be published, so hosted CI skips this step;
@@ -480,9 +481,22 @@ if [ -n "${PE_GATE_WRAP:-}" ]; then eval "wrap=($PE_GATE_WRAP)"; fi
 # The receipt of an audit that already ran (step 3 above): it is about this commit, its base and the gate's code.
 G show "$code:scripts/gate_receipt.py" > "$c/scripts/gate_receipt.py" 2> /dev/null || rm -f "$c/scripts/gate_receipt.py"
 receipt() {  # check or write
-  [ -n "$bsha" ] && [ "$code" = "$bsha" ] && [ -f "$c/scripts/gate_receipt.py" ] &&
+  echo "there is no base whose gate could vouch for it" > "$tmp/receipt.out"
+  [ -n "$bsha" ] && [ "$code" = "$bsha" ] || return 1
+  echo "${code:0:10} has no scripts/gate_receipt.py" > "$tmp/receipt.out"
+  [ -f "$c/scripts/gate_receipt.py" ] &&
     "$py" -I "$(native "$c/scripts/gate_receipt.py")" "$1" "$(native "$gitdir")" "$sha" "$bsha" "$(native "$0")" \
       "$(native "$c")" "$(native "$x")" > "$tmp/receipt.out" 2>&1
+}
+# A wrapper can end with 0 without having run anything, so each run below must also show the audit's own last line. Only
+# somebody who asks for it by hand gets by without the audit (PE_GATE_WRAP=true, as ci_push.sh does), and the gate's last
+# line then says so. The hook, which always sets PE_GATE_RECEIPT, never does: nothing lands unaudited.
+not_run() {  # what didn't run
+  if [ "${PE_GATE_WRAP:-}" = true ] && [ -z "${PE_GATE_RECEIPT:-}" ]; then
+    audited=no; echo "gate: NOTE: $1 NOT RUN, as PE_GATE_WRAP=true asks"
+  else
+    echo "gate: $1 FAIL: it did NOT RUN; PE_GATE_WRAP (git config pe.gate.wrap for the hook) ended with 0 without it"; fail=1
+  fi
 }
 audited=ran
 if [ "${PE_GATE_RECEIPT:-}" = use ]; then
@@ -503,8 +517,8 @@ if [ $audited = ran ]; then
   case $rc in
     0) if grep -q "^audit_native: PASS, 100% Rust under D1: [1-9]" "$tmp/native.out"; then
          echo "gate: native audit PASS"
-       else   # ci_push.sh asks for this (PE_GATE_WRAP=true)
-         audited=no; echo "gate: NOTE: native audit NOT RUN: PE_GATE_WRAP ended without it"
+       else
+         not_run "native audit"
        fi ;;
     1) echo "gate: native audit FAIL"; fail=1 ;;
     *) tail -20 "$tmp/native.out" | sed 's/^/gate:   /'; die "the native audit could not run (exit $rc)" ;;
@@ -533,8 +547,10 @@ elif [ -n "$ownpol" ] && [ "$ownpol" != "$basepol" ] && [ $audited != receipt ];
   else
     tail -12 "$tmp/policy.out"
   fi | sed "s|$(native "$x")/||g;s/^/gate:   /"
-  if [ $rc = 0 ]; then
+  if [ $rc = 0 ] && grep -q "^audit_native: PASS, the feature policy holds: " "$tmp/policy.out"; then
     echo "gate: the landing's own feature policy PASS"
+  elif [ $rc = 0 ]; then
+    not_run "the landing's own feature policy"
   else
     echo "gate: the landing's own feature policy FAIL (exit $rc)"; fail=1
   fi
@@ -686,4 +702,8 @@ fi
 if [ $audited = ran ] && [ -n "$bsha" ]; then
   receipt write || echo "gate: NOTE: no receipt left for the hook, which will audit again: $(tail -1 "$tmp/receipt.out" 2> /dev/null | sed 's/^gate_receipt: //')"
 fi
-echo "gate: PASS for ${sha:0:10}"
+if [ $audited = no ]; then
+  echo "gate: PASS for ${sha:0:10} EXCEPT the native audit, which did not run"
+else
+  echo "gate: PASS for ${sha:0:10}"
+fi

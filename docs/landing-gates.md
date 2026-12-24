@@ -123,6 +123,8 @@ and are never built. The secret scan of the whole history finds nothing.
     not one whose wrapper ran no audit (`PE_GATE_WRAP=true`). They are deleted after 7 days.
   * It covers the native audit and nothing else: the secret scan, the publication and process checks, tier 2 and the
     workflow check always run in the hook.
+  * An audit that didn't run fails the gate, even if its wrapper ended with 0. Only `PE_GATE_WRAP=true` by hand skips
+    it (the push to a CI branch does), and the gate's last line then says so. The hook never accepts that.
   * It guards against accidents, not against somebody who can write into the git folder. `PE_GATE_RECEIPT=off` before
     a landing makes the hook audit in full.
 * **Install gitleaks once per clone:** `bash scripts/install_gitleaks.sh`. It puts the pinned binary, checked

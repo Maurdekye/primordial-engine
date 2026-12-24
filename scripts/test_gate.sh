@@ -1204,7 +1204,7 @@ hk() { git -C "$R" -c user.name="gate test" -c user.email="gate-test@example.inv
 #     nothing else. The hook's wrapper here notes that an audit was asked for, and fails it, so a landing gets in only
 #     by its receipt. With anything different it must audit: another commit, another base, another cargo or gate, a
 #     receipt cut short or only half put in place, PE_GATE_RECEIPT=off. And no receipt comes from a gate that failed, was
-#     killed or ran no audit, nor from a gate.sh that isn't the base's.
+#     killed or ran no audit, nor from a gate.sh that isn't the base's. A landing whose audit didn't run is refused.
 rdir="$R/.git/pe-gate-receipts"
 r_ok() { pass=$((pass + 1)); echo "test_gate: ok   $1"; }
 r_bad() { bad=$((bad + 1)); echo "test_gate: BAD  $1"; sed 's/^/    /' "$2"; }
@@ -1253,6 +1253,54 @@ head -c -4 "$tmp/good-receipt" > "$rdir/$r1-$sha"
 land receipt-cut-short refused "$r1" "$sha"
 rm -f "$rdir/$r1-$sha"; cp "$tmp/good-receipt" "$rdir/$r1-$sha.1.part"
 land receipt-half-put-in-place refused "$r1" "$sha"
+# Another configuration in cargo's home folder: a copy of the real one still lets the landing in, a line more doesn't.
+cp "$tmp/good-receipt" "$rdir/$r1-$sha"; mkdir -p "$tmp/cargo-home"
+for f in config config.toml; do
+  [ ! -f "${CARGO_HOME:-$HOME/.cargo}/$f" ] || cp "${CARGO_HOME:-$HOME/.cargo}/$f" "$tmp/cargo-home/$f"
+done
+ch="$tmp/cargo-home"; if [ $win = 1 ]; then ch=$(cygpath -m "$ch"); fi
+CARGO_HOME=$ch land receipt-with-the-same-cargo-config in "$r1" "$sha"
+echo "# another line" >> "$tmp/cargo-home/config.toml"
+CARGO_HOME=$ch land receipt-not-after-another-cargo-config refused "$r1" "$sha"
+RUSTFLAGS="--cfg planted" land receipt-not-with-other-rustflags refused "$r1" "$sha"
+# A landing whose audit didn't run is refused, though the wrapper ended with 0: one that runs nothing, and `true`, which
+# only a gate run by hand may use.
+rm -rf "$rdir"; printf '#!/bin/sh\n: > "%s"\n' "$tmp/audit-asked" > "$tmp/silent.sh"
+git -C "$R" config pe.gate.wrap "sh '$tmp/silent.sh'"
+land no-landing-without-an-audit refused "$r1" "$sha"
+grep -q "^gate: native audit FAIL: it did NOT RUN" "$tmp/no-landing-without-an-audit.log" ||
+  r_bad "no-landing-without-an-audit says why" "$tmp/no-landing-without-an-audit.log"
+git -C "$R" config pe.gate.wrap true
+hk update-ref refs/heads/main "$r1" > "$tmp/hook-true.log" 2>&1; rc=$?
+if [ $rc != 0 ] && [ "$(g rev-parse main)" = "$sha" ] && grep -q "^gate: native audit FAIL: it did NOT RUN" "$tmp/hook-true.log"; then
+  r_ok "no-landing-with-the-wrapper-true"
+else r_bad "no-landing-with-the-wrapper-true (exit $rc)" "$tmp/hook-true.log"; fi
+g update-ref refs/heads/main "$sha"
+# A landing that changes the feature policy: its receipt covers the check of its own policy too, and there is no receipt,
+# nor a PASS, if that check didn't run. The stand-in answers both runs, or only the audit's.
+g checkout -q -b r-policy "$sha"; echo "# a comment more" >> "$R/scripts/feature_policy.txt"; commit -m "receipt test: the policy changes"
+g checkout -q main; rp=$(g rev-parse r-policy)
+cat > "$tmp/half.sh" << EOF
+#!/bin/sh
+case "\$*" in *--policy-only*) exit 0 ;; esac
+sh "$tmp/says-pass.sh"
+EOF
+cat > "$tmp/both.sh" << EOF
+#!/bin/sh
+case "\$*" in
+  *--policy-only*) echo "audit_native: PASS, the feature policy holds: 1 shipped crate(s) checked against 1 forbidden feature(s)" ;;
+  *) sh "$tmp/says-pass.sh" ;;
+esac
+EOF
+(cd "$R" && PE_GATE_WRAP="sh '$tmp/half.sh'" bash scripts/gate.sh --base main r-policy) > "$tmp/r-half.log" 2>&1; rc=$?
+if [ $rc = 1 ] && [ -z "$(ls -A "$rdir" 2> /dev/null)" ] &&
+   grep -q "^gate: the landing's own feature policy FAIL: it did NOT RUN" "$tmp/r-half.log" &&
+   ! grep -q "own feature policy PASS" "$tmp/r-half.log"; then r_ok "policy-check-that-did-not-run-fails"
+else r_bad "policy-check-that-did-not-run-fails (exit $rc)" "$tmp/r-half.log"; fi
+(cd "$R" && PE_GATE_WRAP="sh '$tmp/both.sh'" bash scripts/gate.sh --base main r-policy) > "$tmp/r-both.log" 2>&1
+grep -q "own feature policy PASS" "$tmp/r-both.log" || r_bad "policy-check-by-hand" "$tmp/r-both.log"
+git -C "$R" config pe.gate.wrap "sh '$tmp/no-audit.sh'"
+land receipt-covers-a-changed-policy in "$rp" "$sha"
 g update-ref refs/heads/main "$sha"
 none() {  # name, wanted exit (or "killed"), the wrapper, the commit, [a gate.sh to run as the base's]: it leaves no receipt
   local rc
@@ -1269,6 +1317,9 @@ else r_bad "receipt-control" "$tmp/r-says.log"; fi
 none no-receipt-after-a-failed-audit 1 "sh '$tmp/says-fail.sh'" r1
 none no-receipt-after-another-failure 1 "sh '$tmp/says-pass.sh'" leak
 none no-receipt-without-an-audit 0 true r1
+grep -q "^gate: PASS for .* EXCEPT the native audit, which did not run" "$tmp/no-receipt-without-an-audit.log" ||
+  r_bad "no-receipt-without-an-audit says so in its last line" "$tmp/no-receipt-without-an-audit.log"
+none no-pass-from-a-wrapper-that-ran-nothing 1 "sh '$tmp/silent.sh'" r1
 none no-receipt-after-a-kill killed "sh '$tmp/killed.sh'" r1
 { git -C "$R" show "$sha:scripts/gate.sh"; echo "# edited"; } > "$tmp/edited-gate.sh"
 none no-receipt-from-an-edited-gate 0 "sh '$tmp/says-pass.sh'" r1 "$tmp/edited-gate.sh"
