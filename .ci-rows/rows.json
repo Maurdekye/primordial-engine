@@ -1,0 +1,124 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "a43d9d1653fa61b33a1a44cbde6fa3a5e420b2aa",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-api",
+    "--lib",
+    "--",
+    "--exact",
+    "pages::tests::a_list_nobody_goes_on_with_is_given_up"
+   ],
+   "fails": [
+    "pages::tests::a_list_nobody_goes_on_with_is_given_up"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "833d02732b7a2dd98627d3aa3391b7f9474456af",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-api",
+    "--lib",
+    "--",
+    "--exact",
+    "pages::tests::the_list_being_read_stays"
+   ],
+   "fails": [
+    "pages::tests::the_list_being_read_stays"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "5bda3654250a61cfe3b17f7c809f669c52d669ff",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-api",
+    "--lib",
+    "--",
+    "--exact",
+    "pages::tests::the_list_being_read_stays"
+   ],
+   "fails": [
+    "pages::tests::the_list_being_read_stays"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "8e1e464e13a4aa669236784b8b7fd928426c972d",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-api",
+    "--lib",
+    "--",
+    "--exact",
+    "api::tests::a_list_is_read_to_its_end_though_its_frame_was_corrected"
+   ],
+   "fails": [
+    "api::tests::a_list_is_read_to_its_end_though_its_frame_was_corrected"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "7ed1367d6a3822660411497825f53abae3d9fe3f",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-api",
+    "--lib",
+    "--",
+    "--exact",
+    "api::tests::what_is_switched_off_is_listed_only_on_request"
+   ],
+   "fails": [
+    "api::tests::what_is_switched_off_is_listed_only_on_request"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 6",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "03ac1efed1f60513782465326cb4bf31758f3b8b",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-api",
+    "--lib",
+    "--",
+    "--exact",
+    "api::tests::what_is_switched_off_is_listed_only_on_request"
+   ],
+   "fails": [
+    "api::tests::what_is_switched_off_is_listed_only_on_request"
+   ],
+   "patch": "t6.patch"
+  }
+ ]
+}

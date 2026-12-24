@@ -60,9 +60,11 @@ pub mod table {
     pub const FEED: u8 = 10;
     /// Pinned cycle breaks (logic.md 3.5).
     pub const CYCLE_PINS: u8 = 11;
+    /// The agreed table of roles (pe-seams' `GovTable::rows`): [`GOVERNANCE`] has the rights it gives each member.
+    pub const ROLES: u8 = 12;
     /// How much guests have made (7.8a).
-    pub const GUESTS: u8 = 12;
-    pub const COUNT: usize = 13;
+    pub const GUESTS: u8 = 13;
+    pub const COUNT: usize = 14;
 }
 
 /// One table: its entries as (key bytes, value bytes), in key order.
@@ -107,6 +109,8 @@ pub const TABLE_SIDES: [TableSide; table::COUNT] = [
     // FEED: object ‖ component ‖ field ‖ member.
     TableSide::Object(key_object),
     // CYCLE_PINS: script asset ‖ component ‖ system and field names.
+    TableSide::NoObject,
+    // ROLES: a player, or the roles and the matrix.
     TableSide::NoObject,
     // GUESTS: a maker, or a cube. Whatever takes over objects settles it (`World::settle_guests`).
     TableSide::NoObject,
@@ -749,7 +753,7 @@ fn record_in(store: &pe_sim::SimStore, id: ObjectId) -> Option<Vec<u8>> {
 
 /// An object's leaf hash in `store`, from its rows alone.
 pub(crate) fn leaf_in(store: &pe_sim::SimStore, id: ObjectId) -> Option<Hash> {
-    record_in(store, id).map(|r| Hash::of("pe.obj", &r))
+    record_in(store, id).map(|r| pe_seams::object_hash(&r))
 }
 
 impl World {
@@ -971,6 +975,7 @@ impl World {
                     e.push((k.0.to_vec(), p.to_le_bytes().to_vec()));
                 }
             }
+            table::ROLES => e = self.gov.rows(),
             table::CLAIMS | table::COOLDOWNS | table::TOMBSTONES | table::HAND_PACKS | table::FEED => {
                 e = self.object_tables().rows(index);
             }
@@ -1393,6 +1398,8 @@ impl Tree for WorldTree<'_> {
 
     fn export(&self, keys: &[LeafKey]) -> Vec<Record> {
         let mut out = Vec::new();
+        let (world, tables, domain) =
+            (Arc::new(self.world_node()), Arc::new(self.tables_node()), Arc::new(self.domain_node()));
         for &key in keys {
             match key {
                 LeafKey::Object(id) => {
@@ -1402,16 +1409,16 @@ impl Tree for WorldTree<'_> {
                     if trie.covering(&Nibbles::of_id(id), &mut path).is_none() {
                         continue;
                     }
-                    let mut proof = vec![self.world_node(), self.domain_node()];
-                    proof.extend(path.iter().map(|t| t.node()));
+                    let mut proof = vec![world.clone(), domain.clone()];
+                    proof.extend(path.iter().map(|t| Arc::new(t.node())));
                     out.push(Record { key, bytes: bytes.into(), proof });
                 }
                 LeafKey::Table(i) if (i as usize) < table::COUNT => {
                     let bytes = table_record(&self.world.table_entries(i));
-                    out.push(Record { key, bytes: bytes.into(), proof: vec![self.world_node(), self.tables_node()] });
+                    out.push(Record { key, bytes: bytes.into(), proof: vec![world.clone(), tables.clone()] });
                 }
                 LeafKey::Config => {
-                    out.push(Record { key, bytes: self.world.config_bytes().into(), proof: vec![self.world_node()] });
+                    out.push(Record { key, bytes: self.world.config_bytes().into(), proof: vec![world.clone()] });
                 }
                 LeafKey::Table(_) | LeafKey::Physics(_) => {}
             }
@@ -1611,6 +1618,8 @@ fn table_read(index: u8, key: &[u8]) -> Option<Read> {
         table::REGISTRY => Read::Registry(comp(key)?),
         table::MODULES => Read::Module(k32(key)?),
         table::GOVERNANCE => Read::Member(member(key)?),
+        table::ROLES if key == pe_seams::RULES_KEY => Read::Roles,
+        table::ROLES => Read::Member(member(key)?),
         table::PUSH_WINDOWS => Read::Push(member(key)?),
         table::CLAIMS => Read::Claim(id(key)?),
         table::TOMBSTONES => Read::Exists(id(key)?),
@@ -1702,7 +1711,7 @@ mod table_row_tests {
             crate::apply::tombstone_of(&w.store, o, EntryRef(Hash([n as u8; 32])), Frame(n), Frame(n + 99), None, 0);
         Arc::make_mut(&mut w.tombstones).insert(o, stone);
         let pp = Arc::make_mut(&mut w.per_player);
-        let c = crate::components::ids::APPEARANCE;
+        let c = crate::components::ids::STANDARD;
         pp.modes.insert(
             ModeKey { component: c, field: 0, object: Some(o) },
             ModeRow { mode: Mode::Decoupled, selector: Selector::Latest },
@@ -1924,7 +1933,7 @@ mod table_row_tests {
         Arc::make_mut(&mut x.claims).remove(&c);
         Arc::make_mut(&mut x.inputs).grounds.remove(&c);
         rows_for(&mut x, a, c, 7);
-        let mode = ModeKey { component: crate::components::ids::APPEARANCE, field: 0, object: Some(a) };
+        let mode = ModeKey { component: crate::components::ids::RENDERER, field: 0, object: Some(a) };
         let row = ModeRow { mode: Mode::Decoupled, selector: Selector::Any };
         Arc::make_mut(&mut x.per_player).modes.insert(mode, row);
         let changed = x.object_rows_changed_since(&w);
@@ -1959,7 +1968,7 @@ mod table_row_tests {
         rows_for(&mut w, a, b, 3);
         assert_ne!(same(&w, "c's too, and a's changed"), one);
 
-        let component = crate::components::ids::APPEARANCE;
+        let component = crate::components::ids::STANDARD;
         let wide = ModeKey { component, field: 1, object: None };
         let row = |selector| ModeRow { mode: Mode::Decoupled, selector };
         let mut roots = BTreeSet::from([same(&w, "as it was")]);
@@ -2082,7 +2091,7 @@ mod table_row_tests {
                 ObjectId::from_u128(u128::from_le_bytes(Hash::of("t", &i.to_le_bytes()).0[..16].try_into().unwrap()))
             };
             let value = |i: u64, v: u8| {
-                let key = FeedKey { object: id(i), component: crate::components::ids::APPEARANCE, field: 0, member: M };
+                let key = FeedKey { object: id(i), component: crate::components::ids::RENDERER, field: 0, member: M };
                 (key, FeedValue { value: vec![v; 4], frame: Frame(1), index: 1 })
             };
             let mut w = World::new(0, BlobStore::default());
@@ -2173,7 +2182,7 @@ mod table_row_tests {
 #[cfg(test)]
 mod unit_tests {
     use super::*;
-    use crate::components::{Shape, engine_registry, ids};
+    use crate::components::{Collider, engine_registry, ids};
     use pe_sim::{Component, FieldDesc};
 
     /// The root that starts from the last tree is the one made anew: after a write, a new object and one gone, for a clone
@@ -2217,10 +2226,10 @@ mod unit_tests {
     fn units_are_hashed() {
         let r = engine_registry();
         let units = |c| r.get(c).unwrap().fields().iter().map(|f| (f.name.clone(), f.unit.clone())).collect::<Vec<_>>();
-        assert!(units(ids::SHAPE).contains(&("density".into(), "kg/m^3".into())));
+        assert!(units(ids::COLLIDER).contains(&("density".into(), "kg/m^3".into())));
         assert!(units(ComponentId::TRANSFORM).contains(&("pos".into(), "m".into())));
-        assert!(units(ids::APPEARANCE).iter().all(|(_, u)| u.is_empty()));
-        let shape = Shape::desc();
+        assert!(units(ids::STANDARD).iter().all(|(_, u)| u.is_empty()));
+        let shape = Collider::desc();
         let bare = ComponentDesc::new(
             shape.id(),
             shape.name(),

@@ -520,17 +520,31 @@ impl Store {
             | Pick::Before { content: c, .. } => c.strip_settings(),
             Pick::New | Pick::Over(_) => 0,
         };
-        // A file with a part this build can't read, such as its scripts, is kept as it is before anything goes over it: the
-        // next save, here or by an object kept from another domain, won't have that part.
-        let unread = match &pick {
-            Pick::Current(c) if !c.unread.is_empty() => Some(CONTENT),
-            Pick::Older { name, content: c, .. } if !c.unread.is_empty() => Some(name.as_str()),
+        // The file is kept as it is before anything goes over it if this build can't read a part of it, such as its scripts:
+        // the next save, here or by an object kept from another domain, won't have that part. And if it is from before this
+        // build's components, with a value in it that no object may have now, put right as it was read.
+        let changed = match &pick {
+            Pick::Current(c) => Some((CONTENT, c)),
+            Pick::Older { name, content: c, .. } => Some((name.as_str(), c)),
             _ => None,
         };
-        if write && let Some(from) = unread {
-            let kept = self.keep_aside(from, "whole")?;
-            crate::err!("home: a part of {from} can't be read here; kept as {}", kept.display());
-        }
+        let changed = changed.filter(|(_, c)| c.corrected > 0 || !c.unread.is_empty());
+        let corrected = match changed {
+            Some((from, c)) if write => {
+                let kept = self.keep_aside(from, "whole")?;
+                if !c.unread.is_empty() {
+                    crate::err!("home: a part of {from} can't be read here; kept as {}", kept.display());
+                }
+                (c.corrected > 0).then(|| {
+                    let n = c.corrected;
+                    let kept = kept.display();
+                    format!(
+                        "put {n} of its objects right, which held a value they can't have now; {from} is kept as {kept}"
+                    )
+                })
+            }
+            _ => None,
+        };
         let mut settings = match fs::read_to_string(self.dir.join(SETTINGS)) {
             Ok(t) => Settings::decode(&t),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -595,6 +609,10 @@ impl Store {
                 (c, format!("{aside}; no older save did either: started over in the courtyard"))
             }
         };
+        if let Some(corrected) = corrected {
+            note.push_str("; ");
+            note.push_str(&corrected);
+        }
         if settings_rows > 0 {
             note.push_str(&format!("; left another domain's settings out of {settings_rows} of its objects"));
         }
@@ -737,7 +755,7 @@ impl Store {
                     let one = self.bytes(&self.dir.join(format!("{file}.1"))).ok();
                     let one = one.and_then(|b| growing::decode(&b).ok()?.log).filter(|o| !o.damaged);
                     let back = one.map_or(0, |o| log.fill_from(&o));
-                    return Ok(Newest::Mended { content: log.state.content().0, back });
+                    return Ok(Newest::Mended { content: log.content(), back });
                 }
                 Ok(f) => {
                     if let Some(log) = f.log.filter(|_| file == CONTENT) {
@@ -768,8 +786,8 @@ impl Store {
         self.keep_aside(CONTENT, "damaged")
     }
 
-    /// Copies `home.bin` aside as `home.bin.whole-<unix s>`, for a home this build didn't open whole: the next save won't
-    /// have what was left out.
+    /// Copies `home.bin` aside as `home.bin.whole-<unix s>`, for a home this build didn't open whole or put right:
+    /// the next save won't have it as it was, and the older saves are overwritten after a few more.
     pub fn keep_whole(&self) -> io::Result<PathBuf> {
         self.keep_aside(CONTENT, "whole")
     }
@@ -951,7 +969,8 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 /// What the page says of a home this build didn't open whole ([`pe_world::content::Content::place`],
-/// [`Content::unread`]), if so, with where the file is `kept` as it was.
+/// [`Content::unread`]) or put right as it read it ([`Content::corrected`]), if so, with where the file is `kept` as it
+/// was.
 pub fn changed_line(content: &Content, placed: &pe_world::content::Placed, kept: Option<&Path>) -> Option<String> {
     let mut said = Vec::new();
     if !placed.left.is_empty() {
@@ -971,6 +990,10 @@ pub fn changed_line(content: &Content, placed: &pe_world::content::Placed, kept:
             "{what} of My Domain couldn't be opened, so you don't see it here: {}{more}.",
             names.join(", ")
         ));
+    }
+    if content.corrected > 0 {
+        let what = if content.corrected == 1 { "One object".into() } else { format!("{} objects", content.corrected) };
+        said.push(format!("{what} of My Domain held a value it can't have now, and got the nearest one that works."));
     }
     // One by one, or the section they are in as a whole.
     match content.unread.len() + placed.refused.len() {
@@ -1768,7 +1791,7 @@ mod tests {
         assert!(moved.move_top(0, 5.0, 5.0));
         store.save(&moved).unwrap();
         let two = fs::read(dir.join(CONTENT)).unwrap();
-        assert!(two.starts_with(&one) && two.len() - one.len() < 1000, "{} and {}", one.len(), two.len());
+        assert!(two.starts_with(&one) && two.len() - one.len() < 2000, "{} and {}", one.len(), two.len());
         store.save(&moved).unwrap();
         assert_eq!(fs::read(dir.join(CONTENT)).unwrap(), two);
         assert_eq!((content_of(&one), content_of(&two)), (starter, moved), "both can be read from it");
@@ -1960,7 +1983,7 @@ mod tests {
     /// name that comes with an object of its own: the list has them then. Red without `arrived` in `relist`.
     #[test]
     fn bytes_that_come_after_their_object_reach_the_list() {
-        use pe_world::components::{Appearance, Body, Shape, shape_kind};
+        use pe_world::components::{Collider, RigidBody, shape_kind};
         use pe_world::savelog;
         let dir = temp("late-bytes");
         let store = given(dir.clone()).remembering();
@@ -1976,12 +1999,11 @@ mod tests {
             use pe_sim::Component;
             let mut b = pe_world::content::Builder::default();
             let mesh = b.blob(pe_world::preset::courtyard::MESHES[0].1[0].blob);
-            let shape = Shape { kind: shape_kind::MESH, mesh, ..Shape::default() };
+            let shape = Collider { kind: shape_kind::MESH, mesh, ..Collider::default() };
             let rows = [
                 row(pe_sim::ComponentId::TRANSFORM, bytemuck::bytes_of(&pe_sim::Transform::local([9.0, 0.0, 9.0]))),
-                row(Shape::ID, bytemuck::bytes_of(&shape)),
-                row(Body::ID, bytemuck::bytes_of(&Body::STATIC_DEFAULT)),
-                row(Appearance::ID, bytemuck::bytes_of(&Appearance::default())),
+                row(Collider::ID, bytemuck::bytes_of(&shape)),
+                row(RigidBody::ID, bytemuck::bytes_of(&RigidBody::default_of(pe_world::components::body_kind::STATIC))),
             ];
             b.top(&rows, name);
             b.finish()
@@ -2385,25 +2407,25 @@ mod tests {
             let line = pe_world::preset::genesis_line(b"a home's record");
             home_on(line, 5, pe_world::BlobStore::default(), pe_seams::Pos::ORIGIN, c).expect("opens").left.whole()
         };
-        let dir = temp("settings-row");
-        let store = given(dir.clone());
-        let starter = pe_world::preset::home::starter();
-        let mut with = starter.clone();
-        for row in [(ids::LIMITS, 520u32.to_le_bytes().to_vec()), (ids::ACCESS, 1u32.to_le_bytes().to_vec())] {
-            with.items[0].rows.push(row);
-        }
-        with.items[0].rows.sort_by_key(|r| r.0);
-        assert!(!whole(&with), "the control: as saved, the object is left out");
-        fs::write(dir.join(BEFORE), pe_world::test_util::format_1(&with)).unwrap();
-        assert_eq!(store.peek().unwrap().1, starter, "the map's read goes without the rows too");
-        let l = store.load().unwrap();
-        assert_eq!(l.content, starter, "the object stays, without the rows");
+        let open = |name: &str, file: &[u8]| {
+            let dir = temp(name);
+            let store = given(dir.clone());
+            fs::write(dir.join(BEFORE), file).unwrap();
+            (store.peek().unwrap().1, store.load().unwrap(), dir)
+        };
+        let rows = [(ids::LIMITS, 520u32.to_le_bytes().to_vec()), (ids::ACCESS, 1u32.to_le_bytes().to_vec())];
+        let with = pe_world::test_util::format_1_with(V0_2_0, &rows);
+        assert!(!whole(&Content::decode(&with).unwrap()), "the control: as saved, the object is left out");
+        let (peeked, l, dir) = open("settings-row", &with);
+        let (peeked_without, without, other) = open("no-settings-row", V0_2_0);
+        assert_eq!(peeked, peeked_without, "the map's read goes without the rows too");
+        assert_eq!(l.content, without.content, "the object stays, without the rows");
         assert!(l.note.contains("settings out of 1 of its objects"), "{}", l.note);
         assert!(whole(&l.content), "nothing is left out");
         assert_eq!(names(&dir), [BEFORE, SETTINGS, CONTENT, FROM], "written once, and");
         let kept = content_of(&fs::read(dir.join(CONTENT)).unwrap());
-        assert_eq!(kept, starter, "home.bin itself never holds them");
-        let _ = fs::remove_dir_all(dir);
+        assert_eq!(kept, l.content, "home.bin itself never holds them");
+        let _ = (fs::remove_dir_all(dir), fs::remove_dir_all(other));
     }
 
     /// The bytes of a home v0.2.0 saved (pe-world's fixture: a courtyard and the starter objects).

@@ -51,7 +51,7 @@ fn obj(n: u8, name: &str, parent: Option<u8>, types: &[&str]) -> ObjectView {
 impl MockWorld {
     pub fn new(balls: u8) -> Self {
         let mut objects = vec![
-            obj(1, "Table", None, &["Transform", "Shape", "Body"]),
+            obj(1, "Table", None, &["Transform", "Collider", "Body"]),
             obj(2, "Lamp (left)", Some(1), &["Transform", "Light"]),
             obj(3, "Lamp (right)", Some(1), &["Transform", "Light", "Protection"]),
         ];
@@ -61,7 +61,7 @@ impl MockWorld {
                 10 + i,
                 &format!("Ball {i}"),
                 None,
-                &["Transform", "Shape", "Body", "Appearance", "Ball"],
+                &["Transform", "Collider", "Body", "Standard", "Ball"],
             ));
         }
         MockWorld { objects, frame: Mutex::new(1000), applied: Mutex::new(vec![]) }
@@ -94,6 +94,7 @@ impl MockWorld {
     fn refusal(&self, code: RefusalCode, message: &str, op: u32, o: Option<&ObjectView>) -> Outcome {
         Outcome {
             diagnostics: Vec::new(),
+            notes: Vec::new(),
             dry_run: false,
             status: Status::Refused,
             repaired_at: None,
@@ -187,18 +188,18 @@ impl WorldApi for MockWorld {
         match &q.type_name {
             None => Ok(Schema::List {
                 version,
-                types: ["Transform", "Shape", "Body", "Appearance", "Light", "Ball", "Protection"]
+                types: ["Transform", "Collider", "Body", "Standard", "Light", "Ball", "Protection"]
                     .iter()
                     .map(|n| Brief { name: n.to_string(), summary: format!("{n} (mock)"), script: None })
                     .collect(),
                 templates: vec![Brief { name: "box".into(), summary: "a dynamic 0.2 m box".into(), script: None }],
             }),
-            Some(t) if t == "Appearance" => Ok(Schema::Type {
+            Some(t) if t == "Standard" => Ok(Schema::Type {
                 version,
                 name: t.clone(),
                 summary: "How it looks".into(),
                 fields: BTreeMap::from([(
-                    "base".to_string(),
+                    "color".to_string(),
                     json!({"description": "a colour", "x-color": "linear-srgb", "x-sync": "synced"}),
                 )]),
             }),
@@ -279,6 +280,7 @@ impl WorldApi for MockWorld {
         }
         Ok(Outcome {
             diagnostics: Vec::new(),
+            notes: Vec::new(),
             dry_run: dry,
             status: Status::Accepted,
             repaired_at: None,

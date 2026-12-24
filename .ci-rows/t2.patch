@@ -1,0 +1,13 @@
+diff --git a/crates/pe-api/src/pages.rs b/crates/pe-api/src/pages.rs
+index 5a0bd750bb7c905900ad09ac262a3c8a39435984..b5c1a2e0d3a2d103b67a38888e15ee85d1dc780e 100644
+--- a/crates/pe-api/src/pages.rs
++++ b/crates/pe-api/src/pages.rs
+@@ -81,7 +81,7 @@ impl Pages {
+         // Dropped after the lock: a world's last copy takes time.
+         let _again: Vec<_> = g.held.extract_if(.., |h| h.key == key).collect();
+         let mine = || g.held.iter().enumerate().filter(|(_, h)| h.by == by);
+-        let over = mine().min_by_key(|(_, h)| h.read).filter(|_| mine().count() >= LISTS).map(|(n, _)| n);
++        let over = mine().min_by_key(|(n, _)| *n).filter(|_| mine().count() >= LISTS).map(|(n, _)| n);
+         let _over = over.map(|n| g.held.remove(n));
+         let read = match (more, list) {
+             (false, _) => Read::ToItsEnd,

@@ -8,8 +8,8 @@
 mod common;
 
 use common::{Lie, Net};
-use pe_diverge::Mutant;
 use pe_diverge::msg::Msg;
+use pe_diverge::{Config, Mutant};
 
 const VICTIM: usize = 2;
 
@@ -49,8 +49,9 @@ fn sticking_with_a_silent_source_never_imports() {
 #[test]
 fn unchecked_nodes_let_a_lying_source_steer_the_descent() {
     // The schedule of `a_source_lying_in_its_nodes_is_caught_at_its_first_node`: there the liar is left after its
-    // first node reply; unchecked, it is not caught there and goes on answering.
-    let mut net = Net::new(3, 40, &[]);
+    // first node reply; unchecked, it is not caught there and goes on answering, a few nodes at a time.
+    let cfg = Config { answer_max: 200, ..Config::default() };
+    let mut net = Net::with_config(3, 40, &[], cfg);
     net.peers[0].lie = Lie::Nodes;
     net.peers[VICTIM].d.mutant = Some(Mutant::UncheckedNodes);
     damaged_then_pull(&mut net, &[5]);

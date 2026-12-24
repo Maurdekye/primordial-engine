@@ -1,0 +1,13 @@
+diff --git a/crates/pe-api/src/pages.rs b/crates/pe-api/src/pages.rs
+index 5a0bd750bb7c905900ad09ac262a3c8a39435984..6208b1b928b754ce90af28cecf05fef554667dbf 100644
+--- a/crates/pe-api/src/pages.rs
++++ b/crates/pe-api/src/pages.rs
+@@ -60,7 +60,7 @@ impl Pages {
+     /// The world of `by`'s list `key`, unless it was given up. Another connection's is none of its business.
+     pub fn world(&self, key: u64, by: ConnectionId, now: Instant) -> Option<Arc<WorldSnapshot>> {
+         let g = lock(&self.lists);
+-        g.held.iter().find(|h| h.key == key && h.by == by && now < h.until).map(|h| h.world.clone())
++        g.held.iter().find(|h| h.key == key && now < h.until).map(|h| h.world.clone())
+     }
+ 
+     /// `by` was given a page of `world`, with `more` after it or not: of its list `list`, or the first of a new one. Keeps

@@ -13,7 +13,7 @@ use std::time::Duration;
 use glam::DQuat;
 use pe_render::camera::{Camera, DepthRange, Fov};
 use pe_render::capture::Image;
-use pe_render::faces::{FaceImage, FaceItem, FaceSource};
+use pe_render::faces::{FaceImage, FaceItem};
 use pe_render::gpu::AdapterChoice;
 use pe_render::kept::KeptObject;
 use pe_render::mesh::MeshSource;
@@ -21,7 +21,7 @@ use pe_render::pose::WorldPose;
 use pe_render::scene::{
     DEFAULT_APPEARANCE, DrawItem, EyeView, FrameStats, LightItem, RenderSettings, Renderer, Scene, StereoTarget,
 };
-use pe_render::testing::TestRenderer;
+use pe_render::testing::{OneImage, TestRenderer};
 use pe_render::wgpu;
 use pe_seams::{Appearance, BlobRef, Face, Hash, Light, LightKind, ObjectId, Offset, Pos, Shape, Shows};
 
@@ -42,6 +42,7 @@ fn item(id: u128, pos: Pos, turn: f64, shape: Shape, color: [f32; 3]) -> DrawIte
         Shape::Box { half_extents: h } => (h[0] * h[0] + h[1] * h[1] + h[2] * h[2]).sqrt(),
         Shape::Capsule { radius, half_height } => radius + half_height,
         Shape::Mesh(_) => 1.5,
+        Shape::Flat { half_extents: [x, y] } => x.hypot(y),
     };
     DrawItem {
         id: ObjectId::from_u128(id),
@@ -50,8 +51,10 @@ fn item(id: u128, pos: Pos, turn: f64, shape: Shape, color: [f32; 3]) -> DrawIte
         shape,
         appearance: Appearance { base_color: [color[0], color[1], color[2], 1.0], ..DEFAULT_APPEARANCE },
         radius,
+        material: None,
         outline: None,
         ghost: None,
+        shadows: true,
     }
 }
 
@@ -246,18 +249,10 @@ impl MeshSource for Files {
     }
 }
 
-struct Red(Arc<FaceImage>);
-
-impl FaceSource for Red {
-    fn face(&self, _: &Face) -> Option<Arc<FaceImage>> {
-        Some(self.0.clone())
-    }
-}
-
-/// A tetrahedron, as mesh_fog.rs writes them.
-fn tetrahedron() -> Vec<u8> {
+/// A tetrahedron, as mesh_fog.rs writes them, with each of its triangles so many times.
+fn tetrahedron(times: usize) -> Vec<u8> {
     let v = [[-0.9f32, -0.6, -0.5], [1.1, -0.6, -0.5], [-0.9, 1.0, -0.5], [-0.9, -0.6, 0.8]];
-    let t = [[0u32, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]];
+    let t = [[0u32, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]].repeat(times);
     let mut out = b"PEM1".to_vec();
     out.extend((v.len() as u32).to_le_bytes());
     v.iter().flatten().for_each(|x| out.extend(x.to_le_bytes()));
@@ -273,12 +268,12 @@ fn a_mesh_that_comes_late_and_a_picture_are_drawn() {
     let Some(mut r) = renderer() else { return };
     let files = Arc::new(Files::default());
     r.set_mesh_source(files.clone());
-    r.set_face_source(Arc::new(Red(Arc::new(FaceImage::new(4, 4, [230, 20, 20, 255].repeat(16), 64).unwrap()))));
+    r.set_face_source(Arc::new(OneImage::new(FaceImage::new(4, 4, [230, 20, 20, 255].repeat(16), 64).unwrap())));
     let blob = BlobRef(Hash([7; 32]));
     let mesh = item(1, at(Pos::ORIGIN, [-1.0, 0.0, -5.0]), 0.5, Shape::Mesh(blob), [0.3, 0.7, 0.4]);
     let pose = WorldPose { pos: at(Pos::ORIGIN, [1.2, 0.2, -4.0]), rot: DQuat::from_rotation_y(-0.3) };
     let shows = Shows::Picture { file: blob, both_sides: false };
-    let face = Face { shows, size: [1.0; 2], lift: 0.0, take: None, by: pe_seams::MemberKey([0; 32]) };
+    let face = Face { shows, size: [1.0; 2], lift: 0.0, by: pe_seams::MemberKey([0; 32]) };
     let face = FaceItem { face: Arc::new(face), pose, size: [1.0; 2], front: false };
     let objects = vec![
         (mesh.id, KeptObject { item: Some(mesh), ..Default::default() }),
@@ -289,11 +284,50 @@ fn a_mesh_that_comes_late_and_a_picture_are_drawn() {
     let stand_in = capture(&mut r, &kept, cam);
     assert_same(&stand_in.rgba, &capture(&mut r, &listed, cam).rgba, "the stand-in and the picture");
     assert!(stand_in.rgba.chunks(4).filter(|p| p[0] > 100 && p[1] < 60).count() > 500, "the picture isn't drawn");
-    files.0.lock().unwrap().insert(blob, tetrahedron().into());
+    files.0.lock().unwrap().insert(blob, tetrahedron(1).into());
     let itself = capture(&mut r, &kept, cam);
     assert_eq!(r.unreadable_meshes().count(), 0);
     assert!(differing(&stand_in.rgba, &itself.rgba) > 200, "still the stand-in");
     assert_same(&itself.rgba, &capture(&mut r, &listed, cam).rgba, "the mesh");
+}
+
+/// Kept objects whose mesh files are so large that they are loaded beside the frames are their stand-ins until then, and
+/// then themselves, though nothing of them changes. Each is written to the card again once, not in every frame until then.
+#[test]
+fn a_kept_mesh_loaded_beside_the_frames_is_drawn() {
+    let Some(mut r) = renderer() else { return };
+    // Triangles without an area make it large. They aren't drawn, since a renderer in software would take minutes.
+    let mut file = tetrahedron(1);
+    let count = file.len() - 4 * 12 - 4;
+    file[count..count + 4].copy_from_slice(&80_004u32.to_le_bytes());
+    file.resize(file.len() + 80_000 * 12, 0);
+    let file: Arc<[u8]> = file.into();
+    assert!(file.len() > 128 << 10, "{} bytes are loaded at once", file.len());
+    // A file for each object: they are loaded one after the other, which takes some frames.
+    let blob = |k: u32| BlobRef(Hash([1 + k as u8; 32]));
+    let mesh = |k: u32| {
+        let place = [f64::from(k % 5) * 1.5 - 3.0, f64::from(k / 5) - 1.5, -5.0];
+        let it = item(1 + u128::from(k), at(Pos::ORIGIN, place), 0.5, Shape::Mesh(blob(k)), [0.3, 0.7, 0.4]);
+        (it.id, KeptObject { item: Some(it), ..Default::default() })
+    };
+    let [kept, listed] = both(&(0..20).map(mesh).collect::<Vec<_>>());
+    let cam = camera(Pos::ORIGIN, [0.0; 3], 0.0, 0.0);
+    let stand_in = capture(&mut r, &listed, cam);
+    r.set_mesh_source(Arc::new(Files(Mutex::new((0..20).map(|k| (blob(k), file.clone())).collect()))));
+    assert_eq!(frame(&mut r, &kept, cam).kept_written, 20);
+    assert_eq!(r.meshes_loading(), 20);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let mut written = 0;
+    while r.meshes_loading() > 0 {
+        assert!(std::time::Instant::now() < until, "they never loaded");
+        written += frame(&mut r, &kept, cam).kept_written as usize;
+        let loaded = 20 - r.meshes_loading();
+        assert!(written <= loaded, "{written} written when {loaded} had loaded");
+    }
+    let itself = capture(&mut r, &kept, cam);
+    assert_eq!(r.unreadable_meshes().count(), 0);
+    assert!(differing(&stand_in.rgba, &itself.rgba) > 200, "still the stand-ins");
+    assert_same(&itself.rgba, &capture(&mut r, &listed, cam).rgba, "the meshes");
 }
 
 /// Both of a headset's eyes see the kept world as they see a listed one. They are turned far apart, so each sees

@@ -5,7 +5,7 @@ use pe_core::{Frame, ObjectId, Offset, Pos};
 use pe_seams::test_util::{EntryBuilder, TestKeys};
 use pe_seams::{Class, Note, Outcome, Reason, SignedEntry, Version};
 use pe_sim::{ComponentId, Transform};
-use pe_world::components::{Appearance, Body, BodyState, Light, Protection, ids, light_kind};
+use pe_world::components::{BodyState, Light, Protection, RigidBody, Standard, ids, light_kind};
 use pe_world::edit::{Actor, Op, Precondition, Row, Target, Transaction, content_hash};
 use pe_world::{BlobStore, Claim, Footprint, World, perm};
 
@@ -66,7 +66,7 @@ fn table_and_ball(f: &mut Fx) -> (ObjectId, ObjectId, SignedEntry) {
             new: 1,
             parent: Target::New(0),
             index: None,
-            rows: vec![row(Transform::local([0.0, 1.0, 0.0])), row(Body::default())],
+            rows: vec![row(Transform::local([0.0, 1.0, 0.0])), row(RigidBody::STATIC_DEFAULT)],
         },
     ]);
     let e = entry(&mut f.a, &t);
@@ -144,19 +144,19 @@ fn edits_alone_and_combined() {
     assert_eq!(s.info(table).unwrap().structural, ver(&e0, 1), "a child's creation moves the parent's structure");
     assert!(s.info(ball).unwrap().types.contains(&"SimSize".to_string()), "every object gets a SimSize");
     // SetRow, SetField, RemoveRow and Reparent in one transaction.
-    let red = Appearance { base: [1.0, 0.0, 0.0, 1.0], ..Default::default() };
+    let red = Standard { color: [1.0, 0.0, 0.0, 1.0], ..Default::default() };
     let t = tx(vec![
         Op::SetRow { id: Target::Existing(ball), row: row(red) },
         Op::SetField {
             id: Target::Existing(ball),
-            component: ids::APPEARANCE,
+            component: ids::STANDARD,
             instance: 0,
-            field: 2, // roughness (fields sorted by offset: base, emissive, roughness, ...)
+            field: 8, // roughness (fields sorted by offset: the six maps, color, emissive, roughness, ...)
             value: 0.25f32.to_le_bytes().to_vec(),
         },
         Op::RemoveRow {
             id: Target::Existing(ball),
-            component: ids::BODY,
+            component: ids::RIGID_BODY,
             instance: 0,
             tag: s.row_tag(ball, "Body").unwrap(),
         },
@@ -166,13 +166,13 @@ fn edits_alone_and_combined() {
     let (o, fp) = apply(&mut f.w, &e1);
     assert!(matches!(o, Outcome::Applied { .. }), "{o:?}");
     let s = f.w.snapshot(Frame(0));
-    let a = s.fields(ball, "Appearance").unwrap();
+    let a = s.fields(ball, "Standard").unwrap();
     assert_eq!(a.iter().find(|(k, _)| k == "roughness").unwrap().1, pe_world::Value::F(0.25));
     assert!(s.fields(ball, "Body").is_none());
     assert_eq!(s.parent(ball), None);
     assert_eq!(s.world_transform(ball).unwrap().pos, Pos::ORIGIN.checked_add(Offset([5.0, 1.0, 0.0])).unwrap());
     assert_eq!(s.info(ball).unwrap().version, ver(&e1, 3));
-    assert_eq!(fp.rows, [(ball, ids::APPEARANCE), (ball, ids::APPEARANCE), (ball, ids::BODY)]);
+    assert_eq!(fp.rows, [(ball, ids::STANDARD), (ball, ids::STANDARD), (ball, ids::RIGID_BODY)]);
     assert_eq!(fp.reparented, [(ball, true)]);
     // Delete.
     let e2 = entry(&mut f.a, &tx(vec![Op::Delete { id: Target::Existing(table) }]));
@@ -187,7 +187,7 @@ fn all_or_nothing_and_dry_run() {
     let (_, ball, _) = table_and_ball(&mut f);
     let before = state(&f.w);
     let t = tx(vec![
-        Op::SetRow { id: Target::Existing(ball), row: row(Appearance::default()) },
+        Op::SetRow { id: Target::Existing(ball), row: row(Standard::default()) },
         Op::Create { new: 0, parent: Target::Root, index: None, rows: vec![] },
         Op::Delete { id: Target::Existing(ObjectId::from_u128(999)) },
     ]);
@@ -232,7 +232,7 @@ fn rule_2_stale_preconditions() {
             instance: 0,
             hash: content_hash(&bytes),
         }],
-        ..tx(vec![Op::SetRow { id: Target::Existing(ball), row: row(Appearance::default()) }])
+        ..tx(vec![Op::SetRow { id: Target::Existing(ball), row: row(Standard::default()) }])
     };
     let mut w2 = f.w.clone();
     assert!(matches!(apply(&mut w2, &entry(&mut f.a.clone(), &content)).0, Outcome::Applied { .. }));
@@ -257,7 +257,7 @@ fn trusted_writes_never_make_a_version_stale() {
             instance: 0,
             is: ver(&e0, 1),
         }],
-        ..tx(vec![Op::SetRow { id: Target::Existing(ball), row: row(Appearance::default()) }])
+        ..tx(vec![Op::SetRow { id: Target::Existing(ball), row: row(Standard::default()) }])
     };
     assert!(matches!(apply(&mut w, &entry(&mut f.a, &guarded)).0, Outcome::Applied { .. }));
 }
@@ -267,7 +267,7 @@ fn rule_3_the_later_plain_write_stands() {
     let mut f = fx();
     let (_, ball, _) = table_and_ball(&mut f);
     let paint = |c: f32| {
-        tx(vec![Op::SetRow { id: Target::Existing(ball), row: row(Appearance { base: [c; 4], ..Default::default() }) }])
+        tx(vec![Op::SetRow { id: Target::Existing(ball), row: row(Standard { color: [c; 4], ..Default::default() }) }])
     };
     let ea = entry(&mut f.a, &paint(0.25));
     let eb = entry(&mut f.b, &paint(0.75));
@@ -275,8 +275,8 @@ fn rule_3_the_later_plain_write_stands() {
     let (o, _) = apply(&mut f.w, &eb);
     let Outcome::Applied { overwrote, .. } = o else { panic!() };
     assert_eq!(overwrote, [ver(&ea, 0)], "the overwritten author is named");
-    let a: &Appearance = f.w.store().get(ball).unwrap();
-    assert_eq!(a.base, [0.75; 4]);
+    let a: &Standard = f.w.store().get(ball).unwrap();
+    assert_eq!(a.color, [0.75; 4]);
 }
 
 #[test]
@@ -329,7 +329,7 @@ fn delete_against_add_on_both_orders() {
     assert_eq!(created.len(), 1);
     assert!(matches!(notes[0], Note::AlreadyDeleted { object, .. } if object == table));
     // Other ops on a deleted object refuse the transaction.
-    let set = tx(vec![Op::SetRow { id: Target::Existing(ball), row: row(Appearance::default()) }]);
+    let set = tx(vec![Op::SetRow { id: Target::Existing(ball), row: row(Standard::default()) }]);
     assert!(
         matches!(refused(&apply(&mut w3, &entry(&mut b, &set)).0).1, Reason::Deleted { object, .. } if object == ball)
     );
@@ -371,7 +371,7 @@ fn holds_permissions_and_protections() {
     assert_eq!(refused(&apply(&mut f.w, &del).0).1, Reason::Held { by: kb });
     let pose = entry(&mut f.a, &tx(vec![Op::SetRow { id: Target::Existing(ball), row: row(Transform::IDENTITY) }]));
     assert_eq!(refused(&apply(&mut f.w, &pose).0).1, Reason::Held { by: kb });
-    let paint = entry(&mut f.a, &tx(vec![Op::SetRow { id: Target::Existing(ball), row: row(Appearance::default()) }]));
+    let paint = entry(&mut f.a, &tx(vec![Op::SetRow { id: Target::Existing(ball), row: row(Standard::default()) }]));
     created_ok(&apply(&mut f.w, &paint).0);
     f.w.clear_claim(ball);
     // No EDIT, no edit.
@@ -393,7 +393,7 @@ fn holds_permissions_and_protections() {
     created_ok(
         &apply(
             &mut f.w,
-            &entry(&mut f.b, &tx(vec![Op::SetRow { id: Target::Existing(ball), row: row(Appearance::default()) }])),
+            &entry(&mut f.b, &tx(vec![Op::SetRow { id: Target::Existing(ball), row: row(Standard::default()) }])),
         )
         .0,
     );
@@ -426,7 +426,7 @@ fn edits_may_not_write_engine_rows_or_cycles() {
     assert_eq!(refused(&apply(&mut f.w, &entry(&mut f.a, &cycle)).0).1, Reason::Cycle);
     let nan = tx(vec![Op::SetRow {
         id: Target::Existing(ball),
-        row: row(Appearance { roughness: f32::NAN, ..Default::default() }),
+        row: row(Standard { roughness: f32::NAN, ..Default::default() }),
     }]);
     assert!(matches!(refused(&apply(&mut f.w, &entry(&mut f.a, &nan)).0).1, Reason::Invalid { field: Some(_) }));
 }
@@ -439,14 +439,14 @@ fn codec_is_canonical_and_total() {
         label: Some("make the balls blue".into()),
         preconditions: vec![Precondition::Exists(ObjectId::from_u128(5)), Precondition::Absent(ObjectId::from_u128(6))],
         ops: vec![
-            Op::Create { new: 0, parent: Target::Root, index: Some(2), rows: vec![row(Appearance::default())] },
+            Op::Create { new: 0, parent: Target::Root, index: Some(2), rows: vec![row(Standard::default())] },
             Op::Reparent {
                 id: Target::New(0),
                 parent: Target::Existing(ObjectId::from_u128(5)),
                 index: None,
                 keep_world: true,
             },
-            Op::SetField { id: Target::New(0), component: ids::APPEARANCE, instance: 0, field: 1, value: vec![0; 12] },
+            Op::SetField { id: Target::New(0), component: ids::STANDARD, instance: 0, field: 7, value: vec![0; 12] },
             Op::RemoveRow { id: Target::New(0), component: ids::LIGHT, instance: 0, tag: 0x1234 },
             Op::Copy { source: Target::New(0), new: 1, parent: Target::Root, index: Some(0), size: 1 },
             Op::Delete { id: Target::New(0) },
@@ -565,11 +565,11 @@ fn a_tombstone_is_the_same_whichever_cuts_wrote_the_bodies_rows() {
     for w in [&mut f.w, &mut other] {
         created_ok(&apply(w, &del).0);
     }
-    assert!(f.w.tombstone(ball).is_some_and(|t| t.rows.iter().any(|r| r.0 == ids::BODY)), "it keeps the others");
+    assert!(f.w.tombstone(ball).is_some_and(|t| t.rows.iter().any(|r| r.0 == ids::RIGID_BODY)), "it keeps the others");
     assert_eq!(f.w.tombstone(ball), other.tombstone(ball));
     for w in [&mut f.w, &mut other] {
         created_ok(&apply(w, &undo).0);
-        assert!(w.store().get::<Body>(ball).is_some() && w.store().get::<BodyState>(ball).is_none());
+        assert!(w.store().get::<RigidBody>(ball).is_some() && w.store().get::<BodyState>(ball).is_none());
     }
 }
 
@@ -586,7 +586,7 @@ fn a_content_precondition_on_a_body_state_is_refused_whatever_the_row_holds() {
     let hash = content_hash(f.w.store().get_raw(ids::BODY_STATE, ball).unwrap());
     let t = Transaction {
         preconditions: vec![Precondition::Content { id: ball, component: ids::BODY_STATE, instance: 0, hash }],
-        ..tx(vec![Op::SetRow { id: Target::Existing(ball), row: row(Appearance::default()) }])
+        ..tx(vec![Op::SetRow { id: Target::Existing(ball), row: row(Standard::default()) }])
     };
     let e = entry(&mut f.a, &t);
     for (which, mut w) in [("as read", f.w), ("another cut's", other), ("none", none)] {
@@ -599,7 +599,7 @@ fn revert_of_edits_restores_rows_and_is_stale_after_another_edit() {
     let mut f = fx();
     let (table, ball, _) = table_and_ball(&mut f);
     let t = tx(vec![
-        Op::SetRow { id: Target::Existing(ball), row: row(Appearance { base: [0.5; 4], ..Default::default() }) },
+        Op::SetRow { id: Target::Existing(ball), row: row(Standard { color: [0.5; 4], ..Default::default() }) },
         Op::SetRow { id: Target::Existing(ball), row: row(Transform::local([3.0, 0.0, 0.0])) },
         Op::Reparent { id: Target::Existing(ball), parent: Target::Root, index: None, keep_world: true },
         Op::Create { new: 0, parent: Target::Existing(table), index: None, rows: vec![] },
@@ -612,10 +612,10 @@ fn revert_of_edits_restores_rows_and_is_stale_after_another_edit() {
     let s = w.snapshot(Frame(0));
     assert_eq!(s.parent(ball), Some(table));
     assert_eq!(s.children(table), [ball]);
-    assert!(s.fields(ball, "Appearance").is_none());
+    assert!(s.fields(ball, "Standard").is_none());
     assert_eq!(w.store().get::<Transform>(ball), Some(&Transform::local([0.0, 1.0, 0.0])));
     // After someone else's edit to a row it set, the revert is stale rather than undoing their work.
-    let other = tx(vec![Op::SetRow { id: Target::Existing(ball), row: row(Appearance::default()) }]);
+    let other = tx(vec![Op::SetRow { id: Target::Existing(ball), row: row(Standard::default()) }]);
     created_ok(&apply(&mut f.w, &entry(&mut f.b, &other)).0);
     assert!(matches!(refused(&apply(&mut f.w, &entry(&mut f.a, &inv)).0).1, Reason::Stale { .. }));
 }
@@ -680,12 +680,13 @@ fn a_stale_remove_cannot_take_out_a_later_instance() {
     let (_, ball, _) = table_and_ball(&mut f);
     let read = f.w.snapshot(Frame(0)).row_tag(ball, "Body").unwrap();
     // By component id, the same tag (for components whose name doesn't single them out, like scripts' `pe.tag`).
-    assert_eq!(f.w.snapshot(Frame(0)).row_tag_of(ball, ids::BODY), Some(read));
+    assert_eq!(f.w.snapshot(Frame(0)).row_tag_of(ball, ids::RIGID_BODY), Some(read));
     assert_eq!(f.w.snapshot(Frame(0)).row_tag_of(ball, ComponentId(u128::MAX)), None);
-    let remove = tx(vec![Op::RemoveRow { id: Target::Existing(ball), component: ids::BODY, instance: 0, tag: read }]);
+    let remove =
+        tx(vec![Op::RemoveRow { id: Target::Existing(ball), component: ids::RIGID_BODY, instance: 0, tag: read }]);
     // B removes the body, then adds a new one.
     created_ok(&apply(&mut f.w, &entry(&mut f.b, &remove)).0);
-    let add = tx(vec![Op::SetRow { id: Target::Existing(ball), row: row(Body::default()) }]);
+    let add = tx(vec![Op::SetRow { id: Target::Existing(ball), row: row(RigidBody::STATIC_DEFAULT) }]);
     created_ok(&apply(&mut f.w, &entry(&mut f.b, &add)).0);
     let later = f.w.snapshot(Frame(0)).row_tag(ball, "Body").unwrap();
     assert_ne!(later, read, "a new addition, a new tag");
@@ -695,15 +696,18 @@ fn a_stale_remove_cannot_take_out_a_later_instance() {
     assert_eq!(notes(&o), [Note::NoEffect { op: 0 }]);
     assert!(fp.rows.is_empty());
     assert_eq!(state(&f.w), before);
-    assert!(f.w.store().get::<Body>(ball).is_some());
+    assert!(f.w.store().get::<RigidBody>(ball).is_some());
     // An overwrite keeps the tag, so a remove read before it still applies.
-    let red =
-        tx(vec![Op::SetRow { id: Target::Existing(ball), row: row(Body { friction: 0.25, ..Default::default() }) }]);
+    let red = tx(vec![Op::SetRow {
+        id: Target::Existing(ball),
+        row: row(RigidBody { friction: 0.25, ..RigidBody::STATIC_DEFAULT }),
+    }]);
     created_ok(&apply(&mut f.w, &entry(&mut f.b, &red)).0);
     assert_eq!(f.w.snapshot(Frame(0)).row_tag(ball, "Body"), Some(later));
-    let current = tx(vec![Op::RemoveRow { id: Target::Existing(ball), component: ids::BODY, instance: 0, tag: later }]);
+    let current =
+        tx(vec![Op::RemoveRow { id: Target::Existing(ball), component: ids::RIGID_BODY, instance: 0, tag: later }]);
     assert!(notes(&apply(&mut f.w, &entry(&mut f.a, &current)).0).is_empty());
-    assert!(f.w.store().get::<Body>(ball).is_none());
+    assert!(f.w.store().get::<RigidBody>(ball).is_none());
     // A remove of a row that is not there is "no effect" too, even on a held object.
     f.w.set_claim(ball, Claim { hand: ball, member: f.keys.key(1), since: Frame(0), until: Frame(u64::MAX) }).unwrap();
     assert_eq!(notes(&apply(&mut f.w, &entry(&mut f.a, &current)).0), [Note::NoEffect { op: 0 }]);
@@ -768,22 +772,22 @@ fn reverting_a_remove_never_overwrites_a_later_row() {
     let mut f = fx();
     let (_, ball, _) = table_and_ball(&mut f);
     let tag = f.w.snapshot(Frame(0)).row_tag(ball, "Body").unwrap();
-    let remove = tx(vec![Op::RemoveRow { id: Target::Existing(ball), component: ids::BODY, instance: 0, tag }]);
+    let remove = tx(vec![Op::RemoveRow { id: Target::Existing(ball), component: ids::RIGID_BODY, instance: 0, tag }]);
     let (o, _) = apply(&mut f.w, &entry(&mut f.a, &remove));
     let inv = inverse(&o);
     assert!(inv.preconditions.iter().any(|p| matches!(p,
-        Precondition::Version { id, component, is, .. } if *id == ball && *component == ids::BODY && *is == pe_world::GENESIS)));
+        Precondition::Version { id, component, is, .. } if *id == ball && *component == ids::RIGID_BODY && *is == pe_world::GENESIS)));
     // At once, the revert re-adds the body.
     let mut w = f.w.clone();
     created_ok(&apply(&mut w, &entry(&mut f.a.clone(), &inv)).0);
-    assert!(w.store().get::<Body>(ball).is_some());
+    assert!(w.store().get::<RigidBody>(ball).is_some());
     // After B adds one, the revert is stale instead of replacing B's.
-    let heavy = Body { friction: 0.75, ..Default::default() };
+    let heavy = RigidBody { friction: 0.75, ..RigidBody::STATIC_DEFAULT };
     created_ok(
         &apply(&mut f.w, &entry(&mut f.b, &tx(vec![Op::SetRow { id: Target::Existing(ball), row: row(heavy) }]))).0,
     );
     assert!(matches!(refused(&apply(&mut f.w, &entry(&mut f.a, &inv)).0).1, Reason::Stale { .. }));
-    assert_eq!(f.w.store().get::<Body>(ball), Some(&heavy));
+    assert_eq!(f.w.store().get::<RigidBody>(ball), Some(&heavy));
     // Add then remove in one transaction: its inverse has nothing to do for that row.
     let light = pe_world::components::Light::default();
     let t = tx(vec![
@@ -860,12 +864,48 @@ fn one_transaction_creates_at_most_max_new_objects() {
     );
 }
 
-fn sphere(r: f32) -> pe_world::components::Shape {
-    use pe_world::components::{Shape, shape_kind};
-    Shape { kind: shape_kind::SPHERE, density: 20.0, size: [r, 0.0, 0.0], ..Shape::default() }
+/// A part that takes its body's density keeps it when it is copied out of that body, under no body or one of another
+/// density, and stays as it is on a copy beside it. A part with a body of its own, or a density of its own, is left alone.
+#[test]
+fn a_part_copied_out_of_its_body_weighs_what_it_did() {
+    use pe_world::components::{Collider, RigidBody};
+    let mut f = fx();
+    let body = |density| row(RigidBody { density, ..RigidBody::default() });
+    let part = |new, parent, more: Vec<Row>| {
+        let mut rows = vec![row(Transform::IDENTITY), row(Collider::default())];
+        rows.extend(more);
+        rows.sort_by_key(|r| r.component);
+        Op::Create { new, parent: Target::New(parent), index: None, rows }
+    };
+    let top = |new, density| Op::Create {
+        new,
+        parent: Target::Root,
+        index: None,
+        rows: vec![row(Transform::at(at(f64::from(new)))), body(density)],
+    };
+    // Lead 0 with a leg 1, on it a foot 2 and a wheel 3 with a body of its own; and cork 4.
+    let make =
+        tx(vec![top(0, 11_000.0), part(1, 0, vec![]), part(2, 1, vec![]), part(3, 1, vec![body(50.0)]), top(4, 200.0)]);
+    let made = created(&apply(&mut f.w, &entry(&mut f.a, &make)).0);
+    let weights = |f: &mut Fx, parent: Target| {
+        let copy = Op::Copy { source: Target::Existing(made[1]), new: 0, parent, index: None, size: 3 };
+        let new = created(&apply(&mut f.w, &entry(&mut f.a, &tx(vec![copy]))).0);
+        new.iter()
+            .map(|&x| f.w.store().get::<Collider>(x).map(|c| (c.own_density, c.density)).expect("a part"))
+            .collect::<Vec<_>>()
+    };
+    let (lead, plain) = ((1, 11_000.0), (0, RigidBody::DEFAULT_DENSITY));
+    assert_eq!(weights(&mut f, Target::Root), [lead, lead, plain]);
+    assert_eq!(weights(&mut f, Target::Existing(made[4])), [lead, lead, plain]);
+    assert_eq!(weights(&mut f, Target::Existing(made[0])), [plain; 3], "the same body");
 }
 
-/// `n` root objects with a `Shape` each at x, by member A in one edit: their ids.
+fn sphere(r: f32) -> pe_world::components::Collider {
+    use pe_world::components::{Collider, shape_kind};
+    Collider { kind: shape_kind::SPHERE, density: 20.0, size: [r, 0.0, 0.0], ..Collider::default() }
+}
+
+/// `n` root objects with a `Collider` each at x, by member A in one edit: their ids.
 fn shaped(f: &mut Fx, n: usize, x: f64) -> Vec<ObjectId> {
     let rows = || vec![row(Transform::at(at(x))), row(sphere(0.06))];
     let ops = (0..n).map(|i| Op::Create { new: i as u32, parent: Target::Root, index: None, rows: rows() }).collect();
@@ -874,7 +914,7 @@ fn shaped(f: &mut Fx, n: usize, x: f64) -> Vec<ObjectId> {
 }
 
 fn shapes_in(w: &World) -> usize {
-    w.store().count(ids::SHAPE)
+    w.store().count(ids::COLLIDER)
 }
 
 fn too_many(count: usize) -> (Option<u32>, Reason) {
@@ -905,7 +945,7 @@ fn an_edit_past_the_shape_limit_is_refused_whole() {
     let first = shaped(&mut f, max - 2, 1.0);
     assert_eq!(shapes_in(&f.w), max - 2);
     // A colour, then three new shapes: the whole edit is refused at max + 1, and nothing changes.
-    let red = Appearance { base: [1.0, 0.0, 0.0, 1.0], ..Default::default() };
+    let red = Standard { color: [1.0, 0.0, 0.0, 1.0], ..Default::default() };
     let mut ops = vec![Op::SetRow { id: Target::Existing(first[0]), row: row(red) }];
     let rows = || vec![row(Transform::at(at(2.0))), row(sphere(0.06))];
     ops.extend((0..3).map(|i| Op::Create { new: i, parent: Target::Root, index: None, rows: rows() }));
@@ -960,8 +1000,8 @@ fn a_merge_re_apply_takes_o_s_verdict_on_the_shape_limit() {
     // Back under the limit, an entry O refused on the cap is refused with O's reason.
     let gone = entry(&mut f.a, &tx(vec![Op::Delete { id: Target::Existing(ball) }]));
     assert!(matches!(apply(&mut f.w, &gone).0, Outcome::Applied { .. }));
-    let red = Appearance { base: [1.0, 0.0, 0.0, 1.0], ..Default::default() };
-    let first = f.w.store().iter::<pe_world::components::Shape>().next().expect("a shape").0;
+    let red = Standard { color: [1.0, 0.0, 0.0, 1.0], ..Default::default() };
+    let first = f.w.store().iter::<pe_world::components::Collider>().next().expect("a shape").0;
     let colour = entry(&mut f.a, &tx(vec![Op::SetRow { id: Target::Existing(first), row: row(red) }]));
     let theirs = Reason::TooManyShapes { limit: LIMIT as u32, count: LIMIT as u32 + 7 };
     let before = state(&f.w);
@@ -986,7 +1026,7 @@ fn past_the_shape_limit_only_an_edit_that_adds_shapes_is_refused() {
     }
     assert_eq!(shapes_in(&f.w), max + 5);
     let some = ObjectId::from_u128(10_000);
-    let red = Appearance { base: [1.0, 0.0, 0.0, 1.0], ..Default::default() };
+    let red = Standard { color: [1.0, 0.0, 0.0, 1.0], ..Default::default() };
     let colour = tx(vec![Op::SetRow { id: Target::Existing(some), row: row(red) }]);
     assert!(matches!(apply(&mut f.w, &entry(&mut f.a, &colour)).0, Outcome::Applied { .. }));
     let delete = tx(vec![Op::Delete { id: Target::Existing(some) }]);
@@ -1013,7 +1053,7 @@ fn a_dry_run_on_a_snapshot_matches_the_live_path() {
     let (table, ball, _) = table_and_ball(&mut f);
     let snap = f.w.snapshot(Frame(0));
     let t = tx(vec![
-        Op::SetRow { id: Target::Existing(ball), row: row(Appearance::default()) },
+        Op::SetRow { id: Target::Existing(ball), row: row(Standard::default()) },
         Op::Create { new: 0, parent: Target::Existing(table), index: None, rows: vec![] },
     ]);
     // The draft carries the coordinates the signer will use, so created ids are exact.

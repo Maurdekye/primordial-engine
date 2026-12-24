@@ -31,7 +31,7 @@ fn width(level: i32) -> f64 {
     2f64.powi(level)
 }
 
-/// How far from its place an object reaches: its bounding sphere, its debug marker or what it shows on a face,
+/// How far from its place an object reaches: what is solid of it, what is drawn, its debug marker or what it shows on a face,
 /// whichever is the largest.
 fn reach_of(o: &ViewObject) -> f32 {
     let marker = crate::markers::MARKER_RADIUS;
@@ -41,7 +41,8 @@ fn reach_of(o: &ViewObject) -> f32 {
         (w * s[0] / 2.0).hypot(h * s[1] / 2.0).hypot(lift) + crate::faces::STAND_OFF as f32
     });
     // Not `max` alone: it would drop a radius that isn't a number.
-    if o.radius.is_finite() { o.radius.max(marker).max(face) } else { f32::INFINITY }
+    let seen = o.seen_radius();
+    if o.radius.is_finite() && seen.is_finite() { o.radius.max(seen).max(marker).max(face) } else { f32::INFINITY }
 }
 
 fn cell(at: Pos, level: i32) -> Cell {
@@ -240,10 +241,11 @@ mod tests {
             linear_velocity: [0.0; 3],
             angular_velocity: [0.0; 3],
             shape: None,
-            appearance: None,
             light: None,
             sound: None,
+            drawn: None,
             face: None,
+            file: None,
             radius,
             hand_of: None,
             body_of: None,
@@ -253,6 +255,18 @@ mod tests {
             flags: Default::default(),
             version: None,
         }
+    }
+
+    /// What is drawn is found as far as it reaches, though nothing of it is solid.
+    #[test]
+    fn a_look_without_a_collider_is_found() {
+        let mut o = object(1, at(DVec3::new(0.0, 0.0, -5.0)), 0.0);
+        o.drawn = Some(pe_seams::Drawn::plain(pe_seams::Shape::Sphere { radius: 2.0 }, 2.0));
+        let mut near = Near::default();
+        near.follow(&vec![o].into());
+        let mut found = Vec::new();
+        near.around(at(DVec3::new(0.0, 0.0, -3.2)), 0.3, |id| found.push(id));
+        assert_eq!(found, [ObjectId::from_u128(1)]);
     }
 
     /// Followed from view to view, over any moves, new sizes, additions and removals, and over views nobody searched, a

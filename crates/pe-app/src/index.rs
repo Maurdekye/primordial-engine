@@ -195,9 +195,9 @@ pub fn pick(
         }
         // What draws nothing (a collider without a look included) is reached only by its marker, while shown.
         let radius = match (pe_render::markers::kind_of(o).is_some(), markers) {
-            (true, true) => o.radius.max(pe_render::markers::MARKER_RADIUS),
+            (true, true) => o.seen_radius().max(pe_render::markers::MARKER_RADIUS),
             (true, false) => 0.0,
-            (false, _) => o.radius,
+            (false, _) => o.seen_radius(),
         };
         if radius <= 0.0 {
             continue;
@@ -746,16 +746,11 @@ mod tests {
             angular_velocity: [0.0; 3],
             // A drawn ball, as the presets' are (render.md 6).
             shape: Some(pe_seams::Shape::Sphere { radius }),
-            appearance: Some(pe_seams::Appearance {
-                base_color: [0.7, 0.7, 0.7, 1.0],
-                emissive: [0.0; 3],
-                roughness: 0.6,
-                metalness: 0.0,
-                material: None,
-            }),
             light: None,
             sound: None,
+            drawn: Some(pe_seams::Drawn::plain(pe_seams::Shape::Sphere { radius }, radius)),
             face: None,
+            file: None,
             radius,
             hand_of: None,
             body_of: None,
@@ -828,8 +823,8 @@ mod tests {
     /// off the ray passes it too, though it has a radius (@neon-reviewer's Low).
     #[test]
     fn with_the_markers_shown_the_ray_picks_what_draws_nothing() {
-        let group = pe_seams::ViewObject { shape: None, appearance: None, ..obj(2, at(0.0, 1.0, -1.5), 0.0) };
-        let collider = pe_seams::ViewObject { appearance: None, ..obj(3, at(0.0, 1.0, -2.0), 0.3) };
+        let group = pe_seams::ViewObject { shape: None, drawn: None, ..obj(2, at(0.0, 1.0, -1.5), 0.0) };
+        let collider = pe_seams::ViewObject { drawn: None, ..obj(3, at(0.0, 1.0, -2.0), 0.3) };
         // A ball 3 m ahead; a group or spawn point 1.5 m ahead (no shape, no radius); a trigger 2 m ahead.
         let v = view(vec![obj(1, at(0.0, 1.0, -3.0), 0.1), group, collider]);
         let origin = at(0.0, 1.0, 0.0);
@@ -840,12 +835,26 @@ mod tests {
         assert_eq!(hit(true), Some(ObjectId::from_u128(2)), "markers on: picked by its marker");
         let v = view(vec![
             obj(1, at(0.0, 1.0, -3.0), 0.1),
-            pe_seams::ViewObject { appearance: None, ..obj(3, at(0.0, 1.0, -2.0), 0.3) },
+            pe_seams::ViewObject { drawn: None, ..obj(3, at(0.0, 1.0, -2.0), 0.3) },
         ]);
         let hit = |markers| {
             pick(&mut Near::default(), &v, origin, DVec3::NEG_Z, REACH, ObjectId::NONE, markers).map(|(id, _)| id)
         };
         assert_eq!(hit(true), Some(ObjectId::from_u128(3)), "markers on: the trigger, by its own radius");
+    }
+
+    /// Choosing something to edit goes by what is seen: a renderer's bounds, not the solid shape's, and with none solid too.
+    #[test]
+    fn the_ray_picks_what_is_seen_not_what_is_solid() {
+        let look = |radius| pe_seams::Drawn::plain(pe_seams::Shape::Sphere { radius }, radius);
+        let bare = |n, z| pe_seams::ViewObject { shape: None, drawn: None, ..obj(n, at(0.0, 1.0, z), 0.0) };
+        // 0.2 m off the ray: a solid that would be hit but looks smaller, and behind it a look that isn't solid.
+        let small = pe_seams::ViewObject { drawn: Some(look(0.1)), ..obj(1, at(0.0, 1.0, -2.0), 0.5) };
+        let ghost = pe_seams::ViewObject { drawn: Some(look(0.5)), ..bare(2, -3.0) };
+        let v = view(vec![small, ghost]);
+        let hit = pick(&mut Near::default(), &v, at(0.2, 1.0, 0.0), DVec3::NEG_Z, REACH, ObjectId::NONE, false)
+            .map(|(id, _)| id);
+        assert_eq!(hit, Some(ObjectId::from_u128(2)));
     }
 
     #[test]
@@ -887,7 +896,8 @@ mod tests {
         assert!(types.version.is_some() && types.by_name.contains_key("Transform"));
         let shown = read(&*api, &c, id, &types);
         assert_eq!((shown.target, shown.title.as_str()), (Some(id), "Box"));
-        for want in ["Transform", "Body", "Shape", "  grabbable  true", "  size  0.1 0.1 0.1", "  text  blob, 3 bytes"]
+        for want in
+            ["Transform", "Body", "Collider", "  grabbable  true", "  size  0.1 0.1 0.1", "  text  blob, 3 bytes"]
         {
             assert!(shown.lines.iter().any(|l| l == want), "{want:?} in {:#?}", shown.lines);
         }

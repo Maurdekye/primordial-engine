@@ -6,7 +6,7 @@ use pe_core::{Frame, MemberKey, ObjectId, Offset, Pos};
 use pe_seams::test_util::{EntryBuilder, TestKeys};
 use pe_seams::{Class, Outcome, Reason};
 use pe_sim::{Component, Transform};
-use pe_world::components::{Body, Folder, Name, Shape, body_kind, ids, shape_kind};
+use pe_world::components::{Collider, Folder, Name, RigidBody, body_kind, ids, shape_kind};
 use pe_world::content::Content;
 use pe_world::edit::{Actor, Op, Row, Target, Transaction};
 use pe_world::preset::home::home_on;
@@ -50,9 +50,10 @@ fn shelf() -> World {
         let text = w.blobs().put(format!("o{id}").as_bytes());
         w.insert(oid(id), Name { text }).expect("name");
         if body {
-            let dynamic = Body { kind: body_kind::DYNAMIC, gravity_scale: 1.0, grabbable: 1, ..Body::default() };
+            let dynamic =
+                RigidBody { kind: body_kind::DYNAMIC, gravity_scale: 1.0, grabbable: 1, ..RigidBody::STATIC_DEFAULT };
             w.insert(oid(id), dynamic).expect("body");
-            w.insert(oid(id), Shape { kind: shape_kind::SPHERE, size: [0.1, 0.0, 0.0], ..Shape::default() })
+            w.insert(oid(id), Collider { kind: shape_kind::SPHERE, size: [0.1, 0.0, 0.0], ..Collider::default() })
                 .expect("shape");
         }
     };
@@ -140,14 +141,14 @@ fn a_home_carries_folders_through_its_content() {
     let crate_rows = [
         row(Transform::local([0.0, 0.2, -2.0])),
         row(Folder::default()),
-        row(Body { kind: body_kind::DYNAMIC, gravity_scale: 1.0, grabbable: 1, ..Body::default() }),
-        row(Shape { kind: shape_kind::BOX, density: 300.0, size: [0.2; 3], ..Shape::default() }),
+        row(RigidBody { kind: body_kind::DYNAMIC, gravity_scale: 1.0, grabbable: 1, ..RigidBody::STATIC_DEFAULT }),
+        row(Collider { kind: shape_kind::BOX, density: 300.0, size: [0.2; 3], ..Collider::default() }),
     ];
     let top = b.top(&crate_rows, "Crate");
     let ball = [
         row(Transform::local([0.0, 0.0, 0.0])),
-        row(Body { kind: body_kind::DYNAMIC, gravity_scale: 1.0, grabbable: 1, ..Body::default() }),
-        row(Shape { kind: shape_kind::SPHERE, density: 300.0, size: [0.1, 0.0, 0.0], ..Shape::default() }),
+        row(RigidBody { kind: body_kind::DYNAMIC, gravity_scale: 1.0, grabbable: 1, ..RigidBody::STATIC_DEFAULT }),
+        row(Collider { kind: shape_kind::SPHERE, density: 300.0, size: [0.1, 0.0, 0.0], ..Collider::default() }),
     ];
     b.child(top, &ball, "Stored ball");
     let content: Content = b.finish();

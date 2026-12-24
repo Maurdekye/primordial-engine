@@ -13,8 +13,8 @@ use pe_render::present::{FrameSlot, Presenter};
 use pe_render::scene::{Environment, RenderSettings};
 use pe_render::window::{DesktopConfig, EffectSink, run_desktop};
 use pe_seams::{
-    Appearance, DomainId, Frame, FrameView, HostTime, ObjectClass, ObjectId, Offset, Pos, RigPose, RigTransform, Shape,
-    ViewCounters, ViewFlags, ViewObject,
+    DomainId, Drawn, Frame, FrameView, HostTime, Material, ObjectClass, ObjectId, Offset, Pos, RigPose, RigTransform,
+    Shape, ViewCounters, ViewFlags, ViewObject,
 };
 
 struct Print;
@@ -35,16 +35,16 @@ fn object(id: u128, p: [f64; 3], v: [f32; 3], shape: Shape, color: [f32; 4], rad
         linear_velocity: v,
         angular_velocity: [0.0; 3],
         shape: Some(shape),
-        appearance: Some(Appearance {
-            base_color: color,
-            emissive: [0.0; 3],
-            roughness: 0.5,
-            metalness: 0.0,
-            material: None,
-        }),
         light: None,
         sound: None,
+        drawn: Some(Drawn {
+            mesh: shape,
+            radius,
+            shadows: true,
+            material: Arc::new(Material { color, roughness: 0.5, ..Material::PLAIN }),
+        }),
         face: None,
+        file: None,
         radius,
         hand_of: None,
         body_of: None,

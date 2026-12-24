@@ -1,0 +1,13 @@
+diff --git a/crates/pe-api/src/pages.rs b/crates/pe-api/src/pages.rs
+index 5a0bd750bb7c905900ad09ac262a3c8a39435984..98b0a3ed6594c5ec74dd652fe9908f29cafda61d 100644
+--- a/crates/pe-api/src/pages.rs
++++ b/crates/pe-api/src/pages.rs
+@@ -90,7 +90,7 @@ impl Pages {
+         };
+         g.held.push(Held { key, by, world: world.clone(), read, until: now + self.keep });
+         if !g.waiting {
+-            g.waiting = self.run_out();
++            g.waiting = true;
+         }
+         drop(g);
+         key

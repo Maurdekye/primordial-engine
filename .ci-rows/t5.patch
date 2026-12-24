@@ -1,0 +1,743 @@
+diff --git a/crates/pe-api/src/api.rs b/crates/pe-api/src/api.rs
+index a73724ce1f8f0d0778c46d1f7cabcd70ede38c50..7aabc7a359a750090f77ea3fc24e43655267078d 100644
+--- a/crates/pe-api/src/api.rs
++++ b/crates/pe-api/src/api.rs
+@@ -1156,7 +1156,7 @@ impl<S: WorldSource + 'static> Api<S> {
+             Some(s) => {
+                 let view = WorldView::new(latest.clone(), self.src.head_of(c.member));
+                 let b = Budget::new(EXAMINE_MAX);
+-                let ids = select_named(&view, s, &b);
++                let ids = select_named(&view, s, q.include_disabled, &b);
+                 if b.over() {
+                     return Err(ApiError::arg("where", "This selector examines too many objects; narrow it."));
+                 }
+@@ -1327,7 +1327,7 @@ impl<S: WorldSource + 'static> Api<S> {
+             Some(s) => {
+                 let view = WorldView::new(self.src.latest(), me);
+                 let b = Budget::new(EXAMINE_MAX);
+-                let ids = select_named(&view, s, &b);
++                let ids = select_named(&view, s, f.include_disabled, &b);
+                 if b.over() {
+                     return Err(ApiError::arg("where", "This selector examines too many objects; narrow it."));
+                 }
+@@ -2400,6 +2400,104 @@ mod tests {
+         w
+     }
+ 
++    /// (api.md 5.2, "What is switched off"; the user, 2026-12-24) Lists and searches leave out what is off, objects, what is
++    /// under them, and components, unless `include_disabled` asks for them. What is named by its id or a plain path is
++    /// there as ever. Red with the lists of before the switch: the cup, its spoon and the light are in every one.
++    #[test]
++    fn what_is_switched_off_is_listed_only_on_request() {
++        use pe_seams::world_api::Selector as S;
++        use pe_world::components::{Active, Light, ids};
++        let mut w = table_and_lamp(None);
++        for (n, name, parent) in [(30u128, "Cup", 10u128), (31, "Spoon", 30)] {
++            let text = w.blobs().put(name.as_bytes());
++            let v = pe_seams::Version { entry: EntryRef(Hash([n as u8; 32])), op: 0 };
++            w.create(id(n), Some(id(parent)), ALICE, v).unwrap();
++            w.insert(id(n), Transform::local([0.0, 0.5, 0.0])).unwrap();
++            w.insert(id(n), Name { text }).unwrap();
++        }
++        w.insert(id(30), Active { on: 0, ..Active::default() }).unwrap();
++        w.insert(id(20), Light::default()).unwrap();
++        w.insert(id(20), Active::default().listing([ids::LIGHT]).unwrap()).unwrap();
++        w.set_frame(CoreFrame(4));
++        let queue = Arc::new(EditQueue::new(2, || {}));
++        let a = Api::new(Src(Mutex::new(w.snapshot(CoreFrame(4)))), queue, Arc::new(ChangeLog::new()));
++        let c = caller(&[Scope::Read, Scope::Edit]);
++        let r = |s: &str| pe_seams::world_api::ObjRef(s.into());
++        let names =
++            |v: &[pe_seams::world_api::ObjectView]| v.iter().map(|o| o.name.clone()).collect::<Vec<_>>().join(" ");
++        let near = pe_seams::world_api::Near { of: r("/Table"), within_m: 9.0 };
++        let cup = r(&pe_seams::world_api::ObjectId::from(id(30)).to_string());
++        for (select, on, all) in [
++            (None, "Table", "Table"),
++            (Some(S::ChildOf(r("/Table"))), "Lamp", "Lamp Cup"),
++            (Some(S::Under(r("/Table"))), "Lamp", "Lamp Cup Spoon"),
++            (Some(S::Path("/Table/*".into())), "Lamp", "Lamp Cup"),
++            (Some(S::Ids(vec![r("/Table/**")])), "Table Lamp", "Table Lamp Cup Spoon"),
++            (Some(S::Name("Cup".into())), "", "Cup"),
++            (Some(S::NameLike("spoon".into())), "", "Spoon"),
++            (Some(S::Has("Transform".into())), "Table Lamp", "Table Lamp Cup Spoon"),
++            (Some(S::Has("Light".into())), "", "Lamp"),
++            (Some(S::Near(near)), "Table Lamp", "Table Lamp Cup Spoon"),
++            (Some(S::ChildOf(cup.clone())), "", "Spoon"),
++            // Named directly.
++            (Some(S::Id(cup.clone())), "Cup", "Cup"),
++            (Some(S::Ids(vec![cup.clone(), r("/Table/Cup/Spoon")])), "Cup Spoon", "Cup Spoon"),
++            (Some(S::Path("/Table/Cup/Spoon".into())), "Spoon", "Spoon"),
++            (Some(S::All(vec![S::Has("Transform".into()), S::Id(cup.clone())])), "Cup", "Cup"),
++        ] {
++            for (include_disabled, expected) in [(false, on), (true, all)] {
++                let q = Query { select: select.clone(), include_disabled, ..Default::default() };
++                let found = a.query(&c, &q).unwrap().objects;
++                assert_eq!(names(&found), expected, "{select:?} {include_disabled}");
++                for o in &found {
++                    assert_eq!(o.off, ["Cup", "Spoon"].contains(&o.name.as_str()), "{}", o.name);
++                }
++                let counted = a.query(&c, &Query { count_only: true, ..q }).unwrap().count;
++                assert_eq!(counted, Some(found.len() as u64), "{select:?} {include_disabled}");
++            }
++        }
++        // An object's own lists: what is under it, and its components.
++        let of = |select: S, include_disabled, fields: Option<&str>| {
++            let fields = fields.map(|f| vec![f.to_string()]);
++            let q = Query { select: Some(select), include_disabled, fields, children: 1, ..Default::default() };
++            a.query(&c, &q).unwrap().objects.remove(0)
++        };
++        assert_eq!(names(&of(S::Id(r("/Table")), false, None).children), "Lamp");
++        assert_eq!(names(&of(S::Id(r("/Table")), true, None).children), "Lamp Cup");
++        let has_light = |o: &pe_seams::world_api::ObjectView| {
++            let light = "Light".to_string();
++            (o.types.contains(&light), o.components.contains_key(&light), o.off_components.contains(&light))
++        };
++        let lamp = || S::Id(r("/Table/Lamp"));
++        assert_eq!(has_light(&of(lamp(), false, None)), (false, false, true), "off_components always says so");
++        assert_eq!(has_light(&of(lamp(), true, None)), (true, false, true));
++        assert_eq!(has_light(&of(lamp(), false, Some("*"))), (false, false, true));
++        assert_eq!(has_light(&of(lamp(), true, Some("*"))), (false, true, true));
++        assert_eq!(has_light(&of(lamp(), false, Some("Light"))), (false, true, true), "named directly");
++        let types = |include_disabled| {
++            let q = Query { select: Some(lamp()), summary: true, include_disabled, ..Default::default() };
++            a.query(&c, &q).unwrap().summary.unwrap().types.contains_key("Light")
++        };
++        assert_eq!((types(false), types(true)), (false, true));
++        // A change: a `where` as a query's, and a direct name whatever is off.
++        let dry = ApplyOpts { mode: Mode::DryRun, ..Default::default() };
++        let renamed = |target: serde_json::Value| {
++            let mut op = json!({"op": "set", "field": "Name.text", "value": "Mug"});
++            op.as_object_mut().unwrap().extend(target.as_object().unwrap().clone());
++            let o = a.apply(&c, tx(json!([op])), &dry).unwrap();
++            assert_eq!(o.refusal, None, "{target}");
++            o.count
++        };
++        assert_eq!(renamed(json!({"where": {"name": "Cup"}, "max": 5})), 0);
++        assert_eq!(renamed(json!({"where": {"name": "Cup"}, "max": 5, "include_disabled": true})), 1);
++        assert_eq!(renamed(json!({"id": cup})), 1);
++        // Whoever adds the light it didn't see listed hears that it is there.
++        let add = json!([{"op": "add", "id": "/Table/Lamp", "component": "Light", "fields": {"range": 3.0}}]);
++        let f = a.apply(&c, tx(add), &dry).unwrap().refusal.unwrap();
++        assert!(f.message.contains("already has a \"Light\" component, switched off"), "{}", f.message);
++        assert_eq!(f.details.unwrap()["objects"][0]["off"], json!(true));
++    }
++
+     /// A renderer that records each order and answers a fixed shot.
+     struct FakeCaptures(Mutex<Vec<crate::capture::Order>>, Mutex<Option<crate::capture::Refused>>);
+     impl crate::capture::Captures for FakeCaptures {
+diff --git a/crates/pe-api/src/edit.rs b/crates/pe-api/src/edit.rs
+index b2a1da4f446bff47790e6de2583b0188a83b9964..eda5caa1ceeff37efbcc7485d6472deb3edc0870 100644
+--- a/crates/pe-api/src/edit.rs
++++ b/crates/pe-api/src/edit.rs
+@@ -687,10 +687,13 @@ fn already_has(view: &WorldView, op: u32, hit: &[Obj], component: &str, c: pe_si
+     } else {
+         format!("{} objects already have", hit.len())
+     };
++    let off = |o: ObjectId| view.names().off_alone(view.snapshot(), o.into(), c);
++    // A list leaves it out then, so the caller may not know of it.
++    let but = if hit.iter().any(|t| matches!(t, Obj::Existing(o) if off(*o))) { ", switched off" } else { "" };
+     let mut f = refusal(
+         RefusalCode::Invalid,
+         format!(
+-            "{which} a {component:?} component; `add` would replace it, resetting every field not given. Nothing was changed."
++            "{which} a {component:?} component{but}; `add` would replace it, resetting every field not given. Nothing was changed."
+         ),
+     );
+     f.op = Some(op);
+@@ -706,6 +709,9 @@ fn already_has(view: &WorldView, op: u32, hit: &[Obj], component: &str, c: pe_si
+                 if let Some(x) = view.info(*o) {
+                     j["name"] = Json::String(x.name);
+                 }
++                if off(*o) {
++                    j["off"] = Json::Bool(true);
++                }
+                 if let Some(current) = view.fields_by_id(*o, c, &ObjRef("parent".into())) {
+                     j["current"] = serde_json::json!(current);
+                 }
+diff --git a/crates/pe-api/src/names.rs b/crates/pe-api/src/names.rs
+index fc305d52d6e38433cfdb48bcc58fcdeb033ee078..0fa4235ac10193b736babdf226c69db9394d6ef2 100644
+--- a/crates/pe-api/src/names.rs
++++ b/crates/pe-api/src/names.rs
+@@ -173,6 +173,13 @@ impl Names {
+         self.script_of.get(&c).copied()
+     }
+ 
++    /// Whether `c` of `obj` is off by itself: switched off, or its script's tag is, since then the object doesn't have that
++    /// script (world-model.md 3.2c).
++    pub fn off_alone(&self, snap: &WorldSnapshot, obj: pe_core::ObjectId, c: ComponentId) -> bool {
++        let tag = self.script_of(c).and_then(|a| self.tags.get(&a));
++        [Some(&c), tag].into_iter().flatten().any(|c| pe_world::switch::alone_off(snap.store(), obj, *c))
++    }
++
+     /// `c`'s bare name, if visible.
+     pub fn bare(&self, c: ComponentId) -> Option<&str> {
+         self.name_of.get(&c).map(String::as_str)
+diff --git a/crates/pe-api/src/ports.rs b/crates/pe-api/src/ports.rs
+index aab702c37ec6267d4827a7bb45bd357c83253977..67dc5a222c7534413a1d8370eb4d91b536305482 100644
+--- a/crates/pe-api/src/ports.rs
++++ b/crates/pe-api/src/ports.rs
+@@ -22,6 +22,8 @@ pub struct ObjInfo {
+     /// Component type names, instances after the first as `Type#n` (api.md 4.1); a script's component by its full form
+     /// (`Name@a:<64 hex>`) where its bare name doesn't single it out on this object (`crate::names`).
+     pub types: Vec<String>,
++    /// Those of `types` that are switched off by themselves, whatever the object is.
++    pub off_types: Vec<String>,
+ }
+ 
+ /// One published frame of the world, read-only (api.md 9.1). Implementations must be cheap to hold for one call
+@@ -34,6 +36,10 @@ pub trait Snapshot: Send + Sync {
+     /// Every object, in a stable order (the order paging follows).
+     fn all(&self) -> Vec<ObjectId>;
+     fn info(&self, id: ObjectId) -> Option<ObjInfo>;
++    /// Whether the object is switched off, itself or by something above it.
++    fn off(&self, _id: ObjectId) -> bool {
++        false
++    }
+     /// Children in their order.
+     fn children(&self, id: ObjectId) -> Vec<ObjectId>;
+     /// One component's fields as JSON, positions given relative to `frame` (`"parent"`, an object, `"me"`,
+@@ -45,9 +51,11 @@ pub trait Snapshot: Send + Sync {
+         self.fields(id, name, frame).map(|f| (name.to_string(), f)).into_iter().collect()
+     }
+     /// Whether the object has a component `name` names, read with no object in mind: a bare name matches any
+-    /// component so named, a qualified one only its own (`crate::names`).
+-    fn has(&self, info: &ObjInfo, name: &str) -> bool {
+-        info.types.iter().any(|x| x == name || x.split(['#', '@']).next() == Some(name))
++    /// component so named, a qualified one only its own (`crate::names`). One that is switched off by itself counts only
++    /// with `disabled`.
++    fn has(&self, info: &ObjInfo, name: &str, disabled: bool) -> bool {
++        let named = |x: &&String| *x == name || x.split(['#', '@']).next() == Some(name);
++        info.types.iter().filter(named).any(|x| disabled || !info.off_types.contains(x))
+     }
+     /// The scripts attached to `id`: those whose active version's tag it carries. None by default.
+     fn attached(&self, _id: ObjectId) -> Vec<pe_world::script::AssetId> {
+diff --git a/crates/pe-api/src/query.rs b/crates/pe-api/src/query.rs
+index 64632ab166127928c8cc071ee83e6e7135d113b9..105023da3eafea6be1f26be41b0e0f085676c242 100644
+--- a/crates/pe-api/src/query.rs
++++ b/crates/pe-api/src/query.rs
+@@ -236,10 +236,20 @@ fn ordered(v: Vec<ObjectId>) -> (BTreeSet<ObjectId>, Vec<ObjectId>) {
+     (set, v)
+ }
+ 
+-fn compile<'a>(snap: &dyn Snapshot, s: &'a Selector, b: &Budget) -> Compiled<'a> {
++/// Whether a path is a search: with `*` in it, it lists what is there rather than naming one thing.
++fn searches(path: &str) -> bool {
++    path.starts_with('/') && path.split('/').any(|s| s == "*" || s == "**")
++}
++
++/// The selector, resolved. `named` gets the objects it names directly, by an id or a path that doesn't search: those are
++/// there whether they are switched off or not (api.md 5.2).
++fn compile<'a>(snap: &dyn Snapshot, s: &'a Selector, b: &Budget, named: &mut BTreeSet<ObjectId>) -> Compiled<'a> {
+     match s {
+         Selector::Id(r) => {
+             let (s, v) = ordered(refs_to_ids(snap, r, b));
++            if !searches(&r.0) {
++                named.extend(&s);
++            }
+             Compiled::Set(s, v)
+         }
+         Selector::Ids(rs) => {
+@@ -248,13 +258,20 @@ fn compile<'a>(snap: &dyn Snapshot, s: &'a Selector, b: &Budget) -> Compiled<'a>
+                 if b.over() {
+                     break;
+                 }
+-                all.extend(refs_to_ids(snap, r, b));
++                let ids = refs_to_ids(snap, r, b);
++                if !searches(&r.0) {
++                    named.extend(&ids);
++                }
++                all.extend(ids);
+             }
+             let (s, v) = ordered(all);
+             Compiled::Set(s, v)
+         }
+         Selector::Path(p) => {
+             let (s, v) = ordered(walk_path_in(snap, p, b));
++            if !searches(p) {
++                named.extend(&s);
++            }
+             Compiled::Set(s, v)
+         }
+         Selector::Name(n) => Compiled::Name(n),
+@@ -275,20 +292,20 @@ fn compile<'a>(snap: &dyn Snapshot, s: &'a Selector, b: &Budget) -> Compiled<'a>
+             let (s, v) = ordered(subtree_below(snap, &refs_to_ids(snap, r, b), b));
+             Compiled::Under(s, v)
+         }
+-        Selector::All(v) => Compiled::All(v.iter().map(|s| compile(snap, s, b)).collect()),
++        Selector::All(v) => Compiled::All(v.iter().map(|s| compile(snap, s, b, named)).collect()),
+     }
+ }
+ 
+ impl Compiled<'_> {
+-    fn matches(&self, snap: &dyn Snapshot, id: ObjectId, info: &ObjInfo) -> bool {
++    fn matches(&self, snap: &dyn Snapshot, id: ObjectId, info: &ObjInfo, disabled: bool) -> bool {
+         match self {
+             Compiled::Set(ids, _) | Compiled::Under(ids, _) => ids.contains(&id),
+             Compiled::Name(n) => info.name == *n,
+             Compiled::NameLike(n) => info.name.to_lowercase().contains(n.as_str()),
+-            Compiled::Has(t) => snap.has(info, t),
++            Compiled::Has(t) => snap.has(info, t, disabled),
+             Compiled::Near(of, within) => snap.distance(id, of).is_some_and(|d| d <= *within),
+             Compiled::ChildOf(parents, _) => info.parent.is_some_and(|p| parents.contains(&p)),
+-            Compiled::All(v) => v.iter().all(|c| c.matches(snap, id, info)),
++            Compiled::All(v) => v.iter().all(|c| c.matches(snap, id, info, disabled)),
+         }
+     }
+ 
+@@ -309,8 +326,9 @@ impl Compiled<'_> {
+ /// its whole subtree each time; to test many objects use `select`, and a caller testing objects one by one (a watch
+ /// filter per changed object) should keep one compiled selector instead.
+ pub fn matches(snap: &dyn Snapshot, id: ObjectId, s: &Selector) -> bool {
+-    let b = Budget::unlimited();
+-    snap.info(id).is_some_and(|info| compile(snap, s, &b).matches(snap, id, &info))
++    let (b, mut named) = (Budget::unlimited(), BTreeSet::new());
++    let c = compile(snap, s, &b, &mut named);
++    (named.contains(&id) || !snap.off(id)) && snap.info(id).is_some_and(|info| c.matches(snap, id, &info, false))
+ }
+ 
+ /// The objects a selector selects, in a stable order: a narrow candidate set where the selector gives one, else
+@@ -318,15 +336,24 @@ pub fn matches(snap: &dyn Snapshot, id: ObjectId, s: &Selector) -> bool {
+ /// and subtrees are resolved once per call. Unbounded; callers serving a request use `select_in`.
+ pub fn select(snap: &dyn Snapshot, s: Option<&Selector>) -> Vec<ObjectId> {
+     match s {
+-        None => snap.roots(),
+-        Some(s) => select_in(snap, s, &Budget::unlimited()),
++        None => roots(snap, false),
++        Some(s) => select_in(snap, s, false, &Budget::unlimited()),
+     }
+ }
+ 
++/// The root objects a query lists: those that are on, or all with `disabled`.
++fn roots(snap: &dyn Snapshot, disabled: bool) -> Vec<ObjectId> {
++    snap.roots().into_iter().filter(|r| disabled || !snap.off(*r)).collect()
++}
++
+ /// `select`, charging every walk and every candidate examined to `b`. When `b` is spent the result is meaningless
+ /// (empty or partial); the caller refuses with `too_large`.
+-pub fn select_in(snap: &dyn Snapshot, s: &Selector, b: &Budget) -> Vec<ObjectId> {
+-    let c = compile(snap, s, b);
++///
++/// What is switched off is left out, objects and components, unless `disabled` asks for it too (api.md 5.2; the user,
++/// 2026-12-24) or the selector names the object directly.
++pub fn select_in(snap: &dyn Snapshot, s: &Selector, disabled: bool, b: &Budget) -> Vec<ObjectId> {
++    let mut named = BTreeSet::new();
++    let c = compile(snap, s, b, &mut named);
+     if b.over() {
+         return vec![];
+     }
+@@ -334,18 +361,22 @@ pub fn select_in(snap: &dyn Snapshot, s: &Selector, b: &Budget) -> Vec<ObjectId>
+     if !b.charge(candidates.len()) {
+         return vec![];
+     }
+-    candidates.into_iter().filter(|id| snap.info(*id).is_some_and(|info| c.matches(snap, *id, &info))).collect()
++    let hit = |id: &ObjectId| {
++        snap.info(*id).is_some_and(|info| c.matches(snap, *id, &info, disabled))
++            && (disabled || named.contains(id) || !snap.off(*id))
++    };
++    candidates.into_iter().filter(hit).collect()
+ }
+ 
+ /// What a `where` of `watch` or `history` selects: [`select_in`] of the newest snapshot, and every object it names by its
+ /// id. Those tell of changes, and one of them may be that the object is gone (api.md 5.4).
+-pub fn select_named(snap: &dyn Snapshot, s: &Selector, b: &Budget) -> HashSet<ObjectId> {
++pub fn select_named(snap: &dyn Snapshot, s: &Selector, disabled: bool, b: &Budget) -> HashSet<ObjectId> {
+     let named: &[ObjRef] = match s {
+         Selector::Id(r) => std::slice::from_ref(r),
+         Selector::Ids(rs) => rs,
+         _ => &[],
+     };
+-    select_in(snap, s, b).into_iter().chain(named.iter().filter_map(|r| ObjectId::parse(&r.0))).collect()
++    select_in(snap, s, disabled, b).into_iter().chain(named.iter().filter_map(|r| ObjectId::parse(&r.0))).collect()
+ }
+ 
+ fn page_cursor(frame: u64, offset: usize) -> Cursor {
+@@ -428,6 +459,8 @@ struct Builder<'a> {
+     snap: &'a dyn Snapshot,
+     proj: Projection,
+     frame: ObjRef,
++    /// Lists what is switched off too: children, and the components of an object.
++    disabled: bool,
+     inlined: usize,
+     seen: Vec<(ObjectId, Version)>,
+ }
+@@ -438,10 +471,11 @@ impl Builder<'_> {
+         self.seen.push((id, info.version.clone()));
+         let mut components = BTreeMap::new();
+         let mut types = vec![];
++        let listed: Vec<String> = listed(&info, self.disabled).cloned().collect();
+         match &self.proj {
+-            Projection::TypesOnly => types = info.types.clone(),
++            Projection::TypesOnly => types = listed,
+             Projection::All => {
+-                for t in &info.types {
++                for t in &listed {
+                     if let Some(f) = self.snap.fields(id, t, &self.frame) {
+                         components.insert(t.clone(), f);
+                     }
+@@ -451,7 +485,7 @@ impl Builder<'_> {
+                 // The object's types too, so a reader naming some fields still sees every component the object has
+                 // (F6 of the M1 redo: an agent that asked for Name, Shape and Appearance never saw the Lamp's Light,
+                 // and its `add Light` replaced it). `*` names them all as keys already.
+-                types = info.types.clone();
++                types = listed;
+                 for (c, want) in m {
+                     // The snapshot resolves `c` on this object (a script's component by its attached scripts); an
+                     // ambiguous bare name reads every match, keyed by full form (api.md 4.3).
+@@ -469,6 +503,9 @@ impl Builder<'_> {
+         let mut children = vec![];
+         if depth > 0 {
+             for c in self.snap.children(id) {
++                if !self.disabled && self.snap.off(c) {
++                    continue;
++                }
+                 self.inlined += 1;
+                 if self.inlined > INLINE_MAX {
+                     return Err(ApiError::arg(
+@@ -483,6 +520,9 @@ impl Builder<'_> {
+         }
+         Ok(Some(ObjectView {
+             id,
++            off: self.snap.off(id),
++            // Also those left out above: an agent that saw no light would add one.
++            off_components: info.off_types,
+             name: info.name,
+             parent: info.parent,
+             version: info.version,
+@@ -498,6 +538,11 @@ impl Builder<'_> {
+     }
+ }
+ 
++/// The component types of an object that a list of them shows.
++fn listed(info: &ObjInfo, disabled: bool) -> impl Iterator<Item = &String> {
++    info.types.iter().filter(move |t| disabled || !info.off_types.contains(t))
++}
++
+ /// Runs a query over a snapshot already picked (`pick`), from `offset`. Returns the result and every
+ /// (object, version) it reported, for the connection's table of versions seen (api.md 4.2).
+ pub fn run(snap: &dyn Snapshot, q: &Query, offset: usize) -> Result<(QueryResult, Vec<(ObjectId, Version)>), ApiError> {
+@@ -508,8 +553,8 @@ pub fn run(snap: &dyn Snapshot, q: &Query, offset: usize) -> Result<(QueryResult
+     }
+     let budget = Budget::default();
+     let ids = match q.select.as_ref() {
+-        None => snap.roots(),
+-        Some(s) => select_in(snap, s, &budget),
++        None => roots(snap, q.include_disabled),
++        Some(s) => select_in(snap, s, true, &budget),
+     };
+     if budget.over() {
+         return Err(ApiError::arg(
+@@ -538,6 +583,7 @@ pub fn run(snap: &dyn Snapshot, q: &Query, offset: usize) -> Result<(QueryResult
+         snap,
+         proj: projection(q.fields.as_ref()),
+         frame: q.frame.clone().unwrap_or_else(|| ObjRef("parent".into())),
++        disabled: q.include_disabled,
+         inlined: 0,
+         seen: vec![],
+     };
+@@ -592,7 +638,7 @@ fn summary(snap: &dyn Snapshot, q: &Query, ids: &[ObjectId], offset: usize, limi
+     let (mut min, mut max) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+     for id in ids {
+         let Some(info) = snap.info(*id) else { continue };
+-        for t in &info.types {
++        for t in listed(&info, q.include_disabled) {
+             *types.entry(t.clone()).or_default() += 1;
+         }
+         let at = snap.fields(*id, "Transform", &frame).and_then(|t| offset_of(t.get("position")?));
+@@ -674,6 +720,7 @@ pub(crate) mod mem {
+                 held_by: None,
+                 protected_by: None,
+                 types: types.iter().map(|s| s.to_string()).collect(),
++                off_types: vec![],
+             };
+             let comps = types
+                 .iter()
+@@ -801,6 +848,7 @@ pub(crate) mod mem {
+                 held_by: None,
+                 protected_by: None,
+                 types: vec!["Transform".into()],
++                off_types: vec![],
+             })
+         }
+         fn children(&self, id: ObjectId) -> Vec<ObjectId> {
+diff --git a/crates/pe-api/src/resolve.rs b/crates/pe-api/src/resolve.rs
+index e572e0f047d57d2258da433dc86598ca28cb9f8a..5f39c76021d6ebaaaddfd74f6b5894aa25db2ffe 100644
+--- a/crates/pe-api/src/resolve.rs
++++ b/crates/pe-api/src/resolve.rs
+@@ -327,13 +327,18 @@ impl Ctx<'_> {
+     }
+ 
+     /// `where` results, memoised per selector within the change, against a budget of objects examined (M3).
+-    fn select(&mut self, i: usize, s: &pe_seams::world_api::Selector) -> Result<Vec<ObjectId>, Box<Refusal>> {
++    fn select(
++        &mut self,
++        i: usize,
++        s: &pe_seams::world_api::Selector,
++        disabled: bool,
++    ) -> Result<Vec<ObjectId>, Box<Refusal>> {
+         // A selector always serialises; if one ever didn't, it is simply not memoised.
+-        let key = serde_json::to_string(s).ok();
++        let key = serde_json::to_string(&(s, disabled)).ok();
+         if let Some(ids) = key.as_ref().and_then(|k| self.selected.get(k)) {
+             return Ok(ids.clone());
+         }
+-        let ids = select_in(self.snap, s, &self.budget);
++        let ids = select_in(self.snap, s, disabled, &self.budget);
+         if self.budget.over() {
+             return Err(too_much_examined(i));
+         }
+@@ -364,7 +369,7 @@ impl Ctx<'_> {
+                 let Some(max) = t.max else {
+                     return Err(refusal(RefusalCode::Invalid, i, "`max` is required with `where`."));
+                 };
+-                let ids = self.select(i, s)?;
++                let ids = self.select(i, s, t.include_disabled)?;
+                 if ids.len() > max as usize {
+                     let mut f = refusal(
+                         RefusalCode::TooMany,
+diff --git a/crates/pe-api/src/world.rs b/crates/pe-api/src/world.rs
+index caf2ff8819e1f7d1cdbf03a17fd4e49f17fec634..c6de7b7c10729e7b654eefe5c26120e07a9746f3 100644
+--- a/crates/pe-api/src/world.rs
++++ b/crates/pe-api/src/world.rs
+@@ -262,6 +262,10 @@ impl Snapshot for WorldView {
+     }
+     fn info(&self, id: ObjectId) -> Option<ObjInfo> {
+         let i = self.snap.info(id.into())?;
++        let o = id.into();
++        let attached = self.names.attached(&self.snap, o);
++        let shown = |c: &pe_sim::ComponentId| self.names.shown_on(&attached, *c);
++        let on = self.names.on(&self.snap, o);
+         Some(ObjInfo {
+             id,
+             name: i.name.unwrap_or_default(),
+@@ -270,13 +274,13 @@ impl Snapshot for WorldView {
+             creator: i.creator.into(),
+             held_by: i.held_by.map(MemberId::from),
+             protected_by: i.protected_by.map(MemberId::from),
+-            types: {
+-                let id = id.into();
+-                let attached = self.names.attached(&self.snap, id);
+-                self.names.on(&self.snap, id).into_iter().filter_map(|c| self.names.shown_on(&attached, c)).collect()
+-            },
++            off_types: on.iter().filter(|c| self.names.off_alone(&self.snap, o, **c)).filter_map(shown).collect(),
++            types: on.iter().filter_map(shown).collect(),
+         })
+     }
++    fn off(&self, id: ObjectId) -> bool {
++        self.snap.off(id.into())
++    }
+     fn children(&self, id: ObjectId) -> Vec<ObjectId> {
+         self.snap.children(id.into()).into_iter().map(ObjectId::from).collect()
+     }
+@@ -295,9 +299,12 @@ impl Snapshot for WorldView {
+         };
+         forms.into_iter().filter_map(|k| self.fields(id, &k, frame).map(|f| (k, f))).collect()
+     }
+-    fn has(&self, info: &ObjInfo, name: &str) -> bool {
++    fn has(&self, info: &ObjInfo, name: &str, disabled: bool) -> bool {
+         let id = info.id.into();
+-        self.names.resolve_all(name).is_ok_and(|cs| cs.iter().any(|c| self.snap.row_tag_of(id, *c).is_some()))
++        let there = |c: &pe_sim::ComponentId| {
++            self.snap.row_tag_of(id, *c).is_some() && (disabled || !self.names.off_alone(&self.snap, id, *c))
++        };
++        self.names.resolve_all(name).is_ok_and(|cs| cs.iter().any(there))
+     }
+     fn distance(&self, a: ObjectId, b: &ObjRef) -> Option<f64> {
+         let other: pe_core::ObjectId = match b.0.as_str() {
+diff --git a/crates/pe-app/src/index.rs b/crates/pe-app/src/index.rs
+index 13ab5fde8ffbae97e50489bc005ce51f569408dc..2a8cef223746681667db6443e0cf51ad1c8a4205 100644
+--- a/crates/pe-app/src/index.rs
++++ b/crates/pe-app/src/index.rs
+@@ -421,6 +421,8 @@ pub fn read(api: &dyn WorldApi, c: &Caller, target: ObjectId, types: &Types) ->
+     let id = pe_seams::world_api::ObjectId::from(target).to_string();
+     let q = Query {
+         select: Some(Selector::Id(ObjRef(id.clone()))),
++        // The panel shows every component the object has, whether it is on or not.
++        include_disabled: true,
+         fields: Some(vec!["*".into()]),
+         limit: Some(1),
+         ..Default::default()
+diff --git a/crates/pe-app/src/spawn.rs b/crates/pe-app/src/spawn.rs
+index 15b2eeb5e42e43bd2af6b55e05c3241d10efaee9..290a02d2801a7618a8cd638203136e3af20f86cf 100644
+--- a/crates/pe-app/src/spawn.rs
++++ b/crates/pe-app/src/spawn.rs
+@@ -741,6 +741,7 @@ struct HomeAdditions {
+ impl HomeAdditions {
+     const FILTER: Filter = Filter {
+         select: None,
++        include_disabled: false,
+         changes: Some(false),
+         fields: Vec::new(),
+         of: Vec::new(),
+@@ -862,13 +863,14 @@ fn has_spawned(api: &dyn WorldApi, c: &Caller) -> Result<(), String> {
+     }
+ }
+ 
+-/// Every id of `/Spawned`'s children, page by page; with `own` only of those `c`'s member made.
++/// Every id of `/Spawned`'s children, page by page, also of those switched off: a clear leaves nothing unseen behind. With
++/// `own` only of those `c`'s member made.
+ fn children(api: &dyn WorldApi, c: &Caller, own: bool) -> Result<Vec<String>, String> {
+     let me = own.then(|| serde_json::to_value(c.member).unwrap_or_default());
+     let mut ids = Vec::new();
+     let mut cursor: Option<Value> = None;
+     loop {
+-        let mut q = json!({"where": {"child_of": SPAWNED}, "limit": 256});
++        let mut q = json!({"where": {"child_of": SPAWNED}, "limit": 256, "include_disabled": true});
+         if let Some(c) = cursor.take() {
+             q["cursor"] = c;
+         }
+diff --git a/crates/pe-mcp/src/mock.rs b/crates/pe-mcp/src/mock.rs
+index f0db5b04f075d2c93ce5a861722525ac1a119a18..24e5788724f289b40e48c736bcf6c7e25495941d 100644
+--- a/crates/pe-mcp/src/mock.rs
++++ b/crates/pe-mcp/src/mock.rs
+@@ -40,6 +40,8 @@ fn obj(n: u8, name: &str, parent: Option<u8>, types: &[&str]) -> ObjectView {
+         creator: MemberId([1; 32]),
+         held_by: None,
+         protected_by: None,
++        off: false,
++        off_components: vec![],
+         types: types.iter().map(|s| s.to_string()).collect(),
+         components: BTreeMap::new(),
+         children: vec![],
+diff --git a/crates/pe-seams/src/world_api.rs b/crates/pe-seams/src/world_api.rs
+index f20ebd4465d08d14f0cd472c99b26e762f109216..eb5229bacea6a573becc56ab70f36751db9ce186 100644
+--- a/crates/pe-seams/src/world_api.rs
++++ b/crates/pe-seams/src/world_api.rs
+@@ -551,6 +551,10 @@ pub struct Query {
+     /// Omitted: the root's children.
+     #[serde(default, rename = "where", skip_serializing_if = "Option::is_none")]
+     pub select: Option<Selector>,
++    // S6 v1.26 (api.md 5.2; the user, 2026-12-24): what is named by its id or a plain path is always there.
++    /// Also what is switched off, objects and components; else `where` and lists leave it out.
++    #[serde(default, skip_serializing_if = "is_false")]
++    pub include_disabled: bool,
+     /// Component names or `Component.field`; `"*"` for everything. Omitted: id, name, parent, version and the
+     /// component types only.
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+@@ -589,9 +593,15 @@ pub struct ObjectView {
+     /// The owner of a `Protection` on it or an ancestor.
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub protected_by: Option<MemberId>,
++    /// Switched off, itself or by something above it (S6 v1.26). Left out when on.
++    #[serde(default, skip_serializing_if = "is_false")]
++    pub off: bool,
+     /// The component types, when no fields were asked for.
+     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+     pub types: Vec<String>,
++    /// The object's components that are switched off by themselves, though the other lists leave them out (S6 v1.26).
++    #[serde(default, skip_serializing_if = "Vec::is_empty")]
++    pub off_components: Vec<String>,
+     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+     pub components: BTreeMap<String, BTreeMap<String, Json>>,
+     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+@@ -661,6 +671,9 @@ pub struct Target {
+     pub id: Option<ObjRef>,
+     #[serde(default, rename = "where", skip_serializing_if = "Option::is_none")]
+     pub select: Option<Selector>,
++    // For `where` (S6 v1.26), as a query's.
++    #[serde(default, skip_serializing_if = "is_false")]
++    pub include_disabled: bool,
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub max: Option<u32>,
+     /// Default: this connection's last read of the object, else its version at the base. `"any"`: a plain write.
+@@ -1144,6 +1157,8 @@ pub struct Motion {
+ pub struct Filter {
+     #[serde(default, rename = "where", skip_serializing_if = "Option::is_none")]
+     pub select: Option<Selector>,
++    #[serde(default, skip_serializing_if = "is_false")]
++    pub include_disabled: bool,
+     /// Edits by anyone (default true).
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub changes: Option<bool>,
+@@ -1272,6 +1287,8 @@ pub struct Changes {
+ pub struct HistoryQuery {
+     #[serde(default, rename = "where", skip_serializing_if = "Option::is_none")]
+     pub select: Option<Selector>,
++    #[serde(default, skip_serializing_if = "is_false")]
++    pub include_disabled: bool,
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub member: Option<MemberId>,
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+diff --git a/crates/pe-world/src/read.rs b/crates/pe-world/src/read.rs
+index f129d4c713db7e3736a31381687f93047b3d1ae5..711b4bc9cb743f1a21f3cb8e4dde0c3923c4ab4b 100644
+--- a/crates/pe-world/src/read.rs
++++ b/crates/pe-world/src/read.rs
+@@ -154,6 +154,11 @@ impl WorldSnapshot {
+         &self.store
+     }
+ 
++    /// Whether object `id` is switched off, itself or by something above it ([`crate::switch`]).
++    pub fn off(&self, id: ObjectId) -> bool {
++        crate::switch::off_in(&self.store, id)
++    }
++
+     pub fn per_player_view(&self) -> Option<crate::per_player::PerPlayerView> {
+         self.world.per_player_view()
+     }
+diff --git a/crates/pe-world/src/switch.rs b/crates/pe-world/src/switch.rs
+index 3780ab11f70d4b2c25e877e7529909008f489f02..aade14c101f8753e100589ffc7c62ccc90241fa7 100644
+--- a/crates/pe-world/src/switch.rs
++++ b/crates/pe-world/src/switch.rs
+@@ -50,7 +50,7 @@ pub(crate) fn marks_off(store: &SimStore, id: ObjectId) -> bool {
+ }
+ 
+ /// Whether component `c` of `id` is off by itself, whatever its object is.
+-fn alone_off(store: &SimStore, id: ObjectId, c: ComponentId) -> bool {
++pub fn alone_off(store: &SimStore, id: ObjectId, c: ComponentId) -> bool {
+     match c {
+         ids::RENDERER => store.get::<Renderer>(id).is_some_and(|r| r.active == 0),
+         ids::COLLIDER => store.get::<Collider>(id).is_some_and(|r| r.active == 0),
+diff --git a/docs/spec/api.md b/docs/spec/api.md
+index 31f450772a58e3db0cdb3e956e31b6e0575c3c66..b09db7686559afef770a1d38df584b138ed493d5 100644
+--- a/docs/spec/api.md
++++ b/docs/spec/api.md
+@@ -385,6 +385,7 @@ Reads one snapshot. `Query`:
+     inside it, at any depth, but not the object itself);
+   - `{"all": [ ... ]}`, the conjunction.
+   Omitted: the root's children.
++- `include_disabled` (default false; S6 v1.26): also what is switched off. See "What is switched off" below.
+ - `fields`: component names, or `Component.field`. Omitted: id, name, parent, version and the list of component
+   types only. Named: those, with the list of types still given, so a reader always sees every component an object
+   has (F6 of the M1 redo). `"*"` returns everything, its components' names as keys.
+@@ -409,6 +410,23 @@ Reads one snapshot. `Query`:
+   default `"world_origin"`) and a page of `objects` as `{id, name}` (`limit` default and most 1000, under the same
+   byte cap, with `more`).
+ - `count_only: true` returns the count and no objects.
++- **What is switched off** (world-model.md 3.2c; the user, 2026-12-24, verbatim: "when referencing objects directly, being
++  switched off shouldnt prevent them from being read or manipulated. when listing the children of an object, whether or
++  not switched off objects appear depends on an optional "include disabled" parameter thats off by default. for most
++  operations like this, include such a parameter"):
++  - **Lists and searches leave it out** unless `include_disabled` is true: the root's children, every selector, paths with
++    `*`, inlined `children`, counts and summaries. An object under one that is off counts as off, so a list of the
++    children of an object that is off is empty.
++  - **Components count like objects.** `has` doesn't find one that is off, and `types`, `"*"` and a summary's `types`
++    leave it out. A script's component is off as well where the script's own mark on the object is.
++  - **What is named directly is always there,** read and changed as if it were on: an id, a path without `*`, a component
++    named in `fields`.
++  - An object that is off says so (`off: true`), and `off_components` always names its components that are off by
++    themselves, though the other lists leave them out: an agent that saw no light would add one. The refusal of such an
++    `add` (5.3) says that the component is there, switched off.
++  - The `where` of an op (5.3), of `watch` (5.4) and of `history` (5.5) goes by the same rule, each with its own
++    `include_disabled`. Scripts have the same parameter under the same name (logic.md).
++  - The inspector asks for everything, and so does a clear, which must leave nothing unseen behind.
+ 
+ The result: `frame`, `settled_frame`, `objects` (each with `id`, `name`, `parent`, `version`, `creator`, `held_by` if
+ held, `protected_by` if protected, and the `components` asked for), and `more`. Every version returned enters the
+@@ -697,7 +715,8 @@ sends nothing. It does not step physics or logic: what a new body then does is a
+ 
+ A change feed with a cursor. `Filter`:
+ - `where`: a selector, as in a query, narrowing everything below to those objects. It is matched once per call
+-  against the newest snapshot, so an object deleted before the call is named by its id [I]. With ids, a filter costs a lookup
++  against the newest snapshot, so an object deleted before the call is named by its id [I], and one switched off since
++  the last call is no longer selected: name its id, or set `include_disabled`. With ids, a filter costs a lookup
+   per change, so an inspector may keep one open per selected object (inspector.md 7, ask 2).
+ - `changes`: edits by anyone: `{change, by, producer, label, frame, settled, created: [...], deleted: [...],
+   reparented: [...], set: [{id, field, value?}]}`. Values are included only for fields `fields` names, or 500
+@@ -1523,6 +1542,8 @@ advice):
+     `CatchingUp` and `CaughtUp` now, which S6 had from the start and nothing ever sent.
+   - **S6 v1.23** (an object's look, solid shape and movement as components of their own; @world-model's design):
+     `Outcome.notes: Vec<String>`, left out when empty (5.3.2).
++  - **S6 v1.26** (the user's ruling on what is switched off, 2026-12-24): `include_disabled` on `Query`, `Target`, `Filter`
++    and `HistoryQuery`, and `ObjectView.off` and `.off_components` (5.2).
+ 
+ ## 12. Open points, and whose they are
+ 

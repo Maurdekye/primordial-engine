@@ -18,7 +18,7 @@ use pe_seams::{
     Class, DomainId, EntrySource, Frame, Hash, HostTime, LineId, MemberKey, ObjectId, Offset, Pos, Replica, SignedEntry,
 };
 use pe_sim::Transform;
-use pe_world::components::{Body, body_kind};
+use pe_world::components::{RigidBody, body_kind};
 use pe_world::preset::{Preset, Session, m1_session};
 use pe_world::{BlobStore, Input, World, perm};
 
@@ -317,7 +317,7 @@ fn pushed_pit() -> (World, PitSource, SignedEntry) {
     };
     let world = m1_session(&session, BlobStore::default()).expect("the pit");
     let balls: Vec<ObjectId> =
-        world.store().iter::<Body>().filter(|(_, b)| b.kind == body_kind::DYNAMIC).map(|(id, _)| id).collect();
+        world.store().iter::<RigidBody>().filter(|(_, b)| b.kind == body_kind::DYNAMIC).map(|(id, _)| id).collect();
     let mut builders: Vec<EntryBuilder> = (0..4).map(|i| EntryBuilder::on_line(&keys, i, LINE)).collect();
     let (mut s, mut late) = (PitSource::default(), None);
     let mut x: u64 = 0x2545_F491_4F6C_DD1D;
@@ -379,7 +379,7 @@ where
 #[test]
 fn a_write_outside_entries_to_a_leafed_record_sends_the_job_whole() {
     let (world, _, _) = pushed_pit();
-    let floor = (world.store().iter::<Body>())
+    let floor = (world.store().iter::<RigidBody>())
         .find(|(_, b)| b.kind == body_kind::STATIC)
         .map(|(id, _)| id)
         .expect("the pit's static");

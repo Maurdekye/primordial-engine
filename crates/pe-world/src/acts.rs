@@ -16,7 +16,7 @@ use pe_seams::GuestLimit;
 use pe_sim::{ComponentId, SimStore, Transform};
 
 use crate::components::Name;
-use crate::components::{Body, Folder, Player, body_kind, ids};
+use crate::components::{Collider, Folder, Player, RigidBody, body_kind, ids};
 pub use crate::guests::{Giver, Guests, Making};
 use crate::templates::{inert_in, is_folder_name_ref, is_template_folder_in, playback_at};
 
@@ -139,8 +139,8 @@ impl StageActs {
                 }
             }
         }
-        let shapes = subtree.iter().filter(|&&x| store.get_raw(ids::SHAPE, x).is_some()).count();
-        if shapes > 0 && store.count(ids::SHAPE).saturating_add(shapes) > self.shape_limit {
+        let shapes = subtree.iter().filter(|&&x| store.get_raw(ids::COLLIDER, x).is_some()).count();
+        if shapes > 0 && store.count(ids::COLLIDER).saturating_add(shapes) > self.shape_limit {
             return refused("copy: past the world's shape limit");
         }
         let scale = store.world_transform(source).map_or([1.0; 3], |t| t.scale);
@@ -158,6 +158,8 @@ impl StageActs {
             d.id() == ComponentId::NODE || [ids::BODY_STATE, ids::MADE].contains(&d.id()) || marks(d)
         };
         let other = |e: pe_core::Error| ActError::Fault(format!("copy: {e}"));
+        // As an edit's copy: a part weighs what it did in its body (3.2b). The copy's root is under none.
+        let weighed = RigidBody::weighed_from_above(store, source);
         for (j, &x) in subtree.iter().enumerate() {
             let id = new[j];
             store.create(id).map_err(other)?;
@@ -169,6 +171,9 @@ impl StageActs {
                 let c = desc.id();
                 let Some(mut row) = store.get_raw(c, x).map(<[u8]>::to_vec) else { continue };
                 crate::links::relink(desc, &mut row, |to| new_of.get(&to).copied().unwrap_or(to));
+                if let Some(&d) = weighed.get(&x).filter(|_| c == ids::COLLIDER) {
+                    row = Collider::weighing(&row, d);
+                }
                 if j == 0 && c == ComponentId::TRANSFORM {
                     store.insert(id, root).map_err(other)?;
                 } else if c == ids::PLAYBACK {
@@ -219,7 +224,7 @@ impl StageActs {
         if self.held.contains(&object) {
             return refused("set_velocity: held");
         }
-        match store.get::<Body>(object) {
+        match RigidBody::on(store, object) {
             Some(b) if b.kind == body_kind::DYNAMIC && !inert_in(store, object) => Ok(()),
             Some(_) => fault("set_velocity: not a live dynamic body"),
             None => fault("set_velocity: the object has no Body"),
@@ -272,7 +277,7 @@ mod tests {
 
     use super::*;
     use crate::BlobStore;
-    use crate::components::{Hand, Name, Protection, Shape, shape_kind};
+    use crate::components::{Collider, Hand, Name, Protection, shape_kind};
     use crate::world::{GENESIS, World};
 
     fn oid(n: u128) -> ObjectId {
@@ -300,8 +305,8 @@ mod tests {
         w.create(oid(FOLDER_ROOT), None, logic, GENESIS).unwrap();
         w.insert(oid(FOLDER_ROOT), Transform::at(pos(0.0, -50.0, 0.0))).unwrap();
         w.insert(oid(FOLDER_ROOT), Name { text }).unwrap();
-        let dynamic = Body { kind: body_kind::DYNAMIC, gravity_scale: 1.0, ..Body::default() };
-        let sphere = Shape { kind: shape_kind::SPHERE, density: 800.0, size: [0.1, 0.0, 0.0], ..Shape::default() };
+        let dynamic = RigidBody { density: 800.0, ..RigidBody::DYNAMIC_DEFAULT };
+        let sphere = Collider { kind: shape_kind::SPHERE, size: [0.1, 0.0, 0.0], ..Collider::default() };
         w.create(oid(BALL), Some(oid(FOLDER_ROOT)), logic, GENESIS).unwrap();
         w.insert(oid(BALL), Transform::local([1.0, 0.0, 0.0])).unwrap();
         w.insert(oid(BALL), dynamic).unwrap();
@@ -357,8 +362,8 @@ mod tests {
         let t = s.world_transform(oid(101)).unwrap();
         assert_eq!((t.pos - pos(3.0, 2.0, 1.0)).0, [0.0; 3]);
         assert_eq!(s.get::<Transform>(oid(102)).unwrap().pos, [0.0, 0.2, 0.0], "a child keeps its local pose");
-        assert_eq!(s.get::<Body>(oid(101)), s.get::<Body>(oid(BALL)));
-        assert_eq!(s.get::<Shape>(oid(102)), s.get::<Shape>(oid(PART)));
+        assert_eq!(s.get::<RigidBody>(oid(101)), s.get::<RigidBody>(oid(BALL)));
+        assert_eq!(s.get::<Collider>(oid(102)), s.get::<Collider>(oid(PART)));
         assert!(s.exists(oid(BALL)), "the source stays");
     }
 
@@ -414,6 +419,19 @@ mod tests {
         assert!(is_refused(copy(&mut w, &acts(), LIVE)), "live: v0.1.2 copies inert objects only");
     }
 
+    /// (The user, 2026-12-24) A script that names a template copies it though it is switched off. The copy is off if the
+    /// template itself was, and on if only its folder was.
+    #[test]
+    fn a_copy_of_what_is_switched_off_is_made() {
+        use crate::components::Active;
+        for (at, copied_off) in [(BALL, true), (FOLDER_ROOT, false)] {
+            let mut w = world();
+            w.insert(oid(at), Active { on: 0, ..Active::default() }).unwrap();
+            let made = copy(&mut w, &acts(), BALL).expect("copied");
+            assert_eq!(w.off(made[0]), copied_off, "{at}");
+        }
+    }
+
     #[test]
     fn a_copy_never_makes_a_marker() {
         let mut w = world();
@@ -451,7 +469,7 @@ mod tests {
     #[test]
     fn a_copy_past_the_shape_limit_is_refused_and_a_bad_rotation_faults() {
         let mut w = world();
-        let full = StageActs { shape_limit: w.store.count(ids::SHAPE) + 1, ..acts() };
+        let full = StageActs { shape_limit: w.store.count(ids::COLLIDER) + 1, ..acts() };
         assert!(is_refused(copy(&mut w, &full, BALL)), "two shapes over a room for one");
         let bad = acts().copy(&mut w.store, oid(BALL), pos(0.0, 0.0, 0.0), [0.0, 0.0, 0.0, 2.0], &mut ids(100));
         assert!(is_fault(bad), "not a unit quaternion");
@@ -484,7 +502,7 @@ mod tests {
         assert!(is_fault(acts().velocity(&w.store, oid(BODY))), "no Body");
         assert!(is_fault(acts().velocity(&w.store, oid(BALL))), "inert");
         let mut w = world();
-        w.store.insert(oid(LIVE), Body { kind: body_kind::STATIC, ..Body::default() }).unwrap();
+        w.store.insert(oid(LIVE), RigidBody::STATIC_DEFAULT).unwrap();
         assert!(is_fault(acts().velocity(&w.store, oid(LIVE))), "static");
     }
 

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use pe_core::{Frame, Hash, ObjectId, Offset, Pos};
 use pe_sim::{Component, Transform};
-use pe_world::components::{Body, BodyState, Shape};
+use pe_world::components::{BodyState, Collider, RigidBody};
 use pe_world::{BlobStore, Claim, GRAVITY, RowsOf, World};
 
 fn oid(n: u128) -> ObjectId {
@@ -27,10 +27,10 @@ fn world() -> World {
     w.insert(oid(1), Transform::at(at(5.0))).unwrap();
     w.insert(oid(2), Transform::local([0.0, 1.0, 0.0])).unwrap();
     w.insert(oid(3), Transform::local([1.0, 0.0, 0.0])).unwrap();
-    w.insert(oid(1), Body::default()).unwrap();
-    w.insert(oid(2), Body::default()).unwrap();
-    w.insert(oid(2), Shape::default()).unwrap();
-    w.insert(oid(3), Shape::default()).unwrap();
+    w.insert(oid(1), RigidBody::STATIC_DEFAULT).unwrap();
+    w.insert(oid(2), RigidBody::STATIC_DEFAULT).unwrap();
+    w.insert(oid(2), Collider::default()).unwrap();
+    w.insert(oid(3), Collider::default()).unwrap();
     w
 }
 
@@ -163,8 +163,8 @@ fn bodies(n: u128) -> World {
     for id in 1..=n {
         w.create(oid(id), None, k, pe_world::GENESIS).unwrap();
         w.insert(oid(id), Transform::at(at(id as f64))).unwrap();
-        w.insert(oid(id), Body::default()).unwrap();
-        w.insert(oid(id), Shape::default()).unwrap();
+        w.insert(oid(id), RigidBody::STATIC_DEFAULT).unwrap();
+        w.insert(oid(id), Collider::default()).unwrap();
     }
     w
 }

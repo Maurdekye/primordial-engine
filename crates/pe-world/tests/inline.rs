@@ -7,7 +7,7 @@ use pe_core::{Frame, ObjectId, Pos};
 use pe_seams::test_util::{EntryBuilder, TestKeys};
 use pe_seams::{Class, Outcome, Reason, SignedEntry};
 use pe_sim::{Component, Transform};
-use pe_world::components::{Name, Shape};
+use pe_world::components::{Collider, Name};
 use pe_world::edit::{Actor, Op, Row, Target, Transaction};
 use pe_world::inline::{MAX_INLINE_BLOB, MAX_INLINE_BYTES, is_inline};
 use pe_world::{BlobRef, BlobStore, World, perm};
@@ -216,7 +216,7 @@ fn a_small_sim_blob_is_inline_too() {
     // The coordinator's (a): SimBlobRef values of 256 bytes or less are of the inline class.
     let mut f = fx();
     let mesh = vec![3u8; 200];
-    let shape = Shape { mesh: BlobRef::of(&mesh), ..Default::default() };
+    let shape = Collider { mesh: BlobRef::of(&mesh), ..Default::default() };
     let create = Op::Create {
         new: 0,
         parent: Target::Root,
@@ -317,7 +317,7 @@ fn an_import_without_a_small_sim_blob_is_refused() {
         new: 0,
         parent: Target::Root,
         index: None,
-        rows: vec![row(Transform::at(Pos::ORIGIN)), row(Shape { mesh: BlobRef::of(&mesh), ..Default::default() })],
+        rows: vec![row(Transform::at(Pos::ORIGIN)), row(Collider { mesh: BlobRef::of(&mesh), ..Default::default() })],
     };
     both(&mut f, &tx(vec![create], vec![mesh.clone()]));
     let mut imp = import_of(&f.here);

@@ -122,7 +122,7 @@ fn newer_world(s: &mut Sim) {
             ChainHead { chain: k.chain, author: k.author, seq: seq as u64, entry: s.submitted[i][seq - 1] }
         })
         .collect();
-    let table = Agreement::present_roles(&s.nodes[0]);
+    let table = Agreement::present_table(&s.nodes[0]);
     s.nodes[0].rebase(crate::JoinBase { frame: base, table, heads });
 }
 
@@ -282,7 +282,7 @@ fn the_replica_s_tail_and_a_pin_hold_the_log() {
 
 /// Member `j` starts from an image at `base` holding what member 0 holds below it, with a log on disk.
 fn join(s: &mut Sim, j: usize, base: Frame) {
-    let table = Agreement::present_roles(&s.nodes[0]);
+    let table = Agreement::present_table(&s.nodes[0]);
     let mut cfg = s.base.clone();
     cfg.members = (0..j).map(|i| s.keys.key(i)).collect();
     cfg.members.sort();
@@ -402,7 +402,7 @@ fn a_history_fetch_keeps_its_log_until_its_job_has_read_it() {
         s.run(150_000);
         let g = Frame(1_200);
         assert_eq!(low(&s, 2) > g.0, risen, "risen {risen}: member 2 answers from {}", low(&s, 2));
-        let table = Agreement::present_roles(&s.nodes[0]);
+        let table = Agreement::present_table(&s.nodes[0]);
         let heads = super::admission::heads_below(&s, &[0, 1, 2], g);
         s.nodes[2].pin_log(None);
         s.nodes[2].rebase(crate::JoinBase { frame: g, table, heads });

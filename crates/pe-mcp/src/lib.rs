@@ -1,6 +1,6 @@
 //! `pe-mcp`: the MCP server as a thin adapter over WorldApi (`docs/spec/api.md` section 6).
 //!
-//! - [`server::WorldServer`]: the nine tools on rmcp, with per-token scopes. It holds no world and runs no engine
+//! - [`server::WorldServer`]: the ten tools on rmcp, with per-token scopes. It holds no world and runs no engine
 //!   loop: every call goes to a WorldApi on a blocking worker.
 //! - Transports, kept from the archived pe-mcp (`archive/crates/pe-mcp`): [`pipe`] (named pipe / Unix socket, the
 //!   default, via `pe-mcp bridge`) and [`http`] (loopback Streamable HTTP, the fallback). An in-process channel uses

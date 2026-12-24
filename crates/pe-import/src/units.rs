@@ -146,7 +146,8 @@ mod tests {
         let b = bake(&read("1e12").unwrap(), Unit::Metre).unwrap();
         assert!(b.vertices.iter().flatten().chain(&b.offset).chain(&b.bounds.size()).all(|c| c.is_finite()), "{b:?}");
         // Baked by hand past the reader: still finite or refused by the collider, never a NaN in a blob.
-        let far = ObjMesh { vertices: vec![[2e38, 0.0, 0.0], [2e38, 1.0, 0.0], [2e38, 0.0, 1.0]], ..mesh(1.0) };
+        let mut far = mesh(1.0);
+        far.vertices = vec![[2e38, 0.0, 0.0], [2e38, 1.0, 0.0], [2e38, 0.0, 1.0]];
         assert_eq!(bake(&far, Unit::Metre).unwrap().bounds.max, [0.0, 1.0, 0.5]);
     }
 

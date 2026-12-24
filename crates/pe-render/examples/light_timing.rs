@@ -81,9 +81,11 @@ fn scene(lamps: &[Lamp]) -> Scene {
             scale: [1.0; 3],
             shape,
             appearance: DEFAULT_APPEARANCE,
+            material: None,
             radius,
             outline: None,
             ghost: None,
+            shadows: true,
         })
     };
     add([0.0, -0.05, -8.0], Shape::Box { half_extents: [20.0, 0.05, 20.0] }, 28.3);

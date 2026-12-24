@@ -16,7 +16,7 @@ use pe_seams::{
     SignedEntry,
 };
 use pe_sim::Transform;
-use pe_world::components::{Body, Hand, Shape, body_kind, shape_kind};
+use pe_world::components::{Collider, Hand, RigidBody, body_kind, shape_kind};
 use pe_world::edit::{Actor, Op, Row, Target, Transaction};
 use pe_world::{BlobStore, GENESIS, HandPose, Input, World, perm};
 
@@ -69,12 +69,25 @@ fn keys() -> TestKeys {
     TestKeys::new(5, 2)
 }
 
-fn dynamic() -> Body {
-    Body { kind: body_kind::DYNAMIC, friction: 0.6, gravity_scale: 1.0, may_sleep: 1, grabbable: 1, ..Body::default() }
+fn dynamic() -> RigidBody {
+    RigidBody {
+        kind: body_kind::DYNAMIC,
+        friction: 0.6,
+        gravity_scale: 1.0,
+        may_sleep: 1,
+        grabbable: 1,
+        ..RigidBody::STATIC_DEFAULT
+    }
 }
 
-fn sphere(radius: f32) -> Shape {
-    Shape { kind: shape_kind::SPHERE, density: 800.0, size: [radius, 0.0, 0.0], ..Shape::default() }
+fn sphere(radius: f32) -> Collider {
+    Collider {
+        kind: shape_kind::SPHERE,
+        density: 800.0,
+        own_density: 1,
+        size: [radius, 0.0, 0.0],
+        ..Collider::default()
+    }
 }
 
 /// A floor, a hand of member 0's at (0, 1, 0), a grabbable ball at x = 2 and six more balls in a row behind it.
@@ -84,8 +97,14 @@ fn world() -> World {
     w.set_member(k, perm::EDITOR);
     w.create(oid(1), None, MemberKey([1; 32]), GENESIS).expect("floor");
     w.insert(oid(1), Transform::at(pos(0.0, -0.5, 0.0))).expect("floor transform");
-    w.insert(oid(1), Body { friction: 0.6, ..Body::default() }).expect("floor body");
-    let floor = Shape { kind: shape_kind::BOX, density: 500.0, size: [10.0, 0.5, 10.0], ..Shape::default() };
+    w.insert(oid(1), RigidBody { friction: 0.6, ..RigidBody::STATIC_DEFAULT }).expect("floor body");
+    let floor = Collider {
+        kind: shape_kind::BOX,
+        density: 500.0,
+        own_density: 1,
+        size: [10.0, 0.5, 10.0],
+        ..Collider::default()
+    };
     w.insert(oid(1), floor).expect("floor shape");
     w.create(oid(HAND), None, k, GENESIS).expect("hand");
     w.insert(oid(HAND), Transform::at(pos(0.0, 1.0, 0.0))).expect("hand transform");
