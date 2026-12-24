@@ -23,7 +23,7 @@ struct Instance {
     m2: vec4<f32>,
     color: vec4<f32>,
     emissive_rough: vec4<f32>,
-    params: vec4<f32>, // metalness, -, -, -
+    params: vec4<f32>, // metalness, the material's row (mapped.wgsl), -, -
 };
 
 // Each region's middle, relative to the anchor. The first is the anchor itself, for what isn't kept.

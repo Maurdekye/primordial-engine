@@ -1,0 +1,13 @@
+diff --git a/crates/pe-render/src/mapped.wgsl b/crates/pe-render/src/mapped.wgsl
+index 9997cf18495d26d9af9441f38af6ad4a6375133c..b562868339f7e822d6dd81358cf284543f3fb6ea 100644
+--- a/crates/pe-render/src/mapped.wgsl
++++ b/crates/pe-render/src/mapped.wgsl
+@@ -125,7 +125,7 @@ fn point_of(i: MOut, front: bool) -> Point {
+     let rough = clamp(i.emissive_rough.w * r, 0.04, 1.0);
+     p.rough = min(sqrt(sqrt(rough * rough * rough * rough + spread)), 1.0);
+     p.metal = clamp(i.metal * e, 0.0, 1.0);
+-    p.open = mix(1.0, o, s.occlusion_strength);
++    p.open = 1.0;
+     return p;
+ }
+ 

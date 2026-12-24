@@ -1,0 +1,13 @@
+diff --git a/crates/pe-render/src/materials.rs b/crates/pe-render/src/materials.rs
+index e5e11d7daac79a0636be6c4526f79a881a71915c..6234027cc3940ff26d931fe01dd35a94b68bc5c2 100644
+--- a/crates/pe-render/src/materials.rs
++++ b/crates/pe-render/src/materials.rs
+@@ -148,7 +148,7 @@ impl Dressed {
+             *before = before.filter(|_| !map.as_ref().is_some_and(&here));
+         }
+         // Changed again before the last one came, it doesn't stay the longer for it.
+-        if self.before.iter().all(Option::is_none) {
++        if true {
+             self.since = now;
+         }
+         for k in (0..MAPS).filter(|&k| maps[k] != self.maps[k]) {

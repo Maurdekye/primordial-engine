@@ -122,15 +122,17 @@ impl MediaUi {
     fn holding(&mut self, input: &UiInput, view: &FrameView, out: &mut UiOutput) {
         let Some((store, save)) = &self.take else { return };
         let files: HashSet<ObjectId> = (view.objects.having(ViewHas::flag(ViewFlags::HELD_LOCAL)).into_iter())
-            .filter(|o| o.face.as_ref().is_some_and(|f| f.take.is_some()))
+            .filter(|o| o.file.is_some())
             .map(|o| o.id)
             .collect();
         let Some((id, hand)) = crate::artifact::held(view, &files) else {
             (self.panel, self.asked) = (None, None);
             return;
         };
-        let face = view.object(id).and_then(|o| o.face.as_ref());
-        let Some((name, file)) = face.and_then(|f| Some((f.take.clone()?, *f.shows.file()))) else { return };
+        let Some((name, file)) = view.object(id).and_then(|o| o.file.as_ref()).map(|f| (f.name.clone(), f.content))
+        else {
+            return;
+        };
         let Some(ray) = input.rays.iter().find(|r| r.pointer == hand).or(input.rays.iter().find(|r| r.pointer == 2))
         else {
             return;
@@ -210,9 +212,10 @@ fn aimed<'a>(
     let button = CardButton::at(hit.uv)?;
     let hidden = ahead.iter().any(|s| {
         s.id != o.id
-            && s.appearance.is_some()
             && s.hand_of.is_none()
-            && Target::of_object(s, WorldPose::of(s))
+            && !s.flags.contains(ViewFlags::HELD_LOCAL)
+            && !s.flags.contains(ViewFlags::OWN_BODY)
+            && Target::of_look(s, WorldPose::of(s))
                 .and_then(|t| t.entry(ray.origin, ray.dir))
                 .is_some_and(|d| d < hit.distance - BEHIND)
     });
@@ -274,8 +277,8 @@ fn place(at: &Path) -> String {
 mod tests {
     use super::*;
     use glam::DVec3;
-    use pe_seams::view::{Appearance, Hand, Holder, ObjectClass, Shape, Sound, SoundClips};
-    use pe_seams::{Face, FileKind, Hash, MemberKey, Offset, Pos};
+    use pe_seams::view::{Drawn, Hand, Holder, ObjectClass, Shape, Sound, SoundClips};
+    use pe_seams::{CarriedFile, Face, FileKind, Hash, MemberKey, Offset, Pos};
     use pe_world::BlobStore;
     use pe_world::file::take_in;
 
@@ -293,16 +296,11 @@ mod tests {
             linear_velocity: [0.0; 3],
             angular_velocity: [0.0; 3],
             shape: Some(Shape::Box { half_extents: half }),
-            appearance: Some(Appearance {
-                base_color: [0.5, 0.5, 0.5, 1.0],
-                emissive: [0.0; 3],
-                roughness: 0.5,
-                metalness: 0.0,
-                material: None,
-            }),
             light: None,
             sound: None,
+            drawn: Some(Drawn::plain(Shape::Box { half_extents: half }, 0.2)),
             face: None,
+            file: None,
             radius: 0.2,
             hand_of: None,
             body_of: None,
@@ -334,8 +332,13 @@ mod tests {
         };
         let sound =
             Sound { generator: SoundGenerator::Clips(Arc::new(clips)), spatial: true, seed: 0, gain: 1.0, radius: 2.0 };
-        let face = Face { shows, size: [2.0 * half[0], 2.0 * half[1]], lift: half[2], take: Some(name), by: BY };
-        ViewObject { face: Some(Arc::new(face)), sound: Some(sound), ..obj(1, [0.0, 0.0, -2.0], half) }
+        let face = Face { shows, size: [2.0 * half[0], 2.0 * half[1]], lift: half[2], by: BY };
+        ViewObject {
+            face: Some(Arc::new(face)),
+            file: Some(Arc::new(CarriedFile { content: file, name, by: BY })),
+            sound: Some(sound),
+            ..obj(1, [0.0, 0.0, -2.0], half)
+        }
     }
 
     fn input(objects: Vec<ViewObject>, rays: Vec<UiRay>) -> UiInput {
@@ -446,11 +449,10 @@ mod tests {
         vec![hand, ViewObject { held_by, flags: ViewFlags::HELD_LOCAL, ..o }]
     }
 
-    fn named(name: &str, file: BlobRef) -> ViewObject {
-        let name: Arc<str> = name.into();
-        let shows = Shows::Card { file, kind: FileKind::Other, len: 5, name: name.clone(), playing: None };
-        let face = Face { shows, size: [0.15, 0.2], lift: 0.006, take: Some(name), by: BY };
-        ViewObject { face: Some(Arc::new(face)), ..obj(1, [0.0, 0.0, -2.0], media::CARD_HALF) }
+    /// A file with its card off, as a picture's is: a copy of it can be taken all the same.
+    fn named(name: &str, content: BlobRef) -> ViewObject {
+        let file = CarriedFile { content, name: name.into(), by: BY };
+        ViewObject { file: Some(Arc::new(file)), ..obj(1, [0.0, 0.0, -2.0], media::CARD_HALF) }
     }
 
     /// R while a file is held saves it as it is; a program is saved at the second press only.

@@ -1,0 +1,13 @@
+diff --git a/crates/pe-render/src/instances.rs b/crates/pe-render/src/instances.rs
+index dd3051658b65387f9b50305266d7eb40e72e17b0..888d3ba6954bedef7dfa9c6e897303f02e993f3e 100644
+--- a/crates/pe-render/src/instances.rs
++++ b/crates/pe-render/src/instances.rs
+@@ -276,7 +276,7 @@ impl Picked {
+     pub fn sort_panes(&mut self, eye: Vec3, both_sides: impl Fn(u32) -> bool) {
+         let mut panes = std::mem::take(&mut self.panes);
+         let away = |p: &Pane| (p.at - eye).length_squared();
+-        panes.sort_by(|a, b| away(b).total_cmp(&away(a)).then(a.id.cmp(&b.id)));
++        panes.sort_by(|a, b| away(a).total_cmp(&away(b)).then(a.id.cmp(&b.id)));
+         let alike = |a: &Pane, b: &Pane| {
+             let of = |p: &Pane| (p.look, p.mesh, p.version, p.page);
+             of(a) == of(b) && !both_sides(a.look)

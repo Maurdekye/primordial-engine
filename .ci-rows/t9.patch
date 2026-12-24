@@ -1,0 +1,13 @@
+diff --git a/crates/pe-render/src/mapped.wgsl b/crates/pe-render/src/mapped.wgsl
+index 9997cf18495d26d9af9441f38af6ad4a6375133c..575df94b2ec1fc271cf67a98a5e9b7554d60c27d 100644
+--- a/crates/pe-render/src/mapped.wgsl
++++ b/crates/pe-render/src/mapped.wgsl
+@@ -98,7 +98,7 @@ fn mapped_normal(i: MOut, s: Surface, t: vec3<f32>) -> vec3<f32> {
+     let given = i.tangent.xyz * inverseSqrt(max(dot(i.tangent.xyz, i.tangent.xyz), 1e-30));
+     let up = cross(n, given) * sign(i.tangent.w);
+     let has = abs(i.tangent.w) > 0.5;
+-    let x = select(across * k, given * sign(s.tile.x), has);
++    let x = select(across * k, given, has);
+     let y = select(-down * k, up * sign(s.tile.y), has);
+     return normalize(x * d.x + y * d.y + n * d.z);
+ }

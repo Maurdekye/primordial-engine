@@ -37,7 +37,7 @@ fn session_with(seed: u64, ends: impl FnOnce(&mut Sim)) -> Sim {
     let (signer, keys) = (Box::new(s.keys.signer(3)), Box::new(s.keys.clone()));
     s.nodes[3] = with_log(Node::awaiting_base(cfg, signer, keys, HostTime(s.now)));
     let base = at_ms(&s, LET_IN + 1_000);
-    let (table, away) = (Agreement::present_roles(&s.nodes[0]), at_ms(&s, AWAY));
+    let (table, away) = (Agreement::present_table(&s.nodes[0]), at_ms(&s, AWAY));
     let heads = heads(&s, [base, away, base, base]);
     s.nodes[3].rebase(crate::JoinBase { frame: base, table, heads });
     s.builders[3] = EntryBuilder::new(&s.keys, 3);
@@ -115,7 +115,7 @@ fn whoever_has_everything_in_between_goes_back_and_loses_nothing() {
         s.down_from[i] = BACK;
     }
     let before = frames(&s, 0, g, to);
-    let table: Vec<(MemberKey, u32)> = s.base.genesis_gov.roles().collect();
+    let table = GovTable::of_rights(Frame(0), s.base.genesis_gov.roles());
     s.nodes[0].rebase(crate::JoinBase { frame: g, table, heads: older });
     s.run(BACK + 5_000);
     assert_eq!(frames(&s, 0, g, to), before);
@@ -131,7 +131,7 @@ fn a_world_is_measured_by_what_the_one_here_has_not_by_what_is_linked() {
     for i in 0..3 {
         s.down_from[i] = BACK;
     }
-    let (older, table) = (heads(&s, [g; 4]), s.base.genesis_gov.roles().collect());
+    let (older, table) = (heads(&s, [g; 4]), GovTable::of_rights(Frame(0), s.base.genesis_gov.roles()));
     s.nodes[3].rebase(crate::JoinBase { frame: g, table, heads: older });
     s.run(BACK + 1_000);
     let theirs = heads(&s, [g, now, g, now]);
@@ -212,7 +212,7 @@ fn what_is_here_links_again_long_before_a_re_run_stops_waiting() {
     }
     let before = frames(&s, 0, g, to);
     s.nodes[0].whole_rebases = true;
-    let table: Vec<(MemberKey, u32)> = s.base.genesis_gov.roles().collect();
+    let table = GovTable::of_rights(Frame(0), s.base.genesis_gov.roles());
     s.nodes[0].rebase(crate::JoinBase { frame: g, table, heads: older });
     let short = |s: &Sim| (0..3).filter(|i| s.nodes[0].linked_seq(&key(s, *i)) < world[*i].2).count();
     assert!(short(&s) > 0, "it was all linked at once: the row tests nothing");
@@ -287,7 +287,7 @@ fn after_a_yes_nothing_has_to_come_from_anybody() {
         if s.let_in[3].is_some_and(|at| at < g) {
             table.insert(s.keys.key(3), 1);
         }
-        let table = table.into_iter().collect();
+        let table = GovTable::of_rights(Frame(0), table);
         s.nodes[i].rebase(crate::JoinBase { frame: g, table, heads: theirs.clone() });
         s.run(BACK + 2_000);
         let end = at_ms(&s, BACK + 1_000);

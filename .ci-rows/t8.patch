@@ -1,0 +1,13 @@
+diff --git a/crates/pe-render/src/mapped.wgsl b/crates/pe-render/src/mapped.wgsl
+index 9997cf18495d26d9af9441f38af6ad4a6375133c..5fe87e953bc6f10fd2f85f9420b71501d4dd73b2 100644
+--- a/crates/pe-render/src/mapped.wgsl
++++ b/crates/pe-render/src/mapped.wgsl
+@@ -81,7 +81,7 @@ struct Point {
+ // the surface at this pixel.
+ fn mapped_normal(i: MOut, s: Surface, t: vec3<f32>) -> vec3<f32> {
+     let n = normalize(i.normal);
+-    let green = select(1.0, -1.0, (s.flags & GREEN_DOWN) != 0u);
++    let green = 1.0;
+     let d = vec3<f32>(t.xy * s.normal_strength * vec2<f32>(1.0, green), t.z);
+     // The directions in which the picture's x grows and its y falls, times how fast.
+     let p1 = dpdx(i.world);

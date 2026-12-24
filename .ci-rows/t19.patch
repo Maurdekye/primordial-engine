@@ -1,0 +1,13 @@
+diff --git a/crates/pe-render/src/mapped.wgsl b/crates/pe-render/src/mapped.wgsl
+index 9997cf18495d26d9af9441f38af6ad4a6375133c..f86966c0ed4dc82f58fc9b41fb69698ed2ccad27 100644
+--- a/crates/pe-render/src/mapped.wgsl
++++ b/crates/pe-render/src/mapped.wgsl
+@@ -199,7 +199,7 @@ fn fs_blended(i: MOut, @builtin(front_facing) front: bool) -> @location(0) vec4<
+         }
+         let body = tone_map(matt);
+         let there = tone_map(matt * alpha);
+-        c = body * alpha + (tone_map(matt * alpha + shine) - there) * mix(1.0, alpha, p.metal);
++        c = body * alpha + (tone_map(matt * alpha + shine * alpha) - there) * mix(1.0, alpha, p.metal);
+     }
+     c = mix(c, g.fog.rgb * alpha, fog_amount(i.world, i.eye));
+     if g.counts.y == 0u || alpha <= 0.0 {

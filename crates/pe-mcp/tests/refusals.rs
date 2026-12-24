@@ -87,6 +87,7 @@ fn name<T: serde::Serialize>(code: &T) -> String {
 fn outcome(status: Status, refusal: Option<Refusal>) -> Outcome {
     Outcome {
         diagnostics: Vec::new(),
+        notes: Vec::new(),
         dry_run: false,
         status,
         repaired_at: None,

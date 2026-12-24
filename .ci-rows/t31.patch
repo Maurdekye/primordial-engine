@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/picture.rs b/crates/pe-app/src/picture.rs
+index 98ea31bfa777392efbe58a79d0893f887ee14d15..ad624fed85ae5a8dfa408a3e08b25d9a72c4aff8 100644
+--- a/crates/pe-app/src/picture.rs
++++ b/crates/pe-app/src/picture.rs
+@@ -58,7 +58,7 @@ const KEEP: Duration = Duration::from_secs(60);
+ /// How long an image is kept itself once the renderer has it: another renderer, the headset's, may want it too.
+ const SPARE: Duration = Duration::from_secs(1);
+ /// How long an image is asked for before it is read: one that shows for a moment only isn't.
+-const NAMED: Duration = Duration::from_millis(100);
++const NAMED: Duration = Duration::from_millis(0);
+ /// The longest wait of one that is read again and again. It is twice as long each time.
+ const LONGEST_WAIT: Duration = Duration::from_secs(10);
+ /// One that isn't asked for this long has to wait from the start.

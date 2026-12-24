@@ -1,0 +1,13 @@
+diff --git a/crates/pe-render/src/materials.rs b/crates/pe-render/src/materials.rs
+index e5e11d7daac79a0636be6c4526f79a881a71915c..cfba86a7b73bb0d5f141e18bff6df2c703298e0e 100644
+--- a/crates/pe-render/src/materials.rs
++++ b/crates/pe-render/src/materials.rs
+@@ -300,7 +300,7 @@ impl Materials {
+         let bgl = device
+             .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("material"), entries: &entries });
+         let sampler = |sharp: bool, clamp: bool| {
+-            let to = if clamp { wgpu::AddressMode::ClampToEdge } else { wgpu::AddressMode::Repeat };
++            let to = if clamp && sharp { wgpu::AddressMode::ClampToEdge } else { wgpu::AddressMode::Repeat };
+             device.create_sampler(&wgpu::SamplerDescriptor {
+                 label: Some("material"),
+                 address_mode_u: to,

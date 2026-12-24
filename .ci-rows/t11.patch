@@ -1,0 +1,13 @@
+diff --git a/crates/pe-render/src/mapped.wgsl b/crates/pe-render/src/mapped.wgsl
+index 9997cf18495d26d9af9441f38af6ad4a6375133c..2bd02a014466875d47ac2bb85e909574627e7883 100644
+--- a/crates/pe-render/src/mapped.wgsl
++++ b/crates/pe-render/src/mapped.wgsl
+@@ -107,7 +107,7 @@ fn point_of(i: MOut, front: bool) -> Point {
+     let s = surfaces[i.row];
+     let c = textureSample(color_map, map_smp, i.uv);
+     let m = textureSample(normal_map, map_smp, i.uv);
+-    let r = textureSample(roughness_map, map_smp, i.uv).g;
++    let r = textureSample(roughness_map, map_smp, i.uv).r;
+     let e = textureSample(metalness_map, map_smp, i.uv).b;
+     let o = textureSample(occlusion_map, map_smp, i.uv).r;
+     let l = textureSample(emissive_map, map_smp, i.uv).rgb;

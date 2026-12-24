@@ -1,0 +1,640 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "081e03631ae99ab57c285b3fc2ca0464c5693767",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-render",
+    "--test",
+    "materials",
+    "--",
+    "a_picture_is_upright_on_every_shape"
+   ],
+   "fails": [
+    "a_picture_is_upright_on_every_shape"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "c120e365b553c2aed75b8601939edfe47fbc9fae",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-render",
+    "--test",
+    "materials",
+    "--",
+    "a_picture_repeats_and_slides"
+   ],
+   "fails": [
+    "a_picture_repeats_and_slides"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "d5a3c9ea2c6a983051c95943c146cf789fcb4c00",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-render",
+    "--test",
+    "materials",
+    "--",
+    "a_picture_repeats_and_slides"
+   ],
+   "fails": [
+    "a_picture_repeats_and_slides"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "bd4f6b0a652fbb2f7348389372e3d74a4f382818",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-render",
+    "--test",
+    "materials",
+    "--",
+    "the_values_show_until_the_image_does"
+   ],
+   "fails": [
+    "the_values_show_until_the_image_does"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "90b5cefc2fee2427528b657c7524ff11f3ce0c49",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-render",
+    "--test",
+    "materials",
+    "--",
+    "the_values_show_until_the_image_does"
+   ],
+   "fails": [
+    "the_values_show_until_the_image_does"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 6",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "0d709d5d6976e97c3ae84a6291e5e556f9a7555c",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-render",
+    "--test",
+    "materials",
+    "--",
+    "bumps_are_lit_from_the_side_they_lean_to"
+   ],
+   "fails": [
+    "bumps_are_lit_from_the_side_they_lean_to"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "red 7",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "a61d6ac97de0844d7f61686cf891af127f8dc10b",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-render",
+    "--test",
+    "materials",
+    "--",
+    "bumps_are_lit_from_the_side_they_lean_to"
+   ],
+   "fails": [
+    "bumps_are_lit_from_the_side_they_lean_to"
+   ],
+   "patch": "t7.patch"
+  },
+  {
+   "name": "red 8",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "ac7f7eccb9cb17174ba83ff18836bbade3102cf3",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-render",
+    "--test",
+    "materials",
+    "--",
+    "bumps_are_lit_from_the_side_they_lean_to"
+   ],
+   "fails": [
+    "bumps_are_lit_from_the_side_they_lean_to"
+   ],
+   "patch": "t8.patch"
+  },
+  {
+   "name": "red 9",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "8f91d4b8bf54de97bb44dc62b8077f68fa47d086",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-render",
+    "--test",
+    "materials",
+    "--",
+    "bumps_are_lit_from_the_side_they_lean_to"
+   ],
+   "fails": [
+    "bumps_are_lit_from_the_side_they_lean_to"
+   ],
+   "patch": "t9.patch"
+  },
+  {
+   "name": "red 10",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "f25155847bf881357fb79ad9c68faaaf18147378",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-render",
+    "--test",
+    "materials",
+    "--",
+    "bumps_are_lit_from_the_side_they_lean_to"
+   ],
+   "fails": [
+    "bumps_are_lit_from_the_side_they_lean_to"
+   ],
+   "patch": "t10.patch"
+  },
+  {
+   "name": "red 11",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "f11559e887dd06d4e9755d29471c5492a672ffa0",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-render",
+    "--test",
+    "materials",
+    "--",
+    "each_map_reads_its_own_channel"
+   ],
+   "fails": [
+    "each_map_reads_its_own_channel"
+   ],
+   "patch": "t11.patch"
+  },
+  {
+   "name": "red 12",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "d779d5be02348d124b8162cbb6b6e528bc925f7d",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-render",
+    "--test",
+    "materials",
+    "--",
+    "each_map_reads_its_own_channel"
+   ],
+   "fails": [
+    "each_map_reads_its_own_channel"
+   ],
+   "patch": "t12.patch"
+  },
+  {
+   "name": "red 13",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "5f9ad5ebbdaf9a3712662c0dc17c79e7a9db0fc6",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-render",
+    "--test",
+    "materials",
+    "--",
+    "each_map_reads_its_own_channel"
+   ],
+   "fails": [
+    "each_map_reads_its_own_channel"
+   ],
+   "patch": "t13.patch"
+  },
+  {
+   "name": "red 14",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "a02a78e49384507e745dd199bd39737b1b23f4fd",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-render",
+    "--test",
+    "materials",
+    "--",
+    "an_unlit_surface_needs_no_light_and_a_glow_map_glows"
+   ],
+   "fails": [
+    "an_unlit_surface_needs_no_light_and_a_glow_map_glows"
+   ],
+   "patch": "t14.patch"
+  },
+  {
+   "name": "red 15",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "635a8edb35664e481e7af36b68f7c9d9359c318d",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-render",
+    "--test",
+    "materials",
+    "--",
+    "an_unlit_surface_needs_no_light_and_a_glow_map_glows"
+   ],
+   "fails": [
+    "an_unlit_surface_needs_no_light_and_a_glow_map_glows"
+   ],
+   "patch": "t15.patch"
+  },
+  {
+   "name": "red 16",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "e722faa1f7f40b6455ff631787e794728b60bc32",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-render",
+    "--test",
+    "materials",
+    "--",
+    "a_cut_out_surface_has_holes_and_so_has_its_shadow"
+   ],
+   "fails": [
+    "a_cut_out_surface_has_holes_and_so_has_its_shadow"
+   ],
+   "patch": "t16.patch"
+  },
+  {
+   "name": "red 17",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "083ef0e148feb6e252d94cda7013657895d4da49",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-render",
+    "--test",
+    "materials",
+    "--",
+    "a_cut_out_surface_has_holes_and_so_has_its_shadow"
+   ],
+   "fails": [
+    "a_cut_out_surface_has_holes_and_so_has_its_shadow"
+   ],
+   "patch": "t17.patch"
+  },
+  {
+   "name": "red 18",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "0d3ca6eed78d0d2fe2c48b515a7fa43ba7ec9970",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-render",
+    "--test",
+    "materials",
+    "--",
+    "see_through_things_are_drawn_far_to_near"
+   ],
+   "fails": [
+    "see_through_things_are_drawn_far_to_near"
+   ],
+   "patch": "t18.patch"
+  },
+  {
+   "name": "red 19",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "0d3ca6eed78d0d2fe2c48b515a7fa43ba7ec9970",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-render",
+    "--lib",
+    "--",
+    "panes_are_drawn_far_to_near"
+   ],
+   "fails": [
+    "panes_are_drawn_far_to_near"
+   ],
+   "patch": "t18.patch"
+  },
+  {
+   "name": "red 20",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "37e72006474d1d43b134d41644f9c5119748a78c",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-render",
+    "--test",
+    "materials",
+    "--",
+    "clear_glass_shines_and_casts_no_shadow"
+   ],
+   "fails": [
+    "clear_glass_shines_and_casts_no_shadow"
+   ],
+   "patch": "t19.patch"
+  },
+  {
+   "name": "red 21",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "e789f882a41cb2cda87db631a7faee2c1eec4c59",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-render",
+    "--test",
+    "materials",
+    "--",
+    "a_mesh_s_own_colours_show"
+   ],
+   "fails": [
+    "a_mesh_s_own_colours_show"
+   ],
+   "patch": "t20.patch"
+  },
+  {
+   "name": "red 22",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "b009f6921a4a1eb0d8ee032739682d3c7fcb062b",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-render",
+    "--test",
+    "materials",
+    "--",
+    "a_full_alpha_looks_solid"
+   ],
+   "fails": [
+    "a_full_alpha_looks_solid"
+   ],
+   "patch": "t21.patch"
+  },
+  {
+   "name": "red 23",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "8ba76bacc568a77d76e1265e4b1dd563251e3475",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-render",
+    "--lib",
+    "--",
+    "rows_that_nothing_draws_any_more_are_used_again"
+   ],
+   "fails": [
+    "rows_that_nothing_draws_any_more_are_used_again"
+   ],
+   "patch": "t22.patch"
+  },
+  {
+   "name": "red 24",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "cc17282bd844c6815137b70e9f022718465edc1a",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-render",
+    "--test",
+    "materials",
+    "--",
+    "colours_under_a_clear_alpha_show_on_a_solid_surface"
+   ],
+   "fails": [
+    "colours_under_a_clear_alpha_show_on_a_solid_surface"
+   ],
+   "patch": "t23.patch"
+  },
+  {
+   "name": "red 25",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "6969ae57aeddf747ccde016c05f9cf57c9b8e6c7",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-render",
+    "--test",
+    "materials",
+    "--",
+    "colours_under_a_clear_alpha_show_on_a_solid_surface"
+   ],
+   "fails": [
+    "colours_under_a_clear_alpha_show_on_a_solid_surface"
+   ],
+   "patch": "t24.patch"
+  },
+  {
+   "name": "red 26",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "26e7d2758fbbf504d7c21d5a98f3162ada56d4f4",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-render",
+    "--lib",
+    "--",
+    "halving_averages_light"
+   ],
+   "fails": [
+    "halving_averages_light"
+   ],
+   "patch": "t25.patch"
+  },
+  {
+   "name": "red 27",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "caf5f5e92f040de8abae3c6d702bd714365cbf20",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-render",
+    "--lib",
+    "--",
+    "halving_averages_light"
+   ],
+   "fails": [
+    "halving_averages_light"
+   ],
+   "patch": "t26.patch"
+  },
+  {
+   "name": "red 28",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "5bc27828657e5e326c2a555cad3ac1c028be552d",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-render",
+    "--test",
+    "materials",
+    "--",
+    "an_image_stays_until_the_next_is_here"
+   ],
+   "fails": [
+    "an_image_stays_until_the_next_is_here"
+   ],
+   "patch": "t27.patch"
+  },
+  {
+   "name": "red 29",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "857be0f090f465f10a749729bfb826d1828eb0b5",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-render",
+    "--test",
+    "materials",
+    "--",
+    "an_image_stays_until_the_next_is_here"
+   ],
+   "fails": [
+    "an_image_stays_until_the_next_is_here"
+   ],
+   "patch": "t28.patch"
+  },
+  {
+   "name": "red 30",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "60c081a92d6014368e0e065e8f2321a422dd211d",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-render",
+    "--lib",
+    "--",
+    "what_a_map_had_stays_until_the_next_is_here"
+   ],
+   "fails": [
+    "what_a_map_had_stays_until_the_next_is_here"
+   ],
+   "patch": "t29.patch"
+  },
+  {
+   "name": "red 31",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "175aa5c084c6f3f46f32889c7dc64bcb38ffdc53",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-render",
+    "--test",
+    "materials",
+    "--",
+    "a_cut_out_surface_has_holes_and_so_has_its_shadow"
+   ],
+   "fails": [
+    "a_cut_out_surface_has_holes_and_so_has_its_shadow"
+   ],
+   "patch": "t30.patch"
+  },
+  {
+   "name": "red 32",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "03ec7be3d16d95932c880fd281085bd4d48a7a85",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "an_image_is_read_once_it_stays_and_ever_later_again",
+    "a_picture_asked_for_once_isn_t_read"
+   ],
+   "fails": [
+    "an_image_is_read_once_it_stays_and_ever_later_again",
+    "a_picture_asked_for_once_isn_t_read"
+   ],
+   "patch": "t31.patch"
+  }
+ ]
+}

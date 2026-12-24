@@ -1,13 +1,13 @@
 [package]
 name = "pe-sdk"
 version = "0.1.0"
-# Written out, not inherited from the workspace: pe-sdk is compiled into every script, and the build identity B hashes
-# this file but not the root's (logic.md 6.2b; pe_logic::build::check_sdk_manifest refuses any `workspace` here).
+# This file is read by cargo, for the engine's own builds. The build service compiles pe-sdk into every script without it
+# (logic.md 4.2), as edition 2024, with no dependency and no feature. So it must say the same, which a test of pe-logic's
+# checks (tests/build_identity.rs).
 edition = "2024"
 license = "MIT OR Apache-2.0"
 publish = false
 description = "The script SDK: what a guest module links against (it builds for wasm32-unknown-unknown and the host)"
 
-# Skeleton from pe-seams v0 (WS-seams). WS-logic, @iter-bench owns this crate and its manifest; the root Cargo.toml
-# already lists it, so adding dependencies here needs no other change.
+# None: the build service gives rustc none.
 [dependencies]

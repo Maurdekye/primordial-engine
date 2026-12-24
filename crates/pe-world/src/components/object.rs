@@ -5,6 +5,7 @@
 //! Zero is not a component's natural state: a row of zeros is switched off, and a surface of zeros is black. A row given in
 //! part is filled from `Default` ([`default_row`]).
 
+use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
 use super::*;
@@ -54,6 +55,110 @@ impl BuiltinMesh {
             shape_kind::CAPSULE => Some(BuiltinMesh::Capsule),
             _ => None,
         }
+    }
+}
+
+/// The kind ([`shape_kind`]) and size an object has in a list or on a map: how it is drawn, or else its collider's. A flat
+/// mesh counts as a box of no depth.
+pub fn outline(drawn: Option<&Renderer>, solid: Option<&Collider>) -> Option<(u32, [f32; 3])> {
+    let drawn = drawn.filter(|r| !r.mesh.is_none()).map(|r| match BuiltinMesh::named(&r.mesh) {
+        Some(BuiltinMesh::Box) => (shape_kind::BOX, r.size),
+        Some(BuiltinMesh::Sphere) => (shape_kind::SPHERE, r.size),
+        Some(BuiltinMesh::Capsule) => (shape_kind::CAPSULE, r.size),
+        Some(BuiltinMesh::Flat) => (shape_kind::BOX, [r.size[0], r.size[1], 0.0]),
+        None => (shape_kind::MESH, r.size),
+    });
+    drawn.or_else(|| solid.map(|c| (c.kind, c.size)))
+}
+
+/// Whether an object is there at all (3.2c). Off, it and everything under it behave as though they didn't exist
+/// ([`crate::switch`]). An object without one is on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
+#[repr(C)]
+pub struct Active {
+    pub on: u8,
+    pub _pad: [u8; 7],
+    /// The object's components that are off though it is on, each as the two halves of its id, the low one first; in
+    /// ascending order, and zeros after the last. Not the ones with a switch of their own ([`Active::own_switch`]).
+    pub off: [u64; 2 * Active::MOST],
+}
+
+impl Active {
+    /// The most components one object can have listed as off.
+    pub const MOST: usize = 16;
+
+    /// The components listed as off.
+    pub fn listed(&self) -> impl Iterator<Item = ComponentId> + '_ {
+        let ids = self.off.as_chunks::<2>().0.iter().map(|h| ComponentId(u128::from(h[0]) | u128::from(h[1]) << 64));
+        ids.take_while(|c| c.0 != 0)
+    }
+
+    pub fn lists(&self, c: ComponentId) -> bool {
+        self.listed().any(|x| x == c)
+    }
+
+    /// This with exactly `off` listed; `None` for more than [`Active::MOST`] or one that can't be ([`Active::listable`]).
+    pub fn listing(self, off: impl IntoIterator<Item = ComponentId>) -> Option<Active> {
+        let off: std::collections::BTreeSet<ComponentId> = off.into_iter().collect();
+        if off.len() > Active::MOST || !off.iter().all(|&c| Active::listable(c)) {
+            return None;
+        }
+        let mut a = Active { off: [0; 2 * Active::MOST], ..self };
+        for (h, c) in a.off.as_chunks_mut::<2>().0.iter_mut().zip(off) {
+            (h[0], h[1]) = (c.0 as u64, (c.0 >> 64) as u64);
+        }
+        Some(a)
+    }
+
+    /// Whether `c` has an `active` field of its own.
+    pub fn own_switch(c: ComponentId) -> bool {
+        [ids::RENDERER, ids::COLLIDER, ids::RIGID_BODY].contains(&c)
+    }
+
+    /// Whether `c` can be listed: a script's component, or one of the engine's that an edit may take off an object and that
+    /// has no switch of its own. A protection can't: what is off stays protected (7.8).
+    pub fn listable(c: ComponentId) -> bool {
+        const NEVER: [ComponentId; 14] = [
+            ComponentId(0),
+            ComponentId::NODE,
+            ComponentId::TRANSFORM,
+            ids::BODY_STATE,
+            ids::HAND,
+            ids::PLAYER,
+            ids::PLAYER_NAME,
+            ids::PROTECTION,
+            ids::LIMITS,
+            ids::ACCESS,
+            ids::INVITED,
+            ids::ACTIVE,
+            ids::SCRIPTS_HELD,
+            ids::MADE,
+        ];
+        !NEVER.contains(&c) && !Active::own_switch(c)
+    }
+
+    /// The field index of the first field an edit may not write, if any: 2 a list that isn't as [`Active::listing`] writes
+    /// it.
+    pub fn invalid_field(&self) -> Option<u32> {
+        (self.listing(self.listed()) != Some(*self)).then_some(2)
+    }
+}
+
+impl Default for Active {
+    fn default() -> Self {
+        Active { on: 1, _pad: [0; 7], off: [0; 2 * Active::MOST] }
+    }
+}
+
+impl Component for Active {
+    const ID: ComponentId = ids::ACTIVE;
+    const NAME: &'static str = "Active";
+    fn fields() -> Vec<FieldDesc> {
+        fields![Active;
+            "on": on, Bool, 1;
+            "_pad": _pad, U8, 7;
+            "off": off, U64, 2 * Active::MOST as u32;
+        ]
     }
 }
 
@@ -137,6 +242,12 @@ impl Collider {
     pub fn density_on(&self, body: f32) -> f32 {
         if self.own_density != 0 { self.density } else { body }
     }
+
+    /// The collider row `row` with a density of its own, `density`.
+    pub(crate) fn weighing(row: &[u8], density: f32) -> Vec<u8> {
+        let c: Collider = bytemuck::pod_read_unaligned(row);
+        bytemuck::bytes_of(&Collider { density, own_density: 1, ..c }).to_vec()
+    }
 }
 
 impl Component for Collider {
@@ -157,8 +268,8 @@ impl Component for Collider {
 }
 
 /// How an object moves (3.2b), the component named `Body`: its solid parts are its own [`Collider`] and those of its
-/// descendants that have no `RigidBody` of their own. Switched off it counts as absent, so its parts belong to the body
-/// above, if there is one.
+/// descendants that have no `RigidBody` of their own. Switched off it counts as absent ([`RigidBody::on`]), so its parts
+/// belong to the body above, if there is one.
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 #[repr(C)]
 pub struct RigidBody {
@@ -179,30 +290,97 @@ pub struct RigidBody {
 }
 
 impl RigidBody {
-    /// The density of a body whose author gives none (kg/m^3): the templates' (`preset::TEMPLATE_DENSITY`).
+    /// The density of a body whose author gives none (kg/m^3): the templates' (`preset::TEMPLATE_DENSITY`), so a
+    /// shape made through the API weighs what a spawned one does (api.md 5.3).
     pub const DEFAULT_DENSITY: f32 = 300.0;
 
-    /// The default body of `kind`: [`Body::default_of`]'s values, switched on.
+    /// The game's default body (user: "everything is physics enabled by default"; api.md 5.3): what a solid object made
+    /// through the API or a script gets unless its author turns physics off ([`crate::default_body`]), and what the
+    /// templates carry. A body given in part is filled from it.
+    pub const DYNAMIC_DEFAULT: RigidBody = RigidBody {
+        kind: body_kind::DYNAMIC,
+        friction: 0.6,
+        restitution: 0.0,
+        linear_damping: 0.1,
+        angular_damping: 0.3,
+        rolling_resistance: 0.05,
+        gravity_scale: 1.0,
+        density: RigidBody::DEFAULT_DENSITY,
+        bullet: 0,
+        may_sleep: 1,
+        grabbable: 1,
+        active: 1,
+    };
+
+    /// The default static body: a mesh's (a mesh has no mass, and never collides with another mesh), and the
+    /// presets' floors, walls and course. It collides and never moves, so it has no gravity or damping, and it isn't
+    /// grabbable (@coordinator-opus).
+    pub const STATIC_DEFAULT: RigidBody = RigidBody {
+        kind: body_kind::STATIC,
+        linear_damping: 0.0,
+        angular_damping: 0.0,
+        rolling_resistance: 0.0,
+        gravity_scale: 0.0,
+        may_sleep: 0,
+        grabbable: 0,
+        ..RigidBody::DYNAMIC_DEFAULT
+    };
+
+    /// The default for a body of `kind`: [`RigidBody::STATIC_DEFAULT`] for a static one, otherwise
+    /// [`RigidBody::DYNAMIC_DEFAULT`] with that kind.
     pub const fn default_of(kind: u32) -> RigidBody {
-        RigidBody::from_old(&Body::default_of(kind), RigidBody::DEFAULT_DENSITY)
+        if kind == body_kind::STATIC {
+            RigidBody::STATIC_DEFAULT
+        } else {
+            RigidBody { kind, ..RigidBody::DYNAMIC_DEFAULT }
+        }
     }
 
-    /// A body as it was before it had a density and a switch.
-    pub const fn from_old(b: &Body, density: f32) -> RigidBody {
-        RigidBody {
-            kind: b.kind,
-            friction: b.friction,
-            restitution: b.restitution,
-            linear_damping: b.linear_damping,
-            angular_damping: b.angular_damping,
-            rolling_resistance: b.rolling_resistance,
-            gravity_scale: b.gravity_scale,
-            density,
-            bullet: b.bullet,
-            may_sleep: b.may_sleep,
-            grabbable: b.grabbable,
-            active: 1,
+    /// `id`'s body, if it has one and both are switched on. Whatever asks whether an object has a body asks this: one that is
+    /// off behaves in every way as if it weren't there.
+    pub fn on(store: &pe_sim::SimStore, id: ObjectId) -> Option<&RigidBody> {
+        crate::switch::get_on::<RigidBody>(store, id)
+    }
+
+    /// `id`'s body, if it has one whose own switch is on: whether its object is there doesn't matter to what a part weighs.
+    fn own(store: &pe_sim::SimStore, id: ObjectId) -> Option<&RigidBody> {
+        store.get::<RigidBody>(id).filter(|b| b.active != 0)
+    }
+
+    /// The density of the body that a part right under `id` belongs to, if there is one: `id`'s, or of the next above.
+    pub(crate) fn density_at(store: &pe_sim::SimStore, id: ObjectId) -> Option<f32> {
+        RigidBody::own(store, id).map(|b| b.density).or_else(|| RigidBody::density_above(store, id))
+    }
+
+    /// The density of the body `id` is under, if it is under one.
+    fn density_above(store: &pe_sim::SimStore, id: ObjectId) -> Option<f32> {
+        let mut at = store.parent(id);
+        while let Some(x) = at {
+            if let Some(b) = RigidBody::own(store, x) {
+                return Some(b.density);
+            }
+            at = store.parent(x);
         }
+        None
+    }
+
+    /// Those of `top` and what is under it whose colliders weigh what a body above `top` says, with that body's density.
+    /// Somewhere else they would weigh what they find there, so what copies or takes `top` out writes it on each of them
+    /// ([`Collider::weighing`]). Empty when `top` has a body itself or is under none.
+    pub(crate) fn weighed_from_above(store: &pe_sim::SimStore, top: ObjectId) -> BTreeMap<ObjectId, f32> {
+        let mut found = BTreeMap::new();
+        if RigidBody::own(store, top).is_some() {
+            return found;
+        }
+        let Some(density) = RigidBody::density_above(store, top) else { return found };
+        let mut stack = vec![top];
+        while let Some(x) = stack.pop() {
+            if store.get::<Collider>(x).is_some_and(|c| c.own_density == 0) {
+                found.insert(x, density);
+            }
+            stack.extend(store.children(x).filter(|&c| RigidBody::own(store, c).is_none()));
+        }
+        found
     }
 
     /// The field index of the first field an edit may not write, if any: 0 an unknown kind.
@@ -213,7 +391,7 @@ impl RigidBody {
 
 impl Default for RigidBody {
     fn default() -> Self {
-        RigidBody::default_of(body_kind::DYNAMIC)
+        RigidBody::DYNAMIC_DEFAULT
     }
 }
 
@@ -396,17 +574,32 @@ impl Component for Standard {
     }
 }
 
-/// The row a component starts from when its author gives only some fields: `Default`'s, for the components whose zeros
-/// mean something else. `None` for the others, which start at zero.
-pub fn default_row(c: ComponentId) -> Option<Vec<u8>> {
-    fn of<T: Component + Default>() -> Option<Vec<u8>> {
-        Some(bytemuck::bytes_of(&T::default()).to_vec())
+/// The row a component starts from when its author gives only the fields `given` names: `Default`'s, for the components
+/// whose zeros mean something else. `None` for the others, which start at zero.
+///
+/// A number multiplies its map, so a map given without its number starts that number at 1: it shows as it is.
+pub fn default_row(c: ComponentId, given: impl Fn(&str) -> bool) -> Option<Vec<u8>> {
+    fn row<T: Component>(v: T) -> Option<Vec<u8>> {
+        Some(bytemuck::bytes_of(&v).to_vec())
     }
     match c {
-        ids::RENDERER => of::<Renderer>(),
-        ids::COLLIDER => of::<Collider>(),
-        ids::RIGID_BODY => of::<RigidBody>(),
-        ids::STANDARD => of::<Standard>(),
+        ids::RENDERER => row(Renderer::default()),
+        ids::COLLIDER => row(Collider::default()),
+        ids::RIGID_BODY => row(RigidBody::default()),
+        ids::ACTIVE => row(Active::default()),
+        ids::STANDARD => {
+            let mut s = Standard::default();
+            if given("roughness_map") {
+                s.roughness = 1.0;
+            }
+            if given("metalness_map") {
+                s.metalness = 1.0;
+            }
+            if given("emissive_map") {
+                s.emissive = [1.0; 3];
+            }
+            row(s)
+        }
         _ => None,
     }
 }
@@ -429,7 +622,7 @@ mod tests {
                 "{}: every link says what it takes",
                 d.name()
             );
-            let row = default_row(d.id()).unwrap_or_else(|| vec![0; d.size()]);
+            let row = default_row(d.id(), |_| false).unwrap_or_else(|| vec![0; d.size()]);
             assert_eq!(d.invalid_field(&row), None, "{}", d.name());
         }
         assert_eq!(Standard::desc().fields()[Standard::FLAGS as usize].name, "flags");
@@ -452,6 +645,21 @@ mod tests {
         assert_eq!(Material { shader: [1; 32], ..Material::default() }.invalid_field(), Some(0));
         assert_eq!(Standard { flags: 7, ..Standard::default() }.invalid_field(), None);
         assert_eq!(Standard { flags: 8, ..Standard::default() }.invalid_field(), Some(Standard::FLAGS));
+    }
+
+    /// A map given without its number shows: the numbers multiply the maps (@shader-lang).
+    #[test]
+    fn a_map_given_alone_shows_as_it_is() {
+        let with = |map: &str| {
+            let row = default_row(ids::STANDARD, |f| f == map).unwrap();
+            let s: Standard = bytemuck::pod_read_unaligned(&row);
+            (s.roughness, s.metalness, s.emissive[0])
+        };
+        assert_eq!(["", "color_map"].map(with), [(0.5, 0.0, 0.0); 2]);
+        assert_eq!(
+            ["roughness_map", "metalness_map", "emissive_map"].map(with),
+            [(1.0, 0.0, 0.0), (0.5, 1.0, 0.0), (0.5, 0.0, 1.0)]
+        );
     }
 
     #[test]

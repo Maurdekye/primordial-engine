@@ -1,0 +1,13 @@
+diff --git a/crates/pe-render/src/mapped.wgsl b/crates/pe-render/src/mapped.wgsl
+index 9997cf18495d26d9af9441f38af6ad4a6375133c..059407ce34a97634cd77a300bf01a76a11c814b8 100644
+--- a/crates/pe-render/src/mapped.wgsl
++++ b/crates/pe-render/src/mapped.wgsl
+@@ -90,7 +90,7 @@ fn mapped_normal(i: MOut, s: Surface, t: vec3<f32>) -> vec3<f32> {
+     let u2 = dpdy(i.uv);
+     let q1 = cross(p2, n);
+     let q2 = cross(n, p1);
+-    let turn = sign(dot(p1, q1));
++    let turn = 1.0;
+     let across = (q1 * u1.x + q2 * u2.x) * turn;
+     let down = (q1 * u1.y + q2 * u2.y) * turn;
+     let k = inverseSqrt(max(max(dot(across, across), dot(down, down)), 1e-30));

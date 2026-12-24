@@ -4,7 +4,7 @@ use glam::DVec3;
 use pe_seams::{ObjectId, Pos};
 use pe_sim::transform::rotate;
 use pe_sim::{ComponentId, SimStore, Transform, WorldTransform};
-use pe_world::components::{Shape, engine_registry, ids, shape_kind};
+use pe_world::components::{Collider, Renderer, engine_registry, ids, outline, shape_kind};
 use pe_world::content::Content;
 
 use super::TakeOutPose;
@@ -12,7 +12,8 @@ use super::TakeOutPose;
 /// Extra room beyond the player's capsule, so the near edge is within reach without intersecting the player.
 const BODY_GAP: f64 = 0.40;
 
-/// Shape bounds in the content's authored orientation, with the root's position at the origin.
+/// The bounds of what's solid and what's drawn, without what is switched off, in the content's authored orientation, with
+/// the root's position at the origin.
 /// Composition uses the same hierarchy rules as the live world, including rotated and scaled children.
 pub(super) fn shape_bounds(content: &Content) -> Option<(DVec3, DVec3)> {
     let mut store = SimStore::new(Arc::new(engine_registry()), 0);
@@ -24,7 +25,7 @@ pub(super) fn shape_bounds(content: &Content) -> Option<(DVec3, DVec3)> {
             store.set_parent(object, Some(id(parent)), None).ok()?;
         }
         for (component, bytes) in &item.rows {
-            if *component == ComponentId::TRANSFORM || *component == ids::SHAPE {
+            if [ComponentId::TRANSFORM, ids::COLLIDER, ids::RENDERER, ids::ACTIVE].contains(component) {
                 store.insert_raw(*component, object, bytes).ok()?;
             }
         }
@@ -37,7 +38,12 @@ pub(super) fn shape_bounds(content: &Content) -> Option<(DVec3, DVec3)> {
 
     let mut min = DVec3::splat(f64::INFINITY);
     let mut max = DVec3::splat(f64::NEG_INFINITY);
-    for (object, shape) in store.iter::<Shape>() {
+    let on = |id: ObjectId, c| pe_world::switch::there(&store, id, c);
+    let solid = store.iter::<Collider>().filter(|(id, _)| on(*id, ids::COLLIDER));
+    let solid = solid.filter_map(|(id, c)| Some((id, outline(None, Some(c))?)));
+    let drawn = store.iter::<Renderer>().filter(|(id, _)| on(*id, ids::RENDERER));
+    let drawn = drawn.filter_map(|(id, r)| Some((id, outline(Some(r), None)?)));
+    for (object, shape) in solid.chain(drawn) {
         let Some(transform) = store.world_transform(object) else { continue };
         let centre = DVec3::from_array((transform.pos - Pos::ORIGIN).0);
         let extent = shape_extent(shape, &transform);
@@ -47,11 +53,11 @@ pub(super) fn shape_bounds(content: &Content) -> Option<(DVec3, DVec3)> {
     Some(if min.is_finite() && max.is_finite() { (min, max) } else { (DVec3::ZERO, DVec3::ZERO) })
 }
 
-pub(super) fn shape_extent(shape: &Shape, transform: &WorldTransform) -> DVec3 {
+pub(super) fn shape_extent((kind, size): (u32, [f32; 3]), transform: &WorldTransform) -> DVec3 {
     let scale = DVec3::from_array(transform.scale.map(f64::from)).abs();
-    let size = DVec3::from_array(shape.size.map(f64::from)).abs();
+    let size = DVec3::from_array(size.map(f64::from)).abs();
     let rot = |axis: DVec3| DVec3::from_array(rotate(transform.rot, axis.to_array())).abs();
-    match shape.kind {
+    match kind {
         shape_kind::SPHERE => DVec3::splat(size.x * scale.max_element()),
         shape_kind::CAPSULE => {
             DVec3::splat(size.x * scale.max_element()) + rot(DVec3::Y) * size.y * scale.max_element()
@@ -91,6 +97,31 @@ pub(super) fn take_out_at(content: &Content, head: Option<TakeOutPose>, ground: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What is switched off takes no room: a part by its object's switch, or a collider by its own.
+    #[test]
+    fn what_is_off_takes_no_room() {
+        use pe_sim::Component;
+        use pe_world::components::Active;
+        use pe_world::content::Item;
+        fn row<T: Component>(v: T) -> (ComponentId, Vec<u8>) {
+            (T::ID, bytemuck::bytes_of(&v).to_vec())
+        }
+        let part = |parent, x, collider, active| {
+            let rows = vec![
+                row(Transform::local([x, 0.0, 0.0])),
+                row(collider),
+                row(Active { on: active, ..Active::default() }),
+            ];
+            Item { parent, rows }
+        };
+        let small = Collider { size: [0.5; 3], ..Collider::default() };
+        let far = |on, active| {
+            let items = vec![part(None, 0.0, small, 1), part(Some(0), 5.0, Collider { active, ..small }, on)];
+            shape_bounds(&Content { items, ..Content::default() }).unwrap().1.x
+        };
+        assert_eq!([far(1, 1), far(0, 1), far(1, 0)], [5.5, 0.5, 0.5]);
+    }
     use glam::{DQuat, Quat, Vec3};
     use pe_render::pose::WorldPose;
     use pe_replica::{PeWorld, ReplicaConfig, ReplicaImpl, mock::MockClock};
@@ -98,7 +129,7 @@ mod tests {
     use pe_seams::{Class, DomainId, Frame, Offset, Outcome, Replica, SimRate};
     use pe_world::edit::Actor;
     use pe_world::preset::home::{home_on, starter};
-    use pe_world::{BlobStore, components::Body, perm};
+    use pe_world::{BlobStore, components::RigidBody, perm};
     use std::time::Duration;
 
     #[test]
@@ -139,7 +170,7 @@ mod tests {
             );
             let bodies: Vec<_> = created
                 .into_iter()
-                .filter(|&id| world.store().get::<Body>(id).is_some())
+                .filter(|&id| world.store().get::<RigidBody>(id).is_some())
                 .map(|id| (id, pos(id)))
                 .collect();
             assert!(!bodies.is_empty(), "{name} must exercise physics");
@@ -157,7 +188,7 @@ mod tests {
                     assert!((pose.position[2] - start[2]).abs() < 0.12, "{name} slid at {f}: {pose:?}");
                     // Check the authored up axis. A round ball may roll without tipping over.
                     let object = replica.world().world().store();
-                    if object.get::<Shape>(*id).is_none_or(|s| s.kind != shape_kind::SPHERE) {
+                    if object.get::<Collider>(*id).is_none_or(|s| s.kind != shape_kind::SPHERE) {
                         let up = Quat::from_array(pose.rotation) * Vec3::Y;
                         let expected = Quat::from_array(original.rot) * Vec3::Y;
                         assert!(up.dot(expected) > 0.98, "{name} tipped at {f}: {pose:?}");

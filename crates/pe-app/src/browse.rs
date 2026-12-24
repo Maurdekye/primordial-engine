@@ -396,7 +396,7 @@ impl Browser {
     }
 
     /// Add a player as a friend, at once and one way (crate::friends); written before it counts. `Err`: why not, for the
-    /// page. This and the next three wait for the disk (some ms): not for a frame's thread.
+    /// page. This and the next four wait for the disk (some ms): not for a frame's thread.
     pub fn add_friend(&self, key: MemberKey) -> Result<(), String> {
         let recent = self.recent();
         crate::friends::add(&self.friends, key, recent.list.iter().find(|p| p.key == key))
@@ -410,6 +410,11 @@ impl Browser {
     /// This player's own name for a friend; an empty one takes it off.
     pub fn name_friend(&self, key: MemberKey, name: &str) -> Result<(), String> {
         crate::friends::own_name(&self.friends, key, name)
+    }
+
+    /// Make a friend this player's confidant, or no longer one.
+    pub fn confide(&self, key: MemberKey, on: bool) -> Result<(), String> {
+        crate::friends::confide(&self.friends, key, on)
     }
 
     /// Hide the line that says `key` added this player.

@@ -1,0 +1,13 @@
+diff --git a/crates/pe-render/src/materials.rs b/crates/pe-render/src/materials.rs
+index e5e11d7daac79a0636be6c4526f79a881a71915c..9ffca9e4f61baf27ef16b89e95bf05442c1dfdbc 100644
+--- a/crates/pe-render/src/materials.rs
++++ b/crates/pe-render/src/materials.rs
+@@ -88,7 +88,7 @@ impl Surface {
+             occlusion_strength: or(m.occlusion_strength, 1.0).clamp(0.0, 1.0),
+             // What is wholly clear is never there, nor is its shadow.
+             cutoff: or(m.cutoff, 0.5).clamp(1e-3, 1.0),
+-            flags: on(m.green_down, GREEN_DOWN) | on(m.unlit, UNLIT),
++            flags: on(m.green_down, GREEN_DOWN) | on(false, UNLIT),
+         }
+     }
+ }

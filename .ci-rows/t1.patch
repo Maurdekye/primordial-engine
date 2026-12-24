@@ -1,0 +1,13 @@
+diff --git a/crates/pe-render/src/mapped.wgsl b/crates/pe-render/src/mapped.wgsl
+index 9997cf18495d26d9af9441f38af6ad4a6375133c..0281f66f81a6ea0605959672929f785f78077aa8 100644
+--- a/crates/pe-render/src/mapped.wgsl
++++ b/crates/pe-render/src/mapped.wgsl
+@@ -57,7 +57,7 @@ fn vs_mapped(v: VIn, m: MIn/*VIEW*/) -> MOut {
+     o.eye = g.eye[vi].xyz;
+     o.world = w;
+     o.normal = normal_of(v, i);
+-    o.uv = m.uv * s.tile + s.offset;
++    o.uv = vec2<f32>(m.uv.x, 1.0 - m.uv.y) * s.tile + s.offset;
+     // A mirrored object's third axis points the other way.
+     o.tangent = vec4<f32>(model * m.tangent.xyz, m.tangent.w * sign(determinant(model)));
+     o.color = i.color * m.color;

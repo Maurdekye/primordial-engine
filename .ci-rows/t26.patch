@@ -1,0 +1,13 @@
+diff --git a/crates/pe-render/src/images.rs b/crates/pe-render/src/images.rs
+index e8847819ce6e8e4d23bdc8246d667927fd5b4f9d..fb17f2156e7dd7af87ea21779b7a338ffa2e5e06 100644
+--- a/crates/pe-render/src/images.rs
++++ b/crates/pe-render/src/images.rs
+@@ -125,7 +125,7 @@ impl FaceImage {
+ 
+     /// [`FaceImage::new`], its smaller levels made as `read` says.
+     pub fn read(width: u32, height: u32, mut rgba: Vec<u8>, max_side: u32, read: Read) -> Option<FaceImage> {
+-        if matches!(read, Read::Normal | Read::Opaque) {
++        if matches!(read, Read::Normal) {
+             // A file's own alpha says nothing here.
+             rgba.iter_mut().skip(3).step_by(4).for_each(|a| *a = 255);
+         }

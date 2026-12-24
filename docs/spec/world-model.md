@@ -481,7 +481,12 @@ Players call worlds **domains** (the user's ruling); the code keeps "world".
   is refused. A domain's settings rows, which no save holds, are carried unchecked: the edit path refuses them, and the
   home's loader takes them off before it writes anything. `Pos` fields inside rows are copied unchanged, as `Copy` does.
   - **Links between objects** are stored as places in the content (the item's index plus one, 0 for none), since a saved
-    object has no id. One to an object that isn't in the content is empty.
+    object has no id. One to an object that isn't in the content is empty, with one exception: a **material** outside what
+    was copied comes along, as one more object under the copied one with its `Material` and `Standard` alone, so a table
+    painted with a shared material keeps its look. One that someone else protects (7.8) stays behind, what used it is
+    drawn plain grey, and the copy says so (`Content::kept_back`).
+  - **An older save's components are converted as it is read** (3.2b), before anything else looks at it, to the same content
+    on every machine. A value that no row may hold now is put right and counted (`Content::corrected`).
   - **Sections** (format 3) follow the rest: each a name and its bytes. One this build doesn't know or can't read is passed
     over and named (`Content::unread`), and everything else still opens. Content that needs none is written as format 2,
     which the versions before sections read.
@@ -524,7 +529,7 @@ Players call worlds **domains** (the user's ruling); the code keeps "world".
   after a few more. If the file can't be kept, nothing is saved in that session.
 - **The courtyard** (`preset::courtyard`, v0.2.0; the user's accepted model, m8): a new home's content. One top-level
   `Courtyard` object holds 100 pieces, one object per piece named as in the model, at its place and turn, with one
-  child per material (a mesh `Shape` naming a `PEM1` blob and a flat-colour `Appearance`); a piece whose parts all
+  child per material (a mesh `Collider` naming a `PEM1` blob, a `Renderer` of the same mesh, and a flat-colour `Material`); a piece whose parts all
   collide carries a static `Body`. The pond's water surface is drawn and never collides; its basin's wall and floor
   (0.27 m below the court, under the mover's 0.3 m step-up) carry their own bodies. Beside it an `Arrival` marker on
   the court floor, where members arrive, and the `Dawn ambience` (`courtyard::dawn_ambience`): one object at the
@@ -618,7 +623,7 @@ Players call worlds **domains** (the user's ruling); the code keeps "world".
   - mass comes from each shape's density (mass over volume), computed by pe-physics in one fixed order everywhere.
     The schema shows a derived, read-only `mass_kg` per body, so people and agents still see a mass; setting it is
     done through density (@chunks-reviewer's r5 Low, a note for @api-eng's schema mapping);
-  - a body's shapes are its own `Shape` plus those of its descendants that have no `Body` of their own, in id order,
+  - a body's shapes are its own `Collider` plus those of its descendants that have no `Body` of their own, in id order,
     up to 64 (a compound body: a table is one body with five boxes);
   - **a mesh shape may be on any body, moving ones included** (the user answer 1; [I, draft for
     @fable-reviewer, built in the bullet work's part 2 after M1, with hulls, which can't be built today either
@@ -633,7 +638,7 @@ Players call worlds **domains** (the user's ruling); the code keeps "world".
       shape's transform, **composed down the chain** from the body to the shape, is exactly the body's: the
       position as the build uses it (the `f32` that pe-replica's `part()` casts from `f64`) all ±0, and the
       rotation's x, y and z all ±0 with w ±1 (the composed rotation's sign is not canonical, so (0, 0, 0, −1)
-      passes). That is the body's own `Shape`, or a child at its origin, unturned. Anywhere else the body is
+      passes). That is the body's own `Collider`, or a child at its origin, unturned. Anywhere else the body is
       `Unbuildable::Shape`, with the reason: "a mesh child must sit at its body's origin, unturned: snap it there,
       or make the mesh the body's own shape". The limit is wide: one misplaced mesh child makes the whole body
       unbuildable, and imported models usually carry their meshes on child nodes. Today's workarounds are the
@@ -759,7 +764,7 @@ Players call worlds **domains** (the user's ruling); the code keeps "world".
     placement limit: a child hull's points are scaled on the shape's own axes, then turned, then offset into the
     body's frame, as an offset box is; the scale floor is judged on those axes of the world scale.
   - **The blob formats** (@coordinator-opus, Q2, after @vdw-physics's proposal and @fable-reviewer's
-    points). `Shape.mesh` names a mesh or a hull blob by `Shape.kind`; both travel inside their entry (3.4, carried
+    points). `Collider.mesh` names a mesh or a hull blob by `Collider.kind`; both travel inside their entry (3.4, carried
     blobs). Common to both: little-endian; coordinates are `f32` metres in the shape's local frame, before the
     body's scale; the blob is exactly as long as its counts say, with nothing after; an unknown magic or version is
     a fault, the same on every machine, never a guess. pe-physics checks every blob when it builds the body: every
@@ -836,26 +841,27 @@ Players call worlds **domains** (the user's ruling); the code keeps "world".
   to copy, hash and roll back.
 - **Engine components for M1** [I; each is one row, the exact fields are in the code and the schema:
   `crates/pe-world/src/components.rs`, reserved ids 3 to 11 after pe-sim's `Node` (1) and `Transform` (2), and
-  `Sound` at 17, `File` at 19, `Playback` at 20, `Picture` at 21 and `Playlist` at 24 (ids 12 to 16 and 18 are the
-  per-preset components; 22 and 23 are reserved for ones that haven't landed)]:
+  `Sound` at 17, `Playback` at 20, `Playlist` at 24, `Renderer` to `Standard` at 26 to 30, `File` at 32 and `Active` at 33 (ids 12 to 16 and
+  18 are the per-preset components; 22, 25 and 31 are reserved for ones that haven't landed; 4, 5, 7, 19 and 21 are the
+  retired ones of 3.2b)]:
 
   | Component | Holds | Who writes it |
   |---|---|---|
   | `Node` | the hierarchy | the hierarchy API only |
   | `Transform` | position (section 4.4), rotation, scale | edits; physics writes back the simulated pose of a body |
   | `Name` | `BlobRef` to UTF-8 | edits |
-  | `Shape` | a primitive (box, sphere, capsule) with its sizes and density, or a mesh or hull `SimBlobRef` (a mesh on any body; 3.2's mass rule); a plane is a large thin box | edits |
-  | `Body` | static, dynamic or kinematic; friction, restitution, linear and angular damping, rolling resistance, gravity scale, bullet, may sleep; grabbable | edits |
+  | `Renderer`, `Material`, `Standard` | how it is drawn: 3.2b | edits |
+  | `Collider` | what is solid: a primitive (box, sphere, capsule) with its sizes, or a mesh or hull `SimBlobRef` (a mesh on any body; 3.2's mass rule); a density of its own; on or off (3.2b); a plane is a large thin box | edits |
+  | `Body` | static, dynamic or kinematic; friction, restitution, linear and angular damping, rolling resistance, gravity scale, density, bullet, may sleep; grabbable; on or off (3.2b) | edits |
   | `BodyState` | derived: the simulated state of a bound body (linear and angular velocity, awake flag and sleep timer) and the physics digest of section 6.3 | pe-replica, at cut frames and on export |
-  | `Appearance` | base colour, emissive colour, roughness, metalness, an optional material `BlobRef` | edits |
   | `Light` | kind, colour, intensity, range, a spot light's inner and outer cone angles (radians from the local -z axis, 0 ≤ inner ≤ outer ≤ π/2; exactly 0 for other kinds, so unused angles never hash two ways; an edit outside these is refused `Invalid` naming the angle; a `SetRow` changes the kind and the angles together, while field by field a spot becomes a point light by zeroing inner, then outer, then setting the kind) | edits |
   | `Sound` | a sound source: its kind (a built-in generator, or a clip: a sound file; a script's generator is reserved and refused until it exists), the generator (the procedural dawn ambience), flags (enabled, spatial), a seed, a gain, a radius in metres, eight generator parameters and a clip's `BlobRef` (see **Sound** below) | edits |
-  | `File` | a file in the world: its content (a manifest's `BlobRef`, blobs.md 2a), length and kind (see **File** below) | edits |
+  | `File` | a file in the world: its content (a manifest's `BlobRef`, blobs.md 2a), length, kind, and whether its card shows (see **File** below) | edits |
   | `Playback` | where a sound or a video is in its playing: position, anchor frame, duration, period, playing (see **Playback** below) | edits; the world anchors it at each write |
-  | `Picture` | a picture on the object's face: its content (a manifest), size in metres, flags | edits |
   | `Playlist` | sound files played in turn: up to eight (manifests) with their lengths, the gap after each, flags (see **Playlist** below) | edits |
   | `Hand` | the owning `MemberKey`, side, grip, engaged, mode, strength (8.1) | created by world logic at admission, with its strength; then inputs of its owner only (section 8), which never write the strength |
   | `SimSize` | the simulation size of 3.5 | set at creation; edits |
+  | `Active` | whether the object is on, and which of its components are off (3.2c) | edits |
   | `Protection` | the owning `MemberKey` (7.8) | edits by its owner |
   | a script's **tag** (slice D) | nothing: zero size, one per script version, its id derived like the script's other components (7.9) | edits with the object's edit right (attach = add, detach = remove); a script's create gives the new object its tag; a commit re-keys it |
 
@@ -866,12 +872,13 @@ Players call worlds **domains** (the user's ruling); the code keeps "world".
   |---|---|---|
   | `Transform` | yes, never a hand's (a hand carries no tag, 7.9) | moving things is what logic is for; a written pose of a body is a physics effect (9.2a) |
   | `Light` | yes | the demo's lamp; checked like an edit (the cone-angle rule) |
-  | `Appearance` | yes | display only |
+  | `Material`, `Standard` | yes | display only |
+  | `Renderer` | no | its links name blobs and objects, which a script can't yet be handed |
   | `Sound` | yes | display only (heard, never read by the step); checked like an edit (its field rules) |
-  | `File`, `Playback`, `Picture`, `Playlist` | no, and not read either, in the first version | nothing needs it yet; a script's write of `Playback` would have to settle it as an edit's does |
+  | `File`, `Playback`, `Playlist` | no, and not read either, in the first version | nothing needs it yet; a script's write of `Playback` would have to settle it as an edit's does |
   | `Node` | no | the hierarchy API only; scripts create, destroy and orphan through the runner's commands |
   | `Name` | no | a `BlobRef`, and a script has no way to bring a blob into the world |
-  | `Shape`, `Body` | no | pe-replica binds bodies from edits' footprints in M1; a later slice may report them as effects |
+  | `Collider`, `Body` | no, but they are read | pe-replica binds bodies from edits' footprints in M1; a later slice may report them as effects |
   | `BodyState` | no | physics state, written only by the step |
   | `Hand` | no | each member's own, through inputs (8.1) |
   | `SimSize` | no | it chooses the object's region level (3.5, M4); writes come with that work |
@@ -908,8 +915,8 @@ Players call worlds **domains** (the user's ruling); the code keeps "world".
   to look at and to take a copy of. Its name is the object's `Name`. `content` is the file's manifest, which names its
   chunks, so equal files are stored once whatever they are called. `len` (bytes) and `kind` (0 other, 1 picture, 2
   sound, 3 video) are what its icon shows before the bytes are here. Both are hints an edit may set to anything: a
-  reader goes by the manifest and the bytes, never by them. Playing or showing a file is `Sound`'s and `Picture`'s work,
-  on the same object or another.
+  reader goes by the manifest and the bytes, never by them. `card` on draws the file's icon and name on the object's face.
+  Playing a file is `Sound`'s work, and showing a picture a material's (3.2b), on the same object or another.
 - **Playback** (the same item): where a sound or a video is in its playing. It is agreed world state, though the world
   has no host and its players share no "now", because it needs neither: the position is a function of the row and the
   frame. For a playing row, at frame `f` in a world of `hz` frames a second, in whole microseconds, multiplied before
@@ -951,9 +958,6 @@ Players call worlds **domains** (the user's ruling); the code keeps "world".
     opening begins with another one, the same for everyone. Only genesis reads it; it writes the `Playback`'s position.
   - **Known limits:** an edit of the list while it plays can move it to another place in the cycle, the same for
     everyone. The clips are one field, so of two people's edits of different clips at one moment, the later stands.
-- **Picture** (the same item): a picture drawn on the object's local XY plane, centred, its face toward +Z; on an object
-  with a box `Shape`, on the box's +Z face instead, so a board carries it. `size` is its width and height in metres, both
-  above 0; `flags` bit 0 shows it from behind too, mirrored.
 - **The registry is world state** [I]. Today it is configuration shared by every peer [V `registry.rs:216-218`]. With
   a logic edit in M1 [U, U1], a script that declares components changes the schema at a frame. So:
   - engine components are registered by a line's first branch from the origin, under their reserved ids (2.3);
@@ -989,9 +993,8 @@ Players call worlds **domains** (the user's ruling); the code keeps "world".
 ### 3.2b What an object looks like and what is solid
 
 (@ticket:primordial-engine/every-object-property-is-a-component-field-you-c; the user's ruling that every property of an object is
-a field of a component.) Five components that will replace `Shape`, `Appearance`, `Picture` and the first `Body` (5). **Their
-layouts are frozen now, but no world registers them yet,** so no edit writes one and no save holds one. The second `Body`
-(28) takes the first one's name: the commit that registers it takes the first out of every world, so no world has both.
+a field of a component.) Five components replace `Shape`, `Appearance` and `Picture`, and the first `Body`. What is drawn and
+what is solid are now separate things, so a mesh can be seen without being solid, and a wall can be solid without being seen.
 A field not named here is padding, which is 0. **The default** is what a row starts from when its author gives only some
 of its fields; `Material`'s is all zeros. A row of zeros is switched off, and a surface of zeros is black.
 
@@ -1019,7 +1022,7 @@ and stops nothing without one.
 |---|---|---|---|
 | `mesh` | simulation blob | none | the triangle mesh or hull, for those kinds |
 | `kind` | `u32` | 1 | 1 box, 2 sphere, 3 capsule, 4 mesh, 5 hull; any other is refused |
-| `size` | 3 `f32`, m | 0.5 each | as `Shape`'s |
+| `size` | 3 `f32`, m | 0.5 each | as the built-in mesh of that kind; of a mesh or hull the half extents of its bounding box |
 | `density` | `f32`, kg/m^3 | 300 | its own, which counts only with `own_density` |
 | `own_density` | bool | off | off, it weighs by its body's `density` |
 | `active` | bool | on | off, it isn't solid |
@@ -1061,8 +1064,75 @@ and stops nothing without one.
 | `flags` | `u32` | 0 | 1 the normal map's green points down, 2 pixels stay sharp up close, 4 a map repeats its last pixel past its edges; any other bit is refused |
 | `unlit` | bool | off | shows the colour whatever light falls on it |
 
-**Switched off** (`active` 0) a component keeps its values and behaves in every way as if it weren't there (user, 2026-12-22).
-So the parts of a `Body` that is off belong to the nearest one above that is on.
+- **Many objects can share one material:** each names the object that has it, and an edit of it shows on all of them.
+- **`Material` says how, the shader's component says with what.** `shader` empty is the engine's standard one, whose inputs
+  are the `Standard` row beside it; no other is accepted yet. A map multiplies its number, so a map given without its
+  number starts from 1 (`default_row`).
+- **`Collider`** is a part of the nearest `Body` at or above it, without another `Body` between (3.2's compound rule). Without
+  one it stops nothing. **Its weight** follows the body's `density`, unless `own_density` is on.
+- **A part that leaves its body without a body of its own weighs what it did there:** copied out, saved or taken out by
+  itself, its collider gets that density as its own, and so do the parts under it. A copy under a body of the same density
+  stays as it is. The API does the same as it re-parents one (api.md).
+- **`active`** turns a component off without losing its values. **One that is off behaves in every way as if it weren't there**
+  (user, 2026-12-22); only the inspector, the API and scripts made to manage objects still see it. A `Renderer` that is off
+  isn't drawn and a `Collider` that is off isn't solid. The parts of a `Body` that is off belong to the nearest `Body` above
+  that is on, as if the row were removed; with none above they stop nothing (`RigidBody::on`). 3.2c has the rule for whole
+  objects and for every other component.
+- **The shape a list or a map gives an object** (`outline`) is its renderer's, or else its collider's.
+- **Pictures** are textures: a flat `Renderer` with a cutout `Material` whose `color_map` is the file.
+
+**Converting older saves** (`convert`, `components::old`). Ids 4, 5, 7, 19 and 21 are the old `Shape`, `Body`, `Appearance`, `File`
+and `Picture`. They are registered in no world, and stay readable for good. Content that holds them is converted when it is
+read (2.5), each object on its own:
+
+| Old | New |
+|---|---|
+| `Shape` with `Appearance` | `Collider`, `Renderer` with the same mesh and size, `Material` (solid, one side) and `Standard` |
+| `Shape` alone | `Collider`, still invisible |
+| `Appearance` alone | `Material` and `Standard` |
+| `Body` | `Body`, on, with the density of its own object's shape, or of the first part under it if it has none |
+| a shape whose density differs from its body's, or without a body | its `Collider` keeps its own density, `own_density` on |
+| `Picture` | a child with a flat `Renderer` and its own cutout material, 0.5 mm off a box's front, casting no shadow; one with no file or no size drew nothing and is left out |
+| `File` | `File`, its `card` off if the object had a `Picture` that was drawn, on otherwise |
+
+Looks, water and weight stay: everything drew solid and one-sided before, a shape without a body stopped nothing, and
+densities are compared by their bits.
+
+### 3.2c Switched off means it isn't there
+
+(User, 2026-12-22: "for all intents and purposes, a switched off slot or component should behave exactly as though it doesnt
+exist, outside of meta-manipulative scripts or inspection tools that list slots and components". And on 2026-12-24: "when
+referencing objects directly, being switched off shouldnt prevent them from being read or manipulated. when listing the
+children of an object, whether or not switched off objects appear depends on an optional "include disabled" parameter thats
+off by default. for most operations like this, include such a parameter".)
+
+- **`Active` (33)** is an object's switch: `on`, and `off`, a list of up to 16 of its components that are off while it is on.
+  An object without one is on. **An object is off if it or anything above it is.** The list has one form: ids in ascending
+  order, each as two `u64`, the low half first, then zeros. An edit writing another is refused.
+- **`Renderer`, `Collider` and `Body` have a switch of their own** (`active`), so it can be changed and linked like any
+  field, and can't be listed. Every other component an edit may take off an object can be: a script's too. `Transform`,
+  a `Protection`, and what only the world's logic writes can't.
+- **One question answers it** (`pe_world::switch`: `there`, `get_on`): is this component on this object, and are both on? What
+  acts on a component asks it: physics, grabbing, drawing, sound. It costs one lookup in a world with
+  no `Active`. What lists, counts, saves or copies reads the rows themselves.
+- **So, off,** an object and all under it have no body, can't be grabbed or pushed, draw nothing and sound nothing; the contents of a folder whose `Folder` is off are in play.
+- **A direct link still leads to it,** and whoever names an object reads and changes it as if it were on. So a renderer draws
+  with the material it names though that is off, or its object, or a group above. What is only found beside
+  something and not named itself, a renderer's own `Material` or a material's `Standard`, is left out while it is off by
+  itself. A script copies a template that is off; the copy is off only if the template itself was.
+- **Scripts don't follow it yet** [@logic-eng's part, designed]: a script on an object that is off runs on, and scripts still
+  find what is off. No release has this section without that part.
+- **It differs from being removed** in this: what is under it goes and comes back with it; it stays protected (7.8); it counts
+  for the world's limits; its files stay shared; and it is saved and copied, still off.
+- **What can't be removed can't be switched off** (`Invalid`): hands, player bodies and the domain's settings, nor anything a
+  hand or a body is under, nor by a move below something that is off. **What someone
+  else holds** refuses it `Held`, as a delete (7.5), also when it is under what would go off. What the author holds
+  leaves their hand. **What others made** refuses it `NotYours` to a guest, as a delete (7.8a).
+- **It comes back** at rest where it is, with its values. A song keeps the place it had when it went off and goes on from
+  there: the edit that switches it, or moves it into or out of something that is off, writes its `Playback` (3.2).
+- **Physics:** the edit's footprint names each switched object (`Footprint::regrouped`), so every body under it is taken out
+  or built again.
+- It can't be per-player: the step reads it.
 
 ### 3.3 Hierarchy and transforms
 
@@ -1232,7 +1302,7 @@ accepted the details below (via @coordinator-opus; file 16, 6.5):
   world logic or at genesis take 1 m times the spawner's world scale [I]. In M1, before avatars, a member's
   avatar root is its hands' parent object, created at admission with scale 1.
 - **Never below the real extent.** The size WS-regions uses is `max(SimSize, extent)`, where the extent is the
-  object's world-space bounding size from its `Shape` and world scale. So an object that grows is never smaller than
+  object's world-space bounding size from its `Collider` and world scale. So an object that grows is never smaller than
   itself, and no rule needs to rewrite the stored value [I].
 - **Settable above the extent, up to the world maximum** (a world config value). An edit that sets it to zero, a
   non-finite value or above the maximum is refused.
@@ -1271,9 +1341,9 @@ hashed bytes.
 - **Spelling is not dimension for consumers either:** string equality of units is not dimensional equality (`Hz` is
   not `1/s`, `J` is not `N*m`). Anything that compares or converts units (WorldApi's `x-unit` readers among them)
   reduces them to base dimensions itself.
-- **The engine's components** carry: `Transform.pos` m; `Shape.density` kg/m^3, `Shape.size` m; `Body.linear_damping`
+- **The engine's components** carry: `Transform.pos` m; `Collider.density` and `Body.density` kg/m^3, `Collider.size` and `Renderer.size` m; `Body.linear_damping`
   and `angular_damping` 1/s; `BodyState.linear` m/s, `angular` rad/s, `sleep_time` s; `Light.range` m, `inner_angle` and `outer_angle` rad;
-  `Sound.radius` m; `Picture.size` m;
+  `Sound.radius` m;
   `SimSize.metres` m. Every other engine field has none.
 - **Scripted components** (logic.md) declare units through the same description; pe-logic passes them into
   `FieldDesc`, and the same check applies.
@@ -1287,7 +1357,7 @@ as a colour (api.md 4.4: hex or an explicit space, never a bare array).
 - **Hashed:** it is part of the description, in the high bits of the field's kind byte (6.6) and in pe-sim's schema
   hash, so it is in a script component's id (7.9). A field without one has the byte it always had, so no unmarked
   description changes.
-- **The engine's colours:** `Appearance.base` and `Appearance.emissive`, and `Light.color`. Marking them changed the
+- **The engine's colours:** `Standard.color` and `Standard.emissive`, and `Light.color`. Marking them changed the
   engine registry's descriptions, so every world's root changed once with this mark (the pit's pinned frame-0 root in
   pe-world's tests/preset.rs was regenerated); nothing else pinned or saved held one.
 - **Scripted components** mark a field the same way (main d7933dc1, @iter-bench) [V, read]: a field of pe-sdk's
@@ -1585,7 +1655,8 @@ World
     ├── registry           component descriptions (3.2)
     ├── lines              the line ids that objects' `born_on` indices name (2.3)
     ├── modules            per script asset: its version (source), toolchain, declared components (5.4)
-    ├── governance         members, roles, permissions, bans, join rules (storage; rules are WS-gov's)
+    ├── governance         each member's permission bits, as the roles table gives them
+    ├── roles              the agreed table: roles, matrix, what an admin chose for a player (agreement.md 8)
     ├── claims, cooldowns  exclusive holds (7.2)
     ├── tombstones         deleted objects, for the delete rule (7.5)
     ├── hand packs         pending hand input (8.1)
@@ -1706,7 +1777,7 @@ world root   = H("pe.root"   ‖ frame u64 ‖ config hash ‖ tables root ‖ c
   config hash  = the hash of the world's canonical config bytes
   tables root  = H("pe.tables" ‖ count u64 ‖ each table's hash, in this order: registry, lines, modules, governance,
                                claims, cooldowns, tombstones, hand packs, push windows, field modes, feed,
-                               cycle pins)
+                               cycle pins, roles)
                                                    each table hash is a sorted-map hash, or a trie's for the three
                                                    tables that grow with objects (6.6)
   domain root  = H("pe.domain" ‖ domain id u64 ‖ objects root ‖ physics_global)
@@ -1887,7 +1958,7 @@ schema hash ‖ instance ‖ row version ‖ canonical row bytes)`
     `copy_objects_from(from, ids)` takes those objects' records, links included, from another state of the world.
   - **Table rows:** every world table declares in `tree::TABLE_SIDES` which object, if any, its row keys name
     (claims, cooldowns, tombstones, hand packs with body-hand packs, moves and grounds, per-object field modes and
-    feed rows do; the registry, lines, modules, governance, push windows and cycle pins don't). A new table must
+    feed rows do; the registry, lines, modules, governance, push windows, cycle pins and roles don't). A new table must
     declare one, or it doesn't compile. A row belongs to the object its key names, never to one its value names (a
     claim's hand, a ground's body, a tombstone's parent); the masked job's joins carry what a value couples.
     `table_rows_of(ids)` lists the rows naming `ids`;
@@ -2026,7 +2097,8 @@ bytes. `H(ctx ‖ …)` and the integer conventions are 6.2's; `lp(b)` is a `u64
     the host's; and one test that sets every simulation setting to a non-default value, imports into a bare joiner,
     steps both sides and compares roots.
 - **The tables**, in this order (the `LeafKey::Table` index is the position): 0 registry, 1 lines, 2 modules, 3
-  governance, 4 claims, 5 cooldowns, 6 tombstones, 7 hand packs, 8 push windows, 9 field modes, 10 feed, 11 cycle pins.
+  governance, 4 claims, 5 cooldowns, 6 tombstones, 7 hand packs, 8 push windows, 9 field modes, 10 feed, 11 cycle pins,
+  12 roles, 13 guests' counts (7.8a).
   6.2's list gains hand packs and push windows, which 8.1 already puts in the root, and 9 and 10 (logic.md 7.4,
   per-player fields): both are empty in a world with no per-player field, but they are always in the tables node, so
   adding them moved every world's root once (@logic-eng, U3). The cycle pins (logic.md 3.5) moved it once more: key
@@ -2119,7 +2191,13 @@ bytes. `H(ctx ‖ …)` and the integer conventions are 6.2's; `lp(b)` is a `u64
     (voter 32 ‖ stamp u64 ‖ reason u8, `BuildFailure`'s code 1 to 5; ascending, voters only, none that also attested)
     ‖ void u8 (0 none, 1 Unattested, 2 RekeyBlockedAtActivation, 3 RekeyTooLarge, 4 AuthorRevokedAtActivation, 5
     QuorumUnreachable) ‖ its frame u64 if not 0 ‖ by (as a row's)`. A world with no scripts has no entries, so its root is unchanged.
-  - governance: key the member key (32); value the permission bits `u32`;
+  - governance: key the member key (32); value the permission bits `u32`, as the roles table gives them;
+  - roles: the agreed table (agreement.md 8, pe-seams `GovTable::rows`). For the roles and the matrix the key is one zero byte,
+    absent while they are what every table starts with: `count u8 ‖ per role, in order: id u32 ‖ rights u32 ‖ name length u8 ‖
+    name ‖ the matrix, 4 × u32`. For each player who is a member or of whom something is kept the key is the member key (32):
+    `flags u8 (1 a member, 2 with own rights, 4 a role is chosen, 8 with own rights, 16 saved, 32 named) ‖ if a member: role
+    u32 ‖ own rights u32 if any ‖ since u64 ‖ if chosen: role u32 ‖ own rights u32 if any ‖ kept out u8 (0 no, 1 until the
+    domain closes, 2 for good)`. An import whose two tables disagree about a member's rights is refused;
   - claims: key the object id; value `hand u128 ‖ member (32) ‖ since u64 ‖ until u64`;
   - cooldowns: key `member (32) ‖ object id`; value `until u64`;
   - tombstones: key the object id; value `by (32) ‖ frame u64 ‖ expires u64 ‖ parent (optional id) ‖ place u32 ‖
@@ -2283,13 +2361,13 @@ pub enum Precondition {
   (R_max, 6.6). pe-world's constants are the one
   authority, which pe-api uses, and they are raised only with a measured reason (@coordinator-opus).
 - **The world's shape limit** (@coordinator-opus, after @fable-reviewer; the M1
-  recording, 2026-11-20). The world holds at most 520 collision shapes (`MAX_SHAPES`): every `Shape` row, whatever
+  recording, 2026-11-20). The world holds at most 520 collision shapes (`MAX_SHAPES`): every `Collider` row, on or off, whatever
   object carries it, with a body or not. An edit that would leave more, and more than the world had, is refused
   whole as `TooManyShapes { limit, count }`, where `count` is what it would leave (7.6 step 5). An edit that adds
   none, such as a delete, a move, a colour or a swap of one shape for another, passes even past the limit. Every edit
   path is counted, since the check compares the world before and after the whole transaction: `Create`, `SetRow`,
-  `Copy` and `Undelete`. Nothing else makes a `Shape` row today. A hand carries none (8), and a script can't make
-  one, because a script's create carries only one of its own components and `pe.Shape` isn't script-writable (7.9).
+  `Copy` and `Undelete`. Nothing else makes a `Collider` row today. A hand carries none (8), and a script can't make
+  one, because a script's create carries only one of its own components and `pe.Collider` isn't script-writable (7.9).
   Why 520 [V, engine-architect's harness, 2026-11-20]: with every ball awake, the user's laptop (i7-8650U, the
   slowest M1 machine) steps 520 shapes in about half a frame period. It took 7.2 ms a frame at 500 balls, 8.5 ms at
   550, 10.0 ms at 650 and 13.9 ms at 850 (headless, 60 Hz, cuts every 6 frames), and the recording fell behind real
@@ -2326,7 +2404,7 @@ pub enum Precondition {
   one ball, the later grab's author sees the ball slide out of their grip (the display layer's cue, file 14, 4.1).
 - **Out of reach** (@vdw-physics's proposal) [I]: a grab is refused with `OutOfReach` if the hand's centre is
   further from the object than the hand's reach plus the object's bounding radius, both from `Transform` and
-  `Shape` at the grab's frame, plus a slack (a world setting, a few centimetres by default). The slack absorbs
+  `Collider` at the grab's frame, plus a slack (a world setting, a few centimetres by default). The slack absorbs
   prediction error: the check runs in the agreed order, and the author's prediction may have placed a thrown ball
   just in reach, so without it the author could feel a grab and then lose it, a correction of what they hold
   (@design-reviewer's r5 Low 3). It is deterministic, and it stops a grab joint yanking an object across the world.
@@ -2336,7 +2414,7 @@ pub enum Precondition {
     holder's own delete applies and ends its hold, so a VR player can delete what they hold without letting go
     first (@coordinator-opus: option (b), since a release is an input, not an edit op, and cannot
     join the delete in one transaction);
-  - an edit that writes its `Transform`, `Body` or `Shape`, or reparents it, is refused with `Held { by }`;
+  - an edit that writes its `Transform`, `Body` or `Collider`, or reparents it, is refused with `Held { by }`;
   - every other edit passes: an agent may recolour a held ball. WorldApi reports the refusal as `held` (@api-eng's
     O5).
 
@@ -2411,7 +2489,7 @@ orphaned. if the delete occured second, then everything is destroyed."
   the author's own included, is refused as `Invalid` naming `Hand`, as `Copy` is (7.6). Hands are made and removed
   only by logic: `admit` and the leave (2.4).
 - **No edit moves a hand** (@coordinator-opus): a `Reparent` of an object that has a
-  `Hand`, or a `SetRow`, `SetField` or `RemoveRow` of its `Transform`, `Body` or `Shape` (the rows a hold covers,
+  `Hand`, or a `SetRow`, `SetField` or `RemoveRow` of its `Transform`, `Body` or `Collider` (the rows a hold covers,
   7.2), is refused the same way, whoever's hand it is. A hand moves only by its member's input, and never becomes a
   body physics would move (8). An object may still be moved under a hand, a subtree that merely holds a hand may
   still move (the hand goes with it), and the hand's other rows are an edit's like any object's. In M1 hands are
@@ -2491,7 +2569,7 @@ its reason and the index of the op [I]:
    its targets exist (or orphan, 7.5); no protection is broken (7.8) and no hold (7.2); the components are
    registered; the rows have the right size and valid values; positions are in range (4.3); no cycle; the depth limit
    holds (3.3); `Hand` rows are not written by edits (they are inputs), nor is a hand moved or its `Transform`,
-   `Body` or `Shape` written (7.5); `Node`, `BodyState` and row versions are never written by edits. Protections and
+   `Body` or `Collider` written (7.5); `Node`, `BodyState` and row versions are never written by edits. Protections and
    holds are checked here rather than in step 2 because an op may name an object an earlier op created, or lift a
    protection a later op relies on; a transaction that does the latter passes only if its author may lift that
    protection (@coordinator-opus).
@@ -2607,6 +2685,9 @@ design is @gnosarium-ux's (`guest-design-builders.md`), the limits agreed with @
 - **An object is its creator's** (7.8). What world logic made is nobody's. Without `OTHERS`, an edit is refused with
   `NotYours { object, maker }`, naming the first object in the way, unless
   - every object it writes, hangs elsewhere, deletes or brings back is its author's; a delete looks at the whole subtree;
+  - every object that it takes out of play is its author's: one that goes off (3.2c), or becomes a folder's content,
+    which nobody can grab (7.1), whether by a switch, a `Folder`, a name or a move. Bringing back into play is allowed, and
+    moving or scaling an object along with what others put on it;
   - whatever it makes, copies or hangs elsewhere goes to the top, under an object of its author's, or under one of world
     logic's, such as `/Spawned`.
   **Starting, pausing and winding** what plays on an object is using it, not changing it: a write of a `Playback` that
@@ -2701,10 +2782,11 @@ an implicit **tag** component; there is no binding row and no spawn mark; compon
   @coordinator-opus): the holder's pose wins, the row keeps its value, the runner reports it, and the script runs on,
   since a script can't see holds and a fault would let any player kill it by grabbing. pe-world exports the table of
   engine components a script may name: the
-  manifest name (`pe.Transform`, `pe.Light`, `pe.Appearance`, `pe.Sound`, and the read-only ones), the id and the mark.
+  manifest name (`pe.Transform`, `pe.Light`, `pe.Material`, `pe.Standard`, `pe.Sound`, and the read-only ones, `pe.Renderer`, `pe.Collider` and `pe.Body` among
+  them), the id and the mark.
 - **Physical commands** (G2, G3 of the tower world, v0.1.2; @ticket:primordial-engine/tower-gaps-g2-g3-logic-places-bodies-seat-return;
   @coordinator-opus's rulings after @fable-reviewer, agreed with @world-model and @vdw-physics). A script places
-  bodies and makes physical objects only through three commands, never by writing `Body`, `Shape`, `BodyState` or a
+  bodies and makes physical objects only through three commands, never by writing `Body`, `Collider`, `BodyState` or a
   player body's rows. Each goes through the world's side, `pe_world::acts::StageActs`, which takes its sets when the
   stage starts and keeps every effect in the store, so a faulting call undoes them with the rest (9.2a).
   - **Refused or faulted** (D3). A target or source that no longer exists (a leaver's body, a destroyed
@@ -3365,7 +3447,7 @@ then grabs, releases, pushes and every other entry, in agreed order (the full ru
   refused pushes do not count. The per-member window is a world table, in the root. `push_budget = 0` turns
   remote push off.
 - **`at` is bounded** (@design-reviewer's r14 Medium): it must lie within the object's bounding radius (from
-  `Shape`, as reach uses) plus the reach slack, else the push is `Invalid`. Otherwise a tiny impulse far away
+  `Collider`, as reach uses) plus the reach slack, else the push is `Invalid`. Otherwise a tiny impulse far away
   would give an unbounded torque, inside the linear budget.
 - A push on an object another member holds is refused `Held { by }`. That covers the held object itself only; a
   push on the table under a held lamp acts through physics.
@@ -3533,7 +3615,7 @@ New seam reason: `Reason::Cooldown { until: Frame }` (@engine-architect, docked 
   when the hand's target is within `reach + slack + r` of the centre of any of the object's bounding spheres; a
   push's `at` must lie within `slack` plus the object's radius, the largest `|c − P| + r` over its spheres, from
   its own world position `P`.
-- **Bounding spheres:** one per `Shape` on the body and on its compound children (descendants reached without
+- **Bounding spheres:** one per `Collider` that is on, on the body and on its compound children (descendants reached without
   passing another `Body`), centred at the shape object's world position (its frame's, without a `Transform`), with
   radius `size[0]` for a sphere, `size[0] + size[1]` for a capsule, and `|size|` (read as half extents) for a box,
   mesh or hull, times the largest axis of its world scale.
@@ -3576,7 +3658,7 @@ New seam reason: `Reason::Cooldown { until: Frame }` (@engine-architect, docked 
 - **A mesh or hull's `size`** is the half extents of the blob's bounding box about the shape's origin
   (@design-reviewer's ruling on its Low 2 and @chunks-reviewer's Low 3). Import writes it, and edit validation will
   check it against the blob once blob validation exists; physics and LOD want the same box. Until then the bound
-  trusts `size`, and a zero `size` makes the object grabbable only within reach plus slack of its origin. **A `Body` with no `Shape`** has no spheres: no hand can grab it, and a push's
+  trusts `size`, and a zero `size` makes the object grabbable only within reach plus slack of its origin. **A `Body` with no `Collider`** has no spheres: no hand can grab it, and a push's
   `at` must lie within the slack of its origin.
 - **A push past the budget is refused `Invalid`**, so a sender cannot tell "wait" from "wrong"; a reason of its
   own is open (an additive `Reason` variant, @engine-architect's).
@@ -3617,23 +3699,23 @@ its input; pe-physics moves it (L1's `move_player`, @vdw-physics); pe-replica's 
 - **The body** is `ObjectId::body(line, member, 0, frame)`, made by world logic in `World::admit` with the hands: a
   root whose `Transform` is at the feet (the spawn slot's feet, on the floor), with a `Player` row and a `SimSize`.
   It is 3.5's avatar root: the hands are its children, at the same offsets from the feet as M1's root hands. It has
-  no `Shape` or `Body` row: pe-physics builds the player's capsule from its own tuning when it sees a `Player` row
+  no `Collider` or `Body` row: pe-physics builds the player's capsule from its own tuning when it sees a `Player` row
   (`add_player`). Players are walls to each other there (the friend test of 11-27, the user's,
   superseding 3a's pass-through; replica.md 9's mover), and a player's own hands keep it from shoving what they
   reach for (point 3).
 - **Its drawn shape** (@engine-architect) is the body's one other child,
-  `ObjectId::body(line, member, 1, frame)`: a `Transform` 0.85 m above the feet, a capsule `Shape` (r 0.25 m,
-  half-height 0.6 m) and an `Appearance`, with no `Body`, so it is never physical. It is what the view draws of
+  `ObjectId::body(line, member, 1, frame)`: a `Transform` 0.85 m above the feet, a capsule `Collider` (r 0.25 m,
+  half-height 0.6 m), a `Renderer` of the same size, a `Material` and a `Standard`, with no `Body`, so it is never physical. It is what the view draws of
   another player. `add_player` takes the physical capsule from `PLAYER` tuning, never from this child. The body root
   never carries a `Body` row: if it did, the drawn capsule would become its compound collider and count in `bounds()`
   for reach (@chunks-reviewer). The body never turns, so its frame is the world's axes
   at its feet. A returning member keeps its body.
 - **A body is placed like a hand** (7.5, 7.6; @chunks-reviewer's I1 and M1): no edit writes or removes a `Player`
-  row, and none writes a body's `Transform`, `Body` or `Shape`, reparents, deletes, copies or tags it, the owner's
+  row, and none writes a body's `Transform`, `Body` or `Collider`, reparents, deletes, copies or tags it, the owner's
   own edits included. Each is refused `Invalid` naming `Player`. No script writes a body's rows. Only world logic
   and the mover place a body: the void respawn, and a script's `place_player` (7.9), which is a world-logic command,
   not a row write. The same holds for the drawn shape,
-  whose look (`Appearance`) stays editable, as a hand's is. No edit creates, copies or reparents anything directly
+  whose look (`Renderer`, `Material`, `Standard`) stays editable, as a hand's is. No edit creates, copies or reparents anything directly
   under a body, so every child of a body is logic's: its hands and its drawn shape. Under a hand is allowed.
 - **`Player`** holds the owner and the newest Move sample: the stick (i8 steps of 1/127 after the dead zone), the
   stick's yaw, the cumulative heading (a wrapping u32, 2^32 one turn, positive turning left, 0 facing -Z), the press
@@ -3823,7 +3905,7 @@ The plan's sketch splits between pe-replica (WS-state) and pe-world. My proposal
   frames, and the whole-image restore for bound bodies.
 - **The frame's stage order** (@engine-architect, after @iter-bench's N1): entries (inputs and edits, in the agreed
   order), logic before physics, physics, logic after physics, events. pe-world's `apply` runs in the first stage.
-- **Body binding:** pe-replica creates and updates physics bodies from `Shape`, `Body` and `Transform`, and writes
+- **Body binding:** pe-replica creates and updates physics bodies from `Collider`, `Body` and `Transform`, and writes
   back `Transform` and `BodyState`. pe-world gives it the list of objects whose physics-relevant rows an edit changed
   at a frame, so it never scans.
 

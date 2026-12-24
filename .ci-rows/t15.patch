@@ -1,0 +1,13 @@
+diff --git a/crates/pe-render/src/mapped.wgsl b/crates/pe-render/src/mapped.wgsl
+index 9997cf18495d26d9af9441f38af6ad4a6375133c..12d5ccc20f9a32cde9a1703503ecd66d7addc12a 100644
+--- a/crates/pe-render/src/mapped.wgsl
++++ b/crates/pe-render/src/mapped.wgsl
+@@ -113,7 +113,7 @@ fn point_of(i: MOut, front: bool) -> Point {
+     let l = textureSample(emissive_map, map_smp, i.uv).rgb;
+     var p: Point;
+     p.base = i.color * c;
+-    p.glow = i.emissive_rough.rgb * l;
++    p.glow = i.emissive_rough.rgb;
+     // 128 is 0 (faces.rs, `Read::Normal`).
+     let n = mapped_normal(i, s, (m.xyz * 255.0 - 128.0) / 127.0);
+     p.normal = select(-n, n, front);

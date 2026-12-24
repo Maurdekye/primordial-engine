@@ -1,0 +1,13 @@
+diff --git a/crates/pe-render/src/mapped.wgsl b/crates/pe-render/src/mapped.wgsl
+index 9997cf18495d26d9af9441f38af6ad4a6375133c..36b0bbf06ad0f9a9a9e6982fa66097a76f743bcf 100644
+--- a/crates/pe-render/src/mapped.wgsl
++++ b/crates/pe-render/src/mapped.wgsl
+@@ -151,7 +151,7 @@ fn kept_part(alpha: f32, i: MOut) -> f32 {
+     let b = dpdy(i.uv) * size;
+     let level = max(0.5 * log2(max(max(dot(a, a), dot(b, b)), 1e-12)), 0.0);
+     let more = alpha * (1.0 + 0.25 * level);
+-    return clamp((more - surfaces[i.row].cutoff) / max(fwidth(more), 1e-4) + 0.5, 0.0, 1.0);
++    return 1.0;
+ }
+ 
+ // Its alpha becomes the samples it covers; the target's own alpha isn't written.

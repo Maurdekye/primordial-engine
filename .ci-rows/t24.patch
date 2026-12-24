@@ -1,0 +1,13 @@
+diff --git a/crates/pe-render/src/materials.rs b/crates/pe-render/src/materials.rs
+index e5e11d7daac79a0636be6c4526f79a881a71915c..d279ffee06e21f6826e0fd125eee589672d0ca17 100644
+--- a/crates/pe-render/src/materials.rs
++++ b/crates/pe-render/src/materials.rs
+@@ -119,7 +119,7 @@ pub(crate) fn maps_of(m: &Material) -> Files {
+     // Only a cut-out or see-through surface's colour has an alpha that counts.
+     let color = if m.blend == Blend::Solid { Read::Opaque } else { Read::Colour };
+     let files = [s.color, s.normal, s.roughness, s.metalness, s.occlusion, s.emissive];
+-    let read = [color, Read::Normal, Read::Values, Read::Values, Read::Values, Read::Opaque];
++    let read = [color, Read::Normal, Read::Values, Read::Values, Read::Values, Read::Colour];
+     std::array::from_fn(|k| files[k].map(|f| (f, read[k])))
+ }
+ 

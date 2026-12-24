@@ -1,0 +1,13 @@
+diff --git a/crates/pe-render/src/images.rs b/crates/pe-render/src/images.rs
+index e8847819ce6e8e4d23bdc8246d667927fd5b4f9d..1fbd7fde53ac6a913e45e979d4cc8d5e1400bb47 100644
+--- a/crates/pe-render/src/images.rs
++++ b/crates/pe-render/src/images.rs
+@@ -231,7 +231,7 @@ fn halved([w, h]: [u32; 2], px: &[u8]) -> ([u32; 2], Vec<u8>) {
+                     alpha += a;
+                 }
+             }
+-            let of = |k: usize| crate::menu::srgb8(if alpha > 0.0 { sum[k] / alpha } else { plain[k] / 4.0 });
++            let of = |k: usize| crate::menu::srgb8(if alpha > 0.0 { sum[k] / alpha } else { 0.0 });
+             out.extend_from_slice(&[of(0), of(1), of(2), (alpha / 4.0).round() as u8]);
+         }
+     }

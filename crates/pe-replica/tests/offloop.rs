@@ -15,7 +15,7 @@ use pe_replica::{PeWorld, ReplicaConfig, ReplicaImpl};
 use pe_seams::test_util::{EntryBuilder, TestKeys};
 use pe_seams::{Class, DomainId, EntrySource, Frame, HostTime, MemberKey, ObjectId, Pos, Replica, SignedEntry};
 use pe_sim::Transform;
-use pe_world::components::{Body, Shape, body_kind, shape_kind};
+use pe_world::components::{Collider, RigidBody, body_kind, shape_kind};
 use pe_world::edit::{Actor, Op, Row, Target, Transaction};
 use pe_world::{BlobStore, GENESIS, World, perm};
 
@@ -44,9 +44,18 @@ fn genesis() -> World {
     w.set_member(keys().key(0), perm::EDITOR);
     w.create(oid(1), None, MemberKey([1; 32]), GENESIS).expect("floor");
     w.insert(oid(1), Transform::at(pos(0.0, -0.5, 0.0))).expect("floor transform");
-    w.insert(oid(1), Body { friction: 0.6, ..Body::default() }).expect("floor body");
-    w.insert(oid(1), Shape { kind: shape_kind::BOX, density: 500.0, size: [10.0, 0.5, 10.0], ..Shape::default() })
-        .expect("floor shape");
+    w.insert(oid(1), RigidBody { friction: 0.6, ..RigidBody::STATIC_DEFAULT }).expect("floor body");
+    w.insert(
+        oid(1),
+        Collider {
+            kind: shape_kind::BOX,
+            density: 500.0,
+            own_density: 1,
+            size: [10.0, 0.5, 10.0],
+            ..Collider::default()
+        },
+    )
+    .expect("floor shape");
     w
 }
 
@@ -58,15 +67,21 @@ fn scene() -> Vec<SignedEntry> {
     let mut drop = |at: u64, x: f64, y: f64, r: f32| {
         let ball = vec![
             row(Transform::at(pos(x, y, 0.0))),
-            row(Body {
+            row(RigidBody {
                 kind: body_kind::DYNAMIC,
                 friction: 0.6,
                 gravity_scale: 1.0,
                 may_sleep: 1,
                 grabbable: 1,
-                ..Body::default()
+                ..RigidBody::STATIC_DEFAULT
             }),
-            row(Shape { kind: shape_kind::SPHERE, density: 800.0, size: [r, 0.0, 0.0], ..Shape::default() }),
+            row(Collider {
+                kind: shape_kind::SPHERE,
+                density: 800.0,
+                own_density: 1,
+                size: [r, 0.0, 0.0],
+                ..Collider::default()
+            }),
         ];
         let ops = vec![Op::Create { new: 0, parent: Target::Root, index: None, rows: ball }];
         let tx = Transaction {

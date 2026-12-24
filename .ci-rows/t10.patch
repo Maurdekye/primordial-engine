@@ -1,0 +1,13 @@
+diff --git a/crates/pe-render/src/mapped.wgsl b/crates/pe-render/src/mapped.wgsl
+index 9997cf18495d26d9af9441f38af6ad4a6375133c..2b9d5e96718987927356a2ed7f877f09ecc43573 100644
+--- a/crates/pe-render/src/mapped.wgsl
++++ b/crates/pe-render/src/mapped.wgsl
+@@ -116,7 +116,7 @@ fn point_of(i: MOut, front: bool) -> Point {
+     p.glow = i.emissive_rough.rgb * l;
+     // 128 is 0 (faces.rs, `Read::Normal`).
+     let n = mapped_normal(i, s, (m.xyz * 255.0 - 128.0) / 127.0);
+-    p.normal = select(-n, n, front);
++    p.normal = n;
+     // Where the map's directions differ within a pixel, the surface is rougher (Toksvig; the spread of a
+     // von Mises-Fisher lobe with this mean length).
+     let short = (1.0 - m.a) * (1.0 - m.a);

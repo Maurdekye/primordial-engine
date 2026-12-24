@@ -1,0 +1,13 @@
+diff --git a/crates/pe-render/src/materials.rs b/crates/pe-render/src/materials.rs
+index e5e11d7daac79a0636be6c4526f79a881a71915c..ad20333168532097bbdeca88b834ddc1ae8e35c9 100644
+--- a/crates/pe-render/src/materials.rs
++++ b/crates/pe-render/src/materials.rs
+@@ -448,7 +448,7 @@ impl Materials {
+             let stays = self.since.get(&n).is_some_and(|s| s.elapsed() < STAYS);
+             let image = |k: usize| {
+                 let file = look.maps[k].as_ref().filter(|_| on)?;
+-                whole(images, file).or_else(|| whole(images, look.before[k].as_ref().filter(|_| stays)?))
++                whole(images, file)
+             };
+             let of = std::array::from_fn(|k| image(k).map_or(0, |t| t.stamp));
+             if self.bound.get(&n).is_some_and(|b| b.of == of && b.rows == self.buffers) {

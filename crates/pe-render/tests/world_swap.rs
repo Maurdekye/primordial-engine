@@ -15,8 +15,8 @@ use pe_render::pose::{WorldPose, offset_vec};
 use pe_render::present::{FrameSlot, PresentedFrame, Presenter, WorldStart};
 use pe_render::scene::Environment;
 use pe_seams::{
-    DomainId, Effect, EffectCause, EffectKey, EffectKind, Frame, FrameView, HostTime, ObjectClass, ObjectId, Offset,
-    Pos, RigTransform, Shape, ViewCounters, ViewFlags, ViewObject,
+    DomainId, Drawn, Effect, EffectCause, EffectKey, EffectKind, Frame, FrameView, HostTime, ObjectClass, ObjectId,
+    Offset, Pos, RigTransform, Shape, ViewCounters, ViewFlags, ViewObject,
 };
 
 const NS: i64 = 1_000_000_000;
@@ -35,10 +35,11 @@ fn ball(id: u128, p: Pos) -> ViewObject {
         linear_velocity: [0.0; 3],
         angular_velocity: [0.0; 3],
         shape: Some(Shape::Sphere { radius: 0.05 }),
-        appearance: Some(pe_render::scene::DEFAULT_APPEARANCE),
         light: None,
         sound: None,
+        drawn: Some(Drawn::plain(Shape::Sphere { radius: 0.05 }, 0.05)),
         face: None,
+        file: None,
         radius: 0.05,
         hand_of: None,
         body_of: None,

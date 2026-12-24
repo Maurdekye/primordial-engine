@@ -1,0 +1,13 @@
+diff --git a/crates/pe-render/src/scene.rs b/crates/pe-render/src/scene.rs
+index 17f9ce539d45e4ba0f152b893edd09c50542171e..7dc6e3559f8533ee585e2f86a727453d9c11ce48 100644
+--- a/crates/pe-render/src/scene.rs
++++ b/crates/pe-render/src/scene.rs
+@@ -2082,7 +2082,7 @@ impl Renderer {
+ 
+     /// Draw these into the shadow map, with `look`'s holes if it has any.
+     fn shadow_draw(&self, rp: &mut wgpu::RenderPass<'_>, look: u32, mesh: &Triangles, instances: std::ops::Range<u32>) {
+-        let holes = (self.materials.blend(look) == Blend::Cutout).then(|| {
++        let holes = (self.materials.blend(look) == Blend::Blended).then(|| {
+             // Any target's: the shadow map is the same for all.
+             Some((&self.shaders.mapped.values().next()?.shadow, self.materials.bind(look)?, mesh.extra.as_ref()?))
+         });

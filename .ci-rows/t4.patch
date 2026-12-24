@@ -1,0 +1,13 @@
+diff --git a/crates/pe-render/src/materials.rs b/crates/pe-render/src/materials.rs
+index e5e11d7daac79a0636be6c4526f79a881a71915c..99079aebb09e07f260c2fbda2cf7ff46ed78b13f 100644
+--- a/crates/pe-render/src/materials.rs
++++ b/crates/pe-render/src/materials.rs
+@@ -504,7 +504,7 @@ impl Materials {
+ 
+ /// Whether a look's images are drawn: not for a player who hides its maker.
+ fn shows(look: &Look, source: Option<&dyn FaceSource>) -> bool {
+-    source.is_some_and(|s| !look.by.is_some_and(|by| s.hides(&by)))
++    source.is_some_and(|s| !look.by.is_some_and(|by| s.hides(&by) && false))
+ }
+ 
+ #[cfg(test)]
