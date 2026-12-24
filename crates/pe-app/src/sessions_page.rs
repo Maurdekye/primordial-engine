@@ -2,7 +2,7 @@
 //! (wherever each is now, [`crate::recent`]), Favourites and the LAN's domains with their live status, and Join by
 //! address from what is typed on the window's keyboard or pasted (the user removed the keypad, 2026-11-29: "we will
 //! build an in game keyboard eventually": in VR that types it, pe-render's `keyboard`). Drawn by pe-render's `page_list` (a
-//! `PageView`), fed from [`crate::browse`]; joins go to the session manager as `Want::JoinAddress`.
+//! `PageView`), fed from [`crate::browse`]; joins go to the session manager as `Want::TravelAddress`.
 //!
 //! - **Ids** are [`BASE`] and up; the menu hands every press of
 //!   one to [`SessionsPage::press`]. A row's buttons carry a **slot** that names its domain (its list and address) for
@@ -326,6 +326,8 @@ pub struct SessionsPage {
     /// That page is on what this player may do, not on who joins as what.
     own: bool,
     can_enter_home: bool,
+    /// [`Ctx::connect_room`], as last shown.
+    connect_room: bool,
     local_starter: Option<Shipped>,
     pub(crate) directory: Vec<Button>,
     pub(crate) pager: crate::menu::Pager,
@@ -374,6 +376,7 @@ impl Default for SessionsPage {
             roles: None,
             own: false,
             can_enter_home: false,
+            connect_room: true,
             local_starter: None,
             directory: Vec::new(),
             pager: Default::default(),
@@ -683,6 +686,7 @@ impl SessionsPage {
     }
 
     fn catalogue(&mut self, ctx: &Ctx) -> Catalogue {
+        self.connect_room = ctx.connect_room;
         self.can_enter_home = !ctx.home && !ctx.in_safe && !ctx.busy && !ctx.connected.iter().any(|c| c.home);
         if self.local_starter != ctx.shipped {
             // Never carry an Open confirmation across a change to Start over, or vice versa.
@@ -756,6 +760,7 @@ impl SessionsPage {
                     buttons: vec![Button::new(JOINS_AS, "Open")],
                     ..Default::default()
                 });
+                here.push(crate::roles_page::stays_open(table, admin && !ctx.busy));
             }
             // While the home's own level differs (another admin changed it here), the row says so and the level here can
             // be pressed too, to keep it as the home's own (@design-reviewer).
@@ -1137,6 +1142,9 @@ impl SessionsPage {
     /// A press of `id` on the pages of roles ([`crate::roles_page::owns`]): the change to sign, if it asks for one.
     pub fn press_roles(&mut self, id: u32, gov: Option<&crate::people_page::Gov>, fresh: u32) -> Option<Change> {
         self.message = None;
+        if let Some(change) = crate::roles_page::stays_open_pressed(id) {
+            return Some(change);
+        }
         let roles = self.roles.as_mut()?;
         if roles.leaves(id) {
             self.roles = None;
@@ -1154,8 +1162,13 @@ impl SessionsPage {
         let asked = self.confirm.take().is_some_and(|(c, until)| c == id && now_unix <= until);
         let ask_first = |s: &mut Self| {
             s.confirm = Some((id, now_unix + 10));
-            let what = "Press again to join: VR goes off for a few seconds and comes back in that domain";
-            s.message = Some(and_who(what.into(), &s.unlinked));
+            let what = if s.connect_room {
+                "Press again to join: you leave this domain once you're in that one".into()
+            } else {
+                let n = crate::session::MAX_DOMAINS;
+                format!("Press again to join: you're in {n} domains, so you leave this one first")
+            };
+            s.message = Some(and_who(what, &s.unlinked));
             None
         };
         match id {
@@ -1574,11 +1587,11 @@ mod tests {
                 r.buttons.iter().any(|b| b.enabled)
             };
             let why = rows.iter().any(|r| r.text == crate::may::ADMINS_ONLY);
-            let heads = ["Visibility", LAN_ONLY_ROW, "Joinable", "Browsable"];
+            let heads = ["Visibility", "Open without admins", LAN_ONLY_ROW, "Joinable", "Browsable"];
             (heads.map(live), live("This machine answers"), why)
         };
-        assert_eq!(settings(ana), ([true; 4], true, false));
-        assert_eq!(settings(sam), ([false; 4], true, true));
+        assert_eq!(settings(ana), ([true; 5], true, false));
+        assert_eq!(settings(sam), ([false; 5], true, true));
         // From there, what they may do.
         let mut p = SessionsPage::default();
         p.press(ACCESS, 1_000);
@@ -1613,6 +1626,49 @@ mod tests {
         p.press(FIND, 1_000);
         p.press(ACCESS, 1_000);
         assert!(row(&p.visible(&c), "Confidants").is_none(), "Access itself again");
+    }
+
+    /// Access says how long the domain stays open without an admin, also a time that isn't one of the choices, and each
+    /// choice changes it to what it says.
+    #[test]
+    fn how_long_it_stays_open_without_an_admin_is_a_row_of_access() {
+        let l = Listing::default();
+        let me = MemberKey([1; 32]);
+        let shown = |table: &pe_seams::GovTable| {
+            let gov = Some((std::sync::Arc::new(table.clone()), me, true));
+            let mut p = SessionsPage::default();
+            p.press(ACCESS, 1_000);
+            let s = p.visible(&Ctx { gov: gov.clone(), ..ctx(&l) });
+            let row = s
+                .sections
+                .into_iter()
+                .flat_map(|x| x.rows)
+                .find(|r| r.text.starts_with("Open without admins"))
+                .unwrap();
+            let says: Vec<_> = row.buttons.iter().map(|b| (b.label.clone(), b.enabled)).collect();
+            let does: Vec<_> = row
+                .buttons
+                .iter()
+                .map(|b| match p.press_roles(b.id, gov.as_ref(), 0) {
+                    Some(Change::Rules(pe_seams::SetMatrix::StaysOpen { secs })) => secs,
+                    other => panic!("{other:?}"),
+                })
+                .collect();
+            (row.text, says, does)
+        };
+        let mut table = pe_seams::GovTable::of_rights(pe_seams::Frame(0), [(me, pe_seams::ADMIN_RIGHTS)]);
+        let (text, says, does) = shown(&table);
+        assert_eq!(text, "Open without admins: 30 s");
+        assert_eq!(
+            says,
+            [("• 30 s", false), ("2 min", true), ("10 min", true), ("1 hour", true)].map(|(t, on)| (t.to_string(), on))
+        );
+        assert_eq!(does, [30, 120, 600, 3_600]);
+        let op = pe_seams::GovOp::Matrix(pe_seams::SetMatrix::StaysOpen { secs: 45 });
+        assert!(table.step(&pe_seams::Act { by: me, at: pe_seams::Frame(1), op, proof: Vec::new() }).has_effect());
+        let (text, says, _) = shown(&table);
+        assert_eq!(text, "Open without admins: 45 s");
+        assert!(says.iter().all(|(_, on)| *on), "none of them is the one now: {says:?}");
     }
 
     /// A failed join's reason shows whole: the page cuts a line that is too long, and the way on comes last (M3 A8, 1h).
@@ -1779,6 +1835,13 @@ mod tests {
         assert_eq!(p.press(JOIN_TYPED, 1_005), Some(Action::Join(at("192.168.1.20:24642"), None)));
         assert_eq!(p.press(JOIN_TYPED, 1_006), None, "asks again after a join");
         assert_eq!(p.press(JOIN_TYPED, 1_020), None, "10 s passed");
+        // What the first press promises: with as many domains as there may be, this one is left first.
+        let said = |p: &SessionsPage| p.message.clone().unwrap_or_default();
+        assert!(said(&p).ends_with("you leave this domain once you're in that one"), "{}", said(&p));
+        let l = Listing::default();
+        p.spec(&Ctx { connect_room: false, ..ctx(&l) });
+        assert_eq!(p.press(JOIN_TYPED, 1_040), None);
+        assert!(said(&p).ends_with("you're in 3 domains, so you leave this one first"), "{}", said(&p));
         p.paste("join me at 10.0.0.7:5000 tonight");
         assert_eq!(p.typed(), "10.0.0.7:5000", "in a sentence, the IP address, not the first word");
         p.paste("I'm at sam-pc.home:24642, see you.");
@@ -2166,7 +2229,10 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let shown = rows(&p.spec(&c));
-        assert_eq!(shown.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(), ["Test course", "Tower game"]);
+        assert_eq!(
+            shown.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(),
+            ["Test course", "Tower game", "The Mercaz"]
+        );
         for (w, r) in Shipped::ALL.into_iter().zip(&shown) {
             let open = &r.buttons[0];
             assert_eq!((open.label.as_str(), open.enabled), ("Open", true));
@@ -2714,7 +2780,7 @@ mod tests {
         assert_eq!(p.directory.iter().filter(|b| !b.enabled).map(|b| b.id).collect::<Vec<_>>(), [LIST]);
         assert_eq!(
             p.directory.iter().map(|b| b.label.as_str()).collect::<Vec<_>>(),
-            ["West Quay", "My Domain", "Test course", "Tower game", "Find", "Access"]
+            ["West Quay", "My Domain", "Test course", "Tower game", "The Mercaz", "Find", "Access"]
         );
         p.press(p.directory[1].id, 0);
         let detail = p.visible(&c);

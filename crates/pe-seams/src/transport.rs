@@ -100,7 +100,8 @@ pub enum NetEvent {
     LinkDegraded {
         peer: PeerId,
     },
-    /// The link went down; what was queued for it is dropped.
+    /// The link went down, whichever side ended it; what was queued for it is dropped. Every link that came up ends in one,
+    /// unless another connection to the peer takes its place.
     LinkDown {
         peer: PeerId,
     },

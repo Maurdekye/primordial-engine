@@ -98,6 +98,22 @@ fn a_member_back_from_a_new_game_is_one_piece_of_news_and_h_goes_on() {
     }
 }
 
+/// Somebody who comes back needs a world with everything in it that was done, like whoever joins for the first time: whoever gives it knows
+/// up to where that is here, though they have shown nothing of theirs since. Red with the `Admit`s alone looked at.
+#[test]
+fn whoever_comes_back_gets_a_world_with_all_in_it() {
+    use pe_seams::EntrySource;
+    let mut s = Sim::new(3, 935);
+    let at = closed_and_returned(&mut s);
+    let present = s.clock.frame_at(HostTime(s.now)).unwrap();
+    for i in [0, 2] {
+        let (h, but) = (s.nodes[i].horizon(), s.nodes[i].horizon_for_joiner(at));
+        assert!(h.is_some_and(|h| h <= at.next()), "member {i}: h waits for the new game, back at {at:?}: {h:?}");
+        assert!(but.is_some_and(|f| f.0 + 30 > present.0), "member {i}: {but:?} at {present:?}");
+        assert_eq!(s.nodes[i].horizon_for_joiner(at.next()), None, "nobody was let in there");
+    }
+}
+
 /// (@engine-architect's second and third points) A late kick of the admin that wrote the return, stamped before it. The
 /// return has no effect: member 1 is still the member it was, by its old opening, and its new game hears that it has no
 /// membership of its own, from its own fold, though it started above the return. It keeps announcing for a while that it

@@ -2405,7 +2405,7 @@ impl MenuHost for AppHost {
     }
 
     fn join_address(&mut self, addr: crate::address::Target, pinned: Option<pe_seams::MemberKey>) -> bool {
-        self.sessions.as_ref().is_some_and(|a| a.ask(crate::session::Want::JoinAddress(addr, pinned)))
+        self.sessions.as_ref().is_some_and(|a| a.ask(crate::session::Want::TravelAddress(addr, pinned)))
     }
 
     fn open_shipped(&mut self, w: crate::shipped::Shipped) -> bool {
@@ -3069,7 +3069,7 @@ mod tests {
         for text in [long, "On my way", long, "Two more minutes"] {
             mail.send(MemberKey([24; 32]), text, crate::net::unix_now() - 90).unwrap();
         }
-        menu.people_page.set_mail(Some(mail));
+        menu.people_page.set_mail(Some(mail.clone()));
         let row = |p: &mut crate::people_page::PeoplePage, label: &str| {
             drop(p.view(&[], None));
             p.button_of(label).unwrap_or_else(|| panic!("no {label}"))
@@ -3089,6 +3089,17 @@ mod tests {
         menu.people_page.undrawn();
         let view = menu.people_page.view(&[], None);
         check(&menu, Some(view), "Messages, writing", 1120, None);
+        // One of theirs without a space in the widest letters, and the page's own line under the messages.
+        let wide = "W".repeat(crate::messages::MOST_CHARS);
+        mail.put(
+            MemberKey([24; 32]),
+            crate::messages::Message::test(false, 1, crate::net::unix_now() - 60, &wide, false),
+        );
+        let delete = row(&mut menu.people_page, "Delete");
+        menu.people_page.press(delete, None);
+        menu.people_page.undrawn();
+        let view = menu.people_page.view(&[], None);
+        check(&menu, Some(view), "Messages, theirs and asked first", 1120, None);
         let _ = std::fs::remove_dir_all(folder);
         menu.section = Section::MyDomain;
         menu.my_domain.hit(&domain, PageHit::Button(crate::mydomain::bid::TAB));
@@ -4121,7 +4132,8 @@ mod tests {
         view.lock().unwrap().step = Some(crate::session::Step::Opening { since });
         assert_eq!(ids(&m), [id::QUIT, id::CLOSE]);
         // (E2) An Enter can be called off while its fog closes in, not once the domains change.
-        let entering = |closing| Some(crate::session::Step::Entering { to: "Ana's".into(), since, closing });
+        let entering =
+            |closing| Some(crate::session::Step::Entering { to: "Ana's".into(), since, closing, leaving: false });
         view.lock().unwrap().step = entering(true);
         assert_eq!(ids(&m), [id::CANCEL, id::QUIT, id::CLOSE]);
         view.lock().unwrap().step = entering(false);

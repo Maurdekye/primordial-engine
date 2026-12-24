@@ -3970,6 +3970,7 @@ mod hostile;
 /// Claims count only as far as they are plausible (agreement.md 3).
 mod plausible;
 mod promise_wait;
+mod promises;
 /// `Remove` (S3 v1.13).
 mod remove;
 /// A member back from a new game (M3 A8, 1i).
