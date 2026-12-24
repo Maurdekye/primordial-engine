@@ -16,12 +16,15 @@
 # for a forced update (update-ref without an old value, branch -f), which would read as main being created.
 #   PE_GATE=off                      lets one command through unchecked, a deletion of main included, in an
 #                                    emergency only; report it to the coordinator in the same turn
+#   PE_GATE_RECEIPT=off              audits in full, also where the check before the landing left a receipt for exactly
+#                                    this commit on this base (scripts/gate_receipt.py)
 #   git config pe.gate.wrap '<cmd>'  runs the audit's cargo calls under <cmd>; never a build-slot wrapper, since
 #                                    git holds main's lock meanwhile (the main clone has "nice -n 19")
 #   git config pe.gate.tmpdir <dir>  puts the hook's and the gate's temporary files in <dir>, an absolute path to a
 #                                    folder that exists (on Windows written S:/like/this), not TMPDIR's: the main
 #                                    clone keeps them off C:
-# Check a branch before merging it, so a refusal is rare: bash scripts/gate.sh --base main <branch>
+# Check a branch right before merging it: bash scripts/gate.sh --base main <branch>. A refusal is rare then, and the
+# hook takes that check's receipt for the native audit, so it holds main's lock for seconds instead of minutes.
 
 if [ "$1" != prepared ]; then
   while read -r _; do :; done
@@ -81,5 +84,5 @@ git show "$from:scripts/gate.sh" > "$tmp/gate.sh" 2> /dev/null ||
 wrap=$(git config --get pe.gate.wrap) || wrap=
 short() { printf '%s' "$1" | cut -c1-10; }
 echo "gate (hook): main $(short "$old")..$(short "$new"): running the landing gate, its code as of $(short "$from")" >&2
-PE_GATE_WRAP=$wrap PE_GATE_CODE=$from bash "$tmp/gate.sh" $base "$new" >&2 || refuse "the gate did not pass (above)"
+PE_GATE_RECEIPT=${PE_GATE_RECEIPT:-use} PE_GATE_WRAP=$wrap PE_GATE_CODE=$from bash "$tmp/gate.sh" $base "$new" >&2 || refuse "the gate did not pass (above)"
 exit 0

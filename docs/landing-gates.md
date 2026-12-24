@@ -115,6 +115,16 @@ and are never built. The secret scan of the whole history finds nothing.
 * **Before a landing:** `bash scripts/gate.sh --base main <branch>`, with `PE_GATE_WRAP='bash "<team folder>/heavy.sh"'`
   so that the audit's cargo calls take a build slot. It takes about half a minute, most of it `cargo metadata`
   and `cargo tree`; nothing is built. Run it in any checkout: it hands over to main's copy of the gate.
+* **The receipt.** When that check passes in full, it leaves a receipt for its native audit in the common git folder
+  (`pe-gate-receipts/`, `scripts/gate_receipt.py`), and the hook takes it instead of auditing again under main's lock.
+  * It counts only for exactly this commit, this base, this version of the gate's files and this cargo. If main has
+    moved, or anything differs, the hook audits in full and says why, so check again right before landing.
+  * Only a gate that passed as a whole leaves one: not a failed or aborted run, not a gate somebody is editing, and
+    not one whose wrapper ran no audit (`PE_GATE_WRAP=true`). They are deleted after 7 days.
+  * It covers the native audit and nothing else: the secret scan, the publication and process checks, tier 2 and the
+    workflow check always run in the hook.
+  * It guards against accidents, not against somebody who can write into the git folder. `PE_GATE_RECEIPT=off` before
+    a landing makes the hook audit in full.
 * **Install gitleaks once per clone:** `bash scripts/install_gitleaks.sh`. It puts the pinned binary, checked
   against the SHA-256 of its archive and of the binary itself, in `.tools/` at the root of the main checkout,
   which is git-ignored. To move to a newer gitleaks, change the version and all the pins together, and run
@@ -137,7 +147,8 @@ and are never built. The secret scan of the whole history finds nothing.
     * `git config --unset core.hooksPath` turns the hook off for the clone and all its worktrees; the installer
       turns it back on;
     * `PE_GATE=off` before one git command lets that command through unchecked, a deletion of main included.
-  * The hook holds main's lock while the gate runs, so it must never wait for a build slot: the main clone has
+  * The hook holds main's lock while the gate runs, so the audit belongs before the landing (the receipt, above), and
+    the hook must never wait for a build slot: the main clone has
     `git config pe.gate.wrap "nice -n 19"` (idle priority, no slot; the audit builds nothing). Run the check
     before merging under the build-slot wrapper instead (`PE_GATE_WRAP='bash "<team folder>/heavy.sh"'`).
   * The hook, its trampoline and the gate put their temporary files (the gate exports the whole tree) in the

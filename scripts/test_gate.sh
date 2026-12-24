@@ -1200,6 +1200,83 @@ sed -i '0,/^set -u$/s//set -u\nexit 0/' "$R/scripts/gate.sh"; printf 'aws_secret
 g checkout -q main
 hk() { git -C "$R" -c user.name="gate test" -c user.email="gate-test@example.invalid" "$@"; }
 [ -n "${PE_GATE_WRAP:-}" ] && git -C "$R" config pe.gate.wrap "$PE_GATE_WRAP"
+# 28. The native audit's receipt (scripts/gate_receipt.py). A gate that passed by hand lets the hook skip that audit and
+#     nothing else. The hook's wrapper here notes that an audit was asked for, and fails it, so a landing gets in only
+#     by its receipt. With anything different it must audit: another commit, another base, another cargo or gate, a
+#     receipt cut short or only half put in place, PE_GATE_RECEIPT=off. And no receipt comes from a gate that failed, was
+#     killed or ran no audit, nor from a gate.sh that isn't the base's.
+rdir="$R/.git/pe-gate-receipts"
+r_ok() { pass=$((pass + 1)); echo "test_gate: ok   $1"; }
+r_bad() { bad=$((bad + 1)); echo "test_gate: BAD  $1"; sed 's/^/    /' "$2"; }
+for b in r1 r2; do g checkout -q -b $b "$sha"; echo "$b" > "$R/$b.txt"; commit -m "receipt test $b"; done
+g checkout -q -b r-on-r1 r1; echo 3 > "$R/r3.txt"; commit -m "receipt test on r1"
+g checkout -q main
+r1=$(g rev-parse r1) r2=$(g rev-parse r2)
+printf '#!/bin/sh\n: > "%s"\nexit 3\n' "$tmp/audit-asked" > "$tmp/no-audit.sh"
+printf '#!/bin/sh\necho "audit_native: PASS, 100%% Rust under D1: 1 workspace(s), planted"\n' > "$tmp/says-pass.sh"
+printf '#!/bin/sh\necho "audit_native: FAIL, 1 problem(s)"\nexit 1\n' > "$tmp/says-fail.sh"
+printf '#!/bin/sh\nsh "%s"\nkill -9 $PPID\nsleep 2\n' "$tmp/says-pass.sh" > "$tmp/killed.sh"
+rm -rf "$rdir"
+(cd "$R" && bash scripts/gate.sh --base main r1) > "$tmp/r-hand.log" 2>&1; rc=$?
+if [ $rc = 0 ] && [ "$(ls "$rdir")" = "$r1-$sha" ]; then r_ok "receipt-left-by-a-passing-gate"
+else r_bad "receipt-left-by-a-passing-gate (exit $rc, holds: $(ls "$rdir" 2>&1 | tr '\n' ' '))" "$tmp/r-hand.log"; fi
+cp "$rdir/$r1-$sha" "$tmp/good-receipt" || : > "$tmp/good-receipt"
+git -C "$R" config pe.gate.wrap "sh '$tmp/no-audit.sh'"
+land() {  # name, in|refused, the commit, main before it: a fast-forward or forced move of main, through the hook
+  local rc now
+  g checkout -q --detach "$sha"; g update-ref refs/heads/main "$4"; rm -f "$tmp/audit-asked"
+  hk update-ref refs/heads/main "$3" > "$tmp/$1.log" 2>&1; rc=$?
+  now=$(git -C "$R" rev-parse main)
+  if [ "$2" = in ] && [ $rc = 0 ] && [ "$now" = "$3" ] && [ ! -e "$tmp/audit-asked" ] &&
+     grep -q "native audit PASS by its receipt" "$tmp/$1.log" && grep -q "secret scan of the tree: no leaks" "$tmp/$1.log" &&
+     grep -q "publication check of the new commits: no term" "$tmp/$1.log" && grep -q "process check: PASS" "$tmp/$1.log"; then
+    r_ok "$1"
+  elif [ "$2" = refused ] && [ $rc != 0 ] && [ "$now" = "$4" ] && [ -e "$tmp/audit-asked" ] &&
+     ! grep -q "by its receipt" "$tmp/$1.log"; then
+    r_ok "$1"
+  else
+    r_bad "$1 (wanted $2; exit $rc, main now ${now:0:10}, audit $([ -e "$tmp/audit-asked" ] && echo asked for || echo not asked for))" "$tmp/$1.log"
+  fi
+}
+land receipt-lets-a-landing-in in "$r1" "$sha"
+PE_GATE_RECEIPT=off land receipt-off-audits refused "$r1" "$sha"
+land receipt-not-for-another-base refused "$r1" "$r2"
+cp "$tmp/good-receipt" "$rdir/$r2-$sha"
+land receipt-not-for-another-commit refused "$r2" "$sha"
+rm -f "$rdir/$r2-$sha"
+for k in cargo: audit_native.py feature_policy.txt gate.sh; do
+  sed "s/^$k .*/$k 0/" "$tmp/good-receipt" > "$rdir/$r1-$sha"
+  cmp -s "$tmp/good-receipt" "$rdir/$r1-$sha" && r_bad "receipt-names-$k" "$tmp/good-receipt"
+  land "receipt-not-after-another-${k%:}" refused "$r1" "$sha"
+done
+head -c -4 "$tmp/good-receipt" > "$rdir/$r1-$sha"
+land receipt-cut-short refused "$r1" "$sha"
+rm -f "$rdir/$r1-$sha"; cp "$tmp/good-receipt" "$rdir/$r1-$sha.1.part"
+land receipt-half-put-in-place refused "$r1" "$sha"
+g update-ref refs/heads/main "$sha"
+none() {  # name, wanted exit (or "killed"), the wrapper, the commit, [a gate.sh to run as the base's]: it leaves no receipt
+  local rc
+  rm -rf "$rdir"
+  if [ -n "${5:-}" ]; then (cd "$R" && PE_GATE_WRAP=$3 PE_GATE_CODE=$sha bash "$5" --base main "$4") > "$tmp/$1.log" 2>&1
+  else (cd "$R" && PE_GATE_WRAP=$3 bash scripts/gate.sh --base main "$4") > "$tmp/$1.log" 2>&1; fi
+  rc=$?; [ $rc -gt 128 ] && rc=killed
+  if [ "$rc" = "$2" ] && [ -z "$(ls -A "$rdir" 2> /dev/null)" ]; then r_ok "$1"
+  else r_bad "$1 (exit $rc, wanted $2; left: $(ls -A "$rdir" 2> /dev/null | tr '\n' ' '))" "$tmp/$1.log"; fi
+}
+(cd "$R" && PE_GATE_WRAP="sh '$tmp/says-pass.sh'" bash scripts/gate.sh --base main r1) > "$tmp/r-says.log" 2>&1
+if [ -f "$rdir/$r1-$sha" ]; then r_ok "receipt-control (the stand-in for a passing audit leaves one, so the cases below mean something)"
+else r_bad "receipt-control" "$tmp/r-says.log"; fi
+none no-receipt-after-a-failed-audit 1 "sh '$tmp/says-fail.sh'" r1
+none no-receipt-after-another-failure 1 "sh '$tmp/says-pass.sh'" leak
+none no-receipt-without-an-audit 0 true r1
+none no-receipt-after-a-kill killed "sh '$tmp/killed.sh'" r1
+{ git -C "$R" show "$sha:scripts/gate.sh"; echo "# edited"; } > "$tmp/edited-gate.sh"
+none no-receipt-from-an-edited-gate 0 "sh '$tmp/says-pass.sh'" r1 "$tmp/edited-gate.sh"
+grep -q "NOTE: no receipt left for the hook.*isn't the one of the base" "$tmp/no-receipt-from-an-edited-gate.log" ||
+  r_bad "no-receipt-from-an-edited-gate says why" "$tmp/no-receipt-from-an-edited-gate.log"
+rm -rf "$rdir"; g checkout -q -f main
+if [ -n "${PE_GATE_WRAP:-}" ]; then git -C "$R" config pe.gate.wrap "$PE_GATE_WRAP"; else git -C "$R" config --unset pe.gate.wrap; fi
+# (26 goes on.)
 hk merge -q --no-ff -m "land leak" leak > "$tmp/hook-leak.log" 2>&1; rc=$?
 after=$(git -C "$R" rev-parse main)
 if [ $rc != 0 ] && [ "$after" = "$sha" ] && grep -q "REFUSED: main stays at $sha" "$tmp/hook-leak.log"; then

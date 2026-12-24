@@ -53,6 +53,11 @@ Two modes.
     built on its own, must turn on no forbidden feature, on any of the policy's targets. --policy-only
     checks the policy alone, with no native audit and no report (the gate's check that a landing which
     changes the policy meets its own).
+
+Nearly all of its time is waiting for cargo to start, which takes seconds while an anti-cheat driver looks at each new
+program (2026-12-24: 58 minutes under main's lock). So up to AT_ONCE `cargo tree` calls run side by side, each the same
+call as ever, and their answers are read in the same order as if they had run one by one. They share a build folder of
+this run's own, so cargo asks rustc about each target once or a few times and not on every call; nothing is built in it.
 """
 
 import fnmatch
@@ -61,6 +66,10 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+
+AT_ONCE = 8  # cargo calls side by side
 
 NATIVE_BUILD = {"cc", "gcc", "cmake", "nasm-rs", "cxx-build", "bindgen", "autotools", "embed-resource", "winres",
                 "winresource"}
@@ -96,8 +105,11 @@ class GateError(Exception):
     pass
 
 
+ENV = None  # what the programs run with; main() names the build folder in it
+
+
 def run(cmd, cwd=None):
-    out = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    out = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace", env=ENV)
     if out.returncode != 0:
         raise GateError(f"{' '.join(cmd)} failed (exit {out.returncode}) in {cwd or os.getcwd()}:\n"
                         + out.stderr.strip()[-3000:])
@@ -246,6 +258,13 @@ def cargo_tree(root, triple, offline, pkgid=None, edges="normal,build"):
     if offline:
         cmd.append("--offline")
     return parse_tree(run(cmd, cwd=root))
+
+
+def cargo_trees(calls):
+    """cargo_tree() for each (arguments, keywords) in calls, side by side: the answers in the order of the calls. If some
+    fail, the error is the first one's in that order."""
+    with ThreadPoolExecutor(AT_ONCE) as pool:
+        return list(pool.map(lambda c: cargo_tree(*c[0], **c[1]), calls))
 
 
 # ---------------------------------------------------------------------------------------------
@@ -412,8 +431,8 @@ def audit_workspace(root, triples, allow, offline, meta=None, ws="."):
     members = [p for p in meta["packages"] if p["id"] in set(meta["workspace_members"])]
     member_keys = {(p["name"], p["version"]) for p in members}
     out = {}
-    for t in triples:
-        feats, edges, _ = cargo_tree(root, t, offline)
+    whole = cargo_trees([((root, t, offline), {}) for t in triples])
+    for t, (feats, edges, _) in zip(triples, whole):
         rows, problems = [], []
         for key in sorted(feats):
             cands = by_key.get(key)
@@ -430,13 +449,11 @@ def audit_workspace(root, triples, allow, offline, meta=None, ws="."):
             # unified over that crate's graph only, not over the whole workspace.
             conditional = {(r["name"], r["version"]): r for r in rows if r.get("entry") and
                            (r["entry"]["with"] or r["entry"]["without"])}
-            for m in members:
-                mkey = (m["name"], m["version"])
-                # A crate built on its own resolves a subset of the workspace's graph, so only the
-                # crates that reach a conditional package in the whole graph can build it.
-                if not conditional or not closure([mkey], edges) & set(conditional):
-                    continue
-                mf, _, _ = cargo_tree(root, t, offline, pkgid=m["id"])
+            # A crate built on its own resolves a subset of the workspace's graph, so only the
+            # crates that reach a conditional package in the whole graph can build it.
+            alone = [m for m in members if conditional and
+                     closure([(m["name"], m["version"])], edges) & set(conditional)]
+            for m, (mf, _, _) in zip(alone, cargo_trees([((root, t, offline), {"pkgid": m["id"]}) for m in alone])):
                 for key, r in conditional.items():
                     if key in mf:
                         check_condition(r, mf[key], f"{m['name']} built on its own", problems)
@@ -531,13 +548,14 @@ def rel_of(tree, path):
 def check_shipped(root, d, meta, policy, offline, problems, shipped_seen):
     """The feature policy over one workspace: each shipped member, built on its own, on each policy target."""
     members = [p for p in meta["packages"] if p["id"] in set(meta["workspace_members"])]
-    for m in members:
-        if m["name"] not in policy.shipped:
-            continue
+    shipped = [m for m in members if m["name"] in policy.shipped]
+    trees = iter(cargo_trees([((root, t, offline), {"pkgid": m["id"], "edges": "normal"})
+                              for m in shipped for t in policy.shipped[m["name"]][0]]))
+    for m in shipped:
         shipped_seen[m["name"]] = d
         found = {}  # (package, version, feature, policy line) -> targets
         for t in policy.shipped[m["name"]][0]:
-            feats, _, _ = cargo_tree(root, t, offline, pkgid=m["id"], edges="normal")
+            feats, _, _ = next(trees)
             for (name, ver), fs in sorted(feats.items()):
                 for pattern, feature, reason, where in policy.forbid:
                     if fnmatch.fnmatchcase(name, pattern) and feature in fs:
@@ -714,7 +732,13 @@ def report(dirs, triples, allow, offline, md):
 
 
 def main():
-    args = sys.argv[1:]
+    global ENV
+    with tempfile.TemporaryDirectory(prefix="pe-audit-", ignore_cleanup_errors=True) as build:
+        ENV = {**os.environ, "CARGO_TARGET_DIR": build}
+        return audit(sys.argv[1:])
+
+
+def audit(args):
     triples, dirs, md, allow_path, tree, mode, offline, policy_path = [], [], None, None, None, "report", False, None
     policy_only = False
     i = 0

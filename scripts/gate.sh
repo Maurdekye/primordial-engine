@@ -34,7 +34,9 @@
 #      their reasons): each shipped crate, built on its own, must turn on no forbidden feature. A landing that
 #      changes the policy must also meet the new one, which judges the landings after it. For this step the
 #      export's cargo and rustup configuration files are the base's (a committed .cargo/config.toml can name a
-#      program for cargo to run);
+#      program for cargo to run). A gate that passed in full with --base leaves a receipt in the common git folder
+#      (scripts/gate_receipt.py), and the hook, which holds main's lock, takes a receipt for exactly this commit,
+#      base and gate code in place of this step. Without one, or with any difference, it audits as ever;
 #   4. publication check (scripts/publish_check.sh), when this clone names its term file: the tree of <rev>,
 #      and, blocking, the added lines and messages of <base>..<rev> (identities are left to the publishing step,
 #      which maps them). The terms are local files that must never be published, so hosted CI skips this step;
@@ -63,7 +65,8 @@
 # allowlist; default: git config pe.gate.terms and pe.gate.allow), PE_GATE_TIER2 (on, note or off: step 5;
 # default: git config pe.gate.tier2, else off), PE_GATE_GHTOKEN (a file outside any repository holding a GitHub
 # token, for step 5; default: git config pe.gate.ghtoken, else none; a missing or empty file means no token, and
-# the token is never printed). git config pe.gate.tmpdir names a folder for its temporary files
+# the token is never printed), PE_GATE_RECEIPT (use: a receipt counts, step 3; the hook sets it unless it is set
+# already, and anything else means a full audit). git config pe.gate.tmpdir names a folder for its temporary files
 # (it exports the whole tree there), as an absolute path, when that folder exists; else TMPDIR's is used.
 set -u
 die() { echo "gate: ERROR: $*" >&2; exit 2; }
@@ -266,7 +269,7 @@ if [ -n "$bsha" ]; then
   allowd=$(G diff --name-only "$bsha" "$sha" -- .gitleaks.toml scripts/native_allow.txt scripts/tier2_explained.txt)
   coded=$(G diff --name-only "$bsha" "$sha" -- scripts/gate.sh scripts/audit_native.py scripts/install_gitleaks.sh \
     scripts/install_gate_hook.sh scripts/hooks scripts/publish_check.sh scripts/publish_history.py \
-    scripts/publish_allow.py scripts/feature_policy.txt scripts/ci_status.py .github/workflows \
+    scripts/publish_allow.py scripts/feature_policy.txt scripts/gate_receipt.py scripts/ci_status.py .github/workflows \
     ':(glob,icase)**/.cargo/config' ':(glob,icase)**/.cargo/config.toml' \
     ':(glob,icase)**/rust-toolchain' ':(glob,icase)**/rust-toolchain.toml')
   if [ -n "$allowd" ]; then
@@ -474,16 +477,39 @@ else
 fi
 wrap=()
 if [ -n "${PE_GATE_WRAP:-}" ]; then eval "wrap=($PE_GATE_WRAP)"; fi
-${wrap[@]+"${wrap[@]}"} "$py" -I "$(native "$c/scripts/audit_native.py")" --check --tree "$(native "$x")" \
-  --allow "$(native "$x/scripts/native_allow.txt")" ${pol[@]+"${pol[@]}"} --md "$(native "$tmp/native-audit.md")" \
-  > "$tmp/native.out" 2>&1
-rc=$?
-grep -E "^audit_native: (FAIL|PASS|ERROR|note)" "$tmp/native.out" | sed 's/^/gate: /'
-case $rc in
-  0) echo "gate: native audit PASS" ;;
-  1) echo "gate: native audit FAIL"; fail=1 ;;
-  *) tail -20 "$tmp/native.out" | sed 's/^/gate:   /'; die "the native audit could not run (exit $rc)" ;;
-esac
+# The receipt of an audit that already ran (step 3 above): it is about this commit, its base and the gate's code.
+G show "$code:scripts/gate_receipt.py" > "$c/scripts/gate_receipt.py" 2> /dev/null || rm -f "$c/scripts/gate_receipt.py"
+receipt() {  # check or write
+  [ -n "$bsha" ] && [ "$code" = "$bsha" ] && [ -f "$c/scripts/gate_receipt.py" ] &&
+    "$py" -I "$(native "$c/scripts/gate_receipt.py")" "$1" "$(native "$gitdir")" "$sha" "$bsha" "$(native "$0")" \
+      "$(native "$c")" "$(native "$x")" > "$tmp/receipt.out" 2>&1
+}
+audited=ran
+if [ "${PE_GATE_RECEIPT:-}" = use ]; then
+  if receipt check; then
+    audited=receipt
+    echo "gate: native audit PASS by its receipt ($(sed 's/^gate_receipt: //' "$tmp/receipt.out"))"
+  else
+    echo "gate: NOTE: no receipt for the native audit ($(tail -1 "$tmp/receipt.out" 2> /dev/null | sed 's/^gate_receipt: //')), so it runs now, with main's lock held"
+    echo "gate:   scripts/gate.sh --base main <commit>, run right before the landing, leaves one"
+  fi
+fi
+if [ $audited = ran ]; then
+  ${wrap[@]+"${wrap[@]}"} "$py" -I "$(native "$c/scripts/audit_native.py")" --check --tree "$(native "$x")" \
+    --allow "$(native "$x/scripts/native_allow.txt")" ${pol[@]+"${pol[@]}"} --md "$(native "$tmp/native-audit.md")" \
+    > "$tmp/native.out" 2>&1
+  rc=$?
+  grep -E "^audit_native: (FAIL|PASS|ERROR|note)" "$tmp/native.out" | sed 's/^/gate: /'
+  case $rc in
+    0) if grep -q "^audit_native: PASS, 100% Rust under D1: [1-9]" "$tmp/native.out"; then
+         echo "gate: native audit PASS"
+       else   # ci_push.sh asks for this (PE_GATE_WRAP=true)
+         audited=no; echo "gate: NOTE: native audit NOT RUN: PE_GATE_WRAP ended without it"
+       fi ;;
+    1) echo "gate: native audit FAIL"; fail=1 ;;
+    *) tail -20 "$tmp/native.out" | sed 's/^/gate:   /'; die "the native audit could not run (exit $rc)" ;;
+  esac
+fi
 
 # A landing that changes the feature policy must also meet the new one, over its own tree: the landings after it
 # are judged by it. One that doesn't parse (a crate with two shipped lines counts) or that names a target cargo
@@ -496,7 +522,7 @@ if [ -n "$basepol" ] && [ -z "$ownpol" ]; then
   echo "gate: this landing deletes scripts/feature_policy.txt, which turns the feature policy off from the next landing: FAIL"
   echo "gate:   to retire the policy, change the gate's code first, or land with PE_GATE=off and report it"
   fail=1
-elif [ -n "$ownpol" ] && [ "$ownpol" != "$basepol" ]; then
+elif [ -n "$ownpol" ] && [ "$ownpol" != "$basepol" ] && [ $audited != receipt ]; then   # a receipt covers this too
   echo "gate: this landing changes the feature policy, which judges the landings after it; its tree must meet it:"
   ${wrap[@]+"${wrap[@]}"} "$py" -I "$(native "$c/scripts/audit_native.py")" --check --policy-only \
     --tree "$(native "$x")" --allow "$(native "$x/scripts/native_allow.txt")" \
@@ -656,5 +682,8 @@ if [ "$fail" != 0 ]; then
   echo "gate:   a line in scripts/tier2_explained.txt for a red tier-2 run that is explained;"
   echo "gate:   a workflow check finding has no exception: fix the workflow's run block)"
   exit 1
+fi
+if [ $audited = ran ] && [ -n "$bsha" ]; then
+  receipt write || echo "gate: NOTE: no receipt left for the hook, which will audit again: $(tail -1 "$tmp/receipt.out" 2> /dev/null | sed 's/^gate_receipt: //')"
 fi
 echo "gate: PASS for ${sha:0:10}"
