@@ -5290,9 +5290,10 @@ B's console {notices_b:?}",
         assert!(both_past(&sim, &sim_b, e), "both settle past E, in step: {settled:?} {:?}", sim.pair_states());
         assert_eq!(sim_b.diverge_counters().map(|c| (c.images_imported, c.image_failures)), Some((1, 0)));
         let world = sim_b.world().expect("B's world");
-        let all = pe_world::perm::ADMIN | pe_world::perm::EDITOR | pe_world::perm::AGENT;
+        // A's row is genesis's. B was let in as an admin, so its row has every right the table of roles gives one.
+        let opener = pe_world::perm::ADMIN | pe_world::perm::EDITOR | pe_world::perm::AGENT;
         let rows = (world.perms(me_a), world.perms(me_b));
-        assert_eq!(rows, (Some(all), Some(all)), "both member rows, with their roles");
+        assert_eq!(rows, (Some(opener), Some(pe_seams::ADMIN_RIGHTS)), "both member rows, with their roles");
         let v = slot_b.newest().expect("B's view");
         let hands = v.objects.iter().filter(|o| o.hand_of.is_some_and(|h| h.0 == me_b)).count();
         assert_eq!(hands, 2, "B's world holds B's hands");
