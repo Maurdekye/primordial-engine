@@ -12,8 +12,8 @@ use pe_replica::{PeWorld, ReplicaConfig, ReplicaImpl, ScriptRunner, event_kind};
 use pe_seams::test_util::{EntryBuilder, TestKeys};
 use pe_seams::{
     Activation, ActivationKey, ActivationOutcome, ChainHead, Class, Cut, CutRef, DomainId, EffectCause, EffectKey,
-    EffectKind, EntrySource, Frame, FrameView, Hash, HostTime, LineId, MemberKey, ObjectId, Offset, Outcome, Pos,
-    Replica, RunnerIdentity, SignedEntry, Stage, Version, VoidedWhy,
+    EffectKind, EntrySource, Frame, FrameView, Hash, HostTime, LeafKey, LineId, MemberKey, ObjectId, Offset, Outcome,
+    Pos, Replica, RunnerIdentity, SignedEntry, Stage, Version, VoidedWhy,
 };
 use pe_sim::{Component, ComponentId, SimStore, Transform};
 use pe_world::components::{Body, BodyState, Shape, body_kind, shape_kind};
@@ -1480,7 +1480,7 @@ mod lamp {
         W.get_or_init(|| {
             let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../pe-logic/tests/scripts/lamp");
             let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("scripts");
-            pe_logic::build::build(&toolchain(), &dir, &pe_logic::build::engine_sdk(), &target, true)
+            pe_logic::build::build(&toolchain(), &dir, &pe_logic::build::engine_sdk(), &target)
                 .unwrap_or_else(|e| panic!("{e}"))
         })
     }
@@ -1496,7 +1496,7 @@ mod lamp {
         W.get_or_init(|| {
             let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../pe-logic/tests/scripts/tally");
             let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("scripts");
-            pe_logic::build::build(&toolchain(), &dir, &pe_logic::build::engine_sdk(), &target, true)
+            pe_logic::build::build(&toolchain(), &dir, &pe_logic::build::engine_sdk(), &target)
                 .unwrap_or_else(|e| panic!("{e}"))
         })
     }
@@ -1622,7 +1622,7 @@ mod lamp {
             let wasm = W.get_or_init(|| {
                 let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../pe-logic/tests/scripts/link");
                 let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("scripts");
-                pe_logic::build::build(&toolchain(), &dir, &pe_logic::build::engine_sdk(), &target, true)
+                pe_logic::build::build(&toolchain(), &dir, &pe_logic::build::engine_sdk(), &target)
                     .unwrap_or_else(|e| panic!("{e}"))
             });
             let runner = || {
@@ -1903,7 +1903,7 @@ mod lamp {
             const FIXED: u128 = 81;
             let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../pe-logic/tests/scripts/positions");
             let target_dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("scripts");
-            let wasm = pe_logic::build::build(&toolchain(), &dir, &pe_logic::build::engine_sdk(), &target_dir, true)
+            let wasm = pe_logic::build::build(&toolchain(), &dir, &pe_logic::build::engine_sdk(), &target_dir)
                 .unwrap_or_else(|e| panic!("{e}"));
             let settings = Settings::default();
             let script = Script::load(&runtime::engine(&settings).unwrap(), settings, &wasm).unwrap();
@@ -2106,7 +2106,7 @@ mod lamp {
             let wasm = W.get_or_init(|| {
                 let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../pe-logic/tests/scripts/roster");
                 let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("scripts");
-                pe_logic::build::build(&toolchain(), &dir, &pe_logic::build::engine_sdk(), &target, true)
+                pe_logic::build::build(&toolchain(), &dir, &pe_logic::build::engine_sdk(), &target)
                     .unwrap_or_else(|e| panic!("{e}"))
             });
             let runner = || {
@@ -2228,7 +2228,7 @@ mod lamp {
             let wasm = W.get_or_init(|| {
                 let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../pe-logic/tests/scripts/busy");
                 let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("scripts");
-                pe_logic::build::build(&toolchain(), &dir, &pe_logic::build::engine_sdk(), &target, true)
+                pe_logic::build::build(&toolchain(), &dir, &pe_logic::build::engine_sdk(), &target)
                     .unwrap_or_else(|e| panic!("{e}"))
             });
             let runner = || {
@@ -2624,7 +2624,7 @@ mod lamp {
         W.get_or_init(|| {
             let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../pe-logic/tests/scripts/lamp-m1");
             let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("scripts");
-            pe_logic::build::build(&toolchain(), &dir, &pe_logic::build::engine_sdk(), &target, true)
+            pe_logic::build::build(&toolchain(), &dir, &pe_logic::build::engine_sdk(), &target)
                 .unwrap_or_else(|e| panic!("{e}"))
         })
     }
@@ -3045,6 +3045,66 @@ fn a_script_reads_the_same_of_every_body_whether_its_machine_roots_the_cut_or_no
     }
 }
 
+/// A player who joins gets the world as it was at a cut, also when the donor keeps a newer state from between two: its
+/// scripts then read of every body what everyone else's do, at every frame. A ball falls, so its speed is another at every
+/// frame. Red with the newest state served whatever its frame: taking its root writes that frame's speeds into the rows,
+/// and the joiner's script goes another way until the next cut.
+#[test]
+fn a_joiner_s_script_reads_the_speeds_everyone_else_s_does() {
+    let keys = keys();
+    let mut world = floor_and_ball();
+    world.create(oid(MARKER), None, MemberKey([1; 32]), GENESIS).expect("the marker");
+    world.insert(oid(MARKER), Transform::at(pos(0.0, 3.0, 0.0))).expect("its place");
+    applied(&world.apply_edit(Frame(0), &commit(&mut EntryBuilder::new(&keys, 0), 0)).0);
+    assert_eq!(world.end_frame(Frame(0)).activated.len(), 1, "the one member is its quorum");
+    let replica = |world: World| {
+        let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
+        config.on_loop_cap = u64::MAX;
+        config.cut_every = K;
+        config.skip_unsigned_roots = true;
+        ReplicaImpl::new(PeWorld::new(world, DomainId(0)), config).expect("a replica").with_runner(Box::new(Census))
+    };
+    let mut b = EntryBuilder::new(&keys, 0);
+    let push = pe_world::Input::Push { object: oid(BALL), impulse: [0.4, 0.0, 0.0], at: None };
+    let push = b.next(Class::Input, Frame(5), Bytes::from(push.encode()));
+    let source = || {
+        let mut s = Source::default();
+        s.add(push.clone());
+        s
+    };
+    let (mut donor, mut ds) = (replica(world.clone()), source());
+    donor.advance(Frame(23), &mut ds);
+    assert!(donor.ring_frames().contains(&Frame(20)), "a kept state between the cuts: {:?}", donor.ring_frames());
+    let (frame, root, heads) = donor.hold_at(Frame(23), &ds).expect("the donor's state");
+    let mut leaves: Vec<LeafKey> = donor.world().world().store().objects().map(LeafKey::Object).collect();
+    leaves.extend((0..pe_world::tree::table::COUNT as u8).map(LeafKey::Table));
+    leaves.push(LeafKey::Config);
+    let import = pe_seams::CutImport {
+        blobs: vec![],
+        cut: pe_seams::Cut { at: pe_seams::CutRef { line: pe_seams::LineId::origin(), height: 0, frame }, heads },
+        target_root: root,
+        records: donor.tree(&root).expect("held").export(&leaves),
+        absent: Vec::new(),
+        physics: donor.physics_image(&root),
+    };
+    let (mut joiner, mut js) = (replica(World::new(0, donor.world().world().blobs().clone())), source());
+    // Its agreement held the push before it joined: no change to report below its base.
+    js.take_changed_from();
+    assert_eq!(joiner.import_signed(frame, root, import, &js), Ok(root), "the image at {frame:?}");
+    let marker = |r: &ReplicaImpl<PeWorld>| {
+        r.world().world().store().get::<Transform>(oid(MARKER)).expect("the marker").pos[0].to_bits()
+    };
+    // 23 lies between two cuts, where the donor's rows are those of 16.
+    for f in 23..=48 {
+        donor.advance(Frame(f), &mut ds);
+        joiner.advance(Frame(f), &mut js);
+        assert_eq!(motion(&joiner).0, motion(&donor).0, "what a script may read at {f}, the image from {frame:?}");
+        assert_eq!(marker(&joiner), marker(&donor), "the script's own result at {f}, the image from {frame:?}");
+    }
+    assert_eq!(frame, Frame(16), "the newest cut's state");
+    assert_eq!((donor.faults(), joiner.faults()), (0, 0));
+}
+
 /// `ReplicaConfig::skip_unsigned_roots`, as a session has it, with a script added part-way (@coordinator-opus): the
 /// line roots its signature frames alone, before the script and after, and writes the rows of the last cut it passed
 /// before the script first reads them, as a line that rooted every cut has them. All on time, so no
@@ -3316,6 +3376,64 @@ fn a_script_added_within_a_re_run_reads_the_last_cut_s_rows() {
     assert!((Frame(25)..Frame(32)).contains(&active), "the script runs between the cuts at 24 and 32: {active:?}");
     assert_eq!(ball_x(&r).to_bits(), ball_x(&on_time).to_bits(), "{} vs {}", ball_x(&r), ball_x(&on_time));
     assert!(ball_x(&r) > 0.2, "moved by the script: {}", ball_x(&r));
+    assert_eq!((r.faults(), on_time.faults()), (0, 0));
+}
+
+/// After a re-run's swap, a late entry below it brings the live line onto a state that the copy kept at 60, between the cuts at
+/// 56 and 64. The script goes on reading the speeds of the last cut from there, as on a machine that had every entry in
+/// time. Red with the rows left as the state's root wrote them: the script reads those of frame 60 up to the next cut. In
+/// the game a copy's states lie between two cuts at 72 Hz.
+#[test]
+fn a_script_reads_the_last_cut_s_speeds_after_the_line_goes_back_onto_a_copy_s_state() {
+    let keys = keys();
+    let (mut a, mut b) = (EntryBuilder::new(&keys, 0), EntryBuilder::new(&keys, 1));
+    let mut c = EntryBuilder::new(&keys, 2);
+    let mut world = floor_and_ball();
+    applied(&world.apply_edit(Frame(0), &commit(&mut a, 0)).0);
+    assert_eq!(world.end_frame(Frame(0)).activated.len(), 1, "its one member is the quorum");
+    [1, 2].into_iter().for_each(|m| world.set_member(keys.key(m), perm::EDITOR));
+    let push = |b: &mut EntryBuilder, f: u64| {
+        let input = pe_world::Input::Push { object: oid(BALL), impulse: [0.0, 0.5, 0.0], at: None };
+        b.next(Class::Input, Frame(f), Bytes::from(input.encode()))
+    };
+    let (first, second) = (push(&mut b, 20), push(&mut c, 70));
+    let mut s = Source { horizon: Some(Frame(0)), ..Source::default() };
+    s.add(edit(&mut a, 3, tag_ball()));
+    let build = || {
+        let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
+        (config.on_loop_cap, config.cut_every, config.sig_every) = (u64::MAX, K, 240);
+        config.skip_unsigned_roots = true;
+        let have = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let runner = Forking { inner: Mover { holds: MODULE, reads_state: true }, fork: Some(have) };
+        ReplicaImpl::new(PeWorld::new(world.clone(), DomainId(0)), config)
+            .expect("a replica")
+            .with_runner(Box::new(runner))
+    };
+    let mut r = build().with_reruns().with_swaps(15);
+    r.set_on_loop_cap(0);
+    (K..=48).step_by(K as usize).for_each(|f| drop(r.advance(Frame(f), &mut s)));
+    assert_eq!(r.floor_frame(), Frame(48));
+    r.set_on_loop_cap(u64::MAX);
+    r.advance(Frame(90), &mut s);
+    s.add(first);
+    let mut present = 90;
+    while r.reruns().swaps == 0 && present < 400 {
+        present += 2;
+        r.advance(Frame(present), &mut s);
+    }
+    assert!(r.rerun_floor().is_some_and(|t| t > Frame(70)), "the swap lies above the second: {:?}", r.rerun_floor());
+    r.fix_swap_cost(Duration::from_secs(1));
+    s.add(second);
+    present += 2;
+    r.advance(Frame(present), &mut s);
+    assert_eq!((r.reruns().lowered, r.rerun_floor()), (1, Some(Frame(60))), "{:?}", r.reruns());
+    let (mut on_time, mut all) = (build(), Source { entries: s.entries.clone(), ..Source::default() });
+    for f in present..present + 2 * K {
+        r.advance(Frame(f), &mut s);
+        on_time.advance(Frame(f), &mut all);
+        assert_eq!(ball_x(&r).to_bits(), ball_x(&on_time).to_bits(), "at {f}: {} vs {}", ball_x(&r), ball_x(&on_time));
+        assert_eq!(motion(&r).0, motion(&on_time).0, "what a script may read at {f}");
+    }
     assert_eq!((r.faults(), on_time.faults()), (0, 0));
 }
 

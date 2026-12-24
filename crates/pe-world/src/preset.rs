@@ -805,6 +805,24 @@ impl World {
         Ok(admitted)
     }
 
+    /// [`World::admission`] of a player a membership entry lets in: the table as that entry left it, with their row, and
+    /// then their body and hands.
+    pub fn admission_by(
+        &mut self,
+        gov: pe_seams::GovTable,
+        line: LineId,
+        member: MemberKey,
+        frame: Frame,
+        spawn: Pos,
+    ) -> Result<Admitted, crate::WorldError> {
+        let before = (!self.members.contains_key(&member)).then(|| self.members.clone());
+        self.set_gov(gov);
+        if let Some(before) = before {
+            self.members_changed_from(before);
+        }
+        self.admission_of(line, member, 0, frame, spawn)
+    }
+
     /// [`World::admission`]'s work.
     fn admission_of(
         &mut self,
@@ -825,7 +843,7 @@ impl World {
             Err(e) => {
                 // A returning key keeps its own row (and the map isn't copied for it).
                 if !self.members.contains_key(&member) {
-                    self.set_member(member, perms);
+                    self.set_member_since(member, perms, frame);
                 }
                 Ok(Admitted { hands: None, spawn_failed: Some(e) })
             }
@@ -924,7 +942,9 @@ impl World {
             w.insert(id, Hand { owner: member, side: side as u32, strength, ..Hand::default() })?;
             w.insert(id, SimSize { metres: 1.0 })?;
         }
-        w.set_member(member, returning.unwrap_or(perms));
+        if returning.is_none() {
+            w.set_member_since(member, perms, frame);
+        }
         Ok((Some(w), ids))
     }
 }

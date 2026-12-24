@@ -43,7 +43,7 @@ fn present(s: &Sim) -> Frame {
 
 /// The world at `g`, to start again from.
 fn world_at(s: &Sim, g: Frame) -> crate::JoinBase {
-    let table = Agreement::present_roles(&s.nodes[0]);
+    let table = Agreement::present_table(&s.nodes[0]);
     crate::JoinBase { frame: g, table, heads: super::admission::heads_below(s, &[0, 1, 2], g) }
 }
 
@@ -215,7 +215,7 @@ fn a_re_base_the_log_on_disk_covers_leaves_every_chain_linked() {
     let nodes = std::mem::take(&mut s.nodes);
     s.nodes = nodes.into_iter().map(with_log).collect();
     s.run(8_000);
-    let table = Agreement::present_roles(&s.nodes[0]);
+    let table = Agreement::present_table(&s.nodes[0]);
     let g = Frame(present(&s).0 - 60);
     let _ = super::remove::remove(&mut s, 0, 3, RemoveReason::Admin);
     s.run(20_000);
@@ -272,7 +272,7 @@ fn a_re_base_forward_and_then_back_below_it_loses_nothing() {
     s.run(25_000);
     let forward = Frame(present(&s).0 - 10);
     s.cut_off = None;
-    let table = Agreement::present_roles(&s.nodes[0]);
+    let table = Agreement::present_table(&s.nodes[0]);
     // Its own chain as it holds it, the others' as they do.
     let heads = super::admission::heads_below(&s, &[0, 1, 2], forward);
     s.nodes[2].rebase(crate::JoinBase { frame: forward, table, heads });
@@ -289,5 +289,53 @@ fn a_re_base_forward_and_then_back_below_it_loses_nothing() {
     let (mine, theirs) = (frames(&s, 2, g, to), frames(&s, 0, g, to));
     let differ = mine.iter().zip(&theirs).filter(|(a, b)| a != b).count();
     assert_eq!(differ, 0, "of {} frames, so many differ from member 0's", mine.len());
+    assert_eq!(stalls(&s), 0);
+}
+
+/// Member 0 signs two branches from 5 s on: one for member 1, and another for member 2, which is cut off from the others.
+/// Member 2 then starts from the others' world at 25 s, and later goes back to 4 s, below the fork. It follows the others'
+/// branch now, and every frame ends as at member 1. Red without [`Node::leave_branches`]: it links the branch it held
+/// again, which is still in its memory. Red with its entries on disk still counting: they come back into the frames read
+/// from there.
+#[test]
+fn a_fork_s_other_branch_is_left_for_good() {
+    let mut s = sim(9410, true);
+    // What member 0 made up to here is still on its way to member 2.
+    s.run(5_010);
+    let fork = s.submitted[0].len();
+    let mut twin = s.builders[0].clone();
+    let (author, from) = (pe_log::ChainKey { author: s.keys.key(0), chain: s.builders[0].chain() }, s.keys.key(0));
+    // Until the image is there it hears nothing of the others.
+    s.cut_off = Some(2);
+    let mut told = Vec::new();
+    // A little more often than member 0 writes to the others, so that this branch reaches past the head of the image.
+    while s.now < 25_000 * MS {
+        run_for(&mut s, 40);
+        let unsigned = twin.next_unsigned(Class::Input, present(&s), Bytes::from_static(b"for member 2 alone"));
+        let e = twin.sign(unsigned);
+        told.push(e.id());
+        let bytes = Bytes::from(crate::codec::encode(&crate::codec::Wire::Entries(vec![e])));
+        s.nodes[2].receive(from, Lane::Action, &bytes, HostTime(s.now)).expect("taken in");
+    }
+    run_for(&mut s, 100);
+    let forward = Frame(present(&s).0 - 10);
+    let base = world_at(&s, forward);
+    let head = base.heads.iter().find(|h| h.author == from).expect("member 0's head").seq;
+    assert!(s.nodes[2].linked_seq(&author) > head && head as usize > fork + 300, "the row needs a long branch");
+    s.cut_off = None;
+    s.nodes[2].rebase(base);
+    run_for(&mut s, 5_000);
+    let other = |s: &Sim, i: usize| s.nodes[i].linked_seq(&author);
+    assert!(other(&s, 2) + 20 > other(&s, 1), "it goes on on the others' branch: {} of {}", other(&s, 2), other(&s, 1));
+    let g = Frame(4 * 60);
+    rebase(&mut s, g);
+    assert!(other(&s, 2) < fork as u64 + 1, "the row needs that chain to come apart below the fork");
+    run_for(&mut s, 15_000);
+    let to = Frame(present(&s).0 - 60);
+    let (mine, theirs) = (frames(&s, 2, g, to), frames(&s, 1, g, to));
+    let odd = mine.iter().flatten().filter(|id| told.contains(id)).count();
+    assert_eq!(odd, 0, "entries of the branch it left");
+    let differ = mine.iter().zip(&theirs).filter(|(a, b)| a != b).count();
+    assert_eq!(differ, 0, "of {} frames, so many differ from member 1's", mine.len());
     assert_eq!(stalls(&s), 0);
 }

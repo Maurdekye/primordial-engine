@@ -641,7 +641,8 @@ pub fn time_of_impact(input: &ToiInput) -> ToiOutput {
             // Check for overlap. This might happen if the root finder runs out of iterations.
             if s1 < target - tolerance {
                 // Failed!
-                debug_assert!(false);
+                // Primordial Engine fork: C asserts here. It is no fault of the caller's: with a shape a kilometre wide,
+                // the distance found for one that touches it can be wrong by more than the target.
                 output.state = ToiState::Failed;
                 output.fraction = t1;
                 done = true;

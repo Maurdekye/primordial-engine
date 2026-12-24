@@ -714,7 +714,10 @@ the offer and the pull; pe-replica holds the donor's state and imports the joine
   For a shorter one the asker waits, as before: the wait costs less than the fetch. Whoever took such an image serves
   none above what it lacks until it has it. A joiner that took one waits for the merged world (4.5d). Without that it would fetch everything
   since the late entry, every author's, at the ordinary rate, and be in step only about as long after it joins as the
-  span it lacks; so `SERVE_OVER_LATE` is off in any release without 4.5d [@engine-architect]. At most 16 states are looked at. A state held this way and not yet named by a serve is released by the next `hold_at` or `set_served`,
+  span it lacks; so `SERVE_OVER_LATE` is off in any release without 4.5d [@engine-architect].
+  Only a state at a cut frame is served, at most a cut interval older than the newest: between two cuts everyone's scripts
+  read the bodies' speeds of the last cut, and a root taken there would write newer ones into the rows [V
+  `a_joiner_s_script_reads_the_speeds_everyone_else_s_does`]. At most 16 states are looked at. A state held this way and not yet named by a serve is released by the next `hold_at` or `set_served`,
   so the driver serves each ask (`serve_image`, which names it) before it takes the next one; otherwise the earlier
   ask's root is no longer held and `serve_image` refuses it `NotHeld`, which fails safe [@fable-reviewer]. pe-app adds each head's
   chain nonce, signs the frame (pe-agree's `sign_on_demand`) and calls `Diverge::serve_image`, or `refuse_image`
@@ -2594,6 +2597,11 @@ mid-session never moves a bound that is already running [design-reviewer].
 
 ## 15. Open points
 
+- **The table of roles in a merge** (guest rights, @design-reviewer): every entry that changes who may do what is judged by
+  the whole table, so it reads the row of everybody known (pe-world `World::gov_for`). If one comes out differently when a
+  merge applies it again, a put-back takes all those rows from the other side: a player whom only the returning side had let
+  in would lose their row, and keep their body and hands. Until the table only an `Admit` could do that. The merge has to
+  judge the membership entries of both sides together before it puts rows back.
 - **For @design-reviewer:** the root-split rule (section 5); the vote-with-root proposal (3.2); rung 2 patching at
   the diverged cut rather than at `Cv` (4.2).
 - **For @engine-architect:** S2 and S3 as in section 11.
