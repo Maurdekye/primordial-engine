@@ -6596,7 +6596,7 @@ impl EntrySource for Node {
     }
 
     fn horizon_for_joiner(&self, let_in: Frame) -> Option<Frame> {
-        let joins = |m: &MemberKey| self.opened_at(m) == let_in || self.fold.let_in_at(m, let_in) == Some(true);
+        let joins = |m: &MemberKey| self.fold.let_in_at(m, let_in) == Some(true);
         if !self.cfg.members.iter().any(|m| *m != self.me && joins(m)) {
             return None;
         }

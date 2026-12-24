@@ -1232,6 +1232,17 @@ fn whoever_only_joins_does_not_hold_up_the_world_they_wait_for() {
     assert!(but == h && h.is_some_and(|h| h.0 + 60 < present(&s).0), "{but:?} and {h:?} at {:?}", present(&s));
 }
 
+/// (@design-reviewer) Players who were there from the start were never let in: a member who names the game's first frame wants
+/// another world than its own, and gets the newest. Red if the frame a membership opened at is enough.
+#[test]
+fn whoever_was_there_from_the_start_is_nobody_who_joins() {
+    use pe_seams::EntrySource;
+    let mut s = Sim::new(3, 686);
+    s.run(2_000);
+    assert!(s.nodes[0].horizon().is_some_and(|h| h.0 > 60), "everybody plays: {:?}", s.nodes[0].horizon());
+    assert_eq!(s.nodes[0].horizon_for_joiner(s.base.genesis.at.frame), None);
+}
+
 /// (Point 2) The new `Admit` is news of its own: `Joined`, not the leave undone, which the players were told as "their
 /// leave didn't take effect". And the member's silence counts from it, not from its first membership ("isn't responding
 /// (304 s)" the moment it came back).
