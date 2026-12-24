@@ -263,8 +263,25 @@ def cargo_tree(root, triple, offline, pkgid=None, edges="normal,build"):
 def cargo_trees(calls):
     """cargo_tree() for each (arguments, keywords) in calls, side by side: the answers in the order of the calls. If some
     fail, the error is the first one's in that order."""
+    return [answer(x) for x in side_by_side(lambda c: cargo_tree(*c[0], **c[1]), calls)]
+
+
+def side_by_side(f, items):
+    """f(item) for each item, AT_ONCE at a time, in the items' order: what it returned, or the GateError it raised, which
+    answer() raises once its turn comes."""
+    def one(item):
+        try:
+            return f(item)
+        except GateError as e:
+            return e
     with ThreadPoolExecutor(AT_ONCE) as pool:
-        return list(pool.map(lambda c: cargo_tree(*c[0], **c[1]), calls))
+        return list(pool.map(one, items))
+
+
+def answer(x):
+    if isinstance(x, GateError):
+        raise x
+    return x
 
 
 # ---------------------------------------------------------------------------------------------
@@ -421,8 +438,8 @@ def metadata(root, offline):
     return json.loads(run(cmd, cwd=root))
 
 
-def audit_workspace(root, triples, allow, offline, meta=None, ws="."):
-    """-> {triple: {"rows": [...], "problems": [...]}}"""
+def audit_workspace(root, triples, allow, offline, meta=None, ws=".", whole=None):
+    """-> {triple: {"rows": [...], "problems": [...]}}. whole: the workspace's own cargo_tree() per triple, if already asked."""
     root = os.path.abspath(root)
     meta = meta or metadata(root, offline)
     by_key = {}
@@ -431,7 +448,7 @@ def audit_workspace(root, triples, allow, offline, meta=None, ws="."):
     members = [p for p in meta["packages"] if p["id"] in set(meta["workspace_members"])]
     member_keys = {(p["name"], p["version"]) for p in members}
     out = {}
-    whole = cargo_trees([((root, t, offline), {}) for t in triples])
+    whole = [answer(x) for x in whole] if whole else cargo_trees([((root, t, offline), {}) for t in triples])
     for t, (feats, edges, _) in zip(triples, whole):
         rows, problems = [], []
         for key in sorted(feats):
@@ -582,6 +599,14 @@ def check(tree, allow, offline, md, policy=None, policy_only=False):
     roots = [r for r in manifests if info[r]["ws"]] + \
         [r for r in manifests if not info[r]["ws"] and info[r]["pkg"] and info[r]["lock"]]
     problems, covered, results, skipped, shipped_seen, stale = [], set(), [], [], {}, []
+    # Every workspace is asked about below in any case, so cargo's first answers for all of them come side by side. An
+    # error waits here until its workspace's turn.
+    first = [r for r in roots if info[r]["ws"] and info[r]["lock"] and not allow.excluded(info[r]["dir"])]
+    folder = {r: os.path.abspath(os.path.join(tree, info[r]["dir"])) for r in first}
+    metas = dict(zip(first, side_by_side(lambda r: metadata(folder[r], offline), first)))
+    asks = [(r, t) for r in first if not policy_only and not isinstance(metas[r], GateError)
+            for t in allow.targets_for(info[r]["dir"])]
+    wholes = dict(zip(asks, side_by_side(lambda a: cargo_tree(folder[a[0]], a[1], offline), asks)))
     for rel in roots:
         # With a stale lock file, what its workspace covers isn't known: a crate with only its own lock may be part of it.
         if not info[rel]["ws"] and (stale or os.path.normcase(rel).replace(os.sep, "/") in covered):
@@ -596,7 +621,7 @@ def check(tree, allow, offline, md, policy=None, policy_only=False):
             problems.append(f"{d}: a workspace without a committed Cargo.lock (the gate audits locked graphs)")
             continue
         try:
-            meta = metadata(root, offline)
+            meta = answer(metas[rel]) if rel in metas else metadata(root, offline)
         except GateError as e:
             if STALE_LOCK not in str(e):
                 raise
@@ -609,7 +634,8 @@ def check(tree, allow, offline, md, policy=None, policy_only=False):
             if p["source"] is None:
                 covered.add(rel_of(tree, p["manifest_path"]))
         triples = allow.targets_for(d)
-        res = {} if policy_only else audit_workspace(root, triples, allow, offline, meta=meta, ws=d)
+        res = {} if policy_only else audit_workspace(root, triples, allow, offline, meta=meta, ws=d,
+                                                     whole=[wholes[rel, t] for t in triples] if rel in metas else None)
         if not policy_only:
             results.append((d, triples, res))
         if policy:
