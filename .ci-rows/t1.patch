@@ -1,0 +1,523 @@
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index 0869fdff49bc7a4b0ded10ab1820bf3323bd4c18..17e2d57780f61c7a59b1dd1ea62b1435faa0271d 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -14386,6 +14386,10 @@ pub(crate) mod tests {
+                 admitted = stamp.0;
+                 sims.push(set.joiner(new, ids[0], 0, stamp, now));
+             }
++            // The world is put together, checked and stepped up on threads of their own.
++            if works(&sims) {
++                pace_while_open();
++            }
+         }
+         let (st, not_yets) = (sims[new].stats(), sims.iter().map(|s| s.stats().image_not_yets).sum());
+         println!(
+@@ -14503,8 +14507,8 @@ pub(crate) mod tests {
+                 if joined.is_none() && !d_sim.joining() && d_sim.join_failed().is_none() {
+                     joined = Some((f, running));
+                 }
+-                // D's own jobs run on threads of their own.
+-                if d_sim.replica.rerun_status().job.is_some() {
++                // What D has under way is on threads of its own, and so is the world that A puts together for it.
++                if works([&*d_sim]) || founders.iter().any(|sim| sim.hold_waiters.is_some()) {
+                     pace_while_open();
+                 }
+             } else if let Some((_, stamp)) = written.lock().expect("the written entries").first().copied() {
+diff --git a/crates/pe-app/src/world.rs b/crates/pe-app/src/world.rs
+index 6ff5c495c0cf42fcd48412298ecea74a307fdf9a..a4a8aa685c60f625f892c224eb98ce403128e577 100644
+--- a/crates/pe-app/src/world.rs
++++ b/crates/pe-app/src/world.rs
+@@ -85,6 +85,7 @@ pub(crate) fn threaded(replica: ReplicaImpl<FaultWorld>) -> ReplicaImpl<FaultWor
+     // (M2 F6 E) A donor's near-ask re-step runs on a thread of its own too (@engine-architect's ruling on the donor's
+     // hitch): the driver answers the ask when it completes (`Sim::drive_hold`). One place turns on every off-thread
+     // job.
++    pe_world::set_search_thread_start(lower_priority);
+     let replica = replica
+         .with_threaded_reruns(Some(lower_priority))
+         .with_hold_thread(Some(lower_priority))
+diff --git a/crates/pe-sim/src/kept.rs b/crates/pe-sim/src/kept.rs
+index a2ccc9b64a9dc0c13d8047625e4e7bb0e4cdcb7b..cb4eee6f42febbe44d93172ace4c3b9a61424bea 100644
+--- a/crates/pe-sim/src/kept.rs
++++ b/crates/pe-sim/src/kept.rs
+@@ -42,6 +42,15 @@ impl SimStore {
+         KeptRows(self.columns.iter().filter(|(c, _)| wanted(**c)).map(|(&c, col)| (c, col.rows.clone())).collect())
+     }
+ 
++    /// Whether the columns `of` are `kept`'s own, unwritten since: one look at each, however long. It may say no though every
++    /// row is the same.
++    pub fn columns_are(&self, kept: &KeptRows, of: &[ComponentId]) -> bool {
++        of.iter().all(|c| match (kept.0.get(c), self.columns.get(c)) {
++            (Some(was), Some(now)) => was.ptr_eq(&now.rows),
++            (was, now) => was.is_none_or(|r| r.is_empty()) && now.is_none_or(|c| c.rows.is_empty()),
++        })
++    }
++
+     /// The objects with a row that `kept` has otherwise or doesn't have, or has and this state doesn't, `skip`'s columns
+     /// aside, in id order. Edit versions beside the rows don't count. By comparing, so it holds between any two states,
+     /// whatever led from one to the other. It costs what was written between the two: the rows they share are passed over
+diff --git a/crates/pe-world/src/kept.rs b/crates/pe-world/src/kept.rs
+index 1c8f1cb431a7d338d177150b656b6fe370db0cac..0ee5f00c152784e5e989a77c747bc3b5638cd61c 100644
+--- a/crates/pe-world/src/kept.rs
++++ b/crates/pe-world/src/kept.rs
+@@ -24,7 +24,8 @@ impl World {
+     /// ([`crate::near`]). How many it compared, and how many differences it found: any is a fault, and is put right for this
+     /// state and those that come of it.
+     ///
+-    /// Being called once in each new frame, it also makes the grab search's grid in a game's first one ([`crate::near`]).
++    /// Being called once in each new frame, it also makes the grab search's grid in a game's first one, and has it followed
++    /// in the background ([`crate::near`]).
+     /// From the second on it costs the same however large the world is.
+     pub fn check_kept(&mut self, round: &mut KeptRound, most: usize) -> (u64, u64) {
+         let next: Vec<ObjectId> = self.store.ids_after(ComponentId::NODE, round.after).take(most).collect();
+@@ -42,6 +43,7 @@ impl World {
+             self.tombstones = Arc::new(self.tombstones.made_anew());
+         }
+         self.near.build(self);
++        self.near.renew(self);
+         let (spheres, far) = self.near.counted();
+         (compared + stones + spheres, wrong + off + far)
+     }
+diff --git a/crates/pe-world/src/lib.rs b/crates/pe-world/src/lib.rs
+index 4b502884d4de35f253a10208d1bd66fb3e5fb3b8..3e7315485d1687c5e6746c6e5ce857b325ffe774 100644
+--- a/crates/pe-world/src/lib.rs
++++ b/crates/pe-world/src/lib.rs
+@@ -58,6 +58,7 @@ pub use components::BlobRef;
+ pub use input::{HandPose, Input, InputSettings, input_phase};
+ pub use kept::KeptRound;
+ pub use leave::LeaveReport;
++pub use near::set_thread_start as set_search_thread_start;
+ pub use pe_seams::Version;
+ pub use player::{BodyHandPose, MoveSample, PlayerKind, PlayerRow};
+ pub use putback::{PutBack, Read};
+diff --git a/crates/pe-world/src/near.rs b/crates/pe-world/src/near.rs
+index 8630e18083b18f5c45bdeae40b276ccf19aafcb8..7d8378bd8f55c977dededb11b99b5b0c85cbf107 100644
+--- a/crates/pe-world/src/near.rs
++++ b/crates/pe-world/src/near.rs
+@@ -10,8 +10,11 @@
+ //! swap, an older snapshot. Only the bodies that a changed row can have moved or reshaped are looked at again.
+ //!
+ //! **How it comes to be:** a running game makes it whole in its first frame ([`Near::build`]), among all else that goes over
+-//! the whole world when it opens, so that no later frame and no grab pays for a whole world at rest. From then on only a
+-//! search brings it up to date, so the first grab after a while pays for the bodies that moved meanwhile, each once.
++//! the whole world when it opens, so that no later frame and no grab pays for a whole world at rest. From then on a search
++//! brings it up to date, and so does a thread in the background: about twice a second, if anything changed, it brings a
++//! second grid to the state of that moment, and the two change places ([`Near::renew`]). So the first grab after a while
++//! pays for the bodies that moved in the last half second or so. If the thread is late, it pays for more: never is anything
++//! waited for, and never is a grid taken for another state than the one it stands for.
+ //!
+ //! It is no state: never hashed, saved or sent, and it decides nothing. It only leaves out bodies that are too far away
+ //! to be picked.
+@@ -20,7 +23,8 @@ use std::collections::{BTreeMap, BTreeSet};
+ use std::fmt;
+ use std::ops::Bound;
+ use std::sync::atomic::{AtomicU64, Ordering};
+-use std::sync::{Arc, Mutex, TryLockError};
++use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
++use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError};
+ 
+ use pe_core::ObjectId;
+ use pe_core::coords::{CellKey, Offset, Pos, cell_size, level_for_extent};
+@@ -47,18 +51,98 @@ const ROUNDING: (f64, f64) = (1.0e-6, 1.0e-3);
+ /// How many bodies' spheres each search compares with ones made anew, going round ([`Grid::check`]).
+ const CHECKED: usize = 2;
+ 
++/// What a thread that keeps grids up to date runs first ([`set_thread_start`]).
++static THREAD_START: OnceLock<fn()> = OnceLock::new();
++
++/// `start` runs on each such thread as it begins, to give it a lower priority. The first one given counts.
++pub fn set_thread_start(start: fn()) {
++    let _ = THREAD_START.set(start);
++}
++
+ /// The grid, shared by every copy of a world.
+ #[derive(Clone, Default)]
+ pub(crate) struct Near(Arc<Shared>);
+ 
+ #[derive(Default)]
+ struct Shared {
+-    grid: Mutex<Option<Grid>>,
++    grids: Mutex<Grids>,
+     /// The spheres compared and those that were wrong, until [`Near::counted`] takes them.
+     compared: AtomicU64,
+     wrong: AtomicU64,
+ }
+ 
++#[derive(Default)]
++struct Grids {
++    /// The one searches use.
++    front: Option<Grid>,
++    /// The one that is brought up to date next.
++    spare: Option<Grid>,
++    /// A search brought the front one up to date since the thread began its last grid, so that is older.
++    searched: bool,
++    /// Frames since then.
++    frames: u32,
++    thread: Option<Thread>,
++    busy: bool,
++    /// How many grids it was given.
++    given: u64,
++}
++
++/// The thread, which ends when this is dropped.
++struct Thread {
++    give: Sender<(World, Grid)>,
++    take: Receiver<Grid>,
++}
++
++impl Thread {
++    fn start() -> Option<Thread> {
++        let (give, work) = channel::<(World, Grid)>();
++        let (done, take) = channel();
++        let run = move || {
++            if let Some(start) = THREAD_START.get() {
++                start();
++            }
++            for (w, mut g) in work {
++                g.follow(&w);
++                drop(w);
++                if done.send(g).is_err() {
++                    break;
++                }
++            }
++        };
++        std::thread::Builder::new().name("pe-near".into()).spawn(run).ok()?;
++        Some(Thread { give, take })
++    }
++}
++
++impl Grids {
++    /// Takes the thread's grid if it is done.
++    fn collect(&mut self) {
++        let Some(thread) = self.thread.as_ref().filter(|_| self.busy) else { return };
++        match thread.take.try_recv() {
++            Ok(g) => {
++                self.busy = false;
++                let older = self.searched && self.front.is_some();
++                self.spare = if older { Some(g) } else { self.front.replace(g) };
++            }
++            Err(TryRecvError::Empty) => {}
++            // It panicked. Another one starts with a grid of its own.
++            Err(TryRecvError::Disconnected) => (self.busy, self.thread) = (false, None),
++        }
++    }
++
++    /// Gives the thread the spare grid to bring to `w`'s state.
++    fn give(&mut self, w: &World) {
++        self.frames = 0;
++        let Some(thread) = self.thread.take().or_else(Thread::start) else { return };
++        // Without this one, or the thread would keep itself alive.
++        let w = World { near: Near::default(), ..w.clone() };
++        self.busy = thread.give.send((w, self.spare.take().unwrap_or_default())).is_ok();
++        self.thread = self.busy.then_some(thread);
++        self.searched = false;
++        self.given += 1;
++    }
++}
++
+ impl fmt::Debug for Near {
+     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+         f.write_str("Near")
+@@ -87,6 +171,8 @@ struct Grid {
+     at: BTreeMap<ObjectId, Option<CellKey>>,
+     /// Where [`Grid::check`] stopped.
+     checked: ObjectId,
++    /// How many spheres the last [`Grid::follow`] made.
++    made: usize,
+ }
+ 
+ impl Near {
+@@ -97,36 +183,51 @@ impl Near {
+         if w.store.recording() {
+             return None;
+         }
+-        let mut grid = match self.0.grid.try_lock() {
+-            Ok(grid) => grid,
+-            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+-            Err(TryLockError::WouldBlock) => return None,
+-        };
++        let mut grids = self.lock()?;
++        grids.collect();
+         // Taken out while it changes: a panic halfway leaves none, and the next search makes a new one.
+-        let mut g = grid.take().unwrap_or_default();
++        let mut g = grids.front.take().unwrap_or_default();
+         g.follow(w);
+         let (compared, wrong) = g.check(w, CHECKED);
+         self.0.compared.fetch_add(compared, Ordering::Relaxed);
+         self.0.wrong.fetch_add(wrong, Ordering::Relaxed);
+         let found = g.within(target, reach);
+-        *grid = Some(g);
++        (grids.front, grids.searched) = (Some(g), true);
+         found
+     }
+ 
++    /// `None` while another thread has it.
++    fn lock(&self) -> Option<MutexGuard<'_, Grids>> {
++        match self.0.grids.try_lock() {
++            Ok(grids) => Some(grids),
++            Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
++            Err(TryLockError::WouldBlock) => None,
++        }
++    }
++
+     /// Makes the grid where there is none yet: called in each new frame, so in a game's first one. How many bodies' spheres
+     /// it made.
+     pub fn build(&self, w: &World) -> usize {
+-        let mut grid = match self.0.grid.try_lock() {
+-            Ok(grid) => grid,
+-            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+-            Err(TryLockError::WouldBlock) => return 0,
+-        };
+-        if grid.is_some() || w.store.recording() {
++        let Some(mut grids) = self.lock() else { return 0 };
++        if grids.front.is_some() || w.store.recording() {
+             return 0;
+         }
+         let mut g = Grid::default();
+         g.follow(w);
+-        grid.insert(g).at.len()
++        grids.front.insert(g).at.len()
++    }
++
++    /// Called in each new frame: every half a second has the thread bring a grid to `w`'s state, if that isn't the front one's.
++    /// Whether something changed is told by one look at each column, so a world at rest costs nothing.
++    pub fn renew(&self, w: &World) {
++        let Some(mut grids) = self.lock().filter(|_| !w.store.recording()) else { return };
++        grids.collect();
++        grids.frames = grids.frames.saturating_add(1);
++        let kept = grids.front.as_ref().and_then(|g| g.kept.as_ref());
++        let due = !grids.busy && grids.frames >= w.rate().hz() / 2;
++        if due && kept.is_some_and(|kept| !w.store.columns_are(kept, &READ)) {
++            grids.give(w);
++        }
+     }
+ 
+     /// The spheres compared with ones made anew since this was last asked, and how many of them were wrong.
+@@ -142,6 +243,7 @@ impl Grid {
+             None => w.store.iter::<RigidBody>().map(|(id, _)| id).collect(),
+             Some(kept) => changed_bodies(&w.store, kept).into_iter().collect(),
+         };
++        self.made = again.len();
+         for id in again {
+             self.put(id, sphere(w, id));
+         }
+@@ -320,6 +422,24 @@ mod tests {
+         w
+     }
+ 
++    /// Has the thread begin a grid of `w`, if it has nothing to do.
++    fn give(w: &World) {
++        let mut grids = w.near.0.grids.lock().expect("no panic");
++        grids.collect();
++        if !grids.busy {
++            grids.give(w);
++        }
++    }
++
++    /// Waits until its grid is there, without taking it.
++    fn take(w: &World) {
++        let mut grids = w.near.0.grids.lock().expect("no panic");
++        while grids.busy {
++            std::thread::yield_now();
++            grids.collect();
++        }
++    }
++
+     /// Both ways of picking agree at `target`.
+     fn same(w: &World, target: Pos, what: &str) -> Option<ObjectId> {
+         let full = w.pick_grab_among_all(Frame(1), ME, oid(HAND), target);
+@@ -407,6 +527,12 @@ mod tests {
+                     }
+                 }
+                 let what = format!("round {round}, step {step}, change {kind}");
++                // The thread's grid comes in at any time, of a state long gone too.
++                match next(8) {
++                    0 => give(&w),
++                    1 => take(&w),
++                    _ => {}
++                }
+                 found += usize::from(same(&w, target, &what).is_some());
+                 if step % 25 == 0 {
+                     old.push(w.clone());
+@@ -416,6 +542,7 @@ mod tests {
+                     same(was, target, &format!("{what}: an older state"));
+                 }
+             }
++            assert!(w.near.0.grids.lock().expect("no panic").given > 10, "the thread had work");
+             // And with a grid made from nothing.
+             w.near = Near::default();
+             same(&w, pos(0.0, 0.5, 0.0), "a new grid");
+@@ -447,12 +574,12 @@ mod tests {
+             [("too small", 12, Some((22.0, 0.01))), ("missing", 13, None), ("of no body", 99, Some((25.0, 0.05)))];
+         for (what, id, s) in faults {
+             {
+-                let mut grid = w.near.0.grid.lock().expect("no panic");
++                let mut grids = w.near.0.grids.lock().expect("no panic");
+                 let s = s.map(|(x, r)| {
+                     let at = pos(x, 0.0, 0.0);
+                     Sphere::In(at.cell(SMALLEST).expect("a cell"), at, r)
+                 });
+-                grid.as_mut().expect("made").put(oid(id), s);
++                grids.front.as_mut().expect("made").put(oid(id), s);
+             }
+             assert_eq!(searches(&mut w, what), 1, "{what}");
+             assert_eq!(searches(&mut w, what), 0, "{what}: put right");
+@@ -469,10 +596,10 @@ mod tests {
+                 body(&mut w, 100 + k, pos(0.2 * (k % 20) as f64, 0.0, 0.2 * (k / 20) as f64), ball(0.05));
+             }
+             let mut round = crate::kept::KeptRound::default();
+-            assert!(w.near.0.grid.lock().expect("no panic").is_none(), "none before the first frame");
++            assert!(w.near.0.grids.lock().expect("no panic").front.is_none(), "none before the first frame");
+             let before = w.clone();
+             w.check_kept(&mut round, 1);
+-            let made = |w: &World| w.near.0.grid.lock().expect("no panic").as_ref().map(|g| g.at.len());
++            let made = |w: &World| w.near.0.grids.lock().expect("no panic").front.as_ref().map(|g| g.at.len());
+             assert_eq!(made(&w), Some(n as usize), "whole after the first frame");
+             // One moves, one goes and one comes.
+             if n > 1 {
+@@ -494,19 +621,127 @@ mod tests {
+             let first = std::mem::take(&mut w.near);
+             w.near.of(&w, target, 0.1).expect("made at once");
+             first.of(&w, target, 0.1).expect("free");
+-            let (a, b) = (first.0.grid.lock().expect("no panic"), w.near.0.grid.lock().expect("no panic"));
+-            let (a, b) = (a.as_ref().expect("a grid"), b.as_ref().expect("a grid"));
++            let (a, b) = (first.0.grids.lock().expect("no panic"), w.near.0.grids.lock().expect("no panic"));
++            let (a, b) = (a.front.as_ref().expect("a grid"), b.front.as_ref().expect("a grid"));
+             assert_eq!((&a.cells, &a.levels, &a.any, &a.at), (&b.cells, &b.levels, &b.any, &b.at), "{n} bodies");
+         }
+     }
+ 
++    /// 4,000 boxes are built, half a second goes by, and some of them move: the first grab makes the spheres of those and no
++    /// other. Red without the thread, and if its grid isn't taken.
++    #[test]
++    fn the_first_grab_after_much_building_makes_few_spheres() {
++        let mut w = world();
++        let mut round = crate::kept::KeptRound::default();
++        w.check_kept(&mut round, 0);
++        for k in 0..4000u128 {
++            body(&mut w, 100 + k, pos(0.3 * (k % 60) as f64, 0.0, 0.3 * (k / 60) as f64), ball(0.05));
++        }
++        for _ in 0..w.rate().hz() {
++            w.check_kept(&mut round, 0);
++        }
++        take(&w);
++        for k in 0..5 {
++            w.insert(oid(100 + 700 * k), Transform::at(pos(0.1 * k as f64, 1.0, 0.0))).expect("moved");
++        }
++        same(&w, pos(0.0, 1.0, 0.0), "the first grab");
++        let made = |w: &World| w.near.0.grids.lock().expect("no panic").front.as_ref().expect("made").made;
++        assert_eq!(made(&w), 5);
++        // The grid that a search brought further than the thread's stays in front.
++        give(&w);
++        w.insert(oid(100), Transform::at(pos(0.2, 1.0, 0.0))).expect("moved");
++        same(&w, pos(0.0, 1.0, 0.0), "while the thread is at it");
++        take(&w);
++        same(&w, pos(0.0, 1.0, 0.0), "after it");
++        assert_eq!(made(&w), 0);
++    }
++
++    /// While nothing changes the thread gets nothing to do, for however long, and while something does no more than twice a
++    /// second. Red if it is asked in every frame, or whether or not anything changed.
++    #[test]
++    fn a_world_at_rest_gives_the_thread_nothing_to_do() {
++        let mut w = world();
++        body(&mut w, 10, pos(0.05, 0.0, 0.0), ball(0.05));
++        let mut round = crate::kept::KeptRound::default();
++        let given = |w: &World| w.near.0.grids.lock().expect("no panic").given;
++        for _ in 0..1000 {
++            w.check_kept(&mut round, 1);
++        }
++        assert_eq!(given(&w), 0);
++        let hz = u64::from(w.rate().hz());
++        for f in 0..10 * hz {
++            w.insert(oid(10), Transform::at(pos(0.05, 0.001 * f as f64, 0.0))).expect("moved");
++            w.check_kept(&mut round, 1);
++            take(&w);
++        }
++        assert!((15..=20).contains(&given(&w)), "{} in ten seconds", given(&w));
++        for _ in 0..hz {
++            w.check_kept(&mut round, 1);
++            take(&w);
++        }
++        let last = given(&w);
++        for _ in 0..1000 {
++            w.check_kept(&mut round, 1);
++        }
++        assert_eq!(given(&w), last, "at rest again");
++    }
++
++    /// A grab waits for no thread, however long that takes, and finds the same. Red if it waits.
++    #[test]
++    fn a_grab_doesnt_wait_for_the_thread() {
++        let mut w = world();
++        body(&mut w, 10, pos(0.05, 0.0, 0.0), ball(0.05));
++        w.near.build(&w);
++        let ((give, _work), (done, take)) = (channel(), channel());
++        {
++            let mut grids = w.near.0.grids.lock().expect("no panic");
++            (grids.thread, grids.busy) = (Some(Thread { give, take }), true);
++        }
++        body(&mut w, 11, pos(0.01, 0.0, 0.0), ball(0.05));
++        // On a thread of its own, so that one that waits fails here and doesn't hang.
++        let ((tell, heard), copy) = (channel(), w.clone());
++        std::thread::spawn(move || tell.send(same(&copy, pos(0.0, 0.0, 0.0), "it never answers")));
++        assert_eq!(heard.recv_timeout(std::time::Duration::from_secs(30)), Ok(Some(oid(11))));
++        w.near.renew(&w);
++        // One that is gone is replaced.
++        drop(done);
++        for _ in 0..w.rate().hz() {
++            body_moves(&mut w);
++            w.near.renew(&w);
++        }
++        assert!(w.near.0.grids.lock().expect("no panic").given > 0);
++    }
++
++    /// The thread ends with the last copy of its world, though it has a state of that itself. Red if that keeps the grids, and so the
++    /// thread, alive.
++    #[test]
++    fn the_thread_ends_with_its_world() {
++        let mut w = world();
++        body(&mut w, 10, pos(0.05, 0.0, 0.0), ball(0.05));
++        let ((give, work), (_done, take)) = (channel(), channel());
++        {
++            let mut grids = w.near.0.grids.lock().expect("no panic");
++            grids.thread = Some(Thread { give, take });
++            grids.give(&w);
++        }
++        let given = work.try_recv().expect("a state and a grid");
++        drop(w);
++        assert!(matches!(work.try_recv(), Err(TryRecvError::Disconnected)));
++        drop(given);
++    }
++
++    fn body_moves(w: &mut World) {
++        let y = w.placed(oid(11)).expect("placed").pos.checked_add(Offset([0.0, 0.001, 0.0])).expect("in range");
++        w.insert(oid(11), Transform::at(y)).expect("moved");
++    }
++
+     /// A search that finds the grid taken by another thread doesn't wait: every body is looked at then, with the same pick.
+     #[test]
+     fn a_search_waits_for_no_other() {
+         let mut w = world();
+         body(&mut w, 10, pos(0.05, 0.0, 0.0), ball(0.05));
+         let held = w.near.clone();
+-        let taken = held.0.grid.lock().expect("no panic");
++        let taken = held.0.grids.lock().expect("no panic");
+         assert!(w.near.of(&w, pos(0.0, 0.0, 0.0), 0.1).is_none());
+         assert_eq!(same(&w, pos(0.0, 0.0, 0.0), "taken"), Some(oid(10)));
+         drop(taken);
+diff --git a/docs/spec/world-model.md b/docs/spec/world-model.md
+index c8e9c7eb8a818a8982486d3cd2af1bf2a701657d..e2418ad38e80edfa828ea69aac805c066acfa2a3 100644
+--- a/docs/spec/world-model.md
++++ b/docs/spec/world-model.md
+@@ -1692,7 +1692,9 @@ World
+     search's grid at each search. The roots, the places, the ways to a deleted object and to an object's per-player rows,
+     and the spheres in the grid are compared with what the rows say. A wrong one is put right and counts as a fault
+     (`ResimRouting::kept_wrong`). The same call makes the grid whole in a game's first frame, so that no
+-    later frame and no grab goes over a whole world at rest.
++    later frame and no grab goes over a whole world at rest. And twice a second, if something moved, it has a thread bring a
++    second grid to the state of that moment, so that a grab after much building looks only at what moved since. Nothing waits
++    for that thread, and the grab compares the grid with its own state as ever.
+ - A **root** is a snapshot plus its root hash (6.2). S2's `save` returns one; `restore` puts it back.
+ 
+ ### 5.3 Determinism
