@@ -14,7 +14,6 @@ use pe_render::camera::Camera;
 use pe_render::capture_service::CaptureServer;
 use pe_render::counters::{Histogram, RunReport, Summary};
 use pe_render::drawn_time::DrawnTime;
-use pe_render::gpu::GpuContext;
 use pe_render::present::{Batch, FrameSlot, Presenter};
 use pe_render::scene::{RenderSettings, Renderer};
 use pe_render::window::EffectSink;
@@ -579,6 +578,10 @@ impl FrameSink for VrSink {
         self.targets.has_depth().then(binding::vr_depth_info)
     }
 
+    fn device_lost(&self) -> bool {
+        self.renderer.context().lost().is_some()
+    }
+
     /// Waits until the GPU is idle on the swapchain's images, then drops their wrappers.
     fn release_swapchain(&mut self) {
         self.targets.release(self.renderer.context());
@@ -598,6 +601,8 @@ pub struct XrEnd {
     pub reason: EndReason,
     /// Frame steps, including frames closed after an error.
     pub frames: u64,
+    /// The graphics card reset, whatever `reason` the runtime then gave: VR can start again on a new device.
+    pub card_reset: bool,
 }
 
 /// The XR thread's waits.
@@ -621,7 +626,7 @@ impl XrTimes {
 /// unparked. Once `stop` is set it asks to leave VR once and keeps stepping until the session ends; pe-xr's `step`
 /// then tears it down, the sink releasing the swapchain before the session goes. A failed request ends the session
 /// at once (pe-xr), and a session the runtime has not ended `times.exit_deadline` after the request is abandoned.
-/// A runtime call that never returns still blocks the loop.
+/// A graphics card reset ends the session at once. A runtime call that never returns still blocks the loop.
 pub fn run_xr<B: Backend>(
     session: &mut XrSession<B>,
     sink: &mut dyn FrameSink,
@@ -636,7 +641,8 @@ pub fn run_xr<B: Backend>(
             // An error has already ended the session (pe-xr), so the next step tears it down.
             let _ = session.request_exit();
         }
-        if asked.is_some_and(|t| t.elapsed() >= times.exit_deadline) {
+        // Nothing draws on a lost device again, whether or not the runtime noticed.
+        if asked.is_some_and(|t| t.elapsed() >= times.exit_deadline) || sink.device_lost() {
             session.abandon();
         }
         match session.step(sink) {
@@ -648,7 +654,8 @@ pub fn run_xr<B: Backend>(
             Step::Ended(reason) => {
                 // No frame loop until the next try or the window (crate::stall).
                 crate::stall::FRAME.off();
-                return XrEnd { reason, frames };
+                // Asked after the teardown: releasing the images finds a loss no frame met.
+                return XrEnd { reason, frames, card_reset: sink.device_lost() };
             }
         }
     }
@@ -857,7 +864,7 @@ pub fn start(
     let targets = parts.targets;
     let mut session = parts.session;
     session.set_moves(moves);
-    let mut renderer = Renderer::new(shared(&gpu), render);
+    let mut renderer = Renderer::new(gpu.clone(), render);
     crate::out!(
         "vr: the eyes are drawn {}",
         match (render.multiview, renderer.multiview_available(render.msaa)) {
@@ -890,16 +897,6 @@ pub fn start(
         sink = sink.with_moves(m);
     }
     spawn_xr(session, sink).map_err(NotStarted::Thread)
-}
-
-/// More handles to the same device: wgpu's handles are reference-counted.
-fn shared(gpu: &GpuContext) -> GpuContext {
-    GpuContext {
-        instance: gpu.instance.clone(),
-        adapter: gpu.adapter.clone(),
-        device: gpu.device.clone(),
-        queue: gpu.queue.clone(),
-    }
 }
 
 #[cfg(test)]
@@ -1049,6 +1046,35 @@ mod tests {
         assert_eq!(ending(&session), (1, 1, 1));
     }
 
+    /// A graphics card reset ends the session at once, without waiting for the runtime to notice, and its end says so.
+    #[test]
+    fn a_card_reset_ends_the_xr_loop_and_says_so() {
+        struct Resets {
+            rendered: u32,
+            released: u32,
+        }
+        impl FrameSink for Resets {
+            fn render(&mut self, _: &FrameRequest<'_>) -> bool {
+                self.rendered += 1;
+                assert!(self.rendered < 1_000, "the loop never left VR");
+                !self.device_lost()
+            }
+            fn device_lost(&self) -> bool {
+                self.rendered >= 5
+            }
+            fn release_swapchain(&mut self) {
+                self.released += 1;
+            }
+        }
+        let mut session = session(FakeRuntime::new().started());
+        let mut sink = Resets { rendered: 0, released: 0 };
+        let end = run_xr(&mut session, &mut sink, &AtomicBool::new(false), QUICK);
+        assert!(end.card_reset, "{end:?}");
+        assert_eq!((sink.rendered, sink.released), (5, 1), "no frame after the reset, and the images are released");
+        // The runtime never stopped the session, so there is no xrEndSession.
+        assert_eq!(ending(&session), (0, 0, 1));
+    }
+
     /// A failed exit request still ends the loop (@design-reviewer's Medium on slice 4a): pe-xr ends the session on
     /// the error, so the next step tears it down. No xrEndSession: the runtime never stopped the session, which shows
     /// the injected failure was the way out.
@@ -1149,7 +1175,7 @@ mod tests {
         let join = thread::spawn(move || {
             let _sent = sent;
             let _ = hung.recv();
-            XrEnd { reason: EndReason::Exited, frames: 0 }
+            XrEnd { reason: EndReason::Exited, frames: 0, card_reset: false }
         });
         let xr = XrThread { join, stop: Arc::new(AtomicBool::new(false)), done, patience: Duration::from_millis(50) };
         let releaser = thread::spawn(move || {
@@ -1165,7 +1191,7 @@ mod tests {
     /// A thread that ends gives its end to `wait`, and `stop` then joins it and gives the same end.
     #[test]
     fn stop_joins_a_thread_that_ended() {
-        let end = XrEnd { reason: EndReason::SessionLost, frames: 3 };
+        let end = XrEnd { reason: EndReason::SessionLost, frames: 3, card_reset: false };
         let (sent, done) = mpsc::channel();
         let join = thread::spawn(move || {
             let _ = sent.send(end);

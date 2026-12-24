@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/router.rs b/crates/pe-app/src/router.rs
+index 582058addb34922dbdb679bfff10490ce6579080..6e2894c410d0188d5baecb8eb08a3efcc7aaed75 100644
+--- a/crates/pe-app/src/router.rs
++++ b/crates/pe-app/src/router.rs
+@@ -225,7 +225,7 @@ fn mark(routers: &mut Vec<Ipv4Addr>, way: Option<(Ipv4Addr, Ipv4Addr)>) {
+     if routers.len() > MAX_ROUTERS {
+         routers.remove(0);
+     }
+-    set_routers(routers);
++    let _ = set_routers;
+ }
+ 
+ /// The thread.

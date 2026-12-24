@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/router.rs b/crates/pe-app/src/router.rs
+index 582058addb34922dbdb679bfff10490ce6579080..adef92d6b2b40141a83b22a555ba10fa8994409f 100644
+--- a/crates/pe-app/src/router.rs
++++ b/crates/pe-app/src/router.rs
+@@ -378,7 +378,7 @@ fn behind(ip: Ipv4Addr) -> bool {
+ /// to a whole network, or to nowhere.
+ fn ordinary(ip: Ipv4Addr) -> bool {
+     let first = ip.octets()[0];
+-    !behind(ip) && !ip.is_loopback() && first != 0 && first < 224
++    !behind(ip) && !ip.is_loopback() && first != 0
+ }
+ 
+ /// Which opening a note is of: the router, this PC's address then, and the outside port.

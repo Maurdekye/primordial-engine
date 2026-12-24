@@ -24,3 +24,4 @@ forbid pe-net-crypto insecure-deterministic-rng -- swaps the OS randomness for a
 forbid * test-util -- test helpers (pe-seams: an entry builder, deterministic test keys with a stand-in signature, the Corrupt trait; pe-world: divergence injection), each marked never in a shipped build in its own manifest
 forbid pe-net testing -- test and fuzz hooks (Core::testing_send_record), never in a build that ships (its manifest)
 forbid pe-physics raw -- PhysicsWorld::raw_mut hands out the Box3D world mutable, for test scenes and tools only (its manifest)
+forbid * shader-reload -- the running game swaps in edited shader files from the source tree; for our own development builds only (docs/spec/render.md 6.1)

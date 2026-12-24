@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/router.rs b/crates/pe-app/src/router.rs
+index 582058addb34922dbdb679bfff10490ce6579080..48ac7fd56b067395be964c761d38dd17dc75f205 100644
+--- a/crates/pe-app/src/router.rs
++++ b/crates/pe-app/src/router.rs
+@@ -357,7 +357,7 @@ impl Run {
+         let now = self.open.as_ref().map(|o| (o.ask.router, o.ask.here, o.opening.outside_port));
+         let left = |l: &&Left| l.router == router && Some(l.place()) != now;
+         let left: Vec<Left> = self.notes.list.iter().filter(left).cloned().collect();
+-        for l in left {
++        for l in left.into_iter().filter(|l| l.port == 0) {
+             self.tidied = Some(Instant::now());
+             let ask = Ask { router, here, port: l.port, nonce: self.nonce, at: self.at };
+             let limit = Limit { until: Instant::now() + T_OPEN, stop: Some(&self.shared.stop) };

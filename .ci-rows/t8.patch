@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/router/wire.rs b/crates/pe-app/src/router/wire.rs
+index f4364b7f4304b50a800ae474af2bd2ef8477fa19..0c80fc6f64a8906d055b464f4ff9e306b421e3aa 100644
+--- a/crates/pe-app/src/router/wire.rs
++++ b/crates/pe-app/src/router/wire.rs
+@@ -524,7 +524,7 @@ fn add(ask: &Ask, s: &Service, want: u16, mine: &mut Mine, limit: Limit) -> Resu
+             Ok(_) => {
+                 let now = entry(ask, s, port, limit).ok().flatten();
+                 let now = now.filter(|e| (e.client, e.port) == (ask.here, ask.port)).and_then(|e| e.name);
+-                let name = now.or_else(|| mine.name.map(String::from));
++                let name = now.filter(|n| n == NAME).or_else(|| mine.name.map(String::from));
+                 return Ok(Added { outside_port: port, lasts, ours: true, name });
+             }
+             Err(Fault::Code(TAKEN)) => why = No::Refused("UPnP: other devices at home have the port".into()),

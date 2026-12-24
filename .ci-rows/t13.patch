@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/router.rs b/crates/pe-app/src/router.rs
+index 582058addb34922dbdb679bfff10490ce6579080..5dcf79aa06838dde75d105a87fabeeb7db8b11f9 100644
+--- a/crates/pe-app/src/router.rs
++++ b/crates/pe-app/src/router.rs
+@@ -354,7 +354,7 @@ impl Run {
+     /// this PC is there again.
+     fn tidy(&mut self, way: Option<(Ipv4Addr, Ipv4Addr)>) {
+         let Some((router, here)) = way.filter(|_| self.tidied.is_none_or(|t| t.elapsed() >= AGAIN)) else { return };
+-        let now = self.open.as_ref().map(|o| (o.ask.router, o.ask.here, o.opening.outside_port));
++        let now = self.open.as_ref().filter(|o| o.opening.lasts.is_none()).map(|o| (o.ask.router, o.ask.here, o.opening.outside_port));
+         let left = |l: &&Left| l.router == router && Some(l.place()) != now;
+         let left: Vec<Left> = self.notes.list.iter().filter(left).cloned().collect();
+         for l in left {

@@ -87,6 +87,11 @@ pub trait FrameSink {
     fn after_frame(&mut self, drawn: bool) {
         let _ = drawn;
     }
+    /// The graphics card reset, so the device this sink draws on is lost for good (render.md 4.1). The caller's loop
+    /// ends the session then.
+    fn device_lost(&self) -> bool {
+        false
+    }
     /// The session is about to be destroyed, its swapchain with it: drop every wrapper of the swapchain's images and
     /// wait until the GPU is idle on them before returning (review 1, L4; spec 4.3). Called once, before
     /// `xrDestroySwapchain`.

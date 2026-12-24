@@ -1,0 +1,292 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "f398e44124562e5aed760c61c33808cccd1b064b",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "what_comes_from_the_router_never_counts_as_local"
+   ],
+   "fails": [
+    "what_comes_from_the_router_never_counts_as_local"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "687ca54cbe8ed65cb8f2477e9cec70cf5f51dd99",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "what_comes_from_the_router_never_counts_as_local"
+   ],
+   "fails": [
+    "what_comes_from_the_router_never_counts_as_local"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "5bd509fb15849e2ce156e4bee079bdb54484e15f",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "the_page_says_when_an_opening_won_t_help"
+   ],
+   "fails": [
+    "the_page_says_when_an_opening_won_t_help"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "09f75f232f0310c17fd74822571f5157e0ae432b",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "an_opening_a_crash_left_is_closed_at_the_next_start"
+   ],
+   "fails": [
+    "an_opening_a_crash_left_is_closed_at_the_next_start"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "2a7dea403b1fbe85af7e4928ba13ae15c8b6dfa6",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_port_the_router_says_nothing_about_is_left_alone"
+   ],
+   "fails": [
+    "a_port_the_router_says_nothing_about_is_left_alone"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 6",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "e7dea8b686a1026a94de874bf954d3fec8c966fa",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_lasting_opening_is_noted_until_the_router_says_it_is_gone"
+   ],
+   "fails": [
+    "a_lasting_opening_is_noted_until_the_router_says_it_is_gone"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "red 7",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "b461dac23f1b90002453336384eb54b53ba09d04",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_lasting_opening_is_noted_until_the_router_says_it_is_gone"
+   ],
+   "fails": [
+    "a_lasting_opening_is_noted_until_the_router_says_it_is_gone"
+   ],
+   "patch": "t7.patch"
+  },
+  {
+   "name": "red 8",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "915cf51dcb28fc1ac566782a17ea05a1176e75bb",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "an_opening_under_another_name_is_still_this_game_s"
+   ],
+   "fails": [
+    "an_opening_under_another_name_is_still_this_game_s"
+   ],
+   "patch": "t8.patch"
+  },
+  {
+   "name": "red 9",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "6810bd5db633afd4ad8a535b2a57f282eb6969f9",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_router_opens_the_port_by_its_small_protocols"
+   ],
+   "fails": [
+    "a_router_opens_the_port_by_its_small_protocols"
+   ],
+   "patch": "t9.patch"
+  },
+  {
+   "name": "red 10",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "629271ba9b475abb9c22ac2da4d4a719f40a3e57",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "the_notes_hold_an_opening_at_each_router"
+   ],
+   "fails": [
+    "the_notes_hold_an_opening_at_each_router"
+   ],
+   "patch": "t10.patch"
+  },
+  {
+   "name": "red 11",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "78c21dbfe229fbfc81745260d3e89414185ec45f",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_router_opens_the_port_by_upnp_and_nobody_else_loses_theirs"
+   ],
+   "fails": [
+    "a_router_opens_the_port_by_upnp_and_nobody_else_loses_theirs"
+   ],
+   "patch": "t11.patch"
+  },
+  {
+   "name": "red 12",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "b873334a7a39f0c492d60073ba78a5dc16896f53",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "only_an_ordinary_address_goes_to_friends"
+   ],
+   "fails": [
+    "only_an_ordinary_address_goes_to_friends"
+   ],
+   "patch": "t12.patch"
+  },
+  {
+   "name": "red 13",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "2c9fb02665ff42b7262359ef273a5a6702588b68",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "the_opening_there_is_now_isnt_taken_for_one_left_behind"
+   ],
+   "fails": [
+    "the_opening_there_is_now_isnt_taken_for_one_left_behind"
+   ],
+   "patch": "t13.patch"
+  },
+  {
+   "name": "red 14",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "99c1db4b7eda03e21dadf02131e439f2580dd98a",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_join_or_connect_to_a_domain_already_connected_is_refused_and_nothing_stops"
+   ],
+   "fails": [
+    "a_join_or_connect_to_a_domain_already_connected_is_refused_and_nothing_stops"
+   ],
+   "patch": "t14.patch"
+  },
+  {
+   "name": "red 15",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "67373ca37776f953b502576418ce7a54ddd29f53",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "rows_for_domains_you_re_in_already_offer_enter_or_nothing"
+   ],
+   "fails": [
+    "rows_for_domains_you_re_in_already_offer_enter_or_nothing"
+   ],
+   "patch": "t15.patch"
+  },
+  {
+   "name": "red 16",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "e6a7d9c4f959966c69ceb3bd6105f80e9f350cc5",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_home_that_cant_come_back_is_listed_no_more"
+   ],
+   "fails": [
+    "a_home_that_cant_come_back_is_listed_no_more"
+   ],
+   "patch": "t16.patch"
+  }
+ ]
+}

@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/router/wire.rs b/crates/pe-app/src/router/wire.rs
+index f4364b7f4304b50a800ae474af2bd2ef8477fa19..c62c73f90e95ade92ca0e9cfc835a8f38d9ff806 100644
+--- a/crates/pe-app/src/router/wire.rs
++++ b/crates/pe-app/src/router/wire.rs
+@@ -488,7 +488,7 @@ fn add(ask: &Ask, s: &Service, want: u16, mine: &mut Mine, limit: Limit) -> Resu
+                 why = No::Refused("UPnP: other devices at home have the port".into());
+                 continue;
+             }
+-            Some(e) if !e.is_ours(mine.name) && !e.enabled => {
++            Some(e) if !e.is_ours(mine.name) && !e.enabled && port == 0 => {
+                 why = No::Refused("UPnP: an opening set up by hand is switched off".into());
+                 continue;
+             }

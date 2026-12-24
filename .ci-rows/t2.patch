@@ -1,0 +1,12 @@
+diff --git a/crates/pe-app/src/router.rs b/crates/pe-app/src/router.rs
+index 582058addb34922dbdb679bfff10490ce6579080..db243c1c99d66569143eae1f2f2e517ee7baf491 100644
+--- a/crates/pe-app/src/router.rs
++++ b/crates/pe-app/src/router.rs
+@@ -345,6 +345,7 @@ impl Run {
+     /// Nothing is known to be open. The router's address goes on counting as the Internet: something may be all the same.
+     fn forget(&mut self) {
+         self.open = None;
++        set_routers(&[]);
+         self.shared.set(State::Off, None);
+     }
+ 

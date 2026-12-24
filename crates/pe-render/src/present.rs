@@ -523,6 +523,13 @@ impl Presenter {
         self.status = Some(status);
     }
 
+    /// Show `text` on the status line for `life`, if there is one ([`Presenter::set_status`]).
+    pub fn note(&self, text: &str, life: Duration) {
+        if let Some(s) = &self.status {
+            s.note(text, life);
+        }
+    }
+
     /// While the group-tint view is on ([`crate::groups::shown`]), tint each frame's objects by the groups `slot` holds
     /// for that frame's view, and leave a frame whose view has none untinted.
     pub fn set_groups(&mut self, slot: Arc<crate::groups::GroupSlot>) {

@@ -2971,9 +2971,8 @@ fn a_script_reads_the_same_of_every_body_whether_its_machine_roots_the_cut_or_no
 /// `ReplicaConfig::skip_unsigned_roots`, as a session has it, with a script added part-way (@coordinator-opus): the
 /// line roots its signature frames alone, before the script and after, and writes the rows of the last cut it passed
 /// before the script first reads them, as a line that rooted every cut has them. All on time, so no
-/// re-step is involved. The script moves the ball by its `BodyState` vertical speed. The rows are written at every cut,
-/// before the world has a script too, so none is caught up from an older state. Red with the rows of a world without
-/// scripts left unwritten: they are caught up.
+/// re-step is involved. The script moves the ball by its `BodyState` vertical speed. Before there is a script the rows are
+/// written at the first cut alone; its first stage brings them up to the last one. Red with them left as they were.
 #[test]
 fn a_script_added_to_a_line_rooting_only_signature_frames_reads_the_last_cut_s_rows() {
     let keys = keys();
@@ -3011,32 +3010,60 @@ fn a_script_added_to_a_line_rooting_only_signature_frames_reads_the_last_cut_s_r
     }
     assert!((ball_x(&only) - ball_x(&every)).abs() < 1e-12 && ball_x(&every) > 0.2, "moved by the script alike");
     assert_eq!((every.faults(), only.faults()), (0, 0));
-    assert_eq!(only.motion_counts().1, 0, "no cut's rows are caught up");
+}
+
+/// When the world of [`the_rows_scripts_read_cost_what_moves_however_many_bodies_rest`] gets its script, which does nothing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Script {
+    FromTheStart,
+    Never,
+    /// Within the frames that the late push takes the line back over.
+    Late,
+}
+
+/// `n` boxes at rest on [`floor_and_ball`]'s floor, ids from 1000, clear of the ball; what each of them is.
+fn resting_boxes(world: &mut World, n: usize) -> (Body, Shape) {
+    let body = Body { kind: body_kind::DYNAMIC, friction: 0.6, gravity_scale: 1.0, may_sleep: 1, ..Body::default() };
+    let cube = Shape { kind: shape_kind::BOX, density: 500.0, size: [0.1; 3], ..Shape::default() };
+    let places = (0..19 * 19).map(|i| (f64::from(i % 19) - 9.0, f64::from(i / 19) - 9.0));
+    for (i, (x, z)) in places.filter(|(x, z)| x.abs() + z.abs() > 3.0).take(n).enumerate() {
+        let id = oid(1000 + i as u128);
+        world.create(id, None, MemberKey([1; 32]), GENESIS).expect("a box");
+        world.insert(id, Transform::at(pos(x, 0.1, z))).expect("its place");
+        world.insert(id, body).expect("its body");
+        world.insert(id, cube).expect("its shape");
+    }
+    (body, cube)
 }
 
 /// (Isolation Invariance) What scripts read of the bodies costs what moves: beside 40 and beside 300 boxes at rest, the
 /// cuts look at the same bodies for one ball that is pushed on, also where a late push takes the line back over cuts, a
 /// box is made and one is deleted. With everything at rest they look at none. That every row is right is checked at each
-/// cut ([`ReplicaConfig::check_kept_view`], on here). Red with every body looked at.
+/// write ([`ReplicaConfig::check_kept_view`], on here).
+///
+/// With no script the re-step looks at none at all, and the first steps only every signature interval. A first script, added
+/// between the frames the push takes the line back over, finds what moved since the last of those, in the first step and in
+/// the re-step, and never goes over the whole world. Red with every body looked at, with the rows written in every re-step,
+/// and with nothing noted of what they are from.
 #[test]
 fn the_rows_scripts_read_cost_what_moves_however_many_bodies_rest() {
     const FROM: u64 = 240;
     const END: u64 = 480;
-    let keys = keys();
-    let looked = |resting: usize| -> (u64, u64) {
+    let keys = TestKeys::new(5, 3);
+    let looked = |resting: usize, script: Script| -> [u64; 3] {
         let mut world = floor_and_ball();
-        let body =
-            Body { kind: body_kind::DYNAMIC, friction: 0.6, gravity_scale: 1.0, may_sleep: 1, ..Body::default() };
-        let cube = Shape { kind: shape_kind::BOX, density: 500.0, size: [0.1; 3], ..Shape::default() };
-        let places = (0..19 * 19).map(|i| (f64::from(i % 19) - 9.0, f64::from(i / 19) - 9.0));
-        for (i, (x, z)) in places.filter(|(x, z)| x.abs() + z.abs() > 3.0).take(resting).enumerate() {
-            let id = oid(1000 + i as u128);
-            world.create(id, None, MemberKey([1; 32]), GENESIS).expect("a box");
-            world.insert(id, Transform::at(pos(x, 0.1, z))).expect("its place");
-            world.insert(id, body).expect("its body");
-            world.insert(id, cube).expect("its shape");
+        let (mut a, mut attests) = (EntryBuilder::new(&keys, 0), EntryBuilder::new(&keys, 1));
+        if script == Script::FromTheStart {
+            world.set_member(keys.key(0), perm::EDIT);
+            applied(&world.apply_edit(Frame(0), &commit(&mut a, 0)).0);
+            assert_eq!(world.end_frame(Frame(0)).activated.len(), 1, "its one member is the quorum");
         }
-        let mut b = EntryBuilder::new(&keys, 0);
+        for k in 0..3 {
+            world.set_member(keys.key(k), perm::EDIT);
+        }
+        let (body, cube) = resting_boxes(&mut world, resting);
+        // Its own author, whose chain the late push leaves no hole in.
+        let mut b = EntryBuilder::new(&keys, 2);
         let mut s = Source::default();
         let mut late = None;
         for at in (FROM..END - 60).step_by(20) {
@@ -3058,30 +3085,99 @@ fn the_rows_scripts_read_cost_what_moves_however_many_bodies_rest() {
             if at + 20 >= END - 60 { late = Some(push) } else { s.add(push) }
         }
         let late = late.expect("the last push");
+        let back = late.entry.stamp.0 + 20;
+        if script == Script::Late {
+            // It activates at 411, between the push at 405 and its coming in at 425.
+            s.add(commit(&mut a, back - 15));
+            let attest = Op::AttestBuild { script: asset(), version: v1(), module: MODULE };
+            s.add(edit(&mut attests, back - 14, vec![attest]));
+        }
         let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
-        (config.cut_every, config.on_loop_cap, config.sig_every) = (K, u64::MAX, 4000);
+        (config.cut_every, config.on_loop_cap, config.sig_every) = (K, u64::MAX, 6 * K);
         (config.skip_unsigned_roots, config.skip_replay_roots, config.check_kept_view) = (true, true, true);
-        let mut r = ReplicaImpl::new(PeWorld::new(world, DomainId(0)), config).expect("a replica");
-        let (mut before, mut idle) = (0, 0);
+        let mut r = ReplicaImpl::new(PeWorld::new(world, DomainId(0)), config)
+            .expect("a replica")
+            .with_runner(Box::new(Mover { holds: MODULE, reads_state: true }))
+            .with_sig_thread_inline();
+        let (mut before, mut idle, mut again) = (0, 0, 0);
         for f in 1..=END {
-            if f == late.entry.stamp.0 + 20 {
+            if f == back {
                 s.add(late.clone());
             }
-            let at_rest = r.motion_counts().0;
+            let until_now = r.motion_counts().0;
             let adv = r.advance(Frame(f), &mut s);
-            assert_eq!(adv.rolled_back_to.is_some(), f == late.entry.stamp.0 + 20, "{f}: {adv:?}");
+            let now = r.motion_counts().0;
+            assert_eq!(adv.rolled_back_to.is_some(), f == back, "{f}: {adv:?}");
             if f == FROM {
                 assert_eq!(r.physics().awake_body_count(), 0, "all at rest at first");
-                (before, idle) = (r.motion_counts().0, r.motion_counts().0 - at_rest);
+                (before, idle) = (now, now - until_now);
+            }
+            if f == back {
+                again = now - until_now;
             }
         }
-        assert_eq!(r.faults(), 0);
-        (r.motion_counts().0 - before, idle)
+        let scripts = r.world().world().modules().len();
+        assert_eq!((r.faults(), scripts), (0, usize::from(script != Script::Never)), "{script:?}");
+        assert_eq!(r.motion_counts().1, 0, "{script:?}: a whole cut's rows were caught up");
+        [r.motion_counts().0 - before, idle, again]
     };
-    let (few, many) = (looked(40), looked(300));
-    assert_eq!((few.1, many.1), (0, 0), "a cut at rest looks at no body");
-    assert_eq!(few.0, many.0, "one ball, one box made and one deleted, beside 40 boxes and beside 300");
-    assert!((20..200).contains(&many.0), "{many:?}");
+    let mut in_all = Vec::new();
+    for script in [Script::FromTheStart, Script::Late, Script::Never] {
+        let (few, many) = (looked(40, script), looked(300, script));
+        println!("{script:?}: {few:?} beside 40 boxes, {many:?} beside 300");
+        assert_eq!(few, many, "{script:?}: one ball, one box made and one deleted, beside 40 boxes and beside 300");
+        assert_eq!(many[1], 0, "{script:?}: a cut at rest looks at no body");
+        assert_eq!(many[2] == 0, script == Script::Never, "{script:?}: in the re-step {many:?}");
+        assert!((1..200).contains(&many[0]), "{script:?}: {many:?}");
+        in_all.push(many[0]);
+    }
+    assert!(in_all[2] < in_all[0], "fewer without scripts: {in_all:?}");
+}
+
+/// (@engine-architect) In a world without scripts the rows stay within two signature intervals of the present however often
+/// another player's late action takes the line back, here over every signature frame: every ten frames one more box is
+/// pushed, five frames late. So what is looked at in an interval stays that of the few boxes pushed lately. Red with
+/// nothing written in a re-step whatever the rows' age: each roll-back takes the last write away, the rows stay those of the
+/// first interval, and every write looks at every box pushed so far.
+#[test]
+fn roll_back_after_roll_back_leaves_the_rows_no_further_behind() {
+    const FROM: u64 = 240;
+    const EVERY: u64 = 5 * K;
+    const SPANS: u64 = 10;
+    let keys = TestKeys::new(5, 3);
+    let mut world = floor_and_ball();
+    world.set_member(keys.key(2), perm::EDIT);
+    resting_boxes(&mut world, 60);
+    let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
+    (config.cut_every, config.on_loop_cap, config.sig_every) = (K, u64::MAX, EVERY);
+    (config.skip_unsigned_roots, config.skip_replay_roots, config.check_kept_view) = (true, true, true);
+    let mut r = ReplicaImpl::new(PeWorld::new(world, DomainId(0)), config).expect("a replica").with_sig_thread_inline();
+    let (mut b, mut s) = (EntryBuilder::new(&keys, 2), Source::default());
+    r.advance(Frame(FROM), &mut s);
+    assert_eq!(r.physics().awake_body_count(), 0, "all at rest at first");
+    let (mut looked, mut pushed) = (Vec::new(), 0);
+    for span in 0..SPANS {
+        let before = r.motion_counts().0;
+        for f in FROM + span * EVERY + 1..=FROM + (span + 1) * EVERY {
+            // Stamped two frames before a signature frame, once in each span, and come three after it.
+            let late = f % 10 == 3;
+            if late {
+                let push = pe_world::Input::Push { object: oid(1000 + pushed), impulse: [0.3, 0.5, 0.0], at: None };
+                s.add(b.next(Class::Input, Frame(f - 5), Bytes::from(push.encode())));
+                pushed += 1;
+            }
+            let adv = r.advance(Frame(f), &mut s);
+            assert_eq!(adv.rolled_back_to.is_some(), late, "{f}: {adv:?}");
+            let at = r.rows_noted_at().expect("noted").0;
+            assert!(f - at <= 2 * EVERY, "at {f} the rows are those of {at}");
+        }
+        looked.push(r.motion_counts().0 - before);
+    }
+    println!("looked at in each span: {looked:?}, with {pushed} boxes pushed");
+    assert_eq!((r.faults(), r.motion_counts().1), (0, 0));
+    assert!(r.physics().awake_body_count() > 0, "the pushes move the boxes");
+    let (first, last) = (looked[1..4].iter().max(), looked[7..].iter().max());
+    assert!(last <= first.map(|n| 2 * n).as_ref(), "it grows with what was pushed: {looked:?}");
 }
 
 /// (`ReplicaConfig::skip_unsigned_roots`) A re-run's copy that takes no root at a cut nobody reads one of still writes
@@ -3149,16 +3245,19 @@ fn a_script_added_within_a_re_run_reads_the_last_cut_s_rows() {
 /// (Isolation Invariance; @design-reviewer) An object that had no body when a re-run's copy began gets one, which has its row at
 /// the cuts at 48 and 56, and loses it again at 58. The copy keeps a state at 60, and with it takes the marks of what was
 /// written, before the cut at 64. The row is gone after that cut all the same, in the copy and in the line it is swapped in
-/// as. Red with what changed found from the states and the marks alone: both hold nothing of such a body.
+/// as. Red with what changed found from the states and the marks alone: both hold nothing of such a body. The world has a
+/// script, for which the rows are written at every cut.
 #[test]
 fn a_body_that_came_and_went_in_a_re_run_leaves_no_row() {
     let thing = oid(500);
     let mut world = floor_and_ball();
     world.create(thing, None, MemberKey([1; 32]), GENESIS).expect("an object");
     world.insert(thing, Transform::at(pos(4.0, 3.0, 4.0))).expect("its place");
-    let keys = TestKeys::new(5, 2);
-    world.set_member(keys.key(1), perm::EDIT);
+    let keys = keys();
     let (mut a, mut late) = (EntryBuilder::new(&keys, 0), EntryBuilder::new(&keys, 1));
+    applied(&world.apply_edit(Frame(0), &commit(&mut a, 0)).0);
+    assert_eq!(world.end_frame(Frame(0)).activated.len(), 1, "its one member is the quorum");
+    world.set_member(keys.key(1), perm::EDIT);
     let body = Body { kind: body_kind::DYNAMIC, friction: 0.6, gravity_scale: 1.0, may_sleep: 1, ..Body::default() };
     let ball = Shape { kind: shape_kind::SPHERE, density: 800.0, size: [0.1, 0.0, 0.0], ..Shape::default() };
     let on = Target::Existing(thing);
@@ -3178,8 +3277,10 @@ fn a_body_that_came_and_went_in_a_re_run_leaves_no_row() {
     let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
     (config.cut_every, config.sig_every, config.on_loop_cap) = (K, 4_000, u64::MAX);
     config.skip_unsigned_roots = true;
+    let have = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let runner = Forking { inner: Mover { holds: MODULE, reads_state: true }, fork: Some(have) };
     let live = ReplicaImpl::new(PeWorld::new(world, DomainId(0)), config).expect("a replica");
-    let mut live = live.with_reruns().with_swaps(15);
+    let mut live = live.with_runner(Box::new(runner)).with_reruns().with_swaps(15);
     let has_row = |r: &ReplicaImpl<PeWorld>| r.world().world().store().get::<BodyState>(thing).is_some();
     live.set_on_loop_cap(0);
     let mut seen = Vec::new();

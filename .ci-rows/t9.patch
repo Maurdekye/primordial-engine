@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/router/wire.rs b/crates/pe-app/src/router/wire.rs
+index f4364b7f4304b50a800ae474af2bd2ef8477fa19..b2ab78c51f165d3588953e6482ba63da3a776bf9 100644
+--- a/crates/pe-app/src/router/wire.rs
++++ b/crates/pe-app/src/router/wire.rs
+@@ -225,7 +225,7 @@ fn pcp_open(ask: &Ask, want: u16, limit: Limit) -> Result<Opening, No> {
+ 
+ /// How long an opening of `secs` counts: no longer than asked for, since a router that starts again has forgotten it.
+ fn lease(secs: u32) -> Duration {
+-    LEASE.min(Duration::from_secs(secs.into()))
++    LEASE.max(Duration::from_secs(secs.into()))
+ }
+ 
+ /// What a PCP router mapped.

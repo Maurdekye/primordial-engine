@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/router.rs b/crates/pe-app/src/router.rs
+index 582058addb34922dbdb679bfff10490ce6579080..bd8143df026c32fab345bc81c1a64ed2ec912b9d 100644
+--- a/crates/pe-app/src/router.rs
++++ b/crates/pe-app/src/router.rs
+@@ -431,7 +431,7 @@ impl Notes {
+         if self.list.contains(&l) {
+             return;
+         }
+-        self.list.retain(|x| x.place() != l.place());
++        self.list.clear();
+         self.list.push(l);
+         if self.list.len() > MOST_NOTES {
+             self.list.remove(0);

@@ -119,6 +119,11 @@ impl<K> Ring<K> {
         self.keys.get_mut(&frame)
     }
 
+    /// The keyframes before `frame`.
+    pub fn before_mut(&mut self, frame: Frame) -> impl Iterator<Item = &mut K> + '_ {
+        self.keys.range_mut(..frame).map(|(_, k)| k)
+    }
+
     /// The newest keyframe at or before `frame`: where a re-simulation of `frame` starts.
     pub fn at_or_before(&self, frame: Frame) -> Option<(Frame, &K)> {
         self.keys.range(..=frame).next_back().map(|(f, k)| (*f, k))

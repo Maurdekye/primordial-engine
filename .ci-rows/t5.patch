@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/router/wire.rs b/crates/pe-app/src/router/wire.rs
+index f4364b7f4304b50a800ae474af2bd2ef8477fa19..5d0193f66c4caba02272463463ee47e386b828cf 100644
+--- a/crates/pe-app/src/router/wire.rs
++++ b/crates/pe-app/src/router/wire.rs
+@@ -558,7 +558,7 @@ fn entry(ask: &Ask, s: &Service, outside_port: u16, limit: Limit) -> Result<Opti
+     let args = [("NewRemoteHost", ""), ("NewExternalPort", port.as_str()), ("NewProtocol", "UDP")];
+     let t = match soap(ask, s, "GetSpecificPortMappingEntry", &args, limit) {
+         Ok(t) => t,
+-        Err(Fault::Code(NO_ENTRY)) => return Ok(None),
++        Err(Fault::Code(_) | Fault::No(_)) => return Ok(None),
+         Err(Fault::Code(c)) => return Err(No::Refused(format!("UPnP: error {c} to who has the port"))),
+         Err(Fault::No(no)) => return Err(no),
+     };
