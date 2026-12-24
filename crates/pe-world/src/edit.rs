@@ -236,6 +236,14 @@ pub enum Op {
     /// saw: the one in use, the idle entry's, or one waiting to activate. Refused as `Stale` if it's none of these by now. The only op
     /// of its transaction. Its inverse is empty: a rollback undoes it, an undo doesn't yet.
     RemoveScript { script: crate::script::AssetId, base: Version },
+    /// Commits a version of a player's shader (7.9c) and moves the old one's rows, in this commit: nobody votes, since
+    /// nothing runs. `archive` is its block ([`crate::shader::Shader::pack`]), from which every machine works out its
+    /// component, so there's no `Register`; `source` is the block's reference, as a script's. Build one with
+    /// [`Op::commit_shader`].
+    CommitShader { script: AssetTarget, base: Option<Version>, source: BlobRef, archive: bytes::Bytes },
+    /// Points field `field`, which takes a shader ([`pe_sim::LinkType::Shader`]), at `to`: an asset by its id, or the one
+    /// this transaction commits, whose id nobody can know before the entry is signed. `Invalid` if it commits none there.
+    SetAsset { id: Target, component: ComponentId, instance: u16, field: u16, to: AssetTarget },
 }
 
 /// Whose value a field edit sets (logic.md 7.4; the user's ruling A, 2026-11-28: "a hand edit of a per-player field
@@ -291,6 +299,21 @@ impl Op {
             author_module,
             activate_at,
             local: false,
+        }
+    }
+
+    /// A `CommitShader` whose `source` is `archive`'s reference.
+    pub fn commit_shader(script: AssetTarget, base: Option<Version>, archive: bytes::Bytes) -> Op {
+        Op::CommitShader { script, base, source: BlobRef::of(&archive), archive }
+    }
+
+    /// What a `CommitScript` or a `CommitShader` commits, to which asset: its source's reference and bytes.
+    pub fn commits(&self) -> Option<(AssetTarget, BlobRef, &bytes::Bytes)> {
+        match self {
+            Op::CommitScript { script, source, archive, .. } | Op::CommitShader { script, source, archive, .. } => {
+                Some((*script, *source, archive))
+            }
+            _ => None,
         }
     }
 
@@ -361,6 +384,32 @@ impl W {
     }
     pub(crate) fn id(&mut self, id: ObjectId) {
         self.u128(id.to_u128());
+    }
+    fn asset(&mut self, a: &AssetTarget) {
+        match a {
+            AssetTarget::Existing(a) => {
+                self.u8(0);
+                self.raw(a);
+            }
+            AssetTarget::New(k) => {
+                self.u8(1);
+                self.raw(&k.to_le_bytes());
+            }
+        }
+    }
+    /// What a script's commit and a shader's begin with.
+    fn commit(&mut self, script: &AssetTarget, base: &Option<Version>, archive: &[u8]) {
+        self.asset(script);
+        match base {
+            None => self.u8(0),
+            Some(v) => {
+                self.u8(1);
+                self.version(v);
+            }
+        }
+        // The archive, not its reference: the reference is derived on decoding (7.9).
+        self.len(archive.len());
+        self.raw(archive);
     }
     pub(crate) fn opt_place(&mut self, v: Option<Place>) {
         match v {
@@ -551,26 +600,7 @@ impl Transaction {
                     script, base, archive, toolchain, sdk, author_module, activate_at, local, ..
                 } => {
                     w.u8(if *local { 17 } else { 9 });
-                    match script {
-                        AssetTarget::Existing(a) => {
-                            w.u8(0);
-                            w.raw(a);
-                        }
-                        AssetTarget::New(k) => {
-                            w.u8(1);
-                            w.raw(&k.to_le_bytes());
-                        }
-                    }
-                    match base {
-                        None => w.u8(0),
-                        Some(v) => {
-                            w.u8(1);
-                            w.version(v);
-                        }
-                    }
-                    // The archive, not its reference: the reference is derived on decoding (7.9).
-                    w.len(archive.len());
-                    w.raw(archive);
+                    w.commit(script, base, archive);
                     w.raw(&toolchain.0);
                     w.raw(&sdk.0);
                     w.raw(&author_module.0);
@@ -622,6 +652,18 @@ impl Transaction {
                     w.u16(*field);
                     w.u32(*element);
                     w.target(*to);
+                }
+                Op::SetAsset { id, component, instance, field, to } => {
+                    w.u8(24);
+                    w.target(*id);
+                    w.u128(component.0);
+                    w.u16(*instance);
+                    w.u16(*field);
+                    w.asset(to);
+                }
+                Op::CommitShader { script, base, archive, .. } => {
+                    w.u8(23);
+                    w.commit(script, base, archive);
                 }
                 Op::RemoveScript { script, base } => {
                     w.u8(19);
@@ -756,6 +798,22 @@ impl<'a> R<'a> {
         }
         String::from_utf8(self.take(n)?.to_vec()).ok()
     }
+    fn asset(&mut self) -> Option<AssetTarget> {
+        Some(match self.u8()? {
+            0 => AssetTarget::Existing(self.arr()?),
+            1 => AssetTarget::New(u32::from_le_bytes(self.arr()?)),
+            _ => return None,
+        })
+    }
+    /// What a script's commit and a shader's begin with.
+    fn commit(&mut self) -> Option<(AssetTarget, Option<Version>, bytes::Bytes)> {
+        let script = self.asset()?;
+        let base = if self.flag()? { Some(self.version()?) } else { None };
+        // Not row bytes: the payload's own bound limits it, and apply refuses it over `MAX_SOURCE_BYTES` as `TooLarge`
+        // (7.9).
+        let n = self.u32()? as usize;
+        Some((script, base, bytes::Bytes::copy_from_slice(self.take(n)?)))
+    }
     pub(crate) fn opt_place(&mut self) -> Option<Option<Place>> {
         Some(if self.flag()? { Some(Place::from_u128(self.u128()?)) } else { None })
     }
@@ -889,16 +947,7 @@ impl<'a> R<'a> {
                     Op::Register { components, modes }
                 }
                 tag @ (9 | 17) => {
-                    let script = match self.u8()? {
-                        0 => AssetTarget::Existing(self.arr()?),
-                        1 => AssetTarget::New(u32::from_le_bytes(self.arr()?)),
-                        _ => return None,
-                    };
-                    let base = if self.flag()? { Some(self.version()?) } else { None };
-                    // Not row bytes: the payload's own bound limits it, and apply refuses it over
-                    // `MAX_SOURCE_BYTES` as `TooLarge` (7.9).
-                    let n = self.u32()? as usize;
-                    let archive = bytes::Bytes::copy_from_slice(self.take(n)?);
+                    let (script, base, archive) = self.commit()?;
                     Op::CommitScript {
                         script,
                         base,
@@ -987,6 +1036,17 @@ impl<'a> R<'a> {
                     to: self.target()?,
                 },
                 19 => Op::RemoveScript { script: self.arr()?, base: self.version()? },
+                23 => {
+                    let (script, base, archive) = self.commit()?;
+                    Op::commit_shader(script, base, archive)
+                }
+                24 => Op::SetAsset {
+                    id: self.target()?,
+                    component: self.component()?,
+                    instance: self.u16()?,
+                    field: self.u16()?,
+                    to: self.asset()?,
+                },
                 _ => return None,
             });
         }

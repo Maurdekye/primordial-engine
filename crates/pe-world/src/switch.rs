@@ -99,6 +99,11 @@ pub fn play_changed(store: &SimStore, kept: &pe_sim::KeptRows) -> BTreeSet<Objec
 /// The columns that [`in_play`] reads.
 pub const IN_PLAY: [ComponentId; 4] = [ComponentId::NODE, ids::NAME, ids::FOLDER, ids::ACTIVE];
 
+/// [`get_own`] for a component only its description knows, a player's shader's inputs: its row.
+pub fn raw_own(store: &SimStore, id: ObjectId, c: ComponentId) -> Option<&[u8]> {
+    store.get_raw(c, id).filter(|_| !alone_off(store, id, c))
+}
+
 impl World {
     /// Whether object `id` is switched off, itself or by something above it.
     pub fn off(&self, id: ObjectId) -> bool {

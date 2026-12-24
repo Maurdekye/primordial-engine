@@ -12,6 +12,7 @@ use pe_sim::{Component, ComponentDesc, ComponentId, FieldDesc, FieldKind, Transf
 use pe_world::components::{Name, Protection};
 use pe_world::edit::{Actor, AssetTarget, Op, Precondition, Row, Target, Transaction};
 use pe_world::script::{MAX_SCRIPTS, pack_source, script_component_id, tag_desc};
+use pe_world::shader::{Input, Inputs, Shader, What};
 use pe_world::{BlobRef, BlobStore, Caps, Claim, Footprint, GENESIS, PutBack, Read, World, WorldError, perm};
 
 fn oid(k: u128) -> ObjectId {
@@ -240,13 +241,13 @@ fn merge_any(o: &mut World, w: &mut World, e: &SignedEntry) -> (Vec<Read>, Optio
     let first = trial.apply_edit_with(Frame(1), e, caps.clone()).0;
     let w_reads = trial.take_reads();
     trial.record_reads(false);
-    if first == theirs {
+    if first.agrees(&theirs) {
         *w = trial;
         return (reads, None, theirs);
     }
     let put = w.put_back(&before, &reads, &w_reads).expect("put back");
     let (again, _) = w.apply_edit_with(Frame(1), e, caps);
-    assert_eq!(again, theirs, "after the put-back W gives O's verdict");
+    assert!(again.agrees(&theirs), "after the put-back W gives O's verdict: {again:?}, {theirs:?}");
     (reads, Some(put), theirs)
 }
 
@@ -826,4 +827,42 @@ fn a_script_s_new_version_gets_o_s_verdict_whatever_b_protects() {
     let (_, put, theirs) = merge_any(&mut o, &mut w, &next);
     let blocked = Reason::RekeyBlocked { objects: vec![oid(5)], more: 0 };
     assert_eq!((put, theirs), (None, Outcome::Refused { op: Some(1), reason: blocked }));
+}
+
+/// A shader's new version moves its inputs with the commit itself, and it goes the same way: what B set and protects
+/// meanwhile, on an object O doesn't have, decides nothing.
+#[test]
+fn a_shader_s_new_version_gets_o_s_verdict_whatever_b_protects() {
+    let shader = |names: &[&str]| {
+        let what = What::F32 { default: vec![0.5], color: false, range: None };
+        let inputs =
+            names.iter().map(|n| Input { name: (*n).into(), what: what.clone(), about: String::new() }).collect();
+        Shader { helpers: 1, inputs: Inputs::new("Water", "", inputs).unwrap(), text: "// water".into() }
+    };
+    let (one, two) = (shader(&["deep", "speed"]), shader(&["deep"]));
+    let mut start = base();
+    let mut them = EntryBuilder::new(&keys(), 1);
+    let mut commit =
+        |to, base, s: &Shader| signed(&mut them, vec![], vec![plain(Op::commit_shader(to, base, s.pack().into()))]);
+    let first = commit(AssetTarget::New(0), None, &one);
+    assert!(matches!(start.apply_edit(Frame(1), &first).0, Outcome::Applied { .. }));
+    let (asset, version) = start.idle_scripts().iter().next().map(|(a, s)| (*a, s.version)).unwrap();
+    let next = commit(AssetTarget::Existing(asset), Some(version), &two);
+    let of = |s: &Shader| s.component(&asset, &Hash(BlobRef::of(&s.pack()).hash)).id();
+
+    let (mut o, mut w) = (start.clone(), start);
+    w.create(oid(7), None, keys().key(0), GENESIS).expect("B's");
+    let bytes = [0.25f32, 2.0].iter().flat_map(|x| x.to_le_bytes()).collect();
+    let row = Row { component: of(&one), instance: 0, bytes };
+    edit(&mut w, &mut EntryBuilder::new(&keys(), 0), vec![Op::SetRow { id: Target::Existing(oid(7)), row }]);
+    w.insert(oid(7), Protection { owner: keys().key(0) }).expect("protected");
+    assert!(matches!(
+        w.clone().apply_edit(Frame(1), &next).0,
+        Outcome::Refused { reason: Reason::RekeyBlocked { .. }, .. }
+    ));
+    let (_, put) = merge(&mut o, &mut w, &next);
+    assert_eq!(put, None, "nothing of B's goes back");
+    assert_eq!(w.idle_scripts(), o.idle_scripts());
+    assert_eq!(w.store().get_raw(of(&two), oid(7)), Some(&0.25f32.to_le_bytes()[..]), "and its value moved along");
+    assert!(w.store().get::<Protection>(oid(7)).is_some());
 }

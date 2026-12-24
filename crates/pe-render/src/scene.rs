@@ -24,6 +24,7 @@ use pe_seams::{Appearance, Blend, FrameView, Material, ObjectId, Pos, Shape, Vie
 
 use crate::backdrop::{Backdrop, BackdropGpu};
 use crate::camera::{Camera, ViewVolume};
+use crate::custom::Part;
 use crate::display::{DisplayFrame, DrawnObject};
 use crate::gpu::GpuContext;
 use crate::instances::{Draw, Fitted, Image, Instance, InstanceGpu, LIST_LAYOUT, Pane, Picked, Resting, ShadowBox};
@@ -35,7 +36,7 @@ use crate::materials::{Has, Materials};
 use crate::own_looks::OwnLooks;
 use crate::placements::{Drawn, Placements};
 use crate::pose::{WorldPose, offset_vec};
-use crate::shaders::{DepthLayout, Layouts, Mapping, ScenePipelines, Shaders, Target};
+use crate::shaders::{DepthLayout, Layouts, Mapping, ScenePipelines, Shaders, Target, Want};
 use crate::simpler::Triangle;
 use crate::skin::Foxes;
 
@@ -156,6 +157,8 @@ pub struct Scene {
     pub faces: Vec<crate::faces::FaceItem>,
     /// The players' foxes (render.md 8.5): skinned, lit, shadowed and depth-tested like `items`.
     pub avatars: Vec<crate::skin::AvatarItem>,
+    /// The time that players' shaders see, seconds: from 0 to an hour, then from 0 again.
+    pub time: f32,
 }
 
 /// The overlay's pixels: RGBA8, sRGB-encoded colour with straight (not premultiplied) alpha, rows top first.
@@ -339,10 +342,10 @@ impl Scene {
         if own_body(o) {
             return Drew { object, front };
         }
-        let mine = own.get(&o.id).copied().unwrap_or_default();
+        let mine = own.get(&o.id);
         let (pose, factor) = moved.map_or((d.pose, [1.0; 3]), |p| (p.pose, p.scale.as_vec3().to_array()));
         let scale = std::array::from_fn(|k| (o.scale[k] * factor[k]).min(f32::MAX));
-        object.light = o.light.map(|l| LightItem { id: o.id, pose, light: mine.light(l) });
+        object.light = o.light.map(|l| LightItem { id: o.id, pose, light: mine.map_or(l, |m| m.light(l)) });
         crate::faces::faces_of(o, pose, scale, front, &mut object.faces);
         object.item = drawn_look(o).map(|Look { shape, appearance, material, radius, shadows, of }| {
             // A material's own values show on everything that uses it.
@@ -355,7 +358,10 @@ impl Scene {
                 scale,
                 shape,
                 appearance: own_look.map_or(appearance, |l| l.appearance(appearance)),
-                material,
+                material: match own_look {
+                    Some(l) => material.map(|m| l.material(m)),
+                    None => material,
+                },
                 radius: (radius * factor.into_iter().fold(0.0, f32::max)).min(f32::MAX),
                 outline: cue.map(|c| [CUE_COLOR[0], CUE_COLOR[1], CUE_COLOR[2], c.outline]),
                 // A placed object wasn't drawn where the ghost would be.
@@ -381,7 +387,7 @@ impl Scene {
     /// The same picture with everything in its lists and nothing kept. This goes over every object drawn.
     pub fn flat(&self) -> Scene {
         let mut s = Scene { kept: IdMap::new(), ..self.clone() };
-        for (_, o) in &self.kept {
+        for (_, o) in self.kept.iter().filter(|(_, o)| o.passing != crate::kept::Passing::Leaves) {
             s.push(o.clone().take(), false);
         }
         // As they are built from nothing: the first directional light in this order is the key.
@@ -422,6 +428,8 @@ pub struct RenderSettings {
     pub max_light_load: u32,
     /// Draw what is far away from simpler models (render.md 6, "Far things"); false draws all of it in full, to compare.
     pub simplify: bool,
+    /// What comes into view or leaves it with its place fades ([`crate::kept::Passing`]); false shows or removes it at once.
+    pub fades: bool,
 }
 
 impl Default for RenderSettings {
@@ -434,6 +442,7 @@ impl Default for RenderSettings {
             max_lights: MAX_LIGHTS as u32,
             max_light_load: 16,
             simplify: true,
+            fades: false,
         }
     }
 }
@@ -921,6 +930,7 @@ pub struct Renderer {
     /// The meshes' triangles for those stand-ins, as [`Mesh::simpler`]: the full ones first, then simpler ones.
     models: BTreeMap<MeshKey, Models>,
     started: std::time::Instant,
+    clock: Option<std::time::Duration>,
     /// The frame each mesh blob's upload was last drawn in, by frame count.
     mesh_used: MeshUse,
     mesh_loader: MeshLoader,
@@ -944,6 +954,7 @@ pub struct Renderer {
     /// The materials beyond plain colours, and what makes their pipelines.
     materials: Materials,
     mapping: Mapping,
+    customs: crate::custom::Customs,
     images: crate::images::Images,
     /// The skinned avatars (skin.rs).
     skin: crate::skin::SkinGpu,
@@ -1090,6 +1101,8 @@ impl Renderer {
                 immediate_size: 0,
             })
         };
+        let groups = crate::custom::Groups { globals: globals_bgl.clone(), lights: lighting.bgl.clone() };
+        let customs = crate::custom::Customs::new(&ctx, groups);
         let layouts = Layouts {
             mapped: mapped("material", &[Some(globals_bgl), Some(&lighting.bgl), Some(&materials.bgl)]),
             mapped_shadow: mapped("material shadow", &[Some(globals_bgl), None, Some(&materials.bgl)]),
@@ -1135,6 +1148,7 @@ impl Renderer {
             simplifying: Default::default(),
             models: BTreeMap::new(),
             started: std::time::Instant::now(),
+            clock: None,
             mesh_used: MeshUse::default(),
             mesh_loader: MeshLoader::new(),
             mesh_bytes_left: MESH_BYTES_AT_ONCE,
@@ -1152,6 +1166,7 @@ impl Renderer {
             faces,
             materials,
             mapping: Mapping::default(),
+            customs,
             images: Default::default(),
             skin,
             light_memory: Vec::new(),
@@ -1217,6 +1232,17 @@ impl Renderer {
         self.settings.simplify = on;
     }
 
+    /// Turn [`RenderSettings::fades`] on or off. What fades just then is there or gone within a moment.
+    pub fn set_fades(&mut self, on: bool) {
+        self.settings.fades = on;
+    }
+
+    /// The clock the fades go by, for a test; `None`: the time since the renderer was made.
+    #[doc(hidden)]
+    pub fn set_clock(&mut self, now: Option<std::time::Duration>) {
+        self.clock = now;
+    }
+
     /// How many simpler models are still being made for far things.
     pub fn simplifying(&self) -> usize {
         self.simplifying.open()
@@ -1227,6 +1253,7 @@ impl Renderer {
         self.mesh_loader.waiting.is_empty()
             && self.simplifying.open() == 0
             && !self.mapping.busy()
+            && !self.customs.busy()
             && !self.images.busy()
             && (!self.settings.simplify || self.resting.at_rest())
     }
@@ -1234,6 +1261,12 @@ impl Renderer {
     /// Read mesh blobs from `source` (mesh.rs): the app's blob store. Without one, meshes draw as their stand-ins.
     pub fn set_mesh_source(&mut self, source: Arc<dyn crate::mesh::MeshSource>) {
         self.mesh_source = Some(source);
+    }
+
+    /// Get players' shaders from `source` (custom.rs). Without one, things that have such a shader show their plain values.
+    pub fn set_custom_source(&mut self, source: Arc<dyn crate::custom::CustomSource>) {
+        source.card(&self.ctx.adapter.get_info());
+        self.customs.source = Some(source);
     }
 
     /// Read the images on objects from `source` (faces.rs). Without one, no picture or card is drawn, and of a material its
@@ -1397,8 +1430,12 @@ impl Renderer {
         let stands_in = matches!((it.shape, mesh), (Shape::Mesh(_), MeshKey::Box(_)));
         let has = if stands_in { Has::default() } else { m.has };
         let (middle, tint) = (m.middle, m.tint);
-        let dress = self.materials.dress(it.material.as_deref(), has, &self.images, self.frames);
+        let dress = self.materials.dress(it.material.as_deref(), has, &self.images, &self.customs, self.frames);
         let blend = self.materials.blend(dress.look);
+        let custom = it.material.as_ref().and_then(|m| m.custom.as_ref());
+        // As far as its shader can move it.
+        let moved = if custom.is_some() { f64::from(crate::custom::MOVES_MOST) } else { 0.0 };
+        let reach = reach + moved;
         Fitted {
             mesh,
             size,
@@ -1409,7 +1446,7 @@ impl Renderer {
             // What is behind a see-through thing is lit through it.
             shadows: it.shadows && blend != Blend::Blended,
             middle,
-            alone: blend != Blend::Solid,
+            alone: blend != Blend::Solid || custom.is_some_and(|c| !c.has_values),
             tint,
             mapped: has.uv,
         }
@@ -1419,7 +1456,8 @@ impl Renderer {
     /// many objects the rolling check found wrong, and whether nothing is kept any more because of it.
     fn follow(&mut self, kept: &IdMap<Kept>) -> (u32, bool) {
         let mut resting = std::mem::take(&mut self.resting);
-        resting.rest(self.started.elapsed(), self);
+        resting.fades = self.settings.fades;
+        resting.rest(self.clock.unwrap_or_else(|| self.started.elapsed()), self);
         resting.follow(kept, &mut |it| self.fitted(it));
         let source = self.mesh_source.clone();
         // Not while it is being loaded: its objects would be put in anew in every picture until then.
@@ -1545,6 +1583,7 @@ impl Renderer {
         self.take_simplified();
         // A capture's scene lists the whole world itself, and says nothing of what the pictures in between keep.
         if timed || !scene.kept.is_empty() {
+            self.resting.eye = views.first().map(|v| v.camera.pose.pos);
             (stats.kept_wrong, stats.kept_off) = self.follow(&scene.kept);
         }
         let cameras: Vec<Camera> = views.iter().map(|v| v.camera).collect();
@@ -1575,12 +1614,13 @@ impl Renderer {
             }
         }
         for v in views {
-            let target = Target { format: v.format, samples, multiview: false };
+            let target = Target { format: v.format, samples, multiview: false, fades: false };
             self.shaders.ensure(&self.ctx.device, &self.layouts, target);
         }
         let targets: Vec<Target> =
-            views.iter().map(|v| Target { format: v.format, samples, multiview: false }).collect();
+            views.iter().map(|v| Target { format: v.format, samples, multiview: false, fades: false }).collect();
         self.map_step(&p, &targets);
+        self.note_customs(&p, timed.then_some(fresh));
 
         let passes = p.shadows as usize + views.len();
         let mut enc =
@@ -1598,7 +1638,7 @@ impl Renderer {
                 store_depth: false,
                 extent: v.size,
                 backdrop: self.backdrops.get(i).and_then(Option::as_ref).filter(|_| blurs),
-                pipelines: Target { format: v.format, samples, multiview: false },
+                pipelines: Target { format: v.format, samples, multiview: false, fades: false },
                 encode: !v.format.is_srgb(),
             };
             stats.draws += self.scene_pass(&mut enc, &p, i as u64, &pass, ts(p.shadows as usize + i));
@@ -1632,6 +1672,7 @@ impl Renderer {
         let multiview = self.multiview_available(samples);
         self.take_loaded_meshes();
         self.take_simplified();
+        self.resting.eye = Some(eyes[0].pose.pos);
         (stats.kept_wrong, stats.kept_off) = self.follow(&scene.kept);
         let p = self.prepare(scene, eyes[0].pose.pos, (&eyes, &[extent; 2]), &mut stats);
         stats.harvest_ms = harvested.as_secs_f64() * 1e3;
@@ -1669,9 +1710,10 @@ impl Renderer {
                 self.backdrop_for(base + i, size, format, want.layers);
             }
         }
-        let pipelines = Target { format, samples, multiview };
+        let pipelines = Target { format, samples, multiview, fades: false };
         self.shaders.ensure(&self.ctx.device, &self.layouts, pipelines);
         self.map_step(&p, &[pipelines]);
+        self.note_customs(&p, Some(fresh));
         let depth_format = xr_depth.map(|d| d.format());
         if let (true, Some(f)) = (copy_depth, depth_format) {
             self.shaders.ensure_depth(&self.ctx.device, &self.layouts, (f, samples > 1));
@@ -1739,10 +1781,53 @@ impl Renderer {
         self.finish(enc, timing, fresh, t0, stats)
     }
 
+    /// Players' shaders in this picture, and if it is `timed` how long an earlier one took, if that is known: one that is too
+    /// slow is turned off (watch.rs).
+    fn note_customs(&mut self, p: &Prepared, timed: Option<Option<f64>>) {
+        let shader = |l: &u32| self.materials.shader(*l, self.faces.source.as_deref()).map(|(shader, _)| *shader);
+        let here = p.custom.iter().filter_map(shader).filter(|s| self.customs.get(s).is_some()).collect();
+        if let Some(ms) = timed {
+            self.customs.timed(&here, ms);
+        }
+        self.customs.drew(&here, timed.is_some());
+    }
+
+    /// How long the display shows one picture, ms: players' shaders that make pictures take much longer are turned off.
+    pub fn set_picture_period(&mut self, ms: f32) {
+        self.customs.watch.set_period(ms);
+    }
+
     /// The pipelines for a picture with materials, made beside the frames. Until they are there it shows plain colours.
-    fn map_step(&mut self, p: &Prepared, targets: &[Target]) {
-        let targets = if p.dressed { targets } else { &[] };
-        self.mapping.step(&self.ctx.device, &self.layouts, &mut self.shaders, targets);
+    fn map_step(&mut self, p: &Prepared, all_targets: &[Target]) {
+        // Where a player's shader can't be drawn, a material without maps is.
+        let drawn = |n: &u32| {
+            let all = |l| all_targets.iter().all(|t| self.customs.draws(l, *t).is_some());
+            self.materials.bind(*n).is_some() && self.materials.look(*n).is_none_or(all)
+        };
+        let mapped = p.dressed || !p.custom.iter().all(drawn);
+        // What draws things that fade comes after the rest: until it is there, a thing is there or gone at once.
+        let kinds: &[bool] = if self.settings.fades { &[false, true] } else { &[false] };
+        let mut wants = Vec::new();
+        for (fades, t) in kinds.iter().flat_map(|fades| all_targets.iter().map(|t| (*fades, t.fading(*fades)))) {
+            wants.extend(fades.then_some(Want::Fading(t)));
+            wants.extend(mapped.then_some(Want::Mapped(t)));
+        }
+        self.mapping.step(&self.ctx.device, &self.layouts, &mut self.shaders, &wants);
+        let mut wanted = Vec::new();
+        // What fades last here too, or each shader would take twice as long to appear.
+        for fades in kinds.iter().copied() {
+            let shown = |l: &&u32| self.materials.shader(**l, self.faces.source.as_deref()).is_some();
+            for look in p.custom.iter().filter(shown).filter_map(|l| self.materials.look(*l)) {
+                let Some((c, known)) = look.custom.as_ref().and_then(|c| Some((c, c.known(&self.customs)?))) else {
+                    continue;
+                };
+                for part in Part::of(look) {
+                    wanted.extend(all_targets.iter().map(|t| (c.shader, (Some(t.fading(fades)), *part))));
+                }
+                wanted.extend(Part::shadow(look, known.shader.moves, fades).map(|part| (c.shader, (None, part))));
+            }
+        }
+        self.customs.step(&self.ctx.device, self.shaders.source(), &wanted);
     }
 
     /// Instances, lights and the key light's shadow box for one frame, with the instances uploaded.
@@ -1817,7 +1902,8 @@ impl Renderer {
         let mut front = Groups::new();
         self.frames += 1;
         self.forget_unused_meshes();
-        self.materials.forget_unused(self.frames, |k| self.resting.has_look(k), |k| self.resting.has_row(k));
+        let (looks, rows) = (|k| self.resting.has_look(k), |k| self.resting.has_row(k));
+        self.materials.forget_unused(self.frames, &mut self.customs, looks, rows);
         // The see-through ones, which go among the kept world's: each with its instance.
         let mut glass: Vec<(Instance, Pane)> = Vec::new();
         // How long the things of each look are on the screen, wherever the views look.
@@ -1837,7 +1923,17 @@ impl Renderer {
             }
             if self.materials.blend(look) == Blend::Blended {
                 let (middle, entry) = (at.place_of(d.middle), [0; 2]);
-                let pane = Pane { at: middle, id: it.id, look, mesh, version: 0, page: None, entry, front: is_front };
+                let pane = Pane {
+                    at: middle,
+                    id: it.id,
+                    look,
+                    mesh,
+                    version: 0,
+                    page: None,
+                    fades: false,
+                    entry,
+                    front: is_front,
+                };
                 glass.push((at, pane));
             } else {
                 let group = if is_front { &mut front } else { &mut opaque };
@@ -1887,21 +1983,25 @@ impl Renderer {
         };
         // The faces: an instance each, since each has a texture of its own.
         self.images.begin(self.frames);
-        let faces = self.faces.want(&mut self.images, scene.faces.iter().chain(&picked.faces), face_px);
-        self.materials.want(&mut self.images, self.faces.source.as_deref(), &look_px);
+        let shaders = looks.iter().filter_map(|l| self.materials.shader(*l, self.faces.source.as_deref()));
+        self.customs.ask(&self.ctx.device, shaders);
+        let loose = scene.faces.iter().map(|f| (f, 0.0));
+        let faces = loose.chain(picked.faces.iter().map(|(f, fade)| (f, *fade)));
+        let faces = self.faces.want(&mut self.images, faces, face_px);
+        self.materials.want(&mut self.images, self.faces.source.as_deref(), &self.customs, &look_px);
         if let Some(source) = &self.faces.source {
             self.images.settle(&self.ctx, &**source);
         }
-        self.materials.prepare(&self.ctx, &self.images, self.faces.source.as_deref(), &looks);
+        self.materials.prepare(&self.ctx, &self.images, self.faces.source.as_deref(), &self.customs, &looks);
         let faces: Vec<DrawFace> = (self.faces.shown(&self.ctx.device, &self.images, faces).into_iter())
-            .map(|(texture, f)| {
+            .map(|(texture, (f, fade))| {
                 let both = matches!(f.face.shows, pe_seams::Shows::Picture { both_sides: true, .. });
                 all.push(Instance {
                     emissive_rough: [0.0, 0.0, 0.0, FACE_ROUGHNESS],
-                    params: [f32::from(u8::from(both)), 0.0, 0.0, 0.0],
+                    params: [f32::from(u8::from(both)), 0.0, fade, 0.0],
                     ..Instance::at(anchor, &f.pose, [f.size[0], f.size[1], 1.0])
                 });
-                DrawFace { texture, instance: all.len() as u32 - 1, front: f.front }
+                DrawFace { texture, instance: all.len() as u32 - 1, front: f.front, fades: fade != 0.0 }
             })
             .collect();
         let kept = || picked.view.iter().chain(picked.blended.iter().flatten()).filter(|d| d.page.is_some());
@@ -1916,10 +2016,11 @@ impl Renderer {
         stats.kept_written = self.instances.write(&self.ctx, &all, &mut picked, &mut self.resting);
         let overlays = self.prepare_overlays(&scene.overlays, anchor, stats);
         let blurs = self.overlay.order[..overlays].iter().any(|&k| self.overlay.slots[k].blur);
+        let custom = |look: &u32| self.materials.look(*look).is_some_and(|l| l.custom.is_some());
         Prepared {
             overlays,
             blurs,
-            dressed: !looks.is_empty(),
+            dressed: looks.iter().any(|l| !custom(l)),
             ranges,
             blended: picked.blended,
             kept: picked.view,
@@ -1935,6 +2036,9 @@ impl Renderer {
             fog_density: env.drawn_fog_density(),
             lights,
             shadows,
+            time: scene.time,
+            clock: crate::instances::fade_clock(self.resting.now),
+            custom: looks.into_iter().filter(custom).collect(),
         }
     }
 
@@ -2016,7 +2120,7 @@ impl Renderer {
             key_color: [c.x, c.y, c.z, 0.0],
             ambient: [a.x, a.y, a.z, 0.0],
             // A target without an sRGB format gets the transfer applied in the shader (review L1).
-            counts: [view.lights.len() as u32, encode_srgb as u32, 0, 0],
+            counts: [view.lights.len() as u32, encode_srgb as u32, p.time.to_bits(), p.clock.to_bits()],
             fog: [p.sky[0], p.sky[1], p.sky[2], p.fog_density],
             ..Globals::zeroed()
         };
@@ -2069,65 +2173,119 @@ impl Renderer {
         rp.set_bind_group(0, self.instances.loose(), &[(slot * SLOT) as u32]);
         rp.set_vertex_buffer(1, self.instances.list());
         for r in p.ranges.iter().filter(|r| r.shadows && (r.pass == 0 || r.pass == 3)) {
-            self.shadow_draw(&mut rp, r.look, &self.meshes[&r.mesh].full, r.instances.clone());
+            self.shadow_draw(&mut rp, (r.look, false), &self.meshes[&r.mesh].full, r.instances.clone());
             draws += 1;
         }
         for d in &p.kept_shadow {
             rp.set_bind_group(0, self.instances.page(d.page), &[(slot * SLOT) as u32]);
-            self.shadow_draw(&mut rp, d.look, self.meshes[&d.mesh].triangles(d.version), d.list.clone());
+            let mesh = self.meshes[&d.mesh].triangles(d.version);
+            self.shadow_draw(&mut rp, (d.look, d.fades), mesh, d.list.clone());
             draws += 1;
         }
         draws + self.skin.draw_shadow(&mut rp, &self.shaders.skin_shadow)
     }
 
-    /// Draw these into the shadow map, with `look`'s holes if it has any.
-    fn shadow_draw(&self, rp: &mut wgpu::RenderPass<'_>, look: u32, mesh: &Triangles, instances: std::ops::Range<u32>) {
-        let holes = (self.materials.blend(look) == Blend::Cutout).then(|| {
+    /// Draw these into the shadow map, with `look`'s holes if it has any, thinned out if they fade.
+    fn shadow_draw(
+        &self,
+        rp: &mut wgpu::RenderPass<'_>,
+        (look, fades): (u32, bool),
+        mesh: &Triangles,
+        instances: std::ops::Range<u32>,
+    ) {
+        let own = |l: &crate::materials::Look| {
+            let extra = mesh.extra.as_ref()?;
+            let bound = self.materials.bind(look);
+            // As in `look_draw`: until those that fade are there, it is drawn as ever.
+            let either = [fades, false];
             // Any target's: the shadow map is the same for all.
-            Some((&self.shaders.mapped.values().next()?.shadow, self.materials.bind(look)?, mesh.extra.as_ref()?))
-        });
-        match holes.flatten() {
+            let holes_of =
+                |fades: bool| self.shaders.mapped.iter().find(|(t, _)| t.fades == fades).map(|m| &m.1.shadow);
+            let holes = || either.into_iter().filter(|_| l.blend == Blend::Cutout).find_map(holes_of);
+            let Some(c) = &l.custom else { return Some((holes()?, bound?, extra)) };
+            let theirs = c.known(&self.customs).and_then(|k| {
+                let of = |fades| self.customs.pipeline(&c.shader, None, Part::shadow(l, k.shader.moves, fades)?);
+                Some((either.into_iter().find_map(of)?, bound?, extra))
+            });
+            theirs.or_else(|| Some((holes()?, self.materials.blank()?, extra)))
+        };
+        match self.materials.look(look).and_then(own) {
             Some((pipeline, maps, extra)) => {
                 rp.set_pipeline(pipeline);
                 rp.set_bind_group(2, maps, &[]);
                 rp.set_vertex_buffer(2, extra.slice(..));
             }
-            None => rp.set_pipeline(&self.shaders.shadow),
+            None => {
+                let fading = self.shaders.fading.values().next().filter(|_| fades);
+                rp.set_pipeline(fading.map_or(&self.shaders.shadow, |f| &f.shadow));
+            }
         }
         mesh.draw(rp, instances);
     }
 
-    /// Draw these with `look`, into `t`. Returns how many draws that took.
+    /// Draw these with `look`, into `t`, which says whether they fade, if it is their `go`. Returns how many draws that
+    /// took.
     fn look_draw(
         &self,
         rp: &mut wgpu::RenderPass<'_>,
         t: Target,
-        look: u32,
+        (look, go): (u32, Go),
         mesh: &Triangles,
         instances: std::ops::Range<u32>,
     ) -> u32 {
-        let of = self
-            .materials
-            .look(look)
-            .and_then(|l| Some((l, self.shaders.mapped.get(&t)?, self.materials.bind(look)?, mesh.extra.as_ref()?)));
-        let Some((l, pl, maps, extra)) = of else {
+        // In the order they are drawn. The front sides of a see-through thing alone, or after the back sides.
+        let engine_s = |l: &crate::materials::Look, t: Target| -> Option<Vec<&wgpu::RenderPipeline>> {
+            let pl = self.shaders.mapped.get(&t)?;
+            let k = usize::from(l.both_sides);
+            Some(match l.blend {
+                Blend::Solid => vec![&pl.solid[k]],
+                Blend::Cutout => vec![&pl.cutout[k]],
+                Blend::Blended => pl.blended[..=k].iter().rev().collect(),
+            })
+        };
+        // Until those that fade are there, it is drawn as ever.
+        let either = [t, t.fading(false)];
+        let of = self.materials.look(look).and_then(|l| {
+            let bound = self.materials.bind(look);
+            // The two of a solid surface with a player's shader.
+            let mut in_two = false;
+            let (pipelines, group) = if l.custom.is_some() {
+                // Not here, broken, or by a player who is hidden: the plain values, as a material without maps has them.
+                let theirs = either.iter().find_map(|t| self.customs.draws(l, *t)).zip(bound);
+                let plain = || either.iter().find_map(|t| engine_s(l, *t)).zip(self.materials.blank());
+                in_two = theirs.is_some() && l.blend == Blend::Solid;
+                theirs.or_else(plain)?
+            } else {
+                either.iter().find_map(|t| engine_s(l, *t)).zip(bound)?
+            };
+            Some((pipelines, group, mesh.extra.as_ref()?, in_two))
+        });
+        let in_two = of.as_ref().is_some_and(|o| o.3);
+        if in_two == (go == Go::Rest) {
+            return 0;
+        }
+        let Some((mut pipelines, maps, extra, _)) = of else {
             // Plain, or its pipelines are still being made: then its colours are drawn alone.
-            let pl = &self.shaders.scene[&t];
+            let (main, ghost) = match self.shaders.fading.get(&t) {
+                Some(pl) => (&pl.main, &pl.ghost),
+                None => {
+                    let pl = &self.shaders.scene[&t.fading(false)];
+                    (&pl.main, &pl.ghost)
+                }
+            };
             let seen_through = self.materials.blend(look) == Blend::Blended;
-            rp.set_pipeline(if seen_through { &pl.ghost } else { &pl.main });
+            rp.set_pipeline(if seen_through { ghost } else { main });
             mesh.draw(rp, instances);
             return 1;
         };
+        match go {
+            Go::Rest => {}
+            Go::Depth => pipelines.truncate(1),
+            Go::Color => drop(pipelines.remove(0)),
+        }
         rp.set_bind_group(2, maps, &[]);
         rp.set_vertex_buffer(2, extra.slice(..));
-        let k = usize::from(l.both_sides);
-        let pipelines = match l.blend {
-            Blend::Solid => &pl.solid[k..=k],
-            Blend::Cutout => &pl.cutout[k..=k],
-            // The front sides alone, or after the back sides.
-            Blend::Blended => &pl.blended[..=k],
-        };
-        for pipeline in pipelines.iter().rev() {
+        for pipeline in &pipelines {
             rp.set_pipeline(pipeline);
             mesh.draw(rp, instances.clone());
         }
@@ -2155,7 +2313,7 @@ impl Renderer {
 
     /// Draw these of the picture's list into `t`, for the view in `slot`, in their order. Bind group 0 has the loose records
     /// again afterwards.
-    fn list_draw(&self, rp: &mut wgpu::RenderPass<'_>, draws: &[Draw], slot: u64, t: Target) -> u32 {
+    fn list_draw(&self, rp: &mut wgpu::RenderPass<'_>, draws: &[Draw], slot: u64, t: Target, go: Go) -> u32 {
         let slot = [(slot * SLOT) as u32];
         let mut n = 0;
         if !draws.is_empty() {
@@ -2163,7 +2321,8 @@ impl Renderer {
         }
         for d in draws {
             rp.set_bind_group(0, self.instances.page(d.page), &slot);
-            n += self.look_draw(rp, t, d.look, self.meshes[&d.mesh].triangles(d.version), d.list.clone());
+            let mesh = self.meshes[&d.mesh].triangles(d.version);
+            n += self.look_draw(rp, t.fading(d.fades), (d.look, go), mesh, d.list.clone());
         }
         if !draws.is_empty() {
             rp.set_bind_group(0, self.instances.loose(), &slot);
@@ -2207,13 +2366,19 @@ impl Renderer {
             // The avatars first: opaque, so before anything blended.
             let foxes = if behind.is_some() { Foxes::Others } else { Foxes::All };
             draws += self.skin.draw(&mut rp, &self.shaders.skin[&t.pipelines], foxes);
-            draws += self.list_draw(&mut rp, &p.kept, slot, t.pipelines);
+            draws += self.list_draw(&mut rp, &p.kept, slot, t.pipelines, Go::Rest);
             draws += self.far_draw(&mut rp, p, pl);
-            draws += self.items_draw(&mut rp, p, t.pipelines, 0..=0);
-            // The faces are opaque too.
-            draws += self.faces_draw(&mut rp, p, pl, false);
-            draws += self.list_draw(&mut rp, &p.blended[0], slot, t.pipelines);
-            draws += self.items_draw(&mut rp, p, t.pipelines, 1..=2);
+            draws += self.items_draw(&mut rp, p, t.pipelines, 0..=0, Go::Rest);
+            // After what else is solid, so that it hides them.
+            for go in p.goes() {
+                draws += self.list_draw(&mut rp, &p.kept, slot, t.pipelines, *go);
+                draws += self.items_draw(&mut rp, p, t.pipelines, 0..=0, *go);
+            }
+            // The faces are opaque too. Last: of two things in the same place the later one shows, and a picture is on what
+            // it lies on.
+            draws += self.faces_draw(&mut rp, p, t.pipelines, false);
+            draws += self.list_draw(&mut rp, &p.blended[0], slot, t.pipelines, Go::Rest);
+            draws += self.items_draw(&mut rp, p, t.pipelines, 1..=2, Go::Rest);
             if behind.is_none() {
                 draws += self.front_draw(&mut rp, p, slot, t.pipelines);
             }
@@ -2240,8 +2405,10 @@ impl Renderer {
     /// What lies over the world: the overlays, then the front items and their faces, the see-through ones last.
     fn front_draw(&self, rp: &mut wgpu::RenderPass<'_>, p: &Prepared, slot: u64, t: Target) -> u32 {
         let pl = &self.shaders.scene[&t];
-        let n = self.overlay_draw(rp, p, pl) + self.items_draw(rp, p, t, 3..=3) + self.faces_draw(rp, p, pl, true);
-        n + self.list_draw(rp, &p.blended[1], slot, t)
+        let mut n = self.overlay_draw(rp, p, pl) + self.items_draw(rp, p, t, 3..=3, Go::Rest);
+        n += p.goes().iter().map(|go| self.items_draw(rp, p, t, 3..=3, *go)).sum::<u32>();
+        n += self.faces_draw(rp, p, t, true);
+        n + self.list_draw(rp, &p.blended[1], slot, t, Go::Rest)
     }
 
     /// Begin a scene pass into `t`, its groups 0 and 1 bound. `clear`: the sky to start from, or `None` to go on from
@@ -2292,6 +2459,7 @@ impl Renderer {
         p: &Prepared,
         t: Target,
         passes: std::ops::RangeInclusive<u8>,
+        go: Go,
     ) -> u32 {
         let mut draws = 0;
         let pl = &self.shaders.scene[&t];
@@ -2300,7 +2468,7 @@ impl Renderer {
             let mesh = &self.meshes[mesh].full;
             let pipeline = match pass {
                 0 | 3 => {
-                    draws += self.look_draw(rp, t, *look, mesh, instances.clone());
+                    draws += self.look_draw(rp, t, (*look, go), mesh, instances.clone());
                     continue;
                 }
                 1 => &pl.ghost,
@@ -2314,14 +2482,20 @@ impl Renderer {
     }
 
     /// The faces on the front items, or on the rest.
-    fn faces_draw(&self, rp: &mut wgpu::RenderPass<'_>, p: &Prepared, pl: &ScenePipelines, front: bool) -> u32 {
-        let mut draws = 0;
+    fn faces_draw(&self, rp: &mut wgpu::RenderPass<'_>, p: &Prepared, t: Target, front: bool) -> u32 {
+        let pl = &self.shaders.scene[&t];
+        let fading = self.shaders.fading.get(&t.fading(true));
+        let (mut draws, mut fades) = (0, false);
         for f in p.faces.iter().filter(|f| f.front == front) {
             if draws == 0 {
                 let m = &self.meshes[&MeshKey::Square(false)].full;
                 rp.set_pipeline(&pl.face);
                 rp.set_vertex_buffer(0, m.vb.slice(..));
                 rp.set_index_buffer(m.ib.slice(..), wgpu::IndexFormat::Uint32);
+            }
+            if f.fades != fades {
+                fades = f.fades;
+                rp.set_pipeline(fading.filter(|_| fades).map_or(&pl.face, |f| &f.face));
             }
             rp.set_bind_group(2, crate::faces::FaceGpu::bind(&self.images, f.texture), &[]);
             rp.draw_indexed(0..6, 0, f.instance..f.instance + 1);
@@ -2540,6 +2714,16 @@ struct DrawFace {
     texture: usize,
     instance: u32,
     front: bool,
+    fades: bool,
+}
+
+/// Which of a picture's things a go over them draws. Solid surfaces with a player's shader have two of their own: the
+/// depth of all, and then what can be seen of them (custom.rs).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Go {
+    Rest,
+    Depth,
+    Color,
 }
 
 /// Instances of one mesh drawn together.
@@ -2580,6 +2764,19 @@ struct Prepared {
     fog_density: f32,
     lights: FrameLights,
     shadows: bool,
+    /// [`Scene::time`].
+    time: f32,
+    /// What the fades go by.
+    clock: f32,
+    /// The looks in it with a player's shader.
+    custom: Vec<u32>,
+}
+
+impl Prepared {
+    /// The goes after [`Go::Rest`]: none if nothing here has a player's shader.
+    fn goes(&self) -> &'static [Go] {
+        if self.custom.is_empty() { &[] } else { &[Go::Depth, Go::Color] }
+    }
 }
 
 /// A headset's swapchain images for one frame (xr.md 4.2): two array layers each, left eye first.
@@ -2978,7 +3175,7 @@ pub(crate) const FACE_ROUGHNESS: f32 = 0.9;
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::shaders::Sources;
+    use crate::shaders::{Sources, Variant};
 
     fn winding_outward(Made { v, i: idx, .. }: Made) {
         let mut checked = 0;
@@ -3038,12 +3235,14 @@ pub(crate) mod tests {
             naga::back::spv::write_vec(&m, &info, &naga::back::spv::Options::default(), None).map_err(|e| e.to_string())
         };
         let base = naga::valid::Capabilities::default();
-        assert!(!compile(&Sources::default().scene_source(false), base).expect("single-view").is_empty());
-        let mv = Sources::default().scene_source(true);
-        assert!(!compile(&mv, base | naga::valid::Capabilities::MULTIVIEW).expect("multiview").is_empty());
+        let mv = Sources::default().scene_source(Variant { multiview: true, fades: false });
         assert!(compile(&mv, base).is_err(), "the multiview variant does not use view_index");
-        for (multiview, caps) in [(false, base), (true, base | naga::valid::Capabilities::MULTIVIEW)] {
-            assert!(!compile(&Sources::default().mapped_source(multiview), caps).expect("materials").is_empty());
+        for v in Variant::ALL {
+            let caps = if v.multiview { base | naga::valid::Capabilities::MULTIVIEW } else { base };
+            for source in [Sources::default().scene_source(v), Sources::default().mapped_source(v)] {
+                assert!(!compile(&source, caps).unwrap_or_else(|e| panic!("{v:?}: {e}")).is_empty());
+                assert_eq!(source.contains("left_out(i.on"), v.fades, "only what fades has holes");
+            }
         }
         assert!(!compile(&Sources::default().depth_copy, base).expect("depth resolve").is_empty());
     }

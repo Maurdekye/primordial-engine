@@ -45,6 +45,7 @@ pub mod saved;
 pub mod saved_scripts;
 pub mod savelog;
 pub mod script;
+pub mod shader;
 mod source;
 mod stones;
 pub mod switch;
@@ -66,7 +67,7 @@ pub use read::{ObjectInfo, Value, WorldSnapshot};
 pub use removal::Removal;
 pub use replica::{GRAVITY, Settings};
 pub use script::{
-    BuildFailure, EngineComponent, LogicReport, ModuleRow, PendingCommit, PerPlayerDrop, PinDrop, RekeyReport,
+    BuildFailure, EngineComponent, LogicReport, Loss, ModuleRow, PendingCommit, PerPlayerDrop, PinDrop, RekeyReport,
     VoidKind, script_component_id,
 };
 pub use stones::Stones;

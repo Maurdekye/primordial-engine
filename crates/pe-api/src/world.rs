@@ -178,6 +178,8 @@ impl WorldView {
         let transform = c == pe_sim::ComponentId::TRANSFORM;
         let desc = self.snap.component_desc(c)?;
         let is_f32 = |name: &str| desc.fields().iter().any(|f| f.name == name && f.kind == pe_sim::FieldKind::F32);
+        let is_shader =
+            |name: &str| desc.fields().iter().any(|f| f.name == name && f.link == Some(pe_sim::LinkType::Shader));
         let is_colour = |name: &str| desc.fields().iter().any(|f| f.name == name && f.color.is_some());
         let mut out = BTreeMap::new();
         for (name, v) in rows {
@@ -196,6 +198,11 @@ impl WorldView {
                         vs.iter().filter_map(|x| if let Value::F(f) = x { Some(*f as f32) } else { None }).collect();
                     crate::colour::decode(&c)
                 }
+                // As `set` takes it.
+                (Value::Hash(h), _) if is_shader(&name) => match h.0 {
+                    a if a == [0; 32] => Json::Null,
+                    a => json!(crate::resolve::asset_text(&a)),
+                },
                 _ => value_json(&v, is_f32(&name)),
             };
             if transform

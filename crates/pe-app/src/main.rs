@@ -422,6 +422,17 @@ fn meshes() -> &'static pe_app::look::MeshStore {
     MESHES.get_or_init(Default::default)
 }
 
+/// Players' shaders, one per process as its renderer is: from the blobs of the world being drawn, by the program beside this
+/// one, with notes beside the settings.
+fn player_shaders() -> &'static pe_app::player_shaders::PlayerShaders {
+    use pe_app::player_shaders::{PlayerShaders, Programs, Whose};
+    static SHADERS: OnceLock<PlayerShaders> = OnceLock::new();
+    SHADERS.get_or_init(|| {
+        let notes = pe_app::settings::default_settings_path().ok().map(|p| p.with_file_name("shaders.txt"));
+        PlayerShaders::new(meshes().clone(), Programs::here(), notes, Whose::from_env(), settings().clone())
+    })
+}
+
 /// A presenter drawing by `drawn_time`, showing the simulation's status line (a join's catch-up), in the home's
 /// misty light, entering each world from the white void, drawing mesh shapes from the world's blobs and players as
 /// the fox.
@@ -445,6 +456,7 @@ fn presenter(
     // Where this machine's local scripts place objects in the picture.
     p.set_placements(pe_app::local_scripts::placements);
     p.set_face_source(Arc::new(pe_app::picture::Faces::new(meshes().clone(), hidden())));
+    p.set_custom_source(Arc::new(player_shaders().clone()));
     // Every player as the fox (render.md 8.5); in a headset you see your own, headless.
     p.set_avatars(true);
     // PE_HAND_SPHERES=1 keeps the hand spheres on the foxes' hands (a debug view).
@@ -798,6 +810,11 @@ fn load_settings() -> pe_app::settings::Settings {
 }
 
 fn main() {
+    // Not a game at all: the trial of a player's shader, which the game starts (pe_app::shader_trial).
+    let mut args = std::env::args().skip(1);
+    if args.next().as_deref() == Some(pe_app::shader_trial::FLAG) {
+        std::process::exit(pe_app::shader_trial::serve(args.next().as_deref()));
+    }
     let mut options = options();
     if options.safe_mode
         && (options.alone || options.preset.is_some() || matches!(options.shared, Some(Shared::Join(_))))
@@ -1008,6 +1025,7 @@ fn main() {
         agents: options.mcp_pipe || options.mcp_http,
         access: agents.clone(),
         sound,
+        shaders: pe_app::player_shaders::Whose::from_env() != pe_app::player_shaders::Whose::Nobodys,
         settings: settings().clone(),
     });
     // The local player's hands (app.md 3, step 2): VR's ring while an XR session runs, the desktop hand otherwise.
@@ -1158,6 +1176,7 @@ fn main() {
         voice: voice_attach,
         invite: Default::default(),
         meshes: meshes().clone(),
+        shaders: Some(player_shaders().clone()),
         away_notes: Default::default(),
         present: true,
         presence: Default::default(),
@@ -1247,6 +1266,7 @@ fn main() {
         #[cfg(all(feature = "steam-audio-trial", target_arch = "x86_64", any(windows, target_os = "linux")))]
         drop(audio_trial);
         close_captures(&quit_captures);
+        player_shaders().close();
         // (Q6) Browses end, and their endpoint with them, before the sessions stop.
         if let Some(b) = pe_app::browsing::installed() {
             b.stop();

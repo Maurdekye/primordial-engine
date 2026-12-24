@@ -1067,10 +1067,11 @@ pub(crate) fn item_at(id: ObjectId) -> Option<u32> {
     u32::try_from(id.to_u128().checked_sub(1)?).ok()
 }
 
-/// The rows a material is, whose `Material` row is `row`: that and the inputs of the shader it uses.
+/// The rows a material is, whose `Material` row is `row`: that and the built-in shader's inputs, which stand for a
+/// player's shader where it can't be drawn. (A player's shader's own inputs go with the scripts' rows.)
 fn material_rows(row: &[u8]) -> Option<Vec<ComponentId>> {
-    let m: Material = bytemuck::try_pod_read_unaligned(row).ok()?;
-    Some(if m.shader == [0; 32] { vec![ids::MATERIAL, ids::STANDARD] } else { vec![ids::MATERIAL] })
+    bytemuck::try_pod_read_unaligned::<Material>(row).ok()?;
+    Some(vec![ids::MATERIAL, ids::STANDARD])
 }
 
 /// Calls `f` on each row content has a description of.

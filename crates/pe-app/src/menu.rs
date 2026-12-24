@@ -356,6 +356,8 @@ pub mod id {
     pub const AGENTS: u32 = 115;
     pub const DISPLAY: u32 = 116;
     pub const SYSTEM: u32 = 117;
+    /// Players' shaders on or off (crate::player_shaders).
+    pub const SHADERS: u32 = 118;
     /// The VR program: the system's default, then one for each on this PC (`launch::MAX_PROGRAMS`).
     pub const RUNTIME: u32 = 120;
 }
@@ -604,6 +606,7 @@ fn button_name(b: u32) -> String {
         id::SOUND_SWITCH => "Game sound".into(),
         id::LOGS => "Open the logs folder".into(),
         id::AGENTS => "Agent access".into(),
+        id::SHADERS => "Players' shaders".into(),
         b if crate::launch::is_runtime(b) => format!("VR program {}", b - id::RUNTIME),
         id::SETTINGS_BACK => "Back to Configuration".into(),
         b if (id::RESIM..id::RESIM + crate::resimview::Part::ALL.len() as u32).contains(&b) => {
@@ -3257,6 +3260,7 @@ mod tests {
             agents: true,
             access: Default::default(),
             sound: true,
+            shaders: true,
         });
         launch.set_headset(true);
         let (tx, rx) = std::sync::mpsc::channel();

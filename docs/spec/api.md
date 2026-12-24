@@ -470,14 +470,16 @@ same frame together.
 | `duplicate` | A copy-on-write copy of a subtree, new ids over the same records ("b, 1 always", R11 rulings; file 11, 3.2). Bulk (S6 v1.11): `where` (with `max`) names many sources, `count` makes that many copies of each (default 1, at most 1000), and `step` (metres, in the source's parent's frame) places copy k at the source plus k steps | `protected` for a non-owner (V1). `as` names a single copy only. Without `step`, a copy sits where its source does. Past the world's limits (its shapes, 520 in M1) the whole change is refused as `too_large` |
 | `delete` | An object and its subtree | Plain Delete unlinks a linked script (R11 rulings) |
 | `code` | The logic edit of U1 (section 7) | |
-| `remove_script` | Takes a script and its data out of the domain (section 7) | Alone in its change |
+| `shader` | Commits a player's shader (section 7) | One commit in a change, of a script or a shader |
+| `remove_script` | Takes a script or a shader and its data out of the domain (section 7) | Alone in its change |
 
 How they map onto pe-world's ops (world-model.md 7.1): `create` is `Create`, or with a `template` a `Copy` of the
 template object (templates are objects under a `Templates` root) followed by its `set`s; `set` is `SetField` per
 field; `add` is `SetRow` (with a row `Version` precondition unless `replace`); `remove` is `RemoveRow`; `reparent` is `Reparent` with `keep_world` from `keep`;
 `duplicate` is `Copy`; `delete` is `Delete`; `code` is the `Register` and `CommitScript` pe-logic builds (section
 7). Default and explicit `if_version`s become `ObjectVersion` preconditions in the payload's precondition list;
-`$ref`s become `New(k)` targets.
+`$ref`s become `New(k)` targets. `shader` is the `CommitShader` of the block this machine's reader makes (7.2), and a
+`Material.shader` set to its `$name` is a `SetAsset`, since the new id follows from the signed entry.
 
 - **`add` never replaces by surprise** (S6 v1.10; F6 of the M1 redo, coordinator after
   @astra-deliberator and @fable-reviewer). `add` writes a whole row: the fields given, every other field zero, or
@@ -986,6 +988,36 @@ WS-logic (@iter-bench) owns what a script is, how it compiles and how it runs (`
     - **`watch` and `history`** tell what it took (5.4).
   - **While a domain's scripts are held back** (world-model.md 7.9b), every `code` op is refused as `not_permitted` before
     its build. An admin starts them by removing the `ScriptsHeld` component from `/World settings`.
+- **The `shader` op** (S6 v1.27; world-model.md 7.9c): `{"op": "shader", "id": "$water" | "a:…", "name": "Water",
+  "source": "<WGSL>", "if_version": "v:…"}` commits a player's shader.
+  - **It takes effect with its entry.** Nobody votes, so there's no `activated` to wait for, and the outcome's `scripts`
+    has its id and version. A `code` op's does too. Both follow from the signed entry, so an answer with
+    `wait: "none"`, or whose wait ran out, leaves `scripts` empty; `world_schema` without a type then lists the component
+    with its script's full id (`Water@a:…`). In a dry run they are provisional, as `created` is.
+  - **It doesn't wait for a player who joins,** as a `code` op does: they have nothing to build.
+  - **`name`** is the name of the component its inputs are in, letters, digits and `_`. A new shader needs one; a later
+    version keeps the old one if it's left out.
+  - **An object uses it** through its `Material`: `set` `Material.shader` to its id, or in the same change to its `$name`.
+    A query gives the id in the same form, and `null` is the engine's own. Its inputs are then the fields of its component
+    on that object (`Water.speed`), put there by an `add` after the commit has applied; without one they have their defaults.
+  - **The text is read before anything is submitted** (7.2). What is wrong with it refuses the op as `compile`, with one
+    diagnostic of kind `shader` that has the line and the column. There's no check tool of its own: a dry run reads it the
+    same way.
+  - **What a new version takes from objects** is in the outcome's `notes`, dry or live: each input that is gone or has
+    another type, if some object had a value there that isn't the default.
+  - **The caller's own next edit isn't stale because of it.** A new version changes the version of every object with its
+    inputs. The caller's table takes the new one of each it had read as it was just before, as after a removal (above). A
+    local script's commit does the same.
+  - **How a text is written** is in `world_schema {"type": "Material.shader"}`: that one field, and `guide`, the rules with
+    an example and the authors' helpers (7.2). It isn't in the answer for `Material`, which most ask for to change a
+    colour, and the field's description and the refusals say where it is. It belongs to the build and not to the world, so
+    `since` never makes it `unchanged`. No other `Component.field` is a type.
+  - **`if_version`** is as for `code`. A script can't become a shader, or a shader a script (`invalid`).
+  - **Taking one out** is `remove_script`.
+  - **Whether it is seen here:** an object of a query whose `Material` names a player's shader has `shader_not_drawn` while
+    this machine shows the material's plain values instead, with the reason in a sentence: drawing them is switched off,
+    the shader is still being tried on this graphics card, it failed or was too slow there, or nothing that has it was in
+    view yet. It is this machine's alone, as `scripts_not_running` is, and doesn't say that the player hides its maker.
 - **Compiling is checked once, at submission.** The author's machine compiles and validates before it submits; a
   failure refuses the `code` op as `compile`, with the diagnostics (a margin, 7.1, is named as such), and no entry
   is made. Once the entry exists, its
@@ -1091,6 +1123,21 @@ pub enum BuildRefused {
   otherwise leave a good commit `unattested` at D).
   Step 2 drains it ahead of the backstop's re-sends and fresh changes: an attestation has a deadline, and nothing an
   API change depends on is a machine entry, so moving them up breaks no order.
+
+### 7.2 The shader port
+
+`pe_api::shaders::Shaders`, given at `Api::with_shaders`, is pe-api's handle to the program that reads players' shaders.
+pe-app implements it over pe-shader, whose `pe-shader-read` runs in a sandbox with little memory and time: pe-api and the
+game never read a stranger's text themselves.
+
+- **`read(name, text)`** gives the block a commit carries (world-model.md 7.9c), or `Text { line, column, what }`, which
+  refuses the op as `compile`. It blocks, for well under a second as a rule and 10 s at most.
+  One text is read at a time, so a call waits for those before it too, and the change's `timeout` doesn't count here.
+- **`Unavailable(why)`** says nothing about the text: the program isn't there, or didn't answer in time. The call fails as
+  `unavailable`, never `compile`. So does one on a machine without the port.
+- **`committed(block)`** tells pe-app that a commit of the block was submitted here.
+- **`guide()`** gives the text for `Material.shader` (7), or none where no shader can be read.
+- **`not_drawn(version)`** gives the reason for `shader_not_drawn` (7), or none while the shader is drawn.
 
 ## 8. `view_capture`
 
@@ -1559,6 +1606,9 @@ advice):
     `Outcome.notes: Vec<String>`, left out when empty (5.3.2).
   - **S6 v1.26** (the user's ruling on what is switched off, 2026-12-24): `include_disabled` on `Query`, `Target`, `Filter`
     and `HistoryQuery`, and `ObjectView.off` and `.off_components` (5.2).
+  - **S6 v1.27** (players' shaders, @shader-lang; reviewer @api-eng): `Op::Shader { id, if_version, name, source }` and
+    `DiagnosticKind::Shader` (7, 7.2). `Material.shader` is read and set as `"a:…"`, no longer as bare hex.
+    `ObjectView.shader_not_drawn: Option<String>` and `Schema::Type.guide: Option<String>` (7).
 
 ## 12. Open points, and whose they are
 

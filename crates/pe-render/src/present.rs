@@ -256,6 +256,7 @@ pub struct Presenter {
     /// Where local scripts place objects in the picture (crate::placements).
     placements: Option<crate::placements::PlacementsSource>,
     face_source: Option<Arc<dyn crate::faces::FaceSource>>,
+    custom_source: Option<Arc<dyn crate::custom::CustomSource>>,
     /// The players' foxes (render.md 8.5), when the app draws them ([`Presenter::set_avatars`]).
     avatars: Option<crate::avatars::Avatars>,
     #[cfg(feature = "audio-trial")]
@@ -329,6 +330,7 @@ impl Presenter {
             own_looks: None,
             placements: None,
             face_source: None,
+            custom_source: None,
             #[cfg(feature = "audio-trial")]
             audio_observer: None,
         }
@@ -388,6 +390,15 @@ impl Presenter {
     /// Where the images on objects come from (faces.rs), handed on as [`Presenter::set_mesh_source`]'s is.
     pub fn set_face_source(&mut self, source: Arc<dyn crate::faces::FaceSource>) {
         self.face_source = Some(source);
+    }
+
+    /// Where players' shaders come from (custom.rs), handed on as [`Presenter::set_mesh_source`]'s is.
+    pub fn set_custom_source(&mut self, source: Arc<dyn crate::custom::CustomSource>) {
+        self.custom_source = Some(source);
+    }
+
+    pub fn custom_source(&self) -> Option<Arc<dyn crate::custom::CustomSource>> {
+        self.custom_source.clone()
     }
 
     pub fn face_source(&self) -> Option<Arc<dyn crate::faces::FaceSource>> {

@@ -609,6 +609,8 @@ pub(crate) fn desc_bytes(d: &ComponentDesc) -> Vec<u8> {
         b.extend_from_slice(&f.count.to_le_bytes());
         lp(&mut b, f.note().as_bytes());
     }
+    // Only a description with a default says one, so every other one's bytes and hash are what they were.
+    b.extend_from_slice(d.default_row().unwrap_or(&[]));
     b
 }
 

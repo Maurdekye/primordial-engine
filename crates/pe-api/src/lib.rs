@@ -17,6 +17,7 @@
 //! - `builds`: the build port pe-app gives pe-api over the machine's build service (spec 7.1).
 //! - `children`: which children of an object a caller knows of, for its deletes (spec 4.2).
 //! - `pages`: the worlds that lists are being read from, page by page (spec 5.2).
+//! - `shaders`: the port to the program that reads players' shaders (spec 7.2).
 //! - `resend`: the re-send backstop's work on one transaction (spec 9.4); its state is in `changes`.
 
 pub mod api;
@@ -40,6 +41,7 @@ pub mod removal;
 pub mod resend;
 pub mod resolve;
 pub mod schema;
+pub mod shaders;
 pub mod stream;
 pub mod strict;
 pub mod versions;

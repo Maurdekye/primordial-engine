@@ -256,9 +256,9 @@ fn fixture_roots_are_pinned_and_the_root_with_nothing_given_is_the_root() {
     // All of them at once, so a change that moves them shows every new value.
     let mut moved = Vec::new();
     for (name, w, pinned) in [
-        ("ball pit", &pit, "7980862ab03c01f51d9c1ddfbc73e85323cfb670e0098a33e59970b980559095"),
-        ("five kinds", &five, "25277b15544e2d847e5e33a014f10a4ebb2076b59109592288a87aa42d68245e"),
-        ("plane", &plane, "812d4e7dc55cde4ede7af34ea3d07746258b27d4a5831a455460e111d1252983"),
+        ("ball pit", &pit, "7689eb9c6e421b39fc7b9f7aec3ec68ca31a145e4bc5747dd36720ca00d16810"),
+        ("five kinds", &five, "b80719d7cee096b71cdbb51dcdc292b561e2f91d821a6700e36e7b1a0f2cf857"),
+        ("plane", &plane, "35edf55dc893b9960db298cc72bd786bddb3caaada8067a59a6d49ef5eead571"),
     ] {
         let root = w.root_hash(D).to_string();
         if root != pinned {

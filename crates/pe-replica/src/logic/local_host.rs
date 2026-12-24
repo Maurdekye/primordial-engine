@@ -19,7 +19,7 @@ use pe_sim::{SimStore, Transform};
 use pe_world::WorldSnapshot;
 use pe_world::script::AssetId;
 
-use super::super::ScriptRow;
+use super::super::{Modules, ScriptRow};
 use super::{Binding, LogicRunner, ModuleInbox, View, table_with};
 use crate::local_values::{Field, SharedValues, lock};
 
@@ -277,7 +277,7 @@ impl LocalHost {
         self.refused.retain(|a, _| listed(a));
         self.waiting.clear();
         for row in &rows {
-            let want = self.modules.binding(row, Some(world.modules()));
+            let want = self.modules.binding(row, Some(Modules::new(world.modules(), world.idle_scripts())));
             if self.bound.get(&row.asset) == Some(&want)
                 || self.refused.get(&row.asset).is_some_and(|(was, _)| *was == want)
             {
@@ -288,11 +288,14 @@ impl LocalHost {
                 self.logic.remove(Hash(row.asset));
             }
             let registry = world.store().registry();
-            let bound = self.modules.parts(row, Some(world.modules()), registry).and_then(|p| {
-                let key = Hash(row.asset);
-                (self.logic.bind(key, p.script, p.manifest, &p.own, p.tag, &table_with(&p.others), registry))
-                    .map_err(|e| (e.0, true))
-            });
+            let bound = self
+                .modules
+                .parts(row, Some(Modules::new(world.modules(), world.idle_scripts())), registry)
+                .and_then(|p| {
+                    let key = Hash(row.asset);
+                    (self.logic.bind(key, p.script, p.manifest, &p.own, p.tag, &table_with(&p.others), registry))
+                        .map_err(|e| (e.0, true))
+                });
             match bound {
                 Ok(()) => {
                     self.logic.set_activated(Hash(row.asset), row.activated, row.guest);

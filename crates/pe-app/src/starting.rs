@@ -121,6 +121,10 @@ impl Starting {
         self.entries.retain(|a, e| idle.get(a).is_some_and(|i| i.v() == e.source));
         let turn = STAGGER * place;
         for (a, i) in idle {
+            // A shader isn't started: it's there as soon as the domain is.
+            if i.kind == pe_world::script::Kind::Shader {
+                continue;
+            }
             // One that a commit made here is its author's to try again, unless someone asks.
             if i.version != GENESIS && !self.asked.contains(a) {
                 continue;
@@ -179,7 +183,7 @@ impl Starting {
     pub fn built(&mut self, snap: &WorldSnapshot, a: AssetId, built: Result<Module, String>) {
         let (Some(e), Some(i)) = (self.entries.get_mut(&a), snap.idle_scripts().get(&a)) else { return };
         match built {
-            Ok(m) if m.components == i.components && m.local == i.local => e.built = Some(m),
+            Ok(m) if m.components == i.components && pe_world::script::Kind::of(m.local) == i.kind => e.built = Some(m),
             Ok(_) => e.gave_up = Some("this version of the game reads its data differently".into()),
             Err(why) => e.gave_up = Some(why),
         }
@@ -209,7 +213,8 @@ impl Starting {
         if snap.scripts_held().is_some() {
             let why = "this domain was opened without its scripts";
             let held = |a: &AssetId| Waiting { script: *a, why: why.to_string(), gave_up: false };
-            return snap.idle_scripts().keys().map(held).collect();
+            let scripts = snap.idle_scripts().iter().filter(|(_, i)| i.kind != pe_world::script::Kind::Shader);
+            return scripts.map(|(a, _)| held(a)).collect();
         }
         let waiting = |(a, e): (&AssetId, &Entry)| {
             let starting = snap.pending().get(a).is_some_and(|p| p.void.is_none());
@@ -393,8 +398,16 @@ mod tests {
             let v = Hash(BlobRef::of(&archive).hash);
             w.set_steps_before(1_000);
             let ran = Some(Ran { born: 7, changed: 9 });
-            w.add_idle_script(ASSET, source, false, &[tag_desc(&v)], &[], ran, pe_world::script::Author::LOGIC)
-                .unwrap();
+            w.add_idle_script(
+                ASSET,
+                source,
+                pe_world::script::Kind::Shared,
+                &[tag_desc(&v)],
+                &[],
+                ran,
+                pe_world::script::Author::LOGIC,
+            )
+            .unwrap();
             let members = order.map(|i| EntryBuilder::new(&keys, i));
             Fx { w, members, keys: order.map(|i| keys.key(i)), v, frame: 1 }
         }
@@ -611,7 +624,7 @@ mod tests {
         let own = pack_source(&[("src/lib.rs", b"// a guest's\n".as_slice())]).unwrap();
         let (own, v) = (f.w.blobs().put(&own), Hash(BlobRef::of(&own).hash));
         assert_ne!(own, source);
-        f.w.add_idle_script([6; 32], own, false, &[tag_desc(&v)], &[], None, by).unwrap();
+        f.w.add_idle_script([6; 32], own, pe_world::script::Kind::Shared, &[tag_desc(&v)], &[], None, by).unwrap();
         s.look(&f.snap(), 0, now);
         assert!(s.next(&f.snap(), f.keys[1], false, now).is_none(), "not asked");
         s.again([6; 32], now);

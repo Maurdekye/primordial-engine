@@ -1304,7 +1304,7 @@ mod tests {
         c.scripts.scripts.push(SavedScript {
             asset: [5; 32],
             source,
-            local: false,
+            kind: crate::script::Kind::Shared,
             components: vec![tag_desc(&Hash(source.hash))],
             declared: Vec::new(),
             ran: Some(Ran { born: 7, changed: 9 }),

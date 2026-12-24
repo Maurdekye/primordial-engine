@@ -91,6 +91,12 @@ impl WorldSnapshot {
         self.world.idle_scripts()
     }
 
+    /// The commits that took effect in their own entry since the last step, with what each one's re-key did: after a dry run,
+    /// its own.
+    pub fn just_committed(&self) -> &[(crate::script::AssetId, Version, Option<crate::script::RekeyReport>)] {
+        &self.world.local_commits
+    }
+
     /// Whether the world has script `a` in any state: running, waiting, idle, or the record of a voided commit.
     pub fn has_script(&self, a: &crate::script::AssetId) -> bool {
         self.world.listed(a)
@@ -173,6 +179,11 @@ impl WorldSnapshot {
     /// [`WorldSnapshot::per_player`], to keep without the rest of the snapshot.
     pub fn per_player_shared(&self) -> &Arc<crate::per_player::Tables> {
         &self.world.per_player
+    }
+
+    /// [`WorldSnapshot::idle_scripts`], to keep: the same one means that none came, went or changed.
+    pub fn idle_shared(&self) -> &Arc<BTreeMap<crate::script::AssetId, crate::script::IdleScript>> {
+        &self.world.idle
     }
 
     pub fn exists(&self, id: ObjectId) -> bool {

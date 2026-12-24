@@ -533,6 +533,7 @@ impl Builder<'_> {
             children,
             scripts_not_running: vec![],
             driven: vec![],
+            shader_not_drawn: None,
         }))
     }
 }

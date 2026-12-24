@@ -6,10 +6,11 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use pe_core::{EntryRef, Hash, MemberKey, ObjectId};
+use pe_core::{MemberKey, ObjectId};
 use pe_seams::Version;
 use pe_sim::ComponentId;
 
+use crate::apply::node_version;
 use crate::components::ids;
 use crate::script::{AssetId, PerPlayerDrop, PinDrop, TAG_NAME};
 use crate::world::World;
@@ -24,7 +25,7 @@ pub struct Removal {
     /// The live objects that go: they have data of the script, and without it no row but the size every object has, and
     /// no child that stays.
     pub gone: Vec<ObjectId>,
-    /// The objects someone else protects that would lose data that isn't all zeros, deleted ones too, or that would go.
+    /// The objects someone else protects that would lose data that isn't as a new row starts, deleted ones too, or that would go.
     /// For a guest (7.8a), those that somebody else made and that would go, too. With one of these, only an admin may
     /// remove the script.
     pub protected: Vec<ObjectId>,
@@ -54,6 +55,13 @@ impl World {
         self.listed(a) || self.script_ids.values().any(|x| x == a)
     }
 
+    /// Whether `a` is or was a shader ([`crate::script::Kind::Shader`]): every version of a script registered a tag, and no
+    /// shader's did. `None` for one the world never had.
+    pub(crate) fn was_shader(&self, a: &AssetId) -> Option<bool> {
+        let types = self.types_of(a);
+        (!types.is_empty()).then(|| !types.iter().any(|&c| self.is_tag(c)))
+    }
+
     /// What removing script `a` would do if `who` asked for it. `None` for a script the world doesn't have. Pure: a dry
     /// run shows it, and the edit applies the same.
     pub fn removal(&self, a: &AssetId, who: MemberKey) -> Option<Removal> {
@@ -64,8 +72,11 @@ impl World {
         let reg = self.store.registry();
         let is_tag = |c: ComponentId| reg.get(c).is_some_and(|d| d.name() == TAG_NAME);
         let (mut data, mut marked, mut loses) = (Vec::new(), Vec::new(), BTreeSet::new());
+        // Nobody set what is still as a new row starts: all zero, or a shader's defaults.
+        let new_row = |c: ComponentId| reg.get(c).map(|d| d.new_row());
         // What its links last saw (logic.md 3.7) goes too, but it is no data of anybody's.
         for &c in types.iter().filter(|&&c| !self.is_marks(c)) {
+            let new = new_row(c);
             for (o, row) in self.store.rows(c) {
                 if self.store.recording() {
                     self.store.note(pe_sim::StoreRead::Row(c, o));
@@ -75,7 +86,7 @@ impl World {
                     continue;
                 }
                 data.push(o);
-                if row.iter().any(|&b| b != 0) {
+                if new.as_deref() != Some(row) {
                     loses.insert(o);
                 }
             }
@@ -99,7 +110,7 @@ impl World {
             protected.extend(gone.iter().filter(|&&o| self.store.node(o).creator != who));
         }
         for (o, stone) in self.tombstones.with(&types) {
-            let lost = |(c, row, _): &(ComponentId, Vec<u8>, _)| types.contains(c) && row.iter().any(|&b| b != 0);
+            let lost = |(c, row, _): &(ComponentId, Vec<u8>, _)| types.contains(c) && new_row(*c).as_ref() != Some(row);
             if stone.rows.iter().any(lost) && others(self.stone_protected_by(o)) {
                 protected.insert(o);
             }
@@ -189,11 +200,7 @@ impl World {
         let mut was: Vec<ObjectId> = plan.data.iter().chain(&plan.marked).chain(&listed).copied().collect();
         was.sort_unstable();
         was.dedup();
-        let version_of = |o| {
-            let n = self.store.node(o);
-            (o, Version { entry: EntryRef(Hash(n.version_entry)), op: n.version_op })
-        };
-        let was = was.into_iter().map(version_of).collect();
+        let was = was.into_iter().map(|o| (o, node_version(&self.store.node(o)))).collect();
         for &o in plan.data.iter().chain(&plan.marked).chain(&listed) {
             self.touch(o, version);
         }

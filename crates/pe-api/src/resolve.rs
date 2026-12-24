@@ -115,6 +115,13 @@ pub enum ROp {
         /// The caller agreed that the commit may turn a shared script local (logic.md 7.1 point 5).
         confirm_local: bool,
     },
+    /// A commit of a player's shader (api.md 7).
+    Shader {
+        script: Script,
+        if_version: Option<Version>,
+        name: Option<String>,
+        source: String,
+    },
     /// Add (`on`) or remove a script's tag on one object (api.md 7's attach and detach).
     Tag {
         script: Script,
@@ -258,6 +265,24 @@ struct Ctx<'a> {
 }
 
 impl Ctx<'_> {
+    /// The script or shader that op `i` commits to. One commit per change: pe-world takes one per entry (world-model.md
+    /// 7.9).
+    fn commits(&mut self, i: usize, id: &pe_seams::world_api::ScriptRef) -> Result<Script, Box<Refusal>> {
+        if self.ops.iter().any(|o| matches!(o, ROp::Code { .. } | ROp::Shader { .. })) {
+            return Err(refusal(RefusalCode::Invalid, i, "A change commits at most one script or shader; split it."));
+        }
+        if !id.0.starts_with('$') {
+            return Ok(Script::Existing(script_id(i, &id.0)?));
+        }
+        // A new one: a $ref this op introduces; its id is derived from the entry (api.md 7).
+        if id.0.len() < 2 || self.refs.contains_key(&id.0) || self.scripts.contains_key(&id.0) {
+            return Err(refusal(RefusalCode::InChange, i, format!("{} is already used in this change.", id.0)));
+        }
+        let k = self.scripts.len() as u32;
+        self.scripts.insert(id.0.clone(), k);
+        Ok(Script::New(k))
+    }
+
     fn obj(&self, i: usize, r: &ObjRef) -> Result<Obj, Box<Refusal>> {
         if let Some(name) = r.0.strip_prefix('$') {
             if self.scripts.contains_key(&r.0) {
@@ -831,25 +856,7 @@ pub fn resolve_tx(
                 }
             }
             Op::Code { id, if_version, source, attach, confirm_local } => {
-                // One commit per change: pe-world takes one `CommitScript` per entry (world-model.md 7.9).
-                if c.ops.iter().any(|o| matches!(o, ROp::Code { .. })) {
-                    return Err(refusal(RefusalCode::Invalid, i, "A change commits at most one script; split it."));
-                }
-                let script = if id.0.starts_with('$') {
-                    // A new script: a $ref this op introduces; its id is derived from the entry (api.md 7).
-                    if id.0.len() < 2 || c.refs.contains_key(&id.0) || c.scripts.contains_key(&id.0) {
-                        return Err(refusal(
-                            RefusalCode::InChange,
-                            i,
-                            format!("{} is already used in this change.", id.0),
-                        ));
-                    }
-                    let k = c.scripts.len() as u32;
-                    c.scripts.insert(id.0.clone(), k);
-                    Script::New(k)
-                } else {
-                    Script::Existing(script_id(i, &id.0)?)
-                };
+                let script = c.commits(i, id)?;
                 let if_version = if_version.clone().filter(|v| !v.is_any());
                 c.count += 1;
                 c.push(i, ROp::Code { script, if_version, source: source.clone(), confirm_local: *confirm_local })?;
@@ -858,6 +865,19 @@ pub fn resolve_tx(
                     c.count += 1;
                     c.push(i, ROp::Tag { script, target, on: true })?;
                 }
+            }
+            Op::Shader { id, if_version, name, source } => {
+                let script = c.commits(i, id)?;
+                if matches!(script, Script::New(_)) && name.is_none() {
+                    return Err(refusal(
+                        RefusalCode::Invalid,
+                        i,
+                        "Give a new shader a name: its inputs are set by it.",
+                    ));
+                }
+                let if_version = if_version.clone().filter(|v| !v.is_any());
+                c.count += 1;
+                c.push(i, ROp::Shader { script, if_version, name: name.clone(), source: source.clone() })?;
             }
             Op::Attach { script, to, mode: _ } | Op::Detach { script, from: to } => {
                 let on = matches!(op, Op::Attach { .. });
@@ -1324,8 +1344,15 @@ mod tests {
                 ROp::Tag { script: s, target: Obj::Existing(oid(10)), on: true },
             ]
         );
-        let two = json!([{"op": "code", "id": "$a", "source": ""}, {"op": "code", "id": "$b", "source": ""}]);
-        assert_eq!(resolve_tx(&m, &tx(two), &none).unwrap_err().op, Some(1));
+        let code = |id: &str| json!({"op": "code", "id": id, "source": ""});
+        let shader = |id: &str| json!({"op": "shader", "id": id, "name": "Water", "source": ""});
+        for two in [[code("$a"), code("$b")], [code("$a"), shader("$b")], [shader("$a"), shader("$b")]] {
+            assert_eq!(resolve_tx(&m, &tx(json!(two)), &none).unwrap_err().op, Some(1));
+        }
+        let unnamed = json!([{"op": "shader", "id": "$a", "source": ""}]);
+        assert_eq!(resolve_tx(&m, &tx(unnamed), &none).unwrap_err().code, RefusalCode::Invalid);
+        let later = resolve_tx(&m, &tx(json!([{"op": "shader", "id": a, "source": ""}])), &none).unwrap();
+        assert!(matches!(&later.ops[0], ROp::Shader { script: Script::Existing(_), name: None, .. }));
         // A mode is required.
         assert!(
             serde_json::from_value::<Transaction>(

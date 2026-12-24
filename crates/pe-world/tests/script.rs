@@ -14,8 +14,8 @@ use pe_world::edit::{Actor, AssetTarget, Op, Row, Target, Transaction};
 use pe_world::preset::home::{Home, home_on};
 use pe_world::savelog;
 use pe_world::script::{
-    Author, IdleScript, MARKS_NAME, MAX_REKEY_ROWS, MAX_SCRIPTS, ModuleRow, Ran, STOPS_NAME, TAG_NAME, attest_window,
-    pack_source, quorum, script_component_id, tag_desc,
+    Author, IdleScript, Kind, MARKS_NAME, MAX_REKEY_ROWS, MAX_SCRIPTS, ModuleRow, Ran, STOPS_NAME, TAG_NAME,
+    attest_window, pack_source, quorum, script_component_id, tag_desc,
 };
 use pe_world::tree::table;
 use pe_world::{
@@ -832,7 +832,8 @@ fn reopened() -> Fx {
     f.w.set_steps_before(1_000);
     let source = f.w.blobs().put(&archive(1));
     let ran = Some(Ran { born: 7, changed: 9 });
-    f.w.add_idle_script(asset(), source, false, &[tag_desc(&v_of(1)), blink(1)], &[], ran, Author::LOGIC).unwrap();
+    f.w.add_idle_script(asset(), source, Kind::Shared, &[tag_desc(&v_of(1)), blink(1)], &[], ran, Author::LOGIC)
+        .unwrap();
     ok(&run(&mut f.w, &mut f.a, &tx(vec![set(LAMP, tag(1), vec![]), set(LAMP, blink(1).id(), f32s(&[2.0, 0.5]))])));
     f
 }
@@ -873,7 +874,7 @@ fn a_first_version_goes_on_objects_in_the_edit_that_adds_it() {
     let commit_only = first(1, 1);
     ok(&run(&mut f.w, &mut f.a, &t));
     let idle = f.w.idle_scripts()[&asset()].clone();
-    assert_eq!((idle.v(), idle.ran, idle.local), (v_of(1), None, false));
+    assert_eq!((idle.v(), idle.ran, idle.kind), (v_of(1), None, Kind::Shared));
     assert_eq!(IdleScript::from_bytes(&idle.to_bytes()), Some(idle));
     assert!(f.w.modules().is_empty(), "nothing runs yet");
     ok(&run(&mut f.w, &mut f.b, &tx(vec![set(LAMP, blink(1).id(), f32s(&[3.0, 0.5]))])));
@@ -991,14 +992,14 @@ fn a_bad_saved_script_is_refused() {
     let source = f.w.blobs().put(&archive(2));
     let root = f.w.root();
     let (own, other) = ([tag_desc(&v_of(2)), blink(2)], [tag_desc(&v_of(2)), blink(1)]);
-    assert!(f.w.add_idle_script(asset(), source, false, &own, &[], None, Author::LOGIC).is_err());
-    assert!(f.w.add_idle_script([5; 32], source, false, &other, &[], None, Author::LOGIC).is_err());
+    assert!(f.w.add_idle_script(asset(), source, Kind::Shared, &own, &[], None, Author::LOGIC).is_err());
+    assert!(f.w.add_idle_script([5; 32], source, Kind::Shared, &other, &[], None, Author::LOGIC).is_err());
     assert_eq!(f.w.root(), root);
-    f.w.add_idle_script([5; 32], source, true, &own, &[], None, Author::LOGIC).unwrap();
-    assert!(f.w.idle_scripts()[&[5; 32]].local);
+    f.w.add_idle_script([5; 32], source, Kind::Local, &own, &[], None, Author::LOGIC).unwrap();
+    assert_eq!(f.w.idle_scripts()[&[5; 32]].kind, Kind::Local);
     let mut full = with_scripts(MAX_SCRIPTS);
     let source = full.w.blobs().put(&archive(2));
-    assert_eq!(full.w.add_idle_script([5; 32], source, false, &own, &[], None, Author::LOGIC), Err(FULL));
+    assert_eq!(full.w.add_idle_script([5; 32], source, Kind::Shared, &own, &[], None, Author::LOGIC), Err(FULL));
 }
 
 /// A joiner has the entry too, with the source, so it can build the script itself.
@@ -2058,8 +2059,12 @@ fn a_local_commit_takes_effect_in_its_own_entry() {
     let mut f = fx();
     with_v1(&mut f);
     let before = f.w.modules()[&asset()].clone();
+    let was = f.w.snapshot(Frame(1)).info(oid(LAMP)).unwrap().version;
     let r = run2(&mut f.w, &mut f.a, &local(commit(asset(), Some(before.version), 2, 1)));
     ok(&r);
+    let Outcome::Applied { notes, .. } = &r.0 else { unreachable!() };
+    let moved = pe_seams::Note::Rekeyed(std::sync::Arc::new(vec![(oid(LAMP), was)]));
+    assert_eq!(*notes, [moved], "its author learns what it moved, and from which version");
     let m = f.w.modules()[&asset()].clone();
     assert_eq!((m.v(), m.local, m.activate_at, m.born), (v_of(2), true, Frame(2), before.born));
     assert!(f.w.pending().is_empty(), "nothing waits for a quorum");
@@ -2394,7 +2399,11 @@ fn a_saved_domain_opens_with_its_scripts_data() {
     assert!(w.modules().is_empty(), "no version runs yet");
     let idle = &w.idle_scripts()[&asset()];
     let ran = Some(Ran { born: 2, changed: 2 });
-    assert_eq!((idle.v(), idle.ran, idle.local), (v_of(8), ran, false), "and it keeps its place among the scripts");
+    assert_eq!(
+        (idle.v(), idle.ran, idle.kind),
+        (v_of(8), ran, Kind::Shared),
+        "and it keeps its place among the scripts"
+    );
     let key = pe_world::per_player::ModeKey { component: ids::LIGHT, field: brightness(), object: Some(lamp) };
     assert!(w.per_player().modes.contains_key(&key));
     assert_eq!(w.cycle_pins().len(), 1);

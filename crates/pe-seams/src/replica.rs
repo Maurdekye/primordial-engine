@@ -102,6 +102,22 @@ pub enum Outcome {
     Dropped { reason: VoidReason },
 }
 
+impl Outcome {
+    /// Whether it is the same verdict on the entry as `other`, which another copy of the world gave (a merge's,
+    /// divergence.md 9.3): the same in everything but which objects a script's or a shader's version moved or a removal took.
+    /// Such an entry goes over every object with the script's data, and one copy can have some that the other hasn't.
+    pub fn agrees(&self, other: &Outcome) -> bool {
+        let said = |n: &&Note| !matches!(n, Note::Rekeyed(_) | Note::ScriptRemoved(_));
+        match (self, other) {
+            (
+                Outcome::Applied { created, overwrote, notes, inverse },
+                Outcome::Applied { created: c, overwrote: o, notes: n, inverse: i },
+            ) => (created, overwrote, inverse) == (c, o, i) && notes.iter().filter(said).eq(n.iter().filter(said)),
+            _ => self == other,
+        }
+    }
+}
+
 /// Something an applied entry did that its author may want to know. Like [`Reason`], the list grows, so it is
 /// `non_exhaustive` (@design-reviewer's idea; @world-model, whose pe-world only builds and compares notes, agreed).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -129,6 +145,9 @@ pub enum Note {
     /// It removed a script (world-model.md 7.9a). Such an entry names only the script, so who reads the changes learns
     /// here which objects it touched.
     ScriptRemoved(Arc<ScriptTook>),
+    /// It committed a version that was current at once (a local script's or a shader's), and that moved the data of these
+    /// objects, in id order: each with the version it had just before.
+    Rekeyed(Arc<Vec<(ObjectId, Version)>>),
 }
 
 /// What went with a script, every list in object order.

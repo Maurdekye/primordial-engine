@@ -160,6 +160,7 @@ pub fn map_refusal(snap: &WorldSnapshot, e: &WorldEdit, op: Option<u32>, reason:
                 Some(
                     Op::SetField { component, .. }
                     | Op::SetLink { component, .. }
+                    | Op::SetAsset { component, .. }
                     | Op::SetFieldIn { component, .. }
                     | Op::RemoveRow { component, .. }
                     | Op::SetFieldMode { component, .. },
@@ -173,6 +174,7 @@ pub fn map_refusal(snap: &WorldSnapshot, e: &WorldEdit, op: Option<u32>, reason:
                 Some(Op::RemoveScript { script, .. }) if !snap.has_script(script) => {
                     "This script was already removed from the domain."
                 }
+                Some(Op::CommitShader { .. }) => "This shader has a newer version since you read it; read it again.",
                 Some(Op::CommitScript { .. } | Op::RemoveScript { .. }) => {
                     "This script has a newer or pending version since you read it; read it again."
                 }
@@ -383,6 +385,7 @@ fn op_object(op: &Op) -> Option<pe_core::ObjectId> {
         | Op::SetRow { id, .. }
         | Op::SetField { id, .. }
         | Op::SetLink { id, .. }
+        | Op::SetAsset { id, .. }
         | Op::RemoveRow { id, .. }
         | Op::SetFieldIn { id, .. }
         | Op::SetFieldMode { id, .. } => id,
@@ -394,6 +397,7 @@ fn op_object(op: &Op) -> Option<pe_core::ObjectId> {
         // A script's ops name no object (world-model.md 7.9).
         Op::Register { .. }
         | Op::CommitScript { .. }
+        | Op::CommitShader { .. }
         | Op::AttestBuild { .. }
         | Op::BuildFailed { .. }
         | Op::RemoveScript { .. }
@@ -566,31 +570,34 @@ pub fn dry_run(snap: &WorldSnapshot, r: &Resolved, e: &WorldEdit, draft: &Draft)
             // The script it commits, its id derived from the draft's coordinates as a new object's (api.md 7).
             let mut scripts = std::collections::BTreeMap::new();
             for op in &e.tx.ops {
-                if let pe_world::edit::Op::CommitScript { script, .. } = op {
-                    let a = match *script {
+                if let Some((script, ..)) = op.commits() {
+                    let a = match script {
                         pe_world::edit::AssetTarget::Existing(a) => a,
                         pe_world::edit::AssetTarget::New(k) => {
                             pe_world::script::asset_created(draft.line, draft.author, draft.chain, draft.seq, k)
                         }
                     };
-                    // Pending, or a local version, which is current at once (logic.md 7.5).
+                    // Pending, or a local version or a shader's, which is current at once (logic.md 7.5).
                     let pending = after.pending().get(&a).map(|p| p.version);
                     let current = || after.modules().get(&a).filter(|m| m.local).map(|m| m.version);
-                    if let Some(v) = pending.or_else(current) {
+                    let shader = || after.idle_scripts().get(&a).map(|i| i.version);
+                    if let Some(v) = pending.or_else(current).or_else(shader) {
                         scripts.insert(
-                            script_key(r, script),
+                            script_key(r, &script),
                             ScriptVersion { id: crate::resolve::asset_text(&a), version: version_text(&v) },
                         );
                     }
                 }
             }
+            let ours = after.just_committed().iter().skip(snap.just_committed().len());
+            let lost = ours.filter_map(|(_, _, r)| r.as_ref()).flat_map(|r| lost_notes(&r.losses));
             // A replacing `add`'s old -> new values (api.md 5.3); other edits' field diffs aren't reported yet.
             let diff = (!e.replaced.is_empty()).then(|| pe_seams::world_api::Diff {
                 created: vec![],
                 deleted: vec![],
                 set: e.replaced.clone(),
             });
-            Outcome { created, scripts, diff, ..base }
+            Outcome { created, scripts, diff, notes: lost.collect(), ..base }
         }
         pe_seams::Outcome::Refused { op, reason } => {
             let f = map_refusal(snap, e, op, &reason);
@@ -602,6 +609,22 @@ pub fn dry_run(snap: &WorldSnapshot, r: &Resolved, e: &WorldEdit, draft: &Draft)
         }
         pe_seams::Outcome::Dropped { .. } => Outcome { status: Status::Dropped, count: 0, ..base },
     }
+}
+
+/// What a new version that is current at once takes from objects, in sentences: values somebody had set.
+fn lost_notes(losses: &[pe_world::Loss]) -> Vec<String> {
+    let said = |l: &pe_world::Loss| match (&l.field, l.zeroed) {
+        (Some(f), true) => format!(
+            "`{}.{f}` has another type in this version, so what objects had set there is lost and starts anew.",
+            l.component
+        ),
+        (Some(f), false) => format!(
+            "This version has no `{f}`, so what objects had set in `{}.{f}` is lost. A value stays only under the same name.",
+            l.component
+        ),
+        (None, _) => format!("This version has no `{}`, so what objects had set in it is lost.", l.component),
+    };
+    losses.iter().map(said).collect()
 }
 
 #[cfg(test)]

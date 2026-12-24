@@ -42,6 +42,7 @@ use crate::query::{Budget, EXAMINE_MAX, cursor_of, list_of, pick, run, select_na
 use crate::queue::{EditQueue, Receipt, Submission};
 use crate::rate::{Bucket, Rate};
 use crate::resolve::{Resolved, resolve_tx};
+use crate::shaders::{ShaderRefused, Shaders};
 use crate::stream::StreamError;
 use crate::versions::VersionTable;
 use crate::watch::{Describe, mine};
@@ -257,9 +258,11 @@ fn changed_candidates(
                 out.extend(target(id));
                 out.extend(target(id).and_then(parent_of));
             }
-            Op::SetRow { id, .. } | Op::SetField { id, .. } | Op::SetLink { id, .. } | Op::RemoveRow { id, .. } => {
-                out.extend(target(id))
-            }
+            Op::SetRow { id, .. }
+            | Op::SetField { id, .. }
+            | Op::SetLink { id, .. }
+            | Op::SetAsset { id, .. }
+            | Op::RemoveRow { id, .. } => out.extend(target(id)),
             Op::Reparent { id, parent, .. } => {
                 out.extend(target(id));
                 out.extend(target(id).and_then(parent_of));
@@ -291,6 +294,22 @@ fn mark_not_running(snap: &dyn Snapshot, not_running: &[NotRunning], objects: &m
             })
             .collect();
         mark_not_running(snap, not_running, &mut o.children);
+    }
+}
+
+/// Says of each object (and inlined child) whose material names a player's shader why this machine doesn't draw it
+/// (`ObjectView::shader_not_drawn`).
+fn mark_shaders(world: &WorldSnapshot, shaders: &dyn Shaders, objects: &mut [ObjectView]) {
+    for o in objects {
+        let named = world.store().get::<pe_world::components::Material>(o.id.into()).map(|m| m.shader);
+        if let Some(a) = named.filter(|a| *a != [0; 32]) {
+            let shader = world.idle_scripts().get(&a).filter(|i| i.kind == pe_world::script::Kind::Shader);
+            o.shader_not_drawn = match shader {
+                Some(i) => shaders.not_drawn(&i.v()),
+                None => Some("the domain doesn't have this shader".into()),
+            };
+        }
+        mark_shaders(world, shaders, &mut o.children);
     }
 }
 
@@ -487,6 +506,8 @@ pub struct Api<S: WorldSource> {
     rate: Rate,
     /// The machine's build service (api.md 7.1); `None` answers `unavailable`.
     builds: Option<Arc<dyn Builds>>,
+    /// The program that reads shaders (api.md 7.2); `None` answers `unavailable`.
+    shaders: Option<Arc<dyn Shaders>>,
     /// The machine's renderer (api.md 8); `None` answers `capture_unavailable`.
     captures: Option<Arc<dyn crate::capture::Captures>>,
     /// Principals with a capture in flight: one each (api.md 8).
@@ -541,6 +562,7 @@ impl<S: WorldSource + 'static> Api<S> {
             rates: Mutex::new(HashMap::new()),
             rate: Rate::TX_DEFAULT,
             builds: None,
+            shaders: None,
             captures: None,
             capturing: Mutex::new(HashSet::new()),
             caught_up_once: std::sync::atomic::AtomicBool::new(false),
@@ -661,6 +683,9 @@ impl<S: WorldSource + 'static> Api<S> {
         if !inputs.drives.is_empty() {
             let names = crate::names::Names::new(&world);
             mark_driven(&world, &names, &running_links(&world, &inputs), &mut res.objects);
+        }
+        if let (Some(shaders), Some(world)) = (&self.shaders, self.src.at(res.frame)) {
+            mark_shaders(&world, &**shaders, &mut res.objects);
         }
         let table = self.table(c.connection);
         let mut table = table.lock().unwrap_or_else(|e| e.into_inner());
@@ -787,7 +812,16 @@ impl<S: WorldSource + 'static> Api<S> {
                 }
             }
         };
-        let e = match to_world_built(&r, actor(c), &snap, self.src.head_of(c.member), built.as_ref()) {
+        let block = match r.ops.iter().position(|o| matches!(o, crate::resolve::ROp::Shader { .. })) {
+            None => None,
+            // It doesn't wait for a player who joins: they build nothing of it.
+            Some(i) => match self.read_shader(&r.ops[i], r.op_of.get(i).copied().unwrap_or(i as u32), &snap)? {
+                Ok(b) => Some(b),
+                Err(f) => return Ok(outcome_refused(f)),
+            },
+        };
+        let made = crate::edit::FromSource { built: built.as_ref(), block: block.as_deref() };
+        let e = match to_world_built(&r, actor(c), &snap, self.src.head_of(c.member), made) {
             Ok(e) => e,
             Err(Unmapped::Refused(f)) => return Ok(outcome_refused(f)),
             Err(Unmapped::Failed(err)) => return Err(err),
@@ -795,35 +829,42 @@ impl<S: WorldSource + 'static> Api<S> {
         let mut e = e;
         let said = std::mem::take(&mut e.notes);
         let mut o = self.submit(c, &snap, &r, e, opts)?;
+        if let (Some(b), Some(s), Mode::Live) = (&block, &self.shaders, opts.mode)
+            && o.status != Status::Refused
+        {
+            s.committed(b);
+        }
         // A change that won't happen has no effect on the order to report, and makes no script local.
         if o.status != Status::Refused {
-            (o.diagnostics, o.notes) = (notes, said);
+            o.diagnostics = notes;
+            o.notes.splice(0..0, said);
+            self.saw_moved(c, &o);
         }
-        if let Some(told) = removal {
-            if o.status != Status::Refused {
-                self.saw_removal(c, &o);
-            }
-            if o.status != Status::Refused || o.refusal.as_ref().is_some_and(|f| f.code == RefusalCode::Protected) {
-                o.removal = Some(told);
-            }
+        if let Some(told) = removal
+            && (o.status != Status::Refused || o.refusal.as_ref().is_some_and(|f| f.code == RefusalCode::Protected))
+        {
+            o.removal = Some(told);
         }
         Ok(o)
     }
 
-    /// The caller's own removal of a script moved the versions of the objects that lost data or its tag: its table takes
-    /// them (api.md 4.2), so its next op on one it had read isn't refused for it. Only for those whose version it had seen
-    /// just before the removal: with an older one, it would overwrite somebody else's change it never saw. They aren't in
-    /// `changed`, which names what the caller's ops name.
-    fn saw_removal(&self, c: &Caller, o: &Outcome) {
+    /// The caller's own removal of a script, or its commit of a shader's or a local script's new version, moved the versions
+    /// of the objects that had its data: the caller's table takes them (api.md 4.2), so its next op on one it had read isn't
+    /// refused for it. Only for those whose version it had seen just before the change: with an older one, it would overwrite
+    /// somebody else's change it never saw. They aren't in `changed`, which names what the caller's ops name.
+    fn saw_moved(&self, c: &Caller, o: &Outcome) {
         let Some(change) = o.change else { return };
-        let Some(outcome) = self.log.get(change).and_then(|f| f.outcome) else { return };
-        let Some(took) = crate::watch::took(&outcome) else { return };
+        let Some(step) = self.log.get(change).and_then(|f| f.step) else { return };
+        let was = crate::watch::moved(&step.outcome);
+        if was.is_empty() {
+            return;
+        }
         let now = self.src.latest();
         let table = self.table(c.connection);
         let mut table = table.lock().unwrap_or_else(|e| e.into_inner());
-        for (id, was) in &took.was {
+        for (id, was) in was {
             if table.get(&(*id).into()) == Some(&crate::world::version_text(was))
-                && let Some(i) = now.info(*id).filter(|i| TxId::from(i.version.entry) == change)
+                && let Some(i) = now.info(*id).filter(|i| i.version.entry == step.entry)
             {
                 table.saw((*id).into(), crate::world::version_text(&i.version), now.frame().0);
             }
@@ -957,8 +998,15 @@ impl<S: WorldSource + 'static> Api<S> {
             .queue
             .submit_kept(Submission { tx: e.tx.clone(), base: snap.frame().0 }, owner, kept)
             .map_err(|f| rate_limited(f.retry_after))?;
-        // The dry run's created ids and versions were provisional; the real ones come with the change record.
-        let queued = Outcome { dry_run: false, status: Status::Queued, created: Default::default(), ..checked };
+        // The dry run's created ids and versions were provisional, a committed script's or shader's too; the real ones come
+        // with the change record.
+        let queued = Outcome {
+            dry_run: false,
+            status: Status::Queued,
+            created: Default::default(),
+            scripts: Default::default(),
+            ..checked
+        };
         if opts.wait == Wait::None {
             return Ok(queued);
         }
@@ -1042,17 +1090,16 @@ impl<S: WorldSource + 'static> Api<S> {
                             }
                         }
                         drop(table);
-                        // The script it committed: the asset whose pending commit (or row, once active) is this
-                        // entry's, so a re-sent entry's derived id is found as well (api.md 7, 9.4).
-                        let commit = e.tx.ops.iter().find_map(|o| match o {
-                            pe_world::edit::Op::CommitScript { script, .. } => Some(*script),
-                            _ => None,
-                        });
+                        // The script or shader it committed: the asset whose pending commit (or row, once active, or
+                        // idle entry, a shader's) is this entry's, so a re-sent entry's derived id is found as well
+                        // (api.md 7, 9.4).
+                        let commit = e.tx.ops.iter().find_map(|o| o.commits()).map(|(script, ..)| script);
                         if let (Some(script), Some(entry)) = (commit, fate.step.as_ref().map(|s| s.entry)) {
                             let found = [Some(&now), then.as_ref()].into_iter().flatten().find_map(|s| {
                                 let p = s.pending().iter().map(|(a, p)| (a, p.version));
                                 let m = s.modules().iter().map(|(a, m)| (a, m.version));
-                                p.chain(m).find(|(_, v)| v.entry == entry).map(|(a, v)| (*a, v))
+                                let i = s.idle_scripts().iter().map(|(a, i)| (a, i.version));
+                                p.chain(m).chain(i).find(|(_, v)| v.entry == entry).map(|(a, v)| (*a, v))
                             });
                             if let Some((a, v)) = found {
                                 o.scripts.insert(
@@ -1330,7 +1377,15 @@ impl<S: WorldSource + 'static> Api<S> {
         if !c.scopes.contains(&Scope::Read) {
             return Err(forbidden("read the world"));
         }
+        if q.type_name.as_deref() == Some(crate::schema::SHADER_TEXT) {
+            return Ok(crate::schema::shader_text(&self.src.latest(), self.shader_guide()));
+        }
         crate::schema::schema(&self.src.latest(), q)
+    }
+
+    /// How a shader is written, where one can be read.
+    fn shader_guide(&self) -> Option<String> {
+        self.shaders.as_ref()?.guide()
     }
 
     /// `watch` (api.md 5.4): the change stream after `cursor`, described for this caller, waiting up to `wait` (at
@@ -1720,6 +1775,12 @@ impl<S: WorldSource + 'static> Api<S> {
         self
     }
 
+    /// The machine's reader of shaders (api.md 7.2).
+    pub fn with_shaders(mut self, s: Arc<dyn Shaders>) -> Self {
+        self.shaders = Some(s);
+        self
+    }
+
     /// The machine's renderer, for `view_capture` (api.md 8).
     pub fn with_captures(mut self, c: Arc<dyn crate::capture::Captures>) -> Self {
         self.captures = Some(c);
@@ -1770,6 +1831,47 @@ impl<S: WorldSource + 'static> Api<S> {
             return Err(ApiError::new(ErrorCode::Unavailable, JOINING));
         }
         Ok(())
+    }
+
+    /// A `shader` op's text read (api.md 7): what is wrong with it refuses the op as `compile`, and nothing is submitted.
+    fn read_shader(
+        &self,
+        op: &crate::resolve::ROp,
+        at: u32,
+        snap: &WorldSnapshot,
+    ) -> Result<Result<Vec<u8>, Box<pe_seams::world_api::Refusal>>, ApiError> {
+        let crate::resolve::ROp::Shader { script, name, source, .. } = op else { unreachable!() };
+        let old = match script {
+            crate::resolve::Script::Existing(a) => crate::edit::shader_name(snap, a),
+            crate::resolve::Script::New(_) => None,
+        };
+        let see = "world_schema with type Material.shader says what a shader's text is made of.";
+        let see = self.shader_guide().map(|_| see);
+        if source.trim().is_empty() {
+            let mut f = refusal_of(RefusalCode::Invalid, "Give the shader's `source`, its WGSL.", see);
+            f.op = Some(at);
+            return Ok(Err(Box::new(f)));
+        }
+        let Some(name) = name.clone().or(old) else {
+            let mut f = refusal_of(RefusalCode::Invalid, "Give the shader a name: its inputs are set by it.", None);
+            f.op = Some(at);
+            return Ok(Err(Box::new(f)));
+        };
+        let unavailable = |why: String| ApiError::new(ErrorCode::Unavailable, why);
+        let s = self.shaders.as_ref().ok_or_else(|| unavailable(crate::edit::NO_SHADERS.into()))?;
+        match s.read(&name, source) {
+            Ok(block) => Ok(Ok(block)),
+            Err(ShaderRefused::Unavailable(why)) => Err(unavailable(why)),
+            Err(ShaderRefused::Text { line, column, what }) => {
+                let why = "The shader can't be used as it is, so nothing was submitted.";
+                let next = "Fix what the diagnostics say, then apply again. A dry run reads it the same way.";
+                let next = see.map_or(next.to_string(), |see| format!("{next} {see}"));
+                let mut f = refusal_of(RefusalCode::Compile, why, Some(&next));
+                let d = [crate::shaders::diagnostic(line, column, what)];
+                (f.op, f.details) = (Some(at), Some(serde_json::json!({ "diagnostics": d })));
+                Ok(Err(Box::new(f)))
+            }
+        }
     }
 
     /// The author's build of a `code` op's source (api.md 7): a failure or a margin refuses the op as `compile`
@@ -3750,6 +3852,225 @@ mod tests {
         let f = o.refusal.unwrap();
         assert_eq!((o.status, f.code, f.op), (Status::Refused, RefusalCode::Compile, Some(0)));
         assert_eq!(f.details.unwrap()["diagnostics"][0]["line"], 1);
+    }
+
+    /// A reader of shaders that answers with one input, `speed`, or `depth` for a text with "deep" in it, for any text but one
+    /// with "bad" in it, and counts what was committed.
+    #[derive(Default)]
+    struct Reads(Mutex<Vec<Vec<u8>>>);
+    impl Shaders for Reads {
+        fn read(&self, name: &str, text: &str) -> Result<Vec<u8>, ShaderRefused> {
+            use pe_world::shader::{Input, Inputs, Shader, What};
+            if text.contains("bad") {
+                return Err(ShaderRefused::Text { line: 3, column: 7, what: "there is no `bad`".into() });
+            }
+            let what = What::F32 { default: vec![0.4], color: false, range: None };
+            let input = if text.contains("deep") { "depth" } else { "speed" };
+            let list = vec![Input { name: input.into(), what, about: String::new() }];
+            Ok(Shader { helpers: 1, inputs: Inputs::new(name, "", list).unwrap(), text: text.into() }.pack())
+        }
+        fn committed(&self, block: &[u8]) {
+            self.0.lock().unwrap().push(block.to_vec());
+        }
+        fn guide(&self) -> Option<String> {
+            Some("fn surface".into())
+        }
+        fn not_drawn(&self, version: &Hash) -> Option<String> {
+            assert_ne!(*version, Hash([0; 32]));
+            Some("it is too slow here".into())
+        }
+    }
+
+    /// A shader is read before anything is submitted. The change that commits it can put it on a material, by its $name.
+    #[test]
+    fn a_shader_op_commits_a_shader_and_a_material_names_it() {
+        let c = caller(&[Scope::Read, Scope::Edit]);
+        let dry = ApplyOpts { mode: Mode::DryRun, ..Default::default() };
+        let shader = |text: &str| json!({"op": "shader", "id": "$w", "name": "Water", "source": text});
+        let none = api().apply(&c, tx(json!([shader("// 1")])), &dry).unwrap_err();
+        assert_eq!(none.code, ErrorCode::Unavailable, "nothing reads shaders here");
+
+        let reads = Arc::new(Reads::default());
+        let a = api().with_shaders(reads.clone());
+        let on = |v: &str| json!({"op": "add", "id": "/Table", "component": "Material", "fields": {"shader": v}});
+        // Before the commit or after it.
+        for ops in [json!([shader("// 1"), on("$w")]), json!([on("$w"), shader("// 1")])] {
+            let o = a.apply(&c, tx(ops), &dry).unwrap();
+            assert_eq!((o.status, o.scripts.len()), (Status::Accepted, 1), "{:?}", o.refusal);
+            let d = a.src.draft_for(ALICE.into());
+            let want = pe_world::script::asset_created(d.line, d.author, d.chain, d.seq, 0);
+            assert_eq!(o.scripts["$w"].id, crate::resolve::asset_text(&want));
+        }
+        let refused = |ops| a.apply(&c, tx(ops), &dry).unwrap().refusal.unwrap();
+        let f = refused(json!([shader("bad")]));
+        assert_eq!((f.code, f.op), (RefusalCode::Compile, Some(0)));
+        let d = &f.details.unwrap()["diagnostics"][0];
+        assert_eq!((&d["kind"], &d["line"], &d["column"]), (&json!("shader"), &json!(3), &json!(7)));
+        let none = refused(json!([{"op": "shader", "id": "$w", "name": "Water", "source": ""}]));
+        assert_eq!(none.code, RefusalCode::Invalid);
+        for f in [refused(json!([shader("bad")])), none] {
+            assert!(f.next.as_deref().is_some_and(|h| h.contains("type Material.shader")), "{:?}", f.next);
+        }
+        // Where they all send the caller: always given, whatever they have seen of the world's types.
+        let same = match a.schema(&c, &Default::default()).unwrap() {
+            pe_seams::world_api::Schema::List { version, .. } => version,
+            s => panic!("{s:?}"),
+        };
+        let ask = |a: &Api<Src>| {
+            let q = pe_seams::world_api::SchemaQuery {
+                type_name: Some("Material.shader".into()),
+                since: Some(same.clone()),
+                ..Default::default()
+            };
+            match a.schema(&c, &q).unwrap() {
+                pe_seams::world_api::Schema::Type { fields, guide, .. } => {
+                    (fields.into_keys().collect::<Vec<_>>(), guide)
+                }
+                s => panic!("{s:?}"),
+            }
+        };
+        assert_eq!(ask(&a), (vec!["shader".to_string()], Some("fn surface".into())));
+        assert_eq!(ask(&api()), (vec!["shader".to_string()], None), "no port, no guide");
+        assert_eq!(refused(json!([on("$w")])).code, RefusalCode::InChange, "nothing commits it");
+        assert_eq!(refused(json!([on("Water")])).code, RefusalCode::Invalid);
+        assert_eq!(
+            refused(json!([shader("// 1"), {"op": "attach", "script": "$w", "to": ["/Table"], "mode": "linked"}])).code,
+            RefusalCode::Invalid
+        );
+        assert!(reads.0.lock().unwrap().is_empty(), "a dry run commits nothing");
+
+        let live = ApplyOpts { wait: pe_seams::world_api::Wait::None, ..Default::default() };
+        let o = a.apply(&c, tx(json!([shader("// 1")])), &live).unwrap();
+        assert!(o.scripts.is_empty(), "its id isn't known before its entry is");
+        assert_eq!(reads.0.lock().unwrap().len(), 1);
+    }
+
+    /// The simulation's part of one live commit of Alice's: applies it to `w` in the step of frame `at`, as her chain's entry
+    /// `seq`, publishes that and tells the change log. Gives the world after it.
+    fn simulates(a: &Arc<Api<Src>>, w: World, at: u64, seq: u64) -> std::thread::JoinHandle<World> {
+        let a = a.clone();
+        std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                if let Some((t, s)) = a.queue.drain(4).into_iter().next() {
+                    let chain = pe_core::ChainId(Hash([90; 32]));
+                    let draft = pe_world::Draft { author: ALICE, line: LineId(Hash([7; 32])), chain, seq };
+                    let (o, mut w) = w.dry_run_draft_state(CoreFrame(at), &draft, &s.tx);
+                    let entry = w.idle_scripts().values().map(|i| i.version.entry).next().expect("the shader");
+                    w.set_frame(CoreFrame(at + 1));
+                    a.src.publish(w.snapshot(CoreFrame(at)));
+                    a.queue.settle(t, Receipt::Submitted { change: entry.into(), frame: at, chain, seq });
+                    a.log.record(&[stepped(entry, ALICE, at, o)], Some(at - 1));
+                    return w;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            panic!("nothing was submitted");
+        })
+    }
+
+    /// A shader's id follows from the entry that commits it, which only the live answer knows: it names the shader the world
+    /// has, not the one a dry run guessed. A new version says what it takes, and the author's own next edit of an object
+    /// isn't refused because of it, unless somebody else changed that object since. A player who joins holds up none of it.
+    #[test]
+    fn a_live_shader_commit_names_the_shader_the_world_has() {
+        use pe_world::edit::{Op, Row, Target};
+        JOINING.with(|x| x.set(true));
+        let mut world = None;
+        let a = Arc::new(api_with(|w| world = Some(w.clone())).with_shaders(Arc::new(Reads::default())));
+        let c = caller(&[Scope::Read, Scope::Edit]);
+        let dry = ApplyOpts { mode: Mode::DryRun, ..Default::default() };
+        let first = json!([
+            {"op": "shader", "id": "$w", "name": "Water", "source": "// 1"},
+            {"op": "add", "id": "/Table", "component": "Material", "fields": {"shader": "$w"}}
+        ]);
+        let guess = a.apply(&c, tx(first.clone()), &dry).unwrap().scripts["$w"].clone();
+        let sim = simulates(&a, world.unwrap(), 5, 9);
+        let o = a.apply(&c, tx(first), &ApplyOpts::default()).unwrap();
+        let mut w = sim.join().unwrap();
+        assert_eq!(o.status, Status::Accepted, "{:?}", o.refusal);
+        let (asset, row) = w.idle_scripts().iter().next().map(|(a, i)| (*a, i.clone())).unwrap();
+        let named = &o.scripts["$w"];
+        assert_eq!(named.id, crate::resolve::asset_text(&asset), "the one the world has");
+        assert_eq!(named.version, crate::world::version_text(&row.version));
+        assert_ne!((&named.id, &named.version), (&guess.id, &guess.version), "the guess was another");
+
+        // Values of its input on both objects; Alice reads them, and Bob changes the lamp's since.
+        let set = |w: &mut World, who, chain, on, to: f32| {
+            let row = Row { component: row.components[0], instance: 0, bytes: to.to_le_bytes().to_vec() };
+            world_op(w, who, chain, vec![Op::SetRow { id: Target::Existing(id(on)), row }]);
+        };
+        set(&mut w, ALICE, 40, 10, 2.0);
+        set(&mut w, ALICE, 41, 20, 3.0);
+        w.set_frame(CoreFrame(7));
+        a.src.publish(w.snapshot(CoreFrame(6)));
+        for n in ["Table", "Lamp"] {
+            a.query(&c, &Query { select: Some(Selector::Name(n.into())), ..Default::default() }).unwrap();
+        }
+        set(&mut w, BOB, 42, 20, 9.0);
+        a.src.publish(w.snapshot(CoreFrame(6)));
+
+        let next = |text: &str| json!([{"op": "shader", "id": named.id, "if_version": named.version, "source": text}]);
+        let lost = a.apply(&c, tx(next("// deep")), &dry).unwrap();
+        assert!(matches!(&lost.notes[..], [n] if n.contains("`Water.speed`")), "{:?}", (&lost.notes, &lost.refusal));
+        assert!(a.apply(&c, tx(next("// 2")), &dry).unwrap().notes.is_empty(), "it keeps them all");
+        let sim = simulates(&a, w, 8, 20);
+        let o = a.apply(&c, tx(next("// 2")), &ApplyOpts::default()).unwrap();
+        let w = sim.join().unwrap();
+        assert_eq!((o.status, o.scripts.len()), (Status::Accepted, 1), "{:?}", o.refusal);
+        assert_eq!(o.scripts[&named.id].version, crate::world::version_text(&w.idle_scripts()[&asset].version));
+        let turn = |path: &str| {
+            let set = json!([{"op": "set", "id": path, "field": "Transform.rotation_deg", "value": [0, 90, 0]}]);
+            a.apply(&c, tx(set), &dry).unwrap().refusal.map(|f| f.code)
+        };
+        assert_eq!(turn("/Table"), None, "she had read it as it was");
+        assert_eq!(turn("/Table/Lamp"), Some(RefusalCode::StaleVersion), "she never saw what Bob did");
+        JOINING.with(|x| x.set(false));
+    }
+
+    /// A shader the world has: its inputs are the fields of its component, by its bare name on the object whose material names
+    /// it; its id is read as it is written; and a later version keeps its name.
+    #[test]
+    fn a_shaders_inputs_are_set_like_any_field() {
+        use pe_world::components::Material;
+        use pe_world::script::{Author, Kind};
+        let c = caller(&[Scope::Read, Scope::Edit]);
+        let dry = ApplyOpts { mode: Mode::DryRun, ..Default::default() };
+        let mut script = [0; 32];
+        let a = api_with(|w| {
+            script = with_script(w, true);
+            let block = Reads::default().read("Water", "// 1").unwrap();
+            let source = w.blobs().put(&block);
+            let desc = pe_world::shader::Shader::read(&block).unwrap().component(&[7; 32], &Hash(source.hash));
+            w.add_idle_script([7; 32], source, Kind::Shader, &[desc], &[], None, Author::LOGIC).unwrap();
+            w.insert(id(10), Material { shader: [7; 32], ..Material::default() }).unwrap();
+        })
+        .with_shaders(Arc::new(Reads::default()))
+        .with_builds(Arc::new(Passes(Default::default())));
+        let water = crate::resolve::asset_text(&[7; 32]);
+        let add = |on: &str| json!([{"op": "add", "id": on, "component": "Water", "fields": {"speed": 2.0}}]);
+        assert_eq!(a.apply(&c, tx(add("/Table")), &dry).unwrap().status, Status::Accepted);
+        let o = a.apply(&c, tx(add("/Table/Lamp")), &dry).unwrap();
+        assert!(o.refusal.unwrap().message.contains("Material.shader"));
+        let fields = Some(vec!["*".into()]);
+        let q = Query { select: Some(Selector::Name("Table".into())), fields, ..Default::default() };
+        let found = a.query(&c, &q).unwrap();
+        assert_eq!(found.objects[0].components["Material"]["shader"], json!(water));
+        // Whoever looks at the object reads why its shader isn't seen here.
+        assert_eq!(found.objects[0].shader_not_drawn.as_deref(), Some("it is too slow here"));
+        let lamp = Query { select: Some(Selector::Name("Lamp".into())), ..Default::default() };
+        let lamp = a.query(&c, &lamp).unwrap().objects.remove(0);
+        assert_eq!(lamp.shader_not_drawn, None);
+        assert!(serde_json::to_value(&lamp).unwrap().get("shader_not_drawn").is_none(), "left out");
+
+        let next = |id: &str, op: &str| tx(json!([{"op": op, "id": id, "source": "// 2"}]));
+        let o = a.apply(&c, next(&water, "shader"), &dry).unwrap();
+        assert_eq!(o.status, Status::Accepted, "{:?}", o.refusal);
+        assert!(o.scripts.contains_key(&water));
+        // One is no version of the other.
+        for (id, op) in [(water, "code"), (crate::resolve::asset_text(&script), "shader")] {
+            assert_eq!(a.apply(&c, next(&id, op), &dry).unwrap().refusal.unwrap().code, RefusalCode::Invalid);
+        }
     }
 
     /// A build port whose builds pass and whose `order_notes` gives one line, recording the `replaces` it got.

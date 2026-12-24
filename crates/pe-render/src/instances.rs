@@ -28,7 +28,7 @@ use pe_seams::{BlobRef, MemberKey, ObjectId, Pos};
 use crate::camera::ViewVolume;
 use crate::faces::{FaceItem, Read};
 use crate::far::{FEW, GIVES_WAY_PX, Part, StandIn, TAKES_OVER_PX};
-use crate::kept::{Kept, KeptObject};
+use crate::kept::{Kept, KeptObject, Passing};
 use crate::materials::{Dress, MAPS, maps_of};
 use crate::pose::{WorldPose, offset_vec};
 use crate::regions::{Made, Region, Regions, region_of};
@@ -61,6 +61,49 @@ const MAKING: usize = 4;
 /// The memory for stand-ins, bytes, as much on the card as beside it. Over it, those unused for a while go.
 const MEMORY: usize = 128 << 20;
 const UNUSED: Duration = Duration::from_secs(10);
+
+/// How long what comes into view or leaves it with its place fades (scene.wgsl's `FADE`).
+pub(crate) const FADE: Duration = Duration::from_millis(300);
+/// One that comes waits this long for its mesh file, but not this near, m: a floor that is solid has to be seen.
+const FADE_WAITS: Duration = Duration::from_secs(1);
+const NEVER_WAITS: f64 = 16.0;
+/// The most fades that are ended in one picture, so that a full place holds none up. The others are drawn as they are.
+const FADES_ENDED: usize = 500;
+/// The shader's clock starts again after this many seconds: an f32 of them is exact to half a millisecond.
+const CLOCK_ROUND: f64 = 4096.0;
+
+/// The time as the shader has it.
+pub(crate) fn fade_clock(now: Duration) -> f32 {
+    (now.as_secs_f64() % CLOCK_ROUND) as f32
+}
+
+/// How a thing comes into view or leaves it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Fade {
+    /// When it begins: in a while, for one that waits for its mesh.
+    from: Duration,
+    leaves: bool,
+    /// It is there, or gone.
+    over: bool,
+}
+
+impl Fade {
+    /// [`Instance::params`]' third: 0 for none.
+    fn mark(self) -> f32 {
+        let from = 1.0 + fade_clock(self.from);
+        match (self.over, self.leaves) {
+            (true, _) => 0.0,
+            (false, false) => from,
+            (false, true) => -from,
+        }
+    }
+
+    /// The one that goes the other way from `now` on, from how much of the thing is there then.
+    fn turned(self, now: Duration) -> Fade {
+        let done = if self.over { FADE } else { now.saturating_sub(self.from).min(FADE) };
+        Fade { from: now.saturating_sub(FADE - done), leaves: !self.leaves, over: false }
+    }
+}
 
 /// scene.wgsl's `Instance`.
 #[repr(C)]
@@ -103,6 +146,11 @@ impl Instance {
         }
     }
 
+    fn fading(mut self, fade: Option<Fade>) -> Instance {
+        self.params[2] = fade.map_or(0.0, Fade::mark);
+        self
+    }
+
     /// Where this point of its mesh is.
     pub fn place_of(&self, p: Vec3) -> Vec3 {
         Vec3::from(self.model.map(|c| c[3])) + self.turned(p)
@@ -135,8 +183,8 @@ pub(crate) struct Fitted {
 }
 
 impl Fitted {
-    fn kind(&self) -> Kind {
-        (self.dress.look, self.mesh, self.shadows)
+    fn kind(&self, fade: Option<Fade>) -> Kind {
+        (self.dress.look, self.mesh, self.shadows, fade.is_some_and(|f| !f.over))
     }
 }
 
@@ -149,6 +197,8 @@ pub(crate) struct Draw {
     /// Which of the mesh's versions: 0 is the full one, higher ones are simpler.
     pub version: u8,
     pub page: Option<usize>,
+    /// They come into view or leave it.
+    pub fades: bool,
     pub list: Range<u32>,
 }
 
@@ -162,6 +212,7 @@ pub(crate) struct Pane {
     pub mesh: MeshKey,
     pub version: u8,
     pub page: Option<usize>,
+    pub fades: bool,
     pub entry: Listed,
     /// Drawn over the overlays, with the player's own hands.
     pub front: bool,
@@ -186,8 +237,8 @@ pub(crate) struct Picked {
     /// overlays.
     pub panes: Vec<Pane>,
     pub blended: [Vec<Draw>; 2],
-    /// In view or near.
-    pub faces: Vec<FaceItem>,
+    /// In view or near, each with its fade ([`Instance::params`]' third).
+    pub faces: Vec<(FaceItem, f32)>,
     /// The cells drawn as their stand-ins: each one's middle from the anchor, and its step.
     pub far: Vec<(usize, [f32; 4])>,
     /// Far enough for a stand-in, but without one.
@@ -278,7 +329,7 @@ impl Picked {
         let away = |p: &Pane| (p.at - eye).length_squared();
         panes.sort_by(|a, b| away(b).total_cmp(&away(a)).then(a.id.cmp(&b.id)));
         let alike = |a: &Pane, b: &Pane| {
-            let of = |p: &Pane| (p.look, p.mesh, p.version, p.page);
+            let of = |p: &Pane| (p.look, p.mesh, p.version, p.page, p.fades);
             of(a) == of(b) && !both_sides(a.look)
         };
         for (front, draws) in [false, true].into_iter().zip(&mut self.blended) {
@@ -286,8 +337,8 @@ impl Picked {
             for run in these.chunk_by(|a, b| alike(a, b)) {
                 let from = self.list.len() as u32;
                 self.list.extend(run.iter().map(|p| p.entry));
-                let Pane { look, mesh, version, page, .. } = *run[0];
-                draws.push(Draw { look, mesh, version, page, list: from..self.list.len() as u32 });
+                let Pane { look, mesh, version, page, fades, .. } = *run[0];
+                draws.push(Draw { look, mesh, version, page, fades, list: from..self.list.len() as u32 });
             }
         }
     }
@@ -312,11 +363,11 @@ impl ShadowBox {
     }
 }
 
-/// What is listed and drawn together: a look (materials.rs), a mesh, and whether it casts a shadow. The plain look is the
-/// first.
-type Kind = (u32, MeshKey, bool);
-/// What one call draws: a look, a mesh, its version, and a page of records.
-type Together = (u32, MeshKey, u8, u32);
+/// What is listed and drawn together: a look (materials.rs), a mesh, whether it casts a shadow, and whether it fades. The
+/// plain look is the first.
+type Kind = (u32, MeshKey, bool, bool);
+/// What one call draws: a look, a mesh, its version, a page of records, and whether they fade.
+type Together = (u32, MeshKey, u8, u32, bool);
 
 /// Where an object's parts are.
 #[derive(Default)]
@@ -337,6 +388,12 @@ struct Place {
     changed: Duration,
     wait: Duration,
     queued: Option<Duration>,
+    fade: Option<Fade>,
+}
+
+/// `object`, if it is to be drawn: one that has left isn't, and without a fade it has left at once.
+fn there(object: Option<&KeptObject>, fade: Option<Fade>) -> Option<&KeptObject> {
+    object.filter(|o| o.passing != Passing::Leaves || fade.is_some_and(|f| !f.over))
 }
 
 /// The things in one region that are of one kind.
@@ -398,8 +455,18 @@ pub(crate) struct Resting {
     /// How often that check found something wrong; several objects in one picture are once.
     misses: u32,
     /// The time of the picture, and the changed objects by when to see whether they have been at rest for long enough.
-    now: Duration,
+    pub now: Duration,
     queue: VecDeque<(Duration, ObjectId)>,
+    /// Whether what comes and goes with its place fades. If not, every object is simply there or gone.
+    pub fades: bool,
+    /// When each fade ends. Another entry of an object is from before it changed.
+    ending: BinaryHeap<Reverse<(Duration, ObjectId)>>,
+    /// Everything is being put in anew, so nothing begins to fade.
+    anew: bool,
+    /// It has taken in a world before. A new renderer hasn't: what came long ago is simply there.
+    begun: bool,
+    /// Where the player looks from.
+    pub eye: Option<Pos>,
     /// Counts how often the whole world went, so that a stand-in made for an earlier one is known.
     era: u64,
     gathering: Option<Gather>,
@@ -431,12 +498,44 @@ impl Resting {
     pub fn follow(&mut self, now: &IdMap<Kept>, fit: &mut dyn FnMut(&DrawItem) -> Fitted) {
         if self.off() {
             // Nothing is at rest for long, so no stand-ins are made either.
-            *self = Resting { misses: self.misses, era: self.era + 1, now: self.now, ..Resting::default() };
+            *self = self.started_over();
         }
+        self.anew |= !std::mem::replace(&mut self.begun, true);
         let last = std::mem::replace(&mut self.last, now.clone());
         now.diff(&last, |id, object, _| self.put(id, object.map(|o| &**o), fit));
         if self.last.is_empty() {
-            *self = Resting { era: self.era + 1, now: self.now, ..Default::default() };
+            *self = Resting { misses: 0, looked: 0, anew: false, ..self.started_over() };
+        }
+        self.anew = false;
+        self.end_fades(fit);
+    }
+
+    /// With nothing in it, to be put in anew.
+    fn started_over(&self) -> Resting {
+        Resting {
+            misses: self.misses,
+            looked: self.looked,
+            era: self.era + 1,
+            now: self.now,
+            fades: self.fades,
+            eye: self.eye,
+            anew: true,
+            begun: true,
+            ..Resting::default()
+        }
+    }
+
+    /// What has come is drawn as anything else from here on, and what has left no more.
+    fn end_fades(&mut self, fit: &mut dyn FnMut(&DrawItem) -> Fitted) {
+        for _ in 0..FADES_ENDED {
+            let Some(&Reverse((due, id))) = self.ending.peek().filter(|e| e.0.0 <= self.now) else { return };
+            self.ending.pop();
+            let fade = self.places.get_mut(&id).and_then(|p| p.fade.as_mut());
+            if let Some(f) = fade.filter(|f| !f.over && f.from + FADE == due) {
+                f.over = true;
+                let object = self.last.get(&id).cloned();
+                self.put(id, object.as_deref(), fit);
+            }
         }
     }
 
@@ -478,7 +577,7 @@ impl Resting {
         }
         if wrong > 0 {
             let misses = self.misses + 1;
-            *self = Resting { looked: self.looked, misses, era: self.era + 1, now: self.now, ..Resting::default() };
+            *self = Resting { misses, ..self.started_over() };
             self.follow(&last, fit);
         }
         wrong
@@ -492,6 +591,8 @@ impl Resting {
         fit: &mut dyn FnMut(&DrawItem) -> Fitted,
     ) -> Option<Option<(u32, Instance)>> {
         let place = self.places.get(&id)?;
+        let nothing = KeptObject::default();
+        let object = there(Some(object), place.fade).unwrap_or(&nothing);
         let light = match (&object.light, place.light) {
             (None, None) => true,
             (Some(l), Some(None)) => self.everywhere.get(&id).is_some_and(|o| alike(o, l)),
@@ -531,11 +632,11 @@ impl Resting {
                 }
                 let d = fit(it);
                 let right = listed
-                    && kind == d.kind()
+                    && kind == d.kind(place.fade)
                     && place.row == d.dress.row
                     && self.things.region(region) == region_of(it.pose.pos, d.reach);
                 let at = Instance::at(self.things.middle(region), &it.pose, d.size);
-                right.then(|| Some((record, at.looking(it, d.dress.row))))
+                right.then(|| Some((record, at.looking(it, d.dress.row).fading(place.fade))))
             }
             _ => None,
         }
@@ -632,11 +733,26 @@ impl Resting {
         } else {
             old.wait
         };
+        let (kept, mut fade) = (object.is_some(), self.fade_of(object, &old));
+        let object = there(object, fade);
         let fitted = object.and_then(|o| o.item.as_ref()).map(|it| (it, fit(it)));
+        if let Some(f) = fade.as_mut().filter(|f| !f.over) {
+            // One that comes begins once its mesh is there.
+            let near = |it: &DrawItem, d: &Fitted| {
+                self.eye.is_some_and(|eye| offset_vec(it.pose.pos - eye).length() <= NEVER_WAITS + d.reach)
+            };
+            let waits = !f.leaves && fitted.as_ref().is_some_and(|(it, d)| d.missing.is_some() && !near(it, d));
+            if waits && old.fade.is_none() {
+                f.from = self.now + FADE_WAITS;
+            } else if !waits {
+                f.from = f.from.min(self.now);
+            }
+            self.ending.push(Reverse((f.from + FADE, id)));
+        }
         // One that no stand-in may hold never comes to rest.
         let alone = fitted.as_ref().is_some_and(|(_, d)| d.alone);
-        let queued = old.queued.or(Some(self.now + QUIET)).filter(|_| !alone);
-        let mut new = Place { changed: self.now, wait, queued, ..Default::default() };
+        let queued = old.queued.or(object.map(|_| self.now + QUIET)).filter(|_| !alone);
+        let mut new = Place { changed: self.now, wait, queued, fade, ..Default::default() };
         if object.is_some() && old.queued.is_none() && !alone {
             self.queue.push_back((self.now + QUIET, id));
         }
@@ -649,7 +765,7 @@ impl Resting {
             }
         }
         if let Some((it, d)) = fitted {
-            let kind = d.kind();
+            let kind = d.kind(fade);
             let (region, _) = self.things.put(region_of(it.pose.pos, d.reach), d.reach);
             let record = match old.item {
                 Some((r, was, record)) if (r, was) == (region, kind) => {
@@ -661,7 +777,7 @@ impl Resting {
             let alike = self.things.get_mut(region).expect("just put").alike(kind).expect("just put");
             alike.width = alike.width.max(d.width);
             let at = Instance::at(self.things.middle(region), &it.pose, d.size);
-            self.writes.push((record, at.looking(it, d.dress.row)));
+            self.writes.push((record, at.looking(it, d.dress.row).fading(fade)));
             new.item = Some((region, kind, record));
             (new.row, new.middle) = (d.dress.row, at.place_of(d.middle));
             // Before the old one is given back: the same one stays in use.
@@ -712,8 +828,25 @@ impl Resting {
             count(&mut self.rows, old.row, false);
         }
         self.take_out(id, old);
-        if object.is_some() {
+        // One that has left too, until the kept world has it no more.
+        if kept {
             self.places.insert(id, new);
+        }
+    }
+
+    /// The fade of `object`, which was in `old`.
+    fn fade_of(&self, object: Option<&KeptObject>, old: &Place) -> Option<Fade> {
+        let leaves = match object?.passing {
+            Passing::Came if self.fades => false,
+            Passing::Leaves if self.fades => true,
+            _ => return None,
+        };
+        let known = old.item.is_some() || old.light.is_some() || !old.faces.is_empty();
+        match old.fade {
+            Some(f) if f.leaves == leaves => Some(f),
+            Some(f) => Some(f.turned(self.now)),
+            // One that is there already, or came while nothing faded.
+            None => Some(Fade { from: self.now, leaves, over: self.anew || known && !leaves }),
         }
     }
 
@@ -849,11 +982,12 @@ impl Resting {
         let mut lists: [BTreeMap<Together, Vec<Listed>>; 2] = Default::default();
         for f in regions.into_values() {
             let things = self.things.get(f.i).expect("found");
+            let fade = |id: &ObjectId| self.places.get(id).and_then(|p| p.fade).map_or(0.0, Fade::mark);
             if f.near || f.seen && !f.held {
-                picked.faces.extend(things.faces.iter().map(|(_, f)| f.clone()));
+                picked.faces.extend(things.faces.iter().map(|(id, f)| (f.clone(), fade(id))));
             } else if f.seen && !things.faces.is_empty() {
                 let restless = things.faces.iter().filter(|(id, _)| things.restless.contains_key(id));
-                picked.faces.extend(restless.map(|(_, f)| f.clone()));
+                picked.faces.extend(restless.map(|(id, f)| (f.clone(), fade(id))));
             }
             let middle = self.things.middle(f.i);
             let away = views.iter().map(|v| v.distance_to_cube(middle, f.half)).fold(f64::INFINITY, f64::min);
@@ -871,14 +1005,24 @@ impl Resting {
             picked.offsets.push([o.x as f32, o.y as f32, o.z as f32, 0.0]);
             let from = Vec3::new(o.x as f32, o.y as f32, o.z as f32);
             // A see-through thing: it casts no shadow, so only the view draws it.
-            let mut pane = |id: ObjectId, (look, mesh, _): Kind, version: u8, k: u32| {
+            let mut pane = |id: ObjectId, (look, mesh, _, fades): Kind, version: u8, k: u32| {
                 let Some(place) = self.places.get(&id) else { return };
                 let (page, entry) = (Some((k / PAGE) as usize), [k % PAGE, at]);
-                picked.panes.push(Pane { at: from + place.middle, id, look, mesh, version, page, entry, front: false });
+                picked.panes.push(Pane {
+                    at: from + place.middle,
+                    id,
+                    look,
+                    mesh,
+                    version,
+                    page,
+                    fades,
+                    entry,
+                    front: false,
+                });
             };
             for alike in &things.items {
                 // Its shadow is the same version's: none falls on itself from a surface that isn't drawn.
-                let (look, mesh, casts) = alike.kind;
+                let (look, mesh, casts, fades) = alike.kind;
                 let version = version(&mesh, look, alike.width / away);
                 if blends(look) {
                     for (id, k) in alike.ids.iter().filter(|_| f.seen && !f.held) {
@@ -891,7 +1035,7 @@ impl Resting {
                 {
                     // Neighbours are mostly in one page.
                     for run in alike.ids.chunk_by(|a, b| a.1 / PAGE == b.1 / PAGE) {
-                        let list = list.entry((look, mesh, version, run[0].1 / PAGE)).or_default();
+                        let list = list.entry((look, mesh, version, run[0].1 / PAGE, fades)).or_default();
                         list.extend(run.iter().map(|(_, k)| [k % PAGE, at]));
                     }
                 }
@@ -900,23 +1044,23 @@ impl Resting {
                 let Some((region, kind, k)) = self.places.get(id).and_then(|p| p.item) else { continue };
                 if region == f.i {
                     let k0 = things.find(kind).expect("the item's kind");
-                    let (look, mesh, _) = kind;
+                    let (look, mesh, _, fades) = kind;
                     let version = version(&mesh, look, things.items[k0].width / away);
                     if blends(look) {
                         pane(*id, kind, version, k);
                     } else {
-                        lists[0].entry((look, mesh, version, k / PAGE)).or_default().push([k % PAGE, at]);
+                        lists[0].entry((look, mesh, version, k / PAGE, fades)).or_default().push([k % PAGE, at]);
                     }
                 }
             }
         }
         let [view, shadow] = lists;
         for (lists, draws) in [(view, &mut picked.view), (shadow, &mut picked.shadow)] {
-            for ((look, mesh, version, page), list) in lists {
+            for ((look, mesh, version, page, fades), list) in lists {
                 let from = picked.list.len() as u32;
                 picked.list.extend(list);
                 let list = from..picked.list.len() as u32;
-                draws.push(Draw { look, mesh, version, page: Some(page as usize), list });
+                draws.push(Draw { look, mesh, version, page: Some(page as usize), fades, list });
             }
         }
         picked
@@ -1723,6 +1867,92 @@ mod tests {
         assert_eq!(ids(&r), some(&[]));
     }
 
+    /// Fades cost two writes for each thing, and nothing in between; many end over several pictures; and the rolling check
+    /// finds everything as it should be all the while.
+    #[test]
+    fn a_fade_is_written_when_it_begins_and_when_it_ends() {
+        let count = 1_200;
+        let mut world: IdMap<Kept> = [(id(0), ball(0, DVec3::new(0.0, 0.0, -5.0), 0.3))].into_iter().collect();
+        let mut r = Resting { fades: true, now: Duration::from_secs(5), ..Default::default() };
+        r.follow(&world, &mut fit);
+        assert_eq!(r.written().len(), 1);
+        let mark = |world: &mut IdMap<Kept>, passing: Passing| {
+            for n in 1..=count {
+                let mut o = KeptObject::clone(&ball(n, DVec3::new(n as f64 * 0.01, 0.0, -5.0), 0.3));
+                o.passing = passing;
+                world.insert(id(n), o.into());
+            }
+        };
+        let step = |r: &mut Resting, world: &IdMap<Kept>, ms: u64| {
+            r.rest(Duration::from_secs(5) + Duration::from_millis(ms), &Boxes(None));
+            r.follow(world, &mut fit);
+            assert_eq!(r.look_round(&mut fit), 0, "after {ms} ms");
+            let p =
+                r.pick(&[looking(DVec3::ZERO, 0.0).volume()], at(DVec3::ZERO), None, &|_, _, _| 0, &|_| false, None);
+            let drawn = |fades: bool| p.view.iter().filter(|d| d.fades == fades).map(|d| d.list.len()).sum::<usize>();
+            let marks: Vec<f32> = r.written().iter().map(|(_, i)| i.params[2]).collect();
+            (drawn(true), drawn(false), marks)
+        };
+        mark(&mut world, Passing::Came);
+        let (fading, still, marks) = step(&mut r, &world, 0);
+        assert_eq!((fading, still, marks.len()), (count, 1, count));
+        assert!(marks.iter().all(|m| *m == 6.0), "it begins now");
+        assert_eq!(step(&mut r, &world, 100), (count, 1, vec![]));
+        assert_eq!(step(&mut r, &world, 299), (count, 1, vec![]));
+        for (ms, left) in [(300, 700), (310, 200), (320, 0)] {
+            let (fading, still, marks) = step(&mut r, &world, ms);
+            assert_eq!((fading, still), (left, 1 + count - left), "after {ms} ms");
+            assert!(marks.iter().all(|m| *m == 0.0));
+        }
+        assert_eq!(step(&mut r, &world, 400), (0, 1 + count, vec![]));
+        mark(&mut world, Passing::Leaves);
+        let (fading, _, marks) = step(&mut r, &world, 1_000);
+        assert_eq!((fading, marks.len()), (count, count));
+        assert!(marks.iter().all(|m| *m == -7.0));
+        (0..3).for_each(|k| drop(step(&mut r, &world, 1_300 + k)));
+        assert_eq!(step(&mut r, &world, 1_400), (0, 1, vec![]));
+        // Let go of, nothing is left behind.
+        (1..=count).for_each(|n| drop(world.remove(&id(n))));
+        assert_eq!(step(&mut r, &world, 1_500), (0, 1, vec![]));
+        assert_eq!(r.places.len(), 1);
+        // Where everything is made anew, nothing fades again.
+        mark(&mut world, Passing::Came);
+        step(&mut r, &world, 2_000);
+        r.places.insert(id(9_999), Place::default());
+        r.rest(Duration::from_secs(8), &Boxes(None));
+        r.follow(&world, &mut fit);
+        assert_eq!(r.look_round(&mut fit), 1);
+        assert_eq!(step(&mut r, &world, 3_100).0, 0);
+    }
+
+    /// One that comes and waits for its mesh file begins to fade once it is there, after a second at the latest; near the
+    /// player it doesn't wait. In a new renderer nothing fades that was there before.
+    #[test]
+    fn what_comes_waits_for_its_mesh_but_not_near_the_player() {
+        let blob = BlobRef(pe_seams::Hash([3; 32]));
+        let mut without = |it: &DrawItem| Fitted { missing: Some(blob), ..fit(it) };
+        let came = |n: usize, z: f64| {
+            let mut o = KeptObject::clone(&ball(n, DVec3::new(0.0, 0.0, z), 0.5));
+            o.passing = Passing::Came;
+            (id(n), Kept::from(o))
+        };
+        let marks = |r: &mut Resting| r.written().iter().map(|(_, i)| i.params[2]).collect::<Vec<_>>();
+        let mut world: IdMap<Kept> = [came(1, -5.0), came(2, -90.0)].into_iter().collect();
+        let mut r = Resting { fades: true, eye: Some(at(DVec3::ZERO)), ..Default::default() };
+        r.rest(Duration::from_secs(5), &Boxes(None));
+        r.follow(&world, &mut without);
+        assert_eq!(marks(&mut r), [0.0, 0.0], "both were there before");
+        world.insert_all([came(3, -10.0), came(4, -60.0)]);
+        r.follow(&world, &mut without);
+        let mut found = marks(&mut r);
+        found.sort_by(f32::total_cmp);
+        assert_eq!(found, [6.0, 7.0], "the near one now, the far one in a second");
+        // Its mesh is there.
+        r.rest(Duration::from_millis(5_250), &Boxes(None));
+        r.arrivals(|_| true, &mut fit);
+        assert!(marks(&mut r).contains(&6.25), "the far one from now on");
+    }
+
     /// See-through things are drawn far to near, those equally far by id, and neighbours that are alike in one draw, but
     /// for those with two sides. The player's own come apart.
     #[test]
@@ -1734,6 +1964,7 @@ mod tests {
             mesh: MeshKey::Box(false),
             version: 0,
             page: Some(0),
+            fades: false,
             entry: [n as u32, 0],
             front,
         };

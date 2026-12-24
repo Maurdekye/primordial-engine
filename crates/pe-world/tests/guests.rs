@@ -713,7 +713,16 @@ fn a_saved_home_knows_who_made_what() {
     let source = w.blobs().put(&archive(1));
     let tag = tag_desc(&Hash(source.hash));
     let by = Author { key: keys.key(1), guest: true };
-    w.add_idle_script([5; 32], source, false, &[tag], &[], Some(Ran { born: 1, changed: 1 }), by).unwrap();
+    w.add_idle_script(
+        [5; 32],
+        source,
+        pe_world::script::Kind::Shared,
+        &[tag],
+        &[],
+        Some(Ran { born: 1, changed: 1 }),
+        by,
+    )
+    .unwrap();
     let exclude = scenery_ids().to_vec();
     let snap = w.snapshot(Frame(1));
     let next = Tracker::open(&State::default(), &[], &[], exclude.clone()).next(&snap, true).unwrap();

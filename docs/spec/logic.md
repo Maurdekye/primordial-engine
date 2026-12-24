@@ -2399,6 +2399,16 @@ pe_sdk::system! {
   follows the owner's asset, not a component id, because the id changes with each of the owner's versions. If the
   layout no longer matches, the binding script doesn't run, and says why. It may write the component's rows as its own,
   on objects that carry both scripts, but may not create an object with one.
+  - **A player's shader** (world-model.md 7.9c) is named the same way, by its asset, and its component is that of its
+    inputs: so a script moves the numbers of a material (`water.Water { speed }`) on objects that have it. There is no
+    script of the shader's to carry.
+    - **For now only a shader whose inputs are all plain numbers without gaps between them.** A script declares *all* fields
+      of a component as they lie, so it can't declare one with an image (it has no type for one), with an input inside a
+      struct (`wave.height` is no field's name) or with padding (after a `bool` and before a larger number, say). Not even
+      its other inputs can then be used.
+    - A new version with the same inputs is followed. One with another input stops the script, which says why.
+    - A script that declares only the fields it uses would lift all of this
+      (@ticket:primordial-engine/a-script-names-only-the-fields-it-uses-of-a-shad).
 - **Anyone may write the value,** verbatim: "well, other players writing that value is fine, as thats how it works in
   resonite; any player can edit any field, and that change propogates out to every other player". The latest write
   wins. A script that wants only one player's value sets the field's selector to that member or to the owner.

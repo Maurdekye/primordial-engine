@@ -286,7 +286,7 @@ mod tests {
         let script = SavedScript {
             asset: [1; 32],
             source: BlobRef::of(b"its source"),
-            local: false,
+            kind: crate::script::Kind::Shared,
             components: vec![owner],
             declared: vec![],
             ran: None,

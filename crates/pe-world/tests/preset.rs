@@ -208,7 +208,7 @@ fn a_session_s_frame_0_root_is_the_same_on_every_machine() {
     // in which both members have a row; and again when renderers, materials and colliders became components of their own
     // (3.2b); and again when the engine registry gained `Active` (3.2c); and again when an object's record lost its siblings
     // and children, and got its own place and when it was made (3.3).
-    assert_eq!(r.to_string(), "5b0422cc533f3612e04c5ca8aa65a54d1fb9f85b4feb21125018de8633ef6577");
+    assert_eq!(r.to_string(), "88b0126e6abbde06f501041e2da04eb22a27680e22e4087914c87e03aefe8e40");
     let w = m1_session(&session, BlobStore::default()).expect("a session");
     assert_eq!((w.line(), w.m1_marker()), (session.line, Some(m1_line())));
     assert_eq!(

@@ -6694,7 +6694,7 @@ impl Sim {
                 let shown = self.local.as_ref().filter(|_| self.present);
                 // What the player's own values are drawn over, in the domain shown.
                 if let Some(l) = shown {
-                    crate::own_looks::show(l.chain.me(), &l.own.values, s.per_player_shared());
+                    crate::own_looks::show(l.chain.me(), &l.own.values, &s);
                 }
                 // The newest predicted state for this machine's local scripts.
                 if let Some(t) = &self.local_scripts {

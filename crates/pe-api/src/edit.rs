@@ -419,6 +419,32 @@ fn set_field(
         let value = c.iter().flat_map(|x| x.to_le_bytes()).collect();
         return Ok(vec![Op::SetField { id, component: desc.id(), instance: 0, field: index as u16, value }]);
     }
+    // A shader, by its id or by the $name of the one this change commits, whose id nobody knows yet.
+    if f.link == Some(LinkType::Shader) {
+        let forms =
+            || bad(format!("{key} takes a shader's id (a:...), the $name of one this change commits, or null."));
+        let (component, field) = (desc.id(), index as u16);
+        let asset = match v {
+            Json::Null => [0; 32],
+            Json::String(name) if name.starts_with('$') => {
+                let of = |k: &u32| {
+                    let it = |o: &ROp| matches!(o, ROp::Shader { script: Script::New(n), .. } if n == k);
+                    on.change.ops.iter().any(it).then_some(AssetTarget::New(*k))
+                };
+                let Some(to) = on.change.script_refs.get(name).and_then(of) else {
+                    let mut e = bad(format!("{key}: it names {name}, a shader this change doesn't commit."));
+                    if let Unmapped::Refused(r) = &mut e {
+                        r.code = RefusalCode::InChange;
+                    }
+                    return Err(e);
+                };
+                return Ok(vec![Op::SetAsset { id, component, instance: 0, field, to }]);
+            }
+            Json::String(a) => crate::resolve::parse_asset(a).ok_or_else(forms)?,
+            _ => return Err(forms()),
+        };
+        return Ok(vec![Op::SetField { id, component, instance: 0, field, value: asset.to_vec() }]);
+    }
     let items: Vec<&Json> = match (f.count, v) {
         (1, v) => vec![v],
         (n, Json::Array(a)) if a.len() == n as usize => a.iter().collect(),
@@ -777,7 +803,7 @@ fn whole_row(
         ids::COLLIDER if given("density") && !given("own_density") => {
             bytemuck::bytes_of(&Collider { own_density: 1, ..Collider::default() }).to_vec()
         }
-        c => pe_world::components::default_row(c, given).unwrap_or_else(|| vec![0u8; desc.size()]),
+        c => pe_world::components::default_row(c, given).unwrap_or_else(|| desc.new_row()),
     };
     let bytes = put(start);
     Ok((Row { component: desc.id(), instance: 0, bytes }, links))
@@ -1013,7 +1039,7 @@ pub fn to_world(
     snap: &Arc<WorldSnapshot>,
     me: Option<ObjectId>,
 ) -> Result<WorldEdit, Unmapped> {
-    to_world_built(r, actor, snap, me, None)
+    to_world_built(r, actor, snap, me, FromSource::default())
 }
 
 fn refused_at(op: u32, code: RefusalCode, message: String) -> Unmapped {
@@ -1054,6 +1080,10 @@ fn tag_of(snap: &WorldSnapshot, script: &Script, op: u32) -> Result<(pe_sim::Com
             None => refused_at(op, RefusalCode::NotFound, format!("There's no script {}.", asset_text(a))),
         });
     };
+    if is_shader(snap, a) {
+        let why = "This is a shader. An object uses it through its Material, not by having it attached.";
+        return Err(refused_at(op, RefusalCode::Invalid, why.into()));
+    }
     let tag = pe_world::script::script_component_id(&v, pe_world::script::TAG_NAME, vec![])
         .filter(|c| components.contains(c))
         .ok_or_else(|| {
@@ -1062,9 +1092,23 @@ fn tag_of(snap: &WorldSnapshot, script: &Script, op: u32) -> Result<(pe_sim::Com
     Ok((tag, *a))
 }
 
+/// Said where nothing can read a shader.
+pub const NO_SHADERS: &str = "This machine can't read shaders, so it can't commit one.";
+
 /// Whether the world holds `a`'s data for some version: a running one, or an idle entry's.
 fn has_data(snap: &WorldSnapshot, a: &pe_world::script::AssetId) -> bool {
     snap.modules().contains_key(a) || snap.idle_scripts().contains_key(a)
+}
+
+/// Whether `a` is a player's shader (world-model.md 7.9c).
+fn is_shader(snap: &WorldSnapshot, a: &pe_world::script::AssetId) -> bool {
+    snap.idle_scripts().get(a).is_some_and(|i| i.kind == pe_world::script::Kind::Shader)
+}
+
+/// The name the next version of shader `a` has unless its author gives another: its component's.
+pub fn shader_name(snap: &WorldSnapshot, a: &pe_world::script::AssetId) -> Option<String> {
+    let i = snap.idle_scripts().get(a)?;
+    Some(snap.component_desc(*i.components.first()?)?.name().to_string())
 }
 
 /// The refusals of a change's script ops that need no build, run before `apply` builds (a build can take up to the
@@ -1076,14 +1120,25 @@ pub fn precheck_scripts(r: &Resolved, snap: &WorldSnapshot, by: pe_core::MemberK
     for (i, op) in r.ops.iter().enumerate() {
         let at = r.op_of.get(i).copied().unwrap_or(i as u32);
         match op {
-            ROp::Code { .. } if snap.scripts_held().is_some() => {
+            ROp::Code { .. } | ROp::Shader { .. } if snap.scripts_held().is_some() => {
                 let admin = snap.perms(by).is_some_and(|p| p & pe_world::perm::ADMIN != 0);
                 return Err(Unmapped::Refused(Box::new(crate::outcome::scripts_held(Some(at), Some(admin)))));
             }
             ROp::Code { script: Script::Existing(a), .. } if !snap.knows_script(a) => {
                 return Err(refused_at(at, RefusalCode::NotFound, format!("There's no script {}.", asset_text(a))));
             }
-            ROp::Code { script, .. } => {
+            ROp::Shader { script: Script::Existing(a), .. } if !snap.knows_script(a) => {
+                return Err(refused_at(at, RefusalCode::NotFound, format!("There's no shader {}.", asset_text(a))));
+            }
+            ROp::Shader { script: Script::Existing(a), .. } if has_data(snap, a) && !is_shader(snap, a) => {
+                let why = "This is a script, not a shader: commit it with `code`.";
+                return Err(refused_at(at, RefusalCode::Invalid, why.into()));
+            }
+            ROp::Code { script: Script::Existing(a), .. } if is_shader(snap, a) => {
+                let why = "This is a shader, not a script: commit it with `shader`.";
+                return Err(refused_at(at, RefusalCode::Invalid, why.into()));
+            }
+            ROp::Code { script, .. } | ROp::Shader { script, .. } => {
                 let known = match script {
                     Script::Existing(a) => Some(a),
                     Script::New(_) => None,
@@ -1092,7 +1147,7 @@ pub fn precheck_scripts(r: &Resolved, snap: &WorldSnapshot, by: pe_core::MemberK
                     let limit = pe_world::script::MAX_SCRIPTS as u32;
                     return Err(Unmapped::Refused(Box::new(crate::outcome::too_many_scripts(Some(at), limit))));
                 }
-                if known.is_none_or(|a| !has_data(snap, a)) {
+                if matches!(op, ROp::Code { .. }) && known.is_none_or(|a| !has_data(snap, a)) {
                     first = Some(*script);
                 }
             }
@@ -1142,14 +1197,23 @@ impl Order {
     }
 }
 
-/// [`to_world`], with the author's build of the change's `code` op (api.md 7: compiled once, at submission).
+/// What this machine made of a change's source before there is an entry: the build of its `code` op, or the block of its
+/// `shader` op.
+#[derive(Clone, Copy, Default)]
+pub struct FromSource<'a> {
+    pub built: Option<&'a crate::builds::Built>,
+    pub block: Option<&'a [u8]>,
+}
+
+/// [`to_world`], with what was made of the change's source (api.md 7: compiled once, at submission).
 pub fn to_world_built(
     r: &Resolved,
     actor: Actor,
     snap: &Arc<WorldSnapshot>,
     me: Option<ObjectId>,
-    built: Option<&crate::builds::Built>,
+    made: FromSource,
 ) -> Result<WorldEdit, Unmapped> {
+    let FromSource { built, block } = made;
     let refused = |op: u32, code: RefusalCode, message: String| {
         let mut f = refusal(code, message);
         f.op = Some(op);
@@ -1696,7 +1760,7 @@ pub fn to_world_built(
                         for (k, b) in &before {
                             // A field with a link to an object this change makes shows as it was given.
                             let given = links.iter().any(|l| match l {
-                                Op::SetLink { field, .. } => {
+                                Op::SetLink { field, .. } | Op::SetAsset { field, .. } => {
                                     snap.component_desc(c).is_some_and(|d| d.fields()[usize::from(*field)].name == *k)
                                 }
                                 _ => false,
@@ -1796,6 +1860,23 @@ pub fn to_world_built(
                 }
                 ops.push(if b.local { commit.as_local() } else { commit });
                 continue;
+            }
+            ROp::Shader { script, if_version, .. } => {
+                let Some(block) = block else {
+                    return Err(Unmapped::Failed(ApiError::new(ErrorCode::Unavailable, NO_SHADERS)));
+                };
+                let (target, base) = match script {
+                    Script::New(k) => (AssetTarget::New(*k), None),
+                    // The caller's base, else the current version, as for a script.
+                    Script::Existing(a) => {
+                        let base = match if_version {
+                            Some(v) => Some(version(v).map_err(Unmapped::Refused)?),
+                            None => snap.idle_scripts().get(a).map(|i| i.version),
+                        };
+                        (AssetTarget::Existing(*a), base)
+                    }
+                };
+                Op::commit_shader(target, base, block.to_vec().into())
             }
             ROp::RemoveScript { script, if_version } => {
                 if !snap.has_script(script) {

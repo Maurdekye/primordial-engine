@@ -291,8 +291,10 @@ pub(crate) fn decode_desc(id: ComponentId, bytes: &[u8]) -> Option<pe_sim::Compo
         f.color = color;
         fields.push(f);
     }
-    r.end()?;
-    let d = pe_sim::ComponentDesc::new(id, &name, fields).ok()?;
+    let mut d = pe_sim::ComponentDesc::new(id, &name, fields).ok()?;
+    if !r.0.is_empty() {
+        d = d.with_default(r.0).ok()?;
+    }
     (d.size() == size as usize && crate::tree::desc_bytes(&d) == bytes).then_some(d)
 }
 

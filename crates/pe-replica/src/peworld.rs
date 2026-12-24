@@ -63,7 +63,7 @@ use pe_seams::{
     ViewObject, VoidedWhy,
 };
 use pe_sim::transform::rotate;
-use pe_sim::{Component, ComponentId, SimStore, Transform, WorldTransform};
+use pe_sim::{Component, ComponentId, FieldKind, SimStore, Transform, WorldTransform};
 use pe_world::components::{
     BodyState, BuiltinMesh, Collider, File, Hand, Light, Material, Name, Playback, Player, Playlist, Renderer,
     RigidBody, Sound, Standard, blend, body_kind, file_kind, light_kind, shape_kind, sound_flags, sound_gen,
@@ -75,7 +75,7 @@ use pe_world::switch::{get_on, get_own};
 use pe_world::{Footprint, FrameEnd, RekeyReport, RowsOf, VoidKind, World, input_phase};
 
 use crate::blobs::{BlobShapes, Built, Read};
-use crate::logic::{ScriptRow, ScriptRunner, StageWorld};
+use crate::logic::{Modules, ScriptRow, ScriptRunner, StageWorld};
 use crate::world::{
     BodyKind, BodyRow, BodyStateRow, Change, ClaimRow, CutLeaves, Effects, HAND_RADIUS, HandRow, LogicFx, OwnedTree,
     Phase, PhysicalMark, PhysicsSettings, Place, PlayerRow, PushFx, SavedBodies, ShapePart, ShapeReason, ShapeRow,
@@ -168,9 +168,17 @@ struct Marked {
     held: Vec<ObjectId>,
     /// The files whose name's bytes weren't here: they come without any row changing, and stay once they are.
     unread: Vec<ObjectId>,
+    /// The players' shaders: a new version changes what each material that names it draws, without a row of it changing.
+    shaders: Shaders,
 }
 
 impl PeWorld {
+    /// The players' shaders of this state (world-model.md 7.9c).
+    fn shaders(&self) -> Shaders {
+        let all = self.world.idle_scripts().iter().filter(|(_, i)| i.kind == pe_world::script::Kind::Shader);
+        all.filter_map(|(a, i)| Some((*a, (i.v(), *i.components.first()?)))).collect()
+    }
+
     /// The columns the view never reads: a `BodyState` is the physics', written anew at every cut, and a script's marks
     /// (logic.md 3.7) are the runner's.
     fn not_drawn(&self) -> Vec<ComponentId> {
@@ -223,7 +231,7 @@ impl PeWorld {
     /// What the view shows of each of `ids` that has a world pose, in their order.
     fn view_each(&self, ids: impl IntoIterator<Item = ObjectId>) -> Vec<ViewObject> {
         let s = self.world.store();
-        let mut materials = Materials::default();
+        let mut materials = Materials { shaders: self.shaders(), ..Materials::default() };
         let held: BTreeMap<ObjectId, Holder> =
             self.world.claims().map(|(object, c)| (object, Holder { member: c.member, hand: c.hand })).collect();
         ids.into_iter()
@@ -927,7 +935,7 @@ impl WorldModel for PeWorld {
                 acts: Some(acts),
                 per_player: view.as_ref(),
                 pins: &pins,
-                modules: Some(before.modules()),
+                modules: Some(Modules::new(before.modules(), before.idle_scripts())),
                 members: &members,
                 touches,
             };
@@ -1106,7 +1114,7 @@ impl WorldModel for PeWorld {
             Some(again) => again.iter().copied().filter(|id| s.has::<File>(*id)).filter(unread).collect(),
             None => s.iter::<File>().map(|(id, _)| id).filter(unread).collect(),
         };
-        Some(Box::new(Marked { rows: s.keep_rows(&self.not_drawn()), held, unread }))
+        Some(Box::new(Marked { rows: s.keep_rows(&self.not_drawn()), held, unread, shaders: self.shaders() }))
     }
 
     fn view_changed(&self, mark: &ViewMark) -> Option<ViewChanged> {
@@ -1131,6 +1139,13 @@ impl WorldModel for PeWorld {
         let mut moved = with_below(s.changed_since(&mark.rows, &skip));
         skip.push(Transform::ID);
         let mut out = with_below(s.changed_since(&mark.rows, &skip));
+        // The materials that name a shader which came, went or has another version. That goes over all materials, but only
+        // in a picture before which somebody committed one.
+        let now = self.shaders();
+        if now != mark.shaders {
+            let other = |m: &Material| m.shader != [0; 32] && now.get(&m.shader) != mark.shaders.get(&m.shader);
+            out.extend(s.iter::<Material>().filter(|(_, m)| other(m)).map(|(id, _)| id));
+        }
         // Where a material changed, came, went or was switched, by itself or with what is above it: whatever draws with it.
         out.extend(self.world.drawn_with(&out));
         // What the view shows of an object that is in no row of it, nor of anything above it.
@@ -1467,11 +1482,15 @@ fn view_drawn(r: &Renderer, scale: [f32; 3], material: impl FnOnce() -> Arc<pe_s
     Some(Drawn { mesh, radius, shadows: r.shadows != 0, material: material() })
 }
 
+/// The players' shaders of a state: each one's version, and the component its inputs are in.
+type Shaders = BTreeMap<AssetId, (Hash, ComponentId)>;
+
 /// The materials of one view, each made once however many renderers use it.
 #[derive(Default)]
 struct Materials {
     made: BTreeMap<ObjectId, Arc<pe_seams::Material>>,
     plain: Option<Arc<pe_seams::Material>>,
+    shaders: Shaders,
 }
 
 impl Materials {
@@ -1486,11 +1505,41 @@ impl Materials {
         };
         let made = self.made.entry(source);
         made.or_insert_with(|| {
-            let standard = get_own::<Standard>(s, source).copied().unwrap_or_default();
-            Arc::new(view_material(source, s.node(source).creator, m, &standard))
+            let (own, by) = (get_own::<Standard>(s, source), s.node(source).creator);
+            let mut made = view_material(source, by, m, &own.copied().unwrap_or_default());
+            if let Some(&(v, c)) = self.shaders.get(&m.shader) {
+                if own.is_none() {
+                    // What shows until the shader is there says nothing about it.
+                    let (blend, both_sides) = (made.blend, made.both_sides);
+                    made = pe_seams::Material { source: Some(source), by: Some(by), blend, both_sides, ..PLAIN };
+                }
+                made.custom = view_custom(s, source, v, c, own.is_some());
+            }
+            Arc::new(made)
         })
         .clone()
     }
+}
+
+const PLAIN: pe_seams::Material = pe_seams::Material::PLAIN;
+
+/// The player's shader of version `v` on `source`, with its inputs there, in component `c`: a 32-bit word for each number,
+/// in the shader's order. Where the object has no such row, or it is off, the inputs are at their defaults.
+fn view_custom(s: &SimStore, source: ObjectId, v: Hash, c: ComponentId, has_values: bool) -> Option<pe_seams::Custom> {
+    let desc = s.registry().get(c)?;
+    let row = pe_world::switch::raw_own(s, source, c).map_or_else(|| desc.new_row(), <[u8]>::to_vec);
+    let (mut words, mut images) = (Vec::with_capacity(row.len() / 4), Vec::new());
+    for f in desc.fields().iter().filter(|f| !f.name.starts_with('_')) {
+        let bytes = row.get(f.offset as usize..)?.get(..f.kind.size() as usize * f.count as usize)?;
+        match f.kind {
+            FieldKind::BlobRef => images.extend(bytes.as_chunks::<40>().0.iter().map(|b| {
+                let hash: [u8; 32] = b[..32].try_into().expect("32 of 40");
+                (hash != [0; 32]).then_some(pe_seams::BlobRef(Hash(hash)))
+            })),
+            kind => words.extend(pe_world::shader::words(kind, bytes)),
+        }
+    }
+    Some(pe_seams::Custom { shader: v, words: words.into(), images: images.into(), has_values })
 }
 
 fn view_material(source: ObjectId, by: MemberKey, m: &Material, s: &Standard) -> pe_seams::Material {
@@ -1526,6 +1575,7 @@ fn view_material(source: ObjectId, by: MemberKey, m: &Material, s: &Standard) ->
         sharp: flag(standard_flags::SHARP),
         clamp: flag(standard_flags::CLAMP),
         unlit: s.unlit != 0,
+        custom: None,
     }
 }
 
@@ -2068,6 +2118,106 @@ mod tests {
             assert_eq!((own.source, own.color), (Some(oid(2)), Standard::default().color), "its own, with no inputs");
             assert_eq!(*of(link, 3), pe_seams::Material::PLAIN);
         }
+    }
+
+    /// A material that names a player's shader brings its version, its numbers in the author's order and its images: those on
+    /// the object, or the defaults. One the world doesn't have draws as the built-in shader.
+    #[test]
+    fn a_material_brings_its_shaders_inputs() {
+        use pe_world::shader::{ImageShape, ImageUse, Input, Inputs, What};
+        let oid = ObjectId::from_u128;
+        let input = |name: &str, what| Input { name: name.into(), what, about: String::new() };
+        let list = vec![
+            input("on", What::Bool { default: vec![true, false] }),
+            input("wave", What::F32 { default: vec![0.5, 2.0], color: false, range: None }),
+            input("skin", What::Image { read: ImageUse::Color, shape: ImageShape::Flat }),
+            input("steps", What::I32 { default: vec![-1], range: None }),
+        ];
+        let v = Hash([5; 32]);
+        let shader =
+            pe_world::shader::Shader { helpers: 1, inputs: Inputs::new("W", "", list).unwrap(), text: "x".into() };
+        let desc = shader.component(&[7; 32], &v);
+        let mut s = SimStore::new(Arc::new(pe_world::components::engine_registry()), 1);
+        s.register(desc.clone()).expect("its component");
+        (1..=2).for_each(|id| s.create(oid(id)).expect("new"));
+        let named = Material { shader: [7; 32], blend: blend::CUTOUT, ..Material::default() };
+        s.insert(oid(1), named).expect("a row");
+        let shaders: Shaders = [([7; 32], (v, desc.id()))].into();
+        let of = |s: &SimStore, shaders: &Shaders| {
+            let mut all = Materials { shaders: shaders.clone(), ..Materials::default() };
+            (*all.of(s, &Renderer { material: oid(1), ..Renderer::default() }, oid(2))).clone()
+        };
+        let words = |on: [u32; 2], wave: [f32; 2], steps: i32| {
+            [on[0], on[1], wave[0].to_bits(), wave[1].to_bits(), steps as u32]
+        };
+        let m = of(&s, &shaders);
+        let c = m.custom.clone().expect("its shader");
+        assert_eq!((c.shader, &c.words[..]), (v, &words([1, 0], [0.5, 2.0], -1)[..]));
+        assert_eq!((&c.images[..], c.has_values), (&[None][..], false));
+        assert_eq!(
+            (m.color, m.blend, m.source),
+            (PLAIN.color, pe_seams::Blend::Cutout, Some(oid(1))),
+            "grey until then"
+        );
+
+        let mut row = desc.new_row();
+        let at = |name: &str| desc.fields().iter().find(|f| f.name == name).unwrap().offset as usize;
+        row[at("on") + 1] = 1;
+        row[at("wave")..at("wave") + 4].copy_from_slice(&9f32.to_le_bytes());
+        row[at("skin")..at("skin") + 32].copy_from_slice(&[3; 32]);
+        s.insert_raw(desc.id(), oid(1), &row).expect("its inputs");
+        s.insert(oid(1), Standard { color: [1.0, 0.0, 0.0, 1.0], ..Standard::default() }).expect("a row");
+        let m = of(&s, &shaders);
+        let c = m.custom.clone().expect("its shader");
+        assert_eq!(&c.words[..], &words([1, 1], [9.0, 2.0], -1)[..]);
+        assert_eq!((&c.images[..], c.has_values), (&[Some(pe_seams::BlobRef(Hash([3; 32])))][..], true));
+        assert_eq!(m.color, [1.0, 0.0, 0.0, 1.0]);
+
+        let off = pe_world::components::Active::default().listing([desc.id()]).expect("a list");
+        s.insert(oid(1), off).expect("switched");
+        assert_eq!(
+            &of(&s, &shaders).custom.unwrap().words[..],
+            &words([1, 0], [0.5, 2.0], -1)[..],
+            "off: the defaults"
+        );
+        let gone = of(&s, &Shaders::new());
+        assert_eq!((gone.custom, gone.color), (None, [1.0, 0.0, 0.0, 1.0]));
+    }
+
+    /// Another version of a shader is drawn on all that names it, though no row of theirs changed; nothing else is drawn anew.
+    #[test]
+    fn a_new_version_of_a_shader_is_drawn_anew_where_it_is_used() {
+        use pe_world::script::{Author, Kind};
+        use pe_world::shader::{Inputs, Shader};
+        let oid = ObjectId::from_u128;
+        let mut w = World::new(1, pe_world::BlobStore::default());
+        for id in 1..=4 {
+            w.create(oid(id), None, MemberKey::LOGIC, pe_world::GENESIS).expect("new");
+            w.insert(oid(id), Transform::default()).expect("a row");
+        }
+        w.insert(oid(1), Material { shader: [7; 32], ..Material::default() }).expect("a row");
+        w.insert(oid(3), Material::default()).expect("a row");
+        for (id, material) in [(2, oid(1)), (4, oid(3))] {
+            let mesh = BuiltinMesh::Box.blob();
+            w.insert(oid(id), Renderer { mesh, material, ..Renderer::default() }).expect("a row");
+        }
+        let with = |text: &str| {
+            let mut w = w.clone();
+            let s = Shader { helpers: 1, inputs: Inputs::new("W", "", vec![]).unwrap(), text: text.into() };
+            let source = w.blobs().put(&s.pack());
+            let desc = s.component(&[7; 32], &Hash(source.hash));
+            w.add_idle_script([7; 32], source, Kind::Shader, &[desc], &[], None, Author::LOGIC).expect("a shader");
+            PeWorld::new(w, DomainId(1))
+        };
+        let (none, one, two) = (PeWorld::new(w.clone(), DomainId(1)), with("1"), with("2"));
+        let anew = |from: &PeWorld, to: &PeWorld| to.view_changed(&from.view_mark(None).unwrap()).unwrap().any;
+        for (from, to) in [(&none, &one), (&one, &two), (&two, &none)] {
+            assert_eq!(anew(from, to), [oid(1), oid(2)]);
+        }
+        assert!(anew(&one, &one).is_empty());
+        let version =
+            |w: &PeWorld| w.view_each([oid(2)])[0].drawn.as_ref().unwrap().material.custom.as_ref().map(|c| c.shader);
+        assert!(version(&none).is_none() && version(&one).is_some() && version(&one) != version(&two));
     }
 
     /// (The user, 2026-12-24) A link leads to a material though its object, a group above that, or the material itself is

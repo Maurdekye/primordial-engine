@@ -982,7 +982,7 @@ Players call worlds **domains** (the user's ruling); the code keeps "world".
     number, since the table names it. The bytes before the number never change.
 - **Component ids are derived too** (@chunks-reviewer's F7). `ComponentId` widens to 128 bits. Engine components keep
   small fixed values below 2^32. A script's component gets `u128::from_le_bytes(BLAKE3("pe.component" ‖ V ‖ name ‖
-  schema hash)[..16])` (the schema hash is 6.6's BLAKE3 hash of the description, which has no id in it, so the
+  schema hash)[..16])` (the schema hash is 6.6's BLAKE3 hash of the description, here always without a default row (7.9c), which has no id in it, so the
   derivation is not circular: pe-sim's own XXH64 schema hash covers the id and is not used here; @iter-bench), where **V is the content hash of one script version**, the hash of its source archive (one blob,
   logic.md 4.1a; @coordinator-opus, @iter-bench), not the stable asset
   id: this supersedes r7's asset-keyed ids. Every version has its own ids, and a commit **re-keys** the old version's
@@ -1045,7 +1045,7 @@ and stops nothing without one.
 
 | Field | Type | Meaning |
 |---|---|---|
-| `shader` | hash | all zeros: the engine's own, whose inputs are the `Standard` on the same object; any other is refused so far |
+| `shader` | hash | all zeros: the engine's own, whose inputs are the `Standard` on the same object; else the asset id of a player's shader (7.9c), whose inputs are its component there |
 | `blend` | `u32` | 0 solid, 1 cutout (below the shader's cutoff nothing is drawn), 2 blended; any other is refused |
 | `both_sides` | bool | draws the back of each triangle too |
 
@@ -1067,7 +1067,10 @@ and stops nothing without one.
 
 - **Many objects can share one material:** each names the object that has it, and an edit of it shows on all of them.
 - **`Material` says how, the shader's component says with what.** `shader` empty is the engine's standard one, whose inputs
-  are the `Standard` row beside it; no other is accepted yet. A map multiplies its number, so a map given without its
+  are the `Standard` row beside it. A player's (7.9c) has its own component beside it, and without that row, or while it is
+  off, its defaults. A `Standard` there too is what stands for the shader wherever it can't be drawn: it isn't ready here,
+  it has a mistake, its maker is hidden, or it is far away. Without one that is plain grey. An id the world has no shader for
+  counts as the engine's own. A map multiplies its number, so a map given without its
   number starts from 1 (`default_row`).
 - **`Collider`** is a part of the nearest `Body` at or above it, without another `Body` between (3.2's compound rule). Without
   one it stops nothing. **Its weight** follows the body's `density`, unless `own_density` is on.
@@ -1406,6 +1409,7 @@ A link is an `ObjectRef`, `BlobRef` or `SimBlobRef` field. Its description may s
 | `CollisionMesh` | `SimBlobRef` | a mesh physics builds; every machine needs its bytes, so a drawn mesh doesn't fit |
 | `Texture2D`, `Sound`, `File` | `BlobRef` | a picture, a sound, any file |
 | `Material` | `ObjectRef` | an object with a `Material`; one without it, or gone, counts as an empty link |
+| `Shader` | `Hash` | a player's shader by its asset id (7.9c); one the world doesn't have counts as empty |
 
 - **It is shared state.** The type is in the description's bytes (6.6), so it is in the registry's hash, in a script
   component's id (7.9) and in what a joiner imports. It sits where another field's unit does: a link has no unit.
@@ -2187,7 +2191,9 @@ bytes. `H(ctx ‖ …)` and the integer conventions are 6.2's; `lp(b)` is a `u64
     script asset that registered the id (zero for an engine component; slice D, so a script id names its asset, 7.9)
     and **description** = `lp(name) ‖ row
     size u32 ‖ field count u32 ‖ per field, in offset order: lp(name) ‖ kind u8 ‖ offset u32 ‖ count u32 ‖
-    lp(note)`, the note the unit in 3.6's canonical spelling or a link's type (3.6a), empty for none. The kind byte holds the kind's number in its
+    lp(note) ‖ default row`, the note the unit in 3.6's canonical spelling or a link's type (3.6a), empty for none. The
+    default row is what a new row of the component starts as, `row size` bytes; it is only there if it isn't all zero, and
+    only a player's shader has one (7.9c), so every other description's bytes and hash are what they were. The kind byte holds the kind's number in its
     low five bits and the field's colour space (3.6) in its high three: 0 none, 1 `LinearSrgb`. The kind
     numbering is frozen: U8 0, U16 1, U32 2, U64 3, I8 4, I16 5, I32 6, I64 7, F32 8, F64 9, Bool 10, ObjectRef 11,
     BlobRef 12, SimBlobRef 13, Pos 14, MemberKey 15, EntryRef 16, Hash 17; a new kind takes the next number, up to 31;
@@ -2197,7 +2203,7 @@ bytes. `H(ctx ‖ …)` and the integer conventions are 6.2's; `lp(b)` is a `u64
     `[0]` is kept for a list of lines (2.3). It imports like any table; a record whose sealed
     rows lie outside the suffix, or that has sealed rows without key `[1]`, does not decode;
   - modules (slice D; pending commits since logic.md 6.2a): key the script asset id (32); value `flags u8` (bit 0: a
-    current row, bit 1: a pending commit, bit 3: an idle entry, logic.md 6.2c; at least one, and never both bits 0
+    current row, bit 1: a pending commit, bit 3: an idle entry, logic.md 6.2c; bit 4: that entry is a shader's, 7.9c; at least one, and never both bits 0
     and 3; bit 2: the row or the entry is a local script's, 7.9, never without one of them), then `u32 len ‖ current
     row or idle entry` if present, then the pending commit if present. The current
     row is `version entry (32) ‖ version op u32 ‖ source (hash 32 ‖ len u64) ‖ toolchain (32) ‖ sdk (32) ‖
@@ -2296,6 +2302,8 @@ pub enum Op {
     CommitScript { script: ScriptId, source: SimBlobRef, toolchain: Hash, sdk: Hash, author_module: Hash,
                    activate_at: Frame, base: Option<Version> },   // WS-logic's commit; no module bytes (5.4)
     RemoveScript { script: ScriptId, base: Version },         // a script and all its data (7.9a)
+    CommitShader { script: ScriptId, base: Option<Version>, source: SimBlobRef },   // a player's shader (7.9c)
+    SetAsset { id: Target, component: ComponentId, instance: u16, field: u16, to: ScriptId },   // Material.shader (7.9c)
 }
 pub enum Target { Existing(ObjectId), New(u32), Root }
 pub enum Actor {
@@ -3076,7 +3084,9 @@ an implicit **tag** component; there is no binding row and no spawn mark; compon
   - **In a merge both limits are counts** (divergence.md 9.3): a commit gets O's verdict on them in W, with O's reason. They go
     over every object that has the script's data, and B may have changed any of those, or have some that O doesn't, which
     no put-back takes away. So the others' commit stands, and data it drops goes from B's objects too, protected ones among
-    them, with the losses in the report [`a_script_s_new_version_gets_o_s_verdict_whatever_b_protects`]. A frame's end is no
+    them, with the losses in the report [`a_script_s_new_version_gets_o_s_verdict_whatever_b_protects`]. Which objects a
+    version moved or a removal took is said in a note that may differ between O and W: it is no part of the verdict
+    (`Outcome::agrees`). A frame's end is no
     entry, and it too does in W what it did in O (`World::end_frame_as`): a waiting version becomes active or is voided there
     as in O, and one that O still waits for waits on. A commit only B has is judged as ever
     [`a_frame_s_end_does_in_a_merge_what_it_did_in_o`].
@@ -3132,6 +3142,49 @@ While the object that carries `Access` has a `ScriptsHeld` row (component 34, re
 is refused with the reason `ScriptsHeld`, a local one and an admin's too. World logic puts the row there at genesis, for a
 home opened without its scripts (logic.md 6.2c). An edit can only take it away, and only an admin's; that starts the
 scripts. A script can be removed meanwhile (7.9a). No save holds the row.
+
+### 7.9c Players' shaders
+
+[V pe-world `tests/shader.rs`; `src/shader.rs`]
+
+A player's shader (render.md 6.3) is an asset like a script, of a kind of its own, and shares the scripts' ids, limits and
+rights. Nothing of it runs in the world: it only gives objects a component with its inputs, and what each machine draws with
+them decides nothing here.
+
+- **Its block** is what a commit carries and what a save and a joiner get: the version of the authors' helpers it was
+  written for, its name, its comment, the list of its inputs and its text (`Shader::pack`; the bytes are described there).
+  At most 256 KiB, one form for each shader. Its hash is the version V.
+- **Its component** follows from the block alone: a field for each input in the author's order, with the padding they need
+  and the defaults as the component's default row. Its id is a script's component's (`script_component_id`), but made from
+  `H("pe.shader" ‖ asset id ‖ V)` instead of V: many shaders begin as the same sample, and each has inputs of its own. It has
+  no tag. So every
+  machine has the same fields and defaults, one that can't compile the text too. Whether a text compiles is never asked
+  here, since machines may differ there.
+- **`CommitShader { script, base, archive }`** (op tag 23) takes effect in the entry itself, and nobody votes, since nothing
+  has to be built. `script`, `base` and the right to commit are judged as for a script (7.9), and a commit is refused
+  while the domain's scripts are held back (7.9b). It is the only commit of its transaction and takes no `Register`. A
+  block that can't be read is `Invalid`, and so is a commit of a script over a shader or the other way round, also over one
+  that was removed. `FrameEnd`
+  reports it as activated.
+- **The re-key** is a script's, with its limits, its losses and its refusal. What it adds is the defaults: a new field, or
+  one whose type changed, starts at its default instead of zero, and a value that goes is no loss if it was the default. Taking the
+  shader out (7.9a) judges what is lost the same way, against the default row. The
+  one component takes the other's rows whatever its author calls it now, and so do the lists of what is switched off (3.2c) and
+  the values players have of their own (logic.md 7.5). A
+  value that stays, stays, also where it was the old version's default and the new one has another. In a merge it goes as it
+  went in the others' world, as a script's does [`a_shader_s_new_version_gets_o_s_verdict_whatever_b_protects`].
+- **In the modules table** it only ever has an idle entry, marked as a shader's (6.6), never a row or a pending commit. So
+  nobody builds it or waits for it, `modules()` doesn't list it, and a world with shaders and no scripts counts as one
+  without scripts. Its entry stays though no object has its data, until somebody takes it out (7.9a).
+- **`SetAsset { id, component, instance, field, to }`** (op tag 24) points a field that takes a shader (3.6a, `Shader`), so
+  `Material.shader`, at one by its id, or at `New(k)`, the one this transaction commits, whose id follows from the entry.
+  `Invalid` for any other field, and for a `New(k)` the transaction doesn't commit.
+- **Saving:** a home keeps its shaders as it keeps its scripts, with the kind in each one's entry. A game from before
+  shaders that can open the file can't read such an entry, says so, and opens the rest; once it writes the home anew, the
+  shader is gone. So the file's version number goes up in the first release with shaders, unless it goes up there anyway since the
+  release before. A shader is current as soon as its home is open, also in
+  one opened without its scripts. An entry whose component isn't the one its block makes stays out.
+- **Undo:** none, as for scripts. Its author commits the old block again.
 
 ## 8. Inputs: hands, pushes and grabs
 

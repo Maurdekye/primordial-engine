@@ -201,7 +201,18 @@ struct Cx<'a> {
     scripts: bool,
 }
 
+/// What [`World::move_to_version`] did: its report, if it moved anything, the live rows it touched, and the version each
+/// live object it touched had before, in object order.
+type Moved = (Option<RekeyReport>, Vec<(ObjectId, ComponentId)>, Vec<(ObjectId, Version)>);
+
 impl Cx<'_> {
+    /// Notes the objects this commit's re-key moved, each with its version before.
+    fn moved(&mut self, was: Vec<(ObjectId, Version)>) {
+        if !was.is_empty() {
+            self.notes.push(Note::Rekeyed(Arc::new(was)));
+        }
+    }
+
     /// The instance tag of a row op `i` adds (7.6).
     fn tag(&self, i: u32) -> [u8; 16] {
         row_tag(self.line, self.author, self.chain, self.seq, i).to_le_bytes()
@@ -531,41 +542,44 @@ impl World {
         for (i, p) in tx.preconditions.iter().enumerate() {
             self.check(i as u32, p).map_err(|r| (None, r))?;
         }
-        // At most one `CommitScript`, and a `Register` only before it (7.9).
-        let commit = tx.ops.iter().position(|o| matches!(o, Op::CommitScript { .. }));
+        // At most one `CommitScript`, and a `Register` only before it (7.9). A `CommitShader` counts as one and takes no
+        // `Register` (7.9c).
+        let commit = tx.ops.iter().position(|o| o.commits().is_some());
+        let shader = commit.is_some_and(|c| matches!(tx.ops[c], Op::CommitShader { .. }));
         let register = tx.ops.iter().position(|o| matches!(o, Op::Register { .. }));
-        let commits = tx.ops.iter().filter(|o| matches!(o, Op::CommitScript { .. })).count();
+        let commits = tx.ops.iter().filter(|o| o.commits().is_some()).count();
         let registers = tx.ops.iter().filter(|o| matches!(o, Op::Register { .. })).count();
-        if commits > 1 || registers > 1 || register.is_some_and(|r| commit.is_none_or(|c| r > c)) {
+        if commits > 1 || registers > 1 || register.is_some_and(|r| shader || commit.is_none_or(|c| r > c)) {
             return Err((None, invalid()));
         }
         // The asset it commits to: an existing one, or a new one's id derived from this entry (7.9).
-        let script = commit.and_then(|c| match &tx.ops[c] {
-            Op::CommitScript { script, source, .. } => {
-                let asset = match *script {
-                    AssetTarget::Existing(a) => a,
-                    AssetTarget::New(k) => asset_created(src.line, src.author, src.chain, src.seq, k),
-                };
-                Some((asset, Hash(source.hash)))
-            }
-            _ => None,
+        let script = commit.and_then(|c| tx.ops[c].commits()).map(|(script, source, _)| {
+            let asset = match script {
+                AssetTarget::Existing(a) => a,
+                AssetTarget::New(k) => asset_created(src.line, src.author, src.chain, src.seq, k),
+            };
+            (asset, Hash(source.hash))
         });
         // The commit's source before any op, so its `Register` is judged against a valid version (logic.md 4.1a;
         // @coordinator-opus): its size from the length alone, then its form, on the bytes the entry
         // carries. A malformed one is refused, and the old version keeps running.
         if let Some(c) = commit
-            && let Op::CommitScript { script, source, archive, .. } = &tx.ops[c]
+            && let Some((script, source, archive)) = tx.ops[c].commits()
         {
             let c = c as u32;
             if source.len > u64::from(MAX_SOURCE_BYTES) {
                 return Err((Some(c), Reason::TooLarge { limit: MAX_SOURCE_BYTES }));
             }
-            check_source(archive).map_err(|_| (Some(c), invalid()))?;
+            // (A shader's block is read where its op is.)
+            if !shader {
+                check_source(archive).map_err(|_| (Some(c), invalid()))?;
+            }
+            // A script never becomes a shader, or a shader a script, not even one that was removed: others may still name it.
             // A new asset only by `New(k)`; `Existing` names one the world knows (current, pending or removed), never a
             // creation (@coordinator-opus). A removed script comes back under its own id, which other scripts name it by
             // (7.9a). Before the `Register`, by which the world would know any id.
             if let AssetTarget::Existing(a) = script
-                && !self.knows(a)
+                && (!self.knows(&a) || self.was_shader(&a) == Some(!shader))
             {
                 return Err((Some(c), invalid()));
             }
@@ -833,7 +847,7 @@ impl World {
         // build the version (5.3; @coordinator-opus). A refused edit stores nothing; what a rollback,
         // or a dry run on the author's machine, leaves behind is store garbage, pruned with the store.
         if let Some(c) = commit
-            && let Op::CommitScript { archive, .. } = &tx.ops[c]
+            && let Some((.., archive)) = tx.ops[c].commits()
         {
             self.blobs().put(archive);
         }
@@ -1044,6 +1058,19 @@ impl World {
                 let id = self.live(cx, *id)?;
                 self.op_set_link(cx, i, id, *component, *instance, *field, *element, *to)
             }
+            Op::SetAsset { id, component, instance, field, to } => {
+                let id = self.live(cx, *id)?;
+                let desc = self.store.registry().get(*component).ok_or_else(invalid)?;
+                let takes = desc.fields().get(usize::from(*field)).and_then(|f| f.link);
+                let asset = match *to {
+                    AssetTarget::Existing(a) => Some(a),
+                    AssetTarget::New(k) => Some(asset_created(cx.line, cx.author, cx.chain, cx.seq, k))
+                        .filter(|a| cx.script.is_some_and(|(s, _)| s == *a)),
+                };
+                let asset = asset.filter(|_| takes == Some(pe_sim::LinkType::Shader));
+                let asset = asset.ok_or_else(|| invalid_field(*component, u32::from(*field)))?;
+                self.set_field(cx, i, id, *component, *instance, *field, &asset, crate::edit::Scope::ByMode)
+            }
             Op::RestoreFeed { id, component, field, member, row } => {
                 self.op_restore_feed(cx, *id, *component, *field, *member, row.as_ref())
             }
@@ -1074,7 +1101,7 @@ impl World {
                 if !crate::script::declared_fit(components, modes) {
                     return Err(invalid());
                 }
-                self.register_script(&asset, &v, components)?;
+                self.register_script(&asset, &v, components, crate::script::Kind::Shared)?;
                 cx.registered = Some(components.clone());
                 cx.declared = modes.clone();
                 Ok(())
@@ -1100,6 +1127,7 @@ impl World {
                 self.op_commit(cx, i, asset, *base, row)
             }
             Op::RemoveScript { script, base } => self.op_remove_script(cx, i, *script, *base),
+            Op::CommitShader { base, source, archive, .. } => self.op_commit_shader(cx, i, *base, *source, archive),
             Op::AttestBuild { script, version, module } => self.op_attest(cx, *script, *version, *module),
             Op::BuildFailed { script, version, reason, module, .. } => {
                 self.op_build_failed(cx, *script, *version, *reason, *module)
@@ -1255,7 +1283,7 @@ impl World {
 
     /// [`World::activate`], without asking whether the author may.
     fn make_current(&mut self, a: AssetId, p: &PendingCommit, frame: Frame) -> ActivationResult {
-        let (report, _) = self.move_to_version(&a, p.v(), &p.components, &p.modes, p.author, p.version)?;
+        let (report, _, _) = self.move_to_version(&a, p.v(), &p.components, &p.modes, p.author, p.version)?;
         let activate_at = Frame(frame.0 + 1);
         let crate::script::Ran { born, changed } = self.start_of(&a, p.v(), activate_at);
         let row = ModuleRow {
@@ -1301,9 +1329,8 @@ impl World {
 
     /// Moves asset `a`'s rows from its current version, or its idle entry, to the one with source hash `v` (7.9), whose
     /// `components` are registered: the re-key, the per-player tables and the cycle pins; or only the declared modes when the source is
-    /// the same or `a` has no version yet. Returns the report of a re-key and the live rows it touched. All or nothing.
+    /// the same or `a` has no version yet. All or nothing.
     /// The modules row is the caller's.
-    #[allow(clippy::type_complexity)]
     fn move_to_version(
         &mut self,
         a: &AssetId,
@@ -1312,7 +1339,7 @@ impl World {
         modes: &[crate::per_player::Declared],
         author: MemberKey,
         version: Version,
-    ) -> Result<(Option<RekeyReport>, Vec<(ObjectId, ComponentId)>), (VoidKind, Option<Blocked>)> {
+    ) -> Result<Moved, (VoidKind, Option<Blocked>)> {
         let (had, old_components) = self.data_of(a).map_or((None, Vec::new()), |(v, c)| (Some(v), c));
         if had.is_some_and(|had| had != v) {
             let reg = self.store.registry();
@@ -1329,11 +1356,15 @@ impl World {
             // Unreachable once the plan has passed: its moves name rows it just read. Mapped to a void, not a panic,
             // but debug builds flag it so a future failure is not taken for a block.
             let mut rows: Vec<_> = moves.iter().flat_map(crate::script::Move::rows).collect();
+            let mut live: BTreeSet<ObjectId> = moves.iter().filter_map(crate::script::Move::live).collect();
             let mut w = self.clone();
             for o in w.relist_off(&old_components, &new) {
                 w.touch(o, version);
                 rows.push((o, ids::ACTIVE));
+                live.insert(o);
             }
+            // As they were: `self` hasn't changed yet.
+            let was = live.into_iter().map(|o| (o, node_version(&self.store.node(o)))).collect();
             let moved = w.apply_rekey(moves, version.entry, version.op);
             debug_assert!(moved.is_ok(), "a planned re-key applies: {moved:?}");
             moved.map_err(|_| (VoidKind::RekeyBlockedAtActivation, None))?;
@@ -1347,12 +1378,12 @@ impl World {
                 w.cycle_pins = Arc::new(pins);
             }
             *self = w;
-            Ok((Some(r), rows))
+            Ok((Some(r), rows, was))
         } else {
             // A first version, or the same source again: no row moves, and the declared modes replace the
             // component-wide rows the asset's components had (the same ones, for the same source).
             self.set_declared(&old_components, modes);
-            Ok((None, Vec::new()))
+            Ok((None, Vec::new(), Vec::new()))
         }
     }
 
@@ -1440,9 +1471,10 @@ impl World {
             // The limits passed above on this very state, so the move can't fail on them.
             let moved = self.move_to_version(&script, new.v(), &components, &modes, cx.author, new.version);
             debug_assert!(moved.is_ok(), "a commit judged fit re-keys: {moved:?}");
-            let (report, rows) = moved.map_err(|_| invalid())?;
+            let (report, rows, was) = moved.map_err(|_| invalid())?;
             cx.fp.rows.extend(rows);
             cx.fp.rekey = report.clone();
+            cx.moved(was);
             self.local_commits.push((script, new.version, report));
             let crate::script::Ran { born, changed } = self.start_of(&script, new.v(), cx.frame);
             self.start_version(script, ModuleRow { components, born, changed, by, ..new });
@@ -1485,12 +1517,61 @@ impl World {
                 source: pending.source,
                 components: pending.components.clone(),
                 ran: None,
-                local: false,
+                kind: crate::script::Kind::Shared,
                 by,
             };
             Arc::make_mut(&mut self.idle).insert(script, entry);
         }
         Arc::make_mut(&mut self.pending).insert(script, pending);
+        Ok(())
+    }
+
+    /// `CommitShader` (7.9c): the base and the block, then the version is the asset's from here on, with the old one's rows
+    /// moved to it. It stays an idle entry, since nothing of it runs.
+    fn op_commit_shader(
+        &mut self,
+        cx: &mut Cx,
+        i: u32,
+        base: Option<Version>,
+        source: crate::components::BlobRef,
+        block: &[u8],
+    ) -> Result<(), Reason> {
+        use crate::script::{Author, IdleScript, Kind};
+        let (asset, v) = cx.script.ok_or_else(invalid)?;
+        self.their_script(cx, &asset)?;
+        if self.scripts_held().is_some() {
+            return Err(Reason::ScriptsHeld);
+        }
+        let shader = crate::shader::Shader::read(block).map_err(|_| invalid())?;
+        let had = self.idle_of(&asset).cloned();
+        if had.as_ref().map(|h| h.version) != base {
+            let current = had.map_or(Version { entry: EntryRef(Hash::ZERO), op: 0 }, |h| h.version);
+            return Err(Reason::Stale { precondition: OWN_CHECK, current, winner: current.entry });
+        }
+        let mine = Author { key: cx.author, guest: !cx.others };
+        self.judge_script_room(Some(&asset), mine)?;
+        // The same block again stays whose it was, as a script's source does.
+        let same = had.as_ref().filter(|h| h.v() == v).map(|h| h.by);
+        let desc = shader.component(&asset, &v);
+        let (components, new) = (vec![desc.id()], [desc]);
+        if same.is_none() {
+            self.register_script(&asset, &v, &new, Kind::Shader)?;
+            if let Some(h) = &had {
+                let (report, _) = self.rekey_plan(&h.components, &new, &[], cx.author);
+                self.judge_rekey(&report)?;
+            }
+        }
+        // The limits passed above on this very state, so the move can't fail on them.
+        let version = version(cx.entry, i);
+        let moved = self.move_to_version(&asset, v, &components, &[], cx.author, version);
+        debug_assert!(moved.is_ok(), "a commit judged fit re-keys: {moved:?}");
+        let (report, rows, was) = moved.map_err(|_| invalid())?;
+        cx.fp.rows.extend(rows);
+        cx.fp.rekey = report.clone();
+        cx.moved(was);
+        self.local_commits.push((asset, version, report));
+        let entry = IdleScript { version, source, components, ran: None, kind: Kind::Shader, by: same.unwrap_or(mine) };
+        Arc::make_mut(&mut self.idle).insert(asset, entry);
         Ok(())
     }
 
@@ -2645,7 +2726,7 @@ pub(crate) fn tombstone_of(
     Tombstone { by, frame, expires, parent: node.parent.some(), owner, world, node, rows, modes }
 }
 
-fn node_version(n: &Node) -> Version {
+pub(crate) fn node_version(n: &Node) -> Version {
     Version { entry: EntryRef(Hash(n.version_entry)), op: n.version_op }
 }
 

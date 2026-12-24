@@ -28,7 +28,7 @@ use pe_core::{Frame, Hash, LineId, ObjectId};
 use pe_seams::Stage;
 use pe_sim::{ComponentId, SimStore};
 use pe_world::LogicReport;
-use pe_world::script::AssetId;
+use pe_world::script::{AssetId, IdleScript, Kind, ModuleRow};
 
 #[cfg(feature = "logic")]
 mod runner;
@@ -84,17 +84,35 @@ pub struct StageWorld<'a> {
     /// The world's pinned cycle breaks (logic.md 3.5; pe-world `cycle_pins`), in key order. Shared, so the runner
     /// rebuilds its own list only when the table changed (`World::cycle_pins_shared`).
     pub pins: &'a std::sync::Arc<pe_world::cycle_pins::Pins>,
-    /// The modules table, local rows too: where a script finds the other scripts whose components it names (logic.md
-    /// 7.5). None: a script that names one doesn't bind.
-    pub modules: Option<&'a Modules>,
+    /// Where a script finds the other scripts whose components it names (logic.md 7.5). None: one that names any doesn't
+    /// bind.
+    pub modules: Option<Modules<'a>>,
     /// The member list this step (`World::member_list`; logic.md 7.5).
     pub members: &'a pe_world::MemberList,
     /// Whether the outcome names what each script touched and read ([`crate::world::WorldModel::report_touches`]).
     pub touches: bool,
 }
 
-/// The world's modules table (`World::modules`).
-pub type Modules = BTreeMap<AssetId, pe_world::script::ModuleRow>;
+/// What of a world has components that a script may name by their owner (logic.md 7.5): the modules table, local rows too,
+/// and the players' shaders, whose inputs are such a component. A script that is idle has none to give.
+#[derive(Clone, Copy)]
+pub struct Modules<'a> {
+    modules: &'a BTreeMap<AssetId, ModuleRow>,
+    idle: &'a BTreeMap<AssetId, IdleScript>,
+}
+
+impl<'a> Modules<'a> {
+    /// `modules` and `idle`: the world's `modules()` and `idle_scripts()`.
+    pub fn new(modules: &'a BTreeMap<AssetId, ModuleRow>, idle: &'a BTreeMap<AssetId, IdleScript>) -> Modules<'a> {
+        Modules { modules, idle }
+    }
+
+    /// The components of `asset`'s version now.
+    pub fn components(&self, asset: &AssetId) -> Option<&'a [ComponentId]> {
+        let shader = || self.idle.get(asset).filter(|i| i.kind == Kind::Shader).map(|i| &i.components[..]);
+        self.modules.get(asset).map(|m| &m.components[..]).or_else(shader)
+    }
+}
 
 /// An event a script emitted (logic.md 3.2), for the frame's effects.
 #[derive(Clone, Debug, PartialEq, Eq)]
