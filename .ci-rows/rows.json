@@ -1,0 +1,60 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "c32f0495151248750d291dffd5555e06561ca15c",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "2",
+    "a_row_of_crates_comes_to_rest",
+    "a_last_edit",
+    "what_everybody_needs_reaches_them",
+    "two_who_are_far_apart",
+    "whoever_walks_far"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "c32f0495151248750d291dffd5555e06561ca15c",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "1",
+    "what_two_did_apart",
+    "after_a_short_time_apart",
+    "one_who_comes_back_to_two_others",
+    "one_who_is_away_longer",
+    "an_old_game_goes_in_once",
+    "whoever_comes_back_is_with_the_others",
+    "whoever_fetched_a_place_hears",
+    "whoever_stays_in_their_world",
+    "two_slow_players",
+    "somebody_ahead_who_gives_nothing",
+    "after_a_last_act"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
