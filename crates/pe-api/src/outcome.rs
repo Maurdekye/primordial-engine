@@ -794,7 +794,8 @@ mod tests {
         assert_eq!(o.status, Status::Accepted, "{:?}", o.refusal);
         // pe-world ops: 0 Copy box, 1 SetRow Name on it, 2 SetField scale on it, 3 Create Cup, 4 Create Handle under Cup.
         assert!(o.created["$b"].version.0.ends_with(".2"), "{}", o.created["$b"].version.0);
-        assert!(o.created["$c"].version.0.ends_with(".4"), "{}", o.created["$c"].version.0);
+        // A child that comes doesn't touch the object it goes under (world-model.md 3.3, 7.3).
+        assert!(o.created["$c"].version.0.ends_with(".3"), "{}", o.created["$c"].version.0);
     }
 
     /// Names ride inline (world-model.md 3.4), at most 255 bytes each and 8 KiB a change (rulings).

@@ -1106,6 +1106,42 @@ pub fn precheck_scripts(r: &Resolved, snap: &WorldSnapshot, by: pe_core::MemberK
     Ok(())
 }
 
+/// The children of the objects that are there, as this change has moved them so far: where an `index` counts, and where the
+/// place between two of them is taken ([`pe_sim::SimStore::place_at`]). What the change makes stands at the end.
+struct Order(pe_sim::SimStore);
+
+/// Siblings that have to make room, with their new places.
+type Moved = Vec<(pe_core::ObjectId, pe_sim::Place)>;
+
+impl Order {
+    /// Where `child` goes to stand at `index` under `parent` (`None`: at the end), and who has to move for it. `None` for a
+    /// parent that isn't there yet.
+    fn place(&self, child: &Obj, parent: Target, index: usize) -> Option<(Option<pe_sim::Place>, Moved)> {
+        let parent = match parent {
+            Target::Existing(p) => p,
+            Target::Root => return Some((None, Vec::new())),
+            Target::New(_) => return None,
+        };
+        let child = match child {
+            Obj::Existing(o) => (*o).into(),
+            Obj::New(_) => pe_core::ObjectId::NONE,
+        };
+        if index >= self.0.children(parent).filter(|&c| c != child).count() {
+            return Some((None, Vec::new()));
+        }
+        let (place, moved) = self.0.place_at(parent, child, index);
+        Some((Some(place), moved))
+    }
+
+    fn moved(&mut self, id: Target, parent: Target, place: Option<pe_sim::Place>) {
+        if let Target::Existing(id) = id {
+            let to = if let Target::Existing(p) = parent { Some(p) } else { None };
+            // One the world refuses, such as a circle, is refused with the edit.
+            let _ = self.0.set_parent(id, to, place);
+        }
+    }
+}
+
 /// [`to_world`], with the author's build of the change's `code` op (api.md 7: compiled once, at submission).
 pub fn to_world_built(
     r: &Resolved,
@@ -1123,6 +1159,7 @@ pub fn to_world_built(
     // Each new object's frame, for a position set in the same change: its create's parent (or that parent's own
     // frame). A copy's inner objects, or a parent created in this change, have no known frame yet.
     let mut new_place: std::collections::HashMap<u32, Place> = Default::default();
+    let mut order = Order(snap.store().clone());
     let has_transform = |o: pe_core::ObjectId| snap.components_on(o).contains(&pe_sim::ComponentId::TRANSFORM);
     let place_for = |t: Target, new_place: &std::collections::HashMap<u32, Place>| match t {
         Target::Existing(o) => Some(Place { frame: frame_of(snap, o), parent: snap.parent(o) }),
@@ -1208,7 +1245,19 @@ pub fn to_world_built(
                     ops.extend(crate::notes::keep_density(snap, (*o).into(), target(*parent)));
                 }
                 let (id, parent) = (target(*t), target(*parent));
-                ops.push(Op::Reparent { id, parent, index: *index, keep_world: *keep_world });
+                let (place, moved) = match index {
+                    Some(k) => order.place(t, parent, *k as usize).ok_or_else(|| {
+                        let m = "An `index` counts the children the parent already has. This parent is new in this change, so leave `index` out: its children stand in the order the change puts them there.";
+                        refused(prev, RefusalCode::InChange, m.into())
+                    })?,
+                    None => (None, Vec::new()),
+                };
+                ops.push(Op::Reparent { id, parent, index: place, keep_world: *keep_world });
+                order.moved(id, parent, place);
+                for (c, p) in moved {
+                    ops.push(Op::Reparent { id: Target::Existing(c), parent, index: Some(p), keep_world: false });
+                    order.moved(Target::Existing(c), parent, Some(p));
+                }
                 continue;
             }
             ROp::Copy { source, new, parent, size } => {

@@ -27,8 +27,6 @@ pub struct ObjectInfo {
     pub parent: Option<ObjectId>,
     /// The object version (7.3): the last edit that changed anything about it.
     pub version: Version,
-    /// The structural version (7.3).
-    pub structural: Version,
     pub creator: MemberKey,
     /// The member whose hand holds it (7.2).
     pub held_by: Option<MemberKey>,
@@ -189,6 +187,12 @@ impl WorldSnapshot {
     /// Every object, in id order (the order paging follows).
     pub fn all(&self) -> Vec<ObjectId> {
         self.store.objects().collect()
+    }
+
+    /// A mark of which direct children `id` has, for [`crate::edit::Precondition::Children`]; 0 for none. It costs a lookup,
+    /// however many there are.
+    pub fn children_mark(&self, id: ObjectId) -> u128 {
+        self.store.children_mark(id)
     }
 
     /// Children in their order. Empty for an unknown object.
@@ -378,7 +382,6 @@ impl WorldSnapshot {
             name: self.name(id),
             parent: self.store.parent(id),
             version: Version { entry: EntryRef(Hash(n.version_entry)), op: n.version_op },
-            structural: Version { entry: EntryRef(Hash(n.structural_entry)), op: n.structural_op },
             creator: n.creator,
             held_by: self.claims.get(&id).map(|c| c.member),
             protected_by: self.protected_by(id),

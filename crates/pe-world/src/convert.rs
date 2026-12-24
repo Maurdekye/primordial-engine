@@ -63,6 +63,9 @@ pub(crate) fn convert(mut c: Content) -> Content {
     let density = densities(&items);
     let mut out = c;
     let (ids, makers) = (std::mem::take(&mut out.ids), std::mem::take(&mut out.makers));
+    // A file with old rows is from before these two. Had it places, the items' order would say the same.
+    out.places.clear();
+    out.made.clear();
     // A picture's child goes after its top-level object's own items, so the items after it move up.
     let mut now: Vec<u32> = Vec::with_capacity(items.len());
     let mut children: Vec<(usize, Rows)> = Vec::new();

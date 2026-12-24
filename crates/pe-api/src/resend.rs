@@ -266,7 +266,10 @@ pub fn names(tx: &Transaction, slots: &Slots, m: &Map) -> Option<bool> {
         Precondition::Version { id: o, is, .. } | Precondition::ObjectVersion { id: o, is } => {
             id(o) || m.entries.contains_key(&is.entry)
         }
-        Precondition::Exists(o) | Precondition::Absent(o) | Precondition::Content { id: o, .. } => id(o),
+        Precondition::Exists(o)
+        | Precondition::Absent(o)
+        | Precondition::Content { id: o, .. }
+        | Precondition::Children { id: o, .. } => id(o),
     });
     let op = tx.ops.iter().any(|op| match op {
         Op::Create { parent, .. } => tgt(parent),
@@ -307,7 +310,10 @@ pub fn rewrite(tx: &Transaction, slots: &Slots, m: &Map) -> Transaction {
                 *id = m.id(*id);
                 *is = m.version(*is);
             }
-            Precondition::Exists(id) | Precondition::Absent(id) | Precondition::Content { id, .. } => *id = m.id(*id),
+            Precondition::Exists(id)
+            | Precondition::Absent(id)
+            | Precondition::Content { id, .. }
+            | Precondition::Children { id, .. } => *id = m.id(*id),
         }
     }
     for op in &mut out.ops {

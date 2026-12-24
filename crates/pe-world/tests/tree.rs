@@ -202,20 +202,20 @@ fn the_record_layouts_are_the_formats() {
     let root = find(&w, names::ROOT).unwrap();
     let rec = w.object_record(root).unwrap();
     assert_eq!(&rec[..16], &root.to_u128().to_le_bytes());
-    // 6.6's Node record, field by field: five ids as u128 LE (pe-sim stores an id high half first, so this is not
-    // its memory layout), creator, the two version entries, three u32, then 4 zero bytes: 192 bytes.
-    let node = w.store().node(root);
-    let n = &rec[16..208];
-    let first_child = node.first_child.to_u128().to_le_bytes();
-    assert_eq!(&n[16..32], &first_child);
-    assert_eq!(&n[0..16], &node.parent.to_u128().to_le_bytes());
-    assert_eq!(&n[80..112], &node.creator.0);
-    assert_eq!(&n[112..144], &node.version_entry);
-    assert_eq!(&n[144..176], &node.structural_entry);
-    assert_eq!(&n[176..180], &node.version_op.to_le_bytes());
-    assert_eq!(&n[184..188], &node.born_on.to_le_bytes());
-    assert_eq!(&n[188..192], &[0; 4]);
-    let rows = u32::from_le_bytes(rec[208..212].try_into().unwrap());
+    // 6.6's Node record, field by field: the parent and the place as u128 LE (pe-sim stores an id high half first, so this
+    // is not its memory layout), the creator, the version's entry, two u32: 104 bytes.
+    let child = w.store().children(root).nth(1).unwrap();
+    let node = w.store().node(child);
+    let rec = w.object_record(child).unwrap();
+    let n = &rec[16..120];
+    assert_eq!(&n[0..16], &root.to_u128().to_le_bytes());
+    assert_eq!(&n[16..32], &node.place.to_u128().to_le_bytes());
+    assert_ne!(node.place, pe_sim::Place::NONE);
+    assert_eq!(&n[32..64], &node.creator.0);
+    assert_eq!(&n[64..96], &node.version_entry);
+    assert_eq!(&n[96..100], &node.version_op.to_le_bytes());
+    assert_eq!(&n[100..104], &node.made.to_le_bytes());
+    let rows = u32::from_le_bytes(rec[120..124].try_into().unwrap());
     assert!(rows >= 2, "Transform and Name at least");
 }
 
@@ -369,7 +369,7 @@ fn the_cached_root_equals_the_root_from_scratch() {
                 }
             }
             8 => {
-                // A reparent by edit: the old and new parent and the siblings change.
+                // A reparent by edit: only the moved object changes.
                 let id = balls[next(balls.len() as u64) as usize];
                 let parent = balls[next(balls.len() as u64) as usize];
                 let e = edit(vec![Op::Reparent {
@@ -421,7 +421,7 @@ fn the_cached_root_equals_the_root_from_scratch() {
                 }
             }
             1 => {
-                // A new object under a random ball: the parent's and the last sibling's `Node` change too.
+                // A new object under a random ball.
                 let id = fresh[next(fresh.len() as u64) as usize];
                 let parent = balls[next(balls.len() as u64) as usize];
                 for w in [&mut cached, &mut scratch] {

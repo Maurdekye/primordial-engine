@@ -72,7 +72,7 @@ pub struct Next {
     /// The objects in `change.put`, and what each links to.
     ids: Vec<(u64, ObjectId, Vec<ObjectId>)>,
     scripts: BTreeMap<AssetId, ([u8; 32], Vec<ComponentId>)>,
-    /// The domain's steps now, if they are to be saved ([`crate::content::Content::steps`]).
+    /// The domain's steps now, if they aren't what the file says ([`crate::content::Content::steps`]).
     steps: Option<u64>,
     again: u64,
     snap: Arc<WorldSnapshot>,
@@ -85,9 +85,12 @@ impl Next {
         self.missing.len()
     }
 
-    /// For the last save of a session: scripts count on from here, so the steps are saved though nothing else changed.
+    /// For the last save of a session: scripts count on from here, so with any the steps are saved though nothing else
+    /// changed. Without, a visit in which nothing happened writes nothing.
     pub fn closing(&mut self) {
-        self.change.steps = self.steps;
+        if !self.scripts.is_empty() {
+            self.change.steps = self.steps;
+        }
     }
 }
 
@@ -213,7 +216,7 @@ impl Tracker {
             missing: if whole { Missing::new() } else { self.missing.clone() },
             lost: 0,
             ids: Vec::new(),
-            steps: (!scripts.is_empty() && self.steps != world.steps()).then(|| world.steps()),
+            steps: (self.steps != world.steps()).then(|| world.steps()),
             scripts,
             again,
             snap: snap.clone(),
@@ -297,7 +300,6 @@ impl Tracker {
             }
             let node = store.node(x);
             let parent = node.parent.some().map(|p| number(p, &mut queue, &mut new));
-            let before = parent.and(node.prev_sibling.some()).map(|p| number(p, &mut queue, &mut new));
             let n = number(x, &mut queue, &mut new);
             // What scripts hold on it is looked at here.
             let (mut rows, _) = object_rows(world, x, parent.is_none().then_some(Pos::ORIGIN))?;
@@ -332,7 +334,15 @@ impl Tracker {
             }
             let modes = world.per_player().modes.of(x).map(|(k, m)| (k.component, k.field, m));
             let modes = modes.filter(|m| !is_script(m.0) || ours.contains(&m.0)).collect();
-            let entry = Entry { id: x, parent, before, rows, modes, maker: crate::guests::maker_of(store, x) };
+            let entry = Entry {
+                id: x,
+                parent,
+                place: node.place,
+                made: node.made,
+                rows,
+                modes,
+                maker: crate::guests::maker_of(store, x),
+            };
             let same = self.held.get(&n).is_some_and(|h| h.digest == digest(&entry));
             next.missed += usize::from(!same && checked.contains(&x) && self.then.is_some());
             for (c, row) in &entry.rows {
@@ -449,9 +459,9 @@ pub fn unsaved_scripts(snap: &WorldSnapshot, exclude: &[ObjectId]) -> bool {
 fn digest(e: &Entry) -> [u8; 16] {
     let mut w = Vec::with_capacity(entry_size(e));
     w.extend_from_slice(&e.id.to_u128().to_le_bytes());
-    for x in [e.parent, e.before] {
-        w.extend_from_slice(&x.unwrap_or(u64::MAX).to_le_bytes());
-    }
+    w.extend_from_slice(&e.parent.unwrap_or(u64::MAX).to_le_bytes());
+    w.extend_from_slice(&e.place.to_u128().to_le_bytes());
+    w.extend_from_slice(&e.made.to_le_bytes());
     for (c, b) in &e.rows {
         let b = row_at_rest(*c, b);
         w.extend_from_slice(&c.0.to_le_bytes());
@@ -538,7 +548,8 @@ mod tests {
 
         /// Puts `x` under `to`, or at the top, where it stands. A move the world refuses changes nothing.
         fn put(&mut self, x: ObjectId, to: Option<ObjectId>, index: Option<usize>) {
-            self.moved += usize::from(self.w.store.set_parent_keep_world(x, to, index).is_ok());
+            let place = to.zip(index).map(|(p, k)| self.w.store.place_at(p, x, k).0);
+            self.moved += usize::from(self.w.store.set_parent_keep_world(x, to, place).is_ok());
         }
     }
 
@@ -559,9 +570,48 @@ mod tests {
         v
     }
 
+    /// What is put into an opened home goes behind what was there, though its session counts from 0 again, and a save after
+    /// it holds only that one: the others stand where they stood.
+    #[test]
+    fn a_child_made_after_opening_is_the_last_one() {
+        use crate::edit::{Op, Target};
+        let add = |w: &mut World, frame: u64, under: ObjectId| {
+            w.set_frame(Frame(frame));
+            let id = ObjectId::from_u128(0xabc0_0000 + w.store.children(under).count() as u128);
+            let mut tx = crate::content::empty();
+            tx.ops = vec![Op::Create { new: 0, parent: Target::Existing(under), index: None, rows: vec![] }];
+            let chain = pe_core::ChainId(pe_core::Hash([frame as u8; 32]));
+            let draft = crate::apply::Draft { author: MemberKey([7; 32]), line: w.line(), chain, seq: 1 };
+            w.apply_unsent(Frame(frame), &draft, &tx, &[id]).unwrap();
+            assert_eq!(w.store.children(under).last(), Some(id), "at {frame}");
+            id
+        };
+        let mut h = open(&shelves());
+        let shelf = h.tops().into_iter().find(|&t| h.w.store.children(t).count() > 1).unwrap();
+        for frame in [40_000, 50_000] {
+            add(&mut h.w, frame, shelf);
+        }
+        h.write(false);
+        for frame in [3, 4] {
+            let saved = read(&h.bytes).unwrap();
+            let mut again = open(&saved.state.content().0);
+            let numbers = saved.state.content().1;
+            let ids: Vec<ObjectId> = saved.state.content().0.ids.clone();
+            assert!(again.w.store.children(shelf).eq(h.w.store.children(shelf)), "opened as it was");
+            add(&mut again.w, frame, shelf);
+            // What the tracker of the opened home finds changed.
+            let mut t = Tracker::open(&saved.state, &ids, &numbers, crate::preset::home::scenery_ids().to_vec());
+            let next = t.next(&again.w.snapshot(Frame(frame)), false).unwrap();
+            assert_eq!(next.change.put.len(), 1, "only the new one");
+            t.saved(next);
+            again.write(false);
+            h = again;
+        }
+    }
+
     /// (The plan's "nothing is missed") After each of many edits at random, the file holds what collecting the whole home
     /// gives, and nothing was found by the check that the comparison should have named. Red with the trees a hand came
-    /// into left out, and with an object's `before` left out.
+    /// into left out, and with an object's place left out.
     #[test]
     fn the_file_follows_every_change() {
         let mut h = open(&shelves());
@@ -638,6 +688,10 @@ mod tests {
         let sizes = [200, 6000].map(|n| {
             let mut h = open(&big_home(n, 0, 0));
             assert_eq!(h.write(false), (0, 0));
+            h.w.set_frame(Frame(1_000));
+            let mut last = h.t.next(&h.w.snapshot(Frame(1_000)), false).unwrap();
+            last.closing();
+            assert!(last.change.is_empty(), "nor does its last save");
             let one = h.tops()[7];
             h.nudge(one, 0.5);
             let snap = h.w.snapshot(Frame(0));

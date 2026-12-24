@@ -303,7 +303,6 @@ mod tests {
             frame: Frame(1),
             expires: Frame(expires),
             parent: with_parent.then(|| oid(3)),
-            place: 0,
             owner: None,
             world: None,
             node: pe_sim::Node::default(),

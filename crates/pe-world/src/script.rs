@@ -777,8 +777,7 @@ pub struct LogicReport {
 
 /// Adds to each of `report.scripts`' reads what [`World::after_logic`] reads for the script's commands, from the
 /// stage-start store `start` and the store after the stage `end`: the ancestors of each spawner of an object it
-/// created (the new object's `SimSize`), and the stage-start parent of each object it removed, with that parent's
-/// children (the tombstone's place); and the ancestors of each object it gave a velocity or placed (whether it is
+/// created (the new object's `SimSize`), and the stage-start parent of each object it removed; and the ancestors of each object it gave a velocity or placed (whether it is
 /// inert, a template's, 7.9). Then each script's reads are sorted, deduplicated and kept apart from its touched
 /// objects.
 pub fn stage_reads(start: &SimStore, end: &SimStore, report: &mut LogicReport) {
@@ -804,13 +803,7 @@ pub fn stage_reads(start: &SimStore, end: &SimStore, report: &mut LogicReport) {
                 }
             }
         }
-        // Each parent's children once, however many of them went.
-        let parents: BTreeSet<ObjectId> =
-            report.removed.iter().filter(|d| has(d)).filter_map(|&d| start.parent(d)).collect();
-        for p in parents {
-            reads.insert(p);
-            reads.extend(start.children(p));
-        }
+        reads.extend(report.removed.iter().filter(|d| has(d)).filter_map(|&d| start.parent(d)));
         t.reads = reads.into_iter().filter(|o| !has(o)).collect();
     }
 }
@@ -1403,7 +1396,7 @@ impl World {
                 self.store.insert_raw(to, m.object, &bytes).map_err(|_| Reason::Invalid { field: None })?;
                 self.store.set_row_version(to, m.object, RowVersion { tag, ..v });
             }
-            self.touch(m.object, Version { entry, op }, false);
+            self.touch(m.object, Version { entry, op });
         }
         Ok(())
     }
@@ -1467,6 +1460,7 @@ impl World {
             guests: Arc::clone(&self.guests),
             guest_limits: self.guest_limits(),
             guest_scripts: self.modules.iter().filter(|(_, m)| m.by.guest).map(|(a, m)| (*a, m.by.key)).collect(),
+            steps_before: self.steps_before,
         };
         let guard: StageGuard = Arc::new(move |o: ObjectId| held.contains(&o));
         let faulted: BTreeSet<AssetId> =
@@ -1481,32 +1475,17 @@ impl World {
         // Without `logic_stage` first there is no stage-start state and the removed objects would leave no tombstones:
         // a wiring slip, loud in debug builds (@chunks-reviewer's code Low 2).
         debug_assert!(self.stage_start.is_some(), "after_logic without logic_stage");
-        let mut start = self.stage_start.take().unwrap_or_else(|| self.store.clone());
+        let start = self.stage_start.take().unwrap_or_else(|| self.store.clone());
         let mut fp = Footprint::default();
         let expires =
             Frame(frame.0.saturating_add(self.rate.frames(std::time::Duration::from_secs(TOMBSTONE_SECONDS))));
         let removed: BTreeSet<ObjectId> = report.removed.iter().copied().collect();
-        let mut places: BTreeMap<ObjectId, u32> = BTreeMap::new();
         let mut stones = Vec::new();
         for &d in &report.removed {
             // An object created and removed in this stage has no stage-start record and leaves no tombstone.
-            if !start.exists(d) {
-                continue;
+            if start.exists(d) {
+                stones.push((d, crate::apply::tombstone_of(&start, d, EntryRef(Hash::ZERO), frame, expires)));
             }
-            let up = start.parent(d);
-            let place = match up {
-                Some(p) if !removed.contains(&p) => {
-                    start.list_places(p);
-                    start.index_in(p, d).unwrap_or(0) as u32
-                }
-                Some(p) => {
-                    let n = places.entry(p).or_insert(0);
-                    *n += 1;
-                    *n - 1
-                }
-                None => 0,
-            };
-            stones.push((d, crate::apply::tombstone_of(&start, d, EntryRef(Hash::ZERO), frame, expires, up, place)));
         }
         crate::per_player::bury(&mut self.per_player, &mut stones);
         if !stones.is_empty() {
@@ -1581,10 +1560,10 @@ mod tests {
     use super::*;
 
     /// `stage_reads` adds what `after_logic` reads for a script's commands: the spawner's ancestors (the created
-    /// object's `SimSize`) and the removed object's stage-start parent and siblings (the tombstone's place), keeps them
+    /// object's `SimSize`) and the removed object's stage-start parent, keeps them
     /// apart from the touched objects, and adds nothing to a script that neither created nor removed.
     #[test]
-    fn stage_reads_add_the_spawners_ancestors_and_the_tombstones_neighbours() {
+    fn stage_reads_add_the_spawners_ancestors_and_the_tombstones_parent() {
         let o = ObjectId::from_u128;
         let mut start = SimStore::new(Arc::new(pe_sim::Registry::new()), 1);
         for k in 1..=6 {
@@ -1610,7 +1589,7 @@ mod tests {
             ..LogicReport::default()
         };
         stage_reads(&start, &end, &mut report);
-        assert_eq!(report.scripts[0].reads, [o(1), o(2), o(4), o(6), o(9)]);
+        assert_eq!(report.scripts[0].reads, [o(1), o(2), o(4), o(9)]);
         assert_eq!(report.scripts[1].reads, []);
     }
 

@@ -701,7 +701,7 @@ impl PerPlayerView {
         let protection = crate::components::ids::PROTECTION;
         let kept = was.store.keep_columns(&[protection, ComponentId::NODE]);
         let mut tops = self.store.changed_rows(&kept, protection);
-        // Of a `Node` row only the parent counts: a new sibling writes it too.
+        // Of a `Node` row only the parent counts: an edit of any row writes it too.
         let mut moved = self.store.changed_rows(&kept, ComponentId::NODE);
         moved.retain(|&o| self.store.parent(o) != was.store.parent(o));
         tops.append(&mut moved);

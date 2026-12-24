@@ -72,22 +72,14 @@ impl<'a> Rd<'a> {
 }
 
 fn read_node(r: &mut Rd) -> Option<pe_sim::Node> {
-    let [parent, first_child, last_child, prev_sibling, next_sibling] = [(); 5].map(|_| r.id());
-    let n = pe_sim::Node {
-        parent: parent?,
-        first_child: first_child?,
-        last_child: last_child?,
-        prev_sibling: prev_sibling?,
-        next_sibling: next_sibling?,
+    Some(pe_sim::Node {
+        parent: r.id()?,
+        place: pe_sim::Place::from_u128(r.u128()?),
         creator: MemberKey(r.arr()?),
         version_entry: r.arr()?,
-        structural_entry: r.arr()?,
         version_op: r.u32()?,
-        structural_op: r.u32()?,
-        born_on: r.u32()?,
-        _pad: 0,
-    };
-    (r.u32()? == 0).then_some(n)
+        made: r.u32()?,
+    })
 }
 
 fn read_version(r: &mut Rd) -> Option<RowVersion> {
@@ -476,7 +468,6 @@ impl World {
             let rows: Vec<_> = o.rows.iter().map(|(c, b, v)| (*c, b.as_slice(), *v)).collect();
             w.store.import_object(o.id, &o.node, &rows).map_err(|_| ImportError::BadProof(*i))?;
         }
-        w.store.settle_places();
         let tables_imported: Vec<u8> = tables.iter().map(|(t, _)| *t).collect();
         for (t, rec) in tables {
             if t == table::REGISTRY {
@@ -566,7 +557,6 @@ impl World {
                 }
             }
         }
-        w.store.settle_places();
         w.settle_guests(&self.store, ids.iter().copied());
         *self = w;
         Ok(())
@@ -803,7 +793,6 @@ impl World {
         let frame = Frame(r.u64()?);
         let expires = Frame(r.u64()?);
         let parent = r.opt_id()?;
-        let place = r.u32()?;
         let owner = match r.u8()? {
             0 => None,
             1 => Some(MemberKey(r.arr()?)),
@@ -847,7 +836,7 @@ impl World {
             }
         }
         r.end()?;
-        Some(Tombstone { by, frame, expires, parent, place, owner, world, node, rows, modes })
+        Some(Tombstone { by, frame, expires, parent, owner, world, node, rows, modes })
     }
 }
 
@@ -877,7 +866,6 @@ mod tests {
             frame: Frame(1),
             expires: Frame(100),
             parent: None,
-            place: 0,
             owner: None,
             world: None,
             node: Default::default(),

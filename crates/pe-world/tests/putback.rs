@@ -84,8 +84,7 @@ fn rows_and_a_deleted_object_come_back_exactly() {
     edit(&mut w, &mut b, vec![Op::Delete { id: Target::Existing(oid(3)) }]);
     assert!(w.tombstone(oid(3)).is_some());
     assert_ne!(w.root(), o.root());
-    // 1's record is read because the delete moved its structural version: the parent chain of 3.
-    let put = w.put_back(&o, &all(&o, &w, &[3, 2, 1]), &[]).expect("put back");
+    let put = w.put_back(&o, &all(&o, &w, &[3, 2]), &[]).expect("put back");
     let fp = put.footprint;
     assert_eq!(w.root(), o.root(), "W is O again");
     assert!(w.tombstone(oid(3)).is_none());
@@ -455,8 +454,7 @@ fn an_object_two_deletes_removed_is_no_merge_fault_and_b_s_delete_stands() {
     assert!(!w.store().exists(oid(3)) && w.tombstone(oid(3)).is_some(), "B's delete of 3 stands in W");
 }
 
-/// @design-reviewer's H1 on 2450370ac: a delete's tombstone place is a lookup of the object's index, not a walk of
-/// its parent's child list, so B's W-only object beside a deleted, held one stays where B put it. And the put-back
+/// @design-reviewer's H1 on 2450370ac: a delete reads nothing of the object's siblings, so B's W-only object beside a deleted, held one stays where B put it. And the put-back
 /// touches nothing else of B's: the held object's own paint survives in W's tombstone, and an unrelated object B
 /// holds, renamed and moved keeps its claim, rows and pose.
 #[test]
@@ -478,7 +476,7 @@ fn a_delete_put_back_leaves_b_s_sibling_paint_and_unrelated_holds_alone() {
     let e = signed(&mut them, vec![], vec![plain(Op::Delete { id: Target::Existing(oid(3)) })]);
     let (reads, put) = merge(&mut o, &mut w, &e);
     let put = put.expect("B's hold refused the delete in W");
-    assert!(!reads.contains(&Read::Children(oid(1))), "the place is a lookup: {reads:?}");
+    assert!(!reads.contains(&Read::Children(oid(1))), "{reads:?}");
     assert!(put.detached.is_empty(), "{put:?}");
     assert_eq!(w.store().parent(oid(7)), Some(oid(1)), "B's plate stays on 1");
     assert_eq!(put.released, [(oid(3), held.member)]);
@@ -502,8 +500,9 @@ fn a_w_only_object_read_directly_and_under_a_walked_list_is_removed_not_detached
     let mut o = base();
     let mut w = o.clone();
     let mut them = EntryBuilder::new(&keys(), 1);
-    let create = Op::Create { new: 0, parent: Target::Existing(oid(1)), index: Some(0), rows: vec![] };
-    let e = signed(&mut them, vec![], vec![plain(create)]);
+    let create = Op::Create { new: 0, parent: Target::Existing(oid(1)), index: None, rows: vec![] };
+    let seen = Precondition::Children { id: oid(1), is: o.store().children_mark(oid(1)) };
+    let e = signed(&mut them, vec![seen], vec![plain(create)]);
     let c = ObjectId::created(e.entry.line, keys().key(1), e.entry.chain, e.entry.seq, 0);
     w.create(c, Some(oid(1)), MemberKey([1; 32]), GENESIS).expect("C in W");
     w.insert(c, Transform::local([0.0, 3.0, 0.0])).expect("transform");
@@ -718,11 +717,10 @@ fn a_merge_refuses_the_same_scripts_on_every_machine() {
     assert!(refused(&w.apply_edit(Frame(1), &script(&mut b, 3_000)).0), "over the limit, nothing new fits");
 }
 
-/// A place given by its number reads the child list, not the children before it: the one B moved away stays away, so the
-/// entry's object lies elsewhere among its siblings than in O. Both ways round W is the same for everyone, and the verdict
-/// is O's.
+/// The others' object comes to the place it has in O, though B moved one sibling away and put another there: nobody's list
+/// is read for it, so B's stay where B put them.
 #[test]
-fn a_place_by_number_brings_back_no_sibling_before_it() {
+fn an_object_put_between_two_reads_no_sibling_and_lies_where_it_does_in_o() {
     let mut o = base();
     o.create(oid(4), Some(oid(1)), MemberKey([1; 32]), GENESIS).expect("a third child");
     let mut w = o.clone();
@@ -734,18 +732,40 @@ fn a_place_by_number_brings_back_no_sibling_before_it() {
         index,
         keep_world: true,
     };
-    // B moves 2 away, and renames 5, which makes the others' entry stale in W.
+    // B moves 2 away and adds 7, and renames 5, which makes the others' entry stale in W.
     edit(&mut w, &mut b, vec![to(2, 5, None)]);
+    w.create(oid(7), Some(oid(1)), MemberKey([1; 32]), GENESIS).expect("B's");
     let mine = signed(&mut b, vec![], vec![rename_op(&w, 5, "B's")]);
     assert!(matches!(w.apply_edit(Frame(1), &mine).0, Outcome::Applied { .. }));
     let guard = Precondition::Version { id: oid(5), component: Name::ID, instance: 0, is: GENESIS };
-    let e = signed(&mut them, vec![guard], vec![plain(to(6, 1, Some(2)))]);
+    let between = Some(o.store().place_at(oid(1), oid(6), 2).0);
+    let e = signed(&mut them, vec![guard], vec![plain(to(6, 1, between))]);
     let (reads, put) = merge(&mut o, &mut w, &e);
-    assert!(put.is_some() && reads.contains(&Read::Children(oid(1))));
+    assert!(put.is_some_and(|p| p.detached.is_empty()) && !reads.contains(&Read::Children(oid(1))));
     let children = |w: &World, p| w.store().children(oid(p)).collect::<Vec<_>>();
     assert_eq!(children(&o, 1), [oid(2), oid(3), oid(6), oid(4)]);
-    assert_eq!(children(&w, 1), [oid(3), oid(4), oid(6)], "2 stays where B moved it");
-    assert_eq!(w.store().parent(oid(2)), Some(oid(5)));
+    assert_eq!(children(&w, 1), [oid(3), oid(6), oid(4), oid(7)]);
+    assert_eq!(w.store().parent(oid(2)), Some(oid(5)), "2 stays where B moved it");
+}
+
+/// A delete that names the children its author saw comes out as in O, though B took one of them away and put another there.
+#[test]
+fn a_delete_that_names_its_children_gets_o_s_verdict() {
+    let mut o = base();
+    let mut w = o.clone();
+    let mut b = EntryBuilder::new(&keys(), 0);
+    let mut them = EntryBuilder::new(&keys(), 1);
+    let away =
+        Op::Reparent { id: Target::Existing(oid(2)), parent: Target::Existing(oid(5)), index: None, keep_world: true };
+    edit(&mut w, &mut b, vec![away]);
+    w.create(oid(7), Some(oid(1)), MemberKey([1; 32]), GENESIS).expect("B's");
+    w.insert(oid(7), Transform::local([0.0, 1.0, 0.0])).expect("transform");
+    let seen = Precondition::Children { id: oid(1), is: o.store().children_mark(oid(1)) };
+    let e = signed(&mut them, vec![seen], vec![plain(Op::Delete { id: Target::Existing(oid(1)) })]);
+    let (_, put) = merge(&mut o, &mut w, &e);
+    assert_eq!(put.expect("stale in W").detached, [oid(7)], "B keeps what the author never saw");
+    assert!([1, 2, 3].iter().all(|&k| !o.store().exists(oid(k)) && !w.store().exists(oid(k))));
+    assert!(w.store().parent(oid(7)).is_none() && w.store().exists(oid(7)));
 }
 
 /// One of the others commits a script's next version, which drops a component. What B did meanwhile with that component's

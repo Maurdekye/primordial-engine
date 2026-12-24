@@ -69,6 +69,8 @@ pub struct StageActs {
     pub guest_limits: crate::guests::Limits,
     /// The scripts guests committed, each with the guest: such a script places nobody else.
     pub guest_scripts: BTreeMap<crate::script::AssetId, pe_core::MemberKey>,
+    /// The steps of the sessions before this one ([`crate::World::steps_before`]).
+    pub steps_before: u64,
 }
 
 fn refused<T>(why: &str) -> Result<T, ActError> {
@@ -210,8 +212,13 @@ impl StageActs {
         (full.map(|l| why(l).to_string()), near)
     }
 
-    /// Gives `new`, which a script just made for `by`, to them, counted in `made`.
+    /// Gives `new`, which a script just made for `by`, to them, counted in `made`. They were made now (3.3).
     pub fn give(&self, store: &mut SimStore, by: Giver, new: &[ObjectId], made: &mut Guests) {
+        let now = pe_sim::Node::made_at(self.steps_before.saturating_add(store.frame().0));
+        for &id in new {
+            let n = store.node(id);
+            store.set_node_record(id, &pe_sim::Node { made: now, ..n });
+        }
         crate::guests::give(store, by, new, made);
     }
 
@@ -367,6 +374,30 @@ mod tests {
         assert!(s.exists(oid(BALL)), "the source stays");
     }
 
+    /// What a script makes or copies says when, as what an edit makes does, for a player and for world logic alike.
+    #[test]
+    fn what_a_script_makes_was_made_now() {
+        let mut w = world();
+        let player = MemberKey([5; 32]);
+        w.create(oid(40), None, player, GENESIS).unwrap();
+        w.set_steps_before(6_390);
+        w.set_frame(pe_core::Frame(10));
+        let made = w.logic_stage(|store, _, _, _, acts| {
+            let mut all = Vec::new();
+            for (spawner, new) in [(40, 200), (LIVE, 300)] {
+                let by = acts.giver(store, oid(spawner));
+                store.create(oid(new)).unwrap();
+                let copy = acts.copy(store, oid(BALL), pos(3.0, 2.0, 1.0), UNIT, &mut ids(new)).expect("copied");
+                for new in [vec![oid(new)], copy] {
+                    acts.give(store, by, &new, &mut Guests::default());
+                    all.extend(new.iter().map(|&x| (store.node(x).creator, store.node(x).made)));
+                }
+            }
+            all
+        });
+        assert_eq!(made, [[(player, 100); 3], [(MemberKey::LOGIC, 100); 3]].concat());
+    }
+
     /// A machine's own parts are the copy's in the copy; what it shares with the world stays shared (3.2).
     #[test]
     fn a_copy_s_links_point_at_its_own_parts() {
@@ -481,7 +512,6 @@ mod tests {
             frame: pe_core::Frame(0),
             expires: pe_core::Frame(9),
             parent: None,
-            place: 0,
             owner: None,
             world: None,
             node: pe_sim::Node::default(),

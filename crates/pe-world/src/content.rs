@@ -32,11 +32,11 @@
 //!
 //! Decoding is checked everywhere: malformed bytes give a [`ContentError`], never a panic.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use pe_core::{Frame, MemberKey, ObjectId, Offset, Pos};
 use pe_seams::Reason;
-use pe_sim::{ComponentDesc, ComponentId, LinkType, SimStore, Transform};
+use pe_sim::{ComponentDesc, ComponentId, LinkType, Place, SimStore, Transform};
 
 use crate::apply::Draft;
 use crate::components::{BlobRef, Collider, Hand, Material, Name, Playback, Player, Protection, RigidBody, ids};
@@ -99,10 +99,17 @@ pub struct Content {
     /// The items' ids in the domain it was saved from, in their order; `NONE`, or past the end, for one without.
     /// Only a whole domain has them, and only its opening reads them ([`Content::placed_ids`]).
     pub ids: Vec<ObjectId>,
+    /// The items' places among their siblings in the domain it was saved from, in their order: [`Place::NONE`], or past the
+    /// end, for one that goes behind the item before it under the same parent. None at all if that is all of them. Not
+    /// encoded: only a home's own file has them ([`crate::savelog::Entry::place`]), so its saves go on where they were.
+    pub places: Vec<Place>,
+    /// When the items were made ([`pe_sim::Node::made`]), in their order; 0, or past the end, for one of which nobody knows.
+    /// Not encoded either.
+    pub made: Vec<u32>,
     /// The scripts of a saved domain, with their rows on the items.
     pub scripts: Scripts,
-    /// How many steps the domain had made when it was saved ([`World::steps`]); 0 without scripts, since only they count
-    /// by it.
+    /// How many steps the domain had made when it was saved ([`World::steps`]); 0 for what is no whole domain. Scripts
+    /// count by it, and it says what is older than what ([`pe_sim::Node::made`]).
     pub steps: u64,
     /// The names of the sections this build couldn't read, for the caller to report. Not encoded.
     pub unread: Vec<String>,
@@ -215,7 +222,8 @@ impl std::fmt::Display for ContentError {
 
 impl Content {
     /// Appends `other`'s objects after this content's, each top-level object still followed by its subtree, and takes
-    /// in its blobs (a home given the courtyard, v0.2.0). They get ids of their own.
+    /// in its blobs (a home given the courtyard, v0.2.0). They get ids of their own, and were made now: after the steps
+    /// this domain has made.
     pub fn append(&mut self, other: &Content) {
         let base = self.items.len() as u32;
         let moved = |id: ObjectId| item_at(id).map_or(ObjectId::NONE, |i| at_item(i + base));
@@ -224,6 +232,10 @@ impl Content {
             each_row(&mut rows, |desc, row| relink(desc, row, moved));
             Item { parent: it.parent.map(|p| p + base), rows }
         }));
+        let mut made = std::mem::take(&mut self.made);
+        made.resize(base as usize, 0);
+        made.resize(self.items.len(), pe_sim::Node::made_at(self.steps));
+        self.set_made(made);
         for (h, b) in &other.blobs {
             self.blobs.entry(*h).or_insert_with(|| b.clone());
         }
@@ -233,6 +245,42 @@ impl Content {
     /// Gives the items these ids, in their order: none at all if every one is `NONE`.
     pub(crate) fn set_ids(&mut self, ids: Vec<ObjectId>) {
         self.ids = if ids.iter().all(|id| id.is_none()) { Vec::new() } else { ids };
+    }
+
+    /// Gives the items these places, in their order ([`Content::places`]).
+    pub(crate) fn set_places(&mut self, places: Vec<Place>) {
+        self.places = Vec::new();
+        if places != self.places_of(0..self.items.len()) {
+            self.places = places;
+        }
+    }
+
+    /// Gives the items these times, in their order ([`Content::made`]): none at all if every one is 0.
+    pub(crate) fn set_made(&mut self, made: Vec<u32>) {
+        self.made = if made.iter().all(|m| *m == 0) { Vec::new() } else { made };
+    }
+
+    /// The places of the items `r`, whole top-level objects: each its own, or the one behind the item before it under the
+    /// same parent.
+    pub(crate) fn places_of(&self, r: std::ops::Range<usize>) -> Vec<Place> {
+        let mut last: HashMap<u32, Place> = HashMap::new();
+        r.map(|i| {
+            let Some(p) = self.items[i].parent else { return Place::NONE };
+            let own = self.places.get(i).copied().filter(|at| *at != Place::NONE);
+            let at = own.unwrap_or_else(|| Place::after(last.get(&p).copied()));
+            last.insert(p, at);
+            at
+        })
+        .collect()
+    }
+
+    /// The steps a domain opened from this has made before ([`World::steps`]): as many as were saved, but at least so many
+    /// that whatever is made from then on goes behind all the items' places and is no older than any of them. A damaged
+    /// file can have lost the count.
+    pub(crate) fn steps_before(&self) -> u64 {
+        let places = self.places.iter().map(|p| p.step() + 1);
+        let made = self.made.iter().map(|m| u64::from(*m) * pe_sim::Node::STEPS);
+        places.chain(made).fold(self.steps, u64::max)
     }
 
     /// Takes the rows of a domain's settings root (`Limits`, `Access`, `Invited`) off every object, and gives how many
@@ -285,11 +333,21 @@ impl Content {
         }
         // (A material that came along from a hand can have a script's row, which wasn't counted.)
         c.skipped_rows = c.skipped_rows.saturating_sub(scripts.rows.len());
-        c.steps = if scripts.scripts.is_empty() { 0 } else { world.steps() };
+        c.steps = world.steps();
         c.scripts = scripts;
         let mut ids = vec![ObjectId::NONE; c.items.len()];
         index.iter().for_each(|(x, i)| ids[*i as usize] = *x);
         c.set_ids(ids);
+        let (mut places, mut made) = (vec![Place::NONE; c.items.len()], vec![0; c.items.len()]);
+        for (x, i) in &index {
+            let n = world.store().node(*x);
+            (places[*i as usize], made[*i as usize]) = (n.place, n.made);
+        }
+        for (at, _) in places.iter_mut().zip(&c.items).filter(|(_, it)| it.parent.is_none()) {
+            *at = Place::NONE;
+        }
+        c.set_places(places);
+        c.set_made(made);
         Ok(c)
     }
 
@@ -532,6 +590,7 @@ impl Content {
         }
         let batches = self.batches();
         let ids = self.placed_ids(draft);
+        let places = self.places_of(0..self.items.len());
         let id_of = |i: u32| ids.get(i as usize).copied();
         let real = |id: ObjectId| item_at(id).and_then(id_of).unwrap_or(ObjectId::NONE);
         let mut left = Vec::new();
@@ -570,7 +629,7 @@ impl Content {
                 tx.ops.extend(made.iter().map(|&i| Op::Create {
                     new: i - batch.start,
                     parent: self.items[i as usize].parent.map_or(Target::Root, |p| Target::New(p - batch.start)),
-                    index: None,
+                    index: Some(places[i as usize]).filter(|p| *p != Place::NONE),
                     rows: rows[at(i)].clone(),
                 }));
                 match w.apply_unsent(frame, &Draft { seq: draft.seq + k as u64, ..*draft }, &tx, own) {
@@ -585,6 +644,10 @@ impl Content {
             }
         }
         left.sort_by_key(|l| l.item);
+        let made = |i: usize| self.made.get(i).copied().unwrap_or(0);
+        let there: Vec<_> =
+            (0..).zip(&ids).filter(|(_, id)| w.store().exists(**id)).map(|(i, id)| (*id, made(i))).collect();
+        w.set_made(there.into_iter());
         let refused = self.scripts.put_into(w, id_of);
         w.set_makers(self.makers.iter().filter_map(|(&i, m)| Some((id_of(i)?, *m))).collect());
         Placed { left, refused }
@@ -1219,8 +1282,7 @@ impl crate::WorldSnapshot {
 
     /// The objects whose content rows, per-player settings or place in the tree differ between `then` and now, two states of one
     /// world: made, changed or gone. Players' bodies and hands aren't content, nor what is under them, so a player who
-    /// only moves changes nothing here. It costs what was written between the two, not the home's size. An object is
-    /// listed too often rather than too seldom: a neighbour in the list of roots is in its `Node`.
+    /// only moves changes nothing here. It costs what was written between the two, not the home's size.
     pub fn content_changes(&self, then: &Self) -> BTreeSet<ObjectId> {
         let (new, old) = (self.world.store(), then.world.store());
         let skip = [ids::BODY_STATE];
@@ -1364,7 +1426,7 @@ fn placed(row: &[u8], origin: Pos) -> Result<Vec<u8>, ContentError> {
     Ok(bytemuck::bytes_of(&Transform { chunk: p.chunk, pos: p.pos, ..t }).to_vec())
 }
 
-fn empty() -> Transaction {
+pub(crate) fn empty() -> Transaction {
     Transaction {
         actor: Actor::Person,
         label: None,

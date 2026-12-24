@@ -2642,11 +2642,10 @@ fn an_object_left_with_nothing_goes_with_its_script() {
     f.w.insert(oid(311), Transform::at(Pos::ORIGIN)).unwrap();
     bare(&mut f.w, 312, Some(311));
     ok(&run(&mut f.w, &mut f.a, &tx(vec![data(312)])));
-    let was = f.w.store().node(oid(LAMP));
     let gone = [300, 302, 303, 304, 310, 312].map(oid);
     let versions = {
         let w = f.w.clone();
-        move |of: [ObjectId; 8]| {
+        move |of: [ObjectId; 7]| {
             let mut v = of.map(|o| {
                 let n = w.store().node(o);
                 (o, pe_seams::Version { entry: pe_core::EntryRef(Hash(n.version_entry)), op: n.version_op })
@@ -2670,14 +2669,12 @@ fn an_object_left_with_nothing_goes_with_its_script() {
     lost.extend([LAMP, 301, 306].map(|n| (oid(n), tag(1).0)));
     lost.sort();
     assert_eq!((&took.gone[..], &took.lost), (&gone[..], &lost));
-    assert_eq!(took.was, versions([LAMP, 301, 305, 306, 307, 308, 309, 311].map(oid)));
+    assert_eq!(took.was, versions([LAMP, 301, 305, 306, 307, 308, 309].map(oid)), "not 311, which only lost a child");
     for n in 300..=312 {
         assert_eq!(f.w.store().exists(oid(n)), !gone.contains(&oid(n)), "{n}");
         assert!(f.w.tombstone(oid(n)).is_none());
     }
-    let now = f.w.store().node(oid(LAMP));
     assert_eq!(f.w.store().children(oid(LAMP)).count(), 0);
-    assert_ne!(was.structural_entry, now.structural_entry, "a parent whose child went is told");
     without_script(&f.w);
     without_script(&joined(&f.w));
 }

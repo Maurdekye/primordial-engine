@@ -19,7 +19,7 @@ pub struct KeptRound {
 
 impl World {
     /// Looks at the next `most` objects and the next `most` tombstones after where `round` stands: is an object among the
-    /// roots exactly if it has no parent, does its place among its siblings fit its links, do the ways of finding its
+    /// roots exactly if it has no parent, does it stand in its parent's list where its row says, do the ways of finding its
     /// per-player rows and a tombstone lead to them? Adds what the grab search compared since the last call
     /// ([`crate::near`]). How many it compared, and how many differences it found: any is a fault, and is put right for this
     /// state and those that come of it.

@@ -442,7 +442,7 @@ impl World {
         h.write_u64(self.tombstones.len() as u64);
         for (id, t) in self.tombstones.iter() {
             h.write_u128(id.to_u128()).write_hash(&t.by.0).write_u64(t.frame.0).write_u64(t.expires.0);
-            h.write_u128(t.parent.map_or(0, |p| p.to_u128())).write_u32(t.place);
+            h.write_u128(t.parent.map_or(0, |p| p.to_u128())).write_u128(t.node.place.to_u128());
             match &t.world {
                 None => {
                     h.write_u8(0);

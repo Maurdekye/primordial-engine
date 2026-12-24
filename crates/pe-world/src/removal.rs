@@ -179,15 +179,13 @@ impl World {
             }
         }
         let goes = |o: &ObjectId| plan.gone.binary_search(o).is_ok();
-        let parents: BTreeSet<ObjectId> =
-            plan.gone.iter().filter_map(|&o| self.store.parent(o)).filter(|p| !goes(p)).collect();
         for &o in &plan.gone {
             // Everything beneath one that goes goes too, and may have gone with it already.
             if self.store.exists(o) {
                 self.store.destroy(o)?;
             }
         }
-        let mut was: Vec<ObjectId> = plan.data.iter().chain(&plan.marked).chain(&parents).copied().collect();
+        let mut was: Vec<ObjectId> = plan.data.iter().chain(&plan.marked).copied().collect();
         was.sort_unstable();
         was.dedup();
         let version_of = |o| {
@@ -196,10 +194,7 @@ impl World {
         };
         let was = was.into_iter().map(version_of).collect();
         for &o in plan.data.iter().chain(&plan.marked) {
-            self.touch(o, version, false);
-        }
-        for p in parents {
-            self.touch(p, version, true);
+            self.touch(o, version);
         }
         if self.claims.iter().any(|(o, c)| goes(o) || goes(&c.hand)) {
             Arc::make_mut(&mut self.claims).retain(|o, c| !goes(o) && !goes(&c.hand));

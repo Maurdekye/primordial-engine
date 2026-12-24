@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use pe_core::{EntryRef, Frame, Hash, MemberKey, ObjectId};
 use pe_seams::{Class, FieldPath, Note, Outcome, Reason, ScriptTook, SignedEntry, Version};
-use pe_sim::{ComponentId, Node, RowVersion, Transform};
+use pe_sim::{ComponentId, Node, Place, RowVersion, Transform};
 
 use crate::components::{
     Active, Collider, File, Folder, Hand, Light, Material, Playback, Player, Playlist, Protection, RigidBody, SimSize,
@@ -62,10 +62,8 @@ pub struct Footprint {
     pub velocities: Vec<crate::acts::Launch>,
     /// Player bodies a logic stage placed (8.2's `place_player`), in order, each once.
     pub placed: Vec<ObjectId>,
-    /// Objects whose `Node` record an edit wrote, in id order (L4 (b), re-solve step 4): its own objects' version
-    /// stamps, a parent whose versions an op stamped ([`World::touch`]: a create, delete, copy, undelete or reparent
-    /// under it), and every object whose links a hierarchy op rewrote (the moved object's old and new neighbours, its
-    /// old and new parent), as pe-sim's node log lists them. Objects in `created` are left out; any other object may
+    /// Objects whose `Node` record an edit wrote, in id order (L4 (b), re-solve step 4): those whose rows it wrote
+    /// (their version, [`World::touch`]) and those it moved, as pe-sim's node log lists them. Objects in `created` are left out; any other object may
     /// also be in `rows`. Filled by [`World::apply_edit`] only: inputs never change the hierarchy, a leave reports its
     /// own ([`crate::leave::LeaveReport::touched`]), and put-backs and logic stages leave it empty.
     pub touched: Vec<ObjectId>,
@@ -193,6 +191,8 @@ struct Cx<'a> {
     registered: Option<Vec<pe_sim::ComponentDesc>>,
     /// The per-player modes its `Register` declared (logic.md 7.4).
     declared: Vec<crate::per_player::Declared>,
+    /// How many places at the end the entry has given ([`World::place_for`]).
+    places: u32,
     /// The author may edit ([`perm::EDIT`]); without it, only press Play (7.8a).
     edit: bool,
     /// The author may change what others made ([`perm::OTHERS`]); without it, only what is theirs (7.8a).
@@ -589,6 +589,7 @@ impl World {
             script,
             registered: None,
             declared: Vec::new(),
+            places: 0,
             edit,
             others: self.may_change_others(src.author),
             scripts: src.author.is_logic() || self.permits(src.author, perm::SCRIPT),
@@ -865,6 +866,25 @@ impl World {
         Ok((outcome, cx.fp))
     }
 
+    /// The place the op gives: the author's own between two others, or the next at the end, which follows from the entry
+    /// alone (3.3). One of a later step than the entry's would stay behind whatever comes until then, so it is refused.
+    fn place_for(&self, cx: &mut Cx, given: Option<Place>) -> Result<Place, Reason> {
+        let step = self.steps_before().saturating_add(cx.frame.0);
+        match given {
+            Some(p) if p == Place::NONE || p.step() > step => Err(invalid()),
+            Some(p) => Ok(p),
+            None => {
+                cx.places += 1;
+                Ok(Place::last(step, cx.author.0[0], cx.seq, cx.places - 1))
+            }
+        }
+    }
+
+    /// [`pe_sim::Node::made`] of what the entry makes.
+    fn made_now(&self, cx: &Cx) -> u32 {
+        pe_sim::Node::made_at(self.steps_before().saturating_add(cx.frame.0))
+    }
+
     // ---- preconditions -------------------------------------------------------------------------------------------
 
     /// Why `id` cannot be used: deleted (with a live tombstone) or unknown.
@@ -895,6 +915,15 @@ impl World {
                 let current = node_version(&self.store.node(id));
                 if current != is {
                     return Err(stale(current));
+                }
+            }
+            Precondition::Children { id, is } => {
+                if !self.store.exists(id) {
+                    return Err(self.missing(id));
+                }
+                // No single edit is the winner, as for a copy whose size is another now.
+                if !self.store.children_whole(id) || self.store.children_mark(id) != is {
+                    return Err(stale(GENESIS));
                 }
             }
             Precondition::Version { id, component, instance, is } => {
@@ -998,7 +1027,7 @@ impl World {
     fn op(&mut self, cx: &mut Cx, i: u32, op: &Op) -> Result<(), Reason> {
         match op {
             Op::Create { new, parent, index, rows } => self.op_create(cx, i, *new, *parent, *index, rows),
-            Op::Delete { id } => self.op_delete(cx, i, *id),
+            Op::Delete { id } => self.op_delete(cx, *id),
             Op::SetRow { id, row } => {
                 let id = self.live(cx, *id)?;
                 self.write_row(cx, i, id, row.component, row.instance, &row.bytes, false)
@@ -1508,7 +1537,7 @@ impl World {
         i: u32,
         new: u32,
         parent: Target,
-        index: Option<u32>,
+        index: Option<Place>,
         rows: &[Row],
     ) -> Result<(), Reason> {
         if cx.new.contains_key(&new) {
@@ -1532,7 +1561,8 @@ impl World {
         self.not_into_body(parent)?;
         self.their_place(cx, parent)?;
         let v = version(cx.entry, i);
-        self.create_at(id, parent, index.map(|x| x as usize), cx.author, v).map_err(|e| match e {
+        let place = self.place_for(cx, index)?;
+        self.create_at(id, parent, Some(place), cx.author, v, self.made_now(cx)).map_err(|e| match e {
             WorldError::TooDeep { object, limit } => too_deep(object, limit),
             WorldError::Duplicate(id) => Reason::Exists(id),
             WorldError::UnknownObject(id) => Reason::Unknown(id),
@@ -1564,18 +1594,13 @@ impl World {
         if !self.store.has::<SimSize>(id) {
             self.store.insert(id, SimSize { metres: 1.0 }).map_err(|_| invalid())?;
         }
-        if let Some(p) = parent {
-            self.touch(p, v, true);
-        }
-        // Creation set the versions; rows written above moved the object version to this same op.
-        self.touch(id, v, true);
         cx.created.push(id);
         cx.fp.created.push(id);
         cx.undo.push(Op::Delete { id: Target::Existing(id) });
         Ok(())
     }
 
-    fn op_delete(&mut self, cx: &mut Cx, i: u32, target: Target) -> Result<(), Reason> {
+    fn op_delete(&mut self, cx: &mut Cx, target: Target) -> Result<(), Reason> {
         let o = match self.resolve(cx, target)? {
             Res::Root => return Err(invalid()),
             Res::Gone { id, by } => {
@@ -1605,27 +1630,13 @@ impl World {
                 return Err(Reason::Held { by: c.member });
             }
         }
-        let parent = self.store.parent(o);
         let expires =
             Frame(cx.frame.0.saturating_add(self.rate.frames(std::time::Duration::from_secs(TOMBSTONE_SECONDS))));
         let mut stones = Vec::with_capacity(doomed.len());
-        // `doomed` is depth-first with children in order, so counting per parent gives each child's place.
-        let mut places: BTreeMap<ObjectId, u32> = BTreeMap::new();
         for &d in &doomed {
-            let up = self.store.parent(d);
-            let place = match up {
-                Some(p) if d == o => self.store.index_in(p, o).unwrap_or(0) as u32,
-                Some(p) => {
-                    let n = places.entry(p).or_insert(0);
-                    *n += 1;
-                    *n - 1
-                }
-                None => 0,
-            };
             // The tombstone copies the rows and pose as they are; that copy decides no verdict, so it isn't a read
             // (a put-back for the delete keeps B's paint in W's tombstone; @design-reviewer's L2).
-            let stone = self.store.unrecorded(|| tombstone_of(&self.store, d, cx.entry, cx.frame, expires, up, place));
-            stones.push((d, stone));
+            stones.push((d, self.store.unrecorded(|| tombstone_of(&self.store, d, cx.entry, cx.frame, expires))));
         }
         self.store.destroy(o).map_err(|_| invalid())?;
         crate::per_player::bury(&mut self.per_player, &mut stones);
@@ -1640,9 +1651,6 @@ impl World {
         let gone = |o: &ObjectId, c: &crate::world::Claim| doomed.contains(o) || doomed.contains(&c.hand);
         if self.claims.iter().any(|(o, c)| gone(o, c)) {
             Arc::make_mut(&mut self.claims).retain(|o, c| !gone(o, c));
-        }
-        if let Some(p) = parent {
-            self.touch(p, version(cx.entry, i), true);
         }
         cx.forget(&doomed);
         cx.undo.push(Op::Undelete { id: o });
@@ -1660,7 +1668,7 @@ impl World {
         source: Target,
         new: u32,
         parent: Target,
-        index: Option<u32>,
+        index: Option<Place>,
         size: u32,
     ) -> Result<(), Reason> {
         let src = self.live(cx, source)?;
@@ -1727,12 +1735,12 @@ impl World {
             if self.store.exists(id) || self.tombstones.contains_key(&id) {
                 return Err(Reason::Exists(id));
             }
-            let (p, at) = if j == 0 {
-                (parent, index.map(|x| x as usize))
-            } else {
-                (self.store.parent(x).and_then(|q| map.get(&q).copied()), None)
+            let (p, at) = match j {
+                0 => (parent, index),
+                _ => (self.store.parent(x).and_then(|q| map.get(&q).copied()), None),
             };
-            self.create_at(id, p, at, cx.author, v).map_err(|_| invalid())?;
+            let place = self.place_for(cx, at)?;
+            self.create_at(id, p, Some(place), cx.author, v, self.made_now(cx)).map_err(|_| invalid())?;
             let skip = |c| [ComponentId::NODE, ids::BODY_STATE, ids::MADE].contains(&c) || self.is_marks(c);
             let copied: Vec<ComponentId> = registry.iter().map(|d| d.id()).filter(|&c| !skip(c)).collect();
             for c in copied {
@@ -1758,26 +1766,22 @@ impl World {
             cx.created.push(id);
             cx.fp.created.push(id);
         }
-        if let Some(p) = parent {
-            self.touch(p, v, true);
-        }
         cx.undo.push(Op::Delete { id: Target::Existing(map[&src]) });
         Ok(())
     }
 
     /// `Undelete` (7.5): the deleted subtree back from its tombstones, with the same ids, rows and row versions, under
     /// its old parent at its old place (or as a root, orphaned, if that parent is gone too). Each restored object's
-    /// object and structural versions move to this op.
+    /// version moves to this op.
     fn op_undelete(&mut self, cx: &mut Cx, i: u32, id: ObjectId) -> Result<(), Reason> {
         if self.store.exists(id) {
             return Err(Reason::Exists(id));
         }
         let root = self.tombstone(id).cloned().ok_or(Reason::Unknown(id))?;
         // The subtree, parents first, children in their old order: the same delete's tombstones below `id`, through
-        // their recorded parents and places, never through sibling links, which may name an object undeleted since
-        // (@design-reviewer's Medium 1). Bounded by the number of tombstones, so corrupt records cannot loop.
+        // their recorded parents and places. Bounded by the number of tombstones, so corrupt records cannot loop.
         let limit = self.tombstones.len();
-        let mut kids: BTreeMap<ObjectId, Vec<(u32, ObjectId)>> = BTreeMap::new();
+        let mut kids: BTreeMap<ObjectId, Vec<(Place, ObjectId)>> = BTreeMap::new();
         for (x, t) in self.tombstones.of_delete(&root.by) {
             if x != id {
                 // The scan's read (9.3, H1): every tombstone of the same delete. One of another delete's can't join
@@ -1788,7 +1792,7 @@ impl World {
             if x != id
                 && let Some(p) = t.parent
             {
-                kids.entry(p).or_default().push((t.place, x));
+                kids.entry(p).or_default().push((t.node.place, x));
             }
         }
         let mut order = Vec::new();
@@ -1815,10 +1819,6 @@ impl World {
             cx.notes.push(Note::Orphaned { object: id, deleted_by: by });
         }
         self.comes_back_protected(cx.author, &order, parent)?;
-        let index = parent.map(|p| {
-            let prev = root.node.prev_sibling;
-            self.store.index_in(p, prev).map_or(0, |k| k + 1)
-        });
         if let Some(p) = parent {
             let height = order.iter().map(|x| self.stone_depth(id, *x)).max().unwrap_or(0);
             if depth(&self.store, p) + 1 + height > self.depth_limit {
@@ -1832,11 +1832,8 @@ impl World {
         let v = version(cx.entry, i);
         for &x in &order {
             let t = self.tombstones[&x].clone();
-            let (p, at) = if x == id { (parent, index) } else { (t.parent, None) };
-            self.create_at(x, p, at, t.node.creator, v).map_err(|_| invalid())?;
-            let mut n = self.store.node(x);
-            n.born_on = t.node.born_on;
-            self.store.set_node_record(x, &n);
+            let p = if x == id { parent } else { t.parent };
+            self.create_at(x, p, Some(t.node.place), t.node.creator, v, t.node.made).map_err(|_| invalid())?;
             for (c, bytes, rv) in &t.rows {
                 let bytes = match root.world {
                     Some(w) if x == id && orphaned && *c == ComponentId::TRANSFORM => {
@@ -1869,9 +1866,6 @@ impl World {
         let stones = Arc::make_mut(&mut self.tombstones);
         for x in &order {
             stones.remove(x);
-        }
-        if let Some(p) = parent {
-            self.touch(p, v, true);
         }
         cx.fp.created.extend_from_slice(&order);
         cx.undo.push(Op::Delete { id: Target::Existing(id) });
@@ -2148,7 +2142,7 @@ impl World {
         }
         let v = version(cx.entry, i);
         self.store.set_row_version(c, id, RowVersion { entry: v.entry.0.0, op: v.op, tag, _pad: 0 });
-        self.touch(id, v, false);
+        self.touch(id, v);
         cx.fp.rows.push((id, c));
         Ok(())
     }
@@ -2454,7 +2448,7 @@ impl World {
         if before.edited() {
             cx.overwrote.push(from_row_version(before));
         }
-        self.touch(id, version(cx.entry, i), false);
+        self.touch(id, version(cx.entry, i));
         cx.fp.rows.push((id, c));
         Ok(())
     }
@@ -2465,7 +2459,7 @@ impl World {
         i: u32,
         id: ObjectId,
         parent: Target,
-        index: Option<u32>,
+        index: Option<Place>,
         keep_world: bool,
     ) -> Result<(), Reason> {
         self.not_a_hand(id)?;
@@ -2493,25 +2487,22 @@ impl World {
             }
         }
         let old = self.store.parent(id);
-        let old_index = old.and_then(|p| self.store.index_in(p, id)).map(|x| x as u32);
+        let old_place = old.map(|_| self.store.node(id).place);
         cx.undo.push(Op::Reparent {
             id: Target::Existing(id),
             parent: old.map_or(Target::Root, Target::Existing),
-            index: old_index,
+            index: old_place,
             keep_world,
         });
-        let index = index.map(|x| x as usize);
+        let place = Some(self.place_for(cx, index)?);
         let r = if keep_world {
-            self.store.set_parent_keep_world(id, parent, index)
+            self.store.set_parent_keep_world(id, parent, place)
         } else {
-            self.store.set_parent(id, parent, index)
+            self.store.set_parent(id, parent, place)
         };
         r.map_err(|e| self.store_reason(ComponentId::TRANSFORM, e))?;
         let v = version(cx.entry, i);
-        self.touch(id, v, true);
-        for p in [old, parent].into_iter().flatten() {
-            self.touch(p, v, true);
-        }
+        self.touch(id, v);
         cx.fp.reparented.push((id, keep_world));
         Ok(())
     }
@@ -2585,15 +2576,9 @@ impl World {
         max
     }
 
-    /// Moves an object's version to `v`, and its structural version too if `structural` (7.3).
-    pub(crate) fn touch(&mut self, id: ObjectId, v: Version, structural: bool) {
-        let mut n = self.store.node(id);
-        n.version_entry = v.entry.0.0;
-        n.version_op = v.op;
-        if structural {
-            n.structural_entry = v.entry.0.0;
-            n.structural_op = v.op;
-        }
+    /// Moves an object's version to `v` (7.3).
+    pub(crate) fn touch(&mut self, id: ObjectId, v: Version) {
+        let n = Node { version_entry: v.entry.0.0, version_op: v.op, ..self.store.node(id) };
         self.store.set_node_record(id, &n);
     }
 
@@ -2627,8 +2612,6 @@ pub(crate) fn tombstone_of(
     by: EntryRef,
     frame: Frame,
     expires: Frame,
-    parent: Option<ObjectId>,
-    place: u32,
 ) -> Tombstone {
     let rows = store
         .registry()
@@ -2640,8 +2623,9 @@ pub(crate) fn tombstone_of(
         })
         .collect();
     let modes = Vec::new();
+    let node = store.node(d);
     let (owner, world) = (protector(store, d), store.world_transform(d));
-    Tombstone { by, frame, expires, parent, place, owner, world, node: store.node(d), rows, modes }
+    Tombstone { by, frame, expires, parent: node.parent.some(), owner, world, node, rows, modes }
 }
 
 fn node_version(n: &Node) -> Version {

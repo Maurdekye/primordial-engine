@@ -110,7 +110,7 @@ pub fn five_kinds() -> World {
     let before = w.store().clone();
     w.mark_made(&[lamp]);
     w.settle_guests(&before, [lamp]);
-    let stone = crate::apply::tombstone_of(&w.store, gone, EntryRef(Hash([11; 32])), Frame(3), Frame(3603), None, 2);
+    let stone = crate::apply::tombstone_of(&w.store, gone, EntryRef(Hash([11; 32])), Frame(3), Frame(3603));
     w.store.destroy(gone).expect("live object");
     Arc::make_mut(&mut w.tombstones).insert(gone, stone);
     let inputs = Arc::make_mut(&mut w.inputs);

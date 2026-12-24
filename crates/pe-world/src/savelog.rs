@@ -29,7 +29,7 @@ use std::ops::Range;
 pub use live::{Next, Tracker, unsaved_scripts};
 
 use pe_core::ObjectId;
-use pe_sim::{ComponentDesc, ComponentId, LinkType};
+use pe_sim::{ComponentDesc, ComponentId, LinkType, Place};
 
 use crate::components::{BlobRef, ids};
 use crate::content::{
@@ -47,7 +47,7 @@ mod live;
 /// The format version this build writes, after [`MAGIC`] and in every piece. A growing file starts as content does and
 /// has a number far above content's, so every build that knows only content's takes it for a later version's home and
 /// leaves it alone ([`Content::newer_format`]).
-pub const VERSION: u16 = 0x0105;
+pub const VERSION: u16 = 0x0107;
 /// v0.3.0's, which has no scripts. Only read: such a file is written anew at the next save, never added to, since that build
 /// looks at a file's first bytes alone before it writes over one.
 const BEFORE_SCRIPTS: u16 = 0x0101;
@@ -59,6 +59,9 @@ const BEFORE_MAKERS: u16 = 0x0103;
 /// The one with makers and the old look and solid in one ([`crate::convert`]). Only read, too: its rows are converted, and
 /// what is added to a file is not.
 const BEFORE_RENDERERS: u16 = 0x0104;
+/// The one with renderers, in which an object names the sibling before it instead of its own place ([`Entry::place`]), and
+/// doesn't say when it was made. Only read, too: its objects get places in the order they had.
+const BEFORE_PLACES: u16 = 0x0105;
 /// The length of what stands before the first piece.
 pub const HEADER: usize = MAGIC.len() + 2;
 /// How much of a file's start says which file it is ([`file_of`]).
@@ -88,8 +91,11 @@ pub struct Entry {
     pub id: ObjectId,
     /// The number of the object it is under.
     pub parent: Option<u64>,
-    /// The number of the sibling before it; `None` for the first, and for a top-level object, whose order means nothing.
-    pub before: Option<u64>,
+    /// Where it stands among its siblings; [`Place::NONE`] for a top-level object, whose order means nothing. It is the
+    /// world's own, so an object is saved again only when it moved itself.
+    pub place: Place,
+    /// When it was made, by the world too ([`pe_sim::Node::made`]).
+    pub made: u32,
     /// Its rows, as [`Item::rows`], its scripts' rows after them. Links are numbers ([`at_number`]).
     pub rows: Vec<(ComponentId, Vec<u8>)>,
     /// Its per-player settings, in order.
@@ -246,7 +252,7 @@ pub fn is_log(head: &[u8]) -> bool {
 }
 
 fn known(version: u16) -> bool {
-    [BEFORE_SCRIPTS, BEFORE_IDS, BEFORE_MAKERS, BEFORE_RENDERERS, VERSION].contains(&version)
+    [BEFORE_SCRIPTS, BEFORE_IDS, BEFORE_MAKERS, BEFORE_RENDERERS, BEFORE_PLACES, VERSION].contains(&version)
 }
 
 /// Which file a growing file is ([`At::file`]), by its first [`NAMED`] bytes.
@@ -260,7 +266,7 @@ fn version(head: &[u8]) -> Option<u16> {
 }
 
 fn entry_size(e: &Entry) -> usize {
-    105 + e.rows.iter().map(|r| 6 + r.1.len()).sum::<usize>() + 52 * e.modes.len()
+    109 + e.rows.iter().map(|r| 6 + r.1.len()).sum::<usize>() + 52 * e.modes.len()
 }
 
 /// What one piece of a save says.
@@ -358,9 +364,16 @@ fn payload(version: u16, next: u64, part: &Part<'_>) -> Vec<u8> {
     w.extend_from_slice(&(gone.len() as u64).to_le_bytes());
     gone.iter().for_each(|g| w.extend_from_slice(&g.to_le_bytes()));
     w.extend_from_slice(&(put.len() as u64).to_le_bytes());
+    let before = if version > BEFORE_PLACES { HashMap::new() } else { before(put) };
     for (n, e) in put {
-        for x in [*n, e.parent.unwrap_or(NONE), e.before.unwrap_or(NONE)] {
+        for x in [*n, e.parent.unwrap_or(NONE)] {
             w.extend_from_slice(&x.to_le_bytes());
+        }
+        if version > BEFORE_PLACES {
+            w.extend_from_slice(&e.place.to_u128().to_le_bytes());
+            w.extend_from_slice(&e.made.to_le_bytes());
+        } else {
+            w.extend_from_slice(&before.get(n).copied().unwrap_or(NONE).to_le_bytes());
         }
         let rows: Vec<_> = e.rows.iter().filter_map(|(c, b)| Some((index.binary_search(c).ok()?, b))).collect();
         w.extend_from_slice(&(rows.len() as u32).to_le_bytes());
@@ -399,6 +412,13 @@ fn payload(version: u16, next: u64, part: &Part<'_>) -> Vec<u8> {
     w.push(u8::from(steps.is_some()));
     w.extend_from_slice(&steps.unwrap_or(0).to_le_bytes());
     w
+}
+
+/// The sibling before each of `put`, as the versions up to [`BEFORE_PLACES`] have it.
+fn before(put: &[(u64, &Entry)]) -> HashMap<u64, u64> {
+    let mut all: Vec<_> = put.iter().filter_map(|(n, e)| Some((e.parent?, e.place, *n))).collect();
+    all.sort_unstable();
+    all.windows(2).filter(|w| w[0].0 == w[1].0).map(|w| (w[1].2, w[0].2)).collect()
 }
 
 fn is_script(c: ComponentId) -> bool {
@@ -463,6 +483,8 @@ struct Held {
     change: Change,
     /// Scripts that can't be read: another build of this version wrote them, or wrongly.
     unread: Vec<String>,
+    /// Of each object in `change`, the sibling before it, in a version up to [`BEFORE_PLACES`].
+    before: Vec<(u64, Option<u64>)>,
 }
 
 fn held(payload: &[u8], version: u16) -> Result<Held, ContentError> {
@@ -485,10 +507,17 @@ fn held(payload: &[u8], version: u16) -> Result<Held, ContentError> {
     let n = r.count(r.0.len()).ok_or(M)?;
     let gone = (0..n).map(|_| u64_(&mut r)).collect::<Result<_, _>>()?;
     let n = r.count(r.0.len()).ok_or(M)?;
-    let mut put = BTreeMap::new();
+    let (mut put, mut before) = (BTreeMap::new(), Vec::new());
     let some = |x: u64| (x != NONE).then_some(x);
     for _ in 0..n {
-        let (number, parent, before) = (u64_(&mut r)?, some(u64_(&mut r)?), some(u64_(&mut r)?));
+        let (number, parent) = (u64_(&mut r)?, some(u64_(&mut r)?));
+        let (mut place, mut made) = (Place::NONE, 0);
+        if version > BEFORE_PLACES {
+            place = Place::from_u128(r.u128().ok_or(M)?);
+            made = r.u32().ok_or(M)?;
+        } else {
+            before.push((number, some(u64_(&mut r)?)));
+        }
         let k = r.u32().ok_or(M)? as usize;
         if k > MAX_ROWS {
             return Err(M);
@@ -515,7 +544,7 @@ fn held(payload: &[u8], version: u16) -> Result<Held, ContentError> {
         }
         let id = if version > BEFORE_IDS { r.u128().ok_or(M)? } else { 0 };
         let maker = if version > BEFORE_MAKERS { Maker::from(|n| r.take(n)).ok_or(M)? } else { None };
-        put.insert(number, Entry { id: ObjectId::from_u128(id), parent, before, rows, modes, maker });
+        put.insert(number, Entry { id: ObjectId::from_u128(id), parent, place, made, rows, modes, maker });
     }
     let n = r.count(r.0.len()).ok_or(M)?;
     let mut blobs = Vec::new();
@@ -545,7 +574,7 @@ fn held(payload: &[u8], version: u16) -> Result<Held, ContentError> {
             _ => return Err(M),
         };
     }
-    if r.0.is_empty() { Ok(Held { next, change, unread }) } else { Err(M) }
+    if r.0.is_empty() { Ok(Held { next, change, unread, before }) } else { Err(M) }
 }
 
 /// A script that can't be read, for [`Content::unread`].
@@ -657,6 +686,7 @@ pub fn read(bytes: &[u8]) -> Result<Read, ContentError> {
         gone: BTreeSet::new(),
         scripts_gone: BTreeSet::new(),
     };
+    let mut before: HashMap<u64, Option<u64>> = HashMap::new();
     for (hurt, p) in &all {
         out.damaged |= hurt;
         let h = match held(p.payload, p.version) {
@@ -670,7 +700,11 @@ pub fn read(bytes: &[u8]) -> Result<Read, ContentError> {
         if p.flags & BASE != 0 {
             out.base_time = p.time;
         }
+        before.extend(h.before.iter().copied());
         out.take(h);
+    }
+    if first <= BEFORE_PLACES {
+        out.state.places_from(&before);
     }
     Ok(out)
 }
@@ -768,7 +802,7 @@ pub struct Changed {
 
 impl State {
     /// The content, and each item's number. Siblings stand in their order. Of a damaged file, an object whose parent is
-    /// missing becomes a top-level one, one whose place among its siblings is lost goes behind them, and a row that names
+    /// missing becomes a top-level one, and a row that names
     /// bytes for the simulation which the file doesn't have is left out: a home that holds one couldn't be opened, nor
     /// saved again. Any other bytes may be missing: a picture that hadn't come yet when the home was saved. A script without
     /// its source is left out and said ([`Content::unread`]), and so are the rows of a script that isn't here, which are
@@ -783,20 +817,13 @@ impl State {
             }
         }
         for v in under.values_mut() {
-            let after: HashMap<Option<u64>, u64> = v.iter().map(|n| (self.objects[n].before, *n)).collect();
-            let mut order = Vec::with_capacity(v.len());
-            let mut seen = BTreeSet::new();
-            let mut at = None;
-            while let Some(&n) = after.get(&at).filter(|n| seen.insert(**n)) {
-                order.push(n);
-                at = Some(n);
-            }
-            order.extend(v.iter().filter(|n| !seen.contains(n)));
-            *v = order;
+            v.sort_by_key(|n| (self.objects[n].place, *n));
         }
         let mut c = Content { unread: self.unread.clone(), ..Content::default() };
         let mut numbers = Vec::with_capacity(self.objects.len());
         let mut ids = Vec::with_capacity(self.objects.len());
+        let mut places = Vec::with_capacity(self.objects.len());
+        let mut made = Vec::with_capacity(self.objects.len());
         let mut wanted = BTreeSet::new();
         let (scripts, without): (Vec<&Kept>, Vec<&Kept>) =
             self.scripts.values().partition(|k| self.blobs.contains_key(&k.script.source.hash));
@@ -837,11 +864,15 @@ impl State {
                 c.makers.extend(e.maker.map(|m| (i, m)));
                 c.items.push(Item { parent, rows });
                 ids.push(e.id);
+                places.push(if parent.is_some() { e.place } else { Place::NONE });
+                made.push(e.made);
                 numbers.push(n);
                 stack.extend(under.get(&n).into_iter().flatten().rev().map(|&k| (k, Some(i))));
             }
         }
         c.set_ids(ids);
+        c.set_places(places);
+        c.set_made(made);
         // Only now has every object its place.
         let at: HashMap<u64, u32> = numbers.iter().zip(0..).map(|(n, i)| (*n, i)).collect();
         let to = |id| number_at(id).and_then(|n| at.get(&n)).map_or(ObjectId::NONE, |i| crate::content::at_item(*i));
@@ -856,9 +887,36 @@ impl State {
             c.scripts.scripts.push(k.script.clone());
             c.scripts.pins.extend(k.pins.iter().map(|(k, r)| (k.clone(), *r)));
         }
-        c.steps = if scripts.is_empty() { 0 } else { self.steps };
+        c.steps = self.steps;
         c.blobs = wanted.iter().filter_map(|h| Some((*h, self.blobs.get(h)?.clone()))).collect();
         (c, numbers)
+    }
+
+    /// Gives every object that is under another a place, in the order that `before` says: of each object, the sibling before
+    /// it. One whose place there is lost (of a damaged file) goes behind the others.
+    fn places_from(&mut self, before: &HashMap<u64, Option<u64>>) {
+        let mut under: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+        for (&n, e) in &self.objects {
+            under.entry(e.parent.unwrap_or(NONE)).or_default().push(n);
+        }
+        under.remove(&NONE);
+        for v in under.into_values() {
+            let after: HashMap<Option<u64>, u64> = v.iter().map(|n| (before.get(n).copied().flatten(), *n)).collect();
+            let mut order = Vec::with_capacity(v.len());
+            let mut seen = BTreeSet::new();
+            let mut at = None;
+            while let Some(&n) = after.get(&at).filter(|n| seen.insert(**n)) {
+                order.push(n);
+                at = Some(n);
+            }
+            order.extend(v.iter().filter(|n| !seen.contains(n)));
+            let mut last = None;
+            for n in order {
+                let place = Place::after(last);
+                last = Some(place);
+                self.objects.get_mut(&n).expect("one of them").place = place;
+            }
+        }
     }
 
     /// What a map shows of top-level object `n` ([`Content::top_view`]); `None` if it isn't one. Reads that object only.
@@ -903,7 +961,8 @@ impl State {
             let e = Entry {
                 id: ObjectId::NONE,
                 parent: e.parent,
-                before: e.before,
+                place: e.place,
+                made: e.made,
                 rows,
                 modes: e.modes.clone(),
                 maker: None,
@@ -1025,7 +1084,9 @@ impl State {
             let piece = Content { items: piece.items.clone(), scripts, ..Content::default() };
             change.put = entries(&piece, 0..piece.items.len(), &numbers).collect();
         }
-        change.put.values_mut().for_each(|e| e.id = ObjectId::NONE);
+        // As `Content::append` says when they were made.
+        let made = pe_sim::Node::made_at(self.steps);
+        change.put.values_mut().for_each(|e| (e.id, e.made) = (ObjectId::NONE, made));
         Changed { change, next: self.next + numbers.len() as u64, numbers }
     }
 
@@ -1072,11 +1133,10 @@ impl State {
 
 /// The items `r` of `c`, whole top-level objects, as a file has them under their `numbers`.
 fn entries<'a>(c: &'a Content, r: Range<usize>, numbers: &'a [u64]) -> impl Iterator<Item = (u64, Entry)> + 'a {
-    let mut last: HashMap<u32, u64> = HashMap::new();
-    r.map(move |i| {
+    let places = c.places_of(r.clone());
+    r.zip(places).map(move |(i, place)| {
         let it = &c.items[i];
         let parent = it.parent.map(|p| numbers[p as usize]);
-        let before = it.parent.and_then(|p| last.insert(p, numbers[i]));
         let (item, s) = (i as u32, &c.scripts);
         let from = s.rows.partition_point(|r| r.0 < item);
         let theirs = s.rows[from..].iter().take_while(|r| r.0 == item).map(|(_, id, row)| (*id, row.clone()));
@@ -1090,7 +1150,8 @@ fn entries<'a>(c: &'a Content, r: Range<usize>, numbers: &'a [u64]) -> impl Iter
         let maker = c.makers.get(&item).copied();
         let modes = s.modes.range(first..).take_while(|(k, _)| k.0 == item).map(|(k, m)| (k.1, k.2, *m)).collect();
         let id = c.ids.get(i).copied().unwrap_or(ObjectId::NONE);
-        (numbers[i], Entry { id, parent, before, rows, modes, maker })
+        let made = c.made.get(i).copied().unwrap_or(0);
+        (numbers[i], Entry { id, parent, place, made, rows, modes, maker })
     })
 }
 

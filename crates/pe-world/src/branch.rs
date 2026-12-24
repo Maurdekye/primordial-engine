@@ -139,7 +139,7 @@ pub(crate) struct BranchTable {
 }
 
 /// The `lines` table's keys (6.6): 1 the branch's parent and tails, 2 ‖ chain ‖ seq (big-endian) a sealed original.
-/// Key 0 is kept for the line list `Node.born_on` indexes (2.3), not built yet.
+/// Key 0 is kept for a list of lines (2.3), not built yet.
 const KEY_LINES: u8 = 0;
 const KEY_BRANCH: u8 = 1;
 const KEY_SEALED: u8 = 2;
@@ -153,8 +153,8 @@ pub struct BranchRows {
     pub sealed: Vec<Sealed>,
 }
 
-/// The `lines` table holds the line list (key 0), so it can't be read or changed row by row: `Node.born_on` indexes
-/// the list's positions, which another copy's list need not share (2.3, 6.6).
+/// The `lines` table holds the line list (key 0), so it can't be read or changed row by row: what names
+/// the list's positions isn't in it, and another copy's list need not share them (2.3, 6.6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LineListPresent;
 

@@ -12,7 +12,7 @@
 use pe_core::commit::Hasher;
 use pe_core::{ChainId, EntryRef, Frame, Hash, LineId, MemberKey, ObjectId};
 use pe_seams::Version;
-use pe_sim::{ComponentDesc, ComponentId, FieldDesc};
+use pe_sim::{ComponentDesc, ComponentId, FieldDesc, Place};
 
 use crate::components::BlobRef;
 use crate::script::BuildFailure;
@@ -94,6 +94,13 @@ pub enum Precondition {
         instance: u16,
         hash: Hash,
     },
+    /// The object's direct children are those the author saw, whatever their order: `is` is their mark
+    /// ([`crate::WorldSnapshot::children_mark`]), 0 for none. For a delete, which takes along what is there: no version of
+    /// the object says that something was put under it. Stale if they are others now.
+    Children {
+        id: ObjectId,
+        is: u128,
+    },
 }
 
 /// An object an op names: an existing one, the `k`-th this transaction creates, or the world's root (for a parent).
@@ -131,9 +138,11 @@ pub enum AssetTarget {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Op {
-    /// Creates object `new` (its id derives from the entry and `new`, 2.1) under `parent`, at `index` among its
-    /// children (`None`: last), with `rows`.
-    Create { new: u32, parent: Target, index: Option<u32>, rows: Vec<Row> },
+    /// Creates object `new` (its id derives from the entry and `new`, 2.1) under `parent`, at the place `index`
+    /// among its children, with `rows`. `None` is behind every child there is: each machine works that place out of the
+    /// entry alone (`Place::last`). To put it between two others, the author takes a place between theirs
+    /// ([`pe_sim::SimStore::place_at`]), so nobody needs the list to judge the edit (3.3).
+    Create { new: u32, parent: Target, index: Option<Place>, rows: Vec<Row> },
     /// Deletes the object and its subtree (7.5).
     Delete { id: Target },
     /// Adds or overwrites a row.
@@ -144,14 +153,14 @@ pub enum Op {
     /// ([`row_tag`]). If that instance is already gone (no row, or a row added again since, with another tag), the op
     /// changes nothing and its outcome notes "no effect" (7.6), so a stale remove cannot take out a later row.
     RemoveRow { id: Target, component: ComponentId, instance: u16, tag: u128 },
-    /// Moves `id` under `parent` at `index` (`None`: last). `keep_world` keeps its world pose; otherwise its local
+    /// Moves `id` under `parent` to the place `index`, as [`Op::Create`]'s. `keep_world` keeps its world pose; otherwise its local
     /// transform is kept (3.3).
-    Reparent { id: Target, parent: Target, index: Option<u32>, keep_world: bool },
+    Reparent { id: Target, parent: Target, index: Option<Place>, keep_world: bool },
     /// Copies `source` and its subtree under `parent`. The copies take `New` indices `new .. new + size` in
     /// depth-first order, children in their order (7.1). `size` is the number of objects in the subtree as the author
     /// read it. If the subtree has another size now, the indices would name other objects, so the op is refused as
     /// `Stale` with `precondition` [`OWN_CHECK`] (@coordinator-opus).
-    Copy { source: Target, new: u32, parent: Target, index: Option<u32>, size: u32 },
+    Copy { source: Target, new: u32, parent: Target, index: Option<Place>, size: u32 },
     /// Restores a deleted subtree from its tombstones, with the same ids (7.5).
     Undelete { id: ObjectId },
     /// Registers a script version's components, its tag included, with the transaction's one `CommitScript` (7.9).
@@ -353,12 +362,12 @@ impl W {
     pub(crate) fn id(&mut self, id: ObjectId) {
         self.u128(id.to_u128());
     }
-    pub(crate) fn opt_u32(&mut self, v: Option<u32>) {
+    pub(crate) fn opt_place(&mut self, v: Option<Place>) {
         match v {
             None => self.u8(0),
-            Some(x) => {
+            Some(p) => {
                 self.u8(1);
-                self.u32(x);
+                self.u128(p.to_u128());
             }
         }
     }
@@ -449,6 +458,11 @@ impl Transaction {
                     w.u16(*instance);
                     w.raw(&hash.0);
                 }
+                Precondition::Children { id, is } => {
+                    w.u8(5);
+                    w.id(*id);
+                    w.u128(*is);
+                }
             }
         }
         w.len(self.ops.len());
@@ -458,7 +472,7 @@ impl Transaction {
                     w.u8(0);
                     w.u32(*new);
                     w.target(*parent);
-                    w.opt_u32(*index);
+                    w.opt_place(*index);
                     w.len(rows.len());
                     for r in rows {
                         w.u128(r.component.0);
@@ -496,7 +510,7 @@ impl Transaction {
                     w.u8(5);
                     w.target(*id);
                     w.target(*parent);
-                    w.opt_u32(*index);
+                    w.opt_place(*index);
                     w.u8(*keep_world as u8);
                 }
                 Op::Copy { source, new, parent, index, size } => {
@@ -504,7 +518,7 @@ impl Transaction {
                     w.target(*source);
                     w.u32(*new);
                     w.target(*parent);
-                    w.opt_u32(*index);
+                    w.opt_place(*index);
                     w.u32(*size);
                 }
                 Op::Undelete { id } => {
@@ -742,8 +756,8 @@ impl<'a> R<'a> {
         }
         String::from_utf8(self.take(n)?.to_vec()).ok()
     }
-    pub(crate) fn opt_u32(&mut self) -> Option<Option<u32>> {
-        Some(if self.flag()? { Some(self.u32()?) } else { None })
+    pub(crate) fn opt_place(&mut self) -> Option<Option<Place>> {
+        Some(if self.flag()? { Some(Place::from_u128(self.u128()?)) } else { None })
     }
     pub(crate) fn version(&mut self) -> Option<Version> {
         Some(Version { entry: EntryRef(Hash(self.arr()?)), op: self.u32()? })
@@ -788,6 +802,7 @@ impl<'a> R<'a> {
                     instance: self.u16()?,
                     hash: Hash(self.arr()?),
                 },
+                5 => Precondition::Children { id: self.id()?, is: self.u128()? },
                 _ => return None,
             });
         }
@@ -798,7 +813,7 @@ impl<'a> R<'a> {
                 0 => {
                     let new = self.u32()?;
                     let parent = self.target()?;
-                    let index = self.opt_u32()?;
+                    let index = self.opt_place()?;
                     let m = self.count(22, MAX_OPS)?;
                     let mut rows = Vec::with_capacity(m);
                     for _ in 0..m {
@@ -827,14 +842,14 @@ impl<'a> R<'a> {
                 5 => Op::Reparent {
                     id: self.target()?,
                     parent: self.target()?,
-                    index: self.opt_u32()?,
+                    index: self.opt_place()?,
                     keep_world: self.flag()?,
                 },
                 6 => Op::Copy {
                     source: self.target()?,
                     new: self.u32()?,
                     parent: self.target()?,
-                    index: self.opt_u32()?,
+                    index: self.opt_place()?,
                     size: self.u32()?,
                 },
                 7 => Op::Undelete { id: self.id()? },
