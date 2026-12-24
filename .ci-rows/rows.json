@@ -1,0 +1,107 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "fe30c2fff50626a90bf2f492619c9c49cecec834",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "--test",
+    "image",
+    "--test",
+    "joined"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "16310145d6955f4d40e2c88e70b2cff8c9bc88cd",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--release",
+    "--locked",
+    "--test",
+    "image",
+    "--",
+    "a_state_of_the_line_before_is_given_to_nobody_else",
+    "--exact"
+   ],
+   "fails": [
+    "a_state_of_the_line_before_is_given_to_nobody_else"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "06535ee299115c7aa0edef6565e78ffa4d6c4340",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--release",
+    "--locked",
+    "--test",
+    "joined",
+    "--",
+    "what_went_with_the_first_edit_isn_t_taken_out_with_the_second",
+    "--exact"
+   ],
+   "fails": [
+    "what_went_with_the_first_edit_isn_t_taken_out_with_the_second"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "f1be58e2fb6ddcef97873206c8b010d074981c59",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--test",
+    "near",
+    "--release",
+    "--locked",
+    "--",
+    "--nocapture",
+    "--exact",
+    "what_the_body_walks_up_to_comes_next"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "8548425f5c806c976a810f8567b731eb2e3d0405",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--test",
+    "near",
+    "--release",
+    "--locked",
+    "--",
+    "--nocapture",
+    "--exact",
+    "what_the_body_walks_up_to_comes_next"
+   ],
+   "patch": "t5.patch"
+  }
+ ]
+}
