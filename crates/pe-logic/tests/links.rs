@@ -60,7 +60,6 @@ fn wasm() -> &'static [u8] {
             &dir,
             &pe_logic::build::engine_sdk(),
             &target,
-            true,
         )
         .unwrap_or_else(|e| panic!("{e}"))
     })
@@ -447,7 +446,7 @@ fn a_links_new_formula_runs_on_objects_at_rest() {
         }
         // A target of its own: both crates are called `link`.
         let (tools, target) = (pe_logic::build::Toolchain::current().unwrap(), dir.join("target"));
-        let second = pe_logic::build::build(&tools, &dir, &pe_logic::build::engine_sdk(), &target, true)
+        let second = pe_logic::build::build(&tools, &dir, &pe_logic::build::engine_sdk(), &target)
             .unwrap_or_else(|e| panic!("{e}"));
 
         let mut m = Machine::new();
