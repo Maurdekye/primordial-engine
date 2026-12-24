@@ -1,0 +1,184 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "25e636d58339db30a163ec72cc689966ce41a838",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::a_jump_refuses_an_image_that_lacks_the_slow_members_own_entries",
+    "--exact"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "25e636d58339db30a163ec72cc689966ce41a838",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::a_world_taken_that_lacks_a_late_kick_is_dropped",
+    "--exact"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "25e636d58339db30a163ec72cc689966ce41a838",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::work_done_while_away_reaches_a_member_that_took_a_world_meanwhile",
+    "--exact"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "windows-x64",
+   "tree": "25e636d58339db30a163ec72cc689966ce41a838",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::a_fourth_player_joins_while_the_others_merge_a_long_absence",
+    "--exact"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 5",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "b3e25ece66716c2fe994155c0db5fa69b72487c4",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::a_jump_refuses_an_image_that_lacks_the_slow_members_own_entries",
+    "--exact"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 6",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "b3e25ece66716c2fe994155c0db5fa69b72487c4",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::a_world_taken_that_lacks_a_late_kick_is_dropped",
+    "--exact"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 7",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "b3e25ece66716c2fe994155c0db5fa69b72487c4",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::work_done_while_away_reaches_a_member_that_took_a_world_meanwhile",
+    "--exact"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 8",
+   "kind": "pass",
+   "platform": "windows-x64",
+   "tree": "b3e25ece66716c2fe994155c0db5fa69b72487c4",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::a_fourth_player_joins_while_the_others_merge_a_long_absence",
+    "--exact"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 9",
+   "kind": "pass",
+   "platform": "windows-x64",
+   "tree": "b3e25ece66716c2fe994155c0db5fa69b72487c4",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::a_third_player_joins_with_every_action_on_its_way",
+    "--exact"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 10",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "f625cf85af9b7cdc39fea1d99de089ae63f1271e",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::a_member_sending_old_stamps_to_some_never_keeps_the_others_from_settling",
+    "--exact"
+   ],
+   "patch": "t2.patch"
+  }
+ ]
+}

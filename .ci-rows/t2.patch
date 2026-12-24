@@ -1,0 +1,549 @@
+diff --git a/crates/pe-agree/src/node.rs b/crates/pe-agree/src/node.rs
+index f838a6bf1b158bad2af597632ac2a19f7d551c05..536cb289046f33ce3d2744df32f201b52dbff3ee 100644
+--- a/crates/pe-agree/src/node.rs
++++ b/crates/pe-agree/src/node.rs
+@@ -6602,12 +6602,6 @@ impl EntrySource for Node {
+         h
+     }
+ 
+-    fn horizon_but_joining(&self) -> Option<Frame> {
+-        let of = |m: &MemberKey| Some(self.member_horizon(m)).filter(|h| *m == self.me || *h > self.opened_at(m));
+-        let low = self.cfg.members.iter().filter_map(of).min()?;
+-        Some(self.rejudge_from.map_or(low, |r| low.min(Frame(r.0.saturating_sub(1)))).max(self.horizon()?))
+-    }
+-
+     /// The tail of the replica's history below its floor (S2 v1.15): entries from it on are kept in memory, down to
+     /// the time cap (below it, `entries_spilled` will serve them from disk, P2-8).
+     fn keep_from(&mut self, tail: Frame) {
+diff --git a/crates/pe-agree/src/node_tests/admission.rs b/crates/pe-agree/src/node_tests/admission.rs
+index 839d8d5815a5ac67aa63328a9e5d52471b62ca2f..1db7b9f752570fedadcfaf1a1c6549a437304f1d 100644
+--- a/crates/pe-agree/src/node_tests/admission.rs
++++ b/crates/pe-agree/src/node_tests/admission.rs
+@@ -1209,27 +1209,6 @@ fn a_member_rejoined_under_the_same_key_from_a_new_process_does_not_hold_h() {
+     }
+ }
+ 
+-/// (@design-reviewer) Somebody let in 1.5 s ago has shown nothing yet, since they have no world. `h` stands at their admission
+-/// until they do; what others did is here for as long as ever, and a state of just now can be given to them. Once they
+-/// play, they count. Red if they count all along: a joiner would wait for itself.
+-#[test]
+-fn whoever_only_joins_does_not_hold_up_the_world_they_wait_for() {
+-    use pe_seams::EntrySource;
+-    let (mut s, at) = left_and_admitted_again(685);
+-    let present = |s: &Sim| s.clock.frame_at(HostTime(s.now)).expect("a frame");
+-    let (h, but) = (s.nodes[0].horizon(), s.nodes[0].horizon_but_joining());
+-    assert!(h.is_some_and(|h| h.0 <= at.0 + 10), "h stands at the Admit, {at:?}: {h:?}");
+-    assert!(but.is_some_and(|f| f.0 + 30 > present(&s).0), "{but:?} at {:?}", present(&s));
+-    restart_member_1(&mut s, &[0, 1], &[0]);
+-    let t = s.now / MS;
+-    s.run(t + 3_000);
+-    s.cut_off = Some(1);
+-    let t = s.now / MS;
+-    s.run(t + 1_500);
+-    let (h, but) = (s.nodes[0].horizon(), s.nodes[0].horizon_but_joining());
+-    assert!(but == h && h.is_some_and(|h| h.0 + 60 < present(&s).0), "{but:?} and {h:?} at {:?}", present(&s));
+-}
+-
+ /// (Point 2) The new `Admit` is news of its own: `Joined`, not the leave undone, which the players were told as "their
+ /// leave didn't take effect". And the member's silence counts from it, not from its first membership ("isn't responding
+ /// (304 s)" the moment it came back).
+diff --git a/crates/pe-app/src/coalesce.rs b/crates/pe-app/src/coalesce.rs
+index d5f4417e654d09cfce2187fabb48d8bb16d3c767..6f5e41f3bc4b434a1eeb14633685592578f6e36f 100644
+--- a/crates/pe-app/src/coalesce.rs
++++ b/crates/pe-app/src/coalesce.rs
+@@ -443,10 +443,6 @@ impl EntrySource for Coalesced<'_> {
+         let h = self.inner.horizon()?;
+         Some(self.coalesce.held.map_or(h, |(f, _)| h.min(f)))
+     }
+-    fn horizon_but_joining(&self) -> Option<Frame> {
+-        let h = self.inner.horizon_but_joining()?;
+-        Some(self.coalesce.held.map_or(h, |(f, _)| h.min(f)))
+-    }
+     fn keep_from(&mut self, tail: Frame) {
+         self.inner.keep_from(tail)
+     }
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index 542218d979247f886eca5d54773bab98b6df5188..90ff8d14a393f0a157bfb3322a34b4bb5225a195 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -3557,12 +3557,6 @@ impl Sim {
+     fn check_history(&mut self, events: &[AgreeEvent], p: Frame, now: HostTime) {
+         for e in events {
+             if let AgreeEvent::BelowBase { at, author, chain } = e {
+-                crate::out!(
+-                    "history: this machine's world begins at frame {} without an action of {} stamped {}",
+-                    self.agree_base.0,
+-                    crate::leave::player(*author),
+-                    at.0
+-                );
+                 let rate = u64::from(self.clock.rate_hz());
+                 self.holds.below_base(*chain, *author, *at, self.agree_base, rate, now);
+             }
+@@ -14222,83 +14216,6 @@ pub(crate) mod tests {
+         assert!(why.contains("no answer for 30 s"), "{why}");
+     }
+ 
+-    /// (@harness-eng's region cases) Somebody joins `players - 1` others who play a fifth of a second apart, each acting in every frame.
+-    /// The one who lets them in is asked for its world a second later, for a state of about then, for which a second one's last
+-    /// actions are still on their way. The new one gets one that has them all: it fetches no history, is never out of step, and is
+-    /// in within two seconds. Whether its donor said "not yet".
+-    fn joins_with_every_action_on_its_way(players: usize) -> u64 {
+-        use pe_seams::test_util::TestKeys;
+-        let hz = u64::from(RATE.hz());
+-        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+-        let keys = TestKeys::new(47, players as u32);
+-        let ids: Vec<MemberKey> = (0..players).map(|i| keys.key(i)).collect();
+-        let new = players - 1;
+-        let line = pe_world::preset::m1_line();
+-        let genesis = Cut { at: CutRef { line, height: 0, frame: Frame(0) }, heads: Vec::new() };
+-        let hub = Hub::default();
+-        for &from in &ids {
+-            for &to in ids.iter().filter(|to| **to != from) {
+-                let far = from != ids[new] && to != ids[new];
+-                hub.delay.lock().expect("the delays").insert((from, to), if far { 200_000_000 } else { 10_000_000 });
+-                hub.in_order.lock().expect("the in-order links").insert((from, to), 0);
+-            }
+-        }
+-        let admit = pe_seams::Admit::new(ids[new], crate::genesis::Role::Joiner.perms()).encode().to_vec();
+-        let written = Arc::new(std::sync::Mutex::new(Vec::new()));
+-        let plan = [(HostTime(5_000_000_000), admit)].into_iter().collect();
+-        let mut hook = Some(Box::new(Planned { plan, written: written.clone() }) as Box<dyn NetHook>);
+-        let mut members = ids[..new].to_vec();
+-        members.sort();
+-        let set = JoinSet { clock: clock.clone(), keys, hub: hub.clone(), line, members, genesis };
+-        let mut sims: Vec<Sim> = (0..new).map(|i| set.founder(i, if i == 0 { hook.take() } else { None })).collect();
+-        let (mut admitted, mut joined, end) = (0, None, 25 * hz);
+-        for f in 1..=end {
+-            let now = clock.host_time_of(Frame(f));
+-            hub.now.store(now.0, Ordering::SeqCst);
+-            for sim in &mut sims {
+-                sim.tick(now).expect("ticked");
+-            }
+-            if sims.len() == players {
+-                if joined.is_none() && !sims[new].joining() {
+-                    joined = Some(f);
+-                }
+-            } else if let Some((_, stamp)) = written.lock().expect("the written entries").first().copied() {
+-                admitted = stamp.0;
+-                sims.push(set.joiner(new, ids[0], 0, stamp, now));
+-            }
+-        }
+-        let (st, not_yets) = (sims[new].stats(), sims.iter().map(|s| s.stats().image_not_yets).sum());
+-        println!(
+-            "{players} players: let in at {admitted}, in at {joined:?} with a world of {:?}, {} fetches, not yet {not_yets} times",
+-            st.join_image_at, st.history_fetches
+-        );
+-        assert_eq!(sims[new].join_failed(), None);
+-        assert!(st.join_image_at.is_some_and(|at| at.0 > admitted), "a world from after it was let in");
+-        assert_eq!((st.history_fetches, st.desync_episodes), (0, 0), "it began without an action");
+-        assert!(joined.is_some_and(|f| f < admitted + 2 * hz), "in at {joined:?}, let in at {admitted}");
+-        let late =
+-            |p: &pe_seams::PairView| !matches!(p.state, pe_seams::PairState::InStep { at } if at.0 + 4 * hz > end);
+-        let out: Vec<_> = sims.iter().flat_map(|s| s.agree.pair_states()).filter(late).collect();
+-        assert!(out.is_empty(), "not in step at the end: {out:?}");
+-        not_yets
+-    }
+-
+-    /// Two are there already. Red before: the third began without the second's last actions, and reported itself out of sync with
+-    /// both.
+-    #[test]
+-    #[cfg_attr(debug_assertions, ignore = "release only: three ball pits on scripted time (run with --release)")]
+-    fn a_third_player_joins_with_every_action_on_its_way() {
+-        joins_with_every_action_on_its_way(3);
+-    }
+-
+-    /// (@design-reviewer) With only the one who let them in there is nothing to wait for. Red if whoever joins counts: they hold the
+-    /// horizon at their own admission, and wait two seconds for themselves.
+-    #[test]
+-    #[cfg_attr(debug_assertions, ignore = "release only: two ball pits on scripted time (run with --release)")]
+-    fn a_second_player_joins_without_waiting_for_anybody() {
+-        assert_eq!(joins_with_every_action_on_its_way(2), 0, "it was told to ask again");
+-    }
+-
+     /// Hands that sweep until a time and then aren't tracked: their player does nothing more.
+     struct HandsGoneAt(SweepHands);
+ 
+@@ -17445,6 +17362,8 @@ pub(crate) mod tests {
+         /// Re-run jobs [`first_job_throttled`] wrapped on this thread: pe-app's unit rows step their jobs on the test's
+         /// own thread ([`crate::world::with_reruns`]).
+         static JOBS_WRAPPED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
++        /// The frames a tick [`every_job_throttled`] lets a job started on this thread step.
++        static JOB_FRAMES: std::cell::Cell<u64> = const { std::cell::Cell::new(u64::MAX) };
+     }
+ 
+     /// A row's tick while work on its own thread is open (a re-run job, a history fetch whose donor answers off its
+@@ -17492,17 +17411,23 @@ pub(crate) mod tests {
+     /// The first re-run job a replica starts on this thread steps at most one frame a call, one call a tick: never
+     /// faster than real time, so it can't catch up. Later jobs (a catch-up's) step as usual.
+     fn first_job_throttled(job: Box<dyn pe_replica::rerun::Job>) -> Box<dyn pe_replica::rerun::Job> {
+-        let on = JOBS_WRAPPED.with(|n| {
++        let first = JOBS_WRAPPED.with(|n| {
+             n.set(n.get() + 1);
+             n.get() == 1
+         });
+-        Box::new(Throttled { job, on })
++        Box::new(Throttled { job, most: if first { 1 } else { u64::MAX } })
+     }
+ 
+-    /// A re-run job stepped at most one frame a call while `on` ([`first_job_throttled`]); otherwise the job itself.
++    /// Every re-run job started on this thread steps at most [`JOB_FRAMES`] frames a call, one call a tick. A row's fixed
++    /// frame cost ([`Budget::with_fixed_cost`]) only slows the live line; this slows the jobs with it.
++    fn every_job_throttled(job: Box<dyn pe_replica::rerun::Job>) -> Box<dyn pe_replica::rerun::Job> {
++        Box::new(Throttled { job, most: JOB_FRAMES.get() })
++    }
++
++    /// A re-run job stepped at most `most` frames a call ([`first_job_throttled`], [`every_job_throttled`]).
+     struct Throttled {
+         job: Box<dyn pe_replica::rerun::Job>,
+-        on: bool,
++        most: u64,
+     }
+ 
+     impl pe_replica::rerun::Job for Throttled {
+@@ -17527,7 +17452,7 @@ pub(crate) mod tests {
+             self.job.take_roots()
+         }
+         fn step(&mut self, budget: u64) -> Result<pe_replica::rerun::Report, pe_replica::offloop::OffLoopError> {
+-            self.job.step(if self.on { budget.min(1) } else { budget })
++            self.job.step(budget.min(self.most))
+         }
+         fn frame(&self) -> Frame {
+             self.job.frame()
+@@ -19486,6 +19411,213 @@ pub(crate) mod tests {
+         assert_eq!(state(&va), state(&vb));
+     }
+ 
++    /// How the hostile member of [`stale_run`] sends old stamps, to two of the three others only.
++    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
++    enum Stale {
++        /// Its game's clock is [`STALE_BACK`] frames late, and it sweeps its hands through the balls. Everything it signs
++        /// fits together, so nothing proves it, and every frame brings an action that old.
++        LateClock,
++        /// Its game signs nothing, and beside it four actions a second go out under its key, stamped [`STALE_BACK`] frames
++        /// back: each breaks what the game has announced. (In the app an admin's game removes it for that, crate::split;
++        /// here nobody does, as with no admin among those who hold the proof.)
++        BrokenPromise,
++    }
++
++    /// 1.5 s: past what a machine still rolls back for, so each such action takes a re-run.
++    const STALE_BACK: u64 = 90;
++
++    /// What the honest members saw from 6 s on, in frames; each figure is the worst of the three.
++    #[derive(Debug, Default)]
++    struct StaleSeen {
++        /// The longest their lowest settled frame stood still, and the furthest it trailed the present.
++        stood_still: u64,
++        settled_trail: u64,
++        /// The furthest a member's published final frame trailed its own settled one, and its live frame the present.
++        final_trail: u64,
++        live_trail: u64,
++        /// By member: re-run jobs started, those that stalled, newer worlds taken for that, the hostile
++        /// member's actions served by the end, worlds that split, worlds taken.
++        jobs: [u64; 3],
++        stalls: [u64; 3],
++        catchups: [u64; 3],
++        served: [usize; 3],
++        desyncs: [u64; 3],
++        takes: [u64; 3],
++        /// By member: its root at one signature frame that everybody had settled.
++        roots: [Option<pe_seams::Hash>; 3],
++    }
++
++    /// Four members in the ball pit on scripted time, 25 ms apart each way, for 30 s: member 2 sends old
++    /// stamps to members 0 and 1 and none to member 3, which has to get them from the others. Each frame costs `cost`, and
++    /// a re-run steps at most `job_frames` of them a tick.
++    fn stale_run(how: Stale, cost: Duration, job_frames: u64) -> StaleSeen {
++        use pe_agree::Node;
++        use pe_seams::agree::{Cut, CutRef};
++        use pe_seams::test_util::TestKeys;
++        use pe_world::edit::{Actor, Op, Target, Transaction};
++        const FRAMES: u64 = 30 * 60;
++        const FROM: u64 = 6 * 60;
++        const HOSTILE: usize = 2;
++        const HONEST: [usize; 3] = [0, 1, 3];
++        JOB_FRAMES.set(job_frames);
++        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
++        let keys = TestKeys::new(90, 4);
++        let members = keys.sorted_keys();
++        let line = pe_world::preset::m1_line();
++        let hub = Hub::default();
++        for a in 0..4 {
++            for b in (0..4).filter(|&b| b != a) {
++                let link = (keys.key(a), keys.key(b));
++                hub.delay.lock().expect("the delays").insert(link, 25_000_000);
++                hub.in_order.lock().expect("the in-order links").insert(link, 0);
++            }
++        }
++        // Its actions never reach member 3 from itself; what its game announces does.
++        hub.loss_dup.lock().expect("the losses").insert((keys.key(HOSTILE), keys.key(3)), (1000, 0));
++        *hub.loss_lane.lock().expect("the loss lane") = Some(Lane::Action);
++        let mut sims = Vec::new();
++        for i in 0..4 {
++            let me = keys.key(i);
++            let genesis = Cut { at: CutRef { line, height: 0, frame: Frame(0) }, heads: Vec::new() };
++            let config = crate::genesis::world_node(line, members.clone(), genesis);
++            let node = Node::new(config, Box::new(keys.signer(i)), Box::new(keys.clone()), HostTime(0));
++            let clock = match how {
++                Stale::LateClock if i == HOSTILE => {
++                    Arc::new(LocalClock::new(clock.host_time_of(Frame(STALE_BACK)), RATE)) as Arc<dyn FrameClock>
++                }
++                _ => clock.clone(),
++            };
++            let world = pe_world::preset::ball_pit_with(5, pe_world::BlobStore::default(), pe_seams::Pos::ORIGIN, 8);
++            let replica =
++                crate::world::ball_pit_replica(world, &members, me, RATE, clock.clone(), runner()).expect("a replica");
++            let replica = replica.with_job_wrapper(every_job_throttled);
++            let budget = Budget::new(RATE).with_fixed_cost(cost);
++            let mut sim = Sim::new(Box::new(node), Box::new(replica), clock, Arc::new(FrameSlot::new()), budget)
++                .with_transport(Box::new(Port::new(me, hub.clone())), None)
++                .with_image_verifier(Arc::new(keys.clone()));
++            if i == HOSTILE {
++                // Nor does it stamp ahead to be on time.
++                sim = sim.with_stamp_lead(None);
++            }
++            if i != HOSTILE || how == Stale::LateClock {
++                let hands: Arc<dyn pe_seams::HandFeed> = if i == HOSTILE {
++                    Arc::new(SweepHands::until(HostTime(i64::MAX)))
++                } else {
++                    Arc::new(StillHands([-0.5 + 0.5 * i as f32, 1.0, 0.5]))
++                };
++                sim = sim.with_local(me, keys.nonce(i, 0), hands);
++            }
++            sims.push(sim.with_diverge(pe_diverge::Config::default(), None).expect("pe-diverge"));
++        }
++        let mut beside = Port::new(keys.key(HOSTILE), hub.clone());
++        let mut chain = crate::local::Chain::new(line, keys.key(HOSTILE), keys.nonce(HOSTILE, 0));
++        let domain = sims[0].replica.domain();
++        let mut seen = StaleSeen::default();
++        let (mut low, mut since) = (0, 0);
++        for f in 1..=FRAMES {
++            let now = clock.host_time_of(Frame(f));
++            hub.now.store(now.0, Ordering::SeqCst);
++            for (i, sim) in sims.iter_mut().enumerate() {
++                // A late clock hasn't started yet at first.
++                if i != HOSTILE || how != Stale::LateClock || f > STALE_BACK {
++                    sim.tick(now).expect("ticked");
++                }
++            }
++            if how == Stale::BrokenPromise && f > STALE_BACK && f % 15 == 0 {
++                let op = Op::Create { new: 0, parent: Target::Root, index: None, rows: vec![] };
++                let tx = Transaction {
++                    inline: vec![],
++                    actor: Actor::Person,
++                    label: None,
++                    preconditions: vec![],
++                    ops: vec![op],
++                    blobs: vec![],
++                };
++                let e = chain
++                    .entry(domain, Frame(f - STALE_BACK), pe_seams::Class::Edit, tx.encode())
++                    .sign(&keys.signer(HOSTILE));
++                chain.took(&e);
++                let bytes = bytes::Bytes::from(pe_agree::codec::encode(&pe_agree::codec::Wire::Entries(vec![e])));
++                for to in [0, 1] {
++                    beside.send(keys.key(to), Lane::Action, bytes.clone());
++                }
++            }
++            let settled = |i: usize| sims[i].settled_frame().map_or(0, |s| s.0);
++            let lowest = HONEST.map(settled).into_iter().min().expect("three");
++            if lowest > low {
++                (low, since) = (lowest, f);
++            }
++            if f < FROM {
++                continue;
++            }
++            seen.stood_still = seen.stood_still.max(f - since.max(FROM));
++            seen.settled_trail = seen.settled_trail.max(f.saturating_sub(low));
++            for i in HONEST {
++                let published = sims[i].replica.view().final_frame.map_or(0, |x| x.0);
++                seen.final_trail = seen.final_trail.max(settled(i).saturating_sub(published));
++                seen.live_trail = seen.live_trail.max(f.saturating_sub(sims[i].replica.frame().0));
++            }
++        }
++        let at = low / 120 * 120;
++        for (n, i) in HONEST.into_iter().enumerate() {
++            let sim = &mut sims[i];
++            let runs = sim.replica.rerun_status();
++            (seen.jobs[n], seen.stalls[n]) = (runs.jobs_started, runs.stalls);
++            seen.catchups[n] = sim.stats().catchups;
++            let d = sim.diverge_counters().expect("pe-diverge");
++            (seen.desyncs[n], seen.takes[n]) = (d.desyncs, d.takes);
++            seen.served[n] = (0..at)
++                .filter_map(|f| sim.agree.entries_at(Frame(f)))
++                .flatten()
++                .filter(|e| e.entry.author == keys.key(HOSTILE))
++                .count();
++            // A root further back than the world keeps ready is worked out over several calls.
++            for _ in 0..200 {
++                match sim.replica.root_at(Frame(at), &mut *sim.agree) {
++                    Err(pe_seams::RootError::Pending) => {}
++                    r => {
++                        seen.roots[n] = r.ok();
++                        break;
++                    }
++                }
++            }
++        }
++        seen
++    }
++
++    /// One hostile member can't keep three others from settling, in the whole game: it sends actions stamped 1.5 s back to
++    /// two of them, for as long as it plays ([`Stale`]). Each such action also has the honest members re-run what they
++    /// already showed. pe-agree's rows (`stale_stamps_to_some_members_cannot_stall_finality`) have no world, so they can't
++    /// tell whether the re-runs keep up. Here what's settled stands still for no more than 2 s, each member shows it as
++    /// final within 2 s, plays on at the present all the while, and all three end with the same world. Once with cheap
++    /// frames, and once at 4 ms each, where a re-run on a thread of its own manages 4 frames a tick and gains 3.
++    #[test]
++    #[cfg_attr(debug_assertions, ignore = "four 30 s runs of four ball pits: release (--include-ignored)")]
++    fn a_member_sending_old_stamps_to_some_never_keeps_the_others_from_settling() {
++        let mut runs = Vec::new();
++        for how in [Stale::LateClock, Stale::BrokenPromise] {
++            for (cost, job_frames) in [(Duration::from_micros(100), u64::MAX), (Duration::from_millis(4), 4)] {
++                let seen = stale_run(how, cost, job_frames);
++                let what = format!("{how:?}, {cost:?} a frame: {seen:?}");
++                println!("MEASURED old stamps, {what}");
++                runs.push((how, seen, what));
++            }
++        }
++        // All four are printed before any is judged.
++        for (how, seen, what) in runs {
++            // The attack is there: its actions are in the world, at member 3 too, and came late enough for re-runs.
++            let actions = if how == Stale::LateClock { 20 * 60 } else { 80 };
++            assert!(seen.served[0] >= actions && seen.served == [seen.served[0]; 3], "its actions: {what}");
++            assert!(seen.jobs[0] > 0 && seen.jobs[1] > 0, "no re-runs: {what}");
++            assert!(seen.stood_still <= 120, "settling stood still: {what}");
++            assert!(seen.settled_trail <= STALE_BACK + 120, "settling trails: {what}");
++            assert!(seen.final_trail <= 120, "a member doesn't show what's settled: {what}");
++            assert!(seen.live_trail <= 60, "a member fell behind the present: {what}");
++            assert!(seen.roots[0].is_some() && seen.roots == [seen.roots[0]; 3], "different worlds: {what}");
++            assert_eq!((seen.desyncs, seen.takes), ([0; 3], [0; 3]), "{what}");
++        }
++    }
++
+     /// (The slow member's jump rows) Two members in a ball pit with pe-diverge on, A (index 0) and B (1), each with
+     /// its hand feed. B's budget is S2's floor (a 100 ms frame cost: at most two frames a tick), so B ticked every
+     /// `n`th frame runs at 2/n of real time.
+diff --git a/crates/pe-replica/src/replica.rs b/crates/pe-replica/src/replica.rs
+index 24b2e40ea65e0f059666224bc05a18f5c7dfa00b..62ffa7e1fe84350d288e38935e115293a0b602f9 100644
+--- a/crates/pe-replica/src/replica.rs
++++ b/crates/pe-replica/src/replica.rs
+@@ -401,11 +401,6 @@ pub(crate) struct FrameStep {
+ /// The most states [`ReplicaImpl::hold_at`] looks at, newest first: each costs an `entries_past` walk, and one a re-step.
+ const HOLD_TRIES: usize = 16;
+ 
+-/// (@harness-eng's region cases, 2026-12-24) How long whoever asks for a state no older than a frame of theirs is told to ask
+-/// again because an action from before it may still be on its way here, from that frame on. Longer than any way takes; a player
+-/// who is cut off holds nobody's join up for more.
+-const WHOLE_WITHIN: Duration = Duration::from_secs(2);
+-
+ /// (M3 A8, 1c-1) How far back, in seconds, a pending late entry must lie for a donor to serve its live line over it. Whoever
+ /// takes such an image lacks the entry and fetches its history, so for a short re-run it waits for the swap instead.
+ const OVER_LATE_S: u64 = 10;
+@@ -914,9 +909,6 @@ impl EntrySource for SetSource<'_> {
+     fn horizon(&self) -> Option<Frame> {
+         self.0.horizon()
+     }
+-    fn horizon_but_joining(&self) -> Option<Frame> {
+-        self.0.horizon_but_joining()
+-    }
+     fn entries_spilled(&self, frame: Frame) -> Option<Vec<SignedEntry>> {
+         self.0.entries_spilled(frame)
+     }
+@@ -7567,23 +7559,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
+             None if least > Frame(0) => Frame(0),
+             None => return Err(HoldAt::Nothing),
+         };
+-        // From the horizon on an action of somebody else's may still be on its way here. Whoever began with a state without
+-        // it would lack it for good: a joiner has nothing from before its world to step it with. Its own actions can't be missing,
+-        // and until it has a world it holds the horizon itself.
+-        let bound = match source.horizon_but_joining().filter(|h| at_least.is_some() && *h < bound) {
+-            None => bound,
+-            Some(h) if h.0 / every * every >= least.0 => h,
+-            Some(h) => {
+-                let first = least.0.div_ceil(every).saturating_mul(every);
+-                let waited = self.frame.0.saturating_sub(first);
+-                if first <= bound.0 && waited < self.rate.frames(WHOLE_WITHIN) {
+-                    let most = self.rate.frames(WHOLE_WITHIN) - waited;
+-                    return Err(HoldAt::NotYet { retry_after_frames: (first - h.0).clamp(1, most) });
+-                }
+-                // Somebody is silent: the join goes on without them, and what comes of theirs is a late action.
+-                bound
+-            }
+-        };
+         // (design-reviewer's M1) `NotYet` first: it needs only the bound and `at_least`, not the set's fold, so an ask
+         // the donor can't serve yet never waits for the set cursor.
+         if bound.0 / every * every < least.0 {
+@@ -13502,34 +13477,6 @@ mod f6e_tests {
+         assert!(live.held.values().all(|h| h.frame != Frame(96)));
+     }
+ 
+-    /// (@harness-eng's region cases) Whoever joins gets no state that an action still on its way here could belong in: the newest
+-    /// one below the horizon; none yet while all from their `Admit` on is above it; and after two seconds, with somebody silent, the
+-    /// newest there is, as always for an ask without a lower bound. Red before: the newest there is, right away.
+-    #[test]
+-    fn whoever_joins_gets_no_state_that_an_action_may_still_come_for() {
+-        let mut s = source();
+-        s.horizon = Some(Frame(690));
+-        let mut live = replica();
+-        live.config.on_loop_cap = 60;
+-        live.advance(Frame(700), &mut s);
+-        let mut held = |live: &mut ReplicaImpl<MockWorld>, h: u64, least: Option<u64>| {
+-            s.horizon = Some(Frame(h));
+-            match live.hold_within(Frame(700), least.map(Frame), &s) {
+-                HoldAt::Held(f, ..) => Ok(f.0),
+-                HoldAt::NotYet { retry_after_frames } => Err(retry_after_frames),
+-                other => panic!("{other:?}"),
+-            }
+-        };
+-        let newest = held(&mut live, 690, None).expect("a state");
+-        assert!(newest > 690, "{newest}");
+-        let whole = held(&mut live, 690, Some(640)).expect("a state");
+-        assert!((688..=690).contains(&whole), "the newest one below the horizon: {whole}");
+-        assert_eq!(held(&mut live, 702, Some(640)), Ok(newest), "nothing more can come");
+-        assert_eq!(held(&mut live, 630, Some(640)), Err(10));
+-        assert_eq!(held(&mut live, 400, Some(640)), Err(60), "two seconds from its first frame, 640, at most");
+-        assert_eq!(held(&mut live, 400, Some(576)), Ok(newest), "those are over");
+-    }
+-
+     /// (@neon-reviewer's High 1 on m2/f5-hold) `at_least` comes from a peer's message: one with no grid frame at or
+     /// above it below `u64::MAX` answers `Nothing` (the donor's `NotHeld`), sync and with the hold thread alike, and
+     /// never panics; the last grid frame that fits answers `NotYet` as any. Red before: "attempt to multiply with
+diff --git a/crates/pe-seams/src/replica.rs b/crates/pe-seams/src/replica.rs
+index f086d1742ca9c3dce201dc2d47559df4f6105618..046d30a980c7fbeb3c928b435a66921db9bd5ece 100644
+--- a/crates/pe-seams/src/replica.rs
++++ b/crates/pe-seams/src/replica.rs
+@@ -335,13 +335,6 @@ pub trait EntrySource {
+         None
+     }
+ 
+-    /// [`EntrySource::horizon`] without the members who have shown nothing of theirs since they were let in: who only joins
+-    /// has done nothing yet, and holds the horizon at their admission until they have a world. For a joiner's donor: what
+-    /// is stamped below it is all here, whoever else did it (@design-reviewer). Not kept from going back.
+-    fn horizon_but_joining(&self) -> Option<Frame> {
+-        self.horizon()
+-    }
+-
+     /// (M2 F6, @logic-eng's D item 9) Who holds [`EntrySource::horizon`] still: the present member whose own `H_a` is
+     /// the lowest (ties to the lowest key), with h, so pe-app can say "not settling because of <player>". h never goes
+     /// back, so that member's own `H_a` may be lower than h; h passes once it rises above.
+diff --git a/docs/spec/replica.md b/docs/spec/replica.md
+index 96e2f3c2136b8d887d446198c2a3ca12b42aa17a..051365f767a36f8d15b5c13c15650039733d17d2 100644
+--- a/docs/spec/replica.md
++++ b/docs/spec/replica.md
+@@ -2942,16 +2942,6 @@ elsewhere.
+     `a_world_started_over_names_what_it_lacks_from_before_its_own_start`,
+     `a_world_is_not_started_over_while_a_re_run_may_still_bring_some_in`,
+     `a_world_with_its_whole_history_is_not_started_over`.
+-- **With `at_least`, no state from past the horizon** (@harness-eng's region cases, 2026-12-24). Somebody else's action stamped below
+-  it may be on its way here, and whoever began with a state without it could only fetch the history, which a joiner has nothing to
+-  put on top of. A joiner asks a second after its `Admit` for a state of about that moment, so with three players and more this
+-  hit 8 of 52 cases on slow machines, and the joiner was "out of sync" for some seconds. So the state given lies at or below the
+-  horizon; while all from `at_least` on lies above it, the answer is `NotYet`, for two seconds from there at most (`WHOLE_WITHIN`).
+-  After that somebody is silent, and the newest is given as before.
+-  **Whoever has shown nothing since they were let in doesn't count** (`EntrySource::horizon_but_joining`): a joiner holds the horizon at
+-  its own `Admit` until it has a world, and would wait for itself [@design-reviewer].
+-  Tests: `whoever_joins_gets_no_state_that_an_action_may_still_come_for`, `whoever_only_joins_does_not_hold_up_the_world_they_wait_for`
+-  (pe-agree), `a_third_player_joins_with_every_action_on_its_way` and `a_second_player_joins_without_waiting_for_anybody` (pe-app).
+ - **With `at_least`** (fix (a): a joiner's `Admit` stamp), no state below it is served. While the newest grid frame
+   at or below the bound is under it, the answer is `HoldAt::NotYet { retry_after_frames }`.
+   The same answer applies if both endpoints of the interval from `at_least` through the effective bound

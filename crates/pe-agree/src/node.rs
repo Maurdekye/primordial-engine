@@ -6602,6 +6602,12 @@ impl EntrySource for Node {
         h
     }
 
+    fn horizon_but_joining(&self) -> Option<Frame> {
+        let of = |m: &MemberKey| Some(self.member_horizon(m)).filter(|h| *m == self.me || *h > self.opened_at(m));
+        let low = self.cfg.members.iter().filter_map(of).min()?;
+        Some(self.rejudge_from.map_or(low, |r| low.min(Frame(r.0.saturating_sub(1)))).max(self.horizon()?))
+    }
+
     /// The tail of the replica's history below its floor (S2 v1.15): entries from it on are kept in memory, down to
     /// the time cap (below it, `entries_spilled` will serve them from disk, P2-8).
     fn keep_from(&mut self, tail: Frame) {

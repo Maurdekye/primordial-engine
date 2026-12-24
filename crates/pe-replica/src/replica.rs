@@ -401,6 +401,11 @@ pub(crate) struct FrameStep {
 /// The most states [`ReplicaImpl::hold_at`] looks at, newest first: each costs an `entries_past` walk, and one a re-step.
 const HOLD_TRIES: usize = 16;
 
+/// (@harness-eng's region cases, 2026-12-24) How long whoever asks for a state no older than a frame of theirs is told to ask
+/// again because an action from before it may still be on its way here, from that frame on. Longer than any way takes; a player
+/// who is cut off holds nobody's join up for more.
+const WHOLE_WITHIN: Duration = Duration::from_secs(2);
+
 /// (M3 A8, 1c-1) How far back, in seconds, a pending late entry must lie for a donor to serve its live line over it. Whoever
 /// takes such an image lacks the entry and fetches its history, so for a short re-run it waits for the swap instead.
 const OVER_LATE_S: u64 = 10;
@@ -908,6 +913,9 @@ impl EntrySource for SetSource<'_> {
     }
     fn horizon(&self) -> Option<Frame> {
         self.0.horizon()
+    }
+    fn horizon_but_joining(&self) -> Option<Frame> {
+        self.0.horizon_but_joining()
     }
     fn entries_spilled(&self, frame: Frame) -> Option<Vec<SignedEntry>> {
         self.0.entries_spilled(frame)
@@ -7559,6 +7567,23 @@ impl<W: WorldModel> ReplicaImpl<W> {
             None if least > Frame(0) => Frame(0),
             None => return Err(HoldAt::Nothing),
         };
+        // From the horizon on an action of somebody else's may still be on its way here. Whoever began with a state without
+        // it would lack it for good: a joiner has nothing from before its world to step it with. Its own actions can't be missing,
+        // and until it has a world it holds the horizon itself.
+        let bound = match source.horizon_but_joining().filter(|h| at_least.is_some() && *h < bound) {
+            None => bound,
+            Some(h) if h.0 / every * every >= least.0 => h,
+            Some(h) => {
+                let first = least.0.div_ceil(every).saturating_mul(every);
+                let waited = self.frame.0.saturating_sub(first);
+                if first <= bound.0 && waited < self.rate.frames(WHOLE_WITHIN) {
+                    let most = self.rate.frames(WHOLE_WITHIN) - waited;
+                    return Err(HoldAt::NotYet { retry_after_frames: (first - h.0).clamp(1, most) });
+                }
+                // Somebody is silent: the join goes on without them, and what comes of theirs is a late action.
+                bound
+            }
+        };
         // (design-reviewer's M1) `NotYet` first: it needs only the bound and `at_least`, not the set's fold, so an ask
         // the donor can't serve yet never waits for the set cursor.
         if bound.0 / every * every < least.0 {
@@ -13475,6 +13500,34 @@ mod f6e_tests {
         live.epoch += 1;
         assert_eq!(live.hold_done(), Some(HoldAt::Stale), "discarded");
         assert!(live.held.values().all(|h| h.frame != Frame(96)));
+    }
+
+    /// (@harness-eng's region cases) Whoever joins gets no state that an action still on its way here could belong in: the newest
+    /// one below the horizon; none yet while all from their `Admit` on is above it; and after two seconds, with somebody silent, the
+    /// newest there is, as always for an ask without a lower bound. Red before: the newest there is, right away.
+    #[test]
+    fn whoever_joins_gets_no_state_that_an_action_may_still_come_for() {
+        let mut s = source();
+        s.horizon = Some(Frame(690));
+        let mut live = replica();
+        live.config.on_loop_cap = 60;
+        live.advance(Frame(700), &mut s);
+        let mut held = |live: &mut ReplicaImpl<MockWorld>, h: u64, least: Option<u64>| {
+            s.horizon = Some(Frame(h));
+            match live.hold_within(Frame(700), least.map(Frame), &s) {
+                HoldAt::Held(f, ..) => Ok(f.0),
+                HoldAt::NotYet { retry_after_frames } => Err(retry_after_frames),
+                other => panic!("{other:?}"),
+            }
+        };
+        let newest = held(&mut live, 690, None).expect("a state");
+        assert!(newest > 690, "{newest}");
+        let whole = held(&mut live, 690, Some(640)).expect("a state");
+        assert!((688..=690).contains(&whole), "the newest one below the horizon: {whole}");
+        assert_eq!(held(&mut live, 702, Some(640)), Ok(newest), "nothing more can come");
+        assert_eq!(held(&mut live, 630, Some(640)), Err(10));
+        assert_eq!(held(&mut live, 400, Some(640)), Err(60), "two seconds from its first frame, 640, at most");
+        assert_eq!(held(&mut live, 400, Some(576)), Ok(newest), "those are over");
     }
 
     /// (@neon-reviewer's High 1 on m2/f5-hold) `at_least` comes from a peer's message: one with no grid frame at or
