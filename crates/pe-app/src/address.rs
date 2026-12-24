@@ -1655,7 +1655,7 @@ mod tests {
     fn plane(access: AccessNow) -> Arc<dyn WorldApi> {
         let line = LineId(pe_seams::Hash([7; 32]));
         let mut w = pe_world::preset::plane_on(line, 5, pe_world::BlobStore::default(), pe_seams::Pos::ORIGIN);
-        w.set_member(ME, pe_world::perm::EDIT | pe_world::perm::ADMIN);
+        w.set_member(ME, pe_world::perm::EDITOR | pe_world::perm::ADMIN);
         let snap = w.snapshot(pe_seams::Frame(0));
         let id = snap.roots().into_iter().find(|r| snap.name(*r).as_deref() == Some("World settings"));
         let mut a = w.access().expect("the plane's Access row");

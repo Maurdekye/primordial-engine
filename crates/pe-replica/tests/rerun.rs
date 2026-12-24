@@ -76,7 +76,7 @@ fn pit() -> World {
         rate: pe_seams::SimRate::DEFAULT,
         gravity: pe_world::GRAVITY,
         agree: b"pe-agree's settings".to_vec(),
-        members: (0..4).map(|i| (keys.key(i), perm::ADMIN | perm::EDIT)).collect(),
+        members: (0..4).map(|i| (keys.key(i), perm::ADMIN | perm::EDITOR)).collect(),
     };
     m1_session(&s, BlobStore::default()).expect("the pit")
 }

@@ -36,6 +36,7 @@ use crate::content::{
     Content, ContentError, Item, MAGIC, MAX_BLOB, MAX_ROWS, Rd, TopView, blobs_of, item_at, readable,
 };
 use crate::edit::MAX_ROW_BYTES;
+use crate::guests::Maker;
 use crate::links::{links, relink, typed};
 use crate::saved::{is_settings, saved_desc};
 use crate::saved_scripts::{Kept, ModeOn, Scripts, modes_bytes, modes_from, row_fits};
@@ -46,12 +47,14 @@ mod live;
 /// The format version this build writes, after [`MAGIC`] and in every piece. A growing file starts as content does and
 /// has a number far above content's, so every build that knows only content's takes it for a later version's home and
 /// leaves it alone ([`Content::newer_format`]).
-pub const VERSION: u16 = 0x0103;
+pub const VERSION: u16 = 0x0104;
 /// v0.3.0's, which has no scripts. Only read: such a file is written anew at the next save, never added to, since that build
 /// looks at a file's first bytes alone before it writes over one.
 const BEFORE_SCRIPTS: u16 = 0x0101;
 /// The one with scripts and without objects' ids, likewise only read.
 const BEFORE_IDS: u16 = 0x0102;
+/// The one with ids and without who made what, likewise only read: whatever is in it counts as nobody's.
+const BEFORE_MAKERS: u16 = 0x0103;
 /// The length of what stands before the first piece.
 pub const HEADER: usize = MAGIC.len() + 2;
 /// How much of a file's start says which file it is ([`file_of`]).
@@ -87,6 +90,8 @@ pub struct Entry {
     pub rows: Vec<(ComponentId, Vec<u8>)>,
     /// Its per-player settings, in order.
     pub modes: Vec<ModeOn>,
+    /// Who made it, but for what world logic made.
+    pub maker: Option<Maker>,
 }
 
 /// What one save changes.
@@ -237,7 +242,7 @@ pub fn is_log(head: &[u8]) -> bool {
 }
 
 fn known(version: u16) -> bool {
-    [BEFORE_SCRIPTS, BEFORE_IDS, VERSION].contains(&version)
+    [BEFORE_SCRIPTS, BEFORE_IDS, BEFORE_MAKERS, VERSION].contains(&version)
 }
 
 /// Which file a growing file is ([`At::file`]), by its first [`NAMED`] bytes.
@@ -251,7 +256,7 @@ fn version(head: &[u8]) -> Option<u16> {
 }
 
 fn entry_size(e: &Entry) -> usize {
-    48 + e.rows.iter().map(|r| 6 + r.1.len()).sum::<usize>() + 52 * e.modes.len()
+    105 + e.rows.iter().map(|r| 6 + r.1.len()).sum::<usize>() + 52 * e.modes.len()
 }
 
 /// What one piece of a save says.
@@ -367,6 +372,9 @@ fn payload(version: u16, next: u64, part: &Part<'_>) -> Vec<u8> {
         }
         if version > BEFORE_IDS {
             w.extend_from_slice(&e.id.to_u128().to_le_bytes());
+        }
+        if version > BEFORE_MAKERS {
+            w.extend_from_slice(&Maker::bytes(e.maker.as_ref()));
         }
     }
     w.extend_from_slice(&(blobs.len() as u64).to_le_bytes());
@@ -487,7 +495,7 @@ fn held(payload: &[u8], version: u16) -> Result<Held, ContentError> {
             let len = r.u32().ok_or(M)? as usize;
             if len > MAX_ROW_BYTES
                 || c == ComponentId::NODE
-                || c == ids::BODY_STATE
+                || [ids::BODY_STATE, ids::MADE].contains(&c)
                 || is_settings(c)
                 || rows.last().is_some_and(|l| l.0 >= c)
                 || (!is_script(c) && saved_desc(c).is_none_or(|d| d.size() != len))
@@ -502,7 +510,8 @@ fn held(payload: &[u8], version: u16) -> Result<Held, ContentError> {
             modes = r.take(len).and_then(modes_from).ok_or(M)?;
         }
         let id = if version > BEFORE_IDS { r.u128().ok_or(M)? } else { 0 };
-        put.insert(number, Entry { id: ObjectId::from_u128(id), parent, before, rows, modes });
+        let maker = if version > BEFORE_MAKERS { Maker::from(|n| r.take(n)).ok_or(M)? } else { None };
+        put.insert(number, Entry { id: ObjectId::from_u128(id), parent, before, rows, modes, maker });
     }
     let n = r.count(r.0.len()).ok_or(M)?;
     let mut blobs = Vec::new();
@@ -815,6 +824,7 @@ impl State {
                 }
                 let ours = |m: &&ModeOn| !is_script(m.0) || descs.contains_key(&m.0);
                 c.scripts.modes.extend(e.modes.iter().filter(ours).map(|m| ((i, m.0, m.1), m.2)));
+                c.makers.extend(e.maker.map(|m| (i, m)));
                 c.items.push(Item { parent, rows });
                 ids.push(e.id);
                 numbers.push(n);
@@ -880,7 +890,14 @@ impl State {
                 part.blobs.extend(self.held_by(*id, row));
             }
             of.extend(rows.iter().map(|r| r.0).filter(|c| is_script(*c)));
-            let e = Entry { id: ObjectId::NONE, parent: e.parent, before: e.before, rows, modes: e.modes.clone() };
+            let e = Entry {
+                id: ObjectId::NONE,
+                parent: e.parent,
+                before: e.before,
+                rows,
+                modes: e.modes.clone(),
+                maker: None,
+            };
             part.objects.insert(n, e);
         }
         for (a, k) in self.scripts.iter().filter(|_| !of.is_empty()) {
@@ -1060,9 +1077,10 @@ fn entries<'a>(c: &'a Content, r: Range<usize>, numbers: &'a [u64]) -> impl Iter
             desc.into_iter().for_each(|d| relink(d, row, to));
         }
         let first = (item, ComponentId(0), 0);
+        let maker = c.makers.get(&item).copied();
         let modes = s.modes.range(first..).take_while(|(k, _)| k.0 == item).map(|(k, m)| (k.1, k.2, *m)).collect();
         let id = c.ids.get(i).copied().unwrap_or(ObjectId::NONE);
-        (numbers[i], Entry { id, parent, before, rows, modes })
+        (numbers[i], Entry { id, parent, before, rows, modes, maker })
     })
 }
 
@@ -1097,6 +1115,8 @@ fn digest(c: &Content, r: Range<usize>) -> [u8; 32] {
 
 #[cfg(test)]
 mod tests {
+    use pe_core::MemberKey;
+
     use super::*;
 
     /// (@engine-architect) A file full of marks that each claim the whole rest is given up on after a few times its own
@@ -1145,7 +1165,7 @@ mod tests {
         let mut more = b.clone();
         more.extend(encode(&mut at, &Change { gone: vec![0], ..Change::default() }, next, 0, false));
         assert_eq!(read(&more).unwrap_err(), ContentError::Newer(VERSION));
-        b[MAGIC.len()] += 3;
+        b[MAGIC.len()] += 4;
         assert_eq!(newer_format(&b), Some(VERSION + 1));
     }
 
@@ -1169,6 +1189,31 @@ mod tests {
         assert!(new.state.change_to(&c).change.is_empty());
         let added = new.state.add(&new.state.content().0).change.put;
         assert!(added.len() == c.items.len() && added.values().all(|e| e.id.is_none()));
+    }
+
+    /// A home saved before the file said who made what opens with everything as nobody's, from either version that has
+    /// scripts, and is written anew at its next save.
+    #[test]
+    fn a_file_from_before_makers_opens_without_them() {
+        let mut c = crate::test_util::shelves();
+        c.ids = (0..c.items.len()).map(|i| ObjectId::from_u128(1000 + i as u128)).collect();
+        let (one, guest) = (MemberKey([3; 32]), MemberKey([4; 32]));
+        c.makers = [(0, Maker { key: one, guest: None }), (1, Maker { key: guest, guest: Some([-1, 0, 2]) })].into();
+        let Changed { change, next, .. } = State::default().change_to(&c);
+        for version in [BEFORE_IDS, BEFORE_MAKERS, VERSION] {
+            let mut b = [&MAGIC[..], &version.to_le_bytes()].concat();
+            b.extend(encode_as(version, &mut At::first([7; 8]), &change, next, 0, true));
+            let r = read(&b).unwrap();
+            assert!(!r.damaged && r.old == (version != VERSION), "{version:#x}");
+            let mut want = c.clone();
+            if version != VERSION {
+                want.makers.clear();
+            }
+            if version == BEFORE_IDS {
+                want.ids.clear();
+            }
+            assert_eq!(r.state.content().0, want, "{version:#x}");
+        }
     }
 
     /// A script that can't be read costs only itself, and is said ([`Content::unread`]).

@@ -139,6 +139,17 @@ pub struct ScriptTook {
     pub was: Vec<(ObjectId, Version)>,
 }
 
+/// Which limit on what guests make an edit would pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GuestLimit {
+    /// The things this player made, and everything they made with the parts.
+    Things,
+    Parts,
+    /// The same for all guests together, in one cube of 64 m.
+    AllThings,
+    AllParts,
+}
+
 /// Why an entry was refused: pe-world's reasons, checked in the order of world-model.md 7.6. A refused entry
 /// changes nothing, the same way on every machine. Provisional: @world-model owns the list.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -148,6 +159,11 @@ pub enum Reason {
     Malformed,
     /// The author lacks the permission.
     NoPermission,
+    /// Who may only change what they made themselves would change, move or delete `object`, or put something under it, and
+    /// `maker` made it: world logic's key, all zero, for what came with the domain (world-model.md 7.8a).
+    NotYours { object: ObjectId, maker: MemberKey },
+    /// A guest would have made more than the domain takes from them, or from all guests in one place (7.8a).
+    GuestLimit { which: GuestLimit, limit: u32 },
     /// An op would break a protection.
     Protected { owner: MemberKey },
     /// A precondition named an older version; `winner` wrote the current one.

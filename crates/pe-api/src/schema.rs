@@ -309,7 +309,7 @@ mod tests {
     /// A Table, and a "box" template holding a "lid".
     fn snap() -> std::sync::Arc<WorldSnapshot> {
         let mut w = World::new(1, BlobStore::default());
-        w.set_member(ALICE, perm::EDIT);
+        w.set_member(ALICE, perm::EDITOR);
         for (n, name, parent) in
             [(10u128, "Table", None), (40, "Templates", None), (50, "box", Some(40)), (60, "lid", Some(50))]
         {
@@ -337,7 +337,7 @@ mod tests {
         assert_eq!(schema(&s, &again).unwrap(), Schema::Unchanged { version: version.clone() });
         // A template added changes the version.
         let mut w = World::new(1, BlobStore::default());
-        w.set_member(ALICE, perm::EDIT);
+        w.set_member(ALICE, perm::EDITOR);
         for (n, name, parent) in [(40u128, "Templates", None), (50, "box", Some(40)), (70, "ball", Some(40))] {
             let text = w.blobs().put(name.as_bytes());
             let v = pe_seams::Version { entry: EntryRef(Hash([n as u8; 32])), op: 0 };

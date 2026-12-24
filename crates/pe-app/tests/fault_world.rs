@@ -179,7 +179,7 @@ fn config() -> ReplicaConfig {
 
 /// The friend test's plane with two members.
 fn plane() -> World {
-    plane_of(&[(0, perm::ADMIN | perm::EDIT), (1, perm::EDIT)])
+    plane_of(&[(0, perm::ADMIN | perm::EDITOR), (1, perm::EDITOR)])
 }
 
 /// The friend test's plane with `members` (each a test key's index and its permissions).
@@ -313,7 +313,7 @@ fn pushed_pit() -> (World, PitSource, SignedEntry) {
         rate: pe_seams::SimRate::DEFAULT,
         gravity: pe_world::GRAVITY,
         agree: b"pe-agree's settings".to_vec(),
-        members: (0..4).map(|i| (keys.key(i), perm::ADMIN | perm::EDIT)).collect(),
+        members: (0..4).map(|i| (keys.key(i), perm::ADMIN | perm::EDITOR)).collect(),
     };
     let world = m1_session(&session, BlobStore::default()).expect("the pit");
     let balls: Vec<ObjectId> =

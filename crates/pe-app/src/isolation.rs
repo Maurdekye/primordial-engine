@@ -286,7 +286,7 @@ fn scene(case: Case) -> Scene {
         rate: RATE,
         gravity: pe_world::GRAVITY,
         agree: b"pe-agree's settings".to_vec(),
-        members: vec![(k.key(0), perm::ADMIN | perm::EDIT), (k.key(1), perm::EDIT)],
+        members: vec![(k.key(0), perm::ADMIN | perm::EDITOR), (k.key(1), perm::EDITOR)],
     };
     let mut w = m1_session(&s, BlobStore::default()).expect("the plane");
     let players = [0, 1].map(|i| {

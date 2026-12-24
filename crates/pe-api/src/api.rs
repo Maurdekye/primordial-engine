@@ -1433,7 +1433,7 @@ impl<S: WorldSource + 'static> Api<S> {
 pub fn role_of(perms: u32) -> (&'static str, Vec<String>) {
     if perms & pe_world::perm::ADMIN != 0 {
         ("admin", vec!["edit".into(), "admin".into()])
-    } else if perms & pe_world::perm::EDIT != 0 {
+    } else if perms & pe_world::perm::EDITOR != 0 {
         ("guest", vec!["edit".into()])
     } else {
         ("watcher", vec![])
@@ -2267,8 +2267,8 @@ mod tests {
     /// `lamp` gives the Lamp's version; Alice an admin, Bob a guest.
     fn table_and_lamp(lamp: Option<pe_seams::Version>) -> World {
         let mut w = World::new(1, BlobStore::default());
-        w.set_member(ALICE, perm::EDIT | perm::ADMIN);
-        w.set_member(BOB, perm::EDIT);
+        w.set_member(ALICE, perm::EDITOR | perm::ADMIN);
+        w.set_member(BOB, perm::EDITOR);
         for (n, name, parent) in [(10u128, "Table", None), (20, "Lamp", Some(10))] {
             let text = w.blobs().put(name.as_bytes());
             let v = pe_seams::Version { entry: EntryRef(Hash([n as u8; 32])), op: 0 };
@@ -3890,7 +3890,7 @@ mod tests {
         use pe_world::preset::plane_names as n;
         let line = pe_core::LineId(Hash([7; 32]));
         let mut w = pe_world::preset::plane_on(line, 5, BlobStore::default(), Pos::ORIGIN);
-        w.set_member(ALICE, perm::EDIT | perm::ADMIN);
+        w.set_member(ALICE, perm::EDITOR | perm::ADMIN);
         w.set_frame(CoreFrame(4));
         let a = Api::new(
             Src(Mutex::new(w.snapshot(CoreFrame(4)))),
@@ -3950,7 +3950,7 @@ mod tests {
                 }
                 tx(json!([op]))
             };
-            w.set_member(ALICE, perm::EDIT | perm::ADMIN);
+            w.set_member(ALICE, perm::EDITOR | perm::ADMIN);
             w.set_frame(CoreFrame(4));
             let a = Api::new(
                 Src(Mutex::new(w.snapshot(CoreFrame(4)))),
@@ -3994,7 +3994,7 @@ mod tests {
         );
         let folder = b.finish();
         let mut w = pe_world::preset::plane_on(pe_core::LineId(Hash([7; 32])), 5, BlobStore::default(), Pos::ORIGIN);
-        w.set_member(ALICE, perm::EDIT | perm::ADMIN);
+        w.set_member(ALICE, perm::EDITOR | perm::ADMIN);
         let a = Api::new(
             Src(Mutex::new(w.snapshot(CoreFrame(0)))),
             Arc::new(EditQueue::new(2, || {})),

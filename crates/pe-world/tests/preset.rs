@@ -72,7 +72,7 @@ fn the_pit_is_made_by_an_ordinary_edit_from_world_logic() {
     assert_ne!(info.version, pe_world::GENESIS);
     assert_eq!(w.store().node(ball).creator, MemberKey::LOGIC);
     // Logic held `EDIT` only while the preset applied.
-    assert!(!w.permits(MemberKey::LOGIC, perm::EDIT));
+    assert!(!w.permits(MemberKey::LOGIC, perm::EDITOR));
     assert_eq!(w.frame(), Frame(0));
     // Every object of the pit has a simulation size (3.5): root, floor, four walls, lamp, the balls and the
     // `World settings` root.
@@ -95,24 +95,24 @@ fn admission_gives_a_member_two_hands_it_alone_moves() {
     let (admin, other) = (keys.key(0), keys.key(1));
     let mut w = pit(1);
     let line = m1_line();
-    let hands = w.admit(line, admin, perm::ADMIN | perm::EDIT, Frame(0), origin()).unwrap();
+    let hands = w.admit(line, admin, perm::ADMIN | perm::EDITOR, Frame(0), origin()).unwrap();
     assert_eq!(hands, [0, 1].map(|s| pe_core::ObjectId::hand(line, admin, s, Frame(0))));
     for (side, h) in hands.iter().enumerate() {
         let row = w.store().get::<Hand>(*h).unwrap();
         assert_eq!((row.owner, row.side), (admin, side as u32));
         assert!(w.store().world_transform(*h).is_some());
     }
-    assert!(w.permits(admin, perm::EDIT));
+    assert!(w.permits(admin, perm::EDITOR));
     let snap = w.snapshot(Frame(0));
-    assert_eq!(snap.perms(admin), Some(perm::ADMIN | perm::EDIT));
+    assert_eq!(snap.perms(admin), Some(perm::ADMIN | perm::EDITOR));
     assert_eq!(snap.perms(other), None);
-    assert_eq!(snap.members().collect::<Vec<_>>(), vec![(admin, perm::ADMIN | perm::EDIT)]);
+    assert_eq!(snap.members().collect::<Vec<_>>(), vec![(admin, perm::ADMIN | perm::EDITOR)]);
     // Admitted again (a returning member, F3 L3): the same hands, the same permissions, nothing changed.
     let before = w.root();
-    assert_eq!(w.admit(line, admin, perm::EDIT, Frame(0), origin()), Ok(hands));
-    assert_eq!((w.root(), w.snapshot(Frame(0)).perms(admin)), (before, Some(perm::ADMIN | perm::EDIT)));
+    assert_eq!(w.admit(line, admin, perm::EDITOR, Frame(0), origin()), Ok(hands));
+    assert_eq!((w.root(), w.snapshot(Frame(0)).perms(admin)), (before, Some(perm::ADMIN | perm::EDITOR)));
     let mut w2 = pit(1);
-    w2.admit(line, admin, perm::ADMIN | perm::EDIT, Frame(0), origin()).unwrap();
+    w2.admit(line, admin, perm::ADMIN | perm::EDITOR, Frame(0), origin()).unwrap();
     assert_eq!(w2.root(), before, "admission is deterministic");
 
     // The admin's hand reaches a ball and grabs it; the other key cannot move the admin's hand.
@@ -186,7 +186,7 @@ fn a_session_s_frame_0_root_is_the_same_on_every_machine() {
         rate: pe_seams::SimRate::DEFAULT,
         gravity: pe_world::GRAVITY,
         agree: b"pe-agree's consensus settings".to_vec(),
-        members: vec![(opener, perm::ADMIN | perm::EDIT | perm::AGENT), (joiner, perm::EDIT | perm::AGENT)],
+        members: vec![(opener, perm::ADMIN | perm::EDITOR | perm::AGENT), (joiner, perm::EDITOR | perm::AGENT)],
     };
     let root = |s: &Session| m1_session(s, BlobStore::default()).expect("a session").root_hash(pe_seams::DomainId(0));
     let r = root(&session);
@@ -201,13 +201,14 @@ fn a_session_s_frame_0_root_is_the_same_on_every_machine() {
     // and again when the engine registry gained `File`, `Playback`, `Picture` and `Playlist` (3.2, ids 19, 20, 21, 24);
     // and again when the config gained item 9, the player kind (6.6); and again when the deleted objects, field modes and
     // published values got a leaf for each object (6.2); and again when the engine's links to files said what they take
-    // (3.6a), which is in the registry's hashed descriptions.
-    assert_eq!(r.to_string(), "8e0be1507e1db209410ee98cb6926f3a4655ed76467bff27f888b4ef08a1f558");
+    // (3.6a), which is in the registry's hashed descriptions; and again when the root gained the table of what guests made,
+    // and world logic two of the new rights (7.8a).
+    assert_eq!(r.to_string(), "2e7cd0b3848c41c17959859bde6d4c875a310d13b4249a32b547127f3efb7e93");
     let w = m1_session(&session, BlobStore::default()).expect("a session");
     assert_eq!((w.line(), w.m1_marker()), (session.line, Some(m1_line())));
     assert_eq!(
         w.snapshot(w.frame()).members().filter(|m| m.0 != MemberKey::LOGIC).collect::<Vec<_>>(),
-        vec![(joiner, perm::EDIT | perm::AGENT), (opener, perm::ADMIN | perm::EDIT | perm::AGENT)],
+        vec![(joiner, perm::EDITOR | perm::AGENT), (opener, perm::ADMIN | perm::EDITOR | perm::AGENT)],
         "each member with its own bits, in key order"
     );
     let mut reordered = session.clone();
@@ -227,7 +228,7 @@ fn a_session_s_frame_0_root_is_the_same_on_every_machine() {
         assert_ne!(root(&s), r, "change {i} is in the root");
     }
     let mut twice = session.clone();
-    twice.members.push((joiner, perm::EDIT));
+    twice.members.push((joiner, perm::EDITOR));
     assert!(matches!(m1_session(&twice, BlobStore::default()), Err(WorldError::Duplicate(_))), "a key listed twice");
 }
 
@@ -243,20 +244,20 @@ fn a_joiner_stands_at_the_lowest_slot_no_hand_takes() {
 
     // Hands far along the row take only their own slot.
     let (a, b, c, d) = (MemberKey([1; 32]), MemberKey([2; 32]), MemberKey([3; 32]), MemberKey([4; 32]));
-    w.admit(line, a, perm::EDIT, Frame(0), slot(3)).unwrap();
+    w.admit(line, a, perm::EDITOR, Frame(0), slot(3)).unwrap();
     assert_eq!(w.join_spawn(), slot(0));
-    w.admit(line, b, perm::EDIT, Frame(0), w.join_spawn()).unwrap();
+    w.admit(line, b, perm::EDITOR, Frame(0), w.join_spawn()).unwrap();
     assert_eq!(w.join_spawn(), slot(1), "the slot just given is taken");
 
     // A member standing between slots 1 and 2 has a hand in each, so both are taken.
     let between = origin().checked_add(Offset([0.9, 0.0, 1.5])).unwrap();
-    w.admit(line, c, perm::EDIT, Frame(0), between).unwrap();
+    w.admit(line, c, perm::EDITOR, Frame(0), between).unwrap();
     assert_eq!(w.join_spawn(), slot(4), "slots 0-3 are taken");
 
     // A leave frees the leaver's slot once its hands are gone.
     w.leave(b, pe_core::EntryRef(pe_core::Hash([0x1e; 32]))).unwrap();
     assert_eq!(w.join_spawn(), slot(0));
-    w.admit(line, d, perm::EDIT, Frame(5), w.join_spawn()).unwrap();
+    w.admit(line, d, perm::EDITOR, Frame(5), w.join_spawn()).unwrap();
     assert_eq!(w.join_spawn(), slot(4));
 }
 
@@ -271,8 +272,8 @@ fn a_branch_keeps_every_object_and_a_returning_member_keeps_its_hands() {
     let (a, b, agent) = (keys.key(0), keys.key(1), keys.key(2));
     let line = m1_line();
     let mut w = pit(1);
-    w.admit(line, a, perm::ADMIN | perm::EDIT, Frame(0), origin()).unwrap();
-    let b_hands = w.admit(line, b, perm::EDIT, Frame(0), origin()).unwrap();
+    w.admit(line, a, perm::ADMIN | perm::EDITOR, Frame(0), origin()).unwrap();
+    let b_hands = w.admit(line, b, perm::EDITOR, Frame(0), origin()).unwrap();
     w.set_member(agent, perm::AGENT);
     let objects = |w: &World| w.store().objects().collect::<Vec<_>>();
     let tree_root = |w: &World| w.root_hash(pe_seams::DomainId(0));
@@ -289,13 +290,13 @@ fn a_branch_keeps_every_object_and_a_returning_member_keeps_its_hands() {
     assert_eq!(tree_root(&back), before, "only the line moved");
 
     // B comes back on the new line at frame 600: its hands from the old line, its permissions, nothing new.
-    assert_eq!(w.admit(fresh, b, perm::ADMIN | perm::EDIT, Frame(600), origin()), Ok(b_hands));
+    assert_eq!(w.admit(fresh, b, perm::ADMIN | perm::EDITOR, Frame(600), origin()), Ok(b_hands));
     assert_eq!(tree_root(&w), branched, "a returning member's admission changes nothing");
-    assert_eq!(w.snapshot(Frame(600)).perms(b), Some(perm::EDIT), "and grants nothing");
+    assert_eq!(w.snapshot(Frame(600)).perms(b), Some(perm::EDITOR), "and grants nothing");
     assert_eq!(w.store().iter::<Hand>().filter(|(_, h)| h.owner == b).count(), 2);
 
     // A member without hands gets them, with this admission's ids, and keeps its permissions.
-    let made = w.admit(fresh, agent, perm::EDIT, Frame(600), origin()).unwrap();
+    let made = w.admit(fresh, agent, perm::EDITOR, Frame(600), origin()).unwrap();
     assert_eq!(made, [0, 1].map(|s| pe_core::ObjectId::hand(fresh, agent, s, Frame(600))));
     assert_eq!(w.snapshot(Frame(600)).perms(agent), Some(perm::AGENT));
 }
@@ -317,16 +318,16 @@ fn an_admission_whose_spawn_fails_still_records_the_member() {
     let edge = Pos::at_chunk([i64::MAX, 0, 0]).unwrap().checked_add(Offset([1023.9, 0.0, 0.0])).unwrap();
     for (mut w, spawn, why) in [(taken, origin(), "an id taken"), (pit(1), edge, "out of range")] {
         let before = w.root();
-        assert!(w.admit(line, key, perm::EDIT, Frame(5), spawn).is_err(), "{why}");
+        assert!(w.admit(line, key, perm::EDITOR, Frame(5), spawn).is_err(), "{why}");
         assert_eq!((w.root(), w.snapshot(Frame(5)).perms(key)), (before, None), "{why}: admit changes nothing");
-        let a = w.admission(line, key, perm::EDIT, Frame(5), spawn).unwrap();
+        let a = w.admission(line, key, perm::EDITOR, Frame(5), spawn).unwrap();
         assert_eq!(a.hands, None, "{why}");
         assert!(matches!(a.spawn_failed, Some(WorldError::Duplicate(_) | WorldError::Store(_))), "{why}: {a:?}");
-        assert_eq!(w.snapshot(Frame(5)).perms(key), Some(perm::EDIT), "{why}: the member recorded");
+        assert_eq!(w.snapshot(Frame(5)).perms(key), Some(perm::EDITOR), "{why}: the member recorded");
         assert_eq!(owned(&w), 0, "{why}: no hand");
         let a = w.admission(line, key, perm::ADMIN, Frame(6), origin()).unwrap();
         assert_eq!(a.hands, Some([0, 1].map(|s| pe_core::ObjectId::hand(line, key, s, Frame(6)))), "{why}");
-        assert_eq!((owned(&w), w.snapshot(Frame(6)).perms(key)), (2, Some(perm::EDIT)), "{why}: its own role");
+        assert_eq!((owned(&w), w.snapshot(Frame(6)).perms(key)), (2, Some(perm::EDITOR)), "{why}: its own role");
     }
 }
 
@@ -343,7 +344,7 @@ fn an_admission_with_no_role_of_a_non_member_is_refused_and_spawns_nothing() {
     assert_eq!(w.admit(line, key, 0, Frame(2), origin()), Err(WorldError::NoRole(key)));
     assert_eq!(w.root(), before);
     assert!(w.store().iter::<Hand>().all(|(_, h)| h.owner != key));
-    let hands = w.admit(line, key, perm::EDIT, Frame(2), origin()).unwrap();
+    let hands = w.admit(line, key, perm::EDITOR, Frame(2), origin()).unwrap();
     assert_eq!(w.admission(line, key, 0, Frame(3), origin()), Ok(Admitted { hands: Some(hands), spawn_failed: None }));
-    assert_eq!(w.snapshot(Frame(3)).perms(key), Some(perm::EDIT));
+    assert_eq!(w.snapshot(Frame(3)).perms(key), Some(perm::EDITOR));
 }

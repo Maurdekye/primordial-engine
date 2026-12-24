@@ -299,7 +299,7 @@ mod tests {
         let keys = TestKeys::new(1, 1);
         let me = keys.key(0);
         let mut w = World::new(1, BlobStore::default());
-        w.set_member(me, perm::EDIT);
+        w.set_member(me, perm::EDITOR);
         w.register_folders();
         let object = |n: u128| pe_seams::ObjectId::from_u128(n);
         for n in 1..=9 {

@@ -594,7 +594,7 @@ pub(crate) enum NotPerPlayer {
 
 /// What no field mode may name, each with why: a whole component (`None`) or one field of it. The one list to change
 /// when a ruling moves one.
-pub(crate) const NOT_PER_PLAYER: [(ComponentId, Option<&str>, NotPerPlayer); 32] = {
+pub(crate) const NOT_PER_PLAYER: [(ComponentId, Option<&str>, NotPerPlayer); 33] = {
     use crate::components::ids;
     use NotPerPlayer::{CrossField, Enum, Reserved, RuleRead, StepRead};
     [
@@ -611,6 +611,7 @@ pub(crate) const NOT_PER_PLAYER: [(ComponentId, Option<&str>, NotPerPlayer); 32]
         // Everyone sees one name for a player, and tells two alike apart by it.
         (ids::PLAYER_NAME, None, RuleRead),
         (ids::PROTECTION, None, RuleRead),
+        (ids::MADE, None, RuleRead),
         (ids::LIMITS, None, RuleRead),
         (ids::ACCESS, None, RuleRead),
         (ids::INVITED, None, RuleRead),
@@ -940,7 +941,7 @@ mod tests {
     /// one's fields never.
     #[test]
     fn every_engine_component_is_open_or_excluded_by_name() {
-        use crate::components::{Access, Folder, Invited, Limits, Player, PlayerName, ScriptsHeld, Starter};
+        use crate::components::{Access, Folder, Invited, Limits, Made, Player, PlayerName, ScriptsHeld, Starter};
         use pe_sim::Component;
         let mut descs: Vec<pe_sim::ComponentDesc> = crate::components::engine_registry().iter().cloned().collect();
         descs.extend([
@@ -950,6 +951,7 @@ mod tests {
             Access::desc(),
             Invited::desc(),
             ScriptsHeld::desc(),
+            Made::desc(),
             Player::desc(),
             PlayerName::desc(),
             crate::components::Renderer::desc(),

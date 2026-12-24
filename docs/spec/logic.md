@@ -1545,9 +1545,9 @@ author can stop finality, and the outcome is identical on every machine.
    the re-key of 6.1 and the row's switch from pending to current, in one transaction, so the new code runs from
    `F + 1` and the order of entries inside `F` does not matter. If the re-key at `F` is blocked or too large, the
    commit is voided there instead, with that fault (`RekeyBlockedAtActivation` or `RekeyTooLarge`, distinct from
-   the source cap's `TooLarge`) and the frame on the row, and the old version stays. The author's `EDIT` right is
-   re-checked at `F` too: if the author no longer holds it, the commit is voided with `AuthorRevokedAtActivation`,
-   so revoking someone's rights also stops their pending code (@coordinator-opus). **A known limit:** any member
+   the source cap's `TooLarge`) and the frame on the row, and the old version stays. The author's rights are
+   re-checked at `F` too (`EDIT`, `SCRIPT`, and `OTHERS` for a script that was there): without one of them, the
+   commit is voided with `AuthorRevokedAtActivation`, so revoking someone's rights also stops their pending code (@coordinator-opus). **A known limit:** any member
    holding an affected object can so void someone else's commit anywhere in `c..F`, not only at `c` as before
    (@design-reviewer, adopted). So the state at a frame depends only on entries stamped at or before it, and every machine computes
    the same `F` from the final log. An epoch change between `c` and `F` does not reset the count; `F` may fall in

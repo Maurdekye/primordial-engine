@@ -1590,7 +1590,7 @@ f 5 6 12 11\nf 6 1 7 12\n";
         let line = pe_world::preset::m1_line();
         let mut w = pe_world::preset::home::home_on(line, 1, store, Pos::ORIGIN, &Content::default()).unwrap().world;
         for &m in members {
-            w.set_member(m, pe_world::perm::EDIT | pe_world::perm::ADMIN);
+            w.set_member(m, pe_world::perm::EDITOR | pe_world::perm::ADMIN);
         }
         w
     }
@@ -1599,7 +1599,7 @@ f 5 6 12 11\nf 6 1 7 12\n";
     fn plane(members: &[MemberKey], store: pe_world::BlobStore) -> pe_world::World {
         let mut w = pe_world::preset::plane_on(pe_world::preset::m1_line(), 1, store, Pos::ORIGIN);
         for &m in members {
-            w.set_member(m, pe_world::perm::EDIT | pe_world::perm::ADMIN);
+            w.set_member(m, pe_world::perm::EDITOR | pe_world::perm::ADMIN);
         }
         w
     }

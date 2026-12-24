@@ -14278,7 +14278,7 @@ mod f6e_tests {
     /// Makes `world` one with a script.
     fn add_a_script(world: &mut pe_world::World) {
         let keys = TestKeys::new(3, 1);
-        world.set_member(keys.key(0), pe_world::perm::EDIT);
+        world.set_member(keys.key(0), pe_world::perm::EDITOR);
         let e = EntryBuilder::new(&keys, 0).next(Class::Edit, Frame(0), a_script(0));
         let outcome = world.apply_edit(Frame(0), &e).0;
         assert!(matches!(outcome, Outcome::Applied { .. }), "{outcome:?}");
@@ -14321,7 +14321,7 @@ mod f6e_tests {
         if scripted {
             add_a_script(&mut world);
         }
-        world.set_member(editor().key(0), pe_world::perm::EDIT);
+        world.set_member(editor().key(0), pe_world::perm::EDITOR);
         let mut config = ReplicaConfig::new(
             SimRate::DEFAULT,
             Duration::from_millis(133),

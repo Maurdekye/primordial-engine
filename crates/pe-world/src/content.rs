@@ -42,6 +42,7 @@ use crate::apply::Draft;
 use crate::components::{BlobRef, Hand, Material, Name, Playback, Player, Protection, ids};
 use crate::edit::{Actor, MAX_ROW_BYTES, Op, Row, Target, Transaction};
 use crate::file::Manifest;
+use crate::guests::Maker;
 use crate::inline;
 use crate::links::{links, relink, typed};
 use crate::saved::{content_desc, format_1_hash, is_settings, saved_desc};
@@ -105,6 +106,9 @@ pub struct Content {
     pub steps: u64,
     /// The names of the sections this build couldn't read, for the caller to report. Not encoded.
     pub unread: Vec<String>,
+    /// Who made each item of a saved home (world-model.md 7.8a); none for what world logic made, and for all that is no
+    /// home's own file. Not encoded: players pass other content on, and a player's key is no one else's business.
+    pub makers: BTreeMap<u32, Maker>,
     /// Rows of scripts that were left out, for the caller to report. Not encoded.
     pub skipped_rows: usize,
     /// Display blobs and files' chunks [`Content::from_world`] left out because this machine hasn't got them yet, for
@@ -472,8 +476,9 @@ impl Content {
             }
             all.push((x, None));
         }
-        let engine =
-            |id: ComponentId| id != ComponentId::NODE && id != ids::BODY_STATE && id.0 < ComponentId::FIRST_USER;
+        let engine = |id: ComponentId| {
+            ![ComponentId::NODE, ids::BODY_STATE, ids::MADE].contains(&id) && id.0 < ComponentId::FIRST_USER
+        };
         let mut outside = BTreeSet::new();
         for desc in store.registry().iter().filter(|d| engine(d.id())) {
             for (to, takes) in
@@ -573,6 +578,7 @@ impl Content {
         }
         left.sort_by_key(|l| l.item);
         let refused = self.scripts.put_into(w, id_of);
+        w.set_makers(self.makers.iter().filter_map(|(&i, m)| Some((id_of(i)?, *m))).collect());
         Placed { left, refused }
     }
 
@@ -1230,7 +1236,7 @@ pub(crate) type Rows = Vec<(ComponentId, Vec<u8>)>;
 pub(crate) fn object_rows(world: &World, x: ObjectId, top: Option<Pos>) -> Result<(Rows, usize), ContentError> {
     let store = world.store();
     let (mut rows, mut skipped) = (Vec::new(), 0);
-    for desc in store.registry().iter().filter(|d| d.id() != ComponentId::NODE && d.id() != ids::BODY_STATE) {
+    for desc in store.registry().iter().filter(|d| ![ComponentId::NODE, ids::BODY_STATE, ids::MADE].contains(&d.id())) {
         let id = desc.id();
         let Some(row) = store.get_raw(id, x) else { continue };
         if id.0 >= ComponentId::FIRST_USER {
@@ -1393,7 +1399,7 @@ mod tests {
             rate: pe_seams::SimRate::DEFAULT,
             gravity: [0.0, -9.81, 0.0],
             agree: vec![],
-            members: vec![(MemberKey([7; 32]), crate::perm::ADMIN | crate::perm::EDIT)],
+            members: vec![(MemberKey([7; 32]), crate::perm::ADMIN | crate::perm::EDITOR)],
         };
         let start = m1_session_with(&session, BlobStore::default(), Some(&starter())).unwrap();
         let then = start.snapshot(Frame(0));

@@ -21,7 +21,7 @@
 //! - **What the root does not cover** (the cut interval, the epoch) the line still does: net.rs compares the welcome's
 //!   line and epoch with the record's.
 //! - **Admission** goes through `World::admit`, the function a join entry calls (pe-world's `preset::m1_session`).
-//! - **Roles decide permissions** ([`Role::perms`]): every member is admitted `ADMIN | EDIT | AGENT`, the opener and
+//! - **Roles decide permissions** ([`Role::perms`]): every member is admitted `ADMIN | EDITOR | AGENT`, the opener and
 //!   the joiner alike. By the user's default every player in a session is an admin, and a session must be configured
 //!   specially for joiners to get less (@coordinator-opus, replacing the 2026-11-13
 //!   `EDIT | AGENT` joiner). `AGENT` because M1's slice edits through an agent on either machine. The bits are in
@@ -110,7 +110,7 @@ impl Role {
     /// and act through an agent, the user's default for a session.
     pub fn perms(self) -> u32 {
         match self {
-            Role::Opener | Role::Joiner => perm::ADMIN | perm::EDIT | perm::AGENT,
+            Role::Opener | Role::Joiner => perm::ADMIN | perm::EDITOR | perm::AGENT,
         }
     }
 }
@@ -1088,7 +1088,7 @@ mod tests {
         let snap = world.snapshot(world.frame());
         assert_eq!(
             (snap.perms(A), snap.perms(B)),
-            (Some(perm::ADMIN | perm::EDIT | perm::AGENT), Some(perm::ADMIN | perm::EDIT | perm::AGENT)),
+            (Some(perm::ADMIN | perm::EDITOR | perm::AGENT), Some(perm::ADMIN | perm::EDITOR | perm::AGENT)),
             "both members are admins with agent powers, the user's default for a session"
         );
         assert_eq!((node_b.line, node_b.members.clone()), (node_a.line, node_a.members.clone()));
@@ -1133,7 +1133,7 @@ mod tests {
         let alone = Params { joiner: None, ..params() };
         let (g, a, node) = Genesis::ball_pit(&alone, clock(), runner()).expect("A's genesis alone");
         assert_eq!(g.members, vec![(A, Role::Opener)]);
-        let all = perm::ADMIN | perm::EDIT | perm::AGENT;
+        let all = perm::ADMIN | perm::EDITOR | perm::AGENT;
         let world = g.world().expect("the record's world");
         let snap = world.snapshot(world.frame());
         assert_eq!(snap.members().collect::<Vec<_>>(), vec![(A, all)], "the world's member table");

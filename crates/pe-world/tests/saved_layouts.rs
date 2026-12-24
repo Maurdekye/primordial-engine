@@ -19,7 +19,7 @@ use pe_world::test_util::rehash;
 
 /// Ids whose rows no save holds: they last as long as a session, whose members run one build. They join the frozen ones
 /// when whole worlds are saved.
-const SESSION_ONLY: [ComponentId; 9] = [
+const SESSION_ONLY: [ComponentId; 10] = [
     ComponentId::NODE,
     ids::BODY_STATE,
     ids::HAND,
@@ -29,6 +29,7 @@ const SESSION_ONLY: [ComponentId; 9] = [
     ids::INVITED,
     ids::PLAYER_NAME,
     ids::SCRIPTS_HELD,
+    ids::MADE,
 ];
 
 #[test]

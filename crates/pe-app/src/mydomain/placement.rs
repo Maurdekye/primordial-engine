@@ -115,7 +115,7 @@ mod tests {
             let name = content.top_view(top).unwrap().name;
             let mut world = home_on(line, 1, BlobStore::default(), origin, &Content::default()).unwrap().world;
             let feet = world.join_spawn();
-            world.admit(line, me, perm::ADMIN | perm::EDIT, Frame(0), feet).unwrap();
+            world.admit(line, me, perm::ADMIN | perm::EDITOR, Frame(0), feet).unwrap();
             let head = WorldPose { pos: feet.checked_add(Offset([0.0, 1.7, 0.0])).unwrap(), rot: DQuat::IDENTITY };
             let snap = world.snapshot(Frame(0));
             let pose = TakeOutPose { head, floor_y: Some((feet - Pos::ORIGIN).0[1]) };

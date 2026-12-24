@@ -31,8 +31,8 @@ struct Fx {
 fn fx() -> Fx {
     let keys = TestKeys::new(1, 3);
     let mut w = World::new(1, BlobStore::default());
-    w.set_member(keys.key(0), perm::EDIT);
-    w.set_member(keys.key(1), perm::EDIT);
+    w.set_member(keys.key(0), perm::EDITOR);
+    w.set_member(keys.key(1), perm::EDITOR);
     Fx { a: EntryBuilder::new(&keys, 0), b: EntryBuilder::new(&keys, 1), keys, w }
 }
 
@@ -1150,7 +1150,7 @@ fn an_admin_changes_the_shape_limit_with_an_edit_and_no_one_else_may() {
     use pe_world::components::{Limits, SHAPES_CEILING};
     let mut f = fx();
     assert_eq!(f.w.shape_limit(), pe_world::edit::MAX_SHAPES, "no row: the build's");
-    f.w.set_member(f.keys.key(0), perm::EDIT | perm::ADMIN);
+    f.w.set_member(f.keys.key(0), perm::EDITOR | perm::ADMIN);
     limited(&mut f);
     assert_eq!(f.w.shape_limit(), LIMIT);
     shaped(&mut f, LIMIT, 1.0);
@@ -1208,7 +1208,7 @@ fn an_admin_opens_the_world_to_the_lan_with_an_edit_and_no_one_else_may() {
     use pe_world::components::{Access, Reach, Visibility};
     let mut f = fx();
     assert_eq!((f.w.visibility(), f.w.reach(), f.w.browsable()), (Visibility::Closed, Reach::Lan, false), "no row");
-    f.w.set_member(f.keys.key(0), perm::EDIT | perm::ADMIN);
+    f.w.set_member(f.keys.key(0), perm::EDITOR | perm::ADMIN);
     let id = ObjectId::from_u128(9_998);
     f.w.create(id, None, f.keys.key(0), pe_world::GENESIS).expect("the settings object");
     let shut = Access { joinable: 0, ..Access::default() };
@@ -1278,7 +1278,7 @@ fn input(w: &mut World, b: &mut EntryBuilder, i: &pe_world::input::Input) -> (Ou
 /// A world whose admin is key 0, with a settings object (9 998) carrying the default `Access` row.
 fn with_settings() -> (Fx, ObjectId) {
     let mut f = fx();
-    f.w.set_member(f.keys.key(0), perm::EDIT | perm::ADMIN);
+    f.w.set_member(f.keys.key(0), perm::EDITOR | perm::ADMIN);
     let id = ObjectId::from_u128(9_998);
     f.w.create(id, None, f.keys.key(0), pe_world::GENESIS).expect("the settings object");
     f.w.set_access(id, pe_world::components::Access::default()).expect("its access row");
@@ -1361,13 +1361,59 @@ fn a_home_s_saved_list_past_the_most_keeps_its_members_on_and_never_fails() {
     let (mut f, _) = with_settings();
     let (k0, k1) = (f.keys.key(0), f.keys.key(1));
     let saved: Vec<pe_core::MemberKey> = (0..MAX_INVITED as u8).map(|n| pe_core::MemberKey([n + 1; 32])).collect();
-    f.w.set_home_access(true, &saved).expect("it opens");
+    let by_name = vec![saved[1], *saved.last().unwrap()];
+    let access = pe_world::preset::HomeAccess { private: true, invited: saved.clone(), by_name, hold_scripts: false };
+    f.w.set_home_access(&access).expect("it opens");
     let list = f.w.invited();
     let mut members = [k0, k1];
     members.sort();
     assert_eq!((f.w.private(), list.len()), (true, MAX_INVITED));
     assert_eq!(list[..2], members[..], "the members first");
     assert_eq!(list[2..], saved[..MAX_INVITED - 2], "then the saved keys that fit");
+    assert_eq!(f.w.invited_by_name(), [saved[1]], "and only one of them was invited by name");
+}
+
+/// Only an admin's `Invite` puts a player on the list by name, which is what gives a friend's role. Turning Private on
+/// adds whoever is there without it, and takes it from nobody, in whichever order the two come.
+#[test]
+fn only_an_invite_puts_a_player_on_the_list_by_name() {
+    use pe_world::components::Access;
+    use pe_world::input::Input;
+    let (mut f, id) = with_settings();
+    f.w.set_member(f.keys.key(1), perm::ADMIN);
+    let k2 = f.keys.key(2);
+    f.w.set_member(k2, perm::EDIT);
+    let private =
+        |on| tx(vec![Op::SetRow { id: Target::Existing(id), row: row(Access { private: on, ..Access::default() }) }]);
+    let ok = |o: Outcome| assert!(matches!(o, Outcome::Applied { .. }), "{o:?}");
+    let mut both = Vec::new();
+    for invite_first in [true, false] {
+        let mut w = f.w.clone();
+        let (mut a, mut b) = (EntryBuilder::new(&f.keys, 0), EntryBuilder::new(&f.keys, 1));
+        if invite_first {
+            ok(input(&mut w, &mut b, &Input::Invite { key: k2 }).0);
+        }
+        ok(apply(&mut w, &entry(&mut a, &private(1))).0);
+        if !invite_first {
+            assert!(w.invited().contains(&k2) && w.invited_by_name().is_empty(), "the switch names nobody");
+            let (o, fp) = input(&mut w, &mut b, &Input::Invite { key: k2 });
+            ok(o);
+            assert_eq!(fp.rows, [(id, pe_world::components::ids::INVITED)], "on the list already, and named now");
+        }
+        both.push((w.invited().len(), w.invited_by_name()));
+        assert_eq!(notes(&input(&mut w, &mut b, &Input::Invite { key: k2 }).0), [Note::NoEffect { op: 0 }]);
+        ok(apply(&mut w, &entry(&mut a, &private(0))).0);
+        ok(apply(&mut w, &entry(&mut a, &private(1))).0);
+        assert_eq!(w.invited_by_name(), [k2], "off and on again");
+        // Each keeps its own mark when one before it goes, and it goes with the key.
+        let other = w.invited().into_iter().find(|&k| k != k2).unwrap();
+        ok(input(&mut w, &mut b, &Input::Uninvite { key: other }).0);
+        assert_eq!((w.invited().len(), w.invited_by_name()), (2, vec![k2]));
+        ok(input(&mut w, &mut b, &Input::Uninvite { key: k2 }).0);
+        w.add_invited([k2]).unwrap();
+        assert!(w.invited().contains(&k2) && w.invited_by_name().is_empty(), "back by the switch alone");
+    }
+    assert_eq!(both, [(3, vec![k2]), (3, vec![k2])], "in either order");
 }
 
 /// (The Private item, @fable-reviewer's condition 1) Invites and removals are operations, each applied to the list as
@@ -1378,7 +1424,7 @@ fn a_home_s_saved_list_past_the_most_keeps_its_members_on_and_never_fails() {
 fn two_admins_invites_in_one_frame_both_stand_and_a_crossing_removal_stays_removed() {
     use pe_world::input::Input;
     let (mut f, id) = with_settings();
-    f.w.set_member(f.keys.key(1), perm::EDIT | perm::ADMIN);
+    f.w.set_member(f.keys.key(1), perm::EDITOR | perm::ADMIN);
     f.w.insert(id, pe_world::components::Access { private: 1, ..Default::default() }).expect("Private");
     let (k2, x, y) = (f.keys.key(2), pe_core::MemberKey([7; 32]), pe_core::MemberKey([8; 32]));
     let mut sets = Vec::new();

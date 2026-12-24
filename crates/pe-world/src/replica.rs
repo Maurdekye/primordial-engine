@@ -445,6 +445,10 @@ impl World {
         if !self.cycle_pins.is_empty() {
             h.write_len_prefixed(&crate::tree::table_record(&self.table_entries(crate::tree::table::CYCLE_PINS)));
         }
+        // What guests made, appended only when there is some.
+        if !self.guests.is_empty() {
+            h.write_len_prefixed(&crate::tree::table_record(&self.table_entries(crate::tree::table::GUESTS)));
+        }
         h.finish()
     }
 

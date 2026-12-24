@@ -26,7 +26,7 @@ fn home(content: &Content) -> Home {
 
 /// Puts `c` into `w` at the origin, as world logic, under a chain of its own; what was left out.
 fn put(w: &mut World, c: &Content, frame: Frame) -> Vec<LeftOut> {
-    w.set_member(MemberKey::LOGIC, perm::EDIT);
+    w.set_member(MemberKey::LOGIC, perm::EDITOR);
     c.place(w, frame, Pos::ORIGIN, &draft(w)).left
 }
 
@@ -276,7 +276,7 @@ fn a_members_hand_is_never_content() {
         rate: pe_seams::SimRate::new(60).unwrap(),
         gravity: [0.0, -9.81, 0.0],
         agree: vec![],
-        members: vec![(MemberKey([7; 32]), perm::ADMIN | perm::EDIT)],
+        members: vec![(MemberKey([7; 32]), perm::ADMIN | perm::EDITOR)],
     };
     let starter = starter();
     let w = m1_session_with(&s, BlobStore::default(), Some(&starter)).unwrap();
@@ -312,7 +312,7 @@ fn a_domains_settings_root_is_never_content() {
             rate: pe_seams::SimRate::new(60).unwrap(),
             gravity: [0.0, -9.81, 0.0],
             agree: vec![],
-            members: vec![(MemberKey([7; 32]), perm::ADMIN | perm::EDIT)],
+            members: vec![(MemberKey([7; 32]), perm::ADMIN | perm::EDITOR)],
         };
         let w = m1_session_with(&s, BlobStore::default(), Some(&starter())).unwrap();
         let settings = find(&w, plane_names::SETTINGS).expect("the settings root");

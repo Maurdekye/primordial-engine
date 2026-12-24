@@ -41,8 +41,8 @@ struct Fx {
 fn fx() -> Fx {
     let keys = TestKeys::new(1, 2);
     let mut w = World::new(1, BlobStore::default());
-    w.set_member(keys.key(0), perm::EDIT);
-    w.set_member(keys.key(1), perm::EDIT);
+    w.set_member(keys.key(0), perm::EDITOR);
+    w.set_member(keys.key(1), perm::EDITOR);
     assert_eq!(w.rate().hz(), 60);
     let mut f = Fx { a: EntryBuilder::new(&keys, 0), b: EntryBuilder::new(&keys, 1), w, song: ObjectId::from_u128(0) };
     let rows = vec![row(Transform::at(Pos::ORIGIN)), row(song())];
@@ -216,7 +216,7 @@ fn a_saved_song_goes_on_in_another_world() {
     assert_eq!(kept, [Playback { position: 100 * S, anchor: 0, ..song() }]);
 
     let mut g = fx();
-    g.w.set_member(MemberKey::LOGIC, perm::EDIT);
+    g.w.set_member(MemberKey::LOGIC, perm::EDITOR);
     let (line, chain) = (g.w.line(), pe_core::ChainId(pe_core::Hash::ZERO));
     let draft = pe_world::Draft { author: MemberKey::LOGIC, line, chain, seq: 1 };
     assert!(saved.place(&mut g.w, Frame(9_000), Pos::ORIGIN, &draft).whole());

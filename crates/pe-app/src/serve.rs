@@ -494,7 +494,7 @@ pub(crate) mod tests {
             rate: pe_seams::SimRate::new(60).unwrap(),
             gravity: [0.0, -9.81, 0.0],
             agree: vec![],
-            members: vec![(SAM, pe_world::perm::ADMIN | pe_world::perm::EDIT)],
+            members: vec![(SAM, pe_world::perm::ADMIN | pe_world::perm::EDITOR)],
         };
         pe_world::preset::m1_session_with(&session, pe_world::BlobStore::default(), None)
             .unwrap()

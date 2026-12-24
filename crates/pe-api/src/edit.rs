@@ -2236,7 +2236,7 @@ mod tests {
     /// values stay; a replace's undo restores the old row (coordinator, items 2 and 3).
     #[test]
     fn racing_plain_adds_keep_the_winner_and_a_replace_undoes() {
-        let (s, v) = world_with(|w| w.set_member(ALICE, pe_world::perm::EDIT));
+        let (s, v) = world_with(|w| w.set_member(ALICE, pe_world::perm::EDITOR));
         let draft = pe_world::Draft {
             author: ALICE,
             line: pe_core::LineId(Hash([7; 32])),
@@ -2266,7 +2266,7 @@ mod tests {
         assert_eq!(friction(&after), Some(pe_world::Value::F(0.25)));
         // A replace, then its undo: the old row is back.
         let (s, v) = world_with(|w| {
-            w.set_member(ALICE, pe_world::perm::EDIT);
+            w.set_member(ALICE, pe_world::perm::EDITOR);
             let light = Light { kind: light_kind::POINT, intensity: 40.0, range: 8.0, ..Default::default() };
             w.insert(id(20), light).unwrap();
         });
@@ -2302,7 +2302,7 @@ mod tests {
     fn an_inserted_subtree_applies_and_its_undo_removes_it_whole() {
         use pe_sim::Component as _;
         use pe_world::content::Builder;
-        let (s, v) = world_with(|w| w.set_member(ALICE, pe_world::perm::EDIT));
+        let (s, v) = world_with(|w| w.set_member(ALICE, pe_world::perm::EDITOR));
         let draft = pe_world::Draft {
             author: ALICE,
             line: pe_core::LineId(Hash([7; 32])),
@@ -2448,7 +2448,7 @@ mod tests {
     fn a_folder_of_eight_songs_is_inserted_and_undone_in_one_change() {
         use pe_world::components::{File, Playlist, file_kind, ids};
         use pe_world::content::Builder;
-        let (s, v) = world_with(|w| w.set_member(ALICE, pe_world::perm::EDIT));
+        let (s, v) = world_with(|w| w.set_member(ALICE, pe_world::perm::EDITOR));
         let row = |c: pe_sim::ComponentId, bytes: &[u8]| pe_world::edit::Row {
             component: c,
             instance: 0,

@@ -2368,7 +2368,7 @@ mod tests {
         let keys = TestKeys::new(1, 1);
         let there = pe_world::BlobStore::default();
         let mut other = pe_world::World::new(2, there.clone());
-        other.set_member(keys.key(0), pe_world::perm::ADMIN | pe_world::perm::EDIT);
+        other.set_member(keys.key(0), pe_world::perm::ADMIN | pe_world::perm::EDITOR);
         let snap = other.snapshot(pe_seams::Frame(0));
         let take = take_out_tx(&piece, 0, &snap, None, None, None).expect("a take-out change");
         let view = pe_api::world::WorldView::new(snap.clone(), None);

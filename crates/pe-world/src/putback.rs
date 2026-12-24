@@ -279,6 +279,7 @@ impl World {
         }
         out.footprint.regrouped.sort_unstable();
         out.footprint.regrouped.dedup();
+        self.settle_made(&saved.store, &out.footprint);
         Ok(out)
     }
 
@@ -871,6 +872,7 @@ impl World {
             *self = saved;
             return Err(e);
         }
+        self.settle_made(&saved.store, &fp);
         Ok((detached, fp))
     }
 }

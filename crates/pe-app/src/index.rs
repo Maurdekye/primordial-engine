@@ -873,7 +873,7 @@ mod tests {
         let me = MemberKey([1; 32]);
         let line = pe_seams::LineId(pe_seams::Hash([7; 32]));
         let mut w = pe_world::preset::plane_on(line, 5, pe_world::BlobStore::default(), Pos::ORIGIN);
-        w.set_member(me, pe_world::perm::EDIT);
+        w.set_member(me, pe_world::perm::EDITOR);
         w.set_frame(pe_seams::Frame(4));
         let facts =
             crate::api::Facts { world_name: "Plane".into(), line, rate: pe_seams::SimRate::DEFAULT, me: Some(me) };

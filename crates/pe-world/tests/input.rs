@@ -47,8 +47,8 @@ fn fx() -> Fx {
     let keys = TestKeys::new(1, 3);
     let (ka, kb) = (keys.key(0), keys.key(1));
     let mut w = World::new(1, BlobStore::default());
-    w.set_member(ka, perm::EDIT);
-    w.set_member(kb, perm::EDIT);
+    w.set_member(ka, perm::EDITOR);
+    w.set_member(kb, perm::EDITOR);
     for (id, owner) in [(HAND_A, ka), (HAND_B, kb)] {
         w.create(oid(id), None, owner, pe_world::GENESIS).unwrap();
         w.insert(oid(id), Transform::at(at(0.5, 0.0))).unwrap();
@@ -485,7 +485,7 @@ fn an_admitted_hand_has_the_default_strength_and_its_inputs_keep_it() {
     let keys = TestKeys::new(1, 3);
     let mut a = EntryBuilder::new(&keys, 0);
     let mut w = World::new(1, BlobStore::default());
-    let hands = w.admit(pe_world::preset::m1_line(), keys.key(0), perm::EDIT, Frame(0), Pos::ORIGIN).unwrap();
+    let hands = w.admit(pe_world::preset::m1_line(), keys.key(0), perm::EDITOR, Frame(0), Pos::ORIGIN).unwrap();
     let strength = |w: &World, h: ObjectId| w.store().get::<Hand>(h).map(|r| r.strength);
     for h in hands {
         assert_eq!(strength(&w, h), Some(DEFAULT_STRENGTH), "admitted at the default");
@@ -517,7 +517,7 @@ fn a_physical_player_s_hands_are_made_stronger() {
     let (walked, mut w) = (world(PlayerKind::Walked), world(PlayerKind::Physical));
     assert_ne!(w.root(), walked.root());
     assert_ne!(w.root_hash(pe_seams::DomainId(0)), walked.root_hash(pe_seams::DomainId(0)));
-    let hands = w.admit(pe_world::preset::m1_line(), keys.key(0), perm::EDIT, Frame(0), Pos::ORIGIN).unwrap();
+    let hands = w.admit(pe_world::preset::m1_line(), keys.key(0), perm::EDITOR, Frame(0), Pos::ORIGIN).unwrap();
     for h in hands {
         let strength = w.store().get::<Hand>(h).map(|r| r.strength);
         assert_eq!(strength, Some(pe_world::components::PHYSICAL_STRENGTH));

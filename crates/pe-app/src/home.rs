@@ -107,6 +107,9 @@ pub struct Settings {
     /// save never keeps (@design-reviewer's H1): an invite lasts until an admin removes it, across openings. Written as
     /// `invited = <hex key>,<hex key>`; a key it can't read is skipped.
     pub invited: Vec<pe_seams::MemberKey>,
+    /// Those of `invited` whom an admin invited by name, in a line of their own: `invited_by_name = <hex key>,...`. A
+    /// file from before there was one names nobody.
+    pub by_name: Vec<pe_seams::MemberKey>,
     /// The home's own network level ([`crate::address::HomeReach`]): LAN and VPN until its player chooses Anyone in the
     /// home itself. Written as `network = anyone`, only then.
     pub reach: pe_world::components::Reach,
@@ -125,6 +128,7 @@ impl Default for Settings {
             browsable: false,
             private: true,
             invited: Vec::new(),
+            by_name: Vec::new(),
             reach: pe_world::components::Reach::Lan,
             domain: None,
             other: Vec::new(),
@@ -133,6 +137,16 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// Private and the invited list, as the world takes and gives them.
+    pub fn access(&self) -> pe_world::preset::HomeAccess {
+        let (invited, by_name) = (self.invited.clone(), self.by_name.clone());
+        pe_world::preset::HomeAccess { private: self.private, invited, by_name, hold_scripts: false }
+    }
+
+    fn set_access(&mut self, a: pe_world::preset::HomeAccess) {
+        (self.private, self.invited, self.by_name) = (a.private, a.invited, a.by_name);
+    }
+
     /// The value of a key this build doesn't read itself (another module's setting), as written.
     pub fn get(&self, key: &str) -> Option<&str> {
         self.other.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
@@ -154,9 +168,11 @@ impl Settings {
             self.browsable,
             self.private
         ));
-        if !self.invited.is_empty() {
-            let keys: Vec<String> = self.invited.iter().map(|k| crate::recent::hex32(&k.0)).collect();
-            s.push_str(&format!("invited = {}\n", keys.join(",")));
+        for (name, keys) in [("invited", &self.invited), ("invited_by_name", &self.by_name)] {
+            if !keys.is_empty() {
+                let keys: Vec<String> = keys.iter().map(|k| crate::recent::hex32(&k.0)).collect();
+                s.push_str(&format!("{name} = {}\n", keys.join(",")));
+            }
         }
         if self.reach != pe_world::components::Reach::Lan {
             s.push_str(&format!("network = {}\n", self.reach.as_str()));
@@ -187,12 +203,9 @@ impl Settings {
                 "domain" => s.domain = unhex16(v),
                 "network" => s.reach = pe_world::components::Reach::parse(v).unwrap_or(s.reach),
                 "private" => s.private = v != "false",
-                "invited" => {
-                    s.invited = v
-                        .split(',')
-                        .filter_map(|k| crate::recent::unhex32(k.trim()))
-                        .map(pe_seams::MemberKey)
-                        .collect();
+                "invited" | "invited_by_name" => {
+                    let keys = v.split(',').filter_map(|k| crate::recent::unhex32(k.trim())).map(pe_seams::MemberKey);
+                    *(if k == "invited" { &mut s.invited } else { &mut s.by_name }) = keys.collect();
                 }
                 _ if !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') => {
                     s.other.push((k.into(), v.into()));
@@ -995,7 +1008,7 @@ struct Job {
     carried: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// (The Private item) `domain.toml`'s private and invited list as last written. The genesis set the world's from
     /// them, so there is no carry to wait for.
-    private: std::sync::Mutex<(bool, Vec<pe_seams::MemberKey>)>,
+    private: std::sync::Mutex<pe_world::preset::HomeAccess>,
     /// `domain.toml`'s network level as last written, and the home's own now. Never the world's: another admin's change
     /// holds for the session, not for the home.
     reach: std::sync::Mutex<pe_world::components::Reach>,
@@ -1027,7 +1040,7 @@ impl Job {
     fn save_latest(&self, why: &str) -> Result<(), String> {
         let (_, snap) = self.shared.wait_newer(0, std::time::Duration::ZERO);
         // A setting that can't be written is said too, though no object changed (@neon-reviewer).
-        let (a, b) = (self.keep_browsable(snap.browsable()), self.keep_private(snap.private(), snap.invited()));
+        let (a, b) = (self.keep_browsable(snap.browsable()), self.keep_private(snap.home_access()));
         let unkept = a.or(b).or(self.keep_reach()).map(|e| format!("Your domain's settings aren't being saved: {e}"));
         match self.save_objects(&snap, why == SESSION_END) {
             Ok(wrote) => {
@@ -1100,9 +1113,8 @@ impl Job {
 
     /// (The Private item) Writes the world's private and invited list into `domain.toml` when they differ from the
     /// file's.
-    fn keep_private(&self, private: bool, invited: Vec<pe_seams::MemberKey>) -> Option<io::Error> {
-        let now = (private, invited);
-        self.keep("private", &self.private, &crate::home::DONE, now, |s, (p, i)| (s.private, s.invited) = (p, i))
+    fn keep_private(&self, now: pe_world::preset::HomeAccess) -> Option<io::Error> {
+        self.keep("private", &self.private, &crate::home::DONE, now, Settings::set_access)
     }
 
     /// Writes the home's own network level into `domain.toml` when it differs from the file's.
@@ -1175,7 +1187,7 @@ impl Saver {
         seed: u64,
         opened: std::sync::Arc<Content>,
         browsable: (bool, std::sync::Arc<std::sync::atomic::AtomicBool>),
-        private: (bool, Vec<pe_seams::MemberKey>),
+        private: pe_world::preset::HomeAccess,
         own_reach: crate::address::HomeReach,
     ) -> std::io::Result<Saver> {
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -1325,7 +1337,7 @@ mod tests {
             writing: Default::default(),
             browsable: std::sync::Mutex::new(true),
             carried: carried.clone(),
-            private: std::sync::Mutex::new((true, Vec::new())),
+            private: std::sync::Mutex::new(Settings::default().access()),
             reach: std::sync::Mutex::new(pe_world::components::Reach::Lan),
             own_reach: std::sync::Arc::new(std::sync::Mutex::new(pe_world::components::Reach::Lan)),
             page: std::sync::OnceLock::new(),
@@ -1361,10 +1373,10 @@ mod tests {
         let (reading, begun) = std::sync::mpsc::channel();
         std::thread::scope(|t| {
             let first = t.spawn(|| {
-                job.keep("private", &job.private, &crate::home::DONE, (false, Vec::new()), |s, (p, i)| {
+                job.keep("private", &job.private, &crate::home::DONE, Default::default(), |s, to| {
                     reading.send(()).unwrap();
                     std::thread::sleep(std::time::Duration::from_millis(300));
-                    (s.private, s.invited) = (p, i);
+                    s.set_access(to);
                 })
             });
             begun.recv().unwrap();
@@ -1402,7 +1414,7 @@ mod tests {
             writing: Default::default(),
             browsable: std::sync::Mutex::new(false),
             carried: std::sync::Arc::default(),
-            private: std::sync::Mutex::new((true, Vec::new())),
+            private: std::sync::Mutex::new(Settings::default().access()),
             reach: std::sync::Mutex::new(pe_world::components::Reach::Lan),
             own_reach: std::sync::Arc::new(std::sync::Mutex::new(pe_world::components::Reach::Lan)),
             page: std::sync::OnceLock::from(page.clone()),
@@ -1421,7 +1433,7 @@ mod tests {
         let keys = pe_seams::test_util::TestKeys::new(5, 1);
         let mut author = pe_seams::test_util::EntryBuilder::new(&keys, 0);
         let mut w = pe_world::World::new(0, pe_world::BlobStore::default());
-        w.set_member(keys.key(0), pe_world::perm::EDIT | pe_world::perm::ADMIN);
+        w.set_member(keys.key(0), pe_world::perm::EDITOR | pe_world::perm::ADMIN);
         let mut run = |w: &mut pe_world::World, ops| {
             let (label, preconditions, inline, blobs) = (None, vec![], vec![], vec![]);
             let t = Transaction { inline, actor: Actor::Person, label, preconditions, ops, blobs };
@@ -2597,6 +2609,7 @@ mod tests {
             browsable: true,
             private: false,
             invited: keys.clone(),
+            by_name: vec![keys[1]],
             reach: pe_world::components::Reach::Anyone,
             domain: Some([0x5a; 16]),
             other: Vec::new(),
@@ -2613,6 +2626,7 @@ mod tests {
         let old = Settings::decode("label = \"Robin\"\nbrowsable = false\n");
         assert_eq!((old.private, old.invited.len()), (true, 0));
         let k = crate::recent::hex32(&keys[1].0);
-        assert_eq!(Settings::decode(&format!("invited = zz,{k}, 12\n")).invited, [keys[1]]);
+        let listed = Settings::decode(&format!("invited = zz,{k}, 12\n"));
+        assert_eq!((listed.invited, listed.by_name), (vec![keys[1]], vec![]), "nobody by name in an older file");
     }
 }

@@ -81,11 +81,13 @@ pub mod ids {
     pub const STANDARD: ComponentId = ComponentId(30);
     /// Registered only in a home opened without its scripts ([`ScriptsHeld`](super::ScriptsHeld)).
     pub const SCRIPTS_HELD: ComponentId = ComponentId(34);
+    /// Registered when a guest first makes something ([`Made`](super::Made)).
+    pub const MADE: ComponentId = ComponentId(35);
     /// Ids that named a component once and name none now. The list only grows: a retired id is never given to anything
     /// else, since a save may still hold its rows (3.2; `tests/saved_layouts.rs` checks it).
     pub const RETIRED: [ComponentId; 0] = [];
     /// The highest engine component id: move it when adding one.
-    pub const LAST: ComponentId = SCRIPTS_HELD;
+    pub const LAST: ComponentId = MADE;
     /// Ids below [`LAST`] given to components that haven't landed yet; each leaves the list as it lands.
     pub const RESERVED: &[ComponentId] =
         &[ComponentId(22), ComponentId(25), ComponentId(31), ComponentId(32), ComponentId(33)];
@@ -1267,6 +1269,22 @@ impl crate::World {
         self.invited_row().map_or_else(Vec::new, |(_, row)| row.keys().to_vec())
     }
 
+    /// Those of [`World::invited`] whom an admin invited by name. The rest are there because they were in the domain
+    /// when it was made Private: they may come back, but that says nothing of what they are to anybody.
+    pub fn invited_by_name(&self) -> Vec<MemberKey> {
+        self.invited_row().map_or_else(Vec::new, |(_, row)| row.by_name().collect())
+    }
+
+    /// A home's [`HomeAccess`](crate::preset::HomeAccess) as it stands now.
+    pub fn home_access(&self) -> crate::preset::HomeAccess {
+        crate::preset::HomeAccess {
+            private: self.private(),
+            invited: self.invited(),
+            by_name: self.invited_by_name(),
+            hold_scripts: false,
+        }
+    }
+
     /// The invited list's own test at this frame: true when the domain isn't Private, else whether `key` is on
     /// [`Invited`]. It isn't the whole admission rule: pe-app's (`address::WorldAccess::admits_key`) also admits the
     /// domain's admins (@coordinator-opus, 2026-12-17), and never judges a current member by the list (taking a key off
@@ -1279,20 +1297,31 @@ impl crate::World {
     /// goes on the settings object, registered then if it wasn't. `Err(Full)` if one didn't fit (those before it are
     /// added); `Err(Invalid)` without an Access row.
     ///
-    /// Not an edit: the `Invite` input's and the seeding's apply, or trusted construction (a test).
+    /// None of them is invited by name for it, and one who was stays so. Not an edit: the seeding's apply, or trusted
+    /// construction (a test).
     pub fn add_invited(&mut self, keys: impl IntoIterator<Item = MemberKey>) -> Result<bool, pe_seams::Reason> {
+        self.invite(keys, false)
+    }
+
+    /// The `Invite` input's apply: `key` is on the list by name now, whether or not it was on it. Whether that changed
+    /// anything, and the refusals, as [`World::add_invited`].
+    pub fn invite_by_name(&mut self, key: MemberKey) -> Result<bool, pe_seams::Reason> {
+        self.invite([key], true)
+    }
+
+    fn invite(&mut self, keys: impl IntoIterator<Item = MemberKey>, by_name: bool) -> Result<bool, pe_seams::Reason> {
         let id = self.settings_object().ok_or(pe_seams::Reason::Invalid { field: None })?;
         let mut row = self.invited_row().map_or_else(Invited::zeroed, |(_, r)| r);
         let (mut added, mut full) = (false, false);
         for k in keys {
-            if row.keys().contains(&k) {
-                continue;
+            if !row.keys().contains(&k) {
+                if !row.push(k) {
+                    full = true;
+                    break;
+                }
+                added = true;
             }
-            if !row.push(k) {
-                full = true;
-                break;
-            }
-            added = true;
+            added |= by_name && row.name(k);
         }
         if added {
             register_invited(&mut self.store);
@@ -1308,11 +1337,14 @@ impl crate::World {
 
     /// (The Private item) A home's Private and invited list as its `domain.toml` keeps them, set by world logic at
     /// genesis after its members are admitted (pe-app's genesis): `private` on the Access row, then on the list, when
-    /// Private, every member (the owner) first, as turning it on would, then `invited`. Not an edit: no window opens
+    /// Private, every member (the owner) first, as turning it on would, then `invited`, and `by_name` are marked as
+    /// invited by name where they are on it. Not an edit: no window opens
     /// between the home's start and its settings (@design-reviewer's M1), and the list lasts from one opening to the
     /// next (H1). Keys past [`MAX_INVITED`] are left off, never a failed opening (@design-reviewer's M1 on 53d06cdfe):
     /// members first, so the owner is always on.
-    pub fn set_home_access(&mut self, private: bool, invited: &[MemberKey]) -> Result<(), pe_seams::Reason> {
+    pub fn set_home_access(&mut self, to: &crate::preset::HomeAccess) -> Result<(), pe_seams::Reason> {
+        let crate::preset::HomeAccess { private, invited, by_name, .. } = to;
+        let private = *private;
         let id = self.settings_object().ok_or(pe_seams::Reason::Invalid { field: None })?;
         let mut access = self.access().ok_or(pe_seams::Reason::Invalid { field: None })?;
         access.private = u32::from(private);
@@ -1321,9 +1353,14 @@ impl crate::World {
         let keys = members.into_iter().chain(invited.iter().copied()).filter(|k| *k != MemberKey::LOGIC);
         let list: Vec<MemberKey> = keys.collect();
         match self.add_invited(list) {
-            Ok(_) | Err(pe_seams::Reason::Full { .. }) => Ok(()),
-            Err(e) => Err(e),
+            Ok(_) | Err(pe_seams::Reason::Full { .. }) => {}
+            Err(e) => return Err(e),
         }
+        let on = self.invited();
+        for &k in by_name.iter().filter(|k| on.contains(k)) {
+            self.invite_by_name(k)?;
+        }
+        Ok(())
     }
 
     /// Takes `key` off the invited list; whether it was on it.
@@ -1378,16 +1415,21 @@ pub const MAX_INVITED: usize = 64;
 /// several admins act at once, and a whole-row write would lose a crossing invite or bring back a key just removed):
 /// - an admin's `Invite` and `Uninvite` inputs ([`crate::input::Input`]), each applied to the row as it stands at its
 ///   frame;
-/// - an edit that turns [`Access::private`] on: its apply adds every member of that frame (@engine-architect's 1);
+/// - an edit that turns [`Access::private`] on: its apply adds every member of that frame (@engine-architect's 1), none
+///   of them by name;
 /// - a removal for cause (an admin's kick, or the game's split): pe-replica takes the key off at the removal's apply.
 ///
-/// `keys[..count]` are the invited keys, in the order they were added, no key twice; the rest are zero.
+/// `keys[..count]` are the invited keys, in the order they were added, no key twice; the rest are zero. Bit `i` of
+/// `by_name` says that an admin invited `keys[i]` by name, which is what gives a player a friend's role
+/// (@ticket:primordial-engine/guest-rights-piece-5-which-role-somebody-gets-wh); an `Invite` of a key that is on the
+/// list already sets it, nothing but the key's removal clears it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
 #[repr(C)]
 pub struct Invited {
     /// How many of `keys` are in use, at most [`MAX_INVITED`].
     pub count: u32,
     pub keys: [MemberKey; MAX_INVITED],
+    pub by_name: [u32; MAX_INVITED / 32],
 }
 
 impl Invited {
@@ -1396,7 +1438,32 @@ impl Invited {
         self.keys.get(..self.count as usize).unwrap_or(&[])
     }
 
-    /// Adds `key` at the end; false if the list is full.
+    /// The keys an admin invited by name.
+    pub fn by_name(&self) -> impl Iterator<Item = MemberKey> + '_ {
+        self.keys().iter().enumerate().filter(|&(i, _)| self.named(i)).map(|(_, &k)| k)
+    }
+
+    fn named(&self, i: usize) -> bool {
+        self.by_name[i / 32] >> (i % 32) & 1 != 0
+    }
+
+    fn set_named(&mut self, i: usize, on: bool) {
+        let bit = 1 << (i % 32);
+        self.by_name[i / 32] = if on { self.by_name[i / 32] | bit } else { self.by_name[i / 32] & !bit };
+    }
+
+    /// Marks `key` as invited by name; false if it was, or isn't on the list.
+    fn name(&mut self, key: MemberKey) -> bool {
+        match self.keys().iter().position(|&k| k == key) {
+            Some(i) if !self.named(i) => {
+                self.set_named(i, true);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Adds `key` at the end, not by name; false if the list is full.
     fn push(&mut self, key: MemberKey) -> bool {
         let n = self.keys().len();
         if n >= MAX_INVITED {
@@ -1412,6 +1479,9 @@ impl Invited {
         let n = self.keys().len();
         let Some(i) = self.keys().iter().position(|&k| k == key) else { return false };
         self.keys.copy_within(i + 1..n, i);
+        for j in i..n {
+            self.set_named(j, j + 1 < n && self.named(j + 1));
+        }
         self.keys[n - 1] = MemberKey::default();
         self.count = n as u32 - 1;
         true
@@ -1422,7 +1492,8 @@ impl Component for Invited {
     const ID: ComponentId = ids::INVITED;
     const NAME: &'static str = "Invited";
     fn fields() -> Vec<FieldDesc> {
-        fields![Invited; "count": count, U32, 1; "keys": keys, MemberKey, MAX_INVITED as u32;]
+        fields![Invited; "count": count, U32, 1; "keys": keys, MemberKey, MAX_INVITED as u32;
+            "by_name": by_name, U32, MAX_INVITED as u32 / 32;]
     }
 }
 
@@ -1487,6 +1558,32 @@ impl Component for PlayerName {
 /// Registers [`PlayerName`] in `store`'s registry.
 pub fn register_player_name(store: &mut pe_sim::SimStore) {
     store.register_engine(PlayerName::desc()).expect("the engine's PlayerName description");
+}
+
+/// How an object that a guest made is counted (world-model.md 7.8a; [`crate::guests`]). World logic writes it as the object
+/// is made; no edit and no script does, and a copy gets its own. A home saves it with the object's maker, and nothing else
+/// that is saved has it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+#[repr(C)]
+pub struct Made {
+    /// The 64 m cube of the domain it was made in: its topmost object's place, divided by 64 m and rounded down.
+    pub cube: [i64; 3],
+    /// 1 for one that stands under nothing its maker made.
+    pub thing: u8,
+    pub _pad: [u8; 7],
+}
+
+impl Component for Made {
+    const ID: ComponentId = ids::MADE;
+    const NAME: &'static str = "Made";
+    fn fields() -> Vec<FieldDesc> {
+        fields![Made; "cube": cube, I64, 3; "thing": thing, Bool, 1; "_pad": _pad, U8, 7;]
+    }
+}
+
+/// Registers [`Made`] in `store`'s registry.
+pub fn register_made(store: &mut pe_sim::SimStore) {
+    store.register_engine(Made::desc()).expect("the engine's Made description");
 }
 
 /// A member's player body (world-model.md 8.2): world logic makes it at admission in a preset with bodies, then

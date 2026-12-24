@@ -2596,6 +2596,38 @@ The user (V1): "simple protections can exist for objects the same way resonite f
   flag, so a departed owner's grab-and-push lock does not bind a shared object forever.
 - Later (M5): wearing, saving, exporting and fetching the assets of a protected object, under the same owner rule.
 
+### 7.8a Guests: whose a thing is, and how much they may make [I]
+
+The user, 2026-12-08 and 2026-12-23: whoever isn't let in as an admin may build, but not touch what others made. The
+design is @gnosarium-ux's (`guest-design-builders.md`), the limits agreed with @engine-architect; code `guests`.
+
+- **The rights** are bits of a member's role (`perm`): `EDIT` to edit at all, `OTHERS` to change what others made, `SCRIPT`
+  to commit scripts, `ADMIT` to let players in (membership's), `AGENT`. `ADMIN` holds them all, whatever bits are beside it.
+  A **guest** here is whoever lacks `OTHERS`.
+- **An object is its creator's** (7.8). What world logic made is nobody's. Without `OTHERS`, an edit is refused with
+  `NotYours { object, maker }`, naming the first object in the way, unless
+  - every object it writes, hangs elsewhere, deletes or brings back is its author's; a delete looks at the whole subtree;
+  - whatever it makes, copies or hangs elsewhere goes to the top, under an object of its author's, or under one of world
+    logic's, such as `/Spawned`.
+  **Starting, pausing and winding** what plays on an object is using it, not changing it: a write of a `Playback` that
+  is there and that keeps all but its position and whether it plays needs no right at all, `EDIT` included, of a
+  member, whoever made the object. Nor does its undo. Copying needs no more than before, and the copies are the
+  copier's. A value a player publishes for themselves on a per-player field is no change of the object. A script needs
+  `SCRIPT`, and one that is there already `OTHERS`, until a version says whose it is (logic.md).
+- **What a guest makes is counted.** Each such object gets a `Made` row (id 35), which no edit writes: the 64 m cube it was
+  made in, by its topmost object's place on the domain's own grid, and whether it is a **thing**: one that stands under
+  nothing its maker made. An object made with `OTHERS` has none.
+- **The counts are a table** (`GUESTS`): key the maker's 32 bytes or the cube's three `i64`, big-endian; value things `u32` ‖
+  parts `u32`, little-endian. They change with the rows, so counting never goes over the world, and they are values of their
+  own, so that a machine may one day hold a cube without everything in it. The table is one leaf: an edit that makes,
+  hangs elsewhere or deletes an object of a guest's copies and hashes all of it, about 50 bytes for each guest and
+  each cube with guests' things; no other edit and no frame looks at it.
+- **The limits:** 100 things and 2,000 objects for each guest; 500 and 10,000 for all of them together in one cube. An edit
+  that makes more and ends past one is refused with `GuestLimit`. A thing keeps the cube it was made in, so carrying it
+  changes nothing, and deleting it makes room there. A merge takes O's verdict on them, as on the other counts (9.3).
+- **A saved home keeps who made each object,** and a guest's cube (`savelog`). Older homes' objects are world logic's.
+  Nothing else that is saved or copied names a maker: players pass it on.
+
 ### 7.9 Scripts in the world (slice D) [I, for review: r2]
 
 logic.md's N4, N5 and N13, under @coordinator-opus's rulings (with @fable-reviewer's third shape), and @design-reviewer's and
@@ -2793,11 +2825,11 @@ an implicit **tag** component; there is no binding row and no spawn mark; compon
       changes a void).
   - **`end_frame(f)` activates, then voids** (in asset order). A pending commit with at least `q` counted
     attestations, so `F` is the `q`-th smallest counted stamp, activates at the end of `F`: the re-key below, its
-    limits judged again for the author, who must still hold `EDIT`, and then the asset's row (version = the commit,
-    the hashes, the component ids, `activate_at = F + 1`, no faulted mark, `born` copied from the current row or idle
+    limits judged again for the author, who must still hold the rights the commit took (7.8a), and then the asset's
+    row (version = the commit, the hashes, the component ids, `activate_at = F + 1`, no faulted mark, `born` copied from the current row or idle
     entry, or the domain's step at `F + 1` if there is none), so the new version runs from `F + 1`. A
     re-key now over `MAX_REKEY_ROWS`, or now losing data on an object its committer may not edit, voids the commit
-    instead, as `RekeyTooLarge` or `RekeyBlockedAtActivation`, and an author who has lost `EDIT` since the commit
+    instead, as `RekeyTooLarge` or `RekeyBlockedAtActivation`, and an author who has lost one of those since the commit
     voids it as `AuthorRevokedAtActivation`: revoking someone's rights stops their pending code too
     (@coordinator-opus). Otherwise **the shared void rule** (logic.md 6.2a item 4, for a leave and a
     failed build) voids it as `QuorumUnreachable` once its counted attestations, plus the voters at `c` who are still
@@ -3652,7 +3684,7 @@ its input; pe-physics moves it (L1's `move_player`, @vdw-physics); pe-replica's 
 - **`Input::Invite { key }` and `Input::Uninvite { key }`** (tags 12 and 13; the Private item,
   @ticket:primordial-engine/domain-setting-private-invite-only-an-invited-pl, the user's rulings of 2026-12-16): an
   admin puts a player's key on the domain's **invited list**, or takes it off. The list is engine component 18,
-  `Invited { count, keys[64] }`, on the object that carries the `Access` row (`World settings`), registered when the
+  `Invited { count, keys[64], by_name }`, on the object that carries the `Access` row (`World settings`), registered when the
   world first has one; keys in the order they were added, no key twice, at most 64 [I], never the all-zero key (world
   logic's, `Invalid`). A Private domain (app.md 4.3) admits a player who isn't a member only if its key is on it
   (`World::admits_key`, the list's own test) or it is one of the domain's admins (pe-app's
@@ -3661,7 +3693,11 @@ its input; pe-physics moves it (L1's `move_player`, @vdw-physics); pe-replica's 
     place in the agreed order, so several admins acting at once lose nothing. Two admins' invites of different keys in
     one frame both stand; a removal crossing an unrelated invite leaves the removed key off. **No edit writes the row**,
     an admin's included (`Invalid`): a whole-row write would lose a crossing invite or bring back a key just removed.
-  - An `Invite` of a key already on the list notes `NoEffect`; one past 64 is refused `Full { limit: 64 }`; an
+  - **By name** (@browser-eng's finding, 2026-12-23): bit `i` of `by_name` (two `u32`) says that an admin's `Invite` named
+    `keys[i]`. Only that gives a player a friend's role (guest rights); whoever is on the list because they were there when
+    the domain was made Private may come back and no more. An `Invite` of a key on the list without the bit sets it, the
+    seeding neither sets nor clears one, and it goes with its key [`only_an_invite_puts_a_player_on_the_list_by_name`].
+  - An `Invite` of a key already on the list by name notes `NoEffect`; one past 64 is refused `Full { limit: 64 }`; an
     `Uninvite` of a key not on it notes `NoEffect`. Only an admin's applies (`NoPermission` otherwise); a world without
     an Access row refuses an `Invite` `Invalid`. Phase 1. Neither names an object.
   - **Turning Private on seeds the list**: the apply of an edit that changes `Access.private` from 0 to 1 adds every

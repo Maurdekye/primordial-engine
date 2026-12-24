@@ -56,7 +56,7 @@ fn keys() -> TestKeys {
 /// an effect.
 fn genesis() -> World {
     let mut w = World::new(1, BlobStore::default());
-    w.set_member(keys().key(0), perm::EDIT | perm::ADMIN);
+    w.set_member(keys().key(0), perm::EDITOR | perm::ADMIN);
     w.create(oid(1), None, MemberKey([1; 32]), GENESIS).expect("floor");
     w.insert(oid(1), Transform::at(pos(0.0, -0.5, 0.0))).expect("floor transform");
     w.insert(oid(1), Body { friction: 0.6, ..Body::default() }).expect("floor body");
@@ -332,7 +332,7 @@ fn deleted_bodies_leave_the_same_roots_whichever_cuts_were_rooted() {
     let keys = keys();
     let world = || {
         let mut w = genesis();
-        w.set_member(keys.key(1), perm::EDIT);
+        w.set_member(keys.key(1), perm::EDITOR);
         for (id, x) in [(oid(2), -2.0), (oid(3), 2.0)] {
             w.create(id, None, MemberKey([1; 32]), GENESIS).expect("a ball");
             w.insert(id, Transform::at(pos(x, 6.0, 0.0))).expect("its place");
@@ -599,8 +599,8 @@ fn measure_vote_cost_in_a_stall() {
     let to: u64 = std::env::var("PE_VOTE_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(600);
     let keys = keys();
     let mut world = pe_world::preset::ball_pit(7, BlobStore::default(), Pos::ORIGIN);
-    world.set_member(keys.key(0), perm::EDIT);
-    world.set_member(keys.key(1), perm::EDIT);
+    world.set_member(keys.key(0), perm::EDITOR);
+    world.set_member(keys.key(1), perm::EDITOR);
     let ball = |i: usize| pe_world::preset::find(&world, &format!("Ball {i}")).expect("a ball");
     let balls: Vec<ObjectId> = (0..5).map(ball).collect();
     let (mut a, mut b) = (EntryBuilder::new(&keys, 0), EntryBuilder::new(&keys, 1));
@@ -861,7 +861,7 @@ fn two_members_pushing_one_ball_within_a_network_delay_both_take_effect() {
     let along_z = input(&mut b, 12, &Input::Push { object: oid(BALL), impulse: [0.0, 0.0, 1.5], at: None });
     let world = || {
         let mut w = with_hand_and_ball();
-        w.set_member(keys.key(1), perm::EDIT);
+        w.set_member(keys.key(1), perm::EDITOR);
         w
     };
     const END: u64 = 64;
@@ -937,7 +937,7 @@ fn an_author_s_check_counts_a_late_earlier_push_as_a_correction() {
     let entries = [mine.clone(), theirs.clone()];
     let world = || {
         let mut w = with_hand_and_ball();
-        w.set_member(keys.key(1), perm::EDIT);
+        w.set_member(keys.key(1), perm::EDITOR);
         w
     };
     let (mut reference, _) = reference_of(world(), &entries, 32);
@@ -986,7 +986,7 @@ fn an_author_checks_its_grab_begins_pushes_and_throws_only() {
     ];
     let world = || {
         let mut w = with_hand_and_ball();
-        w.set_member(keys.key(1), perm::EDIT);
+        w.set_member(keys.key(1), perm::EDITOR);
         w
     };
     let judged = |local: usize| {
@@ -1018,7 +1018,7 @@ fn an_author_s_check_hashes_only_what_it_touched() {
     let late = input(&mut b, 10, &Input::Push { object: oid(BALL), impulse: [0.0, 0.0, 1.5], at: None });
     let hashed = |checks: bool| {
         let mut w = with_hand_and_ball();
-        w.set_member(keys.key(1), perm::EDIT);
+        w.set_member(keys.key(1), perm::EDITOR);
         for i in 0..20 {
             w.create(oid(500 + i), None, keys.key(0), GENESIS).expect("another ball");
             w.insert(oid(500 + i), Transform::at(pos(5.0 + i as f64, 0.1, 5.0))).expect("its place");
@@ -1074,7 +1074,7 @@ fn an_admit_admits_its_key_with_its_role_and_two_hands() {
     let mut b = EntryBuilder::new(&keys, 0);
     let mut pw = PeWorld::new(genesis(), DomainId(0));
     let joiner = keys.key(1);
-    let role = perm::ADMIN | perm::EDIT | perm::AGENT;
+    let role = perm::ADMIN | perm::EDITOR | perm::AGENT;
     let first = b.next(Class::Protocol, Frame(4), pe_seams::Admit::new(joiner, role).encode());
     assert!(matches!(pw.apply(Frame(4), &first).0, Outcome::Applied { .. }));
     assert_eq!(pw.world().snapshot(Frame(4)).perms(joiner), Some(role));
@@ -1102,7 +1102,7 @@ fn an_admit_admits_its_key_with_its_role_and_two_hands() {
     assert_eq!(hands_of(&pw, second), slot(second, Frame(5), 0.6), "the next free slot, not the members' count");
 
     // A member admitted again is a returning one (F3 L3): it applies and changes nothing. A malformed one is refused.
-    let again = b.next(Class::Protocol, Frame(6), pe_seams::Admit::new(joiner, perm::EDIT).encode());
+    let again = b.next(Class::Protocol, Frame(6), pe_seams::Admit::new(joiner, perm::EDITOR).encode());
     let before = pw.world().root_hash(DomainId(0));
     assert!(matches!(pw.apply(Frame(6), &again).0, Outcome::Applied { .. }));
     assert_eq!(pw.world().root_hash(DomainId(0)), before, "a returning member changes nothing");
@@ -1123,7 +1123,7 @@ fn a_replay_that_drops_a_voided_admit_leaves_no_trace_of_it() {
     let admit = EntryBuilder::new(&keys, 1).next(
         Class::Protocol,
         Frame(10),
-        pe_seams::Admit::new(joiner, perm::ADMIN | perm::EDIT | perm::AGENT).encode(),
+        pe_seams::Admit::new(joiner, perm::ADMIN | perm::EDITOR | perm::AGENT).encode(),
     );
     let hands_of =
         |r: &ReplicaImpl<PeWorld>| r.view().objects.iter().filter(|o| o.hand_of.is_some_and(|h| h.0 == joiner)).count();
@@ -1390,7 +1390,7 @@ fn a_joiner_takes_every_world_setting_from_the_real_world_it_imports() {
     let keys = keys();
     let mut world = pe_world::preset::ball_pit_with(9, BlobStore::default(), Pos::ORIGIN, 6);
     let [left, _] =
-        world.admit(line, keys.key(0), perm::ADMIN | perm::EDIT, Frame(0), pos(0.0, 0.5, 0.0)).expect("admitted");
+        world.admit(line, keys.key(0), perm::ADMIN | perm::EDITOR, Frame(0), pos(0.0, 0.5, 0.0)).expect("admitted");
     world.set_rate(rate);
     world.set_depth_limit(12);
     world.set_gravity([0.5, -4.0, 0.25]);
@@ -3342,7 +3342,7 @@ const TOY: u128 = 62;
 fn with_bs_hand() -> World {
     let mut w = with_hand_and_ball();
     let b = keys().key(1);
-    w.set_member(b, perm::EDIT);
+    w.set_member(b, perm::EDITOR);
     w.create(oid(B_HAND), None, b, GENESIS).expect("B's hand");
     w.insert(oid(B_HAND), Transform::at(pos(2.0, 0.1, 0.0))).expect("its transform");
     w.insert(oid(B_HAND), Hand { owner: b, ..Hand::default() }).expect("its row");
@@ -3469,7 +3469,7 @@ fn a_silence_vote_is_nothing_in_the_world_and_the_first_departure_takes_the_hand
     // The rejoin, once the departure applied: fresh hands from the `Admit`'s frame, none of the old.
     let mut pw = PeWorld::new(with_bs_hand(), DomainId(0));
     assert!(matches!(pw.apply(Frame(10), &departed).0, Outcome::Applied { .. }));
-    let again = a.next(Class::Protocol, Frame(15), pe_seams::Admit::new(b_key, perm::EDIT).encode());
+    let again = a.next(Class::Protocol, Frame(15), pe_seams::Admit::new(b_key, perm::EDITOR).encode());
     assert!(matches!(pw.apply(Frame(15), &again).0, Outcome::Applied { .. }));
     let mut hands: Vec<ObjectId> = pw.hands().into_iter().filter(|h| h.owner == b_key).map(|h| h.hand).collect();
     hands.sort_by_key(|id| id.to_u128());
@@ -5056,7 +5056,7 @@ mod frame_sigs {
         let keys = TestKeys::new(9, CHAINS);
         let mut world = genesis();
         for i in 0..CHAINS {
-            world.set_member(keys.key(i as usize), perm::EDIT);
+            world.set_member(keys.key(i as usize), perm::EDITOR);
         }
         let to = 300 * N + 8;
         let mut s = Source::default();
@@ -5126,8 +5126,8 @@ fn a_publish_s_feed_row_is_a_write_of_its_object() {
     let keys = TestKeys::new(1, 3);
     let (ka, kb) = (keys.key(0), keys.key(1));
     let mut w = World::new(1, BlobStore::default());
-    w.admit(pe_world::preset::m1_line(), ka, perm::ADMIN | perm::EDIT, Frame(0), Pos::ORIGIN).unwrap();
-    w.admit(pe_world::preset::m1_line(), kb, perm::EDIT, Frame(0), Pos::ORIGIN).unwrap();
+    w.admit(pe_world::preset::m1_line(), ka, perm::ADMIN | perm::EDITOR, Frame(0), Pos::ORIGIN).unwrap();
+    w.admit(pe_world::preset::m1_line(), kb, perm::EDITOR, Frame(0), Pos::ORIGIN).unwrap();
     let lamp = oid(10);
     w.create(lamp, None, ka, GENESIS).unwrap();
     w.insert(lamp, Transform::at(pos(0.0, 2.0, 0.0))).unwrap();
@@ -5172,7 +5172,7 @@ fn written_since_reports_a_second_write_to_a_stale_record() {
     let (x, y) = (oid(30), oid(31));
     let mut w = World::new(1, BlobStore::default());
     let a = keys.key(0);
-    w.admit(pe_world::preset::m1_line(), a, perm::ADMIN | perm::EDIT, Frame(0), Pos::ORIGIN).unwrap();
+    w.admit(pe_world::preset::m1_line(), a, perm::ADMIN | perm::EDITOR, Frame(0), Pos::ORIGIN).unwrap();
     w.create(x, None, a, GENESIS).unwrap();
     w.create(y, None, a, GENESIS).unwrap();
     let mut pw = PeWorld::new(w, DomainId(0));
@@ -5220,7 +5220,7 @@ fn owner_walk_tests() {
     let (p, x, y) = (oid(20), oid(21), oid(22));
     let mut w = World::new(1, BlobStore::default());
     let a = keys.key(0);
-    w.admit(pe_world::preset::m1_line(), a, perm::ADMIN | perm::EDIT, Frame(0), Pos::ORIGIN).unwrap();
+    w.admit(pe_world::preset::m1_line(), a, perm::ADMIN | perm::EDITOR, Frame(0), Pos::ORIGIN).unwrap();
     w.create(p, None, a, GENESIS).unwrap();
     w.create(x, Some(p), a, GENESIS).unwrap();
     w.create(y, Some(p), a, GENESIS).unwrap();

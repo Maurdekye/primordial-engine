@@ -16,7 +16,7 @@ fn cut(target: &World) -> Cut {
 
 fn pit() -> World {
     let mut w = ball_pit(4, BlobStore::default(), Pos::ORIGIN);
-    w.admit(w.line(), MemberKey([5; 32]), perm::ADMIN | perm::EDIT, Frame(0), Pos::ORIGIN).unwrap();
+    w.admit(w.line(), MemberKey([5; 32]), perm::ADMIN | perm::EDITOR, Frame(0), Pos::ORIGIN).unwrap();
     w
 }
 

@@ -1489,6 +1489,8 @@ impl World {
                 Arc::make_mut(&mut self.modules).get_mut(&asset).expect("present").faulted = Some((frame, code));
             }
         }
+        self.remark_made(&report.orphaned);
+        self.settle_guests(&start, report.removed.iter().chain(&report.orphaned).chain(&fp.created).copied());
         fp.removed.extend(report.removed.iter().filter(|o| start.has::<Body>(**o)).copied());
         for &o in &report.orphaned {
             fp.reparented.push((o, true));

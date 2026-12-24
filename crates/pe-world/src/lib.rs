@@ -23,6 +23,7 @@ pub mod edit;
 pub mod file;
 pub mod fingers;
 mod follow;
+pub mod guests;
 mod import;
 pub mod inline;
 pub mod input;

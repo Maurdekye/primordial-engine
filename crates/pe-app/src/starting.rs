@@ -377,7 +377,7 @@ mod tests {
             order.sort_by_key(|&i| keys.key(i));
             let mut w = World::new(1, BlobStore::default());
             for &i in &order[..members] {
-                w.set_member(keys.key(i), perm::EDIT);
+                w.set_member(keys.key(i), perm::EDITOR);
             }
             let archive = pack_source(&[("src/lib.rs", b"// a saved script\n".as_slice())]).unwrap();
             let source = w.blobs().put(&archive);

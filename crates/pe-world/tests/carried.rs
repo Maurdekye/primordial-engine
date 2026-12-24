@@ -34,7 +34,7 @@ fn fx() -> Fx {
     let keys = TestKeys::new(1, 2);
     let world = || {
         let mut w = World::new(1, BlobStore::default());
-        w.set_member(keys.key(0), perm::EDIT);
+        w.set_member(keys.key(0), perm::EDITOR);
         w
     };
     Fx { keys: EntryBuilder::new(&keys, 0), a: world(), b: world() }

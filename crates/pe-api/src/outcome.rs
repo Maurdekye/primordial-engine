@@ -589,8 +589,8 @@ mod tests {
     /// [`world`], with `more` done to it before its snapshot.
     fn world_with(more: impl FnOnce(&mut World)) -> (Arc<WorldSnapshot>, WorldView) {
         let mut w = World::new(1, BlobStore::default());
-        w.set_member(ALICE, perm::EDIT);
-        w.set_member(BOB, perm::EDIT);
+        w.set_member(ALICE, perm::EDITOR);
+        w.set_member(BOB, perm::EDITOR);
         for (n, name, parent) in [
             (10u128, "Table", None),
             (20, "Lamp", Some(10)),

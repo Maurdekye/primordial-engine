@@ -340,7 +340,7 @@ mod tests {
         let mut w = pe_world::World::new(1, pe_world::BlobStore::default());
         // Two voters, so the commit waits for the second.
         for k in 0..2 {
-            w.set_member(keys.key(k), perm::EDIT);
+            w.set_member(keys.key(k), perm::EDITOR);
         }
         let me = keys.key(1);
         let facts = crate::api::Facts {

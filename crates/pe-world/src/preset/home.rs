@@ -96,7 +96,7 @@ pub fn home_on(line: LineId, seed: u64, blobs: BlobStore, origin: Pos, content: 
     let tx = scenery(&blobs, origin, floor_top(content), ground_y(content));
     let scenery = scenery_ids().to_vec();
     debug_assert_eq!(tx.ops.len(), scenery.len());
-    w.set_member(MemberKey::LOGIC, perm::EDIT);
+    w.set_member(MemberKey::LOGIC, perm::EDITOR);
     let made = w.apply_unsent(Frame(0), &draft, &tx, &scenery);
     assert!(made.is_ok(), "the home's scenery was refused: {made:?}");
     w.set_steps_before(content.steps);

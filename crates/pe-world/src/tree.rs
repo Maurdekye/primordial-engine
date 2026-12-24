@@ -60,7 +60,9 @@ pub mod table {
     pub const FEED: u8 = 10;
     /// Pinned cycle breaks (logic.md 3.5).
     pub const CYCLE_PINS: u8 = 11;
-    pub const COUNT: usize = 12;
+    /// How much guests have made (7.8a).
+    pub const GUESTS: u8 = 12;
+    pub const COUNT: usize = 13;
 }
 
 /// One table: its entries as (key bytes, value bytes), in key order.
@@ -105,6 +107,8 @@ pub const TABLE_SIDES: [TableSide; table::COUNT] = [
     // FEED: object ‖ component ‖ field ‖ member.
     TableSide::Object(key_object),
     // CYCLE_PINS: script asset ‖ component ‖ system and field names.
+    TableSide::NoObject,
+    // GUESTS: a maker, or a cube. Whatever takes over objects settles it (`World::settle_guests`).
     TableSide::NoObject,
 ];
 
@@ -984,6 +988,7 @@ impl World {
             table::LINES => e = self.branch.entries(),
             table::FIELD_MODES => e = self.per_player.mode_entries(),
             table::CYCLE_PINS => e = crate::cycle_pins::entries(&self.cycle_pins),
+            table::GUESTS => e = self.guests.entries(),
             _ => {}
         }
         e.sort();

@@ -50,8 +50,8 @@ fn keys() -> TestKeys {
 fn genesis() -> World {
     let keys = keys();
     let mut w = World::new(1, BlobStore::default());
-    w.set_member(keys.key(0), perm::ADMIN | perm::EDIT);
-    w.set_member(keys.key(1), perm::EDIT);
+    w.set_member(keys.key(0), perm::ADMIN | perm::EDITOR);
+    w.set_member(keys.key(1), perm::EDITOR);
     w.create(oid(1), None, MemberKey([1; 32]), GENESIS).expect("floor");
     w.insert(oid(1), Transform::at(pos(0.0, -0.5, 0.0))).expect("floor transform");
     w.insert(oid(1), Body { friction: 0.6, ..Body::default() }).expect("floor body");
@@ -224,7 +224,7 @@ fn a_kicked_keys_entries_in_the_kicks_frame_apply_by_their_place() {
 #[test]
 fn the_worlds_members_and_the_fold_agree_at_every_frame_and_place() {
     let keys = keys();
-    let roles = [perm::ADMIN | perm::EDIT, perm::EDIT];
+    let roles = [perm::ADMIN | perm::EDITOR, perm::EDITOR];
     let mut returns = [0; 2];
     // Few returns find their player and an admin still in, so many streams.
     for seed in 1..=200u64 {
@@ -335,7 +335,7 @@ fn a_forged_admin_claim_applies_as_its_authors_leave_at_its_place() {
     // Twin: B admits C as an admin. C gets no row, and B is out.
     let mut b2 = EntryBuilder::new(&keys, 1);
     let grant =
-        b2.next(Class::Protocol, Frame(4), pe_seams::Admit::new(keys.key(2), perm::ADMIN | perm::EDIT).encode());
+        b2.next(Class::Protocol, Frame(4), pe_seams::Admit::new(keys.key(2), perm::ADMIN | perm::EDITOR).encode());
     let r = replayed(std::slice::from_ref(&grant), 12);
     assert!(forged(&r, &grant, keys.key(1)), "the forged Admit: {:?}", r.outcome(&grant.id()));
     assert_eq!(members_of(r.world().world()).into_keys().collect::<Vec<_>>(), vec![keys.key(0)], "no C, no B");
@@ -364,7 +364,7 @@ fn an_admit_whose_spawn_fails_still_records_the_member_as_the_fold_does() {
     let keys = keys();
     let mut a = EntryBuilder::new(&keys, 0);
     let d = keys.key(3);
-    let admit = a.next(Class::Protocol, Frame(4), pe_seams::Admit::new(d, perm::EDIT).encode());
+    let admit = a.next(Class::Protocol, Frame(4), pe_seams::Admit::new(d, perm::EDITOR).encode());
     let mut world = genesis();
     let taken = ObjectId::hand(admit.entry.line, d, 0, Frame(4));
     world.create(taken, None, MemberKey([1; 32]), GENESIS).expect("an object at the joiner's first hand id");
@@ -382,7 +382,7 @@ fn an_admit_whose_spawn_fails_still_records_the_member_as_the_fold_does() {
         "applied, without hands: {:?}",
         r.outcome(&admit.id())
     );
-    assert_eq!(members_of(r.world().world()).get(&d), Some(&perm::EDIT), "the member is recorded");
+    assert_eq!(members_of(r.world().world()).get(&d), Some(&perm::EDITOR), "the member is recorded");
     let mut fold = Membership::at(Frame(0), members_of(&world));
     fold.insert(&admit);
     assert_eq!(fold.takes_effect(&admit), Some(true), "the fold counts an admin's Admit of a non-member");
@@ -404,14 +404,14 @@ fn an_admit_past_the_cap_is_refused_full_as_the_fold_voids_it() {
             a.next(
                 Class::Protocol,
                 Frame(2),
-                pe_seams::Admit::new(MemberKey([0x40 + i as u8; 32]), perm::EDIT).encode(),
+                pe_seams::Admit::new(MemberKey([0x40 + i as u8; 32]), perm::EDITOR).encode(),
             )
         })
         .collect();
     let extra = MemberKey([0x7f; 32]);
-    let over = a.next(Class::Protocol, Frame(3), pe_seams::Admit::new(extra, perm::EDIT).encode());
+    let over = a.next(Class::Protocol, Frame(3), pe_seams::Admit::new(extra, perm::EDITOR).encode());
     let left = b.next(Class::Protocol, Frame(4), Bytes::from_static(pe_seams::LEAVE));
-    let again = a.next(Class::Protocol, Frame(5), pe_seams::Admit::new(extra, perm::EDIT).encode());
+    let again = a.next(Class::Protocol, Frame(5), pe_seams::Admit::new(extra, perm::EDITOR).encode());
     let mut fold = Membership::at(Frame(0), members_of(&world));
     let mut pw = PeWorld::new(world, DomainId(0));
     let mut by_frame: BTreeMap<u64, Vec<SignedEntry>> = BTreeMap::new();

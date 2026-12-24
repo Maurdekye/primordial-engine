@@ -107,12 +107,16 @@ pub enum Caps {
 
 impl Caps {
     /// The cap verdict O gave an entry, for its attempts in W: `Refuse` with O's reason if O refused it on a count
-    /// (the shape limit, the script limit, or `TooLarge`, which the tombstones table's size can decide; 9.3), else
+    /// (the shape limit, the script limit, a guest's limit, or `TooLarge`, which the tombstones table's size can decide; 9.3), else
     /// `Exempt`.
     pub fn of(outcome: &Outcome) -> Caps {
         match outcome {
             Outcome::Refused {
-                reason: r @ (Reason::TooManyShapes { .. } | Reason::TooManyScripts { .. } | Reason::TooLarge { .. }),
+                reason:
+                    r @ (Reason::TooManyShapes { .. }
+                    | Reason::TooManyScripts { .. }
+                    | Reason::GuestLimit { .. }
+                    | Reason::TooLarge { .. }),
                 ..
             } => Caps::Refuse(r.clone()),
             _ => Caps::Exempt,
@@ -186,6 +190,12 @@ struct Cx<'a> {
     registered: Option<Vec<pe_sim::ComponentDesc>>,
     /// The per-player modes its `Register` declared (logic.md 7.4).
     declared: Vec<crate::per_player::Declared>,
+    /// The author may edit ([`perm::EDIT`]); without it, only press Play (7.8a).
+    edit: bool,
+    /// The author may change what others made ([`perm::OTHERS`]); without it, only what is theirs (7.8a).
+    others: bool,
+    /// The author may commit scripts ([`perm::SCRIPT`]).
+    scripts: bool,
 }
 
 impl Cx<'_> {
@@ -238,6 +248,11 @@ fn row_undo(op: &Op, id: ObjectId, c: ComponentId) -> bool {
     }
 }
 
+/// `object`, made by `maker`, is `author`'s to change.
+fn made_by(author: MemberKey, object: ObjectId, maker: MemberKey) -> Result<(), Reason> {
+    if maker == author { Ok(()) } else { Err(Reason::NotYours { object, maker }) }
+}
+
 fn version(entry: EntryRef, op: u32) -> Version {
     Version { entry, op }
 }
@@ -247,9 +262,9 @@ fn from_row_version(v: RowVersion) -> Version {
 }
 
 /// Components no edit may write (7.6 step 4): the hierarchy, derived physics state, and what only its owner's inputs
-/// change (hands, player bodies and players' names).
+/// change (hands, player bodies and players' names), and how much a guest made.
 fn edit_writable(c: ComponentId) -> bool {
-    ![ComponentId::NODE, ids::BODY_STATE, ids::HAND, ids::PLAYER, ids::PLAYER_NAME].contains(&c)
+    ![ComponentId::NODE, ids::BODY_STATE, ids::HAND, ids::PLAYER, ids::PLAYER_NAME, ids::MADE].contains(&c)
 }
 
 /// A hand's own rows an edit can't write or remove, though another object's it may: the ones that place it or make
@@ -498,8 +513,17 @@ impl World {
         if removes && tx.ops.len() != 1 {
             return Err((None, invalid()));
         }
-        if !attest && !self.permits(src.author, perm::EDIT) {
-            return Err((None, Reason::NoPermission));
+        // A member without `EDIT` may still press Play on what is there (7.8a): each op is judged by `write_row`.
+        let edit = self.permits(src.author, perm::EDIT);
+        if !attest && !edit {
+            let press = |o: &Op| match o {
+                Op::SetRow { id: Target::Existing(_), row } => row.component == ids::PLAYBACK,
+                Op::SetField { id: Target::Existing(_), component, .. } => *component == ids::PLAYBACK,
+                _ => false,
+            };
+            if self.role_of(src.author).is_none() || tx.ops.is_empty() || !tx.ops.iter().all(press) {
+                return Err((None, Reason::NoPermission));
+            }
         }
         for (i, p) in tx.preconditions.iter().enumerate() {
             self.check(i as u32, p).map_err(|r| (None, r))?;
@@ -562,6 +586,9 @@ impl World {
             script,
             registered: None,
             declared: Vec::new(),
+            edit,
+            others: self.may_change_others(src.author),
+            scripts: src.author.is_logic() || self.permits(src.author, perm::SCRIPT),
         };
         let mut work = self.clone_recording();
         work.store.begin_node_log();
@@ -680,6 +707,19 @@ impl World {
             }
             Caps::Judge | Caps::Exempt => {}
             Caps::Refuse(reason) => return Err((None, reason.clone())),
+        }
+        // What guests made (7.8a): the new objects are marked, and the counts follow. The limits are counts too, so a
+        // merge's re-apply takes O's verdict on them.
+        if !cx.others {
+            work.mark_made(&cx.created);
+            cx.fp.rows.extend(cx.created.iter().filter(|&&id| work.store.exists(id)).map(|&id| (id, ids::MADE)));
+        }
+        work.settle_made(&self.store, &cx.fp);
+        if !cx.others
+            && matches!(self.caps, Caps::Judge)
+            && let Some(reason) = work.past_guest_limit(self, src.author, &cx.fp)
+        {
+            return Err((None, reason));
         }
         // Templates (`crate::templates`): an edit that makes a held object inert or live is refused, as an edit of a
         // held object's parent is (7.2); the first such claim in object order names the holder.
@@ -856,6 +896,41 @@ impl World {
         }
     }
 
+    /// Whether the author may change object `id` (7.8a).
+    fn theirs(&self, cx: &Cx, id: ObjectId) -> Result<(), Reason> {
+        if cx.others { Ok(()) } else { made_by(cx.author, id, self.store.node(id).creator) }
+    }
+
+    /// Whether writing `bytes` as row `c` of `id` only starts, stops or winds what plays there: using it, as a press of a
+    /// button is, so every member may do it on anyone's object, without `EDIT` too (7.8a). The row must be there, and keep everything
+    /// but its position and whether it plays; the anchor is the world's own at every write.
+    fn only_plays(&self, id: ObjectId, c: ComponentId, bytes: &[u8]) -> bool {
+        if c != ids::PLAYBACK {
+            return false;
+        }
+        let (Some(was), Some(p)) = (self.store.get::<Playback>(id), read_pod::<Playback>(bytes)) else { return false };
+        p == Playback { position: p.position, anchor: p.anchor, playing: p.playing, ..*was }
+    }
+
+    /// Whether the author may put something under `parent` (7.8a): at the top, under what is theirs, or under what world
+    /// logic made, such as the folder new things go in.
+    fn their_place(&self, cx: &Cx, parent: Option<ObjectId>) -> Result<(), Reason> {
+        match parent {
+            Some(p) if !cx.others => {
+                let maker = self.store.node(p).creator;
+                if maker.is_logic() { Ok(()) } else { made_by(cx.author, p, maker) }
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether the author may change script `asset`, or add one if there is none yet (7.8a): with [`perm::SCRIPT`], and
+    /// one that is there only with [`perm::OTHERS`], since a version doesn't say yet whose it is.
+    fn their_script(&self, cx: &Cx, asset: &AssetId) -> Result<(), Reason> {
+        let new = self.data_of(asset).is_none() && self.pending_of(asset).is_none();
+        if cx.scripts && (cx.others || new) { Ok(()) } else { Err(Reason::NoPermission) }
+    }
+
     fn op(&mut self, cx: &mut Cx, i: u32, op: &Op) -> Result<(), Reason> {
         match op {
             Op::Create { new, parent, index, rows } => self.op_create(cx, i, *new, *parent, *index, rows),
@@ -881,19 +956,23 @@ impl World {
             }
             Op::RemoveRow { id, component, instance, tag } => {
                 let id = self.live(cx, *id)?;
+                self.theirs(cx, id)?;
                 self.op_remove_row(cx, i, id, *component, *instance, *tag)
             }
             Op::Reparent { id, parent, index, keep_world } => {
                 let id = self.live(cx, *id)?;
+                self.theirs(cx, id)?;
                 self.op_reparent(cx, i, id, *parent, *index, *keep_world)
             }
             Op::Copy { source, new, parent, index, size } => self.op_copy(cx, i, *source, *new, *parent, *index, *size),
             Op::Undelete { id } => self.op_undelete(cx, i, *id),
             Op::SetFieldMode { id, component, field, mode } => {
                 let id = self.live(cx, *id)?;
+                self.theirs(cx, id)?;
                 self.op_set_field_mode(cx, id, *component, *field, *mode)
             }
             Op::SetCycleBreak { script, system, component, field, pin } => {
+                self.their_script(cx, script)?;
                 self.op_set_cycle_break(cx, *script, system, *component, field.as_deref(), *pin)
             }
             Op::Register { components, modes } => {
@@ -923,9 +1002,13 @@ impl World {
                     local: *local,
                 };
                 let (asset, _) = cx.script.ok_or_else(invalid)?;
+                self.their_script(cx, &asset)?;
                 self.op_commit(cx, i, asset, *base, row)
             }
-            Op::RemoveScript { script, base } => self.op_remove_script(cx, i, *script, *base),
+            Op::RemoveScript { script, base } => {
+                self.their_script(cx, script)?;
+                self.op_remove_script(cx, i, *script, *base)
+            }
             Op::AttestBuild { script, version, module } => self.op_attest(cx, *script, *version, *module),
             Op::BuildFailed { script, version, reason, module, .. } => {
                 self.op_build_failed(cx, *script, *version, *reason, *module)
@@ -1050,11 +1133,14 @@ impl World {
     }
 
     /// Makes `p` asset `a`'s current version at the end of `frame` (`F`): the re-key of 7.9, judged again now for
-    /// its author, then the row, which runs from `frame + 1`. All or nothing: an author who no longer holds `EDIT`,
+    /// its author, then the row, which runs from `frame + 1`. All or nothing: an author who may no longer change it,
     /// or a re-key that is now blocked or too large, voids the commit instead; a block names its objects.
     fn activate(&mut self, a: AssetId, p: &PendingCommit, frame: Frame) -> ActivationResult {
-        // An author whose `EDIT` was revoked since the commit: their pending code stops too.
-        if !self.permits(p.author, perm::EDIT) {
+        // An author who has lost a right that the commit took (`their_script`): their pending code stops too.
+        // The idle entry a first version makes for itself isn't a script that was there.
+        let there = self.module_of(&a).is_some() || self.idle_of(&a).is_some_and(|i| i.version != p.version);
+        let rights = perm::EDIT | perm::SCRIPT | if there { perm::OTHERS } else { 0 };
+        if !self.permits(p.author, rights) {
             return Err((VoidKind::AuthorRevokedAtActivation, None));
         }
         let (report, _) = self.move_to_version(&a, p.v(), &p.components, &p.modes, p.author, p.version)?;
@@ -1340,6 +1426,7 @@ impl World {
             }
         };
         self.not_into_body(parent)?;
+        self.their_place(cx, parent)?;
         let v = version(cx.entry, i);
         self.create_at(id, parent, index.map(|x| x as usize), cx.author, v).map_err(|e| match e {
             WorldError::TooDeep { object, limit } => too_deep(object, limit),
@@ -1398,6 +1485,9 @@ impl World {
         // as it is no edit's to copy (7.5; @coordinator-opus).
         if let Some(c) = doomed.iter().find_map(|&d| self.placed_by_logic(d)) {
             return Err(invalid_field(c, u32::MAX));
+        }
+        for &d in &doomed {
+            self.theirs(cx, d)?;
         }
         // A hold by anyone but the author refuses the delete (7.2). The author's own holds end with it, so a player
         // can delete what they hold without letting go first (@coordinator-opus, option (b)).
@@ -1511,6 +1601,7 @@ impl World {
             }
         };
         self.not_into_body(parent)?;
+        self.their_place(cx, parent)?;
         if let Some(p) = parent
             && depth(&self.store, p) + 1 + self.height(src) > self.depth_limit
         {
@@ -1534,7 +1625,7 @@ impl World {
                 (self.store.parent(x).and_then(|q| map.get(&q).copied()), None)
             };
             self.create_at(id, p, at, cx.author, v).map_err(|_| invalid())?;
-            let skip = |c: ComponentId| c == ComponentId::NODE || c == ids::BODY_STATE || self.is_marks(c);
+            let skip = |c| [ComponentId::NODE, ids::BODY_STATE, ids::MADE].contains(&c) || self.is_marks(c);
             let copied: Vec<ComponentId> = registry.iter().map(|d| d.id()).filter(|&c| !skip(c)).collect();
             for c in copied {
                 // A song's copy goes on in step with it, or from its stored place if the source is only stored (3.2).
@@ -1599,6 +1690,11 @@ impl World {
             if let Some(v) = kids.get_mut(&x) {
                 v.sort_unstable();
                 stack.extend(v.iter().rev().map(|&(_, c)| c));
+            }
+        }
+        if !cx.others {
+            for x in &order {
+                made_by(cx.author, *x, self.tombstones[x].node.creator)?;
             }
         }
         let parent = root.parent.filter(|&p| self.store.exists(p));
@@ -1832,6 +1928,12 @@ impl World {
             && let Some(claim) = self.claim_of(id)
         {
             return Err(Reason::Held { by: claim.member });
+        }
+        if !creating && !self.only_plays(id, c, bytes) {
+            if !cx.edit {
+                return Err(Reason::NoPermission);
+            }
+            self.theirs(cx, id)?;
         }
         if c == ids::PROTECTION {
             let p: Protection = read_pod(bytes).ok_or_else(|| invalid_field(c, 0))?;
@@ -2197,6 +2299,7 @@ impl World {
             }
         };
         self.not_into_body(parent)?;
+        self.their_place(cx, parent)?;
         if let Some(p) = parent {
             if self.store.is_ancestor_or_self(id, p) {
                 return Err(Reason::Cycle);

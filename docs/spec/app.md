@@ -1978,7 +1978,8 @@ joinable server. no more join codes"), with U4 (manual IP, favourites and LAN on
     - **A home starts Private** (the user's 2 b): `domain.toml` has `private = true` for a new home, and a file written
       before the setting existed reads as Private too (@coordinator-opus, 2026-12-17; nothing recorded who played
       there before, so only the owner is invited). The home's invited list lives in `domain.toml` too (`invited =
-      <hex key>,...`), since the `World settings` root is scenery the save never keeps. Both go into the home's genesis,
+      <hex key>,...`, and in `invited_by_name` those an admin invited by name; an older file names nobody), since the
+      `World settings` root is scenery the save never keeps. Both go into the home's genesis,
       set by world logic after its members are admitted (pe-world `m1_session_home`), so the home is never open before
       its setting and an invite lasts across openings (@design-reviewer's H1 and M1). The saver writes a change to
       either back.

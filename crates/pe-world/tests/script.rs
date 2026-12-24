@@ -132,8 +132,8 @@ struct Fx {
 fn fx() -> Fx {
     let keys = TestKeys::new(1, 3);
     let mut w = World::new(1, BlobStore::default());
-    w.set_member(keys.key(0), perm::EDIT);
-    w.set_member(keys.key(1), perm::EDIT);
+    w.set_member(keys.key(0), perm::EDITOR);
+    w.set_member(keys.key(1), perm::EDITOR);
     w.create(oid(LAMP), None, keys.key(0), pe_world::GENESIS).unwrap();
     w.insert(oid(LAMP), Transform::at(Pos::ORIGIN)).unwrap();
     w.create(oid(HAND), None, keys.key(0), pe_world::GENESIS).unwrap();
@@ -1050,17 +1050,46 @@ fn a_rekey_blocked_by_the_time_of_activation_voids_the_commit() {
     assert_eq!(row(&f.w, blink(1).id()), Some(f32s(&[2.0, 0.5])), "nothing re-keyed");
 }
 
-/// An author whose `EDIT` is revoked between the commit and `F`: the commit is voided at `F`, the old version
-/// stays (@coordinator-opus).
+/// An author who loses a right between the commit and `F` that it took, any one of the three: the commit is voided at
+/// `F`, the old version stays (@coordinator-opus). Other rights don't matter.
 #[test]
 fn an_author_revoked_before_activation_voids_the_commit() {
+    for left in [perm::AGENT, perm::EDIT | perm::OTHERS, perm::EDIT | perm::SCRIPT, perm::SCRIPT | perm::OTHERS] {
+        revoked_to(left);
+    }
+    // A new script takes no right to change what others made.
+    let mut f = fx();
+    let t = first(2, 1);
+    ok(&run(&mut f.w, &mut f.a, &t));
+    f.w.set_member(pe_seams::test_util::TestKeys::new(1, 3).key(0), perm::EDIT | perm::SCRIPT);
+    ok(&run(&mut f.w, &mut f.b, &attest_of(&t)));
+    let end = f.w.end_frame(Frame(1));
+    assert!(end.voided.is_empty() && end.activated.len() == 1, "{end:?}");
+
+    // One that never ran but left data on an object is there: the next version takes it over.
+    let mut f = fx();
+    let t = first(2, 1);
+    ok(&run(&mut f.w, &mut f.a, &t));
+    ok(&run(&mut f.w, &mut f.a, &tx(vec![set(LAMP, blink(2).id(), f32s(&[2.0, 0.5, 1.0]))])));
+    ok(&run(&mut f.w, &mut f.b, &failed_of(&t, BuildFailure::Compile)));
+    assert_eq!(f.w.end_frame(Frame(1)).voided.len(), 1);
+    let again = stamped(commit(asset(), None, 1, 1), 2);
+    ok(&run_at(&mut f.w, &mut f.a, &again, 2));
+    f.w.set_member(pe_seams::test_util::TestKeys::new(1, 3).key(0), perm::EDIT | perm::SCRIPT);
+    ok(&run_at(&mut f.w, &mut f.b, &attest_of(&again), 2));
+    let pv = f.w.pending()[&asset()].version;
+    assert_eq!(f.w.end_frame(Frame(2)).voided, vec![void(pv, VoidKind::AuthorRevokedAtActivation, None, vec![])]);
+    assert_eq!(row(&f.w, blink(2).id()), Some(f32s(&[2.0, 0.5, 1.0])), "its data stays as it was");
+}
+
+fn revoked_to(left: u32) {
     let mut f = fx();
     with_v1(&mut f);
     let base = f.w.modules()[&asset()].version;
     let t = commit(asset(), Some(base), 2, 1);
     ok(&run(&mut f.w, &mut f.a, &t));
     let ka = pe_seams::test_util::TestKeys::new(1, 3).key(0);
-    f.w.set_member(ka, perm::AGENT);
+    f.w.set_member(ka, left);
     ok(&run(&mut f.w, &mut f.b, &attest_of(&t)));
     let pv = f.w.pending()[&asset()].version;
     assert_eq!(f.w.end_frame(Frame(1)).voided, vec![void(pv, VoidKind::AuthorRevokedAtActivation, None, vec![])]);
@@ -1133,7 +1162,7 @@ fn across_a_3_to_2_leave_the_leavers_attestation_counts_and_a_reachable_quorum_s
     assert_eq!(quorum(3), 2);
     // The leaver attested before leaving: the commit activates at the frame's end.
     let mut f = fx();
-    f.w.set_member(kc, perm::EDIT);
+    f.w.set_member(kc, perm::EDITOR);
     with_v1(&mut f);
     let base = f.w.modules()[&asset()].version;
     let t = commit(asset(), Some(base), 2, 1);
@@ -1144,7 +1173,7 @@ fn across_a_3_to_2_leave_the_leavers_attestation_counts_and_a_reachable_quorum_s
     assert_ne!(f.w.modules()[&asset()].version, base);
     // The leaver had not attested, but C still can: pending until C attests, then it activates.
     let mut f = fx();
-    f.w.set_member(kc, perm::EDIT);
+    f.w.set_member(kc, perm::EDITOR);
     with_v1(&mut f);
     let base = f.w.modules()[&asset()].version;
     let t = commit(asset(), Some(base), 2, 1);
@@ -1244,7 +1273,7 @@ fn a_failure_is_one_per_voter_superseded_by_a_success_and_refused_after_one() {
     let keys = TestKeys::new(1, 3);
     let kc = keys.key(2);
     let mut f = fx();
-    f.w.set_member(kc, perm::EDIT);
+    f.w.set_member(kc, perm::EDITOR);
     with_v1(&mut f);
     let base = f.w.modules()[&asset()].version;
     let t = commit(asset(), Some(base), 2, 1);
@@ -1283,7 +1312,7 @@ fn a_failure_is_one_per_voter_superseded_by_a_success_and_refused_after_one() {
     let base = g.w.modules()[&asset()].version;
     let t = commit(asset(), Some(base), 2, 1);
     ok(&run(&mut g.w, &mut g.a, &t));
-    g.w.set_member(kc, perm::EDIT);
+    g.w.set_member(kc, perm::EDITOR);
     let mut c = EntryBuilder::new(&keys, 2);
     assert!(matches!(
         refused(&run_at(&mut g.w, &mut c, &failed_of(&t, BuildFailure::Compile), 2)),
@@ -2238,7 +2267,7 @@ impl Running {
         let c = r.state.content().0;
         let live: Vec<ObjectId> = self.ids.iter().copied().filter(|&x| self.w.store().exists(x)).collect();
         let whole = Content::whole(&self.w, &live, Pos::ORIGIN, None).unwrap();
-        assert_eq!(Content { steps: whole.steps, ..c.clone() }, whole, "{what}");
+        assert_eq!(Content { steps: whole.steps, makers: Default::default(), ..c.clone() }, whole, "{what}");
         c
     }
 }
@@ -2259,7 +2288,7 @@ fn a_home_s_file_follows_its_scripts() {
     let (lamp, row) = holder(&r.w, blink(8).id());
     let door = pe_world::links::links(&blink(8), &row).next().expect("its link");
     let mut keys = EntryBuilder::new(&TestKeys::new(1, 3), 0);
-    r.w.set_member(TestKeys::new(1, 3).key(0), perm::ADMIN | perm::EDIT);
+    r.w.set_member(TestKeys::new(1, 3).key(0), perm::ADMIN | perm::EDITOR);
     let on = Target::Existing(lamp);
 
     let mode = Op::SetFieldMode { id: on, component: ids::LIGHT, field: brightness(), mode: None };

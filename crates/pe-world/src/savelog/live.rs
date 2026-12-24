@@ -332,7 +332,7 @@ impl Tracker {
             }
             let modes = world.per_player().modes.of(x).map(|(k, m)| (k.component, k.field, m));
             let modes = modes.filter(|m| !is_script(m.0) || ours.contains(&m.0)).collect();
-            let entry = Entry { id: x, parent, before, rows, modes };
+            let entry = Entry { id: x, parent, before, rows, modes, maker: crate::guests::maker_of(store, x) };
             let same = self.held.get(&n).is_some_and(|h| h.digest == digest(&entry));
             next.missed += usize::from(!same && checked.contains(&x) && self.then.is_some());
             for (c, row) in &entry.rows {
@@ -459,6 +459,7 @@ fn digest(e: &Entry) -> [u8; 16] {
         w.extend_from_slice(&b);
     }
     w.extend_from_slice(&modes_bytes(&e.modes));
+    w.extend_from_slice(&crate::guests::Maker::bytes(e.maker.as_ref()));
     let h = BlobRef::of(&w).hash;
     std::array::from_fn(|i| h[i])
 }
@@ -493,7 +494,7 @@ mod tests {
             rate: pe_seams::SimRate::DEFAULT,
             gravity: [0.0, -9.81, 0.0],
             agree: vec![],
-            members: vec![(MemberKey([7; 32]), crate::perm::ADMIN | crate::perm::EDIT)],
+            members: vec![(MemberKey([7; 32]), crate::perm::ADMIN | crate::perm::EDITOR)],
         };
         let w = m1_session_with(&session, BlobStore::default(), Some(content)).unwrap();
         let exclude = crate::preset::home::scenery_ids().to_vec();

@@ -714,14 +714,10 @@ pub fn start_with(
                             let n = s.invited.len();
                             crate::err!("home: domain.toml invites {n} players; a domain holds {most} with its owner");
                         }
-                        let (private, invited) = (s.private, s.invited.clone());
-                        pe_world::preset::HomeAccess { private, invited, hold_scripts }
+                        pe_world::preset::HomeAccess { hold_scripts, ..s.access() }
                     })
                     // Safe mode is Private, as a new home is.
-                    .or_else(|| {
-                        let safe_mode = || pe_world::preset::HomeAccess { private: true, ..Default::default() };
-                        safe.then(safe_mode)
-                    }),
+                    .or_else(|| safe.then(|| crate::home::Settings::default().access())),
                 // (Remembered domains) The home's lasting id; any other world starts here, with a fresh one.
                 domain: home.as_ref().and_then(|h| h.settings.domain),
             };
@@ -916,7 +912,7 @@ pub fn start_with(
     let home_browsable = home.as_ref().map(|h| h.settings.browsable);
     // (The Private item) Its Private and invited list are the genesis's (world logic sets them), written back by the
     // saver.
-    let home_private = home.as_ref().map(|h| (h.settings.private, h.settings.invited.clone()));
+    let home_private = home.as_ref().map(|h| h.settings.access());
     // Its network level is its own, never the last one chosen elsewhere; safe mode's courtyard and built-ins standing in
     // for it have one for the session alone.
     let home_reach: Option<crate::address::HomeReach> = running.is_home.then(|| {
@@ -955,7 +951,7 @@ pub fn start_with(
     }
     if let (Some(Home { store, content, lock, older_played, mended, before, .. }), Some(line)) = (home, home_line) {
         let browsable = (home_browsable.unwrap_or(false), browsable_carried.clone());
-        let private = home_private.clone().unwrap_or((true, Vec::new()));
+        let private = home_private.clone().unwrap_or_else(|| crate::home::Settings::default().access());
         let own_reach = home_reach.clone().unwrap_or_else(|| Arc::new(Mutex::new(pe_world::components::Reach::Lan)));
         let mut told = !older_played;
         // This one first: the other is said again at the next opening.
@@ -3839,7 +3835,7 @@ mod tests {
         let store = crate::home::Store::beside(&spec.identity);
         let _ = std::fs::remove_dir_all(store.dir());
         let friend = MemberKey([0x5a; 32]);
-        let mut file = crate::home::Settings { invited: vec![friend], ..Default::default() };
+        let mut file = crate::home::Settings { invited: vec![friend], by_name: vec![friend], ..Default::default() };
         std::fs::create_dir_all(store.dir()).unwrap();
         store.save_settings(&file).unwrap();
         let kept = kept();
@@ -3854,6 +3850,7 @@ mod tests {
         first.stop(&AtomicBool::new(false));
         file = store.read_settings().expect("domain.toml");
         assert_eq!((file.private, file.invited.clone()), (true, vec![me, friend]), "the saver wrote the list back");
+        assert_eq!(file.by_name, [friend], "and who is on it by name");
         let second = start(&spec, &kept, &Start::Open, &AtomicBool::new(false), 2).expect("My Domain again");
         assert!(until(LIVENESS, || access_now(&second).is_some()), "its access reads");
         assert_eq!(invited(&second), [me, friend], "the list lasts across openings");
@@ -4352,7 +4349,7 @@ mod tests {
         let keys = TestKeys::new(1, 1);
         let user = keys.key(0);
         let mut world = pe_world::World::new(1, pe_world::BlobStore::default());
-        world.set_member(user, pe_world::perm::ADMIN | pe_world::perm::EDIT);
+        world.set_member(user, pe_world::perm::ADMIN | pe_world::perm::EDITOR);
         let snap = world.snapshot(pe_seams::Frame(0));
         let take = crate::mydomain::take_out_tx(&piece, 0, &snap, None, None, None).expect("a take-out change");
         let view = pe_api::world::WorldView::new(snap.clone(), None);

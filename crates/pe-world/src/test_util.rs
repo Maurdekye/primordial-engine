@@ -50,13 +50,15 @@ pub enum Kind {
     Feed,
     /// The pinned cycle breaks (logic.md 3.5): a pin's row.
     CyclePin,
+    /// The guests' counts (7.8a): how many things one has made.
+    Guests,
     /// A row's edit version alone (7.3), its bytes unchanged: hashed in the object's leaf, read by preconditions and
     /// merges, and the damage a repair comparing only row bytes would miss (@chunks-reviewer).
     RowVersion,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 16] = [
+    pub const ALL: [Kind; 17] = [
         Kind::Field,
         Kind::Governance,
         Kind::Claim,
@@ -72,6 +74,7 @@ impl Kind {
         Kind::FieldMode,
         Kind::Feed,
         Kind::CyclePin,
+        Kind::Guests,
         Kind::RowVersion,
     ];
 }
@@ -91,8 +94,8 @@ pub fn five_kinds() -> World {
     let (a, b) = (MemberKey([1; 32]), MemberKey([2; 32]));
     let (lamp, hand, gone) = (ObjectId::from_u128(100), ObjectId::from_u128(101), ObjectId::from_u128(102));
     let mut w = World::new(1, BlobStore::default());
-    w.set_member(a, perm::EDIT);
-    w.set_member(b, perm::EDIT);
+    w.set_member(a, perm::EDITOR);
+    w.set_member(b, perm::EDITOR);
     for id in [lamp, hand, gone] {
         w.create(id, None, a, GENESIS).expect("fresh id");
         w.insert(id, Transform::at(Pos::ORIGIN)).expect("live object");
@@ -100,6 +103,10 @@ pub fn five_kinds() -> World {
     // A hand is an object with a `Hand` row; without one the input stage drops its pack on the next frame
     // (@diverge-eng).
     w.insert(hand, Hand { owner: a, ..Hand::default() }).expect("live object");
+    // The lamp counts as a guest's.
+    let before = w.store().clone();
+    w.mark_made(&[lamp]);
+    w.settle_guests(&before, [lamp]);
     let stone = crate::apply::tombstone_of(&w.store, gone, EntryRef(Hash([11; 32])), Frame(3), Frame(3603), None, 2);
     w.store.destroy(gone).expect("live object");
     Arc::make_mut(&mut w.tombstones).insert(gone, stone);
@@ -307,6 +314,10 @@ pub fn divergence(w: &mut World, kind: Kind) -> Option<LeafKey> {
             let k = w.cycle_pins.keys().next()?.clone();
             *Arc::make_mut(&mut w.cycle_pins).get_mut(&k)? = crate::cycle_pins::PinRow::Kept;
             Some(LeafKey::Table(table::CYCLE_PINS))
+        }
+        Kind::Guests => {
+            Arc::make_mut(&mut w.guests).members.values_mut().next()?.parts += 1;
+            Some(LeafKey::Table(table::GUESTS))
         }
         Kind::RowVersion => {
             let c = ComponentId::TRANSFORM;

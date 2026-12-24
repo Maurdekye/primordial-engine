@@ -34,13 +34,22 @@ pub struct Claim {
     pub until: Frame,
 }
 
-/// Permission bits of a role (5.4). M1 checks only [`perm::EDIT`].
+/// Permission bits of a role (5.4). What each one allows is written at its constant.
 pub mod perm {
     pub const EDIT: u32 = 1;
     /// Agent powers (8.1): the role bit that gives a member the right by default. Stored, not checked yet: the
     /// check comes with agent powers.
     pub const AGENT: u32 = 1 << 1;
+    /// May change and delete what others made (7.8a). Whoever lacks it is a guest here ([`crate::guests`]).
+    pub const OTHERS: u32 = 1 << 2;
+    /// May commit scripts.
+    pub const SCRIPT: u32 = 1 << 3;
+    /// May let in players they have added, as guests.
+    pub const ADMIT: u32 = 1 << 4;
+    /// Holds every permission, whichever bits are beside it (the user, 2026-12-08).
     pub const ADMIN: u32 = 1 << 31;
+    /// An editor who is no guest and no admin.
+    pub const EDITOR: u32 = EDIT | OTHERS | SCRIPT;
 }
 
 /// How long a tombstone lives (7.5): the unconfirmed-play bound, in seconds.
@@ -232,6 +241,8 @@ pub struct World {
     pub(crate) per_player: Arc<crate::per_player::Tables>,
     /// The pinned cycle breaks (logic.md 3.5): where a cycle of script reads is cut.
     pub(crate) cycle_pins: Arc<crate::cycle_pins::Pins>,
+    /// How much guests have made ([`crate::guests`]).
+    pub(crate) guests: Arc<crate::guests::Guests>,
     /// How the next edit's count cap is judged ([`crate::apply::Caps`]). Not state: always `Judge` between entries.
     pub(crate) caps: crate::apply::Caps,
     /// The frame of the last input applied, and how many of that frame's inputs were applied: an input's index in
@@ -313,6 +324,7 @@ impl World {
             last_tree: Default::default(),
             per_player: Arc::default(),
             cycle_pins: Arc::default(),
+            guests: Arc::default(),
             caps: crate::apply::Caps::Judge,
             input_seq: (Frame(0), 0),
             members_before: None,
@@ -417,7 +429,7 @@ impl World {
     /// Whether `who` holds every bit of `perms` (plan S2's `permits`; 5.4). Notes `who`'s role as read.
     pub fn permits(&self, who: MemberKey, perms: u32) -> bool {
         self.note_table(crate::putback::Read::Member(who));
-        self.members.get(&who).is_some_and(|&p| p & perms == perms)
+        self.members.get(&who).is_some_and(|&p| p & perms == perms || p & perm::ADMIN != 0)
     }
 
     /// The permission bits `who` holds; `None` for a key that is no member.

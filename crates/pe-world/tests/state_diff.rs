@@ -43,7 +43,7 @@ fn spread(k: u128) -> ObjectId {
 /// and a name.
 fn world(n: u128) -> World {
     let mut w = World::new(1, BlobStore::default());
-    w.set_member(keys().key(0), perm::EDIT);
+    w.set_member(keys().key(0), perm::EDITOR);
     let owner = MemberKey([1; 32]);
     let mut root = None;
     for k in 0..n {
@@ -160,7 +160,7 @@ fn a_delete_names_the_object_its_parent_and_its_siblings() {
 fn a_table_change_is_its_keyed_row() {
     let a = world(8);
     let mut s = a.clone();
-    s.set_member(keys().key(1), perm::EDIT);
+    s.set_member(keys().key(1), perm::EDITOR);
     let d = s.changed_since(&a);
     assert_eq!(d.reads, [Read::Member(keys().key(1))]);
     assert!(d.tables.is_empty() && d.objects.is_empty(), "{d:?}");
@@ -175,7 +175,7 @@ fn a_put_back_of_table_rows_keeps_the_others_rows() {
     let hold =
         |m: u8, hand: u128| Claim { hand: oid(hand), member: MemberKey([m; 32]), since: Frame(0), until: Frame(100) };
     let mut s = pre.clone();
-    s.set_member(MemberKey([0x41; 32]), perm::EDIT);
+    s.set_member(MemberKey([0x41; 32]), perm::EDITOR);
     s.set_claim(spread(1), hold(7, 900)).expect("claim");
     let d = s.changed_since(&pre);
     assert!(
@@ -183,10 +183,10 @@ fn a_put_back_of_table_rows_keeps_the_others_rows() {
         "{d:?}"
     );
     let mut w = pre.clone();
-    w.set_member(MemberKey([0x42; 32]), perm::EDIT);
+    w.set_member(MemberKey([0x42; 32]), perm::EDITOR);
     w.set_claim(spread(2), hold(8, 901)).expect("claim");
     let got = w.put_back(&s, &d.reads, &[]).expect("put back");
-    assert!(w.permits(MemberKey([0x41; 32]), perm::EDIT) && w.permits(MemberKey([0x42; 32]), perm::EDIT));
+    assert!(w.permits(MemberKey([0x41; 32]), perm::EDITOR) && w.permits(MemberKey([0x42; 32]), perm::EDITOR));
     assert_eq!(w.claims().find(|c| c.0 == spread(1)), Some((spread(1), hold(7, 900))));
     assert_eq!(w.claims().find(|c| c.0 == spread(2)), Some((spread(2), hold(8, 901))), "B2's own hold stays");
     assert_eq!(got.tables, [Read::Member(MemberKey([0x41; 32]))]);

@@ -8367,7 +8367,7 @@ pub(crate) mod tests {
         let mut world =
             pe_world::preset::plane_on(pe_world::preset::m1_line(), 7, pe_world::BlobStore::default(), Pos::ORIGIN);
         let spawn = world.join_spawn();
-        let all = pe_world::perm::ADMIN | pe_world::perm::EDIT | pe_world::perm::AGENT;
+        let all = pe_world::perm::ADMIN | pe_world::perm::EDITOR | pe_world::perm::AGENT;
         world.admit(pe_world::preset::m1_line(), me, all, Frame(0), spawn).expect("admitted");
         let body = world.body_of(me).expect("the plane gives me a body");
         let mut config = crate::genesis::replica_config(&crate::genesis::settings(), RATE, clock.clone());
@@ -8431,7 +8431,7 @@ pub(crate) mod tests {
         let mut world =
             pe_world::preset::plane_on(pe_world::preset::m1_line(), 7, pe_world::BlobStore::default(), Pos::ORIGIN);
         let spawn = world.join_spawn();
-        let all = pe_world::perm::ADMIN | pe_world::perm::EDIT | pe_world::perm::AGENT;
+        let all = pe_world::perm::ADMIN | pe_world::perm::EDITOR | pe_world::perm::AGENT;
         world.admit(pe_world::preset::m1_line(), me, all, Frame(0), spawn).expect("admitted");
         let mut config = crate::genesis::replica_config(&crate::genesis::settings(), RATE, clock.clone());
         config.local = Some(me);
@@ -9520,7 +9520,7 @@ pub(crate) mod tests {
         let mut world =
             pe_world::preset::plane_on(pe_world::preset::m1_line(), 7, pe_world::BlobStore::default(), Pos::ORIGIN);
         let spawn = world.join_spawn();
-        let all = pe_world::perm::ADMIN | pe_world::perm::EDIT | pe_world::perm::AGENT;
+        let all = pe_world::perm::ADMIN | pe_world::perm::EDITOR | pe_world::perm::AGENT;
         world.admit(pe_world::preset::m1_line(), me, all, Frame(0), spawn).expect("admitted");
         let body = world.body_of(me).expect("the plane gives me a body");
         let mut config = crate::genesis::replica_config(&crate::genesis::settings(), RATE, clock.clone());
@@ -11372,9 +11372,9 @@ pub(crate) mod tests {
             // Member 1 may edit but isn't an admin; the others are admins, as the ball pit seats them.
             for (j, m) in members.iter().enumerate() {
                 let perms = if *m == keys.key(1) {
-                    pe_world::perm::EDIT | pe_world::perm::AGENT
+                    pe_world::perm::EDITOR | pe_world::perm::AGENT
                 } else {
-                    pe_world::perm::ADMIN | pe_world::perm::EDIT | pe_world::perm::AGENT
+                    pe_world::perm::ADMIN | pe_world::perm::EDITOR | pe_world::perm::AGENT
                 };
                 world.admit(line, *m, perms, Frame(0), crate::world::hand_spawn(j)).expect("admitted");
             }
@@ -22001,7 +22001,7 @@ pub(crate) mod tests {
         let founded = |w: &mut pe_world::World| {
             let keys = test_util::TestKeys::new(11, 2);
             let by = keys.key(0);
-            w.set_member(by, pe_world::perm::EDIT);
+            w.set_member(by, pe_world::perm::EDITOR);
             w.create(lamp, None, by, pe_world::GENESIS).expect("a lamp");
             w.insert(lamp, Light { kind: light_kind::POINT, intensity: 1.0, range: 5.0, ..Light::default() })
                 .expect("its light");
@@ -23254,7 +23254,7 @@ pub(crate) mod tests {
         hub.delay.lock().expect("the delays").insert((a, b), plan.link_ms * 1_000_000);
         hub.delay.lock().expect("the delays").insert((b, a), plan.link_ms * 1_000_000);
         let mut world = pe_world::preset::plane_on(line, 7, pe_world::BlobStore::default(), Pos::ORIGIN);
-        let all = pe_world::perm::ADMIN | pe_world::perm::EDIT | pe_world::perm::AGENT;
+        let all = pe_world::perm::ADMIN | pe_world::perm::EDITOR | pe_world::perm::AGENT;
         for &m in &members {
             let spawn = world.join_spawn();
             world.admit(line, m, all, Frame(0), spawn).expect("admitted");

@@ -147,7 +147,9 @@ impl StageActs {
         let registry = store.registry().clone();
         // A script's marks (logic.md 3.7) say what its links saw on the source.
         let marks = |d: &pe_sim::ComponentDesc| crate::script::is_kept_for_it(d.name());
-        let skip = |d: &pe_sim::ComponentDesc| d.id() == ComponentId::NODE || d.id() == ids::BODY_STATE || marks(d);
+        let skip = |d: &pe_sim::ComponentDesc| {
+            d.id() == ComponentId::NODE || [ids::BODY_STATE, ids::MADE].contains(&d.id()) || marks(d)
+        };
         let other = |e: pe_core::Error| ActError::Fault(format!("copy: {e}"));
         for (j, &x) in subtree.iter().enumerate() {
             let id = new[j];

@@ -72,8 +72,8 @@ fn apply(w: &mut World, b: &mut EntryBuilder, at: u64, ops: Vec<Op>) {
 fn scene(inbox: &ModuleInbox) -> Scene {
     let keys = TestKeys::new(5, 2);
     let mut w = World::new(1, BlobStore::default());
-    w.set_member(keys.key(0), perm::EDIT);
-    w.set_member(keys.key(1), perm::EDIT);
+    w.set_member(keys.key(0), perm::EDITOR);
+    w.set_member(keys.key(1), perm::EDITOR);
     w.create(ObjectId::from_u128(DIAL), None, keys.key(0), GENESIS).unwrap();
     let v = Hash(BlobRef::of(&source()).hash);
     let d = inbox.describe(draw(), &v).unwrap_or_else(|e| panic!("{e}"));

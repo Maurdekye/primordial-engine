@@ -5159,7 +5159,7 @@ B's console {notices_b:?}",
         assert!(both_past(&sim, &sim_b, e), "both settle past E, in step: {settled:?} {:?}", sim.pair_states());
         assert_eq!(sim_b.diverge_counters().map(|c| (c.images_imported, c.image_failures)), Some((1, 0)));
         let world = sim_b.world().expect("B's world");
-        let all = pe_world::perm::ADMIN | pe_world::perm::EDIT | pe_world::perm::AGENT;
+        let all = pe_world::perm::ADMIN | pe_world::perm::EDITOR | pe_world::perm::AGENT;
         let rows = (world.perms(me_a), world.perms(me_b));
         assert_eq!(rows, (Some(all), Some(all)), "both member rows, with their roles");
         let v = slot_b.newest().expect("B's view");

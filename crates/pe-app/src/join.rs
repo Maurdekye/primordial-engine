@@ -2266,7 +2266,7 @@ mod tests {
         let entry = inv.take_entry(&[], false, Frame(100), T0).expect("the Admit");
         assert_eq!(
             Admit::decode(&entry),
-            Some(Some(Admit::new(B, pe_world::perm::ADMIN | pe_world::perm::EDIT | pe_world::perm::AGENT))),
+            Some(Some(Admit::new(B, pe_world::perm::ADMIN | pe_world::perm::EDITOR | pe_world::perm::AGENT))),
             "an admin who may edit and act through an agent"
         );
         // From the Internet at LAN and VPN: refused.

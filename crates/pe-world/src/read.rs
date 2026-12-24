@@ -296,6 +296,16 @@ impl WorldSnapshot {
         self.world.invited()
     }
 
+    /// Those of them whom an admin invited by name ([`crate::World::invited_by_name`]).
+    pub fn invited_by_name(&self) -> Vec<pe_core::MemberKey> {
+        self.world.invited_by_name()
+    }
+
+    /// Whether the domain is Private, and its invited list ([`crate::World::home_access`]).
+    pub fn home_access(&self) -> crate::preset::HomeAccess {
+        self.world.home_access()
+    }
+
     /// Every player here with its name, empty without one ([`crate::World::player_names`]).
     pub fn player_names(&self) -> Vec<(pe_core::MemberKey, &str)> {
         self.world.player_names()

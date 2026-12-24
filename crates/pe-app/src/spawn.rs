@@ -1057,7 +1057,7 @@ mod tests {
         } else {
             pe_world::preset::ball_pit_with(5, blobs, pe_seams::Pos::ORIGIN, 8)
         };
-        w.set_member(me, pe_world::perm::EDIT | pe_world::perm::ADMIN);
+        w.set_member(me, pe_world::perm::EDITOR | pe_world::perm::ADMIN);
         w.set_frame(pe_seams::Frame(4));
         let facts =
             crate::api::Facts { world_name: "Plane".into(), line, rate: pe_seams::SimRate::DEFAULT, me: Some(me) };
@@ -1078,7 +1078,7 @@ mod tests {
         let guest = MemberKey([2; 32]);
         let line = pe_seams::LineId(pe_seams::Hash([7; 32]));
         let mut w = pe_world::preset::plane_on(line, 5, pe_world::BlobStore::default(), pe_seams::Pos::ORIGIN);
-        w.set_member(guest, pe_world::perm::EDIT);
+        w.set_member(guest, pe_world::perm::EDITOR);
         w.set_frame(pe_seams::Frame(4));
         let facts =
             crate::api::Facts { world_name: "Plane".into(), line, rate: pe_seams::SimRate::DEFAULT, me: Some(guest) };
@@ -1123,7 +1123,7 @@ mod tests {
         std::thread::sleep(LOOK_AGAIN * 2);
         assert!(!s.available(), "no Spawned in the empty world");
         let mut w = pe_world::preset::plane_on(line, 5, pe_world::BlobStore::default(), pe_seams::Pos::ORIGIN);
-        w.set_member(me, pe_world::perm::EDIT | pe_world::perm::ADMIN);
+        w.set_member(me, pe_world::perm::EDITOR | pe_world::perm::ADMIN);
         w.set_frame(pe_seams::Frame(4));
         ports.shared.keep(w.snapshot(pe_seams::Frame(4)));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -1141,7 +1141,7 @@ mod tests {
         let me = MemberKey([1; 32]);
         let line = pe_seams::LineId(pe_seams::Hash([7; 32]));
         let mut w = pe_world::preset::plane_on(line, 5, pe_world::BlobStore::default(), pe_seams::Pos::ORIGIN);
-        w.set_member(me, pe_world::perm::EDIT | pe_world::perm::ADMIN);
+        w.set_member(me, pe_world::perm::EDITOR | pe_world::perm::ADMIN);
         w.set_frame(pe_seams::Frame(4));
         let facts =
             crate::api::Facts { world_name: "Plane".into(), line, rate: pe_seams::SimRate::DEFAULT, me: Some(me) };
@@ -1178,7 +1178,7 @@ mod tests {
         let user = keys.key(0);
         let [saved, added, other, reparented, child, gone] = [1, 2, 3, 4, 5, 6].map(WorldId::from_u128);
         let mut world = World::new(1, BlobStore::default());
-        world.set_member(user, perm::ADMIN | perm::EDIT);
+        world.set_member(user, perm::ADMIN | perm::EDITOR);
         for id in [saved, added, other] {
             world.create(id, None, user, GENESIS).unwrap();
         }
@@ -1243,7 +1243,7 @@ mod tests {
             rate: pe_seams::SimRate::DEFAULT,
             gravity: pe_world::GRAVITY,
             agree: b"settings".to_vec(),
-            members: vec![(ka, pe_world::perm::ADMIN | pe_world::perm::EDIT), (kb, pe_world::perm::EDIT)],
+            members: vec![(ka, pe_world::perm::ADMIN | pe_world::perm::EDITOR), (kb, pe_world::perm::EDITOR)],
         };
         let mut w = m1_session(&s, pe_world::BlobStore::default()).expect("the plane");
         let (template, spawned, plane) =
@@ -1474,7 +1474,7 @@ mod tests {
             rate: pe_seams::SimRate::DEFAULT,
             gravity: pe_world::GRAVITY,
             agree: b"settings".to_vec(),
-            members: vec![(ka, pe_world::perm::ADMIN | pe_world::perm::EDIT)],
+            members: vec![(ka, pe_world::perm::ADMIN | pe_world::perm::EDITOR)],
         };
         let mut w = m1_session(&s, pe_world::BlobStore::default()).expect("the plane");
         let (template, spawned) = (find(&w, n::BOX).unwrap(), find(&w, n::SPAWNED).unwrap());
