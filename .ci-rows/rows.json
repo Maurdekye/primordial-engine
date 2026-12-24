@@ -1,0 +1,25 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "89eb8d0923819c4f3dac71cfbed2cd965bc45c9e",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "1",
+    "a_player_joins_a_domain_of_cells_with_what_lies_around_them"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
