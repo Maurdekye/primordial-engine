@@ -753,7 +753,7 @@ fn record_in(store: &pe_sim::SimStore, id: ObjectId) -> Option<Vec<u8>> {
 
 /// An object's leaf hash in `store`, from its rows alone.
 pub(crate) fn leaf_in(store: &pe_sim::SimStore, id: ObjectId) -> Option<Hash> {
-    record_in(store, id).map(|r| Hash::of("pe.obj", &r))
+    record_in(store, id).map(|r| pe_seams::object_hash(&r))
 }
 
 impl World {
@@ -1398,6 +1398,8 @@ impl Tree for WorldTree<'_> {
 
     fn export(&self, keys: &[LeafKey]) -> Vec<Record> {
         let mut out = Vec::new();
+        let (world, tables, domain) =
+            (Arc::new(self.world_node()), Arc::new(self.tables_node()), Arc::new(self.domain_node()));
         for &key in keys {
             match key {
                 LeafKey::Object(id) => {
@@ -1407,16 +1409,16 @@ impl Tree for WorldTree<'_> {
                     if trie.covering(&Nibbles::of_id(id), &mut path).is_none() {
                         continue;
                     }
-                    let mut proof = vec![self.world_node(), self.domain_node()];
-                    proof.extend(path.iter().map(|t| t.node()));
+                    let mut proof = vec![world.clone(), domain.clone()];
+                    proof.extend(path.iter().map(|t| Arc::new(t.node())));
                     out.push(Record { key, bytes: bytes.into(), proof });
                 }
                 LeafKey::Table(i) if (i as usize) < table::COUNT => {
                     let bytes = table_record(&self.world.table_entries(i));
-                    out.push(Record { key, bytes: bytes.into(), proof: vec![self.world_node(), self.tables_node()] });
+                    out.push(Record { key, bytes: bytes.into(), proof: vec![world.clone(), tables.clone()] });
                 }
                 LeafKey::Config => {
-                    out.push(Record { key, bytes: self.world.config_bytes().into(), proof: vec![self.world_node()] });
+                    out.push(Record { key, bytes: self.world.config_bytes().into(), proof: vec![world.clone()] });
                 }
                 LeafKey::Table(_) | LeafKey::Physics(_) => {}
             }

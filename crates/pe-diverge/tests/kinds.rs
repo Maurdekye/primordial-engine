@@ -318,18 +318,6 @@ impl Peer {
         }
     }
 
-    /// The leaves this peer asked for in record requests.
-    fn fetched(&self) -> Vec<LeafKey> {
-        self.sent
-            .iter()
-            .filter_map(|m| match m {
-                Msg::RecordRequest { keys, .. } => Some(keys.clone()),
-                _ => None,
-            })
-            .flatten()
-            .collect()
-    }
-
     fn bundles(&self) -> Vec<pe_diverge::FaultBundle> {
         self.actions
             .iter()
@@ -366,6 +354,17 @@ struct Net {
     /// Each member's re-signings: a frame it signed again with another root (a swap changed its state there).
     resigned: Vec<Vec<(Frame, Hash, Hash)>>,
     compared: Option<Frame>,
+}
+
+/// The leaves whose records were sent: here only ever to the victim.
+fn fetched(net: &Net) -> Vec<LeafKey> {
+    let keys = |m: &Msg| match m {
+        Msg::RecordReply { records, large, .. } => {
+            records.iter().map(|r| r.key).chain(large.iter().map(|l| l.key)).collect()
+        }
+        _ => Vec::new(),
+    };
+    net.peers.iter().flat_map(|p| &p.sent).flat_map(keys).collect()
 }
 
 impl Net {
@@ -595,7 +594,7 @@ fn each_kind_damaged_after_a_frame_in_step_is_cured_by_rung_1() {
         let c = v.d.counters().clone();
         assert_eq!((c.episodes, c.episodes_ended, c.rechecks_changed), (1, 1, 1), "{kind:?}: {c:?}");
         assert_eq!(c.cured_by_rung[..2], [1, 0], "{kind:?}: {c:?}");
-        assert!(v.fetched().is_empty(), "{kind:?}: rung 1 fetched {:?}", v.fetched());
+        assert!(fetched(&net).is_empty(), "{kind:?}: rung 1 fetched {:?}", fetched(&net));
         assert!(v.bundles().is_empty(), "{kind:?}: a rung-1 cure writes no bundle");
         assert!(net.converged() && net.in_step(), "{kind:?}: not converged after rung 1");
         assert!(!v.d.is_repairing(), "{kind:?}");
@@ -630,7 +629,7 @@ fn each_kind_damaged_from_the_start_is_cured_by_rung_2_taking_the_others_world()
         // An image carries only what differs from my own world at its frame. The fixture's cooldown ends at frame 30, and
         // a push counts for a second: both are over before the image's frame, and the damaged leaf is the same in both.
         if !matches!(kind, Kind::Cooldown | Kind::PushWindow) {
-            assert!(v.fetched().contains(&leaf), "{kind:?}: the image carries the damaged leaf: {:?}", v.fetched());
+            assert!(fetched(&net).contains(&leaf), "{kind:?}: the image carries the damaged leaf: {:?}", fetched(&net));
         }
         let b = v.bundles().pop().unwrap_or_else(|| panic!("{kind:?}: a rung-2 cure writes a bundle"));
         assert_eq!(b.rung, 2, "{kind:?}");
@@ -686,7 +685,7 @@ fn a_physics_world_divergence_after_a_frame_in_step_is_cured_by_rung_1() {
     let c = v.d.counters().clone();
     assert_eq!(c.episodes, 1, "the physics damage reached a root: {c:?}");
     assert_eq!(c.cured_by_rung[..2], [1, 0], "{c:?}");
-    assert!(v.fetched().is_empty(), "rung 1 fetched {:?}", v.fetched());
+    assert!(fetched(&net).is_empty(), "rung 1 fetched {:?}", fetched(&net));
     assert!(!v.sent.iter().any(|m| matches!(m, Msg::PhysicsRequest { .. })), "rung 1 asked for a physics image");
     assert!(v.bundles().is_empty());
     assert!(net.converged() && net.in_step(), "not converged after rung 1");
@@ -706,7 +705,7 @@ fn a_physics_world_divergence_from_the_start_is_cured_by_rung_2_with_the_honest_
     let c = v.d.counters().clone();
     assert_eq!((c.episodes, c.takes), (1, 1), "{c:?}");
     assert_eq!(c.cured_by_rung[..2], [0, 1], "{c:?}");
-    assert!(v.fetched().contains(&LeafKey::Object(ball)), "{:?}", v.fetched());
+    assert!(fetched(&net).contains(&LeafKey::Object(ball)), "{:?}", fetched(&net));
     assert!(v.sent.iter().any(|m| matches!(m, Msg::PhysicsRequest { .. })), "no physics image asked for");
     assert!(net.converged() && net.in_step(), "not converged after rung 2");
     assert!(!v.d.is_repairing());
@@ -777,7 +776,7 @@ fn repair_meshes(n: usize, lens: &'static [usize]) -> Net {
     assert_eq!(c.cured_by_rung[..2], [0, 1], "{c:?}");
     // Rung 1 fails first (no recheck cures a world wrong from the start); the take never asks another source.
     assert_eq!((c.rung_failures, c.source_faults), (1, 0), "{c:?}");
-    let fetched = v.fetched();
+    let fetched = fetched(&net);
     let want = MESHED.iter().take(n).map(|id| LeafKey::Object(ObjectId::from_u128(*id)));
     assert!(want.into_iter().all(|k| fetched.contains(&k)), "the meshed objects' leaves: {fetched:?}");
     assert!(net.converged() && net.in_step(), "not converged after rung 2");

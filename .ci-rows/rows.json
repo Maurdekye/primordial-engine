@@ -1,0 +1,22 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "decfd3cbcadeb0e2ad9d41567ed1e5712847b032",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--locked",
+    "--",
+    "session::tests::a_travel_that_fails_or_is_called_off_changes_nothing",
+    "--exact",
+    "--nocapture"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
