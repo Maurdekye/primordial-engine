@@ -17,8 +17,10 @@ pub mod branch;
 mod by_object;
 pub mod components;
 pub mod content;
+mod convert;
 pub mod cycle_pins;
 pub mod default_body;
+mod drawn_with;
 pub mod edit;
 pub mod file;
 pub mod fingers;
@@ -44,6 +46,7 @@ pub mod savelog;
 pub mod script;
 mod source;
 mod stones;
+pub mod switch;
 pub mod templates;
 #[cfg(feature = "test-util")]
 pub mod test_util;

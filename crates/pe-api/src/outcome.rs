@@ -505,6 +505,7 @@ fn undo_refusal(e: &WorldEdit, inverse: Option<&[u8]>) -> Option<Refusal> {
 pub fn dry_run(snap: &WorldSnapshot, r: &Resolved, e: &WorldEdit, draft: &Draft) -> Outcome {
     let base = Outcome {
         diagnostics: Vec::new(),
+        notes: Vec::new(),
         dry_run: true,
         status: Status::Accepted,
         repaired_at: None,
@@ -703,7 +704,7 @@ mod tests {
             ops: vec![],
             blobs: vec![],
         };
-        let e = WorldEdit { tx, blobs: vec![], op_of: vec![], undo: false, replaced: vec![] };
+        let e = WorldEdit { tx, blobs: vec![], op_of: vec![], undo: false, replaced: vec![], notes: vec![] };
         let entry = EntryRef(Hash([9; 32]));
         let all = [
             (Reason::Malformed, C::Invalid),
@@ -762,7 +763,7 @@ mod tests {
             ops: vec![],
             blobs: vec![],
         };
-        let e = WorldEdit { tx, blobs: vec![], op_of: vec![], undo: false, replaced: vec![] };
+        let e = WorldEdit { tx, blobs: vec![], op_of: vec![], undo: false, replaced: vec![], notes: vec![] };
         let f = map_refusal(&snap, &e, None, &Reason::Cooldown { until: pe_core::Frame(42) });
         assert_eq!(f.code, RefusalCode::NotReady);
         assert_eq!(f.details.unwrap()["until_frame"], 42);
@@ -846,13 +847,21 @@ mod tests {
             ops: vec![],
             blobs: vec![],
         };
-        let forward = WorldEdit { tx: tx(vec![]), blobs: vec![], op_of: vec![], undo: false, replaced: vec![] };
+        let forward =
+            WorldEdit { tx: tx(vec![]), blobs: vec![], op_of: vec![], undo: false, replaced: vec![], notes: vec![] };
         let big = tx(blobs(33)).encode();
         let f = undo_refusal(&forward, Some(&big)).expect("refused");
         assert!(f.message.contains("Undoing this change") && f.message.contains("split this change"), "{}", f.message);
         assert!(undo_refusal(&forward, Some(&tx(blobs(32)).encode())).is_none());
         // A revert: 8,415 bytes is fine; 16,575 is refused in parts, as is pe-world's own TooLarge at its cap.
-        let revert = |n| WorldEdit { tx: tx(blobs(n)), blobs: vec![], op_of: vec![], undo: true, replaced: vec![] };
+        let revert = |n| WorldEdit {
+            tx: tx(blobs(n)),
+            blobs: vec![],
+            op_of: vec![],
+            undo: true,
+            replaced: vec![],
+            notes: vec![],
+        };
         assert!(inline_refusal(&revert(33)).is_none());
         assert!(undo_refusal(&revert(33), Some(&big)).is_none());
         assert!(inline_refusal(&revert(65)).expect("refused").message.contains("undo this in parts"));
@@ -879,7 +888,14 @@ mod tests {
                 blobs: vec![],
             }
         };
-        let edit = |inline, undo| WorldEdit { tx: tx(inline), blobs: vec![], op_of: vec![], undo, replaced: vec![] };
+        let edit = |inline, undo| WorldEdit {
+            tx: tx(inline),
+            blobs: vec![],
+            op_of: vec![],
+            undo,
+            replaced: vec![],
+            notes: vec![],
+        };
         let mesh = |kib: usize, k: u8| vec![k; kib * 1024];
         // A 300 KiB mesh and a name: neither limit is passed, forward, undone or predicted.
         let one = vec![mesh(300, 1), b"Cup".to_vec()];
@@ -909,15 +925,14 @@ mod tests {
     /// Floor and a shape on the box template, so a `duplicate` of the box adds one.
     #[test]
     fn a_change_past_the_world_s_shape_limit_is_too_large_with_the_counts() {
-        use pe_world::components::{Shape, shape_kind};
+        use pe_world::components::{Collider, shape_kind};
         // The world's own limit as a `Limits` row on the Table (world-model.md 7.1): the build's 52,000 would make
         // this test build 52,000 objects twice.
         let max = 520u128;
         let with = |n: u128| {
             world_with(|w| {
                 w.set_limits(id(10), pe_world::components::Limits { max_shapes: max as u32 }).unwrap();
-                let ball =
-                    Shape { kind: shape_kind::SPHERE, density: 20.0, size: [0.06, 0.0, 0.0], ..Shape::default() };
+                let ball = Collider { kind: shape_kind::SPHERE, size: [0.06, 0.0, 0.0], ..Collider::default() };
                 w.insert(id(50), ball).unwrap();
                 for k in 0..n {
                     w.create(id(1000 + k), Some(id(30)), ALICE, ver(1, 0)).unwrap();
@@ -961,7 +976,7 @@ mod tests {
                 ops,
                 blobs: vec![],
             };
-            WorldEdit { tx, blobs: vec![], op_of: vec![0], undo: false, replaced: vec![] }
+            WorldEdit { tx, blobs: vec![], op_of: vec![0], undo: false, replaced: vec![], notes: vec![] }
         };
         let stale = Reason::Stale { precondition: OWN_CHECK, current: ver(1, 0), winner: ver(1, 0).entry };
         let id = pe_world::edit::Target::Existing(id(7));

@@ -223,13 +223,8 @@ pub fn live_items(snap: &WorldSnapshot, exclude: &[ObjectId], origin: Pos) -> Ve
             let comps = snap.components_on(id);
             let glyph = if comps.contains(&ids::FOLDER) {
                 Glyph::Folder
-            } else if comps.contains(&ids::SHAPE) {
-                match snap.fields(id, "Shape").and_then(|f| f.into_iter().find(|(k, _)| k == "kind")) {
-                    Some((_, pe_world::Value::U(k))) => glyph_of_shape(u32::try_from(k).unwrap_or(u32::MAX)),
-                    _ => Glyph::Other,
-                }
             } else {
-                Glyph::Other
+                snap.outline(id).map_or(Glyph::Other, |(kind, _)| glyph_of_shape(kind))
             };
             Some(MapItem { key: Key::Live(id), name: snap.name(id).unwrap_or_default(), at: [d.0[0], d.0[2]], glyph })
         })
@@ -354,6 +349,8 @@ pub struct Page {
     /// The name of the object a hand holds, if any: what "Keep in My Domain" would keep (C9).
     pub holding: Option<String>,
     pub spawned: bool,
+    /// What the player may do in the domain this machine is in.
+    pub may: crate::may::May,
     /// The last write to the saved home: "…" while it runs, then its result (an act's line comes back at once; a write
     /// away from home runs off the menu's thread and reports here).
     pub status: Option<String>,
@@ -511,6 +508,7 @@ impl Screen {
             None => {}
         }
         let picked = self.selected.is_some();
+        let brings = picked && p.may.bring;
         let away_label = match self.tab {
             Tab::Away(id) => p.away.iter().find(|a| a.id == id).map(|a| a.label.clone()).unwrap_or_default(),
             _ => String::new(),
@@ -526,6 +524,7 @@ impl Screen {
             _ => None,
         };
         let header = match (self.tab, &p.holding) {
+            _ if picked && !p.here && !p.may.bring => crate::may::NO_BRINGING.into(),
             (Tab::Browse(_), _) => match browse {
                 Some(b) if b.ended.is_some() => b.ended.clone().unwrap_or_default(),
                 Some(b) if !b.listed => format!("{} · browsing · asking for its objects…", b.label),
@@ -558,7 +557,7 @@ impl Screen {
                 };
                 let mut b = vec![enable(Button::new(bid::ENTER, enter), !p.here && !p.in_safe)];
                 if !p.here {
-                    b.push(enable(Button::new(bid::TAKE_OUT, "Take out"), picked));
+                    b.push(enable(Button::new(bid::TAKE_OUT, "Take out"), brings));
                 }
                 b.push(enable(Button::new(bid::KEEP, "Keep in My Domain"), !p.here && p.holding.is_some()));
                 b.push(Button::new(bid::TAB, &tab_label));
@@ -566,11 +565,11 @@ impl Screen {
             }
             // (T1) A connected domain: Take out, into the domain this machine is in (the home included).
             Tab::Away(_) => {
-                vec![enable(Button::new(bid::TAKE_OUT, "Take out"), picked), Button::new(bid::TAB, &tab_label)]
+                vec![enable(Button::new(bid::TAKE_OUT, "Take out"), brings), Button::new(bid::TAB, &tab_label)]
             }
             // (Q6) A browsed domain: Take out, off on a root that can't be placed and while one is under way.
             Tab::Browse(_) => {
-                let on = picked && unplaceable.is_none() && browse.is_some_and(|b| !b.taking && b.ended.is_none());
+                let on = brings && unplaceable.is_none() && browse.is_some_and(|b| !b.taking && b.ended.is_none());
                 vec![enable(Button::new(bid::TAKE_OUT, "Take out"), on), Button::new(bid::TAB, &tab_label)]
             }
             Tab::Builtins => {
@@ -578,14 +577,15 @@ impl Screen {
                 let mut b = vec![enable(Button::new(bid::ENTER, enter), !p.in_builtins)];
                 // In the home, taking a built-in out is adding it: one button.
                 if !p.here {
-                    b.push(enable(Button::new(bid::TAKE_OUT, "Take out"), picked));
+                    b.push(enable(Button::new(bid::TAKE_OUT, "Take out"), brings));
                 }
                 b.push(enable(Button::new(bid::ADD, "Add to My Domain"), picked));
                 b.push(Button::new(bid::TAB, &tab_label));
                 b
             }
         };
-        let clear = if p.here { "Clear what I added" } else { "Clear spawned" };
+        // A guest's takes only what is theirs (crate::spawn).
+        let clear = if p.here || !p.may.others { "Clear what I added" } else { "Clear spawned" };
         buttons.push(enable(Button::new(bid::CLEAR, clear), p.here || p.spawned));
         pe_render::page_map::MapContent {
             // Lines name players by key; the page shows their names.
@@ -631,6 +631,7 @@ impl Screen {
                 None
             }
             PageHit::Point(_) if builtins || away => None,
+            PageHit::Button(bid::TAKE_OUT) if !p.here && !p.may.bring => None,
             PageHit::Button(bid::TAKE_OUT) if away => match self.selected()? {
                 Key::Away(id, o) => Some(Act::TakeOutFrom(id, o)),
                 // (Q6) Not on a root the list marks as not placeable, nor while a take-out is under way.
@@ -910,6 +911,11 @@ impl Service {
         }
     }
 
+    /// This machine's member in its session, if it is one.
+    pub fn me(&self) -> Option<pe_seams::MemberKey> {
+        self.me
+    }
+
     /// Its changes go through `s`, its own session's spawner. Without one it takes no changes.
     pub fn use_spawner(&self, s: std::sync::Arc<crate::spawn::Spawner>) {
         let _ = self.spawner.set(s);
@@ -1163,6 +1169,7 @@ impl Service {
             builtins: self.builtin_items.clone(),
             holding,
             spawned: !self.here && self.has_spawned(&snap),
+            may: crate::may::May::here(self.me),
             status,
             away: self.away_tabs(),
             browse: crate::browsing::installed()
@@ -2013,6 +2020,28 @@ mod tests {
         assert!(bid::is_mine(ICON_BASE) && bid::is_mine(bid::ADD) && !bid::is_mine(crate::menu::id::QUIT));
     }
 
+    /// Who may not bring things in reads why once something is picked, and can still arrange and fill their own home. A guest's
+    /// Clear says that it takes only what is theirs.
+    #[test]
+    fn who_may_not_bring_things_in_has_no_take_out() {
+        use pe_render::gnomon::PageHit;
+        use pe_render::page_map::ICON_BASE;
+        let away = Page { items: builtin_items(&starter()), spawned: true, ..Page::default() };
+        let button = |c: &pe_render::page_map::MapContent, id| c.buttons.iter().find(|b| b.id == id).unwrap().clone();
+        let mut s = Screen::default();
+        s.hit(&away, PageHit::Button(ICON_BASE));
+        let c = s.content(&away);
+        assert!(button(&c, bid::TAKE_OUT).enabled && button(&c, bid::CLEAR).label == "Clear spawned");
+        let guest = Page { may: crate::may::May { others: false, admin: false, bring: true }, ..away.clone() };
+        let c = s.content(&guest);
+        assert!(button(&c, bid::TAKE_OUT).enabled && button(&c, bid::CLEAR).label == "Clear what I added");
+        let none = Page { may: crate::may::May { others: false, admin: false, bring: false }, ..away };
+        let c = s.content(&none);
+        assert!(!button(&c, bid::TAKE_OUT).enabled && c.header == crate::may::NO_BRINGING, "{}", c.header);
+        assert_eq!(s.hit(&none, PageHit::Button(bid::TAKE_OUT)), None);
+        assert!(matches!(s.hit(&none, PageHit::Point([0.5, 0.5])), Some(Act::Move(..))), "their own home");
+    }
+
     /// The Built-ins tab (the user's ruling, 11-28): read-only icons; Enter goes to the sandbox, Take out puts a built-in into the
     /// world you're in, Add to My Domain copies it into the home (in the home, one button does both).
     #[test]
@@ -2359,7 +2388,7 @@ mod tests {
             let mut bytes = std::io::Read::chain(&start[..], std::io::Read::take(std::io::repeat(k as u8 + 1), 1000));
             let (content, len) = take_in(&mut bytes, &store).expect("taken in");
             assert_eq!(content.len, 236);
-            w.insert(id, File { content, len, kind: file_kind::SOUND, _pad: 0 }).unwrap();
+            w.insert(id, File { content, len, kind: file_kind::SOUND, ..File::default() }).unwrap();
             (list.clips[k], list.lengths[k]) = (content, 1_000_000);
         }
         w.insert(album, list).unwrap();
@@ -2640,19 +2669,19 @@ mod tests {
         // any world reaches, far away, mirrored, and nothing at all.
         let odd = |k: usize| {
             use pe_sim::{Component, Transform};
-            use pe_world::components::{Body, Shape, shape_kind};
+            use pe_world::components::{Collider, RigidBody, body_kind, shape_kind};
             let mut t = Transform::local([[2.0, 1e18, 1e6, 2.0, 2.0][k], 0.5, 2.0]);
             if k == 3 {
                 t.scale = [-2.0, 1.0, 1.0];
             }
             let size = [[1e38; 3], [0.5; 3], [0.5; 3], [0.5; 3], [0.0; 3]][k];
-            let shape = Shape { kind: shape_kind::BOX, size, density: 1.0, ..Shape::default() };
+            let shape = Collider { kind: shape_kind::BOX, size, ..Collider::default() };
             let row = |c, bytes: &[u8]| pe_world::edit::Row { component: c, instance: 0, bytes: bytes.to_vec() };
             let mut b = pe_world::content::Builder::default();
             let rows = [
                 row(Transform::ID, bytemuck::bytes_of(&t)),
-                row(Shape::ID, bytemuck::bytes_of(&shape)),
-                row(Body::ID, bytemuck::bytes_of(&Body::STATIC_DEFAULT)),
+                row(Collider::ID, bytemuck::bytes_of(&shape)),
+                row(RigidBody::ID, bytemuck::bytes_of(&RigidBody::default_of(body_kind::STATIC))),
             ];
             b.top(&rows, "Odd");
             b.finish()
@@ -2732,6 +2761,42 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// An object taken out of a home that isn't open brings the material it is drawn with, which stands elsewhere in the
+    /// home, as one taken out of the whole content does. Red without `State::materials_of` in the list's `subtree`.
+    #[test]
+    fn an_object_taken_out_of_the_list_brings_its_material() {
+        use pe_sim::{Component, Transform};
+        use pe_world::components::{Material, Renderer, Standard};
+        let dir = std::env::temp_dir().join(format!("pe-mydomain-material-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut settings = crate::home::Settings::default();
+        settings.set(crate::home::COURTYARD_KEY, "1");
+        let store = crate::home::Store::at(dir.clone()).remembering();
+        store.save_settings(&settings).unwrap();
+        let row = |c, bytes: &[u8]| pe_world::edit::Row { component: c, instance: 0, bytes: bytes.to_vec() };
+        let at = |x| Transform::local([x, 0.5, 2.0]);
+        let mut b = pe_world::content::Builder::default();
+        // A link in content is the item's place plus one: the third item, under a shelf of its own.
+        let look = Renderer { material: ObjectId::from_u128(3), ..Renderer::default() };
+        let ball = [row(Transform::ID, bytemuck::bytes_of(&at(1.0))), row(Renderer::ID, bytemuck::bytes_of(&look))];
+        b.top(&ball, "Ball");
+        let shelf = b.top(&[row(Transform::ID, bytemuck::bytes_of(&at(3.0)))], "Shelf");
+        let red = [
+            row(Material::ID, bytemuck::bytes_of(&Material::default())),
+            row(Standard::ID, bytemuck::bytes_of(&Standard { roughness: 0.1, ..Standard::default() })),
+        ];
+        assert_eq!(b.child(shelf, &red, "Red"), 2);
+        store.save(&b.finish()).unwrap();
+        let whole = store.load().unwrap().content;
+        assert!(matches!(store.current().unwrap(), Here::Listed));
+        let icon = store.icons().into_iter().find(|i| i.name == "Ball").unwrap();
+        let n = store.find(&Picked::new(icon)).unwrap().unwrap();
+        let taken = store.part(n, None).unwrap();
+        assert_eq!(taken, whole.subtree(0, None).unwrap());
+        assert_eq!(taken.items.len(), 2, "the ball and its material, without the shelf");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// Times one keep and one move, the map brought up to date included, in homes of 4,000 and 100,000 objects, without
     /// and with 200 MB of bytes that something in the home names:
     /// `cargo test --release -p pe-app --lib -- --ignored --nocapture how_long_a_keep_takes`.
@@ -2752,9 +2817,9 @@ mod tests {
                 let mut one = pe_world::test_util::big_home(1, 0, 0);
                 let bytes = vec![k as u8; 1 << 20];
                 let r = pe_world::components::BlobRef::of(&bytes);
-                let row = one.items[0].rows.iter_mut().find(|r| r.0 == ids::SHAPE).unwrap();
-                let shape: pe_world::components::Shape = bytemuck::pod_read_unaligned(&row.1);
-                row.1 = bytemuck::bytes_of(&pe_world::components::Shape { mesh: r, ..shape }).to_vec();
+                let row = one.items[0].rows.iter_mut().find(|r| r.0 == ids::COLLIDER).unwrap();
+                let shape: pe_world::components::Collider = bytemuck::pod_read_unaligned(&row.1);
+                row.1 = bytemuck::bytes_of(&pe_world::components::Collider { mesh: r, ..shape }).to_vec();
                 one.blobs.insert(r.hash, bytes);
                 home.append(&one);
             }

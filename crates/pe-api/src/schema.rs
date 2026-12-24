@@ -66,17 +66,22 @@ fn summary(name: &str) -> Option<&'static str> {
     Some(match name {
         "Transform" => "Where an object is: position, rotation and scale, relative to its parent.",
         "Name" => "An object's display name.",
-        "Shape" => "A collision shape at the object's transform; mass comes from its density.",
-        "Body" => "A rigid body: its shapes are its own plus those of descendants without a Body.",
+        "Renderer" => {
+            "How an object is drawn: a mesh, stored or built in, with the material of an object with a Material; its own, if material is null."
+        }
+        "Collider" => "What of an object is solid, at its transform, with a Body on it or above it. It is never drawn.",
+        "Body" => "How an object moves, with its own Collider and those of its descendants without a Body.",
+        "Material" => {
+            "What a surface looks like, with Standard on the same object. Any number of Renderers may name one."
+        }
+        "Standard" => "The built-in material's inputs. A number multiplies its map, so 0 hides the map.",
         "BodyState" => "The simulated state of a body at cut frames, written by the engine.",
-        "Appearance" => "How an object is drawn.",
         "Light" => "A light source.",
         "Sound" => "A sound the object plays, heard by each machine on its own; nothing simulated reads it.",
         "File" => "A file in the world, named by the object's Name, which anyone here can take a copy of.",
         "Playback" => {
             "Where a sound or video is, in microseconds, the same for all. Set playing to pause or go on, position to skip."
         }
-        "Picture" => "A picture on the object's face, width and height in metres.",
         "Playlist" => {
             "Sound files played in turn, each followed by the gap; times in microseconds. Its Playback runs over all."
         }
@@ -116,13 +121,14 @@ fn kind_schema(f: &FieldDesc) -> Json {
         FieldKind::I64 => int(i64::MIN.into(), i64::MAX.into()),
         FieldKind::F32 | FieldKind::F64 => json!({ "type": "number", "description": "finite" }),
         FieldKind::Bool => json!({ "type": "boolean" }),
-        FieldKind::ObjectRef => json!({ "type": ["string", "null"], "description": crate::edit::link_value(f) }),
+        FieldKind::ObjectRef => json!({ "type": ["string", "null"], "description": crate::links::object_forms(f) }),
         FieldKind::MemberKey => json!({ "type": "string", "description": "a member id (\"m:…\")" }),
         FieldKind::EntryRef => json!({ "type": "string", "description": "an entry id (\"e:…\")" }),
         FieldKind::Hash => json!({ "type": "string", "pattern": "^[0-9a-f]{64}$" }),
         FieldKind::BlobRef | FieldKind::SimBlobRef => {
-            let how = "{\"bytes\": base64}, {\"hash\": hex, \"len\": n} for a blob this machine holds, or null";
-            json!({ "type": ["object", "null"], "description": format!("{}{how}", crate::edit::takes(f)) })
+            let named = f.link == Some(pe_sim::LinkType::Mesh);
+            let types = if named { json!(["string", "object", "null"]) } else { json!(["object", "null"]) };
+            json!({ "type": types, "description": crate::links::blob_forms(f) })
         }
         FieldKind::Pos => json!({
             "type": "object",
@@ -238,7 +244,7 @@ pub fn schema(snap: &WorldSnapshot, q: &SchemaQuery) -> Result<Schema, ApiError>
                 let all: Vec<String> = cs.iter().filter_map(|c| names.full(*c)).collect();
                 return Err(ApiError::arg("type", NameError::Ambiguous(all).message(t)));
             }
-            Err(NameError::Unknown) => {
+            Err(NameError::Unknown) if crate::names::moved(t).is_none() => {
                 return Err(ApiError::arg(
                     "type",
                     format!("There is no component type {t:?}; schema without a type lists them."),
@@ -358,7 +364,7 @@ mod tests {
         assert_eq!(fields["position"]["x-sync"], "synced");
         assert!(!fields.contains_key("pos"), "the stored name is shown as set takes it");
         // Units come from the registry, in its canonical spelling (world-model.md 3.6).
-        let q = SchemaQuery { type_name: Some("Shape".into()), ..Default::default() };
+        let q = SchemaQuery { type_name: Some("Body".into()), ..Default::default() };
         let Schema::Type { fields, .. } = schema(&s, &q).unwrap() else { panic!() };
         assert_eq!(fields["density"]["x-unit"], "kg/m^3");
         let q = SchemaQuery { type_name: Some("Protection".into()), ..Default::default() };

@@ -5,7 +5,7 @@
 //! - `--inject-fault-at <F>`: it fires at session frame `F`, fixed at start.
 //!
 //! What it does once `F` is set:
-//! - **What changes:** at the end of frame `F`, one ball's radius doubles in this machine's world (its `Shape` row):
+//! - **What changes:** at the end of frame `F`, one ball's radius doubles in this machine's world (its `Collider` row):
 //!   the highest dynamic sphere then, the lowest id among equals. The view draws it larger, and its leaf in the hash
 //!   tree differs from every other machine's. Its physics body stays as it was, so it moves as before.
 //! - **Every time frame `F` is stepped:** live, in a re-simulation, in rung 1's replay and in a root's re-step, as on
@@ -38,7 +38,7 @@ use pe_seams::{
     Activation, CutImport, DomainId, Frame, Hash, ImportError, MemberKey, ObjectId, Offset, Outcome, Pos, SignedEntry,
     Stage, Tree, ViewObject,
 };
-use pe_world::components::{Shape, shape_kind};
+use pe_world::components::{Collider, shape_kind};
 use pe_world::{RowsOf, World};
 
 /// This process's armed fault: main.rs arms it from `--arm-fault` or `--inject-fault-at`, before any replica is made.
@@ -243,18 +243,18 @@ impl Fault {
     }
 }
 
-/// The ball the fault changes, with its `Shape` row: the highest dynamic sphere that isn't a hand, by its body's world
+/// The ball the fault changes, with its `Collider` row: the highest dynamic sphere that isn't a hand, by its body's world
 /// position, and the lowest id among equals. It reads only the state, so every step of the frame picks the same one.
-fn target(w: &PeWorld) -> Option<(ObjectId, Shape)> {
+fn target(w: &PeWorld) -> Option<(ObjectId, Collider)> {
     let hands: BTreeSet<ObjectId> = w.hands().iter().map(|h| h.hand).collect();
-    let mut best: Option<(f64, ObjectId, Shape)> = None;
+    let mut best: Option<(f64, ObjectId, Collider)> = None;
     // `physical` is in id order, and only a strictly higher ball replaces the best, so the lowest id wins a tie.
     for id in w.physical() {
         if hands.contains(&id) {
             continue;
         }
         let Ok(Some(row)) = w.body(id) else { continue };
-        let Some(shape) = w.world().store().get::<Shape>(id).copied() else { continue };
+        let Some(shape) = w.world().store().get::<Collider>(id).copied() else { continue };
         if row.kind != BodyKind::Dynamic || shape.kind != shape_kind::SPHERE {
             continue;
         }
@@ -385,7 +385,7 @@ impl WorldModel for FaultWorld {
     fn physical(&self) -> Vec<ObjectId> {
         self.inner.physical()
     }
-    fn physical_key(&self) -> Option<[u64; 5]> {
+    fn physical_key(&self) -> Option<[u64; 6]> {
         self.inner.physical_key()
     }
     fn is_physical(&self, id: ObjectId) -> bool {
@@ -614,7 +614,7 @@ mod tests {
     }
 
     fn radius(w: &World, id: ObjectId) -> f32 {
-        w.store().get::<Shape>(id).expect("a shape").size[0]
+        w.store().get::<Collider>(id).expect("a shape").size[0]
     }
 
     /// The fault doubles one ball's radius at the end of its frame, and only there: beside a `PeWorld` stepped alike,
@@ -633,8 +633,8 @@ mod tests {
         let ball = fault.ball().expect("it fired");
         assert_ne!(w.root(), plain.root(), "the ball's leaf moved the root");
         assert_eq!(radius(w.world(), ball), 2.0 * radius(plain.world(), ball), "doubled");
-        let changed: Vec<ObjectId> = (plain.world().store().iter::<Shape>())
-            .filter(|(id, s)| w.world().store().get::<Shape>(*id) != Some(*s))
+        let changed: Vec<ObjectId> = (plain.world().store().iter::<Collider>())
+            .filter(|(id, s)| w.world().store().get::<Collider>(*id) != Some(*s))
             .map(|(id, _)| id)
             .collect();
         assert_eq!(changed, vec![ball], "one ball");
@@ -661,7 +661,7 @@ mod tests {
         // The highest ball: no other dynamic sphere's body is above it.
         let top = |id: ObjectId| (w.body(id).expect("a body").expect("physical").pos - Pos::ORIGIN).0[1];
         let highest = (w.physical().into_iter())
-            .filter(|&id| w.world().store().get::<Shape>(id).is_some_and(|s| s.kind == shape_kind::SPHERE))
+            .filter(|&id| w.world().store().get::<Collider>(id).is_some_and(|s| s.kind == shape_kind::SPHERE))
             .all(|id| top(id) <= top(ball));
         assert!(highest, "the highest ball");
     }

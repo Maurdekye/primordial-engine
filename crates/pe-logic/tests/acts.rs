@@ -14,7 +14,7 @@ use pe_sdk::layout::Stage;
 use pe_sim::{ComponentDesc, ComponentId, SimStore, Transform};
 use pe_world::BlobRef;
 use pe_world::acts::{Guests, Launch, StageActs};
-use pe_world::components::{Body, Name, Player, Shape, body_kind, engine_registry, shape_kind};
+use pe_world::components::{Collider, Name, Player, RigidBody, body_kind, engine_registry, shape_kind};
 
 const KEY: Hash = Hash([11; 32]);
 const TAG: ComponentId = ComponentId(ComponentId::FIRST_USER + 99);
@@ -36,7 +36,6 @@ fn cannon() -> &'static [u8] {
             &dir,
             &pe_logic::build::engine_sdk(),
             &target,
-            true,
         )
         .unwrap_or_else(|e| panic!("{e}"))
     })
@@ -107,8 +106,9 @@ impl World {
         let names = own.iter().map(|c| c.name.clone()).collect();
         let mut store = SimStore::new(Arc::new(registry), 0x5eed);
         pe_world::components::register_player(&mut store);
-        let dynamic = Body { kind: body_kind::DYNAMIC, gravity_scale: 1.0, ..Body::default() };
-        let sphere = Shape { kind: shape_kind::SPHERE, density: 800.0, size: [0.1, 0.0, 0.0], ..Shape::default() };
+        let dynamic =
+            RigidBody { kind: body_kind::DYNAMIC, gravity_scale: 1.0, density: 800.0, ..RigidBody::STATIC_DEFAULT };
+        let sphere = Collider { kind: shape_kind::SPHERE, size: [0.1, 0.0, 0.0], ..Collider::default() };
         store.create(oid(FOLDER)).unwrap();
         store.insert(oid(FOLDER), Transform::at(pos(0.0, -50.0, 0.0))).unwrap();
         store.insert(oid(FOLDER), Name { text: BlobRef::of(pe_world::templates::FOLDER.as_bytes()) }).unwrap();

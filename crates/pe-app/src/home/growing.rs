@@ -44,7 +44,7 @@ pub(super) struct Found {
 pub(super) fn decode(bytes: &[u8]) -> Result<Found, ContentError> {
     let read = |b: &[u8]| -> Result<Found, ContentError> {
         let log = savelog::read(b)?;
-        Ok(Found { content: log.state.content().0, log: Some(log) })
+        Ok(Found { content: log.content(), log: Some(log) })
     };
     if savelog::is_log(bytes) {
         return read(bytes);

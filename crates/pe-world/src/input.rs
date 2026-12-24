@@ -13,7 +13,7 @@ use pe_core::{Frame, MemberKey, ObjectId, Pos};
 use pe_seams::{Class, Note, Outcome, Reason, SignedEntry};
 
 use crate::apply::{Footprint, Push, Thrown};
-use crate::components::{Body, Hand, Shape, shape_kind};
+use crate::components::{Collider, Hand, RigidBody, shape_kind};
 use crate::edit::{R, W};
 use crate::fingers::{FINGERS_END, FingerSet, read_section, set_valid, write_section};
 use crate::player::{BodyHandPose, MIN_BODY_POSE_BYTES, MIN_SAMPLE_BYTES, MoveSample, Pending};
@@ -990,7 +990,7 @@ impl World {
                 return Err(crate::player::away_refusal());
             }
         }
-        if !self.store.has::<Body>(object) {
+        if RigidBody::on(&self.store, object).is_none() {
             return Err(invalid());
         }
         // A template is never in play, so never in reach (`crate::templates`).
@@ -1098,7 +1098,7 @@ impl World {
     /// [`World::pick_grab`] with no index: it goes over every body of the world. The measure of what that saves, and what
     /// it is checked against.
     pub fn pick_grab_among_all(&self, now: Frame, author: MemberKey, hand: ObjectId, target: Pos) -> Option<ObjectId> {
-        self.pick_among(self.store.iter::<Body>().map(|(id, _)| id), now, author, hand, target)
+        self.pick_among(self.store.iter::<RigidBody>().map(|(id, _)| id), now, author, hand, target)
     }
 
     /// The best pick among `bodies`, in whatever order they come.
@@ -1130,24 +1130,24 @@ impl World {
         best.map(|(_, id)| id)
     }
 
-    /// Whether a closing hand can take `id` at all: a body marked so that isn't a hand.
+    /// Whether a closing hand can take `id` at all: a body that is on and marked so, and isn't a hand.
     pub(crate) fn grabbable(&self, id: ObjectId) -> bool {
-        self.store.get::<Body>(id).is_some_and(|b| b.grabbable != 0) && !self.store.has::<Hand>(id)
+        RigidBody::on(&self.store, id).is_some_and(|b| b.grabbable != 0) && !self.store.has::<Hand>(id)
     }
 
-    /// The distance from `p` to a body's real shape: its own `Shape` and each compound child's (as [`World::bounds`]
+    /// The distance from `p` to a body's real shape: its own `Collider` and each compound child's (as [`World::bounds`]
     /// walks them), 0 inside one. `None` for a body with no shape it can place.
     fn shape_distance(&self, body: ObjectId, p: Pos) -> Option<f64> {
         let mut best: Option<f64> = None;
         let mut stack = vec![body];
         while let Some(x) = stack.pop() {
-            if let (Some(s), Some(w)) = (self.store.get::<Shape>(x), self.placed(x)) {
+            if let (Some(s), Some(w)) = (self.solid(x), self.placed(x)) {
                 let d = shape_distance(s, &w, p);
                 if d.is_finite() {
                     best = Some(best.map_or(d, |b| b.min(d)));
                 }
             }
-            stack.extend(self.store.children(x).filter(|&c| !self.store.has::<Body>(c)));
+            stack.extend(self.store.children(x).filter(|&c| RigidBody::on(&self.store, c).is_none()));
         }
         best
     }
@@ -1197,7 +1197,7 @@ impl World {
         if !self.store.exists(object) {
             return Err(self.absent(object));
         }
-        if !self.store.has::<Body>(object) {
+        if RigidBody::on(&self.store, object).is_none() {
             return Err(invalid());
         }
         if self.inert(object) {
@@ -1279,14 +1279,14 @@ impl World {
         self.store.world_transform(id).or_else(|| self.store.frame_of(id).and_then(|f| self.store.world_transform(f)))
     }
 
-    /// A body's bounding spheres (7.2): for its own `Shape` and each compound child's (a descendant reached without
+    /// A body's bounding spheres (7.2): for its own `Collider` and each compound child's (a descendant reached without
     /// passing another `Body`), the shape's world centre and a radius covering it, scaled by the largest axis of its
     /// world scale. A box, mesh or hull is bounded by its `size` read as half extents.
     pub(crate) fn bounds(&self, body: ObjectId) -> Vec<(Pos, f64)> {
         let mut out = Vec::new();
         let mut stack = vec![body];
         while let Some(x) = stack.pop() {
-            if let (Some(s), Some(w)) = (self.store.get::<Shape>(x), self.placed(x)) {
+            if let (Some(s), Some(w)) = (self.solid(x), self.placed(x)) {
                 let k = w.scale.iter().fold(0.0f64, |m, v| m.max(f64::from(v.abs())));
                 let [a, b, c] = s.size.map(|v| f64::from(v.abs()));
                 let r = match s.kind {
@@ -1298,7 +1298,7 @@ impl World {
                     out.push((w.pos, r));
                 }
             }
-            stack.extend(self.store.children(x).filter(|&c| !self.store.has::<Body>(c)));
+            stack.extend(self.store.children(x).filter(|&c| RigidBody::on(&self.store, c).is_none()));
         }
         out
     }
@@ -1406,7 +1406,7 @@ impl Pick {
 /// `size[0]` about a segment of half length `size[1]` on the local y axis, both scaled by the largest axis of the
 /// world scale (as the bounds are); a box, hull or mesh as the oriented box of half extents `size` times the scale
 /// on each axis.
-fn shape_distance(s: &Shape, w: &pe_sim::WorldTransform, p: Pos) -> f64 {
+fn shape_distance(s: &Collider, w: &pe_sim::WorldTransform, p: Pos) -> f64 {
     let d = (p - w.pos).0;
     let k = w.scale.iter().fold(0.0f64, |m, v| m.max(f64::from(v.abs())));
     let [a, b, c] = s.size.map(|v| f64::from(v.abs()));

@@ -94,8 +94,10 @@ fn world(places: &[[f64; 2]], tall: f32, scale: f64) -> Scene {
             shape,
             appearance: Appearance { base_color: [color[0], color[1], color[2], 1.0], ..DEFAULT_APPEARANCE },
             radius,
+            material: None,
             outline: None,
             ghost: None,
+            shadows: true,
         };
         (it.id, Kept::from(KeptObject { item: Some(it), ..Default::default() }))
     };
@@ -232,6 +234,27 @@ fn far_things_are_drawn_from_fewer_triangles_and_look_the_same() {
     }
 }
 
+/// Mirrored ones too, on their own and as one model for many. Each thing here is its own mirror image.
+#[test]
+fn far_mirrored_things_look_the_same() {
+    let Some(mut r) = renderer() else { return };
+    let s = world(&many(), 1.8, 1.0);
+    let mirror = |k: &Kept| {
+        let mut o = KeptObject::clone(k);
+        if let Some(it) = &mut o.item {
+            it.scale[0] = -it.scale[0];
+        }
+        Kept::from(o)
+    };
+    let mirrored = Scene { kept: s.kept.iter().map(|(id, k)| (*id, mirror(k))).collect(), ..Default::default() };
+    let [(right, _), _] = pictures(&mut r, &s, camera(1.0, 2.0));
+    let [few, all] = look_the_same(&mut r, &mirrored, camera(1.0, 2.0), "mirrored");
+    assert!(few.stand_ins > 0 && few.kept < all.kept);
+    let (picture, _) = picture(&mut r, &mirrored, camera(1.0, 2.0), true, true);
+    let plain = differing(&picture, &right, 50);
+    assert!(plain < 1.0, "of 1,000 pixels {plain:.2} differ plainly from what isn't mirrored");
+}
+
 /// It goes by pixels, never by metres: a tenth and ten times the size, seen as large, is drawn from few triangles too.
 #[test]
 fn a_small_and_a_giant_player_get_the_same() {
@@ -253,8 +276,10 @@ fn towers(far: f64, leaning: usize) -> Scene {
             shape: Shape::Box { half_extents: half },
             appearance: Appearance { base_color: [color[0], color[1], color[2], 1.0], ..DEFAULT_APPEARANCE },
             radius: half.iter().map(|h| h * h).sum::<f32>().sqrt(),
+            material: None,
             outline: None,
             ghost: None,
+            shadows: true,
         };
         (it.id, Kept::from(KeptObject { item: Some(it), ..Default::default() }))
     };

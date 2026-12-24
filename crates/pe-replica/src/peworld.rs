@@ -36,13 +36,13 @@
 //!   `previous` is the input before, when there was one (@world-model). A hand whose
 //!   object has no world transform is left out.
 //! - **Claims:** every claim, with its hand. An agent's grab has no hand (`ObjectId::NONE`), so it gets no joint.
-//! - **The view** (S5): every object with a `Shape`, a `Light` or a `Hand`, at its world transform, with its
+//! - **The view** (S5): every object with a `Collider`, a `Light` or a `Hand`, at its world transform, with its
 //!   shape in its own units (the view's scale scales it), appearance, light, hand owner and holder. An object with no
 //!   world transform (no `Transform`, or out of range) is not drawn; a hand without a `Shape` is drawn as a
 //!   [`HAND_RADIUS`] sphere. A compound child without a body of its own is published with no velocity (nothing in
 //!   M1's ball pit is compound). A spot light carries its cone angles from pe-world's `Light` into S5's `Spot`.
 //!
-//! **Shapes** (replica.md 2.1): a body's shapes are its own `Shape`, then those of its compound children (the
+//! **Shapes** (replica.md 2.1): a body's shapes are its own `Collider`, then those of its compound children (the
 //! descendants reached without passing another `Body`) in id order, each placed in the body's frame and scaled by
 //! its object's world scale. A child's place composes the local transforms from the body down to it, starting from
 //! the body's world scale, so it does not depend on the body's pose; an object without a `Transform` sits at its
@@ -56,21 +56,23 @@ use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use pe_seams::RemoveReason;
+use pe_seams::{Act, GovOp, GovTable, RemoveReason, Verdict, Why};
 use pe_seams::{
-    Activation, ActivationKey, ActivationOutcome, Class, DomainId, EntryRef, Frame, Hash, Holder, ImportError,
+    Activation, ActivationKey, ActivationOutcome, Class, DomainId, Drawn, EntryRef, Frame, Hash, Holder, ImportError,
     LightKind, MemberKey, ObjectClass, ObjectId, Outcome, Pos, Reason, SignedEntry, Stage, Tree, Version, ViewFlags,
     ViewObject, VoidedWhy,
 };
 use pe_sim::transform::rotate;
 use pe_sim::{Component, ComponentId, SimStore, Transform, WorldTransform};
 use pe_world::components::{
-    Appearance, Body, BodyState, File, Hand, Light, Name, Picture, Playback, Player, Playlist, Shape, Sound, body_kind,
-    file_kind, light_kind, picture_flags, shape_kind, sound_flags, sound_gen, sound_kind,
+    BodyState, BuiltinMesh, Collider, File, Hand, Light, Material, Name, Playback, Player, Playlist, Renderer,
+    RigidBody, Sound, Standard, blend, body_kind, file_kind, light_kind, shape_kind, sound_flags, sound_gen,
+    sound_kind, standard_flags,
 };
 use pe_world::edit::{AssetTarget, Op};
 use pe_world::script::AssetId;
-use pe_world::{Footprint, FrameEnd, RekeyReport, RowsOf, VoidKind, World, input_phase, perm};
+use pe_world::switch::{get_on, get_own};
+use pe_world::{Footprint, FrameEnd, RekeyReport, RowsOf, VoidKind, World, input_phase};
 
 use crate::blobs::{BlobShapes, Built, Read};
 use crate::logic::{ScriptRow, ScriptRunner, StageWorld};
@@ -176,32 +178,29 @@ impl PeWorld {
     /// [`sound_clips`] for `id`'s sound `s` at this state's frame. A stored one (in a folder or a template) doesn't play.
     fn view_clips(&self, id: ObjectId, s: &Sound) -> Option<pe_seams::SoundClips> {
         let store = self.world.store();
-        let list = store.get::<Playlist>(id);
-        let p = store.get::<Playback>(id).filter(|_| !self.world.inert(id))?;
+        let list = get_on::<Playlist>(store, id);
+        let p = get_on::<Playback>(store, id).filter(|_| !self.world.inert(id))?;
         let position = p.over(list).at(self.world.frame().0, self.world.rate().hz());
         sound_clips(s, &Playback { position, ..*p }, list, store.node(id).creator)
     }
 
-    /// What `id` shows on its front: its picture, or a file's card on the box it is drawn as. `None` for an invalid row.
-    fn view_face(&self, id: ObjectId) -> Option<Arc<pe_seams::Face>> {
+    /// The file `id` is, if it is one.
+    fn view_file(&self, id: ObjectId) -> Option<Arc<pe_seams::CarriedFile>> {
         let s = self.world.store();
-        let shape = s.get::<Shape>(id).filter(|sh| sh.kind == shape_kind::BOX);
-        let lift = shape.map_or(0.0, |sh| sh.size[2]);
-        let blob = |r: &pe_world::BlobRef| pe_seams::BlobRef(Hash(r.hash));
-        let f = s.get::<File>(id).filter(|f| f.invalid_field().is_none());
-        let name = || {
-            let text = s.get::<Name>(id).and_then(|n| self.world.blobs().get(&n.text));
-            Arc::<str>::from(text.map_or_else(String::new, |b| String::from_utf8_lossy(&b).into_owned()))
-        };
-        if let Some(p) = s.get::<Picture>(id).filter(|p| p.invalid_field().is_none()) {
-            let both_sides = p.flags & picture_flags::BOTH_SIDES != 0;
-            let shows = pe_seams::Shows::Picture { file: blob(&p.content), both_sides };
-            let take = f.filter(|f| f.content == p.content).map(|_| name());
-            return Some(Arc::new(pe_seams::Face { shows, size: p.size, lift, take, by: s.node(id).creator }));
-        }
+        let f = get_on::<File>(s, id).filter(|f| f.invalid_field().is_none())?;
+        let text = get_on::<Name>(s, id).and_then(|n| self.world.blobs().get(&n.text));
+        let name = Arc::<str>::from(text.map_or_else(String::new, |b| String::from_utf8_lossy(&b).into_owned()));
+        let content = pe_seams::BlobRef(Hash(f.content.hash));
+        Some(Arc::new(pe_seams::CarriedFile { content, name, by: s.node(id).creator }))
+    }
+
+    /// The card of `file`, which `id` is, on the box it is drawn as, if it is switched on.
+    fn view_card(&self, id: ObjectId, file: &pe_seams::CarriedFile) -> Option<Arc<pe_seams::Face>> {
+        let s = self.world.store();
+        let f = get_on::<File>(s, id).filter(|f| f.card != 0)?;
         // Invisible by default: a file with nothing drawn has no card either.
-        let f = f.filter(|_| s.has::<Appearance>(id))?;
-        let shape = shape?;
+        let looks_box = |r: &&Renderer| BuiltinMesh::named(&r.mesh) == Some(BuiltinMesh::Box);
+        let size = get_on::<Renderer>(s, id).filter(looks_box)?.size.map(view_length);
         let kind = match f.kind {
             file_kind::PICTURE => pe_seams::FileKind::Picture,
             file_kind::SOUND => pe_seams::FileKind::Sound,
@@ -209,26 +208,20 @@ impl PeWorld {
             _ => pe_seams::FileKind::Other,
         };
         // Its controls, on a sound of its own that has not run out.
-        let own = s.get::<Sound>(id).is_some_and(|v| v.kind == sound_kind::CLIP && v.asset == f.content);
-        let playing = s.get::<Playback>(id).filter(|_| own && !s.has::<Playlist>(id)).map(|p| {
+        let own = get_on::<Sound>(s, id).is_some_and(|v| v.kind == sound_kind::CLIP && v.asset == f.content);
+        let alone = own && !self.world.there(id, Playlist::ID);
+        let playing = get_on::<Playback>(s, id).filter(|_| alone).map(|p| {
             let at = p.at(self.world.frame().0, self.world.rate().hz());
             p.playing != 0 && !self.world.inert(id) && (p.period > 0 || at < p.duration)
         });
-        let name = name();
-        let take = Some(name.clone());
-        let shows = pe_seams::Shows::Card { file: blob(&f.content), kind, len: f.len, name, playing };
-        Some(Arc::new(pe_seams::Face {
-            shows,
-            size: [2.0 * shape.size[0], 2.0 * shape.size[1]],
-            lift,
-            take,
-            by: s.node(id).creator,
-        }))
+        let shows = pe_seams::Shows::Card { file: file.content, kind, len: f.len, name: file.name.clone(), playing };
+        Some(Arc::new(pe_seams::Face { shows, size: [2.0 * size[0], 2.0 * size[1]], lift: size[2], by: file.by }))
     }
 
     /// What the view shows of each of `ids` that has a world pose, in their order.
     fn view_each(&self, ids: impl IntoIterator<Item = ObjectId>) -> Vec<ViewObject> {
         let s = self.world.store();
+        let mut materials = Materials::default();
         let held: BTreeMap<ObjectId, Holder> =
             self.world.claims().map(|(object, c)| (object, Holder { member: c.member, hand: c.hand })).collect();
         ids.into_iter()
@@ -240,7 +233,7 @@ impl PeWorld {
                 let body_of = s.get::<Player>(id).map(|p| p.owner).or_else(|| {
                     s.parent(id).filter(|_| !s.has::<Hand>(id)).and_then(|b| s.get::<Player>(b)).map(|p| p.owner)
                 });
-                let own = s.get::<Shape>(id).filter(|sh| view_shape(sh).is_some());
+                let own = self.world.solid(id).filter(|c| view_shape(c).is_some());
                 // A hand without a shape of its own carries the sphere it will push with: a collider, which pe-render
                 // doesn't draw (it draws the avatar's hand marker instead: render.md 6).
                 let shape =
@@ -251,6 +244,7 @@ impl PeWorld {
                     (None, None) => 0.0,
                 };
                 let node = s.node(id);
+                let file = self.view_file(id);
                 Some(ViewObject {
                     id,
                     class: ObjectClass::World,
@@ -261,10 +255,11 @@ impl PeWorld {
                     angular_velocity: [0.0; 3],
                     radius,
                     shape,
-                    appearance: s.get::<Appearance>(id).map(view_appearance),
-                    light: s.get::<Light>(id).and_then(view_light),
-                    sound: s.get::<Sound>(id).and_then(|v| view_sound(v, || self.view_clips(id, v))),
-                    face: self.view_face(id),
+                    light: get_on::<Light>(s, id).and_then(view_light),
+                    sound: get_on::<Sound>(s, id).and_then(|v| view_sound(v, || self.view_clips(id, v))),
+                    drawn: get_on::<Renderer>(s, id).and_then(|r| view_drawn(r, t.scale, || materials.of(s, r, id))),
+                    face: file.as_ref().and_then(|f| self.view_card(id, f)),
+                    file,
                     hand_of: hand
                         .map(|h| (h.owner, if h.side == 0 { pe_seams::Hand::Left } else { pe_seams::Hand::Right })),
                     body_of,
@@ -329,25 +324,12 @@ impl PeWorld {
         &mut self.world
     }
 
-    /// A member's graceful leave at its entry's stamp (agreement.md 8; world-model.md 2.4): pe-world removes the
-    /// leaver's hands, moving their children up with their world poses kept, ends its claims and drops its permission
-    /// bits. The physics follows as it would an edit that removed the hands and reparented their children: the
-    /// children's bodies through the effects, and the hands' bodies and grab joints at the frame's hand sync, which
-    /// builds both from the world's hands and claims. A `Leave` that S3 voids (`LastMember`, or one stepped before
-    /// its void is known) is dropped like any voided entry, and the re-simulation brings the hands back.
+    /// `member` leaves at `entry` (its own `Leave`, or a `Remove` of it): pe-world removes its hands, moving their children up
+    /// with their world poses kept, ends its claims and drops its permission bits (world-model.md 2.4). The physics follows
+    /// as it would an edit that did so: the children's bodies through the effects, and the hands' bodies and grab joints at
+    /// the frame's hand sync, which builds both from the world's hands and claims.
     ///
-    /// A `Remove` (S3 v1.13) is the same for the key it removes, at the `Remove`'s stamp: [`Self::leave_of`]. Who may
-    /// remove is decided here too, at the entry's place in the replay (M2 F4a, pe-seams membership.rs): only an admin
-    /// of the table there, never of itself, else refused (`NoPermission`), so a late kick re-runs from its stamp like
-    /// any late entry. A silence vote (`Remove{k, Silent}`) is nothing in the world. A `Remove{k, Departed}` is k's
-    /// leave when its author is k or an admin (ruling (a) of 2026-12-10; a plain member's of another key is a forged
-    /// claim), and nothing on a key with no row. (The silence tally whose members signed departures went with the vote
-    /// in M2 F6.)
-    fn leave(&mut self, entry: &SignedEntry) -> (Outcome, Effects) {
-        self.leave_of(entry.entry.author, entry, false)
-    }
-
-    /// `member` leaves at `entry` (its own `Leave`, or a `Remove` of it). A removal `for_cause` (an admin's kick, the
+    /// Whether it goes is [`GovTable::judge`]'s to say. A removal `for_cause` (an admin's kick, the
     /// game's split, or a forged admin claim's author) also takes its key off the domain's invited list (the Private
     /// item, @engine-architect's 4; @coordinator-opus, 2026-12-17: any removal of a member does, a voluntary leave or
     /// departure doesn't), so it can't join a Private domain again until an admin invites it again.
@@ -401,103 +383,113 @@ impl PeWorld {
                 });
                 (outcome, effects)
             }
-            Class::Protocol if pe_seams::is_leave(entry) => self.leave(entry),
-            Class::Protocol if pe_seams::Remove::of(entry).is_some() => match pe_seams::Remove::of(entry).flatten() {
-                // M2 F4a (membership by stamp, pe-seams membership.rs): only an admin kicks, and never itself; a kick
-                // by anyone else is refused and does nothing.
-                // M2 F4b, option A: a kick by a member without ADMIN (its own included) is a forged claim.
-                // (The split-on-proof item) `Split`, an admin's game's automatic removal on a proof, is a kick here.
-                Some(pe_seams::Remove { key, reason: RemoveReason::Admin | RemoveReason::Split }) => {
-                    let author = entry.entry.author;
-                    if !self.world.permits(author, perm::ADMIN) {
-                        if self.world.permits(author, 0) {
-                            return self.forged_claim(entry);
-                        }
-                        return (Outcome::Refused { op: None, reason: Reason::NoPermission }, Effects::default());
-                    }
-                    if key == author {
-                        return (Outcome::Refused { op: None, reason: Reason::NoPermission }, Effects::default());
-                    }
-                    self.leave_of(key, entry, true)
-                }
-                // A silence vote is S3's alone (agreement.md 8, "Silent members"): nothing in the world.
-                Some(pe_seams::Remove { reason: RemoveReason::Silent, .. }) => (applied(), Effects::default()),
-                // k's leave, as for an admin's `Remove`. Its author must be a member (M2 F4a), else it is refused
-                // `NoPermission`; for another key an admin too (ruling (a) of 2026-12-10, @design-reviewer's M2;
-                // pe-seams membership.rs has the same rule), else it is a forged admin claim and its author goes, as
-                // for a plain member's kick. An admin's or the key's own departure on a key with no row is a true
-                // no-op: no refusal, nothing written, so duplicates can't move the root (@world-model). Only here: any
-                // other path to `World::leave` with no row keeps its refusal. (Nothing signs one by itself on the F6
-                // line: the silence tally that did went with the vote.)
-                Some(pe_seams::Remove { key, reason: RemoveReason::Departed }) => {
-                    let author = entry.entry.author;
-                    if !self.world.permits(author, 0) {
-                        (Outcome::Refused { op: None, reason: Reason::NoPermission }, Effects::default())
-                    } else if key != author && !self.world.permits(author, perm::ADMIN) {
-                        // A plain member's departure of another key: a forged admin claim, as its kick is.
-                        self.forged_claim(entry)
-                    } else if self.world.permits(key, 0) {
-                        self.leave_of(key, entry, false)
-                    } else {
-                        (applied(), Effects::default())
-                    }
-                }
-                None => (Outcome::Refused { op: None, reason: Reason::Malformed }, Effects::default()),
-            },
-            Class::Protocol if pe_seams::Return::of(entry).is_some() => match pe_seams::Return::of(entry).flatten() {
-                Some(r) => self.come_back(frame, entry, r.key),
-                None => (Outcome::Refused { op: None, reason: Reason::Malformed }, Effects::default()),
-            },
-            Class::Protocol => match pe_seams::Admit::of(entry) {
-                Some(admit) => self.admit(frame, entry, admit),
-                None => (applied(), Effects::default()),
-            },
+            Class::Protocol => self.apply_gov(frame, entry),
             Class::Governance => (applied(), Effects::default()),
         }
     }
 
-    /// A member's join (agreement.md 8; app.md 4, "Joining from a cut"): an `Admit` that S3 makes effective at its
-    /// place in the final log. pe-world records the key with the role the entry names and creates its two hands, owned
-    /// by it, at the entry's frame (`World::admit`), so every replica holds the joiner from the same frame, and the
-    /// world at the reconfiguring cut E, which E's certificate covers, holds it for the joiner's import. Who may admit
-    /// is judged here at the entry's place (M2 F4a, pe-seams membership.rs): an author without the ADMIN bit in the
-    /// table there is refused (`NoPermission`), forged admin claims included (the user's ruling of 2026-12-08: every
-    /// machine checks the admin grant itself). While S3 still voids, an `Admit` it voids (`NotAuthorized`, `NoChange`)
-    /// and this replica stepped before its void was known is dropped like any voided entry. The two can disagree the
-    /// other way until F6 removes S3's voids: an admin kicked at s whose `Admit` is stamped between s and the epoch
-    /// switch is effective for S3 and refused here, so S3 holds a member this world has no row for. Nothing in pe-app,
-    /// pe-api or pe-mcp writes a kick today, so no app run reaches it. Refused here as well: a malformed payload. A key that
-    /// is a member of the world already is a returning member (F3's n = 2 branch: B on the new line, which S3's epoch
-    /// doesn't hold yet): `World::admit` keeps its hands and permissions and spawns nothing. In a session's own line S3
-    /// voids such an `Admit` (`NoChange`), so stepping it before the void is known changes nothing.
-    /// The hands need no effects: the frame's hand sync builds their bodies from the world's hands, as for a `Leave`.
-    fn admit(&mut self, frame: Frame, entry: &SignedEntry, admit: Option<pe_seams::Admit>) -> (Outcome, Effects) {
+    /// A membership entry: `Admit`, `Leave`, `Remove`, `Return` (agreement.md 8). pe-seams' [`GovTable::step`] says what it
+    /// does at its place in the replay, on this world's table, and the membership fold steps by the same; so a late one
+    /// re-runs from its stamp like any late entry. Here it is carried out:
+    /// - **A join** records the key with its role and gives it two hands at the entry's frame, so every replica holds the
+    ///   joiner from the same frame, and the world a joiner imports holds it too. An `Admit` of a member keeps its hands
+    ///   and rights (F3's n = 2 branch), and makes a hand it lacks. The hands need no effects: the frame's hand sync builds
+    ///   their bodies from the world's hands.
+    /// - **A member going**, by its leave, its departure, a kick or a split, is [`Self::leave_of`]. For cause, its key also
+    ///   goes off the domain's invited list.
+    /// - **A return** is what a leave does, then what an `Admit` with the role it holds does (M3 A8, 1i): its old hands and
+    ///   claims go, what they held stays where it is, and it has two new hands at the spawn. Its place on a Private
+    ///   domain's list stays, as at a leave.
+    /// - **A forged admin claim** (option A; the user's rulings of 2026-12-08) is its author's leave for cause, with
+    ///   `Note::ForgedAdmin`.
+    /// - **An admin's decision about a player**, a change of the matrix or the roles, and a report of what a player is to
+    ///   another change the table alone, unless they keep somebody out who is here: that is a leave for cause.
+    /// - **Nothing in the world:** a silence vote (`Remove{k, Silent}`, S3's alone), any other well-formed Protocol entry,
+    ///   and an admin's departure of a key that is out already, which is no refusal, so duplicates can't move the root
+    ///   (@world-model).
+    fn apply_gov(&mut self, frame: Frame, entry: &SignedEntry) -> (Outcome, Effects) {
         let refused = |reason| (Outcome::Refused { op: None, reason }, Effects::default());
-        let Some(admit) = admit else { return refused(Reason::Malformed) };
-        // M2 F4a (membership by stamp): only an admin's `Admit` has an effect, judged at its place in the replay. M2
-        // F4b, option A: one by a member without ADMIN is a forged claim; one by a key with no row is refused.
         let author = entry.entry.author;
-        if !self.world.permits(author, perm::ADMIN) {
-            if self.world.permits(author, 0) {
-                return self.forged_claim(entry);
+        let Some(act) = Act::of(entry) else {
+            // Not one that changes who is a member: malformed, or none of its concern.
+            let malformed = GovOp::is_malformed(entry);
+            return if malformed { refused(Reason::Malformed) } else { (applied(), Effects::default()) };
+        };
+        let mut gov = self.world.gov_for(author, act.op.about(author)).clone();
+        match gov.step(&act) {
+            Verdict::Nothing(why) => match why {
+                Why::NotAllowed | Why::NoRight | Why::NoMember | Why::KeptOut | Why::Stale => {
+                    refused(Reason::NoPermission)
+                }
+                Why::Full => refused(Reason::Full { limit: pe_seams::MAX_MEMBERS as u32 }),
+                Why::ListFull => refused(Reason::Full { limit: pe_seams::MAX_STANDINGS as u32 }),
+                Why::NoRole | Why::LastAdmin | Why::InUse => refused(Reason::Invalid { field: None }),
+                Why::GoneAlready | Why::Chosen | Why::NoChange => (applied(), Effects::default()),
+            },
+            Verdict::Proven => {
+                self.world.set_gov(gov);
+                refused(Reason::NoPermission)
             }
-            return refused(Reason::NoPermission);
+            Verdict::Present { key } => self.admit_with(frame, entry, key, None),
+            Verdict::Opens { key, .. } => self.admit_with(frame, entry, key, Some(gov)),
+            Verdict::Closes { key, for_cause } => self.gone_with(key, entry, for_cause, gov),
+            Verdict::ClosesNotKept { key } => {
+                let (mut outcome, effects) = self.gone_with(key, entry, true, gov);
+                if let Outcome::Applied { notes, .. } = &mut outcome {
+                    notes.push(pe_seams::Note::NotKeptOut { key });
+                }
+                (outcome, effects)
+            }
+            Verdict::Reopens { key, .. } => {
+                let left = self.leave_of(key, entry, false);
+                if !matches!(left.0, Outcome::Applied { .. }) {
+                    return left;
+                }
+                let (outcome, _) = self.admit_with(frame, entry, key, Some(gov));
+                (outcome, left.1)
+            }
+            Verdict::Forged => {
+                let (mut outcome, effects) = self.gone_with(author, entry, true, gov);
+                if let Outcome::Applied { notes, .. } = &mut outcome {
+                    notes.push(pe_seams::Note::ForgedAdmin { author });
+                }
+                (outcome, effects)
+            }
+            // Rights alone: nothing in the world moves for them.
+            Verdict::Role { .. } | Verdict::Row { .. } | Verdict::Rules => {
+                self.world.set_gov(gov);
+                (applied(), Effects::default())
+            }
         }
-        // (M2, join alignment C1) Never past the cap, as the membership fold has it: a new key into a full session.
-        let members = self.world.member_count();
-        if members >= pe_seams::MAX_MEMBERS && !self.world.permits(admit.key, 0) {
-            return refused(Reason::Full { limit: pe_seams::MAX_MEMBERS as u32 });
-        }
-        self.admit_with(frame, entry, admit.key, admit.role)
     }
 
-    /// Records `key` with `role` and gives it its hands, for an `Admit` or a `Return` judged already.
-    fn admit_with(&mut self, frame: Frame, entry: &SignedEntry, key: MemberKey, role: u32) -> (Outcome, Effects) {
+    /// [`Self::leave_of`], and the table as the entry left it.
+    fn gone_with(&mut self, key: MemberKey, entry: &SignedEntry, for_cause: bool, gov: GovTable) -> (Outcome, Effects) {
+        let done = self.leave_of(key, entry, for_cause);
+        if matches!(done.0, Outcome::Applied { .. }) {
+            self.world.set_gov(gov);
+        }
+        done
+    }
+
+    /// Records `key` with the table its `Admit` or `Return` left (`None`: it stays) and gives it the hands it lacks.
+    fn admit_with(
+        &mut self,
+        frame: Frame,
+        entry: &SignedEntry,
+        key: MemberKey,
+        gov: Option<GovTable>,
+    ) -> (Outcome, Effects) {
         // Where it stands: the lowest slot of the genesis row no hand takes, read from the world as it stands when this
         // `Admit` applies (pe-world's `World::join_spawn`, world-model.md 2.4). From the agreed log, the member is
         // recorded whatever its spawn does (`World::admission`, M2 F4b), as pe-seams' membership fold counts it.
         let spawn = self.world.join_spawn();
-        match self.world.admission(entry.entry.line, key, role, frame, spawn) {
+        let line = entry.entry.line;
+        let admitted = match gov {
+            Some(gov) => self.world.admission_by(gov, line, key, frame, spawn),
+            None => self.world.admission(line, key, 0, frame, spawn),
+        };
+        match admitted {
             Ok(a) if a.spawn_failed.is_some() => (
                 Outcome::Applied {
                     created: Vec::new(),
@@ -510,41 +502,6 @@ impl PeWorld {
             Ok(_) => (applied(), Effects::default()),
             Err(_) => (Outcome::Refused { op: None, reason: Reason::Invalid { field: None } }, Effects::default()),
         }
-    }
-
-    /// (M3 A8, 1i) A member back from a new game, by an admin's `Return` (pe-seams membership.rs has the same rule): what
-    /// its leave does, then what an `Admit` with the role it holds here does, both at the entry's place. So its old hands
-    /// and claims go, what they held stays where it is, and it has two new hands at the spawn. Its place on a Private
-    /// domain's list stays, as at a leave. Refused, with nothing changed, for a key that is no member here (its kick or
-    /// leave came first) and for the author's own key; by a member without ADMIN it is a forged claim.
-    fn come_back(&mut self, frame: Frame, entry: &SignedEntry, key: MemberKey) -> (Outcome, Effects) {
-        let refused = |reason| (Outcome::Refused { op: None, reason }, Effects::default());
-        let author = entry.entry.author;
-        if key == author || !self.world.permits(author, 0) {
-            return refused(Reason::NoPermission);
-        }
-        if !self.world.permits(author, perm::ADMIN) {
-            return self.forged_claim(entry);
-        }
-        let Some(role) = self.world.role_of(key) else { return refused(Reason::NoPermission) };
-        let left = self.leave_of(key, entry, false);
-        if !matches!(left.0, Outcome::Applied { .. }) {
-            return left;
-        }
-        let (outcome, _) = self.admit_with(frame, entry, key, role);
-        (outcome, left.1)
-    }
-
-    /// A forged admin claim (M2 F4b, option A; the user's rulings of 2026-12-08): an `Admit`, a `Return` or a kick by a member
-    /// without ADMIN at its place. It applies as its author's leave at that place, with `Note::ForgedAdmin`, and the
-    /// claimed action does nothing, as pe-seams' membership fold has it.
-    fn forged_claim(&mut self, entry: &SignedEntry) -> (Outcome, Effects) {
-        let author = entry.entry.author;
-        let (mut outcome, effects) = self.leave_of(author, entry, true);
-        if let Outcome::Applied { notes, .. } = &mut outcome {
-            notes.push(pe_seams::Note::ForgedAdmin { author });
-        }
-        (outcome, effects)
     }
 
     /// The author's prediction ([`Predict`]) around one applied entry. A commit of the local member's starts one. Once
@@ -744,22 +701,25 @@ impl WorldModel for PeWorld {
     fn end_reads(&mut self) -> Option<crate::world::EntryReads> {
         use pe_world::Read;
         use pe_world::components::ids;
-        // Records only entries write (@world-model's review of L4 (b)): Body, Shape, Name, Folder and Protection
+        // Records only entries write (@world-model's review of L4 (b)): Body, Collider, Renderer, Name, Folder, Active and Protection
         // (entry ops only; scripts may not write them), Node (entry ops through `touch` and the script re-key),
-        // Appearance and Light (script-writable: on this list only because a scripted copy goes whole, so they leave
+        // Material, Standard and Light (script-writable: on this list only because a scripted copy goes whole, so they leave
         // it with any change that lets one run masked). Not Hand: its grip and engaged are rewritten at every frame's
         // end from its pack, and a pack is dropped when its pose can't be placed against the (possibly stale) parent.
         // Packs: a hand's (0), a body hand's (1) and a move (2); not a ground (3, `write_grounds`). Everything else,
         // `Transform`, `BodyState`, `Player` and any component added later, is stale-capable (fail-closed).
-        const ENTRY_ONLY: [pe_sim::ComponentId; 8] = [
+        const ENTRY_ONLY: [pe_sim::ComponentId; 11] = [
             pe_sim::ComponentId::NODE,
             ids::NAME,
-            ids::SHAPE,
-            ids::BODY,
-            ids::APPEARANCE,
+            ids::COLLIDER,
+            ids::RIGID_BODY,
+            ids::RENDERER,
+            ids::MATERIAL,
+            ids::STANDARD,
             ids::LIGHT,
             ids::PROTECTION,
             ids::FOLDER,
+            ids::ACTIVE,
         ];
         self.recorded.as_ref()?;
         let reads = self.end_recorded();
@@ -774,6 +734,7 @@ impl WorldModel for PeWorld {
                 (_, Some(o)) => out.keyed.push(o),
                 (Read::Member(m), None) => out.tables.push(crate::world::TableRead::Member(*m)),
                 (Read::Push(m), None) => out.tables.push(crate::world::TableRead::Push(*m)),
+                (Read::Roles, None) => out.tables.push(crate::world::TableRead::Other),
                 (_, None) => out.tables.push(crate::world::TableRead::Other),
             }
         }
@@ -1014,7 +975,7 @@ impl WorldModel for PeWorld {
         self.world.physical()
     }
 
-    fn physical_key(&self) -> Option<[u64; 5]> {
+    fn physical_key(&self) -> Option<[u64; 6]> {
         Some(self.world.physical_key())
     }
 
@@ -1118,7 +1079,7 @@ impl WorldModel for PeWorld {
 
     fn view_objects(&self) -> Vec<ViewObject> {
         let s = self.world.store();
-        let mut ids: BTreeSet<ObjectId> = s.iter::<Shape>().map(|(id, _)| id).collect();
+        let mut ids: BTreeSet<ObjectId> = s.iter::<Collider>().map(|(id, _)| id).collect();
         ids.extend(s.iter::<Light>().map(|(id, _)| id));
         ids.extend(s.iter::<Hand>().map(|(id, _)| id));
         // Every other placed object (a group, a spawn point, a script's holder): a marker-only entry, with no shape,
@@ -1162,6 +1123,8 @@ impl WorldModel for PeWorld {
         let mut moved = with_below(s.changed_since(&mark.rows, &skip));
         skip.push(Transform::ID);
         let mut out = with_below(s.changed_since(&mark.rows, &skip));
+        // Where a material changed, came, went or was switched, by itself or with what is above it: whatever draws with it.
+        out.extend(self.world.drawn_with(&out));
         // What the view shows of an object that is in no row of it, nor of anything above it.
         out.extend(s.iter::<Hand>().map(|(id, _)| id));
         for (body, _) in s.iter::<Player>() {
@@ -1188,8 +1151,9 @@ impl WorldModel for PeWorld {
     fn view_some(&self, ids: &[ObjectId]) -> Vec<ViewObject> {
         let s = self.world.store();
         // As `view_objects` chooses them; one without a `Transform` has no world pose.
-        let drawn =
-            |id: &ObjectId| !s.has::<Player>(*id) || s.has::<Shape>(*id) || s.has::<Light>(*id) || s.has::<Hand>(*id);
+        let drawn = |id: &ObjectId| {
+            !s.has::<Player>(*id) || s.has::<Collider>(*id) || s.has::<Light>(*id) || s.has::<Hand>(*id)
+        };
         self.view_each(ids.iter().copied().filter(drawn))
     }
 
@@ -1471,8 +1435,94 @@ impl WorldModel for PeWorld {
     }
 }
 
-/// pe-world's shape as the view's (S5), in the object's own units; `None` for an unknown kind or a missing mesh.
-fn view_shape(sh: &Shape) -> Option<pe_seams::Shape> {
+/// A length to draw with: a renderer's size is anyone's to write, and nothing refuses a bad one.
+fn view_length(v: f32) -> f32 {
+    if v.is_finite() { v.abs() } else { 0.0 }
+}
+
+/// How a renderer draws its object (world-model.md 3.2b); `None` when it is switched off or its mesh is empty.
+fn view_drawn(r: &Renderer, scale: [f32; 3], material: impl FnOnce() -> Arc<pe_seams::Material>) -> Option<Drawn> {
+    if r.active == 0 || r.mesh.is_none() {
+        return None;
+    }
+    let [x, y, z] = r.size.map(view_length);
+    let box_radius = |h: [f32; 3]| h.iter().zip(scale).map(|(h, s)| (h * s) * (h * s)).sum::<f32>().sqrt();
+    let (mesh, radius) = match BuiltinMesh::named(&r.mesh) {
+        Some(BuiltinMesh::Box) => (pe_seams::Shape::Box { half_extents: [x, y, z] }, box_radius([x, y, z])),
+        Some(BuiltinMesh::Sphere) => (pe_seams::Shape::Sphere { radius: x }, x * largest(scale)),
+        Some(BuiltinMesh::Capsule) => {
+            (pe_seams::Shape::Capsule { radius: x, half_height: y }, (x + y) * largest(scale))
+        }
+        Some(BuiltinMesh::Flat) => (pe_seams::Shape::Flat { half_extents: [x, y] }, box_radius([x, y, 0.0])),
+        None => (pe_seams::Shape::Mesh(pe_seams::BlobRef(Hash(r.mesh.hash))), box_radius([x, y, z])),
+    };
+    Some(Drawn { mesh, radius, shadows: r.shadows != 0, material: material() })
+}
+
+/// The materials of one view, each made once however many renderers use it.
+#[derive(Default)]
+struct Materials {
+    made: BTreeMap<ObjectId, Arc<pe_seams::Material>>,
+    plain: Option<Arc<pe_seams::Material>>,
+}
+
+impl Materials {
+    /// The material `id`'s renderer draws with: the one its link names, else its own object's, else plain grey. A link to
+    /// an object that is gone or has no `Material` counts as empty. It leads to one that is switched off as to any other, and
+    /// to a stored one; only what isn't named, the own material and the inputs beside a material, is left out if it is off.
+    fn of(&mut self, s: &SimStore, r: &Renderer, id: ObjectId) -> Arc<pe_seams::Material> {
+        let named = Some(r.material).filter(|m| !m.is_none()).and_then(|m| Some((m, s.get::<Material>(m)?)));
+        let found = named.or_else(|| Some((id, get_on::<Material>(s, id)?)));
+        let Some((source, m)) = found else {
+            return self.plain.get_or_insert_with(|| Arc::new(pe_seams::Material::PLAIN)).clone();
+        };
+        let made = self.made.entry(source);
+        made.or_insert_with(|| {
+            let standard = get_own::<Standard>(s, source).copied().unwrap_or_default();
+            Arc::new(view_material(source, s.node(source).creator, m, &standard))
+        })
+        .clone()
+    }
+}
+
+fn view_material(source: ObjectId, by: MemberKey, m: &Material, s: &Standard) -> pe_seams::Material {
+    let map = |r: &pe_world::BlobRef| (!r.is_none()).then_some(pe_seams::BlobRef(Hash(r.hash)));
+    let flag = |f: u32| s.flags & f != 0;
+    pe_seams::Material {
+        source: Some(source),
+        by: Some(by),
+        blend: match m.blend {
+            blend::CUTOUT => pe_seams::Blend::Cutout,
+            blend::BLENDED => pe_seams::Blend::Blended,
+            _ => pe_seams::Blend::Solid,
+        },
+        both_sides: m.both_sides != 0,
+        color: s.color,
+        emissive: s.emissive,
+        roughness: s.roughness,
+        metalness: s.metalness,
+        maps: pe_seams::Maps {
+            color: map(&s.color_map),
+            normal: map(&s.normal_map),
+            roughness: map(&s.roughness_map),
+            metalness: map(&s.metalness_map),
+            occlusion: map(&s.occlusion_map),
+            emissive: map(&s.emissive_map),
+        },
+        normal_strength: s.normal_strength,
+        occlusion_strength: s.occlusion_strength,
+        cutoff: s.cutoff,
+        tile: s.tile,
+        offset: s.offset,
+        green_down: flag(standard_flags::GREEN_DOWN),
+        sharp: flag(standard_flags::SHARP),
+        clamp: flag(standard_flags::CLAMP),
+        unlit: s.unlit != 0,
+    }
+}
+
+/// A collider as the view's shape (S5), in the object's own units; `None` for an unknown kind or a missing mesh.
+fn view_shape(sh: &Collider) -> Option<pe_seams::Shape> {
     match sh.kind {
         shape_kind::BOX => Some(pe_seams::Shape::Box { half_extents: sh.size }),
         shape_kind::SPHERE => Some(pe_seams::Shape::Sphere { radius: sh.size[0] }),
@@ -1486,7 +1536,7 @@ fn view_shape(sh: &Shape) -> Option<pe_seams::Shape> {
 
 /// The bounding radius the view culls by (render.md 12): the shape's, world scale applied. A mesh's or a hull's
 /// `size` is the half extents of its bounding box (world-model.md 8.1), so it is bounded like a box.
-fn shape_radius(sh: &Shape, scale: [f32; 3]) -> f32 {
+fn shape_radius(sh: &Collider, scale: [f32; 3]) -> f32 {
     match sh.kind {
         shape_kind::SPHERE => sh.size[0] * largest(scale),
         shape_kind::CAPSULE => (sh.size[0] + sh.size[1]) * largest(scale),
@@ -1499,16 +1549,6 @@ fn shape_radius(sh: &Shape, scale: [f32; 3]) -> f32 {
 
 fn largest(scale: [f32; 3]) -> f32 {
     scale.iter().fold(0.0_f32, |m, s| m.max(s.abs()))
-}
-
-fn view_appearance(a: &Appearance) -> pe_seams::Appearance {
-    pe_seams::Appearance {
-        base_color: a.base,
-        emissive: a.emissive,
-        roughness: a.roughness,
-        metalness: a.metalness,
-        material: (!a.material.is_none()).then_some(pe_seams::BlobRef(Hash(a.material.hash))),
-    }
 }
 
 /// What a clip plays: the object's list, or without one the sound's own file, with `p` its playback, settled at the
@@ -1580,16 +1620,16 @@ fn view_sound(s: &Sound, clips: impl FnOnce() -> Option<pe_seams::SoundClips>) -
 /// every machine finds comes before a blob only this one lacks ([`Unbuildable::BlobAbsent`]).
 fn body_row(world: &World, shapes: &BlobShapes, id: ObjectId) -> Result<Option<BodyRow>, Unbuildable> {
     let store = world.store();
-    let Some(body) = store.get::<Body>(id) else {
+    let Some(body) = RigidBody::on(store, id) else {
         return Ok(None);
     };
     // A template is never physical (pe-world `templates`).
     if world.inert(id) {
         return Ok(None);
     }
-    let own = store.get::<Shape>(id);
-    let children: Vec<(ObjectId, &Shape)> =
-        compound_children(world, id).into_iter().filter_map(|c| Some((c, store.get::<Shape>(c)?))).collect();
+    let own = world.solid(id);
+    let children: Vec<(ObjectId, &Collider)> =
+        compound_children(world, id).into_iter().filter_map(|c| Some((c, world.solid(c)?))).collect();
     if own.is_none() && children.is_empty() {
         return Ok(None);
     }
@@ -1603,8 +1643,8 @@ fn body_row(world: &World, shapes: &BlobShapes, id: ObjectId) -> Result<Option<B
     let origin = WorldTransform { pos: Pos::ORIGIN, rot: IDENTITY_ROTATION, scale: at.scale };
     let mut parts = Vec::new();
     let mut absent = None;
-    let mut add = |object: ObjectId, shape: &Shape, placed: &WorldTransform| {
-        match part(world, shapes, object, shape, placed) {
+    let mut add = |object: ObjectId, shape: &Collider, placed: &WorldTransform| {
+        match part(world, shapes, object, shape, body.density, placed) {
             Ok(p) => parts.push(p),
             Err(a @ Unbuildable::BlobAbsent { .. }) => {
                 absent.get_or_insert(a);
@@ -1650,13 +1690,13 @@ fn body_row(world: &World, shapes: &BlobShapes, id: ObjectId) -> Result<Option<B
     Ok(Some(row))
 }
 
-/// The descendants of `body` reached without passing another `Body`, in id order.
+/// The descendants of `body` reached without passing another `Body` that is switched on, in id order.
 fn compound_children(world: &World, body: ObjectId) -> Vec<ObjectId> {
     let store = world.store();
     let mut found = Vec::new();
     let mut stack: Vec<ObjectId> = store.children(body).collect();
     while let Some(x) = stack.pop() {
-        if store.has::<Body>(x) {
+        if RigidBody::on(store, x).is_some() {
             continue;
         }
         found.push(x);
@@ -1685,14 +1725,15 @@ fn in_body(store: &SimStore, origin: &WorldTransform, body: ObjectId, child: Obj
     Some(placed)
 }
 
-/// One shape, `object`'s, at `placed`, its place in its body's frame and its world scale. The body's own shape sits at
+/// One shape, `object`'s, of a body of `density`, at `placed`, its place in its body's frame and its world scale. The body's own shape sits at
 /// the body's origin, unturned. A primitive is scaled by the scale's magnitude; a mesh or a hull keeps its signs, so a
 /// negative axis mirrors it (@coordinator-opus, point 1).
 fn part(
     world: &World,
     shapes: &BlobShapes,
     object: ObjectId,
-    shape: &Shape,
+    shape: &Collider,
+    density: f32,
     placed: &WorldTransform,
 ) -> Result<ShapePart, Unbuildable> {
     let center = (placed.pos - Pos::ORIGIN).0.map(|c| c as f32);
@@ -1719,7 +1760,7 @@ fn part(
         shape_kind::MESH | shape_kind::HULL => blob_part(world, shapes, shape, placed, center)?,
         _ => return Err(Unbuildable::Shape(ShapeReason::UnknownKind)),
     };
-    Ok(ShapePart { shape: row, density: shape.density, object })
+    Ok(ShapePart { shape: row, density: shape.density_on(density), object })
 }
 
 /// A mesh or a hull, from its blob (world-model.md 3.2), at `placed`; `center` is its position as the build uses it.
@@ -1730,7 +1771,7 @@ fn part(
 fn blob_part(
     world: &World,
     shapes: &BlobShapes,
-    shape: &Shape,
+    shape: &Collider,
     placed: &WorldTransform,
     center: [f32; 3],
 ) -> Result<ShapeRow, Unbuildable> {
@@ -1915,7 +1956,7 @@ fn effects(before: &World, after: &World, footprint: &Footprint, tables: &[Objec
     Effects { changed, pushes, throws, grabs: footprint.grabs.clone(), written }
 }
 
-/// `id`'s body: itself if it has a `Body`, else its nearest ancestor with one.
+/// `id`'s body: itself if it has a `Body` that is switched on, else its nearest ancestor with one.
 fn owner(world: &World, id: ObjectId) -> Option<ObjectId> {
     let store = world.store();
     let mut at = id;
@@ -1923,7 +1964,7 @@ fn owner(world: &World, id: ObjectId) -> Option<ObjectId> {
         if !store.exists(at) {
             return None;
         }
-        if store.has::<Body>(at) {
+        if RigidBody::on(store, at).is_some() {
             return Some(at);
         }
         at = store.parent(at)?;
@@ -1961,6 +2002,96 @@ fn subtree(world: &World, top: ObjectId) -> Vec<ObjectId> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// How a renderer draws (world-model.md 3.2b): a built-in mesh by its size, a stored one by its blob, and nothing when
+    /// it is off or empty. Anyone may write a size, so a bad one never reaches the renderer.
+    #[test]
+    fn the_view_takes_a_renderer_s_mesh_and_size() {
+        let plain = || Arc::new(pe_seams::Material::PLAIN);
+        let see = |r: &Renderer| view_drawn(r, [2.0, 1.0, -1.0], plain).map(|d| (d.mesh, d.radius, d.shadows));
+        let named = |m: BuiltinMesh, size| Renderer { mesh: m.blob(), size, ..Renderer::default() };
+        let boxed = named(BuiltinMesh::Box, [1.0, 2.0, 1.0]);
+        let half_extents = [1.0, 2.0, 1.0];
+        assert_eq!(see(&boxed), Some((pe_seams::Shape::Box { half_extents }, 3.0, true)));
+        assert_eq!(see(&Renderer { active: 0, ..boxed }), None);
+        assert_eq!(see(&Renderer { mesh: pe_world::BlobRef::NONE, ..boxed }), None);
+        assert_eq!(see(&Renderer { shadows: 0, ..boxed }).map(|d| d.2), Some(false));
+        let ball = see(&named(BuiltinMesh::Sphere, [0.5, 9.0, 9.0]));
+        assert_eq!(ball, Some((pe_seams::Shape::Sphere { radius: 0.5 }, 1.0, true)));
+        let pill = see(&named(BuiltinMesh::Capsule, [0.5, 1.0, 9.0]));
+        assert_eq!(pill, Some((pe_seams::Shape::Capsule { radius: 0.5, half_height: 1.0 }, 3.0, true)));
+        let flat = see(&named(BuiltinMesh::Flat, [2.0, 3.0, 9.0]));
+        assert_eq!(flat, Some((pe_seams::Shape::Flat { half_extents: [2.0, 3.0] }, 5.0, true)));
+        let blob = pe_world::BlobRef::of(b"a mesh");
+        let stored = see(&Renderer { mesh: blob, size: [1.0, 2.0, 1.0], ..Renderer::default() });
+        assert_eq!(stored, Some((pe_seams::Shape::Mesh(pe_seams::BlobRef(Hash(blob.hash))), 3.0, true)));
+        let bad = see(&named(BuiltinMesh::Box, [f32::NAN, -2.0, f32::INFINITY]));
+        assert_eq!(bad, Some((pe_seams::Shape::Box { half_extents: [0.0, 2.0, 0.0] }, 2.0, true)));
+    }
+
+    /// Which material a renderer draws with: the linked object's, else its own object's, else plain grey; and one copy for
+    /// all that share it.
+    #[test]
+    fn the_view_takes_the_linked_material_then_the_own_one_then_grey() {
+        let oid = ObjectId::from_u128;
+        let mut s = SimStore::new(Arc::new(pe_world::components::engine_registry()), 1);
+        (1..=4).for_each(|id| s.create(oid(id)).expect("new"));
+        s.insert(oid(1), Material { blend: blend::CUTOUT, both_sides: 1, ..Material::default() }).expect("a row");
+        let map = pe_world::BlobRef::of(b"a picture");
+        let red = Standard {
+            color: [1.0, 0.0, 0.0, 1.0],
+            normal_map: map,
+            flags: standard_flags::SHARP,
+            ..Standard::default()
+        };
+        s.insert(oid(1), red).expect("a row");
+        s.insert(oid(2), Material::default()).expect("a row");
+        let mut all = Materials::default();
+        let mut of = |link: ObjectId, id| all.of(&s, &Renderer { material: link, ..Renderer::default() }, oid(id));
+        let linked = of(oid(1), 2);
+        assert_eq!((linked.source, linked.color, linked.blend), (Some(oid(1)), red.color, pe_seams::Blend::Cutout));
+        assert_eq!(linked.by, Some(s.node(oid(1)).creator), "who made the material's object");
+        assert!(linked.both_sides && linked.sharp && !linked.clamp && !linked.green_down);
+        assert_eq!((linked.maps.normal, linked.maps.color), (Some(pe_seams::BlobRef(Hash(map.hash))), None));
+        assert!(Arc::ptr_eq(&linked, &of(oid(1), 3)) && Arc::ptr_eq(&linked, &of(ObjectId::NONE, 1)), "one copy");
+        // A link to nothing, to an object that is gone, and to one without a material all count as empty.
+        for link in [ObjectId::NONE, oid(99), oid(4)] {
+            let own = of(link, 2);
+            assert_eq!((own.source, own.color), (Some(oid(2)), Standard::default().color), "its own, with no inputs");
+            assert_eq!(*of(link, 3), pe_seams::Material::PLAIN);
+        }
+    }
+
+    /// (The user, 2026-12-24) A link leads to a material though its object, a group above that, or the material itself is
+    /// switched off. What is only found on an object isn't there while it is off: a renderer's own material, and the inputs.
+    #[test]
+    fn a_link_leads_to_a_material_that_is_switched_off() {
+        use pe_world::components::Active;
+        let oid = ObjectId::from_u128;
+        let red = Standard { color: [1.0, 0.0, 0.0, 1.0], ..Standard::default() };
+        let mut s = SimStore::new(Arc::new(pe_world::components::engine_registry()), 1);
+        (1..=3).for_each(|id| s.create(oid(id)).expect("new"));
+        s.set_parent(oid(1), Some(oid(3)), None).expect("in the group");
+        for id in [1, 2] {
+            s.insert(oid(id), Material::default()).expect("a row");
+            s.insert(oid(id), red).expect("a row");
+        }
+        let of = |s: &SimStore, link, id| {
+            let m = Materials::default().of(s, &Renderer { material: link, ..Renderer::default() }, oid(id));
+            (m.source, m.color)
+        };
+        let without = |c| Active::default().listing([c]).expect("a list");
+        let off = Active { on: 0, ..Active::default() };
+        for (id, a) in [(1, off), (3, off), (1, without(Material::ID))] {
+            let mut s = s.clone();
+            s.insert(oid(id), a).expect("switched");
+            assert_eq!(of(&s, oid(1), 2), (Some(oid(1)), red.color), "{id}");
+        }
+        s.insert(oid(1), without(Standard::ID)).expect("switched");
+        assert_eq!(of(&s, oid(1), 2), (Some(oid(1)), Standard::default().color), "with no inputs");
+        s.insert(oid(2), without(Material::ID)).expect("switched");
+        assert_eq!(of(&s, ObjectId::NONE, 2), (None, pe_seams::Material::PLAIN.color));
+    }
 
     /// Every kind of pe-world's `Light` the view names, a spot light with its cone; an unknown kind is not drawn.
     #[test]

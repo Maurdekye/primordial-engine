@@ -74,25 +74,30 @@ pub struct WorldAccess {
     pub browsable: bool,
     pub who: Who,
     pub invited: Vec<MemberKey>,
+    /// Those of `invited` whom an admin invited by name: friends to an admin, as far as their role goes.
+    pub by_name: Vec<MemberKey>,
     pub admins: Vec<MemberKey>,
+    /// Whom an admin keeps out (agreement.md 8): nobody can let them in.
+    pub kept_out: Vec<MemberKey>,
     /// Not the world's: whom this machine's player lets in as friends ([`Opener::friends`]).
     pub friends: Vec<MemberKey>,
 }
 
 impl WorldAccess {
     /// Whether a key that isn't a member may join or browse as far as [`Who`] goes: always when that is anyone, else
-    /// one of [`Self::admitted`].
+    /// one of [`Self::admitted`]. Never one that is kept out.
     pub fn admits_key(&self, key: MemberKey) -> bool {
-        self.who == Who::Anyone || self.admitted().contains(&key)
+        !self.kept_out.contains(&key) && (self.who == Who::Anyone || self.admitted().contains(&key))
     }
 
     /// The keys outside the members that a domain not open to anyone admits, each once: the invited, the admins
-    /// (@coordinator-opus, 2026-12-17: always admitted) and this machine's player's friends. A join, a browse
+    /// (@coordinator-opus, 2026-12-17: always admitted) and this machine's player's friends, but nobody who is kept out.
+    /// A join, a browse
     /// (`serve::State::admitted`) and the machine-wide ask are all judged by this one set.
     pub fn admitted(&self) -> Vec<MemberKey> {
         let mut out: Vec<MemberKey> = Vec::new();
         for k in self.invited.iter().chain(&self.admins).chain(&self.friends) {
-            if !out.contains(k) {
+            if !out.contains(k) && !self.kept_out.contains(k) {
                 out.push(*k);
             }
         }
@@ -364,8 +369,12 @@ pub struct Opener {
     /// (The Private item) Who could join the world, and its invited list, at the last tick or join request.
     who: Who,
     invited: Vec<MemberKey>,
+    by_name: Vec<MemberKey>,
+    kept_out: Vec<MemberKey>,
     /// The keys removed for cause that this machine knows of: never let in as friends.
     removed: std::collections::BTreeSet<MemberKey>,
+    /// This member may let in its player's friends, without being an admin ([`Opener::note_right`]).
+    lets_friends_in: bool,
     /// Whether the last card signed said Private: a change reissues it at the next tick.
     carded_private: bool,
     next_tick: Option<HostTime>,
@@ -398,7 +407,10 @@ impl Opener {
             reach: Reach::Lan,
             who: Who::Anyone,
             invited: Vec::new(),
+            by_name: Vec::new(),
+            kept_out: Vec::new(),
             removed: Default::default(),
+            lets_friends_in: false,
             carded_private: false,
             next_tick: None,
             presence: None,
@@ -464,20 +476,37 @@ impl Opener {
             browsable: self.browsable,
             who: self.who,
             invited: self.invited.clone(),
+            by_name: self.by_name.clone(),
+            kept_out: self.kept_out.clone(),
             friends: self.friends(self.who, &admins),
             admins,
         }
     }
 
     /// Whom this machine's player lets in as friends now: everyone on their own list ([`crate::friends`]), if the
-    /// domain is for friends and they may admit them, which its admins may (the user, 2026-12-22). Nobody else learns
+    /// domain is for friends and they may admit them, which its admins may (the user, 2026-12-22), and whoever else has
+    /// the right ([`crate::join::LetsIn::Friends`]). Nobody else learns
     /// of the list: a player this one hasn't added is refused, though another here may have added them
     /// (@coordinator-opus). One removed for cause comes back only by an admin's invite.
     pub fn friends(&self, who: Who, admins: &[MemberKey]) -> Vec<MemberKey> {
-        if who != Who::Friends || !admins.contains(&self.me) {
+        if who != Who::Friends || !(admins.contains(&self.me) || self.lets_friends_in) {
             return Vec::new();
         }
         crate::friends::added(self.me).into_iter().filter(|k| !self.removed.contains(k)).collect()
+    }
+
+    /// Whether a member that may let in its friends alone lets `key` in: a friend, while the domain is open to friends or to
+    /// anyone. Never before the agreed world was read.
+    pub fn lets_friend_in(&self, key: MemberKey) -> bool {
+        self.visibility != Visibility::Closed
+            && self.who != Who::Invited
+            && !self.removed.contains(&key)
+            && crate::friends::relation(self.me, key) != pe_seams::Relation::Stranger
+    }
+
+    /// Whom this member may let in, as the inviter knows it.
+    pub fn note_right(&mut self, lets_in: crate::join::LetsIn) {
+        self.lets_friends_in = lets_in == crate::join::LetsIn::Friends;
     }
 
     /// The keys removed for cause, as the hook knows them.
@@ -489,6 +518,16 @@ impl Opener {
     /// that isn't a member is judged on them (the Private item).
     pub fn note_who(&mut self, who: Who, invited: Vec<MemberKey>) {
         (self.who, self.invited) = (who, invited);
+    }
+
+    /// Whom of the invited an admin invited by name, read with them.
+    pub fn note_by_name(&mut self, keys: Vec<MemberKey>) {
+        self.by_name = keys;
+    }
+
+    /// Whom an admin keeps out, read with them.
+    pub fn note_kept_out(&mut self, keys: Vec<MemberKey>) {
+        self.kept_out = keys;
     }
 
     /// Whether a key that isn't a member may join as far as [`Who`] goes ([`WorldAccess::admits_key`]), as last read.
@@ -2364,7 +2403,9 @@ mod tests {
             browsable: true,
             who: Who::Invited,
             invited: vec![friend],
+            by_name: Vec::new(),
             admins: vec![boss],
+            kept_out: Vec::new(),
             friends: Vec::new(),
         };
         assert!(a.admits_key(boss) && a.admits_key(friend) && !a.admits_key(stranger));
@@ -2375,6 +2416,12 @@ mod tests {
             assert_eq!(a.admitted().contains(&k), a.admits_key(k), "{k:?}");
         }
         assert_eq!(WorldAccess { admins: vec![friend, boss], ..a.clone() }.admitted(), [friend, boss]);
+        // (Guest rights) Whoever an admin keeps out is admitted nowhere, on the invited list or in a domain open to anyone.
+        let out = WorldAccess { kept_out: vec![friend], ..a.clone() };
+        assert_eq!(out.admitted(), [boss]);
+        assert!(out.admits_key(boss) && !out.admits_key(friend));
+        let anyone = WorldAccess { who: Who::Anyone, ..out };
+        assert!(anyone.admits_key(stranger) && !anyone.admits_key(friend));
         let (mut o, me) = opener();
         let presence = Arc::new(Presence::default());
         o.set_presence(presence.clone(), [4, 4, 4, 4]);

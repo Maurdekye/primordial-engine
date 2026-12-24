@@ -43,11 +43,45 @@ pub enum NameError {
     Prefix(Vec<String>),
 }
 
+/// What replaced each engine component whose name is gone (world-model.md 3.2b), for whoever still uses it.
+const MOVED: [(&str, &str); 3] = [
+    (
+        "Shape",
+        "Shape is now two components: Collider for what's solid and Renderer for what's drawn. Set both to resize an \
+         object. Its density is Body.density.",
+    ),
+    (
+        "Appearance",
+        "Appearance is now Standard, on an object with a Material: color (was base), emissive, roughness, metalness and \
+         their textures. The Renderer of an object says which Material it has.",
+    ),
+    ("Picture", "Picture is now a Renderer with a flat mesh, and a Material whose Standard.color_map is the picture."),
+];
+
+/// The first component name in `s` that is an engine component's old one.
+pub fn old_in(s: &pe_seams::world_api::Selector) -> Option<&str> {
+    use pe_seams::world_api::Selector;
+    match s {
+        Selector::Has(t) if moved(t).is_some() => Some(t),
+        Selector::All(all) => all.iter().find_map(old_in),
+        _ => None,
+    }
+}
+
+/// What to use instead of `name`, if it is an engine component's old name.
+pub fn moved(name: &str) -> Option<&'static str> {
+    let bare = split(name).0;
+    MOVED.iter().find(|m| m.0 == bare).map(|m| m.1)
+}
+
 impl NameError {
     /// The refusal's text for `name`, for a call that `on_object` names an object or not.
     pub fn message(&self, name: &str) -> String {
         match self {
-            NameError::Unknown => format!("There is no component {name:?}; schema lists them."),
+            NameError::Unknown => match moved(name) {
+                Some(now) => now.to_string(),
+                None => format!("There is no component {name:?}; schema lists them."),
+            },
             NameError::Ambiguous(all) => {
                 format!("{name:?} names more than one component here; name one: {}.", all.join(", "))
             }
@@ -229,6 +263,11 @@ impl Names {
             Some(ids) if !ids.is_empty() => Ok(ids.clone()),
             _ => Err(NameError::Unknown),
         }
+    }
+
+    /// [`moved`], unless a script here declares the name.
+    pub fn moved(&self, name: &str) -> Option<&'static str> {
+        moved(name).filter(|_| self.resolve_all(name).is_err())
     }
 
     /// How a response names `c` on an object to which `attached` are attached: bare where the bare name resolves to

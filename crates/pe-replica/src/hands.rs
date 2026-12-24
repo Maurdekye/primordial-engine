@@ -236,7 +236,7 @@ pub struct Passes {
 #[derive(Clone, Debug)]
 struct Clean {
     /// The world model's key: while this, the generation and the hands are the same, nothing can have become stale.
-    key: [u64; 5],
+    key: [u64; 6],
     /// The physics' [`PhysicsWorld::bodies_gen`].
     bodies: u64,
     /// The physical hands, sorted.
@@ -258,7 +258,7 @@ struct Listed<'a> {
 
 /// How the stale-body pass finds what changed in the world model.
 struct Follow<'a> {
-    key: [u64; 5],
+    key: [u64; 6],
     mark: &'a dyn Fn() -> Option<PhysicalMark>,
     changed: &'a dyn Fn(&PhysicalMark) -> Option<Vec<ObjectId>>,
 }

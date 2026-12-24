@@ -1,29 +1,24 @@
 //! The build service, v0 (docs/spec/logic.md 4.2): compile one script crate to wasm32 with flags the service fixes.
 //!
-//! - `cargo rustc --release --target wasm32-unknown-unknown`, the release profile overridden to the user's
-//!   `rel-fast` (opt-level 3, no LTO, 16 codegen units, `panic = "abort"`, no debug information, symbols stripped)
-//!   **except incremental, which is off**: a warm cache and a clean build are not promised the same bytes, and fuel
-//!   follows the bytes (design-reviewer, shader-reviewer L1). Every machine's build is the canonical
-//!   one, the author's included, since its hash is the one the others compare (6.2 step 3);
+//! - **The service runs rustc itself, without cargo:** once for pe-sdk ([`built_sdk`]) and once for each script. No text of a
+//!   script's author is read by anything but rustc and its linker, and nothing one build leaves is read by the next.
+//! - Every setting that decides the module's bytes is written out ([`COMPILE`], [`CODEGEN`]): the user's `rel-fast` profile
+//!   (opt-level 3, no LTO, 16 codegen units, `panic = "abort"`, no debug information, symbols stripped), **not
+//!   incremental**: a warm cache and a clean build are not promised the same bytes, and fuel follows the bytes. Every
+//!   machine's build is the canonical one, the author's included, since its hash is the one the others compare (6.2 step 3);
 //! - `-F unsafe_code` on the script crate only (its dependency pe-sdk keeps its own `unsafe`), 4.1;
-//! - a 64 KiB stack (`-zstack-size=65536`), and `--remap-path-prefix` for the script's folder, pe-sdk's folder, the
-//!   target directory and Cargo's home, so the bytes do not depend on where the machine keeps them (shader-reviewer
-//!   M3: pe-sdk's panic locations survive `strip`);
-//! - the script's `Cargo.toml` is checked first against 4.1 by a strict allowlist ([`check_manifest`]): no build
-//!   script, no dependency but pe-sdk, no profile, patch or target sections; and its pe-sdk must be the engine's,
-//!   the folder the caller names, so a script cannot have another crate built in pe-sdk's place, with a build
-//!   script or a procedural macro of its own (shader-reviewer, round 2);
-//! - every other output-affecting setting pinned: the CPU and the feature list of 5.3, debug assertions and overflow
-//!   checks off, `CARGO_INCREMENTAL=0`, no rustc wrapper (coordinator);
+//! - a 64 KiB stack (`-zstack-size=65536`), and `--remap-path-prefix` for the script's folder, pe-sdk's and the target
+//!   directory, so the bytes do not depend on where the machine keeps them (pe-sdk's panic locations survive `strip`);
+//! - a crate with a `Cargo.toml` of its own is checked against 4.1 by a strict allowlist ([`check_manifest`]): no build
+//!   script, no dependency but pe-sdk, no profile, patch or target sections; and its pe-sdk must be the engine's, the
+//!   folder the caller names;
 //! - its own target directory, given by the caller (one per world);
 //! - **isolated from the machine** (logic.md 6.2b, under the build-asymmetry ruling: a build one
-//!   member passes and another fails splits the session): the pinned toolchain's own cargo and rustc by absolute
-//!   path ([`Toolchain`]), never a rustup proxy, which picks the compiler from a `rust-toolchain` file around the
-//!   working folder; a cleared environment with a short fixed list ([`KEEP_ENV`]); the crate itself as the working
-//!   folder; and a `CARGO_HOME` of the service's own, inside the target directory. [`build_archive`], the path every
-//!   module takes (4.2), also refuses a work folder that sits under a cargo configuration, and after the build
-//!   refuses a module whose compile read a file outside its archive and pe-sdk, or any environment variable
-//!   ([`check_reads`], from rustc's dep-info).
+//!   member passes and another fails splits the session): the pinned toolchain's own rustc by absolute path
+//!   ([`Toolchain`]), never a rustup proxy, which picks the compiler from a `rust-toolchain` file around the working folder;
+//!   a cleared environment with a short fixed list ([`KEEP_ENV`]); and the crate itself as the working folder. After the
+//!   build [`build_archive`], the path every module takes (4.2), refuses a module whose compile read a file outside its
+//!   archive, or any environment variable ([`check_reads`], from rustc's dep-info).
 //!
 //! [`build_for_row`] is what a voter attests with: the archive built, metered and compared with the row's
 //! `author_module`, retried as 6.2b says before a failure is reported, with [`FailReason`] for `BuildFailed`.
@@ -44,12 +39,11 @@ pub mod confine;
 
 #[derive(Debug)]
 pub enum BuildError {
-    /// cargo could not be started.
+    /// The compiler could not be started, or was stopped.
     Spawn(String),
     /// The compiler refused the script. `text` is what a console shows: rustc's short rendering of each diagnostic,
-    /// then cargo's own output. `diagnostics` are rustc's messages, parsed from its JSON (`--message-format=
-    /// json-diagnostic-short`), in the order rustc gave them; empty when rustc printed none (cargo failed first, or
-    /// the compiler was killed). `crate_dir` is the folder rustc ran in: a relative path in a message (`couldn't read
+    /// and whatever else it printed. `diagnostics` are rustc's messages, parsed from its JSON, in the order rustc gave
+    /// them; empty when it printed none (it was killed). `crate_dir` is the folder rustc ran in: a relative path in a message (`couldn't read
     /// `src\table.rs``) is relative to it, not to the engine's working folder (@shader-reviewer on v11-r1).
     Rustc { text: String, diagnostics: Vec<RustcMessage>, crate_dir: PathBuf },
     /// The build went past its memory budget of `cap` bytes ([`confine`]) and was ended; `peak` is the most it was seen
@@ -75,8 +69,6 @@ pub enum BuildError {
     Io(String),
     /// The toolchain is not one the service runs: not found, or a rustup proxy (logic.md 6.2b).
     Toolchain(String),
-    /// The machine around the build could change it: a cargo configuration above the work folder (6.2b).
-    Environment(String),
     /// The compile read something outside the archive and pe-sdk: a file, or an environment variable (6.2b's
     /// dep-info check). `BuildFailed`'s reason `Refused`, the same on every machine. The text is for this machine's
     /// console and log only, never for an entry or anything replicated: it can name a local path (6.2a item 2;
@@ -87,7 +79,7 @@ pub enum BuildError {
 impl std::fmt::Display for BuildError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            BuildError::Spawn(e) => write!(f, "could not run cargo: {e}"),
+            BuildError::Spawn(e) => write!(f, "could not run the compiler: {e}"),
             BuildError::Rustc { text, .. } => write!(f, "the script did not compile:\n{text}"),
             BuildError::Cap { cap, .. } => {
                 write!(f, "the script needs more than {} MiB of memory to build, the most a script may take", cap >> 20)
@@ -103,7 +95,6 @@ impl std::fmt::Display for BuildError {
             BuildError::TooBig(e) => f.write_str(e),
             BuildError::Io(e) => write!(f, "the build service's files: {e}"),
             BuildError::Toolchain(e) => write!(f, "the build service's toolchain (logic.md 6.2b): {e}"),
-            BuildError::Environment(e) => write!(f, "the build service's folder (logic.md 6.2b): {e}"),
             BuildError::Refused(e) => write!(f, "the script reads outside its source (logic.md 6.2b): {e}"),
         }
     }
@@ -122,7 +113,7 @@ pub struct RustcMessage {
 }
 
 /// A place in a script's source. `file` is as rustc names it after the service's remaps: crate-relative for the
-/// script, `src/lib.rs`, the path in its archive (cargo hands rustc a relative name, which no prefix remap touches;
+/// script, `src/lib.rs`, the path in its archive (rustc is given a relative name, which no prefix remap touches;
 /// the per-file remap gives it `/` separators on Windows); `/pe-sdk/...` for pe-sdk; never this machine's folder.
 /// `line` and `column` count from 1.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -132,32 +123,21 @@ pub struct RustcSpan {
     pub column: u32,
 }
 
-/// Splits cargo's `--message-format=json-diagnostic-short` output (one JSON object per line on stdout) into rustc's
-/// diagnostics and their short renderings. Lines that are not a `compiler-message` (artifacts, build-finished, or
-/// anything not JSON) are skipped.
-pub fn parse_rustc_json(stdout: &str) -> (Vec<RustcMessage>, String) {
+/// Splits what rustc prints with `--error-format=json --json=diagnostic-short` (one JSON object per line on stderr) into its
+/// diagnostics and their short renderings. A line that isn't JSON, such as a panic of the compiler's, stays in the text as
+/// it is; other JSON is skipped.
+pub fn parse_rustc_json(stderr: &str) -> (Vec<RustcMessage>, String) {
     let mut out = Vec::new();
-    let mut rendered = String::new();
-    for (_, m, r) in parse_json(stdout) {
-        rendered.push_str(&r);
-        if !r.is_empty() && !r.ends_with('\n') {
-            rendered.push('\n');
-        }
-        out.push(m);
-    }
-    (out, rendered)
-}
-
-/// Each `compiler-message`: the name of the target rustc was compiling (`script`, `pe_sdk`), the message, and its
-/// short rendering.
-fn parse_json(stdout: &str) -> Vec<(String, RustcMessage, String)> {
-    let mut out = Vec::new();
-    for line in stdout.lines() {
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
-        if v.get("reason").and_then(|r| r.as_str()) != Some("compiler-message") {
+    let mut text = String::new();
+    for line in stderr.lines() {
+        let Ok(m) = serde_json::from_str::<serde_json::Value>(line) else {
+            text.push_str(line);
+            text.push('\n');
+            continue;
+        };
+        if m.get("$message_type").and_then(|t| t.as_str()) != Some("diagnostic") {
             continue;
         }
-        let Some(m) = v.get("message") else { continue };
         let s = |k: &str| m.get(k).and_then(|x| x.as_str()).unwrap_or_default().to_owned();
         let spans: Vec<RustcSpan> = m
             .get("spans")
@@ -172,19 +152,16 @@ fn parse_json(stdout: &str) -> Vec<(String, RustcMessage, String)> {
             })
             .collect();
         let code = m.get("code").and_then(|c| c.get("code")).and_then(|c| c.as_str()).map(str::to_owned);
-        let target =
-            v.get("target").and_then(|t| t.get("name")).and_then(|n| n.as_str()).unwrap_or_default().to_owned();
-        let mut rendered = s("rendered");
-        let notes = if spans.is_empty() && s("level") == "error" { tool_notes(m) } else { String::new() };
-        if !notes.is_empty() {
-            if !rendered.is_empty() && !rendered.ends_with('\n') {
-                rendered.push('\n');
+        let notes = if spans.is_empty() && s("level") == "error" { tool_notes(&m) } else { String::new() };
+        for part in [s("rendered"), notes] {
+            text.push_str(&part);
+            if !part.is_empty() && !part.ends_with('\n') {
+                text.push('\n');
             }
-            rendered.push_str(&notes);
         }
-        out.push((target, RustcMessage { level: s("level"), code, message: s("message"), spans }, rendered));
+        out.push(RustcMessage { level: s("level"), code, message: s("message"), spans });
     }
-    out
+    (out, text)
 }
 
 /// The notes of an error without a place in the source, which the short rendering leaves out: for a failed
@@ -205,57 +182,25 @@ fn tool_notes(m: &serde_json::Value) -> String {
 }
 
 /// A module the service built, and rustc's warnings about the script crate's own source, for the author (pe-api's
-/// `Built.warnings`, @api-eng). pe-sdk's warnings are not the author's and are left out, and so is rustc's
-/// summary line (`1 warning emitted`), which points at no place.
+/// `Built.warnings`, @api-eng), without rustc's summary line (`1 warning emitted`), which points at no place.
 #[derive(Debug)]
 pub struct Built {
     pub wasm: Vec<u8>,
     pub warnings: Vec<RustcMessage>,
-    /// The dep-info files of the pe-sdk this build linked, from cargo's `compiler-artifact` records (fresh ones
-    /// too): what [`check_reads`] checks besides the script's own. A shared target can hold other pe-sdk copies'
-    /// dep-info, which this build never read (@api-eng: every deployed pe-app has its own copy).
-    pub sdk_dep_info: Vec<PathBuf>,
-    /// The most memory the build's processes used together, where it is measured ([`confine`]).
+    /// rustc's dep-info of the script: every file and variable its compile asked for ([`check_reads`]).
+    pub dep_info: String,
+    /// The most memory the processes of the script's compile used together, where it is measured ([`confine`]).
     pub peak_bytes: Option<u64>,
-}
-
-/// The dep-info file of each `pe_sdk` unit cargo reports in its JSON output: a `compiler-artifact` record names the
-/// unit's outputs, `deps/libpe_sdk-<hash>.rlib` (and `.rmeta`), and rustc writes its dep-info beside them as
-/// `deps/pe_sdk-<hash>.d`.
-pub fn sdk_dep_info(stdout: &str) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    for line in stdout.lines() {
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
-        if v.get("reason").and_then(|r| r.as_str()) != Some("compiler-artifact") {
-            continue;
-        }
-        let name = v.get("target").and_then(|t| t.get("name")).and_then(|n| n.as_str()).unwrap_or_default();
-        if name.replace('-', "_") != "pe_sdk" {
-            continue;
-        }
-        for f in v.get("filenames").and_then(|f| f.as_array()).into_iter().flatten().filter_map(|f| f.as_str()) {
-            let f = Path::new(f);
-            let stem = f.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
-            if let (Some(dir), Some(unit)) = (f.parent(), stem.strip_prefix("lib")) {
-                let d = dir.join(format!("{unit}.d"));
-                if !out.contains(&d) {
-                    out.push(d);
-                }
-            }
-        }
-    }
-    out
 }
 
 impl std::error::Error for BuildError {}
 
-/// The pinned toolchain the service runs, by absolute path (logic.md 6.2b): its own `cargo` and `rustc`. Never a
+/// The pinned toolchain the service runs, by absolute path (logic.md 6.2b): its own `rustc`. Never a
 /// rustup proxy: a proxy picks the compiler from a `rust-toolchain` file in or above the working folder, or from
 /// `RUSTUP_TOOLCHAIN`, so the same command can build with another compiler and give other bytes, without an error
 /// [V `scripts/iter_bench_toolchain_min.py`: through the proxy outside the repo, nightly 1.94 and other hashes].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Toolchain {
-    pub cargo: PathBuf,
     pub rustc: PathBuf,
 }
 
@@ -268,11 +213,9 @@ impl Toolchain {
         if exe("rustup").exists() {
             return Err(BuildError::Toolchain(format!("{} holds rustup's proxies, not a toolchain", bin.display())));
         }
-        let tc = Toolchain { cargo: exe("cargo"), rustc: exe("rustc") };
-        for f in [&tc.cargo, &tc.rustc] {
-            if !f.is_file() {
-                return Err(BuildError::Toolchain(format!("no {}", f.display())));
-            }
+        let tc = Toolchain { rustc: exe("rustc") };
+        if !tc.rustc.is_file() {
+            return Err(BuildError::Toolchain(format!("no {}", tc.rustc.display())));
         }
         Ok(tc)
     }
@@ -331,25 +274,39 @@ fn cleared_env<'a>(cmd: &'a mut Command, tc: &Toolchain) -> &'a mut Command {
     cmd
 }
 
-/// The build's job count, the same on every machine (logic.md 6.2b) [I: 4 builds about as fast as 16 here].
-pub const BUILD_JOBS: u32 = 4;
-
-/// The `--config` overrides that make `--release` the `rel-fast` profile.
-const PROFILE: &[&str] = &[
-    "profile.release.opt-level=3",
-    "profile.release.lto=false",
-    "profile.release.codegen-units=16",
-    "profile.release.incremental=false",
-    "profile.release.panic=\"abort\"",
-    "profile.release.debug=false",
-    "profile.release.strip=\"symbols\"",
-    // Release defaults today, pinned so that nothing output-affecting is left to a default (coordinator).
-    "profile.release.debug-assertions=false",
-    "profile.release.overflow-checks=false",
-    "profile.release.rpath=false",
-    // The linker too: a machine's own cargo configuration may name another (shader-reviewer, round 2).
-    "target.wasm32-unknown-unknown.linker=\"rust-lld\"",
+/// The flags of both compiles, pe-sdk's and the script's: what cargo gives rustc for the user's `rel-fast` profile, with
+/// nothing that decides the bytes or a script's arithmetic left to a default.
+///
+/// One of cargo's settings has no flag: `lto = false`, which is rustc's default for more than one codegen unit (it optimizes
+/// across the crate's own units). `-Clto=off` would end that too.
+const COMPILE: &[&str] = &[
+    "--edition=2024",
+    "--target=wasm32-unknown-unknown",
+    "--error-format=json",
+    "--json=diagnostic-short",
+    "-Copt-level=3",
+    "-Cpanic=abort",
+    "-Cembed-bitcode=no",
+    "-Ccodegen-units=16",
+    "-Cdebuginfo=0",
+    "-Cdebug-assertions=off",
+    "-Coverflow-checks=off",
+    "-Cstrip=symbols",
+    "-Crpath=no",
+    "-Clinker=rust-lld",
+    // What a `cfg` may name without a warning: as cargo says it of a crate without features.
+    "--check-cfg=cfg(docsrs,test)",
+    "--check-cfg=cfg(feature, values())",
 ];
+
+/// How many threads of rustc's work at once, on every machine alike: it would take one for each codegen unit, and a player's
+/// processors are the game's. The bytes don't depend on it, but the peak memory does, which the budget counts [V
+/// `iter_bench_build_asym.py`: the 6.4k-line guest peaked at 142.8, 151.4 and 157.1 MiB at 1, 4 and 16, with the same bytes].
+const THREADS: usize = 4;
+
+/// pe-sdk's own flags. `-Cmetadata` goes into its symbols' names, in place of cargo's hash.
+const SDK_FLAGS: &[&str] =
+    &["--crate-name=pe_sdk", "--crate-type=lib", "--emit=dep-info,metadata,link", "-Cmetadata=pe-sdk"];
 
 /// The code generation flags the service fixes besides the profile: the CPU and exactly the wasm features of 5.3, so
 /// a toolchain whose default feature set moves cannot change the bytes silently.
@@ -362,10 +319,18 @@ const CODEGEN: &[&str] = &[
     "link-arg=-zstack-size=65536",
 ];
 
-/// The flags given to rustc for the script crate only, after cargo's `--` (4.1, 6.2b): no `unsafe`, and no `allow`
-/// of rustc's lint for a long const-eval loop, so such a loop is the same compile error on every machine rather than
-/// a build that ends only when a slow machine gives up (@fable-reviewer).
-const SCRIPT_FLAGS: &[&str] = &["-F", "unsafe_code", "-F", "long_running_const_eval"];
+/// The flags given to rustc for the script crate only (4.1, 6.2b): no `unsafe`, and no `allow` of rustc's lint for a long
+/// const-eval loop, so such a loop is the same compile error on every machine rather than a build that ends only when a
+/// slow machine gives up (@fable-reviewer).
+const SCRIPT_FLAGS: &[&str] = &[
+    "--crate-type=cdylib",
+    "--emit=dep-info,link",
+    "-Cmetadata=script",
+    "-F",
+    "unsafe_code",
+    "-F",
+    "long_running_const_eval",
+];
 
 /// The crate attributes a script may not name (6.2b): a raised limit lets a script make the compile as long as it
 /// likes.
@@ -433,6 +398,9 @@ pub fn check_manifest(text: &str) -> Result<String, BuildError> {
         if key == "crate-type" && value != "[\"cdylib\"]" {
             return bad(n, "crate-type must be [\"cdylib\"]");
         }
+        if key == "edition" && value != "\"2024\"" {
+            return bad(n, "the edition must be 2024");
+        }
         if key == "pe-sdk" {
             // Exactly `{ path = "..." }`: no version, git, features or other source.
             let path = value
@@ -453,7 +421,7 @@ pub fn check_manifest(text: &str) -> Result<String, BuildError> {
     sdk.ok_or(BuildError::Manifest("no pe-sdk dependency".into()))
 }
 
-/// An absolute path with `.` and `..` resolved lexically, as Cargo passes a path dependency's sources to rustc.
+/// An absolute path with `.` and `..` resolved lexically.
 fn lexical(p: &Path) -> PathBuf {
     let abs = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
     let mut out = PathBuf::new();
@@ -571,9 +539,8 @@ pub fn build_archive(
     sdk: &Path,
     work_dir: &Path,
     target_dir: &Path,
-    offline: bool,
 ) -> Result<Vec<u8>, BuildError> {
-    build_archive_reporting(tc, archive, sdk, work_dir, target_dir, offline).map(|b| b.wasm)
+    build_archive_reporting(tc, archive, sdk, work_dir, target_dir).map(|b| b.wasm)
 }
 
 /// What an archive must pass before anything of it is built, or a module built from it earlier is used: it is canonical,
@@ -602,25 +569,9 @@ pub fn build_archive_reporting(
     sdk: &Path,
     work_dir: &Path,
     target_dir: &Path,
-    offline: bool,
 ) -> Result<Built, BuildError> {
     let files = check_archive(archive)?;
     let dir = work_dir.join("script");
-    // Cargo reads `.cargo/config.toml` in every folder above its working one; the service's folder must have none,
-    // or that file's `[env]`, `[build]` or `[target]` could change the module on this machine only (6.2b) [V
-    // `iter_bench_build_asym.py`: an `[env]` entry changed the hash].
-    let abs = std::path::absolute(&dir).map_err(|e| BuildError::Io(e.to_string()))?;
-    for a in abs.ancestors() {
-        for f in [".cargo/config.toml", ".cargo/config"] {
-            if a.join(f).exists() {
-                return Err(BuildError::Environment(format!(
-                    "{} lies under {}, which could change the build; move the service's folder",
-                    work_dir.display(),
-                    a.join(f).display()
-                )));
-            }
-        }
-    }
     let io = |e: std::io::Error| BuildError::Io(format!("{}: {e}", dir.display()));
     let there = dir.exists();
     if there && !is_ours(work_dir) {
@@ -642,8 +593,8 @@ pub fn build_archive_reporting(
     let sdk_path = lexical(sdk).to_string_lossy().replace('\\', "/");
     let manifest = TEMPLATE.replace("{SDK}", &sdk_path);
     std::fs::write(dir.join("Cargo.toml"), manifest).map_err(io)?;
-    let built = build_reporting(tc, &dir, sdk, target_dir, offline)?;
-    check_reads(&dir, sdk, target_dir, "script", &built.sdk_dep_info)?;
+    let built = build_reporting(tc, &dir, sdk, target_dir)?;
+    check_reads(&dir, &built.dep_info)?;
     check_module(&built.wasm)?;
     Ok(built)
 }
@@ -721,40 +672,18 @@ fn starting_memory(wasm: &[u8]) -> u64 {
     pages.saturating_mul(PAGE)
 }
 
-/// The dep-info check (logic.md 6.2b): refuses a build whose compile read anything but the crate's `src` and
-/// pe-sdk's. rustc's dep-info files (`deps/<crate>.d`) list every file a crate read, `include!`, `include_str!`,
-/// `include_bytes!` and `#[path]` modules among them, and an `# env-dep:` line for every environment variable it
-/// asked for, set or not [V `spikes/out/iter-bench/build-asym/depinfo.log`]. Without build scripts and proc macros
-/// (4.1) nothing else can read on rustc's behalf [I]. It refuses what the script tried to read, not what it got, so
-/// it refuses on every machine alike: a file present on one machine and missing on another is refused here on the
-/// first, and on the second is rustc's `couldn't read`, which [`BuildError::reason`] also calls `Refused`. `name` is
-/// the script crate's (`script` for an archive). `sdk_dep_info` is the pe-sdk dep-info of this build, as
-/// [`Built::sdk_dep_info`] gives it: only those, never every `pe_sdk-*.d` the target holds, since a shared target can
-/// hold another pe-sdk copy's, which this build never read (@api-eng). None is refused: the check would
-/// then cover the script's half only.
-pub fn check_reads(
-    crate_dir: &Path,
-    sdk: &Path,
-    target_dir: &Path,
-    name: &str,
-    sdk_dep_info: &[PathBuf],
-) -> Result<(), BuildError> {
-    let deps = target_dir.join("wasm32-unknown-unknown").join("release").join("deps");
-    if sdk_dep_info.is_empty() {
-        return Err(BuildError::Refused("cargo reported no pe-sdk unit, so its reads can't be checked".into()));
-    }
-    let mut files = vec![(deps.join(format!("{name}.d")), crate_dir.to_path_buf())];
-    files.extend(sdk_dep_info.iter().map(|d| (d.clone(), sdk.to_path_buf())));
-    let allowed = [canonical(&crate_dir.join("src")), canonical(&sdk.join("src"))];
-    for (file, base) in files {
-        let text = std::fs::read_to_string(&file)
-            .map_err(|e| BuildError::Refused(format!("no dep-info at {}: {e}", file.display())))?;
-        check_dep_info(&text, &base, &allowed)?;
-    }
-    Ok(())
+/// The dep-info check (logic.md 6.2b): refuses a build whose compile read anything but the crate's `src`. rustc's dep-info
+/// lists every file a crate read, `include!`, `include_str!`, `include_bytes!` and `#[path]` modules among them, and an
+/// `# env-dep:` line for every environment variable it asked for, set or not [V
+/// `spikes/out/iter-bench/build-asym/depinfo.log`]. Without build scripts and proc macros (4.1) nothing else can read on
+/// rustc's behalf [I]. It refuses what the script tried to read, not what it got, so it refuses on every machine alike: a
+/// file present on one machine and missing on another is refused here on the first, and on the second is rustc's `couldn't
+/// read`, which [`BuildError::reason`] also calls `Refused`. pe-sdk's own is checked when it is built ([`built_sdk`]).
+pub fn check_reads(crate_dir: &Path, dep_info: &str) -> Result<(), BuildError> {
+    check_dep_info(dep_info, crate_dir, &[canonical(&crate_dir.join("src"))])
 }
 
-/// One dep-info file's half of [`check_reads`]: `base` resolves its relative paths, `allowed` are the folders (as
+/// [`check_reads`] of one dep-info file: `base` resolves its relative paths, `allowed` are the folders (as
 /// [`canonical`] gives them) a compile may read in. **Strict** (@shader-reviewer's Medium on v8-r1): rustc escapes
 /// only spaces in a file name, and Linux and macOS allow a newline in one, which would split a rule over lines that
 /// each look harmless. So every non-empty line must be one of
@@ -793,7 +722,7 @@ pub fn check_dep_info(text: &str, base: &Path, allowed: &[PathBuf]) -> Result<()
         };
         let read = canonical(&read);
         if !allowed.iter().any(|a| read.starts_with(a)) {
-            return refuse(format!("the compile read {}, outside the script's src and pe-sdk's", path.display()));
+            return refuse(format!("the compile read {}, outside its own src", path.display()));
         }
     }
     Ok(())
@@ -806,18 +735,12 @@ pub fn engine_sdk() -> PathBuf {
 
 /// Build the script crate in `crate_dir` against the engine's pe-sdk in `sdk` into `target_dir`; returns the
 /// module's bytes. The script's own `pe-sdk` path must lead to `sdk`. [`build_reporting`] also returns the warnings.
-pub fn build(
-    tc: &Toolchain,
-    crate_dir: &Path,
-    sdk: &Path,
-    target_dir: &Path,
-    offline: bool,
-) -> Result<Vec<u8>, BuildError> {
-    build_reporting(tc, crate_dir, sdk, target_dir, offline).map(|b| b.wasm)
+pub fn build(tc: &Toolchain, crate_dir: &Path, sdk: &Path, target_dir: &Path) -> Result<Vec<u8>, BuildError> {
+    build_reporting(tc, crate_dir, sdk, target_dir).map(|b| b.wasm)
 }
 
-/// Kills the builds in flight on the threads that hold it (pe-app's session change, app.md 4.1): cargo and every
-/// process it started, rustc and anything a build starts in turn ([`confine`]). A killed build ends with
+/// Kills the builds in flight on the threads that hold it (pe-app's session change, app.md 4.1): rustc and anything it
+/// starts in turn ([`confine`]). A killed build ends with
 /// [`BuildError::Spawn`] saying so, and a build begun on a thread whose kill has fired starts no process, so a retry
 /// loop ends at once. A thread holds a kill with [`BuildKill::hold`] for the length of a closure.
 #[derive(Clone, Debug, Default)]
@@ -883,7 +806,7 @@ pub fn hold_limits<T>(limits: confine::Limits, f: impl FnOnce() -> T) -> T {
 
 /// Runs a command [`confine::command`] made as a build's: within a build's limits, and until it ends or the
 /// [`BuildKill`] the calling thread holds fires. Its output, and the most memory its processes used.
-fn run_cargo(cmd: Command) -> Result<(std::process::Output, Option<u64>), BuildError> {
+fn run_limited(cmd: Command) -> Result<(std::process::Output, Option<u64>), BuildError> {
     let kill = KILL.with(|k| k.borrow().clone());
     let killed = || kill.as_ref().is_some_and(BuildKill::killed);
     if killed() {
@@ -899,13 +822,7 @@ fn run_cargo(cmd: Command) -> Result<(std::process::Output, Option<u64>), BuildE
 }
 
 /// [`build`], with rustc's warnings about the script's own source ([`Built`]).
-pub fn build_reporting(
-    tc: &Toolchain,
-    crate_dir: &Path,
-    sdk: &Path,
-    target_dir: &Path,
-    offline: bool,
-) -> Result<Built, BuildError> {
+pub fn build_reporting(tc: &Toolchain, crate_dir: &Path, sdk: &Path, target_dir: &Path) -> Result<Built, BuildError> {
     let manifest = crate_dir.join("Cargo.toml");
     let text = std::fs::read_to_string(&manifest).map_err(|e| BuildError::Spawn(e.to_string()))?;
     let name = package_name(&text).ok_or(BuildError::NoName)?.replace('-', "_");
@@ -915,118 +832,264 @@ pub fn build_reporting(
             return Err(BuildError::Manifest(format!("the script crate may not have {f}")));
         }
     }
-    std::fs::create_dir_all(target_dir).map_err(|e| BuildError::Spawn(e.to_string()))?;
     let sdk_dir = crate_dir.join(&sdk_rel);
     if canonical(&sdk_dir) != canonical(sdk) {
         return Err(BuildError::Manifest(format!(
             "pe-sdk at {sdk_rel:?} is not the engine's pe-sdk; a script builds only against the engine's own"
         )));
     }
-    // The service's own CARGO_HOME, so no configuration of the machine's cargo applies (6.2b). Inside the target
-    // directory, which is remapped; the script's only dependency is pe-sdk by path, so nothing is fetched into it.
-    let cargo_home = target_dir.join("cargo-home");
-    std::fs::create_dir_all(&cargo_home).map_err(|e| BuildError::Spawn(e.to_string()))?;
-    let mut rustflags: Vec<String> = CODEGEN.iter().map(|s| s.to_string()).collect();
-    // rustc applies the last remap that matches, so the most specific (the script's folder, which may sit inside
-    // the engine's or the target's) goes last. Each folder is given both as the file system names it and lexically.
-    let pairs = [(target_dir, "/target"), (sdk_dir.as_path(), "/pe-sdk"), (crate_dir, "/script")];
-    for (from, to) in pairs {
-        let mut forms = vec![canonical(from), lexical(from)];
-        forms.dedup();
-        for f in forms {
-            rustflags.push(format!("--remap-path-prefix={}={to}", f.display()));
+    let sdk_built = built_sdk(tc, sdk, target_dir)?;
+    let mut args: Vec<String> = SCRIPT_FLAGS.iter().map(|s| s.to_string()).collect();
+    args.push(format!("--crate-name={name}"));
+    // The remap that matches last applies, so the most specific folder, the script's, goes last: it may lie in another.
+    args.extend(remaps(&[(target_dir, "/target"), (sdk, "/pe-sdk"), (crate_dir, "/script")]));
+    args.push(format!("--extern=pe_sdk={}", sdk_built.join(SDK_LIBRARY).display()));
+    args.push("src/lib.rs".into());
+    let work = Work::new(target_dir)?;
+    let ran = compile(tc, crate_dir, &work, args)?;
+    if !ran.ok {
+        // Not by rustc's words, which a script can print too (`compile_error!`).
+        if !sdk_whole(&sdk_built) {
+            return Err(BuildError::Io(format!("{} was damaged during the build", sdk_built.display())));
         }
+        work.keep();
+        return Err(BuildError::Rustc {
+            text: ran.text,
+            diagnostics: ran.messages,
+            crate_dir: crate_dir.to_path_buf(),
+        });
     }
-    rustflags.push(format!("--remap-path-prefix={}=/cargo", cargo_home.display()));
-    // Below a remapped folder the host's separator survives: Windows wrote `/pe-sdk\src\guest.rs` and `src\lib.rs`
-    // into panic locations where Linux writes `/pe-sdk/src/guest.rs` and `src/lib.rs`, so the same script built to
-    // different bytes on the two (3 bytes of the lamp, scripts/iter_bench_xos.sh). On Windows every file under
-    // `src` (sources and `include!`d files) is therefore remapped whole to its forward-slash name, after the folders, so it wins; the script's
-    // own files also by the relative path cargo hands rustc. A module brought in from elsewhere with `#[path]` is
-    // not covered: its bytes may then differ by OS, which the module hash comparison (6.2) reports as a build fault.
+    let path = work.out().join(format!("{name}.wasm"));
+    let wasm = std::fs::read(&path).map_err(|_| BuildError::NoModule(path))?;
+    let dep = work.out().join(format!("{name}.d"));
+    let dep_info =
+        std::fs::read_to_string(&dep).map_err(|e| BuildError::Io(format!("no dep-info at {}: {e}", dep.display())))?;
+    work.keep();
+    let warnings = ran.messages.into_iter().filter(|m| m.level == "warning" && !m.spans.is_empty()).collect();
+    Ok(Built { wasm, warnings, dep_info, peak_bytes: ran.peak })
+}
+
+/// The name of pe-sdk's library in its folder, and of the file with its hash.
+const SDK_LIBRARY: &str = "libpe_sdk.rlib";
+const SDK_HASH: &str = "hash";
+
+/// The hash of the library in pe-sdk's folder `dir`, as [`SDK_HASH`] holds it.
+fn sdk_hash(dir: &Path) -> std::io::Result<Vec<u8>> {
+    let library = std::fs::read(dir.join(SDK_LIBRARY))?;
+    Ok(pe_core::Hash::of("pe.logic.sdk-library", &library).0.to_vec())
+}
+
+/// Whether the library in `dir` is there as it was made. After a power cut it can be there and hold nothing: rustc then
+/// reports an error at the first line of the script, for every script, and the script would be blamed.
+fn sdk_whole(dir: &Path) -> bool {
+    matches!((sdk_hash(dir), std::fs::read(dir.join(SDK_HASH))), (Ok(is), Ok(made)) if is == made)
+}
+
+/// pe-sdk, compiled once for each build identity B and target directory, and shared by all scripts: its folder, with its
+/// library in it. No text of a script's author is read for it. It is made beside its place and renamed, and made again if it
+/// isn't whole ([`sdk_whole`]). Two games open at once may both make it; one of them stays.
+///
+/// Whatever goes wrong is this machine's trouble and not the script's: the source is the engine's own.
+fn built_sdk(tc: &Toolchain, sdk: &Path, target_dir: &Path) -> Result<PathBuf, BuildError> {
+    let b = build_identity(tc, sdk)?;
+    let id: String = b.0[..16].iter().map(|b| format!("{b:02x}")).collect();
+    let dir = lexical(target_dir).join(format!("{SDK_FOLDER}{id}"));
+    if sdk_whole(&dir) {
+        return Ok(dir);
+    }
+    let work = Work::new(target_dir)?;
+    let mut args: Vec<String> = SDK_FLAGS.iter().map(|s| s.to_string()).collect();
+    args.extend(remaps(&[(target_dir, "/target"), (sdk, "/pe-sdk")]));
+    args.push(lexical(sdk).join("src").join("lib.rs").display().to_string());
+    let ran = compile(tc, sdk, &work, args).map_err(|e| match e {
+        BuildError::Cap { .. } | BuildError::Output { .. } => BuildError::Toolchain(format!("pe-sdk: {e}")),
+        e => e,
+    })?;
+    if !ran.ok {
+        return Err(BuildError::Toolchain(format!("pe-sdk did not compile:\n{}", ran.text)));
+    }
+    let io = |e: std::io::Error| BuildError::Io(format!("{}: {e}", dir.display()));
+    let dep_info = std::fs::read_to_string(work.out().join("pe_sdk.d")).map_err(io)?;
+    check_dep_info(&dep_info, sdk, &[canonical(&sdk.join("src"))])
+        .map_err(|e| BuildError::Toolchain(format!("pe-sdk: {e}")))?;
+    std::fs::write(work.out().join(SDK_HASH), sdk_hash(&work.out()).map_err(io)?).map_err(io)?;
+    // Those of versions before.
+    for old in entries_named(target_dir, SDK_FOLDER).iter().filter(|d| d.file_name() != dir.file_name()) {
+        let _ = std::fs::remove_dir_all(old);
+    }
+    // One that isn't whole goes; another game may have put a whole one there since.
+    if dir.exists() && !sdk_whole(&dir) {
+        remove_tree(&dir).map_err(io)?;
+    }
+    match std::fs::rename(work.out(), &dir) {
+        Err(e) if !sdk_whole(&dir) => Err(io(e)),
+        _ => Ok(dir),
+    }
+}
+
+/// Start of the names of pe-sdk's folders in a target directory, and of the builds'.
+const SDK_FOLDER: &str = "pe-sdk-";
+const BUILD_FOLDER: &str = "build-";
+/// The last script's build, in a target directory: its module and dep-info, for a bug bundle.
+const LAST: &str = "last";
+
+/// What lies in `dir` under a name that starts with `start`.
+fn entries_named(dir: &Path, start: &str) -> Vec<PathBuf> {
+    let all = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    all.filter(|e| e.file_name().to_string_lossy().starts_with(start)).map(|e| e.path()).collect()
+}
+
+/// One compile's own folder in the target directory: empty at first, and gone with this. rustc writes nowhere else, but for
+/// a report when it crashes, which goes with the script's folder.
+struct Work {
+    dir: PathBuf,
+    last: PathBuf,
+}
+
+impl Work {
+    fn new(target_dir: &Path) -> Result<Work, BuildError> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // Absolute: rustc runs in another folder.
+        let target = lexical(target_dir);
+        let work =
+            Work { dir: target.join(format!("{BUILD_FOLDER}{}-{n}", std::process::id())), last: target.join(LAST) };
+        let io = |e: std::io::Error| BuildError::Io(format!("{}: {e}", work.dir.display()));
+        // One of an earlier process of that number.
+        remove_tree(&work.dir).map_err(io)?;
+        std::fs::create_dir_all(work.out()).map_err(io)?;
+        std::fs::create_dir_all(work.temp()).map_err(io)?;
+        Ok(work)
+    }
+
+    fn out(&self) -> PathBuf {
+        self.dir.join("out")
+    }
+
+    fn temp(&self) -> PathBuf {
+        self.dir.join("tmp")
+    }
+
+    /// Leaves what was written as the target directory's last build.
+    fn keep(&self) {
+        let _ = remove_tree(&self.last);
+        let _ = std::fs::rename(self.out(), &self.last);
+    }
+}
+
+impl Drop for Work {
+    fn drop(&mut self) {
+        let _ = remove_tree(&self.dir);
+    }
+}
+
+/// What one run of rustc came to.
+struct Ran {
+    ok: bool,
+    messages: Vec<RustcMessage>,
+    /// Its messages as a console shows them, and whatever else it printed.
+    text: String,
+    peak: Option<u64>,
+}
+
+/// Runs rustc in the folder `dir` with [`COMPILE`], [`CODEGEN`] and `args`, writing to `work`.
+fn compile(tc: &Toolchain, dir: &Path, work: &Work, args: Vec<String>) -> Result<Ran, BuildError> {
+    let mut all: Vec<String> = COMPILE.iter().chain(CODEGEN).map(|s| s.to_string()).collect();
+    all.push(format!("--out-dir={}", work.out().display()));
+    all.extend(args);
+    // In a file, one to a line: the remaps of a script with 301 files are 114,652 characters, and Windows takes 32,767.
+    if let Some(a) = all.iter().find(|a| a.contains(['\n', '\r'])) {
+        return Err(BuildError::Io(format!("a line break in a folder's name: {a:?}")));
+    }
+    let file = work.dir.join("args");
+    std::fs::write(&file, all.join("\n")).map_err(|e| BuildError::Io(format!("{}: {e}", file.display())))?;
+    let mut cmd = confine::command(&tc.rustc, limits().memory);
+    // The environment is cleared to KEEP_ENV (and toolchain_env), so nothing of the engine's process reaches rustc or the
+    // script.
+    cleared_env(cmd.current_dir(dir), tc);
+    // Its temporary files go in the service's folder, not the player's, where a build that is killed would leave them.
+    for var in ["TMP", "TEMP", "TMPDIR"] {
+        cmd.env(var, lexical(&work.temp()));
+    }
+    cmd.arg(format!("@{}", lexical(&file).display()));
+    let _threads = confine::limit_threads(&mut cmd, THREADS, &lexical(&work.temp()))
+        .map_err(|e| BuildError::Io(format!("no job server: {e}")))?;
+    let (out, peak) = run_limited(cmd)?;
+    let (messages, text) = parse_rustc_json(&String::from_utf8_lossy(&out.stderr));
+    Ok(Ran { ok: out.status.success(), messages, text, peak })
+}
+
+/// `--remap-path-prefix` for each folder, as the file system names it and lexically.
+///
+/// Below a remapped folder the host's separator survives: Windows wrote `/pe-sdk\src\guest.rs` and `src\lib.rs` into panic
+/// locations where Linux writes `/pe-sdk/src/guest.rs` and `src/lib.rs`, so the same script built to different bytes on the
+/// two (3 bytes of the lamp, scripts/iter_bench_xos.sh). On Windows every file under `src` (sources and `include!`d files) is
+/// therefore remapped whole to its forward-slash name, after the folders, so it wins; the script's own files also by the
+/// relative path rustc is given. A module brought in from elsewhere with `#[path]` is not covered: its bytes may then differ
+/// by OS, which the module hash comparison (6.2) reports as a build fault.
+fn remaps(folders: &[(&Path, &str)]) -> Vec<String> {
+    let mut out = Vec::new();
+    let forms = |dir: &Path| {
+        let mut forms = vec![canonical(dir), lexical(dir)];
+        forms.dedup();
+        forms
+    };
+    for (from, to) in folders {
+        out.extend(forms(from).iter().map(|f| format!("--remap-path-prefix={}={to}", f.display())));
+    }
     if cfg!(windows) {
-        for (dir, to) in [(sdk_dir.as_path(), "/pe-sdk"), (crate_dir, "/script")] {
-            let mut forms = vec![canonical(dir), lexical(dir)];
-            forms.dedup();
+        for (dir, to) in folders.iter().filter(|(_, to)| *to != "/target") {
+            let forms = forms(dir);
             for rel in src_files(dir) {
-                let fwd: Vec<String> = rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
-                let fwd = fwd.join("/");
-                for f in &forms {
-                    rustflags.push(format!("--remap-path-prefix={}={to}/{fwd}", f.join(&rel).display()));
-                }
-                if to == "/script" {
-                    rustflags.push(format!("--remap-path-prefix={}={fwd}", rel.display()));
+                let fwd = slash_path(&rel);
+                out.extend(forms.iter().map(|f| format!("--remap-path-prefix={}={to}/{fwd}", f.join(&rel).display())));
+                if *to == "/script" {
+                    out.push(format!("--remap-path-prefix={}={fwd}", rel.display()));
                 }
             }
         }
     }
-    // The per-file remaps make the flags long on Windows (114,652 characters for 301 files, measured): no 32,767-
-    // character cap applies, because std passes its own environment block to CreateProcessW and cargo moves a long
-    // rustc command line into an argument file [V `tests/lamp.rs`, `a_script_with_many_files_builds...`].
-    let encoded = rustflags.join("\u{1f}");
-    let mut cmd = confine::command(&tc.cargo, limits().memory);
-    // The crate is the working folder, so cargo looks for configuration only above it (6.2b); and the environment
-    // is cleared to KEEP_ENV (and toolchain_env), so nothing of the engine's process reaches cargo, rustc or the script.
-    cleared_env(cmd.current_dir(crate_dir), tc);
-    cmd.env("RUSTC", &tc.rustc).env("CARGO_HOME", &cargo_home);
-    // Its temporary files go in the service's folder, not the player's, where a build that is killed would leave them.
-    let temp = target_dir.join(TEMP);
-    std::fs::create_dir_all(&temp).map_err(|e| BuildError::Spawn(e.to_string()))?;
-    for var in ["TMP", "TEMP", "TMPDIR"] {
-        cmd.env(var, &temp);
-    }
-    cmd.arg("rustc")
-        // The job count is pinned: the module's bytes do not depend on it, but its peak memory does, which a memory
-        // cap measures (logic.md 6.2a item 5, 6.2b) [V `iter_bench_build_asym.py`: the 6.4k-line guest peaked at
-        // 142.8, 151.4 and 157.1 MiB at 1, 4 and 16 jobs, with the same bytes].
-        .arg("--jobs")
-        .arg(BUILD_JOBS.to_string())
-        .arg("--release")
-        .arg("--lib")
-        .arg("--target")
-        .arg("wasm32-unknown-unknown")
-        .arg("--manifest-path")
-        .arg(&manifest)
-        // rustc's diagnostics as JSON on stdout, each with its short rendering; cargo's own errors stay text on stderr.
-        .arg("--message-format=json-diagnostic-short");
-    if offline {
-        cmd.arg("--offline");
-    }
-    for c in PROFILE {
-        cmd.arg("--config").arg(c);
-    }
-    cmd.arg("--").args(SCRIPT_FLAGS);
-    // The flags go through CARGO_ENCODED_RUSTFLAGS (0x1f-separated), so paths with spaces survive.
-    cmd.env("CARGO_ENCODED_RUSTFLAGS", encoded)
-        .env_remove("RUSTFLAGS")
-        // The environment can override a profile: CARGO_INCREMENTAL beats `incremental`, and a wrapper (sccache and
-        // the like) sits between cargo and rustc. CARGO_ENCODED_RUSTFLAGS already beats every other flags source.
-        .env("CARGO_INCREMENTAL", "0")
-        .env("RUSTC_WRAPPER", "")
-        .env("RUSTC_WORKSPACE_WRAPPER", "")
-        .env("CARGO_TARGET_DIR", target_dir);
-    let ran = run_cargo(cmd);
-    let _ = remove_tree(&temp);
-    let (out, peak) = ran?;
-    if !out.status.success() {
-        let (diagnostics, mut text) = parse_rustc_json(&String::from_utf8_lossy(&out.stdout));
-        text.push_str(&String::from_utf8_lossy(&out.stderr));
-        return Err(BuildError::Rustc { text, diagnostics, crate_dir: crate_dir.to_path_buf() });
-    }
-    let path = target_dir.join("wasm32-unknown-unknown").join("release").join(format!("{name}.wasm"));
-    let wasm = std::fs::read(&path).map_err(|_| BuildError::NoModule(path))?;
-    let own = name.replace('-', "_");
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let warnings = parse_json(&stdout)
-        .into_iter()
-        .filter(|(t, m, _)| t.replace('-', "_") == own && m.level == "warning" && !m.spans.is_empty())
-        .map(|(_, m, _)| m)
-        .collect();
-    Ok(Built { wasm, warnings, sdk_dep_info: sdk_dep_info(&stdout), peak_bytes: peak })
+    out
 }
 
 #[cfg(test)]
 mod tests {
+    /// rustc finds the job server that holds it to [`super::THREADS`]: when it doesn't, it says so, and goes on with as many
+    /// as it likes.
+    #[test]
+    fn rustc_takes_the_job_server_it_is_given() {
+        let tc = super::Toolchain::current().unwrap();
+        let root = std::env::temp_dir().join(format!("pe-job-server-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub fn one() -> u32 { 1 }").unwrap();
+        let ran = {
+            let work = super::Work::new(&root.join("target")).unwrap();
+            let args = ["--crate-type=lib", "--crate-name=one", "src/lib.rs"].map(String::from).to_vec();
+            super::compile(&tc, &root, &work, args)
+        };
+        let _ = std::fs::remove_dir_all(&root);
+        let ran = ran.unwrap();
+        assert!(ran.ok && ran.messages.is_empty(), "{}", ran.text);
+    }
+
+    /// The shell a build starts from makes the job server: the program finds a token for each further thread, and nothing else
+    /// of it, in its environment or its folder.
+    #[cfg(unix)]
+    #[test]
+    fn the_shell_makes_the_job_server() {
+        let temp = std::env::temp_dir().join(format!("pe-job-shell-{}", std::process::id()));
+        std::fs::create_dir_all(&temp).unwrap();
+        let mut c = super::confine::command(std::path::Path::new("sh"), super::confine::CAP);
+        let _threads = super::confine::limit_threads(&mut c, 4, &temp).unwrap();
+        c.args(["-c", "dd bs=16 count=1 <&9 2>/dev/null; echo; echo \"$CARGO_MAKEFLAGS\"; env | grep PE_JOBS"]);
+        let ran = super::run_limited(c);
+        let left = std::fs::read_dir(&temp).unwrap().count();
+        let _ = std::fs::remove_dir_all(&temp);
+        let (out, _) = ran.unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "|||\n-j --jobserver-fds=9,9 --jobserver-auth=9,9\n");
+        assert_eq!(left, 0);
+    }
+
     /// A held kill takes the whole tree a build started, a grandchild included, and returns at once without waiting
     /// for the pipes the grandchild holds (pe-app's session change; @design-reviewer's condition). A
     /// build begun after the kill starts nothing.
@@ -1040,7 +1103,7 @@ mod tests {
         let kill = super::BuildKill::new();
         let held = kill.clone();
         let cmd = grandchild(&marker);
-        let build = std::thread::spawn(move || held.hold(|| super::run_cargo(cmd)));
+        let build = std::thread::spawn(move || held.hold(|| super::run_limited(cmd)));
         let started = Instant::now();
         while !running(&marker) {
             assert!(started.elapsed() < Duration::from_secs(10), "the grandchild never started");
@@ -1056,18 +1119,18 @@ mod tests {
             !running(&marker)
         });
         assert!(gone, "the grandchild outlived the kill");
-        let after = kill.hold(|| super::run_cargo(grandchild(&marker)));
+        let after = kill.hold(|| super::run_limited(grandchild(&marker)));
         assert!(matches!(&after, Err(super::BuildError::Spawn(m)) if m == super::KILLED), "{after:?}");
         assert!(!running(&marker), "a build after the kill started nothing");
         // Without a kill held, a build runs to its end.
         #[cfg(windows)]
-        let quick = super::run_cargo({
+        let quick = super::run_limited({
             let mut c = super::confine::command(std::path::Path::new("cmd"), super::confine::CAP);
             c.args(["/c", "echo built"]);
             c
         });
         #[cfg(unix)]
-        let quick = super::run_cargo({
+        let quick = super::run_limited({
             let mut c = super::confine::command(std::path::Path::new("sh"), super::confine::CAP);
             c.args(["-c", "echo built"]);
             c
@@ -1108,7 +1171,7 @@ mod tests {
         use std::time::{Duration, Instant};
         const ENGINE: &str = "PE_TEST_BUILD_ENGINE";
         if let Some(marker) = std::env::var_os(ENGINE) {
-            let _ = super::run_cargo(grandchild(&marker.to_string_lossy()));
+            let _ = super::run_limited(grandchild(&marker.to_string_lossy()));
             return;
         }
         let marker = format!("{}", 50_000 + std::process::id() % 10_000);
@@ -1170,12 +1233,10 @@ mod tests {
 
     #[test]
     fn a_failed_link_keeps_the_linker_s_own_words_but_not_its_arguments() {
-        // rustc's message for a failed link, as `--message-format=json-diagnostic-short` gives it [V: a bad
-        // `-C link-arg` on a one-function cdylib, rustc 1.99.0, wasm32-unknown-unknown].
+        // rustc's message for a failed link, as `--json=diagnostic-short` gives it [V: a bad `-C link-arg` on a
+        // one-function cdylib, rustc 1.99.0, wasm32-unknown-unknown].
         let line = serde_json::json!({
-            "reason": "compiler-message",
-            "target": { "name": "lamp" },
-            "message": {
+                "$message_type": "diagnostic",
                 "level": "error", "code": null, "spans": [],
                 "message": "linking with `rust-lld` failed: exit code: 1",
                 "rendered": "error: linking with `rust-lld` failed: exit code: 1\n",
@@ -1184,14 +1245,16 @@ mod tests {
                     { "level": "note", "message": "some arguments are omitted. use `--verbose` to show all linker arguments", "spans": [], "children": [] },
                     { "level": "note", "message": "rust-lld: error: unknown argument: --bogus-flag\r\n", "spans": [], "children": [] }
                 ]
-            }
         });
-        let (diags, text) = super::parse_rustc_json(&line.to_string());
+        // Its other JSON is left out, and what isn't JSON stays.
+        let all = format!("{{\"$message_type\":\"artifact\"}}\n{line}\nthe compiler panicked\n");
+        let (diags, text) = super::parse_rustc_json(&all);
         assert_eq!(diags.len(), 1);
         assert_eq!(diags[0].message, "linking with `rust-lld` failed: exit code: 1");
         assert_eq!(
             text,
-            "error: linking with `rust-lld` failed: exit code: 1\n  = note: rust-lld: error: unknown argument: --bogus-flag\n"
+            "error: linking with `rust-lld` failed: exit code: 1\n  = note: rust-lld: error: unknown argument: --bogus-flag\n\
+             the compiler panicked\n"
         );
     }
 
@@ -1256,16 +1319,6 @@ mod tests {
     }
 
     #[test]
-    fn only_the_scripts_own_output_is_its_own() {
-        for own in ["script.wasm", "script.d", "libscript.rlib", "script-1a2b", "script", "rmetaAbC", "rustcXyZ"] {
-            assert!(super::is_scripts(own), "{own}");
-        }
-        for other in ["libpe_sdk-1a2b.rlib", "pe_sdk-1a2b.d", "scripts.d", "libscripting.rlib", ".cargo-lock", "deps"] {
-            assert!(!super::is_scripts(other), "{other}");
-        }
-    }
-
-    #[test]
     fn package_name_is_read() {
         let m = "[package]\nname = \"lamp-x\"\nversion = \"0\"\n[dependencies]\nname = \"no\"\n";
         assert_eq!(super::package_name(m).as_deref(), Some("lamp-x"));
@@ -1303,14 +1356,14 @@ pub enum FailReason {
     Cap,
     /// The module built, but its hash is not the row's `author_module`, or the metering pass refused it.
     Mismatch,
-    /// This machine's own trouble: cargo could not start, a file could not be written, no diagnostic.
+    /// This machine's own trouble: the compiler could not start, a file could not be written, no diagnostic.
     Local,
 }
 
 impl BuildError {
     /// The `BuildFailed` reason of this error. A rustc failure is `Compile` only when rustc reported an error at a
     /// place in the source, which is a function of the source and the build identity. It is `Local` when rustc
-    /// reported none (cargo failed first, or the compiler was killed), when the compiler crashed (an internal
+    /// reported none (it was killed), when the compiler crashed (an internal
     /// compiler error: a bug, or this machine's memory; @shader-reviewer), or when it could not read a file that
     /// exists (`couldn't read`). A read of a file that does not exist is `Refused`: the source names a file outside
     /// its archive, which a machine that has the file refuses too, by 6.2b's dep-info check.
@@ -1339,11 +1392,9 @@ impl BuildError {
             | BuildError::Manifest(_)
             | BuildError::NoName => FailReason::Refused,
             BuildError::Cap { .. } | BuildError::Output { .. } => FailReason::Cap,
-            BuildError::Spawn(_)
-            | BuildError::NoModule(_)
-            | BuildError::Io(_)
-            | BuildError::Toolchain(_)
-            | BuildError::Environment(_) => FailReason::Local,
+            BuildError::Spawn(_) | BuildError::NoModule(_) | BuildError::Io(_) | BuildError::Toolchain(_) => {
+                FailReason::Local
+            }
         }
     }
 }
@@ -1369,19 +1420,17 @@ pub struct Failed {
     pub detail: String,
 }
 
-/// Deletes what the build service itself wrote, so the next build starts clean: `work_dir/script` (which
-/// [`build_archive`] replaces anyway) and, in `target_dir`, only the wasm32 output and the service's `CARGO_HOME`,
-/// never the caller's folder itself, which may be shared (@shader-reviewer's Low 1 on v9-r1).
+/// Deletes what the build service itself wrote, so the next build starts clean, pe-sdk's library included: a corrupt one
+/// would fail the same way every time. Never the caller's folder itself, which may be shared (@shader-reviewer's Low 1 on
+/// v9-r1).
 fn clean(work_dir: &Path, target_dir: &Path) {
-    let _ = std::fs::remove_dir_all(work_dir.join("script"));
-    let _ = std::fs::remove_dir_all(target_dir.join("wasm32-unknown-unknown"));
-    let _ = std::fs::remove_dir_all(target_dir.join("cargo-home"));
+    clear_script(work_dir, target_dir, false);
+    for dir in entries_named(target_dir, SDK_FOLDER) {
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
 
-/// Where a build keeps its temporary files, in its target directory.
-const TEMP: &str = "tmp";
-
-/// Deletes what builds of scripts have left in the service's two folders, and keeps pe-sdk's half, which every build uses:
+/// Deletes what builds of scripts have left in the service's two folders, and keeps pe-sdk's library, which every build uses:
 /// for after a build that failed, whose output nobody will use and may be hundreds of megabytes, and before the folders'
 /// first use, in case the last service in them was stopped half-way. Best effort: whatever stays, the next build replaces
 /// or the next call deletes. A bug bundle ([`save_bug_bundle`]) copies from here, so save it first.
@@ -1393,28 +1442,17 @@ pub fn clear_script(work_dir: &Path, target_dir: &Path, wait: bool) {
     if is_ours(work_dir) {
         let _ = remove(&work_dir.join("script"));
     }
-    let _ = remove(&target_dir.join(TEMP));
-    let out = target_dir.join("wasm32-unknown-unknown").join("release");
-    for dir in [out.clone(), out.join("deps"), out.join(".fingerprint")] {
-        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-            if !is_scripts(&e.file_name().to_string_lossy()) {
-                continue;
-            }
-            let _ = match e.file_type() {
-                Ok(t) if t.is_dir() => std::fs::remove_dir_all(e.path()),
-                _ => std::fs::remove_file(e.path()),
-            };
+    let _ = remove(&target_dir.join(LAST));
+    for dir in entries_named(target_dir, BUILD_FOLDER) {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    // What cargo wrote, in the versions that built through it: only they put its home folder here, so another's target
+    // directory keeps its `release`.
+    if target_dir.join("cargo-home").is_dir() {
+        for dir in ["wasm32-unknown-unknown", "release", "tmp", "cargo-home"] {
+            let _ = std::fs::remove_dir_all(target_dir.join(dir));
         }
     }
-}
-
-/// Whether a build's output of this name is the script's: the template's package is `script`. Also the folders the compiler
-/// writes in before it renames what it wrote, which a killed one leaves.
-fn is_scripts(name: &str) -> bool {
-    let own = name.strip_prefix("lib").unwrap_or(name).strip_prefix("script");
-    own.is_some_and(|rest| rest.is_empty() || rest.starts_with(['.', '-']))
-        || name.starts_with("rmeta")
-        || name.starts_with("rustc")
 }
 
 /// How often a `Local` failure is retried before it is reported (logic.md 6.2b): under the build-asymmetry ruling a
@@ -1434,7 +1472,6 @@ pub fn build_for_row(
     sdk: &Path,
     work_dir: &Path,
     target_dir: &Path,
-    offline: bool,
     engine: &wasmtime::Engine,
     settings: crate::runtime::Settings,
     author_module: pe_core::Hash,
@@ -1445,7 +1482,7 @@ pub fn build_for_row(
     loop {
         attempts += 1;
         let fail = |reason, module, detail: String| Failed { reason, module, attempts, detail };
-        let err = match build_archive(tc, archive, sdk, work_dir, target_dir, offline) {
+        let err = match build_archive(tc, archive, sdk, work_dir, target_dir) {
             Ok(wasm) => match crate::runtime::Script::load(engine, settings, &wasm) {
                 Ok(script) if script.module_hash() == author_module => return Ok(script),
                 Ok(script) => fail(
@@ -1470,8 +1507,7 @@ pub fn build_for_row(
         match err.reason {
             FailReason::Local if locals < LOCAL_RETRIES => {
                 locals += 1;
-                // The last retry starts clean: a corrupt artifact (a half-written rlib after a killed build) fails
-                // the same way every time it is reused (@shader-reviewer's Low 2 on v9-r1).
+                // The last retry starts clean: a corrupt library of pe-sdk's fails the same way every time it is reused.
                 if locals == LOCAL_RETRIES {
                     clean(work_dir, target_dir);
                 }
@@ -1540,15 +1576,13 @@ pub fn build_for_commit(
     sdk: &Path,
     work_dir: &Path,
     target_dir: &Path,
-    offline: bool,
     engine: &wasmtime::Engine,
     settings: crate::runtime::Settings,
     max: std::time::Duration,
 ) -> Result<Commit, CommitRefusal> {
     let archive = pack(crate_dir).map_err(CommitRefusal::Build)?;
     let t0 = std::time::Instant::now();
-    let built =
-        build_archive_reporting(tc, &archive, sdk, work_dir, target_dir, offline).map_err(CommitRefusal::Build)?;
+    let built = build_archive_reporting(tc, &archive, sdk, work_dir, target_dir).map_err(CommitRefusal::Build)?;
     let took = t0.elapsed();
     if took > max {
         return Err(CommitRefusal::TooSlow { took, max });
@@ -1560,9 +1594,9 @@ pub fn build_for_commit(
 /// The build service's own version (logic.md 6.2b), part of [`build_identity`]: bumped on any change to the service's
 /// logic that decides a module's bytes or a build's verdict: the remaps, the environment it builds in, and the checks
 /// (the dep-info check, the archive rules it applies before building, [`BuildError::reason`]). Its data, the template,
-/// the profile, the flags, [`KEEP_ENV`], [`BUILD_JOBS`] and the limit names, is hashed into B as it is, so a change to
+/// the flags, [`KEEP_ENV`] and the limit names, is hashed into B as it is, so a change to
 /// it moves B by itself (@shader-reviewer on v10-r1).
-pub const BUILD_SERVICE_VERSION: u32 = 4;
+pub const BUILD_SERVICE_VERSION: u32 = 5;
 
 /// The toolchain's release, as [`build_identity`] takes it: rustc's `release`, `commit-hash` and `LLVM version`
 /// lines from `rustc -vV`, in that order, and not its `host`, since machines on different OSes run different rustc
@@ -1580,22 +1614,27 @@ pub fn toolchain_release(tc: &Toolchain) -> Result<String, BuildError> {
     Ok(lines.join("\n"))
 }
 
-/// Refuses a pe-sdk manifest that takes anything from a workspace (`edition.workspace = true`, `[lints] workspace =
-/// true`, a dependency's `workspace = true`): cargo resolves those from the `Cargo.toml` above pe-sdk, which
-/// [`build_identity`] does not read, so the edition, say, could change with B unchanged (@shader-reviewer's Low on
-/// v10-r1). Any mention outside a comment is refused: the check is a substring, not a parse.
-pub fn check_sdk_manifest(text: &str) -> Result<(), BuildError> {
-    for (n, line) in text.lines().enumerate() {
-        let code = line.split('#').next().unwrap_or_default();
-        if code.contains("workspace") {
-            return Err(BuildError::Toolchain(format!(
-                "pe-sdk's Cargo.toml line {} inherits from a workspace, which the build identity does not see: {}",
-                n + 1,
-                line.trim()
-            )));
-        }
+/// What [`build_identity`] takes from the toolchain: [`toolchain_release`], and every file of its wasm32 std by name and size.
+/// Read once in a process for each toolchain, since every build asks for it and it takes two starts of rustc.
+fn toolchain_part(tc: &Toolchain) -> Result<std::sync::Arc<ToolchainPart>, BuildError> {
+    type Read = std::collections::HashMap<PathBuf, std::sync::Arc<ToolchainPart>>;
+    static READ: std::sync::Mutex<Option<Read>> = std::sync::Mutex::new(None);
+    let mut read = READ.lock().unwrap_or_else(|e| e.into_inner());
+    let read = read.get_or_insert_default();
+    if let Some(p) = read.get(&tc.rustc) {
+        return Ok(p.clone());
     }
-    Ok(())
+    let release = toolchain_release(tc)?;
+    let sysroot = PathBuf::from(run_rustc(tc, &["--print", "sysroot"])?.trim());
+    let std = tree_sizes(&sysroot.join("lib").join("rustlib").join("wasm32-unknown-unknown"))?;
+    let part = std::sync::Arc::new(ToolchainPart { release, std });
+    read.insert(tc.rustc.clone(), part.clone());
+    Ok(part)
+}
+
+struct ToolchainPart {
+    release: String,
+    std: Vec<(String, u64)>,
 }
 
 fn run_rustc(tc: &Toolchain, args: &[&str]) -> Result<String, BuildError> {
@@ -1663,12 +1702,12 @@ fn tree_files(dir: &Path) -> Result<Vec<(String, Vec<u8>)>, BuildError> {
 ///   one artifact for every host [I]) by name and size. The names carry each std crate's metadata hash
 ///   (`libcore-79bd1e8c3e3cb812.rlib`), so with the release's commit they pin the std without reading its 99 MiB,
 ///   which took about 4.5 s a time in a debug build [V `tests/build_identity.rs`, this desktop];
-/// - the service's data: the profile, the codegen and script flags, [`KEEP_ENV`], the limit names, [`BUILD_JOBS`],
-///   [`confine::Limits::BUILD`] and the template;
-/// - pe-sdk at `sdk`: its `Cargo.toml` and every file under its `src`, by path and hash. Its manifest may inherit
-///   nothing from a workspace ([`check_sdk_manifest`]).
+/// - the service's data: the flags of both compiles, [`KEEP_ENV`], the limit names, [`confine::Limits::BUILD`] and the
+///   template;
+/// - pe-sdk at `sdk`: every file under its `src`, by path and hash. Its `Cargo.toml` decides nothing: the service gives rustc
+///   its flags itself.
 ///
-/// A caller computes it once per process. D75's pinned toolchain hash is to replace the release lines and the std
+/// D75's pinned toolchain hash is to replace the release lines and the std
 /// listing once the toolchain is installed by hash.
 pub fn build_identity(tc: &Toolchain, sdk: &Path) -> Result<pe_core::Hash, BuildError> {
     let mut b = Vec::new();
@@ -1679,28 +1718,22 @@ pub fn build_identity(tc: &Toolchain, sdk: &Path) -> Result<pe_core::Hash, Build
     lp(b"pe.logic.build.v1");
     lp(&BUILD_SERVICE_VERSION.to_le_bytes());
     lp(&crate::RESULT_VERSION.to_le_bytes());
-    for list in [PROFILE, CODEGEN, SCRIPT_FLAGS, KEEP_ENV, LIMITS] {
+    for list in [COMPILE, CODEGEN, SDK_FLAGS, SCRIPT_FLAGS, KEEP_ENV, LIMITS] {
         lp(&(list.len() as u64).to_le_bytes());
         for item in list {
             lp(item.as_bytes());
         }
     }
-    lp(&BUILD_JOBS.to_le_bytes());
     lp(&confine::Limits::BUILD.memory.to_le_bytes());
     lp(&(confine::Limits::BUILD.output as u64).to_le_bytes());
     lp(TEMPLATE.as_bytes());
-    lp(toolchain_release(tc)?.as_bytes());
-    let sysroot = PathBuf::from(run_rustc(tc, &["--print", "sysroot"])?.trim());
-    let std_dir = sysroot.join("lib").join("rustlib").join("wasm32-unknown-unknown");
-    for (name, size) in tree_sizes(&std_dir)? {
+    let toolchain = toolchain_part(tc)?;
+    lp(toolchain.release.as_bytes());
+    for (name, size) in &toolchain.std {
         lp(name.as_bytes());
         lp(&size.to_le_bytes());
     }
     lp(b"pe-sdk");
-    let manifest = std::fs::read(sdk.join("Cargo.toml"))
-        .map_err(|e| BuildError::Toolchain(format!("{}: {e}", sdk.join("Cargo.toml").display())))?;
-    check_sdk_manifest(&String::from_utf8_lossy(&manifest))?;
-    lp(&pe_core::Hash::of("pe.logic.build.file", &manifest).0);
     for (name, bytes) in tree_files(&sdk.join("src"))? {
         lp(name.as_bytes());
         lp(&pe_core::Hash::of("pe.logic.build.file", &bytes).0);
@@ -1729,7 +1762,7 @@ impl Failed {
 ///   and pe-logic's result versions, the toolchain's release lines, the OS, architecture and CPU, then the last
 ///   error (the compiler's whole output for `Compile` and `Refused`);
 /// - `module.wasm`: the module this machine built, before metering, for a `Mismatch`;
-/// - `deps/`: rustc's dep-info files from the last build;
+/// - `deps/`: rustc's dep-info file from the last build;
 /// - `toolchain-files.txt`: the size and hash of every file of the toolchain a build runs (`bin`, the files directly
 ///   in `lib`, the wasm32 std, and `lib/rustlib/<host>/bin`, where rust-lld lives), so two machines' bundles show
 ///   which file differs; `sdk-files.txt`: pe-sdk's files likewise.
@@ -1774,7 +1807,7 @@ pub fn save_bug_bundle(
     let mut notes: Vec<String> = Vec::new();
     let release = gathered(&mut notes, "toolchain release", toolchain_release(tc));
     let b = gathered(&mut notes, "build identity", build_identity(tc, sdk));
-    let out = target_dir.join("wasm32-unknown-unknown").join("release");
+    let out = target_dir.join(LAST);
     let module = out.join("script.wasm");
     if failed.reason == FailReason::Mismatch {
         if module.is_file() {
@@ -1783,8 +1816,7 @@ pub fn save_bug_bundle(
             notes.push(format!("no module at {}", module.display()));
         }
     }
-    let deps = out.join("deps");
-    match std::fs::read_dir(&deps) {
+    match std::fs::read_dir(&out) {
         Ok(entries) => {
             let to = dir.join("deps");
             std::fs::create_dir_all(&to).map_err(|e| io(&to, e))?;
@@ -1794,13 +1826,13 @@ pub fn save_bug_bundle(
                 }
             }
         }
-        Err(e) => notes.push(format!("dep-info at {}: {e}", deps.display())),
+        Err(e) => notes.push(format!("dep-info at {}: {e}", out.display())),
     }
     match toolchain_listing(tc) {
         Ok(list) => write("toolchain-files.txt", list.as_bytes())?,
         Err(e) => notes.push(format!("toolchain files: {e}")),
     }
-    match files_listing(sdk, &[Path::new("Cargo.toml"), Path::new("src")]) {
+    match files_listing(sdk, &[Path::new("src")]) {
         Ok(list) => write("sdk-files.txt", list.as_bytes())?,
         Err(e) => notes.push(format!("pe-sdk files: {e}")),
     }
@@ -1924,7 +1956,7 @@ fn slash_path(path: &Path) -> String {
 }
 
 /// [`files_listing`] of the toolchain files a build runs, the minimal set of `iter_bench_toolchain_min.py`
-/// (439.8 MiB on Windows, against 969 MiB for every file of the same folders): cargo, rustc and rustc's own libraries
+/// (439.8 MiB on Windows with cargo, against 969 MiB for every file of the same folders): rustc and its own libraries
 /// (`rustc_driver`, `std`, and on Linux everything directly in `lib`, LLVM's library among them), the host's
 /// `rust-lld` and `gcc-ld`, and the wasm32 std. Debug symbols (`.pdb`) and tools no build runs (clippy, rustdoc,
 /// llvm-tools) are left out.
@@ -1936,8 +1968,7 @@ fn toolchain_listing(tc: &Toolchain) -> Result<String, BuildError> {
     let lib_like = |n: &str| [".dll", ".so", ".dylib"].iter().any(|x| n.ends_with(x) || n.contains(&format!("{x}.")));
     let runs = |n: &str| {
         let stem = n.strip_suffix(".exe").unwrap_or(n);
-        stem == "cargo"
-            || stem == "rustc"
+        stem == "rustc"
             || (lib_like(n)
                 && ["rustc_driver-", "librustc_driver-", "std-", "libstd-"].iter().any(|p| n.starts_with(p)))
     };

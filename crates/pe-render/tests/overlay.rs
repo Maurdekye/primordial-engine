@@ -12,7 +12,7 @@ use glam::DQuat;
 use pe_render::avatar::AvatarAsset;
 use pe_render::camera::{Camera, DepthRange, Fov};
 use pe_render::capture::Image;
-use pe_render::faces::{FaceImage, FaceItem, FaceSource};
+use pe_render::faces::{FaceImage, FaceItem};
 use pe_render::fox::{FoxDriver, FoxInput, FoxPose, FoxRig, fingers_from_grip};
 use pe_render::gpu::AdapterChoice;
 use pe_render::kept::{Kept, KeptObject};
@@ -20,7 +20,7 @@ use pe_render::notices::{Line, Panel, PanelSettings, head_of, strip, window_over
 use pe_render::pose::WorldPose;
 use pe_render::scene::{DEFAULT_APPEARANCE, DrawItem, RenderSettings, Renderer, Scene, StereoTarget};
 use pe_render::skin::AvatarItem;
-use pe_render::testing::TestRenderer;
+use pe_render::testing::{OneImage, TestRenderer};
 use pe_render::wgpu;
 use pe_seams::{Appearance, BlobRef, Face, Hash, HostTime, MemberKey, ObjectId, Offset, Pos, Shape, Shows};
 
@@ -53,8 +53,10 @@ fn item(id: u128, pos: Pos, shape: Shape, color: [f32; 3]) -> DrawItem {
             ..DEFAULT_APPEARANCE
         },
         radius,
+        material: None,
         outline: None,
         ghost: None,
+        shadows: true,
     }
 }
 
@@ -519,26 +521,17 @@ fn the_own_hands_stay_sharp_in_front_of_a_page() {
     assert!(covers > 1000 && blurred > 500, "another's: {covers} pixels, {blurred} of them blurred");
 }
 
-/// A white image on every face.
-struct White;
-
-impl FaceSource for White {
-    fn face(&self, _: &Face) -> Option<Arc<FaceImage>> {
-        FaceImage::new(8, 8, [255; 256].to_vec(), 8).map(Arc::new)
-    }
-}
-
 /// Everything of the world is behind a page, blurred: another player, a picture on an object, a held thing's ghost, and
 /// what is so far away that one model stands in for all of it. What is kept has its own test above.
 #[test]
 fn everything_of_the_world_is_blurred_behind_a_page() {
     let Some(mut r) = renderer(RenderSettings::default()) else { return };
-    r.set_face_source(Arc::new(White));
+    r.set_face_source(Arc::new(OneImage::new(FaceImage::new(8, 8, [255; 256].to_vec(), 8).unwrap())));
     let ball = |x| item(1, at([x, 0.0, -3.0]), Shape::Sphere { radius: 0.3 }, [0.7, 0.1, 0.1]);
     let ghost = DrawItem { ghost: Some((ball(0.5).pose, 0.9)), ..ball(-0.5) };
     let shows = Shows::Picture { file: BlobRef(Hash([1; 32])), both_sides: false };
     let picture = FaceItem {
-        face: Arc::new(Face { shows, size: [1.0; 2], lift: 0.0, take: None, by: MemberKey([0; 32]) }),
+        face: Arc::new(Face { shows, size: [1.0; 2], lift: 0.0, by: MemberKey([0; 32]) }),
         pose: WorldPose { pos: at([0.0, 0.0, -3.0]), rot: DQuat::IDENTITY },
         size: [1.0; 2],
         front: false,

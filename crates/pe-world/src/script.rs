@@ -12,7 +12,7 @@ use pe_seams::{Reason, Version};
 use pe_sim::{ComponentDesc, ComponentId, FieldDesc, RowVersion, SimStore};
 
 use crate::apply::Footprint;
-use crate::components::{BlobRef, Body, Light, SimSize, Sound, ids};
+use crate::components::{BlobRef, Light, RigidBody, SimSize, Sound, ids};
 use crate::world::{TOMBSTONE_SECONDS, World};
 
 pub use crate::source::{
@@ -729,14 +729,16 @@ pub struct EngineComponent {
 }
 
 /// The engine components a script may name (3.2): read any, write only those marked.
-pub const ENGINE_COMPONENTS: [EngineComponent; 12] = [
+pub const ENGINE_COMPONENTS: [EngineComponent; 14] = [
     EngineComponent { name: "pe.Transform", id: ComponentId::TRANSFORM, scripts_may_write: true },
     EngineComponent { name: "pe.Light", id: ids::LIGHT, scripts_may_write: true },
-    EngineComponent { name: "pe.Appearance", id: ids::APPEARANCE, scripts_may_write: true },
+    EngineComponent { name: "pe.Renderer", id: ids::RENDERER, scripts_may_write: false },
+    EngineComponent { name: "pe.Material", id: ids::MATERIAL, scripts_may_write: true },
+    EngineComponent { name: "pe.Standard", id: ids::STANDARD, scripts_may_write: true },
     EngineComponent { name: "pe.Sound", id: ids::SOUND, scripts_may_write: true },
     EngineComponent { name: "pe.Name", id: ids::NAME, scripts_may_write: false },
-    EngineComponent { name: "pe.Shape", id: ids::SHAPE, scripts_may_write: false },
-    EngineComponent { name: "pe.Body", id: ids::BODY, scripts_may_write: false },
+    EngineComponent { name: "pe.Collider", id: ids::COLLIDER, scripts_may_write: false },
+    EngineComponent { name: "pe.Body", id: ids::RIGID_BODY, scripts_may_write: false },
     EngineComponent { name: "pe.BodyState", id: ids::BODY_STATE, scripts_may_write: false },
     EngineComponent { name: "pe.Player", id: ids::PLAYER, scripts_may_write: false },
     EngineComponent { name: "pe.Hand", id: ids::HAND, scripts_may_write: false },
@@ -1540,7 +1542,7 @@ impl World {
         let mut launched: BTreeMap<ObjectId, crate::acts::Launch> = BTreeMap::new();
         for l in &report.launched {
             let dynamic =
-                self.store.get::<Body>(l.object).is_some_and(|b| b.kind == crate::components::body_kind::DYNAMIC);
+                RigidBody::on(&self.store, l.object).is_some_and(|b| b.kind == crate::components::body_kind::DYNAMIC);
             if dynamic && !crate::templates::inert_in(&self.store, l.object) {
                 launched.insert(l.object, *l);
             } else {
@@ -1564,14 +1566,14 @@ impl World {
         }
         self.remark_made(&report.orphaned);
         self.settle_guests(&start, report.removed.iter().chain(&report.orphaned).chain(&fp.created).copied());
-        fp.removed.extend(report.removed.iter().filter(|o| start.has::<Body>(**o)).copied());
+        fp.removed.extend(report.removed.iter().filter(|o| start.has::<RigidBody>(**o)).copied());
         for &o in &report.orphaned {
             fp.reparented.push((o, true));
         }
         // A set, since scripts can write thousands of rows in a step, some more than once.
         let mut moved = BTreeSet::new();
         for &(c, o) in &report.written {
-            if c == ComponentId::TRANSFORM && self.store.has::<Body>(o) && moved.insert(o) {
+            if c == ComponentId::TRANSFORM && RigidBody::on(&self.store, o).is_some() && moved.insert(o) {
                 fp.rows.push((o, c));
             }
         }

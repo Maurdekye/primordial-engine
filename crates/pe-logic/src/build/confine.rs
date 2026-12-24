@@ -1,4 +1,4 @@
-//! Runs a build's processes (cargo, rustc, the linker) as one group with one memory budget (docs/spec/logic.md 6.2a
+//! Runs a build's processes (rustc, the linker) as one group with one memory budget (docs/spec/logic.md 6.2a
 //! item 5): together they may use [`CAP`], and past it the whole group is ended. The group also ends with a stop its
 //! caller asks for, and with the engine's own process, however that ends, so no build is ever left running. Its
 //! processes run below normal priority.
@@ -47,6 +47,13 @@ const POLL: Duration = Duration::from_millis(25);
 #[cfg(unix)]
 const NET: u64 = 4;
 
+/// The variables that tell [`command`]'s shell to make a job server ([`limit_threads`]): where, and its tokens. It unsets
+/// both, so the program gets neither.
+#[cfg(unix)]
+const JOBS_AT: &str = "PE_JOBS_AT";
+#[cfg(unix)]
+const JOBS: &str = "PE_JOBS";
+
 /// How a group ended.
 #[derive(Debug)]
 pub enum End {
@@ -65,9 +72,14 @@ pub enum End {
 pub fn command(program: &Path, cap: u64) -> Command {
     #[cfg(unix)]
     {
-        // Set by a shell, which then becomes the program: the engine is never forked for it. `ulimit` counts in KiB.
+        // Set by a shell, which then becomes the program: the engine is never forked for it. `ulimit` counts in KiB. The
+        // job server is a pipe the shell opens under the number 9, with a token in it for each further thread. It has a
+        // name for that moment only.
         let script = format!(
             "ulimit -c 0 2>/dev/null; ulimit -d {} 2>/dev/null; unset PWD OLDPWD SHLVL; \
+             if [ -n \"${JOBS_AT}\" ] && mkfifo -m 600 \"${JOBS_AT}\" 2>/dev/null; then \
+             exec 9<>\"${JOBS_AT}\"; rm -f \"${JOBS_AT}\"; printf %s \"${JOBS}\" >&9; \
+             export CARGO_MAKEFLAGS='-j --jobserver-fds=9,9 --jobserver-auth=9,9'; fi; unset {JOBS_AT} {JOBS}; \
              command -v nice >/dev/null 2>&1 && exec nice -n 10 \"$@\"; exec \"$@\"",
             (cap / 1024).saturating_mul(NET)
         );
@@ -79,6 +91,37 @@ pub fn command(program: &Path, cap: u64) -> Command {
     {
         let _ = cap;
         Command::new(program)
+    }
+}
+
+/// What [`limit_threads`] made; it holds the program to its threads for as long as this lives.
+pub struct Threads {
+    #[cfg(windows)]
+    _server: jobserver::Client,
+}
+
+/// Holds `cmd` ([`command`]'s, its environment set) to `threads` threads of rustc's work at once, by what cargo holds it with:
+/// GNU make's job server. rustc has one thread without asking, and takes a token from it for each further one. `temp` is an
+/// empty folder of the build's own.
+///
+/// On Linux and macOS [`command`]'s shell makes it: the `jobserver` crate would have the engine forked to hand it over. Where
+/// the shell can't (a file system without named pipes), rustc runs without one, with as many threads as it likes.
+pub fn limit_threads(cmd: &mut Command, threads: usize, temp: &Path) -> io::Result<Threads> {
+    let further = threads.saturating_sub(1);
+    #[cfg(windows)]
+    {
+        let _ = temp;
+        let server = jobserver::Client::new(further)?;
+        server.configure(cmd);
+        Ok(Threads { _server: server })
+    }
+    #[cfg(not(windows))]
+    {
+        #[cfg(unix)]
+        cmd.env(JOBS_AT, temp.join("threads")).env(JOBS, "|".repeat(further));
+        #[cfg(not(unix))]
+        let _ = (cmd, further, temp);
+        Ok(Threads {})
     }
 }
 

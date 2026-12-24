@@ -23,7 +23,7 @@ use pe_render::scene::{RenderSettings, Renderer, Scene};
 use pe_replica::mock::MockClock;
 use pe_replica::{PeWorld, ReplicaConfig, ReplicaImpl};
 use pe_seams::test_util::TestKeys;
-use pe_seams::view::{Appearance, Hand, Holder, ObjectClass, Shape, ViewFlags, ViewObject};
+use pe_seams::view::{Drawn, Hand, Holder, Material, ObjectClass, Shape, ViewFlags, ViewObject};
 use pe_seams::{DomainId, EntrySource, Frame, Hash, HostTime, LineId, ObjectId, Offset, Pos, Replica, SignedEntry};
 use pe_world::preset::{Preset, Session, m1_session};
 use pe_world::{BlobStore, perm};
@@ -56,10 +56,11 @@ fn object(id: ObjectId, pos: Pos) -> ViewObject {
         linear_velocity: [0.0; 3],
         angular_velocity: [0.0; 3],
         shape: None,
-        appearance: None,
         light: None,
         sound: None,
+        drawn: None,
         face: None,
+        file: None,
         radius: 0.0,
         hand_of: None,
         body_of: None,
@@ -125,12 +126,11 @@ fn main() {
     let lr = glam::DQuat::from_rotation_arc(DVec3::NEG_Z, aim);
     index.rotation = [lr.x as f32, lr.y as f32, lr.z as f32, lr.w as f32];
     index.shape = Some(Shape::Box { half_extents: INDEX_HALF });
-    index.appearance = Some(Appearance {
-        base_color: INDEX_COLOUR,
-        emissive: [0.0; 3],
-        roughness: 0.5,
-        metalness: 0.3,
-        material: None,
+    index.drawn = Some(Drawn {
+        mesh: Shape::Box { half_extents: INDEX_HALF },
+        radius: 0.09,
+        shadows: true,
+        material: Arc::new(Material { color: INDEX_COLOUR, roughness: 0.5, metalness: 0.3, ..Material::PLAIN }),
     });
     index.radius = 0.09;
     index.held_by = Some(Holder { member: me, hand: hand_id });

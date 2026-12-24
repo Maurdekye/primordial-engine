@@ -102,16 +102,19 @@ fn the_plane_gives_each_member_a_body_at_its_feet_with_its_hands_as_children() {
     }
     assert_eq!(w.players().len(), 2);
     assert!(w.players().windows(2).all(|p| p[0].body < p[1].body), "in id order");
-    // Each body's one other child is its drawn capsule: a shape and an appearance, no Body, so never physical.
+    // Each body's one other child is its drawn capsule: a collider and a renderer with no body, so never physical.
     for i in 0..2 {
         let body = w.body_of(keys.key(i)).unwrap();
         let shape = body_shape(&w, body);
-        let s = w.store().get::<pe_world::components::Shape>(shape).expect("a shape");
-        assert_eq!((s.kind, s.size), (pe_world::components::shape_kind::CAPSULE, [0.25, 0.6, 0.0]));
+        let s = w.store().get::<pe_world::components::Renderer>(shape).expect("a renderer");
+        let mesh = pe_world::components::BuiltinMesh::named(&s.mesh);
+        assert_eq!((mesh, s.size), (Some(pe_world::components::BuiltinMesh::Capsule), [0.25, 0.6, 0.0]));
+        let solid = w.store().get::<pe_world::components::Collider>(shape).expect("a collider");
+        assert_eq!((solid.kind, solid.size), (pe_world::components::shape_kind::CAPSULE, s.size));
         assert_eq!(offset(&w, shape, body), [0.0, 0.85, 0.0]);
-        assert!(w.store().get::<pe_world::components::Appearance>(shape).is_some());
-        assert!(w.store().get::<pe_world::components::Body>(shape).is_none());
-        assert!(w.store().get::<pe_world::components::Body>(body).is_none(), "the root never carries Body");
+        assert!(w.store().get::<pe_world::components::Standard>(shape).is_some());
+        assert!(w.store().get::<pe_world::components::RigidBody>(shape).is_none());
+        assert!(w.store().get::<pe_world::components::RigidBody>(body).is_none(), "the root never carries Body");
         assert!(!w.physical().contains(&shape) && !w.physical().contains(&body));
     }
     // The pit has no bodies: root hands, no Player in its registry, so its roots are M1's.
@@ -374,8 +377,12 @@ fn a_moving_body_s_hand_reaches_as_far_further_as_the_body_moved_last_step() {
         w.create(ball, None, keys.key(0), pe_world::GENESIS).unwrap();
         let at = Pos::ORIGIN.checked_add(Offset([hand[0] + 0.40, hand[1], hand[2]])).unwrap();
         w.insert(ball, pe_sim::Transform::at(at)).unwrap();
-        w.insert(ball, pe_world::components::Body { grabbable: 1, ..Default::default() }).unwrap();
-        let shape = pe_world::components::Shape {
+        w.insert(
+            ball,
+            pe_world::components::RigidBody { grabbable: 1, ..pe_world::components::RigidBody::STATIC_DEFAULT },
+        )
+        .unwrap();
+        let shape = pe_world::components::Collider {
             kind: pe_world::components::shape_kind::SPHERE,
             size: [0.05, 0.0, 0.0],
             ..Default::default()
@@ -518,7 +525,7 @@ fn a_body_s_drawn_shape_is_logic_s_and_no_edit_puts_anything_under_a_body() {
     let mut t = *w.store().get::<pe_sim::Transform>(shape).unwrap();
     t.scale = [2.0; 3];
     refused(&mut w, &mut b0, set_row(shape, t), "moving one's own drawn shape");
-    let red = pe_world::components::Appearance { base: [1.0, 0.0, 0.0, 1.0], ..Default::default() };
+    let red = pe_world::components::Standard { color: [1.0, 0.0, 0.0, 1.0], ..Default::default() };
     // Its look is editable, as a hand's is (7.5: only the rows that place it are logic's).
     let o = edit(&mut w, 100, &mut b1, vec![set_row(shape, red)]);
     assert!(applied(&o), "{o:?}");
@@ -570,7 +577,7 @@ fn a_body_s_drawn_shape_is_logic_s_and_no_edit_puts_anything_under_a_body() {
 /// same entries and the same leave ends at the same root.
 #[test]
 fn a_leave_keeps_what_others_put_under_the_body_s_drawn_shape() {
-    use pe_world::components::{Body, Shape, body_kind, shape_kind};
+    use pe_world::components::{Collider, RigidBody, body_kind, shape_kind};
     use pe_world::edit::{Op, Row, Target};
     let keys = keys();
     let (k0, k1) = (keys.key(0), keys.key(1));
@@ -581,12 +588,13 @@ fn a_leave_keeps_what_others_put_under_the_body_s_drawn_shape() {
     let row = |c: pe_sim::ComponentId, bytes: &[u8]| Row { component: c, instance: 0, bytes: bytes.to_vec() };
     let prop = |x: f64| {
         let t = pe_sim::Transform::at(Pos::ORIGIN.checked_add(Offset([x, 0.2, 0.0])).unwrap());
-        let body = Body { kind: body_kind::DYNAMIC, grabbable: 1, ..Body::default() };
-        let shape = Shape { kind: shape_kind::BOX, density: 300.0, size: [0.1; 3], ..Shape::default() };
+        let body =
+            RigidBody { kind: body_kind::DYNAMIC, grabbable: 1, ..pe_world::components::RigidBody::STATIC_DEFAULT };
+        let shape = Collider { kind: shape_kind::BOX, density: 300.0, size: [0.1; 3], ..Collider::default() };
         vec![
             row(pe_sim::ComponentId::TRANSFORM, bytemuck::bytes_of(&t)),
-            row(pe_world::components::ids::BODY, bytemuck::bytes_of(&body)),
-            row(pe_world::components::ids::SHAPE, bytemuck::bytes_of(&shape)),
+            row(pe_world::components::ids::RIGID_BODY, bytemuck::bytes_of(&body)),
+            row(pe_world::components::ids::COLLIDER, bytemuck::bytes_of(&shape)),
         ]
     };
     let create = |new: u32, parent: Target, x: f64| Op::Create { new, parent, index: None, rows: prop(x) };
@@ -671,12 +679,16 @@ fn a_leave_keeps_what_others_put_under_the_body_s_drawn_shape() {
 
 /// A dynamic 240 kg platform under nobody, made in genesis (an engine-made object).
 fn platform(w: &mut World, id: u128) -> ObjectId {
-    use pe_world::components::{Body, Shape, body_kind, shape_kind};
+    use pe_world::components::{Collider, RigidBody, body_kind, shape_kind};
     let id = ObjectId::from_u128(id);
     w.create(id, None, MemberKey::LOGIC, pe_world::GENESIS).expect("a platform");
     w.insert(id, pe_sim::Transform::at(Pos::ORIGIN.checked_add(Offset([3.0, 0.15, 0.0])).unwrap())).expect("its place");
-    w.insert(id, Body { kind: body_kind::DYNAMIC, grabbable: 1, ..Body::default() }).expect("its body");
-    w.insert(id, Shape { kind: shape_kind::BOX, density: 40.0, size: [1.0, 0.15, 1.0], ..Shape::default() })
+    w.insert(
+        id,
+        RigidBody { kind: body_kind::DYNAMIC, grabbable: 1, ..pe_world::components::RigidBody::STATIC_DEFAULT },
+    )
+    .expect("its body");
+    w.insert(id, Collider { kind: shape_kind::BOX, density: 40.0, size: [1.0, 0.15, 1.0], ..Collider::default() })
         .expect("its shape");
     id
 }
@@ -979,8 +991,9 @@ fn ball_by(w: &mut World, hand: ObjectId, member: MemberKey, id: u128) -> Object
     w.create(ball, None, member, pe_world::GENESIS).unwrap();
     let at = Pos::ORIGIN.checked_add(Offset([at[0] + 0.08, at[1], at[2]])).unwrap();
     w.insert(ball, pe_sim::Transform::at(at)).unwrap();
-    w.insert(ball, pe_world::components::Body { grabbable: 1, ..Default::default() }).unwrap();
-    let shape = pe_world::components::Shape {
+    w.insert(ball, pe_world::components::RigidBody { grabbable: 1, ..pe_world::components::RigidBody::STATIC_DEFAULT })
+        .unwrap();
+    let shape = pe_world::components::Collider {
         kind: pe_world::components::shape_kind::SPHERE,
         size: [0.05, 0.0, 0.0],
         ..Default::default()
