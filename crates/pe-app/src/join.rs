@@ -50,6 +50,7 @@ use std::time::Duration;
 use pe_net::lifecycle::{CloseCode, Refusal};
 use pe_net_crypto::identity::{Invite, Pin, Reply};
 use pe_seams::{Admit, Agreement, Frame, Hash, HostTime, LineId, MemberKey, RemoveReason, SubmitError};
+use pe_world::components::Who;
 
 use crate::genesis::Role;
 use crate::leave::{capitalized, player};
@@ -753,11 +754,18 @@ impl Inviter {
         }
     }
 
-    /// Whether the domain is Private and who is invited, as the hook just read them from the agreed world (judged at
-    /// request time, as the visibility is).
-    pub(crate) fn note_private(&mut self, private: bool, invited: Vec<MemberKey>) {
+    /// Who may join and who is invited, as the hook just read them from the agreed world (judged at request time, as
+    /// the visibility is).
+    pub(crate) fn note_who(&mut self, who: Who, invited: Vec<MemberKey>) {
         if let Some(a) = self.address.as_mut() {
-            a.note_private(private, invited);
+            a.note_who(who, invited);
+        }
+    }
+
+    /// The keys removed for cause, as the hook knows them ([`crate::address::Opener::friends`]).
+    pub(crate) fn note_removed(&mut self, removed: &BTreeSet<MemberKey>) {
+        if let Some(a) = self.address.as_mut() {
+            a.note_removed(removed.clone());
         }
     }
 
@@ -781,9 +789,9 @@ impl Inviter {
         // The card doesn't say when the builders are full: a joiner's hello is refused [`BUSY`] then, and dials again by
         // itself, where one that the card turned away would never ask (@design-reviewer).
         let a = self.address.as_mut()?;
-        let crate::address::WorldAccess { visibility, reach, browsable, private, invited, admins } =
+        let crate::address::WorldAccess { visibility, reach, browsable, who, invited, admins, .. } =
             access.unwrap_or_else(|| a.known());
-        a.note_private(private, invited);
+        a.note_who(who, invited);
         let facts = crate::address::Facts { visibility, reach, browsable, members, admins, epoch };
         a.tick(now, crate::net::unix_now(), facts)
     }
@@ -2144,11 +2152,11 @@ mod tests {
     fn a_private_domain_refuses_an_invite_link_from_a_key_that_isn_t_invited() {
         let (inv, _) = inviter();
         let mut inv = inv.with_address([9; 32], "Home".into(), [7; 16]);
-        inv.note_private(true, vec![A]);
+        inv.note_who(Who::Invited, vec![A]);
         assert!(inv.on_join_request(B, &[4; 8], None, &[A], T0));
         assert_eq!(inv.take_acts(), vec![Act::Refuse(B, refusal(crate::address::NOT_NOW))]);
         assert_eq!(inv.join(), None);
-        inv.note_private(true, vec![A, B]);
+        inv.note_who(Who::Invited, vec![A, B]);
         assert!(inv.on_join_request(B, &[4; 8], None, &[A], T0));
         assert_eq!(inv.join(), Some((B, Step::Welcomed, false)), "invited: welcomed");
     }
@@ -3249,7 +3257,7 @@ mod tests {
             let (inv, _) = inviter();
             let mut inv = inv.with_address([9; 32], "Home".into(), [3; 16]);
             inv.set_admins(Some(&members), &members);
-            inv.note_private(private, vec![A]);
+            inv.note_who(if private { Who::Invited } else { Who::Anyone }, vec![A]);
             assert!(inv.on_join_request(newcomer, &[4; 8], None, &members, T0));
             let why = if private { crate::address::NOT_NOW } else { crate::address::FULL };
             assert_eq!(inv.take_acts(), vec![Act::Refuse(newcomer, refusal(why))]);

@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/menu.rs b/crates/pe-app/src/menu.rs
+index 448bf776c3be5e27765fbc15c3c0ff762c631f9f..9901e6bc15a81f1e220cf289698e83281546adf2 100644
+--- a/crates/pe-app/src/menu.rs
++++ b/crates/pe-app/src/menu.rs
+@@ -1812,7 +1812,7 @@ impl Ui for Menu {
+             if let Some(k) = &board
+                 && let Some(point) = {
+                     let holds = k.holds(r.pointer);
+-                    let met = k.hit(r.origin, r.dir).filter(|(_, h)| best.as_ref().is_none_or(|b| h.distance < b.1));
++                    let met = k.hit(r.origin, r.dir).filter(|(_, h)| best.as_ref().is_some_and(|b| h.distance > b.1));
+                     let free = r.pointer < 3 && (!r.pressed || r.clicks > 0 || self.latch[r.pointer].is_none());
+                     match met {
+                         Some((_, h)) if holds || free => Some(h.point),

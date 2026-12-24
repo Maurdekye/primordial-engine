@@ -1,0 +1,13 @@
+diff --git a/crates/pe-render/src/keyboard/draw.rs b/crates/pe-render/src/keyboard/draw.rs
+index 18d7116626d8d11b4ab85eed8262b2e086bd038d..e379948428e151473c0b931c117c6ba8c42b4822 100644
+--- a/crates/pe-render/src/keyboard/draw.rs
++++ b/crates/pe-render/src/keyboard/draw.rs
+@@ -341,7 +341,7 @@ impl Keyboard {
+             let (Some(chosen), Some((set, from))) = (h.offers, self.cells(h.key, h.up)) else { continue };
+             // Six at once would take about 5 ms, so a frame makes one, the chosen first: the row is there within 0.1 s.
+             let missing = |art: &Art, i: usize| !art.offers.iter().any(|(k, _)| *k == (set[i], chosen == Some(i)));
+-            if let Some(i) = chosen.into_iter().chain(0..set.len()).find(|&i| i < set.len() && missing(&art, i)) {
++            while let Some(i) = chosen.into_iter().chain(0..set.len()).find(|&i| i < set.len() && missing(&art, i)) {
+                 let on = chosen == Some(i);
+                 kept(&mut art.offers, (set[i], on), 64, || offer(set[i], on));
+             }

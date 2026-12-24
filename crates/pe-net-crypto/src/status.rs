@@ -118,8 +118,25 @@ impl Visibility {
     }
 }
 
+/// The addresses of the routers this machine is or was behind; 0: none.
+static ROUTERS: [std::sync::atomic::AtomicU32; MAX_ROUTERS] = [const { std::sync::atomic::AtomicU32::new(0) }; 4];
+/// The most of them.
+pub const MAX_ROUTERS: usize = 4;
+
+/// These are the routers between this machine and the Internet (transport.md 6.13), at most [`MAX_ROUTERS`]. Some put their
+/// own address on what they let in, so what comes from it counts as the Internet: a stranger never looks like someone at
+/// home. It doesn't matter whether one is known to let anybody in, since that can't be known.
+pub fn set_routers(routers: &[std::net::Ipv4Addr]) {
+    for (i, r) in ROUTERS.iter().enumerate() {
+        r.store(routers.get(i).map_or(0, |a| u32::from(*a)), std::sync::atomic::Ordering::Release);
+    }
+}
+
 fn lan_v4(v4: std::net::Ipv4Addr) -> bool {
     let o = v4.octets();
+    if ROUTERS.iter().any(|r| r.load(std::sync::atomic::Ordering::Acquire) == u32::from(v4)) {
+        return false;
+    }
     v4.is_private() || v4.is_link_local() || v4.is_loopback() || (o[0] == 100 && (o[1] & 0xc0) == 64)
 }
 

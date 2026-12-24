@@ -1,0 +1,13 @@
+diff --git a/crates/pe-render/src/faces.rs b/crates/pe-render/src/faces.rs
+index 2042ea671b2de0086a61f886b5c2854c60f6f53b..a24f13c0f1032c471c2396d066bcf7660122d400 100644
+--- a/crates/pe-render/src/faces.rs
++++ b/crates/pe-render/src/faces.rs
+@@ -124,7 +124,7 @@ impl FaceGpu {
+             let px = px(f);
+             let image = images.want(&image, px);
+             let missing = images.whole(image).is_none();
+-            let until = missing.then(|| source.until(&f.face)).flatten().map(|k| images.want(&k, px));
++            let until = (missing && self.source.is_none()).then(|| source.until(&f.face)).flatten().map(|k| images.want(&k, px));
+             out.push(([Some(image), until], f));
+         }
+         out

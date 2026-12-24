@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/menu.rs b/crates/pe-app/src/menu.rs
+index 448bf776c3be5e27765fbc15c3c0ff762c631f9f..971ea05f96a1f2a3a4760053150022b8663b3e16 100644
+--- a/crates/pe-app/src/menu.rs
++++ b/crates/pe-app/src/menu.rs
+@@ -1653,8 +1653,6 @@ impl Ui for Menu {
+                 || self.camera_parent != input.camera_parent
+                 || self.initial_head.is_some_and(|p| p.distance(local_head) > 1.);
+             if place_now {
+-                // The in-game keyboard comes along.
+-                self.board_at = None;
+                 self.camera_parent = input.camera_parent;
+                 self.initial_head = input.draw_rays.then_some(local_head);
+             }

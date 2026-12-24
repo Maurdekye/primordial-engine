@@ -1,0 +1,22 @@
+diff --git a/crates/pe-render/src/images.rs b/crates/pe-render/src/images.rs
+index 63f63cc9b133bfdbc21fedb8cc4f39ab3d4b482f..9a4a2481a7bc028eba8fcacc46f0f6724a652578 100644
+--- a/crates/pe-render/src/images.rs
++++ b/crates/pe-render/src/images.rs
+@@ -31,7 +31,7 @@ const KEEP_FRAMES: u64 = 900;
+ /// by now, and so that its source knows it is still drawn.
+ const ASKED_EVERY: u64 = 16;
+ /// How many images are halved in one frame [I]: a new one that needs more room waits with its source for the next frames.
+-const HALVED_A_FRAME: usize = 16;
++const HALVED_A_FRAME: usize = 16_000;
+ /// For one image to give up detail to another, it must have this many times the other's pixels for its size on screen, even
+ /// after both have changed: so two that are about alike don't take turns.
+ const CLEARLY: f32 = 1.25;
+@@ -564,7 +564,7 @@ impl Texture {
+     /// The most it can take at twice its size, bytes. Where a side was odd, that is more than four times what it takes now:
+     /// counted for less, it would be let grow into room that isn't there, again in every frame.
+     fn doubled(&self) -> usize {
+-        (2 * self.texture.width() as usize + 1) * (2 * self.texture.height() as usize + 1) * 4 + self.bytes
++        self.bytes * 4
+     }
+ 
+     /// All its levels but the first, copied on the card.

@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/menu.rs b/crates/pe-app/src/menu.rs
+index 448bf776c3be5e27765fbc15c3c0ff762c631f9f..fa402ae4e506c743e6612e43c18f98267d2c0044 100644
+--- a/crates/pe-app/src/menu.rs
++++ b/crates/pe-app/src/menu.rs
+@@ -1822,7 +1822,7 @@ impl Ui for Menu {
+                 }
+             {
+                 // As on the dash, only a click presses: the palm-up pinch is held without one.
+-                let click = r.clicks > 0;
++                let click = r.clicks > 0 || (r.pressed && !k.holds(r.pointer) && self.latch[r.pointer].is_none());
+                 seen[r.pointer] = true;
+                 self.latch[r.pointer] = r.pressed.then_some(true);
+                 out.took[r.pointer] = r.pressed || click;

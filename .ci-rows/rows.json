@@ -1,0 +1,243 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "5c0f574d2795075a1273c0b3d67a71d303470515",
+   "args": [
+    "test",
+    "-p",
+    "pe-render",
+    "--lib",
+    "--",
+    "--exact",
+    "images::tests::what_isn_t_drawn_goes_after_a_while"
+   ],
+   "fails": [
+    "what_isn_t_drawn_goes_after_a_while"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "ae9a9f9ebc8f9bb35be291989c2bfef89bfc5d8a",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--exact",
+    "picture::tests::a_pressed_card_never_goes_blank"
+   ],
+   "fails": [
+    "a_pressed_card_never_goes_blank"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "1f2148d9e98e1d88515062e15c732da217c8a772",
+   "args": [
+    "test",
+    "-p",
+    "pe-render",
+    "--test",
+    "faces",
+    "--",
+    "--exact",
+    "a_pressed_face_keeps_its_old_image_until_the_new_one_is_whole"
+   ],
+   "fails": [
+    "a_pressed_face_keeps_its_old_image_until_the_new_one_is_whole"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "089cf812b140ea113d703e52d73248b8612677c1",
+   "args": [
+    "test",
+    "-p",
+    "pe-render",
+    "--lib",
+    "--",
+    "--exact",
+    "images::tests::at_rest_only_a_few_are_asked_for"
+   ],
+   "fails": [
+    "at_rest_only_a_few_are_asked_for"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "648a8ebafe75aaa39fa8c3bc9d4009d188a5ee9b",
+   "args": [
+    "test",
+    "-p",
+    "pe-render",
+    "--lib",
+    "--",
+    "--exact",
+    "images::tests::an_odd_image_that_doesn_t_fit_is_left_alone",
+    "images::tests::a_large_new_image_waits_for_its_room"
+   ],
+   "fails": [
+    "an_odd_image_that_doesn_t_fit_is_left_alone",
+    "a_large_new_image_waits_for_its_room"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 6",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "529421bcd23f2dea464c294fe14b8962b6544ad4",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--exact",
+    "picture::tests::a_stalled_file_s_card_is_made_again_for_another_renderer",
+    "picture::tests::a_pressed_card_never_goes_blank",
+    "picture::tests::a_picture_that_can_t_be_read_again_isn_t_asked_for_without_end",
+    "picture::tests::a_notice_is_made_only_when_it_is_needed"
+   ],
+   "fails": [
+    "a_stalled_file_s_card_is_made_again_for_another_renderer",
+    "a_pressed_card_never_goes_blank",
+    "a_picture_that_can_t_be_read_again_isn_t_asked_for_without_end",
+    "a_notice_is_made_only_when_it_is_needed"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "red 7",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "c6b91ff923354b15aa7babbbd451295e0a9cf9e3",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--exact",
+    "menu::tests::a_press_without_a_click_types_nothing"
+   ],
+   "fails": [
+    "a_press_without_a_click_types_nothing"
+   ],
+   "patch": "t7.patch"
+  },
+  {
+   "name": "red 8",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "a7291c6903ddcb29c7069413321f83dcc15ccede",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--exact",
+    "menu::tests::the_keyboard_comes_along_when_the_menu_is_placed_again"
+   ],
+   "fails": [
+    "the_keyboard_comes_along_when_the_menu_is_placed_again"
+   ],
+   "patch": "t8.patch"
+  },
+  {
+   "name": "red 9",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "6ad76dc4a5021ec2d02a50d0b0e12bec6ccfaa45",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--exact",
+    "menu::tests::a_press_on_a_key_never_reaches_the_menu_behind_it"
+   ],
+   "fails": [
+    "a_press_on_a_key_never_reaches_the_menu_behind_it"
+   ],
+   "patch": "t9.patch"
+  },
+  {
+   "name": "red 10",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "7fbf8ba1f1f3e223de5c9a5d25dd0c9d3e46e7c7",
+   "args": [
+    "test",
+    "-p",
+    "pe-render",
+    "--lib",
+    "--",
+    "--exact",
+    "keyboard::tests::a_frame_makes_one_accent"
+   ],
+   "fails": [
+    "a_frame_makes_one_accent"
+   ],
+   "patch": "t10.patch"
+  },
+  {
+   "name": "red 11",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "cf6d811903d299b2000ac3b74037dcea3e3d68d0",
+   "args": [
+    "test",
+    "-p",
+    "pe-physics",
+    "--release",
+    "--test",
+    "loading_groups",
+    "--",
+    "a_machine_that_loads"
+   ],
+   "fails": [
+    "a_machine_that_loads_only_what_is_near_computes_what_one_with_everything_does"
+   ],
+   "patch": "t11.patch"
+  },
+  {
+   "name": "red 12",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "eed023c27080ad567e274f39941530354f1b2226",
+   "args": [
+    "test",
+    "-p",
+    "pe-physics",
+    "--release",
+    "--test",
+    "swept_local",
+    "--",
+    "a_fast_ball_far_away_has_no_say_in_a_hit_here"
+   ],
+   "fails": [
+    "a_fast_ball_far_away_has_no_say_in_a_hit_here"
+   ],
+   "patch": "t12.patch"
+  }
+ ]
+}

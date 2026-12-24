@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/picture.rs b/crates/pe-app/src/picture.rs
+index 8ab34b6c1c614b0316876078fa2ad8b3800fa0e5..db401edd218149f81e6758ce4dff43cc7d01f735 100644
+--- a/crates/pe-app/src/picture.rs
++++ b/crates/pe-app/src/picture.rs
+@@ -349,7 +349,7 @@ impl FaceSource for Faces {
+                     |k: &ImageKey| matches!(k, ImageKey::Drawn(s @ Shows::Card { .. }, _) if s.file() == file);
+                 let cards = kept.made.range(ImageKey::Drawn(first, [0; 2])..).take_while(|(k, _)| of_file(k));
+                 let others = cards.filter(|(k, m)| m.version != 0 && **k != image);
+-                others.max_by_key(|(_, m)| m.asked).map(|(k, _)| k.clone())
++                { let mut others = others; others.next() }.map(|(k, _)| k.clone())
+             }
+         }
+     }

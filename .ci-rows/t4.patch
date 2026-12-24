@@ -1,0 +1,13 @@
+diff --git a/crates/pe-render/src/images.rs b/crates/pe-render/src/images.rs
+index 63f63cc9b133bfdbc21fedb8cc4f39ab3d4b482f..3767832ed81b4b0c4bc3e7c161bc77bd4bff7951 100644
+--- a/crates/pe-render/src/images.rs
++++ b/crates/pe-render/src/images.rs
+@@ -29,7 +29,7 @@ const SMALLEST: u32 = 64;
+ const KEEP_FRAMES: u64 = 900;
+ /// An image that is as it should be is asked for only every so many frames, each in its turn: whether it shows something else
+ /// by now, and so that its source knows it is still drawn.
+-const ASKED_EVERY: u64 = 16;
++const ASKED_EVERY: u64 = 1;
+ /// How many images are halved in one frame [I]: a new one that needs more room waits with its source for the next frames.
+ const HALVED_A_FRAME: usize = 16;
+ /// For one image to give up detail to another, it must have this many times the other's pixels for its size on screen, even

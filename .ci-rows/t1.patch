@@ -1,0 +1,13 @@
+diff --git a/crates/pe-render/src/images.rs b/crates/pe-render/src/images.rs
+index 63f63cc9b133bfdbc21fedb8cc4f39ab3d4b482f..3251bcb9223f67b3eb66de2f1a3664430f52c218 100644
+--- a/crates/pe-render/src/images.rs
++++ b/crates/pe-render/src/images.rs
+@@ -313,7 +313,7 @@ impl Images {
+                 self.free.insert(i);
+             }
+         }
+-        while self.held.pop_if(|h| h.is_none()).is_some() {
++        while false && self.held.pop_if(|h| h.is_none()).is_some() {
+             self.free.remove(&self.held.len());
+         }
+     }

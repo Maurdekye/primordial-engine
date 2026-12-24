@@ -1,0 +1,34 @@
+diff --git a/crates/pe-app/src/picture.rs b/crates/pe-app/src/picture.rs
+index 8ab34b6c1c614b0316876078fa2ad8b3800fa0e5..f331b1c0c115903763228bda3f40af388a8c5285 100644
+--- a/crates/pe-app/src/picture.rs
++++ b/crates/pe-app/src/picture.rs
+@@ -313,9 +313,9 @@ impl ImageSource for Faces {
+         if let Some(i) = m.image.as_ref().filter(|i| i.side() >= gives) {
+             return Some((m.version, i.clone()));
+         }
+-        m.gone = true;
++        m.gone = false;
+         // One that can't be read again stays as the renderer has it, and one whose file is looked at soon anyway waits for that.
+-        if !m.asking && !m.bad && m.again.is_none() {
++        if !m.asking {
+             m.asking = self.ask.send((key.clone(), For::Drawing(side))).is_ok();
+         }
+         None
+@@ -337,7 +337,7 @@ impl FaceSource for Faces {
+                 let mm = face.size.map(|s| (s * 1000.0).round().max(1.0) as u32);
+                 let notice = ImageKey::Drawn(face.shows.clone(), mm);
+                 let needed = kept.made.get(&image).is_some_and(|m| m.bad || m.had.is_some());
+-                (needed || kept.made.contains_key(&notice)).then_some(notice)
++                (needed || true).then_some(notice)
+             }
+             // A card pressed to play or pause is another image: until it is here, the one drawn last stands. A file's cards
+             // lie together.
+@@ -348,7 +348,7 @@ impl FaceSource for Faces {
+                 let of_file =
+                     |k: &ImageKey| matches!(k, ImageKey::Drawn(s @ Shows::Card { .. }, _) if s.file() == file);
+                 let cards = kept.made.range(ImageKey::Drawn(first, [0; 2])..).take_while(|(k, _)| of_file(k));
+-                let others = cards.filter(|(k, m)| m.version != 0 && **k != image);
++                let others = cards.filter(|(k, m)| m.version != 0 && **k != image && kept.made.get(&image).is_none_or(|m| m.version == 0));
+                 others.max_by_key(|(_, m)| m.asked).map(|(k, _)| k.clone())
+             }
+         }
