@@ -2279,8 +2279,11 @@ list. References to the Sessions page below refer to this atlas.
   - **It isn't a secret:** the entry names the relation, so every game in the domain can read that this player is that one's
     friend or confidant. The list itself, and any friend who isn't there, stays with its owner. No page shows it.
   - **A player who may let nobody in** answers a join as a closed domain does, "you can't join this domain now". In a
-    domain open to anyone, and to somebody on the invited list anywhere, it says "only an admin can let you in here: join
-    through an admin".
+    domain open to anyone, and to somebody on the invited list, it says "only an admin can let you in here: join
+    through an admin", unless the domain is closed.
+  - **A player whom an admin keeps out** hears "you can't join this domain now" from every game, before any welcome, and a
+    domain that isn't open to anyone doesn't show itself to them
+    [V: `whoever_is_kept_out_is_refused_before_a_welcome`].
   - **A joiner let in by a player who is no admin** and never finishing is removed by an admin's game, as if whoever let
     them in had gone (4: the backup admins).
 - **Who is online** (the user, 2026-12-22: "i also want the ability to see my connected friends' status and open domains";

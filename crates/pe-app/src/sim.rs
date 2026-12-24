@@ -1374,6 +1374,8 @@ impl WorldFacts for ReplicaFacts<'_> {
     fn access(&self) -> Option<crate::address::WorldAccess> {
         let s = crate::api::agreed_of(self.0)?;
         let admins = s.members().filter(|(_, p)| p & pe_world::perm::ADMIN != 0).map(|(k, _)| k).collect();
+        // At most 256 rows (agreement.md 8).
+        let kept_out = s.gov().standings().iter().filter(|(_, r)| r.kept_out != pe_seams::KeptOut::No);
         Some(crate::address::WorldAccess {
             visibility: s.visibility(),
             reach: s.reach(),
@@ -1382,6 +1384,7 @@ impl WorldFacts for ReplicaFacts<'_> {
             invited: s.invited(),
             by_name: s.invited_by_name(),
             admins,
+            kept_out: kept_out.map(|(k, _)| *k).collect(),
             friends: Vec::new(),
         })
     }
@@ -11519,6 +11522,11 @@ pub(crate) mod tests {
                         Ask::KeepOut(_, out) => {
                             assert_eq!(t.standing(&keys.key(1)).kept_out != KeptOut::No, *out, "member {i}, {whose}");
                             assert_eq!(one, None, "member {i}, {whose}: out, and nobody let member 1 in again");
+                            // A joiner is refused by this list before any welcome.
+                            if i == 0 {
+                                let door = ReplicaFacts(&*s.replica).access().expect("an agreed world");
+                                assert_eq!(door.kept_out.contains(&keys.key(1)), *out, "at the door");
+                            }
                         }
                         Ask::Kick(_) => unreachable!(),
                     }

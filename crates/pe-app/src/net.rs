@@ -2006,11 +2006,12 @@ pub struct MemberHook {
 /// stands (the session-row flake).
 fn note_access(i: &mut Inviter, token: &[u8], world: &dyn WorldFacts) {
     if i.address().is_some_and(|a| a.takes_token(token, crate::net::unix_now()))
-        && let Some(crate::address::WorldAccess { visibility, who, invited, by_name, .. }) = world.access()
+        && let Some(crate::address::WorldAccess { visibility, who, invited, by_name, kept_out, .. }) = world.access()
     {
         i.note_visibility(visibility);
         i.note_who(who, invited);
         i.note_by_name(by_name);
+        i.note_kept_out(kept_out);
     }
 }
 

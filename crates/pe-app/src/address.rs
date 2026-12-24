@@ -77,24 +77,27 @@ pub struct WorldAccess {
     /// Those of `invited` whom an admin invited by name: friends to an admin, as far as their role goes.
     pub by_name: Vec<MemberKey>,
     pub admins: Vec<MemberKey>,
+    /// Whom an admin keeps out (agreement.md 8): nobody can let them in.
+    pub kept_out: Vec<MemberKey>,
     /// Not the world's: whom this machine's player lets in as friends ([`Opener::friends`]).
     pub friends: Vec<MemberKey>,
 }
 
 impl WorldAccess {
     /// Whether a key that isn't a member may join or browse as far as [`Who`] goes: always when that is anyone, else
-    /// one of [`Self::admitted`].
+    /// one of [`Self::admitted`]. Never one that is kept out.
     pub fn admits_key(&self, key: MemberKey) -> bool {
-        self.who == Who::Anyone || self.admitted().contains(&key)
+        !self.kept_out.contains(&key) && (self.who == Who::Anyone || self.admitted().contains(&key))
     }
 
     /// The keys outside the members that a domain not open to anyone admits, each once: the invited, the admins
-    /// (@coordinator-opus, 2026-12-17: always admitted) and this machine's player's friends. A join, a browse
+    /// (@coordinator-opus, 2026-12-17: always admitted) and this machine's player's friends, but nobody who is kept out.
+    /// A join, a browse
     /// (`serve::State::admitted`) and the machine-wide ask are all judged by this one set.
     pub fn admitted(&self) -> Vec<MemberKey> {
         let mut out: Vec<MemberKey> = Vec::new();
         for k in self.invited.iter().chain(&self.admins).chain(&self.friends) {
-            if !out.contains(k) {
+            if !out.contains(k) && !self.kept_out.contains(k) {
                 out.push(*k);
             }
         }
@@ -367,6 +370,7 @@ pub struct Opener {
     who: Who,
     invited: Vec<MemberKey>,
     by_name: Vec<MemberKey>,
+    kept_out: Vec<MemberKey>,
     /// The keys removed for cause that this machine knows of: never let in as friends.
     removed: std::collections::BTreeSet<MemberKey>,
     /// This member may let in its player's friends, without being an admin ([`Opener::note_right`]).
@@ -404,6 +408,7 @@ impl Opener {
             who: Who::Anyone,
             invited: Vec::new(),
             by_name: Vec::new(),
+            kept_out: Vec::new(),
             removed: Default::default(),
             lets_friends_in: false,
             carded_private: false,
@@ -472,6 +477,7 @@ impl Opener {
             who: self.who,
             invited: self.invited.clone(),
             by_name: self.by_name.clone(),
+            kept_out: self.kept_out.clone(),
             friends: self.friends(self.who, &admins),
             admins,
         }
@@ -517,6 +523,11 @@ impl Opener {
     /// Whom of the invited an admin invited by name, read with them.
     pub fn note_by_name(&mut self, keys: Vec<MemberKey>) {
         self.by_name = keys;
+    }
+
+    /// Whom an admin keeps out, read with them.
+    pub fn note_kept_out(&mut self, keys: Vec<MemberKey>) {
+        self.kept_out = keys;
     }
 
     /// Whether a key that isn't a member may join as far as [`Who`] goes ([`WorldAccess::admits_key`]), as last read.
@@ -2394,6 +2405,7 @@ mod tests {
             invited: vec![friend],
             by_name: Vec::new(),
             admins: vec![boss],
+            kept_out: Vec::new(),
             friends: Vec::new(),
         };
         assert!(a.admits_key(boss) && a.admits_key(friend) && !a.admits_key(stranger));
@@ -2404,6 +2416,12 @@ mod tests {
             assert_eq!(a.admitted().contains(&k), a.admits_key(k), "{k:?}");
         }
         assert_eq!(WorldAccess { admins: vec![friend, boss], ..a.clone() }.admitted(), [friend, boss]);
+        // (Guest rights) Whoever an admin keeps out is admitted nowhere, on the invited list or in a domain open to anyone.
+        let out = WorldAccess { kept_out: vec![friend], ..a.clone() };
+        assert_eq!(out.admitted(), [boss]);
+        assert!(out.admits_key(boss) && !out.admits_key(friend));
+        let anyone = WorldAccess { who: Who::Anyone, ..out };
+        assert!(anyone.admits_key(stranger) && !anyone.admits_key(friend));
         let (mut o, me) = opener();
         let presence = Arc::new(Presence::default());
         o.set_presence(presence.clone(), [4, 4, 4, 4]);

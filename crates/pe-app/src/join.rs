@@ -202,10 +202,14 @@ impl LetsIn {
 
 /// What a player is told by a member that may not let them in though an admin would: one on the domain's invited list, or
 /// anybody while the domain is open to anyone. Else they hear [`crate::address::NOT_NOW`], as from a closed domain.
+/// Nobody who is kept out hears it, and nobody while the domain is closed: an admin wouldn't let them in either.
 pub const NOT_ADMIN: &str = "only an admin can let you in here: join through an admin";
 
 /// Why this member's own player can let nobody in, said to them: at their invite, and at a reply code they paste.
 pub const ADMINS_LET_IN: &str = "only an admin of this domain can let players in";
+
+/// Why nobody can let in the player whose reply code this member's player pastes: an admin keeps them out.
+pub const KEPT_OUT: &str = "an admin keeps this player out";
 
 /// Why this member's player, who may let in friends alone, can't let in the player whose reply code they paste.
 pub const FRIENDS_ALONE: &str =
@@ -723,6 +727,9 @@ impl Inviter {
         if self.find(key).is_some_and(|j| j.back.is_some()) {
             return None;
         }
+        if self.kept_out(key) {
+            return Some(crate::address::NOT_NOW);
+        }
         let a = self.address.as_ref();
         let may = match self.lets_in? {
             LetsIn::Anyone => true,
@@ -732,9 +739,15 @@ impl Inviter {
         // Who is invited knows of the domain, and one that is open to anyone hides nothing.
         let known = || a.map(crate::address::Opener::known).unwrap_or_default();
         let open = |w: &crate::address::WorldAccess| {
-            w.invited.contains(&key) || (w.who == Who::Anyone && w.visibility != Default::default())
+            w.visibility != Default::default() && (w.who == Who::Anyone || w.invited.contains(&key))
         };
         (!may).then(|| if open(&known()) { NOT_ADMIN } else { crate::address::NOT_NOW })
+    }
+
+    /// Whether an admin keeps `key` out, as last read: an `Admit` of it would do nothing (agreement.md 8), so it isn't
+    /// welcomed first.
+    fn kept_out(&self, key: MemberKey) -> bool {
+        self.address.as_ref().is_some_and(|a| a.known().kept_out.contains(&key))
     }
 
     /// Every join before its `Admit`, and every hello held for a reply, that `why` says something of ends with that.
@@ -899,6 +912,13 @@ impl Inviter {
         }
     }
 
+    /// Whom an admin keeps out, read with them.
+    pub(crate) fn note_kept_out(&mut self, keys: Vec<MemberKey>) {
+        if let Some(a) = self.address.as_mut() {
+            a.note_kept_out(keys);
+        }
+    }
+
     /// The keys removed for cause, as the hook knows them ([`crate::address::Opener::friends`]).
     pub(crate) fn note_removed(&mut self, removed: &BTreeSet<MemberKey>) {
         if let Some(a) = self.address.as_mut() {
@@ -926,10 +946,12 @@ impl Inviter {
         // The card doesn't say when the builders are full: a joiner's hello is refused [`BUSY`] then, and dials again by
         // itself, where one that the card turned away would never ask (@design-reviewer).
         let a = self.address.as_mut()?;
-        let crate::address::WorldAccess { visibility, reach, browsable, who, invited, by_name, admins, .. } =
-            access.unwrap_or_else(|| a.known());
+        let crate::address::WorldAccess {
+            visibility, reach, browsable, who, invited, by_name, admins, kept_out, ..
+        } = access.unwrap_or_else(|| a.known());
         a.note_who(who, invited);
         a.note_by_name(by_name);
+        a.note_kept_out(kept_out);
         let facts = crate::address::Facts { visibility, reach, browsable, members, admins, epoch };
         a.tick(now, crate::net::unix_now(), facts)
     }
@@ -1288,6 +1310,8 @@ impl Inviter {
             Some(format!("{} is in this session already.", capitalized(player(key))))
         } else if members.len() >= crate::address::MAX_PLAYERS {
             Some(format!("That reply code can't be used: {}.", crate::address::FULL))
+        } else if self.kept_out(key) {
+            Some(format!("That reply code can't be used: {KEPT_OUT}."))
         } else if self.shut(key).is_some() {
             let why = if self.lets_in == Some(LetsIn::Friends) { FRIENDS_ALONE } else { ADMINS_LET_IN };
             Some(format!("That reply code can't be used: {why}."))
@@ -2658,6 +2682,49 @@ mod tests {
         assert_eq!(inv.take_acts(), vec![Act::Refuse(B, refusal(NOT_ADMIN))], "open to anyone: an admin would");
     }
 
+    /// (Guest rights) Whoever an admin keeps out is refused at once, by an admin's game as by a guest's with the right to
+    /// let in, as from a closed domain; an `Admit` of them would do nothing. Once they may come again, they're welcomed.
+    #[test]
+    fn whoever_is_kept_out_is_refused_before_a_welcome() {
+        use pe_world::components::Visibility;
+        let pal = MemberKey([1; 32]);
+        let (_, _, me) = by_address_of(42);
+        let _listed = Listed::new(me, &[pal], &[]);
+        for lets_in in [LetsIn::Anyone, LetsIn::Friends] {
+            for by_address in [true, false] {
+                let (mut inv, ticket, _) = by_address_of(42);
+                inv.set_lets_in(lets_in, &[me]);
+                // As the hook reads it from the agreed world once a second.
+                let world = crate::address::WorldAccess {
+                    visibility: Visibility::Lan,
+                    invited: vec![pal],
+                    admins: vec![me],
+                    kept_out: vec![pal],
+                    ..Default::default()
+                };
+                let _ = inv.address_tick(T0, Some(world), vec![me], 0);
+                let token = if by_address { ticket } else { inv.invite().id.to_vec() };
+                assert!(inv.on_join_request(pal, &token, lan(20), &[me], T0));
+                assert_eq!(inv.take_acts(), vec![Act::Refuse(pal, refusal(NOT_NOW))], "{lets_in:?} {by_address}");
+                inv.note_kept_out(Vec::new());
+                assert!(inv.on_join_request(pal, &token, lan(20), &[me], T0));
+                assert_eq!(inv.take_acts(), vec![Act::Welcome(pal)], "{lets_in:?} {by_address}");
+                // Kept out while they were joining: refused in place of the `Admit`.
+                inv.note_kept_out(vec![pal]);
+                assert_eq!(admit_of(&mut inv, pal, me), None);
+                assert_eq!(inv.join(), None);
+            }
+        }
+        // A reply code: its own console says why.
+        let (mut inv, _, _) = by_address_of(42);
+        inv.set_lets_in(LetsIn::Anyone, &[me]);
+        inv.note_kept_out(vec![pal]);
+        inv.invite.key = me.0;
+        let addrs = vec!["127.0.0.1:2".parse().unwrap()];
+        inv.on_reply(Reply { tag: [0; 4], invite_id: inv.invite().id, key: pal.0, addrs }, &[me], T0);
+        assert_eq!(inv.take_notices(), vec![format!("That reply code can't be used: {KEPT_OUT}.")]);
+    }
+
     /// The list of friends of the player `me` while a test runs.
     struct Listed(MemberKey, std::path::PathBuf);
 
@@ -2758,7 +2825,13 @@ mod tests {
             for (key, why) in [(asked, NOT_ADMIN), (other, stranger), (gone, stranger)] {
                 assert_eq!(refused(who, Visibility::Lan, key), Some(refusal(why)));
             }
-            assert_eq!(refused(who, Visibility::Closed, pal), Some(refusal(NOT_NOW)));
+            for key in [pal, asked, other] {
+                assert_eq!(
+                    refused(who, Visibility::Closed, key),
+                    Some(refusal(NOT_NOW)),
+                    "closed: no admin would either"
+                );
+            }
         }
         assert_eq!(refused(Who::Invited, Visibility::Lan, pal), Some(refusal(NOT_NOW)));
         // Never read.
