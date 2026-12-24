@@ -241,7 +241,8 @@ fn the_tree_is_deterministic_for_the_ball_pit() {
 /// the engine's links to files said what they take (3.6a), which moves every root, and when the root gained the table of
 /// what guests made (table 13), and world logic two of the new rights (7.8a), which moves every root, and when the table of
 /// roles came (5.4, table 12), which moves every root, and when renderers, materials and colliders became components of
-/// their own (3.2b), which moves every root, and when the registry gained `Active` (3.2c), which moves every root; the
+/// their own (3.2b), which moves every root, and when the registry gained `Active` (3.2c), which moves every root, and when an
+/// object's record lost its siblings and children, and got its own place and when it was made (3.3), which moves every root; the
 /// root, and the root with nothing given (no leaves, no rows), are still the same bytes.
 #[test]
 fn fixture_roots_are_pinned_and_the_root_with_nothing_given_is_the_root() {
@@ -255,9 +256,9 @@ fn fixture_roots_are_pinned_and_the_root_with_nothing_given_is_the_root() {
     // All of them at once, so a change that moves them shows every new value.
     let mut moved = Vec::new();
     for (name, w, pinned) in [
-        ("ball pit", &pit, "0a80ebf1cd6570d8419522aeae7d731a8cf3fc18ff33e9f40e00ba3f1582203d"),
-        ("five kinds", &five, "917d911388cc52977ebb7c9a53ae279b179ea35fce3b18f197b55f41049c0c08"),
-        ("plane", &plane, "90404524172b5bc5a53a86189789b36cb0d43ec8cc2c6267addcdc0fc6d95438"),
+        ("ball pit", &pit, "7980862ab03c01f51d9c1ddfbc73e85323cfb670e0098a33e59970b980559095"),
+        ("five kinds", &five, "25277b15544e2d847e5e33a014f10a4ebb2076b59109592288a87aa42d68245e"),
+        ("plane", &plane, "812d4e7dc55cde4ede7af34ea3d07746258b27d4a5831a455460e111d1252983"),
     ] {
         let root = w.root_hash(D).to_string();
         if root != pinned {
