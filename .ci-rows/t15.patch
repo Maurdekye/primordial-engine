@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/session.rs b/crates/pe-app/src/session.rs
+index 1aee54e99914736b9597b905c0741439f67b4b86..9e38dc71608f407fc4720347aec0117bdc48f34f 100644
+--- a/crates/pe-app/src/session.rs
++++ b/crates/pe-app/src/session.rs
+@@ -843,7 +843,7 @@ pub fn start_with(
+         let arrival = wake.arrival();
+         sim.ports(&label, move || arrival())
+     };
+-    if let Some(p) = ports.as_ref().filter(|_| !matches!(role, Role::Joiner { .. })) {
++    if let Some(p) = &ports {
+         p.shared.opened_here();
+     }
+     let sim = match &ports {

@@ -406,11 +406,8 @@ which fixes the origin's role deliberately.
   Everything else the member made or set stays: a leave is not a delete. Its objects keep their rows, and the
   protections it set stay. Until agent powers (8.1) lets an admin clear a lock, nobody can lift those protections.
   By the user's rule a session always has an admin: the last admin can't give up the role without passing it on,
-  and the session closes when the last admin leaves [U]. **Not built:** pe-agree makes the last
-  admin's `Leave` effective whenever another member remains (only the last *member* is kept, `LastMember`), and
-  nothing then closes the session. M1 can't reach it, since every player is an admin; it is WS-gov's, needing
-  pe-agree to void such a `Leave` or the app to close the session, once a session can admit non-admins
-  (@design-reviewer's Low). The root after an admit and its leave equals the root before the admit, apart from what
+  and the session closes when the last admin leaves [U]. The last admin's `Leave` takes effect like any other, and each
+  player's own game then ends the session for them (app.md 4.1h). The root after an admit and its leave equals the root before the admit, apart from what
   the member made and changed.
 - **An interim session's world** (@engine-architect's `pe_app::genesis`; @coordinator-opus) is `preset::m1_session(&Session, blobs)`: the preset's world on the session's line (`Session.preset`:
   `Preset::BallPit { balls }`, the pit of `ball_pit_on`, or `Preset::Plane`, below), at the session's rate, with its
@@ -423,6 +420,12 @@ which fixes the origin's role deliberately.
   (2.4, @design-reviewer's nit). The second machine rebuilds the world from the record and compares roots, then the
   replica's frame-0 root, before it starts. A test pins the frame-0 root and runs on Windows and Linux [V
   engine-architect, `crates/pe-world/tests/preset.rs`].
+- **The Mercaz** (`preset::mercaz`; the user, 2026-12-22: "also add the mercaz to the built in domain list"): a low-poly
+  city, 212 m across, of 472 pieces and 141,596 drawn triangles, with 109 lamps. `scripts/mercaz_export.py` made its
+  data (`city.bin`) from the model once; the world only copies its bytes, so every machine has the same blobs. One
+  top-level object a block (30 buildings, 5 open courts, the ground), a child a piece. A piece's drawn parts, one a
+  material, never collide; its `Solid` child is a fixed mesh without a look, so the drawing can change apart from the
+  collision. Members arrive at its `Arrival` marker. Nothing in it is protected, and each opening starts fresh.
 - **The plane** (the friend-test prototype,
   @item:primordial-engine/friend-test-flat-plane-genesis-preset-with-templ; @coordinator-opus,
   interface with @xr-eng). `preset::plane_on(line, seed, blobs,
@@ -1729,8 +1732,8 @@ World
   with no M1 simplification (@coordinator-opus):
   - **a session** admits every player as an admin by default, and only a session configured for it admits joiners
     as less [U; @coordinator-opus]. One admin always exists, the last can't give the
-    role up without passing it on, and the session closes when the last admin leaves (the user's rule; not built,
-    2.4). M1's joiner is an admin;
+    role up without passing it on, and the session closes when the last admin leaves (the user's rule;
+    app.md 4.1h). M1's joiner is an admin;
   - the templates below are WS-gov's, for a session configured to admit joiners as less:
   - a private world's template gives the admin role to its creator only;
   - others join under the home-world ruling [U]: friends as Guest, a role that has `EDIT` for the
@@ -2194,7 +2197,7 @@ bytes. `H(ctx ‖ …)` and the integer conventions are 6.2's; `lp(b)` is a `u64
   - governance: key the member key (32); value the permission bits `u32`, as the roles table gives them;
   - roles: the agreed table (agreement.md 8, pe-seams `GovTable::rows`). For the roles and the matrix the key is one zero byte,
     absent while they are what every table starts with: `count u8 ‖ per role, in order: id u32 ‖ rights u32 ‖ name length u8 ‖
-    name ‖ the matrix, 4 × u32`. For each player who is a member or of whom something is kept the key is the member key (32):
+    name ‖ the matrix, 4 × u32 ‖ how long the domain stays open without an admin, u16, if it isn't 30`. For each player who is a member or of whom something is kept the key is the member key (32):
     `flags u8 (1 a member, 2 with own rights, 4 a role is chosen, 8 with own rights, 16 saved, 32 named) ‖ if a member: role
     u32 ‖ own rights u32 if any ‖ since u64 ‖ if chosen: role u32 ‖ own rights u32 if any ‖ kept out u8 (0 no, 1 until the
     domain closes, 2 for good)`. An import whose two tables disagree about a member's rights is refused;

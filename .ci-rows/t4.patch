@@ -1,0 +1,13 @@
+diff --git a/crates/pe-render/src/instances.rs b/crates/pe-render/src/instances.rs
+index 2f8ec3d8fcd30087d8910457952e6e8c38e6a5a0..ac67683bdfc4e34e80c942f6547ca83caaab1d57 100644
+--- a/crates/pe-render/src/instances.rs
++++ b/crates/pe-render/src/instances.rs
+@@ -1345,7 +1345,7 @@ impl InstanceGpu {
+         let mut enc = ctx.device.create_command_encoder(&Default::default());
+         for run in &runs {
+             let (page, at, size) = place(run);
+-            enc.copy_buffer_to_buffer(&all, from, page, at, size);
++            enc.copy_buffer_to_buffer(&all, from, page, at + RECORD, size);
+             from += size;
+         }
+         // Before the picture's own commands, whatever becomes of those.

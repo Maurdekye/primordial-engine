@@ -1,0 +1,12 @@
+diff --git a/crates/pe-render/src/instances.rs b/crates/pe-render/src/instances.rs
+index 2f8ec3d8fcd30087d8910457952e6e8c38e6a5a0..3909151282d21334064c426dfa05815eddaf6b7d 100644
+--- a/crates/pe-render/src/instances.rs
++++ b/crates/pe-render/src/instances.rs
+@@ -1337,7 +1337,6 @@ impl InstanceGpu {
+             for run in &runs {
+                 let (page, at, size) = place(run);
+                 ctx.queue.write_buffer(page, at, &bytes[from as usize..(from + size) as usize]);
+-                from += size;
+             }
+             return (written.len() as u32, runs.len() as u32);
+         }

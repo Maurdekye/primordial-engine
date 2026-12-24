@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/session.rs b/crates/pe-app/src/session.rs
+index 1aee54e99914736b9597b905c0741439f67b4b86..7c025cb073f453dd09c37ecf8dea87557ea130d0 100644
+--- a/crates/pe-app/src/session.rs
++++ b/crates/pe-app/src/session.rs
+@@ -2322,7 +2322,7 @@ fn manage(
+                     redials = next_redials;
+                     redialling = true;
+                     // The home it came back to keeps its own id, from before this swap's.
+-                    home_waits = current.as_ref().is_some_and(|r| r.is_home && r.ordinal != ordinal);
++                    home_waits = false;
+                     pending = Some(w);
+                 }
+                 step => {

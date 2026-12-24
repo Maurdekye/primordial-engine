@@ -240,6 +240,45 @@ fn a_frame_writes_only_what_changed() {
     assert_eq!((s.kept, s.kept_written, s.instances), (0, 0, 0));
 }
 
+/// Many things that move at once, scattered over the records alone and in pairs, go to the card in one write, and each to
+/// its place: beside a renderer that is given the world as it is now, the picture is the same. A few are written one by
+/// one.
+#[test]
+fn scattered_changes_go_to_the_card_in_one_write() {
+    let Some(mut r) = renderer() else { return };
+    let mut objects = world(Pos::ORIGIN);
+    let cam = camera(Pos::ORIGIN, [-20.0, 9.0, 14.0], -0.8, -0.5);
+    let [kept, _] = both(&objects);
+    let before = capture(&mut r, &kept, cam);
+    frame(&mut r, &kept, cam);
+    let mut drawn = Vec::new();
+    for few in [true, false] {
+        let mut moved = 0;
+        for (k, (_, o)) in objects.iter_mut().enumerate().skip(2) {
+            if !(if few { k % 100 == 2 } else { matches!(k % 7, 0 | 1 | 3) }) {
+                continue;
+            }
+            let Some(it) = &mut o.item else { continue };
+            it.pose.pos = at(it.pose.pos, [if k % 2 == 0 { 0.4 } else { -0.7 }, 0.3, 0.0]);
+            moved += 1;
+        }
+        let [kept, _] = both(&objects);
+        let s = frame(&mut r, &kept, cam);
+        // The rolling check's four go along.
+        assert_eq!((s.kept_written, s.kept_writes), (moved, if few { moved + 4 } else { 1 }));
+        let picture = capture(&mut r, &kept, cam);
+        assert!(few || differing(&picture.rgba, &before.rgba) > 500, "nothing that moved is in view");
+        drawn.push((moved, kept, picture));
+    }
+    // One device after the other.
+    drop(r);
+    let Some(mut fresh) = renderer() else { return };
+    for (moved, kept, picture) in drawn {
+        let anew = capture(&mut fresh, &kept, cam);
+        assert_eq!(differing(&picture.rgba, &anew.rgba), 0, "{moved} moved");
+    }
+}
+
 #[derive(Default)]
 struct Files(Mutex<BTreeMap<BlobRef, Arc<[u8]>>>);
 

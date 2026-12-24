@@ -1,0 +1,13 @@
+diff --git a/crates/pe-render/src/instances.rs b/crates/pe-render/src/instances.rs
+index 2f8ec3d8fcd30087d8910457952e6e8c38e6a5a0..8ba97350d580eb4da586768cbf015aa3469c5fba 100644
+--- a/crates/pe-render/src/instances.rs
++++ b/crates/pe-render/src/instances.rs
+@@ -41,7 +41,7 @@ pub(crate) const PAGE: u32 = 1 << 16;
+ /// Up to so many runs of changed records are handed to the card one by one; more go in one buffer, from which the card
+ /// puts each in its place. The graphics layer makes a buffer for every write: when 500 of 4,000 things move, scattered
+ /// over the records, a picture on a small laptop takes 2.2 ms in one write and 6 one by one (`kept_timing -- moving`).
+-const WRITTEN_SINGLY: usize = 8;
++const WRITTEN_SINGLY: usize = usize::MAX;
+ /// The missing mesh files asked for in one picture.
+ const ASKED: usize = 16;
+ /// The kept objects each picture looks at though nothing says they changed ([`Resting::look_round`]).

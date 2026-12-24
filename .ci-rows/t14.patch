@@ -1,0 +1,14 @@
+diff --git a/crates/pe-app/src/session.rs b/crates/pe-app/src/session.rs
+index 1aee54e99914736b9597b905c0741439f67b4b86..c2966fce286ee728e41f88122fb52863575ec817 100644
+--- a/crates/pe-app/src/session.rs
++++ b/crates/pe-app/src/session.rs
+@@ -1129,7 +1129,8 @@ fn dial_again_by_address(failure: Option<&str>, redials: Redials) -> Option<(Dur
+     let f = failure?;
+     if f.contains(crate::join::BUSY) {
+         let wait = crate::join::BUSY_BACKOFF.get(redials.busy as usize).copied()?;
+-        return Some((wait, Redials { busy: redials.busy + 1, ..redials }));
++        let _ = wait;
++        return None;
+     }
+     (redials.changed < ADDRESS_REDIALS
+         && (f.contains(STILL_COUNTED_MARK) || f.contains(LINK_CLOSED) || f.contains(PLAYER_LEFT)))

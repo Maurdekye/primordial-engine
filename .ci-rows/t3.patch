@@ -1,0 +1,13 @@
+diff --git a/crates/pe-render/src/instances.rs b/crates/pe-render/src/instances.rs
+index 2f8ec3d8fcd30087d8910457952e6e8c38e6a5a0..b7e6a7700522cb8f15dbf2875ce206387b0670ce 100644
+--- a/crates/pe-render/src/instances.rs
++++ b/crates/pe-render/src/instances.rs
+@@ -1349,7 +1349,7 @@ impl InstanceGpu {
+             from += size;
+         }
+         // Before the picture's own commands, whatever becomes of those.
+-        ctx.queue.submit([enc.finish()]);
++        drop(enc.finish());
+         (written.len() as u32, 1)
+     }
+ 

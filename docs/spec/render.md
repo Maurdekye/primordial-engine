@@ -370,6 +370,8 @@ impl DepthRange { pub fn xr_depth_info(&self) -> XrDepthInfo; }   // min/max dep
     After a second time every frame makes everything anew until the world changes, as for the picture (below).
   - `FrameStats` has the kept objects drawn (`kept`), the regions looked into (`regions`) and the records written
     (`kept_written`: 0 at rest, without the rolling check's 4). `examples/kept_timing.rs` times it.
+  - Changed records that don't lie side by side go to the card in one buffer and are put in their places there, if there
+    are more than 8 runs of them (`kept_writes`): every write makes a buffer of its own in the graphics layer.
 - **Far things** (`simpler.rs`, `far.rs`): beyond a distance, a picture costs its pixels and not the objects in view. All
   distances go by pixels, never by metres, so a player of any size gets the same. `RenderSettings::simplify` turns it off.
   - **Simpler models:** balls and capsules have versions with 16 and 8 sides, and a mesh blob up to four with its corners
@@ -455,6 +457,11 @@ impl DepthRange { pub fn xr_depth_info(&self) -> XrDepthInfo; }   // min/max dep
   skinned bodies are lit and fogged alike. The home (pe-app `look`) is a misty off-white (linear 0.80, 0.83, 0.86)
   with 0.0139/m: half a surface's colour is left at ~60 m, none past ~150 m, inside VR's 2 km far plane [I, tuned
   on captures; the user judges].
+  A world may have a look of its own (`present::WorldLook`, given with its start; pe-app `look::of` its genesis record's
+  preset, so every member sees the same): its environment and its reveal's length. Only The Mercaz has one: a dusky
+  violet sky and haze (linear 0.088, 0.068, 0.106 at 0.0045/m, half gone at ~185 m), a low moon as the key light, and a
+  6 s reveal. It is entered from the home's white, which darkens to its own sky as the veil lifts [I, from its VRChat
+  version; the user judges].
 - **The white void (entry):** the environment's `veil`, 0 to 1, thickens the fog toward a density whose reach is
   0.5 m (at 1 the world is white but for the player's own hands), evenly in the density's logarithm. The presenter
   lifts it from 1 to 0 over the reveal (pe-app: 4 s), from the first frame drawn of each world, by this machine's

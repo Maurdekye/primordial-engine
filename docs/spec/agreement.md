@@ -2036,7 +2036,8 @@ automatic removal of a silent member (below); `Rechain` is not built yet.
   - **A report** (`GovReport`) by any member's game, of what another member is to its own player: confidant or friend. By an
     admin it counts for the first or second row, by anybody else for the third. It raises the role to that row's if that is
     the higher, and never lowers one or touches a chosen one.
-  - **`SetMatrix`**, by an admin: a cell, or a role's rights, place or name, a new role, or one taken away that nothing uses.
+  - **`SetMatrix`**, by an admin: a cell, or a role's rights, place or name, a new role, or one taken away that nothing uses; or how
+    long the domain stays open while no admin is reached (5 s to an hour, 30 s at first [U]; app.md 4.1h).
 - **An `Admit`** says what the newcomer is to its author and can name a role. A role counts only from an admin and is then
   the chosen one. Otherwise the role chosen before counts, else the matrix'. Nobody can let in a player who is kept out. A
   member with `ADMIT` and without `ADMIN` lets in by the third row.

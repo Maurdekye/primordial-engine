@@ -1,0 +1,13 @@
+diff --git a/crates/pe-render/src/instances.rs b/crates/pe-render/src/instances.rs
+index 2f8ec3d8fcd30087d8910457952e6e8c38e6a5a0..9670069949ff7d93252901e631dfc7bee4295191 100644
+--- a/crates/pe-render/src/instances.rs
++++ b/crates/pe-render/src/instances.rs
+@@ -1346,7 +1346,7 @@ impl InstanceGpu {
+         for run in &runs {
+             let (page, at, size) = place(run);
+             enc.copy_buffer_to_buffer(&all, from, page, at, size);
+-            from += size;
++            from += RECORD;
+         }
+         // Before the picture's own commands, whatever becomes of those.
+         ctx.queue.submit([enc.finish()]);

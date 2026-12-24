@@ -1,0 +1,13 @@
+diff --git a/crates/pe-render/src/instances.rs b/crates/pe-render/src/instances.rs
+index 2f8ec3d8fcd30087d8910457952e6e8c38e6a5a0..7d382669d170bff59ed74c71ef4ccc67818a8aa2 100644
+--- a/crates/pe-render/src/instances.rs
++++ b/crates/pe-render/src/instances.rs
+@@ -1326,7 +1326,7 @@ impl InstanceGpu {
+         // What the rolling check writes again is as it is now, so it may come after the changes.
+         let again = std::mem::take(&mut resting.again);
+         let runs: Vec<&[(u32, Instance)]> =
+-            written.chunk_by(|a, b| a.0 + 1 == b.0 && b.0 % PAGE != 0).chain(again.chunks(1)).collect();
++            written.chunk_by(|a, b| a.0 + 1 == b.0 && b.0 % PAGE != 0).chain(again[..0].chunks(1)).collect();
+         let place = |run: &[(u32, Instance)]| {
+             (&self.pages[(run[0].0 / PAGE) as usize], u64::from(run[0].0 % PAGE) * RECORD, run.len() as u64 * RECORD)
+         };
