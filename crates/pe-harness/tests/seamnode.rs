@@ -1,11 +1,8 @@
 //! The runner end to end over `SeamNode`: the lockstep mock behind S3's `Agreement`, `KvSeamReplica` behind S2's
-//! `Replica`, and the drive loop (DESIGN.md 12, M0 step 2). The same controls as tests/runner.rs, now through the
-//! real seam traits: a clean run passes every property; a silent member makes the unanimous mock pause (P8 only);
-//! garbage is refused; and a late entry is voided by a cut that every member names alike (P4).
-//!
-//! (M2 F6 H) The lockstep mock has no vote: a run is judged by the vote-free properties (`sim::judge_settled`), it
-//! progresses by its settled frame, and an entry back-dated below the settled frame is held and never served, on
-//! every member alike.
+//! `Replica`, and the drive loop (DESIGN.md 12, M0 step 2). A clean run passes every property; a silent member makes
+//! the unanimous mock pause (P8 only); loss breaks no safety property; garbage is refused, and P6 bites when an
+//! invalid input isn't; and an entry back-dated below the settled frame is held and never served, on every member
+//! alike.
 
 use std::collections::BTreeMap;
 
@@ -13,9 +10,9 @@ use pe_harness::clock::{MS, Nanos, SEC};
 use pe_harness::kv::{KvReplica, Op, Template};
 use pe_harness::kvrep::payload;
 use pe_harness::lockstep::{LockstepAgreement, SIG_EVERY};
-use pe_harness::net::{LinkCfg, NodeId};
+use pe_harness::net::{LinkCfg, Loss, NodeId};
 use pe_harness::props::{self, Prop, Violation};
-use pe_harness::seamnode::SeamNode;
+use pe_harness::seamnode::{SeamNode, key_index};
 use pe_harness::sim::{NodeFault, Run, Scenario, judge_settled, reference_log, run};
 use pe_harness::trace::Ev;
 use pe_seams::test_util::{EntryBuilder, TestKeys};
@@ -87,6 +84,39 @@ fn a_silent_member_makes_the_unanimous_mock_pause_and_only_p8_fires() {
     let vs = check(&r, 3, &t, &[]);
     assert!(vs.iter().all(|v| v.prop == Prop::P8), "{vs:#?}");
     assert!(vs.iter().any(|v| v.node == Some(1)) && vs.iter().any(|v| v.node == Some(2)), "{vs:#?}");
+}
+
+#[test]
+fn loss_slows_the_mock_but_breaks_no_safety_property() {
+    // Reliable lanes retransmit lost messages (S4), so loss delays the lockstep mock; if a delay passes its 2 s window
+    // it pauses. Safety holds either way, and only P8 may complain.
+    let t = Template::AllAdmin;
+    let mut sc = Scenario::new(5, 4 * SEC).at(frame_at(30), 2, Op::Set { obj: 10, field: 0, value: 4 });
+    sc.link = LinkCfg { loss: Loss::Bernoulli { ppm: 2_000 }, ..Default::default() };
+    let r = run(&sc, nodes(3, &t, &[10]));
+    let vs = check(&r, 3, &t, &[10]);
+    assert!(vs.iter().all(|v| v.prop == Prop::P8), "{vs:#?}");
+    assert!(settled_of(&r, 1) > 30, "settled past the input: {}", settled_of(&r, 1));
+}
+
+#[test]
+fn p6_bites_at_run_level_when_an_invalid_input_goes_unrefused() {
+    // A valid entry in its own author's name is not invalid. Labelling it invalid must make P6
+    // fire: the control that the runner's invalid-input record and P6 are wired together.
+    let t = Template::AllAdmin;
+    let keys = TestKeys::new(9, 4);
+    let entry = EntryBuilder::new(&keys, key_index(&keys, 4)).next(Class::Edit, Frame(60), payload(&[]));
+    let mut sc = Scenario::new(2, SEC).fault(NodeFault::Garbage {
+        from: 4,
+        to: 1,
+        at: 500 * MS,
+        bytes: LockstepAgreement::entry_message(&entry),
+        label: "not actually invalid".into(),
+    });
+    sc.faulty.insert(4);
+    let r = run(&sc, nodes(4, &t, &[]));
+    let vs = props::p6_no_abort(&r.trace);
+    assert!(vs.iter().any(|v| v.detail.contains("not actually invalid")), "{vs:#?}");
 }
 
 #[test]

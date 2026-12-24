@@ -58,6 +58,7 @@ pub use components::BlobRef;
 pub use input::{HandPose, Input, InputSettings, input_phase};
 pub use kept::KeptRound;
 pub use leave::LeaveReport;
+pub use near::set_thread_start as set_search_thread_start;
 pub use pe_seams::Version;
 pub use player::{BodyHandPose, MoveSample, PlayerKind, PlayerRow};
 pub use putback::{PutBack, Read};

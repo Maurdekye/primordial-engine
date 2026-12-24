@@ -121,7 +121,7 @@ fn the_public_session_keeps_its_roles_and_settles_again_once_the_silent_joiner_i
         .into_iter()
         .map(|(frame, entries)| (frame, entries.into_iter().filter(|e| e.author != 4).collect()))
         .collect();
-    let expected: BTreeMap<u64, _> = replay(genesis(), &without_4).into_iter().map(|((_, f), h)| (f, h)).collect();
+    let expected = replay(genesis(), &without_4);
 
     for node in 1..=3 {
         let served = sinks[&node].lock().expect("served log").clone();

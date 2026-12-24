@@ -41,11 +41,11 @@ pub fn inputs_first(e: &SignedEntry) -> Phase {
 
 /// An entry payload carrying `ops`, in the mock's codec.
 pub fn payload(ops: &[Op]) -> bytes::Bytes {
-    bytes::Bytes::from(crate::mock::encode(0, 0, ops))
+    bytes::Bytes::from(crate::codec::encode(0, 0, ops))
 }
 
 fn decode(bytes: &[u8]) -> Option<Vec<Op>> {
-    crate::mock::decode(bytes).map(|(_, _, ops)| ops)
+    crate::codec::decode(bytes).map(|(_, _, ops)| ops)
 }
 
 fn reason(r: kv::Reason, op: &Op) -> Reason {
@@ -104,6 +104,14 @@ impl KvSeamReplica {
             heads: BTreeMap::new(),
             heads_to: 0,
         }
+    }
+
+    /// The same replica at its start, with a planted bug: it alone computes every `Op::Add` wrong.
+    #[must_use]
+    pub fn adding_wrong(mut self) -> Self {
+        self.live = self.live.adding_wrong();
+        self.starts = [(0, self.live.clone())].into();
+        self
     }
 
     /// The same replica, signing its state every `interval` frames (M2 F6 H; `pe_seams::is_sig_frame`).

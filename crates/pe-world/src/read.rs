@@ -154,6 +154,11 @@ impl WorldSnapshot {
         &self.store
     }
 
+    /// Whether object `id` is switched off, itself or by something above it ([`crate::switch`]).
+    pub fn off(&self, id: ObjectId) -> bool {
+        crate::switch::off_in(&self.store, id)
+    }
+
     pub fn per_player_view(&self) -> Option<crate::per_player::PerPlayerView> {
         self.world.per_player_view()
     }

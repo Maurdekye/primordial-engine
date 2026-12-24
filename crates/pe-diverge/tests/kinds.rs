@@ -268,6 +268,8 @@ fn key(i: usize) -> MemberKey {
 /// replica's history swaps when it started.
 struct Taking {
     from: Vec<MemberKey>,
+    /// The one asked last.
+    donor: Option<MemberKey>,
     at_least: Option<Frame>,
     swaps: u64,
 }
@@ -333,10 +335,11 @@ impl Peer {
         let Some(t) = self.taking.as_mut() else { return false };
         if t.from.is_empty() {
             self.taking = None;
-            self.d.world_taken(false, now);
+            self.d.world_taken(None, now);
             return false;
         }
         let donor = t.from.remove(0);
+        t.donor = Some(donor);
         let at_least = t.at_least;
         self.d.ask_image(donor, LineId::origin(), self.r.frame(), at_least, now);
         true
@@ -452,8 +455,9 @@ impl Net {
             if let Some(t) = &p.taking
                 && pe_seams::Replica::rerun_status(&p.r).history_swaps > t.swaps
             {
+                let donor = t.donor;
                 p.taking = None;
-                p.d.world_taken(true, now);
+                p.d.world_taken(donor, now);
             }
             p.d.on_pairs(&views, now);
         }
@@ -485,7 +489,7 @@ impl Net {
                         Action::RunSelfTest { .. } => p.d.self_test_done(false, now),
                         Action::TakeWorld { from, at_least } => {
                             let swaps = pe_seams::Replica::rerun_status(&p.r).history_swaps;
-                            p.taking = Some(Taking { from: from.clone(), at_least: *at_least, swaps });
+                            p.taking = Some(Taking { from: from.clone(), donor: None, at_least: *at_least, swaps });
                             p.ask_next(now);
                         }
                         Action::WriteBundle(_) => {}

@@ -26,15 +26,17 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use pe_render::gnomon::{PageHit, PageView};
-use pe_render::menu::Button;
+use pe_render::menu::{Button, Typed};
 use pe_render::page_list::{ListPage, ListSpec, Row, Section};
 use pe_seams::MemberKey;
 
 use crate::friends::{Kin, Person};
 use crate::hidden::Hidden;
 use crate::kin_page::{self, Act};
+use crate::messages::Mail;
 use crate::roles_page::RolesPage;
 use crate::settings::{SettingValue, Settings, player_key};
+use crate::talk_page::TalkPage;
 
 /// The page's first button id (the Sessions page's end below, My Domain's 0x100000 above).
 pub const BASE: u32 = 0x3_0000;
@@ -64,7 +66,9 @@ const SLOTS: u32 = 0x1000;
 const PREVIOUS: u32 = BASE + SLOTS * PER;
 const NEXT: u32 = PREVIOUS + 1;
 const SELECT: u32 = NEXT + 1;
-const LAST: u32 = SELECT + SLOTS;
+/// The page of the messages with one person (crate::talk_page).
+const TALK: u32 = SELECT + SLOTS;
+const LAST: u32 = TALK + crate::talk_page::IDS;
 /// A press of Quieter or Louder, in percent (10 % steps, agreed with @voice-eng).
 pub const STEP: i64 = 10;
 /// The store's range for a player's volume.
@@ -148,6 +152,8 @@ pub struct PeoplePage {
     kin_failed: Option<String>,
     /// A button that waits for its second press, and until when.
     asked: Option<(u32, std::time::Instant)>,
+    /// Who may lose touch with the others if this player leaves the present domain (crate::unlinked).
+    unlinked: crate::unlinked::Unlinked,
     /// What a press asked for, for the menu ([`PeoplePage::take_act`]), and what became of it, from another thread.
     act: Option<Act>,
     /// What guests ask of this admin, and an answer pressed ([`PeoplePage::take_answer`]).
@@ -164,6 +170,9 @@ pub struct PeoplePage {
     /// Whose rights are open, always the selected player's, and what that page shows.
     rights: Option<MemberKey>,
     roles: RolesPage,
+    /// The messages with friends, and the page of those with one, always the selected player.
+    mail: Option<Mail>,
+    talk: TalkPage,
 }
 
 /// What the pages on roles read: the agreed table, this machine's member, and whether the domain is saved.
@@ -186,6 +195,7 @@ impl Default for PeoplePage {
             kin: None,
             kin_failed: None,
             asked: None,
+            unlinked: Default::default(),
             act: None,
             asks: Vec::new(),
             asks_since: [None; 2],
@@ -196,6 +206,8 @@ impl Default for PeoplePage {
             said: Default::default(),
             rights: None,
             roles: Default::default(),
+            mail: None,
+            talk: Default::default(),
         }
     }
 }
@@ -220,6 +232,19 @@ impl PeoplePage {
     #[cfg(test)]
     pub fn undrawn(&mut self) {
         self.shared = Arc::new(Mutex::new(ListPage::new(ListSpec::default(), 1.0)));
+    }
+
+    /// The first button of the page drawn last with that label, and its field's box.
+    #[cfg(test)]
+    pub fn button_of(&self, label: &str) -> Option<u32> {
+        let page = self.shared.lock().unwrap();
+        let rows = page.spec().sections.iter().flat_map(|s| &s.rows);
+        rows.flat_map(|r| &r.buttons).find(|b| b.label == label).map(|b| b.id)
+    }
+
+    #[cfg(test)]
+    pub fn field_of(&self) -> Option<u32> {
+        self.shared.lock().unwrap().spec().field.as_ref()?.id
     }
 
     /// The page for the Gnomon: `others` are the other players here, `settings` the store (`None` without voice).
@@ -254,24 +279,29 @@ impl PeoplePage {
         if self.rights.is_some() && self.rights != selected {
             self.close_rights();
         }
+        if self.talk.who().is_some_and(|k| Some(k) != selected || self.mail.is_none() || self.person(&k).is_none()) {
+            self.talk.close();
+        }
+        let unread = self.mail.as_ref().map(Mail::unread).unwrap_or_default();
+        let entry = |k: &MemberKey, label: String| {
+            let label = crate::player_name::dress(&label);
+            unread.get(k).map_or(label.clone(), |n| format!("{label} · {n} new"))
+        };
         self.directory = others
             .iter()
-            .map(|k| Button {
-                id: SELECT + self.slot(k),
-                label: crate::player_name::dress(&name(k)),
-                enabled: Some(*k) != selected,
-            })
+            .map(|k| Button { id: SELECT + self.slot(k), label: entry(k, name(k)), enabled: Some(*k) != selected })
             .collect();
         for p in &away {
             let id = SELECT + self.slot(&p.key);
             self.directory.push(Button {
                 id,
-                label: crate::player_name::dress(&kin_page::entry(p)),
+                label: entry(&p.key, kin_page::entry(p)),
                 enabled: Some(p.key) != selected,
             });
         }
         let here = selected.filter(|k| others.contains(k));
         let spec = match (self.rights.is_some(), here, selected) {
+            _ if self.talk.who().is_some() => self.talk_spec(settings),
             (true, Some(k), _) => self.rights_of(&k),
             (_, Some(_), _) => self.spec(here.as_slice(), settings),
             (_, None, Some(k)) => self.of_away(&k),
@@ -279,6 +309,43 @@ impl PeoplePage {
         };
         self.shared.lock().unwrap_or_else(|e| e.into_inner()).set(spec);
         Box::new(Shared(self.shared.clone()))
+    }
+
+    /// The messages with friends, where this run has them.
+    pub fn set_mail(&mut self, mail: Option<Mail>) {
+        self.mail = mail;
+    }
+
+    /// The page of the messages with the selected player, which are read by showing it.
+    fn talk_spec(&mut self, settings: Option<&Settings>) -> ListSpec {
+        let (Some(k), Some(mail)) = (self.talk.who(), &self.mail) else { return ListSpec::default() };
+        let Some(p) = self.kin.iter().flat_map(|(x, _)| x.friends.iter().chain(&x.recent)).find(|p| p.key == k) else {
+            return ListSpec::default();
+        };
+        mail.read(&k);
+        let find_me = settings.and_then(|s| s.get_bool(crate::standing::FIND_ME)).unwrap_or(true);
+        self.talk.spec(p, &mail.shown(&k), TALK, find_me, crate::net::unix_now())
+    }
+
+    /// Whether a field of the page has the keyboard.
+    pub fn focused(&self) -> bool {
+        self.talk.focused()
+    }
+
+    pub fn unfocus(&mut self) {
+        self.talk.unfocus();
+    }
+
+    /// What is being written, for the in-game keyboard's own line.
+    pub fn shown(&self) -> pe_render::keyboard::Shown {
+        self.talk.shown()
+    }
+
+    /// Keys typed while it does; `pasted`: what the clipboard holds.
+    pub fn type_keys(&mut self, keys: &[Typed], pasted: impl Fn() -> Option<String>) {
+        if let Some(mail) = &self.mail {
+            self.talk.type_keys(keys, mail, pasted, crate::net::unix_now());
+        }
     }
 
     fn slot(&mut self, k: &MemberKey) -> u32 {
@@ -304,6 +371,17 @@ impl PeoplePage {
 
     fn person(&self, k: &MemberKey) -> Option<&Person> {
         self.kin.iter().flat_map(|(x, _)| x.friends.iter().chain(&x.recent)).find(|p| p.key == *k)
+    }
+
+    /// As [`crate::session::View::unlinked`], for a Join from here.
+    pub fn set_unlinked(&mut self, who: crate::unlinked::Unlinked) {
+        self.unlinked = who;
+    }
+
+    /// The last press's result, in lines that stay readable.
+    fn said(&self) -> Vec<String> {
+        const LINE: usize = 72;
+        self.message.iter().flat_map(|m| crate::sessions_page::wrapped(m, LINE)).collect()
     }
 
     /// What a press asked for, once.
@@ -398,7 +476,14 @@ impl PeoplePage {
         let base = BASE + self.slot(k) * PER + KIN;
         let asked = self.asked.filter(|(_, until)| std::time::Instant::now() < *until).map(|(id, _)| id);
         let p = self.person(k)?;
-        let rows = kin_page::rows(p, base, asked);
+        let mut rows = kin_page::rows(p, base, asked);
+        let mail = self.mail.as_ref().map(|m| m.shown(k));
+        // Under whether they are online: for those who can write or be written to, or did.
+        if let Some(shown) = mail.filter(|m| p.friend || p.added_me || !m.list.is_empty()) {
+            let detail = crate::talk_page::teaser(&shown, crate::net::unix_now());
+            let buttons = vec![Button::new(base + kin_page::MESSAGES, "Open")];
+            rows.insert(1, Row { text: "Messages".into(), detail, buttons, ..Default::default() });
+        }
         Some((Section { heading: "Friends".into(), rows, empty: String::new() }, kin_page::lines(p)))
     }
 
@@ -406,7 +491,7 @@ impl PeoplePage {
     fn of_away(&mut self, k: &MemberKey) -> ListSpec {
         let title = self.person(k).map_or_else(|| name(k), |p| p.shown.clone());
         let (section, mut lines) = self.kin_section(k).unwrap_or_default();
-        lines.extend(self.kin_failed.iter().chain(&self.message).cloned());
+        lines.extend(self.kin_failed.iter().cloned().chain(self.said()));
         let mut sections = vec![Section { heading: String::new(), ..section }];
         // They may have left things behind.
         if self.gov.as_ref().is_some_and(|(t, me, _)| t.is_admin(me)) {
@@ -574,7 +659,7 @@ impl PeoplePage {
             lines.push("Only admins can invite players.".into());
         }
         lines.push("Only you hear these changes; no one is told.".to_string());
-        lines.extend(self.message.iter().cloned());
+        lines.extend(self.said());
         let mut sections = Vec::new();
         if !asks.is_empty() {
             sections.push(Section { heading: "Asking".into(), rows: asks, empty: String::new() });
@@ -615,12 +700,21 @@ impl PeoplePage {
             keypad: false,
             lines,
             fill: self.fill,
+            roomy: false,
         })
     }
 
     /// A press of `id` ([`owns`]): changes the store and says what changed, or `None` if the press names no one.
     pub fn press(&mut self, id: u32, settings: Option<&Settings>) -> Option<String> {
-        if (SELECT..LAST).contains(&id) {
+        if (TALK..LAST).contains(&id) {
+            if let Some(mail) = &self.mail {
+                self.talk.press(id - TALK, mail, crate::net::unix_now());
+            }
+            return None;
+        }
+        self.talk.unfocus();
+        if (SELECT..TALK).contains(&id) {
+            self.talk.close();
             self.selected = self.slots.iter().find_map(|(k, s)| (*s == id - SELECT).then_some(*k));
             self.pager = Default::default();
             self.roles.close();
@@ -660,6 +754,11 @@ impl PeoplePage {
             return None;
         }
         if action >= KIN {
+            if action == KIN + kin_page::MESSAGES {
+                (self.selected, self.message, self.pager) = (Some(k), None, Default::default());
+                self.talk.open(k);
+                return None;
+            }
             // The hold does this one ([`PeoplePage::confide_of`]).
             if action == KIN + kin_page::CONFIDE {
                 return None;
@@ -669,7 +768,9 @@ impl PeoplePage {
                 Ok(act) => (self.act, self.message) = (Some(act), None),
                 Err(first) => {
                     self.asked = Some((id, std::time::Instant::now() + ASKED));
-                    self.message = Some(first);
+                    let leaves = kin_page::is_join(action - KIN);
+                    let who = if leaves { self.unlinked.clone() } else { Default::default() };
+                    self.message = Some(crate::sessions_page::and_who(first, &who));
                 }
             }
             return None;
@@ -720,6 +821,7 @@ impl PeoplePage {
         self.pager = Default::default();
         self.message = None;
         (self.asked, self.counting) = (None, None);
+        self.talk.close();
         self.close_rights();
     }
 }
@@ -727,6 +829,48 @@ impl PeoplePage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Joining somebody's domain from their page leaves this one, so its first press names who may lose touch by it.
+    /// Taking a friend off the list leaves nothing.
+    #[test]
+    fn joining_from_kin_names_who_may_lose_touch() {
+        let (kim, lee) = (MemberKey([0x74; 32]), MemberKey([0x75; 32]));
+        let open = crate::standing::OpenDomain {
+            label: "Water Court".into(),
+            players: 1,
+            max_players: 8,
+            not_joinable: None,
+            browsable: false,
+            line: None,
+            domain: None,
+            at: "192.0.2.7:24642".parse().unwrap(),
+            tag: [1; 4],
+        };
+        let person = Person {
+            key: kim,
+            shown: "Kim".into(),
+            name: None,
+            own_name: None,
+            friend: true,
+            confidant: false,
+            added_me: true,
+            says_added: false,
+            online: Some(crate::standing::Online { domains: vec![open] }),
+        };
+        let mut p = PeoplePage::default();
+        p.set_kin(Kin { friends: vec![person], recent: Vec::new() }, None, std::time::Instant::now());
+        p.set_unlinked(vec![lee].into());
+        drop(p.view(&[], None));
+        for (label, named) in [("Join", true), ("Remove friend", false)] {
+            let spec = p.of_away(&kim);
+            let mut buttons = spec.sections.iter().flat_map(|s| &s.rows).flat_map(|r| &r.buttons);
+            let id = buttons.find(|b| b.label == label).expect(label).id;
+            p.press(id, None);
+            let said = p.message.clone().expect("asks first");
+            assert_eq!(said.contains(&crate::unlinked::warning(&vec![lee].into()).unwrap()), named, "{said}");
+            assert!(p.said().iter().all(|l| l.chars().count() <= 72) && p.take_act().is_none());
+        }
+    }
 
     /// Each player's row says their role and leads to their rights; those stay open for whoever is chosen on the left, and
     /// close with Back.

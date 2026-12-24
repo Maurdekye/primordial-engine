@@ -741,6 +741,7 @@ struct HomeAdditions {
 impl HomeAdditions {
     const FILTER: Filter = Filter {
         select: None,
+        include_disabled: false,
         changes: Some(false),
         fields: Vec::new(),
         of: Vec::new(),
@@ -862,13 +863,14 @@ fn has_spawned(api: &dyn WorldApi, c: &Caller) -> Result<(), String> {
     }
 }
 
-/// Every id of `/Spawned`'s children, page by page; with `own` only of those `c`'s member made.
+/// Every id of `/Spawned`'s children, page by page, also of those switched off: a clear leaves nothing unseen behind. With
+/// `own` only of those `c`'s member made.
 fn children(api: &dyn WorldApi, c: &Caller, own: bool) -> Result<Vec<String>, String> {
     let me = own.then(|| serde_json::to_value(c.member).unwrap_or_default());
     let mut ids = Vec::new();
     let mut cursor: Option<Value> = None;
     loop {
-        let mut q = json!({"where": {"child_of": SPAWNED}, "limit": 256});
+        let mut q = json!({"where": {"child_of": SPAWNED}, "limit": 256, "include_disabled": true});
         if let Some(c) = cursor.take() {
             q["cursor"] = c;
         }

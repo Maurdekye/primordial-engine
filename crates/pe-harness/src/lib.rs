@@ -7,6 +7,7 @@
 //! - [`net`]: directed links with delay, jitter, loss, duplication, a bottleneck with lanes, and partitions.
 //! - [`kv`]: `KvReplica`, the small hashed state machine that stands in for seam S2.
 //! - [`kvrep`]: that state machine behind S2 v1's `Replica`, for pe-agree's tests and the probes.
+//! - [`codec`]: that state machine's wire format, in an entry's payload.
 //! - [`trace`]: what every node did, stamped with global time; the checkers read only this.
 //! - [`props`]: the property checkers, each with planted-violation tests (DESIGN.md 5, 6.2).
 //! - [`sim`]: the runner over [`sim::NodeUnderTest`], and P2's offline replay.
@@ -14,7 +15,6 @@
 //! - [`seamnode`]: a node over the real seams (S3 + S2 + the drive loop), as the runner's `NodeUnderTest`.
 //! - [`s2replay`]: P2's offline replay through S2, for replicas with no key-value oracle (pe-world's).
 //! - [`ballpit`]: render.md 14 test 6's run: pe-replica members over the network, a ball-pit push, every member's views.
-//! - [`mock`]: `LockstepNode`, an old-style unanimous node that tests the harness until pe-agree exists.
 //! - [`randsched`]: random fault schedules, pure in their seed, and a shrinker for the failing ones.
 //! - [`pending`]: the register of tests waiting for a milestone, each expected to fail with one named property.
 //!
@@ -24,11 +24,11 @@
 pub mod ballpit;
 pub mod changes;
 pub mod clock;
+pub mod codec;
 pub mod gate;
 pub mod kv;
 pub mod kvrep;
 pub mod lockstep;
-pub mod mock;
 pub mod net;
 pub mod pending;
 pub mod props;
