@@ -1,0 +1,483 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "57f47356a957aa670f38825f3422e883058f7723",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--test",
+    "near",
+    "--locked",
+    "--",
+    "what_is_around_the_body_comes_first_and_in_the_end_everything_is_here",
+    "--exact"
+   ],
+   "fails": [
+    "what_is_around_the_body_comes_first_and_in_the_end_everything_is_here"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "cd31270807934877808b359083d9d75d69b574ea",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--test",
+    "near",
+    "--locked",
+    "--",
+    "what_the_body_walks_up_to_comes_next",
+    "--exact"
+   ],
+   "fails": [
+    "what_the_body_walks_up_to_comes_next"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "de5ba7dd47aee9b115961ac2abaaacdfc45ba2ad",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--test",
+    "enter",
+    "--locked",
+    "--",
+    "a_part_of_a_world_is_given_to_nobody",
+    "--exact"
+   ],
+   "fails": [
+    "a_part_of_a_world_is_given_to_nobody"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "eea9321615fb1348ced93d2c52a0eefc47ea0f87",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--test",
+    "enter",
+    "--locked",
+    "--",
+    "whoever_comes_in_has_their_surroundings_first_and_vouches_for_nothing_until_the_world_is_whole",
+    "--exact"
+   ],
+   "fails": [
+    "whoever_comes_in_has_their_surroundings_first_and_vouches_for_nothing_until_the_world_is_whole"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "2b1a255d4d8b001fce881cf62c559530318e6276",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--test",
+    "image",
+    "--locked",
+    "--",
+    "a_serve_ends_when_its_reply_stands_still_and_at_t_serve_in_all",
+    "--exact"
+   ],
+   "fails": [
+    "a_serve_ends_when_its_reply_stands_still_and_at_t_serve_in_all"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 6",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "ef5dfa652a08be1b1078c52501cfb9e3d93ebb25",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--locked",
+    "--",
+    "entering::tests::another_player_s_word_decides",
+    "--exact"
+   ],
+   "fails": [
+    "entering::tests::another_player_s_word_decides"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "red 7",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "ffd9dad1eeb2aceef0ce561f52f0ce86f1655be8",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--locked",
+    "--",
+    "entering::tests::with_only_the_giver_there_nobody_is_asked",
+    "--exact"
+   ],
+   "fails": [
+    "entering::tests::with_only_the_giver_there_nobody_is_asked"
+   ],
+   "patch": "t7.patch"
+  },
+  {
+   "name": "red 8",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "1fc04175418e84aaac41df4a940d472388a565c7",
+   "args": [
+    "test",
+    "--release",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::when_the_giver_goes_silent_somebody_else_gives_the_rest",
+    "--exact"
+   ],
+   "fails": [
+    "sim::tests::when_the_giver_goes_silent_somebody_else_gives_the_rest"
+   ],
+   "patch": "t8.patch"
+  },
+  {
+   "name": "red 9",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "91981084cd808791cef51f88fd40446395b2e05d",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--test",
+    "enter",
+    "--locked",
+    "--",
+    "a_part_of_a_world_is_never_started_over",
+    "--exact"
+   ],
+   "fails": [
+    "a_part_of_a_world_is_never_started_over"
+   ],
+   "patch": "t9.patch"
+  },
+  {
+   "name": "red 10",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "126af034bf46bd8de836cc90bd8e9cee913c556a",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--test",
+    "enter",
+    "--locked",
+    "--",
+    "what_one_giver_got_wrong_isn_t_held_against_the_next",
+    "--exact"
+   ],
+   "fails": [
+    "what_one_giver_got_wrong_isn_t_held_against_the_next"
+   ],
+   "patch": "t10.patch"
+  },
+  {
+   "name": "red 11",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "e0c33f36ca9d5677b87c06b5ddc14d77ec6adafc",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--test",
+    "near",
+    "--locked",
+    "--",
+    "a_second_pull_of_the_same_frame_starts_afresh",
+    "--exact"
+   ],
+   "fails": [
+    "a_second_pull_of_the_same_frame_starts_afresh"
+   ],
+   "patch": "t11.patch"
+  },
+  {
+   "name": "red 12",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "7832bf3c67f242f10d86668b256444da0d4b2a86",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--test",
+    "near",
+    "--locked",
+    "--",
+    "the_ground_ahead_is_fetched_while_a_portion_is_stepped",
+    "--exact"
+   ],
+   "fails": [
+    "the_ground_ahead_is_fetched_while_a_portion_is_stepped"
+   ],
+   "patch": "t12.patch"
+  },
+  {
+   "name": "red 13",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "9854a1d1cfe0afc7858caec7c796ece714361541",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--test",
+    "near",
+    "--locked",
+    "--",
+    "a_long_chain_of_things_is_no_fault_of_the_donor_s",
+    "--exact"
+   ],
+   "fails": [
+    "a_long_chain_of_things_is_no_fault_of_the_donor_s"
+   ],
+   "patch": "t13.patch"
+  },
+  {
+   "name": "red 14",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "2dfb91e5c799e3dfe49b4c2dbc4d74ebbe020682",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--test",
+    "near",
+    "--locked",
+    "--",
+    "a_portion_that_takes_long_to_put_together_keeps_the_image",
+    "--exact"
+   ],
+   "fails": [
+    "a_portion_that_takes_long_to_put_together_keeps_the_image"
+   ],
+   "patch": "t14.patch"
+  },
+  {
+   "name": "red 15",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "eae421e5539c4fde84f5a74292da44766244f8c7",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--test",
+    "image",
+    "--locked",
+    "--",
+    "a_pause_of_the_asker_s_says_nothing_of_the_line",
+    "--exact"
+   ],
+   "fails": [
+    "a_pause_of_the_asker_s_says_nothing_of_the_line"
+   ],
+   "patch": "t15.patch"
+  },
+  {
+   "name": "red 16",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "03312d75ff47817a74653106fe3b58bf6888ef9f",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--test",
+    "enter",
+    "--locked",
+    "--",
+    "what_a_box_lies_on_comes_with_it_from_the_next_cell",
+    "--exact"
+   ],
+   "fails": [
+    "what_a_box_lies_on_comes_with_it_from_the_next_cell"
+   ],
+   "patch": "t16.patch"
+  },
+  {
+   "name": "red 17",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "8db18c7679069f651a80cf877aa91a40d44356cc",
+   "args": [
+    "test",
+    "--release",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::whoever_names_a_wrong_place_for_the_player_is_left_for_the_next",
+    "--exact"
+   ],
+   "fails": [
+    "sim::tests::whoever_names_a_wrong_place_for_the_player_is_left_for_the_next"
+   ],
+   "patch": "t17.patch"
+  },
+  {
+   "name": "red 18",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "6f4c23fb32b829044026f48d15db07dda43ddc11",
+   "args": [
+    "test",
+    "--release",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::when_the_giver_goes_silent_somebody_else_gives_the_rest",
+    "--exact"
+   ],
+   "fails": [
+    "sim::tests::when_the_giver_goes_silent_somebody_else_gives_the_rest"
+   ],
+   "patch": "t18.patch"
+  },
+  {
+   "name": "red 19",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "74f6f0827bae2d0b64fc1dde437a6eab7e681f2f",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--locked",
+    "--",
+    "entering::tests::a_player_cut_off_from_the_others_waits_longer_for_the_rest",
+    "--exact"
+   ],
+   "fails": [
+    "entering::tests::a_player_cut_off_from_the_others_waits_longer_for_the_rest"
+   ],
+   "patch": "t19.patch"
+  },
+  {
+   "name": "red 20",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "1cae82153ed5abd5d83e563a37b30a84971ab744",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--locked",
+    "--",
+    "spawn::tests::what_somebody_brought_isn_t_deleted_while_more_of_the_domain_arrives",
+    "--exact"
+   ],
+   "fails": [
+    "spawn::tests::what_somebody_brought_isn_t_deleted_while_more_of_the_domain_arrives"
+   ],
+   "patch": "t20.patch"
+  },
+  {
+   "name": "red 21",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "e193410353864d653d2238b4f7ad67fd41d1c942",
+   "args": [
+    "test",
+    "-p",
+    "pe-world",
+    "--test",
+    "import",
+    "--locked",
+    "--",
+    "a_part_s_lists_go_on_over_what_is_missing",
+    "--exact"
+   ],
+   "fails": [
+    "a_part_s_lists_go_on_over_what_is_missing"
+   ],
+   "patch": "t21.patch"
+  },
+  {
+   "name": "red 22",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "ab46cc298ce744b5c5a5c5cbbec797642070e46a",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--test",
+    "near",
+    "--locked",
+    "--",
+    "a_root_that_nobody_confirms_lets_nobody_in_before_the_world_is_whole",
+    "--exact"
+   ],
+   "fails": [
+    "a_root_that_nobody_confirms_lets_nobody_in_before_the_world_is_whole"
+   ],
+   "patch": "t22.patch"
+  },
+  {
+   "name": "red 23",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "d5e44e8ec01fa2fa41ede07e16ac1b4237668b9d",
+   "args": [
+    "test",
+    "--release",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::with_nobody_left_who_has_it_all_the_join_ends",
+    "--exact"
+   ],
+   "fails": [
+    "sim::tests::with_nobody_left_who_has_it_all_the_join_ends"
+   ],
+   "patch": "t23.patch"
+  }
+ ]
+}
