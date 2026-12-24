@@ -1,0 +1,62 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "d1e6891e31d3cf026cbed1006a33cbbd8597ab2a",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "a0d4d2812157a7b772899f99e14dde669fc57a4a",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "node_tests::holding::one_wild_stamp_alone_keeps_nobody_apart",
+    "--exact"
+   ],
+   "fails": [
+    "node_tests::holding::one_wild_stamp_alone_keeps_nobody_apart"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "5e1cd2dcc661caad023d536651f71d6ccc3d2ce4",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "node_tests::holding::a_wild_stamp_of_an_old_game_leaves_nothing_to_ask_for",
+    "--exact"
+   ],
+   "fails": [
+    "node_tests::holding::a_wild_stamp_of_an_old_game_leaves_nothing_to_ask_for"
+   ],
+   "patch": "t3.patch"
+  }
+ ]
+}
