@@ -199,6 +199,8 @@ impl St {
         let mut memo: BTreeMap<Vec<u8>, Arc<Node>> = BTreeMap::new();
         keys.iter()
             .filter_map(|k| match k {
+                // This world goes by id.
+                LeafKey::Placed(_) | LeafKey::Rows { .. } => None,
                 LeafKey::Object(o) => {
                     let id = o.to_u128();
                     let c = self.objs.get(&id)?;
@@ -236,7 +238,7 @@ impl St {
             if fresh != c.cache {
                 let prefix = Nibbles::of_id(ObjectId::from_u128(*id));
                 return Some(Mismatch {
-                    path: TreePath::Objects { domain: DOMAIN, prefix },
+                    path: Box::new(TreePath::Objects { domain: DOMAIN, prefix }),
                     cached: c.cache,
                     computed: fresh,
                 });
@@ -245,12 +247,12 @@ impl St {
         for (t, c) in &self.tables {
             let fresh = table_hash(*t, &c.bytes);
             if fresh != c.cache {
-                return Some(Mismatch { path: TreePath::Tables, cached: c.cache, computed: fresh });
+                return Some(Mismatch { path: Box::new(TreePath::Tables), cached: c.cache, computed: fresh });
             }
         }
         let fresh = phys_hash(&self.phys.bytes);
         (fresh != self.phys.cache).then_some(Mismatch {
-            path: TreePath::Domain(DOMAIN),
+            path: Box::new(TreePath::Domain(DOMAIN)),
             cached: self.phys.cache,
             computed: fresh,
         })
@@ -330,6 +332,7 @@ fn proves(r: &Record, root: &Hash) -> bool {
         return false;
     }
     match r.key {
+        LeafKey::Placed(_) | LeafKey::Rows { .. } => false,
         LeafKey::Table(t) => match proof.get(1).copied() {
             Some(n @ Node::Tables(hs)) if r.proof.len() == 2 && n.hash() == Some(*tables) => {
                 hs.get(usize::from(t)) == Some(&table_hash(t, &r.bytes))
@@ -749,6 +752,8 @@ impl Mock {
                     st.tables.remove(t);
                 }
                 LeafKey::Physics(_) | LeafKey::Config => {}
+                // This world goes by id.
+                LeafKey::Placed(_) | LeafKey::Rows { .. } => {}
             }
         }
         for r in &import.records {
@@ -761,6 +766,8 @@ impl Mock {
                 }
                 // The mock's config is constant: the record checked, and there is nothing to set.
                 LeafKey::Physics(_) | LeafKey::Config => {}
+                // This world goes by id.
+                LeafKey::Placed(_) | LeafKey::Rows { .. } => {}
             }
         }
         if let Some(img) = &import.physics {
@@ -1111,6 +1118,7 @@ impl Net {
                 LeafKey::Object(id) => st.objs.get(&id.to_u128()).is_some_and(|c| c.bytes == r.bytes[..]),
                 LeafKey::Table(t) => st.tables.get(&t).is_some_and(|c| c.bytes == r.bytes[..]),
                 LeafKey::Physics(_) => true,
+                LeafKey::Placed(_) | LeafKey::Rows { .. } => false,
                 LeafKey::Config => r.bytes[..] == *CONFIG_BYTES,
             }
         })

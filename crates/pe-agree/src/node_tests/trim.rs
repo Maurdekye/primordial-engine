@@ -2,7 +2,7 @@
 //! once they're on disk, and what is asked of them below a chain's floor is answered as before.
 
 use super::*;
-use pe_seams::SignedEntry;
+use pe_seams::{RemoveReason, SignedEntry};
 
 /// Spill to disk for the members `mask` names (the others keep everything in memory: floor 0).
 fn spill_some(s: &mut Sim, mask: &[bool]) {
@@ -569,6 +569,128 @@ fn a_losing_branch_admit_below_the_floor_is_not_held_and_the_winner_is_folded() 
         let roles = Agreement::present_roles(&s.nodes[i]);
         assert!(roles.iter().all(|(k, _)| *k != s.keys.key(2)), "member {i}: the winning kick isn't folded: {roles:?}");
         assert!(roles.iter().all(|(k, _)| *k != d), "member {i}: the losing Admit is folded: {roles:?}");
+    }
+}
+
+/// What a member still did after its kick, before it heard of it, is in everybody's log, and no world has stepped it. Once it has
+/// left memory, a world that ends at the kick still lacks nothing, so it can be given to whoever joins. A world that ends before the
+/// member's last action that counts lacks that one. Red with the item for all that has left memory: nobody gets in any more.
+#[test]
+fn what_a_member_did_after_its_kick_is_lacked_by_no_world_once_it_left_memory() {
+    use pe_seams::{EntrySource, Remove, RemoveReason};
+    let mut s = Sim::with(3, 9152, |c| c.keep_s = 1.0);
+    s.clock = Clock(60);
+    s.per_frame = vec![Some((1, 0)); 3];
+    spill_some(&mut s, &[true, true, true]);
+    s.run(1_000);
+    (s.per_frame[2], s.every_ms[2]) = (None, 0);
+    let t = s.now / MS;
+    s.run(t + 300);
+    let key = pe_log::ChainKey { author: s.keys.key(2), chain: s.builders[2].chain() };
+    let mut twin = s.builders[2].clone();
+    let last = s.nodes[0].linked_seq(&key);
+    let at = s.clock.frame_at(HostTime(s.now)).unwrap();
+    let payload = Remove { key: key.author, reason: RemoveReason::Admin }.encode();
+    let unsigned = s.builders[0].next_unsigned(Class::Protocol, at, payload);
+    let kick = s.nodes[0].submit(unsigned).expect("own kick refused");
+    s.submitted[0].push(kick.id());
+    s.submitted_at[0].push(at);
+    let after: Vec<SignedEntry> =
+        (1..=30).map(|i| twin.next(Class::Input, Frame(at.0 + i), Bytes::from_static(b"late"))).collect();
+    let bytes = Bytes::from(crate::codec::encode(&crate::codec::Wire::Entries(after.clone())));
+    for i in 0..2 {
+        s.nodes[i].receive(key.author, Lane::Action, &bytes, HostTime(s.now)).expect("taken");
+    }
+    let t = s.now / MS;
+    s.run(t + 6_000);
+    let now = s.clock.frame_at(HostTime(s.now)).unwrap();
+    for i in 0..2 {
+        assert!(s.nodes[i].chain_floor(&key) > last, "member {i} has all of it in memory still: it tests nothing");
+        let past = |seq: u64| {
+            let head = pe_seams::ChainHead { chain: key.chain, author: key.author, seq, entry: after[0].id() };
+            let past = s.nodes[i].entries_past(&[head], now).expect("answered");
+            past.into_iter().filter(|(c, ..)| *c == key.chain).count()
+        };
+        assert_eq!((past(last), past(last - 1)), (0, 1), "member {i}");
+    }
+}
+
+/// Whether a world that ends with action `seq` of chain `key` lacks the next one, as member `i` says now (0 or 1).
+fn lacked(s: &Sim, i: usize, key: &pe_log::ChainKey, seq: u64) -> usize {
+    use pe_seams::EntrySource;
+    let now = s.clock.frame_at(HostTime(s.now)).unwrap();
+    let head = pe_seams::ChainHead { chain: key.chain, author: key.author, seq, entry: s.submitted[2][0] };
+    let past = s.nodes[i].entries_past(&[head], now).expect("answered");
+    past.into_iter().filter(|(c, q, _)| *c == key.chain && *q == seq + 1).count()
+}
+
+/// The last action of member 2 that counts if it's taken out at `at`: a hand input at that very frame still does.
+fn last_by(s: &Sim, at: Frame) -> u64 {
+    s.submitted_at[2].iter().filter(|f| **f <= at).count() as u64
+}
+
+/// Member 3 kicks member 2 while it's cut off, and is back once what member 2 did after that has left the others' memory, as if
+/// it counted. From then on a world that ends at the kick lacks nothing, and one that ends before it still does. Red with what
+/// counts judged only as it leaves memory: nobody gets in any more.
+#[test]
+fn a_kick_that_comes_after_what_followed_it_left_memory_still_ends_what_counts() {
+    let mut s = Sim::with(4, 9153, |c| c.keep_s = 1.0);
+    s.clock = Clock(60);
+    s.per_frame = vec![Some((1, 0)); 4];
+    spill_some(&mut s, &[true; 4]);
+    s.partition = Some((3, 1_000, 6_000));
+    s.run(1_500);
+    let at = s.clock.frame_at(HostTime(s.now)).unwrap();
+    super::remove::remove(&mut s, 3, 2, RemoveReason::Admin);
+    let key = pe_log::ChainKey { author: s.keys.key(2), chain: s.builders[2].chain() };
+    s.run(5_900);
+    let last = last_by(&s, at);
+    for i in 0..2 {
+        assert!(s.nodes[i].chain_floor(&key) > last, "member {i} has all of it in memory still: it tests nothing");
+        assert_eq!(lacked(&s, i, &key, last), 1, "member {i}, before the kick is here");
+    }
+    s.run(8_000);
+    for i in 0..2 {
+        assert!(
+            !pe_seams::Agreement::present(&s.nodes[i]).contains(&key.author),
+            "member {i} knows nothing of the kick"
+        );
+        assert_eq!((lacked(&s, i, &key, last), lacked(&s, i, &key, last - 1)), (0, 1), "member {i}");
+    }
+}
+
+/// The other way round: member 3 kicks member 2, and what that one did before it heard of it leaves memory without counting.
+/// Then member 4 is back, who had kicked member 3 before that. So the kick was no admin's, and what followed it counts after all.
+/// Red with what counts judged only as it leaves memory: a world without it would be given. That goes too for member 1, which gets
+/// no reads to find out, and for member 5, whose log is gone: red with the old judgement standing until then.
+#[test]
+fn what_followed_a_kick_that_turns_out_void_counts_again() {
+    let mut s = Sim::with(6, 9154, |c| c.keep_s = 1.0);
+    s.clock = Clock(60);
+    s.per_frame = vec![Some((1, 0)); 6];
+    spill_some(&mut s, &[true; 6]);
+    s.partition = Some((4, 1_000, 6_000));
+    s.run(1_200);
+    super::remove::remove(&mut s, 4, 3, RemoveReason::Admin);
+    s.run(1_500);
+    let at = s.clock.frame_at(HostTime(s.now)).unwrap();
+    super::remove::remove(&mut s, 3, 2, RemoveReason::Admin);
+    let key = pe_log::ChainKey { author: s.keys.key(2), chain: s.builders[2].chain() };
+    s.run(5_900);
+    let last = last_by(&s, at);
+    for i in [0, 1, 5] {
+        assert!(s.nodes[i].chain_floor(&key) > last, "member {i} has all of it in memory still: it tests nothing");
+        assert_eq!(lacked(&s, i, &key, last), 0, "member {i}, while the kick counts");
+    }
+    s.nodes[1].judge_with(true, 0);
+    s.nodes[5].judge_with(false, 64);
+    s.run(8_000);
+    for i in [0, 1, 5] {
+        assert!(
+            pe_seams::Agreement::present(&s.nodes[i]).contains(&key.author),
+            "member {i} still has member 2 kicked"
+        );
+        assert_eq!(lacked(&s, i, &key, last), 1, "member {i}");
     }
 }
 

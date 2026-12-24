@@ -24,10 +24,7 @@ fn import_of(w: &World, keys: &[LeafKey]) -> CutImport {
 }
 
 fn all_keys(w: &World) -> Vec<LeafKey> {
-    let mut keys: Vec<LeafKey> = w.store().objects().map(LeafKey::Object).collect();
-    keys.extend((0..table::COUNT as u8).map(LeafKey::Table));
-    keys.push(LeafKey::Config);
-    keys
+    pe_seams::all_keys(&w.tree(D)).expect("whole")
 }
 
 /// The archives the fixture's modules table names: its current row's and its pending commit's.

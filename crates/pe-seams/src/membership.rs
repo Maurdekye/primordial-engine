@@ -359,6 +359,11 @@ impl Membership {
         self.gov_before(p).contains(key)
     }
 
+    /// The last frame up to `frame` that holds a membership action. Between two such frames nobody comes or goes.
+    pub fn last_action_by(&self, frame: Frame) -> Option<Frame> {
+        self.after.range(..=frame).next_back().map(|(f, _)| *f)
+    }
+
     /// Where `key`'s newest membership opened: the place of the last `Admit` or `Return` naming it that
     /// had its effect. `None` for a member since the starting table, and for a key never let in. It stands after
     /// the membership has closed. One stamped at the last frame opens nothing: no frame follows. A forged claim never

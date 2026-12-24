@@ -1,0 +1,138 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "5a504f9cccc19652f227f3968c577df2cd0a1a9f",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--locked",
+    "--lib",
+    "--",
+    "--exact",
+    "--include-ignored",
+    "sim::tests::a_lost_re_run_no_member_serves_gives_up_to_a_repair_after_three_tries"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "5a504f9cccc19652f227f3968c577df2cd0a1a9f",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--locked",
+    "--lib",
+    "--",
+    "--exact",
+    "--include-ignored",
+    "sim::tests::at_two_players_each_lost_re_run_catches_up_and_the_status_line_clears"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "5a504f9cccc19652f227f3968c577df2cd0a1a9f",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--locked",
+    "--lib",
+    "--",
+    "--exact",
+    "--include-ignored",
+    "resolve_cost::l4_step0_runs"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "5a504f9cccc19652f227f3968c577df2cd0a1a9f",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--locked",
+    "--lib",
+    "--",
+    "--nocapture",
+    "ladder::by_cell_tests::"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "dce71ae66f43d8e60efe44754a90f5b2b81ed3e3",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--locked",
+    "--lib",
+    "--",
+    "--exact",
+    "ladder::by_cell_tests::a_repair_by_cell_takes_few_round_trips"
+   ],
+   "fails": [
+    "ladder::by_cell_tests::a_repair_by_cell_takes_few_round_trips"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "77a8fc630f38317f22a6646c10e72c9c52d581e7",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--locked",
+    "--lib",
+    "--",
+    "--exact",
+    "ladder::by_cell_tests::a_repair_by_cell_takes_few_round_trips"
+   ],
+   "fails": [
+    "ladder::by_cell_tests::a_repair_by_cell_takes_few_round_trips"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "9c64c8e1eb446b854ff0ce5c1165da2160a75dc9",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--locked",
+    "--lib",
+    "--",
+    "--exact",
+    "ladder::by_cell_tests::a_thing_that_went_to_another_cell_keeps_its_parts"
+   ],
+   "fails": [
+    "ladder::by_cell_tests::a_thing_that_went_to_another_cell_keeps_its_parts"
+   ],
+   "patch": "t4.patch"
+  }
+ ]
+}

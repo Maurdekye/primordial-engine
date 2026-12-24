@@ -1,0 +1,361 @@
+diff --git a/crates/pe-app/src/resolve_cost.rs b/crates/pe-app/src/resolve_cost.rs
+index c4c371fc31f2b3e651fcfe6798b432ffede7b7de..2c328ce99b9e39291b606affadf26f1eddbd4409 100644
+--- a/crates/pe-app/src/resolve_cost.rs
++++ b/crates/pe-app/src/resolve_cost.rs
+@@ -175,6 +175,8 @@ pub(crate) struct Scenario {
+     pub skip_replay_roots: bool,
+     /// `ReplicaConfig.masked_jobs` (L4): the live entry log, and a re-run job's dry run.
+     pub masked_jobs: bool,
++    /// The roots go by object id instead of by cell. Masked jobs need it, and so does every run that is compared with one.
++    pub by_id: bool,
+     /// `ReplicaConfig.masked_refuse_all` (L4's default-on piece 4): with masked jobs on, every job runs whole.
+     pub masked_refuse_all: bool,
+     /// L4's default-on piece 4's "own area" scene: a second pit of `balls` balls whose centre is `at` from the pit's
+@@ -266,6 +268,7 @@ impl Default for Scenario {
+             flood: None,
+             skip_replay_roots: true,
+             masked_jobs: false,
++            by_id: false,
+             masked_refuse_all: false,
+             annex: None,
+             grouped_always: false,
+@@ -474,6 +477,7 @@ impl Report {
+             "grouped_always": s.grouped_always,
+             "reruns": s.reruns,
+             "masked_jobs": s.masked_jobs,
++            "by_id": s.by_id,
+             "masked_refuse_all": s.masked_refuse_all,
+             "annex": s.annex.map(|a| serde_json::json!({ "member": a.member, "balls": a.balls, "at": a.at })),
+             "workers": s.workers,
+@@ -630,8 +634,7 @@ pub(crate) fn run(s: &Scenario) -> Report {
+                 pe_world::preset::ball_pit_with(s.seed, pe_world::BlobStore::default(), Pos::ORIGIN, s.balls)
+             }
+         };
+-        // Masked jobs have no root by cell: such a run is one to compare with others by id.
+-        world.go_by_cell(!s.masked_jobs);
++        world.go_by_cell(!s.by_id);
+         let (workers, policy, reuse_live, skip_roots) =
+             (s.workers, s.keyframes.policy(), s.reuse_live, s.skip_replay_roots);
+         let (masked, refuse_all, grouped_always) = (s.masked_jobs, s.masked_refuse_all, s.grouped_always);
+@@ -1082,6 +1085,7 @@ fn l4_piece4_runs() {
+         reruns: true,
+         keyframes: if aligned { Keyframes::Young(cut_every) } else { Keyframes::Log4 },
+         grouped_always: grouped,
++        by_id: true,
+         ..Scenario::default()
+     };
+     let annex = Annex { member: 3, balls: 20, at: [9.0, 0.0, 0.0] };
+@@ -1212,7 +1216,7 @@ fn l4_step0_runs() {
+         .unwrap_or_else(|| std::env::current_exe().expect("this binary").parent().expect("its folder").to_path_buf());
+     std::fs::create_dir_all(&out).expect("the output folder");
+     let path = out.join("l4-step0.jsonl");
+-    let base = Scenario { frames, balls: 500, ..Scenario::default() };
++    let base = Scenario { frames, balls: 500, by_id: true, ..Scenario::default() };
+     let scenes = [
+         vec![Track::Swat; 4],
+         vec![Track::Hold, Track::Swat, Track::Swat],
+diff --git a/crates/pe-diverge/src/ladder.rs b/crates/pe-diverge/src/ladder.rs
+index 45dc0f25bbe081b625692c802da349f4072fd157..8bf90e98e3b3ec31c12ff2bea152b82cef4d80b4 100644
+--- a/crates/pe-diverge/src/ladder.rs
++++ b/crates/pe-diverge/src/ladder.rs
+@@ -66,8 +66,9 @@ pub struct Config {
+     /// Paths per node request, and keys per record request.
+     pub node_request_paths: usize,
+     pub record_request_keys: usize,
+-    /// How many bytes of answers a pull has under way at most, each thing asked for counted as `item_guess`, and a request for
+-    /// all below its paths as `answer_max`: with several requests at once a pull waits for its bytes, not for a round trip
++    /// How many bytes of answers a pull has under way at most, each thing asked for counted as `item_guess`, a request for
++    /// all below its paths as `answer_max`, and what comes along with the nodes of a repair as [`NEAR_LEAST`]: with several
++    /// requests at once a pull waits for its bytes, not for a round trip
+     /// each.
+     pub window_bytes: usize,
+     pub item_guess: usize,
+@@ -260,7 +261,8 @@ struct Descent {
+ struct Flying {
+     /// What is still unanswered of it.
+     wants: Wants,
+-    /// It asked for all below its paths ([`Reach::Below`]): what a node of its answer shows to be wanted comes in the same one.
++    /// It asked for what is below its paths too ([`Reach::Below`], [`Reach::Near`]): what a node of its answer shows to be
++    /// wanted may come in the same one.
+     below: bool,
+     /// What it counts for under way, in bytes.
+     counts: usize,
+@@ -395,6 +397,11 @@ struct Making {
+ /// that it is told `Busy`.
+ const ASKED_AT_ONCE: usize = 8;
+ 
++/// How many bytes of nodes from below the paths asked for go along ([`Reach::Near`]): as many as those asked for take, and at
++/// least these, which are about 100 nodes. So where little differs a few levels come at once, where much does at least one
++/// more each time, and the answer never gets much longer than what was asked for.
++const NEAR_LEAST: usize = 16 << 10;
++
+ /// What a reply that waits for one before it counts for at least: kept, it takes far more than a tiny one's bytes.
+ const KEPT_LEAST: usize = 1 << 10;
+ 
+@@ -1421,7 +1428,7 @@ impl Diverge {
+         let Some(rep) = &mut self.repair else { return };
+         let (at, root) = (rep.at, rep.target);
+         // With no state of mine to compare with, everything is wanted: all below a path at once, level by level only where one
+-        // answer doesn't hold it.
++        // answer doesn't hold it. Else a few levels at once, since only my own tree says what of them I lack.
+         let all = !rep.onto_own();
+         let Phase::Tree(d) = &mut rep.phase else { return };
+         rep.due = false;
+@@ -1431,13 +1438,17 @@ impl Diverge {
+                 rep.due = true;
+                 break;
+             }
+-            let below = all && !d.paths.is_empty();
++            let below = !d.paths.is_empty();
+             let (queue, items) = match d.paths.is_empty() {
+                 true => (&mut d.keys, self.cfg.record_request_keys),
+                 false => (&mut d.paths, self.cfg.node_request_paths),
+             };
+             let n = queue.len().min(items.clamp(1, MAX_ITEMS));
+-            let counts = if below { most } else { (n * guess).min(most) };
++            let counts = match below {
++                true if all => most,
++                true => (n * guess + NEAR_LEAST).min(most),
++                false => (n * guess).min(most),
++            };
+             // A request goes once there is room for all of it, never in crumbs.
+             if d.flying.len() >= ASKED_AT_ONCE || (under > 0 && under + counts > self.cfg.window_bytes) {
+                 break;
+@@ -1448,9 +1459,9 @@ impl Diverge {
+             let (mut paths, mut keys) = (Vec::new(), Vec::new());
+             for w in &asked {
+                 match &w.what {
+-                    Wanted::Path { path, .. } if below => paths.push((path.clone(), Reach::Below)),
++                    Wanted::Path { path, .. } if all => paths.push((path.clone(), Reach::Below)),
+                     Wanted::Path { path, bare: true } => paths.push((path.clone(), Reach::Bare)),
+-                    Wanted::Path { path, .. } => paths.push((path.clone(), Reach::Node)),
++                    Wanted::Path { path, .. } => paths.push((path.clone(), Reach::Near)),
+                     Wanted::Key(k) => keys.push(*k),
+                 }
+             }
+@@ -1673,7 +1684,7 @@ impl Diverge {
+                 ok = false;
+                 break;
+             }
+-            // What this node shows to be wanted comes in the same answer, where all below was asked for.
++            // What this node shows to be wanted may come in the same answer, where what is below was asked for.
+             let below = descend(&mut rep, tree, path, node, &w);
+             if f.below {
+                 f.wants.extend(below);
+@@ -2764,8 +2775,8 @@ enum Asked {
+ /// The records looked up at a time, each at most a reply long: what an answer that stops may have looked up for nothing.
+ const LOT: usize = 16;
+ 
+-/// The answer to one request: the nodes at its paths, or all below them, and the records it named or that are all there is
+-/// under a path. It stops with the reply that takes it past `most` bytes. Every node comes before what is below it, and the nodes before
++/// The answer to one request: the nodes at its paths, with all below them or some ([`NEAR_LEAST`]), and the records it named or
++/// that are all there is under a path asked for. It stops with the reply that takes it past `most` bytes. Every node comes before what is below it, and the nodes before
+ /// the records.
+ fn answer_of(t: &dyn Tree, (at, root, re): (Key, Hash, u32), asked: Asked, budget: usize, most: usize) -> Answer {
+     let (mut nodes, mut keys, mut used) = (Vec::new(), Vec::new(), 0);
+@@ -2773,17 +2784,27 @@ fn answer_of(t: &dyn Tree, (at, root, re): (Key, Hash, u32), asked: Asked, budge
+     match asked {
+         Asked::Keys(k) => keys = k,
+         Asked::Paths(paths) => {
++            // Those asked for come first, and take `first` bytes.
++            let (asked, mut first, mut n) = (paths.len(), 0, 0);
+             let mut paths = VecDeque::from(paths);
+             while let Some((path, reach)) = paths.pop_front().filter(|_| used < most) {
++                n += 1;
++                let along = n > asked && reach == Reach::Near;
++                if along && used >= NEAR_LEAST {
++                    break;
++                }
+                 let Some(node) = node_of(t, &path) else { continue };
+                 if let (Node::Leaf { .. }, Some(key)) = (&node, record_at(&path, &node))
+                     && reach != Reach::Bare
++                    && !along
+                 {
+                     keys.push(key);
+                     continue;
+                 }
+-                if reach == Reach::Below {
++                if matches!(reach, Reach::Below | Reach::Near) {
+                     paths.extend(children(&path, &node).into_iter().map(|(p, _)| (p, reach)));
++                }
++                if reach == Reach::Below {
+                     match &node {
+                         Node::World { .. } => keys.push(LeafKey::Config),
+                         Node::Tables(hs) => {
+@@ -2796,6 +2817,9 @@ fn answer_of(t: &dyn Tree, (at, root, re): (Key, Hash, u32), asked: Asked, budge
+                 }
+                 nodes.push((path, node));
+                 used += nodes.last().map_or(0, size);
++                if n <= asked {
++                    first = used;
++                }
+             }
+         }
+     }
+@@ -3059,6 +3083,75 @@ mod by_cell_tests {
+         (import, nodes, records)
+     }
+ 
++    /// How many round trips `mine` waits for until it has all it lacks of `theirs`, if it asks for everything it knows of at
++    /// once, and the bytes of all nodes that come.
++    fn round_trips(theirs: &World, mine: &World) -> (usize, usize) {
++        let (from, onto) = (theirs.tree(D), mine.tree(D));
++        let key = Key { line: theirs.line(), frame: theirs.frame() };
++        let mut rep = pull_of(key, from.root());
++        let first = Wanted::Path { path: TreePath::World, bare: false };
++        let mut left = vec![Want { what: first, hash: from.root(), above: Above::default() }];
++        let (mut trips, mut bytes) = (0, 0);
++        while !left.is_empty() {
++            trips += 1;
++            let (mut paths, mut keys, mut wants) = (Vec::new(), Vec::new(), Wants::default());
++            for w in &left {
++                match &w.what {
++                    Wanted::Path { path, bare } => {
++                        paths.push((path.clone(), if *bare { Reach::Bare } else { Reach::Near }));
++                    }
++                    Wanted::Key(k) => keys.push(*k),
++                }
++            }
++            wants.extend(left);
++            for asked in [Asked::Paths(paths), Asked::Keys(keys)] {
++                for m in answer_of(&from, (key, from.root(), 0), asked, 1 << 20, 2 << 20).msgs {
++                    match m {
++                        Msg::NodeReply { nodes, .. } => {
++                            for (path, node) in nodes {
++                                bytes += path_size(&path) + node_size(&node);
++                                let Some(w) = wants.node(&path) else { continue };
++                                assert!(node.hash() == Some(w.hash) && extends(&path, &node), "{path:?}");
++                                wants.extend(descend(&mut rep, Some(&onto), &path, &node, &w));
++                            }
++                        }
++                        Msg::RecordReply { records, .. } => {
++                            for r in records {
++                                let leaf = pe_seams::placed::leaf_of(&r.key, &r.bytes).and_then(|l| l.hash());
++                                wants.record(&r.key, leaf);
++                            }
++                        }
++                        _ => unreachable!("an answer from the tree"),
++                    }
++                }
++            }
++            left = wants.into_list().collect();
++            assert!(trips < 100, "{} are still open", left.len());
++        }
++        (trips, bytes)
++    }
++
++    /// By cell a tree has many levels: 400 things in a row, 3 km long, lie eight cubes deep. One of them moved by half a metre,
++    /// or all of them did: a repair has them after a few round trips, not one for each level. Where one did, few nodes come
++    /// that it has already. Red with one level for each round trip, and the second with only 16 KiB for the whole answer.
++    #[test]
++    fn a_repair_by_cell_takes_few_round_trips() {
++        let mine = world(400);
++        let after = |moved: std::ops::RangeInclusive<u128>| {
++            let mut theirs = mine.clone();
++            for id in moved {
++                theirs.insert(oid(id), at(id as f64 * 7.0 + 0.5, 0.0)).expect("moved");
++            }
++            let (trips, bytes) = round_trips(&theirs, &mine);
++            println!("{trips} round trips, {bytes} bytes of nodes");
++            (trips, bytes)
++        };
++        let ((one, bytes), (all, _)) = (after(200..=200), after(1..=400));
++        assert!(one <= 4, "{one} round trips for one");
++        assert!(bytes <= 3 * NEAR_LEAST, "{bytes} bytes");
++        assert!(all <= 7, "{all} round trips for all");
++    }
++
+     /// By cell a record is found by its leaf's hash: a thing's own first where that is wanted, else the place it is alone
+     /// under, once; not one of which only the node will do, and not one answered by its node meanwhile. A false record is
+     /// taken for the one it says it is, so that it is found out. Red with a hash left behind when a node answers its place:
+@@ -3208,12 +3301,20 @@ mod by_cell_tests {
+         assert!(import.absent.is_empty(), "{:?}", import.absent);
+         assert!(nodes < 15, "{nodes} nodes");
+         assert_eq!(w.import(D, &import).expect("taken").root_hash(D), moved.root_hash(D));
+-        // And back, so once its old place is compared first and once the new one, alone in its cell or beside another.
+-        for below in [false, true] {
+-            for (theirs, mine) in [(&moved, &w), (&w, &moved)] {
+-                let (import, ..) = pulled(theirs, Some(mine), below);
+-                assert!(import.absent.is_empty(), "{:?}", import.absent);
+-                assert_eq!(mine.import(D, &import).expect("taken").root_hash(D), theirs.root_hash(D));
++        // And back. With something else near its other place too, that one is compared by itself, and on the way back last.
++        let beside = |w: &World| {
++            let mut w = w.clone();
++            w.create(oid(3), None, ME, GENESIS).expect("made");
++            w.insert(oid(3), at(79_000.0, 0.0)).expect("placed");
++            w
++        };
++        for (w, moved) in [(w.clone(), moved.clone()), (beside(&w), beside(&moved))] {
++            for below in [false, true] {
++                for (theirs, mine) in [(&moved, &w), (&w, &moved)] {
++                    let (import, ..) = pulled(theirs, Some(mine), below);
++                    assert!(import.absent.is_empty(), "{:?}", import.absent);
++                    assert_eq!(mine.import(D, &import).expect("taken").root_hash(D), theirs.root_hash(D));
++                }
+             }
+         }
+         // One that is gone goes with all its parts.
+diff --git a/crates/pe-diverge/src/msg.rs b/crates/pe-diverge/src/msg.rs
+index 40e8d0814ce2478cc5a8b86debee8643ea07d0e8..84a5aa724b21555f0685da5df075e71e27a7013b 100644
+--- a/crates/pe-diverge/src/msg.rs
++++ b/crates/pe-diverge/src/msg.rs
+@@ -214,6 +214,10 @@ pub enum Reach {
+     Bare = 1,
+     /// Everything below, as far as one answer goes: the asker has none of it, and needn't wait a round trip for each level.
+     Below = 2,
++    /// The node there, and along with it the nodes nearest below all the paths, as many as fit into a short answer. The asker
++    /// has a tree of its own, and only that says what it lacks; but by cell there are many levels, and a round trip for each
++    /// takes long on a slow line.
++    Near = 3,
+ }
+ 
+ /// Which of an answer's replies this one is: `i` of `of`, from 0.
+@@ -500,8 +504,8 @@ impl Msg {
+                 let mut paths = Vec::with_capacity(n);
+                 for _ in 0..n {
+                     let (path, reach) = (r.path()?, r.u8()?);
+-                    let reach =
+-                        [Reach::Node, Reach::Bare, Reach::Below].get(usize::from(reach)).ok_or(DecodeError::Tag)?;
++                    let all = [Reach::Node, Reach::Bare, Reach::Below, Reach::Near];
++                    let reach = all.get(usize::from(reach)).ok_or(DecodeError::Tag)?;
+                     paths.push((path, *reach));
+                 }
+                 Msg::NodeRequest { at, root, re, paths }
+@@ -1332,7 +1336,7 @@ mod tests {
+                 paths: vec![
+                     (TreePath::World, Reach::Below),
+                     (TreePath::Tables, Reach::Node),
+-                    (TreePath::Domain(d), Reach::Node),
++                    (TreePath::Domain(d), Reach::Near),
+                     (TreePath::Objects { domain: d, prefix: nib(&[3, 4]) }, Reach::Bare),
+                     (TreePath::Physics(d), Reach::Node),
+                     (TreePath::Statics { domain: d, prefix: nib(&[1]) }, Reach::Node),
+diff --git a/docs/spec/divergence.md b/docs/spec/divergence.md
+index 0be797c1e07db6fedf4861ec84eed3bfde5bfd13..01ee37c8c7ab185dae5c060643b5cfca7a2d327a 100644
+--- a/docs/spec/divergence.md
++++ b/docs/spec/divergence.md
+@@ -259,8 +259,12 @@ its own (6) [C].
+      bytes take on most lines. Requests are numbered (`re`), and every reply names its request.
+      - *A whole state's pull asks for all below a path at once* (`Reach::Below`), so it doesn't wait for each level of the
+        tree either. The source sends every node before what is below it, and what a node shows to be wanted is taken from the
+-       same answer. Such a request counts as `answer_max` under way. A repair goes level by level: only its own tree tells
+-       what it lacks.
++       same answer. Such a request counts as `answer_max` under way.
++     - *A repair asks for a few levels at once* (`Reach::Near`): only its own tree tells what it lacks, but by cell a tree has
++       many levels. With a round trip for each, a pull over a slow line takes so long that the world is old when it arrives, and
++       the next late action may reach further back than the member still keeps. The source answers the paths asked for, and
++       sends along the nodes nearest below them: as many bytes as those took, and at least 16 KiB. The repair takes from it what
++       it finds to differ, and asks for the rest.
+      - *An answer to a number that isn't under way changes nothing.* A new descent or another source gives up all of them,
+        and the numbers go on over all pulls.
+      - *`Busy`* puts back only the request it names. Several refused at once count as one refusal.
+@@ -310,7 +314,8 @@ its own (6) [C].
+      nothing is diffed. Every leaf and the physics image are fetched, nothing is named absent, and the replica
+      imports the whole state from empty, as a joiner does [pe-seams RULINGS, S2 v1.2 round 3]. Diffing against the
+      floor's root instead is a later optimization.
+-   - [I] At M1's size the tree is about three levels deep, so the descent is about three round trips.
++   - By cell the tree of 400 things in a row is about a dozen levels deep. Where one of them differs, the pull takes at most
++     four round trips, and where all do, seven.
+ 3. **Fetch** the records of the differing tables, the config and the objects that didn't come with the descent. No reply
+    repeats the nodes above a record: the member has checked them on the way down, and puts them with it for the import
+    (`Record::proof`), which checks every record up to the signed root again. Reject any record that does not check, and ask

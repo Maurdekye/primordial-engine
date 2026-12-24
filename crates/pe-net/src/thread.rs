@@ -18,8 +18,8 @@
 //!   simulation's `Transport` while the app's network code keeps admission and dialling (app.md 3). Lifecycle
 //!   outcomes are not ordered relative to the handle's messages and events. If the control end is dropped,
 //!   later outcomes are discarded (`Fault`s too); the thread runs on.
-//! - **A bounded lifecycle backlog:** `Refused`, `Fault`, `Introduced` and `Note` are triggered by peers, so outcomes nobody
-//!   polls are held up to `queue` beyond the channel, then the oldest of those goes first (a dropped `Introduced`
+//! - **A bounded lifecycle backlog:** `Refused`, `Fault`, `Introduced`, `Whereabouts` and `Note` are triggered by peers,
+//!   so outcomes nobody polls are held up to `queue` beyond the channel, then the oldest of those goes first (a dropped `Introduced`
 //!   costs only a held dial, refused at its hold's end; @design-reviewer). Every drop is counted (`lifecycle_dropped`).
 //! - **The voice end** (AV1): [`NetHandle::voice`] splits off a [`VoiceEnd`] with channels of its own, so voice never
 //!   shares the simulation's command queue or its `Transport`: voice bytes go to every admitted link and arrive only
@@ -334,6 +334,7 @@ fn hold(backlog: &mut VecDeque<Lifecycle>, l: Lifecycle, cap: usize, dropped: &A
                 Lifecycle::Refused { .. }
                     | Lifecycle::Fault { .. }
                     | Lifecycle::Introduced { .. }
+                    | Lifecycle::Whereabouts { .. }
                     | Lifecycle::Note { .. }
             )
         });

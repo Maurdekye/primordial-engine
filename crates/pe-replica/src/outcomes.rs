@@ -17,8 +17,8 @@
 //! multisets give equal digests whatever the order they were told in. The hash keys are drawn once per process, so a
 //! digest means nothing outside it: it is never saved, sent or compared across processes.
 
-use std::collections::BTreeMap;
 use std::collections::hash_map::RandomState;
+use std::collections::{BTreeMap, BTreeSet};
 use std::hash::BuildHasher;
 use std::sync::OnceLock;
 
@@ -74,6 +74,9 @@ struct Told {
 pub(crate) struct Outcomes {
     by_entry: BTreeMap<EntryRef, Told>,
     by_frame: BTreeMap<Frame, FrameDigest>,
+    /// Each entry of `by_entry` at the frame it is told at: a roll-back finds those it drops here, without reading the
+    /// rest.
+    at: BTreeSet<(Frame, EntryRef)>,
     /// The last write sequence handed out ([`Self::stamp`]).
     seq: u64,
     /// The re-derivations since the oldest queued batch: `(sequence, from, to)`, frames `[from, to)`, in sequence
@@ -115,7 +118,11 @@ impl Outcomes {
             }
             let (f, old) = (*f, old.clone());
             self.take_digest(f, &entry, &old);
+            if f != frame {
+                self.at.remove(&(f, entry));
+            }
         }
+        self.at.insert((frame, entry));
         self.by_frame.entry(frame).or_default().add(&entry, &outcome);
         self.by_entry.insert(entry, Told { told: (frame, outcome), seq });
     }
@@ -160,32 +167,40 @@ impl Outcomes {
         }
     }
 
-    /// Keeps only the outcomes told at frames `keep` holds.
-    fn retain_frames(&mut self, keep: impl Fn(Frame) -> bool) {
-        self.by_entry.retain(|_, t| keep(t.told.0));
-        self.by_frame.retain(|f, _| keep(*f));
+    /// Forgets the outcomes told below `from`. Reads only those.
+    fn cut_below(&mut self, from: Frame) {
+        while let Some((_, entry)) = self.at.first().copied().filter(|(f, _)| *f < from) {
+            self.at.pop_first();
+            self.by_entry.remove(&entry);
+        }
+        while self.by_frame.first_key_value().is_some_and(|(f, _)| *f < from) {
+            self.by_frame.pop_first();
+        }
     }
 
-    /// Forgets the outcomes told at or above `k`, the history there being re-derived (a roll-back, a re-base).
+    /// Forgets the outcomes told at or above `k`, the history there being re-derived (a roll-back, a re-base). Reads
+    /// only those: a roll-back of a few frames costs the same however many are held.
     pub(crate) fn forget_from(&mut self, k: Frame) {
         self.rederive(k, Frame(u64::MAX));
-        self.retain_frames(|f| f < k);
+        while let Some((_, entry)) = self.at.last().copied().filter(|(f, _)| *f >= k) {
+            self.at.pop_last();
+            self.by_entry.remove(&entry);
+        }
+        while self.by_frame.last_key_value().is_some_and(|(f, _)| *f >= k) {
+            self.by_frame.pop_last();
+        }
     }
 
-    /// Keeps only the outcomes told at or above `from`; reads nothing when none is below it.
+    /// Keeps only the outcomes told at or above `from`.
     pub(crate) fn drop_below(&mut self, from: Frame) {
         self.rederive(Frame(0), from);
-        if self.by_frame.first_key_value().is_some_and(|(f, _)| *f < from) {
-            self.retain_frames(|f| f >= from);
-        }
+        self.cut_below(from);
     }
 
     /// (Outcomes floor) Forgets the outcomes told below `from`, re-deriving nothing: the caller has no queued record
-    /// below it (the replica's `raise_outcomes_floor`). Reads nothing when none is below it.
+    /// below it (the replica's `raise_outcomes_floor`).
     pub(crate) fn forget_below(&mut self, from: Frame) {
-        if self.by_frame.first_key_value().is_some_and(|(f, _)| *f < from) {
-            self.retain_frames(|f| f >= from);
-        }
+        self.cut_below(from);
     }
 
     /// The frames from `from` below `to` with outcomes told, and their digests, in frame order.
@@ -228,5 +243,48 @@ mod tests {
         o.forget_from(Frame(5));
         assert_eq!(o.digests(Frame(0), Frame(10)).count(), 0);
         assert!(o.get(&e1).is_none());
+    }
+
+    /// Told, moved, changed and dropped at random, the store holds what one holds that reads every entry at each drop,
+    /// with the digests of those counted afresh.
+    #[test]
+    fn what_is_dropped_by_frame_is_what_going_over_every_entry_drops() {
+        let mut n = 1u64;
+        let mut upto = |m: u64| {
+            n = n.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (n >> 33) % m
+        };
+        let (mut o, mut plain) = (Outcomes::default(), BTreeMap::<EntryRef, (Frame, Outcome)>::new());
+        let (mut moved, mut dropped_some) = (0, 0);
+        for step in 0..20_000 {
+            let (f, before) = (Frame(upto(40)), plain.len());
+            match upto(20) {
+                0 => {
+                    o.forget_from(f);
+                    plain.retain(|_, t| t.0 < f);
+                }
+                1 => {
+                    o.forget_below(f);
+                    plain.retain(|_, t| t.0 >= f);
+                }
+                2 => {
+                    o.drop_below(f);
+                    plain.retain(|_, t| t.0 >= f);
+                }
+                _ => {
+                    let told = (f, dropped(if upto(2) == 0 { VoidReason::Late } else { VoidReason::Unserved }));
+                    let e = entry(upto(60) as u8);
+                    o.insert(e, told.clone());
+                    moved += usize::from(plain.insert(e, told).is_some_and(|was| was.0 != f));
+                }
+            }
+            dropped_some += usize::from(plain.len() < before);
+            let held: BTreeMap<EntryRef, (Frame, Outcome)> =
+                o.by_entry.iter().map(|(e, t)| (*e, t.told.clone())).collect();
+            assert_eq!(held, plain, "after step {step}");
+            assert_eq!(o.by_frame, digests(plain.iter().map(|(e, (f, out))| (*f, e, out))), "after step {step}");
+            assert_eq!(o.at, plain.iter().map(|(e, (f, _))| (*f, *e)).collect(), "after step {step}");
+        }
+        assert!(moved > 1_000 && dropped_some > 500, "{moved} moved, {dropped_some} drops");
     }
 }
