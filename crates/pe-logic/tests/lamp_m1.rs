@@ -167,7 +167,7 @@ fn the_fixed_lamp_blinks_the_engine_s_light() {
             let mut ctx = StageCtx::new(LineId::origin(), 60, Stage::PrePhysics, &none);
             ctx.validate = Some(Arc::new(|_, _, _| Ok(())));
             let r = logic.run_stage(&mut store, &mut ctx);
-            assert!(r.faults.is_empty(), "{r:?}");
+            assert!(r.failures().is_empty(), "{r:?}");
             seen.push(store.get::<Light>(lamp).unwrap().intensity);
         }
         let on = |f: usize| if (f % 60) < 30 { 1.0 } else { 0.0 };

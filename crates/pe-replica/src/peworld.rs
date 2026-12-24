@@ -70,7 +70,7 @@ use pe_world::components::{
 };
 use pe_world::edit::{AssetTarget, Op};
 use pe_world::script::AssetId;
-use pe_world::{Footprint, FrameEnd, RekeyReport, VoidKind, World, input_phase, perm};
+use pe_world::{Footprint, FrameEnd, RekeyReport, RowsOf, VoidKind, World, input_phase, perm};
 
 use crate::blobs::{BlobShapes, Built, Read};
 use crate::logic::{ScriptRow, ScriptRunner, StageWorld};
@@ -609,17 +609,19 @@ impl PeWorld {
     }
 }
 
-/// Whether `entry` is another member's `AttestBuild` or `BuildFailed` of `p`'s version: it can decide the commit under
-/// the rule (logic.md 6.2a), so the prediction ends.
+/// Whether `entry` is another member's `AttestBuild` or `BuildFailed` of `p`'s version, which can decide the commit under
+/// the rule (logic.md 6.2a), or anyone's removal of its script: the prediction ends.
 fn decides(entry: &SignedEntry, p: &Prediction, local: Option<MemberKey>) -> bool {
-    if entry.entry.class != Class::Edit || local == Some(entry.entry.author) {
+    if entry.entry.class != Class::Edit {
         return false;
     }
+    let mine = local == Some(entry.entry.author);
     let Some((tx, _)) = pe_world::branch::decode_edit(entry) else { return false };
     tx.ops.iter().any(|op| match op {
         Op::AttestBuild { script, version, .. } | Op::BuildFailed { script, version, .. } => {
-            *script == p.asset && *version == p.v
+            !mine && *script == p.asset && *version == p.v
         }
+        Op::RemoveScript { script, .. } => *script == p.asset,
         _ => false,
     })
 }
@@ -647,7 +649,7 @@ fn activated(asset: AssetId, version: Version, frame: Frame, report: Option<&Rek
     Activation { key: ActivationKey { asset, version }, frame, outcome: ActivationOutcome::Activated { rekeyed } }
 }
 
-/// pe-world's void kinds as S5 names them: the same five, with the same codes.
+/// pe-world's void kinds as S5 names them: the same six, with the same codes.
 fn voided_why(kind: VoidKind) -> VoidedWhy {
     match kind {
         VoidKind::Unattested => VoidedWhy::Unattested,
@@ -655,6 +657,7 @@ fn voided_why(kind: VoidKind) -> VoidedWhy {
         VoidKind::RekeyTooLarge => VoidedWhy::RekeyTooLarge,
         VoidKind::AuthorRevokedAtActivation => VoidedWhy::AuthorRevokedAtActivation,
         VoidKind::QuorumUnreachable => VoidedWhy::QuorumUnreachable,
+        VoidKind::Removed => VoidedWhy::Removed,
     }
 }
 
@@ -891,10 +894,10 @@ impl WorldModel for PeWorld {
 
     /// A local script counts too: the shared step never runs it, but its commit can re-key rows within an entry, which
     /// a masked re-run must not do. The job notes it at that frame and starts again whole from its base, as at a shared
-    /// version's activation. This rests on no entry ever removing a modules row: a commit and its row's removal in one
-    /// frame would pass unseen, since the job looks after the frame's entries.
+    /// version's activation. The job looks after the frame's entries, so a script that one of them removed counts for
+    /// that frame still (pe-world's `scripted`).
     fn scripted(&self) -> bool {
-        !self.world.modules().is_empty()
+        self.world.scripted()
     }
 
     fn script_activations(&self) -> Vec<(AssetId, Hash, Frame)> {
@@ -930,8 +933,8 @@ impl WorldModel for PeWorld {
                 module: m.author_module,
                 version: m.v(),
                 components: m.components.clone(),
-                born: m.born,
-                activated: m.activate_at,
+                born: Frame(m.born),
+                activated: Frame(m.changed),
             })
             .collect();
         if scripts.is_empty() {
@@ -947,6 +950,7 @@ impl WorldModel for PeWorld {
                 frame,
                 line,
                 rate_hz,
+                steps_before: before.steps_before(),
                 guard,
                 faulted,
                 check,
@@ -1259,6 +1263,28 @@ impl WorldModel for PeWorld {
 
     fn motion_at(&self) -> Option<Frame> {
         self.world.motion_at()
+    }
+
+    fn rows_of(&self) -> Option<&RowsOf> {
+        self.world.rows_of()
+    }
+
+    fn note_rows(&mut self, of: Option<RowsOf>) {
+        self.world.note_rows(of);
+    }
+
+    fn brought_back(&self) -> Arc<BTreeSet<ObjectId>> {
+        self.world.brought_back().clone()
+    }
+
+    fn note_brought_back(&mut self, ids: Arc<BTreeSet<ObjectId>>) {
+        self.world.note_brought_back(ids);
+    }
+
+    fn forget_rows_of(saved: &mut World, keep: &dyn Fn(&RowsOf) -> bool) {
+        if !saved.rows_of().is_some_and(keep) {
+            saved.note_rows(None);
+        }
     }
 
     fn take_cut_leaves(&mut self) -> Option<Arc<CutLeaves>> {

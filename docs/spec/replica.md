@@ -185,8 +185,9 @@ replica builds reads, at its start and at each import (6.2). A pose further than
 
 - **pe-replica writes it for every bound body at each cut frame it roots,** before the root is taken (3, step 10; in a
   session, the signature frames, in the copy their root is taken from, 5.3). The live line gets
-  everything but the digest at every cut frame it doesn't root (`ReplicaImpl::write_motion`, 5.3), for scripts, those a
-  commit brings at the next frame included. Only the bodies that changed since the last write are looked at. It holds
+  everything but the digest at every cut frame it doesn't root (`ReplicaImpl::write_motion`, 5.3), for scripts. In a world
+  without any, only once a signature interval, and a first script finds what changed since (5.3). Only the bodies that
+  changed since the last write are looked at. It holds
   the linear and angular velocity, the awake flag, the sleep timer, and the body's physics digest (5.1) [V
   `crates/pe-replica/src/replica.rs`, `physics_rows`].
 - **A hand's body has no row:** the world model has no `Body` for it. `physics_global` still covers it (5.1).
@@ -1331,19 +1332,40 @@ pe-replica puts the physics into it in two places, both written at each cut fram
     has. So a script reads the same on a machine that roots the cut (a signature frame's is one on every machine; a take's
     diff pins others), on one that doesn't, and in every re-step. The digests stay an older cut's, so what a script is
     given of a row has none.
-    - **Only what changed is looked at.** The world model notes, outside the root, at which cut it was done, and a save
-      carries that. A keyframe of this line at or before that cut names the bodies that may differ since
-      (`PhysicsWorld::changed_from`), so resting bodies cost nothing [V
+    - **Only what changed is looked at.** The world model notes, outside the root, at which cut it was done and which
+      keyframe the rows were written from (`WorldModel::note_rows`), and a save, a swap and a rollback carry both. That
+      keyframe names the bodies that may differ since (`PhysicsWorld::changed_from`), so resting bodies cost nothing [V
       `the_rows_scripts_read_cost_what_moves_however_many_bodies_rest`]. Every body is looked at where there is none, after
       a static body came or went, and where a debug build checks the rows (`ReplicaConfig::check_kept_view`).
+      - **Every write of the rows takes the note away,** a root's too, and whoever saves the state's own keyframe puts the
+        new one there. A writer that forgets it costs a full write later, and never a wrong row.
+      - **What an undelete brought back** has no row until the next cut, as a new object, and the physics may never have
+        noticed that it was gone: one edit can delete an object and bring it back. So the world lists those objects until
+        the next write (`brought_back`), which writes theirs too. The catch-up below leaves out the ones that came back
+        after its cut, so a script finds the same at every frame whichever cuts its machine roots [V
+        `a_box_one_edit_deletes_and_brings_back_has_its_row_from_the_next_cut`].
+      - **One keyframe is held for it,** the last write's. A state kept for long (a derived one, a copy's, one in the ring
+        below the floor's) drops the note unless it is its own keyframe: what starts there writes its rows itself [V
+        `a_state_kept_for_long_holds_its_own_keyframe_alone`, `a_state_below_the_floor_holds_its_own_keyframe_alone`]. A
+        published view has no note.
       - **A body that came and went since that keyframe** is in neither state, so the physics' list of added bodies names
         it (`PhysicsWorld::bodies_added_since`), and its row goes [V
         `a_body_that_came_and_went_in_a_re_run_leaves_no_row`]. Every body is looked at where that list doesn't reach back.
       - **Four bodies' rows and four of the rows there are** are compared with the physics at each such cut, going round, in a
         released game too. A wrong, missing or left-over one is a fault (`leaves_wrong`), and every row is written
         [V `a_wrong_row_of_a_resting_body_is_found_and_put_right`].
-    - **In a world without scripts too,** so that a script added after the last cut has that cut's rows. Under a masked
-      replay they stay unwritten there, and are written from the cut's keyframe before the script runs (E3).
+    - **A world without scripts** has nobody to read the rows, so the live line writes them only at signature frames, in a
+      first step, and at the first cut after a start. A re-step writes none: that was 4 to 10 % of its time [V, GitHub's
+      Linux, the ball pit with 200 balls]. The one exception: at a cut where the noted keyframe is more than a signature
+      interval old, any step writes them. A rollback over the last write takes the state back to the note before it, and
+      without this, rollback after rollback would leave the rows ever further behind [V
+      `roll_back_after_roll_back_leaves_the_rows_no_further_behind`]. A first script, added at any frame, has the last cut's rows all the same: before
+      it runs, what changed between the noted keyframe and that cut's is found from the two (`catch_up_rows`,
+      `GroupedImage::body_rows_since`). That is what moved in the last signature interval or two, never the whole world, and in a
+      re-step over the commit too [V `the_rows_scripts_read_cost_what_moves_however_many_bodies_rest`]. Where one of the two
+      is whole (a world that mostly moves), every row is written. A copy, which keeps no states to find it from, writes
+      them at each cut on its own thread. Under a masked replay they stay unwritten, and are written from the cut's keyframe
+      before the script runs (E3).
     - **Why** [V, the laptop, one heap at rest, one script that does nothing]: a root at every cut took 4, 18 and 74 ms at
       252, 968 and 3,872 cubes, ten times a second.
     - [V `a_script_reads_the_same_of_every_body_whether_its_machine_roots_the_cut_or_not`]
@@ -2355,8 +2377,9 @@ world-model.md 3.2 says what a bullet means; this is the solver's side [V `crate
 `src/swept_tests.rs`; the method @fable-reviewer's with @astra-deliberator; rulings].
 - **Where:** pe-physics turns `Body.bullet` into the fork's `swept` flag, never Box3D's own `is_bullet`. In each
   sub-step, on worker 0 between stages:
-  - before `integrate positions`, each swept body's path box over the sub-step, widened by how far any awake body can
-    have moved since the step began, finds its candidate shapes in the static, kinematic and dynamic trees;
+  - before `integrate positions`, each swept body's path box over the sub-step finds its candidate shapes in the static,
+    kinematic and dynamic trees: those whose box meets it, widened by how far that shape's own body can have moved since
+    the step began. (The trees are asked as wide as the fastest body needs; what a fast body elsewhere adds is dropped.)
   - after it, the impacts are found and answered on the motion just integrated.
   A world with no bullet runs none of it, and steps bit-identically to one built without it.
 - **Each pair is swept by conservative advancement.** Each distance query (GJK) gives an upper bound, the witness
@@ -2367,19 +2390,23 @@ world-model.md 3.2 says what a bullet means; this is the solver's side [V `crate
   (spin included), with the pair's mixed restitution (above the world's restitution threshold) and Coulomb friction.
   Their pairs are swept again from there. A swept body is searched again after a deflection unless one box it
   searched holds its whole new path: a box around two of them would claim corners no query read [V test: two mirrors
-  turn a bullet twice in a sub-step, toward a ball beside its first path]. When a body's reach grows past what the
-  searches allowed, every swept body is searched again and the earlier boxes stop counting [V test: a heavy bullet
-  knocks a light ball into another bullet's path back from a wall]. In M1's pit with a hundred bullets this searches
-  5 more times in 600 frames than a box around them all did, and changes no state [V scratch/covered/digest-*.log].
-  A shape a search found but turned away, because the two bodies' paths didn't meet then, is looked at again when
-  either body gets a new piece (an impulse or a separation): every one found on the changed body, and every one the
-  changed body's own searches turned away whose other body has changed since [V tests: a ball knocked into a
-  bullet's path, and one knocked toward a bullet's line and met on its way back from a wall; @design-reviewer's M1
-  on a6ee56d2]. A separation counts as a deflection here: its motion along the normal can leave every box searched
-  [I, from the geometry; all 4 separations in the swept tests stayed inside one, V]. In M1's pit with a hundred
-  bullets, about 108 body pairs a frame are looked at again. With no limit on the budget, the state stays
-  bit-identical and takes 7 more queries in 600 frames. At 1024, one more sub-step runs out: 3 of 2400, with 481
-  holds against 299 [V scratch/covered/*-digest2.log].
+  turn a bullet twice in a sub-step, toward a ball beside its first path]. When a body goes farther than the
+  searches allowed for it, it is put to those it can now meet, and nobody else is searched again [V test: a heavy
+  bullet knocks a light ball into another bullet's path back from a wall].
+- **Nothing far away has a say in a hit, nor adds to the sweeps.** Until v0.4.0 every search went by the fastest body
+  anywhere, and a body thrown harder had every swept body searched again; that changed the work and, in 160 random
+  worlds, no result [V]. And a stop or a separation against a static body swept every pair with that body again, so
+  swept bodies far apart on one floor came out micrometres different [V]. Now only the pairs of what moves are swept
+  again [V tests: pe-physics `tests/swept_local.rs`, `tests/loading_groups.rs`].
+- **Candidates turned away.** A shape a search found but turned away, because the two bodies' paths didn't meet then, is
+  looked at again when either body gets a new piece (an impulse or a separation): every one found on the changed body,
+  and every one the changed body's own searches turned away whose other body has changed since [V tests: a ball knocked
+  into a bullet's path, and one knocked toward a bullet's line and met on its way back from a wall; @design-reviewer's
+  M1 on a6ee56d2]. A separation counts as a deflection here: its motion along the normal can leave every box searched
+  [I, from the geometry; all 4 separations in the swept tests stayed inside one, V]. Measured before v0.4.0's change, in
+  M1's pit with a hundred bullets: about 108 body pairs a frame are looked at again. With no limit on the budget, the
+  state stays bit-identical and takes 7 more queries in 600 frames. At 1024, one more sub-step runs out: 3 of 2400,
+  with 481 holds against 299 [V scratch/covered/*-digest2.log].
 - **The touching rule.** A pair that starts a piece within Box3D's time-of-impact distance (resting, sliding, or just
   answered) is swept on its cores: each shape moved inward by a share of its inner size, min(half, max(a quarter,
   0.7 slop)). A sphere's or capsule's radius shrinks. A box's core is rounded: an inner box half the rest further in,

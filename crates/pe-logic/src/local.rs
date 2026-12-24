@@ -118,6 +118,8 @@ pub enum Pass {
 pub struct PassCtx<'a> {
     pub me: MemberKey,
     pub rate_hz: u32,
+    /// The steps of the domain's earlier sessions, as a shared stage's.
+    pub steps_before: u64,
     /// The moment it runs for, in host nanoseconds: the frame's display time, or the step's own time.
     pub at_ns: i64,
     /// The per-player tables of the same state; `None` when no field is per-player anywhere.
@@ -274,6 +276,7 @@ impl LocalLogic {
             let call =
                 Arc::new(Call { me: ctx.me, elapsed, shared: state.clone(), per_player: ctx.per_player.clone() });
             let checks = Checks {
+                steps_before: ctx.steps_before,
                 validate: None,
                 guard: None,
                 per_player: None,

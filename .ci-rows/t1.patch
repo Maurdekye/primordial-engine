@@ -1,0 +1,38 @@
+diff --git a/crates/pe-world/src/content.rs b/crates/pe-world/src/content.rs
+index 82263c8aa93d8b86fc59c0779987b4c3803e98fc..f1c46c3506bada20e4aa025bb3b56b38db76e14a 100644
+--- a/crates/pe-world/src/content.rs
++++ b/crates/pe-world/src/content.rs
+@@ -582,7 +582,7 @@ impl Content {
+     pub(crate) fn placed_ids(&self, draft: &Draft) -> Vec<ObjectId> {
+         let mut taken: HashSet<ObjectId> = crate::preset::home::scenery_ids().into();
+         taken.extend([ObjectId::NONE, ObjectId::from_u128(u128::MAX)]);
+-        let mut saved = self.ids.iter().copied().map(|id| Some(id).filter(|id| taken.insert(*id)));
++        let mut saved = self.ids.iter().copied().map(|id| Some(id).filter(|id| taken.insert(*id) || !id.is_none()));
+         let runs = self.batches().into_iter().zip(draft.seq..);
+         let derived = runs.flat_map(|(b, seq)| {
+             (0..b.end - b.start).map(move |k| ObjectId::created(draft.line, draft.author, draft.chain, seq, k))
+diff --git a/crates/pe-world/src/savelog.rs b/crates/pe-world/src/savelog.rs
+index e4509f3a08b2e840a2e6a6f1db4e2633d3db726e..3fe59be600589524e0586b3bae427a2f04c661d4 100644
+--- a/crates/pe-world/src/savelog.rs
++++ b/crates/pe-world/src/savelog.rs
+@@ -957,7 +957,7 @@ impl State {
+         // All of them: one that was found by what it is can link to one that has another number now.
+         let mut all: Vec<_> = entries(content, 0..content.items.len(), &numbers).collect();
+         for (n, e) in all.iter_mut().filter(|(_, e)| e.id.is_none()) {
+-            e.id = self.objects.get(n).map_or(ObjectId::NONE, |was| was.id);
++            let _ = (&n, &mut e.id);
+         }
+         change.put = all.into_iter().filter(|(n, e)| self.objects.get(n) != Some(e)).collect();
+         let used: BTreeSet<u64> = numbers.iter().copied().collect();
+diff --git a/crates/pe-world/src/savelog/live.rs b/crates/pe-world/src/savelog/live.rs
+index b52bba22f76c9733373ffbe07598dd6079869bef..7819e4e93ae8219d6617747952db95cb38b23d97 100644
+--- a/crates/pe-world/src/savelog/live.rs
++++ b/crates/pe-world/src/savelog/live.rs
+@@ -448,7 +448,6 @@ pub fn unsaved_scripts(snap: &WorldSnapshot, exclude: &[ObjectId]) -> bool {
+ 
+ fn digest(e: &Entry) -> [u8; 16] {
+     let mut w = Vec::with_capacity(entry_size(e));
+-    w.extend_from_slice(&e.id.to_u128().to_le_bytes());
+     for x in [e.parent, e.before] {
+         w.extend_from_slice(&x.unwrap_or(u64::MAX).to_le_bytes());
+     }

@@ -2,46 +2,69 @@
 //! objects with their rows and the blob bytes they reference, outside any world. One format carries the home domain's
 //! save file, the shipped starter set, and objects taken out of or put into My Domain.
 //!
-//! - **Content, not state.** It holds what an object *is* (its rows), never what happened to it: no ids, no row
-//!   versions, no velocities (`BodyState`), holds, history or members. Putting it into a world is ordinary `Create`
-//!   ops ([`Content::transactions`]), so the objects get ids derived on the destination's line (2.1, "Carrying
-//!   between worlds") and the edit path checks every row.
+//! - **Content, not state.** It holds what an object *is* (its rows), never what happened to it: no row
+//!   versions, no velocities (`BodyState`), holds, history or members. Putting it into a world is ordinary `Create` ops
+//!   ([`Content::place`]; an insert's, pe-api), so the objects get ids derived on the destination's line (2.1,
+//!   "Carrying between worlds") and the edit path checks every row.
+//! - **A saved domain keeps its objects' ids** ([`Content::ids`]), and opens with them. A copy has none, so no two things
+//!   ever share one.
 //! - **Placement.** A top-level object's `Transform` is stored relative to the content's origin (its `chunk` is zero
 //!   and its `pos` is the offset from the origin, rotation and scale kept), so content can be put down anywhere.
 //!   Rows of deeper objects are kept as they are (they are relative to their parent).
-//! - **Engine components only, in v1.** Rows of script components (ids from [`ComponentId::FIRST_USER`]) need their
-//!   module and registration carried too; [`Content::from_world`] leaves them out and counts them
-//!   ([`Content::skipped_rows`]). `Pos` fields inside rows and object references are copied unchanged, as `Copy` does.
+//! - **Items hold engine components only.** A script's rows go with the script itself, in a section of their own
+//!   ([`Content::scripts`]), which a whole domain's save has ([`Content::whole`]). A copy of single objects leaves scripts
+//!   out so far and counts their rows ([`Content::skipped_rows`]). `Pos` fields inside rows are copied unchanged, as `Copy`
+//!   does.
+//! - **Links go by position** (3.6a). In content a link to an object holds the object's place among the items plus one,
+//!   so it names the same object wherever the content goes. A link out of what is copied can't be kept: a material comes
+//!   along ([`LinkType::Material`]), any other link becomes empty.
 //! - **It names its rows' layouts** (format 2; release compatibility, A9): a table of the components it uses, each with
 //!   its schema hash, so a row is never read as another layout. Format 1 named none and is read for good, as the layouts
 //!   it always had ([`crate::saved::FORMAT_1`]).
 //! - **It carries a hash of its bytes** (format 2; @world-model): so damage is told apart from another build's content. A
 //!   flipped bit in the component table would otherwise read as a component this build doesn't know, and one in a row as
 //!   another value.
+//! - **Named sections follow the rest** (format 3): each a name and its bytes. One this build doesn't know or can't read
+//!   is passed over and named to the caller ([`Content::unread`]), and everything else still opens. Content that needs none
+//!   is written as format 2, which the versions before sections read.
 //! - **Swappable.** The byte format ([`Content::encode`]) is versioned and small. @fable-reviewer's git layout (M3+)
 //!   replaces the home's single file; the rows stay the same.
 //!
 //! Decoding is checked everywhere: malformed bytes give a [`ContentError`], never a panic.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use pe_core::{ObjectId, Offset, Pos};
-use pe_sim::{ComponentDesc, ComponentId, Registry, SimStore, Transform};
+use pe_core::{Frame, MemberKey, ObjectId, Offset, Pos};
+use pe_seams::Reason;
+use pe_sim::{ComponentDesc, ComponentId, LinkType, SimStore, Transform};
 
-use crate::components::{BlobRef, Hand, Name, Playback, Player, ids};
-use crate::edit::{Actor, MAX_EDIT_BYTES, MAX_ROW_BYTES, Op, Row, Target, Transaction};
-use crate::file::{Manifest, holds_file};
+use crate::apply::Draft;
+use crate::components::{BlobRef, Hand, Material, Name, Playback, Player, Protection, ids};
+use crate::edit::{Actor, MAX_ROW_BYTES, Op, Row, Target, Transaction};
+use crate::file::Manifest;
 use crate::inline;
+use crate::links::{links, relink, typed};
 use crate::saved::{content_desc, format_1_hash, is_settings, saved_desc};
+use crate::saved_scripts::Scripts;
+use crate::script::is_kept_for_it;
 use crate::templates::playback_at;
-use crate::world::{BlobStore, World};
+use crate::world::World;
 
 /// The first bytes of encoded content, in every version: an older build tells a later one's save by the number after them
 /// ([`Content::newer_format`]), and would take one that starts otherwise for damaged.
 pub const MAGIC: &[u8; 16] = b"pe.content\0\0\0\0\0\0";
 /// The format version [`Content::encode`] writes. A decoder keeps every version it ever accepted (2.3): 1, without the
 /// component table, is v0.2.0's.
-pub const VERSION: u16 = 2;
+pub const VERSION: u16 = 3;
+/// The version of content that needs no section.
+const WITHOUT_SECTIONS: u16 = 2;
+/// A section's name: the scripts ([`Content::scripts`]) and the steps ([`Content::steps`]).
+const SCRIPTS: &str = "scripts";
+const STEPS: &str = "steps";
+/// And the objects' ids ([`Content::ids`]).
+const IDS: &str = "ids";
+/// The most sections content may have.
+const MAX_SECTIONS: usize = 64;
 /// The prefix of content's text form ([`Content::to_text`]).
 pub const TEXT_PREFIX: &str = "pe2c:";
 /// The prefix format 1's text form had. [`Content::from_text`] reads either; the bytes say which format they are.
@@ -72,11 +95,55 @@ pub struct Content {
     pub items: Vec<Item>,
     /// The bytes of every blob the rows reference, and of every chunk of a file they name (`crate::file`), by hash.
     pub blobs: BTreeMap<[u8; 32], Vec<u8>>,
-    /// Rows [`Content::from_world`] left out (script components), for the caller to report. Not encoded.
+    /// The items' ids in the domain it was saved from, in their order; `NONE`, or past the end, for one without.
+    /// Only a whole domain has them, and only its opening reads them ([`Content::placed_ids`]).
+    pub ids: Vec<ObjectId>,
+    /// The scripts of a saved domain, with their rows on the items.
+    pub scripts: Scripts,
+    /// How many steps the domain had made when it was saved ([`World::steps`]); 0 without scripts, since only they count
+    /// by it.
+    pub steps: u64,
+    /// The names of the sections this build couldn't read, for the caller to report. Not encoded.
+    pub unread: Vec<String>,
+    /// Rows of scripts that were left out, for the caller to report. Not encoded.
     pub skipped_rows: usize,
     /// Display blobs and files' chunks [`Content::from_world`] left out because this machine hasn't got them yet, for
     /// the caller to report. The rows still name them. Not encoded.
     pub missing: usize,
+    /// Materials a copy left behind because someone else protects them, for the caller to report: what used them draws
+    /// grey. Not encoded.
+    pub kept_back: Vec<KeptBack>,
+}
+
+/// A material outside what was copied, whose owner is not who copies.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeptBack {
+    /// Its object's name, empty without one.
+    pub name: String,
+    pub owner: MemberKey,
+}
+
+/// An object [`Content::place`] left out, and why the world refused it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LeftOut {
+    pub item: u32,
+    pub why: Reason,
+}
+
+/// What [`Content::place`] couldn't put into the world.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Placed {
+    /// The objects left out, less what was only under them.
+    pub left: Vec<LeftOut>,
+    /// The scripts left out, with their rows.
+    pub refused: Vec<crate::script::AssetId>,
+}
+
+impl Placed {
+    /// Whether all of it is in the world.
+    pub fn whole(&self) -> bool {
+        self.left.is_empty() && self.refused.is_empty()
+    }
 }
 
 /// (Q6) What a copy of one root's subtree would hold, without its bytes ([`Content::shape_in_world`]).
@@ -113,8 +180,6 @@ pub enum ContentError {
     MissingBlob(BlobRef),
     /// A top-level object's placement would leave the position range.
     OutOfRange,
-    /// One top-level object's subtree is too large for one transaction.
-    TooLarge { item: u32 },
 }
 
 impl ContentError {
@@ -143,14 +208,24 @@ impl std::fmt::Display for ContentError {
 
 impl Content {
     /// Appends `other`'s objects after this content's, each top-level object still followed by its subtree, and takes
-    /// in its blobs (a home given the courtyard, v0.2.0).
+    /// in its blobs (a home given the courtyard, v0.2.0). They get ids of their own.
     pub fn append(&mut self, other: &Content) {
         let base = self.items.len() as u32;
-        self.items
-            .extend(other.items.iter().map(|it| Item { parent: it.parent.map(|p| p + base), rows: it.rows.clone() }));
+        let moved = |id: ObjectId| item_at(id).map_or(ObjectId::NONE, |i| at_item(i + base));
+        self.items.extend(other.items.iter().map(|it| {
+            let mut rows = it.rows.clone();
+            each_row(&mut rows, |desc, row| relink(desc, row, moved));
+            Item { parent: it.parent.map(|p| p + base), rows }
+        }));
         for (h, b) in &other.blobs {
             self.blobs.entry(*h).or_insert_with(|| b.clone());
         }
+        self.skipped_rows += self.scripts.appended(&other.scripts, base);
+    }
+
+    /// Gives the items these ids, in their order: none at all if every one is `NONE`.
+    pub(crate) fn set_ids(&mut self, ids: Vec<ObjectId>) {
+        self.ids = if ids.iter().all(|id| id.is_none()) { Vec::new() } else { ids };
     }
 
     /// Takes the rows of a domain's settings root (`Limits`, `Access`, `Invited`) off every object, and gives how many
@@ -172,23 +247,67 @@ impl Content {
         self.items.iter().enumerate().filter(|(_, it)| it.parent.is_none()).map(|(i, _)| i as u32)
     }
 
-    /// The content of `roots` in `world` (each with its subtree), placed relative to `origin`. Every root must be a
-    /// root of the world, and none may hold a member's hand or body.
-    pub fn from_world(world: &World, roots: &[ObjectId], origin: Pos) -> Result<Content, ContentError> {
-        Content::copy_from_world(world, roots, origin, false)
+    /// The content of `roots` in `world` (each with its subtree), placed relative to `origin`, as `taker` may have it
+    /// ([`Content::kept_back`]). Every root must be a root of the world, and none may hold a member's hand or body.
+    pub fn from_world(
+        world: &World,
+        roots: &[ObjectId],
+        origin: Pos,
+        taker: Option<MemberKey>,
+    ) -> Result<Content, ContentError> {
+        Content::copy_from_world(world, roots, origin, taker, false).map(|(c, _)| c)
+    }
+
+    /// [`Content::from_world`] of all of a domain's `roots`, to save it whole: with its scripts and what they hold
+    /// ([`Scripts::of_world`]), its step count and its objects' ids.
+    pub fn whole(
+        world: &World,
+        roots: &[ObjectId],
+        origin: Pos,
+        taker: Option<MemberKey>,
+    ) -> Result<Content, ContentError> {
+        let (mut c, index) = Content::copy_from_world(world, roots, origin, taker, false)?;
+        let scripts = Scripts::of_world(world, &index);
+        for s in &scripts.scripts {
+            c.take_blob(world, s.source, false)?;
+        }
+        for (_, id, row) in &scripts.rows {
+            if let Some(desc) = scripts.desc(*id) {
+                c.take_blobs(world, desc, row)?;
+            }
+        }
+        c.skipped_rows -= scripts.rows.len();
+        c.steps = if scripts.scripts.is_empty() { 0 } else { world.steps() };
+        c.scripts = scripts;
+        let mut ids = vec![ObjectId::NONE; c.items.len()];
+        index.iter().for_each(|(x, i)| ids[*i as usize] = *x);
+        c.set_ids(ids);
+        Ok(c)
     }
 
     /// (The domain browsing services, phase 1b) Object `id` with its subtree, a root or not, as content of its own
     /// placed relative to `origin` ([`Content::from_world`]'s rules otherwise): a non-root's top-level transform is its
     /// world pose, so the copy stands where the object stands. What Take out copies of one object inside a folder.
-    pub fn object_from_world(world: &World, id: ObjectId, origin: Pos) -> Result<Content, ContentError> {
-        Content::copy_from_world(world, &[id], origin, true)
+    pub fn object_from_world(
+        world: &World,
+        id: ObjectId,
+        origin: Pos,
+        taker: Option<MemberKey>,
+    ) -> Result<Content, ContentError> {
+        Content::copy_from_world(world, &[id], origin, taker, true).map(|(c, _)| c)
     }
 
-    fn copy_from_world(world: &World, roots: &[ObjectId], origin: Pos, any: bool) -> Result<Content, ContentError> {
+    fn copy_from_world(
+        world: &World,
+        roots: &[ObjectId],
+        origin: Pos,
+        taker: Option<MemberKey>,
+        any: bool,
+    ) -> Result<(Content, BTreeMap<ObjectId, u32>), ContentError> {
         let store = world.store();
-        let registry = store.registry().clone();
         let mut c = Content::default();
+        // Every object's place in the content, for the links between them.
+        let mut index: BTreeMap<ObjectId, u32> = BTreeMap::new();
         for &root in roots {
             if !store.exists(root) {
                 return Err(ContentError::Unknown(root));
@@ -204,34 +323,132 @@ impl Content {
                 }
                 over = store.parent(p);
             }
-            let subtree = store.subtree(root);
-            let mut index: BTreeMap<ObjectId, u32> = BTreeMap::new();
-            for (j, &x) in subtree.iter().enumerate() {
+            for (j, &x) in store.subtree(root).iter().enumerate() {
                 if store.has::<Hand>(x) || store.has::<Player>(x) {
                     return Err(ContentError::MemberObject(x));
                 }
                 let parent = if j == 0 { None } else { store.parent(x).and_then(|p| index.get(&p).copied()) };
                 // The top one's place is its world pose, also when it isn't a root (`object_from_world`).
-                let (rows, skipped) = object_rows(world, x, (j == 0).then_some(origin))?;
-                c.skipped_rows += skipped;
-                for (id, row) in &rows {
-                    let Some(desc) = registry.get(*id) else { continue };
-                    for (r, sim) in blobs_of(desc, row, |r| world.blobs().get(r)) {
-                        if c.blobs.contains_key(&r.hash) {
-                            continue;
-                        }
-                        match world.blobs().get(&r) {
-                            Some(bytes) => drop(c.blobs.insert(r.hash, bytes.to_vec())),
-                            None if sim => return Err(ContentError::MissingBlob(r)),
-                            None => c.missing += 1,
-                        }
-                    }
-                }
+                let rows = c.rows_from(world, x, (j == 0).then_some(origin), |_| true)?;
                 index.insert(x, c.items.len() as u32);
                 c.items.push(Item { parent, rows });
             }
         }
-        Ok(c)
+        for m in c.materials_outside(&index) {
+            let Some(uses) = store.get_raw(ids::MATERIAL, m).and_then(material_rows) else { continue };
+            if let Some(owner) = world.protected_by(m).filter(|o| Some(*o) != taker) {
+                let text = store.get::<Name>(m).and_then(|n| world.blobs().get(&n.text));
+                let name = text.map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+                c.kept_back.push(KeptBack { name, owner });
+                continue;
+            }
+            let rows = c.rows_from(world, m, None, |x| uses.contains(&x))?;
+            index.insert(m, c.bring(rows));
+        }
+        c.point(&index);
+        Ok((c, index))
+    }
+
+    /// The rows of `x` that content holds ([`object_rows`]) and `keep` allows, links as the world has them. Takes in the
+    /// blobs they name.
+    fn rows_from(
+        &mut self,
+        world: &World,
+        x: ObjectId,
+        top: Option<Pos>,
+        keep: impl Fn(ComponentId) -> bool,
+    ) -> Result<Rows, ContentError> {
+        let (mut rows, skipped) = object_rows(world, x, top)?;
+        self.skipped_rows += skipped;
+        rows.retain(|r| keep(r.0));
+        for (id, row) in &rows {
+            let desc = world.store().registry().get(*id).expect("it has the row");
+            self.take_blobs(world, desc, row)?;
+        }
+        Ok(rows)
+    }
+
+    /// Takes in the blobs a row of `desc` names, a file's chunks with its manifest.
+    fn take_blobs(&mut self, world: &World, desc: &pe_sim::ComponentDesc, row: &[u8]) -> Result<(), ContentError> {
+        for b in inline::named(desc, row) {
+            let chunks = b.file.then(|| Manifest::of(world.blobs(), &b.r)).flatten();
+            for r in std::iter::once(b.r).chain(chunks.iter().flat_map(Manifest::chunks)) {
+                self.take_blob(world, r, b.sim)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn take_blob(&mut self, world: &World, r: BlobRef, sim: bool) -> Result<(), ContentError> {
+        if r.is_none() || self.blobs.contains_key(&r.hash) {
+            return Ok(());
+        }
+        match world.blobs().get(&r) {
+            Some(bytes) => drop(self.blobs.insert(r.hash, bytes.to_vec())),
+            None if sim => return Err(ContentError::MissingBlob(r)),
+            None => self.missing += 1,
+        }
+        Ok(())
+    }
+
+    /// The objects outside `index` that a link to a material names, each once, in the items' order.
+    fn materials_outside(&self, index: &BTreeMap<ObjectId, u32>) -> Vec<ObjectId> {
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        for (c, row) in self.items.iter().flat_map(|it| &it.rows) {
+            for (to, takes) in content_desc(*c).into_iter().flat_map(|d| typed(d, row)) {
+                if takes == Some(LinkType::Material) && !index.contains_key(&to) && seen.insert(to) {
+                    out.push(to);
+                }
+            }
+        }
+        out
+    }
+
+    /// Adds an object with `rows` that others of the content link to: under the top object, or as one more when several
+    /// are copied together. Returns its place.
+    fn bring(&mut self, mut rows: Vec<(ComponentId, Vec<u8>)>) -> u32 {
+        rows.insert(0, (ComponentId::TRANSFORM, bytemuck::bytes_of(&Transform::IDENTITY).to_vec()));
+        let parent = if self.tops().nth(1).is_none() { Some(0) } else { None };
+        self.items.push(Item { parent, rows });
+        self.items.len() as u32 - 1
+    }
+
+    /// Turns each link from the id it was copied with into its object's place, by `index`; one to anything else is
+    /// emptied.
+    fn point(&mut self, index: &BTreeMap<ObjectId, u32>) {
+        let to = |id: ObjectId| index.get(&id).map_or(ObjectId::NONE, |&i| at_item(i));
+        for it in &mut self.items {
+            each_row(&mut it.rows, |desc, row| relink(desc, row, to));
+        }
+    }
+
+    /// The links of item `item`: the component, the field's index, the element and the item it names. An edit's `Create`
+    /// can't hold them, so whoever inserts content gives it [`Content::unlinked`] rows and sets each link with a
+    /// `SetLink`.
+    pub fn links_of(&self, item: u32) -> Vec<(ComponentId, u16, u32, u32)> {
+        let mut out = Vec::new();
+        for (c, row) in self.items.get(item as usize).iter().flat_map(|it| &it.rows) {
+            let Some(desc) = content_desc(*c) else { continue };
+            for (k, f) in desc.fields().iter().enumerate().filter(|(_, f)| f.kind == pe_sim::FieldKind::ObjectRef) {
+                for e in 0..f.count {
+                    let at = f.offset as usize + e as usize * crate::links::LINK;
+                    let id = row.get(at..at + crate::links::LINK);
+                    let id = id.and_then(|b| bytemuck::try_pod_read_unaligned(b).ok());
+                    out.extend(id.and_then(item_at).map(|to| (*c, k as u16, e, to)));
+                }
+            }
+        }
+        out
+    }
+
+    /// A row of component `c` as content holds it, its links emptied.
+    pub fn unlinked(c: ComponentId, row: &[u8]) -> Vec<u8> {
+        let mut row = row.to_vec();
+        if let Some(desc) = content_desc(c) {
+            relink(desc, &mut row, |_| ObjectId::NONE);
+        }
+        row
     }
 
     /// (Q6) What a copy of `root`'s subtree ([`Content::from_world`]) would hold, read without copying a blob: every
@@ -245,24 +462,43 @@ impl Content {
         if store.parent(root).is_some() {
             return Err(ContentError::NotRoot(root));
         }
-        let mut shape = Shape::default();
-        let mut seen = std::collections::BTreeSet::new();
-        for &x in &store.subtree(root) {
+        // Its objects whole, then the materials outside them, which come along ([`Content::from_world`]), less the rows
+        // that stay behind.
+        let subtree: BTreeSet<ObjectId> = store.subtree(root).into_iter().collect();
+        let mut all: Vec<(ObjectId, Option<Vec<ComponentId>>)> = Vec::new();
+        for &x in &subtree {
             if store.has::<Hand>(x) || store.has::<Player>(x) {
                 return Err(ContentError::MemberObject(x));
             }
-            for desc in store.registry().iter().filter(|d| d.id() != ComponentId::NODE && d.id() != ids::BODY_STATE) {
+            all.push((x, None));
+        }
+        let engine =
+            |id: ComponentId| id != ComponentId::NODE && id != ids::BODY_STATE && id.0 < ComponentId::FIRST_USER;
+        let mut outside = BTreeSet::new();
+        for desc in store.registry().iter().filter(|d| engine(d.id())) {
+            for (to, takes) in
+                subtree.iter().filter_map(|&x| store.get_raw(desc.id(), x)).flat_map(|row| typed(desc, row))
+            {
+                if takes == Some(LinkType::Material) && !subtree.contains(&to) && outside.insert(to) {
+                    let uses = store.get_raw(ids::MATERIAL, to).and_then(material_rows);
+                    all.extend(uses.map(|u| (to, Some(u))));
+                }
+            }
+        }
+        let mut shape = Shape::default();
+        let mut seen = BTreeSet::new();
+        for (x, only) in &all {
+            for desc in store.registry().iter().filter(|d| engine(d.id())) {
                 let id = desc.id();
-                let Some(row) = store.get_raw(id, x) else { continue };
-                if id.0 >= ComponentId::FIRST_USER {
+                let Some(row) = store.get_raw(id, *x) else { continue };
+                if only.as_ref().is_some_and(|o| !o.contains(&id)) {
                     continue;
                 }
                 shape.protected |= id == ids::PROTECTION;
-                shape.files |=
-                    holds_file(id) && inline::row_blobs(desc, row).is_some_and(|b| b.iter().any(|(r, _)| !r.is_none()));
-                for (r, sim) in inline::row_blobs(desc, row).unwrap_or_default() {
-                    if !r.is_none() && seen.insert(r.hash) {
-                        shape.blobs.push((r, sim));
+                for b in inline::named(desc, row) {
+                    shape.files |= b.file;
+                    if seen.insert(b.r.hash) {
+                        shape.blobs.push((b.r, b.sim));
                     }
                 }
             }
@@ -270,120 +506,126 @@ impl Content {
         Ok(shape)
     }
 
-    /// The `Create` ops that put this content into a world, under `parent` (top-level objects at `origin` plus their
-    /// stored offsets), split into transactions that each hold whole top-level subtrees and fit one edit
-    /// ([`MAX_EDIT_BYTES`]). The blobs go into `blobs`, and each transaction lists the blobs its rows reference and
-    /// carries the bytes of those that travel inside an entry ([`inline::is_carried`]), so the transactions can be
-    /// signed and sent as they are. `registry` gives the rows' field layouts; rows of unknown components are refused
-    /// later by the edit path, as any edit's would be.
-    pub fn transactions(
-        &self,
-        registry: &Registry,
-        blobs: &BlobStore,
-        parent: Target,
-        origin: Pos,
-        actor: Actor,
-        label: &str,
-    ) -> Result<Vec<Transaction>, ContentError> {
-        if matches!(parent, Target::New(_)) {
-            return Err(ContentError::Malformed("parent is a new object"));
-        }
+    /// Puts this content into `w` at `frame`, as roots at `origin` plus their stored offsets, by edits `draft` makes: a
+    /// saved home's, built on this machine and never sent, so no limit on an entry's size holds. The blobs go into the
+    /// world's store. Every object's id is known before the first is made ([`Content::placed_ids`]).
+    ///
+    /// An object the world refuses is left out with what is under it, and everything else goes in under the id it would
+    /// have had: a link to one left out counts as empty. Then its scripts' components and rows go in, for the world to run
+    /// once they are built.
+    pub fn place(&self, w: &mut World, frame: Frame, origin: Pos, draft: &Draft) -> Placed {
         for bytes in self.blobs.values() {
-            blobs.put(bytes);
+            w.blobs().put(bytes);
         }
-        let mut out = Vec::new();
-        let mut tx = empty(&actor, label);
-        let mut size = 0usize;
-        let tops: Vec<u32> = self.tops().collect();
-        for (t, &top) in tops.iter().enumerate() {
-            let end = tops.get(t + 1).copied().unwrap_or(self.items.len() as u32);
-            // The group: this top-level object and its subtree, its new indices from 0.
-            let mut group = empty(&actor, label);
-            let mut map: BTreeMap<u32, u32> = BTreeMap::new();
-            for i in top..end {
-                let item = &self.items[i as usize];
-                let new = group.ops.len() as u32;
-                let p = match item.parent {
-                    None => parent,
-                    Some(q) => Target::New(*map.get(&q).ok_or(ContentError::Malformed("parent outside subtree"))?),
-                };
-                let mut rows = Vec::with_capacity(item.rows.len());
-                for (c, bytes) in &item.rows {
-                    let bytes =
-                        if i == top && *c == ComponentId::TRANSFORM { placed(bytes, origin)? } else { bytes.clone() };
-                    if let Some(desc) = registry.get(*c) {
-                        for (r, sim) in inline::row_blobs(desc, &bytes).unwrap_or_default() {
-                            if r.is_none() || group.blobs.contains(&r) {
-                                continue;
-                            }
-                            group.blobs.push(r);
-                            if inline::is_carried(&r, sim)
-                                && let Some(b) = blobs.get(&r)
-                            {
-                                group.inline.push(b.to_vec());
-                            }
-                        }
-                    }
-                    rows.push(Row { component: *c, instance: 0, bytes });
+        let batches = self.batches();
+        let ids = self.placed_ids(draft);
+        let id_of = |i: u32| ids.get(i as usize).copied();
+        let real = |id: ObjectId| item_at(id).and_then(id_of).unwrap_or(ObjectId::NONE);
+        let mut left = Vec::new();
+        for (k, batch) in batches.iter().enumerate() {
+            let at = |i: u32| (i - batch.start) as usize;
+            let own = &ids[batch.start as usize..batch.end as usize];
+            let mut out = vec![false; batch.len()];
+            let leave = |out: &mut [bool], left: &mut Vec<LeftOut>, item: u32, why: Reason| {
+                left.push(LeftOut { item, why });
+                out[at(item)] = true;
+                for i in item + 1..batch.end {
+                    out[at(i)] |= self.items[i as usize].parent.is_some_and(|p| out[at(p)]);
                 }
-                group.ops.push(Op::Create { new, parent: p, index: None, rows });
-                map.insert(i, new);
+            };
+            let mut rows: Vec<Vec<Row>> = Vec::with_capacity(batch.len());
+            for i in batch.clone() {
+                let it = &self.items[i as usize];
+                let mut raw = it.rows.clone();
+                each_row(&mut raw, |desc, row| relink(desc, row, real));
+                if it.parent.is_none()
+                    && let Some((_, t)) = raw.iter_mut().find(|r| r.0 == ComponentId::TRANSFORM)
+                {
+                    match placed(t, origin) {
+                        Ok(there) => *t = there,
+                        Err(_) => leave(&mut out, &mut left, i, Reason::OutOfRange),
+                    }
+                }
+                rows.push(raw.into_iter().map(|(component, bytes)| Row { component, instance: 0, bytes }).collect());
             }
-            let n = group.encode().len();
-            if n > MAX_EDIT_BYTES {
-                return Err(ContentError::TooLarge { item: top });
+            loop {
+                let made: Vec<u32> = batch.clone().filter(|&i| !out[at(i)]).collect();
+                if made.is_empty() {
+                    break;
+                }
+                let mut tx = empty();
+                tx.ops.extend(made.iter().map(|&i| Op::Create {
+                    new: i - batch.start,
+                    parent: self.items[i as usize].parent.map_or(Target::Root, |p| Target::New(p - batch.start)),
+                    index: None,
+                    rows: rows[at(i)].clone(),
+                }));
+                match w.apply_unsent(frame, &Draft { seq: draft.seq + k as u64, ..*draft }, &tx, own) {
+                    Ok(()) => break,
+                    Err((Some(op), why)) => leave(&mut out, &mut left, made[op as usize], why),
+                    // The world as a whole is over a limit: the last top-level object goes, until the rest fits.
+                    Err((None, why)) => {
+                        let last = made.iter().rev().find(|&&i| self.items[i as usize].parent.is_none());
+                        leave(&mut out, &mut left, *last.expect("a batch starts with a top"), why);
+                    }
+                }
             }
-            // A conservative running size: each group's own encoding, headers included.
-            if !tx.ops.is_empty() && size + n > MAX_EDIT_BYTES {
-                out.push(std::mem::replace(&mut tx, empty(&actor, label)));
-                size = 0;
-            }
-            let by = tx.ops.len() as u32;
-            append(&mut tx, shift(group, by));
-            size += n;
         }
-        if !tx.ops.is_empty() {
-            out.push(tx);
-        }
-        for t in &mut out {
-            t.blobs.sort();
-            t.blobs.dedup();
-            t.inline.sort_by_key(|b| BlobRef::of(b).hash);
-            t.inline.dedup();
-        }
-        Ok(out)
+        left.sort_by_key(|l| l.item);
+        let refused = self.scripts.put_into(w, id_of);
+        Placed { left, refused }
     }
 
-    /// Top-level object `top` (an index from [`Content::tops`]) with its subtree, as content of its own: the items
-    /// renumbered from 0, and only the blobs its rows reference (`registry` gives the rows' layouts; a row of a
-    /// component it lacks keeps none). `None` if `top` is not a top-level item.
-    pub fn subtree(&self, top: u32, registry: &Registry) -> Option<Content> {
-        if self.items.get(top as usize)?.parent.is_some() {
-            return None;
-        }
-        let end = self.tops().find(|&t| t > top).unwrap_or(self.items.len() as u32);
-        let mut out = Content::default();
-        for i in top..end {
-            let mut it = self.items[i as usize].clone();
-            it.parent = it.parent.map(|p| p - top);
-            self.blobs_into(&mut out, &it, registry);
-            out.items.push(it);
-        }
-        Some(out)
+    /// The ids [`Content::place`] gives the items with `draft`: the one each was saved with ([`Content::ids`]), or one
+    /// derived from `draft` and its place. A file can say anything: an id that is another item's before it, a home's
+    /// scenery's or the physics' own is as good as none.
+    pub(crate) fn placed_ids(&self, draft: &Draft) -> Vec<ObjectId> {
+        let mut taken: HashSet<ObjectId> = crate::preset::home::scenery_ids().into();
+        taken.extend([ObjectId::NONE, ObjectId::from_u128(u128::MAX)]);
+        let mut saved = self.ids.iter().copied().map(|id| Some(id).filter(|id| taken.insert(*id)));
+        let runs = self.batches().into_iter().zip(draft.seq..);
+        let derived = runs.flat_map(|(b, seq)| {
+            (0..b.end - b.start).map(move |k| ObjectId::created(draft.line, draft.author, draft.chain, seq, k))
+        });
+        derived.map(|d| saved.next().flatten().unwrap_or(d)).collect()
     }
 
-    /// Copies into `out` the blobs that `it`'s rows reference, a file's chunks with its manifest. A part of a file that isn't
-    /// in this content is counted there ([`Content::missing`]).
-    fn blobs_into(&self, out: &mut Content, it: &Item, registry: &Registry) {
+    /// The items in runs of whole top-level objects, each run about as large as an edit may be, or one object.
+    fn batches(&self) -> Vec<std::ops::Range<u32>> {
+        let ends: Vec<u32> = self.tops().skip(1).chain([self.items.len() as u32]).collect();
+        let mut out: Vec<std::ops::Range<u32>> = Vec::new();
+        let mut size = 0;
+        for (start, end) in self.tops().zip(ends) {
+            let n: usize = (start..end).flat_map(|i| &self.items[i as usize].rows).map(|r| r.1.len() + 32).sum();
+            match out.last_mut() {
+                Some(b) if size + n <= MAX_ROW_BYTES => (b.end, size) = (end, size + n),
+                _ => {
+                    out.push(start..end);
+                    size = n;
+                }
+            }
+        }
+        out
+    }
+
+    /// Top-level object `top` (an index from [`Content::tops`]) with its subtree, as content of its own, as `taker` may
+    /// have it ([`Content::kept_back`]): the items renumbered from 0, and only the blobs its rows reference. `None` if
+    /// `top` is not a top-level item.
+    pub fn subtree(&self, top: u32, taker: Option<MemberKey>) -> Option<Content> {
+        self.items.get(top as usize)?.parent.is_none().then(|| self.subtree_of(top, taker)).flatten()
+    }
+
+    /// Copies into `out` the blobs that `it`'s rows reference, a file's chunks with its manifest. A part of a file that
+    /// isn't in this content is counted there ([`Content::missing`]).
+    fn blobs_into(&self, out: &mut Content, it: &Item) {
         for (c, bytes) in &it.rows {
-            let refs = registry.get(*c).and_then(|d| inline::row_blobs(d, bytes)).unwrap_or_default();
-            for (r, _) in refs.into_iter().filter(|(r, _)| !r.is_none()) {
-                let Some(b) = self.blobs.get(&r.hash) else {
-                    out.missing += usize::from(holds_file(*c));
+            for n in content_desc(*c).map(|d| inline::named(d, bytes)).unwrap_or_default() {
+                let Some(b) = self.blobs.get(&n.r.hash) else {
+                    out.missing += usize::from(n.file);
                     continue;
                 };
-                out.blobs.insert(r.hash, b.clone());
-                let file = holds_file(*c).then(|| Manifest::decode(b, crate::file::MAX_FILE)).flatten();
+                out.blobs.insert(n.r.hash, b.clone());
+                let file = n.file.then(|| Manifest::decode(b, crate::file::MAX_FILE)).flatten();
                 for h in file.iter().flat_map(Manifest::chunks).map(|c| c.hash) {
                     match self.blobs.get(&h) {
                         Some(b) => drop(out.blobs.insert(h, b.clone())),
@@ -394,10 +636,11 @@ impl Content {
         }
     }
 
-    /// This content with every playing `Playback` at 0: equal for two saves of a world where only a song played on, so
-    /// such a save is no change (3.2).
+    /// This content with every playing `Playback` at 0 and no step count: equal for two saves of a world where only time
+    /// went on, so such a save is no change (3.2).
     pub fn at_rest(&self) -> Content {
         let mut c = self.clone();
+        c.steps = 0;
         for (_, row) in c.items.iter_mut().flat_map(|it| &mut it.rows).filter(|r| r.0 == ids::PLAYBACK) {
             if let Ok(p) = bytemuck::try_pod_read_unaligned::<Playback>(row)
                 && p.playing != 0
@@ -408,8 +651,11 @@ impl Content {
         c
     }
 
-    /// Whether any `Playback` in it is playing.
+    /// Whether time goes on in it: a `Playback` is playing, or it has a step count.
     pub fn plays(&self) -> bool {
+        if self.steps != 0 {
+            return true;
+        }
         let rows = self.items.iter().flat_map(|it| &it.rows).filter(|r| r.0 == ids::PLAYBACK);
         rows.filter_map(|r| bytemuck::try_pod_read_unaligned::<Playback>(&r.1).ok()).any(|p| p.playing != 0)
     }
@@ -418,26 +664,53 @@ impl Content {
     /// ([`Content::subtree`]'s rules): a nested item's transform is its [`Content::placement`], so it stands where it
     /// stood. What Take out and Add copy of one object inside a folder. `None` past the last item, or for a nested
     /// item whose placement leaves the range.
-    pub fn subtree_of(&self, item: u32, registry: &Registry) -> Option<Content> {
-        if self.items.get(item as usize)?.parent.is_none() {
-            return self.subtree(item, registry);
-        }
-        let placed = self.placement(item)?;
+    pub fn subtree_of(&self, item: u32, taker: Option<MemberKey>) -> Option<Content> {
+        let nested = self.items.get(item as usize)?.parent.is_some();
+        let placed = if nested { Some(self.placement(item)?) } else { None };
         let mut out = Content::default();
         let inside = self.subtree_items(item);
         for &i in &inside {
             let mut it = self.items[i as usize].clone();
             // Its parent's place in the copy; the item itself has none there.
             it.parent = it.parent.and_then(|p| inside.binary_search(&p).ok()).map(|p| p as u32);
-            if i == item {
+            if let Some(placed) = placed.filter(|_| i == item) {
                 it.rows.retain(|r| r.0 != ComponentId::TRANSFORM);
                 it.rows.push((ComponentId::TRANSFORM, bytemuck::bytes_of(&placed).to_vec()));
                 it.rows.sort_by_key(|r| r.0);
             }
-            self.blobs_into(&mut out, &it, registry);
+            self.blobs_into(&mut out, &it);
             out.items.push(it);
         }
+        let mut index: BTreeMap<ObjectId, u32> =
+            inside.iter().enumerate().map(|(k, &i)| (at_item(i), k as u32)).collect();
+        for m in out.materials_outside(&index) {
+            let Some(i) = item_at(m) else { continue };
+            let Some(uses) = self.row_of(i, ids::MATERIAL).and_then(material_rows) else { continue };
+            if let Some(owner) = self.protected_by(i).filter(|o| Some(*o) != taker) {
+                let name = self.item_view(i).map(|v| v.name).unwrap_or_default();
+                out.kept_back.push(KeptBack { name, owner });
+                continue;
+            }
+            let mut it = self.items[i as usize].clone();
+            it.rows.retain(|r| uses.contains(&r.0));
+            self.blobs_into(&mut out, &it);
+            index.insert(m, out.bring(it.rows));
+        }
+        out.point(&index);
+        out.skipped_rows = self.scripts.rows.iter().filter(|r| inside.binary_search(&r.0).is_ok()).count();
         Some(out)
+    }
+
+    /// The owner of the nearest `Protection` on item `item` or above it.
+    fn protected_by(&self, item: u32) -> Option<MemberKey> {
+        let mut at = Some(item);
+        while let Some(i) = at {
+            if let Some(b) = self.row_of(i, ids::PROTECTION) {
+                return bytemuck::try_pod_read_unaligned::<Protection>(b).ok().map(|p| p.owner);
+            }
+            at = self.items.get(i as usize)?.parent;
+        }
+        None
     }
 
     /// Item `item` and everything under it, as item indices in order. By their parents, not by their run: decoding only
@@ -507,7 +780,19 @@ impl Content {
     pub fn encode(&self) -> Vec<u8> {
         let mut w = Vec::new();
         w.extend_from_slice(MAGIC);
-        w.extend_from_slice(&VERSION.to_le_bytes());
+        let mut sections: Vec<(&str, Vec<u8>)> = Vec::new();
+        if !self.scripts.is_empty() {
+            sections.push((SCRIPTS, self.scripts.encode()));
+        }
+        if self.steps != 0 {
+            sections.push((STEPS, self.steps.to_le_bytes().to_vec()));
+        }
+        if !self.ids.is_empty() {
+            let ids = self.ids.iter().copied().chain(std::iter::repeat(ObjectId::NONE)).take(self.items.len());
+            sections.push((IDS, ids.flat_map(|id| id.to_u128().to_le_bytes()).collect()));
+        }
+        let version = if sections.is_empty() { WITHOUT_SECTIONS } else { VERSION };
+        w.extend_from_slice(&version.to_le_bytes());
         w.extend_from_slice(&[0; 32]);
         let table: BTreeMap<ComponentId, u64> = (self.items.iter().flat_map(|it| &it.rows))
             .filter_map(|r| {
@@ -537,6 +822,15 @@ impl Content {
             w.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
             w.extend_from_slice(bytes);
         }
+        if version == VERSION {
+            w.extend_from_slice(&(sections.len() as u64).to_le_bytes());
+        }
+        for (name, bytes) in &sections {
+            for b in [name.as_bytes(), bytes] {
+                w.extend_from_slice(&(b.len() as u64).to_le_bytes());
+                w.extend_from_slice(b);
+            }
+        }
         let hash = BlobRef::of(&w[HASHED_FROM..]).hash;
         w[HASHED_FROM - 32..HASHED_FROM].copy_from_slice(&hash);
         w
@@ -556,9 +850,10 @@ impl Content {
         if r.take(MAGIC.len()).ok_or(M("magic"))? != MAGIC {
             return Err(M("magic"));
         }
-        let table = match r.u16().ok_or(M("version"))? {
+        let version = r.u16().ok_or(M("version"))?;
+        let table = match version {
             1 => None,
-            VERSION => {
+            WITHOUT_SECTIONS..=VERSION => {
                 // Before the table is read: an unknown component in sound bytes is another build's, in damaged ones it is
                 // damage, and the home's older saves are tried.
                 let hash = r.take(32).ok_or(M("hash"))?;
@@ -570,7 +865,7 @@ impl Content {
             v if v > VERSION => return Err(ContentError::Newer(v)),
             _ => return Err(M("version")),
         };
-        let mut used = std::collections::BTreeSet::new();
+        let mut used = BTreeSet::new();
         let n = r.count(MAX_OBJECTS).ok_or(M("item count"))?;
         let mut items = Vec::with_capacity(n.min(4096));
         // Each top-level item is followed by its whole subtree: a parent is never before the latest top.
@@ -614,6 +909,12 @@ impl Content {
             }
             items.push(Item { parent, rows });
         }
+        let past = |to| item_at(to).is_none_or(|i| i as usize >= items.len());
+        for (c, row) in items.iter().flat_map(|it| &it.rows) {
+            if content_desc(*c).is_some_and(|d| links(d, row).any(past)) {
+                return Err(M("link"));
+            }
+        }
         if table.is_some_and(|t| t.len() != used.len()) {
             return Err(M("component table"));
         }
@@ -630,10 +931,72 @@ impl Content {
             last = Some(h);
             blobs.insert(h, b);
         }
+        let mut c = Content { items, blobs, ..Content::default() };
+        if version == VERSION {
+            c.sections(&mut r)?;
+        }
         if !r.0.is_empty() {
             return Err(M("trailing bytes"));
         }
-        Ok(Content { items, blobs, ..Content::default() })
+        Ok(c)
+    }
+}
+
+impl Content {
+    /// Reads the sections after the rest of format 3. One this build doesn't know, or whose bytes it can't read, is
+    /// another build's, since the whole's hash held: it is named and passed over.
+    fn sections(&mut self, r: &mut Rd) -> Result<(), ContentError> {
+        const M: ContentError = ContentError::Malformed("section");
+        for _ in 0..r.count(MAX_SECTIONS).ok_or(M)? {
+            let n = r.count(256).ok_or(M)?;
+            let name = std::str::from_utf8(r.take(n).ok_or(M)?).map_err(|_| M)?;
+            let n = r.count(usize::MAX).ok_or(M)?;
+            let bytes = r.take(n).ok_or(M)?;
+            let read = match name {
+                SCRIPTS if self.scripts.is_empty() => {
+                    let has = |b: &BlobRef| self.blobs.get(&b.hash).is_some_and(|x| x.len() as u64 == b.len);
+                    Scripts::decode(bytes, self.items.len(), has).map(|(s, bad)| {
+                        self.scripts = s;
+                        self.unread.extend(bad.iter().map(|i| format!("{SCRIPTS}, number {}", i + 1)));
+                    })
+                }
+                STEPS => bytes.try_into().ok().map(|b| self.steps = u64::from_le_bytes(b)),
+                IDS => (bytes.len() == 16 * self.items.len()).then(|| {
+                    let all = bytes.as_chunks::<16>().0.iter();
+                    self.set_ids(all.map(|b| ObjectId::from_u128(u128::from_le_bytes(*b))).collect());
+                }),
+                _ => None,
+            };
+            if read.is_none() {
+                self.unread.push(name.to_string());
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Item `i` as a link in content holds it: its place plus one, so none is the empty link.
+pub(crate) fn at_item(i: u32) -> ObjectId {
+    ObjectId::from_u128(u128::from(i) + 1)
+}
+
+/// The item a link in content names; `None` for an id no item has.
+pub(crate) fn item_at(id: ObjectId) -> Option<u32> {
+    u32::try_from(id.to_u128().checked_sub(1)?).ok()
+}
+
+/// The rows a material is, whose `Material` row is `row`: that and the inputs of the shader it uses.
+fn material_rows(row: &[u8]) -> Option<Vec<ComponentId>> {
+    let m: Material = bytemuck::try_pod_read_unaligned(row).ok()?;
+    Some(if m.shader == [0; 32] { vec![ids::MATERIAL, ids::STANDARD] } else { vec![ids::MATERIAL] })
+}
+
+/// Calls `f` on each row content has a description of.
+fn each_row(rows: &mut [(ComponentId, Vec<u8>)], mut f: impl FnMut(&pe_sim::ComponentDesc, &mut [u8])) {
+    for (c, row) in rows {
+        if let Some(desc) = content_desc(*c) {
+            f(desc, row);
+        }
     }
 }
 
@@ -787,13 +1150,23 @@ impl Content {
 
 impl crate::WorldSnapshot {
     /// [`Content::from_world`] of the world this snapshot shows (a running session's save, off the simulation thread).
-    pub fn content(&self, roots: &[ObjectId], origin: Pos) -> Result<Content, ContentError> {
-        Content::from_world(&self.world, roots, origin)
+    pub fn content(&self, roots: &[ObjectId], origin: Pos, taker: Option<MemberKey>) -> Result<Content, ContentError> {
+        Content::from_world(&self.world, roots, origin, taker)
+    }
+
+    /// [`Content::whole`] of the world this snapshot shows.
+    pub fn whole_content(
+        &self,
+        roots: &[ObjectId],
+        origin: Pos,
+        taker: Option<MemberKey>,
+    ) -> Result<Content, ContentError> {
+        Content::whole(&self.world, roots, origin, taker)
     }
 
     /// (The domain browsing services, phase 1b) [`Content::object_from_world`] of the world this snapshot shows.
-    pub fn object_content(&self, id: ObjectId, origin: Pos) -> Result<Content, ContentError> {
-        Content::object_from_world(&self.world, id, origin)
+    pub fn object_content(&self, id: ObjectId, origin: Pos, taker: Option<MemberKey>) -> Result<Content, ContentError> {
+        Content::object_from_world(&self.world, id, origin, taker)
     }
 
     /// (Q6) [`Content::shape_in_world`] of the world this snapshot shows: what a copy of `root` would hold, read
@@ -802,7 +1175,7 @@ impl crate::WorldSnapshot {
         Content::shape_in_world(&self.world, root)
     }
 
-    /// The objects whose content rows, or whose place in the tree, differ between `then` and now, two states of one
+    /// The objects whose content rows, per-player settings or place in the tree differ between `then` and now, two states of one
     /// world: made, changed or gone. Players' bodies and hands aren't content, nor what is under them, so a player who
     /// only moves changes nothing here. It costs what was written between the two, not the home's size. An object is
     /// listed too often rather than too seldom: a neighbour in the list of roots is in its `Node`.
@@ -810,6 +1183,9 @@ impl crate::WorldSnapshot {
         let (new, old) = (self.world.store(), then.world.store());
         let skip = [ids::BODY_STATE];
         let mut out: BTreeSet<ObjectId> = new.changed_since(&old.keep_rows(&skip), &skip).into_iter().collect();
+        if !std::sync::Arc::ptr_eq(&self.world.per_player, &then.world.per_player) {
+            out.extend(self.world.per_player.modes.changed_objects(&then.world.per_player.modes));
+        }
         // Content now or then: not in the tree of a player's body or hand, as `World::content_roots` has it.
         let members = |s: &SimStore| -> BTreeSet<ObjectId> {
             s.rows(ids::HAND).chain(s.rows(ids::PLAYER)).map(|(x, _)| root_of(s, x)).collect()
@@ -849,7 +1225,8 @@ impl World {
 pub(crate) type Rows = Vec<(ComponentId, Vec<u8>)>;
 
 /// The rows of one object as content has them, in ascending component order, and how many a script's component has, which
-/// content doesn't keep yet. `top`: it stands at the top, its place relative to that origin.
+/// content doesn't keep yet. What the runner keeps for a script ([`is_kept_for_it`]) is no loss and isn't counted. `top`:
+/// it stands at the top, its place relative to that origin.
 pub(crate) fn object_rows(world: &World, x: ObjectId, top: Option<Pos>) -> Result<(Rows, usize), ContentError> {
     let store = world.store();
     let (mut rows, mut skipped) = (Vec::new(), 0);
@@ -857,7 +1234,7 @@ pub(crate) fn object_rows(world: &World, x: ObjectId, top: Option<Pos>) -> Resul
         let id = desc.id();
         let Some(row) = store.get_raw(id, x) else { continue };
         if id.0 >= ComponentId::FIRST_USER {
-            skipped += 1;
+            skipped += usize::from(!is_kept_for_it(desc.name()));
             continue;
         }
         let row = match top {
@@ -887,12 +1264,12 @@ pub(crate) fn blobs_of<B: AsRef<[u8]>>(
     get: impl Fn(&BlobRef) -> Option<B>,
 ) -> Vec<(BlobRef, bool)> {
     let mut out = Vec::new();
-    for (r, sim) in inline::row_blobs(desc, row).unwrap_or_default().into_iter().filter(|(r, _)| !r.is_none()) {
-        out.push((r, sim));
-        if holds_file(desc.id())
-            && let Some(m) = get(&r).and_then(|b| Manifest::decode(b.as_ref(), crate::file::MAX_FILE))
+    for b in inline::named(desc, row) {
+        out.push((b.r, b.sim));
+        if b.file
+            && let Some(m) = get(&b.r).and_then(|x| Manifest::decode(x.as_ref(), crate::file::MAX_FILE))
         {
-            out.extend(m.chunks().map(|c| (c, sim)));
+            out.extend(m.chunks().map(|c| (c, b.sim)));
         }
     }
     out
@@ -936,35 +1313,15 @@ fn placed(row: &[u8], origin: Pos) -> Result<Vec<u8>, ContentError> {
     Ok(bytemuck::bytes_of(&Transform { chunk: p.chunk, pos: p.pos, ..t }).to_vec())
 }
 
-fn empty(actor: &Actor, label: &str) -> Transaction {
+fn empty() -> Transaction {
     Transaction {
-        actor: actor.clone(),
-        label: Some(label.chars().take(crate::edit::MAX_LABEL).collect()),
+        actor: Actor::Person,
+        label: None,
         preconditions: Vec::new(),
         ops: Vec::new(),
         blobs: Vec::new(),
         inline: Vec::new(),
     }
-}
-
-/// `b`'s ops and blobs after `t`'s (`b`'s new indices must already follow `t`'s).
-fn append(t: &mut Transaction, b: Transaction) {
-    t.ops.extend(b.ops);
-    t.blobs.extend(b.blobs);
-    t.inline.extend(b.inline);
-}
-
-/// `t` with every new index and every `New` target moved up by `by` (the caller's parent is never `New`).
-fn shift(mut t: Transaction, by: u32) -> Transaction {
-    for op in &mut t.ops {
-        if let Op::Create { new, parent, .. } = op {
-            *new += by;
-            if let Target::New(k) = parent {
-                *k += by;
-            }
-        }
-    }
-    t
 }
 
 /// Checked reading of saved bytes ([`crate::savelog`] reads with it too).
@@ -989,10 +1346,10 @@ impl<'a> Rd<'a> {
         Some(u128::from_le_bytes(self.take(16)?.try_into().ok()?))
     }
     /// Format 2's component table: the components it names, each one this build reads as written.
-    fn table(&mut self) -> Result<std::collections::BTreeSet<ComponentId>, ContentError> {
+    fn table(&mut self) -> Result<BTreeSet<ComponentId>, ContentError> {
         const M: ContentError = ContentError::Malformed("component table");
         let n = self.count(MAX_ROWS).ok_or(M)?;
-        let mut t = std::collections::BTreeSet::new();
+        let mut t = BTreeSet::new();
         for _ in 0..n {
             let c = ComponentId(self.u128().ok_or(M)?);
             let hash = u64::from_le_bytes(self.take(8).and_then(|b| b.try_into().ok()).ok_or(M)?);

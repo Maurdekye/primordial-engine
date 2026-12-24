@@ -2,7 +2,8 @@
 //! submits, with this API's versions as `ObjectVersion` preconditions and each `Copy` carrying the size resolved.
 //!
 //! Mapped: the preconditions, `delete`, `reparent`, `duplicate`, `set` of plain fields encoded through the schema
-//! (numbers, bools, object refs, member keys, entry ids, hashes, and fixed-length lists of them), `add` (a whole row:
+//! (numbers, bools, object refs, member keys, entry ids, hashes, and fixed-length lists of them; a link to an object the
+//! change makes is a `SetLink`), `add` (a whole row:
 //! zeros, then the fields given), `remove` on an existing object's row (by its instance tag), and `create`: a
 //! `Name` row (its text a blob, returned for the store) and whole component rows, or, from a template, a `Copy` of
 //! it, then the name and per-field sets on the copy. Not yet: blob fields, `Transform.position` (converted op by op
@@ -122,12 +123,13 @@ fn encode_one(kind: FieldKind, v: &Json) -> Result<Vec<u8>, &'static str> {
     })
 }
 
-/// `Component.field` = `v` as pe-world's `SetField` on `id`.
 /// The component names on one target object: the frame's names and the scripts attached to it, those an earlier op of
 /// this change attaches or detaches included (`crate::names`; ruling).
 struct On<'a> {
     names: &'a Names,
     attached: Vec<pe_world::script::AssetId>,
+    /// The change itself, whose `$name`s a link may hold.
+    change: &'a Resolved,
 }
 
 impl On<'_> {
@@ -135,6 +137,21 @@ impl On<'_> {
     fn desc<'s>(&self, snap: &'s WorldSnapshot, name: &str) -> Result<&'s pe_sim::ComponentDesc, String> {
         let c = self.names.resolve_on(&self.attached, name).map_err(|e| e.message(name))?;
         snap.component_desc(c).ok_or_else(|| format!("There is no component {name:?}."))
+    }
+
+    /// What the text of a link names: an object by id, or one this change makes by its `$name`, before or after the op
+    /// (world-model.md 7.1: `SetLink`). `None`: neither.
+    fn link(&self, text: &str) -> Option<Result<Target, (RefusalCode, String)>> {
+        if !text.starts_with('$') {
+            return ObjectId::parse(text).map(|o| Ok(Target::Existing(o.into())));
+        }
+        Some(match self.change.refs.get(text) {
+            Some(k) => Ok(Target::New(*k)),
+            None if self.change.script_refs.contains_key(text) => {
+                Err((RefusalCode::Invalid, format!("{text} is a script this change creates, not an object.")))
+            }
+            None => Err((RefusalCode::InChange, format!("it names {text}, which this change doesn't create."))),
+        })
     }
 
     /// Whether `key` is the engine's `Name.text`, which takes the name as a string (api.md 5.3).
@@ -156,11 +173,29 @@ impl On<'_> {
     }
 }
 
+/// What a link's field takes, for its refusals and its schema: `a Texture2D: `, or empty for a link that doesn't say
+/// (world-model.md 3.6a).
+pub(crate) fn takes(f: &pe_sim::FieldDesc) -> String {
+    f.link.map_or_else(String::new, |t| format!("a {}: ", t.name()))
+}
+
+/// How a link to an object is given, and which component the object needs, if the field says.
+pub(crate) fn link_value(f: &pe_sim::FieldDesc) -> String {
+    let with = f.link.map_or_else(String::new, |t| format!(" with a {}", t.name()));
+    format!("the id (o:...) of an object{with}, the $name of one this change makes, or null")
+}
+
 /// A blob field's value (see [`set_field`]): its reference and bytes, or why not.
-fn blob_value(snap: &WorldSnapshot, key: &str, v: &Json) -> Result<(BlobRef, std::sync::Arc<[u8]>), String> {
+fn blob_value(
+    snap: &WorldSnapshot,
+    key: &str,
+    f: &pe_sim::FieldDesc,
+    v: &Json,
+) -> Result<(BlobRef, std::sync::Arc<[u8]>), String> {
     let shapes = || {
         format!(
-            "{key} takes {{\"bytes\": base64}}, {{\"hash\": hex, \"len\": n}} for a blob this machine holds, or null."
+            "{key} takes {}{{\"bytes\": base64}}, {{\"hash\": hex, \"len\": n}} for a blob this machine holds, or null.",
+            takes(f)
         )
     };
     let Some(o) = v.as_object() else { return Err(shapes()) };
@@ -265,6 +300,8 @@ impl Carry {
 /// MiB less a `Have`'s 42-byte header, so every blob a change names can be fetched.
 pub const BLOB_MAX: usize = 16 * 1024 * 1024 - 42;
 
+/// `Component.field` = `v` as pe-world's `SetField` on `id`, or, where `v` names an object this change makes, one
+/// `SetLink` for each of the field's links.
 fn set_field(
     snap: &WorldSnapshot,
     on: &On,
@@ -273,7 +310,7 @@ fn set_field(
     key: &str,
     v: &Json,
     carry: &mut Carry,
-) -> Result<Op, Unmapped> {
+) -> Result<Vec<Op>, Unmapped> {
     let bad = |message: String| {
         let mut f = refusal(RefusalCode::Invalid, message);
         f.op = Some(i as u32);
@@ -325,34 +362,60 @@ fn set_field(
             return Err(bad(format!("{key} is a list of blobs, which the API can't set yet; give null for none.")));
         } else {
             let sim = f.kind == FieldKind::SimBlobRef;
-            let (r, bytes) = blob_value(snap, key, v).map_err(bad)?;
+            let (r, bytes) = blob_value(snap, key, f, v).map_err(bad)?;
             carry.add(r, &bytes, sim);
             let mut value = r.hash.to_vec();
             value.extend_from_slice(&r.len.to_le_bytes());
             value
         };
-        return Ok(Op::SetField { id, component: desc.id(), instance: 0, field: index as u16, value });
+        return Ok(vec![Op::SetField { id, component: desc.id(), instance: 0, field: index as u16, value }]);
     }
     // A colour field takes a colour, never a bare list (api.md 4.4; ruling).
     if f.color.is_some() {
         let c = crate::colour::encode(v, f.count as usize).map_err(|why| bad(format!("{key}: {why}")))?;
         let value = c.iter().flat_map(|x| x.to_le_bytes()).collect();
-        return Ok(Op::SetField { id, component: desc.id(), instance: 0, field: index as u16, value });
+        return Ok(vec![Op::SetField { id, component: desc.id(), instance: 0, field: index as u16, value }]);
     }
     let items: Vec<&Json> = match (f.count, v) {
         (1, v) => vec![v],
         (n, Json::Array(a)) if a.len() == n as usize => a.iter().collect(),
         (n, _) => return Err(bad(format!("{key} takes a list of {n} values."))),
     };
+    // A row's bytes can't say "the object this change makes", so a field that names one is set link by link, all of its
+    // links alike: none of them is then written twice.
+    if f.kind == FieldKind::ObjectRef && items.iter().any(|v| v.as_str().is_some_and(|s| s.starts_with('$'))) {
+        let (component, field) = (desc.id(), index as u16);
+        return (0u32..)
+            .zip(items)
+            .map(|(element, v)| {
+                let to = match v {
+                    Json::Null => Target::Root,
+                    v => (v.as_str().and_then(|s| on.link(s)))
+                        .ok_or_else(|| bad(format!("{key} takes {}.", link_value(f))))?
+                        .map_err(|(code, why)| {
+                            let mut f = bad(format!("{key}: {why}"));
+                            if let Unmapped::Refused(r) = &mut f {
+                                r.code = code;
+                            }
+                            f
+                        })?,
+                };
+                Ok(Op::SetLink { id, component, instance: 0, field, element, to })
+            })
+            .collect();
+    }
     let mut bytes = Vec::with_capacity(f.kind.size() as usize * items.len());
     for it in items {
         match encode_one(f.kind, it) {
             Ok(b) => bytes.extend(b),
             Err("not yet") => return Err(not_yet(i, &format!("setting {key} (a blob or position field)"))),
+            Err(_) if f.kind == FieldKind::ObjectRef => {
+                return Err(bad(format!("{key} takes {}.", link_value(f))));
+            }
             Err(want) => return Err(bad(format!("{key} takes {want}."))),
         }
     }
-    Ok(Op::SetField { id, component: desc.id(), instance: 0, field: index as u16, value: bytes })
+    Ok(vec![Op::SetField { id, component: desc.id(), instance: 0, field: index as u16, value: bytes }])
 }
 
 /// What earlier ops of the same change do to placements, so a position is never converted against a frame they
@@ -611,7 +674,8 @@ fn already_has(view: &WorldView, op: u32, hit: &[Obj], component: &str, c: pe_si
     f
 }
 
-/// A whole row of `component` for `t`: zeros, then each given field encoded at its offset.
+/// A whole row of `component` for `t`: zeros, then each given field encoded at its offset; and the links to objects this
+/// change makes, which are empty in the row and set by their own ops after it.
 fn whole_row(
     snap: &WorldSnapshot,
     on: &On,
@@ -620,7 +684,7 @@ fn whole_row(
     component: &str,
     fields: &BTreeMap<String, Json>,
     carry: &mut Carry,
-) -> Result<Row, Unmapped> {
+) -> Result<(Row, Vec<Op>), Unmapped> {
     let desc = on.desc(snap, component).map_err(|m| {
         let mut f = refusal(RefusalCode::Invalid, m);
         f.op = Some(i as u32);
@@ -629,10 +693,15 @@ fn whole_row(
     if desc.id() == pe_sim::ComponentId::TRANSFORM {
         return Err(not_yet(i, "a Transform row in an add or create"));
     }
-    let mut writes = Vec::with_capacity(fields.len());
+    let (mut writes, mut links) = (Vec::with_capacity(fields.len()), vec![]);
     for (k, v) in fields {
-        if let Op::SetField { field, value, .. } = set_field(snap, on, i, t, &format!("{component}.{k}"), v, carry)? {
-            writes.push((desc.fields()[field as usize].offset as usize, value));
+        for op in set_field(snap, on, i, t, &format!("{component}.{k}"), v, carry)? {
+            match op {
+                Op::SetField { field, value, .. } => {
+                    writes.push((desc.fields()[field as usize].offset as usize, value));
+                }
+                link => links.push(link),
+            }
         }
     }
     let put = |mut bytes: Vec<u8>| {
@@ -655,7 +724,7 @@ fn whole_row(
     } else if desc.id() == ids::SHAPE && bytes.len() == std::mem::size_of::<Shape>() {
         bytes = put(bytemuck::bytes_of(&Shape { density: Shape::DEFAULT_DENSITY, ..Shape::default() }).to_vec());
     }
-    Ok(Row { component: desc.id(), instance: 0, bytes })
+    Ok((Row { component: desc.id(), instance: 0, bytes }, links))
 }
 
 /// One object this change makes, for the physics default (api.md 5.3, `pe_world::default_body`).
@@ -892,29 +961,23 @@ fn refused_next(op: u32, message: &str, next: &str) -> Unmapped {
     Unmapped::Refused(f)
 }
 
-/// The tag of `script`'s active version, which attach and detach write (world-model.md 7.9; ruling),
-/// or why there is none: a script this change commits, or a pending first version, isn't active yet; a voided first
-/// version has nothing to wait for.
-fn active_tag(snap: &WorldSnapshot, script: &Script, op: u32) -> Result<(pe_sim::ComponentId, [u8; 32]), Unmapped> {
+/// The tag of `script`, which attach and detach write (world-model.md 7.9; ruling): its active version's or, while none
+/// runs, its idle entry's (logic.md 6.2c). Or why there is none: a voided first version has nothing to wait for.
+fn tag_of(snap: &WorldSnapshot, script: &Script, op: u32) -> Result<(pe_sim::ComponentId, [u8; 32]), Unmapped> {
     let a = match script {
+        // One this change adds is attached by its own `code` op's tag; without that op it names nothing.
         Script::New(_) => {
             return Err(refused_at(
                 op,
-                RefusalCode::NotReady,
-                "Nothing was submitted. A new script can't be attached in the same change: commit it without `attach`, then attach it once its `mine` item says `activated`."
-                    .into(),
+                RefusalCode::Invalid,
+                "This change doesn't add that script before this.".into(),
             ));
         }
         Script::Existing(a) => a,
     };
-    let Some(m) = snap.modules().get(a) else {
+    let row = snap.modules().get(a).map(|m| (m.v(), &m.components));
+    let Some((v, components)) = row.or_else(|| snap.idle_scripts().get(a).map(|i| (i.v(), &i.components))) else {
         return Err(match snap.pending().get(a) {
-            Some(p) if p.void.is_none() => refused_at(
-                op,
-                RefusalCode::NotReady,
-                "Nothing was submitted. The script's first version isn't active yet: attach it once its `mine` item says `activated`."
-                    .into(),
-            ),
             Some(_) => refused_at(
                 op,
                 RefusalCode::Invalid,
@@ -923,24 +986,33 @@ fn active_tag(snap: &WorldSnapshot, script: &Script, op: u32) -> Result<(pe_sim:
             None => refused_at(op, RefusalCode::NotFound, format!("There's no script {}.", asset_text(a))),
         });
     };
-    let tag = pe_world::script::script_component_id(&m.v(), pe_world::script::TAG_NAME, vec![])
-        .filter(|c| m.components.contains(c))
+    let tag = pe_world::script::script_component_id(&v, pe_world::script::TAG_NAME, vec![])
+        .filter(|c| components.contains(c))
         .ok_or_else(|| {
             Unmapped::Failed(ApiError::new(ErrorCode::Internal, "The script's tag isn't in its version."))
         })?;
     Ok((tag, *a))
 }
 
+/// Whether the world holds `a`'s data for some version: a running one, or an idle entry's.
+fn has_data(snap: &WorldSnapshot, a: &pe_world::script::AssetId) -> bool {
+    snap.modules().contains_key(a) || snap.idle_scripts().contains_key(a)
+}
+
 /// The refusals of a change's script ops that need no build, run before `apply` builds (a build can take up to the
-/// 15 s margin): an unknown script, a new one in a domain that has no room for it, or an attach or detach with no active
-/// version to tag.
-pub fn precheck_scripts(r: &Resolved, snap: &WorldSnapshot) -> Result<(), Unmapped> {
+/// 15 s margin): any while the domain's scripts are held back, an unknown script, a new one in a domain that has no room for it, or an attach or detach with no
+/// version to tag, in the world or from a `code` op before it.
+pub fn precheck_scripts(r: &Resolved, snap: &WorldSnapshot, by: pe_core::MemberKey) -> Result<(), Unmapped> {
+    // The script a `code` op of this change commits while the world holds no data of it: its own tag is the one to write.
+    let mut first: Option<Script> = None;
     for (i, op) in r.ops.iter().enumerate() {
         let at = r.op_of.get(i).copied().unwrap_or(i as u32);
         match op {
-            ROp::Code { script: Script::Existing(a), .. }
-                if !snap.modules().contains_key(a) && !snap.pending().contains_key(a) =>
-            {
+            ROp::Code { .. } if snap.scripts_held().is_some() => {
+                let admin = snap.perms(by).is_some_and(|p| p & pe_world::perm::ADMIN != 0);
+                return Err(Unmapped::Refused(Box::new(crate::outcome::scripts_held(Some(at), Some(admin)))));
+            }
+            ROp::Code { script: Script::Existing(a), .. } if !snap.knows_script(a) => {
                 return Err(refused_at(at, RefusalCode::NotFound, format!("There's no script {}.", asset_text(a))));
             }
             ROp::Code { script, .. } => {
@@ -952,9 +1024,13 @@ pub fn precheck_scripts(r: &Resolved, snap: &WorldSnapshot) -> Result<(), Unmapp
                     let limit = pe_world::script::MAX_SCRIPTS as u32;
                     return Err(Unmapped::Refused(Box::new(crate::outcome::too_many_scripts(Some(at), limit))));
                 }
+                if known.is_none_or(|a| !has_data(snap, a)) {
+                    first = Some(*script);
+                }
             }
+            ROp::Tag { script, on: true, .. } if first == Some(*script) => {}
             ROp::Tag { script, .. } => {
-                active_tag(snap, script, at)?;
+                tag_of(snap, script, at)?;
             }
             _ => {}
         }
@@ -999,8 +1075,9 @@ pub fn to_world_built(
             .push(Precondition::ObjectVersion { id: (*id).into(), is: version(v).map_err(Unmapped::Refused)? });
     }
     let mut ops = Vec::with_capacity(r.ops.len());
-    // The script this change commits as a local one, with its version's tag (logic.md 7.5).
-    let mut local_tag: Option<(Script, pe_sim::ComponentId)> = None;
+    // The script this change commits, with its version's tag, when what the change attaches later carries that one: a
+    // local version is current at once (logic.md 7.5), and a first version's components take tags while it waits (6.2c).
+    let mut own_tag: Option<(Script, pe_sim::ComponentId)> = None;
     let mut op_of: Vec<u32> = Vec::with_capacity(r.ops.len());
     let mut prev = 0u32;
     let mut dirty = Dirty::default();
@@ -1039,7 +1116,7 @@ pub fn to_world_built(
                 attached.push(*a);
             }
         }
-        On { names, attached }
+        On { names, attached, change: r }
     };
     for (i, op) in r.ops.iter().enumerate() {
         // What the previous op did to placements and attachments (done here, so `continue` arms count too).
@@ -1099,7 +1176,7 @@ pub fn to_world_built(
                         };
                         ops.extend(set_position(&view, snap, i, target(*t), place, v, &dirty)?);
                     } else {
-                        ops.push(set_field(snap, &on, i, target(*t), k, v, &mut carry)?);
+                        ops.extend(set_field(snap, &on, i, target(*t), k, v, &mut carry)?);
                     }
                 }
                 continue;
@@ -1161,14 +1238,16 @@ pub fn to_world_built(
                         // A Transform starts at the parent's origin (a root's at the world's), and its fields are
                         // then written as on any object, so a position can be given in any frame (api.md 5.3).
                         let mut rows = vec![name_row];
-                        let mut writes = vec![];
+                        let (mut writes, mut links) = (vec![], vec![]);
                         for (c, fields) in components {
                             if on.desc(snap, c).is_ok_and(|d| d.id() == pe_sim::ComponentId::TRANSFORM) {
                                 let bytes = bytemuck::bytes_of(&pe_sim::Transform::IDENTITY).to_vec();
                                 rows.push(Row { component: pe_sim::ComponentId::TRANSFORM, instance: 0, bytes });
                                 writes.push((c, fields));
                             } else {
-                                rows.push(whole_row(snap, &on, i, me, c, fields, &mut carry)?);
+                                let (row, l) = whole_row(snap, &on, i, me, c, fields, &mut carry)?;
+                                rows.push(row);
+                                links.extend(l);
                             }
                         }
                         for r in &rows {
@@ -1183,6 +1262,7 @@ pub fn to_world_built(
                         let (name, op) = (name.clone(), prev);
                         made.push(MadeObj { new: *new, parent: target(*parent), name, op, shape, said });
                         ops.push(Op::Create { new: *new, parent: target(*parent), index: None, rows });
+                        ops.extend(links);
                         writes
                     }
                     Some(tpl) => {
@@ -1209,7 +1289,7 @@ pub fn to_world_built(
                             };
                             ops.extend(set_position(&view, snap, i, me, place, v, &dirty)?);
                         } else {
-                            ops.push(set_field(snap, &on, i, me, &key, v, &mut carry)?);
+                            ops.extend(set_field(snap, &on, i, me, &key, v, &mut carry)?);
                         }
                     }
                 }
@@ -1243,7 +1323,9 @@ pub fn to_world_built(
                         // A domain's settings (its `World settings` root's rows) are its own and no object a player
                         // carries: none comes in with content, said before the component check, which a domain
                         // without them would answer in component numbers (the coordinator's ruling 12-17).
-                        if pe_world::components::ids::SETTINGS.contains(c) {
+                        // The invited list is on that root too. It isn't one of `SETTINGS`, since it is never there alone.
+                        use pe_world::components::ids::{INVITED, SETTINGS};
+                        if SETTINGS.contains(c) || *c == INVITED {
                             return Err(refused_at(
                                 prev,
                                 RefusalCode::Invalid,
@@ -1380,7 +1462,7 @@ pub fn to_world_built(
                             };
                             ops.extend(set_position(&view, snap, i, me, place, v, &dirty)?);
                         } else {
-                            ops.push(set_field(snap, &on, i, me, &key, v, &mut carry)?);
+                            ops.extend(set_field(snap, &on, i, me, &key, v, &mut carry)?);
                         }
                     }
                 }
@@ -1415,7 +1497,7 @@ pub fn to_world_built(
                     }
                     return Err(Unmapped::Refused(already_has(&view, prev, &hit, component, c)));
                 }
-                let row = whole_row(snap, &on, i, target(*t), component, fields, &mut carry)?;
+                let (row, links) = whole_row(snap, &on, i, target(*t), component, fields, &mut carry)?;
                 // A Shape or Body added to an object made in this change counts for the physics default as if the
                 // create had given it (api.md 5.3).
                 if let Obj::New(k) = t
@@ -1461,7 +1543,14 @@ pub fn to_world_built(
                             ),
                         };
                         for (k, b) in &before {
-                            let a = after.get(k).cloned().unwrap_or(Json::Null);
+                            // A field with a link to an object this change makes shows as it was given.
+                            let given = links.iter().any(|l| match l {
+                                Op::SetLink { field, .. } => {
+                                    snap.component_desc(c).is_some_and(|d| d.fields()[usize::from(*field)].name == *k)
+                                }
+                                _ => false,
+                            });
+                            let a = if given { fields.get(k) } else { after.get(k) }.cloned().unwrap_or(Json::Null);
                             if a != *b {
                                 replaced.push(FieldDiff {
                                     id: id.clone(),
@@ -1476,7 +1565,9 @@ pub fn to_world_built(
                 if let Some(k) = tkey(target(*t)) {
                     rows_now.insert((k, c), true);
                 }
-                Op::SetRow { id: target(*t), row }
+                ops.push(Op::SetRow { id: target(*t), row });
+                ops.extend(links);
+                continue;
             }
             ROp::Remove { target: t, component } => {
                 let Obj::Existing(o) = t else { return Err(not_yet(i, "removing a row this change adds")) };
@@ -1514,7 +1605,7 @@ pub fn to_world_built(
                     Script::New(k) => (AssetTarget::New(*k), None),
                     Script::Existing(a) => {
                         let current = snap.modules().get(a).map(|m| m.version);
-                        if current.is_none() && !snap.pending().contains_key(a) {
+                        if !snap.knows_script(a) {
                             return Err(refused(
                                 prev,
                                 RefusalCode::NotFound,
@@ -1548,29 +1639,46 @@ pub fn to_world_built(
                 ops.push(Op::Register { components: b.components.clone(), modes: b.modes.clone() });
                 let v = pe_core::Hash(pe_world::BlobRef::of(&archive).hash);
                 let commit = Op::commit_script(target, base, archive.into(), b.toolchain, b.sdk, b.module, 0);
-                if b.local {
-                    local_tag = Some((*script, pe_world::script::tag_desc(&v).id()));
+                let first = !matches!(script, Script::Existing(a) if has_data(snap, a));
+                if b.local || first {
+                    own_tag = Some((*script, pe_world::script::tag_desc(&v).id()));
                 }
                 ops.push(if b.local { commit.as_local() } else { commit });
                 continue;
             }
+            ROp::RemoveScript { script, if_version } => {
+                if !snap.has_script(script) {
+                    let message = if snap.knows_script(script) {
+                        "This script was already removed from the domain.".into()
+                    } else {
+                        format!("There's no script {}.", asset_text(script))
+                    };
+                    return Err(refused(prev, RefusalCode::NotFound, message));
+                }
+                let base = match if_version {
+                    Some(v) => version(v).map_err(Unmapped::Refused)?,
+                    None => crate::removal::version_to_name(snap, script).ok_or_else(|| {
+                        Unmapped::Failed(ApiError::new(ErrorCode::Internal, "The script has no version."))
+                    })?,
+                };
+                Op::RemoveScript { script: *script, base }
+            }
             ROp::Tag { script, target: t, on } => {
-                // A local version is current from its own commit, so what this change attaches carries its tag. (A new
-                // script is attached by a later change, local or not: `precheck_scripts` refuses it before any build.)
-                if let Some((_, tag)) = local_tag.filter(|(s, _)| *on && s == script) {
+                if let Some((_, tag)) = own_tag.filter(|(s, _)| *on && s == script) {
                     ops.push(Op::SetRow { id: target(*t), row: Row { component: tag, instance: 0, bytes: vec![] } });
                     continue;
                 }
-                // Its re-key has already moved the old tag's rows, so a detach here would find none to remove.
-                if local_tag.is_some_and(|(s, _)| s == *script) {
+                // A local version's re-key has already moved the old tag's rows, so a detach here would find none to
+                // remove, and a script's first version is on nothing yet.
+                if own_tag.is_some_and(|(s, _)| s == *script) {
                     return Err(refused_next(
                         prev,
-                        "The `code` op before this makes the script's new, local version current at once, so this \
-                         detach would remove nothing.",
+                        "The `code` op before this gives the script a version that is on no object yet, so this detach \
+                         would remove nothing.",
                         "Put the detach before the `code` op, or in a change of its own.",
                     ));
                 }
-                let (tag, a) = active_tag(snap, script, prev)?;
+                let (tag, a) = tag_of(snap, script, prev)?;
                 if *on {
                     Op::SetRow { id: target(*t), row: Row { component: tag, instance: 0, bytes: vec![] } }
                 } else {
@@ -2267,12 +2375,14 @@ mod tests {
         assert_eq!(code, RefusalCode::Invalid);
         assert!(msg.contains("lower-case hex") && !msg.contains("Malformed"), "words, not Debug: {msg}");
 
-        // (12-17, the coordinator's ruling) A domain's settings (`World settings`: its Limits or Access row) never come
-        // in with content, said in words rather than as a component this domain lacks.
-        use pe_world::components::{Access, Limits, ids};
+        // (12-17, the coordinator's ruling) A domain's settings (`World settings`: its Limits, Access or Invited row)
+        // never come in with content, said in words rather than as a component this domain lacks. Red for Invited without
+        // its own check: "no component #12".
+        use pe_world::components::{Access, Invited, Limits, ids};
         for (c, bytes) in [
             (ids::LIMITS, bytemuck::bytes_of(&Limits { max_shapes: 900 }).to_vec()),
             (ids::ACCESS, bytemuck::bytes_of(&Access::default()).to_vec()),
+            (ids::INVITED, bytemuck::bytes_of(&<Invited as bytemuck::Zeroable>::zeroed()).to_vec()),
         ] {
             let mut b = Builder::default();
             b.top(
@@ -2507,6 +2617,60 @@ mod tests {
         assert_eq!(encode_one(FieldKind::U16, &json!(70_000)), Err("an integer in the field's range"));
         assert_eq!(encode_one(FieldKind::F32, &json!(1e300)), Err("a number within f32's range"));
         assert_eq!(encode_one(FieldKind::I8, &json!(-128)).unwrap(), [0x80]);
+    }
+
+    /// A `$name` in a link field is the object this change makes, made before the op or after it, in a `create`'s
+    /// components, a `set` and an `add`; the row itself holds no made-up id. An id alone stays a plain write.
+    #[test]
+    fn a_link_may_name_an_object_the_change_makes() {
+        use pe_world::test_util::{link_desc, register_links};
+        let c = link_desc().id();
+        let (s, v) = world_with(register_links);
+        let ops = |ops: Json| {
+            let r = resolved(&v, ops);
+            to_world(&r, Actor::Person, &s, None).map(|e| e.tx.ops)
+        };
+        let lamp = || json!(ObjectId::from(id(20)).to_string());
+        let link = |id, field, element, to| Op::SetLink { id, component: c, instance: 0, field, element, to };
+        let cup = |k| json!({"op": "create", "as": k, "parent": "/Table", "name": "Cup"});
+        let made = ops(json!([
+            {"op": "create", "as": "$a", "parent": "/Table", "name": "User",
+             "components": {"Links": {"to": "$b", "two": [lamp(), "$a"]}}},
+            cup("$b"),
+            {"op": "set", "id": "/Shelf", "field": "Links.to", "value": "$b"},
+        ]))
+        .unwrap();
+        let Op::Create { rows, .. } = &made[0] else { panic!("{made:?}") };
+        let row = rows.iter().find(|r| r.component == c).expect("its row");
+        assert!(row.bytes.iter().all(|b| *b == 0), "no link in the row");
+        let (a, b) = (Target::New(0), Target::New(1));
+        assert_eq!(made[1..4], [link(a, 0, 0, b), link(a, 1, 0, Target::Existing(id(20))), link(a, 1, 1, a)]);
+        assert!(matches!(made[4], Op::Create { new: 1, .. }), "{made:?}");
+        assert_eq!(made[5..], [link(Target::Existing(id(40)), 0, 0, b)]);
+        // A whole row added, its links after it; one emptied beside a new one.
+        let added = ops(json!([cup("$b"), {"op": "add", "id": "/Shelf", "component": "Links",
+            "fields": {"two": [null, "$b"]}}]))
+        .unwrap();
+        let shelf = Target::Existing(id(40));
+        assert!(matches!(&added[1], Op::SetRow { id, row } if *id == shelf && row.component == c), "{added:?}");
+        assert_eq!(added[2..], [link(shelf, 1, 0, Target::Root), link(shelf, 1, 1, Target::New(0))]);
+        // By id: a plain write of the field, as before.
+        let plain = ops(json!([{"op": "set", "id": "/Shelf", "field": "Links.to", "value": lamp()}])).unwrap();
+        assert!(matches!(&plain[..], [Op::SetField { value, .. }] if *value == bytemuck::bytes_of(&id(20))));
+        // Refused, saying what the field takes.
+        for (value, code, says) in [
+            (json!("$nobody"), RefusalCode::InChange, "doesn't create"),
+            (json!("/Table/Lamp"), RefusalCode::Invalid, "Links.to takes the id (o:...) of an object, the $name"),
+            (json!(7), RefusalCode::Invalid, "or null."),
+        ] {
+            let Err(Unmapped::Refused(f)) =
+                ops(json!([{"op": "set", "id": "/Shelf", "field": "Links.to", "value": value}]))
+            else {
+                panic!("not refused: {value}")
+            };
+            assert_eq!((f.code, f.field.as_deref()), (code, Some("Links.to")), "{}", f.message);
+            assert!(f.message.contains(says), "{}", f.message);
+        }
     }
 
     #[test]

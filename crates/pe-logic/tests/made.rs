@@ -32,7 +32,7 @@ const fn key(script: usize) -> Hash {
     Hash([script as u8 + 1; 32])
 }
 
-/// Script `script`'s components: Maker, Made, Twin, then its tag.
+/// Script `script`'s components: Maker, Made, Twin, the one for its stops, then its tag.
 fn id(script: usize, k: u128) -> ComponentId {
     ComponentId(ComponentId::FIRST_USER + 100 + 10 * script as u128 + k)
 }
@@ -40,6 +40,7 @@ fn id(script: usize, k: u128) -> ComponentId {
 const MAKER: u128 = 0;
 const MADE: u128 = 1;
 const TWIN: u128 = 2;
+const STOPPED: u128 = 3;
 const TAG: u128 = 9;
 
 /// A world where the maker is bound `bound` times, as scripts 0, 1 ..., and one more script's tag is known whose module
@@ -66,7 +67,7 @@ impl World {
         let store = SimStore::new(Arc::new(registry), 0x5eed);
         let mut logic = Logic::new(RunSettings::default());
         for n in 0..bound {
-            let ids = [id(n, MAKER), id(n, MADE), id(n, TWIN)];
+            let ids = [id(n, MAKER), id(n, MADE), id(n, TWIN), id(n, STOPPED)];
             let l = Loaded::bind(key(n), script.clone(), m.clone(), &ids, id(n, TAG), &[], store.registry());
             logic.insert(l.unwrap_or_else(|e| panic!("{e}")));
         }
@@ -109,7 +110,7 @@ impl World {
         let line = LineId::origin();
         let pre = self.logic.run_stage(&mut self.store, &mut StageCtx::new(line, 60, Stage::PrePhysics, &none));
         let post = self.logic.run_stage(&mut self.store, &mut StageCtx::new(line, 60, Stage::PostPhysics, &none));
-        assert!(pre.faults.is_empty() && post.faults.is_empty(), "{:?} {:?}", pre.faults, post.faults);
+        assert!(pre.failures().is_empty() && post.failures().is_empty(), "{:?} {:?}", pre.failures(), post.failures());
         pre
     }
 }

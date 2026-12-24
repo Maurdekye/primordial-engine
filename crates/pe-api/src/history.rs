@@ -105,6 +105,12 @@ pub fn summary(tx: Option<&Transaction>, outcome: &WorldOutcome, snap: &WorldSna
             Op::Delete { id } => format!("deleted {}", obj(id)),
             Op::Reparent { id, parent, .. } => format!("moved {} under {}", obj(id), obj(parent)),
             Op::SetField { id, component, field: f, .. } => format!("set {} on {}", field(*component, *f), obj(id)),
+            Op::SetLink { id, component, field: f, to: Target::Root, .. } => {
+                format!("cleared {} on {}", field(*component, *f), obj(id))
+            }
+            Op::SetLink { id, component, field: f, to, .. } => {
+                format!("set {} on {} to {}", field(*component, *f), obj(id), obj(to))
+            }
             Op::SetFieldIn { id, component, field: f, scope, .. } => match scope {
                 pe_world::edit::Scope::Mine => format!("set their own {} on {}", field(*component, *f), obj(id)),
                 pe_world::edit::Scope::Everyone => {
@@ -126,8 +132,8 @@ pub fn summary(tx: Option<&Transaction>, outcome: &WorldOutcome, snap: &WorldSna
             Op::Register { components, .. } => {
                 // Every Register carries the script's tag, and its marks if it has links; they say nothing to a reader
                 // (chunks-reviewer's nit).
-                let ours = [pe_world::script::TAG_NAME, pe_world::script::MARKS_NAME];
-                let names: Vec<&str> = components.iter().map(|d| d.name()).filter(|n| !ours.contains(n)).collect();
+                let ours = |n: &&str| *n == pe_world::script::TAG_NAME || pe_world::script::is_kept_for_it(n);
+                let names: Vec<&str> = components.iter().map(|d| d.name()).filter(|n| !ours(n)).collect();
                 format!("registered {}", names.join(", "))
             }
             // Nobody attests a local script's version (logic.md 7.5).
@@ -155,6 +161,10 @@ pub fn summary(tx: Option<&Transaction>, outcome: &WorldOutcome, snap: &WorldSna
             Op::BuildFailed { script, reason, .. } => {
                 let hex: String = script[..4].iter().map(|b| format!("{b:02x}")).collect();
                 format!("could not build script {hex}… ({})", reason.name())
+            }
+            Op::RemoveScript { script, .. } => {
+                let hex: String = script[..4].iter().map(|b| format!("{b:02x}")).collect();
+                format!("removed script {hex}… from this domain, with its data")
             }
             Op::SetFieldMode { mode, .. } => match mode {
                 None => "made a field shared again".to_string(),

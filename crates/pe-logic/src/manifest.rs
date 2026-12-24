@@ -242,7 +242,7 @@ impl Reader<'_> {
             Some((of, c)) if format!("{of}.") == ENGINE_PREFIX || uses.iter().any(|u| u.alias == of) => c,
             Some(_) => return Err(ManifestError(format!("{s:?} names no script in `uses`"))),
         };
-        if !is_ident(bare) || s == pe_world::script::MARKS_NAME {
+        if !is_ident(bare) || pe_world::script::is_kept_for_it(s) {
             return Err(ManifestError(format!("{s:?} is not a component name")));
         }
         Ok(s.to_string())
@@ -495,6 +495,7 @@ pub fn decode(b: &[u8]) -> Result<Manifest, ManifestError> {
         return Err(ManifestError("trailing bytes".into()));
     }
     components.extend(marks(&systems));
+    components.push(stops());
     Ok(Manifest { abi, sdk, batch_addr, batch_cap, uses, components, systems, modes, bytes: b.into() })
 }
 
@@ -550,6 +551,15 @@ fn marks(systems: &[System]) -> Option<Component> {
     let fields: Vec<Field> = links.enumerate().map(field).collect();
     let size = MARK * fields.len() as u32;
     (size > 0).then(|| Component { name: pe_world::script::MARKS_NAME.into(), size, align: 4, fields })
+}
+
+/// The component every script has without declaring it, for the mark on an object it is stopped on (logic.md 3.6;
+/// [`crate::run::Stopped`]).
+fn stops() -> Component {
+    let field = |name: &str, kind, offset| Field { name: name.into(), kind, count: 1, offset, color: None };
+    let fields =
+        vec![field("step", FieldKind::U64, 0), field("fault", FieldKind::U32, 8), field("system", FieldKind::U32, 12)];
+    Component { name: pe_world::script::STOPS_NAME.into(), size: 16, align: 8, fields }
 }
 
 /// The bytes of one mark.
@@ -675,9 +685,9 @@ const TRANSFORM: &str = "pe.Transform";
 
 /// Whether a component's name in a manifest is one the script declares itself: not the engine's (`pe.Light`), nor
 /// another script's (`door.Hinge`, SDK 4). Only these are registered with its commit and get ids from its version. So
-/// is where its links' marks are kept, though no script declares it.
+/// is where its marks are kept (`pe_world::script::is_kept_for_it`), though no script declares it.
 pub fn is_own(name: &str) -> bool {
-    !name.contains('.') || name == pe_world::script::MARKS_NAME
+    !name.contains('.') || pe_world::script::is_kept_for_it(name)
 }
 
 /// Whether it is another script's (`door.Hinge`, SDK 4): neither the script's own nor the engine's.

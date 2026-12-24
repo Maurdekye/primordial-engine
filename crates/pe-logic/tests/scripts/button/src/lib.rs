@@ -16,6 +16,8 @@ pe_sdk::methods_of! {
         fn angle() -> f32;
         fn grow(by: f32);
         fn knock(kind: u32);
+        fn clock() -> u32;
+        fn nth() -> u32;
     }
 }
 
@@ -40,6 +42,11 @@ pub const BREAKS: u32 = 6;
 pub const FORCES_NAN: u32 = 7;
 /// Knocks, then makes an object of its own.
 pub const KNOCKS_AND_MAKES: u32 = 8;
+/// Asks the door for the step it is told, and its own is `angle`.
+pub const CLOCKS: u32 = 9;
+/// Asks the door how often it was asked, and then may panic.
+pub const ASKS: u32 = 10;
+pub const ASKS_AND_PANICS: u32 = 11;
 
 fn why(e: CallError) -> u32 {
     match e {
@@ -57,7 +64,7 @@ fn result(r: Result<bool, CallError>) -> u32 {
 }
 
 pe_sdk::system! {
-    fn press(stage: PrePhysics, read: [b: Button], write: [p: Pressed], reads: [Door], creates: true, emits: ["pressed"], calls: [door::open, door::angle, door::grow, door::knock]) |ctx, me| {
+    fn press(stage: PrePhysics, read: [b: Button], write: [p: Pressed], reads: [Door], creates: true, emits: ["pressed"], calls: [door::open, door::angle, door::grow, door::knock, door::clock, door::nth]) |ctx, me| {
         match me.b.does & 0xff {
             OPENS | PANICS => {
                 me.p.result = result(ctx.call(door::open, me.b.door, (me.b.force,)));
@@ -66,6 +73,14 @@ pe_sdk::system! {
                 assert!(me.b.does != PANICS);
             }
             FORCES_NAN => me.p.result = result(ctx.call(door::open, me.b.door, (f32::NAN,))),
+            CLOCKS => {
+                me.p.result = ctx.call(door::clock, me.b.door, ()).unwrap_or_else(why);
+                me.p.angle = ctx.frame() as f32;
+            }
+            does @ (ASKS | ASKS_AND_PANICS) => {
+                me.p.result = ctx.call(door::nth, me.b.door, ()).unwrap_or_else(why);
+                assert!(does != ASKS_AND_PANICS);
+            }
             GROWS => me.p.result = ctx.call(door::grow, me.b.door, (me.b.force,)).map_or_else(why, |()| 100),
             does @ (KNOCKS | KNOCKS_AND_PANICS | KNOCKS_AND_MAKES) => {
                 ctx.emit(0, &[])?;

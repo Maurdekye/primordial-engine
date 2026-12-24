@@ -148,7 +148,8 @@ pub fn five_kinds() -> World {
         components,
         activate_at: Frame(1),
         faulted: None,
-        born: Frame(1),
+        born: 1,
+        changed: 1,
         local: false,
     };
     let pending = PendingCommit {
@@ -349,6 +350,27 @@ pub fn format_1(c: &crate::content::Content) -> Vec<u8> {
 /// without 256 MiB of state. Each test runs on its own thread, so it leaks into no other.
 pub fn set_record_limit(bytes: usize) {
     crate::tree::RECORD_LIMIT.with(|c| c.set(bytes));
+}
+
+/// A component of links to objects, for tests: `to`, then `two`, an array of two.
+pub fn link_desc() -> pe_sim::ComponentDesc {
+    use pe_sim::{ComponentDesc, ComponentId, FieldDesc, FieldKind::ObjectRef};
+    let fields = vec![FieldDesc::new("to", ObjectRef, 0, 1), FieldDesc::new("two", ObjectRef, 16, 2)];
+    ComponentDesc::new(ComponentId(ComponentId::FIRST_USER + 7), "Links", fields).expect("a description")
+}
+
+/// `w` with [`link_desc`] registered.
+pub fn register_links(w: &mut World) {
+    w.store.register(link_desc()).expect("registered");
+}
+
+/// `w` with the components of a look registered: `Renderer`, `Material` and `Standard`.
+pub fn register_looks(w: &mut World) {
+    use crate::components::{Material, Renderer, Standard};
+    use pe_sim::Component;
+    for d in [Renderer::desc(), Material::desc(), Standard::desc()] {
+        w.store.register_engine(d).expect("registered");
+    }
 }
 
 /// Marks `asset`'s current version local (logic.md 7.5), as if it had been committed so.

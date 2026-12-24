@@ -114,7 +114,7 @@ fn run_frames(store: &mut SimStore, logic: &mut Logic, from: u64, n: u64) {
         store.set_frame(Frame(f));
         for stage in [Stage::PrePhysics, Stage::PostPhysics] {
             let r = logic.run_stage(store, &mut StageCtx::new(LineId::origin(), 60, stage, &none));
-            assert!(r.faults.is_empty(), "{r:?}");
+            assert!(r.failures().is_empty(), "{r:?}");
         }
     }
 }
@@ -145,7 +145,7 @@ fn world_at_activation(v1: &Version, v2: &Version) -> (SimStore, Vec<ObjectId>) 
     }
     // The re-key.
     for &o in &lamps {
-        for c1 in &m1.components {
+        for c1 in m1.components.iter().filter(|c| !pe_world::script::is_kept_for_it(&c.name)) {
             let Some(c2) = m2.components.iter().find(|c| c.name == c1.name) else { continue };
             let old = store.get_raw(id_of(&v1.v, c1), o).unwrap().to_vec();
             let mut new = vec![0u8; c2.size as usize];

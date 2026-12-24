@@ -5,7 +5,8 @@
 //! - **fuel:** a function keeps the fuel in a local, loaded from the global `pe_fuel` on entry. Every straight-line
 //!   segment (the entry, and after every `block`, `loop`, `if`, `else` and `end`) subtracts its static instruction
 //!   count, in which a slow instruction counts as several ([`weight`]). The local is checked at the entry and at every loop header; when it is negative the function stores it
-//!   to the global and traps through `unreachable`. It is flushed to the global around every call and on exit.
+//!   to the global and traps through `unreachable`. It is flushed to the global around every call, on exit and before the
+//!   module's own `unreachable`, so what a script that panics used is known.
 //!   `memory.fill` and `memory.copy` also cost one unit per [`BULK_BYTES_PER_FUEL`] bytes of their length, and
 //!   `memory.grow` that per byte of the pages it asks for, charged and checked just before the operator. A fuel trap
 //!   leaves [`FUEL_TRAPPED`] in the global, so the host can tell it from any other `unreachable`;
@@ -32,8 +33,8 @@ use wasm_encoder::{
 use wasmparser::{ExternalKind, FuncValidatorAllocations, Operator, Parser, Payload, TypeRef, Validator, WasmFeatures};
 
 /// The version of this pass's output. Pinned under the SDK hash in `CommitScript` (5.2b, rule 3).
-/// 2: slow instructions count as several.
-pub const PASS_VERSION: u32 = 2;
+/// 2: slow instructions count as several. 3: the count is written down before an `unreachable`.
+pub const PASS_VERSION: u32 = 3;
 
 /// Bytes of a `memory.fill` or `memory.copy` length that cost one unit of fuel, as a power of two: 64 bytes a unit
 /// (a unit is about one operator; a 64-byte memset step costs a few). `memory.grow` costs the same per byte asked.
@@ -690,6 +691,10 @@ fn rewrite_body(
                         charge_bulk(&mut f, fuel_g, fl, tmp32, false)
                     }
                     Operator::MemoryGrow { .. } => charge_bulk(&mut f, fuel_g, fl, tmp32, true),
+                    Operator::Unreachable => {
+                        f.instruction(&I::LocalGet(fl));
+                        f.instruction(&I::GlobalSet(fuel_g));
+                    }
                     _ => {}
                 }
                 let call = is_call(&op);

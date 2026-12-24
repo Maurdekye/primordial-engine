@@ -30,6 +30,7 @@ pub mod ports;
 pub mod query;
 pub mod queue;
 pub mod rate;
+pub mod removal;
 pub mod resend;
 pub mod resolve;
 pub mod schema;

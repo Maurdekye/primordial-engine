@@ -1465,8 +1465,9 @@ the user's rulings, 11-27; @coordinator-opus).
   newest published snapshot every 30 s when its content changed, and the session's stop saves its last state.
   - **A save costs what changed, not what the home holds** (Isolation Invariance; pe-world's `savelog`). `home.bin` only
     grows: it starts with a **base**, the whole home, and each save adds a piece with the objects that changed or went
-    and the bytes of blobs it doesn't have yet. If nothing changed, nothing is written. Each object has a number in the
-    file, since ids are new at every opening. What changed is found by comparing the snapshot with the one last saved;
+    and the bytes of blobs it doesn't have yet. If nothing changed, nothing is written. Each object has its id in
+    the file, which it opens with again, and a number that the file's own links use. What changed is found by
+    comparing the snapshot with the one last saved;
     each save also reads 100 other objects again, in turn, and logs and saves one that had changed unnoticed.
   - **What is in the file is never written again.** Each piece carries its own hash and place. A save that was cut off
     is left out at the next opening, and cut off, flushed, before the next one is added. A save that failed is written
@@ -1539,10 +1540,10 @@ the user's rulings, 11-27; @coordinator-opus).
 - **Everyone's changes count:** the home is saved as it stands, so whatever another player in it leaves, moves or
   deletes is saved too, like the owner's own changes.
 - **What is saved** (C4): every top-level object and its subtree, except the home's scenery (floor, lamp, `World
-  settings`) and members' hands and bodies. Script rows are not saved yet (content v1): a script attached in the
-  home is gone at the next session. My Domain's page says so while the home has any, and the Index says it above an
-  object's scripts, in any domain. It doesn't count as a failed save, so it keeps nobody in the home. The log says how
-  many rows were left out, and Keep in My Domain says "its scripts aren't kept yet" on the page.
+  settings`) and members' hands and bodies. Its scripts are saved with what they keep on those
+  objects (world-model.md 2.5), except one whose first version is still being built: My Domain's page says so until it
+  runs. It doesn't count as a failed save, so it keeps nobody in the home. A single object that is kept or saved still
+  goes without its scripts, and the page says "its scripts aren't kept yet".
 - **Away from home** the page reads the saved file only when it changes, and never writes while reading. Move, Keep
   and Add to My Domain write it on their own thread, one at a time, and the page shows "…" and then the result.
 - **Where a kept object goes** (the user, 12-01: "a random location in your domain, placed so as not to hang off of any
@@ -2141,6 +2142,11 @@ list. References to the Sessions page below refer to this atlas.
 - New session keeps its existing restart meaning. A player visiting a domain can Leave this domain. Cancel and
   recovery controls stay available when browsing another pane.
 - **Access** holds the current domain's join, network, browsing and privacy controls when available.
+- **Scripts** (`crate::scripts_page`, `crate::script_list`) lists the current domain's scripts, those that aren't
+  running first, each with why; the one that changed last says so. While they are held back (logic.md 6.2c), "Start the
+  scripts" is on top. Each has a page of its own with Try again, for one that has no running version, and Remove, which
+  asks first and says what goes with it. "Keep it" stands where Remove was. If what goes has changed by the time of the
+  press, nothing is removed and it asks again.
 - **Find** keeps the address field and the discovery lists below.
 - **Long lists** scroll through a six-row window. Find, Access and Kin also offer Previous and Next
   on overflow. The address field and status lines stay outside the scrolling rows. Scrolling Find releases

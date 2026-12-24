@@ -82,10 +82,22 @@ pe_sdk::method! {
     }
 }
 
+pe_sdk::method! {
+    /// The step this method is told.
+    fn clock() -> u32, read: [], write: [] |ctx, _me| { ctx.frame() as u32 }
+}
+
+static ASKED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+pe_sdk::method! {
+    /// How often it was asked before in this step, by its static.
+    fn nth() -> u32, read: [], write: [] |_ctx, _me| { ASKED.fetch_add(1, core::sync::atomic::Ordering::Relaxed) }
+}
+
 pe_sdk::system! {
     fn watch(stage: PrePhysics, read: [d: Door { angle }], write: [s: Seen]) |_ctx, me| {
         me.s.angle = me.d.angle;
     }
 }
 
-pe_sdk::script!(components: [Door, Lock, Seen, Knock, Transform], systems: [open, angle, grow, knock, watch]);
+pe_sdk::script!(components: [Door, Lock, Seen, Knock, Transform], systems: [open, angle, grow, knock, watch, clock, nth]);

@@ -122,6 +122,21 @@ pub enum Note {
     /// later admission makes them. For the joiner and the admins to be shown, so a member never silently has no body;
     /// pe-app doesn't show it yet, and its display is on M2 F6's list.
     SpawnFailed { key: MemberKey },
+    /// It removed a script (world-model.md 7.9a). Such an entry names only the script, so who reads the changes learns
+    /// here which objects it touched.
+    ScriptRemoved(Arc<ScriptTook>),
+}
+
+/// What went with a script, every list in object order.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ScriptTook {
+    /// The objects that went.
+    pub gone: Vec<ObjectId>,
+    /// What those that stayed lost: each component of the script, by its id, its mark too.
+    pub lost: Vec<(ObjectId, u128)>,
+    /// Every object whose version it moved, with the one it had just before: those in `lost`, and those a child went
+    /// from.
+    pub was: Vec<(ObjectId, Version)>,
 }
 
 /// Why an entry was refused: pe-world's reasons, checked in the order of world-model.md 7.6. A refused entry
@@ -185,6 +200,9 @@ pub enum Reason {
     /// A commit of a new script into a world that already has `limit` of them (`pe_world::script::MAX_SCRIPTS`;
     /// logic.md 4.4). A new version of a script the world has is never refused for this.
     TooManyScripts { limit: u32 },
+    /// A commit of a script into a domain that was opened without its scripts (world-model.md 7.9), until an admin starts
+    /// them.
+    ScriptsHeld,
 }
 
 // ---- the frame -----------------------------------------------------------------------------------------------------
@@ -1403,6 +1421,9 @@ pub struct ScriptNotes {
     /// Each script that was refused a create or a copy for want of room, with the first reason (logic.md 4.4): it still
     /// runs. From any step, and kept until the script gets another version, so its author can be told once.
     pub no_room: std::collections::BTreeMap<[u8; 32], String>,
+    /// Each script that failed on objects and is stopped there (logic.md 3.6), with their number, what went wrong on the
+    /// last one, and some of the others: it runs on all that aren't among them.
+    pub stopped_on: std::collections::BTreeMap<[u8; 32], (usize, String)>,
     /// The reads on cycles in its last live step's order, and the world's pins (logic.md 3.5), for pe-app's `cycles`.
     pub cycles: Vec<CycleNote>,
     /// What its last live step's order was computed from, for the commit's order preview (logic.md 3.5).

@@ -16,19 +16,19 @@
 //!   versions (the user's ruling, 11-28). Later built-ins (artifacts, the pool table) are added here.
 //! - **Built through the edit path:** the scenery is one transaction by world logic, as for the plane; the content
 //!   follows as further transactions ([`crate::content::Content::transactions`]) on the same chain, so every row is
-//!   checked as an edit's would be, and the objects' ids derive from the session's line (2.1).
+//!   checked as an edit's would be. The scenery's ids are the same in every home, and an object's is the one it was saved
+//!   with; one that has none yet gets it from the session's line (2.1).
 //! - **Top-level objects are live, deeper ones too:** every object of the content takes part in play unless an
 //!   explicit setting says otherwise: a static body, or a folder ([`crate::components::Folder`]), whose contents are
 //!   stored, not played (the user's "by default they are rendered if saved in the top level").
 
 use pe_core::{Frame, LineId, MemberKey, ObjectId, Pos};
-use pe_seams::Outcome;
 use pe_sim::{Component, Transform};
 
 use super::{BOX_HALF, CAPSULE_HALF, CAPSULE_R, HEAVY, HEAVY_FRICTION, SPHERE_R, STACK_GAP, STACK_HALF, plane_names};
 use super::{colour, draft_in, dynamic_body, dynamic_body_with, name, row, static_box, template_shape};
 use crate::components::{Light, Shape, Starter, light_kind, shape_kind, starter_key};
-use crate::content::{Builder, Content, ContentError};
+use crate::content::{Builder, Content, ContentError, Placed};
 use crate::edit::{Actor, Op, Target, Transaction};
 use crate::world::{BlobStore, World, perm};
 
@@ -48,6 +48,9 @@ pub const STARTER_STEP: f64 = 0.6;
 
 /// The chain context of a home's genesis.
 const CHAIN: &str = "pe.home.chain";
+/// The line the scenery's ids derive from, whatever the home's own: the order of things in the physics follows their ids,
+/// and a pile is to open on the floor it stood on.
+const SCENERY: LineId = LineId(pe_core::Hash(*b"pe.home.scenery, every home's.  "));
 
 /// A home domain at frame 0, with the ids of its scenery roots (which the save leaves out).
 #[derive(Clone, Debug)]
@@ -55,6 +58,8 @@ pub struct Home {
     pub world: World,
     /// The scenery's roots: the floor, the lamp and `World settings`, in that order.
     pub scenery: Vec<ObjectId>,
+    /// What of the content the world refused ([`Content::place`]). A home opens without it.
+    pub left: Placed,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -89,54 +94,33 @@ pub fn home_on(line: LineId, seed: u64, blobs: BlobStore, origin: Pos, content: 
     w.set_blob_shapes(true);
     let draft = draft_in(CHAIN, line, seed);
     let tx = scenery(&blobs, origin, floor_top(content), ground_y(content));
-    let scenery = scenery_ids(line, seed).to_vec();
+    let scenery = scenery_ids().to_vec();
     debug_assert_eq!(tx.ops.len(), scenery.len());
     w.set_member(MemberKey::LOGIC, perm::EDIT);
-    let (outcome, mut w) = w.dry_run_draft_state(Frame(0), &draft, &tx);
-    assert!(matches!(outcome, Outcome::Applied { .. }), "the home's scenery was refused: {outcome:?}");
-    let txs = content.transactions(w.store.registry(), &blobs, Target::Root, origin, Actor::Person, "My Domain")?;
-    for (k, mut tx) in txs.into_iter().enumerate() {
-        // Built here from this machine's own store and never sent, like genesis: the bytes are in the store already,
-        // and an entry's inline cap (3.4, 16 KiB) bounds what travels. The courtyard's names and small meshes are one
-        // subtree, so one transaction, and carry more than that.
-        tx.inline.clear();
-        let d = crate::apply::Draft { seq: k as u64 + 1, ..draft };
-        let (outcome, next) = w.dry_run_draft_state(Frame(0), &d, &tx);
-        if !matches!(outcome, Outcome::Applied { .. }) {
-            w.set_member(MemberKey::LOGIC, 0);
-            return Err(HomeError::Refused(format!("{outcome:?}")));
-        }
-        w = next;
-    }
+    let made = w.apply_unsent(Frame(0), &draft, &tx, &scenery);
+    assert!(made.is_ok(), "the home's scenery was refused: {made:?}");
+    w.set_steps_before(content.steps);
+    let left = content.place(&mut w, Frame(0), origin, &placed_by(line, seed));
     w.set_member(MemberKey::LOGIC, 0);
-    Ok(Home { world: w, scenery })
+    Ok(Home { world: w, scenery, left })
 }
 
-/// The ids of a home's scenery roots on `line` with `seed` (the floor, the lamp, `World settings`): what a save leaves
-/// out ([`crate::World::content_roots`]). A function of the line and seed alone, so a running session needs no list.
-pub fn scenery_ids(line: LineId, seed: u64) -> [ObjectId; 3] {
-    let d = draft_in(CHAIN, line, seed);
-    [0, 1, 2].map(|k| ObjectId::created(line, d.author, d.chain, 0, k))
+/// The ids of a home's scenery roots (the floor, the lamp, `World settings`), the same in every home: what a save leaves
+/// out ([`crate::World::content_roots`]).
+pub fn scenery_ids() -> [ObjectId; 3] {
+    let d = draft_in(CHAIN, SCENERY, 0);
+    [0, 1, 2].map(|k| ObjectId::created(d.line, d.author, d.chain, d.seq, k))
 }
 
 /// The ids [`home_on`] gave the objects of `content` on `line` with `seed`, one for each item, for the saver that writes
-/// only what changed ([`crate::savelog`]). `snap` is any state of that home: it lends its layouts and its blobs.
-pub fn content_ids(
-    snap: &crate::WorldSnapshot,
-    line: LineId,
-    seed: u64,
-    content: &Content,
-) -> Result<Vec<ObjectId>, ContentError> {
-    let d = draft_in(CHAIN, line, seed);
-    let registry = snap.world.store.registry();
-    let txs = content.transactions(registry, &snap.blobs, Target::Root, Pos::ORIGIN, Actor::Person, "My Domain")?;
-    let made = txs.iter().enumerate().flat_map(|(k, tx)| {
-        tx.ops.iter().filter_map(move |op| match op {
-            crate::edit::Op::Create { new, .. } => Some(ObjectId::created(line, d.author, d.chain, k as u64 + 1, *new)),
-            _ => None,
-        })
-    });
-    Ok(made.collect())
+/// only what changed ([`crate::savelog`]). An object it left out has the id it would have had.
+pub fn content_ids(line: LineId, seed: u64, content: &Content) -> Vec<ObjectId> {
+    content.placed_ids(&placed_by(line, seed))
+}
+
+/// The draft that places a home's content, after its scenery's.
+fn placed_by(line: LineId, seed: u64) -> crate::apply::Draft {
+    crate::apply::Draft { seq: 1, ..draft_in(CHAIN, line, seed) }
 }
 
 /// How far under the court floor ([`super::courtyard::COURT_FLOOR_Y`]) the floor's top lies when the content brings

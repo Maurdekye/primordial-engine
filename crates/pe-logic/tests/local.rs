@@ -18,6 +18,8 @@ const DIAL: ComponentId = ComponentId(ComponentId::FIRST_USER + 100);
 const TROUBLE: ComponentId = ComponentId(ComponentId::FIRST_USER + 101);
 const CROWD: ComponentId = ComponentId(ComponentId::FIRST_USER + 102);
 const STAGE: ComponentId = ComponentId(ComponentId::FIRST_USER + 103);
+const CLOCK: ComponentId = ComponentId(ComponentId::FIRST_USER + 104);
+const STOPPED: ComponentId = ComponentId(ComponentId::FIRST_USER + 105);
 const KEY: Hash = Hash([7; 32]);
 const A: MemberKey = MemberKey([1; 32]);
 const B: MemberKey = MemberKey([2; 32]);
@@ -99,6 +101,7 @@ struct Machine {
     logic: LocalLogic,
     own: Values,
     members: Vec<MemberKey>,
+    steps_before: u64,
 }
 
 fn oid(n: u128) -> ObjectId {
@@ -124,9 +127,9 @@ impl Machine {
         let s = Settings::default();
         let script = Script::load(&runtime::engine(&s).unwrap(), s, draw()).unwrap_or_else(|e| panic!("{e}"));
         let m = run::read_manifest(&script).unwrap();
-        let ids = [DIAL, TROUBLE, CROWD, STAGE];
+        let ids = [DIAL, TROUBLE, CROWD, STAGE, CLOCK, STOPPED];
         // By the manifest's component index, the engine's `Light` among them.
-        let at = [DIAL, TROUBLE, Light::ID, CROWD, STAGE];
+        let at = [DIAL, TROUBLE, Light::ID, CROWD, STAGE, CLOCK];
         let mut modes: BTreeMap<_, _> = (m.modes.iter())
             .map(|d| {
                 ((at[d.component], d.field as u16), if d.mode == 1 { Mode::Decoupled } else { Mode::Desynchronized })
@@ -144,6 +147,7 @@ impl Machine {
             (1, vec![(DIAL, dial), (Light::ID, light)]),
             (2, vec![(TROUBLE, vec![0u8; 8])]),
             (3, vec![(CROWD, vec![0u8; 12])]),
+            (4, vec![(CLOCK, vec![0u8; 16])]),
         ] {
             state.create(oid(o)).unwrap();
             state.insert_raw(TAG, oid(o), &[]).unwrap();
@@ -158,6 +162,7 @@ impl Machine {
             logic,
             own: Values::default(),
             members: vec![A, B],
+            steps_before: 0,
         }
     }
 
@@ -167,6 +172,7 @@ impl Machine {
         let ctx = PassCtx {
             me: self.me,
             rate_hz: 60,
+            steps_before: self.steps_before,
             at_ns,
             per_player: Some(Arc::new(self.tables.clone())),
             members: self.members.clone(),
@@ -229,6 +235,30 @@ fn local_scripts_past_their_budget_stop_here() {
             !over
         };
         assert!(!fits(40_000) && fits(RunSettings::default().fuel_per_step));
+    });
+}
+
+/// A local script counts by the domain's own steps, those of its earlier sessions included, and `ctx.time()` still tells
+/// one step from the next after years of play. Red: the frame of this session.
+#[test]
+fn a_local_script_is_told_the_domains_step_and_an_exact_time() {
+    big_stack(|| {
+        let mut m = Machine::new(A);
+        let told = |m: &mut Machine, before: u64, frame: u64| {
+            m.steps_before = before;
+            m.state.set_frame(pe_core::Frame(frame));
+            let r = m.pass(Pass::Frame, 0);
+            assert!(r.faults.is_empty(), "{:?}", r.faults);
+            let bytes = |f| <[u8; 8]>::try_from(&m.own.0[&(oid(4), CLOCK, f)][..]).unwrap();
+            (u64::from_le_bytes(bytes(0)), f64::from_le_bytes(bytes(1)))
+        };
+        assert_eq!(told(&mut m, 0, 90), (90, 1.5));
+        // Four years at 60 steps a second.
+        let old = 60 * 3600 * 24 * 365 * 4;
+        let (step, time) = told(&mut m, old, 30);
+        assert_eq!((step, time), (old + 30, (old / 60) as f64 + 0.5));
+        let next = told(&mut m, old, 31).1;
+        assert!((next - time - 1.0 / 60.0).abs() < 1e-6, "{next} after {time}");
     });
 }
 
@@ -379,7 +409,7 @@ fn a_local_script_binds_only_as_local_and_a_shared_one_only_as_shared() {
         let script = Script::load(&e, s, draw()).unwrap();
         let m = run::read_manifest(&script).unwrap();
         assert!(run::is_local(&script, &m));
-        let ids = [DIAL, TROUBLE, CROWD, STAGE];
+        let ids = [DIAL, TROUBLE, CROWD, STAGE, CLOCK, STOPPED];
         let r = registry(&m, &ids);
         let err = Loaded::bind(KEY, script, m, &ids, TAG, ENGINE, &r).err().expect("refused");
         assert!(err.0.contains("a local script"), "{}", err.0);

@@ -10,7 +10,7 @@
 //! - **Commands wait.** What a method creates, destroys, throws or emits is checked when it returns and given to the
 //!   world with the caller's own, before them, in the order the methods returned ([`Gave`]).
 //! - **An error is the same on every machine**, and isn't a fault: [`pe_sdk::layout::call`]. A callee that traps loses
-//!   what that one call wrote, methods it called in turn included, and its script stops; its caller goes on.
+//!   what that one call wrote, methods it called in turn included, and its script stops on that object; its caller goes on.
 //! - **The caller pays.** The fuel left and the call depth carry over to the callee, so running out of either ends the
 //!   system that started it all, never a method on the way.
 
@@ -96,6 +96,7 @@ struct Env {
     per_player: Option<Arc<dyn PerPlayer>>,
     members: Option<Arc<MemberList>>,
     rate_hz: u32,
+    steps_before: u64,
     settings: RunSettings,
     /// What the scripts had made as the first caller's call began (4.4).
     made: Made,
@@ -115,6 +116,8 @@ struct Running {
 pub(super) struct Gave {
     pub(super) script: ScriptKey,
     pub(super) method: String,
+    /// The object it was called on.
+    pub(super) object: ObjectId,
     pub(super) tag: (ComponentId, usize),
     pub(super) cmds: Vec<Cmd>,
 }
@@ -129,7 +132,8 @@ struct Shared {
     /// The scripts these calls can reach, each taken out while it runs.
     scripts: BTreeMap<ScriptKey, Loaded>,
     stopped: BTreeSet<ScriptKey>,
-    faults: Vec<(ScriptKey, String, Fault)>,
+    /// The methods that broke, each with the object it was called on.
+    faults: Vec<Failed>,
     held: Vec<ObjectId>,
     gave: Vec<Gave>,
     /// Every object a call named, and what the methods' commands name and read.
@@ -176,7 +180,7 @@ pub(super) struct Settled {
     pub(super) rows: Rows,
     pub(super) held: Vec<ObjectId>,
     pub(super) gave: Vec<Gave>,
-    pub(super) faults: Vec<(ScriptKey, String, Fault)>,
+    pub(super) faults: Vec<Failed>,
     pub(super) gather: Gather,
     pub(super) woken: BTreeSet<ScriptKey>,
     pub(super) ran: u32,
@@ -208,6 +212,7 @@ impl Calls {
             per_player: ctx.per_player.clone(),
             members: ctx.members.clone(),
             rate_hz: ctx.rate_hz,
+            steps_before: ctx.steps_before,
             settings,
             made,
             late,
@@ -288,7 +293,7 @@ impl Caller {
         if !legal(&t.args, args) {
             return Err(Fault::Other(format!("call of {}: an argument isn't a legal value", t.method)));
         }
-        let (mut script, pi, rows, env, undo, held, gave) = {
+        let (mut script, pi, rows, env, undo, held, gave, faults) = {
             let mut s = self.calls.lock();
             let s = &mut *s;
             // Named, so touched, whether or not the method runs.
@@ -297,7 +302,8 @@ impl Caller {
             if s.chain.iter().any(|r| r.script == t.script) {
                 return Ok(status::CIRCLE);
             }
-            if s.stopped.contains(&t.script) {
+            let here = |f: &Failed| f.script == t.script && f.object == Some(object);
+            if s.stopped.contains(&t.script) || s.faults.iter().any(here) {
                 return Ok(status::STOPPED);
             }
             let Some((script, pi)) = s.scripts.get(&t.script).and_then(|l| Some((l, l.method(t)?))) else {
@@ -305,6 +311,9 @@ impl Caller {
             };
             if s.chain.len() >= MAX_CHAIN {
                 return Ok(status::TOO_DEEP);
+            }
+            if is_stopped(script.stops(), &s.now, object) {
+                return Ok(status::STOPPED);
             }
             let plan = &script.plans[pi];
             if !script.join(plan).iter().all(|&c| s.now.get_raw(c, object).is_some()) {
@@ -338,7 +347,7 @@ impl Caller {
             let script = s.scripts.remove(&t.script).expect("found above");
             s.chain.push(Running { script: t.script, objects: vec![object], writes });
             s.ran += 1;
-            (script, pi, rows, Arc::clone(&s.env), s.undo.len(), s.held.len(), s.gave.len())
+            (script, pi, rows, Arc::clone(&s.env), s.undo.len(), s.held.len(), s.gave.len(), s.faults.len())
         };
         let mut gather = Gather::default();
         let ran = self.run(&mut script, pi, object, rows, args, results, &env, fuel, depth, &mut gather);
@@ -351,7 +360,7 @@ impl Caller {
             s.held.extend(held.then_some(object));
             if !cmds.is_empty() {
                 let (method, tag) = (t.method.clone(), (script.tag, script.tag_size));
-                s.gave.push(Gave { script: t.script, method, tag, cmds });
+                s.gave.push(Gave { script: t.script, method, object, tag, cmds });
             }
             rows.iter().try_for_each(|(c, row)| s.write(*c, object, row))
         });
@@ -366,8 +375,16 @@ impl Caller {
                     s.undo_to(undo);
                     s.held.truncate(held);
                     s.gave.truncate(gave);
-                    s.stopped.insert(t.script);
-                    s.faults.push((t.script, t.method.clone(), f));
+                    // What it called hasn't happened either, so nobody it called has failed.
+                    for f in s.faults.split_off(faults) {
+                        s.stopped.remove(&f.script);
+                    }
+                    // Everywhere, for a version that has nowhere to mark the object (3.6).
+                    if script.stops.is_none() || f.code().is_none() {
+                        s.stopped.insert(t.script);
+                    }
+                    let (script, system) = (t.script, t.method.clone());
+                    s.faults.push(Failed { script, system, object: Some(object), fault: f, applying: false });
                     Ok(status::STOPPED)
                 }
             }
@@ -406,7 +423,7 @@ impl Caller {
         let values_at = area.len() - VALUES_BYTES;
 
         let mut header = BatchHeader {
-            frame: env.base.frame().0,
+            frame: step_of(&env.base, env.steps_before),
             seed: env.base.seed(),
             rate_hz: env.rate_hz,
             n: 1,
@@ -444,7 +461,7 @@ impl Caller {
             bound: vec![object],
             near: Arc::clone(&env.near),
             seed: env.base.seed(),
-            frame: env.base.frame().0,
+            frame: step_of(&env.base, env.steps_before),
             system_key: fold_key(key, plan.index),
             members: env.members.clone().filter(|_| plan.members),
             local: None,
@@ -468,6 +485,7 @@ impl Caller {
         }
         let (mut out, mut held) = (Vec::new(), false);
         let checks = Checks {
+            steps_before: env.steps_before,
             validate: env.validate.as_deref().map(|v| v as RowCheck<'_>),
             guard: env.guard.as_deref().map(|g| g as &dyn Fn(ObjectId) -> bool),
             per_player: None,

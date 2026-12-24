@@ -652,6 +652,8 @@ pub enum VoidedWhy {
     /// The voters that attested, plus those still members that had neither attested nor failed, could no longer
     /// reach the quorum (6.2a item 4, for `BuildFailed` and for Leave).
     QuorumUnreachable = 5,
+    /// Its script was removed while it waited (world-model.md 7.9a).
+    Removed = 6,
 }
 
 impl VoidedWhy {
@@ -666,6 +668,7 @@ impl VoidedWhy {
             3 => Some(VoidedWhy::RekeyTooLarge),
             4 => Some(VoidedWhy::AuthorRevokedAtActivation),
             5 => Some(VoidedWhy::QuorumUnreachable),
+            6 => Some(VoidedWhy::Removed),
             _ => None,
         }
     }

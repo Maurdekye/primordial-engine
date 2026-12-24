@@ -169,8 +169,9 @@ The world model has one edit entry with three conflict rules (file 11, 3.2). The
 - **Component type names** (ruling, after @fable-reviewer; `pe-api/src/names.rs`). Two
   scripts can declare the same type name, every version of a script registers its own types, and under copy-on-write
   every forked copy of a script will declare its own `Spin`, so a bare name is resolved where it is used:
-  - **Visible types:** the engine's (`Node` left out) and those of each script's active version. A pending, voided
-    or replaced version's types are never shown and never resolve. A version's tag (`pe.tag`) is never shown; only
+  - **Visible types:** the engine's (`Node` left out) and those of each script's active version or, while none runs,
+    its idle entry's (logic.md 6.2c), a first version's that waits among them. Any other pending, voided or replaced
+    version's types are never shown and never resolve. A version's tag (`pe.tag`) is never shown; only
     `attach` and `detach` (section 7) write it.
   - **A call that names an object** (`set`, `add`, `remove`) resolves a bare name among the
     engine's types and those of the scripts attached to that object: those whose active tag it carries, including
@@ -194,7 +195,8 @@ The world model has one edit entry with three conflict rules (file 11, 3.2). The
   - **An agent's saved bare name** may become ambiguous later, when a second script declaring the name is attached
     to the object. It then gets the refusal with the qualified forms, never a write to the wrong type.
 - **New objects in a transaction** get a local reference, `"as": "$cube"`, which later ops in the same transaction
-  may use. The result maps each reference to its id and version.
+  may use. The value of a link field may use it in any op, before or after the one that makes the object (5.3). The
+  result maps each reference to its id and version.
 - **Ids of created objects are known before ordering**: an id is BLAKE3 over (the authoring line's id, author key,
   chain id, chain sequence number, index k) (world-model.md 2.1, r9; @engine-architect's S1), so the author's machine and every other
   machine derive the same one. A `Copy` of an n-object subtree takes n consecutive indices in depth-first order.
@@ -357,12 +359,16 @@ with `not_ready`.
   machine; S6 v1.9). For a script that writes only display state, such as a lamp's glow, which no root covers,
   this list is the only sign. One that writes simulated state also makes this machine diverge, and health then
   reads `repairing` within a cut or so.
+  A saved domain's scripts are on it too until they have been started here (logic.md 6.2c): `since_frame` is 0, and
+  `why` says what they wait for.
   Since M1 redo F5 the list also has the scripts this machine's runner holds but won't bind (`why` "it won't bind:
   …", with the bind's refusal) and those that faulted (`since_frame` the fault's frame, `why` "it faulted and
   stopped: …" with the system and the fault). A query's objects carry the same entries for the scripts attached to
   them, as `scripts_not_running` on the object (`ObjectView`, left out when empty), so a reader of the object sees
   it there (@fable-reviewer). In the M1 recording the lamp's bind refusal reached only a count, and the
   agent read the Lamp for a minute without a word of why it never changed.
+  A saved domain's scripts are in the list too until they have started here, each with what it waits for or why it
+  gave up (logic.md 6.2c).
   On the author's machine, while its own commit is predicted (logic.md 6.2a's option (i)), an entry's
   `since_frame` can move if the prediction is resumed after a rebase (F3 C4's fallback: it activates again at a later
   frame). pe-app's console says each script version's state once, so a resumed prediction adds no line.
@@ -437,6 +443,7 @@ same frame together.
 | `duplicate` | A copy-on-write copy of a subtree, new ids over the same records ("b, 1 always", R11 rulings; file 11, 3.2). Bulk (S6 v1.11): `where` (with `max`) names many sources, `count` makes that many copies of each (default 1, at most 1000), and `step` (metres, in the source's parent's frame) places copy k at the source plus k steps | `protected` for a non-owner (V1). `as` names a single copy only. Without `step`, a copy sits where its source does. Past the world's limits (its shapes, 520 in M1) the whole change is refused as `too_large` |
 | `delete` | An object and its subtree | Plain Delete unlinks a linked script (R11 rulings) |
 | `code` | The logic edit of U1 (section 7) | |
+| `remove_script` | Takes a script and its data out of the domain (section 7) | Alone in its change |
 
 How they map onto pe-world's ops (world-model.md 7.1): `create` is `Create`, or with a `template` a `Copy` of the
 template object (templates are objects under a `Templates` root) followed by its `set`s; `set` is `SetField` per
@@ -508,9 +515,16 @@ field; `add` is `SetRow` (with a row `Version` precondition unless `replace`); `
     A simulation blob (`SimBlobRef`) over 256 B rides in the entry as a carried blob (9.3's 768 KiB limit). A display
     blob over 256 B stays in this machine's store, and the other members fetch it over the Bulk lane (blobs.md). Any
     other value, and any non-null value for a field of more than one blob, is refused `invalid`;
+  - a blob field that says what it takes (`x-link`, 5.6; world-model.md 3.6a) names it in the refusal of any other
+    value;
   - `Name.text` takes the name as a string: `set` renames (its bytes carried inline, at most 255 bytes of UTF-8,
     5.3), and gives a Name to an object without one; a `create`'s `components` may carry `Name` only with the same
     text as its `name`. A name, given either way, is never empty and has no `/`, since paths are made of names (5.1).
+- **Links to objects** (an `ObjectRef` field, world-model.md 3.2) take the object's id (`"o:…"`), as a query shows it,
+  the `$ref` of an object this change makes, or `null`. So one change can make a material and the things that use it, or
+  two objects that name each other. The API sends such a value as one pe-world `SetLink` for each of the field's links,
+  after the op that writes the row; a value with ids only stays a plain field write. Anything else is refused `invalid`,
+  saying what the field takes, and a `$ref` nothing in the change makes `in_change`.
 - **Targets**: `id` takes an id, a path or a `$ref`. Instead of `id`, `set`, `add`, `remove`, `duplicate` and
   `delete` take a `where` selector with a required `max`. The selector is resolved against the base snapshot on this
   machine into explicit ids; the entry carries the ids, never the selector, so every machine applies the same change. More
@@ -560,10 +574,10 @@ new objects: how My Domain's "Take out" brings an object into the domain you are
   `invalid` with the op's index.
 - Every blob a row references travels in the edit (3.4); content with a blob too large for that isn't wired yet. The
   empty blob, like none, travels with nothing.
-- A domain's settings (its `World settings` root's `Limits` or `Access` row) never come in with content: content
-  carrying either is refused `invalid`, in words ("These are a domain's World settings: they stay with it and can't be
-  added here."), before the component check below (@coordinator-opus's ruling 12-17). The engine also refuses a second
-  row of either (world-model.md 7.1).
+- A domain's settings (its `World settings` root's `Limits`, `Access` or `Invited` row) never come in with content:
+  content carrying one is refused `invalid`, in words ("These are a domain's World settings: they stay with it and
+  can't be added here."), before the component check below (@coordinator-opus's ruling 12-17). The engine also refuses a second
+  row of the first two, and any edit's write of the third (world-model.md 7.1).
 - A row of a component the domain doesn't have refuses the insert `invalid`, naming it (a folder can't go into a
   domain without folders), except a starter object's `Starter` provenance row, which is left out there.
 - **Its size.** An insert can't be split, since it takes exactly one top, so a subtree over a change's caps is refused
@@ -622,7 +636,7 @@ One envelope for every refusal, in `apply`'s outcome, in `watch`, and in a dry r
 | `not_found` | An id, path or `$ref` names nothing | The deleting change as `winner`, when known |
 | `ambiguous` | A path matches several objects | `matches` (at most 10) |
 | `invalid` | A value of the wrong type or out of range; an unknown component or field; a read-only field; a cycle; a `duplicate` of a subtree an earlier op of the same change adds to, moves or deletes from; a push past the world's speed-change cap | `field`, `rule` (from the schema), `given`; for a push, `limit_mm_per_s` |
-| `in_change` | An op names a `$ref` this transaction does not create | `ref` |
+| `in_change` | An op, or a link's value, names a `$ref` this transaction does not create | `ref` |
 | `too_many` | A selector matched more than `max` | `count`, `max` |
 | `not_permitted` | The world's permissions; an edit of a field a script's link drives (logic.md 3.7; `details` has `script` and `link`, and the object's `driven` lists such fields); a grab past the most objects one member may hold (`max_claims`), or out of reach; a write to a field restricted to other players (4.2, when built) | `permission`, `role`; for a grab, `limit`; for a restricted field, `field` |
 | `protected` | V1: a protected object, for anyone but its owner (10.4); a script change whose re-key would lose data on objects its author may not edit (world-model.md 7.9) | `owner`, `action`; for a re-key, `objects` (the first 16) and `more` |
@@ -660,15 +674,24 @@ A change feed with a cursor. `Filter`:
 - `changes`: edits by anyone: `{change, by, producer, label, frame, settled, created: [...], deleted: [...],
   reparented: [...], set: [{id, field, value?}]}`. Values are included only for fields `fields` names, or 500
   recoloured balls would flood the agent.
+  - **A script's removal** (7) names no object, so its item says what it took: every object that went with it in
+    `deleted`, and in `set` each component of the script that another object lost, by its full name
+    (`"Spin@a:<64 hex>"`, the script's mark as `pe.tag@a:<64 hex>`). `set` has at most 4,096 items, after `where`; if there are
+    more, `set_total` says how many in all.
 - `mine`: status changes of this caller's own transactions, with the refusal envelope (always on). A change the
   re-send backstop takes up (9.4) reports nothing more until its last outcome, which comes as one item, with
   `resent_as`. After a repair
   (5.1), each affected change of the caller's resolves once, explicitly, as `unknown` with `repaired_at` (the cut
   it was repaired to), never left pending: whether it happened is not known, so the agent re-reads the state by
   query. A client matching on status must handle `unknown`.
-- `session`: members joining and leaving, this machine catching up, the newest settled frame when it moves (the
-  `settled` event), the
-  replica's health when it changes (`health_changed`, 5.1), and `corrections_unlisted` `{from, to, repaired_at}`
+- `session`: tells changes only, so read `session` first for how things stand. Other members joining and leaving
+  (`joined`, `left`, once that is settled; whoever is there when this machine first catches up isn't reported as joined,
+  and this machine's own member never is, nor as left), this machine having been behind the present for a second
+  (`catching_up`, whatever `sync` says of a pair) and being back (`caught_up`, which also comes the first time it catches
+  up, however soon), the newest settled frame when it moves (the `settled` event), the
+  replica's health when it changes (`health_changed`, 5.1), `scripts_not_running` `{count}` when `session`'s list of that
+  name changes in a script or a reason (5.1; the list says which and why; `count` 0: every script runs here again), and
+  `corrections_unlisted` `{from, to, repaired_at}`
   when a repair re-stepped frames below the window whose verdicts are compared (5.1): verdicts in `[from, to)` may
   have changed and aren't itemised. Each change still tracked with a step there comes once in `mine` as `unknown`
   with `repaired_at` (an edit no longer known to have happened is `retracted` in `changes`); re-read the state by
@@ -703,7 +726,8 @@ Behaviour:
 
 - `history` lists changes, newest first: `{change, by, producer, label, frame, settled, status, summary}`. The `summary`
   is engine-written ("Created Red cube under Table"; capped). Filters: objects (and optionally their subtrees), member,
-  producer kind, a frame range, the caller's own. Paged by cursor.
+  producer kind, a frame range, the caller's own. Paged by cursor. An object that is gone is named by its id, as in
+  `watch`.
 - **Revert** builds the inverse of one change and applies it as a new change, labelled "Revert: <label>", with its own
   entry and attribution: a delete for each create; an `Undelete` of each deleted subtree from its tombstones, within
   the tombstone window (world-model.md 7.5); the prior rows for each set, add and remove; the old parent and index
@@ -726,12 +750,13 @@ Behaviour:
 - `type` takes a name as a read with no object does (4.3). The answer names a script's type by its full form.
 - With a type: a JSON Schema per field, with `x-` annotations standard validators ignore (gnosarium-ux 3.2):
   `x-unit` (the registry's unit in its canonical spelling, world-model.md 3.6: `m`, `kg/m^3`, `1/s`, `rad`, …; absent
-  for a field without one); `x-sync` (`synced`, or `unsynced` when M2 brings per-player fields; the
+  for a field without one); `x-link` (what a link takes: `Mesh`, `CollisionMesh`, `Texture2D`, `Sound`, `File` or
+  `Material`, world-model.md 3.6a; absent for a link that doesn't say); `x-sync` (`synced`, or `unsynced` when M2 brings per-player fields; the
   inspector marks unsynchronized fields with a shape, Q12); `x-protected` (part of a protection); `x-read-only` (the
   engine writes it; an edit is refused as `invalid`); `x-color` (`linear-srgb`, on a colour field, whose schema is
   a `oneOf` of the forms 4.4 takes).
 - With a template: what it holds.
-- `version` is a hash of the registry, of each script's active version, and of the template list (so `since`
+- `version` is a hash of the registry (what each link takes included), of each script's active version, and of the template list (so `since`
   notices a template added, removed or renamed, and a version's types appearing at its activation, not at its
   commit, which registers them), which is versioned by frame (plan 2.1); a logic edit can add a component type
   (section 7). `schema` with `since: <version>` returns `unchanged` when it matches. A schema change also appears in
@@ -823,8 +848,6 @@ Tool names use underscores: the Anthropic API accepts only `[a-zA-Z0-9_-]` in to
 
 ## 7. The logic edit in M1 (U1)
 
-*(Vote-era wording: where this section speaks of cuts, 5.1's definition of "settled" governs until the F6 pass.)*
-
 The user added a small logic edit to M1; the coordinator brought Cranelift into M1 for it (19:52Z).
 WS-logic (@iter-bench) owns what a script is, how it compiles and how it runs (`docs/spec/logic.md`, branch
 `ws/logic`, 75ac956, sections 4 and 6). This section gives the API's slots, as agreed with @iter-bench.
@@ -869,27 +892,46 @@ WS-logic (@iter-bench) owns what a script is, how it compiles and how it runs (`
     commit is that entry's. The backstop never re-sends a code entry in M1 (9.4, `resend::is_code`); if a later
     milestone does, the re-sent entry derives a new id and its dependents are rewritten by k, as 9.4 rewrites
     created objects.
-  - **`attach` binds only an active version** (ruling, after @fable-reviewer).
-    Attaching adds the script's tag row, and pe-world takes a tag only of an asset's current, active version
-    (world-model.md 7.9). On a script with an active version, `code`'s `attach` adds that version's tag in the same
-    entry, and the activation's re-key moves it to the new version; if the commit is voided, the objects keep the old
-    version. On a script with no active version, `attach` is refused: a pending first version as `not_ready`
-    ("attach after it activates"), a voided first version as `invalid` ("commit again"; there is nothing to wait
-    for). The agent attaches after its `mine` item says `activated`.
+  - **`attach` works from the change that adds the script** (after the user's rule that a script runs as soon as it is
+    there, 2026-12-22). Attaching adds the script's tag row, and pe-world takes the tag of an asset's active version or,
+    while none runs, of its idle entry (logic.md 6.2c). So `code`'s `attach`, or an `attach` after it, puts a new script
+    on its objects in the same entry; it starts there once it activates, and nobody has to wait for `activated` first.
+    On a script with an active version, `code`'s `attach` adds that version's tag in the same entry, and the
+    activation's re-key moves it to the new version; if the commit is voided, the objects keep the old version. A first
+    version that is voided stays on its objects without running, and the next commit takes it over. One that was on no
+    object leaves nothing, so attaching it then is refused `invalid` ("commit again"). Adding the script's own components
+    by name needs a later change, since their names are known once the commit has applied.
   - **`attach` and `detach` ops** (S6 v1.7): `{"op": "attach", "script": "a:…", "to": [objects], "mode":
     "linked"}` adds the active version's tag to each object (`SetRow`, empty row), and `{"op": "detach", "script",
     "from": [objects]}` removes it (`RemoveRow`); detaching leaves the script's other rows on the object. Each needs
     the object's edit right, checked by pe-api before submission and by pe-world at apply. `mode` is required and M1
     accepts only `"linked"`: every tagged object follows the script's later commits. Copy-on-write local logic
     becomes the default later, as `"local"` (the user's asset ruling), and requiring the field now keeps today's
-    calls meaning the same then. A commit that names its first holder, with pe-world attaching at activation, is
-    the logic-on-objects item's, not M1's.
-  - **Editors show the two steps.** A person's editor commits, shows "waiting for the script to activate", and
-    offers the attach once the version is active; it queues nothing silently on the person's behalf.
+    calls meaning the same then.
+  - **`remove_script`** (S6 v1.21): `{"op": "remove_script", "script": "a:…", "if_version": "v:…"}` takes a script and all
+    its data out of the domain (`RemoveScript`, world-model.md 7.9a). It is alone in its change.
+    - **A live one names the version the caller read;** `"any"` is refused, since nobody should remove a script they
+      never saw. A dry run may leave it out, and answers with the version to name: one that waits for its builds if
+      there is one, since it keeps its version when it starts.
+    - **The answer's `removal`** says what goes, as it stood when the call came: `version`; `loses_data`, `loses_mark`,
+      `deleted` and `protected`, each `{count, objects}` with the first 64 by id and name; `used_by`, the other scripts
+      that name this one, with `stops` true for one that uses its components and false for one that only calls its
+      methods; and `unknown`, how many scripts this machine doesn't run and so can't tell. A refusal as `protected` has
+      it too. It is left out of the tool schema for its budget (6.2).
+    - **`changed` stays empty:** the objects that lost data can be thousands, and none is named by the call. The caller's
+      table takes the new version of each it had read as it was just before the removal, so its next edit of one isn't
+      stale because of its own removal. One that somebody else changed since keeps the version the caller read, and its
+      next edit is refused as `stale_version`, as it would have been without the removal.
+      - With `wait: "submitted"` the removal hasn't happened yet when the call answers, so the table stays as it was: read
+        an object again before editing it.
+      - A change by someone else that arrives late, and so lands before the removal afterwards, isn't noticed this way.
+    - **`watch` and `history`** tell what it took (5.4).
+  - **While a domain's scripts are held back** (world-model.md 7.9b), every `code` op is refused as `not_permitted` before
+    its build. An admin starts them by removing the `ScriptsHeld` component from `/World settings`.
 - **Compiling is checked once, at submission.** The author's machine compiles and validates before it submits; a
   failure refuses the `code` op as `compile`, with the diagnostics (a margin, 7.1, is named as such), and no entry
   is made. Once the entry exists, its
-  outcome is the same everywhere: `accepted`, then `settled` at the cut, or `stale_version` by its precondition. An
+  outcome is the same everywhere: `accepted`, then `settled` (5.1), or `stale_version` by its precondition. An
   outcome is world state, so it cannot depend on one machine's compiler.
 - **Activation is by attestation** (logic.md 6.2a): every voting machine builds the same source itself, no machine
   runs another's build (Q3c), and the version activates at the frame its quorum of attestations reaches, or the
@@ -950,8 +992,8 @@ pub enum BuildRefused {
 
 - **Given at `Api::new`** as `Option<Arc<dyn Builds>>`; with none, `code_check` and the `code` op answer
   `unavailable`. pe-app starts the build service before it creates the ports.
-- **While a player joins** (app.md 4, "A world with scripts: an M1 limit"): from the joiner's ready until the new
-  epoch's first final cut, or the join's end if it fails, a live script commit (a `code` op's, or a revert's) is
+- **While a player joins** (app.md 4, "A world with scripts: an M1 limit"): from the joiner's ready until the
+  join is over, however it ends, a live script commit (a `code` op's, or a revert's) is
   `unavailable` ("a player is joining") before anything is built or submitted. pe-app says so in
   `SessionFacts::joining`, and its drain settles a script commit queued before the window as
   `Receipt::Unavailable`, which the caller gets as `unavailable` too. `code_check` and dry runs still answer, and
@@ -1056,8 +1098,6 @@ Rules, agreed with @ballpit-viz (WS-render writes them into pe-render's spec):
 
 ### 9.1 Snapshots and retention
 
-*(Vote-era wording: where this section speaks of cuts, 5.1's definition of "settled" governs until the F6 pass.)*
-
 - After each frame, the simulation thread publishes one value through the snapshot port: the world snapshot
   (pe-world's, cheap by structural sharing, plan 2.1), the frame, the newest settled frame, and the frame's change
   record: the edit entries stepped, with their outcomes (including re-stepped frames, whose newest verdict wins) and
@@ -1069,17 +1109,21 @@ Rules, agreed with @ballpit-viz (WS-render writes them into pe-render's spec):
   publishes a new view (`Arc::ptr_eq` on `view()` says it is new), and S2 publishes a view only at the newest frame
   the replica has completed, never during a re-simulation or a replay, so every kept snapshot is of the tip. While the
   replica trails the present, the tip is behind it (S2 v1.10; F3's S5). The frame view stays render-only.
-- `settled` is S2's `Replica::agreed_snapshot()`: pe-world's snapshot of the state at the replica's last agreed cut,
-  exactly at the settled frame, never lagging it, and never a state a repair replaced (S2 v1.7; @coordinator-opus, replacing the 2026-11-13 decision D2 (a)). Before the first agreed cut it is the frame-0 snapshot.
-  Its frame is in the result, as for every read.
+- `settled` is S2's `Replica::agreed_snapshot()`: pe-world's snapshot of the **settled state**, the newest state the
+  replica keeps at or below the settled frame (replica.md 14.1). The replica keeps one at
+  each of its last few keyframes and cuts, so this one is normally a few frames older than the settled frame. Its frame is
+  in the result, as for every read, and never goes back. Until there is one it is the frame-0 snapshot.
 - A kept snapshot belongs to the timeline it was taken on (a snapshot at frame f is the state before f is stepped).
   pe-app drops the kept snapshots above each advance's `rolled_back_to` (S2's `Advance`: the frame of the state the
   replica restored, which also covers a late hand or input entry that leaves no change record), and all of them on
-  a `Diverged` or `Damaged` finalize or a repair (rung 1's replay or rung 2's import) (app.md 3.1). Otherwise `at`
+  a repair (rung 1's replay or rung 2's import) (app.md 3.1). Otherwise `at`
   could answer a state the replica replaced. Until a fresh snapshot is kept, `at` for the dropped frames answers
   `snapshot_gone`.
-- `settled` and the statuses agree: a change reads `settled` only once a cut includes it *and* the settled frame (Cv's,
-  the same cut `settled` answers from) is past it (5.3.2), so a change told settled is always in `settled`'s state.
+- **A status can be ahead of `settled`'s state.** A change reads `settled` once the settled frame is past its stamp
+  (5.3.2), and the settled state may be a few frames older. Whoever reads `at: "settled"` for a change just told settled
+  compares the frames: the change is in it once the result's `frame` is above the change's. One exception: an action that
+  arrived below the settled frame (5.1), or came with a world taken from somebody else, may be missing until `settled` has
+  moved on.
 - **The outcome floor:** the replica keeps the verdicts it told only down to its outcome floor (the settled frame
   or the window of 5.1, whichever is lower, never moving down except at an import, which starts it at the import's
   frame), so its memory doesn't grow with the session. A
@@ -1149,17 +1193,18 @@ thin link's entry lane for seconds (world-model.md 3.4).
 
 ### 9.4 The re-send backstop
 
-*(Vote-era wording: where this section speaks of cuts, 5.1's definition of "settled" governs until the F6 pass.)*
-
 "Delayed, never lost" holds for edits whatever the cause (coordinator, rule 3; agreement.md 3, "An
-outage's entries are delayed, never void as late"). Agreement's outage rule keeps an outage's entries from being void
-as late, but a few can still be: a member at n >= 4 cut off while the others finalize past its stamps, or entries
-from a member whose link is slower than the lag cap (agreement.md 3 measured 2-5 of 397 edits on a 1.2 s link).
-pe-api re-sends those edits. It is the one place every edit source passes through, an agent's MCP calls and a
-person's inspector or editor alike; pe-app's step 2 drains the queue as before, and hand entries never pass through
-pe-api, so they are never re-sent (placed with @engine-architect).
+outage's entries are delayed, never void as late"). **Since M2 F6 agreement keeps that promise by itself, so the
+backstop never starts in a game:** pe-agree voids nothing as late, and an action stamped below the settled frame is
+applied at its stamp (5.1). No source in this repository voids an entry as late any more, outside tests; taking the
+backstop out is a follow-up (@logic-eng, agreed). It was made for the vote before F6, where a member cut off or on a slow link
+lost a few edits.
 
-- **What starts it**: a change submitted through this machine's API voided with `VoidReason::Late`, by a final cut
+What follows is how it works where it does start. It is the one place every edit source passes through, an agent's MCP
+calls and a person's inspector or editor alike; pe-app's step 2 drains the queue as before, and hand entries never pass
+through pe-api, so they are never re-sent (placed with @engine-architect).
+
+- **What starts it**: a change submitted through this machine's API voided with `VoidReason::Late`, by agreement
   (`confirm_cut`'s voids, which carry their reason) or by the replica's `Dropped { reason: Late }` record, whichever
   says it first. Never a world refusal: pe-world's verdict stands and the author is told why. Never `BackStamped`:
   once pe-agree refuses an own entry stamped below its chain's last stamp before signing it (@world-chunks,
@@ -1169,20 +1214,17 @@ pe-api, so they are never re-sent (placed with @engine-architect).
   `Unserved`: a source's void that names no reason, a fault to fix in that source, not to paper over by re-sending.
   Never a change of another machine, and never a `code` change in M1 [I]: a script commit's `activate_at` must be
   its own stamp, and an attestation belongs to its build, so the author commits again.
-- **On M2 it never starts** (M2 F6, the coordinator's ruling on void reasons): pe-agree voids nothing as late, as an
-  action stamped below the settled frame is applied at its stamp. The backstop stays for records made before and for
-  sources that still void late entries (the lockstep harness); taking it out is a follow-up (@logic-eng, agreed).
 - **What it re-sends, in order**: the voided change, then this machine's later API changes that depend on it, in
   their original order (by seq on the member's chain). A later change depends on it by content, not by its refusal
   (@design-reviewer's M2): it names an object the voided change created, or a version `{entry, op}` it wrote, in a
-  target, a precondition, an `Undelete` or an `ObjectRef` field of a row or value. pe-world doesn't check that an
+  target, a precondition, an `Undelete`, an `ObjectRef` field of a row or value, or as what a `SetLink` links to (the
+  object linked to isn't one it edits). pe-world doesn't check that an
   `ObjectRef` names a live object [V: no such check in pe-world's apply], so a change that only stores the id is
   accepted, and only content finds it. Followed transitively, so a change depending on a dependent joins too.
   - **A refused dependent is re-sent**, rewritten (below), after the change it depends on.
   - **An accepted dependent is not re-sent**: it applied, and re-sending would make its creates twice. If it stored
-    a reference to an object the voided change created, a follow-up re-points it: a plain write of just the
-    `ObjectRef` fields that held such a reference, rewritten, each as its own field write, so it overwrites nothing
-    else of the row that another member set since (@design-reviewer's code-review Low 1); under its producer,
+    a reference to an object the voided change created, a follow-up re-points it: one `SetLink` for each link that
+    held such a reference, so it overwrites nothing else of the row, or of the field, that another member set since (@design-reviewer's code-review Low 1); under its producer,
     labelled "Re-point after a re-send: <label>". The
     follow-up goes after the re-send it points at, takes no notice in `mine` (the dependent's own outcome stands),
     and appears in `changes`. It passes the same later-word rule: a reference the author re-set later is not
@@ -1196,7 +1238,8 @@ pe-api, so they are never re-sent (placed with @engine-architect).
     notice is settled.
 - **The author's later word wins** (@design-reviewer's M1). Before a re-send is queued, each of its ops that this
   machine's later accepted API changes already overwrote is dropped, so a re-send never undoes the same author's
-  later work: a field set later (`SetField` on that field, the whole row, the row removed, the object deleted); a
+  later work: a field set later (`SetField` on that field, the whole row, the row removed, the object deleted); a link
+  set later (any of those, or a `SetLink` of the same element; a field written with several links keeps the others); a
   whole row written later or removed; a `remove` of a row written later; a `reparent` of an object reparented
   later. A row written whole by the re-send whose fields were set later keeps those later values (pe-api patches
   them into the row; it knows each field's place from the schema at submission). If no op is left, nothing is sent
@@ -1216,7 +1259,7 @@ pe-api, so they are never re-sent (placed with @engine-architect).
   it: an object an earlier change created (its id is derived from that entry's chain, seq and index k, 4.3) becomes
   the same index k of the re-sent entry, and a version `{entry, op}` it wrote becomes the re-sent entry's, at that
   op's place in the re-sent entry (ops the later-word rule dropped move the rest up), in targets, preconditions,
-  `Undelete` and `ObjectRef` fields of rows and values. A version written by an op that was dropped is left as it
+  `Undelete`, `ObjectRef` fields of rows and values, and `SetLink`s. A version written by an op that was dropped is left as it
   was: the author's own later change wrote there instead, so what names it is refused as `stale_version`
   (@design-reviewer's code-review M1). A dependent waits in pe-api until
   the entry before it has its seq, normally the next frame. A dependent is rewritten from its original transaction
@@ -1229,10 +1272,10 @@ pe-api, so they are never re-sent (placed with @engine-architect).
   every 16 s [I]. Re-sends keep the original order: one that waits holds back the dependents after it. It stops at
   the one-minute bound (refound-plan, "The one-minute bound": unconfirmed play never lasts longer than a minute),
   counted from the change's first submission (coordinator, (a)). A re-send already in agreement is
-  left to its cut.
+  left to settle there.
 - **Held, never discarded** (coordinator, (c), after @fable-reviewer). A change still
-  unapplied when automatic re-sending stops, at the bound or because its void was learned past it (a member at
-  n >= 4 cut off for more than a minute learns its voids on reconnecting; @design-reviewer's L2), goes with its
+  unapplied when automatic re-sending stops, at the bound or because its void was learned past it (after more than a
+  minute without a link; @design-reviewer's L2), goes with its
   dependents into a **held batch**, in original order, kept as 9.4 would re-send them.
   - **One batch per outage**: a batch stays open while the backstop has re-sends waiting; changes that reach the
     bound meanwhile join it. Its handle is `"h:"` and 16 hex digits.
@@ -1264,23 +1307,21 @@ pe-api, so they are never re-sent (placed with @engine-architect).
   through the re-sends, within its own timeout; `history` lists the change once, under its original id, with
   the status of its newest re-send. `changes` is the world's record and reports every entry as it is: the void retracts the
   original's item, and the re-sent entry appears as its own change.
-  - **Voids first** (@design-reviewer's L3): pe-api takes a publication's voids (and the cut's, which come before
+  - **Voids first** (@design-reviewer's L3): pe-api takes a publication's voids (and agreement's, which come before
     it) before the same publication's refusals and steps, so a dependent refused in the record that reports the
     void joins before `mine` could report it.
 - **Its created objects get new ids.** A re-sent entry derives new ids for the objects it creates; the last notice
   maps the caller's `$names` to them. Until a re-send applies, the objects the voided change made are absent, so a
   new `apply` naming one is refused as `not_found` at once (step 3), before anything is queued.
-- **Kept, and bounded.** pe-api keeps each of its own submissions' transactions (shared, not copied) until a final
-  cut settles it, within 64 MiB [I]; past that the oldest let go, and a late void of one of those is `dropped` as
+- **Kept, and bounded.** pe-api keeps each of its own submissions' transactions (shared, not copied) until it is
+  settled, within 64 MiB [I]; past that the oldest let go, and a late void of one of those is `dropped` as
   before. A re-send counts against the member's entry rate in agreement, not against the principal's bucket again
   (9.3): the change was charged once.
-- **The slow-link residual.** A re-send is stamped fresh and crosses the same link, so on a link slower than the lag
-  cap it can be void again; recovery is by chance until pe-app stamps a slow member's entries ahead
-  (@item:primordial-engine/pe-app-stamps-a-slow-member-s-entries-ahead-by-i, @engine-architect). The back-off and the
-  bound keep it from churning meanwhile.
-- **It should rarely fire** once agreement's outage rule is in. The frame a re-sent change applies at differs from
-  the one the author saw, and it applies over other members' writes made since, within its preconditions: the
-  accepted price of never losing work in the rare case (@design-reviewer's worry, accepted in the ruling).
+- **The slow-link residual.** A re-send is stamped fresh and crosses the same link, so on a slow one it can be void again.
+  The back-off and the bound keep it from churning.
+- **Its price.** The frame a re-sent change applies at differs from the one the author saw, and it applies over other
+  members' writes made since, within its preconditions: accepted, so that no work is lost (@design-reviewer's worry,
+  accepted in the ruling).
 
 ## 10. Principals, scopes and safety
 
@@ -1434,11 +1475,14 @@ advice):
     (`wait: "settled"`); `Outcome`, `ChangeItem` and `HistoryEntry` carry `settled` (was `final`);
     `Filter.settled_only`; the `settled` session event. The old names are refused as `invalid_argument` with the
     new one named (pe-mcp reads the call's top-level keys), never ignored. What "settled" promises, and that an
-    action can still arrive below it and be applied, is 5.1's. Sections 7, 9.1 and 9.4 still describe the
-    vote-era final cuts behind some statuses; their F6 pass is a follow-up.
+    action can still arrive below it and be applied, is 5.1's.
   - **S6 v1.20** (local scripts, @step4-scripts; reviewer @api-eng): `Op::Code.confirm_local: bool`, default false
     and left out when false, and out of the tool schema (its budget; the refusal that asks for it names it);
     `DiagnosticKind::Local` (7).
+  - **S6 v1.21** (removing a script, @logic-eng; reviewer @api-eng): `Op::RemoveScript { script, if_version }` and
+    `Outcome.removal: Option<ScriptRemoval>`, left out of the tool schema (7).
+  - **S6 v1.22** (@api-eng): `SessionEvent::ScriptsNotRunning { count }` (5.4). pe-app also sends `Joined`, `Left`,
+    `CatchingUp` and `CaughtUp` now, which S6 had from the start and nothing ever sent.
 
 ## 12. Open points, and whose they are
 

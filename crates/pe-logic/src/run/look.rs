@@ -46,17 +46,18 @@ pub(super) struct Look {
 }
 
 impl Look {
-    /// Brings it to `store`'s state, for system `plan` of a script whose marks are in `marks`, on the objects with a row of
-    /// every component in `join`. Returns how many objects it went over.
+    /// Brings it to `store`'s state, for system `plan` of a script whose marks are in `marks`, and in `stops` those of where
+    /// it is stopped (3.6), on the objects with a row of every component in `join`. Returns how many objects it went over.
     pub(super) fn follow(
         &mut self,
         plan: &Plan,
         join: &[ComponentId],
         marks: ComponentId,
+        stops: Option<ComponentId>,
         store: &SimStore,
         per_player: Option<&Arc<dyn PerPlayer>>,
     ) -> u64 {
-        let mut tables: BTreeSet<ComponentId> = join.iter().copied().chain([marks]).collect();
+        let mut tables: BTreeSet<ComponentId> = join.iter().copied().chain([marks]).chain(stops).collect();
         // One that waits for a change looks at nothing else.
         match &plan.when {
             Some(w) => tables.extend(w.watched.iter().map(|w| w.0)),

@@ -172,6 +172,9 @@ pub struct Genesis {
     /// (The Private item) A home's Private and invited list, from its `domain.toml`, which the frame-0 root covers
     /// too; beside the record as `home` is.
     pub home_access: Option<pe_world::preset::HomeAccess>,
+    /// What of `home` this build's world refused, left out of the frame-0 world: for the opener to say; beside the
+    /// record as `home` is.
+    pub home_left: pe_world::content::Placed,
 }
 
 /// What A chooses; the record follows from it ([`Genesis::ball_pit`]).
@@ -371,9 +374,11 @@ impl Genesis {
             replica_root: Hash([0; 32]),
             home: params.home.clone(),
             home_access: params.home_access.clone(),
+            home_left: Default::default(),
         };
         genesis.bounds()?;
-        let world = genesis.world()?;
+        let world;
+        (world, genesis.home_left) = genesis.world_and_left()?;
         genesis.root = world.root_hash(DomainId(0));
         let (replica, node, replica_root) = genesis.start(world, Some(params.opener), clock, runner)?;
         genesis.replica_root = replica_root;
@@ -657,6 +662,7 @@ impl Genesis {
             replica_root,
             home: None,
             home_access: None,
+            home_left: Default::default(),
         })
     }
 
@@ -726,6 +732,11 @@ impl Genesis {
 
     /// The frame-0 world the record describes, on its line.
     fn world(&self) -> Result<World, GenesisError> {
+        self.world_and_left().map(|(w, _)| w)
+    }
+
+    /// [`Genesis::world`], with what of the home's content it left out.
+    fn world_and_left(&self) -> Result<(World, pe_world::content::Placed), GenesisError> {
         let session = Session {
             seed: self.preset.seed,
             origin: self.preset.origin,

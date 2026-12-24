@@ -192,6 +192,12 @@ pub trait MenuHost: Send {
     fn open_shipped(&mut self, _w: crate::shipped::Shipped) -> bool {
         false
     }
+    /// Open the home, or reopen it, with its scripts held back (crate::held); `false` with no manager.
+    fn open_without_scripts(&mut self) -> bool {
+        false
+    }
+    /// Start the present domain's scripts, which are held back.
+    fn start_scripts(&mut self) {}
     /// (B7) Connect to it in the background, staying where the player is; `false` with no manager.
     fn connect_address(&mut self, _addr: crate::address::Target, _pinned: Option<pe_seams::MemberKey>) -> bool {
         false
@@ -211,6 +217,10 @@ pub trait MenuHost: Send {
     }
     /// The home's own network level, while the player is in the home (crate::address::HomeReach).
     fn own_reach(&self) -> Option<pe_world::components::Reach> {
+        None
+    }
+    /// The scripts of the domain the player is in (crate::script_list).
+    fn scripts(&self) -> Option<std::sync::Arc<crate::script_list::Scripts>> {
         None
     }
     /// Whether players may join (an admin's edit, crate::address::AccessEdit).
@@ -373,6 +383,8 @@ pub struct Menu {
     keyboard: bool,
     /// The People page (crate::people_page).
     people_page: crate::people_page::PeoplePage,
+    /// The Scripts page under Domains (crate::scripts_page).
+    scripts_page: crate::scripts_page::ScriptsPage,
     /// The other players in the shown frame, for People ([`others_in`]).
     others: Vec<pe_seams::MemberKey>,
     /// Whose pictures, sounds and files are in that frame, for People ([`crate::hidden::media_of`]).
@@ -579,6 +591,7 @@ impl Menu {
             sessions_page: Default::default(),
             keyboard: false,
             people_page: Default::default(),
+            scripts_page: Default::default(),
             others: Vec::new(),
             media: Vec::new(),
             seen: Vec::new(),
@@ -724,9 +737,19 @@ impl Menu {
                     here_line: here_line.map(|l| l.0.0),
                     shipped: view.as_ref().and_then(|v| v.shipped),
                     install,
+                    held: view.as_ref().map(|v| v.scripts.1).unwrap_or_default(),
                     answers: crate::serve::answers(),
                     served: crate::serve::log().newest(crate::sessions_page::SERVED_ROWS),
                     invited: self.host.invited(),
+                    scripts: self.host.scripts().map(|s| {
+                        // Only the names of its rows are read while another page of Domains shows.
+                        if self.sessions_page.shows_scripts() {
+                            self.scripts_page.spec(&s, std::time::Instant::now())
+                        } else {
+                            self.scripts_page.close();
+                            Default::default()
+                        }
+                    }),
                 };
                 Some(self.sessions_page.view(&ctx))
             }
@@ -828,6 +851,17 @@ impl Menu {
                     return;
                 }
                 self.host.my_domain_act(crate::mydomain::Act::Enter, None).unwrap_or_default()
+            }
+            Action::WithoutScripts => {
+                if self.host.open_without_scripts() {
+                    "Opening My Domain without its scripts…".into()
+                } else {
+                    "Opening My Domain needs the in-game sessions".into()
+                }
+            }
+            Action::StartScripts => {
+                self.host.start_scripts();
+                "The scripts are starting.".into()
             }
             Action::Open(w) => {
                 if self.host.open_shipped(w) {
@@ -1213,6 +1247,15 @@ impl Menu {
         }
         if crate::sessions_page::owns(b) {
             return self.press_sessions(b);
+        }
+        if crate::scripts_page::owns(b) {
+            self.host.log(&format!("menu: scripts page {b:#x}"));
+            if let Some(s) = self.host.scripts()
+                && self.scripts_page.press(b, &s, std::time::Instant::now())
+            {
+                self.sessions_page.pager = Default::default();
+            }
+            return;
         }
         // A press of anything else lets go of the keyboard.
         self.sessions_page.unfocus();
@@ -2000,6 +2043,16 @@ impl MenuHost for AppHost {
         self.sessions.as_ref().is_some_and(|a| a.ask(crate::session::Want::Shipped(w)))
     }
 
+    fn open_without_scripts(&mut self) -> bool {
+        self.sessions.as_ref().is_some_and(|a| a.ask(crate::session::Want::WithoutScripts))
+    }
+
+    fn start_scripts(&mut self) {
+        if let Some(s) = crate::mydomain::installed().and_then(|d| d.scripts().cloned()) {
+            s.switch.start();
+        }
+    }
+
     fn connect_address(&mut self, addr: crate::address::Target, pinned: Option<pe_seams::MemberKey>) -> bool {
         self.sessions.as_ref().is_some_and(|a| a.ask(crate::session::Want::Connect(addr, pinned)))
     }
@@ -2019,6 +2072,10 @@ impl MenuHost for AppHost {
 
     fn own_reach(&self) -> Option<pe_world::components::Reach> {
         crate::address::access()?.own_reach()
+    }
+
+    fn scripts(&self) -> Option<std::sync::Arc<crate::script_list::Scripts>> {
+        crate::mydomain::installed()?.scripts().cloned()
     }
 
     fn set_joinable(&mut self, on: bool) {
@@ -2466,9 +2523,11 @@ mod tests {
                 here_line: None,
                 shipped: None,
                 install: None,
+                held: crate::held::Held::No,
                 answers: true,
                 served: (Vec::new(), 0),
                 invited: Vec::new(),
+                scripts: None,
             };
             if sample { Box::new(menu.sessions_page.sample_columns(&ctx)) } else { menu.sessions_page.view(&ctx) }
         };

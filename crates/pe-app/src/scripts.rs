@@ -102,6 +102,8 @@ pub struct ScriptWatch {
     said: BTreeMap<AssetId, (pe_seams::Hash, State)>,
     /// The version of each script last said to have no room for more objects.
     no_room: BTreeMap<AssetId, pe_seams::Hash>,
+    /// The version of each script last said to be stopped on objects, and on how many.
+    stopped_on: BTreeMap<AssetId, (pe_seams::Hash, usize)>,
 }
 
 impl ScriptWatch {
@@ -164,6 +166,17 @@ impl ScriptWatch {
                     .push(Line::Err(format!("pe-app: script {id} faulted at frame {} and stopped: {what}", frame.0))),
             }
         }
+        // Again only once there are ten times as many, so a script that fails everywhere doesn't fill the log.
+        for (asset, (n, why)) in &notes.stopped_on {
+            let Some((_, v, _)) = next.get(asset) else { continue };
+            let said = self.stopped_on.get(asset).filter(|(of, _)| of == v).map_or(0, |s| s.1);
+            if *n >= (10 * said).max(1) {
+                self.stopped_on.insert(*asset, (*v, *n));
+                let on = if *n == 1 { "1 object".to_string() } else { format!("{n} objects") };
+                let id = short(asset);
+                lines.push(Line::Err(format!("pe-app: script {id} stopped on {on} and runs on all others: {why}")));
+            }
+        }
         for (asset, why) in &notes.no_room {
             let Some((_, v, _)) = next.get(asset) else { continue };
             if self.no_room.insert(*asset, *v) != Some(*v) {
@@ -206,6 +219,7 @@ mod tests {
             not_run: not_run.iter().map(|(a, w)| (*a, w.to_string())).collect(),
             faults: faults.iter().map(|(a, w)| (*a, w.to_string())).collect(),
             no_room: Default::default(),
+            stopped_on: Default::default(),
             cycles: Vec::new(),
             order: Default::default(),
         }
@@ -302,6 +316,26 @@ mod tests {
         assert!(watch.update(&snap, &full, &LocalNotes::default()).is_empty(), "said once");
         assert!(watch.update(&snap, &notes(&[], &[]), &LocalNotes::default()).is_empty());
         assert!(watch.update(&snap, &full, &LocalNotes::default()).is_empty(), "not again after a rollback");
+    }
+
+    /// A script stopped on single objects still runs, and its author is told: once, and again when it's ten times as many.
+    #[test]
+    fn a_script_stopped_on_objects_is_said_again_only_when_they_are_many_more() {
+        let mut w = five_kinds();
+        w.set_frame(Frame(10));
+        let snap = w.snapshot(Frame(10));
+        let mut watch = ScriptWatch::default();
+        let mut said = |n: usize| {
+            let on = ScriptNotes { stopped_on: [(ASSET, (n, "why".to_string()))].into(), ..notes(&[], &[]) };
+            let lines = watch.update(&snap, &on, &LocalNotes::default());
+            assert!(watch.not_running().is_empty(), "it runs");
+            lines.into_iter().filter(|l| matches!(l, Line::Err(_))).collect::<Vec<_>>()
+        };
+        let line = |on: &str| {
+            vec![Line::Err(format!("pe-app: script {} stopped on {on} and runs on all others: why", short(&ASSET)))]
+        };
+        assert_eq!((said(1), said(1), said(9)), (line("1 object"), vec![], vec![]));
+        assert_eq!((said(10), said(2), said(99)), (line("10 objects"), vec![], vec![]));
     }
 
     /// A script not yet active has no state, and says nothing.

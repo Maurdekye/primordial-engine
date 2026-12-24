@@ -456,8 +456,8 @@ impl Gate {
     }
 
     /// An API build's turn: after every attester build waiting and the API builds that came before it. `None` once
-    /// `deadline` passes first, and the build leaves the queue.
-    fn api(&self, deadline: Instant) -> Option<Turn<'_>> {
+    /// `deadline` passes first, and the build leaves the queue. Without a deadline it waits as long as it takes.
+    fn api(&self, deadline: Option<Instant>) -> Option<Turn<'_>> {
         let mut g = self.lock();
         let me = g.next;
         g.next += 1;
@@ -468,6 +468,10 @@ impl Gate {
                 g.busy = true;
                 return Some(Turn(self));
             }
+            let Some(deadline) = deadline else {
+                g = self.turn.wait(g).unwrap_or_else(|poisoned| poisoned.into_inner());
+                continue;
+            };
             let now = Instant::now();
             if now >= deadline {
                 g.api.retain(|&t| t != me);
@@ -492,6 +496,8 @@ pub struct Builder {
     gate: Gate,
     /// Kills the builds in flight at a session change ([`Builder::cancel`]).
     kill: pe_logic::build::BuildKill,
+    /// Called before a module goes to the runner ([`Builder::before_run`]).
+    before_run: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
     /// The manifests of the modules it built lately, by module hash, for their commit's `order` lines.
     manifests: Mutex<Vec<(Hash, Arc<pe_logic::manifest::Manifest>)>>,
 }
@@ -507,8 +513,11 @@ fn touch(path: &std::path::Path) {
 }
 
 /// How many committed versions' modules the service keeps on disk ([`Builder`]'s saved modules): the least recently
-/// used go first.
-const SAVED: usize = 64;
+/// used go first. Two full domains' (`MAX_SCRIPTS` each), so a domain whose scripts all start at its opening finds them.
+const SAVED: usize = 2 * pe_world::script::MAX_SCRIPTS;
+
+/// How a saved module's file name ends.
+const SAVED_EXT: &str = ".metered";
 
 /// The versions built, by V: at most [`CACHED`], the least recently used dropped first. Each holds a compiled module,
 /// and an agent iterating with `code_check` builds a new V each time, so the cache can't keep every one; a dropped
@@ -560,7 +569,22 @@ impl Builder {
         let kill = pe_logic::build::BuildKill::new();
         let manifests = Mutex::new(Vec::new());
         let built = Mutex::new(Cache::default());
-        Ok(Builder { config, slot, inbox, ids, built, gate: Gate::default(), kill, manifests })
+        let before_run = std::sync::OnceLock::new();
+        Ok(Builder { config, slot, inbox, ids, built, gate: Gate::default(), kill, before_run, manifests })
+    }
+
+    /// Calls `f` before each module the attester built or found goes to the runner, from where a script can run here (the
+    /// first given wins).
+    pub fn before_run(&self, f: impl Fn() + Send + Sync + 'static) {
+        let _ = self.before_run.set(Box::new(f));
+    }
+
+    /// Hands the runner a module.
+    fn hand_over(&self, inbox: &ModuleInbox, script: Script) -> Result<(), String> {
+        if let Some(f) = self.before_run.get() {
+            f();
+        }
+        inbox.load_script(script).map(|_| ()).map_err(|e| e.to_string())
     }
 
     /// Kills every build in flight, cargo's whole process tree with it, and every build asked for from now on, so the
@@ -620,6 +644,34 @@ impl Builder {
     /// prediction, module doc): the same build and checks as a pending commit's, by a member other than this one.
     pub fn build_for_active(&self, archive: &[u8], row: &ModuleRow) -> Result<Built, RowFail> {
         self.build_checked(archive, row.author_module, |b| active_components_match(b, row), true)
+    }
+
+    /// The build of a saved domain's script, to start it again under its old id ([`crate::starting`]): the module this
+    /// machine kept from when it last ran, else a build among the API's, however long it takes. Kept on disk like any
+    /// committed version. `Err` says why not, in a line for the script's page.
+    pub fn build_saved(&self, archive: &[u8]) -> Result<crate::starting::Module, String> {
+        let first_line = |e: String| format!("{BUILD_FAILED_HERE}: {}", e.lines().next().unwrap_or_default());
+        pe_logic::build::check_archive(archive).map_err(|e| first_line(e.to_string()))?;
+        let v = version_of(archive);
+        let b = match self.cached(&v).or_else(|| self.load_kept(&v)) {
+            Some(b) => b,
+            None => {
+                let _turn = self.gate.api(None).expect("a build without a deadline gets its turn");
+                self.build_in_turn(archive, v).map_err(|e| first_line(e.to_string()))?
+            }
+        };
+        self.inbox.trial_bind(&b.script, &v).map_err(|why| format!("it won't bind: {why}"))?;
+        self.keep(v, &b);
+        self.save(&v, &b);
+        let mut components: Vec<_> = b.described.components.iter().map(|c| c.id()).collect();
+        components.push(tag_desc(&v).id());
+        components.sort();
+        Ok(crate::starting::Module { module: b.described.module, ids: self.ids, components, local: b.described.local })
+    }
+
+    /// The native stack a thread that builds needs ([`ModuleInbox::thread_stack`]).
+    pub(crate) fn thread_stack(&self) -> usize {
+        self.inbox.thread_stack()
     }
 
     /// pe-logic's `build_for_row` of `archive`, whose module must be `author_module` and whose components, with the
@@ -697,8 +749,26 @@ impl Builder {
     /// A saved module is still this machine's own build (D11), and it loads only if its bytes hash to the version's
     /// agreed module (`Script::load_metered`), so a damaged file is built again.
     fn saved_path(&self, v: &Hash, module: &Hash) -> PathBuf {
-        let key = [v.0, self.ids.0.0, self.ids.1.0, module.0].concat();
-        self.config.saved().join(format!("{}.metered", Hash::of("pe.app.saved-module", &key)))
+        self.config.saved().join(format!("{}{module}{SAVED_EXT}", self.saved_prefix(v)))
+    }
+
+    /// How the names of version `v`'s saved modules begin; the module's hash follows.
+    fn saved_prefix(&self, v: &Hash) -> String {
+        let key = [v.0, self.ids.0.0, self.ids.1.0].concat();
+        let hash = Hash::of("pe.app.saved-module", &key).to_string();
+        format!("{}-", &hash[..16])
+    }
+
+    /// Version `v`'s saved module, whichever this machine built: for a script nothing names the module of.
+    fn load_kept(&self, v: &Hash) -> Option<Built> {
+        let prefix = self.saved_prefix(v);
+        std::fs::read_dir(self.config.saved()).ok()?.flatten().find_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            let hex = name.strip_prefix(&prefix)?.strip_suffix(SAVED_EXT)?;
+            let bytes: Option<Vec<u8>> =
+                (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok()).collect();
+            self.load_saved(v, Hash(bytes?.try_into().ok()?))
+        })
     }
 
     /// Version `v`'s saved module, if this machine kept one that is `module` ([`Builder::saved_path`]).
@@ -811,6 +881,10 @@ impl Builder {
 }
 
 impl Builds for Builder {
+    fn uses(&self, asset: [u8; 32], inputs: &pe_seams::replica::OrderInputs) -> Vec<([u8; 32], bool)> {
+        crate::order_notes::uses(asset, inputs)
+    }
+
     /// The `order` lines for a module this builder built (crate::order_notes): its own components under the ids the
     /// build gave them, the engine's by the world's table, another script's as the runner would bind them.
     fn order_notes(
@@ -838,7 +912,7 @@ impl Builds for Builder {
         let b = match self.cached(&v) {
             Some(b) => b,
             None => {
-                let _turn = self.gate.api(deadline).ok_or(BuildRefused::Timeout)?;
+                let _turn = self.gate.api(Some(deadline)).ok_or(BuildRefused::Timeout)?;
                 // Describing the module reads its manifest, which runs it, so the build runs on a thread with the
                 // inbox's stack, never on the API worker's (pe-mcp's blocking pool has 2 MiB, and a guest may use up
                 // to its wasm stack; @engine-architect's Medium on 6700586b).
@@ -1147,6 +1221,27 @@ impl Attester {
         again
     }
 
+    /// The modules a pass over `pending` and `active` would build, by script and version.
+    fn due(
+        &self,
+        pending: &BTreeMap<AssetId, PendingCommit>,
+        active: &BTreeMap<AssetId, ModuleRow>,
+        blob: impl Fn(&BlobRef) -> Option<Arc<[u8]>>,
+    ) -> BTreeMap<(AssetId, Hash), Hash> {
+        let mut modules = BTreeMap::new();
+        for (&asset, p) in pending {
+            if p.void.is_none() && !self.done.contains(&(asset, p.version)) && blob(&p.source).is_some() {
+                modules.insert((asset, p.v()), p.author_module);
+            }
+        }
+        for (&asset, row) in active {
+            if !self.done.contains(&(asset, row.version)) && blob(&row.source).is_some() {
+                modules.insert((asset, row.v()), row.author_module);
+            }
+        }
+        modules
+    }
+
     /// One pass over `pending`, a world's pending commits (`World::pending`), then `active`, its active versions
     /// (`World::modules`), each in asset order (module doc). `blob` gives a source archive from the world's store. A
     /// commit or version whose archive isn't there yet is tried again at the next pass; a voided commit is skipped.
@@ -1165,17 +1260,7 @@ impl Attester {
         // (@engine-architect's ruling on row 1, part 2) Each module this pass will build is under way here from its
         // start: the replica never counts it gone while it builds (a slow build lags, never splits; the user's rule).
         // Builds run inside the pass, so every one this pass takes is started now, and ends loaded or failed below.
-        let mut modules: BTreeMap<(AssetId, Hash), Hash> = BTreeMap::new();
-        for (&asset, p) in pending {
-            if p.void.is_none() && !self.done.contains(&(asset, p.version)) && blob(&p.source).is_some() {
-                modules.insert((asset, p.v()), p.author_module);
-            }
-        }
-        for (&asset, row) in active {
-            if !self.done.contains(&(asset, row.version)) && blob(&row.source).is_some() {
-                modules.insert((asset, row.v()), row.author_module);
-            }
-        }
+        let modules = self.due(pending, active, &blob);
         for module in modules.values() {
             inbox.build_started(*module);
         }
@@ -1193,7 +1278,7 @@ impl Attester {
             let attested_by_another = p.author != self.me || p.attested.iter().any(|(k, _)| *k != self.me);
             match check(p, builder, &archive, attested_by_another) {
                 Ok(built) => {
-                    if let Err(e) = inbox.load_script(built.script) {
+                    if let Err(e) = builder.hand_over(inbox, built.script) {
                         pass.failed.push((asset, v, format!("the module won't load into the runner: {e}")));
                         continue;
                     }
@@ -1242,8 +1327,8 @@ impl Attester {
                 continue;
             }
             match builder.build_for_active(&archive, row) {
-                Ok(built) => match inbox.load_script(built.script) {
-                    Ok(_) => pass.loaded.push((asset, v)),
+                Ok(built) => match builder.hand_over(inbox, built.script) {
+                    Ok(()) => pass.loaded.push((asset, v)),
                     Err(e) => pass.failed.push((asset, v, format!("the module won't load into the runner: {e}"))),
                 },
                 Err(RowFail::Held(why)) => pass.failed.push((asset, v, why)),
@@ -1356,13 +1441,30 @@ impl Post {
     }
 }
 
-/// The attester's thread ([`spawn_attester`]).
-pub struct AttesterThread {
+/// A thread that builds: the attester's ([`spawn_attester`]) or the saved scripts' ([`crate::starting::spawn`]).
+pub struct BuildThread {
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
 
-impl AttesterThread {
+impl BuildThread {
+    /// Starts `run` on a thread with `stack` bytes; it ends once the flag it gets is set.
+    pub(crate) fn spawn(
+        name: &str,
+        stack: usize,
+        run: impl FnOnce(&AtomicBool) + Send + 'static,
+    ) -> io::Result<BuildThread> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let handle = std::thread::Builder::new().name(name.into()).stack_size(stack).spawn(move || run(&flag))?;
+        Ok(BuildThread { stop, handle: Some(handle) })
+    }
+
+    /// Tells the thread to end, without waiting: before [`Builder::cancel`], so it knows why its build failed.
+    pub fn tell(&self) {
+        self.stop.store(true, Ordering::Release);
+    }
+
     /// Stops the thread and waits for it, which takes as long as a build in progress.
     pub fn stop(mut self) {
         self.stop.store(true, Ordering::Relaxed);
@@ -1427,11 +1529,8 @@ pub fn spawn_attester(
     shared: Arc<crate::api::ApiShared>,
     queue: Arc<EditQueue>,
     me: MemberKey,
-) -> io::Result<AttesterThread> {
-    let stop = Arc::new(AtomicBool::new(false));
-    let flag = stop.clone();
-    let stack = inbox.thread_stack();
-    let run = move || {
+) -> io::Result<BuildThread> {
+    BuildThread::spawn("pe-attester", inbox.thread_stack(), move |flag| {
         let mut attester = Attester::new(me);
         // The scripts this machine can't run, as last published: each change is logged.
         let mut not_running: Vec<(AssetId, Frame, String)> = Vec::new();
@@ -1440,7 +1539,16 @@ pub fn spawn_attester(
             let (published, snap) = shared.wait_newer(seen, WAIT);
             seen = published;
             let now = snap.frame();
-            let pass = attester.pass(snap.pending(), snap.modules(), |r| snap.blob(r), &builder, &inbox);
+            // A script that was replaced or removed before its module was built here still ran in the frames between, and
+            // the replica steps them again with it: the last agreed state names it until then. Those are under way from
+            // here too, though the others are built first: the replica would count one that nobody builds as gone.
+            let agreed = shared.agreed_snapshot();
+            for module in attester.due(&BTreeMap::new(), agreed.modules(), |r| snap.blob(r)).values() {
+                inbox.build_started(*module);
+            }
+            let mut pass = attester.pass(snap.pending(), snap.modules(), |r| snap.blob(r), &builder, &inbox);
+            let past = attester.pass(&BTreeMap::new(), agreed.modules(), |r| snap.blob(r), &builder, &inbox);
+            pass.failed.extend(past.failed);
             for (asset, v, why) in &pass.failed {
                 crate::err!("pe-app: this machine's build of script {} at {v:?} failed: {why}", short(asset));
             }
@@ -1471,7 +1579,6 @@ pub fn spawn_attester(
                 shared.scripts_not_running(now_not.clone());
                 not_running = now_not;
             }
-            let agreed = shared.agreed_snapshot();
             unsent.extend(pass.attest.into_iter().map(Post::Attest));
             unsent.extend(pass.failures.into_iter().map(Post::Failure));
             unsent.extend(attester.reposts(now, agreed.frame(), agreed.pending()).into_iter().map(Post::Attest));
@@ -1506,13 +1613,11 @@ pub fn spawn_attester(
                 None => true,
             });
         }
-    };
-    let handle = std::thread::Builder::new().name("pe-attester".into()).stack_size(stack).spawn(run)?;
-    Ok(AttesterThread { stop, handle: Some(handle) })
+    })
 }
 
 /// An asset's first bytes, in hex, for a log line.
-fn short(asset: &AssetId) -> String {
+pub(crate) fn short(asset: &AssetId) -> String {
     asset.iter().take(4).map(|b| format!("{b:02x}")).collect()
 }
 
@@ -1607,11 +1712,11 @@ mod tests {
         let gate = Gate::default();
         let held = gate.attester();
         let t0 = Instant::now();
-        assert!(gate.api(t0 + Duration::from_millis(60)).is_none(), "timed out");
+        assert!(gate.api(Some(t0 + Duration::from_millis(60))).is_none(), "timed out");
         assert!(t0.elapsed() >= Duration::from_millis(60));
         assert!(gate.lock().api.is_empty(), "left the queue");
         drop(held);
-        assert!(gate.api(Instant::now() + Duration::from_secs(1)).is_some(), "free again");
+        assert!(gate.api(Some(Instant::now() + Duration::from_secs(1))).is_some(), "free again");
     }
 
     /// The attester's builds go before API builds that came first, and API builds go in their order of arrival.
@@ -1635,8 +1740,11 @@ mod tests {
         for (name, attester) in [("api 1", false), ("api 2", false), ("attester", true)] {
             let (gate, tx) = (gate.clone(), tx.clone());
             threads.push(thread::spawn(move || {
-                let _turn =
-                    if attester { Some(gate.attester()) } else { gate.api(Instant::now() + Duration::from_secs(30)) };
+                let _turn = if attester {
+                    Some(gate.attester())
+                } else {
+                    gate.api(Some(Instant::now() + Duration::from_secs(30)))
+                };
                 tx.send(name).unwrap();
             }));
             let n = threads.len();
@@ -1744,7 +1852,7 @@ mod tests {
         // What v0.2.1 left, and what a service stopped half-way did.
         std::fs::create_dir_all(dir.join("target/wasm32-unknown-unknown")).expect("an old folder");
         std::fs::create_dir_all(dir.join("0/target/tmp/rustcAbC")).expect("a stopped build's");
-        let builder = Builder::new(config, inbox).expect("a builder");
+        let builder = Builder::new(config.clone(), inbox.clone()).expect("a builder");
         assert!(!dir.join("0/target/tmp").exists());
         let gone = (0..100).any(|_| {
             std::thread::sleep(Duration::from_millis(50));
@@ -1782,6 +1890,18 @@ mod tests {
         assert!(left(), "a build that worked leaves its source for the next to replace");
         assert!(builder.build(&broken).is_err() && !left());
         assert!(builder.prebuild(&broken, module).is_err() && !left());
+        // A saved domain's script: the module is kept when it is first started, and a later service builds nothing.
+        let lamp = pe_logic::build::pack(&lamp).expect("packs");
+        assert!(builder.load_kept(&version_of(&lamp)).is_none(), "only what was committed is kept");
+        let started = builder.build_saved(&lamp).expect("the lamp starts");
+        assert_eq!((started.module, started.ids, started.local), (module, builder.ids(), false));
+        drop(builder);
+        let later = Builder::new(config, inbox).expect("a later builder");
+        assert_eq!(later.load_kept(&version_of(&lamp)).map(|b| b.described.module), Some(module));
+        assert_eq!(later.build_saved(&lamp), Ok(started));
+        assert_eq!(later.cached(&version_of(&lamp)).map(|b| b.build_ms), Some(0), "loaded, not built");
+        let why = later.build_saved(&refused).expect_err("today's rules hold for a saved script too");
+        assert!(why.starts_with(BUILD_FAILED_HERE), "{why}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

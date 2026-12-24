@@ -337,7 +337,7 @@ pub enum Here {
     /// This store remembers its file and lists it: a write adds only what it changes.
     Listed,
     /// Read whole, and saved whole ([`Store::save`]): its file is in the old form, or this store remembers nothing.
-    Read(Content),
+    Read(Box<Content>),
 }
 
 /// The home's file was replaced under its lock, which no version of the game does.
@@ -413,7 +413,7 @@ impl Store {
             return Ok(Here::Listed);
         }
         let content = self.load()?.content;
-        Ok(if self.listed()? { Here::Listed } else { Here::Read(content) })
+        Ok(if self.listed()? { Here::Listed } else { Here::Read(Box::new(content)) })
     }
 
     /// Whether this store remembers the home as its file is now, so that its list ([`Store::icons`]) is that file's.
@@ -457,9 +457,9 @@ impl Store {
         Ok(found.flatten())
     }
 
-    /// Object `n` of a [`Here::Listed`] home with everything under it.
-    pub fn part(&self, n: u64) -> io::Result<Content> {
-        self.with_list(|l, s| l.subtree(s, n))?.ok_or_else(replaced)
+    /// Object `n` of a [`Here::Listed`] home with everything under it, as `me` may have it.
+    pub fn part(&self, n: u64, me: Option<pe_seams::MemberKey>) -> io::Result<Content> {
+        self.with_list(|l, s| l.subtree(s, n, me))?.flatten().ok_or_else(replaced)
     }
 
     /// Adds `piece`'s objects to a [`Here::Listed`] home, under its lock, and writes only them.
@@ -495,6 +495,17 @@ impl Store {
             | Pick::Before { content: c, .. } => c.strip_settings(),
             Pick::New | Pick::Over(_) => 0,
         };
+        // A file with a part this build can't read, such as its scripts, is kept as it is before anything goes over it: the
+        // next save, here or by an object kept from another domain, won't have that part.
+        let unread = match &pick {
+            Pick::Current(c) if !c.unread.is_empty() => Some(CONTENT),
+            Pick::Older { name, content: c, .. } if !c.unread.is_empty() => Some(name.as_str()),
+            _ => None,
+        };
+        if write && let Some(from) = unread {
+            let kept = self.keep_aside(from, "whole")?;
+            crate::err!("home: a part of {from} can't be read here; kept as {}", kept.display());
+        }
         let mut settings = match fs::read_to_string(self.dir.join(SETTINGS)) {
             Ok(t) => Settings::decode(&t),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -726,16 +737,22 @@ impl Store {
         Ok(Newest::None(damaged))
     }
 
-    /// Copies the damaged `home.bin` aside as `home.bin.damaged-<unix s>`, whole and flushed; the file itself
-    /// stays until its replacement is written over it. A copy with the same bytes, kept by a recovery that then
-    /// failed, is used again, so retries (as on a full disk) don't pile up copies.
+    /// Copies the damaged `home.bin` aside as `home.bin.damaged-<unix s>`; the file itself stays until its replacement is
+    /// written over it.
     fn keep_damaged(&self) -> io::Result<PathBuf> {
-        self.keep_aside("damaged")
+        self.keep_aside(CONTENT, "damaged")
     }
 
-    /// [`Store::keep_damaged`], as `home.bin.<why>-<unix s>`.
-    fn keep_aside(&self, why: &str) -> io::Result<PathBuf> {
-        let bytes = fs::read(self.content_path())?;
+    /// Copies `home.bin` aside as `home.bin.whole-<unix s>`, for a home this build didn't open whole: the next save won't
+    /// have what was left out.
+    pub fn keep_whole(&self) -> io::Result<PathBuf> {
+        self.keep_aside(CONTENT, "whole")
+    }
+
+    /// Copies `file` of the home aside as `home.bin.<why>-<unix s>`, whole and flushed. A copy with the same bytes, kept
+    /// before (by a recovery that then failed, say, as on a full disk), is used again, so retries don't pile up copies.
+    fn keep_aside(&self, file: &str, why: &str) -> io::Result<PathBuf> {
+        let bytes = fs::read(self.dir.join(file))?;
         let prefix = format!("{CONTENT}.{why}-");
         for e in fs::read_dir(&self.dir)?.filter_map(Result::ok) {
             if e.file_name().to_string_lossy().starts_with(&prefix)
@@ -908,6 +925,48 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     })
 }
 
+/// What the page says of a home this build didn't open whole ([`pe_world::content::Content::place`],
+/// [`Content::unread`]), if so, with where the file is `kept` as it was.
+pub fn changed_line(content: &Content, placed: &pe_world::content::Placed, kept: Option<&Path>) -> Option<String> {
+    let mut said = Vec::new();
+    if !placed.left.is_empty() {
+        let mut names: Vec<String> = Vec::new();
+        for l in &placed.left {
+            let name = content.item_view(l.item).map(|v| v.name).filter(|n| !n.is_empty());
+            let name = name.unwrap_or_else(|| "an object without a name".into());
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        let more = names.len().saturating_sub(NAMED);
+        names.truncate(NAMED);
+        let more = if more > 0 { format!(" and {more} more") } else { String::new() };
+        let what = if placed.left.len() == 1 { "One object".into() } else { format!("{} objects", placed.left.len()) };
+        said.push(format!(
+            "{what} of My Domain couldn't be opened, so you don't see it here: {}{more}.",
+            names.join(", ")
+        ));
+    }
+    // One by one, or the section they are in as a whole.
+    match content.unread.len() + placed.refused.len() {
+        0 => {}
+        1 if !content.unread.iter().any(|u| u == "scripts") => {
+            said.push("A script of My Domain couldn't be read, so it isn't here.".to_string());
+        }
+        _ => said.push("Scripts of My Domain couldn't be read, so they aren't here.".to_string()),
+    }
+    if said.is_empty() {
+        return None;
+    }
+    if let Some(name) = kept.and_then(Path::file_name) {
+        said.push(format!("The file as it was is kept as {} in the home's folder.", name.to_string_lossy()));
+    }
+    Some(said.join(" "))
+}
+
+/// How many objects [`changed_line`] names.
+const NAMED: usize = 3;
+
 // ---- saving a running home -----------------------------------------------------------------------------------
 
 /// How often a running home saves while anything changed (design d1, 1.2).
@@ -949,6 +1008,9 @@ struct Job {
     unsaved: std::sync::atomic::AtomicBool,
 }
 
+/// Why the last save of a session is made.
+const SESSION_END: &str = "session end";
+
 impl Job {
     /// The page's lasting line while the home isn't being saved: why, or `None` once it is again. Another line there (an
     /// older version's changes, say) stays.
@@ -967,17 +1029,17 @@ impl Job {
         // A setting that can't be written is said too, though no object changed (@neon-reviewer).
         let (a, b) = (self.keep_browsable(snap.browsable()), self.keep_private(snap.private(), snap.invited()));
         let unkept = a.or(b).or(self.keep_reach()).map(|e| format!("Your domain's settings aren't being saved: {e}"));
-        match self.save_objects(&snap) {
+        match self.save_objects(&snap, why == SESSION_END) {
             Ok(wrote) => {
                 // Only a note on the page: a save that leaves scripts out has gone through, so the player may go on (Leave,
                 // another domain).
                 if let Some(p) = self.page.get() {
-                    p.note(scripts_unsaved(pe_world::savelog::has_scripts(&snap, &self.exclude)));
+                    p.note(still_building(pe_world::savelog::unsaved_scripts(&snap, &self.exclude)));
                 }
                 if let Some(w) = wrote {
                     let skipped = match w.skipped {
                         0 => String::new(),
-                        n => format!("; {n} script row(s) not saved yet (content keeps engine components only)"),
+                        n => format!("; {n} row(s) of scripts still being built, not saved yet"),
                     };
                     let missing = match w.missing {
                         0 => String::new(),
@@ -1004,25 +1066,29 @@ impl Job {
         }
     }
 
-    fn save_objects(&self, snap: &std::sync::Arc<pe_world::WorldSnapshot>) -> io::Result<Option<growing::Wrote>> {
+    fn save_objects(
+        &self,
+        snap: &std::sync::Arc<pe_world::WorldSnapshot>,
+        last: bool,
+    ) -> io::Result<Option<growing::Wrote>> {
         let mut running = self.running.lock().unwrap_or_else(|e| e.into_inner());
         if running.is_none() {
             let mut opened = self.opened.lock().unwrap_or_else(|e| e.into_inner());
             let empty = Content::default();
             let content = opened.as_deref().unwrap_or(&empty);
-            *running = Some(growing::Running::open(&self.store, content, snap, self.built, self.exclude.clone())?);
+            *running = Some(growing::Running::open(&self.store, content, self.built, self.exclude.clone())?);
             *opened = None;
         }
         match running.as_mut() {
-            Some(r) => r.save(&self.store, snap),
+            Some(r) => r.save(&self.store, snap, last),
             None => Ok(None),
         }
     }
 }
 
-/// What My Domain's page says while the home has scripts, which no save keeps yet.
-fn scripts_unsaved(some: bool) -> Option<String> {
-    some.then(|| "Scripts in your domain aren't saved yet: they're gone once it closes.".into())
+/// What My Domain's page says while the home has data of scripts whose first version is still being built: no save keeps it.
+fn still_building(some: bool) -> Option<String> {
+    some.then(|| "A script in your domain is still being built. It's saved once it runs.".into())
 }
 
 impl Job {
@@ -1099,8 +1165,7 @@ pub struct Saver {
 impl Saver {
     /// Starts saving the home on `line` (built with `seed`) from `shared`'s snapshots into `store`. `opened` is the
     /// content the session started from, which counts as saved. `browsable` and `private` are `domain.toml`'s values
-    /// and their carries' end flags; `own_reach` is the home's own network level, `domain.toml`'s now. `lock` is the
-    /// home's, held since before `opened` was read ([`Store::load`]).
+    /// and their carries' end flags; `own_reach` is the home's own network level, `domain.toml`'s now. `lock` is the home's, held since before `opened` was read ([`Store::load`]).
     #[allow(clippy::too_many_arguments)]
     pub fn start(
         store: Store,
@@ -1116,7 +1181,7 @@ impl Saver {
         use std::sync::atomic::{AtomicBool, Ordering};
         // A later version's home is known at once, so the page says that nothing will be saved.
         store.not_newer()?;
-        let exclude = pe_world::preset::home::scenery_ids(line, seed).to_vec();
+        let exclude = pe_world::preset::home::scenery_ids().to_vec();
         let reach = *own_reach.lock().unwrap_or_else(|e| e.into_inner());
         let job = std::sync::Arc::new(Job {
             store,
@@ -1177,7 +1242,7 @@ impl Saver {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
-        let _ = self.job.save_latest("session end");
+        let _ = self.job.save_latest(SESSION_END);
     }
 }
 
@@ -1347,10 +1412,9 @@ mod tests {
         (page, job)
     }
 
-    /// A home with a script is saved without it. Its page says so for as long as it is there, and the save has still
-    /// gone through, so nobody is kept in the home for it.
+    /// A home with a script is saved with it, and its page has nothing to say about that.
     #[test]
-    fn a_home_with_a_script_says_it_isnt_saved_and_lets_its_player_go() {
+    fn a_home_with_a_script_is_saved_with_it() {
         use pe_world::edit::{Actor, AssetTarget, Op, Row, Target, Transaction};
         let dir = temp("scripted");
         let store = given(dir.clone());
@@ -1377,8 +1441,11 @@ mod tests {
         let (page, job) = saver_of(&w, &store);
         for _ in 0..2 {
             assert_eq!(job.save_latest("Leave"), Ok(()), "the second time with nothing new to write");
-            assert!(page.page().status.is_some_and(|l| l.contains("aren't saved yet")));
+            assert_eq!(page.page().status, None);
         }
+        let kept = store.load().unwrap().content;
+        assert_eq!(kept.scripts.scripts.len(), 1, "with its script");
+        assert_eq!(kept.scripts.rows.len(), 1, "and the script's row on its object");
         // Any other lasting line stays, and what fails is said first.
         page.warn(Some("another line".into()));
         assert_eq!(job.save_latest("Leave"), Ok(()));
@@ -1932,7 +1999,7 @@ mod tests {
     #[test]
     fn a_file_put_in_a_running_home_s_place_is_kept_aside() {
         let line = pe_seams::LineId(pe_seams::Hash([4; 32]));
-        let exclude = pe_world::preset::home::scenery_ids(line, 5).to_vec();
+        let exclude = pe_world::preset::home::scenery_ids().to_vec();
         for (k, case) in ["shorter", "longer", "gone on elsewhere", "something else"].into_iter().enumerate() {
             let dir = temp(&format!("in-place-{k}"));
             let store = given(dir.clone());
@@ -1965,9 +2032,9 @@ mod tests {
             let blobs = pe_world::BlobStore::default();
             let w = pe_world::preset::home::home_on(line, 5, blobs, pe_seams::Pos::ORIGIN, &c).unwrap().world;
             let snap = w.snapshot(pe_seams::Frame(0));
-            let mut r = growing::Running::open(&store, &c, &snap, (line, 5), exclude.clone()).unwrap();
+            let mut r = growing::Running::open(&store, &c, (line, 5), exclude.clone()).unwrap();
             fs::write(dir.join(CONTENT), &put).unwrap();
-            assert!(r.save(&store, &snap).unwrap().is_some(), "{case}");
+            assert!(r.save(&store, &snap, false).unwrap().is_some(), "{case}");
             assert_eq!(content_of(&fs::read(dir.join(CONTENT)).unwrap()).items.len(), c.items.len(), "{case}");
             let kept = names(&dir).into_iter().find(|n| n.starts_with("home.bin.found-"));
             assert_eq!(fs::read(dir.join(kept.expect(case))).unwrap(), put, "{case}");
@@ -1982,16 +2049,16 @@ mod tests {
         let dir = temp("adrift");
         let store = given(dir.clone());
         let line = pe_seams::LineId(pe_seams::Hash([4; 32]));
-        let exclude = pe_world::preset::home::scenery_ids(line, 5).to_vec();
+        let exclude = pe_world::preset::home::scenery_ids().to_vec();
         let c = pe_world::preset::home::starter();
         let blobs = pe_world::BlobStore::default();
         let w = pe_world::preset::home::home_on(line, 5, blobs, pe_seams::Pos::ORIGIN, &c).unwrap().world;
         let snap = w.snapshot(pe_seams::Frame(0));
-        let mut ids = pe_world::preset::home::content_ids(&snap, line, 5, &c).unwrap();
+        let mut ids = pe_world::preset::home::content_ids(line, 5, &c);
         ids.pop();
         let mut r = growing::Running::of(store.put(&c, true).unwrap(), &ids, exclude);
         for _ in 0..2 {
-            r.save(&store, &snap).unwrap();
+            r.save(&store, &snap, false).unwrap();
             assert_eq!(store.load().unwrap().content.items.len(), c.items.len());
         }
         let _ = fs::remove_dir_all(dir);
@@ -2079,22 +2146,21 @@ mod tests {
             let blobs = pe_world::BlobStore::default();
             pe_world::preset::home::home_on(line, 5, blobs, pe_seams::Pos::ORIGIN, c).unwrap().world
         };
-        let exclude = pe_world::preset::home::scenery_ids(line, 5).to_vec();
-        // As a world gives it back: that rounds a place on the negative side in its last bits, once.
-        let start = open(&pe_world::preset::home::starter()).snapshot(pe_seams::Frame(0));
-        let start = start.content(&start.content_roots(&exclude), pe_seams::Pos::ORIGIN).unwrap();
+        let exclude = pe_world::preset::home::scenery_ids().to_vec();
+        // As a world gives it back: that rounds a place on the negative side in its last bits, once. With its things' ids:
+        // a home that has none yet gets them with its next save.
+        let start = open(&pe_world::preset::home::starter());
+        let start = Content::whole(&start, &start.content_roots(&exclude), pe_seams::Pos::ORIGIN, None).unwrap();
         store.save(&start).unwrap();
         let w = open(&start);
         let snap = w.snapshot(pe_seams::Frame(0));
-        let run = |c: &Content, snap: &pe_world::WorldSnapshot| {
-            growing::Running::open(&store, c, snap, (line, 5), exclude.clone()).unwrap()
-        };
-        let mut r = run(&start, &snap);
+        let run = |c: &Content| growing::Running::open(&store, c, (line, 5), exclude.clone()).unwrap();
+        let mut r = run(&start);
         let was = fs::read(dir.join(CONTENT)).unwrap();
-        assert!(r.save(&store, &snap).unwrap().is_none(), "as it was opened");
+        assert!(r.save(&store, &snap, false).unwrap().is_none(), "as it was opened");
         assert_eq!(fs::read(dir.join(CONTENT)).unwrap(), was);
         fs::remove_file(dir.join(CONTENT)).unwrap();
-        assert!(r.save(&store, &snap).unwrap().is_some_and(|w| w.objects == start.items.len()));
+        assert!(r.save(&store, &snap, false).unwrap().is_some_and(|w| w.objects == start.items.len()));
         assert_eq!(content_of(&fs::read(dir.join(CONTENT)).unwrap()), start);
         // One object moved in a home that isn't running, and it opens again.
         let mut moved = start.clone();
@@ -2102,8 +2168,8 @@ mod tests {
         store.save(&moved).unwrap();
         let grown = fs::read(dir.join(CONTENT)).unwrap();
         let snap = open(&moved).snapshot(pe_seams::Frame(0));
-        let mut r = run(&moved, &snap);
-        assert!(r.save(&store, &snap).unwrap().is_some(), "a new base");
+        let mut r = run(&moved);
+        assert!(r.save(&store, &snap, false).unwrap().is_some(), "a new base");
         assert_eq!(fs::read(store.older(1)).unwrap(), grown, "and the file before it");
         assert_eq!(content_of(&fs::read(dir.join(CONTENT)).unwrap()), moved);
         let _ = fs::remove_dir_all(dir);
@@ -2258,16 +2324,41 @@ mod tests {
         }
     }
 
+    /// A home with scripts this build can't read opens without them, and its file is kept whole, once, before anything is
+    /// written over it, also when the write is an object kept from another domain.
+    #[test]
+    fn a_home_with_scripts_nobody_here_can_read_keeps_its_file() {
+        let dir = temp("unread");
+        let store = given(dir.clone());
+        let mut c = pe_world::preset::home::starter();
+        c.steps = 7;
+        let mut file = c.encode();
+        let at = file.windows(5).rposition(|w| w == b"steps").unwrap();
+        file[at..at + 5].copy_from_slice(b"later");
+        pe_world::test_util::rehash(&mut file);
+        fs::write(dir.join(CONTENT), &file).unwrap();
+        assert_eq!(store.read().unwrap().content.unread, ["later"]);
+        let whole = || names(&dir).into_iter().filter(|n| n.starts_with("home.bin.whole-")).collect::<Vec<_>>();
+        assert!(whole().is_empty(), "reading writes nothing");
+        crate::mydomain::keep(&store, &pe_world::preset::home::starter().subtree(0, None).unwrap(), None).unwrap();
+        let kept = whole();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(fs::read(dir.join(&kept[0])).unwrap(), file);
+        assert!(store.load().unwrap().content.unread.is_empty());
+        assert_eq!(whole(), kept, "once");
+        let _ = fs::remove_dir_all(dir);
+    }
+
     /// A home from a kit of before 2026-12-17 can hold a copied `World settings` (A9): its `Access` row had 4 bytes
-    /// then, and a second `Limits` row is refused at any size. Either refuses the whole home; the load takes them off,
-    /// and so does the map's read.
+    /// then, and a second `Limits` row is refused at any size. A home would open without an object that has either; the
+    /// load takes them off, and so does the map's read.
     #[test]
     fn a_home_holding_another_domain_s_settings_still_opens() {
         use pe_world::components::ids;
         use pe_world::preset::home::home_on;
-        let opens = |c: &Content| {
+        let whole = |c: &Content| {
             let line = pe_world::preset::genesis_line(b"a home's record");
-            home_on(line, 5, pe_world::BlobStore::default(), pe_seams::Pos::ORIGIN, c).map(|_| ())
+            home_on(line, 5, pe_world::BlobStore::default(), pe_seams::Pos::ORIGIN, c).expect("opens").left.whole()
         };
         let dir = temp("settings-row");
         let store = given(dir.clone());
@@ -2277,13 +2368,13 @@ mod tests {
             with.items[0].rows.push(row);
         }
         with.items[0].rows.sort_by_key(|r| r.0);
-        assert!(opens(&with).is_err(), "the control: as saved, the whole home is refused");
+        assert!(!whole(&with), "the control: as saved, the object is left out");
         fs::write(dir.join(BEFORE), pe_world::test_util::format_1(&with)).unwrap();
         assert_eq!(store.peek().unwrap().1, starter, "the map's read goes without the rows too");
         let l = store.load().unwrap();
         assert_eq!(l.content, starter, "the object stays, without the rows");
         assert!(l.note.contains("settings out of 1 of its objects"), "{}", l.note);
-        opens(&l.content).expect("the home opens");
+        assert!(whole(&l.content), "nothing is left out");
         assert_eq!(names(&dir), [BEFORE, SETTINGS, CONTENT, FROM], "written once, and");
         let kept = content_of(&fs::read(dir.join(CONTENT)).unwrap());
         assert_eq!(kept, starter, "home.bin itself never holds them");

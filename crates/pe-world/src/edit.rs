@@ -122,7 +122,7 @@ impl Row {
 /// The asset a `CommitScript` commits to (7.9; @coordinator-opus): an existing asset, or a new one
 /// whose id is derived from the creating entry and `k`, its index among the entry's new assets
 /// ([`crate::script::asset_created`]), as a new object's is. No op names a new asset's id itself, so a modified client
-/// can't squat on another's pending id or reuse a destroyed one.
+/// can't squat on another's pending id. `Existing` may name a removed script (7.9a), which then starts from no version.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AssetTarget {
     Existing([u8; 32]),
@@ -198,6 +198,10 @@ pub enum Op {
     SetFieldMode { id: Target, component: ComponentId, field: u16, mode: Option<crate::per_player::ModeRow> },
     /// `SetField` with whose value it sets ([`Scope`]; logic.md 7.4). A plain `SetField` is [`Scope::ByMode`].
     SetFieldIn { id: Target, component: ComponentId, instance: u16, field: u16, value: Vec<u8>, scope: Scope },
+    /// Points element `element` of the `ObjectRef` field `field` at `to` (3.2): an existing object, one this transaction
+    /// creates, also in a later op, or nothing (`Root`). `Invalid` if no op of the transaction creates `New(k)`. Nothing
+    /// is checked about an existing object, which may be gone by now: a link to a missing object counts as empty.
+    SetLink { id: Target, component: ComponentId, instance: u16, field: u16, element: u32, to: Target },
     /// The inverse of an edit that set a member's own per-player value (logic.md 7.4): `member`'s feed row of the
     /// field back to `row`, or removed. Only `member`'s own entry applies it, so no one sets another's input.
     RestoreFeed {
@@ -219,6 +223,10 @@ pub enum Op {
         field: Option<String>,
         pin: Option<crate::cycle_pins::PinRow>,
     },
+    /// Takes script `script` out of the world with its data on every object (7.9a). `base` is a version of it the author
+    /// saw: the one in use, the idle entry's, or one waiting to activate. Refused as `Stale` if it's none of these by now. The only op
+    /// of its transaction. Its inverse is empty: a rollback undoes it, an undo doesn't yet.
+    RemoveScript { script: crate::script::AssetId, base: Version },
 }
 
 /// Whose value a field edit sets (logic.md 7.4; the user's ruling A, 2026-11-28: "a hand edit of a per-player field
@@ -515,7 +523,7 @@ impl Transaction {
                             w.u8(crate::tree::field_byte(f));
                             w.u32(f.offset);
                             w.u32(f.count);
-                            w.text(&f.unit);
+                            w.text(f.note());
                         }
                     }
                     w.len(modes.len());
@@ -591,6 +599,20 @@ impl Transaction {
                     w.u16(*field);
                     w.bytes(value);
                     w.u8(scope.code());
+                }
+                Op::SetLink { id, component, instance, field, element, to } => {
+                    w.u8(18);
+                    w.target(*id);
+                    w.u128(component.0);
+                    w.u16(*instance);
+                    w.u16(*field);
+                    w.u32(*element);
+                    w.target(*to);
+                }
+                Op::RemoveScript { script, base } => {
+                    w.u8(19);
+                    w.raw(script);
+                    w.version(base);
                 }
                 Op::RestoreFeed { id, component, field, member, row } => {
                     w.u8(15);
@@ -829,8 +851,8 @@ impl<'a> R<'a> {
                             let (kind, color) = crate::tree::field_of_byte(self.u8()?)?;
                             let offset = self.u32()?;
                             let count = self.u32()?;
-                            let unit = self.text(u16::MAX as usize)?;
-                            let mut f = FieldDesc::new(&fname, kind, offset as usize, count).with_unit(&unit);
+                            let note = self.text(u16::MAX as usize)?;
+                            let mut f = FieldDesc::new(&fname, kind, offset as usize, count).with_note(&note)?;
                             f.color = color;
                             fields.push(f);
                         }
@@ -941,6 +963,15 @@ impl<'a> R<'a> {
                     };
                     Op::RestoreFeed { id, component, field, member, row }
                 }
+                18 => Op::SetLink {
+                    id: self.target()?,
+                    component: self.component()?,
+                    instance: self.u16()?,
+                    field: self.u16()?,
+                    element: self.u32()?,
+                    to: self.target()?,
+                },
+                19 => Op::RemoveScript { script: self.arr()?, base: self.version()? },
                 _ => return None,
             });
         }

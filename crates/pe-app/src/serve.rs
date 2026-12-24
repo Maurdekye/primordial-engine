@@ -204,7 +204,7 @@ pub fn answer(
             if !placeable(&shape) {
                 return no(if shape.files { Refused::Files } else { Refused::TooLarge });
             }
-            let Ok(piece) = snap.content(&[id], Pos::ORIGIN) else { return no(Refused::Unknown) };
+            let Ok(piece) = snap.content(&[id], Pos::ORIGIN, Some(key)) else { return no(Refused::Unknown) };
             if copy_blocked_by(&piece, Some(key)).is_some() {
                 return no(Refused::Protected);
             }
@@ -477,7 +477,7 @@ pub(crate) mod tests {
             .unwrap()
             .world
             .snapshot(pe_seams::Frame(0));
-        let scenery = pe_world::preset::home::scenery_ids(line, 1).to_vec();
+        let scenery = pe_world::preset::home::scenery_ids().to_vec();
         let roots = snap.content_roots(&scenery);
         let locked = *roots.iter().find(|r| snap.name(**r).as_deref() == Some(protected_name.as_str())).unwrap();
         let free = *roots.iter().find(|r| **r != locked).unwrap();
@@ -657,7 +657,7 @@ pub(crate) mod tests {
         let (snap, locked, free, _) = world();
         for id in [locked, free] {
             let s = snap.content_shape(id).unwrap();
-            let piece = snap.content(&[id], Pos::ORIGIN).unwrap();
+            let piece = snap.content(&[id], Pos::ORIGIN, None).unwrap();
             let hashes: BTreeSet<[u8; 32]> = s.blobs.iter().map(|(r, _)| r.hash).collect();
             assert_eq!(hashes, piece.blobs.keys().copied().filter(|h| *h != [0; 32]).collect(), "the same blobs");
             assert_eq!(s.protected, copy_blocked_by(&piece, None).is_some());

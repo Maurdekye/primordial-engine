@@ -17,14 +17,14 @@ use std::io;
 use std::process::ExitStatus;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use pe_api::api::{Api, NotRunning, SessionFacts, WorldSource};
 use pe_api::builds::Builds;
 use pe_api::changes::{CAPACITY, ChangeLog};
 use pe_api::queue::EditQueue;
 use pe_mcp::host::{self, HostOpts};
-use pe_seams::world_api::{self, Link, MemberId, WorldApi};
+use pe_seams::world_api::{self, Link, MemberBrief, MemberId, SessionEvent, WorldApi};
 use pe_seams::{ChainId, EntryRef, Frame, LineId, MemberKey, Replica, SimRate};
 use pe_world::edit::Transaction;
 use pe_world::script::AssetId;
@@ -157,8 +157,41 @@ struct Inner {
     /// The scripts this machine's runner doesn't run, or that faulted, as the simulation thread last found them
     /// (`crate::scripts::ScriptWatch::not_running`).
     runner_not_running: Vec<(AssetId, Frame, String)>,
+    /// The saved scripts that wait to be started, as [`crate::starting`] last found them.
+    not_started: Vec<(AssetId, Frame, String)>,
+    /// The scripts a player asked to start again ([`ApiShared::start_again`]).
+    start_asked: Vec<AssetId>,
     /// What the runner computed the world's order from, as the simulation thread last found it (logic.md 3.5).
     order: Arc<pe_seams::replica::OrderInputs>,
+    /// What [`ApiShared::session_news`] last told.
+    told: Told,
+}
+
+/// How long this machine is behind before whoever watches the session is told: a frame or two late is nothing to report.
+const BEHIND_TOLD: Duration = Duration::from_secs(1);
+
+/// The session as those who watch it were last told of it.
+#[derive(Default)]
+struct Told {
+    /// The other players in the settled world; `None` until a settled world with any player at all has come.
+    members: Option<BTreeSet<MemberKey>>,
+    /// Since when this machine has been behind, and whether that was told.
+    behind: Option<(Instant, bool)>,
+    /// Whether it was ever told as caught up.
+    caught_up: bool,
+    /// The scripts it can't run and why, as [`Inner::not_running`] lists them. Not since when: that moves while the
+    /// author's own commit is predicted.
+    not_running: Vec<(AssetId, String)>,
+}
+
+impl Inner {
+    /// Each script that doesn't run on this machine, once: the attester's (not built here) first, then the runner's for any
+    /// other, then the saved ones not started. Those have no running version, so neither list before names them.
+    fn not_running(&self) -> impl Iterator<Item = &(AssetId, Frame, String)> {
+        let attester = &self.scripts_not_running;
+        let runner = self.runner_not_running.iter().filter(move |(a, _, _)| !attester.iter().any(|(b, _, _)| b == a));
+        attester.iter().chain(runner).chain(&self.not_started)
+    }
 }
 
 impl ApiShared {
@@ -184,7 +217,10 @@ impl ApiShared {
             not_responding: Vec::new(),
             pairs: Vec::new(),
             runner_not_running: Vec::new(),
+            not_started: Vec::new(),
+            start_asked: Vec::new(),
             order: Arc::default(),
+            told: Told::default(),
         };
         ApiShared { facts, keep_frames, inner: Mutex::new(inner), fresh: Condvar::new() }
     }
@@ -212,6 +248,11 @@ impl ApiShared {
         let wait = self.fresh.wait_timeout_while(g, timeout, |g| g.published <= seen);
         let (g, _) = wait.unwrap_or_else(|e| e.into_inner());
         (g.published, g.latest.clone())
+    }
+
+    /// The newest snapshot.
+    pub fn newest(&self) -> Arc<WorldSnapshot> {
+        self.lock().latest.clone()
     }
 
     /// The replica's world at `Cv`, as `final_()` reads it: the build thread's final state.
@@ -282,6 +323,49 @@ impl ApiShared {
         self.lock().scripts_not_running = list;
     }
 
+    /// What `watch`'s `session` is told since the last call (api.md 5.4), at each publication: who joined and who left, once
+    /// that is settled; this machine falling behind for a while, and being back; and that other scripts don't run here now.
+    /// Whoever is there when this machine first catches up never joined, and it never tells of its own player: its admission
+    /// can settle after it has caught up. The first time it catches up is always told, however soon: a change refused as
+    /// `not_ready` says to wait for that.
+    pub fn session_news(&self, now: Instant) -> Vec<SessionEvent> {
+        let mut g = self.lock();
+        let mut news = Vec::new();
+        // A joiner's settled world is an empty one until the settled frame has reached its import, which can be after it has
+        // caught up (@engine-architect). No world is without players, so that one says nothing of who is here.
+        let playing: Vec<MemberKey> = g.agreed.members().map(|(k, _)| k).filter(|k| *k != MemberKey::LOGIC).collect();
+        let me = self.facts.me;
+        let others = || playing.iter().filter(move |k| Some(**k) != me);
+        if !playing.is_empty() && !g.told.members.as_ref().is_some_and(|told| others().eq(told)) {
+            let is: BTreeSet<MemberKey> = others().copied().collect();
+            let was = g.told.members.replace(is.clone());
+            if let Some(was) = was.filter(|_| g.caught_up_once) {
+                let brief = |k: &MemberKey| MemberBrief { member: (*k).into(), name: name_of(*k) };
+                news.extend(is.difference(&was).map(|k| SessionEvent::Joined { member: brief(k) }));
+                news.extend(was.difference(&is).map(|k| SessionEvent::Left { member: brief(k) }));
+            }
+        }
+        if g.caught_up {
+            let first = !std::mem::replace(&mut g.told.caught_up, true);
+            if matches!(g.told.behind.take(), Some((_, true))) || first {
+                news.push(SessionEvent::CaughtUp);
+            }
+        } else {
+            let (since, told) = g.told.behind.get_or_insert((now, false));
+            if !*told && now.saturating_duration_since(*since) >= BEHIND_TOLD {
+                *told = true;
+                news.push(SessionEvent::CatchingUp);
+            }
+        }
+        if !g.not_running().map(|(a, _, why)| (a, why)).eq(g.told.not_running.iter().map(|(a, why)| (a, why))) {
+            let now: Vec<_> = g.not_running().map(|(a, _, why)| (*a, why.clone())).collect();
+            let count = u32::try_from(now.len()).unwrap_or(u32::MAX);
+            g.told.not_running = now;
+            news.push(SessionEvent::ScriptsNotRunning { count });
+        }
+        news
+    }
+
     /// The scripts whose build failed on this machine, as the attester last found them (`Attester::not_running`'s
     /// "its build here failed"), for pe-diverge: a rung-2 repair waiting on such a module's hold ends at once
     /// (divergence.md 4.2, build asymmetry).
@@ -296,6 +380,32 @@ impl ApiShared {
     /// with the attester's: the simulation thread sets them after each publication (crate::scripts).
     pub fn runner_not_running(&self, list: Vec<(AssetId, Frame, String)>) {
         self.lock().runner_not_running = list;
+    }
+
+    /// The saved scripts that don't run yet and why, for session_info with the others: [`crate::starting`]'s thread sets
+    /// them when they change.
+    pub fn not_started(&self, list: Vec<(AssetId, Frame, String)>) {
+        self.lock().not_started = list;
+    }
+
+    /// Asks this machine to try to start script `a` again: the button on the script's page.
+    pub fn start_again(&self, a: AssetId) {
+        self.lock().start_asked.push(a);
+    }
+
+    /// Takes what [`ApiShared::start_again`] was asked.
+    pub fn asked_to_start(&self) -> Vec<AssetId> {
+        std::mem::take(&mut self.lock().start_asked)
+    }
+
+    /// Whether this machine's replica is caught up ([`ApiShared::caught_up`]).
+    pub fn is_caught_up(&self) -> bool {
+        self.lock().caught_up
+    }
+
+    /// Whether it has been at least once, so its world is complete (`SessionFacts::caught_up_once`).
+    pub fn was_caught_up(&self) -> bool {
+        self.lock().caught_up_once
     }
 
     /// What the runner computed the world's order from, for a commit's `order` lines (crate::order_notes): the
@@ -363,6 +473,13 @@ impl EditIndex {
     }
 }
 
+/// The member's name as the pages show it ([`crate::player_name::known`]), else "member " and its key's first four
+/// bytes in hex.
+fn name_of(key: MemberKey) -> String {
+    let short = || format!("member {:02x}{:02x}{:02x}{:02x}", key.0[0], key.0[1], key.0[2], key.0[3]);
+    crate::player_name::known(key).unwrap_or_else(short)
+}
+
 /// pe-api's `WorldSource` over [`ApiShared`] (app.md 3.1).
 pub struct ApiWorld(pub Arc<ApiShared>);
 
@@ -412,12 +529,8 @@ impl WorldSource for ApiWorld {
         self.0.lock().edits.by_entry.get(&entry).cloned()
     }
 
-    /// The member's name as the pages show it ([`crate::player_name::known`]), else "member " and its key's first four
-    /// bytes in hex.
     fn member_name(&self, member: MemberId) -> Option<String> {
-        let key: MemberKey = member.into();
-        let short = || format!("member {:02x}{:02x}{:02x}{:02x}", key.0[0], key.0[1], key.0[2], key.0[3]);
-        Some(crate::player_name::known(key).unwrap_or_else(short))
+        Some(name_of(member.into()))
     }
 
     fn session(&self) -> SessionFacts {
@@ -437,13 +550,8 @@ impl WorldSource for ApiWorld {
             joining: g.joining,
             not_responding: g.not_responding.iter().map(|(k, s)| (MemberId::from(*k), *s)).collect(),
             pairs: g.pairs.clone(),
-            // The attester's (not built here) first, then the runner's for any other script.
-            scripts_not_running: (g.scripts_not_running.iter())
-                .chain(
-                    g.runner_not_running
-                        .iter()
-                        .filter(|(a, _, _)| !g.scripts_not_running.iter().any(|(b, _, _)| b == a)),
-                )
+            scripts_not_running: g
+                .not_running()
                 .map(|(script, since, why)| NotRunning {
                     script: *script,
                     object: None,
@@ -584,6 +692,99 @@ mod tests {
         w.0.agreed(snap(64));
         w.0.agreed(snap(72));
         assert_eq!((w.final_().frame(), w.0.agreed_older()), (Frame(72), 1));
+    }
+
+    /// (api.md 5.4) Whoever watches the session hears who joined and who left, that this machine is behind for a while and
+    /// back, and that a script stopped or started running here. Each once, and nothing while nothing changes.
+    #[test]
+    fn a_watcher_of_the_session_is_told_what_changes_once() {
+        let me = MemberKey([9; 32]);
+        let s = ApiShared::new(snap(0), Facts { me: Some(me), ..facts() });
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let with = |frame: u64, keys: &[u8]| {
+            let mut w = pe_world::World::new(0, pe_world::BlobStore::default());
+            keys.iter().for_each(|k| w.set_member(MemberKey([*k; 32]), pe_world::perm::EDIT));
+            w.set_frame(Frame(frame));
+            w.snapshot(Frame(0))
+        };
+        let joined = |k: u8| (MemberId::from(MemberKey([k; 32])), true);
+        let who = |news: Vec<SessionEvent>| -> Vec<(MemberId, bool)> {
+            let one = |e| match e {
+                SessionEvent::Joined { member } => (member.member, true),
+                SessionEvent::Left { member } => (member.member, false),
+                other => panic!("{other:?}"),
+            };
+            news.into_iter().map(one).collect()
+        };
+        assert_eq!(s.session_news(at(0)), []);
+        s.agreed(with(5, &[1]));
+        assert_eq!(s.session_news(at(100)), []);
+        s.agreed(with(10, &[1, 2]));
+        assert_eq!(s.session_news(at(900)), [], "they were there before it caught up, and it isn't late for long");
+        assert_eq!(s.session_news(at(1000)), [SessionEvent::CatchingUp]);
+        assert_eq!(s.session_news(at(5000)), []);
+        s.caught_up(true);
+        assert_eq!(s.session_news(at(5100)), [SessionEvent::CaughtUp]);
+        assert_eq!(s.session_news(at(5200)), []);
+        // A short delay is nothing to tell.
+        s.caught_up(false);
+        assert_eq!(s.session_news(at(6000)), []);
+        s.caught_up(true);
+        assert_eq!(s.session_news(at(6500)), []);
+
+        s.agreed(with(15, &[1, 2, 9]));
+        assert_eq!(s.session_news(at(6550)), [], "its own admission, settled only now");
+        s.agreed(with(20, &[1, 2, 3, 9]));
+        assert_eq!(who(s.session_news(at(6600))), [joined(3)]);
+        s.agreed(with(30, &[1, 3, 4]));
+        assert_eq!(who(s.session_news(at(6700))), [joined(4), (MemberId::from(MemberKey([2; 32])), false)]);
+        assert_eq!(s.session_news(at(6800)), []);
+
+        let row = |a: u8, why: &str| ([a; 32], Frame(5), why.to_string());
+        let count = |count| [SessionEvent::ScriptsNotRunning { count }];
+        s.scripts_not_running(vec![row(1, "not built here")]);
+        assert_eq!(s.session_news(at(6900)), count(1));
+        // The runner says so of the same one, and of another.
+        s.runner_not_running(vec![row(1, "not held"), row(2, "it faulted")]);
+        assert_eq!(s.session_news(at(7000)), count(2));
+        assert_eq!(s.session_news(at(7100)), []);
+        // Nothing that `session` shows: the runner's reason for the one that isn't built here, and only since when.
+        s.runner_not_running(vec![row(1, "it faulted"), row(2, "it faulted")]);
+        assert_eq!(s.session_news(at(7110)), []);
+        s.scripts_not_running(vec![([1; 32], Frame(6), "not built here".to_string())]);
+        assert_eq!(s.session_news(at(7120)), []);
+        s.runner_not_running(vec![row(1, "not held"), row(2, "it won't bind")]);
+        assert_eq!(s.session_news(at(7200)), count(2), "another reason is news too");
+        s.not_started(vec![row(3, "it is being built")]);
+        assert_eq!(s.session_news(at(7210)), count(3), "a saved script that waits to be started");
+        s.scripts_not_running(vec![]);
+        s.runner_not_running(vec![]);
+        assert_eq!(s.session_news(at(7250)), count(1));
+        s.not_started(vec![]);
+        assert_eq!(s.session_news(at(7300)), count(0));
+
+        // Caught up at once: an agent whose change was refused before that waits for it.
+        let s = ApiShared::new(snap(0), facts());
+        assert_eq!(s.session_news(at(0)), []);
+        s.caught_up(true);
+        assert_eq!(s.session_news(at(500)), [SessionEvent::CaughtUp]);
+        s.caught_up(false);
+        assert_eq!(s.session_news(at(1000)), []);
+        s.caught_up(true);
+        assert_eq!(s.session_news(at(1500)), [], "only the first time");
+        // Its first settled world came only after that, as a joiner's can: whoever is in it was there. (And a player alone
+        // hears of the first one to come.)
+        s.agreed(with(10, &[1, 2]));
+        assert_eq!(s.session_news(at(1600)), []);
+        s.agreed(with(20, &[1, 2, 3]));
+        assert_eq!(who(s.session_news(at(1700))), [joined(3)]);
+        let s = ApiShared::new(snap(0), Facts { me: Some(me), ..facts() });
+        s.caught_up(true);
+        s.agreed(with(10, &[9]));
+        assert_eq!(s.session_news(at(0)), [SessionEvent::CaughtUp]);
+        s.agreed(with(20, &[4, 9]));
+        assert_eq!(who(s.session_news(at(100))), [joined(4)]);
     }
 
     #[test]

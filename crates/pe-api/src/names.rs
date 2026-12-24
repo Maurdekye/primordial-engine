@@ -1,10 +1,11 @@
 //! How the API names component types (api.md 4.3; ruling, after @fable-reviewer).
 //!
 //! pe-world's registry keeps every script version's components, and every version has its own tag, `pe.tag`. The
-//! API shows only what runs:
+//! API shows only what an object can have:
 //! - **Visible:** the engine's components (ids below `SCRIPT_ID_FLOOR`, `Node` left out) and the components of each
-//!   script's active version (`ModuleRow.components`), tags left out. A pending, voided or replaced version's
-//!   components never resolve and are never listed; a tag is reached only through `attach`/`detach`.
+//!   script's active version (`ModuleRow.components`) or, while none runs, of its idle entry (`IdleScript`, a first
+//!   version that waits among them), tags left out. Any other pending, voided or replaced version's components never
+//!   resolve and are never listed; a tag is reached only through `attach`/`detach`.
 //! - **A call that names an object** resolves a bare name among the engine's components and those of the scripts
 //!   attached to that object (whose active tag it carries). Two matches are refused as ambiguous, with the
 //!   qualified forms; an engine name a script attached there also declares is ambiguous too, so a later engine
@@ -86,9 +87,9 @@ pub struct Names {
     name_of: BTreeMap<ComponentId, String>,
     /// Visible components by bare name, in registry order.
     by_name: BTreeMap<String, Vec<ComponentId>>,
-    /// Each active version's components, tags left out: their script.
+    /// Each active version's or idle entry's components, tags left out: their script.
     script_of: BTreeMap<ComponentId, AssetId>,
-    /// Each active version's tag, by script.
+    /// Each active version's or idle entry's tag, by script.
     tags: BTreeMap<AssetId, ComponentId>,
 }
 
@@ -96,8 +97,10 @@ impl Names {
     pub fn new(snap: &WorldSnapshot) -> Names {
         let mut n = Names::default();
         let mut active: BTreeMap<ComponentId, AssetId> = BTreeMap::new();
-        for (a, m) in snap.modules() {
-            for c in &m.components {
+        // A script without a running version shows its idle entry's: they can be on objects already (logic.md 6.2c).
+        let running = snap.modules().iter().map(|(a, m)| (a, &m.components));
+        for (a, components) in running.chain(snap.idle_scripts().iter().map(|(a, i)| (a, &i.components))) {
+            for c in components {
                 active.insert(*c, *a);
             }
         }
@@ -109,7 +112,7 @@ impl Names {
                 if d.name() == TAG_NAME {
                     n.tags.insert(*a, id);
                     false
-                } else if d.name() == pe_world::script::MARKS_NAME {
+                } else if pe_world::script::is_kept_for_it(d.name()) {
                     false
                 } else {
                     n.script_of.insert(id, *a);

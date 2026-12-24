@@ -64,6 +64,20 @@ pe_sdk::system! {
     }
 }
 
+pe_sdk::component! {
+    /// Counts its steps, and makes `want` objects in each.
+    pub struct Stamp { want: u32, steps: u32 }
+}
+
+pe_sdk::system! {
+    fn stamp(stage: PrePhysics, read: [], write: [s: Stamp { want, mut steps }], creates: true) |ctx, me| {
+        me.s.steps += 1;
+        for n in 0..me.s.want {
+            ctx.create(&Made { n })?;
+        }
+    }
+}
+
 pe_sdk::system! {
     fn sweep(stage: PostPhysics, read: [m: Made], write: [], creates: true) |ctx, me| {
         let _ = me.m.n;
@@ -145,6 +159,6 @@ pe_sdk::system! {
 }
 
 pe_sdk::script!(
-    components: [Busy, Wide, Idle, Maker, Made, Seek, Dial, Lamp, Deep, Watch, Crier, Pose],
-    systems: [early, late, widen, idle, make, sweep, seek, turn, glow, deep, watch, cry],
+    components: [Busy, Wide, Idle, Maker, Made, Seek, Dial, Lamp, Deep, Watch, Crier, Stamp, Pose],
+    systems: [early, late, widen, idle, make, sweep, seek, turn, glow, deep, watch, cry, stamp],
 );

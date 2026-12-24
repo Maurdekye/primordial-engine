@@ -177,7 +177,8 @@ The guest reads the columns, writes its `write` columns in place and appends com
 3. applies the commands in buffer order: create, destroy, attach, emit event, write to another object through a
    declared handle.
 
-A trap or a bad status discards the whole call: no row and no command of it is applied (3.6).
+A trap or a bad status discards the whole call: no row and no command of it is applied. It then runs again without the
+objects it failed on (3.6).
 
 **As built in v0** (pe-logic `run`, 2026-11-11) [V `crates/pe-logic/tests/run.rs`, with the test script
 `tests/scripts/tally`]:
@@ -187,7 +188,8 @@ A trap or a bad status discards the whole call: no row and no command of it is a
   same offsets (5000 objects over two systems: more than one batch each, every row right).
 - **A system call is all its batches.** Host functions read the store as it was when the call began, so the rows
   and commands of every batch are held until the last batch returns, then the rows are written and the commands
-  applied, in batch order. A fault in any batch discards all of it.
+  applied, in batch order. A fault in any batch discards all of it, and the call runs again without the objects it
+  failed on (3.6).
 - **Engine rows a script wrote** pass the world's edit checks as well as the store's field check: `StageCtx::validate`
   (pe-world's `World::check_script_row`: the edit rules, held pose, no author, since attaching the tag carried the
   owner's consent). With no check given, a call that writes an engine row faults (fail closed; @shader-reviewer).
@@ -337,7 +339,7 @@ machine, or anything outside the domain.
 | `pe.call(slot, object, args, args_len, results, results_len) -> i32` | Runs another script's method on the object, at once (3.8). 0, or why it didn't run | The system declares the method, at `slot` of its `calls`; at most 64 bytes each way; `run::CALL_FUEL` and the method's own fuel |
 | `pe.room() -> i32` | How many more objects the script could make as the call began (4.4) | 0 for a system that doesn't declare `creates` |
 | `pe.query_near(component, centre, radius, dst, cap) -> i32` | Finds objects with the declared component and a world position, within an inclusive world-space radius of the centre. Ordered by distance, then by object id | The centre must be in the current batch and is excluded from the results. Both stages accept radii from 0 to 64 metres and return at most `min(cap, 256)` results |
-| `pe.rand(object, stream) -> i64` | 64 bits for (frame, script, system, object, stream): pe-core's `Rng::for_frame` over the domain's seed, keyed by the rest. A pure function: the same arguments give the same bits, so each draw in a row uses its own stream [V pe-logic `tests/run.rs`: four draws distinct, the same in a fresh world, different in another frame] | The object is a pointer to its 16 bytes; the guest names it, the host keys it |
+| `pe.rand(object, stream) -> i64` | 64 bits for (step, script, system, object, stream): pe-core's `Rng::for_frame` over the domain's seed, keyed by the rest. A pure function: the same arguments give the same bits, so each draw in a row uses its own stream [V pe-logic `tests/run.rs`: four draws distinct, the same in a fresh world, different in another frame] | The object is a pointer to its 16 bytes; the guest names it, the host keys it |
 | `pe.log(ptr, len)` | A diagnostic line for the author's tools only; never affects state | Dropped outside `code.test` and the author's machine |
 
 In `system!`, `reads: [Hand, Pose, MyComponent]` declares the cross-object reads. List those types in
@@ -365,6 +367,24 @@ contexts, references, methods, calls and other scripts' names (3.2). The host co
 There is deliberately no host function for maths. Transcendental functions come from Rust's own library compiled
 into the module, so they are the same bytes on every machine [I; to check with the measurements of section 11].
 
+### 3.4a The step count and the time
+
+A script counts by **the domain's own step**: the steps of every session it was open, up to this one (pe-world
+`World::steps`). A saved domain goes on where it was closed, and the time in between doesn't count, while the engine's
+frames start at 0 in each session. Shared scripts, methods and local scripts are all told the same number, and
+`pe.rand` draws by it, so a domain opened again doesn't draw its first session's numbers a second time. The ids of what a
+script creates come from the session's line and frame, as before.
+[V pe-logic `tests/run.rs`, `a_script_counts_on...`; `tests/calls.rs`, `a_method_is_told...`; `tests/local.rs`,
+`a_local_script_is_told...`]
+
+- **`ctx.frame()`** is that step, 64 bits.
+- **`ctx.time()`** is it in seconds, an `f64`: exact to far less than a step for as long as a domain can be played.
+- **`ctx.time_s()`** is the same as an `f32`. It moves in steps of 1/128 s after 36 hours of play and of 1/16 s after 12
+  days, so it is for short effects only.
+- **An object taken to another domain** meets another count. A script that stores "ends at step 5,000,000" is wrong there,
+  and the engine can't tell: such a script stores how many steps are left.
+- A pure link is told neither (3.7).
+
 ### 3.5 Order within a frame
 
 - A frame runs stages in a fixed order. Proposed for M1, to agree with WS-state: **inputs applied → logic
@@ -376,7 +396,8 @@ into the module, so they are the same bytes on every machine [I; to check with t
   - **Nodes.** Every system of every bound script the world hasn't stopped (3.6), plus the physics step (PHYSICS). A
     machine that met the world after a script stopped may never have had its module, so none counts it. A method runs at
     its caller's place, so what it reads and writes counts as its caller's (3.8). A system's key is its script's age
-    (`born`, the frame its asset first activated, carried forward by every later version and never taken from a commit),
+    (`born`, the domain's step at which its asset first ran, carried forward by every later version and through a save, and
+    never taken from a commit),
     then the asset id, then the system's index. PHYSICS's key is higher than every system's.
   - **Edges, per field.** The writers of a field run by key, oldest first (an edge from every older writer to every
     younger one), so each sees the ones before and the newest write stands. Two scripts may write one field; the commit warns that one
@@ -595,6 +616,40 @@ nothing until it happens, however many objects carry it. [V `tests/when.rs`]
 Every trap is deterministic under section 5: fuel, call depth, `unreachable`, an out-of-bounds access, an integer
 divide by zero, a bad status, an invalid written row, a command buffer overflow, memory growth past the limit.
 
+- **A fault counts for the object it happened on, not for the script** [V `tests/run.rs`,
+  `a_fault_stops_the_script_on_that_object_only`]. The script rests on that object and goes on with all others. So a mistake
+  far away stops nothing here.
+  - *How the object is found:* the call is undone, and those of its objects that it fails on alone are left out. Then it
+    runs again without them. What the script does on the others is therefore exactly what it would do if those objects
+    weren't there [V `tests/run.rs`, `what_a_script_does_elsewhere_is_as_if...`].
+    - All objects of a call see the same state and nothing of each other. So if it fails while it runs, its objects are
+      halved until single ones are left. One that never ends uses all it may each time, so there each object runs alone.
+    - If what it asks for can't be done, or it calls methods, each object runs alone from the same state, and what it did
+      is written only if it gave a command that can fail. If none fails, each runs after what those before it did, since a
+      command can fail because of another object's.
+    - *A script's memory* (statics, what it set aside) goes back to its start when a call fails, and again after the
+      search, and so does that of every script it calls. So the run that counts finds nothing of what was undone or only
+      tried [V `tests/run.rs`, `a_script_keeps_nothing_of_the_search...`; `tests/calls.rs`,
+      `a_called_script_keeps_nothing...`], but also nothing its other systems left there earlier in the step. Each half
+      starts with fresh memory too. Objects tried one by one share it, as they do in one call: starting afresh for each
+      would cost too much with thousands of them.
+    - Links (3.7) and systems that wait for a change (3.5b) run on one object at a time anyway, so it is known whose
+      failure it was, a command's too [V `tests/when.rs`, `a_waiting_system_stops_only_on_the_objects...`].
+    - Without a failure none of this runs. Then a script that is stopped nowhere costs what it always did, and one that
+      is costs one walk along its marks more.
+  - *The mark is world state:* a row on that object, with the domain's step, the fault's code and the system, in a
+    component every script has without declaring it (`pe.stopped`, world-model.md 7.9). Like the marks of 3.7, nobody
+    edits it, and no copy and no save has it. A mark from before the running version first ran doesn't count, so a new
+    version starts on every object again.
+  - *It stops everywhere,* marked in its `modules` row as below, in four cases: no one object is to blame (it fails on all
+    together and on none alone); leaving objects out makes others fail, eight times in one step; failures use up what
+    they may in one step, and its own used the most (4.5), as a script does that never ends on two objects at once [V
+    `tests/run.rs`, `a_script_that_never_ends_on_many_objects...`]; or it is a version from before there was such a mark.
+  - *A method* (3.8) that fails stops its script on the object it was called on. If its caller then fails too, neither has
+    happened, and only the caller's script stops.
+  - *A player's local script* (7.5) still stops as a whole, on that player's machine only.
+  - *Its author is told* on the console: on how many objects, which ones (up to nine), and what went wrong on the last.
+    Again when there are ten times as many. It is read from the marks, so a machine that joined later says the same.
 - The call's writes and commands are discarded: every batch of the system call (3.3). That includes a fault while
   the call is applied (a create the store refuses, past a world limit or onto an id that exists): the runner takes
   the store's copy-on-write snapshot before it applies a call and restores it, with the spawn counts, on a fault
@@ -605,7 +660,7 @@ divide by zero, a bad status, an invalid written row, a command buffer overflow,
   access before the depth meter fires: the stack sits below the data and grows down past address 0 [V pe-logic
   `tests/run.rs`, `sink`]. Recursion with no frame in memory hits the depth meter [V, `dive`]. Both are the same on
   every machine, since the module's bytes fix every frame's size.
-- The script is marked **faulted at frame F** in its `modules` row (6.1), keyed by asset like every fault, with the
+- A script that stops everywhere is marked **faulted at frame F** in its `modules` row (6.1), keyed by asset, with the
   fault's kind as `runtime::Fault::code` numbers it (1 Fuel, 2 Depth, 3 Unreachable, 4 OutOfBounds, 5 DivideByZero,
   6 IntegerOverflow, 7 BadConversion, 8 IndirectCall, 9 BadPointer, 10 Status, 11 InvalidRow, 12 BadCommand,
   13 Other; never renumbered; `HostStack` has no code, being local) [V `tests/runtime.rs`, `fault_codes...`]. That is world state:
@@ -692,8 +747,7 @@ field a link writes is **driven**: anything else written to it is put back in th
     area after each run. If the module's memory (all but the dead stack) or its globals are then not as they started,
     the script faults, however the write got there.
   - *Its fuel limit is per object* (`run::LINK_FUEL`).
-  - *A fault is the same everywhere.* It undoes the whole pass, marks too, so the link is due again on the same objects
-    if the script runs on.
+  - *A fault is the same everywhere.* The link stops on that object, and the pass goes on with the others.
 - **What it costs today** [V `tests/links.rs`, `cost_of_a_link_on_500_moving_objects`; release, idle priority, a busy
   PC]: a run is 6 to 10 us, so one link on 500 objects takes 3 to 5 ms in a step that changes all their inputs, and a
   rollback pays that again for each replayed step. Objects that move while the link's inputs don't change cost 0.8 ms at most.
@@ -758,13 +812,13 @@ binds, on an object that carries its script's tag. A caller can't widen that, wh
   - `Circle`: that script is running already, further out in the same chain of calls;
   - `TooDeep`: more than 8 scripts (`run::MAX_CHAIN`), one inside the other.
 - **Whose fault it is.** A method that panics, or writes a row the world refuses, loses what that call wrote, with what
-  it called in turn, and **its own script** stops. Its caller gets `Stopped`. That holds even if the caller faults after
-  it. So a method must not trust its arguments: another script can stop it for everyone by passing something it panics
-  on. A few commands can fail only when they happen, such as a throw of an object with no body. Then nothing of the
-  caller's whole call lands, for any of its objects: undoing only the method would leave a caller that was told it
-  worked. That costs one step, once, since the method's script then stops and the caller runs again in the next. Fuel
-  and call depth are **the caller's**: a method runs on what is left of both, so one that never ends stops the system
-  that started it, and no method on the way.
+  it called in turn, and **its own script** stops **on that object** (3.6). Its caller gets `Stopped`. If the caller itself
+  faults after it, neither happened: it is as if it hadn't called. A method must not trust its arguments: another script
+  can stop it on an object by passing something it panics on. A few commands can fail only when they happen, such as a
+  throw of an object with no body. Then the caller's whole call is undone and runs again in the same step, and is told
+  `Stopped`: undoing only the method would leave a caller that was told it worked. Fuel and call depth are **the
+  caller's**: a method runs on what is left of both, so one that never ends stops the system that started it, on the
+  object that called, and no method on the way.
 - **What a call costs.** About 4 to 6 us on a desktop PC, besides what the method itself does, so 1,000 calls take 4 to 6 ms
   of a step's 16.7 ms at 60 Hz [V `tests/calls.rs`, `cost_of_1000_calls`; release, a busy PC]. The caller pays it in
   fuel: 10,000 units (`run::CALL_FUEL`) and the bytes of the rows and values, so one batch of a system can make at most
@@ -998,10 +1052,10 @@ has free, and all of them refuse the same scripts. The numbers are v0.3.0's star
 | new objects a script makes in one step | 1,024 (`MAX_MADE_PER_STEP`) | as the create or copy applies |
 | objects scripts may bring the world to | 4,096 (`MAX_SCRIPT_OBJECTS`) | as the create or copy applies |
 
-- **The number of scripts** is the assets with a current version, local scripts included, plus the new ones waiting to
-  activate. A new script past it is refused `TooManyScripts { limit }`, and nothing changes. **A new version of a script
+- **The number of scripts** is the assets with a current version, local scripts included, plus those with data and no
+  running version (6.2c), the new ones waiting to activate among them. A new script past it is refused `TooManyScripts { limit }`, and nothing changes. **A new version of a script
   the domain has always goes through**, and scripts already there are never touched. A first version that was voided
-  gives its place back. A script can't be removed yet, so one nobody uses keeps its place. [V pe-world
+  gives its place back, unless an object has its data (6.2c), and so does a removed script (world-model.md 7.9a). [V pe-world
   `tests/script.rs`, `a_full_world_refuses...`]
 - **A script's memory** is its 64 KiB stack, the 256 KiB batch area, its statics, and what it adds while it runs. What it
   sets aside at the start is in the module's bytes, so every machine refuses the same build (`Refused`, 6.2a item 2), and
@@ -1069,19 +1123,37 @@ query pays for the objects near its centre (3.4).
 3. Its author is told that the scripts did too much together, not that one of its systems is broken.
 4. In the next step all others run as usual.
 
-- **"Newest" is by the version that runs:** the frame it activated (6.1), and of two in the same frame the one with the
-  later key. No machine's clock counts. So an old script whose new version is heavy is a new one. **A game its author
+- **"Newest" is by the version that runs:** the domain's step at which it first ran (`changed`), which a save keeps, and
+  of two in the same step the one with the later key. No machine's clock counts. So an old script whose new version is heavy is a new one. **A game its author
   has just edited can therefore be the one that stops,** also when another script grew.
 - **Why the newest:** what already ran is protected, so nobody can push a game out by adding heavy scripts. The price:
   if an old script grows until the budget is gone, newer ones with a real share stop first.
-- **If another script already stopped in this step,** nobody else does: the next step has the room it took. A call that
-  ends in a trap counts as all the fuel it was given, since what it used isn't known.
+- **If another script already stopped everywhere in this step,** nobody else does: the next step has the room it took.
 - **A rollback decides again,** like everything else here: the budget is counted from the state and the step's own
   calls. If a late input means it never ran out, the stop is undone with it, and the other way round. [V
   `tests/work.rs`, `a_late_input_undoes_the_stop_or_brings_it`; pe-replica `tests/logic.rs`,
   `a_script_stopped_for_too_much_work...`]
 - **A player's local scripts** (7.5) share a budget of their own on their machine: `STEP_FUEL` in a step's pass, a
   quarter of it in a pass before a display frame. Past it one stops there, by the same rule, on that machine only.
+
+**Failures have an allowance of their own,** three quarters as much as the budget. A call that failed and the search for the
+object it failed on (3.6) come out of that, so a failing script takes no room from the others: they run in the same step.
+[V `tests/work.rs`, `a_failure_takes_nothing_from_the_others`]
+
+- It is enough for one call that never ends, that call once more on the object to blame, and a search among the others.
+- **When it is used up,** the script whose failures used the most stops everywhere, and nobody else. The call being looked
+  into is undone, and all other scripts go on in the same step. [V `a_search_that_takes_too_long_stops...`]
+- What failures use beyond it comes out of the budget. If that then runs out, the same script is the one that stops.
+- **A failure excuses nothing:** if the step is too full without it, the newest stops as above. [V
+  `a_failure_doesnt_excuse_a_step_that_is_too_full`]
+- **Systems that wait for a change are the exception:** if one fails, its other due objects run again in the same step, and
+  both passes come out of what all such systems and links share (3.7). So others can wait a step longer.
+- **A call that never ends, late in a step that is almost full,** runs out of the budget before its own limit. Nobody
+  can tell then that it never ends, so the newest stops as above, not necessarily the endless one.
+- *Later:* each object that fails costs a search, so many failing one step after another cost one each. A command that
+  named its object could be blamed without one.
+- A call that ends in a trap counts as all the fuel it was given, since what it used isn't known, except after a panic or an
+  error the engine found: there the module has written its count down.
 
 **What a unit is.** Most instructions cost one, slow ones more (5.2), and the engine's work is priced from measurements,
 so that a unit takes about half a nanosecond at most, except for reads all over memory. The prices are part of the
@@ -1108,7 +1180,8 @@ Linux and Windows machines give 0.1-0.6 for the kinds of `time_of_a_unit_of_work
   removals in one step it is stopped.
 
 **Why 60 million.** A step in which scripts use all of it takes them about 30 ms on those machines, and one that only
-calculates about 7 ms. So the worst case is about two steps long. Removals aren't worse: an object takes about 2.5 us
+calculates about 7 ms. So the worst case is about two steps long, or three and a half in a step in
+which failures use all they may too. Removals aren't worse: an object takes about 2.5 us
 [V `time_of_a_command`, 500 at a time on GitHub's Linux], so 4,096 of them take about 10 ms [I].
 
 Half as much would already stop honest worlds: 256 small scripts of twelve systems each, all with something to do, use
@@ -1690,6 +1763,59 @@ What prevention leaves: a local failure that survives its retries, the memory ca
 compiler differs in a way not yet measured (only Windows and Linux on one x86-64 PC so far [V]), a compiler crash
 on one host, and a dishonest author aiming at a limit. Those split a member off, as ruled.
 
+### 6.2c A script with data and no running version
+
+A script's data can be in the world while no version of it runs: in a domain that was just opened, until the script is
+built here, and for a new script whose first version waits for its builds or has failed. The modules table then has an
+**idle entry** for it in place of a current row (pe-world `IdleScript`; world-model.md 6.6): its source, its components,
+whether it is local, and when it ran before. It is shared state like the row, so every machine and every joiner has it,
+with the source, and any member may build it. Nothing runs it. [V pe-world `tests/script.rs`]
+
+- **Its components take tags, rows, edits, modes and pins,** as a running version's do. A new version of a script that
+  runs still takes none while it waits. So a new script can go on objects in the same edit that adds it, and what it
+  declares per player (7.4) counts from that edit on.
+- **A commit of the asset moves the entry's data** as it would a running version's, with the same checks: the objects its
+  author may not edit, the limit on rows, the report of what is lost. So another source committed before the script was
+  built here can't leave the data behind or get around a protection. The base is `None`, since no version runs.
+- **The same source moves nothing,** so no limit on rows applies: a saved script starts again however much data it has.
+- **It ends when a version activates,** which writes the row. The script's age (`born`, 3.5) carries over. When it last
+  changed (`changed`) carries over too if the source is the same, so opening a domain makes no script look new.
+- **A failed first version** takes its own entry away if no object, deleted one or per-player setting has its data.
+  Otherwise each failed try of someone writing a script would stay and count toward the 256. An entry that a saved
+  domain brought stays, whatever fails, until someone removes the script (world-model.md 7.9a).
+
+**Starting them when a domain opens** [V pe-app `src/starting.rs`]
+
+- **Every member who may change scripts does it,** a joiner too, so nobody has a special role and the scripts still start
+  if the player who opened the domain leaves. Its machine builds each idle entry a saved domain brought, in the
+  background and the one that has run longest first, and commits it under its own id. The module it kept from the last
+  time serves too.
+- **They take turns.** Each member waits 2 s for every such member before it in key order, so normally one sends the
+  sources. The second of two commits is refused as `Stale` and changes nothing.
+- **The commit has no `Register`,** since the domain knows the components. So a commit on its way when someone removes the
+  script is refused, and never brings it back.
+- **No time limit** beyond the one every machine's builds have (6.2a): the author's 15 s are for people who wait.
+- **A machine too slow to keep up starts them too.** Once its world is complete, a lag delays it by 5 s at most. While it
+  lags it sends a script again only once it has seen a commit for it voided, or after a minute, since one shows only when
+  its world reaches that step.
+- **Tries end:** after three commits that were voided or never showed, or about ten minutes in which this machine couldn't
+  send one (a player joining). A failed build isn't tried again, since it would fail the same. `scripts_not_running`
+  (api.md 5.1) says why, the script's page has a button to try again, and so does the next opening.
+
+**Opening without them** [V pe-app `src/held.rs`; world-model.md 7.9b]. A script can make a home unplayable, and would be
+back at every opening. So My Domain can be opened with its scripts held back: they stay idle entries with all their data,
+and nobody can commit one, until an admin starts them.
+
+- **After a crash it opens that way by itself.** A file in the home's folder, `scripts.started`, is there from before a
+  script can start until it has run for a minute. An opening that finds it follows a game that ended without closing the
+  home. A script that hangs in its first step leaves nobody to write the file afterwards, so it is written before this
+  machine sends a commit or its vote for one, before a module it built can run, and while anyone's commit waits. The last
+  is seen by a thread that builds nothing, since a build can take minutes. The minute runs out only while the world goes
+  on: if the simulation stands still, the file stays until the player ends the game.
+- **Closing the game, however soon, leaves no such file,** and neither does Windows shutting down or logging off, which a
+  hidden window hears.
+- **It holds for one opening:** no save has it.
+
 ### 6.3 Costs, from measured numbers
 
 Frame counts below are at the default 60 Hz, for illustration only; every limit is in seconds.
@@ -2016,7 +2142,7 @@ The design is @logic-eng's `u3-design.md` (sections 2, 5 and 6), approved by @sh
   that frame's applied inputs, which is a function of the agreed log.
 - **Re-key at a commit** (@world-model; built). When a commit re-keys a script's rows:
   - object mode rows and feed rows of its components move to the new component id if the field still exists with
-    the same name, kind, count and unit (the fields 7.9 copies), and are dropped otherwise;
+    the same name, kind, count, unit and link type (the fields 7.9 copies), and are dropped otherwise;
   - the new version's declared modes replace the old components' component-wide rows;
   - a feed row whose field is no longer decoupled on its object afterwards is dropped, so every player's value of a
     field that became synchronized goes;
@@ -2123,7 +2249,7 @@ player's input (7.4). Every machine's shared simulation reads only the published
     isn't undone. Only draw-local state (7.3) is reset.
   - [I] It goes when its object's removal is final, so a delete that is rolled back loses nothing.
   - A new version of the script that declares the field starts from the old one's value, by 7.4's re-key rules: the
-    field of the same name, kind, count and unit, if it is still per-player. What a pass wrote while the version
+    field of the same name, kind, count, unit and link type, if it is still per-player. What a pass wrote while the version
     changed is lost [I].
   - It lasts for the session (Q-A5) and is never saved.
   - [I] The player's own hand edit of the field (7.4) also sets their local value, so a per-frame system continues

@@ -233,7 +233,8 @@ impl LocalHost {
         let per_player = world.per_player_view().map(|v| Arc::new(View(v)) as Arc<dyn pe_logic::feed::PerPlayer>);
         let members = world.member_list().present;
         let (me, rate_hz) = (self.me, self.rate_hz);
-        let ctx = PassCtx { me, rate_hz, at_ns: at.0, per_player, members, validate: Some(&check) };
+        let steps_before = world.steps_before();
+        let ctx = PassCtx { me, rate_hz, steps_before, at_ns: at.0, per_player, members, validate: Some(&check) };
         let mut own = Pending { values: &self.values, writes: Vec::new() };
         let report = self.logic.run(pass, world.store(), &ctx, &mut own);
         for (script, system, fault) in &report.faults {
@@ -261,8 +262,8 @@ impl LocalHost {
                 module: m.author_module,
                 version: m.v(),
                 components: m.components.clone(),
-                born: m.born,
-                activated: m.activate_at,
+                born: Frame(m.born),
+                activated: Frame(m.changed),
             })
             .collect();
         let listed = |a: &AssetId| rows.iter().any(|r| r.asset == *a);

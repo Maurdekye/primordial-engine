@@ -74,7 +74,8 @@ pub use replica::{
     ImportError, Lacking, LateChange, LeafKey, LiveLine, LookCheck, MadeState, MaskCheck, MaskCheckFailed, Mismatch,
     Nibbles, Node, Note, Outcome, PathAt, PhysicsGroup, PhysicsGroups, PhysicsImage, PullBase, Reason, Recheck, Record,
     Replica, RerunJob, RerunStatus, Resim, ResimReport, ResimRouting, ResimRunning, RootDrops, RootError,
-    RunnerIdentity, Stage, StartOverRefused, StartedOver, StateMakings, Tree, TreePath, Version, module_wait,
+    RunnerIdentity, ScriptTook, Stage, StartOverRefused, StartedOver, StateMakings, Tree, TreePath, Version,
+    module_wait,
 };
 pub use time::{HostTime, SimRate, frames_ceil};
 pub use trace::{DivergeEvent, Rung, TraceEvent};

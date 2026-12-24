@@ -1,0 +1,14 @@
+diff --git a/crates/box3d-fork/src/solver/swept.rs b/crates/box3d-fork/src/solver/swept.rs
+index 8aa77f15625a63fee06263b807ac08f6a92dbbdd..4782e438d9d6018104d70f314baa86f91c386ca8 100644
+--- a/crates/box3d-fork/src/solver/swept.rs
++++ b/crates/box3d-fork/src/solver/swept.rs
+@@ -1756,9 +1756,6 @@ impl SweptPass {
+     /// step too: it stays where it is until the step's end ([`finish`] wakes it with its pending velocity, once), and an
+     /// impact answered after the hit reads that velocity then ([`Mover::velocity`]), whenever its pair was swept.
+     fn restart(&mut self, m: usize, t: f32) {
+-        if self.movers[m].state_index == NULL_INDEX {
+-            return;
+-        }
+         for pair in &mut self.pairs {
+             if pair.a == m || pair.b == m {
+                 pair.proven = t;

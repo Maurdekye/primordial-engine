@@ -67,6 +67,17 @@ impl View for WorldSnapshot {
     }
 }
 
+/// The scripts of `inputs` that use script `asset`, each with whether it names one of its components
+/// ([`pe_api::builds::Builds::uses`]).
+pub fn uses(asset: [u8; 32], inputs: &OrderInputs) -> Vec<([u8; 32], bool)> {
+    let of = |s: &pe_seams::replica::OrderScript| {
+        let m = pe_logic::manifest::decode(&s.manifest).ok()?;
+        let theirs = format!("{}.", m.uses.iter().find(|u| u.asset == asset)?.alias);
+        Some((s.asset, m.components.iter().any(|c| c.name.starts_with(&theirs))))
+    };
+    inputs.scripts.iter().filter(|s| s.asset != asset).filter_map(of).collect()
+}
+
 /// The id of each of `manifest`'s components: the engine's by the world's table, the script's own as its build gave them
 /// (`own`), and another script's as this world has them (`theirs`, by the manifest's name for each). One the world
 /// doesn't have gets an id no component has, so it meets nothing: the script can't bind it, and nothing runs with it.

@@ -98,7 +98,19 @@ pe_sdk::system! {
     }
 }
 
+pe_sdk::component! {
+    /// The step and the time this player's machine was told.
+    pub struct Clock { #[desynchronized] step: u64, #[desynchronized] time: f64 }
+}
+
+pe_sdk::system! {
+    fn clock(stage: Frame, read: [], write: [c: Clock]) |ctx, me| {
+        me.c.step = ctx.frame();
+        me.c.time = ctx.time();
+    }
+}
+
 pe_sdk::script!(
-    components: [Dial, Trouble, Light, Crowd, Stage],
-    systems: [turn, show, step, trouble, crowd, place, place_again]
+    components: [Dial, Trouble, Light, Crowd, Stage, Clock],
+    systems: [turn, show, step, trouble, crowd, place, place_again, clock]
 );

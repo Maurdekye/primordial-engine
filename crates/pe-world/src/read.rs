@@ -88,6 +88,31 @@ impl WorldSnapshot {
         self.world.pending()
     }
 
+    /// The scripts with data and no running version at this frame ([`World::idle_scripts`]).
+    pub fn idle_scripts(&self) -> &BTreeMap<crate::script::AssetId, crate::script::IdleScript> {
+        self.world.idle_scripts()
+    }
+
+    /// Whether the world has script `a` in any state: running, waiting, idle, or the record of a voided commit.
+    pub fn has_script(&self, a: &crate::script::AssetId) -> bool {
+        self.world.listed(a)
+    }
+
+    /// Whether a commit may name script `a`: one the world has, or a removed one, which comes back under its own id (7.9a).
+    pub fn knows_script(&self, a: &crate::script::AssetId) -> bool {
+        self.world.knows(a)
+    }
+
+    /// [`World::steps_before`].
+    pub fn steps_before(&self) -> u64 {
+        self.world.steps_before()
+    }
+
+    /// What removing script `a` would do now if `who` asked for it ([`World::removal`]).
+    pub fn removal(&self, a: &crate::script::AssetId, who: pe_core::MemberKey) -> Option<crate::removal::Removal> {
+        self.world.removal(a, who)
+    }
+
     /// [`World::script_fits`] at this frame.
     pub fn script_fits(&self, a: Option<&crate::script::AssetId>) -> bool {
         self.world.script_fits(a)
@@ -258,6 +283,12 @@ impl WorldSnapshot {
     /// Whether the domain is Private at this frame (the Private item, [`crate::components::Access`]).
     pub fn private(&self) -> bool {
         self.world.private()
+    }
+
+    /// The object that holds the domain's scripts back at this frame, if it was opened without them
+    /// ([`crate::components::ScriptsHeld`]).
+    pub fn scripts_held(&self) -> Option<ObjectId> {
+        self.world.scripts_held()
     }
 
     /// The invited list at this frame (the Private item, [`crate::components::Invited`]), in the order keys were added.
@@ -525,6 +556,16 @@ mod tests {
     use crate::script::script_component_id;
     use crate::test_util::five_kinds;
     use crate::{BlobRef, Value};
+
+    /// (@engine-architect) A published view leaves the note on what the body rows are from behind, which can hold a whole
+    /// physics image: whoever keeps the view keeps only the world.
+    #[test]
+    fn a_snapshot_leaves_the_note_on_the_body_rows_behind() {
+        let mut w = crate::World::new(1, crate::BlobStore::default());
+        w.note_rows(Some(crate::RowsOf::new(7u32)));
+        assert!(w.snapshot(Frame(0)).world.rows_of().is_none());
+        assert!(w.rows_of().is_some(), "the world itself keeps it");
+    }
 
     /// After a second version of a script, its row lives under the new version's component while the old one,
     /// same name, stays registered: the name-keyed reads find the old one, the id-keyed ones the row

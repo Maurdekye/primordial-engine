@@ -1,6 +1,9 @@
 //! The calls pe-replica's `WorldModel` adapter makes on a [`World`] (replica.md 8.1; agreed with @vdw-physics): what the physics reads, what the replica writes back, the settings, and a stand-in root until the
 //! BLAKE3 tree (6) replaces it behind the same call.
 
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
 use pe_core::commit::Hasher;
 use pe_core::{Hash, ObjectId, Pos};
 use pe_seams::{Frame, SimRate};
@@ -8,7 +11,7 @@ use pe_sim::transform::quat_normalize;
 use pe_sim::{Component, Transform, WorldTransform};
 
 use crate::components::{Body, BodyState, Name, Shape};
-use crate::world::{Claim, World, depth};
+use crate::world::{Claim, RowsOf, World, depth};
 
 /// The world settings the physics takes (replica.md 8.1).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -173,6 +176,7 @@ impl World {
     /// an overwrite keeps the version a fresh row has. A refused row is removed, as the full rewrite leaves it absent.
     pub fn write_physics(&mut self, rows: &[(ObjectId, BodyState)], global: Hash) {
         self.put_body_states(rows);
+        self.rows_written();
         self.physics_global = global;
     }
 
@@ -195,6 +199,7 @@ impl World {
         if !self.may_keep() {
             return false;
         }
+        self.rows_written();
         self.store.share_column(&last.store, BodyState::ID);
         for &(id, row) in rows {
             let row = row.filter(|_| self.store.exists(id));
@@ -217,6 +222,7 @@ impl World {
             rows.iter().map(|&(id, row)| (id, BodyState { digest: held(id), ..row })).collect();
         self.put_body_states(&rows);
         self.motion_at = Some(at);
+        self.rows_written();
     }
 
     /// [`World::write_motion`] where only `rows`' objects may have another row than they hold: each gets its row, or loses
@@ -237,6 +243,7 @@ impl World {
             }
         }
         self.motion_at = Some(at);
+        self.rows_written();
     }
 
     /// Whether the `BodyState` rows are those [`World::write_motion`] would write from `rows`, whatever their digests.
@@ -266,6 +273,39 @@ impl World {
     /// The cut of the last [`World::write_motion`] or [`World::write_motion_of`] on this world's history.
     pub fn motion_at(&self) -> Option<Frame> {
         self.motion_at
+    }
+
+    /// What the `BodyState` rows were written from, as noted after the last write of them.
+    pub fn rows_of(&self) -> Option<&RowsOf> {
+        self.rows_of.as_ref()
+    }
+
+    /// Notes what the `BodyState` rows were written from, until the next write of them.
+    pub fn note_rows(&mut self, of: Option<RowsOf>) {
+        self.rows_of = of;
+    }
+
+    /// The objects an undelete brought back since the last write of the `BodyState` rows. They have no row until the next cut,
+    /// as new ones, though the physics may never have noticed: one edit can delete an object and bring it back
+    /// (@world-chunks). So whoever writes only what changed has to write theirs too.
+    ///
+    /// - With pe-replica's `masked_jobs` on, a cut in a world without scripts writes no rows and so doesn't empty the list: it
+    ///   can hold objects that came back before that cut.
+    /// - Whoever wires `World::put_back` into a live world has to note here what it brings back. Only tests call it now.
+    pub fn brought_back(&self) -> &Arc<BTreeSet<ObjectId>> {
+        &self.brought_back
+    }
+
+    /// Puts [`World::brought_back`] as it was, after a write of the rows as they were at a cut before those came back.
+    pub fn note_brought_back(&mut self, ids: Arc<BTreeSet<ObjectId>>) {
+        self.brought_back = ids;
+    }
+
+    fn rows_written(&mut self) {
+        self.rows_of = None;
+        if !self.brought_back.is_empty() {
+            self.brought_back = Arc::default();
+        }
     }
 
     /// Makes `rows` the `BodyState` rows ([`World::write_physics`]).

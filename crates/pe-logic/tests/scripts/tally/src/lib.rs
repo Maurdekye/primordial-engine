@@ -339,6 +339,23 @@ pe_sdk::system! {
     }
 }
 
+pe_sdk::component! {
+    /// Fails on request, 1 by a panic, 2 by making an object whose id is taken. `seen` is what `fuse` saw of its static.
+    pub struct Fuse { go: u32, seen: u32 }
+}
+
+static FUSES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+pe_sdk::system! {
+    fn fuse(stage: PostPhysics, read: [], write: [f: Fuse], creates: true) |ctx, me| {
+        me.f.seen = FUSES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        assert!(me.f.go != 1);
+        if me.f.go == 2 {
+            ctx.create(&Child { parent: ctx.me(), born: 0 })?;
+        }
+    }
+}
+
 pe_sdk::script!(
     components: [
         Counter,
@@ -357,6 +374,7 @@ pe_sdk::script!(
         pe_sdk::engine::Pose,
         pe_sdk::engine::Transform,
         Carried,
+        Fuse,
     ],
-    systems: [count, double, spawn, reap, roll, trouble, sneak, peek, widen, brighten, beacon, nosy, follow, carry],
+    systems: [count, double, spawn, reap, roll, trouble, sneak, peek, widen, brighten, beacon, nosy, follow, carry, fuse],
 );

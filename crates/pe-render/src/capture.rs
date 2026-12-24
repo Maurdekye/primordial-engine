@@ -16,6 +16,7 @@ use std::time::Duration;
 use pe_seams::ObjectId;
 
 use crate::camera::Camera;
+use crate::gpu::GpuContext;
 use crate::scene::{EyeView, Renderer, Scene};
 
 /// The capture's colour format: sRGB, as the window and the headset show it.
@@ -184,16 +185,18 @@ impl Renderer {
 
 impl PendingCapture {
     /// The image, if its readback has completed; never blocks.
-    pub fn poll(&self, device: &wgpu::Device) -> Option<Result<Image, CaptureError>> {
-        let _ = device.poll(wgpu::PollType::Poll);
+    pub fn poll(&self, gpu: &GpuContext) -> Option<Result<Image, CaptureError>> {
+        crate::gpu::tend(&gpu.queue);
         match self.state.load(Ordering::Acquire) {
-            MAP_PENDING => None,
             MAP_OK => Some(Ok(self.read())),
+            _ if gpu.lost().is_some() => Some(Err(CaptureError::Readback("the graphics card reset".into()))),
+            MAP_PENDING => None,
             _ => Some(Err(CaptureError::Readback("map failed".into()))),
         }
     }
 
-    /// Block until the image is read back, or `deadline` passes.
+    /// Block until the image is read back, or `deadline` passes. For tests and tools: on a lost Vulkan device it panics,
+    /// which [`PendingCapture::poll`] never does.
     pub fn wait(&self, device: &wgpu::Device, deadline: Duration) -> Result<Image, CaptureError> {
         device
             .poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(deadline) })

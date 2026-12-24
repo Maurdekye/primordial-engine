@@ -1617,7 +1617,7 @@ f 5 6 12 11\nf 6 1 7 12\n";
         let head = pe_render::pose::WorldPose { pos: Pos::ORIGIN, rot: glam::DQuat::IDENTITY };
         let head = head.moved(glam::DVec3::Y * 1.6);
         let from = TakeOutPose { head, floor_y: Some(1.0) };
-        crate::mydomain::take_out_tx(&import_content("L", c), 0, snap, parent, Some(from)).expect("a place")
+        crate::mydomain::take_out_tx(&import_content("L", c), 0, snap, parent, Some(from), None).expect("a place")
     }
 
     /// Every collider kind's import is a change pe-api accepts in the home (a dry run: blobs, children and all).

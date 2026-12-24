@@ -530,6 +530,10 @@ pub struct LogicRunner {
     faults: BTreeMap<AssetId, String>,
     /// Each script refused a create or a copy for want of room, its module then, and the first reason.
     no_room: BTreeMap<AssetId, (Hash, String)>,
+    /// The scripts stopped on objects, as their marks have it.
+    stopped_on: BTreeMap<AssetId, StoppedOn>,
+    /// The last such failure of each script seen here, in more detail than its mark holds: object, step and fault.
+    stop_seen: BTreeMap<AssetId, (pe_core::ObjectId, u64, String)>,
     /// The world's pin table as last given, and the pins that cut from it, in its key order: rebuilt only when the
     /// stage's table is another `Arc` (@fable-reviewer's L4).
     pins: Option<(Arc<pe_world::cycle_pins::Pins>, Vec<run::CyclePin>)>,
@@ -537,7 +541,60 @@ pub struct LogicRunner {
     order_inputs: Mutex<Option<(u64, Arc<pe_seams::replica::OrderInputs>)>>,
 }
 
+/// Where a script is stopped on objects, read from its marks when `rows` was their column's generation.
+struct StoppedOn {
+    marks: run::Stops,
+    rows: u64,
+    objects: usize,
+    /// What went wrong on the last one, and on which others it is stopped.
+    why: String,
+}
+
+/// How many objects a script's author is told by their ids.
+const STOPS_NAMED: usize = 8;
+
 impl LogicRunner {
+    /// Reads where scripts are stopped on objects from the marks alone, so a machine that joined later, or stepped back,
+    /// says the same. A script whose marks didn't change costs one lookup.
+    fn look_at_stops(&mut self, store: &SimStore) {
+        let mut was = std::mem::take(&mut self.stopped_on);
+        for l in self.logic.scripts() {
+            let Some(marks) = l.stops().filter(|m| store.count(m.at) > 0) else { continue };
+            let (key, rows) = (l.key().0, store.column_gens(marks.at).1);
+            if let Some(s) = was.remove(&key).filter(|s| (s.marks, s.rows) == (marks, rows)) {
+                self.stopped_on.insert(key, s);
+                continue;
+            }
+            let (mut objects, mut last, mut named) = (0, None, Vec::new());
+            for (o, mark) in marks.on(store) {
+                objects += 1;
+                if named.len() <= STOPS_NAMED {
+                    named.push(o);
+                }
+                if last.is_none_or(|(_, m): (_, run::Stopped)| mark.step >= m.step) {
+                    last = Some((o, mark));
+                }
+            }
+            let Some((o, mark)) = last else { continue };
+            let seen = self.stop_seen.get(&key).filter(|(at, step, _)| (*at, *step) == (o, mark.step));
+            let fault = seen.map_or_else(|| runtime::fault_name(mark.code).to_string(), |s| s.2.clone());
+            let system = l.manifest().systems.get(mark.system as usize).map_or("", |s| s.name.as_str());
+            let mut why =
+                format!("system {system} faulted on object {:032x} at step {}: {fault}", o.to_u128(), mark.step);
+            named.retain(|&n| n != o);
+            named.truncate(STOPS_NAMED);
+            if !named.is_empty() {
+                let ids: Vec<String> = named.iter().map(|n| format!("{:032x}", n.to_u128())).collect();
+                why += &format!("; also stopped on {}", ids.join(", "));
+                let more = objects - 1 - named.len();
+                if more > 0 {
+                    why += &format!(" and {more} more");
+                }
+            }
+            self.stopped_on.insert(key, StoppedOn { marks, rows, objects, why });
+        }
+    }
+
     /// A runner with these settings, which are part of its identity.
     pub fn new(settings: Settings, run: RunSettings) -> Result<LogicRunner, String> {
         let engine = runtime::engine(&settings).map_err(|e| e.to_string())?;
@@ -559,6 +616,8 @@ impl LogicRunner {
             why: BTreeMap::new(),
             faults: BTreeMap::new(),
             no_room: BTreeMap::new(),
+            stopped_on: BTreeMap::new(),
+            stop_seen: BTreeMap::new(),
             pins: None,
             order_inputs: Mutex::new(None),
         }
@@ -756,6 +815,10 @@ impl ScriptRunner for LogicRunner {
         self.faults.clone()
     }
 
+    fn stopped_on(&self) -> BTreeMap<AssetId, (usize, String)> {
+        self.stopped_on.iter().map(|(a, s)| (*a, (s.objects, s.why.clone()))).collect()
+    }
+
     fn no_room(&self) -> BTreeMap<AssetId, String> {
         self.no_room.iter().map(|(a, (_, why))| (*a, why.clone())).collect()
     }
@@ -886,6 +949,7 @@ impl ScriptRunner for LogicRunner {
         let faulted: BTreeSet<Hash> = world.faulted.iter().map(|a| Hash(*a)).collect();
         let mut ctx = StageCtx::new(world.line, world.rate_hz, sdk_stage, &faulted);
         ctx.touches = world.touches;
+        ctx.steps_before = world.steps_before;
         ctx.guard = Some(Arc::clone(world.guard));
         ctx.validate = Some(Arc::clone(world.check));
         ctx.acts = world.acts;
@@ -917,6 +981,12 @@ impl ScriptRunner for LogicRunner {
                 Some(code) => out.report.faults.push((f.script.0, code)),
                 None => out.host_faults += 1,
             }
+        }
+        for s in r.stops {
+            self.stop_seen.insert(s.script.0, (s.object, s.step, format!("{:?}", s.fault)));
+        }
+        if sdk_stage == SdkStage::PostPhysics {
+            self.look_at_stops(store);
         }
         // Said once for a version: a new one starts again.
         let module = |a: &AssetId| scripts.iter().find(|s| s.asset == *a).map(|s| s.module);

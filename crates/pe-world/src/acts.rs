@@ -78,7 +78,7 @@ impl StageActs {
     /// that order.
     ///
     /// The copy carries the source whole: every row the edit `Copy` copies (other scripts' tags and components
-    /// included; `ObjectRef` fields verbatim; not its per-player field-mode rows, which live outside the store, as for
+    /// included; a link to another object of the source points at that one's copy, any other stays (3.2); not its per-player field-mode rows, which live outside the store, as for
     /// the edit `Copy`), less `Node` (rebuilt) and `BodyState` (a new body has none). Its root's `Transform` is the
     /// new pose, with the source's world scale; every other object keeps its local `Transform`. The caller adds the
     /// copying script's tag.
@@ -146,7 +146,7 @@ impl StageActs {
         let new_of: BTreeMap<ObjectId, ObjectId> = subtree.iter().copied().zip(new.iter().copied()).collect();
         let registry = store.registry().clone();
         // A script's marks (logic.md 3.7) say what its links saw on the source.
-        let marks = |d: &pe_sim::ComponentDesc| d.name() == crate::script::MARKS_NAME;
+        let marks = |d: &pe_sim::ComponentDesc| crate::script::is_kept_for_it(d.name());
         let skip = |d: &pe_sim::ComponentDesc| d.id() == ComponentId::NODE || d.id() == ids::BODY_STATE || marks(d);
         let other = |e: pe_core::Error| ActError::Fault(format!("copy: {e}"));
         for (j, &x) in subtree.iter().enumerate() {
@@ -158,7 +158,8 @@ impl StageActs {
             }
             for desc in registry.iter().filter(|d| !skip(d)) {
                 let c = desc.id();
-                let Some(row) = store.get_raw(c, x).map(<[u8]>::to_vec) else { continue };
+                let Some(mut row) = store.get_raw(c, x).map(<[u8]>::to_vec) else { continue };
+                crate::links::relink(desc, &mut row, |to| new_of.get(&to).copied().unwrap_or(to));
                 if j == 0 && c == ComponentId::TRANSFORM {
                     store.insert(id, root).map_err(other)?;
                 } else if c == ids::PLAYBACK {
@@ -318,6 +319,22 @@ mod tests {
         assert_eq!(s.get::<Body>(oid(101)), s.get::<Body>(oid(BALL)));
         assert_eq!(s.get::<Shape>(oid(102)), s.get::<Shape>(oid(PART)));
         assert!(s.exists(oid(BALL)), "the source stays");
+    }
+
+    /// A machine's own parts are the copy's in the copy; what it shares with the world stays shared (3.2).
+    #[test]
+    fn a_copy_s_links_point_at_its_own_parts() {
+        let mut w = world();
+        let desc = crate::test_util::link_desc();
+        let c = desc.id();
+        w.store.register(desc).unwrap();
+        let row = |to: [u128; 3]| bytemuck::bytes_of(&to.map(oid)).to_vec();
+        w.store.insert_raw(c, oid(BALL), &row([PART, LIVE, 0])).unwrap();
+        w.store.insert_raw(c, oid(PART), &row([BALL, PART, 999])).unwrap();
+        copy(&mut w, &acts(), BALL).expect("copied");
+        assert_eq!(w.store.get_raw(c, oid(101)), Some(&row([102, LIVE, 0])[..]));
+        assert_eq!(w.store.get_raw(c, oid(102)), Some(&row([101, 102, 999])[..]));
+        assert_eq!(w.store.get_raw(c, oid(BALL)), Some(&row([PART, LIVE, 0])[..]), "the source is as it was");
     }
 
     /// What a script's links last saw on the source says nothing of its copy (logic.md 3.7).

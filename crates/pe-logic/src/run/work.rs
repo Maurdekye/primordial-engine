@@ -13,6 +13,12 @@ pub const STEP_FUEL: u64 = 60_000_000;
 /// A script that used more than this part of the budget may be the one that is stopped when it runs out.
 pub const SMALL_SHARE: u64 = 256;
 
+/// What failed work may use of a step besides the budget: three quarters as much again ([`Work::blame`]). That is room for
+/// a call that never ends (a quarter), once more for the object to blame, and for the search among the others.
+pub(super) fn failures(budget: u64) -> u64 {
+    budget / 4 * 3
+}
+
 // The prices, in fuel [V `tests/work.rs`, `time_of_a_unit_of_work`, and `tests/acts.rs`: what each kind of work takes
 // against what it costs]. Part of [`crate::identity`] through [`PRICES`].
 
@@ -84,6 +90,18 @@ pub(super) struct Work {
     pub(super) over: bool,
     /// The scripts whose memory was made ready this frame.
     pub(super) woken: BTreeSet<ScriptKey>,
+    /// What failed calls and the search for the objects they failed on have used, of [`failures`].
+    failed: u64,
+    failed_by: BTreeMap<ScriptKey, Failures>,
+    /// Whose failure is being looked into: the work goes to its account meanwhile.
+    search: Option<ScriptKey>,
+}
+
+/// What one script's failures used in a step, and what the first of them was.
+#[derive(Clone, Debug)]
+struct Failures {
+    used: u64,
+    first: Failed,
 }
 
 impl Work {
@@ -93,21 +111,76 @@ impl Work {
 
     /// Takes `n` from the budget for script `payer`, or what is left if that is less, which ends the step.
     fn pay(&mut self, payer: ScriptKey, n: u64) -> Result<(), Fault> {
-        let left = self.budget - self.spent;
+        let left = self.left();
         let took = n.min(left);
-        self.spent += took;
-        *self.by_script.entry(payer).or_insert(0) += took;
+        match self.search {
+            Some(by) => {
+                self.failed += took;
+                self.failed_by.get_mut(&by).expect("a search follows a failure").used += took;
+            }
+            None => {
+                self.spent += took;
+                *self.by_script.entry(payer).or_insert(0) += took;
+            }
+        }
         if n > left { Err(Fault::StepFuel { budget: self.budget }) } else { Ok(()) }
     }
 
-    /// Whether more than half the budget is used: from here on, what one script did can decide what another gets to do
-    /// (3.5a).
-    pub(super) fn past_half(&self) -> bool {
-        self.spent > self.budget / 2
+    /// What is left for the work under way.
+    fn left(&self) -> u64 {
+        if self.search.is_some() { failures(self.budget) - self.failed } else { self.budget - self.spent }
     }
 
+    /// `f` failed in a call for script `payer` that began when `before` was used of the budget. What the call used goes to
+    /// the failing script's account and takes no room from anyone, as far as failures may go in one step.
+    pub(super) fn blame(&mut self, f: &Failed, payer: ScriptKey, before: u64) {
+        let took = (self.spent - before).min(failures(self.budget) - self.failed);
+        self.spent -= took;
+        if let Some(n) = self.by_script.get_mut(&payer) {
+            *n -= took;
+        }
+        self.failed += took;
+        self.account(f).used += took;
+    }
+
+    fn account(&mut self, f: &Failed) -> &mut Failures {
+        self.failed_by.entry(f.script).or_insert_with(|| Failures { used: 0, first: f.clone() })
+    }
+
+    /// From here until [`Work::end_search`] all work is for finding out what `f` failed on.
+    pub(super) fn search(&mut self, f: &Failed) {
+        self.account(f);
+        self.search = Some(f.script);
+    }
+
+    pub(super) fn searching(&self) -> bool {
+        self.search.is_some()
+    }
+
+    pub(super) fn end_search(&mut self) {
+        self.search = None;
+    }
+
+    /// The first failure of the script whose failures used the most, once they have used up what failures may.
+    pub(super) fn worst(&self) -> Option<Failed> {
+        let most = self.failed_by.iter().max_by_key(|(k, f)| (f.used, **k));
+        most.filter(|_| self.failed == failures(self.budget)).map(|(_, f)| f.first.clone())
+    }
+
+    /// Whether more than half the budget is used: from here on, what one script did can decide what another gets to do
+    /// (3.5a). The same goes for what failures may use.
+    pub(super) fn past_half(&self) -> bool {
+        self.spent > self.budget / 2 || self.failed > failures(self.budget) / 2
+    }
+
+    /// What is used of the budget.
     pub(super) fn spent(&self) -> u64 {
         self.spent
+    }
+
+    /// All that the step's scripts have used, failed work too.
+    pub(super) fn total(&self) -> u64 {
+        self.spent + self.failed
     }
 
     /// Who is stopped when the budget runs out (4.5), by when each script's version activated: the newest of those that
@@ -142,7 +215,7 @@ impl Purse<'_> {
 
     /// What is left for a call.
     pub(super) fn left(&self) -> u64 {
-        if self.turn.is_some() { u64::MAX } else { self.work.budget - self.work.spent }
+        if self.turn.is_some() { u64::MAX } else { self.work.left() }
     }
 
     /// A system's call on `objects`, those with a row of every component in `join` ([`Loaded::join`]).
@@ -170,11 +243,6 @@ impl Purse<'_> {
     pub(super) fn batch(&mut self, bound: &[Bound], rows: usize) -> Result<(), Fault> {
         let bytes: u64 = bound.iter().map(|b| b.size as u64 * if b.access == Access::Write { 2 } else { 1 }).sum();
         self.pay(BATCH + bytes * rows as u64 / BYTES)
-    }
-
-    /// What a guest ran, or what it was given if it ended badly: how much it used is then not known.
-    pub(super) fn ran(&mut self, ran: &Result<u64, Fault>, given: u64) -> Result<(), Fault> {
-        self.pay(*ran.as_ref().unwrap_or(&given))
     }
 
     /// Writing `rows`.

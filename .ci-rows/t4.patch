@@ -1,0 +1,219 @@
+diff --git a/crates/box3d-fork/src/solver/swept.rs b/crates/box3d-fork/src/solver/swept.rs
+index 8aa77f15625a63fee06263b807ac08f6a92dbbdd..87b8d97fa881900f3952867fc2dff89afaef1319 100644
+--- a/crates/box3d-fork/src/solver/swept.rs
++++ b/crates/box3d-fork/src/solver/swept.rs
+@@ -5,17 +5,16 @@
+ //! collision (`continuous.rs`) rewinds a fast body to its first time of impact against static shapes along the step's
+ //! chord, after the step. This pass works inside each sub-step, on the motion the sub-step solved:
+ //!
+-//! 1. Before `integrate positions` ([`SweptPass::find`]): each swept body's swept box over the sub-step finds its
+-//!    candidate shapes in the broad-phase trees: those whose box there meets it, widened by how far that shape's own body
+-//!    can have moved since the step began. The bodies of the candidate pairs keep their poses at the sub-step's start.
++//! 1. Before `integrate positions` ([`SweptPass::find`]): each swept body's swept box over the sub-step, widened by how
++//!    far any awake body can have moved since the step began, finds its candidate shapes in the broad-phase trees. The
++//!    bodies of the candidate pairs keep their poses at the sub-step's start.
+ //! 2. After `integrate positions` ([`SweptPass::resolve`]): conservative advancement finds each pair's earliest time
+ //!    of impact along both bodies' pieces of motion, turns included, stepping only by a lower bound on their distance
+ //!    (a separating plane's gap; GJK's witness distance is an upper bound). The earliest impact over all pairs is
+ //!    handled first: both bodies move to it, take a two-body impulse at the contact point (the pair's mixed friction
+ //!    and restitution), and their pairs are swept again on the rest of the sub-step. A swept body deflected out of
+-//!    every box a search covered is searched again, and a body whose own reach grows is put to the searches it may now
+-//!    meet. A candidate a search turned away because the two paths didn't meet is looked at again when either body's
+-//!    piece changes.
++//!    every box a search covered is searched again, and every one again when a body's reach grows. A candidate a
++//!    search turned away because the two paths didn't meet is looked at again when either body's piece changes.
+ //! 3. The legacy path has a world-wide limit on distance queries per sub-step
+ //!    ([`World::swept_iteration_budget`]). Under the canonical rules (D-S1), each sweep-connected island has that
+ //!    allowance. The world total can grow by one allowance for each independent component, with no world-wide
+@@ -445,18 +444,15 @@ pub(super) struct SweptPass {
+     pending: Vec<Pending>,
+     /// Bodies held for the rest of the step because they pressed into a sleeping body, in body-id order.
+     held_for_step: Vec<i32>,
+-    /// How far each awake body can have moved from its broad-phase boxes by the end of the sub-step, by its place in the
+-    /// awake set. What a search finds goes by these alone, so nothing far away has a say in it.
+-    reaches: Vec<f32>,
+-    /// The largest of `reaches`: how wide the trees are asked, never what counts.
++    /// How far any awake body can have moved from its broad-phase box by the end of the sub-step.
+     reach: f32,
+-    /// This sub-step's searches: the swept mover and the box searched (world frame, before
++    /// This sub-step's searches since the reach last grew: the swept mover and the box searched (world frame, before
+     /// the reach). Each box was queried whole, so a path inside it can meet only shapes that query found: each is a
+     /// candidate, or was turned away on paths that met nowhere and is kept in `culled` while the other body's piece
+     /// can still change. A box bounding two of them was not queried whole (the corner between two legs of a
+     /// deflected path).
+     searched: Vec<(usize, Aabb)>,
+-    /// This sub-step's turned-away candidates ([`Culled`]).
++    /// This sub-step's turned-away candidates since the reach last grew ([`Culled`]).
+     culled: Vec<Culled>,
+     /// Counts this sub-step's searches, for [`Mover::culled_mark`].
+     search_serial: u32,
+@@ -496,7 +492,6 @@ impl SweptPass {
+             mover_of,
+             pending: Vec::new(),
+             held_for_step: Vec::new(),
+-            reaches: Vec::new(),
+             reach: 0.0,
+             searched: Vec::new(),
+             culled: Vec::new(),
+@@ -533,16 +528,14 @@ impl SweptPass {
+         self.budget = world.swept_iteration_budget;
+         self.resolving = false;
+ 
+-        // The reaches: how far each awake body's points can be from where its broad-phase box was made, by the end of
++        // The reach: how far any awake body's points can be from where its broad-phase box was made, by the end of
+         // this sub-step: the chord moved since the step began plus this sub-step's motion, at full speed.
+         let awake = &world.solver_sets[AWAKE_SET as usize];
+-        self.reaches.clear();
+         let mut reach = 0.0f32;
+         for (sim, state) in awake.body_sims.iter().zip(states) {
+             let r = length(sim.max_extent);
+             let moved = length(state.delta_position) + 2.0 * length(state.delta_rotation.v) * r;
+             let next = self.h * (length(state.linear_velocity) + length(state.angular_velocity) * r);
+-            self.reaches.push(moved + next);
+             reach = max_float(reach, moved + next);
+         }
+         self.reach = reach;
+@@ -724,8 +717,6 @@ impl SweptPass {
+         }
+         found.sort_unstable();
+         found.dedup();
+-        // The trees were asked as wide as the fastest body anywhere needs; what counts is each candidate's own reach.
+-        found.retain(|&s| self.may_meet(world, s, path));
+         if world.park.is_some() {
+             // Primordial Engine fork (the step mask): a resting parked shape is still in the trees (`crate::park`): no candidate, but a would-link below.
+             found.retain(|&s| !crate::park::is_parked(world, world.shapes[s as usize].body_id));
+@@ -771,15 +762,6 @@ impl SweptPass {
+         }
+     }
+ 
+-    /// Whether shape `s` can meet the box `path` in this sub-step: its broad-phase box, widened by its own body's reach.
+-    fn may_meet(&self, world: &World, s: i32, path: Aabb) -> bool {
+-        let shape = &world.shapes[s as usize];
+-        let body = &world.bodies[shape.body_id as usize];
+-        let tree = &world.broad_phase.trees[crate::broad_phase::proxy_type(shape.proxy_key) as usize];
+-        let own = if body.set_index == AWAKE_SET { self.reaches[body.local_index as usize] } else { 0.0 };
+-        aabb_overlaps(aabb_inflate(tree.aabb(crate::broad_phase::proxy_id(shape.proxy_key)), own), path)
+-    }
+-
+     /// Adds the pair of swept mover `m`'s `shape_id` and shape `other` if they collide at all and their paths' boxes
+     /// overlap. A pair found after the sub-step's start begins at `t`: before it, both bodies were on pieces an
+     /// earlier search covered, or that an earlier look turned away. A search (`keep`) keeps what its path test turns
+@@ -1750,11 +1732,7 @@ impl SweptPass {
+         self.counters.holds += 1;
+     }
+ 
+-    /// Mover `m`'s piece changed at `t`: every pair it's in is swept again from there. A static or sleeping body has no
+-    /// piece to change, so the pairs of others with it stand: a ball stopped on a floor is nothing to the balls elsewhere
+-    /// on it. The event's own pair is restarted by its other body, which moves. That holds for a sleeper hit in this very
+-    /// step too: it stays where it is until the step's end ([`finish`] wakes it with its pending velocity, once), and an
+-    /// impact answered after the hit reads that velocity then ([`Mover::velocity`]), whenever its pair was swept.
++    /// Mover `m`'s piece changed at `t`: every pair it's in is swept again from there.
+     fn restart(&mut self, m: usize, t: f32) {
+         if self.movers[m].state_index == NULL_INDEX {
+             return;
+@@ -1770,9 +1748,10 @@ impl SweptPass {
+     }
+ 
+     /// After mover `m` was deflected or separated at `t`: a swept body's new path is searched again unless one box
+-    /// it searched contains it, and the candidates turned away on its old path are looked at again
+-    /// ([`SweptPass::reconsider`]). If the body's new path reaches farther than the searches allowed it, it is put to
+-    /// those it may now meet ([`SweptPass::meet_searches`]); nobody else is searched again.
++    /// searched since the reach last grew contains it, and the candidates turned away on its old path are looked at
++    /// again ([`SweptPass::reconsider`]). If any body's new path reaches farther than the reach every search allowed,
++    /// the reach grows, the boxes searched and the candidates turned away within the smaller one stop counting, and
++    /// every swept body is searched again.
+     fn after_deflection(&mut self, world: &World, states: &[BodyState], m: usize, t: f32) {
+         let mv = self.movers[m];
+         if mv.state_index == NULL_INDEX || mv.held {
+@@ -1783,10 +1762,23 @@ impl SweptPass {
+         let moved = length(mv.pose(t).0) + 2.0 * length(rotated.v) * mv.radius;
+         let ahead = length(sub(mv.d2, mv.d1)) + 2.0 * length(mul_quat(conjugate(mv.q1), mv.q2).v) * mv.radius;
+         let reach = moved + ahead;
+-        if reach > self.reaches[mv.state_index as usize] {
+-            self.reaches[mv.state_index as usize] = reach;
+-            self.reach = max_float(self.reach, reach);
+-            self.meet_searches(world, states, m, t);
++        if reach > self.reach {
++            self.reach = reach;
++            self.counters.researches += 1;
++            // Those boxes' kinematic and dynamic queries reached only as far as the smaller reach. The searches below
++            // find and turn away afresh.
++            self.searched.clear();
++            self.culled.clear();
++            for mover in &mut self.movers {
++                mover.culled_by = NO_ENTRY;
++                mover.culled_from = NO_ENTRY;
++            }
++            for s in 0..self.movers.len() {
++                if self.movers[s].swept {
++                    self.search(world, states, s, Some(t));
++                }
++            }
++            return;
+         }
+         if mv.swept {
+             let path = self.path_box(world, m, t, false);
+@@ -1799,26 +1791,6 @@ impl SweptPass {
+         self.reconsider(world, states, m, t);
+     }
+ 
+-    /// Mover `n`'s reach grew at `t`, so the searches of this sub-step may have missed it: it is put to each swept body
+-    /// that searched a box it can now meet, as that search would have found it.
+-    fn meet_searches(&mut self, world: &World, states: &[BodyState], n: usize, t: f32) {
+-        let mut shapes = Vec::new();
+-        let mut shape_id = world.bodies[self.movers[n].body_id as usize].head_shape_id;
+-        while shape_id != NULL_INDEX {
+-            shapes.push(shape_id);
+-            shape_id = world.shapes[shape_id as usize].next_shape_id;
+-        }
+-        for m in 0..self.movers.len() {
+-            let searched = |&(s, b): &(usize, Aabb)| s == m && shapes.iter().any(|&o| self.may_meet(world, o, b));
+-            if m == n || !self.movers[m].swept || !self.searched.iter().any(searched) {
+-                continue;
+-            }
+-            self.counters.researches += 1;
+-            self.search_serial += 1;
+-            self.consider_bodies(world, states, m, n, t, true);
+-        }
+-    }
+-
+     /// Keeps swept mover `m`'s search's turned-away candidate on mover `n` ([`Culled`]): once a search, and only when
+     /// `n` is awake and dynamic, so that its piece can still change.
+     fn keep_culled(&mut self, m: usize, n: usize) {
+@@ -1848,22 +1820,22 @@ impl SweptPass {
+         let mut e = self.movers[m].culled_from;
+         while e != NO_ENTRY {
+             let c = self.culled[e as usize];
+-            self.consider_bodies(world, states, c.searcher, m, t, false);
++            self.consider_bodies(world, states, c.searcher, m, t);
+             e = c.next_by_other;
+         }
+         let mut e = self.movers[m].culled_by;
+         while e != NO_ENTRY {
+             let c = self.culled[e as usize];
+             if self.movers[c.other].pieces != c.other_pieces {
+-                self.consider_bodies(world, states, m, c.other, t, false);
++                self.consider_bodies(world, states, m, c.other, t);
+             }
+             e = c.next_by_searcher;
+         }
+     }
+ 
+-    /// Considers every pair of swept mover `s`'s shapes and mover `n`'s from `t`, as a search would. It keeps what it
+-    /// turns away only with `keep`: where an entry brought it here, that one stands.
+-    fn consider_bodies(&mut self, world: &World, states: &[BodyState], s: usize, n: usize, t: f32, keep: bool) {
++    /// Considers every pair of swept mover `s`'s shapes and mover `n`'s from `t`, as a search would, keeping nothing
++    /// it turns away (the entry that brought it here stands).
++    fn consider_bodies(&mut self, world: &World, states: &[BodyState], s: usize, n: usize, t: f32) {
+         self.counters.reconsidered += 1;
+         let path = self.path_box(world, s, t, false);
+         let mut own_id = world.bodies[self.movers[s].body_id as usize].head_shape_id;
+@@ -1872,7 +1844,7 @@ impl SweptPass {
+             if own.sensor_index == NULL_INDEX && convex(own) {
+                 let mut other_id = world.bodies[self.movers[n].body_id as usize].head_shape_id;
+                 while other_id != NULL_INDEX {
+-                    self.consider(world, states, s, own_id, other_id, t, path, false, keep);
++                    self.consider(world, states, s, own_id, other_id, t, path, false, false);
+                     other_id = world.shapes[other_id as usize].next_shape_id;
+                 }
+             }

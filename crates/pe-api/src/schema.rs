@@ -8,8 +8,8 @@
 //! - `type` is a name as a read with no object takes it: a bare name two visible types share is refused with their
 //!   qualified forms, and the answer names a script's type by its full form.
 //! - With a type: a JSON Schema per field, under the name `set` takes (`Transform.position` for the stored `pos`;
-//!   fields whose names start with `_` are internal and left out), with `x-unit`, `x-sync`, `x-protected` and
-//!   `x-read-only` annotations. Units come from the registry (`FieldDesc::unit`, pe-sim's canonical spelling, e.g.
+//!   fields whose names start with `_` are internal and left out), with `x-unit`, `x-link`, `x-sync`, `x-protected`
+//!   and `x-read-only` annotations. Units come from the registry (`FieldDesc::unit`, pe-sim's canonical spelling, e.g.
 //!   `kg/m^3`; world-model.md 3.6); summaries from a table of the engine's own components.
 //! - With a template: what it holds, as a tree of names and types (at most `HOLDS_MAX` objects).
 
@@ -33,12 +33,22 @@ pub fn version(snap: &WorldSnapshot) -> String {
     let mut h = pe_core::hash::Hasher::new(0x5045_4150_4953_4348); // "PEAPISCH"
     for d in snap.schema() {
         h.write_u64(d.schema_hash());
+        // What each link takes, which the description's own hash leaves out (world-model.md 3.6a).
+        for (i, t) in d.fields().iter().enumerate().filter_map(|(i, f)| Some((i, f.link?))) {
+            h.write_u64(i as u64);
+            for b in t.name().bytes() {
+                h.write_u64(u64::from(b));
+            }
+        }
     }
-    for (a, m) in snap.modules() {
-        for b in a.iter().chain(&m.version.entry.0.0) {
+    // The kind and the source tell a script that a saved domain brought from the version that later starts it.
+    let running = snap.modules().iter().map(|(a, m)| (a, m.version, m.v(), 0));
+    for (a, version, v, kind) in running.chain(snap.idle_scripts().iter().map(|(a, i)| (a, i.version, i.v(), 1))) {
+        for b in a.iter().chain(&version.entry.0.0).chain(&v.0) {
             h.write_u64(u64::from(*b));
         }
-        h.write_u64(u64::from(m.version.op));
+        h.write_u64(u64::from(version.op));
+        h.write_u64(kind);
     }
     for (id, name) in templates(snap) {
         h.write_u64(id.to_u128() as u64);
@@ -94,8 +104,8 @@ fn int(min: i128, max: i128) -> Json {
     json!({ "type": "integer", "minimum": min, "maximum": max })
 }
 
-fn kind_schema(k: FieldKind) -> Json {
-    match k {
+fn kind_schema(f: &FieldDesc) -> Json {
+    match f.kind {
         FieldKind::U8 => int(0, u8::MAX.into()),
         FieldKind::U16 => int(0, u16::MAX.into()),
         FieldKind::U32 => int(0, u32::MAX.into()),
@@ -106,12 +116,13 @@ fn kind_schema(k: FieldKind) -> Json {
         FieldKind::I64 => int(i64::MIN.into(), i64::MAX.into()),
         FieldKind::F32 | FieldKind::F64 => json!({ "type": "number", "description": "finite" }),
         FieldKind::Bool => json!({ "type": "boolean" }),
-        FieldKind::ObjectRef => json!({ "type": ["string", "null"], "description": "an object id (\"o:…\"), or null" }),
+        FieldKind::ObjectRef => json!({ "type": ["string", "null"], "description": crate::edit::link_value(f) }),
         FieldKind::MemberKey => json!({ "type": "string", "description": "a member id (\"m:…\")" }),
         FieldKind::EntryRef => json!({ "type": "string", "description": "an entry id (\"e:…\")" }),
         FieldKind::Hash => json!({ "type": "string", "pattern": "^[0-9a-f]{64}$" }),
         FieldKind::BlobRef | FieldKind::SimBlobRef => {
-            json!({ "type": ["string", "null"], "description": "a blob (an asset's content); set only to null, for none" })
+            let how = "{\"bytes\": base64}, {\"hash\": hex, \"len\": n} for a blob this machine holds, or null";
+            json!({ "type": ["object", "null"], "description": format!("{}{how}", crate::edit::takes(f)) })
         }
         FieldKind::Pos => json!({
             "type": "object",
@@ -140,13 +151,16 @@ fn field_schema(d: &ComponentDesc, f: &FieldDesc) -> (String, Json) {
         });
         return (name, s);
     }
-    let mut s = kind_schema(f.kind);
+    let mut s = kind_schema(f);
     if f.count > 1 {
         s = json!({ "type": "array", "items": s, "minItems": f.count, "maxItems": f.count });
     }
     let o = s.as_object_mut().expect("an object");
     if !f.unit.is_empty() {
         o.insert("x-unit".into(), json!(f.unit));
+    }
+    if let Some(t) = f.link {
+        o.insert("x-link".into(), json!(t.name()));
     }
     o.insert("x-sync".into(), json!("synced"));
     if d.name() == "Protection" {
@@ -356,6 +370,25 @@ mod tests {
         }
         let q = SchemaQuery { type_name: Some("Node".into()), ..Default::default() };
         assert_eq!(schema(&s, &q).unwrap_err().code, ErrorCode::InvalidArgument);
+    }
+
+    /// A link says what it takes, by name and in its description; one without a type says only how it's given.
+    #[test]
+    fn a_link_shows_what_it_takes() {
+        use pe_sim::LinkType::{Material, Texture2D};
+        let field = |name: &str, kind| FieldDesc::new(name, kind, 0, 1);
+        let d = ComponentDesc::new(pe_sim::ComponentId(2000), "c", vec![field("x", FieldKind::U32)]).unwrap();
+        let of = |f: FieldDesc| field_schema(&d, &f).1;
+        let m = of(field("material", FieldKind::ObjectRef).with_link(Material));
+        assert_eq!(m["x-link"], "Material");
+        let says = "the id (o:...) of an object with a Material, the $name of one this change makes, or null";
+        assert_eq!(m["description"], says);
+        let t = of(field("albedo", FieldKind::BlobRef).with_link(Texture2D));
+        assert_eq!(t["x-link"], "Texture2D");
+        assert!(t["description"].as_str().unwrap().starts_with("a Texture2D: {\"bytes\""), "{t}");
+        let plain = of(field("to", FieldKind::ObjectRef));
+        assert!(plain.get("x-link").is_none());
+        assert!(plain["description"].as_str().unwrap().starts_with("the id (o:...) of an object, "), "{plain}");
     }
 
     #[test]

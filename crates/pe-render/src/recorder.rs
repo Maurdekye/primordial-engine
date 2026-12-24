@@ -67,6 +67,11 @@ impl Recorder {
         })
     }
 
+    /// The graphics card reset: the readbacks in flight were on it. The writer repeats a frame over each.
+    pub fn card_reset(&mut self) {
+        self.pending.clear();
+    }
+
     /// After a frame is drawn: draw it again for the recording if a slot is due, and hand finished readbacks to the
     /// writer.
     pub fn frame(&mut self, renderer: &mut Renderer, scene: &Scene, camera: Camera, size: [u32; 2]) {
@@ -77,9 +82,8 @@ impl Recorder {
             }
             self.next = due + 1;
         }
-        let device = renderer.context().device.clone();
         while let Some((n, p)) = self.pending.front() {
-            match p.poll(&device) {
+            match p.poll(renderer.context()) {
                 None => break,
                 Some(r) => {
                     if let (Ok(img), Some(w)) = (r, &self.writer) {

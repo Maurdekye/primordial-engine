@@ -124,7 +124,7 @@ Numbers marked [I] are starting values, tuned at the M1 headset test.
 
 ```rust
 pub struct GpuContext { pub instance: wgpu::Instance, pub adapter: wgpu::Adapter,
-                        pub device: wgpu::Device, pub queue: wgpu::Queue }
+                        pub device: wgpu::Device, pub queue: wgpu::Queue, .. }  // made by GpuContext::new
 ```
 
 - **Accepted from outside** (xr.md 4.1). In VR mode pe-xr creates it on the runtime's adapter. In desktop mode
@@ -175,6 +175,28 @@ pub struct GpuContext { pub instance: wgpu::Instance, pub adapter: wgpu::Adapter
 - **Losing the context** (session loss, leaving VR on Vulkan): pe-render drops every GPU resource and rebuilds from the
   next frame view. Meshes and materials are derived from world data, so nothing but time is lost. The display layer's
   CPU state survives, so drawn poses don't jump on a rebuild.
+
+### 4.1 A graphics card reset
+
+A driver that crashes or is updated, or a shader that never ends, resets the graphics card. Everything on it is then lost
+for good, while the game's own state isn't on the card at all. So the simulation runs on, no other player is affected, and
+only the picture has to be made again.
+
+- **Noticing it:** `GpuContext::new` listens for wgpu's report of the loss, and `GpuContext::lost` says why. wgpu reports it
+  from whichever call meets it first.
+- **No panic in between.** A release build ends on a panic, so nothing between the loss and the moment it is noticed may
+  panic. Two calls of wgpu 30 do [read in its source]: `Device::poll` on a lost Vulkan device, which used to run every
+  frame, and `create_buffer_init`. pe-render and pe-xr use `gpu::tend`, `GpuContext::finish` and `gpu::init_buffer`
+  instead. Any other error on a device already lost is dropped; on a good device it still panics, because it is a bug.
+- **The window** drops the surface, the renderer and the context, then makes all three again (`DesktopView`). While that
+  fails it tries again every second, on the card alone for 30 s, because a driver update takes a while. After that it takes
+  the software adapter too and tries every 5 s. More than three resets within a minute mean something resets the card each
+  time, so software goes first. The window's title says what is going on while nothing draws, and the status line says
+  when the picture is back. Keys and clicks from the frozen time are dropped.
+- **VR:** the session ends at once (`FrameSink::device_lost`), and pe-app starts VR again, for anyone and for up to three
+  minutes. An open menu closes. After more than three resets within a minute the window opens instead.
+- **Captures:** one in flight is answered with an error, and the headless thread opens the card again at the next order.
+- **Tested** by losing the device on purpose (`Device::destroy`, tests/card_reset.rs). A real reset hasn't been tried yet.
 
 ## 5. Views, cameras and coordinates
 
@@ -418,6 +440,29 @@ impl DepthRange { pub fn xr_depth_info(&self) -> XrDepthInfo; }   // min/max dep
   Box faces have flat normals, so a box's outline can crack at its edges and corners [I]; smoothed shell normals fix
   it if the headset test shows it.
 
+### 6.1 Edited shaders in a running development build
+
+The user, 2026-12-22, approved this for our own test builds. `cargo run -p pe-app --features shader-reload --
+--watch-shaders` starts the game and watches the five shader files in crates/pe-render/src (reload.rs). A saved change
+shows within about a second [I].
+
+- **Never in a released build:** the code is behind the feature `shader-reload`, which scripts/feature_policy.txt
+  forbids in every shipped crate. With the feature, it is still off without the flag.
+- **Only the picture changes.** Nothing here reaches the simulation, so other players notice nothing.
+- **From save to screen:** a thread reads the files ten times a second and takes a change once it has read the same
+  text twice. It checks every variant of the text (naga). Each renderer then makes the new pipelines on a thread of
+  its own, so no frame waits for them, and swaps them in between two frames. Only what an edited file is part of is
+  made again.
+- **A mistake leaves the shaders that were drawing.** The status line shows the file, the line and what is wrong until
+  the file is right; the console also shows the line itself. What only the graphics driver finds is caught the same
+  way.
+- **What needs a rebuild:** anything Rust shares with a shader. A binding whose type or layout changed, or a new one,
+  is refused by name. A number written in both (`GRID_SLICES`) can't be told from any other, so changing one side
+  alone draws wrongly.
+- **What can't be caught:** a shader that never ends. The driver then resets the graphics card.
+- **shaders.rs holds everything made from the shader files,** apart from the buffers and textures, and its `caught`
+  turns wgpu's errors into a message. Custom shaders will need both.
+
 ## 7. Time: interpolation, the drawn time (X8) and rates
 
 - **Frame views arrive at the simulation rate,** a fixed tick set per world within a supported range (60 Hz by
@@ -500,8 +545,10 @@ impl DepthRange { pub fn xr_depth_info(&self) -> XrDepthInfo; }   // min/max dep
   moved on for at most the rule's `l_max` by the motion of the point under the own head over the last two views,
   with the newest view's rotation. The point under the head, not the rig's origin: in a smooth turn the origin swings
   round the head while the head stays still (@design-reviewer's M2 on L4c). A change of that velocity between view
-  pairs past `SNAP_DV` (8 m/s), or a speed past `RIG_SPEED_CAP` (40 m/s, past a fall), is a correction and snaps (the
-  user's 1a: no glide setting); it is never carried on. Another domain, a frame below the newest kept
+  pairs past `SNAP_DV` (8 m/s) is a correction and snaps (the user's 1a: no glide setting); it is never carried on. A
+  steady motion is, however fast; with only two views yet, up to 40 m/s (`UNPROVEN_SPEED`, past a fall). Set back by
+  more than 1 m from where the motion led (`CUT`), the rig is drawn where it was until the new view's time, never
+  halfway. Another domain, a frame below the newest kept
   and a gap between batches start the track over. While the newest view has the local player's own body, the rig is
   then turned about the head by the local move feed's heading lead over the view's (`rig::pivot`, the shorter way
   round, up to half a turn: a VR recentre's, xr.md 3.2), so a turn shows at once and pivots on the head, and the
@@ -1069,9 +1116,10 @@ seven palettes. Display only: nothing here changes what the simulation computes.
   keeps them all, as a debug view. The group tint (8.4) colours objects only, so a fox keeps its palette while the
   view is on.
 - **Who sees what:** other players see your fox. In VR you see your own fox without its head, since the camera is in
-  it, and nothing of it within 25 cm of the eye (`avatars::OWN_NEAR_CLIP`, a discard in skin.wgsl; shadows keep it
-  all): looking down put the eye in the fox's collar, which covered the view (v0.2.1). Its forearms and hands are
-  exempt, so a hand brought to the eyes stays whole. On the desktop your own body stays hidden (first person, 8.3). A
+  it, and with its collar and neck pressed down onto the shoulders (`own_body` in skin.rs, a mesh of its own), or
+  looking down would put the eye in the collar (v0.2.1). Nothing of the body is cut open, so one never looks into it,
+  and nothing is left out for being near: a hand brought to the eyes stays whole. Its shadow is the whole fox's, head
+  included; what was pressed down gets no shadow from what is within 18 cm of it, or its own old collar would darken it. On the desktop your own body stays hidden (first person, 8.3). A
   player's palette is a hash of their member key over the seven palettes.
 - **Why display-only fits the IK ruling** (deterministic IK, @coordinator-opus's brief): nothing in the game depends
   on a limb yet. No limb is solid or hittable, no script reads a bone, and the capsule stays the only collider. The

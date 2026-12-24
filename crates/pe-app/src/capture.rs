@@ -134,6 +134,11 @@ pub fn spawn_headless(
             let (renderer, server) = drawing.as_mut().expect("opened above");
             let served = server.serve(renderer, &view, None);
             ev.lock().expect("the events").extend(served);
+            // The graphics card reset (render.md 4.1): the next order opens it again.
+            if renderer.context().lost().is_some() {
+                server.card_reset();
+                drawing = None;
+            }
             thread::sleep(POLL);
         }
     })?;

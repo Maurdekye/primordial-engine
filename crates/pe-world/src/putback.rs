@@ -361,10 +361,13 @@ impl World {
                 false
             }
             Read::Module(a) => {
-                let differs = !same(&*self.modules, &*from.modules, &a) || !same(&*self.pending, &*from.pending, &a);
+                let differs = !same(&*self.modules, &*from.modules, &a)
+                    || !same(&*self.pending, &*from.pending, &a)
+                    || !same(&*self.idle, &*from.idle, &a);
                 if differs {
                     set(Arc::make_mut(&mut self.modules), &*from.modules, &a);
                     set(Arc::make_mut(&mut self.pending), &*from.pending, &a);
+                    set(Arc::make_mut(&mut self.idle), &*from.idle, &a);
                 }
                 differs
             }

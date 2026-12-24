@@ -1,0 +1,195 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "54be0a4a17063fadb83231c0b4d7568e0a494b7a",
+   "args": [
+    "test",
+    "-p",
+    "pe-world",
+    "--test",
+    "content",
+    "--",
+    "an_id_that_can_t_be_is_replaced"
+   ],
+   "fails": [
+    "an_id_that_can_t_be_is_replaced"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "54be0a4a17063fadb83231c0b4d7568e0a494b7a",
+   "args": [
+    "test",
+    "-p",
+    "pe-world",
+    "--lib",
+    "--",
+    "savelog::tests::a_file_from_before_ids_opens_without_them"
+   ],
+   "fails": [
+    "a_file_from_before_ids_opens_without_them"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "e32026fedba1d71bf58dc4486bc8675cd23fbb93",
+   "args": [
+    "test",
+    "-p",
+    "pe-world",
+    "--lib",
+    "--",
+    "savelog::live::tests::the_first_save_writes_down_new_ids"
+   ],
+   "fails": [
+    "the_first_save_writes_down_new_ids"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "7b1b8d4e6539063e250a65bf440026cb3e729e62",
+   "args": [
+    "test",
+    "-p",
+    "pe-physics",
+    "--release",
+    "--test",
+    "loading_groups",
+    "--",
+    "a_machine_that_loads"
+   ],
+   "fails": [
+    "a_machine_that_loads_only_what_is_near_computes_what_one_with_everything_does"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "c489ab5a7a9de1485e931f6649be1dba7b46dafa",
+   "args": [
+    "test",
+    "-p",
+    "pe-physics",
+    "--release",
+    "--test",
+    "swept_local",
+    "--",
+    "a_fast_ball_far_away_has_no_say_in_a_hit_here"
+   ],
+   "fails": [
+    "a_fast_ball_far_away_has_no_say_in_a_hit_here"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "pass 1 tip",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "58e1f0fb76e0ff4dc2a9832bf5cd600f787c805f",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--features",
+    "steam-audio-trial,aac"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2 tip",
+   "kind": "pass",
+   "platform": "windows-x64",
+   "tree": "58e1f0fb76e0ff4dc2a9832bf5cd600f787c805f",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--features",
+    "steam-audio-trial,aac"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 3 tip",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "58e1f0fb76e0ff4dc2a9832bf5cd600f787c805f",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--include-ignored",
+    "--nocapture",
+    "home::tests::three_hundred_kills_never_cost_the_home"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 4 tip",
+   "kind": "pass",
+   "platform": "windows-x64",
+   "tree": "58e1f0fb76e0ff4dc2a9832bf5cd600f787c805f",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--include-ignored",
+    "--nocapture",
+    "home::tests::three_hundred_kills_never_cost_the_home"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 5 tip",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "58e1f0fb76e0ff4dc2a9832bf5cd600f787c805f",
+   "args": [
+    "test",
+    "-p",
+    "pe-physics",
+    "--release",
+    "--test",
+    "loading_groups",
+    "--test",
+    "swept_local"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 6 tip",
+   "kind": "pass",
+   "platform": "windows-x64",
+   "tree": "58e1f0fb76e0ff4dc2a9832bf5cd600f787c805f",
+   "args": [
+    "test",
+    "-p",
+    "pe-physics",
+    "--release",
+    "--test",
+    "loading_groups",
+    "--test",
+    "swept_local"
+   ],
+   "patch": null
+  }
+ ]
+}

@@ -1,0 +1,13 @@
+diff --git a/crates/pe-world/src/savelog/live.rs b/crates/pe-world/src/savelog/live.rs
+index b52bba22f76c9733373ffbe07598dd6079869bef..23288ff32cf041e4e1c04b3c8ec3260bc673d00c 100644
+--- a/crates/pe-world/src/savelog/live.rs
++++ b/crates/pe-world/src/savelog/live.rs
+@@ -448,7 +448,7 @@ pub fn unsaved_scripts(snap: &WorldSnapshot, exclude: &[ObjectId]) -> bool {
+ 
+ fn digest(e: &Entry) -> [u8; 16] {
+     let mut w = Vec::with_capacity(entry_size(e));
+-    w.extend_from_slice(&e.id.to_u128().to_le_bytes());
++    
+     for x in [e.parent, e.before] {
+         w.extend_from_slice(&x.unwrap_or(u64::MAX).to_le_bytes());
+     }

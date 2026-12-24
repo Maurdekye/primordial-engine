@@ -46,10 +46,11 @@ pub struct ScriptRow {
     pub version: Hash,
     /// The version's component ids, ascending, its tag among them.
     pub components: Vec<ComponentId>,
-    /// The frame the asset first activated (world-model.md 6.6's `born`): its age in the order within a frame
+    /// The domain's step at which the asset first ran (world-model.md 6.6's `born`): its age in the order within a frame
     /// (logic.md 3.5).
     pub born: Frame,
-    /// The frame this version activated: how new it is, if one script has to be stopped for all of them (logic.md 4.5).
+    /// The domain's step at which this version first ran (`ModuleRow::changed`): how new it is, if one script has to be
+    /// stopped for all of them (logic.md 4.5).
     pub activated: Frame,
 }
 
@@ -66,6 +67,8 @@ pub struct StageWorld<'a> {
     /// The world's line, which seeds the scripts' random streams.
     pub line: LineId,
     pub rate_hz: u32,
+    /// The steps of the domain's earlier sessions (`World::steps_before`).
+    pub steps_before: u64,
     /// True for an object a script may not destroy now: a held one.
     pub guard: &'a pe_world::script::StageGuard,
     /// The assets the world's state marks faulted (logic.md 3.6): they do not run.
@@ -149,6 +152,10 @@ pub trait ScriptRunner: Send {
     /// Each script's last fault on this runner, in a sentence (the system, the frame, the fault), where the world keeps
     /// only its frame and code (logic.md 3.6). The default has none.
     fn faults(&self) -> std::collections::BTreeMap<AssetId, String> {
+        std::collections::BTreeMap::new()
+    }
+    /// Where scripts are stopped on single objects ([`pe_seams::replica::ScriptNotes::stopped_on`]). The default has none.
+    fn stopped_on(&self) -> std::collections::BTreeMap<AssetId, (usize, String)> {
         std::collections::BTreeMap::new()
     }
     /// Each script refused a create or a copy for want of room ([`pe_seams::replica::ScriptNotes::no_room`]). The default
@@ -274,6 +281,7 @@ fn run_fixture_stage(
         frame,
         line: fx.line,
         rate_hz: fx.rate_hz,
+        steps_before: 0,
         guard: &guard,
         faulted,
         check: &check,

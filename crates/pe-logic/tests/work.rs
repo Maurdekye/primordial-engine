@@ -60,8 +60,9 @@ const LAMP: usize = 7;
 const DEEP: usize = 8;
 const WATCH: usize = 9;
 const CRIER: usize = 10;
+const STAMP: usize = 11;
 /// Where the marks of its one link are.
-const MARKS: usize = 11;
+const MARKS: usize = 12;
 
 /// A world with the script bound as scripts 0, 1 ..., each with the frame its version activated.
 #[derive(Clone)]
@@ -160,7 +161,7 @@ impl World {
 
 /// Who stopped in a frame, and why.
 fn stopped(r: &[StageReport; 2]) -> Vec<(Hash, Option<u8>, bool)> {
-    let faults = r.iter().flat_map(|r| &r.faults);
+    let faults = r.iter().flat_map(|r| r.failures());
     faults.map(|f| (f.script, f.fault.code(), matches!(f.fault, Fault::StepFuel { .. }))).collect()
 }
 
@@ -191,13 +192,13 @@ fn over_the_budget_the_newest_that_used_a_real_share_is_stopped() {
             [big, little, big, little].iter().enumerate().map(|(k, &n)| w.busy(k, n)).collect();
         let mut logic = w.machine();
         let r = w.frame(&mut logic, 1);
-        assert!(r[0].faults.is_empty() && r[0].work > BUDGET / 5 * 2, "the first stage fits: {}", r[0].work);
+        assert!(r[0].failures().is_empty() && r[0].work > BUDGET / 5 * 2, "the first stage fits: {}", r[0].work);
         assert_eq!(stopped(&r), [], "and so does the second");
         // The old one grows.
         w.set(0, objects[0], &[(BUSY, &[spins(BUDGET, 0.34), 0, 0])]);
         let r = w.frame(&mut logic, 2);
         assert_eq!(stopped(&r), [(key(2), Some(1), true)]);
-        assert_eq!(r[1].faults[0].system, "", "no one system's");
+        assert_eq!(r[1].failures()[0].system, "", "no one system's");
         assert_eq!(r[1].work, BUDGET);
         assert_eq!(r[1].touches.len(), 4, "a skipped script still says what it is bound to");
         let before: Vec<u32> = (0..4).map(|k| w.sum(k, objects[k])).collect();
@@ -272,20 +273,149 @@ fn a_script_that_never_ends_is_stopped_for_itself() {
     });
 }
 
-/// A call that ends badly counts as all it was given, since what it used isn't known. If the step then runs out, nobody
-/// else is stopped: the next has room.
+/// A call that never ends counts as all it was given, but that takes no room from the others: they run in the same step.
+/// One that panics counts as what it used.
 #[test]
-fn a_step_that_runs_out_after_a_fault_stops_nobody_else() {
+fn a_failure_takes_nothing_from_the_others() {
     big_stack(|| {
         let mut w = World::small(&[1, 2], BUDGET);
         w.object(0, &[(BUSY, &[10, 0, 1])]);
+        let r = w.frame(&mut w.clone().machine(), 1);
+        assert_eq!(stopped(&r), [(key(0), Some(3), false)]);
+        assert!(r[0].work < BUDGET / 10, "{}", r[0].work);
+
+        let mut w = World::small(&[1, 2], BUDGET);
+        w.busy(0, u32::MAX);
         let other = w.busy(1, spins(BUDGET, 0.3));
         let mut logic = w.machine();
         let r = w.frame(&mut logic, 1);
-        assert_eq!(stopped(&r), [(key(0), Some(3), false)]);
-        assert_eq!((r[0].work, w.sum(1, other)), (BUDGET, 0));
+        assert_eq!(stopped(&r), [(key(0), Some(1), false)]);
+        assert!(r[0].work > BUDGET && w.sum(1, other) != 0, "{}", r[0].work);
         assert_eq!(stopped(&w.frame(&mut logic, 2)), []);
-        assert!(w.sum(1, other) != 0);
+    });
+}
+
+/// A script with many objects fails on the last, and looking for it takes more than failures may: that script stops
+/// everywhere, though it is the older one, and the other runs on in the same step. If it takes less, it stops on that
+/// object only. Red: the newest with a real share stops, as when the budget runs out.
+#[test]
+fn a_search_that_takes_too_long_stops_the_script_that_failed() {
+    big_stack(|| {
+        for (part, everywhere) in [(0.01, false), (0.05, true)] {
+            let mut w = World::small(&[1, 2], BUDGET);
+            let its: Vec<_> =
+                (0..8).map(|k| w.object(0, &[(BUSY, &[spins(BUDGET, part), 0, u32::from(k == 7)])])).collect();
+            let other = w.busy(1, spins(BUDGET, 0.22));
+            let mut logic = w.machine();
+            let r = w.frame(&mut logic, 1);
+            assert_eq!(stopped(&r), [(key(0), Some(3), false)], "{part}");
+            assert_eq!(r[0].faults.len(), usize::from(everywhere), "{part}");
+            assert_eq!(its.iter().filter(|&&o| w.sum(0, o) != 0).count(), if everywhere { 0 } else { 7 }, "{part}");
+            assert!(w.sum(1, other) != 0 && r[1].calls == 2 - u32::from(everywhere), "{part}: {}", r[1].calls);
+            assert_eq!(stopped(&w.frame(&mut logic, 2)), []);
+        }
+    });
+}
+
+/// That a script failed on an object doesn't excuse a step that is too full without it: the newest with a real share is
+/// stopped all the same. Else a script that fails in every step would keep the last in the order from ever running. Red:
+/// nobody is stopped in a step with a failure.
+#[test]
+fn a_failure_doesnt_excuse_a_step_that_is_too_full() {
+    big_stack(|| {
+        let mut w = World::small(&[1, 5, 2], BUDGET);
+        for k in 0..2 {
+            w.busy(k, spins(BUDGET, 0.3));
+        }
+        w.object(2, &[(BUSY, &[10, 0, 1])]);
+        let r = w.frame(&mut w.machine(), 6);
+        assert_eq!(stopped(&r), [(key(2), Some(3), false), (key(1), Some(1), true)]);
+    });
+}
+
+/// A call that is too long for all its objects together and for none alone: no one object is to blame, so the script stops
+/// everywhere.
+#[test]
+fn a_script_too_slow_for_its_many_objects_stops_everywhere() {
+    big_stack(|| {
+        let settings = RunSettings { fuel_per_step: BUDGET, fuel_per_call: BUDGET / 4, ..Default::default() };
+        let mut w = World::new(&[1], settings);
+        for _ in 0..8 {
+            w.busy(0, spins(BUDGET, 0.04));
+        }
+        let r = w.frame(&mut w.machine(), 1);
+        assert_eq!((stopped(&r), r[0].stops.len()), (vec![(key(0), Some(1), false)], 0));
+    });
+}
+
+/// What the step costs in which a script fails on one of many objects: by a panic, and by a command that can't be done, of a
+/// system that writes nothing and of one that writes a row on each. It prints; run it alone, in release.
+#[test]
+#[ignore = "a measurement, not a check"]
+fn cost_of_finding_the_object_a_script_fails_on() {
+    big_stack(|| {
+        for (scripts, objects) in [(1, 1_000), (1, 2_000), (1, 4_000), (100, 1_000), (100, 3_900)] {
+            let whats = [
+                ("a panic", BUSY, false),
+                ("a command", MAKER, false),
+                ("a command and rows", STAMP, false),
+                ("a command and rows, all give one", STAMP, true),
+            ];
+            for (what, by, all_give) in whats {
+                // More than a script may make in a step.
+                if all_give && objects > 1_000 {
+                    continue;
+                }
+                let command = by != BUSY;
+                let mut ms = [Vec::new(), Vec::new()];
+                let mut work = [0; 2];
+                // The search used up what failures may (4.5).
+                let mut everywhere = false;
+                for n in 0..20 {
+                    let fails = n % 2;
+                    let mut w = World::new(&vec![1; scripts], RunSettings::default());
+                    let all: Vec<_> = (0..objects)
+                        .map(|k| {
+                            let last = u32::from(k == objects - 1);
+                            let busy = [10, 0, last * u32::from(!command) * fails as u32];
+                            let makes = [last.max(all_give.into()), 0];
+                            let makes = if by == STAMP { (STAMP, &makes[..]) } else { (MAKER, &makes[..1]) };
+                            w.object(0, &[(BUSY, &busy), makes])
+                        })
+                        .collect();
+                    for k in 1..scripts {
+                        w.busy(k, 10);
+                    }
+                    if command && fails == 1 {
+                        let taken = ObjectId::spawned(LineId::origin(), *all.last().unwrap(), Frame(2), 0);
+                        w.store.create(taken).unwrap();
+                    }
+                    let mut logic = w.machine();
+                    if !command && fails == 1 {
+                        w.set(0, *all.last().unwrap(), &[(BUSY, &[10, 0, 0])]);
+                    }
+                    w.frame(&mut logic, 1);
+                    if !command && fails == 1 {
+                        w.set(0, *all.last().unwrap(), &[(BUSY, &[10, 0, 1])]);
+                    }
+                    let t = Instant::now();
+                    let r = w.frame(&mut logic, 2);
+                    ms[fails].push(t.elapsed().as_secs_f64() * 1e3);
+                    work[fails] = r[0].work + r[1].work;
+                    assert_eq!(r[0].stops.len() + r[0].faults.len(), fails, "{:?}", r[0].faults);
+                    everywhere |= !r[0].faults.is_empty();
+                }
+                ms.iter_mut().for_each(|m| m.sort_by(f64::total_cmp));
+                println!(
+                    "{scripts} scripts, {objects} objects, {what}: {:.1} ms and {:.1} million, without it {:.1} ms and {:.1} million{}",
+                    ms[1][5],
+                    work[1] as f64 / 1e6,
+                    ms[0][5],
+                    work[0] as f64 / 1e6,
+                    if everywhere { ", stopped everywhere" } else { "" }
+                );
+            }
+        }
     });
 }
 

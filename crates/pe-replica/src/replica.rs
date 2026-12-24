@@ -87,6 +87,7 @@ use pe_seams::{
     RootError, RunnerIdentity, SigPoint, SignedEntry, SimRate, Stage, StartOverRefused, StateMakings, StepRecord, Tree,
     ViewCounters, ViewFlags, ViewObject, ViewObjects, frames_ceil, set_digest,
 };
+use pe_world::RowsOf;
 
 use crate::bodies;
 use crate::costs::{self, CostProbe, PhysicsReads, StepCost};
@@ -1616,6 +1617,7 @@ impl<W: WorldModel> CopyFrom<W> {
             let rows = rows.filter(|_| r.read_fault != Some(r.frame));
             let (rows, global) = rows?;
             r.world.write_physics(&rows, global);
+            RowsFrom::note(&mut r.world, (r.frame, &base), true);
             r.stale_rows = None;
         }
         r.last_kept = Some(base);
@@ -1694,6 +1696,36 @@ fn write_saved_rows<W: WorldModel>(
     Some(Rooted { world: world.save(), image: image.clone(), global, hands: ids })
 }
 
+/// What a world's body rows were written from ([`WorldModel::note_rows`]): the keyframe, and the hands then, whose bodies have
+/// no row. What changed since is found from it, wherever the state has gone meanwhile: a rollback, a swap, a kept state.
+struct RowsFrom {
+    /// The keyframe's frame.
+    at: Frame,
+    image: Arc<Keyframe>,
+    hands: Vec<ObjectId>,
+    /// Whether the rows are this very keyframe's, or have been written since for what had changed.
+    exact: bool,
+}
+
+impl RowsFrom {
+    fn of<W: WorldModel>(world: &W) -> Option<&RowsFrom> {
+        world.rows_of()?.get()
+    }
+
+    /// Notes that `world`'s rows were written from the keyframe `image` of frame `at`, or, not `exact`, from a later state of
+    /// its line.
+    fn note<W: WorldModel>(world: &mut W, (at, image): (Frame, &Arc<Keyframe>), exact: bool) {
+        let hands = world.hands().iter().map(|h| h.hand).collect();
+        world.note_rows(Some(RowsOf::new(RowsFrom { at, image: image.clone(), hands, exact })));
+    }
+
+    /// The bodies that are a hand's now or were then, and not both.
+    fn hands_changed(&self, hands: &[HandRow]) -> Vec<ObjectId> {
+        let now: BTreeSet<ObjectId> = hands.iter().map(|h| h.hand).collect();
+        now.symmetric_difference(&self.hands.iter().copied().collect()).copied().collect()
+    }
+}
+
 /// The bodies of a grouped keyframe, with the rows a root has for them.
 struct ImageBodies<'a> {
     image: &'a pe_physics::GroupedImage,
@@ -1715,6 +1747,11 @@ fn saved_row(hands: &[HandRow], id: ObjectId, row: Option<pe_physics::BodyRow>) 
     let b = row.filter(|b| !b.player && !hands::is_hand(hands, id))?;
     let (linear, angular, awake, sleep_time) = (b.linear, b.angular, b.awake, b.sleep_time);
     Some(BodyStateRow { linear, angular, awake, sleep_time, digest: b.digest.0 })
+}
+
+/// Takes the note of what its body rows are from out of a state that is kept for long, unless that is its own `image`.
+fn forget_other_rows<W: WorldModel>(saved: &mut W::Saved, image: &Arc<Keyframe>) {
+    W::forget_rows_of(saved, &|of| of.get().is_some_and(|from: &RowsFrom| Arc::ptr_eq(&from.image, image)));
 }
 
 /// Whether a bound body has a `BodyState` row ([`body_rows`]).
@@ -2037,6 +2074,8 @@ pub struct ReplicaImpl<W: WorldModel> {
     resting_at: Option<ObjectId>,
     /// Where [`Self::check_motion_rows`] stopped.
     motion_rows_at: [Option<ObjectId>; 2],
+    /// Whether the step under way wrote the body rows of the state it ends in: its keyframe is noted as what they are from.
+    rows_fresh: bool,
     /// What the live state stepped ([`Vector`]): the entries stamped below `frame` its history applied.
     vector: Vector,
     /// The largest history horizon the source has given ([`EntrySource::horizon`]; v0.1.3 P2), and how many times it
@@ -2768,6 +2807,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             reached: Frame(0),
             resting_at: None,
             motion_rows_at: [None; 2],
+            rows_fresh: false,
             vector: Vector::default(),
             horizon: None,
             horizon_regressions: 0,
@@ -3160,6 +3200,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
             if self.derived.range(slot).next().is_some() {
                 continue;
             }
+            // Kept for long, it holds no second keyframe: what starts from it writes its rows itself.
+            let mut key = key;
+            forget_other_rows::<W>(&mut key.world, &key.image);
             self.derived.insert(k, key);
             self.derived_bytes = capped_bytes(self.derived.values().map(|k| &*k.image));
         }
@@ -4272,6 +4315,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         (self.frame, self.stale_rows) = (t, None);
         // A failed physics read is refused as a mismatch is: no root of T to install.
         self.take_root().filter(|root| *root == want)?;
+        self.rows_fresh = true;
         Some(first)
     }
 
@@ -4523,6 +4567,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         match handed {
             Some((image, transfer, global, tree)) => {
                 let by_group = Some(image.clone());
+                RowsFrom::note(&mut self.world, (t, &image), true);
                 let key = Key { world: self.world.save(), vector: self.vector.clone(), image, stale: None, set: false };
                 self.ring.insert(t, key);
                 self.forget_after(t);
@@ -5557,7 +5602,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let key = self.physics.save_keyframe(self.last_kept.as_deref(), self.config.keyframe_min_resting).ok()?.0;
         let key = Arc::new(key);
         self.last_kept = Some(key.clone());
-        Some((self.world.save(), key))
+        let mut world = self.world.save();
+        forget_other_rows::<W>(&mut world, &key);
+        Some((world, key))
     }
 
     /// Back to a state of this replica's own physics world, saved at `k` with `vector` ([`Self::save_state`]): a
@@ -6477,7 +6524,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
     fn module_holds(&self) -> (Option<Frame>, Option<Frame>) {
         let Some(runner) = self.runner.as_deref() else { return (None, None) };
         let (mut pending, mut gone) = (None::<Frame>, None::<Frame>);
-        for (_, m, at) in self.world.script_activations() {
+        for (m, at) in self.modules_needed() {
             let slot = if self.module_gone.contains_key(&m) {
                 &mut gone
             } else if !runner.holds(&m) || self.missing_from.contains_key(&m) {
@@ -6489,6 +6536,20 @@ impl<W: WorldModel> ReplicaImpl<W> {
         }
         // A module that came after the floor passed its activation holds until the re-run from there has ended.
         (([pending, self.late_module_from].into_iter().flatten().min()), gone)
+    }
+
+    /// The modules this machine's history needs, each with the first frame it runs in: those of the scripts the world
+    /// has, and those the live line stepped without whose script was replaced or removed since. The state still rests on
+    /// the frames between, which are wrong until they are stepped again with the module.
+    fn modules_needed(&self) -> Vec<(Hash, Frame)> {
+        let mut needed: Vec<(Hash, Frame)> =
+            self.world.script_activations().into_iter().map(|(_, m, at)| (m, at)).collect();
+        for (&m, &f) in &self.missing_from {
+            if !needed.iter().any(|(x, _)| *x == m) {
+                needed.push((m, f));
+            }
+        }
+        needed
     }
 
     /// (M2 F6 E, @engine-architect's ruling on F5 row 1, part 1) The first frame the live line stepped without a module
@@ -6510,8 +6571,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// never splits), from its activation; gone stays gone until an import ([`Self::module_gone`]).
     fn note_lacking_modules(&mut self) {
         let Some(runner) = self.runner.as_deref() else { return };
-        let rows = self.world.script_activations();
-        let lacking: BTreeSet<Hash> = rows.iter().map(|(_, m, _)| *m).filter(|m| !runner.holds(m)).collect();
+        let rows = self.modules_needed();
+        let lacking: BTreeSet<Hash> = rows.iter().map(|(m, _)| *m).filter(|m| !runner.holds(m)).collect();
         self.module_lacking.retain(|m, _| lacking.contains(m));
         for m in &lacking {
             self.module_lacking.entry(*m).or_insert(self.frame);
@@ -6526,7 +6587,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             .collect();
         let wait = self.rate.frames(pe_seams::module_wait(&waiting, MODULE_W_FG));
         let mut gone = Vec::new();
-        for (_, m, at) in rows {
+        for (m, at) in rows {
             if !lacking.contains(&m) {
                 continue;
             }
@@ -7118,6 +7179,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         {
             o.imported(c, active);
         }
+        RowsFrom::note(&mut self.world, (c, &image), true);
         let key = Key {
             world: self.world.save(),
             vector: self.vector.clone(),
@@ -8177,10 +8239,15 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// frames from its activation, so this swap's job started at or below the activation, and its copy forked the
     /// live runner, which holds the module by then (`replay_late_modules`). A job based above the activation (a later
     /// change's) covers none of them, and the hold stays.
+    ///
+    /// The frames after the base are the copy's now. What the live line had stepped without a module there is no part of
+    /// the history any more: the module may belong to no frame of it (its script's removal came in, stamped before it
+    /// started), and then it would be waited for in vain.
     fn late_module_swapped(&mut self) {
         if self.late_module_from.is_some_and(|a| self.rerun_base <= a) {
             self.late_module_from = None;
         }
+        self.missing_from.retain(|_, f| *f < self.rerun_base);
     }
 
     fn end_late_module_hold(&mut self) {
@@ -8374,6 +8441,13 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let tail = self.tail();
         let dropped = self.ring.trim(self.config.policy, self.frame, at, tail);
         self.derive(dropped);
+        // No roll-back goes below the state the floor rests on, and a copy that starts there writes its rows itself: those
+        // states hold no second keyframe.
+        if let Some(base) = self.ring.at_or_before(at).map(|(k, _)| k) {
+            for key in self.ring.before_mut(base) {
+                forget_other_rows::<W>(&mut key.world, &key.image);
+            }
+        }
         self.live.retain(|f, _| *f >= at);
         self.stepped.retain(|f, _| *f >= at);
         // An import's start goes once the floor is past it: the floor is the base then.
@@ -9149,6 +9223,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             mut seen,
             mut shadow_ops,
         } = acc;
+        self.rows_fresh = false;
         let shadow_skip: Option<reach_probe::ShadowSkip> = None;
         let at = || probe.then(std::time::Instant::now);
         stage.entries = t_entries.map_or(0, costs::since).saturating_sub(digest_ns);
@@ -9463,11 +9538,19 @@ impl<W: WorldModel> ReplicaImpl<W> {
         if owed || unsigned {
             self.stale_rows = Some(next);
             self.shadow_owe(next);
-            // In a world without scripts too: it costs what moved, and a code commit at the next frame can make it scripted.
-            // Its rows then never have to be caught up from an older state, which would cost the whole world. Not where a
-            // mask may keep bodies out of the physics.
+            // A world without scripts has no reader for them, but a code commit at the next frame can bring one. It then finds
+            // what changed since the rows were last written ([`Self::catch_up_rows`]), so here they are written only every
+            // signature interval, in a first step, to keep that small; and where nothing says what they are from, as once
+            // after a start. A roll-back over the last write takes the state back to the one before it, so what is older than
+            // an interval is written in a re-step too: else roll-back after roll-back left the rows ever further behind. A
+            // copy keeps no state to catch up from, so it writes them at each cut, on its own thread. So does any step where an
+            // undelete brought objects back: the catch-up leaves out what came back after its cut. Not where a mask may keep
+            // bodies out of the physics.
             let masked = self.config.masked_jobs || self.physics.parked().is_some();
-            if self.world.scripted() || !masked {
+            let behind = RowsFrom::of(&self.world).map(|from| next.0.saturating_sub(from.at.0));
+            let due = !live || !resimulated && sig || behind.is_none_or(|frames| frames > self.sig_interval());
+            let due = due || !self.world.brought_back().is_empty();
+            if self.world.scripted() || !masked && due {
                 let t = at();
                 self.write_motion(next);
                 stage.motion = t.map_or(0, costs::since);
@@ -9497,6 +9580,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let root = (self.is_cut_frame(next) && !owed && !unsigned && !unrooted).then(|| {
             let t = probe.then(std::time::Instant::now);
             let root = self.take_root();
+            self.rows_fresh |= root.is_some();
             root_ns = t.map_or(0, costs::since);
             [stage.root_rows, stage.root_write, stage.root_hash] = self.root_split;
             root
@@ -10042,29 +10126,41 @@ impl<W: WorldModel> ReplicaImpl<W> {
         }
         let hands = self.world.hands();
         // The rows held are those of the last write or newer ones, so a body that hasn't changed since a state of this line
-        // at or before that write has its row. An older state only names more bodies. A copy has only its base.
+        // at or before that write has its row. An older state only names more bodies. A copy without a note has its base.
         let base = self.copy_base.as_ref().map(|(at, key)| (*at, key));
-        let since = self.world.motion_at().and_then(|c| {
-            let kept = self.ring.at_or_before(c).map(|(_, key)| &key.image);
-            kept.or_else(|| base.filter(|(at, _)| *at <= c).map(|(_, key)| key))
-        });
-        let Some(changed) = since.and_then(|key| self.physics.changed_from(key)) else {
+        let from = RowsFrom::of(&self.world);
+        let since = (from.map(|from| (from.at, &from.image)))
+            .or_else(|| base.filter(|(at, _)| self.world.motion_at().is_some_and(|c| *at <= c)))
+            .map(|(at, key)| (at, key.clone()));
+        let hands_changed = from.map_or(Vec::new(), |from| from.hands_changed(&hands));
+        let Some(mut changed) = since.as_ref().and_then(|(_, key)| self.physics.changed_from(key)) else {
             match motion_rows(&self.physics, &hands) {
                 Ok(rows) => {
                     self.motion_read += rows.len() as u64;
                     self.world.write_motion(&rows, at);
+                    self.rows_fresh = true;
                 }
                 Err(_) => self.note_unreadable(at),
             }
             return;
         };
+        changed.extend(hands_changed);
+        changed.extend(self.world.brought_back().iter());
         self.motion_read += changed.len() as u64;
         let row = |id: ObjectId| {
             let bound = self.physics.has_body(id) && has_row(&self.physics, &hands, id);
             Ok((id, bound.then(|| body_row(&self.physics, id, [0; 32])).transpose()?))
         };
         match changed.into_iter().map(row).collect::<Result<Vec<_>, PhysicsError>>() {
-            Ok(rows) => self.world.write_motion_of(&rows, at),
+            Ok(rows) => {
+                self.world.write_motion_of(&rows, at);
+                self.rows_fresh = true;
+                // Until this state's own keyframe is saved ([`Self::keyframe`]), and in a copy, which saves none.
+                if let Some((at, key)) = &since {
+                    RowsFrom::note(&mut self.world, (*at, key), false);
+                }
+            }
+            // The rows stay the last write's, and so does its note.
             Err(_) => self.note_unreadable(at),
         }
         if self.config.check_kept_view {
@@ -10114,6 +10210,12 @@ impl<W: WorldModel> ReplicaImpl<W> {
         (self.motion_read, self.rows_caught_up)
     }
 
+    /// The frame of the keyframe that the live world's body rows are noted to be from.
+    #[doc(hidden)]
+    pub fn rows_noted_at(&self) -> Option<Frame> {
+        RowsFrom::of(&self.world).map(|from| from.at)
+    }
+
     /// The physics couldn't be read at cut `at`: a fault ([`Self::unreadable_roots`]).
     fn note_unreadable(&mut self, at: Frame) {
         self.faults += 1;
@@ -10127,18 +10229,49 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// keyframe that is gone, or a refused restore, is a fault: the ring keeps it while anything depends on it.
     fn catch_up_rows(&mut self) {
         let Some(c) = self.stale_rows.take() else { return };
-        self.rows_caught_up += 1;
         let Some(key) = self.ring.get(c).cloned() else {
+            self.rows_caught_up += 1;
             self.faults += 1;
             return;
         };
+        // What came back since that cut has no row until the next one, as on a machine that wrote them there.
+        let back = self.world.brought_back();
         let world = self.world.save();
+        self.world.restore(&key.world);
+        let hands = self.world.hands();
+        self.world.restore(&world);
+        // From what they were written from, where it is known: only what changed between the two states. As at a cut
+        // ([`Self::write_motion`]) the digests stay an older root's, so the rows still count as unwritten for one.
+        let rows = RowsFrom::of(&self.world).filter(|from| from.exact).and_then(|from| {
+            let (Keyframe::Grouped(now), Keyframe::Grouped(before)) = (&*key.image, &*from.image) else { return None };
+            let mut rows = now.body_rows_since(Some(before));
+            rows.extend(from.hands_changed(&hands).into_iter().map(|id| (id, now.body_row(id))));
+            let rows = rows.into_iter().filter(|(id, _)| !back.contains(id));
+            Some(rows.map(|(id, row)| (id, saved_row(&hands, id, row))).collect::<Vec<_>>())
+        });
+        if let Some(rows) = rows {
+            self.motion_read += rows.len() as u64;
+            self.world.write_motion_of(&rows, c);
+            RowsFrom::note(&mut self.world, (c, &key.image), true);
+            self.stale_rows = Some(c);
+            if self.config.check_kept_view {
+                let mut anew = saved_rows(&key.image, &hands).map(|(rows, _)| rows).unwrap_or_default();
+                anew.retain(|(id, _)| !back.contains(id));
+                assert!(self.world.motion_is(&anew), "cut {}: a body changed and its row wasn't caught up", c.0);
+            }
+            self.world.note_brought_back(back);
+            return;
+        }
+        self.rows_caught_up += 1;
         if self.root_log.is_none() {
             self.world.restore(&key.world);
             let rows = saved_rows(&key.image, &self.world.hands());
             self.world.restore(&world);
-            if let Some((rows, global)) = rows {
+            if let Some((mut rows, global)) = rows {
+                rows.retain(|(id, _)| !back.contains(id));
                 self.world.write_physics(&rows, global);
+                RowsFrom::note(&mut self.world, (c, &key.image), true);
+                self.world.note_brought_back(back);
                 return;
             }
         }
@@ -10153,11 +10286,15 @@ impl<W: WorldModel> ReplicaImpl<W> {
         if rows.is_some() {
             self.shadow_note(c);
         }
-        let back = self.physics.restore_image(&image).is_ok();
+        let restored = self.physics.restore_image(&image).is_ok();
         self.physics.resume_couplings(log);
         self.world.restore(&world);
         match rows {
-            Some((rows, global)) if back => self.world.write_physics(&rows, global),
+            Some((mut rows, global)) if restored => {
+                rows.retain(|(id, _)| !back.contains(id));
+                self.world.write_physics(&rows, global);
+                self.world.note_brought_back(back);
+            }
             _ => self.faults += 1,
         }
         // A row write outside a root (L4's root log): its refreshed leaves belong to no cut's delta, so the logs cover
@@ -10594,9 +10731,11 @@ impl<W: WorldModel> ReplicaImpl<W> {
                     r.keyframe(grouped);
                     r.key_cost(grouped, u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX), image.bytes());
                 }
-                let stale = self.stale_rows;
-                let key =
-                    Key { world: self.world.save(), vector: self.vector.clone(), image: Arc::new(image), stale, set };
+                let (stale, image) = (self.stale_rows, Arc::new(image));
+                if std::mem::take(&mut self.rows_fresh) {
+                    RowsFrom::note(&mut self.world, (at, &image), true);
+                }
+                let key = Key { world: self.world.save(), vector: self.vector.clone(), image, stale, set };
                 self.ring.insert(at, key);
                 if let Some(on) = stale {
                     self.ring.depend(at, on);
@@ -12624,6 +12763,7 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
     fn script_notes(&self) -> pe_seams::replica::ScriptNotes {
         let faults = self.runner.as_ref().map(|r| r.faults()).unwrap_or_default();
         let no_room = self.runner.as_ref().map(|r| r.no_room()).unwrap_or_default();
+        let stopped_on = self.runner.as_ref().map(|r| r.stopped_on()).unwrap_or_default();
         let cycles = self.runner.as_ref().map(|r| r.cycle_notes()).unwrap_or_default();
         let from = self.runner.as_ref().map(|r| r.order_inputs()).unwrap_or_default();
         let mut cache = self.order_inputs.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -12639,7 +12779,7 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
                 merged
             }
         };
-        pe_seams::replica::ScriptNotes { not_run: self.not_run.clone(), faults, no_room, cycles, order }
+        pe_seams::replica::ScriptNotes { not_run: self.not_run.clone(), faults, no_room, stopped_on, cycles, order }
     }
 
     fn physics_groups(&self) -> Option<pe_seams::PhysicsGroups> {
@@ -14085,8 +14225,81 @@ mod f6e_tests {
         ObjectId::from_u128(u128::from(n) + 1)
     }
 
+    /// A script runner that has [`a_script`]'s module, which does nothing.
+    struct Idle;
+
+    impl ScriptRunner for Idle {
+        fn identity(&self) -> Bytes {
+            Bytes::from_static(b"the idle runner")
+        }
+        fn holds(&self, module: &Hash) -> bool {
+            *module == Hash([3; 32])
+        }
+        fn module(&self, module: &Hash) -> Option<Bytes> {
+            self.holds(module).then(|| Bytes::from_static(b"idle"))
+        }
+        fn run_stage(
+            &mut self,
+            _: Stage,
+            _: &[crate::logic::ScriptRow],
+            _: &mut pe_sim::SimStore,
+            _: &crate::logic::StageWorld<'_>,
+        ) -> crate::logic::StageOutcome {
+            crate::logic::StageOutcome::default()
+        }
+    }
+
+    /// `ops` as a person's edit.
+    fn edit_of(ops: Vec<pe_world::edit::Op>) -> Bytes {
+        use pe_world::edit::{Actor, Transaction};
+        let tx = Transaction {
+            inline: vec![],
+            actor: Actor::Person,
+            label: None,
+            preconditions: vec![],
+            ops,
+            blobs: vec![],
+        };
+        Bytes::from(tx.encode())
+    }
+
+    /// The commit at frame `at` of a script that [`Idle`] runs.
+    fn a_script(at: u64) -> Bytes {
+        use pe_world::edit::{AssetTarget, Op};
+        let archive = pe_world::script::pack_source(&[("src/lib.rs", b"// nothing\n".as_slice())]).expect("an archive");
+        let version = Hash(pe_world::BlobRef::of(&archive).hash);
+        let (h1, h2, module) = (Hash([1; 32]), Hash([2; 32]), Hash([3; 32]));
+        edit_of(vec![
+            Op::Register { components: vec![pe_world::script::tag_desc(&version)], modes: vec![] },
+            Op::commit_script(AssetTarget::New(0), None, archive.into(), h1, h2, module, at),
+        ])
+    }
+
+    /// Makes `world` one with a script.
+    fn add_a_script(world: &mut pe_world::World) {
+        let keys = TestKeys::new(3, 1);
+        world.set_member(keys.key(0), pe_world::perm::EDIT);
+        let e = EntryBuilder::new(&keys, 0).next(Class::Edit, Frame(0), a_script(0));
+        let outcome = world.apply_edit(Frame(0), &e).0;
+        assert!(matches!(outcome, Outcome::Applied { .. }), "{outcome:?}");
+        world.end_frame(Frame(0));
+        assert_eq!(world.modules().len(), 1, "its one member is the quorum");
+    }
+
     /// Twelve boxes that came to rest on a floor, at frame 240, in a line that takes no root: every sixth frame is a cut.
+    /// The world has a script, so each cut writes what one reads of the bodies.
     fn boxes_at_rest() -> (ReplicaImpl<crate::PeWorld>, Source) {
+        boxes_at_rest_in(true, false)
+    }
+
+    /// The member who may edit [`boxes_at_rest_in`]'s world.
+    fn editor() -> TestKeys {
+        TestKeys::new(9, 1)
+    }
+
+    /// [`boxes_at_rest`], or the same without a script, where the rows are written at the first cut alone. With `rooted`, in a
+    /// line that takes a root at every cut.
+    fn boxes_at_rest_in(scripted: bool, rooted: bool) -> (ReplicaImpl<crate::PeWorld>, Source) {
         use pe_world::components::{Body, Shape, body_kind, shape_kind};
         let ids = at_rest;
         let mut world = pe_world::World::new(1, pe_world::BlobStore::default());
@@ -14105,14 +14318,19 @@ mod f6e_tests {
         }
         // An object with no body.
         world.create(ids(50), None, MemberKey([1; 32]), pe_world::GENESIS).expect("an object");
+        if scripted {
+            add_a_script(&mut world);
+        }
+        world.set_member(editor().key(0), pe_world::perm::EDIT);
         let mut config = ReplicaConfig::new(
             SimRate::DEFAULT,
             Duration::from_millis(133),
             Arc::new(MockClock::new(SimRate::DEFAULT)),
         );
         (config.cut_every, config.sig_every, config.on_loop_cap) = (6, 100_000, u64::MAX);
-        (config.skip_unsigned_roots, config.check_kept_view) = (true, false);
-        let mut r = ReplicaImpl::new(crate::PeWorld::new(world, DomainId(0)), config).expect("a replica");
+        (config.skip_unsigned_roots, config.check_kept_view) = (!rooted, false);
+        let r = ReplicaImpl::new(crate::PeWorld::new(world, DomainId(0)), config).expect("a replica");
+        let mut r = r.with_runner(Box::new(Idle));
         let mut s = Source { horizon: Some(Frame(0)), ..Source::default() };
         r.advance(Frame(240), &mut s);
         assert_eq!(
@@ -14120,7 +14338,7 @@ mod f6e_tests {
             (0, 0, 0),
             "all at rest, and right"
         );
-        assert!(r.reruns.leaves_checked > 100, "{}", r.reruns.leaves_checked);
+        assert!(!scripted || rooted || r.reruns.leaves_checked > 100, "{}", r.reruns.leaves_checked);
         (r, s)
     }
 
@@ -14137,7 +14355,9 @@ mod f6e_tests {
         for (i, (n, to_row)) in [(7, Some(FALSE_ROW)), (7, None), (50, Some(FALSE_ROW))].into_iter().enumerate() {
             let at = r.world.motion_at().expect("rows were written");
             let was = r.world.motion_rows_after(None, 100);
+            let of = r.world.rows_of().cloned();
             r.world.write_motion_of(&[(at_rest(n), to_row)], at);
+            r.world.note_rows(of);
             to += 6 * 6;
             r.advance(Frame(to), &mut s);
             let wrong = i as u64 + 1;
@@ -14146,6 +14366,141 @@ mod f6e_tests {
             assert!(r.world.motion_is(&anew), "put right");
             assert_eq!(r.world.motion_rows_after(None, 100), was);
         }
+    }
+
+    /// (@world-chunks) A box that one edit deletes and brings back is the same body to the physics, and its row went with the
+    /// delete: scripts find none until the next cut, and then its own again. The same, at every frame, on a machine that
+    /// roots each cut and on one that roots none, with a script from the start, with one that starts before that next cut
+    /// and with one after it. In three scenes, one for each way the rows of the last cut are caught up: from what differs
+    /// between two saved states, from all of one, and from the physics put back there. Red with nothing noted of what came
+    /// back: on the second machine the row stays away until the box moves, or it is there too early; and with any of the
+    /// three ways writing what came back too.
+    #[test]
+    fn a_box_one_edit_deletes_and_brings_back_has_its_row_from_the_next_cut() {
+        use pe_world::edit::{Op, Row, Target};
+        let again = |n| edit_of(vec![Op::Delete { id: Target::Existing(at_rest(n)) }, Op::Undelete { id: at_rest(n) }]);
+        let lift = |n: u32| {
+            let at =
+                Pos::ORIGIN.checked_add(pe_seams::Offset([f64::from(n) * 2.0 - 13.0, 0.5, 0.0])).expect("in range");
+            Op::SetRow { id: Target::Existing(at_rest(n)), row: Row::of(&pe_sim::Transform::at(at)) }
+        };
+        // The frame of the edit, one after a cut; the edits before it; and whether the state the rows are from and the last
+        // cut's are saved by groups. The rows are from the first cut, with all boxes awake and so saved whole, until a box
+        // that came back has them written again.
+        let scenes = [
+            ("nothing moved", 241, vec![], (false, true)),
+            ("it moved and rests again", 481, vec![(241, again(1)), (247, edit_of(vec![lift(7)]))], (true, true)),
+            ("all are falling", 253, vec![(247, edit_of((1..=12).map(lift).collect()))], (false, false)),
+        ];
+        for (scene, edit, before, by_groups) in scenes {
+            for commit in [None, Some(edit + 1), Some(edit + 7)] {
+                let [every, none] = [true, false].map(|every| {
+                    let (mut r, mut s) = boxes_at_rest_in(commit.is_none(), every);
+                    let keys = editor();
+                    let mut b = EntryBuilder::new(&keys, 0);
+                    for (at, ops) in &before {
+                        s.entries.insert(Frame(*at), vec![b.next(Class::Edit, Frame(*at), ops.clone())]);
+                    }
+                    r.advance(Frame(edit - 1), &mut s);
+                    if commit.is_some() && !every {
+                        let grouped = |key: &Arc<Keyframe>| matches!(**key, Keyframe::Grouped(_));
+                        let from = RowsFrom::of(&r.world).expect("the rows are noted");
+                        let cut = r.ring.get(Frame(edit - 1)).expect("the last cut's state");
+                        assert_eq!(
+                            (from.exact, (grouped(&from.image), grouped(&cut.image))),
+                            (true, by_groups),
+                            "{scene}"
+                        );
+                    }
+                    let e = b.next(Class::Edit, Frame(edit), again(7));
+                    let outcome = r.world.world().clone().apply_edit(Frame(edit), &e).0;
+                    assert!(matches!(outcome, Outcome::Applied { .. }), "{outcome:?}");
+                    s.entries.insert(Frame(edit), vec![e]);
+                    if let Some(at) = commit {
+                        s.entries.insert(Frame(at), vec![b.next(Class::Edit, Frame(at), a_script(at))]);
+                    }
+                    let mut seen = Vec::new();
+                    for f in edit + 1..=edit + 15 {
+                        r.advance(Frame(f), &mut s);
+                        let store = r.world.world().store();
+                        let row = |n| store.get::<pe_world::components::BodyState>(at_rest(n)).copied();
+                        let speeds = |b: pe_world::components::BodyState| (b.linear, b.angular, b.awake, b.sleep_time);
+                        // What nobody reads may be older: from a script's first stage on.
+                        if commit.is_none_or(|at| f >= at + 2) {
+                            seen.push((f, (0..=12).map(|n| row(n).map(speeds)).collect::<Vec<_>>()));
+                        }
+                    }
+                    assert!(r.world.scripted(), "a script");
+                    assert!(
+                        r.physics.awake_body_count() == 0 || scene == "all are falling",
+                        "{scene}: all still at rest"
+                    );
+                    assert_eq!((r.faults, r.reruns.leaves_wrong), (0, 0), "{scene}, a script's commit at {commit:?}");
+                    seen
+                });
+                for ((f, every), (_, none)) in every.iter().zip(&none) {
+                    assert_eq!(every, none, "{scene}, at {f}, a script's commit at {commit:?}");
+                    let next = edit + 5;
+                    assert_eq!(every[7].is_some(), *f >= next, "{scene}, at {f}, a script's commit at {commit:?}");
+                }
+            }
+        }
+    }
+
+    /// The keyframe that `world`'s body rows are noted to be from.
+    fn rows_from(world: &pe_world::World) -> Option<Arc<Keyframe>> {
+        world.rows_of().and_then(|of| of.get::<RowsFrom>()).map(|from| from.image.clone())
+    }
+
+    /// (@engine-architect) What the body rows are noted to be from is one keyframe, and it doesn't outlive the next one: with the
+    /// rows written again and the frames gone from the ring, the earlier one is freed. Red with it held on to.
+    #[test]
+    fn the_keyframe_the_rows_are_from_is_let_go_with_the_next() {
+        let (mut r, mut s) = boxes_at_rest();
+        let first = Arc::downgrade(&rows_from(r.world.world()).expect("noted"));
+        for f in 241..=600 {
+            s.horizon = Some(Frame(f - 10));
+            r.advance(Frame(f), &mut s);
+        }
+        assert!(r.derived.values().all(|k| !std::ptr::eq(first.as_ptr(), &*k.image)), "it isn't a kept state's own");
+        assert!(first.upgrade().is_none(), "the rows' first keyframe is still held");
+    }
+
+    /// (@engine-architect) A state kept for long holds no second keyframe. In a world without scripts the rows are from an earlier
+    /// cut than nearly every state, which is noted in the live line and in none of the kept ones. Red with the note left there.
+    #[test]
+    fn a_state_kept_for_long_holds_its_own_keyframe_alone() {
+        let (mut r, mut s) = boxes_at_rest_in(false, false);
+        for f in 241..=3000 {
+            s.horizon = Some(Frame(f - 10));
+            r.advance(Frame(f), &mut s);
+        }
+        let live = rows_from(r.world.world()).expect("noted");
+        assert!(r.derived.len() > 1, "{} states are kept: the row tests nothing", r.derived.len());
+        for (at, k) in &r.derived {
+            assert!(rows_from(&k.world).is_none_or(|of| Arc::ptr_eq(&of, &k.image)), "the state at {}", at.0);
+            assert!(!Arc::ptr_eq(&live, &k.image), "the rows are from an earlier one");
+        }
+    }
+
+    /// (@engine-architect) Nor does a state in the ring below the one the floor rests on, which no roll-back goes back to:
+    /// those above it carry the note, so that a re-step finds what changed. Red with the note left below the floor.
+    #[test]
+    fn a_state_below_the_floor_holds_its_own_keyframe_alone() {
+        let (mut r, mut s) = boxes_at_rest_in(false, false);
+        (r.config.on_loop_cap, r.config.sig_every) = (60, 48);
+        for f in 241..=900 {
+            s.horizon = Some(Frame(f - 10));
+            r.advance(Frame(f), &mut s);
+        }
+        let floor = r.floor_frame();
+        assert!(floor.0 >= 830, "the floor follows: {}", floor.0);
+        let base = r.ring.at_or_before(floor).expect("a state").0;
+        let another = |k: &Key<pe_world::World>| rows_from(&k.world).is_some_and(|of| !Arc::ptr_eq(&of, &k.image));
+        let all: Vec<(Frame, bool)> = r.ring.frames().map(|f| (f, another(r.ring.get(f).expect("a state")))).collect();
+        assert!(all.iter().filter(|(f, _)| *f < base).count() > 1, "states below {}: {all:?}", base.0);
+        assert!(all.iter().all(|(f, another)| *f >= base || !another), "below {}: {all:?}", base.0);
+        assert!(all.iter().any(|(_, another)| *another), "none carries another's: the row tests nothing: {all:?}");
     }
 
     /// (@design-reviewer) What the check of the rows finds in a re-run's copy is counted by the live replica, once. Red with it
@@ -14157,7 +14512,9 @@ mod f6e_tests {
         // As a job's copy is built ([`CopyFrom::build`]).
         copy.stands_by = Some(live.spare.clone());
         let at = copy.world.motion_at().expect("rows were written");
+        let of = copy.world.rows_of().cloned();
         copy.world.write_motion_of(&[(at_rest(7), Some(FALSE_ROW))], at);
+        copy.world.note_rows(of);
         copy.advance(Frame(240 + 6 * 6), &mut s);
         let anew = motion_rows(&copy.physics, &copy.world.hands()).expect("rows");
         assert!(copy.world.motion_is(&anew), "found, and put right");

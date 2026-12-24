@@ -34,14 +34,15 @@ struct Step {
 /// What every backdrop shares: made with the renderer.
 pub(crate) struct BackdropGpu {
     steps: wgpu::BindGroupLayout,
-    layout: wgpu::PipelineLayout,
-    module: wgpu::ShaderModule,
+    /// The steps' pipelines' (shaders.rs makes them).
+    pub(crate) layout: wgpu::PipelineLayout,
     sampler: wgpu::Sampler,
     /// What the patches read: the blurred picture, a layer an eye.
     pub(crate) shown: wgpu::BindGroupLayout,
 }
 
 /// The blur's pipelines for one colour format.
+#[derive(Clone)]
 pub(crate) struct BackdropPipelines {
     smaller: wgpu::RenderPipeline,
     blur: wgpu::RenderPipeline,
@@ -62,7 +63,6 @@ pub(crate) struct Backdrop {
 }
 
 impl BackdropGpu {
-    /// Called under the creation lock (gpu.rs), as the scene's own shaders are.
     pub(crate) fn new(device: &wgpu::Device) -> BackdropGpu {
         let picture = |binding, view_dimension| wgpu::BindGroupLayoutEntry {
             binding,
@@ -106,46 +106,47 @@ impl BackdropGpu {
             bind_group_layouts: &[Some(&steps)],
             immediate_size: 0,
         });
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("pe-render backdrop"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("backdrop.wgsl").into()),
-        });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("backdrop"),
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        BackdropGpu { steps, layout, module, sampler, shown }
+        BackdropGpu { steps, layout, sampler, shown }
     }
+}
 
-    /// Call under the creation lock: D3D12 compiles here.
-    pub(crate) fn pipelines(&self, device: &wgpu::Device, format: wgpu::TextureFormat) -> BackdropPipelines {
-        let make = |label, entry| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(&self.layout),
-                vertex: wgpu::VertexState {
-                    module: &self.module,
-                    entry_point: Some("vs_full"),
-                    compilation_options: Default::default(),
-                    buffers: &[],
-                },
-                primitive: Default::default(),
-                depth_stencil: None,
-                multisample: Default::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: &self.module,
-                    entry_point: Some(entry),
-                    compilation_options: Default::default(),
-                    targets: &[Some(format.into())],
-                }),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
-        BackdropPipelines { smaller: make("backdrop smaller", "fs_smaller"), blur: make("backdrop blur", "fs_blur") }
-    }
+/// From backdrop.wgsl's `module`. Call under the creation lock: D3D12 compiles here.
+pub(crate) fn pipelines(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    module: &wgpu::ShaderModule,
+    format: wgpu::TextureFormat,
+) -> BackdropPipelines {
+    let make = |label, entry| {
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(label),
+            layout: Some(layout),
+            vertex: wgpu::VertexState {
+                module,
+                entry_point: Some("vs_full"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                targets: &[Some(format.into())],
+            }),
+            multiview_mask: None,
+            cache: None,
+        })
+    };
+    BackdropPipelines { smaller: make("backdrop smaller", "fs_smaller"), blur: make("backdrop blur", "fs_blur") }
 }
 
 impl Backdrop {

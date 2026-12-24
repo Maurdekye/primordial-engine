@@ -453,6 +453,14 @@ fn a_new_version_starts_from_the_old_one_s_local_values() {
         versions.follow(&second, &mut v, &mut p);
         assert_eq!(all(&v), same(new));
 
+        // The script removed: its values go, so that it starts afresh if it comes back.
+        let (mut world, mut left, mut sent) = (s.w.clone(), v.clone(), p.clone());
+        let (&script, row) = world.modules().iter().next().unwrap();
+        let op = Op::RemoveScript { script, base: row.version };
+        apply(&mut world, &mut s.b.clone(), 2, vec![op]);
+        versions.clone().follow(&world.snapshot(Frame(0)), &mut left, &mut sent);
+        assert_eq!(all(&left), []);
+
         // `angle` no longer per-player, `passes` moved to another place, and no `steps`.
         let three = text("// three\n");
         let fields =

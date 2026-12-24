@@ -118,8 +118,9 @@ pub(super) fn named(
 
 /// One pass of a link over the objects `look` is unsure of: it runs on those it is due on, as many as may in this frame.
 /// `look` stays unsure of all of those until the next pass. Returns each output row that isn't as the link wants it,
-/// checked, and each new mark, for the caller to write, and the held objects whose `Transform` write was dropped. A fault
-/// discards the pass.
+/// checked, and each new mark, for the caller to write, and the held objects whose `Transform` write was dropped. An
+/// object it fails on goes to `bad` with the fault, and nothing is written there.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn call(
     script: &mut Loaded,
     plan: &Plan,
@@ -128,14 +129,22 @@ pub(super) fn call(
     checks: Checks<'_>,
     report: &mut StageReport,
     turns: &mut Turns,
+    bad: &mut Vec<(ObjectId, Fault)>,
 ) -> Result<(Rows, Vec<Cmd>, Vec<ObjectId>), Fault> {
     let link = plan.link.as_ref().expect("a link's plan");
     let marks = script.marks.expect("a script with links has marks");
     let module = script.script.module_hash();
     let now = store.frame().0 as u32;
+    let stops = script.stops();
     let mut due = Vec::new();
-    for &object in &look.unsure {
-        let input = input(plan, link, object, store, checks.per_player)?;
+    for &object in look.unsure.iter().filter(|&&o| !is_stopped(stops, store, o)) {
+        let input = match input(plan, link, object, store, checks.per_player) {
+            Ok(input) => input,
+            Err(f) => {
+                bad.push((object, f));
+                continue;
+            }
+        };
         let mark = Mark::read(store.get_raw(marks, object), link.mark);
         if !fits(mark, &module, &input, &outputs(plan, link, object, store)) {
             // One it has never seen gets behind all that wait already, and before those that run in this frame.
@@ -152,13 +161,8 @@ pub(super) fn call(
     // Longest ago first.
     due.sort_by_key(|d| (d.0, d.1));
 
-    // Taken for the pass, so a fault doesn't leave it: a script whose fault is cleared starts afresh.
-    let mut inst = match script.links.inst.take() {
-        Some(i) => i,
-        None => {
-            script.script.instantiate(Box::new(NoServices)).map_err(|e| Fault::Other(format!("instantiate: {e}")))?
-        }
-    };
+    // Taken for the pass, so a fault doesn't leave it: what runs after one starts afresh.
+    let mut kept = script.links.inst.take();
     let area = script.manifest.batch_addr as usize..(script.manifest.batch_addr + script.manifest.batch_cap) as usize;
     let (mut rows, mut held): (Rows, Vec<ObjectId>) = (Vec::new(), Vec::new());
     let (mut used, mut ran) = (0, 0);
@@ -167,25 +171,37 @@ pub(super) fn call(
         if !turns.another(used) {
             break;
         }
+        ran += 1;
+        let mut inst = match kept.take() {
+            Some(i) => i,
+            None => script
+                .script
+                .instantiate(Box::new(NoServices))
+                .map_err(|e| Fault::Other(format!("instantiate: {e}")))?,
+        };
+        let memory = inst.initial_memory();
         let (output, fuel) = match run_one(&mut inst, plan, link, area.clone(), input, report) {
             Ok(r) => r,
             Err(f) => {
-                turns.end(used + work::link_run(inst.initial_memory(), LINK_FUEL, &[], 0));
-                return Err(f);
+                used += work::link_run(memory, LINK_FUEL, &[], 0);
+                bad.push((*object, f));
+                continue;
             }
         };
-        let first = rows.len();
+        kept = Some(inst);
+        let (first, was_held) = (rows.len(), held.len());
         if let Err(f) = place(script, plan, link, *object, &output, store, checks, &mut rows, &mut held) {
-            turns.end(used + work::link_run(inst.initial_memory(), fuel, &[], 0));
-            return Err(f);
+            used += work::link_run(memory, fuel, &[], 0);
+            rows.truncate(first);
+            held.truncate(was_held);
+            bad.push((*object, f));
+            continue;
         }
         // What it wants, not what will be there: a write a hold refused leaves it due until the hold ends. And what it
         // read, not what it would read after this pass, which may write another object's row that it follows.
         let mark = Mark { of: of(&module), ran: now, seen: seen(&module, input, &output) };
         rows.push((marks, *object, mark.write(store.get_raw(marks, *object), size, link.mark)));
-        used +=
-            work::link_run(inst.initial_memory(), fuel, &rows[first..], above(plan, *object, store, checks.per_player));
-        ran += 1;
+        used += work::link_run(memory, fuel, &rows[first..], above(plan, *object, store, checks.per_player));
     }
     turns.end(used);
     // One that waits for its first run keeps its place.
@@ -199,7 +215,7 @@ pub(super) fn call(
     // The rows it writes may be ones the systems' area still holds from before.
     script.resident.clear();
     script.resident_ids.clear();
-    script.links.inst = Some(inst);
+    script.links.inst = kept;
     Ok((rows, Vec::new(), held))
 }
 

@@ -361,8 +361,8 @@ impl ChangeLog {
         drop(g);
     }
 
-    /// pe-app, on the simulation thread: a session event for `watch` (`Joined`/`Left` when agreement's membership
-    /// change takes effect at its frame; `CatchingUp`/`CaughtUp`). `Final` comes from `record`.
+    /// pe-app, on the simulation thread: a session event for `watch` (who joined or left, once settled; this machine behind
+    /// and back; the scripts that don't run here changed). `Settled` and `HealthChanged` come from `record`.
     pub fn session_event(&self, e: pe_seams::world_api::SessionEvent) {
         // Under the log's lock, like every other push, so the feed keeps one order (@chunks-reviewer's nit).
         let g = self.lock();
@@ -1286,7 +1286,10 @@ impl Inner {
             if !self.fates.get(&last).is_some_and(|f| matches!(f.status, Status::Accepted | Status::Settled)) {
                 continue;
             }
-            later.add(&resend::rewrite(&d.kept.tx, &d.kept.slots, m), &d.kept.slots);
+            let (line, author) = (d.kept.line, d.kept.author);
+            let at = d.carriers.last().expect("a kept change has a carrier");
+            let created = |k| pe_core::ObjectId::created(line, author, at.chain, at.seq, k);
+            later.add(&resend::rewrite(&d.kept.tx, &d.kept.slots, m), &d.kept.slots, created);
             mine.insert(EntryRef::from(last));
         }
         (later, mine)
@@ -2128,7 +2131,7 @@ mod tests {
             },
         };
         let slots = Slots {
-            refs: vec![RefSlot { op: 0, row: VALUE, at: 0, field: 3, span: (0, 16) }],
+            refs: vec![RefSlot { op: 0, row: VALUE, at: 0, field: 3, element: 0 }],
             field_at: vec![Some((32, 16))],
         };
         own(&log, 2, 2, kept_at(txn(vec![r], vec![]), slots, now), ok(vec![]));
@@ -2136,10 +2139,9 @@ mod tests {
         let (_, _, back) = resend(&log, Instant::now());
         carried(&log, tx(1), 5, 3, back);
         let Some(Taken::FollowUp(sub)) = log.take(Instant::now()) else { panic!("a follow-up") };
-        let x2 = created(3, 0).to_u128();
-        let want = [((x2 >> 64) as u64).to_le_bytes(), (x2 as u64).to_le_bytes()].concat();
+        let want = Target::Existing(created(3, 0));
         assert!(
-            matches!(&sub.tx.ops[..], [Op::SetField { value, field: 3, .. }] if *value == want),
+            matches!(&sub.tx.ops[..], [Op::SetLink { to, field: 3, element: 0, .. }] if *to == want),
             "{:?}",
             sub.tx.ops
         );

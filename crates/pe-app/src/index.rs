@@ -109,10 +109,6 @@ fn driven_by(d: &DrivenField) -> String {
     format!("  {LINK_MARK} {} ({})", d.link, short(&d.script))
 }
 
-/// The lines above an object's scripts: what a player should know before they rely on one. Two, since one so long would
-/// be drawn smaller than the rest.
-const SCRIPTS_UNSAVED: [&str; 2] = ["Scripts aren't saved yet:", "they're gone once this domain closes."];
-
 /// The panel's title and lines for one object as the query returned it: who made it, who holds or protects it, the
 /// engine's components and their fields, then each script's (the user's D3: "lists an object's scripts
 /// by name and shows their data fields"). `scripts` maps a component's key to the script that declares it
@@ -147,12 +143,15 @@ pub fn rows(o: &ObjectView, scripts: &BTreeMap<String, String>) -> (String, Vec<
             Some(script) => by_script.entry(script).or_default().push((key.split('@').next().unwrap_or(key), fields)),
         }
     }
-    // Until a save carries them (app.md, My Domain).
-    if !by_script.is_empty() {
-        lines.extend(SCRIPTS_UNSAVED.map(String::from));
+    // One that isn't running shows even without fields, with where to do something about it.
+    for n in &o.scripts_not_running {
+        by_script.entry(&n.script).or_default();
     }
     for (script, comps) in by_script {
         lines.push(format!("Script {}", short(script)));
+        if let Some(n) = o.scripts_not_running.iter().find(|n| n.script == script) {
+            lines.push(format!("  Not running: {}. See Domains, Scripts.", n.why.trim_end_matches('.')));
+        }
         for (name, fields) in comps {
             component(&mut lines, name, Some(script), fields, "  ");
         }
@@ -646,8 +645,6 @@ mod tests {
             [
                 "Transform",
                 "  scale  1 1 1",
-                SCRIPTS_UNSAVED[0],
-                SCRIPTS_UNSAVED[1],
                 "Script a:1a1a1a1a…",
                 "  Score",
                 "    points  3",
@@ -656,6 +653,32 @@ mod tests {
                 "    on  true",
                 "  Spin",
                 "    rate  0.5",
+            ]
+        );
+    }
+
+    /// A script that isn't running says why and where to go, also when it has no fields on the object.
+    #[test]
+    fn a_script_that_isnt_running_says_so() {
+        let (a, b) = (format!("a:{}", "ab".repeat(32)), format!("a:{}", "cd".repeat(32)));
+        let not = |s: &str, why: &str| json!({"script": s, "since_frame": 0, "why": why});
+        let o: ObjectView = serde_json::from_value(json!({
+            "id": format!("o:{}", "ab".repeat(16)), "name": "Ball", "version": "v:1",
+            "creator": format!("m:{}", "cd".repeat(32)),
+            "components": {"Score": {"points": 3}},
+            "scripts_not_running": [not(&a, "it is being built"), not(&b, "its build here failed: no.")]
+        }))
+        .unwrap();
+        let (_, lines) = rows(&o, &BTreeMap::from([("Score".to_string(), a)]));
+        assert_eq!(
+            lines[1..],
+            [
+                "Script a:abababab…",
+                "  Not running: it is being built. See Domains, Scripts.",
+                "  Score",
+                "    points  3",
+                "Script a:cdcdcdcd…",
+                "  Not running: its build here failed: no. See Domains, Scripts.",
             ]
         );
     }
@@ -684,8 +707,6 @@ mod tests {
                 "Light".to_string(),
                 format!("  intensity  0.5  {LINK_MARK} glow (a:1a1a1a1a…)"),
                 "  range  4".into(),
-                SCRIPTS_UNSAVED[0].into(),
-                SCRIPTS_UNSAVED[1].into(),
                 "Script a:1a1a1a1a…".into(),
                 "  Dial".into(),
                 "    level  0.5".into(),

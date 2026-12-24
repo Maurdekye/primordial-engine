@@ -91,6 +91,7 @@ pub struct EditQueue {
     /// The change log every submitted change is tracked in, where its receipt is made, so final cuts decide it
     /// whether or not anyone takes the receipt (@chunks-reviewer's Low on c322084e). Set by `Api::new`.
     log: std::sync::OnceLock<std::sync::Arc<crate::changes::ChangeLog>>,
+    before_code: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
 
 impl EditQueue {
@@ -110,6 +111,22 @@ impl EditQueue {
             capacity,
             wake: Box::new(wake),
             log: std::sync::OnceLock::new(),
+            before_code: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Calls `f` before each change that may start a script is handed over, a commit or this machine's vote for one, on
+    /// the thread that submits it (the first given wins).
+    pub fn before_code(&self, f: impl Fn() + Send + Sync + 'static) {
+        let _ = self.before_code.set(Box::new(f));
+    }
+
+    fn code_comes(&self, tx: &Transaction) {
+        use pe_world::edit::Op;
+        if let Some(f) = self.before_code.get()
+            && tx.ops.iter().any(|o| matches!(o, Op::CommitScript { .. } | Op::AttestBuild { .. }))
+        {
+            f();
         }
     }
 
@@ -176,6 +193,7 @@ impl EditQueue {
         if let Some(t) = self.closed_ticket() {
             return Ok(t);
         }
+        self.code_comes(&tx);
         let t = {
             let mut g = self.lock();
             if g.machine.len() >= MACHINE_CAPACITY {
@@ -195,6 +213,7 @@ impl EditQueue {
         if let Some(t) = self.closed_ticket() {
             return Ok(t);
         }
+        self.code_comes(&s.tx);
         let t = {
             let mut g = self.lock();
             if g.pending.len() >= self.capacity {
@@ -345,6 +364,27 @@ mod tests {
         let late = q.submit_machine(sub("after").tx).unwrap();
         assert!(unavailable(q.receipt(late, Instant::now())));
         assert!(q.drain(8).is_empty());
+    }
+
+    /// Who asked hears of each change that may start a script, before the simulation can have it. Of no other.
+    #[test]
+    fn code_is_told_before_it_is_handed_over() {
+        use pe_world::edit::{AssetTarget, Op};
+        let q = Arc::new(EditQueue::new(8, || {}));
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let (t, weak) = (told.clone(), Arc::downgrade(&q));
+        q.before_code(move || t.lock().unwrap().push(weak.upgrade().unwrap().len()));
+        let with = |op| {
+            let mut s = sub("code");
+            s.tx.ops.push(op);
+            s
+        };
+        let h = pe_core::Hash([1; 32]);
+        q.submit(sub("fresh")).unwrap();
+        assert!(told.lock().unwrap().is_empty());
+        q.submit(with(Op::commit_script(AssetTarget::New(0), None, vec![].into(), h, h, h, 0))).unwrap();
+        q.submit_machine(with(Op::AttestBuild { script: [1; 32], version: h, module: h }).tx).unwrap();
+        assert_eq!(*told.lock().unwrap(), [1, 2], "each while it isn't in the queue yet");
     }
 
     #[test]

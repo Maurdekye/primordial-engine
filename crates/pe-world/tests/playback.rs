@@ -2,7 +2,7 @@
 //! every write, with no clock value in any edit.
 
 use bytes::Bytes;
-use pe_core::{Frame, ObjectId, Pos};
+use pe_core::{Frame, MemberKey, ObjectId, Pos};
 use pe_seams::test_util::{EntryBuilder, TestKeys};
 use pe_seams::{Class, FieldPath, Outcome, Reason, SignedEntry};
 use pe_sim::Transform;
@@ -206,7 +206,7 @@ fn a_song_undeleted_out_of_its_deleted_folder_took_no_time() {
 fn a_saved_song_goes_on_in_another_world() {
     let mut f = fx();
     f.w.set_frame(Frame(600 + 60 * 100));
-    let saved = Content::from_world(&f.w, &[f.song], Pos::ORIGIN).expect("saved");
+    let saved = Content::from_world(&f.w, &[f.song], Pos::ORIGIN, None).expect("saved");
     let kept: Vec<Playback> = saved.items[0]
         .rows
         .iter()
@@ -216,14 +216,12 @@ fn a_saved_song_goes_on_in_another_world() {
     assert_eq!(kept, [Playback { position: 100 * S, anchor: 0, ..song() }]);
 
     let mut g = fx();
-    let store = BlobStore::default();
-    let txs = saved
-        .transactions(g.w.store().registry(), &store, Target::Root, Pos::ORIGIN, Actor::Person, "insert")
-        .expect("placed");
-    let e = sign(&mut g.a, 9_000, &txs[0]);
-    let (o, _) = g.w.apply_edit(Frame(9_000), &e);
-    let Outcome::Applied { created, .. } = &o else { panic!("{o:?}") };
-    let p = g.w.store().get::<Playback>(created[0]).expect("its row");
+    g.w.set_member(MemberKey::LOGIC, perm::EDIT);
+    let (line, chain) = (g.w.line(), pe_core::ChainId(pe_core::Hash::ZERO));
+    let draft = pe_world::Draft { author: MemberKey::LOGIC, line, chain, seq: 1 };
+    assert!(saved.place(&mut g.w, Frame(9_000), Pos::ORIGIN, &draft).whole());
+    let made = pe_core::ObjectId::created(line, MemberKey::LOGIC, chain, 1, 0);
+    let p = g.w.store().get::<Playback>(made).expect("its row");
     assert_eq!((p.anchor, p.at(9_060, 60)), (9_000, 101 * S));
 }
 
@@ -258,7 +256,7 @@ fn a_song_in_a_folder_takes_no_time() {
     let Outcome::Applied { created, .. } = &o else { panic!("{o:?}") };
     let p = *f.w.store().get::<Playback>(created[0]).unwrap();
     assert_eq!((p.anchor, p.at(hour + 60, 60)), (hour, 31 * S), "it starts from where it was put away");
-    let saved = Content::from_world(&f.w, &[f.w.store().parent(stored).unwrap()], Pos::ORIGIN).expect("saved");
+    let saved = Content::from_world(&f.w, &[f.w.store().parent(stored).unwrap()], Pos::ORIGIN, None).expect("saved");
     let kept: Playback =
         bytemuck::pod_read_unaligned(&saved.items[1].rows.iter().find(|r| r.0 == ids::PLAYBACK).unwrap().1);
     assert_eq!((kept.position, kept.anchor), (30 * S, 0));
