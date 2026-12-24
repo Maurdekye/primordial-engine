@@ -1,0 +1,254 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "40b1662aaf35f9b637fa20f81d9a8619abebecaf",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--release",
+    "--lib",
+    "--locked"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "4537847624be0720fc364dd376cabe6a0049c8ff",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--locked",
+    "--",
+    "node_tests::promises::an_entry_that_keeps_to_all_of_them_breaks_none",
+    "--exact"
+   ],
+   "fails": [
+    "node_tests::promises::an_entry_that_keeps_to_all_of_them_breaks_none"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "8835a87abddb70728244668b0891c09c3d756cc0",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--release",
+    "--lib",
+    "--locked"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "6485e10a86d8a8da8965a34c0b71d04c45bd022c",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--locked",
+    "--",
+    "node_tests::proofs::whoever_gets_a_late_edit_has_the_proof_and_keeps_it",
+    "--exact"
+   ],
+   "fails": [
+    "node_tests::proofs::whoever_gets_a_late_edit_has_the_proof_and_keeps_it"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "5f1435f29c86000b75f89e779e5f23ad848644c6",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--locked",
+    "--",
+    "node_tests::proofs::the_announcement_before_the_newest_proves_it_too",
+    "--exact"
+   ],
+   "fails": [
+    "node_tests::proofs::the_announcement_before_the_newest_proves_it_too"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "b78c556fab5d862bdf2f1a4be9fe778e98a05bcf",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--locked",
+    "--",
+    "node_tests::proofs::the_proof_is_there_after_the_author_was_removed",
+    "--exact"
+   ],
+   "fails": [
+    "node_tests::proofs::the_proof_is_there_after_the_author_was_removed"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "3859abbdb6ae5504e580226269c729386c7efb6c",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--locked",
+    "--",
+    "node_tests::proofs::what_is_announced_after_the_edit_is_no_proof",
+    "--exact"
+   ],
+   "fails": [
+    "node_tests::proofs::what_is_announced_after_the_edit_is_no_proof"
+   ],
+   "patch": "t7.patch"
+  },
+  {
+   "name": "red 6",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "e07407ea1c8f6304ef948c481e5fbbc5dcf89e74",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--locked",
+    "--",
+    "node_tests::proofs::the_proof_is_the_announcement_that_promised_the_most",
+    "--exact"
+   ],
+   "fails": [
+    "node_tests::proofs::the_proof_is_the_announcement_that_promised_the_most"
+   ],
+   "patch": "t8.patch"
+  },
+  {
+   "name": "red 7",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "34cf24a4544508d6635244b41889c13b3133a74b",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--locked",
+    "--",
+    "node_tests::proofs::what_isn_t_a_proof",
+    "--exact"
+   ],
+   "fails": [
+    "node_tests::proofs::what_isn_t_a_proof"
+   ],
+   "patch": "t9.patch"
+  },
+  {
+   "name": "red 8",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "2b8c862889f094b2ebf73364d4cc5dc5914b3b54",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--locked",
+    "--",
+    "node_tests::proofs::what_isn_t_a_proof",
+    "--exact"
+   ],
+   "fails": [
+    "node_tests::proofs::what_isn_t_a_proof"
+   ],
+   "patch": "t10.patch"
+  },
+  {
+   "name": "red 9",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "851ae0e6f5f815a197cc10def3130f6999a9c740",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--locked",
+    "--",
+    "node_tests::proofs::an_earlier_game_s_promise_is_no_proof_against_the_next_one",
+    "--exact"
+   ],
+   "fails": [
+    "node_tests::proofs::an_earlier_game_s_promise_is_no_proof_against_the_next_one"
+   ],
+   "patch": "t11.patch"
+  },
+  {
+   "name": "red 10",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "18f84c56b009a901f9f2f040f1fceacf1711abaa",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--locked",
+    "--",
+    "node_tests::proofs::what_is_announced_after_the_edit_is_no_proof",
+    "--exact"
+   ],
+   "fails": [
+    "node_tests::proofs::what_is_announced_after_the_edit_is_no_proof"
+   ],
+   "patch": "t12.patch"
+  },
+  {
+   "name": "red 11",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "aa4b43ff88a9b9b0b8de66f4a0845fee16241c41",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--locked",
+    "--",
+    "node_tests::proofs::an_early_announcement_counts_after_its_author_was_removed",
+    "--exact"
+   ],
+   "fails": [
+    "node_tests::proofs::an_early_announcement_counts_after_its_author_was_removed"
+   ],
+   "patch": "t13.patch"
+  }
+ ]
+}
