@@ -1585,7 +1585,8 @@ World
     ├── registry           component descriptions (3.2)
     ├── lines              the line ids that objects' `born_on` indices name (2.3)
     ├── modules            per script asset: its version (source), toolchain, declared components (5.4)
-    ├── governance         members, roles, permissions, bans, join rules (storage; rules are WS-gov's)
+    ├── governance         each member's permission bits, as the roles table gives them
+    ├── roles              the agreed table: roles, matrix, what an admin chose for a player (agreement.md 8)
     ├── claims, cooldowns  exclusive holds (7.2)
     ├── tombstones         deleted objects, for the delete rule (7.5)
     ├── hand packs         pending hand input (8.1)
@@ -1706,7 +1707,7 @@ world root   = H("pe.root"   ‖ frame u64 ‖ config hash ‖ tables root ‖ c
   config hash  = the hash of the world's canonical config bytes
   tables root  = H("pe.tables" ‖ count u64 ‖ each table's hash, in this order: registry, lines, modules, governance,
                                claims, cooldowns, tombstones, hand packs, push windows, field modes, feed,
-                               cycle pins)
+                               cycle pins, roles)
                                                    each table hash is a sorted-map hash, or a trie's for the three
                                                    tables that grow with objects (6.6)
   domain root  = H("pe.domain" ‖ domain id u64 ‖ objects root ‖ physics_global)
@@ -1887,7 +1888,7 @@ schema hash ‖ instance ‖ row version ‖ canonical row bytes)`
     `copy_objects_from(from, ids)` takes those objects' records, links included, from another state of the world.
   - **Table rows:** every world table declares in `tree::TABLE_SIDES` which object, if any, its row keys name
     (claims, cooldowns, tombstones, hand packs with body-hand packs, moves and grounds, per-object field modes and
-    feed rows do; the registry, lines, modules, governance, push windows and cycle pins don't). A new table must
+    feed rows do; the registry, lines, modules, governance, push windows, cycle pins and roles don't). A new table must
     declare one, or it doesn't compile. A row belongs to the object its key names, never to one its value names (a
     claim's hand, a ground's body, a tombstone's parent); the masked job's joins carry what a value couples.
     `table_rows_of(ids)` lists the rows naming `ids`;
@@ -2026,7 +2027,8 @@ bytes. `H(ctx ‖ …)` and the integer conventions are 6.2's; `lp(b)` is a `u64
     the host's; and one test that sets every simulation setting to a non-default value, imports into a bare joiner,
     steps both sides and compares roots.
 - **The tables**, in this order (the `LeafKey::Table` index is the position): 0 registry, 1 lines, 2 modules, 3
-  governance, 4 claims, 5 cooldowns, 6 tombstones, 7 hand packs, 8 push windows, 9 field modes, 10 feed, 11 cycle pins.
+  governance, 4 claims, 5 cooldowns, 6 tombstones, 7 hand packs, 8 push windows, 9 field modes, 10 feed, 11 cycle pins,
+  12 roles, 13 guests' counts (7.8a).
   6.2's list gains hand packs and push windows, which 8.1 already puts in the root, and 9 and 10 (logic.md 7.4,
   per-player fields): both are empty in a world with no per-player field, but they are always in the tables node, so
   adding them moved every world's root once (@logic-eng, U3). The cycle pins (logic.md 3.5) moved it once more: key
@@ -2119,7 +2121,13 @@ bytes. `H(ctx ‖ …)` and the integer conventions are 6.2's; `lp(b)` is a `u64
     (voter 32 ‖ stamp u64 ‖ reason u8, `BuildFailure`'s code 1 to 5; ascending, voters only, none that also attested)
     ‖ void u8 (0 none, 1 Unattested, 2 RekeyBlockedAtActivation, 3 RekeyTooLarge, 4 AuthorRevokedAtActivation, 5
     QuorumUnreachable) ‖ its frame u64 if not 0 ‖ by (as a row's)`. A world with no scripts has no entries, so its root is unchanged.
-  - governance: key the member key (32); value the permission bits `u32`;
+  - governance: key the member key (32); value the permission bits `u32`, as the roles table gives them;
+  - roles: the agreed table (agreement.md 8, pe-seams `GovTable::rows`). For the roles and the matrix the key is one zero byte,
+    absent while they are what every table starts with: `count u8 ‖ per role, in order: id u32 ‖ rights u32 ‖ name length u8 ‖
+    name ‖ the matrix, 4 × u32`. For each player who is a member or of whom something is kept the key is the member key (32):
+    `flags u8 (1 a member, 2 with own rights, 4 a role is chosen, 8 with own rights, 16 saved, 32 named) ‖ if a member: role
+    u32 ‖ own rights u32 if any ‖ since u64 ‖ if chosen: role u32 ‖ own rights u32 if any ‖ kept out u8 (0 no, 1 until the
+    domain closes, 2 for good)`. An import whose two tables disagree about a member's rights is refused;
   - claims: key the object id; value `hand u128 ‖ member (32) ‖ since u64 ‖ until u64`;
   - cooldowns: key `member (32) ‖ object id`; value `until u64`;
   - tombstones: key the object id; value `by (32) ‖ frame u64 ‖ expires u64 ‖ parent (optional id) ‖ place u32 ‖

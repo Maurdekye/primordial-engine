@@ -13,7 +13,7 @@ use std::time::Duration;
 use glam::DQuat;
 use pe_render::camera::{Camera, DepthRange, Fov};
 use pe_render::capture::Image;
-use pe_render::faces::{FaceImage, FaceItem, FaceSource};
+use pe_render::faces::{FaceImage, FaceItem};
 use pe_render::gpu::AdapterChoice;
 use pe_render::kept::KeptObject;
 use pe_render::mesh::MeshSource;
@@ -21,7 +21,7 @@ use pe_render::pose::WorldPose;
 use pe_render::scene::{
     DEFAULT_APPEARANCE, DrawItem, EyeView, FrameStats, LightItem, RenderSettings, Renderer, Scene, StereoTarget,
 };
-use pe_render::testing::TestRenderer;
+use pe_render::testing::{OneImage, TestRenderer};
 use pe_render::wgpu;
 use pe_seams::{Appearance, BlobRef, Face, Hash, Light, LightKind, ObjectId, Offset, Pos, Shape, Shows};
 
@@ -246,14 +246,6 @@ impl MeshSource for Files {
     }
 }
 
-struct Red(Arc<FaceImage>);
-
-impl FaceSource for Red {
-    fn face(&self, _: &Face) -> Option<Arc<FaceImage>> {
-        Some(self.0.clone())
-    }
-}
-
 /// A tetrahedron, as mesh_fog.rs writes them.
 fn tetrahedron() -> Vec<u8> {
     let v = [[-0.9f32, -0.6, -0.5], [1.1, -0.6, -0.5], [-0.9, 1.0, -0.5], [-0.9, -0.6, 0.8]];
@@ -273,7 +265,7 @@ fn a_mesh_that_comes_late_and_a_picture_are_drawn() {
     let Some(mut r) = renderer() else { return };
     let files = Arc::new(Files::default());
     r.set_mesh_source(files.clone());
-    r.set_face_source(Arc::new(Red(Arc::new(FaceImage::new(4, 4, [230, 20, 20, 255].repeat(16), 64).unwrap()))));
+    r.set_face_source(Arc::new(OneImage::new(FaceImage::new(4, 4, [230, 20, 20, 255].repeat(16), 64).unwrap())));
     let blob = BlobRef(Hash([7; 32]));
     let mesh = item(1, at(Pos::ORIGIN, [-1.0, 0.0, -5.0]), 0.5, Shape::Mesh(blob), [0.3, 0.7, 0.4]);
     let pose = WorldPose { pos: at(Pos::ORIGIN, [1.2, 0.2, -4.0]), rot: DQuat::from_rotation_y(-0.3) };

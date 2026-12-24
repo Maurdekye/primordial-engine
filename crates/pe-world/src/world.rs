@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, RwLock};
 
 use pe_core::{EntryRef, Frame, Hash, MemberKey, ObjectId, Pos};
-use pe_seams::{SimRate, Version};
+use pe_seams::{GovTable, SimRate, Version};
 use pe_sim::{Component, ComponentId, Node, RowVersion, SimStore, WorldTransform};
 
 use crate::components::{BlobRef, engine_registry};
@@ -51,6 +51,14 @@ pub mod perm {
     /// An editor who is no guest and no admin.
     pub const EDITOR: u32 = EDIT | OTHERS | SCRIPT;
 }
+
+// The table of roles knows the rights by their numbers alone (pe-seams doesn't know pe-world): the same ones, or this doesn't
+// compile. A new right goes into both.
+const _: () = {
+    use pe_seams::{ADMIN_RIGHTS, GUEST_RIGHTS, ROLE_ADMIN, ROLE_ADMIT};
+    assert!(ROLE_ADMIN == perm::ADMIN && ROLE_ADMIT == perm::ADMIT && GUEST_RIGHTS == perm::EDIT | perm::SCRIPT);
+    assert!(ADMIN_RIGHTS == perm::ADMIN | perm::EDITOR | perm::AGENT | perm::ADMIT);
+};
 
 /// How long a tombstone lives (7.5): the unconfirmed-play bound, in seconds.
 pub const TOMBSTONE_SECONDS: u64 = 60;
@@ -182,7 +190,10 @@ pub struct World {
     pub(crate) claims: Arc<BTreeMap<ObjectId, Claim>>,
     pub(crate) blobs: BlobStore,
     pub(crate) depth_limit: u32,
-    /// The governance members table (5.4): each member's permission bits.
+    /// The agreed table of roles (5.4; pe-seams table.rs): who is a member with which role, the matrix, and what an admin
+    /// chose for one player.
+    pub(crate) gov: Arc<GovTable>,
+    /// What `gov` gives each member: their permission bits. Every check reads these.
     pub(crate) members: Arc<BTreeMap<MemberKey, u32>>,
     pub(crate) tombstones: Arc<crate::stones::Stones>,
     pub(crate) rate: SimRate,
@@ -297,6 +308,7 @@ impl World {
             claims: Arc::new(BTreeMap::new()),
             blobs,
             depth_limit: DEPTH_LIMIT,
+            gov: Arc::default(),
             members: Arc::new(BTreeMap::new()),
             tombstones: Arc::default(),
             rate: SimRate::DEFAULT,
@@ -391,14 +403,41 @@ impl World {
         self.rate = rate;
     }
 
-    /// Sets a member's permission bits in the governance table (trusted: genesis, governance entries). Zero removes
-    /// the member.
+    /// Sets a member's permission bits in the governance table (trusted: genesis). Zero removes the member.
     pub fn set_member(&mut self, key: MemberKey, perms: u32) {
-        let m = Arc::make_mut(&mut self.members);
-        if perms == 0 {
-            m.remove(&key);
-        } else {
-            m.insert(key, perms);
+        self.set_member_since(key, perms, Frame(0));
+    }
+
+    /// [`World::set_member`], a new member's membership opening at `since`.
+    pub(crate) fn set_member_since(&mut self, key: MemberKey, perms: u32, since: Frame) {
+        Arc::make_mut(&mut self.gov).set_rights(key, perms, since);
+        self.members_follow();
+    }
+
+    /// The agreed table of roles, for a membership entry about `key` by `author` to be judged by. Notes what it can read of
+    /// it: the roles, everybody who is here or of whom something is kept, and those two.
+    pub fn gov_for(&self, author: MemberKey, key: Option<MemberKey>) -> &GovTable {
+        self.note_table(crate::putback::Read::Roles);
+        let known = self.gov.members().keys().chain(self.gov.standings().keys()).copied();
+        for k in known.chain([author]).chain(key) {
+            self.note_table(crate::putback::Read::Member(k));
+        }
+        &self.gov
+    }
+
+    /// The table as a membership entry left it. Who came in or went has their hands and claims made or ended by
+    /// [`World::admission_by`] and [`World::leave`].
+    pub fn set_gov(&mut self, gov: GovTable) {
+        if *self.gov != gov {
+            self.gov = Arc::new(gov);
+            self.members_follow();
+        }
+    }
+
+    /// The members' permission bits are what the table gives them.
+    pub(crate) fn members_follow(&mut self) {
+        if !self.members.iter().map(|(k, p)| (*k, *p)).eq(self.gov.all_rights()) {
+            self.members = Arc::new(self.gov.all_rights().collect());
         }
     }
 

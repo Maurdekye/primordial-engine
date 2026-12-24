@@ -23,8 +23,7 @@ fn busy() -> &'static [u8] {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/scripts/busy");
         let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("scripts");
         let tc = pe_logic::build::Toolchain::current().unwrap();
-        pe_logic::build::build(&tc, &dir, &pe_logic::build::engine_sdk(), &target, true)
-            .unwrap_or_else(|e| panic!("{e}"))
+        pe_logic::build::build(&tc, &dir, &pe_logic::build::engine_sdk(), &target).unwrap_or_else(|e| panic!("{e}"))
     })
 }
 

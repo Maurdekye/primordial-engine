@@ -29,7 +29,7 @@ fn big_stack(f: impl FnOnce() + Send + 'static) {
 
 fn build(dir: &Path, target: PathBuf) -> Vec<u8> {
     let tools = pe_logic::build::Toolchain::current().unwrap();
-    pe_logic::build::build(&tools, dir, &pe_logic::build::engine_sdk(), &target, true).unwrap_or_else(|e| panic!("{e}"))
+    pe_logic::build::build(&tools, dir, &pe_logic::build::engine_sdk(), &target).unwrap_or_else(|e| panic!("{e}"))
 }
 
 fn source() -> PathBuf {

@@ -1,0 +1,40 @@
+{
+ "rows": [
+  {
+   "name": "pass 1 tip",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "54f08996e57aa8e3b115e5ca9f0f4447b46ee84f",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--locked",
+    "--lib",
+    "--",
+    "--exact",
+    "net::tests::a_joiner_joins_at_the_cut_that_admits_it_and_both_finalize"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2 tip",
+   "kind": "pass",
+   "platform": "windows-x64",
+   "tree": "54f08996e57aa8e3b115e5ca9f0f4447b46ee84f",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--locked",
+    "--lib",
+    "--",
+    "--exact",
+    "net::tests::a_joiner_joins_at_the_cut_that_admits_it_and_both_finalize"
+   ],
+   "patch": null
+  }
+ ]
+}
