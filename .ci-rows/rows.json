@@ -1,0 +1,113 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "097e940d0fab2e0f728a2071a9cd68f4e11d3615",
+   "args": [
+    "test",
+    "-p",
+    "pe-world",
+    "--lib",
+    "--",
+    "arrive::tests::whoever_stands_still_comes_in_as_anybody_does"
+   ],
+   "fails": [
+    "arrive::tests::whoever_stands_still_comes_in_as_anybody_does"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "b2c242fcb347d15fdaa976ff656f73b6eaad1446",
+   "args": [
+    "test",
+    "-p",
+    "pe-world",
+    "--lib",
+    "--",
+    "arrive::tests::whoever_stands_still_comes_in_as_anybody_does"
+   ],
+   "fails": [
+    "arrive::tests::whoever_stands_still_comes_in_as_anybody_does"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "8c8aa1b3f3070e1e4a1f7a3c87912ec9b3bbb2bd",
+   "args": [
+    "test",
+    "-p",
+    "pe-world",
+    "--lib",
+    "--",
+    "arrive::tests::whoever_stands_still_comes_in_as_anybody_does"
+   ],
+   "fails": [
+    "arrive::tests::whoever_stands_still_comes_in_as_anybody_does"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "48d81d2203f2c8bd31450048ff270062b526a43f",
+   "args": [
+    "test",
+    "-p",
+    "pe-world",
+    "--lib",
+    "--",
+    "arrive::tests::what_is_too_small_to_have_keeps_nobody_out"
+   ],
+   "fails": [
+    "arrive::tests::what_is_too_small_to_have_keeps_nobody_out"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "33edf5d9f36a139cffb5825476dcc69bb0d03e52",
+   "args": [
+    "test",
+    "-p",
+    "pe-world",
+    "--lib",
+    "--",
+    "arrive::tests::what_is_too_small_to_have_keeps_nobody_out"
+   ],
+   "fails": [
+    "arrive::tests::what_is_too_small_to_have_keeps_nobody_out"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 6",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "6e6f84dbd316ad0cab61dfadc5c9a2122ae7915d",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--test",
+    "arrive",
+    "--",
+    "small_things_are_no_obstacle_where_not_everybody_has_them"
+   ],
+   "fails": [
+    "small_things_are_no_obstacle_where_not_everybody_has_them"
+   ],
+   "patch": "t6.patch"
+  }
+ ]
+}
