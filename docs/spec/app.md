@@ -656,7 +656,7 @@ therefore writes the `Admit` only once B has shown it can start (@design-reviewe
   every member must build every script, and a slow build takes "however long that takes"). Once B is welcomed, A
   sends it every script version its world holds, active or a pending commit not voided, each as a `JoinScript` (its
   V, the session's module, a label and the source archive, at most 256 KiB, inside one Protocol message), then
-  `JoinScripts(n)`. If B dials again before its `JoinReady`, they go again: what was sent went with its old link. B builds each with its own build service (D11) before it says `JoinReady`: an archive that isn't
+  `JoinScripts(n)`. If B dials again before its `JoinReady`, they go again: what was sent went with its old link. A script B has built in this join already it doesn't build again. B builds each with its own build service (D11) before it says `JoinReady`: an archive that isn't
   its V, a build that fails, or a module that isn't the session's ends the join there. B sends `JoinCantBuild` with
   the script's label and the failure's kind, A refuses it before any `Admit` and its console says "<player> couldn't
   join: their machine couldn't build script <label>.", and B's says which script and the whole error. While B builds it
@@ -957,7 +957,7 @@ with @fable-reviewer's refinements, and):
    - A session change's leave that is cut short (Cancel, a second Quit, or a domain that is lost anyway) still gets
      `leave::CUT_WAIT`, 1 s from the simulation's first tick after the request. That tick sends the `Leave`, and one who
      misses it counts this player in for good. A `Leave` that agreement refuses, or that waits for somebody's join, for
-     all of that second isn't sent.
+     all of that second isn't sent, and neither is one whose first tick comes later than `MIN_WAIT` (5 s).
    - **The console's own quit** (`crate::console`): the first Ctrl+C or Ctrl+Break, a typed `quit`, or closing the
      console window (SIGINT, SIGTERM or SIGHUP on unix), runs this same shutdown, once, as the end of a run does, and
      the console says "pe-app: quitting (…)…". Before there is a

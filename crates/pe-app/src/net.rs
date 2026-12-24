@@ -1313,7 +1313,8 @@ impl Endpoint {
             }
             std::thread::sleep(Duration::from_millis(2));
         };
-        if let Err(e) = self.build_scripts(opener, &scripts, prebuild, cancel) {
+        let mut built = BTreeSet::new();
+        if let Err(e) = self.build_scripts(opener, &scripts, &mut built, prebuild, cancel) {
             return self.fail(e);
         }
         if !ready() {
@@ -1361,7 +1362,8 @@ impl Endpoint {
                             self.command(Command::Send { to: opener, lane: Lane::Protocol, bytes: m.encode().into() })?;
                         }
                     }
-                    // A script newer than the first batch (app.md 4): built, then ready again.
+                    // A script newer than the first batch, or that batch again, for a dial before this link was up
+                    // (app.md 4): what isn't built yet is, then ready again.
                     Some(Some(AppMsg::JoinScript(s))) if r.lane == Lane::Protocol && r.from == opener => batch.push(s),
                     Some(Some(AppMsg::JoinScripts(_))) if r.lane == Lane::Protocol && r.from == opener => {
                         later = Some(std::mem::take(&mut batch));
@@ -1374,7 +1376,7 @@ impl Endpoint {
                 }
             }
             if let Some(scripts) = later {
-                if let Err(e) = self.build_scripts(opener, &scripts, prebuild, cancel) {
+                if let Err(e) = self.build_scripts(opener, &scripts, &mut built, prebuild, cancel) {
                     return self.fail(e);
                 }
                 let ready = AppMsg::JoinReady.encode().into();
@@ -1584,23 +1586,29 @@ impl Endpoint {
     /// B: builds `scripts` one at a time (app.md 4), telling the inviter it is building every [`BUILDING_EVERY`] so the
     /// join waits however long they take. One whose archive isn't its version, or that doesn't build here, ends the
     /// join: the inviter is told which (`JoinCantBuild`), and this machine says which and why. Agreement's messages
-    /// meanwhile stay in pe-net's queue, in order.
+    /// meanwhile stay in pe-net's queue, in order. What is in `built`, by version and module, was built earlier in this
+    /// join and isn't again: an inviter that stood still answers each dial it finds waiting, with the scripts each time.
     fn build_scripts(
         &mut self,
         opener: MemberKey,
         scripts: &[JoinScript],
+        built: &mut BTreeSet<(pe_seams::Hash, pe_seams::Hash)>,
         prebuild: &dyn Prebuild,
         cancel: &AtomicBool,
     ) -> Result<(), NetError> {
         let total = u32::try_from(scripts.len()).unwrap_or(u32::MAX);
-        if total > 0 {
-            crate::out!("Building this world's {total} script(s) before joining…");
+        let new = scripts.iter().filter(|s| !built.contains(&(s.v, s.module))).count();
+        if new > 0 {
+            crate::out!("Building this world's {new} script(s) before joining…");
         }
         let say = |me: &mut Self, done: u32| -> Result<(), NetError> {
             let msg = AppMsg::JoinBuilding { done, total }.encode().into();
             me.command(Command::Send { to: opener, lane: Lane::Protocol, bytes: msg })
         };
         for (done, s) in (0u32..).zip(scripts) {
+            if built.contains(&(s.v, s.module)) {
+                continue;
+            }
             say(self, done)?;
             let mut told = Instant::now();
             let outcome = if pe_seams::Hash(pe_world::BlobRef::of(&s.archive).hash) != s.v {
@@ -1638,6 +1646,7 @@ impl Endpoint {
                     s.label, f.reason, f.detail
                 )));
             }
+            built.insert((s.v, s.module));
             crate::out!("Built script {} ({} of {total}).", s.label, done + 1);
         }
         if total > 0 {
