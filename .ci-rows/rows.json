@@ -1,0 +1,140 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "884a38d6366a7689114dc389e73615520ea3621f",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "884a38d6366a7689114dc389e73615520ea3621f",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "a_third_player_joins_with_every",
+    "a_second_player_joins_without",
+    "comes_back",
+    "return",
+    "rejoin",
+    "readmi"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "5128bb53b624784dc9a7984d6a62dc7c809a7d45",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--locked",
+    "--",
+    "node_tests::returns::whoever_comes_back_gets_a_world_with_all_in_it",
+    "--exact"
+   ],
+   "fails": [
+    "node_tests::returns::whoever_comes_back_gets_a_world_with_all_in_it"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "a2b7f753cb51770822dd1ed6b3bdd50f1afdadee",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "a_third_player_comes_back",
+    "a_third_player_joins_with_every",
+    "a_second_player_joins_without"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "windows-x64",
+   "tree": "a2b7f753cb51770822dd1ed6b3bdd50f1afdadee",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "a_third_player_comes_back",
+    "a_third_player_joins_with_every",
+    "a_second_player_joins_without"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "pass 5",
+   "kind": "pass",
+   "platform": "windows-x64",
+   "tree": "a2b7f753cb51770822dd1ed6b3bdd50f1afdadee",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "5c590706d0fbaa3d60856462c8b5d7b84022cc73",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::a_third_player_comes_back_with_every_action_on_its_way",
+    "--exact"
+   ],
+   "fails": [
+    "sim::tests::a_third_player_comes_back_with_every_action_on_its_way"
+   ],
+   "patch": "t4.patch"
+  }
+ ]
+}
