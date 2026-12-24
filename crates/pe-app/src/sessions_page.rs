@@ -2074,9 +2074,9 @@ mod tests {
 
     #[test]
     fn only_the_local_starter_has_start_over_on_the_current_row() {
-        let mut p = SessionsPage::default();
         let listing = Listing::default();
         for w in Shipped::ALL {
+            let mut p = SessionsPage::default();
             let mut c = Ctx { label: w.name(), shipped: Some(w), ..ctx(&listing) };
             let page = p.visible(&c);
             assert_eq!(p.directory.iter().filter(|b| b.label == w.name()).count(), 1);
@@ -2088,7 +2088,23 @@ mod tests {
             c.shipped = None;
             let visitor = p.visible(&c);
             assert!(!visitor.sections[0].rows.iter().flat_map(|r| &r.buttons).any(|b| b.label == "Start over"));
-            assert_eq!(p.directory.iter().filter(|b| b.label == w.name()).count(), 2);
+            // A visit and a local starter with the same name get distinct, numbered entries.
+            let name = w.name();
+            let same: Vec<_> = p.directory.iter().filter(|b| b.label.rsplit(" / ").next() == Some(name)).collect();
+            assert_eq!(same.len(), 2);
+            assert_eq!(same[0].id, LIST);
+            assert_eq!(same[0].label, format!("1 / {name}"));
+            assert!(!same[0].enabled);
+            assert_eq!(same[1].label, format!("2 / {name}"));
+            assert!(same[1].enabled);
+            let starter = same[1].id;
+            assert_eq!(p.press(starter, 1001), None);
+            let local = p.visible(&c);
+            let row = &local.sections[0].rows[0];
+            assert_eq!(row.text, name);
+            assert_eq!(row.buttons[0].label, "Open");
+            assert_eq!(p.press(row.buttons[0].id, 1002), None);
+            assert_eq!(p.press(row.buttons[0].id, 1003), Some(Action::Open(w)));
         }
     }
 
