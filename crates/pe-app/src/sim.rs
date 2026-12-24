@@ -2812,10 +2812,17 @@ impl Sim {
         // already in `events`, and the replica's frame is then the image's.
         let live = self.replica.frame();
         let rate = u64::from(self.clock.rate_hz());
-        if let Some(from) = &mut run.jump
-            && !events.iter().any(|e| matches!(e, pe_diverge::ImageEvent::Imported { .. }))
-        {
+        let imported = events.iter().any(|e| matches!(e, pe_diverge::ImageEvent::Imported { .. }));
+        if let Some(from) = run.jump.as_mut().filter(|_| !imported) {
             *from = live;
+        }
+        // A join's or a jump's image is the live line now: pe-api's kept snapshots are of the one before (api.md 9.1). A
+        // history fetch's is only a job's base, and the job's swap reports what it replaced.
+        if imported
+            && (run.inviter.is_some() || run.jump.is_some())
+            && let Some(api) = &self.api
+        {
+            api.ports.shared.restarted();
         }
         // (The slow member's jump; @neon-reviewer's High) A jump ended with nothing gained here is over: the joiner is
         // driven no further this tick (no link-down, tick or `T_join` act after it), so nothing it would still do,
@@ -19442,6 +19449,45 @@ pub(crate) mod tests {
         assert!((press..press + 2 * hz).contains(&at), "it went in soon after the press: frame {at}");
         assert!(lag < JUMP_LAG.as_secs() * hz && lag > 4 * hz, "B was behind, below the threshold: {lag} frames");
         pair.assert_clean("button row", true);
+    }
+
+    /// (api.md 9.1) An agent on B asks for the world as it was at a frame. B, at two thirds of real time, presses "catch up"
+    /// when it is about 2 s behind, so the states kept before the jump are young enough to stay. They are of the
+    /// line that A's world replaced, on which B corrects nothing any more: none of them is served after it. Red without
+    /// `ApiShared::restarted` at the import: they are, for up to 2 s.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: two ball pits for 10 s of scripted time (run with --release)")]
+    fn a_jump_leaves_no_kept_state_of_the_line_it_replaced() {
+        use pe_api::api::WorldSource;
+        let hz = u64::from(RATE.hz());
+        let mut pair = SlowPair::new(41, [sweeping(), sweeping()]);
+        let b = pair.sims.pop().expect("B");
+        let ports = b.ports("Pit", || {}).expect("a local player in a pe-world domain");
+        pair.sims.push(b.with_api(ports.clone()));
+        let world = crate::api::ApiWorld(ports.shared.clone());
+        let kept = |up_to: u64| (0..=up_to).filter(|&f| world.at(f).is_some()).collect::<Vec<_>>();
+        let (mut before, mut after) = (Vec::new(), Vec::new());
+        pair.drive(
+            1..=10 * hz,
+            |f| f.is_multiple_of(3),
+            |f, p| {
+                if f == 6 * hz {
+                    p.sims[1].catch_up_now();
+                }
+                if p.sims[1].stats().jumps == 0 {
+                    before = kept(f);
+                } else if after.is_empty() {
+                    // From its first view after the jump on: until then none may be kept at all.
+                    after = kept(f);
+                }
+            },
+        );
+        pair.say("kept row");
+        println!("kept before the jump {before:?}, after it {after:?}");
+        let (last, first) = (*before.last().expect("some before"), *after.first().expect("some after"));
+        let newest = *after.last().expect("some after");
+        assert!(last + 2 * hz >= newest, "2 s hadn't passed: {last} would have stayed beside {newest}");
+        assert!(first > last, "none of the states before the jump, up to {last}, is served after it: {after:?}");
     }
 
     /// (Never backwards at the import; @engine-architect's Low, @design-reviewer's Medium) B, at two thirds of real
