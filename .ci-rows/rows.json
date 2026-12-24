@@ -1,0 +1,46 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "2fc668c9c3ff9ced7dd638370047c5fbe4aff960",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "1",
+    "a_player_joins_a_domain_of_cells_with_what_lies_around_them"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "73f10a4cf496e25bc0047fc96bd669057ff04b4d",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "--exact",
+    "sim::tests::a_player_joins_a_domain_of_cells_with_what_lies_around_them"
+   ],
+   "fails": [
+    "sim::tests::a_player_joins_a_domain_of_cells_with_what_lies_around_them"
+   ],
+   "patch": "t2.patch"
+  }
+ ]
+}
