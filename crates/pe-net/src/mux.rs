@@ -32,12 +32,23 @@
 //! - **Tag 0 is reserved** ([`RESERVED`]): no session draws it. A new connection naming it is the machine-wide ask,
 //!   "which domains here admit my key?" (`crate::browse::HERE_ALPN`, transport.md 6.10), and goes to the default
 //!   session, which offers that ALPN alone on it; with no default session it is dropped.
+//! - **Tag 1 is the standing connections'** ([`STANDING`], transport.md 6.12): no session draws it, and
+//!   [`Mux::register_standing`] gives it to their one core, which lives beside the sessions' ones and checks each new
+//!   connection's proof itself, on its own thread. It is never the default session and has no card.
+//! - **A guest** ([`Mux::register_guest`]) is a place for dialling out only, which browsing another domain takes: its
+//!   connections leave from the one port, so they reach a machine that only lets in whom it sends to (transport.md
+//!   6.12). It has a tag, but no card and never the default place, and like the standing connections it doesn't keep a
+//!   bad socket open.
+//! - **This machine's own status queries** ([`Mux::asks`]) leave from the one port for the same reason. A reply goes to
+//!   whoever sent the query with its nonce, once; any other reply is dropped.
+//! - **It never broadcasts:** the socket isn't allowed to, since it also dials addresses that other players name, and one
+//!   of those could be a whole network's. Whoever looks around the local network does so from a socket of its own.
 //! - **Waking:** a session's handle pushes an empty datagram on the session's own channel ([`MuxSession::waker`]);
 //!   the reader never routes an empty datagram, so a wake-up can't come from the network.
 //! - **No socket timeout** (udp.rs): the reader blocks with no deadline and is woken at [`Mux::stop`] by an empty
 //!   datagram to its own port.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -53,11 +64,13 @@ use quinn_proto::crypto::{HandshakeTokenKey, HmacKey};
 use pe_net_crypto::status::Visibility;
 use pe_seams::HostTime;
 
-use crate::status::{LimitParams, Limiter};
+use crate::status::{LimitParams, Limiter, Nonce};
 use crate::udp::{Datagram, loopback_to};
 
 /// The tag no session draws: a connection naming it is the Private item's machine-wide ask.
 pub const RESERVED: Tag = [0; 4];
+/// The standing connections' tag ([`Mux::register_standing`]), which no session draws either.
+pub const STANDING: Tag = [0, 0, 0, 1];
 
 /// The most ids one session may hold claimed before new connections' Initials to it are dropped [I]: members (8),
 /// browse connections (8) and handshakes in flight, each with its active ids (quinn-proto's limit) and a few retired
@@ -66,6 +79,23 @@ pub const MAX_IDS: usize = 1024;
 
 /// The largest UDP payload, the reader's receive buffer.
 const MAX_DATAGRAM: usize = 65_536;
+/// Receives that fail one after another, about a millisecond apart, before the socket counts as gone bad.
+const FAILING: u32 = 1000;
+/// A receive that waited this long before it failed is from a socket that works: on Windows each packet sent to a port
+/// nobody listens on comes back as one failed receive.
+const WAITED: Duration = Duration::from_millis(20);
+
+/// The receives that failed one after another, each at once.
+#[derive(Default)]
+struct Failures(u32);
+
+impl Failures {
+    /// One failed after `waited`: whether the socket counts as gone bad.
+    fn failed(&mut self, waited: Duration) -> bool {
+        self.0 = if waited < WAITED { self.0.saturating_add(1) } else { 1 };
+        self.0 >= FAILING
+    }
+}
 /// How long [`Mux::stop`] keeps waking its reader before it gives up on it.
 const STOP_BOUND: Duration = Duration::from_secs(2);
 
@@ -309,8 +339,10 @@ struct Table {
     cap: std::sync::atomic::AtomicUsize,
     /// New connections' packets dropped at the cap.
     capped: AtomicU64,
-    sessions: RwLock<HashMap<Tag, SyncSender<Datagram>>>,
+    sessions: RwLock<HashMap<Tag, Seat>>,
     default: RwLock<Option<Tag>>,
+    /// This machine's own status queries under way: whose each nonce is ([`Asks`]).
+    asks: std::sync::Mutex<HashMap<Nonce, SyncSender<Datagram>>>,
     /// (Private) This machine's identity key, which a machine-wide ask's first id proves it knows (`None`: no ask is
     /// taken).
     here_key: RwLock<Option<[u8; 32]>>,
@@ -319,6 +351,18 @@ struct Table {
     status: std::sync::Mutex<Status>,
     /// Datagrams dropped because their session's channel was full.
     full: AtomicU64,
+    /// The reader has got nothing but errors for [`FAILING`] tries.
+    failing: AtomicBool,
+    /// Whoever holds the socket only for the machine's sake lets go of it ([`Mux::retire`]).
+    retired: AtomicBool,
+}
+
+/// Who holds a tag: the channel its datagrams go to, and whether it is a guest ([`Mux::register_guest`]) or the standing
+/// connections, which don't keep the socket.
+#[derive(Clone)]
+struct Seat {
+    tx: SyncSender<Datagram>,
+    guest: bool,
 }
 
 /// A session's tag and its card with the network level it answers (`None` while unset).
@@ -359,6 +403,7 @@ impl Table {
             capped: AtomicU64::new(0),
             sessions: RwLock::new(HashMap::new()),
             default: RwLock::new(None),
+            asks: std::sync::Mutex::new(HashMap::new()),
             here_key: RwLock::new(None),
             status: std::sync::Mutex::new(Status {
                 cards: Vec::new(),
@@ -369,6 +414,8 @@ impl Table {
                 limited: 0,
             }),
             full: AtomicU64::new(0),
+            failing: AtomicBool::new(false),
+            retired: AtomicBool::new(false),
         }
     }
 
@@ -403,7 +450,7 @@ impl Table {
             Route::Status => return None,
             Route::Drop => return None,
         };
-        self.sessions.read().unwrap_or_else(|e| e.into_inner()).get(&tag).cloned()
+        self.sessions.read().unwrap_or_else(|e| e.into_inner()).get(&tag).map(|s| s.tx.clone())
     }
 }
 
@@ -478,25 +525,54 @@ impl Mux {
         self.socket.local_addr()
     }
 
-    /// A new session on the socket, with a tag no other session here holds (never [`RESERVED`]) and a channel of
-    /// `queue` datagrams. It leaves the socket when dropped.
+    /// A new session on the socket, with a tag no other session here holds (never [`RESERVED`] or [`STANDING`]) and a
+    /// channel of `queue` datagrams. It leaves the socket when dropped.
     pub fn register(&self, queue: usize) -> MuxSession {
-        let (tx, rx) = sync_channel(queue.max(1));
         let mut sessions = self.table.sessions.write().unwrap_or_else(|e| e.into_inner());
-        let tag = loop {
+        let tag = self.draw(&sessions);
+        self.table.status.lock().unwrap_or_else(|e| e.into_inner()).cards.push((tag, None));
+        self.place(&mut sessions, tag, queue, false)
+    }
+
+    /// A guest's place on the socket, for dialling out from the one port (module doc). Its thread leaves by itself when
+    /// the socket is given up ([`Mux::retire`]).
+    pub fn register_guest(&self, queue: usize) -> MuxSession {
+        let mut sessions = self.table.sessions.write().unwrap_or_else(|e| e.into_inner());
+        let tag = self.draw(&sessions);
+        self.place(&mut sessions, tag, queue, true)
+    }
+
+    /// A tag nobody here holds.
+    fn draw(&self, sessions: &HashMap<Tag, Seat>) -> Tag {
+        loop {
             let mut t = [0u8; 4];
             // On a failed read the tag is 0, reserved: drawn again.
             let _ = self.rng.as_secure_random().fill(&mut t);
-            if t != RESERVED && !sessions.contains_key(&t) {
-                break t;
+            if t != RESERVED && t != STANDING && !sessions.contains_key(&t) {
+                return t;
             }
-        };
-        sessions.insert(tag, tx.clone());
-        self.table.status.lock().unwrap_or_else(|e| e.into_inner()).cards.push((tag, None));
+        }
+    }
+
+    /// Status queries from the one port, whose replies are waited for up to `wait` each; `queue` replies are held.
+    pub fn asks(&self, wait: Duration, queue: usize) -> Asks {
+        let (tx, rx) = sync_channel(queue.max(1));
+        Asks { socket: self.socket.clone(), table: self.table.clone(), wait, sent: VecDeque::new(), tx, rx }
+    }
+
+    /// (Standing connections) The place of their one core on the socket, under [`STANDING`]; `None` while it is taken.
+    pub fn register_standing(&self, queue: usize) -> Option<MuxSession> {
+        let mut sessions = self.table.sessions.write().unwrap_or_else(|e| e.into_inner());
+        (!sessions.contains_key(&STANDING)).then(|| self.place(&mut sessions, STANDING, queue, true))
+    }
+
+    fn place(&self, sessions: &mut HashMap<Tag, Seat>, tag: Tag, queue: usize, guest: bool) -> MuxSession {
+        let (tx, rx) = sync_channel(queue.max(1));
+        sessions.insert(tag, Seat { tx: tx.clone(), guest });
         let (reset, token) = (self.reset.clone(), self.token.clone());
         let ledger = Arc::new(Ledger::new(tag, self.table.clone()));
         let (socket, table, _reader) = (self.socket.clone(), self.table.clone(), self.reader.clone());
-        MuxSession { tag, socket, table, rx: Some(rx), tx, reset, token, ledger, _reader }
+        MuxSession { tag, guest, socket, table, rx: Some(rx), tx, reset, token, ledger, _reader }
     }
 
     /// (Private) This machine's identity key: a machine-wide ask is taken only with the proof that its dialler knows it.
@@ -523,6 +599,22 @@ impl Mux {
     /// Datagrams dropped so far because their session's channel was full.
     pub fn dropped_full(&self) -> u64 {
         self.table.full.load(Ordering::Relaxed)
+    }
+
+    /// Whether nothing but errors has come from the socket for about a second: the address it was bound to is gone, say (a
+    /// VPN that ended).
+    pub fn failing(&self) -> bool {
+        self.table.failing.load(Ordering::Relaxed)
+    }
+
+    /// Whether no session is on the socket; the standing connections and guests don't count.
+    pub fn idle(&self) -> bool {
+        self.table.sessions.read().unwrap_or_else(|e| e.into_inner()).values().all(|s| s.guest)
+    }
+
+    /// Everyone but the sessions leaves the socket, so that it closes with its last session.
+    pub fn retire(&self) {
+        self.table.retired.store(true, Ordering::Release);
     }
 
     /// How many ids are claimed now (for tests: a session's end clears its own, a drained connection its own).
@@ -554,6 +646,7 @@ impl Mux {
 /// registers ids with. Dropping it takes the session off the socket and removes its ids.
 pub struct MuxSession {
     tag: Tag,
+    guest: bool,
     socket: Arc<UdpSocket>,
     table: Arc<Table>,
     rx: Option<Receiver<Datagram>>,
@@ -575,6 +668,16 @@ impl MuxSession {
     /// The session's tag: what a dial to it names.
     pub fn tag(&self) -> Tag {
         self.tag
+    }
+
+    /// Whether the socket is being given up ([`Mux::retire`]).
+    pub fn retired(&self) -> bool {
+        self.table.retired.load(Ordering::Acquire)
+    }
+
+    /// Whether this is a guest on a socket being given up: it has to leave now.
+    pub fn must_leave(&self) -> bool {
+        self.guest && self.retired()
     }
 
     /// The shared socket, for sending.
@@ -618,23 +721,78 @@ impl Drop for MuxSession {
     }
 }
 
+/// This machine's own status queries from the one port ([`Mux::asks`]). It keeps the socket open, so whoever holds it lets
+/// go once it is given up ([`Asks::retired`]).
+pub struct Asks {
+    socket: Arc<UdpSocket>,
+    table: Arc<Table>,
+    wait: Duration,
+    /// The queries still waited for, oldest first.
+    sent: VecDeque<(Instant, Nonce)>,
+    tx: SyncSender<Datagram>,
+    rx: Receiver<Datagram>,
+}
+
+impl Asks {
+    /// Sends `query`, which carries `nonce`, to `to`. A send that fails is a lost packet.
+    pub fn send(&mut self, nonce: Nonce, query: &[u8], to: SocketAddr) {
+        let now = Instant::now();
+        {
+            let mut asks = self.table.asks.lock().unwrap_or_else(|e| e.into_inner());
+            while self.sent.front().is_some_and(|(at, _)| now.duration_since(*at) >= self.wait) {
+                if let Some((_, n)) = self.sent.pop_front() {
+                    asks.remove(&n);
+                }
+            }
+            asks.insert(nonce, self.tx.clone());
+        }
+        self.sent.push_back((now, nonce));
+        let _ = self.socket.send_to(query, to);
+    }
+
+    /// The next reply to one of these queries, waiting up to `wait`.
+    pub fn recv_timeout(&self, wait: Duration) -> Option<Datagram> {
+        self.rx.recv_timeout(wait).ok()
+    }
+
+    /// Whether the socket is being given up ([`Mux::retire`]).
+    pub fn retired(&self) -> bool {
+        self.table.retired.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for Asks {
+    fn drop(&mut self) {
+        let mut asks = self.table.asks.lock().unwrap_or_else(|e| e.into_inner());
+        for (_, n) in &self.sent {
+            asks.remove(n);
+        }
+    }
+}
+
 /// The reader: receive with no deadline, route, hand on. A full channel drops that datagram and counts it, as a
 /// full socket buffer would; one slow session never blocks the others.
 fn read(socket: &UdpSocket, table: &Table, stop: &AtomicBool) {
     let mut buf = vec![0u8; MAX_DATAGRAM];
-    let mut failures = 0u32;
+    let mut failures = Failures::default();
     while !stop.load(Ordering::Acquire) {
+        let since = Instant::now();
         match socket.recv_from(&mut buf) {
             Ok((n, from)) => {
                 let at = Instant::now();
-                failures = 0;
+                if failures.0 >= FAILING {
+                    table.failing.store(false, Ordering::Relaxed);
+                }
+                failures = Failures::default();
                 if stop.load(Ordering::Acquire) {
                     return;
                 }
                 let data = &buf[..n];
                 let route = table.route(data);
                 if route == Route::Status {
-                    reply(socket, table, from, data);
+                    if !answered(table, from, at, data) {
+                        reply(socket, table, from, data);
+                    }
                     continue;
                 }
                 let Some(tx) = table.channel(route) else { continue };
@@ -644,8 +802,8 @@ fn read(socket: &UdpSocket, table: &Table, stop: &AtomicBool) {
             }
             // On Windows an ICMP port-unreachable surfaces here as a reset; an error that repeats mustn't spin.
             Err(_) => {
-                failures = failures.saturating_add(1);
-                if failures > 8 {
+                table.failing.store(failures.failed(since.elapsed()), Ordering::Relaxed);
+                if failures.0 > 8 {
                     std::thread::sleep(Duration::from_millis(1));
                 }
             }
@@ -653,8 +811,19 @@ fn read(socket: &UdpSocket, table: &Table, stop: &AtomicBool) {
     }
 }
 
+/// Hands a reply to one of this machine's own queries to whoever sent it ([`Asks`]); `false` if `data` is none.
+fn answered(table: &Table, from: SocketAddr, at: Instant, data: &[u8]) -> bool {
+    let Some((nonce, ..)) = crate::status::decode_reply(data) else { return false };
+    let asked = table.asks.lock().unwrap_or_else(|e| e.into_inner()).remove(&nonce);
+    let Some(tx) = asked else { return false };
+    if let Err(TrySendError::Full(_)) = tx.try_send(Datagram { data: data.to_vec(), from, at }) {
+        table.full.fetch_add(1, Ordering::Relaxed);
+    }
+    true
+}
+
 /// Answers one status datagram from `from`: a query this socket's cards answer, under the limiter; anything else
-/// (a reply, a malformed query, a source no card answers) is dropped and counted.
+/// (a reply nobody here waits for, a malformed query, a source no card answers) is dropped and counted.
 fn reply(socket: &UdpSocket, table: &Table, from: SocketAddr, data: &[u8]) {
     let default = *table.default.read().unwrap_or_else(|e| e.into_inner());
     let mut s = table.status.lock().unwrap_or_else(|e| e.into_inner());
@@ -842,6 +1011,99 @@ mod tests {
         drop(b);
         assert_eq!(mux.default_tag(), None);
         assert!(mux.stop(), "the reader stops");
+    }
+
+    /// This machine's own queries leave from the one port. The reply comes back to whoever asked, once; any other reply
+    /// goes nowhere, and so does one to somebody who has stopped asking. The port never sends to a whole network.
+    #[test]
+    fn a_query_from_the_one_port_gets_its_own_reply() {
+        let mux = Mux::bind("127.0.0.1:0".parse().unwrap(), &pe_net_crypto::random::OsRandom).unwrap();
+        let there = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let (here, at) = (mux.local_addr().unwrap(), there.local_addr().unwrap());
+        let (mut one, mut two) = (mux.asks(Duration::from_secs(60), 8), mux.asks(Duration::from_secs(60), 8));
+        assert!(!mux.socket.broadcast().unwrap(), "an address another player names is never a whole network");
+        one.send([1; 8], &crate::status::encode_query([1; 8], None), at);
+        let mut buf = [0u8; 2048];
+        let (n, from) = there.recv_from(&mut buf).unwrap();
+        assert_eq!((crate::status::decode_query(&buf[..n]), from), (Some(([1; 8], None)), here), "from the one port");
+        two.send([2; 8], &crate::status::encode_query([2; 8], None), at);
+        two.send([4; 8], &crate::status::encode_query([4; 8], None), at);
+        let reply = |nonce: u8| {
+            let r = crate::status::encode_reply([nonce; 8], &[], &[nonce; 4]).unwrap();
+            there.send_to(&r, here).unwrap();
+        };
+        // Loopback keeps the order, so what comes last shows that nothing else came before it.
+        for nonce in [9, 1, 1, 2, 2, 4] {
+            reply(nonce);
+        }
+        let got = |a: &Asks| {
+            let d = a.recv_timeout(Duration::from_secs(5))?;
+            crate::status::decode_reply(&d.data).map(|(n, _, _)| (n[0], d.from))
+        };
+        assert_eq!((got(&two), got(&two)), (Some((2, at)), Some((4, at))), "each its own, once");
+        assert_eq!(got(&one), Some((1, at)));
+        assert!(one.recv_timeout(Duration::from_millis(100)).is_none(), "one query, one answer");
+        two.send([5; 8], &crate::status::encode_query([5; 8], None), at);
+        drop(two);
+        reply(5);
+        one.send([3; 8], &crate::status::encode_query([3; 8], None), at);
+        reply(3);
+        assert_eq!(got(&one), Some((3, at)));
+        assert_eq!(mux.table.asks.lock().unwrap().len(), 0, "nothing is left waiting");
+    }
+
+    /// A guest dials from the one port and is nobody's domain: it has no card, and it doesn't keep the socket. When that
+    /// is given up, its thread leaves by itself, and the port can be opened again.
+    #[test]
+    fn a_guest_leaves_with_the_socket() {
+        let mux = Mux::bind("127.0.0.1:0".parse().unwrap(), &pe_net_crypto::random::OsRandom).unwrap();
+        let guest = mux.register_guest(8);
+        assert!(mux.idle(), "a guest is no session");
+        assert!(!guest.set_card(Some((b"card".to_vec(), Visibility::Lan))), "and has no card");
+        let hello = crate::lifecycle::Hello {
+            protocol: 1,
+            build: b"b".to_vec(),
+            selftest: [0; 32],
+            selftest_unix_s: 0,
+            line: [0; 32],
+            token: Vec::new(),
+            addrs: Vec::new(),
+            clock_ready: false,
+            tag: [0; 4],
+            meant: [0; 4],
+        };
+        let mut cfg = crate::core::Config::new(hello, false);
+        cfg.mux = Some(guest.ids());
+        let id = pe_net_crypto::identity::Identity::from_seed(&[3; 32]);
+        let core = crate::core::Core::new(cfg, id, [3; 32]).unwrap();
+        let start = Instant::now();
+        let clock: crate::thread::HostClock = Arc::new(move || HostTime(start.elapsed().as_nanos() as i64));
+        let net = crate::thread::NetHandle::spawn_on(core, guest, clock, 8, None).unwrap();
+        assert!(net.running());
+        let at = mux.local_addr().unwrap();
+        mux.retire();
+        drop(mux);
+        let end = Instant::now() + Duration::from_secs(20);
+        while net.running() || Mux::bind(at, &pe_net_crypto::random::OsRandom).is_err() {
+            assert!(Instant::now() < end, "the guest keeps the port");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// A friend on the local network whose game is closed sends one failed receive back for each packet: however many of
+    /// them come, the socket is fine. One that fails at once, again and again, is not.
+    #[test]
+    fn only_failures_with_no_wait_between_them_mean_a_bad_socket() {
+        let mut f = Failures::default();
+        // Eight at a time, every 15 seconds.
+        assert!((0..10 * FAILING).all(|i| !f.failed(if i % 8 == 0 {
+            Duration::from_secs(15)
+        } else {
+            Duration::ZERO
+        })));
+        assert!((0..FAILING - 9).all(|_| !f.failed(Duration::ZERO)));
+        assert!(f.failed(Duration::ZERO), "gone bad");
+        assert!(!f.failed(Duration::from_secs(1)), "and back");
     }
 
     /// (@neon-reviewer's retro low on 92b115db5) A Retry's ids count toward the load while held, and once their hold

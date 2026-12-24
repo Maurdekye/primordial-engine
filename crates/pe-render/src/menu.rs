@@ -28,7 +28,7 @@ const TEXT_PX: f32 = 30.0;
 const ROW_PX: u32 = 64;
 const LINE_PX: u32 = 40;
 const MARGIN_PX: u32 = 16;
-const GAP_PX: u32 = 10;
+pub(crate) const GAP_PX: u32 = 10;
 
 /// One button: its caller's id, its label, and whether it can be pressed.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -588,7 +588,7 @@ pub struct UiInput {
     pub keyboard: bool,
 }
 
-/// A key typed into a text field that has the keyboard (the window's; VR has none).
+/// A key typed into a text field that has the keyboard: the window's, or the in-game one ([`crate::keyboard`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Typed {
     /// A printable character, as the keyboard layout gives it.
@@ -599,6 +599,13 @@ pub enum Typed {
     Escape,
     /// Ctrl+V: paste.
     Paste,
+    /// The caret goes one character back or on.
+    Left,
+    Right,
+    /// The caret goes to before this character, counted from the start.
+    Caret(usize),
+    /// The whole text goes.
+    Clear,
 }
 
 /// What a UI gives back: its overlays, drawn after the notices, and which pointers' presses it took (the window then
@@ -612,6 +619,18 @@ pub struct UiOutput {
     pub text: bool,
     /// The menu is open: nothing may stand in front of it.
     pub menu_open: bool,
+    /// What the left and the right hand feel of the UI in this frame. Each event is in one frame only, however long a
+    /// button is held; it stays on this machine and is no part of the world.
+    pub felt: [Option<Pulse>; 2],
+}
+
+/// A short vibration of a controller, by what it says; pe-xr knows how long and how strong each is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pulse {
+    /// The ray came to another key.
+    Tick,
+    /// Something was pressed, picked up or let go.
+    Press,
 }
 
 /// A caller's UI over the menus: pe-app's.

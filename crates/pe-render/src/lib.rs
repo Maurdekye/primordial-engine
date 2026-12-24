@@ -45,6 +45,7 @@ pub mod groups;
 pub mod hands;
 mod instances;
 pub mod kept;
+pub mod keyboard;
 pub mod labels;
 mod light_grid;
 mod light_limit;

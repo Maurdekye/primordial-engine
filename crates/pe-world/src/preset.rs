@@ -213,11 +213,11 @@ pub fn m1_session_with(
     m1_session_home(s, blobs, home, None).map(|(w, _)| w)
 }
 
-/// (The Private item) A home's Private and invited list, as its `domain.toml` keeps them: world logic sets them at
-/// genesis ([`World::set_home_access`]).
+/// (The Private item) Who may join a home, and its invited list, as its `domain.toml` keeps them: world logic sets them
+/// at genesis ([`World::set_home_access`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HomeAccess {
-    pub private: bool,
+    pub who: crate::components::Who,
     pub invited: Vec<MemberKey>,
     /// The home opens without its scripts ([`crate::components::ScriptsHeld`]): for this opening, never from
     /// `domain.toml`.
