@@ -2341,7 +2341,7 @@ impl MenuHost for AppHost {
     }
 
     fn join_address(&mut self, addr: crate::address::Target, pinned: Option<pe_seams::MemberKey>) -> bool {
-        self.sessions.as_ref().is_some_and(|a| a.ask(crate::session::Want::JoinAddress(addr, pinned)))
+        self.sessions.as_ref().is_some_and(|a| a.ask(crate::session::Want::TravelAddress(addr, pinned)))
     }
 
     fn open_shipped(&mut self, w: crate::shipped::Shipped) -> bool {
@@ -3872,7 +3872,8 @@ mod tests {
         view.lock().unwrap().step = Some(crate::session::Step::Opening { since });
         assert_eq!(ids(&m), [id::QUIT, id::CLOSE]);
         // (E2) An Enter can be called off while its fog closes in, not once the domains change.
-        let entering = |closing| Some(crate::session::Step::Entering { to: "Ana's".into(), since, closing });
+        let entering =
+            |closing| Some(crate::session::Step::Entering { to: "Ana's".into(), since, closing, leaving: false });
         view.lock().unwrap().step = entering(true);
         assert_eq!(ids(&m), [id::CANCEL, id::QUIT, id::CLOSE]);
         view.lock().unwrap().step = entering(false);

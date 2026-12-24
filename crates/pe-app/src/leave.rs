@@ -29,6 +29,10 @@ pub const VIEWS: u32 = 8;
 pub const MIN_WAIT: Duration = Duration::from_secs(5);
 /// The longest wait, however slow the views.
 pub const MAX_WAIT: Duration = Duration::from_secs(15);
+/// What a wait that is cut short still gets, from the simulation's first tick after it was asked to leave. That tick sends
+/// the `Leave`, which has to reach the others before the links close: one who misses it counts this player in for good, and
+/// nothing settles there.
+pub const CUT_WAIT: Duration = Duration::from_secs(1);
 /// How far around the present a remaining member looks for a member's signed `Leave` when that member's link drops:
 /// past stamp-ahead's largest lead (its clamp, `LeadConfig::MAX_LEAD`) plus a second's margin, and as far below the
 /// final frame (@design-reviewer's Low 3).
