@@ -136,18 +136,30 @@ const DETAIL_PX: u32 = 52;
 const LARGE_DETAIL: f32 = 44.;
 const LEAST_DETAIL: f32 = 36.;
 
-/// A detail in the lines it takes in `width` pixels on a large page: one, or up to three broken between words.
-fn detail_lines(detail: &str, width: u32) -> Vec<&str> {
+/// The most lines of a detail, and on a roomy page: there the longest message has room in the widest letters, too.
+const MOST_LINES: usize = 3;
+const ROOMY_LINES: usize = 7;
+
+/// A detail in the lines it takes in `width` pixels on a large page: one, or up to `most`, broken between words. A word
+/// that is longer than a line, such as an address, is broken where the line is full.
+fn detail_lines(detail: &str, width: u32, most: usize) -> Vec<&str> {
     let room = width.saturating_sub(2 * GAP_PX + 1) as f32;
     let fits = |t: &str, px| crate::labels::text_width(t, px) <= room;
     let (mut lines, mut rest) = (Vec::new(), detail);
-    while lines.len() < 2 && !fits(rest, LEAST_DETAIL) {
-        let Some(at) = rest.match_indices(' ').map(|(i, _)| i).take_while(|i| fits(&rest[..*i], LARGE_DETAIL)).last()
-        else {
-            break;
+    while lines.len() + 1 < most && !fits(rest, LEAST_DETAIL) {
+        let space = rest.match_indices(' ').map(|(i, _)| i).take_while(|i| fits(&rest[..*i], LARGE_DETAIL)).last();
+        let word = rest[space.map_or(0, |i| i + 1)..].split(' ').next().unwrap_or_default();
+        let (end, next) = match space {
+            Some(i) if fits(word, LARGE_DETAIL) => (i, i + 1),
+            // Accents take no width of their own, so they stay with their letter.
+            _ => {
+                let ends = rest.char_indices().map(|(i, _)| i).skip(1);
+                let Some(i) = ends.take_while(|i| fits(&rest[..*i], LARGE_DETAIL)).last() else { break };
+                (i, i)
+            }
         };
-        lines.push(&rest[..at]);
-        rest = &rest[at + 1..];
+        lines.push(&rest[..end]);
+        rest = &rest[next..];
     }
     lines.push(rest);
     lines
@@ -174,6 +186,7 @@ fn layout(spec: &ListSpec) -> Layout {
         (true, true, true) => 86,
         (true, true, false) => 76,
     };
+    let most = if spec.roomy { ROOMY_LINES } else { MOST_LINES };
     let title = take(if large { 88 } else { 52 });
     let mut tabs = Vec::new();
     if !spec.tabs.is_empty() {
@@ -222,7 +235,7 @@ fn layout(spec: &ListSpec) -> Layout {
                     if large && !spec.paged && row.marks.is_none() {
                         let r = [MARGIN_PX, 0, w - MARGIN_PX, row_px];
                         let right = buttons(r, &row.buttons, width).first().map_or(r[2], |(_, b)| b[0]);
-                        h += DETAIL_PX * (detail_lines(&row.detail, right - r[0]).len() as u32 - 1);
+                        h += DETAIL_PX * (detail_lines(&row.detail, right - r[0], most).len() as u32 - 1);
                     }
                     let r = take(h);
                     if large && !spec.paged && s.rows.len() == 1 && row.marks.is_some() && !row.buttons.is_empty() {
@@ -481,7 +494,9 @@ fn render(spec: &ListSpec, l: &Layout, hover: Option<u32>, pressed: Option<u32>)
             };
             let bottom = if row.marks.is_some() && row.detail.is_empty() { r[3] } else { half };
             c.text_left([left, r[1], text_right, bottom], &row.text, text, colour);
-            let detail = if several { detail_lines(&row.detail, text_right - left) } else { vec![row.detail.as_str()] };
+            let most = if spec.roomy { ROOMY_LINES } else { MOST_LINES };
+            let detail =
+                if several { detail_lines(&row.detail, text_right - left, most) } else { vec![row.detail.as_str()] };
             let high = (r[3] - half) / detail.len() as u32;
             for (i, line) in (0..).zip(detail) {
                 let top = half + i * high;
@@ -805,6 +820,26 @@ mod tests {
             }
             let shown: Vec<_> = labels.iter().map(|l| l.shown.as_str()).collect();
             assert!(shown.join(" ").contains(long), "{shown:?}");
+        }
+    }
+
+    /// The longest message shows whole on a roomy page, also without a space, in the widest letters, or as an address
+    /// between words; accents stay with their letter.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_word_longer_than_a_line_is_broken_and_shows_whole() {
+        let address = format!("Look at https://example.org/{} before you come", "bridge-over-the-canal/".repeat(5));
+        let accents = "a\u{301}\u{302}".repeat(80);
+        for text in ["a".repeat(160), "W".repeat(160), address, accents] {
+            let rows = vec![Row { text: "Sam".into(), detail: text.clone(), ..Default::default() }];
+            let sections = vec![Section { rows, ..Default::default() }];
+            let spec = ListSpec { sections, roomy: true, ..Default::default() };
+            let (_, labels) = crate::menu::audit_rendered_text(|| render(&spec, &layout(&spec), None, None));
+            let shown: Vec<_> = labels.iter().map(|l| l.shown.as_str()).filter(|t| *t != "Sam").collect();
+            assert!(labels.iter().all(|l| l.pixels >= 36. && !l.outside_box), "{labels:?}");
+            assert_eq!(shown.concat().replace(' ', ""), text.replace(' ', ""));
+            assert!(shown.len() > 1 && shown.len() <= ROOMY_LINES, "{shown:?}");
+            assert!(shown.iter().all(|l| !l.starts_with(['\u{301}', '\u{302}'])), "{shown:?}");
         }
     }
 

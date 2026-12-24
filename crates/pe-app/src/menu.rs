@@ -3069,7 +3069,7 @@ mod tests {
         for text in [long, "On my way", long, "Two more minutes"] {
             mail.send(MemberKey([24; 32]), text, crate::net::unix_now() - 90).unwrap();
         }
-        menu.people_page.set_mail(Some(mail));
+        menu.people_page.set_mail(Some(mail.clone()));
         let row = |p: &mut crate::people_page::PeoplePage, label: &str| {
             drop(p.view(&[], None));
             p.button_of(label).unwrap_or_else(|| panic!("no {label}"))
@@ -3089,6 +3089,17 @@ mod tests {
         menu.people_page.undrawn();
         let view = menu.people_page.view(&[], None);
         check(&menu, Some(view), "Messages, writing", 1120, None);
+        // One of theirs without a space in the widest letters, and the page's own line under the messages.
+        let wide = "W".repeat(crate::messages::MOST_CHARS);
+        mail.put(
+            MemberKey([24; 32]),
+            crate::messages::Message::test(false, 1, crate::net::unix_now() - 60, &wide, false),
+        );
+        let delete = row(&mut menu.people_page, "Delete");
+        menu.people_page.press(delete, None);
+        menu.people_page.undrawn();
+        let view = menu.people_page.view(&[], None);
+        check(&menu, Some(view), "Messages, theirs and asked first", 1120, None);
         let _ = std::fs::remove_dir_all(folder);
         menu.section = Section::MyDomain;
         menu.my_domain.hit(&domain, PageHit::Button(crate::mydomain::bid::TAB));
