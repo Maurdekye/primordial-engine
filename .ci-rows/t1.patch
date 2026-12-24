@@ -1,0 +1,905 @@
+diff --git a/crates/pe-mesh/tests/gate_selftest.rs b/crates/pe-mesh/tests/gate_selftest.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..f9c01a4dcbc66d96763eed5d35354f9a054975bc
+--- /dev/null
++++ b/crates/pe-mesh/tests/gate_selftest.rs
+@@ -0,0 +1,36 @@
++//! DIAGNOSTIC, never to land: the landing gate's self-test on this machine, on exactly the tree this file was added to.
++
++const SCRIPT: &str = r#"
++set -eu
++for v in ${!CARGO_@}; do [ $v = CARGO_HOME ] || unset $v; done
++unset RUSTUP_TOOLCHAIN GIT_DIR GIT_INDEX_FILE || :
++top=$(git rev-parse --show-toplevel); cd "$top"
++d=$(mktemp -d)
++export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.invalid GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.invalid
++# The tree without this file, on a first commit that has no gate, in a repository of its own.
++GIT_INDEX_FILE=$d/index git read-tree HEAD
++GIT_INDEX_FILE=$d/index git update-index --force-remove crates/pe-mesh/tests/gate_selftest.rs
++tree=$(GIT_INDEX_FILE=$d/index git write-tree)
++echo "gate_selftest: tree $tree"
++[ "$tree" = 9dfdee33155d920765c3e709d0118aa8a9addeb9 ]
++root=$(echo first | git commit-tree "$(git mktree < /dev/null)")
++commit=$(echo tree | git commit-tree "$tree" -p "$root")
++git init -q -b main "$d/repo"
++git push -q "$d/repo" "$commit:refs/heads/tested"
++cd "$d/repo"
++git checkout -q -B main tested
++git version; cargo -V; python3 -V
++bash scripts/install_gitleaks.sh
++cargo fetch --locked
++s=$(date +%s)
++rc=0; bash scripts/test_gate.sh HEAD || rc=$?
++echo "gate_selftest: ended with $rc after $(( $(date +%s) - s )) s"
++exit $rc
++"#;
++
++#[test]
++#[ignore = "runs the landing gate over a hundred times"]
++fn the_landing_gates_self_test() {
++    let ended = std::process::Command::new("bash").args(["-c", SCRIPT]).status().expect("bash runs");
++    assert!(ended.success(), "the self-test ended with {ended}");
++}
+diff --git a/docs/landing-gates.md b/docs/landing-gates.md
+index d45d2b28396954e528552a599b0cb64b021ebec1..a0dd3a18c0de808d3cd9555db0b9c6f25f2dab12 100644
+--- a/docs/landing-gates.md
++++ b/docs/landing-gates.md
+@@ -115,6 +115,19 @@ and are never built. The secret scan of the whole history finds nothing.
+ * **Before a landing:** `bash scripts/gate.sh --base main <branch>`, with `PE_GATE_WRAP='bash "<team folder>/heavy.sh"'`
+   so that the audit's cargo calls take a build slot. It takes about half a minute, most of it `cargo metadata`
+   and `cargo tree`; nothing is built. Run it in any checkout: it hands over to main's copy of the gate.
++* **The receipt.** When that check passes in full, it leaves a receipt in the common git folder (`pe-gate-receipts/`,
++  `scripts/gate_receipt.py`), and the hook takes it instead of running the same steps again under main's lock.
++  * It covers the secret scan, the native audit, the publication and process checks and the workflow check. Tier 2's state
++    is read again at the landing, since it changes with time, and the NOTE lines for the reviewer come there too.
++  * It counts only for exactly this commit, this base (which the gate's code comes from), these two local files of the
++    publication check and this cargo. If main has moved, or anything differs, the hook checks everything and says why, so
++    check again right before landing.
++  * Only a gate that passed as a whole leaves one: not a failed or aborted run, not a gate somebody is editing, and
++    not one whose wrapper ran no audit (`PE_GATE_WRAP=true`). They are deleted after 7 days.
++  * An audit that didn't run fails the gate, even if its wrapper ended with 0. Only `PE_GATE_WRAP=true` by hand skips
++    it (the push to a CI branch does), and the gate's last line then says so. The hook never accepts that.
++  * It guards against accidents, not against somebody who can write into the git folder. `PE_GATE_RECEIPT=off` before
++    a landing makes the hook check everything.
+ * **Install gitleaks once per clone:** `bash scripts/install_gitleaks.sh`. It puts the pinned binary, checked
+   against the SHA-256 of its archive and of the binary itself, in `.tools/` at the root of the main checkout,
+   which is git-ignored. To move to a newer gitleaks, change the version and all the pins together, and run
+@@ -137,7 +150,8 @@ and are never built. The secret scan of the whole history finds nothing.
+     * `git config --unset core.hooksPath` turns the hook off for the clone and all its worktrees; the installer
+       turns it back on;
+     * `PE_GATE=off` before one git command lets that command through unchecked, a deletion of main included.
+-  * The hook holds main's lock while the gate runs, so it must never wait for a build slot: the main clone has
++  * The hook holds main's lock while the gate runs, so the audit belongs before the landing (the receipt, above), and
++    the hook must never wait for a build slot: the main clone has
+     `git config pe.gate.wrap "nice -n 19"` (idle priority, no slot; the audit builds nothing). Run the check
+     before merging under the build-slot wrapper instead (`PE_GATE_WRAP='bash "<team folder>/heavy.sh"'`).
+   * The hook, its trampoline and the gate put their temporary files (the gate exports the whole tree) in the
+diff --git a/scripts/audit_native.py b/scripts/audit_native.py
+index 5f93cf44684322ac32ed816d856d0783becc1a9b..943b19548d16f1a1890577f163154a4c5e702b84 100644
+--- a/scripts/audit_native.py
++++ b/scripts/audit_native.py
+@@ -53,6 +53,11 @@ Two modes.
+     built on its own, must turn on no forbidden feature, on any of the policy's targets. --policy-only
+     checks the policy alone, with no native audit and no report (the gate's check that a landing which
+     changes the policy meets its own).
++
++Nearly all of its time is waiting for cargo to start, which takes seconds while an anti-cheat driver looks at each new
++program (2026-12-24: 58 minutes under main's lock). So up to AT_ONCE `cargo tree` calls run side by side, each the same
++call as ever, and their answers are read in the same order as if they had run one by one. They share a build folder of
++this run's own, so cargo asks rustc about each target once or a few times and not on every call; nothing is built in it.
+ """
+ 
+ import fnmatch
+@@ -61,6 +66,10 @@ import os
+ import re
+ import subprocess
+ import sys
++import tempfile
++from concurrent.futures import ThreadPoolExecutor
++
++AT_ONCE = 8  # cargo calls side by side
+ 
+ NATIVE_BUILD = {"cc", "gcc", "cmake", "nasm-rs", "cxx-build", "bindgen", "autotools", "embed-resource", "winres",
+                 "winresource"}
+@@ -96,8 +105,11 @@ class GateError(Exception):
+     pass
+ 
+ 
++ENV = None  # what the programs run with; main() names the build folder in it
++
++
+ def run(cmd, cwd=None):
+-    out = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace")
++    out = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace", env=ENV)
+     if out.returncode != 0:
+         raise GateError(f"{' '.join(cmd)} failed (exit {out.returncode}) in {cwd or os.getcwd()}:\n"
+                         + out.stderr.strip()[-3000:])
+@@ -248,6 +260,30 @@ def cargo_tree(root, triple, offline, pkgid=None, edges="normal,build"):
+     return parse_tree(run(cmd, cwd=root))
+ 
+ 
++def cargo_trees(calls):
++    """cargo_tree() for each (arguments, keywords) in calls, side by side: the answers in the order of the calls. If some
++    fail, the error is the first one's in that order."""
++    return [answer(x) for x in side_by_side(lambda c: cargo_tree(*c[0], **c[1]), calls)]
++
++
++def side_by_side(f, items):
++    """f(item) for each item, AT_ONCE at a time, in the items' order: what it returned, or the GateError it raised, which
++    answer() raises once its turn comes."""
++    def one(item):
++        try:
++            return f(item)
++        except GateError as e:
++            return e
++    with ThreadPoolExecutor(AT_ONCE) as pool:
++        return list(pool.map(one, items))
++
++
++def answer(x):
++    if isinstance(x, GateError):
++        raise x
++    return x
++
++
+ # ---------------------------------------------------------------------------------------------
+ # Package facts
+ 
+@@ -402,8 +438,8 @@ def metadata(root, offline):
+     return json.loads(run(cmd, cwd=root))
+ 
+ 
+-def audit_workspace(root, triples, allow, offline, meta=None, ws="."):
+-    """-> {triple: {"rows": [...], "problems": [...]}}"""
++def audit_workspace(root, triples, allow, offline, meta=None, ws=".", whole=None):
++    """-> {triple: {"rows": [...], "problems": [...]}}. whole: the workspace's own cargo_tree() per triple, if already asked."""
+     root = os.path.abspath(root)
+     meta = meta or metadata(root, offline)
+     by_key = {}
+@@ -412,8 +448,8 @@ def audit_workspace(root, triples, allow, offline, meta=None, ws="."):
+     members = [p for p in meta["packages"] if p["id"] in set(meta["workspace_members"])]
+     member_keys = {(p["name"], p["version"]) for p in members}
+     out = {}
+-    for t in triples:
+-        feats, edges, _ = cargo_tree(root, t, offline)
++    whole = [answer(x) for x in whole] if whole else cargo_trees([((root, t, offline), {}) for t in triples])
++    for t, (feats, edges, _) in zip(triples, whole):
+         rows, problems = [], []
+         for key in sorted(feats):
+             cands = by_key.get(key)
+@@ -430,13 +466,11 @@ def audit_workspace(root, triples, allow, offline, meta=None, ws="."):
+             # unified over that crate's graph only, not over the whole workspace.
+             conditional = {(r["name"], r["version"]): r for r in rows if r.get("entry") and
+                            (r["entry"]["with"] or r["entry"]["without"])}
+-            for m in members:
+-                mkey = (m["name"], m["version"])
+-                # A crate built on its own resolves a subset of the workspace's graph, so only the
+-                # crates that reach a conditional package in the whole graph can build it.
+-                if not conditional or not closure([mkey], edges) & set(conditional):
+-                    continue
+-                mf, _, _ = cargo_tree(root, t, offline, pkgid=m["id"])
++            # A crate built on its own resolves a subset of the workspace's graph, so only the
++            # crates that reach a conditional package in the whole graph can build it.
++            alone = [m for m in members if conditional and
++                     closure([(m["name"], m["version"])], edges) & set(conditional)]
++            for m, (mf, _, _) in zip(alone, cargo_trees([((root, t, offline), {"pkgid": m["id"]}) for m in alone])):
+                 for key, r in conditional.items():
+                     if key in mf:
+                         check_condition(r, mf[key], f"{m['name']} built on its own", problems)
+@@ -531,13 +565,14 @@ def rel_of(tree, path):
+ def check_shipped(root, d, meta, policy, offline, problems, shipped_seen):
+     """The feature policy over one workspace: each shipped member, built on its own, on each policy target."""
+     members = [p for p in meta["packages"] if p["id"] in set(meta["workspace_members"])]
+-    for m in members:
+-        if m["name"] not in policy.shipped:
+-            continue
++    shipped = [m for m in members if m["name"] in policy.shipped]
++    trees = iter(cargo_trees([((root, t, offline), {"pkgid": m["id"], "edges": "normal"})
++                              for m in shipped for t in policy.shipped[m["name"]][0]]))
++    for m in shipped:
+         shipped_seen[m["name"]] = d
+         found = {}  # (package, version, feature, policy line) -> targets
+         for t in policy.shipped[m["name"]][0]:
+-            feats, _, _ = cargo_tree(root, t, offline, pkgid=m["id"], edges="normal")
++            feats, _, _ = next(trees)
+             for (name, ver), fs in sorted(feats.items()):
+                 for pattern, feature, reason, where in policy.forbid:
+                     if fnmatch.fnmatchcase(name, pattern) and feature in fs:
+@@ -564,6 +599,14 @@ def check(tree, allow, offline, md, policy=None, policy_only=False):
+     roots = [r for r in manifests if info[r]["ws"]] + \
+         [r for r in manifests if not info[r]["ws"] and info[r]["pkg"] and info[r]["lock"]]
+     problems, covered, results, skipped, shipped_seen, stale = [], set(), [], [], {}, []
++    # Every workspace is asked about below in any case, so cargo's first answers for all of them come side by side. An
++    # error waits here until its workspace's turn.
++    first = [r for r in roots if info[r]["ws"] and info[r]["lock"] and not allow.excluded(info[r]["dir"])]
++    folder = {r: os.path.abspath(os.path.join(tree, info[r]["dir"])) for r in first}
++    metas = dict(zip(first, side_by_side(lambda r: metadata(folder[r], offline), first)))
++    asks = [(r, t) for r in first if not policy_only and not isinstance(metas[r], GateError)
++            for t in allow.targets_for(info[r]["dir"])]
++    wholes = dict(zip(asks, side_by_side(lambda a: cargo_tree(folder[a[0]], a[1], offline), asks)))
+     for rel in roots:
+         # With a stale lock file, what its workspace covers isn't known: a crate with only its own lock may be part of it.
+         if not info[rel]["ws"] and (stale or os.path.normcase(rel).replace(os.sep, "/") in covered):
+@@ -578,7 +621,7 @@ def check(tree, allow, offline, md, policy=None, policy_only=False):
+             problems.append(f"{d}: a workspace without a committed Cargo.lock (the gate audits locked graphs)")
+             continue
+         try:
+-            meta = metadata(root, offline)
++            meta = answer(metas[rel]) if rel in metas else metadata(root, offline)
+         except GateError as e:
+             if STALE_LOCK not in str(e):
+                 raise
+@@ -591,7 +634,8 @@ def check(tree, allow, offline, md, policy=None, policy_only=False):
+             if p["source"] is None:
+                 covered.add(rel_of(tree, p["manifest_path"]))
+         triples = allow.targets_for(d)
+-        res = {} if policy_only else audit_workspace(root, triples, allow, offline, meta=meta, ws=d)
++        res = {} if policy_only else audit_workspace(root, triples, allow, offline, meta=meta, ws=d,
++                                                     whole=[wholes[rel, t] for t in triples] if rel in metas else None)
+         if not policy_only:
+             results.append((d, triples, res))
+         if policy:
+@@ -714,7 +758,13 @@ def report(dirs, triples, allow, offline, md):
+ 
+ 
+ def main():
+-    args = sys.argv[1:]
++    global ENV
++    with tempfile.TemporaryDirectory(prefix="pe-audit-", ignore_cleanup_errors=True) as build:
++        ENV = {**os.environ, "CARGO_TARGET_DIR": build}
++        return audit(sys.argv[1:])
++
++
++def audit(args):
+     triples, dirs, md, allow_path, tree, mode, offline, policy_path = [], [], None, None, None, "report", False, None
+     policy_only = False
+     i = 0
+diff --git a/scripts/gate.sh b/scripts/gate.sh
+index ed2e56447d2f2f28ad39942c681732595d341a0c..8bb13f10623af6f71d7f7bccb59b28e26b42238d 100755
+--- a/scripts/gate.sh
++++ b/scripts/gate.sh
+@@ -34,7 +34,8 @@
+ #      their reasons): each shipped crate, built on its own, must turn on no forbidden feature. A landing that
+ #      changes the policy must also meet the new one, which judges the landings after it. For this step the
+ #      export's cargo and rustup configuration files are the base's (a committed .cargo/config.toml can name a
+-#      program for cargo to run);
++#      program for cargo to run). An audit that didn't run fails the gate, unless PE_GATE_WRAP=true asks for that
++#      by hand;
+ #   4. publication check (scripts/publish_check.sh), when this clone names its term file: the tree of <rev>,
+ #      and, blocking, the added lines and messages of <base>..<rev> (identities are left to the publishing step,
+ #      which maps them). The terms are local files that must never be published, so hosted CI skips this step;
+@@ -52,6 +53,9 @@
+ #   6. workflow check: scripts/workflow_check.py over the export's .github/workflows/*.yml. Every `run: |` block
+ #      must parse (bash -n), and no line may hold a backslash-n followed by indentation, a line continuation an
+ #      edit wrote as two characters (release.yml, 2026-12-01). Seconds, no network.
++# A gate that passed in full with --base leaves a receipt in the common git folder (scripts/gate_receipt.py). The hook, which
++# holds main's lock, takes a receipt for exactly this commit, base, term files and cargo in place of every step but 5, whose
++# answer can change. Without one, or with any difference, it runs them all.
+ # Every git command runs with in-tree attributes off (GIT_ATTR_SOURCE is the empty tree), so a committed
+ # .gitattributes can't change what a scan reads.
+ #
+@@ -63,7 +67,8 @@
+ # allowlist; default: git config pe.gate.terms and pe.gate.allow), PE_GATE_TIER2 (on, note or off: step 5;
+ # default: git config pe.gate.tier2, else off), PE_GATE_GHTOKEN (a file outside any repository holding a GitHub
+ # token, for step 5; default: git config pe.gate.ghtoken, else none; a missing or empty file means no token, and
+-# the token is never printed). git config pe.gate.tmpdir names a folder for its temporary files
++# the token is never printed), PE_GATE_RECEIPT (use: a receipt counts, above; the hook sets it unless it is set
++# already, and anything else means every step runs). git config pe.gate.tmpdir names a folder for its temporary files
+ # (it exports the whole tree there), as an absolute path, when that folder exists; else TMPDIR's is used.
+ set -u
+ die() { echo "gate: ERROR: $*" >&2; exit 2; }
+@@ -133,7 +138,9 @@ case "$(uname -m)" in
+   aarch64|arm64) glarch=arm64 ;;
+   *) die "unsupported CPU $(uname -m)" ;;
+ esac
+-native() { if [ "$win" = 1 ]; then cygpath -m "$1"; else printf '%s' "$1"; fi; }
++native() {  # a path as Windows programs take it. No cygpath for one that is so already: a start can take seconds
++  case $win:$1 in 0:* | 1:[A-Za-z]:/*) printf '%s' "$1" ;; *) cygpath -m "$1" ;; esac
++}
+ py=${PE_PYTHON:-}
+ if [ -z "$py" ]; then
+   if [ "$win" = 1 ]; then py=python; else py=$(command -v python3 || command -v python) || die "no python3"; fi
+@@ -142,9 +149,106 @@ fi
+ tmp=$(mktemp -d) || die "no temporary folder"
+ trap 'rm -rf "$tmp"' EXIT
+ 
+-# The gate's code files, from $code.
+ c="$tmp/code"
+ mkdir -p "$c/scripts"
++terms=${PE_PUBLISH_TERMS:-$(git config --get pe.gate.terms 2> /dev/null)}
++allowf=${PE_PUBLISH_ALLOW:-$(git config --get pe.gate.allow 2> /dev/null)}
++tier2() {  # the file that explains red runs (step 5); sets fail
++  t2=${PE_GATE_TIER2:-$(git config --get pe.gate.tier2 2> /dev/null)}
++  case ${t2:-off} in
++    on|note)
++      if ! G show "$code:scripts/ci_status.py" > "$c/scripts/ci_status.py" 2> /dev/null; then
++        echo "gate: NOTE: ${code:0:10} has no scripts/ci_status.py; tier 2's state not checked"
++      else
++        t0=$(date +%s)
++        # Each finished run's verdict is kept in the clone's git folder, which its worktrees share, so a check reads
++        # only the listing for a run already judged: GitHub allows 60 calls an hour (coordinator). A
++        # token file raises that to the token's 5,000; ci_status.py reads the file itself and never prints the token.
++        tok=${PE_GATE_GHTOKEN:-$(git config --get pe.gate.ghtoken 2> /dev/null)}
++        "$py" -I "$(native "$c/scripts/ci_status.py")" ${tok:+--token-file "$(native "$tok")"} \
++          --check "$(native "$1")" \
++          --cache "$(native "$gitdir/pe-tier2-verdicts.json")" > "$tmp/tier2.log" 2>&1
++        r=$?
++        dt=$(( $(date +%s) - t0 ))
++        msg=$(sed 's/^ci_status: //' "$tmp/tier2.log" | tail -1)
++        # Exit 1 is a red run only with ci_status's own words for it: Python exits 1 on a crash too.
++        [ $r = 1 ] && ! grep -q '^ci_status: tier 2 RED: ' "$tmp/tier2.log" && r=4
++        case $r in
++          0) echo "gate: tier 2: $msg ($dt s)" ;;
++          1) if [ "$t2" = on ]; then
++               echo "gate: $msg"
++               echo "gate:   fix it, or add '<run id> -- <reason>' to scripts/tier2_explained.txt (decision C7; WS-ci triages)"
++               fail=1
++             else
++               echo "gate: NOTE: $msg"
++               echo "gate:   not blocking yet: pe.gate.tier2 is note until the first four-platform run is green or explained"
++             fi ;;
++          3) echo "gate: NOTE: tier 2's state is unknown ($msg; $dt s); not blocking" ;;
++          *) echo "gate: NOTE: tier 2's check failed (exit $r; $dt s); not blocking:"
++             sed 's/^/gate:   /' "$tmp/tier2.log" | tail -5 ;;
++        esac
++      fi ;;
++    off) ;;
++    *) die "pe.gate.tier2 (or PE_GATE_TIER2) is '$t2'; it must be on, note or off" ;;
++  esac
++}
++notes() {  # what this landing changes that its reviewer has to approve: said by hand and at the landing
++  if [ -n "$bsha" ]; then
++    allowd=$(G diff --name-only "$bsha" "$sha" -- .gitleaks.toml scripts/native_allow.txt scripts/tier2_explained.txt)
++    coded=$(G diff --name-only "$bsha" "$sha" -- scripts/gate.sh scripts/audit_native.py scripts/install_gitleaks.sh \
++      scripts/install_gate_hook.sh scripts/hooks scripts/publish_check.sh scripts/publish_history.py \
++      scripts/publish_allow.py scripts/feature_policy.txt scripts/gate_receipt.py scripts/ci_status.py .github/workflows \
++      ':(glob,icase)**/.cargo/config' ':(glob,icase)**/.cargo/config.toml' \
++      ':(glob,icase)**/rust-toolchain' ':(glob,icase)**/rust-toolchain.toml')
++    if [ -n "$allowd" ]; then
++      echo "gate: NOTE: this landing changes the gate's allow files, which apply to it; its reviewer approves these lines:"
++      echo "$allowd" | sed 's/^/gate:   /;s/\.gitleaks\.toml$/.gitleaks.toml (its [[allowlists]] entries apply now; any other change from the next landing)/'
++    fi
++    if [ -n "$coded" ] && [ "$code" = "$bsha" ]; then
++      echo "gate: NOTE: this landing changes the gate's code; it is judged by the base's, the change applies from the next landing (hosted CI runs the landing's workflow at once), and its reviewer approves it:"
++      echo "$coded" | sed 's/^/gate:   /'
++    elif [ -n "$coded" ]; then
++      echo "gate: NOTE: this landing changes the gate's code, which judges it (the base has none); its reviewer approves it:"
++      echo "$coded" | sed 's/^/gate:   /'
++    fi
++    # The release's publication guard: the asset scan, its public stems, the two pin lists whose files it trusts,
++    # kit_toolchain.py (which files are checked against the pins) and release.yml (the flags the scan is given).
++    guardd=$(G diff --name-only "$bsha" "$sha" -- scripts/release/assetscan.py scripts/release/assetscan-public.txt \
++      scripts/release/deps.txt scripts/friend-kit/toolchain.sha256 scripts/release/release.sh \
++      scripts/friend-kit/kit_toolchain.py .github/workflows/release.yml)
++    if [ -n "$guardd" ]; then
++      echo "gate: NOTE: this landing changes the release's publication guard (the asset scan or the pins it trusts); its reviewer approves it as a scan change:"
++      echo "$guardd" | sed 's/^/gate:   /'
++    fi
++  fi
++}
++# The receipt of a gate that already passed for exactly this commit on this base (scripts/gate_receipt.py). It stands for
++# every step but tier 2's state, which can change from one minute to the next.
++G show "$code:scripts/gate_receipt.py" > "$c/scripts/gate_receipt.py" 2> /dev/null || rm -f "$c/scripts/gate_receipt.py"
++receipt() {  # start, check or write
++  echo "there is no base whose gate could vouch for it" > "$tmp/receipt.out"
++  [ -n "$bsha" ] && [ "$code" = "$bsha" ] || return 1
++  echo "${code:0:10} has no scripts/gate_receipt.py" > "$tmp/receipt.out"
++  [ -f "$c/scripts/gate_receipt.py" ] &&
++    "$py" -I "$(native "$c/scripts/gate_receipt.py")" "$1" "$(native "$gitdir")" "$sha" "$bsha" "$(native "$0")" \
++      "$(native "$tmp")" "${terms:+$(native "$terms")}" "${allowf:+$(native "$allowf")}" > "$tmp/receipt.out" 2>&1
++}
++if [ "${PE_GATE_RECEIPT:-}" = use ]; then
++  if receipt check; then
++    echo "gate: ${sha:0:10} on ${bsha:0:10}: PASS by its receipt ($(sed 's/^gate_receipt: //' "$tmp/receipt.out")) for the secret scan, the native audit, the publication and process checks and the workflow check"
++    notes
++    G show "$sha:scripts/tier2_explained.txt" > "$tmp/explained.txt" 2> /dev/null
++    fail=0; tier2 "$tmp/explained.txt"
++    [ $fail = 0 ] || { echo "gate: FAIL for ${sha:0:10}: not landable (above)"; exit 1; }
++    echo "gate: PASS for ${sha:0:10}"; exit 0
++  fi
++  echo "gate: NOTE: no receipt ($(tail -1 "$tmp/receipt.out" 2> /dev/null | sed 's/^gate_receipt: //')), so every check runs now, with main's lock held"
++  echo "gate:   scripts/gate.sh --base main <commit>, run right before the landing, leaves one"
++elif [ -z "${PE_GATE_RECEIPT:-}" ] && [ "${PE_GATE_WRAP:-}" != true ]; then
++  receipt start   # what this gate checks with, noted before it does; if it can't, `write` says why
++fi
++
++# The gate's code files, from $code.
+ for f in scripts/audit_native.py scripts/install_gitleaks.sh .gitleaks.toml; do
+   G show "$code:$f" > "$c/$f" 2> /dev/null || die "${code:0:10} has no $f; the gate needs it"
+ done
+@@ -262,34 +366,7 @@ echo "gate: checking ${sha:0:10}$([ "$name" = "$sha" ] || echo " ($name)") with
+ if [ -n "$bsha" ] && [ "$code" = "$sha" ]; then
+   echo "gate: NOTE: the base ${bsha:0:10} has no gate yet, so this landing is judged by its own code"
+ fi
+-if [ -n "$bsha" ]; then
+-  allowd=$(G diff --name-only "$bsha" "$sha" -- .gitleaks.toml scripts/native_allow.txt scripts/tier2_explained.txt)
+-  coded=$(G diff --name-only "$bsha" "$sha" -- scripts/gate.sh scripts/audit_native.py scripts/install_gitleaks.sh \
+-    scripts/install_gate_hook.sh scripts/hooks scripts/publish_check.sh scripts/publish_history.py \
+-    scripts/publish_allow.py scripts/feature_policy.txt scripts/ci_status.py .github/workflows \
+-    ':(glob,icase)**/.cargo/config' ':(glob,icase)**/.cargo/config.toml' \
+-    ':(glob,icase)**/rust-toolchain' ':(glob,icase)**/rust-toolchain.toml')
+-  if [ -n "$allowd" ]; then
+-    echo "gate: NOTE: this landing changes the gate's allow files, which apply to it; its reviewer approves these lines:"
+-    echo "$allowd" | sed 's/^/gate:   /;s/\.gitleaks\.toml$/.gitleaks.toml (its [[allowlists]] entries apply now; any other change from the next landing)/'
+-  fi
+-  if [ -n "$coded" ] && [ "$code" = "$bsha" ]; then
+-    echo "gate: NOTE: this landing changes the gate's code; it is judged by the base's, the change applies from the next landing (hosted CI runs the landing's workflow at once), and its reviewer approves it:"
+-    echo "$coded" | sed 's/^/gate:   /'
+-  elif [ -n "$coded" ]; then
+-    echo "gate: NOTE: this landing changes the gate's code, which judges it (the base has none); its reviewer approves it:"
+-    echo "$coded" | sed 's/^/gate:   /'
+-  fi
+-  # The release's publication guard: the asset scan, its public stems, the two pin lists whose files it trusts,
+-  # kit_toolchain.py (which files are checked against the pins) and release.yml (the flags the scan is given).
+-  guardd=$(G diff --name-only "$bsha" "$sha" -- scripts/release/assetscan.py scripts/release/assetscan-public.txt \
+-    scripts/release/deps.txt scripts/friend-kit/toolchain.sha256 scripts/release/release.sh \
+-    scripts/friend-kit/kit_toolchain.py .github/workflows/release.yml)
+-  if [ -n "$guardd" ]; then
+-    echo "gate: NOTE: this landing changes the release's publication guard (the asset scan or the pins it trusts); its reviewer approves it as a scan change:"
+-    echo "$guardd" | sed 's/^/gate:   /'
+-  fi
+-fi
++notes
+ 
+ fail=0
+ # 2. The secret scan. Exit 3 means leaks; anything else but 0 is an error.
+@@ -474,13 +551,28 @@ else
+ fi
+ wrap=()
+ if [ -n "${PE_GATE_WRAP:-}" ]; then eval "wrap=($PE_GATE_WRAP)"; fi
++# A wrapper can end with 0 without having run anything, so each run below must also show the audit's own last line. Only
++# somebody who asks for it by hand gets by without the audit (PE_GATE_WRAP=true, as ci_push.sh does), and the gate's last
++# line then says so. The hook, which always sets PE_GATE_RECEIPT, never does: nothing lands unaudited.
++not_run() {  # what didn't run
++  if [ "${PE_GATE_WRAP:-}" = true ] && [ -z "${PE_GATE_RECEIPT:-}" ]; then
++    audited=no; echo "gate: NOTE: $1 NOT RUN, as PE_GATE_WRAP=true asks"
++  else
++    echo "gate: $1 FAIL: it did NOT RUN; PE_GATE_WRAP (git config pe.gate.wrap for the hook) ended with 0 without it"; fail=1
++  fi
++}
++audited=ran
+ ${wrap[@]+"${wrap[@]}"} "$py" -I "$(native "$c/scripts/audit_native.py")" --check --tree "$(native "$x")" \
+   --allow "$(native "$x/scripts/native_allow.txt")" ${pol[@]+"${pol[@]}"} --md "$(native "$tmp/native-audit.md")" \
+   > "$tmp/native.out" 2>&1
+ rc=$?
+ grep -E "^audit_native: (FAIL|PASS|ERROR|note)" "$tmp/native.out" | sed 's/^/gate: /'
+ case $rc in
+-  0) echo "gate: native audit PASS" ;;
++  0) if grep -q "^audit_native: PASS, 100% Rust under D1: [1-9]" "$tmp/native.out"; then
++       echo "gate: native audit PASS"
++     else
++       not_run "native audit"
++     fi ;;
+   1) echo "gate: native audit FAIL"; fail=1 ;;
+   *) tail -20 "$tmp/native.out" | sed 's/^/gate:   /'; die "the native audit could not run (exit $rc)" ;;
+ esac
+@@ -507,8 +599,10 @@ elif [ -n "$ownpol" ] && [ "$ownpol" != "$basepol" ]; then
+   else
+     tail -12 "$tmp/policy.out"
+   fi | sed "s|$(native "$x")/||g;s/^/gate:   /"
+-  if [ $rc = 0 ]; then
++  if [ $rc = 0 ] && grep -q "^audit_native: PASS, the feature policy holds: " "$tmp/policy.out"; then
+     echo "gate: the landing's own feature policy PASS"
++  elif [ $rc = 0 ]; then
++    not_run "the landing's own feature policy"
+   else
+     echo "gate: the landing's own feature policy FAIL (exit $rc)"; fail=1
+   fi
+@@ -516,8 +610,6 @@ fi
+ 
+ # 4. The publication check, against this repository's objects, with the base's check scripts, run from a folder
+ #    that holds only them.
+-terms=${PE_PUBLISH_TERMS:-$(git config --get pe.gate.terms 2> /dev/null)}
+-allowf=${PE_PUBLISH_ALLOW:-$(git config --get pe.gate.allow 2> /dev/null)}
+ if [ -z "$terms" ]; then
+   echo "gate: publication check skipped: no term file (git config pe.gate.terms; hosted CI has none)"
+ else
+@@ -565,43 +657,7 @@ fi
+ 
+ # 5. Tier 2's state (C7): a red hosted run blocks the next landing until it is fixed or explained. ci_status.py
+ #    gives up after 20 s in all, so the hook never waits on GitHub for longer while git holds main's locks.
+-t2=${PE_GATE_TIER2:-$(git config --get pe.gate.tier2 2> /dev/null)}
+-case ${t2:-off} in
+-  on|note)
+-    if ! G show "$code:scripts/ci_status.py" > "$c/scripts/ci_status.py" 2> /dev/null; then
+-      echo "gate: NOTE: ${code:0:10} has no scripts/ci_status.py; tier 2's state not checked"
+-    else
+-      t0=$(date +%s)
+-      # Each finished run's verdict is kept in the clone's git folder, which its worktrees share, so a check reads
+-      # only the listing for a run already judged: GitHub allows 60 calls an hour (coordinator). A
+-      # token file raises that to the token's 5,000; ci_status.py reads the file itself and never prints the token.
+-      tok=${PE_GATE_GHTOKEN:-$(git config --get pe.gate.ghtoken 2> /dev/null)}
+-      "$py" -I "$(native "$c/scripts/ci_status.py")" ${tok:+--token-file "$(native "$tok")"} \
+-        --check "$(native "$x/scripts/tier2_explained.txt")" \
+-        --cache "$(native "$gitdir/pe-tier2-verdicts.json")" > "$tmp/tier2.log" 2>&1
+-      r=$?
+-      dt=$(( $(date +%s) - t0 ))
+-      msg=$(sed 's/^ci_status: //' "$tmp/tier2.log" | tail -1)
+-      # Exit 1 is a red run only with ci_status's own words for it: Python exits 1 on a crash too.
+-      [ $r = 1 ] && ! grep -q '^ci_status: tier 2 RED: ' "$tmp/tier2.log" && r=4
+-      case $r in
+-        0) echo "gate: tier 2: $msg ($dt s)" ;;
+-        1) if [ "$t2" = on ]; then
+-             echo "gate: $msg"
+-             echo "gate:   fix it, or add '<run id> -- <reason>' to scripts/tier2_explained.txt (decision C7; WS-ci triages)"
+-             fail=1
+-           else
+-             echo "gate: NOTE: $msg"
+-             echo "gate:   not blocking yet: pe.gate.tier2 is note until the first four-platform run is green or explained"
+-           fi ;;
+-        3) echo "gate: NOTE: tier 2's state is unknown ($msg; $dt s); not blocking" ;;
+-        *) echo "gate: NOTE: tier 2's check failed (exit $r; $dt s); not blocking:"
+-           sed 's/^/gate:   /' "$tmp/tier2.log" | tail -5 ;;
+-      esac
+-    fi ;;
+-  off) ;;
+-  *) die "pe.gate.tier2 (or PE_GATE_TIER2) is '$t2'; it must be on, note or off" ;;
+-esac
++tier2 "$x/scripts/tier2_explained.txt"
+ 
+ # 6. The workflows' shell: each `run: |` block parses, and no continuation was written as a backslash-n
+ #    (scripts/workflow_check.py, the code's copy, over the export's workflow files).
+@@ -657,4 +713,11 @@ if [ "$fail" != 0 ]; then
+   echo "gate:   a workflow check finding has no exception: fix the workflow's run block)"
+   exit 1
+ fi
+-echo "gate: PASS for ${sha:0:10}"
++if [ $audited = ran ] && [ -n "$bsha" ] && [ -z "${PE_GATE_RECEIPT:-}" ]; then
++  receipt write || echo "gate: NOTE: no receipt left for the hook, which will check everything again: $(tail -1 "$tmp/receipt.out" 2> /dev/null | sed 's/^gate_receipt: //')"
++fi
++if [ $audited = no ]; then
++  echo "gate: PASS for ${sha:0:10} EXCEPT the native audit, which did not run"
++else
++  echo "gate: PASS for ${sha:0:10}"
++fi
+diff --git a/scripts/gate_receipt.py b/scripts/gate_receipt.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..2f93b84161137eed25648e5743a6a4d98a3a3fce
+--- /dev/null
++++ b/scripts/gate_receipt.py
+@@ -0,0 +1,150 @@
++"""The landing gate's receipt: the hook accepts a gate that already passed, and holds main's lock for a short time only.
++
++The gate starts hundreds of small programs, and while a start takes seconds (when the PC is busy) that adds up: on 2026-12-24
++one landing held main's lock for 58 minutes, and nobody else could land. So scripts/gate.sh, run by hand before the landing,
++leaves a receipt once it has passed in full, and the hook (scripts/hooks/reference-transaction) takes it instead of running
++the same steps again. Only tier 2's state is read again at the landing, since it changes with time.
++
++    python -I scripts/gate_receipt.py start|check|write <git folder> <commit> <base> <the running gate.sh> \\
++        <temporary folder> <term file> <allowlist>          (an empty argument: the clone names no such file)
++
++What the other steps answer depends on the commit, on its base (which all of the gate's code and rules come from), on the two
++local files of the publication check, and on cargo. A receipt is the text that receipt() builds from these, and counts only
++when the file holds exactly that text, byte for byte: the two commits, the content of gate.sh and of the two local files, the
++cargo that answers (its version, the configuration in its home folder and in those above the export, and the variables that
++change what it picks). `check` builds the text again from what is there now, so any difference means no receipt: another
++commit, another base, a new term, a rustup update, a file cut short. The running gate.sh must be the base's own, so that a
++gate somebody is editing leaves none.
++
++gate.sh calls `start` before its first step, which keeps the text in the gate's temporary folder, and `write` as the last
++thing before it says PASS. There is no receipt if the text has changed by then (somebody added a term meanwhile), nor after a
++failure in any step, nor if the audit didn't run (PE_GATE_WRAP=true). The file is written under another name and renamed, so
++an aborted run leaves nothing that `check` would read.
++
++This guards against accidents. Whoever can write into the git folder can also write a receipt, as they can use PE_GATE=off.
++
++Exit 0: the text is kept (start), the receipt counts (check), or it is written (write). 1: it doesn't, or can't be; the last line says why.
++"""
++
++import hashlib
++import os
++import subprocess
++import sys
++import tempfile
++import time
++
++FOLDER = "pe-gate-receipts"       # in the common git folder, which a clone's worktrees share
++KEEP_DAYS = 7                     # older ones are deleted at the next write
++TOOLCHAIN = ("rust-toolchain", "rust-toolchain.toml")
++
++
++class NoReceipt(Exception):
++    pass
++
++
++def blob(path):
++    """The file's git object id, as `git hash-object --no-filters` gives it; "none" if there is no such file."""
++    try:
++        with open(path, "rb") as f:
++            data = f.read()
++    except FileNotFoundError:
++        return "none"
++    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
++
++
++def local(name, path):
++    """The line for a file that no commit holds; there is no receipt without a file that the clone names."""
++    held = blob(path) if path else "not named here"
++    if held == "none":
++        raise NoReceipt(f"the {name} doesn't exist")
++    return f"{name}: {held}"
++
++
++def ask(cmd, cwd=None):
++    r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace")
++    if r.returncode != 0:
++        raise NoReceipt(f"`{' '.join(cmd)}` failed: {r.stderr.strip()[-200:]}")
++    return r.stdout.strip()
++
++
++def receipt(gitdir, commit, base, gate, tmp, terms, allow):
++    git = ["git", f"--git-dir={gitdir}"]
++    held = {}
++    for line in ask([*git, "ls-tree", "--full-tree", base, "--", "scripts/gate.sh", *TOOLCHAIN]).splitlines():
++        meta, name = line.split("\t", 1)
++        held[name] = meta.split(" ")[2]
++    mine = blob(gate)
++    if mine != held.get("scripts/gate.sh"):
++        raise NoReceipt(f"the running gate.sh isn't the one of the base {base[:10]}")
++    lines = ["The landing gate passed in full (scripts/gate_receipt.py).", f"commit {commit}", f"base {base}", f"gate.sh {mine}",
++             local("term file", terms), local("allowlist", allow)]
++    # The cargo that the base's rust-toolchain file picks, as in the audit, asked in a folder beside the export's.
++    with tempfile.TemporaryDirectory(dir=tmp) as here:
++        for name in TOOLCHAIN:
++            if name in held:
++                with open(os.path.join(here, name), "w", encoding="utf-8", newline="\n") as f:
++                    f.write(ask([*git, "cat-file", "blob", held[name]]) + "\n")
++        lines += ["cargo: " + line for line in ask(["cargo", "-Vv"], here).splitlines()]
++    home = os.environ.get("CARGO_HOME") or os.path.join(os.path.expanduser("~"), ".cargo")
++    lines += [f"cargo home {name} {blob(os.path.join(home, name))}" for name in ("config", "config.toml")]
++    # Cargo also reads the configuration of every folder above, and these variables can change what it picks for a target.
++    above = os.path.abspath(tmp)
++    while True:
++        found = [blob(os.path.join(above, ".cargo", name)) for name in ("config", "config.toml")]
++        lines += [f"cargo configuration above {b}" for b in found if b != "none"]
++        if os.path.dirname(above) == above:
++            break
++        above = os.path.dirname(above)
++    lines += [f"{k}={os.environ[k]!r}" for k in sorted(os.environ)
++              if k.endswith("RUSTFLAGS") or k in ("RUSTC", "CARGO_BUILD_RUSTC", "CARGO_BUILD_TARGET")]
++    return ("\n".join(lines) + "\nend\n").encode()
++
++
++def write(folder, name, text):
++    os.makedirs(folder, exist_ok=True)
++    for old in os.listdir(folder):
++        path = os.path.join(folder, old)
++        if time.time() - os.path.getmtime(path) > KEEP_DAYS * 86400:
++            os.remove(path)
++    part = os.path.join(folder, f"{name}.{os.getpid()}.part")
++    with open(part, "wb") as f:
++        f.write(text)
++        f.flush()
++        os.fsync(f.fileno())
++    os.replace(part, os.path.join(folder, name))
++
++
++def main(what, gitdir, commit, base, gate, tmp, terms, allow):
++    folder, name = os.path.join(gitdir, FOLDER), f"{commit}-{base}"
++    path = os.path.join(folder, name)
++    if what == "check" and not os.path.isfile(path):   # before anything is started
++        raise NoReceipt("none for this commit on this base")
++    text = receipt(gitdir, commit, base, gate, tmp, terms, allow)
++    first = os.path.join(tmp, "receipt.start")
++    if what == "start":
++        with open(first, "wb") as f:
++            f.write(text)
++        return "started"
++    if what == "write":
++        with open(first, "rb") as f:
++            if f.read() != text:
++                raise NoReceipt("what the gate checks with changed while it ran")
++        write(folder, name, text)
++        return f"written for {commit[:10]} on {base[:10]}"
++    with open(path, "rb") as f:
++        held = f.read()
++    if held != text:
++        now, then = text.decode().splitlines(), held.decode("utf-8", "replace").splitlines()
++        differs = next((a for a, b in zip(now, then) if a != b), "its length")
++        raise NoReceipt(f"the one for this commit on this base doesn't hold any more (now: {differs})")
++    return time.strftime("written %Y-%m-%dT%H:%M:%SZ", time.gmtime(os.path.getmtime(path)))
++
++
++if __name__ == "__main__":
++    if len(sys.argv) != 9 or sys.argv[1] not in ("start", "check", "write"):
++        sys.exit("usage: gate_receipt.py start|check|write <git folder> <commit> <base> <gate.sh> <temporary folder> <term file> <allowlist>")
++    try:
++        print("gate_receipt: " + main(*sys.argv[1:]))
++    except (NoReceipt, OSError) as e:
++        print(f"gate_receipt: {e}")
++        sys.exit(1)
+diff --git a/scripts/hooks/reference-transaction b/scripts/hooks/reference-transaction
+index b92c8135ec574c3ad09cfc60a217663d988bf443..b2054bd907e1edf5671a92123dae0c40237c605e 100755
+--- a/scripts/hooks/reference-transaction
++++ b/scripts/hooks/reference-transaction
+@@ -16,12 +16,15 @@
+ # for a forced update (update-ref without an old value, branch -f), which would read as main being created.
+ #   PE_GATE=off                      lets one command through unchecked, a deletion of main included, in an
+ #                                    emergency only; report it to the coordinator in the same turn
++#   PE_GATE_RECEIPT=off              checks in full, also where the check before the landing left a receipt for exactly
++#                                    this commit on this base (scripts/gate_receipt.py)
+ #   git config pe.gate.wrap '<cmd>'  runs the audit's cargo calls under <cmd>; never a build-slot wrapper, since
+ #                                    git holds main's lock meanwhile (the main clone has "nice -n 19")
+ #   git config pe.gate.tmpdir <dir>  puts the hook's and the gate's temporary files in <dir>, an absolute path to a
+ #                                    folder that exists (on Windows written S:/like/this), not TMPDIR's: the main
+ #                                    clone keeps them off C:
+-# Check a branch before merging it, so a refusal is rare: bash scripts/gate.sh --base main <branch>
++# Check a branch right before merging it: bash scripts/gate.sh --base main <branch>. A refusal is rare then, and the
++# hook takes that check's receipt for all but tier 2's state, so it holds main's lock for a short time only.
+ 
+ if [ "$1" != prepared ]; then
+   while read -r _; do :; done
+@@ -81,5 +84,5 @@ git show "$from:scripts/gate.sh" > "$tmp/gate.sh" 2> /dev/null ||
+ wrap=$(git config --get pe.gate.wrap) || wrap=
+ short() { printf '%s' "$1" | cut -c1-10; }
+ echo "gate (hook): main $(short "$old")..$(short "$new"): running the landing gate, its code as of $(short "$from")" >&2
+-PE_GATE_WRAP=$wrap PE_GATE_CODE=$from bash "$tmp/gate.sh" $base "$new" >&2 || refuse "the gate did not pass (above)"
++PE_GATE_RECEIPT=${PE_GATE_RECEIPT:-use} PE_GATE_WRAP=$wrap PE_GATE_CODE=$from bash "$tmp/gate.sh" $base "$new" >&2 || refuse "the gate did not pass (above)"
+ exit 0
+diff --git a/scripts/test_gate.sh b/scripts/test_gate.sh
+index 0b9209433a56b5876eba9fe14930104542a7fac5..2f067e33328503dc15705b5f434b0de17164af57 100755
+--- a/scripts/test_gate.sh
++++ b/scripts/test_gate.sh
+@@ -1200,6 +1200,162 @@ sed -i '0,/^set -u$/s//set -u\nexit 0/' "$R/scripts/gate.sh"; printf 'aws_secret
+ g checkout -q main
+ hk() { git -C "$R" -c user.name="gate test" -c user.email="gate-test@example.invalid" "$@"; }
+ [ -n "${PE_GATE_WRAP:-}" ] && git -C "$R" config pe.gate.wrap "$PE_GATE_WRAP"
++# 28. The gate's receipt (scripts/gate_receipt.py). A gate that passed by hand lets the hook skip every step but tier 2's
++#     state. The hook's wrapper here notes that an audit was asked for, and fails it, so a landing gets in only by its
++#     receipt. With anything different it must check: another commit, another base, another cargo or gate, another term or
++#     allowlist, a receipt cut short or only half put in place, PE_GATE_RECEIPT=off. And no receipt comes from a gate that
++#     failed, was killed or ran no audit, nor from a gate.sh that isn't the base's. A landing whose audit didn't run is refused.
++rdir="$R/.git/pe-gate-receipts"
++r_ok() { pass=$((pass + 1)); echo "test_gate: ok   $1"; }
++r_bad() { bad=$((bad + 1)); echo "test_gate: BAD  $1"; sed 's/^/    /' "$2"; }
++for b in r1 r2; do g checkout -q -b $b "$sha"; echo "$b" > "$R/$b.txt"; commit -m "receipt test $b"; done
++g checkout -q -b r-on-r1 r1; echo 3 > "$R/r3.txt"; commit -m "receipt test on r1"
++g checkout -q main
++r1=$(g rev-parse r1) r2=$(g rev-parse r2)
++printf '#!/bin/sh\n: > "%s"\nexit 3\n' "$tmp/audit-asked" > "$tmp/no-audit.sh"
++printf '#!/bin/sh\necho "audit_native: PASS, 100%% Rust under D1: 1 workspace(s), planted"\n' > "$tmp/says-pass.sh"
++printf '#!/bin/sh\necho "audit_native: FAIL, 1 problem(s)"\nexit 1\n' > "$tmp/says-fail.sh"
++printf '#!/bin/sh\nsh "%s"\nkill -9 $PPID\nsleep 2\n' "$tmp/says-pass.sh" > "$tmp/killed.sh"
++rm -rf "$rdir"
++(cd "$R" && bash scripts/gate.sh --base main r1) > "$tmp/r-hand.log" 2>&1; rc=$?
++if [ $rc = 0 ] && [ "$(ls "$rdir")" = "$r1-$sha" ]; then r_ok "receipt-left-by-a-passing-gate"
++else r_bad "receipt-left-by-a-passing-gate (exit $rc, holds: $(ls "$rdir" 2>&1 | tr '\n' ' '))" "$tmp/r-hand.log"; fi
++cp "$rdir/$r1-$sha" "$tmp/good-receipt" || : > "$tmp/good-receipt"
++git -C "$R" config pe.gate.wrap "sh '$tmp/no-audit.sh'"
++land() {  # name, in|refused, the commit, main before it: a fast-forward or forced move of main, through the hook
++  local rc now
++  g checkout -q --detach "$sha"; g update-ref refs/heads/main "$4"; rm -f "$tmp/audit-asked"
++  hk update-ref refs/heads/main "$3" > "$tmp/$1.log" 2>&1; rc=$?
++  now=$(git -C "$R" rev-parse main)
++  if [ "$2" = in ] && [ $rc = 0 ] && [ "$now" = "$3" ] && [ ! -e "$tmp/audit-asked" ] &&
++     grep -q "^gate: ${3:0:10} on ${4:0:10}: PASS by its receipt" "$tmp/$1.log" && grep -q "^gate: PASS for ${3:0:10}$" "$tmp/$1.log"; then
++    r_ok "$1"
++  elif [ "$2" = refused ] && [ $rc != 0 ] && [ "$now" = "$4" ] && [ -e "$tmp/audit-asked" ] &&
++     ! grep -q "by its receipt" "$tmp/$1.log"; then
++    r_ok "$1"
++  else
++    r_bad "$1 (wanted $2; exit $rc, main now ${now:0:10}, audit $([ -e "$tmp/audit-asked" ] && echo asked for || echo not asked for))" "$tmp/$1.log"
++  fi
++}
++land receipt-lets-a-landing-in in "$r1" "$sha"
++PE_GATE_RECEIPT=off land receipt-off-audits refused "$r1" "$sha"
++land receipt-not-for-another-base refused "$r1" "$r2"
++cp "$tmp/good-receipt" "$rdir/$r2-$sha"
++land receipt-not-for-another-commit refused "$r2" "$sha"
++rm -f "$rdir/$r2-$sha"
++for k in cargo: gate.sh; do
++  sed "s/^$k .*/$k 0/" "$tmp/good-receipt" > "$rdir/$r1-$sha"
++  cmp -s "$tmp/good-receipt" "$rdir/$r1-$sha" && r_bad "receipt-names-$k" "$tmp/good-receipt"
++  land "receipt-not-after-another-${k%:}" refused "$r1" "$sha"
++done
++head -c -4 "$tmp/good-receipt" > "$rdir/$r1-$sha"
++land receipt-cut-short refused "$r1" "$sha"
++rm -f "$rdir/$r1-$sha"; cp "$tmp/good-receipt" "$rdir/$r1-$sha.1.part"
++land receipt-half-put-in-place refused "$r1" "$sha"
++# Another configuration in cargo's home folder: a copy of the real one still lets the landing in, a line more doesn't.
++cp "$tmp/good-receipt" "$rdir/$r1-$sha"; mkdir -p "$tmp/cargo-home"
++for f in config config.toml; do
++  [ ! -f "${CARGO_HOME:-$HOME/.cargo}/$f" ] || cp "${CARGO_HOME:-$HOME/.cargo}/$f" "$tmp/cargo-home/$f"
++done
++ch="$tmp/cargo-home"; if [ $win = 1 ]; then ch=$(cygpath -m "$ch"); fi
++CARGO_HOME=$ch land receipt-with-the-same-cargo-config in "$r1" "$sha"
++echo "# another line" >> "$tmp/cargo-home/config.toml"
++CARGO_HOME=$ch land receipt-not-after-another-cargo-config refused "$r1" "$sha"
++# The two local files of the publication check: a new term, and a new line of the allowlist. And a term file that is gone.
++cp "$tmp/terms" "$tmp/terms.kept"; printf 'fixed %s-too\n' "$term" >> "$tmp/terms"
++land receipt-not-after-a-new-term refused "$r1" "$sha"
++rm "$tmp/terms"; hk update-ref refs/heads/main "$r1" > "$tmp/no-terms.log" 2>&1; rc=$?
++if [ $rc != 0 ] && [ "$(g rev-parse main)" = "$sha" ] && ! grep -q "by its receipt" "$tmp/no-terms.log"; then r_ok "receipt-not-without-the-term-file"
++else r_bad "receipt-not-without-the-term-file (exit $rc)" "$tmp/no-terms.log"; fi
++cp "$tmp/terms.kept" "$tmp/terms"; echo "# a line" >> "$tmp/allow"
++land receipt-not-after-another-allowlist refused "$r1" "$sha"
++: > "$tmp/allow"
++# Tier 2's state is read at the landing, receipt or not (red.json: case 25).
++g update-ref refs/heads/main "$sha"
++PE_GATE_TIER2=on PE_CI_REPO=example/tier2-fixture PE_CI_RUNS_URL="$fxu/red.json" \
++  hk update-ref refs/heads/main "$r1" > "$tmp/receipt-red.log" 2>&1; rc=$?
++if [ $rc != 0 ] && [ "$(g rev-parse main)" = "$sha" ] && grep -q "PASS by its receipt" "$tmp/receipt-red.log" &&
++   grep -q "^gate: tier 2 RED: run 424242" "$tmp/receipt-red.log"; then r_ok "receipt-does-not-cover-tier-2"
++else r_bad "receipt-does-not-cover-tier-2 (exit $rc)" "$tmp/receipt-red.log"; fi
++RUSTFLAGS="--cfg planted" land receipt-not-with-other-rustflags refused "$r1" "$sha"
++# A configuration in a folder above the export, which cargo reads too: the temporary folder without one, then with one.
++mkdir -p "$tmp/above/.cargo"
++TMPDIR="$tmp/above" land receipt-in-another-temporary-folder in "$r1" "$sha"
++echo "# planted" > "$tmp/above/.cargo/config.toml"
++TMPDIR="$tmp/above" land receipt-not-below-another-cargo-config refused "$r1" "$sha"
++# A landing whose audit didn't run is refused, though the wrapper ended with 0: one that runs nothing, and `true`, which
++# only a gate run by hand may use.
++rm -rf "$rdir"; printf '#!/bin/sh\n: > "%s"\n' "$tmp/audit-asked" > "$tmp/silent.sh"
++git -C "$R" config pe.gate.wrap "sh '$tmp/silent.sh'"
++land no-landing-without-an-audit refused "$r1" "$sha"
++grep -q "^gate: native audit FAIL: it did NOT RUN" "$tmp/no-landing-without-an-audit.log" ||
++  r_bad "no-landing-without-an-audit says why" "$tmp/no-landing-without-an-audit.log"
++git -C "$R" config pe.gate.wrap true
++hk update-ref refs/heads/main "$r1" > "$tmp/hook-true.log" 2>&1; rc=$?
++if [ $rc != 0 ] && [ "$(g rev-parse main)" = "$sha" ] && grep -q "^gate: native audit FAIL: it did NOT RUN" "$tmp/hook-true.log"; then
++  r_ok "no-landing-with-the-wrapper-true"
++else r_bad "no-landing-with-the-wrapper-true (exit $rc)" "$tmp/hook-true.log"; fi
++g update-ref refs/heads/main "$sha"
++# A landing that changes the feature policy: its receipt covers the check of its own policy too, and there is no receipt,
++# nor a PASS, if that check didn't run. The stand-in answers both runs, or only the audit's.
++g checkout -q -b r-policy "$sha"; echo "# a comment more" >> "$R/scripts/feature_policy.txt"; commit -m "receipt test: the policy changes"
++g checkout -q main; rp=$(g rev-parse r-policy)
++cat > "$tmp/half.sh" << EOF
++#!/bin/sh
++case "\$*" in *--policy-only*) exit 0 ;; esac
++sh "$tmp/says-pass.sh"
++EOF
++cat > "$tmp/both.sh" << EOF
++#!/bin/sh
++case "\$*" in
++  *--policy-only*) echo "audit_native: PASS, the feature policy holds: 1 shipped crate(s) checked against 1 forbidden feature(s)" ;;
++  *) sh "$tmp/says-pass.sh" ;;
++esac
++EOF
++(cd "$R" && PE_GATE_WRAP="sh '$tmp/half.sh'" bash scripts/gate.sh --base main r-policy) > "$tmp/r-half.log" 2>&1; rc=$?
++if [ $rc = 1 ] && [ -z "$(ls -A "$rdir" 2> /dev/null)" ] &&
++   grep -q "^gate: the landing's own feature policy FAIL: it did NOT RUN" "$tmp/r-half.log" &&
++   ! grep -q "own feature policy PASS" "$tmp/r-half.log"; then r_ok "policy-check-that-did-not-run-fails"
++else r_bad "policy-check-that-did-not-run-fails (exit $rc)" "$tmp/r-half.log"; fi
++(cd "$R" && PE_GATE_WRAP="sh '$tmp/both.sh'" bash scripts/gate.sh --base main r-policy) > "$tmp/r-both.log" 2>&1
++grep -q "own feature policy PASS" "$tmp/r-both.log" || r_bad "policy-check-by-hand" "$tmp/r-both.log"
++git -C "$R" config pe.gate.wrap "sh '$tmp/no-audit.sh'"
++land receipt-covers-a-changed-policy in "$rp" "$sha"
++grep -q "NOTE: this landing changes the gate's code" "$tmp/receipt-covers-a-changed-policy.log" &&
++  grep -q "^gate:   scripts/feature_policy.txt$" "$tmp/receipt-covers-a-changed-policy.log" ||
++  r_bad "receipt-covers-a-changed-policy still says what the reviewer approves" "$tmp/receipt-covers-a-changed-policy.log"
++g update-ref refs/heads/main "$sha"
++none() {  # name, wanted exit (or "killed"), the wrapper, the commit, [a gate.sh to run as the base's]: it leaves no receipt
++  local rc
++  rm -rf "$rdir"
++  if [ -n "${5:-}" ]; then (cd "$R" && PE_GATE_WRAP=$3 PE_GATE_CODE=$sha bash "$5" --base main "$4") > "$tmp/$1.log" 2>&1
++  else (cd "$R" && PE_GATE_WRAP=$3 bash scripts/gate.sh --base main "$4") > "$tmp/$1.log" 2>&1; fi
++  rc=$?; [ $rc -gt 128 ] && rc=killed
++  if [ "$rc" = "$2" ] && [ -z "$(ls -A "$rdir" 2> /dev/null)" ]; then r_ok "$1"
++  else r_bad "$1 (exit $rc, wanted $2; left: $(ls -A "$rdir" 2> /dev/null | tr '\n' ' '))" "$tmp/$1.log"; fi
++}
++(cd "$R" && PE_GATE_WRAP="sh '$tmp/says-pass.sh'" bash scripts/gate.sh --base main r1) > "$tmp/r-says.log" 2>&1
++if [ -f "$rdir/$r1-$sha" ]; then r_ok "receipt-control (the stand-in for a passing audit leaves one, so the cases below mean something)"
++else r_bad "receipt-control" "$tmp/r-says.log"; fi
++none no-receipt-after-a-failed-audit 1 "sh '$tmp/says-fail.sh'" r1
++none no-receipt-after-another-failure 1 "sh '$tmp/says-pass.sh'" leak
++none no-receipt-without-an-audit 0 true r1
++grep -q "^gate: PASS for .* EXCEPT the native audit, which did not run" "$tmp/no-receipt-without-an-audit.log" ||
++  r_bad "no-receipt-without-an-audit says so in its last line" "$tmp/no-receipt-without-an-audit.log"
++none no-pass-from-a-wrapper-that-ran-nothing 1 "sh '$tmp/silent.sh'" r1
++printf '#!/bin/sh\necho "fixed %s-later" >> "%s"\nsh "%s"\n' "$term" "$tmp/terms" "$tmp/says-pass.sh" > "$tmp/adds-a-term.sh"
++none no-receipt-if-a-term-came-meanwhile 0 "sh '$tmp/adds-a-term.sh'" r1
++grep -q "NOTE: no receipt left for the hook.*changed while it ran" "$tmp/no-receipt-if-a-term-came-meanwhile.log" ||
++  r_bad "no-receipt-if-a-term-came-meanwhile says why" "$tmp/no-receipt-if-a-term-came-meanwhile.log"
++cp "$tmp/terms.kept" "$tmp/terms"
++none no-receipt-after-a-kill killed "sh '$tmp/killed.sh'" r1
++{ git -C "$R" show "$sha:scripts/gate.sh"; echo "# edited"; } > "$tmp/edited-gate.sh"
++none no-receipt-from-an-edited-gate 0 "sh '$tmp/says-pass.sh'" r1 "$tmp/edited-gate.sh"
++grep -q "NOTE: no receipt left for the hook.*isn't the one of the base" "$tmp/no-receipt-from-an-edited-gate.log" ||
++  r_bad "no-receipt-from-an-edited-gate says why" "$tmp/no-receipt-from-an-edited-gate.log"
++rm -rf "$rdir"; g checkout -q -f main
++if [ -n "${PE_GATE_WRAP:-}" ]; then git -C "$R" config pe.gate.wrap "$PE_GATE_WRAP"; else git -C "$R" config --unset pe.gate.wrap; fi
++# (26 goes on.)
+ hk merge -q --no-ff -m "land leak" leak > "$tmp/hook-leak.log" 2>&1; rc=$?
+ after=$(git -C "$R" rev-parse main)
+ if [ $rc != 0 ] && [ "$after" = "$sha" ] && grep -q "REFUSED: main stays at $sha" "$tmp/hook-leak.log"; then

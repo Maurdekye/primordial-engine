@@ -1,0 +1,22 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "2537951f123c07e202baff3d66315e046ae0f275",
+   "args": [
+    "test",
+    "-p",
+    "pe-mesh",
+    "--locked",
+    "--test",
+    "gate_selftest",
+    "--",
+    "--ignored",
+    "--nocapture"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
