@@ -433,6 +433,8 @@ pub struct Menu {
     scripts_page: crate::scripts_page::ScriptsPage,
     /// A change of roles whose answer isn't there yet.
     roles_asked: Option<u64>,
+    /// Allow the router worker to pick up the settings at startup and after a switch changes.
+    router_changed: std::time::Instant,
     /// The other players in the shown frame, for People ([`others_in`]).
     others: Vec<pe_seams::MemberKey>,
     /// Whose pictures, sounds and files are in that frame, for People ([`crate::hidden::media_of`]).
@@ -655,6 +657,7 @@ impl Menu {
             people_page: Default::default(),
             scripts_page: Default::default(),
             roles_asked: None,
+            router_changed: std::time::Instant::now(),
             others: Vec::new(),
             media: Vec::new(),
             seen: Vec::new(),
@@ -1202,8 +1205,8 @@ impl Menu {
                             Configuration::Display => l.display(),
                             Configuration::System => l.system(),
                             Configuration::Network => {
-                                let state = crate::router::installed().map(|router| router.state()).unwrap_or_default();
-                                l.network(&state)
+                                let state = crate::router::installed().map(|router| router.state());
+                                l.network(state.as_ref(), self.router_changed.elapsed())
                             }
                             Configuration::Debug => unreachable!(),
                         };
@@ -1211,10 +1214,8 @@ impl Menu {
                             buttons.clear();
                             lines.clear();
                         }
+                        lines.extend(group.panel_lines());
                         buttons.extend(group.buttons);
-                        for text in group.lines {
-                            lines.extend(crate::sessions_page::wrapped(&text, 41));
-                        }
                     }
                     buttons.push(Button::new(id::DEBUG, "Debug views"));
                     buttons.push(Button::new(Section::Leave.node(), Section::Leave.name()));
@@ -1612,7 +1613,11 @@ impl Menu {
                     && self.configuration == Configuration::Network
                     && !self.leaving =>
             {
-                self.host.launch().and_then(|l| l.press(b))
+                let result = self.host.launch().and_then(|l| l.press(b));
+                if result.is_some() {
+                    self.router_changed = std::time::Instant::now();
+                }
+                result
             }
             id::DEBUG | id::DISPLAY | id::SYSTEM | id::NETWORK | id::SETTINGS_BACK => {
                 self.section = Section::Settings;
@@ -3180,18 +3185,30 @@ mod tests {
         assert_eq!(find.label, "Let other players find me: on");
         assert_eq!(ask.label, "Ask my router to open the port: on");
         assert!(find.enabled && ask.enabled);
-        assert_eq!(page.lines.first().unwrap(), "Off", "no router in this run");
+        assert_eq!(page.lines, ["Router requests unavailable in this game"], "no router in this run");
+        use crate::router::State;
+        use std::time::Duration;
+        let report = |state: &State| launch.network(Some(state), Duration::ZERO);
+        assert_eq!(report(&State::Off).lines, ["Checking router status…"]);
+        assert_eq!(
+            launch.network(Some(&State::Off), Duration::from_secs(1)).lines,
+            ["Router requests unavailable in this game"]
+        );
         let addr = "192.0.2.7:24642";
         let open = crate::router::State::Open { at: Some(addr.parse().unwrap()), ours: true };
-        assert_eq!(launch.network(&open).lines, [open.line()]);
+        let wrapped = report(&open).panel_lines().collect::<Vec<_>>();
+        assert!(wrapped.len() > 1 && wrapped.iter().all(|line| line.chars().count() <= 41));
+        assert_eq!(wrapped.join(" "), open.line());
+        assert!(wrapped.iter().any(|line| line.contains(addr)));
         for state in [crate::router::State::NoRouter, crate::router::State::Refused("detail".into())] {
-            assert_eq!(launch.network(&state).lines, [state.line()]);
+            assert_eq!(report(&state).lines, [state.line()]);
         }
         m.press(find.id);
-        assert!(!launch.network(&open).lines.join(" ").contains(addr), "stale router report");
+        assert!(!report(&open).lines.join(" ").contains(addr), "stale router report");
         let off = panel(&mut m);
         assert_eq!(settings.get_bool(FIND_ME), Some(false));
         assert!(!off.buttons[1].enabled);
+        assert_eq!(off.lines[0], "Router requests are off");
         assert!(off.lines.join(" ").contains("An open domain can still be found at your address."));
         m.press(ask.id); // stale press while discovery is off
         assert_eq!(settings.get_bool(ASK), Some(true));
@@ -3201,7 +3218,7 @@ mod tests {
         assert_eq!(settings.get_bool(ASK), Some(false));
         assert_eq!(settings.get_bool(FIND_ME), Some(true));
         assert_eq!(panel(&mut m).buttons[1].label, "Ask my router to open the port: off");
-        assert_eq!(launch.network(&open).lines, ["Off"]);
+        assert_eq!(report(&open).lines, ["Router requests are off"]);
         m.press(find.id);
         m.press(find.id);
         assert_eq!(settings.get_bool(ASK), Some(false));

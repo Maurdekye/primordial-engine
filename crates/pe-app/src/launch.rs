@@ -59,6 +59,12 @@ pub struct Group {
     pub buttons: Vec<Button>,
 }
 
+impl Group {
+    pub(crate) fn panel_lines(&self) -> impl Iterator<Item = String> + '_ {
+        self.lines.iter().flat_map(|text| crate::sessions_page::wrapped(text, 41))
+    }
+}
+
 /// What this run started with, and the choices for the next one. Cloning shares it.
 #[derive(Clone)]
 pub struct Launch(Arc<Inner>);
@@ -210,7 +216,8 @@ impl Launch {
 
     /// The router can report the player's address. Keep that line on this page alone,
     /// out of press results (which are logged), and hide it as soon as either switch turns off.
-    pub fn network(&self, state: &crate::router::State) -> Group {
+    pub fn network(&self, state: Option<&crate::router::State>, elapsed: std::time::Duration) -> Group {
+        use crate::router::State;
         let find = self.settings().get_bool(crate::standing::FIND_ME).unwrap_or(true);
         let ask = find && self.settings().get_bool(crate::router::ASK).unwrap_or(true);
         let switch = |id, name: &str, on, enabled| Button {
@@ -218,7 +225,14 @@ impl Launch {
             label: format!("{name}: {}", if on { "on" } else { "off" }),
             enabled,
         };
-        let mut lines = vec![if ask { state.line() } else { crate::router::State::Off.line() }];
+        // Off is also the initial worker state. It never proves that a port has closed.
+        let status = match state {
+            _ if !ask => "Router requests are off".into(),
+            Some(State::Off) if elapsed < std::time::Duration::from_secs(1) => "Checking router status…".into(),
+            None | Some(State::Off) => "Router requests unavailable in this game".into(),
+            Some(state) => state.line(),
+        };
+        let mut lines = vec![status];
         if !find {
             lines.push(
                 "You and your friends can't see each other online. An open domain can still be found at your address."

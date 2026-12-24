@@ -2415,8 +2415,11 @@ list. References to the Sessions page below refer to this atlas.
   - **Network under Configuration** shows both switches, even without voice. Turning off "Let other players find me"
     greys out the router switch and shows it as off. Turning discovery back on restores the router preference.
     With discovery off, friends cannot see each other online. An open domain can still be found at its address.
-    The router status appears below the switches, wrapping to fit. It reads "Off" when either switch is off or
-    the router service is absent. The outside address stays on this page, out of messages and logs.
+    The router status wraps below the switches. Turning either off hides the address immediately and shows
+    "Router requests are off". This describes the setting. The router may still have the port open.
+    With both on, a missing service or port shows "Router requests unavailable in this game". An installed
+    service still reporting Off gets one second at menu startup or after a switch changes to show
+    "Checking router status…" while it catches up. The outside address stays on this page, out of messages and logs.
   - **What the line says** (`router::State::line`): "Your router says it opened the port", with the address to give to
     others; that another router stands behind it, so it may not help; that it refused; or that it doesn't take such
     requests. It doesn't say that it works, since only someone who gets in proves that.
