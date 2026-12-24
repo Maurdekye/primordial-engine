@@ -508,8 +508,8 @@ pub fn joins_as(t: &GovTable) -> String {
 pub fn stays_open(t: &GovTable, may: bool) -> Line {
     let now = t.stays_open();
     let buttons = (STAYS_OPEN..).zip(STAYS).map(|(id, s)| picked(id, &span(s), s == now, may));
-    let text = format!("Stays open without an admin: {}", span(now));
-    line(&text, "If the last admin leaves, it closes at once", buttons)
+    let text = format!("Open without admins: {}", span(now));
+    line(&text, "Closes if the last admin leaves", buttons)
 }
 
 /// What a press of `id` on that row changes; `None` for any other.

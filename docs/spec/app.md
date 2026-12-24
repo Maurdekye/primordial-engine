@@ -2364,7 +2364,7 @@ list. References to the Sessions page below refer to this atlas.
   - **Kin, a player, Rights:** the role, a switch for each right for this player alone, and **Always here** in a saved domain.
   - **Domains, Access, Who joins as what:** a role for each of the four rows; **Roles:** the domain's roles in their order, each
     with its rights. Who isn't an admin sees all of it greyed.
-  - **Domains, Access, Stays open without an admin:** 30 s, 2 min, 10 min or 1 hour (4.1h); a time set some other way is shown,
+  - **Domains, Access, Open without admins:** 30 s, 2 min, 10 min or 1 hour (4.1h); a time set some other way is shown,
     and none of the four is marked [V: `how_long_it_stays_open_without_an_admin_is_a_row_of_access`].
   - **What a player reads by themselves** (`crate::role_news`): their role on coming in, and when it or its rights change.
 - **Asking** (`crate::asking`): under Access a guest reads what they may do, with **Ask** beside what they may not. It goes as a

@@ -1587,7 +1587,7 @@ mod tests {
                 r.buttons.iter().any(|b| b.enabled)
             };
             let why = rows.iter().any(|r| r.text == crate::may::ADMINS_ONLY);
-            let heads = ["Visibility", "Stays open without an admin", LAN_ONLY_ROW, "Joinable", "Browsable"];
+            let heads = ["Visibility", "Open without admins", LAN_ONLY_ROW, "Joinable", "Browsable"];
             (heads.map(live), live("This machine answers"), why)
         };
         assert_eq!(settings(ana), ([true; 5], true, false));
@@ -1653,7 +1653,7 @@ mod tests {
         };
         let mut table = pe_seams::GovTable::of_rights(pe_seams::Frame(0), [(me, pe_seams::ADMIN_RIGHTS)]);
         let (text, says, does) = shown(&table);
-        assert_eq!(text, "Stays open without an admin: 30 s");
+        assert_eq!(text, "Open without admins: 30 s");
         assert_eq!(
             says,
             [("• 30 s", false), ("2 min", true), ("10 min", true), ("1 hour", true)].map(|(t, on)| (t.to_string(), on))
@@ -1662,7 +1662,7 @@ mod tests {
         let op = pe_seams::GovOp::Matrix(pe_seams::SetMatrix::StaysOpen { secs: 45 });
         assert!(table.step(&pe_seams::Act { by: me, at: pe_seams::Frame(1), op, proof: Vec::new() }).has_effect());
         let (text, says, _) = shown(&table);
-        assert_eq!(text, "Stays open without an admin: 45 s");
+        assert_eq!(text, "Open without admins: 45 s");
         assert!(says.iter().all(|(_, on)| *on), "none of them is the one now: {says:?}");
     }
 

@@ -151,7 +151,8 @@ impl LastAdmin {
             self.over = true;
             return Say::Over(OwnEnd::NoAdmin);
         }
-        Say::Closes(closes.secs_since(now).ceil().max(1.0) as u64)
+        // In whole numbers: 30 s as a fraction read as 31.
+        Say::Closes(u64::try_from(closes.0 - now.0).unwrap_or(0).div_ceil(1_000_000_000))
     }
 }
 
@@ -201,7 +202,7 @@ mod tests {
             let mut said = Vec::new();
             for s in (from * 10.0) as u64..(to * 10.0) as u64 {
                 let t = s as f64 / 10.0;
-                hear.iter().for_each(|k| drop(self.heard.insert(*k, t)));
+                self.heard.extend(hear.iter().map(|k| (*k, t)));
                 let say = self.at(t);
                 if said.last() != Some(&say) {
                     said.push(say);

@@ -11733,13 +11733,13 @@ pub(crate) mod tests {
         assert_eq!(press(&row, false), Answer::Took(Verdict::Rules));
     }
 
+    /// How a game ended and when, and what its player read before.
+    type Ended = (Option<(crate::join::OwnEnd, u64)>, Option<String>);
+
     /// (Guest rights, piece 6) Three games: an admin and two others, `guests` of whom are guests, in a domain that stays open for ten
     /// seconds without an admin, the admin's messages taking 150 ms to the third game. At 10 s the first one goes as `how` says. How each of the others ended by 30 s, and when, and what
     /// they read at 18 s.
-    fn once_the_first_admin_is_gone(
-        guests: usize,
-        how: AdminGoes,
-    ) -> Vec<(Option<(crate::join::OwnEnd, u64)>, Option<String>)> {
+    fn once_the_first_admin_is_gone(guests: usize, how: AdminGoes) -> Vec<Ended> {
         use crate::gov_desk::Change;
         use pe_seams::test_util::TestKeys;
         use pe_seams::{Held, SetMatrix, SetStanding, Verdict};
