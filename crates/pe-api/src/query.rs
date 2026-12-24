@@ -3,7 +3,6 @@
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::sync::Arc;
 
 use pe_seams::world_api::{
     ApiError, At, AtName, Bounds, Cursor, ErrorCode, Json, ObjRef, ObjectBrief, ObjectId, ObjectView, Query,
@@ -357,11 +356,30 @@ fn parse_page(c: &Cursor) -> Option<(u64, usize)> {
     Some((f.parse().ok()?, o.parse().ok()?))
 }
 
+/// The cursor `more` of list `key` ([`crate::pages`]).
+pub fn cursor_of(more: &Cursor, key: u64) -> Cursor {
+    Cursor(format!("{}@{key}", more.0))
+}
+
+/// The inverse of [`cursor_of`]: the plain cursor and the list's key.
+pub fn list_of(c: &Cursor) -> Option<(Cursor, u64)> {
+    let (more, key) = c.0.rsplit_once('@')?;
+    Some((Cursor(more.into()), key.parse().ok()?))
+}
+
 /// Picks the snapshot a query reads: the cursor's frame when paging (so pages are consistent), else `at`.
-pub fn pick(src: &dyn SnapshotSource, at: At, cursor: Option<&Cursor>) -> Result<(Arc<dyn Snapshot>, usize), ApiError> {
+pub fn pick<S: SnapshotSource>(src: &S, at: At, cursor: Option<&Cursor>) -> Result<(S::World, usize), ApiError> {
     let gone = |f: u64| {
-        let mut e = ApiError::new(ErrorCode::SnapshotGone, format!("frame {f} is no longer retained; query again"));
-        e.field = Some(if cursor.is_some() { "cursor".into() } else { "at".into() });
+        let (field, why) = match cursor {
+            Some(_) => {
+                let (s, n) = (crate::pages::KEEP.as_secs(), crate::pages::LISTS);
+                ("cursor", format!(" (a list is kept for {s} s after its last page, and {n} lists per connection)"))
+            }
+            None => ("at", String::new()),
+        };
+        let mut e =
+            ApiError::new(ErrorCode::SnapshotGone, format!("frame {f} is no longer retained{why}; query again"));
+        e.field = Some(field.into());
         e
     };
     if let Some(c) = cursor {
@@ -628,6 +646,7 @@ pub(crate) mod mem {
     use super::*;
     use pe_seams::world_api::{Json, MemberId};
     use serde_json::json;
+    use std::sync::Arc;
 
     /// An object, its components' fields, and its world position.
     pub type MemObj = (ObjInfo, BTreeMap<String, BTreeMap<String, Json>>, [f64; 3]);
@@ -798,14 +817,15 @@ pub(crate) mod mem {
     pub struct Src(pub Vec<Arc<Mem>>);
 
     impl SnapshotSource for Src {
-        fn latest(&self) -> Arc<dyn Snapshot> {
+        type World = Arc<Mem>;
+        fn latest(&self) -> Arc<Mem> {
             self.0.last().unwrap().clone()
         }
-        fn final_(&self) -> Arc<dyn Snapshot> {
+        fn final_(&self) -> Arc<Mem> {
             self.0.first().unwrap().clone()
         }
-        fn at(&self, frame: u64) -> Option<Arc<dyn Snapshot>> {
-            self.0.iter().find(|m| m.frame == frame).map(|m| m.clone() as Arc<dyn Snapshot>)
+        fn at(&self, frame: u64) -> Option<Arc<Mem>> {
+            self.0.iter().find(|m| m.frame == frame).cloned()
         }
     }
 }
@@ -815,6 +835,7 @@ mod tests {
     use super::mem::*;
     use super::*;
     use pe_seams::world_api::Near;
+    use std::sync::Arc;
 
     fn r(s: &str) -> ObjRef {
         ObjRef(s.into())

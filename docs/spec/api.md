@@ -393,6 +393,12 @@ Reads one snapshot. `Query`:
 - `limit` (default 50, at most 256) and `cursor`. A result cut by the limit carries `more`, a cursor for the next page.
   Over `child_of`, pages follow the children's order, which serves the inspector's paged hierarchy (inspector.md 7,
   ask 1).
+- **All pages of a list are of one state,** the first page's, whatever a rollback has corrected since; `frame` names
+  it. pe-api keeps that state itself (`crate::pages`) for 60 s from the last page, for at most 4 lists per connection.
+  One more, and one read to its end goes first, then one of which only the first page was asked for, then the one asked
+  for longest ago. After that the cursor is refused as `snapshot_gone`, as another connection's is, and the query starts
+  again. pe-app's own snapshots (9.1) don't do for this: with two players, not one of 62 frames read within a second
+  was left when asked for again (@harness-eng, 2026-12-24, v0.3.0's game).
 - **A page's size cap** (S6 v1.11; agent tooling of the M1 recordings, where `fields: ["*"]` on the pit gave 312
   and 619 KB, over Claude Code's limit for one tool result, so the harness saved it to a file the agent never read or
   had to parse): a page holds at most 48 KB of objects (`PAGE_BYTES`). One cut by size ends early, carries `more`,
@@ -1151,6 +1157,8 @@ Rules, agreed with @ballpit-viz (WS-render writes them into pe-render's spec):
   above that frame go too. Otherwise `at`
   could answer a state the replica replaced. Until a fresh snapshot is kept, `at` for the dropped frames answers
   `snapshot_gone`.
+  **With several players that's nearly always,** since a rollback comes every few frames. `at: "settled"` is the way to
+  read a state that stays.
 - **A status can be ahead of `settled`'s state.** A change reads `settled` once the settled frame is past its stamp
   (5.3.2), and the settled state may be a few frames older. Whoever reads `at: "settled"` for a change just told settled
   compares the frames: the change is in it once the result's `frame` is above the change's. One exception: an action that

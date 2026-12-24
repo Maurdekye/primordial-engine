@@ -6,7 +6,6 @@
 //! adapter (pe-world's rows and the schema stay on that side), with positions in the frame the caller names.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use pe_seams::world_api::{Frame, Json, MemberId, ObjRef, ObjectId, Version};
 
@@ -60,8 +59,9 @@ pub trait Snapshot: Send + Sync {
 }
 
 /// Where snapshots come from: the newest published frame, the newest final one, or one still retained.
-pub trait SnapshotSource: Send + Sync {
-    fn latest(&self) -> Arc<dyn Snapshot>;
-    fn final_(&self) -> Arc<dyn Snapshot>;
-    fn at(&self, frame: Frame) -> Option<Arc<dyn Snapshot>>;
+pub trait SnapshotSource {
+    type World;
+    fn latest(&self) -> Self::World;
+    fn final_(&self) -> Self::World;
+    fn at(&self, frame: Frame) -> Option<Self::World>;
 }

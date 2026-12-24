@@ -36,8 +36,9 @@ use crate::builds::{BuildRefused, Builds, archive_of, diagnostics_of, margin_dia
 use crate::changes::{ChangeLog, FeedItem, Kept, Owner};
 use crate::edit::{Unmapped, WorldEdit, to_world_built};
 use crate::outcome::{dry_run, map_refusal};
+use crate::pages::Pages;
 use crate::ports::{Snapshot, SnapshotSource};
-use crate::query::{Budget, EXAMINE_MAX, pick, run, select_named};
+use crate::query::{Budget, EXAMINE_MAX, cursor_of, list_of, pick, run, select_named};
 use crate::queue::{EditQueue, Receipt, Submission};
 use crate::rate::{Bucket, Rate};
 use crate::resolve::{Resolved, resolve_tx};
@@ -448,21 +449,27 @@ fn sets_driven(
     })
 }
 
-/// The source's frames as one caller sees them, for the query pieces.
-struct Views<'a> {
+/// The source's frames, for the query pieces.
+struct Worlds<'a> {
     src: &'a dyn WorldSource,
-    me: Option<ObjectId>,
+    /// For a later page of a list: the world the list is being read from ([`crate::pages`]), if it's still kept. A page
+    /// is of that one only: a rollback may have put another in its frame's place.
+    list: Option<Option<Arc<WorldSnapshot>>>,
 }
 
-impl SnapshotSource for Views<'_> {
-    fn latest(&self) -> Arc<dyn Snapshot> {
-        Arc::new(WorldView::new(self.src.latest(), self.me))
+impl SnapshotSource for Worlds<'_> {
+    type World = Arc<WorldSnapshot>;
+    fn latest(&self) -> Arc<WorldSnapshot> {
+        self.src.latest()
     }
-    fn final_(&self) -> Arc<dyn Snapshot> {
-        Arc::new(WorldView::new(self.src.final_(), self.me))
+    fn final_(&self) -> Arc<WorldSnapshot> {
+        self.src.final_()
     }
-    fn at(&self, frame: Frame) -> Option<Arc<dyn Snapshot>> {
-        Some(Arc::new(WorldView::new(self.src.at(frame)?, self.me)))
+    fn at(&self, frame: Frame) -> Option<Arc<WorldSnapshot>> {
+        match &self.list {
+            Some(world) => world.clone(),
+            None => self.src.at(frame),
+        }
     }
 }
 
@@ -474,6 +481,8 @@ pub struct Api<S: WorldSource> {
     /// Each connection's table of versions seen, behind its own lock, so one connection's apply never waits on
     /// another's query.
     versions: Mutex<HashMap<ConnectionId, Arc<Mutex<VersionTable>>>>,
+    /// The worlds that lists are being read from.
+    pages: Pages,
     rates: Mutex<HashMap<String, Bucket>>,
     rate: Rate,
     /// The machine's build service (api.md 7.1); `None` answers `unavailable`.
@@ -528,6 +537,7 @@ impl<S: WorldSource + 'static> Api<S> {
             queue,
             log,
             versions: Mutex::new(HashMap::new()),
+            pages: Pages::default(),
             rates: Mutex::new(HashMap::new()),
             rate: Rate::TX_DEFAULT,
             builds: None,
@@ -632,17 +642,23 @@ impl<S: WorldSource + 'static> Api<S> {
         if let Some((arg, now)) = self.old_name(q.select.as_ref(), q.fields.iter().flatten()) {
             return Err(ApiError::arg(arg, now));
         }
-        let views = Views { src: &*self.src, me: self.src.head_of(c.member) };
-        let (snap, offset) = pick(&views, q.at, q.cursor.as_ref())?;
-        let (mut res, seen) = run(snap.as_ref(), q, offset)?;
+        let now = Instant::now();
+        let list = q.cursor.as_ref().and_then(list_of);
+        let (page, list) = (list.as_ref().map(|(page, _)| page), list.as_ref().map(|(_, list)| *list));
+        let worlds = Worlds { src: &*self.src, list: list.map(|l| self.pages.world(l, c.connection, now)) };
+        let (world, offset) = pick(&worlds, q.at, page.or(q.cursor.as_ref()))?;
+        let snap = WorldView::new(world.clone(), self.src.head_of(c.member));
+        let (mut res, seen) = run(&snap, q, offset)?;
+        if list.is_some() || res.more.is_some() {
+            let list = self.pages.keep(c.connection, list, &world, res.more.is_some(), now);
+            res.more = res.more.map(|more| cursor_of(&more, list));
+        }
         let not_running = self.src.session().scripts_not_running;
         if !not_running.is_empty() {
-            mark_not_running(snap.as_ref(), &not_running, &mut res.objects);
+            mark_not_running(&snap, &not_running, &mut res.objects);
         }
         let inputs = self.src.order_inputs();
-        if !inputs.drives.is_empty()
-            && let Some(world) = self.src.at(res.frame)
-        {
+        if !inputs.drives.is_empty() {
             let names = crate::names::Names::new(&world);
             mark_driven(&world, &names, &running_links(&world, &inputs), &mut res.objects);
         }
@@ -2024,6 +2040,61 @@ mod tests {
         static ORDER: std::cell::RefCell<Arc<pe_seams::replica::OrderInputs>> = Default::default();
         /// The scripts the test's machine can't run.
         static NOT_RUNNING: std::cell::RefCell<Vec<NotRunning>> = Default::default();
+    }
+
+    /// (api.md 5.2) A list goes on in the world it began in, though a rollback has put another in its frame's place: with
+    /// several players that happens within a few frames. Red with pages read from the source's frames: they end in
+    /// `snapshot_gone`, or go on in the other world.
+    #[test]
+    fn a_list_is_read_to_its_end_though_its_frame_was_corrected() {
+        let world = |names: &[&str]| {
+            let mut w = table_and_lamp(None);
+            for (n, name) in names.iter().enumerate() {
+                let (at, text) = (id(50 + n as u128), w.blobs().put(name.as_bytes()));
+                let v = pe_seams::Version { entry: EntryRef(Hash([50 + n as u8; 32])), op: 0 };
+                w.create(at, None, ALICE, v).unwrap();
+                w.insert(at, Transform::local([0.0, 1.0, 0.0])).unwrap();
+                w.insert(at, Name { text }).unwrap();
+            }
+            w
+        };
+        let shown = |names: &[&str], f: u64| {
+            let mut w = world(names);
+            w.set_frame(CoreFrame(f));
+            w.snapshot(CoreFrame(f))
+        };
+        let a = Api::new(
+            Src(Mutex::new(shown(&["Box 0", "Box 1", "Box 2"], 4))),
+            Arc::new(EditQueue::new(2, || {})),
+            Arc::new(ChangeLog::new()),
+        );
+        let c = caller(&[Scope::Read]);
+        let boxes = |cursor: Option<Cursor>| {
+            let select = Some(pe_seams::world_api::Selector::NameLike("box".into()));
+            a.query(&c, &Query { select, limit: Some(1), cursor, ..Default::default() })
+        };
+        let mut page = boxes(None).unwrap();
+        let mut read = vec![page.objects[0].name.clone()];
+        // The frame is corrected, then the world goes on.
+        for (names, f) in [(&["Box 0", "Crate"][..], 4), (&["Box 0"][..], 9)] {
+            a.src.publish(shown(names, f));
+            page = boxes(page.more).expect("the list goes on");
+            assert_eq!(page.frame, 4, "and says which frame it is of");
+            read.push(page.objects[0].name.clone());
+        }
+        assert_eq!((read.join(", "), page.more), ("Box 0, Box 1, Box 2".to_string(), None));
+
+        // One more list than a connection may read at once: the one it asked for longest ago is given up.
+        a.src.publish(shown(&["Box 0", "Box 1", "Box 2"], 12));
+        let lists: Vec<_> = (0..=crate::pages::LISTS).map(|_| boxes(None).unwrap().more).collect();
+        let gone = boxes(lists[0].clone()).unwrap_err();
+        assert_eq!((gone.code, gone.field.as_deref()), (ErrorCode::SnapshotGone, Some("cursor")));
+        assert_eq!(boxes(lists[1].clone()).unwrap().objects[0].name, "Box 1");
+        // Nobody goes on with another connection's list, nor takes it away by trying.
+        let other = Caller { connection: ConnectionId(c.connection.0 + 1), ..c.clone() };
+        let theirs = Query { cursor: lists[2].clone(), ..Default::default() };
+        assert_eq!(a.query(&other, &theirs).unwrap_err().code, ErrorCode::SnapshotGone);
+        assert_eq!(boxes(lists[2].clone()).unwrap().objects[0].name, "Box 1");
     }
 
     #[test]
