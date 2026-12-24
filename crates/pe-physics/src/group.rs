@@ -63,7 +63,9 @@ impl BodyGroup {
         let image = &self.image;
         let marked = |b: &usize| image.bodies[*b].shapes.iter().any(|s| s.moved);
         // What stands still keeps its mark until it goes on, so the next step doesn't clear it.
-        (0..image.bodies.len()).filter(marked).any(|b| !image.islands.iter().any(|i| i.stands && i.bodies.contains(&b)))
+        let stands: std::collections::BTreeSet<usize> =
+            image.islands.iter().filter(|i| i.stands).flat_map(|i| i.bodies.iter().copied()).collect();
+        (0..image.bodies.len()).any(|b| marked(&b) && !stands.contains(&b))
     }
 
     /// The id-free records of the groups its members are in ([`box3d_rust::id_free::encode_group`]), from the image alone:

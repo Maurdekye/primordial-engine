@@ -322,6 +322,12 @@ impl PhysicsWorld {
 
     /// Before `id`'s body goes: those it touches or is joined to take over its list, as they would have at the next spread.
     pub(crate) fn hand_on_waits(&mut self, id: ObjectId) {
+        // One that was given a list just now may have it from beyond `id`, and the other way round.
+        if let Some(spread) = self.waits.as_ref().filter(|w| !w.now.fresh.is_empty()).map(|w| w.spread) {
+            self.spread_waits();
+            // What the next step has noted so far (a player's move) stays for its end.
+            self.waits.as_mut().expect("on").spread = spread;
+        }
         let list = self.waits_of(id).to_vec();
         let Some(b) = self.index_of(id).filter(|_| !list.is_empty()) else { return };
         let mut beside = Vec::new();

@@ -271,6 +271,18 @@ fn lists_are_handed_on() {
     assert_eq!(lists(&pw), BTreeMap::from([(one, vec![late])]), "handed on, and gone with it");
 }
 
+/// What lay between two goes before the step that would have passed on the one's list: the other has it all the same.
+#[test]
+fn whoever_goes_hands_on_what_was_given_just_now() {
+    let mut pw = floor();
+    let stack = [(id(10), 0.405), (id(11), 1.21), (id(12), 2.015)];
+    stack.iter().for_each(|&(m, y)| pw.add_body(m, &cube([0.0, y, 0.0])).unwrap());
+    (0..10).for_each(|_| pw.step(DT).unwrap());
+    pw.add_waits(stack[0].0, &[A]).unwrap();
+    pw.remove_body(stack[1].0).unwrap();
+    assert_eq!(pw.waits_of(stack[2].0), [A]);
+}
+
 /// The hand of a player with legs goes where the player goes, and what it pushes with them.
 #[test]
 fn a_carried_hand_waits_with_its_player() {
@@ -317,12 +329,15 @@ fn what_a_player_reads_at_rest_is_named() {
 #[test]
 #[ignore = "a table, release only"]
 fn what_the_lists_cost() {
-    println!("heap, resting | step without lists, on but none, on the heap, on what rests: us, medians of 60");
+    println!(
+        "heap, resting | step without lists, on but none, on the heap, on what rests, looking only: us, medians of 60"
+    );
     for (heap, resting) in [(250, 0), (250, 1_000), (250, 4_000), (1_000, 0), (4_000, 0)] {
         let mut row = Vec::new();
-        for how in 0..4 {
+        for how in 0..5 {
             let mut pw = floor();
-            pw.set_waits(how > 0);
+            pw.set_waits((1..4).contains(&how));
+            pw.set_looking(how == 4);
             let side = 10;
             for n in 0..heap {
                 let at = [f64::from(n % side), f64::from(n / side % side), f64::from(n / side / side)];
@@ -347,6 +362,7 @@ fn what_the_lists_cost() {
                 }
                 let t = std::time::Instant::now();
                 pw.step(DT).unwrap();
+                pw.take_looked();
                 took.push(t.elapsed().as_secs_f64() * 1e6);
             }
             took.sort_by(f64::total_cmp);

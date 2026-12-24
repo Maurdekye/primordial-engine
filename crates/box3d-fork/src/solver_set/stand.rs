@@ -6,6 +6,12 @@
 //! look for). Like any other sleeping island it costs a step nothing, is met by whatever moves, and wakes when something awake
 //! touches it, is joined to it, or a caller wakes it. Waking gives all of it back.
 //!
+//! **What is touched goes on in that very step** with the contact points of when it stopped, since the step has looked for
+//! contacts by then; the next one finds the new ones. It is so with sleep too, and the same everywhere.
+//!
+//! **Whoever changes a body's kind, its locks or whether it is switched on wakes it first** (pe-physics changes none of a body
+//! that is there): it goes on with the flags it stopped with.
+//!
 //! What is read of it from outside a step says what it was when it stopped: awake, with its speeds. So an image or a hash of it
 //! stays what it was then (`crate::group`, `crate::id_free`). A snapshot of a whole world can't hold one.
 
