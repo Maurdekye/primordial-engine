@@ -1,0 +1,202 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "f8ceb5e162a6ae9162ae48f44702d840d25c0d0a",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "--lib",
+    "--test",
+    "walking",
+    "--test",
+    "telling"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "f8ceb5e162a6ae9162ae48f44702d840d25c0d0a",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "1",
+    "whoever_lost_something",
+    "somebody_joins_a_world_whose",
+    "leap::",
+    "parts_split::",
+    "of_two_who_choose",
+    "nobody_gets_a_word",
+    "whoever_stands_alone",
+    "what_somebody_does_while_they_go_over"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "ec565e7a5197d7b417ed7934874a1be118e5f1c3",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "--exact",
+    "sim::tests::whoever_lost_something_goes_over_to_the_others"
+   ],
+   "fails": [
+    "sim::tests::whoever_lost_something_goes_over_to_the_others"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "d0d123531261fef203c5abce782f04eddb161d54",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "--exact",
+    "leap::tests::whoever_lost_something_goes_on_trying"
+   ],
+   "fails": [
+    "leap::tests::whoever_lost_something_goes_on_trying"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "03870f792b88a9020d0ce3f9387cec6870f57fd4",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "--exact",
+    "sim::tests::whoever_lost_something_keeps_what_only_they_had"
+   ],
+   "fails": [
+    "sim::tests::whoever_lost_something_keeps_what_only_they_had"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "7764524e7ba922d47182530ec2588e9210e48810",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--locked",
+    "--test",
+    "walking",
+    "--",
+    "--exact",
+    "a_world_that_lost_something_can_count_as_it_is"
+   ],
+   "fails": [
+    "a_world_that_lost_something_can_count_as_it_is"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "3a6a17c03e36f22e99d58ac051c1a6c63d1d634f",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--locked",
+    "--test",
+    "walking",
+    "--",
+    "--exact",
+    "a_world_that_lost_something_can_count_as_it_is"
+   ],
+   "fails": [
+    "a_world_that_lost_something_can_count_as_it_is"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "red 6",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "fc7dc79ee0c9d68486f66e9be470732510c02b65",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "--exact",
+    "sim::tests::whoever_lost_something_goes_over_to_the_others"
+   ],
+   "fails": [
+    "sim::tests::whoever_lost_something_goes_over_to_the_others"
+   ],
+   "patch": "t7.patch"
+  },
+  {
+   "name": "red 7",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "2674e38448baf051bb0391be7d639843e17a851b",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--locked",
+    "--test",
+    "walking",
+    "--",
+    "--exact",
+    "a_frame_is_given_from_for_as_long_as_its_state_is_kept"
+   ],
+   "fails": [
+    "a_frame_is_given_from_for_as_long_as_its_state_is_kept"
+   ],
+   "patch": "t8.patch"
+  }
+ ]
+}
