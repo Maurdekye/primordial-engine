@@ -385,6 +385,7 @@ Reads one snapshot. `Query`:
     inside it, at any depth, but not the object itself);
   - `{"all": [ ... ]}`, the conjunction.
   Omitted: the root's children.
+- `include_disabled` (default false; S6 v1.26): also what is switched off. See "What is switched off" below.
 - `fields`: component names, or `Component.field`. Omitted: id, name, parent, version and the list of component
   types only. Named: those, with the list of types still given, so a reader always sees every component an object
   has (F6 of the M1 redo). `"*"` returns everything, its components' names as keys.
@@ -409,6 +410,23 @@ Reads one snapshot. `Query`:
   default `"world_origin"`) and a page of `objects` as `{id, name}` (`limit` default and most 1000, under the same
   byte cap, with `more`).
 - `count_only: true` returns the count and no objects.
+- **What is switched off** (world-model.md 3.2c; the user, 2026-12-24, verbatim: "when referencing objects directly, being
+  switched off shouldnt prevent them from being read or manipulated. when listing the children of an object, whether or
+  not switched off objects appear depends on an optional "include disabled" parameter thats off by default. for most
+  operations like this, include such a parameter"):
+  - **Lists and searches leave it out** unless `include_disabled` is true: the root's children, every selector, paths with
+    `*`, inlined `children`, counts and summaries. An object under one that is off counts as off, so a list of the
+    children of an object that is off is empty.
+  - **Components count like objects.** `has` doesn't find one that is off, and `types`, `"*"` and a summary's `types`
+    leave it out. A script's component is off as well where the script's own mark on the object is.
+  - **What is named directly is always there,** read and changed as if it were on: an id, a path without `*`, a component
+    named in `fields`.
+  - An object that is off says so (`off: true`), and `off_components` always names its components that are off by
+    themselves, though the other lists leave them out: an agent that saw no light would add one. The refusal of such an
+    `add` (5.3) says that the component is there, switched off.
+  - The `where` of an op (5.3), of `watch` (5.4) and of `history` (5.5) goes by the same rule, each with its own
+    `include_disabled`. Scripts have the same parameter under the same name (logic.md).
+  - The inspector asks for everything, and so does a clear, which must leave nothing unseen behind.
 
 The result: `frame`, `settled_frame`, `objects` (each with `id`, `name`, `parent`, `version`, `creator`, `held_by` if
 held, `protected_by` if protected, and the `components` asked for), and `more`. Every version returned enters the
@@ -697,7 +715,8 @@ sends nothing. It does not step physics or logic: what a new body then does is a
 
 A change feed with a cursor. `Filter`:
 - `where`: a selector, as in a query, narrowing everything below to those objects. It is matched once per call
-  against the newest snapshot, so an object deleted before the call is named by its id [I]. With ids, a filter costs a lookup
+  against the newest snapshot, so an object deleted before the call is named by its id [I], and one switched off since
+  the last call is no longer selected: name its id, or set `include_disabled`. With ids, a filter costs a lookup
   per change, so an inspector may keep one open per selected object (inspector.md 7, ask 2).
 - `changes`: edits by anyone: `{change, by, producer, label, frame, settled, created: [...], deleted: [...],
   reparented: [...], set: [{id, field, value?}]}`. Values are included only for fields `fields` names, or 500
@@ -1529,6 +1548,8 @@ advice):
     `CatchingUp` and `CaughtUp` now, which S6 had from the start and nothing ever sent.
   - **S6 v1.23** (an object's look, solid shape and movement as components of their own; @world-model's design):
     `Outcome.notes: Vec<String>`, left out when empty (5.3.2).
+  - **S6 v1.26** (the user's ruling on what is switched off, 2026-12-24): `include_disabled` on `Query`, `Target`, `Filter`
+    and `HistoryQuery`, and `ObjectView.off` and `.off_components` (5.2).
 
 ## 12. Open points, and whose they are
 

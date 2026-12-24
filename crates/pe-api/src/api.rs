@@ -1156,7 +1156,7 @@ impl<S: WorldSource + 'static> Api<S> {
             Some(s) => {
                 let view = WorldView::new(latest.clone(), self.src.head_of(c.member));
                 let b = Budget::new(EXAMINE_MAX);
-                let ids = select_named(&view, s, &b);
+                let ids = select_named(&view, s, q.include_disabled, &b);
                 if b.over() {
                     return Err(ApiError::arg("where", "This selector examines too many objects; narrow it."));
                 }
@@ -1327,7 +1327,7 @@ impl<S: WorldSource + 'static> Api<S> {
             Some(s) => {
                 let view = WorldView::new(self.src.latest(), me);
                 let b = Budget::new(EXAMINE_MAX);
-                let ids = select_named(&view, s, &b);
+                let ids = select_named(&view, s, f.include_disabled, &b);
                 if b.over() {
                     return Err(ApiError::arg("where", "This selector examines too many objects; narrow it."));
                 }
@@ -2398,6 +2398,104 @@ mod tests {
             w.insert(id(n), Name { text }).unwrap();
         }
         w
+    }
+
+    /// (api.md 5.2, "What is switched off"; the user, 2026-12-24) Lists and searches leave out what is off, objects, what is
+    /// under them, and components, unless `include_disabled` asks for them. What is named by its id or a plain path is
+    /// there as ever. Red with the lists of before the switch: the cup, its spoon and the light are in every one.
+    #[test]
+    fn what_is_switched_off_is_listed_only_on_request() {
+        use pe_seams::world_api::Selector as S;
+        use pe_world::components::{Active, Light, ids};
+        let mut w = table_and_lamp(None);
+        for (n, name, parent) in [(30u128, "Cup", 10u128), (31, "Spoon", 30)] {
+            let text = w.blobs().put(name.as_bytes());
+            let v = pe_seams::Version { entry: EntryRef(Hash([n as u8; 32])), op: 0 };
+            w.create(id(n), Some(id(parent)), ALICE, v).unwrap();
+            w.insert(id(n), Transform::local([0.0, 0.5, 0.0])).unwrap();
+            w.insert(id(n), Name { text }).unwrap();
+        }
+        w.insert(id(30), Active { on: 0, ..Active::default() }).unwrap();
+        w.insert(id(20), Light::default()).unwrap();
+        w.insert(id(20), Active::default().listing([ids::LIGHT]).unwrap()).unwrap();
+        w.set_frame(CoreFrame(4));
+        let queue = Arc::new(EditQueue::new(2, || {}));
+        let a = Api::new(Src(Mutex::new(w.snapshot(CoreFrame(4)))), queue, Arc::new(ChangeLog::new()));
+        let c = caller(&[Scope::Read, Scope::Edit]);
+        let r = |s: &str| pe_seams::world_api::ObjRef(s.into());
+        let names =
+            |v: &[pe_seams::world_api::ObjectView]| v.iter().map(|o| o.name.clone()).collect::<Vec<_>>().join(" ");
+        let near = pe_seams::world_api::Near { of: r("/Table"), within_m: 9.0 };
+        let cup = r(&pe_seams::world_api::ObjectId::from(id(30)).to_string());
+        for (select, on, all) in [
+            (None, "Table", "Table"),
+            (Some(S::ChildOf(r("/Table"))), "Lamp", "Lamp Cup"),
+            (Some(S::Under(r("/Table"))), "Lamp", "Lamp Cup Spoon"),
+            (Some(S::Path("/Table/*".into())), "Lamp", "Lamp Cup"),
+            (Some(S::Ids(vec![r("/Table/**")])), "Table Lamp", "Table Lamp Cup Spoon"),
+            (Some(S::Name("Cup".into())), "", "Cup"),
+            (Some(S::NameLike("spoon".into())), "", "Spoon"),
+            (Some(S::Has("Transform".into())), "Table Lamp", "Table Lamp Cup Spoon"),
+            (Some(S::Has("Light".into())), "", "Lamp"),
+            (Some(S::Near(near)), "Table Lamp", "Table Lamp Cup Spoon"),
+            (Some(S::ChildOf(cup.clone())), "", "Spoon"),
+            // Named directly.
+            (Some(S::Id(cup.clone())), "Cup", "Cup"),
+            (Some(S::Ids(vec![cup.clone(), r("/Table/Cup/Spoon")])), "Cup Spoon", "Cup Spoon"),
+            (Some(S::Path("/Table/Cup/Spoon".into())), "Spoon", "Spoon"),
+            (Some(S::All(vec![S::Has("Transform".into()), S::Id(cup.clone())])), "Cup", "Cup"),
+        ] {
+            for (include_disabled, expected) in [(false, on), (true, all)] {
+                let q = Query { select: select.clone(), include_disabled, ..Default::default() };
+                let found = a.query(&c, &q).unwrap().objects;
+                assert_eq!(names(&found), expected, "{select:?} {include_disabled}");
+                for o in &found {
+                    assert_eq!(o.off, ["Cup", "Spoon"].contains(&o.name.as_str()), "{}", o.name);
+                }
+                let counted = a.query(&c, &Query { count_only: true, ..q }).unwrap().count;
+                assert_eq!(counted, Some(found.len() as u64), "{select:?} {include_disabled}");
+            }
+        }
+        // An object's own lists: what is under it, and its components.
+        let of = |select: S, include_disabled, fields: Option<&str>| {
+            let fields = fields.map(|f| vec![f.to_string()]);
+            let q = Query { select: Some(select), include_disabled, fields, children: 1, ..Default::default() };
+            a.query(&c, &q).unwrap().objects.remove(0)
+        };
+        assert_eq!(names(&of(S::Id(r("/Table")), false, None).children), "Lamp");
+        assert_eq!(names(&of(S::Id(r("/Table")), true, None).children), "Lamp Cup");
+        let has_light = |o: &pe_seams::world_api::ObjectView| {
+            let light = "Light".to_string();
+            (o.types.contains(&light), o.components.contains_key(&light), o.off_components.contains(&light))
+        };
+        let lamp = || S::Id(r("/Table/Lamp"));
+        assert_eq!(has_light(&of(lamp(), false, None)), (false, false, true), "off_components always says so");
+        assert_eq!(has_light(&of(lamp(), true, None)), (true, false, true));
+        assert_eq!(has_light(&of(lamp(), false, Some("*"))), (false, false, true));
+        assert_eq!(has_light(&of(lamp(), true, Some("*"))), (false, true, true));
+        assert_eq!(has_light(&of(lamp(), false, Some("Light"))), (false, true, true), "named directly");
+        let types = |include_disabled| {
+            let q = Query { select: Some(lamp()), summary: true, include_disabled, ..Default::default() };
+            a.query(&c, &q).unwrap().summary.unwrap().types.contains_key("Light")
+        };
+        assert_eq!((types(false), types(true)), (false, true));
+        // A change: a `where` as a query's, and a direct name whatever is off.
+        let dry = ApplyOpts { mode: Mode::DryRun, ..Default::default() };
+        let renamed = |target: serde_json::Value| {
+            let mut op = json!({"op": "set", "field": "Name.text", "value": "Mug"});
+            op.as_object_mut().unwrap().extend(target.as_object().unwrap().clone());
+            let o = a.apply(&c, tx(json!([op])), &dry).unwrap();
+            assert_eq!(o.refusal, None, "{target}");
+            o.count
+        };
+        assert_eq!(renamed(json!({"where": {"name": "Cup"}, "max": 5})), 0);
+        assert_eq!(renamed(json!({"where": {"name": "Cup"}, "max": 5, "include_disabled": true})), 1);
+        assert_eq!(renamed(json!({"id": cup})), 1);
+        // Whoever adds the light it didn't see listed hears that it is there.
+        let add = json!([{"op": "add", "id": "/Table/Lamp", "component": "Light", "fields": {"range": 3.0}}]);
+        let f = a.apply(&c, tx(add), &dry).unwrap().refusal.unwrap();
+        assert!(f.message.contains("already has a \"Light\" component, switched off"), "{}", f.message);
+        assert_eq!(f.details.unwrap()["objects"][0]["off"], json!(true));
     }
 
     /// A renderer that records each order and answers a fixed shot.
