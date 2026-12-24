@@ -2,8 +2,7 @@
 //! the trace that the checkers read.
 //!
 //! The runner drives anything that implements [`NodeUnderTest`]: a node made of an agreement, a replica and the
-//! rollback driver. Until pe-seams v0, the only one is the mock [`crate::mock::LockstepNode`]. With the seams, a
-//! node is pe-agree (S3) plus a replica (S2) plus the shared driver, and this runner stays as it is.
+//! rollback driver, [`crate::seamnode::SeamNode`].
 //!
 //! Each step, in order: deliveries that are due, scenario faults, plan inputs, `tick`, then the node's events into
 //! the trace. Every call into a node is wrapped in `catch_unwind`. A panic is recorded (P6), and that node is not
@@ -15,7 +14,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use crate::clock::{LocalClock, MS, Nanos};
 use crate::kv::{KvEntry, KvReplica, Op};
 use crate::net::{Lane, LinkCfg, Net, NodeId, Partition};
-use crate::trace::{Ev, Frame, Hash, InvalidInput, Line, Trace};
+use crate::trace::{Ev, Frame, Hash, InvalidInput, Trace};
 
 /// A fault a node reports from `receive`, naming the author it blames.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,7 +31,7 @@ pub struct Out {
     pub bytes: Vec<u8>,
 }
 
-/// What the runner needs from a node. A local stand-in for S3 plus S2 plus the driver, until pe-seams v0.
+/// What the runner needs from a node: S3 plus S2 plus the driver.
 pub trait NodeUnderTest {
     /// A local input, applied at once on this node's own line (local-first).
     fn input(&mut self, now: i64, op: Op);
@@ -40,8 +39,7 @@ pub trait NodeUnderTest {
     /// `now` is the node's HostTime: local monotonic nanoseconds.
     fn tick(&mut self, now: i64) -> Vec<Out>;
     fn drain(&mut self) -> Vec<Ev>;
-    /// The log this node holds final (or settled, without the vote), in agreed order, frame by frame. P2's replay
-    /// reads only this.
+    /// The log this node holds settled, in agreed order, frame by frame. P2s's replay reads only this.
     fn final_entries(&self) -> Vec<(Frame, Vec<KvEntry>)>;
     /// (M2 F6 H2) Called once when the run ends, before the logs are read: a node may record what it holds then.
     fn at_end(&mut self) {}
@@ -126,7 +124,7 @@ impl Scenario {
     }
 }
 
-/// The outcome of a run: the trace, and each node's final log for the replay.
+/// The outcome of a run: the trace, and each node's settled log for the replay.
 pub struct Run {
     pub trace: Trace,
     pub final_logs: BTreeMap<NodeId, Vec<(Frame, Vec<KvEntry>)>>,
@@ -277,9 +275,9 @@ pub fn run<N: NodeUnderTest>(sc: &Scenario, mut nodes: BTreeMap<NodeId, N>) -> R
     Run { trace, final_logs, end_pairs, versions, incomplete }
 }
 
-/// P2's offline replay: a fresh replica stepped through a final log, frame by frame, with nothing from the
-/// agreement. Returns the root at every final frame, on line 0. Frames with no entries still step.
-pub fn replay(mut genesis: KvReplica, log: &[(Frame, Vec<KvEntry>)]) -> BTreeMap<(Line, Frame), Hash> {
+/// P2s's offline replay: a fresh replica stepped through a settled log, frame by frame, with nothing from the
+/// agreement. Returns the root at every frame the log has a row for. Frames with no entries still step.
+pub fn replay(mut genesis: KvReplica, log: &[(Frame, Vec<KvEntry>)]) -> BTreeMap<Frame, Hash> {
     let mut out = BTreeMap::new();
     let by_frame: BTreeMap<Frame, &Vec<KvEntry>> = log.iter().map(|(f, e)| (*f, e)).collect();
     let Some(&last) = by_frame.keys().next_back() else {
@@ -287,20 +285,20 @@ pub fn replay(mut genesis: KvReplica, log: &[(Frame, Vec<KvEntry>)]) -> BTreeMap
     };
     // (M2 F6 H) A row at frame 0 asks for the genesis root (frame 0 is a signature frame).
     if by_frame.contains_key(&0) {
-        out.insert((0, 0), genesis.root_hash());
+        out.insert(0, genesis.root_hash());
     }
     while genesis.frame() < last {
         let f = genesis.frame() + 1;
         let entries = by_frame.get(&f).map(|e| e.as_slice()).unwrap_or(&[]);
         genesis.step(entries);
         if by_frame.contains_key(&f) {
-            out.insert((0, f), genesis.root_hash());
+            out.insert(f, genesis.root_hash());
         }
     }
     out
 }
 
-/// (M2 F6 H) Every vote-free default property of a run ([`crate::props::defaults_settled`]): P2s replays the longest
+/// (M2 F6 H) Every default property of a run ([`crate::props::defaults_settled`]): P2s replays the longest
 /// served log from `genesis`, and P16s checks signatures against `interval`.
 ///
 /// (M2 F6, @engine-architect) In a run where a broken stamping promise changed an honest node's settled rows, P2s goes
@@ -311,8 +309,7 @@ pub fn judge_settled(run: &Run, genesis: KvReplica, interval: u64) -> Vec<crate:
         .flat_map(|(_, v)| v)
         .collect();
     if honest.is_empty() {
-        let replay: BTreeMap<Frame, Hash> =
-            replay(genesis, &reference_log(run)).into_iter().map(|((_, f), h)| (f, h)).collect();
+        let replay = replay(genesis, &reference_log(run));
         return crate::props::defaults_settled(&run.trace, &replay, &run.end_pairs, interval);
     }
     let mut replayed: Vec<(&LogVersion, BTreeMap<Frame, Hash>)> = Vec::new();
@@ -321,8 +318,7 @@ pub fn judge_settled(run: &Run, genesis: KvReplica, interval: u64) -> Vec<crate:
         let roots = match replayed.iter().find(|(x, _)| x.log == v.log) {
             Some((_, roots)) => roots.clone(),
             None => {
-                let roots: BTreeMap<Frame, Hash> =
-                    replay(genesis.clone(), &v.log).into_iter().map(|((_, f), h)| (f, h)).collect();
+                let roots = replay(genesis.clone(), &v.log);
                 replayed.push((v, roots.clone()));
                 roots
             }
@@ -334,7 +330,7 @@ pub fn judge_settled(run: &Run, genesis: KvReplica, interval: u64) -> Vec<crate:
     out
 }
 
-/// The longest final log among the honest nodes: the replay's input. P1 checks that the others agree with it.
+/// The longest settled log among the honest nodes: the replay's input. P4s checks that the others agree with it.
 pub fn reference_log(run: &Run) -> Vec<(Frame, Vec<KvEntry>)> {
     run.final_logs
         .iter()

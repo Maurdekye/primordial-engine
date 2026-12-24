@@ -2,7 +2,7 @@
 //!
 //! The property checkers read only this. The event names follow the agreed TraceEvent vocabulary (DESIGN.md 10,
 //! S3.8), but the types here are local stand-ins until pe-seams v0 carries `TraceEvent`. The recorder's own events
-//! (`ReplicaRoot`, `Restore`, `Panicked`) come from the harness, not from code under test.
+//! (`Unsettled`, `RolledBack`, `Breach`, `Panicked`) come from the harness, not from code under test.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -10,8 +10,6 @@ use crate::clock::Nanos;
 
 pub type Node = u32;
 pub type Frame = u64;
-pub type Line = u64;
-pub type Height = u64;
 pub type Hash = [u8; 32];
 
 /// One entry, named by its author's chain position.
@@ -60,32 +58,19 @@ pub enum Ev {
     SigRoot { frame: Frame, digest: Hash, root: Hash, floor: Frame },
     /// (M2 F6 H) The node's frame signatures report pair (`a` < `b`, node ids) in `state`.
     Pair { a: Node, b: Node, state: PairTrace },
-    /// A cut became final at this node. `cut` is the cut's hash; `root` its state hash. Since M2 F6 only the M0 mock
-    /// ([`crate::mock::LockstepNode`]) makes cuts; P1-P5 read it.
-    Final { line: Line, height: Height, frame: Frame, cut: Hash, root: Hash },
-    /// pe-agree: an entry is void, decided by the named final cut. `None` means it was decided some other way, which
-    /// P4 forbids.
-    Voided { entry: EntryRef, by: Option<(Line, Height)>, reason: u16 },
+    /// The agreement: an entry is void, for `reason`.
+    Voided { entry: EntryRef, reason: u16 },
     /// pe-agree or the replica: an input refused, naming its author.
     Refused { entry: EntryRef, reason: u16 },
     /// pe-agree: `receive` returned a fault naming an author.
     Fault { author: Node, reason: u16 },
     /// pe-agree: a frame at which the node did not apply local input or step. Must never happen (P8).
     Paused { frame: Frame },
-    /// Recorder: the replica's root after stepping to `frame` (the M0 mock's; P1).
-    ReplicaRoot { frame: Frame, root: Hash },
-    /// Recorder: the replica's floor moved to `frame`: the frame of the newest final cut whose entries this node holds
-    /// in full. It can lag the line's `Final`: a non-voter can learn that a cut is final before all its entries arrive
-    /// (engine-architect). Since M2 F6 only the M0 mock emits it (P3).
-    Floor { frame: Frame },
     /// Recorder: an `Advance` rolled back to `frame` (`Advance.rolled_back_to`) and replayed forward from it.
     RolledBack { frame: Frame },
-    /// Recorder: the entry source broke its contract (P15, P15s); `rule` names the call that showed it. With the vote
-    /// (P15): it handed over a `final_cut` while the member lacked an entry the cut names, a final cut's height went
-    /// back, or `entries_at` below the final frame held an entry the final cut does not cover or has voided. Without
-    /// it (P15s): `entries_at`, `kept_from` or the served set broke S3's answer, or the horizon went back. Either
-    /// way, a void reported (`verdict`, `void_reason`) for an entry it does not hold. All per member (S3 v1.1): never
-    /// an ordering across members.
+    /// Recorder: the entry source broke its contract (P15s); `rule` names the call that showed it: `entries_at`,
+    /// `kept_from` or the served set broke S3's answer, the horizon went back, or a void was reported (`verdict`,
+    /// `void_reason`) for an entry it does not hold. All per member (S3 v1.1): never an ordering across members.
     Breach { rule: &'static str, detail: String },
     /// Recorder: a call into code under test panicked.
     Panicked { call: String, message: String },

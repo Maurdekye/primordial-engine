@@ -1209,6 +1209,27 @@ fn a_member_rejoined_under_the_same_key_from_a_new_process_does_not_hold_h() {
     }
 }
 
+/// (@design-reviewer) Somebody let in 1.5 s ago has shown nothing yet, since they have no world. `h` stands at their admission
+/// until they do; what others did is here for as long as ever, and a state of just now can be given to them. Once they
+/// play, they count. Red if they count all along: a joiner would wait for itself.
+#[test]
+fn whoever_only_joins_does_not_hold_up_the_world_they_wait_for() {
+    use pe_seams::EntrySource;
+    let (mut s, at) = left_and_admitted_again(685);
+    let present = |s: &Sim| s.clock.frame_at(HostTime(s.now)).expect("a frame");
+    let (h, but) = (s.nodes[0].horizon(), s.nodes[0].horizon_but_joining());
+    assert!(h.is_some_and(|h| h.0 <= at.0 + 10), "h stands at the Admit, {at:?}: {h:?}");
+    assert!(but.is_some_and(|f| f.0 + 30 > present(&s).0), "{but:?} at {:?}", present(&s));
+    restart_member_1(&mut s, &[0, 1], &[0]);
+    let t = s.now / MS;
+    s.run(t + 3_000);
+    s.cut_off = Some(1);
+    let t = s.now / MS;
+    s.run(t + 1_500);
+    let (h, but) = (s.nodes[0].horizon(), s.nodes[0].horizon_but_joining());
+    assert!(but == h && h.is_some_and(|h| h.0 + 60 < present(&s).0), "{but:?} and {h:?} at {:?}", present(&s));
+}
+
 /// (Point 2) The new `Admit` is news of its own: `Joined`, not the leave undone, which the players were told as "their
 /// leave didn't take effect". And the member's silence counts from it, not from its first membership ("isn't responding
 /// (304 s)" the moment it came back).
