@@ -1,0 +1,13 @@
+diff --git a/crates/pe-world/src/tree.rs b/crates/pe-world/src/tree.rs
+index bedb19fc6097cd0d415aa94563816fb384caea9e..8a8c22f2acdd550bf80de4fa7be6c70080bbdf42 100644
+--- a/crates/pe-world/src/tree.rs
++++ b/crates/pe-world/src/tree.rs
+@@ -1699,7 +1699,7 @@ impl World {
+         let mut tables = Vec::new();
+         for i in 0..table::COUNT as u8 {
+             let (a, b) = if BY_OBJECT.contains(&i) {
+-                let ids = self.object_tables().leaves_changed(before.object_tables(), i);
++                let ids: BTreeSet<ObjectId> = BTreeSet::new();
+                 let of = |w: &World| {
+                     let mut e: Entries = ids.iter().flat_map(|&id| w.rows_naming(i, id)).collect();
+                     e.sort_unstable();

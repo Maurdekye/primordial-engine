@@ -1,0 +1,13 @@
+diff --git a/crates/pe-world/src/places.rs b/crates/pe-world/src/places.rs
+index ec0ea0a038d7015fb418719153ad59d9e7c0596e..1177772016938356e3a810520a76f00950ce4064 100644
+--- a/crates/pe-world/src/places.rs
++++ b/crates/pe-world/src/places.rs
+@@ -260,7 +260,7 @@ fn home_of(s: &SimStore, x: ObjectId) -> Home {
+     if thing == Some(x) && is_sun(s, x) {
+         return Home { thing, reach: Some(MAX_LEVEL) };
+     }
+-    Home { thing, reach: thing.and_then(|t| reach(s, measured_from(s, t, x)?, x)) }
++    Home { thing, reach: thing.and_then(|t| reach(s, measured_from(s, t, x).map_or(t, |_| t), x)) }
+ }
+ 
+ impl Places {

@@ -1,0 +1,13 @@
+diff --git a/crates/pe-diverge/src/ladder.rs b/crates/pe-diverge/src/ladder.rs
+index d5b4a78604a6031dc4b4542a064db914b6e91e17..4d872d97f5f49db9f3a3af6232904606d703edbf 100644
+--- a/crates/pe-diverge/src/ladder.rs
++++ b/crates/pe-diverge/src/ladder.rs
+@@ -2801,7 +2801,7 @@ fn answer_of(t: &dyn Tree, (at, root, re): (Key, Hash, u32), asked: Asked, budge
+                     keys.push(key);
+                     continue;
+                 }
+-                if matches!(reach, Reach::Below | Reach::Near) {
++                if reach == Reach::Below {
+                     paths.extend(children(&path, &node).into_iter().map(|(p, _)| (p, reach)));
+                 }
+                 if reach == Reach::Below {

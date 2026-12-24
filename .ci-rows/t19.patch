@@ -1,0 +1,13 @@
+diff --git a/crates/pe-world/src/places.rs b/crates/pe-world/src/places.rs
+index ec0ea0a038d7015fb418719153ad59d9e7c0596e..0b34d26532627f3f43e532aa7689fbcf81d22e88 100644
+--- a/crates/pe-world/src/places.rs
++++ b/crates/pe-world/src/places.rs
+@@ -225,7 +225,7 @@ fn reach(s: &SimStore, from: ObjectId, x: ObjectId) -> Option<i32> {
+     }
+     let k = at.scale.iter().fold(0.0f64, |m, v| m.max(f64::from(v.abs())));
+     let radius = solid_radius(s.get(x)).max(drawn_radius(s.get(x))) * k;
+-    level_of((at.pos - Pos::ORIGIN).length() + radius)
++    level_of(2.0 * ((at.pos - Pos::ORIGIN).length() + radius))
+ }
+ 
+ /// The object that the reach of `x`, a part of `thing`, is measured from: the thing. Of what belongs to a player, the first

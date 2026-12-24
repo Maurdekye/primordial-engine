@@ -2739,6 +2739,126 @@ fn a_key_that_leaves_the_member_list_is_closed_and_refused_with_a_reason_it_can_
     assert_eq!(join_requests(&net.nodes[b], ka), 0, "A dialled nothing");
 }
 
+/// Every link that was up and ends is told down, once, at the side that closes it too (@harness-eng, @engine-architect): the
+/// peer left the member list, the app refused it, the session split from it, it broke the protocol, or this endpoint stops.
+/// Red before: only the other side heard of it, and this side's app took the link for up from then on.
+#[test]
+fn a_link_this_side_closes_is_told_down_here_too() {
+    type Close = fn(&mut Net, usize, usize);
+    let ways: [(&str, Close); 5] = [
+        ("off the list", |net, a, _| net.nodes[a].core.set_clock_members(vec![])),
+        ("refused", |net, a, b| {
+            let (now, kb) = (net.now, net.nodes[b].key);
+            net.nodes[a].core.refuse(now, kb, Refusal { code: CloseCode::NotAdmitted, detail: "out".into() });
+        }),
+        ("split", |net, a, b| {
+            let (now, kb) = (net.now, net.nodes[b].key);
+            net.nodes[a].core.split(now, kb);
+        }),
+        ("a fault", |net, a, b| {
+            let ka = net.nodes[a].key;
+            net.nodes[b].core.testing_send_record(&ka, vec![0x7f, 0]);
+        }),
+        ("stopped", |net, a, _| {
+            let now = net.now;
+            net.nodes[a].core.close_all(now);
+        }),
+    ];
+    for (how, close) in ways {
+        let (mut net, a, b) = members_with(redialling(60_000));
+        let (ka, kb) = (net.nodes[a].key, net.nodes[b].key);
+        run_admitting(&mut net, a, b, 300);
+        clear(&mut net);
+        close(&mut net, a, b);
+        // Past the time a closed connection drains.
+        net.run(3_000);
+        let downs = |i: usize, p| net.nodes[i].events.iter().filter(|e| **e == NetEvent::LinkDown { peer: p }).count();
+        assert_eq!(
+            (downs(a, kb), downs(b, ka)),
+            (1, 1),
+            "{how}: {:?} / {:?}",
+            net.nodes[a].events,
+            net.nodes[b].events
+        );
+        assert!(!net.up(a, kb) && !net.up(b, ka), "{how}");
+    }
+}
+
+/// X hears nothing any more, closes and dials again, while Y still holds the old link. X's new connection takes that one's
+/// place at Y (6.2) and says nothing of it. Y's app doesn't admit it in time, so Y closes it, for which quinn reports no loss.
+/// Y is told that the link is down, once. Red before: Y's app took X's link for up for good, so it never dialled X again.
+/// (One that is lost to silence first says so by itself.) Which connection wins the contest varies from run to run, so rounds go
+/// on until the new one has.
+#[test]
+fn a_link_lost_with_the_connection_that_took_its_place_is_told_down() {
+    let mut replaced = 0;
+    let in_time = |c: &mut Config| {
+        redialling(60_000)(c);
+        c.t_welcome = std::time::Duration::from_secs(1); // before `T_idle`
+    };
+    for round in 0..60 {
+        let (mut net, a, b) = members_with(in_time);
+        let (x, y) = if round % 2 == 0 { (a, b) } else { (b, a) };
+        let kx = net.nodes[x].key;
+        net.dead = vec![net.nodes[x].addr];
+        net.run(4_800); // X closed at T_idle (3 s) and dials; Y still holds the old link
+        net.dead.clear();
+        let y_addr = net.nodes[y].addr;
+        // As in the row above: no stateless reset ends the old link first.
+        net.extra =
+            Some(Box::new(
+                move |_, from, _, bytes| {
+                    if from == y_addr && bytes.first().is_some_and(|b| b & 0x80 == 0) { 1_000_000 } else { 0 }
+                },
+            ));
+        clear(&mut net);
+        let down = |net: &Net| net.nodes[y].events.iter().filter(|e| **e == NetEvent::LinkDown { peer: kx }).count();
+        for _ in 0..200 {
+            net.run(10);
+            if join_requests(&net.nodes[y], kx) > 0 {
+                break;
+            }
+        }
+        if join_requests(&net.nodes[y], kx) == 0 || down(&net) > 0 {
+            continue;
+        }
+        cut_off(&mut net, x);
+        net.run(12_000);
+        assert_eq!(down(&net), 1, "round {round}: {:?}", net.nodes[y].events);
+        assert!(!net.up(y, kx), "round {round}");
+        // Only where Y closed it. Else the old link had won, and was lost to silence.
+        let closed = |l: &Lifecycle| matches!(l, Lifecycle::Refused { peer, by_me: true, .. } if *peer == kx);
+        replaced += usize::from(net.nodes[y].life.iter().any(closed));
+        if replaced == 3 {
+            break;
+        }
+    }
+    assert!(replaced > 0, "the new connection never took the old link's place");
+}
+
+/// Another member introduces a player: A's app hears where it is whether A lists it already or not, and only for one it
+/// doesn't list is that an introduction, which may let somebody in. Red before: of a member A heard nothing, so its app went
+/// on dialling where that one had been before it came back.
+#[test]
+fn a_member_introduced_again_is_told_with_where_it_is_now() {
+    let (mut net, a, b) = members_with(redialling(60_000));
+    let (ka, kb) = (net.nodes[a].key, net.nodes[b].key);
+    let key = |seed: u8| pe_seams::MemberKey(Identity::from_seed(&[seed; 32]).public());
+    let (listed, stranger) = (key(31), key(32));
+    net.nodes[a].core.set_clock_members(vec![kb, listed]);
+    clear(&mut net);
+    net.nodes[b].core.testing_send_record(&ka, rendezvous(listed, &nowhere(1, 2)));
+    net.nodes[b].core.testing_send_record(&ka, rendezvous(stranger, &nowhere(2, 2)));
+    net.run(100);
+    let told: Vec<&Lifecycle> = (net.nodes[a].life.iter())
+        .filter(|l| matches!(l, Lifecycle::Introduced { .. } | Lifecycle::Whereabouts { .. }))
+        .collect();
+    let here = Lifecycle::Whereabouts { peer: listed, addrs: nowhere(1, 2) };
+    let new = Lifecycle::Introduced { by: kb, peer: stranger, addrs: nowhere(2, 2) };
+    assert_eq!(told.len(), 2, "{told:?}");
+    assert!(told.contains(&&here) && told.contains(&&new), "{told:?}");
+}
+
 /// M2 F6: a kick that loses its effect. A's list drops B and then takes it back, and A dials B at once from B's last
 /// addresses: the A-B link returns within a few round trips, with one connection, and lanes work both ways.
 #[test]

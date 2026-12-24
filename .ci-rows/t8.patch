@@ -1,0 +1,13 @@
+diff --git a/crates/pe-world/src/tree/cells.rs b/crates/pe-world/src/tree/cells.rs
+index a563debc103a93e6c349d3f340f340d0d15c1328..8de5db2ca772c1f28673cd7cecbe583b5f2aaf44 100644
+--- a/crates/pe-world/src/tree/cells.rs
++++ b/crates/pe-world/src/tree/cells.rs
+@@ -63,7 +63,7 @@ impl ThingNode {
+         from_above.push(u8::from(thing.protector.is_some()));
+         from_above.extend(thing.protector.iter().flat_map(|m| m.0));
+         from_above.push(u8::from(thing.off));
+-        Node::Thing { id, own: self.own, from_above, parts: Trie::root_hash(self.parts.as_ref()) }
++        Node::Thing { id, own: self.own, from_above: Vec::new(), parts: Trie::root_hash(self.parts.as_ref()) }
+     }
+ }
+ 

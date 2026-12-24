@@ -1,0 +1,13 @@
+diff --git a/crates/pe-diverge/src/ladder.rs b/crates/pe-diverge/src/ladder.rs
+index d5b4a78604a6031dc4b4542a064db914b6e91e17..a3fe3fc7d9fa8d19ccc3bb9d4a7594cc686b8d18 100644
+--- a/crates/pe-diverge/src/ladder.rs
++++ b/crates/pe-diverge/src/ladder.rs
+@@ -1461,7 +1461,7 @@ impl Diverge {
+                 match &w.what {
+                     Wanted::Path { path, .. } if all => paths.push((path.clone(), Reach::Below)),
+                     Wanted::Path { path, bare: true } => paths.push((path.clone(), Reach::Bare)),
+-                    Wanted::Path { path, .. } => paths.push((path.clone(), Reach::Near)),
++                    Wanted::Path { path, .. } => paths.push((path.clone(), Reach::Node)),
+                     Wanted::Key(k) => keys.push(*k),
+                 }
+             }

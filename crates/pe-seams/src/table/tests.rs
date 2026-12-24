@@ -319,6 +319,25 @@ fn the_only_admin_comes_back_through_a_guest() {
     assert_eq!(role(&t, GUS), Some(GUEST_ROLE));
 }
 
+/// How long the domain stays open without an admin: 30 s at first, which no row says, and what an admin sets after that. Red with
+/// it left out of the rows: whoever joins would count 30 s.
+#[test]
+fn how_long_it_stays_open_is_an_admin_s_choice() {
+    let mut t = table();
+    let open = |secs| GovOp::Matrix(SetMatrix::StaysOpen { secs });
+    let at_first = t.rows();
+    assert_eq!((t.stays_open(), step(&mut t, 3, ANA, open(30))), (30, Verdict::Nothing(Why::NoChange)));
+    assert!(!step(&mut t, 3, GUS, open(60)).has_effect(), "a guest can't");
+    assert_eq!((step(&mut t, 4, ANA, open(300)), t.stays_open()), (Verdict::Rules, 300));
+    assert_eq!(read(&t.rows()), Some(t.clone()));
+    step(&mut t, 5, ANA, open(30));
+    assert_eq!(t.rows(), at_first);
+    // One that says it though it is what every table starts with isn't a table's.
+    let mut rows = t.rows();
+    rows[0].1.extend_from_slice(&30u16.to_le_bytes());
+    assert_eq!(read(&rows), None);
+}
+
 /// What can be done to the roles: Admin is out of reach, one in use can't go, there are at most [`MAX_ROLES`], and a new
 /// one never takes another's id.
 #[test]
@@ -336,6 +355,8 @@ fn the_roles_can_be_changed_but_for_admin() {
         SetMatrix::New { role: BUILDER, name: "Boss".into(), rights: ROLE_ADMIN | 1 },
         SetMatrix::New { role: BUILDER, name: "Later".into(), rights: 1 << 9 },
         SetMatrix::Rights { role: GUEST_ROLE, rights: 1 << 5 },
+        SetMatrix::StaysOpen { secs: 4 },
+        SetMatrix::StaysOpen { secs: 3_601 },
     ];
     for c in refused {
         assert_eq!(step(&mut t, 3, ANA, m(c.clone())), not_allowed, "{c:?}");

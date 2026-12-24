@@ -1,0 +1,13 @@
+diff --git a/crates/pe-diverge/src/ladder.rs b/crates/pe-diverge/src/ladder.rs
+index d5b4a78604a6031dc4b4542a064db914b6e91e17..82de4827286f64758c7e158bdcc162aa64e34d00 100644
+--- a/crates/pe-diverge/src/ladder.rs
++++ b/crates/pe-diverge/src/ladder.rs
+@@ -495,7 +495,7 @@ impl Repair {
+     /// else in a part that was left out.
+     fn settle_things(&mut self, tree: Option<&dyn Tree>, domain: DomainId) {
+         let (gone, seen) = std::mem::take(&mut self.things);
+-        for t in gone.difference(&seen) {
++        for t in gone.iter().filter(|_| seen.len() < usize::MAX) {
+             self.absent.insert(LeafKey::Placed(*t));
+             gone_outside(tree, domain, Placed::Thing(*t), &[], self);
+         }

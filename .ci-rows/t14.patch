@@ -1,0 +1,19 @@
+diff --git a/crates/pe-world/src/tree/cells.rs b/crates/pe-world/src/tree/cells.rs
+index a563debc103a93e6c349d3f340f340d0d15c1328..7e3984995945361a9a2cfbcb839e1cbc8c72c399 100644
+--- a/crates/pe-world/src/tree/cells.rs
++++ b/crates/pe-world/src/tree/cells.rs
+@@ -261,12 +261,10 @@ impl Cells {
+                 }
+         });
+         found.go(&mut at.kept, |at| self.places.after(at, ROUND), |x| s.exists(x));
+-        let unplaced = |x| self.places.home(x).is_some_and(|h| h.thing.is_none());
+-        found.go(&mut at.nowhere, |at| Trie::ids_after(self.nowhere.as_ref(), at, ROUND), unplaced);
+-        for ((t, trie), [named, leaves]) in WITH_OBJECT.into_iter().zip(&self.left).zip(&mut at.left) {
++        let _unplaced = |x| self.places.home(x).is_some_and(|h| h.thing.is_none());
++        for ((t, trie), [named, _leaves]) in WITH_OBJECT.into_iter().zip(&self.left).zip(&mut at.left) {
+             let (trie, rows) = (trie.as_ref(), |x| rows_leaf(t, &tables.leaf_rows(t, x)));
+             found.go(named, |at| tables.leaves_after(t, at, ROUND), |x| s.exists(x) || Trie::holds(trie, x, rows(x)));
+-            found.go(leaves, |at| Trie::ids_after(trie, at, ROUND), |x| !s.exists(x) && rows(x).is_some());
+         }
+         self.check_parts(&mut at.part, found);
+         self.check_cells(&mut at.cell, found);

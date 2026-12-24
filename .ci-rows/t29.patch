@@ -1,0 +1,15 @@
+diff --git a/crates/pe-world/src/import.rs b/crates/pe-world/src/import.rs
+index c1c2582f0673b0358b616e23d883d0226e4ee331..2c45c7d72cea0680f4b9089489d0840cdc0e40ec 100644
+--- a/crates/pe-world/src/import.rs
++++ b/crates/pe-world/src/import.rs
+@@ -703,6 +703,10 @@ impl World {
+         }
+         let mut w = self.clone();
+         for t in crate::tree::object_tables() {
++            let all = crate::tree::table_record(&self.table_entries(t));
++            if let Some(Err(e)) = w.import_table(t, &all) {
++                return Err(e);
++            }
+             for &id in ids {
+                 let theirs = from.rows_naming(t, id);
+                 let theirs: Vec<(&[u8], &[u8])> = theirs.iter().map(|(k, v)| (&k[..], &v[..])).collect();

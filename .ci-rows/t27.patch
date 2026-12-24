@@ -1,0 +1,13 @@
+diff --git a/crates/pe-diverge/src/ladder.rs b/crates/pe-diverge/src/ladder.rs
+index d5b4a78604a6031dc4b4542a064db914b6e91e17..afebba9e86b40a0a7f164650bd154b31f7407405 100644
+--- a/crates/pe-diverge/src/ladder.rs
++++ b/crates/pe-diverge/src/ladder.rs
+@@ -2790,7 +2790,7 @@ fn answer_of(t: &dyn Tree, (at, root, re): (Key, Hash, u32), asked: Asked, budge
+             while let Some((path, reach)) = paths.pop_front().filter(|_| used < most) {
+                 n += 1;
+                 let along = n > asked && reach == Reach::Near;
+-                if along && used - first >= first.max(NEAR_LEAST) {
++                if along && used >= NEAR_LEAST {
+                     break;
+                 }
+                 let Some(node) = node_of(t, &path) else { continue };

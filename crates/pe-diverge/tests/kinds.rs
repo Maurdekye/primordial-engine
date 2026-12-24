@@ -33,7 +33,7 @@ use pe_diverge::{Action, Config, Diverge, ImageEvent, ImageRefusal};
 use pe_replica::logic::{ScriptRow, ScriptRunner, StageOutcome, StageWorld};
 use pe_replica::mock::MockClock;
 use pe_replica::world::{
-    BodyRow, BodyStateRow, ClaimRow, Effects, HandRow, LogicFx, PhysicsSettings, SavedBodies, Unbuildable,
+    BodyRow, BodyStateRow, ClaimRow, Effects, HandRow, LogicFx, PhysicsPart, PhysicsSettings, SavedBodies, Unbuildable,
 };
 use pe_replica::{PeWorld, ReplicaConfig, ReplicaImpl, WorldModel};
 use pe_seams::{
@@ -158,17 +158,17 @@ impl WorldModel for Faulty {
     fn maintain_transforms(&mut self) -> u32 {
         self.inner.maintain_transforms()
     }
-    fn write_physics(&mut self, rows: &[(ObjectId, BodyStateRow)], global: Hash) {
-        self.inner.write_physics(rows, global)
+    fn write_physics(&mut self, rows: &[(ObjectId, BodyStateRow)], physics: &PhysicsPart) {
+        self.inner.write_physics(rows, physics)
     }
     fn write_physics_since(
         &mut self,
         last: &World,
         rows: &[(ObjectId, Option<BodyStateRow>)],
-        global: Hash,
+        physics: &PhysicsPart,
         bodies: &dyn SavedBodies,
     ) -> bool {
-        self.inner.write_physics_since(last, rows, global, bodies)
+        self.inner.write_physics_since(last, rows, physics, bodies)
     }
     fn take_kept_check(&self) -> (u64, u64) {
         self.inner.take_kept_check()
@@ -665,7 +665,7 @@ fn a_damaged_body_state_row_never_reaches_a_root() {
     net.run(80);
     let damaged = *net.peers[VICTIM].damaged.lock().unwrap();
     // The damage was real: it moved the world's own root, and only the replica's rewrite keeps it out of the roots.
-    assert_eq!(damaged, Some((LeafKey::Object(ObjectId::from_u128(BALL)), true)), "the live damage hit the ball's row");
+    assert_eq!(damaged, Some((LeafKey::Placed(ObjectId::from_u128(BALL)), true)), "the live damage hit the ball's row");
     // From the start: the replica's first root (frame 0) is taken after the same rewrite.
     let mut w = fixture();
     let before = w.root();
@@ -719,7 +719,7 @@ fn a_physics_world_divergence_from_the_start_is_cured_by_rung_2_with_the_honest_
     let c = v.d.counters().clone();
     assert_eq!((c.episodes, c.takes), (1, 1), "{c:?}");
     assert_eq!(c.cured_by_rung[..2], [0, 1], "{c:?}");
-    assert!(fetched(&net).contains(&LeafKey::Object(ball)), "{:?}", fetched(&net));
+    assert!(fetched(&net).contains(&LeafKey::Placed(ball)), "{:?}", fetched(&net));
     assert!(v.sent.iter().any(|m| matches!(m, Msg::PhysicsRequest { .. })), "no physics image asked for");
     assert!(net.converged() && net.in_step(), "not converged after rung 2");
     assert!(!v.d.is_repairing());
@@ -791,7 +791,7 @@ fn repair_meshes(n: usize, lens: &'static [usize]) -> Net {
     // Rung 1 fails first (no recheck cures a world wrong from the start); the take never asks another source.
     assert_eq!((c.rung_failures, c.source_faults), (1, 0), "{c:?}");
     let fetched = fetched(&net);
-    let want = MESHED.iter().take(n).map(|id| LeafKey::Object(ObjectId::from_u128(*id)));
+    let want = MESHED.iter().take(n).map(|id| LeafKey::Placed(ObjectId::from_u128(*id)));
     assert!(want.into_iter().all(|k| fetched.contains(&k)), "the meshed objects' leaves: {fetched:?}");
     assert!(net.converged() && net.in_step(), "not converged after rung 2");
     for (i, r) in refs.iter().enumerate() {

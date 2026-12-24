@@ -300,8 +300,9 @@ fn send(queue: &EditQueue, tx: Transaction) -> Result<(), String> {
 }
 
 /// Whether this machine lags behind the domain, or `None` while it should wait: until its world is complete (`was`: it has
-/// caught up before), and for [`SETTLE`] of a lag (`since`), which most don't outlast. After that it goes on with the world
-/// it has, as pe-api does for a change: a commit for a script that somebody started meanwhile is refused as `Stale`.
+/// caught up before, or opened the domain, [`ApiShared::opened_here`]), and for [`SETTLE`] of a lag (`since`), which most
+/// don't outlast. After that it goes on with the world it has, as pe-api does for a change: a commit for a script that
+/// somebody started meanwhile is refused as `Stale`.
 fn lag(since: &mut Option<Instant>, is: bool, was: bool, now: Instant) -> Option<bool> {
     if is {
         *since = None;
@@ -546,6 +547,31 @@ mod tests {
             now += SETTLE;
         }
         assert_eq!(why(&s, &f), "the other players' PCs didn't build it, 3 times");
+    }
+
+    /// A PC that opened its home and hasn't caught up with the present even once builds its scripts all the same: its world has
+    /// been complete from the start. Red with an opener waiting as a joiner does.
+    #[test]
+    fn a_home_that_never_ran_at_full_speed_starts_its_scripts_too() {
+        let f = Fx::new(1);
+        let (line, rate) = (pe_seams::LineId::origin(), pe_seams::SimRate::DEFAULT);
+        let facts = crate::api::Facts { world_name: "My Domain".into(), line, rate, me: Some(f.keys[0]) };
+        let shared = crate::api::Ports::new(f.snap(), facts, || {}).shared;
+        shared.opened_here();
+        assert!(!shared.is_caught_up());
+        let (built, builds) = std::sync::mpsc::channel();
+        let stop = AtomicBool::new(false);
+        let build = move |_: &[u8]| {
+            let _ = built.send(());
+            Err::<Module, String>("not in this test".into())
+        };
+        let begun = std::thread::scope(|s| {
+            s.spawn(|| run(&shared, f.keys[0], &stop, build, |_| Ok(())));
+            let begun = builds.recv_timeout(SETTLE * 12);
+            stop.store(true, Ordering::Release);
+            begun
+        });
+        begun.expect("it is being built");
     }
 
     /// A commit this machine couldn't send isn't one of the three; one sent that never shows is.
