@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/picture.rs b/crates/pe-app/src/picture.rs
+index 98ea31bfa777392efbe58a79d0893f887ee14d15..2364b3cfb3b3dea121462ba43af527ee9b52ef8f 100644
+--- a/crates/pe-app/src/picture.rs
++++ b/crates/pe-app/src/picture.rs
+@@ -359,7 +359,7 @@ impl Kept {
+         let wait = before.map_or(NAMED, |r| {
+             // Left alone for twice its wait, it is as if it had never been read: a slideshow's images are, each time round.
+             if since.saturating_duration_since(r.last) > 2 * r.wait() {
+-                r.times = 0;
++                
+             }
+             r.wait()
+         });

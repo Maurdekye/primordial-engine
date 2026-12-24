@@ -6,7 +6,7 @@ use pe_core::{Frame, MemberKey, ObjectId, Offset, Pos};
 use pe_seams::test_util::{EntryBuilder, TestKeys};
 use pe_seams::{Class, Note, Outcome, Reason, SignedEntry};
 use pe_sim::Transform;
-use pe_world::components::{Body, DEFAULT_STRENGTH, Hand, Shape, hand_mode, shape_kind};
+use pe_world::components::{Collider, DEFAULT_STRENGTH, Hand, RigidBody, hand_mode, shape_kind};
 use pe_world::input::{MAX_POSES, frames};
 use pe_world::{BlobStore, Footprint, HandPose, Input, InputSettings, PutBack, Read, World, input_phase, perm};
 
@@ -39,8 +39,8 @@ struct Fx {
     w: World,
 }
 
-fn sphere(r: f32) -> Shape {
-    Shape { kind: shape_kind::SPHERE, size: [r, 0.0, 0.0], ..Shape::default() }
+fn sphere(r: f32) -> Collider {
+    Collider { kind: shape_kind::SPHERE, size: [r, 0.0, 0.0], ..Collider::default() }
 }
 
 fn fx() -> Fx {
@@ -61,7 +61,7 @@ fn fx() -> Fx {
     w.create(oid(FAR), None, ka, pe_world::GENESIS).unwrap();
     w.insert(oid(FAR), Transform::at(at(10.0, 0.0))).unwrap();
     for id in [TRAY, CUP, FAR] {
-        w.insert(oid(id), Body::default()).unwrap();
+        w.insert(oid(id), RigidBody::STATIC_DEFAULT).unwrap();
         w.insert(oid(id), sphere(0.1)).unwrap();
     }
     Fx { a: EntryBuilder::new(&keys, 0), b: EntryBuilder::new(&keys, 1), ka, kb, w }
@@ -540,7 +540,7 @@ fn pose_at(x: f64, y: f64, engaged: bool) -> HandPose {
 fn ball(w: &mut World, owner: MemberKey, id: u128, (x, y): (f64, f64), r: f32, grabbable: u8) {
     w.create(oid(id), None, owner, pe_world::GENESIS).unwrap();
     w.insert(oid(id), Transform::at(at(x, y))).unwrap();
-    w.insert(oid(id), Body { grabbable, ..Body::default() }).unwrap();
+    w.insert(oid(id), RigidBody { grabbable, ..RigidBody::STATIC_DEFAULT }).unwrap();
     w.insert(oid(id), sphere(r)).unwrap();
 }
 
@@ -581,8 +581,8 @@ fn the_pick_is_the_nearest_grabbable_surface_within_reach_alone() {
 fn plank(w: &mut World, owner: MemberKey, id: u128, (x, y): (f64, f64), half: [f32; 3], rot: [f32; 4]) {
     w.create(oid(id), None, owner, pe_world::GENESIS).unwrap();
     w.insert(oid(id), Transform::at(at(x, y)).with_rot(rot)).unwrap();
-    w.insert(oid(id), Body { grabbable: 1, ..Body::default() }).unwrap();
-    w.insert(oid(id), Shape { kind: shape_kind::BOX, size: half, ..Shape::default() }).unwrap();
+    w.insert(oid(id), RigidBody { grabbable: 1, ..RigidBody::STATIC_DEFAULT }).unwrap();
+    w.insert(oid(id), Collider { kind: shape_kind::BOX, size: half, ..Collider::default() }).unwrap();
 }
 
 /// The 11-27 platform: 2 x 0.3 x 2 m, bounding radius 1.42 m.
@@ -662,7 +662,7 @@ fn the_pick_skips_what_a_grab_would_refuse_and_takes_what_my_other_hand_holds() 
     let kb = f.kb;
     f.w.create(oid(40), Some(oid(NEAR)), kb, pe_world::GENESIS).unwrap();
     f.w.insert(oid(40), Transform::local([0.0, 0.3, 0.0])).unwrap();
-    f.w.insert(oid(40), Body { grabbable: 1, ..Body::default() }).unwrap();
+    f.w.insert(oid(40), RigidBody { grabbable: 1, ..RigidBody::STATIC_DEFAULT }).unwrap();
     f.w.insert(oid(40), sphere(0.05)).unwrap();
     ok(&input(&mut f.w, 1, &mut f.b, hand(HAND_B, vec![pose_at(0.12, 0.3, true)], 0)));
     ok(&input(&mut f.w, 1, &mut f.b, grab(40, HAND_B)));
@@ -762,7 +762,7 @@ fn a_grab_s_verdict_is_the_same_recording_or_not() {
                 None => Transform::at(at(0.5, 0.0)),
             };
             f.w.insert(oid(id), t).unwrap();
-            f.w.insert(oid(id), Body::default()).unwrap();
+            f.w.insert(oid(id), RigidBody::STATIC_DEFAULT).unwrap();
             f.w.insert(oid(id), sphere(0.05)).unwrap();
             ids.push(id);
         }

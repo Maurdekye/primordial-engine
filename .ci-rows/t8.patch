@@ -1,0 +1,13 @@
+diff --git a/crates/pe-render/src/images.rs b/crates/pe-render/src/images.rs
+index e8847819ce6e8e4d23bdc8246d667927fd5b4f9d..d60aac56ff4f429a0aed3b96604c0427600dbb7f 100644
+--- a/crates/pe-render/src/images.rs
++++ b/crates/pe-render/src/images.rs
+@@ -565,7 +565,7 @@ impl Images {
+                 }
+                 Waits::HeldBack => {
+                     h.grows = Some(frame);
+-                    continue;
++                    return;
+                 }
+             }
+             if frame - since <= KEEP_FRAMES {

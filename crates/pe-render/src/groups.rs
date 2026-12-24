@@ -231,9 +231,11 @@ mod tests {
                 scale: [1.0; 3],
                 shape: pe_seams::Shape::Sphere { radius: 0.1 },
                 appearance: crate::scene::DEFAULT_APPEARANCE,
+                material: None,
                 radius: 0.1,
                 outline: Some([1.0; 4]),
                 ghost: None,
+                shadows: true,
             });
         }
         let mut hand = s.items[0].clone();

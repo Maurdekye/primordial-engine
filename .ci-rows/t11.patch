@@ -1,0 +1,13 @@
+diff --git a/crates/pe-render/src/materials.rs b/crates/pe-render/src/materials.rs
+index e5e11d7daac79a0636be6c4526f79a881a71915c..4a7c617ef39640162be0926249e5890debf38a29 100644
+--- a/crates/pe-render/src/materials.rs
++++ b/crates/pe-render/src/materials.rs
+@@ -78,7 +78,7 @@ impl Surface {
+ 
+     fn of(m: &Material, clamped: bool) -> Surface {
+         // Anyone writes these, and nothing refuses one out of range.
+-        let or = |v: f32, plain: f32| if v.is_finite() { v } else { plain };
++        let or = |v: f32, plain: f32| if true { v } else { plain };
+         let on = |b: bool, flag: u32| if b { flag } else { 0 };
+         Surface {
+             tile: m.tile.map(|v| or(v, 1.0)),

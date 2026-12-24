@@ -7,7 +7,7 @@ use pe_core::{Frame, Hash, MemberKey, ObjectId, Offset, Pos};
 use pe_seams::test_util::{EntryBuilder, TestKeys};
 use pe_seams::{Class, GuestLimit, Outcome, Reason};
 use pe_sim::{Component, ComponentId, Transform};
-use pe_world::components::{Light, Made, Playback, ids};
+use pe_world::components::{Active, Folder, Light, Made, Name, Playback, ids};
 use pe_world::content::Content;
 use pe_world::edit::{Actor, AssetTarget, Op, Row, Target, Transaction};
 use pe_world::guests::{Count, Limits};
@@ -58,7 +58,11 @@ fn on(id: ObjectId) -> Target {
 
 impl Fx {
     fn run(&mut self, who: usize, ops: Vec<Op>) -> Result<Vec<ObjectId>, Reason> {
-        let e = self.who[who].next(Class::Edit, Frame(1), Bytes::from(tx(ops).encode()));
+        self.run_tx(who, tx(ops))
+    }
+
+    fn run_tx(&mut self, who: usize, t: Transaction) -> Result<Vec<ObjectId>, Reason> {
+        let e = self.who[who].next(Class::Edit, Frame(1), Bytes::from(t.encode()));
         let before = self.w.root();
         let out = match self.w.apply_edit(Frame(1), &e).0 {
             Outcome::Applied { created, .. } => Ok(created),
@@ -362,6 +366,64 @@ fn a_guest_deletes_nothing_that_holds_someone_else_s() {
     assert_eq!(f.run(1, vec![Op::Delete { id: on(mine) }]), Err(Reason::NotYours { object: lamp, maker: f.keys[0] }));
     f.run(0, vec![Op::Reparent { id: on(lamp), parent: Target::Root, index: None, keep_world: true }]).unwrap();
     f.run(1, vec![Op::Delete { id: on(mine) }]).unwrap();
+}
+
+/// Nor is it the guest's to switch off, by itself or by a move below something that is off. What is off already stays off,
+/// an admin may do both, and what is all the guest's own is theirs to switch.
+#[test]
+fn a_guest_switches_off_nothing_that_holds_someone_else_s() {
+    let mut f = fx();
+    let (mine, part, lamp, off_box) = (f.one(1), f.one(1), f.one(0), f.one(1));
+    let switch = |id, on_: u8| Op::SetRow { id: on(id), row: row(Active { on: on_, ..Active::default() }) };
+    let hang = |id, parent| Op::Reparent { id: on(id), parent, index: None, keep_world: true };
+    f.run(1, vec![switch(off_box, 0), hang(part, on(mine))]).unwrap();
+    f.run(0, vec![hang(lamp, on(part))]).unwrap();
+    let theirs = Err(Reason::NotYours { object: lamp, maker: f.keys[0] });
+    for ops in [vec![switch(mine, 0)], vec![switch(part, 0)], vec![hang(mine, on(off_box))]] {
+        assert_eq!(f.run(1, ops), theirs);
+    }
+    assert!(!f.w.off(lamp));
+    // An admin may, and what they switched off is no longer made to go off by the guest.
+    f.run(0, vec![switch(mine, 0)]).unwrap();
+    f.run(1, vec![hang(mine, on(off_box))]).unwrap();
+    assert!(f.w.off(lamp));
+    f.run(0, vec![hang(mine, Target::Root), switch(mine, 1)]).unwrap();
+    f.run(0, vec![hang(mine, on(off_box))]).unwrap();
+    f.run(0, vec![hang(mine, Target::Root), hang(lamp, Target::Root)]).unwrap();
+    f.run(1, vec![switch(mine, 0)]).unwrap();
+    assert!(f.w.off(part) && !f.w.off(lamp));
+}
+
+/// Nor does the guest make it a folder's content, which nobody can grab: by a `Folder`, by the template folder's name, by
+/// a move into a folder, or by switching a folder on again. Taking the folder off is allowed, and so is moving the box
+/// with the lamp on it.
+#[test]
+fn a_guest_puts_nothing_of_someone_else_s_in_a_folder() {
+    let mut f = fx();
+    f.w.register_folders();
+    let (mine, lamp, folder) = (f.one(1), f.one(0), f.one(1));
+    let set = |id, r| Op::SetRow { id: on(id), row: r };
+    let hang = |id, parent| Op::Reparent { id: on(id), parent, index: None, keep_world: true };
+    let text = f.w.blobs().put(pe_world::templates::FOLDER.as_bytes());
+    let unlisted = row(Active::default());
+    let listed = row(Active::default().listing([ids::FOLDER]).unwrap());
+    f.run(1, vec![set(folder, row(Folder::default()))]).unwrap();
+    f.run(0, vec![hang(lamp, on(mine))]).unwrap();
+    let theirs = Err(Reason::NotYours { object: lamp, maker: f.keys[0] });
+    let mut named = tx(vec![set(mine, row(Name { text }))]);
+    named.inline = vec![pe_world::templates::FOLDER.as_bytes().to_vec()];
+    for t in [tx(vec![set(mine, row(Folder::default()))]), named, tx(vec![hang(mine, on(folder))])] {
+        assert_eq!(f.run_tx(1, t), theirs);
+    }
+    f.run(1, vec![set(mine, listed.clone()), set(mine, row(Folder::default()))]).unwrap();
+    assert_eq!(f.run(1, vec![set(mine, unlisted.clone())]), theirs);
+    assert!(!f.w.inert(lamp));
+    // An admin's folder it may be, and the guest may end that.
+    f.run(0, vec![set(mine, unlisted)]).unwrap();
+    assert!(f.w.inert(lamp));
+    f.run(1, vec![set(mine, listed)]).unwrap();
+    assert!(!f.w.inert(lamp));
+    f.run(1, vec![set(mine, row(at(5.0)))]).unwrap();
 }
 
 /// Without the right to scripts none is committed; and an edit needs the right to edit.

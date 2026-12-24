@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/hidden.rs b/crates/pe-app/src/hidden.rs
+index 5b86199eccd3291893e31bb3ce6c09cd81810ef5..4309a59c6b6d6c92206f8af13ce8bf7d591d10ed 100644
+--- a/crates/pe-app/src/hidden.rs
++++ b/crates/pe-app/src/hidden.rs
+@@ -68,7 +68,7 @@ pub fn media_of(view: &FrameView) -> Vec<MemberKey> {
+         let material = o.drawn.as_ref().filter(|d| d.material.has_images()).and_then(|d| d.material.by);
+         [o.file.as_ref().map(|f| f.by).or(sound), material]
+     };
+-    let media = view.objects.having(ViewHas::FILE | ViewHas::SOUND | ViewHas::MAPS);
++    let media = view.objects.having(ViewHas::FILE | ViewHas::SOUND);
+     let people: BTreeSet<MemberKey> = media.into_iter().flat_map(of).flatten().filter(|k| Some(*k) != me).collect();
+     people.into_iter().collect()
+ }

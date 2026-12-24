@@ -37,8 +37,10 @@ fn item(id: u128, pos: Pos, shape: Shape, color: [f32; 4]) -> DrawItem {
         shape,
         appearance: Appearance { base_color: color, ..DEFAULT_APPEARANCE },
         radius,
+        material: None,
         outline: None,
         ghost: None,
+        shadows: true,
     }
 }
 
@@ -70,6 +72,52 @@ fn scene_at(base: Pos) -> (Scene, Camera) {
 fn capture(r: &mut Renderer, s: &Scene, cam: Camera, size: [u32; 2]) -> Image {
     let p = r.capture(s, cam, size).expect("capture");
     p.wait(&r.context().device, Duration::from_secs(60)).expect("readback")
+}
+
+/// A flat rectangle is seen from its front, half extents wide, and not from behind.
+#[test]
+fn a_flat_rectangle_faces_forward() {
+    let Some(mut r) = renderer() else { return };
+    let cam = Camera::placed(
+        WorldPose { pos: Pos::ORIGIN, rot: DQuat::IDENTITY },
+        Fov::symmetric(1.0, 16.0 / 9.0),
+        DepthRange::DESKTOP,
+    );
+    let size = [160, 90];
+    let mut covered = |turn: f64| {
+        let mut s = Scene::default();
+        let flat = Shape::Flat { half_extents: [0.4, 0.2] };
+        let mut it = item(1, at(Pos::ORIGIN, [0.0, 0.0, -2.0]), flat, [0.9, 0.9, 0.9, 1.0]);
+        it.pose.rot = DQuat::from_rotation_y(turn);
+        let empty = capture(&mut r, &s, cam, size);
+        s.items.push(it);
+        let img = capture(&mut r, &s, cam, size);
+        img.rgba.chunks(4).zip(empty.rgba.chunks(4)).filter(|(a, b)| a != b).count() as f64
+    };
+    // Its share of the picture: 0.4 of 2 m * tan(0.5) * 16/9 across, 0.2 of 2 m * tan(0.5) up.
+    let t = 0.5f64.tan();
+    let want = 160.0 * 90.0 * (0.4 / (2.0 * t * 16.0 / 9.0)) * (0.2 / (2.0 * t));
+    let front = covered(0.0);
+    assert!((front / want - 1.0).abs() < 0.25, "{front} pixels, not about {want}");
+    assert_eq!(covered(std::f64::consts::PI), 0.0, "from behind");
+}
+
+/// An object that casts no shadow leaves the floor under it as bright as without it.
+#[test]
+fn an_object_may_cast_no_shadow() {
+    let Some(mut r) = renderer() else { return };
+    let (mut s, cam) = scene_at(Pos::ORIGIN);
+    s.items.truncate(1);
+    // A ball out of the picture, above it and toward the light.
+    let up = -glam::DVec3::from(s.environment.key_dir.map(f64::from)).normalize() * 4.0;
+    let bare = capture(&mut r, &s, cam, [160, 90]);
+    let ball = Shape::Sphere { radius: 0.5 };
+    s.items.push(item(2, at(Pos::ORIGIN, [up.x, up.y, up.z - 3.0]), ball, [0.8, 0.2, 0.15, 1.0]));
+    let shaded = capture(&mut r, &s, cam, [160, 90]);
+    assert!(shaded.rgba != bare.rgba, "its shadow falls on the floor");
+    s.items[1].shadows = false;
+    let without = capture(&mut r, &s, cam, [160, 90]);
+    assert!(without.rgba == bare.rgba, "and is gone when it casts none");
 }
 
 /// Test 4: a scene placed 10^15 m from the origin draws the same pixels as at the origin, because only differences

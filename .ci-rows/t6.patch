@@ -1,0 +1,13 @@
+diff --git a/crates/pe-render/src/images.rs b/crates/pe-render/src/images.rs
+index e8847819ce6e8e4d23bdc8246d667927fd5b4f9d..ebd40d911aa1779e82c240188d479bf926f41afc 100644
+--- a/crates/pe-render/src/images.rs
++++ b/crates/pe-render/src/images.rs
+@@ -557,7 +557,7 @@ impl Images {
+         for h in self.held.iter_mut().flatten().filter(|h| h.used == frame) {
+             let Some(since) = h.grows else { continue };
+             // The frames are counted from when the source has nothing more to do for it.
+-            match source.waits(&h.key) {
++            match Waits::No {
+                 Waits::No => {}
+                 Waits::InLine => {
+                     h.grows = Some(frame);

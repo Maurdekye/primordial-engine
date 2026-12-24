@@ -20,7 +20,8 @@
 use pe_core::ObjectId;
 use pe_sim::Component;
 
-use crate::components::{BlobRef, Folder, Name, Playback, Playlist};
+use crate::components::{Active, BlobRef, Folder, Name, Playback, Playlist};
+use crate::switch::{get_on, get_own, off_in, there};
 use crate::world::World;
 
 /// The name of a template folder.
@@ -40,7 +41,9 @@ pub fn is_folder_name(name: &str) -> bool {
 /// Whether `id` is a template folder in `store`: a root (no parent) named [`FOLDER`]. [`World::is_template_folder`]
 /// over a bare store, for a logic stage's copy (world-model.md 7.9), which has the store and not the world.
 pub fn is_template_folder_in(store: &pe_sim::SimStore, id: ObjectId) -> bool {
-    store.exists(id) && store.parent(id).is_none() && store.get::<Name>(id).is_some_and(|n| is_folder_name_ref(&n.text))
+    store.exists(id)
+        && store.parent(id).is_none()
+        && get_own::<Name>(store, id).is_some_and(|n| is_folder_name_ref(&n.text))
 }
 
 /// Whether `id` is inert in `store` (module doc): [`World::inert`] over a bare store.
@@ -52,7 +55,7 @@ pub fn inert_in(store: &pe_sim::SimStore, id: ObjectId) -> bool {
     for _ in 0..=crate::world::DEPTH_LIMIT_MAX {
         match store.parent(at) {
             Some(p) => {
-                if store.has::<Folder>(p) {
+                if get_own::<Folder>(store, p).is_some() {
                     return true;
                 }
                 at = p;
@@ -64,11 +67,21 @@ pub fn inert_in(store: &pe_sim::SimStore, id: ObjectId) -> bool {
 }
 
 /// `id`'s `Playback` where it has got to at `frame`, anchored there (world-model.md 3.2). An inert one is stored, not
-/// played, so no time has passed for it: its position is the one stored, however long ago that was.
+/// played, and one that is switched off isn't there, so no time has passed for either: its position is the one stored,
+/// however long ago that was.
 pub(crate) fn playback_at(store: &pe_sim::SimStore, id: ObjectId, frame: u64, hz: u32) -> Option<Playback> {
     let p = *store.get::<Playback>(id)?;
-    let position = if inert_in(store, id) { p.position } else { p.over(store.get::<Playlist>(id)).at(frame, hz) };
+    let stored = inert_in(store, id) || !there(store, id, Playback::ID);
+    let position = if stored { p.position } else { p.over(get_on::<Playlist>(store, id)).at(frame, hz) };
     Some(Playback { position, anchor: frame, ..p })
+}
+
+impl crate::world::Tombstone {
+    /// The deleted object's switches; all on if it had none.
+    pub(crate) fn active(&self) -> Active {
+        let row = self.rows.iter().find(|r| r.0 == Active::ID);
+        row.and_then(|r| bytemuck::try_pod_read_unaligned(&r.1).ok()).unwrap_or_default()
+    }
 }
 
 impl World {
@@ -77,9 +90,9 @@ impl World {
         is_template_folder_in(&self.store, id)
     }
 
-    /// Whether `id` is a folder: it carries a [`Folder`] row.
+    /// Whether `id` is a folder: it carries a [`Folder`] row that is on.
     pub fn is_folder(&self, id: ObjectId) -> bool {
-        self.store.has::<Folder>(id)
+        get_own::<Folder>(&self.store, id).is_some()
     }
 
     /// Whether `id` makes objects inert: a template folder (itself and its subtree) or a folder (its descendants).
@@ -93,13 +106,19 @@ impl World {
         inert_in(&self.store, id)
     }
 
-    /// Whether the deleted `id` was inert, by its recorded parents: deleted ones as their tombstones hold them, and from
-    /// the first live one up as they are now.
+    /// Whether the deleted `id` was inert or switched off, by its recorded parents: deleted ones as their tombstones hold
+    /// them, and from the first live one up as they are now.
     pub(crate) fn stone_inert(&self, id: ObjectId) -> bool {
         let mut at = id;
         for _ in 0..=crate::world::DEPTH_LIMIT_MAX {
-            let Some(stone) = self.tombstone(at) else { return self.marks_inert(at) || self.inert(at) };
-            let row = |c| stone.rows.iter().find(|r| r.0 == c).map(|r| &r.1[..]);
+            let Some(stone) = self.tombstone(at) else {
+                return self.marks_inert(at) || self.inert(at) || off_in(&self.store, at);
+            };
+            let active = stone.active();
+            if active.on == 0 {
+                return true;
+            }
+            let row = |c| stone.rows.iter().find(|r| r.0 == c && !active.lists(c)).map(|r| &r.1[..]);
             if at != id && row(Folder::ID).is_some() {
                 return true;
             }

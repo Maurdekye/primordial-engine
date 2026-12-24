@@ -15,7 +15,7 @@ use pe_seams::{
     SignedEntry,
 };
 use pe_sim::Transform;
-use pe_world::components::{Body, Shape, body_kind, shape_kind};
+use pe_world::components::{Collider, RigidBody, body_kind, shape_kind};
 use pe_world::edit::{Actor, Op, Row, Target, Transaction};
 use pe_world::{BlobStore, GENESIS, World, perm};
 
@@ -53,15 +53,33 @@ fn genesis() -> World {
     w.set_member(me(), perm::EDITOR);
     w.create(oid(1), None, MemberKey([1; 32]), GENESIS).expect("floor");
     w.insert(oid(1), Transform::at(pos(0.0, -0.5, 0.0))).expect("floor transform");
-    w.insert(oid(1), Body { friction: 0.6, ..Body::default() }).expect("floor body");
-    let floor = Shape { kind: shape_kind::BOX, density: 500.0, size: [10.0, 0.5, 10.0], ..Shape::default() };
+    w.insert(oid(1), RigidBody { friction: 0.6, ..RigidBody::STATIC_DEFAULT }).expect("floor body");
+    let floor = Collider {
+        kind: shape_kind::BOX,
+        density: 500.0,
+        own_density: 1,
+        size: [10.0, 0.5, 10.0],
+        ..Collider::default()
+    };
     w.insert(oid(1), floor).expect("floor shape");
     w
 }
 
 fn drop_ball(x: f64, y: f64) -> Transaction {
-    let ball = Shape { kind: shape_kind::SPHERE, density: 800.0, size: [0.25, 0.0, 0.0], ..Shape::default() };
-    let body = Body { kind: body_kind::DYNAMIC, friction: 0.6, gravity_scale: 1.0, may_sleep: 1, ..Body::default() };
+    let ball = Collider {
+        kind: shape_kind::SPHERE,
+        density: 800.0,
+        own_density: 1,
+        size: [0.25, 0.0, 0.0],
+        ..Collider::default()
+    };
+    let body = RigidBody {
+        kind: body_kind::DYNAMIC,
+        friction: 0.6,
+        gravity_scale: 1.0,
+        may_sleep: 1,
+        ..RigidBody::STATIC_DEFAULT
+    };
     let rows = vec![row(Transform::at(pos(x, y, 0.0))), row(body), row(ball)];
     tx(vec![Op::Create { new: 0, parent: Target::Root, index: None, rows }])
 }

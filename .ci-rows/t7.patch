@@ -1,0 +1,13 @@
+diff --git a/crates/pe-render/src/images.rs b/crates/pe-render/src/images.rs
+index e8847819ce6e8e4d23bdc8246d667927fd5b4f9d..c20672f5eb57766cee41bd3bb4f7302d1caf4efc 100644
+--- a/crates/pe-render/src/images.rs
++++ b/crates/pe-render/src/images.rs
+@@ -561,7 +561,7 @@ impl Images {
+                 Waits::No => {}
+                 Waits::InLine => {
+                     h.grows = Some(frame);
+-                    return;
++                    continue;
+                 }
+                 Waits::HeldBack => {
+                     h.grows = Some(frame);

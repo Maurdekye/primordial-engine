@@ -4,7 +4,7 @@
 
 use pe_core::{LineId, MemberKey, ObjectId, Pos};
 use pe_seams::test_util::TestKeys;
-use pe_world::components::Body;
+use pe_world::components::RigidBody;
 use pe_world::preset::tower::{self, BASE_AT, BASE_HALF, Kind, LOBBY_AT, LOBBY_HALF, names};
 use pe_world::preset::{Preset, Session, find, m1_session};
 use pe_world::{BlobStore, World, perm};
@@ -129,7 +129,7 @@ fn the_world_has_its_lobby_arena_and_templates_and_the_members_stand_in_the_lobb
     // The template folder holds the three towers and the cannonball, inert and parked below the void.
     let folder = find(&w, names::TEMPLATES).expect("the template folder");
     assert!(y(&w, folder) < -40.0);
-    let held: Vec<_> = subtree(&w, folder).into_iter().filter(|&id| w.store().get::<Body>(id).is_some()).collect();
+    let held: Vec<_> = subtree(&w, folder).into_iter().filter(|&id| w.store().get::<RigidBody>(id).is_some()).collect();
     let want: usize = Kind::ALL.iter().map(|&k| tower::pieces(k).len()).sum::<usize>() + 1;
     assert_eq!(held.len(), want);
     assert!(held.iter().all(|&id| w.inert(id) && !physical.contains(&id)));

@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/picture.rs b/crates/pe-app/src/picture.rs
+index 98ea31bfa777392efbe58a79d0893f887ee14d15..5d839be272b3521ec700ace35b18c0db0b2f17bf 100644
+--- a/crates/pe-app/src/picture.rs
++++ b/crates/pe-app/src/picture.rs
+@@ -353,7 +353,7 @@ impl Kept {
+         if !matches!(key, ImageKey::File(..)) {
+             return true;
+         }
+-        let since = m.waits.filter(|(_, last)| now.saturating_duration_since(*last) <= LEFT).map_or(now, |(s, _)| s);
++        let since = m.waits.filter(|(_, last)| now.saturating_duration_since(*last) <= LEFT * 1000).map_or(now, |(s, _)| s);
+         m.waits = Some((since, now));
+         let before = self.read.get_mut(key);
+         let wait = before.map_or(NAMED, |r| {

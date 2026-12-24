@@ -8,7 +8,7 @@ use pe_core::{Frame, ObjectId, Pos};
 use pe_seams::test_util::{EntryBuilder, TestKeys};
 use pe_seams::{Class, DomainId, ImportError, Outcome, Reason, SignedEntry};
 use pe_sim::{Component, Transform};
-use pe_world::components::{Name, Shape};
+use pe_world::components::{Collider, Name};
 use pe_world::edit::{Actor, Op, Row, Target, Transaction};
 use pe_world::inline::{MAX_CARRIED_BLOB, MAX_CARRIED_BYTES, MAX_INLINE_BLOB, MAX_INLINE_BYTES, is_carried};
 use pe_world::{BlobRef, BlobStore, World, perm};
@@ -66,7 +66,7 @@ fn shaped(new: u32, m: &[u8]) -> Op {
         new,
         parent: Target::Root,
         index: None,
-        rows: vec![row(Transform::at(Pos::ORIGIN)), row(Shape { mesh: BlobRef::of(m), ..Default::default() })],
+        rows: vec![row(Transform::at(Pos::ORIGIN)), row(Collider { mesh: BlobRef::of(m), ..Default::default() })],
     }
 }
 
@@ -102,7 +102,7 @@ fn a_mesh_reaches_a_machine_that_never_had_it() {
     let o = both(&mut f, &tx(vec![shaped(0, &m)], vec![m.clone()]));
     let id = created(&o);
     assert_eq!(f.b.blobs().get(&BlobRef::of(&m)).as_deref(), Some(&m[..]), "B holds A's mesh bytes");
-    assert_eq!(f.b.store().get::<Shape>(id).unwrap().mesh, BlobRef::of(&m));
+    assert_eq!(f.b.store().get::<Collider>(id).unwrap().mesh, BlobRef::of(&m));
 }
 
 #[test]
@@ -126,7 +126,7 @@ fn a_mesh_reference_without_its_bytes_is_refused_and_the_dry_run_agrees() {
         new: 0,
         parent: Target::Root,
         index: None,
-        rows: vec![row(Transform::at(Pos::ORIGIN)), row(Shape { mesh: huge, ..Default::default() })],
+        rows: vec![row(Transform::at(Pos::ORIGIN)), row(Collider { mesh: huge, ..Default::default() })],
     };
     let o = both(&mut f, &tx(vec![far], vec![]));
     assert_eq!(refused(&o), Reason::TooLarge { limit: MAX_CARRIED_BLOB as u32 });
@@ -192,14 +192,14 @@ fn the_inverse_carries_the_old_mesh() {
     let (old, new) = (mesh(2000, 7), mesh(3000, 8));
     let id = created(&both(&mut f, &tx(vec![shaped(0, &old)], vec![old.clone()])));
     let set =
-        Op::SetRow { id: Target::Existing(id), row: row(Shape { mesh: BlobRef::of(&new), ..Default::default() }) };
+        Op::SetRow { id: Target::Existing(id), row: row(Collider { mesh: BlobRef::of(&new), ..Default::default() }) };
     let Outcome::Applied { inverse: Some(inv), .. } = both(&mut f, &tx(vec![set], vec![new.clone()])) else {
         panic!("applied with an inverse")
     };
     let inv = Transaction::decode(&inv).expect("the inverse decodes");
     assert_eq!(inv.inline, vec![old.clone()], "undoing restores the old mesh, and carries its bytes");
     assert!(matches!(both(&mut f, &inv), Outcome::Applied { .. }));
-    assert_eq!(f.b.store().get::<Shape>(id).unwrap().mesh, BlobRef::of(&old));
+    assert_eq!(f.b.store().get::<Collider>(id).unwrap().mesh, BlobRef::of(&old));
 }
 
 /// A whole-world import of `w`, its blobs as `Tree::export_blobs` gives them (S2 v1.8).
@@ -229,7 +229,7 @@ fn a_joiner_gets_a_mesh_made_before_it_joined() {
     assert_eq!(imp.blobs, vec![Bytes::from(m.clone())]);
     let got = World::new(0, BlobStore::default()).import(DomainId(0), &imp).unwrap();
     assert_eq!(got.blobs().get(&BlobRef::of(&m)).as_deref(), Some(&m[..]));
-    assert_eq!(got.store().get::<Shape>(id).unwrap().mesh, BlobRef::of(&m));
+    assert_eq!(got.store().get::<Collider>(id).unwrap().mesh, BlobRef::of(&m));
     // Without the bytes a joiner that lacks them refuses (it could step differently), so the repair asks another donor.
     let mut bare = imp.clone();
     bare.blobs.clear();

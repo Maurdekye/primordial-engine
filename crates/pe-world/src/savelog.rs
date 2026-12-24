@@ -47,7 +47,7 @@ mod live;
 /// The format version this build writes, after [`MAGIC`] and in every piece. A growing file starts as content does and
 /// has a number far above content's, so every build that knows only content's takes it for a later version's home and
 /// leaves it alone ([`Content::newer_format`]).
-pub const VERSION: u16 = 0x0104;
+pub const VERSION: u16 = 0x0105;
 /// v0.3.0's, which has no scripts. Only read: such a file is written anew at the next save, never added to, since that build
 /// looks at a file's first bytes alone before it writes over one.
 const BEFORE_SCRIPTS: u16 = 0x0101;
@@ -56,6 +56,9 @@ const BEFORE_IDS: u16 = 0x0102;
 /// The one with ids and without who made what and whose each script is, likewise only read: whatever is in it counts as
 /// nobody's.
 const BEFORE_MAKERS: u16 = 0x0103;
+/// The one with makers and the old look and solid in one ([`crate::convert`]). Only read, too: its rows are converted, and
+/// what is added to a file is not.
+const BEFORE_RENDERERS: u16 = 0x0104;
 /// The length of what stands before the first piece.
 pub const HEADER: usize = MAGIC.len() + 2;
 /// How much of a file's start says which file it is ([`file_of`]).
@@ -243,7 +246,7 @@ pub fn is_log(head: &[u8]) -> bool {
 }
 
 fn known(version: u16) -> bool {
-    [BEFORE_SCRIPTS, BEFORE_IDS, BEFORE_MAKERS, VERSION].contains(&version)
+    [BEFORE_SCRIPTS, BEFORE_IDS, BEFORE_MAKERS, BEFORE_RENDERERS, VERSION].contains(&version)
 }
 
 /// Which file a growing file is ([`At::file`]), by its first [`NAMED`] bytes.
@@ -673,6 +676,12 @@ pub fn read(bytes: &[u8]) -> Result<Read, ContentError> {
 }
 
 impl Read {
+    /// The home this holds, with what an older version wrote turned into what it is now ([`crate::convert`]). Its items are
+    /// those of [`State::content`] only in a file that can go on ([`Read::old`]).
+    pub fn content(&self) -> Content {
+        crate::convert::convert(self.state.content().0)
+    }
+
     fn take(&mut self, h: Held) {
         self.gone.extend(&h.change.gone);
         self.scripts_gone.extend(&h.change.scripts_gone);
@@ -855,7 +864,7 @@ impl State {
     /// What a map shows of top-level object `n` ([`Content::top_view`]); `None` if it isn't one. Reads that object only.
     pub fn top_view(&self, n: u64) -> Option<TopView> {
         let e = self.objects.get(&n).filter(|e| e.parent.is_none())?;
-        let shown = [ComponentId::TRANSFORM, ids::NAME, ids::SHAPE, ids::FOLDER];
+        let shown = [ComponentId::TRANSFORM, ids::NAME, ids::RENDERER, ids::COLLIDER, ids::FOLDER];
         let rows: Vec<_> = e.rows.iter().filter(|r| shown.contains(&r.0)).cloned().collect();
         let mut one = Content::default();
         for (id, row) in rows.iter().filter(|r| r.0 == ids::NAME) {
@@ -1168,8 +1177,34 @@ mod tests {
         let mut more = b.clone();
         more.extend(encode(&mut at, &Change { gone: vec![0], ..Change::default() }, next, 0, false));
         assert_eq!(read(&more).unwrap_err(), ContentError::Newer(VERSION));
-        b[MAGIC.len()] += 4;
+        b[MAGIC.len()] = VERSION.to_le_bytes()[0] + 1;
         assert_eq!(newer_format(&b), Some(VERSION + 1));
+    }
+
+    /// Nor is one with makers and the old components: its rows come converted, under the ids they had, and the file is
+    /// written anew.
+    #[test]
+    fn a_file_from_before_renderers_opens_converted_and_is_not_added_to() {
+        use crate::components::old::{Appearance, Shape};
+        use pe_sim::Component;
+        let row = |c, b: &[u8]| (c, b.to_vec());
+        let rows = vec![
+            row(ComponentId::TRANSFORM, bytemuck::bytes_of(&pe_sim::Transform::IDENTITY)),
+            row(Shape::ID, bytemuck::bytes_of(&Shape { kind: 1, size: [0.5; 3], ..Shape::default() })),
+            row(Appearance::ID, bytemuck::bytes_of(&Appearance::default())),
+        ];
+        let ids = vec![ObjectId::from_u128(1000)];
+        let c = Content { items: vec![crate::content::Item { parent: None, rows }], ids, ..Content::default() };
+        let Changed { change, next, .. } = State::default().change_to(&c);
+        let mut b = [&MAGIC[..], &BEFORE_RENDERERS.to_le_bytes()].concat();
+        b.extend(encode_as(BEFORE_RENDERERS, &mut At::first([7; 8]), &change, next, 0, true));
+        let r = read(&b).unwrap();
+        assert!(r.old && !r.damaged);
+        let now = r.content();
+        assert_eq!(now, crate::convert::convert(c));
+        assert_eq!(now.ids, [ObjectId::from_u128(1000)]);
+        let has = |x| now.items[0].rows.iter().any(|r| r.0 == x);
+        assert!(has(ids::RENDERER) && has(ids::COLLIDER) && !has(Shape::ID));
     }
 
     /// A home saved before objects' ids were opens without them, and is written anew at its next save.
@@ -1216,13 +1251,13 @@ mod tests {
         });
         c.steps = 1_000;
         let Changed { change, next, .. } = State::default().change_to(&c);
-        for version in [BEFORE_IDS, BEFORE_MAKERS, VERSION] {
+        for version in [BEFORE_IDS, BEFORE_MAKERS, BEFORE_RENDERERS, VERSION] {
             let mut b = [&MAGIC[..], &version.to_le_bytes()].concat();
             b.extend(encode_as(version, &mut At::first([7; 8]), &change, next, 0, true));
             let r = read(&b).unwrap();
             assert!(!r.damaged && r.old == (version != VERSION), "{version:#x}");
             let mut want = c.clone();
-            if version != VERSION {
+            if version <= BEFORE_MAKERS {
                 want.makers.clear();
                 want.scripts.scripts[0].by = Author::LOGIC;
             }

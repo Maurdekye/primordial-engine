@@ -1,0 +1,12 @@
+diff --git a/crates/pe-render/src/materials.rs b/crates/pe-render/src/materials.rs
+index e5e11d7daac79a0636be6c4526f79a881a71915c..da8042e4c1dc32558d3e7ca52d3f55fa8fb91a1b 100644
+--- a/crates/pe-render/src/materials.rs
++++ b/crates/pe-render/src/materials.rs
+@@ -142,7 +142,6 @@ impl Dressed {
+     fn change(&mut self, maps: Files, now: Instant, here: impl Fn(&(BlobRef, Read)) -> bool) {
+         if now.saturating_duration_since(self.since) >= STAYS {
+             // They stood in for long enough: one that never comes doesn't keep the next change from having its own.
+-            self.before = [None; MAPS];
+         }
+         for (map, before) in self.maps.iter().zip(&mut self.before) {
+             *before = before.filter(|_| !map.as_ref().is_some_and(&here));

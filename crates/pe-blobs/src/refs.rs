@@ -7,8 +7,8 @@
 
 use pe_core::ObjectId;
 use pe_world::edit::{Op, Transaction};
-use pe_world::file::holds_file;
-use pe_world::{BlobRef, Value, WorldSnapshot};
+use pe_world::file::takes_files;
+use pe_world::{BlobRef, WorldSnapshot, inline};
 
 /// A reference and whether it names a file: its manifest ([`pe_world::file`]), whose chunks are fetched too.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -24,8 +24,9 @@ pub struct Named {
 pub fn of_transaction(snap: &WorldSnapshot, tx: &Transaction) -> Vec<Named> {
     let mut out = Vec::new();
     let row = |out: &mut Vec<Named>, c, bytes: &[u8]| {
-        let found = snap.component_desc(c).and_then(|d| pe_world::inline::row_blobs(d, bytes));
-        out.extend(found.unwrap_or_default().into_iter().map(|(r, _)| Named { r, file: holds_file(c) }));
+        out.extend(
+            snap.component_desc(c).filter(|d| d.size() == bytes.len()).into_iter().flat_map(|d| in_row(d, bytes)),
+        );
     };
     for op in &tx.ops {
         match op {
@@ -36,7 +37,7 @@ pub fn of_transaction(snap: &WorldSnapshot, tx: &Transaction) -> Vec<Named> {
                 if let Some(f) =
                     f.filter(|f| matches!(f.kind, pe_sim::FieldKind::BlobRef | pe_sim::FieldKind::SimBlobRef))
                 {
-                    let file = holds_file(*component);
+                    let file = takes_files(&f);
                     let refs = value.as_chunks::<40>().0.iter().take(f.count as usize).map(|b| ref_at(b));
                     out.extend(refs.map(|r| Named { r, file }));
                 }
@@ -53,13 +54,8 @@ pub fn of_transaction(snap: &WorldSnapshot, tx: &Transaction) -> Vec<Named> {
 pub fn of_object(snap: &WorldSnapshot, id: ObjectId) -> Vec<Named> {
     let mut out = Vec::new();
     for c in snap.components_on(id) {
-        let has_blobs = snap.component_desc(c).is_some_and(|d| {
-            d.fields().iter().any(|f| matches!(f.kind, pe_sim::FieldKind::BlobRef | pe_sim::FieldKind::SimBlobRef))
-        });
-        if has_blobs {
-            for (_, v) in snap.fields_of(id, c).unwrap_or_default() {
-                values(&v, holds_file(c), &mut out);
-            }
+        if let (Some(d), Some(row)) = (snap.component_desc(c), snap.raw_row(id, c)) {
+            out.extend(in_row(d, row));
         }
     }
     out
@@ -79,12 +75,9 @@ pub fn of_snapshot(snap: &WorldSnapshot) -> Vec<Named> {
     dedup(out)
 }
 
-fn values(v: &Value, file: bool, out: &mut Vec<Named>) {
-    match v {
-        Value::Blob(Some(r)) | Value::SimBlob(Some(r)) if !r.is_none() => out.push(Named { r: *r, file }),
-        Value::List(vs) => vs.iter().for_each(|v| values(v, file, out)),
-        _ => {}
-    }
+/// The references in a row of `d`, in field order.
+fn in_row(d: &pe_sim::ComponentDesc, row: &[u8]) -> impl Iterator<Item = Named> + use<> {
+    inline::named(d, row).into_iter().map(|n| Named { r: n.r, file: n.file })
 }
 
 fn ref_at(b: &[u8]) -> BlobRef {

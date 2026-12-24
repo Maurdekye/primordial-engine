@@ -2,7 +2,7 @@
 
 use pe_core::{EntryRef, Frame, Hash, MemberKey, ObjectId, Offset, Pos};
 use pe_sim::Transform;
-use pe_world::components::{Body, Hand, Name, Protection, Shape, body_kind, shape_kind};
+use pe_world::components::{Collider, Hand, Name, Protection, RigidBody, body_kind, shape_kind};
 use pe_world::{BlobRef, BlobStore, Claim, DEPTH_LIMIT, GENESIS, Value, Version, World, WorldError};
 
 fn id(n: u128) -> ObjectId {
@@ -32,9 +32,13 @@ fn scene() -> World {
     w.insert(id(30), Transform::local([0.0, 1.0, 0.0])).unwrap();
     w.create(id(20), Some(id(10)), BOB, ver(2, 0)).unwrap();
     w.insert(id(20), Transform::local([0.5, 0.0, 0.0])).unwrap();
-    w.insert(id(20), Shape { kind: shape_kind::SPHERE, density: 1000.0, size: [0.1, 0.0, 0.0], ..Default::default() })
+    w.insert(
+        id(20),
+        Collider { kind: shape_kind::SPHERE, density: 1000.0, size: [0.1, 0.0, 0.0], ..Default::default() },
+    )
+    .unwrap();
+    w.insert(id(20), RigidBody { kind: body_kind::DYNAMIC, friction: 0.5, grabbable: 1, ..RigidBody::STATIC_DEFAULT })
         .unwrap();
-    w.insert(id(20), Body { kind: body_kind::DYNAMIC, friction: 0.5, grabbable: 1, ..Default::default() }).unwrap();
     w.create(id(40), None, BOB, ver(3, 0)).unwrap();
     w.insert(id(40), Hand { owner: BOB, side: 1, ..Default::default() }).unwrap();
     w.set_claim(id(20), Claim { hand: id(40), member: BOB, since: Frame(3), until: Frame(u64::MAX) }).unwrap();
@@ -65,7 +69,7 @@ fn info() {
     assert_eq!(b.held_by, Some(BOB));
     // Protection reaches down the subtree.
     assert_eq!(b.protected_by, Some(ALICE));
-    assert_eq!(b.types, ["Transform", "Shape", "Body"]);
+    assert_eq!(b.types, ["Transform", "Collider", "Body"]);
     let h = s.info(id(40)).unwrap();
     assert_eq!((h.name, h.held_by, h.protected_by), (None, None, None));
     assert!(s.info(id(99)).is_none());
@@ -79,8 +83,8 @@ fn fields_decode_by_name() {
     assert_eq!(get("kind"), Some(Value::U(body_kind::DYNAMIC as u64)));
     assert_eq!(get("friction"), Some(Value::F(0.5)));
     assert_eq!(get("grabbable"), Some(Value::Bool(true)));
-    assert_eq!(get("_pad"), None, "padding is not shown");
-    let shape = s.fields(id(20), "Shape").unwrap();
+    let shape = s.fields(id(20), "Collider").unwrap();
+    assert!(shape.iter().all(|(k, _)| k != "_pad"), "padding is not shown");
     assert_eq!(shape.iter().find(|(k, _)| k == "mesh").map(|(_, v)| v), Some(&Value::SimBlob(None)));
     assert!(s.fields(id(20), "Light").is_none());
     assert!(s.fields(id(20), "Node").is_none());
@@ -115,7 +119,7 @@ fn offsets_and_distance() {
 fn a_snapshot_never_changes() {
     let mut w = scene();
     let s = w.snapshot(Frame(4));
-    w.insert(id(20), Body { kind: body_kind::STATIC, ..Default::default() }).unwrap();
+    w.insert(id(20), RigidBody { kind: body_kind::STATIC, ..RigidBody::STATIC_DEFAULT }).unwrap();
     w.create(id(50), None, ALICE, ver(4, 0)).unwrap();
     w.clear_claim(id(20));
     w.set_frame(Frame(10));
@@ -195,20 +199,20 @@ fn padding_must_be_zero() {
     use pe_world::components::ids;
     let mut w = World::new(1, BlobStore::default());
     w.create(id(1), None, ALICE, GENESIS).unwrap();
-    let shape = Shape { kind: shape_kind::BOX, density: 1.0, size: [1.0; 3], ..Default::default() };
-    let bad = Shape { _pad: 0xdead_beef, ..shape };
+    let shape = Collider { kind: shape_kind::BOX, density: 1.0, size: [1.0; 3], ..Default::default() };
+    let bad = Collider { _pad: [0xde, 0xad], ..shape };
     // Through the typed insert and the raw one (logic, MCP, scene loading).
     assert!(matches!(w.insert(id(1), bad), Err(WorldError::Store(pe_core::Error::InvalidValue { .. }))));
     let mut store = w.store().clone();
-    assert!(store.insert_raw(ids::SHAPE, id(1), bytemuck::bytes_of(&bad)).is_err());
-    assert!(!w.store().has::<Shape>(id(1)));
+    assert!(store.insert_raw(ids::COLLIDER, id(1), bytemuck::bytes_of(&bad)).is_err());
+    assert!(!w.store().has::<Collider>(id(1)));
     // Through a loaded snapshot: flip one pad byte of a valid row in the serialized bytes.
     w.insert(id(1), shape).unwrap();
     let mut bytes = w.store().snapshot().to_bytes();
     let row = bytemuck::bytes_of(&shape);
     let at = bytes.windows(row.len()).position(|x| x == row).expect("the row is in the bytes");
     assert!(pe_sim::Snapshot::from_bytes(&bytes, w.store().registry()).is_ok());
-    bytes[at + core::mem::offset_of!(Shape, _pad)] = 1;
+    bytes[at + core::mem::offset_of!(Collider, _pad)] = 1;
     assert!(matches!(
         pe_sim::Snapshot::from_bytes(&bytes, w.store().registry()),
         Err(pe_core::Error::InvalidValue { field, .. }) if field == "_pad"

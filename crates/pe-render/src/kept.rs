@@ -1,15 +1,15 @@
 //! The picture's objects that stay from one picture to the next: what is drawn where the view has it needn't be built
 //! again in each. So a picture costs what changed, not what the world holds (Isolation Invariance).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use pe_seams::idmap::{IdMap, Row, Sum};
-use pe_seams::{FrameView, ObjectId, Shared, ViewObjects};
+use pe_seams::{FrameView, ObjectId, Shared, ViewObject, ViewObjects};
 
 use crate::display::DisplayFrame;
 use crate::faces::FaceItem;
-use crate::own_looks::{OwnLook, OwnLooks};
+use crate::own_looks::OwnLooks;
 use crate::placements::Placements;
 use crate::scene::{DrawItem, Drew, LightItem, Scene};
 
@@ -59,6 +59,8 @@ pub struct SceneKeeper {
     /// looks at each again.
     again: BTreeSet<ObjectId>,
     own: Arc<OwnLooks>,
+    /// The view's objects by the material they are drawn with: its own values show on each.
+    users: BTreeMap<ObjectId, BTreeSet<ObjectId>>,
     /// How far the rolling check has gone round.
     looked: usize,
     /// How often that check found objects wrong; several in one picture are once.
@@ -71,6 +73,10 @@ pub struct SceneKeeper {
     pub missed: u64,
 }
 
+fn material_of(o: &ViewObject) -> Option<ObjectId> {
+    o.drawn.as_ref()?.material.source
+}
+
 /// How many objects of the view, and how many of those kept, each picture draws anew only to compare them.
 const LOOKED_AT: usize = 4;
 
@@ -81,7 +87,7 @@ impl SceneKeeper {
     }
 
     /// Whether `id`, which nothing says has changed, is kept as it is drawn now.
-    fn right(&self, view: &FrameView, frame: &DisplayFrame, id: ObjectId, own: Option<&OwnLook>) -> bool {
+    fn right(&self, view: &FrameView, frame: &DisplayFrame, id: ObjectId, own: &OwnLooks) -> bool {
         let kept = self.kept.get(&id);
         let Some(o) = view.object(id) else { return kept.is_none() };
         let d = frame.of(o);
@@ -120,16 +126,35 @@ impl SceneKeeper {
             self.anew = false;
             (self.kept, self.view) = (IdMap::new(), ViewObjects::new());
             self.again.clear();
+            self.users.clear();
         }
         let mut ids = std::mem::take(&mut self.again);
         view.objects.diff(&self.view, |d| {
             ids.insert(d.id);
+            let [now, was] = [d.now, d.was].map(|o| o.and_then(material_of));
+            if now == was {
+                return;
+            }
+            if let Some(m) = was
+                && let Some(users) = self.users.get_mut(&m)
+            {
+                users.remove(&d.id);
+                if users.is_empty() {
+                    self.users.remove(&m);
+                }
+            }
+            if let Some(m) = now {
+                self.users.entry(m).or_default().insert(d.id);
+            }
         });
         ids.extend(frame.objects.iter().map(|d| d.id));
         ids.extend(placed.keys());
         if !Arc::ptr_eq(own, &self.own) {
             let both = self.own.keys().chain(own.keys());
-            ids.extend(both.filter(|id| self.own.get(*id) != own.get(*id)));
+            for id in both.filter(|id| self.own.get(*id) != own.get(*id)) {
+                ids.insert(*id);
+                ids.extend(self.users.get(id).into_iter().flatten());
+            }
             self.own = own.clone();
         }
         self.view = view.objects.clone();
@@ -144,7 +169,7 @@ impl SceneKeeper {
         }
         looked.retain(|id| !ids.contains(id));
         self.compared += looked.len() as u64;
-        looked.retain(|id| !self.right(view, frame, *id, own.get(id)));
+        looked.retain(|id| !self.right(view, frame, *id, own));
         if !looked.is_empty() {
             self.missed += looked.len() as u64;
             self.misses += 1;
@@ -161,7 +186,7 @@ impl SceneKeeper {
             };
             let d = frame.of(o);
             let moved = placed.get(&id);
-            let Drew { object, front } = Scene::draw(o, &d, own.get(&id), moved);
+            let Drew { object, front } = Scene::draw(o, &d, own, moved);
             let loose = front || d.cue.is_some() || o.hand_of.is_some() || o.body_of.is_some();
             if loose || moved.is_some() || frame.unrested(id).is_some() {
                 self.again.insert(id);

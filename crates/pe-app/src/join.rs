@@ -11,6 +11,8 @@
 //!   - `JoinReady`, B to A, once B's checks on the welcome passed, its clock is ready and it built every script;
 //!   - `JoinAdmitted`, A to B: the `Admit` is in A's chain, stamped at s. A hint only: B is joined when its own fold
 //!     applies an `Admit` of it (@world-chunks);
+//!   - `JoinSign`, A to B, and `JoinSigned`, B to A, only where B's player is a member already and A may not let their
+//!     new game back in on its own right: the signature that lets anybody do it (agreement.md 8, `Return`);
 //!   - `JoinImported`, B to A, once B's imported world matched its donor's signed root;
 //!   - `JoinCancelled`, B to A, when B's player quits before B's import (@engine-architect's ruling 2026-12-10): B
 //!     can't sign a `Leave` before it has the world, so A ends the join at once rather than at `T_join`. If it
@@ -49,10 +51,12 @@ use std::time::Duration;
 
 use pe_net::lifecycle::{CloseCode, Refusal};
 use pe_net_crypto::identity::{Invite, Pin, Reply};
-use pe_seams::{Admit, Agreement, Frame, Hash, HostTime, LineId, MemberKey, RemoveReason, SubmitError};
+use pe_seams::{
+    Admit, Agreement, BackRequest, Frame, GovOp, Hash, HostTime, LineId, MemberKey, Relation, RemoveReason, Signature,
+    Signer, SubmitError,
+};
 use pe_world::components::Who;
 
-use crate::genesis::Role;
 use crate::leave::{capitalized, player};
 use crate::world::DEV_MEMBER;
 
@@ -92,6 +96,37 @@ pub const USE_AGAIN: &str = "a player left just then: use the same invite again"
 /// Why a joiner is refused while the member it joins through is leaving ([`Inviter::leaving`]): any other member can let
 /// it in.
 pub const LEAVING: &str = "the player you're joining through is leaving: join through another";
+
+/// How long a returning player's word that lets their new game back in counts ([`BackRequest::until`]), from when it is
+/// given: enough for the member that asked to write the `Return` with it, at its next frame as a rule. If it runs out, nobody
+/// asks again: the join ends at `T_join`, and the game dials anew.
+pub const WORD_COUNTS: Duration = Duration::from_secs(30);
+
+/// A returning player's word, at their new game: whether it was given in this join.
+#[derive(Default)]
+pub struct Word {
+    given: bool,
+}
+
+impl Word {
+    /// The answer to [`AppMsg::JoinSign`] by `asked`, over the frame it names: signed by this player's `id`, for the new game
+    /// `tag`. Once in a join, since a member that keeps to the rules asks once, and never for a frame past the present, nor
+    /// while that isn't known: with a second word, whoever holds it could end the new game it was to let in.
+    pub fn give(
+        &mut self,
+        id: &dyn Signer,
+        (line, tag, asked): (LineId, [u8; 4], MemberKey),
+        since: Frame,
+        present: Option<Frame>,
+        rate_hz: u32,
+    ) -> Option<AppMsg> {
+        let present = present.filter(|p| since <= *p && !self.given)?;
+        let until = Frame(present.0.saturating_add(WORD_COUNTS.as_secs() * u64::from(rate_hz)));
+        let q = BackRequest { line, tag, asked, since, until, sig: Signature([0; 64]) };
+        self.given = true;
+        Some(AppMsg::JoinSigned { until, sig: id.sign(&q.signed_bytes(&id.key())) })
+    }
+}
 
 /// How many `T_join`s in all an `Admit` may wait for its key's departure to reach the world
 /// ([`Inviter::awaits_departure`]) before the join fails.
@@ -143,11 +178,42 @@ pub const BUSY: &str = "busy: other players are joining; try again later";
 /// Why a `JoinReady` from a key that isn't building here is refused: never the start of a join.
 pub const NOT_JOINING: &str = "this session holds no join of yours";
 
-/// Why a join is refused by a member without an admin grant (M2 F5 piece A; design note 6.1, engine-architect's M3).
-/// Only an admin's `Admit` has an effect, so this member's own would do nothing and the joiner would wait for ever;
-/// and from M2 F4b a member that stamps an admin action without a grant is removed from the session (@coordinator-opus,
-/// 2026-12-08). So it lets nobody in.
-pub const NOT_ADMIN: &str = "only an admin can let you in, and this player isn't one: join through an admin";
+/// Whom this member may let in, by its rights in the agreed table (guest rights). An `Admit` without the right for it does
+/// nothing, or takes its author out for a forger, so an honest game never writes one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LetsIn {
+    /// An admin.
+    Anyone,
+    /// [`pe_seams::ROLE_ADMIT`] alone: its own player's friends, while the domain is open to friends or to anyone. The
+    /// table can't tell who is a friend, so this game keeps to it by itself.
+    Friends,
+    Nobody,
+}
+
+impl LetsIn {
+    pub fn by_rights(rights: u32) -> LetsIn {
+        match rights {
+            r if r & pe_seams::ROLE_ADMIN != 0 => LetsIn::Anyone,
+            r if r & pe_seams::ROLE_ADMIT != 0 => LetsIn::Friends,
+            _ => LetsIn::Nobody,
+        }
+    }
+}
+
+/// What a player is told by a member that may not let them in though an admin would: one on the domain's invited list, or
+/// anybody while the domain is open to anyone. Else they hear [`crate::address::NOT_NOW`], as from a closed domain.
+/// Nobody who is kept out hears it, and nobody while the domain is closed: an admin wouldn't let them in either.
+pub const NOT_ADMIN: &str = "only an admin can let you in here: join through an admin";
+
+/// Why this member's own player can let nobody in, said to them: at their invite, and at a reply code they paste.
+pub const ADMINS_LET_IN: &str = "only an admin of this domain can let players in";
+
+/// Why nobody can let in the player whose reply code this member's player pastes: an admin keeps them out.
+pub const KEPT_OUT: &str = "an admin keeps this player out";
+
+/// Why this member's player, who may let in friends alone, can't let in the player whose reply code they paste.
+pub const FRIENDS_ALONE: &str =
+    "you can let in players from your friends list only, and only while this domain is open to friends or to anyone";
 
 /// Why a member's invite can't be used while its admin grant isn't known yet: a joiner until its imported world says
 /// (M2 F5 on the switch; @neon-reviewer's L1 on piece A).
@@ -205,6 +271,8 @@ const K_CANT_BUILD: u8 = 7;
 /// batch joins.
 const K_ADMITTED: u8 = 10;
 const K_CANCELLED: u8 = 11;
+const K_SIGN: u8 = 12;
+const K_SIGNED: u8 = 13;
 
 /// One script version a joiner builds before it is admitted (app.md 4): its version V (the archive's hash), the
 /// module the session agreed on for it, how the consoles name it, and its source archive.
@@ -224,6 +292,11 @@ pub enum AppMsg {
     /// A to B: B's `Admit` is in A's chain, stamped at `stamp` (module doc). B sends nothing stamped below it. `back`: it
     /// is a `Return`, B's key being a member's whose other game closed (M3 A8, 1i).
     JoinAdmitted { stamp: Frame, back: bool },
+    /// A to B: B's player is a member here since `since`, and A may not let their new game back in without their own
+    /// signature ([`pe_seams::BackRequest`]).
+    JoinSign { since: Frame },
+    /// B to A: that signature, over the session's line, B's session tag, A, the frame A named and the last frame it counts at.
+    JoinSigned { until: Frame, sig: Signature },
     /// B to A: B's imported world matched its donor's signed root.
     JoinImported,
     /// A to B: one of the world's scripts, to build before `JoinReady`.
@@ -253,6 +326,15 @@ impl AppMsg {
                 b.push(K_ADMITTED);
                 b.extend_from_slice(&stamp.0.to_le_bytes());
                 b.push(u8::from(*back));
+            }
+            AppMsg::JoinSign { since } => {
+                b.push(K_SIGN);
+                b.extend_from_slice(&since.0.to_le_bytes());
+            }
+            AppMsg::JoinSigned { until, sig } => {
+                b.push(K_SIGNED);
+                b.extend_from_slice(&until.0.to_le_bytes());
+                b.extend_from_slice(&sig.0);
             }
             AppMsg::JoinImported => b.push(K_IMPORTED),
             AppMsg::JoinScript(s) => {
@@ -291,6 +373,13 @@ impl AppMsg {
                 let stamp = <[u8; 8]>::try_from(n).ok().map(|n| Frame(u64::from_le_bytes(n)));
                 stamp.map(|stamp| AppMsg::JoinAdmitted { stamp, back: *back == 1 })
             }
+            Some((&K_SIGN, n)) => {
+                <[u8; 8]>::try_from(n).ok().map(|n| AppMsg::JoinSign { since: Frame(u64::from_le_bytes(n)) })
+            }
+            Some((&K_SIGNED, rest)) if rest.len() == 72 => Some(AppMsg::JoinSigned {
+                until: Frame(u64::from_le_bytes(rest[..8].try_into().ok()?)),
+                sig: Signature(rest[8..].try_into().ok()?),
+            }),
             Some((&K_IMPORTED, [])) => Some(AppMsg::JoinImported),
             Some((&K_CANCELLED, [])) => Some(AppMsg::JoinCancelled),
             Some((&K_SCRIPT, rest)) => decode_script(rest),
@@ -346,6 +435,31 @@ pub(crate) struct AgreeAt {
     pub(crate) heard: BTreeMap<MemberKey, HostTime>,
     /// (M3 A8, 1i) What agreement knows of each returning member's membership (`Agreement::membership_of`).
     pub(crate) back: BTreeMap<MemberKey, pe_seams::KnownMembership>,
+    /// Whether this member may let each of them back in on its own right (`None`), or only with their own request, and
+    /// the frame that one is to name ([`pe_seams::BackRequest`]).
+    pub(crate) asks: BTreeMap<MemberKey, Option<Frame>>,
+}
+
+/// A member's other game, dialling after its old one closed without a leave.
+#[derive(Clone, Copy, Debug)]
+pub struct NewGame {
+    /// How its membership is open now.
+    pub opened: Option<pe_seams::Opening>,
+    /// The new game's session tag.
+    pub tag: [u8; 4],
+}
+
+/// (M3 A8, 1i) A returning member's join.
+#[derive(Clone, Copy, Debug)]
+struct Back {
+    /// How its membership was open when this join began: once that is no longer so (it left, was kicked, or another
+    /// member let it back in), the join fails before anything is written.
+    opened: Option<pe_seams::Opening>,
+    /// Its new game's session tag, by its hello.
+    tag: [u8; 4],
+    /// The frame its request is to name, once asked for; and the request, its signature checked.
+    asked: Option<Frame>,
+    request: Option<BackRequest>,
 }
 
 /// A join's steps at the inviter, in order (module doc).
@@ -421,9 +535,6 @@ struct Join {
     clocked: bool,
     /// The console said the joiner is building the scripts.
     building_told: bool,
-    /// The permission bits its `Admit` gives: every joiner is an admin ([`Role::Joiner`]), by address too (the user's
-    /// admins ruling, ruled for join by address on 11-29: B4's Guest is gone with the invites).
-    perms: u32,
     /// The members its latest welcome named. Before its `Admit` the join fails once one of them, by name, has left
     /// ([`Inviter::left`]): its clock samples them. Players let in since don't matter to it (batch joins).
     named: Vec<MemberKey>,
@@ -439,14 +550,12 @@ struct Join {
     /// Its link came up here (pe-net's `LinkUp`). Only such a link's close fails the join ([`Inviter::on_link_down`]):
     /// a dial pe-net closed before it came up isn't the joiner's link.
     up: bool,
-    /// (M3 A8, 1i) A member's, whose old game closed: its new game comes in by a `Return` in place of an `Admit`. How its
-    /// membership was open when this join began: once that is no longer so (it left, was kicked, or another admin let
-    /// it back in), the join fails before anything is written.
-    back: Option<Option<pe_seams::Opening>>,
+    /// (M3 A8, 1i) A member's, whose old game closed: its new game comes in by a `Return` in place of an `Admit`.
+    back: Option<Back>,
 }
 
 impl Join {
-    fn new(key: MemberKey, perms: u32, named: &[MemberKey], now: HostTime) -> Join {
+    fn new(key: MemberKey, named: &[MemberKey], now: HostTime) -> Join {
         Join {
             key,
             step: Step::Dialing,
@@ -457,7 +566,6 @@ impl Join {
             batch: 0,
             clocked: false,
             building_told: false,
-            perms,
             named: named.to_vec(),
             ready: 0,
             was_member: false,
@@ -524,17 +632,18 @@ pub struct Inviter {
     /// (M3 A8, 1i) Each returning member's last announced next stamp, as of the tick: its `Return` waits until its stamp
     /// is at or above it ([`pe_seams::KnownMembership::next`]).
     back_next: BTreeMap<MemberKey, Frame>,
+    /// As of the tick, what this member needs to let each returning member back in ([`AgreeAt::asks`]).
+    asks: BTreeMap<MemberKey, Option<Frame>>,
     acts: Vec<Act>,
     notices: Vec<String>,
     pub stats: JoinStats,
     /// Join by address (M2, `crate::address`): the card and its tickets, while the session's world is visible.
     pub(crate) address: Option<crate::address::Opener>,
-    /// (M2 F5 piece A) Whether this member holds an admin grant: from the certified state it started from
-    /// ([`Inviter::with_start_grant`]), then from the agreed world each tick ([`Inviter::set_admins`]); `None` while
-    /// neither has said. A known `false` refuses joins;
-    /// an `Admit` is handed out only on a known `true` (@coordinator-opus's ruling, 2026-12-08: an honest client never
-    /// stamps an admin action on a guess, since F4b removes a member that stamps one without a grant).
-    admin: Option<bool>,
+    /// (M2 F5 piece A) Whom this member may let in: from the certified state it started from
+    /// ([`Inviter::with_start_grant`]), then from its own fold's table each tick ([`Inviter::set_lets_in`]); `None` while
+    /// neither has said. An `Admit` is handed out only on a known right (@coordinator-opus's ruling, 2026-12-08: an
+    /// honest client never stamps an admin action on a guess, since F4b removes a member that stamps one without a grant).
+    lets_in: Option<LetsIn>,
 }
 
 impl Inviter {
@@ -569,11 +678,12 @@ impl Inviter {
             kick_out: None,
             watched: BTreeMap::new(),
             back_next: BTreeMap::new(),
+            asks: BTreeMap::new(),
             acts: Vec::new(),
             notices: Vec::new(),
             stats: JoinStats::default(),
             address: None,
-            admin: None,
+            lets_in: None,
         }
     }
 
@@ -582,43 +692,78 @@ impl Inviter {
     /// (its import is checked against that start's root). It holds until the replica's first agreed state, which a
     /// joiner reaches only after its own first agreed cut, so a member that has just joined can let others in. Never
     /// the predicted present world: a predicted entry can still be voided.
-    pub fn with_start_grant(mut self, admin: bool) -> Inviter {
-        self.admin = Some(admin);
+    pub fn with_start_grant(mut self, lets_in: LetsIn) -> Inviter {
+        self.note_right(lets_in);
         self
     }
 
-    /// (M2 F5 piece A) The agreed world's admins, each tick: when this member has no admin grant it lets nobody in
-    /// ([`NOT_ADMIN`]). A join that hasn't reached its `Admit` fails, saying so, and its `Admit` is never handed out
-    /// ([`Inviter::take_entry`]), so an honest member never stamps an admin action without a grant. A join at its
-    /// `Admit` or past it goes on untouched: its `Admit` was stamped while this member held the grant.
-    pub fn set_admins(&mut self, admins: Option<&[MemberKey]>, members: &[MemberKey]) {
-        // No agreed world: the last known answer stands.
-        let Some(admins) = admins else { return };
-        let admin = admins.contains(&self.me);
-        let was = self.admin.replace(admin);
-        if was != Some(admin) {
-            self.publish(members);
+    fn note_right(&mut self, now: LetsIn) -> Option<LetsIn> {
+        if let Some(a) = self.address.as_mut() {
+            a.note_right(now);
         }
-        // Without the grant this member's kicks can't be written; a present admin's client kicks those joiners (the
-        // backup). None is kept for a later grant, when the joiner may have joined again (@neon-reviewer).
-        if !admin {
-            self.kicks.clear();
-        }
-        if admin || was == Some(false) {
-            return;
-        }
-        self.fail_unadmitted(NOT_ADMIN, members);
+        self.lets_in.replace(now)
     }
 
-    /// Every join before its `Admit` fails, saying `why`, and every hello held for a reply is refused so.
-    fn fail_unadmitted(&mut self, why: &str, members: &[MemberKey]) {
+    /// (M2 F5 piece A) Whom this member may let in now, each tick. A join that hasn't reached its `Admit` and that it may
+    /// no longer finish fails, saying so, and its `Admit` is never handed out ([`Inviter::take_entry`]). A join at its
+    /// `Admit` or past it goes on untouched: its `Admit` was stamped while this member held the right.
+    pub fn set_lets_in(&mut self, now: LetsIn, members: &[MemberKey]) {
+        let was = self.note_right(now);
+        if was == Some(now) {
+            return;
+        }
+        self.publish(members);
+        // Without the grant this member's kicks can't be written; a present admin's client kicks those joiners (the
+        // backup). None is kept for a later grant, when the joiner may have joined again (@neon-reviewer).
+        if now != LetsIn::Anyone {
+            self.kicks.clear();
+        }
+        self.fail_unadmitted(Inviter::shut, members);
+    }
+
+    /// Why this member doesn't let `key` in, as far as its own right goes: `None` if it may, or that isn't known yet, and for
+    /// a member that is coming back, whose own request does.
+    fn shut(&self, key: MemberKey) -> Option<&'static str> {
+        if self.find(key).is_some_and(|j| j.back.is_some()) {
+            return None;
+        }
+        if self.kept_out(key) {
+            return Some(crate::address::NOT_NOW);
+        }
+        let a = self.address.as_ref();
+        let may = match self.lets_in? {
+            LetsIn::Anyone => true,
+            LetsIn::Friends => a.is_some_and(|a| a.lets_friend_in(key)),
+            LetsIn::Nobody => false,
+        };
+        // Who is invited knows of the domain, and one that is open to anyone hides nothing.
+        let known = || a.map(crate::address::Opener::known).unwrap_or_default();
+        let open = |w: &crate::address::WorldAccess| {
+            w.visibility != Default::default() && (w.who == Who::Anyone || w.invited.contains(&key))
+        };
+        (!may).then(|| if open(&known()) { NOT_ADMIN } else { crate::address::NOT_NOW })
+    }
+
+    /// Whether an admin keeps `key` out, as last read: an `Admit` of it would do nothing (agreement.md 8), so it isn't
+    /// welcomed first.
+    fn kept_out(&self, key: MemberKey) -> bool {
+        self.address.as_ref().is_some_and(|a| a.known().kept_out.contains(&key))
+    }
+
+    /// Every join before its `Admit`, and every hello held for a reply, that `why` says something of ends with that.
+    fn fail_unadmitted(&mut self, why: impl Fn(&Inviter, MemberKey) -> Option<&'static str>, members: &[MemberKey]) {
         let ready = self.joins.values().filter(|j| j.step < Step::Admitted).map(|j| j.key);
         let keys: Vec<MemberKey> = self.builders.keys().copied().chain(ready).collect();
         for key in keys {
-            self.fail_key(key, why, members);
+            if let Some(why) = why(self, key) {
+                self.fail_key(key, why, members);
+            }
         }
-        for key in std::mem::take(&mut self.held).into_keys() {
-            self.acts.push(Act::Refuse(key, refusal(why)));
+        for key in self.held.keys().copied().collect::<Vec<_>>() {
+            if let Some(why) = why(self, key) {
+                self.held.remove(&key);
+                self.acts.push(Act::Refuse(key, refusal(why)));
+            }
         }
     }
 
@@ -627,7 +772,7 @@ impl Inviter {
     /// that keep coming, each beside the last, would hold the `Leave` for as long as they come (@engine-architect).
     pub fn leaving(&mut self, members: &[MemberKey]) {
         if !std::mem::replace(&mut self.leaving, true) {
-            self.fail_unadmitted(LEAVING, members);
+            self.fail_unadmitted(|_, _| Some(LEAVING), members);
         }
     }
 
@@ -637,11 +782,6 @@ impl Inviter {
     fn full(&self, members: &[MemberKey]) -> bool {
         let admitted = self.joins.values().filter(|j| j.step >= Step::Admitted && !members.contains(&j.key)).count();
         members.len() + admitted >= crate::address::MAX_PLAYERS
-    }
-
-    /// Whether this member is known to hold no admin grant ([`Inviter::set_admins`]).
-    fn not_admin(&self) -> bool {
-        self.admin == Some(false)
     }
 
     /// Publish the current invite in `slot`, now and at each fresh one (joins at n >= 3).
@@ -657,12 +797,12 @@ impl Inviter {
 
     /// Why no friend can use the invite now, if none can ([`Published::unavailable`]).
     fn unavailable(&self, members: &[MemberKey]) -> Option<&'static str> {
-        match self.admin {
-            Some(false) => Some(NOT_ADMIN),
+        match self.lets_in {
+            Some(LetsIn::Nobody) => Some(ADMINS_LET_IN),
             None => Some(NOT_YET),
-            Some(true) if members.len() >= crate::address::MAX_PLAYERS => Some(crate::address::FULL),
-            Some(true) if self.invite_bound.is_some() => Some(INVITE_IN_USE),
-            Some(true) => None,
+            Some(_) if members.len() >= crate::address::MAX_PLAYERS => Some(crate::address::FULL),
+            Some(_) if self.invite_bound.is_some() => Some(INVITE_IN_USE),
+            Some(_) => None,
         }
     }
 
@@ -736,6 +876,9 @@ impl Inviter {
     /// and naming the domain `label` and its lasting id `domain` (the genesis record's).
     pub fn with_address(mut self, seed: [u8; 32], label: String, domain: [u8; 16]) -> Inviter {
         self.address = Some(crate::address::Opener::new(seed, self.me, self.line, label).with_domain(domain));
+        if let Some(l) = self.lets_in {
+            self.note_right(l);
+        }
         self
     }
 
@@ -759,6 +902,20 @@ impl Inviter {
     pub(crate) fn note_who(&mut self, who: Who, invited: Vec<MemberKey>) {
         if let Some(a) = self.address.as_mut() {
             a.note_who(who, invited);
+        }
+    }
+
+    /// Whom of the invited an admin invited by name, read with them.
+    pub(crate) fn note_by_name(&mut self, keys: Vec<MemberKey>) {
+        if let Some(a) = self.address.as_mut() {
+            a.note_by_name(keys);
+        }
+    }
+
+    /// Whom an admin keeps out, read with them.
+    pub(crate) fn note_kept_out(&mut self, keys: Vec<MemberKey>) {
+        if let Some(a) = self.address.as_mut() {
+            a.note_kept_out(keys);
         }
     }
 
@@ -789,9 +946,12 @@ impl Inviter {
         // The card doesn't say when the builders are full: a joiner's hello is refused [`BUSY`] then, and dials again by
         // itself, where one that the card turned away would never ask (@design-reviewer).
         let a = self.address.as_mut()?;
-        let crate::address::WorldAccess { visibility, reach, browsable, who, invited, admins, .. } =
-            access.unwrap_or_else(|| a.known());
+        let crate::address::WorldAccess {
+            visibility, reach, browsable, who, invited, by_name, admins, kept_out, ..
+        } = access.unwrap_or_else(|| a.known());
         a.note_who(who, invited);
+        a.note_by_name(by_name);
+        a.note_kept_out(kept_out);
         let facts = crate::address::Facts { visibility, reach, browsable, members, admins, epoch };
         a.tick(now, crate::net::unix_now(), facts)
     }
@@ -879,12 +1039,11 @@ impl Inviter {
         stamp: Frame,
         now: HostTime,
     ) -> Option<Vec<u8>> {
-        // Only on a known admin grant (piece A): while it is unknown the join waits at Ready, and once it is known
-        // to be missing `set_admins` has failed the join.
-        if self.admin != Some(true) {
-            return None;
-        }
-        if self.kick_out.is_none()
+        // Only on a known right (piece A): while it is unknown the join waits at Ready, and once it is known to be
+        // missing `set_lets_in` has failed the join.
+        let admin = self.lets_in? == LetsIn::Anyone;
+        if admin
+            && self.kick_out.is_none()
             && let Some((key, reason)) = self.kicks.pop()
         {
             self.kick_out = Some((key, reason));
@@ -900,6 +1059,11 @@ impl Inviter {
         ready.sort();
         let members = self.pin_seen.as_ref().map(|(_, m, _)| m.clone()).unwrap_or_default();
         for (_, key) in ready {
+            // The domain may have closed since, or the player taken this one off the list.
+            if let Some(why) = self.shut(key) {
+                self.fail_key(key, why, &members);
+                continue;
+            }
             let Some(j) = self.joins.get_mut(&key) else { continue };
             if unstepped {
                 j.since = now;
@@ -915,23 +1079,50 @@ impl Inviter {
                 self.send_scripts(key, new);
                 continue;
             }
-            let perms = j.perms;
-            if j.back.is_some() {
+            let by_address = j.by_address;
+            if let Some(back) = &mut j.back {
                 // Its old game may have stamped up to there (a lead of seconds at most).
                 if self.back_next.get(&key).is_some_and(|next| *next > stamp) {
                     continue;
                 }
+                let request = match self.asks.get(&key) {
+                    // An admin needs nothing. Anybody else waits for the tick that says so.
+                    None if !admin => continue,
+                    None | Some(None) => None,
+                    // It counts only from a later frame on.
+                    Some(Some(since)) if *since >= stamp => continue,
+                    Some(Some(since)) => match back.request.filter(|q| q.since == *since && q.until >= stamp) {
+                        None => {
+                            if back.asked.replace(*since) != Some(*since) {
+                                j.since = now;
+                                self.acts.push(Act::Send(key, AppMsg::JoinSign { since: *since }));
+                            }
+                            continue;
+                        }
+                        signed => signed,
+                    },
+                };
                 self.admit_out = Some((key, stamp));
-                return Some(pe_seams::Return { key }.encode().to_vec());
+                return Some(pe_seams::Return { key, request }.encode().to_vec());
             }
             if self.full(&members) {
                 self.fail_key(key, crate::address::FULL, &members);
                 continue;
             }
             self.admit_out = Some((key, stamp));
-            return Some(Admit::new(key, perms).encode().to_vec());
+            return Some(Admit::by(key, self.relation(key, by_address)).encode().to_vec());
         }
         None
+    }
+
+    /// What `key` is to this member's player, as its `Admit` says it: by their own list, or else a friend if they came with
+    /// this player's invitation, or an admin invited them by name. The role is the table's to give.
+    fn relation(&self, key: MemberKey, by_address: bool) -> Relation {
+        let invited = || !by_address || self.address.as_ref().is_some_and(|a| a.known().by_name.contains(&key));
+        match crate::friends::relation(self.me, key) {
+            Relation::Stranger if invited() => Relation::Friend,
+            r => r,
+        }
     }
 
     /// Whether a kick waits to be stamped ([`Inviter::take_entry`]): the simulation thread asks for an entry then
@@ -948,11 +1139,11 @@ impl Inviter {
     }
 
     /// (M3 A8, 1i) [`Inviter::note_joined`] for a member whose new game came in (`AgreeEvent::Returned`): watched afresh.
-    pub fn note_returned(&mut self, key: MemberKey, at: Frame, undone: bool, by: MemberKey, now: HostTime) {
+    pub fn note_returned(&mut self, key: MemberKey, at: Frame, undone: bool, by: Option<MemberKey>, now: HostTime) {
         if undone {
             self.watched.remove(&key);
         } else if key != self.me {
-            self.watched.insert(key, (at, now, Some(by), true));
+            self.watched.insert(key, (at, now, by, true));
         }
     }
 
@@ -1002,7 +1193,7 @@ impl Inviter {
             }
             true
         });
-        if self.admin != Some(true) {
+        if self.lets_in != Some(LetsIn::Anyone) {
             return;
         }
         for (key, back) in due {
@@ -1017,7 +1208,7 @@ impl Inviter {
 
     /// Whether a kick is ready for [`Inviter::take_entry`]: only on a known admin grant, which is all it writes on.
     pub fn kick_waiting(&self) -> bool {
-        self.admin == Some(true) && !self.kicks.is_empty() && self.kick_out.is_none()
+        self.lets_in == Some(LetsIn::Anyone) && !self.kicks.is_empty() && self.kick_out.is_none()
     }
 
     /// Whether a joiner waits for the world's scripts ([`Inviter::offer_scripts`]): one is welcomed and none were
@@ -1119,8 +1310,11 @@ impl Inviter {
             Some(format!("{} is in this session already.", capitalized(player(key))))
         } else if members.len() >= crate::address::MAX_PLAYERS {
             Some(format!("That reply code can't be used: {}.", crate::address::FULL))
-        } else if self.not_admin() {
-            Some(format!("That reply code can't be used: {NOT_ADMIN}."))
+        } else if self.kept_out(key) {
+            Some(format!("That reply code can't be used: {KEPT_OUT}."))
+        } else if self.shut(key).is_some() {
+            let why = if self.lets_in == Some(LetsIn::Friends) { FRIENDS_ALONE } else { ADMINS_LET_IN };
+            Some(format!("That reply code can't be used: {why}."))
         } else if self.leaving {
             Some(format!("That reply code can't be used: {LEAVING}."))
         } else if let Some(k) = self.invite_bound.or_else(|| self.find(key).map(|j| j.key)) {
@@ -1136,7 +1330,7 @@ impl Inviter {
         self.stats.replies += 1;
         self.acts.push(Act::TakeReply(reply));
         self.invite_bound = Some(key);
-        self.builders.insert(key, Join::new(key, Role::Joiner.perms(), members, now));
+        self.builders.insert(key, Join::new(key, members, now));
         // The joiner dialled when it printed its reply code, so its hello may be here already.
         if self.held.remove(&key).is_some() {
             self.welcome(key, now);
@@ -1180,15 +1374,16 @@ impl Inviter {
 
     /// (M3 A8, 1i) A join request from a member's other game: its old one closed without a leave, or crashed. It goes the
     /// way of any join, by the same invite or ticket and on the same visibility, but no list or cap keeps out who is in
-    /// already, its welcome names the others, and its entry is a `Return` ([`Inviter::take_entry`]). `opened`: how its
-    /// membership is open now. A try of an earlier game of its ends here; one admitted already, but not finished, is
-    /// taken out first, and the player dials again.
+    /// already, its welcome names the others, and its entry is a `Return` ([`Inviter::take_entry`]). A member that may not
+    /// write one on its own right asks for the player's signature first, so the only admin can come back through a guest.
+    /// A try of an earlier game of its ends here; one admitted already, but not finished, is taken out first, and the
+    /// player dials again.
     pub fn on_return_request(
         &mut self,
         peer: MemberKey,
         token: &[u8],
         from: Option<std::net::SocketAddr>,
-        opened: Option<pe_seams::Opening>,
+        game: NewGame,
         members: &[MemberKey],
         now: HostTime,
     ) -> bool {
@@ -1199,7 +1394,8 @@ impl Inviter {
         }
         self.joins.remove(&peer);
         self.builders.remove(&peer);
-        self.on_request(peer, token, from, &others, Some(opened), now)
+        let back = Back { opened: game.opened, tag: game.tag, asked: None, request: None };
+        self.on_request(peer, token, from, &others, Some(back), now)
     }
 
     fn on_request(
@@ -1208,15 +1404,16 @@ impl Inviter {
         token: &[u8],
         from: Option<std::net::SocketAddr>,
         members: &[MemberKey],
-        back: Option<Option<pe_seams::Opening>>,
+        back: Option<Back>,
         now: HostTime,
     ) -> bool {
-        // A member without an admin grant lets nobody in (piece A): a member's own key goes on to its own answer, and
-        // so does the joiner this member already admitted, redialling before its key is in the present set: welcoming it
-        // again stamps no admin action (@neon-reviewer's L2 on piece A).
+        // First whom this member may let in at all: a member's own key goes on to its own answer, and so does the joiner
+        // this member already admitted, redialling before its key is in the present set: welcoming it again stamps no
+        // admin action (@neon-reviewer's L2 on piece A).
         let admitted = self.joins.get(&peer).is_some_and(|j| j.step >= Step::Admitted);
         let known = peer == DEV_MEMBER || peer == self.me || members.contains(&peer) || admitted;
-        let closed = if self.not_admin() { Some(NOT_ADMIN) } else { self.leaving.then_some(LEAVING) };
+        let shut = if back.is_some() { None } else { self.shut(peer) };
+        let closed = shut.or(self.leaving.then_some(LEAVING));
         if let Some(why) = closed.filter(|_| !known) {
             self.acts.push(Act::Refuse(peer, refusal(why)));
             self.notices.push(couldnt_join(peer, why));
@@ -1296,7 +1493,7 @@ impl Inviter {
                     self.stats.by_invite += 1;
                     self.notices.push(joining_by_invite(peer));
                     self.invite_bound = Some(peer);
-                    let join = Join { back, ..Join::new(peer, Role::Joiner.perms(), members, now) };
+                    let join = Join { back, ..Join::new(peer, members, now) };
                     self.builders.insert(peer, join);
                     self.welcome(peer, now);
                 }
@@ -1306,15 +1503,14 @@ impl Inviter {
         }
     }
 
-    /// A join by address (M2, C14): a hello with a live ticket, admitted at once as an admin while the world is
-    /// visible to `from`; refused, saying why, when it isn't or the session is full (B5). Its joiner builds the
+    /// A join by address (M2, C14): a hello with a live ticket, admitted at once while the world is visible to `from`; refused, saying why, when it isn't or the session is full (B5). Its joiner builds the
     /// world's scripts first, as one by invite does.
     fn on_address_join(
         &mut self,
         peer: MemberKey,
         from: Option<std::net::SocketAddr>,
         members: &[MemberKey],
-        back: Option<Option<pe_seams::Opening>>,
+        back: Option<Back>,
         now: HostTime,
     ) -> bool {
         let Some(a) = &self.address else { return false };
@@ -1347,7 +1543,7 @@ impl Inviter {
         }
         self.stats.by_address += 1;
         self.notices.push(joining_by_address(peer));
-        let mut j = Join::new(peer, Role::Joiner.perms(), members, now);
+        let mut j = Join::new(peer, members, now);
         (j.source, j.by_address, j.back) = (from.map(|f| source_of(f.ip())), true, back);
         self.builders.insert(peer, j);
         self.welcome(peer, now);
@@ -1373,6 +1569,16 @@ impl Inviter {
                 }
                 (AppMsg::JoinCantBuild { label, .. }, Step::Welcomed) if j.sent.is_some() => {
                     self.fail_key(from, &couldnt_build(&label), members);
+                }
+                // At any step before the entry: a newer script may have sent it back to building meanwhile.
+                (AppMsg::JoinSigned { until, sig }, Step::Welcomed | Step::Ready) => {
+                    if let Some(back) = &mut j.back
+                        && let (Some(since), None) = (back.asked, back.request)
+                    {
+                        let q = BackRequest { line: self.line, tag: back.tag, asked: self.me, since, until, sig };
+                        // One that isn't theirs is as if it hadn't come: the join's clock runs on.
+                        back.request = Some(q).filter(|q| q.verify(&from, &pe_net_crypto::identity::StrictVerifier));
+                    }
                 }
                 (AppMsg::JoinImported, Step::Admitted) => {
                     j.step = Step::Imported;
@@ -1486,9 +1692,23 @@ impl Inviter {
         let keys = self.joins.keys().chain(self.watched.keys()).copied();
         let heard = keys.filter_map(|k| agree.last_heard(k).map(|t| (k, t))).collect();
         let returning = self.joins.values().chain(self.builders.values()).filter(|j| j.back.is_some());
-        let back = returning.filter_map(|j| agree.membership_of(j.key).map(|m| (j.key, m))).collect();
-        let at = AgreeAt { members: agree.present(), epoch: agree.epoch(), heard, back };
+        let returning: Vec<MemberKey> = returning.map(|j| j.key).collect();
+        let back = returning.iter().filter_map(|k| agree.membership_of(*k).map(|m| (*k, m))).collect();
+        let asks =
+            if returning.is_empty() { BTreeMap::new() } else { self.asks_of(&agree.present_table(), &returning) };
+        let at = AgreeAt { members: agree.present(), epoch: agree.epoch(), heard, back, asks };
         self.tick(&at, now);
+    }
+
+    /// [`AgreeAt::asks`]: the table itself says whether a `Return` of this member's would let `key`'s new game in.
+    fn asks_of(&self, table: &pe_seams::GovTable, returning: &[MemberKey]) -> BTreeMap<MemberKey, Option<Frame>> {
+        let own_right = |key: MemberKey| {
+            let op = GovOp::Return { key, asked: None };
+            let act = pe_seams::Act { by: self.me, at: Frame(u64::MAX), op, proof: Vec::new() };
+            table.judge(&act).opens() == Some(key)
+        };
+        let ask = |k: &MemberKey| table.members().get(k).map(|m| (*k, (!own_right(*k)).then_some(m.since)));
+        returning.iter().filter_map(ask).collect()
     }
 
     /// [`Inviter::on_tick`] on what it reads of agreement.
@@ -1533,13 +1753,14 @@ impl Inviter {
         // another admin let it back in. Nothing was written yet; its game dials again, and is judged as it stands then.
         let moved: Vec<MemberKey> = (self.joins.values().chain(self.builders.values()))
             .filter(|j| !j.failed && j.step <= Step::Ready)
-            .filter(|j| j.back.is_some_and(|began| at.back.get(&j.key).is_none_or(|m| m.opened != began)))
+            .filter(|j| j.back.is_some_and(|b| at.back.get(&j.key).is_none_or(|m| m.opened != b.opened)))
             .map(|j| j.key)
             .collect();
         for key in moved {
             self.fail_key(key, PLAYERS_CHANGED, members);
         }
         self.back_next = at.back.iter().map(|(k, m)| (*k, m.next)).collect();
+        self.asks.clone_from(&at.asks);
         for key in self.joins.keys().copied().collect::<Vec<_>>() {
             self.step_join(key, at, now);
         }
@@ -1610,7 +1831,8 @@ impl Inviter {
     fn fail_as(&mut self, key: MemberKey, why: &str, reason: RemoveReason, members: &[MemberKey]) {
         let Some(j) = self.joins.remove(&key) else { return };
         self.stats.failed += 1;
-        let admitted = j.step >= Step::Admitted;
+        // Only an admin's game removes a joiner that didn't finish: a guest's leaves it to theirs ([`Inviter::backup_tick`]).
+        let admitted = j.step >= Step::Admitted && self.lets_in == Some(LetsIn::Anyone);
         if admitted && !self.kicks.iter().any(|(k, _)| *k == key) {
             self.kicks.push((key, reason));
         }
@@ -1855,6 +2077,17 @@ pub fn left_mid_join(m: MemberKey) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::address::NOT_NOW;
+
+    impl Inviter {
+        /// As the hook sets it each tick: this member is one of `admins`, or may let nobody in; `None`: no table yet.
+        fn set_admins(&mut self, admins: Option<&[MemberKey]>, members: &[MemberKey]) {
+            if let Some(admins) = admins {
+                let lets_in = if admins.contains(&self.me) { LetsIn::Anyone } else { LetsIn::Nobody };
+                self.set_lets_in(lets_in, members);
+            }
+        }
+    }
 
     #[test]
     fn pe_app_s_messages_round_trip_and_pe_agree_never_reads_them() {
@@ -1868,6 +2101,8 @@ mod tests {
             AppMsg::JoinReady,
             AppMsg::JoinAdmitted { stamp: Frame(0), back: false },
             AppMsg::JoinAdmitted { stamp: Frame(u64::MAX), back: true },
+            AppMsg::JoinSign { since: Frame(77) },
+            AppMsg::JoinSigned { until: Frame(78), sig: Signature([7; 64]) },
             AppMsg::JoinImported,
             AppMsg::JoinScript(script.clone()),
             AppMsg::JoinScript(JoinScript { archive: Vec::new().into(), label: String::new(), ..script }),
@@ -1881,7 +2116,7 @@ mod tests {
             // pe-agree's wire tags are single bytes from 1: the tag's first byte is none of them.
             assert!(pe_agree::codec::decode(&bytes).is_err(), "pe-agree reads {m:?}");
         }
-        assert_eq!(AppMsg::decode(b"pe.app/\x0c"), Some(None), "the tag, then no message this build knows");
+        assert_eq!(AppMsg::decode(b"pe.app/\x0e"), Some(None), "the tag, then no message this build knows");
         assert_eq!(AppMsg::decode(b"pe.app/\x0bx"), Some(None), "JoinCancelled carries nothing");
         assert_eq!(AppMsg::decode(b"pe.app/\x09\x01"), Some(None), "JoinWaiting is gone");
         assert_eq!(AppMsg::decode(b"pe.app/\x0a\x01\x02"), Some(None), "a JoinAdmitted stamp cut short");
@@ -2154,7 +2389,7 @@ mod tests {
         let mut inv = inv.with_address([9; 32], "Home".into(), [7; 16]);
         inv.note_who(Who::Invited, vec![A]);
         assert!(inv.on_join_request(B, &[4; 8], None, &[A], T0));
-        assert_eq!(inv.take_acts(), vec![Act::Refuse(B, refusal(crate::address::NOT_NOW))]);
+        assert_eq!(inv.take_acts(), vec![Act::Refuse(B, refusal(NOT_NOW))]);
         assert_eq!(inv.join(), None);
         inv.note_who(Who::Invited, vec![A, B]);
         assert!(inv.on_join_request(B, &[4; 8], None, &[A], T0));
@@ -2274,8 +2509,8 @@ mod tests {
         let entry = inv.take_entry(&[], false, Frame(100), T0).expect("the Admit");
         assert_eq!(
             Admit::decode(&entry),
-            Some(Some(Admit::new(B, pe_world::perm::ADMIN | pe_world::perm::EDITOR | pe_world::perm::AGENT))),
-            "an admin who may edit and act through an agent"
+            Some(Some(Admit::by(B, Relation::Stranger))),
+            "what they are to A's player: the table gives the role"
         );
         // From the Internet at LAN and VPN: refused.
         let (mut inv, ticket) = with_card(Visibility::Lan, &[me]);
@@ -2378,18 +2613,18 @@ mod tests {
         let slot: InviteNow = Default::default();
         // A member that has just joined, with no agreed world yet, takes its grant from the start it joined from.
         let mut started = ready();
-        started.admin = None;
-        let mut started = started.with_start_grant(true);
+        started.lets_in = None;
+        let mut started = started.with_start_grant(LetsIn::Anyone);
         started.set_admins(None, &[A]);
         assert!(started.take_entry(&[], false, Frame(100), T0).is_some(), "the start's grant: the Admit goes");
         let mut no_grant = ready();
-        no_grant.admin = None;
-        let mut no_grant = no_grant.with_start_grant(false);
+        no_grant.lets_in = None;
+        let mut no_grant = no_grant.with_start_grant(LetsIn::Nobody);
         no_grant.set_admins(None, &[A]);
         assert_eq!(no_grant.take_entry(&[], false, Frame(100), T0), None, "the start gives no grant: held");
         // While the grant is unknown (no start grant and no agreed world) the Admit waits at Ready.
         let mut unknown = ready();
-        unknown.admin = None;
+        unknown.lets_in = None;
         assert_eq!(unknown.take_entry(&[], false, Frame(100), T0), None, "no Admit on a guess");
         assert_eq!(unknown.join(), Some((B, Step::Ready, false)), "the join waits");
         unknown.set_admins(Some(&[A]), &[A]);
@@ -2411,24 +2646,24 @@ mod tests {
         assert_eq!(inv.take_entry(&[], false, Frame(100), T0), None, "no Admit without the grant");
         assert_eq!(inv.join(), None);
         // The refusal before the shorter list, so B hears why rather than a removal (M2 F6 A).
-        assert_eq!(inv.take_acts(), vec![Act::Refuse(B, refusal(NOT_ADMIN)), Act::ClockMembers(vec![])]);
-        assert_eq!(inv.take_notices(), vec![couldnt_join(B, NOT_ADMIN)]);
-        assert_eq!(slot.lock().unwrap().clone().expect("published").unavailable, Some(NOT_ADMIN));
+        assert_eq!(inv.take_acts(), vec![Act::Refuse(B, refusal(NOT_NOW)), Act::ClockMembers(vec![])]);
+        assert_eq!(inv.take_notices(), vec![couldnt_join(B, NOT_NOW)]);
+        assert_eq!(slot.lock().unwrap().clone().expect("published").unavailable, Some(ADMINS_LET_IN));
         // A new hello with the (fresh) invite.
         let id = inv.invite().id;
         assert!(inv.on_join_request(c, &id, None, &[A], T0));
         assert_eq!(inv.join(), None);
-        assert_eq!(inv.take_acts(), vec![Act::Refuse(c, refusal(NOT_ADMIN))]);
-        assert_eq!(inv.take_notices(), vec![couldnt_join(c, NOT_ADMIN)]);
+        assert_eq!(inv.take_acts(), vec![Act::Refuse(c, refusal(NOT_NOW))]);
+        assert_eq!(inv.take_notices(), vec![couldnt_join(c, NOT_NOW)]);
         // A pasted reply.
         let reply = Reply { tag: [0; 4], invite_id: id, key: c.0, addrs: vec!["127.0.0.1:2".parse().unwrap()] };
         inv.on_reply(reply.clone(), &[A], T0);
         assert!(inv.take_acts().is_empty(), "no dial");
-        assert_eq!(inv.take_notices(), vec![format!("That reply code can't be used: {NOT_ADMIN}.")]);
+        assert_eq!(inv.take_notices(), vec![format!("That reply code can't be used: {ADMINS_LET_IN}.")]);
         // No agreed world: still refused.
         inv.set_admins(None, &[A]);
         assert!(inv.on_join_request(c, &id, None, &[A], T0));
-        assert_eq!(inv.take_acts(), vec![Act::Refuse(c, refusal(NOT_ADMIN))]);
+        assert_eq!(inv.take_acts(), vec![Act::Refuse(c, refusal(NOT_NOW))]);
         let _ = inv.take_notices();
         // The grant back: the invite is usable, and the next hello is welcomed.
         inv.set_admins(Some(&[A, c]), &[A]);
@@ -2444,7 +2679,199 @@ mod tests {
         inv.set_admins(Some(&[]), &[me]);
         assert!(inv.on_join_request(B, &ticket, lan(20), &[me], T0));
         assert_eq!((inv.join(), inv.stats.by_address), (None, 0));
-        assert_eq!(inv.take_acts(), vec![Act::Refuse(B, refusal(NOT_ADMIN))]);
+        assert_eq!(inv.take_acts(), vec![Act::Refuse(B, refusal(NOT_ADMIN))], "open to anyone: an admin would");
+    }
+
+    /// (Guest rights) Whoever an admin keeps out is refused at once, by an admin's game as by a guest's with the right to
+    /// let in, as from a closed domain; an `Admit` of them would do nothing. Once they may come again, they're welcomed.
+    #[test]
+    fn whoever_is_kept_out_is_refused_before_a_welcome() {
+        use pe_world::components::Visibility;
+        let pal = MemberKey([1; 32]);
+        let (_, _, me) = by_address_of(42);
+        let _listed = Listed::new(me, &[pal], &[]);
+        for lets_in in [LetsIn::Anyone, LetsIn::Friends] {
+            for by_address in [true, false] {
+                let (mut inv, ticket, _) = by_address_of(42);
+                inv.set_lets_in(lets_in, &[me]);
+                // As the hook reads it from the agreed world once a second.
+                let world = crate::address::WorldAccess {
+                    visibility: Visibility::Lan,
+                    invited: vec![pal],
+                    admins: vec![me],
+                    kept_out: vec![pal],
+                    ..Default::default()
+                };
+                let _ = inv.address_tick(T0, Some(world), vec![me], 0);
+                let token = if by_address { ticket } else { inv.invite().id.to_vec() };
+                assert!(inv.on_join_request(pal, &token, lan(20), &[me], T0));
+                assert_eq!(inv.take_acts(), vec![Act::Refuse(pal, refusal(NOT_NOW))], "{lets_in:?} {by_address}");
+                inv.note_kept_out(Vec::new());
+                assert!(inv.on_join_request(pal, &token, lan(20), &[me], T0));
+                assert_eq!(inv.take_acts(), vec![Act::Welcome(pal)], "{lets_in:?} {by_address}");
+                // Kept out while they were joining: refused in place of the `Admit`.
+                inv.note_kept_out(vec![pal]);
+                assert_eq!(admit_of(&mut inv, pal, me), None);
+                assert_eq!(inv.join(), None);
+            }
+        }
+        // A reply code: its own console says why.
+        let (mut inv, _, _) = by_address_of(42);
+        inv.set_lets_in(LetsIn::Anyone, &[me]);
+        inv.note_kept_out(vec![pal]);
+        inv.invite.key = me.0;
+        let addrs = vec!["127.0.0.1:2".parse().unwrap()];
+        inv.on_reply(Reply { tag: [0; 4], invite_id: inv.invite().id, key: pal.0, addrs }, &[me], T0);
+        assert_eq!(inv.take_notices(), vec![format!("That reply code can't be used: {KEPT_OUT}.")]);
+    }
+
+    /// The list of friends of the player `me` while a test runs.
+    struct Listed(MemberKey, std::path::PathBuf);
+
+    impl Listed {
+        fn new(me: MemberKey, friends: &[MemberKey], confidants: &[MemberKey]) -> Listed {
+            use crate::friends::{OF, Store, add, confide};
+            let dir = std::env::temp_dir().join(format!("pe-joining-{}-{:02x}", std::process::id(), me.0[0]));
+            std::fs::create_dir_all(&dir).expect("a folder");
+            let s = Arc::new(std::sync::Mutex::new(Store::load(&dir, Some(me))));
+            for k in friends.iter().chain(confidants) {
+                add(&s, *k, None).expect("added");
+            }
+            confidants.iter().for_each(|k| confide(&s, *k, true).expect("confided"));
+            OF.lock().unwrap().insert(me, s);
+            Listed(me, dir)
+        }
+    }
+
+    impl Drop for Listed {
+        fn drop(&mut self) {
+            crate::friends::OF.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+            let _ = std::fs::remove_dir_all(&self.1);
+        }
+    }
+
+    /// Builds what it was sent, says so, and takes the `Admit`'s payload.
+    fn admit_of(inv: &mut Inviter, key: MemberKey, me: MemberKey) -> Option<Admit> {
+        inv.offer_scripts(Vec::new(), T0);
+        inv.on_message(key, AppMsg::JoinReady, &[me], T0);
+        inv.take_entry(&[], false, Frame(100), T0).map(|e| Admit::decode(&e).flatten().expect("an Admit"))
+    }
+
+    /// (Guest rights) An `Admit` says what the joiner is to this player, and never the role: by this player's own list; else a
+    /// friend if they came with this player's invitation, or an admin invited them by name; else a stranger, also when they
+    /// are on the invited list only since they were here when the domain was made invite only.
+    #[test]
+    fn an_admit_says_what_the_joiner_is_to_this_player() {
+        let [kin, pal, asked, other, was_here] = [1, 2, 3, 4, 5].map(|k| MemberKey([k; 32]));
+        let (_, _, me) = by_address_of(41);
+        let _listed = Listed::new(me, &[pal], &[kin]);
+        let address = [
+            (kin, Relation::Confidant),
+            (pal, Relation::Friend),
+            (asked, Relation::Friend),
+            (other, Relation::Stranger),
+            (was_here, Relation::Stranger),
+        ];
+        for (key, relation) in address {
+            let (mut inv, ticket, _) = by_address_of(41);
+            inv.note_who(Who::Invited, vec![me, kin, pal, asked, other, was_here]);
+            inv.note_by_name(vec![asked]);
+            assert!(inv.on_join_request(key, &ticket, lan(20), &[me], T0));
+            assert_eq!(admit_of(&mut inv, key, me), Some(Admit::by(key, relation)), "by address");
+        }
+        for (key, relation) in [(kin, Relation::Confidant), (pal, Relation::Friend), (other, Relation::Friend)] {
+            let (mut inv, _, _) = by_address_of(41);
+            let id = inv.invite().id;
+            assert!(inv.on_join_request(key, &id, None, &[me], T0));
+            assert_eq!(admit_of(&mut inv, key, me), Some(Admit::by(key, relation)), "with the invitation");
+        }
+    }
+
+    /// (Guest rights) A member with the right to let in, but no admin, lets in its own player's friends, while the domain is
+    /// open to friends or to anyone. A stranger hears what a closed domain says, but in one open to anyone, and somebody who
+    /// is only invited anywhere, that it takes an admin. Before the agreed world was ever read it lets nobody in, and it never removes a joiner.
+    #[test]
+    fn a_member_with_the_right_lets_in_its_own_friends_and_nobody_else() {
+        use pe_world::components::Visibility;
+        let [pal, asked, other, gone] = [1, 2, 3, 4].map(|k| MemberKey([k; 32]));
+        let (_, _, me) = by_address_of(42);
+        let _listed = Listed::new(me, &[pal, gone], &[]);
+        let door = |who: Who, visibility: Visibility| {
+            let (mut inv, ticket, _) = by_address_of(42);
+            inv.set_lets_in(LetsIn::Friends, &[me]);
+            inv.note_visibility(visibility);
+            inv.note_who(who, vec![asked]);
+            inv.note_removed(&BTreeSet::from([gone]));
+            (inv, ticket)
+        };
+        let refused = |who, visibility, key: MemberKey| {
+            // By address and by the invite's id alike.
+            let [by_address, by_invite] = [true, false].map(|by_address| {
+                let (mut inv, ticket) = door(who, visibility);
+                let token = if by_address { ticket } else { inv.invite().id.to_vec() };
+                assert!(inv.on_join_request(key, &token, lan(20), &[me], T0));
+                match &inv.take_acts()[..] {
+                    [Act::Welcome(k)] if *k == key => None,
+                    [Act::Refuse(k, why)] if *k == key => Some(why.clone()),
+                    acts => panic!("{acts:?}"),
+                }
+            });
+            assert_eq!(by_address, by_invite, "{who:?} {visibility:?}");
+            by_address
+        };
+        for who in [Who::Friends, Who::Anyone] {
+            assert_eq!(refused(who, Visibility::Lan, pal), None);
+            let stranger = if who == Who::Anyone { NOT_ADMIN } else { NOT_NOW };
+            for (key, why) in [(asked, NOT_ADMIN), (other, stranger), (gone, stranger)] {
+                assert_eq!(refused(who, Visibility::Lan, key), Some(refusal(why)));
+            }
+            for key in [pal, asked, other] {
+                assert_eq!(
+                    refused(who, Visibility::Closed, key),
+                    Some(refusal(NOT_NOW)),
+                    "closed: no admin would either"
+                );
+            }
+        }
+        assert_eq!(refused(Who::Invited, Visibility::Lan, pal), Some(refusal(NOT_NOW)));
+        // Never read.
+        let (inv, _) = inviter();
+        let mut inv = Inviter { me, ..inv }.with_address([42; 32], "A's domain".into(), [7; 16]);
+        inv.set_lets_in(LetsIn::Friends, &[me]);
+        let id = inv.invite().id;
+        assert!(inv.on_join_request(pal, &id, None, &[me], T0));
+        assert_eq!(inv.take_acts(), vec![Act::Refuse(pal, refusal(NOT_NOW))]);
+        // The `Admit`, unless the domain closed to friends meanwhile.
+        let (mut inv, ticket) = door(Who::Friends, Visibility::Lan);
+        assert!(inv.on_join_request(pal, &ticket, lan(20), &[me], T0));
+        assert_eq!(admit_of(&mut inv, pal, me), Some(Admit::by(pal, Relation::Friend)));
+        inv.entry_written(Ok(()), &[me], T0);
+        inv.on_message(pal, AppMsg::JoinCancelled, &[me], T0);
+        assert_eq!((inv.join(), inv.kicks.len()), (None, 0), "an admin's game removes it");
+        let (mut inv, ticket) = door(Who::Friends, Visibility::Lan);
+        assert!(inv.on_join_request(pal, &ticket, lan(20), &[me], T0));
+        inv.note_who(Who::Invited, Vec::new());
+        assert_eq!(admit_of(&mut inv, pal, me), None);
+        assert_eq!(inv.join(), None, "refused in place of the Admit");
+        // A reply code: its own console says why.
+        let paste = |inv: &mut Inviter, key: MemberKey| {
+            let addrs = vec!["127.0.0.1:2".parse().unwrap()];
+            inv.invite.key = me.0;
+            inv.on_reply(Reply { tag: [0; 4], invite_id: inv.invite().id, key: key.0, addrs }, &[me], T0);
+            (inv.take_acts().len(), inv.take_notices())
+        };
+        let (mut inv, _) = door(Who::Friends, Visibility::Lan);
+        assert_eq!(paste(&mut inv, other), (0, vec![format!("That reply code can't be used: {FRIENDS_ALONE}.")]));
+        assert_eq!(paste(&mut inv, pal), (1, vec![]));
+        // The right given to an admin's joins in progress, and taken: friends go on, the others end.
+        let (mut inv, ticket, _) = by_address_of(42);
+        for (n, key) in [(20, pal), (21, other)] {
+            assert!(inv.on_join_request(key, &ticket, lan(n), &[me], T0));
+        }
+        inv.set_lets_in(LetsIn::Friends, &[me]);
+        assert_eq!(inv.builders(), [pal]);
+        inv.set_lets_in(LetsIn::Nobody, &[me]);
+        assert!(inv.builders().is_empty());
     }
 
     /// (@neon-reviewer's L1 and L2 on piece A) The first published invite already says why it can't be used: not yet
@@ -2455,7 +2882,7 @@ mod tests {
         let unknown = {
             let (inv, _) = inviter();
             let mut inv = inv;
-            inv.admin = None;
+            inv.lets_in = None;
             let slot: InviteNow = Default::default();
             let _ = inv.with_invite_slot(slot.clone());
             slot.lock().unwrap().clone().expect("published").unavailable
@@ -2468,7 +2895,7 @@ mod tests {
             let _ = inv.with_invite_slot(slot.clone());
             slot.lock().unwrap().clone().expect("published").unavailable
         };
-        assert_eq!(none, Some(NOT_ADMIN));
+        assert_eq!(none, Some(ADMINS_LET_IN));
         let held = {
             let (inv, _) = inviter();
             let slot: InviteNow = Default::default();
@@ -2490,10 +2917,10 @@ mod tests {
         );
         let c = MemberKey([0x0c; 32]);
         assert!(inv.on_join_request(c, &[], None, &[A], T0));
-        assert_eq!(inv.take_acts(), vec![Act::Refuse(c, refusal(NOT_ADMIN))], "anyone else still is");
+        assert_eq!(inv.take_acts(), vec![Act::Refuse(c, refusal(NOT_NOW))], "anyone else still is");
     }
 
-    /// The path to the `Admit`: written once, with the joiner's role, stamped at the frame `take_entry` was given, and
+    /// The path to the `Admit`: written once, with what the joiner is to this player, stamped at the frame `take_entry` was given, and
     /// then the joiner is told that stamp (`JoinAdmitted`). From the `Admit` A's `Leave` waits for the join.
     #[test]
     fn the_inviter_writes_the_admit_once_b_is_ready_and_tells_b_its_stamp() {
@@ -2501,7 +2928,7 @@ mod tests {
         assert!(!inv.holds_leave(), "nothing admitted yet");
         assert!(inv.holds_script_commits(), "B is ready: a script commit now would race the Admit (app.md 4)");
         let entry = inv.take_entry(&[], false, Frame(100), T0).expect("the Admit");
-        assert_eq!(Admit::decode(&entry), Some(Some(Admit::new(B, Role::Joiner.perms()))));
+        assert_eq!(Admit::decode(&entry), Some(Some(Admit::by(B, Relation::Friend))));
         assert_eq!(inv.take_entry(&[], false, Frame(101), T0), None, "taken once");
         inv.entry_written(Ok(()), &[A], T0);
         assert_eq!(inv.join(), Some((B, Step::Admitted, false)));
@@ -2600,11 +3027,12 @@ mod tests {
                     kick.clone(),
                 );
                 let signed = pe_seams::SignedEntry { entry, sig: pe_seams::Signature([0; 64]) };
-                let op = pe_seams::GovOp::of(&signed);
-                assert_eq!(op, Some(pe_seams::GovOp::Departed { key: B }));
-                let mut table = BTreeMap::from([(A, pe_seams::ROLE_ADMIN), (B, pe_seams::ROLE_ADMIN)]);
-                assert!(op.unwrap().step(A, &mut table));
-                assert_eq!(table.keys().copied().collect::<Vec<_>>(), vec![A]);
+                let act = pe_seams::Act::of(&signed).expect("a membership action");
+                assert_eq!(act.op, pe_seams::GovOp::Departed { key: B });
+                let both = [(A, pe_seams::ROLE_ADMIN), (B, pe_seams::ROLE_ADMIN)];
+                let mut table = pe_seams::GovTable::of_rights(Frame(0), both);
+                assert!(table.step(&act).has_effect());
+                assert_eq!(table.members().keys().copied().collect::<Vec<_>>(), vec![A]);
             }
         }
         // Without the grant the kick isn't stamped: a present admin's client does it (module doc).
@@ -2732,7 +3160,11 @@ mod tests {
 
     /// A's inviter with join by address on, its LAN card out, A alone: the inviter, a live ticket and A's key.
     fn by_address() -> (Inviter, Vec<u8>, MemberKey) {
-        let seed = [7; 32];
+        by_address_of(7)
+    }
+
+    fn by_address_of(seed: u8) -> (Inviter, Vec<u8>, MemberKey) {
+        let seed = [seed; 32];
         let me = MemberKey(pe_net_crypto::identity::Identity::from_seed(&seed).public());
         let (inv, _) = inviter();
         let mut inv = Inviter { me, ..inv }.with_address(seed, "A's domain".into(), [7; 16]);
@@ -3072,7 +3504,7 @@ mod tests {
         inv.on_message(B, AppMsg::JoinReady, &[A], T0);
         assert_eq!(inv.take_acts(), vec![], "B counts among the clock members already");
         let entry = inv.take_entry(&[script(1), script(3), script(5)], false, Frame(100), T0).expect("the Admit");
-        assert_eq!(Admit::decode(&entry), Some(Some(Admit::new(B, Role::Joiner.perms()))));
+        assert_eq!(Admit::decode(&entry), Some(Some(Admit::by(B, Relation::Friend))));
         // The newer version's build is bounded by T_join: B was ready once, so a `JoinBuilding` doesn't restart it.
         let t_join = i64::try_from(T_JOIN.as_nanos()).unwrap();
         let at = AgreeAt { members: vec![A], epoch: 0, ..Default::default() };
@@ -3206,6 +3638,10 @@ mod tests {
 
     /// How B's membership is open in the rows below, and what agreement says of it while its old game last announced
     /// `next`.
+    fn again(opened: Option<pe_seams::Opening>, tag: [u8; 4]) -> NewGame {
+        NewGame { opened, tag }
+    }
+
     fn open_at(frame: u64) -> Option<pe_seams::Opening> {
         let at = (Frame(frame), 0, A, pe_seams::ChainId(Hash([9; 32])), 1);
         Some(pe_seams::Opening { at, by_return: false })
@@ -3219,7 +3655,7 @@ mod tests {
     /// B's new game, welcomed by this session's invite and ready, its scripts built.
     fn returning(inv: &mut Inviter, members: &[MemberKey]) {
         let id = inv.invite().id;
-        assert!(inv.on_return_request(B, &id, None, open_at(5), members, T0));
+        assert!(inv.on_return_request(B, &id, None, again(open_at(5), [0; 4]), members, T0));
         assert_eq!(inv.take_acts(), vec![Act::Welcome(B)]);
         inv.offer_scripts(Vec::new(), T0);
         inv.on_message(B, AppMsg::JoinReady, members, T0);
@@ -3237,7 +3673,7 @@ mod tests {
         returning(&mut inv, &members);
         inv.tick(&returning_at(&members, open_at(5), 120), T0);
         assert_eq!(inv.take_entry(&[], false, Frame(119), T0), None, "the old game may have stamped up to 120");
-        assert_eq!(inv.take_entry(&[], false, Frame(120), T0), Some(pe_seams::Return { key: B }.encode().to_vec()));
+        assert_eq!(inv.take_entry(&[], false, Frame(120), T0), Some(pe_seams::Return::of_member(B).encode().to_vec()));
         inv.entry_written(Ok(()), &members, T0);
         assert!(inv.take_acts().contains(&Act::Send(B, AppMsg::JoinAdmitted { stamp: Frame(120), back: true })));
         inv.on_link_up(B);
@@ -3261,9 +3697,115 @@ mod tests {
             assert!(inv.on_join_request(newcomer, &[4; 8], None, &members, T0));
             let why = if private { crate::address::NOT_NOW } else { crate::address::FULL };
             assert_eq!(inv.take_acts(), vec![Act::Refuse(newcomer, refusal(why))]);
-            assert!(inv.on_return_request(B, &[4; 8], None, open_at(5), &members, T0));
+            assert!(inv.on_return_request(B, &[4; 8], None, again(open_at(5), [0; 4]), &members, T0));
             assert_eq!(inv.take_acts(), vec![Act::Welcome(B)], "private {private}");
         }
+    }
+
+    /// (Guest rights) A member that may not return B on its own right asks for B's word, which names the frame it was told, and
+    /// writes the `Return` with it: once, only with B's own signature, and never for a frame still to come. Red without the
+    /// question: B's old membership stands, and with no admin there B is never let back in.
+    #[test]
+    fn a_member_without_the_right_lets_b_s_new_game_in_on_b_s_word() {
+        use pe_net_crypto::identity::{Identity, StrictVerifier};
+        let (id_b, tag) = (Identity::from_seed(&[43; 32]), [5, 6, 7, 8]);
+        let b = Signer::key(&id_b);
+        let members = [A, b];
+        let known = |since: u64| pe_seams::KnownMembership { opened: open_at(since), next: Frame(0) };
+        let at = |opened: u64, since: u64| AgreeAt {
+            members: members.to_vec(),
+            back: BTreeMap::from([(b, known(opened))]),
+            asks: BTreeMap::from([(b, Some(Frame(since)))]),
+            ..Default::default()
+        };
+        for lets_in in [LetsIn::Nobody, LetsIn::Friends] {
+            let (mut inv, _) = inviter();
+            inv.set_lets_in(lets_in, &members);
+            let id = inv.invite().id;
+            assert!(inv.on_return_request(b, &id, None, again(open_at(5), tag), &members, T0));
+            assert_eq!(inv.take_acts(), vec![Act::Welcome(b)]);
+            inv.offer_scripts(Vec::new(), T0);
+            inv.on_message(b, AppMsg::JoinReady, &members, T0);
+            inv.take_acts();
+            assert_eq!(inv.take_entry(&[], false, Frame(120), T0), None, "never before it is known what it takes");
+            inv.tick(&at(5, 5), T0);
+            let entry = |inv: &mut Inviter, stamp| inv.take_entry(&[], false, Frame(stamp), T0);
+            assert_eq!((entry(&mut inv, 5), inv.take_acts()), (None, vec![]), "it counts from a later frame on");
+            assert_eq!(entry(&mut inv, 120), None);
+            assert_eq!(inv.take_acts(), vec![Act::Send(b, AppMsg::JoinSign { since: Frame(5) })]);
+            assert_eq!((entry(&mut inv, 121), inv.take_acts()), (None, vec![]), "asked once");
+            // Not B's signature, or over something else.
+            let mut q =
+                BackRequest { line: LINE, tag, asked: A, since: Frame(5), until: Frame(130), sig: Signature([0; 64]) };
+            let other = BackRequest { since: Frame(6), ..q };
+            for sig in
+                [q.sig, id_b.sign(&other.signed_bytes(&b)), Identity::from_seed(&[44; 32]).sign(&q.signed_bytes(&b))]
+            {
+                inv.on_message(b, AppMsg::JoinSigned { until: q.until, sig }, &members, T0);
+                assert_eq!(entry(&mut inv, 122), None);
+            }
+            q.sig = id_b.sign(&q.signed_bytes(&b));
+            inv.on_message(b, AppMsg::JoinSigned { until: q.until, sig: q.sig }, &members, T0);
+            assert_eq!(entry(&mut inv, 131), None, "it has run out by then");
+            let p = entry(&mut inv, 123).expect("the Return");
+            assert_eq!(pe_seams::Return::decode(&p), Some(Some(pe_seams::Return { key: b, request: Some(q) })));
+            assert!(q.verify(&b, &StrictVerifier));
+            assert_eq!(entry(&mut inv, 124), None, "one");
+            inv.entry_written(Ok(()), &members, T0);
+            assert!(inv.take_acts().contains(&Act::Send(b, AppMsg::JoinAdmitted { stamp: Frame(123), back: true })));
+        }
+        // Another player commits a script between the question and the answer: B builds it first, and its word still counts.
+        let (mut inv, _) = inviter();
+        inv.set_lets_in(LetsIn::Nobody, &members);
+        let id = inv.invite().id;
+        assert!(inv.on_return_request(b, &id, None, again(open_at(5), tag), &members, T0));
+        inv.offer_scripts(Vec::new(), T0);
+        inv.on_message(b, AppMsg::JoinReady, &members, T0);
+        inv.tick(&at(5, 5), T0);
+        assert_eq!(inv.take_entry(&[], false, Frame(120), T0), None);
+        let new = JoinScript { v: Hash([1; 32]), module: Hash([2; 32]), label: "new".into(), archive: vec![9].into() };
+        assert_eq!(inv.take_entry(std::slice::from_ref(&new), false, Frame(121), T0), None);
+        assert_eq!(inv.join(), Some((b, Step::Welcomed, false)));
+        let mut q =
+            BackRequest { line: LINE, tag, asked: A, since: Frame(5), until: Frame(130), sig: Signature([0; 64]) };
+        q.sig = id_b.sign(&q.signed_bytes(&b));
+        inv.on_message(b, AppMsg::JoinSigned { until: q.until, sig: q.sig }, &members, T0);
+        inv.on_message(b, AppMsg::JoinReady, &members, T0);
+        let p = inv.take_entry(&[new], false, Frame(122), T0).expect("the Return");
+        assert_eq!(pe_seams::Return::decode(&p), Some(Some(pe_seams::Return { key: b, request: Some(q) })));
+        let asked = inv.take_acts().iter().filter(|a| matches!(a, Act::Send(_, AppMsg::JoinSign { .. }))).count();
+        assert_eq!(asked, 1);
+        // Whom it may return, by the table.
+        let guest = pe_seams::GUEST_RIGHTS;
+        let admit = guest | pe_seams::ROLE_ADMIT;
+        let (inv, _) = inviter();
+        let asks = |mine: u32, theirs: u32| {
+            let table = pe_seams::GovTable::of_rights(Frame(9), [(A, mine), (b, theirs)]);
+            inv.asks_of(&table, &[b])[&b]
+        };
+        let cases =
+            [(pe_seams::ADMIN_RIGHTS, pe_seams::ADMIN_RIGHTS, false), (admit, guest, false), (admit, admit, true)];
+        for (mine, theirs, asked) in cases.into_iter().chain([(guest, guest, true)]) {
+            assert_eq!(asks(mine, theirs), asked.then_some(Frame(9)), "{mine:x} {theirs:x}");
+        }
+    }
+
+    /// A returning player's game gives its word once in a join, for the frame it is asked about, and never for one still to
+    /// come. Red where it signs whatever it is asked: with a second one, the member that asked could end the new game later.
+    #[test]
+    fn a_returning_player_gives_their_word_once_and_for_no_frame_to_come() {
+        use pe_net_crypto::identity::{Identity, StrictVerifier};
+        let (id, tag) = (Identity::from_seed(&[45; 32]), [1, 2, 3, 4]);
+        let mut word = Word::default();
+        let mut give =
+            |since: u64, present: Option<u64>| word.give(&id, (LINE, tag, A), Frame(since), present.map(Frame), 60);
+        assert_eq!(give(700, Some(100)), None, "10 s ahead");
+        assert_eq!(give(u64::MAX, None), None, "it can't tell what frame it is");
+        let Some(AppMsg::JoinSigned { until, sig }) = give(100, Some(100)) else { panic!("its word") };
+        assert_eq!(until, Frame(100 + 30 * 60));
+        let q = BackRequest { line: LINE, tag, asked: A, since: Frame(100), until, sig };
+        assert!(q.verify(&Signer::key(&id), &StrictVerifier));
+        assert_eq!(give(100, Some(120)), None, "a second one");
     }
 
     /// (M3 A8, 1i) Before the return is written, B's membership turns out to be another: it left, or another admin let it
@@ -3292,7 +3834,7 @@ mod tests {
         inv.entry_written(Ok(()), &members, T0);
         inv.take_acts();
         let id = inv.invite().id;
-        assert!(inv.on_return_request(B, &id, None, open_at(200), &members, T0));
+        assert!(inv.on_return_request(B, &id, None, again(open_at(200), [0; 4]), &members, T0));
         assert!(inv.take_acts().contains(&Act::Refuse(B, refusal(STARTED_AGAIN))));
         let departed = pe_seams::Remove { key: B, reason: RemoveReason::Departed }.encode().to_vec();
         assert_eq!(inv.take_entry(&[], false, Frame(210), T0), Some(departed));

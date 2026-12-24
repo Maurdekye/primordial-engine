@@ -4,7 +4,7 @@
 use pe_core::{Frame, Hash, MemberKey, ObjectId, Offset, Pos};
 use pe_seams::{DomainId, LeafKey, Nibbles, Node, Tree, TreePath};
 use pe_sim::Transform;
-use pe_world::components::{Body, Shape, shape_kind};
+use pe_world::components::{Collider, RigidBody, shape_kind};
 use pe_world::preset::{ball_pit, find, names};
 use pe_world::tree::{table, table_hash};
 use pe_world::{BlobStore, Claim, GENESIS, World, perm};
@@ -140,16 +140,16 @@ fn an_exported_record_proves_itself_against_the_root() {
     let mut child = Node::Leaf { id: ball, object_hash }.hash().unwrap();
     assert_eq!(r.proof[0].hash(), Some(t.root()));
     for node in r.proof[2..].iter().rev() {
-        let Node::Inner { prefix, children } = node else { panic!() };
+        let Node::Inner { prefix, children } = &**node else { panic!() };
         let n = Nibbles::of_id(ball).as_slice()[prefix.len()];
         assert_eq!(children.iter().find(|c| c.0 == n).map(|c| c.1), Some(child));
         child = node.hash().unwrap();
     }
-    let Node::Domain { objects, .. } = &r.proof[1] else { panic!() };
+    let Node::Domain { objects, .. } = &*r.proof[1] else { panic!() };
     assert_eq!(*objects, child);
     // The table: its hash from the bytes, named by the tables node.
     let r = &recs[1];
-    let Node::Tables(hashes) = &r.proof[1] else { panic!() };
+    let Node::Tables(hashes) = &*r.proof[1] else { panic!() };
     assert_eq!(hashes.len(), table::COUNT);
     assert_eq!(Some(hashes[table::REGISTRY as usize]), table_hash(table::REGISTRY, &r.bytes));
     // An absent object gives no record.
@@ -165,11 +165,11 @@ fn the_root_covers_rows_tables_config_and_physics() {
     let ball = find(&base, "Ball 0").unwrap();
     let mut changes: Vec<(&str, World)> = Vec::new();
     let mut w = base.clone();
-    w.insert(ball, Shape { kind: shape_kind::SPHERE, density: 21.0, size: [0.06, 0.0, 0.0], ..Shape::default() })
+    w.insert(ball, Collider { kind: shape_kind::SPHERE, density: 21.0, size: [0.06, 0.0, 0.0], ..Collider::default() })
         .unwrap();
     changes.push(("a row", w));
     let mut w = base.clone();
-    w.insert(ball, Body { friction: 0.7, ..*base.store().get::<Body>(ball).unwrap() }).unwrap();
+    w.insert(ball, RigidBody { friction: 0.7, ..*base.store().get::<RigidBody>(ball).unwrap() }).unwrap();
     changes.push(("another row", w));
     let mut w = base.clone();
     w.set_member(MemberKey([3; 32]), perm::EDITOR);
@@ -239,8 +239,10 @@ fn the_tree_is_deterministic_for_the_ball_pit() {
 /// registry gained `File`, `Playback`, `Picture` and `Playlist` (3.2), which moves every root, and when the
 /// deleted objects, field modes and published values got a leaf for each object (6.2), which moves every root, and when
 /// the engine's links to files said what they take (3.6a), which moves every root, and when the root gained the table of
-/// what guests made, and world logic two of the new rights (7.8a), which moves every root; the root,
-/// and the root with nothing given (no leaves, no rows), are still the same bytes.
+/// what guests made (table 13), and world logic two of the new rights (7.8a), which moves every root, and when the table of
+/// roles came (5.4, table 12), which moves every root, and when renderers, materials and colliders became components of
+/// their own (3.2b), which moves every root, and when the registry gained `Active` (3.2c), which moves every root; the
+/// root, and the root with nothing given (no leaves, no rows), are still the same bytes.
 #[test]
 fn fixture_roots_are_pinned_and_the_root_with_nothing_given_is_the_root() {
     let mut pit = ball_pit(9, BlobStore::default(), Pos::ORIGIN);
@@ -253,9 +255,9 @@ fn fixture_roots_are_pinned_and_the_root_with_nothing_given_is_the_root() {
     // All of them at once, so a change that moves them shows every new value.
     let mut moved = Vec::new();
     for (name, w, pinned) in [
-        ("ball pit", &pit, "eea65c36cb6288390b1538d48dcafa7ec9fbe9f4c4cef47b9d9fe1fcaf35826c"),
-        ("five kinds", &five, "24b3eca4b97f88859546e336fe09be2f36aa7bab16e3c0f83df04df4ee57ca5e"),
-        ("plane", &plane, "b9093fa1b350aff7eaa808823640e163a86de4143e6717d8db27d32115c551ec"),
+        ("ball pit", &pit, "0a80ebf1cd6570d8419522aeae7d731a8cf3fc18ff33e9f40e00ba3f1582203d"),
+        ("five kinds", &five, "917d911388cc52977ebb7c9a53ae279b179ea35fce3b18f197b55f41049c0c08"),
+        ("plane", &plane, "90404524172b5bc5a53a86189789b36cb0d43ec8cc2c6267addcdc0fc6d95438"),
     ] {
         let root = w.root_hash(D).to_string();
         if root != pinned {
@@ -344,7 +346,7 @@ fn the_cached_root_equals_the_root_from_scratch() {
         author.next(Class::Edit, Frame(1), Bytes::from(t.encode()))
     };
     let balls: Vec<ObjectId> =
-        cached.store().iter::<Body>().map(|(id, _)| id).filter(|&id| cached.store().has::<Shape>(id)).collect();
+        cached.store().iter::<RigidBody>().map(|(id, _)| id).filter(|&id| cached.store().has::<Collider>(id)).collect();
     let fresh = ids(40, 77);
     let mut saved: Option<(World, World)> = None;
     let mut x: u64 = 12345;
@@ -383,7 +385,7 @@ fn the_cached_root_equals_the_root_from_scratch() {
             9 | 10 => {
                 // An import: a physics-free object's record from a diverged copy, or its removal as absent.
                 let id = fresh[next(fresh.len() as u64) as usize];
-                if !scratch.store().exists(id) || scratch.store().has::<Body>(id) {
+                if !scratch.store().exists(id) || scratch.store().has::<RigidBody>(id) {
                     continue;
                 }
                 let mut other = scratch.clone();

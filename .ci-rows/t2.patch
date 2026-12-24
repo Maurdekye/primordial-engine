@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/picture.rs b/crates/pe-app/src/picture.rs
+index 98ea31bfa777392efbe58a79d0893f887ee14d15..bb6c16e1b7a8870b09e73864e0ca4a81b79c15ed 100644
+--- a/crates/pe-app/src/picture.rs
++++ b/crates/pe-app/src/picture.rs
+@@ -368,7 +368,7 @@ impl Kept {
+             return false;
+         }
+         if self.read.contains_key(key) {
+-            if self.reading_again.is_some() || self.again_from.is_some_and(|t| now < t) {
++            if false {
+                 return false;
+             }
+             self.reading_again = Some(key.clone());
