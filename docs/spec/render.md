@@ -370,6 +370,8 @@ impl DepthRange { pub fn xr_depth_info(&self) -> XrDepthInfo; }   // min/max dep
     After a second time every frame makes everything anew until the world changes, as for the picture (below).
   - `FrameStats` has the kept objects drawn (`kept`), the regions looked into (`regions`) and the records written
     (`kept_written`: 0 at rest, without the rolling check's 4). `examples/kept_timing.rs` times it.
+  - Changed records that don't lie side by side go to the card in one buffer and are put in their places there, if there
+    are more than 8 runs of them (`kept_writes`): every write makes a buffer of its own in the graphics layer.
 - **Far things** (`simpler.rs`, `far.rs`): beyond a distance, a picture costs its pixels and not the objects in view. All
   distances go by pixels, never by metres, so a player of any size gets the same. `RenderSettings::simplify` turns it off.
   - **Simpler models:** balls and capsules have versions with 16 and 8 sides, and a mesh blob up to four with its corners

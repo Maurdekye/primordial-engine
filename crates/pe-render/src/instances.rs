@@ -38,6 +38,10 @@ use crate::simpler::Triangle;
 /// The kept records in one buffer: 6 MB, far below what one binding may hold (128 MB). A larger world has more
 /// buffers, so growing never copies.
 pub(crate) const PAGE: u32 = 1 << 16;
+/// Up to so many runs of changed records are handed to the card one by one; more go in one buffer, from which the card
+/// puts each in its place. The graphics layer makes a buffer for every write: when 500 of 4,000 things move, scattered
+/// over the records, a picture on a small laptop takes 2.2 ms in one write and 6 one by one (`kept_timing -- moving`).
+const WRITTEN_SINGLY: usize = 8;
 /// The missing mesh files asked for in one picture.
 const ASKED: usize = 16;
 /// The kept objects each picture looks at though nothing says they changed ([`Resting::look_round`]).
@@ -1286,15 +1290,16 @@ impl InstanceGpu {
     }
 
     /// Write a picture's loose records and its list: those records in order, then `picked`'s entries. Then the kept
-    /// records that changed, and return how many, without those the rolling check writes again. `picked`'s draws count
-    /// from the end of the loose ones: they are moved to where they are in the whole list.
+    /// records that changed, and return how many, without those the rolling check writes again, and in how many writes
+    /// all went to the card. `picked`'s draws count from the end of the loose ones: they are moved to where they are in
+    /// the whole list.
     pub fn write(
         &mut self,
         ctx: &crate::gpu::GpuContext,
         loose: &[Instance],
         picked: &mut Picked,
         resting: &mut Resting,
-    ) -> u32 {
+    ) -> (u32, u32) {
         let n = loose.len() as u32;
         let list: Vec<Listed> = (0..n).map(|k| [k, 0]).chain(picked.list.iter().copied()).collect();
         for d in picked.view.iter_mut().chain(&mut picked.shadow).chain(picked.blended.iter_mut().flatten()) {
@@ -1320,13 +1325,32 @@ impl InstanceGpu {
         let written = resting.written();
         // What the rolling check writes again is as it is now, so it may come after the changes.
         let again = std::mem::take(&mut resting.again);
-        let runs = written.chunk_by(|a, b| a.0 + 1 == b.0 && b.0 % PAGE != 0);
-        for run in runs.chain(again.chunks(1)) {
-            let records: Vec<Instance> = run.iter().map(|(_, i)| *i).collect();
-            let page = &self.pages[(run[0].0 / PAGE) as usize];
-            ctx.queue.write_buffer(page, u64::from(run[0].0 % PAGE) * RECORD, bytemuck::cast_slice(&records));
+        let runs: Vec<&[(u32, Instance)]> =
+            written.chunk_by(|a, b| a.0 + 1 == b.0 && b.0 % PAGE != 0).chain(again.chunks(1)).collect();
+        let place = |run: &[(u32, Instance)]| {
+            (&self.pages[(run[0].0 / PAGE) as usize], u64::from(run[0].0 % PAGE) * RECORD, run.len() as u64 * RECORD)
+        };
+        let records: Vec<Instance> = runs.iter().copied().flatten().map(|(_, i)| *i).collect();
+        let bytes: &[u8] = bytemuck::cast_slice(&records);
+        let mut from = 0;
+        if runs.len() <= WRITTEN_SINGLY {
+            for run in &runs {
+                let (page, at, size) = place(run);
+                ctx.queue.write_buffer(page, at, &bytes[from as usize..(from + size) as usize]);
+                from += size;
+            }
+            return (written.len() as u32, runs.len() as u32);
         }
-        written.len() as u32
+        let all = crate::gpu::init_buffer(&ctx.device, "changed instances", bytes, wgpu::BufferUsages::COPY_SRC);
+        let mut enc = ctx.device.create_command_encoder(&Default::default());
+        for run in &runs {
+            let (page, at, size) = place(run);
+            enc.copy_buffer_to_buffer(&all, from, page, at, size);
+            from += size;
+        }
+        // Before the picture's own commands, whatever becomes of those.
+        ctx.queue.submit([enc.finish()]);
+        (written.len() as u32, 1)
     }
 
     /// Make the bind groups that are missing, with this buffer of the views' uniforms. Before anything is drawn.
