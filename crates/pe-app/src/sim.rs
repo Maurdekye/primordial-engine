@@ -11811,7 +11811,7 @@ pub(crate) mod tests {
         ComesBack,
     }
 
-    /// (The user's rules) The last admin leaves: it's over for both guests within three seconds, and each is
+    /// (The user's rule) The last admin leaves: it's over for both guests within three seconds, and each is
     /// told whose leaving it was. Red without the rule.
     #[test]
     #[cfg_attr(debug_assertions, ignore = "release only: three ball pits on scripted time (run with --release)")]
