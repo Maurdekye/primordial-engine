@@ -256,7 +256,9 @@ fn changed_candidates(
                 out.extend(target(id));
                 out.extend(target(id).and_then(parent_of));
             }
-            Op::SetRow { id, .. } | Op::SetField { id, .. } | Op::RemoveRow { id, .. } => out.extend(target(id)),
+            Op::SetRow { id, .. } | Op::SetField { id, .. } | Op::SetLink { id, .. } | Op::RemoveRow { id, .. } => {
+                out.extend(target(id))
+            }
             Op::Reparent { id, parent, .. } => {
                 out.extend(target(id));
                 out.extend(target(id).and_then(parent_of));
@@ -416,6 +418,23 @@ fn sets_driven(
         }
         Op::SetFieldIn { id: Target::Existing(o), component, field, value, scope: Scope::Everyone, .. } => {
             sets(k, *o, *component, usize::from(*field), Some(value))
+        }
+        Op::SetLink { id: Target::Existing(o), component, field, element, to, .. } => {
+            let f = world.component_desc(*component)?.fields().get(usize::from(*field))?;
+            let to = match to {
+                Target::Root => Some(pe_core::ObjectId::NONE),
+                Target::Existing(x) => Some(*x),
+                Target::New(_) => None,
+            };
+            let at = f.offset as usize..(f.offset + f.kind.size() * f.count) as usize;
+            // The whole field as the link leaves it; an object this change makes can't be what it holds.
+            let new = to.and_then(|to| {
+                let mut v = world.raw_row(*o, *component)?.get(at)?.to_vec();
+                let e = *element as usize * 16;
+                v.get_mut(e..e + 16)?.copy_from_slice(bytemuck::bytes_of(&to));
+                Some(v)
+            });
+            sets(k, *o, *component, usize::from(*field), new.as_deref())
         }
         Op::SetRow { id: Target::Existing(o), row } => {
             let desc = world.component_desc(row.component)?;
@@ -3622,7 +3641,6 @@ mod tests {
         let plane = pe_world::preset::plane_on(pe_core::LineId(Hash([7; 32])), 5, BlobStore::default(), Pos::ORIGIN);
         let c = caller(&[Scope::Read, Scope::Edit]);
         let dry = ApplyOpts { mode: Mode::DryRun, ..Default::default() };
-        let reg = home.world.store().registry().clone();
         for (label, mut w, parent) in [("home", home.world, None), ("plane", plane, Some("/Spawned"))] {
             let put_op = |content: String, extra: serde_json::Value| {
                 let mut op = json!({"op": "insert", "content": content});
@@ -3643,7 +3661,7 @@ mod tests {
                 Arc::new(ChangeLog::new()),
             );
             for top in starter.tops() {
-                let one = starter.subtree(top, &reg).unwrap();
+                let one = starter.subtree(top, None).unwrap();
                 let put = put_op(
                     one.to_text(),
                     json!({"as": "$t", "components": {"Transform": {"position":
@@ -3662,7 +3680,7 @@ mod tests {
             assert_eq!(a.apply(&c, junk, &dry).unwrap().refusal.map(|r| r.code), Some(RefusalCode::Invalid));
             // `null` turns physics off only in a create: an insert's components add or drop no rows.
             let top = starter.tops().next().unwrap();
-            let off = put_op(starter.subtree(top, &reg).unwrap().to_text(), json!({"components": {"Body": null}}));
+            let off = put_op(starter.subtree(top, None).unwrap().to_text(), json!({"components": {"Body": null}}));
             let o = a.apply(&c, off, &dry).unwrap();
             assert_eq!(o.refusal.as_ref().map(|r| r.code), Some(RefusalCode::Invalid), "{label}: {o:?}");
             assert!(o.refusal.unwrap().message.contains("can't be null"), "{label}");

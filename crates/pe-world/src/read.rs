@@ -88,6 +88,11 @@ impl WorldSnapshot {
         self.world.pending()
     }
 
+    /// The scripts with data and no running version at this frame ([`World::idle_scripts`]).
+    pub fn idle_scripts(&self) -> &BTreeMap<crate::script::AssetId, crate::script::IdleScript> {
+        self.world.idle_scripts()
+    }
+
     /// [`World::script_fits`] at this frame.
     pub fn script_fits(&self, a: Option<&crate::script::AssetId>) -> bool {
         self.world.script_fits(a)

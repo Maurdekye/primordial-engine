@@ -5,11 +5,15 @@ use bytes::Bytes;
 use pe_core::{Frame, Hash, ObjectId, Pos};
 use pe_seams::test_util::{EntryBuilder, TestKeys};
 use pe_seams::{Class, CutImport, DomainId, LeafKey, Outcome, PhysicsImage, Reason, SignedEntry, Tree};
-use pe_sim::{ColorSpace, ComponentDesc, ComponentId, FieldDesc, FieldKind, Transform};
-use pe_world::components::{Hand, Light, ids};
+use pe_sim::{ColorSpace, ComponentDesc, ComponentId, FieldDesc, FieldKind, LinkType, Transform};
+use pe_world::components::{Hand, Light, SimSize, ids};
+use pe_world::content::Content;
 use pe_world::edit::{Actor, AssetTarget, Op, Row, Target, Transaction};
+use pe_world::preset::home::{Home, home_on};
+use pe_world::savelog;
 use pe_world::script::{
-    MARKS_NAME, MAX_SCRIPTS, ModuleRow, TAG_NAME, attest_window, pack_source, quorum, script_component_id, tag_desc,
+    IdleScript, MARKS_NAME, MAX_REKEY_ROWS, MAX_SCRIPTS, ModuleRow, Ran, TAG_NAME, attest_window, pack_source, quorum,
+    script_component_id, tag_desc,
 };
 use pe_world::tree::table;
 use pe_world::{
@@ -24,7 +28,7 @@ fn oid(n: u128) -> ObjectId {
 }
 
 /// Blink's fields in source version `src`: 1 and 2 have `period` and `phase` as f32 (2 adds `red`); 3 retypes `phase`
-/// as f64 (a loss); 4 drops `phase` (a loss); 6 adds `tint`, a colour (3.6).
+/// as f64 (a loss); 4 drops `phase` (a loss); 6 adds `tint`, a colour (3.6); 8 and 9 hold links (3.6a).
 fn blink_fields(src: u8) -> Vec<FieldDesc> {
     let f32f = |n: &str, at| FieldDesc::new(n, FieldKind::F32, at, 1);
     match src {
@@ -41,6 +45,15 @@ fn blink_fields(src: u8) -> Vec<FieldDesc> {
             f32f("period", 0),
             FieldDesc::new("most", FieldKind::F32, 4, 16),
             FieldDesc::new("over", FieldKind::F32, 68, 17),
+        ],
+        // `skin` takes a picture in 8, a mesh in 9; `owner` is any object.
+        8 | 9 => vec![
+            FieldDesc::new("skin", FieldKind::BlobRef, 0, 1).with_link(if src == 8 {
+                LinkType::Texture2D
+            } else {
+                LinkType::Mesh
+            }),
+            FieldDesc::new("owner", FieldKind::ObjectRef, 40, 1),
         ],
         _ => vec![f32f("period", 0)],
     }
@@ -395,7 +408,7 @@ fn a_new_version_keeps_the_assets_born() {
     let mut f = fx();
     with_v1(&mut f);
     let first = f.w.modules()[&asset()].clone();
-    assert_eq!(first.born, first.activate_at, "born at the first activation");
+    assert_eq!((first.born, first.changed), (first.activate_at.0, first.activate_at.0), "both at the first activation");
     let mut t = commit(asset(), Some(first.version), 2, 1);
     if let Some(Op::CommitScript { activate_at, .. }) = t.ops.last_mut() {
         *activate_at = 4;
@@ -404,7 +417,8 @@ fn a_new_version_keeps_the_assets_born() {
     ok(&run_at(&mut f.w, &mut f.b, &attest_of(&t), 4));
     f.w.end_frame(Frame(4));
     let m = &f.w.modules()[&asset()];
-    assert_eq!((m.v(), m.activate_at, m.born), (v_of(2), Frame(5), first.born), "the new version keeps born");
+    assert_eq!((m.v(), m.activate_at), (v_of(2), Frame(5)));
+    assert_eq!((m.born, m.changed), (first.born, 5), "the new version keeps born, and it changed now");
 }
 
 #[test]
@@ -582,6 +596,174 @@ fn a_joiner_imports_the_scripts_registry_and_modules() {
     assert_eq!(got.pending(), target.pending());
     assert_eq!(got.script_asset(blink(1).id()), Some(asset()));
     assert_eq!(got.store().get_raw(blink(1).id(), oid(LAMP)), target.store().get_raw(blink(1).id(), oid(LAMP)));
+}
+
+// ---- a script with data and no running version (logic.md 6.2c) ---------------------------------------------------
+
+/// `t` with its commit stamped for frame `at`.
+fn stamped(mut t: Transaction, at: u64) -> Transaction {
+    t.set_activation(Frame(at));
+    t
+}
+
+/// A world whose domain made 1,000 steps before, with version 1 of the tests' asset as a saved domain brings it: it last
+/// changed at step 9 and first ran at step 7, and the lamp carries it.
+fn reopened() -> Fx {
+    let mut f = fx();
+    f.w.set_steps_before(1_000);
+    let source = f.w.blobs().put(&archive(1));
+    let ran = Some(Ran { born: 7, changed: 9 });
+    f.w.add_idle_script(asset(), source, false, &[tag_desc(&v_of(1)), blink(1)], &[], ran).unwrap();
+    ok(&run(&mut f.w, &mut f.a, &tx(vec![set(LAMP, tag(1), vec![]), set(LAMP, blink(1).id(), f32s(&[2.0, 0.5]))])));
+    f
+}
+
+/// A new script is put on an object in the same edit that adds it, and its data can be changed while the others build
+/// it. It keeps all of that when it starts.
+#[test]
+fn a_first_version_goes_on_objects_in_the_edit_that_adds_it() {
+    let mut f = fx();
+    let mut t = first(1, 1);
+    t.ops.extend([set(LAMP, tag(1), vec![]), set(LAMP, blink(1).id(), f32s(&[2.0, 0.5]))]);
+    let commit_only = first(1, 1);
+    ok(&run(&mut f.w, &mut f.a, &t));
+    let idle = f.w.idle_scripts()[&asset()].clone();
+    assert_eq!((idle.v(), idle.ran, idle.local), (v_of(1), None, false));
+    assert_eq!(IdleScript::from_bytes(&idle.to_bytes()), Some(idle));
+    assert!(f.w.modules().is_empty(), "nothing runs yet");
+    ok(&run(&mut f.w, &mut f.b, &tx(vec![set(LAMP, blink(1).id(), f32s(&[3.0, 0.5]))])));
+    ok(&run(&mut f.w, &mut f.b, &attest_of(&commit_only)));
+    let end = f.w.end_frame(Frame(1));
+    assert_eq!(end.activated.iter().map(|a| a.2.clone()).collect::<Vec<_>>(), [None], "no row moves");
+    assert!(f.w.idle_scripts().is_empty());
+    assert_eq!((row(&f.w, tag(1)), row(&f.w, blink(1).id())), (Some(vec![]), Some(f32s(&[3.0, 0.5]))));
+    f.w.verify_tree_cache(DomainId(1)).unwrap();
+}
+
+/// The components of a new version of a running script take no edit while it waits: only the running version's do.
+#[test]
+fn a_waiting_new_version_takes_no_edit() {
+    let mut f = fx();
+    with_v1(&mut f);
+    let base = f.w.modules()[&asset()].version;
+    ok(&run(&mut f.w, &mut f.a, &commit(asset(), Some(base), 2, 1)));
+    let r = run(&mut f.w, &mut f.a, &tx(vec![set(LAMP, blink(2).id(), f32s(&[1.0, 1.0, 1.0]))]));
+    match refused(&r) {
+        Reason::Stale { current, .. } => assert_eq!(current, base),
+        r => panic!("{r:?}"),
+    }
+}
+
+/// A first version that fails leaves nothing behind if no object has its data. If one has, the entry stays, and the next
+/// source committed to the asset moves that data over.
+#[test]
+fn a_failed_first_version_stays_only_with_data_on_an_object() {
+    for used in [false, true] {
+        let mut f = fx();
+        let t = with_modes(first(2, 1), 2, &[(1, latest())]);
+        ok(&run(&mut f.w, &mut f.a, &t));
+        if used {
+            ok(&run(&mut f.w, &mut f.a, &tx(vec![set(LAMP, blink(2).id(), f32s(&[2.0, 0.5, 1.0]))])));
+        }
+        ok(&run(&mut f.w, &mut f.b, &failed_of(&t, BuildFailure::Compile)));
+        assert_eq!(f.w.end_frame(Frame(1)).voided.len(), 1);
+        assert_eq!(f.w.idle_scripts().contains_key(&asset()), used);
+        assert_eq!(f.w.per_player().modes.len(), usize::from(used), "the modes it declared go with it");
+        let again = stamped(commit(asset(), None, 1, 1), 2);
+        ok(&run_at(&mut f.w, &mut f.a, &again, 2));
+        ok(&run_at(&mut f.w, &mut f.b, &attest_of(&again), 2));
+        let end = f.w.end_frame(Frame(2));
+        assert_eq!(end.activated.len(), 1, "{end:?}");
+        assert_eq!(end.activated[0].2.is_some(), used);
+        assert_eq!(row(&f.w, blink(1).id()), used.then(|| f32s(&[2.0, 0.5])));
+        assert_eq!(row(&f.w, blink(2).id()), None);
+        assert!(f.w.idle_scripts().is_empty());
+        f.w.verify_tree_cache(DomainId(1)).unwrap();
+    }
+}
+
+/// A saved script that starts again from the same source goes on as it was: its data stays, however much there is, and
+/// neither its age nor when it changed moves. The limit on moved rows is for a source that changed.
+#[test]
+fn a_saved_script_starts_again_as_it_was_whatever_its_size() {
+    let mut f = reopened();
+    let copies = MAX_REKEY_ROWS / 2;
+    let copy = |new| Op::Copy { source: Target::Existing(oid(LAMP)), new, parent: Target::Root, index: None, size: 1 };
+    for first in (0..copies).step_by(4_096) {
+        ok(&run(&mut f.w, &mut f.a, &tx((first..copies.min(first + 4_096)).map(|k| copy(k - first)).collect())));
+    }
+    let rows = f.w.store().rows(tag(1)).count() + f.w.store().rows(blink(1).id()).count();
+    assert!(rows > MAX_REKEY_ROWS as usize, "{rows}");
+    let mut other = f.w.clone();
+    let start = |w: &mut World, a: &mut EntryBuilder, src| run(w, a, &commit(asset(), None, src, 1));
+    assert_eq!(refused(&start(&mut other, &mut f.b.clone(), 2)), Reason::TooLarge { limit: MAX_REKEY_ROWS });
+    ok(&start(&mut f.w, &mut f.a, 1));
+    ok(&run(&mut f.w, &mut f.b, &attest_of(&commit(asset(), None, 1, 1))));
+    let end = f.w.end_frame(Frame(1));
+    assert_eq!(end.activated.iter().map(|a| a.2.clone()).collect::<Vec<_>>(), [None]);
+    let m = &f.w.modules()[&asset()];
+    assert_eq!((m.born, m.changed, m.activate_at), (7, 9, Frame(2)));
+    assert_eq!(row(&f.w, blink(1).id()), Some(f32s(&[2.0, 0.5])));
+    assert!(f.w.idle_scripts().is_empty());
+}
+
+/// Another source committed under a saved script's id before it was built here takes its data over, under the rules for a
+/// running script: it can't leave the data behind, nor lose what someone else protects.
+#[test]
+fn another_source_takes_a_saved_scripts_data_over() {
+    let mut f = reopened();
+    let mut held = f.w.clone();
+    let kb = TestKeys::new(1, 3).key(1);
+    held.set_claim(oid(LAMP), Claim { hand: oid(HAND), member: kb, since: Frame(0), until: Frame(1_000) }).unwrap();
+    let r = run(&mut held, &mut f.a.clone(), &commit(asset(), None, 4, 1));
+    assert!(matches!(refused(&r), Reason::RekeyBlocked { .. }), "{:?}", r.0);
+    let (r, end) = land(&mut f, false, &commit(asset(), None, 2, 1));
+    ok(&r);
+    assert_eq!((rekeyed(&end).rows, rekeyed(&end).losses.len()), (2, 0));
+    assert_eq!((row(&f.w, blink(1).id()), row(&f.w, blink(2).id())), (None, Some(f32s(&[2.0, 0.5, 0.0]))));
+    let m = &f.w.modules()[&asset()];
+    assert_eq!((m.born, m.changed), (7, 1_002), "its place stays, and it changed in this session's second step");
+}
+
+/// A saved script stays when its build fails here, with or without data, and the same source can be tried again.
+#[test]
+fn a_saved_script_outlives_a_failed_build() {
+    let mut f = reopened();
+    ok(&run(&mut f.w, &mut f.a, &tx(vec![Op::Delete { id: Target::Existing(oid(LAMP)) }])));
+    let t = commit(asset(), None, 1, 1);
+    ok(&run(&mut f.w, &mut f.a, &t));
+    ok(&run(&mut f.w, &mut f.b, &failed_of(&t, BuildFailure::Compile)));
+    assert_eq!(f.w.end_frame(Frame(1)).voided.len(), 1);
+    assert_eq!(f.w.idle_scripts()[&asset()].ran, Some(Ran { born: 7, changed: 9 }));
+    ok(&run_at(&mut f.w, &mut f.b, &stamped(t, 2), 2));
+}
+
+/// A saved script the world has already, one past the limit on scripts, and components that don't follow from the source
+/// are refused, and nothing changes.
+#[test]
+fn a_bad_saved_script_is_refused() {
+    let mut f = reopened();
+    let source = f.w.blobs().put(&archive(2));
+    let root = f.w.root();
+    let (own, other) = ([tag_desc(&v_of(2)), blink(2)], [tag_desc(&v_of(2)), blink(1)]);
+    assert!(f.w.add_idle_script(asset(), source, false, &own, &[], None).is_err());
+    assert!(f.w.add_idle_script([5; 32], source, false, &other, &[], None).is_err());
+    assert_eq!(f.w.root(), root);
+    f.w.add_idle_script([5; 32], source, true, &own, &[], None).unwrap();
+    assert!(f.w.idle_scripts()[&[5; 32]].local);
+    let mut full = with_scripts(MAX_SCRIPTS);
+    let source = full.w.blobs().put(&archive(2));
+    assert_eq!(full.w.add_idle_script([5; 32], source, false, &own, &[], None), Err(FULL));
+}
+
+/// A joiner has the entry too, with the source, so it can build the script itself.
+#[test]
+fn a_joiner_gets_the_idle_scripts() {
+    let f = reopened();
+    let got = joined(&f.w);
+    assert_eq!(got.idle_scripts(), f.w.idle_scripts());
+    assert_eq!(got.root(), f.w.root());
+    assert_eq!(got.idle_scripts().len(), 1);
 }
 
 /// A commit whose source archive is over the cap or not canonical is refused, and the old version keeps running
@@ -1176,6 +1358,50 @@ fn a_commits_target_round_trips() {
     assert_eq!(Transaction::decode(&bad), None);
 }
 
+/// `w` as someone who joins gets it: imported from its tree's records.
+fn joined(w: &World) -> World {
+    let d = DomainId(1);
+    let t = w.tree(d);
+    let mut keys: Vec<LeafKey> = w.store().objects().map(LeafKey::Object).collect();
+    keys.extend((0..table::COUNT as u8).map(LeafKey::Table));
+    keys.push(LeafKey::Config);
+    let imp = CutImport {
+        blobs: vec![],
+        cut: pe_seams::Cut { at: pe_seams::CutRef { line: w.line(), height: 0, frame: w.frame() }, heads: Vec::new() },
+        target_root: t.root(),
+        records: t.export(&keys),
+        absent: Vec::new(),
+        physics: Some(PhysicsImage { domain: d, frame: w.frame(), global: Hash::ZERO, bytes: Default::default() }),
+    };
+    let got = World::new(0, w.blobs().clone()).import(d, &imp).unwrap();
+    assert_eq!(got.root_hash(d), w.root_hash(d));
+    got
+}
+
+/// A link's type (3.6a) goes with the script's registration, into the shared registry and to who joins. A new version
+/// that gives the field another type starts it empty; an untyped link to an object keeps its value.
+#[test]
+fn a_link_s_type_is_shared_and_a_new_type_empties_it() {
+    let t = first(8, 1);
+    assert_eq!(Transaction::decode(&t.encode()), Some(t.clone()), "the op round-trips the type");
+    let mut f = fx();
+    ok(&land(&mut f, false, &t).0);
+    let takes = |w: &World, src| w.store().registry().get(blink(src).id()).map(|d| d.fields()[0].link);
+    assert_eq!(takes(&joined(&f.w), 8), Some(Some(LinkType::Texture2D)));
+    let skin = BlobRef::of(&[7; 300]);
+    let mut r = bytemuck::bytes_of(&skin).to_vec();
+    r.extend_from_slice(bytemuck::bytes_of(&oid(HAND)));
+    ok(&run(&mut f.w, &mut f.a, &tx(vec![set(LAMP, tag(8), vec![]), set(LAMP, blink(8).id(), r.clone())])));
+    let base = f.w.modules()[&asset()].version;
+    let (done, end) = land(&mut f, false, &commit(asset(), Some(base), 9, 1));
+    ok(&done);
+    let lost = rekeyed(&end).losses;
+    assert_eq!(lost.iter().map(|l| (l.field.as_deref(), l.zeroed)).collect::<Vec<_>>(), [(Some("skin"), true)]);
+    r[..40].fill(0);
+    assert_eq!(row(&f.w, blink(9).id()), Some(r));
+    assert_eq!(takes(&joined(&f.w), 9), Some(Some(LinkType::Mesh)));
+}
+
 /// A script's colour field (3.6; @coordinator-opus): the colour space is part of its id, survives the
 /// `Register` op's bytes and the registry's import, and a field without one keeps the id it had.
 #[test]
@@ -1189,25 +1415,7 @@ fn a_colour_field_is_kept_by_the_op_the_registry_and_import() {
     let id = blink(6).id();
     let tint = |w: &World| w.store().registry().get(id).map(|d| d.fields()[1].color);
     assert_eq!(tint(&f.w), Some(Some(ColorSpace::LinearSrgb)));
-    let d = DomainId(1);
-    let t = f.w.tree(d);
-    let mut keys: Vec<LeafKey> = f.w.store().objects().map(LeafKey::Object).collect();
-    keys.extend((0..table::COUNT as u8).map(LeafKey::Table));
-    keys.push(LeafKey::Config);
-    let imp = CutImport {
-        blobs: vec![],
-        cut: pe_seams::Cut {
-            at: pe_seams::CutRef { line: f.w.line(), height: 0, frame: f.w.frame() },
-            heads: Vec::new(),
-        },
-        target_root: t.root(),
-        records: t.export(&keys),
-        absent: Vec::new(),
-        physics: Some(PhysicsImage { domain: d, frame: f.w.frame(), global: Hash::ZERO, bytes: Default::default() }),
-    };
-    let got = World::new(0, f.w.blobs().clone()).import(d, &imp).unwrap();
-    assert_eq!(got.root_hash(d), f.w.root_hash(d));
-    assert_eq!(tint(&got), Some(Some(ColorSpace::LinearSrgb)));
+    assert_eq!(tint(&joined(&f.w)), Some(Some(ColorSpace::LinearSrgb)));
 }
 
 /// A pin naming one field (logic.md 3.5) is op tag 16, while a field-less one stays tag 13, so edits recorded before
@@ -1422,10 +1630,11 @@ fn declared_modes_activate_and_a_field_turned_synchronized_drops_and_lists_its_v
     let t = with_modes(first(2, 1), 2, &[(1, latest())]);
     ok(&run(&mut f.w, &mut f.a, &t));
     assert_eq!(f.w.pending()[&asset()].modes.len(), 1);
-    assert!(f.w.per_player().modes.is_empty(), "nothing live before activation");
+    let wide = |c: ComponentId, field| ModeKey { component: c, field, object: None };
+    let live = f.w.per_player().modes.keys().collect::<Vec<_>>();
+    assert_eq!(live, vec![wide(blink(2).id(), 1)], "a first version's rows can exist while it waits, so its modes do");
     ok(&run(&mut f.w, &mut f.b, &attest_of(&t)));
     f.w.end_frame(Frame(1));
-    let wide = |c: ComponentId, field| ModeKey { component: c, field, object: None };
     assert_eq!(f.w.per_player().modes.keys().collect::<Vec<_>>(), vec![wide(blink(2).id(), 1)]);
     ok(&run(
         &mut f.w,
@@ -1801,4 +2010,312 @@ fn two_commits_for_the_last_place_end_alike_on_both_machines() {
     assert_eq!(seen_a[1], Outcome::Refused { op: Some(1), reason: FULL }, "B's commit, by its op, and why");
     assert_eq!(on_a.root(), on_b.root());
     assert_ne!(on_a.root(), predicted.root());
+}
+
+// ---- a saved domain keeps its scripts (2.5) ------------------------------------------------------------------------
+
+const DOOR: u128 = 102;
+
+/// A domain with a script of source version 8 on its lamp, whose `owner` is the door and whose `skin` is a picture: one of
+/// its fields per-player, one of its reads pinned, at frame 500.
+fn scripted() -> Fx {
+    let mut f = fx();
+    let me = TestKeys::new(1, 3).key(0);
+    f.w.create(oid(DOOR), None, me, pe_world::GENESIS).unwrap();
+    f.w.insert(oid(DOOR), Transform::local([3.0, 0.0, 0.0])).unwrap();
+    // As every object of a real domain has it.
+    for o in [LAMP, DOOR] {
+        f.w.insert(oid(o), SimSize { metres: 1.0 }).unwrap();
+    }
+    ok(&land(&mut f, false, &first(8, 1)).0);
+    let skin = f.w.blobs().put(b"a picture");
+    let mut look = skin.hash.to_vec();
+    look.extend(skin.len.to_le_bytes());
+    look.extend([0; 16]);
+    let c = blink(8).id();
+    let lamp = Target::Existing(oid(LAMP));
+    let mut t = tx(vec![
+        set(LAMP, tag(8), vec![]),
+        set(LAMP, c, look),
+        Op::SetLink { id: lamp, component: c, instance: 0, field: 1, element: 0, to: Target::Existing(oid(DOOR)) },
+        Op::SetFieldMode {
+            id: lamp,
+            component: ids::LIGHT,
+            field: brightness(),
+            mode: Some(pe_world::per_player::ModeRow {
+                mode: pe_world::per_player::Mode::Decoupled,
+                selector: pe_world::per_player::Selector::Latest,
+            }),
+        },
+        Op::SetCycleBreak {
+            script: asset(),
+            system: "blink".into(),
+            component: c,
+            field: None,
+            pin: Some(pe_world::cycle_pins::PinRow::Cut),
+        },
+    ]);
+    t.inline = vec![b"a picture".to_vec()];
+    ok(&run(&mut f.w, &mut f.a, &t));
+    f.w.set_frame(Frame(500));
+    f
+}
+
+/// A field of the engine's light that may be per-player.
+fn brightness() -> u16 {
+    use pe_sim::Component;
+    Light::desc().fields().iter().position(|f| f.name == "intensity").expect("a light's") as u16
+}
+
+/// The one object with a row of `c`, and the row.
+fn holder(w: &World, c: ComponentId) -> (ObjectId, Vec<u8>) {
+    let mut all = w.store().objects().filter_map(|o| Some((o, w.store().get_raw(c, o)?.to_vec())));
+    let one = all.next().expect("an object with it");
+    assert!(all.next().is_none(), "one");
+    one
+}
+
+/// The domain of [`scripted`] saved whole, as its file holds it.
+fn saved() -> Content {
+    let f = scripted();
+    let c = Content::whole(&f.w, &[oid(LAMP), oid(DOOR)], Pos::ORIGIN, None).unwrap();
+    assert_eq!((c.skipped_rows, c.missing, c.steps), (0, 0, 500));
+    let read = Content::decode(&c.encode()).unwrap();
+    assert_eq!(read, c);
+    read
+}
+
+fn opened(c: &Content) -> Home {
+    let line = pe_world::preset::genesis_line(b"a home's record");
+    let h = home_on(line, 5, BlobStore::default(), Pos::ORIGIN, c).unwrap();
+    assert!(h.left.whole(), "{:?}", h.left);
+    h
+}
+
+/// A home opens with its scripts' data on its objects before any script runs: each row as it was, its link on the object
+/// that stands where the old one stood, the setting, the pin, the source to build it from, and its steps counted on.
+#[test]
+fn a_saved_domain_opens_with_its_scripts_data() {
+    let c = saved();
+    let w = opened(&c).world;
+    let c8 = blink(8).id();
+    let (lamp, row) = holder(&w, c8);
+    let door = pe_world::links::links(&blink(8), &row).next().expect("its link");
+    assert_eq!(w.store().get::<Transform>(door).unwrap().pos, [3.0, 0.0, 0.0], "the door, under its new id");
+    assert_ne!(door, oid(DOOR));
+    assert!(w.store().get_raw(tag(8), lamp).is_some(), "the script is on the lamp");
+    let skin = BlobRef { hash: row[..32].try_into().unwrap(), len: 9 };
+    assert_eq!(w.blobs().get(&skin).as_deref(), Some(&b"a picture"[..]));
+    assert_eq!(w.blobs().get(&c.scripts.scripts[0].source).as_deref(), Some(&archive(8)[..]), "what to build it from");
+    assert!(w.modules().is_empty(), "no version runs yet");
+    let idle = &w.idle_scripts()[&asset()];
+    let ran = Some(Ran { born: 2, changed: 2 });
+    assert_eq!((idle.v(), idle.ran, idle.local), (v_of(8), ran, false), "and it keeps its place among the scripts");
+    let key = pe_world::per_player::ModeKey { component: ids::LIGHT, field: brightness(), object: Some(lamp) };
+    assert!(w.per_player().modes.contains_key(&key));
+    assert_eq!(w.cycle_pins().len(), 1);
+    assert_eq!((w.frame(), w.steps()), (Frame(0), 500), "a script's count goes on");
+}
+
+/// A home that runs, and the file it saves into.
+struct Running {
+    w: World,
+    t: savelog::Tracker,
+    file: Vec<u8>,
+    at: savelog::At,
+    /// Its objects, one for each of the content's items.
+    ids: Vec<ObjectId>,
+}
+
+fn running(c: &Content) -> Running {
+    let line = pe_world::preset::genesis_line(b"a home's record");
+    let w = opened(c).world;
+    let savelog::Changed { change, next, numbers } = savelog::State::default().change_to(c);
+    let mut at = savelog::At::first([7; 8]);
+    let mut file = savelog::header();
+    file.extend(savelog::encode(&mut at, &change, next, 0, true));
+    let state = savelog::read(&file).unwrap().state;
+    assert_eq!(state.content().0, *c, "the file holds all of it");
+    let ids = pe_world::preset::home::content_ids(line, 5, c);
+    let exclude = pe_world::preset::home::scenery_ids(line, 5).to_vec();
+    Running { t: savelog::Tracker::open(&state, &ids, &numbers, exclude), w, file, at, ids }
+}
+
+impl Running {
+    /// Whether the save wrote anything.
+    fn save(&mut self, last: bool) -> bool {
+        let mut n = self.t.next(&self.w.snapshot(self.w.frame()), false).unwrap();
+        if last {
+            n.closing();
+        }
+        assert_eq!((n.missed, n.skipped), (0, 0));
+        let b = savelog::encode(&mut self.at, &n.change, n.next, 0, false);
+        self.file.extend_from_slice(&b);
+        self.t.saved(n);
+        !b.is_empty()
+    }
+
+    /// What the file holds, which is the whole home, but for the steps.
+    fn content(&self, what: &str) -> Content {
+        let r = savelog::read(&self.file).unwrap();
+        assert!(!r.damaged && r.good == self.file.len(), "{what}");
+        let c = r.state.content().0;
+        let live: Vec<ObjectId> = self.ids.iter().copied().filter(|&x| self.w.store().exists(x)).collect();
+        let whole = Content::whole(&self.w, &live, Pos::ORIGIN, None).unwrap();
+        assert_eq!(Content { steps: whole.steps, ..c.clone() }, whole, "{what}");
+        c
+    }
+}
+
+/// A running home's file takes in what changes of its scripts, and nothing where nothing did: their data, the settings on an
+/// object, a link whose object went, though nothing changed on the one that links, and at the end the steps alone.
+#[test]
+fn a_home_s_file_follows_its_scripts() {
+    let whole = saved();
+    let mut r = running(&whole);
+    let state = savelog::read(&r.file).unwrap().state;
+    let (part, _) = state.part(&[0].into(), |_| true);
+    assert_eq!((part.scripts.scripts.len(), part.scripts.rows.len(), part.scripts.modes.len()), (1, 2, 1));
+    let one = part.subtree(0, None).unwrap();
+    assert_eq!(one, whole.subtree(0, None).unwrap(), "one object by itself, by either way");
+    assert_eq!(one.skipped_rows, 2, "it leaves its scripts behind so far, and says so");
+    assert!(!r.save(false) && !r.save(true), "as it was opened");
+    let (lamp, row) = holder(&r.w, blink(8).id());
+    let door = pe_world::links::links(&blink(8), &row).next().expect("its link");
+    let mut keys = EntryBuilder::new(&TestKeys::new(1, 3), 0);
+    r.w.set_member(TestKeys::new(1, 3).key(0), perm::ADMIN | perm::EDIT);
+    let on = Target::Existing(lamp);
+
+    let mode = Op::SetFieldMode { id: on, component: ids::LIGHT, field: brightness(), mode: None };
+    ok(&run_at(&mut r.w, &mut keys, &tx(vec![mode]), 1));
+    assert!(r.save(false));
+    assert!(r.content("a setting taken off").scripts.modes.is_empty());
+
+    let bytes = [&row[..40], &[0; 16]].concat();
+    let empty = Op::SetRow { id: on, row: Row { component: blink(8).id(), instance: 0, bytes } };
+    let mut other = r.w.clone();
+    let empty = Transaction { inline: vec![b"a picture".to_vec()], ..tx(vec![empty]) };
+    ok(&run_at(&mut other, &mut keys, &empty, 1));
+    let was = std::mem::replace(&mut r.w, other);
+    assert!(r.save(false));
+    let c = r.content("a script's data");
+    assert_eq!(pe_world::links::links(&blink(8), &c.scripts.rows[0].2).count(), 0);
+    r.w = was;
+    assert!(r.save(false), "and back");
+    assert_eq!(r.content("back").scripts.rows.len(), 2);
+
+    ok(&run_at(&mut r.w, &mut keys, &tx(vec![Op::Delete { id: Target::Existing(door) }]), 1));
+    assert!(r.save(false));
+    let c = r.content("the door gone");
+    assert_eq!((c.items.len(), c.steps), (1, 500));
+    assert!(!r.save(false));
+
+    r.w.set_frame(Frame(100));
+    assert!(!r.save(false), "a script's count alone waits for the end");
+    assert!(r.save(true) && !r.save(true));
+    assert_eq!(r.content("closed").steps, 600);
+}
+
+/// A script that can't be built here loses nothing, however often its home is opened and saved: its source, its rows, its
+/// settings, the modes it declares and when it ran are saved as they were read.
+#[test]
+fn a_script_that_cant_be_built_is_saved_as_it_was() {
+    let again = |c: &Content| {
+        let h = opened(c);
+        let c = Content::whole(&h.world, &h.world.content_roots(&h.scenery), Pos::ORIGIN, None).unwrap();
+        Content::decode(&c.encode()).unwrap()
+    };
+    let first = saved();
+    let mut c = first.clone();
+    for _ in 0..3 {
+        c = again(&c);
+    }
+    assert_eq!((&c.scripts, c.steps), (&first.scripts, 500));
+    // Nor one that no object holds anything of.
+    c.scripts.rows.clear();
+    assert_eq!(again(&c).scripts.scripts, first.scripts.scripts);
+}
+
+/// A script whose first version still waits for its builds is saved with what is on objects already, as one that never
+/// ran, and the fields it declares as each player's own are so from the first step of the domain opened from it.
+#[test]
+fn a_script_still_being_built_is_saved_with_the_modes_it_declares() {
+    let mut f = fx();
+    ok(&run(&mut f.w, &mut f.a, &with_modes(first(2, 1), 2, &[(1, latest())])));
+    ok(&run(&mut f.w, &mut f.a, &tx(vec![set(LAMP, blink(2).id(), f32s(&[2.0, 0.5, 1.0]))])));
+    let c = Content::whole(&f.w, &[oid(LAMP)], Pos::ORIGIN, None).unwrap();
+    let c = Content::decode(&c.encode()).unwrap();
+    let w = opened(&c).world;
+    let idle = &w.idle_scripts()[&asset()];
+    assert_eq!((idle.v(), idle.ran), (v_of(2), None));
+    assert_eq!(holder(&w, blink(2).id()).1, f32s(&[2.0, 0.5, 1.0]));
+    let wide = pe_world::per_player::ModeKey { component: blink(2).id(), field: 1, object: None };
+    assert_eq!(w.per_player().modes.get(&wide), Some(&latest()));
+}
+
+/// Scripts another version of the game wrote in a way this one can't read, or whose ids don't follow from their source, are
+/// passed over and named; the rest of the home opens. Content without scripts is written as before there were any.
+#[test]
+fn scripts_that_cant_be_read_leave_the_rest_of_the_home() {
+    let c = saved();
+    let bytes = c.encode();
+    let at = bytes.windows(7).rposition(|w| w == b"scripts").unwrap();
+    let mut other = bytes.clone();
+    other[at..at + 7].copy_from_slice(b"sandals");
+    pe_world::test_util::rehash(&mut other);
+    let mut wrong = c.clone();
+    wrong.scripts.scripts[0].source = BlobRef::of(b"a picture");
+    for (bytes, name) in [(other, "sandals"), (wrong.encode(), "scripts, number 1")] {
+        let read = Content::decode(&bytes).unwrap();
+        assert_eq!((&read.items, &read.blobs), (&c.items, &c.blobs));
+        assert!(read.scripts.scripts.is_empty() && read.scripts.rows.is_empty(), "{name}");
+        assert_eq!(read.unread, [name]);
+        opened(&read);
+    }
+    // A script that can't be read costs only itself.
+    let mut two = c.clone();
+    let bad = pe_world::saved_scripts::SavedScript { asset: [0xff; 32], ..wrong.scripts.scripts[0].clone() };
+    two.scripts.scripts.push(bad);
+    let read = Content::decode(&two.encode()).unwrap();
+    assert_eq!((&read.scripts, &read.unread[..]), (&c.scripts, &["scripts, number 2".to_string()][..]));
+    let plain = Content { scripts: Default::default(), steps: 0, ..c.clone() }.encode();
+    assert_eq!((bytes[16], plain[16]), (3, 2));
+}
+
+/// Content put after other content keeps its scripts on its own objects.
+#[test]
+fn appended_content_brings_its_scripts() {
+    let c = saved();
+    let mut both = Content::default();
+    let mut lamp = pe_world::content::Builder::default();
+    lamp.top(&[Row::of(&Transform::local([0.0; 3]))], "Table");
+    both.append(&lamp.finish());
+    both.append(&c);
+    let here = pe_world::saved_scripts::SavedScript { ran: None, ..c.scripts.scripts[0].clone() };
+    assert_eq!(both.scripts.scripts, [here], "it has never run among these");
+    let w = opened(&both).world;
+    let (lamp, row) = holder(&w, blink(8).id());
+    let door = pe_world::links::links(&blink(8), &row).next().unwrap();
+    assert_eq!(w.store().get::<Transform>(door).unwrap().pos, [3.0, 0.0, 0.0]);
+    assert!(w.store().get_raw(tag(8), lamp).is_some());
+}
+
+/// Content whose script has the source of one that is here, under another id, joins that one with its rows and pins: two
+/// scripts of one source have the same components, so a file would keep only the first and lose the other's rows.
+#[test]
+fn appended_content_joins_the_script_of_the_same_source() {
+    use pe_world::cycle_pins::{PinKey, PinRow};
+    let mut c = saved();
+    let mut other = c.clone();
+    other.scripts.scripts[0].asset = [0xee; 32];
+    let key = |script| PinKey { script, component: blink(8).id(), system: "blink".into(), field: None };
+    other.scripts.pins = [(key([0xee; 32]), PinRow::Cut)].into();
+    c.scripts.pins.clear();
+    let was = c.clone();
+    c.append(&other);
+    assert_eq!(c.scripts.scripts, was.scripts.scripts);
+    assert_eq!(c.scripts.rows.len(), 2 * was.scripts.rows.len());
+    assert_eq!(c.scripts.pins.keys().collect::<Vec<_>>(), [&key(was.scripts.scripts[0].asset)]);
+    let read = Content::decode(&c.encode()).unwrap();
+    assert_eq!((&read.scripts, read.unread.len()), (&c.scripts, 0));
 }

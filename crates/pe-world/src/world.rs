@@ -131,14 +131,15 @@ impl BlobStore {
         if r.len == 0 && *r == BlobRef::of(b"") {
             return Some(Arc::from(&[][..]));
         }
-        let m = self.0.read().unwrap_or_else(|e| e.into_inner());
-        m.get(&r.hash).filter(|b| b.len() as u64 == r.len).cloned()
+        self.get_by_hash(&r.hash).filter(|b| b.len() as u64 == r.len)
     }
 
     /// The bytes whose hash is `hash`, if this machine has them: for a reader that has the hash alone (the renderer's
     /// meshes, whose view carries no length). Stored bytes always match their hash, so these are the blob's.
     pub fn get_by_hash(&self, hash: &[u8; 32]) -> Option<Arc<[u8]>> {
-        self.0.read().unwrap_or_else(|e| e.into_inner()).get(hash).cloned()
+        let stored = self.0.read().unwrap_or_else(|e| e.into_inner()).get(hash).cloned();
+        // The built-in meshes are in every store (3.4).
+        stored.or_else(|| crate::components::BuiltinMesh::bytes(hash).map(Arc::from))
     }
 }
 
@@ -184,6 +185,9 @@ pub struct World {
     pub(crate) blob_shapes: bool,
     /// Which kind of body players have (6.6, config item 9): set when the world is founded, walked by default.
     pub(crate) player_kind: crate::player::PlayerKind,
+    /// The steps of every session before this one (6.6, config item 10): a saved domain is continuous, so a script's step
+    /// count goes on where it was saved, while each session starts at frame 0.
+    pub(crate) steps_before: u64,
     /// The domain's `physics_global` record, from the last `write_physics` (replica.md 3.4).
     pub(crate) physics_global: Hash,
     /// The cut whose bodies' speeds the `BodyState` rows hold without that cut's digests ([`World::write_motion`]). Not
@@ -211,6 +215,8 @@ pub struct World {
     pub(crate) modules: Arc<BTreeMap<crate::script::AssetId, crate::script::ModuleRow>>,
     /// The modules table's pending commits (logic.md 6.2a), voided ones kept as their record until the next commit.
     pub(crate) pending: Arc<BTreeMap<crate::script::AssetId, crate::script::PendingCommit>>,
+    /// The modules table's idle entries (logic.md 6.2c): scripts with data and no running version.
+    pub(crate) idle: Arc<BTreeMap<crate::script::AssetId, crate::script::IdleScript>>,
     /// The asset that registered each script component id (6.6's registry value, 7.9).
     pub(crate) script_ids: Arc<BTreeMap<pe_sim::ComponentId, crate::script::AssetId>>,
     /// The store as a logic stage started (9.2a), for its removed objects' tombstones. Not state: taken by
@@ -281,6 +287,7 @@ impl World {
             origin: Pos::ORIGIN,
             blob_shapes: false,
             player_kind: crate::player::PlayerKind::Walked,
+            steps_before: 0,
             physics_global: Hash::ZERO,
             motion_at: None,
             rows_of: None,
@@ -293,6 +300,7 @@ impl World {
             agree_settings: Arc::from(&[][..]),
             modules: Arc::new(BTreeMap::new()),
             pending: Arc::new(BTreeMap::new()),
+            idle: Arc::new(BTreeMap::new()),
             script_ids: Arc::new(BTreeMap::new()),
             stage_start: None,
             cut_base: None,
@@ -313,6 +321,21 @@ impl World {
 
     pub fn set_frame(&mut self, f: Frame) {
         self.store.set_frame(f);
+    }
+
+    /// The steps this domain has made in all its sessions, up to this frame: what a script counts by.
+    pub fn steps(&self) -> u64 {
+        self.steps_before.saturating_add(self.frame().0)
+    }
+
+    /// The steps of every session before this one.
+    pub fn steps_before(&self) -> u64 {
+        self.steps_before
+    }
+
+    /// Sets [`World::steps_before`] (trusted: a saved domain's genesis).
+    pub fn set_steps_before(&mut self, n: u64) {
+        self.steps_before = n;
     }
 
     /// The object store, read-only.
@@ -409,6 +432,12 @@ impl World {
     pub(crate) fn module_of(&self, a: &crate::script::AssetId) -> Option<&crate::script::ModuleRow> {
         self.note_table(crate::putback::Read::Module(*a));
         self.modules.get(a)
+    }
+
+    /// An asset's idle entry, noted as read (the same modules-table row as its module row).
+    pub(crate) fn idle_of(&self, a: &crate::script::AssetId) -> Option<&crate::script::IdleScript> {
+        self.note_table(crate::putback::Read::Module(*a));
+        self.idle.get(a)
     }
 
     /// An asset's pending commit, noted as read (the same modules-table row as its module row).

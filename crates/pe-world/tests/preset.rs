@@ -200,8 +200,9 @@ fn a_session_s_frame_0_root_is_the_same_on_every_machine() {
     // and again when the `Access` row became reach, joinable, browsable and private (Q6, the user's 12-16 rulings);
     // and again when the engine registry gained `File`, `Playback`, `Picture` and `Playlist` (3.2, ids 19, 20, 21, 24);
     // and again when the config gained item 9, the player kind (6.6); and again when the deleted objects, field modes and
-    // published values got a leaf for each object (6.2).
-    assert_eq!(r.to_string(), "c84b5748add8d247bb255e16f49a1910dda1eb7b53de4f46457b2c8e4e0a33f5");
+    // published values got a leaf for each object (6.2); and again when the engine's links to files said what they take
+    // (3.6a), which is in the registry's hashed descriptions.
+    assert_eq!(r.to_string(), "8e0be1507e1db209410ee98cb6926f3a4655ed76467bff27f888b4ef08a1f558");
     let w = m1_session(&session, BlobStore::default()).expect("a session");
     assert_eq!((w.line(), w.m1_marker()), (session.line, Some(m1_line())));
     assert_eq!(

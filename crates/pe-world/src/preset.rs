@@ -210,7 +210,7 @@ pub fn m1_session_with(
     blobs: BlobStore,
     home: Option<&crate::content::Content>,
 ) -> Result<World, SessionError> {
-    m1_session_home(s, blobs, home, None)
+    m1_session_home(s, blobs, home, None).map(|(w, _)| w)
 }
 
 /// (The Private item) A home's Private and invited list, as its `domain.toml` keeps them: world logic sets them at
@@ -222,13 +222,15 @@ pub struct HomeAccess {
 }
 
 /// [`m1_session_with`], with a [`Preset::Home`]'s access (`None`: as the preset has it, not Private and no list),
-/// set after the members are admitted so a Private home's owner is on its list. Other presets ignore `access`.
+/// set after the members are admitted so a Private home's owner is on its list, and what of `home` was left out
+/// ([`home::Home::left`]). Other presets ignore `access`.
 pub fn m1_session_home(
     s: &Session,
     blobs: BlobStore,
     home: Option<&crate::content::Content>,
     access: Option<&HomeAccess>,
-) -> Result<World, SessionError> {
+) -> Result<(World, crate::content::Placed), SessionError> {
+    let mut left = crate::content::Placed::default();
     let mut w = match s.preset {
         Preset::BallPit { balls } => ball_pit_on(s.line, s.seed, blobs, s.origin, balls),
         Preset::Plane => plane_on(s.line, s.seed, blobs, s.origin),
@@ -236,7 +238,10 @@ pub fn m1_session_home(
         Preset::Gym => gym::gym_on(s.line, s.seed, blobs, s.origin),
         Preset::Home => {
             let empty = crate::content::Content::default();
-            home::home_on(s.line, s.seed, blobs, s.origin, home.unwrap_or(&empty)).map_err(SessionError::Home)?.world
+            let h =
+                home::home_on(s.line, s.seed, blobs, s.origin, home.unwrap_or(&empty)).map_err(SessionError::Home)?;
+            left = h.left;
+            h.world
         }
     };
     w.set_rate(s.rate);
@@ -256,7 +261,7 @@ pub fn m1_session_home(
         w.set_home_access(a.private, &a.invited)
             .map_err(|e| SessionError::Home(home::HomeError::Refused(format!("its access: {e:?}"))))?;
     }
-    Ok(w)
+    Ok((w, left))
 }
 
 /// The coordinates the ball pit's ids derive from (2.1): world logic on `line`, with a chain from the seed.

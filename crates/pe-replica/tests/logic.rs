@@ -657,8 +657,8 @@ fn rows_of(w: &World) -> Vec<ScriptRow> {
         module: m.author_module,
         version: m.v(),
         components: m.components.clone(),
-        born: m.born,
-        activated: m.activate_at,
+        born: Frame(m.born),
+        activated: Frame(m.changed),
     };
     w.modules().iter().map(row).collect()
 }

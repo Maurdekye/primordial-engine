@@ -631,6 +631,8 @@ pub fn start_with(
         None => builtins.then(|| Arc::new(pe_world::preset::home::starter())),
     };
     let mut voice_end = None;
+    // What of the home couldn't be opened.
+    let mut home_left = pe_world::content::Placed::default();
     // A networked session's port, and its card's view of where this machine's player is ("Present at"). A present
     // start becomes where the player is once it runs (below); a domain connected in the background never does.
     let mut port = None;
@@ -702,6 +704,7 @@ pub fn start_with(
                 .open_alone(&p, INVITE_VALID, SESSION_T_JOIN, runner)
                 .map_err(|e| Failed(format!("the session did not start: {e}")))?;
             home_line = Some(opened.genesis.line());
+            home_left = opened.genesis.home_left.clone();
             line = home_line;
             let mut s = opened.session;
             present(&mut s.hook, at);
@@ -930,11 +933,31 @@ pub fn start_with(
         let own_reach = home_reach.clone().unwrap_or_else(|| Arc::new(Mutex::new(pe_world::components::Reach::Lan)));
         let mut told = !older_played;
         // This one first: the other is said again at the next opening.
-        if let (true, Some(md)) = (mended, &running.my_domain) {
-            md.warn(Some(MENDED.into()));
-        } else if let (true, Some(md)) = (older_played, &running.my_domain) {
-            md.warn(Some(OLDER_PLAYED.into()));
+        let mut lines: Vec<String> = Vec::new();
+        if mended && running.my_domain.is_some() {
+            lines.push(MENDED.into());
+        } else if older_played && running.my_domain.is_some() {
+            lines.push(OLDER_PLAYED.into());
             told = true;
+        }
+        // The file is kept whole before anything is saved over it; without that, nothing is saved.
+        let changed = !home_left.whole() || !content.unread.is_empty();
+        let (lock, kept) = match lock {
+            Ok(lock) if changed => match store.keep_whole() {
+                Ok(at) => (Ok(lock), Some(at)),
+                Err(e) => (Err(format!("the home's file couldn't be kept as it was ({e})")), None),
+            },
+            lock => (lock, None),
+        };
+        for l in &home_left.left {
+            let name = content.item_view(l.item).map(|v| v.name).unwrap_or_default();
+            crate::err!("home: object {} ({name:?}) couldn't be opened and was left out: {:?}", l.item, l.why);
+        }
+        if changed {
+            lines.extend(crate::home::changed_line(&content, &home_left, kept.as_deref()));
+        }
+        if let (false, Some(md)) = (lines.is_empty(), &running.my_domain) {
+            md.warn(Some(lines.join(" ")));
         }
         // Only once the page has it, and only where this session may write.
         if let (true, Ok(_), Some(before)) = (told, &lock, before) {
@@ -956,7 +979,8 @@ pub fn start_with(
                 crate::err!("home: the saver didn't start, so this session won't be saved: {e}");
                 running.no_saver = true;
                 if let Some(md) = &running.my_domain {
-                    md.warn(Some(format!("{e}: changes here won't be saved")));
+                    lines.push(format!("{e}: changes here won't be saved"));
+                    md.warn(Some(lines.join(" ")));
                 }
             }
         }
@@ -4195,7 +4219,7 @@ mod tests {
         let mut world = pe_world::World::new(1, pe_world::BlobStore::default());
         world.set_member(user, pe_world::perm::ADMIN | pe_world::perm::EDIT);
         let snap = world.snapshot(pe_seams::Frame(0));
-        let take = crate::mydomain::take_out_tx(&piece, 0, &snap, None, None).expect("a take-out change");
+        let take = crate::mydomain::take_out_tx(&piece, 0, &snap, None, None, None).expect("a take-out change");
         let view = pe_api::world::WorldView::new(snap.clone(), None);
         let resolved = pe_api::resolve::resolve_tx(&view, &take, &|_| None).expect("resolved");
         let edit = pe_api::edit::to_world(&resolved, pe_world::edit::Actor::Person, &snap, None).expect("mapped");

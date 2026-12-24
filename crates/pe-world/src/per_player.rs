@@ -247,6 +247,15 @@ impl Modes {
         self.objects.of(object).map(move |(&at, r)| (key(at), *r))
     }
 
+    /// The objects whose rows differ from those in `before`. It costs what differs.
+    pub(crate) fn changed_objects(&self, before: &Modes) -> Vec<ObjectId> {
+        self.objects.changed_since(&before.objects)
+    }
+
+    pub(crate) fn same_wide(&self, other: &Modes) -> bool {
+        self.wide == other.wide
+    }
+
     pub fn len(&self) -> usize {
         self.wide.len() + self.objects.len()
     }
@@ -585,7 +594,7 @@ pub(crate) enum NotPerPlayer {
 
 /// What no field mode may name, each with why: a whole component (`None`) or one field of it. The one list to change
 /// when a ruling moves one.
-pub(crate) const NOT_PER_PLAYER: [(ComponentId, Option<&str>, NotPerPlayer); 26] = {
+pub(crate) const NOT_PER_PLAYER: [(ComponentId, Option<&str>, NotPerPlayer); 31] = {
     use crate::components::ids;
     use NotPerPlayer::{CrossField, Enum, Reserved, RuleRead, StepRead};
     [
@@ -622,6 +631,13 @@ pub(crate) const NOT_PER_PLAYER: [(ComponentId, Option<&str>, NotPerPlayer); 26]
         // `Playlist`: its clips, their lengths and the gap make one cycle.
         (ids::PLAYLIST, None, CrossField),
         (ids::PICTURE, Some("flags"), Enum),
+        // What is solid and how it moves, until a player's own collider is built (component-fields design, section 5).
+        (ids::COLLIDER, None, StepRead),
+        (ids::RIGID_BODY, None, StepRead),
+        // The shader says which inputs count.
+        (ids::MATERIAL, Some("shader"), CrossField),
+        (ids::MATERIAL, Some("blend"), Enum),
+        (ids::STANDARD, Some("flags"), Enum),
         (ids::FOLDER, Some("flags"), Reserved),
     ]
 };
@@ -934,8 +950,13 @@ mod tests {
             Invited::desc(),
             Player::desc(),
             PlayerName::desc(),
+            crate::components::Renderer::desc(),
+            crate::components::Collider::desc(),
+            crate::components::RigidBody::desc(),
+            crate::components::Material::desc(),
+            crate::components::Standard::desc(),
         ]);
-        let open = ["Appearance", "Light", "Sound", "Picture", "Folder", "Starter"];
+        let open = ["Appearance", "Light", "Sound", "Picture", "Folder", "Starter", "Renderer", "Material", "Standard"];
         // A whole component's entry; a field's entry is checked per field below.
         let excluded = |c| NOT_PER_PLAYER.iter().find(|&&(n, f, _)| n == c && f.is_none()).map(|&(_, _, why)| why);
         // Every engine id is described here, so a new engine component fails until it is classified.

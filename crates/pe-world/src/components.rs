@@ -6,8 +6,8 @@
 
 use bytemuck::{Pod, Zeroable};
 use core::mem::offset_of;
-use pe_core::MemberKey;
-use pe_sim::{Component, ComponentId, FieldDesc, FieldKind, Registry};
+use pe_core::{MemberKey, ObjectId};
+use pe_sim::{Component, ComponentId, FieldDesc, FieldKind, LinkType, Registry};
 
 /// A reference to a content-addressed blob (3.4): its BLAKE3 hash and its length. All zero is "none". The same
 /// layout serves `BlobRef` (display) and `SimBlobRef` (simulation) fields; the field's kind says which.
@@ -70,13 +70,22 @@ pub mod ids {
     pub const PLAYER_NAME: ComponentId = ComponentId(23);
     /// The sound files an object plays in turn (3.2): registered in every world, like [`SOUND`].
     pub const PLAYLIST: ComponentId = ComponentId(24);
+    /// How an object is drawn.
+    pub const RENDERER: ComponentId = ComponentId(26);
+    /// What of an object is solid.
+    pub const COLLIDER: ComponentId = ComponentId(27);
+    /// How an object moves ([`RigidBody`](super::RigidBody)).
+    pub const RIGID_BODY: ComponentId = ComponentId(28);
+    pub const MATERIAL: ComponentId = ComponentId(29);
+    /// The built-in shader's inputs.
+    pub const STANDARD: ComponentId = ComponentId(30);
     /// Ids that named a component once and name none now. The list only grows: a retired id is never given to anything
     /// else, since a save may still hold its rows (3.2; `tests/saved_layouts.rs` checks it).
     pub const RETIRED: [ComponentId; 0] = [];
     /// The highest engine component id: move it when adding one.
-    pub const LAST: ComponentId = PLAYLIST;
+    pub const LAST: ComponentId = STANDARD;
     /// Ids below [`LAST`] given to components that haven't landed yet; each leaves the list as it lands.
-    pub const RESERVED: &[ComponentId] = &[ComponentId(22)];
+    pub const RESERVED: &[ComponentId] = &[ComponentId(22), ComponentId(25)];
 }
 
 /// `"name": field, Kind, count;` or, with a unit (world-model.md 3.6), `"name": field, Kind, count, "unit";`.
@@ -86,6 +95,14 @@ macro_rules! fields {
     };
 }
 
+/// Says what each named link takes (3.6a).
+fn takes(mut fields: Vec<FieldDesc>, links: &[(&str, LinkType)]) -> Vec<FieldDesc> {
+    for &(name, link) in links {
+        fields.iter_mut().find(|f| f.name == name).expect("a field of that name").link = Some(link);
+    }
+    fields
+}
+
 /// Marks the named fields as colours in linear sRGB (3.6; @coordinator-opus).
 fn colours(mut fields: Vec<FieldDesc>, names: &[&str]) -> Vec<FieldDesc> {
     for f in fields.iter_mut().filter(|f| names.contains(&f.name.as_str())) {
@@ -93,6 +110,9 @@ fn colours(mut fields: Vec<FieldDesc>, names: &[&str]) -> Vec<FieldDesc> {
     }
     fields
 }
+
+mod object;
+pub use object::*;
 
 /// An object's name: UTF-8 bytes in a display blob.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
@@ -145,13 +165,14 @@ impl Component for Shape {
     const ID: ComponentId = ids::SHAPE;
     const NAME: &'static str = "Shape";
     fn fields() -> Vec<FieldDesc> {
-        fields![Shape;
+        let f = fields![Shape;
             "kind": kind, U32, 1;
             "density": density, F32, 1, "kg/m^3";
             "size": size, F32, 3, "m";
             "_pad": _pad, U32, 1;
             "mesh": mesh, SimBlobRef, 1;
-        ]
+        ];
+        takes(f, &[("mesh", LinkType::CollisionMesh)])
     }
 }
 
@@ -483,7 +504,7 @@ impl Component for Sound {
     const ID: ComponentId = ids::SOUND;
     const NAME: &'static str = "Sound";
     fn fields() -> Vec<FieldDesc> {
-        fields![Sound;
+        let f = fields![Sound;
             "kind": kind, U32, 1;
             "generator": generator, U32, 1;
             "flags": flags, U32, 1;
@@ -492,7 +513,8 @@ impl Component for Sound {
             "radius": radius, F32, 1, "m";
             "params": params, F32, 8;
             "asset": asset, BlobRef, 1;
-        ]
+        ];
+        takes(f, &[("asset", LinkType::Sound)])
     }
 }
 
@@ -537,12 +559,13 @@ impl Component for File {
     const ID: ComponentId = ids::FILE;
     const NAME: &'static str = "File";
     fn fields() -> Vec<FieldDesc> {
-        fields![File;
+        let f = fields![File;
             "content": content, BlobRef, 1;
             "len": len, U64, 1;
             "kind": kind, U32, 1;
             "_pad": _pad, U32, 1;
-        ]
+        ];
+        takes(f, &[("content", LinkType::File)])
     }
 }
 
@@ -723,13 +746,14 @@ impl Component for Playlist {
     const ID: ComponentId = ids::PLAYLIST;
     const NAME: &'static str = "Playlist";
     fn fields() -> Vec<FieldDesc> {
-        fields![Playlist;
+        let f = fields![Playlist;
             "clips": clips, BlobRef, Playlist::MAX_CLIPS as u32;
             "lengths": lengths, U64, Playlist::MAX_CLIPS as u32;
             "gap": gap, U64, 1;
             "flags": flags, U32, 1;
             "_pad": _pad, U32, 1;
-        ]
+        ];
+        takes(f, &[("clips", LinkType::Sound)])
     }
 }
 
@@ -776,12 +800,13 @@ impl Component for Picture {
     const ID: ComponentId = ids::PICTURE;
     const NAME: &'static str = "Picture";
     fn fields() -> Vec<FieldDesc> {
-        fields![Picture;
+        let f = fields![Picture;
             "content": content, BlobRef, 1;
             "size": size, F32, 2, "m";
             "flags": flags, U32, 1;
             "_pad": _pad, U32, 1;
-        ]
+        ];
+        takes(f, &[("content", LinkType::Texture2D)])
     }
 }
 

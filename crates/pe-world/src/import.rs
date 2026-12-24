@@ -193,6 +193,7 @@ struct Config {
     input_settings: InputSettings,
     blob_shapes: bool,
     player_kind: crate::player::PlayerKind,
+    steps_before: u64,
 }
 
 /// Decodes 6.6's config bytes exactly: every item present, nothing after the last, and each value one the world's own
@@ -235,6 +236,8 @@ fn decode_config(bytes: &[u8]) -> Option<Config> {
     };
     // Config item 9: a kind this build knows, the same way.
     let player_kind = crate::player::PlayerKind::from_u8(r.u8()?)?;
+    // Config item 10: there only when it isn't 0, so a world without it has the bytes it always had.
+    let steps_before = if r.0.is_empty() { 0 } else { r.u64().filter(|&n| n != 0)? };
     r.end()?;
     Some(Config {
         seed,
@@ -248,6 +251,7 @@ fn decode_config(bytes: &[u8]) -> Option<Config> {
         input_settings,
         blob_shapes,
         player_kind,
+        steps_before,
     })
 }
 
@@ -275,6 +279,31 @@ fn registry_of(descs: impl IntoIterator<Item = pe_sim::ComponentDesc>) -> Result
     Ok(r)
 }
 
+/// The description of `id` that `tree::desc_bytes` wrote as `bytes`; `None` for any other bytes.
+pub(crate) fn decode_desc(id: ComponentId, bytes: &[u8]) -> Option<pe_sim::ComponentDesc> {
+    let mut r = Rd(bytes);
+    let name = std::str::from_utf8(r.lp()?).ok()?.to_string();
+    let size = r.u32()?;
+    let n = r.u32()? as usize;
+    if n > bytes.len() {
+        return None;
+    }
+    let mut fields = Vec::with_capacity(n);
+    for _ in 0..n {
+        let fname = std::str::from_utf8(r.lp()?).ok()?.to_string();
+        let (kind, color) = crate::tree::field_of_byte(r.arr::<1>()?[0])?;
+        let offset = r.u32()?;
+        let count = r.u32()?;
+        let note = std::str::from_utf8(r.lp()?).ok()?;
+        let mut f = pe_sim::FieldDesc::new(&fname, kind, offset as usize, count).with_note(note)?;
+        f.color = color;
+        fields.push(f);
+    }
+    r.end()?;
+    let d = pe_sim::ComponentDesc::new(id, &name, fields).ok()?;
+    (d.size() == size as usize && crate::tree::desc_bytes(&d) == bytes).then_some(d)
+}
+
 /// A registry table record's entries (6.6): each `asset ‖ schema hash ‖ description` under its id, checked strictly
 /// (the schema hash and the re-encoded description must match).
 fn decode_registry(bytes: &[u8]) -> Option<Vec<(AssetId, pe_sim::ComponentDesc)>> {
@@ -285,28 +314,7 @@ fn decode_registry(bytes: &[u8]) -> Option<Vec<(AssetId, pe_sim::ComponentDesc)>
         let asset: AssetId = r.arr()?;
         let schema: [u8; 32] = r.arr()?;
         let desc = r.0;
-        let name = std::str::from_utf8(r.lp()?).ok()?.to_string();
-        let size = r.u32()?;
-        let n = r.u32()? as usize;
-        if n > desc.len() {
-            return None;
-        }
-        let mut fields = Vec::with_capacity(n);
-        for _ in 0..n {
-            let fname = std::str::from_utf8(r.lp()?).ok()?.to_string();
-            let (kind, color) = crate::tree::field_of_byte(r.arr::<1>()?[0])?;
-            let offset = r.u32()?;
-            let count = r.u32()?;
-            let unit = std::str::from_utf8(r.lp()?).ok()?.to_string();
-            let mut f = pe_sim::FieldDesc::new(&fname, kind, offset as usize, count).with_unit(&unit);
-            f.color = color;
-            fields.push(f);
-        }
-        r.end()?;
-        let d = pe_sim::ComponentDesc::new(id, &name, fields).ok()?;
-        if d.size() != size as usize || crate::tree::desc_bytes(&d) != desc || Hash::of("pe.schema", desc).0 != schema {
-            return None;
-        }
+        let d = decode_desc(id, desc).filter(|_| Hash::of("pe.schema", desc).0 == schema)?;
         out.push((asset, d));
     }
     Some(out)
@@ -447,6 +455,7 @@ impl World {
             w.input_settings = c.input_settings;
             w.blob_shapes = c.blob_shapes;
             w.player_kind = c.player_kind;
+            w.steps_before = c.steps_before;
         }
         if let Some(img) = &import.physics {
             if physics_leaf.is_some_and(|p| p != img.global) {
@@ -631,12 +640,15 @@ impl World {
             table::FEED => Arc::make_mut(&mut self.per_player).feed = crate::per_player::Tables::feed_from(&entries)?,
             table::CYCLE_PINS => self.cycle_pins = Arc::new(crate::cycle_pins::from_entries(&entries)?),
             table::MODULES => {
-                let (mut m, mut p) = (BTreeMap::new(), BTreeMap::new());
+                let (mut m, mut i, mut p) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
                 for (k, v) in entries {
                     let a = <AssetId>::try_from(k).ok()?;
-                    let (current, pending) = crate::script::modules_value_from(v)?;
+                    let (current, idle, pending) = crate::script::modules_value_from(v)?;
                     if let Some(c) = current {
                         m.insert(a, c);
+                    }
+                    if let Some(c) = idle {
+                        i.insert(a, c);
                     }
                     if let Some(c) = pending {
                         p.insert(a, c);
@@ -645,6 +657,7 @@ impl World {
                 self.modules = Arc::new(m);
                 self.local_commits.clear();
                 self.pending = Arc::new(p);
+                self.idle = Arc::new(i);
             }
             table::GOVERNANCE => {
                 let mut m = BTreeMap::new();
@@ -932,5 +945,22 @@ mod tests {
         let mut long = on.clone();
         long.push(0);
         assert!(decode_config(&long).is_none());
+    }
+
+    /// Config item 10: a domain that goes on from an earlier session says how many steps it had made; any other world has
+    /// the bytes it always had.
+    #[test]
+    fn the_earlier_steps_decode_exactly_and_are_absent_without_any() {
+        let mut w = World::new(3, BlobStore::default());
+        let without = w.config_bytes();
+        assert_eq!(decode_config(&without).unwrap().steps_before, 0);
+        w.set_steps_before(1 << 40);
+        let with = w.config_bytes();
+        assert_eq!(with.len(), without.len() + 8);
+        assert_eq!(decode_config(&with).unwrap().steps_before, 1 << 40);
+        let mut none = without.clone();
+        none.extend([0; 8]);
+        assert!(decode_config(&none).is_none(), "0 is written by leaving it out");
+        assert!(decode_config(&with[..with.len() - 1]).is_none());
     }
 }

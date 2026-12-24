@@ -8,7 +8,7 @@
 //!   carried it before to the entry carrying it now: ids derive from the chain, the seq and the index k (api.md 4.3),
 //!   versions from the entry and the op.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -35,20 +35,21 @@ pub struct RefSlot {
     pub op: u32,
     pub row: u32,
     pub at: u32,
-    /// The field holding it, and the field's place in the slot's bytes (offset, length): a follow-up writes only
-    /// that field (@design-reviewer's Low 1).
+    /// The field holding it, and which of the field's elements it is: a follow-up writes only that element
+    /// (@design-reviewer's Low 1).
     pub field: u16,
-    pub span: (u32, u32),
+    pub element: u32,
 }
 
-/// A slot's field and that field's (offset, length) in the slot's bytes.
-type RefField = (u16, (u32, u32));
+/// The bytes of one `ObjectRef` element.
+const REF: usize = 16;
 
 /// What pe-api reads of a transaction from the schema at submission.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Slots {
     pub refs: Vec<RefSlot>,
-    /// Per op: a `SetField`'s place in its row (offset, length), to patch a later value into a whole row.
+    /// Per op: a `SetField`'s or `SetLink`'s field's place in its row (offset, length), to patch a later value into a
+    /// whole row.
     pub field_at: Vec<Option<(u32, u32)>>,
 }
 
@@ -60,8 +61,7 @@ pub fn slots<'a>(tx: &Transaction, schema: impl Iterator<Item = &'a ComponentDes
         if let Some(d) = descs.get(&row.component) {
             for (fi, f) in d.fields().iter().enumerate().filter(|(_, f)| f.kind == FieldKind::ObjectRef) {
                 for e in 0..f.count {
-                    let (field, span) = (fi as u16, (f.offset, 16 * f.count));
-                    s.refs.push(RefSlot { op, row: ri, at: f.offset + 16 * e, field, span });
+                    s.refs.push(RefSlot { op, row: ri, at: f.offset + 16 * e, field: fi as u16, element: e });
                 }
             }
         }
@@ -80,15 +80,15 @@ pub fn slots<'a>(tx: &Transaction, schema: impl Iterator<Item = &'a ComponentDes
                     s.field_at[i as usize] = Some((f.offset, f.kind.size() * f.count));
                     if f.kind == FieldKind::ObjectRef {
                         for e in 0..f.count {
-                            s.refs.push(RefSlot {
-                                op: i,
-                                row: VALUE,
-                                at: 16 * e,
-                                field: *field,
-                                span: (0, 16 * f.count),
-                            });
+                            s.refs.push(RefSlot { op: i, row: VALUE, at: 16 * e, field: *field, element: e });
                         }
                     }
+                }
+            }
+            // Its target is an operand of its own, read and rewritten with the op: no slot.
+            Op::SetLink { component, field, .. } => {
+                if let Some(f) = descs.get(component).and_then(|d| d.fields().get(usize::from(*field))) {
+                    s.field_at[i as usize] = Some((f.offset, f.kind.size() * f.count));
                 }
             }
             _ => {}
@@ -250,7 +250,8 @@ impl Map {
 }
 
 /// How `tx` names what `m` maps: `Some(true)` in a target, a precondition, an `Undelete` or a script's base;
-/// `Some(false)` only in `ObjectRef` fields; `None` not at all.
+/// `Some(false)` only in `ObjectRef` fields and as a `SetLink`'s target (a linked object isn't an edited one); `None`
+/// not at all.
 pub fn names(tx: &Transaction, slots: &Slots, m: &Map) -> Option<bool> {
     let id = |o: &ObjectId| m.ids.contains_key(o);
     let tgt = |t: &Target| matches!(t, Target::Existing(o) if id(o));
@@ -265,6 +266,7 @@ pub fn names(tx: &Transaction, slots: &Slots, m: &Map) -> Option<bool> {
         Op::Delete { id: t }
         | Op::SetRow { id: t, .. }
         | Op::SetField { id: t, .. }
+        | Op::SetLink { id: t, .. }
         | Op::RemoveRow { id: t, .. }
         | Op::SetFieldIn { id: t, .. }
         | Op::SetFieldMode { id: t, .. } => tgt(t),
@@ -278,14 +280,14 @@ pub fn names(tx: &Transaction, slots: &Slots, m: &Map) -> Option<bool> {
     if pre || op {
         return Some(true);
     }
-    slots
-        .refs
-        .iter()
-        .any(|s| slot_ref(&tx.ops, s).and_then(|b| id_at(b, s.at as usize)).is_some_and(|o| id(&o)))
-        .then_some(false)
+    let linked = tx.ops.iter().any(|op| matches!(op, Op::SetLink { to, .. } if tgt(to)));
+    let held = || {
+        slots.refs.iter().any(|s| slot_ref(&tx.ops, s).and_then(|b| id_at(b, s.at as usize)).is_some_and(|o| id(&o)))
+    };
+    (linked || held()).then_some(false)
 }
 
-/// `tx` rewritten through `m`: targets, preconditions, `Undelete`s, a script's base and `ObjectRef` fields.
+/// `tx` rewritten through `m`: targets, preconditions, `Undelete`s, a script's base, `ObjectRef` fields and links.
 pub fn rewrite(tx: &Transaction, slots: &Slots, m: &Map) -> Transaction {
     let mut out = tx.clone();
     if m.is_empty() {
@@ -309,6 +311,10 @@ pub fn rewrite(tx: &Transaction, slots: &Slots, m: &Map) -> Transaction {
             | Op::RemoveRow { id, .. }
             | Op::SetFieldIn { id, .. }
             | Op::SetFieldMode { id, .. } => *id = m.target(*id),
+            Op::SetLink { id, to, .. } => {
+                *id = m.target(*id);
+                *to = m.target(*to);
+            }
             Op::RestoreFeed { .. } => {}
             Op::Reparent { id, parent, .. } => {
                 *id = m.target(*id);
@@ -338,13 +344,18 @@ pub fn rewrite(tx: &Transaction, slots: &Slots, m: &Map) -> Transaction {
 type RowKey = (ObjectId, ComponentId, u16);
 /// A field's newest later value, and its place (offset, length) in the row if the schema gave one.
 type LaterField = Option<(Vec<u8>, (u32, u32))>;
+/// A row's elements linked later, by field and element: what each links to, and its place in the row if the schema gave one.
+type LaterLinks = BTreeMap<(u16, u32), (ObjectId, Option<usize>)>;
 
 /// What this machine's later accepted API changes wrote, for the later-word rule (api.md 9.4; @design-reviewer's
-/// M1). Added oldest first, so a field's newest value wins.
+/// M1). Added oldest first, so a field's newest value wins; a link set on its own (`SetLink`) counts for its element.
 #[derive(Clone, Debug, Default)]
 pub struct Later {
     /// Per row, each field set later: its newest value and its place in the row, if the schema gave one.
     fields: HashMap<RowKey, BTreeMap<u16, LaterField>>,
+    /// Per row, each element of a field linked later, but not the whole field after it: what it links to, and the
+    /// element's place in the row, if the schema gave one.
+    links: HashMap<RowKey, LaterLinks>,
     rows: HashSet<(ObjectId, ComponentId, u16)>,
     removed: HashSet<(ObjectId, ComponentId, u16)>,
     gone: HashSet<ObjectId>,
@@ -352,7 +363,8 @@ pub struct Later {
 }
 
 impl Later {
-    pub fn add(&mut self, tx: &Transaction, slots: &Slots) {
+    /// `created(k)`: the id of `tx`'s own `New(k)`, in the entry carrying it now.
+    pub fn add(&mut self, tx: &Transaction, slots: &Slots, created: impl Fn(u32) -> ObjectId) {
         for (i, op) in tx.ops.iter().enumerate() {
             match op {
                 Op::SetField { id: Target::Existing(o), component, instance, field, value } => {
@@ -361,6 +373,27 @@ impl Later {
                         .entry((*o, *component, *instance))
                         .or_default()
                         .insert(*field, at.map(|at| (value.clone(), at)));
+                    if let Some(l) = self.links.get_mut(&(*o, *component, *instance)) {
+                        l.retain(|(f, _), _| f != field);
+                    }
+                }
+                Op::SetLink { id: Target::Existing(o), component, instance, field, element, to } => {
+                    let k = (*o, *component, *instance);
+                    let to = match to {
+                        Target::Root => ObjectId::NONE,
+                        Target::Existing(o) => *o,
+                        Target::New(k) => created(*k),
+                    };
+                    let at = *element as usize * REF;
+                    match self.fields.get_mut(&k).and_then(|f| f.get_mut(field)) {
+                        // The whole field was set later too: its newest value has this link.
+                        Some(Some((value, _))) if at + REF <= value.len() => put_id(value, at, to),
+                        Some(_) => {}
+                        None => {
+                            let place = slots.field_at.get(i).copied().flatten().map(|(off, _)| off as usize + at);
+                            self.links.entry(k).or_default().insert((*field, *element), (to, place));
+                        }
+                    }
                 }
                 Op::SetRow { id: Target::Existing(o), row } => {
                     self.rows.insert((*o, row.component, row.instance));
@@ -381,6 +414,7 @@ impl Later {
 
     pub fn is_empty(&self) -> bool {
         self.fields.is_empty()
+            && self.links.is_empty()
             && self.rows.is_empty()
             && self.removed.is_empty()
             && self.gone.is_empty()
@@ -389,6 +423,20 @@ impl Later {
 
     fn row_taken(&self, k: &(ObjectId, ComponentId, u16)) -> bool {
         self.rows.contains(k) || self.removed.contains(k) || self.gone.contains(&k.0)
+    }
+
+    /// `value` of field `field` of row `k` with the links set later in it; `None` if every element was.
+    fn relinked(&self, k: &RowKey, field: u16, value: &[u8]) -> Option<Vec<u8>> {
+        let mut value = value.to_vec();
+        let mut set = 0;
+        for (&(f, e), (to, _)) in self.links.get(k).into_iter().flatten() {
+            let at = e as usize * REF;
+            if f == field && at + REF <= value.len() {
+                put_id(&mut value, at, *to);
+                set += 1;
+            }
+        }
+        (set == 0 || set * REF < value.len()).then_some(value)
     }
 }
 
@@ -403,9 +451,18 @@ pub fn supersede(tx: &Transaction, later: &Later) -> Option<(Transaction, Vec<u3
     let mut back = Vec::with_capacity(tx.ops.len());
     for (i, op) in tx.ops.iter().enumerate() {
         let keep = match op {
-            Op::SetField { id: Target::Existing(o), component, instance, field, .. } => {
+            Op::SetField { id: Target::Existing(o), component, instance, field, value } => {
                 let k = (*o, *component, *instance);
                 let over = later.row_taken(&k) || later.fields.get(&k).is_some_and(|f| f.contains_key(field));
+                let value = if over { None } else { later.relinked(&k, *field, value) };
+                let (id, component, instance, field) = (Target::Existing(*o), *component, *instance, *field);
+                value.map(|value| Op::SetField { id, component, instance, field, value })
+            }
+            Op::SetLink { id: Target::Existing(o), component, instance, field, element, .. } => {
+                let k = (*o, *component, *instance);
+                let over = later.row_taken(&k)
+                    || later.fields.get(&k).is_some_and(|f| f.contains_key(field))
+                    || later.links.get(&k).is_some_and(|l| l.contains_key(&(*field, *element)));
                 (!over).then(|| op.clone())
             }
             Op::SetRow { id: Target::Existing(o), row } => {
@@ -425,13 +482,18 @@ pub fn supersede(tx: &Transaction, later: &Later) -> Option<(Transaction, Vec<u3
                             row.bytes[at..at + len].copy_from_slice(v);
                         }
                     }
+                    for (to, at) in later.links.get(&k).into_iter().flat_map(|l| l.values()) {
+                        if let Some(at) = at.filter(|at| at + REF <= row.bytes.len()) {
+                            put_id(&mut row.bytes, at, *to);
+                        }
+                    }
                     Some(Op::SetRow { id: Target::Existing(*o), row })
                 }
             }
             Op::RemoveRow { id: Target::Existing(o), component, instance, .. } => {
                 let k = (*o, *component, *instance);
-                (!(later.rows.contains(&k) || later.fields.contains_key(&k) || later.gone.contains(o)))
-                    .then(|| op.clone())
+                let written = later.rows.contains(&k) || later.fields.contains_key(&k) || later.links.contains_key(&k);
+                (!(written || later.gone.contains(o))).then(|| op.clone())
             }
             Op::Reparent { id: Target::Existing(o), .. } => {
                 (!(later.moved.contains(o) || later.gone.contains(o))).then(|| op.clone())
@@ -486,9 +548,9 @@ pub fn move_preconditions(
     }
 }
 
-/// The re-point follow-up for an accepted dependent (api.md 9.4): a plain write of just its ops that carry an
-/// `ObjectRef` `m` maps, rewritten, on the objects as they now are (`created(k)`: the dependent's own `New` ids),
-/// under its producer, through the later-word rule. `None` if nothing is left to re-point.
+/// The re-point follow-up for an accepted dependent (api.md 9.4): one `SetLink` for each link it stored that `m` maps,
+/// in a row, a field or a `SetLink` of its own, on the objects as they now are (`created(k)`: the dependent's own `New`
+/// ids), under its producer, through the later-word rule. `None` if nothing is left to re-point.
 pub fn follow_up(
     tx: &Transaction,
     slots: &Slots,
@@ -496,62 +558,42 @@ pub fn follow_up(
     created: impl Fn(u32) -> ObjectId,
     later: &Later,
 ) -> Option<Transaction> {
-    let mut rewritten = rewrite(tx, slots, &Map { ids: m.ids.clone(), ..Map::default() });
-    // Per (op, row): the ObjectRef fields holding a mapped id.
-    let mut mapped: BTreeMap<(u32, u32), BTreeSet<RefField>> = BTreeMap::new();
-    for s in slots
-        .refs
-        .iter()
-        .filter(|s| slot_ref(&tx.ops, s).and_then(|b| id_at(b, s.at as usize)).is_some_and(|o| m.ids.contains_key(&o)))
-    {
-        mapped.entry((s.op, s.row)).or_default().insert((s.field, s.span));
-    }
-    if mapped.is_empty() {
-        return None;
-    }
     let at = |t: Target| match t {
-        Target::Existing(o) => Some(Target::Existing(o)),
+        Target::Existing(o) => Some(Target::Existing(m.id(o))),
         Target::New(k) => Some(Target::Existing(created(k))),
         Target::Root => None,
     };
-    // Only the ObjectRef fields that moved are written, each as its own `SetField`, so the follow-up overwrites
-    // nothing else of the row that another member set since.
-    let fields = |ops: &mut Vec<Op>, id: Target, row: Row, at: &BTreeSet<RefField>| {
-        for &(field, (off, len)) in at {
-            if let Some(value) = row.bytes.get(off as usize..(off + len) as usize) {
-                ops.push(Op::SetField {
-                    id,
-                    component: row.component,
-                    instance: row.instance,
-                    field,
-                    value: value.to_vec(),
-                });
-            }
-        }
-    };
+    let moved = |o: ObjectId| m.ids.get(&o).map(|n| Target::Existing(*n));
+    let mut held = slots.refs.iter().peekable();
     let mut ops = vec![];
-    for (i, op) in rewritten.ops.drain(..).enumerate() {
-        let i = i as u32;
-        match op {
-            Op::SetField { id, component, instance, field, value } if mapped.contains_key(&(i, VALUE)) => {
-                if let Some(id) = at(id) {
-                    ops.push(Op::SetField { id, component, instance, field, value });
+    for (i, op) in tx.ops.iter().enumerate() {
+        // The links in this op's rows or value. Only an element that moved is written, so the follow-up overwrites
+        // nothing else of the row, or of the field, that another member set since.
+        while let Some(s) = held.next_if(|s| s.op as usize <= i) {
+            let Some(to) = slot_ref(&tx.ops, s).and_then(|b| id_at(b, s.at as usize)).and_then(moved) else { continue };
+            let row = match op {
+                Op::SetField { id, component, instance, .. } => Some((*id, *component, *instance)),
+                Op::SetRow { id, row } => Some((*id, row.component, row.instance)),
+                Op::Create { new, rows, .. } => {
+                    rows.get(s.row as usize).map(|r| (Target::New(*new), r.component, r.instance))
                 }
+                _ => None,
+            };
+            if let Some((id, component, instance)) = row
+                && let Some(id) = at(id)
+            {
+                ops.push(Op::SetLink { id, component, instance, field: s.field, element: s.element, to });
             }
-            Op::SetRow { id, row } => {
-                if let (Some(id), Some(f)) = (at(id), mapped.get(&(i, 0))) {
-                    fields(&mut ops, id, row, f);
-                }
-            }
-            Op::Create { new, rows, .. } => {
-                for (ri, row) in rows.into_iter().enumerate() {
-                    if let Some(f) = mapped.get(&(i, ri as u32)) {
-                        fields(&mut ops, Target::Existing(created(new)), row, f);
-                    }
-                }
-            }
-            _ => {}
         }
+        if let Op::SetLink { id, component, instance, field, element, to: Target::Existing(o) } = op
+            && let (Some(id), Some(to)) = (at(*id), moved(*o))
+        {
+            let (component, instance, field, element) = (*component, *instance, *field, *element);
+            ops.push(Op::SetLink { id, component, instance, field, element, to });
+        }
+    }
+    if ops.is_empty() {
+        return None;
     }
     let label = format!("Re-point after a re-send: {}", tx.label.as_deref().unwrap_or("a change"));
     let t = Transaction {
@@ -581,6 +623,10 @@ mod tests {
     fn carrier(e: u8, seq: u64) -> Carrier {
         Carrier { entry: EntryRef(Hash([e; 32])), chain: ChainId(Hash([3; 32])), seq }
     }
+    /// For a change that makes nothing.
+    fn none(k: u32) -> ObjectId {
+        panic!("New({k}) of a change that makes nothing")
+    }
     fn bytes_of(id: ObjectId) -> Vec<u8> {
         let mut b = vec![0; 16];
         put_id(&mut b, 0, id);
@@ -609,7 +655,7 @@ mod tests {
             vec![Precondition::ObjectVersion { id: x(&old, 0), is: Version { entry: old.entry, op: 0 } }],
         );
         let slots =
-            Slots { refs: vec![RefSlot { op: 0, row: 0, at: 8, field: 1, span: (8, 16) }], field_at: vec![None, None] };
+            Slots { refs: vec![RefSlot { op: 0, row: 0, at: 8, field: 1, element: 0 }], field_at: vec![None, None] };
         assert_eq!(names(&b, &slots, &m), Some(true));
         let r = rewrite(&b, &slots, &m);
         let Op::SetRow { id, row } = &r.ops[0] else { panic!() };
@@ -649,7 +695,7 @@ mod tests {
             vec![],
         );
         let mut later = Later::default();
-        later.add(&later_tx, &Slots { refs: vec![], field_at: vec![Some((4, 4))] });
+        later.add(&later_tx, &Slots { refs: vec![], field_at: vec![Some((4, 4))] }, none);
         let row = Row { component: C, instance: 0, bytes: vec![1; 12] };
         let a = tx(
             vec![Op::SetRow { id: Target::Existing(o), row }],
@@ -688,7 +734,7 @@ mod tests {
         );
         a.inline = crate::edit::inline_of(&[b"Alpha".to_vec(), b"Beta".to_vec(), b"Gamma".to_vec()]);
         let mut later = Later::default();
-        later.add(&tx(vec![Op::Delete { id: Target::Existing(o1) }], vec![]), &Slots::default());
+        later.add(&tx(vec![Op::Delete { id: Target::Existing(o1) }], vec![]), &Slots::default(), none);
         let (t, back) = supersede(&a, &later).unwrap();
         assert_eq!(back, vec![1, 2]);
         assert_eq!(t.inline, crate::edit::inline_of(&[b"Beta".to_vec(), b"Gamma".to_vec()]));
@@ -698,15 +744,14 @@ mod tests {
     }
 
     #[test]
-    fn a_follow_up_writes_only_the_object_ref_fields_that_moved() {
+    fn a_follow_up_writes_only_the_links_that_moved() {
         let (old, new) = (carrier(1, 4), carrier(2, 9));
         let a = tx(vec![Op::Create { new: 0, parent: Target::Root, index: None, rows: vec![] }], vec![]);
         let mut m = Map::default();
         m.carry((LINE, ME, &a), &old, None, &new, None);
         let x = |c: &Carrier| ObjectId::created(LINE, ME, c.chain, c.seq, 0);
         let lamp = ObjectId::from_u128(11);
-        // A row: field 0 (8 bytes, not a reference), field 1 a reference to the re-sent object, field 2 another
-        // reference that didn't move.
+        // A row: field 0 (8 bytes, not a reference), field 1 two references, the first to the re-sent object.
         let mut bytes = vec![7u8; 40];
         bytes[8..24].copy_from_slice(&bytes_of(x(&old)));
         bytes[24..40].copy_from_slice(&bytes_of(lamp));
@@ -714,22 +759,98 @@ mod tests {
             tx(vec![Op::SetRow { id: Target::Existing(lamp), row: Row { component: C, instance: 2, bytes } }], vec![]);
         let slots = Slots {
             refs: vec![
-                RefSlot { op: 0, row: 0, at: 8, field: 1, span: (8, 16) },
-                RefSlot { op: 0, row: 0, at: 24, field: 2, span: (24, 16) },
+                RefSlot { op: 0, row: 0, at: 8, field: 1, element: 0 },
+                RefSlot { op: 0, row: 0, at: 24, field: 1, element: 1 },
             ],
             field_at: vec![None],
         };
         let f = follow_up(&d, &slots, &m, |_| lamp, &Later::default()).expect("a follow-up");
         assert_eq!(
             f.ops,
-            vec![Op::SetField {
+            vec![Op::SetLink {
                 id: Target::Existing(lamp),
                 component: C,
                 instance: 2,
                 field: 1,
-                value: bytes_of(x(&new))
+                element: 0,
+                to: Target::Existing(x(&new))
             }]
         );
+    }
+
+    fn link(o: ObjectId, field: u16, element: u32, to: Target) -> Op {
+        Op::SetLink { id: Target::Existing(o), component: C, instance: 0, field, element, to }
+    }
+
+    /// A `SetLink`'s target is a weak dependency, its object a strong one; both are rewritten, and a target this change
+    /// makes stays "this change's number k". Its follow-up points only what moved.
+    #[test]
+    fn a_link_to_a_re_sent_object_moves_with_it() {
+        let (old, new) = (carrier(1, 4), carrier(2, 9));
+        let a = tx(vec![Op::Create { new: 0, parent: Target::Root, index: None, rows: vec![] }], vec![]);
+        let mut m = Map::default();
+        m.carry((LINE, ME, &a), &old, None, &new, None);
+        let x = |c: &Carrier| ObjectId::created(LINE, ME, c.chain, c.seq, 0);
+        let (lamp, cup, made) = (ObjectId::from_u128(11), ObjectId::from_u128(12), ObjectId::from_u128(13));
+        let at = |o| Target::Existing(o);
+        let s = Slots::default();
+        assert_eq!(names(&tx(vec![link(lamp, 1, 0, at(x(&old)))], vec![]), &s, &m), Some(false), "linked, not edited");
+        assert_eq!(names(&tx(vec![link(x(&old), 1, 0, at(lamp))], vec![]), &s, &m), Some(true));
+        assert_eq!(names(&tx(vec![link(lamp, 1, 0, Target::New(0))], vec![]), &s, &m), None);
+        let d = tx(
+            vec![
+                link(lamp, 1, 0, at(x(&old))),
+                link(lamp, 1, 1, at(cup)),
+                link(lamp, 2, 0, Target::New(0)),
+                Op::SetLink { id: Target::New(0), component: C, instance: 0, field: 3, element: 0, to: at(x(&old)) },
+            ],
+            vec![],
+        );
+        let r = rewrite(&d, &s, &m);
+        assert_eq!(r.ops[..3], [link(lamp, 1, 0, at(x(&new))), d.ops[1].clone(), d.ops[2].clone()]);
+        let f = follow_up(&d, &s, &m, |_| made, &Later::default()).expect("a follow-up");
+        assert_eq!(f.ops, vec![link(lamp, 1, 0, at(x(&new))), link(made, 3, 0, at(x(&new)))]);
+        // The author linked the lamp elsewhere since: only the new object's link is left to move.
+        let mut later = Later::default();
+        later.add(&tx(vec![link(lamp, 1, 0, Target::Root)], vec![]), &s, none);
+        let f = follow_up(&d, &s, &m, |_| made, &later).expect("a follow-up");
+        assert_eq!(f.ops, vec![link(made, 3, 0, at(x(&new)))]);
+    }
+
+    /// The later-word rule for links: one element set later keeps the others of an earlier write, of the field or of
+    /// the row; a later whole field, row or removal takes an earlier link with it.
+    #[test]
+    fn a_later_link_wins_for_its_element_only() {
+        let o = ObjectId::from_u128(42);
+        let [p, q, r, made] = [1u128, 2, 3, 4].map(ObjectId::from_u128);
+        let pair = |a, b| [bytes_of(a), bytes_of(b)].concat();
+        let set = |value| Op::SetField { id: Target::Existing(o), component: C, instance: 0, field: 1, value };
+        let after = |ops: Vec<Op>| {
+            let mut l = Later::default();
+            let field_at = vec![Some((8, 32)); ops.len()];
+            l.add(&tx(ops, vec![]), &Slots { refs: vec![], field_at }, |_| made);
+            l
+        };
+        let left = |op: Op, l: &Later| supersede(&tx(vec![op], vec![]), l).map(|(t, _)| t.ops);
+        let one = after(vec![link(o, 1, 1, Target::New(0))]);
+        assert_eq!(left(set(pair(p, q)), &one), Some(vec![set(pair(p, made))]));
+        assert_eq!(left(link(o, 1, 1, Target::Existing(r)), &one), None);
+        let other = link(o, 1, 0, Target::Existing(r));
+        assert_eq!(left(other.clone(), &one), Some(vec![other.clone()]));
+        let row = |bytes| Op::SetRow { id: Target::Existing(o), row: Row { component: C, instance: 0, bytes } };
+        assert_eq!(
+            left(row([vec![7; 8], pair(p, q)].concat()), &one),
+            Some(vec![row([vec![7; 8], pair(p, made)].concat())])
+        );
+        let remove = Op::RemoveRow { id: Target::Existing(o), component: C, instance: 0, tag: 0 };
+        assert_eq!(left(remove.clone(), &one), None, "the row was written later");
+        // Both elements: nothing of the field is left. A whole field set later holds the links set in it after that.
+        let both = after(vec![link(o, 1, 1, Target::Root), link(o, 1, 0, Target::Existing(r))]);
+        assert_eq!(left(set(pair(p, q)), &both), None);
+        let whole = after(vec![link(o, 1, 0, Target::Existing(r)), set(pair(p, q)), link(o, 1, 1, Target::Root)]);
+        assert_eq!(left(other.clone(), &whole), None);
+        assert_eq!(left(row(vec![7; 40]), &whole), Some(vec![row([vec![7; 8], pair(p, ObjectId::NONE)].concat())]));
+        assert_eq!(left(other, &after(vec![remove])), None);
     }
 
     #[test]

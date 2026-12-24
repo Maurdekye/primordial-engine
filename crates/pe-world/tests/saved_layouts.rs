@@ -9,8 +9,8 @@
 
 use pe_sim::ComponentId;
 use pe_world::components::{
-    Sound, body_kind, file_kind, ids, light_kind, picture_flags, playlist_flags, shape_kind, sound_flags, sound_gen,
-    sound_kind,
+    BlobRef, BuiltinMesh, Sound, blend, body_kind, file_kind, ids, light_kind, picture_flags, playlist_flags,
+    shape_kind, sound_flags, sound_gen, sound_kind, standard_flags,
 };
 use pe_world::content::{Content, ContentError, MAGIC};
 use pe_world::preset::home::{home_on, starter};
@@ -32,12 +32,16 @@ const SESSION_ONLY: [ComponentId; 8] = [
 
 #[test]
 fn a_saved_component_never_changes_its_layout() {
+    let mut changed = Vec::new();
     for l in FORMAT_1.iter().chain(&SINCE_FORMAT_1) {
         let d = saved_desc(ComponentId(l.0))
             .unwrap_or_else(|| panic!("{} is in saves, which would be refused without it", l.1));
         let is = (d.id().0, d.name(), d.size(), d.schema_hash());
-        assert_eq!(*l, is, "a saved component changed under its id (left: frozen; its hash is now {:#x})", is.3);
+        if *l != is {
+            changed.push(format!("{:?}, was {l:?}, is {is:?}, its hash {:#x}", l.1, is.3));
+        }
     }
+    assert!(changed.is_empty(), "saved components changed under their ids: {changed:#?}");
 }
 
 /// Every engine id has a place: saved (and then frozen), session-only, reserved or retired, and
@@ -72,6 +76,12 @@ fn a_numbered_value_keeps_its_meaning() {
     assert_eq!([sound_flags::ENABLED, sound_flags::SPATIAL], [1, 2]);
     assert_eq!([file_kind::OTHER, file_kind::PICTURE, file_kind::SOUND, file_kind::VIDEO], [0, 1, 2, 3]);
     assert_eq!([picture_flags::BOTH_SIDES, playlist_flags::RANDOM_START], [1, 1]);
+    assert_eq!([blend::SOLID, blend::CUTOUT, blend::BLENDED], [0, 1, 2]);
+    assert_eq!([standard_flags::GREEN_DOWN, standard_flags::SHARP, standard_flags::CLAMP], [1, 2, 4]);
+    // A built-in mesh is saved as the reference of its name's bytes.
+    let meshes = [BuiltinMesh::Box, BuiltinMesh::Sphere, BuiltinMesh::Capsule, BuiltinMesh::Flat];
+    let names: [&[u8]; 4] = [b"pe.mesh.box", b"pe.mesh.sphere", b"pe.mesh.capsule", b"pe.mesh.flat"];
+    assert_eq!(meshes.map(BuiltinMesh::blob), names.map(BlobRef::of));
 }
 
 /// The highest values v0.2.0's edits let a saved sound hold. A lower cap would refuse a home that holds one, whole.

@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 
 use glam::DVec2;
+use pe_seams::MemberKey;
 use pe_sim::{Component, ComponentId};
 use pe_world::components::{Body, body_kind, ids};
 use pe_world::content::Content;
@@ -160,8 +161,9 @@ impl List {
         (at, near.looked.get())
     }
 
-    /// Object `n` with everything under it.
-    pub fn subtree(&self, state: &State, n: u64) -> Content {
+    /// Object `n` with everything under it and the materials it is drawn with, as `me` may have it: what
+    /// [`Content::subtree`] gives for the whole home, from what it needs of it.
+    pub fn subtree(&self, state: &State, n: u64, me: Option<MemberKey>) -> Option<Content> {
         let mut some = BTreeSet::new();
         let mut open = vec![n];
         while let Some(n) = open.pop() {
@@ -169,7 +171,10 @@ impl List {
                 open.extend(self.under.get(&n).into_iter().flatten());
             }
         }
-        state.part(&some, |_| true).0
+        // A material somewhere else comes along, unless what it is under is protected.
+        let some = self.with_parents(state.materials_of(&some).into_iter().chain(some));
+        let (content, numbers) = state.part(&some, |_| true);
+        content.subtree(u32::try_from(numbers.iter().position(|x| *x == n)?).ok()?, me)
     }
 }
 

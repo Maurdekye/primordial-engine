@@ -112,6 +112,63 @@ impl ColorSpace {
     }
 }
 
+/// What a link takes (world-model.md 3.6a): the kind of file a blob field names, or the component an object it names
+/// must have. It changes nothing about the stored bytes. [`Self::name`]s are frozen, and a new type is only added.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum LinkType {
+    /// A drawn mesh. A field of it also takes a [`LinkType::CollisionMesh`].
+    Mesh,
+    /// A mesh physics builds, whose bytes every machine needs: only on a `SimBlobRef`.
+    CollisionMesh,
+    Texture2D,
+    Sound,
+    /// Any file.
+    File,
+    /// An object with a `Material`.
+    Material,
+}
+
+impl LinkType {
+    pub const ALL: [LinkType; 6] = [
+        LinkType::Mesh,
+        LinkType::CollisionMesh,
+        LinkType::Texture2D,
+        LinkType::Sound,
+        LinkType::File,
+        LinkType::Material,
+    ];
+
+    /// Its name, as a description's bytes and people have it.
+    pub const fn name(self) -> &'static str {
+        match self {
+            LinkType::Mesh => "Mesh",
+            LinkType::CollisionMesh => "CollisionMesh",
+            LinkType::Texture2D => "Texture2D",
+            LinkType::Sound => "Sound",
+            LinkType::File => "File",
+            LinkType::Material => "Material",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<LinkType> {
+        Self::ALL.into_iter().find(|t| t.name() == name)
+    }
+
+    /// The kind of field that holds such a link.
+    pub fn kind(self) -> FieldKind {
+        match self {
+            LinkType::Mesh | LinkType::Texture2D | LinkType::Sound | LinkType::File => FieldKind::BlobRef,
+            LinkType::CollisionMesh => FieldKind::SimBlobRef,
+            LinkType::Material => FieldKind::ObjectRef,
+        }
+    }
+
+    /// Whether a field of this type takes what a field of type `from` holds.
+    pub fn takes(self, from: LinkType) -> bool {
+        self == from || (self, from) == (LinkType::Mesh, LinkType::CollisionMesh)
+    }
+}
+
 /// One field: `count` elements of `kind` starting at byte `offset` of the row, in `unit`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FieldDesc {
@@ -125,6 +182,10 @@ pub struct FieldDesc {
     /// The colour space, if the field is a colour: only on 3 or 4 `F32` elements, never with a unit. Part of the
     /// description and its hashes, in the high bits of the kind's byte (3.6), so a field without one hashes as before.
     pub color: Option<ColorSpace>,
+    /// What the field takes, if it is a link that says so: only on the kind [`LinkType::kind`] gives. In a world's
+    /// registry and its hash, but not in [`ComponentDesc::schema_hash`]: a saved component keeps its id when a field of
+    /// it gets a type.
+    pub link: Option<LinkType>,
 }
 
 impl FieldDesc {
@@ -137,7 +198,44 @@ impl FieldDesc {
             count,
             unit: String::new(),
             color: None,
+            link: None,
         }
+    }
+
+    /// The same field as a link that takes `link` (checked when the description is built).
+    pub fn with_link(mut self, link: LinkType) -> Self {
+        self.link = Some(link);
+        self
+    }
+
+    /// Whether the field holds links: to objects or to blobs.
+    pub fn is_link(&self) -> bool {
+        matches!(self.kind, FieldKind::ObjectRef | FieldKind::BlobRef | FieldKind::SimBlobRef)
+    }
+
+    /// The one text of a field in a description's bytes (world-model.md 6.6): a link's type, any other field's unit,
+    /// or empty.
+    pub fn note(&self) -> &str {
+        match self.link {
+            Some(link) => link.name(),
+            None => &self.unit,
+        }
+    }
+
+    /// The same field with what [`Self::note`] gave; `None` for a link type this build doesn't know.
+    pub fn with_note(mut self, note: &str) -> Option<Self> {
+        if self.is_link() && !note.is_empty() {
+            self.link = Some(LinkType::from_name(note)?);
+        } else {
+            self.unit = note.to_string();
+        }
+        Some(self)
+    }
+
+    /// Whether a value of field `old` keeps its meaning in this one, wherever each sits: the same name, kind, count,
+    /// unit and link type (world-model.md 7.9).
+    pub fn carries(&self, old: &FieldDesc) -> bool {
+        (&self.name, self.kind, self.count, self.note()) == (&old.name, old.kind, old.count, old.note())
     }
 
     /// The same field as a colour in `space` (checked when the description is built).
@@ -200,6 +298,14 @@ impl ComponentDesc {
             if f.name.starts_with('_') && !f.unit.is_empty() {
                 return bad(format!("padding field {} has a unit", f.name));
             }
+            if f.is_link() && !f.unit.is_empty() {
+                return bad(format!("field {} is a link and has a unit", f.name));
+            }
+            if let Some(l) = f.link
+                && (l.kind() != f.kind || f.name.starts_with('_'))
+            {
+                return bad(format!("field {} can't be a link that takes a {}", f.name, l.name()));
+            }
             if let Err(e) = crate::unit::check_unit(&f.unit) {
                 return bad(format!("field {}: {e}", f.name));
             }
@@ -260,7 +366,8 @@ impl ComponentDesc {
         &self.fields
     }
 
-    /// Hash of the whole description: snapshots record it, and restoring into a different schema fails.
+    /// Hash of the description, less its fields' link types: snapshots record it, and restoring into a different schema
+    /// fails.
     pub fn schema_hash(&self) -> u64 {
         self.schema_hash
     }
@@ -391,6 +498,28 @@ impl Registry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A link's type sits on the kind of field it fits, and gives a component no new schema hash; its text is a
+    /// field's one note, a unit's place.
+    #[test]
+    fn a_link_type_fits_its_field_and_leaves_the_schema_hash() {
+        let one = |f: FieldDesc| ComponentDesc::new(ComponentId(2000), "c", vec![f]);
+        let field = |kind| FieldDesc::new("f", kind, 0, 1);
+        for t in LinkType::ALL {
+            assert_eq!(LinkType::from_name(t.name()), Some(t));
+            let d = one(field(t.kind()).with_link(t)).expect("its own kind");
+            assert_eq!(d.schema_hash(), one(field(t.kind())).unwrap().schema_hash());
+            let f = &d.fields()[0];
+            assert_eq!(field(t.kind()).with_note(f.note()).as_ref(), Some(f));
+            assert!(one(field(FieldKind::U64).with_link(t)).is_err(), "a number");
+        }
+        assert!(one(field(FieldKind::BlobRef).with_link(LinkType::CollisionMesh)).is_err(), "physics may not have it");
+        assert!(one(field(FieldKind::ObjectRef).with_unit("m")).is_err(), "a link has no unit");
+        assert_eq!(field(FieldKind::BlobRef).with_note("Texture5D"), None, "another build's type");
+        assert_eq!(field(FieldKind::F32).with_note("m"), Some(field(FieldKind::F32).with_unit("m")));
+        assert!(LinkType::Mesh.takes(LinkType::CollisionMesh) && !LinkType::CollisionMesh.takes(LinkType::Mesh));
+        assert!(!LinkType::File.takes(LinkType::Sound));
+    }
 
     #[test]
     fn layout_rules() {

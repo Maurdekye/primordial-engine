@@ -194,7 +194,8 @@ The world model has one edit entry with three conflict rules (file 11, 3.2). The
   - **An agent's saved bare name** may become ambiguous later, when a second script declaring the name is attached
     to the object. It then gets the refusal with the qualified forms, never a write to the wrong type.
 - **New objects in a transaction** get a local reference, `"as": "$cube"`, which later ops in the same transaction
-  may use. The result maps each reference to its id and version.
+  may use. The value of a link field may use it in any op, before or after the one that makes the object (5.3). The
+  result maps each reference to its id and version.
 - **Ids of created objects are known before ordering**: an id is BLAKE3 over (the authoring line's id, author key,
   chain id, chain sequence number, index k) (world-model.md 2.1, r9; @engine-architect's S1), so the author's machine and every other
   machine derive the same one. A `Copy` of an n-object subtree takes n consecutive indices in depth-first order.
@@ -508,9 +509,16 @@ field; `add` is `SetRow` (with a row `Version` precondition unless `replace`); `
     A simulation blob (`SimBlobRef`) over 256 B rides in the entry as a carried blob (9.3's 768 KiB limit). A display
     blob over 256 B stays in this machine's store, and the other members fetch it over the Bulk lane (blobs.md). Any
     other value, and any non-null value for a field of more than one blob, is refused `invalid`;
+  - a blob field that says what it takes (`x-link`, 5.6; world-model.md 3.6a) names it in the refusal of any other
+    value;
   - `Name.text` takes the name as a string: `set` renames (its bytes carried inline, at most 255 bytes of UTF-8,
     5.3), and gives a Name to an object without one; a `create`'s `components` may carry `Name` only with the same
     text as its `name`. A name, given either way, is never empty and has no `/`, since paths are made of names (5.1).
+- **Links to objects** (an `ObjectRef` field, world-model.md 3.2) take the object's id (`"o:…"`), as a query shows it,
+  the `$ref` of an object this change makes, or `null`. So one change can make a material and the things that use it, or
+  two objects that name each other. The API sends such a value as one pe-world `SetLink` for each of the field's links,
+  after the op that writes the row; a value with ids only stays a plain field write. Anything else is refused `invalid`,
+  saying what the field takes, and a `$ref` nothing in the change makes `in_change`.
 - **Targets**: `id` takes an id, a path or a `$ref`. Instead of `id`, `set`, `add`, `remove`, `duplicate` and
   `delete` take a `where` selector with a required `max`. The selector is resolved against the base snapshot on this
   machine into explicit ids; the entry carries the ids, never the selector, so every machine applies the same change. More
@@ -622,7 +630,7 @@ One envelope for every refusal, in `apply`'s outcome, in `watch`, and in a dry r
 | `not_found` | An id, path or `$ref` names nothing | The deleting change as `winner`, when known |
 | `ambiguous` | A path matches several objects | `matches` (at most 10) |
 | `invalid` | A value of the wrong type or out of range; an unknown component or field; a read-only field; a cycle; a `duplicate` of a subtree an earlier op of the same change adds to, moves or deletes from; a push past the world's speed-change cap | `field`, `rule` (from the schema), `given`; for a push, `limit_mm_per_s` |
-| `in_change` | An op names a `$ref` this transaction does not create | `ref` |
+| `in_change` | An op, or a link's value, names a `$ref` this transaction does not create | `ref` |
 | `too_many` | A selector matched more than `max` | `count`, `max` |
 | `not_permitted` | The world's permissions; an edit of a field a script's link drives (logic.md 3.7; `details` has `script` and `link`, and the object's `driven` lists such fields); a grab past the most objects one member may hold (`max_claims`), or out of reach; a write to a field restricted to other players (4.2, when built) | `permission`, `role`; for a grab, `limit`; for a restricted field, `field` |
 | `protected` | V1: a protected object, for anyone but its owner (10.4); a script change whose re-key would lose data on objects its author may not edit (world-model.md 7.9) | `owner`, `action`; for a re-key, `objects` (the first 16) and `more` |
@@ -731,12 +739,13 @@ Behaviour:
 - `type` takes a name as a read with no object does (4.3). The answer names a script's type by its full form.
 - With a type: a JSON Schema per field, with `x-` annotations standard validators ignore (gnosarium-ux 3.2):
   `x-unit` (the registry's unit in its canonical spelling, world-model.md 3.6: `m`, `kg/m^3`, `1/s`, `rad`, …; absent
-  for a field without one); `x-sync` (`synced`, or `unsynced` when M2 brings per-player fields; the
+  for a field without one); `x-link` (what a link takes: `Mesh`, `CollisionMesh`, `Texture2D`, `Sound`, `File` or
+  `Material`, world-model.md 3.6a; absent for a link that doesn't say); `x-sync` (`synced`, or `unsynced` when M2 brings per-player fields; the
   inspector marks unsynchronized fields with a shape, Q12); `x-protected` (part of a protection); `x-read-only` (the
   engine writes it; an edit is refused as `invalid`); `x-color` (`linear-srgb`, on a colour field, whose schema is
   a `oneOf` of the forms 4.4 takes).
 - With a template: what it holds.
-- `version` is a hash of the registry, of each script's active version, and of the template list (so `since`
+- `version` is a hash of the registry (what each link takes included), of each script's active version, and of the template list (so `since`
   notices a template added, removed or renamed, and a version's types appearing at its activation, not at its
   commit, which registers them), which is versioned by frame (plan 2.1); a logic edit can add a component type
   (section 7). `schema` with `since: <version>` returns `unchanged` when it matches. A schema change also appears in
@@ -1178,14 +1187,14 @@ through pe-api, so they are never re-sent (placed with @engine-architect).
 - **What it re-sends, in order**: the voided change, then this machine's later API changes that depend on it, in
   their original order (by seq on the member's chain). A later change depends on it by content, not by its refusal
   (@design-reviewer's M2): it names an object the voided change created, or a version `{entry, op}` it wrote, in a
-  target, a precondition, an `Undelete` or an `ObjectRef` field of a row or value. pe-world doesn't check that an
+  target, a precondition, an `Undelete`, an `ObjectRef` field of a row or value, or as what a `SetLink` links to (the
+  object linked to isn't one it edits). pe-world doesn't check that an
   `ObjectRef` names a live object [V: no such check in pe-world's apply], so a change that only stores the id is
   accepted, and only content finds it. Followed transitively, so a change depending on a dependent joins too.
   - **A refused dependent is re-sent**, rewritten (below), after the change it depends on.
   - **An accepted dependent is not re-sent**: it applied, and re-sending would make its creates twice. If it stored
-    a reference to an object the voided change created, a follow-up re-points it: a plain write of just the
-    `ObjectRef` fields that held such a reference, rewritten, each as its own field write, so it overwrites nothing
-    else of the row that another member set since (@design-reviewer's code-review Low 1); under its producer,
+    a reference to an object the voided change created, a follow-up re-points it: one `SetLink` for each link that
+    held such a reference, so it overwrites nothing else of the row, or of the field, that another member set since (@design-reviewer's code-review Low 1); under its producer,
     labelled "Re-point after a re-send: <label>". The
     follow-up goes after the re-send it points at, takes no notice in `mine` (the dependent's own outcome stands),
     and appears in `changes`. It passes the same later-word rule: a reference the author re-set later is not
@@ -1199,7 +1208,8 @@ through pe-api, so they are never re-sent (placed with @engine-architect).
     notice is settled.
 - **The author's later word wins** (@design-reviewer's M1). Before a re-send is queued, each of its ops that this
   machine's later accepted API changes already overwrote is dropped, so a re-send never undoes the same author's
-  later work: a field set later (`SetField` on that field, the whole row, the row removed, the object deleted); a
+  later work: a field set later (`SetField` on that field, the whole row, the row removed, the object deleted); a link
+  set later (any of those, or a `SetLink` of the same element; a field written with several links keeps the others); a
   whole row written later or removed; a `remove` of a row written later; a `reparent` of an object reparented
   later. A row written whole by the re-send whose fields were set later keeps those later values (pe-api patches
   them into the row; it knows each field's place from the schema at submission). If no op is left, nothing is sent
@@ -1219,7 +1229,7 @@ through pe-api, so they are never re-sent (placed with @engine-architect).
   it: an object an earlier change created (its id is derived from that entry's chain, seq and index k, 4.3) becomes
   the same index k of the re-sent entry, and a version `{entry, op}` it wrote becomes the re-sent entry's, at that
   op's place in the re-sent entry (ops the later-word rule dropped move the rest up), in targets, preconditions,
-  `Undelete` and `ObjectRef` fields of rows and values. A version written by an op that was dropped is left as it
+  `Undelete`, `ObjectRef` fields of rows and values, and `SetLink`s. A version written by an op that was dropped is left as it
   was: the author's own later change wrote there instead, so what names it is refused as `stale_version`
   (@design-reviewer's code-review M1). A dependent waits in pe-api until
   the entry before it has its seq, normally the next frame. A dependent is rewritten from its original transaction

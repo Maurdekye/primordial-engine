@@ -1,14 +1,14 @@
 //! Domain content and the home domain (pe-world `content`, `preset::home`; design domain-eng d1, 1.2-1.4): content
 //! round-trips through its bytes and through a world, a home is deterministic, and malformed bytes never panic.
 
-use pe_core::{LineId, MemberKey, Offset, Pos};
+use pe_core::{Frame, LineId, MemberKey, ObjectId, Offset, Pos};
 use pe_sim::{ComponentId, Transform};
-use pe_world::components::{Body, Hand, Name, body_kind};
-use pe_world::content::{Content, ContentError, Item, MAGIC};
-use pe_world::edit::{Actor, MAX_EDIT_BYTES, Target};
+use pe_world::components::{Body, Hand, Name, body_kind, ids};
+use pe_world::content::{Content, ContentError, Item, KeptBack, LeftOut, MAGIC};
+use pe_world::edit::MAX_EDIT_BYTES;
 use pe_world::preset::home::{self, Home, home_on, starter};
 use pe_world::preset::{Preset, Session, find, genesis_line, m1_session_with, plane_names};
-use pe_world::{BlobStore, perm};
+use pe_world::{BlobStore, World, perm};
 
 fn origin() -> Pos {
     Pos::ORIGIN.checked_add(Offset([3.0, 0.0, -2.0])).unwrap()
@@ -20,6 +20,17 @@ fn line() -> LineId {
 
 fn home(content: &Content) -> Home {
     home_on(line(), 5, BlobStore::default(), origin(), content).expect("the home")
+}
+
+/// Puts `c` into `w` at the origin, as world logic, under a chain of its own; what was left out.
+fn put(w: &mut World, c: &Content, frame: Frame) -> Vec<LeftOut> {
+    w.set_member(MemberKey::LOGIC, perm::EDIT);
+    c.place(w, frame, Pos::ORIGIN, &draft(w)).left
+}
+
+fn draft(w: &World) -> pe_world::Draft {
+    let chain = pe_core::ChainId(pe_core::Hash::ZERO);
+    pe_world::Draft { author: MemberKey::LOGIC, line: w.line(), chain, seq: 1 }
 }
 
 fn name_of(c: &Content, item: &Item) -> String {
@@ -162,11 +173,12 @@ fn close(a: [f64; 3], b: [f64; 3]) -> bool {
 #[test]
 fn saving_a_home_and_opening_it_again_keeps_every_object() {
     let first = home(&starter());
-    let saved = Content::from_world(&first.world, &first.world.content_roots(&first.scenery), origin()).unwrap();
+    let saved = Content::from_world(&first.world, &first.world.content_roots(&first.scenery), origin(), None).unwrap();
     assert_eq!(saved.skipped_rows, 0);
     assert_eq!(saved.items.len(), starter().items.len());
     let again = home(&Content::decode(&saved.encode()).unwrap());
-    let resaved = Content::from_world(&again.world, &again.world.content_roots(&again.scenery), origin()).unwrap();
+    let resaved =
+        Content::from_world(&again.world, &again.world.content_roots(&again.scenery), origin(), None).unwrap();
     let (a, b, s) = (summary(&saved), summary(&resaved), summary(&starter()));
     assert_eq!(a.len(), s.len());
     for ((x, y), z) in a.iter().zip(&b).zip(&s) {
@@ -184,7 +196,7 @@ fn saving_a_home_and_opening_it_again_keeps_every_object() {
 fn content_keeps_its_placement_relative_to_the_origin() {
     let first = home(&starter());
     let elsewhere = Pos::ORIGIN.checked_add(Offset([-40.0, 2.0, 11.0])).unwrap();
-    let saved = Content::from_world(&first.world, &first.world.content_roots(&first.scenery), origin()).unwrap();
+    let saved = Content::from_world(&first.world, &first.world.content_roots(&first.scenery), origin(), None).unwrap();
     let moved = home_on(line(), 5, BlobStore::default(), elsewhere, &saved).unwrap();
     for n in [plane_names::BOX, plane_names::STACK] {
         let p = |w: &pe_world::World, o: Pos| {
@@ -216,7 +228,7 @@ fn a_members_hand_is_never_content() {
         .find(|&r| w.store().subtree(r).iter().any(|&x| w.store().has::<Hand>(x)))
         .expect("the member's hands");
     assert!(!w.content_roots(&[]).contains(&hand_root));
-    assert!(matches!(Content::from_world(&w, &[hand_root], origin()), Err(ContentError::MemberObject(_))));
+    assert!(matches!(Content::from_world(&w, &[hand_root], origin(), None), Err(ContentError::MemberObject(_))));
     // Nor is a part of a hand or a body, copied on its own.
     let store = w.store();
     let member = |x: pe_seams::ObjectId| store.has::<Hand>(x) || store.has::<pe_world::components::Player>(x);
@@ -224,7 +236,7 @@ fn a_members_hand_is_never_content() {
         (store.subtree(hand_root).into_iter()).filter(|&x| !member(x) && store.parent(x).is_some_and(member)).collect();
     assert!(!parts.is_empty(), "a hand's or a body's drawn shape");
     for x in parts {
-        let one = Content::object_from_world(&w, x, origin());
+        let one = Content::object_from_world(&w, x, origin(), None);
         assert!(matches!(one, Err(ContentError::MemberObject(_))), "{one:?}");
     }
 }
@@ -253,28 +265,32 @@ fn a_domains_settings_root_is_never_content() {
     }
 }
 
+/// More than one edit holds, all in one folder or each at the top: a saved home has no limit of size (the user: saved
+/// homes always open).
 #[test]
-fn large_content_splits_into_edits_that_each_fit_one_entry() {
-    // Many copies of the starter box, each top-level.
+fn a_home_larger_than_an_edit_opens_whole() {
     let one = starter();
     let bx = one.items[0].clone();
-    let mut c = Content { blobs: one.blobs.clone(), ..Content::default() };
-    for k in 0..3000 {
-        let mut it = bx.clone();
-        let t = Transform::local([(k % 50) as f64 * 0.3, 0.1, -((k / 50) as f64) * 0.3]);
-        let at = it.rows.iter().position(|r| r.0 == ComponentId::TRANSFORM).unwrap();
-        it.rows[at].1 = bytemuck::bytes_of(&t).to_vec();
-        c.items.push(it);
+    for foldered in [false, true] {
+        let mut c = Content { blobs: one.blobs.clone(), ..Content::default() };
+        if foldered {
+            c.items.push(Item { parent: None, rows: vec![(ids::FOLDER, vec![0; 4])] });
+        }
+        for k in 0..6000 {
+            let mut it = bx.clone();
+            let t = Transform::local([(k % 50) as f64 * 0.3, 0.1, -((k / 50) as f64) * 0.3]);
+            let at = it.rows.iter().position(|r| r.0 == ComponentId::TRANSFORM).unwrap();
+            it.rows[at].1 = bytemuck::bytes_of(&t).to_vec();
+            it.parent = foldered.then_some(0);
+            c.items.push(it);
+        }
+        assert!(c.encode().len() > MAX_EDIT_BYTES);
+        let h = home(&c);
+        assert!(h.left.whole(), "{:?}", h.left);
+        let roots = h.world.content_roots(&h.scenery);
+        let all: usize = roots.iter().map(|&r| h.world.store().subtree(r).len()).sum();
+        assert_eq!((roots.len(), all), if foldered { (1, 6001) } else { (6000, 6000) });
     }
-    let w = home(&Content::default()).world;
-    let txs = c
-        .transactions(w.store().registry(), &BlobStore::default(), Target::Root, origin(), Actor::Person, "test")
-        .unwrap();
-    assert!(txs.len() > 1, "{} transaction(s)", txs.len());
-    assert!(txs.iter().all(|t| t.encode().len() <= MAX_EDIT_BYTES));
-    assert_eq!(txs.iter().map(|t| t.ops.len()).sum::<usize>(), 3000);
-    let h = home(&c);
-    assert_eq!(h.world.content_roots(&h.scenery).len(), 3000);
 }
 
 #[test]
@@ -288,13 +304,12 @@ fn the_text_form_round_trips_and_a_subtree_stands_alone() {
     assert_eq!(Content::from_text(&format!("pe1c:{hex}")), Content::decode(first), "format 1's text form too");
     assert!(Content::from_text("pe1c:0").is_err() && Content::from_text("pe1c:zz").is_err());
     assert!(Content::from_text(&text[1..]).is_err(), "no prefix");
-    let reg = home(&Content::default()).world.store().registry().clone();
     let stack_at = c.tops().find(|&t| name_of(&c, &c.items[t as usize]) == plane_names::STACK).unwrap();
-    let stack = c.subtree(stack_at, &reg).unwrap();
+    let stack = c.subtree(stack_at, None).unwrap();
     assert_eq!(stack.tops().count(), 1);
     assert_eq!(stack.items.len(), 1 + plane_names::STACK_BOXES);
     assert_eq!(stack.blobs.len(), 1 + plane_names::STACK_BOXES, "only its own names");
-    assert!(c.subtree(stack_at + 1, &reg).is_none(), "a child is not a top");
+    assert!(c.subtree(stack_at + 1, None).is_none(), "a child is not a top");
 }
 
 #[test]
@@ -332,15 +347,14 @@ fn a_saved_file_keeps_its_chunks() {
     let store = BlobStore::default();
     let n = 2 * CHUNK as usize + 99;
     let (w, id, content) = with_file(&store, n);
-    let c = Content::from_world(&w, &[id], Pos::ORIGIN).expect("saved");
+    let c = Content::from_world(&w, &[id], Pos::ORIGIN, None).expect("saved");
     assert_eq!((c.missing, c.blobs.len()), (0, 5), "its name, its manifest and three chunks");
     let back = Content::decode(&c.encode()).expect("reads back");
     assert_eq!(back, c);
-    let reg = w.store().registry();
-    assert_eq!(back.subtree(0, reg).expect("a top"), c, "alone, with its chunks");
+    assert_eq!(back.subtree(0, None).expect("a top"), c, "alone, with its chunks");
     let elsewhere = BlobStore::default();
-    let actor = Actor::Person;
-    back.transactions(reg, &elsewhere, Target::Root, Pos::ORIGIN, actor, "insert").expect("placed");
+    let mut there = pe_world::World::new(1, elsewhere.clone());
+    assert_eq!(put(&mut there, &back, Frame(0)), []);
     let m = Manifest::of(&elsewhere, &content).expect("its manifest");
     assert_eq!(m.held(&elsewhere), n as u64, "every byte is in the other store");
     let shape = Content::shape_in_world(&w, id).expect("its shape");
@@ -367,14 +381,14 @@ fn a_home_with_a_file_still_downloading_saves() {
     mine.insert(id, Transform::at(Pos::ORIGIN)).expect("placed");
     let row = *w.store().get::<File>(id).unwrap();
     mine.insert(id, row).expect("a file");
-    let c = Content::from_world(&mine, &[id], Pos::ORIGIN).expect("saves");
+    let c = Content::from_world(&mine, &[id], Pos::ORIGIN, None).expect("saves");
     assert_eq!((c.missing, c.blobs.len()), (1, 2), "the manifest and one chunk; the other is still coming");
     let kept = c.items[0].rows.iter().find(|r| r.0 == pe_world::components::ids::FILE).expect("the file's row");
     assert_eq!(kept.1, bytemuck::bytes_of(&row), "it still names the file");
 
     let mesh = pe_world::BlobRef::of(&[5; 300]);
     mine.insert(id, Shape { kind: shape_kind::MESH, mesh, size: [1.0; 3], ..Shape::default() }).expect("a shape");
-    assert_eq!(Content::from_world(&mine, &[id], Pos::ORIGIN), Err(ContentError::MissingBlob(mesh)));
+    assert_eq!(Content::from_world(&mine, &[id], Pos::ORIGIN, None), Err(ContentError::MissingBlob(mesh)));
 }
 
 /// A list's files are all saved, not only the first, and its shape names files whichever slot holds one.
@@ -392,9 +406,9 @@ fn a_playlist_keeps_every_file_s_chunks() {
         (l.clips[k], l.lengths[k]) = (take_in(&mut &song[..], &store).expect("taken in").0, 1_000_000);
     }
     w.insert(id, l).expect("a list");
-    let c = Content::from_world(&w, &[id], Pos::ORIGIN).expect("saved");
+    let c = Content::from_world(&w, &[id], Pos::ORIGIN, None).expect("saved");
     assert_eq!((c.missing, c.blobs.len()), (0, 6), "three manifests and their chunks");
-    assert_eq!(c.subtree(0, w.store().registry()).expect("a top").blobs.len(), 6);
+    assert_eq!(c.subtree(0, None).expect("a top").blobs.len(), 6);
     let shape = Content::shape_in_world(&w, id).expect("its shape");
     assert_eq!((shape.files, shape.blobs.len()), (true, 3));
 }
@@ -407,7 +421,7 @@ fn a_song_that_only_plays_on_is_no_change() {
     let (mut w, id, _) = with_file(&store, 10);
     let p = Playback { position: 0, anchor: 0, duration: 9_000_000, period: 0, playing: 1, _pad: 0 };
     w.insert(id, p).expect("playing");
-    let save = |w: &pe_world::World| Content::from_world(w, &[id], Pos::ORIGIN).expect("saved");
+    let save = |w: &pe_world::World| Content::from_world(w, &[id], Pos::ORIGIN, None).expect("saved");
     let a = save(&w);
     w.set_frame(pe_core::Frame(120));
     let b = save(&w);
@@ -451,21 +465,20 @@ fn one_item_inside_another_is_copied_on_its_own_where_it_stood() {
     b.child(compass, &[], "Lid");
     let c = b.finish();
     assert_eq!(Content::decode(&c.encode()).as_ref(), Ok(&c));
-    let registry = home(&starter()).world.store().registry().clone();
     // Its placement: a quarter turn about y takes local +x to -z, and the folder's scale doubles the offset.
     let p = c.placement(compass).unwrap();
     assert!(near(p.pos, [5.0, 0.0, -2.0]), "{:?}", p.pos);
     assert_eq!((p.chunk, p.scale), ([0; 3], [2.0; 3]));
-    let one = c.subtree_of(compass, &registry).unwrap();
+    let one = c.subtree_of(compass, None).unwrap();
     let names: Vec<String> = one.items.iter().map(|it| name_of(&one, it)).collect();
     assert_eq!(names, ["Compass", "Needle", "Lid"], "it and its subtree, not its sibling");
     assert_eq!(one.items.iter().map(|it| it.parent).collect::<Vec<_>>(), [None, Some(0), Some(0)]);
-    assert_eq!(c.subtree_of(map, &registry).unwrap().items.len(), 1);
+    assert_eq!(c.subtree_of(map, None).unwrap().items.len(), 1);
     let top = one.item_view(0).unwrap();
     assert_eq!(top.transform, p, "standing where it stood");
     assert_eq!(one.item_view(1).unwrap().transform, Transform::local([0.0, 0.1, 0.0]), "its child keeps its own");
-    assert_eq!(c.subtree_of(tools, &registry), c.subtree(tools, &registry));
-    assert_eq!(c.subtree_of(99, &registry), None);
+    assert_eq!(c.subtree_of(tools, None), c.subtree(tools, None));
+    assert_eq!(c.subtree_of(99, None), None);
 }
 
 /// (The domain browsing services, phase 1b) An object that isn't a root is copied out of a world at its world pose:
@@ -479,8 +492,8 @@ fn an_object_under_another_is_copied_out_of_a_world_at_its_world_pose() {
         .into_iter()
         .find_map(|r| w.store().children(r).next().map(|c| (c, r)))
         .expect("a starter object with a part");
-    assert!(matches!(Content::from_world(w, &[part], origin()), Err(ContentError::NotRoot(_))));
-    let one = Content::object_from_world(w, part, origin()).unwrap();
+    assert!(matches!(Content::from_world(w, &[part], origin(), None), Err(ContentError::NotRoot(_))));
+    let one = Content::object_from_world(w, part, origin(), None).unwrap();
     assert_eq!(one.items[0].parent, None);
     assert_eq!(one.items.len(), w.store().subtree(part).len());
     let wt = w.store().world_transform(part).unwrap();
@@ -489,8 +502,8 @@ fn an_object_under_another_is_copied_out_of_a_world_at_its_world_pose() {
     assert_eq!((t.rot, t.scale), (wt.rot, wt.scale));
     // A root's copy is `from_world`'s.
     assert_eq!(
-        Content::object_from_world(w, root, origin()).unwrap(),
-        Content::from_world(w, &[root], origin()).unwrap()
+        Content::object_from_world(w, root, origin(), None).unwrap(),
+        Content::from_world(w, &[root], origin(), None).unwrap()
     );
 }
 
@@ -523,20 +536,19 @@ fn a_song_taken_out_of_a_folder_keeps_its_chunks_and_its_place() {
     let p = Playback { position: 3_000_000, anchor: 0, duration: 9_000_000, period: 0, playing: 1, _pad: 0 };
     w.insert(inside, p).expect("stored playing");
     w.set_frame(pe_core::Frame(600));
-    let reg = w.store().registry().clone();
-    let saved = Content::from_world(&w, &[folder], Pos::ORIGIN).expect("saved");
+    let saved = Content::from_world(&w, &[folder], Pos::ORIGIN, None).expect("saved");
     let saved = Content::decode(&saved.encode()).expect("reads back");
     let place = |c: &Content| {
         let row = c.items[0].rows.iter().find(|r| r.0 == ids::PLAYBACK)?;
         Some(bytemuck::pod_read_unaligned::<Playback>(&row.1))
     };
     for (id, playing) in [(plain, None), (inside, Some(p))] {
-        let live = Content::object_from_world(&w, id, Pos::ORIGIN).expect("taken out of the running home");
+        let live = Content::object_from_world(&w, id, Pos::ORIGIN, None).expect("taken out of the running home");
         let item = saved
             .items
             .iter()
             .position(|it| it.parent.is_some() && it.rows.iter().any(|r| r.0 == ids::PLAYBACK) == playing.is_some());
-        let kept = saved.subtree_of(item.expect("it is saved") as u32, &reg).expect("taken out of the saved one");
+        let kept = saved.subtree_of(item.expect("it is saved") as u32, None).expect("taken out of the saved one");
         for c in [&live, &kept] {
             assert_eq!((c.items.len(), c.missing, c.blobs.len()), (1, 0, 4), "its manifest and three chunks");
             assert_eq!(place(c), playing, "a folder stops time");
@@ -545,6 +557,138 @@ fn a_song_taken_out_of_a_folder_keeps_its_chunks_and_its_place() {
     let mut part = saved.clone();
     let chunk = pe_world::file::Manifest::of(&store, &row.content).unwrap().chunks().next().unwrap();
     part.blobs.remove(&chunk.hash).expect("it was there");
-    assert_eq!(part.subtree_of(1, &reg).expect("still an object").missing, 1);
-    assert_eq!(part.subtree(0, &reg).expect("the folder").missing, 2, "both objects lack it");
+    assert_eq!(part.subtree_of(1, None).expect("still an object").missing, 1);
+    assert_eq!(part.subtree(0, None).expect("the folder").missing, 2, "both objects lack it");
+}
+
+/// Objects by `(id, parent, material link)`, each a renderer, in a world of its own; those in `mats` are materials whose
+/// colour's red is their number.
+fn looks(objects: &[(u128, Option<u128>, u128)], mats: &[u128]) -> World {
+    use pe_world::components::{Material, Renderer, Standard};
+    let mut w = World::new(1, BlobStore::default());
+    pe_world::test_util::register_looks(&mut w);
+    let oid = ObjectId::from_u128;
+    for &(id, parent, to) in objects {
+        w.create(oid(id), parent.map(oid), MemberKey([1; 32]), pe_world::GENESIS).expect("an object");
+        w.insert(oid(id), Transform::IDENTITY).expect("placed");
+        if mats.contains(&id) {
+            w.insert(oid(id), Material::default()).expect("a material");
+            w.insert(oid(id), Standard { color: [id as f32, 0.0, 0.0, 1.0], ..Standard::default() }).expect("inputs");
+        } else {
+            w.insert(oid(id), Renderer { material: oid(to), ..Renderer::default() }).expect("a renderer");
+        }
+    }
+    w
+}
+
+/// The colour's red of the material each renderer of `w` draws with, in id order; `None` for an empty or a dead link.
+fn reds(w: &World) -> Vec<Option<f32>> {
+    use pe_world::components::{Renderer, Standard};
+    let mut all: Vec<_> = w.store().iter::<Renderer>().map(|(_, r)| r.material).collect();
+    all.sort();
+    all.iter().map(|&m| w.store().get::<Standard>(m).map(|s| s.color[0])).collect()
+}
+
+/// Links between saved objects hold wherever the content goes, also to one later in the save or in another object saved
+/// with it, and through bytes, one more content appended, and a top taken on its own.
+#[test]
+fn links_go_with_what_is_saved() {
+    let w = looks(&[(1, None, 3), (2, Some(1), 5), (3, Some(1), 0), (5, None, 0), (6, None, 3)], &[3, 5]);
+    let oid = ObjectId::from_u128;
+    let c = Content::from_world(&w, &[oid(1), oid(5), oid(6)], Pos::ORIGIN, None).expect("saved");
+    assert_eq!((c.items.len(), c.kept_back.len()), (5, 0), "nothing had to come along");
+    let targets = |c: &Content| {
+        (0..c.items.len() as u32).map(|i| c.links_of(i).iter().map(|l| l.3).collect()).collect::<Vec<Vec<u32>>>()
+    };
+    assert_eq!(targets(&c), [vec![2], vec![3], vec![], vec![], vec![2]]);
+    let mut twice = Content::decode(&c.encode()).expect("reads back");
+    assert_eq!(twice, c);
+    twice.append(&c);
+    assert_eq!(targets(&twice)[5..], [vec![7], vec![8], vec![], vec![], vec![7]], "each half links to itself");
+    let mut there = looks(&[], &[]);
+    assert_eq!(put(&mut there, &twice, Frame(0)), []);
+    let mut want = [Some(3.0), Some(5.0), Some(3.0)].repeat(2);
+    let mut got = reds(&there);
+    want.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    got.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    assert_eq!(got, want);
+    // Content that names an item it doesn't have is damaged.
+    let mut bad = c.clone();
+    bad.items.truncate(3);
+    assert_eq!(Content::decode(&bad.encode()), Err(ContentError::Malformed("link")));
+}
+
+/// A material outside what is copied comes along once, whoever uses it: on a new child of the top object, or as an object
+/// of its own beside several. Only the material does, not the object it was on; a link to nothing is emptied.
+#[test]
+fn a_material_outside_comes_along() {
+    let w =
+        looks(&[(1, None, 9), (2, Some(1), 9), (3, Some(1), 77), (4, None, 9), (9, None, 0), (10, Some(9), 0)], &[9]);
+    let oid = ObjectId::from_u128;
+    let live = Content::from_world(&w, &[oid(1)], Pos::ORIGIN, None).expect("copied");
+    let whole = Content::from_world(&w, &[oid(1), oid(4), oid(9)], Pos::ORIGIN, None).expect("saved");
+    let kept = whole.subtree(0, None).expect("the first top");
+    for c in [&live, &kept] {
+        assert_eq!(c.items.len(), 4, "three objects and one material");
+        assert_eq!(c.items[3].parent, Some(0));
+        let rows: Vec<_> = c.items[3].rows.iter().map(|r| r.0).collect();
+        assert_eq!(rows, [ComponentId::TRANSFORM, ids::MATERIAL, ids::STANDARD]);
+        let to: Vec<_> = (0..4).map(|i| c.links_of(i).first().map(|l| l.3)).collect();
+        assert_eq!(to, [Some(3), Some(3), None, None]);
+    }
+    let two = Content::from_world(&w, &[oid(1), oid(4)], Pos::ORIGIN, None).expect("two");
+    assert_eq!((two.items.len(), two.items[4].parent), (5, None), "beside them");
+    assert_eq!(two.links_of(3)[0].3, 4);
+}
+
+/// Someone else's protected material stays behind, and the copy says whose it is; its owner's copy has it.
+#[test]
+fn a_protected_material_comes_along_for_its_owner_only() {
+    use pe_world::components::Protection;
+    let mut w = looks(&[(1, None, 9), (8, None, 0), (9, Some(8), 0)], &[9]);
+    let oid = ObjectId::from_u128;
+    let owner = MemberKey([4; 32]);
+    w.insert(oid(8), Protection { owner }).expect("protected");
+    let text = w.blobs().put(b"Gold");
+    w.insert(oid(9), Name { text }).expect("named");
+    let whole = Content::from_world(&w, &[oid(1), oid(8)], Pos::ORIGIN, None).expect("saved");
+    for (taker, items) in [(None, 1), (Some(MemberKey([5; 32])), 1), (Some(owner), 2)] {
+        let live = Content::from_world(&w, &[oid(1)], Pos::ORIGIN, taker).expect("copied");
+        for c in [live, whole.subtree(0, taker).expect("a top")] {
+            assert_eq!(c.items.len(), items);
+            let back = if items == 1 { vec![KeptBack { name: "Gold".into(), owner }] } else { vec![] };
+            assert_eq!(c.kept_back, back);
+            assert_eq!(c.links_of(0).len(), items - 1, "grey without it");
+        }
+    }
+}
+
+/// One object the world refuses is left out with what is under it. Everything else opens under the id it would have had,
+/// so links worked out before still hold.
+#[test]
+fn a_home_opens_without_what_the_world_refuses() {
+    use pe_world::components::{Light, Material, Standard};
+    let w = looks(&[(1, None, 6), (2, Some(1), 6), (3, Some(2), 6), (4, Some(1), 6), (6, None, 0)], &[6]);
+    let oid = ObjectId::from_u128;
+    let mut c = Content::from_world(&w, &[oid(1), oid(6)], Pos::ORIGIN, None).expect("saved");
+    let mut good = looks(&[], &[]);
+    assert_eq!(put(&mut good, &c, Frame(0)), []);
+    let bad = Light { kind: 99, inner_angle: 1.0, ..Light::default() };
+    c.items[1].rows.push((ids::LIGHT, bytemuck::bytes_of(&bad).to_vec()));
+    c.items[1].rows.sort_by_key(|r| r.0);
+    let mut w = looks(&[], &[]);
+    let left = put(&mut w, &c, Frame(0));
+    assert_eq!(left.iter().map(|l| l.item).collect::<Vec<_>>(), [1], "its child isn't named");
+    assert_eq!(w.store().objects().len(), 3);
+    for id in w.store().objects() {
+        assert!(good.store().exists(id), "the same id as in the whole home");
+    }
+    assert_eq!(reds(&w), [Some(6.0); 2]);
+    // A material the world refuses takes only itself away.
+    let at = c.items[4].rows.iter().position(|r| r.0 == ids::MATERIAL).unwrap();
+    c.items[4].rows[at].1 = bytemuck::bytes_of(&Material { blend: 9, ..Material::default() }).to_vec();
+    let mut w = looks(&[], &[]);
+    assert_eq!(put(&mut w, &c, Frame(0)).len(), 2);
+    assert_eq!(reds(&w), [None; 2]);
+    assert_eq!(w.store().count(<Standard as pe_sim::Component>::ID), 0);
 }
