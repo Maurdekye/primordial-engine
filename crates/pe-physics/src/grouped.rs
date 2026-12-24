@@ -416,6 +416,8 @@ pub struct GroupedImage {
     /// The coupling log as it was when the keyframe was saved, when on (L4's (a); [`crate::CouplingState`]): a
     /// restore of the keyframe puts it back. Not in any digest or hash.
     pub couplings: Option<Arc<crate::coupling::CouplingState>>,
+    /// The lists of whom each object waits for, when on ([`crate::Wait`]). Not in any digest or hash.
+    pub(crate) waits: Option<crate::waits::WaitState>,
     /// The world's own record for the hash of the whole ([`Self::physics_hash`]). `None` off the canonical rules.
     world: Option<Vec<u8>>,
     /// Where the last hash tree of this world's saved states is kept ([`Self::physics_tree`]).
@@ -510,10 +512,23 @@ impl GroupedImage {
             statics: image.statics.clone(),
             groups,
             couplings: None,
+            waits: both_waits(rest.waits.as_ref(), held.iter(), image.waits.as_ref()),
             world: image.world.clone(),
             last_tree: rest.last_tree.clone(),
         })
     }
+}
+
+/// `a`'s lists with `gone`'s taken out and `b`'s put in. `None` where neither has any switched on.
+fn both_waits<'a>(
+    a: Option<&crate::waits::WaitState>,
+    gone: impl Iterator<Item = &'a ObjectId>,
+    b: Option<&crate::waits::WaitState>,
+) -> Option<crate::waits::WaitState> {
+    if a.is_none() && b.is_none() {
+        return None;
+    }
+    Some(a.cloned().unwrap_or_default().replaced(gone, &b.cloned().unwrap_or_default()))
 }
 
 impl PhysicsWorld {
@@ -614,7 +629,7 @@ impl PhysicsWorld {
                 destroy_body(&mut self.world, id);
                 self.anchor = None;
             } else {
-                self.remove_body(name)?;
+                self.remove_quietly(name)?;
             }
         }
         for &name in names {
@@ -789,6 +804,7 @@ impl PhysicsWorld {
             statics: self.statics_now(written)?,
             groups: Groups::default(),
             couplings: None,
+            waits: self.waits.as_ref().map(|w| w.now.clone()),
             world: self.world_part(),
             last_tree: self.last_tree.clone(),
         };
@@ -992,6 +1008,7 @@ impl PhysicsWorld {
         for g in groups {
             self.insert_group(g)?;
         }
+        self.put_waits_of(&all, image.waits.as_ref());
         self.back_to(image);
         self.clear_events();
         self.restart_moves();
@@ -1071,6 +1088,7 @@ impl PhysicsWorld {
         self.back_to(image);
         self.clear_events();
         self.marks_at(image, &image.groups.keys().copied().collect());
+        self.put_waits(image.waits.as_ref());
         self.last_restore = RestoreCounts { put_back: image.groups.values().map(|g| g.members.len()).sum(), left: 0 };
         // A restore of its own: the move log starts over (as restore_keyframe around it does), for any caller.
         self.restart_moves();
@@ -1220,6 +1238,7 @@ impl PhysicsWorld {
         self.contact_caps.clear();
         self.bodies_changed(&[]);
         self.marks_at(image, &leasts);
+        self.put_waits(image.waits.as_ref());
         self.last_restore = RestoreCounts { put_back, left: bodies - put_back };
         Ok(true)
     }
@@ -1373,6 +1392,10 @@ impl PhysicsWorld {
         self.usable()?;
         // Refused before the marks are taken: a refused save changes nothing.
         self.not_parked()?;
+        // No whole image holds what stands still.
+        if self.none_stands().is_err() {
+            return self.save_by_group(prev);
+        }
         if prev.is_some() && (!gate || self.resting_bodies_share() >= min_resting) {
             let prev = match prev {
                 Some(Keyframe::Grouped(g)) => Some(g),
