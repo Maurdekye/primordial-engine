@@ -54,6 +54,14 @@ jobs:
           fi
           rustup toolchain install 2> /dev/null || rustup show
           rustc --version --verbose && cargo --version
+      # They build nothing and take seconds together, so one job is enough.
+      - name: The check scripts' own tests
+        if: matrix.name == 'linux-x64' && matrix.part == 'workspace'
+        run: |
+          python3 -I scripts/test_ci_rows.py
+          python3 -I scripts/release/test_assetscan.py
+          bash scripts/test_publish_allow.sh
+          bash scripts/test_ci_render_driver.sh
       - name: ALSA's development files, to compile pe-app as the kits do, and valgrind, for the test that counts instructions
         if: runner.os == 'Linux' && matrix.part == 'app'
         timeout-minutes: 10

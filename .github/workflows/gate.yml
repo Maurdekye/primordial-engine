@@ -114,7 +114,7 @@ jobs:
         if: runner.os != 'macOS'
         continue-on-error: true
         timeout-minutes: 15
-        run: bash scripts/ci_render_driver.sh
+        run: bash scripts/ci_render_driver.sh --outage-skips
       - name: Tests and clippy, then the digests (scripts/tier2.sh)
         env:
           PE_TIER2_PLATFORM: ${{ matrix.name }}
