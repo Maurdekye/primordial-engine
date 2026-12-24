@@ -1,0 +1,364 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "2636b9201fee8ddebc6b751aecce3a07a0f56fc5",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--locked",
+    "--",
+    "desync::tests::somebody_who_dropped_is_not_out_of_sync",
+    "desync_choice::tests::nobody_takes_the_world_of_somebody_who_dropped",
+    "people_page::tests::joining_from_kin_names_who_may_lose_touch",
+    "sessions_page::tests::leaving_for_another_domain_names_who_may_lose_touch",
+    "sim::tests::who_passes_two_players_messages_on_is_asked_before_leaving",
+    "unlinked::tests::a_connected_pair_raises_a_question_only_after_a_minute",
+    "unlinked::tests::after_a_return_the_question_stands_until_the_two_are_connected",
+    "unlinked::tests::a_report_names_only_others_who_are_here",
+    "unlinked::tests::whoever_comes_back_is_asked_until_somebody_has_what_they_did",
+    "unlinked::tests::whoever_is_still_loading_is_named_by_the_last_who_has_it_all",
+    "unlinked::tests::the_log_says_who_and_why_at_each_change",
+    "unlinked::tests::who_is_cut_off_and_knows_nobody_else_here_is_named",
+    "unlinked::tests::the_warning_names_two_at_most",
+    "--exact"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "5eddccf0d52c88a6d4b82064b9b5aa73272a5702",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--locked",
+    "--",
+    "unlinked::tests::a_connected_pair_raises_a_question_only_after_a_minute",
+    "--exact"
+   ],
+   "fails": [
+    "unlinked::tests::a_connected_pair_raises_a_question_only_after_a_minute"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "9c02b7fe8c7c20c8acc6fcf622a8e5ee0950ac2c",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--locked",
+    "--",
+    "unlinked::tests::after_a_return_the_question_stands_until_the_two_are_connected",
+    "--exact"
+   ],
+   "fails": [
+    "unlinked::tests::after_a_return_the_question_stands_until_the_two_are_connected"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "15fd655e8a8469a13633e39c9b918542e24ab4cc",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--locked",
+    "--",
+    "unlinked::tests::whoever_comes_back_is_asked_until_somebody_has_what_they_did",
+    "--exact"
+   ],
+   "fails": [
+    "unlinked::tests::whoever_comes_back_is_asked_until_somebody_has_what_they_did"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "28fec1426cdaa2df412ec76b2a3912cdae5e1a0a",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--locked",
+    "--",
+    "unlinked::tests::who_is_cut_off_and_knows_nobody_else_here_is_named",
+    "--exact"
+   ],
+   "fails": [
+    "unlinked::tests::who_is_cut_off_and_knows_nobody_else_here_is_named"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "686f23077e364d53a69efb82c8b4242274d86132",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--locked",
+    "--",
+    "unlinked::tests::who_is_cut_off_and_knows_nobody_else_here_is_named",
+    "--exact"
+   ],
+   "fails": [
+    "unlinked::tests::who_is_cut_off_and_knows_nobody_else_here_is_named"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "red 6",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "ef21f2778a389c37f0b0eb1772e6c9af329a77c0",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--locked",
+    "--",
+    "unlinked::tests::whoever_is_still_loading_is_named_by_the_last_who_has_it_all",
+    "--exact"
+   ],
+   "fails": [
+    "unlinked::tests::whoever_is_still_loading_is_named_by_the_last_who_has_it_all"
+   ],
+   "patch": "t7.patch"
+  },
+  {
+   "name": "red 7",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "f39e1668368aa7d25b7d7dd3b2ca9c69e6723f84",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--locked",
+    "--",
+    "unlinked::tests::whoever_is_still_loading_is_named_by_the_last_who_has_it_all",
+    "--exact"
+   ],
+   "fails": [
+    "unlinked::tests::whoever_is_still_loading_is_named_by_the_last_who_has_it_all"
+   ],
+   "patch": "t8.patch"
+  },
+  {
+   "name": "red 8",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "7a3cdc1e21a1e5c4edd688f4466e7f467203ac63",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--locked",
+    "--",
+    "desync::tests::somebody_who_dropped_is_not_out_of_sync",
+    "--exact"
+   ],
+   "fails": [
+    "desync::tests::somebody_who_dropped_is_not_out_of_sync"
+   ],
+   "patch": "t9.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "c4a9526e3bbfde199750609b2d13a59ea7f491b2",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--locked",
+    "--",
+    "menu::tests::a_message_is_written_with_the_in_game_keyboard",
+    "messages::tests::each_message_arrives_once_and_is_confirmed_once_it_is_written",
+    "messages::tests::a_new_series_counts_from_its_beginning",
+    "messages::tests::a_folder_from_a_backup_starts_another_series",
+    "messages::tests::only_a_friend_can_write",
+    "messages::tests::a_message_is_taken_back_only_while_it_never_went_out",
+    "messages::tests::a_block_never_passes_its_limit",
+    "messages::tests::the_newest_are_kept_and_a_damaged_file_is_left_alone",
+    "messages::tests::who_wrote_is_told_without_the_text",
+    "standing::tests::what_a_friend_writes_waits_and_arrives_once",
+    "standing::tests::messages_go_before_cards_when_there_is_too_much_to_say",
+    "talk_page::tests::it_opens_at_the_newest_and_keeps_its_place",
+    "talk_page::tests::it_says_who_can_write",
+    "talk_page::tests::writing_taking_back_and_deleting",
+    "talk_page::tests::a_long_draft_shows_around_the_caret",
+    "--exact"
+   ],
+   "patch": "t10.patch"
+  },
+  {
+   "name": "red 9",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "952a2f3cced1cd94b155a4b4df6bbffd65978ce8",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--locked",
+    "--",
+    "messages::tests::each_message_arrives_once_and_is_confirmed_once_it_is_written",
+    "--exact"
+   ],
+   "fails": [
+    "messages::tests::each_message_arrives_once_and_is_confirmed_once_it_is_written"
+   ],
+   "patch": "t11.patch"
+  },
+  {
+   "name": "red 10",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "386540481af1f7fea2868ffee31549c307d8e062",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--locked",
+    "--",
+    "messages::tests::a_new_series_counts_from_its_beginning",
+    "--exact"
+   ],
+   "fails": [
+    "messages::tests::a_new_series_counts_from_its_beginning"
+   ],
+   "patch": "t12.patch"
+  },
+  {
+   "name": "red 11",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "5d52912dfbecd76c7f58a196ef7c29209e076f9f",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--locked",
+    "--",
+    "messages::tests::only_a_friend_can_write",
+    "--exact"
+   ],
+   "fails": [
+    "messages::tests::only_a_friend_can_write"
+   ],
+   "patch": "t13.patch"
+  },
+  {
+   "name": "red 12",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "0cd39b1a2d62b6044c530d918a4cce251dd105a8",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--locked",
+    "--",
+    "messages::tests::a_folder_from_a_backup_starts_another_series",
+    "--exact"
+   ],
+   "fails": [
+    "messages::tests::a_folder_from_a_backup_starts_another_series"
+   ],
+   "patch": "t14.patch"
+  },
+  {
+   "name": "red 13",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "5de14885f3aad96d307c35d697d2831251f31090",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--locked",
+    "--",
+    "messages::tests::a_message_is_taken_back_only_while_it_never_went_out",
+    "--exact"
+   ],
+   "fails": [
+    "messages::tests::a_message_is_taken_back_only_while_it_never_went_out"
+   ],
+   "patch": "t15.patch"
+  },
+  {
+   "name": "red 14",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "6ab75d11e04872316baefd4392bfb6f2cc4cd416",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--locked",
+    "--",
+    "standing::tests::what_a_friend_writes_waits_and_arrives_once",
+    "--exact"
+   ],
+   "fails": [
+    "standing::tests::what_a_friend_writes_waits_and_arrives_once"
+   ],
+   "patch": "t16.patch"
+  },
+  {
+   "name": "red 15",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "3be561f8a32b9e90fd37caf3301e14d069f38c7b",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--locked",
+    "--",
+    "standing::tests::messages_go_before_cards_when_there_is_too_much_to_say",
+    "--exact"
+   ],
+   "fails": [
+    "standing::tests::messages_go_before_cards_when_there_is_too_much_to_say"
+   ],
+   "patch": "t17.patch"
+  }
+ ]
+}
