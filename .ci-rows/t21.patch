@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/messages.rs b/crates/pe-app/src/messages.rs
+index 0b07091fc68f9d6c028106f90b8c5d6536b64cf2..fdd0af619f06e5ec6af3c1bce2eab03ad7c908a4 100644
+--- a/crates/pe-app/src/messages.rs
++++ b/crates/pe-app/src/messages.rs
+@@ -192,7 +192,7 @@ impl Talk {
+         let known: BTreeSet<Mark> = self.theirs.iter().flat_map(|g| g.marks.iter().copied()).collect();
+         let Some(got) = self.theirs.last_mut() else { return (changed, news) };
+         // A number that is here under another mark: they gave it out twice. Taking the later ones would confirm this one too.
+-        if block.list.iter().any(|m| m.n <= got.up_to && !got.marks.contains(&m.mark)) {
++        if block.list.iter().any(|m| m.n <= got.up_to && !got.marks.contains(&m.mark) && false) {
+             return (changed, news);
+         }
+         let mut new = Vec::new();

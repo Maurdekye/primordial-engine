@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/messages.rs b/crates/pe-app/src/messages.rs
+index 0b07091fc68f9d6c028106f90b8c5d6536b64cf2..8d2083e1cb6c6f9a0aad2a184698c8e44e5f5853 100644
+--- a/crates/pe-app/src/messages.rs
++++ b/crates/pe-app/src/messages.rs
+@@ -52,7 +52,7 @@ const MAGIC: [u8; 4] = *b"PEm1";
+ const HEAD: usize = 4 + 5 * 8;
+ const EACH: usize = 8 + 8 + 8 + 2;
+ /// How many of one person's series are remembered, for a player who writes from two PCs in turn.
+-const SERIES_KEPT: usize = 4;
++const SERIES_KEPT: usize = 1;
+ 
+ type Series = [u8; 8];
+ type Mark = [u8; 8];

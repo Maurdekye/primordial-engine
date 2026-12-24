@@ -49,7 +49,7 @@ pub struct Seen {
     pub groups: Vec<Vec<MemberKey>>,
     /// A world is being taken here.
     pub taking: bool,
-    /// Who the episode's world was last asked of (pe-diverge's `took_from`), in order.
+    /// Who the episode's world was last asked of (pe-diverge's `took_from`), in order, and once it went in whose it was.
     pub took_from: Vec<MemberKey>,
     /// Those whose ask for this machine's world was refused because it was taking (pe-diverge's
     /// `refused_while_taking`): not takers.
@@ -133,8 +133,8 @@ pub struct Tracker {
     /// The member this player chose to take from, until the take ends.
     pressed: Option<MemberKey>,
     phase: Phase,
-    /// Who the take was from (the pressed member; for a take nobody pressed, the members pe-diverge asked), and why,
-    /// when nobody pressed.
+    /// Who the take was from (the pressed member; for a take nobody pressed, the members pe-diverge asked, and at its end
+    /// the one whose world went in), and why, when nobody pressed.
     took_from: Vec<MemberKey>,
     auto_reason: Option<&'static str>,
     /// Members seen taking this machine's world this episode.
@@ -179,6 +179,10 @@ impl Tracker {
             }
         } else if self.phase == Phase::Taking {
             self.phase = Phase::Ended;
+            // Of all those asked, only one gave its world.
+            if self.pressed.is_none() && !seen.took_from.is_empty() {
+                self.took_from.clone_from(&seen.took_from);
+            }
         }
         let ended = matches!(self.phase, Phase::Ended | Phase::Settling);
         if ended && !self.took_from.is_empty() && self.took_from.iter().all(|k| !seen.with.contains(k)) {
@@ -464,6 +468,31 @@ mod tests {
         t.observe(&asked);
         let left = Seen { taking: false, with: vec![B], groups: vec![vec![ME, A], vec![B]], ..Seen::default() };
         assert_eq!(t.observe(&left).0, vec!["This machine took player a1a1a1a1's world."]);
+    }
+
+    /// Two were asked, A out of sync with this machine and B only catching up with it, and B's world went in (found by
+    /// @design-reviewer): B is named alone. If neither gave one, both are. Red with those asked named: "player A and player
+    /// B's world", though A gave nothing.
+    #[test]
+    fn the_end_of_a_take_names_only_the_one_whose_world_went_in() {
+        let asked = Seen {
+            taking: true,
+            with: vec![A],
+            groups: vec![vec![ME], vec![A], vec![B]],
+            took_from: vec![A, B],
+            ..Seen::default()
+        };
+        let mut t = Tracker::default();
+        t.observe(&asked);
+        let went_in = Seen { taking: false, took_from: vec![B], ..asked.clone() };
+        let mut said = t.observe(&went_in).0;
+        said.extend(t.observe(&Seen::default()).0);
+        assert_eq!(said, vec!["This machine took player b2b2b2b2's world."]);
+        let mut t = Tracker::default();
+        t.observe(&asked);
+        let failed = Seen { standing: Some(Standing::TakeFailed), taking: false, ..asked };
+        let said = t.observe(&failed).0;
+        assert_eq!(said, vec!["Couldn't get player a1a1a1a1 and player b2b2b2b2's world. Your worlds still differ."]);
     }
 
     /// A failed take is told with its cause, once per episode however often the automatic retry fails; the button

@@ -1,0 +1,13 @@
+diff --git a/crates/pe-api/src/changes.rs b/crates/pe-api/src/changes.rs
+index 3c160ff74ef37f15c43a989610ead4d886f9b5be..7911452bdd90a68fc52f5608919698ab5bdae656 100644
+--- a/crates/pe-api/src/changes.rs
++++ b/crates/pe-api/src/changes.rs
+@@ -55,7 +55,7 @@ impl Pool {
+     /// The pool of an entry stepped here that this machine didn't submit as a change.
+     fn of(class: Class) -> Pool {
+         match class {
+-            Class::Input => Pool::Inputs,
++            Class::Input => Pool::Others,
+             Class::Edit | Class::Governance | Class::Protocol => Pool::Others,
+         }
+     }

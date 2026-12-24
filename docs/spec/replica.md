@@ -2944,6 +2944,13 @@ elsewhere.
   applies below the donor's import cut. The donor estimates the frames until the time floor reaches
   the first grid frame strictly above T, using the current on-loop window and a minimum wait of one frame.
   Outstanding jobs can delay release. A request without a lower bound still searches for an earlier state.
+  An ask that ends just below the donor's tail, by less than one slot of the kept policy (10 s), gets `NotYet` as well, with
+  the frames until it reaches it: an ask with `at_least` is made again for a newer frame (every take's is, whatever it is for:
+  `Joiner::ask_up_to`; a join's after 10 s), and the tail stays for a slot.
+  Right after a swap the donor keeps only the copy's newest states, about a second of them, and an ask is about that old.
+  Before, that was `Nothing`, a final refusal, and whoever joined again fetched the history from the start instead. Not where
+  something the donor's world lacks holds the bound, nor with no horizon. Test:
+  `an_ask_just_older_than_what_a_swap_left_is_not_yet_and_fits_when_it_says`.
   `RerunStatus::replaced` (S2 v1.36) names the frames the standing line covers, `a..=b`, for a donor's log
   (@api-eng's swap-wait term); `None` while no swap's line stands. It is the hull of the replaced intervals below.
 - **Replaced intervals** (the shallow-deferral ticket; @engine-architect's and @fable-reviewer's reads, 2026-12-17).

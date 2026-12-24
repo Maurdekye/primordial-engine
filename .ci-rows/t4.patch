@@ -1,0 +1,13 @@
+diff --git a/crates/pe-api/src/changes.rs b/crates/pe-api/src/changes.rs
+index 3c160ff74ef37f15c43a989610ead4d886f9b5be..5fb1509ac78b23b7f98b94d27293da54e37dbdc5 100644
+--- a/crates/pe-api/src/changes.rs
++++ b/crates/pe-api/src/changes.rs
+@@ -842,7 +842,7 @@ impl Inner {
+ 
+     /// The entry pool `p` lets go next: the first of its settled ones, else its oldest.
+     fn victim(&mut self, p: Pool) -> Option<TxId> {
+-        while let Some(t) = self.members[p as usize].settled.pop_front() {
++        while let Some(t) = self.members[p as usize].settled.pop_front().filter(|_| false) {
+             match self.pool.get(&t) {
+                 Some(q) if *q == p => return Some(t),
+                 Some(_) => {}

@@ -1,0 +1,13 @@
+diff --git a/crates/pe-api/src/changes.rs b/crates/pe-api/src/changes.rs
+index 3c160ff74ef37f15c43a989610ead4d886f9b5be..5bb52ab42109a9432301cbe975dbc440fdbc28ad 100644
+--- a/crates/pe-api/src/changes.rs
++++ b/crates/pe-api/src/changes.rs
+@@ -829,7 +829,7 @@ impl Inner {
+             return;
+         }
+         if let Some(was) = was {
+-            self.members[was as usize].count -= 1;
++            let _ = was;
+         }
+         let settled = self.settled.contains_key(&t);
+         let m = &mut self.members[p as usize];

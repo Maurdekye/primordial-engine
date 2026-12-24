@@ -1,0 +1,13 @@
+diff --git a/crates/pe-api/src/changes.rs b/crates/pe-api/src/changes.rs
+index 3c160ff74ef37f15c43a989610ead4d886f9b5be..e6d32c15873ccd4ede36c583050205e3380b9d41 100644
+--- a/crates/pe-api/src/changes.rs
++++ b/crates/pe-api/src/changes.rs
+@@ -395,7 +395,7 @@ impl ChangeLog {
+     /// pe-api, on a receipt: where this machine's change sits in agreement, for deciding it against final cuts.
+     pub fn track(&self, change: TxId, chain: ChainId, seq: u64, stamp: Frame, owner: Option<Owner>) {
+         let mut g = self.lock();
+-        g.remember(change, Pool::Own);
++        g.remember(change, Pool::Others);
+         g.coords.insert(change, Coords { chain, seq, stamp, owner: owner.clone() });
+         g.evict();
+         self.feed.push(Arc::new(FeedItem::Submitted { change, frame: stamp, owner }), Instant::now());

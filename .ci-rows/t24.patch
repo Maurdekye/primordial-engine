@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/messages.rs b/crates/pe-app/src/messages.rs
+index 0b07091fc68f9d6c028106f90b8c5d6536b64cf2..8e44a3be51872e51a162dc0b266f02be7d50c97b 100644
+--- a/crates/pe-app/src/messages.rs
++++ b/crates/pe-app/src/messages.rs
+@@ -85,7 +85,7 @@ impl std::fmt::Debug for Message {
+ impl Message {
+     /// Whether it can still be taken back.
+     pub fn held(&self) -> bool {
+-        self.waiting && !self.out
++        self.waiting
+     }
+ 
+     pub fn number(&self) -> u64 {

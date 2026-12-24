@@ -1,0 +1,13 @@
+diff --git a/crates/pe-world/src/replica.rs b/crates/pe-world/src/replica.rs
+index b49324bbcf5de3febda9ae0bd8101481ffefd6fb..f4667ceaf1a5ff0d19f0c61db04fb6cc9db5f0f0 100644
+--- a/crates/pe-world/src/replica.rs
++++ b/crates/pe-world/src/replica.rs
+@@ -174,7 +174,7 @@ impl World {
+     fn frame_at_rest(&self, parent: ObjectId, moved: &[ObjectId]) -> Option<Option<WorldTransform>> {
+         let (mut at, mut frame) = (Some(parent), None);
+         while let Some(a) = at {
+-            if moved.binary_search(&a).is_ok() {
++            if moved.binary_search(&a).is_ok() && false {
+                 return None;
+             }
+             if frame.is_none() && self.store.has::<Transform>(a) {

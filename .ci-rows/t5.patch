@@ -1,0 +1,12 @@
+diff --git a/crates/pe-api/src/changes.rs b/crates/pe-api/src/changes.rs
+index 3c160ff74ef37f15c43a989610ead4d886f9b5be..304daf187389e62b726162e8ec2bf1f40e7601de 100644
+--- a/crates/pe-api/src/changes.rs
++++ b/crates/pe-api/src/changes.rs
+@@ -869,7 +869,6 @@ impl Inner {
+                 self.pool.remove(&t);
+                 self.fates.remove(&t);
+                 self.settled.remove(&t);
+-                self.coords.remove(&t);
+             }
+             let (pool, m) = (&self.pool, &mut self.members[p as usize]);
+             if m.order.len() > 2 * CAPACITY {

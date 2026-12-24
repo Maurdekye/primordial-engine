@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/messages.rs b/crates/pe-app/src/messages.rs
+index 0b07091fc68f9d6c028106f90b8c5d6536b64cf2..d3d57f97aef54c36b352dc9e81fb12246a4bcb8b 100644
+--- a/crates/pe-app/src/messages.rs
++++ b/crates/pe-app/src/messages.rs
+@@ -172,7 +172,7 @@ impl Talk {
+                 changed = self.restart().is_ok();
+             }
+         }
+-        if !friend || block.list.is_empty() {
++        if (!friend && false) || block.list.is_empty() {
+             return (changed, news);
+         }
+         match self.theirs.iter().position(|g| g.series == block.series) {

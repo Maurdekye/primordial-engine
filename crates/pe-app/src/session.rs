@@ -1992,6 +1992,7 @@ fn manage(
     // How long the line about held scripts still shows ([`tell_held`]).
     let mut held_until = None;
     let mut role_news = crate::role_news::RoleNews::default();
+    let mut mail_news = crate::messages::News::default();
     // (A7; C3 (b)) Where this machine last asked to join, offered again if that session removes it.
     let mut last_join: Option<(crate::address::Target, Option<MemberKey>)> = None;
     loop {
@@ -2012,6 +2013,9 @@ fn manage(
         let asks = table.as_ref().filter(|(_, t, me)| t.is_admin(me));
         let asks = asks.and_then(|(r, t, _)| Some(r.ports.as_ref()?.gov.asking().asks(t)));
         role_news.look_asks(&kept.status, asks.unwrap_or_default(), Instant::now());
+        if let Some(s) = crate::standing::installed() {
+            mail_news.look(&kept.status, &s.mail(), Instant::now());
+        }
         let w = match pending.take().or_else(|| later.pop_front()) {
             Some(w) => w,
             // While the menu shows a connected domain as still importing, its list is read again every IMPORT_POLL, so

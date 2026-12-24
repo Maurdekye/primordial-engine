@@ -23,7 +23,7 @@ fn a_ball_pit_run_keeps_its_properties_and_every_member_shows_the_same_poses() {
     // the members' roots to it at those frames (@engine-architect's L3: a digest mismatch would compare none).
     let replay = r.replay();
     assert!(replay.len() >= 6, "the replay has {} roots", replay.len());
-    let compared = pe_harness::props::p2s_compared(&r.run.trace, &replay);
+    let compared = pe_harness::props::p2s_compared(&r.run.trace, &replay, 0);
     assert!(compared >= 6 * cfg.members as usize, "P2s compared {compared} roots");
     for (n, views) in &r.views {
         assert!(views.len() > 100, "member {n} published {} views", views.len());

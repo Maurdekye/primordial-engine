@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index d86445d5d3d0b0787f31b2b37f1cee747eaa4beb..a4b335b0d4390d9e9b2f16b6676080b659c2b620 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -6427,7 +6427,7 @@ impl Sim {
+         let part = Instant::now();
+         self.note_rollback(&report.advance, stepped_before, p, now, &events);
+         self.stats.phases.events_rollback_ns += phases::since(part);
+-        self.stats.recasts = self.agree.counts().recasts;
++        self.stats.recasts = self.agree.stats().recasts;
+         self.stats.join_departures = self.net_hook.as_ref().map_or(0, |h| h.join_departures());
+         self.stats.phases.events_ns += lap(&mut mark);
+         self.beat().enter(stall::sim_phase::DIVERGE);

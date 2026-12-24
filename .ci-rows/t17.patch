@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/messages.rs b/crates/pe-app/src/messages.rs
+index 0b07091fc68f9d6c028106f90b8c5d6536b64cf2..0c2e0feaeec67b61a48db1fc4b6654f511918132 100644
+--- a/crates/pe-app/src/messages.rs
++++ b/crates/pe-app/src/messages.rs
+@@ -566,7 +566,7 @@ impl Mail {
+     /// (`friend`), and those that wait for them, if they added this player (`added_me`). `None` if that is nothing.
+     pub fn block(&self, key: &MemberKey, friend: bool, added_me: bool) -> Option<Vec<u8>> {
+         let s = self.lock();
+-        let t = s.talks.get(key)?.written.as_ref()?;
++        let t = s.talks.get(key).map(|k| k.written.as_ref().unwrap_or(&k.now))?;
+         let got = t.theirs.last().filter(|_| friend);
+         let has = got.map(|g| g.series);
+         let has_up_to = got.map(|g| (g.up_to, g.marks.last().copied().unwrap_or_default())).unwrap_or_default();

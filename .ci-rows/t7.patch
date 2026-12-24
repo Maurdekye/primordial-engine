@@ -1,0 +1,13 @@
+diff --git a/crates/pe-api/src/changes.rs b/crates/pe-api/src/changes.rs
+index 3c160ff74ef37f15c43a989610ead4d886f9b5be..f43dddfc5bd5eb1af43b17c9041d5c6074212ffc 100644
+--- a/crates/pe-api/src/changes.rs
++++ b/crates/pe-api/src/changes.rs
+@@ -723,7 +723,7 @@ impl ChangeLog {
+         let g = self.lock();
+         g.fates
+             .values()
+-            .filter(|f| f.step.as_ref().is_some_and(|s| s.class != Class::Input))
++            .filter(|f| f.step.as_ref().is_some())
+             .filter_map(|f| match g.carrier_of.get(&f.change) {
+                 Some(o) if *o != f.change => None,
+                 Some(o) if g.own.get(o).is_some_and(Own::aliased) => {

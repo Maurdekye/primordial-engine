@@ -1,0 +1,14 @@
+diff --git a/crates/pe-api/src/changes.rs b/crates/pe-api/src/changes.rs
+index 3c160ff74ef37f15c43a989610ead4d886f9b5be..fd1682953642a4f9578a6c743a19638864626845 100644
+--- a/crates/pe-api/src/changes.rs
++++ b/crates/pe-api/src/changes.rs
+@@ -631,7 +631,8 @@ impl ChangeLog {
+     fn settle(g: &mut Inner, t: TxId, included: bool) -> Option<FeedItem> {
+         if g.settled.insert(t, included).is_none() {
+             // One not remembered (voided, and never stepped here) is let go with the others' changes.
+-            let p = g.pool.get(&t).copied().unwrap_or(Pool::Others);
++            g.remember(t, Pool::Others);
++            let p = Pool::Others;
+             g.members[p as usize].settled.push_back(t);
+         }
+         let known = g.coords.contains_key(&t);

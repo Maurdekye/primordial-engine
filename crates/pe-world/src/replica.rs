@@ -1,7 +1,7 @@
 //! The calls pe-replica's `WorldModel` adapter makes on a [`World`] (replica.md 8.1; agreed with @vdw-physics): what the physics reads, what the replica writes back, the settings, and a stand-in root until the
 //! BLAKE3 tree (6) replaces it behind the same call.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use pe_core::commit::Hasher;
@@ -126,14 +126,38 @@ impl World {
         if !refused.is_empty() {
             poses.retain(|(id, ..)| refused.binary_search(id).is_err());
         }
-        // The roots, which nearly all bodies are, in one pass: they have no frame, and may be the others'.
+        // The roots in one pass: they have no frame, and may be the others'.
         let ids: Vec<ObjectId> = poses.iter().map(|&(id, ..)| id).collect();
         let (others, not) = self.store.place_roots(&ids, |k, old| {
             let (_, pos, rot) = poses[k];
             Some(placed(pos, rot, old.scale, None))
         });
         refused.extend(not.into_iter().map(|k| ids[k]));
-        let mut order: Vec<(u32, usize)> = others.into_iter().map(|k| (depth(&self.store, ids[k]), k)).collect();
+        // What stands in a frame that nothing here moves, as whatever lies in a folder does, in a second one: the frame's world
+        // pose is worked out once for all of them.
+        let above = self.store.parents(&others.iter().map(|&k| ids[k]).collect::<Vec<_>>());
+        let mut frames: BTreeMap<ObjectId, Option<Option<WorldTransform>>> = BTreeMap::new();
+        let (mut resting, mut rest) = (Vec::new(), Vec::new());
+        for (k, parent) in others.into_iter().zip(above) {
+            let frame = parent.and_then(|p| *frames.entry(p).or_insert_with(|| self.frame_at_rest(p, &ids)));
+            match frame {
+                Some(frame) => resting.push((k, frame)),
+                None => rest.push(k),
+            }
+        }
+        let at: Vec<ObjectId> = resting.iter().map(|&(k, _)| ids[k]).collect();
+        let not = self.store.place_many(
+            &at,
+            |n| resting[n].1.is_some(),
+            |n, old| {
+                let (k, frame) = &resting[n];
+                let (_, pos, rot) = poses[*k];
+                Some(placed(pos, rot, old.scale, frame.as_ref()))
+            },
+        );
+        refused.extend(not.into_iter().map(|n| at[n]));
+        // What hangs on something that moves too, one by one.
+        let mut order: Vec<(u32, usize)> = rest.into_iter().map(|k| (depth(&self.store, ids[k]), k)).collect();
         order.sort_unstable();
         for (_, k) in order {
             let (id, pos, rot) = poses[k];
@@ -143,6 +167,25 @@ impl World {
         }
         refused.sort_unstable();
         refused
+    }
+
+    /// The frame of what lies right under `parent`, by its world pose: `Some(None)` if it has none, and `None` if one of `moved`
+    /// (in id order) is `parent` or above it, or if the frame's own pose is out of range.
+    fn frame_at_rest(&self, parent: ObjectId, moved: &[ObjectId]) -> Option<Option<WorldTransform>> {
+        let (mut at, mut frame) = (Some(parent), None);
+        while let Some(a) = at {
+            if moved.binary_search(&a).is_ok() {
+                return None;
+            }
+            if frame.is_none() && self.store.has::<Transform>(a) {
+                frame = Some(a);
+            }
+            at = self.store.parent(a);
+        }
+        match frame {
+            Some(f) => self.store.world_transform(f).map(Some),
+            None => Some(None),
+        }
     }
 
     /// Writes `id`'s world pose: converted to a local transform against its frame's world pose, keeping its local

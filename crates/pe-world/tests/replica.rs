@@ -129,6 +129,87 @@ fn write_physics_replaces_every_body_state_and_the_root_covers_the_tables() {
     });
 }
 
+/// Many poses at once are written as one after another, parents first, each against its frame as it then is: bit for bit, with
+/// the same ones refused. Objects lie at the root, in folders with and without a `Transform`, and in frames that move, rest,
+/// are turned or scaled. Red with a frame taken as resting although it moves in the same step.
+#[test]
+fn many_poses_at_once_are_written_as_one_after_another() {
+    let mut x = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut below = move |n: u64| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        (x >> 20) % n
+    };
+    let (mut resting, mut moving, mut not) = (0, 0, 0);
+    for _ in 0..300 {
+        let mut w = World::new(1, BlobStore::default());
+        for n in 1..=30_u128 {
+            let parent = (below(4) > 0 && n > 1).then(|| oid(1 + u128::from(below(n as u64 - 1))));
+            w.create(oid(n), parent, pe_core::MemberKey([1; 32]), pe_world::GENESIS).unwrap();
+            if below(5) == 0 {
+                continue;
+            }
+            let mut size = || [0.5, 1.0, -1.0, 3.0][below(4) as usize];
+            let scale = [size(), size(), size()];
+            let turn = pe_sim::transform::quat_normalize([below(9) as f32, below(9) as f32, 1.0, below(9) as f32]);
+            let t = Transform { scale, rot: turn, ..Transform::local([below(40) as f64 - 20.0, below(9) as f64, 1.0]) };
+            w.insert(oid(n), t).unwrap();
+        }
+        w.maintain_transforms();
+        // Some have no object or no `Transform`, and some places are out of their frame's reach.
+        let mut poses: Vec<(ObjectId, Pos, [f32; 4])> = Vec::new();
+        for n in 1..=32 {
+            if below(3) == 0 {
+                let x = if below(8) == 0 { 1.0e7 } else { below(9000) as f64 / 7.0 };
+                poses.push((oid(n), at(x), [below(5) as f32, 1.0, below(5) as f32, 2.0]));
+            }
+        }
+        let above = |s: &pe_sim::SimStore, id: ObjectId| {
+            std::iter::successors(s.parent(id), |&p| s.parent(p)).collect::<Vec<ObjectId>>()
+        };
+        let mut each = w.clone();
+        let mut order = poses.clone();
+        order.sort_by_key(|&(id, ..)| (above(w.store(), id).len(), id));
+        let mut refused = Vec::new();
+        for (id, pos, rot) in order {
+            let s = each.store();
+            let frame = above(s, id).into_iter().find(|&p| s.has::<Transform>(p));
+            let world = |scale| pe_sim::WorldTransform { pos, rot: pe_sim::transform::quat_normalize(rot), scale };
+            let placed = s.get::<Transform>(id).copied().and_then(|old| {
+                let within = match frame {
+                    Some(f) => Some(s.world_transform(f)?),
+                    None => None,
+                };
+                let t = Transform { scale: old.scale, ..world(old.scale).local_in(within.as_ref()) };
+                t.validate(frame.is_some()).is_ok().then_some(t)
+            });
+            match placed {
+                Some(t) => each.insert(id, t).unwrap(),
+                None => refused.push(id),
+            }
+            if above(w.store(), id).iter().any(|p| poses.iter().any(|(q, ..)| q == p)) {
+                moving += 1;
+            } else {
+                resting += usize::from(w.store().exists(id) && w.store().parent(id).is_some());
+            }
+        }
+        refused.sort_unstable();
+        not += refused.len();
+        assert_eq!(w.write_poses(&poses), refused);
+        let rows = |w: &World| -> Vec<(ObjectId, [u8; size_of::<Transform>()])> {
+            w.store().iter::<Transform>().map(|(id, t)| (id, bytemuck::cast(*t))).collect()
+        };
+        assert_eq!(rows(&w), rows(&each));
+        assert_eq!(w.maintain_transforms(), each.maintain_transforms());
+        assert_eq!((rows(&w), w.root()), (rows(&each), each.root()));
+    }
+    assert!(
+        resting > 500 && moving > 500 && not > 100,
+        "{resting} in frames at rest, {moving} in moving ones, {not} refused"
+    );
+}
+
 #[test]
 fn write_poses_refuses_a_repeated_id_in_any_order() {
     // @chunks-reviewer's Low 1 on f3f64f69: the result must not depend on the order of `poses`.
