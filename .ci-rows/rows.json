@@ -1,0 +1,64 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "8ffe598f4167039bf45dd7da6d0629a30b733592",
+   "args": [
+    "test",
+    "-p",
+    "pe-harness",
+    "--release",
+    "--locked",
+    "--test",
+    "regions_cases",
+    "--",
+    "--ignored",
+    "--test-threads=1",
+    "--nocapture"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "20b20c579ebead086c6166da5e8fc30b4f673f45",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--test",
+    "near",
+    "--release",
+    "--locked",
+    "--",
+    "--nocapture",
+    "--exact",
+    "the_ground_ahead_is_fetched_while_a_portion_is_stepped"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "b00dcef5e484bacd45474ede78e95f0d3b34ed84",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--test",
+    "near",
+    "--release",
+    "--locked",
+    "--",
+    "--nocapture",
+    "--exact",
+    "the_ground_ahead_is_fetched_while_a_portion_is_stepped"
+   ],
+   "patch": "t3.patch"
+  }
+ ]
+}
