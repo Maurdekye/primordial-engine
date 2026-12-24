@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/messages.rs b/crates/pe-app/src/messages.rs
+index 0b07091fc68f9d6c028106f90b8c5d6536b64cf2..c2c9caa11718e2c10178856a6a7a83715e2120cb 100644
+--- a/crates/pe-app/src/messages.rs
++++ b/crates/pe-app/src/messages.rs
+@@ -164,7 +164,7 @@ impl Talk {
+         let (mut changed, mut news) = (false, false);
+         let has = block.has_up_to;
+         if block.has == Some(self.mine) && has != (0, Mark::default()) && has != self.confirmed {
+-            if self.list.iter().any(|m| m.waiting && m.out && (m.n, m.mark) == has) {
++            if self.list.iter().any(|m| m.waiting && m.out && m.n == has.0) {
+                 (self.confirmed, changed) = (has, true);
+                 self.list.iter_mut().filter(|m| m.waiting && m.out && m.n <= has.0).for_each(|m| m.waiting = false);
+             } else {

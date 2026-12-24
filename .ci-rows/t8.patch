@@ -1,0 +1,12 @@
+diff --git a/crates/pe-app/src/standing.rs b/crates/pe-app/src/standing.rs
+index e213d7e6e201bb32cb48ccc8353421dfa92153ed..e2b1686c3720b879f12566ce094df1161570d43d 100644
+--- a/crates/pe-app/src/standing.rs
++++ b/crates/pe-app/src/standing.rs
+@@ -237,6 +237,7 @@ fn run(seed: [u8; 32], presence: &Presence, settings: &Settings, shared: &Shared
+         }
+     }
+     // What was written since the last turn, just before the game was closed.
++    #[cfg(any())]
+     shared.mail.flush();
+ }
+ 

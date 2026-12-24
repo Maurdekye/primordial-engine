@@ -759,6 +759,13 @@ pub trait Agreement: EntrySource + Send {
         None
     }
 
+    /// The pairs of members whose messages this member passes on now, `(from, to)`: `to` asked for it because it doesn't
+    /// hear `from` directly, and takes it back once it does. Only read, for the question before a player leaves. Empty in a
+    /// source that passes nothing on.
+    fn passes_messages_on(&self) -> Vec<(MemberKey, MemberKey)> {
+        Vec::new()
+    }
+
     /// (M3 A8, 1i) What this member knows of the membership of `key`, a present member, for its return from a new game
     /// ([`KnownMembership`]). `None` for a key that is no member, and in a source that doesn't track it.
     fn membership_of(&self, key: MemberKey) -> Option<KnownMembership> {
@@ -819,6 +826,13 @@ pub trait Agreement: EntrySource + Send {
     /// driver waits for it, with a visible bound, before it quits. `true` when there is nothing to wait for.
     fn leave_settled(&self) -> bool {
         true
+    }
+
+    /// Who holds this member's own `chain` up to `seq`, by their receipts, of the members here that it heard within the last
+    /// few seconds. Only read, for the question before a player leaves. Empty in a source without receipts.
+    fn holders_of_mine(&self, chain: ChainId, seq: u64) -> Vec<MemberKey> {
+        let _ = (chain, seq);
+        Vec::new()
     }
 
     /// (S3 v1.32; M3 A8, 1c-2) Close this member's chain: nothing more goes on it, and the next entry submitted is the

@@ -31,7 +31,7 @@ const KEEP: u32 = BASE + 4;
 const REMOVE: u32 = BASE + 5;
 const OPEN: u32 = BASE + 0x100;
 const SLOTS: u32 = 0x1000;
-const _: () = assert!(OPEN + SLOTS <= crate::people_page::BASE);
+const _: () = assert!(OPEN + SLOTS <= crate::roles_page::BASE);
 
 /// How long a line of what a press did stays.
 const SAID: Duration = Duration::from_secs(10);

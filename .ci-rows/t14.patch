@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/unlinked.rs b/crates/pe-app/src/unlinked.rs
+index aeeec6604d753b86d863d7c93d767241140864cc..6b73719619da40c3f46f88f3aafb4014480ae848 100644
+--- a/crates/pe-app/src/unlinked.rs
++++ b/crates/pe-app/src/unlinked.rs
+@@ -212,7 +212,7 @@ impl Watch {
+             return false;
+         }
+         self.had_link = true;
+-        self.mine = self.mine.filter(|(chain, seq)| !(seen.held)(*chain, *seq));
++        self.mine = self.mine.filter(|(_, _)| true);
+         self.mine.is_some()
+     }
+ 

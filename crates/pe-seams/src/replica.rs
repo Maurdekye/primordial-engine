@@ -335,6 +335,15 @@ pub trait EntrySource {
         None
     }
 
+    /// For whoever gives a world to somebody who was let in at `let_in`: what is stamped below it is all here, whoever did it. It is
+    /// [`EntrySource::horizon`] without the members who have shown nothing of theirs since they were let in: who only joins has
+    /// done nothing yet, and holds the horizon at their admission until they have a world (@design-reviewer). Not kept from
+    /// going back. `None` if nobody was let in at that frame, as when a member asks for another world than its own.
+    fn horizon_for_joiner(&self, let_in: Frame) -> Option<Frame> {
+        let _ = let_in;
+        None
+    }
+
     /// (M2 F6, @logic-eng's D item 9) Who holds [`EntrySource::horizon`] still: the present member whose own `H_a` is
     /// the lowest (ties to the lowest key), with h, so pe-app can say "not settling because of <player>". h never goes
     /// back, so that member's own `H_a` may be lower than h; h passes once it rises above.
@@ -923,8 +932,9 @@ pub enum HoldAt {
     /// holds again for each waiter at its own bounds, never answering `NotHeld` for it. Only [`Replica::hold_done`]
     /// gives it, never the inline [`Replica::hold_at`].
     Stale,
-    /// The joiner's requested interval has no grid frame yet or a standing swap temporarily
-    /// excludes every candidate. The donor estimates when to ask again, in frames.
+    /// The joiner's requested interval has no grid frame yet, a standing swap temporarily
+    /// excludes every candidate, or the interval ends just below the oldest state I keep, which a
+    /// newer ask reaches. The donor estimates when to ask again, in frames.
     NotYet { retry_after_frames: u64 },
     /// (S1, tier 2 run 49638189118; @engine-architect, @fable-reviewer) The joiner's requested interval lies above
     /// `from`, and the bound can't pass `from` until a swap or a taken world brings the entries in, however far the

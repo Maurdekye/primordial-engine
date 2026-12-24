@@ -374,7 +374,7 @@ impl NodeConfig {
         // v24: no new setting, but an announcement names the admission it was made under, not only a return
         // (`codec::Heads::back`), and counts only where that is the author's membership.
         // v25: no new setting, but membership is a table of roles (guest rights): `SetStanding`, `GovReport`, `SetMatrix` and
-        // proven claims, new forms of `Admit` and `Return`, and what each does.
+        // proven claims, new forms of `Admit` and `Return`, and what each does; and how long a domain stays open without an admin.
         let mut h = Hasher::new("pe.agree.consensus.v25");
         h.write_u64(frame_tolerance_s.to_bits());
         h.write_u64(*entries_per_frame as u64).write_u64(*extra_per_s as u64);
@@ -6595,6 +6595,16 @@ impl EntrySource for Node {
         h
     }
 
+    fn horizon_for_joiner(&self, let_in: Frame) -> Option<Frame> {
+        let joins = |m: &MemberKey| self.fold.let_in_at(m, let_in) == Some(true);
+        if !self.cfg.members.iter().any(|m| *m != self.me && joins(m)) {
+            return None;
+        }
+        let of = |m: &MemberKey| Some(self.member_horizon(m)).filter(|h| *m == self.me || *h > self.opened_at(m));
+        let low = self.cfg.members.iter().filter_map(of).min()?;
+        Some(self.rejudge_from.map_or(low, |r| low.min(Frame(r.0.saturating_sub(1)))).max(self.horizon()?))
+    }
+
     /// The tail of the replica's history below its floor (S2 v1.15): entries from it on are kept in memory, down to
     /// the time cap (below it, `entries_spilled` will serve them from disk, P2-8).
     fn keep_from(&mut self, tail: Frame) {
@@ -6759,6 +6769,24 @@ impl EntrySource for Node {
 }
 
 impl Agreement for Node {
+    fn passes_messages_on(&self) -> Vec<(MemberKey, MemberKey)> {
+        self.relay_subs.iter().flat_map(|(from, to)| to.iter().map(|t| (*from, *t))).collect()
+    }
+
+    fn holders_of_mine(&self, chain: ChainId, seq: u64) -> Vec<MemberKey> {
+        const HERE_NS: i64 = 3_000_000_000;
+        let key = ChainKey { author: self.me, chain };
+        let holds = |m: &&MemberKey| self.receipts.get(*m).and_then(|r| r.get(&key)).is_some_and(|s| *s >= seq);
+        // A receipt outlives its member's link: one that has dropped since can't pass anything on.
+        self.cfg
+            .members
+            .iter()
+            .filter(|m| **m != self.me && self.silent_ns(m) < HERE_NS)
+            .filter(holds)
+            .copied()
+            .collect()
+    }
+
     fn membership_of(&self, key: MemberKey) -> Option<pe_seams::KnownMembership> {
         let next = self.announced.get(&key).map_or(Frame(0), |(next, _, _)| (*next).min(self.stamp_cap()));
         let known = pe_seams::KnownMembership { opened: self.fold.opening(&key), next };

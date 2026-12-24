@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/messages.rs b/crates/pe-app/src/messages.rs
+index 0b07091fc68f9d6c028106f90b8c5d6536b64cf2..fea66cd32ddb7fdc088361e3d331f7bffe5ee970 100644
+--- a/crates/pe-app/src/messages.rs
++++ b/crates/pe-app/src/messages.rs
+@@ -183,7 +183,7 @@ impl Talk {
+             }
+             None => {
+                 changed = true;
+-                self.theirs.push(Got { series: block.series, up_to: 0, marks: Vec::new() });
++                self.theirs.push(Got { series: block.series, up_to: self.theirs.last().map_or(0, |g| g.up_to), marks: Vec::new() });
+                 if self.theirs.len() > SERIES_KEPT {
+                     self.theirs.remove(0);
+                 }

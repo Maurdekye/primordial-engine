@@ -432,6 +432,23 @@ impl Browser {
         self.domains.lock().unwrap_or_else(|e| e.into_inner()).forget(id);
     }
 
+    /// Recheck the visit before forgetting it. A new admission can reach
+    /// the store before the next listing is published.
+    pub(crate) fn forget_offline_visit(&self, id: crate::domains::DomainId, visit: u64) -> bool {
+        let offline = self.listing.lock().unwrap_or_else(|e| e.into_inner()).domains.iter().any(|d| {
+            d.id == id
+                && d.remembered
+                && d.admitted_unix == Some(visit)
+                && !d.saved_locally
+                && !d.joined_now
+                && d.sessions.is_empty()
+        });
+        if !offline || crate::domains::joined_now().contains(&id) {
+            return false;
+        }
+        self.domains.lock().unwrap_or_else(|e| e.into_inner()).forget_visit(id, visit)
+    }
+
     /// The favourites as saved.
     pub fn favourites(&self) -> Favourites {
         self.favourites.lock().unwrap_or_else(|e| e.into_inner()).clone()

@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/unlinked.rs b/crates/pe-app/src/unlinked.rs
+index aeeec6604d753b86d863d7c93d767241140864cc..a62c1c7905ea07c3b3bb46a2537f837b8d0d8c33 100644
+--- a/crates/pe-app/src/unlinked.rs
++++ b/crates/pe-app/src/unlinked.rs
+@@ -97,7 +97,7 @@ impl Pair {
+         }
+         if passing {
+             self.quiet = None;
+-            return long(&mut self.passing, if self.connected { LOST_S } else { NOT_YET_S });
++            return long(&mut self.passing, NOT_YET_S);
+         }
+         self.passing = None;
+         self.connected |= linked && long(&mut self.quiet, CONNECTED_S);

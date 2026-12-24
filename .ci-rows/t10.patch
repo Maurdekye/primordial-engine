@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/standing.rs b/crates/pe-app/src/standing.rs
+index e213d7e6e201bb32cb48ccc8353421dfa92153ed..212cae2d46041c55c856d2521855754c4e5b3689 100644
+--- a/crates/pe-app/src/standing.rs
++++ b/crates/pe-app/src/standing.rs
+@@ -342,7 +342,7 @@ impl Talk {
+             });
+             // The cards are chosen by where the player is, so they are said for that address only.
+             let ip = at.map(|a| a.ip()).filter(|_| !say.1.is_empty());
+-            let means = (say.0.clone(), block.clone(), say.1.iter().filter_map(|c| meaning(c)).collect(), ip);
++            let means = (say.0.clone(), None, say.1.iter().filter_map(|c| meaning(c)).collect(), ip);
+             if self.said.get(&p.key) != Some(&means) {
+                 let (note, cards) = say;
+                 let anywhere = encode(&fitting(note.clone(), block.clone(), Vec::new()));

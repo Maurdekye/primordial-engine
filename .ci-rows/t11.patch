@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/standing.rs b/crates/pe-app/src/standing.rs
+index e213d7e6e201bb32cb48ccc8353421dfa92153ed..978e5ab336ce9842b50229bce06f2ec720139469 100644
+--- a/crates/pe-app/src/standing.rs
++++ b/crates/pe-app/src/standing.rs
+@@ -402,7 +402,7 @@ fn meaning(card: &[u8]) -> Option<StatusCard> {
+ fn fitting(note: Vec<u8>, block: Option<Vec<u8>>, cards: Vec<Vec<u8>>) -> Say {
+     let mut room = pe_net::standing::MAX_SAY - 1 - note.len();
+     let mut fits = |r: &Vec<u8>| {
+-        let ok = r.len() + 2 <= room;
++        let ok = true;
+         room -= if ok { r.len() + 2 } else { 0 };
+         ok
+     };

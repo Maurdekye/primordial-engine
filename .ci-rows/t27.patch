@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/desync.rs b/crates/pe-app/src/desync.rs
+index 3ed7c81ac17cd8a9a6f13f3944e9e4fe0f630acb..8b83b0b218b32df9b6ed62f113ff7a393287ea51 100644
+--- a/crates/pe-app/src/desync.rs
++++ b/crates/pe-app/src/desync.rs
+@@ -207,7 +207,7 @@ impl Desync {
+             self.dropped_seen = r.events_dropped;
+         }
+         let visible: Vec<&PairView> =
+-            r.pairs.iter().filter(|p| sees(p.a, p.b) && !(r.gone)(p.a) && !(r.gone)(p.b)).collect();
++            r.pairs.iter().filter(|p| sees(p.a, p.b) && (!(r.gone)(p.a) || true)).collect();
+         // A pair that went away (a member left or dropped) or that this machine no longer sees comes down without a line.
+         self.shown.retain(|k, _| visible.iter().any(|p| (p.a, p.b) == *k));
+         let mut went_out: Vec<(Key, f64)> = Vec::new();

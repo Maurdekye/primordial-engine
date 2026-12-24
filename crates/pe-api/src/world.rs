@@ -262,6 +262,10 @@ impl Snapshot for WorldView {
     }
     fn info(&self, id: ObjectId) -> Option<ObjInfo> {
         let i = self.snap.info(id.into())?;
+        let o = id.into();
+        let attached = self.names.attached(&self.snap, o);
+        let shown = |c: &pe_sim::ComponentId| self.names.shown_on(&attached, *c);
+        let on = self.names.on(&self.snap, o);
         Some(ObjInfo {
             id,
             name: i.name.unwrap_or_default(),
@@ -270,12 +274,12 @@ impl Snapshot for WorldView {
             creator: i.creator.into(),
             held_by: i.held_by.map(MemberId::from),
             protected_by: i.protected_by.map(MemberId::from),
-            types: {
-                let id = id.into();
-                let attached = self.names.attached(&self.snap, id);
-                self.names.on(&self.snap, id).into_iter().filter_map(|c| self.names.shown_on(&attached, c)).collect()
-            },
+            off_types: on.iter().filter(|c| self.names.off_alone(&self.snap, o, **c)).filter_map(shown).collect(),
+            types: on.iter().filter_map(shown).collect(),
         })
+    }
+    fn off(&self, id: ObjectId) -> bool {
+        self.snap.off(id.into())
     }
     fn children(&self, id: ObjectId) -> Vec<ObjectId> {
         self.snap.children(id.into()).into_iter().map(ObjectId::from).collect()
@@ -295,9 +299,12 @@ impl Snapshot for WorldView {
         };
         forms.into_iter().filter_map(|k| self.fields(id, &k, frame).map(|f| (k, f))).collect()
     }
-    fn has(&self, info: &ObjInfo, name: &str) -> bool {
+    fn has(&self, info: &ObjInfo, name: &str, disabled: bool) -> bool {
         let id = info.id.into();
-        self.names.resolve_all(name).is_ok_and(|cs| cs.iter().any(|c| self.snap.row_tag_of(id, *c).is_some()))
+        let there = |c: &pe_sim::ComponentId| {
+            self.snap.row_tag_of(id, *c).is_some() && (disabled || !self.names.off_alone(&self.snap, id, *c))
+        };
+        self.names.resolve_all(name).is_ok_and(|cs| cs.iter().any(there))
     }
     fn distance(&self, a: ObjectId, b: &ObjRef) -> Option<f64> {
         let other: pe_core::ObjectId = match b.0.as_str() {

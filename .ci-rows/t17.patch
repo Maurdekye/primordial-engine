@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/unlinked.rs b/crates/pe-app/src/unlinked.rs
+index aeeec6604d753b86d863d7c93d767241140864cc..d043df75fee44bbe47acc8a3839425b7e87b1a4e 100644
+--- a/crates/pe-app/src/unlinked.rs
++++ b/crates/pe-app/src/unlinked.rs
+@@ -238,7 +238,7 @@ fn left_loading(others: &[MemberKey], seen: &Seen<'_>) -> Vec<MemberKey> {
+         return Vec::new();
+     }
+     let here: Vec<MemberKey> = others.iter().copied().filter(|k| seen.linked.contains(k)).collect();
+-    if here.iter().all(|k| seen.loading.contains(k)) { here } else { Vec::new() }
++    if here.iter().all(|k| seen.loading.contains(k)) { Vec::new() } else { Vec::new() }
+ }
+ 
+ /// The log's line, to count from how often the question would come up, and why.

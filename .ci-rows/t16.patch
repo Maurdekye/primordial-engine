@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/unlinked.rs b/crates/pe-app/src/unlinked.rs
+index aeeec6604d753b86d863d7c93d767241140864cc..936fe49139f6fbbd0a7db56a19158bb2aa69d293 100644
+--- a/crates/pe-app/src/unlinked.rs
++++ b/crates/pe-app/src/unlinked.rs
+@@ -38,7 +38,7 @@ pub const CONNECTED_S: f64 = 20.0;
+ 
+ /// Somebody cut off counts from this long after they were said to have dropped, seconds, and until this long after.
+ pub const CUT_OFF_S: f64 = 10.0;
+-pub const WAITED_S: f64 = 600.0;
++pub const WAITED_S: f64 = 6000.0;
+ 
+ /// The pairs are looked at this often, seconds: every time above is far longer, and the pairs grow with the square of the
+ /// players (@chunks-reviewer).
