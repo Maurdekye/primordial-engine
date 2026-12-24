@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/join.rs b/crates/pe-app/src/join.rs
+index 660cdd7b469413d334bc6882c53d03b962ee7ec0..35b8a290297aa0c1d22895d6675113474aa6c6f8 100644
+--- a/crates/pe-app/src/join.rs
++++ b/crates/pe-app/src/join.rs
+@@ -1443,7 +1443,7 @@ impl Inviter {
+                     // scripts went with the link they were sent on, so they go again: a joiner still building sends
+                     // no `JoinReady` without them, and the join would stand until `T_join`.
+                     if let Some(j) = self.builders.get_mut(&peer) {
+-                        (j.sent, j.batch) = (None, 0);
++                        let _ = j;
+                     }
+                     self.welcome(peer, now);
+                 }
