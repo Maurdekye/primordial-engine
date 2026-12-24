@@ -83,7 +83,8 @@ fn a_system_waits_only_for_fields_it_uses() {
     let m = decoded(&[], &[WAIT]).unwrap();
     let when = |c: &str, f: &[u32]| (c.to_string(), manifest::Fields::List(f.to_vec()));
     assert_eq!(m.systems[0].when, [when("Health", &[0]), when("Bar", &[1])]);
-    assert_eq!(m.components.last().unwrap().name, pe_world::script::MARKS_NAME);
+    let kept: Vec<_> = m.components.iter().rev().take(2).map(|c| c.name.as_str()).collect();
+    assert_eq!(kept, [pe_world::script::STOPS_NAME, pe_world::script::MARKS_NAME]);
     let refused = |s: SystemInfo, why: &str| {
         let e = decoded(&[], &[s]).unwrap_err();
         assert!(e.contains(why), "{e}");
@@ -125,7 +126,7 @@ fn every_context_comes_back_as_it_was_declared() {
     assert_eq!(m.uses, [manifest::Use { alias: "door".into(), asset: [7; 32] }]);
     assert_eq!(m.components[2].name, "door.Health");
     let own: Vec<bool> = m.components.iter().map(|c| manifest::is_own(&c.name)).collect();
-    assert_eq!(own, [true, true, false, true], "another script's component is not registered with this one");
+    assert_eq!(own, [true, true, false, true, true], "another script's component is not registered with this one");
     // The link's mark has a component nobody declared.
     assert_eq!(m.components[3].name, pe_world::script::MARKS_NAME);
     assert_eq!(m.components[3].fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["follow"]);

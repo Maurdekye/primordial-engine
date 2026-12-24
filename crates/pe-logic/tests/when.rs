@@ -13,7 +13,8 @@ use pe_sdk::layout::Stage;
 use pe_sim::{ComponentDesc, ComponentId, SimStore, Transform};
 
 const TAG: ComponentId = ComponentId(ComponentId::FIRST_USER + 1);
-const NAMES: [&str; 10] = ["Bell", "Rung", "Climb", "Pair", "Seen", "Cell", "Pop", "Grown", "Load", "pe.marks"];
+const NAMES: [&str; 11] =
+    ["Bell", "Rung", "Climb", "Pair", "Seen", "Cell", "Pop", "Grown", "Load", "pe.marks", "pe.stopped"];
 const ENGINE: &[EngineComponent<'static>] =
     &[EngineComponent { name: "pe.Transform", id: ComponentId::TRANSFORM, scripts_may_write: true }];
 
@@ -124,7 +125,7 @@ impl Machine {
     fn reports(&mut self, f: u64) -> [StageReport; 2] {
         let r = self.stages(f);
         assert!(r.iter().all(|r| r.looks_missed == 0), "frame {f}: a look had left an object out");
-        assert!(r.iter().all(|r| r.faults.is_empty()), "frame {f}: {:?} {:?}", r[0].faults, r[1].faults);
+        assert!(r.iter().all(|r| r.failures().is_empty()), "frame {f}: {:?} {:?}", r[0].failures(), r[1].failures());
         r
     }
 
@@ -318,6 +319,41 @@ fn a_run_sees_others_as_they_were_before_the_pass() {
     });
 }
 
+/// Many it is due on fail in one step, whether they panic or ask for what can't be done: it stops on those, and what it
+/// does on the others in that step stays. Red: a command that fails is nobody's in particular.
+#[test]
+fn a_waiting_system_stops_only_on_the_objects_it_fails_on() {
+    big_stack(|| {
+        for panics in [true, false] {
+            let mut m = Machine::new(RunSettings::default());
+            let all: Vec<_> = (0..12).map(|_| m.object(&[("Pop", &[0])])).collect();
+            m.frame(1);
+            let (good, bad): (Vec<_>, Vec<_>) = all.iter().partition(|o| o.to_u128() % 6 == 0);
+            for &o in &all {
+                m.set("Pop", o, &[if panics && bad.contains(&o) { 666 } else { 5 }]);
+            }
+            if !panics {
+                // The object each would make is there already.
+                for &o in &bad {
+                    m.store.create(ObjectId::spawned(LineId::origin(), o, Frame(2), 0)).unwrap();
+                }
+            }
+            let mut j = m.joiner();
+            let (r, there) = (m.stages(2), j.stages(2));
+            assert_eq!((r[0].stops.clone(), m.hash()), (there[0].stops.clone(), j.hash()));
+            assert!(r.iter().all(|r| r.faults.is_empty()), "{:?}", r[0].faults);
+            assert_eq!(r[0].stops.iter().map(|s| s.object).collect::<BTreeSet<_>>(), bad.iter().copied().collect());
+            assert_eq!(r[0].created.iter().map(|c| c.1).collect::<Vec<_>>(), good);
+            for &o in &all {
+                m.set("Pop", o, &[6]);
+            }
+            let r = m.stages(3);
+            assert!(r[0].failures().is_empty(), "{:?}", r[0].failures());
+            assert_eq!(r[0].created.iter().map(|c| c.1).collect::<Vec<_>>(), good, "it rests on the others");
+        }
+    });
+}
+
 #[test]
 fn a_command_of_a_run_happens() {
     big_stack(|| {
@@ -422,7 +458,7 @@ fn what_heavy_systems_use_beyond_their_turns_can_stop_their_script() {
             m.set("Load", o, &[1, spins]);
             let r = m.stages(2);
             let used = (r[1].work + r[1].turns, r.iter().map(|r| r.fuel).sum::<u64>());
-            (used, r.into_iter().flat_map(|r| r.faults).collect::<Vec<_>>())
+            (used, r.into_iter().flat_map(|r| r.failures()).collect::<Vec<_>>())
         };
         const STEP: u64 = 8_000_000;
         let settings = RunSettings { fuel_per_step: STEP, ..Default::default() };

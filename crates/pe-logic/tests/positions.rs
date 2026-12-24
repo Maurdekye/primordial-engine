@@ -210,7 +210,7 @@ fn the_sdk_pos_in_wasm_gives_pe_cores_bytes() {
             cases.push((o, a, b, d));
         }
         let (pre, _) = w.frame(1);
-        assert!(pre.faults.is_empty(), "{:?}", pre.faults);
+        assert!(pre.failures().is_empty(), "{:?}", pre.failures());
         let (mut ok, mut refused) = (0, 0);
         for (o, a, b, d) in cases {
             let row = w.row("PosCase", o);
@@ -258,7 +258,7 @@ fn cells_and_blends_in_wasm_give_pe_cores_values() {
             cases.push((o, a, b));
         }
         let (pre, _) = w.frame(1);
-        assert!(pre.faults.is_empty(), "{:?}", pre.faults);
+        assert!(pre.failures().is_empty(), "{:?}", pre.failures());
         let mut in_range = [0u32; 3];
         for (o, a, b) in cases {
             let row = w.row("More", o);
@@ -325,7 +325,7 @@ fn pose_is_the_composed_world_transform_and_place_follows_the_hierarchy() {
         w.store.set_parent(grand, Some(child), None).unwrap();
 
         let (pre, post) = w.frame(1);
-        assert!(pre.faults.is_empty() && post.faults.is_empty(), "{pre:?} {post:?}");
+        assert!(pre.failures().is_empty() && post.failures().is_empty(), "{pre:?} {post:?}");
         for (o, root_flag) in [(root, 1u32), (child, 0), (grand, 0)] {
             let row = w.row("Where", o);
             let world = w.store.world_transform(o).unwrap();
@@ -366,7 +366,7 @@ fn pose_in_the_stage_that_moved_the_object_is_the_new_pose() {
         w.store.insert(o, transform([5, 0, 0], [1.0, 1.0, 1.0], [0.0, 0.0, 0.0, 1.0], [1.0; 3])).unwrap();
         for f in 1..=3 {
             let (pre, post) = w.frame(f);
-            assert!(pre.faults.is_empty() && post.faults.is_empty(), "{pre:?} {post:?}");
+            assert!(pre.failures().is_empty() && post.failures().is_empty(), "{pre:?} {post:?}");
             let now = w.store.world_transform(o).unwrap().pos;
             assert_eq!(&w.row("Seen", o)[..], &pose::pos_row(now), "frame {f}");
         }
@@ -393,9 +393,9 @@ fn the_trapping_add_faults_the_call_the_same_way_every_time() {
             row.extend_from_slice(&0u32.to_le_bytes());
             let o = w.object(1, &[("Far", row.clone())]);
             let (pre, _) = w.frame(1);
-            assert_eq!(pre.faults.len(), 1, "{pre:?}");
+            assert_eq!(pre.failures().len(), 1, "{pre:?}");
             assert_eq!(w.row("Far", o), row, "a faulted call writes nothing");
-            faults.push((pre.faults[0].system.clone(), pre.faults[0].fault.clone()));
+            faults.push((pre.failures()[0].system.clone(), pre.failures()[0].fault.clone()));
         }
         assert_eq!(faults[0], faults[1]);
         assert_eq!(faults[0].0, "overflow");
@@ -512,7 +512,7 @@ fn a_pose_reader_reports_its_objects_ancestors_as_reads() {
         w.store.insert(lone, at([5.0, 0.0, 0.0])).unwrap();
 
         let (pre, post) = w.frame(1);
-        assert!(pre.faults.is_empty() && post.faults.is_empty(), "{pre:?} {post:?}");
+        assert!(pre.failures().is_empty() && post.failures().is_empty(), "{pre:?} {post:?}");
         let touch =
             |reads: Vec<ObjectId>| vec![Touch { script: KEY, reads_other: false, touched: vec![a, lone], reads }];
         // `walk` binds Where and Transform; `locate` binds pe.Pose too.
@@ -546,7 +546,7 @@ fn nearby_reads_the_system_snapshot_in_distance_then_id_order() {
         w.store.insert_raw(target, centre, &100u32.to_le_bytes()).unwrap();
         let start = w.store.clone();
         let (pre, _) = w.frame(1);
-        assert!(pre.faults.is_empty(), "{:?}", pre.faults);
+        assert!(pre.failures().is_empty(), "{:?}", pre.failures());
         let first = w.row("Nearby", centre);
         let word = |offset: usize| u64::from_le_bytes(first[offset..offset + 8].try_into().unwrap());
         assert_eq!([word(8), word(24)], [2, 3]);
@@ -557,7 +557,7 @@ fn nearby_reads_the_system_snapshot_in_distance_then_id_order() {
         assert_eq!((int(56), int(60), int(68)), (2, 30, 1));
         w.store = start.clone();
         let (replay, _) = w.frame(1);
-        assert!(replay.faults.is_empty(), "{:?}", replay.faults);
+        assert!(replay.failures().is_empty(), "{:?}", replay.failures());
         assert_eq!(w.row("Nearby", centre), first);
 
         w.store = start;
@@ -565,7 +565,7 @@ fn nearby_reads_the_system_snapshot_in_distance_then_id_order() {
             assert!(w.store.remove_raw(target, ObjectId::from_u128(id)).unwrap());
         }
         let (boundary, _) = w.frame(1);
-        assert!(boundary.faults.is_empty(), "{:?}", boundary.faults);
+        assert!(boundary.failures().is_empty(), "{:?}", boundary.failures());
         let row = w.row("Nearby", centre);
         assert_eq!(u32::from_le_bytes(row[56..60].try_into().unwrap()), 1);
         assert_eq!(u64::from_le_bytes(row[8..16].try_into().unwrap()), 1);
@@ -593,7 +593,7 @@ fn a_script_reads_a_player_and_the_players_hand() {
         request[24..32].copy_from_slice(&20u64.to_le_bytes());
         let reader = w.object(30, &[("HandRead", request)]);
         let (pre, _) = w.frame(1);
-        assert!(pre.faults.is_empty(), "{:?}", pre.faults);
+        assert!(pre.failures().is_empty(), "{:?}", pre.failures());
         let row = w.row("HandRead", reader);
         assert_eq!(f32s(&row[32..36]), [0.75]);
         assert_eq!(u32::from_le_bytes(row[36..40].try_into().unwrap()), 1);
@@ -619,8 +619,11 @@ fn a_search_charges_the_shared_fuel_budget_for_the_objects_near() {
         let snapshot = w.store.clone();
         for _ in 0..2 {
             let (pre, _) = w.frame(1);
-            assert_eq!(pre.faults.len(), 1, "what is near is paid for");
-            assert_eq!(pre.faults[0].fault, Fault::HostFuel { budget, cost: 48, operation: "query_near candidates" });
+            assert_eq!(pre.failures().len(), 1, "what is near is paid for");
+            assert_eq!(
+                pre.failures()[0].fault,
+                Fault::HostFuel { budget, cost: 48, operation: "query_near candidates" }
+            );
             assert_eq!(w.row("Nearby", centre), request, "a fuel fault discards the write");
             w.store = snapshot.clone();
         }
@@ -651,7 +654,7 @@ fn objects_elsewhere_cost_a_script_nothing() {
                 w.store.insert(o, Transform::at(pos([2, 0, 0], [0.0; 3]))).unwrap();
             }
             let (pre, post) = w.frame(1);
-            assert!(pre.faults.is_empty() && post.faults.is_empty(), "{pre:?} {post:?}");
+            assert!(pre.failures().is_empty() && post.failures().is_empty(), "{pre:?} {post:?}");
             [pre, post].map(|r| (r.join_steps, r.fuel, r.copied_in))
         };
         assert_eq!(run(3_000), run(0));
@@ -672,8 +675,8 @@ fn proximity_rejects_an_invalid_radius_and_an_undeclared_read() {
             let centre = w.object(1, &[("Nearby", request.clone())]);
             w.store.insert(centre, Transform::at(Pos::ORIGIN)).unwrap();
             let (pre, _) = w.frame(1);
-            assert_eq!(pre.faults.len(), 1, "radius {radius}");
-            assert_eq!(pre.faults[0].fault, fault);
+            assert_eq!(pre.failures().len(), 1, "radius {radius}");
+            assert_eq!(pre.failures()[0].fault, fault);
             assert_eq!(w.row("Nearby", centre), request);
         }
     });

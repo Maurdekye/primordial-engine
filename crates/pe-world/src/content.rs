@@ -46,6 +46,7 @@ use crate::inline;
 use crate::links::{links, relink, typed};
 use crate::saved::{content_desc, format_1_hash, is_settings, saved_desc};
 use crate::saved_scripts::Scripts;
+use crate::script::is_kept_for_it;
 use crate::templates::playback_at;
 use crate::world::World;
 
@@ -1224,7 +1225,8 @@ impl World {
 pub(crate) type Rows = Vec<(ComponentId, Vec<u8>)>;
 
 /// The rows of one object as content has them, in ascending component order, and how many a script's component has, which
-/// content doesn't keep yet. `top`: it stands at the top, its place relative to that origin.
+/// content doesn't keep yet. What the runner keeps for a script ([`is_kept_for_it`]) is no loss and isn't counted. `top`:
+/// it stands at the top, its place relative to that origin.
 pub(crate) fn object_rows(world: &World, x: ObjectId, top: Option<Pos>) -> Result<(Rows, usize), ContentError> {
     let store = world.store();
     let (mut rows, mut skipped) = (Vec::new(), 0);
@@ -1232,7 +1234,7 @@ pub(crate) fn object_rows(world: &World, x: ObjectId, top: Option<Pos>) -> Resul
         let id = desc.id();
         let Some(row) = store.get_raw(id, x) else { continue };
         if id.0 >= ComponentId::FIRST_USER {
-            skipped += 1;
+            skipped += usize::from(!is_kept_for_it(desc.name()));
             continue;
         }
         let row = match top {

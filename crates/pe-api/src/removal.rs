@@ -8,7 +8,7 @@ use pe_seams::Version;
 use pe_seams::replica::OrderInputs;
 use pe_seams::world_api::{ObjectBrief, ObjectList, ScriptRemoval, ScriptUse};
 use pe_world::WorldSnapshot;
-use pe_world::script::{AssetId, MARKS_NAME, TAG_NAME};
+use pe_world::script::{AssetId, TAG_NAME, is_kept_for_it};
 
 use crate::builds::Builds;
 
@@ -16,7 +16,7 @@ use crate::builds::Builds;
 pub fn script_name(snap: &WorldSnapshot, a: &AssetId) -> String {
     let of = |ids: &[pe_sim::ComponentId]| {
         let names = ids.iter().filter_map(|&c| snap.component_desc(c)).map(|d| d.name().to_string());
-        names.filter(|n| n != TAG_NAME && n != MARKS_NAME).collect::<Vec<_>>()
+        names.filter(|n| n != TAG_NAME && !is_kept_for_it(n)).collect::<Vec<_>>()
     };
     let running = snap.modules().get(a).map(|m| of(&m.components));
     let idle = || snap.idle_scripts().get(a).map(|i| of(&i.components));

@@ -12,8 +12,8 @@ use pe_world::edit::{Actor, AssetTarget, Op, Row, Target, Transaction};
 use pe_world::preset::home::{Home, home_on};
 use pe_world::savelog;
 use pe_world::script::{
-    IdleScript, MARKS_NAME, MAX_REKEY_ROWS, MAX_SCRIPTS, ModuleRow, Ran, TAG_NAME, attest_window, pack_source, quorum,
-    script_component_id, tag_desc,
+    IdleScript, MARKS_NAME, MAX_REKEY_ROWS, MAX_SCRIPTS, ModuleRow, Ran, STOPS_NAME, TAG_NAME, attest_window,
+    pack_source, quorum, script_component_id, tag_desc,
 };
 use pe_world::tree::table;
 use pe_world::{
@@ -369,15 +369,64 @@ fn a_links_marks_are_not_edited_copied_or_missed() {
     assert_eq!(rekeyed(&end).losses, vec![]);
 }
 
+/// Where source version `src` is marked as stopped on an object (logic.md 3.6).
+fn stops(src: u8) -> ComponentDesc {
+    let field = |name, kind, at| FieldDesc::new(name, kind, at, 1);
+    let fields =
+        vec![field("step", FieldKind::U64, 0), field("fault", FieldKind::U32, 8), field("system", FieldKind::U32, 12)];
+    let id = script_component_id(&v_of(src), STOPS_NAME, fields.clone()).unwrap();
+    ComponentDesc::new(id, STOPS_NAME, fields).unwrap()
+}
+
+/// That a script is stopped on an object goes into no copy of it and into no save. Red: a mark is a row like any other.
+#[test]
+fn a_stop_is_neither_copied_nor_saved() {
+    let mut f = fx();
+    ok(&land(&mut f, false, &with(first(1, 1), stops(1))).0);
+    ok(&run(&mut f.w, &mut f.a, &tx(vec![set(LAMP, tag(1), vec![]), set(LAMP, blink(1).id(), f32s(&[2.0, 0.5]))])));
+    f.w.insert(oid(LAMP), SimSize { metres: 1.0 }).unwrap();
+    let save = |w: &World| Content::whole(w, &[oid(LAMP)], Pos::ORIGIN, None).unwrap();
+    let before = save(&f.w);
+    f.w.logic_stage(|store, _, _, _, _| store.insert_raw(stops(1).id(), oid(LAMP), &[7; 16]).unwrap());
+    assert_eq!(save(&f.w), before);
+
+    let copy = Op::Copy { source: Target::Existing(oid(LAMP)), new: 0, parent: Target::Root, index: None, size: 1 };
+    let r = run(&mut f.w, &mut f.a, &tx(vec![copy]));
+    ok(&r);
+    let made = r.1.created[0];
+    assert!(f.w.store().get_raw(tag(1), made).is_some());
+    assert_eq!(f.w.store().get_raw(stops(1).id(), made), None);
+}
+
+/// Where a script is stopped on an object is the runner's to say, like its marks, but a new version starts there again
+/// (logic.md 3.6). Red: the mark is carried over.
+#[test]
+fn a_new_version_runs_where_the_old_one_was_stopped() {
+    let mut f = fx();
+    ok(&land(&mut f, false, &with(first(1, 1), stops(1))).0);
+    ok(&run(&mut f.w, &mut f.a, &tx(vec![set(LAMP, tag(1), vec![]), set(LAMP, blink(1).id(), f32s(&[2.0, 0.5]))])));
+    f.w.logic_stage(|store, _, _, _, _| store.insert_raw(stops(1).id(), oid(LAMP), &[7; 16]).unwrap());
+    let op = set(LAMP, stops(1).id(), vec![0; 16]);
+    assert!(matches!(refused(&run(&mut f.w, &mut f.a, &tx(vec![op]))), Reason::Invalid { .. }), "nobody edits it");
+    let base = f.w.modules()[&asset()].version;
+    let (r, end) = land(&mut f, false, &with(commit(asset(), Some(base), 2, 1), stops(2)));
+    ok(&r);
+    assert_eq!((rekeyed(&end).losses.len(), rekeyed(&end).rows), (0, 2), "it isn't the author's data");
+    assert_eq!((row(&f.w, stops(1).id()), row(&f.w, stops(2).id())), (None, None));
+    assert!(row(&f.w, tag(2)).is_some());
+}
+
 /// Taking the script off an object takes its marks too, so what happens there until it is put on again counts as seen.
 /// Red: they stay, and the script runs for it.
 #[test]
 fn a_scripts_marks_go_with_its_tag() {
     let mut f = fx();
-    let m = marks(1, &["glow"]);
-    ok(&land(&mut f, false, &with(first(1, 1), m.clone())).0);
+    let (m, stops) = (marks(1, &["glow"]), stops(1));
+    ok(&land(&mut f, false, &with(with(first(1, 1), m.clone()), stops.clone())).0);
     ok(&run(&mut f.w, &mut f.a, &tx(vec![set(LAMP, tag(1), vec![]), set(LAMP, blink(1).id(), f32s(&[2.0, 0.5]))])));
-    f.w.logic_stage(|store, _, _, _, _| store.insert_raw(m.id(), oid(LAMP), &[7; 16]).unwrap());
+    for c in [m.id(), stops.id()] {
+        f.w.logic_stage(|store, _, _, _, _| store.insert_raw(c, oid(LAMP), &[7; 16]).unwrap());
+    }
     let off = Op::RemoveRow {
         id: Target::Existing(oid(LAMP)),
         component: tag(1),
@@ -387,7 +436,8 @@ fn a_scripts_marks_go_with_its_tag() {
     let (outcome, footprint) = run(&mut f.w, &mut f.a, &tx(vec![off]));
     assert!(matches!(outcome, Outcome::Applied { .. }), "{outcome:?}");
     assert!(footprint.rows.contains(&(oid(LAMP), m.id())), "a replica hears that they are gone");
-    assert_eq!((row(&f.w, tag(1)), row(&f.w, m.id())), (None, None));
+    assert!(footprint.rows.contains(&(oid(LAMP), stops.id())));
+    assert_eq!((row(&f.w, tag(1)), row(&f.w, m.id()), row(&f.w, stops.id())), (None, None, None));
     assert_eq!(row(&f.w, blink(1).id()), Some(f32s(&[2.0, 0.5])), "the script's own data stays");
 }
 

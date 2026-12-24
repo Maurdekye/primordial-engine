@@ -30,6 +30,22 @@ pub const TAG_NAME: &str = "pe.tag";
 /// object. Only the runner writes it. It says something of one object in one world, so no copy of the object has it.
 pub const MARKS_NAME: &str = "pe.marks";
 
+/// The name of the component every script version has for the objects it is stopped on (logic.md 3.6): one row on each,
+/// with the step, the fault and the system. Only the runner writes it, and no copy of the object has it.
+pub const STOPS_NAME: &str = "pe.stopped";
+
+/// Whether `name` is that of a component a script has for the runner's use, without declaring it: [`MARKS_NAME`] or
+/// [`STOPS_NAME`]. It is never the author's data.
+pub fn is_kept_for_it(name: &str) -> bool {
+    [MARKS_NAME, STOPS_NAME].contains(&name)
+}
+
+/// Whether `d` is laid out as [`STOPS_NAME`]'s row: the step, the fault's code and the system's index.
+fn is_stops_layout(d: &ComponentDesc) -> bool {
+    use pe_sim::FieldKind::{U32, U64};
+    d.fields().iter().map(|f| (f.kind, f.count)).eq([(U64, 1), (U32, 1), (U32, 1)])
+}
+
 /// Whether `d` is laid out as marks: one `[u32; 4]` for each link.
 fn is_marks_layout(d: &ComponentDesc) -> bool {
     !d.fields().is_empty() && d.fields().iter().all(|f| f.kind == pe_sim::FieldKind::U32 && f.count == 4)
@@ -622,7 +638,7 @@ pub(crate) fn modules_value_from(b: &[u8]) -> Option<(Option<ModuleRow>, Option<
 /// its components (never the tag or the marks), a selector that reads its kind, and a value short enough to publish.
 pub(crate) fn declared_fit(components: &[ComponentDesc], modes: &[crate::per_player::Declared]) -> bool {
     modes.iter().all(|d| {
-        let own = |c: &&ComponentDesc| c.id() == d.component && ![TAG_NAME, MARKS_NAME].contains(&c.name());
+        let own = |c: &&ComponentDesc| c.id() == d.component && c.name() != TAG_NAME && !is_kept_for_it(c.name());
         let desc = components.iter().find(own);
         desc.and_then(|c| c.fields().get(usize::from(d.field))).is_some_and(|f| {
             crate::per_player::eligible(d.component, false, f)
@@ -985,12 +1001,12 @@ impl World {
         self.script_ids.contains_key(&c) && self.store.registry().get(c).is_some_and(|d| d.name() == TAG_NAME)
     }
 
-    /// Whether `c` is where a script's links keep what they last saw ([`MARKS_NAME`]).
+    /// Whether `c` is where the runner keeps what it knows of a script on an object ([`is_kept_for_it`]).
     pub(crate) fn is_marks(&self, c: ComponentId) -> bool {
-        self.script_ids.contains_key(&c) && self.store.registry().get(c).is_some_and(|d| d.name() == MARKS_NAME)
+        self.script_ids.contains_key(&c) && self.store.registry().get(c).is_some_and(|d| is_kept_for_it(d.name()))
     }
 
-    /// The components of [`MARKS_NAME`] registered here, ascending.
+    /// The components of [`is_kept_for_it`] registered here, ascending.
     pub fn marks(&self) -> Vec<ComponentId> {
         self.script_ids.keys().copied().filter(|&c| self.is_marks(c)).collect()
     }
@@ -1024,7 +1040,12 @@ impl World {
             let want = script_component_id(v, d.name(), d.fields().to_vec()).ok_or_else(invalid)?;
             // No `.` outside the tag and the marks, so no script component can pose as an engine one (`pe.X`,
             // @chunks-reviewer's code Low 1).
-            let known = d.name() == TAG_NAME || (d.name() == MARKS_NAME && is_marks_layout(d));
+            let known = match d.name() {
+                TAG_NAME => true,
+                MARKS_NAME => is_marks_layout(d),
+                STOPS_NAME => is_stops_layout(d),
+                _ => false,
+            };
             let posing = !known && d.name().contains('.');
             if d.id() != want || d.id().0 < SCRIPT_ID_FLOOR || posing || (d.name() == TAG_NAME && d.size() != 0) {
                 return Err(invalid());
@@ -1058,13 +1079,16 @@ impl World {
         let mut blocked = BTreeSet::new();
         let mut losses = BTreeSet::new();
         let reg = self.store.registry();
-        let map = |od: &ComponentDesc, row: &[u8]| match new.iter().find(|d| d.name() == od.name()) {
+        // A new version starts on every object, also where the old one was stopped (logic.md 3.6).
+        let kept = |od: &ComponentDesc| od.name() != STOPS_NAME;
+        let map = |od: &ComponentDesc, row: &[u8]| match new.iter().filter(|_| kept(od)).find(|d| d.name() == od.name())
+        {
             Some(nd) => {
                 let (b, l) = map_row(od, nd, row);
                 (Some((nd.id(), b)), if od.name() == MARKS_NAME { Vec::new() } else { l })
             }
             // Marks are never the author's data.
-            None if od.name() == MARKS_NAME || row.iter().all(|&b| b == 0) => (None, Vec::new()),
+            None if is_kept_for_it(od.name()) || row.iter().all(|&b| b == 0) => (None, Vec::new()),
             None => (None, vec![Loss { component: od.name().into(), field: None, zeroed: false }]),
         };
         for &o in old {
@@ -1076,7 +1100,7 @@ impl World {
                 }
                 losses.extend(lost);
                 objects.insert(obj);
-                report.rows = report.rows.saturating_add((od.name() != MARKS_NAME) as u32);
+                report.rows = report.rows.saturating_add(!is_kept_for_it(od.name()) as u32);
                 moves.push(Move { object: obj, from: o, to, stone: false });
             }
         }
@@ -1091,7 +1115,7 @@ impl World {
                 }
                 losses.extend(lost);
                 objects.insert(obj);
-                report.rows = report.rows.saturating_add((od.name() != MARKS_NAME) as u32);
+                report.rows = report.rows.saturating_add(!is_kept_for_it(od.name()) as u32);
                 moves.push(Move { object: obj, from: *c, to, stone: true });
             }
         }

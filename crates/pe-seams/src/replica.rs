@@ -1421,6 +1421,9 @@ pub struct ScriptNotes {
     /// Each script that was refused a create or a copy for want of room, with the first reason (logic.md 4.4): it still
     /// runs. From any step, and kept until the script gets another version, so its author can be told once.
     pub no_room: std::collections::BTreeMap<[u8; 32], String>,
+    /// Each script that failed on objects and is stopped there (logic.md 3.6), with their number, what went wrong on the
+    /// last one, and some of the others: it runs on all that aren't among them.
+    pub stopped_on: std::collections::BTreeMap<[u8; 32], (usize, String)>,
     /// The reads on cycles in its last live step's order, and the world's pins (logic.md 3.5), for pe-app's `cycles`.
     pub cycles: Vec<CycleNote>,
     /// What its last live step's order was computed from, for the commit's order preview (logic.md 3.5).

@@ -12763,6 +12763,7 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
     fn script_notes(&self) -> pe_seams::replica::ScriptNotes {
         let faults = self.runner.as_ref().map(|r| r.faults()).unwrap_or_default();
         let no_room = self.runner.as_ref().map(|r| r.no_room()).unwrap_or_default();
+        let stopped_on = self.runner.as_ref().map(|r| r.stopped_on()).unwrap_or_default();
         let cycles = self.runner.as_ref().map(|r| r.cycle_notes()).unwrap_or_default();
         let from = self.runner.as_ref().map(|r| r.order_inputs()).unwrap_or_default();
         let mut cache = self.order_inputs.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -12778,7 +12779,7 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
                 merged
             }
         };
-        pe_seams::replica::ScriptNotes { not_run: self.not_run.clone(), faults, no_room, cycles, order }
+        pe_seams::replica::ScriptNotes { not_run: self.not_run.clone(), faults, no_room, stopped_on, cycles, order }
     }
 
     fn physics_groups(&self) -> Option<pe_seams::PhysicsGroups> {

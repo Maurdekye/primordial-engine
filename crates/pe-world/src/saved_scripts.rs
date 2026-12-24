@@ -22,7 +22,7 @@ use crate::per_player::{
     Declared, MAX_DECLARED, MAX_PER_OBJECT, Mode, ModeKey, ModeRow, Selector, declared_bytes, declared_canonical,
     declared_from,
 };
-use crate::script::{AssetId, MARKS_NAME, MAX_SCRIPTS, Ran, declared_fit, script_component_id};
+use crate::script::{AssetId, MAX_SCRIPTS, Ran, declared_fit, is_kept_for_it, script_component_id};
 use crate::world::World;
 
 /// The most components one saved script may declare, its tag among them.
@@ -108,7 +108,7 @@ pub(crate) fn kept_of(world: &World) -> Vec<Kept> {
 /// Whether a save may hold `row` of a script's component `desc`. Marks say something of one object in one world, so none
 /// does, like a copy.
 pub(crate) fn row_fits(desc: &ComponentDesc, row: &[u8]) -> bool {
-    desc.name() != MARKS_NAME && row.len() == desc.size() && desc.invalid_field(row).is_none()
+    !is_kept_for_it(desc.name()) && row.len() == desc.size() && desc.invalid_field(row).is_none()
 }
 
 /// A per-player setting on an object: the component, the field's index and the setting.
@@ -169,7 +169,7 @@ impl Scripts {
         let scripts = scripts_of(world);
         let to = |id: ObjectId| index.get(&id).map_or(ObjectId::NONE, |&i| crate::content::at_item(i));
         // Marks say something of one object in one world, so a save has none, like a copy.
-        let kept = |d: &&ComponentDesc| d.name() != MARKS_NAME;
+        let kept = |d: &&ComponentDesc| !is_kept_for_it(d.name());
         for desc in scripts.values().flat_map(|s| &s.components).filter(kept) {
             for (&x, &item) in index {
                 if let Some(row) = store.get_raw(desc.id(), x) {

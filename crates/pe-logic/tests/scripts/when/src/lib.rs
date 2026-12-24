@@ -1,7 +1,7 @@
 //! Systems that wait for a change, for pe-logic's tests (`tests/when.rs`, logic.md 3.5b).
 //!
 //! `ring` counts the changes of `Bell.pulls`. `climb` writes the field it waits for. `any` waits for a whole component.
-//! `pass` reads another object's `Cell`, which may be written in the same pass. `pop` makes an object. `grow` writes the
+//! `pass` reads another object's `Cell`, which may be written in the same pass. `pop` makes an object, and panics at 666. `grow` writes the
 //! scale it waits for. `heavy0` to `heavy7` do nothing but take time.
 #![no_std]
 #![forbid(unsafe_code)]
@@ -49,6 +49,7 @@ pe_sdk::component! { pub struct Pop { n: u32 } }
 
 pe_sdk::system! {
     fn pop(stage: PrePhysics, when: [Pop { n }], read: [p: Pop], write: [], creates: true) |ctx, me| {
+        assert!(me.p.n != 666);
         ctx.create(&Seen { times: me.p.n })?;
     }
 }

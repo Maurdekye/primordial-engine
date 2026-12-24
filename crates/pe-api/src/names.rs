@@ -112,7 +112,7 @@ impl Names {
                 if d.name() == TAG_NAME {
                     n.tags.insert(*a, id);
                     false
-                } else if d.name() == pe_world::script::MARKS_NAME {
+                } else if pe_world::script::is_kept_for_it(d.name()) {
                     false
                 } else {
                     n.script_of.insert(id, *a);

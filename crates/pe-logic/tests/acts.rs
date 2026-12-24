@@ -172,7 +172,7 @@ impl World {
 }
 
 fn faulted(r: &StageReport, why: &str) -> bool {
-    r.faults.iter().any(|f| matches!(&f.fault, Fault::BadCommand(m) if m.contains(why)))
+    r.failures().iter().any(|f| matches!(&f.fault, Fault::BadCommand(m) if m.contains(why)))
 }
 
 const STILL: [f32; 3] = [0.0; 3];
@@ -183,7 +183,7 @@ fn a_copy_takes_the_spawner_count_and_the_tag_and_reports_its_launch() {
         let mut w = World::new();
         w.order("Order", order(1, oid(BALL), pos(3.0, 2.0, 1.0), [0.0, 0.0, -8.0], [0.0, 2.0, 0.0]));
         let r = w.frame(1, &[], true);
-        assert!(r.faults.is_empty(), "{:?}", r.faults);
+        assert!(r.failures().is_empty(), "{:?}", r.failures());
         let id = ObjectId::spawned(w.line, oid(SHOOTER), Frame(1), 0);
         assert_eq!(r.copied, vec![id]);
         assert!(w.store.get_raw(TAG, id).is_some(), "the copy carries the script's tag");
@@ -200,18 +200,18 @@ fn a_velocity_and_a_place_are_reported_and_a_refusal_leaves_the_script_running()
         let r = w.frame(1, &[], true);
         assert_eq!(r.launched, vec![Launch { object: oid(LIVE), linear: [1.0, 2.0, 3.0], angular: STILL }]);
         let r = w.frame(2, &[oid(LIVE)], true);
-        assert!(r.faults.is_empty() && r.launched.is_empty(), "held: {r:?}");
+        assert!(r.failures().is_empty() && r.launched.is_empty(), "held: {r:?}");
         assert!(matches!(r.refused.as_slice(), [(o, Refused::Command(_))] if *o == oid(LIVE)));
         w.order("Order", order(2, oid(999), pos(0.0, 0.0, 0.0), [1.0, 0.0, 0.0], STILL));
         let r = w.frame(3, &[], true);
-        assert!(r.faults.is_empty() && r.refused.len() == 1, "gone: {r:?}");
+        assert!(r.failures().is_empty() && r.refused.len() == 1, "gone: {r:?}");
         w.order("Order", order(3, oid(BODY), pos(4.0, 1.0, -2.0), STILL, STILL));
         let r = w.frame(4, &[], true);
         assert_eq!(r.placed, vec![oid(BODY)]);
         assert_eq!((w.store.world_transform(oid(BODY)).unwrap().pos - pos(4.0, 1.0, -2.0)).0, [0.0; 3]);
         w.order("Order", order(3, oid(999), pos(4.0, 1.0, -2.0), STILL, STILL));
         let r = w.frame(5, &[], true);
-        assert!(r.faults.is_empty() && r.refused.len() == 1 && r.placed.is_empty(), "gone: {r:?}");
+        assert!(r.failures().is_empty() && r.refused.len() == 1 && r.placed.is_empty(), "gone: {r:?}");
     });
 }
 
@@ -276,7 +276,7 @@ fn an_untagged_or_wrong_kind_target_faults() {
             let mut w = World::new();
             w.order("Order", row);
             let r = w.frame(1, &[], true);
-            assert!(faulted(&r, why), "{why}: {:?}", r.faults);
+            assert!(faulted(&r, why), "{why}: {:?}", r.failures());
             assert!(r.copied.is_empty() && r.launched.is_empty() && r.placed.is_empty());
         }
     });
@@ -298,7 +298,7 @@ fn a_velocity_past_the_limits_faults_and_nothing_is_clamped() {
                 let mut w = World::new();
                 w.order("Order", order(kind | poison << 8, oid(target), pos(0.0, 1.0, 0.0), linear, angular));
                 let r = w.frame(1, &[], true);
-                assert!(faulted(&r, why), "{kind} {why}: {:?}", r.faults);
+                assert!(faulted(&r, why), "{kind} {why}: {:?}", r.failures());
             }
         }
         let mut w = World::new();
@@ -324,9 +324,9 @@ fn each_command_needs_its_flag_and_a_world() {
             let mut w = World::new();
             w.order(system, row);
             let r = w.frame(1, &[], true);
-            assert_eq!(r.faults.is_empty(), ok, "{system}: {:?}", r.faults);
+            assert_eq!(r.failures().is_empty(), ok, "{system}: {:?}", r.failures());
             if !ok {
-                assert!(faulted(&r, "does not declare"), "{system}: {:?}", r.faults);
+                assert!(faulted(&r, "does not declare"), "{system}: {:?}", r.failures());
             }
         }
         let mut w = World::new();
@@ -341,11 +341,11 @@ fn a_transform_write_on_a_held_object_is_refused_not_a_fault() {
         let mut w = World::new();
         let x = |w: &World| (w.store.world_transform(oid(NUDGED)).unwrap().pos - Pos::ORIGIN).0[0];
         let r = w.frame(1, &[oid(NUDGED)], true);
-        assert!(r.faults.is_empty(), "{:?}", r.faults);
+        assert!(r.failures().is_empty(), "{:?}", r.failures());
         assert_eq!(r.refused, vec![(oid(NUDGED), Refused::Guarded(oid(NUDGED)))]);
         assert_eq!(x(&w), 0.0, "the holder's pose wins");
         let r = w.frame(2, &[], true);
-        assert!(r.faults.is_empty() && r.refused.is_empty());
+        assert!(r.failures().is_empty() && r.refused.is_empty());
         assert_eq!(x(&w), 1.0, "let go, the script moves it again: it never faulted");
     });
 }
@@ -374,7 +374,7 @@ fn a_script_sees_what_its_own_command_moved() {
         let tip = w.id("Tip");
         w.store.insert_raw(tip, krate, &row(4, platform, Pos::ORIGIN)).unwrap();
         let r = w.frame(1, &[], true);
-        assert!(r.faults.is_empty(), "{:?}", r.faults);
+        assert!(r.failures().is_empty(), "{:?}", r.failures());
         assert_eq!((r.destroyed.as_slice(), r.orphaned.as_slice()), ([platform].as_slice(), [thing].as_slice()));
         assert_eq!(place(&w, krate), [6.0, 2.0, 0.0], "the crate stays where it was");
 
@@ -382,7 +382,7 @@ fn a_script_sees_what_its_own_command_moved() {
         let mut w = World::new();
         w.store.insert_raw(tip, oid(BODY), &row(3, oid(BODY), pos(4.0, 1.0, -2.0))).unwrap();
         let r = w.frame(1, &[], true);
-        assert!(r.faults.is_empty(), "{:?}", r.faults);
+        assert!(r.failures().is_empty(), "{:?}", r.failures());
         assert_eq!(r.placed, [oid(BODY)]);
         assert_eq!(place(&w, oid(BODY)), [4.0, 1.0, -2.0], "the player stays where they were put");
     });
@@ -437,7 +437,7 @@ fn a_copy_without_room_is_refused_and_the_script_runs_on() {
         assert_eq!(w.store.count(TAG), most);
         w.order("Order", order(1, oid(BALL), pos(6.0, 2.0, 1.0), STILL, STILL));
         let r = w.frame(2, &[], true);
-        assert!(r.copied.is_empty() && r.faults.is_empty(), "{:?}", r.faults);
+        assert!(r.copied.is_empty() && r.failures().is_empty(), "{:?}", r.failures());
         assert_eq!(r.refused, [(oid(SHOOTER), Refused::NoRoom(NoRoom::World))]);
         assert_eq!(r.no_room.len(), 1);
         assert_eq!(w.store.count(TAG), most);
@@ -499,7 +499,12 @@ fn time_of_a_command() {
                     let start = std::time::Instant::now();
                     let r = w.frame(f, &[], true);
                     let ns = start.elapsed().as_nanos();
-                    assert!(r.faults.is_empty() && r.refused.is_empty(), "{what}: {:?} {:?}", r.faults, r.refused);
+                    assert!(
+                        r.failures().is_empty() && r.refused.is_empty(),
+                        "{what}: {:?} {:?}",
+                        r.failures(),
+                        r.refused
+                    );
                     let copies = r.copied.iter().filter(|&&o| w.store.parent(o).is_none()).copied();
                     for o in copies.collect::<Vec<_>>() {
                         w.store.destroy(o).unwrap();

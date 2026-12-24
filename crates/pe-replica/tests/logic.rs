@@ -2058,19 +2058,36 @@ mod lamp {
             r.advance(Frame(3), &mut Source::default());
             assert_eq!((r.frame(), r.faults(), r.script_counts().missing), (Frame(3), 0, 0));
             let row = r.world().world().modules()[&asset()].clone();
-            assert!(row.faulted.is_some_and(|(f, _)| f == Frame(1)), "its first frame: {:?}", row.faulted);
+            assert_eq!(row.faulted, None, "it goes on elsewhere");
             assert_eq!(r.script_counts().host_faults, 0);
             // The runner's sentence for it names the frame the world marks (F5), and stays while the world marks it.
             let notes = r.script_notes();
-            let what = notes.faults.get(&asset()).expect("the runner's note");
-            assert!(what.contains("faulted at frame 1:"), "{what}");
-            assert_eq!(notes.faults.len(), 1, "{:?}", notes.faults);
+            let (on, what) = notes.stopped_on.get(&asset()).expect("the runner's note");
+            assert!(*on == 1 && what.contains(&format!("on object {TROUBLE:032x} at step 1:")), "{on} {what}");
+            assert!(notes.faults.is_empty(), "{:?}", notes.faults);
+            // One that joined later didn't see it happen, and says so all the same.
+            let mut late = replica_of(r.world().world().clone()).with_runner({
+                let mut runner = LogicRunner::with_defaults().expect("a runner");
+                runner.insert(wasm).expect("the tally loads");
+                Box::new(runner)
+            });
+            late.advance(Frame(5), &mut Source::default());
+            let notes = late.script_notes();
+            let (on, what) = notes.stopped_on.get(&asset()).expect("from the mark");
+            assert!(
+                *on == 1 && what.contains(&format!("on object {TROUBLE:032x} at step 1: it panicked")),
+                "{on} {what}"
+            );
             let view = r.view();
             let kind = EffectKind::Script(event_kind(&asset(), "spawned"));
-            let key = EffectKey { frame: Frame(1), cause: EffectCause::Logic, object: oid(SPAWNER), kind, ordinal: 0 };
-            assert_eq!(keys_of(&view), [key]);
-            assert_eq!(view.effects[0].data, Bytes::from(0u32.to_le_bytes().to_vec()));
-            assert_eq!(r.world().world().store().objects().len(), objects + 1, "the child");
+            let key = |f| {
+                let object = oid(SPAWNER);
+                EffectKey { frame: Frame(f), cause: EffectCause::Logic, object, kind, ordinal: 0 }
+            };
+            assert_eq!(keys_of(&view), [key(1), key(2)], "the spawner makes its second one all the same");
+            let made: Vec<_> = view.effects.iter().map(|e| e.data.to_vec()).collect();
+            assert_eq!(made, [0u32, 1].map(|n| n.to_le_bytes().to_vec()));
+            assert_eq!(r.world().world().store().objects().len(), objects + 2, "its two children");
         });
     }
 
@@ -2200,7 +2217,7 @@ mod lamp {
     /// The budget of work a step's scripts share (logic.md 4.5), with pe-logic's `busy`: an edit makes its object count
     /// far more, the budget runs out in that very step, and the script stops there. An earlier delete of that object,
     /// arriving late, undoes the stop; the edit, arriving late, brings it at the same step. Either way every machine
-    /// has the same roots.
+    /// has the same roots. The same for one that panics from the edit on, and is stopped on that object only.
     #[test]
     fn a_script_stopped_for_too_much_work_is_stopped_at_the_same_step_after_a_rollback() {
         big_stack(|| {
@@ -2243,8 +2260,19 @@ mod lamp {
             // Either stage's count fits by itself; the two together don't.
             let delete = edit(&mut b, 12, vec![Op::Delete { id: Target::Existing(oid(HEAVY)) }]);
             let grow = edit(&mut b, 20, vec![spins(200_000)]);
-            let stopped = |r: &ReplicaImpl<PeWorld>| r.world().world().modules()[&asset()].faulted;
-            for (first, late, stops) in [(vec![grow.clone()], delete.clone(), false), (vec![], grow.clone(), true)] {
+            let panics = [10u32, 0, 1].iter().flat_map(|x| x.to_le_bytes()).collect();
+            let panics = edit(&mut b, 20, vec![set(busy, panics)]);
+            let mark = d.components.iter().find(|c| c.name() == "pe.stopped").expect("a place for its stops").id();
+            let cases = [(&grow, 1), (&panics, 3)].into_iter().flat_map(|(brings, code)| {
+                [(vec![brings.clone()], delete.clone(), false, code), (vec![], brings.clone(), true, code)]
+            });
+            for (first, late, stops, code) in cases {
+                let stopped = |r: &ReplicaImpl<PeWorld>| {
+                    let w = r.world().world();
+                    let mark = w.store().get_raw(mark, oid(HEAVY)).and_then(run::Stopped::read);
+                    assert!(mark.is_none() || w.modules()[&asset()].faulted.is_none());
+                    mark.map(|m| (Frame(m.step), m.code)).or(w.modules()[&asset()].faulted)
+                };
                 let mut all = Source::default();
                 let mut s = Source::default();
                 for e in &first {
@@ -2256,12 +2284,14 @@ mod lamp {
                 knew.advance(Frame(48), &mut all);
                 assert_eq!(
                     stopped(&knew).map(|(f, code)| ((20..=21).contains(&f.0), code)),
-                    stops.then_some((true, 1))
+                    stops.then_some((true, code))
                 );
                 let mut r = replica_of(w.clone()).with_runner(runner());
                 r.advance(Frame(30), &mut s);
                 assert_eq!(stopped(&r).is_some(), !stops, "with what it knew then");
-                if !stops {
+                if !stops && code == 3 {
+                    assert_eq!(r.script_notes().stopped_on[&asset()].0, 1);
+                } else if !stops {
                     let why = r.script_notes().faults[&asset()].clone();
                     assert!(why.starts_with("all the scripts here did more work"), "{why}");
                 }
@@ -2269,6 +2299,7 @@ mod lamp {
                 let adv = r.advance(Frame(48), &mut s);
                 assert!(adv.rolled_back_to.is_some_and(|f| f.0 <= 20), "rolled back: {adv:?}");
                 assert_eq!(stopped(&r), stopped(&knew));
+                assert_eq!(r.script_notes().stopped_on.len(), usize::from(stops && code == 3));
                 assert_eq!((knew.faults(), r.faults()), (0, 0));
                 assert_eq!(roots(&mut r, 48), roots(&mut knew, 48));
             }
@@ -2550,7 +2581,7 @@ mod lamp {
     }
 
     /// The inbox describes a module as a commit of a version registers it, without holding it: the hash of its
-    /// metered bytes and its own components under the version's ids, the lamp's Blink and Glow. A frame later the
+    /// metered bytes and its own components under the version's ids, the lamp's Blink and Glow and the one for its stops. A frame later the
     /// runner still holds nothing, and the lamp is missing.
     #[test]
     fn the_inbox_describes_a_module_without_holding_it() {
@@ -2559,7 +2590,7 @@ mod lamp {
             let mut r = runner(false);
             let d = r.inbox().describe(wasm(), &v()).expect("the lamp describes");
             assert_eq!((&d.module, &d.components), (&parts().0, &parts().1));
-            assert_eq!(d.components.iter().map(|c| c.name()).collect::<Vec<_>>(), ["Blink", "Glow"]);
+            assert_eq!(d.components.iter().map(|c| c.name()).collect::<Vec<_>>(), ["Blink", "Glow", "pe.stopped"]);
             let faulted = BTreeSet::new();
             let guard: pe_world::script::StageGuard = Arc::new(|_| false);
             let check: pe_world::script::StageCheck = Arc::new(|_, _, _| Ok(()));

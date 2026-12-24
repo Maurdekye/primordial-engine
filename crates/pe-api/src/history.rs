@@ -132,8 +132,8 @@ pub fn summary(tx: Option<&Transaction>, outcome: &WorldOutcome, snap: &WorldSna
             Op::Register { components, .. } => {
                 // Every Register carries the script's tag, and its marks if it has links; they say nothing to a reader
                 // (chunks-reviewer's nit).
-                let ours = [pe_world::script::TAG_NAME, pe_world::script::MARKS_NAME];
-                let names: Vec<&str> = components.iter().map(|d| d.name()).filter(|n| !ours.contains(n)).collect();
+                let ours = |n: &&str| *n == pe_world::script::TAG_NAME || pe_world::script::is_kept_for_it(n);
+                let names: Vec<&str> = components.iter().map(|d| d.name()).filter(|n| !ours(n)).collect();
                 format!("registered {}", names.join(", "))
             }
             // Nobody attests a local script's version (logic.md 7.5).

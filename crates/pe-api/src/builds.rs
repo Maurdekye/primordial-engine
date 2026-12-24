@@ -151,7 +151,7 @@ pub fn diagnostics_of(b: &Built) -> Diagnostics {
             .components
             .iter()
             .map(|d| d.name().to_string())
-            .filter(|n| n != pe_world::script::TAG_NAME && n != pe_world::script::MARKS_NAME)
+            .filter(|n| n != pe_world::script::TAG_NAME && !pe_world::script::is_kept_for_it(n))
             .collect(),
         build_ms: Some(b.build_ms),
     }

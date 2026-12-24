@@ -22,8 +22,9 @@ const WAS: ComponentId = ComponentId(ComponentId::FIRST_USER + 4);
 const SNEAKY: ComponentId = ComponentId(ComponentId::FIRST_USER + 5);
 const SCAN: ComponentId = ComponentId(ComponentId::FIRST_USER + 6);
 const LOOK: ComponentId = ComponentId(ComponentId::FIRST_USER + 7);
-/// The script's own components, in its manifest's order.
-const IDS: [ComponentId; 6] = [PAIR, FEED, WAS, SNEAKY, SCAN, LOOK];
+const STOPPED: ComponentId = ComponentId(ComponentId::FIRST_USER + 8);
+/// The script's own components, in its manifest's order, then the one for its stops.
+const IDS: [ComponentId; 7] = [PAIR, FEED, WAS, SNEAKY, SCAN, LOOK, STOPPED];
 const ENGINE: &[EngineComponent<'static>] =
     &[EngineComponent { name: "pe.Transform", id: ComponentId::TRANSFORM, scripts_may_write: true }];
 
@@ -82,7 +83,7 @@ fn frame(store: &mut SimStore, logic: &mut Logic, f: u64) -> Vec<run::FaultRepor
     let mut faults = Vec::new();
     for stage in [Stage::PrePhysics, Stage::PostPhysics] {
         let mut ctx = StageCtx::new(LineId::origin(), 60, stage, &none);
-        faults.extend(logic.run_stage(store, &mut ctx).faults);
+        faults.extend(logic.run_stage(store, &mut ctx).failures());
     }
     faults
 }

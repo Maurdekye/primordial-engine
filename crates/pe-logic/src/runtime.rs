@@ -530,6 +530,25 @@ impl Fault {
     }
 }
 
+/// What a fault's code ([`Fault::code`]) stands for, for a script's author.
+pub fn fault_name(code: u8) -> &'static str {
+    match code {
+        1 => "it ran too long",
+        2 => "too many calls inside each other",
+        3 => "it panicked",
+        4 => "memory out of bounds",
+        5 => "a division by zero",
+        6 => "a number too large",
+        7 => "a conversion that can't be done",
+        8 => "a call of no function",
+        9 => "a bad pointer",
+        10 => "a bad status",
+        11 => "a value the world doesn't take",
+        12 => "a command that can't be done",
+        _ => "another failure",
+    }
+}
+
 /// A global's bits. Reference types can't change: the validator refuses the operators that would.
 fn val_bits(v: &Val) -> u64 {
     match *v {
@@ -664,6 +683,19 @@ impl Instance {
         }
         let kept: Vec<u64> = self.globals.iter().map(|(_, v)| val_bits(v)).collect();
         self.global_bits() == kept
+    }
+
+    /// What a call that ended with `fault` used of its `budget`: known after a panic, which leaves through `unreachable`, and
+    /// where the host ended it, since the module's count is written down before both. Otherwise all of it, so that nothing
+    /// a script ran goes uncounted.
+    pub fn used(&mut self, fault: &Fault, budget: u64) -> u64 {
+        match fault {
+            Fault::Unreachable | Fault::Status(_) | Fault::BadPointer | Fault::Other(_) => {
+                let left = self.fuel.get(&mut self.store).unwrap_i64();
+                budget - (left.max(0) as u64).min(budget)
+            }
+            _ => budget,
+        }
     }
 
     /// Call an export with a fuel budget. Returns the results and the fuel used, or the fault.

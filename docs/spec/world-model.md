@@ -2624,6 +2624,9 @@ an implicit **tag** component; there is no binding row and no spawn mark; compon
   - `Copy` and a script's `copy` leave it out, since it says nothing of another object, whose references may be others;
   - a re-key that drops or empties one reports no loss, since it is nobody's data;
   - the view, the editor and the agents' interface never show it.
+- **Where it is stopped.** Every version has one more component nobody declares, `"pe.stopped"`: a row on each object the
+  script failed on (logic.md 3.6), with the domain's step (`u64`), the fault's code and the system's index (`u32` each). It
+  is treated like the marks in all of this, except that a re-key drops it: a new version starts on every object again.
   - **Its row version** is the attaching entry and op, like any `SetRow`, so a precondition can name it; a tag a
     script's create added (below) has the zero row version of a row no edit added (7.6).
   - **It needs the object's edit right** (item 3): adding or removing it is an ordinary row write under 7.6's

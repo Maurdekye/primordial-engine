@@ -15,9 +15,27 @@ use pe_sim::{ComponentDesc, ComponentId, SimStore};
 
 const KEY: Hash = Hash([7; 32]);
 const TAG: ComponentId = ComponentId(ComponentId::FIRST_USER + 1);
-const NAMES: [&str; 19] = [
-    "Switch", "Dial", "Lamp", "Echo", "Turn", "Peek", "Keep", "Trip", "Wide", "Snoop", "Size", "Stands", "Sneak",
-    "Empty", "Bar", "Health", "Chase", "Lean", "pe.marks",
+const NAMES: [&str; 20] = [
+    "Switch",
+    "Dial",
+    "Lamp",
+    "Echo",
+    "Turn",
+    "Peek",
+    "Keep",
+    "Trip",
+    "Wide",
+    "Snoop",
+    "Size",
+    "Stands",
+    "Sneak",
+    "Empty",
+    "Bar",
+    "Health",
+    "Chase",
+    "Lean",
+    "pe.marks",
+    "pe.stopped",
 ];
 const ENGINE: &[EngineComponent<'static>] =
     &[EngineComponent { name: "pe.Transform", id: ComponentId::TRANSFORM, scripts_may_write: true }];
@@ -166,7 +184,7 @@ impl Machine {
     fn frame(&mut self, f: u64) -> (u32, Vec<FaultReport>) {
         let r = self.reports(f);
         assert!(r.iter().all(|r| r.looks_missed == 0), "frame {f}: a link's look had left an object out");
-        (r.iter().map(|r| r.calls).sum(), r.into_iter().flat_map(|r| r.faults).collect())
+        (r.iter().map(|r| r.calls).sum(), r.into_iter().flat_map(|r| r.failures()).collect())
     }
 
     fn reports(&mut self, f: u64) -> [StageReport; 2] {
@@ -315,7 +333,7 @@ fn a_warm_machine_and_a_joiner_hold_the_same_state_every_frame() {
     });
 }
 
-/// A pass stops at the first bad object, the same on every machine, and what it did is undone, marks too.
+/// A link stops on the objects it breaks on, the same on every machine, and runs on the others in the same pass.
 #[test]
 fn a_fault_is_the_same_on_a_warm_machine_and_a_joiner() {
     big_stack(|| {
@@ -327,17 +345,17 @@ fn a_fault_is_the_same_on_a_warm_machine_and_a_joiner() {
         m.set("Trip", trips[2], &words(&[50, 0]));
         let mut j = m.joiner();
         let ((warm, a), (cold, b)) = (m.frame(1), j.frame(1));
-        assert_eq!((warm, cold), (2, 2), "both stop at the first bad object, by id");
-        assert_eq!((a.len(), &a[0].fault, a[0].system.as_str()), (1, &Fault::Unreachable, "trips"));
+        assert_eq!((warm, cold), (3, 3));
+        assert_eq!((a.len(), &a[0].fault, a[0].system.as_str()), (2, &Fault::Unreachable, "trips"));
         assert_eq!(a, b);
         assert_eq!(m.hash(), j.hash());
-        // The whole pass was discarded.
-        assert_eq!(m.word("Trip", trips[2], 1), 0);
-        // Repaired, the script runs on where it is due.
+        assert_ne!(m.word("Trip", trips[2], 1), 0, "the good one ran");
+        // It is stopped on the two, whatever they hold now, and runs on the others.
         for m in [&mut m, &mut j] {
             m.set("Trip", trips[6], &words(&[1, 0]));
-            m.set("Trip", trips[8], &words(&[2, 0]));
-            assert_eq!(m.frame(2), (3, vec![]));
+            m.set("Trip", trips[2], &words(&[51, 0]));
+            assert_eq!(m.frame(2), (1, vec![]));
+            assert_eq!(m.word("Trip", trips[6], 1), 0);
         }
         assert_eq!(m.hash(), j.hash());
     });
@@ -357,11 +375,14 @@ fn a_refused_row_is_the_same_fault_on_a_warm_machine_and_a_joiner() {
         m.store.insert(o, pe_sim::Transform::default()).unwrap();
         let refused = Fault::InvalidRow { component: "Transform".into(), field: "scale: too large".into() };
         let mut j = m.joiner();
-        for f in [1, 2] {
-            let ((warm, a), (cold, b)) = (m.frame(f), j.frame(f));
-            assert_eq!((warm, cold), (1, 1), "frame {f}: a fault leaves no mark");
-            assert_eq!((a.len(), &a[0].fault, a[0].system.as_str()), (1, &refused, "sizes"));
-            assert_eq!((a, m.hash()), (b, j.hash()), "frame {f}");
+        let ((warm, a), (cold, b)) = (m.frame(1), j.frame(1));
+        assert_eq!((warm, cold), (1, 1));
+        assert_eq!((a.len(), &a[0].fault, a[0].system.as_str()), (1, &refused, "sizes"));
+        assert_eq!((a, m.hash()), (b, j.hash()));
+        // Stopped there from now on, on one that has just met the world too.
+        for m in [&mut m, &mut j] {
+            let mut late = m.joiner();
+            assert_eq!((m.frame(2), late.frame(2)), ((0, vec![]), (0, vec![])));
         }
         for m in [&mut m, &mut j] {
             m.largest = f32::INFINITY;
@@ -378,7 +399,9 @@ fn a_refused_row_is_the_same_fault_on_a_warm_machine_and_a_joiner() {
         let infinite = Fault::InvalidRow { component: "Echo".into(), field: "of".into() };
         for f in 1..3 {
             let (warm, cold) = (m.frame(f).1, j.frame(f).1);
-            assert_eq!((warm.len(), &warm[0].fault), (1, &infinite));
+            // Once: from then on `echo` is stopped on that lamp.
+            let want = if f == 1 { vec![&infinite] } else { vec![] };
+            assert_eq!(warm.iter().map(|r| &r.fault).collect::<Vec<_>>(), want, "frame {f}");
             assert_eq!((warm, m.hash()), (cold, j.hash()), "frame {f}");
         }
     });
@@ -398,7 +421,7 @@ fn a_link_writes_a_held_objects_pose_once_the_hold_ends() {
         m.set("Size", o, &floats(&[3.0]));
         for f in 1..4 {
             let r = m.held(f, &[o]);
-            assert!(r.iter().all(|r| r.faults.is_empty()) && scale(&m) == [2.0; 3], "frame {f}");
+            assert!(r.iter().all(|r| r.failures().is_empty()) && scale(&m) == [2.0; 3], "frame {f}");
         }
         let mut j = m.joiner();
         m.held(4, &[]);
@@ -644,13 +667,13 @@ fn a_link_that_keeps_anything_between_runs_faults() {
                 m.object(n, &[("Keep", words(&[5, 0]))]);
             }
             let (calls, faults) = m.frame(0);
-            assert_eq!((calls, faults.len()), (1, 1), "{objects} objects");
+            assert!(calls as usize == faults.len() && calls as u128 >= objects.min(8), "{objects} objects: {calls}");
             assert!(
                 matches!(&faults[0].fault, Fault::Other(e) if e.contains("can't keep anything between runs")),
                 "{:?}",
                 faults[0].fault
             );
-            assert_eq!(m.word("Keep", first, 1), 0, "nothing of the pass is applied");
+            assert_eq!(m.word("Keep", first, 1), 0, "nothing of the run is applied");
         }
     });
 }
@@ -677,12 +700,12 @@ fn a_link_cant_read_what_another_link_left_in_the_area() {
 fn a_link_cant_keep_anything_past_its_own_part_of_the_area() {
     big_stack(|| {
         let mut m = Machine::new();
-        let o = m.object(1, &[("Sneak", words(&[5, 0])), ("Empty", vec![])]);
+        // One object after another, since the link stops on each.
         for f in 0..2 {
+            let o = m.object(f as u128 + 1, &[("Sneak", words(&[5 + f as u32, 0])), ("Empty", vec![])]);
             let faults = m.frame(f).1;
             assert_eq!(faults.iter().map(|f| f.system.as_str()).collect::<Vec<_>>(), ["sneaks"], "{faults:?}");
             assert_eq!(m.word("Sneak", o, 1), 0);
-            m.set("Sneak", o, &words(&[6, 0]));
         }
     });
 }
@@ -797,7 +820,7 @@ fn objects_at_rest_cost_a_link_nothing() {
                 f += 1;
                 assert!(f < 100, "never at rest");
                 let r = m.reports(f);
-                assert!(r.iter().all(|r| r.faults.is_empty() && r.looks_missed == 0));
+                assert!(r.iter().all(|r| r.failures().is_empty() && r.looks_missed == 0));
                 (r.iter().map(|r| r.calls).sum::<u32>(), r.iter().map(|r| r.join_steps).sum::<u64>())
             };
             while step(&mut m) != (0, 0) {}

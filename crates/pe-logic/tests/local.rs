@@ -19,6 +19,7 @@ const TROUBLE: ComponentId = ComponentId(ComponentId::FIRST_USER + 101);
 const CROWD: ComponentId = ComponentId(ComponentId::FIRST_USER + 102);
 const STAGE: ComponentId = ComponentId(ComponentId::FIRST_USER + 103);
 const CLOCK: ComponentId = ComponentId(ComponentId::FIRST_USER + 104);
+const STOPPED: ComponentId = ComponentId(ComponentId::FIRST_USER + 105);
 const KEY: Hash = Hash([7; 32]);
 const A: MemberKey = MemberKey([1; 32]);
 const B: MemberKey = MemberKey([2; 32]);
@@ -126,7 +127,7 @@ impl Machine {
         let s = Settings::default();
         let script = Script::load(&runtime::engine(&s).unwrap(), s, draw()).unwrap_or_else(|e| panic!("{e}"));
         let m = run::read_manifest(&script).unwrap();
-        let ids = [DIAL, TROUBLE, CROWD, STAGE, CLOCK];
+        let ids = [DIAL, TROUBLE, CROWD, STAGE, CLOCK, STOPPED];
         // By the manifest's component index, the engine's `Light` among them.
         let at = [DIAL, TROUBLE, Light::ID, CROWD, STAGE, CLOCK];
         let mut modes: BTreeMap<_, _> = (m.modes.iter())
@@ -408,7 +409,7 @@ fn a_local_script_binds_only_as_local_and_a_shared_one_only_as_shared() {
         let script = Script::load(&e, s, draw()).unwrap();
         let m = run::read_manifest(&script).unwrap();
         assert!(run::is_local(&script, &m));
-        let ids = [DIAL, TROUBLE, CROWD, STAGE, CLOCK];
+        let ids = [DIAL, TROUBLE, CROWD, STAGE, CLOCK, STOPPED];
         let r = registry(&m, &ids);
         let err = Loaded::bind(KEY, script, m, &ids, TAG, ENGINE, &r).err().expect("refused");
         assert!(err.0.contains("a local script"), "{}", err.0);

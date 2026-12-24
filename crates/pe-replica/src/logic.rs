@@ -154,6 +154,10 @@ pub trait ScriptRunner: Send {
     fn faults(&self) -> std::collections::BTreeMap<AssetId, String> {
         std::collections::BTreeMap::new()
     }
+    /// Where scripts are stopped on single objects ([`pe_seams::replica::ScriptNotes::stopped_on`]). The default has none.
+    fn stopped_on(&self) -> std::collections::BTreeMap<AssetId, (usize, String)> {
+        std::collections::BTreeMap::new()
+    }
     /// Each script refused a create or a copy for want of room ([`pe_seams::replica::ScriptNotes::no_room`]). The default
     /// has none.
     fn no_room(&self) -> std::collections::BTreeMap<AssetId, String> {

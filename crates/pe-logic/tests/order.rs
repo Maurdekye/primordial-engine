@@ -36,21 +36,17 @@ fn wasm() -> &'static [u8] {
     })
 }
 
-/// One copy of the script: its key, tag and own component ids (Source, Seen, Mark).
+/// One copy of the script: its key, tag and own component ids (Source, Seen, Mark, and the one for its stops).
 struct Copy {
     key: Hash,
     tag: ComponentId,
-    ids: [ComponentId; 3],
+    ids: [ComponentId; 4],
 }
 
 impl Copy {
     fn new(k: u8) -> Copy {
         let base = ComponentId::FIRST_USER + 1000 * k as u128;
-        Copy {
-            key: Hash([k; 32]),
-            tag: ComponentId(base),
-            ids: [ComponentId(base + 1), ComponentId(base + 2), ComponentId(base + 3)],
-        }
+        Copy { key: Hash([k; 32]), tag: ComponentId(base), ids: [1, 2, 3, 4].map(|k| ComponentId(base + k)) }
     }
 }
 
@@ -104,7 +100,7 @@ fn frame(store: &mut SimStore, logic: &mut Logic, f: u64) {
         let mut ctx = StageCtx::new(LineId::origin(), 60, stage, &none);
         ctx.validate = Some(Arc::clone(&ok));
         let r = logic.run_stage(store, &mut ctx);
-        assert!(r.faults.is_empty(), "{:?}", r.faults);
+        assert!(r.failures().is_empty(), "{:?}", r.failures());
     }
 }
 
@@ -232,11 +228,12 @@ fn cycle_world() -> (SimStore, Logic, ObjectId, Hash, [ComponentId; 2]) {
     let e = runtime::engine(&s).unwrap();
     let (key, tag) = (Hash([5; 32]), ComponentId(ComponentId::FIRST_USER + 9000));
     let ids = [ComponentId(tag.0 + 1), ComponentId(tag.0 + 2)];
+    let all = [ids[0], ids[1], ComponentId(tag.0 + 3)];
     let mut registry = Registry::new();
     let script = Script::load(&e, s, cycle_wasm()).unwrap();
     let m = run::read_manifest(&script).unwrap();
     registry.register(ComponentDesc::new(tag, "pe.tag", Vec::new()).unwrap()).unwrap();
-    for (d, &id) in m.components.iter().zip(&ids) {
+    for (d, &id) in m.components.iter().zip(&all) {
         registry.register(run::component_desc(d, id).unwrap()).unwrap();
     }
     let mut store = SimStore::new(Arc::new(registry), 0x5eed);
@@ -247,7 +244,7 @@ fn cycle_world() -> (SimStore, Logic, ObjectId, Hash, [ComponentId; 2]) {
         store.insert_raw(id, o, &0u32.to_le_bytes()).unwrap();
     }
     let mut logic = Logic::new(RunSettings::default());
-    let mut l = Loaded::bind(key, script, m, &ids, tag, &[], store.registry()).unwrap();
+    let mut l = Loaded::bind(key, script, m, &all, tag, &[], store.registry()).unwrap();
     l.set_born(Frame(0));
     logic.insert(l);
     (store, logic, o, key, ids)
@@ -361,7 +358,7 @@ fn a_stopped_script_takes_no_place_in_the_order() {
                     let mut ctx = StageCtx::new(LineId::origin(), 60, stage, &faulted);
                     ctx.validate = Some(Arc::new(|_, _, _| Ok(())));
                     let r = logic.run_stage(&mut store, &mut ctx);
-                    assert!(r.faults.is_empty(), "{:?}", r.faults);
+                    assert!(r.failures().is_empty(), "{:?}", r.failures());
                     touched.extend(r.touches.into_iter().filter(|t| t.script == stopped.key).map(|t| t.touched));
                 }
                 assert_eq!(u32_of(&store, a.ids[1], o), f as u32, "look sees this step's count ({has_module})");

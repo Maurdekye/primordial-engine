@@ -8,7 +8,9 @@ use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 use pe_core::{Frame, Hash, LineId, ObjectId};
-use pe_logic::run::{self, EngineComponent, Loaded, Logic, Refused, RunSettings, StageCtx, StageReport, Touch};
+use pe_logic::run::{
+    self, EngineComponent, Loaded, Logic, Refused, RunSettings, StageCtx, StageReport, Stopped, Touch,
+};
 use pe_logic::runtime::{self, Fault, Script, Settings};
 use pe_sdk::layout::Stage;
 use pe_sim::{ComponentDesc, ComponentId, FieldDesc, FieldKind, Registry, SimStore};
@@ -225,7 +227,7 @@ fn systems_run_in_order_and_the_copy_in_skip_changes_nothing() {
             let mut skipped = 0;
             for f in 1..=3 {
                 let (pre, post) = w.frame(f);
-                assert!(pre.faults.is_empty() && post.faults.is_empty(), "{pre:?} {post:?}");
+                assert!(pre.failures().is_empty() && post.failures().is_empty(), "{pre:?} {post:?}");
                 fuel += pre.fuel + post.fuel;
                 skipped += pre.skipped_in;
             }
@@ -255,7 +257,7 @@ fn a_metered_module_loads_as_it_is_and_runs_identically() {
             let mut fuel = 0;
             for f in 1..=3 {
                 let (pre, post) = w.frame(f);
-                assert!(pre.faults.is_empty() && post.faults.is_empty(), "{pre:?} {post:?}");
+                assert!(pre.failures().is_empty() && post.failures().is_empty(), "{pre:?} {post:?}");
                 fuel += pre.fuel + post.fuel;
             }
             out.push((w.store.state_hash(), fuel));
@@ -308,7 +310,7 @@ fn a_reset_before_every_call_shows_only_state_carried_between_calls() {
             let mut calls = 0;
             for f in 1..=2 {
                 let (pre, post) = w.frame(f);
-                assert!(pre.faults.is_empty() && post.faults.is_empty(), "{pre:?} {post:?}");
+                assert!(pre.failures().is_empty() && post.failures().is_empty(), "{pre:?} {post:?}");
                 calls += pre.calls;
             }
             let last = w.row("Carried", ObjectId::from_u128(5000)).map(|r| u32s(&r)[0]);
@@ -344,7 +346,7 @@ fn a_system_over_many_objects_runs_in_batches() {
             w.object(k, &[("Counter", counter(k as u32, 1)), ("Doubled", le(&[0], &[8]))]);
         }
         let (pre, _) = w.frame(1);
-        assert!(pre.faults.is_empty(), "{:?}", pre.faults);
+        assert!(pre.failures().is_empty(), "{:?}", pre.failures());
         // Two systems over 5000 rows, more than one batch each.
         assert!(pre.calls > 2, "calls {}", pre.calls);
         assert_eq!(pre.written.len(), 2 * n as usize);
@@ -365,7 +367,7 @@ fn creates_destroys_and_events_apply_and_replay_identically() {
         let mut first = Vec::new();
         for f in 1..=6 {
             let (pre, post) = w.frame(f);
-            assert!(pre.faults.is_empty() && post.faults.is_empty(), "{pre:?} {post:?}");
+            assert!(pre.failures().is_empty() && post.failures().is_empty(), "{pre:?} {post:?}");
             first.push((w.store.state_hash(), pre.created.clone(), post.destroyed.clone(), pre.events.clone()));
         }
         // Frames 1-3 each create one child, with the id pe-core derives for the spawner's first spawn of the frame.
@@ -412,7 +414,7 @@ fn random_streams_are_keyed_by_frame_object_and_stream() {
 }
 
 #[test]
-fn a_fault_discards_the_whole_call_and_the_script_stops() {
+fn a_fault_stops_the_script_on_that_object_only() {
     big_stack(|| {
         let cases: [(u32, Expect); 5] = [
             (1, |f| *f == Fault::InvalidRow { component: "Trouble".into(), field: "out".into() }),
@@ -424,24 +426,107 @@ fn a_fault_discards_the_whole_call_and_the_script_stops() {
         ];
         for (trigger, expect) in cases {
             let mut w = World::new(RunSettings { fuel_per_call: 2_000_000, ..RunSettings::default() });
-            // A well-behaved row first: its write is discarded with the faulting row's.
-            let calm = w.object(1, &[("Trouble", trouble(0, ObjectId::NONE))]);
-            w.object(2, &[("Trouble", trouble(trigger, ObjectId::NONE))]);
-            let before = w.row("Trouble", calm);
+            let good = [1, 3].map(|n| w.object(n, &[("Trouble", trouble(0, ObjectId::NONE))]));
+            let bad = w.object(2, &[("Trouble", trouble(trigger, ObjectId::NONE))]);
+            let before = w.row("Trouble", bad);
             let (_, post) = w.frame(1);
-            assert_eq!(post.faults.len(), 1, "trigger {trigger}: {post:?}");
-            let fault = &post.faults[0];
-            assert!(expect(&fault.fault), "trigger {trigger}: {:?}", fault.fault);
-            assert_eq!((fault.script, fault.system.as_str(), fault.frame), (KEY, "trouble", Frame(1)));
-            assert!(post.written.is_empty());
-            assert_eq!(w.row("Trouble", calm), before, "trigger {trigger}");
+            assert!(post.faults.is_empty(), "trigger {trigger}: {post:?}");
+            let [stop] = &post.stops[..] else { panic!("trigger {trigger}: {post:?}") };
+            assert!(expect(&stop.fault), "trigger {trigger}: {:?}", stop.fault);
+            assert_eq!((stop.script, stop.system.as_str(), stop.object, stop.frame), (KEY, "trouble", bad, Frame(1)));
+            assert_eq!(w.row("Trouble", bad), before, "trigger {trigger}");
+            let mark = Stopped::read(&w.row("pe.stopped", bad).unwrap()).unwrap();
+            assert_eq!((mark.step, Some(mark.code)), (1, stop.fault.code()));
+            let times =
+                |w: &World| good.map(|o| f32::from_le_bytes(w.row("Trouble", o).unwrap()[4..8].try_into().unwrap()));
+            assert_eq!(times(&w), [1.0; 2], "trigger {trigger}: the others ran, once");
 
-            // Kept faulted by the caller, the script runs nothing in the next frame.
-            w.store.set_frame(Frame(2));
-            let faulted = BTreeSet::from([KEY]);
-            let pre = w.stage(Stage::PrePhysics, &faulted);
-            let post = w.stage(Stage::PostPhysics, &faulted);
-            assert_eq!((pre.calls, post.calls), (0, 0));
+            // From then on it rests there, whatever the object holds now.
+            w.store.insert_raw(w.id("Trouble"), bad, &trouble(0, ObjectId::NONE)).unwrap();
+            let (_, post) = w.frame(2);
+            assert!(post.failures().is_empty(), "{post:?}");
+            assert_eq!((times(&w), w.row("Trouble", bad).unwrap()), ([2.0; 2], trouble(0, ObjectId::NONE)));
+            assert!(post.touches[0].touched.contains(&bad), "another history may not have stopped it");
+
+            // A version that first ran after the failure isn't stopped by it.
+            let mut newer = w.logic.remove(KEY).unwrap();
+            newer.set_activated(Frame(3));
+            w.logic.insert(newer);
+            let (_, post) = w.frame(3);
+            assert!(post.failures().is_empty(), "{post:?}");
+            assert_ne!(w.row("Trouble", bad).unwrap(), trouble(0, ObjectId::NONE), "it ran");
+        }
+    });
+}
+
+/// However many objects a script fails on in one step, what it does on the others is what it would do if those weren't
+/// there, and other scripts and steps lose nothing.
+#[test]
+fn what_a_script_does_elsewhere_is_as_if_the_objects_it_fails_on_werent_there() {
+    big_stack(|| {
+        let run = |bad: bool| {
+            let mut w = World::new(RunSettings::default());
+            let mut good = Vec::new();
+            for n in 1..=900 {
+                match n % 3 {
+                    0 if bad => drop(w.object(n, &[("Trouble", trouble(2, ObjectId::NONE))])),
+                    1 => good.push(w.object(n, &[("Trouble", trouble(0, ObjectId::NONE))])),
+                    2 => good.push(w.object(n, &[("Dice", vec![0; 16]), ("Spawner", le(&[2, 0], &[4, 4]))])),
+                    _ => {}
+                }
+            }
+            let mut stops = 0;
+            for f in 1..=4 {
+                let (pre, post) = w.frame(f);
+                assert!(pre.faults.is_empty() && post.faults.is_empty(), "{:?} {:?}", pre.faults, post.faults);
+                stops += pre.stops.len() + post.stops.len();
+            }
+            let rows = |name: &str| good.iter().map(|&o| w.row(name, o)).collect::<Vec<_>>();
+            (stops, rows("Trouble"), rows("Dice"), rows("Spawner"))
+        };
+        let ((with, a, b, c), (without, x, y, z)) = (run(true), run(false));
+        assert_eq!((with, without), (300, 0));
+        assert!(a == x && b == y && c == z);
+    });
+}
+
+/// Nor does it find anything in its memory of the calls that were undone or only tried, wherever the object is that it
+/// fails on, by a panic or by a command. Red: its memory isn't put back after the search.
+#[test]
+fn a_script_keeps_nothing_of_the_search_for_what_it_failed_on() {
+    big_stack(|| {
+        for (go, bad) in [1, 2].into_iter().flat_map(|go| [1, 5, 9].map(|n| (go, n))) {
+            let mut w = World::new(RunSettings::default());
+            let all: Vec<_> =
+                (1..=9).map(|n| w.object(n, &[("Fuse", le(&[if n == bad { go } else { 0 }, 0], &[4, 4]))])).collect();
+            let bad = all[bad as usize - 1];
+            w.store.create(ObjectId::spawned(w.line, bad, Frame(1), 0)).unwrap();
+            let (_, post) = w.frame(1);
+            let on: Vec<_> = post.stops.iter().map(|s| s.object).collect();
+            assert_eq!((post.faults.len(), on), (0, vec![bad]), "{go}");
+            let good = all.iter().filter(|&&o| o != bad);
+            let seen: Vec<u32> = good.map(|&o| u32s(&w.row("Fuse", o).unwrap())[1]).collect();
+            assert_eq!(seen, (0..8).collect::<Vec<_>>(), "{go}: as if there were only these eight");
+        }
+    });
+}
+
+/// A script that never ends on many objects uses up the step, and stops everywhere: else it would take every script's
+/// next steps too.
+#[test]
+fn a_script_that_never_ends_on_many_objects_stops_everywhere() {
+    big_stack(|| {
+        for (loops, everywhere) in [(1, false), (8, true)] {
+            let settings = RunSettings { fuel_per_step: 8_000_000, fuel_per_call: 2_000_000, ..RunSettings::default() };
+            let mut w = World::new(settings);
+            for n in 1..=loops {
+                w.object(n, &[("Trouble", trouble(3, ObjectId::NONE))]);
+            }
+            w.object(100, &[("Trouble", trouble(0, ObjectId::NONE))]);
+            let (_, post) = w.frame(1);
+            assert_eq!(post.faults.len(), everywhere as usize, "{loops}: {post:?}");
+            assert!(post.failures().iter().all(|f| matches!(f.fault, Fault::Fuel { .. })), "{post:?}");
+            assert!(post.work <= 14_000_000, "the budget, and what failures may use besides");
         }
     });
 }
@@ -455,7 +540,7 @@ fn a_script_destroys_only_objects_carrying_its_tag() {
         w.store.create(foreign).unwrap();
         w.object(1, &[("Trouble", trouble(5, foreign))]);
         let (_, post) = w.frame(1);
-        assert!(matches!(post.faults[0].fault, Fault::BadCommand(_)), "{post:?}");
+        assert!(matches!(post.failures()[0].fault, Fault::BadCommand(_)), "{post:?}");
         assert!(w.store.exists(foreign));
 
         // The hole the coordinator named: an object given one of the script's components, as an edit
@@ -464,7 +549,7 @@ fn a_script_destroys_only_objects_carrying_its_tag() {
         let theirs = w.untagged(60, &[("Counter", counter(0, 1))]);
         w.object(1, &[("Trouble", trouble(5, theirs))]);
         let (_, post) = w.frame(1);
-        assert!(matches!(post.faults[0].fault, Fault::BadCommand(_)), "{post:?}");
+        assert!(matches!(post.failures()[0].fault, Fault::BadCommand(_)), "{post:?}");
         assert!(w.store.exists(theirs));
 
         // An object the script is attached to (it carries the tag), though the script did not create it, is
@@ -473,7 +558,7 @@ fn a_script_destroys_only_objects_carrying_its_tag() {
         let attached = w.object(70, &[("Counter", counter(0, 1))]);
         w.object(1, &[("Trouble", trouble(5, attached))]);
         let (_, post) = w.frame(1);
-        assert!(post.faults.is_empty(), "{post:?}");
+        assert!(post.failures().is_empty(), "{post:?}");
         assert_eq!(post.destroyed, [attached]);
         assert!(!w.store.exists(attached));
     });
@@ -521,7 +606,7 @@ fn a_held_spawn_is_not_destroyed() {
         w.frame(2);
         // Due for reaping at frame 3, but held: refused, not a fault, and the child stays.
         let (_, post) = w.frame_guarded(3, &[child]);
-        assert!(post.faults.is_empty(), "{post:?}");
+        assert!(post.failures().is_empty(), "{post:?}");
         assert_eq!(post.refused, [(child, Refused::Guarded(child))]);
         assert!(w.store.exists(child));
         // Released, it goes at the next frame.
@@ -546,7 +631,7 @@ fn destroying_a_spawn_orphans_what_others_put_beneath_it() {
         w.store.set_parent(inner, Some(addon), None).unwrap();
         w.frame(2);
         let (_, post) = w.frame(3);
-        assert!(post.faults.is_empty(), "{post:?}");
+        assert!(post.failures().is_empty(), "{post:?}");
         assert_eq!((post.destroyed.as_slice(), post.orphaned.as_slice()), ([child].as_slice(), [addon].as_slice()));
         assert!(!w.store.exists(child));
         assert_eq!((w.store.parent(addon), w.store.parent(inner)), (None, Some(addon)));
@@ -565,15 +650,19 @@ fn a_fault_while_applying_discards_the_rows_written_before_it() {
         w.store.create(squatter).unwrap();
         let (hash, row) = (w.store.state_hash(), w.row("Spawner", sp));
         let (pre, _) = w.frame(1);
-        assert_eq!(pre.faults.len(), 1, "{pre:?}");
-        assert!(matches!(&pre.faults[0].fault, Fault::Other(m) if m.starts_with("create")), "{pre:?}");
-        assert_eq!(pre.faults[0].system, "spawn");
+        assert_eq!(pre.failures().len(), 1, "{pre:?}");
+        assert!(matches!(&pre.failures()[0].fault, Fault::Other(m) if m.starts_with("create")), "{pre:?}");
+        assert_eq!(pre.failures()[0].system, "spawn");
         assert_eq!(w.row("Spawner", sp), row, "the row written before the failed create is discarded");
-        assert!(pre.written.is_empty() && pre.created.is_empty() && pre.events.is_empty(), "{pre:?}");
+        // All it wrote is the mark that it is stopped there (3.6).
+        let stopped = w.id("pe.stopped");
+        assert_eq!(pre.written, [(stopped, sp)]);
+        assert!(pre.created.is_empty() && pre.events.is_empty(), "{pre:?}");
         let mut objects = vec![sp, squatter];
         objects.sort();
         assert!(w.store.objects().eq(objects), "nothing created");
         w.store.set_frame(Frame(0));
+        w.store.remove_raw(stopped, sp).unwrap();
         assert_eq!(w.store.state_hash(), hash);
     });
 }
@@ -597,7 +686,7 @@ fn a_destroy_the_world_refuses_leaves_the_orphans_where_they_were() {
             let mut ctx = StageCtx::new(w.line, 60, stage, &none);
             ctx.destroy = Some(&mut refuse);
             let r = w.logic.run_stage(&mut w.store, &mut ctx);
-            assert!(r.faults.is_empty(), "{r:?}");
+            assert!(r.failures().is_empty(), "{r:?}");
             if stage == Stage::PostPhysics {
                 assert!(matches!(r.refused.as_slice(), [(c, Refused::World(_))] if *c == child), "{r:?}");
                 assert!(r.destroyed.is_empty() && r.orphaned.is_empty(), "{r:?}");
@@ -621,7 +710,7 @@ fn touches_are_reported_only_where_asked_for() {
             let mut ctx = StageCtx::new(w.line, 60, Stage::PrePhysics, &none);
             ctx.touches = touches;
             let r = w.logic.run_stage(&mut w.store, &mut ctx);
-            assert!(!r.written.is_empty() && r.faults.is_empty(), "{r:?}");
+            assert!(!r.written.is_empty() && r.failures().is_empty(), "{r:?}");
             (r.touches.len(), r.written, r.fuel, w.row("Counter", o), w.row("Doubled", o))
         };
         let (on, off) = (run(true), run(false));
@@ -638,7 +727,7 @@ fn a_column_a_script_declared_read_is_copied_in_again_whatever_it_wrote_there() 
         let mut w = World::new(RunSettings::default());
         let o = w.object(1, &[("Sneak", le(&[5], &[4])), ("Peeked", le(&[0], &[4]))]);
         let (pre, _) = w.frame(1);
-        assert!(pre.faults.is_empty(), "{pre:?}");
+        assert!(pre.failures().is_empty(), "{pre:?}");
         assert_eq!(u32s(&w.row("Sneak", o).unwrap()), [5], "a write to a read column is never applied");
         assert_eq!(u32s(&w.row("Peeked", o).unwrap()), [5], "peek saw the store's row, not the forged write");
     });
@@ -665,7 +754,7 @@ fn the_write_back_finds_exactly_the_changed_rows_in_runs_and_gaps() {
         }
         w.object(2001, &[("Counter", counter(3, 0)), ("Doubled", le(&[0], &[8]))]);
         let (pre, _) = w.frame(1);
-        assert!(pre.faults.is_empty(), "{pre:?}");
+        assert!(pre.failures().is_empty(), "{pre:?}");
         let c = w.id("Counter");
         let d = w.id("Doubled");
         let o = ObjectId::from_u128;
@@ -695,7 +784,7 @@ fn a_change_only_in_the_tail_of_a_row_that_straddles_a_block_is_written() {
             w.object(k, &[("Wide", le(&[flag, 5, 0], &[8, 8, 8]))]);
         }
         let (_, post) = w.frame(1);
-        assert!(post.faults.is_empty(), "{post:?}");
+        assert!(post.failures().is_empty(), "{post:?}");
         let o = ObjectId::from_u128;
         assert_eq!(post.written, vec![(w.id("Wide"), o(11))]);
         assert_eq!(u64s(&w.row("Wide", o(11)).unwrap()), [1, 5, 1]);
@@ -716,7 +805,7 @@ fn finding_rows_is_one_merge_walk_per_column_per_call_whatever_the_batches() {
             w.object(k, &[("Counter", counter(1, 1)), ("Doubled", le(&[2], &[8]))]);
         }
         let (pre, _) = w.frame(1);
-        assert!(pre.faults.is_empty(), "{pre:?}");
+        assert!(pre.failures().is_empty(), "{pre:?}");
         assert!(pre.batches >= 6, "want several batches per system: {}", pre.batches);
         assert!(pre.join_steps <= 8 * N as u64, "{} steps for {N} objects", pre.join_steps);
         assert_eq!(u64s(&w.row("Doubled", ObjectId::from_u128(N)).unwrap()), [4]);
@@ -745,7 +834,7 @@ fn a_hold_on_an_orphan_does_not_stop_the_destroy_and_removed_lists_what_went() {
         let mut w = World::new(RunSettings::default());
         let (child, kid, addon, inner) = build(&mut w);
         let (_, post) = w.frame_guarded(3, &[addon, inner]);
-        assert!(post.faults.is_empty() && post.refused.is_empty(), "{post:?}");
+        assert!(post.failures().is_empty() && post.refused.is_empty(), "{post:?}");
         assert_eq!(post.destroyed, [child]);
         let mut removed = post.removed.clone();
         removed.sort();
@@ -772,7 +861,7 @@ fn a_script_writes_an_engine_component_only_where_it_is_attached() {
         let other = w.untagged(2, &[]);
         w.store.insert_raw(LIGHT, other, &light(1.0)).unwrap();
         let (_, post) = w.frame_checked(1, Arc::new(|_, _, _| Ok(())));
-        assert!(post.faults.is_empty(), "{post:?}");
+        assert!(post.failures().is_empty(), "{post:?}");
         assert_eq!(post.written, vec![(LIGHT, lamp)]);
         assert_eq!(intensity(w.store.get_raw(LIGHT, lamp).unwrap()), 2.0);
         assert_eq!(intensity(w.store.get_raw(LIGHT, other).unwrap()), 1.0);
@@ -791,8 +880,11 @@ fn an_engine_row_the_world_refuses_faults_the_call() {
             if c == LIGHT && intensity(row) > 1.5 { Err("intensity".to_string()) } else { Ok(()) }
         };
         let (_, post) = w.frame_checked(1, Arc::new(check));
-        assert_eq!(post.faults.len(), 1, "{post:?}");
-        assert_eq!(post.faults[0].fault, Fault::InvalidRow { component: "Light".into(), field: "intensity".into() });
+        assert_eq!(post.failures().len(), 1, "{post:?}");
+        assert_eq!(
+            post.failures()[0].fault,
+            Fault::InvalidRow { component: "Light".into(), field: "intensity".into() }
+        );
         assert_eq!(intensity(w.store.get_raw(LIGHT, lamp).unwrap()), 1.0);
     });
 }
@@ -803,7 +895,7 @@ fn a_create_of_an_engine_component_is_refused() {
         let mut w = World::new(RunSettings::default());
         w.object(1, &[("Beacon", le(&[1], &[4]))]);
         let (_, post) = w.frame(1);
-        assert!(matches!(&post.faults[0].fault, Fault::BadCommand(m) if m.contains("engine")), "{post:?}");
+        assert!(matches!(&post.failures()[0].fault, Fault::BadCommand(m) if m.contains("engine")), "{post:?}");
         assert!(post.created.is_empty());
     });
 }
@@ -991,7 +1083,7 @@ fn an_engine_row_with_no_world_check_faults_the_call() {
         w.store.insert_raw(LIGHT, lamp, &light(1.0)).unwrap();
         let (_, post) = w.frame(1);
         let no_check = |f: &Fault| matches!(f, Fault::InvalidRow { component, field } if component == "Light" && field.contains("no world check"));
-        assert!(no_check(&post.faults[0].fault), "{post:?}");
+        assert!(no_check(&post.failures()[0].fault), "{post:?}");
         assert_eq!(intensity(w.store.get_raw(LIGHT, lamp).unwrap()), 1.0);
     });
 }
@@ -1011,7 +1103,7 @@ fn an_untagged_object_under_a_surviving_parent_is_not_moved() {
         w.store.set_parent(d, Some(c), None).unwrap();
         w.object(1, &[("Trouble", trouble(5, a))]);
         let (_, post) = w.frame(1);
-        assert!(post.faults.is_empty(), "{post:?}");
+        assert!(post.failures().is_empty(), "{post:?}");
         assert_eq!((post.removed.as_slice(), post.orphaned.as_slice()), ([a].as_slice(), [b].as_slice()));
         assert_eq!((w.store.parent(b), w.store.parent(c), w.store.parent(d)), (None, Some(b), Some(c)));
     });
@@ -1059,7 +1151,7 @@ fn the_touch_is_the_bound_objects_and_every_command_target() {
         let t2 = w.object(9003, &[("Trouble", trouble(5, h))]);
 
         let (pre, post) = w.frame_guarded(1, &[h]);
-        assert!(pre.faults.is_empty() && post.faults.is_empty(), "{:?} {:?}", pre.faults, post.faults);
+        assert!(pre.failures().is_empty() && post.failures().is_empty(), "{:?} {:?}", pre.failures(), post.failures());
         assert!(pre.batches > 3, "batches {}", pre.batches);
         let c1 = ObjectId::spawned(w.line, sp, Frame(1), 0);
         assert_eq!(pre.created, [(c1, sp)]);
@@ -1095,8 +1187,8 @@ fn the_touch_is_the_bound_objects_and_every_command_target() {
     });
 }
 
-/// A script that doesn't run still reports what it is bound to: kept faulted by the world, every system's objects;
-/// faulted earlier in the frame, the skipped later systems' objects too. Whether a script is faulted can differ
+/// A script that doesn't run still reports what it is bound to: stopped on an object, that object too; kept faulted by
+/// the world, every system's objects. Whether a script is faulted can differ
 /// between two histories (re-solve step 4).
 #[test]
 fn a_faulted_script_still_reports_what_it_is_bound_to() {
@@ -1105,11 +1197,12 @@ fn a_faulted_script_still_reports_what_it_is_bound_to() {
         let a = w.object(1, &[("Counter", counter(0, 1))]);
         let bad = w.object(2, &[("Trouble", trouble(2, ObjectId::NONE))]);
         // Bound by `widen`, which runs after `trouble` in post-physics.
-        let wide = w.object(3, &[("Wide", le(&[0, 0, 0], &[8, 8, 8]))]);
+        let wide = w.object(3, &[("Wide", le(&[1, 0, 0], &[8, 8, 8]))]);
         let (pre, post) = w.frame(1);
         assert_eq!(pre.touches, touch(&[a], &[]));
-        assert_eq!(post.faults.len(), 1);
-        assert!(post.written.is_empty(), "widen did not run: {:?}", post.written);
+        assert_eq!(post.failures().len(), 1);
+        assert!(post.written.contains(&(w.id("pe.stopped"), bad)), "{:?}", post.written);
+        assert_eq!(u64s(&w.row("Wide", wide).unwrap()), [1, 0, 1], "`widen` ran on the other object");
         assert_eq!(post.touches, touch(&[bad, wide], &[]));
 
         w.store.set_frame(Frame(2));
@@ -1165,19 +1258,24 @@ fn near_the_worlds_limit_a_script_that_makes_objects_reads_the_world() {
 #[ignore = "a measurement, not a check"]
 fn cost_of_systems_on_10_000_objects() {
     big_stack(|| {
-        let mut w = World::new(RunSettings { fuel_per_call: u64::MAX / 4, ..RunSettings::default() });
-        for k in 1..=10_000 {
-            w.object(k, &[("Counter", counter(1, 1)), ("Doubled", le(&[2], &[8]))]);
+        for stopped in [0, 1, 1_000] {
+            let mut w = World::new(RunSettings { fuel_per_call: u64::MAX / 4, ..RunSettings::default() });
+            for k in 1..=10_000 {
+                let o = w.object(k, &[("Counter", counter(1, 1)), ("Doubled", le(&[2], &[8]))]);
+                if k <= stopped {
+                    w.store.insert_raw(w.id("pe.stopped"), o, &[0; 16]).unwrap();
+                }
+            }
+            let mut ms = Vec::new();
+            for f in 1..=240 {
+                let t = std::time::Instant::now();
+                let (pre, post) = w.frame(f);
+                ms.push(t.elapsed().as_secs_f64() * 1e3);
+                assert!(pre.failures().is_empty() && post.failures().is_empty(), "{pre:?}");
+            }
+            ms.sort_by(f64::total_cmp);
+            println!("10,000 objects, stopped on {stopped}: median {:.3} ms, p95 {:.3} ms a step", ms[120], ms[228]);
         }
-        let mut ms = Vec::new();
-        for f in 1..=240 {
-            let t = std::time::Instant::now();
-            let (pre, post) = w.frame(f);
-            ms.push(t.elapsed().as_secs_f64() * 1e3);
-            assert!(pre.faults.is_empty() && post.faults.is_empty(), "{pre:?}");
-        }
-        ms.sort_by(f64::total_cmp);
-        println!("10,000 objects: median {:.3} ms, p95 {:.3} ms a step", ms[120], ms[228]);
     });
 }
 
@@ -1198,7 +1296,7 @@ fn a_script_counts_on_where_its_domain_was_closed() {
                 let mut ctx = StageCtx::new(w.line, 60, stage, &none);
                 ctx.steps_before = before;
                 let r = w.logic.run_stage(&mut w.store, &mut ctx);
-                assert!(r.faults.is_empty(), "{:?}", r.faults);
+                assert!(r.failures().is_empty(), "{:?}", r.failures());
                 made.extend(r.created);
             }
             assert_eq!(made, [(ObjectId::spawned(w.line, sp, Frame(frame), 0), sp)]);

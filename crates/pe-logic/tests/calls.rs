@@ -43,6 +43,8 @@ const BREAKS: u32 = 6;
 const FORCES_NAN: u32 = 7;
 const KNOCKS_AND_MAKES: u32 = 8;
 const CLOCKS: u32 = 9;
+const ASKS: u32 = 10;
+const ASKS_AND_PANICS: u32 = 11;
 /// `Pressed.result`.
 const GONE: u32 = 1;
 const NO_METHOD: u32 = 2;
@@ -65,6 +67,9 @@ fn tag(key: Hash) -> ComponentId {
 fn id(key: Hash, name: &str) -> ComponentId {
     let names: &[&str] =
         if key == DOOR { &["Door", "Lock", "Seen", "Knock"] } else { &["Button", "Pressed", "Wedge", "Gauge", "Tip"] };
+    if name == pe_world::script::STOPS_NAME {
+        return ComponentId(base(key) + 50);
+    }
     ComponentId(base(key) + 1 + names.iter().position(|n| *n == name).unwrap() as u128)
 }
 
@@ -247,8 +252,15 @@ fn words(w: &[u32]) -> Vec<u8> {
     w.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
 
-fn faults(r: &StageReport) -> Vec<(Hash, &str, Fault)> {
-    r.faults.iter().map(|f| (f.script, f.system.as_str(), f.fault.clone())).collect()
+/// Whose systems and methods failed, and how.
+fn faults(r: &StageReport) -> Vec<(Hash, &'static str, Fault)> {
+    let name = |s: String| ["open", "press", "knock", "angle", ""].into_iter().find(|n| *n == s).expect("a known name");
+    r.failures().into_iter().map(|f| (f.script, name(f.system), f.fault)).collect()
+}
+
+/// The objects each script stopped on.
+fn stopped(r: &StageReport) -> Vec<(Hash, ObjectId)> {
+    r.stops.iter().map(|s| (s.script, s.object)).collect()
 }
 
 /// Three buttons push one door in one step: each call sees what the ones before it wrote, by a method and by `ctx.get`
@@ -331,7 +343,7 @@ fn a_method_with_another_signature_is_no_method() {
         let b = m.button(10, BUTTON, door, OPENS, 1.0);
         let (script, mut changed) = load("door");
         changed.systems.iter_mut().find(|s| s.name == "open").unwrap().results.clear();
-        let own = ["Door", "Lock", "Seen", "Knock"].map(|n| id(DOOR, n));
+        let own = ["Door", "Lock", "Seen", "Knock", "pe.stopped"].map(|n| id(DOOR, n));
         let table = [EngineComponent { name: "pe.Transform", id: ComponentId::TRANSFORM, scripts_may_write: true }];
         let l = Loaded::bind(DOOR, script, changed, &own, tag(DOOR), &table, m.store.registry()).unwrap();
         m.logic.insert(l);
@@ -342,9 +354,9 @@ fn a_method_with_another_signature_is_no_method() {
 }
 
 /// A method that panics, or writes a row no store holds, loses what it wrote and stops its own script; its callers go on,
-/// before and after it.
+/// before and after it, and so does its script on other objects.
 #[test]
-fn a_method_that_breaks_stops_its_own_script_only() {
+fn a_method_that_breaks_stops_its_script_on_that_object_only() {
     big_stack(|| {
         for (lock, fault) in [
             (PANICS, Fault::Unreachable),
@@ -354,33 +366,60 @@ fn a_method_that_breaks_stops_its_own_script_only() {
             let (good, bad) = (m.door(1, OPEN), m.door(2, lock));
             let b: Vec<ObjectId> =
                 (10..).zip([good, bad, good]).map(|(n, d)| m.button(n, BUTTON, d, OPENS, 1.0)).collect();
-            assert_eq!(faults(&m.step(0)), [(DOOR, "open", fault)]);
-            let got: Vec<u32> = b.iter().map(|&b| m.result(BUTTON, b)).collect();
-            assert_eq!(got, [OPENED, STOPPED, STOPPED]);
-            assert_eq!((m.angle(good), m.angle(bad)), ((1.0, 1), (0.0, 0)), "the first call's write stands");
-            assert_eq!(m.float(DOOR, "Seen", good, 0), 0.0, "its systems have stopped too");
-            // The world keeps the fault: its methods stay stopped, and the caller still runs.
-            assert_eq!(faults(&m.step_with(1, &BTreeSet::from([DOOR]), &[])), []);
-            assert_eq!((m.result(BUTTON, b[0]), m.angle(good)), (STOPPED, (1.0, 1)));
+            let r = m.step(0);
+            assert_eq!((faults(&r), stopped(&r)), (vec![(DOOR, "open", fault)], vec![(DOOR, bad)]));
+            let results = |m: &Machine| b.iter().map(|&b| m.result(BUTTON, b)).collect::<Vec<_>>();
+            assert_eq!(results(&m), [OPENED, STOPPED, OPENED]);
+            assert_eq!((m.angle(good), m.angle(bad)), ((2.0, 2), (0.0, 0)), "both other calls stand");
+            // The object keeps the mark: the method stays stopped there, whatever it would do now.
+            m.lock(bad, OPEN);
+            let r = m.step(1);
+            assert_eq!((faults(&r), results(&m)), (vec![], vec![OPENED, STOPPED, OPENED]));
+            assert_eq!((m.angle(good), m.angle(bad)), ((4.0, 4), (0.0, 0)));
+            // Stopped as a whole by the world, it is nowhere.
+            assert_eq!(faults(&m.step_with(2, &BTreeSet::from([DOOR]), &[])), []);
+            assert_eq!((results(&m), m.angle(good)), (vec![STOPPED; 3], (4.0, 4)));
         }
     });
 }
 
-/// A method that never ends uses up its caller's fuel, so its caller faults and the method's script doesn't. It runs again
-/// as if nothing had happened.
+/// The scripts a failing system calls keep nothing in their memory either of the calls that were undone or only tried.
+/// Red: only the caller's memory is put back.
+#[test]
+fn a_called_script_keeps_nothing_of_the_search_for_what_its_caller_failed_on() {
+    big_stack(|| {
+        for bad in 0..4 {
+            let mut m = Machine::new(door_and_button());
+            let door = m.door(1, OPEN);
+            let does = |n| if n == bad { ASKS_AND_PANICS } else { ASKS };
+            let b: Vec<_> = (0..4).map(|n| m.button(10 + n, BUTTON, door, does(n), 0.0)).collect();
+            assert_eq!(stopped(&m.step(0)), [(BUTTON, b[bad as usize])]);
+            let good = (0..4).filter(|&n| n != bad).map(|n| m.result(BUTTON, b[n as usize]));
+            assert_eq!(good.collect::<Vec<_>>(), [0, 1, 2], "as if only these three had asked");
+        }
+    });
+}
+
+/// A method that never ends uses up its caller's fuel, so its caller stops, on the object that called it, and the method's
+/// script doesn't. What the caller does on other objects stands.
 #[test]
 fn a_method_that_never_ends_stops_its_caller() {
     big_stack(|| {
         let mut m = Machine::new(door_and_button());
         let (first, stuck) = (m.door(1, OPEN), m.door(2, HANGS));
         m.button(10, BUTTON, first, OPENS, 1.0);
-        m.button(11, BUTTON, stuck, OPENS, 1.0);
+        let caller = m.button(11, BUTTON, stuck, OPENS, 1.0);
         let budget = RunSettings::default().fuel_per_call;
-        assert_eq!(faults(&m.step(0)), [(BUTTON, "press", Fault::Fuel { budget })]);
-        assert_eq!((m.angle(first), m.angle(stuck)), ((0.0, 0), (0.0, 0)), "all the caller did is dropped");
+        let r = m.step(0);
+        assert_eq!(
+            (faults(&r), stopped(&r)),
+            (vec![(BUTTON, "press", Fault::Fuel { budget })], vec![(BUTTON, caller)])
+        );
+        assert_eq!((m.angle(first), m.angle(stuck)), ((1.0, 1), (0.0, 0)));
         m.lock(stuck, OPEN);
+        m.button(12, BUTTON, stuck, OPENS, 1.0);
         assert_eq!(faults(&m.step(1)), []);
-        assert_eq!((m.angle(first), m.angle(stuck)), ((1.0, 1), (1.0, 1)));
+        assert_eq!((m.angle(first), m.angle(stuck)), ((2.0, 2), (1.0, 1)), "the method runs for another caller");
     });
 }
 
@@ -402,17 +441,20 @@ fn a_methods_work_counts_for_its_caller() {
     });
 }
 
-/// A caller that faults takes back what its methods wrote; a method that broke stays stopped.
+/// A caller that faults takes back what its methods did for it, also that one broke: it is as if it hadn't called. What
+/// they did for the caller's other objects stands.
 #[test]
 fn a_caller_that_faults_takes_its_methods_writes_with_it() {
     big_stack(|| {
         let mut m = Machine::new(door_and_button());
         let (door, bad) = (m.door(1, OPEN), m.door(2, PANICS));
         m.button(10, BUTTON, door, OPENS, 1.0);
-        m.button(11, BUTTON, bad, OPENS_AND_PANICS, 1.0);
+        let caller = m.button(11, BUTTON, bad, OPENS_AND_PANICS, 1.0);
+        let same = m.button(12, BUTTON, door, OPENS_AND_PANICS, 1.0);
         let r = m.step(0);
-        assert_eq!(faults(&r), [(DOOR, "open", Fault::Unreachable), (BUTTON, "press", Fault::Unreachable)]);
-        assert_eq!((m.angle(door), r.written), ((0.0, 0), vec![]));
+        assert_eq!(faults(&r), [(BUTTON, "press", Fault::Unreachable), (BUTTON, "press", Fault::Unreachable)]);
+        assert_eq!(stopped(&r), [(BUTTON, caller), (BUTTON, same)]);
+        assert_eq!(m.angle(door), (1.0, 1), "the one call that stands");
         let t = r.touches.iter().find(|t| t.script == BUTTON).unwrap();
         assert!(t.touched.contains(&door) && t.touched.contains(&bad), "the fault came of what they held: {t:?}");
     });
@@ -578,7 +620,7 @@ fn a_caller_sees_what_its_methods_destroy_moved() {
 }
 
 /// A method may throw its object. A throw the world faults, of a door with no body, is found only when the caller's call
-/// is applied: none of that call lands, and it is the method's script that stops.
+/// is applied: it is the method's script that stops, on that door, and its caller is told as if it had been so already.
 #[test]
 fn a_command_the_world_faults_stops_the_methods_script() {
     big_stack(|| {
@@ -595,22 +637,25 @@ fn a_command_the_world_faults_stops_the_methods_script() {
         let second = m.knocker(11, bare, KNOCKS, THROWS);
         let r = m.step(1);
         let why = Fault::BadCommand("set_velocity: the object has no Body".into());
-        assert_eq!(faults(&r), [(DOOR, "knock", why)]);
-        assert_eq!((r.launched, r.events, r.written), (vec![], vec![], vec![]));
-        assert_eq!((m.angle(door).1, m.result(BUTTON, second)), (1, 0), "nothing of that call landed");
-        // The world keeps the fault: from now on its caller is told, and goes on.
+        assert_eq!((faults(&r), stopped(&r)), (vec![(DOOR, "knock", why)], vec![(DOOR, bare)]));
+        assert_eq!(r.launched.iter().map(|l| l.object).collect::<Vec<_>>(), [door], "the other call lands");
+        assert_eq!((m.angle(door).1, m.angle(bare).1), (2, 0));
+        assert_eq!([b, second].map(|b| m.result(BUTTON, b)), [OPENED, STOPPED]);
+        // Stopped as a whole by the world, it is nowhere.
         assert_eq!(faults(&m.step_with(2, &BTreeSet::from([DOOR]), &[])), []);
         assert_eq!([b, second].map(|b| m.result(BUTTON, b)), [STOPPED; 2]);
 
-        // With a trap of the same script in the same call: it stops once, for the trap, and still nothing lands.
+        // With a trap of the same script in the same call, on another door: it stops on both, and nothing of it
+        // lands. Its callers go on, so the events they sent before they called stay.
         let mut m = Machine::new(door_and_button());
         m.acts = Some(StageActs { shape_limit: 1000, ..StageActs::default() });
         let (bare, door) = (m.door(1, OPEN), m.door(2, OPEN));
         m.knocker(10, bare, KNOCKS, THROWS);
         m.knocker(11, door, KNOCKS, LEAVES_AND_PANICS);
         let r = m.step(0);
-        assert_eq!(faults(&r), [(DOOR, "knock", Fault::Unreachable)]);
-        assert_eq!((r.written, r.created, r.events), (vec![], vec![], vec![]));
+        assert_eq!(stopped(&r).into_iter().collect::<BTreeSet<_>>(), BTreeSet::from([(DOOR, bare), (DOOR, door)]));
+        assert_eq!((m.angle(bare).1, m.angle(door).1, r.created), (0, 0, vec![]));
+        assert_eq!(r.events.iter().map(|e| (e.script, e.system.as_str())).collect::<Vec<_>>(), [(BUTTON, "press"); 2]);
     });
 }
 
@@ -719,6 +764,22 @@ fn a_method_that_breaks_takes_back_what_it_called() {
         assert_eq!((m.result(BUTTON, b), m.angle(door)), (STOPPED, (0.0, 0)));
         assert_eq!(r.refused, []);
         assert!(!r.written.contains(&(id(DOOR, "Door"), door)), "{:?}", r.written);
+    });
+}
+
+/// A method that broke inside one that then broke too hasn't happened either: only the outer one's script stops. Red: both
+/// do.
+#[test]
+fn a_failure_inside_a_failure_stops_nobody() {
+    big_stack(|| {
+        let mut m =
+            Machine::new(vec![(DOOR, "door", DOOR, 0), (OTHER, "button", DOOR, 1), (BUTTON, "button", OTHER, 2)]);
+        let door = m.door(1, PANICS);
+        let between = m.button(5, OTHER, door, BREAKS, 0.0);
+        let b = m.button(10, BUTTON, between, OPENS, 0.25);
+        let r = m.step(0);
+        assert_eq!((faults(&r), stopped(&r)), (vec![(OTHER, "open", Fault::Unreachable)], vec![(OTHER, between)]));
+        assert_eq!(m.result(BUTTON, b), STOPPED);
     });
 }
 

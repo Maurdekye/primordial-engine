@@ -50,7 +50,7 @@ fn the_lamp_builds_loads_and_runs() {
         assert_eq!(m.sdk, pe_sdk::layout::SDK_VERSION);
         assert_eq!(
             m.components.iter().map(|c| (c.name.as_str(), c.size)).collect::<Vec<_>>(),
-            [("Blink", 12), ("Glow", 16)]
+            [("Blink", 12), ("Glow", 16), ("pe.stopped", 16)]
         );
         let pulse = &m.systems[0];
         assert_eq!((pulse.name.as_str(), pulse.stage), ("pulse", Some(Stage::PrePhysics)));
