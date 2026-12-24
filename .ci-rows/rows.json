@@ -1,0 +1,116 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "b09f333d967a17c04cad98eaaa825f6902695e93",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "two_who_begin_together_count_the_same_actions"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "5387809e043410dab7acfe6c96d7baf07758fb92",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "--exact",
+    "sim::tests::two_who_begin_together_count_the_same_actions"
+   ],
+   "fails": [
+    "sim::tests::two_who_begin_together_count_the_same_actions"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "b09f333d967a17c04cad98eaaa825f6902695e93",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--locked",
+    "--no-fail-fast"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "b09f333d967a17c04cad98eaaa825f6902695e93",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "1",
+    "what_two_did_apart",
+    "after_a_short_time_apart",
+    "one_who_comes_back_to_two_others",
+    "one_who_is_away_longer",
+    "an_old_game_goes_in_once",
+    "whoever_comes_back_is_with_the_others",
+    "whoever_fetched_a_place_hears",
+    "whoever_stays_in_their_world",
+    "two_slow_players",
+    "somebody_ahead_who_gives_nothing",
+    "after_a_last_act"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "dc075388385d952d99f04c78b574c7966e13040d",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "--include-ignored",
+    "--test-threads",
+    "1",
+    "trace_where_players_stand",
+    "of_two_who_choose",
+    "nobody_gets_a_word",
+    "what_somebody_does_while_they_go_over",
+    "whoever_stands_alone"
+   ],
+   "patch": "t3.patch"
+  }
+ ]
+}
