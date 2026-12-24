@@ -7059,8 +7059,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// states before were stepped without those actions, and a re-run from one of them would step some of them after all, or
     /// find no state with the set it needs. So none from before is left to re-run from.
     ///
-    /// The state is the newest key's no late pose's preview wrote. Its root, transfer and image go over the whole world,
-    /// once, as a swap's do.
+    /// The state is the newest cut frame's no late pose's preview wrote: whoever starts from it is handed that frame's body
+    /// rows, and everyone else's are a cut's ([`Self::hold_at`]). Its root, transfer and image go over the whole world, once, as
+    /// a swap's do.
     pub fn start_over(&mut self, source: &dyn EntrySource) -> Result<pe_seams::StartedOver, StartOverRefused> {
         let later = |why| StartOverRefused { why, later: true };
         let never = |why| StartOverRefused { why, later: false };
@@ -7086,7 +7087,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
         }
         let floor = self.rollback_floor();
         let newest = self.ring.newest_at_or_before(self.frame).take_while(|(k, _)| *k >= floor);
-        let Some((c, key)) = newest.into_iter().find(|(k, key)| !key.set && !self.replaced_at(*k)) else {
+        let own = newest.into_iter().find(|(k, key)| self.is_cut_frame(*k) && !key.set && !self.replaced_at(*k));
+        let Some((c, key)) = own else {
             return Err(later("no state of its own to start from yet"));
         };
         let Some(mut heads) = self.absolute_heads(&key.vector) else {
@@ -7462,6 +7464,10 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// such state is kept, or none of them can be had. At most [`HOLD_TRIES`] states are looked at. A state held here and
     /// not yet named by a serve is released by the next `hold_at` or `set_served` ([`Self::release_images`]): the driver
     /// serves each ask before it takes the next one, or the earlier one's root is no longer held (refused `NotHeld`).
+    ///
+    /// Only a cut frame's state is served (replica.md 14.2). A root writes the bodies' speeds of its own frame into their
+    /// rows, and everyone else's hold the last cut's until the next one: a script that read them on a machine that took
+    /// a state from between two cuts would go another way there.
     pub fn hold_at(&mut self, at_or_below: Frame, source: &dyn EntrySource) -> Option<(Frame, Hash, Vec<ChainHead>)> {
         match self.hold_within(at_or_below, None, source) {
             HoldAt::Held(f, root, heads) => Some((f, root, heads)),
@@ -7609,22 +7615,25 @@ impl<W: WorldModel> ReplicaImpl<W> {
         // (@neon-reviewer's 1; @engine-architect's ruling on row 2: only there, [`Self::replaced_at`]).
         let (epoch, base) = (self.epoch, self.base_frame());
         // The candidates: each held root (`Some(root)`) and ring keyframe (`None`) at or below the bound.
+        // Of cut frames alone ([`Self::hold_at`]).
         let mut candidates: Vec<(Frame, Option<Hash>, Vector)> = (self.held.iter())
             .filter(|(_, h)| h.epoch == epoch && h.frame <= bound && !self.replaced_at(h.frame))
+            .filter(|(_, h)| self.is_cut_frame(h.frame))
             .map(|(root, h)| (h.frame, Some(*root), h.vector.clone()))
             .collect();
         let mut at = Some(bound);
         while let Some(f) = at
             && let Some((k, key)) = self.ring.at_or_before(f).filter(|(k, _)| *k >= base)
         {
-            if !self.replaced_at(k) {
+            if self.is_cut_frame(k) && !self.replaced_at(k) {
                 candidates.push((k, None, key.vector.clone()));
             }
             at = k.0.checked_sub(1).map(Frame);
         }
         // (M2 F6 E) Below the floor, where every signed frame is: the kept states there.
         if let Some(below) = base.0.checked_sub(1).map(|b| Frame(b).min(bound)) {
-            let kept = self.kept_keys(below).into_iter().filter(|(k, _)| !self.replaced_at(*k));
+            let kept = self.kept_keys(below).into_iter();
+            let kept = kept.filter(|(k, _)| self.is_cut_frame(*k) && !self.replaced_at(*k));
             candidates.extend(kept.map(|(k, key)| (k, None, key.vector.clone())));
         }
         // (M2 F6 E, @engine-architect) Served near the ask: where no kept state is at the newest grid frame at or below
@@ -7662,8 +7671,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let window = Frame(self.frame.0.saturating_sub(self.config.kept.window));
         let low = least.max(self.horizon.map_or(Frame(0), |_| self.tail().min(window)));
         candidates.retain(|(f, ..)| *f >= low && source.keeps(*f));
-        // Admission can precede the late entry but miss the last safe grid frame. Give any
-        // surviving off-grid key in that narrow interval its chance before asking for a retry.
+        // Admission can precede the late entry but miss the last safe grid frame: no state in that narrow interval is a
+        // cut's, so the ask waits for the swap.
         if let Some(t) = swap_wait
             && candidates.is_empty()
             && (waited.is_some() || g.is_some_and(|grid| grid < least))
@@ -7717,7 +7726,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
             && let Some(f) = at
             && let Some((k, key)) = self.ring.at_or_before(f).filter(|(k, _)| *k > late && *k >= low)
         {
-            if !self.replaced_at(k) && !key.set && source.keeps(k) && self.exact(&key.vector, source) {
+            let served = self.is_cut_frame(k) && !self.replaced_at(k) && !key.set && source.keeps(k);
+            if served && self.exact(&key.vector, source) {
                 found.push((k, None, key.vector.clone()));
             }
             at = k.0.checked_sub(1).map(Frame);
@@ -8806,6 +8816,12 @@ impl<W: WorldModel> ReplicaImpl<W> {
             }
             Some(_) => {}
             None => self.reruns.lowered_unchecked += 1,
+        }
+        // The root wrote k's body rows. Between two cuts they hold the last cut's, as the copy saved them, and scripts read
+        // them until the next one.
+        if !self.is_cut_frame(k) {
+            self.world.restore(&world);
+            self.taken = None;
         }
         // Past this point the lowering goes through: the live state is the copy's at k.
         // The jobs' changes are all at or above k: the live line steps them from here.
@@ -13281,7 +13297,9 @@ mod f6e_tests {
             assert_eq!(live.first.as_ref().map(|(f, _)| *f), Some(Frame(0)), "the first state is still kept");
             // Below the kept window, though the log still has everything: the source may let it go at any time.
             assert_eq!(ask(&mut live, &s, 1_250), None, "a state below the kept window");
-            assert_eq!(ask(&mut live, &s, tail.0), Some(tail));
+            // The first cut from the tail on.
+            let first = tail.0.next_multiple_of(8);
+            assert_eq!(ask(&mut live, &s, first), Some(Frame(first)));
             // The log on disk starts above the tail.
             (s.kept, s.log) = (Frame(4_750), Frame(4_250));
             live.held.clear();
@@ -13456,10 +13474,11 @@ mod f6e_tests {
         s.horizon = Some(Frame(0));
         let mut live = threaded_donor(&mut s);
         live.hold_thread = Some((None, spawn_no_base));
-        let k1 = live.kept_keys(Frame(95)).first().map(|(k, _)| *k).expect("a kept state");
+        let kept = live.kept_keys(Frame(95)).into_iter().map(|(k, _)| k);
+        let k1 = kept.filter(|k| live.is_cut_frame(*k)).max().expect("a kept state");
         assert_eq!(live.hold_at_async(Frame(96), None, &s), HoldAt::Pending);
         let got = wait_hold(&mut live, &s).expect("the fallback");
-        assert_eq!(got.0, k1, "the newest kept state below the ask");
+        assert_eq!(got.0, k1, "the newest kept state of a cut below the ask");
         assert!(live.tree(&got.1).is_some(), "held, to serve");
         // With no cheaper candidate passing, `Some(None)`. In this world the first state always passes (its empty set
         // is its own by construction), so the job's fallback is cleared to stand for none.
