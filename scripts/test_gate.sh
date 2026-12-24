@@ -1200,11 +1200,11 @@ sed -i '0,/^set -u$/s//set -u\nexit 0/' "$R/scripts/gate.sh"; printf 'aws_secret
 g checkout -q main
 hk() { git -C "$R" -c user.name="gate test" -c user.email="gate-test@example.invalid" "$@"; }
 [ -n "${PE_GATE_WRAP:-}" ] && git -C "$R" config pe.gate.wrap "$PE_GATE_WRAP"
-# 28. The native audit's receipt (scripts/gate_receipt.py). A gate that passed by hand lets the hook skip that audit and
-#     nothing else. The hook's wrapper here notes that an audit was asked for, and fails it, so a landing gets in only
-#     by its receipt. With anything different it must audit: another commit, another base, another cargo or gate, a
-#     receipt cut short or only half put in place, PE_GATE_RECEIPT=off. And no receipt comes from a gate that failed, was
-#     killed or ran no audit, nor from a gate.sh that isn't the base's. A landing whose audit didn't run is refused.
+# 28. The gate's receipt (scripts/gate_receipt.py). A gate that passed by hand lets the hook skip every step but tier 2's
+#     state. The hook's wrapper here notes that an audit was asked for, and fails it, so a landing gets in only by its
+#     receipt. With anything different it must check: another commit, another base, another cargo or gate, another term or
+#     allowlist, a receipt cut short or only half put in place, PE_GATE_RECEIPT=off. And no receipt comes from a gate that
+#     failed, was killed or ran no audit, nor from a gate.sh that isn't the base's. A landing whose audit didn't run is refused.
 rdir="$R/.git/pe-gate-receipts"
 r_ok() { pass=$((pass + 1)); echo "test_gate: ok   $1"; }
 r_bad() { bad=$((bad + 1)); echo "test_gate: BAD  $1"; sed 's/^/    /' "$2"; }
@@ -1228,8 +1228,7 @@ land() {  # name, in|refused, the commit, main before it: a fast-forward or forc
   hk update-ref refs/heads/main "$3" > "$tmp/$1.log" 2>&1; rc=$?
   now=$(git -C "$R" rev-parse main)
   if [ "$2" = in ] && [ $rc = 0 ] && [ "$now" = "$3" ] && [ ! -e "$tmp/audit-asked" ] &&
-     grep -q "native audit PASS by its receipt" "$tmp/$1.log" && grep -q "secret scan of the tree: no leaks" "$tmp/$1.log" &&
-     grep -q "publication check of the new commits: no term" "$tmp/$1.log" && grep -q "process check: PASS" "$tmp/$1.log"; then
+     grep -q "^gate: ${3:0:10} on ${4:0:10}: PASS by its receipt" "$tmp/$1.log" && grep -q "^gate: PASS for ${3:0:10}$" "$tmp/$1.log"; then
     r_ok "$1"
   elif [ "$2" = refused ] && [ $rc != 0 ] && [ "$now" = "$4" ] && [ -e "$tmp/audit-asked" ] &&
      ! grep -q "by its receipt" "$tmp/$1.log"; then
@@ -1244,7 +1243,7 @@ land receipt-not-for-another-base refused "$r1" "$r2"
 cp "$tmp/good-receipt" "$rdir/$r2-$sha"
 land receipt-not-for-another-commit refused "$r2" "$sha"
 rm -f "$rdir/$r2-$sha"
-for k in cargo: audit_native.py feature_policy.txt gate.sh; do
+for k in cargo: gate.sh; do
   sed "s/^$k .*/$k 0/" "$tmp/good-receipt" > "$rdir/$r1-$sha"
   cmp -s "$tmp/good-receipt" "$rdir/$r1-$sha" && r_bad "receipt-names-$k" "$tmp/good-receipt"
   land "receipt-not-after-another-${k%:}" refused "$r1" "$sha"
@@ -1262,6 +1261,22 @@ ch="$tmp/cargo-home"; if [ $win = 1 ]; then ch=$(cygpath -m "$ch"); fi
 CARGO_HOME=$ch land receipt-with-the-same-cargo-config in "$r1" "$sha"
 echo "# another line" >> "$tmp/cargo-home/config.toml"
 CARGO_HOME=$ch land receipt-not-after-another-cargo-config refused "$r1" "$sha"
+# The two local files of the publication check: a new term, and a new line of the allowlist. And a term file that is gone.
+cp "$tmp/terms" "$tmp/terms.kept"; printf 'fixed %s-too\n' "$term" >> "$tmp/terms"
+land receipt-not-after-a-new-term refused "$r1" "$sha"
+rm "$tmp/terms"; hk update-ref refs/heads/main "$r1" > "$tmp/no-terms.log" 2>&1; rc=$?
+if [ $rc != 0 ] && [ "$(g rev-parse main)" = "$sha" ] && ! grep -q "by its receipt" "$tmp/no-terms.log"; then r_ok "receipt-not-without-the-term-file"
+else r_bad "receipt-not-without-the-term-file (exit $rc)" "$tmp/no-terms.log"; fi
+cp "$tmp/terms.kept" "$tmp/terms"; echo "# a line" >> "$tmp/allow"
+land receipt-not-after-another-allowlist refused "$r1" "$sha"
+: > "$tmp/allow"
+# Tier 2's state is read at the landing, receipt or not (red.json: case 25).
+g update-ref refs/heads/main "$sha"
+PE_GATE_TIER2=on PE_CI_REPO=example/tier2-fixture PE_CI_RUNS_URL="$fxu/red.json" \
+  hk update-ref refs/heads/main "$r1" > "$tmp/receipt-red.log" 2>&1; rc=$?
+if [ $rc != 0 ] && [ "$(g rev-parse main)" = "$sha" ] && grep -q "PASS by its receipt" "$tmp/receipt-red.log" &&
+   grep -q "^gate: tier 2 RED: run 424242" "$tmp/receipt-red.log"; then r_ok "receipt-does-not-cover-tier-2"
+else r_bad "receipt-does-not-cover-tier-2 (exit $rc)" "$tmp/receipt-red.log"; fi
 RUSTFLAGS="--cfg planted" land receipt-not-with-other-rustflags refused "$r1" "$sha"
 # A configuration in a folder above the export, which cargo reads too: the temporary folder without one, then with one.
 mkdir -p "$tmp/above/.cargo"
@@ -1325,6 +1340,11 @@ none no-receipt-without-an-audit 0 true r1
 grep -q "^gate: PASS for .* EXCEPT the native audit, which did not run" "$tmp/no-receipt-without-an-audit.log" ||
   r_bad "no-receipt-without-an-audit says so in its last line" "$tmp/no-receipt-without-an-audit.log"
 none no-pass-from-a-wrapper-that-ran-nothing 1 "sh '$tmp/silent.sh'" r1
+printf '#!/bin/sh\necho "fixed %s-later" >> "%s"\nsh "%s"\n' "$term" "$tmp/terms" "$tmp/says-pass.sh" > "$tmp/adds-a-term.sh"
+none no-receipt-if-a-term-came-meanwhile 0 "sh '$tmp/adds-a-term.sh'" r1
+grep -q "NOTE: no receipt left for the hook.*changed while it ran" "$tmp/no-receipt-if-a-term-came-meanwhile.log" ||
+  r_bad "no-receipt-if-a-term-came-meanwhile says why" "$tmp/no-receipt-if-a-term-came-meanwhile.log"
+cp "$tmp/terms.kept" "$tmp/terms"
 none no-receipt-after-a-kill killed "sh '$tmp/killed.sh'" r1
 { git -C "$R" show "$sha:scripts/gate.sh"; echo "# edited"; } > "$tmp/edited-gate.sh"
 none no-receipt-from-an-edited-gate 0 "sh '$tmp/says-pass.sh'" r1 "$tmp/edited-gate.sh"

@@ -115,18 +115,19 @@ and are never built. The secret scan of the whole history finds nothing.
 * **Before a landing:** `bash scripts/gate.sh --base main <branch>`, with `PE_GATE_WRAP='bash "<team folder>/heavy.sh"'`
   so that the audit's cargo calls take a build slot. It takes about half a minute, most of it `cargo metadata`
   and `cargo tree`; nothing is built. Run it in any checkout: it hands over to main's copy of the gate.
-* **The receipt.** When that check passes in full, it leaves a receipt for its native audit in the common git folder
-  (`pe-gate-receipts/`, `scripts/gate_receipt.py`), and the hook takes it instead of auditing again under main's lock.
-  * It counts only for exactly this commit, this base, this version of the gate's files and this cargo. If main has
-    moved, or anything differs, the hook audits in full and says why, so check again right before landing.
+* **The receipt.** When that check passes in full, it leaves a receipt in the common git folder (`pe-gate-receipts/`,
+  `scripts/gate_receipt.py`), and the hook takes it instead of running the same steps again under main's lock.
+  * It covers the secret scan, the native audit, the publication and process checks and the workflow check. Tier 2's state
+    is read again at the landing, since it changes with time.
+  * It counts only for exactly this commit, this base (which the gate's code comes from), these two local files of the
+    publication check and this cargo. If main has moved, or anything differs, the hook checks everything and says why, so
+    check again right before landing.
   * Only a gate that passed as a whole leaves one: not a failed or aborted run, not a gate somebody is editing, and
     not one whose wrapper ran no audit (`PE_GATE_WRAP=true`). They are deleted after 7 days.
-  * It covers the native audit and nothing else: the secret scan, the publication and process checks, tier 2 and the
-    workflow check always run in the hook.
   * An audit that didn't run fails the gate, even if its wrapper ended with 0. Only `PE_GATE_WRAP=true` by hand skips
     it (the push to a CI branch does), and the gate's last line then says so. The hook never accepts that.
   * It guards against accidents, not against somebody who can write into the git folder. `PE_GATE_RECEIPT=off` before
-    a landing makes the hook audit in full.
+    a landing makes the hook check everything.
 * **Install gitleaks once per clone:** `bash scripts/install_gitleaks.sh`. It puts the pinned binary, checked
   against the SHA-256 of its archive and of the binary itself, in `.tools/` at the root of the main checkout,
   which is git-ignored. To move to a newer gitleaks, change the version and all the pins together, and run

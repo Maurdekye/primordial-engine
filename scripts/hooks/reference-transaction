@@ -16,7 +16,7 @@
 # for a forced update (update-ref without an old value, branch -f), which would read as main being created.
 #   PE_GATE=off                      lets one command through unchecked, a deletion of main included, in an
 #                                    emergency only; report it to the coordinator in the same turn
-#   PE_GATE_RECEIPT=off              audits in full, also where the check before the landing left a receipt for exactly
+#   PE_GATE_RECEIPT=off              checks in full, also where the check before the landing left a receipt for exactly
 #                                    this commit on this base (scripts/gate_receipt.py)
 #   git config pe.gate.wrap '<cmd>'  runs the audit's cargo calls under <cmd>; never a build-slot wrapper, since
 #                                    git holds main's lock meanwhile (the main clone has "nice -n 19")
@@ -24,7 +24,7 @@
 #                                    folder that exists (on Windows written S:/like/this), not TMPDIR's: the main
 #                                    clone keeps them off C:
 # Check a branch right before merging it: bash scripts/gate.sh --base main <branch>. A refusal is rare then, and the
-# hook takes that check's receipt for the native audit, so it holds main's lock for seconds instead of minutes.
+# hook takes that check's receipt for all but tier 2's state, so it holds main's lock for a short time only.
 
 if [ "$1" != prepared ]; then
   while read -r _; do :; done

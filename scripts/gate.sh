@@ -34,10 +34,8 @@
 #      their reasons): each shipped crate, built on its own, must turn on no forbidden feature. A landing that
 #      changes the policy must also meet the new one, which judges the landings after it. For this step the
 #      export's cargo and rustup configuration files are the base's (a committed .cargo/config.toml can name a
-#      program for cargo to run). A gate that passed in full with --base leaves a receipt in the common git folder
-#      (scripts/gate_receipt.py), and the hook, which holds main's lock, takes a receipt for exactly this commit,
-#      base and gate code in place of this step. Without one, or with any difference, it audits as ever. An audit
-#      that didn't run fails the gate, unless PE_GATE_WRAP=true asks for that by hand;
+#      program for cargo to run). An audit that didn't run fails the gate, unless PE_GATE_WRAP=true asks for that
+#      by hand;
 #   4. publication check (scripts/publish_check.sh), when this clone names its term file: the tree of <rev>,
 #      and, blocking, the added lines and messages of <base>..<rev> (identities are left to the publishing step,
 #      which maps them). The terms are local files that must never be published, so hosted CI skips this step;
@@ -55,6 +53,9 @@
 #   6. workflow check: scripts/workflow_check.py over the export's .github/workflows/*.yml. Every `run: |` block
 #      must parse (bash -n), and no line may hold a backslash-n followed by indentation, a line continuation an
 #      edit wrote as two characters (release.yml, 2026-12-01). Seconds, no network.
+# A gate that passed in full with --base leaves a receipt in the common git folder (scripts/gate_receipt.py). The hook, which
+# holds main's lock, takes a receipt for exactly this commit, base, term files and cargo in place of every step but 5, whose
+# answer can change. Without one, or with any difference, it runs them all.
 # Every git command runs with in-tree attributes off (GIT_ATTR_SOURCE is the empty tree), so a committed
 # .gitattributes can't change what a scan reads.
 #
@@ -66,8 +67,8 @@
 # allowlist; default: git config pe.gate.terms and pe.gate.allow), PE_GATE_TIER2 (on, note or off: step 5;
 # default: git config pe.gate.tier2, else off), PE_GATE_GHTOKEN (a file outside any repository holding a GitHub
 # token, for step 5; default: git config pe.gate.ghtoken, else none; a missing or empty file means no token, and
-# the token is never printed), PE_GATE_RECEIPT (use: a receipt counts, step 3; the hook sets it unless it is set
-# already, and anything else means a full audit). git config pe.gate.tmpdir names a folder for its temporary files
+# the token is never printed), PE_GATE_RECEIPT (use: a receipt counts, above; the hook sets it unless it is set
+# already, and anything else means every step runs). git config pe.gate.tmpdir names a folder for its temporary files
 # (it exports the whole tree there), as an absolute path, when that folder exists; else TMPDIR's is used.
 set -u
 die() { echo "gate: ERROR: $*" >&2; exit 2; }
@@ -137,7 +138,9 @@ case "$(uname -m)" in
   aarch64|arm64) glarch=arm64 ;;
   *) die "unsupported CPU $(uname -m)" ;;
 esac
-native() { if [ "$win" = 1 ]; then cygpath -m "$1"; else printf '%s' "$1"; fi; }
+native() {  # a path as Windows programs take it. No cygpath for one that is so already: a start can take seconds
+  case $win:$1 in 0:* | 1:[A-Za-z]:/*) printf '%s' "$1" ;; *) cygpath -m "$1" ;; esac
+}
 py=${PE_PYTHON:-}
 if [ -z "$py" ]; then
   if [ "$win" = 1 ]; then py=python; else py=$(command -v python3 || command -v python) || die "no python3"; fi
@@ -146,9 +149,75 @@ fi
 tmp=$(mktemp -d) || die "no temporary folder"
 trap 'rm -rf "$tmp"' EXIT
 
-# The gate's code files, from $code.
 c="$tmp/code"
 mkdir -p "$c/scripts"
+terms=${PE_PUBLISH_TERMS:-$(git config --get pe.gate.terms 2> /dev/null)}
+allowf=${PE_PUBLISH_ALLOW:-$(git config --get pe.gate.allow 2> /dev/null)}
+tier2() {  # the file that explains red runs (step 5); sets fail
+  t2=${PE_GATE_TIER2:-$(git config --get pe.gate.tier2 2> /dev/null)}
+  case ${t2:-off} in
+    on|note)
+      if ! G show "$code:scripts/ci_status.py" > "$c/scripts/ci_status.py" 2> /dev/null; then
+        echo "gate: NOTE: ${code:0:10} has no scripts/ci_status.py; tier 2's state not checked"
+      else
+        t0=$(date +%s)
+        # Each finished run's verdict is kept in the clone's git folder, which its worktrees share, so a check reads
+        # only the listing for a run already judged: GitHub allows 60 calls an hour (coordinator). A
+        # token file raises that to the token's 5,000; ci_status.py reads the file itself and never prints the token.
+        tok=${PE_GATE_GHTOKEN:-$(git config --get pe.gate.ghtoken 2> /dev/null)}
+        "$py" -I "$(native "$c/scripts/ci_status.py")" ${tok:+--token-file "$(native "$tok")"} \
+          --check "$(native "$1")" \
+          --cache "$(native "$gitdir/pe-tier2-verdicts.json")" > "$tmp/tier2.log" 2>&1
+        r=$?
+        dt=$(( $(date +%s) - t0 ))
+        msg=$(sed 's/^ci_status: //' "$tmp/tier2.log" | tail -1)
+        # Exit 1 is a red run only with ci_status's own words for it: Python exits 1 on a crash too.
+        [ $r = 1 ] && ! grep -q '^ci_status: tier 2 RED: ' "$tmp/tier2.log" && r=4
+        case $r in
+          0) echo "gate: tier 2: $msg ($dt s)" ;;
+          1) if [ "$t2" = on ]; then
+               echo "gate: $msg"
+               echo "gate:   fix it, or add '<run id> -- <reason>' to scripts/tier2_explained.txt (decision C7; WS-ci triages)"
+               fail=1
+             else
+               echo "gate: NOTE: $msg"
+               echo "gate:   not blocking yet: pe.gate.tier2 is note until the first four-platform run is green or explained"
+             fi ;;
+          3) echo "gate: NOTE: tier 2's state is unknown ($msg; $dt s); not blocking" ;;
+          *) echo "gate: NOTE: tier 2's check failed (exit $r; $dt s); not blocking:"
+             sed 's/^/gate:   /' "$tmp/tier2.log" | tail -5 ;;
+        esac
+      fi ;;
+    off) ;;
+    *) die "pe.gate.tier2 (or PE_GATE_TIER2) is '$t2'; it must be on, note or off" ;;
+  esac
+}
+# The receipt of a gate that already passed for exactly this commit on this base (scripts/gate_receipt.py). It stands for
+# every step but tier 2's state, which can change from one minute to the next.
+G show "$code:scripts/gate_receipt.py" > "$c/scripts/gate_receipt.py" 2> /dev/null || rm -f "$c/scripts/gate_receipt.py"
+receipt() {  # start, check or write
+  echo "there is no base whose gate could vouch for it" > "$tmp/receipt.out"
+  [ -n "$bsha" ] && [ "$code" = "$bsha" ] || return 1
+  echo "${code:0:10} has no scripts/gate_receipt.py" > "$tmp/receipt.out"
+  [ -f "$c/scripts/gate_receipt.py" ] &&
+    "$py" -I "$(native "$c/scripts/gate_receipt.py")" "$1" "$(native "$gitdir")" "$sha" "$bsha" "$(native "$0")" \
+      "$(native "$tmp")" "${terms:+$(native "$terms")}" "${allowf:+$(native "$allowf")}" > "$tmp/receipt.out" 2>&1
+}
+if [ "${PE_GATE_RECEIPT:-}" = use ]; then
+  if receipt check; then
+    echo "gate: ${sha:0:10} on ${bsha:0:10}: PASS by its receipt ($(sed 's/^gate_receipt: //' "$tmp/receipt.out")) for the secret scan, the native audit, the publication and process checks and the workflow check"
+    G show "$sha:scripts/tier2_explained.txt" > "$tmp/explained.txt" 2> /dev/null
+    fail=0; tier2 "$tmp/explained.txt"
+    [ $fail = 0 ] || { echo "gate: FAIL for ${sha:0:10}: not landable (above)"; exit 1; }
+    echo "gate: PASS for ${sha:0:10}"; exit 0
+  fi
+  echo "gate: NOTE: no receipt ($(tail -1 "$tmp/receipt.out" 2> /dev/null | sed 's/^gate_receipt: //')), so every check runs now, with main's lock held"
+  echo "gate:   scripts/gate.sh --base main <commit>, run right before the landing, leaves one"
+elif [ -z "${PE_GATE_RECEIPT:-}" ] && [ "${PE_GATE_WRAP:-}" != true ]; then
+  receipt start   # what this gate checks with, noted before it does; if it can't, `write` says why
+fi
+
+# The gate's code files, from $code.
 for f in scripts/audit_native.py scripts/install_gitleaks.sh .gitleaks.toml; do
   G show "$code:$f" > "$c/$f" 2> /dev/null || die "${code:0:10} has no $f; the gate needs it"
 done
@@ -478,16 +547,6 @@ else
 fi
 wrap=()
 if [ -n "${PE_GATE_WRAP:-}" ]; then eval "wrap=($PE_GATE_WRAP)"; fi
-# The receipt of an audit that already ran (step 3 above): it is about this commit, its base and the gate's code.
-G show "$code:scripts/gate_receipt.py" > "$c/scripts/gate_receipt.py" 2> /dev/null || rm -f "$c/scripts/gate_receipt.py"
-receipt() {  # check or write
-  echo "there is no base whose gate could vouch for it" > "$tmp/receipt.out"
-  [ -n "$bsha" ] && [ "$code" = "$bsha" ] || return 1
-  echo "${code:0:10} has no scripts/gate_receipt.py" > "$tmp/receipt.out"
-  [ -f "$c/scripts/gate_receipt.py" ] &&
-    "$py" -I "$(native "$c/scripts/gate_receipt.py")" "$1" "$(native "$gitdir")" "$sha" "$bsha" "$(native "$0")" \
-      "$(native "$c")" "$(native "$x")" > "$tmp/receipt.out" 2>&1
-}
 # A wrapper can end with 0 without having run anything, so each run below must also show the audit's own last line. Only
 # somebody who asks for it by hand gets by without the audit (PE_GATE_WRAP=true, as ci_push.sh does), and the gate's last
 # line then says so. The hook, which always sets PE_GATE_RECEIPT, never does: nothing lands unaudited.
@@ -499,31 +558,20 @@ not_run() {  # what didn't run
   fi
 }
 audited=ran
-if [ "${PE_GATE_RECEIPT:-}" = use ]; then
-  if receipt check; then
-    audited=receipt
-    echo "gate: native audit PASS by its receipt ($(sed 's/^gate_receipt: //' "$tmp/receipt.out"))"
-  else
-    echo "gate: NOTE: no receipt for the native audit ($(tail -1 "$tmp/receipt.out" 2> /dev/null | sed 's/^gate_receipt: //')), so it runs now, with main's lock held"
-    echo "gate:   scripts/gate.sh --base main <commit>, run right before the landing, leaves one"
-  fi
-fi
-if [ $audited = ran ]; then
-  ${wrap[@]+"${wrap[@]}"} "$py" -I "$(native "$c/scripts/audit_native.py")" --check --tree "$(native "$x")" \
-    --allow "$(native "$x/scripts/native_allow.txt")" ${pol[@]+"${pol[@]}"} --md "$(native "$tmp/native-audit.md")" \
-    > "$tmp/native.out" 2>&1
-  rc=$?
-  grep -E "^audit_native: (FAIL|PASS|ERROR|note)" "$tmp/native.out" | sed 's/^/gate: /'
-  case $rc in
-    0) if grep -q "^audit_native: PASS, 100% Rust under D1: [1-9]" "$tmp/native.out"; then
-         echo "gate: native audit PASS"
-       else
-         not_run "native audit"
-       fi ;;
-    1) echo "gate: native audit FAIL"; fail=1 ;;
-    *) tail -20 "$tmp/native.out" | sed 's/^/gate:   /'; die "the native audit could not run (exit $rc)" ;;
-  esac
-fi
+${wrap[@]+"${wrap[@]}"} "$py" -I "$(native "$c/scripts/audit_native.py")" --check --tree "$(native "$x")" \
+  --allow "$(native "$x/scripts/native_allow.txt")" ${pol[@]+"${pol[@]}"} --md "$(native "$tmp/native-audit.md")" \
+  > "$tmp/native.out" 2>&1
+rc=$?
+grep -E "^audit_native: (FAIL|PASS|ERROR|note)" "$tmp/native.out" | sed 's/^/gate: /'
+case $rc in
+  0) if grep -q "^audit_native: PASS, 100% Rust under D1: [1-9]" "$tmp/native.out"; then
+       echo "gate: native audit PASS"
+     else
+       not_run "native audit"
+     fi ;;
+  1) echo "gate: native audit FAIL"; fail=1 ;;
+  *) tail -20 "$tmp/native.out" | sed 's/^/gate:   /'; die "the native audit could not run (exit $rc)" ;;
+esac
 
 # A landing that changes the feature policy must also meet the new one, over its own tree: the landings after it
 # are judged by it. One that doesn't parse (a crate with two shipped lines counts) or that names a target cargo
@@ -536,7 +584,7 @@ if [ -n "$basepol" ] && [ -z "$ownpol" ]; then
   echo "gate: this landing deletes scripts/feature_policy.txt, which turns the feature policy off from the next landing: FAIL"
   echo "gate:   to retire the policy, change the gate's code first, or land with PE_GATE=off and report it"
   fail=1
-elif [ -n "$ownpol" ] && [ "$ownpol" != "$basepol" ] && [ $audited != receipt ]; then   # a receipt covers this too
+elif [ -n "$ownpol" ] && [ "$ownpol" != "$basepol" ]; then
   echo "gate: this landing changes the feature policy, which judges the landings after it; its tree must meet it:"
   ${wrap[@]+"${wrap[@]}"} "$py" -I "$(native "$c/scripts/audit_native.py")" --check --policy-only \
     --tree "$(native "$x")" --allow "$(native "$x/scripts/native_allow.txt")" \
@@ -558,8 +606,6 @@ fi
 
 # 4. The publication check, against this repository's objects, with the base's check scripts, run from a folder
 #    that holds only them.
-terms=${PE_PUBLISH_TERMS:-$(git config --get pe.gate.terms 2> /dev/null)}
-allowf=${PE_PUBLISH_ALLOW:-$(git config --get pe.gate.allow 2> /dev/null)}
 if [ -z "$terms" ]; then
   echo "gate: publication check skipped: no term file (git config pe.gate.terms; hosted CI has none)"
 else
@@ -607,43 +653,7 @@ fi
 
 # 5. Tier 2's state (C7): a red hosted run blocks the next landing until it is fixed or explained. ci_status.py
 #    gives up after 20 s in all, so the hook never waits on GitHub for longer while git holds main's locks.
-t2=${PE_GATE_TIER2:-$(git config --get pe.gate.tier2 2> /dev/null)}
-case ${t2:-off} in
-  on|note)
-    if ! G show "$code:scripts/ci_status.py" > "$c/scripts/ci_status.py" 2> /dev/null; then
-      echo "gate: NOTE: ${code:0:10} has no scripts/ci_status.py; tier 2's state not checked"
-    else
-      t0=$(date +%s)
-      # Each finished run's verdict is kept in the clone's git folder, which its worktrees share, so a check reads
-      # only the listing for a run already judged: GitHub allows 60 calls an hour (coordinator). A
-      # token file raises that to the token's 5,000; ci_status.py reads the file itself and never prints the token.
-      tok=${PE_GATE_GHTOKEN:-$(git config --get pe.gate.ghtoken 2> /dev/null)}
-      "$py" -I "$(native "$c/scripts/ci_status.py")" ${tok:+--token-file "$(native "$tok")"} \
-        --check "$(native "$x/scripts/tier2_explained.txt")" \
-        --cache "$(native "$gitdir/pe-tier2-verdicts.json")" > "$tmp/tier2.log" 2>&1
-      r=$?
-      dt=$(( $(date +%s) - t0 ))
-      msg=$(sed 's/^ci_status: //' "$tmp/tier2.log" | tail -1)
-      # Exit 1 is a red run only with ci_status's own words for it: Python exits 1 on a crash too.
-      [ $r = 1 ] && ! grep -q '^ci_status: tier 2 RED: ' "$tmp/tier2.log" && r=4
-      case $r in
-        0) echo "gate: tier 2: $msg ($dt s)" ;;
-        1) if [ "$t2" = on ]; then
-             echo "gate: $msg"
-             echo "gate:   fix it, or add '<run id> -- <reason>' to scripts/tier2_explained.txt (decision C7; WS-ci triages)"
-             fail=1
-           else
-             echo "gate: NOTE: $msg"
-             echo "gate:   not blocking yet: pe.gate.tier2 is note until the first four-platform run is green or explained"
-           fi ;;
-        3) echo "gate: NOTE: tier 2's state is unknown ($msg; $dt s); not blocking" ;;
-        *) echo "gate: NOTE: tier 2's check failed (exit $r; $dt s); not blocking:"
-           sed 's/^/gate:   /' "$tmp/tier2.log" | tail -5 ;;
-      esac
-    fi ;;
-  off) ;;
-  *) die "pe.gate.tier2 (or PE_GATE_TIER2) is '$t2'; it must be on, note or off" ;;
-esac
+tier2 "$x/scripts/tier2_explained.txt"
 
 # 6. The workflows' shell: each `run: |` block parses, and no continuation was written as a backslash-n
 #    (scripts/workflow_check.py, the code's copy, over the export's workflow files).
@@ -699,7 +709,7 @@ if [ "$fail" != 0 ]; then
   echo "gate:   a workflow check finding has no exception: fix the workflow's run block)"
   exit 1
 fi
-if [ $audited = ran ] && [ -n "$bsha" ]; then
+if [ $audited = ran ] && [ -n "$bsha" ] && [ -z "${PE_GATE_RECEIPT:-}" ]; then
   receipt write || echo "gate: NOTE: no receipt left for the hook, which will audit again: $(tail -1 "$tmp/receipt.out" 2> /dev/null | sed 's/^gate_receipt: //')"
 fi
 if [ $audited = no ]; then
