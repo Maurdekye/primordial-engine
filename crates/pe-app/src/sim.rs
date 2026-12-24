@@ -11734,7 +11734,7 @@ pub(crate) mod tests {
     }
 
     /// (Guest rights, piece 6) Three games: an admin and two others, `guests` of whom are guests, in a domain that stays open for ten
-    /// seconds without an admin. At 10 s the first one goes as `how` says. How each of the others ended by 30 s, and when, and what
+    /// seconds without an admin, the admin's messages taking 150 ms to the third game. At 10 s the first one goes as `how` says. How each of the others ended by 30 s, and when, and what
     /// they read at 18 s.
     fn once_the_first_admin_is_gone(
         guests: usize,
@@ -11750,6 +11750,7 @@ pub(crate) mod tests {
         let (members, others) = (keys.sorted_keys(), [keys.key(1), keys.key(2)]);
         let set = JoinSet { clock: clock.clone(), keys, hub: hub.clone(), line, members, genesis };
         let ends: [Arc<std::sync::Mutex<Option<crate::join::OwnEnd>>>; 3] = Default::default();
+        hub.delay.lock().expect("the delays").insert((set.keys.key(0), set.keys.key(2)), 150_000_000);
         // Nobody's hands move: an admin who does nothing is one all the same.
         let game = |i: usize| {
             let (hands, end) = (Arc::new(StillHands([0.0, 1.0, -0.4])), ends[i].clone());
@@ -11823,7 +11824,7 @@ pub(crate) mod tests {
     }
 
     /// The last admin drops out: a countdown, and it's over after as long as the domain says, ten seconds here and not thirty. Back in
-    /// time, and nothing happens. Red without the rule, with 30 s for every domain, and with a count that goes on.
+    /// time, and nothing happens. Red without the rule, with 30 s for every domain, with a count that goes on, and with whoever is left last taken for alone.
     #[test]
     #[cfg_attr(debug_assertions, ignore = "release only: three ball pits on scripted time (run with --release)")]
     fn the_session_ends_for_guests_a_while_after_the_last_admin_dropped_out() {

@@ -3,11 +3,12 @@
 //! clock, so no action says that the session ends:
 //!
 //! - **The last admin says goodbye:** it ends at once. That they left, and that nobody else is an admin, comes from the agreed record,
-//!   once their leaving is settled.
+//!   once their leaving is settled. A player who crashed can hold that up for good, so it's waited for no longer than the count below.
 //! - **The last admin drops out:** each game counts for itself from when it last heard one, for as long as the domain says
 //!   ([`GovTable::stays_open`](pe_seams::GovTable::stays_open)). One who is heard again, or let in, ends the count.
 //! - **Whoever reaches nobody at all** goes on playing: it may be their own connection. What they do may be lost, and a line says so.
-//!   Once somebody else is there and no admin, the count begins anew.
+//!   Once somebody else is there and no admin, the count begins anew. Where the last word that came was somebody's goodbye, the connection
+//!   works, and the count goes on: with several guests each one's ends a moment after the other's (@design-reviewer).
 //!
 //! An admin's own game does none of this.
 
@@ -71,13 +72,16 @@ pub fn at_home(end: OwnEnd, label: &str) -> Option<String> {
 
 #[derive(Debug, Default)]
 pub struct LastAdmin {
-    /// Each admin who is or was here, and since when, or when they last came in.
+    /// The admins of the last tick with any, and since when each is one, or when they last came in.
     since: BTreeMap<MemberKey, HostTime>,
     /// The last one said goodbye.
     left: Option<MemberKey>,
-    /// When an admin was last reached, and when nobody was.
+    /// When an admin was last reached, when nobody was, and when somebody who is no admin said goodbye.
     reached: Option<HostTime>,
     alone: Option<HostTime>,
+    parted: Option<HostTime>,
+    /// The last tick.
+    ticked: Option<HostTime>,
     over: bool,
 }
 
@@ -91,6 +95,7 @@ impl LastAdmin {
                 {
                     self.left = Some(member);
                 }
+                AgreeEvent::Left { undone: false, .. } => self.parted = Some(now),
                 AgreeEvent::Left { member, undone: true, .. } if self.left == Some(member) => self.left = None,
                 AgreeEvent::Joined { member, undone: false, .. }
                 | AgreeEvent::Returned { member, undone: false, .. }
@@ -107,6 +112,14 @@ impl LastAdmin {
         if self.over {
             return Say::Nothing;
         }
+        let stood_still = self.ticked.replace(now).is_some_and(|t| now >= t.plus(QUIET));
+        if stood_still {
+            // This game did: what came meanwhile isn't taken in yet, so nobody was reached until now.
+            self.alone = Some(now);
+        }
+        if !s.admins.is_empty() {
+            self.since.retain(|k, _| s.admins.iter().any(|(a, _)| a == k));
+        }
         for (k, heard) in s.admins {
             let since = *self.since.entry(*k).or_insert(now);
             let last = heard.map_or(since, |h| h.max(since));
@@ -119,7 +132,7 @@ impl LastAdmin {
         }
         // No session begins without one: until one was seen, not all is known.
         let Some(reached) = self.reached else { return Say::Nothing };
-        if let Some(who) = self.left.filter(|_| s.settled_without) {
+        if let Some(who) = self.left.filter(|_| s.settled_without || now >= reached.plus(s.stays_open)) {
             self.over = true;
             return Say::Over(OwnEnd::AdminLeft(who));
         }
@@ -127,7 +140,9 @@ impl LastAdmin {
         if !quiet(reached) {
             return Say::Nothing;
         }
-        if !s.others.iter().any(|(_, heard)| heard.is_some_and(|h| !quiet(h))) {
+        let word = s.others.iter().filter_map(|(_, heard)| *heard).max();
+        let goodbye = self.parted.is_some_and(|p| p > reached && word.is_none_or(|w| p >= w));
+        if !goodbye && word.is_none_or(quiet) {
             self.alone = Some(now);
             return if now >= reached.plus(s.stays_open) { Say::Alone } else { Say::Nothing };
         }
@@ -160,12 +175,14 @@ mod tests {
         heard: BTreeMap<MemberKey, f64>,
         admins: Vec<MemberKey>,
         settled_without: bool,
+        /// The other guest left.
+        by_myself: bool,
     }
 
     impl Game {
         fn with(admins: &[MemberKey]) -> Game {
             let heard = [ANA, BEA, GUS].map(|k| (k, 0.0)).into();
-            Game { of: LastAdmin::default(), heard, admins: admins.to_vec(), settled_without: false }
+            Game { of: LastAdmin::default(), heard, admins: admins.to_vec(), settled_without: false, by_myself: false }
         }
 
         fn admins(&self) -> Vec<(MemberKey, Option<HostTime>)> {
@@ -173,10 +190,10 @@ mod tests {
         }
 
         fn at(&mut self, t: f64) -> Say {
-            let (admins, others) = (self.admins(), [(GUS, self.heard.get(&GUS).map(|t| at(*t)))]);
+            let others = [(GUS, self.heard.get(&GUS).map(|t| at(*t)))];
+            let (admins, others) = (self.admins(), if self.by_myself { &[][..] } else { &others[..] });
             let (settled_without, stays_open) = (self.settled_without, Duration::from_secs(30));
-            self.of
-                .tick(&Seen { me_admin: false, admins: &admins, others: &others, settled_without, stays_open }, at(t))
+            self.of.tick(&Seen { me_admin: false, admins: &admins, others, settled_without, stays_open }, at(t))
         }
 
         /// So long, with these heard all the while.
@@ -249,10 +266,9 @@ mod tests {
         g.to(0.0, 10.0, &[ANA, BEA, GUS]);
         g.leaves(BEA, false, 10.0);
         g.to(10.0, 20.0, &[ANA, GUS]);
-        // Counted out for being silent, not by a leave of hers.
+        // However she went, it wasn't by a leave of hers.
         (g.admins, g.settled_without) = (vec![], true);
-        g.heard.insert(GUS, 24.0);
-        assert_eq!(g.at(24.0), Say::Closes(26));
+        assert_eq!(g.to(20.0, 24.0, &[GUS]).last(), Some(&Say::Closes(26)));
         let mut g = Game::with(&[ANA]);
         g.to(0.0, 10.0, &[ANA, GUS]);
         g.leaves(ANA, false, 10.0);
@@ -273,6 +289,65 @@ mod tests {
         assert!(said.contains(&Say::Over(OwnEnd::NoAdmin)));
     }
 
+    /// Two guests' counts end a moment apart: whoever is left then goes home too, for a goodbye was the last word that came. Red with
+    /// whoever is left taken for alone.
+    #[test]
+    fn the_last_guest_goes_home_too() {
+        let mut g = Game::with(&[ANA]);
+        g.to(0.0, 10.0, &[ANA, GUS]);
+        g.to(10.0, 35.0, &[GUS]);
+        g.by_myself = true;
+        let admins = g.admins();
+        g.of.events(&[AgreeEvent::Left { member: GUS, at: Frame(1), undone: false }], &admins, at(35.0));
+        let said = g.to(35.0, 45.0, &[]);
+        assert_eq!(
+            said,
+            [5, 4, 3, 2, 1]
+                .map(Say::Closes)
+                .into_iter()
+                .chain([Say::Over(OwnEnd::NoAdmin), Say::Nothing])
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// Somebody who crashed holds settling up for good. Then the last admin's goodbye counts after as long as the domain stays open, with
+    /// company or without. Red with the wait for settling unlimited.
+    #[test]
+    fn a_goodbye_that_can_t_settle_counts_in_the_end() {
+        for company in [&[GUS][..], &[]] {
+            let mut g = Game::with(&[ANA]);
+            g.to(0.0, 10.0, &[ANA, GUS]);
+            g.leaves(ANA, false, 10.0);
+            let said = g.to(10.0, 45.0, company);
+            assert_eq!(said[said.len() - 2..], [Say::Over(OwnEnd::AdminLeft(ANA)), Say::Nothing], "{company:?}");
+        }
+    }
+
+    /// Bea was an admin once, and leaves right after Ana, the last one. Red with everybody named who ever was one.
+    #[test]
+    fn the_one_named_was_the_last() {
+        let mut g = Game::with(&[ANA, BEA]);
+        g.to(0.0, 10.0, &[ANA, BEA, GUS]);
+        g.admins = vec![ANA];
+        g.to(10.0, 20.0, &[ANA, BEA, GUS]);
+        g.leaves(ANA, false, 20.0);
+        g.leaves(BEA, false, 20.1);
+        g.settled_without = true;
+        assert_eq!(g.at(20.1), Say::Over(OwnEnd::AdminLeft(ANA)));
+    }
+
+    /// This game stood still for longer than the domain stays open, and takes in another guest's word first. Red with the count reckoned
+    /// through that.
+    #[test]
+    fn whoever_s_pc_slept_gets_the_whole_count() {
+        let mut g = Game::with(&[ANA]);
+        g.to(0.0, 10.0, &[ANA, GUS]);
+        g.heard.insert(GUS, 100.0);
+        assert_eq!(g.at(100.0), Say::Closes(30));
+        g.heard.insert(ANA, 100.1);
+        assert_eq!(g.at(100.1), Say::Nothing);
+    }
+
     /// An admin's own game goes on alone, and somebody whom no admin was ever seen with isn't sent away.
     #[test]
     fn an_admin_alone_goes_on() {
@@ -289,7 +364,8 @@ mod tests {
         assert_eq!(of.tick(&nobody, at(0.0)), Say::Nothing);
         assert!((0..100).all(|t| of.tick(&seen(true), at(f64::from(t))) == Say::Nothing));
         // Made a guest, while the other admin has been away since the beginning: from there on it counts.
-        assert_eq!(of.tick(&seen(false), at(104.0)), Say::Closes(25));
+        assert_eq!(of.tick(&seen(false), at(101.0)), Say::Nothing);
+        assert_eq!(of.tick(&seen(false), at(103.0)), Say::Closes(26));
     }
 
     #[test]
