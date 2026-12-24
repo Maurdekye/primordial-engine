@@ -20,13 +20,13 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use bytes::Bytes;
 use pe_log::{ChainKey, ChainLog, Inserted, Rejected};
+use pe_seams::GovTable;
 use pe_seams::agree::{AgreeEvent, AgreeStats, Agreement, Cut, CutRef, Outgoing, Rebased, SubmitError};
 use pe_seams::tie_rank;
 use pe_seams::{
     ChainId, Class, EntryRef, EntrySource, Fault, FaultKind, Frame, FrameClock, Hash, Hasher, HostTime, Lane, LineId,
     MemberKey, PeerId, SignedEntry, Signer, Verifier,
 };
-use pe_seams::{GovTable, SetStanding};
 
 use crate::codec::{self, MAX_FETCH, Wire};
 use crate::core::{self, Timing};
@@ -4081,19 +4081,18 @@ impl Node {
     /// alignment C1). The node's own key included (A7).
     fn report_present(&mut self, old: &[MemberKey], now: &[MemberKey]) {
         let last_of = |fold: &pe_seams::Membership, k: &MemberKey| {
-            let does = |p: &pe_seams::GovPlace| fold.action_at(p).map(|(_, v)| v);
             fold.ops()
-                .filter(|(p, op)| match op {
-                    pe_seams::GovOp::Admit { key, .. } => key == k,
-                    pe_seams::GovOp::Leave => p.2 == *k,
-                    // (M3 A8, 1i) Without an effect it neither opened nor closed anything: what did came before it.
-                    pe_seams::GovOp::Return { key, .. } => key == k && does(p).is_some_and(|v| v.has_effect()),
-                    pe_seams::GovOp::Kick { key, .. }
-                    | pe_seams::GovOp::Departed { key }
-                    | pe_seams::GovOp::Standing(SetStanding { key, .. }) => {
-                        key == k && does(p).is_some_and(|v| v.closes(p.2) == Some(*k))
+                .filter(|(p, op)| match (fold.closes(p), op) {
+                    // Whoever it takes out: of a forged claim that is its author, and nobody it names.
+                    (Some(out), _) => out == *k,
+                    (None, pe_seams::GovOp::Admit { key, .. }) => key == k,
+                    (None, pe_seams::GovOp::Leave) => p.2 == *k,
+                    // (M3 A8, 1i) Without an effect it neither opened nor closed anything: what did came before it. So for a kick or a
+                    // departure of somebody who was out already.
+                    (None, pe_seams::GovOp::Return { key, .. }) => {
+                        key == k && fold.action_at(p).is_some_and(|(_, v)| v.has_effect())
                     }
-                    pe_seams::GovOp::Relation { .. } | pe_seams::GovOp::Matrix(_) => false,
+                    (None, _) => false,
                 })
                 .map(|(p, op)| (*p, op.clone()))
                 .last()
@@ -4108,7 +4107,12 @@ impl Node {
         for k in now.iter().filter(|k| !old.contains(k)) {
             self.folded_out.remove(k);
             let at = last_of(&self.fold, k).map_or(Frame(0), |(p, _)| p.0);
-            let admit = admit_of(&self.fold, k);
+            // The newest that let it in: neither a plain member's, nor the second of two admins', which finds it a member.
+            let opened = |p: &pe_seams::GovPlace, op: &pe_seams::GovOp| {
+                matches!(op, pe_seams::GovOp::Admit { key, .. } if key == k)
+                    && self.fold.action_at(p).is_some_and(|(_, v)| v.opens() == Some(*k))
+            };
+            let admit = self.fold.ops().filter(|(p, op)| opened(p, op)).map(|(p, _)| *p).last();
             // (The 12-21 test's point 2) An `Admit` placed after the closing told of admits the key again: news of its
             // own, the closing stands. Without one, the closing lost its effect.
             let again = |closed: &pe_seams::GovPlace| admit.is_some_and(|a| a > *closed);
@@ -4135,6 +4139,13 @@ impl Node {
             self.folded_out.insert(*k, (at, self.now));
             closing.push((*k, self.closing_places(k, last.as_ref().map(|(p, _)| *p))));
             match last {
+                // Its own forged claim, as by its own `Leave`.
+                Some((place, op))
+                    if place.2 == *k && op != pe_seams::GovOp::Leave && self.fold.closes(&place) == Some(*k) =>
+                {
+                    self.left_reported.insert(*k, place);
+                    self.events.push(AgreeEvent::Left { member: *k, at, undone: false });
+                }
                 Some((place, pe_seams::GovOp::Kick { reason, .. })) => {
                     self.kicked_reported.insert(*k, (place, reason));
                     self.events.push(AgreeEvent::Kicked { member: *k, at, undone: false, reason });
@@ -4186,14 +4197,13 @@ impl Node {
     fn closing_places(&self, k: &MemberKey, last: Option<pe_seams::GovPlace>) -> Vec<pe_seams::GovPlace> {
         let Some(last) = last else { return Vec::new() };
         let mut out = vec![last];
-        let opens = self.fold.action_at(&last).map(|(op, _)| op);
+        // A forged claim that ended its author's own opens nothing, whatever it says.
+        let opens = self.fold.action_at(&last).map(|(op, _)| op).filter(|_| self.fold.closes(&last).is_none());
         let is_admit = matches!(opens, Some(pe_seams::GovOp::Admit { .. }));
         if is_admit || matches!(opens, Some(pe_seams::GovOp::Return { .. })) {
             let admitter = last.2;
             // Its row there before the action and gone after it: its own valid admissions close nothing.
-            let closes_admitter = |p: &pe_seams::GovPlace| {
-                self.fold.action_at(p).is_some_and(|(_, does)| does.closes(p.2) == Some(admitter))
-            };
+            let closes_admitter = |p: &pe_seams::GovPlace| self.fold.closes(p) == Some(admitter);
             let window = Frame(last.0.0.saturating_sub(10 * u64::from(self.rate_hz.max(1))));
             let before: Vec<(pe_seams::GovPlace, pe_seams::GovOp)> =
                 self.fold.ops().filter(|(p, _)| **p < last).map(|(p, op)| (*p, op.clone())).collect();
@@ -7363,11 +7373,15 @@ impl Agreement for Node {
     /// at or past its `Leave` (the receipts), or after [`LEAVE_SETTLE_LIMIT_NS`] with someone silent. True when this
     /// member hasn't left. (M3 A8, 1c-2; @world-chunks) That says the chains it closed are there too: a `Leave` links only
     /// after the ends it names ([`Agreement::closed_ends`]).
+    ///
+    /// Nobody waits for a member that was silent already when the `Leave` went out, once all the others have it: they pass it
+    /// on. With nobody else there it is waited for, since the `Leave` would be lost.
     fn leave_settled(&self) -> bool {
         let Some((key, seq, at)) = self.my_leave else { return true };
-        let all = (self.cfg.members.iter())
-            .filter(|m| **m != self.me)
-            .all(|m| self.receipts.get(m).and_then(|r| r.get(&key)).is_some_and(|s| *s >= seq));
+        let has = |m: &&MemberKey| self.receipts.get(*m).and_then(|r| r.get(&key)).is_some_and(|s| *s >= seq);
+        let silent = |m: &&MemberKey| self.last_heard.get(*m).is_none_or(|t| at.saturating_sub(t.0) >= AWAY_NS);
+        let (silent, there): (Vec<_>, Vec<_>) = self.cfg.members.iter().filter(|m| **m != self.me).partition(silent);
+        let all = if there.is_empty() { silent.iter().all(has) } else { there.iter().all(has) };
         all || self.now.0.saturating_sub(at) >= LEAVE_SETTLE_LIMIT_NS
     }
 
