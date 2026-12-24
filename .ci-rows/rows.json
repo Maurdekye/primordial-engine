@@ -1,0 +1,24 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "fc47399c7e49021819317f1d58c6199b0a6a9c73",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "sessions_page::tests::",
+    "roles_page::tests::",
+    "last_admin::tests::",
+    "menu::tests::every_vr_dash_page_renders_its_labels_inside_their_boxes"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
