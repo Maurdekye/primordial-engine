@@ -1,0 +1,580 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "38e12e5b7145cef422364acf7450b772e20dbff4",
+   "args": [
+    "test",
+    "-p",
+    "pe-net",
+    "--lib",
+    "--",
+    "a_query_from_the_one_port_gets_its_own_reply"
+   ],
+   "fails": [
+    "a_query_from_the_one_port_gets_its_own_reply"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "6b8f0c01d65ec77fda5dbbdcf8990028df87db3d",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_slow_name_doesnt_hold_the_one_port"
+   ],
+   "fails": [
+    "a_slow_name_doesnt_hold_the_one_port"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "4c551ca67a9158fa6d88159b396d6e5ba1a1e822",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_slow_name_doesnt_hold_the_one_port"
+   ],
+   "fails": [
+    "a_slow_name_doesnt_hold_the_one_port"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "765dae50c2c7c2bdb761264810c987217b18685e",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_favourite_s_own_address_goes_first"
+   ],
+   "fails": [
+    "a_favourite_s_own_address_goes_first"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "7d7b1a28fee9e8e0c55abf2dd362335b92ac0c90",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "values_and_places_are_read_strictly"
+   ],
+   "fails": [
+    "values_and_places_are_read_strictly"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 6",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "b15a2c39c2e16de9736ba7d895384ad1670dd1d5",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_router_opens_the_port_by_its_small_protocols"
+   ],
+   "fails": [
+    "a_router_opens_the_port_by_its_small_protocols"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "red 7",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "7d5d78819d5d278432220ef708cc80565863f4e9",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_hostile_answer_ends_in_its_time_and_opens_nothing"
+   ],
+   "fails": [
+    "a_hostile_answer_ends_in_its_time_and_opens_nothing"
+   ],
+   "patch": "t7.patch"
+  },
+  {
+   "name": "red 8",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "5b089ee5e8eef14f08f9aed42b68ef18acc4d1c4",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_hostile_answer_ends_in_its_time_and_opens_nothing"
+   ],
+   "fails": [
+    "a_hostile_answer_ends_in_its_time_and_opens_nothing"
+   ],
+   "patch": "t8.patch"
+  },
+  {
+   "name": "red 9",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "dd88e14f1ab1538da3ded0203e093035a6a1916a",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_router_opens_the_port_by_upnp_and_nobody_else_loses_theirs"
+   ],
+   "fails": [
+    "a_router_opens_the_port_by_upnp_and_nobody_else_loses_theirs"
+   ],
+   "patch": "t9.patch"
+  },
+  {
+   "name": "red 10",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "aba488317075106ebaedd008a4302f543c1696d5",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_router_opens_the_port_by_upnp_and_nobody_else_loses_theirs"
+   ],
+   "fails": [
+    "a_router_opens_the_port_by_upnp_and_nobody_else_loses_theirs"
+   ],
+   "patch": "t10.patch"
+  },
+  {
+   "name": "red 11",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "14d5a6141b4df3adfc2a50a02a2b023e69dfe957",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "the_port_is_open_while_the_game_runs_and_both_switches_are_on"
+   ],
+   "fails": [
+    "the_port_is_open_while_the_game_runs_and_both_switches_are_on"
+   ],
+   "patch": "t11.patch"
+  },
+  {
+   "name": "red 12",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "62aefe7626c0b02e8d7b8ae9cfcda7165c4d43eb",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "the_port_is_open_while_the_game_runs_and_both_switches_are_on"
+   ],
+   "fails": [
+    "the_port_is_open_while_the_game_runs_and_both_switches_are_on"
+   ],
+   "patch": "t12.patch"
+  },
+  {
+   "name": "red 13",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "e8ed8644433c5ec6ec7ccb66a5f84ad4bb38e572",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "what_comes_from_the_router_never_counts_as_local"
+   ],
+   "fails": [
+    "what_comes_from_the_router_never_counts_as_local"
+   ],
+   "patch": "t13.patch"
+  },
+  {
+   "name": "red 14",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "956d8871cdf8e54493573c65265f5f72c6ace532",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "what_comes_from_the_router_never_counts_as_local"
+   ],
+   "fails": [
+    "what_comes_from_the_router_never_counts_as_local"
+   ],
+   "patch": "t14.patch"
+  },
+  {
+   "name": "red 15",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "2ab1a22949221eefd220273eebcf7b7906558d1a",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "the_page_says_when_an_opening_won_t_help"
+   ],
+   "fails": [
+    "the_page_says_when_an_opening_won_t_help"
+   ],
+   "patch": "t15.patch"
+  },
+  {
+   "name": "red 16",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "5998a9d2283dbf75fe91b52d077bbed7535c1b25",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "an_opening_a_crash_left_is_closed_at_the_next_start"
+   ],
+   "fails": [
+    "an_opening_a_crash_left_is_closed_at_the_next_start"
+   ],
+   "patch": "t16.patch"
+  },
+  {
+   "name": "red 17",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "f9e52e783dfc31d5e086114e9243f0861a49395b",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_port_the_router_says_nothing_about_is_left_alone"
+   ],
+   "fails": [
+    "a_port_the_router_says_nothing_about_is_left_alone"
+   ],
+   "patch": "t17.patch"
+  },
+  {
+   "name": "red 18",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "58623f829d4e9ac0de4ea5fd27dceffe479dcc1b",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_lasting_opening_is_noted_until_the_router_says_it_is_gone"
+   ],
+   "fails": [
+    "a_lasting_opening_is_noted_until_the_router_says_it_is_gone"
+   ],
+   "patch": "t18.patch"
+  },
+  {
+   "name": "red 19",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "5fe5607d9b9f9c52e9be4ca52d5b2e1c59a4919e",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_lasting_opening_is_noted_until_the_router_says_it_is_gone"
+   ],
+   "fails": [
+    "a_lasting_opening_is_noted_until_the_router_says_it_is_gone"
+   ],
+   "patch": "t19.patch"
+  },
+  {
+   "name": "red 20",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "28e6f317a6d154f012a08e9a6c30341969cc6770",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "an_opening_under_another_name_is_still_this_game_s"
+   ],
+   "fails": [
+    "an_opening_under_another_name_is_still_this_game_s"
+   ],
+   "patch": "t20.patch"
+  },
+  {
+   "name": "red 21",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "83dde8d247a947669f71e93369c660ce5aacf7ee",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_router_opens_the_port_by_its_small_protocols"
+   ],
+   "fails": [
+    "a_router_opens_the_port_by_its_small_protocols"
+   ],
+   "patch": "t21.patch"
+  },
+  {
+   "name": "red 22",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "9f50b1b3d0412baee5721405bc1785aa7f555a9d",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "the_notes_hold_an_opening_at_each_router"
+   ],
+   "fails": [
+    "the_notes_hold_an_opening_at_each_router"
+   ],
+   "patch": "t22.patch"
+  },
+  {
+   "name": "red 23",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "85ab16ea25eeb4fd88a73394a62ae5e31db69d09",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_router_opens_the_port_by_upnp_and_nobody_else_loses_theirs"
+   ],
+   "fails": [
+    "a_router_opens_the_port_by_upnp_and_nobody_else_loses_theirs"
+   ],
+   "patch": "t23.patch"
+  },
+  {
+   "name": "red 24",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "6333f80fb5fcea0bbbaa55078d21a1b8026d2311",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "only_an_ordinary_address_goes_to_friends"
+   ],
+   "fails": [
+    "only_an_ordinary_address_goes_to_friends"
+   ],
+   "patch": "t24.patch"
+  },
+  {
+   "name": "red 25",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "ca368a9abf898686ed04a130041c10dad9ca4967",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "the_opening_there_is_now_isnt_taken_for_one_left_behind"
+   ],
+   "fails": [
+    "the_opening_there_is_now_isnt_taken_for_one_left_behind"
+   ],
+   "patch": "t25.patch"
+  },
+  {
+   "name": "red 26",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "924628183ac023965ca8c92fa7c7cefb00989dac",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_join_or_connect_to_a_domain_already_connected_is_refused_and_nothing_stops"
+   ],
+   "fails": [
+    "a_join_or_connect_to_a_domain_already_connected_is_refused_and_nothing_stops"
+   ],
+   "patch": "t26.patch"
+  },
+  {
+   "name": "red 27",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "808eadef46dcdc505b576ac93805d57076dad151",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "rows_for_domains_you_re_in_already_offer_enter_or_nothing"
+   ],
+   "fails": [
+    "rows_for_domains_you_re_in_already_offer_enter_or_nothing"
+   ],
+   "patch": "t27.patch"
+  },
+  {
+   "name": "red 28",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "baee961fe6c8dfc7b0e87b30d6ca092c06927dce",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_home_that_cant_come_back_is_listed_no_more"
+   ],
+   "fails": [
+    "a_home_that_cant_come_back_is_listed_no_more"
+   ],
+   "patch": "t28.patch"
+  },
+  {
+   "name": "red 29",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "0b0cee7729be559cfac1ff440e97a9f22c1d09bb",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_player_met_only_in_a_copy_of_the_home_isnt_one_of_its_people"
+   ],
+   "fails": [
+    "a_player_met_only_in_a_copy_of_the_home_isnt_one_of_its_people"
+   ],
+   "patch": "t29.patch"
+  },
+  {
+   "name": "red 30",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "1306d17ffa880ec88dec75080520f3a167eeefff",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_player_met_only_in_a_copy_of_the_home_isnt_one_of_its_people"
+   ],
+   "fails": [
+    "a_player_met_only_in_a_copy_of_the_home_isnt_one_of_its_people"
+   ],
+   "patch": "t30.patch"
+  },
+  {
+   "name": "red 31",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "ed57d973b7a6bd4d001f0218dae83920dd385d32",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_player_met_only_in_a_copy_of_the_home_isnt_one_of_its_people"
+   ],
+   "fails": [
+    "a_player_met_only_in_a_copy_of_the_home_isnt_one_of_its_people"
+   ],
+   "patch": "t31.patch"
+  },
+  {
+   "name": "red 32",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "332af2ff7d6ae6bdc6d184236e34d873da7e6a1d",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_player_s_game_is_told_when_someone_in_the_domain_adds_them_and_takes_it_back"
+   ],
+   "fails": [
+    "a_player_s_game_is_told_when_someone_in_the_domain_adds_them_and_takes_it_back"
+   ],
+   "patch": "t32.patch"
+  }
+ ]
+}

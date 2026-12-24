@@ -1,6 +1,7 @@
 # Test rows on hosted runners, beside a batch's own checks (user go 2026-12-22: tests run for batches, unreviewed work
 # may be tested here, and one named test at a time may run to look into a failure). scripts/ci_rows.py says what a row
-# is and judges it; docs/landing-gates.md describes the pushes. One job per row:
+# is and judges it; docs/landing-gates.md describes the pushes. One job per row, but reds that build alike share one
+# (ci_rows.py, lanes):
 #   ci/rows-*   a batch's red commits, which must fail by the tests they name, and its extra rows
 #   ci/one-*    one named test on one commit
 #   ci/check-*  cargo check of single pieces, no tests
@@ -53,7 +54,7 @@ jobs:
       run:
         shell: bash
     env:
-      ROW: ${{ matrix.i }}
+      ROW: ${{ matrix.i }}  # the job's rows, by number: "3", or "0,1,4" for reds that share it
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -64,7 +65,7 @@ jobs:
           py=$(command -v python3 || command -v python)
           rows=$(printf '%s' "$RUNNER_TEMP" | tr '\\' '/')/ci-rows
           mkdir "$rows" && cp scripts/ci_rows.py scripts/ci_render_driver.sh .ci-rows/* "$rows/"
-          "$py" -I "$rows/ci_rows.py" prepare "$ROW" "$rows"
+          "$py" -I "$rows/ci_rows.py" prepare "${ROW%%,*}" "$rows"
           { echo "PY=$py"; echo "ROWS=$rows"; } >> "$GITHUB_ENV"
       - name: Toolchain (the tree's rust-toolchain.toml pins it)
         run: |
@@ -88,7 +89,7 @@ jobs:
         run: bash "$ROWS/ci_render_driver.sh"
       - name: The row
         run: |
-          "$PY" -I "$ROWS/ci_rows.py" run "$ROW" "$ROWS" "$ROWS/out"
+          "$PY" -I "$ROWS/ci_rows.py" lane "$ROW" "$ROWS" "$ROWS/out"
       - name: Keep the log
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
