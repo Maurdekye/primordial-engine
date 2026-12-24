@@ -1,0 +1,26 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "81cdfe8a6aa73b2a4866877612d6974f8ceebdab",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "--include-ignored",
+    "--test-threads",
+    "1",
+    "trace_where_players_stand"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
