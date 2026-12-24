@@ -1,0 +1,27 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "99827abf595e8550ff94ed0fe85b79213b7b2e27",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "what_ends_halfway_goes_on",
+    "a_saved_version_opens_beside",
+    "two_histories_stand_above",
+    "put_back::",
+    "session::tests::a_",
+    "sessions_page::"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
