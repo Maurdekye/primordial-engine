@@ -498,6 +498,12 @@ impl Mail {
         }
     }
 
+    /// `m` among the messages with `key`, as if it had come or been sent.
+    #[cfg(test)]
+    pub fn put(&self, key: MemberKey, m: Message) {
+        self.lock().open(key).unwrap().now.push(m);
+    }
+
     pub fn shown(&self, key: &MemberKey) -> Shown {
         let s = self.lock();
         match s.talks.get(key) {
