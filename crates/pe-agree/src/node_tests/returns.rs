@@ -41,7 +41,7 @@ fn closed_and_returned(s: &mut Sim) -> Frame {
     s.down_from[1] = s.now / MS;
     s.every_ms[1] = 0;
     run_on(s, 1_500);
-    let back = Return { key: s.keys.key(1) }.encode();
+    let back = Return::of_member(s.keys.key(1)).encode();
     let at = protocol(s, 0, back);
     run_on(s, 1_500);
     at
@@ -110,7 +110,7 @@ fn a_return_undone_by_a_late_kick_of_its_admin_ends_the_new_game_and_blames_nobo
     let mut s = Sim::new(3, 923);
     s.run(1_500);
     let g = Frame(s.clock.frame_at(HostTime(s.now)).unwrap().0 - 20);
-    let (table, low) = (Agreement::present_roles(&s.nodes[1]), heads_below(&s, &[0, 1, 2], g));
+    let (table, low) = (Agreement::present_table(&s.nodes[1]), heads_below(&s, &[0, 1, 2], g));
     let (k0, k1) = (s.keys.key(0), s.keys.key(1));
     s.cut_off = Some(2);
     let kick = protocol(&mut s, 2, Remove { key: k0, reason: RemoveReason::Admin }.encode());
@@ -151,7 +151,7 @@ fn a_return_undone_by_a_late_kick_of_its_admin_ends_the_new_game_and_blames_nobo
     s.every_ms[1] = 0;
     // Its last game's last entry lies below the new return, as pe-app's admin has it (`Inviter::take_entry`).
     run_on(&mut s, 100);
-    let again = protocol(&mut s, 2, Return { key: k1 }.encode());
+    let again = protocol(&mut s, 2, Return::of_member(k1).encode());
     run_on(&mut s, 1_500);
     s.builders[1] = EntryBuilder::new(&s.keys, 1);
     restart_member_1(&mut s, &[0, 2], &[2]);
@@ -208,7 +208,7 @@ fn a_second_return_takes_over_from_the_first_and_an_admit_changes_nothing() {
     let returned = |at, by| AgreeEvent::Returned { member: k1, at, by, undone: false };
     assert_eq!(news(&s, 0), vec![returned(first, k0)], "the admit is no news");
     assert!(news(&s, 1).is_empty(), "nor to the first game: {:?}", news(&s, 1));
-    let second = protocol(&mut s, 2, Return { key: k1 }.encode());
+    let second = protocol(&mut s, 2, Return::of_member(k1).encode());
     run_on(&mut s, 1_000);
     assert_eq!(news(&s, 0), vec![returned(first, k0), returned(second, k2)]);
     assert_eq!(news(&s, 1), vec![returned(second, k2)], "the first game is told that another took over");
@@ -231,7 +231,7 @@ fn a_new_game_s_announcement_ahead_of_its_return_blames_nobody() {
     s.every_ms[1] = 0;
     run_on(&mut s, 1_500);
     s.deaf = Some((2, s.now / MS, i64::MAX));
-    let at = protocol(&mut s, 0, Return { key: k1 }.encode());
+    let at = protocol(&mut s, 0, Return::of_member(k1).encode());
     run_on(&mut s, 500);
     let announce = |s: &Sim, back: Frame| {
         let next = s.clock.frame_at(HostTime(s.now)).unwrap();
@@ -277,7 +277,7 @@ fn the_old_game_s_last_second_that_only_a_third_player_has_reaches_the_new_game(
     let mut s = Sim::new(3, 927);
     s.run(1_500);
     let g = Frame(s.clock.frame_at(HostTime(s.now)).unwrap().0 - 20);
-    let (table, low) = (Agreement::present_roles(&s.nodes[1]), heads_below(&s, &[0, 1, 2], g));
+    let (table, low) = (Agreement::present_table(&s.nodes[1]), heads_below(&s, &[0, 1, 2], g));
     let cut = s.now / MS;
     let apart = |a: usize, b: usize, until: i64| [(a, b, cut, until), (b, a, cut, until)];
     s.links_down = [apart(0, 1, 1_000_000), apart(0, 2, 1_000_000)].concat();
@@ -403,8 +403,8 @@ fn a_joiner_asks_for_nothing_of_a_player_its_base_has_out() {
     s.nodes[3].receive(k1, Lane::Action, &bytes, HostTime(s.now)).expect("taken");
     let end = s.submitted[1][all - 1];
     assert!(s.nodes[3].holds_entry(&gone, &end), "its welcome names member 1");
-    let table = Agreement::present_roles(&s.nodes[0]);
-    let names = |k| table.iter().any(|(m, _)| *m == k);
+    let table = Agreement::present_table(&s.nodes[0]);
+    let names = |k| table.contains(&k);
     assert!(names(k3) && !names(k1), "member 3 is in and member 1 out: {table:?}");
     s.submitted[1].truncate(before);
     s.submitted_at[1].truncate(before);
@@ -452,8 +452,8 @@ fn the_end_of_a_chain_whose_player_left_before_the_base_is_what_the_base_names()
     let seq = entry.entry.seq;
     let bytes = crate::codec::encode(&crate::codec::Wire::Entries(vec![entry]));
     s.nodes[3].receive(k1, Lane::Action, &bytes, HostTime(s.now)).expect("taken");
-    let table = Agreement::present_roles(&s.nodes[0]);
-    assert!(!table.iter().any(|(m, _)| *m == k1), "member 1 is out: {table:?}");
+    let table = Agreement::present_table(&s.nodes[0]);
+    assert!(!table.contains(&k1), "member 1 is out: {table:?}");
     let j = Frame(s.clock.frame_at(HostTime(s.now)).unwrap().0 - 30);
     let heads = heads_below(&s, &[0, 1, 2], j);
     assert!(heads.iter().any(|h| (h.chain, h.seq, h.entry) == (gone.chain, seq, end)), "the base names its end");
@@ -472,7 +472,7 @@ fn a_history_fetched_from_before_the_kick_brings_the_old_game_s_work_back() {
     s.per_frame[1] = Some((2, 0));
     s.run(2_000);
     let g = Frame(s.clock.frame_at(HostTime(s.now)).unwrap().0 - 20);
-    let (table, low) = (Agreement::present_roles(&s.nodes[1]), heads_below(&s, &[0, 1, 2], g));
+    let (table, low) = (Agreement::present_table(&s.nodes[1]), heads_below(&s, &[0, 1, 2], g));
     let (old, before, at) = kicked_and_admitted_again(&mut s);
     let named = low.iter().find(|h| h.chain == old.chain).map_or(0, |h| h.seq);
     assert!(named < before as u64, "the lower base names less of the old chain: {named} of {before}");

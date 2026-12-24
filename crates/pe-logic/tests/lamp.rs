@@ -22,7 +22,6 @@ fn lamp() -> Vec<u8> {
         &dir,
         &pe_logic::build::engine_sdk(),
         &target,
-        true,
     )
     .unwrap_or_else(|e| panic!("{e}"))
 }
@@ -123,7 +122,6 @@ fn a_script_with_unsafe_code_is_refused_by_the_build() {
         &dir,
         &pe_logic::build::engine_sdk(),
         &target,
-        true,
     ) {
         Err(pe_logic::build::BuildError::Rustc { text, .. }) => assert!(text.contains("unsafe"), "{text}"),
         other => panic!("expected a refusal, got {:?}", other.map(|b| b.len())),
@@ -174,17 +172,17 @@ fn the_module_is_the_same_bytes_from_any_folder_and_from_a_warm_cache() {
     let (ta, tb) = (tmp.join("target-a"), tmp.join("t").join("target b"));
     let _ = std::fs::remove_dir_all(&ta);
     let _ = std::fs::remove_dir_all(&tb);
-    let first = pe_logic::build::build(&pe_logic::build::Toolchain::current().unwrap(), &a, &sa, &ta, true)
+    let first = pe_logic::build::build(&pe_logic::build::Toolchain::current().unwrap(), &a, &sa, &ta)
         .unwrap_or_else(|e| panic!("{e}"));
-    let second = pe_logic::build::build(&pe_logic::build::Toolchain::current().unwrap(), &b, &sb, &tb, true)
+    let second = pe_logic::build::build(&pe_logic::build::Toolchain::current().unwrap(), &b, &sb, &tb)
         .unwrap_or_else(|e| panic!("{e}"));
     let lib = a.join("src/lib.rs");
     let src = std::fs::read_to_string(&lib).unwrap();
     std::fs::write(&lib, format!("{src}\npub fn __changed() -> u32 {{ 7 }}\n")).unwrap();
-    pe_logic::build::build(&pe_logic::build::Toolchain::current().unwrap(), &a, &sa, &ta, true)
+    pe_logic::build::build(&pe_logic::build::Toolchain::current().unwrap(), &a, &sa, &ta)
         .unwrap_or_else(|e| panic!("{e}"));
     std::fs::write(&lib, &src).unwrap();
-    let warm = pe_logic::build::build(&pe_logic::build::Toolchain::current().unwrap(), &a, &sa, &ta, true)
+    let warm = pe_logic::build::build(&pe_logic::build::Toolchain::current().unwrap(), &a, &sa, &ta)
         .unwrap_or_else(|e| panic!("{e}"));
     for (name, m) in [("another folder", &second), ("a warm rebuild", &warm)] {
         assert!(m == &first, "{name}: {} vs {} bytes", m.len(), first.len());
@@ -221,11 +219,14 @@ fn a_script_crate_outside_the_rules_is_refused_before_it_builds() {
         ("[target.wasm32-unknown-unknown.dependencies]", "target dependencies"),
         ("serde = \"1\"", "another dependency"),
         ("dependencies.serde = \"1\"", "a dotted key"),
+        ("edition = \"2021\"", "another edition"),
     ] {
         let text = if bad.starts_with('[') {
             format!("{ok}{bad}\n")
         } else if bad.starts_with("build") {
             ok.replace("[package]\n", &format!("[package]\n{bad}\n"))
+        } else if bad.starts_with("edition") {
+            ok.replace("edition = \"2024\"", bad)
         } else {
             format!("{ok}{bad}\n")
         };
@@ -251,7 +252,6 @@ fn a_script_crate_outside_the_rules_is_refused_before_it_builds() {
             &dir,
             &pe_logic::build::engine_sdk(),
             &target,
-            true
         ),
         Err(BuildError::Manifest(_))
     ));
@@ -259,7 +259,7 @@ fn a_script_crate_outside_the_rules_is_refused_before_it_builds() {
 
 #[test]
 fn a_script_may_not_choose_its_own_pe_sdk() {
-    // A crate named pe-sdk elsewhere, which could carry a build script: refused before cargo runs (shader-reviewer,
+    // A crate named pe-sdk elsewhere, which could carry a build script: refused before rustc runs (shader-reviewer,
     // round 2). Building against the engine's pe-sdk is what every lamp and tally build here does.
     let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("fake-sdk");
     let _ = std::fs::remove_dir_all(&root);
@@ -284,7 +284,6 @@ fn a_script_may_not_choose_its_own_pe_sdk() {
         &root.join("script"),
         &pe_logic::build::engine_sdk(),
         &target,
-        true,
     ) {
         Err(pe_logic::build::BuildError::Manifest(m)) => assert!(m.contains("engine's pe-sdk"), "{m}"),
         other => panic!("expected a refusal, got {:?}", other.map(|b| b.len())),
@@ -311,7 +310,6 @@ fn a_script_with_many_files_builds_the_same_module() {
         &lamp,
         &root.join("crates/pe-sdk"),
         &target,
-        true,
     )
     .unwrap_or_else(|e| panic!("{e}"));
     let plain_root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("few-files");
@@ -323,7 +321,6 @@ fn a_script_with_many_files_builds_the_same_module() {
         &plain,
         &plain_root.join("crates/pe-sdk"),
         &plain_target,
-        true,
     )
     .unwrap_or_else(|e| panic!("{e}"));
     assert!(many == few, "{} vs {} bytes", many.len(), few.len());

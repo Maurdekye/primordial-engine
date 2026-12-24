@@ -1,0 +1,12 @@
+diff --git a/crates/pe-app/src/join.rs b/crates/pe-app/src/join.rs
+index a48c9f2092b3fea42b9edb036bb73a0e0fbd679d..3cf522c816ec8d3b2bf222b9a6a95a7087978499 100644
+--- a/crates/pe-app/src/join.rs
++++ b/crates/pe-app/src/join.rs
+@@ -1090,7 +1090,6 @@ impl Inviter {
+                     None if !admin => continue,
+                     None | Some(None) => None,
+                     // It counts only from a later frame on.
+-                    Some(Some(since)) if *since >= stamp => continue,
+                     Some(Some(since)) => match back.request.filter(|q| q.since == *since && q.until >= stamp) {
+                         None => {
+                             if back.asked.replace(*since) != Some(*since) {

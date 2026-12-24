@@ -17,7 +17,7 @@ fn joiner_with(seed: u64, heads: impl Fn(&TestKeys) -> Vec<pe_seams::ChainHead>)
     let line = LineId::origin();
     let genesis = Cut { at: CutRef { line, height: 0, frame: Frame(0) }, heads: Vec::new() };
     let cfg = NodeConfig::new(line, keys.sorted_keys(), genesis);
-    let table = keys.sorted_keys().into_iter().map(|k| (k, 1)).collect();
+    let table = GovTable::of_rights(Frame(240), keys.sorted_keys().into_iter().map(|k| (k, 1)));
     let base = crate::JoinBase { frame: Frame(240), table, heads: heads(&keys) };
     let node = Node::join_at(cfg, base, Box::new(keys.signer(0)), Box::new(keys.clone()), HostTime(0));
     (keys, node)
@@ -207,7 +207,7 @@ fn a_member_that_took_a_world_tells_of_the_kicks_below_it() {
         entry: s.submitted[1][has as usize - 1],
     });
     let line: Vec<(ChainId, u64)> = heads.iter().map(|h| (h.chain, h.seq)).collect();
-    let table = Agreement::present_roles(&s.nodes[0]);
+    let table = Agreement::present_table(&s.nodes[0]);
     s.nodes[2].rebase_live(crate::JoinBase { frame, table, heads });
     s.run(7_500);
     let behind = Agreement::behind(&s.nodes[2], &line, frame);

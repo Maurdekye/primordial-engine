@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/join.rs b/crates/pe-app/src/join.rs
+index a48c9f2092b3fea42b9edb036bb73a0e0fbd679d..65842aefc51df415323613246b583367da4ec50c 100644
+--- a/crates/pe-app/src/join.rs
++++ b/crates/pe-app/src/join.rs
+@@ -951,7 +951,7 @@ impl Inviter {
+         } = access.unwrap_or_else(|| a.known());
+         a.note_who(who, invited);
+         a.note_by_name(by_name);
+-        a.note_kept_out(kept_out);
++        let _ = kept_out;
+         let facts = crate::address::Facts { visibility, reach, browsable, members, admins, epoch };
+         a.tick(now, crate::net::unix_now(), facts)
+     }

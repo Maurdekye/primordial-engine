@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/raise.rs b/crates/pe-app/src/raise.rs
+index 0666764893dec23f9c385af0c5ce118c3072e550..f7d8037132531d1e1aa386dc6be65f2fa345f680 100644
+--- a/crates/pe-app/src/raise.rs
++++ b/crates/pe-app/src/raise.rs
+@@ -51,7 +51,7 @@ impl Reports {
+         }
+         for key in self.due.clone() {
+             let relation = match crate::friends::relation(me, key) {
+-                Relation::Stranger if table.is_admin(&me) && key != me => match invited {
++                Relation::Stranger if key != me => match invited {
+                     None => continue,
+                     Some(list) if list.contains(&key) => Relation::Friend,
+                     Some(_) => Relation::Stranger,

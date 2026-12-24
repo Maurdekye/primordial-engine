@@ -169,8 +169,8 @@ pub struct Genesis {
     /// A home's content (preset `home`), which the frame-0 root covers: the opener's, so its frame-0 world can be built
     /// again (a replay). Not in the record's bytes: a joiner never builds the world, it imports it at a cut.
     pub home: Option<Arc<pe_world::content::Content>>,
-    /// (The Private item) A home's Private and invited list, from its `domain.toml`, which the frame-0 root covers
-    /// too; beside the record as `home` is.
+    /// (The Private item) Who may join a home, and its invited list, from its `domain.toml`, which the frame-0 root
+    /// covers too; beside the record as `home` is.
     pub home_access: Option<pe_world::preset::HomeAccess>,
     /// What of `home` this build's world refused, left out of the frame-0 world: for the opener to say; beside the
     /// record as `home` is.
@@ -201,7 +201,7 @@ pub struct Params {
     pub epoch_ns: i64,
     /// The content a home starts from (preset `home`; `None`: an empty home). Other presets ignore it.
     pub home: Option<Arc<pe_world::content::Content>>,
-    /// (The Private item) A home's Private and invited list (`None`: not Private, no list). Other presets ignore it.
+    /// (The Private item) Who may join a home, and its invited list (`None`: anyone, no list). Other presets ignore it.
     pub home_access: Option<pe_world::preset::HomeAccess>,
 }
 

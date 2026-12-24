@@ -267,7 +267,7 @@ pub fn toolchain() -> &'static Result<(pe_logic::build::Toolchain, ToolchainFrom
 pub fn toolchain_line() -> Result<String, String> {
     match toolchain() {
         Ok((tc, from)) => {
-            Ok(format!("scripts: toolchain at {} ({})", tc.cargo.parent().unwrap_or(&tc.cargo).display(), from.why()))
+            Ok(format!("scripts: toolchain at {} ({})", tc.rustc.parent().unwrap_or(&tc.rustc).display(), from.why()))
         }
         Err(e) => Err(format!("pe-app: scripts: no toolchain, so this machine builds no script: {e}")),
     }
@@ -714,7 +714,6 @@ impl Builder {
                 &c.sdk,
                 &self.slot.work(),
                 &self.slot.target(),
-                true,
                 inbox.engine(),
                 inbox.settings(),
                 author_module,
@@ -855,7 +854,7 @@ impl Builder {
             .kill
             .hold(|| {
                 let (work, target) = (self.slot.work(), self.slot.target());
-                pe_logic::build::build_archive_reporting(&c.toolchain, archive, &c.sdk, &work, &target, true)
+                pe_logic::build::build_archive_reporting(&c.toolchain, archive, &c.sdk, &work, &target)
             })
             .map_err(BuildFail::Build)?;
         let build_ms = millis(started.elapsed());
@@ -1689,11 +1688,10 @@ mod tests {
         assert!(locate_toolchain(Some("".into()), Some(&exe)).unwrap_err().contains("CARGO is not set"));
         // A toolchain folder beside it that lacks rustc is refused, by name, not passed over for CARGO's.
         std::fs::create_dir_all(&bin).unwrap();
-        std::fs::write(file(&bin, "cargo"), b"").unwrap();
         let e = locate_toolchain(Some(cargo.clone()), Some(&exe)).unwrap_err();
         assert!(e.contains(&bin.display().to_string()) && e.contains("beside the executable"), "{e}");
         assert!(e.contains(&file(&bin, "rustc").display().to_string()), "{e}");
-        // With both programs it is the answer, ahead of CARGO.
+        // With it, that folder is the answer, ahead of CARGO.
         std::fs::write(file(&bin, "rustc"), b"").unwrap();
         let (tc, from) = locate_toolchain(Some(cargo.clone()), Some(&exe)).unwrap();
         assert_eq!(from, ToolchainFrom::BesideExe);
@@ -1851,9 +1849,10 @@ mod tests {
         };
         // What v0.2.1 left, and what a service stopped half-way did.
         std::fs::create_dir_all(dir.join("target/wasm32-unknown-unknown")).expect("an old folder");
-        std::fs::create_dir_all(dir.join("0/target/tmp/rustcAbC")).expect("a stopped build's");
+        std::fs::create_dir_all(dir.join("0/target/build-1-0/tmp/rustcAbC")).expect("a stopped build's");
+        std::fs::create_dir_all(dir.join("0/target/cargo-home")).expect("a version's that built with cargo");
         let builder = Builder::new(config.clone(), inbox.clone()).expect("a builder");
-        assert!(!dir.join("0/target/tmp").exists());
+        assert!(!dir.join("0/target/build-1-0").exists() && !dir.join("0/target/cargo-home").exists());
         let gone = (0..100).any(|_| {
             std::thread::sleep(Duration::from_millis(50));
             !dir.join("target").exists()

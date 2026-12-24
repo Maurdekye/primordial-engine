@@ -1,0 +1,14 @@
+diff --git a/crates/pe-app/src/join.rs b/crates/pe-app/src/join.rs
+index a48c9f2092b3fea42b9edb036bb73a0e0fbd679d..cf213352b87506f617c283d20b092eb23b707a38 100644
+--- a/crates/pe-app/src/join.rs
++++ b/crates/pe-app/src/join.rs
+@@ -727,9 +727,6 @@ impl Inviter {
+         if self.find(key).is_some_and(|j| j.back.is_some()) {
+             return None;
+         }
+-        if self.kept_out(key) {
+-            return Some(crate::address::NOT_NOW);
+-        }
+         let a = self.address.as_ref();
+         let may = match self.lets_in? {
+             LetsIn::Anyone => true,

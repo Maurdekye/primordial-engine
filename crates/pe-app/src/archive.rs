@@ -57,6 +57,7 @@ use pe_world::edit::Row;
 use crate::artifact::Named;
 use crate::files::{Here, Sinks, name_of};
 use crate::folders::{Folders, Shared, Standing, shown};
+use crate::may::May;
 use crate::mydomain::index::{Entry, Kind, Listed};
 use crate::mydomain::{Key, Service, TakeOutPose};
 
@@ -355,6 +356,15 @@ impl Browser {
         PanelSpec { left: true, title: Some(title), buttons: b, lines }
     }
 
+    /// Whether button `id` would put something into the domain.
+    fn brings(&self, id: u32) -> bool {
+        match self.screen {
+            Screen::File { .. } => id == IMPORT,
+            Screen::Domain { .. } => id >= ENTRY0,
+            _ => false,
+        }
+    }
+
     /// A button pressed: what it asks of the worker, if anything.
     pub fn press(&mut self, id: u32) -> Option<Effect> {
         match (&mut self.screen, id) {
@@ -611,6 +621,18 @@ pub struct Shown {
     pub spec: PanelSpec,
     /// The panel waits for an object: a click on one is a [`On::Object`].
     pub picking: bool,
+    /// The buttons that would bring something into the domain, by their place in `spec`.
+    pub brings: Vec<usize>,
+}
+
+impl Shown {
+    /// The panel for a player who can't bring anything into this domain.
+    fn not_here(&mut self) {
+        for &i in &self.brings {
+            self.spec.buttons[i].enabled = false;
+        }
+        self.spec.lines.push(crate::may::NO_BRINGING.into());
+    }
 }
 
 /// What a click was on.
@@ -826,7 +848,9 @@ impl Worker {
         let mut s = self.st.lock().unwrap_or_else(|e| e.into_inner());
         if s.shown.spec != spec || s.shown.version == 0 {
             let picking = matches!(self.browser.screen, Screen::Pick { .. });
-            s.shown = Shown { version: s.shown.version + 1, spec, picking };
+            let brings = (spec.buttons.iter().enumerate().filter(|(_, b)| self.browser.brings(b.id))).map(|(i, _)| i);
+            let brings = brings.collect();
+            s.shown = Shown { version: s.shown.version + 1, spec, picking, brings };
         }
     }
 
@@ -1065,7 +1089,10 @@ impl Ui for ArchiveUi {
         if self.panel.is_none() || !archive.opened.load(Ordering::Relaxed) {
             archive.open();
         }
-        let shown = archive.shown();
+        let mut shown = archive.shown();
+        if !shown.brings.is_empty() && !May::here(crate::mydomain::installed().and_then(|s| s.me())).bring {
+            shown.not_here();
+        }
         let scale = PANEL_SCALE * input.scale;
         let p = self.panel.get_or_insert_with(|| MenuPanel::new(shown.spec.clone(), pose, scale));
         (p.spec, p.pose, p.scale) = (shown.spec, pose, scale);
@@ -1184,6 +1211,20 @@ f 5 6 12 11\nf 6 1 7 12\n";
         b.press(BACK);
         assert_eq!(b.press(UP), Some(Effect::List(d.clone())));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn who_may_not_bring_things_in_reads_why() {
+        let buttons = vec![Button::new(BACK, "Back"), Button::new(IMPORT, "Import")];
+        let spec = PanelSpec { left: true, title: None, buttons, lines: Vec::new() };
+        let mut s = Shown { version: 1, spec, picking: false, brings: vec![1] };
+        s.not_here();
+        assert_eq!(s.spec.buttons.iter().map(|b| b.enabled).collect::<Vec<_>>(), [true, false]);
+        assert_eq!(s.spec.lines, [crate::may::NO_BRINGING]);
+        let mut b = Browser::new(Vec::new());
+        assert!(!b.brings(ENTRY0), "a place");
+        b.screen = Screen::Pick { into: None, back: Box::new(b.screen.clone()) };
+        assert!(!b.brings(ENTRY0) && !b.brings(IMPORT));
     }
 
     /// Outside the allowed folders the panel names folders and no file; allowing one shows its files, and an allowed
@@ -1360,7 +1401,7 @@ f 5 6 12 11\nf 6 1 7 12\n";
         let ports = crate::api::Ports::new(crate::serve::tests::plane(), facts, || {});
         let store = crate::home::Store::at(d.join("home"));
         let domain = Arc::new(Service::new(false, store, ports.shared.clone(), Vec::new(), Some(me)));
-        let spawner = crate::spawn::Spawner::start(ports.api(), me).expect("started");
+        let spawner = crate::spawn::Spawner::start(&ports, me).expect("started");
         domain.use_spawner(spawner.clone());
         (ports, domain, spawner)
     }

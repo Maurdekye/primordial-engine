@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/join.rs b/crates/pe-app/src/join.rs
+index a48c9f2092b3fea42b9edb036bb73a0e0fbd679d..f8a70a9fcbc00ad4e27dde2bb8e2651476e4dde5 100644
+--- a/crates/pe-app/src/join.rs
++++ b/crates/pe-app/src/join.rs
+@@ -1707,7 +1707,7 @@ impl Inviter {
+             let act = pe_seams::Act { by: self.me, at: Frame(u64::MAX), op, proof: Vec::new() };
+             table.judge(&act).opens() == Some(key)
+         };
+-        let ask = |k: &MemberKey| table.members().get(k).map(|m| (*k, (!own_right(*k)).then_some(m.since)));
++        let ask = |k: &MemberKey| table.members().get(k).map(|m| (*k, (!own_right(*k) && false).then_some(m.since)));
+         returning.iter().filter_map(ask).collect()
+     }
+ 

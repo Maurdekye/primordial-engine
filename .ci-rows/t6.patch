@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/join.rs b/crates/pe-app/src/join.rs
+index a48c9f2092b3fea42b9edb036bb73a0e0fbd679d..bdadfc7ebc91486b15940e18c04e68ef870445ec 100644
+--- a/crates/pe-app/src/join.rs
++++ b/crates/pe-app/src/join.rs
+@@ -1093,7 +1093,7 @@ impl Inviter {
+                     Some(Some(since)) if *since >= stamp => continue,
+                     Some(Some(since)) => match back.request.filter(|q| q.since == *since && q.until >= stamp) {
+                         None => {
+-                            if back.asked.replace(*since) != Some(*since) {
++                            if back.asked.replace(*since) != Some(*since) || true {
+                                 j.since = now;
+                                 self.acts.push(Act::Send(key, AppMsg::JoinSign { since: *since }));
+                             }

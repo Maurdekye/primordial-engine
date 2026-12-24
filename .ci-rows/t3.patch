@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/net.rs b/crates/pe-app/src/net.rs
+index 2be9b0d05e208420904bcc24a45b2fc19d5c524e..4aa890f1aba9f4da6838af005ba959da9f6b57cc 100644
+--- a/crates/pe-app/src/net.rs
++++ b/crates/pe-app/src/net.rs
+@@ -3113,7 +3113,7 @@ impl NetHook for MemberHook {
+             self.split_out = Some(key);
+             return Some(pe_seams::Remove { key, reason: pe_seams::RemoveReason::Split }.encode().to_vec());
+         }
+-        self.inviter_entry(world, agree, now).or_else(|| self.report(world, agree))
++        self.inviter_entry(world, agree, now)
+     }
+ 
+     fn leaving(&mut self, agree: &dyn Agreement) {

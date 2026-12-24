@@ -67,7 +67,7 @@
 //!   [`VoidReason::AfterLeave`]; the world side (hands, claims, permissions) is the replica's, from the same entry.
 //!   A leaver quits once [`Agreement::leave_settled`]: every remaining member has E final.
 //! - **Admission** (S3 v1.10; agreement.md 8): an admin admits a key with an `Admit` entry (class Protocol; payload
-//!   [`crate::gov::Admit`]), decided by the pure governance fold [`crate::gov::GovState::step`] at its place in the
+//!   [`crate::gov::Admit`]), decided by the pure governance fold ([`crate::GovTable::step`]) at its place in the
 //!   final log, the same at every member: void as [`VoidReason::NotAuthorized`] or [`VoidReason::NoChange`], or
 //!   effective, and then the key is a member from the next epoch on. The joiner starts from the inviter's start record
 //!   (pe-agree's epoch certificate), which the inviter's app sends it (app.md 4): S3 v1.11's
@@ -95,6 +95,7 @@ use crate::entry::{Entry, EntryError, SignedEntry};
 use crate::frames::{PairView, SigEvent, SigPoint};
 use crate::ids::{ChainId, EntryRef, Frame, Hash, LineId, MemberKey};
 use crate::replica::EntrySource;
+use crate::table::{GovTable, Held, Verdict};
 use crate::time::HostTime;
 use crate::transport::{FrameClock, Lane, PeerId};
 
@@ -155,9 +156,13 @@ pub fn leave_payload(closed: &[ChainHead]) -> Vec<u8> {
 
 /// Whether `e` is a `Leave` ([`LEAVE`]).
 pub fn is_leave(e: &SignedEntry) -> bool {
-    e.entry.class == crate::entry::Class::Protocol
-        && (e.entry.payload.strip_prefix(LEAVE))
-            .is_some_and(|b| b.len().is_multiple_of(LEAVE_END) && b.len() / LEAVE_END <= MAX_LEAVE_ENDS)
+    e.entry.class == crate::entry::Class::Protocol && is_leave_payload(&e.entry.payload)
+}
+
+/// Whether a Protocol entry with this payload is a `Leave`.
+pub(crate) fn is_leave_payload(payload: &[u8]) -> bool {
+    (payload.strip_prefix(LEAVE))
+        .is_some_and(|b| b.len().is_multiple_of(LEAVE_END) && b.len() / LEAVE_END <= MAX_LEAVE_ENDS)
 }
 
 /// The ends of the closed chains the `Leave` `e` names; `None` if it isn't one.
@@ -428,6 +433,9 @@ pub enum AgreeEvent {
     /// told as that kick or departure instead. For this member's own key: another game of this player took over, unless
     /// it is the return this game came in by (`Node::came_back`); that one `undone` ends this game's membership.
     Returned { member: MemberKey, at: Frame, by: MemberKey, undone: bool },
+    /// The member `member`, here before and after, has another role or other rights than told before, by whatever changed it: an
+    /// admin's choice, a changed role, a report, or one of them that lost its effect ([`crate::table`]). Never when it comes in.
+    RoleChanged { member: MemberKey, held: Held, rights: u32 },
     /// (M2 F6.) `member`'s membership closed at `at` by its own `Leave` (or its forged admin claim, option A), or,
     /// with `undone`, a closing reported before lost its effect.
     Left { member: MemberKey, at: Frame, undone: bool },
@@ -738,6 +746,19 @@ pub trait Agreement: EntrySource + Send {
         Vec::new()
     }
 
+    /// The agreed table of roles as it is now, whole ([`crate::table`]): each present player's role, the matrix, and what an
+    /// admin chose. A source without membership has an empty one.
+    fn present_table(&self) -> GovTable {
+        GovTable::default()
+    }
+
+    /// What the membership entry `e` does at its place, as this member knows it now: another that arrives late can change
+    /// it. `None` for one it doesn't hold.
+    fn does(&self, e: &SignedEntry) -> Option<Verdict> {
+        let _ = e;
+        None
+    }
+
     /// (M3 A8, 1i) What this member knows of the membership of `key`, a present member, for its return from a new game
     /// ([`KnownMembership`]). `None` for a key that is no member, and in a source that doesn't track it.
     fn membership_of(&self, key: MemberKey) -> Option<KnownMembership> {
@@ -969,7 +990,7 @@ pub trait Agreement: EntrySource + Send {
     /// donor's offer. Used at the join and at every re-base (a history fetch, a refresh). This member's signature
     /// pairs start again (`Unknown`): their comparisons were of the world the image replaced, and a pair left out of
     /// sync would keep its old `since` and hide a new desync (pe-app's history check, @neon-reviewer).
-    fn rebase(&mut self, frame: Frame, table: &[(MemberKey, u32)], heads: &[ChainHead]) -> Result<(), RebaseError> {
+    fn rebase(&mut self, frame: Frame, table: &GovTable, heads: &[ChainHead]) -> Result<(), RebaseError> {
         let _ = (frame, table, heads);
         Err(RebaseError::Unsupported)
     }
@@ -977,12 +998,7 @@ pub trait Agreement: EntrySource + Send {
     /// (S3 v1.33; M3 A8, 1c-4) [`Agreement::rebase`] onto a world that went live a moment ago, fed from this source from `frame` to
     /// its present: only what differs from what was served counts as changed, also when `frame` has left memory since the
     /// world was asked for (@engine-architect).
-    fn rebase_live(
-        &mut self,
-        frame: Frame,
-        table: &[(MemberKey, u32)],
-        heads: &[ChainHead],
-    ) -> Result<(), RebaseError> {
+    fn rebase_live(&mut self, frame: Frame, table: &GovTable, heads: &[ChainHead]) -> Result<(), RebaseError> {
         self.rebase(frame, table, heads)
     }
 

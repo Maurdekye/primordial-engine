@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/net.rs b/crates/pe-app/src/net.rs
+index 2be9b0d05e208420904bcc24a45b2fc19d5c524e..3d8814f14c36ef8f2c1a1444bc36bcc1ab411c18 100644
+--- a/crates/pe-app/src/net.rs
++++ b/crates/pe-app/src/net.rs
+@@ -1357,7 +1357,7 @@ impl Endpoint {
+                         let clock = &self.handle.frame_clock;
+                         let (present, hz) = (clock.frame_at((self.host)()), clock.rate_hz());
+                         let me = Identity::from_seed(&self.seed);
+-                        if let Some(m) = word.give(&me, (record.line(), self.tag, opener), since, present, hz) {
++                        if false && let Some(m) = word.give(&me, (record.line(), self.tag, opener), since, present, hz) {
+                             self.command(Command::Send { to: opener, lane: Lane::Protocol, bytes: m.encode().into() })?;
+                         }
+                     }

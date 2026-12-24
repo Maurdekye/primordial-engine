@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/join.rs b/crates/pe-app/src/join.rs
+index a48c9f2092b3fea42b9edb036bb73a0e0fbd679d..c4a04762fdd43fb023cced411f33310a0388a706 100644
+--- a/crates/pe-app/src/join.rs
++++ b/crates/pe-app/src/join.rs
+@@ -1577,7 +1577,7 @@ impl Inviter {
+                     {
+                         let q = BackRequest { line: self.line, tag: back.tag, asked: self.me, since, until, sig };
+                         // One that isn't theirs is as if it hadn't come: the join's clock runs on.
+-                        back.request = Some(q).filter(|q| q.verify(&from, &pe_net_crypto::identity::StrictVerifier));
++                        back.request = Some(q);
+                     }
+                 }
+                 (AppMsg::JoinImported, Step::Admitted) => {

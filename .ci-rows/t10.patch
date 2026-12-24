@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/join.rs b/crates/pe-app/src/join.rs
+index a48c9f2092b3fea42b9edb036bb73a0e0fbd679d..5d5b13a24f8d5334faaf765c3d3e2547bc2a9866 100644
+--- a/crates/pe-app/src/join.rs
++++ b/crates/pe-app/src/join.rs
+@@ -120,7 +120,7 @@ impl Word {
+         present: Option<Frame>,
+         rate_hz: u32,
+     ) -> Option<AppMsg> {
+-        let present = present.filter(|p| since <= *p && !self.given)?;
++        let present = present.filter(|_| !self.given)?;
+         let until = Frame(present.0.saturating_add(WORD_COUNTS.as_secs() * u64::from(rate_hz)));
+         let q = BackRequest { line, tag, asked, since, until, sig: Signature([0; 64]) };
+         self.given = true;
