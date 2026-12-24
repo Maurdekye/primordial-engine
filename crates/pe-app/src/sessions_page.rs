@@ -760,6 +760,7 @@ impl SessionsPage {
                     buttons: vec![Button::new(JOINS_AS, "Open")],
                     ..Default::default()
                 });
+                here.push(crate::roles_page::stays_open(table, admin && !ctx.busy));
             }
             // While the home's own level differs (another admin changed it here), the row says so and the level here can
             // be pressed too, to keep it as the home's own (@design-reviewer).
@@ -1141,6 +1142,9 @@ impl SessionsPage {
     /// A press of `id` on the pages of roles ([`crate::roles_page::owns`]): the change to sign, if it asks for one.
     pub fn press_roles(&mut self, id: u32, gov: Option<&crate::people_page::Gov>, fresh: u32) -> Option<Change> {
         self.message = None;
+        if let Some(change) = crate::roles_page::stays_open_pressed(id) {
+            return Some(change);
+        }
         let roles = self.roles.as_mut()?;
         if roles.leaves(id) {
             self.roles = None;
@@ -1583,11 +1587,11 @@ mod tests {
                 r.buttons.iter().any(|b| b.enabled)
             };
             let why = rows.iter().any(|r| r.text == crate::may::ADMINS_ONLY);
-            let heads = ["Visibility", LAN_ONLY_ROW, "Joinable", "Browsable"];
+            let heads = ["Visibility", "Stays open without an admin", LAN_ONLY_ROW, "Joinable", "Browsable"];
             (heads.map(live), live("This machine answers"), why)
         };
-        assert_eq!(settings(ana), ([true; 4], true, false));
-        assert_eq!(settings(sam), ([false; 4], true, true));
+        assert_eq!(settings(ana), ([true; 5], true, false));
+        assert_eq!(settings(sam), ([false; 5], true, true));
         // From there, what they may do.
         let mut p = SessionsPage::default();
         p.press(ACCESS, 1_000);
@@ -1622,6 +1626,44 @@ mod tests {
         p.press(FIND, 1_000);
         p.press(ACCESS, 1_000);
         assert!(row(&p.visible(&c), "Confidants").is_none(), "Access itself again");
+    }
+
+    /// Access says how long the domain stays open without an admin, also a time that isn't one of the choices, and each
+    /// choice changes it to what it says.
+    #[test]
+    fn how_long_it_stays_open_without_an_admin_is_a_row_of_access() {
+        let l = Listing::default();
+        let me = MemberKey([1; 32]);
+        let shown = |table: &pe_seams::GovTable| {
+            let gov = Some((std::sync::Arc::new(table.clone()), me, true));
+            let mut p = SessionsPage::default();
+            p.press(ACCESS, 1_000);
+            let s = p.visible(&Ctx { gov: gov.clone(), ..ctx(&l) });
+            let row = s.sections.into_iter().flat_map(|x| x.rows).find(|r| r.text.starts_with("Stays open")).unwrap();
+            let says: Vec<_> = row.buttons.iter().map(|b| (b.label.clone(), b.enabled)).collect();
+            let does: Vec<_> = row
+                .buttons
+                .iter()
+                .map(|b| match p.press_roles(b.id, gov.as_ref(), 0) {
+                    Some(Change::Rules(pe_seams::SetMatrix::StaysOpen { secs })) => secs,
+                    other => panic!("{other:?}"),
+                })
+                .collect();
+            (row.text, says, does)
+        };
+        let mut table = pe_seams::GovTable::of_rights(pe_seams::Frame(0), [(me, pe_seams::ADMIN_RIGHTS)]);
+        let (text, says, does) = shown(&table);
+        assert_eq!(text, "Stays open without an admin: 30 s");
+        assert_eq!(
+            says,
+            [("• 30 s", false), ("2 min", true), ("10 min", true), ("1 hour", true)].map(|(t, on)| (t.to_string(), on))
+        );
+        assert_eq!(does, [30, 120, 600, 3_600]);
+        let op = pe_seams::GovOp::Matrix(pe_seams::SetMatrix::StaysOpen { secs: 45 });
+        assert!(table.step(&pe_seams::Act { by: me, at: pe_seams::Frame(1), op, proof: Vec::new() }).has_effect());
+        let (text, says, _) = shown(&table);
+        assert_eq!(text, "Stays open without an admin: 45 s");
+        assert!(says.iter().all(|(_, on)| *on), "none of them is the one now: {says:?}");
     }
 
     /// A failed join's reason shows whole: the page cuts a line that is too long, and the way on comes last (M3 A8, 1h).
