@@ -293,7 +293,7 @@ fn layout(spec: &ListSpec) -> Layout {
     let mut lines = Vec::new();
     for line in &spec.lines {
         let mut rest = line.as_str();
-        if selected {
+        if selected || spec.roomy {
             let width = (PAGE_PX - 2 * (MARGIN_PX + GAP_PX) - 2) as f32;
             if crate::labels::text_width(rest, 44.) > width {
                 let mut split = None;
@@ -841,6 +841,18 @@ mod tests {
             assert!(shown.len() > 1 && shown.len() <= ROOMY_LINES, "{shown:?}");
             assert!(shown.iter().all(|l| !l.starts_with(['\u{301}', '\u{302}'])), "{shown:?}");
         }
+    }
+
+    /// A roomy page's own line, such as the question before deleting, takes a second line instead of getting small.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_roomy_page_s_own_line_wraps_and_stays_large() {
+        let line = "Press again: these messages go from this PC only. 4 that still wait won't be sent any more";
+        let spec = ListSpec { lines: vec![line.into()], roomy: true, ..Default::default() };
+        let (_, labels) = crate::menu::audit_rendered_text(|| render(&spec, &layout(&spec), None, None));
+        let own: Vec<_> = labels.iter().filter(|l| !l.text.is_empty() && line.contains(&l.text)).collect();
+        assert_eq!(own.iter().map(|l| l.shown.as_str()).collect::<Vec<_>>().join(" "), line);
+        assert!(own.iter().all(|l| l.pixels >= 40. && !l.outside_box), "{own:?}");
     }
 
     fn spec() -> ListSpec {
