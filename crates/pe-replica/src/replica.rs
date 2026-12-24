@@ -100,8 +100,8 @@ use crate::rerun::{Job, RerunCounts, RerunDone};
 use crate::ring::{Policy, Ring};
 use crate::vector::{Stepped, Vector};
 use crate::world::{
-    BodyStateRow, HandRow, OwnedTree, PhysicsSettings, PlayerRow, SavedBodies, ShapePart, ShapeRow, Unbuildable,
-    ViewChanged, WorldModel, apply_order,
+    BodyStateRow, HandRow, OwnedTree, PhysicsPart, PhysicsSettings, PlayerRow, SavedBodies, ShapePart, ShapeRow,
+    Unbuildable, ViewChanged, WorldModel, apply_order,
 };
 
 /// The replica's settings. Only `cut_every` follows from world state (the world's cut interval); the rest are local.
@@ -709,8 +709,8 @@ struct Taken {
     global: Hash,
 }
 
-/// Every bound body's `BodyState` row and the physics' id-free hash (`physics_rows`).
-type PhysicsRows = (Vec<(ObjectId, BodyStateRow)>, Hash);
+/// Every bound body's `BodyState` row and the physics' id-free hashes (`physics_rows`).
+type PhysicsRows = (Vec<(ObjectId, BodyStateRow)>, PhysicsPart);
 
 /// Cut roots that couldn't be taken because the physics read under them failed ([`ReplicaImpl::unreadable_roots`]):
 /// each on the live line is a fault too ([`ReplicaImpl::faults`]); one in a re-step of a set is counted only here. No
@@ -1623,8 +1623,8 @@ impl<W: WorldModel> CopyFrom<W> {
             let rows = saved_rows(&base, &hands).or_else(|| live_rows(&r.physics, &hands));
             #[cfg(test)]
             let rows = rows.filter(|_| r.read_fault != Some(r.frame));
-            let (rows, global) = rows?;
-            r.world.write_physics(&rows, global);
+            let (rows, part) = rows?;
+            r.world.write_physics(&rows, &part);
             RowsFrom::note(&mut r.world, (r.frame, &base), true);
             r.stale_rows = None;
         }
@@ -1648,7 +1648,7 @@ fn body_rows(physics: &PhysicsWorld, hands: &[HandRow]) -> Result<Vec<(ObjectId,
 
 /// The rows and the hash a root needs of `physics`, read as a cut's step reads them. `None` where they can't be.
 fn live_rows(physics: &PhysicsWorld, hands: &[HandRow]) -> Option<PhysicsRows> {
-    Some((body_rows(physics, hands).ok()?, Hash(physics.physics_hash().ok()?)))
+    Some((body_rows(physics, hands).ok()?, PhysicsPart::from(&physics.physics_tree().ok()?)))
 }
 
 /// [`body_rows`] with no digests: what a script reads of each body ([`WorldModel::write_motion`]).
@@ -1664,9 +1664,9 @@ fn motion_rows(physics: &PhysicsWorld, hands: &[HandRow]) -> Result<Vec<(ObjectI
 /// groups whose hashes nobody asked for before are hashed. `None` for a whole keyframe, whose bodies mostly move.
 fn saved_rows(key: &Keyframe, hands: &[HandRow]) -> Option<PhysicsRows> {
     let Keyframe::Grouped(image) = key else { return None };
-    let global = Hash(image.physics_hash()?);
+    let part = PhysicsPart::from(&image.physics_tree()?);
     let row = |(id, row): (ObjectId, Option<pe_physics::BodyRow>)| Some((id, saved_row(hands, id, row)?));
-    Some((image.body_rows_since(None).into_iter().filter_map(row).collect(), global))
+    Some((image.body_rows_since(None).into_iter().filter_map(row).collect(), part))
 }
 
 /// A state whose rows were written for a root, and the image they are of: what the next such state starts from.
@@ -1689,19 +1689,19 @@ fn write_saved_rows<W: WorldModel>(
     let hands = world.hands();
     let ids: Vec<ObjectId> = hands.iter().map(|h| h.hand).collect();
     let Keyframe::Grouped(now) = &**image else { return None };
-    let global = Hash(now.physics_hash()?);
+    let part = PhysicsPart::from(&now.physics_tree()?);
     let kept = match last.map(|l| (l, &*l.image)) {
         Some((last, Keyframe::Grouped(before))) if last.hands == ids => {
             let row = |(id, row): (ObjectId, Option<pe_physics::BodyRow>)| (id, saved_row(&hands, id, row));
             let rows: Vec<_> = now.body_rows_since(Some(before)).into_iter().map(row).collect();
-            world.write_physics_since(&last.world, &rows, global, &ImageBodies { image: now, hands: &hands })
+            world.write_physics_since(&last.world, &rows, &part, &ImageBodies { image: now, hands: &hands })
         }
         _ => false,
     };
     if !kept {
-        world.write_physics(&saved_rows(image, &hands)?.0, global);
+        world.write_physics(&saved_rows(image, &hands)?.0, &part);
     }
-    Some(Rooted { world: world.save(), image: image.clone(), global, hands: ids })
+    Some(Rooted { world: world.save(), image: image.clone(), global: part.global, hands: ids })
 }
 
 /// What a world's body rows were written from ([`WorldModel::note_rows`]): the keyframe, and the hands then, whose bodies have
@@ -2795,6 +2795,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
     fn over(mut world: W, config: ReplicaConfig, physics: PhysicsWorld) -> ReplicaImpl<W> {
         world.set_local(config.local);
         let masked = config.masked_jobs;
+        assert!(!masked || !world.goes_by_cell(), "masked jobs have no root by cell ([`WorldModel::goes_by_cell`])");
         let settings = world.settings();
         let domain = world.domain();
         let passes = if config.active_passes {
@@ -5580,11 +5581,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
         &mut self.world
     }
 
-    /// The domain this replica's physics is (S7 row 4b's staged switch).
-    pub(crate) fn domain(&self) -> DomainId {
-        self.domain
-    }
-
     /// Advances that previewed a late pose the coalescer held back ([`Self::preview_late_poses`]), and the first frame
     /// the live history's preview runs from, if it still does.
     pub fn previewed_poses(&self) -> (u64, Option<Frame>) {
@@ -5822,10 +5818,10 @@ impl<W: WorldModel> ReplicaImpl<W> {
     #[doc(hidden)]
     pub fn measure_root_parts(&mut self) -> Option<[Duration; 5]> {
         let t = std::time::Instant::now();
-        let (rows, global) = self.physics_rows().ok()?;
+        let (rows, part) = self.physics_rows().ok()?;
         let rows_t = t.elapsed();
         let t = std::time::Instant::now();
-        self.world.write_physics(&rows, global);
+        self.world.write_physics(&rows, &part);
         let write_t = t.elapsed();
         let t = std::time::Instant::now();
         let _ = self.world.root();
@@ -10096,7 +10092,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let rows = if self.masked.is_some() { self.masked_rows(frame) } else { self.physics_rows() };
         #[cfg(test)]
         let rows = if fault { Err(PhysicsError::InvalidValue("a test's failed read")) } else { rows };
-        let Ok((rows, global)) = rows else {
+        let Ok((rows, part)) = rows else {
             self.note_unreadable(frame);
             self.taken = None;
             self.stale_rows = Some(frame);
@@ -10107,10 +10103,11 @@ impl<W: WorldModel> ReplicaImpl<W> {
             }
             return None;
         };
+        let global = part.global;
         self.last_global = Some(global);
         self.shadow_note(frame);
         let t_write = at();
-        self.world.write_physics(&rows, global);
+        self.world.write_physics(&rows, &part);
         if self.root_log.is_some() {
             let (groups, leaves) = (self.cut_groups.take(), self.world.take_cut_leaves().map(Arc::unwrap_or_clone));
             self.last_cut = groups.zip(leaves);
@@ -10320,9 +10317,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
             self.world.restore(&key.world);
             let rows = saved_rows(&key.image, &self.world.hands());
             self.world.restore(&world);
-            if let Some((mut rows, global)) = rows {
+            if let Some((mut rows, part)) = rows {
                 rows.retain(|(id, _)| !back.contains(id));
-                self.world.write_physics(&rows, global);
+                self.world.write_physics(&rows, &part);
                 RowsFrom::note(&mut self.world, (c, &key.image), true);
                 self.world.note_brought_back(back);
                 return;
@@ -10343,9 +10340,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.physics.resume_couplings(log);
         self.world.restore(&world);
         match rows {
-            Some((mut rows, global)) if restored => {
+            Some((mut rows, part)) if restored => {
                 rows.retain(|(id, _)| !back.contains(id));
-                self.world.write_physics(&rows, global);
+                self.world.write_physics(&rows, &part);
                 self.world.note_brought_back(back);
             }
             _ => self.faults += 1,
@@ -10362,15 +10359,15 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// Every bound body's `BodyState` row, and L1's id-free `physics_hash` (replica.md 5.1).
     fn physics_rows(&mut self) -> Result<PhysicsRows, PhysicsError> {
         let rows = body_rows(&self.physics, &self.world.hands())?;
-        let global = if self.root_log.is_some() {
-            // One encoding for the hash and the groups it composes (the root log's).
+        let part = if self.root_log.is_some() {
+            // One encoding for the hash and the groups it composes (the root log's). Masked jobs have no root by cell.
             let (hash, _, groups) = self.physics.physics_hash_and_groups()?;
             self.cut_groups = Some(groups);
-            Hash(hash)
+            Hash(hash).into()
         } else {
-            Hash(self.physics.physics_hash()?)
+            PhysicsPart::from(&self.physics.physics_tree()?)
         };
-        Ok((rows, global))
+        Ok((rows, part))
     }
 
     /// L4 (b), ruling E: the record's object-keyed table rows at cut `at`. A masked copy's are the ones its root there
@@ -10756,7 +10753,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         if self.root_log.is_some() {
             self.cut_groups = Some(groups);
         }
-        Ok((rows, Hash(global)))
+        Ok((rows, Hash(global).into()))
     }
 
     /// The body's sleep timer, read from Box3D's body (pe-physics has no accessor yet; the digest covers it too).
@@ -11337,8 +11334,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
         // longer keep a key there for a script added on the way to catch up from.
         if matches!(start, Start::Derived(_)) && self.stale_rows == Some(k) {
             match self.physics_rows() {
-                Ok((rows, global)) => {
-                    self.world.write_physics(&rows, global);
+                Ok((rows, part)) => {
+                    self.world.write_physics(&rows, &part);
                     self.stale_rows = None;
                 }
                 // Nothing later could write them (as a copy's base, [`CopyFrom::build`]): no start.
@@ -12982,7 +12979,13 @@ pub(crate) fn differing_trees(mine: &dyn Tree, theirs: &dyn Tree) -> Option<Vec<
             out.insert(LeafKey::Physics(d));
         }
         if a.map(|x| x.0) != b.map(|x| x.0) {
-            objects_differing(mine, theirs, d, pe_seams::Nibbles::default(), &mut out);
+            let start = TreePath::Objects { domain: d, prefix: Default::default() };
+            let by_cell = |t: &dyn Tree| matches!(t.node(&start), Some(Node::Placed { .. }));
+            if by_cell(mine) && by_cell(theirs) {
+                out.extend(pe_seams::placed::differing(mine, theirs, d));
+            } else {
+                objects_differing(mine, theirs, d, pe_seams::Nibbles::default(), &mut out);
+            }
         }
     }
     Some(out.into_iter().collect())
@@ -13053,15 +13056,26 @@ mod differing_trees_tests {
     /// state; one ball whose body changed (not the physics, nor its neighbours); and an object only one side has.
     #[test]
     fn the_tree_compare_names_exactly_the_leaves_that_differ() {
+        for by_cell in [false, true] {
+            differ_in_what_changed(by_cell);
+        }
+    }
+
+    fn differ_in_what_changed(by_cell: bool) {
         let d = DomainId(0);
-        let base = pe_world::preset::ball_pit_with(5, pe_world::BlobStore::default(), pe_seams::Pos::ORIGIN, 8);
+        let mut base = pe_world::preset::ball_pit_with(5, pe_world::BlobStore::default(), pe_seams::Pos::ORIGIN, 8);
+        base.go_by_cell(by_cell);
+        let of = if by_cell { pe_seams::LeafKey::Placed } else { pe_seams::LeafKey::Object };
         let leaves = |a: &pe_world::World, b: &pe_world::World| differing_trees(&a.tree(d), &b.tree(d)).expect("read");
         assert_eq!(leaves(&base, &base.clone()), Vec::new(), "a state against itself");
         let (ball, body) = (base.store().iter::<RigidBody>().last()).map(|(id, b)| (id, *b)).expect("a ball's body");
         let mut moved = base.clone();
         moved.insert(ball, RigidBody { linear_damping: body.linear_damping + 0.5, ..body }).expect("the body changes");
-        assert_eq!(leaves(&base, &moved), vec![pe_seams::LeafKey::Object(ball)], "the changed ball alone");
-        assert_eq!(leaves(&moved, &base), vec![pe_seams::LeafKey::Object(ball)], "either way round");
+        assert_eq!(leaves(&base, &moved), vec![of(ball)], "the changed ball alone");
+        assert_eq!(leaves(&moved, &base), vec![of(ball)], "either way round");
+        let mut gone = base.clone();
+        gone.insert(ball, pe_sim::Transform::local([9_000.0, 0.0, 0.0])).expect("it goes far away");
+        assert_eq!(leaves(&base, &gone), vec![of(ball)], "in another cell, and named once");
         let extra = ObjectId::from_u128(0xd1ff);
         let mut more = base.clone();
         more.create(
@@ -13071,7 +13085,7 @@ mod differing_trees_tests {
             pe_seams::Version { entry: pe_seams::EntryRef(Hash::ZERO), op: 0 },
         )
         .expect("an object");
-        assert_eq!(leaves(&base, &more), vec![pe_seams::LeafKey::Object(extra)], "the object one side has");
+        assert_eq!(leaves(&base, &more), vec![of(extra)], "the object one side has");
     }
 }
 

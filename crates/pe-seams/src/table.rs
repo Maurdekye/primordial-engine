@@ -210,7 +210,15 @@ pub enum SetMatrix {
     Drop {
         role: RoleId,
     },
+    /// How many seconds the domain stays open while no admin is reached, within [`STAYS_OPEN`].
+    StaysOpen {
+        secs: u16,
+    },
 }
+
+/// The bounds of [`SetMatrix::StaysOpen`], in seconds, and what a domain starts with (the user's 30 s).
+pub const STAYS_OPEN: std::ops::RangeInclusive<u16> = 5..=3_600;
+pub const STAYS_OPEN_AT_FIRST: u16 = 30;
 
 /// The roles and the matrix: they change seldom, so the tables of many frames share them.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -219,13 +227,16 @@ struct Rules {
     roles: Vec<Role>,
     /// By [`Row`].
     matrix: [RoleId; 4],
+    /// [`GovTable::stays_open`].
+    stays_open: u16,
 }
 
 impl Default for Rules {
     /// Everybody comes in as an admin.
     fn default() -> Rules {
         let role = |id, rights| Role { id, name: String::new(), rights };
-        Rules { roles: vec![role(ADMIN_ROLE, ADMIN_RIGHTS), role(GUEST_ROLE, GUEST_RIGHTS)], matrix: [ADMIN_ROLE; 4] }
+        let roles = vec![role(ADMIN_ROLE, ADMIN_RIGHTS), role(GUEST_ROLE, GUEST_RIGHTS)];
+        Rules { roles, matrix: [ADMIN_ROLE; 4], stays_open: STAYS_OPEN_AT_FIRST }
     }
 }
 
@@ -426,6 +437,11 @@ impl GovTable {
 
     pub fn cell(&self, row: Row) -> RoleId {
         self.rules.matrix[row as usize]
+    }
+
+    /// How many seconds the domain stays open while no admin is reached, after the last one dropped out.
+    pub fn stays_open(&self) -> u16 {
+        self.rules.stays_open
     }
 
     pub fn standing(&self, k: &MemberKey) -> Standing {
@@ -657,6 +673,12 @@ impl GovTable {
                 }
                 rules.roles.remove(i);
             }
+            SetMatrix::StaysOpen { secs } => {
+                if !STAYS_OPEN.contains(secs) {
+                    return Err(Why::NotAllowed);
+                }
+                rules.stays_open = *secs;
+            }
         }
         if rules == *self.rules { Err(Why::NoChange) } else { Ok(rules) }
     }
@@ -770,7 +792,8 @@ impl GovTable {
     /// little endian.
     ///
     /// - The roles and the matrix, at [`RULES_KEY`], if they aren't what every table starts with: a u8 count, each role's
-    ///   id u32, rights u32 and name (a u8 length, then its text), then the matrix as 4 x u32.
+    ///   id u32, rights u32 and name (a u8 length, then its text), then the matrix as 4 x u32, then how long the domain stays
+    ///   open without an admin (u16), if that isn't what every table starts with.
     /// - One row for each player who is here or of whom something is kept, at their key: flags, then if present the role u32,
     ///   its own rights u32 if there are any, and the frame u64; if a role is chosen that u32 and its own rights likewise;
     ///   then kept out u8.
@@ -785,6 +808,9 @@ impl GovTable {
                 b.extend_from_slice(r.name.as_bytes());
             }
             self.rules.matrix.iter().for_each(|c| b.extend_from_slice(&c.to_le_bytes()));
+            if self.rules.stays_open != STAYS_OPEN_AT_FIRST {
+                b.extend_from_slice(&self.rules.stays_open.to_le_bytes());
+            }
             out.push((RULES_KEY.to_vec(), b));
         }
         let keys: BTreeSet<&MemberKey> = self.members.keys().chain(self.standings.keys()).collect();
@@ -928,7 +954,11 @@ impl<'a> Reader<'a> {
         let there = |id: RoleId| roles.iter().any(|x| x.id == id);
         let admin_first = roles.first().is_some_and(|x| x.id == ADMIN_ROLE && x.rights == ADMIN_RIGHTS);
         let sound = roles.len() <= MAX_ROLES && admin_first && there(GUEST_ROLE) && matrix.iter().all(|c| there(*c));
-        sound.then_some(Rules { roles, matrix })
+        let stays_open = match self.0.is_empty() {
+            true => STAYS_OPEN_AT_FIRST,
+            false => self.u16().filter(|s| *s != STAYS_OPEN_AT_FIRST && STAYS_OPEN.contains(s))?,
+        };
+        sound.then_some(Rules { roles, matrix, stays_open })
     }
 }
 

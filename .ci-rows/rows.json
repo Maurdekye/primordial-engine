@@ -1,0 +1,58 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "4f77077604f6f57498780d625b8dbd590f29a31e",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--locked",
+    "--lib",
+    "--",
+    "--exact",
+    "ladder::by_cell_tests::a_thing_that_went_to_another_cell_keeps_its_parts"
+   ],
+   "fails": [
+    "ladder::by_cell_tests::a_thing_that_went_to_another_cell_keeps_its_parts"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "184e72212fc65daeed49567ab923c5da0f9b7b98",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--locked",
+    "--lib",
+    "--",
+    "--exact",
+    "ladder::by_cell_tests::a_thing_that_went_to_another_cell_keeps_its_parts"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "windows-x64",
+   "tree": "184e72212fc65daeed49567ab923c5da0f9b7b98",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--locked",
+    "--lib",
+    "--",
+    "--exact",
+    "ladder::by_cell_tests::a_thing_that_went_to_another_cell_keeps_its_parts"
+   ],
+   "patch": null
+  }
+ ]
+}

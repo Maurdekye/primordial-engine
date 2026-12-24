@@ -146,8 +146,8 @@ impl<W: WorldModel> Seed<W> {
             let settings = self.world.settings();
             let config = physics_config(self.engine, &settings, settings.rate).ok()?;
             let physics = PhysicsWorld::from_keyframe_with(config, &self.image, &self.registry).ok()?;
-            let (rows, global) = live_rows(&physics, &self.world.hands())?;
-            self.world.write_physics(&rows, global);
+            let (rows, part) = live_rows(&physics, &self.world.hands())?;
+            self.world.write_physics(&rows, &part);
         }
         (!stop.load(Ordering::Acquire)).then(|| (self.world.root(), rooted))
     }
@@ -227,8 +227,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
     pub(super) fn sig_expect(&mut self, at: Frame) {
         let Some(makings) = self.sig_roots.makings.as_ref().filter(|_| self.sig_roots.check) else { return };
         let mut world = (makings.world)(&self.world);
-        let root = live_rows(&self.physics, &world.hands()).map(|(rows, global)| {
-            world.write_physics(&rows, global);
+        let root = live_rows(&self.physics, &world.hands()).map(|(rows, part)| {
+            world.write_physics(&rows, &part);
             world.root_anew()
         });
         if let Some(state) = self.sig_heads.get_mut(&at) {

@@ -9,9 +9,10 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
+use pe_seams::cubes::is_cube;
 use pe_seams::{
-    ChainHead, ChainId, DomainId, EntryRef, Frame, Hash, LeafKey, LineId, MemberKey, Nibbles, Node, ObjectId,
-    PhysicsImage, Record, SignedEntry, TreePath,
+    CellKey, ChainHead, ChainId, CubeNode, DomainId, EntryRef, Frame, Hash, LeafKey, LineId, MemberKey, Nibbles, Node,
+    ObjectId, PhysicsImage, Placed, Record, SignedEntry, TreePath,
 };
 
 use crate::image::{ImageRefusal, MAX_SIG, Nonce};
@@ -31,6 +32,10 @@ const VERSION: u8 = 5;
 pub const MAX_ITEMS: usize = 4096;
 /// Most children of one trie node: one per nibble.
 pub const MAX_CHILDREN: usize = 16;
+/// Children of a cube, one in each octant.
+pub const MAX_OCTANTS: usize = 8;
+/// What a thing has from above it, at most: its place in the world, and one member.
+pub const MAX_FROM_ABOVE: usize = 256;
 /// Largest record a reply carries whole. A source sends whole only records within its reply budget (1 MiB by
 /// default), and names a longer one ([`Large`]) for the requester to pull in pieces.
 pub const MAX_RECORD: usize = 16 << 20;
@@ -209,6 +214,10 @@ pub enum Reach {
     Bare = 1,
     /// Everything below, as far as one answer goes: the asker has none of it, and needn't wait a round trip for each level.
     Below = 2,
+    /// The node there, and along with it the nodes nearest below all the paths, as many as fit into a short answer. The asker
+    /// has a tree of its own, and only that says what it lacks; but by cell there are many levels, and a round trip for each
+    /// takes long on a slow line.
+    Near = 3,
 }
 
 /// Which of an answer's replies this one is: `i` of `of`, from 0.
@@ -495,8 +504,8 @@ impl Msg {
                 let mut paths = Vec::with_capacity(n);
                 for _ in 0..n {
                     let (path, reach) = (r.path()?, r.u8()?);
-                    let reach =
-                        [Reach::Node, Reach::Bare, Reach::Below].get(usize::from(reach)).ok_or(DecodeError::Tag)?;
+                    let all = [Reach::Node, Reach::Bare, Reach::Below, Reach::Near];
+                    let reach = all.get(usize::from(reach)).ok_or(DecodeError::Tag)?;
                     paths.push((path, *reach));
                 }
                 Msg::NodeRequest { at, root, re, paths }
@@ -742,6 +751,59 @@ fn put_path(w: &mut Vec<u8>, p: &TreePath) {
             w.extend_from_slice(&domain.0.to_le_bytes());
             put_nibbles(w, prefix);
         }
+        TreePath::Placed { domain, at } => {
+            w.push(7);
+            w.extend_from_slice(&domain.0.to_le_bytes());
+            put_placed(w, at);
+        }
+    }
+}
+
+fn put_placed(w: &mut Vec<u8>, at: &Placed) {
+    match at {
+        Placed::Root => w.push(0),
+        Placed::Cubes(cube) => {
+            w.push(1);
+            put_cube(w, cube);
+        }
+        Placed::Cell(cell) => {
+            w.push(2);
+            put_cube(w, cell);
+        }
+        Placed::Things { cell, prefix } => {
+            w.push(3);
+            put_cube(w, cell);
+            put_nibbles(w, prefix);
+        }
+        Placed::Thing(id) => {
+            w.push(4);
+            w.extend_from_slice(&id.to_u128().to_le_bytes());
+        }
+        Placed::Parts { thing, prefix } => {
+            w.push(5);
+            w.extend_from_slice(&thing.to_u128().to_le_bytes());
+            put_nibbles(w, prefix);
+        }
+        Placed::Nowhere(prefix) => {
+            w.push(6);
+            put_nibbles(w, prefix);
+        }
+        Placed::Left { table, prefix } => {
+            w.push(7);
+            w.push(*table);
+            put_nibbles(w, prefix);
+        }
+    }
+}
+
+/// The encoded size of a cube: its level, and its three coordinates.
+const CUBE_SIZE: usize = 1 + 3 * 16;
+
+fn put_cube(w: &mut Vec<u8>, cube: &CellKey) {
+    // Every level there is fits (-60 to 65).
+    w.push(cube.level as i8 as u8);
+    for c in cube.c {
+        w.extend_from_slice(&c.to_le_bytes());
     }
 }
 
@@ -765,6 +827,15 @@ pub(crate) fn put_key(w: &mut Vec<u8>, k: &LeafKey) {
             w.extend_from_slice(&d.0.to_le_bytes());
         }
         LeafKey::Config => w.push(3),
+        LeafKey::Placed(id) => {
+            w.push(4);
+            w.extend_from_slice(&id.to_u128().to_le_bytes());
+        }
+        LeafKey::Rows { table, id } => {
+            w.push(5);
+            w.push(*table);
+            w.extend_from_slice(&id.to_u128().to_le_bytes());
+        }
     }
 }
 
@@ -823,6 +894,44 @@ fn put_node(w: &mut Vec<u8>, node: &Node) -> Result<(), EncodeError> {
                 w.extend_from_slice(&h.0);
             }
         }
+        Node::Placed { cells, nowhere, left } => {
+            w.push(7);
+            w.extend_from_slice(&cells.0);
+            w.extend_from_slice(&nowhere.0);
+            put_count(w, left.len())?;
+            for (table, h) in left {
+                w.push(*table);
+                w.extend_from_slice(&h.0);
+            }
+        }
+        Node::Cube(n) => {
+            if n.children.len() > MAX_OCTANTS {
+                return Err(EncodeError::TooMany);
+            }
+            w.push(8);
+            put_cube(w, &n.cube);
+            w.push(u8::from(n.cell.is_some()));
+            w.extend(n.cell.iter().flat_map(|h| h.0));
+            w.push(n.children.len() as u8);
+            for (o, h) in &n.children {
+                w.push(*o);
+                w.extend_from_slice(&h.0);
+            }
+        }
+        Node::Cell { things } => {
+            w.push(9);
+            w.extend_from_slice(&things.0);
+        }
+        Node::Thing { id, own, from_above, parts } => {
+            if from_above.len() > MAX_FROM_ABOVE {
+                return Err(EncodeError::TooLong);
+            }
+            w.push(10);
+            w.extend_from_slice(&id.to_u128().to_le_bytes());
+            w.extend_from_slice(&own.0);
+            put_bytes(w, from_above);
+            w.extend_from_slice(&parts.0);
+        }
     }
     Ok(())
 }
@@ -850,6 +959,10 @@ pub fn node_size(n: &Node) -> usize {
         Node::Leaf { .. } => 16 + 32,
         Node::Empty => 0,
         Node::Physics { .. } => 96,
+        Node::Placed { left, .. } => 64 + 2 + 33 * left.len(),
+        Node::Cube(n) => CUBE_SIZE + 1 + 32 * usize::from(n.cell.is_some()) + 1 + 33 * n.children.len(),
+        Node::Cell { .. } => 32,
+        Node::Thing { from_above, .. } => 16 + 64 + 4 + from_above.len(),
     }
 }
 
@@ -861,12 +974,24 @@ pub fn path_size(p: &TreePath) -> usize {
         TreePath::Objects { prefix, .. } | TreePath::Statics { prefix, .. } | TreePath::Groups { prefix, .. } => {
             10 + prefix.len()
         }
+        TreePath::Placed { at, .. } => {
+            let place = match at {
+                Placed::Root | Placed::Nowhere(_) => 0,
+                Placed::Cubes(_) | Placed::Cell(_) | Placed::Things { .. } => CUBE_SIZE,
+                Placed::Thing(_) | Placed::Parts { .. } => 16,
+                Placed::Left { .. } => 1,
+            };
+            10 + place + at.prefix().map_or(0, |p| 1 + p.len())
+        }
     }
 }
 
+/// The encoded size of a key, at most.
+pub const KEY_SIZE: usize = 2 + 16;
+
 /// The encoded size of a record with the nodes above it, as the replay evidence has it.
 pub fn record_size(r: &Record) -> usize {
-    17 + 4 + r.bytes.len() + 2 + r.proof.iter().map(|n| node_size(n)).sum::<usize>()
+    KEY_SIZE + 4 + r.bytes.len() + 2 + r.proof.iter().map(|n| node_size(n)).sum::<usize>()
 }
 
 /// A blob's (or a piece's) encoded size in a reply: its length prefix and its bytes.
@@ -876,14 +1001,14 @@ pub fn blob_size(b: &[u8]) -> usize {
 
 /// The encoded size of a [`Carried`] record, for splitting replies by bytes.
 pub fn carried_size(r: &Carried) -> usize {
-    17 + 4 + r.bytes.len()
+    KEY_SIZE + 4 + r.bytes.len()
 }
 
 /// The encoded size of a [`Large`] name.
-pub const LARGE_SIZE: usize = 17 + 4 + 32;
+pub const LARGE_SIZE: usize = KEY_SIZE + 4 + 32;
 
 /// The encoded size of a [`Named`] blob.
-pub const NAMED_SIZE: usize = 17 + 32 + 4;
+pub const NAMED_SIZE: usize = KEY_SIZE + 32 + 4;
 
 // ---- reading: every read checks what is left first -----------------------------------------------------------------
 
@@ -1010,8 +1135,32 @@ impl<'a> Reader<'a> {
             4 => Ok(TreePath::Physics(DomainId(self.u64()?))),
             5 => Ok(TreePath::Statics { domain: DomainId(self.u64()?), prefix: self.nibbles()? }),
             6 => Ok(TreePath::Groups { domain: DomainId(self.u64()?), prefix: self.nibbles()? }),
+            7 => Ok(TreePath::Placed { domain: DomainId(self.u64()?), at: self.placed()? }),
             _ => Err(DecodeError::Tag),
         }
+    }
+    fn placed(&mut self) -> Result<Placed, DecodeError> {
+        let id = |r: &mut Self| r.u128().map(ObjectId::from_u128);
+        match self.u8()? {
+            0 => Ok(Placed::Root),
+            1 => Ok(Placed::Cubes(self.cube()?)),
+            2 => Ok(Placed::Cell(self.cube()?)),
+            3 => Ok(Placed::Things { cell: self.cube()?, prefix: self.nibbles()? }),
+            4 => Ok(Placed::Thing(id(self)?)),
+            5 => Ok(Placed::Parts { thing: id(self)?, prefix: self.nibbles()? }),
+            6 => Ok(Placed::Nowhere(self.nibbles()?)),
+            7 => Ok(Placed::Left { table: self.u8()?, prefix: self.nibbles()? }),
+            _ => Err(DecodeError::Tag),
+        }
+    }
+    /// A cube there is: with any other the tree's own arithmetic would go past its bounds.
+    fn cube(&mut self) -> Result<CellKey, DecodeError> {
+        let level = i32::from(self.u8()? as i8);
+        let mut c = [0; 3];
+        for c in &mut c {
+            *c = self.u128()? as i128;
+        }
+        Some(CellKey { level, c }).filter(is_cube).ok_or(DecodeError::Tag)
     }
     pub(crate) fn key(&mut self) -> Result<LeafKey, DecodeError> {
         match self.u8()? {
@@ -1019,6 +1168,8 @@ impl<'a> Reader<'a> {
             1 => Ok(LeafKey::Table(self.u8()?)),
             2 => Ok(LeafKey::Physics(DomainId(self.u64()?))),
             3 => Ok(LeafKey::Config),
+            4 => Ok(LeafKey::Placed(ObjectId::from_u128(self.u128()?))),
+            5 => Ok(LeafKey::Rows { table: self.u8()?, id: ObjectId::from_u128(self.u128()?) }),
             _ => Err(DecodeError::Tag),
         }
     }
@@ -1059,6 +1210,33 @@ impl<'a> Reader<'a> {
             4 => Ok(Node::Leaf { id: ObjectId::from_u128(self.u128()?), object_hash: self.hash()? }),
             5 => Ok(Node::Empty),
             6 => Ok(Node::Physics { world: self.hash()?, statics: self.hash()?, groups: self.hash()? }),
+            7 => {
+                let (cells, nowhere) = (self.hash()?, self.hash()?);
+                let n = self.count(33)?;
+                let left = (0..n).map(|_| Ok((self.u8()?, self.hash()?))).collect::<Result<_, DecodeError>>()?;
+                Ok(Node::Placed { cells, nowhere, left })
+            }
+            8 => {
+                let cube = self.cube()?;
+                let cell = match self.u8()? {
+                    0 => None,
+                    1 => Some(self.hash()?),
+                    _ => return Err(DecodeError::Tag),
+                };
+                let n = self.u8()? as usize;
+                if n > MAX_OCTANTS {
+                    return Err(DecodeError::TooMany);
+                }
+                let children = (0..n).map(|_| Ok((self.u8()?, self.hash()?))).collect::<Result<_, DecodeError>>()?;
+                Ok(Node::Cube(CubeNode { cube, cell, children }))
+            }
+            9 => Ok(Node::Cell { things: self.hash()? }),
+            10 => Ok(Node::Thing {
+                id: ObjectId::from_u128(self.u128()?),
+                own: self.hash()?,
+                from_above: self.bytes(MAX_FROM_ABOVE)?.to_vec(),
+                parts: self.hash()?,
+            }),
             _ => Err(DecodeError::Tag),
         }
     }
@@ -1125,6 +1303,29 @@ mod tests {
         }
     }
 
+    const TOP: CellKey = CellKey { level: pe_seams::cubes::TOP_LEVEL, c: [0; 3] };
+    const CELL: CellKey = CellKey { level: -3, c: [-1, 5, 1 << 60] };
+
+    fn placed(at: Placed) -> (TreePath, Reach) {
+        (TreePath::Placed { domain: DomainId(0), at }, Reach::Node)
+    }
+
+    /// A cube there isn't is refused as it arrives, whatever its level: whoever asks for one mustn't stop a player's game.
+    /// Red with any of them let in.
+    #[test]
+    fn a_cube_there_is_not_is_refused() {
+        let ask = |level, c| {
+            let paths = vec![placed(Placed::Cubes(CellKey { level, c }))];
+            Msg::decode(&Msg::NodeRequest { at: at(), root: Hash([1; 32]), re: 7, paths }.encode().expect("encodes"))
+        };
+        for cube in [TOP, CELL, CellKey { level: 64, c: [-1, 0, -1] }] {
+            assert!(ask(cube.level, cube.c).is_ok(), "{cube:?}");
+        }
+        for (level, x) in [(65, 1), (64, 2), (66, 0), (-61, 0), (127, 0), (-60, i128::MAX), (3, i128::MIN)] {
+            assert_eq!(ask(level, [x, 0, 0]), Err(DecodeError::Tag), "{level} {x}");
+        }
+    }
+
     fn samples() -> Vec<Msg> {
         let d = DomainId(0);
         vec![
@@ -1135,11 +1336,19 @@ mod tests {
                 paths: vec![
                     (TreePath::World, Reach::Below),
                     (TreePath::Tables, Reach::Node),
-                    (TreePath::Domain(d), Reach::Node),
+                    (TreePath::Domain(d), Reach::Near),
                     (TreePath::Objects { domain: d, prefix: nib(&[3, 4]) }, Reach::Bare),
                     (TreePath::Physics(d), Reach::Node),
                     (TreePath::Statics { domain: d, prefix: nib(&[1]) }, Reach::Node),
                     (TreePath::Groups { domain: d, prefix: nib(&[2, 0xf]) }, Reach::Node),
+                    placed(Placed::Root),
+                    placed(Placed::Cubes(TOP)),
+                    placed(Placed::Cell(CELL)),
+                    placed(Placed::Things { cell: CELL, prefix: nib(&[7]) }),
+                    placed(Placed::Thing(ObjectId::from_u128(9))),
+                    placed(Placed::Parts { thing: ObjectId::from_u128(9), prefix: nib(&[1, 2, 3]) }),
+                    placed(Placed::Nowhere(nib(&[]))),
+                    placed(Placed::Left { table: 4, prefix: nib(&[5]) }),
                 ],
             },
             Msg::NodeReply {
@@ -1172,6 +1381,36 @@ mod tests {
                         TreePath::Physics(d),
                         Node::Physics { world: Hash([1; 32]), statics: Hash([2; 32]), groups: Hash([3; 32]) },
                     ),
+                    (
+                        placed(Placed::Root).0,
+                        Node::Placed {
+                            cells: Hash([1; 32]),
+                            nowhere: Hash([2; 32]),
+                            left: vec![(4, Hash([3; 32])), (9, Hash([4; 32]))],
+                        },
+                    ),
+                    (
+                        placed(Placed::Cubes(TOP)).0,
+                        Node::Cube(CubeNode {
+                            cube: CELL,
+                            cell: Some(Hash([4; 32])),
+                            children: vec![(0, Hash([5; 32])), (7, Hash([6; 32]))],
+                        }),
+                    ),
+                    (
+                        placed(Placed::Cubes(TOP)).0,
+                        Node::Cube(CubeNode { cube: TOP, cell: None, children: vec![(3, Hash([5; 32]))] }),
+                    ),
+                    (placed(Placed::Cell(CELL)).0, Node::Cell { things: Hash([7; 32]) }),
+                    (
+                        placed(Placed::Thing(ObjectId::from_u128(9))).0,
+                        Node::Thing {
+                            id: ObjectId::from_u128(9),
+                            own: Hash([8; 32]),
+                            from_above: vec![1; 150],
+                            parts: Hash([9; 32]),
+                        },
+                    ),
                 ],
             },
             Msg::RecordRequest {
@@ -1183,6 +1422,8 @@ mod tests {
                     LeafKey::Table(1),
                     LeafKey::Object(ObjectId::from_u128(u128::MAX)),
                     LeafKey::Config,
+                    LeafKey::Placed(ObjectId::from_u128(5)),
+                    LeafKey::Rows { table: 10, id: ObjectId::from_u128(6) },
                 ],
             },
             Msg::RecordReply {

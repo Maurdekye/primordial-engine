@@ -27,7 +27,7 @@ const K: u64 = 8;
 const CLOCK: MockClock = MockClock { rate: pe_seams::SimRate::DEFAULT, start: HostTime(1_000_000_000) };
 
 /// Every `WorldModel` method, as pe-replica's `world.rs` declares them.
-const METHODS: [&str; 86] = [
+const METHODS: [&str; 87] = [
     "ancestry",
     "ancestry_in",
     "apply",
@@ -45,6 +45,7 @@ const METHODS: [&str; 86] = [
     "end_frame",
     "end_reads",
     "forget_rows_of",
+    "goes_by_cell",
     "hands",
     "import",
     "is_physical",
@@ -347,7 +348,8 @@ fn masked_job<W>(wrap: impl FnOnce(PeWorld) -> W) -> MaskedRun
 where
     W: WorldModel<Saved = World> + Clone + Send + 'static,
 {
-    let (world, mut s, late) = pushed_pit();
+    let (mut world, mut s, late) = pushed_pit();
+    world.go_by_cell(false);
     let mut config = config();
     config.kept = KeptPolicy { every: 16, window: 10_000, max_bytes: usize::MAX };
     config.masked_jobs = true;
