@@ -1,0 +1,13 @@
+diff --git a/crates/pe-world/src/apply.rs b/crates/pe-world/src/apply.rs
+index 1947793171070745d8507a9d7d3e6f4ec459f868..579af669156175ea8066e84606cd9d878acd0c83 100644
+--- a/crates/pe-world/src/apply.rs
++++ b/crates/pe-world/src/apply.rs
+@@ -687,7 +687,7 @@ impl World {
+         let who = work.who();
+         if who != self.who() && who != Who::Anyone {
+             // World logic's own key (a preset's genesis) is never a player's, so it is never invited.
+-            let joins = |k: &MemberKey| *k != MemberKey::LOGIC && (who == Who::Invited || *k == src.author);
++            let joins = |k: &MemberKey| *k != MemberKey::LOGIC && who != Who::Anyone;
+             let members: Vec<MemberKey> = self.members.keys().copied().filter(joins).collect();
+             for &k in &members {
+                 self.note_table(crate::putback::Read::Member(k));

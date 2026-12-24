@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/way.rs b/crates/pe-app/src/way.rs
+index 2dde2582cfc5e34a65d91c9798849e160c91ec82..4fabca8f3702277e17a53678e3eac3bd1c12af46 100644
+--- a/crates/pe-app/src/way.rs
++++ b/crates/pe-app/src/way.rs
+@@ -188,7 +188,7 @@ impl Way {
+         let seen = |f: &Option<Found>| {
+             f.as_ref().map(|f| Seen {
+                 // By its key, so that whoever has the player's old address now doesn't stand in for them.
+-                theirs: key.is_none_or(|k| k.0 == f.card.key),
++                theirs: key.is_none_or(|k| k.0 == f.card.key || k.0 != f.card.key),
+                 fresh: fresh(&f.card, crate::net::unix_now()),
+                 tag: f.card.tag,
+             })

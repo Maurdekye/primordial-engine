@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/way.rs b/crates/pe-app/src/way.rs
+index 2dde2582cfc5e34a65d91c9798849e160c91ec82..d384cea22fe4986d747f3bbe37524b21703b7fcd 100644
+--- a/crates/pe-app/src/way.rs
++++ b/crates/pe-app/src/way.rs
+@@ -239,7 +239,7 @@ fn which(asked: Option<Seen>, link: Option<Seen>, since: Duration) -> Option<usi
+         (Some(_), Some(l)) if l.theirs => Some(1),
+         (Some(a), Some(_)) if a.theirs => Some(0),
+         (None, Some(l)) if l.theirs && since >= PATIENCE => Some(1),
+-        (Some(a), None) if a.theirs && since == Duration::MAX => Some(0),
++        (Some(a), None) if a.theirs && since >= PATIENCE => Some(0),
+         _ => None,
+     }
+ }

@@ -1,0 +1,13 @@
+diff --git a/crates/pe-world/src/components.rs b/crates/pe-world/src/components.rs
+index 63fb630d7498f3541dec5d4deaa6d6838733561c..e113b766a71d7352e2d7e208ba7f54a4929041ae 100644
+--- a/crates/pe-world/src/components.rs
++++ b/crates/pe-world/src/components.rs
+@@ -1406,7 +1406,7 @@ impl crate::World {
+         access.private = who.code();
+         self.store.insert(id, access).map_err(|_| pe_seams::Reason::Invalid { field: None })?;
+         let members: Vec<MemberKey> =
+-            if who != Who::Anyone { self.members.keys().copied().collect() } else { Vec::new() };
++            if who == Who::Invited { self.members.keys().copied().collect() } else { Vec::new() };
+         let keys = members.into_iter().chain(invited.iter().copied()).filter(|k| *k != MemberKey::LOGIC);
+         let list: Vec<MemberKey> = keys.collect();
+         match self.add_invited(list) {

@@ -2377,8 +2377,9 @@ world-model.md 3.2 says what a bullet means; this is the solver's side [V `crate
 `src/swept_tests.rs`; the method @fable-reviewer's with @astra-deliberator; rulings].
 - **Where:** pe-physics turns `Body.bullet` into the fork's `swept` flag, never Box3D's own `is_bullet`. In each
   sub-step, on worker 0 between stages:
-  - before `integrate positions`, each swept body's path box over the sub-step, widened by how far any awake body can
-    have moved since the step began, finds its candidate shapes in the static, kinematic and dynamic trees;
+  - before `integrate positions`, each swept body's path box over the sub-step finds its candidate shapes in the static,
+    kinematic and dynamic trees: those whose box meets it, widened by how far that shape's own body can have moved since
+    the step began. (The trees are asked as wide as the fastest body needs; what a fast body elsewhere adds is dropped.)
   - after it, the impacts are found and answered on the motion just integrated.
   A world with no bullet runs none of it, and steps bit-identically to one built without it.
 - **Each pair is swept by conservative advancement.** Each distance query (GJK) gives an upper bound, the witness
@@ -2389,19 +2390,23 @@ world-model.md 3.2 says what a bullet means; this is the solver's side [V `crate
   (spin included), with the pair's mixed restitution (above the world's restitution threshold) and Coulomb friction.
   Their pairs are swept again from there. A swept body is searched again after a deflection unless one box it
   searched holds its whole new path: a box around two of them would claim corners no query read [V test: two mirrors
-  turn a bullet twice in a sub-step, toward a ball beside its first path]. When a body's reach grows past what the
-  searches allowed, every swept body is searched again and the earlier boxes stop counting [V test: a heavy bullet
-  knocks a light ball into another bullet's path back from a wall]. In M1's pit with a hundred bullets this searches
-  5 more times in 600 frames than a box around them all did, and changes no state [V scratch/covered/digest-*.log].
-  A shape a search found but turned away, because the two bodies' paths didn't meet then, is looked at again when
-  either body gets a new piece (an impulse or a separation): every one found on the changed body, and every one the
-  changed body's own searches turned away whose other body has changed since [V tests: a ball knocked into a
-  bullet's path, and one knocked toward a bullet's line and met on its way back from a wall; @design-reviewer's M1
-  on a6ee56d2]. A separation counts as a deflection here: its motion along the normal can leave every box searched
-  [I, from the geometry; all 4 separations in the swept tests stayed inside one, V]. In M1's pit with a hundred
-  bullets, about 108 body pairs a frame are looked at again. With no limit on the budget, the state stays
-  bit-identical and takes 7 more queries in 600 frames. At 1024, one more sub-step runs out: 3 of 2400, with 481
-  holds against 299 [V scratch/covered/*-digest2.log].
+  turn a bullet twice in a sub-step, toward a ball beside its first path]. When a body goes farther than the
+  searches allowed for it, it is put to those it can now meet, and nobody else is searched again [V test: a heavy
+  bullet knocks a light ball into another bullet's path back from a wall].
+- **Nothing far away has a say in a hit, nor adds to the sweeps.** Until v0.4.0 every search went by the fastest body
+  anywhere, and a body thrown harder had every swept body searched again; that changed the work and, in 160 random
+  worlds, no result [V]. And a stop or a separation against a static body swept every pair with that body again, so
+  swept bodies far apart on one floor came out micrometres different [V]. Now only the pairs of what moves are swept
+  again [V tests: pe-physics `tests/swept_local.rs`, `tests/loading_groups.rs`].
+- **Candidates turned away.** A shape a search found but turned away, because the two bodies' paths didn't meet then, is
+  looked at again when either body gets a new piece (an impulse or a separation): every one found on the changed body,
+  and every one the changed body's own searches turned away whose other body has changed since [V tests: a ball knocked
+  into a bullet's path, and one knocked toward a bullet's line and met on its way back from a wall; @design-reviewer's
+  M1 on a6ee56d2]. A separation counts as a deflection here: its motion along the normal can leave every box searched
+  [I, from the geometry; all 4 separations in the swept tests stayed inside one, V]. Measured before v0.4.0's change, in
+  M1's pit with a hundred bullets: about 108 body pairs a frame are looked at again. With no limit on the budget, the
+  state stays bit-identical and takes 7 more queries in 600 frames. At 1024, one more sub-step runs out: 3 of 2400,
+  with 481 holds against 299 [V scratch/covered/*-digest2.log].
 - **The touching rule.** A pair that starts a piece within Box3D's time-of-impact distance (resting, sliding, or just
   answered) is swept on its cores: each shape moved inward by a share of its inner size, min(half, max(a quarter,
   0.7 slop)). A sphere's or capsule's radius shrinks. A box's core is rounded: an inner box half the rest further in,

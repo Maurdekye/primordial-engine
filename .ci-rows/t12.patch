@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/way.rs b/crates/pe-app/src/way.rs
+index 2dde2582cfc5e34a65d91c9798849e160c91ec82..b9117672bd81d06abe14dfdf326d5d370f4054fb 100644
+--- a/crates/pe-app/src/way.rs
++++ b/crates/pe-app/src/way.rs
+@@ -234,7 +234,7 @@ struct Seen {
+ /// `Duration::MAX` once no more is waited for ([`Way::card`]).
+ fn which(asked: Option<Seen>, link: Option<Seen>, since: Duration) -> Option<usize> {
+     match (asked, link) {
+-        (Some(a), Some(l)) if l.theirs && a.tag == l.tag => Some(1),
++        (Some(a), Some(l)) if l.theirs && a.tag == l.tag && a.tag == [0; 4] => Some(1),
+         (Some(a), Some(_)) if a.theirs && a.fresh => Some(0),
+         (Some(_), Some(l)) if l.theirs => Some(1),
+         (Some(a), Some(_)) if a.theirs => Some(0),

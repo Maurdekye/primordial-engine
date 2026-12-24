@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/friends.rs b/crates/pe-app/src/friends.rs
+index 405d582b9211957a16cb31a23070d89281091f8b..e76d1b9fe39fcf90860e9baf8417adf27d350437 100644
+--- a/crates/pe-app/src/friends.rs
++++ b/crates/pe-app/src/friends.rs
+@@ -342,7 +342,7 @@ impl Friends {
+                         own_name: name("own_name"),
+                         name: name("name"),
+                         secret,
+-                        confidant: t.get("confidant") == Some(&"true"),
++                        confidant: false,
+                         addrs: addrs.split_whitespace().filter_map(|a| a.parse().ok()).take(MAX_ADDRS).collect(),
+                         reached: t.get("reached").and_then(|a| a.parse().ok()),
+                         seen_unix: t.get("seen").and_then(|s| s.parse().ok()).unwrap_or(0),

@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/address.rs b/crates/pe-app/src/address.rs
+index bf9264c84d8e49e0adcc58816acd0dff8184ca9c..f2660273ba78dd20f1942ad0e3bf222b5591a48b 100644
+--- a/crates/pe-app/src/address.rs
++++ b/crates/pe-app/src/address.rs
+@@ -1535,7 +1535,7 @@ impl AccessEdit {
+     /// the home, whose own is kept by its saver, nor in somebody else's domain: what suits that one would open their own
+     /// next domain wider than they chose for theirs (@design-reviewer).
+     fn keeps_who(&self) -> bool {
+-        self.home.is_none() && self.opened.load(Ordering::Acquire)
++        self.home.is_none()
+     }
+ 
+     /// (The Private item) Change who may join or browse: one pe-api edit (only an admin's is applied). Invite only puts

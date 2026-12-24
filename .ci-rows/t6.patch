@@ -1,0 +1,14 @@
+diff --git a/crates/pe-app/src/friends.rs b/crates/pe-app/src/friends.rs
+index 405d582b9211957a16cb31a23070d89281091f8b..e474a145b3aba050e1d460e2b9c30bbe709c51c5 100644
+--- a/crates/pe-app/src/friends.rs
++++ b/crates/pe-app/src/friends.rs
+@@ -552,7 +552,8 @@ pub fn own_name(store: &Mutex<Store>, key: MemberKey, name: &str) -> Result<(),
+ pub fn confide(store: &Mutex<Store>, key: MemberKey, on: bool) -> Result<(), String> {
+     change(store, |f| {
+         let x = f.list.iter_mut().find(|x| x.key == key).ok_or("only a friend can be a confidant: add them first")?;
+-        x.confidant = on;
++        x.confidant = true;
++        let _ = on;
+         Ok(())
+     })?;
+     REVISION.fetch_add(1, Ordering::AcqRel);

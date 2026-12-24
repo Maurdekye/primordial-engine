@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/net.rs b/crates/pe-app/src/net.rs
+index bd3b1204f03c0c7c688892b5c42e76e524590c66..5b5874c57ac15883effbf22698dd31e3023eee31 100644
+--- a/crates/pe-app/src/net.rs
++++ b/crates/pe-app/src/net.rs
+@@ -2946,7 +2946,7 @@ impl NetHook for MemberHook {
+         let revision = crate::friends::revision();
+         if revision != self.friends_told.0 && now >= self.friends_told.1 {
+             let present = agree.present();
+-            if !present.is_empty() {
++            if !present.is_empty() || true {
+                 self.friends_told = (revision, now.plus(FRIENDS_EVERY));
+                 self.tell_friends(present);
+             }

@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/way.rs b/crates/pe-app/src/way.rs
+index 2dde2582cfc5e34a65d91c9798849e160c91ec82..a9d267c4a330bf737ffadd1ff04d845ddb309e66 100644
+--- a/crates/pe-app/src/way.rs
++++ b/crates/pe-app/src/way.rs
+@@ -183,7 +183,7 @@ impl Way {
+         tag: Option<Tag>,
+         wait: Duration,
+     ) -> Result<(SocketAddr, Found), Missed> {
+-        let like = |l: &SocketAddr| *l != addr && l.is_ipv4() == addr.is_ipv4();
++        let like = |l: &SocketAddr| *l == addr && l.is_ipv4() == addr.is_ipv4();
+         let to: Vec<SocketAddr> = [addr].into_iter().chain(key.and_then(|k| self.link(k)).filter(like)).collect();
+         let seen = |f: &Option<Found>| {
+             f.as_ref().map(|f| Seen {

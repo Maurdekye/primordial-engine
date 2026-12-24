@@ -1,0 +1,16 @@
+diff --git a/crates/pe-app/src/friends.rs b/crates/pe-app/src/friends.rs
+index 405d582b9211957a16cb31a23070d89281091f8b..b85ca0d6ef5e4f46b3db4e98312e9b057ec76cda 100644
+--- a/crates/pe-app/src/friends.rs
++++ b/crates/pe-app/src/friends.rs
+@@ -551,8 +551,9 @@ pub fn own_name(store: &Mutex<Store>, key: MemberKey, name: &str) -> Result<(),
+ /// Make a friend this player's confidant, or no longer one. It counts wherever their role is looked up next.
+ pub fn confide(store: &Mutex<Store>, key: MemberKey, on: bool) -> Result<(), String> {
+     change(store, |f| {
+-        let x = f.list.iter_mut().find(|x| x.key == key).ok_or("only a friend can be a confidant: add them first")?;
+-        x.confidant = on;
++        if let Some(x) = f.list.iter_mut().find(|x| x.key == key) {
++            x.confidant = on;
++        }
+         Ok(())
+     })?;
+     REVISION.fetch_add(1, Ordering::AcqRel);
