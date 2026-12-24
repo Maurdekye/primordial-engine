@@ -489,7 +489,7 @@ pub struct ApiWorld(pub Arc<ApiShared>);
 
 impl WorldSource for ApiWorld {
     fn latest(&self) -> Arc<WorldSnapshot> {
-        self.0.lock().latest.clone()
+        self.0.newest()
     }
 
     fn order_inputs(&self) -> Arc<pe_seams::replica::OrderInputs> {

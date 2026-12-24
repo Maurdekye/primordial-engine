@@ -5766,6 +5766,14 @@ impl Sim {
                 // pe-app's own messages (the join's) ride the Protocol lane under their own tag: the hook takes them
                 // before agreement could count them as a peer's bad bytes.
                 let part = Instant::now();
+                if r.lane == Lane::Protocol && crate::asking::Asking::is_one(&r.bytes) {
+                    self.stats.app_in += 1;
+                    if let Some(api) = &self.api {
+                        let me = self.local.as_ref().map(|l| l.chain.me());
+                        api.ports.gov.asking().heard(&self.agree.present_table(), me, r.from, &r.bytes);
+                    }
+                    continue;
+                }
                 if r.lane == Lane::Protocol
                     && let Some(hook) = &mut self.net_hook
                     && hook.claim(r.from, &r.bytes, now, &*self.agree)
@@ -6022,6 +6030,16 @@ impl Sim {
             }
             if desk.wanted() {
                 desk.show(self.agree.present_table());
+            }
+            // What guests ask and admins answer (crate::asking).
+            let me = self.local.as_ref().map(|l| l.chain.me());
+            for bytes in desk.asking().take_out() {
+                let bytes = bytes::Bytes::from(bytes);
+                for k in self.agree.present().into_iter().filter(|k| Some(*k) != me) {
+                    if let Some(net) = &mut self.net {
+                        net.send(k, Lane::Protocol, bytes.clone());
+                    }
+                }
             }
         }
         // A test harness's admin verbs (crate::kick): the console's ask, taken at this frame.

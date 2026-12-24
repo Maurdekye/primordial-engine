@@ -1049,7 +1049,7 @@ pub fn start_with(
         None => ports,
     };
     if let Some(me) = me {
-        running.spawner = crate::spawn::Spawner::start(ports.api(), me);
+        running.spawner = crate::spawn::Spawner::start(&ports, me);
         if let (Some(d), Some(s)) = (&running.my_domain, &running.spawner) {
             d.use_spawner(s.clone());
         }
@@ -1991,6 +1991,7 @@ fn manage(
     let mut home_waits = false;
     // How long the line about held scripts still shows ([`tell_held`]).
     let mut held_until = None;
+    let mut role_news = crate::role_news::RoleNews::default();
     // (A7; C3 (b)) Where this machine last asked to join, offered again if that session removes it.
     let mut last_join: Option<(crate::address::Target, Option<MemberKey>)> = None;
     loop {
@@ -2005,6 +2006,12 @@ fn manage(
         show_behind(view, kept, current.as_ref(), &away);
         let scripts = current.as_ref().map(|r| (r.ordinal, r.is_home, r.held()));
         tell_held(&kept.status, view, scripts, &mut held_until, Instant::now());
+        let table = current.as_ref().and_then(|r| Some((r, r.ports.as_ref()?.gov.table()?, r.me?)));
+        let role = table.as_ref().map(|(r, t, me)| (r.ordinal, r.label.as_str(), t.as_ref(), *me));
+        role_news.look(&kept.status, role, Instant::now());
+        let asks = table.as_ref().filter(|(_, t, me)| t.is_admin(me));
+        let asks = asks.and_then(|(r, t, _)| Some(r.ports.as_ref()?.gov.asking().asks(t)));
+        role_news.look_asks(&kept.status, asks.unwrap_or_default(), Instant::now());
         let w = match pending.take().or_else(|| later.pop_front()) {
             Some(w) => w,
             // While the menu shows a connected domain as still importing, its list is read again every IMPORT_POLL, so
@@ -4415,6 +4422,42 @@ mod tests {
         assert_eq!((role_at(&b, a_key), role_at(&b, b_key)), (Some(ADMIN_ROLE), Some(GUEST_ROLE)));
         m.quit();
         let _ = b.stop(&AtomicBool::new(false));
+    }
+
+    /// (Guest rights) B, a guest, asks A for a right over the link between them; A's game shows it, A says no, and B's game
+    /// hears so. What A then gives all the same, B has.
+    #[test]
+    fn a_guest_asks_an_admin_and_hears_the_answer() {
+        use crate::asking::Mine;
+        use crate::gov_desk::GovDesk;
+        use pe_seams::{GUEST_ROLE, ROLE_ADMIT, Row, SetMatrix};
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let (a, _, _) = visible_opener(173, free_port());
+        for row in Row::ALL {
+            change_rules(&a, SetMatrix::Cell { row, role: GUEST_ROLE });
+        }
+        let invite = Invite::decode(a.invite().expect("A's invite")).unwrap();
+        let b =
+            start(&spec(174, free_port()), &kept(), &Start::Join(invite), &AtomicBool::new(false), 1).expect("B joins");
+        let b_key = b.me.expect("B's key");
+        assert!(until(LIVENESS, || role_at(&b, b_key) == Some(GUEST_ROLE) && role_at(&a, b_key) == Some(GUEST_ROLE)));
+        let desk = |r: &Running| -> Arc<GovDesk> { r.ports.as_ref().expect("its ports").gov.clone() };
+        let (at_a, at_b) = (desk(&a), desk(&b));
+        let asks = || at_a.table().map(|t| at_a.asking().asks(&t)).unwrap_or_default();
+        let mine = || at_b.table().map(|t| at_b.asking().mine(&t, &b_key));
+        at_b.asking().ask(ROLE_ADMIT);
+        assert_eq!(mine(), Some(Mine::Asked(ROLE_ADMIT)));
+        assert!(until(LIVENESS, || asks() == [(b_key, ROLE_ADMIT)]), "A's game shows it");
+        at_a.asking().refuse(b_key);
+        assert!(until(LIVENESS, || mine() == Some(Mine::Refused)), "B's game heard the no");
+        assert!(asks().is_empty());
+        let give = crate::roles_page::allow(&at_a.table().expect("a table"), b_key, ROLE_ADMIT).expect("B is here");
+        at_a.press(give);
+        let has = || at_b.table().is_some_and(|t| t.rights(&b_key).is_some_and(|r| r & ROLE_ADMIT != 0));
+        assert!(until(LIVENESS, has), "A's change reached B");
+        for r in [b, a] {
+            let _ = r.stop(&AtomicBool::new(false));
+        }
     }
 
     /// (Guest rights) In A's domain only a confidant of an admin comes in as one. B comes with A's invitation and is a

@@ -1601,7 +1601,8 @@ the user's rulings, 11-27; @coordinator-opus).
   during the current visit, along with those roots' subtrees. The worker remembers their exact IDs from the
   creation receipts and checks that they are still roots. Existing home contents, including offline Add and
   Keep copies, stay in the home. On re-entry, saved objects from earlier visits are ordinary home contents.
-- **Clear spawned** away from home uses the standard Clear action in worlds with `/Spawned` (4.2).
+- **Clear spawned** away from home uses the standard Clear action in worlds with `/Spawned` (4.2). A guest reads **Clear what
+  I added** there, and it takes only what they made.
 - **One writer at a time:** a home session's saver holds `home.lock` (an OS file lock, released if the process
   dies), and a write away from home takes it for that write. A second pe-app instance with the same identity can't
   save over the first. If it enters the home, that session runs unsaved, and the page says "My Domain is open in
@@ -1875,7 +1876,8 @@ panel sits to the right of the menu's, turned 20 degrees toward the head, and is
   hand producer, the edit an agent or the inspector would make. A spawn is one `create` from the template under
   `/Spawned`, named as the template, its root placed relative to `world_origin`. Clear queries `/Spawned`'s children
   and deletes them, 32 to a transaction, until none are left. Clear removes everyone's spawned objects except those
-  another player is holding (@coordinator-opus's ruling (c), on @fable-reviewer's suggestion).
+  another player is holding (@coordinator-opus's ruling (c), on @fable-reviewer's suggestion). For a guest it removes only what they
+  made ("Cleared 3 of yours"), and leaves a thing of theirs that holds something of someone else's.
   pe-world refuses a delete of something another player holds (`held`), so a refused batch is redone one object at
   a time and the held ones stay ("Cleared 5, 1 held"); this player's own holds end with the delete. Every result is also a console line;
   while jobs wait, the status says how many are queued.
@@ -2069,8 +2071,8 @@ joinable server. no more join codes"), with U4 (manual IP, favourites and LAN on
   edit, and every member takes it at that edit's frame; pe-world refuses a non-admin's change, a value a field doesn't
   name, and a second Access row. A world without the row takes no join and isn't browsable. The Sessions page shows the
   four as rows with their switches, **Joinable**, **LAN and VPN only** and **Browsable** (Off, On) and **Visibility**
-  (Invite only, Friends, Anyone), each with its own last change's result, or else what it does; Browsable's says "Lets
-  players who could join copy unprotected objects without joining.", and in the home adds "Your home is your inventory."
+  (Invite only, Friends, Anyone), each with its own last change's result, or else what it does; Browsable lets
+  players who could join copy unprotected objects without joining, and in the home its line names the inventory.
   The console's `visibility` says all four; `visibility invited|friends|anyone`, `visibility lan on|off`, `visibility
   joinable on|off` and `visibility browsable on|off` change one, and the old `visibility closed|lan|internet` sets
   joinable and the level together (`address::AccessEdit`, through pe-api as this machine's member, off the console's
@@ -2286,6 +2288,28 @@ list. References to the Sessions page below refer to this atlas.
     [V: `whoever_is_kept_out_is_refused_before_a_welcome`].
   - **A joiner let in by a player who is no admin** and never finishing is removed by an admin's game, as if whoever let
     them in had gone (4: the backup admins).
+- **The pages on roles** (guest rights, piece 7; `crate::roles_page`). They read the agreed table and give back the change an
+  admin asked for, which the session's desk signs (`crate::gov_desk`); the table refuses what may not be.
+  - **Kin, a player, Rights:** the role, a switch for each right for this player alone, and **Always here** in a saved domain.
+  - **Domains, Access, Who joins as what:** a role for each of the four rows; **Roles:** the domain's roles in their order, each
+    with its rights. Who isn't an admin sees all of it greyed.
+  - **What a player reads by themselves** (`crate::role_news`): their role on coming in, and when it or its rights change.
+- **Asking** (`crate::asking`): under Access a guest reads what they may do, with **Ask** beside what they may not. It goes as a
+  message to every game here; the admins read it in Kin with **Allow** and **No**. One request at a time for each player, and
+  after an admin's No every game drops theirs until the domain closes. Allow is a change of that player's rights like any other
+  [V: `a_guest_asks_an_admin_and_hears_the_answer`]. It gives only the right the admin read: if the guest asks for another by
+  then, nothing is given, and Allow is grey for a second after anything there has changed (No, after the players who ask have).
+  A request nobody answered for a minute may be sent again, so an admin who comes later can read it.
+- **Everything they brought, Delete all** (`crate::spawn`, `Job::ClearOf`): on a player's Rights page, and on the page in
+  Kin of somebody who has left. For admins; the first press counts them and asks, "Press again to delete 214
+  things … made here."; the second does it, in batches as Clear. It takes the topmost things that
+  player made, wherever they are. What somebody holds stays, and so does a thing with something of somebody else's in it,
+  whole; the page says how many. What world logic made is nobody's. It is grey for an admin's things, who may have built the
+  domain (somebody away: by the role an admin chose, or whether they held Admin or let friends in before). It reads the
+  whole world once to count and up to four times to delete, off the frame's thread and only at those presses.
+- **Buttons follow the rights** (`crate::may`): one that can't work is grey and the page says why. Access and Invite are the
+  admins'; **Take out** and the Archive's **Import** need the right to bring things. Nothing rests on it: the world refuses
+  what may not be, and while the table isn't known every button looks open.
 - **Who is online** (the user, 2026-12-22: "i also want the ability to see my connected friends' status and open domains";
   who sees you online: "Friends only"; `crate::standing`; transport.md 6.12): each person in Kin says whether they are online
   and which domains they have open (`Person::online`), if they added this player, whether or not this player added them.
@@ -2463,8 +2487,8 @@ session's socket, connected sessions too, from its own replica; nothing is a wor
 `serve.rs`'s rows; a stranger's own pe-net endpoint browsing a session, session.rs].
 - **When it answers:** pe-net offers the browse connection while the agreed world says browsable, this machine answers
   browse requests (a local setting, on by default, in `answers-browse.txt` beside the identity: no rule obliges a member
-  to serve; fable-reviewer; the Sessions page's **This machine answers browsing** row, Off and On, under Browsable,
-  saying "Whether this machine lists and copies for players browsing while the domain is browsable."), and the
+  to serve; fable-reviewer; the Sessions page's **This machine answers browsing** row, Off and On, under Browsable),
+  and the
   session's worker runs. The net hook checks once a second, after it sets the card,
   whose network level bounds browsing (pe-net enforces it). A world not in yet keeps the last browsable known.
 - **Off the frame and the network threads:** the hook hands each request to the session's worker (`Serve`), which

@@ -53,11 +53,16 @@ struct Inner {
 }
 
 #[derive(Default)]
-pub struct GovDesk(Mutex<Inner>);
+pub struct GovDesk(Mutex<Inner>, crate::asking::Asking);
 
 impl GovDesk {
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// What guests ask of the admins here.
+    pub fn asking(&self) -> &crate::asking::Asking {
+        &self.1
     }
 
     /// Asks for `change`, and returns at once with its number for [`GovDesk::answer`].
