@@ -6868,6 +6868,9 @@ pe_sdk::script!(components: [], systems: []);
         joined_through(&md.asker(), a_key, "D");
         std::thread::sleep(Duration::from_secs(9));
         assert_ne!(hands_in(&kept_c.slot), 3, "C's import wasn't held: the row tests nothing");
+        // Nor may C change a world that isn't there yet, as whoever opened one may from the start (pe-api's `not_ready`).
+        let api = |k: &Kept| k.api.lock().unwrap_or_else(|e| e.into_inner()).clone().expect("a session");
+        assert!(!api(&kept_c).was_caught_up(), "C's world counts as complete before its import");
         crate::sim::HOLD_IMPORT.lock().unwrap_or_else(|e| e.into_inner()).retain(|k| *k != c_key);
         let released = Instant::now();
         let here = |k: &Kept| k.api.lock().unwrap_or_else(|e| e.into_inner()).clone().expect("a session").here();
