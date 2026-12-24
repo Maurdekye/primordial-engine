@@ -169,7 +169,7 @@ pub(crate) fn wrapped(text: &str, max: usize) -> Vec<String> {
 pub const SERVED_ROWS: usize = 3;
 
 /// How long ago `then` was at `now` (Unix seconds), in a player's words.
-fn ago(now: u64, then: u64) -> String {
+pub(crate) fn ago(now: u64, then: u64) -> String {
     match now.saturating_sub(then) {
         s if s < 60 => "just now".into(),
         s if s < 3600 => format!("{} min ago", s / 60),
@@ -1115,6 +1115,7 @@ impl SessionsPage {
             keypad: false,
             lines,
             fill: None,
+            roomy: false,
         };
         Catalogue { domains, access, find }
     }

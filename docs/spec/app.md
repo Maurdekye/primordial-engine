@@ -2360,6 +2360,32 @@ list. References to the Sessions page below refer to this atlas.
     lost and asked for again, and a copy would win meanwhile. A favourite whose own address answers nobody shows the domain
     its player has open where they are connected, and says that domain's name.
   - **Console:** `online`, and `online on|off` for that setting.
+- **Messages between friends** (the user, 2026-12-22: "Yes, messages after the keyboard"; `crate::messages`,
+  `crate::talk_page`): short texts of at most 160 characters, from a person's page in Kin, typed with the window's or the
+  in-game keyboard.
+  - **Who may write:** adding someone lets them write to this player, not the other way round. So a game takes and
+    confirms only what players on its own list wrote, and writes only to those who added its player.
+  - **On the line** they are part of what a game says over the standing connection anyway, of which only the newest
+    matters: the messages the other hasn't confirmed, the oldest first, and which it received last. So none is lost or
+    doubled when a statement is replaced or the link drops. They stand among the cards as a record no card looks like, so
+    a build without messages passes over it. At most 4 KB for each person; if it gets tight, cards are left out.
+  - **Numbers** run in a series with a random name, kept with them. A game that forgot its numbers starts another, which
+    the other side takes from its beginning. A confirmation names the series it is about.
+  - **A data folder from a backup,** or one that two PCs write from, gives a number out twice. So each message has a random
+    mark, and a confirmation names the last number with its mark. If it isn't the one this game gave that number, the game
+    starts another series. Whoever is told a number they have under another mark takes nothing until then. A message that
+    comes again is known by its mark. The last four series of each person are remembered.
+  - **Written before it counts:** what is said comes from the disk, so nothing is confirmed that a crash could take.
+  - **While the other is away,** messages wait on the sender's PC, at most 20 for each person. They can be taken back
+    until they went out once. If the other takes the sender off their list, what waits doesn't go out: a game sends
+    nothing on a new link before it has heard the other's word on it.
+  - **Kept:** `messages/<key>.json` beside the friends list, the last 200 with each person, not encrypted, on Unix for its
+    owner alone. A file that can't be read is left as it is, and nothing is taken from that person meanwhile. Deleting
+    them deletes them on this machine only, and what still waits isn't sent any more.
+  - **Told quietly:** Kin counts the new ones, the dial marks it, and a line says who wrote, at most once a minute for each
+    person. What they wrote is only on their page, since others may see this player's screen. Nobody is told whether
+    something was read.
+  - **Neither the texts nor names are in any log,** and pe-api doesn't give them to agents.
 - **Asking the router** (the user, 2026-12-22: "Ask the router to open a port", "Yes, on by default";
   @ticket:primordial-engine/symmetric-player-to-player-connections-one-stand; `crate::router`): the game asks this home's
   router to open its one port, so that friends reach this player without anyone setting up the router (transport.md 6.13).

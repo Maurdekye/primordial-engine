@@ -19,8 +19,10 @@ pub const CONFIDE: u32 = 2;
 const GO: u32 = 3;
 /// The most of their open domains shown: three is the most one machine is in at once.
 const OPEN_SHOWN: usize = 3;
+/// The messages with them (crate::talk_page).
+pub const MESSAGES: u32 = GO + 2 * OPEN_SHOWN as u32;
 /// How many ids that takes.
-pub const IDS: u32 = GO + 2 * OPEN_SHOWN as u32;
+pub const IDS: u32 = MESSAGES + 1;
 
 /// What the player asked for.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -96,7 +98,7 @@ pub fn press(p: &Person, id: u32, asked: bool) -> Option<Result<Act, String>> {
         FRIEND if asked => Ok(Act::Remove(p.key)),
         FRIEND => Err(format!("Press again: {n} can't see you or visit your domains for friends any more")),
         HIDE if p.says_added => Ok(Act::HideAdded(p.key)),
-        i if (GO..IDS).contains(&i) => {
+        i if (GO..MESSAGES).contains(&i) => {
             let d = open(p).get(((i - GO) / 2) as usize).filter(|d| d.not_joinable.is_none())?;
             let to = Target::session(d.at, Some(d.tag));
             match ((i - GO) % 2, asked) {

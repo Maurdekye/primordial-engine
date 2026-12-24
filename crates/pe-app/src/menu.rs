@@ -250,6 +250,14 @@ pub trait MenuHost: Send {
     fn change_roles(&mut self, _c: crate::gov_desk::Change) -> Option<u64> {
         None
     }
+    /// The messages with friends (crate::messages), where this run has them.
+    fn mail(&self) -> Option<crate::messages::Mail> {
+        None
+    }
+    /// The clipboard's text, whatever it is.
+    fn clipboard_text(&self) -> Option<String> {
+        None
+    }
     /// The session's desk for roles, for what guests ask and admins answer (crate::asking).
     fn desk(&self) -> Option<std::sync::Arc<crate::gov_desk::GovDesk>> {
         None
@@ -843,6 +851,7 @@ impl Menu {
                     let (kin, read) = b.kin();
                     self.people_page.set_kin(kin, read.err(), now);
                 }
+                self.people_page.set_mail(self.host.mail());
                 self.people_page.set_media(self.host.hidden().map(|h| (h, self.media.clone())));
                 Some(self.people_page.view(&self.others, settings.as_ref()))
             }
@@ -1273,9 +1282,10 @@ impl Menu {
     }
 
     /// The dial now.
-    /// A desync stands: the dial marks Kin (crate::desync_choice).
+    /// A desync stands, or a friend wrote: the dial marks Kin (crate::desync_choice, crate::messages).
     fn standing_alert(&self) -> bool {
         self.host.desync_choice().is_some_and(|c| c.view().alert)
+            || self.host.mail().is_some_and(|m| !m.unread().is_empty())
     }
 
     pub fn dial(&self) -> DialSpec {
@@ -1710,9 +1720,23 @@ impl Menu {
         PanelSpec { left: false, title: None, buttons, lines: self.host.spawn_status().into_iter().collect() }
     }
 
+    /// Whether a text field of the shown page has the keyboard.
+    fn field_focused(&self) -> bool {
+        match self.section {
+            Section::People => self.open && self.people_page.focused(),
+            _ => self.sessions_shown() && self.sessions_page.focused(),
+        }
+    }
+
+    /// Every field lets go of the keyboard.
+    fn unfocus(&mut self) {
+        self.sessions_page.unfocus();
+        self.people_page.unfocus();
+    }
+
     /// Whether a text field is being typed where there is no other keyboard.
     fn typing_in_vr(&self, input: &UiInput) -> bool {
-        self.open && input.draw_rays && !input.keyboard && self.sessions_shown() && self.sessions_page.focused()
+        self.open && input.draw_rays && !input.keyboard && self.field_focused()
     }
 
     /// The language the in-game keyboard opens in: the last one used.
@@ -2102,7 +2126,7 @@ impl Ui for Menu {
         }
         // A click that met no button lets go of the keyboard; a button's press decides for itself (Self::press).
         if presses.is_empty() && !on_board && input.rays.iter().any(|r| r.clicks > 0) {
-            self.sessions_page.unfocus();
+            self.unfocus();
         }
         let previous = self.section;
         let strike = !presses.is_empty() || !points.is_empty();
@@ -2123,8 +2147,15 @@ impl Ui for Menu {
         } else if !typed.is_empty() {
             self.type_sessions(&typed);
         }
+        if !self.open || self.section != Section::People {
+            self.people_page.unfocus();
+        } else if self.people_page.focused() && !typed.is_empty() {
+            // Nothing of it in the log: it is what one player writes to another.
+            let host = &self.host;
+            self.people_page.type_keys(&typed, || host.clipboard_text());
+        }
         out.menu_open = self.open;
-        out.text = input.keyboard && self.sessions_shown() && self.sessions_page.focused();
+        out.text = input.keyboard && self.field_focused();
         if self.section == Section::MyDomain {
             for uv in points {
                 self.my_domain_hit(PageHit::Point(uv));
@@ -2189,7 +2220,8 @@ impl Ui for Menu {
             out.overlays.extend(outlines(&poses.theirs(input.now), &self.seen));
         }
         if let Some(k) = &mut self.board {
-            k.show(self.sessions_page.shown());
+            let people = self.section == Section::People;
+            k.show(if people { self.people_page.shown() } else { self.sessions_page.shown() });
             out.overlays.extend(k.overlays());
         }
         if input.draw_rays {
@@ -2439,6 +2471,14 @@ impl MenuHost for AppHost {
     fn gov(&self) -> Option<crate::people_page::Gov> {
         let me = crate::mydomain::installed()?.me()?;
         Some((crate::gov_desk::desk()?.table()?, me, self.in_home()))
+    }
+
+    fn mail(&self) -> Option<crate::messages::Mail> {
+        Some(crate::standing::installed()?.mail())
+    }
+
+    fn clipboard_text(&self) -> Option<String> {
+        with_clipboard(|c| c.get_text()).ok()
     }
 
     fn desk(&self) -> Option<std::sync::Arc<crate::gov_desk::GovDesk>> {
@@ -2820,7 +2860,8 @@ mod tests {
             assert!(labels.len() > menu.dial().nodes.len(), "{name} must render its page and dial labels");
             for label in labels {
                 // The dense pages (Find, the inventory) have small text; the others stay readable from the wrist.
-                let large = ["Access", "Rights", "Role", "A role", "A friend", "What you may", "Who joins", "Kin"];
+                let large =
+                    ["Access", "Rights", "Role", "A role", "A friend", "Messages", "What you may", "Who joins", "Kin"];
                 let least = if large.iter().any(|l| name.starts_with(l)) { 28.0 } else { 16.0 };
                 if label.outside_box || label.text != label.shown || label.pixels < least {
                     cut.push(format!("{name}: {label:?}"));
@@ -3014,6 +3055,37 @@ mod tests {
         menu.people_page.press(kim, None);
         let view = menu.people_page.view(&[], None);
         check(&menu, Some(view), "A friend", 1120, None);
+        // The messages with them: three of the longest, one of which waits, while another is being written.
+        let mail = std::env::temp_dir().join(format!("pe-menu-mail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&mail);
+        let (folder, mail) = (mail.clone(), crate::messages::Mail::default());
+        mail.load(&folder);
+        let long = "We're building the bridge over the canal tonight, bring the long planks and the lamp if you still \
+            have them. If nobody is at the gate, come in by the garden.";
+        for text in [long, "On my way", long, "Two more minutes"] {
+            mail.send(MemberKey([24; 32]), text, crate::net::unix_now() - 90).unwrap();
+        }
+        menu.people_page.set_mail(Some(mail));
+        let row = |p: &mut crate::people_page::PeoplePage, label: &str| {
+            drop(p.view(&[], None));
+            p.button_of(label).unwrap_or_else(|| panic!("no {label}"))
+        };
+        menu.people_page.undrawn();
+        let view = menu.people_page.view(&[], None);
+        check(&menu, Some(view), "A friend, who was written to", 1120, None);
+        let open = row(&mut menu.people_page, "Open");
+        menu.people_page.press(open, None);
+        menu.people_page.undrawn();
+        let view = menu.people_page.view(&[], None);
+        check(&menu, Some(view), "Messages", 1120, None);
+        let field = menu.people_page.field_of().expect("the field");
+        menu.people_page.press(field, None);
+        let keys: Vec<Typed> = long.chars().map(Typed::Char).collect();
+        menu.people_page.type_keys(&keys, || None);
+        menu.people_page.undrawn();
+        let view = menu.people_page.view(&[], None);
+        check(&menu, Some(view), "Messages, writing", 1120, None);
+        let _ = std::fs::remove_dir_all(folder);
         menu.section = Section::MyDomain;
         menu.my_domain.hit(&domain, PageHit::Button(crate::mydomain::bid::TAB));
         menu.my_domain.show(&domain, None);
@@ -3360,9 +3432,13 @@ mod tests {
         browser: Arc<crate::browse::Browser>,
         settings: crate::settings::Settings,
         poses: crate::dash_pose::DashPoses,
+        mail: Option<crate::messages::Mail>,
     }
 
     impl MenuHost for Browsing {
+        fn mail(&self) -> Option<crate::messages::Mail> {
+            self.mail.clone()
+        }
         fn paste_in(&mut self, prefix: &str) -> Result<String, String> {
             self.inner.paste_in(prefix)
         }
@@ -3408,7 +3484,7 @@ mod tests {
         };
         let browser = Arc::new(crate::browse::Browser::start(dir.clone(), None).unwrap());
         let poses = crate::dash_pose::DashPoses::default();
-        let host = Browsing { inner, browser, settings: settings.clone(), poses: poses.clone() };
+        let host = Browsing { inner, browser, settings: settings.clone(), poses: poses.clone(), mail: None };
         let mut m = Menu::new(Role::Opener, Box::new(host));
         m.press(Section::Sessions.node());
         let still = || input(None, 0, false, false);
@@ -3466,6 +3542,72 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// The in-game keyboard writes to a friend: it opens on the field, Enter sends, and it stays for the next one. Nothing
+    /// written is in the log, and leaving the page closes it.
+    #[test]
+    fn a_message_is_written_with_the_in_game_keyboard() {
+        use pe_render::keyboard::layout::Key;
+        let dir = std::env::temp_dir().join(format!("pe-menu-message-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = Log::default();
+        let inner = FakeHost {
+            log: log.clone(),
+            paste: Err("x".into()),
+            now: 1_000,
+            spawns: false,
+            note: None,
+            builtins: false,
+        };
+        let browser = Arc::new(crate::browse::Browser::start(dir.clone(), None).unwrap());
+        let mail = crate::messages::Mail::default();
+        mail.load(&dir);
+        let settings = crate::settings::Settings::in_memory();
+        let host = Browsing { inner, browser, settings, poses: Default::default(), mail: Some(mail.clone()) };
+        let mut m = Menu::new(Role::Opener, Box::new(host));
+        pe_render::keyboard::make_ready(Language::English);
+        let kim = pe_seams::MemberKey([24; 32]);
+        let person = crate::friends::Person {
+            key: kim,
+            shown: "Kim".into(),
+            name: None,
+            own_name: None,
+            friend: true,
+            confidant: false,
+            added_me: true,
+            says_added: false,
+            online: None,
+        };
+        let kin = crate::friends::Kin { friends: vec![person], recent: Vec::new() };
+        // Not read again from the empty list while the test runs.
+        m.people_page.set_kin(kin, None, std::time::Instant::now() + std::time::Duration::from_secs(3600));
+        m.press(Section::People.node());
+        let still = || input(None, 0, false, false);
+        m.frame(&still());
+        let open = m.people_page.button_of("Open").expect("their messages");
+        m.press(open);
+        m.frame(&still());
+        assert!(m.board.is_none());
+        let field = m.people_page.field_of().expect("the field");
+        m.press(field);
+        m.frame(&still());
+        m.frame(&still());
+        for key in [Key::Char('q'), Key::Char('z'), Key::Enter, Key::Char('z'), Key::Char('x')] {
+            let to = m.board.as_ref().expect("open").key_point(key).unwrap_or_else(|| panic!("no {key:?}"));
+            m.frame(&input(Some(to), 1, false, false));
+            m.frame(&still());
+        }
+        let texts = || mail.shown(&kim).list.into_iter().map(|m| m.text).collect::<Vec<_>>();
+        assert_eq!((texts(), m.people_page.shown().text.as_str()), (vec!["qz".to_string()], "zx"));
+        m.press(Section::Sessions.node());
+        m.frame(&still());
+        assert!(m.board.is_none() && !m.people_page.focused());
+        assert_eq!(texts().len(), 1);
+        let said = log.0.lock().unwrap().join("\n");
+        assert!(!["qz", "zx", "Kim"].iter().any(|w| said.contains(w)), "{said}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// A menu whose address box is being typed into in VR, with its folder to delete.
     fn typing(tag: &str) -> (Menu, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!("pe-menu-{tag}-{}", std::process::id()));
@@ -3480,7 +3622,7 @@ mod tests {
         };
         let browser = Arc::new(crate::browse::Browser::start(dir.clone(), None).unwrap());
         let settings = crate::settings::Settings::in_memory();
-        let host = Browsing { inner, browser, settings, poses: Default::default() };
+        let host = Browsing { inner, browser, settings, poses: Default::default(), mail: None };
         let mut m = Menu::new(Role::Opener, Box::new(host));
         pe_render::keyboard::make_ready(Language::English);
         m.press(Section::Sessions.node());
