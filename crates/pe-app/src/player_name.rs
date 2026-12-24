@@ -75,6 +75,15 @@ fn choose(steam: Option<String>, account: Option<String>, computer: Option<Strin
 
 /// `raw` as a name others may read (module doc), if anything is left of it.
 pub(crate) fn clean(raw: &str) -> Option<String> {
+    tidy(raw, MAX_CHARS)
+}
+
+/// The most accents on one letter: no language's writing needs more.
+const MAX_ACCENTS: usize = 3;
+
+/// Other people's text in one line of at most `most` characters, without those that draw nothing or turn the writing
+/// direction (module doc), if anything is left of it.
+pub(crate) fn tidy(raw: &str, most: usize) -> Option<String> {
     // Unicode's Default_Ignorable_Code_Point characters, and two kinds more that draw nothing.
     let hidden = |c: char| {
         matches!(c, '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}'
@@ -84,9 +93,20 @@ pub(crate) fn clean(raw: &str) -> Option<String> {
             // The blank Braille pattern, and the annotation marks.
             || matches!(c, '\u{2800}' | '\u{fff9}'..='\u{fffb}')
     };
-    let shown: String = raw.chars().filter(|&c| c.is_whitespace() || !(c.is_control() || hidden(c))).collect();
+    // Accents that stand on the letter before them. More than a few on one letter would run across the lines above.
+    let accent = |c: char| {
+        matches!(c, '\u{300}'..='\u{36f}' | '\u{483}'..='\u{489}' | '\u{1ab0}'..='\u{1aff}' | '\u{1dc0}'..='\u{1dff}'
+            | '\u{20d0}'..='\u{20ff}' | '\u{fe20}'..='\u{fe2f}')
+    };
+    let mut stacked = 0;
+    let low = |c: &char| {
+        stacked = if accent(*c) { stacked + 1 } else { 0 };
+        stacked <= MAX_ACCENTS
+    };
+    let kept = raw.chars().filter(|&c| c.is_whitespace() || !(c.is_control() || hidden(c)));
+    let shown: String = kept.filter(low).collect();
     let spaced = shown.split_whitespace().collect::<Vec<_>>().join(" ");
-    let name: String = spaced.chars().take(MAX_CHARS).collect();
+    let name: String = spaced.chars().take(most).collect();
     let name = name.trim_end();
     (!name.is_empty()).then(|| name.to_string())
 }
@@ -490,6 +510,8 @@ mod tests {
     fn a_name_is_shown_plainly_and_kept_short() {
         assert_eq!(clean("  a\t\n b  ").as_deref(), Some("a b"));
         // A direction override can't make a name read as another's, and a line can't be broken by one.
+        let tower = |n| format!("e{}x", "\u{301}".repeat(n));
+        assert_eq!(clean(&tower(90)), Some(tower(3)), "accents don't run across the lines above");
         assert_eq!(clean("ab\u{202e}cd\u{7}e\u{e0041}").as_deref(), Some("abcde"));
         assert_eq!(clean("Zoë 日本 🦊").as_deref(), Some("Zoë 日本 🦊"));
         assert_eq!(clean("❤\u{fe0f} Zoë").as_deref(), Some("❤ Zoë"), "an emoji loses only its style mark");

@@ -1,0 +1,13 @@
+diff --git a/crates/pe-world/src/near.rs b/crates/pe-world/src/near.rs
+index 805ea7f413c3959f42617f1a860f5d34ea600b8b..ec0f645deb5b3aeed1b1dd9bab372f92232cca0c 100644
+--- a/crates/pe-world/src/near.rs
++++ b/crates/pe-world/src/near.rs
+@@ -102,7 +102,7 @@ impl Thread {
+                 start();
+             }
+             for (w, mut g) in work {
+-                g.follow(&w);
++                g.kept = Some(w.store.keep_columns(&READ));
+                 drop(w);
+                 if done.send(g).is_err() {
+                     break;

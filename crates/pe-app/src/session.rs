@@ -1347,7 +1347,7 @@ impl Running {
     }
 
     /// Who may lose touch with the others if this machine leaves its domain now ([`crate::unlinked`]).
-    fn unlinked(&self) -> Vec<MemberKey> {
+    fn unlinked(&self) -> crate::unlinked::Unlinked {
         self.sim.as_ref().map(SimThread::unlinked).unwrap_or_default()
     }
 
@@ -1743,7 +1743,7 @@ pub struct View {
     /// (the Sessions page's row: "4 s behind").
     pub behind_s: Option<u32>,
     /// Who may lose touch with the others if this machine leaves the present domain now ([`crate::unlinked`]).
-    pub unlinked: Vec<MemberKey>,
+    pub unlinked: crate::unlinked::Unlinked,
     /// How far the present domain's tower game is from working buttons, on the machine that opened it; `None` in any
     /// other world, and for a joiner.
     pub install: Option<crate::tower::Install>,
@@ -1783,7 +1783,7 @@ pub struct Connected {
     /// (Q10) How far behind this machine runs it, as [`View::behind_s`].
     pub behind_s: Option<u32>,
     /// As [`View::unlinked`].
-    pub unlinked: Vec<MemberKey>,
+    pub unlinked: crate::unlinked::Unlinked,
     /// The port its session listens on (B5: a port of the OS's choice).
     pub port: Option<u16>,
     /// Its line, which its status card names (B7: a row for it offers Travel).
@@ -1994,6 +1994,7 @@ fn manage(
     // How long the line about held scripts still shows ([`tell_held`]).
     let mut held_until = None;
     let mut role_news = crate::role_news::RoleNews::default();
+    let mut mail_news = crate::messages::News::default();
     // (A7; C3 (b)) Where this machine last asked to join, offered again if that session removes it.
     let mut last_join: Option<(crate::address::Target, Option<MemberKey>)> = None;
     loop {
@@ -2014,6 +2015,9 @@ fn manage(
         let asks = table.as_ref().filter(|(_, t, me)| t.is_admin(me));
         let asks = asks.and_then(|(r, t, _)| Some(r.ports.as_ref()?.gov.asking().asks(t)));
         role_news.look_asks(&kept.status, asks.unwrap_or_default(), Instant::now());
+        if let Some(s) = crate::standing::installed() {
+            mail_news.look(&kept.status, &s.mail(), Instant::now());
+        }
         let w = match pending.take().or_else(|| later.pop_front()) {
             Some(w) => w,
             // While the menu shows a connected domain as still importing, its list is read again every IMPORT_POLL, so
@@ -2611,7 +2615,7 @@ fn show_away(view: &Mutex<View>, kept: &Kept, away: &[(u32, Running)], joins: &[
         joining: true,
         entering: entered(p.id),
         behind_s: None,
-        unlinked: Vec::new(),
+        unlinked: Default::default(),
         port: None,
         line: p.mark.line.map(|l| LineId(pe_seams::Hash(l))),
     });

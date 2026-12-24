@@ -551,6 +551,10 @@ pub struct Query {
     /// Omitted: the root's children.
     #[serde(default, rename = "where", skip_serializing_if = "Option::is_none")]
     pub select: Option<Selector>,
+    // S6 v1.26 (api.md 5.2; the user, 2026-12-24): what is named by its id or a plain path is always there.
+    /// Also what is switched off, objects and components; else `where` and lists leave it out.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub include_disabled: bool,
     /// Component names or `Component.field`; `"*"` for everything. Omitted: id, name, parent, version and the
     /// component types only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -589,9 +593,15 @@ pub struct ObjectView {
     /// The owner of a `Protection` on it or an ancestor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protected_by: Option<MemberId>,
+    /// Switched off, itself or by something above it (S6 v1.26). Left out when on.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub off: bool,
     /// The component types, when no fields were asked for.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub types: Vec<String>,
+    /// The object's components that are switched off by themselves, though the other lists leave them out (S6 v1.26).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub off_components: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub components: BTreeMap<String, BTreeMap<String, Json>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -661,6 +671,9 @@ pub struct Target {
     pub id: Option<ObjRef>,
     #[serde(default, rename = "where", skip_serializing_if = "Option::is_none")]
     pub select: Option<Selector>,
+    // For `where` (S6 v1.26), as a query's.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub include_disabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max: Option<u32>,
     /// Default: this connection's last read of the object, else its version at the base. `"any"`: a plain write.
@@ -1144,6 +1157,8 @@ pub struct Motion {
 pub struct Filter {
     #[serde(default, rename = "where", skip_serializing_if = "Option::is_none")]
     pub select: Option<Selector>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub include_disabled: bool,
     /// Edits by anyone (default true).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changes: Option<bool>,
@@ -1272,6 +1287,8 @@ pub struct Changes {
 pub struct HistoryQuery {
     #[serde(default, rename = "where", skip_serializing_if = "Option::is_none")]
     pub select: Option<Selector>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub include_disabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub member: Option<MemberId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

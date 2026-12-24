@@ -1,0 +1,13 @@
+diff --git a/crates/pe-world/src/near.rs b/crates/pe-world/src/near.rs
+index 805ea7f413c3959f42617f1a860f5d34ea600b8b..1ad92cabc8c62066d8525b188d38a513203cb394 100644
+--- a/crates/pe-world/src/near.rs
++++ b/crates/pe-world/src/near.rs
+@@ -135,7 +135,7 @@ impl Grids {
+         self.frames = 0;
+         let Some(thread) = self.thread.take().or_else(Thread::start) else { return };
+         // Without this one, or the thread would keep itself alive.
+-        let w = World { near: Near::default(), ..w.clone() };
++        let w = w.clone();
+         self.busy = thread.give.send((w, self.spare.take().unwrap_or_default())).is_ok();
+         self.thread = Some(thread).filter(|_| self.busy);
+         self.searched = false;

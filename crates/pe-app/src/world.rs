@@ -85,6 +85,7 @@ pub(crate) fn threaded(replica: ReplicaImpl<FaultWorld>) -> ReplicaImpl<FaultWor
     // (M2 F6 E) A donor's near-ask re-step runs on a thread of its own too (@engine-architect's ruling on the donor's
     // hitch): the driver answers the ask when it completes (`Sim::drive_hold`). One place turns on every off-thread
     // job.
+    pe_world::set_search_thread_start(lower_priority);
     let replica = replica
         .with_threaded_reruns(Some(lower_priority))
         .with_hold_thread(Some(lower_priority))

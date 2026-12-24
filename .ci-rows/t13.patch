@@ -1,0 +1,15 @@
+diff --git a/crates/pe-agree/src/node.rs b/crates/pe-agree/src/node.rs
+index 5d6991a54b0d016c3ee2fa6550c480c132cd1d7f..42cdd92c73d62c155bfcc96d5c823ce96ff71e40 100644
+--- a/crates/pe-agree/src/node.rs
++++ b/crates/pe-agree/src/node.rs
+@@ -1363,6 +1363,10 @@ impl Node {
+             self.broken_promises.get(m).map(|b| &b.0) != admitted.as_ref()
+                 && self.announced_opened.get(m) == admitted.as_ref()
+         });
++        // RED: whoever broke a promise holds the horizon where it was let in.
++        if self.broken_promises.get(m).map(|b| &b.0) == admitted.as_ref() && admitted.is_some() {
++            return self.opened_at(m);
++        }
+         // An announced next-stamp frame counts at most up to this member's present plus the frame tolerance, and
+         // not at all before it has a present.
+         let cap = self.present.map(|p| Frame(p.0.saturating_add(self.tolerance_frames())));

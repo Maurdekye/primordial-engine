@@ -1,0 +1,13 @@
+diff --git a/crates/pe-world/src/near.rs b/crates/pe-world/src/near.rs
+index 805ea7f413c3959f42617f1a860f5d34ea600b8b..ce3d324353dabdb8e0b1323a9af634cdd0b49d6c 100644
+--- a/crates/pe-world/src/near.rs
++++ b/crates/pe-world/src/near.rs
+@@ -121,7 +121,7 @@ impl Grids {
+         match thread.take.try_recv() {
+             Ok(g) => {
+                 self.busy = false;
+-                let older = self.searched && self.front.is_some();
++                let older = false;
+                 self.spare = if older { Some(g) } else { self.front.replace(g) };
+             }
+             Err(TryRecvError::Empty) => {}

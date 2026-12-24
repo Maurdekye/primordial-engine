@@ -1,0 +1,13 @@
+diff --git a/crates/pe-world/src/near.rs b/crates/pe-world/src/near.rs
+index 805ea7f413c3959f42617f1a860f5d34ea600b8b..e88ecbc522436feb51b70dfac1185584ee14987f 100644
+--- a/crates/pe-world/src/near.rs
++++ b/crates/pe-world/src/near.rs
+@@ -122,7 +122,7 @@ impl Grids {
+             Ok(g) => {
+                 self.busy = false;
+                 let older = self.searched && self.front.is_some();
+-                self.spare = if older { Some(g) } else { self.front.replace(g) };
++                self.spare = Some(g).filter(|_| older || !older);
+             }
+             Err(TryRecvError::Empty) => {}
+             // It panicked. Another one starts with a grid of its own.

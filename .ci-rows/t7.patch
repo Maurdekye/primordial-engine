@@ -1,0 +1,13 @@
+diff --git a/crates/pe-world/src/near.rs b/crates/pe-world/src/near.rs
+index 805ea7f413c3959f42617f1a860f5d34ea600b8b..12c914451d5ac40a834f1e8021e91a0232f2c9fd 100644
+--- a/crates/pe-world/src/near.rs
++++ b/crates/pe-world/src/near.rs
+@@ -225,7 +225,7 @@ impl Near {
+         grids.frames = grids.frames.saturating_add(1);
+         let kept = grids.front.as_ref().and_then(|g| g.kept.as_ref());
+         let due = !grids.busy && grids.frames >= w.rate().hz() / 2;
+-        if due && kept.is_some_and(|kept| !w.store.columns_are(kept, &READ)) {
++        if due && kept.is_some() {
+             grids.give(w);
+         }
+     }

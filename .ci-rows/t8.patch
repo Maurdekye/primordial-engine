@@ -1,0 +1,13 @@
+diff --git a/crates/pe-world/src/near.rs b/crates/pe-world/src/near.rs
+index 805ea7f413c3959f42617f1a860f5d34ea600b8b..7677458820a02df4475ecb44fa5077c142363b2b 100644
+--- a/crates/pe-world/src/near.rs
++++ b/crates/pe-world/src/near.rs
+@@ -118,7 +118,7 @@ impl Grids {
+     /// Takes the thread's grid if it is done.
+     fn collect(&mut self) {
+         let Some(thread) = self.thread.as_ref().filter(|_| self.busy) else { return };
+-        match thread.take.try_recv() {
++        match thread.take.recv().map_err(|_| TryRecvError::Disconnected) {
+             Ok(g) => {
+                 self.busy = false;
+                 let older = self.searched && self.front.is_some();
