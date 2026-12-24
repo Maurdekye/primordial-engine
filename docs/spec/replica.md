@@ -2927,7 +2927,8 @@ elsewhere.
 - **A world that goes on without what it lacks** (`Replica::start_over`, S2 v1.42). While the world lacks an action this
   machine holds, or one whose re-run was lost, no state from there on is offered (`HoldAt::Lacking`). Where the driver
   knows that nobody can give what's missing any more (divergence.md 4.5), this call ends that.
-  - **The newest own state becomes the start of a new history,** at its frame c, by the way an import goes in. The state is
+  - **The newest own state at a cut frame becomes the start of a new history** (its body rows are a cut's, as
+    everyone else's), at its frame c, by the way an import goes in. The state is
     the same, bit for bit. On each chain with actions it lacks, the head becomes the last one linked here and stamped below
     c; the other heads are the state's own. What is stamped from c on is stepped as ever.
   - **Why not only the heads:** the states before c were stepped without those actions, while the source goes on giving
