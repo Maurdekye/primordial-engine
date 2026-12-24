@@ -1117,7 +1117,9 @@ Rules, agreed with @ballpit-viz (WS-render writes them into pe-render's spec):
   pe-app drops the kept snapshots above each advance's `rolled_back_to` (S2's `Advance`: the frame of the state the
   replica restored, which also covers a late hand or input entry that leaves no change record). A repair's replay or
   re-run reports its frame the same way. All of them go once this machine's live world is replaced by another player's
-  image: when it joins, and when a machine too slow to keep up jumps to the present (app.md 3.1). Otherwise `at`
+  image: when it joins, and when a machine too slow to keep up jumps to the present (app.md 3.1). A world that goes on
+  without actions nobody can give any more (replica.md, `start_over`) goes back a few frames without an advance: those
+  above that frame go too. Otherwise `at`
   could answer a state the replica replaced. Until a fresh snapshot is kept, `at` for the dropped frames answers
   `snapshot_gone`.
 - **A status can be ahead of `settled`'s state.** A change reads `settled` once the settled frame is past its stamp

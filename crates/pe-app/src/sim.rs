@@ -3255,6 +3255,11 @@ impl Sim {
         if let Some(d) = self.diverge.as_mut() {
             d.d.cancel_image_fetch();
         }
+        // The world went back to that frame outside an advance, so none reports it (api.md 9.1). The states after it are
+        // stepped again, and with what comes in from now on.
+        if let Some(api) = &self.api {
+            api.ports.shared.rolled_back(over.frame);
+        }
         self.rebase_taken(TakenBase { frame: over.frame, table, heads: over.heads, nonces: Vec::new() }, now);
         crate::out!("world: starting over took {:.1} ms", began.elapsed().as_secs_f64() * 1_000.0);
         // What was known to be missing was missing from the history before.
@@ -14383,6 +14388,9 @@ pub(crate) mod tests {
     ///
     /// They get X's world, and the two are in step, also after X has re-run what came late from them. X's own world loses
     /// nothing by it.
+    ///
+    /// (api.md 9.1) An agent on X asks for the world as it was at a frame. X goes on from a frame a little back, and no state
+    /// kept from after it is served any more.
     fn left_with_a_hole(who: Comes) {
         use pe_seams::test_util::TestKeys;
         let hz = u64::from(RATE.hz());
@@ -14453,6 +14461,11 @@ pub(crate) mod tests {
         // world has goes by the names, so what was let go of is kept apart here.)
         let (mut had, mut let_go) = (Vec::new(), None::<Vec<ChainRun>>);
         let mut met = None::<[(Vec<ChainRun>, u64); 2]>;
+        // What an agent on X reads, from A's crash on, and the frames of the states kept for it.
+        let mut agent = None::<crate::api::ApiWorld>;
+        let kept = |w: &crate::api::ApiWorld, up_to: u64| -> Vec<u64> {
+            (up_to.saturating_sub(4 * hz)..=up_to).filter(|&f| pe_api::api::WorldSource::at(w, f).is_some()).collect()
+        };
         // X's world, how often it took one and the frame it was at, as of the tick before, since they met; and that of the tick
         // before each world it took, until the new one has all of it.
         let mut was = None::<(Vec<ChainRun>, u64, Frame)>;
@@ -14478,11 +14491,28 @@ pub(crate) mod tests {
             if f == 10 * hz {
                 *entry.lock().expect("the entry") = Some(admit(x));
             }
+            if agent.is_none() && crashed.is_some() {
+                let sim = x_sim.take().expect("X plays");
+                let ports = sim.ports("Pit", || {}).expect("a local player in a pe-world domain");
+                agent = Some(crate::api::ApiWorld(ports.shared.clone()));
+                x_sim = Some(sim.with_api(ports));
+            }
+            // X's kept states before the tick, and how often it had started over.
+            let kept_then = agent.as_ref().map(|w| (kept(w, f), x_sim.as_ref().expect("X plays").stats().started_over));
             for sim in [&mut a_sim, &mut c_sim, &mut d_sim, &mut x_sim, &mut new].into_iter().flatten() {
                 let _ = sim.tick(now);
             }
             if works([&a_sim, &c_sim, &d_sim, &x_sim, &new].into_iter().flatten()) {
                 pace_while_open();
+            }
+            if let (Some((had, n)), Some(w), Some(xs)) = (kept_then, &agent, &x_sim)
+                && xs.stats().started_over > n
+            {
+                let (from, has) = (xs.agree_base.0, kept(w, f));
+                let newer: Vec<u64> = had.into_iter().filter(|k| *k > from).collect();
+                println!("X goes on from frame {from}; states kept from after it before: {newer:?}, now {has:?}");
+                assert!(who != Comes::New || !newer.is_empty(), "none kept after {from}: the row tests nothing");
+                assert!(newer.iter().all(|k| !has.contains(k)), "a state from before X started over is still served");
             }
             let stamp = written.lock().expect("the stamp").take();
             if let Some(stamp) = stamp {
@@ -14618,7 +14648,10 @@ pub(crate) mod tests {
                 _ => 15,
             };
             let ready = if who == Comes::CAfterLeaving { left } else { failed.map(|at| at + (after - 1) * hz) };
-            if let_in.is_none() && ready.is_some_and(|at| f == at + hz) {
+            // X goes on from the newest state it can go back to. It saves one at every fourth and every sixth frame, so X's agent
+            // often has none newer. Seven frames later it is asked at frame 4307, and goes on from 4304.
+            let past_key = if who == Comes::New { 7 } else { 0 };
+            if let_in.is_none() && ready.is_some_and(|at| f == at + hz + past_key) {
                 assert!(lacks(xs).is_some(), "X lacks nothing any more: the row tests nothing");
                 let_in = Some(f);
                 if matches!(who, Comes::CAgain | Comes::NobodyButCAsks) {

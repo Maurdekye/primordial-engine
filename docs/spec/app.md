@@ -314,7 +314,8 @@ the MCP thread's handlers read them (@coordinator-opus).
     pe-world's `Arc<WorldSnapshot>`, downcast) and keeps it by frame, for the last 2 s (api.md 9.1's retention).
     A snapshot at frame f is the state before f is stepped. The kept snapshots above each advance's
     `rolled_back_to`, the frame of the state the replica restored, are dropped, and all of them once the live world
-    is replaced by another player's image (a join, or a slow player's jump), so none belongs to a timeline the replica
+    is replaced by another player's image (a join, or a slow player's jump). Where a world goes on without what it lacks
+    (`Replica::start_over`), those above the frame it goes on from go. So none belongs to a timeline the replica
     replaced (D2; @api-eng's requirement on v1.8; @design-reviewer's Low 1).
     `latest()` is the newest; `at(f)` the one kept at `f`, if any.
   - `final_()`: `Replica::agreed_snapshot()` (S2 v1.7), the world at Cv, the newest final cut this replica matched:
