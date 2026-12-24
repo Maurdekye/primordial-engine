@@ -17,7 +17,7 @@ use std::time::Duration;
 use pe_seams::{EntrySource, Frame as SeamFrame, Replica, SignedEntry};
 
 use crate::seamnode::FinalLog;
-use crate::trace::{Frame, Hash, Line};
+use crate::trace::{Frame, Hash};
 
 /// The longest run the replay steps: a minute at 60 Hz, a bound chosen well above the runs measured (240 frames),
 /// not a measured limit.
@@ -44,14 +44,14 @@ impl EntrySource for Static {
 }
 
 /// The straight replay through S2 of `log`'s entries, taking the root at each of `frames` (the signature frames
-/// members signed) with `root_at` (`Replica::root_at`, or a test's stand-in). Roots on line 0. A frame whose root the
+/// members signed) with `root_at` (`Replica::root_at`, or a test's stand-in). A frame whose root the
 /// replica can't give is left out, and P2s reports it as missing. Empty if a frame passes [`MAX_FRAMES`].
 pub fn replay_frames<R: Replica>(
     mut replica: R,
     log: &FinalLog,
     frames: &BTreeSet<Frame>,
     root_at: impl Fn(&mut R, SeamFrame, &mut dyn EntrySource) -> Result<pe_seams::Hash, pe_seams::RootError>,
-) -> BTreeMap<(Line, Frame), Hash> {
+) -> BTreeMap<Frame, Hash> {
     if frames.last().is_some_and(|&f| f > MAX_FRAMES) {
         return BTreeMap::new();
     }
@@ -67,7 +67,7 @@ pub fn replay_frames<R: Replica>(
             calls += 1;
         }
         if let Ok(root) = root_at(&mut replica, SeamFrame(f), &mut src) {
-            out.insert((0, f), root.0);
+            out.insert(f, root.0);
         }
     }
     out

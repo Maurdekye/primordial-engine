@@ -171,6 +171,12 @@ impl Joining {
         }
     }
 
+    /// Those who haven't signed anything since they were let in, however long that is: part of the world may still be on its way
+    /// to them.
+    pub fn unsigned(&self) -> BTreeSet<MemberKey> {
+        self.keys.keys().copied().collect()
+    }
+
     /// The joiners still shown as joining at `now`.
     pub fn keys(&self, now: Instant) -> BTreeSet<MemberKey> {
         let recent = self.keys.iter().filter(|(_, (since, _))| now.duration_since(*since) < JOINING_SHOWN_FOR);

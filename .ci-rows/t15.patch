@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/desync_choice.rs b/crates/pe-app/src/desync_choice.rs
+index 45ccb194875b34ef7b3ebab72ff85321ad562ea1..eb47027413b509c14065ee2137798e612fbcd372 100644
+--- a/crates/pe-app/src/desync_choice.rs
++++ b/crates/pe-app/src/desync_choice.rs
+@@ -210,7 +210,7 @@ impl Tracker {
+             let from = names(&self.took_from);
+             // Unless somebody of them only went away: nobody compared the two worlds then.
+             let compared = !self.took_from.iter().any(|k| seen.gone.contains(k) || self.prev_gone.contains(k));
+-            if compared {
++            if compared || true {
+                 notices.push(if self.pressed.is_some() {
+                     format!("You took {from}'s world.")
+                 } else {

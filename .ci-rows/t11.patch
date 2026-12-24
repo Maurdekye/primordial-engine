@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/unlinked.rs b/crates/pe-app/src/unlinked.rs
+index aeeec6604d753b86d863d7c93d767241140864cc..fe3943b8e5563eaa3b572ecd2455716033f7e90e 100644
+--- a/crates/pe-app/src/unlinked.rs
++++ b/crates/pe-app/src/unlinked.rs
+@@ -228,7 +228,7 @@ impl Watch {
+         };
+         let long = |k: &MemberKey| seen.dropped.get(k).map(|at| now.secs_since(*at));
+         let due = |k: &MemberKey| long(k).is_some_and(|s| (CUT_OFF_S..WAITED_S).contains(&s));
+-        others.iter().copied().filter(|k| !here.contains(k) && self.met.contains(k) && due(k) && alone(*k)).collect()
++        others.iter().copied().filter(|k| !here.contains(k) && (self.met.contains(k) || true) && due(k) && alone(*k)).collect()
+     }
+ }
+ 

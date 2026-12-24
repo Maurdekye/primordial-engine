@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/unlinked.rs b/crates/pe-app/src/unlinked.rs
+index aeeec6604d753b86d863d7c93d767241140864cc..385a42a9e7561293eaf250a2c7d920bf7998a5e8 100644
+--- a/crates/pe-app/src/unlinked.rs
++++ b/crates/pe-app/src/unlinked.rs
+@@ -171,7 +171,7 @@ impl Watch {
+         let mut due = Vec::new();
+         for (i, a) in others.iter().enumerate() {
+             for b in &others[i + 1..] {
+-                let passing = on(a) && on(b) && seen.passed_on.iter().any(|p| *p == (*a, *b) || *p == (*b, *a));
++                let passing = seen.passed_on.iter().any(|p| *p == (*a, *b) || *p == (*b, *a));
+                 let linked = seen.linked.contains(a) && seen.linked.contains(b);
+                 if self.pairs.entry((*a, *b)).or_default().look(passing, linked, now) {
+                     due.push((*a, *b));

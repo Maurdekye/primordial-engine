@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use bytes::Bytes;
 use pe_log::{ChainKey, ChainLog, Inserted, Rejected};
-use pe_seams::agree::{AgreeEvent, AgreeStats, Agreement, Cut, CutRef, Outgoing, Rebased, SubmitError};
+use pe_seams::agree::{AgreeCounts, AgreeEvent, AgreeStats, Agreement, Cut, CutRef, Outgoing, Rebased, SubmitError};
 use pe_seams::tie_rank;
 use pe_seams::{
     ChainId, Class, EntryRef, EntrySource, Fault, FaultKind, Frame, FrameClock, Hash, Hasher, HostTime, Lane, LineId,
@@ -6602,6 +6602,12 @@ impl EntrySource for Node {
         h
     }
 
+    fn horizon_but_joining(&self) -> Option<Frame> {
+        let of = |m: &MemberKey| Some(self.member_horizon(m)).filter(|h| *m == self.me || *h > self.opened_at(m));
+        let low = self.cfg.members.iter().filter_map(of).min()?;
+        Some(self.rejudge_from.map_or(low, |r| low.min(Frame(r.0.saturating_sub(1)))).max(self.horizon()?))
+    }
+
     /// The tail of the replica's history below its floor (S2 v1.15): entries from it on are kept in memory, down to
     /// the time cap (below it, `entries_spilled` will serve them from disk, P2-8).
     fn keep_from(&mut self, tail: Frame) {
@@ -6766,6 +6772,24 @@ impl EntrySource for Node {
 }
 
 impl Agreement for Node {
+    fn passes_messages_on(&self) -> Vec<(MemberKey, MemberKey)> {
+        self.relay_subs.iter().flat_map(|(from, to)| to.iter().map(|t| (*from, *t))).collect()
+    }
+
+    fn holders_of_mine(&self, chain: ChainId, seq: u64) -> Vec<MemberKey> {
+        const HERE_NS: i64 = 3_000_000_000;
+        let key = ChainKey { author: self.me, chain };
+        let holds = |m: &&MemberKey| self.receipts.get(*m).and_then(|r| r.get(&key)).is_some_and(|s| *s >= seq);
+        // A receipt outlives its member's link: one that has dropped since can't pass anything on.
+        self.cfg
+            .members
+            .iter()
+            .filter(|m| **m != self.me && self.silent_ns(m) < HERE_NS)
+            .filter(holds)
+            .copied()
+            .collect()
+    }
+
     fn membership_of(&self, key: MemberKey) -> Option<pe_seams::KnownMembership> {
         let next = self.announced.get(&key).map_or(Frame(0), |(next, _, _)| (*next).min(self.stamp_cap()));
         let known = pe_seams::KnownMembership { opened: self.fold.opening(&key), next };
@@ -7399,7 +7423,28 @@ impl Agreement for Node {
         out
     }
 
+    fn counts(&self) -> AgreeCounts {
+        AgreeCounts {
+            recasts: self.recasts,
+            spill_misses: self.spill_misses.get(),
+            defer_store_broken: self.defer_store.as_ref().is_some_and(|st| st.broken()),
+            defer_files_leaked: self.defer_store.as_ref().map_or(0, |st| st.leaked()),
+            range_answers_above: self.range_above,
+            sig_own_off_grid: self.sigs.own_off_grid(),
+            rebased: self.rebased,
+        }
+    }
+
     fn stats(&self) -> AgreeStats {
+        let AgreeCounts {
+            recasts,
+            spill_misses,
+            defer_store_broken,
+            defer_files_leaked,
+            range_answers_above,
+            sig_own_off_grid,
+            rebased,
+        } = self.counts();
         AgreeStats {
             members: self.cfg.members.len(),
             quorum: pe_seams::agree::quorum(self.cfg.members.len()),
@@ -7409,14 +7454,14 @@ impl Agreement for Node {
             unconfirmed_since: None,
             pending_entries: self.predicted.values().map(|v| v.len()).sum(),
             view: 0,
-            recasts: self.recasts,
+            recasts,
             implausible: self.implausible.values().sum(),
-            spill_misses: self.spill_misses.get(),
-            defer_store_broken: self.defer_store.as_ref().is_some_and(|st| st.broken()),
-            defer_files_leaked: self.defer_store.as_ref().map_or(0, |st| st.leaked()),
-            range_answers_above: self.range_above,
+            spill_misses,
+            defer_store_broken,
+            defer_files_leaked,
+            range_answers_above,
             answers_held: self.answers_held,
-            sig_own_off_grid: self.sigs.own_off_grid(),
+            sig_own_off_grid,
             receive_decode_ns: self.receive_times.decode,
             receive_entries_ns: self.receive_times.entries,
             receive_deferred_ns: self.receive_times.deferred,
@@ -7429,7 +7474,7 @@ impl Agreement for Node {
             below_floor: self.below_floor,
             range_capped: self.range_capped,
             range_jobs: self.range_jobs.values().map(|q| q.len()).sum(),
-            rebased: self.rebased,
+            rebased,
             index_entries: self.by_ref.len()
                 + self.arrived.len()
                 + self.by_seq.values().map(|m| m.len()).sum::<usize>(),

@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/unlinked.rs b/crates/pe-app/src/unlinked.rs
+index aeeec6604d753b86d863d7c93d767241140864cc..80535c5b0bdd0de3dbac8930f2d509c18c5ce8c4 100644
+--- a/crates/pe-app/src/unlinked.rs
++++ b/crates/pe-app/src/unlinked.rs
+@@ -93,7 +93,7 @@ impl Pair {
+     fn look(&mut self, passing: bool, linked: bool, now: HostTime) -> bool {
+         let long = |since: &mut Option<HostTime>, s: f64| now.secs_since(*since.get_or_insert(now)) >= s;
+         if !linked {
+-            (self.connected, self.quiet) = (false, None);
++            self.quiet = None;
+         }
+         if passing {
+             self.quiet = None;

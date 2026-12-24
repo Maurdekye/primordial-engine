@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/desync_choice.rs b/crates/pe-app/src/desync_choice.rs
+index 45ccb194875b34ef7b3ebab72ff85321ad562ea1..e6634575a396475ff4d95248ef13ad1de573ed85 100644
+--- a/crates/pe-app/src/desync_choice.rs
++++ b/crates/pe-app/src/desync_choice.rs
+@@ -177,7 +177,7 @@ impl Tracker {
+         let mut notices = Vec::new();
+         let shown = seen.clone().shown();
+         // Whoever dropped takes nothing any more. If they come back and take again, they are seen anew.
+-        self.takers_seen.retain(|k| !seen.gone.contains(k) && !self.prev_gone.contains(k));
++        
+         // Members who took this machine's world and are back in step (they left `with`).
+         for k in self.prev_with.iter().filter(|k| !seen.with.contains(k)) {
+             if self.takers_seen.remove(k) {

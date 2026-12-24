@@ -5,28 +5,36 @@
 //! at a time, then in length, while it still fails the same way. The result is small enough to read, and it is the
 //! regression scenario.
 //!
-//! This is the generator's M0 form, over [`crate::mock::LockstepNode`] and its faults: silences, partitions and
-//! adversary garbage. The Byzantine shapes of the old widening, the GST stabilisation and P5 and P11 checks come with
-//! pe-agree. The mock does not retransmit, so it can only be judged on safety (P1-P4, P6).
+//! It runs over [`SeamNode`]: today's drive loop and `KvSeamReplica`, with the lockstep mock ([`Lockstep`]) or
+//! pe-agree ([`PeAgree`]) behind S3. The faults are silences, partitions and an adversary's garbage: bytes that don't
+//! decode, and entries in the name of a member that never signed them. A silence drops what a node sends, which no real
+//! link does without an end, so a run is judged on safety only (P1s to P4s, P6, P15s, P16s) and may stop settling.
 
 use std::collections::BTreeMap;
 
+use pe_seams::test_util::{EntryBuilder, TestKeys};
+use pe_seams::{Agreement, Class, SignedEntry, SimRate};
+
 use crate::clock::{MS, Nanos, SEC};
 use crate::kv::{KvReplica, Op, Template};
-use crate::mock;
+use crate::kvrep::{KvSeamReplica, payload};
+use crate::lockstep::{LockstepAgreement, SIG_EVERY};
 use crate::net::{LinkCfg, NodeId, Partition};
 use crate::props::{self, Prop, Violation};
 use crate::rng::{Purpose, below, draw};
-use crate::sim::{NodeFault, NodeUnderTest, Scenario, reference_log, replay, run};
+use crate::seamnode::{SeamNode, agree_config, key_index};
+use crate::sim::{NodeFault, Scenario, judge_settled, reference_log, replay, run};
 
 pub const HZ: u32 = 60;
 pub const OBJECTS: [u128; 4] = [10, 11, 12, 13];
+/// The lockstep mock's marks and pe-agree's cadence.
+const CADENCE_NS: i64 = 100_000_000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Garbage {
     /// Bytes that do not decode.
     Short,
-    /// A well-formed message for `frame`, in the name of `name`, which is not the sender.
+    /// A well-formed entry stamped `frame`, in the name of `name`, signed by the sender.
     ForgedName { name: NodeId, frame: u64, value: i64 },
 }
 
@@ -126,7 +134,13 @@ pub fn generate(seed: u64) -> Schedule {
     Schedule { seed, members, faulty, link, end, items }
 }
 
-pub fn to_scenario(s: &Schedule) -> Scenario {
+/// The members' keys in the run of `s`.
+fn keys(s: &Schedule) -> TestKeys {
+    TestKeys::new(s.seed, s.members.len() as u32)
+}
+
+/// The scenario of `s`, with entries on the wire as `frame_entry` puts them.
+fn to_scenario(s: &Schedule, frame_entry: impl Fn(&SignedEntry) -> Vec<u8>) -> Scenario {
     let mut sc = Scenario::new(s.seed, s.end);
     sc.link = s.link.clone();
     sc.faulty.extend(s.faulty);
@@ -142,10 +156,9 @@ pub fn to_scenario(s: &Schedule) -> Scenario {
             Item::Garbage { from, to, at, kind } => {
                 let (bytes, label) = match kind {
                     Garbage::Short => (vec![0xEE; 7], "short".to_string()),
-                    Garbage::ForgedName { name, frame, value } => (
-                        mock::encode(*name, *frame, &[Op::Set { obj: OBJECTS[0], field: 9, value: *value }]),
-                        format!("in the name of {name}"),
-                    ),
+                    Garbage::ForgedName { name, frame, value } => {
+                        (frame_entry(&forged(&keys(s), *from, *name, *frame, *value)), format!("in the name of {name}"))
+                    }
                 };
                 sc.faults.push(NodeFault::Garbage { from: *from, to: *to, at: *at, bytes, label });
             }
@@ -154,39 +167,108 @@ pub fn to_scenario(s: &Schedule) -> Scenario {
     sc
 }
 
+/// The first entry of a new chain of `name`'s, signed by `from`. A chain of its own, since a copy of a place in
+/// `name`'s real chain that is no longer kept is dropped without a word, by design.
+fn forged(keys: &TestKeys, from: NodeId, name: NodeId, frame: u64, value: i64) -> SignedEntry {
+    let line = pe_seams::LineId::origin();
+    let set = payload(&[Op::Set { obj: OBJECTS[0], field: 9, value }]);
+    let entry = EntryBuilder::on_chain(keys, key_index(keys, name), line, 1).next_unsigned(
+        Class::Edit,
+        pe_seams::Frame(frame),
+        set,
+    );
+    EntryBuilder::new(keys, key_index(keys, from)).sign(entry)
+}
+
 /// What randsched runs a schedule against.
 pub trait Target {
-    type Node: NodeUnderTest;
-    fn nodes(&self, s: &Schedule) -> BTreeMap<NodeId, Self::Node>;
-    fn genesis(&self, s: &Schedule) -> KvReplica;
+    type Agreement: Agreement;
+    /// Node `id` of a session over `keys`, with `replica`.
+    fn node(&self, keys: &TestKeys, id: NodeId, replica: KvSeamReplica) -> SeamNode<Self::Agreement>;
+    /// The message that carries `e`.
+    fn frame_entry(&self, e: &SignedEntry) -> Vec<u8>;
 }
 
 /// The lockstep mock, optionally with its planted bug.
-pub struct MockTarget {
+pub struct Lockstep {
     pub accept_forged_name: bool,
 }
 
-impl Target for MockTarget {
-    type Node = mock::LockstepNode;
-    fn nodes(&self, s: &Schedule) -> BTreeMap<NodeId, mock::LockstepNode> {
-        s.members
-            .iter()
-            .map(|&m| {
-                let mut node = mock::LockstepNode::new(m, &s.members, &Template::AllAdmin, &OBJECTS, HZ);
-                node.accept_forged_name = self.accept_forged_name;
-                (m, node)
-            })
-            .collect()
+impl Target for Lockstep {
+    type Agreement = LockstepAgreement;
+    fn node(&self, keys: &TestKeys, id: NodeId, replica: KvSeamReplica) -> SeamNode<LockstepAgreement> {
+        let mut node = SeamNode::lockstep_over(keys, id, replica, rate(), CADENCE_NS);
+        node.agree.accept_forged_name = self.accept_forged_name;
+        node
     }
-    fn genesis(&self, s: &Schedule) -> KvReplica {
-        KvReplica::new(&s.members, &Template::AllAdmin, &OBJECTS)
+    fn frame_entry(&self, e: &SignedEntry) -> Vec<u8> {
+        LockstepAgreement::entry_message(e)
     }
 }
 
-/// Runs one schedule and returns its safety violations (P1-P4, P6).
+/// pe-agree, at its defaults but for the mock's signature interval, so a run of a few seconds signs often enough.
+/// Optionally with a planted bug in the first member's world.
+pub struct PeAgree {
+    pub first_adds_wrong: bool,
+}
+
+impl Target for PeAgree {
+    type Agreement = pe_agree::Node;
+    fn node(&self, keys: &TestKeys, id: NodeId, replica: KvSeamReplica) -> SeamNode<pe_agree::Node> {
+        let mut cfg = agree_config(keys, CADENCE_NS);
+        cfg.sig_every = SIG_EVERY;
+        let replica = if self.first_adds_wrong && id == 1 { replica.adding_wrong() } else { replica };
+        SeamNode::agree_over(keys, id, cfg, replica, rate())
+    }
+    fn frame_entry(&self, e: &SignedEntry) -> Vec<u8> {
+        pe_agree::codec::encode(&pe_agree::codec::Wire::Entries(vec![e.clone()]))
+    }
+}
+
+fn rate() -> SimRate {
+    SimRate::new(HZ).unwrap_or_default()
+}
+
+/// One schedule's outcome.
+pub struct Outcome {
+    pub violations: Vec<Violation>,
+    /// How many signed roots P2s held to the replay at frames above the first served entry: 0 if no entry was served. The
+    /// roots before it are of a world that nobody has touched, and prove nothing.
+    pub compared: usize,
+    /// Whether every input was served, and a root above the last of them was held to the replay.
+    pub to_the_end: bool,
+    /// The adversary's invalid inputs that were delivered.
+    pub delivered: usize,
+}
+
+/// Runs one schedule and judges it by every default property.
+pub fn outcome<T: Target>(t: &T, s: &Schedule) -> Outcome {
+    let keys = keys(s);
+    let nodes: BTreeMap<_, _> = (s.members.iter())
+        .map(|&id| {
+            let replica = KvSeamReplica::new(keys.sorted_keys(), &Template::AllAdmin, &OBJECTS);
+            (id, t.node(&keys, id, replica))
+        })
+        .collect();
+    let r = run(&to_scenario(s, |e| t.frame_entry(e)), nodes);
+    let genesis = KvReplica::new(&s.members, &Template::AllAdmin, &OBJECTS);
+    let log = reference_log(&r);
+    let roots = replay(genesis.clone(), &log);
+    let above = |f: Option<u64>| f.map_or(0, |f| props::p2s_compared(&r.trace, &roots, f));
+    let served = || log.iter().filter(|(_, entries)| !entries.is_empty());
+    let inputs = s.items.iter().filter(|i| matches!(i, Item::Input { .. })).count();
+    let all = served().map(|(_, entries)| entries.len()).sum::<usize>() == inputs;
+    Outcome {
+        compared: above(served().map(|(f, _)| *f).min()),
+        to_the_end: all && above(served().map(|(f, _)| *f).max()) > 0,
+        delivered: r.trace.invalid_inputs.len(),
+        violations: judge_settled(&r, genesis, SIG_EVERY),
+    }
+}
+
+/// [`outcome`]'s violations.
 pub fn evaluate<T: Target>(t: &T, s: &Schedule) -> Vec<Violation> {
-    let r = run(&to_scenario(s), t.nodes(s));
-    props::defaults(&r.trace, &replay(t.genesis(s), &reference_log(&r)))
+    outcome(t, s).violations
 }
 
 /// The properties a set of violations breaks, sorted and without repeats.

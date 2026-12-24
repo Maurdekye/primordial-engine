@@ -385,6 +385,7 @@ Reads one snapshot. `Query`:
     inside it, at any depth, but not the object itself);
   - `{"all": [ ... ]}`, the conjunction.
   Omitted: the root's children.
+- `include_disabled` (default false; S6 v1.26): also what is switched off. See "What is switched off" below.
 - `fields`: component names, or `Component.field`. Omitted: id, name, parent, version and the list of component
   types only. Named: those, with the list of types still given, so a reader always sees every component an object
   has (F6 of the M1 redo). `"*"` returns everything, its components' names as keys.
@@ -393,6 +394,12 @@ Reads one snapshot. `Query`:
 - `limit` (default 50, at most 256) and `cursor`. A result cut by the limit carries `more`, a cursor for the next page.
   Over `child_of`, pages follow the children's order, which serves the inspector's paged hierarchy (inspector.md 7,
   ask 1).
+- **All pages of a list are of one state,** the first page's, whatever a rollback has corrected since; `frame` names
+  it. pe-api keeps that state itself (`crate::pages`) for 60 s from the last page, for at most 4 lists per connection.
+  One more, and one read to its end goes first, then one of which only the first page was asked for, then the one asked
+  for longest ago. After that the cursor is refused as `snapshot_gone`, as another connection's is, and the query starts
+  again. pe-app's own snapshots (9.1) don't do for this: with two players, not one of 62 frames read within a second
+  was left when asked for again (@harness-eng, 2026-12-24, v0.3.0's game).
 - **A page's size cap** (S6 v1.11; agent tooling of the M1 recordings, where `fields: ["*"]` on the pit gave 312
   and 619 KB, over Claude Code's limit for one tool result, so the harness saved it to a file the agent never read or
   had to parse): a page holds at most 48 KB of objects (`PAGE_BYTES`). One cut by size ends early, carries `more`,
@@ -403,6 +410,23 @@ Reads one snapshot. `Query`:
   default `"world_origin"`) and a page of `objects` as `{id, name}` (`limit` default and most 1000, under the same
   byte cap, with `more`).
 - `count_only: true` returns the count and no objects.
+- **What is switched off** (world-model.md 3.2c; the user, 2026-12-24, verbatim: "when referencing objects directly, being
+  switched off shouldnt prevent them from being read or manipulated. when listing the children of an object, whether or
+  not switched off objects appear depends on an optional "include disabled" parameter thats off by default. for most
+  operations like this, include such a parameter"):
+  - **Lists and searches leave it out** unless `include_disabled` is true: the root's children, every selector, paths with
+    `*`, inlined `children`, counts and summaries. An object under one that is off counts as off, so a list of the
+    children of an object that is off is empty.
+  - **Components count like objects.** `has` doesn't find one that is off, and `types`, `"*"` and a summary's `types`
+    leave it out. A script's component is off as well where the script's own mark on the object is.
+  - **What is named directly is always there,** read and changed as if it were on: an id, a path without `*`, a component
+    named in `fields`.
+  - An object that is off says so (`off: true`), and `off_components` always names its components that are off by
+    themselves, though the other lists leave them out: an agent that saw no light would add one. The refusal of such an
+    `add` (5.3) says that the component is there, switched off.
+  - The `where` of an op (5.3), of `watch` (5.4) and of `history` (5.5) goes by the same rule, each with its own
+    `include_disabled`. Scripts have the same parameter under the same name (logic.md).
+  - The inspector asks for everything, and so does a clear, which must leave nothing unseen behind.
 
 The result: `frame`, `settled_frame`, `objects` (each with `id`, `name`, `parent`, `version`, `creator`, `held_by` if
 held, `protected_by` if protected, and the `components` asked for), and `more`. Every version returned enters the
@@ -691,7 +715,8 @@ sends nothing. It does not step physics or logic: what a new body then does is a
 
 A change feed with a cursor. `Filter`:
 - `where`: a selector, as in a query, narrowing everything below to those objects. It is matched once per call
-  against the newest snapshot, so an object deleted before the call is named by its id [I]. With ids, a filter costs a lookup
+  against the newest snapshot, so an object deleted before the call is named by its id [I], and one switched off since
+  the last call is no longer selected: name its id, or set `include_disabled`. With ids, a filter costs a lookup
   per change, so an inspector may keep one open per selected object (inspector.md 7, ask 2).
 - `changes`: edits by anyone: `{change, by, producer, label, frame, settled, created: [...], deleted: [...],
   reparented: [...], set: [{id, field, value?}]}`. Values are included only for fields `fields` names, or 500
@@ -712,7 +737,9 @@ A change feed with a cursor. `Filter`:
   (`catching_up`, whatever `sync` says of a pair) and being back (`caught_up`, which also comes the first time it catches
   up, however soon), the newest settled frame when it moves (the `settled` event), the
   replica's health when it changes (`health_changed`, 5.1), `scripts_not_running` `{count}` when `session`'s list of that
-  name changes in a script or a reason (5.1; the list says which and why; `count` 0: every script runs here again), and
+  name changes in a script or a reason (5.1; the list says which and why; `count` 0: every script runs here again; for a
+  saved script that waits to be started, only when it comes onto the list, is given up or leaves it, not when only what
+  it waits for changes), and
   `corrections_unlisted` `{from, to, repaired_at}`
   when a repair re-stepped frames below the window whose verdicts are compared (5.1): verdicts in `[from, to)` may
   have changed and aren't itemised. Each change still tracked with a step there comes once in `mine` as `unknown`
@@ -746,7 +773,8 @@ Behaviour:
 
 ### 5.5 `history` and `revert`
 
-- `history` lists changes, newest first: `{change, by, producer, label, frame, settled, status, summary}`. The `summary`
+- `history` lists changes, newest first: `{change, by, producer, label, frame, settled, status, summary}`. What hands do
+  (a grab, a push) is an input, not a change, and isn't listed. The `summary`
   is engine-written ("Created Red cube under Table"; capped). Filters: objects (and optionally their subtrees), member,
   producer kind, a frame range, the caller's own. Paged by cursor. An object that is gone is named by its id, as in
   `watch`.
@@ -1148,6 +1176,8 @@ Rules, agreed with @ballpit-viz (WS-render writes them into pe-render's spec):
   above that frame go too. Otherwise `at`
   could answer a state the replica replaced. Until a fresh snapshot is kept, `at` for the dropped frames answers
   `snapshot_gone`.
+  **With several players that's nearly always,** since a rollback comes every few frames. `at: "settled"` is the way to
+  read a state that stays.
 - **A status can be ahead of `settled`'s state.** A change reads `settled` once the settled frame is past its stamp
   (5.3.2), and the settled state may be a few frames older. Whoever reads `at: "settled"` for a change just told settled
   compares the frames: the change is in it once the result's `frame` is above the change's. One exception: an action that
@@ -1160,9 +1190,12 @@ Rules, agreed with @ballpit-viz (WS-render writes them into pe-render's spec):
   pe-app hands to the change log before the view's records (`ChangeLog::unlisted`): the coarse tell of 5.4.
 - The change stream behind `watch` and the history index are built from the change records. The stream keeps the
   last 60 s or 100,000 items, whichever is less; history keeps the session's changes within a memory cap (parameters)
-  [I]: `ChangeLog` holds up to 10,000 entries, and pe-app keeps each edit's decoded contents (`WorldSource::edit`)
-  as long as `ChangeLog` holds the entry, oldest dropped first, up to 10,000 entries and 64 MiB of payloads [I]
-  (app.md 3.1). Past either cap, history describes an older change without its contents.
+  [I]: `ChangeLog` holds up to 10,000 entries of each kind, so that none pushes out another: this machine's own
+  changes from their receipt on, everybody else's changes, and players' inputs. A change's author therefore learns its
+  fate after an outage of minutes, though two players' hands alone make about 120 entries a second. Past a kind's
+  limit its settled entries go first, then its oldest. pe-app keeps each edit's decoded contents (`WorldSource::edit`),
+  oldest dropped first, up to 10,000 entries and 64 MiB of payloads [I] (app.md 3.1). Past either cap, history
+  describes an older change without its contents.
 
 ### 9.2 The path of one `apply`
 
@@ -1515,6 +1548,8 @@ advice):
     `CatchingUp` and `CaughtUp` now, which S6 had from the start and nothing ever sent.
   - **S6 v1.23** (an object's look, solid shape and movement as components of their own; @world-model's design):
     `Outcome.notes: Vec<String>`, left out when empty (5.3.2).
+  - **S6 v1.26** (the user's ruling on what is switched off, 2026-12-24): `include_disabled` on `Query`, `Target`, `Filter`
+    and `HistoryQuery`, and `ObjectView.off` and `.off_components` (5.2).
 
 ## 12. Open points, and whose they are
 

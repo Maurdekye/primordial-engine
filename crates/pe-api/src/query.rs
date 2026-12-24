@@ -236,10 +236,20 @@ fn ordered(v: Vec<ObjectId>) -> (BTreeSet<ObjectId>, Vec<ObjectId>) {
     (set, v)
 }
 
-fn compile<'a>(snap: &dyn Snapshot, s: &'a Selector, b: &Budget) -> Compiled<'a> {
+/// Whether a path is a search: with `*` in it, it lists what is there rather than naming one thing.
+fn searches(path: &str) -> bool {
+    path.starts_with('/') && path.split('/').any(|s| s == "*" || s == "**")
+}
+
+/// The selector, resolved. `named` gets the objects it names directly, by an id or a path that doesn't search: those are
+/// there whether they are switched off or not (api.md 5.2).
+fn compile<'a>(snap: &dyn Snapshot, s: &'a Selector, b: &Budget, named: &mut BTreeSet<ObjectId>) -> Compiled<'a> {
     match s {
         Selector::Id(r) => {
             let (s, v) = ordered(refs_to_ids(snap, r, b));
+            if !searches(&r.0) {
+                named.extend(&s);
+            }
             Compiled::Set(s, v)
         }
         Selector::Ids(rs) => {
@@ -248,13 +258,20 @@ fn compile<'a>(snap: &dyn Snapshot, s: &'a Selector, b: &Budget) -> Compiled<'a>
                 if b.over() {
                     break;
                 }
-                all.extend(refs_to_ids(snap, r, b));
+                let ids = refs_to_ids(snap, r, b);
+                if !searches(&r.0) {
+                    named.extend(&ids);
+                }
+                all.extend(ids);
             }
             let (s, v) = ordered(all);
             Compiled::Set(s, v)
         }
         Selector::Path(p) => {
             let (s, v) = ordered(walk_path_in(snap, p, b));
+            if !searches(p) {
+                named.extend(&s);
+            }
             Compiled::Set(s, v)
         }
         Selector::Name(n) => Compiled::Name(n),
@@ -275,20 +292,20 @@ fn compile<'a>(snap: &dyn Snapshot, s: &'a Selector, b: &Budget) -> Compiled<'a>
             let (s, v) = ordered(subtree_below(snap, &refs_to_ids(snap, r, b), b));
             Compiled::Under(s, v)
         }
-        Selector::All(v) => Compiled::All(v.iter().map(|s| compile(snap, s, b)).collect()),
+        Selector::All(v) => Compiled::All(v.iter().map(|s| compile(snap, s, b, named)).collect()),
     }
 }
 
 impl Compiled<'_> {
-    fn matches(&self, snap: &dyn Snapshot, id: ObjectId, info: &ObjInfo) -> bool {
+    fn matches(&self, snap: &dyn Snapshot, id: ObjectId, info: &ObjInfo, disabled: bool) -> bool {
         match self {
             Compiled::Set(ids, _) | Compiled::Under(ids, _) => ids.contains(&id),
             Compiled::Name(n) => info.name == *n,
             Compiled::NameLike(n) => info.name.to_lowercase().contains(n.as_str()),
-            Compiled::Has(t) => snap.has(info, t),
+            Compiled::Has(t) => snap.has(info, t, disabled),
             Compiled::Near(of, within) => snap.distance(id, of).is_some_and(|d| d <= *within),
             Compiled::ChildOf(parents, _) => info.parent.is_some_and(|p| parents.contains(&p)),
-            Compiled::All(v) => v.iter().all(|c| c.matches(snap, id, info)),
+            Compiled::All(v) => v.iter().all(|c| c.matches(snap, id, info, disabled)),
         }
     }
 
@@ -309,8 +326,9 @@ impl Compiled<'_> {
 /// its whole subtree each time; to test many objects use `select`, and a caller testing objects one by one (a watch
 /// filter per changed object) should keep one compiled selector instead.
 pub fn matches(snap: &dyn Snapshot, id: ObjectId, s: &Selector) -> bool {
-    let b = Budget::unlimited();
-    snap.info(id).is_some_and(|info| compile(snap, s, &b).matches(snap, id, &info))
+    let (b, mut named) = (Budget::unlimited(), BTreeSet::new());
+    let c = compile(snap, s, &b, &mut named);
+    (named.contains(&id) || !snap.off(id)) && snap.info(id).is_some_and(|info| c.matches(snap, id, &info, false))
 }
 
 /// The objects a selector selects, in a stable order: a narrow candidate set where the selector gives one, else
@@ -318,15 +336,24 @@ pub fn matches(snap: &dyn Snapshot, id: ObjectId, s: &Selector) -> bool {
 /// and subtrees are resolved once per call. Unbounded; callers serving a request use `select_in`.
 pub fn select(snap: &dyn Snapshot, s: Option<&Selector>) -> Vec<ObjectId> {
     match s {
-        None => snap.roots(),
-        Some(s) => select_in(snap, s, &Budget::unlimited()),
+        None => roots(snap, false),
+        Some(s) => select_in(snap, s, false, &Budget::unlimited()),
     }
+}
+
+/// The root objects a query lists: those that are on, or all with `disabled`.
+fn roots(snap: &dyn Snapshot, disabled: bool) -> Vec<ObjectId> {
+    snap.roots().into_iter().filter(|r| disabled || !snap.off(*r)).collect()
 }
 
 /// `select`, charging every walk and every candidate examined to `b`. When `b` is spent the result is meaningless
 /// (empty or partial); the caller refuses with `too_large`.
-pub fn select_in(snap: &dyn Snapshot, s: &Selector, b: &Budget) -> Vec<ObjectId> {
-    let c = compile(snap, s, b);
+///
+/// What is switched off is left out, objects and components, unless `disabled` asks for it too (api.md 5.2; the user,
+/// 2026-12-24) or the selector names the object directly.
+pub fn select_in(snap: &dyn Snapshot, s: &Selector, disabled: bool, b: &Budget) -> Vec<ObjectId> {
+    let mut named = BTreeSet::new();
+    let c = compile(snap, s, b, &mut named);
     if b.over() {
         return vec![];
     }
@@ -334,18 +361,22 @@ pub fn select_in(snap: &dyn Snapshot, s: &Selector, b: &Budget) -> Vec<ObjectId>
     if !b.charge(candidates.len()) {
         return vec![];
     }
-    candidates.into_iter().filter(|id| snap.info(*id).is_some_and(|info| c.matches(snap, *id, &info))).collect()
+    let hit = |id: &ObjectId| {
+        snap.info(*id).is_some_and(|info| c.matches(snap, *id, &info, disabled))
+            && (disabled || named.contains(id) || !snap.off(*id))
+    };
+    candidates.into_iter().filter(hit).collect()
 }
 
 /// What a `where` of `watch` or `history` selects: [`select_in`] of the newest snapshot, and every object it names by its
 /// id. Those tell of changes, and one of them may be that the object is gone (api.md 5.4).
-pub fn select_named(snap: &dyn Snapshot, s: &Selector, b: &Budget) -> HashSet<ObjectId> {
+pub fn select_named(snap: &dyn Snapshot, s: &Selector, disabled: bool, b: &Budget) -> HashSet<ObjectId> {
     let named: &[ObjRef] = match s {
         Selector::Id(r) => std::slice::from_ref(r),
         Selector::Ids(rs) => rs,
         _ => &[],
     };
-    select_in(snap, s, b).into_iter().chain(named.iter().filter_map(|r| ObjectId::parse(&r.0))).collect()
+    select_in(snap, s, disabled, b).into_iter().chain(named.iter().filter_map(|r| ObjectId::parse(&r.0))).collect()
 }
 
 fn page_cursor(frame: u64, offset: usize) -> Cursor {
@@ -357,11 +388,30 @@ fn parse_page(c: &Cursor) -> Option<(u64, usize)> {
     Some((f.parse().ok()?, o.parse().ok()?))
 }
 
+/// The cursor `more` of list `key` ([`crate::pages`]).
+pub fn cursor_of(more: &Cursor, key: u64) -> Cursor {
+    Cursor(format!("{}@{key}", more.0))
+}
+
+/// The inverse of [`cursor_of`]: the plain cursor and the list's key.
+pub fn list_of(c: &Cursor) -> Option<(Cursor, u64)> {
+    let (more, key) = c.0.rsplit_once('@')?;
+    Some((Cursor(more.into()), key.parse().ok()?))
+}
+
 /// Picks the snapshot a query reads: the cursor's frame when paging (so pages are consistent), else `at`.
-pub fn pick(src: &dyn SnapshotSource, at: At, cursor: Option<&Cursor>) -> Result<(Arc<dyn Snapshot>, usize), ApiError> {
+pub fn pick<S: SnapshotSource>(src: &S, at: At, cursor: Option<&Cursor>) -> Result<(S::World, usize), ApiError> {
     let gone = |f: u64| {
-        let mut e = ApiError::new(ErrorCode::SnapshotGone, format!("frame {f} is no longer retained; query again"));
-        e.field = Some(if cursor.is_some() { "cursor".into() } else { "at".into() });
+        let (field, why) = match cursor {
+            Some(_) => {
+                let (s, n) = (crate::pages::KEEP.as_secs(), crate::pages::LISTS);
+                ("cursor", format!(" (a list is kept for {s} s after its last page, and {n} lists per connection)"))
+            }
+            None => ("at", String::new()),
+        };
+        let mut e =
+            ApiError::new(ErrorCode::SnapshotGone, format!("frame {f} is no longer retained{why}; query again"));
+        e.field = Some(field.into());
         e
     };
     if let Some(c) = cursor {
@@ -409,6 +459,8 @@ struct Builder<'a> {
     snap: &'a dyn Snapshot,
     proj: Projection,
     frame: ObjRef,
+    /// Lists what is switched off too: children, and the components of an object.
+    disabled: bool,
     inlined: usize,
     seen: Vec<(ObjectId, Version)>,
 }
@@ -419,10 +471,11 @@ impl Builder<'_> {
         self.seen.push((id, info.version.clone()));
         let mut components = BTreeMap::new();
         let mut types = vec![];
+        let listed: Vec<String> = listed(&info, self.disabled).cloned().collect();
         match &self.proj {
-            Projection::TypesOnly => types = info.types.clone(),
+            Projection::TypesOnly => types = listed,
             Projection::All => {
-                for t in &info.types {
+                for t in &listed {
                     if let Some(f) = self.snap.fields(id, t, &self.frame) {
                         components.insert(t.clone(), f);
                     }
@@ -432,7 +485,7 @@ impl Builder<'_> {
                 // The object's types too, so a reader naming some fields still sees every component the object has
                 // (F6 of the M1 redo: an agent that asked for Name, Shape and Appearance never saw the Lamp's Light,
                 // and its `add Light` replaced it). `*` names them all as keys already.
-                types = info.types.clone();
+                types = listed;
                 for (c, want) in m {
                     // The snapshot resolves `c` on this object (a script's component by its attached scripts); an
                     // ambiguous bare name reads every match, keyed by full form (api.md 4.3).
@@ -450,6 +503,9 @@ impl Builder<'_> {
         let mut children = vec![];
         if depth > 0 {
             for c in self.snap.children(id) {
+                if !self.disabled && self.snap.off(c) {
+                    continue;
+                }
                 self.inlined += 1;
                 if self.inlined > INLINE_MAX {
                     return Err(ApiError::arg(
@@ -464,6 +520,9 @@ impl Builder<'_> {
         }
         Ok(Some(ObjectView {
             id,
+            off: self.snap.off(id),
+            // Also those left out above: an agent that saw no light would add one.
+            off_components: info.off_types,
             name: info.name,
             parent: info.parent,
             version: info.version,
@@ -479,6 +538,11 @@ impl Builder<'_> {
     }
 }
 
+/// The component types of an object that a list of them shows.
+fn listed(info: &ObjInfo, disabled: bool) -> impl Iterator<Item = &String> {
+    info.types.iter().filter(move |t| disabled || !info.off_types.contains(t))
+}
+
 /// Runs a query over a snapshot already picked (`pick`), from `offset`. Returns the result and every
 /// (object, version) it reported, for the connection's table of versions seen (api.md 4.2).
 pub fn run(snap: &dyn Snapshot, q: &Query, offset: usize) -> Result<(QueryResult, Vec<(ObjectId, Version)>), ApiError> {
@@ -489,8 +553,8 @@ pub fn run(snap: &dyn Snapshot, q: &Query, offset: usize) -> Result<(QueryResult
     }
     let budget = Budget::default();
     let ids = match q.select.as_ref() {
-        None => snap.roots(),
-        Some(s) => select_in(snap, s, &budget),
+        None => roots(snap, q.include_disabled),
+        Some(s) => select_in(snap, s, q.include_disabled, &budget),
     };
     if budget.over() {
         return Err(ApiError::arg(
@@ -519,6 +583,7 @@ pub fn run(snap: &dyn Snapshot, q: &Query, offset: usize) -> Result<(QueryResult
         snap,
         proj: projection(q.fields.as_ref()),
         frame: q.frame.clone().unwrap_or_else(|| ObjRef("parent".into())),
+        disabled: q.include_disabled,
         inlined: 0,
         seen: vec![],
     };
@@ -573,7 +638,7 @@ fn summary(snap: &dyn Snapshot, q: &Query, ids: &[ObjectId], offset: usize, limi
     let (mut min, mut max) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
     for id in ids {
         let Some(info) = snap.info(*id) else { continue };
-        for t in &info.types {
+        for t in listed(&info, q.include_disabled) {
             *types.entry(t.clone()).or_default() += 1;
         }
         let at = snap.fields(*id, "Transform", &frame).and_then(|t| offset_of(t.get("position")?));
@@ -655,6 +720,7 @@ pub(crate) mod mem {
                 held_by: None,
                 protected_by: None,
                 types: types.iter().map(|s| s.to_string()).collect(),
+                off_types: vec![],
             };
             let comps = types
                 .iter()
@@ -782,6 +848,7 @@ pub(crate) mod mem {
                 held_by: None,
                 protected_by: None,
                 types: vec!["Transform".into()],
+                off_types: vec![],
             })
         }
         fn children(&self, id: ObjectId) -> Vec<ObjectId> {
@@ -798,14 +865,15 @@ pub(crate) mod mem {
     pub struct Src(pub Vec<Arc<Mem>>);
 
     impl SnapshotSource for Src {
-        fn latest(&self) -> Arc<dyn Snapshot> {
+        type World = Arc<Mem>;
+        fn latest(&self) -> Arc<Mem> {
             self.0.last().unwrap().clone()
         }
-        fn final_(&self) -> Arc<dyn Snapshot> {
+        fn final_(&self) -> Arc<Mem> {
             self.0.first().unwrap().clone()
         }
-        fn at(&self, frame: u64) -> Option<Arc<dyn Snapshot>> {
-            self.0.iter().find(|m| m.frame == frame).map(|m| m.clone() as Arc<dyn Snapshot>)
+        fn at(&self, frame: u64) -> Option<Arc<Mem>> {
+            self.0.iter().find(|m| m.frame == frame).cloned()
         }
     }
 }

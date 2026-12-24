@@ -2942,6 +2942,16 @@ elsewhere.
     `a_world_started_over_names_what_it_lacks_from_before_its_own_start`,
     `a_world_is_not_started_over_while_a_re_run_may_still_bring_some_in`,
     `a_world_with_its_whole_history_is_not_started_over`.
+- **With `at_least`, no state from past the horizon** (@harness-eng's region cases, 2026-12-24). Somebody else's action stamped below
+  it may be on its way here, and whoever began with a state without it could only fetch the history, which a joiner has nothing to
+  put on top of. A joiner asks a second after its `Admit` for a state of about that moment, so with three players and more this
+  hit 8 of 52 cases on slow machines, and the joiner was "out of sync" for some seconds. So the state given lies at or below the
+  horizon; while all from `at_least` on lies above it, the answer is `NotYet`, for two seconds from there at most (`WHOLE_WITHIN`).
+  After that somebody is silent, and the newest is given as before.
+  **Whoever has shown nothing since they were let in doesn't count** (`EntrySource::horizon_but_joining`): a joiner holds the horizon at
+  its own `Admit` until it has a world, and would wait for itself [@design-reviewer].
+  Tests: `whoever_joins_gets_no_state_that_an_action_may_still_come_for`, `whoever_only_joins_does_not_hold_up_the_world_they_wait_for`
+  (pe-agree), `a_third_player_joins_with_every_action_on_its_way` and `a_second_player_joins_without_waiting_for_anybody` (pe-app).
 - **With `at_least`** (fix (a): a joiner's `Admit` stamp), no state below it is served. While the newest grid frame
   at or below the bound is under it, the answer is `HoldAt::NotYet { retry_after_frames }`.
   The same answer applies if both endpoints of the interval from `at_least` through the effective bound
@@ -2950,6 +2960,13 @@ elsewhere.
   applies below the donor's import cut. The donor estimates the frames until the time floor reaches
   the first grid frame strictly above T, using the current on-loop window and a minimum wait of one frame.
   Outstanding jobs can delay release. A request without a lower bound still searches for an earlier state.
+  An ask that ends just below the donor's tail, by less than one slot of the kept policy (10 s), gets `NotYet` as well, with
+  the frames until it reaches it: an ask with `at_least` is made again for a newer frame (every take's is, whatever it is for:
+  `Joiner::ask_up_to`; a join's after 10 s), and the tail stays for a slot.
+  Right after a swap the donor keeps only the copy's newest states, about a second of them, and an ask is about that old.
+  Before, that was `Nothing`, a final refusal, and whoever joined again fetched the history from the start instead. Not where
+  something the donor's world lacks holds the bound, nor with no horizon. Test:
+  `an_ask_just_older_than_what_a_swap_left_is_not_yet_and_fits_when_it_says`.
   `RerunStatus::replaced` (S2 v1.36) names the frames the standing line covers, `a..=b`, for a donor's log
   (@api-eng's swap-wait term); `None` while no swap's line stands. It is the hull of the replaced intervals below.
 - **Replaced intervals** (the shallow-deferral ticket; @engine-architect's and @fable-reviewer's reads, 2026-12-17).

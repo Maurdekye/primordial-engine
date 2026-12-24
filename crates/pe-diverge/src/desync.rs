@@ -426,7 +426,7 @@ impl Diverge {
                     self.fail(1, at, "still desynced after the recheck's swap");
                     self.decide(replica, now);
                 } else if with_donor {
-                    // The world taken went in (in step with a member it came from), but others still differ (a
+                    // The world taken went in (in step with the member it came from), but others still differ (a
                     // three-way split): the rest is decided again, not counted a failed take (@fable-reviewer).
                     ep.step = Step::Decide;
                     ep.refused_takers.clear();
@@ -521,15 +521,17 @@ impl Diverge {
         // A late action this machine knows it couldn't apply fails its self-check at once, whoever is in step with it
         // (@coordinator-opus's rulings, 2026-12-10): the world of a member desynced with it holds the action. Its own
         // images are refused meanwhile (`on_image_ask`), so a group that can't apply it imports nobody's. The same for a
-        // history it gave up: it knows what is wrong, so there is nothing for its player to choose.
+        // history it gave up: it knows what is wrong, so there is nothing for its player to choose. Two that lack the
+        // same can be desynced with each other, so whoever else isn't in step with this machine is asked after them.
         if self.knows_a_lack() {
             if let Some(ep) = self.episode.as_mut().filter(|ep| ep.self_check.is_none()) {
                 ep.self_check = Some(false);
                 self.counters.self_checks += 1;
                 self.counters.self_checks_failed += 1;
             }
-            let peers = self.desynced_peers();
-            return self.take(peers, TakeWhy::Unapplied, now);
+            let mut from = self.desynced_peers();
+            from.extend(self.others_who_may_be_whole());
+            return self.take(from, TakeWhy::Unapplied, now);
         }
         let check = self.episode.as_ref().and_then(|ep| ep.self_check);
         match self.verdict() {
@@ -626,6 +628,20 @@ impl Diverge {
 
     fn desynced_peers(&self) -> Vec<MemberKey> {
         self.episode.as_ref().map(|ep| ep.pairs.keys().copied().collect()).unwrap_or_default()
+    }
+
+    /// The present members with a world of their own that are neither desynced with me nor in step at or above the latest
+    /// `since`: while my world lacks an action, my pair with a member whose world is whole only reads catching up.
+    fn others_who_may_be_whole(&self) -> Vec<MemberKey> {
+        let Some(ep) = self.episode.as_ref() else { return Vec::new() };
+        let low = ep.pairs.values().map(|d| d.since).max().unwrap_or(ep.since);
+        let me = self.me;
+        let in_step = |o: MemberKey| {
+            let of_two = ep.view.iter().find(|p| (p.a, p.b) == (me.min(o), me.max(o))).map(|p| p.state);
+            matches!(of_two, Some(PairState::InStep { at }) if at >= low)
+        };
+        let others = self.members.iter().copied().filter(|o| *o != me && !self.joining.contains(o));
+        others.filter(|o| !ep.pairs.contains_key(o) && !in_step(*o)).collect()
     }
 
     /// Take a world from the first of `from` that serves one (step 2, step 3 after a failed self-check, or a player's
@@ -732,14 +748,15 @@ impl Diverge {
         ok
     }
 
-    /// The driver's history fetch for [`Action::TakeWorld`] ended: `ok` once its re-run swapped in, else every holder
-    /// failed. Taken, the pairs have `t_settle` to compare in step.
-    pub fn world_taken(&mut self, ok: bool, now: HostTime) {
+    /// The driver's history fetch for [`Action::TakeWorld`] ended: with `from`'s world, once its re-run swapped in, or
+    /// with none, every holder having failed. Taken, the pairs have `t_settle` to compare in step.
+    pub fn world_taken(&mut self, from: Option<MemberKey>, now: HostTime) {
         let Some(ep) = self.episode.as_mut() else { return };
         if !matches!(ep.step, Step::Taking { .. }) {
             return;
         }
-        if ok {
+        if let Some(from) = from {
+            ep.took_from = vec![from];
             ep.step = Step::Settling { until: now.plus(self.cfg.t_settle), rung: 2 };
             ep.cure = Some(2);
             self.given_up = None;
@@ -845,8 +862,8 @@ impl Diverge {
         ep.refused_takers.iter().filter(|k| ep.pairs.contains_key(*k)).copied().collect()
     }
 
-    /// The members the episode's world was last asked of ([`Action::TakeWorld`]'s `from`), in order. Empty with no
-    /// episode or no take.
+    /// The members the episode's world was last asked of ([`Action::TakeWorld`]'s `from`), in order, and once it went in the
+    /// one it came from. Empty with no episode or no take.
     pub fn took_from(&self) -> Vec<MemberKey> {
         self.episode.as_ref().map(|ep| ep.took_from.clone()).unwrap_or_default()
     }

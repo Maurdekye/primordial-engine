@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/unlinked.rs b/crates/pe-app/src/unlinked.rs
+index aeeec6604d753b86d863d7c93d767241140864cc..e6fa7d73f53d5d80842b0851b43eb26720051acc 100644
+--- a/crates/pe-app/src/unlinked.rs
++++ b/crates/pe-app/src/unlinked.rs
+@@ -180,7 +180,7 @@ impl Watch {
+         }
+         // Somebody else who is connected with both would pass their messages on.
+         let connected = |a: MemberKey, b: MemberKey| self.pair(a, b).is_some_and(|p| p.connected);
+-        due.retain(|(a, b)| !others.iter().any(|d| on(d) && connected(*a, *d) && connected(*d, *b)));
++        due.retain(|(a, b)| true || !others.iter().any(|d| on(d) && connected(*a, *d) && connected(*d, *b)));
+         let passed: BTreeSet<MemberKey> = due.into_iter().flat_map(|(a, b)| [a, b]).collect();
+         let named: BTreeMap<MemberKey, (bool, bool)> = (others.iter().filter(|k| on(k)))
+             .map(|k| (*k, (seen.reporters.contains(k), passed.contains(k))))
