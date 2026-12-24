@@ -1,0 +1,321 @@
+diff --git a/crates/pe-agree/src/node.rs b/crates/pe-agree/src/node.rs
+index 06e51afe718a8f1e48e25abbf4e5453a05b3f439..956dc9079764e43af42b6c8c977515111629eb86 100644
+--- a/crates/pe-agree/src/node.rs
++++ b/crates/pe-agree/src/node.rs
+@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
+ 
+ use bytes::Bytes;
+ use pe_log::{ChainKey, ChainLog, Inserted, Rejected};
+-use pe_seams::agree::{AgreeEvent, AgreeStats, Agreement, Cut, CutRef, Outgoing, Rebased, SubmitError};
++use pe_seams::agree::{AgreeCounts, AgreeEvent, AgreeStats, Agreement, Cut, CutRef, Outgoing, Rebased, SubmitError};
+ use pe_seams::tie_rank;
+ use pe_seams::{
+     ChainId, Class, EntryRef, EntrySource, Fault, FaultKind, Frame, FrameClock, Hash, Hasher, HostTime, Lane, LineId,
+@@ -7318,7 +7318,28 @@ impl Agreement for Node {
+         out
+     }
+ 
++    fn counts(&self) -> AgreeCounts {
++        AgreeCounts {
++            recasts: self.recasts,
++            spill_misses: self.spill_misses.get(),
++            defer_store_broken: self.defer_store.as_ref().is_some_and(|st| st.broken()),
++            defer_files_leaked: self.defer_store.as_ref().map_or(0, |st| st.leaked()),
++            range_answers_above: self.range_above,
++            sig_own_off_grid: self.sigs.own_off_grid(),
++            rebased: self.rebased,
++        }
++    }
++
+     fn stats(&self) -> AgreeStats {
++        let AgreeCounts {
++            recasts,
++            spill_misses,
++            defer_store_broken,
++            defer_files_leaked,
++            range_answers_above,
++            sig_own_off_grid,
++            rebased,
++        } = self.counts();
+         AgreeStats {
+             members: self.cfg.members.len(),
+             quorum: pe_seams::agree::quorum(self.cfg.members.len()),
+@@ -7328,14 +7349,14 @@ impl Agreement for Node {
+             unconfirmed_since: None,
+             pending_entries: self.predicted.values().map(|v| v.len()).sum(),
+             view: 0,
+-            recasts: self.recasts,
++            recasts,
+             implausible: self.implausible.values().sum(),
+-            spill_misses: self.spill_misses.get(),
+-            defer_store_broken: self.defer_store.as_ref().is_some_and(|st| st.broken()),
+-            defer_files_leaked: self.defer_store.as_ref().map_or(0, |st| st.leaked()),
+-            range_answers_above: self.range_above,
++            spill_misses,
++            defer_store_broken,
++            defer_files_leaked,
++            range_answers_above,
+             answers_held: self.answers_held,
+-            sig_own_off_grid: self.sigs.own_off_grid(),
++            sig_own_off_grid,
+             receive_decode_ns: self.receive_times.decode,
+             receive_entries_ns: self.receive_times.entries,
+             receive_deferred_ns: self.receive_times.deferred,
+@@ -7348,7 +7369,7 @@ impl Agreement for Node {
+             below_floor: self.below_floor,
+             range_capped: self.range_capped,
+             range_jobs: self.range_jobs.values().map(|q| q.len()).sum(),
+-            rebased: self.rebased,
++            rebased,
+             index_entries: self.by_ref.len()
+                 + self.arrived.len()
+                 + self.by_seq.values().map(|m| m.len()).sum::<usize>(),
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index 6e104477cd3a63ee61e9ba225603f83b96efedbe..60e902731ee03c3016d376a374e529295985fd3a 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -3485,7 +3485,7 @@ impl Sim {
+     /// come later and be told of to nobody: the replica can't take it in, and no history would be fetched for it.
+     fn rebase_taken(&mut self, taken: TakenBase, now: HostTime) {
+         let TakenBase { frame, table, heads, nonces } = taken;
+-        let (started, before) = (Instant::now(), self.agree.stats().rebased);
++        let (started, before) = (Instant::now(), self.agree.counts().rebased);
+         if let Err(e) = self.agree.rebase_live(frame, &table, &heads) {
+             crate::out!("history: agreement couldn't start again from the world taken ({e:?})");
+             return;
+@@ -3493,7 +3493,7 @@ impl Sim {
+         let took = phases::since(started);
+         self.stats.take_rebases += 1;
+         self.stats.take_rebase_max_ns = self.stats.take_rebase_max_ns.max(took);
+-        let after = self.agree.stats().rebased;
++        let after = self.agree.counts().rebased;
+         if after.in_place == before.in_place {
+             // (@design-reviewer) The slow way: how often it is taken, and why.
+             crate::out!(
+@@ -5386,7 +5386,7 @@ impl Sim {
+             let admin = self.is_admin(self.local_member());
+             self.notices.extend(notes.into_iter().filter_map(|n| crate::log_notes::line(n, admin)));
+         }
+-        let stats = self.agree.stats();
++        let stats = self.agree.counts();
+         // v0.1.3 P2-2 (@fable-reviewer): a store for waiting entries that failed sheds everything past memory from then
+         // on; said once in the log, not silently.
+         if stats.defer_store_broken && !self.defer_broken_told {
+@@ -6334,7 +6334,7 @@ impl Sim {
+         let part = Instant::now();
+         self.note_rollback(&report.advance, stepped_before, p, now, &events);
+         self.stats.phases.events_rollback_ns += phases::since(part);
+-        self.stats.recasts = self.agree.stats().recasts;
++        self.stats.recasts = self.agree.counts().recasts;
+         self.stats.join_departures = self.net_hook.as_ref().map_or(0, |h| h.join_departures());
+         self.stats.phases.events_ns += lap(&mut mark);
+         self.beat().enter(stall::sim_phase::DIVERGE);
+@@ -6719,7 +6719,8 @@ impl Sim {
+                 sink.tick(rt);
+             }
+         }
+-        let pending = if traced.is_some() { self.agree.stats().pending_entries } else { 0 };
++        let agree = &self.agree;
++        let pending = self.trace.as_mut().map_or(0, |t| t.pending(p, || agree.stats().pending_entries));
+         if let (Some(t), Some(before)) = (self.trace.as_mut(), traced) {
+             let at_end = crate::trace::Tick {
+                 p,
+@@ -7734,6 +7735,23 @@ pub(crate) mod tests {
+         assert_eq!((s.stats().inputs - before, s.stats().inputs_refused), (20, 0), "two hand entries a frame");
+     }
+ 
++    /// Agreement's whole statistics are summed over everything that isn't settled yet: a tenth of the simulation thread's time
++    /// after a few minutes, when each tick read them. So no tick does.
++    #[test]
++    fn no_tick_reads_the_whole_of_agreement_s_statistics() {
++        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
++        let (replica, agree) = (EmptyReplica::new(clock.clone(), Frame(0)), SoloAgreement::new(LineId::origin()));
++        let read = agree.stats_read.clone();
++        let mut s =
++            Sim::new(Box::new(agree), Box::new(replica), clock.clone(), Arc::new(FrameSlot::new()), Budget::new(RATE));
++        for f in 1..=120 {
++            s.tick(clock.host_time_of(Frame(f))).expect("ticked");
++        }
++        assert_eq!((s.stats().ticks, read.load(std::sync::atomic::Ordering::Relaxed)), (120, 0));
++        let _ = s.agree_stats();
++        assert_eq!(read.load(std::sync::atomic::Ordering::Relaxed), 1, "the count counts");
++    }
++
+     /// A wake ticks again within a frame (step 7): that tick takes in messages and re-simulates, but submits no second
+     /// set of hand inputs for the frame, or every wake would add a frame's inputs against the rate budget.
+     #[test]
+diff --git a/crates/pe-app/src/standin.rs b/crates/pe-app/src/standin.rs
+index 53c80249abfd7008577d4cbd726d145d5df09338..bd58d086ecdfcc5af21f381b1768f694da5d52c9 100644
+--- a/crates/pe-app/src/standin.rs
++++ b/crates/pe-app/src/standin.rs
+@@ -6,9 +6,9 @@ use std::sync::Arc;
+ use std::time::Duration;
+ 
+ use pe_seams::{
+-    Advance, AgreeEvent, AgreeStats, Agreement, DomainId, Entry, EntryRef, EntrySource, Fault, Frame, FrameClock,
+-    FrameView, Hash, HostTime, Lane, LineId, MemberKey, Outcome, Outgoing, PeerId, PhysicsImage, Pos, Replica,
+-    RigTransform, Signature, SignedEntry, SimRate, SubmitError, Tree, ViewCounters,
++    Advance, AgreeCounts, AgreeEvent, AgreeStats, Agreement, DomainId, Entry, EntryRef, EntrySource, Fault, Frame,
++    FrameClock, FrameView, Hash, HostTime, Lane, LineId, MemberKey, Outcome, Outgoing, PeerId, PhysicsImage, Pos,
++    Replica, RigTransform, Signature, SignedEntry, SimRate, SubmitError, Tree, ViewCounters,
+ };
+ 
+ /// Agreement with one member and no peers. Its entries are final as soon as they are held, so it never makes a cut
+@@ -32,6 +32,9 @@ pub struct SoloAgreement {
+     /// Tests only: what [`EntrySource::horizon`] answers (none by default, as a member alone has no settled frame).
+     #[cfg(test)]
+     pub(crate) horizon: Arc<std::sync::Mutex<Option<Frame>>>,
++    /// Tests only: how often [`Agreement::stats`] was read.
++    #[cfg(test)]
++    pub(crate) stats_read: Arc<std::sync::atomic::AtomicU32>,
+ }
+ 
+ /// Tests only: what a [`SoloAgreement`] reports next.
+@@ -59,6 +62,8 @@ impl SoloAgreement {
+             #[cfg(test)]
+             script: Arc::default(),
+             #[cfg(test)]
++            stats_read: Arc::default(),
++            #[cfg(test)]
+             horizon: Arc::default(),
+         }
+     }
+@@ -141,7 +146,13 @@ impl Agreement for SoloAgreement {
+         self.script.lock().expect("the script").pairs.clone()
+     }
+ 
++    fn counts(&self) -> AgreeCounts {
++        AgreeCounts::default()
++    }
++
+     fn stats(&self) -> AgreeStats {
++        #[cfg(test)]
++        self.stats_read.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+         AgreeStats::default()
+     }
+ 
+diff --git a/crates/pe-app/src/trace.rs b/crates/pe-app/src/trace.rs
+index b5d2a6f9f5d1fb6d9bb8548b8d2730e241649073..eaa4216b4db65d53fc5f6b0d620c342f1b60711d 100644
+--- a/crates/pe-app/src/trace.rs
++++ b/crates/pe-app/src/trace.rs
+@@ -19,8 +19,8 @@
+ //!   arrived, so a frame short of another member's entries is one this machine hadn't admitted by then: deferred at
+ //!   its pending cap (agreement.md 3), fetched late or never sent. The trace can't tell late from never: a deferred
+ //!   entry admitted later is applied by a rollback and never counted. An author whose entries this machine defers
+-//!   drops to 0 here while its own `inputs` go on. `pending` is agreement's entries pending finality at the second's
+-//!   end. `others_late_max_ms` is the largest receive lateness among the entries counted that second: how long after
++//!   drops to 0 here while its own `inputs` go on. `pending` is agreement's entries pending finality in the second's
++//!   last quarter. `others_late_max_ms` is the largest receive lateness among the entries counted that second: how long after
+ //!   its stamp's time an entry reached this machine (pe-net's receive time; negative: before it, stamped ahead), `-`
+ //!   for none. It leaves out the author's stamp-ahead lead, which this machine doesn't know, so an action's latency is
+ //!   it plus that lead, and it carries the two machines' clock-sync error (@diverge-eng, for
+@@ -117,7 +117,7 @@ pub struct Tick {
+     /// The other members' entries agreement held, by class (`Class` as an index: Input, Edit, Governance, Protocol), at
+     /// the frames that became final or a second old in this tick, whichever came first. Not a running total.
+     pub others: [u64; 4],
+-    /// Agreement's entries pending finality at the tick's end (`AgreeStats::pending_entries`).
++    /// Agreement's entries pending finality (`AgreeStats::pending_entries`), as [`TickTrace::pending`] last read them.
+     pub pending: usize,
+     /// The largest receive lateness among the entries in `others`, in ns: arrival (`EntrySource::arrived_at`, pe-net's
+     /// receive time) less its stamp's host time; `None` when none was counted or none has an arrival time.
+@@ -178,6 +178,8 @@ pub struct TickTrace {
+     last: Option<Tick>,
+     /// The loop's work after the last tick, and when its wait was to end ([`TickTrace::wait`]).
+     wait: Option<(u64, HostTime)>,
++    /// What [`TickTrace::pending`] read last, and in which quarter of a second.
++    pending: Option<(u64, usize)>,
+ }
+ 
+ impl TickTrace {
+@@ -212,9 +214,20 @@ impl TickTrace {
+             sums: Second::default(),
+             last: None,
+             wait: None,
++            pending: None,
+         })
+     }
+ 
++    /// Agreement's pending entries for the tick at `p`: read four times a second, since agreement goes over every frame that
++    /// isn't settled yet to count them, and a trace shouldn't slow down what it measures.
++    pub fn pending(&mut self, p: Frame, read: impl FnOnce() -> usize) -> usize {
++        let quarter = p.0 * 4 / self.rate_hz;
++        match self.pending {
++            Some((at, n)) if at == quarter => n,
++            _ => self.pending.insert((quarter, read())).1,
++        }
++    }
++
+     /// The loop after a tick that ended at `tick_end`: it starts its wait at `from`, for the next tick due at `due`.
+     /// A wait that would end before it starts doesn't happen, so the next tick is late only past the later of the two.
+     pub fn wait(&mut self, tick_end: HostTime, from: HostTime, due: HostTime) {
+diff --git a/crates/pe-seams/src/agree.rs b/crates/pe-seams/src/agree.rs
+index e2babb9b4858118924ad5ae58f78df09a75d8ab6..4db03057e69069dd3ba9fd980df7b1e327383bac 100644
+--- a/crates/pe-seams/src/agree.rs
++++ b/crates/pe-seams/src/agree.rs
+@@ -609,6 +609,33 @@ pub struct AgreeStats {
+     pub disk_io: DiskIo,
+ }
+ 
++/// The few numbers of [`AgreeStats`] that the driver reads every tick ([`Agreement::counts`]). The source keeps each of
++/// them anyway, so reading them costs the same however much the session's last minutes hold.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct AgreeCounts {
++    pub recasts: u64,
++    pub spill_misses: u64,
++    pub defer_store_broken: bool,
++    pub defer_files_leaked: u64,
++    pub range_answers_above: u64,
++    pub sig_own_off_grid: u64,
++    pub rebased: Rebased,
++}
++
++impl From<AgreeStats> for AgreeCounts {
++    fn from(s: AgreeStats) -> AgreeCounts {
++        AgreeCounts {
++            recasts: s.recasts,
++            spill_misses: s.spill_misses,
++            defer_store_broken: s.defer_store_broken,
++            defer_files_leaked: s.defer_files_leaked,
++            range_answers_above: s.range_answers_above,
++            sig_own_off_grid: s.sig_own_off_grid,
++            rebased: s.rebased,
++        }
++    }
++}
++
+ /// (S3 v1.30; a diagnostic.) One kind of file call's running totals: how many, their time, how many took over 5 ms,
+ /// and the longest. Measured around the call with the monotonic clock, so a call the disk held (an antivirus scan of a
+ /// new file, writes throttled while the system's dirty pages pile up) shows as its wall time.
+@@ -875,8 +902,15 @@ pub trait Agreement: EntrySource + Send {
+         let _ = owed;
+     }
+ 
++    /// All of it, for what is shown or logged now and then: some of it is summed over every frame that isn't settled yet, so
++    /// no tick reads it ([`Agreement::counts`]).
+     fn stats(&self) -> AgreeStats;
+ 
++    /// The part of [`Agreement::stats`] that a tick reads.
++    fn counts(&self) -> AgreeCounts {
++        self.stats().into()
++    }
++
+     /// (S3 v1.30; a diagnostic.) [`AgreeStats::disk_io`] alone, cheap enough to read every tick: the driver's tick
+     /// trace takes its change over a tick. Zero in a source without disk stores.
+     fn disk_io(&self) -> DiskIo {
+diff --git a/crates/pe-seams/src/lib.rs b/crates/pe-seams/src/lib.rs
+index 47f3f7d88e369e5a88e0eb02b0410d408a7d4891..2d39d8233b39aa7d742440430104504f59169c70 100644
+--- a/crates/pe-seams/src/lib.rs
++++ b/crates/pe-seams/src/lib.rs
+@@ -51,9 +51,9 @@ pub mod world_api;
+ pub mod test_util;
+ 
+ pub use agree::{
+-    AgreeEvent, AgreeStats, Agreement, ChainBehind, ChainHead, Cut, CutRef, DiskIo, DiskOp, Fault, FaultKind,
+-    KnownMembership, LEAVE, LatenessReport, LogNote, MAX_LEAVE_ENDS, NotHeard, Outgoing, Rebased, SelfTest, StoreIo,
+-    SubmitError, VoidReason, is_leave, leave_ends, leave_payload, quorum,
++    AgreeCounts, AgreeEvent, AgreeStats, Agreement, ChainBehind, ChainHead, Cut, CutRef, DiskIo, DiskOp, Fault,
++    FaultKind, KnownMembership, LEAVE, LatenessReport, LogNote, MAX_LEAVE_ENDS, NotHeard, Outgoing, Rebased, SelfTest,
++    StoreIo, SubmitError, VoidReason, is_leave, leave_ends, leave_payload, quorum,
+ };
+ pub use entry::{Class, DomainId, Entry, EntryError, MAX_PAYLOAD, Signature, SignedEntry, Signer, Verifier, tie_rank};
+ pub use frames::{

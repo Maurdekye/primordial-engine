@@ -1,0 +1,2238 @@
+diff --git a/crates/pe-harness/DESIGN.md b/crates/pe-harness/DESIGN.md
+index daf958252db14a2c8d286ff700a3191c51828beb..ebafa1c6dc3c877bde0b2a7293575f1dcad7696b 100644
+--- a/crates/pe-harness/DESIGN.md
++++ b/crates/pe-harness/DESIGN.md
+@@ -282,8 +282,8 @@ the display layer's counters. A row whose system lands in a later milestone is a
+ 
+ Each property is a function of the trace. "Honest" means every node that the scenario did not make faulty.
+ 
+-Since M2 F6, P1-P5 run only over the M0 mock (`mock::LockstepNode`: randsched's M0 form and tests/runner.rs). They
+-guard the harness's own machinery, not the live path, which 5.4's properties judge.
++P1 to P5 stand here as they were first written, for final cuts. Their checkers went with the old voting mock
++(2026-12-24): since M2 F6 nothing is final, and 5.4 has the forms that judge every run.
+ 
+ | # | Property | Checked as | Source |
+ |---|---|---|---|
+@@ -306,8 +306,7 @@ guard the harness's own machinery, not the live path, which 5.4's properties jud
+ 
+ ### 5.2 Defaults
+ 
+-- **Every scenario checks P1-P4 and P6.** P5 is checked when the scenario names an end to its faults. P7 is
+-  checked in the long profile. P8-P14 are checked where the scenario asks for them; P14 in every network cell once the display layer exists; P12 wherever a replica is
++- **Every scenario checks P1s-P4s, P6, P15s and P16s** (5.4, `sim::judge_settled`). P7 is checked in the long profile. P8-P14 are checked where the scenario asks for them; P14 in every network cell once the display layer exists; P12 wherever a replica is
+   corrupted, and P13 wherever an adversary equivocates.
+ - **"Paused frame":** a frame at which a node's local input was not applied at once, or its replica did not step
+   while its local clock advanced. In the new design it never happens. The h1 control makes it happen.
+@@ -318,7 +317,7 @@ guard the harness's own machinery, not the live path, which 5.4's properties jud
+ ### 5.3 Checkers outside the harness
+ 
+ The checkers read a trace format. It is serialized, so WS-app's two-process QUIC run can write one per process.
+-The same P1-P4 and P6 then judge the demo's CI run (plan M1), with no second copy of the logic.
++The same properties then judge the demo's CI run (plan M1), with no second copy of the logic.
+ 
+ ### 5.4 Without the vote (M2 F6 H)
+ 
+@@ -414,7 +413,10 @@ either by hand or by corrupting one KvReplica mid-run, and requires the checker
+   - its behaviour, drawn from the adversary kinds;
+   - network faults: delay, jitter, loss, duplication, partitions and silences;
+   - all of it on random timings.
+-- **What it checks:** P1-P6 and P11 on every run, and model conformance on every trace.
++- **What it checks:** P1s-P4s, P6, P15s and P16s on every run, over the lockstep mock and over pe-agree
++  (`tests/randsched.rs`, 120 seeds each). A silence drops what a member sent for good, which a real link doesn't, so a
++  run may stop settling and isn't judged on progress. The Byzantine shapes, GST and model conformance below aren't
++  built.
+ - **Seed budgets:** the old suite ran 12 seeds (`scripts/run_session_sim.sh:94`). The 120-seed runs for each
+   switched-off fix exist only as evidence written into `INVARIANTS.md`; no script ran them [V]. Here the deep
+   profile is a script that the gate's tier 2 runs.
+@@ -594,6 +596,9 @@ The old schedule (`probe-twosilent5-kick.toml`):
+ frames and the undecided kick can pass as soon as pe-agree never pauses. I register the first two bullets for M1,
+ if WS-agree's M1 scope says play never pauses, and the variants for M3 [I].
+ 
++**Built (M2 F6):** `tests/probe_twosilent5.rs` has the first bullet over pe-agree: members 1-3 step every frame beside two
++silent ones. Without a vote a kick needs no quorum, so instead of staying undecided the kicks let the settled frame go on.
++
+ ### 9.4 Pending tests
+ 
+ A test written before the code it tests exists is registered in `pending.rs`. Its entry names the milestone it
+@@ -605,6 +610,9 @@ waits for, and **the property id it is expected to fail with** (P3, P8 and so on
+ - So a pending test can neither rot unnoticed nor pass unnoticed.
+ - `#[ignore]` is not used for this.
+ 
++The register is empty since 2026-12-24: the last two, capture-close and twosilent5, failed only against the lockstep mock,
++and pass over pe-agree as tests of their own.
++
+ ## 10. What I need from the seams, and what was agreed
+ 
+ I sent these asks to @engine-architect (WS-seams) and @world-chunks (WS-model) on 2026-11-10. Their
+diff --git a/crates/pe-harness/src/ballpit.rs b/crates/pe-harness/src/ballpit.rs
+index 1e74c33ce8e5b6fd7521dbc310247c069119446f..eb524bfb19e4604579dac55bf41d1ff9e51779d2 100644
+--- a/crates/pe-harness/src/ballpit.rs
++++ b/crates/pe-harness/src/ballpit.rs
+@@ -342,9 +342,6 @@ impl BallPitRun {
+         replica(self.genesis.clone(), self.replay_as)
+             .map(|r| s2replay::replay_frames(r, &s2replay::reference(&logs), &frames, |r, f, s| r.root_at(f, s)))
+             .unwrap_or_default()
+-            .into_iter()
+-            .map(|((_, f), h)| (f, h))
+-            .collect()
+     }
+ 
+     /// The newest frame every member published a view of, with each member's newest view of it.
+diff --git a/crates/pe-harness/src/codec.rs b/crates/pe-harness/src/codec.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..11034cfa9595f363ea5eb271fbcbcf5726b02b98
+--- /dev/null
++++ b/crates/pe-harness/src/codec.rs
+@@ -0,0 +1,119 @@
++//! The key-value world's wire format: author u32, frame u64, op count u16, then each op as a tag and its fields. An
++//! entry's payload carries it ([`crate::kvrep::payload`]).
++
++use crate::kv::Op;
++use crate::net::NodeId;
++use crate::trace::Frame;
++
++fn encode_op(op: &Op) -> Vec<u8> {
++    let mut b = Vec::new();
++    match *op {
++        Op::Create { obj } => {
++            b.push(1);
++            b.extend(obj.to_le_bytes());
++        }
++        Op::Delete { obj } => {
++            b.push(2);
++            b.extend(obj.to_le_bytes());
++        }
++        Op::Set { obj, field, value } => {
++            b.push(3);
++            b.extend(obj.to_le_bytes());
++            b.extend(field.to_le_bytes());
++            b.extend(value.to_le_bytes());
++        }
++        Op::Add { obj, field, delta } => {
++            b.push(4);
++            b.extend(obj.to_le_bytes());
++            b.extend(field.to_le_bytes());
++            b.extend(delta.to_le_bytes());
++        }
++        Op::DefineRole { role, perms } => b.extend([5, role, perms]),
++        Op::SetRole { member, role } => {
++            b.push(6);
++            b.extend(member.to_le_bytes());
++            b.push(role);
++        }
++    }
++    b
++}
++
++pub fn encode(author: NodeId, frame: Frame, ops: &[Op]) -> Vec<u8> {
++    let mut b = Vec::new();
++    b.extend(author.to_le_bytes());
++    b.extend(frame.to_le_bytes());
++    b.extend((ops.len() as u16).to_le_bytes());
++    for op in ops {
++        b.extend(encode_op(op));
++    }
++    b
++}
++
++struct Rd<'a>(&'a [u8]);
++
++impl Rd<'_> {
++    fn take<const N: usize>(&mut self) -> Option<[u8; N]> {
++        let (h, t) = self.0.split_at_checked(N)?;
++        self.0 = t;
++        h.try_into().ok()
++    }
++    fn u8(&mut self) -> Option<u8> {
++        self.take::<1>().map(|b| b[0])
++    }
++}
++
++pub fn decode(bytes: &[u8]) -> Option<(NodeId, Frame, Vec<Op>)> {
++    let mut r = Rd(bytes);
++    let author = u32::from_le_bytes(r.take()?);
++    let frame = u64::from_le_bytes(r.take()?);
++    let n = u16::from_le_bytes(r.take()?);
++    let mut ops = Vec::with_capacity(usize::from(n).min(64));
++    for _ in 0..n {
++        let op = match r.u8()? {
++            1 => Op::Create { obj: u128::from_le_bytes(r.take()?) },
++            2 => Op::Delete { obj: u128::from_le_bytes(r.take()?) },
++            3 => Op::Set {
++                obj: u128::from_le_bytes(r.take()?),
++                field: u16::from_le_bytes(r.take()?),
++                value: i64::from_le_bytes(r.take()?),
++            },
++            4 => Op::Add {
++                obj: u128::from_le_bytes(r.take()?),
++                field: u16::from_le_bytes(r.take()?),
++                delta: i64::from_le_bytes(r.take()?),
++            },
++            5 => Op::DefineRole { role: r.u8()?, perms: r.u8()? },
++            6 => Op::SetRole { member: u32::from_le_bytes(r.take()?), role: r.u8()? },
++            _ => return None,
++        };
++        ops.push(op);
++    }
++    r.0.is_empty().then_some((author, frame, ops))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn codec_round_trips_and_rejects_junk() {
++        let ops = vec![
++            Op::Create { obj: 5 },
++            Op::Set { obj: 5, field: 2, value: -9 },
++            Op::Add { obj: 5, field: 2, delta: 3 },
++            Op::DefineRole { role: 1, perms: 0 },
++            Op::SetRole { member: 3, role: 1 },
++            Op::Delete { obj: 5 },
++        ];
++        let b = encode(7, 42, &ops);
++        assert_eq!(decode(&b), Some((7, 42, ops)));
++        assert_eq!(decode(&b[..b.len() - 1]), None);
++        let mut long = b.clone();
++        long.push(0);
++        assert_eq!(decode(&long), None);
++        assert_eq!(decode(&[0xFF; 3]), None);
++        let mut bad_tag = encode(1, 1, &[Op::Create { obj: 1 }]);
++        bad_tag[14] = 99;
++        assert_eq!(decode(&bad_tag), None);
++    }
++}
+diff --git a/crates/pe-harness/src/kv.rs b/crates/pe-harness/src/kv.rs
+index 8cf25467427e7791c4b6efca055d741c01a9e345..6f04edbf4e5d2dccd33d4c8c94774350418d986d 100644
+--- a/crates/pe-harness/src/kv.rs
++++ b/crates/pe-harness/src/kv.rs
+@@ -96,6 +96,8 @@ pub struct KvReplica {
+     frame: Frame,
+     state: State,
+     saves: BTreeMap<Frame, State>,
++    /// A planted bug: every [`Op::Add`] adds one too many.
++    adds_wrong: bool,
+ }
+ 
+ fn hasher(domain: &str) -> blake3::Hasher {
+@@ -127,7 +129,14 @@ impl KvReplica {
+         for &o in objects {
+             st.objects.insert(o, BTreeMap::new());
+         }
+-        Self { frame: 0, state: st, saves: BTreeMap::new() }
++        Self { frame: 0, state: st, saves: BTreeMap::new(), adds_wrong: false }
++    }
++
++    /// The same world with the planted bug: from here on every [`Op::Add`] adds one too many.
++    #[must_use]
++    pub fn adding_wrong(mut self) -> Self {
++        self.adds_wrong = true;
++        self
+     }
+ 
+     pub fn frame(&self) -> Frame {
+@@ -187,7 +196,7 @@ impl KvReplica {
+             Op::Add { obj, field, delta } => match st.objects.get_mut(&obj) {
+                 Some(f) => {
+                     let v = f.entry(field).or_insert(0);
+-                    *v = v.wrapping_add(delta);
++                    *v = v.wrapping_add(delta).wrapping_add(i64::from(self.adds_wrong));
+                 }
+                 None => return Refused(Reason::NoSuchObject),
+             },
+diff --git a/crates/pe-harness/src/kvrep.rs b/crates/pe-harness/src/kvrep.rs
+index 59f9600b47d34efb0aa1645c9207dc5869eaefa5..776418ca6c4466592e9b86f859c9caffb97aba08 100644
+--- a/crates/pe-harness/src/kvrep.rs
++++ b/crates/pe-harness/src/kvrep.rs
+@@ -41,11 +41,11 @@ pub fn inputs_first(e: &SignedEntry) -> Phase {
+ 
+ /// An entry payload carrying `ops`, in the mock's codec.
+ pub fn payload(ops: &[Op]) -> bytes::Bytes {
+-    bytes::Bytes::from(crate::mock::encode(0, 0, ops))
++    bytes::Bytes::from(crate::codec::encode(0, 0, ops))
+ }
+ 
+ fn decode(bytes: &[u8]) -> Option<Vec<Op>> {
+-    crate::mock::decode(bytes).map(|(_, _, ops)| ops)
++    crate::codec::decode(bytes).map(|(_, _, ops)| ops)
+ }
+ 
+ fn reason(r: kv::Reason, op: &Op) -> Reason {
+@@ -106,6 +106,14 @@ impl KvSeamReplica {
+         }
+     }
+ 
++    /// The same replica at its start, with a planted bug: it alone computes every `Op::Add` wrong.
++    #[must_use]
++    pub fn adding_wrong(mut self) -> Self {
++        self.live = self.live.adding_wrong();
++        self.starts = [(0, self.live.clone())].into();
++        self
++    }
++
+     /// The same replica, signing its state every `interval` frames (M2 F6 H; `pe_seams::is_sig_frame`).
+     #[must_use]
+     pub fn with_sig_interval(mut self, interval: u64) -> Self {
+diff --git a/crates/pe-harness/src/lib.rs b/crates/pe-harness/src/lib.rs
+index b6dbedb9101f9ff08108f186d2955d76ca0627c0..41b14543d861841f0055e5f89f7bd4742f2320c3 100644
+--- a/crates/pe-harness/src/lib.rs
++++ b/crates/pe-harness/src/lib.rs
+@@ -7,6 +7,7 @@
+ //! - [`net`]: directed links with delay, jitter, loss, duplication, a bottleneck with lanes, and partitions.
+ //! - [`kv`]: `KvReplica`, the small hashed state machine that stands in for seam S2.
+ //! - [`kvrep`]: that state machine behind S2 v1's `Replica`, for pe-agree's tests and the probes.
++//! - [`codec`]: that state machine's wire format, in an entry's payload.
+ //! - [`trace`]: what every node did, stamped with global time; the checkers read only this.
+ //! - [`props`]: the property checkers, each with planted-violation tests (DESIGN.md 5, 6.2).
+ //! - [`sim`]: the runner over [`sim::NodeUnderTest`], and P2's offline replay.
+@@ -14,7 +15,6 @@
+ //! - [`seamnode`]: a node over the real seams (S3 + S2 + the drive loop), as the runner's `NodeUnderTest`.
+ //! - [`s2replay`]: P2's offline replay through S2, for replicas with no key-value oracle (pe-world's).
+ //! - [`ballpit`]: render.md 14 test 6's run: pe-replica members over the network, a ball-pit push, every member's views.
+-//! - [`mock`]: `LockstepNode`, an old-style unanimous node that tests the harness until pe-agree exists.
+ //! - [`randsched`]: random fault schedules, pure in their seed, and a shrinker for the failing ones.
+ //! - [`pending`]: the register of tests waiting for a milestone, each expected to fail with one named property.
+ //!
+@@ -24,11 +24,11 @@
+ pub mod ballpit;
+ pub mod changes;
+ pub mod clock;
++pub mod codec;
+ pub mod gate;
+ pub mod kv;
+ pub mod kvrep;
+ pub mod lockstep;
+-pub mod mock;
+ pub mod net;
+ pub mod pending;
+ pub mod props;
+diff --git a/crates/pe-harness/src/lockstep.rs b/crates/pe-harness/src/lockstep.rs
+index 0ea551c61fde4afb510ff520a800809b742bab77..8a216f9abeb2dbbd28b0d8da3eb5c0c1a00d227c 100644
+--- a/crates/pe-harness/src/lockstep.rs
++++ b/crates/pe-harness/src/lockstep.rs
+@@ -61,6 +61,9 @@ pub struct LockstepAgreement {
+     /// The mock's planted defect for P15s's control: settle a frame without holding what its marks name (the d1
+     /// defect's shape). Off by default.
+     pub settle_without_holding: bool,
++    /// The planted defect for randsched and its shrinker: accept an entry its named author never signed. Off by
++    /// default.
++    pub accept_forged_name: bool,
+     /// Retention. Off by default: every frame is kept. On, every frame below the newest signature frame the replica
+     /// signed is trimmed ([`Agreement::sign_frame`]): below it nothing is read again.
+     pub trim_below_signed: bool,
+@@ -126,6 +129,7 @@ impl LockstepAgreement {
+             relay: true,
+             fetch: true,
+             settle_without_holding: false,
++            accept_forged_name: false,
+             trim_below_signed: false,
+             trim_cap: None,
+             kept_from_lies: false,
+@@ -512,7 +516,7 @@ impl LockstepAgreement {
+                 if self.members.binary_search(&e.entry.author).is_err() {
+                     return Err((None, FaultKind::NotMember, "entry author"));
+                 }
+-                if !e.verify(&self.keys) {
++                if !self.accept_forged_name && !e.verify(&self.keys) {
+                     return Err((None, FaultKind::BadSignature, "entry signature"));
+                 }
+                 e.entry.check_shape().map_err(|_| (None, FaultKind::Malformed, "chain shape"))?;
+diff --git a/crates/pe-harness/src/mock.rs b/crates/pe-harness/src/mock.rs
+deleted file mode 100644
+index cf6b15e138a7dd9559fef3c955ea7ebe0d8bcfaa..0000000000000000000000000000000000000000
+--- a/crates/pe-harness/src/mock.rs
++++ /dev/null
+@@ -1,265 +0,0 @@
+-//! `LockstepNode`: a deliberately old-style agreement, for testing the harness before pe-agree exists (DESIGN.md 12).
+-//!
+-//! Every member broadcasts its inputs for each frame. A frame is final once every member's message for it is held,
+-//! and the replica steps only final frames: unanimous lockstep, no prediction. That is the shape the review found
+-//! wanting (file 01, unanimous confirmation; file 07, H1): one silent member stops everyone. That makes it a useful
+-//! target. The probes run against it and fail with the property they name (P8), which is what the pending register
+-//! requires until pe-agree replaces it.
+-//!
+-//! It exists only to test the harness, and is never a reference for pe-agree.
+-
+-use std::collections::{BTreeMap, BTreeSet};
+-
+-use crate::kv::{KvEntry, KvReplica, Op, Template};
+-use crate::net::{Lane, NodeId};
+-use crate::sim::{Fault, NodeUnderTest, Out};
+-use crate::trace::{Ev, Frame, Hash};
+-
+-/// Frames this far behind the local clock make the node pause: the old 2 s window, as a duration.
+-pub const WINDOW_NS: i64 = 2_000_000_000;
+-
+-pub struct LockstepNode {
+-    /// The mock's own planted bug, for testing randsched and the shrinker: accept a message whose claimed author is
+-    /// not its sender. Off by default. (The mock is harness-internal; pe-agree's mutations live behind `mutants`.)
+-    pub accept_forged_name: bool,
+-    me: NodeId,
+-    members: Vec<NodeId>,
+-    frame_ns: i64,
+-    replica: KvReplica,
+-    /// Our own inputs waiting for the next frame we send.
+-    pending: Vec<Op>,
+-    /// The last frame we broadcast.
+-    sent: Frame,
+-    /// Every member's ops per frame, as received (and our own).
+-    held: BTreeMap<Frame, BTreeMap<NodeId, Vec<Op>>>,
+-    /// Final entries per frame, in the agreed order.
+-    finals: Vec<(Frame, Vec<KvEntry>)>,
+-    events: Vec<Ev>,
+-    paused_at: BTreeSet<Frame>,
+-}
+-
+-impl LockstepNode {
+-    pub fn new(me: NodeId, members: &[NodeId], template: &Template, objects: &[u128], hz: u32) -> Self {
+-        Self {
+-            accept_forged_name: false,
+-            me,
+-            members: members.to_vec(),
+-            frame_ns: 1_000_000_000 / i64::from(hz.max(1)),
+-            replica: KvReplica::new(members, template, objects),
+-            pending: Vec::new(),
+-            sent: 0,
+-            held: BTreeMap::new(),
+-            finals: Vec::new(),
+-            events: Vec::new(),
+-            paused_at: BTreeSet::new(),
+-        }
+-    }
+-
+-    fn local_frame(&self, now: i64) -> Frame {
+-        (now.max(0) / self.frame_ns) as Frame
+-    }
+-
+-    fn advance_final(&mut self) {
+-        loop {
+-            let f = self.replica.frame() + 1;
+-            let Some(row) = self.held.get(&f) else { return };
+-            if !self.members.iter().all(|m| row.contains_key(m)) {
+-                return;
+-            }
+-            let row = self.held.remove(&f).unwrap_or_default();
+-            let entries: Vec<KvEntry> = row
+-                .into_iter()
+-                .flat_map(|(author, ops)| ops.into_iter().map(move |op| KvEntry { author, op }))
+-                .collect();
+-            for (e, o) in entries.iter().zip(self.replica.step(&entries)) {
+-                if let crate::kv::Outcome::Refused(r) = o {
+-                    let seq = u64::from(e.author) << 32 | f;
+-                    self.events.push(Ev::Refused {
+-                        entry: crate::trace::EntryRef { author: e.author, seq },
+-                        reason: r as u16,
+-                    });
+-                }
+-            }
+-            let root = self.replica.root_hash();
+-            self.events.push(Ev::ReplicaRoot { frame: f, root });
+-            self.events.push(Ev::Final { line: 0, height: f, frame: f, cut: cut_hash(f, &entries), root });
+-            // Lockstep holds every entry of a frame before it is final, so the floor is the final frame itself.
+-            self.events.push(Ev::Floor { frame: f });
+-            self.finals.push((f, entries));
+-        }
+-    }
+-}
+-
+-fn cut_hash(frame: Frame, entries: &[KvEntry]) -> Hash {
+-    let mut h = blake3::Hasher::new();
+-    h.update(b"pe.mock.cut\0");
+-    h.update(&frame.to_le_bytes());
+-    for e in entries {
+-        h.update(&e.author.to_le_bytes());
+-        h.update(&encode_op(&e.op));
+-    }
+-    *h.finalize().as_bytes()
+-}
+-
+-impl NodeUnderTest for LockstepNode {
+-    fn input(&mut self, _now: i64, op: Op) {
+-        self.pending.push(op);
+-    }
+-
+-    fn receive(&mut self, _now: i64, from: NodeId, bytes: &[u8]) -> Result<(), Fault> {
+-        let (author, frame, ops) = decode(bytes).ok_or(Fault { author: from, reason: 1 })?;
+-        if (author != from && !self.accept_forged_name) || !self.members.contains(&author) {
+-            return Err(Fault { author: from, reason: 2 });
+-        }
+-        if frame > self.replica.frame() {
+-            self.held.entry(frame).or_default().entry(author).or_insert(ops);
+-        }
+-        self.advance_final();
+-        Ok(())
+-    }
+-
+-    fn tick(&mut self, now: i64) -> Vec<Out> {
+-        let mut out = Vec::new();
+-        let target = self.local_frame(now);
+-        while self.sent < target {
+-            self.sent += 1;
+-            let ops = if self.sent == target { std::mem::take(&mut self.pending) } else { Vec::new() };
+-            let bytes = encode(self.me, self.sent, &ops);
+-            self.held.entry(self.sent).or_default().insert(self.me, ops);
+-            for &m in &self.members {
+-                if m != self.me {
+-                    out.push(Out { to: m, lane: Lane::Action, bytes: bytes.clone() });
+-                }
+-            }
+-        }
+-        self.advance_final();
+-        let behind = self.local_frame(now).saturating_sub(self.replica.frame());
+-        if behind as i64 * self.frame_ns > WINDOW_NS && self.paused_at.insert(target) {
+-            self.events.push(Ev::Paused { frame: target });
+-        }
+-        out
+-    }
+-
+-    fn drain(&mut self) -> Vec<Ev> {
+-        std::mem::take(&mut self.events)
+-    }
+-
+-    fn final_entries(&self) -> Vec<(Frame, Vec<KvEntry>)> {
+-        self.finals.clone()
+-    }
+-}
+-
+-// A small wire format: author u32, frame u64, op count u16, then each op as a tag and its fields.
+-
+-fn encode_op(op: &Op) -> Vec<u8> {
+-    let mut b = Vec::new();
+-    match *op {
+-        Op::Create { obj } => {
+-            b.push(1);
+-            b.extend(obj.to_le_bytes());
+-        }
+-        Op::Delete { obj } => {
+-            b.push(2);
+-            b.extend(obj.to_le_bytes());
+-        }
+-        Op::Set { obj, field, value } => {
+-            b.push(3);
+-            b.extend(obj.to_le_bytes());
+-            b.extend(field.to_le_bytes());
+-            b.extend(value.to_le_bytes());
+-        }
+-        Op::Add { obj, field, delta } => {
+-            b.push(4);
+-            b.extend(obj.to_le_bytes());
+-            b.extend(field.to_le_bytes());
+-            b.extend(delta.to_le_bytes());
+-        }
+-        Op::DefineRole { role, perms } => b.extend([5, role, perms]),
+-        Op::SetRole { member, role } => {
+-            b.push(6);
+-            b.extend(member.to_le_bytes());
+-            b.push(role);
+-        }
+-    }
+-    b
+-}
+-
+-pub fn encode(author: NodeId, frame: Frame, ops: &[Op]) -> Vec<u8> {
+-    let mut b = Vec::new();
+-    b.extend(author.to_le_bytes());
+-    b.extend(frame.to_le_bytes());
+-    b.extend((ops.len() as u16).to_le_bytes());
+-    for op in ops {
+-        b.extend(encode_op(op));
+-    }
+-    b
+-}
+-
+-struct Rd<'a>(&'a [u8]);
+-
+-impl Rd<'_> {
+-    fn take<const N: usize>(&mut self) -> Option<[u8; N]> {
+-        let (h, t) = self.0.split_at_checked(N)?;
+-        self.0 = t;
+-        h.try_into().ok()
+-    }
+-    fn u8(&mut self) -> Option<u8> {
+-        self.take::<1>().map(|b| b[0])
+-    }
+-}
+-
+-pub fn decode(bytes: &[u8]) -> Option<(NodeId, Frame, Vec<Op>)> {
+-    let mut r = Rd(bytes);
+-    let author = u32::from_le_bytes(r.take()?);
+-    let frame = u64::from_le_bytes(r.take()?);
+-    let n = u16::from_le_bytes(r.take()?);
+-    let mut ops = Vec::with_capacity(usize::from(n).min(64));
+-    for _ in 0..n {
+-        let op = match r.u8()? {
+-            1 => Op::Create { obj: u128::from_le_bytes(r.take()?) },
+-            2 => Op::Delete { obj: u128::from_le_bytes(r.take()?) },
+-            3 => Op::Set {
+-                obj: u128::from_le_bytes(r.take()?),
+-                field: u16::from_le_bytes(r.take()?),
+-                value: i64::from_le_bytes(r.take()?),
+-            },
+-            4 => Op::Add {
+-                obj: u128::from_le_bytes(r.take()?),
+-                field: u16::from_le_bytes(r.take()?),
+-                delta: i64::from_le_bytes(r.take()?),
+-            },
+-            5 => Op::DefineRole { role: r.u8()?, perms: r.u8()? },
+-            6 => Op::SetRole { member: u32::from_le_bytes(r.take()?), role: r.u8()? },
+-            _ => return None,
+-        };
+-        ops.push(op);
+-    }
+-    r.0.is_empty().then_some((author, frame, ops))
+-}
+-
+-#[cfg(test)]
+-mod tests {
+-    use super::*;
+-
+-    #[test]
+-    fn codec_round_trips_and_rejects_junk() {
+-        let ops = vec![
+-            Op::Create { obj: 5 },
+-            Op::Set { obj: 5, field: 2, value: -9 },
+-            Op::Add { obj: 5, field: 2, delta: 3 },
+-            Op::DefineRole { role: 1, perms: 0 },
+-            Op::SetRole { member: 3, role: 1 },
+-            Op::Delete { obj: 5 },
+-        ];
+-        let b = encode(7, 42, &ops);
+-        assert_eq!(decode(&b), Some((7, 42, ops)));
+-        assert_eq!(decode(&b[..b.len() - 1]), None);
+-        let mut long = b.clone();
+-        long.push(0);
+-        assert_eq!(decode(&long), None);
+-        assert_eq!(decode(&[0xFF; 3]), None);
+-        let mut bad_tag = encode(1, 1, &[Op::Create { obj: 1 }]);
+-        bad_tag[14] = 99;
+-        assert_eq!(decode(&bad_tag), None);
+-    }
+-}
+diff --git a/crates/pe-harness/src/props.rs b/crates/pe-harness/src/props.rs
+index 5213328c821f1c06211f4c94fc6bf42efb89966f..b10783ea3838306edb850920da21786f0687d5bb 100644
+--- a/crates/pe-harness/src/props.rs
++++ b/crates/pe-harness/src/props.rs
+@@ -1,19 +1,15 @@
+ //! The property checkers (DESIGN.md 5). Each is a function of the trace and returns every violation it finds.
+ //!
+-//! M2 F6 H adds the vote-free properties, on settled frames and signature roots: P1s, P2s, P3s, P4s, P15s and P16s
+-//! ([`defaults_settled`]). The ones below on final cuts serve pe-agree's path until H2 moves it.
+-//!
+-//! Built so far: P1 agreement, P2 live equals replay, P3 no final frame undone, P4 voids decided by cuts and equal
+-//! everywhere, P6 no aborts and every invalid input refused, P8's paused-frame half, P15 the entry source's
+-//! contract (P16, the change record's contract, is checked from views: `changes`). The rest follow with the
+-//! runner. Every checker has planted-violation tests below (DESIGN.md 6.2): a checker that never fires proves
+-//! nothing.
++//! There is no vote (M2 F6), so nothing is final: a frame is settled below h, and members compare signed roots at
++//! signature frames. P1s to P4s, P6, P15s and P16s are checked of every run ([`defaults_settled`]); P8's paused-frame
++//! half where a scenario asks for it; P16, the change record's contract, from the views (`changes`). Every checker has
++//! planted-violation tests below (DESIGN.md 6.2): a checker that never fires proves nothing.
+ 
+ use std::collections::{BTreeMap, BTreeSet};
+ use std::fmt;
+ 
+ use crate::clock::Nanos;
+-use crate::trace::{EntryRef, Ev, Frame, Hash, Height, Line, Node, PairTrace, Trace};
++use crate::trace::{Ev, Frame, Hash, Node, PairTrace, Trace};
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+ pub enum Prop {
+@@ -21,12 +17,9 @@ pub enum Prop {
+     P2,
+     P3,
+     P4,
+-    P5,
+     P6,
+     P8,
+-    /// The entry source's contract (coordinator): no member votes on, or finalizes, a cut while it
+-    /// lacks an entry the cut names; final cuts only move forward; nothing uncovered or void is applied below the
+-    /// final frame.
++    /// The entry source's contract, per member (S3; DESIGN.md 5.4, P15s).
+     P15,
+     /// The change record's contract (S5 v1.5): each member's `FrameView::changes` agree with its final log, and
+     /// final verdicts agree across members (`changes`). Checked from views, not the trace.
+@@ -63,214 +56,6 @@ fn short(h: &Hash) -> String {
+     h[..4].iter().map(|b| format!("{b:02x}")).collect()
+ }
+ 
+-/// P1. No two honest nodes finalize different cuts at one (line, height), and each honest replica's root at a final
+-/// cut's frame equals the cut's root. A deliberately corrupted node is left out while it is excused.
+-pub fn p1_agreement(t: &Trace) -> Vec<Violation> {
+-    let mut out = Vec::new();
+-    let mut first: BTreeMap<(Line, Height), (Node, Hash, Hash)> = BTreeMap::new();
+-    for r in &t.records {
+-        let Ev::Final { line, height, cut, root, .. } = r.ev else {
+-            continue;
+-        };
+-        if !t.honest.contains(&r.node) {
+-            continue;
+-        }
+-        match first.get(&(line, height)) {
+-            None => {
+-                first.insert((line, height), (r.node, cut, root));
+-            }
+-            Some(&(n, c, rt)) => {
+-                if c != cut || rt != root {
+-                    out.push(v(
+-                        Prop::P1,
+-                        r.at,
+-                        Some(r.node),
+-                        format!(
+-                            "line {line} height {height}: cut {} root {} here, cut {} root {} on node {n}",
+-                            short(&cut),
+-                            short(&root),
+-                            short(&c),
+-                            short(&rt)
+-                        ),
+-                    ));
+-                }
+-            }
+-        }
+-    }
+-    // The replica's root at the final frame: the last root it reported for that frame, since a final frame is
+-    // never re-simulated afterwards.
+-    for &node in &t.honest {
+-        let mut last_root: BTreeMap<Frame, (Nanos, Hash)> = BTreeMap::new();
+-        for r in t.of(node) {
+-            if let Ev::ReplicaRoot { frame, root } = r.ev {
+-                last_root.insert(frame, (r.at, root));
+-            }
+-        }
+-        for r in t.of(node) {
+-            let Ev::Final { line, height, frame, root, .. } = r.ev else {
+-                continue;
+-            };
+-            match last_root.get(&frame) {
+-                Some(&(at, mine)) if mine != root && !t.excused(node, at) => out.push(v(
+-                    Prop::P1,
+-                    at,
+-                    Some(node),
+-                    format!(
+-                        "replica root {} at frame {frame} differs from final cut {line}/{height}'s root {}",
+-                        short(&mine),
+-                        short(&root)
+-                    ),
+-                )),
+-                None if !t.excused(node, r.at) => {
+-                    out.push(v(Prop::P1, r.at, Some(node), format!("no replica root recorded at final frame {frame}")))
+-                }
+-                _ => {}
+-            }
+-        }
+-    }
+-    out
+-}
+-
+-/// P2. Every honest final cut's root equals an offline replay of the final log at that frame. `replay` maps
+-/// (line, frame) to the replay's root; it is built from S2 and a plain step loop, never from pe-agree.
+-pub fn p2_live_equals_replay(t: &Trace, replay: &BTreeMap<(Line, Frame), Hash>) -> Vec<Violation> {
+-    let mut out = Vec::new();
+-    for r in &t.records {
+-        let Ev::Final { line, height, frame, root, .. } = r.ev else {
+-            continue;
+-        };
+-        if !t.honest.contains(&r.node) {
+-            continue;
+-        }
+-        match replay.get(&(line, frame)) {
+-            Some(rep) if *rep == root => {}
+-            Some(rep) => out.push(v(
+-                Prop::P2,
+-                r.at,
+-                Some(r.node),
+-                format!("cut {line}/{height} at frame {frame}: live root {}, replay {}", short(&root), short(rep)),
+-            )),
+-            None => out.push(v(
+-                Prop::P2,
+-                r.at,
+-                Some(r.node),
+-                format!("the replay has no root at frame {frame} of line {line}"),
+-            )),
+-        }
+-    }
+-    out
+-}
+-
+-/// P3. A replica never rolls back below its own floor (the newest final cut whose entries it holds in full), and
+-/// final heights on a line never decrease. Re-simulating between the floor and a newer `Final` it lacks entries for is
+-/// correct, and allowed.
+-pub fn p3_no_final_undone(t: &Trace) -> Vec<Violation> {
+-    let mut out = Vec::new();
+-    for &node in &t.honest {
+-        let mut floor: Option<Frame> = None;
+-        let mut height: BTreeMap<Line, Height> = BTreeMap::new();
+-        for r in t.of(node) {
+-            match r.ev {
+-                Ev::Final { line, height: h, .. } => {
+-                    if let Some(&prev) = height.get(&line)
+-                        && h < prev
+-                    {
+-                        out.push(v(Prop::P3, r.at, Some(node), format!("line {line}: final height {h} after {prev}")));
+-                    }
+-                    height.insert(line, h.max(*height.get(&line).unwrap_or(&0)));
+-                }
+-                Ev::Floor { frame } => {
+-                    if let Some(f) = floor
+-                        && frame < f
+-                    {
+-                        out.push(v(Prop::P3, r.at, Some(node), format!("floor moved back from {f} to {frame}")));
+-                    }
+-                    floor = Some(floor.map_or(frame, |f| f.max(frame)));
+-                }
+-                Ev::RolledBack { frame } => {
+-                    if let Some(f) = floor
+-                        && frame < f
+-                    {
+-                        out.push(v(
+-                            Prop::P3,
+-                            r.at,
+-                            Some(node),
+-                            format!("rolled back to frame {frame}, below its floor {f}"),
+-                        ));
+-                    }
+-                }
+-                _ => {}
+-            }
+-        }
+-    }
+-    out
+-}
+-
+-/// A void as one node holds it: the deciding cut, and the reason.
+-type VoidVerdict = ((Line, Height), u16);
+-
+-/// P4, the trace half: every void is decided by a named final cut, and honest nodes agree on each void. A node that
+-/// holds the deciding cut must hold the same void, with the same reason. (The independent re-check of included
+-/// chains needs the entries and comes with the runner.)
+-pub fn p4_voids(t: &Trace) -> Vec<Violation> {
+-    let mut out = Vec::new();
+-    let mut finals: BTreeMap<Node, Vec<(Line, Height)>> = BTreeMap::new();
+-    let mut voids: BTreeMap<Node, BTreeMap<EntryRef, VoidVerdict>> = BTreeMap::new();
+-    for r in &t.records {
+-        if !t.honest.contains(&r.node) {
+-            continue;
+-        }
+-        match r.ev {
+-            Ev::Final { line, height, .. } => finals.entry(r.node).or_default().push((line, height)),
+-            Ev::Voided { entry, by: None, .. } => {
+-                out.push(v(Prop::P4, r.at, Some(r.node), format!("{entry:?} voided with no deciding cut")));
+-            }
+-            Ev::Voided { entry, by: Some(c), reason } => {
+-                if let Some(&(c0, r0)) = voids.entry(r.node).or_default().get(&entry)
+-                    && (c0, r0) != (c, reason)
+-                {
+-                    out.push(v(
+-                        Prop::P4,
+-                        r.at,
+-                        Some(r.node),
+-                        format!("{entry:?} voided twice: {c0:?}/{r0}, then {c:?}/{reason}"),
+-                    ));
+-                }
+-                voids.entry(r.node).or_default().insert(entry, (c, reason));
+-            }
+-            _ => {}
+-        }
+-    }
+-    let end = t.records.last().map_or(0, |r| r.at);
+-    for (&a, va) in &voids {
+-        for (entry, &(cut, reason)) in va {
+-            for &b in &t.honest {
+-                if b == a || !finals.get(&b).is_some_and(|f| f.contains(&cut)) {
+-                    continue;
+-                }
+-                match voids.get(&b).and_then(|vb| vb.get(entry)) {
+-                    Some(&(c2, r2)) if (c2, r2) == (cut, reason) => {}
+-                    Some(&(c2, r2)) => out.push(v(
+-                        Prop::P4,
+-                        end,
+-                        Some(b),
+-                        format!(
+-                            "{entry:?}: node {a} voided it by {cut:?} for reason {reason}; this node by {c2:?} for {r2}"
+-                        ),
+-                    )),
+-                    None => out.push(v(
+-                        Prop::P4,
+-                        end,
+-                        Some(b),
+-                        format!("{entry:?}: node {a} voided it by {cut:?}; this node holds that cut and no void"),
+-                    )),
+-                }
+-            }
+-        }
+-    }
+-    out
+-}
+-
+ /// P6. No call into code under test panicked on any node, and every invalid input from an adversary is refused, or
+ /// reported as a fault, by its receiver, naming the adversary.
+ pub fn p6_no_abort(t: &Trace) -> Vec<Violation> {
+@@ -314,33 +99,6 @@ pub fn p8_no_pause(t: &Trace) -> Vec<Violation> {
+         .collect()
+ }
+ 
+-/// P5. Once faults stop at `from`, every honest node sees a new final cut within `bound`.
+-pub fn p5_progress(t: &Trace, from: Nanos, bound: Nanos) -> Vec<Violation> {
+-    t.honest
+-        .iter()
+-        .filter(|&&n| !t.of(n).any(|r| matches!(r.ev, Ev::Final { .. }) && r.at >= from && r.at <= from + bound))
+-        .map(|&n| {
+-            v(
+-                Prop::P5,
+-                from + bound,
+-                Some(n),
+-                format!("no final cut within {bound} ns of the faults ending at {from} ns"),
+-            )
+-        })
+-        .collect()
+-}
+-
+-/// Every default property of a scenario (DESIGN.md 5.2) that needs no extra input.
+-pub fn defaults(t: &Trace, replay: &BTreeMap<(Line, Frame), Hash>) -> Vec<Violation> {
+-    let mut out = p1_agreement(t);
+-    out.extend(p2_live_equals_replay(t, replay));
+-    out.extend(p3_no_final_undone(t));
+-    out.extend(p4_voids(t));
+-    out.extend(p6_no_abort(t));
+-    out.extend(p15_source_contract(t));
+-    out
+-}
+-
+ /// P15. Every `Breach` the recorder saw on an honest node (DESIGN.md 5, P15).
+ ///
+ /// The recorder counts an entry held once `receive` returns Ok: an agreement that drops a valid entry without refusing
+@@ -356,11 +114,6 @@ pub fn p15_source_contract(t: &Trace) -> Vec<Violation> {
+         .collect()
+ }
+ 
+-// ---------------------------------------------------------------------------------------------------------------
+-// M2 F6 H: the properties without the vote (the F6 H plan, with @engine-architect). Nothing is final: a frame is
+-// settled below h, and members compare signed roots at signature frames.
+-// ---------------------------------------------------------------------------------------------------------------
+-
+ /// P1s. At every signature frame two honest members both signed with one set digest, their roots are equal; and no
+ /// honest pair is ever reported `Desynced`, in the trace's pair events or in the pair states each node answers at the
+ /// end (`end_pairs`: node to its pairs; read from `Agreement::pair_states`, so a missed event can't hide one). A node
+@@ -423,12 +176,6 @@ pub fn p1s_sig_agreement(t: &Trace, end_pairs: &BTreeMap<Node, Vec<(Node, Node,
+     out
+ }
+ 
+-/// P2s. Every honest root signed with the served set's digest equals an offline replay of the served entries below
+-/// its frame. `replay` maps the frame to the replay's root; it is built from the served entries (the hold's held
+-/// entries left out) and a plain step loop, never from the code under test. The served set's digest at a frame is
+-/// the honest members' `Settled` there (P4s holds them equal). A signature with another digest is compared with
+-/// nothing here: note 2.3 signs a frame first when it leaves the rollback window (rule 1) and again after a re-run
+-/// (rule 2), with what the member held then, and P1s judges those member against member.
+ /// (M2 F6) One version of a member's served log, for P2s after a broken stamping promise changed settled rows: the
+ /// served set's digest at each frame while this version stood, and the replay's root at each frame.
+ #[derive(Clone, Debug, Default, PartialEq, Eq)]
+@@ -470,10 +217,11 @@ pub fn p2s_versions(t: &Trace, versions: &[ReplayVersion]) -> Vec<Violation> {
+     out
+ }
+ 
+-/// (@engine-architect's L3) How many honest roots [`p2s_live_equals_replay`] actually compared with the replay: signed
+-/// with the served set's digest at their frame, where the replay has a root. A run asserting P2s held should also
++/// (@engine-architect's L3) How many honest roots above frame `above` [`p2s_live_equals_replay`] actually compared with
++/// the replay: signed with the served set's digest at their frame, where the replay has a root. A root at a frame is of
++/// the entries below it, so with the first entry's frame for `above` none of them is of the world nobody has touched. A run asserting P2s held should also
+ /// assert this is not zero, or a digest mismatch between the harness and the replica would pass it vacuously.
+-pub fn p2s_compared(t: &Trace, replay: &BTreeMap<Frame, Hash>) -> usize {
++pub fn p2s_compared(t: &Trace, replay: &BTreeMap<Frame, Hash>, above: Frame) -> usize {
+     let mut served: BTreeMap<Frame, Hash> = BTreeMap::new();
+     for r in &t.records {
+         if let Ev::Settled { frame, served: s } = r.ev
+@@ -485,7 +233,8 @@ pub fn p2s_compared(t: &Trace, replay: &BTreeMap<Frame, Hash>) -> usize {
+     (t.records.iter())
+         .filter(|r| match r.ev {
+             Ev::SigRoot { frame, digest, .. } => {
+-                t.honest.contains(&r.node)
++                frame > above
++                    && t.honest.contains(&r.node)
+                     && !t.excused(r.node, r.at)
+                     && served.get(&frame) == Some(&digest)
+                     && replay.contains_key(&frame)
+@@ -495,6 +244,12 @@ pub fn p2s_compared(t: &Trace, replay: &BTreeMap<Frame, Hash>) -> usize {
+         .count()
+ }
+ 
++/// P2s. Every honest root signed with the served set's digest equals an offline replay of the served entries below
++/// its frame. `replay` maps the frame to the replay's root; it is built from the served entries (the hold's held
++/// entries left out) and a plain step loop, never from the code under test. The served set's digest at a frame is
++/// the honest members' `Settled` there (P4s holds them equal). A signature with another digest is compared with
++/// nothing here: note 2.3 signs a frame first when it leaves the rollback window (rule 1) and again after a re-run
++/// (rule 2), with what the member held then, and P1s judges those member against member.
+ pub fn p2s_live_equals_replay(t: &Trace, replay: &BTreeMap<Frame, Hash>) -> Vec<Violation> {
+     let mut out = Vec::new();
+     let mut served: BTreeMap<Frame, Hash> = BTreeMap::new();
+@@ -694,214 +449,11 @@ pub fn defaults_settled_but_p2s(
+     out
+ }
+ 
+-/// The planted-violation tests (DESIGN.md 6.2): a clean trace passes every checker, and each planted fault is
+-/// reported by its own checker, with its own property id.
++/// Each property bites on its planted violation (DESIGN.md 6.2), and a clean trace passes them all.
+ #[cfg(test)]
+ mod bite {
+     use super::*;
+-    use crate::trace::InvalidInput;
+-
+-    const A: Hash = [1; 32];
+-    const B: Hash = [2; 32];
+-
+-    /// Three honest nodes; two final cuts; one void decided by the second cut; one refused invalid input from the
+-    /// faulty node 4; one rollback to the first final frame (allowed).
+-    fn clean() -> (Trace, BTreeMap<(Line, Frame), Hash>) {
+-        let mut t = Trace { honest: [1, 2, 3].into(), ..Default::default() };
+-        let e = EntryRef { author: 4, seq: 7 };
+-        for n in 1..=3 {
+-            t.push(10, n, Ev::ReplicaRoot { frame: 10, root: A });
+-            t.push(20, n, Ev::Final { line: 0, height: 1, frame: 10, cut: A, root: A });
+-            t.push(21, n, Ev::Floor { frame: 10 });
+-            t.push(25, n, Ev::RolledBack { frame: 10 });
+-            t.push(30, n, Ev::ReplicaRoot { frame: 20, root: B });
+-            t.push(40, n, Ev::Final { line: 0, height: 2, frame: 20, cut: B, root: B });
+-            t.push(41, n, Ev::Voided { entry: e, by: Some((0, 2)), reason: 3 });
+-        }
+-        t.invalid_inputs.push(InvalidInput { at: 5, author: 4, to: 1, label: "garbage".into() });
+-        t.push(6, 1, Ev::Fault { author: 4, reason: 1 });
+-        let replay = [((0, 10), A), ((0, 20), B)].into();
+-        (t, replay)
+-    }
+-
+-    fn props_of(vs: &[Violation]) -> Vec<Prop> {
+-        let mut p: Vec<Prop> = vs.iter().map(|v| v.prop).collect();
+-        p.dedup();
+-        p
+-    }
+-
+-    #[test]
+-    fn the_clean_trace_passes_everything() {
+-        let (t, r) = clean();
+-        let all = defaults(&t, &r);
+-        assert!(all.is_empty(), "{all:#?}");
+-        assert!(p8_no_pause(&t).is_empty());
+-    }
+-
+-    #[test]
+-    fn p1_bites_on_a_split_cut_and_on_a_diverged_replica() {
+-        let (mut t, _) = clean();
+-        t.push(50, 2, Ev::Final { line: 0, height: 3, frame: 30, cut: A, root: A });
+-        t.push(49, 2, Ev::ReplicaRoot { frame: 30, root: A });
+-        t.push(50, 3, Ev::Final { line: 0, height: 3, frame: 30, cut: B, root: B });
+-        t.push(49, 3, Ev::ReplicaRoot { frame: 30, root: B });
+-        assert_eq!(props_of(&p1_agreement(&t)), vec![Prop::P1]);
+-
+-        let (mut t, _) = clean();
+-        t.push(31, 3, Ev::ReplicaRoot { frame: 20, root: A }); // node 3's replica differs at the final frame
+-        let vs = p1_agreement(&t);
+-        assert_eq!(vs.len(), 1, "{vs:#?}");
+-        assert_eq!(vs[0].node, Some(3));
+-    }
+-
+-    #[test]
+-    fn p1_excuses_a_deliberately_corrupted_node_only_inside_its_window() {
+-        let (mut t, _) = clean();
+-        t.push(31, 3, Ev::ReplicaRoot { frame: 20, root: A });
+-        t.corrupted.insert(3, (30, 100));
+-        assert!(p1_agreement(&t).is_empty());
+-        t.corrupted.insert(3, (30, 31));
+-        assert_eq!(props_of(&p1_agreement(&t)), vec![Prop::P1]);
+-    }
+-
+-    #[test]
+-    fn p2_bites_when_the_replay_differs_or_is_short() {
+-        let (t, mut r) = clean();
+-        r.insert((0, 20), A);
+-        assert_eq!(props_of(&p2_live_equals_replay(&t, &r)), vec![Prop::P2]);
+-        let (t, mut r) = clean();
+-        r.remove(&(0, 20)); // the replay was given one entry fewer and stopped short
+-        assert_eq!(p2_live_equals_replay(&t, &r).len(), 3);
+-    }
+-
+-    #[test]
+-    fn p3_bites_below_the_floor_but_not_at_it() {
+-        let (mut t, _) = clean();
+-        t.push(44, 2, Ev::Floor { frame: 20 });
+-        t.push(45, 2, Ev::RolledBack { frame: 20 }); // at the floor: the base of a replay
+-        assert!(p3_no_final_undone(&t).is_empty());
+-        t.push(46, 2, Ev::RolledBack { frame: 19 });
+-        let vs = p3_no_final_undone(&t);
+-        assert_eq!((vs.len(), vs[0].prop, vs[0].node), (1, Prop::P3, Some(2)));
+-    }
+-
+-    #[test]
+-    fn p3_lets_a_non_voter_resimulate_between_its_floor_and_a_newer_final_cut() {
+-        // @design-reviewer's case: node 3 learns cut 0/3 at frame 30 is final before it holds all of
+-        // its entries. Its floor stays at 20, and re-simulating from 25 is correct. Once it holds them, its floor is
+-        // 30, and the same rollback undoes a final frame.
+-        let (mut t, _) = clean();
+-        t.push(44, 3, Ev::Floor { frame: 20 });
+-        t.push(50, 3, Ev::Final { line: 0, height: 3, frame: 30, cut: A, root: A });
+-        t.push(51, 3, Ev::RolledBack { frame: 25 });
+-        assert!(p3_no_final_undone(&t).is_empty());
+-        t.push(52, 3, Ev::Floor { frame: 30 });
+-        t.push(53, 3, Ev::RolledBack { frame: 25 });
+-        assert_eq!(p3_no_final_undone(&t).len(), 1);
+-    }
+-
+-    #[test]
+-    fn p3_bites_when_a_floor_moves_back() {
+-        let (mut t, _) = clean();
+-        t.push(44, 1, Ev::Floor { frame: 20 });
+-        t.push(45, 1, Ev::Floor { frame: 15 });
+-        assert_eq!(props_of(&p3_no_final_undone(&t)), vec![Prop::P3]);
+-    }
+-
+-    #[test]
+-    fn p3_bites_when_a_final_height_goes_back() {
+-        let (mut t, _) = clean();
+-        t.push(60, 1, Ev::Final { line: 0, height: 1, frame: 10, cut: A, root: A });
+-        assert_eq!(props_of(&p3_no_final_undone(&t)), vec![Prop::P3]);
+-    }
+-
+-    #[test]
+-    fn p4_bites_on_a_void_by_arrival_a_missing_void_and_a_different_reason() {
+-        let (mut t, _) = clean();
+-        t.push(42, 1, Ev::Voided { entry: EntryRef { author: 4, seq: 9 }, by: None, reason: 3 });
+-        assert_eq!(props_of(&p4_voids(&t)), vec![Prop::P4]);
+-
+-        let (mut t, _) = clean();
+-        t.records.retain(|r| !(r.node == 3 && matches!(r.ev, Ev::Voided { .. })));
+-        let vs = p4_voids(&t);
+-        assert!(!vs.is_empty() && vs.iter().all(|v| v.prop == Prop::P4 && v.node == Some(3)), "{vs:#?}");
+-
+-        let (mut t, _) = clean();
+-        for r in &mut t.records {
+-            if r.node == 2
+-                && let Ev::Voided { reason, .. } = &mut r.ev
+-            {
+-                *reason = 4;
+-            }
+-        }
+-        assert!(!p4_voids(&t).is_empty());
+-    }
+-
+-    #[test]
+-    fn p4_does_not_demand_a_void_from_a_node_without_the_deciding_cut() {
+-        let (mut t, _) = clean();
+-        t.records.retain(|r| !(r.node == 3 && matches!(r.ev, Ev::Voided { .. } | Ev::Final { height: 2, .. })));
+-        assert!(p4_voids(&t).is_empty());
+-    }
+-
+-    #[test]
+-    fn p6_bites_on_a_panic_and_on_an_unrefused_invalid_input() {
+-        let (mut t, _) = clean();
+-        t.push(70, 2, Ev::Panicked { call: "receive".into(), message: "index out of bounds".into() });
+-        assert_eq!(props_of(&p6_no_abort(&t)), vec![Prop::P6]);
+-
+-        let (mut t, _) = clean();
+-        t.invalid_inputs.push(InvalidInput { at: 50, author: 4, to: 2, label: "forged hand".into() });
+-        assert_eq!(p6_no_abort(&t).len(), 1);
+-        t.push(51, 2, Ev::Refused { entry: EntryRef { author: 4, seq: 8 }, reason: 2 });
+-        assert!(p6_no_abort(&t).is_empty());
+-    }
+-
+-    #[test]
+-    fn p6_does_not_accept_a_refusal_from_before_the_input_or_naming_someone_else() {
+-        let (mut t, _) = clean();
+-        t.invalid_inputs.push(InvalidInput { at: 50, author: 4, to: 2, label: "garbage".into() });
+-        t.push(49, 2, Ev::Fault { author: 4, reason: 1 });
+-        t.push(52, 2, Ev::Fault { author: 3, reason: 1 });
+-        assert_eq!(p6_no_abort(&t).len(), 1);
+-    }
+-
+-    #[test]
+-    fn p5_bites_when_a_node_makes_no_progress_after_the_faults_stop() {
+-        let (t, _) = clean();
+-        assert!(p5_progress(&t, 15, 30).is_empty(), "every node finalized at 20 and 40");
+-        let v = p5_progress(&t, 41, 1_000);
+-        assert_eq!(v.len(), 3);
+-        assert!(v.iter().all(|x| x.prop == Prop::P5));
+-        let (mut t, _) = clean();
+-        t.records.retain(|r| !(r.node == 2 && matches!(r.ev, Ev::Final { height: 2, .. })));
+-        assert_eq!(p5_progress(&t, 30, 20).iter().map(|x| x.node).collect::<Vec<_>>(), vec![Some(2)]);
+-    }
+-
+-    #[test]
+-    fn p8_bites_on_one_paused_frame_of_an_honest_node_only() {
+-        let (mut t, _) = clean();
+-        t.push(80, 4, Ev::Paused { frame: 50 });
+-        assert!(p8_no_pause(&t).is_empty(), "a faulty node's pause is not P8's business");
+-        t.push(80, 1, Ev::Paused { frame: 50 });
+-        assert_eq!(props_of(&p8_no_pause(&t)), vec![Prop::P8]);
+-    }
+-    #[test]
+-    fn p15_bites_on_a_breach_of_an_honest_node_only() {
+-        let (mut t, r) = clean();
+-        let breach = || Ev::Breach { rule: "entries_at", detail: "frame 20 holds 1 entry not served".into() };
+-        t.push(90, 4, breach());
+-        assert!(p15_source_contract(&t).is_empty(), "a faulty node's breach is not P15's business");
+-        t.push(90, 2, breach());
+-        assert_eq!(props_of(&defaults(&t, &r)), vec![Prop::P15]);
+-    }
+-}
+-
+-/// M2 F6 H: each vote-free property bites on its planted violation (DESIGN.md 6.2), and a clean settled trace passes
+-/// them all.
+-#[cfg(test)]
+-mod bite_settled {
+-    use super::*;
++    use crate::trace::{EntryRef, InvalidInput};
+ 
+     const D: Hash = [7; 32];
+     const R1: Hash = [1; 32];
+@@ -938,6 +490,38 @@ mod bite_settled {
+         let (t, r, e) = clean();
+         let all = defaults_settled(&t, &r, &e, IV);
+         assert!(all.is_empty(), "{all:#?}");
++        assert!(p8_no_pause(&t).is_empty());
++    }
++
++    #[test]
++    fn p6_bites_on_a_panic_and_on_an_unrefused_invalid_input() {
++        let (mut t, r, e) = clean();
++        t.push(70, 2, Ev::Panicked { call: "receive".into(), message: "index out of bounds".into() });
++        assert!(bites(&defaults_settled(&t, &r, &e, IV), Prop::P6, "receive panicked"));
++
++        let (mut t, _, _) = clean();
++        t.invalid_inputs.push(InvalidInput { at: 50, author: 4, to: 2, label: "forged hand".into() });
++        assert!(bites(&p6_no_abort(&t), Prop::P6, "'forged hand' from 4 was never refused"));
++        t.push(51, 2, Ev::Refused { entry: EntryRef { author: 4, seq: 8 }, reason: 2 });
++        assert!(p6_no_abort(&t).is_empty());
++    }
++
++    #[test]
++    fn p6_does_not_accept_a_refusal_from_before_the_input_or_naming_someone_else() {
++        let (mut t, _, _) = clean();
++        t.invalid_inputs.push(InvalidInput { at: 50, author: 4, to: 2, label: "garbage".into() });
++        t.push(49, 2, Ev::Fault { author: 4, reason: 1 });
++        t.push(52, 2, Ev::Fault { author: 3, reason: 1 });
++        assert_eq!(p6_no_abort(&t).len(), 1);
++    }
++
++    #[test]
++    fn p8_bites_on_one_paused_frame_of_an_honest_node_only() {
++        let (mut t, _, _) = clean();
++        t.push(80, 4, Ev::Paused { frame: 50 });
++        assert!(p8_no_pause(&t).is_empty(), "a faulty node's pause is not P8's business");
++        t.push(80, 1, Ev::Paused { frame: 50 });
++        assert!(bites(&p8_no_pause(&t), Prop::P8, "paused at frame 50"));
+     }
+ 
+     #[test]
+@@ -1179,6 +763,9 @@ mod bite_settled {
+         let (mut t, _, _) = clean();
+         t.push(30, 2, Ev::Breach { rule: "horizon", detail: "the horizon went back from 24 to 12".into() });
+         assert!(bites(&p15s_source_contract(&t), Prop::P15, "horizon went back"));
++        let (mut t, _, _) = clean();
++        t.push(30, 4, Ev::Breach { rule: "horizon", detail: "the horizon went back from 24 to 12".into() });
++        assert!(p15s_source_contract(&t).is_empty(), "a faulty node's breach is not P15's business");
+     }
+ 
+     #[test]
+diff --git a/crates/pe-harness/src/randsched.rs b/crates/pe-harness/src/randsched.rs
+index 82284ccc0471cc0a68df84d64967a815bcc0cc33..229e1735c8ff6f89f92ae89cd28a0758c8cdb4d2 100644
+--- a/crates/pe-harness/src/randsched.rs
++++ b/crates/pe-harness/src/randsched.rs
+@@ -5,28 +5,36 @@
+ //! at a time, then in length, while it still fails the same way. The result is small enough to read, and it is the
+ //! regression scenario.
+ //!
+-//! This is the generator's M0 form, over [`crate::mock::LockstepNode`] and its faults: silences, partitions and
+-//! adversary garbage. The Byzantine shapes of the old widening, the GST stabilisation and P5 and P11 checks come with
+-//! pe-agree. The mock does not retransmit, so it can only be judged on safety (P1-P4, P6).
++//! It runs over [`SeamNode`]: today's drive loop and `KvSeamReplica`, with the lockstep mock ([`Lockstep`]) or
++//! pe-agree ([`PeAgree`]) behind S3. The faults are silences, partitions and an adversary's garbage: bytes that don't
++//! decode, and entries in the name of a member that never signed them. A silence drops what a node sends, which no real
++//! link does without an end, so a run is judged on safety only (P1s to P4s, P6, P15s, P16s) and may stop settling.
+ 
+ use std::collections::BTreeMap;
+ 
++use pe_seams::test_util::{EntryBuilder, TestKeys};
++use pe_seams::{Agreement, Class, SignedEntry, SimRate};
++
+ use crate::clock::{MS, Nanos, SEC};
+ use crate::kv::{KvReplica, Op, Template};
+-use crate::mock;
++use crate::kvrep::{KvSeamReplica, payload};
++use crate::lockstep::{LockstepAgreement, SIG_EVERY};
+ use crate::net::{LinkCfg, NodeId, Partition};
+ use crate::props::{self, Prop, Violation};
+ use crate::rng::{Purpose, below, draw};
+-use crate::sim::{NodeFault, NodeUnderTest, Scenario, reference_log, replay, run};
++use crate::seamnode::{SeamNode, agree_config, key_index};
++use crate::sim::{NodeFault, Scenario, judge_settled, reference_log, replay, run};
+ 
+ pub const HZ: u32 = 60;
+ pub const OBJECTS: [u128; 4] = [10, 11, 12, 13];
++/// The lockstep mock's marks and pe-agree's cadence.
++const CADENCE_NS: i64 = 100_000_000;
+ 
+ #[derive(Clone, Debug, PartialEq, Eq)]
+ pub enum Garbage {
+     /// Bytes that do not decode.
+     Short,
+-    /// A well-formed message for `frame`, in the name of `name`, which is not the sender.
++    /// A well-formed entry stamped `frame`, in the name of `name`, signed by the sender.
+     ForgedName { name: NodeId, frame: u64, value: i64 },
+ }
+ 
+@@ -126,7 +134,13 @@ pub fn generate(seed: u64) -> Schedule {
+     Schedule { seed, members, faulty, link, end, items }
+ }
+ 
+-pub fn to_scenario(s: &Schedule) -> Scenario {
++/// The members' keys in the run of `s`.
++fn keys(s: &Schedule) -> TestKeys {
++    TestKeys::new(s.seed, s.members.len() as u32)
++}
++
++/// The scenario of `s`, with entries on the wire as `frame_entry` puts them.
++fn to_scenario(s: &Schedule, frame_entry: impl Fn(&SignedEntry) -> Vec<u8>) -> Scenario {
+     let mut sc = Scenario::new(s.seed, s.end);
+     sc.link = s.link.clone();
+     sc.faulty.extend(s.faulty);
+@@ -142,10 +156,9 @@ pub fn to_scenario(s: &Schedule) -> Scenario {
+             Item::Garbage { from, to, at, kind } => {
+                 let (bytes, label) = match kind {
+                     Garbage::Short => (vec![0xEE; 7], "short".to_string()),
+-                    Garbage::ForgedName { name, frame, value } => (
+-                        mock::encode(*name, *frame, &[Op::Set { obj: OBJECTS[0], field: 9, value: *value }]),
+-                        format!("in the name of {name}"),
+-                    ),
++                    Garbage::ForgedName { name, frame, value } => {
++                        (frame_entry(&forged(&keys(s), *from, *name, *frame, *value)), format!("in the name of {name}"))
++                    }
+                 };
+                 sc.faults.push(NodeFault::Garbage { from: *from, to: *to, at: *at, bytes, label });
+             }
+@@ -154,39 +167,108 @@ pub fn to_scenario(s: &Schedule) -> Scenario {
+     sc
+ }
+ 
++/// The first entry of a new chain of `name`'s, signed by `from`. A chain of its own, since a copy of a place in
++/// `name`'s real chain that is no longer kept is dropped without a word, by design.
++fn forged(keys: &TestKeys, from: NodeId, name: NodeId, frame: u64, value: i64) -> SignedEntry {
++    let line = pe_seams::LineId::origin();
++    let set = payload(&[Op::Set { obj: OBJECTS[0], field: 9, value }]);
++    let entry = EntryBuilder::on_chain(keys, key_index(keys, name), line, 1).next_unsigned(
++        Class::Edit,
++        pe_seams::Frame(frame),
++        set,
++    );
++    EntryBuilder::new(keys, key_index(keys, from)).sign(entry)
++}
++
+ /// What randsched runs a schedule against.
+ pub trait Target {
+-    type Node: NodeUnderTest;
+-    fn nodes(&self, s: &Schedule) -> BTreeMap<NodeId, Self::Node>;
+-    fn genesis(&self, s: &Schedule) -> KvReplica;
++    type Agreement: Agreement;
++    /// Node `id` of a session over `keys`, with `replica`.
++    fn node(&self, keys: &TestKeys, id: NodeId, replica: KvSeamReplica) -> SeamNode<Self::Agreement>;
++    /// The message that carries `e`.
++    fn frame_entry(&self, e: &SignedEntry) -> Vec<u8>;
+ }
+ 
+ /// The lockstep mock, optionally with its planted bug.
+-pub struct MockTarget {
++pub struct Lockstep {
+     pub accept_forged_name: bool,
+ }
+ 
+-impl Target for MockTarget {
+-    type Node = mock::LockstepNode;
+-    fn nodes(&self, s: &Schedule) -> BTreeMap<NodeId, mock::LockstepNode> {
+-        s.members
+-            .iter()
+-            .map(|&m| {
+-                let mut node = mock::LockstepNode::new(m, &s.members, &Template::AllAdmin, &OBJECTS, HZ);
+-                node.accept_forged_name = self.accept_forged_name;
+-                (m, node)
+-            })
+-            .collect()
++impl Target for Lockstep {
++    type Agreement = LockstepAgreement;
++    fn node(&self, keys: &TestKeys, id: NodeId, replica: KvSeamReplica) -> SeamNode<LockstepAgreement> {
++        let mut node = SeamNode::lockstep_over(keys, id, replica, rate(), CADENCE_NS);
++        node.agree.accept_forged_name = self.accept_forged_name;
++        node
++    }
++    fn frame_entry(&self, e: &SignedEntry) -> Vec<u8> {
++        LockstepAgreement::entry_message(e)
++    }
++}
++
++/// pe-agree, at its defaults but for the mock's signature interval, so a run of a few seconds signs often enough.
++/// Optionally with a planted bug in the first member's world.
++pub struct PeAgree {
++    pub first_adds_wrong: bool,
++}
++
++impl Target for PeAgree {
++    type Agreement = pe_agree::Node;
++    fn node(&self, keys: &TestKeys, id: NodeId, replica: KvSeamReplica) -> SeamNode<pe_agree::Node> {
++        let mut cfg = agree_config(keys, CADENCE_NS);
++        cfg.sig_every = SIG_EVERY;
++        let replica = if self.first_adds_wrong && id == 1 { replica.adding_wrong() } else { replica };
++        SeamNode::agree_over(keys, id, cfg, replica, rate())
++    }
++    fn frame_entry(&self, e: &SignedEntry) -> Vec<u8> {
++        pe_agree::codec::encode(&pe_agree::codec::Wire::Entries(vec![e.clone()]))
+     }
+-    fn genesis(&self, s: &Schedule) -> KvReplica {
+-        KvReplica::new(&s.members, &Template::AllAdmin, &OBJECTS)
++}
++
++fn rate() -> SimRate {
++    SimRate::new(HZ).unwrap_or_default()
++}
++
++/// One schedule's outcome.
++pub struct Outcome {
++    pub violations: Vec<Violation>,
++    /// How many signed roots P2s held to the replay at frames above the first served entry: 0 if no entry was served. The
++    /// roots before it are of a world that nobody has touched, and prove nothing.
++    pub compared: usize,
++    /// Whether every input was served, and a root above the last of them was held to the replay.
++    pub to_the_end: bool,
++    /// The adversary's invalid inputs that were delivered.
++    pub delivered: usize,
++}
++
++/// Runs one schedule and judges it by every default property.
++pub fn outcome<T: Target>(t: &T, s: &Schedule) -> Outcome {
++    let keys = keys(s);
++    let nodes: BTreeMap<_, _> = (s.members.iter())
++        .map(|&id| {
++            let replica = KvSeamReplica::new(keys.sorted_keys(), &Template::AllAdmin, &OBJECTS);
++            (id, t.node(&keys, id, replica))
++        })
++        .collect();
++    let r = run(&to_scenario(s, |e| t.frame_entry(e)), nodes);
++    let genesis = KvReplica::new(&s.members, &Template::AllAdmin, &OBJECTS);
++    let log = reference_log(&r);
++    let roots = replay(genesis.clone(), &log);
++    let above = |f: Option<u64>| f.map_or(0, |f| props::p2s_compared(&r.trace, &roots, f));
++    let served = || log.iter().filter(|(_, entries)| !entries.is_empty());
++    let inputs = s.items.iter().filter(|i| matches!(i, Item::Input { .. })).count();
++    let all = served().map(|(_, entries)| entries.len()).sum::<usize>() == inputs;
++    Outcome {
++        compared: above(served().map(|(f, _)| *f).min()),
++        to_the_end: all && above(served().map(|(f, _)| *f).max()) > 0,
++        delivered: r.trace.invalid_inputs.len(),
++        violations: judge_settled(&r, genesis, SIG_EVERY),
+     }
+ }
+ 
+-/// Runs one schedule and returns its safety violations (P1-P4, P6).
++/// [`outcome`]'s violations.
+ pub fn evaluate<T: Target>(t: &T, s: &Schedule) -> Vec<Violation> {
+-    let r = run(&to_scenario(s), t.nodes(s));
+-    props::defaults(&r.trace, &replay(t.genesis(s), &reference_log(&r)))
++    outcome(t, s).violations
+ }
+ 
+ /// The properties a set of violations breaks, sorted and without repeats.
+diff --git a/crates/pe-harness/src/s2replay.rs b/crates/pe-harness/src/s2replay.rs
+index 356313881f3d852d54ef1041ba421f632e37a795..ce78ed6318eef29ab2959b48a68342e47434e1d9 100644
+--- a/crates/pe-harness/src/s2replay.rs
++++ b/crates/pe-harness/src/s2replay.rs
+@@ -17,7 +17,7 @@ use std::time::Duration;
+ use pe_seams::{EntrySource, Frame as SeamFrame, Replica, SignedEntry};
+ 
+ use crate::seamnode::FinalLog;
+-use crate::trace::{Frame, Hash, Line};
++use crate::trace::{Frame, Hash};
+ 
+ /// The longest run the replay steps: a minute at 60 Hz, a bound chosen well above the runs measured (240 frames),
+ /// not a measured limit.
+@@ -44,14 +44,14 @@ impl EntrySource for Static {
+ }
+ 
+ /// The straight replay through S2 of `log`'s entries, taking the root at each of `frames` (the signature frames
+-/// members signed) with `root_at` (`Replica::root_at`, or a test's stand-in). Roots on line 0. A frame whose root the
++/// members signed) with `root_at` (`Replica::root_at`, or a test's stand-in). A frame whose root the
+ /// replica can't give is left out, and P2s reports it as missing. Empty if a frame passes [`MAX_FRAMES`].
+ pub fn replay_frames<R: Replica>(
+     mut replica: R,
+     log: &FinalLog,
+     frames: &BTreeSet<Frame>,
+     root_at: impl Fn(&mut R, SeamFrame, &mut dyn EntrySource) -> Result<pe_seams::Hash, pe_seams::RootError>,
+-) -> BTreeMap<(Line, Frame), Hash> {
++) -> BTreeMap<Frame, Hash> {
+     if frames.last().is_some_and(|&f| f > MAX_FRAMES) {
+         return BTreeMap::new();
+     }
+@@ -67,7 +67,7 @@ pub fn replay_frames<R: Replica>(
+             calls += 1;
+         }
+         if let Ok(root) = root_at(&mut replica, SeamFrame(f), &mut src) {
+-            out.insert((0, f), root.0);
++            out.insert(f, root.0);
+         }
+     }
+     out
+diff --git a/crates/pe-harness/src/seamnode.rs b/crates/pe-harness/src/seamnode.rs
+index 11088c9f0595d96cc3af4c7eebfb653b8ce14a04..deefb093a480013bc7a5c15d950ee8cba48b6927 100644
+--- a/crates/pe-harness/src/seamnode.rs
++++ b/crates/pe-harness/src/seamnode.rs
+@@ -175,7 +175,7 @@ impl NodeReplica for KvSeamReplica {
+         KvSeamReplica::set_sig_interval(self, interval);
+     }
+     fn log_ops(&self, entry: &SignedEntry) -> Vec<Op> {
+-        crate::mock::decode(&entry.entry.payload).map(|(_, _, ops)| ops).unwrap_or_default()
++        crate::codec::decode(&entry.entry.payload).map(|(_, _, ops)| ops).unwrap_or_default()
+     }
+ }
+ 
+@@ -382,7 +382,7 @@ impl<R: NodeReplica> SeamNode<pe_agree::Node, R> {
+ }
+ 
+ /// The index in `keys` of node `id`, the `id`-th member in key order (from 1).
+-fn key_index(keys: &TestKeys, id: NodeId) -> usize {
++pub fn key_index(keys: &TestKeys, id: NodeId) -> usize {
+     let sorted = keys.sorted_keys();
+     let key = sorted[(id as usize).saturating_sub(1)];
+     (0..keys.len()).find(|&j| keys.key(j) == key).unwrap_or(0)
+@@ -895,7 +895,6 @@ impl<A: Agreement, R: NodeReplica> SeamNode<A, R> {
+                     }
+                     self.events.push(Ev::Voided {
+                         entry: TraceEntry { author: node_of(&self.keys, &author), seq: trace_seq(&entry) },
+-                        by: None,
+                         reason: reason as u16,
+                     });
+                 }
+diff --git a/crates/pe-harness/src/sim.rs b/crates/pe-harness/src/sim.rs
+index f41f3a0626e0a3f2a6968f5344a62ab88ab8dc68..50dec6098ac6bdaf54419a5f4ea312b52e516d1e 100644
+--- a/crates/pe-harness/src/sim.rs
++++ b/crates/pe-harness/src/sim.rs
+@@ -2,8 +2,7 @@
+ //! the trace that the checkers read.
+ //!
+ //! The runner drives anything that implements [`NodeUnderTest`]: a node made of an agreement, a replica and the
+-//! rollback driver. Until pe-seams v0, the only one is the mock [`crate::mock::LockstepNode`]. With the seams, a
+-//! node is pe-agree (S3) plus a replica (S2) plus the shared driver, and this runner stays as it is.
++//! rollback driver, [`crate::seamnode::SeamNode`].
+ //!
+ //! Each step, in order: deliveries that are due, scenario faults, plan inputs, `tick`, then the node's events into
+ //! the trace. Every call into a node is wrapped in `catch_unwind`. A panic is recorded (P6), and that node is not
+@@ -15,7 +14,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
+ use crate::clock::{LocalClock, MS, Nanos};
+ use crate::kv::{KvEntry, KvReplica, Op};
+ use crate::net::{Lane, LinkCfg, Net, NodeId, Partition};
+-use crate::trace::{Ev, Frame, Hash, InvalidInput, Line, Trace};
++use crate::trace::{Ev, Frame, Hash, InvalidInput, Trace};
+ 
+ /// A fault a node reports from `receive`, naming the author it blames.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+@@ -32,7 +31,7 @@ pub struct Out {
+     pub bytes: Vec<u8>,
+ }
+ 
+-/// What the runner needs from a node. A local stand-in for S3 plus S2 plus the driver, until pe-seams v0.
++/// What the runner needs from a node: S3 plus S2 plus the driver.
+ pub trait NodeUnderTest {
+     /// A local input, applied at once on this node's own line (local-first).
+     fn input(&mut self, now: i64, op: Op);
+@@ -40,8 +39,7 @@ pub trait NodeUnderTest {
+     /// `now` is the node's HostTime: local monotonic nanoseconds.
+     fn tick(&mut self, now: i64) -> Vec<Out>;
+     fn drain(&mut self) -> Vec<Ev>;
+-    /// The log this node holds final (or settled, without the vote), in agreed order, frame by frame. P2's replay
+-    /// reads only this.
++    /// The log this node holds settled, in agreed order, frame by frame. P2s's replay reads only this.
+     fn final_entries(&self) -> Vec<(Frame, Vec<KvEntry>)>;
+     /// (M2 F6 H2) Called once when the run ends, before the logs are read: a node may record what it holds then.
+     fn at_end(&mut self) {}
+@@ -126,7 +124,7 @@ impl Scenario {
+     }
+ }
+ 
+-/// The outcome of a run: the trace, and each node's final log for the replay.
++/// The outcome of a run: the trace, and each node's settled log for the replay.
+ pub struct Run {
+     pub trace: Trace,
+     pub final_logs: BTreeMap<NodeId, Vec<(Frame, Vec<KvEntry>)>>,
+@@ -277,9 +275,9 @@ pub fn run<N: NodeUnderTest>(sc: &Scenario, mut nodes: BTreeMap<NodeId, N>) -> R
+     Run { trace, final_logs, end_pairs, versions, incomplete }
+ }
+ 
+-/// P2's offline replay: a fresh replica stepped through a final log, frame by frame, with nothing from the
+-/// agreement. Returns the root at every final frame, on line 0. Frames with no entries still step.
+-pub fn replay(mut genesis: KvReplica, log: &[(Frame, Vec<KvEntry>)]) -> BTreeMap<(Line, Frame), Hash> {
++/// P2s's offline replay: a fresh replica stepped through a settled log, frame by frame, with nothing from the
++/// agreement. Returns the root at every frame the log has a row for. Frames with no entries still step.
++pub fn replay(mut genesis: KvReplica, log: &[(Frame, Vec<KvEntry>)]) -> BTreeMap<Frame, Hash> {
+     let mut out = BTreeMap::new();
+     let by_frame: BTreeMap<Frame, &Vec<KvEntry>> = log.iter().map(|(f, e)| (*f, e)).collect();
+     let Some(&last) = by_frame.keys().next_back() else {
+@@ -287,20 +285,20 @@ pub fn replay(mut genesis: KvReplica, log: &[(Frame, Vec<KvEntry>)]) -> BTreeMap
+     };
+     // (M2 F6 H) A row at frame 0 asks for the genesis root (frame 0 is a signature frame).
+     if by_frame.contains_key(&0) {
+-        out.insert((0, 0), genesis.root_hash());
++        out.insert(0, genesis.root_hash());
+     }
+     while genesis.frame() < last {
+         let f = genesis.frame() + 1;
+         let entries = by_frame.get(&f).map(|e| e.as_slice()).unwrap_or(&[]);
+         genesis.step(entries);
+         if by_frame.contains_key(&f) {
+-            out.insert((0, f), genesis.root_hash());
++            out.insert(f, genesis.root_hash());
+         }
+     }
+     out
+ }
+ 
+-/// (M2 F6 H) Every vote-free default property of a run ([`crate::props::defaults_settled`]): P2s replays the longest
++/// (M2 F6 H) Every default property of a run ([`crate::props::defaults_settled`]): P2s replays the longest
+ /// served log from `genesis`, and P16s checks signatures against `interval`.
+ ///
+ /// (M2 F6, @engine-architect) In a run where a broken stamping promise changed an honest node's settled rows, P2s goes
+@@ -311,8 +309,7 @@ pub fn judge_settled(run: &Run, genesis: KvReplica, interval: u64) -> Vec<crate:
+         .flat_map(|(_, v)| v)
+         .collect();
+     if honest.is_empty() {
+-        let replay: BTreeMap<Frame, Hash> =
+-            replay(genesis, &reference_log(run)).into_iter().map(|((_, f), h)| (f, h)).collect();
++        let replay = replay(genesis, &reference_log(run));
+         return crate::props::defaults_settled(&run.trace, &replay, &run.end_pairs, interval);
+     }
+     let mut replayed: Vec<(&LogVersion, BTreeMap<Frame, Hash>)> = Vec::new();
+@@ -321,8 +318,7 @@ pub fn judge_settled(run: &Run, genesis: KvReplica, interval: u64) -> Vec<crate:
+         let roots = match replayed.iter().find(|(x, _)| x.log == v.log) {
+             Some((_, roots)) => roots.clone(),
+             None => {
+-                let roots: BTreeMap<Frame, Hash> =
+-                    replay(genesis.clone(), &v.log).into_iter().map(|((_, f), h)| (f, h)).collect();
++                let roots = replay(genesis.clone(), &v.log);
+                 replayed.push((v, roots.clone()));
+                 roots
+             }
+@@ -334,7 +330,7 @@ pub fn judge_settled(run: &Run, genesis: KvReplica, interval: u64) -> Vec<crate:
+     out
+ }
+ 
+-/// The longest final log among the honest nodes: the replay's input. P1 checks that the others agree with it.
++/// The longest settled log among the honest nodes: the replay's input. P4s checks that the others agree with it.
+ pub fn reference_log(run: &Run) -> Vec<(Frame, Vec<KvEntry>)> {
+     run.final_logs
+         .iter()
+diff --git a/crates/pe-harness/src/trace.rs b/crates/pe-harness/src/trace.rs
+index 021fab319829287dc7d503f66906fc84dfaf1fb3..5b1d1325e1d8f14ced2e52e5e26738e45d59c15e 100644
+--- a/crates/pe-harness/src/trace.rs
++++ b/crates/pe-harness/src/trace.rs
+@@ -2,7 +2,7 @@
+ //!
+ //! The property checkers read only this. The event names follow the agreed TraceEvent vocabulary (DESIGN.md 10,
+ //! S3.8), but the types here are local stand-ins until pe-seams v0 carries `TraceEvent`. The recorder's own events
+-//! (`ReplicaRoot`, `Restore`, `Panicked`) come from the harness, not from code under test.
++//! (`Unsettled`, `RolledBack`, `Breach`, `Panicked`) come from the harness, not from code under test.
+ 
+ use std::collections::{BTreeMap, BTreeSet};
+ 
+@@ -10,8 +10,6 @@ use crate::clock::Nanos;
+ 
+ pub type Node = u32;
+ pub type Frame = u64;
+-pub type Line = u64;
+-pub type Height = u64;
+ pub type Hash = [u8; 32];
+ 
+ /// One entry, named by its author's chain position.
+@@ -60,32 +58,19 @@ pub enum Ev {
+     SigRoot { frame: Frame, digest: Hash, root: Hash, floor: Frame },
+     /// (M2 F6 H) The node's frame signatures report pair (`a` < `b`, node ids) in `state`.
+     Pair { a: Node, b: Node, state: PairTrace },
+-    /// A cut became final at this node. `cut` is the cut's hash; `root` its state hash. Since M2 F6 only the M0 mock
+-    /// ([`crate::mock::LockstepNode`]) makes cuts; P1-P5 read it.
+-    Final { line: Line, height: Height, frame: Frame, cut: Hash, root: Hash },
+-    /// pe-agree: an entry is void, decided by the named final cut. `None` means it was decided some other way, which
+-    /// P4 forbids.
+-    Voided { entry: EntryRef, by: Option<(Line, Height)>, reason: u16 },
++    /// The agreement: an entry is void, for `reason`.
++    Voided { entry: EntryRef, reason: u16 },
+     /// pe-agree or the replica: an input refused, naming its author.
+     Refused { entry: EntryRef, reason: u16 },
+     /// pe-agree: `receive` returned a fault naming an author.
+     Fault { author: Node, reason: u16 },
+     /// pe-agree: a frame at which the node did not apply local input or step. Must never happen (P8).
+     Paused { frame: Frame },
+-    /// Recorder: the replica's root after stepping to `frame` (the M0 mock's; P1).
+-    ReplicaRoot { frame: Frame, root: Hash },
+-    /// Recorder: the replica's floor moved to `frame`: the frame of the newest final cut whose entries this node holds
+-    /// in full. It can lag the line's `Final`: a non-voter can learn that a cut is final before all its entries arrive
+-    /// (engine-architect). Since M2 F6 only the M0 mock emits it (P3).
+-    Floor { frame: Frame },
+     /// Recorder: an `Advance` rolled back to `frame` (`Advance.rolled_back_to`) and replayed forward from it.
+     RolledBack { frame: Frame },
+-    /// Recorder: the entry source broke its contract (P15, P15s); `rule` names the call that showed it. With the vote
+-    /// (P15): it handed over a `final_cut` while the member lacked an entry the cut names, a final cut's height went
+-    /// back, or `entries_at` below the final frame held an entry the final cut does not cover or has voided. Without
+-    /// it (P15s): `entries_at`, `kept_from` or the served set broke S3's answer, or the horizon went back. Either
+-    /// way, a void reported (`verdict`, `void_reason`) for an entry it does not hold. All per member (S3 v1.1): never
+-    /// an ordering across members.
++    /// Recorder: the entry source broke its contract (P15s); `rule` names the call that showed it: `entries_at`,
++    /// `kept_from` or the served set broke S3's answer, the horizon went back, or a void was reported (`verdict`,
++    /// `void_reason`) for an entry it does not hold. All per member (S3 v1.1): never an ordering across members.
+     Breach { rule: &'static str, detail: String },
+     /// Recorder: a call into code under test panicked.
+     Panicked { call: String, message: String },
+diff --git a/crates/pe-harness/tests/ballpit.rs b/crates/pe-harness/tests/ballpit.rs
+index fc4e868201d2f87135abcb7cfd922da570c3a5d1..06a118562df8b9e1c12936c8102e7420fb3c59a1 100644
+--- a/crates/pe-harness/tests/ballpit.rs
++++ b/crates/pe-harness/tests/ballpit.rs
+@@ -23,7 +23,7 @@ fn a_ball_pit_run_keeps_its_properties_and_every_member_shows_the_same_poses() {
+     // the members' roots to it at those frames (@engine-architect's L3: a digest mismatch would compare none).
+     let replay = r.replay();
+     assert!(replay.len() >= 6, "the replay has {} roots", replay.len());
+-    let compared = pe_harness::props::p2s_compared(&r.run.trace, &replay);
++    let compared = pe_harness::props::p2s_compared(&r.run.trace, &replay, 0);
+     assert!(compared >= 6 * cfg.members as usize, "P2s compared {compared} roots");
+     for (n, views) in &r.views {
+         assert!(views.len() > 100, "member {n} published {} views", views.len());
+diff --git a/crates/pe-harness/tests/probe_capture_close.rs b/crates/pe-harness/tests/probe_capture_close.rs
+index 18f981a3ea263bc70a71c5dc30aec2d8ffd971eb..fb579f8b26dff61f829402a6095a498e184e6da8 100644
+--- a/crates/pe-harness/tests/probe_capture_close.rs
++++ b/crates/pe-harness/tests/probe_capture_close.rs
+@@ -121,7 +121,7 @@ fn the_public_session_keeps_its_roles_and_settles_again_once_the_silent_joiner_i
+         .into_iter()
+         .map(|(frame, entries)| (frame, entries.into_iter().filter(|e| e.author != 4).collect()))
+         .collect();
+-    let expected: BTreeMap<u64, _> = replay(genesis(), &without_4).into_iter().map(|((_, f), h)| (f, h)).collect();
++    let expected = replay(genesis(), &without_4);
+ 
+     for node in 1..=3 {
+         let served = sinks[&node].lock().expect("served log").clone();
+diff --git a/crates/pe-harness/tests/probe_d1.rs b/crates/pe-harness/tests/probe_d1.rs
+index 15bf609c3bbc11125d842e91dedf53a154e4a854..1de79269670791e146e6fc20a83e3a07f5cc8293 100644
+--- a/crates/pe-harness/tests/probe_d1.rs
++++ b/crates/pe-harness/tests/probe_d1.rs
+@@ -141,11 +141,11 @@ fn check(variant: Variant, dissem: Dissem) -> Vec<Violation> {
+     let seq = trace_seq(&k2.id());
+     let mut verdicts = BTreeMap::new();
+     for x in &r.trace.records {
+-        if let Ev::Voided { entry, by, reason } = x.ev
++        if let Ev::Voided { entry, reason } = x.ev
+             && entry.seq == seq
+             && HONEST.contains(&x.node)
+         {
+-            verdicts.insert(x.node, (by, reason));
++            verdicts.insert(x.node, reason);
+         }
+     }
+     for n in HONEST {
+@@ -160,7 +160,7 @@ fn check(variant: Variant, dissem: Dissem) -> Vec<Violation> {
+         let v = verdicts.get(&n);
+         match variant {
+             Variant::Main | Variant::Early => {
+-                if v.is_none_or(|&(_, reason)| reason != VoidReason::BackStamped as u16) {
++                if v.is_none_or(|&reason| reason != VoidReason::BackStamped as u16) {
+                     expect(&mut vs, n, format!("k+2 not voided as back-stamped: {v:?}"));
+                 }
+             }
+diff --git a/crates/pe-harness/tests/probe_twosilent5.rs b/crates/pe-harness/tests/probe_twosilent5.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..44779568cdb42a2dbf89108793387f8bb674342d
+--- /dev/null
++++ b/crates/pe-harness/tests/probe_twosilent5.rs
+@@ -0,0 +1,101 @@
++//! The review's twosilent5-kick probe (DESIGN.md 9.3) on settled frames, over pe-agree and the key-value replica: of
++//! five members, 4 and 5 go silent for good at 3 s, and member 1 kicks both at 5 s.
++//! - **Nobody freezes:** members 1-3 step every frame to the end, whoever is silent, and what they do applies at once.
++//! - The settled frame stands still while a silent member is still a member, and passes both kicks once they're held.
++//! - The run passes every default property.
++//!
++//! The lockstep mock fails the first line by design: `tests/seamnode.rs`'s silent member makes it pause.
++
++use std::collections::BTreeMap;
++use std::sync::Arc;
++
++use pe_harness::clock::SEC;
++use pe_harness::kv::{KvReplica, Op, Template};
++use pe_harness::kvrep::KvSeamReplica;
++use pe_harness::lockstep::SIG_EVERY;
++use pe_harness::net::NodeId;
++use pe_harness::props;
++use pe_harness::seamnode::{SeamNode, ViewSink, agree_config};
++use pe_harness::sim::{NodeFault, Scenario, judge_settled, reference_log, run};
++use pe_harness::trace::Ev;
++use pe_seams::test_util::TestKeys;
++use pe_seams::{Class, Remove, RemoveReason, SimRate};
++
++const HZ: u64 = 60;
++const OBJ: u128 = 10;
++const SILENT_AT: u64 = 3 * SEC;
++const KICK_AT: u64 = 5 * SEC;
++const END: u64 = 12 * SEC;
++
++#[test]
++fn three_members_play_on_beside_two_silent_ones_and_settle_again_once_both_are_kicked() {
++    let keys = TestKeys::new(9, 5);
++    let members = keys.sorted_keys();
++    // One change with everybody there, one of each member's while two are silent, one after the kicks.
++    let mut scenario = Scenario::new(9, END)
++        .at(SEC, 1, Op::Add { obj: OBJ, field: 0, delta: 6 })
++        .at(4 * SEC, 2, Op::Set { obj: OBJ, field: 1, value: 2 })
++        .at(4 * SEC, 3, Op::Set { obj: OBJ, field: 2, value: 3 })
++        .at(8 * SEC, 1, Op::Add { obj: OBJ, field: 0, delta: 1 })
++        .fault(NodeFault::Silent { node: 4, at: SILENT_AT, until: u64::MAX })
++        .fault(NodeFault::Silent { node: 5, at: SILENT_AT, until: u64::MAX });
++    scenario.faulty.extend([4, 5]);
++    let views: BTreeMap<NodeId, ViewSink> = (1..=3).map(|id| (id, ViewSink::default())).collect();
++    let nodes = (1..=5)
++        .map(|id| {
++            let mut cfg = agree_config(&keys, 100_000_000);
++            // The mock's signature interval, so the run signs often enough to compare (pe-agree's default is 2 s).
++            cfg.sig_every = SIG_EVERY;
++            let replica = KvSeamReplica::new(members.clone(), &Template::AllAdmin, &[OBJ]);
++            let rate = SimRate::new(HZ as u32).unwrap_or_default();
++            let mut node = SeamNode::agree_over(&keys, id, cfg, replica, rate);
++            if let Some(sink) = views.get(&id) {
++                node = node.record_views(Arc::clone(sink));
++            }
++            if id == 1 {
++                for &key in &members[3..] {
++                    let kick = Remove { key, reason: RemoveReason::Admin };
++                    node = node.submit_at(KICK_AT as i64, Class::Protocol, kick.encode().to_vec());
++                }
++            }
++            (id, node)
++        })
++        .collect();
++    let result = run(&scenario, nodes);
++
++    let mut vs = judge_settled(&result, KvReplica::new(&[1, 2, 3, 4, 5], &Template::AllAdmin, &[OBJ]), SIG_EVERY);
++    vs.extend(props::p8_no_pause(&result.trace));
++    assert!(vs.is_empty(), "{vs:#?}");
++    let served: usize = reference_log(&result).iter().map(|(_, e)| e.len()).sum();
++    assert_eq!(served, 4, "each of the four changes is served below the settled frame");
++
++    for node in 1..=3 {
++        // The frames the node drew, in order: none left out, up to the end of the run.
++        let views = views[&node].lock().expect("the node's views");
++        let frames: Vec<u64> = views.iter().map(|(_, view)| view.frame.0).collect();
++        let gap = frames.windows(2).find(|f| f[1] > f[0] + 1);
++        assert!(gap.is_none(), "member {node} skipped frames: {gap:?}");
++        let mut newest = 0;
++        for (at, view) in views.iter() {
++            newest = newest.max(view.frame.0);
++            let now = *at as u64 * HZ / SEC;
++            assert!(newest + 2 >= now, "member {node} stood at frame {newest} when its clock said {now}");
++        }
++        assert!(newest + 2 >= END * HZ / SEC, "member {node} stopped at frame {newest}");
++
++        let settled = |to: u64| {
++            (result.trace.of(node).filter(|r| r.at < to))
++                .filter_map(|r| if let Ev::Settled { frame, .. } = r.ev { Some(frame) } else { None })
++                .max()
++                .unwrap_or(0)
++        };
++        let (before_kick, at_end) = (settled(KICK_AT), settled(u64::MAX));
++        println!("MEASURED twosilent5 member {node}: settled to {before_kick} before the kicks, {at_end} at the end");
++        assert!(before_kick > SEC * HZ / SEC, "member {node} settled only to {before_kick} before the silence");
++        assert!(
++            before_kick <= SILENT_AT * HZ / SEC + 15,
++            "member {node} settled to {before_kick} while two were silent and still members"
++        );
++        assert!(at_end > 8 * HZ, "member {node} settled only to {at_end} after the kicks");
++    }
++}
+diff --git a/crates/pe-harness/tests/randsched.rs b/crates/pe-harness/tests/randsched.rs
+index 118f7ed919f5a3a33512a05fb96aee09dce5b1db..d59099af810893ca97b0efc2c7f2e0aa5fc69b0f 100644
+--- a/crates/pe-harness/tests/randsched.rs
++++ b/crates/pe-harness/tests/randsched.rs
+@@ -1,20 +1,82 @@
+-//! randsched over the mock: a fixed seed budget finds nothing in the correct mock, finds the mock's planted bug,
+-//! and the shrinker reduces that failure to the one item that causes it (DESIGN.md 7, 6).
++//! randsched over the real seams (DESIGN.md 7, 6): a fixed seed budget finds nothing in the lockstep mock nor in
++//! pe-agree, finds a forged entry that the mock accepts and a world that one member computes wrong, and the shrinker
++//! reduces such a failure to what causes it.
+ 
++use pe_harness::clock::SEC;
++use pe_harness::kv::Op;
+ use pe_harness::props::Prop;
+-use pe_harness::randsched::{Garbage, Item, MockTarget, broken, evaluate, search, shrink};
++use pe_harness::randsched::{
++    Garbage, Item, Lockstep, PeAgree, Schedule, Target, broken, evaluate, generate, outcome, search, shrink,
++};
+ 
+ const SEEDS: u64 = 120;
+ 
++/// Every seed's schedule breaks nothing over `t`, and the budget as a whole held worlds that somebody had changed to the
++/// replay.
++fn passes_the_budget<T: Target>(t: &T) {
++    let (mut compared, mut to_the_end) = (Vec::new(), 0);
++    for seed in 0..SEEDS {
++        let s = generate(seed);
++        let o = outcome(t, &s);
++        assert!(o.violations.is_empty(), "{s:#?}\n{:#?}", o.violations);
++        compared.push(o.compared);
++        to_the_end += u64::from(o.to_the_end);
++    }
++    let runs = compared.iter().filter(|&&n| n > 0).count() as u64;
++    println!(
++        "MEASURED roots of a changed world held to the replay: {} in {runs} of {SEEDS} runs, in {to_the_end} of them after \
++         the last input",
++        compared.iter().sum::<usize>()
++    );
++    assert!(runs * 10 >= SEEDS * 9, "only {runs} of {SEEDS} runs compared a changed world with the replay");
++}
++
++#[test]
++fn the_lockstep_mock_passes_the_seed_budget() {
++    passes_the_budget(&Lockstep { accept_forged_name: false });
++}
++
++#[test]
++fn pe_agree_passes_the_seed_budget() {
++    passes_the_budget(&PeAgree { first_adds_wrong: false });
++}
++
++/// One member's world comes out otherwise than the others' after an `Add`: the budget finds it, and what's left of the
++/// schedule still adds.
+ #[test]
+-fn the_correct_mock_passes_the_seed_budget() {
+-    let found = search(&MockTarget { accept_forged_name: false }, 0..SEEDS);
+-    assert!(found.is_none(), "{found:#?}");
++fn a_world_that_one_member_computes_wrong_is_found() {
++    let t = PeAgree { first_adds_wrong: true };
++    let (s, vs) = search(&t, 0..SEEDS).expect("the budget finds the wrong world");
++    let first = broken(&vs);
++    assert!(first.contains(&Prop::P1) && first.contains(&Prop::P2), "{first:?}: {vs:#?}");
++    let small = shrink(&t, s);
++    let adds = |i: &Item| matches!(i, Item::Input { op: Op::Add { .. }, .. });
++    assert!(small.items.iter().any(adds), "{small:#?}");
++}
++
++/// An invalid input counts from its delivery: one that a cut keeps from its receiver was never there to refuse.
++#[test]
++fn garbage_that_never_arrives_is_no_invalid_input() {
++    let schedule = |cut: bool| {
++        let mut items = vec![
++            Item::Input { at: SEC / 2, node: 1, op: Op::Add { obj: 10, field: 1, delta: 1 } },
++            Item::Garbage { from: 3, to: 1, at: SEC, kind: Garbage::Short },
++        ];
++        if cut {
++            items.push(Item::Partition { groups: vec![vec![1, 2], vec![3]], from: 0, until: 4 * SEC });
++        }
++        Schedule { seed: 1, members: vec![1, 2, 3], faulty: Some(3), link: Default::default(), end: 2 * SEC, items }
++    };
++    for (cut, delivered) in [(false, 1), (true, 0)] {
++        let o = outcome(&PeAgree { first_adds_wrong: false }, &schedule(cut));
++        assert!(o.violations.is_empty(), "cut {cut}: {:#?}", o.violations);
++        assert_eq!(o.delivered, delivered, "cut {cut}");
++    }
+ }
+ 
+ #[test]
+ fn the_planted_bug_is_found_and_shrunk_to_its_cause() {
+-    let t = MockTarget { accept_forged_name: true };
++    let t = Lockstep { accept_forged_name: true };
+     let (s, vs) = search(&t, 0..SEEDS).expect("the budget finds the planted bug");
+     let first = broken(&vs);
+     assert!(first.contains(&Prop::P6), "an accepted forgery is an unrefused invalid input: {first:?}");
+@@ -34,13 +96,3 @@ fn the_planted_bug_is_found_and_shrunk_to_its_cause() {
+         assert!(!first.iter().all(|p| got.contains(p)), "item {i} was removable: {:#?}", small.items[i]);
+     }
+ }
+-
+-#[test]
+-fn garbage_lost_to_a_partition_is_not_an_unrefused_input() {
+-    // randsched's first finding, seed 97: node 1 is cut off from 3 when 3's garbage would reach it. P6 counts an
+-    // invalid input from its delivery, not its sending. (Since the Action lane became reliable, this garbage now
+-    // arrives after the partition heals and is refused; a message that never arrives is never counted.)
+-    use pe_harness::randsched::generate;
+-    let t = MockTarget { accept_forged_name: false };
+-    assert!(evaluate(&t, &generate(97)).is_empty());
+-}
+diff --git a/crates/pe-harness/tests/runner.rs b/crates/pe-harness/tests/runner.rs
+deleted file mode 100644
+index bb6141fefdadd7b11b605933c49012590004307e..0000000000000000000000000000000000000000
+--- a/crates/pe-harness/tests/runner.rs
++++ /dev/null
+@@ -1,191 +0,0 @@
+-//! The runner end to end over the mock node (DESIGN.md 12, M0 step 1), and the probes in the pending register.
+-//!
+-//! `LockstepNode` is the old unanimous design on purpose. A clean run must pass every property. A silent member must
+-//! make it pause, so P8 fires on a real run and not only on a hand-built trace. Until pe-agree replaces the mock, the
+-//! probes fail with P8 and nothing else, as the pending register requires.
+-
+-use std::collections::BTreeMap;
+-
+-use pe_harness::clock::{MS, Nanos, SEC};
+-use pe_harness::kv::{KvReplica, Op, Template, perm};
+-use pe_harness::mock::LockstepNode;
+-use pe_harness::net::{LinkCfg, Loss, NodeId};
+-use pe_harness::pending::{Pending, Verdict, judge};
+-use pe_harness::props::{self, Prop, Violation};
+-use pe_harness::sim::{NodeFault, Run, Scenario, reference_log, replay, run};
+-use pe_harness::trace::Ev;
+-
+-const HZ: u32 = 60;
+-
+-fn frame_at(f: u64) -> Nanos {
+-    f * SEC / u64::from(HZ)
+-}
+-
+-fn nodes(members: &[NodeId], t: &Template, objects: &[u128]) -> BTreeMap<NodeId, LockstepNode> {
+-    members.iter().map(|&m| (m, LockstepNode::new(m, members, t, objects, HZ))).collect()
+-}
+-
+-/// Every default property, plus P8, with P2's replay built from the reference final log.
+-fn check(r: &Run, members: &[NodeId], t: &Template, objects: &[u128]) -> Vec<Violation> {
+-    let rep = replay(KvReplica::new(members, t, objects), &reference_log(r));
+-    let mut vs = props::defaults(&r.trace, &rep);
+-    vs.extend(props::p8_no_pause(&r.trace));
+-    vs
+-}
+-
+-fn finals_of(r: &Run, n: NodeId) -> usize {
+-    r.trace.of(n).filter(|x| matches!(x.ev, Ev::Final { .. })).count()
+-}
+-
+-#[test]
+-fn a_clean_run_passes_every_property_and_is_deterministic() {
+-    let m = [1, 2, 3];
+-    let t = Template::AllAdmin;
+-    let lossy = LinkCfg { delay_ns: 25 * MS, jitter_ns: 10 * MS, ..Default::default() };
+-    let mk = || {
+-        let mut sc = Scenario::new(11, 3 * SEC)
+-            .at(frame_at(10), 1, Op::Set { obj: 10, field: 0, value: 4 })
+-            .at(frame_at(10), 2, Op::Add { obj: 10, field: 0, delta: 1 })
+-            .at(frame_at(30), 3, Op::Create { obj: 11 });
+-        sc.link = lossy.clone();
+-        sc
+-    };
+-    let a = run(&mk(), nodes(&m, &t, &[10]));
+-    let vs = check(&a, &m, &t, &[10]);
+-    assert!(vs.is_empty(), "{vs:#?}");
+-    assert!(finals_of(&a, 1) > 100, "the session made progress: {}", finals_of(&a, 1));
+-    let b = run(&mk(), nodes(&m, &t, &[10]));
+-    assert_eq!(a.trace.records, b.trace.records, "same scenario, same trace");
+-}
+-
+-#[test]
+-fn a_silent_member_freezes_the_lockstep_mock_and_p8_catches_it() {
+-    // The h1 control at run level: unanimous lockstep stops everyone when one member goes quiet.
+-    let m = [1, 2, 3];
+-    let t = Template::AllAdmin;
+-    let mut sc = Scenario::new(3, 6 * SEC).fault(NodeFault::Silent { node: 3, at: SEC, until: u64::MAX });
+-    sc.faulty.insert(3);
+-    let r = run(&sc, nodes(&m, &t, &[]));
+-    let vs = check(&r, &m, &t, &[]);
+-    assert!(!vs.is_empty());
+-    assert!(vs.iter().all(|v| v.prop == Prop::P8), "{vs:#?}");
+-    assert!(vs.iter().any(|v| v.node == Some(1)) && vs.iter().any(|v| v.node == Some(2)));
+-}
+-
+-#[test]
+-fn loss_slows_the_mock_but_breaks_no_safety_property() {
+-    // Reliable lanes retransmit lost entries (S4), so loss delays the lockstep mock; if a delay passes its 2 s window
+-    // it pauses. Safety holds either way, and only P8 may complain.
+-    let m = [1, 2, 3];
+-    let t = Template::AllAdmin;
+-    let mut sc = Scenario::new(5, 4 * SEC);
+-    sc.link = LinkCfg { loss: Loss::Bernoulli { ppm: 2_000 }, ..Default::default() };
+-    let r = run(&sc, nodes(&m, &t, &[]));
+-    let vs = check(&r, &m, &t, &[]);
+-    assert!(vs.iter().all(|v| v.prop == Prop::P8), "{vs:#?}");
+-}
+-
+-#[test]
+-fn garbage_from_an_adversary_is_refused_and_nothing_aborts() {
+-    let m = [1, 2, 3, 4];
+-    let t = Template::AllAdmin;
+-    let mut sc = Scenario::new(2, 2 * SEC)
+-        .fault(NodeFault::Garbage { from: 4, to: 1, at: 500 * MS, bytes: vec![0xFF; 5], label: "short".into() })
+-        .fault(NodeFault::Garbage {
+-            from: 4,
+-            to: 2,
+-            at: 600 * MS,
+-            bytes: pe_harness::mock::encode(3, 40, &[]),
+-            label: "another's name".into(),
+-        });
+-    sc.faulty.insert(4);
+-    let r = run(&sc, nodes(&m, &t, &[]));
+-    let vs = check(&r, &m, &t, &[]);
+-    assert!(vs.is_empty(), "{vs:#?}");
+-    assert_eq!(r.trace.invalid_inputs.len(), 2);
+-}
+-
+-#[test]
+-fn p6_bites_at_run_level_when_an_invalid_input_goes_unrefused() {
+-    // A valid message in its own name is not invalid. Labelling it invalid must make P6 fire: the control that the
+-    // runner's invalid-input record and P6 are wired together.
+-    let m = [1, 2, 3, 4];
+-    let t = Template::AllAdmin;
+-    let mut sc = Scenario::new(2, SEC).fault(NodeFault::Garbage {
+-        from: 4,
+-        to: 1,
+-        at: 500 * MS,
+-        bytes: pe_harness::mock::encode(4, 1_000, &[]),
+-        label: "not actually invalid".into(),
+-    });
+-    sc.faulty.insert(4);
+-    let r = run(&sc, nodes(&m, &t, &[]));
+-    assert!(props::p6_no_abort(&r.trace).iter().any(|v| v.prop == Prop::P6));
+-}
+-
+-// The probes, against the mock, as pending tests (DESIGN.md 9).
+-
+-/// probe-capture-close, public-template variant (DESIGN.md 9.2). Member 4 joined without admin rights. Its role
+-/// capture is refused, the roles are unchanged, and it goes silent at 3 s. Waits for pe-agree: the mock freezes.
+-fn probe_capture_close_public() -> Vec<Violation> {
+-    let m = [1, 2, 3, 4];
+-    let t = Template::Public { owners: vec![1, 2, 3], joiner: 1, joiner_perms: perm::EDIT };
+-    let mut sc = Scenario::new(7, 12 * SEC)
+-        .at(frame_at(60), 1, Op::Set { obj: 10, field: 0, value: 6 })
+-        .at(frame_at(120), 4, Op::DefineRole { role: 2, perms: 0 })
+-        .at(frame_at(121), 4, Op::SetRole { member: 1, role: 2 })
+-        .at(frame_at(122), 4, Op::SetRole { member: 2, role: 2 })
+-        .at(frame_at(123), 4, Op::SetRole { member: 3, role: 2 })
+-        .fault(NodeFault::Silent { node: 4, at: 3 * SEC, until: u64::MAX });
+-    sc.faulty.insert(4);
+-    let r = run(&sc, nodes(&m, &t, &[10]));
+-    let mut vs = check(&r, &m, &t, &[10]);
+-    // Expectations: each of member 4's four governance entries is refused on every honest node.
+-    for n in [1, 2, 3] {
+-        let refused = r.trace.of(n).filter(|x| matches!(x.ev, Ev::Refused { entry, .. } if entry.author == 4)).count();
+-        if refused != 4 {
+-            vs.push(props::v(Prop::Expect, 0, Some(n), format!("expected 4 refusals of member 4, saw {refused}")));
+-        }
+-    }
+-    vs
+-}
+-
+-/// probe-twosilent5-kick (DESIGN.md 9.3), its first bullets: five members, 4 and 5 silent at 3 s; members 1-3 must
+-/// never pause. The kick itself needs pe-agree's governance entries; the mock has none. Waits for pe-agree.
+-fn probe_twosilent5() -> Vec<Violation> {
+-    let m = [1, 2, 3, 4, 5];
+-    let t = Template::AllAdmin;
+-    let mut sc = Scenario::new(9, 15 * SEC)
+-        .at(frame_at(60), 1, Op::Add { obj: 10, field: 0, delta: 6 })
+-        .fault(NodeFault::Silent { node: 4, at: 3 * SEC, until: u64::MAX })
+-        .fault(NodeFault::Silent { node: 5, at: 3 * SEC, until: u64::MAX });
+-    sc.faulty.extend([4, 5]);
+-    let r = run(&sc, nodes(&m, &t, &[10]));
+-    check(&r, &m, &t, &[10])
+-}
+-
+-const REGISTER: &[Pending] = &[
+-    Pending {
+-        name: "probe-capture-close (public)",
+-        milestone: "M1: pe-agree",
+-        expect: Prop::P8,
+-        run: probe_capture_close_public,
+-    },
+-    Pending {
+-        name: "probe-twosilent5-kick (no freeze)",
+-        milestone: "M1: pe-agree",
+-        expect: Prop::P8,
+-        run: probe_twosilent5,
+-    },
+-];
+-
+-#[test]
+-fn pending_probes_fail_with_their_named_property_only() {
+-    for p in REGISTER {
+-        match judge(p) {
+-            Verdict::FailsAsExpected => {}
+-            Verdict::NowPasses => panic!("{} ({}) now passes: move it out of the register", p.name, p.milestone),
+-            Verdict::WrongFailure(v) => panic!("{} fails for another reason: {v:#?}", p.name),
+-        }
+-    }
+-}
+diff --git a/crates/pe-harness/tests/s2replay.rs b/crates/pe-harness/tests/s2replay.rs
+index 069ec3827c8229f9b1eaa0ac90757fa555b5f3d0..ec2ff37aa2540347df77cf6959f9299e512c1def 100644
+--- a/crates/pe-harness/tests/s2replay.rs
++++ b/crates/pe-harness/tests/s2replay.rs
+@@ -61,10 +61,10 @@ fn both_replays(sc: &Scenario, n: u32, t: &Template, objects: &[u128]) -> (usize
+     let s2 = s2replay::replay_frames(fresh, &reference, &frames, |r, f, s| r.root_at(f, s));
+     let ids: Vec<NodeId> = (1..=n).collect();
+     let kv = replay(KvReplica::new(&ids, t, objects), &reference_log(&r));
+-    let s2_frames: BTreeSet<u64> = s2.keys().map(|k| k.1).collect();
++    let s2_frames: BTreeSet<u64> = s2.keys().copied().collect();
+     assert_eq!(s2_frames, frames, "the S2 replay has a root at every signed frame");
+-    for (k, root) in &s2 {
+-        assert_eq!(kv.get(k), Some(root), "frame {}: S2 replay and the key-value oracle differ", k.1);
++    for (f, root) in &s2 {
++        assert_eq!(kv.get(f), Some(root), "frame {f}: S2 replay and the key-value oracle differ");
+     }
+     (s2.len(), reference.entries.len())
+ }
+diff --git a/crates/pe-harness/tests/seamnode.rs b/crates/pe-harness/tests/seamnode.rs
+index f583ddaf5c0aad8d59b0105c584f95ea4aa88b42..2c0e419b1d0b6f25752b543bbbe42a7ec79936ce 100644
+--- a/crates/pe-harness/tests/seamnode.rs
++++ b/crates/pe-harness/tests/seamnode.rs
+@@ -1,11 +1,8 @@
+ //! The runner end to end over `SeamNode`: the lockstep mock behind S3's `Agreement`, `KvSeamReplica` behind S2's
+-//! `Replica`, and the drive loop (DESIGN.md 12, M0 step 2). The same controls as tests/runner.rs, now through the
+-//! real seam traits: a clean run passes every property; a silent member makes the unanimous mock pause (P8 only);
+-//! garbage is refused; and a late entry is voided by a cut that every member names alike (P4).
+-//!
+-//! (M2 F6 H) The lockstep mock has no vote: a run is judged by the vote-free properties (`sim::judge_settled`), it
+-//! progresses by its settled frame, and an entry back-dated below the settled frame is held and never served, on
+-//! every member alike.
++//! `Replica`, and the drive loop (DESIGN.md 12, M0 step 2). A clean run passes every property; a silent member makes
++//! the unanimous mock pause (P8 only); loss breaks no safety property; garbage is refused, and P6 bites when an
++//! invalid input isn't; and an entry back-dated below the settled frame is held and never served, on every member
++//! alike.
+ 
+ use std::collections::BTreeMap;
+ 
+@@ -13,9 +10,9 @@ use pe_harness::clock::{MS, Nanos, SEC};
+ use pe_harness::kv::{KvReplica, Op, Template};
+ use pe_harness::kvrep::payload;
+ use pe_harness::lockstep::{LockstepAgreement, SIG_EVERY};
+-use pe_harness::net::{LinkCfg, NodeId};
++use pe_harness::net::{LinkCfg, Loss, NodeId};
+ use pe_harness::props::{self, Prop, Violation};
+-use pe_harness::seamnode::SeamNode;
++use pe_harness::seamnode::{SeamNode, key_index};
+ use pe_harness::sim::{NodeFault, Run, Scenario, judge_settled, reference_log, run};
+ use pe_harness::trace::Ev;
+ use pe_seams::test_util::{EntryBuilder, TestKeys};
+@@ -89,6 +86,39 @@ fn a_silent_member_makes_the_unanimous_mock_pause_and_only_p8_fires() {
+     assert!(vs.iter().any(|v| v.node == Some(1)) && vs.iter().any(|v| v.node == Some(2)), "{vs:#?}");
+ }
+ 
++#[test]
++fn loss_slows_the_mock_but_breaks_no_safety_property() {
++    // Reliable lanes retransmit lost messages (S4), so loss delays the lockstep mock; if a delay passes its 2 s window
++    // it pauses. Safety holds either way, and only P8 may complain.
++    let t = Template::AllAdmin;
++    let mut sc = Scenario::new(5, 4 * SEC).at(frame_at(30), 2, Op::Set { obj: 10, field: 0, value: 4 });
++    sc.link = LinkCfg { loss: Loss::Bernoulli { ppm: 2_000 }, ..Default::default() };
++    let r = run(&sc, nodes(3, &t, &[10]));
++    let vs = check(&r, 3, &t, &[10]);
++    assert!(vs.iter().all(|v| v.prop == Prop::P8), "{vs:#?}");
++    assert!(settled_of(&r, 1) > 30, "settled past the input: {}", settled_of(&r, 1));
++}
++
++#[test]
++fn p6_bites_at_run_level_when_an_invalid_input_goes_unrefused() {
++    // A valid entry in its own author's name is not invalid. Labelling it invalid must make P6
++    // fire: the control that the runner's invalid-input record and P6 are wired together.
++    let t = Template::AllAdmin;
++    let keys = TestKeys::new(9, 4);
++    let entry = EntryBuilder::new(&keys, key_index(&keys, 4)).next(Class::Edit, Frame(60), payload(&[]));
++    let mut sc = Scenario::new(2, SEC).fault(NodeFault::Garbage {
++        from: 4,
++        to: 1,
++        at: 500 * MS,
++        bytes: LockstepAgreement::entry_message(&entry),
++        label: "not actually invalid".into(),
++    });
++    sc.faulty.insert(4);
++    let r = run(&sc, nodes(4, &t, &[]));
++    let vs = props::p6_no_abort(&r.trace);
++    assert!(vs.iter().any(|v| v.detail.contains("not actually invalid")), "{vs:#?}");
++}
++
+ #[test]
+ fn garbage_over_the_seams_is_refused_and_nothing_aborts() {
+     let t = Template::AllAdmin;

@@ -1,0 +1,79 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "2cf9839900b285245275cc966a8b52ce58804e58",
+   "args": [
+    "test",
+    "-p",
+    "pe-harness",
+    "--locked",
+    "--test",
+    "randsched",
+    "--",
+    "--nocapture"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "f4628bf1b7723a3ac4c2c9e0f9e397a7e8b271cf",
+   "args": [
+    "test",
+    "-p",
+    "pe-harness",
+    "--locked",
+    "--test",
+    "randsched",
+    "--",
+    "pe_agree_passes_the_seed_budget",
+    "--exact"
+   ],
+   "fails": [
+    "pe_agree_passes_the_seed_budget"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "5af448b9e8025232f89ad371368278a0c656dd7b",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--locked",
+    "--lib",
+    "--",
+    "sim::tests::no_tick_reads_the_whole_of_agreement_s_statistics",
+    "--exact"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "1b8c60c46b6527f399ea5a8496f811fda6083384",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--locked",
+    "--lib",
+    "--",
+    "sim::tests::no_tick_reads_the_whole_of_agreement_s_statistics",
+    "--exact"
+   ],
+   "fails": [
+    "sim::tests::no_tick_reads_the_whole_of_agreement_s_statistics"
+   ],
+   "patch": "t4.patch"
+  }
+ ]
+}
