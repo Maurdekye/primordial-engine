@@ -617,6 +617,19 @@ pub struct AgreeStats {
     pub disk_io: DiskIo,
 }
 
+/// The few numbers of [`AgreeStats`] that the driver reads every tick ([`Agreement::counts`]). The source keeps each of
+/// them anyway, so reading them costs the same however much the session's last minutes hold.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AgreeCounts {
+    pub recasts: u64,
+    pub spill_misses: u64,
+    pub defer_store_broken: bool,
+    pub defer_files_leaked: u64,
+    pub range_answers_above: u64,
+    pub sig_own_off_grid: u64,
+    pub rebased: Rebased,
+}
+
 /// (S3 v1.30; a diagnostic.) One kind of file call's running totals: how many, their time, how many took over 5 ms,
 /// and the longest. Measured around the call with the monotonic clock, so a call the disk held (an antivirus scan of a
 /// new file, writes throttled while the system's dirty pages pile up) shows as its wall time.
@@ -910,7 +923,12 @@ pub trait Agreement: EntrySource + Send {
         let _ = owed;
     }
 
+    /// All of it, for what is shown or logged now and then: some of it is summed over every frame that isn't settled yet, so
+    /// no tick reads it ([`Agreement::counts`]).
     fn stats(&self) -> AgreeStats;
+
+    /// The part of [`Agreement::stats`] that a tick reads. It has no default, which would quietly add everything up again.
+    fn counts(&self) -> AgreeCounts;
 
     /// (S3 v1.30; a diagnostic.) [`AgreeStats::disk_io`] alone, cheap enough to read every tick: the driver's tick
     /// trace takes its change over a tick. Zero in a source without disk stores.

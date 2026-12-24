@@ -6,9 +6,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use pe_seams::{
-    Advance, AgreeEvent, AgreeStats, Agreement, DomainId, Entry, EntryRef, EntrySource, Fault, Frame, FrameClock,
-    FrameView, Hash, HostTime, Lane, LineId, MemberKey, Outcome, Outgoing, PeerId, PhysicsImage, Pos, Replica,
-    RigTransform, Signature, SignedEntry, SimRate, SubmitError, Tree, ViewCounters,
+    Advance, AgreeCounts, AgreeEvent, AgreeStats, Agreement, DomainId, Entry, EntryRef, EntrySource, Fault, Frame,
+    FrameClock, FrameView, Hash, HostTime, Lane, LineId, MemberKey, Outcome, Outgoing, PeerId, PhysicsImage, Pos,
+    Replica, RigTransform, Signature, SignedEntry, SimRate, SubmitError, Tree, ViewCounters,
 };
 
 /// Agreement with one member and no peers. Its entries are final as soon as they are held, so it never makes a cut
@@ -32,6 +32,9 @@ pub struct SoloAgreement {
     /// Tests only: what [`EntrySource::horizon`] answers (none by default, as a member alone has no settled frame).
     #[cfg(test)]
     pub(crate) horizon: Arc<std::sync::Mutex<Option<Frame>>>,
+    /// Tests only: how often [`Agreement::stats`] was read.
+    #[cfg(test)]
+    pub(crate) stats_read: Arc<std::sync::atomic::AtomicU32>,
 }
 
 /// Tests only: what a [`SoloAgreement`] reports next.
@@ -58,6 +61,8 @@ impl SoloAgreement {
             refuse_inputs: Arc::default(),
             #[cfg(test)]
             script: Arc::default(),
+            #[cfg(test)]
+            stats_read: Arc::default(),
             #[cfg(test)]
             horizon: Arc::default(),
         }
@@ -141,7 +146,13 @@ impl Agreement for SoloAgreement {
         self.script.lock().expect("the script").pairs.clone()
     }
 
+    fn counts(&self) -> AgreeCounts {
+        AgreeCounts::default()
+    }
+
     fn stats(&self) -> AgreeStats {
+        #[cfg(test)]
+        self.stats_read.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         AgreeStats::default()
     }
 

@@ -3495,7 +3495,7 @@ impl Sim {
     /// come later and be told of to nobody: the replica can't take it in, and no history would be fetched for it.
     fn rebase_taken(&mut self, taken: TakenBase, now: HostTime) {
         let TakenBase { frame, table, heads, nonces } = taken;
-        let (started, before) = (Instant::now(), self.agree.stats().rebased);
+        let (started, before) = (Instant::now(), self.agree.counts().rebased);
         if let Err(e) = self.agree.rebase_live(frame, &table, &heads) {
             crate::out!("history: agreement couldn't start again from the world taken ({e:?})");
             return;
@@ -3503,7 +3503,7 @@ impl Sim {
         let took = phases::since(started);
         self.stats.take_rebases += 1;
         self.stats.take_rebase_max_ns = self.stats.take_rebase_max_ns.max(took);
-        let after = self.agree.stats().rebased;
+        let after = self.agree.counts().rebased;
         if after.in_place == before.in_place {
             // (@design-reviewer) The slow way: how often it is taken, and why.
             crate::out!(
@@ -5476,7 +5476,7 @@ impl Sim {
             let admin = self.is_admin(self.local_member());
             self.notices.extend(notes.into_iter().filter_map(|n| crate::log_notes::line(n, admin)));
         }
-        let stats = self.agree.stats();
+        let stats = self.agree.counts();
         // v0.1.3 P2-2 (@fable-reviewer): a store for waiting entries that failed sheds everything past memory from then
         // on; said once in the log, not silently.
         if stats.defer_store_broken && !self.defer_broken_told {
@@ -6456,7 +6456,7 @@ impl Sim {
         let part = Instant::now();
         self.note_rollback(&report.advance, stepped_before, p, now, &events);
         self.stats.phases.events_rollback_ns += phases::since(part);
-        self.stats.recasts = self.agree.stats().recasts;
+        self.stats.recasts = self.agree.counts().recasts;
         self.stats.join_departures = self.net_hook.as_ref().map_or(0, |h| h.join_departures());
         self.stats.phases.events_ns += lap(&mut mark);
         self.beat().enter(stall::sim_phase::DIVERGE);
@@ -6841,7 +6841,8 @@ impl Sim {
                 sink.tick(rt);
             }
         }
-        let pending = if traced.is_some() { self.agree.stats().pending_entries } else { 0 };
+        let agree = &self.agree;
+        let pending = self.trace.as_mut().map_or(0, |t| t.pending(p, || agree.stats().pending_entries));
         if let (Some(t), Some(before)) = (self.trace.as_mut(), traced) {
             let at_end = crate::trace::Tick {
                 p,
@@ -7884,6 +7885,23 @@ pub(crate) mod tests {
         }
         assert!(s.history_check.is_some(), "the fetch is still under way");
         assert_eq!((s.stats().inputs - before, s.stats().inputs_refused), (20, 0), "two hand entries a frame");
+    }
+
+    /// Agreement's whole statistics are summed over everything that isn't settled yet: a tenth of the simulation thread's time
+    /// after a few minutes, when each tick read them. So no tick does.
+    #[test]
+    fn no_tick_reads_the_whole_of_agreement_s_statistics() {
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let (replica, agree) = (EmptyReplica::new(clock.clone(), Frame(0)), SoloAgreement::new(LineId::origin()));
+        let read = agree.stats_read.clone();
+        let mut s =
+            Sim::new(Box::new(agree), Box::new(replica), clock.clone(), Arc::new(FrameSlot::new()), Budget::new(RATE));
+        for f in 1..=120 {
+            s.tick(clock.host_time_of(Frame(f))).expect("ticked");
+        }
+        assert_eq!((s.stats().ticks, read.load(std::sync::atomic::Ordering::Relaxed)), (120, 0));
+        let _ = s.agree_stats();
+        assert_eq!(read.load(std::sync::atomic::Ordering::Relaxed), 1, "the count counts");
     }
 
     /// A wake ticks again within a frame (step 7): that tick takes in messages and re-simulates, but submits no second

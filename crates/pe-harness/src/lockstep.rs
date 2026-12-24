@@ -30,9 +30,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use bytes::Bytes;
 use pe_seams::test_util::{TestKeys, TestSigner};
 use pe_seams::{
-    AgreeEvent, AgreeStats, Agreement, CATCHING_UP_PERIODS, ChainHead, ChainId, Cut, CutRef, Entry, EntryRef,
-    EntrySource, Fault, FaultKind, Frame, FrameClock, Hash, HostTime, Lane, LineId, MemberKey, Outgoing, PairState,
-    PairView, PeerId, SigEvent, SigPoint, Signature, SignedEntry, Signer, SubmitError, Verifier, VoidReason,
+    AgreeCounts, AgreeEvent, AgreeStats, Agreement, CATCHING_UP_PERIODS, ChainHead, ChainId, Cut, CutRef, Entry,
+    EntryRef, EntrySource, Fault, FaultKind, Frame, FrameClock, Hash, HostTime, Lane, LineId, MemberKey, Outgoing,
+    PairState, PairView, PeerId, SigEvent, SigPoint, Signature, SignedEntry, Signer, SubmitError, Verifier, VoidReason,
     is_sig_frame,
 };
 
@@ -744,6 +744,11 @@ impl Agreement for LockstepAgreement {
     /// The lockstep harness's members never change.
     fn present_rev(&self) -> u64 {
         0
+    }
+
+    /// It counts none of these.
+    fn counts(&self) -> AgreeCounts {
+        AgreeCounts::default()
     }
 
     fn stats(&self) -> AgreeStats {
