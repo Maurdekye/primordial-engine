@@ -1,0 +1,50 @@
+diff --git a/crates/pe-app/src/session.rs b/crates/pe-app/src/session.rs
+index b2efa77a7227d0d00beec1d958e5c33716f5f0d3..031d6f97799dc3e2f149b2e384962abe2f80cfe5 100644
+--- a/crates/pe-app/src/session.rs
++++ b/crates/pe-app/src/session.rs
+@@ -5650,6 +5650,13 @@ mod tests {
+     #[test]
+     fn a_domain_lost_before_it_took_the_player_in_brings_them_back() {
+         let _slot = crate::spawn::test_slot::opens_sessions();
++        for n in 1..=20 {
++            println!("round {n}");
++            a_domain_lost_before_it_took_the_player_in_brings_them_back_once();
++        }
++    }
++
++    fn a_domain_lost_before_it_took_the_player_in_brings_them_back_once() {
+         let (a, a_key, at_a) = visible_opener(243, free_port());
+         let kept_b = kept();
+         unsettled_gate::hold(a_key);
+@@ -5888,6 +5895,13 @@ mod tests {
+     #[test]
+     fn a_travel_that_fails_or_is_called_off_changes_nothing() {
+         let _slot = crate::spawn::test_slot::opens_sessions();
++        for n in 1..=20 {
++            println!("round {n}");
++            a_travel_that_fails_or_is_called_off_changes_nothing_once();
++        }
++    }
++
++    fn a_travel_that_fails_or_is_called_off_changes_nothing_once() {
+         let (a, a_key, at_a) = visible_opener(245, free_port());
+         let kept_b = kept_drawn();
+         let (m, home) = traveller(246, free_port(), &kept_b);
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index 1b7d8d5a013d7187f10f77734ac503b7c65788ea..6e2f39343116b1beb745b2de7fd4920a08d22f5f 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -23247,6 +23247,13 @@ pub(crate) mod tests {
+     /// A member whose peer never answers waits for its bound (set short here), then says the peer hadn't received it.
+     #[test]
+     fn the_quit_waits_for_the_confirmation_or_its_bound() {
++        for n in 1..=20 {
++            println!("round {n}");
++            the_quit_waits_for_the_confirmation_or_its_bound_once();
++        }
++    }
++
++    fn the_quit_waits_for_the_confirmation_or_its_bound_once() {
+         let host = clock::shared();
+         let frames: Arc<dyn FrameClock> = Arc::new(LocalClock::new(host(), RATE));
+         let (s, _slot) = in_the_ball_pit(frames.clone(), Budget::new(RATE));

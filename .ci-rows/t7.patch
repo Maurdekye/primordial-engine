@@ -1,0 +1,15 @@
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index 1b7d8d5a013d7187f10f77734ac503b7c65788ea..02f5b2460a953b03315aa427f9935763f1d6b5f4 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -7238,8 +7238,8 @@ impl SimThread {
+                 bound = Some(Duration::from_millis(self.shared.bound_ms.load(Ordering::Acquire)));
+                 asked_at = Some(Instant::now());
+             }
+-            let cut = cut_short.is_some_and(|c| c.load(Ordering::Acquire))
+-                && (asked_at.is_some_and(|t| t.elapsed() >= crate::leave::CUT_WAIT) || self.join.is_finished());
++            let cut = cut_short.is_some_and(|c| c.load(Ordering::Acquire));
++            let _ = asked_at.is_some_and(|t: Instant| t.elapsed() >= crate::leave::CUT_WAIT);
+             if cut || started.elapsed() >= bound.unwrap_or(crate::leave::MIN_WAIT) {
+                 let others = self.shared.others.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                 // Still pending: agreement refused every try, so no `Leave` ever went out (@design-reviewer's Low 1).

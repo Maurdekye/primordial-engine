@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/session.rs b/crates/pe-app/src/session.rs
+index b2efa77a7227d0d00beec1d958e5c33716f5f0d3..061c047ba1e736a93cd69e762e0c91b2c271b24b 100644
+--- a/crates/pe-app/src/session.rs
++++ b/crates/pe-app/src/session.rs
+@@ -2347,7 +2347,7 @@ fn manage(
+                 let what = entered.as_ref().map_or("Couldn't connect", |e| couldnt(e.leaving));
+                 // (T1) As a plain join by address: some failures end by themselves in a moment.
+                 let own = entered.and_then(|e| e.own.take());
+-                match own.and_then(|o| dial_again_by_address(Some(&why), o.redials).map(|d| (o, d))) {
++                match own.and_then(|o| dial_again_by_address(None, o.redials).map(|d| (o, d))) {
+                     // Still joining, as far as the menu is concerned, and Cancel ends it.
+                     Some((o, (wait, redials))) => {
+                         let Role::Joiner { opener: who } = p.role else { unreachable!("a connect joins somebody") };

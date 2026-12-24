@@ -1,0 +1,166 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "5f9c309f06829838de7e418dc62780162e558cb5",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--locked",
+    "--",
+    "session::tests::a_travel_that_fails_or_is_called_off_changes_nothing",
+    "--exact",
+    "--nocapture"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "5f9c309f06829838de7e418dc62780162e558cb5",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--locked",
+    "--",
+    "session::tests::a_domain_lost_before_it_took_the_player_in_brings_them_back",
+    "--exact",
+    "--nocapture"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "5f9c309f06829838de7e418dc62780162e558cb5",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--locked",
+    "--",
+    "sim::tests::the_quit_waits_for_the_confirmation_or_its_bound",
+    "--exact",
+    "--nocapture"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "0654548dce2074a84ab780bbad6d17e6d4bf8565",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "session::tests::a_domain_lost_before_it_took_the_player_in_brings_them_back"
+   ],
+   "fails": [
+    "session::tests::a_domain_lost_before_it_took_the_player_in_brings_them_back"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "e2c63c071b750276d3f7d618a90ebca89612c7ce",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "session::tests::a_domain_lost_before_it_took_the_player_in_brings_them_back"
+   ],
+   "fails": [
+    "session::tests::a_domain_lost_before_it_took_the_player_in_brings_them_back"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "9576232e77373e1d27e452084af632150c056ae2",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "session::tests::a_domain_lost_before_it_took_the_player_in_brings_them_back"
+   ],
+   "fails": [
+    "session::tests::a_domain_lost_before_it_took_the_player_in_brings_them_back"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "688b19b8f87f4ac937a3ef5ce581d619e0411b98",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "session::tests::a_travel_that_fails_or_is_called_off_changes_nothing"
+   ],
+   "fails": [
+    "session::tests::a_travel_that_fails_or_is_called_off_changes_nothing"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "41492b45b06da80646231b27a11427bd1b101c79",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "session::tests::a_travel_that_fails_or_is_called_off_changes_nothing"
+   ],
+   "fails": [
+    "session::tests::a_travel_that_fails_or_is_called_off_changes_nothing"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "red 6",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "9cd966d32ae4b93f29c33ed76021c454408618b3",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "sim::tests::the_quit_waits_for_the_confirmation_or_its_bound"
+   ],
+   "fails": [
+    "sim::tests::the_quit_waits_for_the_confirmation_or_its_bound"
+   ],
+   "patch": "t7.patch"
+  }
+ ]
+}

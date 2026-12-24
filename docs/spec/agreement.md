@@ -1992,6 +1992,10 @@ automatic removal of a silent member (below); `Rechain` is not built yet.
 - **An `Admit`** says what the newcomer is to its author and can name a role. A role counts only from an admin and is then
   the chosen one. Otherwise the role chosen before counts, else the matrix'. Nobody can let in a player who is kept out. A
   member with `ADMIT` and without `ADMIN` lets in by the third row.
+- **A newcomer whose table is wrong** ends with the others'. The table is hashed with the world, so it shows at the first
+  comparison of signed frames, and a player who is alone with it takes the others' world; agreement starts again from the table
+  in there. With only one other player there is nobody else to ask, and that one's table counts (divergence.md 4.5c)
+  [V: `a_player_told_a_wrong_table_of_roles_ends_with_the_others_table`].
 - **Who is a forger:** a claim over another member (`Admit`, `Return`, a kick, another's departure, `SetStanding`) by a member
   without the right for it does nothing. Its author goes as well, unless they are `named`, or the claim carries the entry
   that gave them the right (`gov::with_proof`). That entry is of this line, stamped no later than the claim, by somebody else
