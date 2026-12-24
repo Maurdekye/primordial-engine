@@ -42,6 +42,15 @@ impl SimStore {
         KeptRows(self.columns.iter().filter(|(c, _)| wanted(**c)).map(|(&c, col)| (c, col.rows.clone())).collect())
     }
 
+    /// Whether the columns `of` are `kept`'s own, unwritten since: one look at each, however long. It may say no though every
+    /// row is the same.
+    pub fn columns_are(&self, kept: &KeptRows, of: &[ComponentId]) -> bool {
+        of.iter().all(|c| match (kept.0.get(c), self.columns.get(c)) {
+            (Some(was), Some(now)) => was.ptr_eq(&now.rows),
+            (was, now) => was.is_none_or(|r| r.is_empty()) && now.is_none_or(|c| c.rows.is_empty()),
+        })
+    }
+
     /// The objects with a row that `kept` has otherwise or doesn't have, or has and this state doesn't, `skip`'s columns
     /// aside, in id order. Edit versions beside the rows don't count. By comparing, so it holds between any two states,
     /// whatever led from one to the other. It costs what was written between the two: the rows they share are passed over
