@@ -5712,6 +5712,20 @@ mod tests {
         let _ = a.stop(&AtomicBool::new(false));
     }
 
+    /// B asks to travel to a domain it has just left, until it `is` so. A counts it out as soon as its leave comes, and B may
+    /// still be busy leaving: then it is told so, and asks again.
+    fn travel_back(ask: &Asker, travel: impl Fn() -> Want, is: impl Fn(&View) -> bool) {
+        let asked = Instant::now();
+        loop {
+            assert!(ask.ask(travel()));
+            assert!(until(LIVENESS, || is(&ask.view()) || ask.view().failure.is_some()), "{:?}", ask.view());
+            let Some(why) = ask.view().failure else { return };
+            assert!(why.contains("you're still leaving ") && asked.elapsed() < LIVENESS, "{why}");
+            ask.dismiss();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     /// (T1) Nothing settles in A's domain, as while a player there is silent. B has its home as long as [`SETTLE_WAIT`] and no
     /// longer. And if A's domain is lost within that time, B is back at home, in the session it never left. Red with the
     /// home left at once: B would open it anew; and with no limit: B stands in both for good.
@@ -5737,8 +5751,8 @@ mod tests {
         assert!(v.failure.as_ref().is_some_and(|f| f.starts_with("Couldn't travel to ")), "{:?}", v.failure);
 
         assert!(until(LIVENESS, || players_at(at_a) == Some(1)), "B left A's domain: {:?}", players_at(at_a));
-        assert!(ask.ask(travel()));
-        assert!(until(LIVENESS, || ask.view().role == in_a), "{:?}", ask.view());
+        ask.dismiss();
+        travel_back(&ask, travel, |v| v.role == in_a);
         let there = Instant::now();
         assert!(until(SETTLE_WAIT + LIVENESS, || ask.view().connected.is_empty()), "{:?}", ask.view());
         assert!(there.elapsed() + Duration::from_secs(2) >= SETTLE_WAIT, "left after {:?}", there.elapsed());
@@ -5985,8 +5999,7 @@ mod tests {
                 let _ = release.recv_timeout(Duration::from_secs(60));
             }),
         );
-        assert!(ask.ask(travel()));
-        assert!(until(LIVENESS, || ask.view().connected.first().is_some_and(|c| c.joining)), "{:?}", ask.view());
+        travel_back(&ask, travel, |v| v.connected.first().is_some_and(|c| c.joining));
         let joining = ask.view().connected[0].id;
         assert!(ask.ask(Want::Ended(joining, End::JoinFailed, LINK_CLOSED.into())));
         assert!(until(LIVENESS, || matches!(ask.view().step, Some(Step::Joining { .. }))), "{:?}", ask.view());
