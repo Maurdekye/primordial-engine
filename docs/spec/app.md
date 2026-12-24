@@ -1727,7 +1727,7 @@ no rule picks a winner between two machines.
     Agree on one; only that player takes." A refused asker is not a taker: its row keeps Take their world.
   - The end of a take, once those taken from are back in step (others may still be split): "You took player 1a2b's
     world." (a press names only the member pressed), "This machine took player 1a2b's world." (nobody pressed; it
-    names those pe-diverge asked, its `took_from`), and on the other side
+    names the one whose world it was, of those pe-diverge asked: its `took_from`), and on the other side
     "Player 1a2b took your world.", before 4's "Back in sync…".
   - A held press pe-diverge turns down (the episode moved on within the last reading): "Nothing to take now: the
     worlds' state changed."

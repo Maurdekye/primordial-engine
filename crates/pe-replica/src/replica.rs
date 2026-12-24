@@ -7679,6 +7679,17 @@ impl<W: WorldModel> ReplicaImpl<W> {
         {
             return Err(retry(t));
         }
+        // Just too old: the oldest state I vouch for, my tail, lies a little above the ask. An ask with a lower bound is made
+        // again for a newer frame, while the tail stays where it is for a slot ([`KeptPolicy`]), so a later one fits. It
+        // happens right after a swap, which leaves only the copy's newest states, about a second of them, and an ask is
+        // about that old. Not where something my world lacks holds the bound: that doesn't move with the present.
+        if candidates.is_empty() && at_least.is_some() && bound == at_or_below && self.horizon.is_some() {
+            let tail = self.tail();
+            if tail > bound && tail.0 - bound.0 < self.config.kept.every {
+                let fits = tail.0.div_ceil(every).saturating_mul(every);
+                return Err(HoldAt::NotYet { retry_after_frames: fits - bound.0 });
+            }
+        }
         candidates.sort_by_key(|(f, held, _)| std::cmp::Reverse((*f, held.is_some())));
         Ok((candidates, near, swapped))
     }
@@ -15437,6 +15448,66 @@ mod f6e_tests {
         // Already below its `at_least`, with the cursor behind again: NotYet at once, no wait.
         live.drop_set_marks_above(Frame(10_800));
         assert!(matches!(live.hold_at_async(Frame(11_000), Some(Frame(11_200)), &s), HoldAt::NotYet { .. }));
+    }
+
+    /// Seen as a player joined again while the others merged: right after its re-run a donor keeps states from about a second
+    /// back only, and an ask is about that old. It answered `Nothing`, a final refusal, though the next ask fitted, and the
+    /// joiner fetched its history from the start instead, for minutes. An ask too old by a slot or more still gets that, and
+    /// one that takes any state is never told to wait. Red without the look at the tail: `Nothing`.
+    #[test]
+    fn an_ask_just_older_than_what_a_swap_left_is_not_yet_and_fits_when_it_says() {
+        let mut s = long_source(4_000);
+        let mut live = replica().with_reruns().with_swaps(15);
+        live.config.on_loop_cap = 60;
+        let mut p = 2_000;
+        for p in (50..=p).step_by(50) {
+            live.advance(Frame(p), &mut s);
+        }
+        let keys = TestKeys::new(7, 2);
+        let ball = MockOp::Spawn {
+            id: ObjectId::from_u128(91),
+            kind: BodyKind::Dynamic,
+            shape: ShapeRow::Sphere { center: [0.0; 3], radius: 0.25 },
+            pos: [9.1, 2.0, 0.0],
+        };
+        let late = EntryBuilder::new(&keys, 1).next(Class::Edit, Frame(300), Bytes::from(encode(&[ball])));
+        s.entries.entry(Frame(300)).or_default().push(late);
+        s.changed = Some(Frame(300));
+        let least = Some(Frame(400));
+        let ask = |live: &mut ReplicaImpl<MockWorld>, p: u64, s: &Source| live.hold_within(Frame(p - 80), least, s);
+        // The re-run runs, and swaps in; what was settled then reaches the present at once. Its older states go as the ring
+        // lets the first one go after that, some frames later: asked before, it still has one.
+        let (first, wait) = loop {
+            p += 1;
+            live.advance(Frame(p), &mut s);
+            let runs = live.rerun_status();
+            if runs.job.is_none() && !live.rerun_late {
+                s.horizon = Some(Frame(p - 16));
+            }
+            let swapped = s.horizon > Some(Frame(300)) && !runs.under_way;
+            if swapped && live.tail() > Frame(p - 80) {
+                match ask(&mut live, p, &s) {
+                    HoldAt::NotYet { retry_after_frames } => break (p, retry_after_frames),
+                    other => panic!("at {p}, its oldest state {:?}: {other:?}", live.tail()),
+                }
+            }
+            assert!(p < 3_000, "its oldest state {:?} never lay above an ask: {runs:?}", live.tail());
+        };
+        assert!(live.late_low().is_none(), "no re-run is what it waits for");
+        let any = live.hold_within(Frame(first - 80), None, &s);
+        assert!(!matches!(any, HoldAt::NotYet { .. }), "one that takes any state waits for none: {any:?}");
+        let slot = live.config.kept.every;
+        let old = Frame(live.tail().0 - slot);
+        assert_eq!(live.hold_within(old, least, &s), HoldAt::Nothing, "too old by a slot");
+        assert!(wait > 0 && wait < 60, "a moment: {wait}");
+        for n in 1..=wait {
+            p = first + n;
+            live.advance(Frame(p), &mut s);
+            s.horizon = Some(Frame(p - 16));
+        }
+        let answer = ask(&mut live, p, &s);
+        assert!(matches!(answer, HoldAt::Held(f, ..) if f >= Frame(p - 88)), "{wait} frames later: {answer:?}");
+        println!("asked at {first} for {}, told to wait {wait} frames, then {answer:?}", first - 80);
     }
 
     /// S1 (the no-keeper serve guard's open-ended `NotYet`, tier 2 run 49638189118): a donor whose world lacks an entry
